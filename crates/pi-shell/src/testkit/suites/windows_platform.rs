@@ -97,6 +97,43 @@ fn run_on(mode: ModeId, platform: Platform, src: &str) -> String {
 	String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned()
 }
 
+/// On a Windows engine an assignment to `PATHEXT` empties the command hash
+/// table, as one to `PATH` does (bash's `sv_path`, zsh's `arrfixenv`): a
+/// name hashed while `PATHEXT` was one list may name no file under the
+/// next. bash empties it for a new variable and for one it already has
+/// (edited in place), and for `unset PATHEXT`; an assignment to an existing
+/// `PATH` empties it on every platform. The controls: an unrelated
+/// assignment keeps the entry, and on a Linux engine `PATHEXT` is an
+/// ordinary name.
+#[test]
+fn a_pathext_change_empties_the_hash_table_on_windows() {
+	let bash = "hash -p /x/a.exe a; FOO=1; hash -t a; echo \"[$?]\"; PATHEXT=.COM; hash -t a; echo \
+	            \"[$?]\"; hash -p /x/a.exe a; PATHEXT=.EXE; hash -t a; echo \"[$?]\"; hash -p \
+	            /x/a.exe a; unset PATHEXT; hash -t a; echo \"[$?]\"; PATH=/p; hash -p /x/a.exe a; \
+	            PATH=/q; hash -t a; echo \"[$?]\"";
+	let zsh = "hash a=/x/a.exe; FOO=1; hash; print '[1]'; PATHEXT=.COM; hash; print '[2]'; hash \
+	           a=/x/a.exe; PATHEXT=.EXE; hash; print '[3]'";
+	// What each run shows: its `[…]` marks in order, and how many times the
+	// hashed path was listed.
+	let seen = |out: String| {
+		let marks: Vec<String> = out
+			.lines()
+			.filter(|line| line.starts_with('['))
+			.map(str::to_owned)
+			.collect();
+		(marks.join(" "), out.matches("/x/a.exe").count())
+	};
+	for (platform, bash_seen, zsh_seen) in [
+		(Platform::Windows, ("[0] [1] [1] [1] [1]", 1), ("[1] [2] [3]", 1)),
+		(Platform::Linux, ("[0] [0] [0] [0] [1]", 4), ("[1] [2] [3]", 3)),
+	] {
+		let (marks, listed) = seen(run_on(ModeId::Bash, platform, bash));
+		assert_eq!((marks.as_str(), listed), bash_seen, "bash on {platform:?}");
+		let (marks, listed) = seen(run_on(ModeId::Zsh, platform, zsh));
+		assert_eq!((marks.as_str(), listed), zsh_seen, "zsh on {platform:?}");
+	}
+}
+
 /// An asynchronous command without job control ignores `INT` and `QUIT`,
 /// on every platform, so the console's Ctrl-C passes it by on Windows.
 /// zsh's lists the ignore and may trap it, and the shell's own traps stay
