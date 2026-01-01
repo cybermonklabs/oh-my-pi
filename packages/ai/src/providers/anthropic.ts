@@ -1901,10 +1901,10 @@ function reportedDropKey(params: MessageCreateParamsStreaming, path: string | un
 	return `path:${path}`;
 }
 
-function replayableCacheThinkingDropPath(
+function replayableCacheThinkingDrops(
 	params: MessageCreateParamsStreaming,
-	report: ProviderInputTransformation,
-): string | undefined {
+	reports: readonly ProviderInputTransformation[],
+): ReadonlyMap<string, string> | undefined {
 	const thinking = params.thinking;
 	if (
 		!thinking ||
@@ -1913,28 +1913,42 @@ function replayableCacheThinkingDropPath(
 	) {
 		return;
 	}
-	if (
-		report.type !== "thinking_dropped" ||
-		report.reason !== "prefix_binding_mismatch" ||
-		typeof report.path !== "string" ||
-		Object.keys(report).length !== 3
-	) {
-		return;
-	}
-	const path = INPUT_TRANSFORMATION_PATH_PATTERN.exec(report.path);
-	if (!path) return;
-	const messageIndex = Number(path[1]);
-	const blockIndex = Number(path[2]);
-	const message = params.messages[messageIndex];
-	if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
-	const block = message.content[blockIndex];
-	if (!block || !thinkingReplayKey(block)) return;
-
+	if (reports.length === 0) return;
 	// Only admit drops strictly before the earliest cached message boundary.
 	const first = anthropicCachePositions(params).markers[0];
-	if (!first || messageIndex > first.messageIndex) return;
-	if (messageIndex === first.messageIndex && blockIndex >= first.blockIndex) return;
-	return report.path;
+	if (!first) return;
+
+	const drops = new Map<string, string>();
+	for (const report of reports) {
+		if (
+			report.type !== "thinking_dropped" ||
+			report.reason !== "prefix_binding_mismatch" ||
+			typeof report.path !== "string" ||
+			Object.keys(report).length !== 3
+		) {
+			return;
+		}
+		const path = INPUT_TRANSFORMATION_PATH_PATTERN.exec(report.path);
+		if (!path) return;
+		const messageIndex = Number(path[1]);
+		const blockIndex = Number(path[2]);
+		if (
+			messageIndex > first.messageIndex ||
+			(messageIndex === first.messageIndex && blockIndex >= first.blockIndex)
+		) {
+			return;
+		}
+		const message = params.messages[messageIndex];
+		if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
+		const block = message.content[blockIndex];
+		if (!block || !thinkingReplayKey(block)) return;
+
+		// Check resolved coordinates for duplicates and keep the reported spelling for frame agreement.
+		const coordinate = `${messageIndex}:${blockIndex}`;
+		if (drops.has(coordinate)) return;
+		drops.set(coordinate, report.path);
+	}
+	return drops;
 }
 
 /**
@@ -3011,7 +3025,7 @@ const streamAnthropicOnce = (
 					let sawCompletedStopReason = false;
 					let messageStopAtMs: number | undefined;
 					let cacheExtentIsAmbiguous = false;
-					let cacheThinkingDrop: string | false | undefined;
+					let cacheThinkingDrops: ReadonlyMap<string, string> | false | undefined;
 					const reportInputTransformations = (value: unknown, replace = false): void => {
 						const reports = applyReportedInputTransformations(
 							output,
@@ -3021,20 +3035,30 @@ const streamAnthropicOnce = (
 							providerSessionState,
 							replace,
 						);
-						if (!cachePrefixes || cacheThinkingDrop === false) return;
+						if (!cachePrefixes || cacheThinkingDrops === false) return;
 						if (value === null) markUnusableEnvelope();
 						if (reports === undefined) return;
-						if (reports?.length === 0 && cacheThinkingDrop === undefined) {
+						// Only the opening frame can carry an empty placeholder for a later drop report.
+						if (reports?.length === 0 && cacheThinkingDrops === undefined) {
+							if (replace) markUnusableEnvelope();
 							return;
 						}
-						// A later terminal report can replace the visible list, but cannot make an earlier
-						// unrecognized rewrite safe for the cache.
-						const path =
-							reports?.length === 1 ? replayableCacheThinkingDropPath(wireParams, reports[0]!) : undefined;
-						cacheThinkingDrop =
-							path !== undefined && (cacheThinkingDrop === undefined || cacheThinkingDrop === path)
-								? path
-								: false;
+						// A replacement can change the visible list, but cannot erase earlier evidence.
+						const drops = reports && replayableCacheThinkingDrops(wireParams, reports);
+						const prior = cacheThinkingDrops;
+						if (!drops || (prior && prior.size !== drops.size)) {
+							cacheThinkingDrops = false;
+							return;
+						}
+						if (prior) {
+							for (const [coordinate, path] of drops) {
+								if (prior.get(coordinate) !== path) {
+									cacheThinkingDrops = false;
+									return;
+								}
+							}
+						}
+						cacheThinkingDrops = drops;
 					};
 					// Set when a duplicate message_start splices a second envelope onto
 					// the stream; closed indexes then refuse to reopen so replayed
@@ -3606,12 +3630,13 @@ const streamAnthropicOnce = (
 						completeCacheResponse &&
 						(output.usage.cacheWrite > 0 || output.usage.cacheRead > 0) &&
 						output.model === sourceModel.id &&
-						(cacheThinkingDrop === undefined
+						(cacheThinkingDrops === undefined
 							? !output.inputTransformations?.length
-							: cacheThinkingDrop !== false &&
+							: cacheThinkingDrops !== false &&
 								recordsRawSseEvents &&
 								cacheEnvelopeIsCoherent &&
 								output.usage.cacheWrite > 0 &&
+								Number.isSafeInteger(output.usage.cacheWrite) &&
 								!cacheExtentIsAmbiguous &&
 								!("cache_control" in wireParams && wireParams.cache_control != null)) &&
 						!output.content.some(block => block.type === "fallback")
@@ -3624,7 +3649,7 @@ const streamAnthropicOnce = (
 							wireParams,
 							output.usage,
 							cacheRequestStartedAt,
-							cacheExtentIsAmbiguous || typeof cacheThinkingDrop === "string",
+							cacheExtentIsAmbiguous || cacheThinkingDrops !== undefined,
 						);
 					}
 					break;

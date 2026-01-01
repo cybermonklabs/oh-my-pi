@@ -6,7 +6,12 @@ import * as path from "node:path";
 import { procmgr, TempDir } from "@oh-my-pi/pi-utils";
 import { getOrCreateSnapshot } from "@oh-my-pi/pi-coding-agent/utils/shell-snapshot";
 import fnEnvHelper from "../src/utils/shell-snapshot-fn-env.sh" with { type: "text" };
-import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore } from "../../utils/test/helpers/tool-process";
+import {
+	BELOW_TOOL_NICE,
+	BELOW_TOOL_SCORE,
+	BELOW_TOOL_SCORE_TIMEOUT_MS,
+	belowToolScore,
+} from "../../utils/test/helpers/tool-process";
 
 // macOS ships bash at `/bin/bash`, not `/usr/bin/bash`; resolve a real bash the
 // same way `bash-executor.test.ts` does so these e2e tests stay portable. The
@@ -378,6 +383,38 @@ describe("getOrCreateSnapshot", () => {
 			});
 		},
 		BELOW_TOOL_SCORE_TIMEOUT_MS,
+	);
+	// Failure mode: the shell that sources the user's rc files for the snapshot, or what they start, runs at nice 19:
+	// Oh My Pi waits for that shell under a 2 s deadline, and beside busy CPUs it misses it and drops the user's
+	// aliases and functions.
+	it.skipIf(!BELOW_TOOL_NICE || !existsSync(REAL_BASH))(
+		"runs the rc files in a shell and child at this process's nice value",
+		async () => {
+			const before = os.getPriority();
+			using home = TempDir.createSync("@omp-snap-nice-");
+			await fs.writeFile(
+				home.join(".bashrc"),
+				[
+					"read -r stat < /proc/self/stat; set -- $stat; shift 18",
+					'alias omp_shell_nice="echo $1"',
+					"alias omp_child_nice=\"echo $(/usr/bin/cut -d' ' -f19 /proc/self/stat)\"",
+					"",
+				].join("\n"),
+			);
+			const shellLink = home.join("bash-omp-nice");
+			await fs.symlink(REAL_BASH, shellLink);
+			let snapshotPath: string | null = null;
+			try {
+				snapshotPath = await getOrCreateSnapshot(shellLink, { ...process.env, HOME: home.path() });
+				expect(snapshotPath).not.toBeNull();
+				const content = await fs.readFile(snapshotPath!, "utf8");
+				// bash on Ubuntu 24.04 lists `alias -- name='…'`; older versions leave out the `--`.
+				expect(content).toMatch(new RegExp(`^alias (-- )?omp_shell_nice='echo ${before}'$`, "m"));
+				expect(content).toMatch(new RegExp(`^alias (-- )?omp_child_nice='echo ${before}'$`, "m"));
+			} finally {
+				if (snapshotPath) await fs.rm(snapshotPath, { force: true });
+			}
+		},
 	);
 	it("cleans up the empty snapshot file when the shell exits with a non-zero code", async () => {
 		const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-snap-fail-"));

@@ -27,8 +27,10 @@
 //! a foreground job's terminal to its group, sets the umask, changes to the
 //! working directory, installs the fds and closes the closed ones, empties
 //! its signal mask, sets its OOM adjustment to 1000 (best effort; before the
-//! limits, so a low open-files limit cannot refuse it), sets the resource
-//! limits and execs. A failed step, a refused disposition or mask change
+//! limits, so a low open-files limit cannot refuse it) and its nice value to
+//! 19 (best effort; the call changes the calling thread alone, the child's
+//! own, so the launcher and the host keep theirs), sets the resource limits
+//! and execs. A failed step, a refused disposition or mask change
 //! included, stores the step and its errno for the launcher and exits with
 //! status 127; the launcher reaps it and fails the spawn with that error and
 //! that step ([`Failure`]): nothing of the program ran.
@@ -52,8 +54,9 @@
 //! them does not start.
 //!
 //! This file builds on its own, with `std`, `libc` and `pi_builtins` (the
-//! OOM adjustment, [`pi_builtins::prefer_oom_kill`], shared with the fork
-//! path and the builtins' tool processes) only: an integration test
+//! OOM adjustment and the nice value, [`pi_builtins::prefer_oom_kill`] and
+//! [`pi_builtins::lower_tool_priority`], shared with the fork path and the
+//! builtins' tool processes) only: an integration test
 //! (`tests/vfork_child.rs`) includes it to run the clone under an allocator
 //! that test controls.
 
@@ -822,6 +825,7 @@ unsafe fn run(child: &Child<'_>) -> (Step, c_int) {
 		// Before the limits: a low `RLIMIT_NOFILE` (`ulimit -n 3`) would
 		// refuse the open.
 		pi_builtins::prefer_oom_kill();
+		pi_builtins::lower_tool_priority();
 		for (resource, limit) in child.limits {
 			if set_limit(*resource, limit) != 0 {
 				return (Step::Limits, errno_now());
