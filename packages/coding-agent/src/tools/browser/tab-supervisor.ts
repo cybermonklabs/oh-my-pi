@@ -205,6 +205,11 @@ export interface AcquireTabOptions {
 	 * reuse by the owning session, never by another session's reuse.
 	 */
 	persist?: boolean;
+	/**
+	 * Called while the attach waits for the target `target` names, with the pages it has found, and with
+	 * null once it stops waiting. `browser.ts` names it when its own timeout ends the open first.
+	 */
+	onWaiting?: (note: string | null) => void;
 }
 
 export interface AcquireTabResult {
@@ -1963,6 +1968,7 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 			preferVisible: userDriven && !opts.target,
 			relayJson: browser.kind.kind === "relay" ? browser.kind.cdpUrl : undefined,
 			signal: opts.signal,
+			onWaiting: opts.onWaiting,
 		});
 		page = { kind: "borrowed", targetId: await targetIdForPage(picked) };
 	}

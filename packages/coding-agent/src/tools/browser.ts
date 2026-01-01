@@ -539,6 +539,11 @@ async function openOnKind(
 					userAgent: params.user_agent,
 					ignoreHttpsErrors: params.ignore_https_errors,
 					signal: openSignal,
+					// While the attach waits for the target it was asked for, the deadline here can end the
+					// open first: name what it waits for and the pages it found, not only the tab's name.
+					onWaiting: note => {
+						stage = note ?? `opening tab ${JSON.stringify(name)}`;
+					},
 					ownerSessionId: tabOwnerId(session),
 					// Omitted stays undefined: creation defaults it to false
 					// while reuse by the owner leaves a set value alone.
