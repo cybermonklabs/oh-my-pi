@@ -68,6 +68,10 @@ const REF_DELETE = /^DELETE FROM \S*_refs WHERE path = /;
 const BLOB_SHARE_LOCK = /^SELECT sha256 FROM \S*_blobs WHERE .* (?:FOR SHARE|LOCK IN SHARE MODE)$/;
 /** An exclusive lock on blob rows. */
 const BLOB_EXCLUSIVE_LOCK = /^SELECT sha256 FROM \S*_blobs WHERE .* FOR UPDATE$/;
+/** The index hint of a directory delete's lock of session rows on MySQL and MariaDB, as a pattern. */
+const FORCED = "(?: FORCE INDEX \\(PRIMARY\\))?";
+/** The move of a path's parts to another path (on MySQL and MariaDB with the primary key forced). */
+const PARTS_RENAME = /^UPDATE \S*_parts(?: FORCE INDEX \(PRIMARY\))? SET path\b/;
 
 function sha256(data: Buffer): string {
 	return new Bun.SHA256().update(data).digest("hex");
@@ -938,10 +942,9 @@ describe("session blobs in the SQL session storage", () => {
 			});
 
 			// A lock timeout rolls the whole transaction back on MySQL and MariaDB with
-			// `innodb_rollback_on_timeout`, so the delete's own statements may be gone with it: swallowing one
-			// would report a delete that did not happen. Thrown instead, the store runs the delete again, and the
-			// session row and the delete's answer agree whichever way it ends.
-			it("runs a delete again, never swallowing, when its record met a lock timeout", async () => {
+			// `innodb_rollback_on_timeout`. The record runs in a transaction of its own once the delete has
+			// committed, so the timeout takes the record alone: the delete says it happened, as it did.
+			it("reports a delete that committed, and keeps its blobs, when its record met a lock timeout", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
 				const queries: string[] = [];
@@ -956,13 +959,9 @@ describe("session blobs in the SQL session storage", () => {
 					() => true,
 					() => false,
 				);
-				// Thrown, not swallowed: the delete says it did not happen, and the session row is still there.
-				expect(deleted).toBe(false);
-				expect((await db.paths()).includes(file)).toBe(!deleted);
-				// The record was tried once and is paused now, so the delete that follows carries none and commits.
-				expect(queries.filter(query => KEPT_INSERT.test(query))).toHaveLength(1);
-				if (!deleted) await storage.unlink(file);
+				expect(deleted).toBe(true);
 				expect(await db.paths()).not.toContain(file);
+				// The record was tried once, and is paused now.
 				expect(queries.filter(query => KEPT_INSERT.test(query))).toHaveLength(1);
 				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
 				expect(await keptHashes(db)).toEqual([]);
@@ -1647,7 +1646,7 @@ describe("session blobs in the SQL session storage", () => {
 				await storage.writeLinesAtomic(file, body.split(/(?<=\n)/));
 				await storage.drain();
 				// The staged swap ran: its rename of the staging parts is the only `UPDATE … SET path` here.
-				expect(queries.filter(query => /^UPDATE \S*_parts SET path\b/.test(query))).toHaveLength(1);
+				expect(queries.filter(query => PARTS_RENAME.test(query))).toHaveLength(1);
 				expect((await db.row(file))?.content).toBe(body);
 				const refs = await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [file]);
 				expect(refs.map(row => String(row.sha256))).toEqual([sha256(named)]);
@@ -1681,7 +1680,7 @@ describe("session blobs in the SQL session storage", () => {
 				expect((await db.row(file))?.content).toBe("");
 				// The swap ran (its look at the staged parts), and renamed nothing.
 				expect(queries.filter(query => /AS len FROM \S*_parts WHERE path = /.test(query))).toHaveLength(1);
-				expect(queries.filter(query => /^UPDATE \S*_parts SET path\b/.test(query))).toEqual([]);
+				expect(queries.filter(query => PARTS_RENAME.test(query))).toEqual([]);
 			});
 
 			// A copy (`copyTranscript`, as a session's subagent transcripts are copied to a fork) appends the source's
@@ -2865,7 +2864,9 @@ describe("session blobs in the SQL session storage", () => {
 						wrap: client => {
 							gate = gatedClient(
 								deadlockLog(client, deadlocks),
-								new RegExp(`^SELECT path FROM \\S*\\b${db.table}\\b WHERE path IN \\(.*FOR UPDATE$`),
+								new RegExp(
+									`^SELECT path(?:, mtime_ms)? FROM \\S*\\b${db.table}\\b${FORCED} WHERE path IN \\(.*FOR UPDATE$`,
+								),
 								"after",
 							);
 							return gate.client;
@@ -3161,7 +3162,9 @@ describe("session blobs in the SQL session storage", () => {
 						wrap: client => {
 							gate = gatedClient(
 								client,
-								new RegExp(`^SELECT path FROM \\S*\\b${db.table} WHERE path IN \\(.* FOR UPDATE$`),
+								new RegExp(
+									`^SELECT path(?:, mtime_ms)? FROM \\S*\\b${db.table}${FORCED} WHERE path IN \\(.* FOR UPDATE$`,
+								),
 							);
 							return gate.client;
 						},

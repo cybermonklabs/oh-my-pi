@@ -419,15 +419,34 @@ interface DialectQueries {
 	deleteRow: Statement;
 	/** Whether `path` has any parts, read without locking. */
 	hasParts: Statement;
+	/**
+	 * Delete every part of `@path`. On MySQL and MariaDB with the parts'
+	 * primary key forced, as in {@link deleteRowsOf}: MySQL 8.4 planned this
+	 * statement as a scan of every part once purge had a backlog of the path's
+	 * deleted parts (a full write replaces them all), and MariaDB 11.8 did so
+	 * when the path held most of the parts; either scan locked every part of
+	 * every session until COMMIT.
+	 */
 	deleteParts: Statement;
 	/**
 	 * Delete the session rows of `count` paths, bound as `@p0` to
 	 * `@p<count - 1>`, and exactly those rows' parts, each by its key: the
 	 * rows under a directory that its delete locked (on SQLite read, inside
-	 * `BEGIN IMMEDIATE`, where no other writer runs). PostgreSQL and MySQL
-	 * delete them in one statement, SQLite in two. A row another client
-	 * commits under the directory after the delete's lock is none of these:
-	 * it keeps its row, its parts, its id row and its references.
+	 * `BEGIN IMMEDIATE`, where no other writer runs). PostgreSQL deletes them
+	 * in one statement, MySQL and SQLite in two, the parts first. On MySQL and
+	 * MariaDB each is a DELETE of one table with the table's primary key
+	 * forced: MySQL 8.4 forces it on a DELETE of one table by the optimizer
+	 * hint `INDEX(<table> PRIMARY)`, MariaDB 11.8, which reads no optimizer
+	 * hint, by FORCE INDEX in the multi-table form, which the statement takes
+	 * there by MariaDB's executable comments (see `forcedDelete` in
+	 * {@link buildQueries}). Each row this delete removes lowers InnoDB's
+	 * estimate of the table's rows at once, so after most rows of the table
+	 * MySQL 8.4 planned a statement of the last 100 keys, which joined the
+	 * parts, as a scan of the whole session table, and MariaDB 11.8 planned a
+	 * DELETE of 100 rows of a table of 400 so; either scan locked every row of
+	 * every session until COMMIT. A row another client commits under the
+	 * directory after the delete's lock is none of these: it keeps its row,
+	 * its parts, its id row and its references.
 	 */
 	deleteRowsOf(count: number): Statement[];
 	/**
@@ -459,9 +478,23 @@ interface DialectQueries {
 	 * so the range starts at `@stem`. For the same reason MySQL and MariaDB
 	 * compare the prefix as bytes: MariaDB 11.8 finds no such path by
 	 * `substr(path, 1, n) = @dir`, as a key range from `@dir` in PAD SPACE
-	 * order would not. A part whose row another client commits before this
-	 * statement keeps its row, so it stays; one it commits after is not in
-	 * the statement's view.
+	 * order would not. On PostgreSQL and SQLite a part whose row another
+	 * client commits before this statement keeps its row, so it stays; one it
+	 * commits after is not in the statement's view. MySQL and MariaDB read the
+	 * session row of each part the range finds with the same meaning, by a
+	 * scalar subquery, `(SELECT COUNT(*) …) = 0`, with the parts' primary key
+	 * forced as in {@link deleteRowsOf}. The check stays although the delete
+	 * has removed every session row it locked under `@dir`: at READ COMMITTED
+	 * the lock takes no gap, so another client can commit a new row under
+	 * `@dir`, and its parts, before this statement. MySQL 8.4 planned every
+	 * form of the check that it turns into a join (a LEFT JOIN, a NOT EXISTS,
+	 * with or without NO_SEMIJOIN) as a scan of every part once purge had a
+	 * backlog of deleted parts in the range (InnoDB's estimate of the range
+	 * counts them, the table's statistics do not), and MariaDB 11.8 planned
+	 * the range so when it held most of the parts; either scan locked every
+	 * part of every session until COMMIT. A scalar subquery is never made a
+	 * join, so on MySQL the statement stays a DELETE of one table, whose key
+	 * the hint forces.
 	 */
 	deleteStagedUnder: Statement;
 	/**
@@ -473,7 +506,10 @@ interface DialectQueries {
 	 * finds two paths equal, can never reach another path's parts. A staging
 	 * name has a digit after `@low`, and a "-" after the epoch `@high` ends
 	 * with, both above the space, so MySQL's PAD SPACE orders these names as
-	 * code-point order does.
+	 * code-point order does. On MySQL and MariaDB the primary key is forced
+	 * as in {@link deleteRowsOf}, for the same reasons: MySQL 8.4 planned this
+	 * statement as a scan of every part after a large delete of a path's
+	 * staging parts, and MariaDB 11.8 when they were most of the parts.
 	 */
 	deleteStaging: Statement;
 	/** Whether {@link deleteStaging} would find any part, read without locking. */
@@ -483,6 +519,15 @@ interface DialectQueries {
 	/** Insert a part; on SQLite with a rowid from `@now` (see {@link partRowids}). */
 	insertPart: Statement;
 	renameRow: Statement;
+	/**
+	 * Move every part of `@src` to `@dst`: a rename's, and a staged write's
+	 * swap of its staging parts. On MySQL and MariaDB with the parts' primary
+	 * key forced by FORCE INDEX, which an UPDATE of one table names on both:
+	 * MySQL 8.4 planned this statement as a scan of the whole key when `@src`
+	 * held most of the parts, or after a large delete of them that purge had
+	 * not yet removed, and the scan locked every part of every session until
+	 * COMMIT.
+	 */
 	renameParts: Statement;
 	exists: Statement;
 	/**
@@ -618,6 +663,11 @@ interface DialectQueries {
 	lockBlobs(count: number, exclusive: boolean): Statement;
 	/** Blob rows created before `@before` that no reference row names, with their sizes. */
 	sweepCandidates: Statement;
+	/**
+	 * Of `count` hashes, bound as `@h0` to `@h<count - 1>`, the ones whose rows were created before `@before`, read
+	 * without a lock: the sweep's read of its locked rows' ages (see `#createdBefore`).
+	 */
+	blobsCreatedBefore(count: number): Statement;
 	/** MySQL and MariaDB: the server's `max_allowed_packet`, which bounds the blob an insert can carry. */
 	maxPacket: Statement | undefined;
 	/**
@@ -633,15 +683,10 @@ interface DialectQueries {
 	/** The references of `count` paths (path and hash), bound as `@p0` to `@p<count - 1>`. */
 	refsOf(count: number): Statement;
 	/**
-	 * Of `count` hashes, the ones a reference row names, read without a lock: a delete's on PostgreSQL and SQLite
-	 * (MySQL's is {@link referencedOne}), and a marked `gc`'s check of its local blob files on every dialect.
+	 * Of `count` hashes, the ones a reference row names, read without a lock: the sweep's and a delete's record's
+	 * check (see `#unreferenced`), and a marked `gc`'s check of its local blob files on every dialect.
 	 */
 	referenced(count: number): Statement;
-	/**
-	 * MySQL: whether a reference row names `@h`, read with a shared lock through the `sha256` index, so it sees
-	 * the latest commits, and locks only the first entry of `@h` (or, with none, the gap where it would be).
-	 */
-	referencedOne: Statement | undefined;
 	/** Drop the reference of `@path` to `@sha256`. */
 	deleteRef: Statement;
 	/**
@@ -701,7 +746,22 @@ interface DialectQueries {
 	 * `@dir_end`, with the prefix compared as bytes too. A compare as bytes is
 	 * no key range, and an `OR` with no key range on one side scans the whole
 	 * session table, on MySQL and MariaDB locking every row and gap until
-	 * COMMIT. The rows it returns are the only ones the delete takes.
+	 * COMMIT. With both sides key ranges the optimizer can still choose that
+	 * scan by cost: InnoDB's estimate of the range counts the deleted rows its
+	 * purge has not removed yet, which the table's statistics leave out, so
+	 * after a large delete under the directory a scan of the whole primary key
+	 * looks cheaper. So on MySQL and MariaDB the statement with `under` names
+	 * `FORCE INDEX (PRIMARY)`, which takes a scan of the table out of the
+	 * optimizer's choices, and reads `mtime_ms` beside the key, which takes
+	 * out a scan of the whole key: FORCE INDEX still allows that scan when the
+	 * key alone answers the read, and with `path` alone read MySQL 8.4
+	 * planned the lock so for a session table of a single row, every time.
+	 * The key's range is then the only plan left. A long `IN` list beside the
+	 * range did the same: with 3,800 listed keys, all under the directory,
+	 * MySQL 8.4 planned the statement that read `path` alone as a scan of the
+	 * whole key, hinted or not. So with `under` the caller names no path the
+	 * directory's range takes already, and with `count` 0 the statement has
+	 * no `IN` at all. The rows it returns are the only ones the delete takes.
 	 */
 	lockSessionRowsForWrite: ((count: number, under: boolean) => Statement) | undefined;
 	/** MySQL: the paths of `count` paths that have a session row, read without a lock. */
@@ -854,7 +914,14 @@ interface SpendQueries {
 	 * spend row takes first, so the read sees the last committed row.
 	 */
 	rowsOf(count: number): Statement;
-	/** Delete the rows of `count` paths, bound as `@p0` to `@p<count - 1>`. */
+	/**
+	 * Delete the rows of `count` paths, bound as `@p0` to `@p<count - 1>`,
+	 * by their keys. On MySQL and MariaDB the table's primary key is forced,
+	 * as for {@link DialectQueries.deleteRowsOf}: with most spend rows under
+	 * a deleted directory MySQL 8.4 and MariaDB 11.8 planned the statement as
+	 * a scan of the spend table, which at REPEATABLE READ locked every spend
+	 * row until COMMIT.
+	 */
 	deleteOf(count: number): Statement;
 	/**
 	 * `readSpend` of `count` paths, bound as `@p0` to `@p<count - 1>`: each
@@ -1705,6 +1772,19 @@ class ClaimUnconfirmedError extends StoreError {
 			cause: claimError,
 		});
 		this.name = "ClaimUnconfirmedError";
+	}
+}
+
+/**
+ * MySQL and MariaDB: a lock of a blob row taken with no read before found
+ * no row, so at REPEATABLE READ it locked the gap where the row was (see
+ * `#lockBlobRows`). Thrown at once, so the transaction ends and its locks
+ * with it; the caller runs again without `hashes` (`#withBlobRows`). Never
+ * leaves the store.
+ */
+class BlobRowGone extends StoreError {
+	constructor(readonly hashes: readonly string[]) {
+		super(`SqlSessionStorage: ${hashes.length} blob row(s) went before their lock`);
 	}
 }
 
@@ -3165,6 +3245,16 @@ function buildQueries(
 	const nextRowid =
 		`CASE WHEN coalesce(max(rowid), 0) < ${SQLITE_MAX_ROWID} ` +
 		"THEN max(coalesce(max(rowid), 0) + 1, CAST(@now AS INTEGER) * 1024) END";
+	// The head of a DELETE of `relation` alone (named `relationName` in the statement) that MySQL and MariaDB read by
+	// its primary key alone, whatever the row estimates (see DialectQueries.deleteRowsOf). MySQL 8.4 forces the key of a
+	// DELETE of one table only by the optimizer hint `INDEX(<table> PRIMARY)`, and planned the multi-table form with
+	// FORCE INDEX as a scan; MariaDB 11.8 reads no optimizer hint and forces the key only in the multi-table form, which
+	// its executable comments `/*M! … */` make of the statement while MySQL skips them as comments. That form names
+	// `relation` itself, so a subquery names it as `relation` on both. Elsewhere a plain DELETE.
+	const forcedDelete = (relation: string, relationName: string): string =>
+		mysql
+			? `DELETE /*+ INDEX(${relationName} PRIMARY) */ /*M! ${relation} */ FROM ${relation} /*M! FORCE INDEX (PRIMARY) */`
+			: `DELETE FROM ${relation}`;
 	// The session rows of `count` locked paths and exactly their parts, by their keys (DialectQueries.deleteRowsOf).
 	const deleteRowsOf = (count: number): Statement[] => {
 		if (adapter === "postgres") {
@@ -3175,27 +3265,20 @@ function buildQueries(
 				),
 			];
 		}
-		if (adapter === "mysql") {
-			return [
-				sql(
-					`DELETE r, p FROM ${table} AS r LEFT JOIN ${parts} AS p ON p.path = r.path ` +
-						`WHERE r.path IN (${inList("p", count)})`,
-				),
-			];
-		}
 		return [
-			sql(`DELETE FROM ${parts} WHERE path IN (${inList("p", count)})`),
-			sql(`DELETE FROM ${table} WHERE path IN (${inList("p", count)})`),
+			sql(`${forcedDelete(parts, `${name}_parts`)} WHERE path IN (${inList("p", count)})`),
+			sql(`${forcedDelete(table, name)} WHERE path IN (${inList("p", count)})`),
 		];
 	};
-	// The parts under `@dir` that have no session row (DialectQueries.deleteStagedUnder).
+	// The parts under `@dir` that have no session row (DialectQueries.deleteStagedUnder). On MySQL and MariaDB the check
+	// is a scalar subquery, which MySQL never makes a join, so the statement stays a DELETE of one table there.
 	const deleteStagedUnder = {
 		postgres:
 			`DELETE FROM ${parts} AS p WHERE ${underDirectory("p.path")} ` +
 			`AND NOT EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = p.path)`,
 		mysql:
-			`DELETE p FROM ${parts} AS p LEFT JOIN ${table} AS r ON r.path = p.path ` +
-			`WHERE ${underDirectory("p.path")} AND r.path IS NULL`,
+			`${forcedDelete(parts, `${name}_parts`)} WHERE ${underDirectory("path")} ` +
+			`AND (SELECT COUNT(*) FROM ${table} AS r WHERE r.path = ${parts}.path) = 0`,
 		sqlite:
 			`DELETE FROM ${parts} WHERE ${underDirectory("path")} ` +
 			`AND NOT EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = ${parts}.path)`,
@@ -3431,12 +3514,14 @@ function buildQueries(
 		),
 		deleteRow: sql(`DELETE FROM ${table} WHERE path = @path`),
 		hasParts: sql(`SELECT 1 AS found FROM ${parts} WHERE path = @path LIMIT 1`),
-		deleteParts: sql(`DELETE FROM ${parts} WHERE path = @path`),
+		deleteParts: sql(`${forcedDelete(parts, `${name}_parts`)} WHERE path = @path`),
 		deleteRowsOf,
 		sessionRowsUnder:
 			adapter === "sqlite" ? sql(`SELECT path FROM ${table} WHERE ${underDirectory("path")}`) : undefined,
 		deleteStagedUnder: sql(deleteStagedUnder),
-		deleteStaging: sql(`DELETE FROM ${parts} WHERE path >= @low AND path < @high AND ${startsWith("path", "@low")}`),
+		deleteStaging: sql(
+			`${forcedDelete(parts, `${name}_parts`)} WHERE path >= @low AND path < @high AND ${startsWith("path", "@low")}`,
+		),
 		hasStaging: sql(
 			`SELECT 1 AS found FROM ${parts} WHERE path >= @low AND path < @high AND ${startsWith("path", "@low")} LIMIT 1`,
 		),
@@ -3452,7 +3537,7 @@ function buildQueries(
 		renameRow: sql(
 			`UPDATE ${table} SET path = @dst, mtime_ms = @mtime WHERE path = @src${mysql ? "" : " RETURNING path"}`,
 		),
-		renameParts: sql(`UPDATE ${parts} SET path = @dst WHERE path = @src`),
+		renameParts: sql(`UPDATE ${parts}${mysql ? " FORCE INDEX (PRIMARY)" : ""} SET path = @dst WHERE path = @src`),
 		exists: sql(`SELECT path FROM ${table} WHERE path = @path`),
 		updateTitle: sql(
 			`UPDATE ${table} SET title = @title, title_source = @title_source, title_updated_at = @title_updated_at, ` +
@@ -3621,6 +3706,8 @@ function buildQueries(
 			`SELECT b.sha256 AS sha256, b.byte_len AS byte_len FROM ${blobs} AS b WHERE b.created_ms < @before ` +
 				`AND NOT EXISTS (SELECT 1 FROM ${refs} AS r WHERE r.sha256 = b.sha256)`,
 		),
+		blobsCreatedBefore: count =>
+			sql(`SELECT sha256 FROM ${blobs} WHERE sha256 IN (${inList("h", count)}) AND created_ms < @before`),
 		// Not through `sql`, which reads `@name` as a bound value.
 		maxPacket: mysql ? { sql: "SELECT @@max_allowed_packet AS max_packet", params: [] } : undefined,
 		createRefsTable: mysql
@@ -3636,7 +3723,6 @@ function buildQueries(
 		),
 		refsOf: count => sql(`SELECT sha256, path FROM ${refs} WHERE path IN (${inList("p", count)})`),
 		referenced: count => sql(`SELECT DISTINCT sha256 FROM ${refs} WHERE sha256 IN (${inList("h", count)})`),
-		referencedOne: mysql ? sql(`SELECT sha256 FROM ${refs} WHERE sha256 = @h LIMIT 1 LOCK IN SHARE MODE`) : undefined,
 		deleteRef: sql(`DELETE FROM ${refs} WHERE path = @path AND sha256 = @sha256`),
 		danglingRefs: sql(
 			`SELECT r.path AS path, r.sha256 AS sha256 FROM ${refs} AS r ` +
@@ -3720,11 +3806,20 @@ function buildQueries(
 				? undefined
 				: (count, under) =>
 						sql(
-							`SELECT path FROM ${table} WHERE path IN (${inList("p", count)})` +
-								// The rows under `@dir`, the only ones the directory delete takes: those whose prefix is
-								// exactly `@dir`, by the directory's range (on PostgreSQL of `path COLLATE "C"`), so the lock
-								// reads and locks only those rows (on MySQL and MariaDB, and the gaps around them).
-								(under ? ` OR (${underDirectory("path")})` : "") +
+							// MySQL and MariaDB: the directory's range by the primary key whatever the row estimates, as a
+							// scan of the whole key would lock every row of the table: FORCE INDEX takes out a scan of the
+							// table and `mtime_ms`, which only the row holds, a scan of the key alone (see
+							// DialectQueries.lockSessionRowsForWrite).
+							`SELECT path${under && mysql ? `, mtime_ms FROM ${table} FORCE INDEX (PRIMARY)` : ` FROM ${table}`}` +
+								" WHERE " +
+								[
+									// The paths named beside the directory, if any (never `IN ()`, which no dialect accepts).
+									...(count > 0 ? [`path IN (${inList("p", count)})`] : []),
+									// The rows under `@dir`, the only ones the directory delete takes: those whose prefix is
+									// exactly `@dir`, by the directory's range (on PostgreSQL of `path COLLATE "C"`), so the
+									// lock reads and locks only those rows (on MySQL and MariaDB, and the gaps around them).
+									...(under ? [`(${underDirectory("path")})`] : []),
+								].join(" OR ") +
 								" ORDER BY path FOR UPDATE",
 						),
 		sessionRowsOf: mysql
@@ -3863,7 +3958,7 @@ function buildQueries(
 						`f.mtime_ms AS mtime_ms FROM ${spends} AS s LEFT JOIN ${table} AS f ON f.path = s.path ` +
 						`WHERE s.path IN (${inList("p", count)})`,
 				),
-			deleteOf: count => sql(`DELETE FROM ${spends} WHERE path IN (${inList("p", count)})`),
+			deleteOf: count => sql(`${forcedDelete(spends, `${name}_spend`)} WHERE path IN (${inList("p", count)})`),
 			read: count =>
 				sql(
 					"SELECT f.path AS path, f.byte_len AS byte_len, f.mtime_ms AS mtime_ms, s.summary AS summary, " +
@@ -10692,7 +10787,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * that have no session row, then delete each blob row created before
 	 * `beforeMs` that no reference names and `referenced` (the hashes gc found
 	 * named in any session's transcript) lacks, as a session delete does (see
-	 * {@link #deleteOrphans}). Without `apply`, only counts.
+	 * {@link #deleteOrphans}). The age is the row's own, read under the
+	 * sweep's lock, not the one the sweep found when it chose its candidates:
+	 * a row another collector deleted and a store landed again since is as
+	 * new as that store (see {@link #createdBefore}). Without `apply`, only
+	 * counts.
 	 */
 	async sweepBlobs(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep> {
 		await this.awaitOpening();
@@ -10704,16 +10803,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const byHash = new Map<string, string[]>();
 			for (const row of dangling) byHash.set(row.sha256, [...(byHash.get(row.sha256) ?? []), row.path]);
 			for (const batch of batches([...byHash.keys()].sort(), BLOB_READ_BATCH)) {
-				await this.#fencedTransaction("blob.sweep", [], async transaction => {
+				await this.#withBlobRows("blob.sweep", batch, async (transaction, live) => {
 					const look = this.#q.sessionRowsOf;
 					if (look) {
-						await this.#dropDanglingRefs(transaction, look, batch, byHash);
+						await this.#dropDanglingRefs(transaction, look, live, byHash);
 						return;
 					}
 					// PostgreSQL's delete looks for the session row itself (see deleteDanglingRef); SQLite runs one
 					// writer at a time.
-					await this.#lockBlobRows(transaction, [], batch);
-					for (const sha256 of batch) {
+					await this.#lockBlobRows(transaction, [], live);
+					for (const sha256 of live) {
 						for (const path of byHash.get(sha256) ?? []) {
 							await run(transaction, this.#q.deleteDanglingRef, { path, sha256 });
 						}
@@ -10734,16 +10833,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		for (const batch of batches([...sizes.keys()], BLOB_READ_BATCH)) {
 			let deleted: string[] = [];
-			await this.#fencedTransaction("blob.sweep", [], async transaction => {
-				// The candidates' rows and their parts' rows, in one pass, before any reference goes.
-				const locked = await this.#lockBlobRows(
-					transaction,
-					[],
-					[...batch, ...(await this.#partsOf(transaction, batch))],
-				);
+			// The candidates' parts, read before the transaction, so that inside it the blob rows are locked before its
+			// first read without a lock (see #createdBefore), all in one pass. Only a parent's own insert writes its part
+			// list.
+			const parts: string[] = [];
+			for (const group of batches(
+				batch.map(hash => `${BLOB_PARTS_PATH}${hash}`),
+				BLOB_READ_BATCH,
+			)) {
+				const query = this.#q.refsOf(group.length);
+				const rows = (await this.#exclusive(() =>
+					this.#readOne("blob.sweep", query, listValues("p", group)),
+				)) as RefRow[];
+				parts.push(...rows.map(row => row.sha256));
+			}
+			await this.#withBlobRows("blob.sweep", [...batch, ...parts], async (transaction, live) => {
+				// The candidates' rows and their parts' rows, in one pass, with no read before, and before any reference
+				// goes. Only the rows this pass took, and of those only the ones its first read without a lock finds
+				// created before the cutoff, are judged (see #createdBefore and #deleteOrphans).
+				const held = await this.#lockBlobRows(transaction, [], live, false);
+				const old = await this.#createdBefore(transaction, [...held], beforeMs);
 				deleted = await this.#deleteOrphans(
 					transaction,
-					batch.filter(hash => locked.has(hash)),
+					batch.filter(hash => old.has(hash)),
+					held,
+					old,
 				);
 			});
 			for (const hash of deleted) {
@@ -10894,6 +11008,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const fences = this.#fencesOf(paths);
 		await this.#awaitClaims(fences);
 		const there = under ? undefined : await this.#sessionRowsThere("remove", paths);
+		let taken: string[] = [];
 		await this.#fencedTransaction("remove", fences, async transaction => {
 			// Every session row first, in path order, those under `dir` with them (see #lockSessionRowsForWrite);
 			// all their locks are then held before the first parts look (see #deleteParts).
@@ -10945,12 +11060,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (this.#ids) await this.#deleteGoneIdRows(transaction, ordered, under, locked, present);
 			// The spend rows of the paths whose session rows this delete took, by their keys.
 			if (this.#spend) await this.#deleteSpendRows(transaction, [...owned, ...lockedUnder]);
-			// Then the blobs the deleted sessions left with no reference: their rows are locked before their
-			// references go. The references read are those of the paths whose rows this delete took, and no other
-			// path's. They are kept and recorded, never deleted here: this transaction can read the index, not the
-			// transcripts a hash may still be named in (see #keepOrphans).
-			await this.#keepOrphans(transaction, await this.#takeRefs(transaction, [...owned, ...lockedUnder]));
+			// Then the references of the paths whose rows this delete took, and no other path's, the rows of the
+			// blobs they name locked exclusive first (see #takeRefs). Those blobs are kept, never deleted here: this
+			// transaction can read the index, not the transcripts a hash may still be named in (see #keepOrphans).
+			taken = await this.#takeRefs(transaction, [...owned, ...lockedUnder]);
 		});
+		await this.#keepAfter("remove", taken);
 	}
 
 	/**
@@ -11121,6 +11236,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		fences: readonly LeaseFence[],
 	): Promise<void> {
 		const there = await this.#sessionRowsThere("move", [src, dst]);
+		let replaced: string[] = [];
 		await this.#fencedTransaction("move", fences, async transaction => {
 			this.#wrote(src);
 			this.#wrote(dst);
@@ -11167,15 +11283,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// transaction's first read, and every write that adds a path's references takes its row first (the
 			// open-time write-back aside, which adds what the transcript names already), so the read misses none.
 			const moving = (await this.#refsOf(transaction, [src])).map(row => row.sha256);
-			const replaced = await this.#takeRefs(transaction, [dst], moving);
+			replaced = await this.#takeRefs(transaction, [dst], moving);
 			for (const sha256 of moving) {
 				await run(transaction, this.#q.deleteRef, { path: src, sha256 });
 				await run(transaction, this.#q.insertRef, { path: dst, sha256 });
 			}
-			// A rename over a destination takes that session's references, and the blobs they named are kept and
-			// recorded, as a delete's are: the same door onto the same hazard (see #keepOrphans).
-			await this.#keepOrphans(transaction, replaced);
 		});
+		// A rename over a destination takes that session's references, and the blobs they named are kept and
+		// recorded, as a delete's are: the same door onto the same hazard (see #keepOrphans).
+		await this.#keepAfter("move", replaced);
 	}
 
 	/**
@@ -11253,12 +11369,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * it locked, and the caller changes only those. Otherwise (PostgreSQL, and
 	 * MySQL with `under`) it answers, as `locked`, every row it locked, and no
 	 * `present`: the caller changes every path. On MySQL and MariaDB the rows under the directory are read
-	 * by the directory's key range (see
+	 * by the directory's key range, with the primary key forced (see
 	 * {@link DialectQueries.lockSessionRowsForWrite}): the lock takes those
 	 * rows, the gaps between them and the gaps at either end of the range, up
 	 * to the nearest row outside it (MariaDB locks the first row past the
-	 * range too), and no other row or gap. PostgreSQL locks no gap.
-	 * Elsewhere nothing is answered; SQLite runs one writer at a time.
+	 * range too), and no other row or gap. PostgreSQL locks no gap. With
+	 * `under` the statement names only the paths outside the directory: the
+	 * range takes the rest. Elsewhere nothing is answered; SQLite runs one
+	 * writer at a time.
 	 */
 	async #lockSessionRowsForWrite(
 		transaction: SqlSessionStorageTransaction,
@@ -11270,8 +11388,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (!lock) return { present: undefined, locked: [] };
 		const ordered = [...new Set(paths)].sort();
 		if (!there || under) {
-			const rows = (await run(transaction, lock(ordered.length, under !== undefined), {
-				...listValues("p", ordered),
+			// With `under`, a path under its directory is not named: the directory's range reads and locks it already
+			// (`startsWith` is the test the delete splits its paths by), and on MySQL a long list of such keys beside
+			// the range made the forced read a scan of the whole key (see DialectQueries.lockSessionRowsForWrite).
+			const named = under ? ordered.filter(path => !path.startsWith(under.dir)) : ordered;
+			const rows = (await run(transaction, lock(named.length, under !== undefined), {
+				...listValues("p", named),
 				...under,
 			})) as PathRow[];
 			return { present: undefined, locked: rows };
@@ -11299,8 +11421,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * MySQL and MariaDB: drop the references of `batch`'s blobs from the
 	 * paths `byHash` lists for each, paths that had no session row when the
 	 * sweep read them. The blobs' rows are locked exclusive first, with no
-	 * read before the locks (see {@link #lockBlobRows}); only then are the
-	 * paths' session rows (by `look`) and references read, without a lock.
+	 * read before the locks (see {@link #lockBlobRows}; a row that went since
+	 * runs the transaction again without it, see {@link #withBlobRows}: a
+	 * blob loses its row only once no reference names it, so it has none to
+	 * drop); only then are the paths' session rows (by `look`) and references
+	 * read, without a lock.
 	 * Those reads are the transaction's first consistent read, so its
 	 * REPEATABLE READ snapshot is taken after the locks. Every write that
 	 * adds, moves or deletes a reference to one of these blobs takes the
@@ -11375,9 +11500,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * SQLite runs one write at a time, and only reads which rows there are.
 	 * Without `look`, every key is locked with no read before, for a caller
 	 * whose first consistent read must come after the locks (see
-	 * {@link #dropDanglingRefs}); its keys are rows a reference named when it
-	 * read them, and a key whose row went since locks only the gap where the
-	 * row was, keeping out an insert of a blob there until this commits.
+	 * {@link #dropDanglingRefs}, {@link sweepBlobs} and {@link #keepAfter});
+	 * its keys are rows that were there when it read them, but a sweep may
+	 * have taken one since. On MySQL and MariaDB at REPEATABLE READ the lock
+	 * of a key whose row went finds no row and, once purge has removed the
+	 * entry the sweep marked deleted, locks the gap where the row was, from
+	 * the row before it to the row after it: an insert of any blob whose hash
+	 * sorts into that gap, one no transaction here names, would wait for this
+	 * transaction to end (a sweep between a delete and its record made an
+	 * unrelated blob insert run out its lock wait in the record). So on MySQL
+	 * and MariaDB the lock that finds no row throws {@link BlobRowGone} before
+	 * any other statement: the transaction rolls back, which ends that gap
+	 * lock one round trip after it was taken, and the caller runs it again
+	 * without the key ({@link #withBlobRows}). It throws at READ COMMITTED
+	 * too, where the lock of a missing key takes no gap and the transaction
+	 * could go on without the key: the store does not read the session's
+	 * isolation level (the server's default or the client's setting decides
+	 * it), and the throw costs one more transaction, only in the race above.
+	 * PostgreSQL locks nothing for a missing row, and such a key is left out.
 	 */
 	async #lockBlobRows(
 		transaction: SqlSessionStorageTransaction,
@@ -11407,6 +11547,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					listValues("h", group),
 				)) as HashRow[];
 				for (const row of rows) locked.add(row.sha256);
+				// One key per statement here: a key this did not lock has no row, and at REPEATABLE READ its gap is
+				// locked; at READ COMMITTED too the transaction runs again without it (see above).
+				const gone = look || this.#adapter !== "mysql" ? [] : group.filter(hash => !locked.has(hash));
+				if (gone.length > 0) throw new BlobRowGone(gone);
 				group = [];
 			};
 			for (const hash of batch) {
@@ -11421,28 +11565,91 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Delete each blob row of `locked` (rows {@link #lockBlobRows} locked in
-	 * this transaction, with their parts) that no reference names any more,
-	 * with the parts of a parted one; answers the hashes deleted. Every write
-	 * that adds a reference to one of them has committed before the lock was
-	 * granted, or locks it after this commits, so the read of the references
-	 * sees each one that committed (PostgreSQL reads at each statement's
-	 * start; MySQL reads the references with a shared lock, so it sees the
-	 * latest); a write that locks after this commits finds the row gone and
-	 * lands it again. The parts' rows were locked in the same pass as their
-	 * parents, so taking their references locks nothing new. MySQL reads one
-	 * hash per statement, its first entry in the `sha256` index: a read of
-	 * several hashes, or of all of one hash's entries, locks next-key ranges
-	 * (or, on a small table, scans the primary key) into other blobs'
-	 * entries, which other transactions change under their own blob locks.
-	 * This one's row lock alone keeps every reference to it from changing.
+	 * Run `work` in a write transaction of its own, as `operation` and under
+	 * no session's fence, over `keys`: blob rows it locks with no read before
+	 * (see {@link #lockBlobRows}). When a key's row has gone, which on MySQL
+	 * and MariaDB ends the transaction at its lock ({@link BlobRowGone}),
+	 * `work` runs again in a new one with the keys whose rows are left, and so
+	 * at most once more per key.
 	 */
-	async #deleteOrphans(transaction: SqlSessionStorageTransaction, locked: readonly string[]): Promise<string[]> {
+	async #withBlobRows(
+		operation: PgOperation,
+		keys: readonly string[],
+		work: (transaction: SqlSessionStorageTransaction, live: readonly string[]) => Promise<void>,
+	): Promise<void> {
+		const gone = new Set<string>();
+		for (;;) {
+			const live = keys.filter(hash => !gone.has(hash));
+			try {
+				await this.#fencedTransaction(operation, [], transaction => work(transaction, live));
+				return;
+			} catch (err) {
+				if (!(err instanceof BlobRowGone) || err.hashes.every(hash => gone.has(hash))) throw err;
+				for (const hash of err.hashes) gone.add(hash);
+			}
+		}
+	}
+
+	/**
+	 * Delete each blob row of `locked` (rows {@link #lockBlobRows} locked
+	 * exclusive in this transaction, with their parts) that no reference names
+	 * any more, with the parts of a parted one; answers the hashes deleted.
+	 * Only the sweep deletes, and it locks those rows before its first read
+	 * without a lock, so {@link #unreferenced} sees every reference committed
+	 * before the locks; a write that locks after this commits finds the row
+	 * gone and lands it again.
+	 *
+	 * `held` is every row that lock pass took, the parts the sweep read for
+	 * its candidates with them, and `old` the ones of those its first read
+	 * without a lock found created before the cutoff. A row is judged, and
+	 * deleted, only when it is in `old`: a row a store landed again inside
+	 * the write grace, after another collector took the hash, is new whatever
+	 * directory that store writes from, and the age that counts is the row's
+	 * own in the table (see {@link #createdBefore}).
+	 *
+	 * A parent whose part list names a row outside `held` is left for the
+	 * next pass, with its parts and its part references: one whose row had
+	 * gone at an earlier attempt's lock and that a store landed again before
+	 * this attempt (see {@link #withBlobRows}), or one of a list landed after
+	 * the sweep read it. To take its part references the sweep would have to
+	 * lock that part now, after the parent, and a part can sort below its
+	 * parent: a write that holds the part and waits for the parent is then a
+	 * deadlock (MySQL and MariaDB answer 1213 and roll one of the two back,
+	 * the write as readily as the sweep). So the sweep asks for no lock after
+	 * the pass that took its rows, and nothing it holds is released early.
+	 * The parent keeps its row and its part references, and the next sweep,
+	 * which reads that list before it locks, takes the whole set in one pass.
+	 */
+	async #deleteOrphans(
+		transaction: SqlSessionStorageTransaction,
+		locked: readonly string[],
+		held: ReadonlySet<string>,
+		old: ReadonlySet<string>,
+	): Promise<string[]> {
 		if (locked.length === 0) return [];
-		const orphans = await this.#unreferenced(transaction, locked);
+		const unreferenced = await this.#unreferenced(transaction, locked);
+		if (unreferenced.length === 0) return [];
+		const lists = await this.#refsOf(
+			transaction,
+			unreferenced.map(hash => `${BLOB_PARTS_PATH}${hash}`),
+		);
+		const deferred = new Set(
+			lists.filter(row => !held.has(row.sha256)).map(row => row.path.slice(BLOB_PARTS_PATH.length)),
+		);
+		const orphans = unreferenced.filter(hash => !deferred.has(hash));
+		if (deferred.size > 0) {
+			logger.info("Left session blobs to the next sweep: their parts are not locked in this one", {
+				blobs: deferred.size,
+			});
+		}
 		if (orphans.length === 0) return [];
-		const partPaths = orphans.map(hash => `${BLOB_PARTS_PATH}${hash}`);
-		const parts = await this.#takeRefs(transaction, partPaths);
+		const parts = new Set<string>();
+		for (const row of lists) {
+			if (deferred.has(row.path.slice(BLOB_PARTS_PATH.length))) continue;
+			// Each part's row is held already, so this takes the reference with no lock of its own.
+			await run(transaction, this.#q.deleteRef, { path: row.path, sha256: row.sha256 });
+			parts.add(row.sha256);
+		}
 		for (const batch of batches(orphans, BLOB_READ_BATCH)) {
 			await run(transaction, this.#q.deleteBlobs(batch.length), listValues("h", batch));
 		}
@@ -11454,21 +11661,69 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		this.blobs.forget(orphans);
 		logger.info("Deleted session blobs no session names any more", { blobs: orphans.length });
-		return [...orphans, ...(await this.#deleteOrphans(transaction, parts))];
+		return [
+			...orphans,
+			...(await this.#deleteOrphans(
+				transaction,
+				[...parts].filter(hash => old.has(hash)),
+				held,
+				old,
+			)),
+		];
 	}
 
 	/**
-	 * Of `locked` (blob rows {@link #lockBlobRows} locked in this
-	 * transaction), the hashes no reference row names. Every write that adds
-	 * a reference to one of them has committed before the lock was granted,
-	 * or locks it after this commits, so this read sees each one that
-	 * committed (PostgreSQL reads at each statement's start; MySQL reads the
-	 * references with a shared lock, so it sees the latest). MySQL reads one
-	 * hash per statement, its first entry in the `sha256` index: a read of
-	 * several hashes, or of all of one hash's entries, locks next-key ranges
-	 * (or, on a small table, scans the primary key) into other blobs' entries,
-	 * which other transactions change under their own blob locks. This one's
-	 * row lock alone keeps every reference to it from changing.
+	 * Of `locked` (blob rows {@link #lockBlobRows} locked exclusive in this
+	 * transaction), the hashes whose rows were created before `beforeMs`,
+	 * read without a lock. The sweep chose its candidates from a read of its
+	 * own, before the transaction; between that read and these locks another
+	 * collector can delete a hash's row and a store of any directory land the
+	 * same hash again, with a `created_ms` of its own. That row is a blob a
+	 * session wrote within gc's write grace, whose references a write may
+	 * still be about to insert, so the sweep reads each locked row's age here
+	 * and judges none the table holds newer than the cutoff. It is the
+	 * transaction's first read without a lock, which on MySQL and MariaDB at
+	 * REPEATABLE READ fixes the snapshot after the locks (see
+	 * {@link #unreferenced}); PostgreSQL's READ COMMITTED gives the statement
+	 * every commit before it.
+	 */
+	async #createdBefore(
+		transaction: SqlSessionStorageTransaction,
+		locked: readonly string[],
+		beforeMs: number,
+	): Promise<Set<string>> {
+		const old = new Set<string>();
+		for (const batch of batches(locked, BLOB_READ_BATCH)) {
+			const rows = (await run(transaction, this.#q.blobsCreatedBefore(batch.length), {
+				...listValues("h", batch),
+				before: beforeMs,
+			})) as HashRow[];
+			for (const row of rows) old.add(row.sha256);
+		}
+		return old;
+	}
+
+	/**
+	 * Of `locked` (blob rows {@link #lockBlobRows} locked exclusive in this
+	 * transaction), the hashes no reference row names, read without a lock.
+	 * A blob's row orders this read against every write that changes its
+	 * references: a write that adds one holds the row shared (or inserted
+	 * it) until it commits, and a write that moves or deletes one holds the
+	 * row too, so once this transaction holds the row, each such write has
+	 * committed or waits for this one to end. Each caller locks the rows
+	 * before its first read without a lock (the sweep, see
+	 * {@link sweepBlobs}; a delete's record, see {@link #keepAfter}): on MySQL
+	 * and MariaDB at REPEATABLE READ that read fixes the snapshot after the
+	 * locks, so it holds every reference those writes left, and PostgreSQL's
+	 * level for the store's writes, READ COMMITTED, gives each statement every
+	 * commit before it.
+	 *
+	 * A locking read of the `sha256` index, as the delete's check was (`…
+	 * WHERE sha256 = ? LIMIT 1 LOCK IN SHARE MODE`, inside its transaction),
+	 * took at REPEATABLE READ on MySQL 8.4 and MariaDB 11.8 a next-key lock
+	 * whose gap ran past the blob's own entries: inserts of references to the
+	 * blob at a path before its first, and to the blobs whose hashes sort next
+	 * to it, waited for the delete's COMMIT.
 	 *
 	 * The answer is about the reference index alone, and the index is not
 	 * known to be complete: a transcript that names a hash in its bytes with
@@ -11478,30 +11733,58 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	async #unreferenced(transaction: SqlSessionStorageTransaction, locked: readonly string[]): Promise<string[]> {
 		const referenced = new Set<string>();
-		const one = this.#q.referencedOne;
-		if (one) {
-			for (const hash of [...locked].sort()) {
-				if ((await run(transaction, one, { h: hash })).length > 0) referenced.add(hash);
-			}
-		} else {
-			for (const batch of batches(locked, BLOB_READ_BATCH)) {
-				const rows = (await run(
-					transaction,
-					this.#q.referenced(batch.length),
-					listValues("h", batch),
-				)) as HashRow[];
-				for (const row of rows) referenced.add(row.sha256);
-			}
+		for (const batch of batches(locked, BLOB_READ_BATCH)) {
+			const rows = (await run(transaction, this.#q.referenced(batch.length), listValues("h", batch))) as HashRow[];
+			for (const row of rows) referenced.add(row.sha256);
 		}
 		return locked.filter(hash => !referenced.has(hash));
+	}
+
+	/**
+	 * After a delete or a replacing rename commits, keep and record
+	 * ({@link #keepOrphans}), in a transaction of its own, the blobs of
+	 * `taken` (the rows its transaction locked exclusive and took references
+	 * of) that no reference names now. It locks their rows exclusive with no
+	 * read before, so it waits for every write that holds one, and then its
+	 * first read without a lock sees each reference those writes left (see
+	 * {@link #unreferenced}). The delete's own transaction reads earlier (the
+	 * parts, ids and references of its rows), so on MySQL and MariaDB at
+	 * REPEATABLE READ its snapshot can hold a reference that a write deleted
+	 * before the delete took the blob's row; a locking read of that
+	 * reference, to see past the snapshot, made MariaDB 11.8 roll the delete
+	 * back and run it again (error 1020, under `innodb_snapshot_isolation`).
+	 * A row a sweep took between the two is skipped: on MySQL and MariaDB its
+	 * lock ends the transaction, which runs again without it (see
+	 * {@link #withBlobRows}), so the record holds no lock of the gap where the
+	 * row was. A process that ends
+	 * between the two leaves the rows kept and unrecorded: the record is a
+	 * candidate list, and the sweep finds a row no reference names by itself.
+	 */
+	async #keepAfter(operation: PgOperation, taken: readonly string[]): Promise<void> {
+		if (taken.length === 0) return;
+		try {
+			await this.#withBlobRows(operation, taken, async (transaction, live) => {
+				const locked = await this.#lockBlobRows(transaction, [], live, false);
+				await this.#keepOrphans(
+					transaction,
+					live.filter(hash => locked.has(hash)),
+				);
+			});
+		} catch (err) {
+			// The delete has committed and its blobs are kept: a record that fails costs a candidate, not the delete.
+			logger.warn("SqlSessionStorage could not record the blobs a delete kept; the delete stands", {
+				blobs: taken.length,
+				reason: toError(err).message,
+			});
+		}
 	}
 
 	/**
 	 * What a session delete does with the blobs it leaves with no reference
 	 * ({@link remove}, and the destination a rename overwrites, see
 	 * {@link #moveOnce}): keep every one of them, and record it in
-	 * `<table>_kept` in this same transaction, for a collection that runs
-	 * later and outside it.
+	 * `<table>_kept`, in a transaction right after the delete's (see
+	 * {@link #keepAfter}), for a collection that runs later and outside both.
 	 *
 	 * The decision a delete can make here is about the reference index alone
 	 * (see {@link #unreferenced}), and that index is not known to be
@@ -11571,11 +11854,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Record `kept` in `<table>_kept` inside the delete's transaction, behind
-	 * a savepoint, and answer whether the records went in. The record is a
-	 * candidate list for a later collection, never the guard: the blobs are
-	 * kept whatever happens here, and a row of bookkeeping that could fail an
-	 * unlink would be worse than no bookkeeping at all.
+	 * Record `kept` in `<table>_kept` inside {@link #keepAfter}'s transaction,
+	 * behind a savepoint, and answer whether the records went in. The record
+	 * is a candidate list for a later collection, never the guard: the blobs
+	 * are kept whatever happens here, and the delete has committed before
+	 * this starts, so no failure here undoes or fails a delete.
 	 *
 	 * What a failure does, in the shapes it comes in. Any of them pauses the
 	 * record for the next {@link KEPT_PAUSE_DELETES} keep attempts, so a fault
@@ -11587,28 +11870,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * never towards recording a row that is not there.
 	 * - A lock timeout or a conflict the store runs a write again for
 	 *   ({@link isLockTimeoutError}, {@link isRetryableConflict}) is thrown as
-	 *   it is. MySQL and MariaDB with `innodb_rollback_on_timeout` roll the
-	 *   whole transaction back on a timeout, so the delete's own statements
-	 *   may be gone with it: committing then would report a delete that did
-	 *   not happen. A retryable conflict the store runs again itself
-	 *   ({@link #retryConflicts}); a lock timeout it does not, so that delete
-	 *   fails and its CALLER must call again, which then runs without a
-	 *   record.
-	 * - Any other failure rolls back to the savepoint, which leaves the
-	 *   delete's own statements as they were (PostgreSQL would otherwise
-	 *   refuse every later statement of the transaction), and the delete
-	 *   commits as it would have.
+	 *   it is: MySQL and MariaDB with `innodb_rollback_on_timeout` roll the
+	 *   whole transaction back on a timeout. A retryable conflict the store
+	 *   runs again itself ({@link #retryConflicts}); a lock timeout ends the
+	 *   record's transaction, and {@link #keepAfter} logs it.
+	 * - Any other failure rolls back to the savepoint (PostgreSQL would
+	 *   otherwise refuse every later statement of the transaction), and the
+	 *   transaction commits without the record.
 	 * - A rollback to the savepoint that itself fails leaves a transaction
 	 *   whose state cannot be reasoned about, so the original error is thrown
-	 *   with both failures logged: the delete fails loudly rather than
-	 *   committing something unknown, and the attempt after it, with the
-	 *   record off, is an ordinary delete.
+	 *   with both failures logged, and the record's transaction rolls back.
 	 *
-	 * So the guarantee is bounded, and {@link #openKeptTable} exists to keep
-	 * the common cases out of here: a table that is hostile or misconfigured
-	 * in ways no start-up check can see (a trigger that rolls back, a
-	 * deferred constraint that fails at COMMIT after the savepoint was
-	 * released) can still fail a delete.
+	 * {@link #openKeptTable} keeps the common cases out of here.
 	 */
 	async #recordKept(transaction: SqlSessionStorageTransaction, kept: readonly string[]): Promise<boolean> {
 		const table = `${this.#table}_kept`;
@@ -11635,7 +11908,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.#keptPause = KEPT_PAUSE_DELETES;
 			const reason = toError(err).message;
 			if (isLockTimeoutError(err) || isRetryableConflict(err)) {
-				logger.warn("SqlSessionStorage stops recording the blobs a delete keeps; this delete did not happen", {
+				logger.warn("SqlSessionStorage stops recording the blobs a delete keeps; the delete stands", {
 					table,
 					blobs: kept.length,
 					reason,
@@ -11645,12 +11918,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			try {
 				await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_kept");
 			} catch (rollbackErr) {
-				logger.warn("SqlSessionStorage could not undo its record of the blobs a delete kept; the delete fails", {
-					table,
-					blobs: kept.length,
-					reason,
-					rollback: toError(rollbackErr).message,
-				});
+				logger.warn(
+					"SqlSessionStorage could not undo its record of the blobs a delete kept; the record rolls back",
+					{
+						table,
+						blobs: kept.length,
+						reason,
+						rollback: toError(rollbackErr).message,
+					},
+				);
 				throw err;
 			}
 			logger.warn("SqlSessionStorage could not record the blobs a delete kept; the blobs are kept all the same", {
