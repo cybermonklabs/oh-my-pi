@@ -37,6 +37,49 @@ esac
 home=/scratch/home-$who tmp=/scratch/tmp-$who fold=/scratch/fold/tmp-$who
 mkdir -p "$home" "$tmp"
 [ "$who" = uid1000 ] && chown 1000:1000 "$home" "$tmp"
+# Every directory above the workspace open to every user to search, as host.sh opens the host's.
+# The image's /home/runner (useradd -m) is 0750 and uid 1000's. Root's capabilities reach a file
+# only in a user namespace where the file's owner is mapped, so root in a namespace of its own
+# (`unshare --user --map-root-user`, where process_shell and zsh_mod_watch start their shells)
+# could not search /home/runner, and its exec of a test binary failed with "Permission denied"
+# (run 52430404607). The REACH line names each directory above obash, its mode and its owner, and
+# whether WHO, as root of a user namespace of its own, runs obash there. The probe execs obash
+# itself (python3's os.execv) under a time bound, and reads "reaches" only when it exits 0 and
+# prints the feature list obash answers `--supported` with (its own flag, which no other shell
+# has; a JSON array holding "job-control"). A version line proved too little: a GNU bash placed
+# at this path answers `--version` with one, so the reading passed for any bash, not for the
+# obash this build made. A file this user can stat, and can even see as executable, may
+# still fail to run (a file whose interpreter is missing exits 127). `timeout` alone did not say
+# so, because its execvp falls back to /bin/sh where execve gives ENOEXEC, so an empty mode-0755
+# obash exited 0 through that shell and read "reaches"; and a program that ignores TERM held the
+# probe past its 20 seconds, which the -k kill now ends. A namespace this host refuses is no
+# reading of the path at all, so the line then reads UNKNOWN and the row stops here.
+d=$GITHUB_WORKSPACE
+while [ "$d" != / ]; do
+	chmod o+x "$d" || { echo "::error::cannot open $d to every user"; exit 1; }
+	d=$(dirname "$d")
+done
+bin=$CARGO_TARGET_DIR/debug/obash d=$CARGO_TARGET_DIR/debug dirs=
+while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done
+# The probe (reach-probe.py beside this script, the same text as the platform-checks leg's) opens
+# the binary once without following a link, hashes that one descriptor and runs it through
+# /proc/self/fd, so the digest it reports is the digest of what ran. It reads "reaches" only when
+# the file is the one this row recorded before it ran anything (sha256) and its answer to obash's
+# own --supported flag decodes whole, as JSON, into a list of feature names holding job-control.
+# Weaker readings each let something else through: a version line is printed by any bash, and a
+# text match on the list accepted partial output, malformed output and another program printing
+# the same list.
+probe=$(cd "$(dirname "$0")" && pwd)/reach-probe.py
+built=$(sha256sum "$bin" | cut -d' ' -f1)
+ns=$("${as[@]}" unshare --user --map-root-user python3 "$probe" "$bin" "$built" 2>&1 | tr '\n' ' ')
+case $ns in
+	"reaches "* | "does not reach "*) echo "REACH $who: root of a user namespace $ns; directories: $dirs" ;;
+	*)
+		echo "REACH $who: UNKNOWN, no user namespace to read the path in: $ns; directories: $dirs"
+		echo "::error::the REACH probe could not make a user namespace: $ns"
+		exit 1
+		;;
+esac
 # The sticky-directory FIFO (host.sh's): mode 0666, uid 65534, in a 1777 directory of root's. The
 # test that opens it reads fs.protected_fifos first, which gVisor does not have, so it checks nothing
 # here (known-failures.txt lists its skip for the gVisor rows).
