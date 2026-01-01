@@ -47,9 +47,16 @@ import {
 	responsesTextAnswer,
 	responsesToolCallAnswer,
 } from "../helpers/openai-gateway";
+import { pinWallClock } from "../helpers/pinned-wall-clock";
 import { pinSnapshotHost } from "../helpers/snapshot-host";
 
 const MINUTE = 60_000;
+/**
+ * The calendar day of every inventory case: noon in the test process's time zone, which its restart children run in.
+ * A date that changes between two requests of one session places the date/cwd reminder again, so a case that ran
+ * across midnight sent a later request with one more reminder than its snapshot holds.
+ */
+const CASE_DAY = new Date(2026, 6, 15, 12).getTime();
 const GPT62 = "gpt-6.2-sol";
 const GPT61 = "gpt-6.1-sol";
 const OPUS = "claude-opus-5-5";
@@ -243,9 +250,8 @@ function inventory(
 			const row = scenario(target, dir);
 			await writeModels(dir, target, row.modelsYml);
 			const capture = captureRequests(row.reply);
-			const realNow = Date.now.bind(Date);
-			const clock = vi.spyOn(Date, "now");
-			const setClock = (minutes: number) => clock.mockImplementation(() => realNow() + minutes * MINUTE);
+			const clock = pinWallClock(CASE_DAY);
+			const setClock = (minutes: number) => clock.advance(minutes * MINUTE);
 			const previousSecret = process.env.INVENTORY_SERVICE_API_KEY;
 			if (row.secret) process.env.INVENTORY_SERVICE_API_KEY = row.secret;
 			const restoreHost = pinSnapshotHost();
@@ -319,7 +325,14 @@ function inventory(
 						const last = index === row.restarts.length - 1;
 						await step.before?.(sessionFile, setClock);
 						if ("child" in step) {
-							const run = await restartInChild(dir, target, sessionFile, capture.requests.length, step.child);
+							const run = await restartInChild(
+								dir,
+								target,
+								sessionFile,
+								capture.requests.length,
+								step.child,
+								clock.real(),
+							);
 							capture.requests.push(...run.requests.map(body => ({ body, logical: body, compact: false })));
 							// Child rows read the transcript from disk; the first fixture supplies their snapshot identity.
 							if (last) await verify(firstSession);
@@ -346,7 +359,7 @@ function inventory(
 					if (previousSecret === undefined) delete process.env.INVENTORY_SERVICE_API_KEY;
 					else process.env.INVENTORY_SERVICE_API_KEY = previousSecret;
 				}
-				clock.mockRestore();
+				clock.restore();
 				capture.restore();
 				restoreHost();
 			}
@@ -360,6 +373,7 @@ async function restartInChild(
 	sessionFile: string,
 	turnOffset: number,
 	step: Pick<RestartInput, "appendSystemPrompt" | "prompt" | "secret">,
+	wallClock: number,
 ): Promise<RestartResult> {
 	const out = dir.join("restart-request.json");
 	const input: RestartInput = {
@@ -369,6 +383,7 @@ async function restartInChild(
 		sessionFile,
 		turnOffset,
 		out,
+		wallClock,
 		settings: { ...defaultSettings, "secrets.maskSessionStore": true },
 		...step,
 	};
@@ -384,7 +399,8 @@ async function restartInChild(
 				PATH: process.env.PATH,
 				HOME: process.env.HOME,
 				TMPDIR: process.env.TMPDIR,
-				TZ: "UTC",
+				// The test process's zone, so the child reads the calendar date the test process reads.
+				TZ: Intl.DateTimeFormat().resolvedOptions().timeZone,
 				PI_TEST_RUNTIME: "1",
 			},
 			stdin: "ignore",

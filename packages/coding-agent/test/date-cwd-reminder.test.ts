@@ -1271,6 +1271,8 @@ describe("date-cwd reminder on the provider wire", () => {
 		});
 		sessions.push(session);
 
+		// Midday: a run across midnight would build the request on one date and read the expected date on the next.
+		setSystemTime(new Date(2026, 7, 14, 12));
 		try {
 			await session.sendUserMessage("first");
 
@@ -1300,6 +1302,7 @@ describe("date-cwd reminder on the provider wire", () => {
 			expect(typeof secondFirst.content).toBe(typeof firstUser.content);
 			expect(secondFirst.content).toEqual(firstUser.content);
 		} finally {
+			setSystemTime();
 			authStorage.close();
 		}
 	});
