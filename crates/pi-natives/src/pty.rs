@@ -103,11 +103,15 @@ pub struct PtyArgvStartOptions<'env> {
 #[napi(object)]
 pub struct PtyRunResult {
 	/// Exit code when the command completes.
-	pub exit_code: Option<i32>,
+	pub exit_code:        Option<i32>,
 	/// Whether command was cancelled by signal/user kill.
-	pub cancelled: bool,
+	pub cancelled:        bool,
 	/// Whether command timed out.
-	pub timed_out: bool,
+	pub timed_out:        bool,
+	/// Set when the run stopped waiting for the child's exit (past the kill
+	/// grace and the exit wait): the child was signalled, but its end is not
+	/// confirmed.
+	pub stop_unconfirmed: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -1421,6 +1425,7 @@ fn run_pty_sync(
 		}
 	};
 	cancel_task.abort();
+	let status_missing = status.is_none();
 	let exit_code = status
 		.transpose()
 		.map_err(|err| Error::from_reason(format!("Failed waiting PTY process: {err}")))?
@@ -1461,7 +1466,14 @@ fn run_pty_sync(
 		|| abort_pump.abort(),
 	);
 	drop(pump_task);
-	Ok(PtyRunResult { exit_code, cancelled, timed_out })
+	// `None` only after termination started: the run gave up waiting for the
+	// exit.
+	Ok(PtyRunResult {
+		exit_code,
+		cancelled,
+		timed_out,
+		stop_unconfirmed: status_missing.then_some(true),
+	})
 }
 
 /// Wait for the JS pump after the child has exited and the master is dropped.

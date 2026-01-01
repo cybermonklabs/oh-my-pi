@@ -1564,6 +1564,7 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 			nchars:     Some(255),
 			part:       0x8000_0000 | seq,
 			timeout_ns: None,
+			bash_read:  false,
 		};
 		let mut line = match self.ctx.probe(probe)? {
 			ProbeResult::Input { data, .. } => data,

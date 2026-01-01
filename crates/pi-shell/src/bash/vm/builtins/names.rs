@@ -5,7 +5,7 @@ use std::{collections::HashMap, io::Write};
 use bstr::{BStr, BString, ByteSlice};
 
 use super::{
-	Ctx, Need, R, done,
+	Ctx, Need, Opts, R, done,
 	io::bind_lhs,
 	opts,
 	vars::{Lhs, all_functions},
@@ -428,15 +428,27 @@ fn kinds(
 
 /// `type [-afptP] name …`.
 pub fn type_(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+	type_names(ctx, args, true)
+}
+
+/// `type`'s work. `resumable`: a run that stops for an operand's probe
+/// continues at that operand ([`Ctx::operands_start`]); not inside
+/// `command -V`, which keeps the progress over its own operands.
+fn type_names(ctx: &mut Ctx<'_, '_>, args: &[BString], resumable: bool) -> R {
 	let o = match opts(ctx, args, b"afptP", b"", false) {
 		Ok(o) => o,
 		Err(st) => return done(st),
 	};
 	let (all, terse, path) = (o.has(b'a'), o.has(b't'), o.has(b'p') || o.has(b'P'));
+	let (start, mut status) = if resumable { ctx.operands_start() } else { (0, 0) };
 	let mut out = Vec::new();
-	let mut status = 0;
-	for name in o.rest {
-		let mut found = kinds(ctx, name, all, o.has(b'P'), false)?;
+	for (i, name) in o.rest.iter().enumerate().skip(start) {
+		let mark = resumable.then(|| ctx.operand_mark(&mut out));
+		let mut found = match (kinds(ctx, name, all, o.has(b'P'), false), mark) {
+			(Ok(found), _) => found,
+			(Err(need), Some(mark)) => return Err(ctx.operands_stop(i, mark, status, need)),
+			(Err(need), None) => return Err(need),
+		};
 		if o.has(b'f') {
 			found.retain(|k| !matches!(k, Kind::Function(_)));
 		}
@@ -510,22 +522,34 @@ pub fn command_v(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if !o.has(b'v') && !o.has(b'V') {
 		return done(0);
 	}
+	// Each name may ask probes: a run that stopped for one continues at
+	// that name ([`Ctx::operands_start`]).
+	let resuming = ctx.resuming_operands();
+	let (start, so_far) = ctx.operands_start();
+	let mut status = if resuming {
+		so_far
+	} else {
+		i32::from(!o.rest.is_empty())
+	};
+	let mut out = Vec::new();
 	if o.has(b'V') {
-		let mut status = i32::from(!o.rest.is_empty());
-		for name in o.rest {
-			if type_(ctx, &[BString::from("--"), name.clone()])?.status == 0 {
-				status = 0;
+		for (i, name) in o.rest.iter().enumerate().skip(start) {
+			let mark = ctx.operand_mark(&mut out);
+			match type_names(ctx, &[BString::from("--"), name.clone()], false) {
+				Ok(r) if r.status == 0 => status = 0,
+				Ok(_) => {},
+				Err(need) => return Err(ctx.operands_stop(i, mark, status, need)),
 			}
 		}
 		return done(status);
 	}
-	let mut out = Vec::new();
-	let mut status = i32::from(!o.rest.is_empty());
-	for name in o.rest {
-		match kinds(ctx, name, false, false, o.has(b'p'))?
-			.into_iter()
-			.next()
-		{
+	for (i, name) in o.rest.iter().enumerate().skip(start) {
+		let mark = ctx.operand_mark(&mut out);
+		let first = match kinds(ctx, name, false, false, o.has(b'p')) {
+			Ok(found) => found.into_iter().next(),
+			Err(need) => return Err(ctx.operands_stop(i, mark, status, need)),
+		};
+		match first {
 			Some(Kind::Alias(v)) => alias_line(name, &v, &mut out),
 			Some(Kind::File(p) | Kind::Hashed(p)) => {
 				out.extend_from_slice(&p);
@@ -757,7 +781,9 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		return done(1);
 	}
 	let reusable = o.has(b'l');
-	if o.has(b'r') {
+	// A run that continues over its operands cleared the table on its first
+	// run, and hashed the names before its operand since.
+	if o.has(b'r') && !ctx.resuming_operands() {
 		for (name, _) in hashed_commands(ctx)? {
 			ctx.store_record(KeyBuf::CmdHash(name), None);
 		}
@@ -796,7 +822,8 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		ctx.out(&out);
 		return done(0);
 	}
-	let mut status = 0;
+	// Each name asks one PATH search: a run that stopped for one continues
+	// at that name ([`Ctx::operands_start`]).
 	let given = o
 		.flags
 		.iter()
@@ -818,59 +845,75 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		return done(0);
 	}
 	let single = o.rest.len() == 1;
-	for name in o.rest {
-		let found = ctx.record(Key::CmdHash(BStr::new(name)))?;
-		let found = match found {
-			Some(Record::CmdHash { path, .. }) => Some(path),
-			_ => None,
-		};
-		if o.has(b'd') {
-			if found.is_some() {
-				ctx.store_record(KeyBuf::CmdHash(name.clone()), None);
-			} else {
-				ctx.out(&std::mem::take(&mut out));
-				ctx.err(Diag::NotFound { name: name.clone() });
-				status = 1;
-			}
-			continue;
-		}
-		if o.has(b't') {
-			match found {
-				Some(p) if reusable => {
-					writeln!(out, "builtin hash -p {} {}", p.as_bstr(), name.as_bstr())
-						.expect("writing to a Vec cannot fail");
-				},
-				Some(p) if single => {
-					out.extend_from_slice(&p);
-					out.push(b'\n');
-				},
-				Some(p) => {
-					writeln!(out, "{}\t{}", name.as_bstr(), p.as_bstr())
-						.expect("writing to a Vec cannot fail");
-				},
-				None => {
-					ctx.out(&std::mem::take(&mut out));
-					ctx.err(Diag::NotFound { name: name.clone() });
-					status = 1;
-				},
-			}
-			continue;
-		}
-		if name.contains(&b'/') {
-			continue;
-		}
-		let path = ctx.scalar(b"PATH")?.unwrap_or_default();
-		if let ProbeResult::Path(Some(p)) = ctx.probe(Probe::Path { name: name.clone(), path })? {
-			ctx.store_record(
-				KeyBuf::CmdHash(name.clone()),
-				Some(Record::CmdHash { path: p, hits: 0 }),
-			);
-		} else {
-			ctx.out(&std::mem::take(&mut out));
-			ctx.err(Diag::NotFound { name: name.clone() });
-			status = 1;
+	let (start, mut status) = ctx.operands_start();
+	let mut out = Vec::new();
+	for (i, name) in o.rest.iter().enumerate().skip(start) {
+		let mark = ctx.operand_mark(&mut out);
+		if let Err(need) = hash_one(ctx, &o, name, single, reusable, &mut out, &mut status) {
+			return Err(ctx.operands_stop(i, mark, status, need));
 		}
 	}
 	ctx.out(&out);
 	done(status)
+}
+
+/// `hash`'s work for the operand `name`: forget it (`-d`), print it (`-t`)
+/// or search `PATH` for it and hash it.
+fn hash_one(
+	ctx: &mut Ctx<'_, '_>,
+	o: &Opts<'_>,
+	name: &BString,
+	single: bool,
+	reusable: bool,
+	out: &mut Vec<u8>,
+	status: &mut i32,
+) -> Result<(), Need> {
+	let found = ctx.record(Key::CmdHash(BStr::new(name)))?;
+	let found = match found {
+		Some(Record::CmdHash { path, .. }) => Some(path),
+		_ => None,
+	};
+	if o.has(b'd') {
+		if found.is_some() {
+			ctx.store_record(KeyBuf::CmdHash(name.clone()), None);
+		} else {
+			ctx.out(&std::mem::take(out));
+			ctx.err(Diag::NotFound { name: name.clone() });
+			*status = 1;
+		}
+		return Ok(());
+	}
+	if o.has(b't') {
+		match found {
+			Some(p) if reusable => {
+				writeln!(out, "builtin hash -p {} {}", p.as_bstr(), name.as_bstr())
+					.expect("writing to a Vec cannot fail");
+			},
+			Some(p) if single => {
+				out.extend_from_slice(&p);
+				out.push(b'\n');
+			},
+			Some(p) => {
+				writeln!(out, "{}\t{}", name.as_bstr(), p.as_bstr()).expect("writing to a Vec cannot fail");
+			},
+			None => {
+				ctx.out(&std::mem::take(out));
+				ctx.err(Diag::NotFound { name: name.clone() });
+				*status = 1;
+			},
+		}
+		return Ok(());
+	}
+	if name.contains(&b'/') {
+		return Ok(());
+	}
+	let path = ctx.scalar(b"PATH")?.unwrap_or_default();
+	if let ProbeResult::Path(Some(p)) = ctx.probe(Probe::Path { name: name.clone(), path })? {
+		ctx.store_record(KeyBuf::CmdHash(name.clone()), Some(Record::CmdHash { path: p, hits: 0 }));
+	} else {
+		ctx.out(&std::mem::take(out));
+		ctx.err(Diag::NotFound { name: name.clone() });
+		*status = 1;
+	}
+	Ok(())
 }

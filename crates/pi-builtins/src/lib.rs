@@ -15,6 +15,9 @@ pub mod extras;
 mod file_backup;
 #[cfg(any(feature = "util.ls", feature = "util.stat", feature = "util.find"))]
 mod fsmeta;
+/// Input held in memory, bounded by one limit: the shell and every utility
+/// keep whole inputs and lines through it.
+pub mod held;
 mod host;
 #[cfg(target_os = "linux")]
 pub use host::{TOOL_NICE, lower_tool_priority, prefer_oom_kill};
@@ -231,12 +234,15 @@ mod yes;
 /// Runs a test that changes or reads what the whole process shares in a
 /// process of its own.
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod own_process;
 /// Removes a test's deep directory tree without one descriptor per level.
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod deep_tree;
 /// Writes the programs a test runs from a child, so no fork holds them busy.
 #[cfg(all(test, unix))]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod testprog;
 
 pub use duration::parse_duration;

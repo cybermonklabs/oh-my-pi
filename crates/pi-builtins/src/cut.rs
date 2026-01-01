@@ -7,7 +7,6 @@ use std::{
 	io::{self, BufRead, BufReader, Read, Write},
 };
 
-use bstr::io::BufReadExt;
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::ValueParser};
 use uucore::{display::Quotable, line_ending::LineEnding, ranges::Range};
 
@@ -372,7 +371,8 @@ fn cut_bytes<R: Read, W: Write>(
 	let mut buf_in = BufReader::new(reader);
 	let out_delim = opts.out_delimiter.unwrap_or(b"\t");
 
-	let result = buf_in.for_byte_record(newline_char, |line| {
+	// One record is input held: past the limit the read fails.
+	let result = crate::held::for_each_record(&mut buf_in, newline_char, |line| {
 		let mut print_delim = false;
 		for &Range { low, high } in ranges {
 			if low > line.len() {
@@ -407,7 +407,8 @@ fn cut_fields_explicit_out_delim<R: Read, W: Write, M: Matcher>(
 ) -> io::Result<()> {
 	let mut buf_in = BufReader::new(reader);
 
-	let result = buf_in.for_byte_record_with_terminator(newline_char, |line| {
+	// One record is input held: past the limit the read fails.
+	let result = crate::held::for_each_record_with_terminator(&mut buf_in, newline_char, |line| {
 		let mut fields_pos = 1;
 		let mut low_idx = 0;
 		let mut delim_search = Searcher::new(matcher, line).peekable();
@@ -484,7 +485,8 @@ fn cut_fields_implicit_out_delim<R: Read, W: Write, M: Matcher>(
 ) -> io::Result<()> {
 	let mut buf_in = BufReader::new(reader);
 
-	let result = buf_in.for_byte_record_with_terminator(newline_char, |line| {
+	// One record is input held: past the limit the read fails.
+	let result = crate::held::for_each_record_with_terminator(&mut buf_in, newline_char, |line| {
 		let mut fields_pos = 1;
 		let mut low_idx = 0;
 		let mut delim_search = Searcher::new(matcher, line).peekable();
@@ -548,6 +550,8 @@ fn cut_fields_newline_char_delim<R: Read, W: Write>(
 	only_delimited: bool,
 ) -> io::Result<()> {
 	let mut reader = BufReader::new(reader);
+	// One field is input held: past the limit the read fails.
+	let limit = crate::held::input_max();
 	let mut line = Vec::new();
 
 	// We start at 1 because 'cut' field indexing is 1-based
@@ -578,13 +582,13 @@ fn cut_fields_newline_char_delim<R: Read, W: Write>(
 
 				if let Some(pos) = memchr::memchr(newline_char, buf) {
 					let amt = pos + 1;
-					line.extend_from_slice(&buf[..amt]);
+					crate::held::append_within(&mut line, &buf[..amt], limit)?;
 					reader.consume(amt);
 
 					break;
 				}
 				let len = buf.len();
-				line.extend_from_slice(buf);
+				crate::held::append_within(&mut line, buf, limit)?;
 				reader.consume(len);
 			}
 		} else {
@@ -771,6 +775,10 @@ where
 			Ok(()) => {},
 			Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
 				return crate::host::SIGPIPE_EXIT_CODE;
+			},
+			Err(error) if crate::held::is_too_long(&error) => {
+				let _ = writeln!(host.stderr, "cut: {}: {error}", filename.maybe_quote());
+				failed = true;
 			},
 			Err(error) => {
 				let _ = writeln!(host.stderr, "cut: {error}");
@@ -1064,5 +1072,25 @@ mod integration_tests {
 			capture.err(),
 			"cut: invalid usage: expects one of --fields (-f), --chars (-c) or --bytes (-b)\n"
 		);
+	}
+
+	/// Contract: cut holds one record (one field when the delimiter is the
+	/// line end): past the limit the named error, status 1; short lines far
+	/// past it in all pass. Status 1 is GNU cut's for a failed read: GNU
+	/// coreutils 9.5 src/cut.c:471-474 `error (0, err, "%s", quotef (file))`
+	/// / `return false`, :600 `return ok ? EXIT_SUCCESS : EXIT_FAILURE`.
+	#[test]
+	fn a_record_past_the_limit_fails_with_the_named_error() {
+		let _limit = crate::held::TestLimit::set(8);
+		for args in [&["-b", "1"][..], &["-f", "1", "-d", ":"], &["-f", "1", "-d", ":", "--output-delimiter", "+"]] {
+			let (code, capture) = run_util::<Cut>(args, "0123456789\n", "/");
+			assert_eq!((code, capture.out().as_str()), (1, ""), "{args:?}");
+			assert_eq!(capture.err(), "cut: -: input longer than 8 bytes\n", "{args:?}");
+		}
+		let (code, capture) = run_util::<Cut>(&["-f", "1", "-d", "\n"], "0123456789\n", "/");
+		assert_eq!(code, 1, "{}", capture.err());
+		assert!(capture.err().ends_with("input longer than 8 bytes\n"), "{}", capture.err());
+		let (code, capture) = run_util::<Cut>(&["-b", "1"], &"ab\n".repeat(10), "/");
+		assert_eq!((code, capture.out(), capture.err()), (0, "a\n".repeat(10), String::new()));
 	}
 }

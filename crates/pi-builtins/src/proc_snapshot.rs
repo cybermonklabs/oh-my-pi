@@ -200,6 +200,7 @@ pub mod sys {
 	/// `path` read whole, with bytes that are no UTF-8 replaced: a process
 	/// name (`comm`, cut by the kernel at 15 bytes) may be anything, and
 	/// must not hide the fields after it.
+	#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
 	pub(crate) fn read_lossy(path: impl AsRef<std::path::Path>) -> Option<String> {
 		let bytes = fs::read(path).ok()?;
 		Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -217,6 +218,7 @@ pub mod sys {
 	}
 
 	/// The argument vector from `/proc/<pid>/cmdline`; `None` when unreadable.
+	#[expect(clippy::disallowed_methods, reason = "reads /proc/<pid>/cmdline, which the kernel bounds by the argument limit, no command input")]
 	pub fn cmdline(pid: i32) -> Option<Vec<String>> {
 		let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
 		Some(
@@ -353,6 +355,7 @@ mod proc_snapshot {
 			Some(self.stat.majflt)
 		}
 
+		#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
 		pub fn wchan(&self) -> Option<String> {
 			let value = fs::read_to_string(format!("/proc/{}/wchan", self.pid)).ok()?;
 			let value = value.trim();
@@ -546,6 +549,7 @@ mod proc_snapshot {
 		Some((ids.next()?, ids.next()?))
 	}
 
+	#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
 	fn uptime_seconds() -> Option<f64> {
 		fs::read_to_string("/proc/uptime")
 			.ok()?
@@ -2157,6 +2161,7 @@ impl HostProcesses {
 /// `/proc/<pid>/stat` now; `None` when the read succeeds now (it raced) or
 /// elsewhere.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
 fn read_error(pid: i32) -> Option<std::io::Error> {
 	#[cfg(target_os = "linux")]
 	return std::fs::read(format!("/proc/{pid}/stat")).err();
@@ -2183,6 +2188,7 @@ const fn signalable(_pid: i32) -> bool {
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use super::{HostProcesses, ProcInfo};
 

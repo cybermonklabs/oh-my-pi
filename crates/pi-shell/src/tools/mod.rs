@@ -30,6 +30,11 @@
 //! virtual signal bus); the host's policy for OS pids is
 //! [`crate::host::check_signal_target`].
 
+#![deny(
+	clippy::disallowed_methods,
+	reason = "input this code holds goes through pi_builtins::held, the one bounded buffer (clippy.toml)"
+)]
+
 mod extra;
 mod git;
 mod nohup;

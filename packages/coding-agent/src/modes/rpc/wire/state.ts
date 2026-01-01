@@ -154,8 +154,12 @@ export const stateDefs = {
 	BashResult: {
 		output: "string",
 		"exitCode?": "number.integer",
-		cancelled: "boolean",
+		cancelled: doc("boolean", "False for a cancel whose stop is not confirmed: see `stopUnconfirmed`."),
 		"timedOut?": "boolean",
+		"stopUnconfirmed?": doc(
+			"boolean",
+			"The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort_bash` fails with `stop_unconfirmed` then).",
+		),
 		truncated: "boolean",
 		totalLines: "number.integer",
 		totalBytes: "number.integer",

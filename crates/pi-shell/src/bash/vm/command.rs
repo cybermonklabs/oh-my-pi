@@ -1478,7 +1478,9 @@ fn expand(
 /// shell's fd 1 is not used. A read error is no failure, as in bash's
 /// `read_comsub`: `$(< dir)` is empty with status 0 and no message. (bash
 /// keeps what it read before an error; the engine's read answers nothing
-/// then.)
+/// then.) Input past [`probe::INPUT_MAX`] fails the substitution, as a
+/// writer past it does ([`crate::bash::mem::Capture`]): bash would grow its
+/// buffer until the process runs out of memory.
 fn cat_stdin(k: &Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<Flow> {
 	let req = Probe::Read { path: BString::from("/dev/stdin") };
 	let mut sc = exec::take_scratch(vp);
@@ -1486,15 +1488,22 @@ fn cat_stdin(k: &Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<Flow> {
 		Some(r) => Ok(r.clone()),
 		None => probe::perform(k, cx, vp, &mut sc, &req),
 	};
-	let frame = vp.frames.last_mut().expect("frame");
-	frame.scratch = Some(sc);
+	vp.frames.last_mut().expect("frame").scratch = Some(sc);
 	let text = match answer {
 		Err(key) => return Some(Flow::Block(key)),
-		Ok(ProbeResult::Bytes(Ok(text))) => text,
-		Ok(_) => BString::default(),
+		Ok(ProbeResult::Bytes(Ok(text))) => Some(text),
+		// Past the limit the substitution fails, as when its writer passes
+		// it ([`exec::settle_sub`]).
+		Ok(ProbeResult::Bytes(Err(e))) if e == probe::too_long() => None,
+		Ok(_) => Some(BString::default()),
 	};
+	let frame = vp.frames.last_mut().expect("frame");
 	if let FrameKind::Cat { capture } = &frame.kind {
-		capture.append(&text);
+		match text {
+			// A write past the limit is the substitution's failure.
+			Some(text) => drop(capture.append(&text)),
+			None => capture.pass_limit(),
+		}
 	}
 	st(vp).stage = Stage::Finish;
 	None
@@ -3322,6 +3331,10 @@ fn interpreter_path_too_long(path: &[u8], cwd: &[u8]) -> bool {
 		return false;
 	};
 	let mut head = Vec::with_capacity(256);
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "take(256) bounds it: the first bytes of a script, for its #! line"
+	)]
 	if file.take(256).read_to_end(&mut head).is_err() {
 		return false;
 	}
@@ -4648,19 +4661,49 @@ fn run_builtin(
 			return Some(flow);
 		}
 		let log = std::mem::take(&mut sc.logs[Slot::Builtin as usize]);
-		let (res, log) = {
+		// The progress the builtin's last run left: this run continues from
+		// it ([`builtins::Resume`]).
+		let (resume, operands) = sc
+			.io
+			.as_deref_mut()
+			.and_then(|io| io.read.as_deref_mut())
+			.map_or((None, None), |r| (r.resume.take(), r.operands.take()));
+		let (res, log, resume, operands) = {
 			let e = sc.exec.as_ref().expect("exec");
 			let mut ctx = Ctx::new(k, cx, vp, sc.probes(), line, name);
 			ctx.log = log;
 			ctx.compound.clone_from(&e.compound);
 			ctx.arrayref.clone_from(&e.arrayref);
 			ctx.resumed = e.resumed;
+			ctx.resume = resume;
+			ctx.operands = operands;
 			let r = builtins::run(id, &mut ctx, &e.argv);
 			// Not through `command`.
 			let fatal = ctx.usage_error && !e.via_command;
 			let log = std::mem::take(&mut ctx.log);
-			(r.map(|o| (o, ctx.chunks, fatal)), log)
+			let resume = ctx.resume.take();
+			let operands = ctx.operands.take();
+			(r.map(|o| (o, ctx.chunks, fatal)), log, resume, operands)
 		};
+		// A run that stopped for its next part leaves its progress for the
+		// next run; the answers of the parts it holds are not kept twice.
+		if res.is_err()
+			&& let Some(resume) = resume
+		{
+			let io = sc.io();
+			io.probes.retain(|(q, _)| !resume.consumed(q));
+			io.read().resume = Some(resume);
+		}
+		// A run that stopped at an operand leaves where the next run starts;
+		// the answers of the operands before it leave the log
+		// ([`builtins::Operands`]).
+		if res.is_err()
+			&& let Some(operands) = operands
+		{
+			let io = sc.io();
+			io.probes.drain(..operands.answered.min(io.probes.len()));
+			io.read().operands = Some(operands);
+		}
 		// The slot still holds the empty `Vec` `take` left there (the
 		// builtin has only `sc.probes()`): no drop of that placeholder.
 		let placeholder = std::mem::replace(&mut sc.logs[Slot::Builtin as usize], log);
@@ -4672,7 +4715,13 @@ fn run_builtin(
 				return settle_builtin(k, vp, cx, line, id, sc, outcome, chunks, fatal);
 			},
 			Err(Need::Probe(p)) => {
-				let r = probe::perform_mut(k, cx, vp, &mut sc, &p);
+				// Between every two parts the op is paced: the deadline, the
+				// cancel and the turn, counted over all parts
+				// ([`probe::pace_part`]); a part that reads paces it before
+				// every read too ([`probe::pace`]). No builtin looks at them
+				// itself.
+				let r = probe::pace_part(k, &mut sc, &p)
+					.and_then(|()| probe::perform_mut(k, cx, vp, &mut sc, &p));
 				vp.frames.last_mut().expect("frame").scratch = Some(sc);
 				if let Err(key) = r {
 					return Some(Flow::Block(key));
@@ -4889,7 +4938,9 @@ fn builtin_zsh_stop(
 			vp.frames[fi].scratch = Some(sc);
 			return Some(flow);
 		},
-		Stop::Probe(p) => exec::settle_probe(k, cx, vp, &mut sc, Slot::Builtin, &p)
+		// Paced between parts as a probe of the builtin is (`run_builtin`).
+		Stop::Probe(p) => probe::pace_part(k, &mut sc, &p)
+			.and_then(|()| exec::settle_probe(k, cx, vp, &mut sc, Slot::Builtin, &p))
 			.err()
 			.map(Flow::Block),
 		stop => Some(exec::stop_flow(k, vp, cx, line, stop)),
@@ -6594,13 +6645,11 @@ fn spawn_error(name: BString, err: std::io::Error) -> (Diag, i32) {
 
 /// How an external gets fd object `h`, as its input or its `output`: a
 /// slot the script closed stays closed (bash's child inherits it so); an
-/// object a restore lost reads as the null device.
+/// object a restore lost reads as the null device; an object the shell
+/// refused for passing the input limit goes through a pump, never as its
+/// descriptor ([`FdRef::handle_to_hand_out`]).
 fn stdio_spec(h: &FdRef, output: bool) -> StdioSpec {
-	let os = if output {
-		h.os_output_handle()
-	} else {
-		h.os_handle()
-	};
+	let os = h.handle_to_hand_out(output);
 	if h.origin() == FdOrigin::Closed {
 		StdioSpec::Closed
 	} else if !h.is_open() {
