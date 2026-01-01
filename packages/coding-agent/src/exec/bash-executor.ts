@@ -906,6 +906,9 @@ async function executeUserShellPty(run: {
 		),
 	);
 	const result = await runPromise;
+	// The child may hold one of this process's descriptors open: the tool output says so.
+	const withWarning = (notice?: string): string | undefined =>
+		[notice, result.descriptorWarning].filter(text => text !== undefined && text !== "").join("\n") || undefined;
 	if (result.stopUnconfirmed) {
 		// Signalled, but the child's end was never seen: neither a stopped command nor a finished one.
 		return {
@@ -913,7 +916,7 @@ async function executeUserShellPty(run: {
 			cancelled: false,
 			stopUnconfirmed: true,
 			...(result.timedOut ? { timedOut: true } : {}),
-			...(await run.dump(STOP_UNCONFIRMED_NOTICE)),
+			...(await run.dump(withWarning(STOP_UNCONFIRMED_NOTICE))),
 		};
 	}
 	if (result.timedOut) {
@@ -922,9 +925,11 @@ async function executeUserShellPty(run: {
 			cancelled: true,
 			timedOut: true,
 			...(await run.dump(
-				run.timeoutMs !== undefined
-					? `Command timed out after ${Math.round(run.timeoutMs / 1000)} seconds`
-					: "Command timed out",
+				withWarning(
+					run.timeoutMs !== undefined
+						? `Command timed out after ${Math.round(run.timeoutMs / 1000)} seconds`
+						: "Command timed out",
+				),
 			)),
 		};
 	}
@@ -932,13 +937,13 @@ async function executeUserShellPty(run: {
 		return {
 			exitCode: undefined,
 			cancelled: true,
-			...(await run.dump("Command cancelled")),
+			...(await run.dump(withWarning("Command cancelled"))),
 		};
 	}
 	return {
 		exitCode: result.exitCode,
 		cancelled: false,
-		...(await run.dump()),
+		...(await run.dump(withWarning())),
 	};
 }
 

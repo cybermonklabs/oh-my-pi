@@ -3736,6 +3736,12 @@ export interface PtyRunResult {
    * the child was signalled, but its end is not confirmed.
    */
   stopUnconfirmed?: boolean
+  /**
+   * When the child may hold a descriptor of this process open (it could
+   * not be shown to have marked every one close-on-exec): the warning
+   * naming the limit. omp's log file gets it too.
+   */
+  descriptorWarning?: string
 }
 
 /** Options for running a command in a PTY session. */
