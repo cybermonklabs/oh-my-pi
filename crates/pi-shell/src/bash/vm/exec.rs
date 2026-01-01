@@ -120,12 +120,34 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		}
 		// A builtin parked on its take-in (`Kernel::asking`) is still in its
 		// command, with the command's redirections: a trap waits until the
-		// command is over, as bash runs a trap between commands.
+		// command is over, as bash runs a trap between commands. A `CHLD`
+		// trap waits for any command that is still running in this vproc
+		// ([`command_in_flight`]), redirections or none: bash and zsh 5.9
+		// run it once the command it interrupted has returned, so its
+		// output goes to the fds of the code it interrupts, and a `read`
+		// that the trap would feed times out first. A trap of another
+		// signal that runs meanwhile does not release it: its frame is one
+		// of this vproc's trap frames, and the command below it is still
+		// running. When that trap returns, zsh 5.9 runs the waiting `CHLD`
+		// trap there, still inside the parked command and through its
+		// redirections ([`VprocRare::trap_returned`]); bash 5.2 keeps it
+		// until the command returns. The other signals' traps run where
+		// they are: both shells run an `INT` or `USR1` trap inside the
+		// parked command, through its redirections.
+		let trap_returned = vp
+			.rare
+			.as_deref_mut()
+			.is_some_and(|rare| std::mem::take(&mut rare.trap_returned));
 		if vp.pending_traps != crate::bash::signal::SigSet::EMPTY
 			&& !vp.waiting_foreground()
 			&& !k.asking(vp.vpid)
 		{
+			let in_command = command_in_flight(vp)
+				&& !(trap_returned && vp.mode.dialect() == crate::bash::ids::Dialect::Zsh);
 			let pending = vp.pending_traps.iter().find(|sig| {
+				if in_command && *sig == crate::bash::signal::Signal::Chld {
+					return false;
+				}
 				!vp.frames.iter().any(|frame| {
 					matches!(frame.kind, FrameKind::Script {
 						what: ScriptKind::Trap { key: TrapKey::Signal(active), .. },
@@ -2357,6 +2379,9 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 	};
 	if matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }) {
 		vp.trap_frames = vp.trap_frames.saturating_sub(1);
+		// The action returned: the next op boundary looks at the pending
+		// traps as zsh 5.9 does ([`VprocRare::trap_returned`]).
+		vp.rare_mut().trap_returned = true;
 	}
 	if let Some(sc) = f.scratch.take() {
 		drop_scratch(root, store, vp, sc);
@@ -2563,6 +2588,37 @@ pub fn restore(vp: &mut Vproc, saves: Vec<Saved>) {
 	for s in saves.into_iter().rev() {
 		vp.fds.set(s.fd, s.prev);
 	}
+}
+
+/// Whether a command of this vproc is still running: the innermost frame
+/// that is no trap action has one in flight (its [`Scratch::exec`]), so
+/// its end is still to come. A frame below that one may hold a command of
+/// its own (a function call, a `.` file, a compound command's own
+/// redirections), and those do not count: both shells run a trap in what
+/// such a command runs. Nor does `wait`, which runs a pending trap while
+/// it waits, through its own redirections (zsh's `bin_wait`, bash's
+/// `wait_for`): `wait $q 2>/dev/null` with another job that ends during it
+/// sends the trap's `wait` warning to /dev/null in zsh 5.9.
+///
+/// The trap frames above are skipped: a trap of another signal does not
+/// release a waiting `CHLD` trap while it runs (zsh 5.9: a `USR1` trap
+/// whose action is `exec` replaces the shell with the `CHLD` trap still
+/// unrun). What zsh does once such an action returns is the caller's,
+/// through [`super::proc::VprocRare::trap_returned`].
+fn command_in_flight(vp: &Vproc) -> bool {
+	for frame in vp.frames.iter().rev() {
+		if matches!(frame.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }) {
+			continue;
+		}
+		return frame
+			.scratch
+			.as_ref()
+			.and_then(|sc| sc.exec.as_ref())
+			.is_some_and(|e| {
+				e.target != Some(Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait))
+			});
+	}
+	false
 }
 
 /// Current script line of `node` in the top frame.
