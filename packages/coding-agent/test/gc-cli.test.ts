@@ -1942,10 +1942,15 @@ describe("runGcCommand cold-session archive", () => {
 		const artifacts = session.slice(0, -".jsonl".length);
 		await Bun.write(path.join(artifacts, "0.bash.log"), "retained artifact");
 		const archive = path.join(root, "archive", "sessions", "project", "rollback-write.jsonl.gz");
-		const rename = fs.rename.bind(fs);
-		const renameSpy = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
-			if (String(destination) === session) throw new Error("rollback publish failed");
-			await rename(source, destination);
+		// The restore publishes the rolled-back transcript through a hard link, so the link is where its failure goes.
+		const link = fs.link.bind(fs);
+		let rollbackPublishFailures = 0;
+		const linkSpy = spyOn(fs, "link").mockImplementation(async (source, destination) => {
+			if (String(destination) === session) {
+				rollbackPublishFailures++;
+				throw new Error("rollback publish failed");
+			}
+			await link(source, destination);
 		});
 		const cpSpy = spyOn(fs, "cp").mockImplementation(async () => {
 			throw new Error("artifact move failed");
@@ -1964,9 +1969,11 @@ describe("runGcCommand cold-session archive", () => {
 			});
 		} finally {
 			cpSpy.mockRestore();
-			renameSpy.mockRestore();
+			linkSpy.mockRestore();
 		}
 
+		// Without one injected failure the rows below would pass without testing a failed publish.
+		expect(rollbackPublishFailures).toBe(1);
 		expect(result.archive?.archived).toBe(0);
 		expect(result.archive?.errors).toEqual([`${session}: artifact move failed`]);
 		expect(await Bun.file(session).exists()).toBe(false);
