@@ -6066,7 +6066,12 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 		Some(Transfer::Exec) => {
 			// The program replaced the shell (or `exec` failed and the shell
 			// exits, `exit_shell` with no jump): bash's `time` around it
-			// never reports.
+			// never reports. A trap of the shell that has not run does not
+			// run now: the shell is gone. zsh 5.9 and bash 5.2 with a `CHLD`
+			// trap waiting for a parked `read`, whose `USR1` trap runs
+			// `exec`, print the program's output and nothing of the `CHLD`
+			// trap.
+			vp.pending_traps = crate::bash::signal::SigSet::EMPTY;
 			exec::drop_times(vp);
 			Flow::Exit(status, exec::Jump::Direct)
 		},
