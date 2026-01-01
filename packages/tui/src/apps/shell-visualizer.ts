@@ -18,6 +18,8 @@ export interface ShellVisualizerHost {
 	close(): void;
 	requestRender(): void;
 	height(): number;
+	/** The inspector drew the presentation: the host's replay may do the next paint's work (see the card's budget). */
+	painted?(): void;
 }
 
 /** Keyboard and native inspector for the exact presentation shown in the transcript. */
@@ -100,6 +102,7 @@ export class ShellVisualizer implements Component {
 	}
 	describe(cx: DescribeContext): NativeNode {
 		const presentation = this.host.presentation();
+		this.host.painted?.();
 		if (presentation && cx.supports("shell"))
 			return node("shell", {
 				presentation,
@@ -112,6 +115,7 @@ export class ShellVisualizer implements Component {
 	}
 	render(width: number): string[] {
 		const presentation = this.host.presentation();
+		this.host.painted?.();
 		if (!presentation) return ["No complete bash command available", "Escape closes"];
 		const prefs = presentation.preferences;
 		const headings = `v  Raw ↔ Pseudo  ·  ${prefs.view === "pseudo" ? "Pseudo" : "Raw"}`;

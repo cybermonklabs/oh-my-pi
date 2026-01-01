@@ -4,12 +4,14 @@
  * Tools populate details.meta using the fluent OutputMetaBuilder.
  * The tool wrapper automatically formats and appends notices at message boundary.
  */
-import type {
-	AgentTool,
-	AgentToolContext,
-	AgentToolExecFn,
-	AgentToolResult,
-	AgentToolUpdateCallback,
+import {
+	type AgentTool,
+	type AgentToolContext,
+	type AgentToolExecFn,
+	type AgentToolResult,
+	type AgentToolUpdateCallback,
+	toolErrorDetails,
+	withToolErrorDetails,
 } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
@@ -795,8 +797,9 @@ async function wrappedExecute(
 			};
 		}
 	} catch (e) {
-		// Re-throw with formatted message so agent-loop sets isError flag
-		throw new Error(renderError(e));
+		// Re-throw with formatted message so agent-loop sets isError flag, keeping the details the error carries (a
+		// stopped bash run's sealed trace artifact) for the call's result.
+		throw withToolErrorDetails(new Error(renderError(e)), toolErrorDetails(e));
 	}
 	// The Spotlight experiment shapes what the agent's own calls return; calls a tool or script makes stay whole.
 	const shape = context?.spotlightShape;
