@@ -5,6 +5,7 @@
 ### Added
 
 - Added `FileLock.tryAcquireExisting()`, which takes the same lock as `tryAcquire()` but never creates the path: a missing path fails with "No such file or directory" and leaves nothing behind. On Unix it locks the file that exists, so it can lock a file in a directory where no new file can be created
+- Added `nativeTrimState()`, the idle heap trimmer's counts on Linux with glibc (`null` elsewhere): the finished native work so far, the work the latest trim covers from when its `malloc_trim` call starts, and the work the latest trim whose call returned covered. A trim is done only once its call has returned.
 - Added `EditStore.close()`, which empties the store and drops every later write ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar))
 - Added `TtyWriter.discard()`, which drops terminal output that was queued but not yet written; the chunk already being written still finishes ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
 - Added `readFileBeneath()`, which reads a file a `glob` listed below the directory the glob walked without following a symlink the walk did not list; one open checks the size against `maxBytes`, probes the first `binaryProbeBytes` bytes for a NUL byte, and returns the bytes (only the first `prefixBytes` when set), reading each byte once. A file whose size the allocator refuses (beyond the address space, or above memory where overcommit is limited) and that no `maxBytes` skips is rejected with `out of memory`

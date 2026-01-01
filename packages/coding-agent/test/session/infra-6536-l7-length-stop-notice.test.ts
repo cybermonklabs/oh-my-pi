@@ -764,7 +764,7 @@ const REFRESH_USAGE = {
 
 /**
  * Saves a cache refresh's record after the session's leaf, as the cache warmer does after a refresh that read the
- * cached prompt (`AgentSession`'s `#recordCacheWarmUsage`), sent at `sentAt`; returns its id.
+ * cached prompt (`AgentSession`'s `recordCacheWarmUsage`), sent at `sentAt`; returns its id.
  */
 function saveCacheRefresh(
 	sessionManager: SessionManager,
