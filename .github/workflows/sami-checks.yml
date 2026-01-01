@@ -54,9 +54,11 @@
 #     the runner's user and as root;
 #   - the rest of the root workspace under nextest, in 2 partitions, as both users;
 #   - TypeScript: natives, utils, scripts/ci-release-publish.test.ts, scripts/test-env.test.ts (the
-#     test preload's environment and its name census) and mnemopi --isolate in one job;
-#     coding-agent --isolate over 10 shards by file; check:ts. The host addon they load is built
-#     once, in the natives job.
+#     test preload's environment and its name census), mnemopi --isolate and the coding-agent files
+#     that need a database, against this job's own PostgreSQL 16 (its `services:` container; sc.py
+#     TS_SMALL_POSTGRES names them and ts.sh gives them its URL), in one job; coding-agent
+#     --isolate over 10 shards by file, with no database; check:ts. The host addon they load is
+#     built once, in the natives job.
 #   - the Rust tests under Bazel (`bazel test //crates/...` with the known-failure gate, the other
 #     cargo workspaces, sdk/rust/omp-rpc among them, and the tests only macOS can run): the
 #     rust-test and rust-test-macos jobs call .github/workflows/sami-rust-test.yml, one for each of
@@ -710,6 +712,23 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'ts-small') && needs.natives.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    # The database the units sc.py TS_SMALL_POSTGRES names run against; the other units never read it.
+    # The image and its settings are the test harness's: postgres:16 (16.16), its linux/amd64 manifest.
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres@sha256:73e58c1416f6a41db12def341b6ae0b2da6f279e7a8474c866ea7f81c5634986
+        env:
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: omp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d omp_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
+    env:
+      SC_POSTGRES_URL: postgres://postgres:ci@127.0.0.1:5432/omp_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
