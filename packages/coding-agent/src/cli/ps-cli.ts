@@ -164,11 +164,14 @@ async function runList(cmd: PsCommandArgs): Promise<void> {
 					service: scope.service,
 					runtimeDir: scope.runtimeDir,
 					brokerPid: scope.brokerPid,
+					brokerUnknown: scope.brokerUnknown,
 					daemons: daemons.map(row => ({
 						...row.snapshot,
 						command: row.command,
 						cwd: row.cwd,
 						supervised: row.supervised,
+						// The state the broker last recorded, which no reading now confirms, and why.
+						stateUnknown: row.stateUnknown,
 					})),
 				})),
 				null,
@@ -213,6 +216,11 @@ function printTable(rows: PsDaemonRow[]): void {
 	for (const [index, row] of cells.entries()) {
 		const line = render(row);
 		console.log(TERMINAL_STATES[rows[index].snapshot.state] ? chalk.dim(line) : line);
+	}
+	for (const row of rows) {
+		if (row.stateUnknown !== undefined) {
+			console.log(chalk.yellow(`  ${row.snapshot.name}: state unknown: ${row.stateUnknown}`));
+		}
 	}
 }
 

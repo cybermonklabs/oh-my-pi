@@ -41,6 +41,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { $which, __resetDirsFromEnvForTests, isRecord, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { closeProjectDaemonBrokers } from "./helpers/daemon-brokers";
 import { restoringSessionManager } from "./helpers/restoring-session-manager";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
@@ -83,6 +84,13 @@ afterEach(async () => {
 	await AgentLifecycleManager.global().dispose();
 	AgentLifecycleManager.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
+	// A `wait` or `proc://` call started the project's daemon broker, and this process's connection keeps it
+	// running: end it here, while the dirs it was found by are still this test's. A teardown that throws still
+	// lets the rest of this cleanup run, and its error is thrown last.
+	const brokerFailure = await closeProjectDaemonBrokers([root.join("home", "work")]).then(
+		left => (left.length > 0 ? new Error(`Daemon broker teardown: ${left.join("; ")}`) : undefined),
+		(error: unknown) => error ?? new Error("Daemon broker teardown failed"),
+	);
 	unregisterCustomApis(MOCK_API_SOURCE);
 	vi.restoreAllMocks();
 	for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
@@ -90,6 +98,7 @@ afterEach(async () => {
 	AgentStorage.close();
 	closeModelCache();
 	root.removeSync();
+	if (brokerFailure !== undefined) throw brokerFailure;
 });
 
 const WORKER: AgentDefinition = {
