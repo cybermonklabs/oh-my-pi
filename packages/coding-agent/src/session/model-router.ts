@@ -398,8 +398,11 @@ export class ModelRouter {
 		};
 		// The candidates passed over for their key alone (`none` names them).
 		const keyless: T[] = [];
-		// The candidate's key, read under the run's signal: its answer, `undefined` to pass it over, or aborted.
+		// The candidate's key, read under the run's signal: its answer, `undefined` to pass it over, or aborted. An
+		// abort that landed since the last check (an earlier candidate's key read ends before a reserved candidate is
+		// served) starts no key read.
 		const serve = async (candidate: T): Promise<RouteAnswer<T> | undefined> => {
+			if (signal?.aborted) return ABORTED;
 			if (request.key === false) {
 				// The host's test may have awaited: a cooldown recorded meanwhile passes the candidate over.
 				if (cooling(candidate)) return undefined;

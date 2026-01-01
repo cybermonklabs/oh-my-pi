@@ -3596,7 +3596,7 @@ export class AcpAgent implements Agent {
 							summarize: options?.summarize,
 							failuresAfterCommit,
 						});
-						return { cancelled: result.cancelled };
+						return { cancelled: result.cancelled, lostBashResult: result.lostBashResult };
 					}),
 				switchSession: sessionPath =>
 					this.#reportingFailuresAfterCommit(record, async failuresAfterCommit => {

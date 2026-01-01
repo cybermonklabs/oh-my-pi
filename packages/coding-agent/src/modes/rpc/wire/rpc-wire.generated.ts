@@ -660,6 +660,15 @@ export interface NavigateTreeResult {
 	editorText?: string;
 	/** Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else. */
 	failuresAfterCommit?: string[];
+	/** Set on an aborted navigation whose Bash flush lost a queued result: its append failed and may have written, so it is not retried. The navigation is still cancelled; this names the result the session does not hold. */
+	lostBashResult?: LostBashResult;
+}
+
+/** A queued Bash result a flush did not record. */
+export interface LostBashResult {
+	command: string;
+	/** The append's error message. */
+	error: string;
 }
 
 export interface TokenUsage {
