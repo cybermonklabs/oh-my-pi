@@ -325,3 +325,23 @@ func TestResultDecoding(t *testing.T) {
 		t.Fatalf("command error: %v", err)
 	}
 }
+
+func TestAStopThatIsNotConfirmedIsItsOwnState(t *testing.T) {
+	var unconfirmed BashResult
+	if err := json.Unmarshal([]byte(`{"output":"[Command cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed]\n","cancelled":false,"stopUnconfirmed":true,"truncated":false,"totalLines":1,"totalBytes":99,"outputLines":1,"outputBytes":99}`), &unconfirmed); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if unconfirmed.Cancelled {
+		t.Fatalf("cancelled = true for an unconfirmed stop")
+	}
+	if unconfirmed.StopUnconfirmed == nil || !*unconfirmed.StopUnconfirmed {
+		t.Fatalf("stopUnconfirmed = %v, want true", unconfirmed.StopUnconfirmed)
+	}
+	var stopped BashResult
+	if err := json.Unmarshal([]byte(`{"output":"[Command cancelled]\n","cancelled":true,"truncated":false,"totalLines":1,"totalBytes":20,"outputLines":1,"outputBytes":20}`), &stopped); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !stopped.Cancelled || stopped.StopUnconfirmed != nil {
+		t.Fatalf("stopped: cancelled %v, stopUnconfirmed %v", stopped.Cancelled, stopped.StopUnconfirmed)
+	}
+}

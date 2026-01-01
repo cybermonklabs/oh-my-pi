@@ -210,7 +210,7 @@ mod unix {
 	#[cfg(target_os = "linux")]
 	fn ignored_from_status(mut input: impl io::BufRead) -> Option<SigSet> {
 		let mut line = Vec::new();
-		while input.read_until(b'\n', &mut line).ok()? != 0 {
+		while pi_builtins::held::read_until(&mut input, b'\n', &mut line).ok()? != 0 {
 			if let Some(mask) = line.strip_prefix(b"SigIgn:\t") {
 				let mask = std::str::from_utf8(mask).ok()?.trim();
 				let mut bits = u64::from_str_radix(mask, 16).ok()?;

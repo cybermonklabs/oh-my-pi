@@ -362,6 +362,8 @@ pub struct Session {
 	waker:      Waker,
 	children:   Children,
 	image:      LatestImage,
+	/// The cancel level of the run in flight, for [`RunStopper`].
+	current:    Arc<parking_lot::Mutex<Option<Arc<CancelLevel>>>>,
 	/// [`SessionConfig::term_grace`].
 	term_grace: Duration,
 }
@@ -445,7 +447,7 @@ impl Session {
 			image: image.clone(),
 		};
 		runtime.spawn(driver.serve());
-		Ok(Self { jobs: Some(jobs), waker, children, image, term_grace })
+		Ok(Self { jobs: Some(jobs), waker, children, image, current: Arc::default(), term_grace })
 	}
 
 	/// The session's state as of its last command boundary; see
@@ -458,6 +460,11 @@ impl Session {
 	/// [`Session::run`] borrows the session.
 	pub fn children(&self) -> Children {
 		self.children.clone()
+	}
+
+	/// A handle that stops the run in flight from any thread ([`RunStopper`]).
+	pub fn stopper(&self) -> RunStopper {
+		RunStopper { current: Arc::clone(&self.current), waker: self.waker.clone() }
 	}
 
 	/// Number of background jobs (`cmd &`) still running an external
@@ -524,6 +531,7 @@ impl Session {
 		let level = Arc::new(CancelLevel::default());
 		let (reply_tx, reply_rx) = flume::bounded(1);
 		let job = Job { options, stdio, cancel: Arc::clone(&level), reply: reply_tx };
+		*self.current.lock() = Some(Arc::clone(&level));
 		jobs
 			.send(Request::Run(job))
 			.map_err(|_| SessionError::Closed)?;
@@ -548,6 +556,7 @@ impl Session {
 		};
 		guard.armed = false;
 		drop(guard);
+		*self.current.lock() = None;
 		match outcome {
 			Some(Ok(outcome)) => Ok(outcome),
 			Some(Err(_)) => {
@@ -618,6 +627,113 @@ impl Drop for CancelOnDrop<'_> {
 	fn drop(&mut self) {
 		if self.armed {
 			self.raise(CancelLevel::KILL);
+		}
+	}
+}
+
+/// Stops the session's run in flight from any thread.
+///
+/// It does not wait for the run's own future ([`Session::run_with`]) to be
+/// polled: it raises the run's cancel level, which the driver reads before
+/// each step, and wakes the driver. A run that ended takes nothing from it,
+/// so a late stop cannot cancel the next run.
+#[derive(Clone)]
+pub struct RunStopper {
+	current: Arc<parking_lot::Mutex<Option<Arc<CancelLevel>>>>,
+	waker:   Waker,
+}
+
+impl RunStopper {
+	/// Stop the run in flight with `TERM`, as a fired `cancel` of
+	/// [`Session::run_with`] does (and `KILL` follows from there). Nothing
+	/// when no run is in flight.
+	pub fn stop(&self) {
+		if let Some(level) = &*self.current.lock() {
+			level.0.fetch_max(CancelLevel::TERM, Ordering::AcqRel);
+			self.waker.wake_by_ref();
+		}
+	}
+}
+
+#[cfg(test)]
+mod stopper_tests {
+	use std::time::Instant;
+
+	use super::*;
+	use crate::sys::StdFs;
+
+	/// A stop reaches the run through [`RunStopper`] while the run's own
+	/// future is not polled, as a starved task on a loaded Windows runner
+	/// was (340-648 ms): the driver applies `TERM` and the run's trap writes
+	/// its file within the load rows' 1 s bound, for a busy loop and for a
+	/// wait. Before, only a poll of `run_with` raised the cancel, and with
+	/// the future held here the file never came.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_stop_reaches_the_run_while_its_future_is_not_polled() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let env = std::env::vars()
+			.map(|(k, v)| (BString::from(k), BString::from(v)))
+			.collect();
+		let cwd = BString::from(dir.path().to_string_lossy().replace('\\', "/"));
+		let mut session = Session::new(SessionConfig {
+			env,
+			cwd,
+			fs: Box::new(StdFs::default()),
+			vfs: None,
+			runtime: tokio::runtime::Handle::current(),
+			output_decoding: None,
+			term_grace: crate::host::TERM_GRACE,
+		})
+		.expect("session");
+		let stopper = session.stopper();
+		for (i, body) in ["while :; do :; done", "sleep 1000"]
+			.into_iter()
+			.enumerate()
+		{
+			let (ready, stopped) =
+				(dir.path().join(format!("ready{i}")), dir.path().join(format!("stopped{i}")));
+			let command = format!(
+				"trap ': > stopped{i}; exit 3' TERM; : > ready{i}; {body}; echo after > stopped{i}"
+			);
+			let run = session.run_with(
+				RunOptions::new(command),
+				RunStdio::default(),
+				CancellationToken::new(),
+			);
+			tokio::pin!(run);
+			// Poll the run until its trap is set.
+			let started = Instant::now();
+			while !ready.exists() {
+				assert!(started.elapsed() < Duration::from_secs(20), "{body}: the run did not start");
+				let _ = tokio::time::timeout(Duration::from_millis(10), &mut run).await;
+			}
+			// From here the run's future is not polled until the file comes.
+			let fired = Instant::now();
+			stopper.stop();
+			let seen = loop {
+				if stopped.exists() {
+					break Some(fired.elapsed());
+				}
+				if fired.elapsed() > Duration::from_secs(5) {
+					break None;
+				}
+				tokio::time::sleep(Duration::from_millis(2)).await;
+			};
+			eprintln!("{body}: the trap ran {seen:?} after the stop, the run's future not polled");
+			assert!(
+				seen.is_some_and(|t| t < Duration::from_secs(1)),
+				"{body}: the trap ran {seen:?} after the stop"
+			);
+			let outcome = tokio::time::timeout(Duration::from_secs(10), &mut run)
+				.await
+				.expect("the run reports")
+				.expect("the run");
+			assert_eq!(outcome.status, 3, "{body}");
+			assert_eq!(
+				std::fs::read(&stopped).expect("the file").len(),
+				0,
+				"{body}: the script ran on"
+			);
 		}
 	}
 }

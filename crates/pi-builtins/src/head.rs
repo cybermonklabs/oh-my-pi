@@ -15,7 +15,10 @@ use pi_vfs::File;
 use thiserror::Error;
 use uucore::{display::Quotable, line_ending::LineEnding};
 
-use crate::host::{Host, Utility, matches_parser};
+use crate::{
+	held,
+	host::{Host, Utility, matches_parser},
+};
 
 const BUF_SIZE: usize = 65536;
 
@@ -335,23 +338,44 @@ use memchr::memchr_iter;
 
 const BUF_SIZE: usize = 65536;
 
+/// One buffer of a queue: the bytes in `buffer[start_index..end]` are held.
+/// `buffer` is zero-filled to [`BUF_SIZE`] once, on its first read, and
+/// reads go into it after `end`, so a short read costs its own bytes, not a
+/// fill of the whole buffer.
 struct TakeAllBuffer {
 	buffer:      Vec<u8>,
 	start_index: usize,
+	end:         usize,
 }
 
 impl TakeAllBuffer {
 	fn new() -> Self {
-		Self { buffer: vec![], start_index: 0 }
+		Self { buffer: vec![], start_index: 0, end: 0 }
 	}
 
 	fn fill_buffer(&mut self, reader: &mut impl Read) -> std::io::Result<usize> {
-		self.buffer.resize(BUF_SIZE, 0);
 		self.start_index = 0;
+		self.end = 0;
+		self.fill_more(reader)
+	}
+
+	/// Whether a read can add to this buffer: a short read leaves room, so
+	/// the next read goes after it instead of into a new buffer and the
+	/// queue holds about as much memory as input.
+	fn has_room(&self) -> bool {
+		self.end < BUF_SIZE
+	}
+
+	/// One read after the bytes the buffer holds, up to [`BUF_SIZE`]; 0 at
+	/// the end of the input.
+	fn fill_more(&mut self, reader: &mut impl Read) -> std::io::Result<usize> {
+		if self.buffer.len() < BUF_SIZE {
+			self.buffer.resize(BUF_SIZE, 0);
+		}
 		loop {
-			match reader.read(&mut self.buffer[..]) {
+			match reader.read(&mut self.buffer[self.end..]) {
 				Ok(n) => {
-					self.buffer.truncate(n);
+					self.end += n;
 					return Ok(n);
 				},
 				Err(e) if e.kind() == ErrorKind::Interrupted => (),
@@ -364,7 +388,7 @@ impl TakeAllBuffer {
 		let buffer_to_write = &self.remaining_buffer()[..bytes];
 		writer.write_all(buffer_to_write)?;
 		self.start_index += bytes;
-		assert!(self.start_index <= self.buffer.len());
+		assert!(self.start_index <= self.end);
 		Ok(())
 	}
 
@@ -385,7 +409,7 @@ impl TakeAllBuffer {
 	}
 
 	fn remaining_buffer(&self) -> &[u8] {
-		&self.buffer[self.start_index..]
+		&self.buffer[self.start_index..self.end]
 	}
 
 	fn remaining_bytes(&self) -> usize {
@@ -393,8 +417,8 @@ impl TakeAllBuffer {
 	}
 
 	fn is_empty(&self) -> bool {
-		assert!(self.start_index <= self.buffer.len());
-		self.start_index == self.buffer.len()
+		assert!(self.start_index <= self.end);
+		self.start_index == self.end
 	}
 }
 
@@ -414,32 +438,42 @@ impl TakeAllBuffer {
 /// return. 3 - Write either the full first buffer of data, or just enough bytes
 /// to get back down to having     the required `n` bytes of data queued.
 /// 4 - Go back to (1).
+///
+/// A read that leaves room in the last buffer is followed by one into that
+/// room, and bytes past the `n` kept are written after each read, so the
+/// queue holds about `n` bytes. Its buffers are input held: past
+/// [`crate::held::input_max`] bytes the copy fails with
+/// [`crate::held::TooLong`].
 pub(super) fn copy_all_but_n_bytes(
 	reader: &mut impl Read,
 	writer: &mut impl Write,
 	n: usize,
 ) -> std::io::Result<usize> {
+	let limit = crate::held::input_max();
 	let mut buffers: VecDeque<TakeAllBuffer> = VecDeque::new();
 	let mut empty_buffer_pool: Vec<TakeAllBuffer> = vec![];
 	let mut buffered_bytes: usize = 0;
 	let mut total_bytes_copied = 0;
 	loop {
-		loop {
-			// Try to buffer at least enough to write the entire first buffer.
-			let front_buffer = buffers.front();
-			if let Some(front_buffer) = front_buffer
-				&& buffered_bytes >= n + front_buffer.remaining_bytes()
-			{
-				break;
-			}
-			let mut new_buffer = empty_buffer_pool.pop().unwrap_or_else(TakeAllBuffer::new);
-			let filled_bytes = new_buffer.fill_buffer(reader)?;
+		// Buffer until some bytes are past the `n` kept.
+		while buffered_bytes <= n {
+			let filled_bytes = match buffers.back_mut() {
+				Some(back) if back.has_room() => back.fill_more(reader)?,
+				_ => {
+					let mut new_buffer = empty_buffer_pool.pop().unwrap_or_else(TakeAllBuffer::new);
+					let filled_bytes = new_buffer.fill_buffer(reader)?;
+					if filled_bytes > 0 {
+						buffers.push_back(new_buffer);
+					}
+					filled_bytes
+				},
+			};
 			if filled_bytes == 0 {
 				// filled_bytes==0 => Eof
 				break;
 			}
-			buffers.push_back(new_buffer);
 			buffered_bytes += filled_bytes;
+			check_held(buffers.len(), limit)?;
 		}
 
 		// If we've got <=n bytes buffered here we have nothing left to do.
@@ -461,6 +495,11 @@ pub(super) fn copy_all_but_n_bytes(
 		}
 	}
 	Ok(total_bytes_copied)
+}
+
+/// Fails once `buffers` buffers, the input a queue holds, pass `limit` bytes.
+fn check_held(buffers: usize, limit: usize) -> std::io::Result<()> {
+	crate::held::check_limit(buffers.saturating_mul(BUF_SIZE), limit).map_err(std::io::Error::from)
 }
 
 struct TakeAllLinesBuffer {
@@ -485,15 +524,28 @@ impl TakeAllLinesBuffer {
 		separator: u8,
 	) -> std::io::Result<BytesAndLines> {
 		self.partial_line = false;
-		let bytes_read = self.inner.fill_buffer(reader)?;
+		self.terminated_lines = 0;
+		self.inner.start_index = 0;
+		self.inner.end = 0;
+		self.fill_more(reader, separator)
+	}
+
+	fn has_room(&self) -> bool {
+		self.inner.has_room()
+	}
+
+	/// One read after the bytes the buffer holds ([`TakeAllBuffer::fill_more`]);
+	/// returns the bytes and the lines it added.
+	fn fill_more(&mut self, reader: &mut impl Read, separator: u8) -> std::io::Result<BytesAndLines> {
+		let start = self.inner.end;
+		let bytes_read = self.inner.fill_more(reader)?;
 		// Count the number of lines...
-		self.terminated_lines = memchr_iter(separator, self.inner.remaining_buffer()).count();
-		if let Some(last_char) = self.inner.remaining_buffer().last()
-			&& *last_char != separator
-		{
-			self.partial_line = true;
+		let added = memchr_iter(separator, &self.inner.buffer[start..self.inner.end]).count();
+		self.terminated_lines += added;
+		if let Some(last_char) = self.inner.remaining_buffer().last() {
+			self.partial_line = *last_char != separator;
 		}
-		Ok(BytesAndLines { bytes: bytes_read, terminated_lines: self.terminated_lines })
+		Ok(BytesAndLines { bytes: bytes_read, terminated_lines: added })
 	}
 
 	fn write_lines(
@@ -528,12 +580,13 @@ impl TakeAllLinesBuffer {
 		Ok(ret)
 	}
 
-	fn is_empty(&self) -> bool {
-		self.inner.is_empty()
-	}
-
+	#[cfg(test)]
 	fn terminated_lines(&self) -> usize {
 		self.terminated_lines
+	}
+
+	fn is_empty(&self) -> bool {
+		self.inner.is_empty()
 	}
 
 	fn partial_line(&self) -> bool {
@@ -565,6 +618,11 @@ impl TakeAllLinesBuffer {
 /// instances. The `partial_line` flag on [`TakeAllLinesBuffer`] tracks this,
 /// and we use that to ensure that we write out enough lines in the case that
 /// the input file doesn't end with a `separator` character.
+///
+/// As in [`copy_all_but_n_bytes`], buffers fill up and lines past the `n`
+/// kept are written after each read, so the queue holds the last `n` lines
+/// (and the line not ended yet). Past [`crate::held::input_max`] bytes held
+/// the copy fails with [`crate::held::TooLong`].
 pub(super) fn copy_all_but_n_lines<R: Read, W: Write>(
 	mut reader: R,
 	writer: &mut W,
@@ -573,30 +631,31 @@ pub(super) fn copy_all_but_n_lines<R: Read, W: Write>(
 ) -> std::io::Result<usize> {
 	// This function requires `n` > 0. Assert it!
 	assert!(n > 0);
+	let limit = crate::held::input_max();
 	let mut buffers: VecDeque<TakeAllLinesBuffer> = VecDeque::new();
 	let mut buffered_terminated_lines: usize = 0;
 	let mut empty_buffers = vec![];
 	let mut total_bytes_copied = 0;
 	loop {
-		// Try to buffer enough such that we can write out the entire first buffer.
-		loop {
-			// First check if we have enough lines buffered that we can write out the entire
-			// front buffer. If so, break.
-			let front_buffer = buffers.front();
-			if let Some(front_buffer) = front_buffer
-				&& buffered_terminated_lines > n + front_buffer.terminated_lines()
-			{
-				break;
-			}
-			// Else we need to try to buffer more data...
-			let mut new_buffer = empty_buffers.pop().unwrap_or_else(TakeAllLinesBuffer::new);
-			let fill_result = new_buffer.fill_buffer(&mut reader, separator)?;
+		// Buffer until some lines are past the `n` kept.
+		while buffered_terminated_lines <= n {
+			let fill_result = match buffers.back_mut() {
+				Some(back) if back.has_room() => back.fill_more(&mut reader, separator)?,
+				_ => {
+					let mut new_buffer = empty_buffers.pop().unwrap_or_else(TakeAllLinesBuffer::new);
+					let fill_result = new_buffer.fill_buffer(&mut reader, separator)?;
+					if fill_result.bytes > 0 {
+						buffers.push_back(new_buffer);
+					}
+					fill_result
+				},
+			};
 			if fill_result.bytes == 0 {
 				// fill_result.bytes == 0 => EoF.
 				break;
 			}
 			buffered_terminated_lines += fill_result.terminated_lines;
-			buffers.push_back(new_buffer);
+			check_held(buffers.len(), limit)?;
 		}
 
 		// If we've not buffered more lines than we need to hold back we must be done.
@@ -673,6 +732,7 @@ pub(super) fn take_lines<R>(reader: R, limit: u64, separator: u8) -> TakeLines<R
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 
 	use std::io::{BufRead, BufReader};
@@ -1150,6 +1210,11 @@ fn wrap_in_stdout_error(err: io::Error) -> io::Error {
 	io::Error::new(err.kind(), format!("error writing 'standard output': {err}"))
 }
 
+/// [`wrap_in_stdout_error`], but an input held past the limit
+/// ([`held::TooLong`]) stays the input's read error.
+fn wrap_unless_too_long(err: io::Error) -> io::Error {
+	if held::is_too_long(&err) { err } else { wrap_in_stdout_error(err) }
+}
 
 fn read_n_bytes(input: impl Read, output: &mut impl Write, n: u64) -> io::Result<u64> {
 	let mut reader = input.take(n);
@@ -1178,7 +1243,7 @@ fn read_but_last_n_bytes(mut input: impl Read, output: &mut impl Write, n: u64) 
 	let mut bytes_written: u64 = 0;
 	if let Some(n) = catch_too_large_numbers_in_backwards_bytes_or_lines(n) {
 		bytes_written = copy_all_but_n_bytes(&mut input, output, n)
-			.map_err(wrap_in_stdout_error)?
+			.map_err(wrap_unless_too_long)?
 			.try_into()
 			.unwrap();
 
@@ -1197,7 +1262,7 @@ fn read_but_last_n_lines(mut input: impl Read, output: &mut impl Write, n: u64, 
 	let mut bytes_written: u64 = 0;
 	if let Some(n) = catch_too_large_numbers_in_backwards_bytes_or_lines(n) {
 		bytes_written = copy_all_but_n_lines(input, output, n, separator)
-			.map_err(wrap_in_stdout_error)?
+			.map_err(wrap_unless_too_long)?
 			.try_into()
 			.unwrap();
 		// Make sure we finish writing everything to the target before
@@ -1626,5 +1691,65 @@ mod tests {
 		let mut input = Cursor::new("a\nb");
 		assert_eq!(find_nth_line_from_end(&mut input, 0, b'\n').unwrap(), 3);
 		assert_eq!(find_nth_line_from_end(&mut input, 1, b'\n').unwrap(), 2);
+	}
+
+	/// A reader that hands out one byte per read, as a slow pipe does.
+	struct OneByte<'a>(&'a [u8]);
+
+	impl io::Read for OneByte<'_> {
+		fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+			let Some((first, rest)) = self.0.split_first() else { return Ok(0) };
+			let Some(slot) = buf.first_mut() else { return Ok(0) };
+			*slot = *first;
+			self.0 = rest;
+			Ok(1)
+		}
+	}
+
+	/// Contract: `head -n -1` of a line with no end past the limit fails with
+	/// the named error and status 1 instead of holding the whole line. Status
+	/// 1 is GNU head's for a failed read: GNU coreutils 9.5 src/head.c:587-588
+	/// (`elide_tail_lines_pipe`) `error (0, errno, _("error reading %s"), ...)`
+	/// / `ok = false`, :1096 `return ok ? EXIT_SUCCESS : EXIT_FAILURE`.
+	#[test]
+	fn all_but_last_line_past_the_limit_fails_with_the_named_error() {
+		let _limit = crate::held::TestLimit::set(4 * BUF_SIZE);
+		let line = "x".repeat(5 * BUF_SIZE + 1);
+		let (code, capture) = run_util::<Head>(&["-n", "-1"], &line, "/");
+		assert_eq!((code, capture.out().as_str()), (1, ""));
+		assert_eq!(
+			capture.err(),
+			format!("head: error reading 'standard input': input longer than {} bytes\n", 4 * BUF_SIZE)
+		);
+	}
+
+	/// Contract: `head -n -N` keeps only its last N lines, so short lines far
+	/// past the limit pass, also when each read brings one byte (the queue
+	/// fills its buffers instead of keeping one per read).
+	#[test]
+	fn all_but_last_lines_of_an_input_past_the_limit_pass() {
+		let _limit = crate::held::TestLimit::set(2 * BUF_SIZE);
+		let input: String = (0..4 * BUF_SIZE / 8).map(|i| format!("L{i:06}\n")).collect();
+		let kept = input.len() - 16;
+		let (code, capture) = run_util::<Head>(&["-n", "-2"], &input, "/");
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert!(capture.out() == input[..kept], "head -n -2 printed the wrong lines");
+		let mut out = Vec::new();
+		let copied = copy_all_but_n_lines(OneByte(input.as_bytes()), &mut out, 2, b'\n').unwrap();
+		assert_eq!(copied, kept);
+		assert!(out == input.as_bytes()[..kept], "one-byte reads printed the wrong lines");
+	}
+
+	/// Contract: `head -c -N` keeps N bytes: within the limit an input past it
+	/// passes; past the limit the named error.
+	#[test]
+	fn all_but_last_bytes_are_held_within_the_limit() {
+		let _limit = crate::held::TestLimit::set(2 * BUF_SIZE);
+		let input = vec![b'y'; 4 * BUF_SIZE];
+		let mut out = Vec::new();
+		assert_eq!(copy_all_but_n_bytes(&mut OneByte(&input), &mut out, 3).unwrap(), input.len() - 3);
+		assert_eq!(out.len(), input.len() - 3);
+		let error = copy_all_but_n_bytes(&mut &input[..], &mut Vec::new(), 3 * BUF_SIZE).unwrap_err();
+		assert!(crate::held::is_too_long(&error), "{error}");
 	}
 }

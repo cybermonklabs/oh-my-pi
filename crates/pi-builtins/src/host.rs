@@ -777,6 +777,7 @@ mod msys {
 /// probe can be made or read. The result is not cached, since another host
 /// component may change the process mask.
 #[cfg(unix)]
+#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
 pub fn read_process_umask() -> Option<u32> {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	if let Some(mask) = std::fs::read_to_string("/proc/self/status")
@@ -971,6 +972,7 @@ pub(crate) fn process_umask() -> u32 {
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod umask_tests {
 	use std::cell::Cell;
 
@@ -1585,20 +1587,22 @@ impl Host {
 		until_cancelled(&self.stdin.cancel, source.read(buf)).await
 	}
 
-	/// Reads the rest of stdin into `buf`, failing with `io::ErrorKind::OutOfMemory` past `limit` bytes.
+	/// Reads the rest of stdin into `buf`, which holds at most
+	/// [`held::input_max`](crate::held::input_max) bytes.
 	///
 	/// Returns the bytes appended; on an error, or when the future is dropped
 	/// mid-read, `buf` keeps what was read within the limit.
 	///
 	/// # Errors
 	///
-	/// [`io::ErrorKind::OutOfMemory`] past `limit`, else the read error.
-	pub async fn read_stdin_to_end(&mut self, buf: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
+	/// [`held::TooLong`](crate::held::TooLong) (as an [`io::Error`], kind
+	/// [`io::ErrorKind::OutOfMemory`]) past the limit, else the read error.
+	pub async fn read_stdin_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
 		if self.stdin.cancel.fired() {
 			return Err(pi_vfs::cancelled());
 		}
 		let source = open_stdin(&mut self.stdin_source, &self.stdin.file)?;
-		until_cancelled(&self.stdin.cancel, source.read_to_end(buf, limit)).await
+		until_cancelled(&self.stdin.cancel, source.read_to_end(buf)).await
 	}
 
 	/// A launcher for child processes started by this utility.
@@ -2060,6 +2064,7 @@ pub(crate) fn command_line_too_long(error: &io::Error, program: &Path, line: usi
 /// refusal it decides. The shell's twin is `interpreter_path_too_long` in
 /// pi-shell's VM.
 #[cfg(unix)]
+#[expect(clippy::disallowed_methods, reason = "take(256) bounds the read to the 256 bytes of a #! line")]
 fn interpreter_path_too_long(path: &Path, cwd: &Path) -> bool {
 	use std::{io::Read as _, os::unix::ffi::OsStrExt as _};
 	let Ok(file) = std::fs::File::open(path) else {
@@ -2801,6 +2806,7 @@ const ALONE_FOR: Duration = Duration::from_secs(120);
 /// tests share their process. The process is killed and reaped where it
 /// outlasts [`ALONE_FOR`], and ends with this one.
 #[cfg(all(test, target_os = "linux"))]
+#[expect(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
 	use std::{
 		os::unix::process::CommandExt as _,
@@ -2880,6 +2886,7 @@ pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) 
 /// bash tool command) starts at 1000; the value of the test runner itself
 /// never changes.
 #[cfg(all(test, target_os = "linux"))]
+#[expect(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 pub(crate) fn below_tool_score(module: &str, name: &str) -> Option<String> {
 	if !alone(module, name, &[]) {
 		return None;
@@ -4172,6 +4179,7 @@ macro_rules! matches_parser {
 pub(crate) use matches_parser;
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod testing {
 	//! In-memory [`Host`] construction for unit tests.
 
@@ -5841,7 +5849,7 @@ mod testing {
 			host.set_test_stdin(OpenFile::from(reader));
 
 			let mut bytes = Vec::new();
-			let read = host.read_stdin_to_end(&mut bytes, usize::MAX);
+			let read = host.read_stdin_to_end(&mut bytes);
 			let write = async {
 				tokio::task::yield_now().await;
 				writer.write_all(b"one ").unwrap();

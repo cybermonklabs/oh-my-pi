@@ -1332,10 +1332,9 @@ fn files0_iter(
 	reader: impl io::Read,
 	err_path: OsString,
 ) -> impl Iterator<Item = InputIterItem> {
-	use std::io::BufRead;
+	// One name at a time is input held: past the limit the read fails.
 	let mut iterator = Some(
-		io::BufReader::new(reader)
-			.split(b'\0')
+		crate::held::split(io::BufReader::new(reader), b'\0')
 			.map(move |result| match result {
 				Ok(path) if path == STDIN_REPR.as_bytes() => {
 					Ok(Input::Stdin(StdinKind::Explicit))

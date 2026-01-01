@@ -1492,14 +1492,7 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static, W: Write + Send>
 async fn read_auxiliary_file(host: &mut Host, path: &OsStr) -> Result<Vec<u8>, String> {
 	let result = if path == OsStr::new("-") {
 		let mut bytes = Vec::new();
-		match host.read_stdin_to_end(&mut bytes, MAX_LINE_BYTES).await {
-			Ok(_) => Ok(bytes),
-			Err(error) if error.kind() == io::ErrorKind::OutOfMemory => Err(io::Error::other(format!(
-				"pattern file larger than {} MiB",
-				MAX_LINE_BYTES >> 20
-			))),
-			Err(error) => Err(error),
-		}
+		host.read_stdin_to_end(&mut bytes).await.map(|_| bytes)
 	} else {
 		read_pattern_file(&host.vfs(), &host.resolve(path)).await
 	};
@@ -1602,7 +1595,7 @@ async fn build_path_rules(host: &mut Host, cli: &GrepArgs, matches: &ArgMatches)
 /// as one endless run of NUL bytes) grows it until the kernel kills the host. A
 /// longer line is reported as an error for that file and the search goes on.
 /// Pattern files (`-f`) are held to the same size.
-pub(crate) const MAX_LINE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_LINE_BYTES: usize = crate::held::INPUT_MAX;
 
 /// The searcher's own allocation cap, a backstop behind [`check_run`].
 ///
@@ -1612,22 +1605,6 @@ pub(crate) const MAX_LINE_BYTES: usize = 256 * 1024 * 1024;
 /// reported with the searcher's own message.
 pub(crate) const SEARCH_HEAP_LIMIT: usize = MAX_LINE_BYTES + (1 << 20);
 
-/// A search stopped because one record outgrew [`MAX_LINE_BYTES`].
-#[derive(Debug)]
-pub(crate) struct LineLimitExceeded {
-	/// The searcher buffers the whole file (multi-line search), not one line.
-	whole_file: bool,
-}
-
-impl fmt::Display for LineLimitExceeded {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let what = if self.whole_file { "file larger than" } else { "line longer than" };
-		write!(f, "{what} {} MiB, not searched", MAX_LINE_BYTES >> 20)
-	}
-}
-
-impl std::error::Error for LineLimitExceeded {}
-
 /// The record terminator `searcher` buffers up to, or `None` when it buffers
 /// the whole input (multi-line search).
 pub(crate) fn bound_terminator<M: Matcher>(searcher: &Searcher, matcher: M) -> Option<u8> {
@@ -1635,7 +1612,8 @@ pub(crate) fn bound_terminator<M: Matcher>(searcher: &Searcher, matcher: M) -> O
 }
 
 /// Accounts one more `chunk` of input against [`MAX_LINE_BYTES`], failing with
-/// a typed [`LineLimitExceeded`] instead of letting the searcher's buffer grow.
+/// a typed [`crate::held::TooLong`] instead of letting the searcher's buffer
+/// grow.
 /// In line mode `run` is the unterminated run carried over from the previous
 /// chunks; in whole-file mode (no terminator) every byte counts.
 pub(crate) fn check_run(terminator: Option<u8>, run: &mut usize, chunk: &[u8]) -> io::Result<()> {
@@ -1651,16 +1629,17 @@ pub(crate) fn check_run(terminator: Option<u8>, run: &mut usize, chunk: &[u8]) -
 		None => (*run + n, *run + n),
 	};
 	if crossing.max(open) > MAX_LINE_BYTES {
-		return Err(io::Error::other(LineLimitExceeded { whole_file: terminator.is_none() }));
+		return Err(crate::held::TooLong { limit: MAX_LINE_BYTES }.into());
 	}
 	*run = open;
 	Ok(())
 }
 
-/// The message for a failed search: [`LineLimitExceeded`] says which bound it
-/// hit, anything else reads as reported.
+/// The message for a failed search: a record past the limit reads as the
+/// named error (`input longer than 268435456 bytes`), anything else as
+/// reported.
 pub(crate) fn describe_search_error(error: &io::Error) -> String {
-	match error.get_ref().and_then(|inner| inner.downcast_ref::<LineLimitExceeded>()) {
+	match error.get_ref().and_then(|inner| inner.downcast_ref::<crate::held::TooLong>()) {
 		Some(limit) => limit.to_string(),
 		None => error.to_string(),
 	}
@@ -1671,13 +1650,7 @@ pub(crate) fn describe_search_error(error: &io::Error) -> String {
 pub(crate) async fn read_pattern_file(fs: &pi_vfs::Fs, path: &Path) -> io::Result<Vec<u8>> {
 	let mut bytes = Vec::new();
 	let mut source = stdio::Source::open(fs, path).await?;
-	match source.read_to_end(&mut bytes, MAX_LINE_BYTES).await {
-		Ok(_) => Ok(bytes),
-		Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
-			Err(io::Error::other(format!("pattern file larger than {} MiB", MAX_LINE_BYTES >> 20)))
-		},
-		Err(error) => Err(error),
-	}
+	source.read_to_end(&mut bytes).await.map(|_| bytes)
 }
 
 fn build_searcher(cli: &GrepArgs, opts: &Options, max_count: Option<u64>) -> SearcherBuilder {
@@ -2058,6 +2031,7 @@ impl AsyncUtility for Grep {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use std::{
 		io::{self, Read, Write},
@@ -2319,7 +2293,7 @@ mod tests {
 		assert_eq!(code, 2, "an unreadable file makes the status 2, as in GNU grep");
 		assert_eq!(capture.out(), "./small\n");
 		let err = capture.err();
-		assert!(err.contains("grep: ./big: line longer than 256 MiB, not searched"), "{err}");
+		assert!(err.contains("grep: ./big: input longer than 268435456 bytes"), "{err}");
 	}
 
 	/// `-f` used to read the whole pattern file into memory, so pointing it at
@@ -2335,7 +2309,7 @@ mod tests {
 		assert_eq!(code, 2);
 		assert_eq!(capture.out(), "");
 		let err = capture.err();
-		assert!(err.contains("grep: big: pattern file larger than 256 MiB"), "{err}");
+		assert!(err.contains("grep: big: input longer than 268435456 bytes"), "{err}");
 	}
 
 	/// Drains `input` through the line bound, as the searcher would, and
@@ -2353,7 +2327,7 @@ mod tests {
 				Ok(()) => {},
 				Err(error) => {
 					assert!(
-						error.get_ref().is_some_and(|inner| inner.is::<LineLimitExceeded>()),
+						crate::held::is_too_long(&error),
 						"untyped error: {error}"
 					);
 					return Some(describe_search_error(&error));
@@ -2371,12 +2345,12 @@ mod tests {
 		let line = || io::repeat(b'x').take(limit);
 
 		assert_eq!(drain_bounded(line().chain(&b"\n"[..]).chain(line()), Some(b'\n')), None);
-		let over = Some("line longer than 256 MiB, not searched".to_owned());
+		let over = Some("input longer than 268435456 bytes".to_owned());
 		assert_eq!(drain_bounded(line().chain(&b"x"[..]), Some(b'\n')), over);
 		assert_eq!(drain_bounded(line().chain(&b"x\nshort\n"[..]), Some(b'\n')), over);
 		assert_eq!(
 			drain_bounded(line().chain(&b"\n"[..]).chain(line()).chain(&b"\n"[..]), None),
-			Some("file larger than 256 MiB, not searched".to_owned())
+			over
 		);
 	}
 
