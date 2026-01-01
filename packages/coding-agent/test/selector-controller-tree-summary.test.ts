@@ -7,6 +7,8 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import type { SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { setKittyProtocolActive } from "@oh-my-pi/pi-tui/keys";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { assistantMsg, createTestSession, userMsg } from "./utilities";
 
 import { cfgBranchSummaryEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
@@ -51,6 +53,7 @@ type NavigateTree = (
 type ShowHookSelector = (title: string, options: string[]) => Promise<string | undefined>;
 
 interface TreeSummaryHarness {
+	ctx: InteractiveModeContext;
 	controller: SelectorController;
 	navigateTree: Mock<NavigateTree>;
 	navigation: Promise<void>;
@@ -87,6 +90,7 @@ function createHarness(summaryChoice = "No summary"): TreeSummaryHarness {
 		editor: {
 			getText: () => "",
 			setText: vi.fn(),
+			setDraft: vi.fn(),
 			onEscape: undefined,
 		},
 		showStatus: vi.fn(),
@@ -112,6 +116,7 @@ function createHarness(summaryChoice = "No summary"): TreeSummaryHarness {
 		selector = result.component as { handleInput(key: string): void };
 	};
 	return {
+		ctx,
 		controller,
 		navigateTree,
 		navigation: navigation.promise,
@@ -193,4 +198,64 @@ describe("SelectorController tree branch summaries", () => {
 			origin: "outside",
 		});
 	});
+});
+
+// Esc while `/tree` shows "Summarizing branch... (Esc to cancel)" cancels the navigation at each point before the
+// summary: the status reads "Branch summarization cancelled", the leaf stays, and the tree selector opens again.
+describe("SelectorController tree branch summary Esc", () => {
+	for (const phase of ["history load", "before-tree hook"] as const) {
+		it(`cancels /tree during the ${phase} and reopens the selector`, async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const finished = Promise.withResolvers<string>();
+			const test = await createTestSession({
+				inMemory: true,
+				extensionRunner: {
+					hasHandlers: (event: string) => event === "session_before_tree",
+					emit: async () => {
+						if (phase === "before-tree hook") {
+							entered.resolve();
+							await release.promise;
+						}
+						return { summary: { summary: "fixture summary" } };
+					},
+				} as unknown as ExtensionRunner,
+			});
+			try {
+				const { sessionManager } = test;
+				const target = sessionManager.appendMessage(userMsg("root"));
+				sessionManager.appendMessage(assistantMsg("first answer"));
+				sessionManager.appendMessage(userMsg("second"));
+				const leaf = sessionManager.appendMessage(assistantMsg("second answer"));
+				if (phase === "history load") {
+					vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValueOnce(false);
+					vi.spyOn(sessionManager, "loadHistory").mockImplementationOnce(async () => {
+						entered.resolve();
+						await release.promise;
+					});
+				}
+				const harness = createHarness();
+				harness.navigateTree.mockImplementation((_id, options) => test.session.navigateTree(target, options));
+				harness.ctx.session.abortBranchSummary = () => test.session.abortBranchSummary();
+				harness.ctx.showStatus = message => finished.resolve(message);
+				harness.ctx.showError = message => finished.resolve(message);
+				harness.controller.showTreeSelector();
+				const originalSelector = harness.selector();
+				originalSelector.handleInput(SHIFT_ENTER);
+				const reached = await Promise.race([entered.promise.then(() => true), finished.promise.then(() => false)]);
+				expect(reached, `UNKNOWN: the navigation ended before the ${phase}`).toBe(true);
+				const onEscape = harness.ctx.editor.onEscape;
+				expect(typeof onEscape).toBe("function");
+				onEscape?.();
+				release.resolve();
+				expect(await finished.promise).toBe("Branch summarization cancelled");
+				expect(sessionManager.getLeafId()).toBe(leaf);
+				expect(harness.selector()).not.toBe(originalSelector);
+			} finally {
+				release.resolve();
+				vi.restoreAllMocks();
+				await test.cleanup();
+			}
+		});
+	}
 });

@@ -1,0 +1,112 @@
+name: large-session-rewrite (2 GiB)
+
+# Runs packages/coding-agent/test/large-session-rewrite.integration.test.ts, which needs
+# `systemd-run --user` (a user service manager) and more than 8 GiB of memory, on a GitHub-hosted
+# Ubuntu runner (16 GiB, systemd as PID 1). It runs on a push to release-candidate and on manual dispatch. The
+# job fails unless the file reads PASS, which needs one distinct passing case for each of its two rewrite modes (plain
+# and fail-closed): a FAIL, a SKIPPED, an INCOMPLETE (a mode skipped, missing or run twice, or named only by a case
+# that names both) or an UNKNOWN verdict fails it.
+# packages/coding-agent/test/large-session-rewrite-workflow.test.ts runs the verdict code on JUnit fixtures.
+on:
+  push:
+    branches: [release-candidate]
+  workflow_dispatch:
+
+# bash -eo pipefail for every step: the verdict step pipes its exit through tee, and a plain `bash -e` would take
+# tee's status and report success for a failed test.
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  rewrite:
+    name: large-session-rewrite.integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-natives
+      OMP_NATIVE_BUILD_BACKEND: cargo
+      SC_TREE: ${{ github.workspace }}/tree
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          persist-credentials: false
+      - name: Toolchain (the tree's rust-toolchain.toml channel, minimal profile)
+        run: |
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SC_TREE/rust-toolchain.toml" | head -n 1)
+          [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
+          rustup toolchain install "$ch" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      - name: bun 1.4.5
+        run: bash tree/.github/sami-checks/bun.sh
+      - name: bun install
+        working-directory: tree
+        run: bun install --frozen-lockfile
+      - name: Build the addon
+        working-directory: tree
+        run: |
+          s=$(date +%s)
+          bun run build:native
+          echo "ADDON built in $(($(date +%s) - s)) s"
+      - name: The only addon a workspace load reads
+        run: bash tree/.github/sami-checks/bun.sh addon
+      - name: A user service manager for the runner's account
+        run: |
+          uid=$(id -u)
+          sudo loginctl enable-linger "$(id -un)"
+          for _ in $(seq 60); do [ -S "/run/user/$uid/systemd/private" ] && break; sleep 1; done
+          ls -l "/run/user/$uid/systemd/private"
+          XDG_RUNTIME_DIR=/run/user/$uid systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 true
+          echo "systemd-run --user --scope works for uid $uid"
+          echo "controllers of user@$uid.service: $(cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers" 2> /dev/null || echo unreadable)"
+          systemd --version | head -n 1
+          free -g
+          df -h /tmp
+          nproc
+      # As .github/sami-checks/ts.sh runs one file: env -i with bun on PATH, a fresh HOME, stdin /dev/null, a JUnit
+      # report. The gate under both of its names; the test preload keeps only PI_TEST_* names.
+      - name: The file
+        working-directory: tree/packages/coding-agent
+        run: |
+          home=$(mktemp -d)
+          s=$(date +%s)
+          rc=0
+          timeout -k 10 4800 env -i PATH="$(dirname "$(command -v bun)"):/usr/bin:/bin" HOME="$home" LANG=C.UTF-8 \
+            PI_TEST_SESSION_2GIB_INTEGRATION=1 PI_SESSION_2GIB_INTEGRATION=1 \
+            bun test --timeout 960000 --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml" \
+            ./test/large-session-rewrite.integration.test.ts < /dev/null > "$RUNNER_TEMP/bun.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/bun.log"
+          echo "bun test exit $rc in $(($(date +%s) - s)) s"
+          set -o pipefail
+          python3 - "$RUNNER_TEMP/junit.xml" "$rc" << 'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import re, sys, xml.etree.ElementTree as ET
+          # The file's two rewrite modes; each case names its own ("... after a plain open", "... a fail-closed open ...").
+          MODES = ("plain", "fail-closed")
+          try:
+              cases = list(ET.parse(sys.argv[1]).getroot().iter("testcase"))
+          except (OSError, ET.ParseError) as err:
+              print(f"VERDICT UNKNOWN: no JUnit report ({err}); bun exit {sys.argv[2]}")
+              sys.exit(1)
+          def state(case):
+              if case.find("failure") is not None or case.find("error") is not None:
+                  return "fail"
+              return "skip" if case.find("skipped") is not None else "pass"
+          states = [state(c) for c in cases]
+          skipped, failed = states.count("skip"), states.count("fail")
+          passed = len(cases) - skipped - failed
+          # PASS needs one passing case for each mode: a mode skipped, missing or run twice is no evidence for it, and a
+          # case whose name names both modes is evidence for neither, so one case never stands for the two.
+          named = [(state(c), [m for m in MODES if re.search(rf"(?<![\w-]){re.escape(m)}(?![\w-])", c.get("name", ""))]) for c in cases]
+          modes = {m: [s for s, ms in named if ms == [m]] for m in MODES}
+          incomplete = [m for m, s in modes.items() if s != ["pass"]]
+          verdict = "UNKNOWN" if not cases else "FAIL" if failed else "SKIPPED" if passed == 0 else "INCOMPLETE" if incomplete else "PASS"
+          if verdict == "PASS" and sys.argv[2] != "0":
+              verdict = "UNKNOWN"
+          detail = "; ".join(f"{m} {'/'.join(s) or 'missing'}" for m, s in modes.items())
+          print(f"VERDICT {verdict}: {passed} pass, {skipped} skip, {failed} fail ({detail}); bun exit {sys.argv[2]}")
+          sys.exit(0 if verdict == "PASS" else 1)
+          PY
