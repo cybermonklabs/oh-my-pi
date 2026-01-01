@@ -8,11 +8,12 @@ import type { Dirent, Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
-import { APP_NAME, getLogsDir, getReportsDir, isEnoent, localDay, logger } from "@oh-my-pi/pi-utils";
+import { APP_NAME, getLogsDir, getReportsDir, isEnoent, localDay, logger, toError } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
 import { defaultSessionStorage, retryRacedRead, type SessionStorage } from "../session/session-storage";
 import { listTranscriptTree } from "../session/session-transcript-tree";
+import { StoreError } from "../session/sql-session-storage";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { CpuProfile, MemoryStats } from "./profiler";
 import { collectSystemInfo, sanitizeEnv } from "./system-info";
@@ -133,24 +134,36 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 	// `session.storage: sql`. The tool artifacts beside them are local files.
 	// Staying inside this session's own subtree keeps unrelated co-located
 	// sessions in the sessions root out of the bundle (#8648).
+	const unread: string[] = [];
 	if (options.sessionFile) {
 		const storage = options.storage ?? defaultSessionStorage();
 		await storage.refresh?.();
 		const sessionContent = await readTranscript(storage, options.sessionFile);
-		if (sessionContent !== undefined) {
+		if (sessionContent instanceof Uint8Array) {
 			data["session.jsonl"] = sessionContent;
 			files.push("session.jsonl");
+		} else if (sessionContent !== undefined) {
+			unread.push(`session.jsonl: ${sessionContent.unread}`);
 		}
 
 		const artifactsDir = options.sessionFile.slice(0, -6);
 		for (const transcript of listTranscriptTree(storage, artifactsDir)) {
 			const content = await readTranscript(storage, transcript);
-			if (content === undefined) continue;
 			const archivePath = `artifacts/${path.relative(artifactsDir, transcript).split(path.sep).join("/")}`;
-			data[archivePath] = content;
-			files.push(archivePath);
+			if (content instanceof Uint8Array) {
+				data[archivePath] = content;
+				files.push(archivePath);
+			} else if (content !== undefined) {
+				unread.push(`${archivePath}: ${content.unread}`);
+			}
 		}
 		await addDirectoryToArchive(data, files, artifactsDir, "artifacts");
+	}
+	// A transcript the storage refused is named here, with the reason: a bundle that simply left it out would
+	// read as a session that holds nothing, and whoever reads the bundle would look for the fault elsewhere.
+	if (unread.length > 0) {
+		data["unread-transcripts.txt"] = `${unread.join("\n")}\n`;
+		files.push("unread-transcripts.txt");
 	}
 
 	// Recent logs (last 1000 lines) across every same-day process. PID-qualified
@@ -204,21 +217,36 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 }
 
 /**
- * A transcript's bytes, or `undefined` when it does not exist (yet) or cannot
- * be read. They are read as the storage's chunks, so no storage read hands
- * back the whole transcript as one string. A full rewrite between two chunks
- * reads it again from its start, as often as {@link retryRacedRead} allows.
+ * A transcript's bytes; `undefined` when it does not exist (yet); or why the bundle has none of it, which the
+ * bundle names, since a transcript left out silently reads as a session that wrote nothing. They are read as the
+ * storage's chunks, so no storage read hands back the whole transcript as one string. A full rewrite between two
+ * chunks reads it again from its start, as often as {@link retryRacedRead} allows.
  */
-async function readTranscript(storage: SessionStorage, transcript: string): Promise<Uint8Array | undefined> {
+async function readTranscript(
+	storage: SessionStorage,
+	transcript: string,
+): Promise<Uint8Array | { unread: string } | undefined> {
 	try {
 		return await retryRacedRead(async () => {
 			const chunks: Uint8Array[] = [];
 			for await (const chunk of transcriptByteChunks(transcript, storage)) chunks.push(chunk);
 			return Buffer.concat(chunks);
 		});
-	} catch {
-		return undefined;
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		return { unread: unreadReason(error) };
 	}
+}
+
+/**
+ * Why a transcript is not in the bundle, in this repository's own words: the name of what was thrown, and the
+ * message of an error this repository wrote (a `StoreError`, whose message names the read and the column a
+ * client left without bytes). A client's, a driver's or a pooler's own text can quote the connection string it
+ * tried, password and all, and a bundle is a file a user sends on, so none of it is written here.
+ */
+function unreadReason(error: unknown): string {
+	const err = toError(error);
+	return err instanceof StoreError ? `${err.name}: ${err.message}` : err.name;
 }
 
 /** Recursively add every local file under a directory not already in the archive. */

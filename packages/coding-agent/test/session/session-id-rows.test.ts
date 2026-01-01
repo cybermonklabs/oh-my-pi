@@ -24,6 +24,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
+import { heldDriverText } from "../helpers/driver-text";
 import { RedisClient, SQL } from "bun";
 import { openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
 
@@ -722,9 +723,12 @@ describe("session id rows", () => {
 				expect(await rows()).toEqual([]);
 				// A full write whose transaction fails after its id row: neither the session nor its row is there.
 				wrapper?.arm(/_refs WHERE path IN \(/, new Error("the write fails after its id row"));
-				await expect(storage.writeText(file, `${header(ID_A)}${turn("rolled back")}`)).rejects.toThrow(
-					"the write fails after its id row",
+				const rolledBack = await storage.writeText(file, `${header(ID_A)}${turn("rolled back")}`).then(
+					() => undefined,
+					(err: unknown) => err,
 				);
+				// The wrapped client's error reaches the caller held: its text is the held error's `driverError`.
+				expect(heldDriverText(rolledBack)).toBe("the write fails after its id row");
 				await storage.drain().catch(() => undefined);
 				expect({ row: await db.row(file), ids: await rows() }).toEqual({ row: undefined, ids: [] });
 				// A move whose transaction fails after it moved the id row leaves the row at its source.
@@ -732,11 +736,19 @@ describe("session id rows", () => {
 				await storage.drain();
 				const moved = sessionPath(2, ID_A);
 				wrapper?.arm(/_refs WHERE path IN \(/, new Error("the move fails after its id row"));
-				await expect(storage.rename(file, moved)).rejects.toThrow("the move fails after its id row");
+				const failedMove = await storage.rename(file, moved).then(
+					() => undefined,
+					(err: unknown) => err,
+				);
+				expect(heldDriverText(failedMove)).toBe("the move fails after its id row");
 				expect(await rows()).toEqual([file]);
 				// A delete whose transaction fails after its id row's delete leaves the row.
 				wrapper?.arm(/_refs WHERE path IN \(/, new Error("the delete fails after its id row"));
-				await expect(storage.unlink(file)).rejects.toThrow("the delete fails after its id row");
+				const failedDelete = await storage.unlink(file).then(
+					() => undefined,
+					(err: unknown) => err,
+				);
+				expect(heldDriverText(failedDelete)).toBe("the delete fails after its id row");
 				expect(await rows()).toEqual([file]);
 				await storage.unlink(file);
 				expect(await rows()).toEqual([]);
