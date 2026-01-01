@@ -7,8 +7,11 @@
 //!   hint) and report any fallback to the caller; probes run off the JS thread.
 //! - `iso_probe(kind?)` — backend availability, with an optional explicit kind
 //!   override; falls back to the native backend when omitted.
-//! - `iso_start(kind?, lower, merged)` / `iso_stop(kind?, merged)` — sync
-//!   syscalls wrapped in `spawn_blocking` so the JS side gets a normal Promise.
+//! - `iso_start(kind?, lower, merged, signal?, onNotice?)` / `iso_stop(kind?,
+//!   merged)` — sync syscalls run on pi-iso's fixed thread pool
+//!   ([`pi_iso::pool`]) so the JS side gets a normal Promise. A start's
+//!   `signal` ends its waits for a repository's worktree registration lock, and
+//!   `onNotice` hears what those waits say ([`wait_hooks`]).
 //! - `iso_diff(lower, merged)` — backend-agnostic diff capture; emits one
 //!   [`IsoFileChange`] per file. `diff` is `Some(unified)` for text files and
 //!   `None` for binary files — callers copy the bytes from `merged` directly if
@@ -18,7 +21,12 @@
 //! prefix so TS callers can distinguish "this backend isn't installed"
 //! from a hard failure.
 
-use napi::bindgen_prelude::*;
+use std::sync::Arc;
+
+use napi::{
+	bindgen_prelude::*,
+	threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
+};
 use napi_derive::napi;
 use pi_iso::{BackendKind, ChangeKind, Diff, FileChange, IsoError, IsolationBackend};
 
@@ -135,16 +143,60 @@ pub fn iso_resolve(preferred: Option<IsoBackendKind>) -> task::Promise<IsoResolv
 }
 
 /// Materialise `merged` as a writable view of `lower` using the requested
-/// backend. `kind` defaults to the native backend.
-#[napi]
-pub async fn iso_start(kind: Option<IsoBackendKind>, lower: String, merged: String) -> Result<()> {
+/// backend. `kind` defaults to the native backend. An abort of `signal` ends
+/// a wait for the repository's worktree registration lock (the start then
+/// rejects with `WorktreeRegistrationLockCancelled:`), and rejects a start
+/// that finished meanwhile: the caller stops the backend either way.
+/// `onNotice` hears what the waits say: which process holds the lock, a lock
+/// that holds within this process only, a dead holder's registration removed.
+#[napi(ts_return_type = "Promise<void>")]
+pub fn iso_start<'e>(
+	env: &'e Env,
+	kind: Option<IsoBackendKind>,
+	lower: String,
+	merged: String,
+	signal: Option<Unknown>,
+	#[napi(ts_arg_type = "((error: Error | null, notice: string) => void) | undefined | null")]
+	on_notice: Option<ThreadsafeFunction<String>>,
+) -> Result<PromiseRaw<'e, ()>> {
 	let resolved = kind.map_or_else(BackendKind::native, from_napi_kind);
 	let lower_path = std::path::PathBuf::from(lower);
 	let merged_path = std::path::PathBuf::from(merged);
-	tokio::task::spawn_blocking(move || pi_iso::backend(resolved).start(&lower_path, &merged_path))
+	let cancel = task::CancelToken::new(None, signal);
+	let hooks = wait_hooks(cancel.clone(), on_notice);
+	task::future(env, "iso.start", async move {
+		pi_iso::pool::run(move || {
+			pi_iso::with_wait_hooks(hooks, || {
+				pi_iso::backend(resolved).start(&lower_path, &merged_path)
+			})
+		})
 		.await
-		.map_err(|err| Error::from_reason(format!("iso_start join: {err}")))?
-		.map_err(to_napi_error)
+		.map_err(to_napi_error)?
+		.map_err(to_napi_error)?;
+		match cancel.abort_reason() {
+			Some(reason) => Err(Error::from_reason(format!("Aborted: {reason:?}"))),
+			None => Ok(()),
+		}
+	})
+}
+
+/// What the worktree registration-lock waits of one native call ask of, and
+/// tell, its caller ([`pi_iso::with_wait_hooks`]): `cancel` ends them, and
+/// `on_notice` hears what they say, or the log when the caller gave none.
+pub(crate) fn wait_hooks(
+	cancel: task::CancelToken,
+	on_notice: Option<ThreadsafeFunction<String>>,
+) -> pi_iso::WaitHooks {
+	let on_notice = on_notice.map(Arc::new);
+	pi_iso::WaitHooks::new(
+		move || cancel.aborted(),
+		move |notice| match &on_notice {
+			Some(callback) => {
+				callback.call(Ok(notice.to_owned()), ThreadsafeFunctionCallMode::NonBlocking);
+			},
+			None => log::warn!("{notice}"),
+		},
+	)
 }
 
 /// Tear down a previously started backend at `merged`.
@@ -152,10 +204,52 @@ pub async fn iso_start(kind: Option<IsoBackendKind>, lower: String, merged: Stri
 pub async fn iso_stop(kind: Option<IsoBackendKind>, merged: String) -> Result<()> {
 	let resolved = kind.map_or_else(BackendKind::native, from_napi_kind);
 	let merged_path = std::path::PathBuf::from(merged);
-	tokio::task::spawn_blocking(move || pi_iso::backend(resolved).stop(&merged_path))
+	pi_iso::pool::run(move || pi_iso::backend(resolved).stop(&merged_path))
 		.await
-		.map_err(|err| Error::from_reason(format!("iso_stop join: {err}")))?
+		.map_err(to_napi_error)?
 		.map_err(to_napi_error)
+}
+
+/// What a `post-checkout` hook did: its exit status (0 when there was no
+/// hook to run) and its output.
+#[napi(object)]
+pub struct IsoHookOutput {
+	pub exit_code: i32,
+	pub stdout:    Buffer,
+	pub stderr:    Buffer,
+}
+
+/// Run the `post-checkout` hook of the checkout `source` for its new linked
+/// worktree `checkout` with `head` checked out, as `git worktree add` run in
+/// `source` runs it: the hook file itself, in `checkout`, with the null
+/// object id, `head` and `1`, without `GIT_DIR` or `GIT_WORK_TREE`. A
+/// relative `core.hooksPath` is read from `source`.
+#[napi]
+pub async fn iso_run_post_checkout_hook(
+	source: String,
+	checkout: String,
+	head: String,
+) -> Result<IsoHookOutput> {
+	let ran = tokio::task::spawn_blocking(move || {
+		pi_iso::run_post_checkout(
+			std::path::Path::new(&source),
+			std::path::Path::new(&checkout),
+			&head,
+		)
+	})
+	.await
+	.map_err(|err| Error::from_reason(format!("iso_run_post_checkout_hook join: {err}")))?
+	.map_err(to_napi_error)?;
+	Ok(match ran {
+		Some(output) => IsoHookOutput {
+			exit_code: output.status.code().unwrap_or(-1),
+			stdout:    output.stdout.into(),
+			stderr:    output.stderr.into(),
+		},
+		None => {
+			IsoHookOutput { exit_code: 0, stdout: Vec::new().into(), stderr: Vec::new().into() }
+		},
+	})
 }
 
 /// Capture the changes between `lower` and `merged`.

@@ -14,6 +14,12 @@
  *     removed without `--all`, so `clear` reclaims only crashed leftovers.
  *     An ovnfs-backed sandbox has no `m`; its record names the ovnfs checkout,
  *     which `clear` removes first (`task/ovnfs.ts`).
+ *   - **Task-isolation baselines** (`task/isolation-runner.ts`): the private
+ *     dir `<sandbox>.baseline-XXXXXX` beside a sandbox, where its run keeps the
+ *     parent checkout's uncommitted change, with a record naming that run.
+ *     `clear` keeps it while that run holds it, whoever owns the sandbox now,
+ *     and removes it once the run is gone or done with it. A dir with that
+ *     name that holds anything else is no baseline, and is scanned as any dir.
  *
  * Legacy entries from before the encoding change keep working because git still
  * tracks them by branch name. This command exists to GC them on demand.
@@ -25,13 +31,20 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getWorktreesDir, isEnoent } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
-import { hasLiveIsolationOwner, ISOLATION_OWNER_FILE, readRetainedMountBackend } from "../task/isolation-ownership";
+import {
+	hasLiveBaselineOwner,
+	hasLiveIsolationOwner,
+	holdsOnlyBaselineFiles,
+	ISOLATION_OWNER_FILE,
+	isolationBaselineSlot,
+	readRetainedMountBackend,
+} from "../task/isolation-ownership";
 import { releaseOvnfsCheckout } from "../task/ovnfs";
 import { formatIsolationBackend, parseIsolationBackend } from "../task/worktree";
 
 import { cfgIsolationBackend, cfgWorktreeClone } from "../task/settings";
 
-type WorktreeKind = "pr-checkout" | "task-isolation" | "empty" | "stray";
+type WorktreeKind = "pr-checkout" | "task-isolation" | "task-baseline" | "empty" | "stray";
 
 const TASK_ISOLATION_MOUNT_DIRS = ["m", "merged"] as const;
 
@@ -189,7 +202,7 @@ export async function addWorktree(options: AddWorktreeOptions): Promise<void> {
 	for (const note of result.notes) {
 		console.error(chalk.dim(`note: ${note}`));
 	}
-	const hook = await vcs.runPostCheckoutHook(worktreePath, commit.sha);
+	const hook = await vcs.runPostCheckoutHook(repository.info().repoRoot, worktreePath, commit.sha);
 	process.stderr.write(hook.stdout);
 	process.stderr.write(hook.stderr);
 	if (hook.exitCode !== 0) process.exitCode = hook.exitCode;
@@ -319,7 +332,7 @@ async function scanWorktrees(): Promise<WorktreeEntry[]> {
 		const stat = await fs.stat(dir).catch(() => null);
 		if (!stat?.isDirectory()) continue;
 
-		const direct = await classifyDir(dir);
+		const direct = (await classifyDir(dir)) ?? (await classifyBaseline(dir));
 		if (direct) {
 			entries.push(direct);
 			continue;
@@ -386,6 +399,24 @@ async function classifyDir(dir: string): Promise<WorktreeEntry | null> {
 	};
 }
 
+/**
+ * The dir an isolated run keeps its baseline in, beside its sandbox (see `isolationBaselineSlot`), when `dir` is named
+ * as one and holds nothing but a baseline's own files (`holdsOnlyBaselineFiles`); anything else is no baseline. In use
+ * while the run that made it holds it (`hasLiveBaselineOwner`), whoever owns the sandbox now; else left over from a run
+ * whose process died, that launched the sandbox again, or that was done with it and could not remove it.
+ */
+async function classifyBaseline(dir: string): Promise<WorktreeEntry | null> {
+	const slot = isolationBaselineSlot(dir);
+	if (slot === undefined || !(await holdsOnlyBaselineFiles(dir))) return null;
+	return {
+		path: dir,
+		kind: "task-baseline",
+		orphanReason: (await hasLiveBaselineOwner(dir, slot))
+			? undefined
+			: "task-isolation baseline leftover (the run that made it is gone or done with it)",
+	};
+}
+
 async function classifyPrCheckout(dir: string, gitEntry: string): Promise<WorktreeEntry> {
 	let contents: string;
 	try {
@@ -447,6 +478,8 @@ function formatEntryDetail(entry: WorktreeEntry): string {
 		parts.push(`${repo} · ${branch}`);
 	} else if (entry.kind === "task-isolation") {
 		parts.push("task-isolation sandbox");
+	} else if (entry.kind === "task-baseline") {
+		parts.push("task-isolation baseline");
 	} else if (entry.kind === "empty") {
 		parts.push("legacy project shell");
 	} else {

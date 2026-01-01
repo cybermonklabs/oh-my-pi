@@ -134,13 +134,20 @@ fn worktree_add_writes_the_lock_git_writes() {
 				"{clone:?} {reason:?}"
 			);
 			let listed = git(&source, &["worktree", "list", "--porcelain"]);
+			// Git lists a path as it was registered: on Windows with `/`
+			// separators, and with the long or the short (8.3) name of a
+			// directory. So the paths are compared resolved.
 			let lock_line = |worktree: &Path| {
 				let canonical = fs::canonicalize(worktree).unwrap();
 				listed
 					.split("\n\n")
 					.find(|block| {
-						block.starts_with(&format!("worktree {}\n", worktree.display()))
-							|| block.starts_with(&format!("worktree {}\n", canonical.display()))
+						block
+							.lines()
+							.next()
+							.and_then(|line| line.strip_prefix("worktree "))
+							.and_then(|path| fs::canonicalize(path).ok())
+							.is_some_and(|path| path == canonical)
 					})
 					.unwrap_or_else(|| panic!("{} is not listed:\n{listed}", worktree.display()))
 					.lines()

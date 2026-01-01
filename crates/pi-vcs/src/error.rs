@@ -120,6 +120,11 @@ pub enum Error {
 		/// The cap that was crossed, in bytes.
 		limit:     usize,
 	},
+	/// The worktree registration lock of a repository could not be taken: the
+	/// wait for it reached its limit, or the start it waited for was cancelled
+	/// (`pi_iso::lock_worktree_registrations`).
+	#[error(transparent)]
+	RegistrationLock(#[from] pi_iso::RegistrationLockError),
 }
 
 impl Error {
@@ -145,6 +150,12 @@ impl Error {
 			Self::Canceled => "Canceled",
 			Self::Unsupported { .. } => "Unsupported",
 			Self::OutputTooLarge { .. } => "OutputTooLarge",
+			Self::RegistrationLock(pi_iso::RegistrationLockError::TimedOut { .. }) => {
+				"WorktreeRegistrationLockTimeout"
+			},
+			Self::RegistrationLock(pi_iso::RegistrationLockError::Cancelled { .. }) => {
+				"WorktreeRegistrationLockCancelled"
+			},
 		}
 	}
 }

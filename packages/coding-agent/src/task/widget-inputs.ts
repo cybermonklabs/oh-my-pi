@@ -6,7 +6,7 @@
  */
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import type { AsyncJobManagerApi } from "../async/job-manager";
-import type { TextTap } from "../job-widgets/text-tap";
+import { ownCharacters, type TextTap } from "../job-widgets/text-tap";
 import {
 	type JobTextChunk,
 	type JobTextSource,
@@ -24,7 +24,13 @@ const MAX_TOOL_RESULT_CHARS = 64 * 1024;
 /** Append one finished subagent tool call to a task job's `tools` tap: `\n» <tool> <intent>\n<result>\n`. */
 export function appendToolResult(tap: TextTap, result: SubagentToolResult): void {
 	const head = result.intent ? `${result.tool} ${result.intent}` : result.tool;
-	const text = result.text.length > MAX_TOOL_RESULT_CHARS ? result.text.slice(-MAX_TOOL_RESULT_CHARS) : result.text;
+	// Owned here, at the entry of the append: `result.text` is itself often a view of the whole output the tool
+	// produced, and the tail cut from it is another view of that, so what reaches the tap keeps every character
+	// the tool wrote until the tap trims. Owning the characters before the line is built releases the output
+	// of this tool call as the call ends (`job-widgets/text-tap.ts`).
+	const text = ownCharacters(
+		result.text.length > MAX_TOOL_RESULT_CHARS ? result.text.slice(-MAX_TOOL_RESULT_CHARS) : result.text,
+	);
 	tap.append(`\n${TOOL_CALL_MARK}${head}\n${text}\n`);
 }
 
