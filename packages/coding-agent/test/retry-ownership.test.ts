@@ -39,6 +39,8 @@ class Model {
 	readonly continuations = new Set<number>();
 	/** Receipts of pending follow-up work. */
 	readonly successors: number[] = [];
+	/** Every end token issued (a run's end or a resume), routine over or not: an empty-stop retry may claim after. */
+	readonly endTokens: number[] = [];
 	/** Every attempt id the transition began, and the dispositions (advanced or settled) each got. */
 	readonly began: number[] = [];
 	readonly dispositions = new Map<number, number>();
@@ -81,6 +83,7 @@ class Model {
 			this.violations.push(`resume of unknown park ${resume.park}`);
 			return;
 		}
+		this.endTokens.push(resume.token);
 		// The re-park budget carries across resumes.
 		this.routines.set(resume.token, {
 			token: resume.token,
@@ -114,6 +117,7 @@ class Model {
 		if (state) state.agentEnded = true;
 		const { answer } = this.step({ type: "end-begin", run });
 		if (answer.kind !== "token") throw new Error("end-begin returned no token");
+		this.endTokens.push(answer.token);
 		this.routines.set(answer.token, {
 			token: answer.token,
 			failureOrdinal: state?.lastFailure ?? run,
@@ -171,6 +175,13 @@ class Model {
 	claim(attempt: number): void {
 		const run = this.startRun();
 		this.step({ type: "claimed", attempt, run });
+	}
+
+	/** The empty-stop retry end `token` scheduled claims the agent with a new run. */
+	successorClaim(token: number): number {
+		const run = this.startRun();
+		this.step({ type: "successor-claimed", token, run });
+		return run;
 	}
 
 	continuationDone(attempt: number): void {
@@ -244,6 +255,7 @@ const REPLAYABLE = new Set<RetryEvent["type"]>([
 	"policy-done",
 	"scheduled",
 	"claimed",
+	"successor-claimed",
 	"continuation-done",
 	"settle",
 	"release",
@@ -265,7 +277,7 @@ function runSequence(seed: number, steps: number): Model {
 		const undecided = [...model.routines.values()].filter(routine => !routine.done).map(routine => routine.token);
 		const policies = [...model.policies];
 		const continuations = [...model.continuations];
-		switch (Math.floor(next() * 22)) {
+		switch (Math.floor(next() * 23)) {
 			case 0:
 				model.startRun();
 				break;
@@ -363,6 +375,11 @@ function runSequence(seed: number, steps: number): Model {
 			case 19: {
 				const open = model.ownership.open;
 				if (open) model.step({ type: "announced", attempt: open.id });
+				break;
+			}
+			case 20: {
+				const token = pick(next, model.endTokens);
+				if (token !== undefined) model.successorClaim(token);
 				break;
 			}
 			default: {
@@ -571,6 +588,40 @@ describe("RetryOwnership", () => {
 		expect(model.ownership.open?.owner).toEqual({ kind: "handoff", token: retryEnd });
 		model.successorDone(0);
 		expect(model.ownership.open).toBeUndefined();
+	});
+
+	it("gives the attempt a handoff holds to the run its end's empty-stop retry claims, with no evidence", () => {
+		const model = new Model();
+		const { token } = failedEnd(model);
+		model.decide(token);
+		model.endDone(token, false);
+		model.schedule(1);
+		model.claim(1);
+		const retryRun = [...model.runs.keys()].at(-1)!;
+		const retryEnd = model.agentEnd(retryRun);
+		model.registerSuccessor(retryEnd);
+		model.endDone(retryEnd, false);
+		expect(model.ownership.open?.owner).toEqual({ kind: "handoff", token: retryEnd });
+		// The run whose end left the attempt, another end's retry, and a retired run take nothing.
+		expect(model.step({ type: "successor-claimed", token: retryEnd, run: retryRun }).answer.kind).toBe("ignored");
+		model.runEnded(retryRun);
+		const stranger = model.startRun();
+		expect(model.step({ type: "successor-claimed", token, run: stranger }).answer.kind).toBe("ignored");
+		const retired = model.startRun();
+		model.step({ type: "run-retired", run: retired });
+		expect(model.step({ type: "successor-claimed", token: retryEnd, run: retired }).answer.kind).toBe("ignored");
+		expect(model.ownership.open?.owner).toEqual({ kind: "handoff", token: retryEnd });
+		// The retry's run claims the agent and reports no dispatch: it holds the attempt past the work's end.
+		const reminderRun = model.successorClaim(retryEnd);
+		expect(model.ownership.open?.owner).toEqual({ kind: "run", run: reminderRun });
+		model.successorDone(0);
+		expect(model.ownership.open?.owner).toEqual({ kind: "run", run: reminderRun });
+		// That run's end decides, and closes the attempt once.
+		const reminderEnd = model.agentEnd(reminderRun);
+		expect(model.ownership.open?.owner).toEqual({ kind: "end", run: reminderRun, token: reminderEnd, sent: false });
+		expect(model.step({ type: "settle", actor: { kind: "end", token: reminderEnd } }).settled?.why).toBe("owner");
+		expect(model.ownership.open).toBeUndefined();
+		expect(model.dispositions.get(1)).toBe(1);
 	});
 
 	it("absorbs the attempt into a disposal until its cancellation, whatever runs send meanwhile", () => {

@@ -160,12 +160,18 @@ describe("AgentSession retry cancellation", () => {
 	 * With `compaction`, a context overflow compacts for real: the mock answers as the session's model (compaction reads
 	 * only failures of the model it serves), the branch starts with older turns to summarize, and an extension supplies
 	 * the summary at `session_before_compact` once `compaction.release` resolves (no summarizer request goes out).
+	 *
+	 * With `reportsDispatch`, a request reports its dispatch only when it answers true for the calls the mock took before
+	 * it: false as a stream function that reads no dispatch hold (an extension's own SDK, a native bridge) does.
 	 */
 	function createCancelSession(
 		responses: MockHandler[],
 		heldEnds: readonly number[],
 		settings: Parameters<typeof Settings.isolated>[0] = {},
-		options: { compaction?: { held: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } } = {},
+		options: {
+			compaction?: { held: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> };
+			reportsDispatch?: (calls: number) => boolean;
+		} = {},
 	) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
@@ -180,9 +186,11 @@ describe("AgentSession retry cancellation", () => {
 		const agent = new Agent({
 			getApiKey: requestedModel => modelRegistry.resolver(requestedModel, agent.sessionId),
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [...priorTurns] },
-			streamFn: (requestModel, context, options) => {
-				(options?.beforeDispatch as DispatchHold | undefined)?.onDispatch?.();
-				return mock.stream(requestModel, context, options);
+			streamFn: (requestModel, context, streamOptions) => {
+				if (options.reportsDispatch?.(mock.calls.length) !== false) {
+					(streamOptions?.beforeDispatch as DispatchHold | undefined)?.onDispatch?.();
+				}
+				return mock.stream(requestModel, context, streamOptions);
 			},
 		});
 		const settledEnds: AgentMessage[][] = [];
@@ -936,6 +944,42 @@ describe("AgentSession retry cancellation", () => {
 			streaming: false,
 		});
 	});
+
+	// The retry's own run fails with a context overflow; its end compacts the history and continues the turn (the
+	// compaction-retry continuation). That continuation's run takes the attempt the end handed on, whether or not its
+	// request reports that it left, so the empty stop cap it then reaches ends that attempt once.
+	it.each([
+		["a repair whose request reports its dispatch", true],
+		["a repair whose request reports no dispatch", false],
+	] as const)(
+		"closes the retry once at the empty stop cap after an overflow compaction's retry (%s)",
+		async (_label, reportsRepairDispatch) => {
+			const compaction = { held: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+			compaction.release.resolve();
+			const held = createCancelSession(
+				[
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ throw: CONTEXT_OVERFLOW },
+					{ content: [] },
+					{ content: [] },
+					{ content: [] },
+					{ content: [] },
+				],
+				[],
+				{ "compaction.enabled": true, "compaction.autoContinue": true, "contextPromotion.enabled": false },
+				{ compaction, reportsDispatch: calls => calls < 2 || reportsRepairDispatch },
+			);
+			const retriedCompactions: boolean[] = [];
+			held.session.subscribe(event => {
+				if (event.type === "auto_compaction_end" && event.result) retriedCompactions.push(event.willRetry === true);
+			});
+			expect(await settlesWithinBound(held.session.prompt("First task."))).toBe(true);
+			expect(await settlesWithinBound(held.session.waitForIdle())).toBe(true);
+			expect(retriedCompactions).toEqual([true]);
+			expect(held.mock.calls).toHaveLength(6);
+			expect(held.retryEvents).toEqual(["start 1", expect.stringContaining("end 1: Assistant returned empty stop")]);
+		},
+	);
 
 	it("runs no compaction continuation when the user cancels while the retry run's overflow compaction is held", async () => {
 		// The retry's own run fails with a context overflow; its end compacts the history and would then continue the
