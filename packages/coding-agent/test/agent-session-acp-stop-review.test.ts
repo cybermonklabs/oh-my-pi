@@ -185,5 +185,4 @@ describe("AgentSession Stop scope", () => {
 	it("ACP: keeps the new live client turn steerable when the older stop finishes", async () => {
 		expect(await steerWithOlderStop("finishes-while-live")).toEqual({ admitted: true, delivered: true });
 	});
-
 });

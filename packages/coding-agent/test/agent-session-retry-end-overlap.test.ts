@@ -119,7 +119,11 @@ describe("AgentSession Stop scope", () => {
 		const freshEnd = Promise.withResolvers<void>();
 		const releaseOlderEnd = Promise.withResolvers<void>();
 		const releaseFreshEnd = Promise.withResolvers<void>();
-		const { session, agent, mock } = await createSession([older.respond, { throw: RETRIABLE_SERVER_ERROR }, { content: [FRESH_ANSWER] }]);
+		const { session, agent, mock } = await createSession([
+			older.respond,
+			{ throw: RETRIABLE_SERVER_ERROR },
+			{ content: [FRESH_ANSWER] },
+		]);
 		const original = GoalRuntime.prototype.onAgentEnd;
 		let calls = 0;
 		vi.spyOn(GoalRuntime.prototype, "onAgentEnd").mockImplementation(async function (this: GoalRuntime, ...args) {
@@ -174,11 +178,15 @@ describe("AgentSession Stop scope", () => {
 	});
 
 	async function stopAtFailure(stop: boolean) {
-		const { session, agent, mock } = await createSession([{ throw: RETRIABLE_SERVER_ERROR }, { content: [FRESH_ANSWER] }]);
+		const { session, agent, mock } = await createSession([
+			{ throw: RETRIABLE_SERVER_ERROR },
+			{ content: [FRESH_ANSWER] },
+		]);
 		const sawError = Promise.withResolvers<void>();
 		let stopped: Promise<void> | undefined;
 		const unsubscribe = agent.subscribe(event => {
-			if (event.type !== "message_end" || event.message.role !== "assistant" || event.message.stopReason !== "error") return;
+			if (event.type !== "message_end" || event.message.role !== "assistant" || event.message.stopReason !== "error")
+				return;
 			if (stop && !stopped) {
 				stopped = session.abort();
 				void stopped.catch(noop);
@@ -203,5 +211,4 @@ describe("AgentSession Stop scope", () => {
 	it("Policy entry: a stop after the provider 503 but before agent_end forbids a retry", async () => {
 		expect(await stopAtFailure(true)).toEqual([FRESH_PROMPT]);
 	});
-
 });

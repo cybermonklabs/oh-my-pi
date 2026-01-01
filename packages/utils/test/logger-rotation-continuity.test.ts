@@ -497,7 +497,9 @@ describe("a sink pruning its own parts", () => {
 		ownDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-logger-own-mtime-"));
 		const sink = prunedSink(ownDir, 3);
 		let index = 0;
-		const record = (): void => sink.write(`${index++}`.padEnd(200, "x"));
+		const record = (): void => {
+			sink.write(`${index++}`.padEnd(200, "x"));
+		};
 		while (partsInOrder(ownDir).length < 3) record();
 		// The part the next prune writes its note into, given a time of its own.
 		const noted = path.join(ownDir, partsInOrder(ownDir)[1]!);
