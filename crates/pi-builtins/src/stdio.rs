@@ -441,9 +441,13 @@ impl Source {
 		{
 			return Ok(Self::new(Repr::Descriptor(descriptor), None));
 		}
+		// A Windows pipe's metadata reads as a regular file's (`is_file`), so
+		// the handle's type decides first: a pipe read inline would block the
+		// runtime's thread, where no cancel reaches it.
 		#[cfg(windows)]
 		if !matches!(file, OpenFile::Stream(_))
-			&& !matches!(file, OpenFile::File(native) if native.metadata().is_ok_and(|meta| meta.is_file()))
+			&& !matches!(file, OpenFile::File(native)
+				if !crate::openfile::is_pipe(native) && native.metadata().is_ok_and(|meta| meta.is_file()))
 		{
 			return Ok(Self::new(Repr::Blocking(Blocking::new(file.try_clone()?)), None));
 		}

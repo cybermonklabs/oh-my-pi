@@ -3204,6 +3204,66 @@ pub fn drop_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -
 	true
 }
 
+/// Whether scope `i` of `vp` binds a name that chooses the file a bare
+/// command runs: `PATH`, on a Windows engine `PATHEXT`, and in zsh the
+/// `path` array tied to `PATH`. A zsh local that hides the special
+/// (`local -h path=(…)`, `Attrs::ZSH_HIDE`) is an ordinary parameter of
+/// that name, and the search keeps reading the value the scope never
+/// changed: zsh 5.9 still runs a `hash` pin after such a function, so
+/// that scope binds no search variable here.
+///
+/// # Errors
+/// [`StoreError`] when the store cannot be read.
+fn binds_search_var(
+	root: &Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	i: usize,
+) -> Result<bool, StoreError> {
+	if !scope_may_bind(root, vp, i) {
+		return Ok(false);
+	}
+	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	let binds = |store: &mut dyn StateStore, name: &[u8]| -> Result<bool, StoreError> {
+		Ok(match scope_var(store, vp, i, name)? {
+			None => false,
+			Some(var) => {
+				!zsh || !var.is_some_and(|v| v.attrs.contains(crate::bash::store::Attrs::ZSH_HIDE))
+			},
+		})
+	};
+	if binds(store, b"PATH")? {
+		return Ok(true);
+	}
+	if root.platform() == crate::bash::ids::Platform::Windows && binds(store, b"PATHEXT")? {
+		return Ok(true);
+	}
+	Ok(zsh && binds(store, b"path")?)
+}
+
+/// Pop `vp`'s innermost scope as the function call, trap or command that
+/// pushed it ends ([`drop_scope`]), emptying the command hash table first
+/// when the scope bound a search variable ([`binds_search_var`]): the
+/// value the scope hid comes back, and a name hashed while the scope's
+/// own value was in force may now be another file. bash 5.2.37 and
+/// zsh 5.9 both look again, so after a function with a `local PATH`
+/// returns the caller's own file runs. A store failure is kept on
+/// `root`.
+pub fn end_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -> bool {
+	if let Some(top) = scope_count(root, vp).checked_sub(1) {
+		match binds_search_var(root, store, vp, top) {
+			Ok(true) => {
+				if let Err(err) = super::builtins::flush_hash(root, store, vp) {
+					root.fail(err);
+				}
+			},
+			Ok(false) => {},
+			Err(err) => root.fail(err),
+		}
+	}
+	drop_scope(root, store, vp)
+}
+
 /// Pop `vp`'s innermost scope and return it.
 pub fn pop_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -> Option<Scope> {
 	if vp.image.is_some() {

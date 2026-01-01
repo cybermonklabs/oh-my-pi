@@ -58,6 +58,7 @@ pub use self::{
 	control::{ControlHandle, IoPoll, WakeToken},
 	frames::FRAMES_VERSION,
 	pattern::Cache as PatternCache,
+	probe::{absolute_on, drive_relative, names_a_path},
 	proc::{Run, Vproc, vproc_layout},
 	text::TextKind,
 	zsh::zpattern::Cache as ZshPatternCache,
@@ -3520,7 +3521,7 @@ impl Shell {
 			}
 		}
 		exec::unwind(&mut self.k.root, cx.store, p, 0);
-		while state::drop_scope(&mut self.k.root, cx.store, p) {}
+		while state::end_scope(&mut self.k.root, cx.store, p) {}
 		p.out.clear();
 		p.blocked = None;
 		p.stopped = false;

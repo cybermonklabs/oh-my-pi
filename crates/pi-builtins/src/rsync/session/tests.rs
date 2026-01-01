@@ -719,12 +719,16 @@ fn cancel_local_copy_reports_like_upstream() {
 	let (dst, run_ended) = (dir.path().join("dst"), Arc::clone(&ended));
 	let canceller = std::thread::spawn(move || {
 		let deadline = Instant::now() + Duration::from_secs(120);
+		// The receiver's file's own size, read through the file: on Windows a
+		// directory entry's size (`DirEntry::metadata`) is the one the listing
+		// recorded, which stays 0 until the receiver closes the file, so the
+		// copy would look under way only once it had ended.
 		let under_way = || {
 			fs::read_dir(&dst)
 				.into_iter()
 				.flatten()
 				.flatten()
-				.any(|entry| entry.metadata().is_ok_and(|meta| meta.len() > 0))
+				.any(|entry| fs::metadata(entry.path()).is_ok_and(|meta| meta.len() > 0))
 		};
 		while !under_way() && !run_ended.load(Ordering::Relaxed) && Instant::now() < deadline {
 			std::thread::sleep(Duration::from_millis(10));
@@ -748,6 +752,155 @@ fn cancel_local_copy_reports_like_upstream() {
 	assert!(copied < 8 << 20, "the copy ran to its end: the cancellation did not stop it");
 	let after_cancel = run_ended_at.saturating_duration_since(cancelled_at);
 	assert!(after_cancel < Duration::from_secs(30), "the run ended {after_cancel:?} after the cancel");
+}
+
+/// A cancel that lands after the copy, once the client has its local child's
+/// status but before it logs its exit: upstream's `sig_int` runs
+/// `exit_cleanup(RERR_SIGNAL)`, which logs the signal trailer and exits 20.
+/// Captured from rsync 3.5.1 (`rsync -a src/ dst/`, SIGTERM sent to the client
+/// by an `LD_PRELOAD` wrapper of `waitpid()` right after the call that found
+/// its child gone), three runs: exactly this line, exit 20, the copy complete.
+#[test]
+fn cancel_after_the_copy_reports_like_upstream() {
+	use clap::Parser as _;
+	let dir = tempfile::tempdir().unwrap();
+	make_tree(&dir.path().join("src"));
+	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
+	let cancel = host.cancel_flag_for_test();
+	super::AFTER_PEER_STATUS.set(Some(Box::new(move || cancel.store(true, Ordering::Relaxed))));
+	let parsed = Rsync::try_parse_from(["rsync", "--", "-a", "src/", "dst/"]).unwrap();
+	let code = crate::host::run_caught::<Rsync>(parsed, &mut host);
+	assert!(super::AFTER_PEER_STATUS.take().is_none(), "the client never reached its exit");
+	assert_eq!(
+		(code, cap.err().as_str()),
+		(
+			RERR_SIGNAL,
+			"rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) \
+			 [sender=3.5.1]\n"
+		)
+	);
+	assert!(dir.path().join("dst").is_dir(), "the copy did not run");
+}
+
+/// A local copy into `dest`, cancelled at the test-only hook `at` ("peer
+/// status" or "exit logged"; `None`: not cancelled). Returns the status and
+/// stderr after checking that the client reached both hooks.
+fn copy_cancelled_at(dest: &str, at: Option<&'static str>) -> (i32, String) {
+	use clap::Parser as _;
+	let dir = tempfile::tempdir().unwrap();
+	make_tree(&dir.path().join("src"));
+	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
+	let reached = Arc::new(std::sync::Mutex::new(Vec::new()));
+	for hook in ["peer status", "exit logged"] {
+		let (cancel, reached) = (host.cancel_flag_for_test(), Arc::clone(&reached));
+		let action: Box<dyn FnOnce()> = Box::new(move || {
+			reached.lock().unwrap().push(hook);
+			if at == Some(hook) {
+				cancel.store(true, Ordering::Relaxed);
+			}
+		});
+		match hook {
+			"peer status" => super::AFTER_PEER_STATUS.set(Some(action)),
+			_ => super::AFTER_EXIT_LOGGED.set(Some(action)),
+		}
+	}
+	let parsed = Rsync::try_parse_from(["rsync", "--", "-a", "src/", dest]).unwrap();
+	let code = crate::host::run_caught::<Rsync>(parsed, &mut host);
+	// A hook the run never reached must not fire in a later test.
+	let _ = super::AFTER_PEER_STATUS.take();
+	let _ = super::AFTER_EXIT_LOGGED.take();
+	let err = cap.err();
+	assert_eq!(
+		*reached.lock().unwrap(),
+		["peer status", "exit logged"],
+		"code {code}, stderr {err:?}"
+	);
+	(code, err)
+}
+
+/// The receiver fails (the destination's parent is missing, so its mkdir
+/// fails): exit 11 with the receiver's messages and no signal trailer, as
+/// rsync 3.5.1 gives. The rows below cancel this run.
+#[test]
+fn a_failed_copy_exits_11_without_a_signal_trailer() {
+	let (code, err) = copy_cancelled_at("missing/deep/dst/", None);
+	assert_eq!(code, 11, "stderr {err:?}");
+	assert!(err.contains("mkdir") && !err.contains("received SIGINT"), "stderr {err:?}");
+}
+
+/// The failed copy cancelled once the client has its peer's status. rsync
+/// 3.5.1 is inside `exit_cleanup` for the receiver's error by then (its
+/// `MSG_ERROR_EXIT`), and the signal's `exit_cleanup(RERR_SIGNAL)` repeats no
+/// step: with SIGTERM sent to the client inside that cleanup (an `LD_PRELOAD`
+/// probe), it printed only the receiver's messages, three runs of three.
+#[test]
+fn a_failed_copy_cancelled_after_the_peer_status_logs_no_signal_trailer() {
+	let (code, err) = copy_cancelled_at("missing/deep/dst/", Some("peer status"));
+	assert!(
+		err.contains("mkdir") && !err.contains("received SIGINT"),
+		"code {code}, stderr {err:?}"
+	);
+}
+
+/// The same run keeps exit 11: `exit_cleanup` keeps the first nonzero code.
+#[test]
+fn a_failed_copy_cancelled_after_the_peer_status_keeps_exit_11() {
+	let (code, err) = copy_cancelled_at("missing/deep/dst/", Some("peer status"));
+	assert_eq!(code, 11, "stderr {err:?}");
+}
+
+/// A copy that succeeded, cancelled after the client logged its exit:
+/// `exit_cleanup` does not log again, and only the zero status becomes 20.
+#[test]
+fn a_cancel_after_the_exit_is_logged_changes_only_the_status() {
+	let (code, err) = copy_cancelled_at("dst/", Some("exit logged"));
+	assert_eq!((code, err.as_str()), (RERR_SIGNAL, ""));
+}
+
+/// A cancel that lands while the client waits for its local server half (the
+/// client's side has ended; the half is at its end): the client stops waiting
+/// at once, logs the signal trailer and stops the half, whose generator
+/// reports SIGUSR1, the two lines of a cancel mid-copy
+/// (`cancel_local_copy_reports_like_upstream`). The half used to wait up to
+/// 10 s to be stopped while the client waited for it to end.
+#[test]
+fn a_cancel_while_the_client_waits_for_its_half_ends_the_run_at_once() {
+	use clap::Parser as _;
+	let dir = tempfile::tempdir().unwrap();
+	make_tree(&dir.path().join("src"));
+	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
+	let cancel = host.cancel_flag_for_test();
+	let cancelled_at = Arc::new(std::sync::Mutex::new(None));
+	let at = Arc::clone(&cancelled_at);
+	*super::SERVER_BEFORE_END.lock().unwrap() = Some((
+		"dst-waited-for",
+		Box::new(move || {
+			// Time for the client to reach its wait for the half.
+			std::thread::sleep(Duration::from_millis(300));
+			*at.lock().unwrap() = Some(Instant::now());
+			cancel.store(true, Ordering::Relaxed);
+		}),
+	));
+	let parsed = Rsync::try_parse_from(["rsync", "--", "-a", "src/", "dst-waited-for/"]).unwrap();
+	let code = crate::host::run_caught::<Rsync>(parsed, &mut host);
+	let ended = Instant::now();
+	let left = super::SERVER_BEFORE_END.lock().unwrap().take();
+	let err = cap.err();
+	assert!(left.is_none(), "the server half never reached its end: code {code}, stderr {err:?}");
+	let took = ended.saturating_duration_since(cancelled_at.lock().unwrap().expect("the hook ran"));
+	assert!(
+		took < Duration::from_secs(2),
+		"the run ended {took:?} after the cancel: code {code}, stderr {err:?}"
+	);
+	assert_eq!(
+		(code, err.as_str()),
+		(
+			RERR_SIGNAL,
+			"rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) \
+			 [sender=3.5.1]\nrsync error: received SIGUSR1 (code 19) at main.c(1687) \
+			 [generator=3.5.1]\n"
+		)
+	);
 }
 
 /// A cancelled run ends with upstream's signal exit (code 20).
