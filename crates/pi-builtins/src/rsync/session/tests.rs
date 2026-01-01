@@ -137,7 +137,9 @@ fn a_local_half_stopped_in_its_handshake_exits_as_signalled() {
 	let io = HostIo::new(&mut host, Arc::new(HashMap::new()), OsString::from("rsync"));
 	let getenv = |_: &str| None;
 	let argv = ["--protocol=19", "-a", "src/", "d/"].map(OsString::from);
-	let Ok(Parsed::Run(opts)) = options::parse(&argv, &getenv) else { panic!("the operands parse") };
+	let Ok(Parsed::Run(opts)) = options::parse(&argv, &getenv) else {
+		panic!("the operands parse")
+	};
 	let mut sopts = options::local_server_options(&opts, &getenv).unwrap();
 	sopts.args = vec![OsString::from("."), OsString::from("d/")];
 	sopts.old_style_args = 2;
@@ -146,9 +148,9 @@ fn a_local_half_stopped_in_its_handshake_exits_as_signalled() {
 	let mut sio = io;
 	sio.cancel = Arc::clone(&kill);
 	let local = LocalServer {
-		conn: server,
+		conn:        server,
 		client_info: handshake::local_client_info(&opts, false),
-		filters: Filters::new(FilterConfig::default()),
+		filters:     Filters::new(FilterConfig::default()),
 	};
 	let half = thread::spawn(move || server_main(&sio, sopts, Some(local)));
 	// The half's version arrives; the client's never does.
@@ -670,7 +672,10 @@ fn cancel_mid_connection_exits_20_with_trailer() {
 	make_tree(&dir.path().join("src"));
 	let rsh = dir.path().join("stuckrsh");
 	// The shell takes the client's protocol version, says so, and never answers.
-	crate::testprog::write(&rsh, "#!/bin/sh\nhead -c 4 >/dev/null\n: > \"$0.ready\"\nexec sleep 600\n");
+	crate::testprog::write(
+		&rsh,
+		"#!/bin/sh\nhead -c 4 >/dev/null\n: > \"$0.ready\"\nexec sleep 600\n",
+	);
 	let ready = dir.path().join("stuckrsh.ready");
 	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
 	let cancel = host.cancel_flag_for_test();
@@ -737,7 +742,8 @@ fn cancel_local_copy_reports_like_upstream() {
 		cancel.store(true, Ordering::Relaxed);
 		cancelled_at
 	});
-	let parsed = Rsync::try_parse_from(["rsync", "--", "-a", "--bwlimit=100", "bigsrc/", "dst/"]).unwrap();
+	let parsed =
+		Rsync::try_parse_from(["rsync", "--", "-a", "--bwlimit=100", "bigsrc/", "dst/"]).unwrap();
 	let code = crate::host::run_caught::<Rsync>(parsed, &mut host);
 	let run_ended_at = Instant::now();
 	ended.store(true, Ordering::Relaxed);
@@ -751,7 +757,10 @@ fn cancel_local_copy_reports_like_upstream() {
 	let copied = fs::metadata(dir.path().join("dst/f")).map_or(0, |meta| meta.len());
 	assert!(copied < 8 << 20, "the copy ran to its end: the cancellation did not stop it");
 	let after_cancel = run_ended_at.saturating_duration_since(cancelled_at);
-	assert!(after_cancel < Duration::from_secs(30), "the run ended {after_cancel:?} after the cancel");
+	assert!(
+		after_cancel < Duration::from_secs(30),
+		"the run ended {after_cancel:?} after the cancel"
+	);
 }
 
 /// A cancel that lands after the copy, once the client has its local child's

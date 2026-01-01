@@ -93,7 +93,7 @@ struct Case {
 	tweaks: &'static str,
 	args: &'static [&'static str],
 	/// `LC_ALL` for both clients and both remote servers.
-	locale: &'static str,
+	locale:    &'static str,
 	/// Compare stdout as a sorted multiset of lines.
 	unordered: bool,
 	/// Its output shows the list-arrival race (see [`check`]).
@@ -106,7 +106,12 @@ const fn c(name: &'static str, exit: i32, tweaks: &'static str, args: &'static [
 }
 
 /// A table row run in the C locale instead of [`UTF8_LOCALE`].
-const fn cc(name: &'static str, exit: i32, tweaks: &'static str, args: &'static [&'static str]) -> Case {
+const fn cc(
+	name: &'static str,
+	exit: i32,
+	tweaks: &'static str,
+	args: &'static [&'static str],
+) -> Case {
 	Case { name, exit, tweaks, args, locale: C_LOCALE, unordered: false, list_race: false }
 }
 
@@ -117,7 +122,12 @@ const fn u(name: &'static str, exit: i32, tweaks: &'static str, args: &'static [
 
 /// A table row whose output shows the list-arrival race: a message about
 /// `sub/` or the byte totals differ with the side the reference takes.
-const fn l(name: &'static str, exit: i32, tweaks: &'static str, args: &'static [&'static str]) -> Case {
+const fn l(
+	name: &'static str,
+	exit: i32,
+	tweaks: &'static str,
+	args: &'static [&'static str],
+) -> Case {
 	Case { name, exit, tweaks, args, locale: UTF8_LOCALE, unordered: false, list_race: true }
 }
 
@@ -135,7 +145,8 @@ enum Mode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Client {
 	Ours,
-	/// Ours with its receiver starting late (`generator::receiver_starting_late`).
+	/// Ours with its receiver starting late
+	/// (`generator::receiver_starting_late`).
 	OursLate,
 	Reference,
 }
@@ -152,7 +163,11 @@ struct Outcome {
 /// The locale most scenarios run under: the C locale with a UTF-8 charmap, in
 /// libc's spelling (glibc and musl: `C.UTF-8`; Darwin: `UTF-8`). Both clients
 /// print the UTF-8 file names of the fixture as the text they are.
-const UTF8_LOCALE: &str = if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF-8" };
+const UTF8_LOCALE: &str = if cfg!(target_os = "macos") {
+	"UTF-8"
+} else {
+	"C.UTF-8"
+};
 
 /// The locale of the scenarios that cover the other half of the contract: in
 /// the C locale no byte above 0x7F is printable, so both clients escape every
@@ -169,20 +184,26 @@ const C_LOCALE: &str = "C";
 /// byte-for-byte 3.5.1's. The rsync daemon tests use it too.
 ///
 /// A run that cannot compare says so instead of passing:
-/// - with `RSYNC_REFERENCE_REQUIRED` set (by a test run that must compare,
-///   such as the fork's builds Jobs), no 3.5.1 fails the caller;
-/// - a 3.5.1 built without the checksums and compressors the builtin
-///   offers (xxhash, lz4, zstd) fails it too, since its transfers differ
-///   from the builtin's for that reason alone.
+/// - with `RSYNC_REFERENCE_REQUIRED` set (by a test run that must compare, such
+///   as the fork's builds Jobs), no 3.5.1 fails the caller;
+/// - a 3.5.1 built without the checksums and compressors the builtin offers
+///   (xxhash, lz4, zstd) fails it too, since its transfers differ from the
+///   builtin's for that reason alone.
 pub(super) fn reference() -> Option<PathBuf> {
 	let mut candidates = vec![PathBuf::from("/opt/homebrew/bin/rsync")];
 	if let Some(path) = std::env::var_os("PATH") {
 		candidates.extend(std::env::split_paths(&path).map(|d| d.join("rsync")));
 	}
 	let found = candidates.into_iter().find_map(|p| {
-		let o = Command::new(&p).arg("--version").env_clear().output().ok()?;
+		let o = Command::new(&p)
+			.arg("--version")
+			.env_clear()
+			.output()
+			.ok()?;
 		let version = String::from_utf8_lossy(&o.stdout).into_owned();
-		version.starts_with("rsync  version 3.5.1  protocol version 33\n").then_some((p, version))
+		version
+			.starts_with("rsync  version 3.5.1  protocol version 33\n")
+			.then_some((p, version))
 	});
 	let Some((path, version)) = found else {
 		let required = std::env::var_os("RSYNC_REFERENCE_REQUIRED").is_some_and(|v| !v.is_empty());
@@ -190,8 +211,15 @@ pub(super) fn reference() -> Option<PathBuf> {
 		eprintln!("skipped: no rsync 3.5.1 on PATH");
 		return None;
 	};
-	let missing: Vec<&str> = ["xxh128", "lz4", "zstd"].into_iter().filter(|name| !version.contains(name)).collect();
-	assert!(missing.is_empty(), "the reference {} was built without {missing:?}:\n{version}", path.display());
+	let missing: Vec<&str> = ["xxh128", "lz4", "zstd"]
+		.into_iter()
+		.filter(|name| !version.contains(name))
+		.collect();
+	assert!(
+		missing.is_empty(),
+		"the reference {} was built without {missing:?}:\n{version}",
+		path.display()
+	);
 	Some(path)
 }
 
@@ -218,7 +246,10 @@ impl Bench {
 		// sets the locale itself so that both remote servers have it whatever
 		// each client hands down.
 		let rsh = bin.join("fakersh");
-		crate::testprog::write(&rsh, &format!("#!/bin/sh\nshift\nLC_ALL={locale}\nexport LC_ALL\nexec /bin/sh -c \"$*\"\n"));
+		crate::testprog::write(
+			&rsh,
+			&format!("#!/bin/sh\nshift\nLC_ALL={locale}\nexport LC_ALL\nexec /bin/sh -c \"$*\"\n"),
+		);
 		for (name, password) in [("pw", "sekrit\n"), ("badpw", "wrong\n")] {
 			let file = bin.join(name);
 			fs::write(&file, password).unwrap();
@@ -267,7 +298,10 @@ impl Bench {
 			}
 			Client::Reference => {
 				let mut cmd = Command::new(&self.reference);
-				cmd.args(&argv).current_dir(&w).env_clear().env("LC_ALL", self.locale);
+				cmd.args(&argv)
+					.current_dir(&w)
+					.env_clear()
+					.env("LC_ALL", self.locale);
 				if let Some(tz) = std::env::var_os("TZ") {
 					cmd.env("TZ", tz);
 				}
@@ -308,7 +342,7 @@ fn race_only(own: &Outcome, late: &Outcome) -> bool {
 	match (split_summary(&own.out).0, split_summary(&late.out).0) {
 		(Some((sent, received)), Some((late_sent, late_received))) => {
 			sent == late_sent && received + 4 == late_received && messages_earlier(own, late)
-		}
+		},
 		(None, None) => moved_earlier(own, late),
 		_ => false,
 	}
@@ -325,18 +359,28 @@ fn moved_earlier(own: &Outcome, late: &Outcome) -> bool {
 /// ours with a late receiver. The byte counts do not tell the sides apart: a
 /// second race, of the sender's frames, moves them in both clients.
 fn late_side_only(case: &Case, late: &[Outcome], seen: &[Outcome]) -> bool {
-	case.list_race && !seen.iter().any(|theirs| late.iter().any(|ours| moved_earlier(theirs, ours)))
+	case.list_race
+		&& !seen
+			.iter()
+			.any(|theirs| late.iter().any(|ours| moved_earlier(theirs, ours)))
 }
 
 /// The outcome of ours with a late receiver that the late-side fallback of
 /// [`check`] accepts: one a reference outcome equals, with an outcome of ours
 /// in its own order that is its early side ([`race_only`]). Only where
 /// [`late_side_only`].
-fn late_side_match<'a>(case: &Case, mine: &[Outcome], late: &'a [Outcome], seen: &[Outcome]) -> Option<&'a Outcome> {
+fn late_side_match<'a>(
+	case: &Case,
+	mine: &[Outcome],
+	late: &'a [Outcome],
+	seen: &[Outcome],
+) -> Option<&'a Outcome> {
 	if !late_side_only(case, late, seen) {
 		return None;
 	}
-	late.iter().find(|late| seen.contains(late) && mine.iter().any(|own| race_only(own, late)))
+	late
+		.iter()
+		.find(|late| seen.contains(late) && mine.iter().any(|own| race_only(own, late)))
 }
 
 /// Whether `own` and `late` have the same exit code, stderr and tree, and the
@@ -356,7 +400,12 @@ fn messages_earlier(own: &Outcome, late: &Outcome) -> bool {
 	if head == a.len() {
 		return true;
 	}
-	let tail = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+	let tail = a
+		.iter()
+		.rev()
+		.zip(b.iter().rev())
+		.take_while(|(x, y)| x == y)
+		.count();
 	let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
 	// `own`'s rest is `late`'s rest with a block of messages from its end moved
 	// to the front, over data lines only.
@@ -371,7 +420,9 @@ fn messages_earlier(own: &Outcome, late: &Outcome) -> bool {
 /// A line the generator of a [`l`] scenario sends as a message when it starts
 /// `sub/`'s file list.
 fn generator_message(line: &[u8]) -> bool {
-	line.starts_with(b"*deleting ") || line.starts_with(b"deleting ") || line.starts_with(b"ignoring unsafe symlink ")
+	line.starts_with(b"*deleting ")
+		|| line.starts_with(b"deleting ")
+		|| line.starts_with(b"ignoring unsafe symlink ")
 }
 
 /// stdout's `sent N bytes  received M bytes` summary as (N, M), and its other
@@ -405,26 +456,31 @@ fn split_summary(out: &[u8]) -> (Option<(u64, u64)>, Vec<&[u8]>) {
 /// ours before it is compared (the negative controls; [`run_table`] passes
 /// one that changes nothing).
 ///
-/// Each attempt of a [`l`] scenario runs ours both in its own order and with its
-/// receiver starting late. It passes when an outcome in its own order equals a
-/// reference outcome. Failing that, it passes only when no reference outcome
-/// shows the early side of the list-arrival race ([`moved_earlier`] than a late
-/// outcome of ours), an outcome of ours with a late receiver equals a reference
-/// outcome, and an outcome in its own order is that one with nothing but the
-/// race's difference ([`race_only`]): ours' own order is sampled as the
-/// comparison samples it everywhere, some run must be right. So wherever the
-/// reference shows the early side even once, ours' own order must match it. The
-/// sides are told apart by the lines, not the byte counts, which a second race
-/// of the sender's frames also moves in both clients. Every other scenario runs
-/// ours in its own order only.
-fn check(reference: &Path, mode: Mode, case: &Case, tamper: &dyn Fn(&mut Outcome)) -> Result<(), String> {
+/// Each attempt of a [`l`] scenario runs ours both in its own order and with
+/// its receiver starting late. It passes when an outcome in its own order
+/// equals a reference outcome. Failing that, it passes only when no reference
+/// outcome shows the early side of the list-arrival race ([`moved_earlier`]
+/// than a late outcome of ours), an outcome of ours with a late receiver equals
+/// a reference outcome, and an outcome in its own order is that one with
+/// nothing but the race's difference ([`race_only`]): ours' own order is
+/// sampled as the comparison samples it everywhere, some run must be right. So
+/// wherever the reference shows the early side even once, ours' own order must
+/// match it. The sides are told apart by the lines, not the byte counts, which
+/// a second race of the sender's frames also moves in both clients. Every other
+/// scenario runs ours in its own order only.
+fn check(
+	reference: &Path,
+	mode: Mode,
+	case: &Case,
+	tamper: &dyn Fn(&mut Outcome),
+) -> Result<(), String> {
 	let dir = tempfile::tempdir().unwrap();
 	// Canonical, so the paths both clients print agree with what `getcwd`
 	// reports to the reference (macOS: /var → /private/var).
 	let base = fs::canonicalize(dir.path()).unwrap();
 	let bench = Bench::new(&base, reference, mode, case.locale);
-	// Distinct outcomes so far, first run first: ours in its own order, ours with
-	// a late receiver, and the reference.
+	// Distinct outcomes so far, first run first: ours in its own order, ours
+	// with a late receiver, and the reference.
 	let mut mine: Vec<Outcome> = Vec::new();
 	let mut late: Vec<Outcome> = Vec::new();
 	let mut seen: Vec<Outcome> = Vec::new();
@@ -437,7 +493,11 @@ fn check(reference: &Path, mode: Mode, case: &Case, tamper: &dyn Fn(&mut Outcome
 				clients.push((Client::OursLate, format!("late{attempt}")));
 			}
 			for (client, side) in clients {
-				let outcomes = if client == Client::OursLate { &mut late } else { &mut mine };
+				let outcomes = if client == Client::OursLate {
+					&mut late
+				} else {
+					&mut mine
+				};
 				let mut outcome = bench.run(case, &side, client);
 				tamper(&mut outcome);
 				runs.0 += 1;
@@ -468,14 +528,17 @@ fn check(reference: &Path, mode: Mode, case: &Case, tamper: &dyn Fn(&mut Outcome
 		format!("ours matched one of {} distinct reference outcome(s)", seen.len())
 	} else {
 		format!(
-			"none of {} distinct outcome(s) of ours ({} runs) matched any of {} distinct reference outcome(s) ({} runs){}; diff of the first of each",
+			"none of {} distinct outcome(s) of ours ({} runs) matched any of {} distinct reference \
+			 outcome(s) ({} runs){}; diff of the first of each",
 			mine.len() + late.len(),
 			runs.0,
 			seen.len(),
 			runs.1,
 			match (case.list_race, late_side_only(case, &late, &seen)) {
 				(false, _) => "",
-				(true, true) => " (no reference outcome shows the early side of the list-arrival race, and no outcome of ours in its own order is the early side of a late one that matched)",
+				(true, true) =>
+					" (no reference outcome shows the early side of the list-arrival race, and no \
+					 outcome of ours in its own order is the early side of a late one that matched)",
 				(true, false) => " (a reference outcome shows the early side of the list-arrival race)",
 			}
 		)
@@ -565,8 +628,12 @@ fn unchanged(_: &mut Outcome) {}
 /// scenario runs ours twice per attempt (its own order and a late receiver).
 fn assert_never_matches(table: &[Case], name: &str, tamper: &dyn Fn(&mut Outcome)) {
 	let Some(reference) = reference() else { return };
-	let case = table.iter().find(|c| c.name == name).expect("the control's scenario");
-	let report = check(&reference, Mode::Local, case, tamper).expect_err("a tampered outcome of ours matched the reference");
+	let case = table
+		.iter()
+		.find(|c| c.name == name)
+		.expect("the control's scenario");
+	let report = check(&reference, Mode::Local, case, tamper)
+		.expect_err("a tampered outcome of ours matched the reference");
 	let runs = format!("of ours ({} runs)", (RETRIES + 1) * if case.list_race { 2 } else { 1 });
 	let reference_runs = format!("reference outcome(s) ({} runs)", REFERENCE_RETRIES + 1);
 	assert!(report.contains(&runs) && report.contains(&reference_runs), "{report}");
@@ -575,7 +642,9 @@ fn assert_never_matches(table: &[Case], name: &str, tamper: &dyn Fn(&mut Outcome
 /// The summary's `received N bytes`, with N one more.
 fn one_more_byte_received(outcome: &mut Outcome) {
 	let text = String::from_utf8(outcome.out.clone()).unwrap();
-	let (head, tail) = text.split_once("  received ").expect("a `sent … received …` summary");
+	let (head, tail) = text
+		.split_once("  received ")
+		.expect("a `sent … received …` summary");
 	let (count, rest) = tail.split_once(" bytes").unwrap();
 	let count: u64 = count.replace(',', "").parse().unwrap();
 	let digits = (count + 1).to_string();
@@ -594,8 +663,14 @@ fn one_more_byte_received(outcome: &mut Outcome) {
 /// deletions this way round.
 fn junk_deleted_after_extra(outcome: &mut Outcome) {
 	let mut lines: Vec<&[u8]> = outcome.out.split(|&byte| byte == b'\n').collect();
-	let junk = lines.iter().position(|line| *line == b"*deleting   junk.o").expect("junk.o's deletion");
-	let extra = lines.iter().position(|line| *line == b"*deleting   extra.txt").expect("extra.txt's deletion");
+	let junk = lines
+		.iter()
+		.position(|line| *line == b"*deleting   junk.o")
+		.expect("junk.o's deletion");
+	let extra = lines
+		.iter()
+		.position(|line| *line == b"*deleting   extra.txt")
+		.expect("extra.txt's deletion");
 	assert!(junk < extra, "the deletions came in the other order already");
 	lines.swap(junk, extra);
 	outcome.out = lines.join(&b'\n');

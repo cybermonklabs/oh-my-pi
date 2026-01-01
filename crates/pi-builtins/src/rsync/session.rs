@@ -568,7 +568,7 @@ pub(crate) fn run(host: &mut Host, argv: Vec<OsString>) -> i32 {
 }
 
 /// The charset the shell's locale lets printed messages carry (upstream
-/// setup_iconv's `ic_chck`, from `LC_ALL`/`LC_CTYPE`/`LANG`).
+/// `setup_iconv`'s `ic_chck`, from `LC_ALL`/`LC_CTYPE`/`LANG`).
 fn msg_charset(io: &HostIo) -> MsgCharset {
 	MsgCharset::for_locale(&iconv::locale_charset(&|key: &str| io.getenv(key)))
 }
