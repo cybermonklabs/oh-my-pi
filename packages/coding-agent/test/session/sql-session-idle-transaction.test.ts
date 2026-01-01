@@ -14,7 +14,7 @@ import type {
 	SqlSessionStorageReservedConnection,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { assistant, installFullDisk } from "../helpers/refusing-session-stores";
+import { assistant, installFullDisk, nextTurn, until as untilTurn } from "../helpers/refusing-session-stores";
 import {
 	type LeaseDb,
 	openLeaseDb,
@@ -394,6 +394,111 @@ postgresTest(
 	},
 	SLOW,
 );
+
+/** An assistant reply that cost `total`, which the store's spend summary of its journal adds up. */
+function paidReply(text: string, total: number) {
+	const entry = assistant(text);
+	entry.usage.cost.total = total;
+	return entry;
+}
+
+/**
+ * What ends a sealed session's hold: a send that another session's landed write starts (`later`), or the send the
+ * close makes at once when PostgreSQL ended its transactions for idleness (`by the close`, the inline 25P03 send).
+ * Either sends the held transcript, or meets another writer's bytes at the path and drops the hold. Under `later`,
+ * every write of the close meets 25P03 before its first statement, its inline send included, so that send keeps
+ * the hold. A reader of the journal's spend (the subagent spend tracker) reads it again on each settlement: if this
+ * regresses, it reads once for nothing, or before the send that published the summary.
+ */
+for (const end of ["sent later", "dropped later", "sent by the close", "dropped by the close"] as const) {
+	postgresTest(
+		`a held transcript ${end} says once, after the hold ended, that its journal settled`,
+		async () => {
+			await using db = await openLeaseDb("postgres", POSTGRES!);
+			const fault = watchWrites(db);
+			const { storage, manager, file } = await seededManager(db, fault.wrap);
+			const seeded = await db.row(file);
+			if (!seeded) throw new Error(`Session was not stored: ${file}`);
+			manager.appendMessage(paidReply("first pass", 0.125));
+			await manager.flush();
+			const spend = async () => (await storage.readSpend!([file])).get(file);
+			expect(await spend()).toBe(0.125);
+			const byClose = end.endsWith("by the close");
+			const drops = end.startsWith("dropped");
+			// Another writer puts back the transcript as it was seeded: not this session's to replace.
+			const elsewhere = await db.open({ claims: false });
+			const replaceStored = async () => {
+				await elsewhere.writeTextAtomic(file, seeded.content);
+				await elsewhere.drain();
+			};
+			// Whether the manager held its transcript at each settlement it said of `file`.
+			const settled: boolean[] = [];
+			const off = SessionManager.onJournalSettled(path => {
+				if (path === file) settled.push(manager.holdsTranscript());
+			});
+			const chunks = storage.readChunks!;
+			let sendRead = false;
+			using _read = spyOn(storage, "readChunks").mockImplementation(async function* (
+				target: string,
+				fromByte?: number,
+				view?: "stored",
+				maxBytes?: number,
+			) {
+				if (view !== "stored") {
+					yield* chunks(target, fromByte);
+					return;
+				}
+				// The close holds the transcript and its own send reads the store: the stall that ended the close's
+				// transactions is over, and for a drop another writer's bytes are stored now.
+				if (byClose && target === file && !sendRead && manager.holdsTranscript()) {
+					sendRead = true;
+					fault.inject("none");
+					if (drops) await replaceStored();
+				}
+				yield* chunks(target, fromByte ?? 0, view, maxBytes);
+			} as typeof chunks);
+			using warn = spyOn(logger, "warn").mockImplementation(() => {});
+			try {
+				fault.inject(byClose ? "timeouts" : "refuse-before");
+				manager.appendMessage(paidReply(FINAL, 0.625));
+				manager.seal({ keepEntries: true });
+				if (end === "sent by the close") await manager.close();
+				else await expect(manager.close()).rejects.toThrow();
+				expect(sendRead).toBe(byClose);
+				if (!byClose) {
+					expect(manager.holdsTranscript()).toBe(true);
+					expect(settled).toEqual([]);
+					fault.inject("none");
+					expect(await spend()).toBe(0.125);
+					if (drops) await replaceStored();
+					const other = SessionManager.create(db.dir.path(), db.dir.join("other"), storage, {
+						suppressBreadcrumb: true,
+					});
+					other.appendMessage(assistant("a write on the same store"));
+					await other.close();
+				}
+				expect({
+					held: manager.holdsTranscript(),
+					stored: await messages(db, file),
+					dropped: droppedReasons(warn),
+					settled,
+				}).toEqual({
+					held: false,
+					stored: drops ? [SEED] : [SEED, "first pass", FINAL],
+					dropped: drops ? ["another writer changed the file"] : [],
+					settled: [false],
+				});
+				// A send publishes the spend summary of the body it sent: both replies.
+				if (!drops) expect(await spend()).toBe(0.75);
+			} finally {
+				off();
+				fault.inject("none");
+				manager.releaseRetainedEntries();
+			}
+		},
+		SLOW,
+	);
+}
 
 postgresTest(
 	"a held 25P03 transcript does not replace a write made under its shared lease before the hold",
@@ -1331,88 +1436,145 @@ postgresTest(
 	SLOW,
 );
 
+/**
+ * A held send publishes twice at most, counted per send. One wake of another session can make two sends: its
+ * landed write starts one (`#storeAccepted`), and its close then sends every refused session once more
+ * (`#sendRefusedSessions`), which joins that send while it runs and starts a second once it has ended. Two sends
+ * of two publishes each are within the bound, so a count per wake depends on that race and a count per send does
+ * not. A send begins with a read of the store that no refresh of the path's index entry precedes
+ * (`#readStoredForSend(false)`); every read it makes after a refused publish refreshes that entry first, so the
+ * reads of the held transcript tell where each send begins. `forced` lets the first send end before the other
+ * session closes, so a second send always runs in that wake.
+ */
+async function heldSendPublishesTwiceAtMost(forced: boolean): Promise<void> {
+	await using db = await openLeaseDb("postgres", POSTGRES!);
+	const fault = watchWrites(db);
+	const { storage, manager, file } = await seededManager(db, fault.wrap);
+	const chunks = storage.readChunks!;
+	let unreadable = false;
+	let driving = false;
+	let refusing = false;
+	let attempts = 0;
+	/** The held transcript's publishes in each send while the store refuses, in the order the sends ran. */
+	const perSend: number[] = [];
+	/** Publishes no send's first read came before: a miscount here, never a pass. */
+	let unplaced = 0;
+	/** Whether the next read of the held transcript follows a refresh of its index entry: a read inside a send. */
+	let reindexed = false;
+	/** Set when the read after the second refused publish has ended: at the cap, the first send ends with it. */
+	let capReached = false;
+	using _read = spyOn(storage, "readChunks").mockImplementation(async function* (
+		target: string,
+		fromByte?: number,
+		view?: "stored",
+		maxBytes?: number,
+	) {
+		if (view !== "stored") {
+			yield* chunks(target, fromByte);
+			return;
+		}
+		if (unreadable && target === file) throw new Error("the stored transcript cannot be read now");
+		const counted = refusing && target === file;
+		if (counted && !reindexed) perSend.push(0);
+		const afterCap = counted && reindexed && attempts === 2;
+		if (counted) reindexed = false;
+		yield* chunks(target, fromByte ?? 0, view, maxBytes);
+		if (afterCap) capReached = true;
+	} as typeof chunks);
+	const refresh = storage.refresh.bind(storage);
+	using _refresh = spyOn(storage, "refresh").mockImplementation(async scope => {
+		if (refusing && scope?.paths?.includes(file)) reindexed = true;
+		return refresh(scope);
+	});
+	let patch: Promise<void> | undefined;
+	const writeLines = storage.writeLinesAtomic.bind(storage);
+	const writeText = storage.writeTextAtomic.bind(storage);
+	using _write = spyOn(storage, "writeLinesAtomic").mockImplementation(async (target, lines, options) => {
+		if (target !== file || !manager.holdsTranscript()) return writeLines(target, lines, options);
+		// From the second wake on, the store refuses the first three publishes by their size, writing nothing.
+		if (refusing) {
+			attempts++;
+			if (perSend.length === 0) unplaced++;
+			else perSend[perSend.length - 1]++;
+			if (attempts <= 3) throw new SessionWriteConflictError(target, options?.expectedSize ?? null, null);
+		}
+		if (!driving || patch) return writeLines(target, lines, options);
+		// The store reads the lines twice and keeps the bytes it measured, and the read-back that would tell
+		// its two passes apart then fails: this send keeps both passes for the next one to recognise.
+		const measured = Array.from(lines).join("");
+		patch = continueAssistant(manager);
+		Array.from(lines);
+		await writeText(target, measured, options);
+		unreadable = true;
+	});
+	using warn = spyOn(logger, "warn").mockImplementation(() => {});
+	const wake = async (name: string) => {
+		const other = SessionManager.create(db.dir.path(), db.dir.join(name), storage, { suppressBreadcrumb: true });
+		other.appendMessage(assistant("a write on the same store"));
+		await other.close();
+	};
+	try {
+		fault.inject("timeouts");
+		manager.appendMessage(assistant(FINAL));
+		manager.seal();
+		await expect(manager.close()).rejects.toThrow();
+		expect(manager.holdsTranscript()).toBe(true);
+	} finally {
+		fault.inject("none");
+	}
+	driving = true;
+	await wake("first");
+	unreadable = false;
+	expect(patch).toBeDefined();
+	await patch;
+	expect({ held: manager.holdsTranscript(), dropped: droppedReasons(warn) }).toEqual({ held: true, dropped: [] });
+	// This send recognises the bytes it stored as its own on every read, so its publishes are fenced by that
+	// recognition rather than by the prefix test: the count holds all the same.
+	refusing = true;
+	if (forced) {
+		// The other session's write lands and starts the first send; its close waits until that send has made its
+		// second refused publish and read the store after it, the cap's last step, and one more turn of the event
+		// loop, in which the rest of that send (no further I/O) settles. That close's send is then a second one.
+		const other = SessionManager.create(db.dir.path(), db.dir.join("second"), storage, { suppressBreadcrumb: true });
+		other.appendMessage(assistant("a write on the same store"));
+		await other.ensureOnDisk();
+		await other.flush();
+		await untilTurn(() => capReached, "the first send's read after its second refused publish");
+		await nextTurn();
+		await other.close();
+	} else {
+		await wake("second");
+	}
+	refusing = false;
+	const held = manager.holdsTranscript();
+	// Each send makes two publishes: the first send's two refused, the second's refused and then landing. A close
+	// that joins the first send leaves the hold for the next wake; one that starts a second send ends it.
+	expect({ perSend, unplaced, attempts, dropped: droppedReasons(warn) }).toEqual({
+		perSend: held ? [2] : [2, 2],
+		unplaced: 0,
+		attempts: held ? 2 : 4,
+		dropped: [],
+	});
+	// In the forced order the second send always runs, and it lands the transcript.
+	if (forced) expect(held).toBe(false);
+	await wake("third");
+	expect({
+		held: manager.holdsTranscript(),
+		dropped: droppedReasons(warn),
+		continued: await storedContinued(db, file),
+	}).toEqual({ held: false, dropped: [], continued: true });
+	expect(await messages(db, file)).toEqual([SEED, FINAL]);
+}
+
 postgresTest(
 	"a held send publishes twice at most in one send, also over bytes it recognises as its own",
-	async () => {
-		await using db = await openLeaseDb("postgres", POSTGRES!);
-		const fault = watchWrites(db);
-		const { storage, manager, file } = await seededManager(db, fault.wrap);
-		const chunks = storage.readChunks!;
-		let unreadable = false;
-		using _read = spyOn(storage, "readChunks").mockImplementation(async function* (
-			target: string,
-			fromByte?: number,
-			view?: "stored",
-			maxBytes?: number,
-		) {
-			if (view !== "stored") {
-				yield* chunks(target, fromByte);
-				return;
-			}
-			if (unreadable && target === file) throw new Error("the stored transcript cannot be read now");
-			yield* chunks(target, fromByte ?? 0, view, maxBytes);
-		} as typeof chunks);
-		let driving = false;
-		let refusing = false;
-		let attempts = 0;
-		let patch: Promise<void> | undefined;
-		const writeLines = storage.writeLinesAtomic.bind(storage);
-		const writeText = storage.writeTextAtomic.bind(storage);
-		using _write = spyOn(storage, "writeLinesAtomic").mockImplementation(async (target, lines, options) => {
-			if (target !== file || !manager.holdsTranscript()) return writeLines(target, lines, options);
-			// From the second send on, the store refuses the first three publishes by their size, writing nothing.
-			if (refusing) {
-				attempts++;
-				if (attempts <= 3) throw new SessionWriteConflictError(target, options?.expectedSize ?? null, null);
-			}
-			if (!driving || patch) return writeLines(target, lines, options);
-			// The store reads the lines twice and keeps the bytes it measured, and the read-back that would tell
-			// its two passes apart then fails: this send keeps both passes for the next one to recognise.
-			const measured = Array.from(lines).join("");
-			patch = continueAssistant(manager);
-			Array.from(lines);
-			await writeText(target, measured, options);
-			unreadable = true;
-		});
-		using warn = spyOn(logger, "warn").mockImplementation(() => {});
-		const wake = async (name: string) => {
-			const other = SessionManager.create(db.dir.path(), db.dir.join(name), storage, { suppressBreadcrumb: true });
-			other.appendMessage(assistant("a write on the same store"));
-			await other.close();
-		};
-		try {
-			fault.inject("timeouts");
-			manager.appendMessage(assistant(FINAL));
-			manager.seal();
-			await expect(manager.close()).rejects.toThrow();
-			expect(manager.holdsTranscript()).toBe(true);
-		} finally {
-			fault.inject("none");
-		}
-		driving = true;
-		await wake("first");
-		unreadable = false;
-		expect(patch).toBeDefined();
-		await patch;
-		expect({ held: manager.holdsTranscript(), dropped: droppedReasons(warn) }).toEqual({ held: true, dropped: [] });
-		// This send recognises the bytes it stored as its own on every read, so its publishes are fenced by that
-		// recognition rather than by the prefix test: the count holds all the same.
-		refusing = true;
-		await wake("second");
-		refusing = false;
-		expect({ attempts, held: manager.holdsTranscript(), dropped: droppedReasons(warn) }).toEqual({
-			attempts: 2,
-			held: true,
-			dropped: [],
-		});
-		await wake("third");
-		expect({
-			held: manager.holdsTranscript(),
-			dropped: droppedReasons(warn),
-			continued: await storedContinued(db, file),
-		}).toEqual({ held: false, dropped: [], continued: true });
-		expect(await messages(db, file)).toEqual([SEED, FINAL]);
-	},
+	() => heldSendPublishesTwiceAtMost(false),
+	SLOW,
+);
+
+postgresTest(
+	"a held send publishes twice at most in one send when a second send follows it in the same wake",
+	() => heldSendPublishesTwiceAtMost(true),
 	SLOW,
 );
 
