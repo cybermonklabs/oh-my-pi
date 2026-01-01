@@ -1547,7 +1547,8 @@ export interface AssistantMessage {
 	 * A later turn continued from this failed turn instead of sending it again
 	 * (a rate limit or a cut stream after visible text or after complete tool
 	 * calls, a malformed call), so a model context rebuilt from the session
-	 * keeps it, as the live context does. Set once the continuation succeeded.
+	 * keeps it, as the live context does. Set once the continuation succeeded,
+	 * or once the retry saga that kept it ended without an answer.
 	 */
 	continued?: true;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
@@ -2016,6 +2017,41 @@ export interface Context {
 	tools?: Tool[];
 	/** Definitions of tools the transcript's latest Anthropic request declared but that are no longer in `tools`; only the Anthropic provider reads it. */
 	inactiveTools?: Tool[];
+}
+
+/**
+ * The message fields omp keeps for its own records, which no provider request carries: a held call's mark
+ * (`heldByModelCallGuard`), the stamp of a message from outside the agent's runs (`outsideRuns`), the id of the run that
+ * wrote a message (`runId`) and the agent loop's turn id (`turnId`). `stream` and `streamSimple` hand an api each
+ * message without them (`toProviderContext`), and {@link ProviderMessage} types them out. A new field of that kind goes
+ * here.
+ */
+export const LOCAL_MESSAGE_FIELDS = {
+	heldByModelCallGuard: true,
+	outsideRuns: true,
+	runId: true,
+	turnId: true,
+} as const;
+
+/** A field of {@link LOCAL_MESSAGE_FIELDS}. */
+export type LocalMessageField = keyof typeof LOCAL_MESSAGE_FIELDS;
+
+/** `M` as a provider receives it: without any field of {@link LOCAL_MESSAGE_FIELDS}. */
+type ProviderMessageOf<M extends Message> = Omit<M, LocalMessageField> & { readonly [K in LocalMessageField]?: never };
+
+/** A message as a provider receives it: no field of {@link LOCAL_MESSAGE_FIELDS}. */
+export type ProviderMessage =
+	| ProviderMessageOf<UserMessage>
+	| ProviderMessageOf<DeveloperMessage>
+	| ProviderMessageOf<AssistantMessage>
+	| ProviderMessageOf<ToolResultMessage>;
+
+/**
+ * A {@link Context} as a provider receives it (`toProviderContext`, the one place that makes one): its messages carry
+ * no field of {@link LOCAL_MESSAGE_FIELDS}. Every step from the stream entries to an api takes this shape.
+ */
+export interface ProviderContext extends Omit<Context, "messages"> {
+	messages: ProviderMessage[];
 }
 
 export type AssistantMessageEvent =

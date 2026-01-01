@@ -172,10 +172,11 @@ import {
 } from "./session-context";
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
+import { KeptTurnMarksUnpreparedError } from "./kept-turn-marks-error";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
 import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
-import type { ShakeMode, ShakeResult } from "./shake-types";
+import { type KeptTurnMarkFailure, keptTurnMarkFields, type ShakeMode, type ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
 import { TOOL_RESULT_PRUNE_CUSTOM_TYPE, toToolResultPruneData } from "./tool-result-prunes";
 import { sessionMessagePersistenceKey } from "./turn-persistence";
@@ -626,6 +627,16 @@ class ManualPassRecord implements ManualPass {
 	}
 }
 
+/** A manual pass's hold of the agent's events ({@link SessionMaintenanceHost.pauseAgentEvents}). */
+export interface ManualPassEventPause {
+	/**
+	 * End the hold: the session takes its agent's events again, and the messages kept meanwhile are journaled once,
+	 * into the journal the session holds, and stay in the agent's list (put back after a rebuild left them out).
+	 * Settles once they are written.
+	 */
+	release(): Promise<void>;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
@@ -723,8 +734,11 @@ export interface SessionMaintenanceHost {
 	hasDrainableQueuedMessages(): boolean;
 	persistTurnMessagesForMidRunCompaction(context: AgentTurnEndContext | undefined): Promise<boolean>;
 	findLastAssistantMessage(): AssistantMessage | undefined;
-	disconnectFromAgent(): void;
-	reconnectToAgent(): void;
+	/**
+	 * Take the session away from its agent's events for a manual pass, as a session transition's pause does: each
+	 * event is kept, and a reply from outside the agent's runs is stamped as one as it is kept.
+	 */
+	pauseAgentEvents(): ManualPassEventPause;
 	drainStrandedQueuedMessages(): void;
 	/**
 	 * A terminal release's walk completed with staged messages still queued on `hold`: deliver them first, with one
@@ -745,6 +759,13 @@ export interface SessionMaintenanceHost {
 	buildVisibleCompactionContext(includeUnpersisted?: boolean): Promise<SessionContext>;
 	/** Adopt a {@link buildDisplaySessionContext} result as the live history, persisting any snapshot it appended. */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
+	/**
+	 * Mark `continued` the kept turns the live context holds (`TurnRecovery.markKeptTurns`), before a compaction (its
+	 * entry's commit, the snapcompact re-snap) or a `/shake` rebuilds the live context from the file: the rebuild
+	 * hands out new objects and keeps a failed turn a later turn continued from only once it is marked. A host that
+	 * keeps no turns leaves it out; nothing kept returns `undefined`, and the rebuild does not wait.
+	 */
+	markKeptTurns?(): Promise<void> | undefined;
 	/** Append an eval runtime snapshot when needed, without rebuilding the live prefix. */
 	appendEvalStateContext(): void;
 	/** Preserve the eval runtime snapshot at the history rewrite boundary for replay. */
@@ -793,7 +814,7 @@ export interface SessionMaintenanceHost {
 	/** The anchor turn's answer in {@link getContextUsage}, also counted as `reader`'s request replays it. */
 	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined;
 	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
-	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
+	dropImages(): Promise<{ removed: number; tokensFreed: number; keptTurnMarks?: KeptTurnMarkFailure }>;
 	/**
 	 * Settle the stored prompt before a request sends it (`AgentSession.applyPendingPrompt`). A manual compaction or
 	 * handoff awaits it inside its barrier, so a prompt submitted during the apply waits for the pass.
@@ -1875,7 +1896,7 @@ export class SessionMaintenance {
 	 * No-op when the branch carries no images; returns `{ removed: 0, tokensFreed: 0 }`
 	 * and skips the disk rewrite.
 	 */
-	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
+	async dropImages(): Promise<{ removed: number; tokensFreed: number; keptTurnMarks?: KeptTurnMarkFailure }> {
 		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
 		const branchEntries = this.#host.sessionManager.getBranch();
 		const countOptions = { excludeEncryptedReasoning: true } as const;
@@ -1943,11 +1964,45 @@ export class SessionMaintenance {
 		}
 		this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
 		await this.#host.sessionManager.rewriteEntries();
+		const keptTurnMarks = await this.#rebuildAfterBodyRewrite("drop-images");
+		return { removed, tokensFreed, ...(keptTurnMarks ? { keptTurnMarks } : {}) };
+	}
+
+	/**
+	 * Brings a `/shake` rewrite of stored bodies into the live context: rebuilds it from the session, which a reopen
+	 * reads too, so the next request is the one a reopen sends. A shake runs at any time, also before the end of a
+	 * run that kept failed turns in context: it first marks them ({@link SessionMaintenanceHost.markKeptTurns}), as a
+	 * compaction does, since the rebuild keeps such a turn only once it is marked. The turn that run failed on last
+	 * stays its own message in the rebuild (`buildSessionContext`), where the run's end looks for it.
+	 *
+	 * Marks that did not land leave the rebuild undone, and which failure it was is returned: a context rebuilt
+	 * from a file that does not mark the turn holds the second half of an answer alone, and the first half would
+	 * be lost from the live conversation as well as from the one a reopen reads. The turns stay kept for the next
+	 * mark to write, and the caller says in its result which failure it was. A write that did not land is
+	 * `"unwritten"`; a preparation that threw before any write started ({@link KeptTurnMarksUnpreparedError}) is
+	 * `"unprepared"`, where nothing was refused and the file holds what it held.
+	 */
+	async #rebuildAfterBodyRewrite(reason: "drop-images" | "shake"): Promise<KeptTurnMarkFailure | undefined> {
+		const keptTurnMarks = this.#host.markKeptTurns?.();
+		if (keptTurnMarks) {
+			try {
+				await keptTurnMarks;
+			} catch (error) {
+				const unprepared = error instanceof KeptTurnMarksUnpreparedError;
+				logger.error(
+					unprepared
+						? "The marks of the kept turns could not be prepared, so the live context was left as it is"
+						: "The marks of the kept turns were not written, so the live context was left as it is",
+					{ reason, error: error instanceof Error ? error.message : String(error) },
+				);
+				return unprepared ? "unprepared" : "unwritten";
+			}
+		}
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.resetAdvisorRuntimes("drop-images");
+		this.#host.resetAdvisorRuntimes(reason);
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
-		return { removed, tokensFreed };
+		return undefined;
 	}
 
 	/**
@@ -1995,8 +2050,15 @@ export class SessionMaintenance {
 	): Promise<ShakeResult> {
 		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
 		if (mode === "images") {
-			const { removed, tokensFreed } = await this.#host.dropImages();
-			return { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed };
+			const { removed, tokensFreed, keptTurnMarks } = await this.#host.dropImages();
+			return {
+				mode,
+				toolResultsDropped: 0,
+				blocksDropped: 0,
+				imagesDropped: removed,
+				tokensFreed,
+				...keptTurnMarkFields(keptTurnMarks),
+			};
 		}
 
 		if (mode === "thinking") {
@@ -2056,10 +2118,7 @@ export class SessionMaintenance {
 			}
 			this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
 			await this.#host.sessionManager.rewriteEntries();
-			const sessionContext = this.#host.buildDisplaySessionContext();
-			this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-			this.#host.resetAdvisorRuntimes("shake");
-			this.#host.closeCodexProviderSessionsForHistoryRewrite();
+			const keptTurnMarks = await this.#rebuildAfterBodyRewrite("shake");
 			return {
 				mode,
 				toolResultsDropped: 0,
@@ -2067,6 +2126,7 @@ export class SessionMaintenance {
 				thinkingBlocksDropped: removed,
 				thinkingBlocksKept: replayedBlocks,
 				tokensFreed,
+				...keptTurnMarkFields(keptTurnMarks),
 			};
 		}
 
@@ -2187,10 +2247,7 @@ export class SessionMaintenance {
 		// Persists the pass as one appended `entry_patch` record, or a rewrite when a target line holds 4 MiB or
 		// more; a failed write keeps it live and the next successful write lands it.
 		await this.#host.sessionManager.patchEntries(patches);
-		const sessionContext = this.#host.buildDisplaySessionContext();
-		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.resetAdvisorRuntimes("shake");
-		this.#host.closeCodexProviderSessionsForHistoryRewrite();
+		const keptTurnMarks = await this.#rebuildAfterBodyRewrite("shake");
 
 		return {
 			mode,
@@ -2198,6 +2255,7 @@ export class SessionMaintenance {
 			blocksDropped,
 			tokensFreed: Math.max(0, originalTokens - replacementTokens),
 			artifactId,
+			...keptTurnMarkFields(keptTurnMarks),
 		};
 	}
 
@@ -2324,6 +2382,8 @@ export class SessionMaintenance {
 		// re-decide with this pass's generation instead of stranding the turn.
 		const inheritedResume = ownsPass && this.#deferredResumeGeneration !== undefined;
 		if (ownsPass) this.#deferredResumeGeneration = undefined;
+		// The owning pass holds the agent's events from before its abort until its body ends (see the `finally`).
+		let eventPause: ManualPassEventPause | undefined;
 		try {
 			if (ownsPass) {
 				// A manual compaction aborts the live turn, tool loop included. Without a
@@ -2334,7 +2394,9 @@ export class SessionMaintenance {
 				// reaches the agent). The abort bump drops that prompt, so resuming on
 				// its behalf would nudge the model on the previous transcript instead.
 				const interruptedActiveTurn = this.#host.agent.state.isStreaming;
-				this.#host.disconnectFromAgent();
+				// Away from the agent until the body ends, the session keeps what the agent emits meanwhile: the
+				// abort's end of the live turn, and a reply from outside the runs (an extension hook's), stamped as one.
+				eventPause = this.#host.pauseAgentEvents();
 				// The old turn unwinds fully, unraced: this abort cancels no record, it stops the live turn and
 				// supersedes an automatic pass. The record is read right after it.
 				await this.#host.abort({ goalReason: "internal", preserveCompaction: true });
@@ -2774,9 +2836,15 @@ export class SessionMaintenance {
 				// `xd://` mount notice, an SDK/RPC steer) was suppressed while disconnected
 				// (issue #5800). Unlike `/new`/switchSession, compaction preserves the agent
 				// queues: the record's release drains them once the listener is back.
-				this.#endManualPassBody(pass, outcome, owesResume ? interruptedTurnGeneration : undefined, () =>
-					this.#host.reconnectToAgent(),
-				);
+				// The pause's release brings the listener back and journals what it kept, after any entry this
+				// pass appended.
+				let keptEventsWritten: Promise<void> | undefined;
+				this.#endManualPassBody(pass, outcome, owesResume ? interruptedTurnGeneration : undefined, () => {
+					keptEventsWritten = eventPause?.release();
+				});
+				await keptEventsWritten?.catch(error => {
+					logger.warn("Journaling the events a manual compaction kept failed", { error: String(error) });
+				});
 			}
 		}
 	}
@@ -3885,6 +3953,9 @@ export class SessionMaintenance {
 		/** Called right after the append, before the post-commit bookkeeping and hook. */
 		onAppended?: () => void;
 	}): Promise<CompactionEntry | undefined> {
+		// Before the append, so nothing is written between it and the rebuild of the live context.
+		const keptTurnMarks = this.#host.markKeptTurns?.();
+		if (keptTurnMarks) await keptTurnMarks;
 		if (args.pass) this.#throwIfManualPassMayNotCommit(args.pass);
 		const entryId = this.#host.sessionManager.appendCompaction(
 			args.summary,
@@ -6147,6 +6218,8 @@ export class SessionMaintenance {
 			});
 			return undefined;
 		}
+		const keptTurnMarks = this.#host.markKeptTurns?.();
+		if (keptTurnMarks) await keptTurnMarks;
 		if (signal.aborted) return undefined;
 		const rebuilt = snapcompact.getPreservedArchive(result.preserveData);
 		if (!rebuilt || rebuilt.frames.length >= archive.frames.length) return undefined;

@@ -4,7 +4,7 @@
  * Extends the base AgentMessage type with coding-agent specific message types,
  * and provides a transformer to convert them to LLM-compatible messages.
  */
-import { type AgentMessage, isProviderRefusalMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isProviderRefusalMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	isUserInterruptAbort,
 	isCustomMessageContent,
@@ -52,7 +52,15 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm, wrapFileMention } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import { INPUT_THINKING_OWNER, type InputThinkingOwner } from "@oh-my-pi/pi-agent-core/types";
-import type { AssistantMessage, ImageContent, Message, TextContent, Tool, UserMessage } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	ImageContent,
+	Message,
+	TextContent,
+	Tool,
+	ToolResultMessage,
+	UserMessage,
+} from "@oh-my-pi/pi-ai";
 import {
 	copyLeftOutTurns,
 	copyPerCallContextMessage,
@@ -1383,6 +1391,120 @@ export const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 /** An assistant message that knows the session entry storing it ({@link kPersistedSessionEntryId}). */
 export type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
+/**
+ * An assistant reply that came from outside the agent's runs: an external event's `message_end`, which no model request
+ * of a run answered, so it is no run's answer and no evidence of one. The session stamps it at that `message_end`
+ * ({@link markReplyOutsideRuns}), before the message is queued for persistence, so the stamp is stored with the reply
+ * and every copy of the reply keeps it: the copy a model-context rebuild hands out for a failed or cut-off reply, the
+ * carrier copy of the message before a dropped turn, the context a reload or a tree navigation reads back from the
+ * session file, the rows a dropped turn's branch copies, and a resumed process. A set of the reply objects kept none
+ * of them. A reply stored before the stamp existed reads as a run's. Providers build their wire messages from named
+ * fields and never send it.
+ */
+export type ReplyOutsideRuns = AssistantMessage & { outsideRuns?: true };
+
+/**
+ * Stamps `message` as a reply from outside the agent's runs ({@link ReplyOutsideRuns}). Such a reply records no run's id
+ * ({@link runIdOf}), also when it is a copy of a run's reply: a copied id is cleared here.
+ */
+export function markReplyOutsideRuns(message: AssistantMessage): void {
+	(message as ReplyOutsideRuns).outsideRuns = true;
+	clearRunId(message);
+}
+
+/** Whether `message` is a reply from outside the agent's runs ({@link ReplyOutsideRuns}). */
+export function isReplyOutsideRuns(message: AgentMessage): boolean {
+	return message.role === "assistant" && (message as ReplyOutsideRuns).outsideRuns === true;
+}
+
+/**
+ * Stamps `message`, an assistant reply or a tool result an external event's `message_end` ended, as one from outside
+ * the agent's runs, by the stamp a reply has ({@link ReplyOutsideRuns}): it records no run's id ({@link runIdOf}), also
+ * when it is a copy of a run's message.
+ */
+export function markOutsideRuns(message: AgentMessage): void {
+	if (message.role === "assistant") {
+		markReplyOutsideRuns(message);
+	} else if (message.role === "toolResult") {
+		Object.assign(message, { outsideRuns: true });
+		clearRunId(message);
+	}
+}
+
+/** Whether `message` is an assistant reply or a tool result from outside the agent's runs ({@link markOutsideRuns}). */
+export function isFromOutsideRuns(message: AgentMessage): boolean {
+	if (message.role !== "assistant" && message.role !== "toolResult") return false;
+	return "outsideRuns" in message && message.outsideRuns === true;
+}
+
+/**
+ * A message one of the agent's runs wrote: each assistant turn of a run (with its tool calls) and each tool result it
+ * writes (a call's result, the placeholder result of a call that never ran) records the run's id. The session makes
+ * the id at random when the run starts, never from anything a message holds ({@link markRunMessage}): two runs can
+ * write replies with one persistence key and one tool-call id, and a reply from outside the runs can copy both, but no
+ * two runs have one id, and a message from outside the runs records none ({@link markOutsideRuns}). Which run's a turn,
+ * a tool result or a kept turn is, is read from this id; the persistence key and the tool-call ids are checked only
+ * after it. A message that records no id and has no outside stamp was stored before run ids existed, or is a record
+ * the session wrote itself (the abort record of a cut-off turn, the results of its interrupted calls): the rules from
+ * before run ids apply to it. The id is omp's own record, a local field (`LOCAL_MESSAGE_FIELDS`): `stream` and
+ * `streamSimple` hand a provider each message without it (`toProviderContext`), so no request carries it, and a
+ * message that records one does not type-check as a `ProviderMessage`.
+ */
+export type RunMessage = (AssistantMessage | ToolResultMessage) & { runId?: string };
+
+/** Records that `message`, an assistant turn or a tool result, is one of run `runId`'s ({@link RunMessage}). */
+export function markRunMessage(message: AgentMessage, runId: string): void {
+	if (message.role === "assistant" || message.role === "toolResult") (message as RunMessage).runId = runId;
+}
+
+/** Clears the run id `message` carries: a message from outside the runs records none ({@link RunMessage}). */
+export function clearRunId(message: AgentMessage): void {
+	if ("runId" in message) delete (message as RunMessage).runId;
+}
+
+/**
+ * The id of the run that wrote `message` ({@link RunMessage}); undefined for a message no run wrote (one from outside
+ * the runs, a user or custom message, a record the session wrote) and for one stored before run ids.
+ */
+export function runIdOf(message: AgentMessage | undefined): string | undefined {
+	if (message === undefined || (message.role !== "assistant" && message.role !== "toolResult")) return undefined;
+	if (isFromOutsideRuns(message)) return undefined;
+	const runId = (message as RunMessage).runId;
+	return typeof runId === "string" ? runId : undefined;
+}
+
+/**
+ * Whether `result` is the result of one of `turn`'s calls: it has the id of one of the turn's calls, and a run's result
+ * ({@link runIdOf}) is only its own run's turn's. A run's turn takes no result from outside the runs
+ * ({@link isFromOutsideRuns}), and no result of another run, though either has the call's id; nor is one of the run's
+ * results for a call the turn did not make. A result that records no id and has no outside stamp (stored before run
+ * ids, or the session's own) pairs by the call id alone, as before run ids, as does a turn from outside the runs or one
+ * stored before run ids with any result that records no run id.
+ */
+export function isResultOfTurn(turn: AgentMessage, result: AgentMessage): result is ToolResultMessage {
+	if (turn.role !== "assistant" || result.role !== "toolResult") return false;
+	const resultRunId = runIdOf(result);
+	if (resultRunId !== undefined) {
+		if (resultRunId !== runIdOf(turn)) return false;
+	} else if (isFromOutsideRuns(result) && runIdOf(turn) !== undefined) {
+		return false;
+	}
+	return turn.content.some(block => block.type === "toolCall" && block.id === result.toolCallId);
+}
+
+/**
+ * `messages` without the replies from outside the agent's runs at their end ({@link isReplyOutsideRuns}), also those
+ * among the synthetic tool results there: a reply from outside the runs can arrive at a failed turn's message_end,
+ * before the loop writes the placeholder results of its calls, which belong to the run's turn. The history a run that
+ * sends its last input again, or continues from its kept failed turn, starts on. The replies stay where they are in
+ * the agent's messages; the request that replays the input they followed, or continues the turn, carries none of them.
+ */
+export function withoutTrailingRepliesOutsideRuns(messages: readonly AgentMessage[]): AgentMessage[] {
+	let end = messages.length;
+	while (end > 0 && (isReplyOutsideRuns(messages[end - 1]!) || isSyntheticToolResultMessage(messages[end - 1]))) end--;
+	return [...messages.slice(0, end), ...messages.slice(end).filter(message => !isReplyOutsideRuns(message))];
+}
+
 /** True when a message is kept out of model context (e.g. `!!` bash or `$$` python runs). */
 export function isExcludedFromContext(message: AgentMessage): boolean {
 	return "excludeFromContext" in message && message.excludeFromContext === true;
@@ -1406,13 +1528,27 @@ export function withoutLeftOutTurns<T extends AgentMessage>(message: T): T {
 }
 
 /**
+ * Whether `message` is no continuation boundary: a per-call context message, a row excluded from model context
+ * (`excludeFromContext`), an eval runtime snapshot (which reaches the model as runtime context but is not a
+ * conversation turn), a custom or hook row with malformed content, or a non-user `custom` message that carries no
+ * durable `startedTurn: true` evidence (including `triggerTurn: false` notes and legacy custom rows written by older
+ * builds where it is ambiguous whether the row started a turn).
+ */
+export function isNoContinuationBoundary(message: AgentMessage): boolean {
+	return (
+		isPerCallContextMessage(message) ||
+		isExcludedFromContext(message) ||
+		((message.role === "custom" || message.role === "hookMessage") && !isCustomMessageContent(message.content)) ||
+		(message.role === "custom" && !isUserAuthoredMessage(message) && message.startedTurn !== true) ||
+		isEvalStateContext(message)
+	);
+}
+
+/**
  * The first real continuation boundary after `messages[index]`; undefined when none follows.
- * Skips per-call context messages, rows excluded from model context (`excludeFromContext`), eval runtime snapshots
- * (which reach the model as runtime context but are not conversation turns), custom or hook rows with malformed
- * content, and non-user `custom` messages that carry no durable `startedTurn: true` evidence (including
- * `triggerTurn: false` notes and legacy custom rows written by older builds where it is ambiguous whether the row
- * started a turn). If a skipped row itself carries a failed assistant turn (e.g. a Retry past a custom note that
- * failed again as F2), that assistant turn is returned so the earlier failure on `messages[index]` is not restored.
+ * Skips the rows that are no continuation boundary ({@link isNoContinuationBoundary}). If a skipped row itself carries
+ * a failed assistant turn (e.g. a Retry past a custom note that failed again as F2), that assistant turn is returned
+ * so the earlier failure on `messages[index]` is not restored.
  * The live context still held the turns left out after `messages[index]` ({@link getLeftOutTurns}) when it sent that
  * boundary, unless it is an assistant turn: a retry drops a failed turn before asking again, and the retry's answer
  * comes next.
@@ -1420,13 +1556,7 @@ export function withoutLeftOutTurns<T extends AgentMessage>(message: T): T {
 export function messageAfterLeftOutTurns(messages: readonly AgentMessage[], index: number): AgentMessage | undefined {
 	for (let next = index + 1; next < messages.length; next++) {
 		const message = messages[next];
-		if (
-			isPerCallContextMessage(message) ||
-			isExcludedFromContext(message) ||
-			((message.role === "custom" || message.role === "hookMessage") && !isCustomMessageContent(message.content)) ||
-			(message.role === "custom" && !isUserAuthoredMessage(message) && message.startedTurn !== true) ||
-			isEvalStateContext(message)
-		) {
+		if (isNoContinuationBoundary(message)) {
 			const interveningAssistant = getLeftOutTurns(message)?.find(turn => turn.role === "assistant");
 			if (interveningAssistant) return interveningAssistant;
 			continue;

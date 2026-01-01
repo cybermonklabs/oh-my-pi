@@ -1096,16 +1096,6 @@ export function markReplyOfHeldModelCall(reply: object): void {
 }
 
 /**
- * `message` without the held field, for the context an api receives (`stream` and `streamSimple`): the field is
- * omp's own record and never reaches a provider request. Returns `message` itself when it carries none.
- */
-export function withoutHeldModelCallMark<T extends object>(message: T): T {
-	if (!(HELD_FIELD in message)) return message;
-	const { [HELD_FIELD]: _held, ...rest } = message as T & HeldCarrier;
-	return rest as T;
-}
-
-/**
  * Whether `error`, or a cause it wraps (a native compaction failure's, say), is the failure of a model call a guard
  * held ({@link markHeldModelCall}). No request went out, so no provider judged it.
  */
