@@ -18,6 +18,11 @@ mkdir -p "$SC/res/logs"
 # The Chrome the browser tests launch: the pinned Chrome for Testing (bun.sh chrome), when set.
 chrome_env=()
 [ -n "${PUPPETEER_EXECUTABLE_PATH:-}" ] && chrome_env=(PUPPETEER_EXECUTABLE_PATH="$PUPPETEER_EXECUTABLE_PATH")
+# The environment of the unit that runs now, beside the fixed one (ts.sh small sets it per unit):
+# a unit sc.py TS_SMALL_POSTGRES names gets the ts-small job's PostgreSQL (SC_POSTGRES_URL, its
+# `services:` container) and OMP_TEST_SQL_POSTGRES_REQUIRED=1, under which its file fails rather
+# than skips when that URL is empty.
+unit_env=()
 # The per-test timeout the tree's own runner gives `bun test`: scripts/ci-test-ts.ts (testTimeoutMs,
 # applyChunkBudget) passes --timeout=OMP_TEST_TIMEOUT seconds, 30 when unset, and the tree's
 # .github/workflows/ci.yml sets OMP_TEST_TIMEOUT for its whole run (120 at 509a2d77). bun's own
@@ -63,7 +68,7 @@ bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one 
 	shift 4
 	home=$(mktemp -d "$SC/home.XXXXXXXXXX")
 	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} \
+		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} ${unit_env[@]+"${unit_env[@]}"} \
 		"$bun" test --timeout="$((omp_timeout * 1000))" --reporter=junit --reporter-outfile="$junit" "$@" < /dev/null) > "$log" 2>&1
 	rc=$?
 	rm -rf "${home:?}"
@@ -87,8 +92,13 @@ webmcp-probe)
 	;;
 small)
 	while IFS=$'\t' read -r -a f; do
-		one ts-small "${f[0]}" "${f[1]}" "${f[2]}" "${f[@]:3}"
+		unit_env=()
+		if [ "${f[3]}" = postgres ]; then
+			unit_env=(OMP_TEST_SQL_POSTGRES_URL="${SC_POSTGRES_URL:-}" OMP_TEST_SQL_POSTGRES_REQUIRED=1)
+		fi
+		one ts-small "${f[0]}" "${f[1]}" "${f[2]}" "${f[@]:4}"
 	done < <(python3 "$tool/sc.py" ts-small)
+	unit_env=()
 	;;
 ca)
 	shard=$2
