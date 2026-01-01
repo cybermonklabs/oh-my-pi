@@ -242,19 +242,25 @@ export class GitModel {
 		return this.unstaged.length === 0 && this.staged.length === 0;
 	}
 
-	/** Re-read fast repository state; expensive numstats load separately. */
-	async refresh(): Promise<boolean> {
+	/**
+	 * Re-read fast repository state; expensive numstats load separately. An
+	 * abort of `signal` ends the git children of the reads and rejects.
+	 */
+	async refresh(signal?: AbortSignal): Promise<boolean> {
 		if (this.pinnedSha) {
 			if (this.#fingerprint === this.pinnedSha) return false;
 			this.#fingerprint = this.pinnedSha;
 			this.#headFilesLoad = null;
-			this.headCommit = await this.#loadHeadMetadata(this.pinnedSha);
+			this.headCommit = await this.#loadHeadMetadata(this.pinnedSha, signal);
 			return true;
 		}
 		const [statusText, branchName, headSha] = await Promise.all([
-			this.#repo.statusPorcelain({ nulTerminated: true, untracked: "all" }).catch(() => null),
-			this.#repo.currentBranch(),
-			this.#repo.headSha(),
+			this.#repo.statusPorcelain({ nulTerminated: true, untracked: "all" }, signal).catch(error => {
+				if (signal?.aborted) throw error;
+				return null;
+			}),
+			this.#repo.currentBranch(signal),
+			this.#repo.headSha(signal),
 		]);
 		if (statusText === null) throw new Error("Not a git repository");
 		const fingerprint = `${headSha ?? ""}\u0000${statusText}`;
@@ -268,7 +274,7 @@ export class GitModel {
 		this.#setChanges(statusText);
 		if ((headSha ?? null) !== this.headCommit?.sha) {
 			this.#headFilesLoad = null;
-			this.headCommit = headSha ? await this.#loadHeadMetadata(headSha) : null;
+			this.headCommit = headSha ? await this.#loadHeadMetadata(headSha, signal) : null;
 		}
 		return true;
 	}
@@ -372,9 +378,9 @@ export class GitModel {
 		});
 	}
 
-	async #loadHeadMetadata(sha: string): Promise<HeadCommit | null> {
+	async #loadHeadMetadata(sha: string, signal?: AbortSignal): Promise<HeadCommit | null> {
 		try {
-			const details = await this.#repo.commitDetails(sha);
+			const details = await this.#repo.commitDetails(sha, signal);
 			const [subject = "", ...bodyLines] = details.message.split("\n");
 			return {
 				sha,
@@ -388,7 +394,8 @@ export class GitModel {
 				files: [],
 				filesLoaded: false,
 			};
-		} catch {
+		} catch (error) {
+			if (signal?.aborted) throw error;
 			return null;
 		}
 	}

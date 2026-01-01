@@ -124,16 +124,36 @@ impl Repo {
 
 	/// Count the current staged, unstaged, and untracked changes.
 	pub fn status_summary(&self) -> Result<StatusSummary> {
+		self.status_summary_with_cancel(None)
+	}
+
+	/// [`Self::status_summary`] as a cancellable read: a fired `cancel` ends
+	/// git's process tree (see [`git::GitCancel`]). Jujutsu runs no child, so it
+	/// reads to the end.
+	pub fn status_summary_with_cancel(
+		&self,
+		cancel: Option<&git::GitCancel>,
+	) -> Result<StatusSummary> {
 		match self {
-			Self::Git(repo) => repo.status_summary(),
+			Self::Git(repo) => repo.status_summary_with_cancel(cancel),
 			Self::Jj(workspace) => workspace.status_summary(),
 		}
 	}
 
 	/// Render current changes in git porcelain-v1 form.
 	pub fn status_porcelain(&self, options: &StatusOptions) -> Result<String> {
+		self.status_porcelain_with_cancel(options, None)
+	}
+
+	/// [`Self::status_porcelain`] as a cancellable read (see
+	/// [`Self::status_summary_with_cancel`]).
+	pub fn status_porcelain_with_cancel(
+		&self,
+		options: &StatusOptions,
+		cancel: Option<&git::GitCancel>,
+	) -> Result<String> {
 		match self {
-			Self::Git(repo) => repo.status_porcelain(options),
+			Self::Git(repo) => repo.status_porcelain_with_cancel(options, cancel),
 			Self::Jj(workspace) => workspace.status_porcelain(options),
 		}
 	}
@@ -227,16 +247,39 @@ impl Repo {
 
 	/// Read commit identity, parents, author, date, and full message.
 	pub fn commit_details(&self, rev: &str) -> Result<CommitDetails> {
+		self.commit_details_with_cancel(rev, None)
+	}
+
+	/// [`Self::commit_details`] as a cancellable read (see
+	/// [`git::GitRepo::commit_details_with_cancel`]). Jujutsu runs no child, so
+	/// it reads to the end.
+	pub fn commit_details_with_cancel(
+		&self,
+		rev: &str,
+		cancel: Option<&git::GitCancel>,
+	) -> Result<CommitDetails> {
 		match self {
-			Self::Git(repo) => repo.commit_details(rev),
+			Self::Git(repo) => repo.commit_details_with_cancel(rev, cancel),
 			Self::Jj(workspace) => workspace.commit_details(rev),
 		}
 	}
 
 	/// List tracked paths, or untracked paths when `others` is true.
 	pub fn ls_files(&self, others: bool, exclude_standard: bool) -> Result<Vec<String>> {
+		self.ls_files_with_cancel(others, exclude_standard, None)
+	}
+
+	/// [`Self::ls_files`] as a cancellable read (see
+	/// [`git::GitRepo::ls_files_with_cancel`]). Jujutsu runs no child, so it
+	/// reads to the end.
+	pub fn ls_files_with_cancel(
+		&self,
+		others: bool,
+		exclude_standard: bool,
+		cancel: Option<&git::GitCancel>,
+	) -> Result<Vec<String>> {
 		match self {
-			Self::Git(repo) => repo.ls_files(others, exclude_standard),
+			Self::Git(repo) => repo.ls_files_with_cancel(others, exclude_standard, cancel),
 			Self::Jj(workspace) => workspace.ls_files(others),
 		}
 	}
