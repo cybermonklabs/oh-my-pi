@@ -11,7 +11,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { attemptEditAutoRepair } from "@oh-my-pi/pi-coding-agent/edit/auto-repair";
-import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
+import { ChainJudge, type JudgeDeps } from "@oh-my-pi/pi-coding-agent/judgment";
 import { startMemoryStartupTask } from "@oh-my-pi/pi-coding-agent/memories";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -23,6 +23,12 @@ import { Snowflake } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { assistantMsg, userMsg } from "./utilities";
+import { sessionlessTicket } from "./helpers/send-ticket";
+
+/** A judge-role chain whose every request carries a ticket to the send point. */
+function chainJudge(deps: Omit<JudgeDeps, "ticket">): ChainJudge {
+	return new ChainJudge({ ...deps, ticket: sessionlessTicket() });
+}
 
 /** One macrotask turn: every continuation queued before it has run. */
 function tick(): Promise<void> {
@@ -358,7 +364,7 @@ describe("judge candidates under /pause", () => {
 		);
 
 		agentPauseGate.pause();
-		const pending = new ChainJudge({ settings, registry, purpose: "test" }).judge({
+		const pending = chainJudge({ settings, registry, purpose: "test" }).judge({
 			state: "redesign the scheduler",
 			questions: { level: TIER_QUESTION },
 		});
@@ -379,7 +385,7 @@ describe("judge candidates under /pause", () => {
 		vi.spyOn(ai, "completeSimple").mockImplementation(heldCompletion(sent, "high") as typeof ai.completeSimple);
 
 		agentPauseGate.pause();
-		const pending = new ChainJudge({ settings, registry, purpose: "test" }).judge({
+		const pending = chainJudge({ settings, registry, purpose: "test" }).judge({
 			state: "redesign the scheduler",
 			questions: { level: TIER_QUESTION },
 		});

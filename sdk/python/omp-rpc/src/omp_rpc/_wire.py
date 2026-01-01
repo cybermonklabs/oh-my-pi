@@ -758,6 +758,8 @@ class ThinkingLevelCycleResult:
 @dataclass(slots=True, frozen=True, kw_only=True)
 class CancellationResult:
     cancelled: bool
+    failures_after_commit: tuple[str, ...] | None = None
+    """Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -767,6 +769,8 @@ class OpenSessionResult:
     resumed: bool
     session_id: str
     session_file: str | None = None
+    failures_after_commit: tuple[str, ...] | None = None
+    """Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -811,6 +815,8 @@ class BranchMessage:
 class BranchResult:
     text: str
     cancelled: bool
+    failures_after_commit: tuple[str, ...] | None = None
+    """Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -820,6 +826,8 @@ class NavigateTreeResult:
     """Only ever `true`: `abort_branch_summary` stopped the summary; nothing moved."""
     editor_text: str | None = None
     """The target was a user message: its text, for the editor; the leaf moved to its parent."""
+    failures_after_commit: tuple[str, ...] | None = None
+    """Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -983,6 +991,8 @@ class LogoutAccount:
 @dataclass(slots=True, frozen=True, kw_only=True)
 class HandoffResult:
     saved_path: str | None = None
+    failures_after_commit: tuple[str, ...] | None = None
+    """Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2170,6 +2180,7 @@ def parse_cancellation_result(value: object, path: str = "CancellationResult") -
     payload = expect_object(value, path)
     return CancellationResult(
         cancelled=required(payload, "cancelled", decode_bool, path),
+        failures_after_commit=optional(payload, "failuresAfterCommit", array(decode_str), path),
     )
 
 
@@ -2180,6 +2191,7 @@ def parse_open_session_result(value: object, path: str = "OpenSessionResult") ->
         resumed=required(payload, "resumed", decode_bool, path),
         session_id=required(payload, "sessionId", decode_str, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
+        failures_after_commit=optional(payload, "failuresAfterCommit", array(decode_str), path),
     )
 
 
@@ -2230,6 +2242,7 @@ def parse_branch_result(value: object, path: str = "BranchResult") -> BranchResu
     return BranchResult(
         text=required(payload, "text", decode_str, path),
         cancelled=required(payload, "cancelled", decode_bool, path),
+        failures_after_commit=optional(payload, "failuresAfterCommit", array(decode_str), path),
     )
 
 
@@ -2239,6 +2252,7 @@ def parse_navigate_tree_result(value: object, path: str = "NavigateTreeResult") 
         cancelled=required(payload, "cancelled", decode_bool, path),
         aborted=optional(payload, "aborted", decode_bool, path),
         editor_text=optional(payload, "editorText", decode_str, path),
+        failures_after_commit=optional(payload, "failuresAfterCommit", array(decode_str), path),
     )
 
 
@@ -2421,6 +2435,7 @@ def parse_handoff_result(value: object, path: str = "HandoffResult") -> HandoffR
     payload = expect_object(value, path)
     return HandoffResult(
         saved_path=optional(payload, "savedPath", decode_str, path),
+        failures_after_commit=optional(payload, "failuresAfterCommit", array(decode_str), path),
     )
 
 

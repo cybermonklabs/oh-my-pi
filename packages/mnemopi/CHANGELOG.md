@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- A remote request held by `beforeDispatch` reads the model-call guards with the method it sends, read after the hold opens: a GET a caller turns into a POST while it waits is held by a guard that closed meanwhile
 - Saving a memory or a batch of memories, an empty batch included, while another process saves one no longer fails with `database is locked` when the working memory is trimmed: the trim takes the write lock before it reads
 - Storing a fact again no longer leaves its old words in the facts full-text indexes, and a facts trigram index that holds such words is made again once, at the first open that finds the write lock free. Known limit: that rebuild holds the write lock, and its cost grows with the number and length of facts: tens of ms at 2,076 facts, about 1 s at 80,000 short facts and about 4 to 8 s at 80,000 facts of about 120 to 140 characters (the whole open up to about 9 s), long enough for another process waiting on the store to pass its 5 s busy timeout; with autolearn on, it runs on the session-start path
 - Fact recall's substring search in a session that sees at most 5,000 facts reads that session's facts through its index, instead of every fact in the store that holds the word part, which on a store where other sessions hold it often took longer than reading every fact

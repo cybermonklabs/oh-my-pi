@@ -11,7 +11,7 @@ import type {
 	OAuthAccessResolution,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { seedApiKeyResolver, streamSimple } from "@oh-my-pi/pi-ai";
+import { seedApiKeyResolver } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { replaceTabs, truncateToWidth } from "@oh-my-pi/pi-tui";
 import { SPINNER_FRAMES } from "@oh-my-pi/pi-tui/theme/symbols";
@@ -28,6 +28,7 @@ import {
 import { Settings } from "../config/settings";
 import dryBalanceBenchPrompt from "../prompts/dry-balance-bench.md" with { type: "text" };
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { noConversation, sendStream } from "../session/provider-send";
 
 const DEFAULT_SAMPLE_COUNT = 100;
 const DEFAULT_CONCURRENCY = 32;
@@ -818,7 +819,9 @@ export async function runDryBalanceCommand(
 		((code: number) => {
 			process.exitCode = code;
 		});
-	const streamFn = deps.streamSimple ?? streamSimple;
+	const streamFn: DryBalanceStreamSimple =
+		deps.streamSimple ??
+		((model, context, options) => sendStream(model, context, options, noConversation("dry-balance")));
 	const now = deps.now ?? (() => performance.now());
 	const runtime = await (deps.createRuntime?.() ?? createDefaultRuntime(command.flags.config));
 	let progress: DryBalanceBenchProgressSink | undefined;

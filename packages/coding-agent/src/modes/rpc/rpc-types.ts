@@ -358,8 +358,30 @@ export interface RpcDictationEndFrame {
 
 export type RpcDictationFrame = RpcDictationStateFrame | RpcDictationTranscriptFrame | RpcDictationEndFrame;
 
+/**
+ * The part every session-transition result shares (`new_session`, `switch_session`, `open_session`, `branch`, `fork`,
+ * `navigate_tree`, `handoff`): the steps that failed after the transition committed. The command still succeeded, and
+ * the session is where it took it. The host passes the transition its own collector, so the session emits no `notice`
+ * for these failures: this field is the one place each shows, whichever listener the client uses.
+ */
+export interface RpcTransitionFailures {
+	/** One message per step that failed after the commit, in order. Present only when one failed. */
+	failuresAfterCommit?: string[];
+}
+
+/** `new_session`, `switch_session` and `fork` result. */
+export interface RpcSessionChangeData extends RpcTransitionFailures {
+	cancelled: boolean;
+}
+
+/** `branch` result. */
+export interface RpcBranchResult extends RpcTransitionFailures {
+	text: string;
+	cancelled: boolean;
+}
+
 /** `open_session` result: `resumed` is false when a fresh session was started in the directory. */
-export interface RpcOpenSessionResult {
+export interface RpcOpenSessionResult extends RpcTransitionFailures {
 	cancelled: boolean;
 	resumed: boolean;
 	sessionId: string;
@@ -367,7 +389,7 @@ export interface RpcOpenSessionResult {
 }
 
 /** `navigate_tree` result. */
-export interface RpcNavigateTreeResult {
+export interface RpcNavigateTreeResult extends RpcTransitionFailures {
 	cancelled: boolean;
 	/** Only ever `true`: `abort_branch_summary` stopped the summary; nothing moved. */
 	aborted?: boolean;
@@ -413,7 +435,7 @@ export interface RpcChunkFrame {
 	data: string;
 }
 
-export interface RpcHandoffResult {
+export interface RpcHandoffResult extends RpcTransitionFailures {
 	savedPath?: string;
 }
 
@@ -479,7 +501,7 @@ export type RpcResponse =
 			success: true;
 			data: RpcAbortAndRestoreQueueResult;
 	  }
-	| { id?: string; type: "response"; command: "new_session"; success: true; data: { cancelled: boolean } }
+	| { id?: string; type: "response"; command: "new_session"; success: true; data: RpcSessionChangeData }
 	| { id?: string; type: "response"; command: "open_session"; success: true; data: RpcOpenSessionResult }
 
 	// State
@@ -619,9 +641,9 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "get_session_stats"; success: true; data: SessionStats }
 	| { id?: string; type: "response"; command: "get_session_lease"; success: true; data: SessionLeaseReport }
 	| { id?: string; type: "response"; command: "export_html"; success: true; data: { path: string } }
-	| { id?: string; type: "response"; command: "switch_session"; success: true; data: { cancelled: boolean } }
-	| { id?: string; type: "response"; command: "branch"; success: true; data: { text: string; cancelled: boolean } }
-	| { id?: string; type: "response"; command: "fork"; success: true; data: { cancelled: boolean } }
+	| { id?: string; type: "response"; command: "switch_session"; success: true; data: RpcSessionChangeData }
+	| { id?: string; type: "response"; command: "branch"; success: true; data: RpcBranchResult }
+	| { id?: string; type: "response"; command: "fork"; success: true; data: RpcSessionChangeData }
 	| { id?: string; type: "response"; command: "navigate_tree"; success: true; data: RpcNavigateTreeResult }
 	| { id?: string; type: "response"; command: "abort_branch_summary"; success: true }
 	| { id?: string; type: "response"; command: "set_label"; success: true }

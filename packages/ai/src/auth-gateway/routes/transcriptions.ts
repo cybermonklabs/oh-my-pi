@@ -6,6 +6,7 @@ import { deterministicUuid } from "../../utils/deterministic-id";
 import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
+	gatewayModelFetch,
 	gatewayRequestLogFields,
 	mirrorRequestAbort,
 	recordGatewayUsage,
@@ -78,7 +79,7 @@ export async function handleTranscriptions(
 				"transcriptions",
 				peer,
 			),
-			fetch: bootOpts.fetch,
+			fetch: gatewayModelFetch(bootOpts, model),
 			signal: controller.signal,
 		});
 		recordGatewayUsage(bootOpts.storage, model, client, result.usage);

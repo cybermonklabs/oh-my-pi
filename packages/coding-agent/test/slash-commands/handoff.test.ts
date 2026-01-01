@@ -4,6 +4,7 @@ import {
 	type ManualPass,
 	type SessionHandoffOptions,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { FailuresAfterCommit } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
@@ -58,11 +59,19 @@ describe("/handoff dispatch (ACP)", () => {
 		await executeAcpBuiltinSlashCommand("/handoff focus on auth", h1.runtime);
 		const [pass] = h1.passes.passes;
 		expect({ kind: pass?.kind, initiator: pass?.initiator }).toEqual({ kind: "handoff", initiator: "acp-slash" });
-		expect(h1.handoff).toHaveBeenCalledWith("focus on auth", { origin: "outside", pass });
+		expect(h1.handoff).toHaveBeenCalledWith("focus on auth", {
+			origin: "outside",
+			pass,
+			failuresAfterCommit: expect.any(FailuresAfterCommit),
+		});
 
 		const h2 = acpRuntime({ handoffResult: { document: "doc" } });
 		await executeAcpBuiltinSlashCommand("/handoff", h2.runtime);
-		expect(h2.handoff).toHaveBeenCalledWith(undefined, { origin: "outside", pass: h2.passes.passes[0] });
+		expect(h2.handoff).toHaveBeenCalledWith(undefined, {
+			origin: "outside",
+			pass: h2.passes.passes[0],
+			failuresAfterCommit: expect.any(FailuresAfterCommit),
+		});
 	});
 
 	it("leaves the RPC command queue free while handoff generation runs, holding the session from the dispatch", async () => {

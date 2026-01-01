@@ -4,7 +4,7 @@
  */
 import { agentPauseGate, type ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
-import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 
@@ -14,6 +14,7 @@ import type { Settings } from "../config/settings";
 import commitSystemPrompt from "../prompts/system/commit-message-system.md" with { type: "text" };
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { concreteThinkingLevel, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { noConversation, sendComplete } from "../session/provider-send";
 
 const COMMIT_SYSTEM_PROMPT = prompt.render(commitSystemPrompt);
 const MAX_DIFF_CHARS = 4000;
@@ -112,7 +113,7 @@ export async function generateCommitMessage(
 			const maxTokens = COMMIT_MAX_TOKENS;
 			const response = await retryTransientCompletion(
 				() =>
-					completeSimple(
+					sendComplete(
 						candidate.model,
 						{
 							systemPrompt: [COMMIT_SYSTEM_PROMPT],
@@ -127,6 +128,7 @@ export async function generateCommitMessage(
 							// `/pause` holds the request here.
 							beforeDispatch: agentPauseGate.dispatchHold(),
 						},
+						noConversation("commit-message"),
 					),
 				{ provider: candidate.model.provider },
 			);

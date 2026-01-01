@@ -14,7 +14,8 @@
  *   captured response body for the strict-tools fallback and the responses
  *   chain-state detectors, which regex over `error.message`.
  */
-import { fetchWithRetry, readSseJsonOrText, type SseEventObserver } from "@oh-my-pi/pi-utils";
+import { readSseJsonOrText, type SseEventObserver } from "@oh-my-pi/pi-utils";
+import { fetchWithRetryUnlessRefused } from "./dispatch-hold";
 import * as AIError from "../error";
 import { OpenAIHttpError } from "../error";
 import { guardedRequestUrl } from "../model-call-guard";
@@ -109,7 +110,7 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 		// Every attempt reads the model-call guards first: the first one (a provider-level retry, a fallback or
 		// a replay-safe stream retry calls this again after its own wait) and each retry after a backoff. The
 		// URL callback runs outside `fetchWithRetry`'s retry, so a held attempt leaves here unretried.
-		response = await fetchWithRetry(guardedRequestUrl(init.model, init.url), {
+		response = await fetchWithRetryUnlessRefused(guardedRequestUrl(init.model, init.url), {
 			method: "POST",
 			headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...init.headers },
 			body: JSON.stringify(init.body),

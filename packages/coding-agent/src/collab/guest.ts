@@ -50,6 +50,7 @@ import {
 	parseCollabLink,
 } from "./protocol";
 import { CollabSocket } from "./relay-client";
+import { FailuresAfterCommit } from "../session/failures-after-commit";
 
 /** Commands a guest may run locally; everything else is host-only. */
 export const COLLAB_GUEST_ALLOWED_COMMANDS: Record<string, true> = {
@@ -565,70 +566,83 @@ export class CollabGuestLink {
 
 		// Resume through AgentSession without adopting the host's cwd. The replica
 		// keeps its model: #applyHostState mirrors the host's, which runs inference.
-		const switched = await this.#ctx.session.switchSession(replicaPath, { preserveLocalCwd: true, keepModel: true });
+		// A step that fails after the switch committed leaves the guest on the replica:
+		// it is shown once the replica's transcript is rendered, which would clear it.
+		const failedAfterCommit = new FailuresAfterCommit();
+		const switched = await this.#ctx.session.switchSession(replicaPath, {
+			preserveLocalCwd: true,
+			keepModel: true,
+			failuresAfterCommit: failedAfterCommit,
+		});
 		if (switched === false) {
 			throw new Error("Collab replica activation was cancelled");
 		}
-		this.#replicaActivated = true;
-		if (this.#left) return;
-		const orphanedLiveBlocks = [
-			...this.#ctx.pendingTools.values(),
-			...this.#ctx.eventController.takeDisplaceableComponents(),
-		];
-		// Drop turn-scoped controller state (coalesced message_update timer,
-		// in-flight anchors) so a pending pre-boundary snapshot cannot flush
-		// into the replacement transcript.
-		this.#ctx.eventController.resetTranscriptAnchors();
-		this.#clearTransientUi();
-		this.#clearAgentMirror();
-		this.state = pending.state;
-		reconcileGuestSnapshotHostState(this.#ctx, pending.state.isStreaming);
-		this.#reconcileLifecycle(pending.state.isStreaming);
-		this.#applyHostState(pending.state);
-		this.#ctx.resetObserverRegistry();
-		this.#applyAgentSnapshots(pending.agents);
-		this.#ctx.syncRunningSubagentBadge();
-		this.#assistantStreamSynced = false;
-		this.#streamedSnapshot = undefined;
-		setSessionTerminalTitle(pending.state.sessionName ?? pending.header.title, pending.state.cwd);
-		// No eager teardown here: renderInitialMessages() stages the replacement
-		// transcript and disposes the visible children only when the staged tree
-		// commits (ui-helpers), which both preserves its atomicity/rollback
-		// behavior and unregisters live tool blocks from the shared spinner
-		// ticker via ToolExecutionComponent.dispose().
 		try {
-			await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
-		} catch (err) {
-			// #clearTransientUi() above already dropped the pendingTools blocks,
-			// and #handleToolExecutionEnd settles a displaceable wait/todo result out
-			// of pendingTools into EventController's own trackers instead (Codex
-			// review on #9377): orphanedLiveBlocks folds both in via
-			// takeDisplaceableComponents() above, or a still-animated "waiting" card
-			// would survive the resync with no remaining reference to stop it. A
-			// failed renderInitialMessages() restores the untouched visible
-			// container without disposing its children (its own rollback only tears
-			// down the staged tree that never committed), so every orphaned block
-			// here is still a live, rendered row. dispose() would be wrong: it
-			// propagates teardown to a component's own renderer children
-			// (Container.dispose()), releasing resources that row's still-visible
-			// children may use (Codex review on #9377). seal() only unregisters the
-			// shared-ticker registration and stops the animation, leaving the
-			// rendered row and its children intact.
-			for (const handle of orphanedLiveBlocks) {
-				handle.seal();
+			this.#replicaActivated = true;
+			if (this.#left) return;
+			const orphanedLiveBlocks = [
+				...this.#ctx.pendingTools.values(),
+				...this.#ctx.eventController.takeDisplaceableComponents(),
+			];
+			// Drop turn-scoped controller state (coalesced message_update timer,
+			// in-flight anchors) so a pending pre-boundary snapshot cannot flush
+			// into the replacement transcript.
+			this.#ctx.eventController.resetTranscriptAnchors();
+			this.#clearTransientUi();
+			this.#clearAgentMirror();
+			this.state = pending.state;
+			reconcileGuestSnapshotHostState(this.#ctx, pending.state.isStreaming);
+			this.#reconcileLifecycle(pending.state.isStreaming);
+			this.#applyHostState(pending.state);
+			this.#ctx.resetObserverRegistry();
+			this.#applyAgentSnapshots(pending.agents);
+			this.#ctx.syncRunningSubagentBadge();
+			this.#assistantStreamSynced = false;
+			this.#streamedSnapshot = undefined;
+			setSessionTerminalTitle(pending.state.sessionName ?? pending.header.title, pending.state.cwd);
+			// No eager teardown here: renderInitialMessages() stages the replacement
+			// transcript and disposes the visible children only when the staged tree
+			// commits (ui-helpers), which both preserves its atomicity/rollback
+			// behavior and unregisters live tool blocks from the shared spinner
+			// ticker via ToolExecutionComponent.dispose().
+			try {
+				await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
+			} catch (err) {
+				// #clearTransientUi() above already dropped the pendingTools blocks,
+				// and #handleToolExecutionEnd settles a displaceable wait/todo result out
+				// of pendingTools into EventController's own trackers instead (Codex
+				// review on #9377): orphanedLiveBlocks folds both in via
+				// takeDisplaceableComponents() above, or a still-animated "waiting" card
+				// would survive the resync with no remaining reference to stop it. A
+				// failed renderInitialMessages() restores the untouched visible
+				// container without disposing its children (its own rollback only tears
+				// down the staged tree that never committed), so every orphaned block
+				// here is still a live, rendered row. dispose() would be wrong: it
+				// propagates teardown to a component's own renderer children
+				// (Container.dispose()), releasing resources that row's still-visible
+				// children may use (Codex review on #9377). seal() only unregisters the
+				// shared-ticker registration and stops the animation, leaving the
+				// rendered row and its children intact.
+				for (const handle of orphanedLiveBlocks) {
+					handle.seal();
+				}
+				throw err;
 			}
-			throw err;
+			if (this.#left) return;
+			await this.#ctx.reloadTodos();
+			if (this.#left) return;
+			this.#updateStatusSegment();
+			this.#readOnly = pending.readOnly;
+			this.#welcomed = true;
+			const suffix = this.#readOnly ? " (read-only)" : "";
+			this.#ctx.showStatus(
+				pending.isResync ? `Reconnected to collab session${suffix}` : `Joined collab session${suffix}`,
+			);
+		} finally {
+			// On every exit, a leave included: a step of the work above that throws must not drop a failure of the
+			// switch, which left the guest on the replica.
+			for (const message of failedAfterCommit.messages) this.#ctx.showError(message);
 		}
-		if (this.#left) return;
-		await this.#ctx.reloadTodos();
-		if (this.#left) return;
-		this.#updateStatusSegment();
-		this.#readOnly = pending.readOnly;
-		this.#welcomed = true;
-		const suffix = this.#readOnly ? " (read-only)" : "";
-		this.#ctx.showStatus(
-			pending.isResync ? `Reconnected to collab session${suffix}` : `Joined collab session${suffix}`,
-		);
 	}
 
 	#armWelcomeTimer(): void {
@@ -1060,17 +1074,26 @@ export class CollabGuestLink {
 			}
 			return;
 		}
-		if ((await this.#ctx.session.newSession()) === false) {
+		// Shown after the transcript rebuild below, which clears a notice the session emitted while it moved.
+		const failedAfterCommit = new FailuresAfterCommit();
+		const started = await this.#ctx.session.newSession({
+			failuresAfterCommit: failedAfterCommit,
+		});
+		if (started === false) {
 			throw new Error("Local session restoration was cancelled");
 		}
-		setSessionTerminalTitle(this.#ctx.sessionManager.getSessionName(), this.#ctx.sessionManager.getCwd());
-		this.#ctx.statusLine.invalidate();
-		this.#ctx.statusLine.resetActiveTime();
-		this.#ctx.ui.requestRender();
-		this.#ctx.updateEditorBorderColor();
-		await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
-		await this.#ctx.reloadTodos();
-		this.#ctx.ui.requestRender(true, { clearScrollback: true });
+		try {
+			setSessionTerminalTitle(this.#ctx.sessionManager.getSessionName(), this.#ctx.sessionManager.getCwd());
+			this.#ctx.statusLine.invalidate();
+			this.#ctx.statusLine.resetActiveTime();
+			this.#ctx.ui.requestRender();
+			this.#ctx.updateEditorBorderColor();
+			await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
+			await this.#ctx.reloadTodos();
+			this.#ctx.ui.requestRender(true, { clearScrollback: true });
+		} finally {
+			for (const message of failedAfterCommit.messages) this.#ctx.showError(message);
+		}
 	}
 
 	#updateStatusSegment(): void {

@@ -34,7 +34,8 @@ import {
 	normalizeTextReviewContextSummary,
 	shouldSummarizeTextReviewSource,
 } from "./text-review";
-import { generateTextReviewContextSummary } from "./text-summary";
+import { generateTextReviewContextSummary, SummarySourceGoneError } from "./text-summary";
+import { StaleRequestError } from "../../../../session/session-request-census";
 
 interface CodeReviewDependencies {
 	resolveLocalReviewTarget(
@@ -319,7 +320,7 @@ export async function runAnnotateCommand(
 	if (shouldSummarizeTextReviewSource(source)) {
 		ctx.ui.setStatus("annotate-summary", "Rephrasing annotation source with the session model…");
 		try {
-			const generated = await textDependencies.generateTextReviewContextSummary(ctx, source.text);
+			const generated = await textDependencies.generateTextReviewContextSummary(ctx, source);
 			contextSummary =
 				typeof generated === "string" ? normalizeTextReviewContextSummary(generated) || undefined : undefined;
 			if (!contextSummary) {
@@ -328,9 +329,15 @@ export async function runAnnotateCommand(
 					"warning",
 				);
 			}
-		} catch {
+		} catch (error) {
+			// A summary the session did not send names its cause: the picked message left the current branch, or the
+			// request built again after a stale refusal was refused as well.
+			const cause =
+				error instanceof SummarySourceGoneError || error instanceof StaleRequestError ? error.message : undefined;
 			ctx.ui.notify(
-				"Source summary failed; including the full source verbatim beyond the normal 999-character context limit.",
+				cause
+					? `Source summary not sent: ${cause}; including the full source verbatim beyond the normal 999-character context limit.`
+					: "Source summary failed; including the full source verbatim beyond the normal 999-character context limit.",
 				"warning",
 			);
 		} finally {

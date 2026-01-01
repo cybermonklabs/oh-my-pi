@@ -10,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { sessionlessTicket } from "./helpers/send-ticket";
 
 function makeAssistantMessage(options: {
 	stopReason: AssistantMessage["stopReason"];
@@ -136,6 +137,7 @@ describe("classifyUnexpectedStop", () => {
 				settings,
 				registry,
 				sessionId: "session-1",
+				ticket: sessionlessTicket(),
 			},
 		);
 		const options = completeSimpleMock.mock.calls[0]?.[2] as
@@ -192,6 +194,7 @@ describe("classifyUnexpectedStop", () => {
 				settings,
 				registry,
 				sessionId: "session-1",
+				ticket: sessionlessTicket(),
 			},
 		);
 
@@ -205,7 +208,10 @@ describe("classifyUnexpectedStop", () => {
 		const registry = makeRegistry([]);
 
 		expect(
-			await classifyUnexpectedStop({ message: "Doing that now." }, { settings, registry, sessionId: "s" }),
+			await classifyUnexpectedStop(
+				{ message: "Doing that now." },
+				{ settings, registry, sessionId: "s", ticket: sessionlessTicket() },
+			),
 		).toBeUndefined();
 	});
 });

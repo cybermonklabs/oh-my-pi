@@ -12,7 +12,7 @@ import type {
 	ServiceTier,
 	ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
-import { resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
+import { resolveModelServiceTier } from "@oh-my-pi/pi-ai";
 import {
 	renderTableRow,
 	replaceTabs,
@@ -46,6 +46,7 @@ import { createLiveBoard, type LiveBoardOutput } from "@oh-my-pi/pi-tui/chrome/l
 import { formatCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
 
 import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "../session/settings";
+import { noConversation, sendStream } from "../session/provider-send";
 
 const DEFAULT_PAR = 4;
 const DEFAULT_CACHE_MAX_TOKENS = 64;
@@ -1122,7 +1123,8 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
 		((code: number) => {
 			process.exitCode = code;
 		});
-	const baseStreamFn = deps.streamSimple ?? streamSimple;
+	const baseStreamFn: StreamSimpleFn =
+		deps.streamSimple ?? ((model, context, options) => sendStream(model, context, options, noConversation("bench")));
 	const now = deps.now ?? (() => performance.now());
 	const interactive = deps.stdoutIsTTY ?? process.stdout.isTTY === true;
 	if (command.models.length === 0) {

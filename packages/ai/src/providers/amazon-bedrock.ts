@@ -15,7 +15,8 @@
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { mapEffortToAnthropicAdaptiveEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import { $flag, fetchWithRetry, logger, parseStreamingJsonThrottled, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $flag, logger, parseStreamingJsonThrottled, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { fetchWithRetryUnlessRefused } from "../utils/dispatch-hold";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { guardedRequestUrl } from "../model-call-guard";
@@ -336,7 +337,7 @@ async function sendBedrockRequest(
 	let responseBody: string | undefined;
 	try {
 		// Each attempt (the first and every 408/429/5xx retry after its backoff) reads the model-call guards first.
-		response = await fetchWithRetry(guardedRequestUrl(model, url), {
+		response = await fetchWithRetryUnlessRefused(guardedRequestUrl(model, url), {
 			method: "POST",
 			headers: requestHeaders,
 			body,

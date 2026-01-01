@@ -1,5 +1,6 @@
 /**
- * Per-provider LLM concurrency cap, applied around each provider HTTP request.
+ * Per-provider LLM concurrency cap. The send point (`session/provider-send.ts`) takes a slot around each model request
+ * of a session tree, whoever sends it.
  *
  * The semaphore brackets only the streaming request itself, not the whole
  * agent lifetime: a parent subagent releases its slot the moment its LLM
@@ -11,7 +12,6 @@
  * [#3749](https://github.com/can1357/oh-my-pi/issues/3749)).
  */
 
-import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 
@@ -63,40 +63,4 @@ export function getProviderSemaphore(settings: Settings, provider: string): Sema
 	const semaphore = new Semaphore(limit);
 	providerSemaphores.set(provider, { limit, semaphore });
 	return semaphore;
-}
-
-/**
- * Wrap a {@link StreamFn} so every LLM HTTP request acquires the provider's
- * concurrency slot before the request goes out and releases it when the
- * stream finishes producing (success, error, or abort). Providers without a
- * configured cap pass straight through.
- *
- * The acquire bracket is intentionally narrow (one slot per LLM call), so
- * spawn trees deeper than `maxConcurrency` no longer deadlock on themselves —
- * see the module-level comment for the failure mode this fixes.
- */
-export function wrapStreamFnWithProviderConcurrency(settings: Settings, base: StreamFn): StreamFn {
-	return async (model, context, options) => {
-		const semaphore = getProviderSemaphore(settings, model.provider);
-		if (!semaphore) return base(model, context, options);
-		await semaphore.acquire(options?.signal);
-		let released = false;
-		const release = () => {
-			if (released) return;
-			released = true;
-			semaphore.release();
-		};
-		try {
-			const stream = await base(model, context, options);
-			// EventStream.result() settles when the producer pushes 'done'/'error'
-			// or calls fail() — i.e. once the provider has finished producing.
-			// Releasing here keeps the slot held for the network request and
-			// nothing else.
-			stream.result().then(release, release);
-			return stream;
-		} catch (err) {
-			release();
-			throw err;
-		}
-	};
 }

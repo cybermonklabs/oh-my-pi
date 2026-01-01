@@ -6,6 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BashPtyOptions, BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { BashExecutionComponent } from "@oh-my-pi/pi-tui/chat/bash-execution";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
+import { FailuresAfterCommit } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 
@@ -151,8 +152,13 @@ describe("bash shortcut command", () => {
 			expect(state.workspaceCwd).toBe(sourceDir);
 			expect(state.artifactCwd).toBe(sourceDir);
 			expect(state.completedBtwVisible).toBe(false);
-			expect(ctx.session.moveSession).toHaveBeenNthCalledWith(1, childDir);
-			expect(ctx.session.moveSession).toHaveBeenNthCalledWith(2, sourceDir);
+			// Each move passes its own collector: the controller shows the failures after a move's commit itself.
+			expect(ctx.session.moveSession).toHaveBeenNthCalledWith(1, childDir, undefined, {
+				failuresAfterCommit: expect.any(FailuresAfterCommit),
+			});
+			expect(ctx.session.moveSession).toHaveBeenNthCalledWith(2, sourceDir, undefined, {
+				failuresAfterCommit: expect.any(FailuresAfterCommit),
+			});
 			expect(state.executedCwds).toEqual([sourceDir, childDir, sourceDir]);
 			expect(executeBash).toHaveBeenCalledTimes(3);
 			expect(ctx.applyCwdChange).toHaveBeenNthCalledWith(1, childDir);

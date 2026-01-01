@@ -31,6 +31,8 @@ import type { AgentSession } from "../session/agent-session";
 import { ModelCooldownError } from "../session/model-router";
 import type { SlashCommandHost } from "../slash-commands/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
+import type { SessionTransitionReporting } from "../session/agent-session-types";
+import { FailuresAfterCommit, failureAfterCommitMessage } from "../session/failures-after-commit";
 
 function toExtensionAgentInfo(ref: AgentRef): ExtensionAgentInfo {
 	return {
@@ -304,6 +306,14 @@ export interface InitializeExtensionsOptions {
 		options: { detachesRun: boolean },
 	) => Promise<T>;
 	/**
+	 * Shows the steps that failed after a session transition an extension's command context started (new, branch,
+	 * navigate, switch, reload) committed. Given, each such transition records its failures for the host, which gets
+	 * them once per transition, after the transition and {@link wrapSessionChange} ran, on every exit: print text mode
+	 * writes them to stderr. Omitted, the session reports each as an `error` notice, for a host whose client shows
+	 * notices (RPC's `onSessionEvent`, print's JSON stream, a subagent's event relay).
+	 */
+	showFailuresAfterCommit?: (messages: readonly string[]) => void;
+	/**
 	 * How the built-ins an extension runs through `sendUserInput` reach the host's client: the
 	 * {@link SlashCommandHost} the host's own typed input passes them (RPC; print mode passes the
 	 * headless host with its MCP hooks). Omitted (subagents), a built-in's output only returns to the
@@ -359,12 +369,26 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		trackExtensionSend,
 		filterActiveTools,
 		wrapSessionChange = change => change(),
+		showFailuresAfterCommit,
 		slashCommandHost,
 		afterStartupDiscovery,
 		drainSends = true,
 		agentActionsScope,
 	} = options;
 	const shutdown = onShutdown ?? (() => {});
+	/**
+	 * Runs one extension-started transition with the host's reporting: its own collector when the host shows the
+	 * failures after the commit itself, shown once when the transition and the host's wrapper are done, on every exit.
+	 */
+	const withReporting = async <T>(transition: (reporting: SessionTransitionReporting) => Promise<T>): Promise<T> => {
+		if (!showFailuresAfterCommit) return transition({});
+		const failuresAfterCommit = new FailuresAfterCommit();
+		try {
+			return await transition({ failuresAfterCommit });
+		} finally {
+			if (failuresAfterCommit.messages.length > 0) showFailuresAfterCommit(failuresAfterCommit.messages);
+		}
+	};
 
 	// resources_discover and session_start handlers share this action context, so
 	// a handler calling sendMessage/sendUserMessage starts an async session send.
@@ -495,51 +519,82 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			getContextUsage: () => session.getContextUsage(),
 			waitForIdle: () => session.agent.waitForIdle(),
 			newSession: newOptions =>
-				wrapSessionChange(
-					async () => {
-						const success = await session.newSession({ parentSession: newOptions?.parentSession });
-						if (success && newOptions?.setup) {
-							await newOptions.setup(session.sessionManager);
-						}
-						return { cancelled: !success };
-					},
-					{ detachesRun: true },
+				withReporting(reporting =>
+					wrapSessionChange(
+						async () => {
+							const success = await session.newSession({
+								parentSession: newOptions?.parentSession,
+								...reporting,
+							});
+							if (!success) return { cancelled: true };
+							if (newOptions?.setup) {
+								// The setup runs after the new session committed, and its throw does not undo that: the
+								// call resolves as started, and the setup's failure goes where the transition's own do
+								// (the host's channel, else an `error` notice).
+								const sessionId = session.sessionId;
+								try {
+									await newOptions.setup(session.sessionManager);
+								} catch (error) {
+									const message = failureAfterCommitMessage(
+										`Started new session ${sessionId}`,
+										"new session",
+										error,
+									);
+									if (reporting.failuresAfterCommit) reporting.failuresAfterCommit.add(message);
+									else session.emitNotice("error", message);
+								}
+							}
+							return { cancelled: false };
+						},
+						{ detachesRun: true },
+					),
 				),
 			branch: entryId =>
-				wrapSessionChange(
-					async () => {
-						const result = await session.branch(entryId);
-						return { cancelled: result.cancelled };
-					},
-					{ detachesRun: false },
+				withReporting(reporting =>
+					wrapSessionChange(
+						async () => {
+							const result = await session.branch(entryId, reporting);
+							return { cancelled: result.cancelled };
+						},
+						{ detachesRun: false },
+					),
 				),
 			navigateTree: (targetId, navOptions) =>
-				wrapSessionChange(
-					async () => {
-						const result = await session.navigateTree(targetId, { summarize: navOptions?.summarize });
-						return { cancelled: result.cancelled };
-					},
-					{ detachesRun: false },
+				withReporting(reporting =>
+					wrapSessionChange(
+						async () => {
+							const result = await session.navigateTree(targetId, {
+								summarize: navOptions?.summarize,
+								...reporting,
+							});
+							return { cancelled: result.cancelled };
+						},
+						{ detachesRun: false },
+					),
 				),
 			switchSession: sessionPath =>
-				wrapSessionChange(
-					async () => {
-						const success = await session.switchSession(sessionPath);
-						return { cancelled: !success };
-					},
-					{ detachesRun: true },
+				withReporting(reporting =>
+					wrapSessionChange(
+						async () => {
+							const success = await session.switchSession(sessionPath, reporting);
+							return { cancelled: !success };
+						},
+						{ detachesRun: true },
+					),
 				),
 			// Reload reopens the session file (as `session.reload()` does), detaching a live run;
 			// it throws when cancelled, after the wrapper has seen the change as cancelled.
 			reload: async () => {
-				const result = await wrapSessionChange(
-					async () => {
-						// Without a session file reload is a no-op and nothing is detached.
-						const sessionFile = session.sessionFile;
-						if (!sessionFile) return { cancelled: true };
-						return { cancelled: !(await session.switchSession(sessionFile)) };
-					},
-					{ detachesRun: true },
+				const result = await withReporting(reporting =>
+					wrapSessionChange(
+						async () => {
+							// Without a session file reload is a no-op and nothing is detached.
+							const sessionFile = session.sessionFile;
+							if (!sessionFile) return { cancelled: true };
+							return { cancelled: !(await session.switchSession(sessionFile, reporting)) };
+						},
+						{ detachesRun: true },
+					),
 				);
 				if (result.cancelled && session.sessionFile) throw new Error("Session reload cancelled");
 			},
