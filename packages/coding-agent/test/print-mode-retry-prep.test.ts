@@ -54,6 +54,7 @@ function createMockSession(): { session: AgentSession; spies: RetryPrepSpies } {
 			getCwd: () => "/tmp",
 			onPersistenceError: () => () => {},
 			onPersistenceNotice: () => () => {},
+			onWaitNotice: () => () => {},
 		},
 		isStreaming: false,
 		subscribe: () => () => {},

@@ -91,6 +91,7 @@ function printSession(manager: MCPManager, refreshGate?: Promise<void>, onRefres
 			getEntries: () => [],
 			onPersistenceError: () => () => {},
 			onPersistenceNotice: () => () => {},
+			onWaitNotice: () => () => {},
 		},
 		modelRegistry: { getApiKey: async () => "test-key" },
 		refreshMCPTools: async (tools: Array<{ name: string }>) => {

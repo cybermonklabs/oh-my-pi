@@ -109,6 +109,7 @@ describe("print mode JSON output", () => {
 				getCwd: () => process.cwd(),
 				onPersistenceError: () => () => {},
 				onPersistenceNotice: () => () => {},
+				onWaitNotice: () => () => {},
 			},
 			disableStopTimeTodoReminders: () => {},
 			prepareForHeadlessAdvisorDrain: () => {},

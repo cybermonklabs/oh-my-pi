@@ -16,6 +16,7 @@ const session = {
 		getEntries: () => [],
 		onPersistenceError: () => () => {},
 		onPersistenceNotice: () => () => {},
+		onWaitNotice: () => () => {},
 	},
 	disableStopTimeTodoReminders() {},
 	setTextOutputCommitted() {},

@@ -40,6 +40,7 @@ describe("print mode disposes the session before terminating", () => {
 				// Print mode subscribes to store failures (issue #11493) and session moves.
 				onPersistenceError: () => () => {},
 				onPersistenceNotice: () => () => {},
+				onWaitNotice: () => () => {},
 			},
 			// A prompt must be admitted for the persisted assistant error to count
 			// as this run's terminal failure; print mode no longer reuses the
@@ -128,6 +129,7 @@ describe("print mode disposes the session before terminating", () => {
 				getEntries: () => [],
 				onPersistenceError: () => () => {},
 				onPersistenceNotice: () => () => {},
+				onWaitNotice: () => () => {},
 			},
 			getLastAssistantMessage: () => abortedMsg,
 			disableStopTimeTodoReminders: () => {},
