@@ -269,9 +269,12 @@ export function streamMock(
 	return stream;
 }
 
-/** Convenience: register the mock provider with the global custom API registry. */
+/**
+ * Convenience: register the mock provider with the global custom API registry. `streamMock` records the call, its
+ * only send, in the step it is called, with no payload hook: the step in which the dispatch chokepoint read the hold.
+ */
 export function registerMockApi(sourceId = "pi-ai/mock"): void {
-	registerCustomApi(MOCK_API, streamMock, sourceId);
+	registerCustomApi(MOCK_API, streamMock, sourceId, undefined, { readsDispatchHoldAtWire: true });
 }
 
 // =============================================================================

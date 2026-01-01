@@ -1661,6 +1661,30 @@ describe("prompt and triggered custom message run admission", () => {
 		expect(copiesIn(requests[0]?.system, `${GUIDE} preparation=1`)).toBe(0);
 	}, 60_000);
 
+	// If this regresses, a run that outlives its session's dispose (past the drain deadline) keeps sending: a model call
+	// made after the session left its agent took a ticket from the request builder of a session that is gone.
+	it("sends no request for a model call its agent makes after the session finished disposing", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-after-dispose-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				await session.dispose();
+				await session.agent
+					.prompt({ role: "user", content: "A call after the session left its agent.", timestamp: Date.now() })
+					.catch(() => {});
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [],
+				settings: { "retry.enabled": false, "compaction.enabled": false },
+			},
+		);
+
+		expect(requests).toHaveLength(0);
+	}, 60_000);
+
 	it("sends a prompt admitted before the session begins disposing on the model its compaction check promoted it to, when the dispose comes during that check", async () => {
 		using dir = TempDir.createSync("@pi-prompt-admission-dispose-during-promotion-");
 		await Bun.write(dir.join("models.yml"), promotingModelsYml());

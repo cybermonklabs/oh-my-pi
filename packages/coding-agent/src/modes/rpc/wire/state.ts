@@ -9,6 +9,12 @@ import { absentAs, doc, type WireDefs } from "./dsl";
 
 const JSON_OBJECT = "Record<string, unknown>";
 
+/** The field each session-transition result shares. */
+const FAILURES_AFTER_COMMIT = doc(
+	"string[]",
+	"Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else.",
+);
+
 export const stateDefs = {
 	QueueMode: "'all' | 'one-at-a-time'",
 	InterruptMode: "'immediate' | 'wait'",
@@ -197,9 +203,15 @@ export const stateDefs = {
 	},
 	ModelCycleResult: { model: "ModelInfo", "thinkingLevel?": "ThinkingLevel", isScoped: "boolean" },
 	ThinkingLevelCycleResult: { level: "Effort" },
-	CancellationResult: { cancelled: "boolean" },
+	CancellationResult: { cancelled: "boolean", "failuresAfterCommit?": FAILURES_AFTER_COMMIT },
 	OpenSessionResult: doc(
-		{ cancelled: "boolean", resumed: "boolean", sessionId: "string", "sessionFile?": "string" },
+		{
+			cancelled: "boolean",
+			resumed: "boolean",
+			sessionId: "string",
+			"sessionFile?": "string",
+			"failuresAfterCommit?": FAILURES_AFTER_COMMIT,
+		},
 		"`open_session` outcome; `resumed` is false when a fresh session was started.",
 	),
 	RemoveQueuedMessageResult: {
@@ -231,7 +243,7 @@ export const stateDefs = {
 		"User-authored queued input withdrawn before the abort, oldest first.",
 	),
 	BranchMessage: { entryId: "string", text: "string" },
-	BranchResult: { text: "string", cancelled: "boolean" },
+	BranchResult: { text: "string", cancelled: "boolean", "failuresAfterCommit?": FAILURES_AFTER_COMMIT },
 	NavigateTreeResult: {
 		cancelled: "boolean",
 		"aborted?": doc("boolean", "Only ever `true`: `abort_branch_summary` stopped the summary; nothing moved."),
@@ -239,6 +251,7 @@ export const stateDefs = {
 			"string",
 			"The target was a user message: its text, for the editor; the leaf moved to its parent.",
 		),
+		"failuresAfterCommit?": FAILURES_AFTER_COMMIT,
 	},
 	TokenUsage: {
 		input: "number.integer",
@@ -353,7 +366,7 @@ export const stateDefs = {
 		},
 		"A stored credential `logout` can remove; `active` marks credentials the session may be using.",
 	),
-	HandoffResult: { "savedPath?": "string" },
+	HandoffResult: { "savedPath?": "string", "failuresAfterCommit?": FAILURES_AFTER_COMMIT },
 	PromptAck: doc(
 		{ "agentInvoked?": "boolean" },
 		"`agentInvoked: false` means the prompt completed locally and no `prompt_result` follows.",

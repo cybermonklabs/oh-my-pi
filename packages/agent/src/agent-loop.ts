@@ -65,6 +65,7 @@ import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi
 import { cloneJsonTree, logger, sanitizeText, sleepLong, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
+import { holdModelCall } from "./model-call-hold";
 import { agentPauseGate } from "./pause";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
@@ -2187,11 +2188,28 @@ async function runLoopBody(
 						answeredInRun &&
 						!continuesTurn &&
 						currentContext.messages.findLast(message => message !== toolFreeReminder)?.role !== "assistant";
-					gateResult =
-						(await config.beforeModelCall?.(preparedProviderCall.context, signal, {
-							model: preparedProviderCall.model,
-							turnBoundary,
-						})) || undefined;
+					// The gate's answer is the first stop held on the call ({@link AgentModelCall.hold}) before the gate
+					// returned, whatever the gate returned or threw after it; a stop that commits a continuation commits it
+					// here, when the loop takes it for this request, and not for a run that was aborted or retired
+					// meanwhile, which takes a bare stop. A stop that refuses with a stop of its own (a cost cap reached since
+					// it was made) is taken as that bare stop: the request does not go out.
+					const gate = holdModelCall({
+						model: preparedProviderCall.model,
+						turnBoundary,
+						request: Symbol("pre-model call"),
+					});
+					gateResult = await gate.ask(call =>
+						config.beforeModelCall?.(preparedProviderCall.context, signal, call),
+					);
+					if (gateResult?.accept) {
+						if (signal?.aborted || config.isRunRetired?.()) {
+							gateResult = { stop: true, reason: gateResult.reason };
+						} else {
+							const taken = gateResult.accept(gate.call);
+							if (taken === false) gateResult = undefined;
+							else if (taken !== true) gateResult = { stop: true, reason: taken.reason };
+						}
+					}
 				} catch (error) {
 					if (
 						signal?.aborted &&
@@ -2235,7 +2253,8 @@ async function runLoopBody(
 							if (index !== -1) list.splice(index, 1);
 						}
 					}
-					if (!turnOpen && !signal?.aborted) {
+					// A retired run's directive is not the agent's to restore: the run that replaced it owns that state.
+					if (!turnOpen && !signal?.aborted && !config.isRunRetired?.()) {
 						try {
 							config.onToolChoiceRejected?.();
 						} catch (error) {

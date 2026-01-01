@@ -200,6 +200,9 @@ export class LiveSessionController {
 				onEvent: (event: LiveServerEvent) => this.#guardEvent(() => this.#handleLiveEvent(event)),
 				onOutputLevel: (level: number) => this.#guardEvent(() => this.#handleOutputLevel(level)),
 			};
+			// The call spends the session's money, so it reads that session's gate: at the open and before each
+			// message that asks the live model for a response.
+			const costGate = () => this.#session.costGate;
 			const transport = openai
 				? new OpenAILiveTransport({
 						registry: this.#session.modelRegistry,
@@ -208,6 +211,7 @@ export class LiveSessionController {
 						sdpOffer: this.#sdpOffer,
 						callbacks,
 						signal: this.#connectAbort.signal,
+						costGate,
 					})
 				: new CodexLiveTransport({
 						authStorage: this.#session.modelRegistry.authStorage,
@@ -217,6 +221,7 @@ export class LiveSessionController {
 						sdpOffer: this.#sdpOffer,
 						callbacks,
 						signal: this.#connectAbort.signal,
+						costGate,
 					});
 			this.#transport = transport;
 			await transport.connect();
@@ -324,13 +329,19 @@ export class LiveSessionController {
 			}
 		}
 
-		if (cleanupError) this.#emitPhaseSafely("error");
-		this.#emitTerminal(cleanupError);
+		// A failure that ended the call is reported here, as an explicit stop's end is: once the peer is closed, so
+		// whoever hears the end finds no call left.
+		if (cleanupError && !this.#failure) this.#emitPhaseSafely("error");
+		this.#emitTerminal(this.#failure ?? cleanupError);
 	}
 
 	#guardEvent(handler: () => void): void {
 		if (this.#stopped) return;
 		try {
+			// The live model answers the user's speech without an ask from this side, so the session's cap is read on
+			// every event of the call and of the session: once the session crossed it (a delegated turn's cost, say),
+			// the call ends with the cap's error (`CostCapError`) and asks for nothing more.
+			this.#session.costGate?.admit();
 			handler();
 		} catch (cause) {
 			this.#reportFailure(toError(cause));
@@ -441,6 +452,9 @@ export class LiveSessionController {
 		const echoThreshold = Math.max(MIN_BARGE_IN_LEVEL, this.#outputLevel * OUTPUT_ECHO_RATIO);
 		if (outputActive && this.#inputLevel < echoThreshold) return;
 		try {
+			// The live model is billed for the audio it hears, so a frame leaves only while the session is under its cap:
+			// once it crossed it, between events, the next frame ends the call with the cap's error instead.
+			this.#session.costGate?.admit();
 			this.#transport.pushAudio(samples);
 		} catch (cause) {
 			this.#reportFailure(toError(cause));
@@ -581,10 +595,10 @@ export class LiveSessionController {
 	}
 
 	#reportFailure(error: Error): void {
-		if (this.#terminalEmitted) return;
+		// The first failure ends the call; the stop reports it once the call is closed.
+		if (this.#terminalEmitted || this.#failure) return;
 		this.#failure = error;
 		this.#emitPhaseSafely("error");
-		this.#emitTerminal(error);
 		void this.stop();
 	}
 

@@ -103,10 +103,12 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
 	const showHookSelector = vi.fn<ShowHookSelector>(async () => selectorChoices.shift());
 	const showHookConfirm = vi.fn<ShowHookConfirm>(async () => options.confirmResult ?? true);
 	const showHookInput = vi.fn<ShowHookInput>(async () => options.inputChoice);
+	const messages = options.messages ?? [];
 	const session = {
 		model: options.hasModel === false ? undefined : { provider: "anthropic", id: "claude-sonnet-4-5" },
 		runEphemeralTurn: options.runEphemeralTurn,
-		messages: options.messages ?? [],
+		// The request builder's build is `messages`; no judge sends here (`ruleJudge` answers none).
+		sendFromCommitted: (_path: string, send: (request: object) => Promise<unknown>) => send({ messages }),
 		agent: { state: { tools: [] } },
 		ruleJudge: () => undefined,
 		ttsrManager: { addRule: ttsrAddRule },

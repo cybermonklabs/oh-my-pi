@@ -9,14 +9,7 @@ import * as path from "node:path";
 import * as url from "node:url";
 
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import {
-	type Api,
-	type AssistantMessage,
-	completeSimple,
-	type Message,
-	type Model,
-	retryTransientCompletion,
-} from "@oh-my-pi/pi-ai";
+import { type Api, type AssistantMessage, type Message, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { getActiveTerminal, writeTerminalSequence } from "@oh-my-pi/pi-tui";
@@ -25,6 +18,8 @@ import { theme } from "@oh-my-pi/pi-tui/theme";
 import { SPINNER_FRAMES } from "@oh-my-pi/pi-tui/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
+import { type SendTicket, sendComplete } from "../session/provider-send";
+import { StaleRequestError } from "../session/session-request-census";
 
 import { roleCandidatePool } from "../config/model-roles";
 import { formatModelStringWithRouting } from "../config/model-resolver";
@@ -234,6 +229,7 @@ export type TitleUsageReporter = (message: AssistantMessage) => void;
  */
 export async function generateSessionTitle(
 	firstMessage: string,
+	ticket: SendTicket,
 	registry: ModelRegistry,
 	settings: Settings,
 	sessionId?: string,
@@ -264,6 +260,7 @@ export async function generateSessionTitle(
 	if (firstModel.api !== "local-inference") {
 		return generateTitleOnlineWithModels(
 			firstMessage,
+			ticket,
 			models,
 			registry,
 			sessionId,
@@ -317,6 +314,7 @@ export async function generateSessionTitle(
 
 export async function generateTitleOnline(
 	firstMessage: string,
+	ticket: SendTicket,
 	registry: ModelRegistry,
 	settings: Settings,
 	sessionId?: string,
@@ -334,6 +332,7 @@ export async function generateTitleOnline(
 	}
 	return generateTitleOnlineWithModels(
 		firstMessage,
+		ticket,
 		models,
 		registry,
 		sessionId,
@@ -347,6 +346,7 @@ export async function generateTitleOnline(
 
 async function generateTitleOnlineWithModels(
 	firstMessage: string,
+	ticket: SendTicket,
 	models: Model<Api>[],
 	registry: ModelRegistry,
 	sessionId?: string,
@@ -465,7 +465,7 @@ async function generateTitleOnlineWithModels(
 					// `/pause` entered after the check at the top of this loop would
 					// otherwise let the request — or its retry — start under the hold.
 					if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
-					const message = await completeSimple(
+					const message = await sendComplete(
 						model,
 						{
 							systemPrompt,
@@ -482,14 +482,13 @@ async function generateTitleOnlineWithModels(
 							// reject sampling params drop this via `supportsSamplingParams`.
 							temperature: 0,
 							metadata,
-							// Every request the completion layer puts on the wire —
-							// this one, a thinking-loop re-sample, an attempt with a
-							// rotated credential — holds here, immediately before the
-							// transport, where no credential or header await follows.
-							beforeDispatch: agentPauseGate.dispatchHold(signal),
 							signal,
 							retryRateLimits: nextModelUsable ? false : undefined,
 						},
+						// Every request the completion layer puts on the wire (this one, a thinking-loop re-sample, an
+						// attempt with a rotated credential) is held at `/pause` and checks the ticket as the last step
+						// before it leaves.
+						ticket,
 					);
 					// Every attempt that reached the provider was billed, failures included,
 					// so a transient retry must not discard the attempt it replaced. Reporting
@@ -548,6 +547,9 @@ async function generateTitleOnlineWithModels(
 
 			return title;
 		} catch (err) {
+			// The ticket no longer binds the conversation the session publishes: no other model can send this request
+			// either, and the caller builds it again from the committed conversation.
+			if (err instanceof StaleRequestError) throw err;
 			if (signal?.aborted || (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"))) {
 				logger.debug("title-generator: aborted", {
 					...modelContext,

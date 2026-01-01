@@ -174,6 +174,8 @@ function forwardStream<TApi extends Api>(
 		} catch (error) {
 			const stopReason = abortTracker.wasCallerAbort() ? "aborted" : "error";
 			const message = createProviderStreamError(model, error, stopReason);
+			// A dispatch hold's refusal stays recoverable from the reply (`AIError.dispatchRefusalOf`).
+			AIError.recordReplyRefusal(message, error);
 			target.push({ type: "error", reason: stopReason, error: message });
 			target.end(message);
 		}

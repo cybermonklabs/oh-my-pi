@@ -11,12 +11,7 @@
  * ends when stdin does.
  */
 import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
-import {
-	createAuthGatewayRouter,
-	gatewayCanServe,
-	gatewayChatAdmission,
-	serveAuthGatewayStdio,
-} from "@oh-my-pi/pi-ai/auth-gateway";
+import { gatewayCanServe, gatewayChatAdmission, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
@@ -27,6 +22,7 @@ import { claimRpcInput } from "../modes/rpc/rpc-input";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
+import { createTicketedAuthGatewayRouter, noConversation } from "../session/provider-send";
 
 /** Names the caller in the gateway's logs. */
 const STDIO_PEER = "stdio";
@@ -77,11 +73,14 @@ export function createSelectorRouter(
 	// router only ever resolves a model this process picked for the request.
 	const routed = new Map<string, Model<Api>>();
 	const resolveModel = (id: string): Model<Api> | undefined => routed.get(id);
-	const router = createAuthGatewayRouter({
-		storage,
-		resolveModel,
-		listModels: () => registry.getAvailable(),
-	});
+	const router = createTicketedAuthGatewayRouter(
+		{
+			storage,
+			resolveModel,
+			listModels: () => registry.getAvailable(),
+		},
+		noConversation("auth-gateway-stdio"),
+	);
 	const route = async (req: Request): Promise<Response> => {
 		// Unparseable bodies pass through for the route to reject in its own wire format.
 		const body: unknown = req.body

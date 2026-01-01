@@ -511,6 +511,7 @@ import {
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
 } from "../session/context-settings";
+import { FailuresAfterCommit, failureAfterCommitMessage } from "../session/failures-after-commit";
 
 /**
  * Settings with live interactive-UI side effects, keyed by id. One coalesced listener applies
@@ -10211,6 +10212,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			settings: this.settings,
 			registry: this.session.modelRegistry,
 			getSessionId: () => this.session.sessionId,
+			costGate: () => this.session.costGate,
+			ledger: this.session.sessionManager,
+			getCostGate: () => this.session.costGate,
 		});
 		return this.#sttController;
 	}
@@ -10605,20 +10609,34 @@ export class InteractiveMode implements InteractiveModeContext {
 		images?: ImageContent[],
 	): Promise<void> {
 		try {
-			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
+			// Shown after the transcript rebuild below, which clears a notice the session emitted while it branched.
+			const failedAfterCommit = new FailuresAfterCommit();
+			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images, {
+				failuresAfterCommit: failedAfterCommit,
+			});
 			if (result.cancelled) {
 				this.showStatus("/btw branch cancelled", { dim: true });
 				return;
 			}
-			await this.#btwController.dispose();
-			this.#omfgController.dispose();
-			this.#cleanseController.dispose();
-			await this.renderInitialMessages({ clearTerminalHistory: true });
-			this.updateEditorBorderColor();
-			this.showStatus(
-				result.sessionFile ? `Branched /btw to ${path.basename(result.sessionFile)}` : "Branched /btw",
-			);
+			// The branch committed: a dispose or re-render below that throws does not undo it, so it is reported with the
+			// branch's other failures after the commit, not as a branch that could not be made.
+			const moved = `Branched the /btw answer into session ${this.sessionManager.getSessionId()}`;
+			try {
+				await this.#btwController.dispose();
+				this.#omfgController.dispose();
+				this.#cleanseController.dispose();
+				await this.renderInitialMessages({ clearTerminalHistory: true });
+				this.updateEditorBorderColor();
+				this.showStatus(
+					result.sessionFile ? `Branched /btw to ${path.basename(result.sessionFile)}` : "Branched /btw",
+				);
+			} catch (error) {
+				failedAfterCommit.add(failureAfterCommitMessage(moved, "branch", error));
+			} finally {
+				for (const message of failedAfterCommit.messages) this.showError(message);
+			}
 		} catch (error) {
+			// Only a branch that rejected, which did not commit.
 			this.showError(`Cannot branch /btw: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}

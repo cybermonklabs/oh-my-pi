@@ -16,6 +16,7 @@ import {
 	markHeldModelCall,
 	status,
 } from "./flags";
+import { dispatchRefusalOf, recordReplyRefusal } from "./dispatch-refusal";
 import { formatDisplayMessage } from "./format";
 
 /** Context a provider catch block hands to {@link finalize}. */
@@ -59,6 +60,11 @@ export interface FinalizeResult {
 	retryAfterMs?: number;
 	/** The failure is a model call a guard held: no request went out. Marks the output ({@link isHeldModelCall}). */
 	held?: true;
+	/**
+	 * What a dispatch hold or its probe threw, when the failure is its refusal: nothing went out, and the request is
+	 * never sent again. Recorded on the output ({@link dispatchRefusalOf}).
+	 */
+	refusal?: object;
 }
 
 /**
@@ -95,6 +101,12 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	} catch {
 		message = error instanceof Error ? error.message : String(error);
 	}
+	// A hold's refusal keeps its own text, whatever a transport wrapped it in (an SDK's "Connection error.").
+	const refusal = dispatchRefusalOf(error);
+	if (refusal !== undefined) {
+		message = refusal instanceof Error ? refusal.message : String(refusal);
+		displayMessage = undefined;
+	}
 	// The stream driver and the session's recovery read the refusal from this text alone, and a
 	// provider's own wording (Codex, Azure) can leave the `cyber_policy` code out of it.
 	if (!isCyberPolicyRefusal(message) && isCyberPolicyRefusal(error)) {
@@ -129,6 +141,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		...(displayMessage === undefined ? {} : { displayMessage }),
 		...(retryAfterMs === undefined ? {} : { retryAfterMs }),
 		...(held ? { held: true as const } : {}),
+		...(refusal === undefined ? {} : { refusal }),
 	};
 }
 
@@ -152,4 +165,5 @@ export function applyFinalizeResult(
 	if (result.retryAfterMs === undefined) delete output.errorRetryAfterMs;
 	else output.errorRetryAfterMs = result.retryAfterMs;
 	if (result.held) markHeldModelCall(output);
+	if (result.refusal) recordReplyRefusal(output, result.refusal);
 }

@@ -163,6 +163,192 @@ describe("fetchWithRetry", () => {
 
 		expect(error.message).toBe("Network error: getaddrinfo ENOTFOUND api.openai.com");
 	});
+
+	it.each([
+		{ label: "a model-call guard held it (its mark on the error)", held: true, wrapped: false, attempts: 1 },
+		{ label: "a held error wrapped as another's cause", held: true, wrapped: true, attempts: 1 },
+		{ label: "control: the same failure with no hold mark is retried", held: false, wrapped: false, attempts: 3 },
+	])("a request that throws as it is sent: $label", async ({ held, wrapped, attempts }) => {
+		let sent = 0;
+		const failure = Object.assign(new Error("Cost cap reached (test)."), held ? { heldByModelCallGuard: true } : {});
+		const error = await rejectionOf(
+			fetchWithRetry("https://example.invalid/held", {
+				fetch: async () => {
+					sent += 1;
+					throw wrapped ? new Error("send failed", { cause: failure }) : failure;
+				},
+				defaultDelayMs: 1,
+				maxAttempts: 3,
+			}),
+		);
+
+		expect(sent).toBe(attempts);
+		expect(wrapped ? error.cause : error).toBe(failure);
+	});
+});
+
+describe("fetchWithRetry following the redirects of a URL read before each request", () => {
+	const URL_READ = "https://api.example.invalid/chat";
+
+	interface Sent {
+		url: string;
+		method: string;
+		body: string | undefined;
+		authorization: string | null;
+		contentType: string | null;
+		redirect: RequestInit["redirect"];
+	}
+
+	/** A wire that answers the redirects (status and location) in order, then 200 "answer". */
+	function wire(redirects: ReadonlyArray<readonly [number, string]>) {
+		const sent: Sent[] = [];
+		const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+			const headers = new Headers(init?.headers);
+			sent.push({
+				url: String(input),
+				method: init?.method ?? "GET",
+				body: typeof init?.body === "string" ? init.body : undefined,
+				authorization: headers.get("authorization"),
+				contentType: headers.get("content-type"),
+				redirect: init?.redirect,
+			});
+			const next = redirects[sent.length - 1];
+			return next
+				? new Response(null, { status: next[0], headers: { location: next[1] } })
+				: new Response("answer", { status: 200 });
+		};
+		return { sent, fetch };
+	}
+
+	const post = {
+		method: "POST",
+		body: '{"model":"m"}',
+		headers: { authorization: "Bearer k", "content-type": "application/json" },
+	};
+
+	it.each([307, 308])(
+		"follows an HTTP %i itself with the same POST, reading the URL again before the hop",
+		async status => {
+			const { sent, fetch } = wire([[status, "/inference"]]);
+			const reads: number[] = [];
+			const response = await fetchWithRetry(
+				attempt => {
+					reads.push(attempt);
+					return URL_READ;
+				},
+				{ ...post, fetch },
+			);
+			const request = {
+				method: "POST",
+				body: post.body,
+				authorization: "Bearer k",
+				contentType: "application/json",
+			};
+			expect({ status: response.status, text: await response.text(), reads, sent }).toEqual({
+				status: 200,
+				text: "answer",
+				reads: [0, 0],
+				sent: [
+					{ url: URL_READ, ...request, redirect: "manual" },
+					{ url: "https://api.example.invalid/inference", ...request, redirect: "manual" },
+				],
+			});
+		},
+	);
+
+	it.each([
+		[307, "a model-call guard's hold", true],
+		[308, "a model-call guard's hold", true],
+		[307, "a stale ticket's refusal (no hold mark)", false],
+	] as const)(
+		"ends on what the read throws before the hop of an HTTP %i (%s): one request, no retry",
+		async (status, _label, held) => {
+			const { sent, fetch } = wire([[status, "/inference"]]);
+			const refusal = Object.assign(
+				new Error("Cost cap reached (test)."),
+				held ? { heldByModelCallGuard: true } : {},
+			);
+			let reads = 0;
+			const error = await rejectionOf(
+				fetchWithRetry(
+					() => {
+						reads++;
+						if (reads > 1) throw refusal;
+						return URL_READ;
+					},
+					{ ...post, fetch, maxAttempts: 3, defaultDelayMs: 1 },
+				),
+			);
+			expect(error).toBe(refusal);
+			expect({ reads, sent: sent.length }).toEqual({ reads: 2, sent: 1 });
+		},
+	);
+
+	it.each([
+		[303, "PUT"],
+		[301, "POST"],
+		[302, "POST"],
+	] as const)(
+		"sends the hop of an HTTP %i of a %s as a GET without the body, as native fetch does",
+		async (status, method) => {
+			const { sent, fetch } = wire([[status, "/inference"]]);
+			await fetchWithRetry(() => URL_READ, { ...post, method, fetch });
+			expect(sent.map(({ method, body, contentType }) => ({ method, body, contentType }))).toEqual([
+				{ method, body: post.body, contentType: "application/json" },
+				{ method: "GET", body: undefined, contentType: null },
+			]);
+		},
+	);
+
+	it("drops Authorization on a hop to another origin, as native fetch does", async () => {
+		const { sent, fetch } = wire([[307, "https://other.example.invalid/inference"]]);
+		await fetchWithRetry(() => URL_READ, { ...post, fetch });
+		expect(sent.map(({ url, authorization }) => ({ url, authorization }))).toEqual([
+			{ url: URL_READ, authorization: "Bearer k" },
+			{ url: "https://other.example.invalid/inference", authorization: null },
+		]);
+	});
+
+	it("stops after 20 redirects, as native fetch does", async () => {
+		const { sent, fetch } = wire(Array.from({ length: 21 }, () => [307, "/again"] as const));
+		let reads = 0;
+		const error = await rejectionOf(
+			fetchWithRetry(
+				() => {
+					reads++;
+					return URL_READ;
+				},
+				{ ...post, fetch, maxAttempts: 1 },
+			),
+		);
+		expect({ error: error.message, reads, sent: sent.length }).toEqual({
+			error: "Redirect count exceeded: more than 20 redirects",
+			reads: 21,
+			sent: 21,
+		});
+	});
+
+	it("leaves the redirects of a plain URL to native fetch", async () => {
+		const { sent, fetch } = wire([[307, "/inference"]]);
+		const response = await fetchWithRetry(URL_READ, { ...post, fetch });
+		expect({ status: response.status, sent: sent.map(({ redirect }) => redirect) }).toEqual({
+			status: 307,
+			sent: [undefined],
+		});
+	});
+
+	it("leaves a caller's own redirect mode as it is", async () => {
+		const { sent, fetch } = wire([[307, "/inference"]]);
+		let reads = 0;
+		const response = await fetchWithRetry(
+			() => {
+				reads++;
+				return URL_READ;
+			},
+			{ ...post, redirect: "manual", fetch },
+		);
+		expect({ status: response.status, reads, sent: sent.length }).toEqual({ status: 307, reads: 1, sent: 1 });
+	});
 });
 
 describe("extractRetryHint", () => {

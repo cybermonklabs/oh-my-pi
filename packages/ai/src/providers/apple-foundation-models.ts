@@ -17,6 +17,7 @@ import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import type {
 	AssistantMessage,
 	Context,
+	DispatchHold,
 	ImageContent,
 	Message,
 	Model,
@@ -27,6 +28,7 @@ import type {
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
 import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
+import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { decodeFoundationModelsArguments, toFoundationModelsSchema, toolWireSchema } from "../utils/schema";
 import { transformMessages } from "./transform-messages";
@@ -206,15 +208,28 @@ function buildRequest(
 	return { request, encodedPaths };
 }
 
-/** Runs one bridge generation, yielding its events until the terminal one. */
-async function* generate(request: GenerateRequest, signal: AbortSignal | undefined): AsyncGenerator<BridgeEvent> {
+/**
+ * Runs one bridge generation, yielding its events until the terminal one. The on-device call is the request's send:
+ * it starts in the same synchronous step as the last read of the caller's dispatch hold, after the payload hook and
+ * every await, so a hold that refuses or closes by then starts nothing.
+ */
+async function* generate(
+	request: GenerateRequest,
+	signal: AbortSignal | undefined,
+	hold: DispatchHold | undefined,
+): AsyncGenerator<BridgeEvent> {
 	const queue: BridgeEvent[] = [];
 	let wake: (() => void) | undefined;
-	const handle = appleFmGenerate(JSON.stringify(request), (error, event) => {
-		queue.push(
-			error ? { type: "error", code: "runtime", message: error.message } : (JSON.parse(event) as BridgeEvent),
-		);
-		wake?.();
+	const body = JSON.stringify(request);
+	const handle = await dispatchWhenOpen(hold, signal, () => {
+		const started = appleFmGenerate(body, (error, event) => {
+			queue.push(
+				error ? { type: "error", code: "runtime", message: error.message } : (JSON.parse(event) as BridgeEvent),
+			);
+			wake?.();
+		});
+		reportDispatch(hold);
+		return started;
 	});
 	let finished = false;
 	const cancel = () => {
@@ -294,7 +309,7 @@ export const streamAppleFoundationModels: StreamFunction<"apple-foundation-model
 			const { request, encodedPaths } = buildRequest(model, context, options);
 			await options.onPayload?.(request, model);
 			stream.push({ type: "start", partial: output });
-			for await (const event of generate(request, options.signal)) {
+			for await (const event of generate(request, options.signal, options.beforeDispatch)) {
 				switch (event.type) {
 					case "text": {
 						endThinking();

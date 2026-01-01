@@ -39,6 +39,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/review/target";
 import { buildTextReviewPrompt } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/text-review";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionSend } from "@oh-my-pi/pi-coding-agent/session/provider-send";
+import { StaleRequestError } from "@oh-my-pi/pi-coding-agent/session/session-request-census";
+import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import type {
 	CodeReviewAnnotation,
 	TextReviewAnnotation,
@@ -774,6 +777,138 @@ describe("/annotate contracts", () => {
 			"Source summary failed; including the full source verbatim beyond the normal 999-character context limit.",
 			"warning",
 		);
+	});
+
+	describe("summary sent through the session", () => {
+		type SummarySend = (model: Model, context: Context) => Promise<AssistantMessage>;
+
+		/**
+		 * `AgentSession.sendFromCommitted` over fake builds: each build's request sends through `completeImpl` and
+		 * reports the stale refusal it throws; a refused send builds once more, and a second refusal rejects with it.
+		 */
+		function committedSender(completeImpl: SummarySend) {
+			return vi.fn(async <T>(_path: "annotate-summary", send: (request: SessionSend) => Promise<T>): Promise<T> => {
+				for (let built = 1; ; built++) {
+					let refused: StaleRequestError | undefined;
+					const request = {
+						completeImpl: async (model: Model, context: Context) => {
+							try {
+								return await completeImpl(model, context);
+							} catch (error) {
+								if (error instanceof StaleRequestError) refused = error;
+								throw error;
+							}
+						},
+						refusal: () => refused,
+					} as unknown as SessionSend;
+					try {
+						return await send(request);
+					} catch (error) {
+						if (refused === undefined || built >= 2) throw refused ?? error;
+					}
+				}
+			});
+		}
+
+		/** A context of a session that runs the command: a model, a key, and the session's send. */
+		function sessionContext(branch: SessionMessageEntry[], completeImpl: SummarySend) {
+			const context = createContext({ branch, customKeys: [UP, UP, ENTER] });
+			const sendFromCommitted = committedSender(completeImpl);
+			Object.assign(context.ctx, {
+				model: { provider: "anthropic", id: "test-model" } as unknown as Model,
+				modelRegistry: { resolver: () => "test-key" },
+				sendFromCommitted,
+			});
+			return { ...context, sendFromCommitted };
+		}
+
+		function pickedBranch(sourceText: string): SessionMessageEntry[] {
+			return [
+				makeUserEntry("picked-user", "older request"),
+				makeAssistantEntry("picked", sourceText, "picked-user"),
+				makeUserEntry("latest-picked-user", "latest request"),
+				makeAssistantEntry("latest-picked", "newer reply", "latest-picked-user"),
+			];
+		}
+
+		const pasteNote = (note: string) =>
+			vi.fn(async () => ({ action: "paste" as const, annotations: [{ scope: "text" as const, note }] }));
+
+		it("reports a picked message gone from the branch as the cause and sends no summary", async () => {
+			const sourceText = `picked source ${"z".repeat(1200)}`;
+			const branch = pickedBranch(sourceText);
+			const completeImpl = vi.fn<SummarySend>(async () => {
+				throw new Error("a summary of a message gone from the branch must not be sent");
+			});
+			const { ctx, pasteToEditor, notify, sendFromCommitted } = sessionContext(branch, completeImpl);
+			// While the user annotates, a `/tree` move takes the session to another branch: the picked message leaves it.
+			const showTextReviewOverlay = vi.fn(async () => {
+				branch.splice(0, branch.length, makeUserEntry("other-branch-user", "another branch"));
+				return { action: "paste" as const, annotations: [{ scope: "text" as const, note: "gone note" }] };
+			});
+
+			await runAnnotateCommand(API, "session", ctx, { showTextReviewOverlay });
+
+			expect(sendFromCommitted).toHaveBeenCalledTimes(1);
+			expect(completeImpl).not.toHaveBeenCalled();
+			expect(notify).toHaveBeenCalledWith(
+				"Source summary not sent: the picked message (entry picked) is no longer on the session's current branch; including the full source verbatim beyond the normal 999-character context limit.",
+				"warning",
+			);
+			expect(pasteToEditor.mock.calls[0]?.[0]).toContain(sourceText);
+		});
+
+		it("re-reads the branch before the rebuild after a stale refusal and reports the refusal with the cause", async () => {
+			const sourceText = `refused source ${"r".repeat(1200)}`;
+			const branch = pickedBranch(sourceText);
+			const refusal = new StaleRequestError(
+				"Cannot send: a /tree move committed after the build",
+				"annotate-summary",
+			);
+			// The `/tree` move commits while the request is in flight: the sender refuses its ticket, and the picked
+			// message is no longer on the branch the session builds again from.
+			const completeImpl = vi.fn<SummarySend>(async () => {
+				branch.splice(0, branch.length, makeUserEntry("other-branch-user", "another branch"));
+				throw refusal;
+			});
+			const { ctx, pasteToEditor, notify } = sessionContext(branch, completeImpl);
+
+			await runAnnotateCommand(API, "session", ctx, { showTextReviewOverlay: pasteNote("refused note") });
+
+			expect(completeImpl).toHaveBeenCalledTimes(1);
+			expect(notify).toHaveBeenCalledWith(
+				`Source summary not sent: the picked message (entry picked) is no longer on the session's current branch (${refusal.message}); including the full source verbatim beyond the normal 999-character context limit.`,
+				"warning",
+			);
+			expect(pasteToEditor.mock.calls[0]?.[0]).toContain(sourceText);
+		});
+
+		it("sends the picked text unchanged again after a stale refusal while the message stays on the branch", async () => {
+			const sourceText = `kept source ${"k".repeat(1200)}`;
+			const summary = "The picked reply explains the kept source.";
+			const refusal = new StaleRequestError(
+				"Cannot send: a compaction committed after the build",
+				"annotate-summary",
+			);
+			let sends = 0;
+			const completeImpl = vi.fn<SummarySend>(async () => {
+				sends++;
+				if (sends === 1) throw refusal;
+				return { stopReason: "stop", content: [{ type: "text", text: summary }] } as unknown as AssistantMessage;
+			});
+			const { ctx, pasteToEditor, notify } = sessionContext(pickedBranch(sourceText), completeImpl);
+
+			await runAnnotateCommand(API, "session", ctx, { showTextReviewOverlay: pasteNote("kept note") });
+
+			expect(completeImpl.mock.calls.map(([, context]) => context.messages[0]?.content)).toEqual([
+				sourceText,
+				sourceText,
+			]);
+			const prompt = pasteToEditor.mock.calls[0]?.[0] ?? "";
+			expect(prompt).toContain(summary);
+			expect(prompt).not.toContain(sourceText);
+			expect(notify).not.toHaveBeenCalled();
+		});
 	});
 
 	it("pastes a prompt edited in the external editor with its notes", async () => {

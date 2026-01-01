@@ -25,9 +25,7 @@ import {
 	type ApiKeyResolver,
 	type AssistantMessage,
 	type BoxEdges,
-	chatTextBackend,
 	checkBoxQuestions,
-	createNativeJudge,
 	type ImageContent,
 	isJudgmentApi,
 	nativeJudgmentAcceptsImages,
@@ -39,7 +37,6 @@ import {
 	type JudgmentRequest,
 	type JudgmentResult,
 	type Model,
-	type NativeJudge,
 	type Question,
 	type Questions,
 	type TextBackend,
@@ -63,6 +60,12 @@ import { formatModelStringWithRouting, resolveRoleChain, type RoleChainCandidate
 import { roleCandidatePool } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import type { CostGateApi } from "../session/cost-gate";
+import {
+	chatJudgeTransport,
+	nativeJudgeTransport,
+	type SendTicket,
+	type TicketedNativeJudge,
+} from "../session/provider-send";
 import type { SessionManager } from "../session/session-manager";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { getTinyLocalModelSpec } from "../tiny/models";
@@ -106,6 +109,12 @@ export interface JudgeDeps {
 	cache?: JudgmentCache;
 	/** The session tree's cost gate: refuses each candidate attempt at the cap and adds billed attempts' cost. */
 	costGate?: CostGateApi;
+	/**
+	 * The ticket every provider request of this judge carries to the send point (`session/provider-send.ts`), which
+	 * checks it as the last step before the request leaves: the session's request builder's for a judgment of its
+	 * conversation, a `noConversation` key for one that carries none.
+	 */
+	ticket: SendTicket;
 }
 
 /**
@@ -626,7 +635,7 @@ export class ChainJudge implements Judge {
 		};
 		if (isJudgmentApi(model.api)) {
 			const headers = await this.#deps.registry.resolveModelHeaders(model, signal);
-			const judge = createNativeJudge(model, { apiKey, headers });
+			const judge = nativeJudgeTransport(model, { apiKey, headers }, this.#deps.ticket);
 			return withCandidateSignal(
 				pauseHeld(nativeJudge(judge, model, this.#deps.cache, attempt => this.#report(attempt, authKind))),
 				signal,
@@ -634,27 +643,31 @@ export class ChainJudge implements Judge {
 		}
 		// Resolve metadata after getApiKey so the session-sticky credential is recorded first.
 		const metadata = this.#deps.metadataResolver?.(model.provider);
-		const backend = chatTextBackend(model, {
-			apiKey,
-			sessionId: this.#deps.sessionId,
-			metadata,
-			// Sole attribution point for prompted judgments: TextJudge's result.usage
-			// aggregates these same attempts and must never be billed again.
-			onAttempt: attempt =>
-				this.#report(
-					{
-						role: "judge",
-						api: attempt.api,
-						provider: attempt.provider,
-						model: attempt.model,
-						usage: attempt.usage,
-						stopReason: attempt.stopReason,
-						errorMessage: attempt.errorMessage,
-						startedAt: attempt.timestamp,
-					},
-					authKind,
-				),
-		});
+		const backend = chatJudgeTransport(
+			model,
+			{
+				apiKey,
+				sessionId: this.#deps.sessionId,
+				metadata,
+				// Sole attribution point for prompted judgments: TextJudge's result.usage
+				// aggregates these same attempts and must never be billed again.
+				onAttempt: attempt =>
+					this.#report(
+						{
+							role: "judge",
+							api: attempt.api,
+							provider: attempt.provider,
+							model: attempt.model,
+							usage: attempt.usage,
+							stopReason: attempt.stopReason,
+							errorMessage: attempt.errorMessage,
+							startedAt: attempt.timestamp,
+						},
+						authKind,
+					),
+			},
+			this.#deps.ticket,
+		);
 		return pauseHeld(new TextJudge(backend));
 	}
 }
@@ -744,7 +757,7 @@ function withCandidateSignal(judge: Judge, parent: AbortSignal | undefined): Jud
  * Attempts and results carry the catalog id, not the wire id the judge sends.
  */
 function nativeJudge(
-	judge: NativeJudge,
+	judge: TicketedNativeJudge,
 	model: Model,
 	cache: JudgmentCache | undefined,
 	report: (attempt: JudgmentAttempt) => void,

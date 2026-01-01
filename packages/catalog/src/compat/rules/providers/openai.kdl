@@ -42,8 +42,8 @@ provider "openai" {
 
 		// Catalog cost fields are per 1M tokens: GPT transcribers map documented
 		// audio-input/output-token rates directly. Whisper's $0.006/min duration
-		// tariff has no token-cost representation, so it remains zero and the
-		// transcription response's provider-reported usage/cost is authoritative.
+		// tariff has no token-cost representation, so it remains zero here; the
+		// transcription transport prices the reply's billed seconds at that tariff.
 		model "whisper-1" name="Whisper 1" api="openai-transcriptions" base-url="https://api.openai.com/v1" {
 			reasoning #false
 			input "text"

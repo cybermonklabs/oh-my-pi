@@ -16,6 +16,7 @@
 import * as AIError from "../error";
 import { heldModelCall } from "../model-call-guard";
 import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model } from "../types";
+import { refusedDispatch } from "./dispatch-hold";
 import { AssistantMessageEventStream } from "./event-stream";
 import { waitForRetry } from "./retry-wait";
 
@@ -75,13 +76,17 @@ export interface ReplaySafeStreamRetryPolicy {
 	maxProviderErrorRetries?: number;
 }
 
+/** A finalized failed reply as an error for the retry decision: its text, its status and its held mark. */
 class FinalizedProviderStreamError extends Error {
 	readonly status?: number;
 
-	constructor(message: string, status: number | undefined) {
-		super(message);
+	constructor(failed: AssistantMessage) {
+		super(failed.errorMessage ?? "");
 		this.name = "FinalizedProviderStreamError";
-		this.status = status;
+		this.status = failed.errorStatus;
+		// A reply a model-call guard held stays held here: `isProviderRetryableError` refuses a held send, which went
+		// nowhere and would meet the same hold, whatever its reason's text reads as ("Provider is overloaded").
+		if (AIError.isHeldModelCall(failed)) AIError.markHeldModelCall(this);
 	}
 }
 
@@ -159,16 +164,16 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				!hasVisibleAssistantContent(completedMessage) &&
 				emptyRetries < MAX_EMPTY_COMPLETION_RETRIES;
 			const failedMessage = terminal?.type === "error" ? terminal.error : undefined;
+			// A dispatch hold's refusal sent nothing, and nothing sends it again (`refusedDispatch`).
 			const retryProviderError =
 				policy.retryProviderErrors === true &&
 				!committed &&
 				failedMessage?.stopReason === "error" &&
+				!refusedDispatch(failedMessage) &&
 				failedMessage.errorMessage !== undefined &&
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
 				!(options?.retryRateLimits === false && failedMessage.errorStatus === 429) &&
-				AIError.isProviderRetryableError(
-					new FinalizedProviderStreamError(failedMessage.errorMessage, failedMessage.errorStatus),
-				);
+				AIError.isProviderRetryableError(new FinalizedProviderStreamError(failedMessage));
 
 			let delayMs: number | undefined;
 			if (retryEmpty) {

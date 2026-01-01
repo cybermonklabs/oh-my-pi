@@ -17,7 +17,6 @@ import {
 	withAuth,
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
-import { guardedRequestUrl, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { clampThinkingLevelForModel, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { getAntigravityHeaders, getGeminiCliHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
@@ -26,6 +25,7 @@ import { fetchWithRetry, USER_AGENT } from "@oh-my-pi/pi-utils";
 
 import type { SearchCitation, SearchResponse, SearchSource } from "../types";
 import type { ModelRegistry } from "../../../config/model-registry";
+import { noConversation, sendModelRequest, ticketedRequestUrl } from "../../../session/provider-send";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery, type StructuredQuery } from "../query";
 import type { SearchParams } from "./base";
@@ -35,6 +35,11 @@ import { classifyProviderHttpError, withHardTimeout } from "./utils";
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 1000;
 const RATE_LIMIT_BUDGET_MS = 5 * 60 * 1000;
+
+/** The Cloud Code Assist search request's ticket: it carries the tool call's query, no conversation text. */
+const CODE_ASSIST_TICKET = noConversation("web-search-gemini-code-assist");
+/** The Gemini API search request's ticket: it carries the tool call's query, no conversation text. */
+const DEVELOPER_API_TICKET = noConversation("web-search-gemini-api");
 
 interface GeminiDeveloperEndpoint {
 	url: string;
@@ -442,9 +447,10 @@ async function callGeminiSearch(
 		}
 		(requestBody.request as Record<string, unknown>).generationConfig = generationConfig;
 	}
-	// Each attempt (the first and every retry after its backoff) reads the model-call guards first.
+	// Each attempt (the first and every retry after its backoff) checks the ticket and reads the model-call guards
+	// first; `fetchImpl` is the send point's fetch, which waits out `/pause` and checks again in the step that sends.
 	const response = await fetchWithRetry(
-		guardedRequestUrl(guardModel, `${endpoint}/v1internal:streamGenerateContent?alt=sse`),
+		ticketedRequestUrl(CODE_ASSIST_TICKET, guardModel, `${endpoint}/v1internal:streamGenerateContent?alt=sse`),
 		{
 			method: "POST",
 			headers: {
@@ -520,9 +526,14 @@ async function callGeminiDeveloperSearch(
 		requestBody.generationConfig = generationConfig;
 	}
 
-	// Each attempt (the first and every retry after its backoff) reads the model-call guards first.
+	// Each attempt (the first and every retry after its backoff) checks the ticket and reads the model-call guards
+	// first; `fetchImpl` is the send point's fetch, which waits out `/pause` and checks again in the step that sends.
 	const response = await fetchWithRetry(
-		guardedRequestUrl(guardModel, `${endpoint.url}/models/${model}:streamGenerateContent?alt=sse`),
+		ticketedRequestUrl(
+			DEVELOPER_API_TICKET,
+			guardModel,
+			`${endpoint.url}/models/${model}:streamGenerateContent?alt=sse`,
+		),
 		{
 			method: "POST",
 			headers: {
@@ -594,31 +605,36 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 				// project is still the right tenant for the credential.
 				const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
 				// A search model's request passes pi-ai's model-call checkpoint, as the other web searches do: a held
-				// model sends nothing, and a refusal the request meets reaches the guards.
-				return guardModelRequest(params.model, () =>
-					callGeminiSearch(
-						params.model,
-						{
-							accessToken: access.accessToken,
-							projectId: access.projectId ?? seed.projectId,
-							isAntigravity,
-						},
-						selectedModel,
-						params.model.baseUrl,
-						configuredHeaders,
-						searchQuery,
-						params.system_prompt,
-						params.max_output_tokens,
-						params.temperature,
-						{
-							google_search: params.google_search,
-							code_execution: params.code_execution,
-							url_context: params.url_context,
-						},
-						params.fetch,
-						params.signal,
-						params.timeoutMs,
-					),
+				// model sends nothing, and a refusal the request meets reaches the guards. It goes out through the send
+				// point's fetch with the Cloud Code Assist ticket.
+				return sendModelRequest(
+					params.model,
+					CODE_ASSIST_TICKET,
+					fetchImpl =>
+						callGeminiSearch(
+							params.model,
+							{
+								accessToken: access.accessToken,
+								projectId: access.projectId ?? seed.projectId,
+								isAntigravity,
+							},
+							selectedModel,
+							params.model.baseUrl,
+							configuredHeaders,
+							searchQuery,
+							params.system_prompt,
+							params.max_output_tokens,
+							params.temperature,
+							{
+								google_search: params.google_search,
+								code_execution: params.code_execution,
+								url_context: params.url_context,
+							},
+							fetchImpl,
+							params.signal,
+							params.timeoutMs,
+						),
+					params.fetch,
 				);
 			},
 			{ sessionId: params.sessionId, signal: params.signal, seed: seed.access },
@@ -634,26 +650,30 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 				if (!apiKey) {
 					throw new SearchProviderError("gemini", "Selected Gemini credential is empty", 401);
 				}
-				return guardModelRequest(params.model, () =>
-					callGeminiDeveloperSearch(
-						params.model,
-						apiKey,
-						endpoint,
-						configuredHeaders,
-						selectedModel,
-						searchQuery,
-						params.system_prompt,
-						params.max_output_tokens,
-						params.temperature,
-						{
-							google_search: params.google_search,
-							code_execution: params.code_execution,
-							url_context: params.url_context,
-						},
-						params.fetch,
-						params.signal,
-						params.timeoutMs,
-					),
+				return sendModelRequest(
+					params.model,
+					DEVELOPER_API_TICKET,
+					fetchImpl =>
+						callGeminiDeveloperSearch(
+							params.model,
+							apiKey,
+							endpoint,
+							configuredHeaders,
+							selectedModel,
+							searchQuery,
+							params.system_prompt,
+							params.max_output_tokens,
+							params.temperature,
+							{
+								google_search: params.google_search,
+								code_execution: params.code_execution,
+								url_context: params.url_context,
+							},
+							fetchImpl,
+							params.signal,
+							params.timeoutMs,
+						),
+					params.fetch,
 				);
 			},
 			{

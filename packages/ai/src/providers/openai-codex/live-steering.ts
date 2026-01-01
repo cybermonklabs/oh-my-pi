@@ -145,7 +145,9 @@ export class CodexSteerPump {
 				// Held before the claim, the input stays queued with the caller for
 				// as long as a pause lasts; a response that ends meanwhile leaves it
 				// there for the caller's next request.
-				if (!(await this.#whenOpen(responseId, signal, () => {}))) return;
+				// Nothing goes out in this step, so no read of the guards is owed before it.
+				const sendNothing = () => {};
+				if (!(await this.#whenOpen(responseId, signal, sendNothing, () => true))) return;
 				const claimedAt = performance.now();
 				const claim = await this.#source.claim(signal);
 				if (!claim) {
@@ -166,25 +168,31 @@ export class CodexSteerPump {
 				// still stops it.
 				let sentAt = 0;
 				let held = false;
-				const submitted = await this.#whenOpen(responseId, signal, () => {
-					// The input's conversion read the model-call guards, but this hold can
-					// outlast that read: a refusal recorded meanwhile holds the frame.
-					const model = this.#dispatch.model;
-					if (model && modelCallHoldReason(model) !== undefined) {
-						held = true;
-						return undefined;
-					}
-					sentAt = performance.now();
-					this.#submitted = true;
-					return this.#submit(responseId, input, () => {
-						try {
-							claim.markSent?.();
-						} catch {
-							// A notification cannot turn a successful wire send into a rejection.
-							logger.warn("Codex steering send notification failed", { responseId });
+				const submitted = await this.#whenOpen(
+					responseId,
+					signal,
+					() => {
+						// The input's conversion read the model-call guards, but this hold can
+						// outlast that read: a refusal recorded meanwhile holds the frame.
+						const model = this.#dispatch.model;
+						if (model && modelCallHoldReason(model) !== undefined) {
+							held = true;
+							return undefined;
 						}
-					});
-				});
+						sentAt = performance.now();
+						this.#submitted = true;
+						return this.#submit(responseId, input, () => {
+							try {
+								claim.markSent?.();
+							} catch {
+								// A notification cannot turn a successful wire send into a rejection.
+								logger.warn("Codex steering send notification failed", { responseId });
+							}
+						});
+					},
+					// With the model, the step above reads its guards before the frame goes out.
+					() => this.#dispatch.model !== undefined,
+				);
 				if (!submitted || held) {
 					claim.reject();
 					return;
@@ -223,15 +231,18 @@ export class CodexSteerPump {
 	 * return what it returned. Undefined when the pump stops instead: the
 	 * response ended or the request was cancelled while held, or the hold
 	 * failed, which fails the submission like any other dispatch error. `send`
-	 * must not throw, or its failure would read as the hold's.
+	 * must not throw, or its failure would read as the hold's. `readsGuards`
+	 * says whether `send` reads the model-call guards before anything it sends
+	 * goes out ({@link dispatchWhenOpen}).
 	 */
 	async #whenOpen<T>(
 		responseId: string,
 		signal: AbortSignal,
 		send: () => T,
+		readsGuards: () => boolean,
 	): Promise<{ value: Awaited<T> } | undefined> {
 		try {
-			return { value: await dispatchWhenOpen(this.#dispatch.hold, signal, send) };
+			return { value: await dispatchWhenOpen(this.#dispatch.hold, signal, send, undefined, readsGuards) };
 		} catch (error) {
 			if (!signal.aborted) {
 				logger.debug("Codex steering hold failed", {

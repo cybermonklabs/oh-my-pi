@@ -19,6 +19,7 @@ import {
 import type { TinyMemoryLocalModelKey } from "@oh-my-pi/pi-coding-agent/tiny/models";
 import { tinyModelClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { sessionlessTicket } from "./helpers/send-ticket";
 
 describe("auto thinking classifier helpers", () => {
 	afterEach(() => {
@@ -43,6 +44,7 @@ describe("auto thinking classifier helpers", () => {
 			settings: Settings.isolated({ modelRoles: { judge: `local/${autoThinkingModel}` } }),
 			registry: createRegistry([judge]),
 			model,
+			ticket: sessionlessTicket(),
 		};
 	}
 
@@ -106,6 +108,7 @@ describe("auto thinking classifier helpers", () => {
 				{ request: "cut over the storage layer" },
 				{
 					settings,
+					ticket: sessionlessTicket(),
 					registry: fixture.registry,
 					model: sparse,
 				},
@@ -165,6 +168,7 @@ describe("auto thinking classifier helpers", () => {
 			{ request: "add validation around the retry path" },
 			{
 				settings,
+				ticket: sessionlessTicket(),
 				registry,
 				model: baseModel,
 			},
@@ -213,7 +217,12 @@ describe("auto thinking classifier helpers", () => {
 				options?.onAttempt?.(response);
 				return response;
 			});
-		return { deps: { settings, registry, model: targetModel }, completeSimpleMock, classifierModel, usage };
+		return {
+			deps: { settings, registry, model: targetModel, ticket: sessionlessTicket() },
+			completeSimpleMock,
+			classifierModel,
+			usage,
+		};
 	}
 
 	function buildLadderModel(id: string, efforts: Effort[]): Model {

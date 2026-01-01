@@ -2,7 +2,7 @@ import { isRecord, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { getDiagnostics, safeForLog } from "./extraction/diagnostics";
 import { callHostLlm, getHostLlmBackend } from "./llm-backends";
 import {
-	callConfiguredCompletion,
+	callConfiguredExtraction,
 	callLocalLlm,
 	callRemoteLlm,
 	cleanOutput,
@@ -10,7 +10,11 @@ import {
 	llmAvailable,
 	type RemoteLlmOptions,
 } from "./local-llm";
-import { getMnemopiRuntimeOptions } from "./runtime-options";
+import {
+	activeRemoteExtraction,
+	getMnemopiRuntimeOptions,
+	type MnemopiRemoteExtractionOutcome,
+} from "./runtime-options";
 import { clipToWindow, DEFAULT_INPUT_CHARS } from "./text-window";
 import { envFlag, envInt, envString } from "../util/env";
 
@@ -381,11 +385,19 @@ export async function extractFactCategories(
 	// (temperature 0) so re-ingesting the same content does not create near-dupes.
 	if (configuredLlmWillHandleCall()) {
 		diag.recordAttempt("host");
+		// The input the local fallback reads: the call's own, or the one the host built again after a stale refusal.
+		let fallbackInput = input;
 		try {
-			const raw = await callConfiguredCompletion(prompt, 0, {
-				maxTokens: llmMaxTokens(),
-				task: { kind: "memory-extraction", input },
-			});
+			const outcome = await callConfiguredExtraction(prompt, input);
+			// The host dropped the extraction (no conversation entry left, or a second stale refusal): no facts, and
+			// no local extraction over text a transition left.
+			if (outcome.dropped !== undefined) {
+				diag.recordFailure("host", undefined, "host_dropped_extraction");
+				diag.recordCall({ succeeded: false });
+				return emptyFactCategories();
+			}
+			if (outcome.input !== undefined) fallbackInput = outcome.input;
+			const raw = outcome.text;
 			if (typeof raw === "string" && raw.trim() !== "") {
 				const extracted = parseExtractedFactCategories(raw);
 				const count = countExtractedFactCategories(extracted);
@@ -402,7 +414,9 @@ export async function extractFactCategories(
 			console.warn(`extractFacts: configured completion raised: ${safeForLog(exc)}`);
 			return emptyFactCategories();
 		}
-		return localFallback(prompt, input, diag);
+		if (fallbackInput === input) return localFallback(prompt, input, diag);
+		const rebuiltPrompt = withLoopPhase("mnemopi.extract", () => buildExtractionPrompt(fallbackInput));
+		return localFallback(rebuiltPrompt, fallbackInput, diag);
 	}
 
 	try {
@@ -443,8 +457,29 @@ export async function extractFactCategories(
 	}
 
 	diag.recordAttempt("remote");
+	// The input the local fallback reads: the call's own, or the one a host's remote extraction built again.
+	let fallbackInput = input;
 	try {
-		const raw = await callRemoteLlm(prompt, 0, options);
+		const remoteExtraction = activeRemoteExtraction();
+		const outcome: MnemopiRemoteExtractionOutcome = remoteExtraction
+			? await remoteExtraction({
+					input,
+					prompt,
+					buildPrompt: rebuilt => withLoopPhase("mnemopi.extract", () => buildExtractionPrompt(rebuilt)),
+					send: async sent => {
+						let error: unknown;
+						const text = await callRemoteLlm(sent, 0, { ...options, onError: thrown => (error = thrown) });
+						return { text, ...(error !== undefined && { error }) };
+					},
+				})
+			: { text: await callRemoteLlm(prompt, 0, options) };
+		if (outcome.dropped !== undefined) {
+			diag.recordFailure("remote", undefined, "host_dropped_extraction");
+			diag.recordCall({ succeeded: false });
+			return emptyFactCategories();
+		}
+		if (outcome.input !== undefined) fallbackInput = outcome.input;
+		const raw = outcome.text;
 		if (raw !== null) {
 			const extracted = withLoopPhase("mnemopi.extract", () => parseExtractedFactCategories(cleanOutput(raw)));
 			const count = countExtractedFactCategories(extracted);
@@ -460,7 +495,8 @@ export async function extractFactCategories(
 		console.warn(`extractFacts: remote LLM raised: ${safeForLog(exc)}`);
 	}
 
-	return localFallback(prompt, input, diag);
+	if (fallbackInput === input) return localFallback(prompt, input, diag);
+	return localFallback(buildExtractionPrompt(fallbackInput), fallbackInput, diag);
 }
 
 /** Extract legacy flat fact strings from text. */

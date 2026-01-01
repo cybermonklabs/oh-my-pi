@@ -12,6 +12,7 @@ import type { ExtensionContext, ExtensionUIContext } from "../extensions/types";
 import type { ExecOptions, ExecResult, HookCommandContext } from "../../extensibility/hooks/types";
 import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
 import type * as PiCodingAgent from "../../index";
+import type { SessionSend } from "../../session/provider-send";
 
 // Re-export for custom commands to use
 export type { ExecOptions, ExecResult, HookCommandContext };
@@ -20,6 +21,14 @@ export type { ExecOptions, ExecResult, HookCommandContext };
 export interface CustomCommandContext extends HookCommandContext {
 	ui: ExtensionUIContext;
 	withdrawQueued?: ExtensionContext["withdrawQueued"];
+	/**
+	 * Send `/annotate`'s summary of a picked session message through the session that runs the command
+	 * (`AgentSession.sendFromCommitted`): `send` gets a request built from the conversation the session has committed,
+	 * with its ticket; after a stale refusal it is called once more with a request built again, and a second refusal
+	 * rejects with its cause (`StaleRequestError`). Absent on a context with no session (tests, minimal embeddings),
+	 * which sends no summary.
+	 */
+	sendFromCommitted?<T>(path: "annotate-summary", send: (request: SessionSend) => Promise<T>): Promise<T>;
 }
 
 /**
