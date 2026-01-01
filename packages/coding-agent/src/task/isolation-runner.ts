@@ -22,16 +22,16 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { logger, postmortem, prompt } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
-import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "../registry/agent-lifecycle";
+import { AgentIdOwnedError, AgentLifecycleManager, spawnIdRefusal } from "../registry/agent-lifecycle";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { ToolSession } from "../tools";
 import { generateCommitMessage } from "../utils/commit-message-generator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import type { ExecutorOptions } from "./executor";
-import { runSubprocess } from "./executor";
+import { CANCELLED_BEFORE_START, runSubprocess } from "./executor";
 import { needsNativeTeardown, writeRetainedBackend } from "./isolation-ownership";
 import { releaseAfterRunEnd } from "./run-end-release";
 import type { NestedRepoPatch, SingleResult } from "@oh-my-pi/pi-tui/tools/task";
@@ -487,7 +487,8 @@ function renderIsolationError(context: IsolationErrorContext): string {
  * the caller can still surface the subagent's output; only isolation setup
  * itself routes through {@link IsolatedRunOptions.buildFailureResult}, and so
  * does a launch for an id another agent holds, refused before its workspace
- * opens so the holder's workspace, patches, branch and record stay as they were.
+ * opens so the holder's workspace, patches, branch and record stay as they were,
+ * and one cancelled while it waits to learn whether the id is free (`aborted`).
  *
  * Kept-alive runs retain the isolation handle through idle/parked lifecycle
  * transitions, then capture final changes and clean up on release. A release
@@ -529,8 +530,15 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let releaseIrcWakes: (() => void) | undefined;
 	/** The launch reservation of the id this launch holds, from the registry on main. */
 	let reservation: string | undefined;
-	const refusal = (): SingleResult => ({
-		...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)),
+	const refusal = (error: AgentIdOwnedError = new AgentIdOwnedError(opts.agentId)): SingleResult => ({
+		...opts.buildFailureResult(error),
+		isolated: true,
+	});
+	/** A launch cancelled before its workspace opened reads as a run cancelled before it started. */
+	const cancelled = (): SingleResult => ({
+		...opts.buildFailureResult(new Error(CANCELLED_BEFORE_START)),
+		aborted: true,
+		abortReason: CANCELLED_BEFORE_START,
 		isolated: true,
 	});
 	const releaseBase = (): Promise<void> => {
@@ -631,11 +639,22 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		// checkout there: the id must be free before the workspace opens. The launch
 		// reserves the id in main's registry, in one step with checking that no other
 		// launch on any thread holds it, then asks whether the id is free while it
-		// holds that reservation.
+		// holds that reservation. A parked agent's reviver factories may take a while
+		// to say whether it can come back: a cancel ends that wait at once, before any
+		// workspace opens (the reservation goes in `finally`), and the reclaim sees the
+		// cancel and keeps the parked agent.
 		const registry = AgentRegistry.global();
 		reservation = registry.reserveLaunch(opts.agentId);
 		if (reservation === undefined) return refusal();
-		if (!(await freeAgentIdForSpawn(registry, opts.agentId))) return refusal();
+		const { signal } = opts.baseOptions;
+		let owned: AgentIdOwnedError | undefined;
+		try {
+			owned = await untilAborted(signal, spawnIdRefusal(registry, opts.agentId, { signal }));
+		} catch (error) {
+			if (signal?.aborted) return cancelled();
+			throw error;
+		}
+		if (owned) return refusal(owned);
 		workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
 		const isolationDir = workspace.dir;
 		const runChanges = await trackChanges(workspace, opts.context.repoRoot);

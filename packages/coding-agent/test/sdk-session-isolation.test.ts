@@ -252,6 +252,11 @@ describe("createAgentSession session storage isolation", () => {
 		AgentRegistry.resetGlobalForTests();
 		const lifecycle = AgentLifecycleManager.global();
 		const registry = AgentRegistry.global();
+		// A factory that reads the old generation's transcript and finds nothing to revive: that answer frees the id.
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => undefined,
+			() => 0,
+		);
 		const corpse = registry.register({
 			id: "reused-worker",
 			displayName: "dead generation",

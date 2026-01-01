@@ -83,8 +83,8 @@ export function classifyStatement(sql: string): StatementClass {
 		if (/^SELECT 0 AS kind, 0 AS start_offset, CASE WHEN/i.test(text)) return "partsSlice";
 		if (/^SELECT 0 AS kind, 0 AS start_offset, content\b/i.test(text)) return "partsFull";
 		if (/^SELECT 0 AS kind, 0 AS start_offset, byte_len\b/i.test(text)) return "partsFrom";
-		if (/^SELECT byte_len, \S+ AS content_len\b/i.test(text)) return "partsChunkStart";
-		if (/^SELECT start_offset, content FROM\b/i.test(text)) return "partsChunk";
+		if (/^SELECT 0 AS lead_at, byte_len, \S+ AS content_len\b/i.test(text)) return "partsChunkStart";
+		if (/^SELECT start_offset, .+? AS len, (?:substr\(|CASE WHEN )/i.test(text)) return "partsChunk";
 		return "partsOtherRead";
 	}
 	if (BLOB_TABLES.test(text)) return "blobRead";

@@ -1,7 +1,9 @@
 import { toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import {
+	emptyReadCover,
 	IndexedSessionStorage,
+	type SessionCoverItem,
 	type SessionStorageBackend,
 	type SessionStorageBackendScope,
 	type SessionStorageChunk,
@@ -10,6 +12,7 @@ import {
 	type SessionStorageReadTitle,
 	type SessionStorageStoredWindow,
 	type SessionStorageWindowRead,
+	type SessionStoredCover,
 } from "./indexed-session-storage";
 import { UNVERSIONED } from "./redis-window-generation";
 import { decodeSpendSummary, encodeSpendSummary, type SessionSpend, SPEND_SUMMARY_CHARS } from "./session-spend";
@@ -21,6 +24,7 @@ import {
 	MAX_STORED_SESSION_ID_CHARS,
 	SESSION_HEADER_PREFIX_BYTES,
 	SessionReadConflictError,
+	SessionStoredBytesNotUtf8Error,
 	SessionWriteConflictError,
 	sessionIdRowKey,
 	storedSessionId,
@@ -694,6 +698,22 @@ const HELD_TOKEN = `local function held_token(meta, generation, path)
 	return nil
 end`;
 
+// The U+FFFD characters `text` holds as UTF-8 (the bytes EF BF BD), counted by
+// plain finds: one scan of the bytes, and no copy of them. A client compares
+// the count with the one in the text it decoded (`checkStoredText`), as it
+// compares the byte length: stored bytes that are not UTF-8 decode to U+FFFD
+// characters the bytes do not hold, and a U+FFFD the bytes hold to exactly one.
+const REPLACEMENTS = `local REPLACEMENT = string.char(239, 191, 189)
+local function replacements(text)
+	local count = 0
+	local at = string.find(text, REPLACEMENT, 1, true)
+	while at do
+		count = count + 1
+		at = string.find(text, REPLACEMENT, at + 3, true)
+	end
+	return count
+end`;
+
 // KEYS[1] is the file key, KEYS[2] the meta hash, KEYS[3] the generation
 // hash, KEYS[4] the title hash, KEYS[5] the id hash, KEYS[6] the id order
 // (see idRows), KEYS[7] the path set and KEYS[8] the size hash (see
@@ -809,15 +829,20 @@ redis.call("HSET", KEYS[3], ARGV[1], token .. " " .. ARGV[2])
 if carried then redis.call("HSET", KEYS[3], SPEND .. ARGV[1], carried .. " " .. token .. " " .. ARGV[2]) end
 return {1, INDEXED and 1 or 0}`;
 
-// One script, so the value, its title metadata and its mtime come from one
-// read: no client's write lands between them. KEYS[2] is the title hash, KEYS[3]
-// the meta hash, and ARGV[1] the session's path in both. Returns {the value, its
-// title metadata or nil, its mtime or nil}; nil when the key is missing. The
-// value's byte length and that mtime are the path's row as a scoped read gives
-// it (SCOPE_ROWS_SCRIPT), so a read that refreshes the path needs no other read.
+// One script, so the value, its title metadata, its mtime and its generation
+// come from one read: no client's write lands between them. KEYS[2] is the
+// title hash, KEYS[3] the meta hash, KEYS[4] the generation hash, and ARGV[1]
+// the session's path in them. Returns {the value, its title metadata or nil,
+// its mtime or nil, its generation (its held token, see `HELD_TOKEN`, else
+// `UNVERSIONED`), its byte length, the U+FFFD characters it holds (see
+// `REPLACEMENTS`)}; nil when the key is missing. The value's byte length and
+// that mtime are the path's row as a scoped read gives it (SCOPE_ROWS_SCRIPT),
+// so a read that refreshes the path needs no other read.
 // An optional ARGV[2] caps only a refreshing loader read: at or above that size, return {false, size, title, mtime}
 // instead of the bytes. It uses exactly the legacy GET/HGET commands and declared keys, with their errors unchanged.
 const READ_FULL_SCRIPT = `-- OMP_READ_FULL
+${HELD_TOKEN}
+${REPLACEMENTS}
 local text = redis.call("GET", KEYS[1])
 if not text then
 	return false
@@ -827,7 +852,8 @@ local mtime = redis.call("HGET", KEYS[3], ARGV[1])
 if ARGV[2] and #text >= tonumber(ARGV[2]) then
 	return {false, #text, title, mtime}
 end
-return {text, title, mtime}`;
+local generation = held_token(KEYS[3], KEYS[4], ARGV[1]) or "${UNVERSIONED}"
+return {text, title, mtime, generation, #text, replacements(text)}`;
 
 // One script, so both windows and the title metadata come from one read.
 // KEYS[2] is the title hash and ARGV[1] the session's path in it; ARGV[2] is
@@ -983,7 +1009,8 @@ return {size, text, title, before, length}`;
 // nothing (each backs over at most three continuation bytes, and not at all
 // where the bytes are not UTF-8). Returns {size, generation, the window's
 // byte length, its SHA-1 or "", the window, the bytes it starts before
-// ARGV[1], the title metadata or nil, the mtime or nil}, the title and the
+// ARGV[1], the title metadata or nil, the mtime or nil, the U+FFFD characters
+// the window holds (see `REPLACEMENTS`)}, the title and the
 // mtime read by the first window only (the read's start record gives them,
 // with the size: the path's row as a scoped read gives it; a later window's
 // reply has nil for both); {size} alone when the key is shorter than ARGV[3]
@@ -991,6 +1018,7 @@ return {size, text, title, before, length}`;
 const READ_WINDOW_SCRIPT = `-- OMP_READ_WINDOW
 ${HELD_TOKEN}
 ${BACK_TO_START}
+${REPLACEMENTS}
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	return false
 end
@@ -1016,7 +1044,7 @@ if ARGV[3] == "" then
 end
 local first = tonumber(ARGV[1])
 if first >= stop then
-	return {size, generation, 0, "", "", 0, title, mtime}
+	return {size, generation, 0, "", "", 0, title, mtime, 0}
 end
 local start = first
 if first > 0 and ARGV[3] == "" then
@@ -1031,7 +1059,37 @@ local digest = ""
 if generation == "${UNVERSIONED}" then
 	digest = redis.sha1hex(text)
 end
-return {size, generation, string.len(text), digest, text, first - start, title, mtime}`;
+return {size, generation, string.len(text), digest, text, first - start, title, mtime, replacements(text)}`;
+
+// What the store holds of the session at KEYS[1] for a read from byte ARGV[2] with its first ARGV[3] bytes, in one
+// script (SessionStorageBackend.readCover): {its length, the title metadata the hash KEYS[3] holds for the path
+// ARGV[1] or nil, its time in the hash KEYS[2] or nil, the SHA-1 of its first ARGV[3] bytes ("" when none are asked
+// for), the SHA-1 of its bytes from ARGV[2] on}, by redis.sha1hex, so none of its bytes leave the server; nil when
+// the key is missing. With ARGV[4] "1" (a read a generation named), while the generation hash KEYS[4] holds the
+// path's token: {its length, the title, the time, "", "", the token}, and no byte is hashed.
+const READ_COVER_SCRIPT = `-- OMP_READ_COVER
+${HELD_TOKEN}
+if redis.call("EXISTS", KEYS[1]) == 0 then
+	return false
+end
+local length = redis.call("STRLEN", KEYS[1])
+if ARGV[4] == "1" then
+	local token = held_token(KEYS[2], KEYS[4], ARGV[1])
+	if token then
+		return {length, redis.call("HGET", KEYS[3], ARGV[1]), redis.call("HGET", KEYS[2], ARGV[1]), "", "", token}
+	end
+end
+local from = tonumber(ARGV[2])
+local head = tonumber(ARGV[3])
+local lead = ""
+if head > 0 then
+	lead = redis.sha1hex(redis.call("GETRANGE", KEYS[1], 0, head - 1))
+end
+local rest = ""
+if from < length then
+	rest = redis.call("GETRANGE", KEYS[1], from, -1)
+end
+return {length, redis.call("HGET", KEYS[3], ARGV[1]), redis.call("HGET", KEYS[2], ARGV[1]), lead, redis.sha1hex(rest)}`;
 
 // The check at the end of a chunked read that found no generation, in one
 // script, so it compares one state of the key: 1 when the key holds, from
@@ -1557,6 +1615,65 @@ function storedMtime(raw: unknown, fallbackMtimeMs: number): number {
 }
 
 /**
+ * The whole read of `path` that a {@link READ_FULL_SCRIPT} reply with the session's bytes gives: its text, which must
+ * be the stored bytes ({@link checkStoredText}), its title metadata and mtime, its stored byte length (`size`), and
+ * what it covered from byte 0 with no head ({@link SessionStorageFullRead.cover}), as {@link READ_COVER_SCRIPT}
+ * gives it of the same read: the generation that names the session (a `"v"` item), as a chunked read's cover is
+ * named, or for a session no generation names (an earlier version wrote it last) the SHA-1 of its bytes (an `"r"`
+ * item).
+ */
+function wholeRead(path: string, reply: unknown[]): SessionStorageFullRead {
+	const text = String(reply[0]);
+	const size = Number(reply[4]);
+	checkStoredText(path, text, Buffer.byteLength(text, "utf8"), size, reply[5]);
+	const title = decodeTitleMeta(reply[1]);
+	const generation = String(reply[3]);
+	const item: SessionCoverItem =
+		generation === UNVERSIONED
+			? { kind: "r", at: 0, digest: new Bun.CryptoHasher("sha1").update(text, "utf8").digest("hex") }
+			: { kind: "v", at: 0, digest: generation };
+	return {
+		text,
+		title,
+		mtimeMs: storedMtime(reply[2], Date.now()),
+		size,
+		cover: { from: 0, head: 0, size, title, items: [item], complete: true },
+	};
+}
+
+/**
+ * Fail with {@link SessionStoredBytesNotUtf8Error} unless `text`, as this client decoded a reply's bytes of `path`,
+ * and whose UTF-8 encoding is `bytes` long, is those bytes: `length` bytes that hold `replacements` U+FFFD
+ * characters, as the server counted them (`REPLACEMENTS`). The client decodes stored bytes that are not UTF-8 to
+ * U+FFFD characters, so where the bytes hold any, the text holds more U+FFFD characters than the bytes did, or
+ * another byte length. A U+FFFD the session holds passes, and no read takes the bytes again to tell it from a byte
+ * that is not UTF-8. A whole read and each window of a chunked read check their text so, warm or cold.
+ */
+function checkStoredText(path: string, text: string, bytes: number, length: unknown, replacements: unknown): void {
+	if (bytes !== Number(length) || replacementCount(text) !== Number(replacements)) {
+		throw new SessionStoredBytesNotUtf8Error(path);
+	}
+}
+
+/** The U+FFFD characters `text` holds. */
+function replacementCount(text: string): number {
+	let count = 0;
+	for (let at = text.indexOf("\uFFFD"); at !== -1; at = text.indexOf("\uFFFD", at + 1)) count++;
+	return count;
+}
+
+/**
+ * The bytes of a window's `text` of `path`, as the client decoded it, which must be the `length` bytes holding
+ * `replacements` U+FFFD characters that the server read ({@link checkStoredText}): encoded once, for the check and
+ * for the caller.
+ */
+function windowBytes(path: string, text: string, length: number, replacements: unknown): Buffer {
+	const bytes = Buffer.from(text, "utf8");
+	checkStoredText(path, text, bytes.byteLength, length, replacements);
+	return bytes;
+}
+
+/**
  * The index entries of rows a script returns ({@link ID_PATHS_SCRIPT}, {@link LOAD_INDEX_SCRIPT},
  * {@link SCOPE_ROWS_SCRIPT}): path, size and mtime in turn (see {@link storedMtime}).
  */
@@ -1742,8 +1859,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	readonly scopeReads = "range";
 
 	/**
-	 * {@link SessionStorageBackend.readsStoredRows}: a whole read gives the session's mtime with its bytes
-	 * ({@link READ_FULL_SCRIPT}), and the first window of a chunked read its size and mtime
+	 * {@link SessionStorageBackend.readsStoredRows}: a whole read gives the session's stored byte length and mtime
+	 * with its bytes ({@link READ_FULL_SCRIPT}), and the first window of a chunked read its size and mtime
 	 * ({@link READ_WINDOW_SCRIPT}), each from the script that reads the bytes.
 	 */
 	readonly readsStoredRows = true;
@@ -2016,19 +2133,19 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		);
 	}
 
+	/**
+	 * {@link READ_FULL_SCRIPT}: the session's text, which a reply of bytes that are not UTF-8 fails with
+	 * {@link SessionStoredBytesNotUtf8Error}, with its title, mtime, stored byte length and cover ({@link wholeRead}).
+	 */
 	async readFull(path: string): Promise<SessionStorageFullRead | null> {
 		const reply = await this.#evalRead(
 			READ_FULL_SCRIPT,
-			[this.#fileKey(path), this.#titleMetaKey(), this.#metaKey()],
+			[this.#fileKey(path), this.#titleMetaKey(), this.#metaKey(), this.#generationKey()],
 			[path],
 			true,
 		);
 		if (!Array.isArray(reply)) return null;
-		return {
-			text: String(reply[0]),
-			title: decodeTitleMeta(reply[1]),
-			mtimeMs: storedMtime(reply[2], Date.now()),
-		};
+		return wholeRead(path, reply);
 	}
 
 	/** The same read and grants as `readFull`, with a size-only reply when a cached-small path grew large. */
@@ -2038,7 +2155,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	): Promise<SessionStorageFullRead | { size: number; mtimeMs: number } | null> {
 		const reply = await this.#evalRead(
 			READ_FULL_SCRIPT,
-			[this.#fileKey(path), this.#titleMetaKey(), this.#metaKey()],
+			[this.#fileKey(path), this.#titleMetaKey(), this.#metaKey(), this.#generationKey()],
 			[path, String(maxBytes)],
 			true,
 		);
@@ -2046,11 +2163,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		if (reply[0] === null || reply[0] === false) {
 			return { size: Number(reply[1]), mtimeMs: storedMtime(reply[3], Date.now()) };
 		}
-		return {
-			text: String(reply[0]),
-			title: decodeTitleMeta(reply[1]),
-			mtimeMs: storedMtime(reply[2], Date.now()),
-		};
+		return wholeRead(path, reply);
 	}
 
 	async readSlices(
@@ -2145,7 +2258,9 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * {@link READ_WINDOW_BYTES} per script (`READ_WINDOW_SCRIPT`), each window
 	 * one chunk. A window starts and ends between characters, so its text
 	 * decodes and encodes back to its bytes; a read from inside a character
-	 * fetches that character whole and yields its bytes from `fromByte` on.
+	 * fetches that character whole and yields its bytes from `fromByte` on. A
+	 * window whose stored bytes are not UTF-8 fails the read with
+	 * {@link SessionStoredBytesNotUtf8Error} ({@link checkStoredText}).
 	 *
 	 * The read stops at the size its first window saw, so an append made
 	 * meanwhile is left out. Each later window fails the read with
@@ -2180,8 +2295,23 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * bytes asks its only window for a byte past any session's end, so the
 	 * script reads the size, the generation and the title and no byte. The
 	 * checks above compare the windows as fetched, those bytes included.
+	 *
+	 * With `headBytes` ({@link SessionStorage.readChunksWithHead}) one window
+	 * first reads the session's first `headBytes` bytes (fewer where a
+	 * character would be cut) with its generation, and the start record gives
+	 * them (`head`) only when the read's first window finds that generation: a
+	 * full write between the two fails the read with
+	 * {@link SessionReadConflictError}, and the later windows hold to the same
+	 * generation as above, so the head and the bytes come from one session. A
+	 * session no generation names (an earlier version wrote it last) gives no
+	 * head, and its reader reads it whole.
 	 */
-	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
+	async *readChunks(
+		path: string,
+		fromByte: number,
+		maxBytes?: number,
+		headBytes?: number,
+	): AsyncGenerator<SessionStorageChunk> {
 		const key = this.#fileKey(path);
 		const base = [key, this.#metaKey(), this.#generationKey(), this.#titleMetaKey()];
 		const wide = [...base, this.#sizesKey(), this.#markKey(), this.#idsKey(), this.#idOrderKey(), this.#pathsKey()];
@@ -2190,9 +2320,33 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		// The end check's arguments: the byte the first window starts at, then each window's byte length and SHA-1.
 		const windows: string[] = [];
 		let failed = false;
+		// A read with no limit: what it covers, which a check of what the store still holds compares (readCover): the
+		// SHA-1 of the bytes it yields from its first byte on (`rest`), or the generation that names the session.
+		const cover = maxBytes === undefined ? emptyReadCover(Math.max(0, Math.trunc(fromByte)), 0) : undefined;
+		// A session no generation names (an earlier version wrote it last): its read hashes the bytes it yields; a
+		// session a generation names is covered by that generation and its size, and its read hashes nothing.
+		let rest: Bun.CryptoHasher | undefined;
+		// Whether the read reached the stop its first window set.
+		let ended = false;
 		// Whether this read's first window found this user limited to the base's keys: the rest go narrow at once.
 		let refused = false;
 		try {
+			// The session's first bytes and the generation they were read at, for a read asked for them.
+			let head: { bytes: Uint8Array; generation: string } | undefined;
+			if (headBytes !== undefined) {
+				const window = await this.#read(
+					READ_WINDOW_SCRIPT,
+					wide,
+					base,
+					["0", String(Math.max(1, Math.min(READ_WINDOW_BYTES, Math.trunc(headBytes)))), "", path],
+					true,
+				);
+				refused = window.refused;
+				if (!Array.isArray(window.reply)) throw enoent(path);
+				const generation = String(window.reply[1]);
+				const bytes = windowBytes(path, String(window.reply[4]), Number(window.reply[2]), window.reply[8]);
+				if (generation !== UNVERSIONED) head = { bytes: bytes.subarray(0, Number(window.reply[2])), generation };
+			}
 			let at = Math.max(0, Math.trunc(fromByte));
 			// The byte a read with a limit yields none from.
 			const limit = maxBytes === undefined ? undefined : at + maxBytes;
@@ -2221,10 +2375,20 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				const size = Number(reply[0]);
 				const generation = String(reply[1]);
 				if (first === undefined) {
+					// A full write since the head was read: the head is another session's.
+					if (head && generation !== head.generation) throw new SessionReadConflictError(path);
 					first = { stop: size, generation, title: reply[6] };
+					const title = decodeTitleMeta(first.title);
+					if (cover) {
+						cover.size = size;
+						cover.title = title;
+						if (generation === UNVERSIONED) rest = new Bun.CryptoHasher("sha1");
+					}
 					yield {
-						title: decodeTitleMeta(first.title),
+						title,
 						stored: { size, mtimeMs: storedMtime(reply[7], Date.now()) },
+						...(head ? { head: head.bytes } : {}),
+						...(cover ? { cover } : {}),
 					};
 				} else if (size < first.stop || generation !== first.generation) {
 					// Without a token at either window both read `UNVERSIONED`, and the check at the read's end decides.
@@ -2232,17 +2396,25 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				}
 				stop = limit === undefined ? first.stop : Math.min(first.stop, limit);
 				const length = Number(reply[2]);
-				if (length === 0) return;
+				if (length === 0) {
+					ended = true;
+					return;
+				}
 				// Only a first window from inside a character starts before `at`.
 				const before = Number(reply[5]);
 				if (windows.length === 0) windows.push(String(at - before));
 				windows.push(String(length), String(reply[3]));
-				const bytes = Buffer.from(String(reply[4]), "utf8");
+				const bytes = windowBytes(path, String(reply[4]), length, reply[8]);
 				// The window's bytes from `at` up to the stop: a window toward a limit can hold up to 3 bytes past it.
 				const end = Math.min(bytes.byteLength, before + stop - at);
 				at += length - before;
-				if (end > before) yield before > 0 || end < bytes.byteLength ? bytes.subarray(before, end) : bytes;
+				if (end > before) {
+					const out = before > 0 || end < bytes.byteLength ? bytes.subarray(before, end) : bytes;
+					rest?.update(out);
+					yield out;
+				}
 			} while (at < stop);
+			ended = true;
 		} catch (err) {
 			failed = true;
 			throw err;
@@ -2250,6 +2422,15 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			// Without a token, more than one window: at the read's end, or where its consumer closed it, unless failing.
 			if (!failed && first?.generation === UNVERSIONED && windows.length > 3) {
 				await this.#confirmWindows(path, key, first.title, windows);
+			}
+			// What the read covered names its snapshot once the read reached its stop and its check passed.
+			if (!failed && ended && cover && first) {
+				cover.items.push(
+					rest
+						? { kind: "r", at: cover.from, digest: rest.digest("hex") }
+						: { kind: "v", at: 0, digest: first.generation },
+				);
+				cover.complete = true;
 			}
 		}
 	}
@@ -2268,6 +2449,41 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			true,
 		);
 		if (Number(held) !== 1) throw new SessionReadConflictError(path);
+	}
+
+	/**
+	 * {@link SessionStorageBackend.readCover}: {@link READ_COVER_SCRIPT}, one script whose server takes the SHA-1 of
+	 * the session's first `headBytes` bytes and of its bytes from `fromByte` on, the items a {@link readChunks} with
+	 * no limit covers; with `byRevision`, while a generation names the session, that generation alone (a `"v"` item).
+	 */
+	async readCover(
+		path: string,
+		fromByte: number,
+		headBytes: number,
+		byRevision?: boolean,
+	): Promise<(SessionStoredCover & { mtimeMs: number }) | null> {
+		const from = Math.max(0, Math.trunc(fromByte));
+		const head = Math.max(0, Math.trunc(headBytes));
+		const reply = await this.#evalRead(
+			READ_COVER_SCRIPT,
+			[this.#fileKey(path), this.#metaKey(), this.#titleMetaKey(), this.#generationKey()],
+			[path, String(from), String(head), byRevision ? "1" : ""],
+			true,
+		);
+		if (!Array.isArray(reply)) return null;
+		const items: SessionCoverItem[] = [];
+		if (typeof reply[5] === "string" && reply[5] !== "") {
+			items.push({ kind: "v", at: 0, digest: reply[5] });
+		} else {
+			if (head > 0) items.push({ kind: "h", at: 0, digest: String(reply[3]) });
+			items.push({ kind: "r", at: from, digest: String(reply[4]) });
+		}
+		return {
+			size: Number(reply[0]),
+			mtimeMs: storedMtime(reply[2], Date.now()),
+			title: decodeTitleMeta(reply[1]),
+			items,
+		};
 	}
 
 	/**

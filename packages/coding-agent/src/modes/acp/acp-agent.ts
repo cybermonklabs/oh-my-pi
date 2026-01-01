@@ -65,6 +65,7 @@ import { loadAllExtensions } from "../../modes/components/extensions/state-manag
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
+import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import type { AgentSessionDisposeOptions } from "../../session/agent-session-types";
@@ -418,6 +419,8 @@ type ManagedSessionRecord = {
 	liveMessageProgress: { textEmitted: boolean; thoughtEmitted: boolean } | undefined;
 	toolArgsById: Map<string, unknown>;
 	extensionsConfigured: boolean;
+	/** Removes this session's reviver factory from the lifecycle's reclaim checks; set by `#configureExtensions`. */
+	removeReviverFactory: (() => void) | undefined;
 	// Capture at registration, independently of prompt turns. Delivery opens
 	// after the bootstrap guard or a client prompt proves the session is known.
 	lifetimeUnsubscribe: (() => void) | undefined;
@@ -2078,6 +2081,7 @@ export class AcpAgent implements Agent {
 			liveMessageProgress: undefined,
 			toolArgsById: new Map(),
 			extensionsConfigured: false,
+			removeReviverFactory: undefined,
 			closedError: undefined,
 			promptEventHandlers: new Set(),
 			pendingPromptDispatches: [],
@@ -3376,6 +3380,30 @@ export class AcpAgent implements Agent {
 			});
 		}
 
+		// ACP hosts several concurrent top-level sessions in one process, so it
+		// never installs one process-global persisted-subagent reviver factory
+		// (see main.ts's non-ACP bootstrap comment) — a single factory bound to
+		// one session's auth/model/settings would clobber every other session's
+		// cold revives. Build a reviver scoped to just this session instead. The
+		// lifecycle asks it, with every other session's, before a spawn reclaims
+		// a parked agent's id, so no spawn takes the id of an agent a session can
+		// revive; disposing the session removes it.
+		const reviverFactory = createPersistedSubagentReviverFactory({
+			session: record.session,
+			authStorage: record.session.modelRegistry.authStorage,
+			modelRegistry: record.session.modelRegistry,
+			settings: record.session.settings,
+			enableLsp: cfgTaskEnableLsp.get(record.session.settings) !== false,
+			// MCP servers here belong to the ACP client (`#configureMcpServers`,
+			// which may run after this point), never to workspace `.mcp.json`.
+			mcpManager: () => record.mcpManager,
+		});
+		record.removeReviverFactory?.();
+		record.removeReviverFactory = AgentLifecycleManager.global().addSessionReviverFactory(
+			reviverFactory,
+			`the reviver factory of ACP session ${record.protocolSessionId}`,
+		);
+
 		const extensionRunner = record.session.extensionRunner;
 		if (!extensionRunner) {
 			record.extensionsConfigured = true;
@@ -3387,25 +3415,10 @@ export class AcpAgent implements Agent {
 		// dispatches through the runner, which holds it until startup discovery
 		// below has rebuilt the prompt — the same hold `initializeExtensions`
 		// (runtime-init.ts) uses for print/RPC.
-		// ACP hosts several concurrent top-level sessions in one process, so it
-		// never installs one process-global persisted-subagent reviver factory
-		// (see main.ts's non-ACP bootstrap comment) — a single factory bound to
-		// one session's auth/model/settings would clobber every other session's
-		// cold revives. Build a reviver scoped to just this session instead, and
-		// require the agents actions to resolve through this session's own
-		// registry family so one ACP connection's sessions can never inspect,
-		// revive, or message another's agent.
+		// The agents actions revive through this session's own reviver and resolve
+		// through this session's own registry family, so one ACP connection's
+		// sessions can never inspect, revive, or message another's agent.
 		const scopeAgentId = record.session.getAgentId() ?? MAIN_AGENT_ID;
-		const reviverFactory = createPersistedSubagentReviverFactory({
-			session: record.session,
-			authStorage: record.session.modelRegistry.authStorage,
-			modelRegistry: record.session.modelRegistry,
-			settings: record.session.settings,
-			enableLsp: cfgTaskEnableLsp.get(record.session.settings) !== false,
-			// MCP servers here belong to the ACP client (`#configureMcpServers`,
-			// which may run after this point), never to workspace `.mcp.json`.
-			mcpManager: () => record.mcpManager,
-		});
 		const agentIdleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(record.session.settings)) || 0);
 
 		extensionRunner.initialize(
@@ -3670,6 +3683,8 @@ export class AcpAgent implements Agent {
 	async #disposeSessionRecord(record: ManagedSessionRecord, options: AgentSessionDisposeOptions): Promise<void> {
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
+		record.removeReviverFactory?.();
+		record.removeReviverFactory = undefined;
 		record.pendingCompactionNotifications = undefined;
 		if (record.mcpManager) {
 			try {

@@ -112,11 +112,17 @@ import {
 import { storedPromptOfEntry } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { isUsageWindowBoundary, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
+import { getLatestTodoPhasesFromEntries, todoHudReadingOf, todoReducer } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import {
-	getLatestTodoPhasesFromEntries,
-	getTodoHudVisibility,
-	todoReducer,
-} from "@oh-my-pi/pi-coding-agent/tools/todo";
+	parseLifecycleEvent,
+	VIBE_LIFECYCLE_CUSTOM_TYPE,
+	type VibeBranchWorker,
+	type VibeLifecycleAnswer,
+	type VibeLifecycleScope,
+	type VibeSpawnLifecycleEvent,
+	type VibeTombstoneReason,
+	vibeLifecycleReducer,
+} from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
 import { cloneJsonTree, structuredCloneDeep } from "@oh-my-pi/pi-utils";
 import { branchTimeReducer, branchTimesFullRead, branchTimesInWindow } from "./session-reducers-extension";
 
@@ -156,6 +162,94 @@ export interface ReducerCase {
 }
 
 const one = () => ({ "": undefined });
+
+/** Phases no generator writes: a HUD reading for them names no snapshot. */
+const OTHER_TODO_PHASES = [{ name: "never written", tasks: [{ content: "never", status: "pending" as const }] }];
+
+/** The Vibe owner scopes `entries`' lifecycle records name, and one no record names. */
+function vibeScopesOf(entries: readonly SessionEntry[]): VibeLifecycleScope[] {
+	const scopes = new Map<string, VibeLifecycleScope>([['["never",""]', { ownerId: "never", parentSessionId: "" }]]);
+	for (const entry of entries) {
+		if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
+		const event = parseLifecycleEvent(entry.data);
+		if (event) scopes.set(JSON.stringify([event.ownerId, event.parentSessionId]), event);
+	}
+	return [...scopes.values()].map(({ ownerId, parentSessionId }) => ({ ownerId, parentSessionId }));
+}
+
+/** A Vibe lifecycle answer in the shape {@link vibeReadersAnswer} gives. */
+export function vibeAnswerShape(answer: VibeLifecycleAnswer) {
+	return {
+		ids: answer.ids,
+		spawns: Object.fromEntries(answer.spawns),
+		tombstones: [...answer.tombstones],
+		onBranch: answer.onBranch,
+	};
+}
+
+/**
+ * The answer of the readers `core.vibe-lifecycle` replaced, over every entry of the session and its branch, as they
+ * read it: `#persistedIds` (ids in the order of their first record), the Vibe restore's walk of every entry (spawns,
+ * and tombstones in its Map's insertion order) and its walk of the branch (candidates in its Map's insertion order).
+ */
+export function vibeReadersAnswer(
+	entries: readonly SessionEntry[],
+	branch: readonly SessionEntry[],
+	scope: VibeLifecycleScope,
+): ReturnType<typeof vibeAnswerShape> {
+	const ids = new Set<string>();
+	const spawns = new Map<string, VibeSpawnLifecycleEvent>();
+	const tombstones = new Map<string, VibeTombstoneReason>();
+	for (const entry of entries) {
+		if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
+		const event = parseLifecycleEvent(entry.data);
+		if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
+		ids.add(event.id);
+		if (event.action === "spawn") spawns.set(event.id, event);
+		else if (event.action === "tombstone") tombstones.set(event.id, event.reason);
+		else if (event.action === "tombstone-revoked" && tombstones.get(event.id) === "mode-exit") {
+			tombstones.delete(event.id);
+		}
+	}
+	const candidates = new Map<string, VibeBranchWorker>();
+	for (const entry of branch) {
+		if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
+		const event = parseLifecycleEvent(entry.data);
+		if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
+		const eventTime = Date.parse(entry.timestamp);
+		if (event.action === "spawn") {
+			candidates.set(event.id, {
+				spawn: event,
+				turnCount: 0,
+				lastActivityAt: Number.isFinite(eventTime) ? eventTime : event.createdAt,
+				inFlight: false,
+			});
+			continue;
+		}
+		const candidate = candidates.get(event.id);
+		if (!candidate) continue;
+		candidate.lastActivityAt = Number.isFinite(eventTime) ? eventTime : candidate.lastActivityAt;
+		if (event.action === "turn-started" && event.turn >= candidate.turnCount) {
+			candidate.turnCount = event.turn;
+			candidate.inFlight = true;
+		} else if (event.action === "turn-settled" && event.turn >= candidate.turnCount) {
+			candidate.turnCount = event.turn;
+			candidate.inFlight = false;
+		} else if (event.action === "tombstone") {
+			candidate.tombstoneReason = event.reason;
+		} else if (event.action === "tombstone-revoked" && candidate.tombstoneReason === "mode-exit") {
+			candidate.tombstoneReason = undefined;
+		}
+	}
+	return {
+		ids: [...ids],
+		spawns: Object.fromEntries(spawns),
+		tombstones: [...tombstones],
+		onBranch: [...candidates.values()].map(({ tombstoneReason, ...candidate }) =>
+			tombstoneReason === undefined ? candidate : { ...candidate, tombstoneReason },
+		),
+	};
+}
 
 /** `forEachActiveModelUsage` of session-stats.ts, as the usage reducer replaced it. */
 export function activeModelUsage(branch: readonly SessionEntry[]): Usage[] {
@@ -330,12 +424,23 @@ const CASES: readonly ReducerCase[] = [
 	},
 	{
 		reducer: todoReducer as unknown as AnySessionReducer,
-		queries: one,
-		reference: ({ path }) => {
+		// The HUD reads for the phases it holds: the restored list (named or not) and phases that are not the list.
+		queries: ({ path }) => ({
+			"": undefined,
+			held: getLatestTodoPhasesFromEntries([...path]),
+			other: OTHER_TODO_PHASES,
+		}),
+		reference: ({ path }, name) => {
 			const phases = getLatestTodoPhasesFromEntries([...path]);
-			return { phases, hud: getTodoHudVisibility([...path], phases) };
+			return { phases, ...todoHudReadingOf(path, name === "other" ? OTHER_TODO_PHASES : phases) };
 		},
 		project: answer => answer,
+	},
+	{
+		reducer: vibeLifecycleReducer as unknown as AnySessionReducer,
+		queries: ({ all }) => Object.fromEntries(vibeScopesOf(all).map(scope => [JSON.stringify(scope), scope])),
+		reference: ({ all, path }, name) => vibeReadersAnswer(all, path, JSON.parse(name) as VibeLifecycleScope),
+		project: (answer: VibeLifecycleAnswer) => vibeAnswerShape(answer),
 	},
 	{
 		reducer: recallReducer as unknown as AnySessionReducer,

@@ -52,7 +52,17 @@ describe("session store harness: areas of a read", () => {
 describe("session store harness: rows and part reads by area and phase", () => {
 	const rangeRead = `SELECT path, byte_len FROM "public".omp_session_files WHERE path COLLATE "C" >= $1 AND path COLLATE "C" < $2`;
 	const idRead = `SELECT path FROM "public".omp_session_files_ids WHERE session_id = $1`;
-	const chunkRead = `SELECT start_offset, content FROM "public".omp_session_files_parts WHERE path = $1 ORDER BY start_offset`;
+	const pageWhole =
+		"start_offset >= CAST($1 AS bigint) AND start_offset + octet_length(content) <= CAST($2 AS bigint)";
+	const chunkRead =
+		`SELECT start_offset, octet_length(content) AS len, CASE WHEN ${pageWhole} THEN content END AS content, ` +
+		`CASE WHEN ${pageWhole} THEN NULL ELSE substr(convert_to(content, 'UTF8'), ` +
+		`CAST(greatest(CAST($1 AS bigint), start_offset) - start_offset + 1 AS integer), ` +
+		`CAST(CAST($2 AS bigint) - greatest(CAST($1 AS bigint), start_offset) AS integer)) END AS bytes ` +
+		`FROM "public".omp_session_files_parts WHERE path = $3 AND start_offset >= CAST($4 AS bigint) ` +
+		`AND start_offset < CAST($5 AS bigint) AND (start_offset = CAST($4 AS bigint) ` +
+		`OR start_offset + octet_length(content) <= CAST($1 AS bigint) + 12582912) ` +
+		`ORDER BY start_offset`;
 
 	it("splits rows of omp_session_files by area, before and during the turn", () => {
 		const tally = new RowOwnerTally(roleDir);
