@@ -101,8 +101,8 @@ async function warmEval(evalTool: EvalTool, language: "js" | "py"): Promise<void
 	await evalTool.execute("warmup", { language, code: "print('ready')", timeout: 0 });
 }
 
-// Real Python kernels only under PI_PYTHON_INTEGRATION=1, like the other real-kernel suites.
-const PYTHON_INTEGRATION = Bun.env.PI_PYTHON_INTEGRATION === "1";
+// Real Python kernels only under PI_TEST_PYTHON_INTEGRATION=1, like the other real-kernel suites.
+const PYTHON_INTEGRATION = Bun.env.PI_TEST_PYTHON_INTEGRATION === "1";
 
 describe("eval delegated session tools", () => {
 	for (const language of ["js", "py"] as const) {

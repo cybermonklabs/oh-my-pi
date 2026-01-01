@@ -51,8 +51,8 @@ function makeSession(): ToolSession {
 	};
 }
 
-// Real Python kernels only under PI_PYTHON_INTEGRATION=1, like the other real-kernel suites.
-const PYTHON_INTEGRATION = Bun.env.PI_PYTHON_INTEGRATION === "1";
+// Real Python kernels only under PI_TEST_PYTHON_INTEGRATION=1, like the other real-kernel suites.
+const PYTHON_INTEGRATION = Bun.env.PI_TEST_PYTHON_INTEGRATION === "1";
 
 const CELLS = {
 	js: [

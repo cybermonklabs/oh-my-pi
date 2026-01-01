@@ -53,9 +53,10 @@
 #   - pi-builtins under nextest's default profile, with the tree's own .config/nextest.toml, as
 #     the runner's user and as root;
 #   - the rest of the root workspace under nextest, in 2 partitions, as both users;
-#   - TypeScript: natives, utils, scripts/ci-release-publish.test.ts and mnemopi --isolate in one
-#     job; coding-agent --isolate over 10 shards by file; check:ts. The host addon they load is
-#     built once, in the natives job.
+#   - TypeScript: natives, utils, scripts/ci-release-publish.test.ts, scripts/test-env.test.ts (the
+#     test preload's environment and its name census) and mnemopi --isolate in one job;
+#     coding-agent --isolate over 10 shards by file; check:ts. The host addon they load is built
+#     once, in the natives job.
 #   - the Rust tests under Bazel (`bazel test //crates/...` with the known-failure gate, the other
 #     cargo workspaces, sdk/rust/omp-rpc among them, and the tests only macOS can run): the
 #     rust-test and rust-test-macos jobs call .github/workflows/sami-rust-test.yml, one for each of
@@ -66,7 +67,10 @@
 #     result; a drift fails rust_test's row.
 #   - macOS and Windows: platform-checks.yml (the fork's platform checks, a called workflow) builds
 #     pi-shell's tests once per platform on macos-15 and windows-2025 and runs them under nextest;
-#     the summary reads its own report (pc-report) as one unit per platform.
+#     the summary reads its own report (pc-report) as one unit per platform. The Windows row has a
+#     second unit, the windows-ts job: `bun test` on windows-2025 of the TypeScript file that runs
+#     only there, packages/utils/test/temp-remove.test.ts (.github/sami-checks/ts-windows.sh); a
+#     case that skipped itself there reads UNKNOWN.
 #   - clippy: cargo clippy --tests --no-deps --keep-going --message-format=json -- --cap-lints warn of
 #     pi-shell, pi-vcs, pi-vfs, pi-walker, pi-builtins and pi-natives, one unit per crate, then each
 #     crate again with an unused import planted as its control (.github/sami-checks/clippy.sh). A
@@ -1132,6 +1136,45 @@ jobs:
       # check stops them, so the macOS row must read UNKNOWN.
       skip_bash_install: ${{ needs.plan.outputs.silent == 'macos-bash' }}
 
+  windows-ts:
+    # Windows, beside the platform checks: the TypeScript file that runs only there
+    # (packages/utils/test/temp-remove.test.ts skips itself on every other platform), one unit of the
+    # Windows row (sc.py WINDOWS_TS). sc.py bun-only-here reads its JUnit report and bun's summary
+    # line; a skipped case reads UNKNOWN, since the file then did not run where it must.
+    name: Windows TypeScript
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'windows-ts')
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+          sparse-checkout: .github/sami-checks
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: bun install
+        working-directory: tree
+        run: bun install --frozen-lockfile
+      - name: Tests
+        run: bash tool/.github/sami-checks/ts-windows.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && needs.plan.outputs.silent != 'windows-ts' }}
+        with:
+          name: sc-res-windows-ts
+          path: sc/res/
+          retention-days: 14
+
   clippy:
     name: clippy
     needs: plan
@@ -1185,7 +1228,7 @@ jobs:
     # rust-test, rust-test-macos and rust-test-drift are here so that the summary runs last and
     # reads their results (SC_RUST_TESTS).
     needs: [plan, tools, build, natives, set, builtins, workspace, ts-small, ts-ca, checkts, skip-forms,
-            platforms, clippy, gvisor, docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, subagent-memory,
+            platforms, windows-ts, clippy, gvisor, docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, subagent-memory,
             seed-linux, seed-macos, rust-test, rust-test-macos, rust-test-drift, rust-test-cold, rust-test-compare]
     if: ${{ always() && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
