@@ -265,6 +265,18 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		}
 		case "todo_auto_clear":
 			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries: [] })];
+		case "notice":
+			// The session names a Bash result it could not save in an error notice from the source "bash"
+			// (`describeLostBashResult`). An ACP client has no other way to learn of it, so it goes to the client as a
+			// message of its own. Other notices stay off the wire, as before.
+			if (event.level !== "error" || event.source !== "bash") return [];
+			return [
+				toSessionNotification(sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: event.message },
+					messageId: crypto.randomUUID(),
+				}),
+			];
 		default:
 			return [];
 	}

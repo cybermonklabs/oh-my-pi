@@ -414,7 +414,7 @@ export class ExtensionUiController {
 					failuresAfterCommit: failedAfterCommit,
 				});
 				if (result.cancelled) {
-					return { cancelled: true };
+					return { cancelled: true, lostBashResult: result.lostBashResult };
 				}
 
 				try {
@@ -697,7 +697,7 @@ export class ExtensionUiController {
 					failuresAfterCommit: failedAfterCommit,
 				});
 				if (result.cancelled) {
-					return { cancelled: true };
+					return { cancelled: true, lostBashResult: result.lostBashResult };
 				}
 
 				try {

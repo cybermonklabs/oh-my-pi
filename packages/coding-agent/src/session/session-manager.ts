@@ -2983,6 +2983,17 @@ export class ForkSourceNotFoundError extends Error {
 }
 
 /**
+ * Thrown when the store refuses an entry before it records any of it: nothing of the entry was written, so the
+ * caller may append it again.
+ */
+export class SessionEntryRefusedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SessionEntryRefusedError";
+	}
+}
+
+/**
  * What {@link SessionManager.createWithSessionId} did with a launcher-chosen id. Only `created`
  * wrote anything.
  * - `held`: a stored session already holds the id.
@@ -13629,6 +13640,20 @@ export class SessionManager {
 		return this.#diskFailure !== undefined;
 	}
 
+	/**
+	 * Whether storage has confirmed the entry `entryId`: the durable frontier covers it. It answers from the frontier
+	 * alone, so an entry the frontier does not cover answers false: one a latched failure left in memory
+	 * ({@link hasPersistenceFailure}) until a flush or a rewrite stores it, and one never written.
+	 */
+	isEntryStored(entryId: string): boolean {
+		const durable = this.#durable;
+		if (durable?.generation !== this.#entriesGeneration || !this.#index.get(entryId)) return false;
+		for (let index = this.#entries.length - 1; index >= durable.confirmed; index--) {
+			if (this.#entries[index]!.id === entryId) return false;
+		}
+		return true;
+	}
+
 	getArtifactsDir(): string | null {
 		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager.dir;
 		return artifactsDirectoryFor(this.#sessionFile);
@@ -14187,7 +14212,10 @@ export class SessionManager {
 		parentId: string | null,
 		options?: { preserveActiveLeaf?: boolean },
 	): string {
-		if (parentId !== null && !this.#index.has(parentId)) throw new Error(`Entry ${parentId} not found`);
+		// Before anything of the entry is recorded: the caller may append it again.
+		if (parentId !== null && !this.#index.has(parentId)) {
+			throw new SessionEntryRefusedError(`Entry ${parentId} not found`);
+		}
 		const activeLeafId = this.#index.leafId();
 		const entry: SessionMessageEntry = {
 			type: "message",

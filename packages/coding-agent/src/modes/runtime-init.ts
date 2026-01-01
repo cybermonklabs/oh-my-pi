@@ -567,7 +567,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 								summarize: navOptions?.summarize,
 								...reporting,
 							});
-							return { cancelled: result.cancelled };
+							return { cancelled: result.cancelled, lostBashResult: result.lostBashResult };
 						},
 						{ detachesRun: false },
 					),

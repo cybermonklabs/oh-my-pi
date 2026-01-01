@@ -113,6 +113,7 @@ import {
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
 import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
+import { formatPersistenceFailure } from "../persistence-failure";
 import { createExtensionAgentActions } from "../runtime-init";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
@@ -433,6 +434,14 @@ type ManagedSessionRecord = {
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingCompactionNotifications: AcpCompactionNotification[] | undefined;
+	/** Error messages the session reported outside a prompt turn before delivery opened (see #deliverSessionNotice). */
+	pendingSessionNotices: string[] | undefined;
+	/** The deliveries of those messages still in flight: a close answers after them. */
+	noticeDeliveries: Set<Promise<void>>;
+	/** Forwards the session journal's write failures to the client; ends once the session's disposal settles. */
+	persistenceErrorUnsubscribe: (() => void) | undefined;
+	/** The session is being disposed: of its lifetime events, only its error notices still go to the client. */
+	disposing: boolean;
 	closedError: RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
 	extensionUserMessageTasks: Set<Promise<void>>;
@@ -1223,6 +1232,8 @@ export class AcpAgent implements Agent {
 		if (!record) {
 			return {};
 		}
+		// The client named the session, so it knows it: what its teardown reports needs no bootstrap guard.
+		this.#activateLifetimeUpdates(record);
 		await this.#closeManagedSession(params.sessionId, record);
 		return {};
 	}
@@ -2075,6 +2086,10 @@ export class AcpAgent implements Agent {
 				this.#handleLifetimeEvent(record, event);
 			});
 			record.lifetimeUnsubscribe = unsubscribeEvents;
+			// The terminal and an RPC client hear the journal's write failures from the same observer.
+			record.persistenceErrorUnsubscribe = session.sessionManager.onPersistenceError(error => {
+				this.#deliverSessionNotice(record, formatPersistenceFailure(error));
+			});
 			await this.#configureExtensions(record);
 			await this.#configureMcpServers(record, mcpServers);
 			this.#sessions.set(record.protocolSessionId, record);
@@ -2114,10 +2129,26 @@ export class AcpAgent implements Agent {
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingCompactionNotifications: undefined,
+			pendingSessionNotices: undefined,
+			noticeDeliveries: new Set(),
+			persistenceErrorUnsubscribe: undefined,
+			disposing: false,
 		};
 	}
 
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
+		if (event.type === "notice") {
+			// A Bash result the session could not save (`describeLostBashResult`). While a prompt turn is live its own
+			// subscription maps it (see the event mapper's notice arm); outside one, and at the session's close, only
+			// this subscription is left to tell the client.
+			const promptTurn = record.promptTurn;
+			const turnMapsIt = promptTurn !== undefined && !promptTurn.settled && !promptTurn.cancelRequested;
+			if (event.level === "error" && event.source === "bash" && !turnMapsIt) {
+				this.#deliverSessionNotice(record, event.message);
+			}
+			return;
+		}
+		if (record.disposing) return;
 		const sessionId = record.protocolSessionId;
 		let notification: AcpCompactionNotification;
 		if (event.type === "auto_compaction_start") {
@@ -2167,6 +2198,34 @@ export class AcpAgent implements Agent {
 		const pending = record.pendingCompactionNotifications;
 		record.pendingCompactionNotifications = undefined;
 		for (const notification of pending ?? []) this.#deliverCompactionNotification(record, notification);
+		const notices = record.pendingSessionNotices;
+		record.pendingSessionNotices = undefined;
+		for (const text of notices ?? []) this.#deliverSessionNotice(record, text);
+	}
+
+	/**
+	 * Sends `text`, an error the session reported outside a prompt turn, to the client as a message of its own: a Bash
+	 * result it could not save, or a write its journal failed. Held until the client knows the session (see
+	 * {@link #activateLifetimeUpdates}); nothing is sent once the connection is gone.
+	 */
+	#deliverSessionNotice(record: ManagedSessionRecord, text: string): void {
+		if (this.#connection.signal.aborted) return;
+		if (!record.lifetimeUpdatesReady) {
+			(record.pendingSessionNotices ??= []).push(text);
+			return;
+		}
+		const delivery = this.#connection.sessionUpdate({
+			sessionId: record.protocolSessionId,
+			update: {
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text },
+				messageId: crypto.randomUUID(),
+			},
+		});
+		this.#trackLifetimeDelivery(record, "notice", delivery);
+		const settled = delivery.catch(() => undefined);
+		record.noticeDeliveries.add(settled);
+		void settled.then(() => record.noticeDeliveries.delete(settled));
 	}
 
 	#trackLifetimeDelivery(record: ManagedSessionRecord, eventType: string, delivery: Promise<void>): void {
@@ -3609,7 +3668,7 @@ export class AcpAgent implements Agent {
 							summarize: options?.summarize,
 							failuresAfterCommit,
 						});
-						return { cancelled: result.cancelled };
+						return { cancelled: result.cancelled, lostBashResult: result.lostBashResult };
 					}),
 				switchSession: sessionPath =>
 					this.#reportingFailuresAfterCommit(record, async failuresAfterCommit => {
@@ -3780,7 +3839,10 @@ export class AcpAgent implements Agent {
 	}
 
 	async #disposeSessionRecord(record: ManagedSessionRecord, options: AgentSessionDisposeOptions): Promise<void> {
-		record.lifetimeUnsubscribe?.();
+		// The disposal can still name a Bash result it could not save, or a write its journal failed: the lifetime
+		// subscription and the journal's failure observer stay until it settles, and the close answers after they
+		// reached the client. Every other lifetime event stops here.
+		record.disposing = true;
 		record.commandMetadataUnsubscribe?.();
 		record.removeReviverFactory?.();
 		record.removeReviverFactory = undefined;
@@ -3797,6 +3859,10 @@ export class AcpAgent implements Agent {
 			await record.session.dispose(options);
 		} catch (error) {
 			logger.warn("Failed to dispose ACP session", { error });
+		} finally {
+			record.lifetimeUnsubscribe?.();
+			record.persistenceErrorUnsubscribe?.();
+			await Promise.all(record.noticeDeliveries);
 		}
 	}
 
