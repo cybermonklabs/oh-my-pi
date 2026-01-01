@@ -186,6 +186,11 @@ const NON_WHITESPACE_RE = /\S/;
 const USAGE_PREFLIGHT_BLOCKED_PREFIX = "Usage preflight blocked:";
 /** A saga's `finalError` when its wait was cancelled, and the reason on the record a user stop ends its turn with. */
 export const RETRY_CANCELLED = "Retry cancelled";
+/**
+ * `notice` source of a warning that the end of a retry could not save a record of the turn (the failed turn, the
+ * user's stop); the non-interactive modes write these to stderr too.
+ */
+export const RETRY_NOTICE_SOURCE = "retry";
 /** Why a retry's continuation that claimed nothing ended its attempt (its `completed` outcome). */
 const CONTINUATION_ENDED_WITHOUT_RUN = "The retry's continuation ended without starting a run";
 /** How many runs with evidence the ownership's pre-send check remembers. */
@@ -1591,8 +1596,9 @@ export class TurnRecovery {
 			}),
 		);
 		// An awaiter of the close waits for its publication: the stamps write and the release run on, and only the
-		// session's idle wait waits for them ({@link waitForSagaEndWrites}).
-		return end.published;
+		// session's idle wait waits for them ({@link waitForSagaEndWrites}). A failure the end told the user of does not
+		// stop the awaiter's route: it goes on to its terminal step.
+		return end.routed;
 	}
 
 	/**
@@ -1795,7 +1801,9 @@ export class TurnRecovery {
 	 * publication, which settles as the `auto_retry_end` is out, not when the stamps write ends. With `message`, only
 	 * the retry that reply answered. The answer's own handling publishes it where a retry's success closes (after the
 	 * reply's persistence and serving notices); a newer failure awaits it before it counts an attempt of its own, so this
-	 * `auto_retry_end` comes before that retry's `auto_retry_start`, and a slow stamps write holds back neither.
+	 * `auto_retry_end` comes before that retry's `auto_retry_start`, and a slow stamps write holds back neither. A failure
+	 * of the end, a failed read of the stored branch included, rejects the publication and never throws here, so the
+	 * `catch` each caller chains gets it.
 	 */
 	publishAnsweredRetry(message?: AssistantMessage): Promise<void> {
 		const answered = this.#answeredRetry;
@@ -2185,11 +2193,8 @@ export class TurnRecovery {
 			timestamp: Date.now(),
 		};
 		this.#host.agent.appendMessage(reminder);
-		void this.#recordContinueReminder(turn, previous, reminder).catch(error =>
-			logger.warn("Failed to record a continue reminder in the session", {
-				error: error instanceof Error ? error.message : String(error),
-			}),
-		);
+		// A reminder that cannot be written is named to the user: a session rebuilt from the file lacks it.
+		void this.#recordContinueReminder(turn, previous, reminder).catch(error => this.#reportUnsavedReminder(error));
 	}
 
 	/**
@@ -2483,42 +2488,98 @@ export class TurnRecovery {
 	 * (a full disk, an unwritable transcript) still ends the saga before its
 	 * error propagates. Left pending, `retryPromise` keeps the in-flight prompt
 	 * waiting for a retry that never runs: the session reports streaming for
-	 * good and queues every later message as a steer that never drains.
+	 * good and queues every later message as a steer that never drains. The
+	 * reads of where the stored branch ends are under the same `try`: when one
+	 * throws, the close writes no failed turn whose place depends on that end
+	 * (the user's stop is written still: Esc is durable), still publishes
+	 * `auto_retry_end` and releases the saga, tells the user what it did not
+	 * save ({@link #reportUnreadBranchEnd}), and `published` rejects with the
+	 * read's error. So nothing here throws synchronously.
 	 */
 	#endTakenSaga(
 		saga: { pendingRetryErrors: PendingRetryError[]; release: () => void },
 		close: SagaClose,
 		keptTurns?: AssistantMessage[],
-	): { published: Promise<void>; done: Promise<void> } {
+	): { published: Promise<void>; routed: Promise<void>; done: Promise<void> } {
 		const published = Promise.withResolvers<void>();
 		// A caller that awaits only `done` still gets a failed publication through it.
 		published.promise.catch(() => {});
-		// Where the stored branch ended when this close was taken, read before its first await. A close delayed past
-		// a newer turn's input writes its failure nowhere: appended then, it sits after that input and reads as the
-		// newer turn's outcome. The failure still reaches its reader through `auto_retry_end`, the kept failure and
-		// the task result (OpenAI-family review of 9bf9797e, P2).
-		const branchEnd = storedLastMessage(this.#host.sessionManager)?.entryId;
+		// What the route that closed the saga awaits: the publication, short of the failures the user is told of here
+		// (an unread branch end, an unsaved stop). The route goes on past those to its terminal step.
+		const routed = Promise.withResolvers<void>();
+		routed.promise.catch(() => {});
 		const done = (async () => {
 			try {
+				// Where the stored branch ended when this close was taken, read before the first await below. A close
+				// delayed past a newer turn's input writes its failure nowhere: appended then, it sits after that input
+				// and reads as the newer turn's outcome. The failure still reaches its reader through `auto_retry_end`,
+				// the kept failure and the task result (OpenAI-family review of 9bf9797e, P2). A read that throws (a
+				// session read from its newest compaction on whose resume record no longer holds, a storage failure)
+				// leaves no end to check a write against, so the failed turn that needs one is not written.
+				let branchEnd: string | undefined;
+				let readFailure: { error: unknown } | undefined;
+				try {
+					branchEnd = storedLastMessage(this.#host.sessionManager)?.entryId;
+				} catch (error) {
+					readFailure = { error };
+				}
+				// Each failed turn this close did not write because it could not read the branch end: the user is told.
+				const unwritten: AssistantMessage[] = [];
+				// A failed turn's check, just before its append, that the branch still ends where it did above. A
+				// check that cannot read the end refuses the write as the first read does, and counts as that failed
+				// read: the turn is named to the user.
+				const endUnmoved = (turn: AssistantMessage) => (): boolean => {
+					if (!readFailure) {
+						try {
+							return storedLastMessage(this.#host.sessionManager)?.entryId === branchEnd;
+						} catch (error) {
+							readFailure = { error };
+						}
+					}
+					unwritten.push(turn);
+					return false;
+				};
 				let retryErrors: RetryErrorUpdate[] | undefined;
 				let stampsWritten: Promise<void> | undefined;
 				// A record write that throws still lets the end go out: its error is thrown after the publication.
 				let recordFailure: { error: unknown } | undefined;
+				let stopFailure: { error: unknown } | undefined;
 				try {
-					// A cancellation's records (the failed attempt and the abort that ends it) obey the same rule as
-					// the terminal turn: a close delayed past a newer turn's input writes neither, or the old
-					// cancellation becomes that turn's last outcome (Anthropic-family review of 53c06bfe's P2 fix).
+					// A cancellation's records (the failed attempt and the abort that ends it) are the user's stop,
+					// which is durable: they end the turn for `omp --restore` too, so a read of the branch end that
+					// fails does not hold them back. Their check reads the end in the same synchronous block as the
+					// read above, so it finds a newer turn's input only where that read did; a stop that cannot be
+					// written is reported (Anthropic-family review of 53c06bfe's P2 fix).
 					if (close.stopRecord) {
-						await this.#recordStoppedTurn(
-							close.stopRecord,
-							() => storedLastMessage(this.#host.sessionManager)?.entryId === branchEnd,
-						);
+						try {
+							await this.#recordStoppedTurn(close.stopRecord, () => {
+								if (readFailure) return true;
+								try {
+									return storedLastMessage(this.#host.sessionManager)?.entryId === branchEnd;
+								} catch (error) {
+									logger.warn("A retry stop could not read the end of the stored branch; it is recorded", {
+										error: error instanceof Error ? error.message : String(error),
+									});
+									return true;
+								}
+							});
+						} catch (error) {
+							stopFailure = { error };
+							throw error;
+						}
 					}
-					if (close.record?.terminalTurn) {
-						await this.#persistTerminalEmptyErrorTurn(
-							close.record.terminalTurn,
-							() => storedLastMessage(this.#host.sessionManager)?.entryId === branchEnd,
-						);
+					const terminalTurn = close.record?.terminalTurn;
+					if (terminalTurn && !readFailure) {
+						await this.#persistTerminalEmptyErrorTurn(terminalTurn, endUnmoved(terminalTurn));
+					} else if (
+						terminalTurn &&
+						isEmptyErrorTurn(terminalTurn) &&
+						this.#host.persistedAssistantEntryId(terminalTurn) === undefined
+					) {
+						// Not written by this session, and with no end to check an append against: the persistence checks
+						// are not tried, as they read the session too (its index of written turns, rebuilt once an entry
+						// lands outside the session's message writes), and a session that refused the end refuses them.
+						unwritten.push(terminalTurn);
 					}
 					if (close.record?.retryErrors) {
 						const updates = await this.#pendingRetryErrorUpdates(
@@ -2546,12 +2607,25 @@ export class TurnRecovery {
 				} catch (error) {
 					publishFailure = { error };
 				}
-				const failure = publishFailure ?? recordFailure;
+				if (readFailure) {
+					for (const turn of unwritten) this.#unsavedEndTurns.add(turn);
+					await this.#reportUnreadBranchEnd("retry", readFailure.error, unwritten);
+				}
+				if (stopFailure) await this.#reportUnsavedStop(stopFailure.error);
+				const failure = publishFailure ?? readFailure ?? recordFailure;
 				if (failure) published.reject(failure.error);
 				else published.resolve();
+				const unreported = publishFailure ?? (stopFailure ? undefined : recordFailure);
+				if (unreported) routed.reject(unreported.error);
+				else routed.resolve();
 				// A write already started finishes before the release, whatever the publication did.
 				await stampsWritten;
 				if (failure) throw failure.error;
+			} catch (error) {
+				// Settled above on every path that gets there; this settles them for a throw before it.
+				published.reject(error);
+				routed.reject(error);
+				throw error;
 			} finally {
 				saga.release();
 			}
@@ -2563,7 +2637,84 @@ export class TurnRecovery {
 		);
 		this.#sagaEndWrites.add(pending);
 		void pending.then(() => this.#sagaEndWrites.delete(pending));
-		return { published: published.promise, done };
+		return { published: published.promise, routed: routed.promise, done };
+	}
+
+	/**
+	 * The failed turns an end of a retry left unwritten because it could not read where the stored branch ends, and
+	 * named to the user ({@link #reportUnreadBranchEnd}): the run's terminal writes leave them too
+	 * ({@link persistRunTerminalTurn}).
+	 */
+	readonly #unsavedEndTurns = new WeakSet<AssistantMessage>();
+
+	/**
+	 * A run's terminal write of its failed turn (the session's error tail, and the dead end of a payload rejection a
+	 * compaction could not relieve): writes `message`, a terminal empty error turn, only when the end of the stored
+	 * branch it goes after can be read, as a retry's end writes its failed turn ({@link #endTakenSaga}). A read that
+	 * fails, just before the append, leaves the turn unwritten, and the user is told. A turn a retry's end left
+	 * unwritten for that reason stays so: the user was told then. The end is not compared with an earlier read: this
+	 * run's own writes, still landing in the waits before the append, move it.
+	 */
+	async persistRunTerminalTurn(message: AssistantMessage): Promise<void> {
+		if (this.#unsavedEndTurns.has(message)) return;
+		const read: { failure?: { error: unknown } } = {};
+		await this.#persistTerminalEmptyErrorTurn(message, () => {
+			try {
+				storedLastMessage(this.#host.sessionManager);
+				return true;
+			} catch (error) {
+				read.failure = { error };
+				return false;
+			}
+		});
+		if (read.failure) await this.#reportUnreadBranchEnd("run", read.failure.error, [message]);
+	}
+
+	/**
+	 * Tells the user that the end of a retry, or of the run, could not read where the stored branch ends, and names
+	 * each failed turn it did not write for that reason, with the turn's error.
+	 */
+	async #reportUnreadBranchEnd(
+		ended: "retry" | "run",
+		error: unknown,
+		unwritten: readonly AssistantMessage[],
+	): Promise<void> {
+		const detail = error instanceof Error ? error.message : String(error);
+		const lost = unwritten.map(turn => `the failed turn (${turn.errorMessage || "no error text"})`);
+		logger.warn("An end could not read the end of the stored branch", { ended, error: detail, lost });
+		await this.#warnOfRetryEnd(
+			`The ${ended} ended, but the session could not read the end of its saved conversation (${detail}).` +
+				(lost.length > 0 ? ` So it did not save ${lost.join(" or ")}.` : ""),
+		);
+	}
+
+	/** Tells the user that the reminder continuing a kept failed turn was not written, so a reload lacks it. */
+	async #reportUnsavedReminder(error: unknown): Promise<void> {
+		const detail = error instanceof Error ? error.message : String(error);
+		logger.warn("Failed to record a continue reminder in the session", { error: detail });
+		await this.#warnOfRetryEnd(
+			`The session could not save the reminder to continue the interrupted answer (${detail}). So a reloaded session does not hold it.`,
+		);
+	}
+
+	/** Tells the user that the record of the retry they stopped could not be written, so the turn is not over on disk. */
+	async #reportUnsavedStop(error: unknown): Promise<void> {
+		const detail = error instanceof Error ? error.message : String(error);
+		logger.warn("The record of a stopped retry could not be written", { error: detail });
+		await this.#warnOfRetryEnd(
+			`The retry was stopped, but the session could not save the stop (${detail}). So \`omp --restore\` can still retry the stopped turn.`,
+		);
+	}
+
+	/** A warning about the end of a retry, for the user; one that cannot go out is logged. */
+	async #warnOfRetryEnd(message: string): Promise<void> {
+		try {
+			await this.#host.emitSessionEvent({ type: "notice", level: "warning", source: RETRY_NOTICE_SOURCE, message });
+		} catch (noticeError) {
+			logger.error("Publishing a warning about a retry's end threw", {
+				error: noticeError instanceof Error ? noticeError.message : String(noticeError),
+			});
+		}
 	}
 
 	/**
