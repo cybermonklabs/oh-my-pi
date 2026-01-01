@@ -1972,6 +1972,12 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 		Special::TiedArray(t) => {
 			let keeps = state::UnsetKeeps::AllScoped;
 			state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes(), keeps);
+			// zsh `arrfixenv`: `unset PATH`, and `unset path` with it,
+			// empty the command hash table, as an assignment to either
+			// does. zsh 5.9 runs no pinned command after the unset.
+			if t.scalar() == "PATH" {
+				crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
+			}
 			Ok(())
 		},
 		Special::Mapfile => crate::bash::vm::builtins::zsh_mod_mapfile::unset_whole(ex),

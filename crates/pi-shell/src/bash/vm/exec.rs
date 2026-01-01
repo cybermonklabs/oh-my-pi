@@ -1123,7 +1123,7 @@ fn leave_functions(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, jump: Jump) 
 							| super::callstack::CallKind::Source { .. }
 					)
 			});
-			while state::drop_scope(&mut k.root, cx.store, vp) {}
+			while state::end_scope(&mut k.root, cx.store, vp) {}
 		},
 		Jump::Exit | Jump::Direct | Jump::Errexit => {},
 	}
@@ -2424,7 +2424,7 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 			| FrameKind::NoFork
 			| FrameKind::Script { what: ScriptKind::Trap { .. }, .. }
 	) {
-		state::drop_scope(root, store, vp);
+		state::end_scope(root, store, vp);
 	}
 	if let Some(saved) = zsh_optind
 		&& let Err(err) = super::builtins::zsh_vars::optind_leave(root, store, vp, saved)
@@ -2518,7 +2518,7 @@ pub fn drop_scratch(
 	mut sc: Box<Scratch>,
 ) {
 	if sc.exec.as_ref().is_some_and(|e| e.scoped) {
-		state::drop_scope(root, store, vp);
+		state::end_scope(root, store, vp);
 	}
 	if let Some(io) = sc.io.as_mut() {
 		for s in io.saved.drain(..).rev() {
