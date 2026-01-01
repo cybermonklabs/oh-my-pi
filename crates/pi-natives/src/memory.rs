@@ -25,6 +25,12 @@
 //! an external `Buffer` collected by the JS GC, or edit session buffers
 //! released on close. Each of those calls [`released`], which counts as
 //! finished work, so the freed pages are trimmed in turn.
+//!
+//! The trimmer counts each `malloc_trim` once it returns, and how many of them
+//! released memory ([`read_heap_trim_count`]), so a test that waits out the
+//! quiet period can tell a trim that ran from a thread that only woke.
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use napi_derive::napi;
 
@@ -96,6 +102,31 @@ pub fn native_trim_state() -> Option<NativeTrimState> {
 	#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 	{
 		None
+	}
+}
+
+/// `malloc_trim` calls of the idle trimmer that returned.
+static TRIMS: AtomicU32 = AtomicU32::new(0);
+/// Those of [`TRIMS`] that released memory: glibc returned 1.
+static RELEASING_TRIMS: AtomicU32 = AtomicU32::new(0);
+
+/// What the idle trimmer has done in this process so far.
+#[napi(object)]
+pub struct HeapTrimCount {
+	/// `malloc_trim(0)` calls that returned.
+	pub trims:     u32,
+	/// Those of them that released memory: glibc returned 1, having given
+	/// pages of some arena back to the OS.
+	pub releasing: u32,
+}
+
+/// The idle trimmer's [`HeapTrimCount`], each `malloc_trim` counted after it
+/// returns. Both stay 0 where nothing trims: off Linux with glibc.
+#[napi]
+pub fn read_heap_trim_count() -> HeapTrimCount {
+	HeapTrimCount {
+		trims:     TRIMS.load(Ordering::Acquire),
+		releasing: RELEASING_TRIMS.load(Ordering::Acquire),
 	}
 }
 
@@ -291,8 +322,11 @@ mod allocator {
 	fn release_unused_pages() {
 		// SAFETY: malloc_trim is thread-safe, accepts any padding size, and only
 		// releases free allocator pages; live allocations remain valid.
-		unsafe {
-			libc::malloc_trim(0);
+		let released = unsafe { libc::malloc_trim(0) };
+		// Counted once the call returned, as `read_heap_trim_count` says.
+		super::TRIMS.fetch_add(1, std::sync::atomic::Ordering::Release);
+		if released != 0 {
+			super::RELEASING_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Release);
 		}
 	}
 

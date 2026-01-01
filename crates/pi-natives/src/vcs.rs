@@ -1428,28 +1428,35 @@ pub fn vcs_git_clone<'e>(
 		pi_vcs::git::clone(&url, Path::new(&target), &options, cancel).await
 	})
 }
-/// Detach copied Git metadata.
+/// Detach copied Git metadata. When the copy is a registered worktree of the
+/// source, its registration is deleted under the source's worktree
+/// registration lock: an abort of `signal` ends a wait for it, and
+/// `onNotice` hears what the wait says (see `isoStart`).
 #[napi]
 pub fn vcs_detach_git_dir(
 	worktree_root: String,
 	source_common_dir: String,
 	signal: Option<Unknown>,
+	#[napi(ts_arg_type = "((error: Error | null, notice: string) => void) | undefined | null")]
+	on_notice: Option<napi::threadsafe_function::ThreadsafeFunction<String>>,
 ) -> Promise<String> {
 	let ct = task::CancelToken::new(None, signal);
+	let hooks = crate::iso::wait_hooks(ct.clone(), on_notice);
 	task::blocking_mapped("vcs.detachGitDir", ct, rich_error, canceled_error, move |ct| {
 		if ct.heartbeat().is_err() {
 			return Err(pi_vcs::Error::Canceled);
 		}
-		pi_vcs::git::detach_git_dir(Path::new(&worktree_root), Path::new(&source_common_dir)).map(
-			|v| {
-				match v {
-					core::DetachGitDirResult::NoGit => "no-git",
-					core::DetachGitDirResult::Independent => "independent",
-					core::DetachGitDirResult::Detached => "detached",
-				}
-				.into()
-			},
-		)
+		pi_iso::with_wait_hooks(hooks, || {
+			pi_vcs::git::detach_git_dir(Path::new(&worktree_root), Path::new(&source_common_dir))
+		})
+		.map(|v| {
+			match v {
+				core::DetachGitDirResult::NoGit => "no-git",
+				core::DetachGitDirResult::Independent => "independent",
+				core::DetachGitDirResult::Detached => "detached",
+			}
+			.into()
+		})
 	})
 }
 /// Join patch fragments.
