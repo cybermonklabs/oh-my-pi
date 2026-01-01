@@ -1707,13 +1707,14 @@ describe("a queued Bash result the store refuses before writing it", () => {
 		runner.withBranchTransition(() => sessionManager.branch(newLeaf));
 		const errors = vi.spyOn(logger, "error").mockImplementation(() => {});
 		vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const appendToBranch = sessionManager.appendMessageToBranch.bind(sessionManager);
+		// The runner appends a result off the current branch with appendMessageKeepingLeaf.
+		const appendKeepingLeaf = sessionManager.appendMessageKeepingLeaf.bind(sessionManager);
 		let refused = 0;
 		// The store's own refusal: the append is sent under an entry the session does not hold.
-		vi.spyOn(sessionManager, "appendMessageToBranch").mockImplementation((message, parentId, options) => {
+		vi.spyOn(sessionManager, "appendMessageKeepingLeaf").mockImplementation((message, parentId) => {
 			const refuse = message.role === "bashExecution" && message.command === "first" && refused < refusals;
 			if (refuse) refused++;
-			return appendToBranch(message, refuse ? "missing-entry" : parentId, options);
+			return appendKeepingLeaf(message, refuse ? "missing-entry" : parentId);
 		});
 		const flushes: string[] = [];
 		for (let flush = 0; flush < 3 && runner.hasPendingMessages; flush++) {

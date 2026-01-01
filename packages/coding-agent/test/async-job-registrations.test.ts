@@ -364,7 +364,8 @@ describe("async job registrations", () => {
 		expect(manager.getOwnedRegistrations(OWNER)).toEqual(expected);
 
 		sink.gates[0]?.resolve();
-		await waitForCondition(() => manager.getDeliveryState({ ownerId: OWNER }).queued === 0);
+		// The barrier is that delivery itself: the queued count leaves out a receipt acknowledged in flight.
+		await waitForCondition(() => !manager.isDeliveryPending(settled));
 		expect(manager.getOwnedRegistrations(OWNER)).toEqual([expected[0]]);
 	});
 
@@ -398,6 +399,41 @@ describe("async job registrations", () => {
 			count: 0,
 		});
 	});
+
+	test.each([
+		["retired", 60_000],
+		["evicted by retention only", 0],
+	] as const)(
+		"a result its parked delivery still carries is claimed and inspected only while its registration is not retired (%s)",
+		async (mode, retentionMs) => {
+			// Fails when claim or inspect reads a retired registration's result from the delivery still parked with it
+			// (the payload of a conversation left), or refuses a result whose row retention alone evicted.
+			const manager = newManager({ retentionMs });
+			const sink = ownerSink(manager, { holding: true });
+			const marker = "OLD-CLAIM-AFTER-RETIREMENT-8439";
+			const id = manager.publishCompleted("task", "pending result", { text: marker }, { ownerId: OWNER });
+			await waitForCondition(() => sink.gates.length === 1);
+			const ref = manager.getOwnedRegistrations(OWNER).find(owned => owned.id === id);
+			if (!ref) throw new Error(`no registration listed for ${id}`);
+			if (mode === "retired") manager.retireRegistrations([ref], OWNER, "session changed");
+			const claim = manager.claimResult(ref, { route: "snapshot", instanceId: undefined, holdsEntry: undefined });
+			const inspected = manager.inspectResult(ref, { instanceId: undefined, holdsEntry: undefined });
+			const observed = {
+				row: manager.getJob(id) !== undefined,
+				retired: manager.isRegistrationRetired(ref.registration),
+				parked: manager.isDeliveryPending(id),
+				claimed: claim.won,
+				inspected: inspected.visible,
+			};
+			console.log(`${mode}, its receipt parked: ${JSON.stringify(observed)}`);
+			for (const gate of sink.gates) gate.resolve();
+			expect(observed).toEqual(
+				mode === "retired"
+					? { row: false, retired: true, parked: true, claimed: false, inspected: false }
+					: { row: false, retired: false, parked: true, claimed: true, inspected: true },
+			);
+		},
+	);
 
 	test("a retired registration whose result is parked in flight stays retired until that receipt settles", async () => {
 		// Fails when the prune ignores in-flight deliveries (the registration is forgotten while its receipt is still

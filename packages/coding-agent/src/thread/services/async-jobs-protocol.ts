@@ -21,23 +21,60 @@ import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJob,
 	type AsyncJobBackgroundOptions,
+	type AsyncJobCancelFilter,
+	type AsyncJobDeliveryOutcome,
 	type AsyncJobDeliveryState,
 	type AsyncJobDetails,
 	type AsyncJobFilter,
 	type AsyncJobReapResult,
 	type AsyncJobRegistrationRef,
+	type AsyncJobResultRef,
 	type AsyncJobRunResult,
 	type AsyncJobType,
+	type JobResultPayload,
+	type OwnerConversationBinding,
 	type PublishSettledOptions,
+	type ResultClaimant,
+	type ResultClaimHolder,
+	type ResultInspection,
+	type ResultRefusal,
 } from "../../async/job-manager";
+import type { KeptMessageFate } from "../../irc/bus";
 import type { JobWidgetBrief } from "../../job-widgets/types";
 import type { RpcMethod } from "../rpc";
 import type { WireCallback, WireUnsubscribe } from "./support";
 
+/**
+ * A {@link ResultClaimant} as it crosses to main: `holdsEntry` is a branch of the claimant's own thread, so that
+ * thread reads it and sends the answer ({@link ViewerWire}). Main decides on the answer, which lets it keep the
+ * decisions a branch does not reach — a lost report's result is open to any conversation of the owner's name.
+ */
+export type ResultClaimantWire = Omit<ResultClaimant, "holdsEntry"> & { holdsAsk?: boolean };
+
+/** A {@link ResultViewer} as it crosses to main; `holdsAsk` as {@link ResultClaimantWire} carries it. */
+export type ViewerWire = { instanceId: string | undefined; holdsAsk?: boolean };
+
+/**
+ * A `ResultClaim` as main returns it: the worker's `settle` is a call back to main, made with the claimed
+ * registration. A report's claim carries `fate`, main's own {@link ResultClaim.rowThreadFate} (its `ReportCustody`),
+ * which the report hands back to main's bus with each copy, so main settles the claim from each copy's end.
+ */
+export type ResultClaimWire =
+	| {
+			won: true;
+			payload: JobResultPayload;
+			registration: string | undefined;
+			fate?: KeptMessageFate;
+	  }
+	| { won: false; reason: ResultRefusal };
+
 /** Remote-object kind of the root `AsyncJobManager`. */
 export const ASYNC_JOB_MANAGER_KIND = "async-job-manager";
 
-/** Cloneable projection of one job row. */
+/**
+ * Cloneable projection of one job row. Like the row, it carries no settled result: a worker takes one only through
+ * `claimResult` or `inspectResult` on main.
+ */
 export interface AsyncJobWire {
 	readonly id: string;
 	readonly type: AsyncJobType;
@@ -46,15 +83,13 @@ export interface AsyncJobWire {
 	readonly endTime?: number;
 	readonly label: string;
 	readonly intent?: string;
-	readonly resultText?: string;
-	readonly errorText?: string;
-	readonly structured?: AsyncJob["structured"];
 	readonly progressText?: string;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
 	readonly agentId?: string;
 	readonly agentInstanceId?: string;
 	readonly ownerInstanceId?: string;
+	readonly ownerConversation?: AsyncJob["ownerConversation"];
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
@@ -107,6 +142,7 @@ export interface WireRegisterOptions {
 	readonly agentId?: string;
 	readonly agentInstanceId?: string;
 	readonly ownerInstanceId?: string;
+	readonly ownerConversation?: AsyncJob["ownerConversation"];
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
@@ -133,8 +169,12 @@ export interface WireRunContext {
 /** A worker job body as main calls it. */
 export type WireJobRun = (ctx: WireRunContext) => Promise<string | AsyncJobRunResult>;
 
-/** A worker delivery sink as main calls it. */
-export type WireDeliverySink = (jobId: string, text: string, job?: AsyncJobWire) => void | Promise<void>;
+/** A worker delivery sink as main calls it; `DELIVERY_REFUSED` when it refused the result (see the job manager). */
+export type WireDeliverySink = (
+	jobId: string,
+	text: string,
+	job?: AsyncJobWire,
+) => AsyncJobDeliveryOutcome | Promise<AsyncJobDeliveryOutcome>;
 
 /** Remote-object protocol of kind {@link ASYNC_JOB_MANAGER_KIND}; sync methods are served synchronously on main. */
 export type AsyncJobManagerProtocol = {
@@ -151,7 +191,7 @@ export type AsyncJobManagerProtocol = {
 		[type: AsyncJobType, label: string, result: AsyncJobRunResult, options: PublishSettledOptions],
 		string
 	>;
-	cancel: RpcMethod<[id: string, filter: AsyncJobFilter | undefined, reason: unknown], boolean>;
+	cancel: RpcMethod<[id: string, filter: AsyncJobCancelFilter | undefined, reason: unknown], boolean>;
 	getJob: RpcMethod<[id: string], AsyncJobWire | undefined>;
 	getRunningJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	getRecentJobs: RpcMethod<[limit: number | undefined, filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
@@ -165,10 +205,28 @@ export type AsyncJobManagerProtocol = {
 	acknowledgeDeliveries: RpcMethod<[jobIds: string[]], number>;
 	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
 	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
+	/**
+	 * Synchronous on main, which holds every claim: one compare-and-set. The worker reads its own branch first
+	 * (`holdsEntry` stays on its thread) and sends the answer as `holdsAsk`, so main decides as it does for a
+	 * claimant of its own.
+	 */
+	claimResult: RpcMethod<[ref: AsyncJobResultRef, claimant: ResultClaimantWire], ResultClaimWire>;
+	settleResultClaim: RpcMethod<[ref: AsyncJobResultRef, delivered: boolean], void>;
+	inspectResult: RpcMethod<[ref: AsyncJobResultRef, viewer: ViewerWire], ResultInspection>;
+	/** Read on main, as {@link inspectResult} is; it hands over no result, so the wire viewer takes no holder. */
+	resultIsOpenTo: RpcMethod<[ref: AsyncJobResultRef, viewer: ViewerWire], boolean>;
+	resultClaimHolder: RpcMethod<[jobId: string, registration?: string], ResultClaimHolder | undefined>;
+	/**
+	 * The asking entries of the conversation the result of `ref`'s own registration is bound to: the viewer's thread
+	 * reads them to answer `holdsAsk` for that registration, never for whichever row an id names now.
+	 */
+	resultAskingEntries: RpcMethod<[ref: AsyncJobResultRef], string[]>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
 	waitForAll: RpcMethod<[], void>;
 	registerDeliverySink: RpcMethod<[ownerId: string, sink: WireDeliverySink], WireUnsubscribe>;
+	/** Synchronous on main: a worker's wake turn rebinds its job before its turn goes on. */
+	rebindOwnerConversation: RpcMethod<[ref: AsyncJobRegistrationRef, binding: OwnerConversationBinding], boolean>;
 	waitForOwnerJobs: RpcMethod<
 		[ownerId: string, options: { timeoutMs?: number; excludeSuppressed?: boolean } | undefined],
 		boolean
@@ -178,7 +236,7 @@ export type AsyncJobManagerProtocol = {
 	getOwnedRegistrations: RpcMethod<[ownerId: string], AsyncJobRegistrationRef[]>;
 	retireRegistrations: RpcMethod<[refs: readonly AsyncJobRegistrationRef[], ownerId: string, reason: unknown], void>;
 	isRegistrationRetired: RpcMethod<[registration: string | undefined], boolean>;
-	isDeliverySuppressed: RpcMethod<[jobId: string], boolean>;
+	isDeliverySuppressed: RpcMethod<[jobId: string, registration?: string], boolean>;
 	isDeliveryPending: RpcMethod<[jobId: string], boolean>;
 	isDeliverySuperseded: RpcMethod<[jobId: string], boolean>;
 	/** Resolves once the job's run promise settled (immediately for unknown ids). */

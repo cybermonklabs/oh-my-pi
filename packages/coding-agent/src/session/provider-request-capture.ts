@@ -3,7 +3,7 @@ import * as zlib from "node:zlib";
 import type { AssistantMessage, ProviderRequestCapture, WireRequestObserver } from "@oh-my-pi/pi-ai";
 import rules from "./request-capture-patterns.json";
 import { parseRequestCaptureDestination, RequestCaptureObjects } from "./request-capture-objects";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 
 const MAX_SCREEN_BYTES = 64 * 1024 * 1024;
 const gunzip = promisify(zlib.gunzip);
@@ -26,8 +26,8 @@ const secretKey = new RegExp(rules.secretKey, "i");
 const safeReference = new RegExp(rules.safeReference);
 const folds: Record<string, string> = { ſ: "s", K: "k", İ: "i", ı: "i" };
 const escapes: Record<string, string> = { t: "\t", n: "\n", r: "\r", f: "\f", b: "\b" };
-const stores = new WeakMap<SessionManager, { key: string; store: RequestCaptureObjects }>();
-const screens = new WeakMap<SessionManager, { sessionId: string; done: Promise<void> }>();
+const stores = new WeakMap<SessionJournalView, { key: string; store: RequestCaptureObjects }>();
+const screens = new WeakMap<SessionJournalView, { sessionId: string; done: Promise<void> }>();
 export const pendingRequestCaptures = new WeakMap<AssistantMessage, ProviderRequestCaptureTurn>();
 
 type WireRequest = Parameters<WireRequestObserver>;
@@ -214,7 +214,7 @@ export class ProviderRequestCaptureTurn {
 	#settled?: Promise<ProviderRequestCapture>;
 
 	constructor(
-		private readonly session: SessionManager,
+		private readonly session: SessionJournalView,
 		private readonly destination: string,
 	) {
 		this.#sessionId = session.getSessionId();

@@ -938,3 +938,123 @@ describe("wait", () => {
 		});
 	});
 });
+
+describe("a wait watching a job its eviction would drop", () => {
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+	});
+	afterEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+	});
+
+	/** Starts a real `wait` on `manager`'s jobs of Main; resolves once it watches `id`, with the wait still running. */
+	async function watching(manager: AsyncJobManager, id: string) {
+		const waiting = new WaitTool(session(manager)).execute("watching", {});
+		for (let i = 0; i < 100 && !manager.isDeliverySuppressed(id); i++) await Promise.resolve();
+		expect(manager.isDeliverySuppressed(id)).toBe(true);
+		return { waiting };
+	}
+
+	/**
+	 * A job that fails while a real `wait` watches it, whose row an eviction would drop as it settles: a zero
+	 * retention, or `evictCompletedJobs` run as it settles. The watched row is a delivery still pending, so it stays
+	 * until the watch ends: the wait takes the result through its claim and shows it, no push follows, and the held
+	 * eviction runs once the wait returns.
+	 */
+	test.each(["zero retention", "evicted as it settles", "default retention"] as const)(
+		"hands over the result of a job that settles under it (%s)",
+		async mode => {
+			const manager = new AsyncJobManager(mode === "zero retention" ? { retentionMs: 0 } : {});
+			const pushed: string[] = [];
+			manager.registerDeliverySink("Main", (_id, text) => {
+				pushed.push(text);
+			});
+			const release = Promise.withResolvers<void>();
+			const id = manager.register(
+				"bash",
+				"fails under the wait",
+				async () => {
+					await release.promise;
+					throw new Error("unmistakable failure 7f3");
+				},
+				{ ownerId: "Main" },
+			);
+			if (mode === "evicted as it settles") {
+				manager.onJobSettled(() => manager.evictCompletedJobs({ ownerId: "Main" }));
+			}
+			try {
+				const { waiting } = await watching(manager, id);
+				release.resolve();
+				const result = await waiting;
+				await manager.waitForAll();
+				await manager.drainDeliveries({ timeoutMs: 1_000 });
+				const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+				const observed = {
+					shown: text.includes("unmistakable failure 7f3"),
+					line: text.includes("Delivery: delivered by this wait"),
+					isError: result.isError === true,
+					pushed,
+					rowAfterWait: manager.getJob(id) !== undefined,
+				};
+				console.log(`watched eviction (${mode}): ${JSON.stringify({ ...observed, text })}`);
+				expect(observed).toEqual({
+					shown: true,
+					line: true,
+					isError: false,
+					pushed: [],
+					rowAfterWait: mode === "default retention",
+				});
+			} finally {
+				release.resolve();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		},
+	);
+
+	/**
+	 * A result whose row goes under the wait by a route that keeps nothing (its registration retired as it settles)
+	 * reached no one: the wait says it delivered nothing, as an error, never "delivered by this wait".
+	 */
+	test("reports a result whose row went under it as lost, as an error", async () => {
+		const manager = new AsyncJobManager({});
+		const release = Promise.withResolvers<void>();
+		const id = manager.register(
+			"bash",
+			"retired under the wait",
+			async () => {
+				await release.promise;
+				return "a result no one gets 9c1";
+			},
+			{ ownerId: "Main" },
+		);
+		const registration = manager.getJob(id)?.registration;
+		if (registration === undefined) throw new Error("the job has no registration");
+		manager.onJobSettled(() => manager.retireRegistrations([{ id, registration }], "Main"));
+		try {
+			const { waiting } = await watching(manager, id);
+			release.resolve();
+			const result = await waiting;
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			const observed = {
+				rowAfterWait: manager.getJob(id) !== undefined,
+				isError: result.isError === true,
+				saysNothingDelivered: text.includes("nothing was delivered"),
+				saysDelivered: text.includes("Delivery: delivered by this wait"),
+				shown: text.includes("a result no one gets 9c1"),
+			};
+			console.log(`retired under the wait: ${JSON.stringify({ ...observed, text })}`);
+			expect(observed).toEqual({
+				rowAfterWait: false,
+				isError: true,
+				saysNothingDelivered: true,
+				saysDelivered: false,
+				shown: false,
+			});
+		} finally {
+			release.resolve();
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	});
+});

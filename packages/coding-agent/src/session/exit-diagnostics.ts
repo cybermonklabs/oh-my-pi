@@ -2,7 +2,7 @@ import { createSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/p
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../async/job-manager";
 import type { SessionEntry } from "./session-entries";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionReducer } from "./session-reducers";
 
@@ -15,7 +15,7 @@ export const SESSION_ACTIVATION_CUSTOM_TYPE = "session_activation";
  * Records that a persisted root session became active, before it starts new work: `omp --restore`
  * goes on only with subagents active since the activation before its own (`task/restore.ts`).
  */
-export function recordSessionActivation(manager: SessionManager): void {
+export function recordSessionActivation(manager: SessionJournalView): void {
 	if (manager.getSessionFile()) manager.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
 }
 

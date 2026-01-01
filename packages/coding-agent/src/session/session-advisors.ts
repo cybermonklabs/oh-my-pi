@@ -127,7 +127,7 @@ import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import { formatSessionHistoryMarkdown } from "./session-history-format";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 import { buildSessionMetadata } from "./session-metadata";
 import { carriedTicketStreamFn, carrySendTicket, sendHold, ticketedCompleteImpl } from "./provider-send";
 import { SessionRequestCensusError, type SessionRequestTicket } from "./session-request-census";
@@ -533,7 +533,7 @@ export interface AdvisorMessageDeliveryOptions {
 /** Session capabilities borrowed by the advisor controller. */
 export interface SessionAdvisorsHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	yieldQueue: YieldQueue;

@@ -1235,7 +1235,7 @@ describe("task sibling prompt-cache routing", () => {
 			expect(child.sessionManager.getSessionFile()).not.toBe(childFile);
 			expect(child.sessionManager.getTaskSiblingCandidate()).toBeUndefined();
 
-			await child.sessionManager.rollbackMove(previousState);
+			await child.rollBackMove(previousState);
 			expect(child.sessionManager.getSessionFile()).toBe(childFile);
 
 			// The conversation never moved: the stash must come back with the

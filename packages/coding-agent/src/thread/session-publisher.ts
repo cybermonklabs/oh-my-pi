@@ -98,6 +98,7 @@ export function captureSessionState(session: AgentSession): SessionMirrorState {
 		thinkingLevel: read.thinkingLevel(session),
 		sessionFile: read.sessionFile(session),
 		instanceId: read.instanceId(session),
+		instanceChanging: read.instanceChanging(session),
 		sessionId: read.sessionId(session),
 		cwd: read.cwd(session),
 		artifactsDir: read.artifactsDir(session),
@@ -643,6 +644,8 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		return final;
 	},
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
+	waitForIrcAdmission: async publisher => settle(publisher, publisher.session.waitForIrcAdmission()),
+	holdsEntry: (publisher, entryId) => publisher.session.holdsEntry(entryId),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),

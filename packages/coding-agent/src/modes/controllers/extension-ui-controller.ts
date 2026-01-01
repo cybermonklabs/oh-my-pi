@@ -75,7 +75,7 @@ import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
 import { createExtensionAgentActions } from "../runtime-init";
 import { FailuresAfterCommit, failureAfterCommitMessage } from "../../session/failures-after-commit";
-import type { SessionManager } from "../../session/session-manager";
+import type { SessionJournalView } from "../../session/session-manager";
 
 const MAX_WIDGET_LINES = 10;
 
@@ -752,7 +752,7 @@ export class ExtensionUiController {
 	 * other failures, and `newSession` still resolves as moved.
 	 */
 	async #setUpNewSession(
-		setup: (sessionManager: SessionManager) => Promise<void>,
+		setup: (sessionManager: SessionJournalView) => Promise<void>,
 		failedAfterCommit: FailuresAfterCommit,
 	): Promise<void> {
 		const moved = `Started new session ${this.ctx.sessionManager.getSessionId()}`;

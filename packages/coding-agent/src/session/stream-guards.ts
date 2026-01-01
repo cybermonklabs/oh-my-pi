@@ -13,7 +13,7 @@ import type { Settings } from "../config/settings";
 import geminiToolReminderTemplate from "../prompts/system/gemini-tool-call-reminder.md" with { type: "text" };
 import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-recovery.md" with { type: "text" };
 import type { CustomMessage } from "./messages";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 import {
 	renderToolCallLoopRedirect,
 	TOOL_CALL_LOOP_REDIRECT_TYPE,
@@ -53,7 +53,7 @@ const NO_CHANGES_PREVIEW_PREFIX = "No changes would be made";
 export interface StreamGuardsHost {
 	agent: Agent;
 	settings: Settings;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	model(): Model | undefined;
 	isDisposed(): boolean;
 	promptGeneration(): number;

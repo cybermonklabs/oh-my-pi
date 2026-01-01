@@ -719,7 +719,7 @@ describe("a switch into a compacted root", () => {
 			let otherFailure: string | undefined;
 			const run = await switchInto(storage, dir, root, {
 				afterSwitch: async (mode, session) => {
-					const manager = session.sessionManager;
+					const manager = session.sessionManager as SessionManager;
 					expect(manager.isHistoryLoaded()).toBe(false);
 					const kinds = [
 						["bar", () => new StatusLineComponent(session, statusLineHost)],
@@ -1281,7 +1281,7 @@ describe("a switch into a compacted root", () => {
 			let titled = false;
 			const run = await switchInto(storage, dir, root, {
 				afterSwitch: async (_mode, session) => {
-					const manager = session.sessionManager;
+					const manager = session.sessionManager as SessionManager;
 					expect(manager.isHistoryLoaded()).toBe(false);
 					const bar = new StatusLineComponent(session, statusLineHost);
 					let cacheReads = 0;
@@ -1448,7 +1448,7 @@ describe("a switch into a compacted root", () => {
 				const seen: Record<string, unknown> = {};
 				const run = await switchInto(storage, dir, root, {
 					afterSwitch: async (_mode, session) => {
-						const manager = session.sessionManager;
+						const manager = session.sessionManager as SessionManager;
 						expect(manager.isHistoryLoaded()).toBe(false);
 						const initial = manager.getLeafId();
 						manager.branch(leaf);
