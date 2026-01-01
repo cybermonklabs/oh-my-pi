@@ -443,7 +443,10 @@ impl Process for PsCommand {
 	}
 }
 
-async fn parse_ps_args(argv: &[String], paths: &ShellPaths) -> std::result::Result<ParsePsResult, (u8, String)> {
+async fn parse_ps_args(
+	argv: &[String],
+	paths: &ShellPaths,
+) -> std::result::Result<ParsePsResult, (u8, String)> {
 	let mut options = PsOptions::default();
 	let mut index = 0;
 	let mut options_done = false;
@@ -510,7 +513,8 @@ async fn parse_ps_args(argv: &[String], paths: &ShellPaths) -> std::result::Resu
 				if group.is_empty() {
 					return Err((1, "invalid option '-'".to_string()));
 				}
-				parse_ps_flag_group(group, FlagForm::Dashed, argv, &mut index, &mut options, paths).await?;
+				parse_ps_flag_group(group, FlagForm::Dashed, argv, &mut index, &mut options, paths)
+					.await?;
 			},
 			_ if arg
 				.chars()
@@ -1427,7 +1431,9 @@ mod tests {
 		}
 
 		let ParsePsResult::Options(options) =
-			parse_ps_args(&["axr".to_string()], &ShellPaths::default()).await.expect("valid bare r")
+			parse_ps_args(&["axr".to_string()], &ShellPaths::default())
+				.await
+				.expect("valid bare r")
 		else {
 			panic!("expected parsed options");
 		};
@@ -1524,7 +1530,8 @@ mod tests {
 			// `-o` takes the rest of the cluster, here `é`, as its value.
 			("-eoé", "unknown output format specifier 'é'"),
 		] {
-			let Err((code, error)) = parse_ps_args(&[arg.to_string()], &ShellPaths::default()).await else {
+			let Err((code, error)) = parse_ps_args(&[arg.to_string()], &ShellPaths::default()).await
+			else {
 				panic!("{arg:?} must be rejected");
 			};
 			assert_eq!(code, 1, "{arg:?}");

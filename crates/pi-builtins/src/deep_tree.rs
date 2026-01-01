@@ -79,14 +79,20 @@ impl Level {
 	/// Opens the subdirectory `name`, refusing a symbolic link.
 	pub(crate) fn dir(&self, name: &str) -> Self {
 		use std::os::fd::AsRawFd as _;
-		Self(open_at(self.0.as_raw_fd(), name.as_bytes(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW))
+		Self(open_at(
+			self.0.as_raw_fd(),
+			name.as_bytes(),
+			libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+		))
 	}
 
 	/// Writes the new file `name`.
 	pub(crate) fn write(&self, name: &str, contents: &[u8]) {
 		use std::{io::Write as _, os::fd::AsRawFd as _};
 		let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
-		std::fs::File::from(open_at(self.0.as_raw_fd(), name.as_bytes(), flags)).write_all(contents).unwrap();
+		std::fs::File::from(open_at(self.0.as_raw_fd(), name.as_bytes(), flags))
+			.write_all(contents)
+			.unwrap();
 	}
 
 	/// The contents of the file `name`.
@@ -110,7 +116,12 @@ fn open_at(at: libc::c_int, name: &[u8], flags: libc::c_int) -> std::os::fd::Own
 	// SAFETY: `c_name` is NUL-terminated and outlives the call; `mode` only
 	// counts when `flags` create the file.
 	let fd = unsafe { libc::openat(at, c_name.as_ptr(), flags | libc::O_CLOEXEC, mode) };
-	assert!(fd >= 0, "openat {}: {}", String::from_utf8_lossy(name), std::io::Error::last_os_error());
+	assert!(
+		fd >= 0,
+		"openat {}: {}",
+		String::from_utf8_lossy(name),
+		std::io::Error::last_os_error()
+	);
 	// SAFETY: `openat` returned a fresh descriptor owned from here.
 	unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }
 }
@@ -164,6 +175,8 @@ pub(crate) fn limit_descriptors(limit: libc::rlim_t) {
 	// test shares.
 	assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut old) }, 0);
 	let new = libc::rlimit { rlim_cur: limit, rlim_max: old.rlim_max };
+	// SAFETY: `new` is a valid `rlimit` that outlives the call, which only reads
+	// it.
 	assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const new) }, 0);
 }
 
