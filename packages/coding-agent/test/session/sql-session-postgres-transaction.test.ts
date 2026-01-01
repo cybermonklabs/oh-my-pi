@@ -36,6 +36,7 @@ import { BlobStore, type SessionBlobTier } from "@oh-my-pi/pi-coding-agent/sessi
 import type { SessionStorageBackend } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { heldClientError, heldDriverText } from "../helpers/driver-text";
 import {
 	isSessionStoreOutage,
 	SessionLeaseLostError,
@@ -172,8 +173,8 @@ const RENAME_PARTS = /^UPDATE "public"\.omp_session_files_parts SET path = /;
 const CHUNKS_START = /^SELECT byte_len, octet_length\(content\) AS content_len, /;
 const CHUNKS_PAGE =
 	/^SELECT start_offset, content FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
-/** An exact range read: only the bytes of the range, cut in the query from the row and the parts it overlaps. */
-const RANGE_READ = /^SELECT bytes FROM \(SELECT 0 AS range_start, /;
+/** An exact range read: each row's own count of the range's bytes it holds, and those bytes, cut in the query. */
+const RANGE_READ = /^SELECT kind, start_offset, want, bytes, size FROM \(SELECT 0 AS kind, 0 AS start_offset, /;
 /** The title columns of a session row no title update or titled full write set, as each read of the row gives them. */
 const UNTITLED = { title: null, title_source: null, title_updated_at: null };
 
@@ -323,6 +324,17 @@ interface FakePostgres {
 
 function serverMessage(sqlstate: string, connection: number): string {
 	return `the fake server refused with ${sqlstate} on connection ${connection}`;
+}
+
+/**
+ * What the store says of a client error it hands on, in the error it throws and in its warnings: the error's
+ * codes alone (`SqlDriverError`). The client's own text, which here names the connection, is kept under the
+ * thrown error's `driverError` (see {@link heldDriverText}) and reaches no message and no warning.
+ */
+function heldMessage(sqlstate: string): string {
+	return sqlstate === CONNECTION_CLOSED
+		? `SQL client error ${CONNECTION_CLOSED}`
+		: `SQL client error ERR_POSTGRES_SERVER_ERROR ${sqlstate}`;
 }
 
 /** A server's error, as Bun reports it. */
@@ -479,13 +491,32 @@ function answer(
 		);
 	}
 	if (FULL_READ.test(sql)) {
-		return reply(session === undefined ? [] : [{ kind: 0, start_offset: 0, content: "", ...UNTITLED }]);
+		// The session's bytes are one part at offset 0, none in the row, as the range read below answers them:
+		// the row's own size comes with it, and the rows hold that many bytes between them.
+		if (session === undefined) return reply([]);
+		const size = server.sessions.get(session) ?? 0;
+		return reply([
+			{ kind: 0, start_offset: 0, content: "", byte_len: size, ...UNTITLED },
+			...(size > 0 ? [{ kind: 1, start_offset: 0, content: "x".repeat(size), byte_len: null, ...UNTITLED }] : []),
+		]);
 	}
 	if (SLICES.test(sql)) {
 		return reply(
 			session === undefined
 				? []
-				: [{ kind: 0, start_offset: 0, head: new Uint8Array(), tail: new Uint8Array(), ...UNTITLED }],
+				: [
+						{
+							kind: 0,
+							start_offset: 0,
+							head: new Uint8Array(),
+							tail: new Uint8Array(),
+							// The row holds none of either window, as its empty projections say, of a file of its size.
+							head_want: 0,
+							tail_want: 0,
+							byte_len: server.sessions.get(session) ?? 0,
+							...UNTITLED,
+						},
+					],
 		);
 	}
 	if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, byte_len, ")) {
@@ -498,6 +529,8 @@ function answer(
 							start_offset: 0,
 							byte_len: server.sessions.get(session),
 							bytes: new Uint8Array(),
+							// The row holds none of the window, as its empty projection says.
+							want: 0,
 							...UNTITLED,
 						},
 					],
@@ -534,10 +567,16 @@ function answer(
 		return reply(size > 0 && Number(bound[1]) === 0 ? [{ start_offset: 0, content: "x".repeat(size) }] : []);
 	}
 	if (RANGE_READ.test(sql)) {
-		// The session's bytes are one part at offset 0, none in the row; the driver reads that part whole.
+		// The session's bytes are one part at offset 0, none in the row; the driver reads that part whole. Each
+		// row carries its kind, its start and the count of the range's bytes it holds, as the statement projects
+		// them beside the bytes, and the session row carries the file's own size, which the read compares the
+		// rows with.
 		if (session === undefined) return reply([]);
 		const size = server.sessions.get(session) ?? 0;
-		return reply([{ bytes: new Uint8Array() }, { bytes: Buffer.from("x".repeat(size)) }]);
+		return reply([
+			{ kind: 0, start_offset: 0, want: 0, bytes: new Uint8Array(), size },
+			{ kind: 1, start_offset: 0, want: size, bytes: Buffer.from("x".repeat(size)), size: null },
+		]);
 	}
 	if (INSERT_PART.test(sql)) {
 		// Values path, offset, content.
@@ -971,15 +1010,10 @@ async function openOnFake(server: Partial<FakeServer> = {}, options: Partial<Sql
 /**
  * A title update whose first connection fails as `script` says: that
  * connection received `sent` and was closed, with no ROLLBACK; one warning
- * names the failure as `sqlstate` and `message`; a second connection ran the
- * update.
+ * names the failure as `sqlstate` and by its codes alone ({@link heldMessage});
+ * a second connection ran the update.
  */
-async function expectOneRepair(
-	script: ConnectionScript,
-	sent: string[],
-	sqlstate: string,
-	message: (connection: number) => string,
-): Promise<void> {
+async function expectOneRepair(script: ConnectionScript, sent: string[], sqlstate: string): Promise<void> {
 	const repairs = watchRepairs();
 	const { fake, storage, from } = await openOnFake();
 	fake.script(script);
@@ -989,7 +1023,7 @@ async function expectOneRepair(
 	expect(sqls(repairless)).toEqual(sent);
 	expect(ends(repairless)).toEqual({ releases: 0, closes: 1 });
 	expect(repairs()).toEqual([
-		{ operation: "updateSessionTitle", sqlstate, message: message(repairless?.number ?? 0), attempt: 1 },
+		{ operation: "updateSessionTitle", sqlstate, message: heldMessage(sqlstate), attempt: 1 },
 	]);
 	expect(sqls(next)).toEqual(TITLE_TRANSACTION);
 	expect(ends(next)).toEqual({ releases: 1, closes: 0 });
@@ -1025,24 +1059,16 @@ describe("the transaction runner's state table", () => {
 	});
 
 	it("2. opening, the opening is refused with any SQLSTATE: no ROLLBACK, close(), one warning, a new reserve()", () =>
-		expectOneRepair({ opening: { sqlstate: "42704" } }, [WRITE_OPENING], "42704", connection =>
-			serverMessage("42704", connection),
-		));
+		expectOneRepair({ opening: { sqlstate: "42704" } }, [WRITE_OPENING], "42704"));
 
 	it("3. opening, the connection ends before the opening's answer: close(), one warning, a new reserve()", () =>
-		expectOneRepair(
-			{ opening: "ends before its answer" },
-			[WRITE_OPENING],
-			CONNECTION_CLOSED,
-			() => "Connection closed",
-		));
+		expectOneRepair({ opening: "ends before its answer" }, [WRITE_OPENING], CONNECTION_CLOSED));
 
 	it("4. working, a statement answers 25006: no ROLLBACK, close(), one warning, a new reserve()", () =>
 		expectOneRepair(
 			{ statement: { match: TITLE_UPDATE, sqlstate: "25006" } },
 			[WRITE_OPENING, READ_ONLY_SETTINGS, expect.stringMatching(TITLE_UPDATE)],
 			"25006",
-			connection => serverMessage("25006", connection),
 		));
 
 	it("5. working, a statement answers 42501: no ROLLBACK, close(), one warning, a new reserve()", () =>
@@ -1050,7 +1076,6 @@ describe("the transaction runner's state table", () => {
 			{ statement: { match: TITLE_UPDATE, sqlstate: "42501" } },
 			[WRITE_OPENING, READ_ONLY_SETTINGS, expect.stringMatching(TITLE_UPDATE)],
 			"42501",
-			connection => serverMessage("42501", connection),
 		));
 
 	it("6. working, a statement answers another SQLSTATE: ROLLBACK, release(), the error thrown to the loop outside", async () => {
@@ -1148,7 +1173,8 @@ describe("the transaction runner's state table", () => {
 		const [failed, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);
 		expect(error).toBeInstanceOf(Error);
-		expect(error).toMatchObject({ errno: "23505", message: serverMessage("23505", failed?.number ?? 0) });
+		expect(error).toMatchObject({ errno: "23505", message: heldMessage("23505") });
+		expect(heldDriverText(error)).toBe(serverMessage("23505", failed?.number ?? 0));
 		expect(sqls(failed)).toEqual([
 			WRITE_OPENING,
 			READ_ONLY_SETTINGS,
@@ -1173,12 +1199,13 @@ describe("the transaction runner's state table", () => {
 			tried.map((connection, index) => ({
 				operation: "updateSessionTitle",
 				sqlstate: "42501",
-				message: serverMessage("42501", connection.number),
+				message: heldMessage("42501"),
 				attempt: index + 1,
 			})),
 		);
 		expect(error).toBeInstanceOf(Error);
-		expect(error).toMatchObject({ errno: "42501", message: serverMessage("42501", tried.at(-1)?.number ?? 0) });
+		expect(error).toMatchObject({ errno: "42501", message: heldMessage("42501") });
+		expect(heldDriverText(error)).toBe(serverMessage("42501", tried.at(-1)?.number ?? 0));
 	});
 
 	it("12, for a blob land: on repairless connections alone, each land reserves and closes REPAIRLESS_RETRIES + 1 connections, no more; a store() and the reference after it are two lands, and the reference rejects with an Error whose cause is the last attempt's error; the image stays queued, and lands once the connections are clean", async () => {
@@ -1199,15 +1226,13 @@ describe("the transaction runner's state table", () => {
 			tried.map((connection, index) => ({
 				operation: "blob.insert",
 				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
+				message: heldMessage("25006"),
 				attempt: (index % attempts) + 1,
 			})),
 		);
 		expect(error).toBeInstanceOf(Error);
-		expect((error as Error).cause).toMatchObject({
-			errno: "25006",
-			message: serverMessage("25006", tried.at(-1)?.number ?? 0),
-		});
+		expect((error as Error).cause).toMatchObject({ errno: "25006", message: heldMessage("25006") });
+		expect(heldDriverText((error as Error).cause)).toBe(serverMessage("25006", tried.at(-1)?.number ?? 0));
 		// Clean connections again: a drain lands the image, so it was still queued.
 		fake.server.refuse.length = 0;
 		await storage.drain();
@@ -1237,15 +1262,13 @@ describe("the transaction runner's state table", () => {
 			tried().map((connection, index) => ({
 				operation: "blob.insert",
 				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
+				message: heldMessage("25006"),
 				attempt: (index % attempts) + 1,
 			})),
 		);
 		expect(error).toBeInstanceOf(Error);
-		expect((error as Error).cause).toMatchObject({
-			errno: "25006",
-			message: serverMessage("25006", tried().at(-1)?.number ?? 0),
-		});
+		expect((error as Error).cause).toMatchObject({ errno: "25006", message: heldMessage("25006") });
+		expect(heldDriverText((error as Error).cause)).toBe(serverMessage("25006", tried().at(-1)?.number ?? 0));
 		// A drain first reports a failed write it waited for: this one rejects with the append's failure and lands nothing.
 		expect(await rejection(storage.drain())).toBe(error);
 		expect(closes()).toBe(3 * attempts);
@@ -1305,7 +1328,7 @@ describe("the transaction runner's state table", () => {
 			lands.map((connection, index) => ({
 				operation: "blob.insert",
 				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
+				message: heldMessage("25006"),
 				attempt: (index % attempts) + 1,
 			})),
 		);
@@ -1345,8 +1368,8 @@ describe("the transaction runner's state table", () => {
 	it("14. probing: a probe whose opening is refused, or whose connection ends before the opening's answer, is repairless; one that ends after it is not", async () => {
 		const repairs = watchRepairs();
 		const repaired: Array<[ConnectionScript, string, string]> = [
-			[{ opening: { sqlstate: "42704" } }, "42704", serverMessage("42704", 1)],
-			[{ opening: "ends before its answer" }, CONNECTION_CLOSED, "Connection closed"],
+			[{ opening: { sqlstate: "42704" } }, "42704", heldMessage("42704")],
+			[{ opening: "ends before its answer" }, CONNECTION_CLOSED, heldMessage(CONNECTION_CLOSED)],
 		];
 		for (const [script, sqlstate, message] of repaired) {
 			const fake = fakePostgres();
@@ -1367,12 +1390,12 @@ describe("the transaction runner's state table", () => {
 		expect(repairs()).toHaveLength(2);
 	});
 
-	it("15. reserving, reserve() rejects: the error thrown as it is, nothing closed or released", async () => {
+	it("15. reserving, reserve() rejects: the error thrown held, nothing closed or released", async () => {
 		const { fake, storage, from } = await openOnFake();
 		const reserved = fake.reserves.length;
 		const refusal = new Error("the pool is closed");
 		fake.script({ refuseReserve: refusal });
-		await expect(storage.updateSessionTitle(FILE, TITLE)).rejects.toBe(refusal);
+		expect(heldClientError(await rejection(storage.updateSessionTitle(FILE, TITLE)))).toBe(refusal);
 		expect(fake.reserves.slice(reserved)).toEqual(["refused"]);
 		expect(fake.connections.slice(from)).toEqual([]);
 		expect(fake.connections.map(ends)).toEqual(fake.connections.map(() => ({ releases: 1, closes: 0 })));
@@ -1710,7 +1733,8 @@ describe("the lease", () => {
 		const writer = storage.openWriter(FILE);
 		const error = await rejection(writer.append("line\n"));
 		fake.server.refuse.length = 0;
-		expect(error).toMatchObject({ errno: "57P01", message: serverMessage("57P01", from + 2) });
+		expect(error).toMatchObject({ errno: "57P01", message: heldMessage("57P01") });
+		expect(heldDriverText(error)).toBe(serverMessage("57P01", from + 2));
 		const tried = fake.connections.slice(from);
 		expect(tried.map(connection => sqls(connection).length)).toEqual([1, 1]);
 		expect(tried.map(ends)).toEqual([

@@ -6,6 +6,7 @@ import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/sessio
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import { assistant, RefusingSqlClient, storedSqlContent } from "../helpers/refusing-session-stores";
+import { heldDriverText } from "../helpers/driver-text";
 import { useAgentDir } from "../helpers/settings-test-state";
 import {
 	type GatedClient,
@@ -214,9 +215,12 @@ for (const present of [false, true]) {
 			const storage = await SqlSessionStorage.create({ client, table: db.table });
 			expect(storage.isLoaded(file)).toBe(false);
 			client.refusal = "connection";
-			await expect(SessionManager.open(file, undefined, storage, { suppressBreadcrumb: true })).rejects.toThrow(
-				"Failed to connect",
+			// The client's refusal reaches the caller held: its words are the held error's `driverError`.
+			const refused = await SessionManager.open(file, undefined, storage, { suppressBreadcrumb: true }).then(
+				() => undefined,
+				(err: unknown) => err,
 			);
+			expect(heldDriverText(refused)).toContain("Failed to connect");
 			client.refusal = undefined;
 			expect((await db.row(file))?.content).toBe(present ? original : undefined);
 		} finally {
@@ -237,9 +241,12 @@ it("a cached absent path is still refreshed before open and an outage is not tre
 		const refresh = spyOn(storage, "refresh");
 		try {
 			client.refusal = "connection";
-			await expect(SessionManager.open(file, undefined, storage, { suppressBreadcrumb: true })).rejects.toThrow(
-				"Failed to connect",
+			// The client's refusal reaches the caller held: its words are the held error's `driverError`.
+			const refused = await SessionManager.open(file, undefined, storage, { suppressBreadcrumb: true }).then(
+				() => undefined,
+				(err: unknown) => err,
 			);
+			expect(heldDriverText(refused)).toContain("Failed to connect");
 			expect(refresh.mock.calls).toEqual([[{ paths: [file] }]]);
 		} finally {
 			refresh.mockRestore();

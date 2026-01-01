@@ -24,6 +24,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
+import { heldDriverText } from "../helpers/driver-text";
 import { RedisClient, SQL } from "bun";
 import { openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
 
@@ -722,9 +723,12 @@ describe("session id rows", () => {
 				expect(await rows()).toEqual([]);
 				// A full write whose transaction fails after its id row: neither the session nor its row is there.
 				wrapper?.arm(/_refs WHERE path IN \(/, new Error("the write fails after its id row"));
-				await expect(storage.writeText(file, `${header(ID_A)}${turn("rolled back")}`)).rejects.toThrow(
-					"the write fails after its id row",
+				const rolledBack = await storage.writeText(file, `${header(ID_A)}${turn("rolled back")}`).then(
+					() => undefined,
+					(err: unknown) => err,
 				);
+				// The wrapped client's error reaches the caller held: its text is the held error's `driverError`.
+				expect(heldDriverText(rolledBack)).toBe("the write fails after its id row");
 				await storage.drain().catch(() => undefined);
 				expect({ row: await db.row(file), ids: await rows() }).toEqual({ row: undefined, ids: [] });
 				// A move whose transaction fails after it moved the id row leaves the row at its source.
@@ -732,11 +736,19 @@ describe("session id rows", () => {
 				await storage.drain();
 				const moved = sessionPath(2, ID_A);
 				wrapper?.arm(/_refs WHERE path IN \(/, new Error("the move fails after its id row"));
-				await expect(storage.rename(file, moved)).rejects.toThrow("the move fails after its id row");
+				const failedMove = await storage.rename(file, moved).then(
+					() => undefined,
+					(err: unknown) => err,
+				);
+				expect(heldDriverText(failedMove)).toBe("the move fails after its id row");
 				expect(await rows()).toEqual([file]);
 				// A delete whose transaction fails after its id row's delete leaves the row.
 				wrapper?.arm(/_refs WHERE path IN \(/, new Error("the delete fails after its id row"));
-				await expect(storage.unlink(file)).rejects.toThrow("the delete fails after its id row");
+				const failedDelete = await storage.unlink(file).then(
+					() => undefined,
+					(err: unknown) => err,
+				);
+				expect(heldDriverText(failedDelete)).toBe("the delete fails after its id row");
 				expect(await rows()).toEqual([file]);
 				await storage.unlink(file);
 				expect(await rows()).toEqual([]);
@@ -1349,7 +1361,7 @@ describe("session id rows", () => {
 	}
 
 	it.skipIf(!POSTGRES_URL)(
-		"counts the newlines before a PostgreSQL append after the session row's lock, so a full write committed meanwhile cannot keep the header from its row",
+		"reads the bytes before a PostgreSQL append after the session row's lock, so a full write committed meanwhile cannot keep the header from its row",
 		async () => {
 			await using db = await openLeaseDb("postgres", POSTGRES_URL ?? "");
 			const file = sessionPath(1, ID_A);
@@ -1362,9 +1374,14 @@ describe("session id rows", () => {
 					return wrapper.client;
 				},
 			});
-			// The statement that reads the newlines on its own, after the lock (IdQueries.newlinesBefore).
-			const counts = () => (wrapper?.sent ?? []).filter(query => query.endsWith(" AS newlines")).length;
-			// Unchallenged, the append statement counts them itself: no statement more, also for the header's append.
+			// The statement that reads the bytes before the append on its own, after the lock: the store's header rule
+			// (`#idRowOfAppend`), which reads the prefix as a head read does.
+			const counts = () =>
+				(wrapper?.sent ?? []).filter(
+					query =>
+						query.startsWith("SELECT 0 AS kind, 0 AS start_offset, CASE WHEN") && query.includes("AS head_want"),
+				).length;
+			// Unchallenged, the append statement reads them itself: no statement more, also for the header's append.
 			const quiet = appender.openWriter(sessionPath(2, ID_B));
 			await quiet.append(TITLE_SLOT);
 			await quiet.append(header(ID_B));
@@ -1374,6 +1391,7 @@ describe("session id rows", () => {
 			expect(counts()).toBe(0);
 			await writer.writeText(file, `${TITLE_SLOT}${header(ID_A)}${turn("first")}`);
 			await appender.refresh();
+			const before = counts();
 			// A third connection holds the session row, as a slow statement would.
 			const locker = new SQL(db.dsn);
 			const locked = Promise.withResolvers<void>();
@@ -1418,7 +1436,7 @@ describe("session id rows", () => {
 			expect({
 				text: (await db.row(file))?.content,
 				row: (await db.sql(`SELECT session_id FROM ${db.table}_ids WHERE path = @1`, [file]))[0]?.session_id,
-				counted: counts(),
+				counted: counts() - before,
 			}).toEqual({ text: `${TITLE_SLOT}${header(ID_B)}`, row: ID_B, counted: 1 });
 		},
 		60_000,

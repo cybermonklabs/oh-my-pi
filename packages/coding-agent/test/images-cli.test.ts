@@ -140,7 +140,7 @@ afterEach(async () => {
 	stdoutSpy = undefined;
 	stderrSpy?.mockRestore();
 	stderrSpy = undefined;
-	process.exitCode = originalExitCode;
+	process.exitCode = originalExitCode ?? 0;
 	await fs.rm(root, { recursive: true, force: true });
 });
 
