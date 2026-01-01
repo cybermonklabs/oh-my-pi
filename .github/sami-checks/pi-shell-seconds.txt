@@ -3,6 +3,10 @@
 # the lightest shard). `<seconds> <binary id>` for both users; `<seconds> <binary id> root` where
 # root's time differs. A binary not named here counts 5 s. Update from a run's "Units by time".
 # Measured: run 45231893264 (509a2d77, 2026-11-23); binaries under 5 s are left out.
+# This list is the dispatch branch's (tool/), not the tested commit's, as no other list of the
+# checks is: it judges nothing. It only balances the shards, every binary runs in one of them
+# whatever it says, and a binary it does not name gets the default weight, so a stale line costs
+# shard time, never a verdict.
 270 pi-shell::zsh_computil_args_pty
 106 pi-shell::zle_widgets_pty
 84 pi-shell::zsh_comp_y03

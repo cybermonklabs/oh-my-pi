@@ -36,6 +36,12 @@ rc=0
 # finding, finding_stop and findings_end (SAMI_FINDINGS).
 # shellcheck source=.github/sami/findings.sh
 . "$(dirname "${BASH_SOURCE[0]}")/findings.sh"
+# list_marked, the one reader of a `flaky: ` line, shared with the gate
+# (rust-test.sh's marked): the gate retries a target exactly when this script
+# lets its attempts differ, whatever space or tab the line holds before the
+# marker.
+# shellcheck source=.github/sami/rust-test-lists.sh
+. "$(dirname "${BASH_SOURCE[0]}")/rust-test-lists.sh"
 unknown() {
 	finding_stop "Rust test results" "UNKNOWN: $1"
 	exit 1
@@ -45,6 +51,16 @@ for f in "$cold" "$seeded"; do
 	[ -s "$f" ] || unknown "$f is empty, so the seeded run's results were compared with nothing"
 done
 [ -f "$list" ] || unknown "$list is not there, so the tests whose attempts may differ are not known"
+# The list is the tested commit's (sami-checks.yml passes its tree/ checkout's), read only as the
+# regular file the commit holds: a link at the list, or at a directory between it and its .github,
+# reads a file the commit does not hold, which could mark `flaky: ` a target the gates did not
+# retry. Outside a .github, the list alone is checked.
+at="$list"
+while :; do
+	[ ! -L "$at" ] || unknown "$at is a link, so $list is not the file the tested commit holds, and the tests whose attempts may differ are not known"
+	case "/$at" in */.github) break ;; esac
+	case "/${at%/*}/" in */.github/*) at="${at%/*}" ;; *) break ;; esac
+done
 
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
@@ -66,10 +82,7 @@ step() {
 
 # The targets a `flaky: ` line names: every test of such a target is compared by
 # its final status alone.
-if ! awk '/^[[:space:]]*(#|$)/ { next }
-	{ i = index($0, " "); rest = substr($0, i + 1); j = index(rest, "  ")
-	  if (j > 0 && substr(rest, j + 2) ~ /^[[:space:]]*flaky: /) print substr($0, 1, i - 1) }' "$list" |
-	LC_ALL=C sort -u >"$tmp/flaky-targets.txt"; then
+if ! list_marked "$list" 'flaky: ' | cut -f1 | LC_ALL=C sort -u >"$tmp/flaky-targets.txt"; then
 	unknown "the flaky entries of $list could not be read, so which tests are compared by their final status is not known"
 fi
 
