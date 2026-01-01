@@ -245,6 +245,31 @@ describe("wrapFetchForRequestCompression", () => {
 		expect(await response.text()).toBe(error);
 	});
 
+	// A gateway's envelope hides the refusal from this retry too: a status echoed as the code, and a refusal
+	// relayed in a `detail` object, are each sent once.
+	it.each([
+		[
+			"a status echoed as its code",
+			'{"error":{"message":"litellm.BadRequestError: OpenAIException - Error code: 400 - This content was flagged for possible cybersecurity risk.","code":"400"}}',
+		],
+		[
+			"a detail object",
+			'{"detail":{"type":"invalid_request_error","message":"This content was flagged for possible cybersecurity risk."}}',
+		],
+	])("sends a Codex refusal a gateway relays in %s once, never again uncompressed", async (_label, error) => {
+		const codex = model("openai-codex", "openai-codex-responses", "https://chatgpt.com/backend-api");
+		const { calls, fetch } = captureFetch([new Response(error, { status: 400 })]);
+
+		const response = await wrapFetchForRequestCompression(fetch, codex)(
+			"https://chatgpt.com/backend-api/codex/responses",
+			post(),
+		);
+
+		expect(calls.map(call => call.headers["Content-Encoding"])).toStrictEqual(["zstd"]);
+		expect(response.status).toBe(400);
+	});
+
+	// `toEqual` reads a trailing `undefined` as absent, so this row needs `toStrictEqual` to see the resend.
 	it("still resends a Codex JSON 400 that is not a refusal uncompressed", async () => {
 		const codex = model("openai-codex", "openai-codex-responses", "https://chatgpt.com/backend-api");
 		const error = '{"error":{"message":"Could not parse the request body."}}';
@@ -252,6 +277,6 @@ describe("wrapFetchForRequestCompression", () => {
 
 		await wrapFetchForRequestCompression(fetch, codex)("https://chatgpt.com/backend-api/codex/responses", post());
 
-		expect(calls.map(call => call.headers["Content-Encoding"])).toEqual(["zstd", undefined]);
+		expect(calls.map(call => call.headers["Content-Encoding"])).toStrictEqual(["zstd", undefined]);
 	});
 });

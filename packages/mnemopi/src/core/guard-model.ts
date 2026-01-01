@@ -1,5 +1,5 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
-import { isCyberPolicyRefusal, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { bodyNamesCyberPolicyRefusal, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -34,10 +34,12 @@ export function configuredModel(name: string, baseUrl: string): Model<Api> {
 /**
  * `fetchWithRetry`'s `shouldRetryResponse` for a configured endpoint: a `cyber_policy` refusal is never sent
  * again, even when a gateway relays it as a 5xx. Every copy sent again adds a refusal to the organization's
- * record.
+ * record. The body is read as the provider's envelope, so a refusal carried in the error's `message` alone
+ * counts as one: a JSON message stands between quotation marks, which a reader of the raw text takes for a
+ * phrase the body quotes.
  */
 export function retryUnlessCyberPolicy(_response: Response, bodyText: string): boolean {
-	return !isCyberPolicyRefusal(bodyText);
+	return !bodyNamesCyberPolicyRefusal(bodyText);
 }
 
 /**

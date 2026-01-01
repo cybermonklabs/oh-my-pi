@@ -228,6 +228,52 @@ describe("Mnemopi's remote completion reports a cyber_policy refusal and does no
 		expect(isCyberPolicyRefusal(guard.outcomes[0])).toBe(true);
 	});
 
+	// The body is read as the provider's envelope, not as one text: a refusal a gateway relays in words alone
+	// stands inside the JSON message's quotation marks, which a reader of the raw text takes for a phrase the
+	// body quotes and sends again.
+	it.each([
+		[
+			"in words alone",
+			{
+				error: {
+					type: "invalid_request_error",
+					message: "This content was flagged for possible cybersecurity risk.",
+				},
+			},
+		],
+		["in a detail object", { detail: { code: "cyber_policy", message: "Synthetic refusal: cyber_policy." } }],
+		["in an errors array", { errors: [{ code: "cyber_policy", message: "Request rejected." }] }],
+		[
+			"as a server error whose message names the refusal code",
+			{ error: { code: "server_error", message: "Upstream rejected the request (code=cyber_policy)." } },
+		],
+		[
+			"on the line after an unclosed double quote",
+			{
+				error: {
+					message:
+						'Rejected "x.\nThis content was flagged for possible cybersecurity risk.\nSee the "Usage" page.',
+				},
+			},
+		],
+	])("sends a refusal a gateway relays %s once", async (_name, body) => {
+		const guard = reportingGuard();
+		removeGuard = guard.remove;
+		let sent = 0;
+		const result = await callRemoteLlm("synthetic memory text", 0.2, {
+			fetch: async () => {
+				sent++;
+				return new Response(JSON.stringify(body), {
+					status: 503,
+					headers: { "Content-Type": "application/json", "Retry-After": "0" },
+				});
+			},
+		});
+		expect(sent).toBe(1);
+		expect(result).toBeNull();
+		expect(guard.outcomes).toHaveLength(1);
+	});
+
 	it("retries a 503 that is no refusal, and reports nothing (control)", async () => {
 		const guard = reportingGuard();
 		removeGuard = guard.remove;
