@@ -205,7 +205,7 @@ After that boundary, `AgentSession.prompt(...)` processes slash input in this or
 
 1. **Extension commands** (`#tryExecuteExtensionCommand`)  
    If `/name` matches an extension-registered command, its handler executes immediately and prompt returns.
-2. **TypeScript custom commands and MCP prompt commands** (`#tryExecuteCustomCommand`)
+2. **TypeScript custom commands and MCP prompt commands** (`AgentSession.tryExecuteCustomCommand`)
    A match may return:
    - nonempty `string` -> replace prompt text with that string
    - empty string or `void/undefined` -> treated as handled; no LLM prompt
