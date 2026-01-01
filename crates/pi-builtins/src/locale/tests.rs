@@ -2716,15 +2716,16 @@ fn the_utility_and_its_child_get_the_tool_oom_score() {
 fn the_utility_and_its_child_get_the_tool_nice() {
 	use std::os::unix::fs::PermissionsExt as _;
 
-	let Some(before) = crate::host::below_tool_nice("the_utility_and_its_child_get_the_tool_nice") else {
+	let Some(before) = crate::host::below_tool_nice("the_utility_and_its_child_get_the_tool_nice")
+	else {
 		return;
 	};
 	let dir = tempfile::tempdir().unwrap();
 	let program = dir.path().join("nice-locale");
 	fs::write(
 		&program,
-		"#!/bin/sh\nread -r stat < /proc/self/stat\nset -- $stat\nprintf '%s-%s\\n' \"${19}\" \"$(/usr/bin/cut \
-		 -d' ' -f19 /proc/self/stat)\"\n",
+		"#!/bin/sh\nread -r stat < /proc/self/stat\nset -- $stat\nprintf '%s-%s\\n' \"${19}\" \
+		 \"$(/usr/bin/cut -d' ' -f19 /proc/self/stat)\"\n",
 	)
 	.unwrap();
 	fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
