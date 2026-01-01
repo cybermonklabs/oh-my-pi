@@ -132,6 +132,8 @@ export function formatTaskResultSummary(
 					}
 				: undefined,
 			mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
+			isolationLeftover:
+				result.isolationLeftover === undefined ? undefined : escapeHarnessTags(result.isolationLeftover),
 		});
 	if (result.outputPath === undefined) return render(false);
 	if (outputCharCount > INLINE_OUTPUT_CHARS) return render(true);
