@@ -9,7 +9,10 @@
 //! machine's, and each line of output is read as a chunk of its own
 //! (`READ_LEN`), so the drain's length does not depend on how the pipe's
 //! bytes happen to be read. The close tests at the end are the exception
-//! (see there).
+//! (see there). Where the deadline must pass only once the command has
+//! ended, the clock is held until then ([`ClockHold`]).
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
@@ -127,26 +130,82 @@ async fn streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_ever
 	assert_eq!(taken, ten_chunks());
 }
 
+/// How long a hold ([`ClockHold`]) waits for the command's last step, in
+/// real time, before it lets the clock go anyway, so a command that never
+/// takes that step fails an assertion instead of hanging the test. A run
+/// here takes well under a second.
+const HOLD_GIVE_UP: Duration = Duration::from_secs(60);
+
+/// Keeps the paused clock still until the command has taken its last step:
+/// a task in flight on tokio's blocking pool keeps a paused clock from
+/// moving, and the hold is one.
+///
+/// Without it the clock moves on to the run's deadline whenever every task
+/// waits, and a task can wait, while the command still runs, for a thread
+/// the clock does not wait for: on macOS and Windows, the writer thread of
+/// the run's output pipe (`sys::fs::BlockingWriter`). The command, still
+/// running at the deadline, then times out.
+struct ClockHold {
+	saw_end:  tokio::task::JoinHandle<bool>,
+	released: Arc<AtomicBool>,
+}
+
+impl ClockHold {
+	/// Holds the clock until `done` says the command has taken its last
+	/// step, [`Self::release`] is called, or `HOLD_GIVE_UP` of real time has
+	/// passed.
+	fn until(done: impl Fn() -> bool + Send + 'static) -> Self {
+		let released = Arc::new(AtomicBool::new(false));
+		let stop = Arc::clone(&released);
+		let saw_end = tokio::task::spawn_blocking(move || {
+			let start = std::time::Instant::now();
+			while !stop.load(Ordering::SeqCst) && start.elapsed() < HOLD_GIVE_UP {
+				if done() {
+					return true;
+				}
+				std::thread::sleep(Duration::from_millis(1));
+			}
+			done()
+		});
+		Self { saw_end, released }
+	}
+
+	/// Lets the clock go and says whether the hold saw the command's last
+	/// step. Call it once the run has returned: the runtime's end waits for
+	/// the hold's thread.
+	async fn release(self) -> bool {
+		self.released.store(true, Ordering::SeqCst);
+		self.saw_end.await.expect("the hold")
+	}
+}
+
 /// Past the deadline, a consumer that takes nothing ends the drain after
-/// `DRAIN_STALL`: the run reports the command's status and that the output
-/// it did not take was dropped.
-#[tokio::test(start_paused = true)]
-async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_drain_stall() {
+/// `DRAIN_STALL`: the run of `command` (in `cwd`) by `shell` reports the
+/// command's status and that the output it did not take was dropped. The
+/// clock is held until `done` says the command has taken its last step, so
+/// the deadline passes in the drain (see [`ClockHold`]).
+async fn a_consumer_that_takes_nothing_past_the_deadline(
+	shell: Shell,
+	command: &str,
+	cwd: Option<String>,
+	done: impl Fn() -> bool + Send + 'static,
+) {
 	let (tx, rx) = flume::bounded::<String>(0);
 	let started = time::Instant::now();
+	let hold = ClockHold::until(done);
 	// The runtime's clock moves only to timers: with no bound on the drain
 	// this one would be the next, and the test fails instead of waiting.
-	let shell = Shell::new(None);
 	let run = shell.run(
-		ShellRunOptions { command: "echo one".into(), ..Default::default() },
+		ShellRunOptions { command: command.into(), cwd, ..Default::default() },
 		Some(tx),
 		deadline(),
 	);
-	let result = time::timeout(Duration::from_secs(60), run)
-		.await
+	let result = time::timeout(Duration::from_secs(60), run).await;
+	let ran = started.elapsed();
+	let saw_end = hold.release().await;
+	let result = result
 		.expect("the drain ended past the deadline")
 		.expect("run");
-	let ran = started.elapsed();
 	assert_eq!(
 		(result.exit_code, result.timed_out, result.cancelled, result.output_dropped),
 		(Some(0), false, false, true)
@@ -155,7 +214,120 @@ async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_dr
 		ran >= DEADLINE + DRAIN_STALL && ran < DEADLINE + DRAIN_STALL + Duration::from_millis(250),
 		"the run ended after {ran:?}"
 	);
+	assert!(saw_end, "the hold never saw the command's last step");
 	assert!(rx.try_recv().is_err(), "the chunk nobody took is dropped");
+}
+
+/// Past the deadline, a consumer that takes nothing ends the drain after
+/// `DRAIN_STALL`: the run reports the command's status and that the output
+/// it did not take was dropped. The file `done` marks the command's end.
+#[tokio::test(start_paused = true)]
+async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_drain_stall() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let done = dir.path().join("done");
+	a_consumer_that_takes_nothing_past_the_deadline(
+		Shell::new(None),
+		"echo one; : > done",
+		Some(dir.path().to_string_lossy().into_owned()),
+		move || done.exists(),
+	)
+	.await;
+}
+
+/// How long a write to a `held://` file waits for its thread.
+const WRITE_OFF_THE_CLOCK: Duration = Duration::from_millis(50);
+
+/// `held://`: a directory whose files take a write only once a thread of
+/// their own has slept `WRITE_OFF_THE_CLOCK` of real time, which the paused
+/// clock does not wait for, as a write to the run's output pipe waits for
+/// its writer thread on macOS and Windows; `done` is set once `held://done`
+/// is opened. Every other path is a directory.
+#[derive(Debug, Default)]
+struct Held {
+	done: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+struct HeldFile;
+
+const fn held_meta(kind: pi_vfs::FileKind, mode: u32) -> pi_vfs::Metadata {
+	pi_vfs::Metadata::new(pi_vfs::FileType::from_kind(kind), 0, pi_vfs::Permissions::from_mode(mode))
+}
+
+fn is_held_file(path: &std::path::Path) -> bool {
+	let name = path.to_str().and_then(|p| p.strip_prefix("held://"));
+	name.is_some_and(|name| !name.is_empty())
+}
+
+#[async_trait::async_trait]
+impl pi_vfs::FileHandle for HeldFile {
+	async fn read(&self, _buf: &mut [u8]) -> io::Result<usize> {
+		Ok(0)
+	}
+
+	async fn write(&self, buf: &[u8]) -> io::Result<usize> {
+		let (taken, take) = tokio::sync::oneshot::channel();
+		std::thread::spawn(move || {
+			std::thread::sleep(WRITE_OFF_THE_CLOCK);
+			let _ = taken.send(());
+		});
+		let _ = take.await;
+		Ok(buf.len())
+	}
+
+	async fn seek(&self, _pos: std::io::SeekFrom) -> io::Result<u64> {
+		Ok(0)
+	}
+
+	async fn metadata(&self) -> io::Result<pi_vfs::Metadata> {
+		Ok(held_meta(pi_vfs::FileKind::File, 0o644))
+	}
+}
+
+#[async_trait::async_trait]
+impl pi_vfs::FileSystem for Held {
+	async fn open(
+		&self,
+		path: &std::path::Path,
+		_options: &pi_vfs::OpenOptions,
+	) -> io::Result<pi_vfs::File> {
+		if !is_held_file(path) {
+			return Err(io::ErrorKind::IsADirectory.into());
+		}
+		if path == std::path::Path::new("held://done") {
+			self.done.store(true, Ordering::SeqCst);
+		}
+		Ok(pi_vfs::File::from_handle(HeldFile))
+	}
+
+	async fn metadata(&self, path: &std::path::Path) -> io::Result<pi_vfs::Metadata> {
+		if is_held_file(path) {
+			return Ok(held_meta(pi_vfs::FileKind::File, 0o644));
+		}
+		Ok(held_meta(pi_vfs::FileKind::Dir, 0o755))
+	}
+
+	async fn read_dir(&self, _path: &std::path::Path) -> io::Result<pi_vfs::ReadDir> {
+		Ok(pi_vfs::ReadDir::from_entries(Vec::new()))
+	}
+}
+
+/// The same with a command that waits for a thread before it ends, on every
+/// platform: its write to `held://f` is taken only once a thread has slept
+/// (see [`Held`]). Without the hold the clock reaches the deadline during
+/// that write, and the run times out. `held://done` marks the command's end.
+#[tokio::test(start_paused = true)]
+async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_a_held_write() {
+	let provider = Held::default();
+	let done = Arc::clone(&provider.done);
+	let filesystem = pi_vfs::Fs::new(Arc::new(provider));
+	a_consumer_that_takes_nothing_past_the_deadline(
+		Shell::new(Some(ShellOptions { filesystem, ..Default::default() })),
+		"echo one; echo x > held://f; : > held://done",
+		None,
+		move || done.load(Ordering::SeqCst),
+	)
+	.await;
 }
 
 /// A command still running at the deadline times out. Unix only: on
