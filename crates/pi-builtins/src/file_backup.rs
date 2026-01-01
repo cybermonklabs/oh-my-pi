@@ -112,11 +112,11 @@ pub(crate) struct BackupExists;
 /// ending in `~` when too long for the directory ([`fallback_name`]).
 ///
 /// `Err(BackupExists)` where that `~` name must not be taken:
-/// - It is `path` itself (a name ending in `~`, cut to fit): the rename
-///   would leave `path` in place and the caller then replace it, so no
-///   backup is kept. GNU's mv and cp refuse it in a numbered mode; in a
-///   simple one, and in ln, GNU 9.4 and 9.7 lose the old contents with
-///   status 0 (cp fails, keeping them).
+/// - It is `path` itself (a name ending in `~`, cut to fit): the rename would
+///   leave `path` in place and the caller then replace it, so no backup is
+///   kept. GNU's mv and cp refuse it in a numbered mode; in a simple one, and
+///   in ln, GNU 9.4 and 9.7 lose the old contents with status 0 (cp fails,
+///   keeping them).
 /// - `exclusive`, in a numbered mode, and an entry holds it: GNU's mv and cp
 ///   rename a numbered backup without replacing (`RENAME_NOREPLACE`) and fail
 ///   `EEXIST` on the `~` name. GNU's ln replaces it; its callers pass
@@ -155,7 +155,9 @@ pub(crate) fn backup_path(
 	let mut version = match &listing.highest {
 		Some(highest) => next_version(highest),
 		// A simple backup is renamed with replacement, by GNU too.
-		None if mode == BackupMode::Existing => return fit(filesystem, path, simple(suffix.as_ref()), false),
+		None if mode == BackupMode::Existing => {
+			return fit(filesystem, path, simple(suffix.as_ref()), false);
+		},
 		None => b"1".to_vec(),
 	};
 	if !listing.complete {
@@ -229,7 +231,8 @@ fn list_backups(filesystem: &BlockingFs, path: &Path) -> Listing {
 		else {
 			continue;
 		};
-		let counts = matches!(version.first(), Some(b'1'..=b'9')) && version.iter().all(u8::is_ascii_digit);
+		let counts =
+			matches!(version.first(), Some(b'1'..=b'9')) && version.iter().all(u8::is_ascii_digit);
 		if counts
 			&& listing
 				.highest
@@ -247,7 +250,7 @@ fn list_backups(filesystem: &BlockingFs, path: &Path) -> Listing {
 fn backup_dir(path: &Path) -> &Path {
 	parent_path(path)
 		.filter(|dir| !dir.as_os_str().is_empty())
-		.unwrap_or(Path::new("."))
+		.unwrap_or_else(|| Path::new("."))
 }
 
 /// `version` (ASCII digits) plus one, as digits.
@@ -286,7 +289,11 @@ fn fallback_name(filesystem: &BlockingFs, path: &Path, backup: &Path) -> Option<
 			return None;
 		}
 		let name = file_name(path).unwrap_or_default();
-		let keep = if limit <= name.len() { limit.saturating_sub(1) } else { name.len() };
+		let keep = if limit <= name.len() {
+			limit.saturating_sub(1)
+		} else {
+			name.len()
+		};
 		let mut cut = name.as_bytes()[..keep].to_vec();
 		cut.push(b'~');
 		Some(with_file_name(path, std::ffi::OsString::from_vec(cut)))
@@ -358,7 +365,12 @@ pub(crate) fn source_is_destination_backup(
 /// mv, cp and ln leave it. With nothing at `backup` the backup replaces no
 /// entry (`ln -s -b dest~ dest`, before `dest~` exists).
 #[cfg(any(feature = "util.cp", feature = "util.ln", feature = "util.mv"))]
-pub(crate) fn backup_is_source(filesystem: &BlockingFs, source: &Path, follow_source: bool, backup: &Path) -> bool {
+pub(crate) fn backup_is_source(
+	filesystem: &BlockingFs,
+	source: &Path,
+	follow_source: bool,
+	backup: &Path,
+) -> bool {
 	if filesystem.symlink_metadata(backup).is_err() {
 		return false;
 	}
@@ -381,7 +393,10 @@ fn followed_entries(filesystem: &BlockingFs, path: &Path) -> Vec<PathBuf> {
 	let mut entries = vec![path.to_path_buf()];
 	let mut current = path.to_path_buf();
 	for _ in 0..40 {
-		if !filesystem.symlink_metadata(&current).is_ok_and(|metadata| metadata.is_symlink()) {
+		if !filesystem
+			.symlink_metadata(&current)
+			.is_ok_and(|metadata| metadata.is_symlink())
+		{
 			break;
 		}
 		let Ok(target) = filesystem.read_link(&current) else {
@@ -400,15 +415,15 @@ fn followed_entries(filesystem: &BlockingFs, path: &Path) -> Vec<PathBuf> {
 }
 
 /// Whether `a` and `b` name the same directory entry:
-/// - the same name in the same directory, as gnulib's `same_nameat` decides
-///   it, except that the directories are compared as [`same_file`] compares
-///   files, following a symbolic link to a directory as the rename does,
-///   where gnulib `lstat`s them;
-/// - or, where names fold (a case-insensitive filesystem, on which `DEST~`
-///   and `dest~` name one entry), one file with a single link, read with
-///   `lstat` under both names: a file with one link has one entry. A file
-///   with more links cannot be told apart this way; for cp, `copy_data`
-///   finds such a source replaced when it opens it, as GNU cp does.
+/// - the same name in the same directory, as gnulib's `same_nameat` decides it,
+///   except that the directories are compared as [`same_file`] compares files,
+///   following a symbolic link to a directory as the rename does, where gnulib
+///   `lstat`s them;
+/// - or, where names fold (a case-insensitive filesystem, on which `DEST~` and
+///   `dest~` name one entry), one file with a single link, read with `lstat`
+///   under both names: a file with one link has one entry. A file with more
+///   links cannot be told apart this way; for cp, `copy_data` finds such a
+///   source replaced when it opens it, as GNU cp does.
 ///
 /// Directories cannot be hard links, so a directory is one entry.
 #[cfg(any(feature = "util.cp", feature = "util.ln", feature = "util.mv"))]
@@ -419,7 +434,9 @@ pub(crate) fn same_entry(filesystem: &BlockingFs, a: &Path, b: &Path) -> bool {
 	if a_name == b_name && same_file(filesystem, backup_dir(a), true, backup_dir(b), true) {
 		return true;
 	}
-	let (Ok(a_metadata), Ok(b_metadata)) = (filesystem.symlink_metadata(a), filesystem.symlink_metadata(b)) else {
+	let (Ok(a_metadata), Ok(b_metadata)) =
+		(filesystem.symlink_metadata(a), filesystem.symlink_metadata(b))
+	else {
 		return false;
 	};
 	a_metadata.nlink() == Some(1)
@@ -433,7 +450,13 @@ pub(crate) fn same_entry(filesystem: &BlockingFs, a: &Path, b: &Path) -> bool {
 /// file: by file identity when both have one on the same kind of
 /// filesystem, else by location ([`location`]).
 #[cfg(any(feature = "util.cp", feature = "util.ln", feature = "util.mv"))]
-pub(crate) fn same_file(filesystem: &BlockingFs, a: &Path, follow_a: bool, b: &Path, follow_b: bool) -> bool {
+pub(crate) fn same_file(
+	filesystem: &BlockingFs,
+	a: &Path,
+	follow_a: bool,
+	b: &Path,
+	follow_b: bool,
+) -> bool {
 	let metadata = |path: &Path, follow: bool| {
 		if follow {
 			filesystem.metadata(path)
@@ -462,7 +485,8 @@ fn location(filesystem: &BlockingFs, path: &Path, follow: bool) -> PathBuf {
 	let found = if follow {
 		canonical(path)
 	} else {
-		file_name(path).and_then(|name| canonical(backup_dir(path)).map(|dir| child_path(&dir, &name)))
+		file_name(path)
+			.and_then(|name| canonical(backup_dir(path)).map(|dir| child_path(&dir, &name)))
 	};
 	found.unwrap_or_else(|| normalize_lexically(path))
 }

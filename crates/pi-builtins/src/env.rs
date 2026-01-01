@@ -566,12 +566,18 @@ impl Run<'_> {
 		// The line as the program gets it: `-a NAME` is its `argv[0]`.
 		let args = command.args();
 		let argv0 = command.presented_argv0().unwrap_or(args[0].as_os_str());
-		let line = line_bytes(std::iter::once(argv0).chain(args[1..].iter().map(OsString::as_os_str)));
+		let line =
+			line_bytes(std::iter::once(argv0).chain(args[1..].iter().map(OsString::as_os_str)));
 		match self.host.run_command(command) {
 			Ok(status) => Ok(status.code()),
 			Err(error)
 				if hand_up
-					&& command_line_too_long(&error, std::path::Path::new(&os_string(&program)), line, &dir)
+					&& command_line_too_long(
+						&error,
+						std::path::Path::new(&os_string(&program)),
+						line,
+						&dir,
+					)
 					&& self.host.hand_up_too_long(&error) =>
 			{
 				Err(EXIT_CANNOT_INVOKE)

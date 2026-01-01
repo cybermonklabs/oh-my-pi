@@ -1483,7 +1483,7 @@ mod tests {
 
 		/// `-K`: a directory whose destination name is a symlink to a directory
 		/// is never given its mode through the symlink. Upstream's
-		/// do_chmod_atfd refuses it with ELOOP, whatever the platform answers a
+		/// `do_chmod_atfd` refuses it with ELOOP, whatever the platform answers a
 		/// no-follow chmod of a symlink (Linux: EOPNOTSUPP), and the run ends 23.
 		#[test]
 		fn dir_mode_through_a_dirlink_is_refused_with_eloop() {
@@ -1498,12 +1498,15 @@ mod tests {
 			let opts = MetaOpts { perms: true, keep_dirlinks: true, ..MetaOpts::default() };
 			// The generator stats a -K directory through its symlink.
 			let local = tree.stat(rel).unwrap();
-			let bits = set_file_attrs(&tree, rel, &entry(0o040755), Some(&local), &opts, 0, &logger).unwrap();
+			let bits =
+				set_file_attrs(&tree, rel, &entry(0o040755), Some(&local), &opts, 0, &logger).unwrap();
 			assert_eq!(bits & ITEM_REPORT_PERMS, 0);
 			logger.flush();
 			let eloop = io::Error::from_raw_os_error(libc::ELOOP);
 			let tail = format!(": {} ({})", log::strerror(&eloop), libc::ELOOP);
-			let want = [&b"failed to set permissions on "[..], &full_fname(&tree, rel), tail.as_bytes()].concat();
+			let want =
+				[&b"failed to set permissions on "[..], &full_fname(&tree, rel), tail.as_bytes()]
+					.concat();
 			assert!(sink.contains(&want), "{}", String::from_utf8_lossy(&sink.0.lock().unwrap()));
 			assert!(logger.got_xfer_error());
 			assert_eq!(mode_of(&real) & 0o7777, 0o700);

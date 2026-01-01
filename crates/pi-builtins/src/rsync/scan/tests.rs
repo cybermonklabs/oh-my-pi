@@ -78,8 +78,11 @@ fn ctx_for(opts: Options, p: Proto, inc: bool, am_sender: bool, cwd: &Path) -> C
 fn assert_io_error(ctx: &Ctx, expected: i32) {
 	let got = ctx.io_error.load(Ordering::Relaxed);
 	if got != expected {
-		let logged = LOGGED.with(|sink| String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned());
-		panic!("the scan recorded io_error {got:#x}, not {expected:#x}; the contexts logged:\n{logged}");
+		let logged =
+			LOGGED.with(|sink| String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned());
+		panic!(
+			"the scan recorded io_error {got:#x}, not {expected:#x}; the contexts logged:\n{logged}"
+		);
 	}
 }
 
