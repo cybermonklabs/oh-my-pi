@@ -9,6 +9,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 let manager: AsyncJobManager;
 let notices: string[];
@@ -68,15 +69,25 @@ function recipient(deliver: (message: IrcMessage) => void | Promise<void>): Agen
 	} as unknown as AgentSession;
 }
 
-function registerPeer(id: string, deliver: (message: IrcMessage) => void | Promise<void>): void {
+/** Each case's peers keep their transcripts in a dir of that case's own, not at a fixed name in the shared /tmp. */
+const peerDirs: TempDir[] = [];
+
+afterEach(() => {
+	for (const dir of peerDirs.splice(0)) dir.removeSync();
+});
+
+function registerPeer(id: string, deliver: (message: IrcMessage) => void | Promise<void>): string {
+	const dir = TempDir.createSync("@omp-agent-message-jobs-");
+	peerDirs.push(dir);
 	AgentRegistry.global().register({
 		id,
 		displayName: id,
 		kind: "sub",
 		parentId: "Main",
-		sessionFile: `/tmp/${id}.jsonl`,
+		sessionFile: dir.join(`${id}.jsonl`),
 		session: recipient(deliver),
 	});
+	return dir.join(`${id}.jsonl`);
 }
 
 function nextTurn(): Promise<"blocked"> {
@@ -90,14 +101,14 @@ it("returns queued while delivery is held and preserves alias and broadcast orde
 	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const delivered: Array<{ body: string; progress?: boolean }> = [];
-	registerPeer("Peer", async message => {
+	const peerFile = registerPeer("Peer", async message => {
 		if (message.body === "first") {
 			entered.resolve();
 			await release.promise;
 		}
 		delivered.push({ body: message.body, progress: message.progress });
 	});
-	expect(AgentRegistry.global().bindLiveName("Alias", "Peer", "/tmp/Peer.jsonl")).toBe(true);
+	expect(AgentRegistry.global().bindLiveName("Alias", "Peer", peerFile)).toBe(true);
 	const first = write.execute("first-send", { path: "agent://Alias?progress", content: "first" });
 	let broadcast: typeof first | undefined;
 	try {
