@@ -77,10 +77,16 @@ describe("TurnRecovery.routeCandidates cache", () => {
 			getContextUsage: () => undefined,
 			configWarnings: [],
 		} as unknown as TurnRecoveryHost;
-		const recovery = new TurnRecovery(host, { deferFallbackChainValidation: true }, host.sessionManager as SessionManager);
+		const recovery = new TurnRecovery(
+			host,
+			{ deferFallbackChainValidation: true },
+			host.sessionManager as SessionManager,
+		);
 		/** What a walk with no cache answers now. */
 		const fresh = () =>
-			new TurnRecovery(host, { deferFallbackChainValidation: true }, host.sessionManager as SessionManager).routeCandidates(requested).map(c => c.spelling);
+			new TurnRecovery(host, { deferFallbackChainValidation: true }, host.sessionManager as SessionManager)
+				.routeCandidates(requested)
+				.map(c => c.spelling);
 		return { settings, registry, authStorage, requested, router, recovery, fresh };
 	}
 
