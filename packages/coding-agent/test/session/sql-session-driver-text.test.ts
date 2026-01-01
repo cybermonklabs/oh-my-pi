@@ -1073,12 +1073,13 @@ describe("a client whose errors, answers or options run its code when they are r
 	}
 
 	/**
-	 * A streamed part comes back as its content, or as the cut of the part a read stops in. A client that answers
-	 * the content column with `undefined` — a column it dropped — reached the engine's own `TypeError` where a
-	 * literal `null` was already refused and held; both are the same missing column, and both are held now.
+	 * A page of a streamed read comes back as the bytes of each part in the page's range (PostgreSQL alone gives a
+	 * part the page holds whole as its text instead). A client that answers the bytes column with `undefined` — a
+	 * column it dropped — or with a literal `null` holds the part nowhere: both are the same missing column, and the
+	 * read is refused and held rather than read on as a part of no bytes.
 	 */
 	for (const [shape, replacement] of Object.entries(withoutProjection)) {
-		it(`a streamed part whose content the client answers with ${shape}: the read is refused and held`, async () => {
+		it(`a streamed part whose bytes the client answers with ${shape}: the read is refused and held`, async () => {
 			const sqlite = new SQL("sqlite://:memory:");
 			let armed = false;
 			let handed = 0;
@@ -1090,8 +1091,8 @@ describe("a client whose errors, answers or options run its code when they are r
 						transaction: sqlite.transaction.bind(sqlite),
 					},
 					row => {
-						if (armed && Reflect.has(row, "start_offset") && typeof Reflect.get(row, "content") === "string") {
-							Reflect.set(row, "content", replacement);
+						if (armed && Reflect.has(row, "start_offset") && ArrayBuffer.isView(Reflect.get(row, "bytes"))) {
+							Reflect.set(row, "bytes", replacement);
 							handed++;
 						}
 						return row;
@@ -1117,8 +1118,8 @@ describe("a client whose errors, answers or options run its code when they are r
 				// under it where every other client error of this store is read.
 				expect({ name: refusal.name, message: refusal.message, held: heldDriverText(refusal) }).toEqual({
 					name: "StoreError",
-					message: expect.stringContaining("part.content"),
-					held: expect.stringContaining("part.content"),
+					message: expect.stringContaining("readParts.bytes"),
+					held: expect.stringContaining("readParts.bytes"),
 				});
 				await storage.drain();
 			} finally {

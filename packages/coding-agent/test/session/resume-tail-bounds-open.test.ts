@@ -208,8 +208,9 @@ describe("real bounded open beside a host that holds the session", () => {
 // If this regresses, a switch into a session read from its newest compaction's cut on fails, or reads history it does
 // not need. An Anthropic model cannot replay an OpenAI-native newest compaction: its context starts at the older one,
 // before the cut, so the switch must read the history before the cut; it threw SessionHistoryNotLoadedError and rolled
-// back instead. Resume records written under other declarations serve no reader, so the switch reads that history
-// too. A newest compaction the model replays needs none of it.
+// back instead. Resume records written under other declarations serve no reader: the switch, whose host binds its
+// declarations, refuses such a record before it adopts the session and reads the session whole instead, once. A newest
+// compaction the model replays needs none of the history before the cut.
 describe("real bounded open on a session switch", () => {
 	for (const shape of ["unreplayable", "changed carry rule", "keeps"] as const) {
 		it(`gives the full read's context and reads history only where it needs it (${shape})`, async () => {
@@ -243,7 +244,8 @@ describe("real bounded open on a session switch", () => {
 						const switched = await opened.session
 							.switchSession(fixture.file)
 							.catch((error: unknown) => String(error));
-						const readsHistory = partial && shape !== "keeps";
+						const readsHistory = partial && shape === "unreplayable";
+						const readsWhole = !partial || shape === "changed carry rule";
 						expect({
 							switched,
 							file: opened.manager.getSessionFile(),
@@ -254,10 +256,10 @@ describe("real bounded open on a session switch", () => {
 						}).toEqual({
 							switched: true,
 							file: fixture.file,
-							partial: partial ? 1 : 0,
-							full: partial ? 0 : 1,
+							partial: readsWhole ? 0 : 1,
+							full: readsWhole ? 1 : 0,
 							history: readsHistory ? 1 : 0,
-							historyLoaded: !partial || readsHistory,
+							historyLoaded: readsWhole || readsHistory,
 						});
 						contexts.push(JSON.stringify(opened.session.messages));
 					} finally {

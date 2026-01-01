@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as piUtils from "@oh-my-pi/pi-utils";
@@ -78,7 +79,8 @@ function longTranscript(id: string, cwd: string): string {
  * File storage on which another writer replaces `file` with `replacement` right after the header
  * probe read its first bytes (`readTextSlices`): before the chunked read a resume loads from. A
  * chunked read from a byte past the start is the resume's suffix probe, a window read back from the
- * end to find the newest compaction, and counts in `suffixReads`, apart from the loads in `reads`.
+ * end to find the newest compaction, and counts in `suffixReads`, apart from the loads in `reads`;
+ * so is a read with its head (`readChunksWithHead`), each window of a resume's read of a cut.
  */
 class ReplacedAfterProbeStorage extends FileSessionStorage {
 	probes = 0;
@@ -116,6 +118,19 @@ class ReplacedAfterProbeStorage extends FileSessionStorage {
 		yield* view === "stored"
 			? super.readChunks(filePath, fromByte, view, maxBytes)
 			: super.readChunks(filePath, fromByte);
+	}
+
+	/** A read with its head, as a resume reads each window of a cut: counted as {@link readChunks} counts. */
+	override async *readChunksWithHead(
+		filePath: string,
+		fromByte: number,
+		headBytes: number,
+	): AsyncGenerator<SessionStorageChunk> {
+		if (filePath === this.file) {
+			if (fromByte) this.suffixReads++;
+			else this.reads++;
+		}
+		yield* super.readChunksWithHead(filePath, fromByte, headBytes);
 	}
 }
 

@@ -27,6 +27,8 @@ import {
 	createAcpExtensionUiContext,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
+import { AgentLifecycleManager, freeAgentIdForSpawn } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionEvent, UsageFallbackConfirmation } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -847,6 +849,65 @@ describe("ACP agent", () => {
 
 		await harness.agent.dispose(postmortem.Reason.SIGTERM);
 		expect(harness.findSession(kept.sessionId)?.disposeOptions).toEqual({ reason: postmortem.Reason.SIGTERM });
+	});
+
+	it("lets each open session's reviver answer before a spawn takes a parked id, and stops asking once it closes", async () => {
+		// If this regresses, a spawn under ACP, which installs no process-wide reviver factory, takes the id of a
+		// parked subagent a session could revive, frees no id at all, or still asks the reviver of a closed session.
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		try {
+			const harness = await createHarness();
+			const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+			const registry = AgentRegistry.global();
+			const timestamp = new Date().toISOString();
+			const transcript = async (name: string, contract: boolean): Promise<string> => {
+				const file = path.join(harness.cwdA, `${name}.jsonl`);
+				const header = { type: "session", version: 3, id: `${name}-session`, timestamp, cwd: harness.cwdA };
+				const init = {
+					type: "session_init",
+					id: "init",
+					parentId: null,
+					timestamp,
+					systemPrompt: ["persisted prompt"],
+					task: "persisted task",
+					tools: ["read"],
+				};
+				await Bun.write(
+					file,
+					[header, ...(contract ? [init] : [])].map(entry => `${JSON.stringify(entry)}\n`).join(""),
+				);
+				return file;
+			};
+			const spawnOver = async (id: string, sessionFile: string) => {
+				const ref = registry.register({
+					id,
+					displayName: id,
+					kind: "sub",
+					session: null,
+					sessionFile,
+					status: "parked",
+				});
+				const spawnAllowed = await freeAgentIdForSpawn(registry, id);
+				return { spawnAllowed, kept: registry.get(id) === ref };
+			};
+
+			const open = {
+				contract: await spawnOver("Revivable", await transcript("revivable", true)),
+				bare: await spawnOver("Bare", await transcript("bare", false)),
+			};
+			await harness.agent.closeSession({ sessionId: created.sessionId });
+			const closed = await spawnOver("AfterClose", await transcript("after-close", false));
+			await harness.agent.dispose();
+
+			expect({ open, closed }).toEqual({
+				open: { contract: { spawnAllowed: false, kept: true }, bare: { spawnAllowed: true, kept: false } },
+				closed: { spawnAllowed: false, kept: true },
+			});
+		} finally {
+			AgentLifecycleManager.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+		}
 	});
 
 	it("supports multiple live ACP sessions with model and lifecycle handlers", async () => {
