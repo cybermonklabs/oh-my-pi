@@ -40,7 +40,7 @@ import type { MemoryPromptPreparation } from "../memory-backend/types";
 import { redactMemorySecrets, redactRememberWrite } from "../memory-backend/redact";
 import type { Settings } from "../config/settings";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
-import type { SessionManager } from "../session/session-manager";
+import type { SessionJournalView, SessionManager } from "../session/session-manager";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { cappedFetch, type SendGates, sessionGates } from "../session/provider-send";
 import memoryRecallChangesPrompt from "../prompts/system/memory-recall-changes.md" with { type: "text" };
@@ -82,7 +82,7 @@ type ConversationRecall =
  * record kept it: the session moves only to an entry it holds (`SessionManager.branch`). A manager without the branch
  * accessors, or an answer without the entry ids, gives the window as read.
  */
-function committedRecallMessages(manager: SessionManager, read: MemoryTranscriptAnswer): HindsightMessage[] {
+function committedRecallMessages(manager: SessionJournalView, read: MemoryTranscriptAnswer): HindsightMessage[] {
 	const messages = read.recallMessages!;
 	const ids = read.recallEntryIds;
 	if (

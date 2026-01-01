@@ -147,14 +147,19 @@ describe("--model role override thinking suffix", () => {
 				enableLsp: false,
 			});
 			try {
-				const recovery = new TurnRecovery({
-					model: () => session.model,
-					thinkingLevel: () => undefined,
-					sessionManager: session.sessionManager,
-					settings: session.settings,
-					modelRegistry: session.modelRegistry,
-					configWarnings: [],
-				} as unknown as TurnRecoveryHost);
+				// The session built its manager from the options; the recovery's movers write through that manager.
+				const recovery = new TurnRecovery(
+					{
+						model: () => session.model,
+						thinkingLevel: () => undefined,
+						sessionManager: session.sessionManager,
+						settings: session.settings,
+						modelRegistry: session.modelRegistry,
+						configWarnings: [],
+					} as unknown as TurnRecoveryHost,
+					{},
+					session.sessionManager as SessionManager,
+				);
 				const keys = recovery.retryFallbackChainKeys(lead, session.model);
 				return keys.flatMap(key => recovery.findRetryFallbackCandidates(key, lead).map(candidate => candidate.raw));
 			} finally {

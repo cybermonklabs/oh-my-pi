@@ -152,6 +152,7 @@
 		"gen:compat": "bun --cwd=packages/catalog run gen:compat",
 		"gen:models": "bun --cwd=packages/catalog run gen:models",
 		"gen:clippy": "bun scripts/gen-clippy-bazelrc.ts",
+		"gen:writer-carriers": "bun scripts/oxlint/gen-writer-carriers.ts",
 		"gen:bazel-lock": "bun scripts/gen-bazel-lock.ts",
 		"gen:grammars": "bun scripts/gen-grammars.ts",
 		"gen:stats": "bun --cwd=packages/stats run gen:stats",

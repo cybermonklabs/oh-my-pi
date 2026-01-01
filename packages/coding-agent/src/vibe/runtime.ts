@@ -25,6 +25,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { logger, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { callerConversation } from "../async/job-control";
 import type { AsyncJob, AsyncJobManagerApi, AsyncJobRunResult } from "../async/job-manager";
 import { validateAgentAccountPools } from "../config/account-pools";
 import { resolveAgentModelSelection } from "../config/model-resolver";
@@ -33,6 +34,7 @@ import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
 import vibeTurnResultTemplate from "../prompts/tools/vibe-turn-result.md" with { type: "text" };
+import { conversationOf, type OwnerConversation } from "../irc/owner-report";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
@@ -861,13 +863,17 @@ export class VibeSessionRegistry {
 	/** Spawn a persistent worker session and start its first turn in the background. */
 	async spawn(session: ToolSession, args: { cli: VibeCli; name?: string; prompt: string }): Promise<VibeSpawnOutcome> {
 		const scope = this.ownerScope(session);
-		return this.#withTerminationLock(scope, () => this.#spawnLocked(session, scope, args));
+		// The conversation that spawns the worker, read from its own session where the spawn starts, before any
+		// await: a change of conversation during one cannot make the spawn name the next one.
+		const spawner = conversationOf(session.getAgentSession?.());
+		return this.#withTerminationLock(scope, () => this.#spawnLocked(session, scope, args, spawner));
 	}
 
 	async #spawnLocked(
 		session: ToolSession,
 		scope: VibeOwnerScope,
 		args: { cli: VibeCli; name?: string; prompt: string },
+		spawner: OwnerConversation | undefined,
 	): Promise<VibeSpawnOutcome> {
 		if (this.#terminatedScopes.has(scopeKey(scope, ""))) {
 			throw new ToolError("Vibe mode has exited; enter Vibe mode again before spawning a worker.");
@@ -926,7 +932,7 @@ export class VibeSessionRegistry {
 				);
 				if (!spawnPersisted) throw new ToolError("Vibe parent session changed before the worker could start.");
 			}
-			const jobId = this.#registerTurnJob(session, manager, record, args.prompt, { first: true });
+			const jobId = this.#registerTurnJob(session, manager, record, args.prompt, { first: true, spawner });
 			return { id, jobId };
 		} catch (error) {
 			record.killed = true;
@@ -1014,16 +1020,32 @@ export class VibeSessionRegistry {
 			if (jobId) snapshots.push({ record, jobId });
 		}
 
+		const anySettled = (): boolean =>
+			snapshots.some(({ jobId }) => {
+				const job = manager.getJob(jobId);
+				return job !== undefined && job.status !== "running";
+			});
+		// Each settled turn's result is this wait's only through the claim it takes on it, one compare-and-set
+		// against every other route that hands a result over; a later wait on the same session reads its claim again.
+		const caller = callerConversation(session);
 		const collectSettled = (): VibeWaitOutcome["settled"] => {
 			const settled: VibeWaitOutcome["settled"] = [];
 			for (const { record, jobId } of snapshots) {
 				const job = manager.getJob(jobId);
 				if (!job || job.status === "running") continue;
+				const claim = manager.claimResult(
+					{ id: job.id, registration: job.registration },
+					{ route: "snapshot", ...caller, holder: `vibe:${record.id}` },
+				);
 				settled.push({
 					id: record.id,
 					jobId,
 					status: job.status,
-					resultText: job.resultText ?? job.errorText ?? "(no output)",
+					resultText: claim.won
+						? (claim.payload.text ?? claim.payload.error ?? "(no output)")
+						: claim.reason === "empty"
+							? "(no output)"
+							: `(result not handed over here: ${claim.reason})`,
 				});
 			}
 			return settled;
@@ -1036,7 +1058,7 @@ export class VibeSessionRegistry {
 		}
 
 		let waitEndedByTimeout = false;
-		if (runningJobs.length > 0 && collectSettled().length === 0) {
+		if (runningJobs.length > 0 && !anySettled()) {
 			const timeoutMs = Math.max(1, Math.trunc(args.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS));
 			const watchedJobIds = runningJobs.map(job => job.id);
 			manager.watchJobs(watchedJobIds);
@@ -1068,7 +1090,6 @@ export class VibeSessionRegistry {
 		}
 
 		const settled = collectSettled();
-		manager.consumeJobResults(settled.map(entry => entry.jobId));
 		// Current in-flight state, independent of the snapshot: a session whose
 		// watched turn settled may already be mid queued follow-up.
 		const stillRunning = watched.filter(record => record.turn !== undefined).map(record => record.id);
@@ -1355,6 +1376,7 @@ export class VibeSessionRegistry {
 		message: string,
 		signal: AbortSignal,
 		onProgress: (progress: AgentProgress) => void,
+		spawner: OwnerConversation | undefined,
 	): Promise<ExecutorOptions> {
 		const sessionFile = session.getSessionFile();
 		const sessionArtifactsDir = sessionFile ? sessionFile.slice(0, -6) : null;
@@ -1416,6 +1438,8 @@ export class VibeSessionRegistry {
 			parentMnemopiSessionState: session.getMnemopiSessionState?.(),
 			parentTelemetry: session.getTelemetry?.(),
 			parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
+			// The conversation that spawns the worker, read where the spawn started: its wake turns' reports are its.
+			spawner,
 			rootSessionId: spawnRootSessionId(session),
 			parentPromptCacheKey: session.getPromptCacheKey?.(),
 			parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
@@ -1432,7 +1456,7 @@ export class VibeSessionRegistry {
 		manager: AsyncJobManagerApi,
 		record: VibeRecord,
 		message: string,
-		options: { first: boolean },
+		options: { first: boolean; spawner?: OwnerConversation },
 	): string {
 		const turnIndex = record.turnCount + 1;
 		const turn: VibeTurn = {
@@ -1481,7 +1505,9 @@ export class VibeSessionRegistry {
 						throw new ToolError(`Vibe session "${record.id}" changed parent scope before its turn started.`);
 					}
 					const result = options.first
-						? await runSubprocess(await this.#buildSpawnOptions(session, record, message, signal, onProgress))
+						? await runSubprocess(
+								await this.#buildSpawnOptions(session, record, message, signal, onProgress, options.spawner),
+							)
 						: await runSubagentFollowUpTurn({
 								id: record.id,
 								agent: record.agent,

@@ -90,12 +90,7 @@ const settings = Settings.isolated({
 	"autolearn.enabled": false,
 	modelRoles: { default: "mock/mock-model" },
 });
-const create = async (
-	name: string,
-	tools: string[],
-	agentId?: string,
-	sessionManager?: AgentSession["sessionManager"],
-) => {
+const create = async (name: string, tools: string[], agentId?: string, sessionManager?: SessionManager) => {
 	const { session } = await createAgentSession({
 		cwd,
 		agentDir: profileDir,

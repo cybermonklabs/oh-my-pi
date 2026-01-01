@@ -27,6 +27,7 @@ import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type {
 	AsyncJob,
 	AsyncJobBackgroundOptions,
+	AsyncJobCancelFilter,
 	AsyncJobDeliverySink,
 	AsyncJobDeliveryState,
 	AsyncJobDetails,
@@ -36,13 +37,21 @@ import type {
 	AsyncJobReapResult,
 	AsyncJobRegistrationRef,
 	AsyncJobRegisterOptions,
+	AsyncJobResultRef,
 	AsyncJobRun,
 	AsyncJobRunContext,
 	AsyncJobRunResult,
 	AsyncJobType,
 	DeliverySinkOptions,
+	OwnerConversationBinding,
 	PublishSettledOptions,
+	ResultClaim,
+	ResultClaimant,
+	ResultClaimHolder,
+	ResultInspection,
+	ResultViewer,
 } from "../../async/job-manager";
+import { DELIVERY_REFUSED, reportUndeliveredOwnerResult, sinkTakesJob } from "../../async/job-manager";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import type { RemoteObject } from "../rpc";
@@ -50,6 +59,7 @@ import {
 	type AsyncJobManagerProtocol,
 	type AsyncJobWire,
 	fromWireSignal,
+	type ResultClaimWire,
 	type JobFeedDelta,
 	type JobFeedSource,
 	toWireReason,
@@ -148,7 +158,10 @@ class WorkerJobFeed {
 	}
 }
 
-/** Worker-side job row: a projection of main's row plus local stand-ins for its live fields. */
+/**
+ * Worker-side job row: a projection of main's row plus local stand-ins for its live fields. It carries no settled
+ * result, as main's row does not: a worker's route takes one through `claimResult` or `inspectResult` on main.
+ */
 export class RemoteAsyncJob implements AsyncJob {
 	readonly id: string;
 	readonly registration?: string;
@@ -158,15 +171,13 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly endTime?: number;
 	readonly label: string;
 	readonly intent?: string;
-	readonly resultText?: string;
-	readonly errorText?: string;
-	readonly structured?: AsyncJob["structured"];
 	readonly progressText?: string;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
 	readonly agentId?: string;
 	readonly agentInstanceId?: string;
 	readonly ownerInstanceId?: string;
+	readonly ownerConversation?: AsyncJob["ownerConversation"];
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
@@ -185,15 +196,13 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.endTime = wire.endTime;
 		this.label = wire.label;
 		this.intent = wire.intent;
-		this.resultText = wire.resultText;
-		this.errorText = wire.errorText;
-		this.structured = wire.structured;
 		this.progressText = wire.progressText;
 		this.latestDetails = wire.latestDetails;
 		this.ownerId = wire.ownerId;
 		this.agentId = wire.agentId;
 		this.agentInstanceId = wire.agentInstanceId;
 		this.ownerInstanceId = wire.ownerInstanceId;
+		this.ownerConversation = wire.ownerConversation;
 		this.agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
 		this.foreground = wire.foreground;
@@ -340,6 +349,7 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 			agentId: options?.agentId,
 			agentInstanceId: options?.agentInstanceId,
 			ownerInstanceId: options?.ownerInstanceId,
+			ownerConversation: options?.ownerConversation,
 			onProgress: options?.onProgress,
 			queued: options?.queued,
 			foreground: options?.foreground,
@@ -366,7 +376,7 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return id;
 	}
 
-	cancel(id: string, filter?: AsyncJobFilter, reason?: unknown): boolean {
+	cancel(id: string, filter?: AsyncJobCancelFilter, reason?: unknown): boolean {
 		return this.#remote.callSync("cancel", id, filter, toWireReason(reason));
 	}
 
@@ -431,6 +441,71 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return this.#remote.callSync("isJobResultConsumed", jobId);
 	}
 
+	/**
+	 * Taken on main, which holds the row and every claim, by one synchronous call. Whether the claimant's branch
+	 * still holds the asking turn is read here, on the claimant's own thread, where its branch is, and sent with
+	 * the call: the thread does nothing else until main answers, so that read and main's compare-and-set act as
+	 * one step, and main — which knows a lost report's result is open to any conversation of the owner's name —
+	 * decides as it does for a claimant of its own.
+	 */
+	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim {
+		const wire: ResultClaimWire = this.#remote.callSync("claimResult", ref, {
+			route: claimant.route,
+			instanceId: claimant.instanceId,
+			holdsAsk: this.#holdsAsk(ref, claimant.holdsEntry),
+			...(claimant.holder !== undefined ? { holder: claimant.holder } : {}),
+		});
+		if (!wire.won) return wire;
+		const settled: AsyncJobResultRef = { id: ref.id, registration: wire.registration };
+		return {
+			won: true,
+			payload: wire.payload,
+			settle: delivered => this.settleResultClaim(settled, delivered),
+			// Main's custody of a report's claim: given to main's bus with each copy, it crosses back as that function.
+			...(wire.fate ? { rowThreadFate: wire.fate } : {}),
+		};
+	}
+
+	settleResultClaim(ref: AsyncJobResultRef, delivered: boolean): void {
+		this.#remote.callSync("settleResultClaim", ref, delivered);
+	}
+
+	/** Whether the branch of this thread still holds one of the asks the row names; read here, decided on main. */
+	#holdsAsk(ref: AsyncJobResultRef, holdsEntry: ((entryId: string) => boolean) | undefined): boolean {
+		// With no entry test, every ask of the row counts as the caller's (`holdsAnAsk` of irc/owner-report), so no entry is read:
+		// a report's claim and a sink's view ask nothing of the owner's conversation, and this thread makes no call
+		// over the wire for them.
+		if (!holdsEntry) return true;
+		// The entries of the registration the result belongs to, which main resolves the same way, and not the ones
+		// of whichever row holds the id here: a later job takes a freed id, and its ask is not this result's.
+		const entries = this.#remote.callSync("resultAskingEntries", ref);
+		return entries.length === 0 || entries.some(entryId => holdsEntry(entryId) !== false);
+	}
+
+	/** Read on main, as {@link claimResult} is; the asking turn is read here, on the viewer's thread. */
+	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection {
+		return this.#remote.callSync("inspectResult", ref, {
+			instanceId: viewer.instanceId,
+			holdsAsk: this.#holdsAsk(ref, viewer.holdsEntry),
+		});
+	}
+
+	/** Read on main, as {@link inspectResult} is; the asking turn is read here, on the viewer's thread. */
+	resultIsOpenTo(ref: AsyncJobResultRef, viewer: ResultViewer): boolean {
+		return this.#remote.callSync("resultIsOpenTo", ref, {
+			instanceId: viewer.instanceId,
+			holdsAsk: this.#holdsAsk(ref, viewer.holdsEntry),
+		});
+	}
+
+	resultAskingEntries(ref: AsyncJobResultRef): string[] {
+		return this.#remote.callSync("resultAskingEntries", ref);
+	}
+
+	resultClaimHolder(jobId: string, registration?: string): ResultClaimHolder | undefined {
+		return this.#remote.callSync("resultClaimHolder", jobId, registration);
+	}
+
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void {
 		this.#remote.callSync("cancelAll", filter, toWireReason(reason));
 	}
@@ -460,19 +535,31 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return localUnsubscribe(
 			this.#remote.callSync("registerDeliverySink", ownerId, (jobId, text, job) => {
 				const row = job ? this.#row(job) : undefined;
-				// The instance check runs here, on the sink's own thread, where its conversation is known: a job
-				// bound to an owner instance goes to that instance only (`sinkTakesJob` in the job manager).
-				const sinkInstance = options?.instanceId;
-				if (row?.ownerInstanceId !== undefined && sinkInstance && sinkInstance() !== row.ownerInstanceId) {
-					logger.warn("Async job delivery refused: the owner's name holds another session instance", {
+				// The conversation check runs here, on the sink's own thread, where its conversation is known: a job
+				// bound to an owner instance goes to that instance only, while its branch holds the turn that asked
+				// (`sinkTakesJob` in the job manager). A result it refuses goes to the owner's name by IRC, marked, from
+				// this thread, as the job manager sends one it refuses itself: the report takes the result's claim on
+				// main's row first (`claimResult`, one synchronous call), so no other route hands it over meanwhile.
+				// Main neither counts the result delivered nor sends it again.
+				if (row && !sinkTakesJob(row, options)) {
+					logger.warn("Async job delivery refused: the owner's name holds another conversation", {
 						jobId,
 						ownerId,
 					});
-					return;
+					reportUndeliveredOwnerResult({ ...row, ownerId: row.ownerId ?? ownerId }, this);
+					return DELIVERY_REFUSED;
 				}
 				return sink(jobId, text, row);
 			}),
 		);
+	}
+
+	/**
+	 * On main, which holds the job's row and deliveries; a delivery's instance check here (above) reads the row main
+	 * hands over, so it follows the binding too.
+	 */
+	rebindOwnerConversation(ref: AsyncJobRegistrationRef, binding: OwnerConversationBinding): boolean {
+		return this.#remote.callSync("rebindOwnerConversation", ref, binding);
 	}
 
 	waitForOwnerJobs(ownerId: string, options?: { timeoutMs?: number; excludeSuppressed?: boolean }): Promise<boolean> {
@@ -487,8 +574,8 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return this.#remote.call("drainDeliveries", options);
 	}
 
-	isDeliverySuppressed(jobId: string): boolean {
-		return this.#remote.callSync("isDeliverySuppressed", jobId);
+	isDeliverySuppressed(jobId: string, registration?: string): boolean {
+		return this.#remote.callSync("isDeliverySuppressed", jobId, registration);
 	}
 
 	isDeliveryPending(jobId: string): boolean {

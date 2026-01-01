@@ -11,6 +11,7 @@ import { settingsThreadService } from "../../src/thread/services/settings";
 import { collectGarbage } from "../helpers/heap-snapshot";
 import { rejectionMessage, rejectionOf } from "../helpers/rejection";
 import { type Probe, ResultFrames, RuntimeWorkers } from "../helpers/runtime-service-workers";
+import { inspectedResult } from "../helpers/job-result";
 
 /** The timeout of each case's teardown: far past what stopping its workers takes. */
 const TEARDOWN_TIMEOUT_MS = 30_000;
@@ -309,7 +310,9 @@ describe("this file's worker fixture", () => {
 		// A result still held when teardown starts.
 		const kept = await registerJob(holding, manager, { id: "kept", inputs: true });
 		const keptRow = manager.getJob(kept);
-		const keptSettles = rowSettles(manager, kept);
+		// Read as the row settles: teardown disposes the manager after the held result lands, and a disposed manager
+		// keeps no row to inspect.
+		const keptSettles = rowSettles(manager, kept).then(() => inspectedResult(manager, keptRow));
 		const held = frames.hold("kept result");
 		await holding("finish", kept, "kept result");
 		await held;
@@ -326,12 +329,12 @@ describe("this file's worker fixture", () => {
 		} finally {
 			exitHook.mockRestore();
 		}
-		await keptSettles;
+		const keptResult = await keptSettles;
 		await Promise.all(closes);
 		expect({
 			readiness,
 			heldResult,
-			kept: { resultText: keptRow?.resultText, errorText: keptRow?.errorText },
+			kept: { resultText: keptResult?.text, errorText: keptResult?.error },
 			stopped:
 				stopped instanceof AggregateError
 					? stopped.errors.map(error => (error instanceof Error ? error.message : String(error)))

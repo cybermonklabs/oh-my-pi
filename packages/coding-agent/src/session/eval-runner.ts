@@ -13,14 +13,14 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ToolSession } from "../tools";
 import { outputMeta } from "../tools/output-meta";
 import type { PythonExecutionMessage } from "./messages";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 
 import { cfgPythonInterpreter, cfgPythonKernelMode } from "../eval/settings";
 
 /** Capabilities the eval runner borrows from its owning session. */
 export interface EvalRunnerHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	extensionRunner(): ExtensionRunner | undefined;
 	evalToolSession?: ToolSession;

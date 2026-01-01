@@ -56,6 +56,7 @@ import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { __resetDirsFromEnvForTests, getAgentDir, isRecord, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { inspectedResult } from "../helpers/job-result";
 
 const AGENT_ID = "ParkedRelease";
 const TASK_AGENT: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
@@ -1166,7 +1167,7 @@ async function vibeParent(skills: () => readonly Skill[]): Promise<VibeParent> {
 			});
 			const job = asyncJobManager.getJob(jobId);
 			await job?.promise;
-			expect(job?.status, job?.errorText).toBe("completed");
+			expect(job?.status, inspectedResult(asyncJobManager, job)?.error).toBe("completed");
 			return id;
 		},
 		releaseRecordings,

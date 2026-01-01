@@ -153,7 +153,7 @@ describe("a transition publishes the agent's journal only with that journal's me
 			skipPythonPreflight: true,
 		});
 		openSessions.push(session);
-		return { a, b, session, peer: tempDir.join("peer.jsonl") };
+		return { a, b, session, sessionManager, peer: tempDir.join("peer.jsonl") };
 	}
 
 	/** Every journal the registry is told the main agent runs, from now on, in order. */
@@ -530,10 +530,10 @@ describe("a transition publishes the agent's journal only with that journal's me
 
 		it("keeps A whole through a new session whose journal fails to open, while it flushes and after", async () => {
 			using tempDir = TempDir.createSync("@omp-binding-new-fail-");
-			const { a, session, peer } = await runA(tempDir);
+			const { a, session, sessionManager, peer } = await runA(tempDir);
 			const inFlush = gate();
 			holdManager(session, "flush", "before", inFlush);
-			spyOn(session.sessionManager, "newSession").mockImplementation(async () => {
+			spyOn(sessionManager, "newSession").mockImplementation(async () => {
 				throw new Error("injected failure opening the new journal");
 			});
 

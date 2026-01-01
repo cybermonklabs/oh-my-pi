@@ -342,8 +342,9 @@ describe("AgentSession dispose releases retained memory", () => {
 
 		let releaseCalls = 0;
 		const secondRelease = Promise.withResolvers<void>();
-		const realRelease = current.sessionManager.releaseRetainedEntries.bind(current.sessionManager);
-		vi.spyOn(current.sessionManager, "releaseRetainedEntries").mockImplementation(() => {
+		// The session holds this manager; its view (`current.sessionManager`) has no release.
+		const realRelease = sessionManager.releaseRetainedEntries.bind(sessionManager);
+		vi.spyOn(sessionManager, "releaseRetainedEntries").mockImplementation(() => {
 			realRelease();
 			releaseCalls++;
 			if (releaseCalls === 2) secondRelease.resolve();
@@ -435,8 +436,9 @@ describe("AgentSession dispose releases retained memory", () => {
 
 		let releaseCalls = 0;
 		const secondRelease = Promise.withResolvers<void>();
-		const realRelease = current.sessionManager.releaseRetainedEntries.bind(current.sessionManager);
-		vi.spyOn(current.sessionManager, "releaseRetainedEntries").mockImplementation(() => {
+		// The session holds this manager; its view (`current.sessionManager`) has no release.
+		const realRelease = sessionManager.releaseRetainedEntries.bind(sessionManager);
+		vi.spyOn(sessionManager, "releaseRetainedEntries").mockImplementation(() => {
 			realRelease();
 			releaseCalls++;
 			if (releaseCalls === 2) secondRelease.resolve();
