@@ -1274,6 +1274,13 @@ function renderAgentResult(
 		}
 	}
 
+	// The run's changes were captured, but its workspace could not be removed: say where it is kept.
+	if (result.isolationLeftover) {
+		lines.push(
+			`${continuePrefix}${theme.fg("warning", truncateToWidth(`Workspace left at: ${replaceTabs(shortenPath(result.isolationLeftover))}`, TRUNCATE_LENGTHS.CONTENT))}`,
+		);
+	}
+
 	// A retry failure is the task's terminal reason. Show its decoded provider
 	// message instead of the generic result error, which often starts with the
 	// same raw JSON envelope; expanded, the full diagnostic (dump path,
@@ -2651,6 +2658,12 @@ export interface SingleResult {
 	 * other copy of that work, so these paths are the durable record.
 	 */
 	nestedPatchPaths?: string[];
+	/**
+	 * Where what is left of the isolation workspace is kept when its removal
+	 * failed after the run's changes were captured (patch files or task
+	 * branch): the run keeps its outcome, and its summary names this path.
+	 */
+	isolationLeftover?: string;
 	/** Data extracted by registered subprocess tool handlers (keyed by tool name) */
 	extractedToolData?: Record<string, unknown[]>;
 	/**

@@ -30,4 +30,7 @@
 {{mergeSummary}}
 </merge-summary>
 {{/if}}
+{{#if isolationLeftover}}
+<system-notification>The isolated workspace could not be removed after the run's changes were captured; what is left of it is kept at {{isolationLeftover}}. `omp worktree clear` reclaims it once this session has exited.</system-notification>
+{{/if}}
 </task-result>
