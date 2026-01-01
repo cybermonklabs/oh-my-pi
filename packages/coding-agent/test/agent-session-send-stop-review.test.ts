@@ -139,7 +139,11 @@ describe("AgentSession Stop scope", () => {
 			await withTimeout(stop, BOUND_MS, "Older stop did not finish");
 			await withTimeout(session.waitForIdle(), BOUND_MS, "Session did not become idle");
 			if (unwind === "replace") {
-				await withTimeout(sdkPrompt(agent, "After replacement."), BOUND_MS, "Replacement-session prompt did not settle");
+				await withTimeout(
+					sdkPrompt(agent, "After replacement."),
+					BOUND_MS,
+					"Replacement-session prompt did not settle",
+				);
 				expect(requestedPrompts(mock).slice(during.length)).toEqual(["After replacement."]);
 			}
 			return during;
@@ -157,5 +161,4 @@ describe("AgentSession Stop scope", () => {
 	it("Send refusal: a new SDK prompt cannot send using the outgoing transcript during disconnected replacement", async () => {
 		expect(await sdkRequestsDuring("replace")).toEqual([OLDER_PROMPT]);
 	});
-
 });
