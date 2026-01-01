@@ -20,6 +20,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { heldClientError } from "../helpers/driver-text";
+import { rejectionOf } from "../helpers/rejection";
 import { readStoredParts, readStoredSession, readStoredSessions } from "../helpers/sql-session-storage";
 
 const MiB = 1024 * 1024;
@@ -274,7 +276,17 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 				`WHEN OLD.path = '${source}' BEGIN SELECT RAISE(ABORT, 'move rejected'); END`,
 		);
 
-		await expect(storage.rename(source, destination)).rejects.toThrow("move rejected");
+		// SQLite's refusal reaches the caller held: its message is the client's codes alone, and the trigger's own
+		// words are kept as the held error's `driverError`.
+		const refused = await rejectionOf(storage.rename(source, destination));
+		const driver = heldClientError(refused);
+		expect({
+			message: refused instanceof Error ? refused.message : String(refused),
+			words: driver instanceof Error ? driver.message : String(driver),
+		}).toEqual({
+			message: "SQL client error SQLITE_CONSTRAINT_TRIGGER",
+			words: expect.stringContaining("move rejected"),
+		});
 
 		expect(await storage.readText(source)).toBe("source\n");
 		expect(await storage.readText(destination)).toBe("destination\n");
@@ -1326,7 +1338,10 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 			5,
 		]);
 
-		const parts = queries.filter(q => q.sql.startsWith("INSERT INTO omp_session_files_parts"));
+		// The part inserts, not start-up's grants probe of the table, which inserts no row (`... WHERE 1 = 0`).
+		const parts = queries.filter(
+			q => q.sql.startsWith("INSERT INTO omp_session_files_parts") && !q.sql.endsWith(" WHERE 1 = 0"),
+		);
 		expect(parts.map(q => q.values)).toEqual([
 			["/s/replace.jsonl", 0, "body\n"],
 			[6, "chunk\n", "/s/m.jsonl", 6],

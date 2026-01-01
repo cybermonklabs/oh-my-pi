@@ -16,6 +16,8 @@
 import { expect, it } from "bun:test";
 import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
+import { toError } from "@oh-my-pi/pi-utils";
+import { heldClientError } from "../helpers/driver-text";
 import { rejectionOf } from "../helpers/rejection";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./sql-statement-recorder";
@@ -42,10 +44,19 @@ async function writeLockFree(take: (query: string) => Promise<unknown>): Promise
 	return answer;
 }
 
-/** The messages of a rejection's errors: an `AggregateError`'s own list, or the one error's. */
+/**
+ * The messages of a rejection's errors: an `AggregateError`'s own list, or the one error. The store's own
+ * errors (`SqlSessionStorage: ...`) give their message; every other one is a client's, which the store hands on
+ * held, as an error whose message is its codes alone and which keeps the client's own error as `driverError`:
+ * each of those must be held, and the message read is the held error's.
+ */
 function failures(error: unknown): string[] {
-	if (error instanceof AggregateError) return error.errors.map(each => (each as Error).message);
-	return [error instanceof Error ? error.message : String(error)];
+	return (error instanceof AggregateError ? error.errors : [error]).map(each => {
+		const message = toError(each).message;
+		if (message.startsWith("SqlSessionStorage: ")) return message;
+		expect(message).toStartWith("SQL client error ");
+		return toError(heldClientError(each)).message;
+	});
 }
 
 /** A store on a private in-memory database, with `before` deciding what each of its statements does. */
@@ -125,7 +136,7 @@ it("keeps its SQLite connection when the ROLLBACK is refused because the transac
 
 	// The failure is the whole story, so the store reports it alone.
 	expect(failure).not.toBeInstanceOf(AggregateError);
-	expect((failure as Error).message).toBe("disk I/O error");
+	expect(failures(failure)).toEqual(["disk I/O error"]);
 	// The connection is still the store's to write on.
 	failing = false;
 	await storage.writeText("/sessions/p/second.jsonl", "second\n");
