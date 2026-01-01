@@ -783,6 +783,8 @@ pub struct ParentIrc {
 	pub from: Option<String>,
 	/// Message body as the parent wrote it.
 	pub body: Option<String>,
+	/// On a parent's wake-turn relay whose turn ended on a model-route stop: that stop's reason, typed apart from `body`.
+	pub route_stop: Option<String>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -796,10 +798,14 @@ impl Serialize for ParentIrc {
 		if let Some(value) = &self.body {
 			map.serialize_entry("body", value)?;
 		}
+		if let Some(value) = &self.route_stop {
+			map.serialize_entry("routeStop", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"from" if self.from.is_some() => continue,
 				"body" if self.body.is_some() => continue,
+				"routeStop" if self.route_stop.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -814,6 +820,7 @@ impl<'de> Deserialize<'de> for ParentIrc {
 		Ok(Self {
 			from: take(&mut extra, "from"),
 			body: take(&mut extra, "body"),
+			route_stop: take(&mut extra, "routeStop"),
 			extra,
 		})
 	}

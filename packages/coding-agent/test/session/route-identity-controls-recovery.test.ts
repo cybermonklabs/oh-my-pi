@@ -264,6 +264,12 @@ describe("TurnRecovery compares a route with the API", () => {
 			return answer;
 		}) as typeof router.choose;
 		const agentState = { messages };
+		const journal: SessionManager = {
+			getLastModelChangeRole: () => undefined,
+			getBranch: () => [],
+			getBranchView: () => [],
+			getSessionId: () => "test-session",
+		} as never;
 		const host: TurnRecoveryHost = {
 			agent: {
 				state: agentState,
@@ -271,12 +277,7 @@ describe("TurnRecovery compares a route with the API", () => {
 					agentState.messages = next;
 				},
 			} as never,
-			sessionManager: {
-				getLastModelChangeRole: () => undefined,
-				getBranch: () => [],
-				getBranchView: () => [],
-				getSessionId: () => "test-session",
-			} as never,
+			sessionManager: journal,
 			persistedAssistantEntryId: () => undefined,
 			settings,
 			modelRegistry: registry,
@@ -313,7 +314,7 @@ describe("TurnRecovery compares a route with the API", () => {
 			shakeForRequestBodyReadTimeout: async () => false,
 			withBashBranchTransition: <T>(operation: () => T): T => operation(),
 		};
-		return { recovery: new TurnRecovery(host), answers };
+		return { recovery: new TurnRecovery(host, {}, journal), answers };
 	}
 
 	describe("a same-model retry holds a same-provider Anthropic model only on the API that signed the thinking", () => {

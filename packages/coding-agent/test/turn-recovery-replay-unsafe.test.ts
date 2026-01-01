@@ -13,11 +13,13 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type RecoveryCompactionResult,
 	kUsageLimitRequestProvider,
 	TurnRecovery,
 	type TurnRecoveryHost,
+	type TurnRecoveryOptions,
 } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createProviderErrorMessage } from "../../ai/src/providers/error-message";
@@ -127,6 +129,11 @@ function createHost(
 	};
 }
 
+/** A recovery over `host` whose movers write through the host's own fake journal, as a session's do through its manager. */
+function recoveryOver(host: TurnRecoveryHost, options: TurnRecoveryOptions = {}): TurnRecovery {
+	return new TurnRecovery(host, options, host.sessionManager as SessionManager);
+}
+
 describe("TurnRecovery replay-unsafe output classification", () => {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("Expected bundled model claude-sonnet-4-5");
@@ -151,7 +158,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	it("treats a failed turn with partial non-whitespace text as NOT retriable", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = makeMessage([{ type: "text", text: "Here is the first part of my answer" }], model);
 		expect(recovery.isRetryableError(message)).toBe(false);
 	});
@@ -165,7 +172,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			requestBodyReadTimeoutFullReplay: true,
 		};
 		const host = createHost(model, modelRegistry, { messages: [message] });
-		const recovery = new TurnRecovery(host);
+		const recovery = recoveryOver(host);
 		expect(await recovery.handleResponsesRequestBodyReadTimeout(message)).toBe("handled-terminal");
 		expect(host.agent.state.messages).toContain(message);
 	});
@@ -179,7 +186,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			requestBodyReadTimeoutFullReplay: true,
 		};
 		const host = createHost(model, modelRegistry, { messages: [message] });
-		const recovery = new TurnRecovery(host);
+		const recovery = recoveryOver(host);
 		expect(await recovery.handleResponsesRequestBodyReadTimeout(message)).toBe("handled-terminal");
 		expect(host.agent.state.messages).toContain(message);
 	});
@@ -193,7 +200,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			errorMessage: "Timed out reading request body.",
 			requestBodyReadTimeoutFullReplay: true,
 		};
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { messages: [message] }));
+		const recovery = recoveryOver(createHost(model, modelRegistry, { messages: [message] }));
 		expect(await recovery.handleResponsesRequestBodyReadTimeout(message)).toBe("not-applicable");
 	});
 
@@ -212,7 +219,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		});
 
 		it("re-arms the recovery after an intervening turn that produced output", async () => {
-			const recovery = new TurnRecovery(createHost(model, modelRegistry, { shakeSucceeds: true }));
+			const recovery = recoveryOver(createHost(model, modelRegistry, { shakeSucceeds: true }));
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
 			await recovery.onAssistantSettledSuccessfully(
 				settledTurn([{ type: "toolCall", id: "call-progress", name: "bash", arguments: { command: "pwd" } }]),
@@ -221,13 +228,13 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		});
 
 		it("stays bound to one changed retry while the same prompt makes no progress", async () => {
-			const recovery = new TurnRecovery(createHost(model, modelRegistry, { shakeSucceeds: true }));
+			const recovery = recoveryOver(createHost(model, modelRegistry, { shakeSucceeds: true }));
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-terminal");
 		});
 
 		it("does not re-arm on a settled turn that produced no output", async () => {
-			const recovery = new TurnRecovery(createHost(model, modelRegistry, { shakeSucceeds: true }));
+			const recovery = recoveryOver(createHost(model, modelRegistry, { shakeSucceeds: true }));
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
 			await recovery.onAssistantSettledSuccessfully(settledTurn([]));
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-terminal");
@@ -237,7 +244,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	it("does not replay a long OpenCode Go usage limit after committed text", () => {
 		const openCodeModel = getBundledModel("opencode-go", "deepseek-v4-flash");
 		if (!openCodeModel) throw new Error("Expected bundled OpenCode Go model");
-		const recovery = new TurnRecovery(
+		const recovery = recoveryOver(
 			createHost(openCodeModel, modelRegistry, {
 				fallbackChains: {
 					[`${openCodeModel.provider}/${openCodeModel.id}`]: ["openai/gpt-4o-mini"],
@@ -263,7 +270,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				event.type === "auto_retry_start" ? { type: event.type, delayMs: event.delayMs } : { type: event.type },
 			);
 		};
-		const recovery = new TurnRecovery(host);
+		const recovery = recoveryOver(host);
 		const mark = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
 		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
 		const cooldown = vi.spyOn(host.modelRouter(), "recordFailure").mockImplementation(() => 0);
@@ -301,7 +308,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				event.type === "auto_retry_start" ? { type: event.type, delayMs: event.delayMs } : { type: event.type },
 			);
 		};
-		const recovery = new TurnRecovery(host);
+		const recovery = recoveryOver(host);
 		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
 		const cooldown = vi.spyOn(host.modelRouter(), "recordFailure").mockImplementation(() => 0);
 		try {
@@ -322,7 +329,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	it("still attributes a same-provider quota error to the current provider", async () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const mark = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
 		try {
 			const failed: AssistantMessage = {
@@ -342,7 +349,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	it("does not mark a usage limit for an error that is also a cyber_policy refusal", async () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const mark = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
 		try {
 			// The error is classified both cyber_policy (ContentBlocked) and a quota limit. The refusal takes
@@ -374,7 +381,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			return release.promise;
 		});
 		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
-		const recovery = new TurnRecovery(host);
+		const recovery = recoveryOver(host);
 		const cooldown = vi.spyOn(host.modelRouter(), "recordFailure").mockImplementation(() => 0);
 		const events: { type: string; delayMs?: number }[] = [];
 		host.emitSessionEvent = async event => {
@@ -421,7 +428,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			entered.resolve();
 			return release.promise;
 		});
-		const recovery = new TurnRecovery(host);
+		const recovery = recoveryOver(host);
 		const cooldown = vi.spyOn(host.modelRouter(), "recordFailure").mockImplementation(() => 0);
 		const events: { type: string; delayMs?: number }[] = [];
 		host.emitSessionEvent = async event => {
@@ -456,7 +463,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	it("does not replay visible output or block the healthy provider for an old quota error", async () => {
 		const codex = getBundledModel("openai-codex", "gpt-6.1-sol");
 		if (!codex) throw new Error("Expected bundled openai-codex model");
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const mark = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
 		try {
 			const failed: AssistantMessage = {
@@ -476,7 +483,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const fallbackChains = {
 			[`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"],
 		};
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { fallbackChains }));
+		const recovery = recoveryOver(createHost(model, modelRegistry, { fallbackChains }));
 		// Thinking-only output is replay-safe: nothing visible reached the user.
 		const message = makeMessage([{ type: "thinking", thinking: "safe reasoning before failing" }], model);
 		const visible = makeMessage([{ type: "text", text: "Already shown" }], model);
@@ -488,9 +495,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const fallbackChains = {
 			[`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"],
 		};
-		const recovery = new TurnRecovery(
-			createHost(model, modelRegistry, { fallbackChains, textOutputCommitted: false }),
-		);
+		const recovery = recoveryOver(createHost(model, modelRegistry, { fallbackChains, textOutputCommitted: false }));
 		const message = makeMessage([{ type: "text", text: "Buffered partial answer" }], model);
 		expect(recovery.isRetryableError(message)).toBe(true);
 		expect(recovery.isHardErrorFallbackEligible(message)).toBe(true);
@@ -499,7 +504,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	it("excludes a Fireworks Fast failed turn with partial visible text from Fast→base fallback", () => {
 		const fastModel = getBundledModel("fireworks", "kimi-k3-fast");
 		if (!fastModel) throw new Error("Expected bundled model kimi-k3-fast");
-		const recovery = new TurnRecovery(createHost(fastModel, modelRegistry));
+		const recovery = recoveryOver(createHost(fastModel, modelRegistry));
 		const message = makeMessage([{ type: "text", text: "partial visible output" }], fastModel);
 		expect(recovery.isFireworksFastFallbackEligible(message)).toBe(false);
 	});
@@ -507,7 +512,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	it("keeps a Fireworks Fast empty/whitespace failed turn eligible for Fast→base fallback", () => {
 		const fastModel = getBundledModel("fireworks", "kimi-k3-fast");
 		if (!fastModel) throw new Error("Expected bundled model kimi-k3-fast");
-		const recovery = new TurnRecovery(createHost(fastModel, modelRegistry));
+		const recovery = recoveryOver(createHost(fastModel, modelRegistry));
 		expect(recovery.isFireworksFastFallbackEligible(makeMessage([], fastModel))).toBe(true);
 		expect(recovery.isFireworksFastFallbackEligible(makeMessage([{ type: "text", text: "   \n" }], fastModel))).toBe(
 			true,
@@ -516,7 +521,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 
 	it("bars usage-backed payload-shaped overflows from the hard-error fallback chain", () => {
 		const fallbackChains = { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] };
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { fallbackChains }));
+		const recovery = recoveryOver(createHost(model, modelRegistry, { fallbackChains }));
 		const message = {
 			...makeMessage([], model),
 			errorMessage: "request_too_large: image count exceeds the limit of 20",
@@ -530,7 +535,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 
 	it("keeps text-ambiguous media-budget 413s eligible for the configured chain", () => {
 		const fallbackChains = { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] };
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { fallbackChains }));
+		const recovery = recoveryOver(createHost(model, modelRegistry, { fallbackChains }));
 		const message = {
 			...makeMessage([], model),
 			errorMessage: "request_too_large: image count exceeds the limit of 20",
@@ -542,7 +547,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 
 	it("keeps pure token-context overflows barred from the configured chain", () => {
 		const fallbackChains = { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] };
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { fallbackChains }));
+		const recovery = recoveryOver(createHost(model, modelRegistry, { fallbackChains }));
 		const message = {
 			...makeMessage([], model),
 			errorMessage: "prompt is too long: 250000 tokens > 200000 maximum",
@@ -554,19 +559,19 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	it("treats a thinking-only partial turn as still retriable", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = makeMessage([{ type: "thinking", thinking: "Let me reason about this step by step." }], model);
 		expect(recovery.isRetryableError(message)).toBe(true);
 	});
 
 	it("treats a whitespace-only text partial as still retriable", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = makeMessage([{ type: "text", text: "   \n\n  " }], model);
 		expect(recovery.isRetryableError(message)).toBe(true);
 	});
 
 	it("keeps the tool-call case replay-unsafe (no regression)", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = makeMessage(
 			[{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "ls" } }],
 			model,
@@ -576,7 +581,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	it("keeps side-effecting output replay-unsafe while text is uncommitted", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { textOutputCommitted: false }));
+		const recovery = recoveryOver(createHost(model, modelRegistry, { textOutputCommitted: false }));
 		const message = makeMessage(
 			[
 				{ type: "text", text: "Buffered partial answer" },
@@ -589,13 +594,13 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	it("keeps an empty-content error retriable (baseline)", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = makeMessage([], model);
 		expect(recovery.isRetryableError(message)).toBe(true);
 	});
 
 	it("treats a mix of thinking and text as replay-unsafe (text wins)", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = makeMessage(
 			[
 				{ type: "thinking", thinking: "Reasoning before the visible answer." },
@@ -607,7 +612,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	it("treats thinking plus whitespace-only text as replay-safe", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = makeMessage(
 			[
 				{ type: "thinking", thinking: "Long reasoning." },
@@ -619,27 +624,27 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	it("does not retry malformed calls after visible text", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = makeMessage([{ type: "text", text: "Already shown" }], model);
 		message.errorId = AIError.create(AIError.Flag.MalformedFunctionCall);
 		expect(recovery.isRetryableError(message)).toBe(false);
 	});
 
 	it("retries malformed calls with replay-safe output", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = makeMessage([{ type: "thinking", thinking: "Unshown reasoning" }], model);
 		message.errorId = AIError.create(AIError.Flag.MalformedFunctionCall);
 		expect(recovery.isRetryableError(message)).toBe(true);
 	});
 
 	it("treats generated images as replay-unsafe", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = makeMessage([{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" }], model);
 		expect(recovery.isRetryableError(message)).toBe(false);
 	});
 
 	it("treats Anthropic server tools as replay-unsafe", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = makeMessage(
 			[
 				{
@@ -653,7 +658,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	it("keeps replay-safe classifier refusals retriable", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const thinking = makeMessage([{ type: "thinking", thinking: "reasoning before refusal" }], model);
 		thinking.stopDetails = { type: "refusal" };
 		expect(recovery.isRetryableError(thinking)).toBe(true);
@@ -668,14 +673,14 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	it("does not retry a classifier refusal after visible text", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = makeMessage([{ type: "text", text: "Visible refusal output" }], model);
 		message.stopDetails = { type: "refusal" };
 		expect(recovery.isRetryableError(message)).toBe(false);
 	});
 
 	it("keeps pre-stream provider diagnostics replay-safe", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const recovery = recoveryOver(createHost(model, modelRegistry));
 		const message = createProviderErrorMessage(model, new Error("fetch failed"));
 		expect(recovery.isRetryableError(message)).toBe(true);
 	});
@@ -723,7 +728,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		}
 
 		function recoveryFor(message: AssistantMessage, tail: readonly AgentMessage[]): TurnRecovery {
-			return new TurnRecovery(createHost(model, modelRegistry, { messages: [message as AgentMessage, ...tail] }));
+			return recoveryOver(createHost(model, modelRegistry, { messages: [message as AgentMessage, ...tail] }));
 		}
 
 		it("retries a refusal whose only tool call provably never executed", () => {
@@ -843,7 +848,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		}
 
 		function recoveryForTransport(message: AssistantMessage, tail: readonly AgentMessage[]): TurnRecovery {
-			return new TurnRecovery(createHost(model, modelRegistry, { messages: [message as AgentMessage, ...tail] }));
+			return recoveryOver(createHost(model, modelRegistry, { messages: [message as AgentMessage, ...tail] }));
 		}
 
 		it("retries when the only tool call provably never executed", () => {
@@ -950,7 +955,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		}
 
 		function recoveryForReset(message: AssistantMessage, tail: readonly AgentMessage[]): TurnRecovery {
-			return new TurnRecovery(createHost(model, modelRegistry, { messages: [message as AgentMessage, ...tail] }));
+			return recoveryOver(createHost(model, modelRegistry, { messages: [message as AgentMessage, ...tail] }));
 		}
 
 		function pythonResetMessage(content: AssistantMessage["content"], errorMessage: string): AssistantMessage {
@@ -1075,7 +1080,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		}
 
 		function recoveryForClose(message: AssistantMessage, tail: readonly AgentMessage[]): TurnRecovery {
-			return new TurnRecovery(createHost(model, modelRegistry, { messages: [message as AgentMessage, ...tail] }));
+			return recoveryOver(createHost(model, modelRegistry, { messages: [message as AgentMessage, ...tail] }));
 		}
 
 		it.each([
@@ -1133,7 +1138,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const vision = getBundledModel("openai", "gpt-4o-mini");
 		if (!vision) throw new Error("Expected bundled model gpt-4o-mini");
 		const selector = `${model.provider}/${model.id}`;
-		const recovery = new TurnRecovery(
+		const recovery = recoveryOver(
 			createHost(model, modelRegistry, {
 				lastModelChangeRole: "fallback",
 				modelRoles: {
@@ -1153,7 +1158,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const visionFallback = getBundledModel("openai", "gpt-4o-mini");
 		if (!visionFallback) throw new Error("Expected bundled model gpt-4o-mini");
 		const selector = `${model.provider}/${model.id}`;
-		const recovery = new TurnRecovery(
+		const recovery = recoveryOver(
 			createHost(model, modelRegistry, {
 				lastModelChangeRole: "vision",
 				modelRoles: {
@@ -1173,7 +1178,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const vision = getBundledModel("openai", "gpt-4o-mini");
 		if (!vision) throw new Error("Expected bundled model gpt-4o-mini");
 		const selector = `${model.provider}/${model.id}`;
-		const recovery = new TurnRecovery(
+		const recovery = recoveryOver(
 			createHost(model, modelRegistry, {
 				lastModelChangeRole: "vision",
 				modelRoles: {
@@ -1192,7 +1197,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	it("attaches the default chain to an ephemeral-hopped model that is not default's primary (#12421)", () => {
 		const other = getBundledModel("openai", "gpt-4o-mini");
 		if (!other) throw new Error("Expected bundled model gpt-4o-mini");
-		const recovery = new TurnRecovery(
+		const recovery = recoveryOver(
 			createHost(other, modelRegistry, {
 				lastModelChangeRole: "fallback",
 				modelRoles: {
@@ -1245,7 +1250,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		it("continues with a hidden corrective reminder when replay is refused", () => {
 			const message = malformedTextTurn();
 			const { host, messages, continues } = continuationHost(message);
-			const recovery = new TurnRecovery(host);
+			const recovery = recoveryOver(host);
 
 			expect(recovery.isRetryableError(message)).toBe(false);
 			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(true);
@@ -1266,7 +1271,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		it("stops continuing past the per-prompt cap and resets on a new prompt", () => {
 			const message = malformedTextTurn();
 			const { host, continues } = continuationHost(message);
-			const recovery = new TurnRecovery(host);
+			const recovery = recoveryOver(host);
 
 			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(true);
 			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(true);
@@ -1282,7 +1287,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			const message = makeMessage([{ type: "text", text: "partial answer" }], model);
 			message.errorMessage = "500 Internal Server Error";
 			const { host, messages, continues } = continuationHost(message);
-			const recovery = new TurnRecovery(host);
+			const recovery = recoveryOver(host);
 
 			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(false);
 			expect(messages).toHaveLength(1);
@@ -1320,7 +1325,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		it("keeps the partial turn and continues with a resume reminder", () => {
 			const message = stalledTextTurn();
 			const { host, messages, continues } = continuationHost(message);
-			const recovery = new TurnRecovery(host);
+			const recovery = recoveryOver(host);
 
 			expect(recovery.isRetryableError(message)).toBe(false);
 			expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
@@ -1352,7 +1357,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			]) {
 				const message = stalledTextTurn(undefined, errorMessage);
 				const { host, continues } = continuationHost(message);
-				expect(new TurnRecovery(host).handleCommittedTextStreamStall(message)).toBe(true);
+				expect(recoveryOver(host).handleCommittedTextStreamStall(message)).toBe(true);
 				expect(continues).toEqual(["stream-stall-continue"]);
 			}
 		});
@@ -1371,14 +1376,14 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				},
 			).result();
 			const { host, continues } = continuationHost(message);
-			expect(new TurnRecovery(host).handleCommittedTextStreamStall(message)).toBe(true);
+			expect(recoveryOver(host).handleCommittedTextStreamStall(message)).toBe(true);
 			expect(continues).toEqual(["stream-stall-continue"]);
 		});
 
 		it("stops continuing past the per-prompt cap and resets on a new prompt", () => {
 			const message = stalledTextTurn();
 			const { host, continues } = continuationHost(message);
-			const recovery = new TurnRecovery(host);
+			const recovery = recoveryOver(host);
 
 			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
 			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
@@ -1415,7 +1420,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 					appendMessage: (appended: AgentMessage) => messages.push(appended),
 				} as never;
 				host.scheduleAgentContinue = options => continues.push(options.source);
-				const recovery = new TurnRecovery(host);
+				const recovery = recoveryOver(host);
 
 				expect(recovery.isRetryableError(message)).toBe(false);
 				expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
@@ -1439,14 +1444,14 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			];
 			for (const [message, committed] of cases) {
 				const { host, messages, continues } = continuationHost(message, committed);
-				expect(new TurnRecovery(host).handleCommittedTextStreamStall(message)).toBe(false);
+				expect(recoveryOver(host).handleCommittedTextStreamStall(message)).toBe(false);
 				expect(messages).toHaveLength(1);
 				expect(continues).toEqual([]);
 			}
 
 			const message = stalledTextTurn();
 			const { host, continues } = continuationHost(message);
-			const recovery = new TurnRecovery(host);
+			const recovery = recoveryOver(host);
 			recovery.setAutoRetryEnabled(false);
 			expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
 			expect(continues).toEqual([]);
@@ -1469,13 +1474,13 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			const boundary = abortedTurn([
 				{ type: "fallback", from: { model: "claude-opus-5-5" }, to: { model: "claude-opus-4-8" } },
 			]);
-			expect(new TurnRecovery(createHost(model, modelRegistry)).isRetryableReasonlessAbort(boundary)).toBe(true);
+			expect(recoveryOver(createHost(model, modelRegistry)).isRetryableReasonlessAbort(boundary)).toBe(true);
 
 			const withOutput = abortedTurn([
 				{ type: "fallback", from: { model: "claude-opus-5-5" }, to: { model: "claude-opus-4-8" } },
 				{ type: "text", text: "Partial answer" },
 			]);
-			expect(new TurnRecovery(createHost(model, modelRegistry)).isRetryableReasonlessAbort(withOutput)).toBe(false);
+			expect(recoveryOver(createHost(model, modelRegistry)).isRetryableReasonlessAbort(withOutput)).toBe(false);
 		});
 	});
 
@@ -1497,7 +1502,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			} as never,
 			isDisposed: () => disposed,
 		};
-		const recovery = new TurnRecovery(host);
+		const recovery = recoveryOver(host);
 		let claimedLive = 0;
 
 		// A prompt admitted before the dispose still runs to a settled turn; only queued turns never start.
@@ -1566,7 +1571,7 @@ describe("TurnRecovery classification of a held call's reply", () => {
 	])("$name", async ({ held, sameApi, blocked }) => {
 		const { reply, mock } = await replyOf(held);
 		expect(reply.errorMessage).toBe(REASON);
-		const recovery = new TurnRecovery(createHost(sameApi ? mock : anthropic, modelRegistry));
+		const recovery = recoveryOver(createHost(sameApi ? mock : anthropic, modelRegistry));
 
 		expect(recovery.handleMalformedFunctionCallStop(reply)).toBe(false);
 

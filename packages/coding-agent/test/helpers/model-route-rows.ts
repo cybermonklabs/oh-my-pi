@@ -407,7 +407,9 @@ export function useRouteRows(options: { name: string; extraYml?: string; keyed?:
 			const calls: string[] = [];
 			const { stops, run } = rows.observe(live);
 			live.agent.streamFn = rows.recorder(answer, "agent", { requests, calls, run });
-			return { live, sessionManager: live.sessionManager, requests, calls, stops };
+			// The entry point that built the session does not return its manager. The session's manager is the same
+			// object, and the rows' tests call its writers.
+			return { live, sessionManager: live.sessionManager as SessionManager, requests, calls, stops };
 		},
 		/** A session on `options.model` whose fallback chains are `options.chains`. */
 		session(options: RowSessionOptions): RowSession {

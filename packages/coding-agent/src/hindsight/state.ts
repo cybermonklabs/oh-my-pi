@@ -8,7 +8,7 @@ import { type PersistedRecall, persistRecall, recallReducer } from "../memory-ba
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionEntry, SessionMessageEntry } from "../session/session-entries";
-import type { SessionManager } from "../session/session-manager";
+import type { SessionJournalView } from "../session/session-manager";
 import { SessionHistoryNotLoadedError } from "../session/session-history-error";
 import { SessionReducerWindowCache } from "../session/session-reducers";
 import type { BasePromptRebuildOptions } from "../session/session-tools";
@@ -732,7 +732,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * cache no longer covers the entries as it was built, {@link #coveredIndex}). Undefined when
 	 * the session holds no message. A `last-turn` retain reads its window in {@link #retainSinceMarker}.
 	 */
-	#fullSessionRetain(sessionManager: SessionManager, forced: boolean, userTurns: number): PendingRetain | undefined {
+	#fullSessionRetain(
+		sessionManager: SessionJournalView,
+		forced: boolean,
+		userTurns: number,
+	): PendingRetain | undefined {
 		const source = this.#retainSource(sessionManager);
 		const entries = sessionManager.getEntries();
 		const start = this.#coveredIndex(source, entries, 0) + 1;
@@ -754,7 +758,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * a retain of a manager that holds every entry.
 	 */
 	async #partialFullSessionRetain(
-		sessionManager: SessionManager,
+		sessionManager: SessionJournalView,
 		forced: boolean,
 	): Promise<PendingRetain | undefined> {
 		// Taken in the same tick as the full read's own snapshot of the manager's entries below, before it awaits.
@@ -800,7 +804,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/** The session and its read and body revisions: what the transcript cache validates against. */
-	#retainSource(sessionManager: SessionManager): RetainSource {
+	#retainSource(sessionManager: SessionJournalView): RetainSource {
 		return {
 			headerId: sessionManager.getHeader?.()?.id,
 			readRevision: sessionManager.readRevision,
@@ -1150,7 +1154,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * failed, the manager moved to another session, or another retain moved the position on.
 	 */
 	async #finishUnfinished(
-		sessionManager: SessionManager,
+		sessionManager: SessionJournalView,
 		ownership: RetainOwnership,
 		currentDocument: string | undefined,
 	): Promise<boolean> {
@@ -1174,7 +1178,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	async #finishRetainRecord(
-		sessionManager: SessionManager,
+		sessionManager: SessionJournalView,
 		ownership: RetainOwnership,
 		unfinished: UnfinishedRetain,
 	): Promise<boolean> {
@@ -1411,7 +1415,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * after the answer. Undefined when this run must stop, sending or writing nothing more.
 	 */
 	async #sendAppendClaim(
-		sessionManager: SessionManager,
+		sessionManager: SessionJournalView,
 		ownership: RetainOwnership,
 		claim: UnfinishedAppend,
 		resend: boolean,
@@ -1521,7 +1525,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * claims, which {@link #finishUnfinished} then sends (a whole-file copy repairing its parent's).
 	 */
 	async #claimRepair(
-		sessionManager: SessionManager,
+		sessionManager: SessionJournalView,
 		ownership: RetainOwnership,
 		claim: UnfinishedAppend,
 	): Promise<void> {
@@ -1554,7 +1558,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * unfinished, since a marker would end it, or when the scope has no position entry.
 	 */
 	#writeAppendState(
-		sessionManager: SessionManager,
+		sessionManager: SessionJournalView,
 		ownership: RetainOwnership,
 		documentId: string,
 		state: AppendDocumentState,
@@ -1692,7 +1696,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/** The session `sessionManager` holds now and this state's scope: what a retain checks it still owns. */
-	#retainOwnership(sessionManager: SessionManager): RetainOwnership {
+	#retainOwnership(sessionManager: SessionJournalView): RetainOwnership {
 		return {
 			headerId: sessionManager.getHeader()?.id,
 			sessionFile: sessionManager.getSessionFile(),
@@ -1701,13 +1705,16 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		};
 	}
 
-	#ownsSession(sessionManager: SessionManager, ownership: Pick<RetainOwnership, "headerId" | "sessionFile">): boolean {
+	#ownsSession(
+		sessionManager: SessionJournalView,
+		ownership: Pick<RetainOwnership, "headerId" | "sessionFile">,
+	): boolean {
 		return (
 			sessionManager.getHeader()?.id === ownership.headerId &&
 			sessionManager.getSessionFile() === ownership.sessionFile
 		);
 	}
-	#ownsPending(sessionManager: SessionManager, ownership: RetainOwnership, pendingEntryId: string): boolean {
+	#ownsPending(sessionManager: SessionJournalView, ownership: RetainOwnership, pendingEntryId: string): boolean {
 		return (
 			this.#ownsSession(sessionManager, ownership) &&
 			sessionManager.readReducer(
@@ -1719,7 +1726,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		);
 	}
 
-	async #durable(sessionManager: SessionManager, ownership: RetainOwnership, entryId: string): Promise<boolean> {
+	async #durable(sessionManager: SessionJournalView, ownership: RetainOwnership, entryId: string): Promise<boolean> {
 		try {
 			await sessionManager.flush();
 		} catch (err) {
@@ -1734,7 +1741,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	#completeRetain(
-		sessionManager: SessionManager,
+		sessionManager: SessionJournalView,
 		ownership: RetainOwnership,
 		pending: { pendingEntryId: string; lastEntryId: string; documentTime: number; firstEntryId?: string },
 		refused = false,
@@ -1753,7 +1760,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * session still holds its window's last entry, `lastEntryId`, with no marker naming a later one.
 	 */
 	#mayComplete(
-		sessionManager: SessionManager,
+		sessionManager: SessionJournalView,
 		ownership: RetainOwnership,
 		pendingEntryId: string,
 		lastEntryId: string,
@@ -1774,7 +1781,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	async #sendPendingRetain(
-		sessionManager: SessionManager,
+		sessionManager: SessionJournalView,
 		ownership: RetainOwnership,
 		pendingEntryId: string,
 		request: RetainRequest,

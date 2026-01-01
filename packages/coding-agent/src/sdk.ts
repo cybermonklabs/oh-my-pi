@@ -269,7 +269,7 @@ import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } fro
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { kRequestImagePlaceholder } from "./session/session-stats";
 import { getRestorableSessionModels } from "./session/session-context";
-import { SessionManager } from "./session/session-manager";
+import { type SessionJournalView, SessionManager } from "./session/session-manager";
 import { mintSessionInstanceId } from "./session/session-instance";
 import { memoryRecallScope } from "./session/session-memory";
 import { SHAPE_RULE } from "./spotlight/shape";
@@ -2337,11 +2337,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			: undefined;
 	discoveredSkillsPromise?.catch(() => {});
 
-	const sessionManager =
+	const fullSessionManager =
 		options.sessionManager ??
 		logger.time("sessionManager", () =>
 			SessionManager.create(cwd, SessionManager.getDefaultSessionDir(cwd, agentDir)),
 		);
+	// The scope and its closures read and append through the view, which has no member that moves the leaf, changes
+	// the file or releases the transcript; the session takes the full manager (`new AgentSession`), and moves the leaf
+	// and the file through its own members.
+	const sessionManager: SessionJournalView = fullSessionManager;
 	// A key-indexed store answers synchronous calls only for paths it loaded: load the session file by its key, for a
 	// manager a caller passed in (a security scan's, an ACP client's) as much as one made here, before anything writes.
 	await sessionManager.loadSessionScope();
@@ -3155,7 +3159,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// and its shaping replaces the native read summarizer / bash minimizer for the session.
 		// Helper sessions (security scan, spec generation) stay out of it.
 		const spotlightExperiment =
-			options.bindProcessState === false ? undefined : startSpotlightExperiment(settings, sessionManager);
+			options.bindProcessState === false ? undefined : startSpotlightExperiment(settings, fullSessionManager);
 		if (spotlightExperiment) toolSession.spotlight = spotlightExperiment;
 		let browserPrelude: EvalPreludeDefinition | undefined;
 		let computerPrelude: EvalPreludeDefinition | undefined;
@@ -5787,7 +5791,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			awaitingAssignment: options.awaitingAssignment,
 			planYolo: options.planYolo,
 			serviceTierByFamily: initialServiceTierByFamily,
-			sessionManager,
+			sessionManager: fullSessionManager,
 			settings,
 			additionalExtensionPaths: options.additionalExtensionPaths,
 			extensionRoots: buildSessionExtensionRoots,

@@ -44,7 +44,15 @@ import type {
 	RegistryListener,
 } from "../../registry/agent-registry";
 import { kPersistedRosterOwner, type PersistedRosterOwner } from "../../registry/persisted-agents";
-import type { IrcBusApi, IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
+import type {
+	IrcBusApi,
+	IrcSend,
+	IrcWaitFilter,
+	KeptMessageFate,
+	QueuedSendOptions,
+	ReplyRuns,
+	UnansweredSend,
+} from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { takePublishedMessages } from "../session-publisher";
 import { onSessionWriterRelease } from "../../session/session-storage";
@@ -406,8 +414,8 @@ export class RemoteIrcBus implements IrcBusApi {
 		this.#remote = remote;
 	}
 
-	send(msg: IrcSend, signal?: AbortSignal): Promise<IrcDeliveryReceipt> {
-		return this.#remote.call("send", msg, signal);
+	send(msg: IrcSend, signal?: AbortSignal, onKept?: KeptMessageFate): Promise<IrcDeliveryReceipt> {
+		return this.#remote.call("send", msg, signal, onKept);
 	}
 
 	sentSince(from: string, to: string, sinceTs: number, toInstance?: string): boolean {
@@ -418,12 +426,16 @@ export class RemoteIrcBus implements IrcBusApi {
 		return this.#remote.callSync("sentRunsSince", from, to, sinceTs, sessionKey, toInstance);
 	}
 
-	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
-		return this.#remote.callSync("unansweredSends", from, sinceTs);
+	unansweredSends(from: string, sinceTs: number, fromInstance?: string): UnansweredSend[] {
+		return this.#remote.callSync("unansweredSends", from, sinceTs, fromInstance);
 	}
 
 	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[] {
 		return this.#remote.callSync("pendingReplyDeliveries", from, to, sinceTs);
+	}
+
+	repliesSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): ReplyRuns {
+		return this.#remote.callSync("repliesSince", from, to, sinceTs, sessionKey, toInstance);
 	}
 
 	trackQueuedSend(from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions): number {

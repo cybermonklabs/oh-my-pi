@@ -2452,11 +2452,14 @@ describe("prompt and triggered custom message run admission", () => {
 					]);
 					const opening = Promise.withResolvers<void>();
 					const failOpen = Promise.withResolvers<void>();
-					const openSpy = vi.spyOn(session.sessionManager, "setSessionFile").mockImplementationOnce(async () => {
-						opening.resolve();
-						await failOpen.promise;
-						throw new Error("The switch target could not be opened.");
-					});
+					// runSession does not pass its manager on. The session's manager is the same object, so the cast reaches its writers.
+					const openSpy = vi
+						.spyOn(session.sessionManager as SessionManager, "setSessionFile")
+						.mockImplementationOnce(async () => {
+							opening.resolve();
+							await failOpen.promise;
+							throw new Error("The switch target could not be opened.");
+						});
 					const switching = session.switchSession(otherSessionFile).catch((error: unknown) => error);
 					try {
 						await opening.promise;
@@ -2610,11 +2613,14 @@ describe("prompt and triggered custom message run admission", () => {
 			const take = await takeInPrompt(PROMPT, QUEUED_NOTE);
 			const opening = Promise.withResolvers<void>();
 			const failOpen = Promise.withResolvers<void>();
-			const openSpy = vi.spyOn(session.sessionManager, "setSessionFile").mockImplementationOnce(async () => {
-				opening.resolve();
-				await failOpen.promise;
-				throw new Error("The switch target cannot be read.");
-			});
+			// runSession does not pass its manager on. The session's manager is the same object, so the cast reaches its writers.
+			const openSpy = vi
+				.spyOn(session.sessionManager as SessionManager, "setSessionFile")
+				.mockImplementationOnce(async () => {
+					opening.resolve();
+					await failOpen.promise;
+					throw new Error("The switch target cannot be read.");
+				});
 			cleanups.push(() => openSpy.mockRestore());
 			const switching = session.switchSession(otherSessionFile).then(
 				() => undefined,

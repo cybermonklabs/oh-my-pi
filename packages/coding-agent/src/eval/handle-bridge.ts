@@ -1,5 +1,7 @@
 import { isRecord, truncate } from "@oh-my-pi/pi-utils";
 import { type AsyncJob, type AsyncJobManagerApi, agentProgress } from "../async";
+import { callerConversation } from "../async/job-control";
+import type { JobResultPayload, ResultClaim, ResultRefusal } from "../async/job-manager";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { ToolSession } from "../tools";
 import { ToolAbortError } from "../tools/tool-errors";
@@ -90,16 +92,21 @@ function resolveHandle(ref: EvalHandleRef, options: EvalHandleBridgeOptions): Re
 	return { ref, completion };
 }
 
-function agentSnapshot(ref: EvalHandleRef, job: AsyncJob): EvalHandleSnapshot {
+/**
+ * An agent handle's state, with its result only when `payload` holds it: what the claim of the cell's `wait()`
+ * returned. A status read takes no claim, so it carries the state alone.
+ */
+function agentSnapshot(ref: EvalHandleRef, job: AsyncJob, payload?: JobResultPayload): EvalHandleSnapshot {
 	if (job.status === "running") return { ...ref, status: "running" };
+	if (!payload) return { ...ref, status: job.status };
 	if (job.status === "failed") {
-		return { ...ref, status: "failed", error: job.errorText || "Agent failed" };
+		return { ...ref, status: "failed", error: payload.error || "Agent failed" };
 	}
 	if (job.status === "cancelled") {
-		return { ...ref, status: "cancelled", error: job.errorText || job.resultText || "Agent cancelled" };
+		return { ...ref, status: "cancelled", error: payload.error || payload.text || "Agent cancelled" };
 	}
 
-	const snapshot: EvalHandleSnapshot = { ...ref, status: "completed", text: job.resultText ?? "" };
+	const snapshot: EvalHandleSnapshot = { ...ref, status: "completed", text: payload.text ?? "" };
 	const evalResult = job.latestDetails?.evalResult;
 	if (isRecord(evalResult)) {
 		if (typeof evalResult.text === "string") snapshot.text = evalResult.text;
@@ -122,11 +129,21 @@ function completionSnapshot(ref: EvalHandleRef, entry: CompletionHandleEntry): E
 	return snapshot;
 }
 
-function snapshot(resolved: ResolvedHandle): EvalHandleSnapshot {
+function snapshot(resolved: ResolvedHandle, payload?: JobResultPayload): EvalHandleSnapshot {
 	return "job" in resolved
-		? agentSnapshot(resolved.ref, resolved.job)
+		? agentSnapshot(resolved.ref, resolved.job, payload)
 		: completionSnapshot(resolved.ref, resolved.completion);
 }
+
+/** Why a settled agent handle's result is not the cell's: the route that took it, or the conversation it is for. */
+const CLAIM_REFUSAL_TEXT: Partial<Record<ResultRefusal, string>> = {
+	delivered: "was already delivered to the conversation",
+	recovered: "was already handed over by a wait or a kill",
+	reporting: "is on its way to the owner as an IRC report",
+	reported: "was already reported to the owner by IRC message",
+	moved: "is for another conversation under this agent's name",
+	left: "was asked for by a turn this conversation moved its leaf back past",
+};
 
 /**
  * Cancel a handle's work with `reason`. An agent's job aborts with it too, so its subagent
@@ -245,8 +262,29 @@ export async function runEvalWait(
 	const refresh = (handle: ResolvedHandle): void => {
 		if ("job" in handle) handle.job = handle.manager.getJob(handle.ref.id) ?? handle.job;
 	};
+	// Each settled agent's result is the cell's only through the claim this wait takes on it, one compare-and-set
+	// against every other route (a `wait` or kill tool call, the marked IRC report, the completion push). It is taken
+	// as the job settles, while its row is still held, so another handle holding the wait open past the row's
+	// retention does not lose it. The cell's later waits on the same handle read its claim again.
+	const caller = callerConversation(options.session);
+	const holder = `eval:${options.session.getAgentId?.() ?? MAIN_AGENT_ID}`;
+	const claims = new Map<string, ResultClaim>();
+	const claim = (handle: Extract<ResolvedHandle, { job: unknown }>): ResultClaim => {
+		const taken =
+			claims.get(handle.ref.id) ??
+			handle.manager.claimResult(
+				{ id: handle.job.id, registration: handle.job.registration },
+				{ route: "snapshot", ...caller, holder },
+			);
+		claims.set(handle.ref.id, taken);
+		return taken;
+	};
 	for (const handle of resolved) {
-		if ("job" in handle) void handle.job.promise.then(() => refresh(handle));
+		if (!("job" in handle)) continue;
+		void handle.job.promise.then(() => {
+			refresh(handle);
+			if (handle.job.status !== "running") claim(handle);
+		});
 	}
 	const emittedProgress = new Map<string, unknown>();
 	const emitLatestProgress = (handle: ResolvedHandle): void => {
@@ -293,17 +331,25 @@ export async function runEvalWait(
 				);
 				throw new ToolAbortError(undefined, { cause: options.signal?.reason });
 			}
-			const snapshots = resolved.map(snapshot);
 			const settled = resolved.flatMap((handle): Array<Extract<ResolvedHandle, { job: unknown }>> =>
 				"job" in handle && handle.job.status !== "running" ? [handle] : [],
 			);
+			const payloads = new Map<string, JobResultPayload>();
+			for (const handle of settled) {
+				const taken = claim(handle);
+				if (taken.won) payloads.set(handle.ref.id, taken.payload);
+				else if (taken.reason === "empty") payloads.set(handle.ref.id, {});
+				else {
+					const why = CLAIM_REFUSAL_TEXT[taken.reason] ?? "expired";
+					throw new ToolError(`agent handle ${handle.ref.id}: its result ${why} — read agent://${handle.ref.id}`);
+				}
+			}
+			const snapshots = resolved.map(handle => snapshot(handle, payloads.get(handle.ref.id)));
 			const runs = settled.map(handle => ({ agentId: handle.job.agentId ?? handle.job.id, jobId: handle.job.id }));
 			// `delivered` reaches the disk before the cell gets the results: a process that goes away in between
 			// leaves `delivered`, which `omp --restore` never runs again. Each run is named with when its result
 			// first reached the cell, however often the cell waits on it.
 			const handedAt = await recordHandovers(options.session, runs);
-			const manager = options.session.asyncJobManager;
-			if (manager && settled.length > 0) manager.consumeJobResults(settled.map(handle => handle.ref.id));
 			if (runs.length > 0)
 				options.onAgentResults?.(runs.map((run, index) => ({ id: run.agentId, handedAt: handedAt[index]! })));
 			return { items: snapshots };

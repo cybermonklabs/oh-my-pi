@@ -1,8 +1,8 @@
 /**
  * Workers of `test/fixtures/runtime-service-worker.ts`, linked to this thread as a subagent worker is, with the
- * settings, runtime and async-jobs services on both ends, and main-side job managers for them. Each worker and its
- * channel ports are recorded at its spawn, before its readiness and boot, so {@link RuntimeWorkers.stop} releases
- * them whichever step of its start failed, each on its own.
+ * settings, runtime and async-jobs services on both ends (or the services a {@link WorkerServices} names), and
+ * main-side job managers for them. Each worker and its channel ports are recorded at its spawn, before its readiness
+ * and boot, so {@link RuntimeWorkers.stop} releases them whichever step of its start failed, each on its own.
  */
 import { MessageChannel, type MessagePort } from "node:worker_threads";
 import { withTimeout } from "@oh-my-pi/pi-utils";
@@ -21,7 +21,18 @@ export type Probe = (op: string, ...args: unknown[]) => Promise<unknown>;
 /** The cap of a worker's readiness after its spawn: below the 30 s timeout of each case that starts one. */
 const START_MS = 20_000;
 
-const SERVICES: readonly ThreadService[] = [settingsThreadService, runtimeThreadService, asyncJobsThreadService];
+/** The services both ends of a worker link install, in order, and what the fixture's start and boot carry for them. */
+export interface WorkerServices {
+	services: readonly ThreadService[];
+	/** Sent with the fixture's channel port: `agents` makes the worker install the identity and agents services too. */
+	init?: { agents?: true };
+	/** Boot globals of services besides settings, by service. */
+	globals?(peer: WorkerPeer): Record<string, unknown>;
+}
+
+const RUNTIME_SERVICES: WorkerServices = {
+	services: [settingsThreadService, runtimeThreadService, asyncJobsThreadService],
+};
 
 /** Holds, on main's side of a worker link, the worker's replies that carry the job results it is told to hold. */
 export class ResultFrames {
@@ -82,7 +93,12 @@ interface Started {
 export class RuntimeWorkers {
 	readonly #started: Started[] = [];
 	readonly #managers: AsyncJobManager[] = [];
+	readonly #config: WorkerServices;
 	#nextWorker = 1;
+
+	constructor(config: WorkerServices = RUNTIME_SERVICES) {
+		this.#config = config;
+	}
 
 	/** The worker of the latest {@link start}, recorded at its spawn. */
 	get latest(): Worker | undefined {
@@ -100,7 +116,7 @@ export class RuntimeWorkers {
 	exitLatest(reason: string): void {
 		const peer = this.#started.at(-1)?.peer;
 		if (!peer) throw new Error("no linked worker");
-		for (const service of SERVICES) service.onWorkerExit?.(peer, reason);
+		for (const service of this.#config.services) service.onWorkerExit?.(peer, reason);
 		peer.link.close(reason);
 	}
 
@@ -116,7 +132,12 @@ export class RuntimeWorkers {
 		const entry: Started = { worker: spawned, frames, ports: [channel.port1, channel.port2] };
 		this.#started.push(entry);
 		const counter = new SharedArrayBuffer(4);
-		const { promise: ready, resolve } = Promise.withResolvers<void>();
+		const { promise: ready, resolve, reject } = Promise.withResolvers<void>();
+		spawned.addEventListener(
+			"error",
+			event => reject(new Error(`worker start: ${event.message}`, { cause: event.error })),
+			{ once: true },
+		);
 		const onReady = (event: MessageEvent): void => {
 			if (event.data?.ready) {
 				spawned.removeEventListener("message", onReady);
@@ -125,7 +146,7 @@ export class RuntimeWorkers {
 		};
 		spawned.addEventListener("message", onReady);
 		entry.stopReadiness = () => spawned.removeEventListener("message", onReady);
-		spawned.postMessage({ sync: channel.port2, counter }, [channel.port2]);
+		spawned.postMessage({ sync: channel.port2, counter, ...this.#config.init }, [channel.port2]);
 		// The worker owns its end from here on.
 		entry.ports = [channel.port1];
 		await withTimeout(ready, startMs, `worker start: not ready within ${startMs} ms`);
@@ -148,9 +169,10 @@ export class RuntimeWorkers {
 		const peer: WorkerPeer = { threadId, link };
 		entry.peer = peer;
 		link.handle("ping", nonce => nonce);
-		for (const service of SERVICES) service.installMain?.(peer);
+		for (const service of this.#config.services) service.installMain?.(peer);
 		let probe: Probe | undefined;
 		await link.call("boot", {
+			...this.#config.globals?.(peer),
 			settings: settingsThreadService.globals?.(peer),
 			probe: (registered: Probe) => {
 				probe = registered;
@@ -174,7 +196,7 @@ export class RuntimeWorkers {
 		for (const { worker, ports, stopReadiness, peer } of workers) {
 			if (stopReadiness) steps.push(stopReadiness);
 			if (peer) {
-				for (const service of SERVICES) steps.push(() => service.onWorkerExit?.(peer, "test end"));
+				for (const service of this.#config.services) steps.push(() => service.onWorkerExit?.(peer, "test end"));
 				steps.push(() => peer.link.close("test end"));
 			}
 			for (const port of ports) steps.push(() => port.close());
