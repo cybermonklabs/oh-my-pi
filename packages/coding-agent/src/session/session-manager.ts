@@ -258,6 +258,7 @@ import {
 	resolveManagedSessionRoot,
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
+	writeTerminalBreadcrumbAsync,
 } from "./session-paths";
 import { maskSessionEntry, maskTitleUpdate } from "./session-entry-mask";
 import { SessionBodyLinesChangedError } from "./session-body";
@@ -406,6 +407,25 @@ export class SessionMoveRefusedError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "SessionMoveRefusedError";
+	}
+}
+
+/**
+ * A synchronous flush could not write every entry: a move across devices is publishing the session's file, and
+ * entries made meanwhile wait in memory until it settles (see `SessionManager.moveTo`). Nothing is lost while the
+ * process lives; an exit before the move settles loses them, and this error names them so the exit path can say so.
+ */
+export class SessionEntriesHeldByMoveError extends Error {
+	constructor(
+		readonly sessionFile: string,
+		readonly destination: string,
+		readonly entries: number,
+	) {
+		super(
+			`${entries} session ${entries === 1 ? "entry is" : "entries are"} not on disk yet: the move of "${sessionFile}" ` +
+				`to "${destination}" holds them until it settles.`,
+		);
+		this.name = "SessionEntriesHeldByMoveError";
 	}
 }
 
@@ -1932,6 +1952,11 @@ interface SessionFileRelocation {
 	phase: "source" | "renaming" | "dest";
 	/** File storage fell back to a cross-device copy: the source stays the live path until the copy removes it. */
 	copying?: boolean;
+	/**
+	 * The cross-device copy is being published: the copy's last check against the source, its link at the
+	 * destination and the source's removal are running, each awaited. A write waits for them to settle.
+	 */
+	publishing?: boolean;
 }
 
 interface AtomicEntryBatch {
@@ -3185,6 +3210,8 @@ export class SessionManager {
 	 * `null` outside an active relocation.
 	 */
 	#sessionFileRelocating: SessionFileRelocation | null = null;
+	/** Settles (never rejects) when the {@link moveTo} in flight has, whatever its outcome. */
+	#moveInFlight: Promise<void> | undefined;
 	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
 
@@ -3448,6 +3475,15 @@ export class SessionManager {
 		this.#breadcrumbFresh = fresh;
 		if (this.#suppressBreadcrumb) return;
 		writeTerminalBreadcrumb(cwd, sessionFile, fresh, {
+			remoteStorage: !(this.#storage instanceof FileSessionStorage),
+		});
+	}
+
+	/** {@link #rememberBreadcrumb} with its file operations on the thread pool, for a caller that can await (a move). */
+	async #rememberBreadcrumbAsync(cwd: string, sessionFile: string): Promise<void> {
+		this.#breadcrumbFresh = false;
+		if (this.#suppressBreadcrumb) return;
+		await writeTerminalBreadcrumbAsync(cwd, sessionFile, false, {
 			remoteStorage: !(this.#storage instanceof FileSessionStorage),
 		});
 	}
@@ -6449,13 +6485,21 @@ export class SessionManager {
 	 * filesystem: there the source stays the live path while it exists and a
 	 * cross-device copy runs, an existing path
 	 * is written otherwise, and its rename replaces what it moves onto, so
-	 * writes go to an existing destination there.
+	 * writes go to an existing destination there. While that copy is published
+	 * (`publishing`: its last check against the source, the link at the
+	 * destination and the source's removal, each awaited) there is no live
+	 * path either: a write to the source then would go with the name the
+	 * removal takes away, and the destination is not this manager's until the
+	 * removal lands. Those entries wait for the move to settle, as they do on
+	 * an indexed store; a synchronous flush meanwhile reports them as
+	 * {@link SessionEntriesHeldByMoveError} instead of claiming them durable.
 	 */
 	#liveRelocationWritePath(): string | null | undefined {
 		const relocating = this.#sessionFileRelocating;
 		if (!relocating) return null;
 		if (relocating.phase === "dest") return relocating.dest;
 		if (this.#storage.renameNoReplace) return relocating.phase === "source" ? relocating.source : undefined;
+		if (relocating.publishing) return undefined;
 		if (relocating.copying && this.#storage.existsSync(relocating.source)) return relocating.source;
 		if (this.#storage.existsSync(relocating.dest)) return relocating.dest;
 		if (this.#storage.existsSync(relocating.source)) return relocating.source;
@@ -9656,12 +9700,16 @@ export class SessionManager {
 	 * Move a session transcript through the storage that holds it. A file
 	 * backend cannot rename across devices, so it falls back to a copy; a
 	 * `"move"` records that in the relocation, so appends that land while the
-	 * copy runs reach the destination too. On a storage with a refusing rename
-	 * neither a `"move"` nor a `"rollback"` replaces: a destination (or, for a
-	 * rollback, an old path) another client wrote since fails with `EEXIST`
-	 * and changes neither path. The relocation's phase is `"renaming"` while
-	 * the rename runs, then where it left the journal: the destination of a
-	 * `"move"` that landed or a `"rollback"` that failed, else the source.
+	 * copy runs reach the destination too. While the copy is published (its
+	 * last check against the source, its link and the source's removal) a
+	 * write waits; when the copy goes back to copying, or fails with the source
+	 * in place, the entries that waited go to the source. On a storage with a
+	 * refusing rename neither a `"move"` nor a `"rollback"` replaces: a
+	 * destination (or, for a rollback, an old path) another client wrote since
+	 * fails with `EEXIST` and changes neither path. The relocation's phase is
+	 * `"renaming"` while the rename runs, then where it left the journal: the
+	 * destination of a `"move"` that landed or a `"rollback"` that failed, else
+	 * the source.
 	 */
 	async #moveSessionFile(from: string, to: string, mode: "move" | "rollback"): Promise<void> {
 		const relocating = this.#sessionFileRelocating;
@@ -9675,12 +9723,30 @@ export class SessionManager {
 				if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV")
 					throw error;
 				if (mode === "move" && relocating) relocating.copying = true;
-				await moveFileAcrossDevices(from, to);
+				const moved = await moveFileAcrossDevices(from, to, {
+					publishing: active => {
+						if (!relocating) return;
+						relocating.publishing = active;
+						if (!active && this.#hasUnsavedEntries()) this.#appendToCurrentSessionFile();
+					},
+				});
+				// The move landed: the destination is the journal. An error after that is the session's to report.
+				if (moved.laterError) {
+					logger.warn("Session file moved; a step after the move landed failed", {
+						sessionId: this.#sessionId,
+						from,
+						to,
+						error: moved.laterError.message,
+					});
+				}
 			}
 			landed = true;
 		} finally {
 			// A move that landed, or a rollback that did not, leaves the journal at the destination.
-			if (relocating) relocating.phase = landed === (mode === "move") ? "dest" : "source";
+			if (relocating) {
+				relocating.publishing = false;
+				relocating.phase = landed === (mode === "move") ? "dest" : "source";
+			}
 		}
 	}
 
@@ -9699,6 +9765,24 @@ export class SessionManager {
 	 * keeps keys as given holds a relative key's session apart from the absolute key the two resolve to.
 	 */
 	async #moveTo(
+		newCwd: string,
+		targetSessionDir: string | undefined,
+		exactSessionFile: string | undefined,
+	): Promise<void> {
+		const running = this.#moveToNow(newCwd, targetSessionDir, exactSessionFile);
+		const settled = running.then(
+			() => undefined,
+			() => undefined,
+		);
+		this.#moveInFlight = settled;
+		try {
+			await running;
+		} finally {
+			if (this.#moveInFlight === settled) this.#moveInFlight = undefined;
+		}
+	}
+
+	async #moveToNow(
 		newCwd: string,
 		targetSessionDir: string | undefined,
 		exactSessionFile: string | undefined,
@@ -9828,7 +9912,8 @@ export class SessionManager {
 		let moveSucceeded = false;
 		try {
 			if (this.#persist && this.#sessionFile) {
-				this.#storage.ensureDirSync(nextSessionDir);
+				if (this.#storage.ensureDir) await this.#storage.ensureDir(nextSessionDir);
+				else this.#storage.ensureDirSync(nextSessionDir);
 				await this.#drainAndCloseWriter();
 				this.#clearDiskError();
 				relocationToken = this.#beginWholeWrite();
@@ -10048,7 +10133,7 @@ export class SessionManager {
 			}
 			moveSucceeded = true;
 
-			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
+			if (this.#sessionFile) await this.#rememberBreadcrumbAsync(resolvedCwd, this.#sessionFile);
 		} catch (error) {
 			if (relocationToken) {
 				if (this.#relocationWriteToken === relocationToken) this.#relocationWriteToken = undefined;
@@ -10317,6 +10402,11 @@ export class SessionManager {
 	 * touching it and without throwing: the entries it would write are either
 	 * discarded with the file the caller asked to delete, or, when the delete
 	 * fails, appended by the next append, `flush()` or `close()`.
+	 *
+	 * While a move across devices publishes the session's file, entries made
+	 * meanwhile wait for it in memory: this throws
+	 * {@link SessionEntriesHeldByMoveError}, which names them, rather than
+	 * return as if they were on disk.
 	 */
 	flushSync(): void {
 		if (!this.#persist || !this.#sessionFile) return;
@@ -10330,6 +10420,20 @@ export class SessionManager {
 			if (writer?.isOpen() && !writer.getError()) writer.flushSync?.();
 		}
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
+		const held = this.#entriesHeldByPublish();
+		if (held) throw held;
+	}
+
+	/**
+	 * Entries a move across devices holds in memory while it publishes the session's file (see
+	 * {@link #liveRelocationWritePath}), as the error that says so; `undefined` when there are none.
+	 */
+	#entriesHeldByPublish(): SessionEntriesHeldByMoveError | undefined {
+		const relocating = this.#sessionFileRelocating;
+		if (!relocating?.publishing || !this.#hasUnsavedEntries()) return undefined;
+		const durable = this.#durable;
+		const issued = durable?.generation === this.#entriesGeneration ? durable.issued : 0;
+		return new SessionEntriesHeldByMoveError(relocating.source, relocating.dest, this.#entries.length - issued);
 	}
 
 	/**
@@ -10359,10 +10463,27 @@ export class SessionManager {
 	 * whole rewrite is not made durable synchronously: that rewrite reads the
 	 * entries before the cut first (see {@link #rewriteWithHistory}), and on any
 	 * storage the promise is then {@link flush}'s, which waits for it.
+	 *
+	 * Entries a move across devices holds while it publishes the session's file
+	 * are not durable synchronously either: the promise waits for the move to
+	 * settle and flushes them, and rejects with
+	 * {@link SessionEntriesHeldByMoveError} if they are still not on disk.
 	 */
 	flushSyncThenConfirm(): Promise<void> | undefined {
 		if (!this.#storage.defersSyncPublish) {
-			this.flushSync();
+			const move = this.#moveInFlight;
+			try {
+				this.flushSync();
+			} catch (error) {
+				if (!(error instanceof SessionEntriesHeldByMoveError) || !move) throw error;
+				// The move writes them once it settles: confirm then, or name what is still not on disk.
+				return move
+					.then(() => this.flush())
+					.then(() => {
+						const left = this.#entriesHeldByPublish();
+						if (left) throw left;
+					});
+			}
 			return this.#pendingWholeRewrite ? this.flush() : undefined;
 		}
 		let flushed: Promise<void>;
