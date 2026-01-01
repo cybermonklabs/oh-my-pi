@@ -88,34 +88,44 @@ describe.skipIf(isWindows)("search with omitted paths", () => {
 });
 
 describe.skipIf(isWindows)("search across unrelated filesystem trees", () => {
+	let root: string;
 	let dirA: string;
 	let dirB: string;
 	let cwd: string;
 
 	beforeEach(async () => {
-		// Place fixtures in two unrelated top-level subtrees so their only shared
-		// ancestor is the filesystem root. Without the multi-target fanout, the
-		// search tool would scan from `/` and walk the entire filesystem.
-		dirA = await fs.mkdtemp(path.join("/tmp", "pi-search-multi-A-"));
-		dirB = await fs.mkdtemp(path.join("/var/tmp", "pi-search-multi-B-"));
-		cwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-search-multi-cwd-"));
+		// Two trees whose only shared ancestor is a directory nobody asked to
+		// search. Without the multi-target fanout, the search tool would scan
+		// from that ancestor and walk every unrelated sibling under it (for trees
+		// that share only `/`, the entire filesystem: the case
+		// "resolveExplicitSearchPaths cross-tree degeneracy" above checks that
+		// base for /tmp and /usr). Both trees are in distinct roots under the test
+		// file's own temporary directory, not in /tmp or /var/tmp, which other
+		// processes share, so the test is the same whatever TMPDIR names.
+		root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-search-multi-"));
+		dirA = path.join(root, "tree-a", "alpha");
+		dirB = path.join(root, "tree-b", "beta");
+		cwd = path.join(root, "cwd");
+		await Promise.all([dirA, dirB, cwd].map(dir => fs.mkdir(dir, { recursive: true })));
 		await Bun.write(path.join(dirA, "alpha.txt"), "shared-needle alpha\n");
 		await Bun.write(path.join(dirB, "beta.txt"), "shared-needle beta\n");
 	});
 
 	afterEach(async () => {
-		await Promise.all([removeWithRetries(dirA), removeWithRetries(dirB), removeWithRetries(cwd)]);
+		await removeWithRetries(root);
 	});
 
-	it("returns matches from both trees without rooting the scan at /", async () => {
+	it("returns matches from both trees without rooting the scan at their common ancestor", async () => {
+		const resolved = await resolveExplicitSearchPaths([dirA, dirB], cwd, filesystem);
+		expect(resolved?.basePath).toBe(root);
+		expect((resolved?.targets ?? []).map(target => target.basePath).sort()).toEqual([dirA, dirB].sort());
+
 		const tool = new GrepTool(createTestSession(cwd));
 
-		const start = performance.now();
 		const result = await tool.execute("search-cross-tree", {
 			pattern: "shared-needle",
 			path: `${dirA}; ${dirB}`,
 		});
-		const durationMs = performance.now() - start;
 
 		const text = getText(result);
 		const details = result.details as { fileCount?: number; matchCount?: number } | undefined;
@@ -124,10 +134,6 @@ describe.skipIf(isWindows)("search across unrelated filesystem trees", () => {
 		expect(text).toContain("shared-needle beta");
 		expect(details?.fileCount).toBe(2);
 		expect(details?.matchCount).toBe(2);
-		// Defense-in-depth: a regression that re-roots the scan at `/` typically
-		// takes seconds. Two-fixture targeted scans complete in well under a
-		// second on every supported platform.
-		expect(durationMs).toBeLessThan(5000);
 	});
 });
 

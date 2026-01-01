@@ -846,15 +846,19 @@ describe("PluginManager.install with git sources", () => {
 			// (needed for the clone) and nothing else.
 			const home = path.join(tmpRoot, "home");
 			const gitOnlyBin = path.join(tmpRoot, "git-only-bin");
+			// The CLI's own environment is this list alone, so it names a temporary directory of the case's own:
+			// without TMPDIR the CLI, bun and git would write in /tmp, which every test process shares.
+			const tmp = path.join(tmpRoot, "tmp");
 			const git = Bun.which("git");
 			if (!git) throw new Error("git is required for this test");
 			await fs.mkdir(gitOnlyBin, { recursive: true });
 			await fs.mkdir(home, { recursive: true });
+			await fs.mkdir(tmp, { recursive: true });
 			await fs.symlink(git, path.join(gitOnlyBin, "git"));
 			const omp = async (...args: string[]) => {
 				const proc = Bun.spawn([process.execPath, cliEntry, ...args], {
 					cwd: home,
-					env: { HOME: home, PATH: gitOnlyBin, NO_COLOR: "1" },
+					env: { HOME: home, PATH: gitOnlyBin, NO_COLOR: "1", TMPDIR: tmp },
 					stdin: "ignore",
 					stdout: "pipe",
 					stderr: "pipe",
