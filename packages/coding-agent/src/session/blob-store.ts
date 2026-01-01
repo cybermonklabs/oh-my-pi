@@ -188,9 +188,11 @@ export interface SessionBlobTier {
 	 * Queue `data` (its SHA-256 `hash`) for the tier. It lands before any
 	 * transcript write that names it, so no transcript the tier's storage
 	 * holds names a blob the tier lacks; bytes that do not hash to `hash` are
-	 * never stored.
+	 * never stored. `sessionPath` is the transcript of the session whose write
+	 * names the blob: the tier writes it in that session's turn, one at a time
+	 * with that session's other image writes, while other sessions' images land.
 	 */
-	store(hash: string, data: Buffer, mimeType: string | undefined): void;
+	store(hash: string, data: Buffer, mimeType: string | undefined, sessionPath?: string): void;
 	/** Of `hashes`, the ones the tier holds, each with its size in bytes. */
 	sizes(hashes: readonly string[]): Promise<Map<string, number>>;
 	/**
@@ -245,11 +247,16 @@ export class BlobStore {
 		readonly dir: string,
 		/** The tier behind this store, if it has one. */
 		readonly tier?: SessionBlobTier,
+		/** The transcript of the session this store persists blobs for, when it has one now ({@link mirror}). */
+		readonly sessionPath?: () => string | undefined,
 	) {}
 
-	/** Hand `data`, stored here under `hash`, to the tier; no-op without a tier. */
+	/**
+	 * Hand `data`, stored here under `hash`, to the tier for the session at
+	 * {@link sessionPath}; no-op without a tier.
+	 */
 	mirror(hash: string, data: Buffer, mimeType: string | undefined): void {
-		this.tier?.store(hash, data, mimeType);
+		this.tier?.store(hash, data, mimeType, this.sessionPath?.());
 	}
 
 	/**

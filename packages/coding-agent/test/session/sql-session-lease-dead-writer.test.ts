@@ -1014,6 +1014,7 @@ type ExactKeys<T, Keys extends PropertyKey> = [keyof T] extends [Keys]
  */
 type PublishedOptionKey =
 	| "client"
+	| "readClient"
 	| "adapter"
 	| "table"
 	| "createTable"
