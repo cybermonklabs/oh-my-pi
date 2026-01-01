@@ -159,6 +159,7 @@ type OptionalStorageMethod = {
 
 const OPTIONAL_STORAGE_METHODS = {
 	confirmWrites: true,
+	ensureDir: true,
 	existsConfirmedSync: true,
 	writeLinesSync: true,
 	readStoredSize: true,
