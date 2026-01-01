@@ -23,8 +23,8 @@ import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
-	Context,
 	Model,
+	ProviderContext,
 	SimpleStreamOptions,
 } from "../types";
 import { createAbortSourceTracker } from "../utils/abort";
@@ -152,10 +152,13 @@ function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<str
  * for SSE framing they don't use — that overhead is dominated by provider
  * latency, so we always stream rather than maintaining a parallel
  * non-streaming path.
+ *
+ * `context` is serialized whole into the request body, so it takes a {@link ProviderContext}: no local message field
+ * (`turnId`, a held call's mark) can reach the gateway.
  */
 export function streamPiNative<TApi extends Api>(
 	model: Model<TApi>,
-	context: Context,
+	context: ProviderContext,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStreamType {
 	const stream = new AssistantMessageEventStream();

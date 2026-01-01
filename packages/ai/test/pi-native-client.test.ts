@@ -8,10 +8,10 @@ import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream,
-	Context,
 	FetchImpl,
 	Model,
 	ModelSpec,
+	ProviderContext,
 	ProviderResponseMetadata,
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -153,7 +153,7 @@ function fakeBedrockModel(overrides: Partial<Model<"bedrock-converse-stream">> =
 	} as ModelSpec<"bedrock-converse-stream">);
 }
 
-const baseContext: Context = {
+const baseContext: ProviderContext = {
 	systemPrompt: ["you are helpful"],
 	messages: [{ role: "user", content: "hi", timestamp: 0 }],
 };
