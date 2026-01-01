@@ -98,6 +98,8 @@ describe("shell visualization controls", () => {
 		let closed = false;
 		const inspector = new ShellVisualizer({
 			presentation: () => presentation,
+			preferences: () => presentation.preferences,
+			length: () => 4,
 			replayEpoch: () => 0,
 			liveOrigin: () => false,
 			action: value => {
@@ -130,6 +132,62 @@ describe("shell visualization controls", () => {
 		expect(presentation.preferences.cursor).toBeUndefined();
 		inspector.handleInput("\x1b");
 		expect(closed).toBe(true);
+	});
+	it("keys and native events act on the host's preferences and length, not on a presentation that trails them", () => {
+		// The presentation shown trails the replay: a checkpoint short of the cursor, or the last presentation while a
+		// move waits for the prepared copy. Its preferences and timeline are an older state's.
+		const shown = fixture();
+		shown.preferences = { ...defaultShellVizPreferences(), cursor: 2, playing: false, speed: 1, view: "pseudo" };
+		shown.timeline = { length: 4, cursor: 2, elapsedNs: 2, durationNs: 4 };
+		let current: ShellVizPreferences = {
+			...defaultShellVizPreferences(),
+			cursor: 10,
+			playing: true,
+			speed: 2,
+			view: "raw",
+			split: true,
+		};
+		const length = 20;
+		const actions: string[] = [];
+		const inspector = new ShellVisualizer({
+			presentation: () => shown,
+			preferences: () => current,
+			length: () => length,
+			replayEpoch: () => 0,
+			liveOrigin: () => false,
+			action: value => {
+				actions.push(value);
+				current = changeShellVizPreferences(current, value, length);
+			},
+			close: () => {},
+			requestRender: () => {},
+			height: () => 30,
+		});
+		const press = (data: string) => {
+			actions.length = 0;
+			inspector.handleInput(data);
+			return actions[0];
+		};
+		// Control: the trailing presentation would give other answers for each key below.
+		expect(shown.timeline.cursor - 1).not.toBe(9);
+		expect(shown.timeline.length).not.toBe(length);
+		expect(press("\x1b[D")).toBe("seek:9");
+		expect(press("\x1b[D")).toBe("seek:8");
+		expect(press("\x1b[F")).toBe(`seek:${length}`);
+		expect(press("\x1b[D")).toBe(`seek:${length - 1}`);
+		current = { ...current, playing: true };
+		expect(press(" ")).toBe("pause");
+		expect(press("+")).toBe("speed:4");
+		expect(press("v")).toBe("view:pseudo");
+		// Live (no cursor): Left steps back from the replay's own length.
+		current = { ...current, cursor: undefined };
+		expect(press("\x1b[D")).toBe(`seek:${length - 1}`);
+		// A native toggle to the value the host already holds changes nothing.
+		actions.length = 0;
+		inspector.handleNativeEvent({ type: "change", key: "input", item: "split", value: true });
+		expect(actions).toEqual([]);
+		inspector.handleNativeEvent({ type: "change", key: "input", item: "split", value: false });
+		expect(actions).toEqual(["split"]);
 	});
 });
 

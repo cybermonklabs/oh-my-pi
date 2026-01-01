@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import { heapStats } from "bun:jsc";
 import type { Agent, AgentEvent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Judge, JudgmentRequest, NoulAnswer } from "@oh-my-pi/pi-ai";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
@@ -198,5 +199,37 @@ describe("TTSR judged rules", () => {
 		// The judge reads the arguments' JSON, cut to its state budget.
 		expect(nestedChainJson(bottom).startsWith(sentContent(requests[0]))).toBe(true);
 		expect(warnings.map(warning => warning.rules)).toEqual([["no-todo"]]);
+	});
+
+	// The session keeps every message, and the inspector caches one inspection per tool call, keyed by the call's
+	// arguments object, with a BigInt fingerprint. Regressed: each judged tool call kept its inspection for the
+	// session's life, one BigInt per call.
+	it("keeps no inspection of a judged turn's tool calls once the turn ends", async () => {
+		const { judge } = fakeJudge({});
+		const { coordinator } = setup([judgedRule("no-todo", { question: HAS_TODO, scope: ["tool:bash"] })], judge);
+		const kept: AssistantMessage[] = [];
+		const turn = async (index: number) => {
+			const message = assistant(
+				[{ type: "toolCall", id: `call-${index}`, name: "bash", arguments: { command: `echo ${index}` } }],
+				"toolUse",
+			);
+			kept.push(message);
+			coordinator.onAssistantMessageEnd(message);
+			await coordinator.settleJudgments();
+			coordinator.onTurnEnd();
+		};
+		const liveBigInts = () => {
+			Bun.gc(true);
+			return heapStats().objectTypeCounts.BigInt ?? 0;
+		};
+		// Turns first, so state made once per coordinator is not counted against the measured turns.
+		for (let index = 0; index < 20; index++) await turn(index);
+		const before = liveBigInts();
+		const turns = 200;
+		for (let index = 20; index < 20 + turns; index++) await turn(index);
+		const after = liveBigInts();
+
+		expect(kept).toHaveLength(20 + turns);
+		expect(after - before, `live BigInts ${before} -> ${after} over ${turns} judged turns`).toBeLessThan(turns / 4);
 	});
 });

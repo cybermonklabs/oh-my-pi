@@ -1,6 +1,24 @@
-import { RunTrace } from "@oh-my-pi/pi-natives";
-import { isShellTrace, type ShellTrace, type ShellVizPreferences, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
-import { defaultShellVizPreferences, readShellPresentation, shellVisualization } from "../tools/shell-viz";
+import { RunTrace, type ShellHistoryReplay } from "@oh-my-pi/pi-natives";
+import {
+	isShellTrace,
+	type ShellTrace,
+	type ShellVizPreferences,
+	type ShellVizPresentation,
+	shellTraceReplayNotice,
+} from "@oh-my-pi/pi-wire";
+import {
+	defaultShellVizPreferences,
+	readShellHistory,
+	readShellHistoryPresentation,
+	readShellPresentation,
+	rebuildShellHistory,
+	type ShellHistory,
+	type ShellHistoryFault,
+	type ShellHistoryOpening,
+	type ShellReplayWork,
+	shellHistoryFault,
+	shellVisualization,
+} from "../tools/shell-viz";
 import { changeShellVizPreferences, shellVizEventAction } from "../tools/shell-trace";
 import { ShellVisualizer } from "../apps/shell-visualizer";
 import { chatTranscriptDisplayPreferences } from "./display-preferences";
@@ -23,6 +41,7 @@ import { truncateToWidth } from "../utils";
 import { isReduceMotion } from "../reduce-motion";
 import { getProjectDir, isRecord, logger, sanitizeText, sanitizeTextDeep } from "@oh-my-pi/pi-utils";
 import type { Theme } from "../theme/theme";
+import type { BashToolDetails } from "../tools/bash";
 import { ensureThemeSync, getThemeEpoch, theme } from "../theme/theme";
 import {
 	type FirstResultViewportRepaint,
@@ -235,12 +254,76 @@ export interface ToolExecutionUi {
 	terminal?: { readonly rows: number };
 }
 
+/**
+ * How long a bash card waits for the paths of the whole trace history its replay loads (`details.traceArtifact` and
+ * its seek index, `details.traceIndex`) before it stops holding the replay, says the history did not load, and plays
+ * the preview its result keeps. Each path is one session artifact lookup: a local one, or, for a session homed on a
+ * worker thread, that worker's answer to one command. Ten seconds leaves a slow disk or a busy worker room to answer; a
+ * lookup still pending past it has most likely stalled (a hung file system, a worker that is gone or blocked), and
+ * would otherwise hold the replay for good.
+ */
+export const SHELL_HISTORY_LOAD_BOUND_MS = 10_000;
+
+/**
+ * Most event weight (JSON bytes plus 64 per event, as `ShellHistoryReplay.pendingWeight` measures it) one presentation
+ * of a whole history reduces on the render thread before it waits: about 46 ms, half an 80 ms tick, at the 5.5 ns per
+ * byte a 1,032,013-event artifact measured, and four checkpoint strides. A move that needs more waits for the copy
+ * `ShellHistoryReplay.open()` prepares off the JS thread (every checkpoint taken), which then replaces the one opened
+ * here.
+ */
+export const SHELL_HISTORY_SYNC_WEIGHT = 8 * 1024 * 1024;
+
+/**
+ * Most event weight the card's replay reduces between two paints of the card when it cannot wait: the prepared copy
+ * answered, or no preparation runs, and the move still needs more than one tick, as on an artifact whose checkpoints
+ * spread out to stay within their 32 MiB budget. Half {@link SHELL_HISTORY_SYNC_WEIGHT} (about 23 ms at that rate),
+ * because the same presentation then renders the state it reached. The budget holds however the host coalesces its
+ * paint requests: what one paint's budget does not reach, the replay reduces after that paint, from the next one's;
+ * the checkpoint before the cursor is shown meanwhile.
+ */
+export const SHELL_HISTORY_SLICE_WEIGHT = 4 * 1024 * 1024;
+
+/**
+ * Most events the card's replay reduces between two paints ({@link SHELL_HISTORY_SLICE_WEIGHT}), whatever they weigh:
+ * one checkpoint stride of a run that prints a short line at a time, about 8,000 events, which a backward seek
+ * reduces in 15 to 18 ms.
+ */
+export const SHELL_HISTORY_SLICE_EVENTS = 8_000;
+
 export interface ToolExecutionOptions {
 	showImages?: boolean; // default: true (only used if terminal supports images)
 	/** Allow the name-keyed renderer registry only when the active tool is the built-in implementation. */
 	useBuiltInRenderer?: boolean;
 	/** Ask the extension transcript presenters; false for a replayed transcript (overlays). Default: true. */
 	transcriptPresenters?: boolean;
+	/**
+	 * The file of a session artifact (`artifact://<id>`), or null when it is gone. A bash card's replay opens the whole
+	 * history its stored trace previews from the trace artifact and its seek index (`details.traceArtifact`,
+	 * `details.traceIndex`); without it the replay keeps the preview and says the rest is not there.
+	 */
+	artifactPath?: (url: string) => Promise<string | null>;
+	/** How long a bash card's replay waits for {@link artifactPath}; default {@link SHELL_HISTORY_LOAD_BOUND_MS}. */
+	shellHistoryLoadBoundMs?: number;
+}
+
+/**
+ * A bash card's pending history load, as its promise reactions and its bound's timer see it. They hold only this, never
+ * the card, and the card clears `card` once the load no longer applies, so a disposed card is collectible while a path
+ * lookup or an index rebuild is still pending.
+ */
+interface ShellHistoryLoadLink {
+	card: ToolExecutionComponent | undefined;
+	readonly epoch: number;
+}
+
+/**
+ * The link from the off-thread preparation of a whole history ({@link ToolExecutionComponent}'s prepare) to the card
+ * whose render-thread copy it replaces: `history` is that copy, and the answer applies only while the card still holds
+ * it. Dispose clears `card`, so a late answer is closed, never opened into a disposed card.
+ */
+interface ShellHistoryPrepareLink {
+	card: ToolExecutionComponent | undefined;
+	readonly history: ShellHistory;
 }
 
 /** A tool result or progress frame as a card shows it. */
@@ -444,8 +527,63 @@ export class ToolExecutionComponent extends Container {
 	#shellPendingScript: string | undefined;
 	#shellPresentation: ShellVizPresentation | undefined;
 	#shellPresentationKey: string | undefined;
+	/** The trace the result's details carry, and the one the card keeps: the whole history stays on disk. */
 	#shellTrace: ShellTrace | undefined;
+	#shellStoredTrace: unknown;
 	#shellTraceDetails: unknown;
+	/** `details.traceArtifact`: the sealed trace artifact holding the whole history the stored trace previews. */
+	#shellTraceArtifact: string | undefined;
+	/** `details.traceIndex`: {@link #shellTraceArtifact}'s seek index; absent in a result saved before seek indexes. */
+	#shellTraceIndex: string | undefined;
+	/** {@link BashToolDetails.traceArtifactError}: why the run's trace artifact could not be saved. */
+	#shellTraceArtifactError: BashToolDetails["traceArtifactError"];
+	/**
+	 * Loading the whole history for a replay: its paths in flight (and an index rebuilding), opened into
+	 * {@link #shellHistory}, not there, damaged or unreadable ({@link #shellHistoryFault}), or still loading at
+	 * {@link #shellHistoryLoadBoundMs}.
+	 */
+	#shellHistoryLoad: "loading" | "loaded" | "missing" | "damaged" | "unreadable" | "timed-out" | undefined;
+	/** Why the trace artifact cannot be replayed, when {@link #shellHistoryLoad} is `damaged` or `unreadable`. */
+	#shellHistoryFault: string | undefined;
+	/**
+	 * Why the copy of {@link #shellHistory} prepared off the render thread did not open, while the replay goes on over
+	 * the render-thread copy: part of the card's message until that history closes.
+	 */
+	#shellHistoryUnprepared: string | undefined;
+	/** The whole history a replay runs over once loaded, read from disk a page at a time. */
+	#shellHistory: ShellHistory | undefined;
+	readonly #artifactPath: ((url: string) => Promise<string | null>) | undefined;
+	readonly #shellHistoryLoadBoundMs: number;
+	/** Ends a load still in flight at {@link #shellHistoryLoadBoundMs}. */
+	#shellHistoryLoadTimer: NodeJS.Timeout | undefined;
+	/** The pending load's link back to this card; see {@link ShellHistoryLoadLink}. */
+	#shellHistoryLink: ShellHistoryLoadLink | undefined;
+	/** The off-thread preparation of {@link #shellHistory}, while one runs; see {@link ShellHistoryPrepareLink}. */
+	#shellHistoryPrepare: ShellHistoryPrepareLink | undefined;
+	/** The last presentation waited for {@link #shellHistoryPrepare}: the move needed more than {@link SHELL_HISTORY_SYNC_WEIGHT}. */
+	#shellHistoryWaiting = false;
+	/**
+	 * The cursor the last presentation of the whole history did not reach within what {@link #shellPaintWork} had
+	 * left: it showed the checkpoint before it, and the paint that draws it starts {@link #shellHistoryMoveTimer},
+	 * which asks for the next presentation from the next paint's budget (one with budget left reduces one event at
+	 * least, or fails and falls back to the preview).
+	 */
+	#shellHistoryMove: number | undefined;
+	#shellHistoryMoveTimer: NodeJS.Timeout | undefined;
+	/**
+	 * What the replay may still reduce before the card is painted again ({@link SHELL_HISTORY_SLICE_WEIGHT},
+	 * {@link SHELL_HISTORY_SLICE_EVENTS}): every presentation of the whole history takes its work off it, and a paint
+	 * gives it a whole budget again ({@link #shellPainted}).
+	 */
+	readonly #shellPaintWork: ShellReplayWork = {
+		weight: SHELL_HISTORY_SLICE_WEIGHT,
+		events: SHELL_HISTORY_SLICE_EVENTS,
+	};
+	/**
+	 * Bumped when a load's answer no longer applies: a new stored trace, the replay went live, the load timed out or
+	 * ended, or the card was disposed.
+	 */
+	#shellHistoryEpoch = 0;
 	#shellReplayTimer: NodeJS.Timeout | undefined;
 	#shellReplayAt = 0;
 	#shellReplayNs = 0;
@@ -628,6 +766,8 @@ export class ToolExecutionComponent extends Container {
 		this.#showImages = options.showImages ?? true;
 		this.#presented = options.transcriptPresenters ?? true;
 		this.#tool = tool;
+		this.#artifactPath = options.artifactPath;
+		this.#shellHistoryLoadBoundMs = options.shellHistoryLoadBoundMs ?? SHELL_HISTORY_LOAD_BOUND_MS;
 		this.#ui = ui;
 		this.#args = args;
 		this.#editMode = resolveEditModeForTool(toolName, tool);
@@ -661,26 +801,468 @@ export class ToolExecutionComponent extends Container {
 		if (this.#toolName !== "bash" || details === this.#shellTraceDetails) return;
 		this.#shellTraceDetails = details;
 		const candidate = isRecord(details) ? details.trace : undefined;
-		if (candidate === undefined || candidate === this.#shellTrace) return;
-		const next = isShellTrace(candidate) ? candidate : undefined;
-		const old = this.#shellTrace;
-		if (old === next) return;
-		if (this.#shellPreferences.cursor !== undefined) {
-			const applied = old?.history?.[this.#shellPreferences.cursor - 1]?.seq;
-			const records = next?.history ?? [];
-			this.#shellPreferences = {
-				...this.#shellPreferences,
-				cursor:
-					applied === undefined
-						? Math.min(this.#shellPreferences.cursor, records.length)
-						: records.filter(record => record.seq <= applied).length,
-			};
-		}
-		this.#shellTrace = next;
+		if (candidate === undefined || candidate === this.#shellStoredTrace) return;
+		const applied = this.#appliedShellSeq();
+		this.#shellStoredTrace = candidate;
+		this.#shellTraceArtifact =
+			isRecord(details) && typeof details.traceArtifact === "string" ? details.traceArtifact : undefined;
+		this.#shellTraceIndex =
+			isRecord(details) && typeof details.traceIndex === "string" ? details.traceIndex : undefined;
+		this.#shellTraceArtifactError =
+			isRecord(details) && typeof details.traceArtifactError === "string" ? details.traceArtifactError : undefined;
+		this.#shellHistoryLoad = undefined;
+		this.#shellHistoryFault = undefined;
+		this.#detachShellHistoryLoad();
+		this.#closeShellHistory();
+		this.#shellTrace = isShellTrace(candidate) ? candidate : undefined;
+		this.#placeShellCursor(applied);
+		const next = this.#shellTrace;
 		if (next?.historyTruncated && this.#shellPreferences.cursor === 0 && this.#shellReplayPositioned) {
 			this.#shellReplayNs = Math.max(this.#shellReplayNs, next.history?.[0]?.t_ns ?? 0);
 		}
 		this.#shellPresentationKey = undefined;
+	}
+
+	/** The trace revision of the event the replay cursor has applied; undefined live or before the first event. */
+	#appliedShellSeq(): number | undefined {
+		const read = this.#fromShellHistory(source => {
+			const cursor = this.#shellPreferences.cursor;
+			return cursor !== undefined && cursor > 0 && cursor <= source.length ? source.seq(cursor - 1) : undefined;
+		});
+		if (read) return read.value;
+		const cursor = this.#shellPreferences.cursor;
+		if (cursor === undefined || cursor <= 0) return undefined;
+		return this.#shellTrace?.history?.[cursor - 1]?.seq;
+	}
+
+	/** Put the replay cursor on the event of revision `applied` in what the replay now runs over. */
+	#placeShellCursor(applied: number | undefined): void {
+		const cursor = this.#shellPreferences.cursor;
+		if (cursor === undefined) return;
+		let placed: number;
+		if (applied === undefined) placed = Math.min(cursor, this.#shellReplayLength());
+		else
+			placed =
+				this.#fromShellHistory(source => source.countThroughSeq(applied))?.value ??
+				(this.#shellTrace?.history ?? []).filter(record => record.seq <= applied).length;
+		this.#shellPreferences = { ...this.#shellPreferences, cursor: placed };
+	}
+
+	/** Events the replay runs over: the whole history's once it is open, else the preview's. */
+	#shellReplayLength(): number {
+		return this.#shellHistory?.source.length ?? this.#shellTrace?.history?.length ?? 0;
+	}
+
+	/**
+	 * The replay clock's reading (ns since the run started) at the replay cursor, as a seek places it. Over the whole
+	 * history it starts at 0, even when the artifact's first event comes late (a capped artifact that kept no head):
+	 * the replay keeps the run's own timing from its start. A preview starts at its first event.
+	 */
+	#shellReplayNsAtCursor(): number {
+		const read = this.#fromShellHistory(source => {
+			const cursor = this.#shellPreferences.cursor ?? 0;
+			return cursor > 0 ? source.tNs(cursor - 1) : 0;
+		});
+		if (read) return read.value;
+		const cursor = this.#shellPreferences.cursor ?? 0;
+		const records = this.#shellTrace?.history ?? [];
+		return records[cursor - 1]?.t_ns ?? (this.#shellTrace?.historyTruncated ? (records[0]?.t_ns ?? 0) : 0);
+	}
+
+	/** From the replay cursor, the cursor past every following event the replay clock reached by `ns`. */
+	#advanceShellReplay(ns: number): number {
+		// Event times are whole nanoseconds, so the clock's whole part reaches the same events; the source takes a
+		// nonnegative safe integer.
+		const whole = Math.min(Math.max(0, Math.floor(ns)), Number.MAX_SAFE_INTEGER);
+		const read = this.#fromShellHistory(source => source.advance(this.#shellPreferences.cursor ?? 0, whole));
+		if (read) return read.value;
+		const records = this.#shellTrace?.history ?? [];
+		let cursor = this.#shellPreferences.cursor ?? 0;
+		while (cursor < records.length && records[cursor].t_ns <= ns) cursor++;
+		return cursor;
+	}
+
+	/**
+	 * Load, once per stored trace, the whole history it previews (`details.traceArtifact`, through its seek index
+	 * `details.traceIndex`), so a replay runs over all of it. Loaded only when a replay starts or the inspector opens,
+	 * and held open only by this card until the replay goes live again, the inspector closes with no replay position,
+	 * or the card is disposed. The paths resolve, and an absent or damaged index rebuilds, within one load; one still
+	 * loading at {@link #shellHistoryLoadBoundMs} ends it ({@link #shellHistoryLoadTimedOut}). A load the system refused
+	 * (`unreadable`: no free file handles, no such file) loads again here, at the next play, step or seek, since another
+	 * open may succeed; damage holds until a new result, since every read meets the same bytes.
+	 */
+	#loadShellHistory(): void {
+		const artifact = this.#shellTraceArtifact;
+		if (!artifact || (this.#shellHistoryLoad !== undefined && this.#shellHistoryLoad !== "unreadable")) return;
+		this.#shellHistoryFault = undefined;
+		this.#shellPresentationKey = undefined;
+		const resolve = this.#artifactPath;
+		if (!resolve) {
+			this.#shellHistoryLoad = "missing";
+			return;
+		}
+		this.#shellHistoryLoad = "loading";
+		const link: ShellHistoryLoadLink = { card: this, epoch: this.#shellHistoryEpoch };
+		this.#shellHistoryLink = link;
+		this.#shellHistoryLoadTimer = ToolExecutionComponent.#startShellHistoryLoad(
+			link,
+			resolve,
+			artifact,
+			this.#shellTraceIndex,
+			this.#shellHistoryLoadBoundMs,
+		);
+	}
+
+	/**
+	 * Resolve the trace artifact's path and its index's (when the result names one) for the load `link` names, and start
+	 * its bound. A static method, so the reactions and the timer it creates close over `link` alone, never the card that
+	 * started the load.
+	 */
+	static #startShellHistoryLoad(
+		link: ShellHistoryLoadLink,
+		resolve: (url: string) => Promise<string | null>,
+		artifact: string,
+		index: string | undefined,
+		boundMs: number,
+	): NodeJS.Timeout {
+		let paths: Promise<[string | null, string | null]>;
+		try {
+			paths = Promise.all([resolve(artifact), index === undefined ? null : resolve(index)]);
+		} catch (error) {
+			paths = Promise.reject(error);
+		}
+		void paths.then(
+			([historyPath, indexPath]) => {
+				if (link.card) link.card.#shellHistoryResolved(link.epoch, historyPath, indexPath);
+			},
+			() => {
+				if (link.card) link.card.#shellHistoryResolved(link.epoch, null, null);
+			},
+		);
+		const timer = setTimeout(() => {
+			if (link.card) link.card.#shellHistoryLoadTimedOut(link.epoch);
+		}, boundMs);
+		timer.unref();
+		return timer;
+	}
+
+	/**
+	 * Rebuild the trace artifact's seek index off the JS thread for the load `link` names
+	 * ({@link rebuildShellHistory}). A static method for the same reason as {@link #startShellHistoryLoad}: an answer
+	 * the card no longer takes (it timed out, went live, took a new trace or was disposed) closes what it opened.
+	 */
+	static #startShellHistoryRebuild(
+		link: ShellHistoryLoadLink,
+		historyPath: string,
+		indexPath: string | null,
+		stored: ShellTrace,
+	): void {
+		void rebuildShellHistory(historyPath, indexPath, stored).then(opened => {
+			if (link.card) link.card.#shellHistoryRebuilt(link.epoch, opened);
+			else if (opened.kind === "opened") opened.history.source.close();
+		});
+	}
+
+	/**
+	 * End the pending load's hold on this card: its answer and its bound no longer apply (the epoch moves on), and the
+	 * link its reactions hold lets go of the card.
+	 */
+	#detachShellHistoryLoad(): void {
+		this.#shellHistoryEpoch++;
+		clearTimeout(this.#shellHistoryLoadTimer);
+		this.#shellHistoryLoadTimer = undefined;
+		const link = this.#shellHistoryLink;
+		if (link) link.card = undefined;
+		this.#shellHistoryLink = undefined;
+	}
+
+	/** Stop the slices of a move through the whole history (see {@link #shellHistoryMove}). */
+	#stopShellHistoryMove(): void {
+		clearTimeout(this.#shellHistoryMoveTimer);
+		this.#shellHistoryMoveTimer = undefined;
+		this.#shellHistoryMove = undefined;
+	}
+
+	/**
+	 * The presentation has not reached cursor `to` yet: the paint that draws it starts the move's timer
+	 * ({@link #shellPainted}), which asks for the next presentation from that paint's budget.
+	 */
+	#continueShellHistoryMove(to: number): void {
+		this.#shellHistoryMove = to;
+	}
+
+	/**
+	 * A paint drew the card: the replay may reduce a whole budget again before the next paint, and a move still short
+	 * of its cursor asks for its next presentation on a later turn, never within this paint. A host that coalesces
+	 * paint requests only delays the move; no paint draws more than one budget of work.
+	 */
+	#shellPainted(): void {
+		this.#shellPaintWork.weight = SHELL_HISTORY_SLICE_WEIGHT;
+		this.#shellPaintWork.events = SHELL_HISTORY_SLICE_EVENTS;
+		if (this.#shellHistoryMove === undefined || this.#shellHistoryWaiting || this.#shellHistoryMoveTimer) return;
+		this.#shellHistoryMoveTimer = setTimeout(() => {
+			this.#shellHistoryMoveTimer = undefined;
+			if (this.#shellHistoryMove !== undefined) this.#shellChanged();
+		}, 0);
+		this.#shellHistoryMoveTimer.unref();
+	}
+
+	/** Close the whole history's native source, if open; the replay runs over the preview again. */
+	#closeShellHistory(): void {
+		this.#stopShellHistoryMove();
+		const prepare = this.#shellHistoryPrepare;
+		if (prepare) prepare.card = undefined;
+		this.#shellHistoryPrepare = undefined;
+		this.#shellHistoryUnprepared = undefined;
+		this.#shellHistoryWaiting = false;
+		const history = this.#shellHistory;
+		if (!history) return;
+		this.#shellHistory = undefined;
+		this.#shellPresentationKey = undefined;
+		history.source.close();
+	}
+
+	/**
+	 * Prepare the whole history the card just opened on the render thread, off it: `ShellHistoryReplay.open()` takes
+	 * every checkpoint on a libuv worker, so no move on the prepared copy reduces more than one checkpoint stride. A
+	 * static method, so its reaction holds only `link`; an answer the card no longer takes is closed.
+	 */
+	static #startShellHistoryPrepare(
+		link: ShellHistoryPrepareLink,
+		historyPath: string,
+		indexPath: string,
+		stored: ShellTrace,
+	): void {
+		void rebuildShellHistory(historyPath, indexPath, stored).then(opened => {
+			if (link.card) link.card.#shellHistoryPrepared(link, opened);
+			else if (opened.kind === "opened") opened.history.source.close();
+		});
+	}
+
+	/**
+	 * The prepared copy of the whole history answered: it replaces the render-thread copy (same artifact, so the cursor
+	 * counts the same events), which closes. A copy that did not open leaves the replay on the render-thread copy, which
+	 * reads the history a budget per paint: the preparation reads every event, so it fails on damage anywhere in the
+	 * file, while the render-thread copy reaches damage only when a move crosses it, and then falls back to the preview
+	 * naming it. The card names why the copy failed ({@link #shellHistoryUnprepared}) and asks the host to paint, since a
+	 * card waiting for this copy has nothing else to wake it. The same history is not prepared again: the render-thread
+	 * copy replays all it can read either way, and another copy would only make long moves faster.
+	 */
+	#shellHistoryPrepared(link: ShellHistoryPrepareLink, opened: ShellHistoryOpening): void {
+		if (this.#shellHistoryPrepare !== link || this.#shellHistory !== link.history) {
+			if (opened.kind === "opened") opened.history.source.close();
+			return;
+		}
+		this.#shellHistoryPrepare = undefined;
+		if (opened.kind !== "opened") {
+			logger.warn("The trace artifact's replay could not be prepared off the render thread", { opened });
+			this.#shellHistoryUnprepared =
+				opened.kind === "damaged"
+					? `The trace artifact is damaged: ${opened.damage}; the replay goes on up to the damage`
+					: opened.kind === "unreadable"
+						? `The replay could not prepare the trace artifact: ${opened.error}; long moves are slower`
+						: "The trace artifact changed while the replay prepared it; the replay goes on over the copy it opened first";
+			this.#shellChanged();
+			return;
+		}
+		link.history.source.close();
+		this.#shellHistory = opened.history;
+		this.#shellHistoryWaiting = false;
+		this.#shellPresentationKey = undefined;
+		this.#shellChanged();
+	}
+
+	/**
+	 * Whether the open whole history is the render-thread copy, still being prepared, and presenting the current cursor
+	 * from it would reduce more than {@link SHELL_HISTORY_SYNC_WEIGHT}: the presentation then waits for the prepared copy.
+	 */
+	#shellHistoryMustWait(): boolean {
+		const history = this.#shellHistory;
+		if (!history || !this.#shellHistoryPrepare) return false;
+		const cursor = this.#shellPreferences.cursor ?? history.source.length;
+		const pending =
+			this.#fromShellHistory(source => (source.prepared ? 0 : source.pendingWeight(cursor)))?.value ?? 0;
+		return pending > SHELL_HISTORY_SYNC_WEIGHT;
+	}
+
+	/**
+	 * `read` over the open whole history; undefined when none is open. A native error while reading it (an event page or
+	 * an index record it cannot read) never reaches the caller: the history closes and the replay falls back to the
+	 * preview from the same event, with a notice naming the fault, and this returns undefined as with none open.
+	 */
+	#fromShellHistory<T>(read: (source: ShellHistoryReplay) => T): { value: T } | undefined {
+		const history = this.#shellHistory;
+		if (!history) return undefined;
+		try {
+			return { value: read(history.source) };
+		} catch (error) {
+			this.#shellHistoryFailed(shellHistoryFault(error));
+			return undefined;
+		}
+	}
+
+	/**
+	 * The whole history cannot be read (an event page or index record its reader could not read): it closes and the
+	 * replay falls back to the preview from the same event, with a notice naming `fault`.
+	 */
+	#shellHistoryFailed(fault: ShellHistoryFault): void {
+		const history = this.#shellHistory;
+		const cursor = this.#shellPreferences.cursor;
+		let applied: number | undefined;
+		try {
+			if (history && cursor !== undefined && cursor > 0 && cursor <= history.source.length)
+				applied = history.source.seq(cursor - 1);
+		} catch {
+			// The index cannot place the event either: the cursor keeps its count, within the preview.
+		}
+		logger.warn("Trace artifact failed during a replay; the replay falls back to the preview", { fault });
+		this.#closeShellHistory();
+		this.#shellHistoryFaulted(fault);
+		this.#placeShellCursor(applied);
+	}
+
+	/** The load ended on `fault`: the replay keeps the preview, and the card's message names the fault. */
+	#shellHistoryFaulted(fault: ShellHistoryFault): void {
+		this.#shellHistoryLoad = fault.kind;
+		this.#shellHistoryFault = fault.kind === "damaged" ? fault.damage : fault.error;
+	}
+
+	/**
+	 * The paths are still unanswered, or the index still rebuilding, at {@link #shellHistoryLoadBoundMs}: stop holding
+	 * the replay and play the preview, with a notice naming the artifact. An answer after this opens nothing (the load
+	 * is detached), so a replay running over the preview does not have its history swapped under it; going live, or
+	 * closing the inspector with no replay position, lets the next replay load the history again.
+	 */
+	#shellHistoryLoadTimedOut(epoch: number): void {
+		if (epoch !== this.#shellHistoryEpoch || this.#shellHistoryLoad !== "loading") return;
+		this.#detachShellHistoryLoad();
+		this.#shellHistoryLoad = "timed-out";
+		// A replay held while the history loaded plays on over the preview from its position, its clock restarting now.
+		this.#shellReplayAt = performance.now();
+		this.#shellChanged();
+	}
+
+	/**
+	 * The paths answered. An artifact with a seek index opens on this thread (the reader checks every index record and
+	 * reads no event); one with no index (a result saved before seek indexes, or an index file that is gone) or an
+	 * index the reader rejects or cannot read rebuilds it off the render path, within the same load and its bound.
+	 */
+	#shellHistoryResolved(epoch: number, historyPath: string | null, indexPath: string | null): void {
+		// A later result replaced the trace the load was for, the replay went live, the load timed out, or the card
+		// was disposed.
+		if (epoch !== this.#shellHistoryEpoch || this.#shellHistoryLoad !== "loading") return;
+		const stored = this.#shellTrace;
+		const link = this.#shellHistoryLink;
+		if (!historyPath || !stored || !link) {
+			this.#shellHistorySettled(undefined);
+			return;
+		}
+		const opened = indexPath ? readShellHistory(historyPath, indexPath, stored) : undefined;
+		if (opened && (opened.kind === "opened" || opened.kind === "other-run")) {
+			this.#shellHistorySettled(opened);
+			if (indexPath && opened.kind === "opened" && this.#shellHistory === opened.history) {
+				const prepare: ShellHistoryPrepareLink = { card: this, history: opened.history };
+				this.#shellHistoryPrepare = prepare;
+				ToolExecutionComponent.#startShellHistoryPrepare(prepare, historyPath, indexPath, stored);
+			}
+		} else ToolExecutionComponent.#startShellHistoryRebuild(link, historyPath, indexPath, stored);
+	}
+
+	#shellHistoryRebuilt(epoch: number, opened: ShellHistoryOpening): void {
+		if (epoch === this.#shellHistoryEpoch && this.#shellHistoryLoad === "loading") this.#shellHistorySettled(opened);
+		else if (opened.kind === "opened") opened.history.source.close();
+	}
+
+	/**
+	 * The load ended: the replay runs over the whole history it opened (only the run the stored trace previews: same
+	 * script, same last revision), or keeps the preview with a notice that the history is missing, damaged or unreadable.
+	 */
+	#shellHistorySettled(opened: ShellHistoryOpening | undefined): void {
+		this.#detachShellHistoryLoad();
+		if (opened?.kind === "opened") {
+			const applied = this.#appliedShellSeq();
+			this.#shellHistory = opened.history;
+			this.#shellHistoryLoad = "loaded";
+			this.#placeShellCursor(applied);
+			// Replay time follows the cursor into the whole history, as a seek places it.
+			if (this.#shellReplayPositioned) this.#shellReplayNs = this.#shellReplayNsAtCursor();
+		} else if (opened?.kind === "damaged" || opened?.kind === "unreadable") this.#shellHistoryFaulted(opened);
+		else this.#shellHistoryLoad = "missing";
+		// A replay held while the history loaded plays on from its position, its clock restarting now.
+		this.#shellReplayAt = performance.now();
+		this.#shellChanged();
+	}
+
+	/**
+	 * Drop a loaded or loading whole history, or a load that timed out or that the system refused: the card goes back
+	 * to the preview its result keeps, and the next replay or inspector loads the history again.
+	 */
+	#releaseShellHistory(): void {
+		const load = this.#shellHistoryLoad;
+		if (load !== "loaded" && load !== "loading" && load !== "timed-out" && load !== "unreadable") return;
+		this.#shellHistoryLoad = undefined;
+		this.#shellHistoryFault = undefined;
+		this.#detachShellHistoryLoad();
+		if (this.#shellHistory) {
+			const applied = this.#appliedShellSeq();
+			this.#closeShellHistory();
+			this.#placeShellCursor(applied);
+		}
+		this.#shellPresentationKey = undefined;
+	}
+
+	/**
+	 * What the replay cannot show of the whole history: it is loading, it is not there, it is damaged, the system refused
+	 * to read it, or it did not load within {@link #shellHistoryLoadBoundMs}.
+	 */
+	#shellHistoryNotice(): string | undefined {
+		const url = this.#shellTraceArtifact;
+		if (!url) return undefined;
+		if (this.#shellHistoryLoad === "loading") return `Loading the rest of the replay history from ${url}`;
+		const move = this.#shellHistoryMove;
+		if (move !== undefined) {
+			const events = this.#shellHistory?.source.length ?? 0;
+			return `Moving the replay to event ${move.toLocaleString("en-US")} of ${events.toLocaleString("en-US")} from ${url}`;
+		}
+		if (this.#shellHistoryWaiting) {
+			const events = this.#shellHistory?.source.length ?? 0;
+			return `Preparing the replay of ${events.toLocaleString("en-US")} events from ${url}`;
+		}
+		if (this.#shellHistoryLoad === "damaged") return `The trace artifact is damaged: ${this.#shellHistoryFault}`;
+		if (this.#shellHistoryLoad === "unreadable")
+			return `The trace artifact could not be read: ${this.#shellHistoryFault}; the next play, step or seek reads it again`;
+		const kept = this.#shellTrace?.history?.length ?? 0;
+		if (this.#shellHistoryLoad === "timed-out") {
+			const bound = `${this.#shellHistoryLoadBoundMs / 1000}s`;
+			return `Replay shows the newest ${kept} events; the rest of the history (${url}) did not load within ${bound}`;
+		}
+		if (this.#shellHistoryLoad !== "missing") return undefined;
+		return `Replay shows the newest ${kept} events; the rest of the history (${url}) is missing`;
+	}
+
+	/**
+	 * The card's message: during a replay, what the replayed trace leaves out before its first event first (the whole
+	 * history's once open, else the preview's; {@link shellTraceReplayNotice}), then what the replay cannot show of the
+	 * whole history ({@link #shellHistoryNotice}) and why its prepared copy failed ({@link #shellHistoryUnprepared}),
+	 * then, when the run's trace artifact could not be saved, why; then the engine's own message. Once the run ended (a
+	 * final result, or a card sealed with none), the events the preview's live journal saved to the artifact do not
+	 * replay from it.
+	 */
+	#shellMessage(engine: string | undefined): string | undefined {
+		let replayed: string | undefined;
+		let unsaved: string | undefined;
+		if (this.#shellPreferences.cursor !== undefined) {
+			const history = this.#shellHistory;
+			const preview = this.#shellTrace;
+			if (history) replayed = history.notice;
+			else if (preview) replayed = shellTraceReplayNotice(preview, { ended: !this.#isRunning() });
+			const error = this.#shellTraceArtifactError;
+			if (error !== undefined) unsaved = `The run's trace artifact could not be saved: ${error}`;
+		}
+		const parts = [replayed, this.#shellHistoryNotice(), this.#shellHistoryUnprepared, unsaved, engine].filter(
+			part => part !== undefined && part !== "",
+		);
+		return parts.length > 0 ? parts.join(" · ") : undefined;
 	}
 
 	#getShellPresentation(): ShellVizPresentation | undefined {
@@ -696,20 +1278,44 @@ export class ToolExecutionComponent extends Container {
 		}
 		const key = `${this.#resultVersion}|${this.#displayInputVersion}`;
 		if (this.#shellPresentation && key === this.#shellPresentationKey) return this.#shellPresentation;
-		const source = this.#shellTrace
-			? shellVisualization(this.#shellTrace)
-			: (this.#shellPendingTrace ??= new RunTrace(script));
-		// An unrestorable stored trace renders like visualization-off: plain command and output.
-		if (!source) {
-			this.#shellPresentation = undefined;
-			return undefined;
+		const output = this.#result ? resultText(this.#result) : undefined;
+		// A move that would reduce too much on the render thread waits for the prepared copy: the last presentation
+		// stays, named as waiting, and nothing is cached, so the next render asks again.
+		this.#shellHistoryWaiting = this.#shellHistoryMustWait();
+		if (this.#shellHistoryWaiting && this.#shellPresentation) {
+			const message = this.#shellMessage(undefined);
+			this.#shellPresentationKey = undefined;
+			return message === this.#shellPresentation.message
+				? this.#shellPresentation
+				: { ...this.#shellPresentation, message };
 		}
-		this.#shellPresentation = readShellPresentation(
-			source,
-			this.#shellPreferences,
-			this.#shellTrace,
-			this.#result ? resultText(this.#result) : undefined,
-		);
+		// Every presentation between two paints takes its work off one budget ({@link #shellPaintWork}): a move that
+		// needs more shows the checkpoint before the cursor, and the paint that draws it asks for the rest.
+		let presentation = this.#shellHistoryWaiting
+			? undefined
+			: this.#fromShellHistory(source => {
+					const shown = readShellHistoryPresentation(source, this.#shellPreferences, output, this.#shellPaintWork);
+					const to = this.#shellPreferences.cursor ?? source.length;
+					if (shown.timeline.cursor === to) this.#stopShellHistoryMove();
+					else this.#continueShellHistoryMove(to);
+					return shown;
+				})?.value;
+		if (!presentation) this.#stopShellHistoryMove();
+		if (!presentation) {
+			const source = this.#shellTrace
+				? shellVisualization(this.#shellTrace)
+				: (this.#shellPendingTrace ??= new RunTrace(script));
+			// An unrestorable stored trace renders like visualization-off: plain command and output.
+			if (!source) {
+				this.#shellPresentation = undefined;
+				return undefined;
+			}
+			presentation = readShellPresentation(source, this.#shellPreferences, this.#shellTrace, output);
+		}
+		const message = this.#shellMessage(presentation.message);
+		this.#shellPresentation = message === presentation.message ? presentation : { ...presentation, message };
+		// A presentation stays cached until something it shows changes (#shellChanged bumps the key): a render that
+		// reads it more than once does its work once.
 		this.#shellPresentationKey = key;
 		return this.#shellPresentation;
 	}
@@ -735,35 +1341,43 @@ export class ToolExecutionComponent extends Container {
 			this.openShellVisualizer();
 			return;
 		}
+		// A replay runs over the whole history: load what the stored trace keeps only the newest of.
+		if (action === "play" || action === "step" || action === "reset" || /^seek:[0-9]+$/.test(action))
+			this.#loadShellHistory();
 		const before = this.#shellPreferences;
 		const wasPlaying = before.playing;
-		const history = this.#shellTrace?.history ?? [];
+		const length = this.#shellReplayLength();
 		const now = performance.now();
-		if (wasPlaying) this.#shellReplayNs += (now - this.#shellReplayAt) * 1_000_000 * before.speed;
-		this.#shellPreferences = changeShellVizPreferences(before, action, history.length);
+		// Replay time stands still while the whole history loads (see the replay timer below).
+		if (wasPlaying && this.#shellHistoryLoad !== "loading")
+			this.#shellReplayNs += (now - this.#shellReplayAt) * 1_000_000 * before.speed;
+		this.#shellPreferences = changeShellVizPreferences(before, action, length);
 		const seeking = action === "reset" || action === "step" || /^seek:[0-9]+$/.test(action);
-		const restarting = action === "play" && (before.cursor === undefined || before.cursor >= history.length);
+		const restarting = action === "play" && (before.cursor === undefined || before.cursor >= length);
 		if (action === "reset" || action === "live" || /^seek:[0-9]+$/.test(action) || restarting)
 			this.#shellReplayEpoch++;
 		if (action === "live") this.#shellReplayPositioned = false;
 		else if (seeking || restarting || (!this.#shellReplayPositioned && this.#shellPreferences.playing)) {
-			const cursor = this.#shellPreferences.cursor ?? 0;
-			this.#shellReplayNs =
-				history[cursor - 1]?.t_ns ?? (this.#shellTrace?.historyTruncated ? (history[0]?.t_ns ?? 0) : 0);
+			this.#shellReplayNs = this.#shellReplayNsAtCursor();
 			this.#shellReplayPositioned = true;
 		}
 		if (this.#shellPreferences.playing) {
 			this.#shellReplayAt = now;
 			if (!this.#shellReplayTimer) {
 				this.#shellReplayTimer = setInterval(() => {
-					const history = this.#shellTrace?.history ?? [];
+					// While the whole history loads, a started replay holds where it is instead of running through
+					// the preview: it plays on over the whole history once that opens, or over the preview when it
+					// cannot be opened or its paths do not answer within the load's bound.
+					if (this.#shellHistoryLoad === "loading") return;
 					const now = performance.now();
 					this.#shellReplayNs += (now - this.#shellReplayAt) * 1_000_000 * this.#shellPreferences.speed;
 					this.#shellReplayAt = now;
-					let cursor = this.#shellPreferences.cursor ?? 0;
-					while (cursor < history.length && history[cursor].t_ns <= this.#shellReplayNs) cursor++;
-					if (cursor === history.length) this.#stopShellReplay();
-					if (cursor !== this.#shellPreferences.cursor || !this.#shellPreferences.playing) {
+					const history = this.#shellHistory;
+					const cursor = this.#advanceShellReplay(this.#shellReplayNs);
+					if (cursor >= this.#shellReplayLength()) this.#stopShellReplay();
+					// A history that failed while advancing fell back to the preview: show that, and its notice.
+					const fellBack = history !== this.#shellHistory;
+					if (fellBack || cursor !== this.#shellPreferences.cursor || !this.#shellPreferences.playing) {
 						this.#shellPreferences = { ...this.#shellPreferences, cursor };
 						this.#shellChanged();
 					}
@@ -771,6 +1385,7 @@ export class ToolExecutionComponent extends Container {
 				this.#shellReplayTimer.unref();
 			}
 		} else this.#stopShellReplay();
+		if (action === "live") this.#releaseShellHistory();
 		this.#shellChanged();
 	}
 
@@ -779,8 +1394,11 @@ export class ToolExecutionComponent extends Container {
 		if (this.#toolName !== "bash" || !chatTranscriptDisplayPreferences.shellVisualization || !this.#ui.showOverlay)
 			return;
 		if (this.#shellInspector) return;
+		this.#loadShellHistory();
 		const inspector = new ShellVisualizer({
 			presentation: () => this.#getShellPresentation(),
+			preferences: () => this.#shellPreferences,
+			length: () => this.#shellReplayLength(),
 			replayEpoch: () => this.#shellReplayEpoch,
 			liveOrigin: () => this.#executionStarted,
 			action: action => this.shellVizAction(action),
@@ -788,10 +1406,14 @@ export class ToolExecutionComponent extends Container {
 				this.#stopShellReplay();
 				this.#shellInspector?.hide();
 				this.#shellInspector = undefined;
+				// With no replay position the card shows the run's end, as it did from the preview before the inspector
+				// opened: drop the whole history the inspector loaded. With one, the card shows that record of it: keep it.
+				if (this.#shellPreferences.cursor === undefined) this.#releaseShellHistory();
 				this.#shellChanged();
 			},
 			requestRender: () => this.#ui.requestRender(),
 			height: () => this.#ui.terminal?.rows ?? 24,
+			painted: () => this.#shellPainted(),
 		});
 		this.#shellInspector = this.#ui.showOverlay(inspector, {
 			anchor: "top-left",
@@ -1196,6 +1818,8 @@ export class ToolExecutionComponent extends Container {
 		this.#displaceableByToolName = undefined;
 		this.#executionEndedAtNow ??= performance.now();
 		this.stopAnimation();
+		// A bash card's replay no longer promises that its live journal's saved events replay once the run ends.
+		if (this.#toolName === "bash") this.#displayInputVersion++;
 		this.#updateDisplay();
 		this.#ui.requestRender();
 	}
@@ -1221,10 +1845,15 @@ export class ToolExecutionComponent extends Container {
 	 * A live block torn down through the generic Container path (transcript
 	 * clear, session switch mid-run) must not leak its shared-ticker
 	 * registration: the dead component would keep the process-wide 80ms
-	 * interval alive and keep being repainted.
+	 * interval alive and keep being repainted. A bash card's pending history
+	 * load lets go of it (a late answer opens nothing), and its open history
+	 * closes.
 	 */
 	override dispose(): void {
 		this.#stopShellReplay();
+		this.#shellHistoryLoad = undefined;
+		this.#detachShellHistoryLoad();
+		this.#closeShellHistory();
 		this.#shellInspector?.hide();
 		this.#shellInspector = undefined;
 		this.stopAnimation();
@@ -1385,7 +2014,7 @@ export class ToolExecutionComponent extends Container {
 			getThemeEpoch(),
 			presentation,
 		];
-		return this.#native.get(key, () => {
+		const described = this.#native.get(key, () => {
 			const full = dataFirst ? this.#describeTool(host) : this.#describeCard(host);
 			const shown = presentNative(full, presentation, {
 				role: `omp.tool.${this.#toolName}`,
@@ -1394,6 +2023,8 @@ export class ToolExecutionComponent extends Container {
 			});
 			return withHidden(shown, !this.#toolActivityVisible);
 		});
+		this.#shellPainted();
+		return described;
 	}
 
 	/** Milliseconds since execution started (running) or its total (settled); undefined before it starts. */
@@ -1747,6 +2378,7 @@ export class ToolExecutionComponent extends Container {
 			);
 		}
 		let lines = super.render(width);
+		this.#shellPainted();
 		if (this.#allocation < 3) {
 			// A squeezed allocation degrades only blocks that genuinely overflow it.
 			// The allocator measures blocks by trimmed height and never squeezes one
