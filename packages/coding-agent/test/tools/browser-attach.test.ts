@@ -1698,7 +1698,14 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("a connected browser's tab takes the viewpo
 		["a page of Chromium's own", () => "chrome://version/"],
 		["a web page", () => `http://127.0.0.1:${server!.port}/`],
 	];
-	for (const [label, startUrl] of startPages) {
+	// Chromium's DevTools endpoint listens before its first tab exists, so a client that connects at once can find no
+	// tab. A held row starts Chromium with no window and opens its first tab through /json/new only once the test's
+	// client has asked for it: the order the race gives now and then, every time.
+	const rows = startPages.flatMap(([label, startUrl]) => [
+		[label, startUrl, false] as const,
+		[`${label}, its first tab opening after its DevTools endpoint listens`, startUrl, true] as const,
+	]);
+	for (const [label, startUrl, held] of rows) {
 		test(`on ${label}`, async () => {
 			const exe = await ensureChromiumExecutable();
 			if (!exe) throw new Error("Expected a Chromium executable");
@@ -1716,7 +1723,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("a connected browser's tab takes the viewpo
 					...RENDERER_PRIORITY_ARGS,
 					`--user-data-dir=${root}`,
 					`--remote-debugging-port=${port}`,
-					"about:blank",
+					held ? "--no-startup-window" : "about:blank",
 				],
 				{ stdin: "ignore", stdout: "ignore", stderr: "pipe" },
 			);
@@ -1731,7 +1738,31 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("a connected browser's tab takes the viewpo
 				const start = startUrl();
 				const puppeteer = await loadPuppeteer();
 				const driver = await puppeteer.connect({ browserURL: `http://127.0.0.1:${port}`, defaultViewport: null });
-				const [startTab] = await driver.pages();
+				if (held) {
+					const pages = driver.targets().filter(target => String(target.type()) === "page");
+					expect(
+						pages.map(target => target.url()),
+						"the held row's Chromium has a tab before /json/new",
+					).toEqual([]);
+				}
+				// Chromium's DevTools endpoint listens before Chromium has opened its first tab, so the tab is waited for,
+				// as omp's own attach waits for a page target (attach.ts). The wait and the tab's creation are joined
+				// where they start, and a creation that fails cancels the wait: an orphaned wait would reject into
+				// whichever row runs next, so this row's own failure would fail another row.
+				const firstTabWait = new AbortController();
+				const firstTab = driver
+					.waitForTarget(target => String(target.type()) === "page", {
+						timeout: 10_000,
+						signal: firstTabWait.signal,
+					})
+					.then(target => target.page());
+				const openFirstTab = (async () => {
+					if (!held) return;
+					const opened = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" });
+					expect(opened.status, await opened.text()).toBe(200);
+				})();
+				openFirstTab.catch(() => firstTabWait.abort());
+				const [startTab] = await Promise.all([firstTab, openFirstTab]);
 				if (!startTab) throw new Error("Chromium has no tab");
 				await startTab.goto(start);
 				await driver.disconnect();
