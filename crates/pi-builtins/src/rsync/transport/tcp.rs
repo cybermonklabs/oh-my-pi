@@ -839,7 +839,9 @@ mod tests {
 	/// could once a listener on it was dropped.
 	fn refusing_port() -> (tokio::net::TcpSocket, u16) {
 		let socket = tokio::net::TcpSocket::new_v4().unwrap();
-		socket.bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+		socket
+			.bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+			.unwrap();
 		let port = socket.local_addr().unwrap().port();
 		(socket, port)
 	}

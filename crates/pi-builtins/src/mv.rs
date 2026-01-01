@@ -29,8 +29,8 @@ use uucore::{
 use crate::{
 	cp::{CpError, MoveCopier},
 	file_backup::{
-		backup_display, backup_is_source, backup_path, determine_backup_mode, determine_backup_suffix,
-		source_is_destination_backup,
+		backup_display, backup_is_source, backup_path, determine_backup_mode,
+		determine_backup_suffix, source_is_destination_backup,
 	},
 	host::{Host, Utility, format_usage, matches_parser},
 	progress::stderr_draw_target,
@@ -468,7 +468,13 @@ fn handle_two_paths(host: &mut Host, source: &Path, target: &Path, opts: &Option
 			return move_files_into_dir(host, &[source.to_path_buf()], target, opts);
 		}
 		if !filesystem.is_dir(&source_fs) {
-			return Err(MvError::DirectoryToNonDirectory(target.quote().to_string(), source.quote().to_string()).into());
+			return Err(
+				MvError::DirectoryToNonDirectory(
+					target.quote().to_string(),
+					source.quote().to_string(),
+				)
+				.into(),
+			);
 		}
 	}
 
@@ -782,8 +788,8 @@ fn rename(
 
 		// The backup would be renamed over a source that is the destination's
 		// simple backup, so GNU refuses one in every mode but numbered, where
-		// the backup takes a fresh `.~N~` name (`copy.c`, `source_is_dst_backup`).
-		// mv reads its source without following it.
+		// the backup takes a fresh `.~N~` name (`copy.c`,
+		// `source_is_dst_backup`). mv reads its source without following it.
 		if !matches!(opts.backup, BackupMode::None | BackupMode::Numbered)
 			&& source_is_destination_backup(&filesystem, &from_fs, false, &to_fs, &opts.suffix)
 		{
@@ -848,39 +854,43 @@ fn rename(
 		}
 	}
 
-	let report = opts.verbose.then_some(backup.as_deref());
+	let report = if opts.verbose {
+		CopyReport::Verbose { backup: backup.as_deref() }
+	} else {
+		CopyReport::Quiet
+	};
 	let copied = match move_entry(host, from, to, display_manager, copier, report) {
 		Ok(copied) => copied,
 		Err(error) => {
-		// The move failed after the destination was backed up: GNU puts the
-		// backup back (`un_backup` in copy.c), so the destination keeps its
-		// name and data. Where that rename fails too, the move's error comes
-		// first and then `cannot un-backup`, as GNU reports them.
-		if let Some(backup) = &backup {
-			match filesystem.rename(backup, &to_fs) {
-				Ok(_) => {
-					if opts.verbose {
-						let _ = writeln!(
-							host.stdout,
-							"{} -> {} (unbackup)",
-							backup_display(to, backup).quote(),
-							to.quote()
-						);
-					}
-				},
-				Err(rename_error) => {
-					return Err(io::Error::new(
-						error.kind(),
-						format!(
-							"{error}\n{}: cannot un-backup {}: {}",
-							Mv::NAME,
-							to.quote(),
-							crate::host::strip_errno(&rename_error)
-						),
-					));
-				},
+			// The move failed after the destination was backed up: GNU puts the
+			// backup back (`un_backup` in copy.c), so the destination keeps its
+			// name and data. Where that rename fails too, the move's error comes
+			// first and then `cannot un-backup`, as GNU reports them.
+			if let Some(backup) = &backup {
+				match filesystem.rename(backup, &to_fs) {
+					Ok(()) => {
+						if opts.verbose {
+							let _ = writeln!(
+								host.stdout,
+								"{} -> {} (unbackup)",
+								backup_display(to, backup).quote(),
+								to.quote()
+							);
+						}
+					},
+					Err(rename_error) => {
+						return Err(io::Error::new(
+							error.kind(),
+							format!(
+								"{error}\n{}: cannot un-backup {}: {}",
+								Mv::NAME,
+								to.quote(),
+								crate::host::strip_errno(&rename_error)
+							),
+						));
+					},
+				}
 			}
-		}
 			return Err(error);
 		},
 	};
@@ -930,7 +940,15 @@ fn rename_with_fallback(
 	display_manager: Option<&MultiProgress>,
 	copier: &mut MoveCopier,
 ) -> io::Result<bool> {
-	move_entry(host, from, to, display_manager, copier, None)
+	move_entry(host, from, to, display_manager, copier, CopyReport::Quiet)
+}
+
+/// What a move says of a copy it makes in place of a rename: nothing, or
+/// (`-v`) each step, with the backup the move made, if any.
+#[derive(Clone, Copy)]
+enum CopyReport<'a> {
+	Quiet,
+	Verbose { backup: Option<&'a Path> },
 }
 
 /// [`rename_with_fallback`], reporting a copy under `report` (`-v`, with the
@@ -943,7 +961,7 @@ fn move_entry(
 	to: &Path,
 	display_manager: Option<&MultiProgress>,
 	copier: &mut MoveCopier,
-	report: Option<Option<&Path>>,
+	report: CopyReport<'_>,
 ) -> io::Result<bool> {
 	let filesystem = host.fs().clone();
 	let from_fs = host.resolve(from);
@@ -1003,7 +1021,7 @@ fn move_entry(
 		filesystem.remove_file(&to_fs)?;
 	}
 
-	if let Some(backup) = report
+	if let CopyReport::Verbose { backup } = report
 		&& !file_type.is_dir()
 	{
 		let message = match backup {
@@ -1035,10 +1053,10 @@ fn move_entry(
 	}
 
 	if file_type.is_dir() {
-		remove_tree(host, from, &from_fs, report.is_some())?;
+		remove_tree(host, from, &from_fs, matches!(report, CopyReport::Verbose { .. }))?;
 	} else {
 		filesystem.remove_file(&from_fs).map_err(describe)?;
-		if report.is_some() {
+		if matches!(report, CopyReport::Verbose { .. }) {
 			let _ = writeln!(host.stdout, "removed {}", from.quote());
 		}
 	}
@@ -1063,7 +1081,11 @@ fn remove_moved_tree(host: &mut Host, path: &Path, fs_path: &Path) -> io::Result
 fn remove_tree(host: &mut Host, path: &Path, fs_path: &Path, verbose: bool) -> io::Result<()> {
 	#[cfg(all(unix, not(target_os = "redox")))]
 	if host.fs().is_native_local(fs_path) {
-		return if crate::rm::remove_moved(host, path, verbose) { Err(io::Error::other(Reported)) } else { Ok(()) };
+		return if crate::rm::remove_moved(host, path, verbose) {
+			Err(io::Error::other(Reported))
+		} else {
+			Ok(())
+		};
 	}
 	#[cfg(not(all(unix, not(target_os = "redox"))))]
 	let _ = (path, verbose);
@@ -1343,7 +1365,7 @@ mod tests {
 		fs::write(other.join("kept"), b"").unwrap();
 		let swapped = Arc::new(AtomicBool::new(false));
 		let (sub, parked, other_dir, seen) =
-			(tree.join("sub"), cwd.path().join("parked"), other.clone(), Arc::clone(&swapped));
+			(tree.join("sub"), cwd.path().join("parked"), other, Arc::clone(&swapped));
 		crate::host::hook_at(std::path::Path::new(TREE).join("sub"), move || {
 			fs::rename(&sub, &parked).unwrap();
 			fs::rename(&other_dir, &sub).unwrap();
@@ -1406,7 +1428,8 @@ mod tests {
 			}
 		}
 		eprintln!(
-			"piece {} of {}, {runs} of {RUNS} runs swapping tree/sub: {escapes} removed a file outside the tree",
+			"piece {} of {}, {runs} of {RUNS} runs swapping tree/sub: {escapes} removed a file \
+			 outside the tree",
 			piece + 1,
 			SWAP_PIECES
 		);
@@ -1452,7 +1475,10 @@ mod tests {
 		match (device("/dev/shm".as_ref()), device(&crate::deep_tree::temp_root())) {
 			(Ok(shm), Ok(temp)) if shm != temp => {},
 			(shm, temp) => {
-				eprintln!("skipped: /dev/shm ({shm:?}) and the temporary directory ({temp:?}) are not two file systems");
+				eprintln!(
+					"skipped: /dev/shm ({shm:?}) and the temporary directory ({temp:?}) are not two \
+					 file systems"
+				);
 				return;
 			},
 		}
@@ -1466,7 +1492,8 @@ mod tests {
 		let _trees = [RemoveTree(src.clone()), RemoveTree(dst.clone())];
 		file_chain(&src, 100);
 		limit_descriptors(32);
-		let (code, capture) = run_util::<Mv>(&[src.to_str().unwrap(), dst.to_str().unwrap()], "", to.path());
+		let (code, capture) =
+			run_util::<Mv>(&[src.to_str().unwrap(), dst.to_str().unwrap()], "", to.path());
 		assert_eq!((code, capture.err().as_str()), (0, ""));
 		assert!(!src.exists(), "the source is gone");
 		assert_file_chain(&dst, 100);
@@ -1496,7 +1523,10 @@ mod tests {
 		match (device("/dev/shm".as_ref()), device(&env::temp_dir())) {
 			(Ok(shm), Ok(temp)) if shm != temp => {},
 			(shm, temp) => {
-				eprintln!("skipped: /dev/shm ({shm:?}) and the temporary directory ({temp:?}) are not two file systems");
+				eprintln!(
+					"skipped: /dev/shm ({shm:?}) and the temporary directory ({temp:?}) are not two \
+					 file systems"
+				);
 				return;
 			},
 		}
@@ -1515,7 +1545,11 @@ mod tests {
 			&mut crate::cp::MoveCopier::new(false),
 		)
 		.expect_err("the copy fallback replaced a regular file with a directory");
-		assert!(err.to_string().starts_with("cannot overwrite non-directory"), "{err}");
+		assert!(
+			err.to_string()
+				.starts_with("cannot overwrite non-directory"),
+			"{err}"
+		);
 		assert_eq!(fs::read(&dest).unwrap(), b"kept", "the fallback removed the file");
 		assert_eq!(fs::read(src.join("moved")).unwrap(), b"moved", "the source changed");
 	}
@@ -1539,7 +1573,10 @@ mod tests {
 		match (device("/dev/shm".as_ref()), device(&env::temp_dir())) {
 			(Ok(shm), Ok(temp)) if shm != temp => {},
 			(shm, temp) => {
-				eprintln!("skipped: /dev/shm ({shm:?}) and the temporary directory ({temp:?}) are not two file systems");
+				eprintln!(
+					"skipped: /dev/shm ({shm:?}) and the temporary directory ({temp:?}) are not two \
+					 file systems"
+				);
 				return;
 			},
 		}
@@ -1561,7 +1598,11 @@ mod tests {
 			assert_eq!(code, 1, "{case}: {:?}", capture.err());
 			assert!(capture.err().contains("Permission denied"), "{case}: {:?}", capture.err());
 			assert!(capture.out().ends_with(verbose), "{case}: {:?}", capture.out());
-			assert_eq!(fs::read(to.path().join("b")).ok().as_deref(), Some(&b"old"[..]), "{case}: b lost its data");
+			assert_eq!(
+				fs::read(to.path().join("b")).ok().as_deref(),
+				Some(&b"old"[..]),
+				"{case}: b lost its data"
+			);
 			assert!(!to.path().join(backup).exists(), "{case}: b is left under its backup name");
 			assert!(source.exists(), "{case}: the source is gone");
 			fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1575,7 +1616,14 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn a_link_to_nothing_at_the_destination_is_kept_as_gnu_does() {
-		type Row = (&'static [&'static str], &'static str, i32, &'static str, &'static str, Option<&'static str>);
+		type Row = (
+			&'static [&'static str],
+			&'static str,
+			i32,
+			&'static str,
+			&'static str,
+			Option<&'static str>,
+		);
 		let rows: [Row; 3] = [
 			(&["-b"], "", 0, "", "a", Some("missing")),
 			(&["-n"], "", 0, "", "missing", None),
@@ -1591,7 +1639,11 @@ mod tests {
 			let (got, capture) = run_util::<Mv>(&args, stdin, dir.path());
 			let case = format!("mv {}, b a link to nothing", args.join(" "));
 			assert_eq!((got, capture.err()), (code, err.to_owned()), "{case}");
-			assert_eq!(fs::read_link(dir.path().join("b")).unwrap(), std::path::Path::new(b), "{case}: b");
+			assert_eq!(
+				fs::read_link(dir.path().join("b")).unwrap(),
+				std::path::Path::new(b),
+				"{case}: b"
+			);
 			assert_eq!(
 				fs::read_link(dir.path().join("b~")).ok(),
 				backup.map(std::path::PathBuf::from),
@@ -1617,7 +1669,10 @@ mod tests {
 				(1, format!("mv: cannot overwrite directory 'b' with non-directory '{source}'\n")),
 				"mv -T {source} b"
 			);
-			assert!(fs::symlink_metadata(dir.path().join(source)).is_ok(), "mv -T {source} b: the source is gone");
+			assert!(
+				fs::symlink_metadata(dir.path().join(source)).is_ok(),
+				"mv -T {source} b: the source is gone"
+			);
 			assert_eq!(fs::read(dir.path().join("b/x")).unwrap(), b"X", "mv -T {source} b: b changed");
 		}
 	}
@@ -1636,7 +1691,10 @@ mod tests {
 		match (device("/dev/shm".as_ref()), device(&env::temp_dir())) {
 			(Ok(shm), Ok(temp)) if shm != temp => {},
 			(shm, temp) => {
-				eprintln!("skipped: /dev/shm ({shm:?}) and the temporary directory ({temp:?}) are not two file systems");
+				eprintln!(
+					"skipped: /dev/shm ({shm:?}) and the temporary directory ({temp:?}) are not two \
+					 file systems"
+				);
 				return;
 			},
 		}
@@ -1695,7 +1753,11 @@ mod tests {
 			.filter(|line| line.starts_with("copied ") || line.starts_with("created directory "))
 			.map(|line| (*line).to_owned())
 			.collect();
-		let removed: Vec<_> = lines.iter().filter(|line| line.starts_with("removed ")).copied().collect();
+		let removed: Vec<_> = lines
+			.iter()
+			.filter(|line| line.starts_with("removed "))
+			.copied()
+			.collect();
 		assert_eq!(copied.len() + removed.len(), lines.len(), "{out}");
 		assert_eq!(copied, expected, "{out}");
 		let mut sorted_removed = removed.clone();
@@ -1712,7 +1774,10 @@ mod tests {
 			"{out}"
 		);
 		assert_eq!(removed.last(), Some(&format!("removed directory '{shown}'").as_str()), "{out}");
-		assert!(lines.iter().position(|line| line.starts_with("removed ")) > Some(copied.len() - 1), "{out}");
+		assert!(
+			lines.iter().position(|line| line.starts_with("removed ")) > Some(copied.len() - 1),
+			"{out}"
+		);
 	}
 
 	/// Moves `from/src`, a directory, into `to/file-dest`, which holds a
@@ -1798,8 +1863,16 @@ mod tests {
 		// directory takes its name.
 		let dir = case("backup");
 		assert_eq!(mv_in(&dir, &["--backup=simple", "src", "dd"], ""), (0, String::new()), "backup");
-		assert_eq!(link_at(&dir.join("dd/src~")), Some("missing".into()), "backup: the link was not backed up");
-		assert_eq!(fs::read(dir.join("dd/src/moved")).unwrap(), b"moved", "backup: the directory did not move");
+		assert_eq!(
+			link_at(&dir.join("dd/src~")),
+			Some("missing".into()),
+			"backup: the link was not backed up"
+		);
+		assert_eq!(
+			fs::read(dir.join("dd/src/moved")).unwrap(),
+			b"moved",
+			"backup: the directory did not move"
+		);
 
 		// -n: the destination exists, so nothing is moved.
 		let dir = case("no-clobber");
@@ -1809,8 +1882,16 @@ mod tests {
 
 		// --update=none: the same.
 		let dir = case("update-none");
-		assert_eq!(mv_in(&dir, &["--update=none", "src", "dd"], ""), (0, String::new()), "--update=none");
-		assert_eq!(link_at(&dir.join("dd/src")), Some("missing".into()), "--update=none: the link was replaced");
+		assert_eq!(
+			mv_in(&dir, &["--update=none", "src", "dd"], ""),
+			(0, String::new()),
+			"--update=none"
+		);
+		assert_eq!(
+			link_at(&dir.join("dd/src")),
+			Some("missing".into()),
+			"--update=none: the link was replaced"
+		);
 
 		// -i: the link is a destination to ask about; declining keeps it.
 		let dir = cwd.path().join("interactive");
@@ -1849,7 +1930,11 @@ mod tests {
 			(1, "mv: cannot overwrite non-directory 'dd/src' with directory 'src'\n".to_owned()),
 			"plain"
 		);
-		assert_eq!(link_at(&dir.join("dd/src")), Some("missing".into()), "plain: the link was replaced");
+		assert_eq!(
+			link_at(&dir.join("dd/src")),
+			Some("missing".into()),
+			"plain: the link was replaced"
+		);
 
 		// Without -i, a destination the user cannot write to is asked about
 		// when stdin is a terminal, but a link is writable whatever it points
@@ -1916,7 +2001,11 @@ mod tests {
 		assert_eq!(fs::read(dir.join("dest/moved")).unwrap(), b"moved", "-b onto a link: not moved");
 
 		let dir = case("file-update-none", false);
-		assert_eq!(mv_in(&dir, &["--update=none", "src", "dest"], ""), (0, String::new()), "--update=none");
+		assert_eq!(
+			mv_in(&dir, &["--update=none", "src", "dest"], ""),
+			(0, String::new()),
+			"--update=none"
+		);
 		assert_eq!(fs::read(dir.join("dest")).unwrap(), b"kept", "--update=none: replaced");
 
 		// The controls: without a backup each is refused, as before.
@@ -1939,7 +2028,8 @@ mod tests {
 	#[test]
 	fn numbered_backups_count_every_entry_at_a_backup_name() {
 		crate::file_backup::tests::check_numbered_backups(|dir, control| {
-			let (code, capture) = run_util::<Mv>(&[&format!("--backup={control}"), "src", "dest"], "", dir);
+			let (code, capture) =
+				run_util::<Mv>(&[&format!("--backup={control}"), "src", "dest"], "", dir);
 			(code, capture.err())
 		});
 	}
@@ -1975,9 +2065,17 @@ mod tests {
 				let what = format!("{control} onto a {}", if link { "dangling link" } else { "file" });
 				let dir = case(&format!("{}-{link}", control.trim_start_matches('-')), Some(link));
 				assert_eq!(mv_in(&dir, &[control, "dest~", "dest"], ""), refused("dest~"), "{what}");
-				assert_eq!(fs::read(dir.join("dest~")).unwrap(), b"payload", "{what}: the source was lost");
+				assert_eq!(
+					fs::read(dir.join("dest~")).unwrap(),
+					b"payload",
+					"{what}: the source was lost"
+				);
 				if link {
-					assert_eq!(link_at(&dir.join("dest")), Some("missing".into()), "{what}: dest replaced");
+					assert_eq!(
+						link_at(&dir.join("dest")),
+						Some("missing".into()),
+						"{what}: dest replaced"
+					);
 				} else {
 					assert_eq!(fs::read(dir.join("dest")).unwrap(), b"old", "{what}: dest replaced");
 				}
@@ -1993,7 +2091,11 @@ mod tests {
 			assert_eq!(mv_in(&dir, &["--backup=numbered", "dest~", "dest"], ""), (0, String::new()));
 			assert_eq!(fs::read(dir.join("dest")).unwrap(), b"payload", "numbered: not moved");
 			if link {
-				assert_eq!(link_at(&dir.join("dest.~1~")), Some("missing".into()), "numbered: no backup");
+				assert_eq!(
+					link_at(&dir.join("dest.~1~")),
+					Some("missing".into()),
+					"numbered: no backup"
+				);
 			} else {
 				assert_eq!(fs::read(dir.join("dest.~1~")).unwrap(), b"old", "numbered: no backup");
 			}
@@ -2024,8 +2126,16 @@ mod tests {
 		fs::write(cwd.path().join("dest"), b"old").unwrap();
 		// The link keeps the time it was made at, now; the destination is
 		// newer than it, and the link's target newer still.
-		let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-		fs::File::options().write(true).open(&target).unwrap().set_modified(at(now + 2_000)).unwrap();
+		let now = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap()
+			.as_secs();
+		fs::File::options()
+			.write(true)
+			.open(&target)
+			.unwrap()
+			.set_modified(at(now + 2_000))
+			.unwrap();
 		fs::File::options()
 			.write(true)
 			.open(cwd.path().join("dest"))
@@ -2051,8 +2161,16 @@ mod tests {
 		std::os::unix::fs::symlink("gone", cwd.path().join("dd/src.~1~")).unwrap();
 		assert_eq!(mv_in(cwd.path(), &["--backup=numbered", "src", "dd"], ""), (0, String::new()));
 		assert!(cwd.path().join("dd/src").is_dir(), "the directory was not moved");
-		assert_eq!(link_at(&cwd.path().join("dd/src.~1~")), Some("gone".into()), "the earlier backup was lost");
-		assert_eq!(link_at(&cwd.path().join("dd/src.~2~")), Some("missing".into()), "the link was not backed up");
+		assert_eq!(
+			link_at(&cwd.path().join("dd/src.~1~")),
+			Some("gone".into()),
+			"the earlier backup was lost"
+		);
+		assert_eq!(
+			link_at(&cwd.path().join("dd/src.~2~")),
+			Some("missing".into()),
+			"the link was not backed up"
+		);
 	}
 
 	/// On a provider whose metadata has no file identities, a source that is
@@ -2077,7 +2195,11 @@ mod tests {
 				(1, "mv: backing up 'dest' might destroy source;  'dest~' not moved\n".to_owned()),
 				"{control}"
 			);
-			assert_eq!(fs::read(dir.join("dest~")).unwrap(), b"payload", "{control}: the source was lost");
+			assert_eq!(
+				fs::read(dir.join("dest~")).unwrap(),
+				b"payload",
+				"{control}: the source was lost"
+			);
 			assert_eq!(fs::read(dir.join("dest")).unwrap(), b"old", "{control}: dest replaced");
 		}
 		let dir = cwd.path().join("elsewhere");
@@ -2097,7 +2219,9 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn a_numbered_backup_past_the_name_limit_ends_in_a_tilde() {
-		crate::file_backup::tests::check_name_limit(|dir, name| mv_in(dir, &["--backup=numbered", "src", name], ""));
+		crate::file_backup::tests::check_name_limit(|dir, name| {
+			mv_in(dir, &["--backup=numbered", "src", name], "")
+		});
 	}
 
 	/// `mv -b -S ''` backs up to `dest~`, as GNU mv does
@@ -2105,7 +2229,9 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn an_empty_suffix_backs_up_with_a_tilde() {
-		crate::file_backup::tests::check_empty_suffix(|dir| mv_in(dir, &["-b", "-S", "", "src", "dest"], ""));
+		crate::file_backup::tests::check_empty_suffix(|dir| {
+			mv_in(dir, &["-b", "-S", "", "src", "dest"], "")
+		});
 	}
 
 	/// `mv` with long names refuses each backup that would replace its source
@@ -2151,13 +2277,29 @@ mod tests {
 				(1, "mv: backing up 'dest' might destroy source;  'dest~' not moved\n".to_owned()),
 				"to {target}"
 			);
-			assert_eq!(link_at(&dir.join("dest~")), Some(target.into()), "to {target}: the link was lost");
+			assert_eq!(
+				link_at(&dir.join("dest~")),
+				Some(target.into()),
+				"to {target}: the link was lost"
+			);
 			assert_eq!(fs::read(dir.join("dest")).unwrap(), b"old", "to {target}: dest replaced");
 			assert_eq!(fs::read(dir.join("t")).unwrap(), b"T", "to {target}: t changed");
 			// The control: a numbered backup leaves the link's entry alone.
-			assert_eq!(mv_in(&dir, &["--backup=numbered", "dest~", "dest"], ""), (0, String::new()), "to {target}");
-			assert_eq!(link_at(&dir.join("dest")), Some(target.into()), "to {target}: the link was not moved");
-			assert_eq!(fs::read(dir.join("dest.~1~")).unwrap(), b"old", "to {target}: no numbered backup");
+			assert_eq!(
+				mv_in(&dir, &["--backup=numbered", "dest~", "dest"], ""),
+				(0, String::new()),
+				"to {target}"
+			);
+			assert_eq!(
+				link_at(&dir.join("dest")),
+				Some(target.into()),
+				"to {target}: the link was not moved"
+			);
+			assert_eq!(
+				fs::read(dir.join("dest.~1~")).unwrap(),
+				b"old",
+				"to {target}: no numbered backup"
+			);
 		}
 	}
 

@@ -52,7 +52,10 @@ impl pi_vfs::FileSystem for HostWithoutIds {
 	}
 
 	async fn symlink_metadata(&self, path: &Path) -> io::Result<pi_vfs::Metadata> {
-		pi_vfs::Fs::default().symlink_metadata(path).await.map(without_id)
+		pi_vfs::Fs::default()
+			.symlink_metadata(path)
+			.await
+			.map(without_id)
 	}
 
 	async fn read_dir(&self, path: &Path) -> io::Result<pi_vfs::ReadDir> {
@@ -85,8 +88,14 @@ impl pi_vfs::FileSystem for HostWithoutIds {
 		pi_vfs::Fs::default().rename(from, to).await
 	}
 
-	async fn set_permissions(&self, path: &Path, permissions: pi_vfs::Permissions) -> io::Result<()> {
-		pi_vfs::Fs::default().set_permissions(path, permissions).await
+	async fn set_permissions(
+		&self,
+		path: &Path,
+		permissions: pi_vfs::Permissions,
+	) -> io::Result<()> {
+		pi_vfs::Fs::default()
+			.set_permissions(path, permissions)
+			.await
 	}
 }
 
@@ -126,7 +135,9 @@ impl FoldingHost {
 #[async_trait::async_trait]
 impl pi_vfs::FileSystem for FoldingHost {
 	async fn open(&self, path: &Path, options: &pi_vfs::OpenOptions) -> io::Result<pi_vfs::File> {
-		pi_vfs::Fs::default().open_with(Self::fold(path), options).await
+		pi_vfs::Fs::default()
+			.open_with(Self::fold(path), options)
+			.await
 	}
 
 	async fn metadata(&self, path: &Path) -> io::Result<pi_vfs::Metadata> {
@@ -134,7 +145,9 @@ impl pi_vfs::FileSystem for FoldingHost {
 	}
 
 	async fn symlink_metadata(&self, path: &Path) -> io::Result<pi_vfs::Metadata> {
-		pi_vfs::Fs::default().symlink_metadata(Self::fold(path)).await
+		pi_vfs::Fs::default()
+			.symlink_metadata(Self::fold(path))
+			.await
 	}
 
 	async fn read_dir(&self, path: &Path) -> io::Result<pi_vfs::ReadDir> {
@@ -158,23 +171,42 @@ impl pi_vfs::FileSystem for FoldingHost {
 	}
 
 	async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-		pi_vfs::Fs::default().rename(Self::fold(from), Self::fold(to)).await
+		pi_vfs::Fs::default()
+			.rename(Self::fold(from), Self::fold(to))
+			.await
 	}
 
 	async fn copy(&self, from: &Path, to: &Path) -> io::Result<u64> {
-		pi_vfs::Fs::default().copy(Self::fold(from), Self::fold(to)).await
+		pi_vfs::Fs::default()
+			.copy(Self::fold(from), Self::fold(to))
+			.await
 	}
 
 	async fn hard_link(&self, original: &Path, link: &Path) -> io::Result<()> {
-		pi_vfs::Fs::default().hard_link(Self::fold(original), Self::fold(link)).await
+		pi_vfs::Fs::default()
+			.hard_link(Self::fold(original), Self::fold(link))
+			.await
 	}
 
-	async fn symlink(&self, target: &Path, link: &Path, kind: pi_vfs::SymlinkKind) -> io::Result<()> {
-		pi_vfs::Fs::default().symlink_with(target, Self::fold(link), kind).await
+	async fn symlink(
+		&self,
+		target: &Path,
+		link: &Path,
+		kind: pi_vfs::SymlinkKind,
+	) -> io::Result<()> {
+		pi_vfs::Fs::default()
+			.symlink_with(target, Self::fold(link), kind)
+			.await
 	}
 
-	async fn set_permissions(&self, path: &Path, permissions: pi_vfs::Permissions) -> io::Result<()> {
-		pi_vfs::Fs::default().set_permissions(Self::fold(path), permissions).await
+	async fn set_permissions(
+		&self,
+		path: &Path,
+		permissions: pi_vfs::Permissions,
+	) -> io::Result<()> {
+		pi_vfs::Fs::default()
+			.set_permissions(Self::fold(path), permissions)
+			.await
 	}
 }
 
@@ -227,22 +259,25 @@ pub(crate) fn listing(dir: &Path) -> String {
 /// over [`FoldingHost`]. `cp --reflink=always` has `cp`'s answers on any
 /// filesystem: its clone comes after the check of the source it opened.
 ///
-/// - `DEST~` with one link is one entry with `dest~`, by its identity:
-///   refused with "might destroy source", nothing changed. GNU 9.4 and
-///   9.7, in a casefold tmpfs directory, lose P: mv and ln exit 0, and cp
-///   exits 1 ("skipping file 'DEST~', as it was replaced while being
-///   copied").
-/// - With a second link, `other`, no name or identity tells the entries
-///   apart. The backup replaces the entry `DEST~` and P stays in
-///   `other`, as with GNU; mv moves and ln links the old contents, as
-///   GNU's do; cp finds its source replaced when it opens it, fails as GNU
-///   cp fails, and renames the old contents back to `dest`, as GNU does
-///   (`un_backup`).
-pub(crate) fn check_folded_sources(util: &str, run: impl Fn(&pi_vfs::Fs, &Path, &[&str]) -> (i32, String)) {
+/// - `DEST~` with one link is one entry with `dest~`, by its identity: refused
+///   with "might destroy source", nothing changed. GNU 9.4 and 9.7, in a
+///   casefold tmpfs directory, lose P: mv and ln exit 0, and cp exits 1
+///   ("skipping file 'DEST~', as it was replaced while being copied").
+/// - With a second link, `other`, no name or identity tells the entries apart.
+///   The backup replaces the entry `DEST~` and P stays in `other`, as with GNU;
+///   mv moves and ln links the old contents, as GNU's do; cp finds its source
+///   replaced when it opens it, fails as GNU cp fails, and renames the old
+///   contents back to `dest`, as GNU does (`un_backup`).
+pub(crate) fn check_folded_sources(
+	util: &str,
+	run: impl Fn(&pi_vfs::Fs, &Path, &[&str]) -> (i32, String),
+) {
 	let root = tempfile::tempdir().unwrap();
 	if folds_names(root.path()) {
 		let host = pi_vfs::Fs::default();
-		check_folded_source("host", util, &root.path().join("host"), |dir, args| run(&host, dir, args));
+		check_folded_source("host", util, &root.path().join("host"), |dir, args| {
+			run(&host, dir, args)
+		});
 	} else {
 		eprintln!("{util}: the host half is skipped: names do not fold in {}", root.path().display());
 	}
@@ -252,7 +287,12 @@ pub(crate) fn check_folded_sources(util: &str, run: impl Fn(&pi_vfs::Fs, &Path, 
 	});
 }
 
-fn check_folded_source(half: &str, util: &str, root: &Path, run: impl Fn(&Path, &[&str]) -> (i32, String)) {
+fn check_folded_source(
+	half: &str,
+	util: &str,
+	root: &Path,
+	run: impl Fn(&Path, &[&str]) -> (i32, String),
+) {
 	let (name, verb) = match util {
 		"mv" => ("mv", "moved"),
 		"cp" | "cp --reflink=always" => ("cp", "copied"),
@@ -272,7 +312,8 @@ fn check_folded_source(half: &str, util: &str, root: &Path, run: impl Fn(&Path, 
 		let got = run(&dir, &args);
 		let read = |entry: &str| fs::read_to_string(dir.join(entry)).ok();
 		if links == 1 {
-			let refused = format!("{name}: backing up 'dest' might destroy source;  'DEST~' not {verb}\n");
+			let refused =
+				format!("{name}: backing up 'dest' might destroy source;  'DEST~' not {verb}\n");
 			assert_eq!(got, (1, refused), "{case}");
 			assert_eq!(read("DEST~").as_deref(), Some("P"), "{case}: the source was lost");
 			assert_eq!(read("dest").as_deref(), Some("old"), "{case}: dest changed");
@@ -283,7 +324,11 @@ fn check_folded_source(half: &str, util: &str, root: &Path, run: impl Fn(&Path, 
 			"cp" => {
 				let skipped = "cp: skipping file 'DEST~', as it was replaced while being copied\n";
 				assert_eq!(got, (1, skipped.to_owned()), "{case}");
-				assert_eq!(read("dest").as_deref(), Some("old"), "{case}: the backup is not back at dest");
+				assert_eq!(
+					read("dest").as_deref(),
+					Some("old"),
+					"{case}: the backup is not back at dest"
+				);
 				assert_eq!(read("DEST~"), None, "{case}: the backup is left");
 			},
 			"mv" => {
@@ -302,7 +347,8 @@ fn check_folded_source(half: &str, util: &str, root: &Path, run: impl Fn(&Path, 
 /// One directory of [`check_numbered_backups`]: what is at `dest.~N~`
 /// before the backup (`None` for a symlink to nothing), the
 /// `--backup` CONTROL word, and the backup name GNU coreutils picks.
-type Case = (&'static str, &'static str, &'static [(&'static str, Option<&'static str>)], &'static str);
+type Case =
+	(&'static str, &'static str, &'static [(&'static str, Option<&'static str>)], &'static str);
 
 /// The cases each caller of [`backup_path`] is checked against; GNU
 /// coreutils 9.4 and 9.7 pick these backup names. A numbered backup goes
@@ -345,7 +391,11 @@ pub(crate) fn check_numbered_backups(run: impl Fn(&Path, &str) -> (i32, String))
 		for &(name, content) in before {
 			match content {
 				Some(content) => {
-					assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), content, "{case}: {name} changed");
+					assert_eq!(
+						fs::read_to_string(dir.join(name)).unwrap(),
+						content,
+						"{case}: {name} changed"
+					);
 				},
 				None => assert_eq!(
 					fs::read_link(dir.join(name)).ok().as_deref(),
@@ -367,7 +417,10 @@ fn numbered_backups_follow_the_highest_version_as_gnu_reads_it() {
 	let cases: [(&[&str], &str); 4] = [
 		(&["dest.~9~"], "dest.~10~"),
 		(&["dest.~99999999999999999999999~"], "dest.~100000000000000000000000~"),
-		(&["dest.~07~", "dest.~2x~", "dest.~3", "dest.~4~~", "dest~", "dest.~5~.bak", "other.~8~"], "dest.~1~"),
+		(
+			&["dest.~07~", "dest.~2x~", "dest.~3", "dest.~4~~", "dest~", "dest.~5~.bak", "other.~8~"],
+			"dest.~1~",
+		),
 		(&["dest.~2~", "dest.~10~", "dest.~9~"], "dest.~11~"),
 	];
 	for (entries, expected) in cases {
@@ -423,8 +476,14 @@ fn a_listing_cut_short_never_picks_an_occupied_name() {
 	fs::write(dir.path().join("dest"), "old").unwrap();
 	fs::write(dir.path().join("dest.~1~"), "keep").unwrap();
 	let dest = dir.path().join("dest");
-	assert_eq!(backup_path(&vfs, BackupMode::Numbered, &dest, "~", true), Ok(Some(dir.path().join("dest.~2~"))));
-	assert_eq!(backup_path(&vfs, BackupMode::Existing, &dest, "~", true), Ok(Some(dir.path().join("dest~"))));
+	assert_eq!(
+		backup_path(&vfs, BackupMode::Numbered, &dest, "~", true),
+		Ok(Some(dir.path().join("dest.~2~")))
+	);
+	assert_eq!(
+		backup_path(&vfs, BackupMode::Existing, &dest, "~", true),
+		Ok(Some(dir.path().join("dest~")))
+	);
 }
 
 /// A numbered name too long for its directory gives way to the name with
@@ -433,12 +492,12 @@ fn a_listing_cut_short_never_picks_an_occupied_name() {
 /// of these:
 /// - a 250-byte `A`: `A.~1~` (254 bytes, fits);
 /// - a 251-byte `B` beside `B.~9~`: `B.~10~` would be 256 bytes, so `B~`;
-/// - a 251-byte `C` beside `C.~8~`: `C.~9~` (255 bytes), as long as the
-///   name listed, which is not checked;
-/// - a 255-byte `D`: `D.~1~` would be 259 bytes, so its first 253 bytes
-///   and `~` (254);
-/// - a 254-byte `E` under `existing` with no numbered backup: the simple
-///   name `E~` (255 bytes) is checked too, so its first 253 bytes and `~`.
+/// - a 251-byte `C` beside `C.~8~`: `C.~9~` (255 bytes), as long as the name
+///   listed, which is not checked;
+/// - a 255-byte `D`: `D.~1~` would be 259 bytes, so its first 253 bytes and `~`
+///   (254);
+/// - a 254-byte `E` under `existing` with no numbered backup: the simple name
+///   `E~` (255 bytes) is checked too, so its first 253 bytes and `~`.
 #[test]
 fn a_numbered_name_past_the_name_limit_falls_back_to_a_tilde() {
 	let vfs = pi_vfs::BlockingFs::native();
@@ -499,13 +558,21 @@ fn a_held_fallback_name_is_refused_where_gnu_refuses_it() {
 	let path = held(&d, &[&d_nine, &d_tilde]);
 	for mode in [BackupMode::Numbered, BackupMode::Existing] {
 		assert_eq!(backup_path(&vfs, mode, &path, "~", true), Err(BackupExists), "{mode:?}");
-		assert_eq!(backup_path(&vfs, mode, &path, "~", false), Ok(Some(path.with_file_name(&d_tilde))), "{mode:?}");
+		assert_eq!(
+			backup_path(&vfs, mode, &path, "~", false),
+			Ok(Some(path.with_file_name(&d_tilde))),
+			"{mode:?}"
+		);
 	}
 	// The `~` name is the file itself.
 	let path = held(&e, &[]);
 	for mode in [BackupMode::Numbered, BackupMode::Existing] {
 		for exclusive in [true, false] {
-			assert_eq!(backup_path(&vfs, mode, &path, "~", exclusive), Err(BackupExists), "{mode:?} {exclusive}");
+			assert_eq!(
+				backup_path(&vfs, mode, &path, "~", exclusive),
+				Err(BackupExists),
+				"{mode:?} {exclusive}"
+			);
 		}
 	}
 	// A simple backup's `~` name replaces the entry there.
@@ -520,12 +587,12 @@ fn a_held_fallback_name_is_refused_where_gnu_refuses_it() {
 }
 
 /// `NAME_MAX` of the directory `dir`, as pathconf reports it.
-fn pathconf_name_max(dir: &Path) -> Option<i64> {
+fn pathconf_name_max(dir: &Path) -> Option<libc::c_long> {
 	use std::os::unix::ffi::OsStrExt as _;
 	let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
 	// SAFETY: `dir` is a NUL-terminated path that outlives the call.
 	let max = unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_NAME_MAX) };
-	(max != -1).then_some(i64::from(max))
+	(max != -1).then_some(max)
 }
 
 /// Whether the directory `dir` takes the 251- to 255-byte names the
@@ -570,7 +637,12 @@ pub(crate) fn check_name_limit(run: impl Fn(&Path, &str) -> (i32, String)) {
 	fs::write(dir.path().join(&long), "old").unwrap();
 	fs::write(dir.path().join(format!("{long}.~9~")), "nine").unwrap();
 	assert_eq!(run(dir.path(), &long), (0, String::new()));
-	assert_eq!(fs::read_to_string(dir.path().join(format!("{long}~"))).ok().as_deref(), Some("old"));
+	assert_eq!(
+		fs::read_to_string(dir.path().join(format!("{long}~")))
+			.ok()
+			.as_deref(),
+		Some("old")
+	);
 	assert_eq!(fs::read_to_string(dir.path().join(&long)).unwrap(), "new");
 	assert_eq!(fs::read_to_string(dir.path().join(format!("{long}.~9~"))).unwrap(), "nine");
 }
@@ -585,17 +657,16 @@ pub(crate) fn check_name_limit(run: impl Fn(&Path, &str) -> (i32, String)) {
 /// is also the destination `E` of the destination cases.
 ///
 /// GNU coreutils 9.4 and 9.7, run on each case:
-/// - mv and cp refuse every numbered backup whose `~` name an entry
-///   holds, with these "cannot backup" messages (they rename it without
-///   replacing); ln replaces that entry, and all three replace a simple
-///   backup's `~` name.
+/// - mv and cp refuse every numbered backup whose `~` name an entry holds, with
+///   these "cannot backup" messages (they rename it without replacing); ln
+///   replaces that entry, and all three replace a simple backup's `~` name.
 /// - Where that entry is the source, mv and ln exit 0 with the source's
 ///   contents lost (cp fails, but after the loss).
-/// - Where it is the destination itself, mv's `-b` and ln exit 0 with the
-///   old contents lost; cp fails with "cannot create regular file 'E':
-///   File exists" and keeps `E`.
-/// - Where it is another hard link of the source, ln replaces it and
-///   keeps the source.
+/// - Where it is the destination itself, mv's `-b` and ln exit 0 with the old
+///   contents lost; cp fails with "cannot create regular file 'E': File exists"
+///   and keeps `E`.
+/// - Where it is another hard link of the source, ln replaces it and keeps the
+///   source.
 ///
 /// Here the losses are refused: a backup that is the source's own entry
 /// with GNU's "might destroy source", one that is the destination itself
@@ -618,7 +689,11 @@ pub(crate) fn check_long_name_backups(util: &str, run: impl Fn(&Path, &[&str]) -
 	let destroys = |dest: &str, source: &str| {
 		(1, format!("{util}: backing up '{dest}' might destroy source;  '{source}' not {verb}\n"))
 	};
-	let check = |case: &str, before: &[(&str, &str)], args: &[&str], expected: (i32, String), after: &[(&str, &str)]| {
+	let check = |case: &str,
+	             before: &[(&str, &str)],
+	             args: &[&str],
+	             expected: (i32, String),
+	             after: &[(&str, &str)]| {
 		let dir = root.path().join(case);
 		fs::create_dir(&dir).unwrap();
 		for (name, content) in before {
@@ -639,7 +714,11 @@ pub(crate) fn check_long_name_backups(util: &str, run: impl Fn(&Path, &[&str]) -
 		"source-numbered",
 		&source_d,
 		&["--backup=numbered", &d_tilde, &d],
-		if util == "ln" { destroys(&d, &d_tilde) } else { cannot_backup(&d) },
+		if util == "ln" {
+			destroys(&d, &d_tilde)
+		} else {
+			cannot_backup(&d)
+		},
 		&source_d,
 	);
 	let source_cut = [(cut.as_str(), "payload"), (l.as_str(), "old")];
@@ -647,7 +726,11 @@ pub(crate) fn check_long_name_backups(util: &str, run: impl Fn(&Path, &[&str]) -
 		"source-cut-numbered",
 		&source_cut,
 		&["--backup=numbered", &cut, &l],
-		if util == "ln" { destroys(&l, &cut) } else { cannot_backup(&l) },
+		if util == "ln" {
+			destroys(&l, &cut)
+		} else {
+			cannot_backup(&l)
+		},
 		&source_cut,
 	);
 	check("source-cut-simple", &source_cut, &["-b", &cut, &l], destroys(&l, &cut), &source_cut);
@@ -656,7 +739,8 @@ pub(crate) fn check_long_name_backups(util: &str, run: impl Fn(&Path, &[&str]) -
 		let case = format!("destination{control}");
 		check(&case, &destination, &[control, "src", &cut], cannot_backup(&cut), &destination);
 	}
-	let unrelated = [(d.as_str(), "old"), (d_nine.as_str(), "nine"), (d_tilde.as_str(), "other"), ("src", "new")];
+	let unrelated =
+		[(d.as_str(), "old"), (d_nine.as_str(), "nine"), (d_tilde.as_str(), "other"), ("src", "new")];
 	for control in ["--backup=numbered", "--backup=existing"] {
 		let case = format!("unrelated{control}");
 		if util == "ln" {
@@ -677,9 +761,19 @@ pub(crate) fn check_long_name_backups(util: &str, run: impl Fn(&Path, &[&str]) -
 	fs::hard_link(dir.join("s"), dir.join(&d_tilde)).unwrap();
 	let args = ["--backup=numbered", "s", d.as_str()];
 	let (expected, after) = if util == "ln" {
-		((0, String::new()), [("s", "S"), (d.as_str(), "S"), (d_tilde.as_str(), "old"), (d_nine.as_str(), "nine")])
+		((0, String::new()), [
+			("s", "S"),
+			(d.as_str(), "S"),
+			(d_tilde.as_str(), "old"),
+			(d_nine.as_str(), "nine"),
+		])
 	} else {
-		(cannot_backup(&d), [("s", "S"), (d.as_str(), "old"), (d_tilde.as_str(), "S"), (d_nine.as_str(), "nine")])
+		(cannot_backup(&d), [
+			("s", "S"),
+			(d.as_str(), "old"),
+			(d_tilde.as_str(), "S"),
+			(d_nine.as_str(), "nine"),
+		])
 	};
 	assert_eq!(run(&dir, &args), expected, "{util} hardlink-numbered");
 	for (name, content) in after {
@@ -701,7 +795,11 @@ pub(crate) fn check_long_name_backups(util: &str, run: impl Fn(&Path, &[&str]) -
 /// must run `<util> CONTROL a dest` and succeed: `dest` is `a`'s file (a
 /// symbolic link to `a` for `ln -s`), the backup holds "old", and `a` is
 /// gone after mv and kept otherwise.
-pub(crate) fn check_hard_link_backups(util: &str, symbolic: bool, run: impl Fn(&Path, &str) -> (i32, String)) {
+pub(crate) fn check_hard_link_backups(
+	util: &str,
+	symbolic: bool,
+	run: impl Fn(&Path, &str) -> (i32, String),
+) {
 	let root = tempfile::tempdir().unwrap();
 	for control in ["-b", "--backup=simple", "--backup=existing", "--backup=numbered"] {
 		let case = format!("{util}{}{control}", if symbolic { " -s" } else { "" });
@@ -711,17 +809,37 @@ pub(crate) fn check_hard_link_backups(util: &str, symbolic: bool, run: impl Fn(&
 		fs::write(dir.join("dest"), "old").unwrap();
 		fs::hard_link(dir.join("a"), dir.join("dest~")).unwrap();
 		assert_eq!(run(&dir, control), (0, String::new()), "{case}");
-		let backup = if control == "--backup=numbered" { "dest.~1~" } else { "dest~" };
-		assert_eq!(fs::read_to_string(dir.join(backup)).ok().as_deref(), Some("old"), "{case}: no backup at {backup}");
-		if symbolic {
-			assert_eq!(fs::read_link(dir.join("dest")).ok().as_deref(), Some(Path::new("a")), "{case}: dest");
+		let backup = if control == "--backup=numbered" {
+			"dest.~1~"
 		} else {
-			assert_eq!(fs::read_to_string(dir.join("dest")).ok().as_deref(), Some("A"), "{case}: dest");
+			"dest~"
+		};
+		assert_eq!(
+			fs::read_to_string(dir.join(backup)).ok().as_deref(),
+			Some("old"),
+			"{case}: no backup at {backup}"
+		);
+		if symbolic {
+			assert_eq!(
+				fs::read_link(dir.join("dest")).ok().as_deref(),
+				Some(Path::new("a")),
+				"{case}: dest"
+			);
+		} else {
+			assert_eq!(
+				fs::read_to_string(dir.join("dest")).ok().as_deref(),
+				Some("A"),
+				"{case}: dest"
+			);
 		}
 		let source = (util != "mv").then_some("A");
 		assert_eq!(fs::read_to_string(dir.join("a")).ok().as_deref(), source, "{case}: the source");
 		if control == "--backup=numbered" {
-			assert_eq!(fs::read_to_string(dir.join("dest~")).ok().as_deref(), Some("A"), "{case}: dest~ replaced");
+			assert_eq!(
+				fs::read_to_string(dir.join("dest~")).ok().as_deref(),
+				Some("A"),
+				"{case}: dest~ replaced"
+			);
 		}
 	}
 }
