@@ -10,7 +10,7 @@ use std::{
 	io::{self},
 	path::Path,
 	sync::{
-		Arc,
+		Arc, OnceLock,
 		atomic::{AtomicBool, AtomicU8, Ordering},
 	},
 	time::Duration,
@@ -34,8 +34,8 @@ use crate::{
 	minimizer,
 	output_decode::CaptureDecoder,
 	session::{
-		Children, Image, LatestImage, RunOptions, RunOutcome, RunStdio, Session, SessionConfig,
-		SessionError,
+		Children, Image, LatestImage, RunOptions, RunOutcome, RunStdio, RunStopper, Session,
+		SessionConfig, SessionError,
 	},
 	taps::PipeTaps,
 	vfs::VfsFs,
@@ -202,17 +202,23 @@ pub struct MinimizerResult {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShellRunResult {
-	pub exit_code:      Option<i32>,
-	pub cancelled:      bool,
-	pub timed_out:      bool,
-	pub minimized:      Option<MinimizerResult>,
-	pub working_dir:    Option<String>,
+	pub exit_code:        Option<i32>,
+	pub cancelled:        bool,
+	pub timed_out:        bool,
+	pub minimized:        Option<MinimizerResult>,
+	pub working_dir:      Option<String>,
 	/// Output the command wrote was dropped: past the run's deadline, the
 	/// consumer of its output took no chunk for `DRAIN_STALL` (2 s, 5 s on
 	/// Windows), and what it had not taken was dropped. The exit status is
 	/// still the command's.
 	#[serde(default)]
-	pub output_dropped: bool,
+	pub output_dropped:   bool,
+	/// The run was stopped, but it did not wind down within
+	/// `CANCEL_RUN_GRACE`: its future was dropped and its command sent
+	/// `KILL`, with no word from the session that the run ended. Its stop is
+	/// not confirmed. `cancelled` and `timed_out` still say why it was stopped.
+	#[serde(default)]
+	pub stop_unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -483,12 +489,13 @@ struct CommandResult {
 impl CommandResult {
 	fn into_run_result(self) -> ShellRunResult {
 		ShellRunResult {
-			exit_code:      Some(self.status),
-			cancelled:      false,
-			timed_out:      false,
-			minimized:      self.minimized,
-			working_dir:    Some(self.working_dir),
-			output_dropped: false,
+			exit_code:        Some(self.status),
+			cancelled:        false,
+			timed_out:        false,
+			minimized:        self.minimized,
+			working_dir:      Some(self.working_dir),
+			output_dropped:   false,
+			stop_unconfirmed: false,
 		}
 	}
 }
@@ -496,12 +503,13 @@ impl CommandResult {
 /// The result of a run cancelled by `reason`.
 const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 	ShellRunResult {
-		exit_code:      None,
-		cancelled:      matches!(reason, AbortReason::Signal),
-		timed_out:      matches!(reason, AbortReason::Timeout),
-		minimized:      None,
-		working_dir:    None,
-		output_dropped: false,
+		exit_code:        None,
+		cancelled:        matches!(reason, AbortReason::Signal),
+		timed_out:        matches!(reason, AbortReason::Timeout),
+		minimized:        None,
+		working_dir:      None,
+		output_dropped:   false,
+		stop_unconfirmed: false,
 	}
 }
 
@@ -620,11 +628,17 @@ type Joined<T> = std::result::Result<T, tokio::task::JoinError>;
 /// dropped (its command killed with `KILL`). `Err` is the reason the run was
 /// stopped, with the run's own result when it wound down within the grace
 /// (`None`: dropped): a caller keeps a session only that run left usable.
+///
+/// The stop also goes to the session's run in flight through `stopper`
+/// (set by the task once it has its session), from this thread: the run's
+/// own future sees `cancel` only when it is polled, and on a loaded Windows
+/// runner that poll came 340-648 ms after the cancel fired.
 async fn await_run<T>(
 	task: &mut tokio::task::JoinHandle<T>,
 	ct: &CancelToken,
 	deadline: &RunDeadline,
 	cancel: &CancellationToken,
+	stopper: &OnceLock<RunStopper>,
 ) -> std::result::Result<Joined<T>, (AbortReason, Option<Joined<T>>)> {
 	let mut reason = tokio::select! {
 		res = &mut *task => return Ok(res),
@@ -635,6 +649,9 @@ async fn await_run<T>(
 			res = &mut *task => return Ok(res),
 			reason = ct.wait_abort() => reason,
 		};
+	}
+	if let Some(stopper) = stopper.get() {
+		stopper.stop();
 	}
 	cancel.cancel();
 	let ended = time::timeout(CANCEL_RUN_GRACE, &mut *task).await.ok();
@@ -670,12 +687,14 @@ async fn run_shell_session(
 ) -> Result<ShellRunResult> {
 	let tokio_cancel = CancellationToken::new();
 	let deadline = Arc::new(RunDeadline::default());
+	let stopper = Arc::new(OnceLock::new());
 	let mut run_task = tokio::spawn({
 		let session = session.clone();
 		let abort_state = abort_state.clone();
 		let active = active.clone();
 		let tokio_cancel = tokio_cancel.clone();
 		let deadline = deadline.clone();
+		let stopper = stopper.clone();
 		let at = ct.emplace_abort_token();
 		async move {
 			let mut session_guard = session.lock().await;
@@ -686,12 +705,13 @@ async fn run_shell_session(
 				*active.lock() = Some(SessionHandles::of(&core.session));
 				session_guard.insert(core)
 			};
+			let _ = stopper.set(core.session.stopper());
 			abort_state.set(at).await;
 			run_shell_command(core, &run_config, on_chunk, tokio_cancel, deadline).await
 		}
 	});
 
-	let res = match await_run(&mut run_task, ct, &deadline, &tokio_cancel).await {
+	let res = match await_run(&mut run_task, ct, &deadline, &tokio_cancel, &stopper).await {
 		Ok(res) => res,
 		Err((reason, ended)) => {
 			abort_state.clear().await;
@@ -707,7 +727,11 @@ async fn run_shell_session(
 				*guard = None;
 				*active.lock() = None;
 			}
-			return Ok(cancelled_result(reason));
+			// A dropped run (`ended` is `None`) gave no word that it ended.
+			return Ok(ShellRunResult {
+				stop_unconfirmed: ended.is_none(),
+				..cancelled_result(reason)
+			});
 		},
 	};
 	let res =
@@ -732,17 +756,20 @@ async fn run_shell_oneshot(
 ) -> Result<ShellExecuteResult> {
 	let tokio_cancel = CancellationToken::new();
 	let deadline = Arc::new(RunDeadline::default());
+	let stopper = Arc::new(OnceLock::new());
 	let mut task = tokio::spawn({
 		let tokio_cancel = tokio_cancel.clone();
 		let deadline = deadline.clone();
+		let stopper = stopper.clone();
 		async move {
 			// The session ends with this task: its background jobs end with it.
 			let mut session = create_session_for_run(&config, Some(&tokio_cancel), None).await?;
+			let _ = stopper.set(session.session.stopper());
 			run_shell_command(&mut session, &run_config, on_chunk, tokio_cancel, deadline).await
 		}
 	});
 
-	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel).await {
+	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel, &stopper).await {
 		Ok(result) => result,
 		Err((reason, _)) => return Ok(cancelled_result(reason)),
 	};
@@ -760,16 +787,19 @@ async fn run_shell_oneshot_streams(
 ) -> Result<ShellExecuteResult> {
 	let tokio_cancel = CancellationToken::new();
 	let deadline = Arc::new(RunDeadline::default());
+	let stopper = Arc::new(OnceLock::new());
 	let mut task = tokio::spawn({
 		let tokio_cancel = tokio_cancel.clone();
 		let deadline = deadline.clone();
+		let stopper = stopper.clone();
 		async move {
 			let mut session = create_session_for_run(&config, Some(&tokio_cancel), None).await?;
+			let _ = stopper.set(session.session.stopper());
 			run_shell_command_streams(&mut session, &run_config, streams, tokio_cancel, deadline).await
 		}
 	});
 
-	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel).await {
+	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel, &stopper).await {
 		Ok(result) => result,
 		Err((reason, _)) => return Ok(cancelled_result(reason)),
 	};

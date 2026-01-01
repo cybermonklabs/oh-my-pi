@@ -151,6 +151,9 @@ pedantic = { level = "warn", priority = -1 }
 perf = { level = "warn", priority = -1 }
 style = { level = "warn", priority = -1 }
 suspicious = { level = "deny", priority = -1 }
+# A crate's clippy.toml names the readers that hold input with no limit (pi-shell's); the
+# modules that hold command input deny this lint themselves, so it holds only there.
+disallowed_methods = "allow"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Meta: Lint Attributes

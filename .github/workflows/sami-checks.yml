@@ -73,12 +73,17 @@
 #     second unit, the windows-ts job: `bun test` on windows-2025 of the TypeScript file that runs
 #     only there, packages/utils/test/temp-remove.test.ts (.github/sami-checks/ts-windows.sh); a
 #     case that skipped itself there reads UNKNOWN.
+#     the summary reads its own report (pc-report) as one unit per platform. The same build job
+#     lints pi-builtins and pi-shell with clippy for that platform (.github/platform-checks/
+#     build.sh), for the read-limit gate only (clippy::disallowed_methods, which each crate's
+#     clippy.toml configures): a finding fails the platform's unit, named by path and line as the
+#     clippy row names one; a clippy that did not lint every unit makes a passing unit UNKNOWN.
 #   - clippy: cargo clippy --tests --no-deps --keep-going --message-format=json -- --cap-lints warn of
 #     pi-shell, pi-vcs, pi-vfs, pi-walker, pi-builtins and pi-natives, one unit per crate, then each
 #     crate again with an unused import planted as its control (.github/sami-checks/clippy.sh). A
 #     crate fails only on findings beyond .github/sami-checks/clippy-baseline.txt, the findings the
 #     release already has (the cut's rule, at no second build); its header says how to regenerate
-#     it. It lints Linux code only; code built only for macOS or Windows is compiled, not linted, in
+#     it. It lints Linux code only; code built only for macOS or Windows is linted for the gate in
 #     the platform rows. cargo builds no unit whose dependency did not compile, so each unit of a
 #     crate (its lib, bins and tests, from cargo metadata) that the log shows was not linted reads
 #     UNKNOWN, named; a finding the crate's run did read still fails it.
@@ -99,7 +104,9 @@
 #   - builtins-lint: pi-builtins, which the clippy row reads under the crate's own [lints] (every
 #     clippy group allowed) and the rustfmt row never reads (rustfmt.toml ignores it), under both
 #     tools with those opt-outs lifted in the job's checkout: the crate's [lints] becomes the
-#     workspace's, and the ignore drops the crate (.github/sami-checks/builtins-lint.sh). Two units:
+#     workspace's, and the ignore drops the crate (.github/sami-checks/builtins-lint.sh). A lint the
+#     crate's own [lints] raises above allow is a gate, not an opt-out, and keeps its level (the
+#     read-limit gate, disallowed_methods = "deny"). Two units:
 #     clippy (--all-targets, every lint capped at warn so the crate's tests are linted too) and
 #     rustfmt (cargo fmt --check), each finding named by path and line. A finding on lines the fork
 #     left as they are, which the same check at the tree's upstream base also reports there, is

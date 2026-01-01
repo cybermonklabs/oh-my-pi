@@ -6,6 +6,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ShellMinimizerSettings } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import {
+	ABORT_STOP_WAIT_MS,
 	applyDirenvPreflight,
 	type BashResult,
 	buildMinimizerOptions,
@@ -993,7 +994,7 @@ exit 64
 		expect(result.output.trim()).toBe("done");
 	});
 
-	it("returns promptly and runs follow-ups on a fork while native abort cleanup stalls", async () => {
+	it("answers at the stop bound, says the stop is not confirmed, and runs follow-ups on a fork while native abort cleanup stalls", async () => {
 		if (process.platform === "win32") {
 			return;
 		}
@@ -1015,22 +1016,33 @@ exit 64
 		const controller = new AbortController();
 		const promise = executeBash("sleep 10", {
 			cwd: tempDir,
-			timeout: 5000,
+			// Not ABORT_STOP_WAIT_MS, so the compression below leaves the command's own deadline alone.
+			timeout: 60_000,
 			signal: controller.signal,
 			sessionKey: "hung-native-abort",
 		});
 		await dispatched.promise;
+		// The run never ends, so the result waits out the stop bound. Compress that bound (and the abort
+		// cleanup limit, also 5 s) so the test does not sleep 5 s.
+		const realSetTimeout = globalThis.setTimeout;
+		const timeoutSpy = vi
+			.spyOn(globalThis, "setTimeout")
+			.mockImplementation(((handler: () => void, ms?: number, ...rest: unknown[]) =>
+				realSetTimeout(handler, ms === ABORT_STOP_WAIT_MS ? 5 : ms, ...rest)) as typeof globalThis.setTimeout);
 		controller.abort();
 
 		const raced = await Promise.race([
 			promise.then(result => ({ type: "result" as const, result })),
 			Bun.sleep(750).then(() => ({ type: "timeout" as const })),
 		]);
+		timeoutSpy.mockRestore();
 
 		expect(raced.type).toBe("result");
 		if (raced.type === "result") {
-			expect(raced.result.cancelled).toBe(true);
-			expect(raced.result.output).toContain("Command cancelled");
+			// The third state: a cancel whose run had not ended is not a stopped command.
+			expect(raced.result.cancelled).toBe(false);
+			expect(raced.result.stopUnconfirmed).toBe(true);
+			expect(raced.result.output).toContain("its stop is not confirmed");
 		}
 		expect(abortSpy).toHaveBeenCalled();
 
@@ -1250,11 +1262,14 @@ exit 64
 			sessionKey: "explicit-timeout-keeps-native-signal",
 		});
 
-		expect(result.cancelled).toBe(true);
+		// The watchdog won while the native run was still going: the same third state, not a
+		// stopped command (#10308).
+		expect(result.cancelled).toBe(false);
+		expect(result.stopUnconfirmed).toBe(true);
+		expect(result.timedOut).toBe(true);
 		expect(result.output).toContain("streamed-before-timeout");
 		expect(result.output).toContain("Command timed out after 1 seconds");
-		// Watchdog-win path: native never returned, so the result must be
-		// distinguishable from a confirmed empty run (#10308).
+		expect(result.output).toContain("its stop is not confirmed");
 		expect(result.output).toContain("the shell backend did not respond");
 		expect(nativeSignal?.aborted).toBe(false);
 		expect(abortSpy).toHaveBeenCalledTimes(1);
@@ -1297,7 +1312,12 @@ exit 64
 		await isolatedDispatched.promise;
 
 		const result = await overlapping;
-		expect(result.cancelled).toBe(true);
+		// The abort went out and the native run never answered it: the third state, not a
+		// command known to have stopped (#10308).
+		expect(result.cancelled).toBe(false);
+		expect(result.stopUnconfirmed).toBe(true);
+		expect(result.timedOut).toBe(true);
+		expect(result.output).toContain("its stop is not confirmed");
 		expect(abortSpy).toHaveBeenCalledTimes(1);
 
 		isolatedResult.resolve({ exitCode: undefined, cancelled: true, timedOut: true });

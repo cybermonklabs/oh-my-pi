@@ -37,7 +37,7 @@ use tokio::{
 };
 
 use crate::grep::{
-	MAX_LINE_BYTES, RecordFormat, SEARCH_HEAP_LIMIT, bound_terminator, check_run,
+	RecordFormat, SEARCH_HEAP_LIMIT, bound_terminator, check_run,
 	describe_search_error, exit_status, for_each_nonempty_match, line_text,
 };
 use crate::host::{AsyncUtility, Host, StdoutFile, forward_slash_display};
@@ -962,14 +962,7 @@ fn build_searcher(
 async fn pattern_file_lines(host: &mut Host, path: &OsStr) -> Result<Vec<String>, String> {
 	let bytes = if path == OsStr::new("-") {
 		let mut bytes = Vec::new();
-		match host.read_stdin_to_end(&mut bytes, MAX_LINE_BYTES).await {
-			Ok(_) => Ok(bytes),
-			Err(error) if error.kind() == io::ErrorKind::OutOfMemory => Err(io::Error::other(format!(
-				"pattern file larger than {} MiB",
-				MAX_LINE_BYTES >> 20
-			))),
-			Err(error) => Err(error),
-		}
+		host.read_stdin_to_end(&mut bytes).await.map(|_| bytes)
 	} else {
 		crate::grep::read_pattern_file(&host.vfs(), &host.resolve(path)).await
 	};
@@ -1416,9 +1409,19 @@ impl Decompressor {
 		let mut child = command.spawn()?;
 		let stdout = child.stdout.take();
 		let mut stderr = child.stderr.take().ok_or_else(|| io::Error::other("decompressor stderr missing"))?;
+		// The decompressor's stderr is held to report it: past the limit the
+		// read fails.
 		let stderr = Aborting::spawn(async move {
+			let limit = crate::held::input_max();
 			let mut bytes = Vec::new();
-			stderr.read_to_end(&mut bytes).await.map(|_| bytes)
+			let mut chunk = vec![0; 8192];
+			loop {
+				let read = stderr.read(&mut chunk).await?;
+				if read == 0 {
+					return Ok(bytes);
+				}
+				crate::held::append_within(&mut bytes, &chunk[..read], limit)?;
+			}
 		});
 		Ok(Self { child, stdout, stderr: Some(stderr), feeder: None })
 	}
@@ -2377,6 +2380,7 @@ impl AsyncUtility for Rg {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use super::*;
 	use crate::{
@@ -3120,7 +3124,7 @@ mod tests {
 		assert_eq!(code, 2, "{}", capture.err());
 		assert!(capture.out().lines().any(|line| line.ends_with("small:needle")), "{}", capture.out());
 		let err = capture.err();
-		assert!(err.contains("big: line longer than 256 MiB, not searched"), "{err}");
+		assert!(err.contains("big: input longer than 268435456 bytes"), "{err}");
 	}
 
 	/// A multi-line search (`-U`) that can match across lines buffers the whole
@@ -3135,7 +3139,7 @@ mod tests {
 		assert_eq!(code, 2, "{}", capture.err());
 		assert!(capture.out().lines().any(|line| line.ends_with("small:needle")), "{}", capture.out());
 		let err = capture.err();
-		assert!(err.contains("big: file larger than 256 MiB, not searched"), "{err}");
+		assert!(err.contains("big: input longer than 268435456 bytes"), "{err}");
 	}
 
 	/// `-f` used to read the whole pattern file into memory; on a sparse file
@@ -3150,6 +3154,6 @@ mod tests {
 		assert_eq!(code, 2);
 		assert_eq!(capture.out(), "");
 		let err = capture.err();
-		assert!(err.contains("rg: big: pattern file larger than 256 MiB"), "{err}");
+		assert!(err.contains("rg: big: input longer than 268435456 bytes"), "{err}");
 	}
 }

@@ -31,7 +31,7 @@
 use std::{
 	collections::HashMap,
 	ffi::OsString,
-	io::{self, Read, Write},
+	io::{self, Write},
 };
 
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::ValueParser};
@@ -818,12 +818,14 @@ impl Run<'_> {
 	/// Reads `--env0-from` entries: NUL-terminated, from a file or `-`
 	/// (standard input).
 	fn read_env_file(&mut self, file: &[u8]) -> Result<Vec<Vec<u8>>, Exit> {
+		// The file and its entries (each with its `Vec`) are input held: past
+		// the limit the read fails.
 		let read = if file == b"-" {
 			let mut data = Vec::new();
-			self.host.stdin.read_to_end(&mut data).map(|_| data)
+			crate::held::read_to_end(&mut self.host.stdin, &mut data).map(|_| data)
 		} else {
 			let path = self.host.resolve(os_string(file));
-			self.host.fs().read(path)
+			crate::held::read_file(self.host.fs(), path)
 		};
 		let data = match read {
 			Ok(data) => data,
@@ -834,10 +836,19 @@ impl Run<'_> {
 		};
 		match data.split_last() {
 			None => Ok(Vec::new()),
-			Some((&0, entries)) => Ok(entries
-				.split(|&byte| byte == 0)
-				.map(<[u8]>::to_vec)
-				.collect()),
+			Some((&0, entries)) => {
+				let limit = crate::held::input_max();
+				let mut held_bytes = data.len();
+				let mut kept = Vec::new();
+				for entry in entries.split(|&byte| byte == 0) {
+					held_bytes += entry.len() + size_of::<Vec<u8>>();
+					if let Err(error) = crate::held::check_limit(held_bytes, limit) {
+						return Err(self.die(&format!("cannot read {}: {error}", quote(file))));
+					}
+					kept.push(entry.to_vec());
+				}
+				Ok(kept)
+			},
 			Some(_) => {
 				let message =
 					format!("{}: file must end with a NUL byte", os_string(file).maybe_quote());
@@ -1399,6 +1410,7 @@ mod sig {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use std::{ffi::OsString, io::Write, path::Path};
 

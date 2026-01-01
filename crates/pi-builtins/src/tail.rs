@@ -834,6 +834,28 @@ mod chunks {
 	
 			Ok(Some(self.bytes))
 		}
+	
+		/// [`BytesChunk::fill`], reading until the chunk is full or the input
+		/// ends: a buffer of chunks then holds about as much memory as input.
+		fn fill_full(&mut self, filehandle: &mut impl BufRead) -> io::Result<Option<usize>> {
+			let mut bytes = 0;
+			while bytes < BUFFER_SIZE {
+				match filehandle.read(&mut self.buffer[bytes..]) {
+					Ok(0) => break,
+					Ok(n) => bytes += n,
+					Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+					Err(e) => return Err(e),
+				}
+			}
+			self.bytes = bytes;
+			Ok((bytes > 0).then_some(bytes))
+		}
+	}
+	
+	/// Fails once `chunks` chunks, the input a chunk buffer holds, pass
+	/// `limit` bytes.
+	fn check_held(chunks: usize, limit: usize) -> io::Result<()> {
+		crate::held::check_limit(chunks.saturating_mul(BUFFER_SIZE), limit).map_err(io::Error::from)
 	}
 	
 	/// An abstraction layer on top of [`BytesChunk`] mainly to simplify filling
@@ -899,12 +921,19 @@ mod chunks {
 		/// let mut chunks = BytesChunkBuffer::new(num_print);
 		/// chunks.fill(&mut reader).unwrap();
 		/// ```
+		/// Reads `reader` to its end, keeping its last `num_print` bytes.
+		///
+		/// # Errors
+		///
+		/// The read error; [`crate::held::TooLong`] once the bytes kept pass
+		/// [`crate::held::input_max`].
 		pub fn fill(&mut self, reader: &mut impl BufRead) -> io::Result<()> {
+			let limit = crate::held::input_max();
 			let mut chunk = Box::new(BytesChunk::new());
 	
 			// fill chunks with all bytes from reader and reuse already instantiated chunks
 			// if possible
-			while chunk.fill(reader)?.is_some() {
+			while chunk.fill_full(reader)?.is_some() {
 				self.bytes += chunk.bytes as u64;
 				self.chunks.push_back(chunk.clone());
 	
@@ -916,6 +945,7 @@ mod chunks {
 				} else {
 					*chunk = BytesChunk::new();
 				}
+				check_held(self.chunks.len(), limit)?;
 			}
 	
 			// quit early if there are no chunks for example in case the pipe was empty
@@ -1070,16 +1100,20 @@ mod chunks {
 		/// and stores the number of lines encountered while reading from
 		/// the `filehandle`.
 		pub fn fill(&mut self, filehandle: &mut impl BufRead) -> io::Result<Option<usize>> {
-			match self.chunk.fill(filehandle)? {
-				None => {
-					self.lines = 0;
-					Ok(None)
-				},
-				Some(bytes) => {
-					self.lines = self.count_lines();
-					Ok(Some(bytes))
-				},
-			}
+			let filled = self.chunk.fill(filehandle)?;
+			Ok(self.counted(filled))
+		}
+	
+		/// [`LinesChunk::fill`], reading until the chunk is full or the input
+		/// ends (see [`BytesChunk::fill_full`]).
+		fn fill_full(&mut self, filehandle: &mut impl BufRead) -> io::Result<Option<usize>> {
+			let filled = self.chunk.fill_full(filehandle)?;
+			Ok(self.counted(filled))
+		}
+	
+		fn counted(&mut self, filled: Option<usize>) -> Option<usize> {
+			self.lines = if filled.is_some() { self.count_lines() } else { 0 };
+			filled
 		}
 	
 		/// Calculates the offset in bytes within this buffer from the offset in
@@ -1175,10 +1209,19 @@ mod chunks {
 		/// chunks. If there are no chunks, for example because the piped stdin
 		/// contained no lines, or `num_print = 0` then `iterator.next` will return
 		/// None.
+		/// Reads `reader` to its end, keeping the chunks that hold its last
+		/// `num_print` lines.
+		///
+		/// # Errors
+		///
+		/// The read error; [`crate::held::TooLong`] once the chunks kept (the
+		/// last lines, or one line with no end yet) pass
+		/// [`crate::held::input_max`].
 		pub fn fill(&mut self, reader: &mut impl BufRead) -> io::Result<()> {
+			let limit = crate::held::input_max();
 			let mut chunk = Box::new(LinesChunk::new(self.delimiter));
 	
-			while chunk.fill(reader)?.is_some() {
+			while chunk.fill_full(reader)?.is_some() {
 				self.lines += chunk.lines as u64;
 				self.chunks.push_back(chunk.clone());
 	
@@ -1191,6 +1234,7 @@ mod chunks {
 				} else {
 					*chunk = LinesChunk::new(self.delimiter);
 				}
+				check_held(self.chunks.len(), limit)?;
 			}
 	
 			if self.chunks.is_empty() {
@@ -3001,7 +3045,10 @@ use clap::ArgMatches;
 use memchr::{memchr_iter, memrchr_iter};
 use uucore::display::Quotable;
 
-use crate::host::{Host, Utility, matches_parser};
+use crate::{
+	held,
+	host::{Host, Utility, matches_parser},
+};
 
 use args::{FilterMode, Settings, Signum};
 use chunks::ReverseChunks;
@@ -3257,7 +3304,10 @@ fn reverse_main(settings: &Settings, all_lines: bool, host: &mut Host) -> TailRe
 			match host.fs().open(path) {
 				Ok(mut file) => {
 					printer.print_input(input, &mut stdout);
-					file.read_to_end(&mut data)?;
+					if let Err(error) = held::read_to_end(&mut file, &mut data) {
+						reverse_read_failed(error, input, host)?;
+						continue;
+					}
 				},
 				Err(error) if error.kind() == ErrorKind::NotFound => {
 					host.fail(1);
@@ -3280,11 +3330,24 @@ fn reverse_main(settings: &Settings, all_lines: bool, host: &mut Host) -> TailRe
 			}
 		} else {
 			printer.print_input(input, &mut stdout);
-			host.stdin.read_to_end(&mut data)?;
+			if let Err(error) = held::read_to_end(&mut host.stdin, &mut data) {
+				reverse_read_failed(error, input, host)?;
+				continue;
+			}
 		}
 		write_reversed_lines(&data, signum, sep, all_lines, &mut stdout)?;
 	}
 	stdout.flush()?;
+	Ok(())
+}
+
+/// [`input_failed`] for `tail -r`, which reads each input whole.
+fn reverse_read_failed(error: io::Error, input: &Input, host: &mut Host) -> TailResult<()> {
+	if !held::is_too_long(&error) {
+		return Err(error.into());
+	}
+	let _ = writeln!(host.stderr, "tail: error reading '{}': {error}", input.display_name);
+	host.fail(1);
 	Ok(())
 }
 
@@ -3369,10 +3432,12 @@ fn uu_tail(settings: &Settings, host: &mut Host) -> TailResult<()> {
 	for input in &settings.inputs.clone() {
 		match input.kind() {
 			InputKind::Stdin => {
-				tail_stdin(settings, &mut printer, input, &mut observer, &mut host.stdin)?;
+				let result = tail_stdin(settings, &mut printer, input, &mut observer, &mut host.stdin);
+				input_failed(result, input, &mut observer.stderr, host)?;
 			},
 			InputKind::File(path) if cfg!(unix) && path == &PathBuf::from(text::DEV_STDIN) => {
-				tail_stdin(settings, &mut printer, input, &mut observer, &mut host.stdin)?;
+				let result = tail_stdin(settings, &mut printer, input, &mut observer, &mut host.stdin);
+				input_failed(result, input, &mut observer.stderr, host)?;
 			},
 			InputKind::File(path) => {
 				tail_file(settings, &mut printer, input, path, &mut observer, 0, host)?;
@@ -3473,7 +3538,10 @@ fn tail_file(
 					reader = BufReader::new(file);
 				} else {
 					reader = BufReader::new(file);
-					unbounded_tail(&mut reader, settings, &mut observer.stdout)?;
+					let result = unbounded_tail(&mut reader, settings, &mut observer.stdout);
+					if input_failed(result.map_err(TailError::Io), input, &mut observer.stderr, host)? {
+						return Ok(());
+					}
 				}
 				if paths::path_is_tailable(&fs, path) {
 					observer.add_path(path, input.display_name.as_str(), Some(reader), true)?;
@@ -3540,6 +3608,22 @@ fn open_file(
 		Ok(file)
 	} else {
 		fs.open(path)
+	}
+}
+
+/// Reports `result`'s error when it is a held input past the limit
+/// ([`held::TooLong`]): that input fails with `tail: error reading 'NAME':
+/// input longer than ...` and status 1, and the next input still runs (`Ok`
+/// of `true`). Any other error ends the run.
+fn input_failed(result: TailResult<()>, input: &Input, stderr: &mut impl Write, host: &mut Host) -> TailResult<bool> {
+	match result {
+		Ok(()) => Ok(false),
+		Err(TailError::Io(error)) if held::is_too_long(&error) => {
+			let _ = writeln!(stderr, "tail: error reading '{}': {error}", input.display_name);
+			host.fail(1);
+			Ok(true)
+		},
+		Err(error) => Err(error),
 	}
 }
 
@@ -3826,6 +3910,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use std::{ffi::OsString, fs, io::Cursor};
 
@@ -4065,5 +4150,69 @@ mod tests {
 		cancel.store(true, std::sync::atomic::Ordering::Relaxed);
 		assert_eq!(tail.join().unwrap(), 0);
 		assert!(stopped, "tail -f kept following after its reader exited");
+	}
+
+	/// The limit the held-input tests run under: four chunks.
+	const SMALL_LIMIT: usize = 4 * super::chunks::BUFFER_SIZE;
+
+	/// Contract: `tail -n 1` of a line with no end past the limit fails with
+	/// the named error and status 1 instead of holding the whole line. Status
+	/// 1 is GNU tail's for a failed read: GNU coreutils 9.5 src/tail.c:704-707
+	/// (`pipe_lines`) `error (0, errno, _("error reading %s"), ...)` /
+	/// `ok = false`, :2526 `main_exit (ok ? EXIT_SUCCESS : EXIT_FAILURE)`.
+	#[test]
+	fn last_line_past_the_limit_fails_with_the_named_error() {
+		let _limit = crate::held::TestLimit::set(SMALL_LIMIT);
+		let line = "x".repeat(SMALL_LIMIT + super::chunks::BUFFER_SIZE);
+		let (code, capture) = run_util::<Tail>(&["-n", "1"], &line, "/");
+		assert_eq!((code, capture.out().as_str()), (1, ""));
+		assert_eq!(
+			capture.err(),
+			format!("tail: error reading 'standard input': input longer than {SMALL_LIMIT} bytes\n")
+		);
+	}
+
+	/// Contract: `tail -n N` keeps only its last N lines, so an input of short
+	/// lines far past the limit passes.
+	#[test]
+	fn last_lines_of_an_input_past_the_limit_pass() {
+		let _limit = crate::held::TestLimit::set(SMALL_LIMIT);
+		let input: String = (0..4 * SMALL_LIMIT / 8).map(|i| format!("L{i:06}\n")).collect();
+		let (code, capture) = run_util::<Tail>(&["-n", "2"], &input, "/");
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		let last = 4 * SMALL_LIMIT / 8;
+		assert_eq!(capture.out(), format!("L{:06}\nL{:06}\n", last - 2, last - 1));
+	}
+
+	/// Contract: `tail -c N` keeps N bytes: within the limit an input past it
+	/// passes; past the limit the named error.
+	#[test]
+	fn last_bytes_are_held_within_the_limit() {
+		let _limit = crate::held::TestLimit::set(SMALL_LIMIT);
+		let input = "y".repeat(2 * SMALL_LIMIT) + "end";
+		let (code, capture) = run_util::<Tail>(&["-c", "3"], &input, "/");
+		assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, "end", ""));
+		let count = (SMALL_LIMIT + 1).to_string();
+		let (code, capture) = run_util::<Tail>(&["-c", &count], &input, "/");
+		assert_eq!((code, capture.out().as_str()), (1, ""));
+		assert!(capture.err().ends_with(&format!("input longer than {SMALL_LIMIT} bytes\n")), "{}", capture.err());
+	}
+
+	/// Contract: `tail -r -n N` reads each input whole: past the limit that
+	/// input fails with the named error, and the next one still runs.
+	#[test]
+	fn reverse_input_past_the_limit_fails_and_the_next_runs() {
+		let _limit = crate::held::TestLimit::set(16);
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("big"), "0123456789\n0123456789\n").unwrap();
+		fs::write(dir.path().join("small"), "a\nb\n").unwrap();
+		let (code, capture) = run_util::<Tail>(&["-r", "-n", "5", "big", "small"], "", dir.path());
+		assert_eq!(code, 1);
+		assert!(capture.out().ends_with("b\na\n"), "{}", capture.out());
+		assert!(
+			capture.err().contains("tail: error reading 'big': input longer than 16 bytes\n"),
+			"{}",
+			capture.err()
+		);
 	}
 }

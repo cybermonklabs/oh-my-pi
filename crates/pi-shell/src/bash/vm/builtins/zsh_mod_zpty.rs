@@ -238,7 +238,15 @@ fn ready(ctx: &Ctx<'_, '_>, fd: i32) -> bool {
 
 /// The one-byte probe a parked read waits on.
 const fn probe(fd: i32, part: u32) -> Probe {
-	Probe::Input { fd, delim: None, lines: 1, nchars: Some(1), part, timeout_ns: None }
+	Probe::Input {
+		fd,
+		delim: None,
+		lines: 1,
+		nchars: Some(1),
+		part,
+		timeout_ns: None,
+		bash_read: false,
+	}
 }
 
 /// Take the answer of the read `cmd` parked on: the byte becomes
@@ -695,9 +703,19 @@ fn ptywrite(ctx: &mut Ctx<'_, '_>, cmd: &PtyCmd, args: &[BString], nonl: bool) -
 			nchars:     None,
 			part:       0,
 			timeout_ns: None,
+			bash_read:  false,
 		};
-		if let ProbeResult::Input { data, .. } = ctx.probe(input)? {
-			ctx.out_fd(cmd.fd, &data);
+		match ctx.probe(input)? {
+			ProbeResult::Input { data, .. } => ctx.out_fd(cmd.fd, &data),
+			// Standard input passed the limit. Saying 0 here would report a
+			// write that never happened, and the caller would read the reply
+			// of a command it believes it sent.
+			answer => {
+				if let ProbeResult::Bytes(Err(message)) = &answer {
+					ctx.usage(format!("zpty: write error: {message}"));
+				}
+				return done(1);
+			},
 		}
 		return done(0);
 	}
