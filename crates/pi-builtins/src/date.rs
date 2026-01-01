@@ -762,9 +762,10 @@ mod format_modifiers {
 
 use std::{
 	borrow::Cow,
+	cell::Cell,
 	collections::HashMap,
 	ffi::OsString,
-	io::{self, BufRead, BufReader, Read, Write},
+	io::{self, BufReader, Read, Write},
 	path::{Path, PathBuf},
 	sync::LazyLock,
 };
@@ -1527,6 +1528,7 @@ fn date_main(host: &mut Host, matches: &ArgMatches) -> Result<(), DateError> {
 	let mut debug_stderr = host.stderr_clone();
 	let mut stdout = host.stdout_writer();
 	let reader_stderr = host.stderr_clone();
+	let read_failed = Cell::new(false);
 	let dates: Box<dyn Iterator<Item = _>> = match &settings.date_source {
 		DateSource::Human(input) => {
 			// GNU compatibility (Comments in parentheses)
@@ -1664,6 +1666,8 @@ fn date_main(host: &mut Host, matches: &ArgMatches) -> Result<(), DateError> {
 		},
 		DateSource::Stdin => parse_dates_from_reader(
 			&mut host.stdin,
+			"-".to_owned(),
+			&read_failed,
 			&now,
 			DebugOptions::new(settings.debug, true),
 			reader_stderr.clone(),
@@ -1682,6 +1686,8 @@ fn date_main(host: &mut Host, matches: &ArgMatches) -> Result<(), DateError> {
 			})?;
 			parse_dates_from_reader(
 				file,
+				path.as_os_str().maybe_quote().to_string(),
+				&read_failed,
 				&now,
 				DebugOptions::new(settings.debug, true),
 				reader_stderr,
@@ -1774,7 +1780,7 @@ fn date_main(host: &mut Host, matches: &ArgMatches) -> Result<(), DateError> {
 		.map_err(|e| DateError::new(1, format!("write error: {e}")))?;
 	drop(stdout);
 
-	if had_error {
+	if had_error || read_failed.get() {
 		host.fail(1);
 	}
 	Ok(())
@@ -2149,18 +2155,29 @@ fn try_parse_with_abbreviation<S: AsRef<str>>(date_str: S, now: &Zoned) -> Optio
 ///
 /// Takes any `Read` source, reads it line by line, and parses each line as a
 /// date. Returns a boxed iterator over the parse results.
+///
+/// Each line is input held: a line past the limit ends the dates with
+/// `date: NAME: input longer than ...` on `error` and `failed` set. Any other
+/// read error ends them quietly, as upstream.
 fn parse_dates_from_reader<'a, R: Read + 'a, W: Write + 'a>(
 	reader: R,
+	name: String,
+	failed: &'a Cell<bool>,
 	now: &'a Zoned,
 	dbg_opts: DebugOptions,
 	mut error: W,
 ) -> Box<dyn Iterator<Item = Result<Zoned, (String, parse_datetime::ParseDateTimeError)>> + 'a> {
-	let lines = BufReader::new(reader).lines();
-	Box::new(
-		lines
-			.map_while(Result::ok)
-			.map(move |s| parse_date(s, now, dbg_opts, &mut error)),
-	)
+	let lines = crate::held::lines(BufReader::new(reader));
+	Box::new(lines.map_while(move |line| match line {
+		Ok(s) => Some(parse_date(s, now, dbg_opts, &mut error)),
+		Err(e) => {
+			if crate::held::is_too_long(&e) {
+				let _ = writeln!(error, "date: {name}: {e}");
+				failed.set(true);
+			}
+			None
+		},
+	}))
 }
 
 /// Parse a `String` into a `DateTime`.

@@ -97,6 +97,10 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		signal?.throwIfAborted();
 		throw new ToolError("sh() command was cancelled");
 	}
+	if (result.stopUnconfirmed) {
+		signal?.throwIfAborted();
+		throw new ToolError("sh() command was cancelled, but its stop is not confirmed: it may still be running");
+	}
 	if (result.exitCode === undefined) throw new ToolError("sh() command failed: missing exit status");
 	options.emitStatus?.({ op: "run", cmd: command, code: result.exitCode, output: output.slice(0, 500) });
 	return { output, exitCode: result.exitCode };

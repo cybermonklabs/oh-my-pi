@@ -13,10 +13,11 @@
 //! Falstad and the zsh development group).
 
 use bstr::{BString, ByteSlice};
+use pi_builtins::held;
 
 use super::{
 	super::jobctl,
-	Control, Ctx, Need, Outcome, R, done, options,
+	Control, Ctx, Need, Outcome, R, Resume, done, options,
 	zsh_args::{Func, Ops, isset, pattern_arg, zerr, zx},
 	zsh_print::charset,
 	zsh_typeset::{PM_ARRAY, PRINT_NAMEONLY, pm_type, print_params},
@@ -624,10 +625,44 @@ fn bytes_wanted(data: &[u8], n: usize, utf8: bool) -> usize {
 	short + n.saturating_sub(count)
 }
 
+/// The progress of a zsh `read` of several parts (continuation lines) one
+/// run leaves for the next ([`Resume::ZshRead`]): the bytes so far and the
+/// part whose answer the next run takes.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct ZshReadResume {
+	pub(super) fd:   i32,
+	pub(super) part: u32,
+	data:            Vec<u8>,
+}
+
+/// How zsh's `read` ended taking its input.
+pub(super) enum Taken {
+	/// The bytes, whether input ended first, and whether the timeout
+	/// passed.
+	Bytes(Vec<u8>, bool, bool),
+	/// The input passed the limit of held input ([`held::INPUT_MAX`]).
+	TooLong,
+}
+
+/// The bytes, whether input ended and whether the timeout passed; `None`
+/// after the message of input past the limit of held input (status 1).
+fn taken(ctx: &mut Ctx<'_, '_>, fd: i32, t: Taken) -> Option<(Vec<u8>, bool, bool)> {
+	match t {
+		Taken::Bytes(data, eof, timed_out) => Some((data, eof, timed_out)),
+		Taken::TooLong => {
+			ctx.usage(format!("read error: {fd}: {}", held::TooLong::MAX));
+			None
+		},
+	}
+}
+
 /// The bytes `read` takes in: everything up to the delimiter `delim` (a
 /// character's bytes; more lines while a backslash continues them, unless
 /// `raw`), or `nchars` characters (UTF-8 sequences when `utf8`); whether
-/// input ended first.
+/// input ended first. Each part is a probe answered between two runs; a
+/// run continues from the bytes the run before left ([`ZshReadResume`]),
+/// so no part is read twice, and all of them together stay within the
+/// limit of held input.
 #[expect(clippy::too_many_arguments, reason = "zsh bin_read's input loop")]
 fn read_input(
 	ctx: &mut Ctx<'_, '_>,
@@ -638,16 +673,26 @@ fn read_input(
 	raw: bool,
 	timeout_ns: Option<u64>,
 	prompt: Option<&[u8]>,
-) -> Result<(Vec<u8>, bool, bool), Need> {
-	let mut data = Vec::new();
-	let mut part = 0;
+) -> Result<Taken, Need> {
+	let (mut data, mut part) = match ctx.resume.take() {
+		Some(Resume::ZshRead(r)) if r.fd == fd => (r.data, r.part),
+		_ => (Vec::new(), 0),
+	};
 	// The probe stops at the delimiter's last byte; the whole sequence
 	// must end the data.
 	let stop = delim.and_then(|d| d.last().copied());
 	loop {
 		let want = nchars.map(|n| bytes_wanted(&data, n, utf8));
-		let probe = Probe::Input { fd, delim: stop, lines: 1, nchars: want, part, timeout_ns };
-		let answer = match ctx.probe(probe) {
+		let probe = Probe::Input {
+			fd,
+			delim: stop,
+			lines: 1,
+			nchars: want,
+			part,
+			timeout_ns,
+			bash_read: false,
+		};
+		let answer = match ctx.probe_ref(&probe) {
 			Ok(a) => a,
 			Err(need) => {
 				if part == 0
@@ -655,28 +700,34 @@ fn read_input(
 				{
 					ctx.vp.out.push_back(PendingWrite::new(2, p.into()));
 				}
+				ctx.resume = Some(Resume::ZshRead(ZshReadResume { fd, part, data }));
 				return Err(need);
 			},
 		};
-		let ProbeResult::Input { data: d, eof, timed_out } = answer else {
-			return Ok((data, true, false));
+		let (d, eof, timed_out) = match answer {
+			ProbeResult::Input { data: d, eof, timed_out } => (d, *eof, *timed_out),
+			ProbeResult::Bytes(Err(_)) => return Ok(Taken::TooLong),
+			_ => return Ok(Taken::Bytes(data, true, false)),
 		};
-		data.extend_from_slice(&d);
+		if held::check(data.len() + d.len()).is_err() {
+			return Ok(Taken::TooLong);
+		}
+		data.extend_from_slice(d);
 		if timed_out {
-			return Ok((data, true, true));
+			return Ok(Taken::Bytes(data, true, true));
 		}
 		if nchars.is_some_and(|n| bytes_wanted(&data, n, utf8) == 0) {
-			return Ok((data, false, false));
+			return Ok(Taken::Bytes(data, false, false));
 		}
 		let ended = delim.filter(|dl| !dl.is_empty() && data.ends_with(dl));
 		if let Some(dl) = ended {
 			let before = head(&data, data.len() - dl.len());
 			let run = before.iter().rev().take_while(|&&c| c == b'\\').count();
 			if raw || run % 2 == 0 {
-				return Ok((data, false, false));
+				return Ok(Taken::Bytes(data, false, false));
 			}
 		} else if eof {
-			return Ok((data, true, false));
+			return Ok(Taken::Bytes(data, true, false));
 		}
 		part += 1;
 	}
@@ -945,9 +996,16 @@ pub fn read(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 				prompt.as_deref(),
 			)?;
 			jobctl::end_cbreak(ctx.k, ctx.cx);
+			let Some(r) = taken(ctx, tty_fd, r) else {
+				return done(1);
+			};
 			r
 		} else {
-			read_input(ctx, fd, None, Some(nchars), cs.utf8, true, timeout_ns, prompt.as_deref())?
+			let r = read_input(ctx, fd, None, Some(nchars), cs.utf8, true, timeout_ns, prompt.as_deref())?;
+			let Some(r) = taken(ctx, fd, r) else {
+				return done(1);
+			};
+			r
 		};
 		if timed_out && data.is_empty() {
 			return done(if ops.isset(b'q') { 2 } else { 1 });
@@ -970,9 +1028,14 @@ pub fn read(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		}
 		return done(status);
 	}
-	let (data, _, timed_out) = match &zbuf {
-		Some(z) => (z.to_vec(), true, false),
-		None => read_input(ctx, fd, Some(&delim), None, cs.utf8, raw, timeout_ns, prompt.as_deref())?,
+	let (data, _, timed_out) = if let Some(z) = &zbuf {
+		(z.to_vec(), true, false)
+	} else {
+		let r = read_input(ctx, fd, Some(&delim), None, cs.utf8, raw, timeout_ns, prompt.as_deref())?;
+		let Some(r) = taken(ctx, fd, r) else {
+			return done(1);
+		};
+		r
 	};
 	if timed_out && data.is_empty() {
 		return done(1);

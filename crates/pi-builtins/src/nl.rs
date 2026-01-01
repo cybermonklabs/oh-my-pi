@@ -603,7 +603,8 @@ impl<'s> Numberer<'s> {
 				return Err(Stop::Cancelled);
 			}
 			self.line.clear();
-			if input.read_until(b'\n', &mut self.line).map_err(Stop::read)? == 0 {
+			// One line is input held: past the limit the read fails.
+			if crate::held::read_until(input, b'\n', &mut self.line).map_err(Stop::read)? == 0 {
 				return Ok(());
 			}
 			// Like GNU, complete a final line that lacks its newline.
