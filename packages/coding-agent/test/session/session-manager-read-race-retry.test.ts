@@ -13,6 +13,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import { assertStoredSessionRange } from "@oh-my-pi/pi-coding-agent/session/session-entry-ranges";
+import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { type ColdStoreStats, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -58,11 +59,12 @@ function fileMissing(file: string): Error {
  *
  * A stream from a byte past the start is a resume's suffix probe, a window
  * read back from the end to find the newest compaction
- * (`SessionManager.#readTranscriptTail`): it counts in `probes`, apart from
- * the load's `passes`, and `probeRaced` names the probes raced as above. A
- * resume reads those windows only from a storage that also reads an exact
- * stored range (`readBytesRange`, `canReadSessionTail`): this one reads the
- * same stored bytes its streams read, unraced and uncounted.
+ * (`SessionManager.#readTranscriptTail`, a `readChunksWithHead` that gives the
+ * head of the version it reads first): it counts in `probes`, apart from the
+ * load's `passes`, and `probeRaced` names the probes raced as above. A resume
+ * reads those windows only from a storage that also reads an exact stored
+ * range (`readBytesRange`, `canReadSessionTail`): this one reads the same
+ * stored bytes its streams read, unraced and uncounted.
  */
 class RacedStorage extends MemorySessionStorage {
 	passes = 0;
@@ -84,24 +86,39 @@ class RacedStorage extends MemorySessionStorage {
 		return Buffer.from(super.readTextSync(path), "utf8");
 	}
 
-	/** Both views read the stored text, which holds its own title; the stored view takes a limit. */
-	async *readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncGenerator<Uint8Array> {
-		// A probe: its own count and race rule. A load pass: the pass's.
-		let raced: boolean;
+	/** A probe (a stream from past the start) counts and races as a probe; any other stream as a load pass. */
+	#raced(fromByte: number): boolean {
 		if (fromByte > 0) {
+			// Counted first: an optional call skips its arguments when there is no rule.
 			const probe = ++this.probes;
-			raced = this.probeRaced?.(probe) ?? false;
-		} else {
-			const pass = ++this.passes;
-			this.onPass?.(pass);
-			raced = this.raced(pass);
+			return this.probeRaced?.(probe) ?? false;
 		}
-		const end = view === "stored" && maxBytes !== undefined ? fromByte + maxBytes : undefined;
-		const bytes = this.#storedBytes(path).subarray(fromByte, end);
+		const pass = ++this.passes;
+		this.onPass?.(pass);
+		return this.raced(pass);
+	}
+
+	/** `bytes` 1 MiB at a time, failing after the first chunk when `raced`. */
+	async *#windows(path: string, bytes: Buffer, raced: boolean): AsyncGenerator<Uint8Array> {
 		for (let start = 0; start < bytes.byteLength; start += MiB) {
 			if (start > 0 && raced) throw this.conflict ? await this.conflict(path) : new SessionReadConflictError(path);
 			yield bytes.subarray(start, start + MiB);
 		}
+	}
+
+	/** Both views read the stored text, which holds its own title; the stored view takes a limit. */
+	async *readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncGenerator<Uint8Array> {
+		const raced = this.#raced(fromByte);
+		const end = view === "stored" && maxBytes !== undefined ? fromByte + maxBytes : undefined;
+		yield* this.#windows(path, this.#storedBytes(path).subarray(fromByte, end), raced);
+	}
+
+	/** A resume's read of a cut: one version's first `headBytes` bytes, then its bytes from `fromByte`, as a probe. */
+	async *readChunksWithHead(path: string, fromByte: number, headBytes: number): AsyncGenerator<SessionStorageChunk> {
+		const raced = this.#raced(fromByte);
+		const stored = this.#storedBytes(path);
+		yield { title: undefined, head: stored.subarray(0, headBytes) };
+		yield* this.#windows(path, stored.subarray(fromByte), raced);
 	}
 
 	/** Only `[start, start + bytes)` of the stored bytes, fewer past their end, as file storage reads a range. */
@@ -189,6 +206,13 @@ function deleteMidReadWithEnoent(storage: RacedStorage): void {
  */
 const BODY_PROBES = 2;
 
+/**
+ * The streams a load on this storage makes after its read, before the session is adopted: a store that names no
+ * revision (this one) re-reads what it read before it adopts it, to tell whether it still holds that read
+ * (`SessionManager.#snapshotHeld`), and the check of a whole read is one more stream from the start.
+ */
+const ADOPTION_CHECK_PASSES = 1;
+
 describe("a session manager's load that a full rewrite races", () => {
 	/** Each entry `manager` holds, as its type and the length of its data. */
 	function held(manager: SessionManager): unknown[] {
@@ -211,7 +235,14 @@ describe("a session manager's load that a full rewrite races", () => {
 			passes: storage.passes,
 			probes: storage.probes,
 			wholeReads: wholeReads(),
-		}).toEqual({ held: [["custom", 9 * MiB]], sessionId: "raced", passes: 2, probes: BODY_PROBES, wholeReads: 0 });
+		}).toEqual({
+			held: [["custom", 9 * MiB]],
+			sessionId: "raced",
+			// The raced pass and its one retry, then the check before the adoption.
+			passes: 2 + ADOPTION_CHECK_PASSES,
+			probes: BODY_PROBES,
+			wholeReads: 0,
+		});
 	}, 30_000);
 
 	it("opens the session after a race on a header probe that reads past its first chunk", async () => {
@@ -257,7 +288,7 @@ describe("a session manager's load that a full rewrite races", () => {
 		}).toEqual({
 			held: [["custom", 9 * MiB]],
 			sessionId: "raced",
-			passes: RACED_READ_RETRIES + 1,
+			passes: RACED_READ_RETRIES + 1 + ADOPTION_CHECK_PASSES,
 			probes: BODY_PROBES,
 			wholeReads: 0,
 		});
@@ -305,12 +336,17 @@ describe("a session manager's load that a full rewrite races", () => {
 		expect({
 			closed,
 			stats: stats(manager.coldStoreStats()),
+			unracedPasses: unraced.storage.passes,
 			passes: storage.passes,
 			probes: storage.probes,
 		}).toEqual({
 			closed: 1,
 			stats: stats(whole.coldStoreStats()),
-			passes: 2,
+			// The unraced open's own passes, its read and the check before its adoption: a read added to every load
+			// fails here, which the count of the raced open beside it cannot tell.
+			unracedPasses: 1 + ADOPTION_CHECK_PASSES,
+			// The race costs one retry: the unraced open's passes (its read and its check) and one more.
+			passes: unraced.storage.passes + 1,
 			probes: BODY_PROBES,
 		});
 	}, 30_000);
@@ -332,7 +368,12 @@ describe("a session manager's load that a full rewrite races", () => {
 			ids: manager.getEntries().map(entry => entry.id),
 			passes: storage.passes,
 			probes: storage.probes,
-		}).toEqual({ sessionId: "rewritten", ids: ["rewritten-entry"], passes: 1, probes: BODY_PROBES });
+		}).toEqual({
+			sessionId: "rewritten",
+			ids: ["rewritten-entry"],
+			passes: 1 + ADOPTION_CHECK_PASSES,
+			probes: BODY_PROBES,
+		});
 	}, 30_000);
 
 	it("reads again from the first window when a full write races the resume's suffix probe, and loads the new body", async () => {
@@ -359,7 +400,7 @@ describe("a session manager's load that a full rewrite races", () => {
 		}).toEqual({
 			sessionId: "rewritten",
 			ids: ["rewritten-entry"],
-			passes: 1,
+			passes: 1 + ADOPTION_CHECK_PASSES,
 			// The raced pair of windows, then the pair over the new body (8 MiB, which also takes 512 KiB and 2 MiB).
 			probes: 2 * BODY_PROBES,
 			wholeReads: 0,

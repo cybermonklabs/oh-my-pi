@@ -687,9 +687,10 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 								name: item.name,
 								took,
 								// The tail from the cut and one window, the parts the window's start and the cut fall in, and
-								// the header's slice.
-								bytesWithinTailAndWindow: bytes <= tail + window + 2 * PART_BYTES + 8 * KiB,
-								rowsWithinTailAndWindow: rows <= Math.ceil((tail + window) / PART_BYTES) + 4,
+								// the header's slice, read twice: a store that names no revision reads them again before it
+								// adopts the session, to tell whether it still holds that read (SessionManager.#snapshotHeld).
+								bytesWithinTailAndWindow: bytes <= 2 * (tail + window + 2 * PART_BYTES + 8 * KiB),
+								rowsWithinTailAndWindow: rows <= 2 * (Math.ceil((tail + window) / PART_BYTES) + 4),
 								loaded: manager.isHistoryLoaded(),
 								// Every entry from the cut on is held; the accessors that list entries meet the fence.
 								entriesFromCut: shapeOf(fromCut.flatMap(entry => manager.getEntry(entry.id) ?? [])),

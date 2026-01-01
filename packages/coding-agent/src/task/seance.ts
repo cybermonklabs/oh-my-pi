@@ -40,6 +40,23 @@ export interface RestoredSeanceSession {
 	toolNames: string[];
 }
 
+/**
+ * The model a parked seance saved is not one this process can use now: not in the model registry, or with no auth
+ * configured for it. That can change (a catalog refresh, a login), so it is no answer about the seance: a revive may
+ * be tried again, and a reclaim of its id keeps it.
+ */
+export class SeanceModelUnavailableError extends Error {
+	readonly modelPattern: string;
+
+	constructor(modelPattern: string) {
+		super(
+			`The model ${JSON.stringify(modelPattern)} this seance was started with is not available now; revive it again once that model is configured.`,
+		);
+		this.name = "SeanceModelUnavailableError";
+		this.modelPattern = modelPattern;
+	}
+}
+
 export function isBundledSeance(agent: AgentDefinition): boolean {
 	return agent.name === SEANCE_AGENT_NAME && agent.source === "bundled";
 }
@@ -297,6 +314,11 @@ export async function prepareSeance(context: {
 	};
 }
 
+/**
+ * The read-only session a parked seance restores from its saved contract, or `undefined` for a contract that is not a
+ * seance's (the contract says it cannot come back). A valid contract whose saved model this process cannot resolve
+ * now rejects with {@link SeanceModelUnavailableError}, which is no answer either way.
+ */
 export async function restoreSeanceSession(context: {
 	init: PersistedSessionInit;
 	cwd: string;
@@ -328,7 +350,7 @@ export async function restoreSeanceSession(context: {
 	}
 	const modelPattern = init.resolvedModel.trim();
 	await modelRegistry.awaitBackgroundRefresh().catch(() => {});
-	if (!resolveSessionModelSelector(modelRegistry, modelPattern)) return undefined;
+	if (!resolveSessionModelSelector(modelRegistry, modelPattern)) throw new SeanceModelUnavailableError(modelPattern);
 	return {
 		cwd,
 		modelPattern,

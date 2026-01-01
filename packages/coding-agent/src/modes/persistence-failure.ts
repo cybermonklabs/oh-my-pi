@@ -105,6 +105,9 @@ export function formatPersistenceNotice(notice: SessionPersistenceNotice): strin
 			break;
 		case "replaced":
 			message = `Session ${from} changed on disk and no longer reads as this session; it is left untouched and this session now saves to ${to}.`;
+			if (notice.notKept) {
+				message += ` The ${notice.notKept.entries} entries before its newest compaction are not in ${to}: the changed file no longer proves they are this session's, so ${to} starts at that compaction's summary.`;
+			}
 			break;
 		case "contested":
 			message = `Another program kept writing to session ${from}; it is left to that writer and this session now saves to ${to}.`;

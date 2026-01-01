@@ -185,7 +185,7 @@ function todoPhasesFingerprint(phases: readonly TodoPhase[]): string {
 }
 
 /** Identify the latest durable canonical todo snapshot on the active branch. */
-export function getLatestTodoSnapshotIdentity(entries: SessionEntry[]): TodoSnapshotIdentity | undefined {
+export function getLatestTodoSnapshotIdentity(entries: readonly SessionEntry[]): TodoSnapshotIdentity | undefined {
 	let latest: TodoPhase[] | undefined;
 	let sourceEntryId: string | undefined;
 	for (let i = entries.length - 1; i >= 0; i--) {
@@ -217,7 +217,7 @@ function hudChoiceOf(entry: SessionEntry, snapshot: TodoSnapshotIdentity): TodoH
  * walk stops there and reads no older one (each kept in the cold store).
  */
 export function getTodoHudVisibility(
-	entries: SessionEntry[],
+	entries: readonly SessionEntry[],
 	phases: readonly TodoPhase[],
 ): TodoHudVisibility | undefined {
 	const snapshot = getLatestTodoSnapshotIdentity(entries);
@@ -231,15 +231,41 @@ export function getTodoHudVisibility(
 	return undefined;
 }
 
+/**
+ * What the to-do HUD reads for the phases it shows: the snapshot a HUD choice for them names, and the choice recorded
+ * for it. {@link todoReducer} answers it from a session's stored state, so a session a resume read from its newest
+ * compaction on reads it without the entries before the cut.
+ */
+export interface TodoHudReading {
+	/** The newest canonical snapshot on the branch, when the phases read are its list ({@link getLatestTodoSnapshotIdentity}). */
+	snapshot: TodoSnapshotIdentity | undefined;
+	/** {@link getTodoHudVisibility} for the phases read. */
+	hud: TodoHudVisibility | undefined;
+}
+
+/** {@link TodoHudReading} of `phases` on the branch `entries`, read from every entry of the branch. */
+export function todoHudReadingOf(entries: readonly SessionEntry[], phases: readonly TodoPhase[]): TodoHudReading {
+	const snapshot = getLatestTodoSnapshotIdentity(entries);
+	return snapshot?.fingerprint === todoPhasesFingerprint(phases)
+		? { snapshot, hud: getTodoHudVisibility(entries, phases) }
+		: { snapshot: undefined, hud: undefined };
+}
+
+/** The HUD choice `visibility` for the snapshot `reading` names, as a `todo_hud_state` entry records it. */
+export function todoHudStateDataOf(
+	reading: TodoHudReading,
+	visibility: TodoHudVisibility,
+): TodoHudStateEntryData | undefined {
+	return reading.snapshot ? { ...reading.snapshot, visibility } : undefined;
+}
+
 /** Build persisted HUD metadata only for phases matching the latest durable canonical snapshot. */
 export function createTodoHudStateData(
-	entries: SessionEntry[],
+	entries: readonly SessionEntry[],
 	phases: readonly TodoPhase[],
 	visibility: TodoHudVisibility,
 ): TodoHudStateEntryData | undefined {
-	const snapshot = getLatestTodoSnapshotIdentity(entries);
-	if (!snapshot || snapshot.fingerprint !== todoPhasesFingerprint(phases)) return undefined;
-	return { ...snapshot, visibility };
+	return todoHudStateDataOf(todoHudReadingOf(entries, phases), visibility);
 }
 
 export function getLatestTodoPhasesFromEntries(entries: SessionEntry[]): TodoPhase[] {
@@ -263,12 +289,10 @@ export interface TodoState {
 	later?: SessionEntry[];
 }
 
-/** What a resume restores of the to-do list: its phases, and the HUD choice for phases a caller holds. */
-export interface TodoAnswer {
+/** What a resume restores of the to-do list: its phases, and the HUD reading for phases a caller holds. */
+export interface TodoAnswer extends TodoHudReading {
 	/** {@link getLatestTodoPhasesFromEntries}. */
 	phases: TodoPhase[];
-	/** {@link getTodoHudVisibility} for the phases the read names, else for {@link phases}. */
-	hud: TodoHudVisibility | undefined;
 }
 
 /** Whether `entry` may be a to-do snapshot or HUD choice, by the fields a cold entry keeps in memory. */
@@ -320,8 +344,11 @@ export const todoReducer: SessionReducer<TodoState, TodoAnswer, readonly TodoPha
 	read(state, _now, held) {
 		const { snapshot, hud } = resolvedTodo(state);
 		const phases = snapshot ? clonePhases(snapshot.phases) : [];
-		const fingerprint = todoPhasesFingerprint(held ?? phases);
-		return { phases, hud: snapshot?.fingerprint === fingerprint ? hud : undefined };
+		// The HUD reading is for the phases the read names, else for the list restored.
+		if (snapshot?.fingerprint !== todoPhasesFingerprint(held ?? phases)) {
+			return { phases, snapshot: undefined, hud: undefined };
+		}
+		return { phases, snapshot: { sourceEntryId: snapshot.sourceEntryId, fingerprint: snapshot.fingerprint }, hud };
 	},
 	validate: (state): state is TodoState =>
 		isRecord(state) &&
