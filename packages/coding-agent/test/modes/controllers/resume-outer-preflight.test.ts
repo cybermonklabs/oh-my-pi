@@ -1,16 +1,8 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import * as core from "@oh-my-pi/pi-agent-core";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { createTools, type Tool } from "@oh-my-pi/pi-coding-agent/tools";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { createMode, surfaceOf, writeTarget } from "../../helpers/interactive-transition-mode";
 
 beforeAll(async () => {
 	await initTheme();
@@ -19,57 +11,6 @@ beforeAll(async () => {
 afterEach(() => {
 	vi.restoreAllMocks();
 });
-
-async function createMode(opts: { flushFails?: boolean } = {}): Promise<{
-	mode: InteractiveMode;
-	session: AgentSession;
-	cleanup: () => Promise<void>;
-}> {
-	resetSettingsForTest();
-	const tempDir = TempDir.createSync("@pi-resume-outer-");
-	await Settings.init({ inMemory: true, cwd: tempDir.path() });
-	const settings = Settings.isolated({ "compaction.enabled": false });
-
-	const authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-	const modelRegistry = new ModelRegistry(authStorage);
-	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-
-	const initialTools = await createTools(
-		{ cwd: tempDir.path(), hasUI: false, getSessionFile: () => null, getSessionSpawns: () => "*", settings },
-		["read"],
-	);
-	const toolRegistry = new Map<string, Tool>(initialTools.map(tool => [tool.name, tool] as const));
-	const session = new AgentSession({
-		agent: new core.Agent({
-			initialState: { model, systemPrompt: ["Test"], tools: initialTools, messages: [] },
-		}),
-		sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-		settings,
-		modelRegistry,
-		toolRegistry,
-		rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
-	});
-	const mode = new InteractiveMode(session, "test");
-	vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
-	vi.spyOn(mode, "ensureLoadingAnimation").mockImplementation(() => {});
-	mode.ui.requestRender = vi.fn();
-
-	// Make settings.flush fail or succeed as configured.
-	vi.spyOn(mode.settings, "flush").mockImplementation(async () => {
-		if (opts.flushFails) throw new Error("disk full");
-	});
-
-	return {
-		mode,
-		session,
-		cleanup: async () => {
-			resetSettingsForTest();
-			authStorage.close();
-			await tempDir.remove();
-		},
-	};
-}
 
 describe("InteractiveMode.handleResumeSession outer preflight flush", () => {
 	it("aborts before disposing controllers or resetting observers when flush fails", async () => {
@@ -129,6 +70,41 @@ describe("/resume <id> switch failures", () => {
 				"Could not restore model missing-provider/missing-model. Use --model to choose a model, or add a retry.fallbackChains key that maps the old selector to the new one.",
 			);
 			expect(session.sessionFile).toBe(previousFile);
+		} finally {
+			await cleanup();
+		}
+	});
+
+	// The switch commits, then a host callback it runs after the commit throws: the session is on the target, so the
+	// user is shown the target's transcript and told both that the session changed and what failed.
+	it("re-renders the target and names the move and the failure when a host callback throws after the switch committed", async () => {
+		const { mode, session, cleanup } = await createMode({ modelFallback: true });
+		try {
+			const target = await writeTarget(session, "fallback-target", "anthropic/missing-model-for-resume");
+			// A host that takes the fallback warning and then throws, as an SDK host's callback may.
+			const switchSession = session.switchSession.bind(session);
+			vi.spyOn(session, "switchSession").mockImplementation((sessionPath, options) =>
+				switchSession(sessionPath, {
+					...options,
+					onModelFallback: warning => {
+						options?.onModelFallback?.(warning);
+						throw new Error("the host's fallback callback failed");
+					},
+				}),
+			);
+			const seen = surfaceOf(mode, session);
+
+			expect(await executeBuiltinSlashCommand("/resume fallback-target", { ctx: mode })).toBe(true);
+
+			expect({ sessionFile: session.sessionFile, seen }).toEqual({
+				sessionFile: target,
+				seen: [
+					`render: ${target}`,
+					"status: Resumed session",
+					"warning: Could not restore model anthropic/missing-model-for-resume. Using anthropic/claude-sonnet-4-5",
+					"error: Switched to session fallback-target, but finishing the switch failed: the host's fallback callback failed",
+				],
+			});
 		} finally {
 			await cleanup();
 		}

@@ -165,7 +165,8 @@ export class RpcSubagentRegistry {
 		this.#changeListeners.clear();
 	}
 
-	clear(): void {
+	/** Clears the roster and, if provided, reports each listener failure before notifying the next listener. */
+	clear(onListenerError?: (error: unknown) => void): void {
 		for (const subagentId of this.#subagents.keys()) {
 			addPruned(this.#staleSubagentIds, subagentId, MAX_RETAINED_TRANSCRIPT_REFERENCES);
 		}
@@ -174,7 +175,7 @@ export class RpcSubagentRegistry {
 		}
 		this.#subagents.clear();
 		this.#transcriptSessionFilesBySubagentId.clear();
-		this.#notifyChange();
+		this.#notifyChange(onListenerError);
 	}
 
 	/**
@@ -187,8 +188,15 @@ export class RpcSubagentRegistry {
 		return () => this.#changeListeners.delete(listener);
 	}
 
-	#notifyChange(): void {
-		for (const listener of this.#changeListeners) listener();
+	#notifyChange(onListenerError?: (error: unknown) => void): void {
+		for (const listener of this.#changeListeners) {
+			try {
+				listener();
+			} catch (error) {
+				if (!onListenerError) throw error;
+				onListenerError(error);
+			}
+		}
 	}
 
 	setSubscriptionLevel(level: RpcSubagentSubscriptionLevel): void {

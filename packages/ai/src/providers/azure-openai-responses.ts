@@ -12,6 +12,7 @@ import type {
 } from "../types";
 import { resolveCacheRetention } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { refusedDispatch } from "../utils/dispatch-hold";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -190,6 +191,8 @@ const streamAzureOpenAIResponsesOnce = (
 					firstEventBudgetLeftMs = requestGuard.remaining() ?? firstEventTimeoutMs;
 					break;
 				} catch (error) {
+					// A dispatch hold's refusal sent nothing, and no fallback below sends it again.
+					if (refusedDispatch(error)) throw error;
 					const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
 					const reasoningEffortFallback: OpenAIReasoningEffortFallback | undefined = !requestSignal.aborted
 						? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, params)

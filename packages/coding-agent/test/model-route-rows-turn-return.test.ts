@@ -8,8 +8,16 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import { Effort } from "@oh-my-pi/pi-ai";
+import type {
+	Agent,
+	AgentBeforeModelCall,
+	AgentModelCall,
+	AgentPreModelCallResult,
+	AgentPreModelCallTake,
+	AgentTool,
+} from "@oh-my-pi/pi-agent-core";
+import { type Context, Effort } from "@oh-my-pi/pi-ai";
+import { assertModelCallAllowed, runInModelCallScope } from "@oh-my-pi/pi-ai/model-call-guard";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { AgentSession, RouteHolds } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -1411,6 +1419,340 @@ describe("c-agents: every agent the router serves, and a stopped session", () =>
 	});
 });
 
+/** What `gate` answers for `call`; a gate may also return nothing, which the loop reads as no stop. */
+async function answerOf(
+	gate: AgentBeforeModelCall,
+	context: Context,
+	signal: AbortSignal | undefined,
+	call: AgentModelCall,
+): Promise<AgentPreModelCallResult> {
+	return (await gate(context, signal, call)) as AgentPreModelCallResult;
+}
+
+/**
+ * Wraps each gate the session adds to `agent` (`Agent.addBeforeModelCall`, while the session is built) with `wrap`, so
+ * a row changes what the return's gate answers with no rewrite of the session's source. Returns the number wrapped.
+ */
+function wrapSessionGates(agent: Agent, wrap: (gate: AgentBeforeModelCall) => AgentBeforeModelCall): () => number {
+	let wrapped = 0;
+	const add = agent.addBeforeModelCall.bind(agent);
+	vi.spyOn(agent, "addBeforeModelCall").mockImplementation(gate => {
+		wrapped++;
+		return add(wrap(gate));
+	});
+	return () => wrapped;
+}
+
+describe("the return's stop at run time, with the session's gate wrapped before the session is built", () => {
+	/**
+	 * The live row "a real failure of the requested model, then healthy fallback work", the session's gates wrapped
+	 * with `wrap`: an uncapped session adds one, the return's. Sol answers `solTools` tool turns, then text.
+	 */
+	function wrappedReturn(wrap: (gate: AgentBeforeModelCall) => AgentBeforeModelCall, solTools = 2) {
+		const executed: number[] = [];
+		let wrapped = (): number => 0;
+		const ended: boolean[] = [];
+		const session = rows.session({
+			model: rows.opus,
+			chains: OPUS_TO_SOL,
+			maxRetries: 0,
+			// The first call stays inside Opus's two-minute cooldown, the second passes its end.
+			tools: [
+				advanceTool(
+					call => (call === 1 ? Date.now() + 30_000 : (rows.coolingUntil(OPUS_ROUTE) ?? Date.now()) + 1_000),
+					executed,
+				),
+			],
+			answer: (model, attempt) => {
+				if (routeOf(model) === OPUS_ROUTE)
+					return attempt === 1 ? overloadedFor(2 * MINUTE_MS) : { content: ["back on Opus"] };
+				return attempt <= solTools ? ADVANCE : { content: ["answered by Sol"] };
+			},
+			beforeSession: agent => {
+				wrapped = wrapSessionGates(agent, wrap);
+				// The return commits by ending the run at this turn: each commit is one call.
+				const endRunAfterTurn = agent.endRunAfterTurn.bind(agent);
+				vi.spyOn(agent, "endRunAfterTurn").mockImplementation(() => {
+					const end = endRunAfterTurn();
+					ended.push(end);
+					return end;
+				});
+			},
+		});
+		return { ...session, executed, wrapped: () => wrapped(), ended };
+	}
+
+	it.each([
+		{ label: "returned at the next boundary", replay: true },
+		{ label: "control: discarded", replay: false },
+	])(
+		"a stop the return made at one boundary and $label on the same route moves no request off Sol",
+		async ({ replay }) => {
+			let earlier: AgentPreModelCallResult;
+			let earlierCall: AgentModelCall | undefined;
+			const replays: Array<{ distinct: boolean; sameRoute: boolean }> = [];
+			const { live, requests, executed, wrapped } = wrappedReturn(
+				gate => async (context, signal, call) => {
+					if (!call.turnBoundary) return undefined;
+					if (earlier && earlierCall) {
+						replays.push({
+							distinct: call !== earlierCall,
+							sameRoute: routeOf(call.model) === routeOf(earlierCall.model),
+						});
+						return replay ? earlier : undefined;
+					}
+					// Asked with its hold taken away, so the loop does not take the stop now: the row keeps it.
+					const stop = await answerOf(gate, context, signal, { ...call, hold: () => {} });
+					if (stop) {
+						earlier = stop;
+						earlierCall = call;
+					}
+					return undefined;
+				},
+				3,
+			);
+
+			await turn(live, "Fail on Opus, then work on Sol");
+
+			expect(wrapped()).toBe(1);
+			// Made at the boundary that passed Opus's cooldown, given again (or not) at the next one, on Sol both times.
+			expect(replays).toEqual([{ distinct: true, sameRoute: true }]);
+			expect(routesOf(requests)).toEqual([OPUS_ROUTE, SOL_ROUTE, SOL_ROUTE, SOL_ROUTE, SOL_ROUTE]);
+			expect(requests.map(request => request.run)).toEqual([1, 2, 2, 2, 2]);
+			expect(executed).toEqual([1, 2, 3]);
+			expect(lastReplyText(live)).toBe("answered by Sol");
+		},
+	);
+
+	it("the return's stop refuses each request it was not made for, and the loop then takes it for its own", async () => {
+		const answers: AgentPreModelCallTake[][] = [];
+		const { live, requests, wrapped } = wrappedReturn(gate => async (context, signal, call) => {
+			const stop = await answerOf(gate, context, signal, call);
+			if (stop?.accept) {
+				answers.push([
+					// The same request opening no turn; the same request on the requested model's route; another request.
+					stop.accept({ ...call, turnBoundary: false }),
+					stop.accept({ ...call, model: rows.opus }),
+					stop.accept({ model: call.model, turnBoundary: true, request: Symbol("another request") }),
+				]);
+			}
+			return stop;
+		});
+
+		await turn(live, "Fail on Opus, then work on Sol");
+
+		expect(wrapped()).toBe(1);
+		expect(answers).toEqual([[false, false, false]]);
+		expect(routesOf(requests)).toEqual([OPUS_ROUTE, SOL_ROUTE, SOL_ROUTE, OPUS_ROUTE]);
+		expect(lastReplyText(live)).toBe("back on Opus");
+	});
+
+	it("the return's stop asked twice for its own request commits once, and the loop then takes it", async () => {
+		const asked: Array<{ answer: AgentPreModelCallTake; commits: number }> = [];
+		const session = wrappedReturn(gate => async (context, signal, call) => {
+			const stop = await answerOf(gate, context, signal, call);
+			if (stop?.accept) {
+				for (let time = 0; time < 2; time++) {
+					const before = session.ended.length;
+					const answer = stop.accept(call);
+					asked.push({ answer, commits: session.ended.length - before });
+				}
+			}
+			return stop;
+		});
+
+		await turn(session.live, "Fail on Opus, then work on Sol");
+
+		expect(session.wrapped()).toBe(1);
+		expect(asked).toEqual([
+			{ answer: true, commits: 1 },
+			{ answer: true, commits: 0 },
+		]);
+		expect(session.ended).toEqual([true]);
+		expect(routesOf(session.requests)).toEqual([OPUS_ROUTE, SOL_ROUTE, SOL_ROUTE, OPUS_ROUTE]);
+		expect(lastReplyText(session.live)).toBe("back on Opus");
+	});
+
+	/**
+	 * A capped row: Opus cools, Sol works two tool turns, and the boundary after the second passes Opus's cooldown,
+	 * where the return decides its stop. `when` reaches the cap: once the return decided its stop (between the decision
+	 * and the loop's `accept`), or while its router reads Opus's key (before the return reads the cap again).
+	 */
+	async function cappedReturn(
+		capFromStart: boolean,
+		when: "never" | "after the decision" | "while the router answers",
+	) {
+		const start = Date.now();
+		clockAt(start);
+		const until = start + 10 * MINUTE_MS;
+		rows.registry.suppressSelector(OPUS_ROUTE, until, "error: 503 Service Unavailable");
+		const cap = capGate(capFromStart);
+		const executed: number[] = [];
+		let decided = 0;
+		let keyReads = 0;
+		const getApiKey = rows.registry.getApiKey.bind(rows.registry);
+		vi.spyOn(rows.registry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+			if (model.provider === "anthropic" && executed.length === 2) {
+				keyReads++;
+				if (when === "while the router answers") cap.reach();
+			}
+			return getApiKey(model, sessionId, options);
+		});
+		const { live, requests, calls } = rows.session({
+			model: rows.opus,
+			chains: OPUS_TO_SOL,
+			tools: [advanceTool(call => (call === 1 ? start + 5 * MINUTE_MS : until + MINUTE_MS), executed)],
+			answer: (model, attempt) =>
+				routeOf(model) === SOL_ROUTE
+					? attempt <= 2
+						? ADVANCE
+						: { content: ["Sol over the cap"] }
+					: { content: ["Opus"] },
+			extra: { costGate: cap.api },
+			beforeSession: agent => {
+				wrapSessionGates(agent, gate => async (context, signal, call) => {
+					const stop = await answerOf(gate, context, signal, call);
+					if (stop?.accept) {
+						decided++;
+						if (when === "after the decision") cap.reach();
+					}
+					return stop;
+				});
+			},
+		});
+		await turn(live, "Work until the cap");
+		await live.waitForIdle();
+		return {
+			routes: routesOf(requests),
+			// The requests the stream function was asked for: a gate's stop asks none, the model-call checkpoint's hold
+			// one that sends nothing.
+			asked: [...calls],
+			decided,
+			reads: keyReads > 0,
+			executed,
+			refused: live.costCapRefusal?.message,
+		};
+	}
+
+	it("control: the capped row's session with no cap reached returns to Opus (Sol, Sol, Opus)", async () => {
+		expect(await cappedReturn(false, "never")).toEqual({
+			routes: [SOL_ROUTE, SOL_ROUTE, OPUS_ROUTE],
+			asked: [SOL_ROUTE, SOL_ROUTE, OPUS_ROUTE],
+			decided: 1,
+			reads: true,
+			executed: [1, 2],
+			refused: undefined,
+		});
+	});
+
+	it.each([
+		{ when: "after the decision", capFromStart: true },
+		{ when: "after the decision", capFromStart: false },
+		{ when: "while the router answers", capFromStart: true },
+		{ when: "while the router answers", capFromStart: false },
+	] as const)(
+		"a cap reached $when, the cap's gate registered first: $capFromStart, stops the request at a gate and reports the cap",
+		async ({ when, capFromStart }) => {
+			expect(await cappedReturn(capFromStart, when)).toEqual({
+				routes: [SOL_ROUTE, SOL_ROUTE],
+				// No third request was asked of the stream function: a gate stopped it, not the model-call checkpoint.
+				asked: [SOL_ROUTE, SOL_ROUTE],
+				// After the decision, the stop was decided; while the router answers, the return answered the cap's stop.
+				decided: when === "after the decision" ? 1 : 0,
+				reads: true,
+				executed: [1, 2],
+				refused: "Cost cap reached (test).",
+			});
+		},
+	);
+
+	/**
+	 * A gate added after the session's own acts on the third request: it reaches the cap, or cools Sol, or neither (the
+	 * controls: no hold, and a 503 from Sol). The session has a fallback route (Sol, then Opus), so a retry, a fallback
+	 * and a cooldown can each be seen when one happens.
+	 */
+	async function laterGateRow(third: "cap" | "cooling" | "none" | "overloaded") {
+		const cap = capGate(true);
+		const executed: number[] = [];
+		const { live, requests, calls } = rows.session({
+			model: rows.sol,
+			chains: SOL_TO_OPUS,
+			tools: [advanceTool(() => undefined, executed)],
+			answer: (model, attempt) =>
+				routeOf(model) !== SOL_ROUTE
+					? { content: ["Opus"] }
+					: attempt <= 2
+						? ADVANCE
+						: third === "overloaded"
+							? overloadedFor(10 * MINUTE_MS)
+							: { content: ["Sol over the cap"] },
+			extra: { costGate: cap.api },
+		});
+		const events = recordRecoveryEvents(live, requests);
+		// Runs after the session's gates (the cap's, then the return's): the cap's gate has passed this request.
+		live.agent.addBeforeModelCall(() => {
+			if (executed.length !== 2 || routeOf(live.agent.state.model!) !== SOL_ROUTE) return undefined;
+			if (third === "cap") cap.reach();
+			if (third === "cooling") rows.registry.suppressSelector(SOL_ROUTE, Date.now() + 10 * MINUTE_MS, "test");
+			return undefined;
+		});
+		await turn(live, "Work until the cap");
+		await live.waitForIdle();
+		const last = lastAssistant(live);
+		return {
+			calls: [...calls],
+			routes: routesOf(requests),
+			executed,
+			refusals: cap.refusals(),
+			events: events.map(event => event.type),
+			solCooling: third === "cooling" ? undefined : rows.coolingUntil(SOL_ROUTE) !== undefined,
+			error: last?.errorMessage,
+			held: last?.heldByModelCallGuard === true,
+			refused: live.costCapRefusal?.message,
+		};
+	}
+
+	it("a gate added after the session's own reaches the cap: the model-call checkpoint holds the request once, with no retry, no fallback and no cooldown", async () => {
+		expect(await laterGateRow("cap")).toEqual({
+			// The stream function was asked for the third request; the checkpoint held it, and no request reached Sol.
+			calls: [SOL_ROUTE, SOL_ROUTE, SOL_ROUTE],
+			routes: [SOL_ROUTE, SOL_ROUTE],
+			executed: [1, 2],
+			// Read with a refusal once: no retry and no fallback asked again.
+			refusals: 1,
+			events: [],
+			solCooling: false,
+			error: "Cost cap reached (test).",
+			held: true,
+			refused: "Cost cap reached (test).",
+		});
+	});
+
+	it("control: with no hold the third request goes out on Sol", async () => {
+		const observed = await laterGateRow("none");
+		expect({ routes: observed.routes, refusals: observed.refusals, events: observed.events }).toEqual({
+			routes: [SOL_ROUTE, SOL_ROUTE, SOL_ROUTE],
+			refusals: 0,
+			events: [],
+		});
+	});
+
+	it("control: a 503 on the third request falls back to Opus, which the row sees", async () => {
+		const observed = await laterGateRow("overloaded");
+		expect(observed.routes.at(-1)).toBe(OPUS_ROUTE);
+		expect(observed.events.length).toBeGreaterThan(0);
+	});
+
+	it("a gate added after the session's own cools Sol: the cooldown guard's hold still falls back to Opus", async () => {
+		const observed = await laterGateRow("cooling");
+		expect({
+			routes: observed.routes,
+			refusals: observed.refusals,
+			fellBack: observed.events.includes("retry_fallback_applied"),
+		}).toEqual({ routes: [SOL_ROUTE, SOL_ROUTE, OPUS_ROUTE], refusals: 0, fellBack: true });
+	});
+});
+
 /**
  * A cost gate the row reaches mid-run: with `capFromStart` the cap is set before the session starts (its gate is
  * registered with the session) and only reached later; without it, no cap is set until it is reached, so the session
@@ -1455,3 +1797,224 @@ function capGate(capFromStart: boolean): { api: CostGateApi; reach: () => void; 
 		refusals: () => refusals,
 	};
 }
+
+/** A cost gate a row reaches mid-run, whose refusal names the spend the way `CostGate.check` writes it. */
+interface SpendCapGate {
+	api: CostGateApi;
+	/** Reach the cap: from here every read of the gate refuses. */
+	reach: () => void;
+	/** Grow the spend, so the cap's next refusal names another amount. */
+	spend: (more: number) => void;
+	/** How often the gate was read with a refusal. */
+	refusals: () => number;
+}
+
+/**
+ * A cap set before the session starts (its gate is registered with the session) and reached mid-run. Its refusal
+ * names the spend, as the real `CostGate.check` does, so once the tree's spend grows a later refusal of the same cap
+ * carries another message than the one a reply already held carries.
+ */
+function spendCapGate(): SpendCapGate {
+	let spent = 0;
+	let refusals = 0;
+	const usd = (amount: number) => `$${amount.toFixed(2)}`;
+	const refusal = (): CostCapRefusal => ({
+		spent,
+		cap: 1,
+		message: `Cost cap reached: this session spent ${usd(spent)} of its ${usd(1)} cap (--max-cost / session.maxCost), so the next model request was not sent.`,
+	});
+	const api: CostGateApi = {
+		get spent() {
+			return spent;
+		},
+		get capped() {
+			return true;
+		},
+		onCapChange: () => () => {},
+		check: () => {
+			if (spent < 1) return undefined;
+			refusals++;
+			return refusal();
+		},
+		admit: () => {
+			if (spent >= 1) throw new Error(refusal().message);
+		},
+		record: () => {},
+		meter: stream => stream,
+	};
+	return {
+		api,
+		reach: () => {
+			spent = 1.02;
+		},
+		spend: more => {
+			spent += more;
+		},
+		refusals: () => refusals,
+	};
+}
+
+/** What the third request of {@link capHoldRow} meets on the requested route. */
+type CapHoldThird = "cap" | "none" | "overloaded" | "cap-then-message-changes" | "cap-then-same-message";
+
+/**
+ * A run whose third request meets `third`: a cap reached at a gate added after the session's own (so the hold falls to
+ * the model-call checkpoint), no cap, or a 503. With either `cap-then-` value another call in the session's own scope
+ * reads the cap after the hold and before turn recovery reads the held reply; with `-message-changes` the tree's spend
+ * grew first, so that refusal names another amount. `requested` is a Fireworks Fast model, whose Standard the catalog
+ * has, or Sol with a fallback chain to Opus: either way a walk off the requested route can be seen when one happens.
+ */
+async function capHoldRow(requested: "fast" | "sol", third: CapHoldThird, settings: Record<string, unknown> = {}) {
+	const model = requested === "fast" ? rows.model("fireworks", "kimi-k3-fast") : rows.sol;
+	const ROUTE = routeOf(model);
+	const OTHER = requested === "fast" ? `fireworks/${model.id.replace(/-fast$/, "")}` : OPUS_ROUTE;
+	const cap = spendCapGate();
+	const executed: number[] = [];
+	const { live, requests, calls } = rows.session({
+		model,
+		chains: requested === "sol" ? SOL_TO_OPUS : {},
+		tools: [advanceTool(() => undefined, executed)],
+		settings,
+		answer: (served, attempt) =>
+			routeOf(served) !== ROUTE
+				? { content: ["other route"] }
+				: attempt <= 2
+					? ADVANCE
+					: third === "overloaded"
+						? OVERLOADED
+						: { content: ["over the cap"] },
+		extra: { costGate: cap.api },
+	});
+	const events = recordRecoveryEvents(live, requests);
+	const scope = live.agent.modelCallScope;
+	if (third === "cap-then-message-changes" || third === "cap-then-same-message") {
+		// Another call in this session's own scope reads the cap after the hold and before turn recovery reads the held
+		// reply: an extension's call on `message_end`, the advisor, an image description. With the spend grown first (a
+		// subagent's reply finished), that refusal names another amount than the one the held reply carries.
+		live.subscribe(event => {
+			if (event.type !== "message_end") return;
+			const message = event.message;
+			if (message.role !== "assistant" || message.heldByModelCallGuard !== true) return;
+			if (third === "cap-then-message-changes") cap.spend(0.05);
+			try {
+				runInModelCallScope(scope, () => assertModelCallAllowed(model));
+			} catch {
+				// The cap refuses this call too: the row only needs the refusal recorded.
+			}
+		});
+	}
+	// Runs after the session's gates (the cap's, then the return's): the cap's gate has passed this request.
+	live.agent.addBeforeModelCall(() => {
+		if (executed.length !== 2 || routeOf(live.agent.state.model!) !== ROUTE) return undefined;
+		if (third !== "none" && third !== "overloaded") cap.reach();
+		return undefined;
+	});
+	await turn(live, "Work until the cap");
+	await live.waitForIdle();
+	const last = lastAssistant(live);
+	return {
+		route: ROUTE,
+		other: OTHER,
+		// The requests the stream function was asked for: the checkpoint's hold asks for one that sends nothing.
+		calls: [...calls],
+		routes: routesOf(requests),
+		executed,
+		refusals: cap.refusals(),
+		events: events.map(event => event.type),
+		requestedCooling: rows.isCooling(ROUTE),
+		model: live.model ? routeOf(live.model) : undefined,
+		held: last?.heldByModelCallGuard === true,
+		error: last?.errorMessage,
+		refused: live.costCapRefusal?.message,
+	};
+}
+
+/**
+ * The row above holds the third request of a Sol session at the model-call checkpoint and asserts no retry, no
+ * fallback and no cooldown. Two more paths reach the same hold. A Fireworks Fast model takes turn recovery's
+ * "fireworks" step, which runs before the "retryable" step and asks `isFireworksFastFallbackEligible`: a cap hold is
+ * not a router fault, and the Standard model would meet the same cap. And a cap that refused again under another
+ * message between the hold and the moment turn recovery read the held reply is the same hold: the refusal names the
+ * spend, and the tree's spend grows while a subagent's reply finishes.
+ */
+describe("a cost-cap hold on a Fireworks Fast model, and after a later refusal of the same cap", () => {
+	it("control: Fast with no cap reached sends three requests on Fast", async () => {
+		const observed = await capHoldRow("fast", "none");
+		expect({ routes: observed.routes, events: observed.events, refusals: observed.refusals }).toEqual({
+			routes: [observed.route, observed.route, observed.route],
+			events: [],
+			refusals: 0,
+		});
+	});
+
+	it("control: a 503 on Fast's third request walks to Standard, which the row sees", async () => {
+		const observed = await capHoldRow("fast", "overloaded");
+		expect({ last: observed.routes.at(-1), walked: observed.events.length > 0 }).toEqual({
+			last: observed.other,
+			walked: true,
+		});
+	});
+
+	it("control: the same hold on Sol, with a fallback chain to Opus, holds once with no retry and no fallback", async () => {
+		const observed = await capHoldRow("sol", "cap");
+		expect({
+			routes: observed.routes,
+			events: observed.events,
+			refusals: observed.refusals,
+			cooling: observed.requestedCooling,
+			model: observed.model,
+			held: observed.held,
+		}).toEqual({
+			routes: [SOL_ROUTE, SOL_ROUTE],
+			events: [],
+			// Read with a refusal once: no retry and no fallback asked again.
+			refusals: 1,
+			cooling: false,
+			model: SOL_ROUTE,
+			held: true,
+		});
+	});
+
+	it.each([
+		{ label: "retry on", settings: {} },
+		{ label: "retry off", settings: { "retry.enabled": false } },
+	])("A. Fast, $label: a cap hold at the checkpoint does not walk to Standard or cool Fast", async ({ settings }) => {
+		const observed = await capHoldRow("fast", "cap", settings);
+		expect({
+			routes: observed.routes,
+			events: observed.events,
+			refusals: observed.refusals,
+			cooling: observed.requestedCooling,
+			model: observed.model,
+			held: observed.held,
+		}).toEqual({
+			// Two requests on Fast; the third was held, and no request reached Fast or Standard.
+			routes: [observed.route, observed.route],
+			events: [],
+			refusals: 1,
+			cooling: false,
+			model: observed.route,
+			held: true,
+		});
+	});
+
+	it("B control: Sol, another in-scope read of the cap after the hold with the same message: no retry, no fallback", async () => {
+		const observed = await capHoldRow("sol", "cap-then-same-message");
+		expect({
+			routes: observed.routes,
+			events: observed.events,
+			cooling: observed.requestedCooling,
+			model: observed.model,
+		}).toEqual({ routes: [SOL_ROUTE, SOL_ROUTE], events: [], cooling: false, model: SOL_ROUTE });
+	});
+
+	it("B. Sol, the tree's spend grew and another in-scope read refused after the hold: still no retry, no fallback, no cooldown", async () => {
+		const observed = await capHoldRow("sol", "cap-then-message-changes");
+		expect({
+			routes: observed.routes,
+			events: observed.events,
+			cooling: observed.requestedCooling,
+			model: observed.model,
+		}).toEqual({ routes: [SOL_ROUTE, SOL_ROUTE], events: [], cooling: false, model: SOL_ROUTE });
+	});
+});

@@ -2275,6 +2275,32 @@ async function holdsUncopiedMark(storage: SessionStorage, target: string, mark: 
 	}
 }
 
+/** The most of a mark {@link isUncopiedJournalOf} reads: a mark is one JSON line that names one key. */
+const UNCOPIED_MARK_READ_BYTES = 64 * 1024;
+
+/**
+ * Whether `journal` is the empty journal a copy of a session's tree left where it could not copy the journal at
+ * `source` ({@link markUncopiedJournals}): the mark beside it (`<journal>.uncopied`) names `source`. Such a journal
+ * holds no session: it is that copy, pending, and the writer of `source` may fill it.
+ */
+export async function isUncopiedJournalOf(storage: SessionStorage, journal: string, source: string): Promise<boolean> {
+	const sidecar = `${journal}.uncopied`;
+	try {
+		await storage.refresh?.({ paths: [sidecar] });
+		const [body] = await storage.readTextSlices(sidecar, UNCOPIED_MARK_READ_BYTES, 0);
+		const mark = JSON.parse(body) as Partial<UncopiedJournalMark> | null;
+		return (
+			mark?.type === "uncopied-journal" &&
+			mark.cause === "missing-journal" &&
+			typeof mark.source === "string" &&
+			path.resolve(mark.source) === path.resolve(source)
+		);
+	} catch (err) {
+		if (isEnoent(err) || err instanceof SyntaxError) return false;
+		throw err;
+	}
+}
+
 /** Reuse a marker for the same source directory and leave other journals where they are. */
 async function markUnreadDirectory(
 	storage: SessionStorage,

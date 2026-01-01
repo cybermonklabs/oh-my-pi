@@ -112,6 +112,7 @@ function createHost(
 		promptGeneration: () => 0,
 		promptSequence: () => 0,
 		sessionId: () => "test-session",
+		sendFromCommitted: () => Promise.reject(new Error("no request is built in this test")),
 		emitSessionEvent: async () => {},
 		scheduleAgentContinue: () => {},
 		waitForSessionMessagePersistence: async () => {},

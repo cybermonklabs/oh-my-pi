@@ -16,6 +16,8 @@ import {
 	type MnemopiEmbeddingRuntimeOptions,
 	type MnemopiLlmCompletion,
 	type MnemopiLlmRuntimeOptions,
+	type MnemopiRemoteExtraction,
+	type MnemopiSendFetch,
 	type ResolvedMnemopiRuntimeOptions,
 	resolveEmbeddingProvider,
 	withMnemopiRuntimeOptions,
@@ -62,6 +64,10 @@ export interface MnemopiOptions {
 	 * `MnemopiRuntimeOptions.beforeDispatch`.
 	 */
 	readonly beforeDispatch?: DispatchHold;
+	/** See `MnemopiRuntimeOptions.remoteExtraction`. */
+	readonly remoteExtraction?: MnemopiRemoteExtraction;
+	/** See `MnemopiRuntimeOptions.sendFetch`. */
+	readonly sendFetch?: MnemopiSendFetch;
 	/**
 	 * When `false`, skip the embedding-model reconcile (wipe-and-rebuild) on open.
 	 * Read-only / ephemeral consumers (e.g. a stats snapshot) set this so an open
@@ -274,10 +280,19 @@ function resolveRuntimeOptions(options: MnemopiOptions): ResolvedMnemopiRuntimeO
 
 	const debug = options.debug ? true : undefined;
 	const beforeDispatch = options.beforeDispatch;
-	if (embeddings === undefined && llm === undefined && debug === undefined && beforeDispatch === undefined) {
+	const remoteExtraction = options.remoteExtraction;
+	const sendFetch = options.sendFetch;
+	if (
+		embeddings === undefined &&
+		llm === undefined &&
+		debug === undefined &&
+		beforeDispatch === undefined &&
+		remoteExtraction === undefined &&
+		sendFetch === undefined
+	) {
 		return undefined;
 	}
-	return { embeddings, llm, debug, beforeDispatch };
+	return { embeddings, llm, debug, beforeDispatch, remoteExtraction, sendFetch };
 }
 
 let defaultInstance: Mnemopi | null = null;

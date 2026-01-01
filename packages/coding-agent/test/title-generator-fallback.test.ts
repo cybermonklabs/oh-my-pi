@@ -4,6 +4,7 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { generateSessionTitle } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
+import { sessionlessTicket } from "./helpers/send-ticket";
 
 /**
  * A title request goes to the title roles' models in order; a failed one hands on to the next. The title models are
@@ -42,6 +43,7 @@ function titleFor(models: Model<Api>[]) {
 	const [tiny, commit, smol] = models.map(model => `${model.provider}/${model.id}`);
 	return generateSessionTitle(
 		"Investigate the resolver",
+		sessionlessTicket(),
 		{
 			getAvailable: () => models,
 			getApiKey: async () => "test-key",

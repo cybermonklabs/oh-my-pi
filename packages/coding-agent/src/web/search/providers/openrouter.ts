@@ -1,13 +1,16 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
-import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import type { SearchCitation, SearchResponse, SearchSource, SearchUsage } from "../types";
 import { asRecord } from "@oh-my-pi/pi-utils";
+import { noConversation, sendModelRequest } from "../../../session/provider-send";
 import { SearchProviderError } from "../../../web/search/types";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 5;
+
+/** The search request's ticket: it carries the tool call's query, no conversation text. */
+const TICKET = noConversation("web-search-openrouter");
 
 interface OpenRouterUrlCitation {
 	url?: string;
@@ -178,13 +181,15 @@ export async function searchOpenRouterGrounded(params: SearchParams): Promise<Se
 	const response = await withAuth(
 		keyOrResolver,
 		// A model call like any other: each attempt passes the model-call checkpoint, which holds it while a
-		// hold stands on this model and records a refusal it meets (the query is drawn from the conversation).
+		// hold stands on this model and records a refusal it meets (the query is drawn from the conversation). It
+		// goes out through the send point's fetch.
 		apiKey =>
-			guardModelRequest(params.model, async () => {
-				const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
-				const httpResponse = await (params.fetch ?? fetch)(
-					`${params.model.baseUrl.replace(/\/+$/, "")}/chat/completions`,
-					{
+			sendModelRequest(
+				params.model,
+				TICKET,
+				async fetchImpl => {
+					const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
+					const httpResponse = await fetchImpl(`${params.model.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
 						method: "POST",
 						headers: {
 							...configuredHeaders,
@@ -197,30 +202,35 @@ export async function searchOpenRouterGrounded(params: SearchParams): Promise<Se
 							messages: [{ role: "user", content: params.query }],
 						}),
 						signal: withHardTimeout(params.signal, params.timeoutMs),
-					},
-				);
-				if (!httpResponse.ok) {
-					const errorText = await httpResponse.text();
-					const classified = classifyProviderHttpError("openrouter", httpResponse.status, errorText);
-					if (classified) throw classified;
-					throw new SearchProviderError(
-						"openrouter",
-						`OpenRouter web search error (${httpResponse.status}): ${errorText}`,
-						httpResponse.status,
-					);
-				}
-				try {
-					const payload: unknown = await httpResponse.json();
-					if (!isOpenRouterResponse(payload)) {
-						throw new Error("response did not match the expected chat-completion shape");
+					});
+					if (!httpResponse.ok) {
+						const errorText = await httpResponse.text();
+						const classified = classifyProviderHttpError("openrouter", httpResponse.status, errorText);
+						if (classified) throw classified;
+						throw new SearchProviderError(
+							"openrouter",
+							`OpenRouter web search error (${httpResponse.status}): ${errorText}`,
+							httpResponse.status,
+						);
 					}
-					return parseResponse(payload, params.model.id);
-				} catch (error) {
-					if (error instanceof SearchProviderError) throw error;
-					const message = error instanceof Error ? error.message : String(error);
-					throw new SearchProviderError("openrouter", `OpenRouter returned an invalid response: ${message}`, 502);
-				}
-			}),
+					try {
+						const payload: unknown = await httpResponse.json();
+						if (!isOpenRouterResponse(payload)) {
+							throw new Error("response did not match the expected chat-completion shape");
+						}
+						return parseResponse(payload, params.model.id);
+					} catch (error) {
+						if (error instanceof SearchProviderError) throw error;
+						const message = error instanceof Error ? error.message : String(error);
+						throw new SearchProviderError(
+							"openrouter",
+							`OpenRouter returned an invalid response: ${message}`,
+							502,
+						);
+					}
+				},
+				params.fetch,
+			),
 		{
 			signal: params.signal,
 			missingKeyMessage: `OpenRouter credentials not found for selected provider "${params.model.provider}".`,

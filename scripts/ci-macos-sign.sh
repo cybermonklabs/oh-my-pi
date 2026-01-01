@@ -69,6 +69,18 @@ fi
 developer_id=$((${#set_vars[@]} > 0))
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The entitlements of the hardened-runtime signature, in the one form the release test accepts (no comments, see
+# scripts/ci-release-build-binaries.test.ts). They are NOT optional. The binary is a Bun single-file executable, and:
+#   * allow-jit / allow-unsigned-executable-memory: JavaScriptCore JITs at
+#     runtime; the hardened runtime kills JIT (MAP_JIT) pages without these.
+#   * automation.apple-events: macOS must allow omp to request Automation
+#     access before xcrun mcpbridge can connect to Xcode.
+#   * disable-library-validation: omp extracts its native addon
+#     (pi_natives.<triple>.node) and other optional dylibs to a runtime cache
+#     and dlopen()s them. Those dylibs do not share the main binary's Team ID,
+#     so without this entitlement the hardened runtime refuses to map them
+#     ("mapping process and mapped file have different Team IDs") and every
+#     command that touches natives (i.e. effectively all of them) aborts.
 ENTITLEMENTS="$SCRIPT_DIR/macos-entitlements.plist"
 if [[ ! -f "$ENTITLEMENTS" ]]; then
 	echo "ci-macos-sign: entitlements not found: $ENTITLEMENTS" >&2

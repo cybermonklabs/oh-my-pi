@@ -130,6 +130,8 @@ import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import type { SessionSend } from "./provider-send";
+import { type SessionRequestPath, StaleRequestError } from "./session-request-census";
 import { isUserQueuedMessage } from "./queued-messages";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
 import {
@@ -669,6 +671,12 @@ export interface TurnRecoveryHost {
 	modelFallbackDisabled?(): boolean;
 	/** Whether a person can be asked to confirm reserve spending before a model call (`retry.usageReservePolicy: confirm`). */
 	hasUsageFallbackConfirmer?(): boolean;
+	/**
+	 * Whether `reason` is the message of a request the session's cost cap refused, at any time
+	 * (`AgentSession.reportCostCapRefusal`), read without reading the cap again: a held reply with that reason is the
+	 * cap's hold, though a later refusal names another spend.
+	 */
+	isCostCapRefusal?(reason: string): boolean;
 	/** The model the session asked for; the route serving a run is the agent's ({@link model}). */
 	requestedModel(): Model | undefined;
 	/** The session's model router (`model-router.ts`), which the agent's route hook asks once per run. */
@@ -699,6 +707,12 @@ export interface TurnRecoveryHost {
 	 * the judge path need not provide it.
 	 */
 	unexpectedStopAbortSignal?(): AbortSignal;
+	/**
+	 * Build a request of `path` from the committed conversation and send it with `send`, built once more on a stale
+	 * refusal; a second refusal rejects with it (`AgentSession.sendFromCommitted`). The smart unexpected-stop judgment
+	 * reads the conversation only through this.
+	 */
+	sendFromCommitted<T>(path: SessionRequestPath, send: (request: SessionSend) => Promise<T>): Promise<T>;
 	sessionId(): string;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	/** Queues a hidden, agent-attributed context message for the session's next prompt (`retry.fallbackNotice`). */
@@ -3659,18 +3673,34 @@ export class TurnRecovery {
 			const sessionSignal = this.#host.unexpectedStopAbortSignal?.();
 			const onSessionAbort = (): void => controller.abort();
 			sessionSignal?.addEventListener("abort", onSessionAbort, { once: true });
-			const stop = { message: text, request: this.#latestOperatorRequest() };
 			let classification: boolean | undefined;
 			try {
-				classification = await classifyUnexpectedStop(stop, {
-					settings: this.#host.settings,
-					registry: this.#host.modelRegistry,
-					sessionId: this.#host.sessionId(),
-					model: this.#host.model() ?? undefined,
-					metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
-					onUsage: journalJudgmentUsage(this.#host.sessionManager),
-					telemetry: this.#host.agent.telemetry,
-					signal: controller.signal,
+				// The operator's request comes from the request builder: the committed conversation, never a history a
+				// committed transition left behind; the judge's request goes out under that build's ticket.
+				classification = await this.#host.sendFromCommitted("unexpected-stop", request =>
+					classifyUnexpectedStop(
+						{ message: text, request: this.#latestOperatorRequest(request.messages) },
+						{
+							settings: this.#host.settings,
+							registry: this.#host.modelRegistry,
+							sessionId: this.#host.sessionId(),
+							model: this.#host.model() ?? undefined,
+							metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
+							onUsage: journalJudgmentUsage(this.#host.sessionManager),
+							telemetry: this.#host.agent.telemetry,
+							signal: controller.signal,
+							ticket: request.ticket,
+						},
+					),
+				);
+			} catch (error) {
+				if (!(error instanceof StaleRequestError)) throw error;
+				// Refused as stale after the one rebuild: nothing was judged or sent, and the user hears the cause.
+				await this.#host.emitSessionEvent({
+					type: "notice",
+					level: "warning",
+					message: `The unexpected-stop judgment was not sent: ${error.message}`,
+					source: "unexpected-stop",
 				});
 			} finally {
 				clearTimeout(timeout);
@@ -3711,9 +3741,8 @@ export class TurnRecovery {
 		return true;
 	}
 
-	/** The operator's latest typed request, which a text-only stop is judged against. */
-	#latestOperatorRequest(): string | undefined {
-		const messages = this.#host.agent.state.messages;
+	/** The operator's latest typed request in `messages`, which a text-only stop is judged against. */
+	#latestOperatorRequest(messages: readonly AgentMessage[]): string | undefined {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const request = operatorTitleText(messages[i]!);
 			if (request !== undefined) return request;
@@ -3964,6 +3993,20 @@ export class TurnRecovery {
 	#isUsagePreflightBlocked(message: AssistantMessage): boolean {
 		return message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true;
 	}
+
+	/**
+	 * A reply the session's cost cap held (`addModelCallGuard` in the session): no request went out, and its reason is
+	 * one of the cap's refusals. The cap refuses every other request of the session too, so a retry, a fallback or a
+	 * cooldown of the requested model would only meet the cap again, or cool a healthy model for a request it never
+	 * received. Known by a refusal the session's cap made, not by its latest one: the refusal names the spend, and a
+	 * later refusal in the same scope (another call, the tree's spend grown) does not make an earlier hold a failure.
+	 * A call another guard held keeps its retry and fallback: the cooldown guard (`installModelCooldownGuard`) holds a
+	 * request to a cooling route, and moving to the fallback route, which is not cooling, is how the turn goes on.
+	 */
+	#isCostCapHold(message: AssistantMessage): boolean {
+		if (!AIError.isHeldModelCall(message) || message.errorMessage === undefined) return false;
+		return this.#host.isCostCapRefusal?.(message.errorMessage) === true;
+	}
 	/**
 	 * Retry an empty, reason-less provider abort: a turn with no content that
 	 * carries the generic sentinel (bare `abort()`), whether the provider
@@ -4095,6 +4138,7 @@ export class TurnRecovery {
 	isRetryableError(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.#isCostCapHold(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
 		const model = this.#host.model();
 		const immutableAnthropicThinkingError =
@@ -5772,6 +5816,7 @@ export class TurnRecovery {
 		if (!model) return false;
 		if (message.stopReason !== "error") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.#isCostCapHold(message)) return false;
 		if (this.#hasReplayUnsafeOutput(message)) return false;
 		// A content refusal/sensitivity stop is the model's decision, not a route
 		// failure — switching to the base model would just re-trigger it.
@@ -5801,6 +5846,7 @@ export class TurnRecovery {
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.#isCostCapHold(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;
 		const immutableAnthropicThinkingError =

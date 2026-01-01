@@ -45,8 +45,12 @@ import {
 import { providerFileCachePath, resolveBlobBrokerConfigs } from "../blob-broker/service";
 import { createConfiguredUploader } from "../blob-broker/uploaders";
 import { Settings } from "../config/settings";
+import { noConversation } from "../session/provider-send";
 
 import { cfgImagesUrlsBackends, cfgImagesUrlsEnabled } from "../blob-broker/settings";
+
+/** `omp images purge` deletes cached provider files by id: no model request is behind them, and no conversation. */
+const PROVIDER_FILES_PURGE = noConversation("provider-files-purge");
 
 export const IMAGES_ACTIONS = ["status", "doctor", "probe", "purge"] as const;
 export type ImagesAction = (typeof IMAGES_ACTIONS)[number];
@@ -618,7 +622,7 @@ async function purgeProviderFiles(
 				continue;
 			}
 			try {
-				await client.delete(entry.handle);
+				await client.delete(entry.handle, PROVIDER_FILES_PURGE);
 				cache.delete(entry.provider, credential, entry.contentHash);
 				deleted++;
 			} catch (error) {

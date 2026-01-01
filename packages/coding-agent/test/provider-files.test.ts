@@ -17,7 +17,15 @@ import {
 import { createAnthropicFileClient } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files-anthropic";
 import { createGeminiProviderFileClient } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files-gemini";
 import { createOpenAIFileClient } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files-openai";
+import { ImageUrlService } from "@oh-my-pi/pi-coding-agent/blob-broker/service";
 import type { FetchImpl } from "@oh-my-pi/pi-coding-agent/blob-broker/uploader-runtime";
+import {
+	noConversation,
+	refusalOf,
+	type SendTicket,
+	SessionSender,
+} from "@oh-my-pi/pi-coding-agent/session/provider-send";
+import { StaleRequestError } from "@oh-my-pi/pi-coding-agent/session/session-request-census";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
 
@@ -47,6 +55,16 @@ const openAIModel = testModel("openai-responses", "openai", "https://api.openai.
 const anthropicModel = testModel("anthropic-messages", "anthropic", "https://api.anthropic.com");
 const geminiModel = testModel("google-generative-ai", "google", "https://generativelanguage.googleapis.com/v1beta");
 const unsupportedModel = testModel("openai-responses", "openrouter", "https://openrouter.ai/api/v1");
+
+/** The conversation a request ticket binds; the senders here never compare it with anything. */
+const BINDING = { staleMarks: 0, generation: 0, leafId: null, branchVersion: 0 } as const;
+
+/** The ticket of one model request whose sender admits every send. */
+function admittedTicket(): SendTicket {
+	return new SessionSender(() => {}).issue("ephemeral", BINDING);
+}
+
+const UPLOAD_TICKET = admittedTicket();
 
 function scriptedFetch(responses: readonly Response[]): {
 	readonly fetch: FetchImpl;
@@ -104,12 +122,15 @@ describe("provider-native file clients", () => {
 		const client = createOpenAIFileClient(openAIModel, "openai-secret", wire.fetch);
 		if (!client) throw new Error("Expected the official OpenAI model to support native files");
 
-		const handle = await client.upload({
-			bytes,
-			mimeType: "image/png",
-			filename: "screenshots\\frame.png",
-			signal,
-		});
+		const handle = await client.upload(
+			{
+				bytes,
+				mimeType: "image/png",
+				filename: "screenshots\\frame.png",
+				signal,
+			},
+			UPLOAD_TICKET,
+		);
 
 		expect(wire.requests).toHaveLength(1);
 		const upload = wire.requests[0];
@@ -136,7 +157,7 @@ describe("provider-native file clients", () => {
 			},
 		});
 
-		await client.delete(handle);
+		await client.delete(handle, UPLOAD_TICKET);
 		expect(wire.requests).toHaveLength(2);
 		const deletion = wire.requests[1];
 		expect(deletion).toEqual({
@@ -161,7 +182,10 @@ describe("provider-native file clients", () => {
 		const client = createAnthropicFileClient(anthropicModel, "anthropic-secret", wire.fetch);
 		if (!client) throw new Error("Expected the official Anthropic model to support native files");
 
-		const handle = await client.upload({ bytes, mimeType: "image/png", filename: "capture.png", signal });
+		const handle = await client.upload(
+			{ bytes, mimeType: "image/png", filename: "capture.png", signal },
+			UPLOAD_TICKET,
+		);
 
 		expect(wire.requests).toHaveLength(1);
 		const upload = wire.requests[0];
@@ -195,7 +219,7 @@ describe("provider-native file clients", () => {
 			},
 		});
 
-		await client.delete(handle);
+		await client.delete(handle, UPLOAD_TICKET);
 		expect(wire.requests).toHaveLength(2);
 		const deletion = wire.requests[1];
 		expect(deletion.url).toBe("https://api.anthropic.com/v1/files/file_123%2Fodd");
@@ -229,7 +253,10 @@ describe("provider-native file clients", () => {
 		const client = createGeminiProviderFileClient(geminiModel, "gemini-secret", wire.fetch);
 		if (!client) throw new Error("Expected the official Gemini model to support native files");
 
-		const handle = await client.upload({ bytes, mimeType: "image/png", filename: "frame.png", signal });
+		const handle = await client.upload(
+			{ bytes, mimeType: "image/png", filename: "frame.png", signal },
+			UPLOAD_TICKET,
+		);
 
 		expect(wire.requests).toHaveLength(2);
 		const start = wire.requests[0];
@@ -272,7 +299,7 @@ describe("provider-native file clients", () => {
 			},
 		});
 
-		await client.delete(handle);
+		await client.delete(handle, UPLOAD_TICKET);
 		expect(wire.requests).toHaveLength(3);
 		expect(wire.requests[2]).toEqual({
 			url: "https://generativelanguage.googleapis.com/v1beta/files/gemini-1",
@@ -426,8 +453,8 @@ describe("ProviderFileManager", () => {
 		const manager = new ProviderFileManager(cache, async () => "account-a", [factory]);
 		const original = contextWithRepeatedImage();
 
-		const firstDecoration = manager.decorateContext(original, openAIModel);
-		const secondDecoration = manager.decorateContext(original, openAIModel);
+		const firstDecoration = manager.decorateContext(original, openAIModel, UPLOAD_TICKET);
+		const secondDecoration = manager.decorateContext(original, openAIModel, UPLOAD_TICKET);
 		await started.promise;
 		expect(uploadCount).toBe(1);
 		release.resolve(undefined);
@@ -479,7 +506,7 @@ describe("ProviderFileManager", () => {
 		});
 		expect(second).toEqual(first);
 		expect(original).toEqual(contextWithRepeatedImage());
-		expect(await manager.decorateContext(original, openAIModel)).toEqual(first);
+		expect(await manager.decorateContext(original, openAIModel, UPLOAD_TICKET)).toEqual(first);
 		expect(uploadCount).toBe(1);
 		expect(manager.status()).toMatchObject({
 			entries: 1,
@@ -541,7 +568,7 @@ describe("ProviderFileManager", () => {
 			],
 		};
 
-		const decorated = await manager.decorateContext(context, openAIModel);
+		const decorated = await manager.decorateContext(context, openAIModel, UPLOAD_TICKET);
 		expect(decorated.messages).toEqual([
 			{
 				role: "user",
@@ -557,14 +584,14 @@ describe("ProviderFileManager", () => {
 			},
 		]);
 
-		const unsupported = await manager.decorateContext(context, unsupportedModel);
+		const unsupported = await manager.decorateContext(context, unsupportedModel, UPLOAD_TICKET);
 		expect(unsupported).toBe(context);
 		expect(unsupported).toEqual(context);
 		expect(uploadCount).toBe(1);
 
 		await manager.invalidateContext(decorated, openAIModel);
 		expect(manager.status().entries).toBe(0);
-		const redecorated = await manager.decorateContext(context, openAIModel);
+		const redecorated = await manager.decorateContext(context, openAIModel, UPLOAD_TICKET);
 		expect(redecorated.messages).toEqual([
 			{
 				role: "user",
@@ -582,6 +609,122 @@ describe("ProviderFileManager", () => {
 		expect(uploadCount).toBe(2);
 		expect(deleted).toEqual([]);
 		manager.save();
+	});
+});
+
+describe("provider file uploads under the model request's ticket", () => {
+	function imageContext(): Context {
+		return {
+			messages: [
+				{
+					role: "user",
+					content: [{ type: "image", data: "AQID", mimeType: "image/png" }],
+					timestamp: 1,
+				},
+			],
+		};
+	}
+
+	const uploadedContext: Context = {
+		messages: [
+			{
+				role: "user",
+				content: [
+					{
+						type: "image",
+						data: "AQID",
+						mimeType: "image/png",
+						providerFile: { provider: "openai", id: "file-1" },
+					},
+				],
+				timestamp: 1,
+			},
+		],
+	};
+
+	/** A manager whose OpenAI client sends through `fetch`, the wire these rows watch. */
+	function openAIManager(tempDir: TempDir, fetch: FetchImpl): ProviderFileManager {
+		const cache = new ProviderFileCache(tempDir.join("provider-files.json"), { saveDebounceMs: 60_000 });
+		return new ProviderFileManager(cache, async () => "account-a", [
+			(model, credential) => createOpenAIFileClient(model, credential, fetch),
+		]);
+	}
+
+	function uploadResponse(): Response {
+		return Response.json({ id: "file-1", bytes: 3, status: "processed" });
+	}
+
+	test("a refused ticket uploads nothing and the images fall back; the next request uploads under its own ticket", async () => {
+		using tempDir = TempDir.createSync("@omp-provider-file-ticket-refused-");
+		const wire = scriptedFetch([uploadResponse()]);
+		const manager = openAIManager(tempDir, wire.fetch);
+		const refused = new SessionSender(() => {
+			throw new StaleRequestError("stale", "ephemeral");
+		}).issue("ephemeral", BINDING);
+		const context = imageContext();
+
+		expect(await manager.decorateContext(context, openAIModel, refused)).toBe(context);
+		expect(refusalOf(refused)).toBeInstanceOf(StaleRequestError);
+		expect(wire.requests).toHaveLength(0);
+		expect(manager.status().entries).toBe(0);
+
+		// The refusal cached nothing: the same manager and wire upload for the next request, under its ticket.
+		expect(await manager.decorateContext(context, openAIModel, admittedTicket())).toEqual(uploadedContext);
+		expect(wire.requests.map(request => `${request.init.method} ${request.url}`)).toEqual([
+			"POST https://api.openai.com/v1/files",
+		]);
+		expect(manager.status().entries).toBe(1);
+		manager.save();
+	});
+
+	test("a request with no ticket uploads nothing and keeps its images inline", async () => {
+		using tempDir = TempDir.createSync("@omp-provider-file-ticket-missing-");
+		const wire = scriptedFetch([uploadResponse()]);
+		const manager = openAIManager(tempDir, wire.fetch);
+		const service = new ImageUrlService(tempDir.path(), [], {
+			daemon: false,
+			providerFiles: manager,
+			providerFilePosition: 0,
+		});
+		const context = imageContext();
+
+		expect(await service.decorateContext(context, openAIModel, undefined)).toBe(context);
+		expect(await manager.decorateContext(context, openAIModel, undefined)).toBe(context);
+		expect(wire.requests).toHaveLength(0);
+		expect(manager.status().entries).toBe(0);
+
+		// The same service uploads once the request carries a ticket.
+		expect(await service.decorateContext(context, openAIModel, admittedTicket())).toEqual(uploadedContext);
+		expect(wire.requests).toHaveLength(1);
+		manager.save();
+	});
+
+	async function expectOneUpload(ticket: () => SendTicket): Promise<void> {
+		using tempDir = TempDir.createSync("@omp-provider-file-ticket-admitted-");
+		const wire = scriptedFetch([uploadResponse()]);
+		const manager = openAIManager(tempDir, wire.fetch);
+		const service = new ImageUrlService(tempDir.path(), [], {
+			daemon: false,
+			providerFiles: manager,
+			providerFilePosition: 0,
+		});
+
+		expect(await service.decorateContext(imageContext(), openAIModel, ticket())).toEqual(uploadedContext);
+		// The next request reuses the cached handle: the wire scripts one response, so a second upload would fail.
+		expect(await service.decorateContext(imageContext(), openAIModel, ticket())).toEqual(uploadedContext);
+		expect(wire.requests.map(request => `${request.init.method} ${request.url}`)).toEqual([
+			"POST https://api.openai.com/v1/files",
+		]);
+		manager.save();
+	}
+
+	test("an admitted request ticket uploads once through the image service", async () => {
+		await expectOneUpload(admittedTicket);
+	});
+
+	test("a no-conversation ticket uploads once through the image service", async () => {
+		// Any census key's ticket passes the send point's check; the key names no request of this file.
+		await expectOneUpload(() => noConversation("provider-files-purge"));
 	});
 });
 

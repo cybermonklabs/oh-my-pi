@@ -11,7 +11,7 @@
  * and OpenRouter response-cache hits across advisor calls.
  */
 import { fitOutputTokensToContextWindow, type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import type { Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
@@ -19,6 +19,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { endpointUrlWithoutCredentials } from "../utils/endpoint-url";
 import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic-slow-mode";
+import { carriedTicketStreamFn } from "./provider-send";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
@@ -142,7 +143,8 @@ export interface SettingsStreamSlowModeContext {
 
 /**
  * Build a {@link StreamFn} that reads provider routing/guard settings from
- * `settings` per call and forwards to `base` (defaults to `streamSimple`).
+ * `settings` per call and forwards to `base`: by default the send point, which sends with the ticket the options
+ * carry and refuses a request that carries none ({@link carriedTicketStreamFn}).
  *
  * Caller-supplied `streamOptions` normally win. Standard Responses WS requires
  * its opt-in setting and honors either explicit false; the output cap is lowered
@@ -152,7 +154,7 @@ export interface SettingsStreamSlowModeContext {
  */
 export function createSettingsAwareStreamFn(
 	settings: Settings,
-	base: StreamFn = streamSimple,
+	base: StreamFn = carriedTicketStreamFn,
 	slowModeContext?: SettingsStreamSlowModeContext,
 ): StreamFn {
 	// One tokenizer per reading model and native-history replay state, so

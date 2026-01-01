@@ -6,7 +6,6 @@ import { type AgentToolResult, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	defaultImageFetch,
 	type GeneratedImage,
-	generateImage,
 	type ImageGenerationRequest,
 	type ImageGenerationResult,
 	isImageGenerationApi,
@@ -34,7 +33,7 @@ import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "te
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { resolveConfiguredModelTarget } from "../session/role-models";
 import { resolveReadPath, specialFileKind } from "./path-utils";
-import { pauseHeldFetch } from "./pause-held-fetch";
+import { noConversation, sendImageGeneration } from "../session/provider-send";
 
 const IMAGE_TIMEOUT = 3 * 60 * 1000;
 const MAX_IMAGE_SIZE = 35 * 1024 * 1024;
@@ -344,17 +343,22 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						}
 					: undefined;
 				try {
-					const result = await generateImage(resolvedModel, request, {
-						apiKey,
-						// A tool already running when `/pause` lands finishes, but its
-						// generation request waits for the resume, and reads the model-call
-						// guards again as it goes out; with no fetch from the caller, the
-						// held fetch is the image client's own default.
-						fetch: pauseHeldFetch(ctx.fetch ?? defaultImageFetch(resolvedModel, resolvedCarrier), resolvedModel),
-						signal: requestSignal,
-						carrier: resolvedCarrier,
-						sessionId,
-					});
+					const result = await sendImageGeneration(
+						resolvedModel,
+						request,
+						{
+							apiKey,
+							// A tool already running when `/pause` lands finishes, but its
+							// generation request waits for the resume, and reads the model-call
+							// guards again as it goes out; with no fetch from the caller, the
+							// held fetch is the image client's own default.
+							fetch: ctx.fetch ?? defaultImageFetch(resolvedModel, resolvedCarrier),
+							signal: requestSignal,
+							carrier: resolvedCarrier,
+							sessionId,
+						},
+						noConversation("image-gen-tool"),
+					);
 					return buildToolResult(model, result);
 				} catch (error) {
 					if (requestSignal?.aborted) throw error;

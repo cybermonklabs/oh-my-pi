@@ -22,6 +22,7 @@ import {
 } from "../utils/image-vision-fallback";
 import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-format";
 import { type CustomMessage, convertToLlm } from "./messages";
+import { noConversation, ticketedCompleteImpl } from "./provider-send";
 import { IMAGE_ATTACHMENT_DESCRIPTION_TYPE } from "./queued-messages";
 import {
 	getReadableCompactionEntry,
@@ -366,6 +367,8 @@ export class SessionProviderBoundary {
 					telemetryConfig: this.#host.agent.telemetry,
 					sessionId: this.#host.sessionId(),
 					costGate: this.#host.costGate?.(),
+					// The request carries the image and a fixed instruction, never conversation text.
+					completeImpl: ticketedCompleteImpl(noConversation("attached-image-description")),
 				},
 				signal,
 			);

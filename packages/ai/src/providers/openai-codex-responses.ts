@@ -17,7 +17,6 @@ import {
 	asRecord,
 	toError,
 	cloneJsonTree,
-	fetchWithRetry,
 	getInstallId,
 	logger,
 	readSseJson,
@@ -63,7 +62,7 @@ import {
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
 } from "../utils";
 import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, fetchWithRetryUnlessRefused, refusedDispatch } from "../utils/dispatch-hold";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
@@ -2795,6 +2794,8 @@ class CodexStreamProcessor {
 		// again (replay, reconnect, another transport or program), since each copy adds a refusal to the
 		// organization's record.
 		if (AIError.isCyberPolicyRefusal(error)) return false;
+		// A dispatch hold's refusal sent nothing, and no recovery below sends it again.
+		if (refusedDispatch(error)) return false;
 		if (
 			error instanceof CodexSteerCommitError &&
 			this.runtime.websocketState &&
@@ -4336,7 +4337,7 @@ async function openCodexSseEventStream(
 	try {
 		// Every attempt (the first, each retry after a 408, 429 or 5xx backoff, and every reopen that calls
 		// this again) reads the model-call guards first; a held attempt leaves unretried.
-		response = await fetchWithRetry(guardedRequestUrl(model, url), {
+		response = await fetchWithRetryUnlessRefused(guardedRequestUrl(model, url), {
 			method: "POST",
 			headers,
 			body: JSON.stringify(body),

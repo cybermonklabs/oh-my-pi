@@ -4,6 +4,7 @@ import { type } from "@oh-my-pi/omptype";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { guardedFetch } from "../model-call-guard";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { requestBaseUrl } from "../utils/request-base-url";
 import type { EmbeddingRequest, EmbeddingResult } from "./types";
@@ -92,7 +93,8 @@ export async function embedOpenAI(
 	options: EmbeddingOptions,
 ): Promise<EmbeddingResult> {
 	model = withOpenAIVendorBaseUrl(model);
-	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(model));
+	// The send reads the model-call guards in its own step, after the key resolution `withAuth` waits for.
+	const fetchImpl = guardedFetch(model, vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(model)));
 	const url = `${requestBaseUrl(model)}/embeddings`;
 	const body = {
 		model: model.requestModelId ?? model.id,

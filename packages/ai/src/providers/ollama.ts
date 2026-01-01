@@ -1,5 +1,6 @@
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import { fetchWithRetry, parseStreamingJson, readJsonl } from "@oh-my-pi/pi-utils";
+import { parseStreamingJson, readJsonl } from "@oh-my-pi/pi-utils";
+import { fetchWithRetryUnlessRefused } from "../utils/dispatch-hold";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { getEnvApiKey } from "../env-api-key";
@@ -608,7 +609,7 @@ const streamOllamaOnce = (
 			let response: Response;
 			try {
 				// Each attempt (the first and every retry after its backoff) reads the model-call guards first.
-				response = await fetchWithRetry(guardedRequestUrl(model, `${baseUrl}/api/chat`), {
+				response = await fetchWithRetryUnlessRefused(guardedRequestUrl(model, `${baseUrl}/api/chat`), {
 					method: "POST",
 					headers: {
 						...model.headers,

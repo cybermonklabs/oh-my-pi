@@ -93,6 +93,7 @@ class FakeFallbackService extends ImageUrlService {
 function scriptedStream(
 	kind: "error" | "success" | "content-error",
 	errorMessage = "image rejected",
+	held = false,
 ): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	queueMicrotask(() => {
@@ -105,7 +106,8 @@ function scriptedStream(
 			stream.push({ type: "text_start", contentIndex: 0, partial: message("") });
 			stream.push({ type: "text_delta", contentIndex: 0, delta: "partial", partial: message("partial") });
 		}
-		stream.push({ type: "error", reason: "error", error: message("", "error", errorMessage) });
+		const error = message("", "error", errorMessage);
+		stream.push({ type: "error", reason: "error", error: held ? { ...error, heldByModelCallGuard: true } : error });
 	});
 	return stream;
 }
@@ -141,6 +143,24 @@ describe("provider-file stream fallback", () => {
 		const base: StreamFn = (_model, context) => {
 			calls.push(channelOf(context));
 			return scriptedStream("error", "cyber_policy: This content was flagged for possible cybersecurity risk.");
+		};
+		const service = new FakeFallbackService();
+		const wrapped = wrapStreamFnWithBlobUrlFallback(base, () => service);
+
+		const events = await eventTypes(await wrapped(model, imageContext("native")));
+
+		expect(calls).toEqual(["native"]);
+		expect(service.fallbacks).toEqual([]);
+		expect(events).toEqual(["start", "error"]);
+	});
+
+	// A held refusal (a model-call guard's: the cost cap, a cooling route) sent nothing, so no provider judged the image
+	// source, and it is final: the request is not sent again with another image source.
+	it("does not re-send a held refusal with another image source", async () => {
+		const calls: string[] = [];
+		const base: StreamFn = (_model, context) => {
+			calls.push(channelOf(context));
+			return scriptedStream("error", "Cost cap reached: $2.00 spent of the $1.00 cap.", true);
 		};
 		const service = new FakeFallbackService();
 		const wrapped = wrapStreamFnWithBlobUrlFallback(base, () => service);

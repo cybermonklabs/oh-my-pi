@@ -2,6 +2,7 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { guardedFetch } from "../model-call-guard";
 import { requestBaseUrl } from "../utils/request-base-url";
 import type {
 	VideoAudioReference,
@@ -129,7 +130,8 @@ async function authenticatedFetch(
 	options: VideoOptions,
 	init?: Omit<RequestInit, "signal">,
 ): Promise<Response> {
-	const fetchImpl = options.fetch ?? fetch;
+	// The job's POST reads the model-call guards in its own step, after the key resolution `withAuth` waits for.
+	const fetchImpl = guardedFetch(model, options.fetch ?? fetch);
 	const url = `${requestBaseUrl(model)}${path}`;
 	return withAuth(
 		options.apiKey,

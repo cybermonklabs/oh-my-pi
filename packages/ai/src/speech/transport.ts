@@ -3,6 +3,7 @@ import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { guardedFetch } from "../model-call-guard";
 import { requestBaseUrl } from "../utils/request-base-url";
 import { SPEECH_FORMAT_MIME_TYPES, type SpeechFormat, type SpeechOptions, type SpeechResult } from "./types";
 
@@ -21,7 +22,8 @@ export async function postSpeechRequest(
 ): Promise<SpeechResult> {
 	const timeoutSignal = AbortSignal.timeout(SPEECH_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
-	const fetchImpl = options.fetch ?? fetch;
+	// The send reads the model-call guards in its own step, after the key and the headers it waits for.
+	const fetchImpl = guardedFetch(model, options.fetch ?? fetch);
 	const url = `${requestBaseUrl(model)}${path}`;
 	const label = `${model.provider}/${model.id}`;
 	const audio = await withAuth(

@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import * as ai from "@oh-my-pi/pi-ai";
 import type { Api, AssistantMessage, completeSimple, Model } from "@oh-my-pi/pi-ai";
 import type { ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -13,6 +14,7 @@ import {
 	type StagedImageDescriptionFiles,
 } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { noConversation, ticketedCompleteImpl } from "@oh-my-pi/pi-coding-agent/session/provider-send";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 // 1x1 transparent PNG.
@@ -167,15 +169,25 @@ describe("describeAttachedImagesForTextModel", () => {
 			return message;
 		}) as typeof completeSimple;
 		const costGate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), 0, () => {});
-		const deps = { ...makeDeps(testDir, [textModel, visionModel], billed), costGate };
+		// The session's transport is the send point, which reads the cost gate; the stub is the provider below it.
+		const provider = vi.spyOn(ai, "completeSimple").mockImplementation(billed);
+		const sendPoint = ticketedCompleteImpl(noConversation("attached-image-description"));
+		const deps = {
+			...makeDeps(testDir, [textModel, visionModel], sendPoint as unknown as typeof completeSimple),
+			costGate,
+		};
 		const image = { type: "image" as const, data: TINY_PNG_BASE64, mimeType: "image/png" };
 
-		await describeAttachedImagesForTextModel([image], deps);
-		expect(costGate.spent).toBe(1.2);
-		const capped = await describeAttachedImagesForTextModel([image], deps);
+		try {
+			await describeAttachedImagesForTextModel([image], deps);
+			expect(costGate.spent).toBe(1.2);
+			const capped = await describeAttachedImagesForTextModel([image], deps);
 
-		expect(stub.calls).toHaveLength(1);
-		expect(capped[0]!.text).not.toContain("red balloon");
+			expect(stub.calls).toHaveLength(1);
+			expect(capped[0]!.text).not.toContain("red balloon");
+		} finally {
+			provider.mockRestore();
+		}
 	});
 
 	it("chooses the cheaper available vision model instead of catalog order", async () => {

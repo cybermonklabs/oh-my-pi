@@ -6,7 +6,6 @@
  */
 import { type Api, type AuthStorage, type FetchImpl, type Model, withAuth, withOAuthAccess } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { resolveCodexResponsesUrl } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import {
 	applyCodexResidencyHeader,
@@ -17,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-catalog/wire/codex";
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 import { readSseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { noConversation, sendModelRequest } from "../../../session/provider-send";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
@@ -26,6 +26,9 @@ import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
 const DEFAULT_INSTRUCTIONS =
 	"You are a helpful assistant with web search capabilities. Search the web to answer the user's question accurately and cite your sources.";
+
+/** The search request's ticket: it carries the tool call's query, no conversation text. */
+const TICKET = noConversation("web-search-codex");
 
 interface CodexSearchTransport {
 	baseUrl: string;
@@ -572,17 +575,22 @@ export async function searchCodex(params: SearchParams): Promise<SearchResponse>
 		// registry headers current at call time.
 		const requestTransport = await resolveCodexSearchTransport(params);
 		// A model call like any other: the model-call checkpoint holds it while a hold stands on this model,
-		// and a refusal it meets is recorded (the query is drawn from the conversation).
-		return guardModelRequest(params.model, () =>
-			callCodexSearch(auth, query, {
-				signal: params.signal,
-				timeoutMs: params.timeoutMs,
-				systemPrompt: params.systemPrompt,
-				searchContextSize: "high",
-				modelId: params.model.id,
-				fetch: params.fetch,
-				transport: requestTransport,
-			}),
+		// and a refusal it meets is recorded (the query is drawn from the conversation). It goes out through the
+		// send point's fetch, which waits out `/pause` and checks the ticket in the step that sends.
+		return sendModelRequest(
+			params.model,
+			TICKET,
+			fetchImpl =>
+				callCodexSearch(auth, query, {
+					signal: params.signal,
+					timeoutMs: params.timeoutMs,
+					systemPrompt: params.systemPrompt,
+					searchContextSize: "high",
+					modelId: params.model.id,
+					fetch: fetchImpl,
+					transport: requestTransport,
+				}),
+			params.fetch,
 		);
 	};
 

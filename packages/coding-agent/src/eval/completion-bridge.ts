@@ -52,6 +52,8 @@ import type { JsStatusEvent } from "./js/shared/types";
 import { cfgDisabledProviders } from "../config/model-settings";
 import { cfgRetry } from "../session/settings";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
+import { CostCapError } from "../session/cost-gate";
+import { noConversation, sessionGates, ticketedCompleteImpl, withSendGates } from "../session/provider-send";
 
 /** Synthetic bridge name reserved for the `completion()` helper across both runtimes. */
 export const EVAL_COMPLETION_BRIDGE_NAME = "__completion__";
@@ -391,9 +393,6 @@ async function executeCompletion(
 		for (const [index, candidate] of walk.candidates(candidates.entries(), ([, entry]) => entry.model)) {
 			if (index > 0 && retriesUsed >= maxRetries) break;
 			model = candidate.model;
-			// The session's cost cap covers completions a cell makes, attempt by attempt.
-			const refusal = session.costGate?.check();
-			if (refusal) throw new ToolError(refusal.message);
 			attempt = {
 				model: formatModelStringWithRouting(model),
 				effort: candidate.disableReasoning ? "off" : (candidate.reasoning ?? null),
@@ -412,27 +411,36 @@ async function executeCompletion(
 					continue;
 				}
 				if (index > 0) retriesUsed += 1;
-				response = await instrumentedCompleteSimple(
-					model,
-					{
-						systemPrompt,
-						messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
-						tools,
-					},
-					{
-						apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
-						signal,
-						reasoning: candidate.reasoning,
-						disableReasoning: candidate.disableReasoning,
-						toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
-						// An eval cell already running when `/pause` lands still runs,
-						// but its `completion()` call is a new request: hold it here.
-						beforeDispatch: agentPauseGate.dispatchHold(signal),
-					},
-					{ telemetry, oneshotKind: "eval_completion" },
+				// The session's cost cap covers completions a cell makes, attempt by attempt: the send point refuses
+				// an attempt over it, and adds each attempt's cost.
+				const target = model;
+				response = await withSendGates(sessionGates(session), () =>
+					instrumentedCompleteSimple(
+						target,
+						{
+							systemPrompt,
+							messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
+							tools,
+						},
+						{
+							apiKey: registry.resolver(target, session.getSessionId?.() ?? undefined),
+							signal,
+							reasoning: candidate.reasoning,
+							disableReasoning: candidate.disableReasoning,
+							toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
+							// An eval cell already running when `/pause` lands still runs,
+							// but its `completion()` call is a new request: hold it here.
+							beforeDispatch: agentPauseGate.dispatchHold(signal),
+						},
+						{
+							telemetry,
+							oneshotKind: "eval_completion",
+							completeImpl: ticketedCompleteImpl(noConversation("eval-completion")),
+						},
+					),
 				);
-				session.costGate?.record(response.usage.cost.total);
 			} catch (error) {
+				if (error instanceof CostCapError) throw new ToolError(error.refusal.message);
 				walk.note(candidate.model, error);
 				failAttempt(attempt, error, signal);
 				lastError = error;
