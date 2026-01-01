@@ -523,6 +523,13 @@ export interface PickTargetOptions {
 	/** Relay /json endpoint (e.g. http://127.0.0.1:9224); enables metadata-first target selection. */
 	relayJson?: string;
 	signal?: AbortSignal;
+	/**
+	 * Called with what the attach waits for and the pages it has found while it waits for the target it
+	 * was asked for, and with null once it stops waiting. The browser tool names it when its own timeout
+	 * ends the open first, so a caller whose timeout is shorter than the attach deadline still learns the
+	 * target and the pages that were there.
+	 */
+	onWaiting?: (note: string | null) => void;
 }
 
 const PAGE_ATTACH_TIMEOUT_MS = 10_000;
@@ -533,6 +540,8 @@ const RELAY_VISIBILITY_TIMEOUT_MS = 1_000;
 // A tab opened outside omp reaches the relay's /json, and gets its URL, a few ms after Chrome reports it created.
 const RELAY_MATCH_SETTLE_MS = 2_000;
 const RELAY_MATCH_POLL_MS = 100;
+// A tab that has not committed its first document yet carries no URL and no title.
+const TARGET_MATCH_POLL_MS = 100;
 
 async function abortable<T>(signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
 	try {
@@ -791,10 +800,18 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 		}
 	}
 
-	let targets = browser.targets();
-	if (!targets.some(target => String(target.type()) === "page")) {
+	const attachDeadline = Date.now() + PAGE_ATTACH_TIMEOUT_MS;
+	// Chromium opens the first tab of a browser that has none while this attach runs, and a tab carries no
+	// URL and no title of its own until its first document commits. An attach that names the target it
+	// wants therefore waits for that target inside the deadline, rather than refusing the tab it finds
+	// first. A browser whose pages have all committed answers at once, so a wrong name still fails fast.
+	const awaitsFirstTab = !browser.targets().some(target => String(target.type()) === "page");
+	const wait: MatchWait | undefined = options.matcher
+		? { browser, awaitsFirstTab, deadline: attachDeadline, discover: () => discoverPages(browser, options) }
+		: undefined;
+	if (awaitsFirstTab) {
 		const pages = await abortable(options.signal, () => browser.pages());
-		if (pages.length > 0) return pickPageFromList(pages, options);
+		if (pages.length > 0) return await pickPageFromList(pages, options, wait);
 		// CDP discovery can start answering before Chromium or Electron has
 		// created its first window. Wait for the page, never create a tab in a
 		// borrowed browser or mistake endpoint readiness for page readiness.
@@ -812,21 +829,8 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 			}
 			throw error;
 		}
-		targets = browser.targets();
 	}
-	let hasUnreadablePage = false;
-	const discoveredPages = await Promise.all(
-		targets.map(async target => {
-			if (String(target.type()) !== "page") return null;
-			const page = await attachPageWithTimeout(target, PAGE_ATTACH_TIMEOUT_MS, options.signal);
-			if (!page || !(await waitForMainFrame(page, FRAME_READY_TIMEOUT_MS, options.signal))) {
-				hasUnreadablePage = true;
-				return null;
-			}
-			return page;
-		}),
-	);
-	const usablePages = discoveredPages.filter((page): page is Page => page !== null);
+	const { usablePages, hasUnreadablePage } = await discoverPages(browser, options);
 	if (hasUnreadablePage && (options.preferVisible || options.matcher)) {
 		if (options.preferVisible && !options.matcher) {
 			const visible = await firstVisiblePage(usablePages, options.signal);
@@ -834,13 +838,63 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 		}
 		throw new ToolError("A browser tab is not ready; retry after it loads to avoid selecting a different tab");
 	}
-	if (usablePages.length > 0) return pickPageFromList(usablePages, options);
+	if (usablePages.length > 0) return await pickPageFromList(usablePages, options, wait);
 
 	const fallbackPages = await abortable(options.signal, () => browser.pages());
 	if (!fallbackPages.length) {
 		throw new ToolError("No page targets available on the attached browser");
 	}
-	return pickPageFromList(fallbackPages, options);
+	return await pickPageFromList(fallbackPages, options, wait);
+}
+
+/**
+ * Attach to every page target the browser lists now; a page target that will not be read is reported.
+ * A browser that closes its DevTools connection while this runs leaves every target unreadable, so it
+ * is reported as the closed connection it is rather than as a tab that has not loaded yet.
+ */
+async function discoverPages(
+	browser: Browser,
+	options: PickTargetOptions,
+): Promise<{ usablePages: Page[]; hasUnreadablePage: boolean }> {
+	let hasUnreadablePage = false;
+	const stopped = Promise.withResolvers<"disconnected">();
+	const onDisconnected = () => stopped.resolve("disconnected");
+	const watched = typeof browser.once === "function" ? browser : undefined;
+	watched?.once("disconnected", onDisconnected);
+	try {
+		const discoveredPages = await Promise.race([
+			Promise.all(
+				browser.targets().map(async target => {
+					if (String(target.type()) !== "page") return null;
+					const page = await attachPageWithTimeout(target, PAGE_ATTACH_TIMEOUT_MS, options.signal);
+					if (!page || !(await waitForMainFrame(page, FRAME_READY_TIMEOUT_MS, options.signal))) {
+						hasUnreadablePage = true;
+						return null;
+					}
+					return page;
+				}),
+			),
+			stopped.promise,
+		]);
+		// A fake or older client that reports no connection state is taken as connected.
+		const connectedAfterLook = browser.connected;
+		if (discoveredPages === "disconnected" || connectedAfterLook === false) throw lostConnection(options, []);
+		return { usablePages: discoveredPages.filter((page): page is Page => page !== null), hasUnreadablePage };
+	} finally {
+		if (watched && typeof watched.off === "function") watched.off("disconnected", onDisconnected);
+	}
+}
+
+/** The browser cannot deliver the tab this attach waits for: its DevTools connection is closed. */
+function lostConnection(
+	options: PickTargetOptions,
+	found: ReadonlyArray<{ id: string; url: string; title: string }>,
+): ToolError {
+	const target = options.matcher ? ` matching ${JSON.stringify(options.matcher)}` : "";
+	const had = found.length > 0 ? ` Pages it had:\n${describePages(found)}` : "";
+	return new ToolError(
+		`The attached browser closed its DevTools connection while omp waited for a page${target}; reconnect to it and retry.${had}`,
+	);
 }
 
 async function enrichPages(
@@ -879,28 +933,113 @@ async function firstVisiblePage(pages: Page[], signal?: AbortSignal): Promise<Pa
 	return foreground >= 0 ? pages[foreground]! : null;
 }
 
-async function pickPageFromList(pages: Page[], options: PickTargetOptions): Promise<Page> {
-	const enriched = await enrichPages(pages, options.signal);
-	if (options.matcher) {
-		const exact = enriched.find(p => p.id === options.matcher);
-		if (exact) return exact.page;
-		const needle = options.matcher.toLowerCase();
-		const hit = enriched.find(p => p.url.toLowerCase().includes(needle) || p.title.toLowerCase().includes(needle));
-		if (hit) return hit.page;
-		const summary = enriched.map(p => `- ${p.id}  ${p.title || "(untitled)"}  ${p.url}`).join("\n");
-		throw new ToolError(`No page target matched ${JSON.stringify(options.matcher)}. Available pages:\n${summary}`);
-	}
-	const usable = enriched.filter(
-		p => !ATTACH_TARGET_SKIP_PATTERN.test(p.url) && !ATTACH_TARGET_SKIP_PATTERN.test(p.title),
+/** What an attach that waits for the target it was asked for may do between two looks at the browser. */
+interface MatchWait {
+	browser: Browser;
+	/** The browser listed no page target when the attach started, so its first tab is still to come. */
+	awaitsFirstTab: boolean;
+	deadline: number;
+	discover: () => Promise<{ usablePages: Page[]; hasUnreadablePage: boolean }>;
+}
+
+/** A tab that has not committed its first document: Chromium reports its URL as "" or ":" and no title. */
+function isLoadingFirstDocument(page: { url: string; title: string }): boolean {
+	return page.title === "" && (page.url === "" || page.url === ":");
+}
+
+function describePages(pages: ReadonlyArray<{ id: string; url: string; title: string }>): string {
+	return pages.map(p => `- ${p.id}  ${p.title || "(untitled)"}  ${p.url}`).join("\n");
+}
+
+/**
+ * One more look at the browser's pages for an attach that is waiting for its target, or a refusal when
+ * the browser cannot deliver one: its DevTools connection is closed, or a page omp cannot read may be
+ * the match. The unreadable-page guard is the one the first discovery applies, so no pass of the wait
+ * selects a different tab around a candidate it could not read.
+ */
+async function lookAgainForTarget(
+	wait: MatchWait,
+	options: PickTargetOptions,
+	found: ReadonlyArray<{ id: string; url: string; title: string }>,
+	disconnected: Promise<"disconnected">,
+): Promise<Page[]> {
+	const matcher = JSON.stringify(options.matcher ?? "");
+	// A fake or older client that reports no connection state is taken as connected. Each check reads the
+	// state again: between them the browser can close, and the open then has no tab to wait for.
+	const connectedAtStart = wait.browser.connected;
+	if (connectedAtStart === false) throw lostConnection(options, found);
+	options.onWaiting?.(`waiting for a page matching ${matcher}; pages so far:\n${describePages(found)}`);
+	const pause = Math.max(1, Math.min(TARGET_MATCH_POLL_MS, wait.deadline - Date.now()));
+	const polled = await abortable(options.signal, () =>
+		Promise.race([Bun.sleep(pause).then(() => "polled" as const), disconnected]),
 	);
-	if (options.preferVisible && usable.length > 1) {
-		const foreground = await firstVisiblePage(
-			usable.map(entry => entry.page),
-			options.signal,
-		);
-		if (foreground) return foreground;
+	const connectedAfterPause = wait.browser.connected;
+	if (polled === "disconnected" || connectedAfterPause === false) throw lostConnection(options, found);
+	const discovered = await abortable(options.signal, () => Promise.race([wait.discover(), disconnected]));
+	// A connection that closed while this look ran is why its tabs cannot be read: say that, rather than
+	// reporting a tab that is not ready yet.
+	const connectedAfterLook = wait.browser.connected;
+	if (discovered === "disconnected" || connectedAfterLook === false) throw lostConnection(options, found);
+	if (discovered.hasUnreadablePage) {
+		throw new ToolError("A browser tab is not ready; retry after it loads to avoid selecting a different tab");
 	}
-	return usable[0]?.page ?? enriched[0]!.page;
+	return discovered.usablePages;
+}
+
+async function pickPageFromList(pages: Page[], options: PickTargetOptions, wait?: MatchWait): Promise<Page> {
+	let current = pages;
+	let waited = false;
+	const stopped = Promise.withResolvers<"disconnected">();
+	const onDisconnected = () => stopped.resolve("disconnected");
+	const watched = wait && typeof wait.browser.once === "function" ? wait.browser : undefined;
+	watched?.once("disconnected", onDisconnected);
+	try {
+		for (;;) {
+			const enriched = await Promise.race([enrichPages(current, options.signal), stopped.promise]);
+			// Reading a page of a browser that is gone cannot answer this open either.
+			if (enriched === "disconnected") throw lostConnection(options, []);
+			if (options.matcher) {
+				// A page a wait delivered is taken only inside the attach deadline: a discovery that
+				// started inside it can return after it, and a tab that late is not the one the open asked
+				// for within its budget.
+				const expired = waited && wait !== undefined && Date.now() >= wait.deadline;
+				if (!expired) {
+					const exact = enriched.find(p => p.id === options.matcher);
+					if (exact) return exact.page;
+					const needle = options.matcher.toLowerCase();
+					const hit = enriched.find(
+						p => p.url.toLowerCase().includes(needle) || p.title.toLowerCase().includes(needle),
+					);
+					if (hit) return hit.page;
+				}
+				// Wait while the browser's first tab is still to come, or while a tab it has is still
+				// loading its first document and so carries neither the URL nor the title to match on.
+				if (wait && !expired && (wait.awaitsFirstTab || enriched.some(isLoadingFirstDocument))) {
+					current = await lookAgainForTarget(wait, options, enriched, stopped.promise);
+					waited = true;
+					continue;
+				}
+				const after = waited ? ` within ${PAGE_ATTACH_TIMEOUT_MS / 1000}s` : "";
+				throw new ToolError(
+					`No page target matched ${JSON.stringify(options.matcher)}${after}. Available pages:\n${describePages(enriched)}`,
+				);
+			}
+			const usable = enriched.filter(
+				p => !ATTACH_TARGET_SKIP_PATTERN.test(p.url) && !ATTACH_TARGET_SKIP_PATTERN.test(p.title),
+			);
+			if (options.preferVisible && usable.length > 1) {
+				const foreground = await firstVisiblePage(
+					usable.map(entry => entry.page),
+					options.signal,
+				);
+				if (foreground) return foreground;
+			}
+			return usable[0]?.page ?? enriched[0]!.page;
+		}
+	} finally {
+		if (watched && typeof watched.off === "function") watched.off("disconnected", onDisconnected);
+		if (waited) options.onWaiting?.(null);
+	}
 }
 
 /**
