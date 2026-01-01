@@ -7,7 +7,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -23,7 +22,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
-import { e2eApiKey } from "./utilities";
+import { e2eAnthropicModel, e2eApiKey } from "./utilities";
 
 describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 	let session: AgentSession;
@@ -92,7 +91,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 			settings: Settings.isolated(),
 		};
 		const tools = await createTools(toolSession);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const model = e2eAnthropicModel();
 		const agent = new Agent({
 			getApiKey: () => e2eApiKey("ANTHROPIC_API_KEY"),
 			initialState: {
@@ -103,7 +102,10 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 		});
 
 		const sessionManager = SessionManager.create(tempDir, tempDir);
-		const settings = Settings.isolated();
+		// Keep one recent token, so the few short turns of each case leave something to compact. Compact with the
+		// soft method alone: with the default order a vision model first tries snapcompact, which consults the hooks
+		// and then refuses a session this small ("would not reduce context"), so the hooks are asked again for soft.
+		const settings = Settings.isolated({ compaction: { keepRecentTokens: 1, methodOrder: ["soft"] } });
 		const authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
 
