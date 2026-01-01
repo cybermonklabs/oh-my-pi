@@ -138,7 +138,10 @@ describe("AgentSession /tree ask re-answer", () => {
 		let oldStop: Promise<void> | undefined;
 		if (action === "unwinding") {
 			const original = GoalRuntime.prototype.onTaskAborted;
-			vi.spyOn(GoalRuntime.prototype, "onTaskAborted").mockImplementation(async function (this: GoalRuntime, ...args) {
+			vi.spyOn(GoalRuntime.prototype, "onTaskAborted").mockImplementation(async function (
+				this: GoalRuntime,
+				...args
+			) {
 				stopHeld.resolve();
 				await withTimeout(releaseStop.promise, BOUND_MS, "Escape stayed held");
 				return original.apply(this, args);
@@ -183,7 +186,8 @@ describe("AgentSession /tree ask re-answer", () => {
 				"The new ask answer did not commit",
 			);
 			expect(commit.askReanswerCommitted).toBe(true);
-			if (action !== "unwinding") await withTimeout(session.waitForIdle(), BOUND_MS, "The tree navigation did not settle");
+			if (action !== "unwinding")
+				await withTimeout(session.waitForIdle(), BOUND_MS, "The tree navigation did not settle");
 			expect(mock.calls.length).toBe(1);
 
 			session.resumeAfterAskReanswer();
