@@ -128,6 +128,14 @@ export class SpawnRun {
 			if (owner.onArtifactsRetained) owner.onArtifactsRetained(retained);
 			else void retained();
 		}
+		// The owner's sinks close over its job and its row, which outlive the run: drop them
+		// once the run settles, as the abort listener above is, so a settled run holds neither.
+		// A run adopted after it settled is covered too, as `result` is already read by then.
+		const dropSinks = () => {
+			this.#onUpdate = undefined;
+			this.#onArtifactsRetained = undefined;
+		};
+		void this.result.then(dropSinks, dropSinks);
 	}
 
 	/**
