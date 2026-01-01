@@ -297,6 +297,130 @@ async fn session_env_does_not_export_git_repo_location_overrides() {
 	assert_eq!(fs::read_to_string(&out).expect("probe output"), "unset|kept");
 }
 
+/// A Windows host spells its search path `Path`, and the agent forwards its
+/// host env as `session_env`. The shell imports the name as `PATH`, the
+/// spelling its case-sensitive variables and the extras runner (which reads
+/// `PATH` exactly) use, so a program found only through it runs, by name
+/// and through `env`. `env` runs the file it found, `path-only-probe.exe`
+/// (`exec` adds no extension to a path), by its path spelled with `\` (as
+/// in `exec_runs_a_windows_path_spelled_with_backslashes`). Without its
+/// directory neither finds it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_env_path_spelled_path_finds_programs() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let bin = dir.path().join("bin");
+	fs::create_dir(&bin).expect("bin directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	fs::copy(system.join("System32").join("cmd.exe"), bin.join("path-only-probe.exe"))
+		.expect("copy cmd.exe");
+	let host_path = std::env::var("Path").unwrap_or_default();
+	let out = dir.path().join("codes");
+	let command = format!(
+		"path-only-probe /c exit 7; a=$?; env path-only-probe /c exit 7; printf '%s %s' \"$a\" \
+		 \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	let run = async |path: String| {
+		let config = ShellConfig {
+			session_env:   Some(HashMap::from([("Path".to_owned(), path)])),
+			snapshot_path: None,
+			minimizer:     None,
+			filesystem:    Fs::native(),
+			seed:          None,
+		};
+		let mut session = create_session(&config).await.expect("create_session");
+		let _ = fs::remove_file(&out);
+		session
+			.run_test(command.clone(), &TestStdio::null())
+			.await
+			.expect("run probe");
+		fs::read_to_string(&out).expect("probe output")
+	};
+	assert_eq!(run(host_path.clone()).await, "127 127", "control: the program is on no path");
+	assert_eq!(run(format!("{};{host_path}", bin.display())).await, "7 7");
+}
+
+/// On Windows an assignment to `PATHEXT`, and its `unset`, empty the
+/// command hash table, as for `PATH` (bash's `sv_path`): a program found
+/// and hashed with `PATHEXT` `.EXE` is not found once it is `.COM`, and
+/// after `unset PATHEXT` nothing is hashed. The controls: with `.EXE` it
+/// runs, before and after.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pathext_change_empties_the_command_hash_table() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	fs::copy(system.join("System32").join("cmd.exe"), dir.path().join("hash-probe.exe"))
+		.expect("copy cmd.exe");
+	let mut vars: HashMap<String, String> = std::env::vars()
+		.filter(|(key, _)| !key.eq_ignore_ascii_case("PATH") && !key.eq_ignore_ascii_case("PATHEXT"))
+		.collect();
+	vars.insert("PATH".into(), dir.path().to_string_lossy().into_owned());
+	vars.insert("PATHEXT".into(), ".EXE".into());
+	let out = dir.path().join("codes");
+	let command = format!(
+		"hash-probe /c exit 7; a=$?; PATHEXT=.COM; hash-probe /c exit 7; b=$?; PATHEXT=.EXE; \
+		 hash-probe /c exit 7; c=$?; unset PATHEXT; hash -t hash-probe > /dev/null 2>&1; printf '%s \
+		 %s %s %s' \"$a\" \"$b\" \"$c\" \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	let mut session = session_with(vars, dir.path());
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	assert_eq!(
+		fs::read_to_string(&out).expect("probe output"),
+		"7 127 7 1",
+		"`.EXE`, `.COM`, `.EXE` again, then `hash -t` after `unset PATHEXT`"
+	);
+}
+
+/// With `PI_GIT_GUARD` on, `git` is pi's tool, which runs the git binary on
+/// the command's `PATH` by absolute path. On Windows that binary is
+/// `git.exe`, and the tool runs that file: `exec` adds no extension to a
+/// path. The probe's `git.exe` is a copy of `cmd.exe`, so `git /c exit 7`
+/// exits 7 when it runs (the guard judges only git's own subcommands). With
+/// the tool off, the shell's own search runs the same file.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_git_tool_runs_a_windows_git_by_its_file() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let bin = dir.path().join("bin");
+	fs::create_dir(&bin).expect("bin directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	fs::copy(system.join("System32").join("cmd.exe"), bin.join("git.exe")).expect("copy cmd.exe");
+	let path = format!("{};{}", bin.display(), std::env::var("Path").unwrap_or_default());
+	let out = dir.path().join("code");
+	let command = format!(
+		"git /c exit 7; printf '%s' \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	let run = async |guard: &str| {
+		let config = ShellConfig {
+			session_env:   Some(HashMap::from([
+				("PATH".to_owned(), path.clone()),
+				("PI_GIT_GUARD".to_owned(), guard.to_owned()),
+				("PI_SMART_GIT".to_owned(), "0".to_owned()),
+			])),
+			snapshot_path: None,
+			minimizer:     None,
+			filesystem:    Fs::native(),
+			seed:          None,
+		};
+		let mut session = create_session(&config).await.expect("create_session");
+		let _ = fs::remove_file(&out);
+		session
+			.run_test(command.clone(), &TestStdio::null())
+			.await
+			.expect("run probe");
+		fs::read_to_string(&out).expect("probe output")
+	};
+	assert_eq!(run("0").await, "7", "control: the shell's own search runs the probe");
+	assert_eq!(run("1").await, "7");
+}
+
 /// The per-run env is the command's only: exported to what it runs, then
 /// every name is back to what it was, and shell-owned names are not
 /// overridden.
@@ -333,6 +457,65 @@ async fn per_run_env_is_scoped_to_the_run() {
 	assert_eq!(
 		run("printf '%s/%s' \"$PI_SCOPED\" \"${PI_ONLY-unset}\"", None).await,
 		"before/unset"
+	);
+}
+
+/// A function with a `local PATH` leaves no stale lookup: the call after
+/// it returns searches the caller's own `PATH` again. Two directories
+/// hold a `hb-probe` that prints its own letter; bash 5.2.37 and zsh 5.9
+/// both print `b a b` for this script, and a `hash -r` after the return
+/// changes nothing. The controls: a function that makes a local of
+/// another name keeps the hashed file (nothing flushes the table), and
+/// `unset PATH` after a `hash -p` answers 127, as both reference shells
+/// do.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_local_path_searches_for_the_command_again() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().expect("probe directory");
+	for letter in ["a", "b"] {
+		let sub = dir.path().join(letter);
+		fs::create_dir(&sub).expect("probe subdirectory");
+		let probe = sub.join("hb-probe");
+		fs::write(&probe, format!("#!/bin/sh\nprintf {letter}\n")).expect("probe file");
+		fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("probe mode");
+	}
+	let a = dir.path().join("a").display().to_string();
+	let b = dir.path().join("b").display().to_string();
+	let shell = Shell::new(None);
+	// One session runs them all, so each starts from an empty table.
+	let run = async |command: String| {
+		let (tx, rx) = flume::unbounded();
+		let result = shell
+			.run(
+				ShellRunOptions { command: format!("hash -r; {command}"), ..Default::default() },
+				Some(tx),
+				CancelToken::default(),
+			)
+			.await
+			.expect("run");
+		assert_eq!(result.exit_code, Some(0));
+		rx.drain().collect::<String>()
+	};
+	assert_eq!(
+		run(format!("PATH={b}; hb-probe; f() {{ local PATH={a}; hb-probe; }}; f; hb-probe")).await,
+		"bab"
+	);
+	assert_eq!(
+		run(format!("PATH={b}; hash -p {a}/hb-probe hb-probe; g() {{ local FOO=1; }}; g; hb-probe"))
+			.await,
+		"a",
+		"control: a scope that binds no search variable keeps the hashed file"
+	);
+	assert_eq!(
+		run(format!(
+			"PATH={a}; hash -p {b}/hb-probe hb-probe; unset PATH; hb-probe 2>/dev/null; printf '%s' \
+			 \"$?\""
+		))
+		.await,
+		"127"
 	);
 }
 
@@ -398,4 +581,205 @@ async fn run_cwd_moves_the_shell_and_rejects_missing_directories() {
 		.await
 		.expect_err("a missing cwd fails the run");
 	assert!(err.to_string().contains("Failed to set cwd"), "{err}");
+}
+
+/// On Windows `\` separates a path as `/` does, for `exec` as for a command
+/// name: `exec C:\…\exec-probe.exe` runs that file, as naming it does (the
+/// control), and does not search `PATH` for the whole word. pi's extras
+/// (`env`, `xargs`) run each program they found that way.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_runs_a_windows_path_spelled_with_backslashes() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let probe = dir.path().join("exec-probe.exe");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	fs::copy(system.join("System32").join("cmd.exe"), &probe).expect("copy cmd.exe");
+	let spelled = probe.to_str().expect("utf8 probe path");
+	assert!(
+		spelled.contains('\\') && !spelled.contains('/'),
+		"the probe path {spelled:?} has a `/`"
+	);
+	let out = dir.path().join("codes");
+	let command = format!(
+		"{p} /c exit 7; a=$?; (exec {p} /c exit 7); printf '%s %s' \"$a\" \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path")),
+		p = quote_arg(spelled),
+	);
+	let config = ShellConfig {
+		session_env:   None,
+		snapshot_path: None,
+		minimizer:     None,
+		filesystem:    Fs::native(),
+		seed:          None,
+	};
+	let mut session = create_session(&config).await.expect("create_session");
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	assert_eq!(
+		fs::read_to_string(&out).expect("probe output"),
+		"7 7",
+		"naming the file, then `exec` of it"
+	);
+}
+
+/// The session's env without its search variables, plus `PATH` = `dir`
+/// and `PATHEXT` = `pathext`.
+#[cfg(windows)]
+fn search_vars(dir: &std::path::Path, pathext: &str) -> HashMap<String, String> {
+	let mut vars: HashMap<String, String> = std::env::vars()
+		.filter(|(key, _)| !key.eq_ignore_ascii_case("PATH") && !key.eq_ignore_ascii_case("PATHEXT"))
+		.collect();
+	vars.insert("PATH".into(), dir.to_string_lossy().into_owned());
+	vars.insert("PATHEXT".into(), pathext.into());
+	vars
+}
+
+/// pi's extras find a program with the session's `PATHEXT`, the value the
+/// shell's own search reads, not the host process's. With `.EXE` both find
+/// `pathext-probe.exe` (a copy of cmd.exe; the controls); with `.COM` only,
+/// set in the shell, for one command, or by `env NAME=VALUE`, neither
+/// finds it, where `env` used to run it by the process's `PATHEXT`.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_extras_search_with_the_session_pathext() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	fs::copy(system.join("System32").join("cmd.exe"), dir.path().join("pathext-probe.exe"))
+		.expect("copy cmd.exe");
+	let out = dir.path().join("codes");
+	let command = format!(
+		"pathext-probe /c exit 7; a=$?; env pathext-probe /c exit 7; b=$?; PATHEXT=.COM \
+		 pathext-probe /c exit 7; c=$?; env PATHEXT=.COM pathext-probe /c exit 7; d=$?; \
+		 PATHEXT=.COM; pathext-probe /c exit 7; e=$?; env pathext-probe /c exit 7; printf '%s %s %s \
+		 %s %s %s' \"$a\" \"$b\" \"$c\" \"$d\" \"$e\" \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	let mut session = session_with(search_vars(dir.path(), ".EXE"), dir.path());
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	assert_eq!(
+		fs::read_to_string(&out).expect("probe output"),
+		"7 7 127 127 127 127",
+		"by name and through `env`: `.EXE`, then `.COM` for one command, then `.COM`"
+	);
+}
+
+/// The git tool finds the git binary with the session's `PATHEXT` too:
+/// `git.exe` (a copy of cmd.exe) runs with `.EXE` and is not found with
+/// `.COM` only, with the tool on as with the shell's own search (the
+/// control, the tool off).
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_git_tool_searches_with_the_session_pathext() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	fs::copy(system.join("System32").join("cmd.exe"), dir.path().join("git.exe"))
+		.expect("copy cmd.exe");
+	let out = dir.path().join("codes");
+	let command = format!(
+		"git /c exit 7; a=$?; PATHEXT=.COM; git /c exit 7; printf '%s %s' \"$a\" \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	for guard in ["0", "1"] {
+		let mut vars = search_vars(dir.path(), ".EXE");
+		vars.insert("PI_GIT_GUARD".into(), guard.into());
+		vars.insert("PI_SMART_GIT".into(), "0".into());
+		let mut session = session_with(vars, dir.path());
+		let _ = fs::remove_file(&out);
+		session
+			.run_test(command.clone(), &TestStdio::null())
+			.await
+			.expect("run probe");
+		assert_eq!(
+			fs::read_to_string(&out).expect("probe output"),
+			"7 127",
+			"PI_GIT_GUARD={guard}: `.EXE`, then `.COM`"
+		);
+	}
+}
+
+/// On Windows a drive-relative name (`C:drive-probe.exe`) names a path, that
+/// drive's current directory: by name, through `exec` and through `env` it
+/// runs the file in the shell's working directory, as the absolute spelling
+/// does (the control), and no `PATH` search runs for it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_windows_drive_relative_name_runs_the_file_at_that_drive() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	let probe = dir.path().join("drive-probe.exe");
+	fs::copy(system.join("System32").join("cmd.exe"), &probe).expect("copy cmd.exe");
+	let absolute = probe.to_str().expect("utf8 probe path");
+	let drive = absolute.as_bytes()[0];
+	assert!(
+		drive.is_ascii_alphabetic() && absolute.as_bytes()[1] == b':',
+		"the probe {absolute:?} is on no drive"
+	);
+	let relative = format!("{}:drive-probe.exe", char::from(drive));
+	let out = dir.path().join("codes");
+	let command = format!(
+		"{a} /c exit 7; a=$?; {r} /c exit 7; b=$?; (exec {r} /c exit 7); c=$?; env {r} /c exit 7; \
+		 printf '%s %s %s %s' \"$a\" \"$b\" \"$c\" \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path")),
+		a = quote_arg(absolute),
+		r = quote_arg(&relative),
+	);
+	let mut session = session_with(std::env::vars().collect(), dir.path());
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	assert_eq!(
+		fs::read_to_string(&out).expect("probe output"),
+		"7 7 7 7",
+		"the absolute spelling, then {relative} by name, through `exec` and through `env`"
+	);
+}
+
+/// `exec` runs a Windows path in any mix of `\` and `/`, absolute or
+/// relative. Each runs as `mixed-probe` (`exec -a`): the probe is a copy of
+/// cmd.exe, which reads its switches from its whole command line, its own
+/// name included, so a `/` in the name it is given makes it fail with "The
+/// system cannot find the path specified." (exit 1) after it started.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_runs_a_windows_path_in_any_mix_of_separators() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let nested = dir.path().join("sub").join("deep");
+	fs::create_dir_all(&nested).expect("probe directories");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	let probe = nested.join("mixed-probe.exe");
+	fs::copy(system.join("System32").join("cmd.exe"), &probe).expect("copy cmd.exe");
+	let absolute = probe.to_str().expect("utf8 probe path").to_owned();
+	let (base, file) = absolute.rsplit_once('\\').expect("a Windows probe path");
+	let absolute_mixed = format!("{base}/{file}");
+	let spellings = [
+		absolute.as_str(),
+		absolute_mixed.as_str(),
+		"sub/deep/mixed-probe.exe",
+		r"sub\deep\mixed-probe.exe",
+		r"sub\deep/mixed-probe.exe",
+		r".\sub/deep/mixed-probe.exe",
+	];
+	let out = dir.path().join("codes");
+	let cases: Vec<String> = spellings
+		.iter()
+		.map(|spelling| format!("(exec -a mixed-probe {} /c exit 7); echo $?", quote_arg(spelling)))
+		.collect();
+	let command = format!(
+		"{{ {}; }} > {}",
+		cases.join("; "),
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	let mut session = session_with(std::env::vars().collect(), dir.path());
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	let codes = fs::read_to_string(&out).expect("probe output");
+	assert_eq!(codes.lines().collect::<Vec<_>>(), ["7"; 6], "spellings {spellings:?}");
 }

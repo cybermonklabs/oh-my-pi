@@ -354,6 +354,183 @@ mod tests {
 		});
 	}
 
+	/// What a thread has drained from a pipe so far.
+	#[cfg(any(feature = "util.cat", feature = "util.grep"))]
+	#[derive(Clone, Default)]
+	struct Drained(std::sync::Arc<(std::sync::Mutex<Vec<u8>>, std::sync::Condvar)>);
+
+	#[cfg(any(feature = "util.cat", feature = "util.grep"))]
+	impl Drained {
+		fn start(mut reader: PipeReader) -> Self {
+			let drained = Self::default();
+			let shared = drained.clone();
+			std::thread::spawn(move || {
+				let mut buf = vec![0u8; 1 << 16];
+				while let Ok(n @ 1..) = reader.read(&mut buf) {
+					let (bytes, arrived) = &*shared.0;
+					bytes.lock().unwrap().extend_from_slice(&buf[..n]);
+					arrived.notify_all();
+				}
+			});
+			drained
+		}
+
+		/// Whether at least `len` bytes arrived within `timeout`.
+		fn wait_len(&self, len: usize, timeout: Duration) -> bool {
+			let (bytes, arrived) = &*self.0;
+			let bytes = bytes.lock().unwrap();
+			let (bytes, _) = arrived
+				.wait_timeout_while(bytes, timeout, |bytes| bytes.len() < len)
+				.unwrap();
+			bytes.len() >= len
+		}
+	}
+
+	/// Runs `body` on a runtime of its own, whose workers run the utility,
+	/// then drops the runtime without waiting for its threads: a utility that
+	/// blocks a worker or its blocking pool in a read fails the row by its
+	/// timeouts instead of hanging it.
+	#[cfg(any(feature = "util.cat", feature = "util.grep"))]
+	fn on_runtime<T>(body: impl Future<Output = T>) -> T {
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(2)
+			.enable_all()
+			.build()
+			.expect("test runtime");
+		let result = runtime.block_on(body);
+		runtime.shutdown_background();
+		result
+	}
+
+	/// `argv` echoes `line`, queued on its stdin pipe, before end of input,
+	/// and a cancel while it waits on the then-empty pipe (writer open) ends
+	/// it with 130.
+	#[cfg(any(feature = "util.cat", feature = "util.grep"))]
+	fn echo_then_cancel(argv: &[&str], line: &'static [u8]) -> Result<i32, String> {
+		let what = argv.join(" ");
+		on_runtime(async move {
+			let (mut invocation, mut stdin, stdout, _stderr) = piped(argv);
+			let cancel = CancellationToken::new();
+			invocation.cancel = Some(cancel.clone());
+			stdin.write_all(line).expect("write stdin");
+			let out = Drained::start(stdout);
+			let running = tokio::spawn(run(invocation));
+			let echoed =
+				tokio::task::spawn_blocking(move || out.wait_len(line.len(), Duration::from_secs(10)))
+					.await
+					.expect("wait task");
+			if !echoed {
+				return Err(format!("{what} did not echo its queued line within 10 s"));
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+			if running.is_finished() {
+				return Err(format!("{what} ended while its stdin pipe was still open"));
+			}
+			cancel.cancel();
+			let code = tokio::time::timeout(Duration::from_secs(10), running)
+				.await
+				.map_err(|_| format!("{what} still ran 10 s after the cancel"))?
+				.expect("utility task");
+			drop(stdin);
+			Ok(code)
+		})
+	}
+
+	/// Fifty one-line round trips through `argv`: write `x\n`, wait for its
+	/// echo. Each echo comes before the next line is written, so no line
+	/// waits for later input or for the end of input.
+	#[cfg(any(feature = "util.cat", feature = "util.grep"))]
+	fn round_trips(argv: &[&str]) -> Result<i32, String> {
+		const ROUNDS: usize = 50;
+		let what = argv.join(" ");
+		on_runtime(async move {
+			let (invocation, mut stdin, stdout, _stderr) = piped(argv);
+			let out = Drained::start(stdout);
+			let running = tokio::spawn(run(invocation));
+			let rounds = tokio::task::spawn_blocking(move || {
+				for round in 1..=ROUNDS {
+					stdin.write_all(b"x\n").expect("write stdin");
+					if !out.wait_len(2 * round, Duration::from_secs(10)) {
+						return Err(round);
+					}
+				}
+				Ok(())
+			});
+			if let Err(round) = rounds.await.expect("round-trip task") {
+				return Err(format!("{what}: no echo of round {round} within 10 s"));
+			}
+			tokio::time::timeout(Duration::from_secs(10), running)
+				.await
+				.map_err(|_| format!("{what} still ran 10 s after its stdin closed"))
+				.map(|code| code.expect("utility task"))
+		})
+	}
+
+	/// On Windows a pipe's metadata reads as a regular file's, which made
+	/// cat's stdout to a pipe block-buffered: the echo came only at end of
+	/// input.
+	#[cfg(feature = "util.cat")]
+	#[test]
+	fn cat_echoes_queued_input_then_a_cancel_ends_it() {
+		assert_eq!(echo_then_cancel(&["cat"], b"hello\n"), Ok(130));
+	}
+
+	#[cfg(feature = "util.cat")]
+	#[test]
+	fn cat_echoes_each_line_before_the_next() {
+		assert_eq!(round_trips(&["cat"]), Ok(0));
+	}
+
+	/// grep reads stdin through the async reader, which on Windows read a
+	/// pipe inline, on the runtime's thread, where no cancel reached it.
+	#[cfg(feature = "util.grep")]
+	#[test]
+	fn line_buffered_grep_echoes_queued_input_then_a_cancel_ends_it() {
+		assert_eq!(echo_then_cancel(&["grep", "--line-buffered", "x"], b"hello x\n"), Ok(130));
+	}
+
+	/// grep held back a first line shorter than three bytes (`x\n`) until
+	/// more input came, looking for a byte-order mark it cannot begin.
+	#[cfg(feature = "util.grep")]
+	#[test]
+	fn line_buffered_grep_echoes_each_line_before_the_next() {
+		assert_eq!(round_trips(&["grep", "--line-buffered", "x"]), Ok(0));
+	}
+
+	/// cat reading the console's input, as in an interactive shell with no
+	/// redirect: a cancel while no key is pressed ends it with 130. The read
+	/// blocked in the console until a line ended, where no cancel reached it.
+	#[cfg(all(windows, feature = "util.cat"))]
+	#[test]
+	fn a_cancel_ends_a_read_of_the_console() {
+		let console = match std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open("CONIN$")
+		{
+			Ok(console) if std::io::IsTerminal::is_terminal(&console) => console,
+			Ok(_) => panic!("UNKNOWN: CONIN$ is not a console here"),
+			Err(error) => panic!("UNKNOWN: no console to read here: {error}"),
+		};
+		let ended = on_runtime(async move {
+			let (mut invocation, _stdin, _stdout, _stderr) = piped(&["cat"]);
+			invocation.stdio[0] = Fd::from(console);
+			let cancel = CancellationToken::new();
+			invocation.cancel = Some(cancel.clone());
+			let running = tokio::spawn(run(invocation));
+			tokio::time::sleep(Duration::from_millis(300)).await;
+			if running.is_finished() {
+				return Err(format!("UNKNOWN: cat ended before the cancel, with {:?}", running.await));
+			}
+			cancel.cancel();
+			tokio::time::timeout(Duration::from_secs(10), running)
+				.await
+				.map_err(|_| "cat still ran 10 s after the cancel".to_owned())
+				.map(|code| code.expect("cat task"))
+		});
+		assert_eq!(ended, Ok(130));
+	}
+
 	#[cfg(feature = "util.sleep")]
 	#[tokio::test]
 	async fn sleep_runs_as_a_process_builtin() {
