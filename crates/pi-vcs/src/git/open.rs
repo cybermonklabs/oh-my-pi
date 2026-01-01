@@ -365,7 +365,13 @@ fn git_parse_int(value: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-	use std::{collections::BTreeSet, ffi::OsString, fs, path::PathBuf, process::Command};
+	use std::{
+		collections::BTreeSet,
+		ffi::OsString,
+		fs,
+		path::{Path, PathBuf},
+		process::Command,
+	};
 
 	use super::{ConfigScopes, GlobalConfig, base_options, git_env_bool, permissions};
 
@@ -597,16 +603,32 @@ mod tests {
 		});
 	}
 
-	/// A repository whose own configuration names the email, beside a system
-	/// file and a `GIT_CONFIG_GLOBAL` file that each name a user, and what gix
-	/// read under `scopes`: `user.name`, `user.email`, `system.only` and the
-	/// files the values came from.
+	/// [`read_scopes_in`] under a temporary directory of this run's `TMP`.
 	fn read_scopes(
 		scopes: ConfigScopes,
 		global: Option<&str>,
 	) -> (Vec<Option<String>>, BTreeSet<PathBuf>) {
 		let temp = tempfile::tempdir().expect("tempdir");
-		let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
+		read_scopes_in(temp.path(), scopes, global)
+	}
+
+	/// A repository under `temp` whose own configuration names the email,
+	/// beside a system file and a `GIT_CONFIG_GLOBAL` file that each name a
+	/// user, and what gix read under `scopes`: `user.name`, `user.email`,
+	/// `system.only` and the files the values came from.
+	///
+	/// `temp` is taken in either spelling Windows gives it. Its symlinks are
+	/// resolved, as `fs::canonicalize` resolves them, and the verbatim
+	/// `\\?\C:\...` prefix is removed: `canonicalize` always returns that form
+	/// and `gix::path::realpath` keeps one `TMP` already has, and Git for
+	/// Windows cannot make a repository under it ("cannot mkdir ...: Invalid
+	/// argument").
+	fn read_scopes_in(
+		temp: &Path,
+		scopes: ConfigScopes,
+		global: Option<&str>,
+	) -> (Vec<Option<String>>, BTreeSet<PathBuf>) {
+		let root = crate::git::real_path(temp).expect("real tempdir");
 		let system = root.join("system-gitconfig");
 		fs::write(
 			&system,
@@ -619,12 +641,9 @@ mod tests {
 		)
 		.expect("write global file");
 		let repo = root.join("repo");
-		// Named from the temporary directory as created: on Windows
-		// `fs::canonicalize` returns a verbatim (`\\?\`) path, and git cannot
-		// create a directory under one.
 		let init = Command::new("git")
-			.args(["init", "-q", "repo"])
-			.current_dir(temp.path())
+			.args(["init", "-q"])
+			.arg(&repo)
 			.env("GIT_CONFIG_GLOBAL", "/dev/null")
 			.env("GIT_CONFIG_NOSYSTEM", "1")
 			.output()
@@ -701,5 +720,40 @@ mod tests {
 			read_scopes(ConfigScopes { system: false, global: GlobalConfig::Skipped }, None);
 		assert_eq!(values, [None, Some("local@example.com".into()), None]);
 		assert_eq!(read, files(&["repo/.git/config"]));
+	}
+
+	/// A runner whose `TMP` already has the verbatim `\\?\C:\...` prefix hands
+	/// that spelling to the fixture, and `gix::path::realpath` keeps it. Git
+	/// for Windows refuses it, so the fixture stopped in its own setup before
+	/// gix read any configuration. Both spellings of one temporary directory
+	/// read the same scopes.
+	///
+	/// The verbatim spelling is `fs::canonicalize`'s own answer, never a
+	/// `\\?\` written in front of a path that may already carry one: under a
+	/// verbatim `TMP` that builds `\\?\\\?\C:\...`, which names nothing.
+	#[cfg(windows)]
+	#[test]
+	fn the_scopes_are_read_under_a_verbatim_temporary_root() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let verbatim = fs::canonicalize(temp.path()).expect("canonical tempdir");
+		assert!(
+			verbatim.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"canonicalize answers the verbatim spelling: {}",
+			verbatim.display()
+		);
+		assert!(
+			verbatim.is_dir(),
+			"verbatim spelling reaches the temporary root: {}",
+			verbatim.display()
+		);
+
+		let set = ConfigScopes { system: true, global: GlobalConfig::Home };
+		let (values, read) = read_scopes_in(&verbatim, set, Some("global-gitconfig"));
+		assert_eq!(values, [
+			Some("Global".into()),
+			Some("local@example.com".into()),
+			Some("yes".into())
+		]);
+		assert_eq!(read, files(&["system-gitconfig", "global-gitconfig", "repo/.git/config"]));
 	}
 }

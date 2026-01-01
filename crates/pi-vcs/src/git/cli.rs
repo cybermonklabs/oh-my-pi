@@ -1278,7 +1278,7 @@ pub async fn clone(
 		args.push("--single-branch".to_owned());
 	}
 	args.push(url.to_owned());
-	args.push(absolute.to_string_lossy().into_owned());
+	args.push(super::git_path_text("git clone", &absolute)?);
 
 	let run_options = RunOptions {
 		timeout: Some(options.timeout.unwrap_or(NETWORK_TIMEOUT)),
@@ -1315,6 +1315,68 @@ mod tests {
 	/// Set on the re-executed child; carries the fixture repository it should
 	/// probe. Its presence is what tells the test body which side it is on.
 	const ENV_PROBE_REPO: &str = "PI_VCS_TEST_ENV_PROBE_REPO";
+
+	/// A clone target spelled verbatim is an ordinary directory that has a
+	/// plain spelling, and the clone must write that spelling to git rather
+	/// than refuse the path: end to end, a real `git clone` into a
+	/// `\\?\C:\…` target that is not there yet.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn clone_takes_an_ordinary_verbatim_target() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let verbatim = std::fs::canonicalize(temp.path()).expect("canonical tempdir");
+		assert!(
+			verbatim.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"canonicalize answers the verbatim spelling: {}",
+			verbatim.display()
+		);
+		let source = crate::git::real_path(temp.path())
+			.expect("plain temporary root")
+			.join("source");
+		std::fs::create_dir(&source).expect("source directory");
+		for args in [
+			vec!["init".to_owned(), "-q".to_owned(), "-b".to_owned(), "main".to_owned()],
+			vec!["config".to_owned(), "user.name".to_owned(), "Test".to_owned()],
+			vec!["config".to_owned(), "user.email".to_owned(), "test@example.com".to_owned()],
+			vec![
+				"commit".to_owned(),
+				"-q".to_owned(),
+				"--allow-empty".to_owned(),
+				"-m".to_owned(),
+				"base".to_owned(),
+			],
+		] {
+			let out = run_sync(&source, &args, SYNC_TIMEOUT).expect("git in the source");
+			assert_eq!(out.exit_code, 0, "git {args:?}: {out:?}");
+		}
+
+		let target = verbatim.join("clone");
+		clone(&source.to_string_lossy().replace('\\', "/"), &target, &CloneOptions::default(), None)
+			.await
+			.expect("clone into an ordinary verbatim target");
+		assert!(target.join(".git").is_dir(), "the clone left no checkout at {}", target.display());
+		let head = run_sync(&target, &["rev-parse".to_owned(), "HEAD".to_owned()], SYNC_TIMEOUT)
+			.expect("git in the clone");
+		assert_eq!(head.exit_code, 0, "git in the clone: {head:?}");
+
+		// The control: a target Win32 reads as another directory is still
+		// refused by name, before any git runs.
+		let dotted = verbatim.join("checkout.");
+		let refused = clone(
+			&source.to_string_lossy().replace('\\', "/"),
+			&dotted,
+			&CloneOptions::default(),
+			None,
+		)
+		.await
+		.expect_err("a target with no plain spelling must be refused")
+		.to_string();
+		assert!(refused.contains("cannot be given to git"), "{refused}");
+		assert!(
+			!verbatim.join("checkout").exists(),
+			"the refused target was cloned into its Win32 sibling"
+		);
+	}
 
 	/// Asks git to report the ambient variables it was started with. A `!`-alias
 	/// is the only way to make git print its own environment.
