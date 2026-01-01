@@ -1,9 +1,10 @@
 //! `echo`, `read` and the `select` query.
 
 use bstr::{BString, ByteSlice};
+use pi_builtins::held::{self, TooLong};
 
 use super::{
-	Ctx, Need, R, done, number, opts,
+	Ctx, Need, R, Resume, done, number, opts,
 	vars::{Lhs, set_value},
 };
 use crate::bash::{
@@ -196,48 +197,38 @@ pub fn bind_lhs(ctx: &mut Ctx<'_, '_>, lhs: Lhs<'_>, value: AssignValue) -> bool
 	}
 }
 
-/// One character of `read`'s input: where its bytes start in
-/// [`Line::bytes`], and whether a backslash escaped it (escaped characters
-/// never delimit fields).
-#[derive(Clone, Copy, Debug)]
-struct Ch {
-	at:      usize,
-	escaped: bool,
-}
-
 /// Input of `read` after backslash processing, cut into the locale's
-/// characters.
-#[derive(Default)]
-struct Line {
-	bytes: Vec<u8>,
-	/// One entry per character once a character is multibyte or escaped;
-	/// until then (`!wide`) character `k` is byte `k`, unescaped.
-	chars: Vec<Ch>,
-	wide:  bool,
+/// characters. Its bytes and its metadata count together against the
+/// limit of held input ([`Line::held`], [`held::INPUT_MAX`]): 4 bytes per
+/// escaped character, and 4 per character once one is multibyte.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Line {
+	bytes:   Vec<u8>,
+	/// Where each character's bytes start, once a character is multibyte;
+	/// until then character `k` is byte `k`.
+	starts:  Option<Vec<u32>>,
+	/// The characters a backslash escaped (they never delimit fields), in
+	/// order.
+	escaped: Vec<u32>,
 }
 
 impl Line {
 	/// Number of characters.
-	const fn len(&self) -> usize {
-		if self.wide {
-			self.chars.len()
-		} else {
-			self.bytes.len()
-		}
+	fn len(&self) -> usize {
+		self.starts.as_ref().map_or(self.bytes.len(), Vec::len)
 	}
 
 	/// Byte offset of character `k` (the end for `k == len`).
 	fn at(&self, k: usize) -> usize {
-		if self.wide {
-			self.chars.get(k).map_or(self.bytes.len(), |c| c.at)
-		} else {
-			k.min(self.bytes.len())
+		match &self.starts {
+			Some(starts) => starts.get(k).map_or(self.bytes.len(), |&at| at as usize),
+			None => k.min(self.bytes.len()),
 		}
 	}
 
 	/// Whether a backslash escaped character `k`.
 	fn escaped(&self, k: usize) -> bool {
-		self.wide && self.chars[k].escaped
+		u32::try_from(k).is_ok_and(|k| self.escaped.binary_search(&k).is_ok())
 	}
 
 	/// The bytes of character `k`.
@@ -255,28 +246,47 @@ impl Line {
 		BString::from(self.bytes.as_slice())
 	}
 
-	fn push(&mut self, bytes: &[u8], escaped: bool) {
-		if !self.wide && (bytes.len() != 1 || escaped) {
-			self.chars = (0..self.bytes.len())
-				.map(|at| Ch { at, escaped: false })
-				.collect();
-			self.wide = true;
+	/// The bytes it holds: its text and 4 per position it keeps.
+	fn held(&self) -> usize {
+		self.bytes.len() + 4 * (self.starts.as_ref().map_or(0, Vec::len) + self.escaped.len())
+	}
+
+	/// A character of `bytes`, escaped or not.
+	fn push(&mut self, bytes: &[u8], escaped: bool) -> Result<(), TooLong> {
+		let k = self.len();
+		let wide = self.starts.is_some() || bytes.len() != 1;
+		// The positions this character adds: its own, the earlier ones a
+		// first multibyte character needs, and its escape.
+		let positions = if self.starts.is_some() {
+			1
+		} else if wide {
+			k + 1
+		} else {
+			0
+		} + usize::from(escaped);
+		held::check(self.held() + bytes.len() + 4 * positions)?;
+		if wide {
+			let at = self.bytes.len();
+			let starts = self.starts.get_or_insert_with(|| (0..at as u32).collect());
+			starts.push(at as u32);
 		}
-		if self.wide {
-			self.chars.push(Ch { at: self.bytes.len(), escaped });
+		if escaped {
+			self.escaped.push(k as u32);
 		}
 		self.bytes.extend_from_slice(bytes);
+		Ok(())
 	}
 
 	/// Characters of one unescaped byte each.
-	fn push_bytes(&mut self, run: &[u8]) {
-		if self.wide {
-			let at = self.bytes.len();
-			self
-				.chars
-				.extend((at..at + run.len()).map(|at| Ch { at, escaped: false }));
+	fn push_bytes(&mut self, run: &[u8]) -> Result<(), TooLong> {
+		let per = if self.starts.is_some() { 5 } else { 1 };
+		held::check(self.held() + run.len() * per)?;
+		let at = self.bytes.len() as u32;
+		if let Some(starts) = &mut self.starts {
+			starts.extend((0..run.len() as u32).map(|i| at + i));
 		}
 		self.bytes.extend_from_slice(run);
+		Ok(())
 	}
 }
 
@@ -302,9 +312,11 @@ fn plain_len(data: &[u8], raw: bool, delim: Option<u8>, cs: Charset) -> usize {
 /// bash's `read` loop over successive chunks of input: backslash
 /// handling, NUL skipping, the delimiter, and the characters `-n` counts.
 /// A multibyte character is read whole (bash's `read_mbchar`), so its
-/// later bytes are never a backslash or the delimiter.
-#[derive(Default)]
-struct LineState {
+/// later bytes are never a backslash or the delimiter. A part of the read
+/// (a continuation line) continues it: it is the progress a run of `read`
+/// leaves for the next ([`ReadResume`]).
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct LineState {
 	line:       Line,
 	/// The last byte was an unescaped backslash.
 	pass_next:  bool,
@@ -316,20 +328,24 @@ struct LineState {
 
 impl LineState {
 	/// Feed `data`; `true` when an unescaped delimiter ended the line.
-	fn feed(&mut self, mut data: &[u8], raw: bool, delim: Option<u8>, cs: Charset) -> bool {
+	///
+	/// # Errors
+	///
+	/// [`TooLong`] once the line and its metadata pass the limit.
+	fn feed(&mut self, mut data: &[u8], raw: bool, delim: Option<u8>, cs: Charset) -> Result<bool, TooLong> {
 		while let Some((&c, after)) = data.split_first() {
 			if self.mb.is_empty() && !self.pass_next {
 				let run = plain_len(data, raw, delim, cs);
 				if run > 0 {
-					self.line.push_bytes(&data[..run]);
+					self.line.push_bytes(&data[..run])?;
 					data = &data[run..];
 					continue;
 				}
 			}
 			data = after;
 			if self.mb.is_empty() {
-				if self.step(c, raw, delim, cs) {
-					return true;
+				if self.step(c, raw, delim, cs)? {
+					return Ok(true);
 				}
 				continue;
 			}
@@ -341,66 +357,71 @@ impl LineState {
 			// bytes after it are input again.
 			let rest = self.mb.split_off(n);
 			let ch = std::mem::take(&mut self.mb);
-			self.line.push(&ch, self.mb_escaped);
+			self.line.push(&ch, self.mb_escaped)?;
 			for r in rest {
-				if self.step(r, raw, delim, cs) {
-					return true;
+				if self.step(r, raw, delim, cs)? {
+					return Ok(true);
 				}
 			}
 		}
-		false
+		Ok(false)
 	}
 
 	/// One byte outside a multibyte character.
-	fn step(&mut self, c: u8, raw: bool, delim: Option<u8>, cs: Charset) -> bool {
+	fn step(&mut self, c: u8, raw: bool, delim: Option<u8>, cs: Charset) -> Result<bool, TooLong> {
 		if self.pass_next {
 			self.pass_next = false;
 			// `\<newline>` (and `\<NUL>`) vanish.
 			if c != b'\n' && c != 0 {
-				self.start(c, true, cs);
+				self.start(c, true, cs)?;
 			}
-			return false;
+			return Ok(false);
 		}
 		if c == b'\\' && !raw {
 			self.pass_next = true;
-			return false;
+			return Ok(false);
 		}
 		if Some(c) == delim {
-			return true;
+			return Ok(true);
 		}
 		if c != 0 {
-			self.start(c, false, cs);
+			self.start(c, false, cs)?;
 		}
-		false
+		Ok(false)
 	}
 
 	/// A character starting with byte `c`.
-	fn start(&mut self, c: u8, escaped: bool, cs: Charset) {
+	fn start(&mut self, c: u8, escaped: bool, cs: Charset) -> Result<(), TooLong> {
 		if locale::char_len(cs, &[c], true).is_none() {
 			self.mb.push(c);
 			self.mb_escaped = escaped;
+			Ok(())
 		} else {
-			self.line.push(&[c], escaped);
+			self.line.push(&[c], escaped)
 		}
 	}
 
 	/// The line once input ended: an unfinished multibyte character keeps
 	/// its bytes, as one character.
-	fn finish(mut self) -> Line {
+	///
+	/// # Errors
+	///
+	/// [`TooLong`] when that character passes the limit.
+	fn finish(mut self) -> Result<Line, TooLong> {
 		if !self.mb.is_empty() {
 			let mb = std::mem::take(&mut self.mb);
-			self.line.push(&mb, self.mb_escaped);
+			self.line.push(&mb, self.mb_escaped)?;
 		}
-		self.line
+		Ok(self.line)
 	}
 
 	/// Whether `n` whole characters were read.
-	const fn full(&self, n: usize) -> bool {
+	fn full(&self, n: usize) -> bool {
 		self.line.len() >= n && self.mb.is_empty()
 	}
 
 	/// Bytes to ask for next so no more than `n` characters are read.
-	const fn want(&self, n: usize) -> usize {
+	fn want(&self, n: usize) -> usize {
 		if self.mb.is_empty() {
 			n.saturating_sub(self.line.len())
 		} else {
@@ -539,6 +560,9 @@ enum Ended {
 	Eof,
 	/// The timeout passed first (status 142).
 	TimedOut,
+	/// The line and its metadata grew past [`probe::INPUT_MAX`]: a read
+	/// error (status 1).
+	TooLong,
 }
 
 /// What [`read_line`] reads: the fd, where to stop, and how long to wait.
@@ -552,24 +576,48 @@ struct LineSpec {
 	timeout_ns: Option<u64>,
 }
 
+/// The progress of a `read` of several parts (continuation lines) one run
+/// leaves for the next ([`Resume::Read`]): the line so far, and the part
+/// whose answer the next run takes.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct ReadResume {
+	pub(super) fd:   i32,
+	pub(super) part: u32,
+	st:              LineState,
+}
+
+/// The line and how the read ended, once `st` is complete.
+fn close(st: LineState, ended: Ended) -> (Line, Ended) {
+	match st.finish() {
+		Ok(line) => (line, ended),
+		Err(TooLong { .. }) => (Line::default(), Ended::TooLong),
+	}
+}
+
 /// Read one line (or up to `delim`/`nchars` characters) from `fd`,
 /// joining `\` continuation lines unless `raw`. `prompt` goes to stderr
-/// before the first read.
+/// before the first read. Each part is a probe answered between two runs
+/// of the builtin; a run continues from the line the run before left
+/// ([`ReadResume`]), so no part is read or fed twice. The deadline and the
+/// cancel are the part loop's ([`probe::pace`]), never this read's.
 fn read_line(
 	ctx: &mut Ctx<'_, '_>,
 	spec: LineSpec,
 	prompt: Option<&[u8]>,
 ) -> Result<(Line, Ended), Need> {
 	let LineSpec { fd, delim, nchars, raw, cs, timeout_ns } = spec;
-	let mut st = LineState::default();
-	let mut part = 0;
+	let (mut st, mut part) = match ctx.resume.take() {
+		Some(Resume::Read(r)) if r.fd == fd => (r.st, r.part),
+		_ => (LineState::default(), 0),
+	};
 	loop {
 		if nchars.is_some_and(|n| st.full(n)) {
-			return Ok((st.finish(), Ended::Complete));
+			return Ok(close(st, Ended::Complete));
 		}
 		let want = nchars.map(|n| st.want(n));
-		let probe = Probe::Input { fd, delim, lines: 1, nchars: want, part, timeout_ns };
-		let answer = match ctx.probe(probe) {
+		let probe =
+			Probe::Input { fd, delim, lines: 1, nchars: want, part, timeout_ns, bash_read: true };
+		let answer = match ctx.probe_ref(&probe) {
 			Ok(a) => a,
 			Err(need) => {
 				// The builtin runs once per answered probe, so the prompt is
@@ -579,21 +627,26 @@ fn read_line(
 				{
 					ctx.vp.out.push_back(PendingWrite::new(2, p.into()));
 				}
+				ctx.resume = Some(Resume::Read(ReadResume { fd, part, st }));
 				return Err(need);
 			},
 		};
-		let ProbeResult::Input { data, eof, timed_out } = answer else {
-			return Ok((st.finish(), Ended::Eof));
+		let (data, eof, timed_out) = match answer {
+			ProbeResult::Input { data, eof, timed_out } => (data, *eof, *timed_out),
+			ProbeResult::Bytes(Err(_)) => return Ok(close(st, Ended::TooLong)),
+			_ => return Ok(close(st, Ended::Eof)),
 		};
-		let ended = st.feed(&data, raw, delim, cs);
+		let Ok(ended) = st.feed(data, raw, delim, cs) else {
+			return Ok((Line::default(), Ended::TooLong));
+		};
 		if timed_out {
-			return Ok((st.finish(), Ended::TimedOut));
+			return Ok(close(st, Ended::TimedOut));
 		}
 		if ended {
-			return Ok((st.finish(), Ended::Complete));
+			return Ok(close(st, Ended::Complete));
 		}
 		if eof {
-			return Ok((st.finish(), Ended::Eof));
+			return Ok(close(st, Ended::Eof));
 		}
 		part += 1;
 	}
@@ -722,6 +775,11 @@ pub fn read(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			Ended::Eof => 1,
 			// 128 + SIGALRM, as bash reports a `read` timeout.
 			Ended::TimedOut => 142,
+			// bash's read error: the message, and no variable is set.
+			Ended::TooLong => {
+				ctx.usage(format!("read error: {fd}: {}", probe::too_long()));
+				return done(1);
+			},
 		};
 		(marked, status)
 	};
@@ -858,12 +916,15 @@ fn terminal_size(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8], default: 
 
 /// The next `select` choice: print the menu (first time, or after an
 /// empty reply) and `$PS3`, read a line into `REPLY`. `Ok(None)` at end of
-/// input; `Err` parks the loop op.
+/// input; `Err` parks the loop op. An empty reply is consumed at once: the
+/// loop record keeps the menu to print, and the next read starts afresh (no
+/// earlier line is read again). Each read's probe paces the op, over all
+/// the lines it reads ([`probe::pace`]: a cancel, the other jobs).
 pub fn select_next(
 	k: &mut Kernel,
 	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
-	_line: u32,
+	line_no: u32,
 ) -> Result<Option<(BString, BString)>, Flow> {
 	let Some(rec) = vp.frames.last().and_then(|f| f.loops.last()) else {
 		return Ok(None);
@@ -882,10 +943,16 @@ pub fn select_next(
 		.last_mut()
 		.and_then(|f| f.scratch.take())
 		.unwrap_or_default();
-	let mut part = 0;
 	let result = loop {
-		let p =
-			Probe::Input { fd: 0, delim: Some(b'\n'), lines: 1, nchars: None, part, timeout_ns: None };
+		let p = Probe::Input {
+			fd: 0,
+			delim: Some(b'\n'),
+			lines: 1,
+			nchars: None,
+			part: 0,
+			timeout_ns: None,
+			bash_read: true,
+		};
 		// zsh pages the menu: each page moves `more` on, so a replayed
 		// part computes it again.
 		let zsh_menu = if zsh && print_menu {
@@ -920,8 +987,13 @@ pub fn select_next(
 				},
 			}
 		};
-		let ProbeResult::Input { data, eof, .. } = answer else {
-			break None;
+		let (data, eof) = match answer {
+			ProbeResult::Input { data, eof, .. } => (data, eof),
+			ProbeResult::Bytes(Err(e)) => {
+				k.diag(cx, vp, line_no, Diag::Usage { msg: format!("read error: 0: {e}").into() });
+				break None;
+			},
+			_ => break None,
 		};
 		if eof && data.is_empty() {
 			if zsh {
@@ -940,8 +1012,13 @@ pub fn select_next(
 		}
 		let mut line = LineState::default();
 		// REPLY is the whole line: character boundaries do not matter.
-		line.feed(&data, false, Some(b'\n'), Charset::Bytes);
-		let reply = line.finish().all();
+		let fed = line.feed(&data, false, Some(b'\n'), Charset::Bytes);
+		let Ok(reply) = fed.and_then(|_| line.finish()).map(|l| l.all()) else {
+			k.diag(cx, vp, line_no, Diag::Usage {
+				msg: format!("read error: 0: {}", probe::too_long()).into(),
+			});
+			break None;
+		};
 		state::store_var(
 			&mut k.root,
 			cx.store,
@@ -952,7 +1029,15 @@ pub fn select_next(
 		);
 		if reply.is_empty() {
 			print_menu = true;
-			part += 1;
+			if let Some(rec) = vp.frames.last_mut().and_then(|f| f.loops.last_mut())
+				&& let LoopKind::Select { first, more: m, .. } = &mut rec.kind
+			{
+				*first = true;
+				*m = more;
+			}
+			if let Some(io) = sc.io.as_deref_mut() {
+				io.probes.clear();
+			}
 			continue;
 		}
 		let choice = if zsh {
@@ -1053,8 +1138,8 @@ mod tests {
 
 	fn marked(s: &str, raw: bool) -> Line {
 		let mut st = LineState::default();
-		st.feed(s.as_bytes(), raw, Some(b'\n'), Charset::Utf8);
-		st.finish()
+		st.feed(s.as_bytes(), raw, Some(b'\n'), Charset::Utf8).unwrap();
+		st.finish().unwrap()
 	}
 
 	/// `read` into `n` variables, as the builtin splits.
@@ -1110,15 +1195,15 @@ mod tests {
 	#[test]
 	fn character_count_follows_bash() {
 		let mut st = LineState::default();
-		st.feed("é\\x\0y".as_bytes(), false, Some(b'\n'), Charset::Utf8);
+		st.feed("é\\x\0y".as_bytes(), false, Some(b'\n'), Charset::Utf8).unwrap();
 		assert_eq!(st.line.len(), 3);
 		assert!(st.full(3));
 		let mut st = LineState::default();
-		st.feed(&[0xc3], false, Some(b'\n'), Charset::Utf8);
+		st.feed(&[0xc3], false, Some(b'\n'), Charset::Utf8).unwrap();
 		assert!(!st.full(1));
 		assert_eq!(st.want(1), 1);
 		let mut st = LineState::default();
-		st.feed(&[0xc3, 0xa9], false, None, Charset::Bytes);
+		st.feed(&[0xc3, 0xa9], false, None, Charset::Bytes).unwrap();
 		assert_eq!(st.line.len(), 2);
 	}
 
@@ -1129,21 +1214,21 @@ mod tests {
 	fn multibyte_characters_are_read_and_split_whole() {
 		let big5 = Charset::Encoding(encoding_rs::BIG5);
 		let mut st = LineState::default();
-		st.feed(b"\xa3\\ b c\n", false, Some(b'\n'), big5);
-		let line = st.finish();
+		st.feed(b"\xa3\\ b c\n", false, Some(b'\n'), big5).unwrap();
+		let line = st.finish().unwrap();
 		let ws = Ifs::new(b" \t\n", big5);
 		let at = skip_ifs_ws(&ws, &line);
 		let (first, next) = field(&ws, &line, at);
 		assert_eq!(first, &b"\xa3\\"[..]);
 		assert_eq!(field(&ws, &line, next).0, "b");
 		let mut st = LineState::default();
-		st.feed(b"A\xa3\\B\n", false, Some(b'\n'), big5);
-		let line = st.finish();
+		st.feed(b"A\xa3\\B\n", false, Some(b'\n'), big5).unwrap();
+		let line = st.finish().unwrap();
 		assert_eq!(split_all(&Ifs::new(b"\xa3\\", big5), &line), ["A", "B"]);
 		// A UTF-8 IFS character splits only on itself, not on its bytes.
 		let mut st = LineState::default();
-		st.feed("aébé".as_bytes(), true, None, Charset::Utf8);
-		assert_eq!(split_all(&Ifs::new("é".as_bytes(), Charset::Utf8), &st.finish()), ["a", "b"]);
+		st.feed("aébé".as_bytes(), true, None, Charset::Utf8).unwrap();
+		assert_eq!(split_all(&Ifs::new("é".as_bytes(), Charset::Utf8), &st.finish().unwrap()), ["a", "b"]);
 	}
 
 	#[test]
@@ -1164,13 +1249,13 @@ mod tests {
 	#[test]
 	fn backslash_newline_continues_unless_raw() {
 		let mut st = LineState::default();
-		assert!(!st.feed(b"x\\\n", false, Some(b'\n'), Charset::Utf8));
-		assert!(LineState::default().feed(b"x\\\n", true, Some(b'\n'), Charset::Utf8));
+		assert_eq!(st.feed(b"x\\\n", false, Some(b'\n'), Charset::Utf8), Ok(false));
+		assert_eq!(LineState::default().feed(b"x\\\n", true, Some(b'\n'), Charset::Utf8), Ok(true));
 		// An escaped delimiter other than newline is kept.
 		let mut st = LineState::default();
-		assert!(!st.feed(b"a\\;", false, Some(b';'), Charset::Utf8));
-		assert!(st.feed(b"b;", false, Some(b';'), Charset::Utf8));
-		assert_eq!(st.finish().all(), "a;b");
+		assert_eq!(st.feed(b"a\\;", false, Some(b';'), Charset::Utf8), Ok(false));
+		assert_eq!(st.feed(b"b;", false, Some(b';'), Charset::Utf8), Ok(true));
+		assert_eq!(st.finish().unwrap().all(), "a;b");
 	}
 
 	// Golden: bash 5.3.20 `select x in $(seq 30)` with COLUMNS unset.

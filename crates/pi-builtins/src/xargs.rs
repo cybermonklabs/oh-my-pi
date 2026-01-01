@@ -440,15 +440,17 @@ impl Jobs {
 		}
 		let _ = write!(host.stderr, "{line} ?...");
 		let _ = host.stderr.flush();
-		let mut response = Vec::new();
+		// Only the first byte of the answer counts; the rest of its line is
+		// read and dropped, never held.
+		let mut first = None;
 		let mut byte = [0_u8; 1];
 		while host.stdin.read(&mut byte).unwrap_or(0) == 1 {
 			if byte[0] == b'\n' {
 				break;
 			}
-			response.push(byte[0]);
+			first.get_or_insert(byte[0]);
 		}
-		matches!(response.first(), Some(b'y' | b'Y'))
+		matches!(first, Some(b'y' | b'Y'))
 	}
 
 	/// Starts `batch`, then the halves of any refused line, waiting until
@@ -703,8 +705,11 @@ impl ArgumentReader for WhitespaceDelimitedArgumentReader {
 
 		let mut escape: Option<Escape> = None;
 		let mut i = 0;
+		// One argument is input held: past the limit the read fails.
+		let limit = crate::held::input_max();
 		loop {
 			if i == pending.len() {
+				crate::held::check_limit(result.len(), limit)?;
 				pending.resize(4096, 0);
 				// Already hit the end of our buffer, so read in some more data.
 				let bytes_read = loop {
@@ -787,6 +792,8 @@ impl ByteDelimitedArgumentReader {
 
 impl ArgumentReader for ByteDelimitedArgumentReader {
 	fn next(&mut self, host: &mut Host) -> io::Result<Option<Argument>> {
+		// One argument is input held: past the limit the read fails.
+		let limit = crate::held::input_max();
 		loop {
 			let mut result = Vec::new();
 			loop {
@@ -808,6 +815,7 @@ impl ArgumentReader for ByteDelimitedArgumentReader {
 					}
 					break;
 				}
+				crate::held::check_limit(result.len() + bytes_read, limit)?;
 				self.pending.extend_from_slice(&buf[..bytes_read]);
 			}
 			if result.is_empty() {

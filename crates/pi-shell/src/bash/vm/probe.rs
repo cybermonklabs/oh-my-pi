@@ -9,10 +9,12 @@
 use std::task::{Context, Poll};
 
 use bstr::{BStr, BString};
+use pi_builtins::held::Held;
 
 use super::{
 	Cx, Kernel,
 	builtins::history::io::{ErrKind, HistErr, HistOp},
+	control::Ctl,
 	glob::Walk,
 	proc::{Live, PathSearch, Probe, ProbeResult, Scratch, Vproc},
 };
@@ -28,6 +30,133 @@ use crate::bash::{
 /// The cached answer to `p`.
 pub fn cached<'s>(sc: &'s Scratch, p: &Probe) -> Option<&'s ProbeResult> {
 	sc.probes().iter().find(|(q, _)| q == p).map(|(_, r)| r)
+}
+
+/// The most input one probe holds: a `read` line (its delimiter too), the
+/// input `mapfile` stores, a file `.` or `$(< file)` reads. bash grows its
+/// buffer until an allocation fails; this shell runs inside the host
+/// process, which that would kill, so past this the probe fails
+/// ([`too_long`]). The one limit of every holder of input
+/// ([`pi_builtins::held`]).
+pub use pi_builtins::held::INPUT_MAX;
+
+/// Reads one turn of an op makes, over all its parts (a part counts as a
+/// read: [`pace_part`]), before it lets the scheduler run (a cancel, the
+/// other jobs): input that never runs out (`/dev/zero`, `yes 'a\'`) never
+/// parks the op.
+const READS_PER_TURN: u32 = 4096;
+
+/// Bytes one turn of an op takes, as [`READS_PER_TURN`].
+const BYTES_PER_TURN: usize = 1 << 20;
+
+/// The error of a probe whose input passed [`INPUT_MAX`].
+#[must_use]
+pub fn too_long() -> BString {
+	BString::from(pi_builtins::held::TooLong::MAX.to_string())
+}
+
+/// The one check of an op that reads input in parts (a `read` of
+/// continuation lines, `select` over empty lines) and in turns. The probe
+/// runs it before each of its reads, so it runs through a long part; the
+/// builtin part loop runs it between every two parts ([`pace_part`]), so it
+/// runs also for parts that read nothing. Its counters and the deadline
+/// belong to the op, not to a part. No builtin looks at the deadline or the
+/// cancel itself.
+///
+/// - The deadline of bash's `read -t` (the timer in `sc.live`, armed by the
+///   first part and kept through every part): once it has passed the read is
+///   expired ([`ReadProgress::expired`](super::proc::ReadProgress::expired)),
+///   and the probe in flight or the next one answers `timed_out` with what it
+///   holds. Polling the timer also wakes the op at the deadline.
+/// - A pending control request (a cancel, a signal, a pause, a suspend; the
+///   control word, `ctl`) parks the op on `key` and wakes it at once, so the
+///   dispatch loop's safepoint applies it before the op reads on.
+/// - The turn's reads and bytes spent (counted over every part of the op) park
+///   the op the same way, so the scheduler runs: it applies a cancel the host
+///   gives it between steps and runs the other jobs.
+///
+/// Under CPU load a cancel reached the session late on the Windows runners
+/// (two spinning threads per CPU): the session's `run_with` task, woken
+/// from outside the runtime, was polled 340-648 ms after the cancel fired
+/// (0.2-2.9 ms on Ubuntu), and each hop after it took less than 0.5 ms
+/// (`read_runaway_r5::Loaded`). The thread that sees the abort now stops
+/// the run itself ([`RunStopper`](crate::session::RunStopper)).
+///
+/// # Errors
+///
+/// The wait key to park on (the op is woken at once).
+pub(super) fn pace(
+	tcx: &mut Context<'_>,
+	ctl: &Ctl,
+	sc: &mut Scratch,
+	key: WaitKey,
+) -> Result<(), WaitKey> {
+	let expired = match &mut sc.live {
+		Live::Timer(timer) => timer.poll(tcx).is_ready(),
+		_ => false,
+	};
+	let io = sc.io().read();
+	io.expired |= expired;
+	if ctl.word() != 0 || io.turn_reads >= READS_PER_TURN || io.turn_bytes >= BYTES_PER_TURN {
+		io.turn_reads = 0;
+		io.turn_bytes = 0;
+		tcx.waker().wake_by_ref();
+		return Err(key);
+	}
+	Ok(())
+}
+
+/// The builtin part loop's check, between every two parts of an op
+/// (`run_builtin`): [`pace`], with the part counted as a read of the turn.
+/// A builtin whose parts read nothing (`hash` or `type -P` of many names,
+/// one PATH search each) is so stopped by a cancel or the run's deadline as
+/// a read is. A builtin over operands continues at the operand it stopped
+/// at ([`super::builtins::Operands`]), so a part costs the same whatever
+/// came before it, and the count of parts bounds the turn.
+///
+/// # Errors
+///
+/// The wait key to park on (the op is woken at once): the one `p`, the next
+/// part, waits on when it must wait.
+pub(super) fn pace_part(k: &Kernel, sc: &mut Scratch, p: &Probe) -> Result<(), WaitKey> {
+	sc.io().read().turn_reads += 1;
+	pace(&mut Context::from_waker(&k.waker), &k.ctl, sc, part_key(p))
+}
+
+/// The wait key of the op that asks `p`, as [`perform`] parks it.
+fn part_key(p: &Probe) -> WaitKey {
+	match p {
+		Probe::Input { fd, .. } | Probe::Ready { fd } => WaitKey::Read { fd: *fd },
+		Probe::Read { path } => match dev_fd(path) {
+			Some(fd) => WaitKey::Read { fd },
+			None => WaitKey::Fs { op: FsOp::Open, path: path.clone() },
+		},
+		Probe::Stat { path, .. }
+		| Probe::Access { path, .. }
+		| Probe::Path { path, .. }
+		| Probe::Chdir { path }
+		| Probe::RealPath { path } => WaitKey::Fs { op: FsOp::Stat, path: path.clone() },
+		_ => WaitKey::Fs { op: FsOp::Stat, path: BString::default() },
+	}
+}
+
+/// Drop each NUL of `input[from..]` that follows a NUL. The reader drops
+/// NULs ([`Probe::Input`]'s `bash_read`): a run of them reads as one does,
+/// after a backslash too.
+fn squeeze_nul(held: &mut Held, from: usize) {
+	let input = held.as_mut_slice();
+	let mut after_nul = from > 0 && input[from - 1] == 0;
+	let (mut r, mut w) = (from, from);
+	while let Some(&c) = input.get(r) {
+		r += 1;
+		if c == 0 && after_nul {
+			continue;
+		}
+		after_nul = c == 0;
+		input[w] = c;
+		w += 1;
+	}
+	held.truncate(w);
 }
 
 /// `/dev/fd/N`, `/proc/self/fd/N`, `/proc/thread-self/fd/N`, `/dev/stdin`,
@@ -237,14 +366,31 @@ pub fn perform(
 			if let Some(fd) = dev_fd(path) {
 				// `. /dev/stdin`: the engine's fd, not the host process's.
 				let handle = vp.fds.handle(fd);
-				let input = &mut sc.io().input;
 				loop {
+					pace(&mut tcx, &k.ctl, sc, WaitKey::Read { fd })?;
+					let io = sc.io().read();
 					let mut buf = [0u8; 8192];
-					match handle.poll_read(&mut tcx, &mut buf) {
+					// One byte past the limit tells a longer input from one
+					// that ends there.
+					let room = buf.len().min(io.input.room() + 1);
+					let polled = handle.poll_read(&mut tcx, &mut buf[..room]);
+					io.turn_reads += 1;
+					match polled {
 						Poll::Ready(Ok(0)) => {
-							break ProbeResult::Bytes(Ok(BString::from(std::mem::take(input))));
+							break ProbeResult::Bytes(Ok(BString::from(io.input.take())));
 						},
-						Poll::Ready(Ok(n)) => input.extend_from_slice(&buf[..n]),
+						Poll::Ready(Ok(n)) => {
+							io.turn_bytes += n;
+							if io.input.extend_from_slice(&buf[..n]).is_err() {
+								drop(io.input.take());
+								// The rest of this object is the tail of an input the
+								// shell refused: mark it, so no later read (the script
+								// parser's included) takes those bytes for a message of
+								// its own.
+								handle.mark_input_too_long();
+								break ProbeResult::Bytes(Err(too_long()));
+							}
+						},
 						Poll::Ready(Err(e)) => {
 							break ProbeResult::Bytes(Err(BString::from(diag::strerror(&e).as_bytes())));
 						},
@@ -343,7 +489,7 @@ pub fn perform(
 			let handle = input_handle(k, vp, *fd);
 			ProbeResult::Ok(handle.is_open() && handle.poll_read(&mut tcx, &mut []).is_ready())
 		},
-		Probe::Input { fd, delim, lines, nchars, timeout_ns, .. } => {
+		Probe::Input { fd, delim, lines, nchars, timeout_ns, bash_read, .. } => {
 			let handle = input_handle(k, vp, *fd);
 			let seekable = handle.kind() == Some(FileKind::Regular);
 			// A Windows console in line mode ends a line with `\r\n`; a Unix
@@ -352,83 +498,117 @@ pub fn perform(
 			let console_lines = delim == &Some(b'\n')
 				&& handle.kind() == Some(FileKind::Tty)
 				&& k.engine.config().platform == Platform::Windows;
-			// The bytes so far, beside `sc.live` (the timer).
-			let input = &mut sc.io.get_or_insert_with(Box::default).input;
+			// bash's `read -t` alarm: set before the first byte is read, so
+			// input that keeps coming (`/dev/zero`) ends at the deadline too;
+			// bash turns it off for a regular file. Every later part of the
+			// read keeps it (`begin`), and [`pace`] alone looks at it.
+			if *bash_read
+				&& !seekable
+				&& let Some(t) = timeout_ns
+				&& !matches!(sc.live, Live::Timer(_))
+			{
+				let at = Deadline(cx.host.now_ns().saturating_add(*t));
+				sc.live = Live::Timer(cx.host.timer(at));
+			}
+			// NULs the reader drops are kept one to a run.
+			let squeeze = *bash_read && *delim != Some(0);
 			let lines = (*lines).max(1) as usize;
-			// Delimiters read so far.
-			#[expect(clippy::naive_bytecount, reason = "bytecount is not a pi-shell dependency")]
-			let mut seen = delim.map_or(0, |d| input.iter().filter(|&&c| c == d).count());
+			let key = WaitKey::Read { fd: *fd };
 			loop {
-				let done_len = nchars.is_some_and(|n| input.len() >= n);
-				let done_delim = delim.is_some() && seen >= lines;
+				pace(&mut tcx, &k.ctl, sc, key.clone())?;
+				// The bytes so far and the delimiters among them, beside
+				// `sc.live` (the timer), kept from turn to turn.
+				let io = sc.io().read();
+				if *bash_read && io.expired {
+					// Partial input is kept, as bash's `read -t` does.
+					break ProbeResult::Input {
+						data:      BString::from(io.input.take()),
+						eof:       false,
+						timed_out: true,
+					};
+				}
+				let done_len = nchars.is_some_and(|n| io.input.len() >= n);
+				let done_delim = delim.is_some() && io.seen >= lines;
 				if done_len || done_delim {
 					break ProbeResult::Input {
-						data:      line_input(std::mem::take(input), console_lines),
+						data:      line_input(io.input.take(), console_lines),
 						eof:       false,
 						timed_out: false,
 					};
 				}
 				// On seekable fds read ahead, then give back what follows
 				// the last delimiter wanted. A line mostly fits the first,
-				// short read: what is read past it is only given back.
-				let want = match (seekable, input.is_empty()) {
+				// short read: what is read past it is only given back. A read
+				// to the end (no delimiter, no count) takes what comes.
+				let want = match (seekable, io.input.is_empty()) {
+					_ if delim.is_none() && nchars.is_none() => 8192,
 					(false, _) => 1,
 					(true, true) => 256,
 					(true, false) => 4096,
 				};
-				let want = nchars.map_or(want, |n| want.min(n - input.len()));
-				let start = input.len();
-				input.resize(start + want, 0);
-				let polled = handle.poll_read(&mut tcx, &mut input[start..]);
-				let got = match &polled {
-					Poll::Ready(Ok(n)) => *n,
-					_ => 0,
-				};
-				input.truncate(start + got);
+				let want = nchars.map_or(want, |n| want.min(n - io.input.len()));
+				// One byte past the limit tells a longer input from one that
+				// ends there.
+				let want = want.min(io.input.room() + 1);
+				let mut buf = [0u8; 8192];
+				let polled = handle.poll_read(&mut tcx, &mut buf[..want]);
+				io.turn_reads += 1;
 				match polled {
 					Poll::Ready(Ok(0) | Err(_)) => {
 						break ProbeResult::Input {
-							data:      line_input(std::mem::take(input), console_lines),
+							data:      line_input(io.input.take(), console_lines),
 							eof:       true,
 							timed_out: false,
 						};
 					},
 					Poll::Ready(Ok(n)) => {
-						let mut cut = None;
+						io.turn_bytes += n;
+						let mut keep = n;
 						if let Some(d) = *delim {
-							for (i, _) in input[start..].iter().enumerate().filter(|&(_, &c)| c == d) {
-								seen += 1;
-								if seen == lines {
-									cut = Some(i + 1);
+							for (i, _) in buf[..n].iter().enumerate().filter(|&(_, &c)| c == d) {
+								io.seen += 1;
+								if io.seen == lines {
+									keep = i + 1;
 									break;
 								}
 							}
 						}
-						if let Some(c) = cut
-							&& c < n
-						{
-							input.truncate(start + c);
-							let _ = handle.seek(crate::bash::fs::SeekFrom::Current(c as i64 - n as i64));
+						if keep < n {
+							let _ =
+								handle.seek(crate::bash::fs::SeekFrom::Current(keep as i64 - n as i64));
+						}
+						let start = io.input.len();
+						if io.input.extend_from_slice(&buf[..keep]).is_err() {
+							drop(io.input.take());
+							// As above: every later read of this object gives end of
+							// file.
+							handle.mark_input_too_long();
+							break ProbeResult::Bytes(Err(too_long()));
+						}
+						if squeeze {
+							squeeze_nul(&mut io.input, start);
 						}
 					},
 					Poll::Pending => {
-						if let Some(t) = timeout_ns {
-							if !matches!(sc.live, Live::Timer(_)) {
-								let at = Deadline(cx.host.now_ns().saturating_add(*t));
-								sc.live = Live::Timer(cx.host.timer(at));
-							}
-							if let Live::Timer(timer) = &mut sc.live
-								&& timer.poll(&mut tcx).is_ready()
-							{
-								// Partial input is kept, as bash's `read -t` does.
-								break ProbeResult::Input {
-									data:      BString::from(std::mem::take(input)),
-									eof:       false,
-									timed_out: true,
-								};
-							}
+						// zsh's `read -t` waits that long for input to come.
+						if !*bash_read
+							&& let Some(t) = timeout_ns
+							&& !matches!(sc.live, Live::Timer(_))
+						{
+							let at = Deadline(cx.host.now_ns().saturating_add(*t));
+							sc.live = Live::Timer(cx.host.timer(at));
 						}
-						return Err(WaitKey::Read { fd: *fd });
+						let paced = pace(&mut tcx, &k.ctl, sc, key.clone());
+						let io = sc.io().read();
+						if timeout_ns.is_some() && io.expired {
+							// Partial input is kept, as bash's `read -t` does.
+							break ProbeResult::Input {
+								data:      BString::from(io.input.take()),
+								eof:       false,
+								timed_out: true,
+							};
+						}
+						return Err(paced.err().unwrap_or(key));
 					},
 				}
 			}
@@ -487,24 +667,37 @@ pub fn perform_mut(
 }
 
 /// Start `probe` unless it is the one in flight: forget the progress of
-/// another.
+/// another. A later part of bash's `read` keeps the read's timer
+/// ([`Probe::Input`]'s `bash_read`): an op runs one `read`, so the timer
+/// one of its parts armed is that read's deadline, for every part.
 pub(super) fn begin(sc: &mut Scratch, probe: &Probe) {
+	if sc.probing() == Some(probe) {
+		return;
+	}
+	let keep_timer =
+		matches!(sc.live, Live::Timer(_)) && matches!(probe, Probe::Input { bash_read: true, .. });
 	let io = sc.io();
-	if io.probing.as_ref() != Some(probe) {
-		io.probing = Some(probe.clone());
-		io.search = None;
-		io.walk = None;
-		io.input.clear();
-		if let Some(z) = io.zsh.as_mut() {
-			z.stats.clear();
-		}
+	io.probing = Some(probe.clone());
+	io.search = None;
+	io.walk = None;
+	if let Some(r) = io.read.as_deref_mut() {
+		r.input.clear();
+		r.seen = 0;
+	}
+	if let Some(z) = io.zsh.as_mut() {
+		z.stats.clear();
+	}
+	if !keep_timer {
 		sc.live = Live::None;
 	}
 }
 
-/// Cache `r` as the answer of the probe in flight.
+/// Cache `r` as the answer of the probe in flight. A part of bash's `read`
+/// leaves its timer for the next part ([`begin`]).
 pub(super) fn finish(sc: &mut Scratch, r: ProbeResult) -> ProbeResult {
-	sc.live = Live::None;
+	if !matches!(sc.probing(), Some(Probe::Input { bash_read: true, .. })) {
+		sc.live = Live::None;
+	}
 	let io = sc.io();
 	io.search = None;
 	io.walk = None;
@@ -522,7 +715,7 @@ fn read_file(
 ) -> Poll<Result<BString, BString>> {
 	let err = |e: &std::io::Error| BString::from(diag::strerror(e).as_bytes());
 	// The bytes so far, beside `sc.live` (the file).
-	let input = &mut sc.io.get_or_insert_with(Box::default).input;
+	let input = &mut sc.io.get_or_insert_with(Box::default).read().input;
 	loop {
 		match &mut sc.live {
 			Live::None => {
@@ -541,11 +734,19 @@ fn read_file(
 			},
 			Live::File(f) => {
 				let mut buf = [0u8; 8192];
-				match f.poll_read(tcx, &mut buf) {
+				// One byte past the limit tells a longer file from one that
+				// ends there.
+				let room = buf.len().min(input.room() + 1);
+				match f.poll_read(tcx, &mut buf[..room]) {
 					Poll::Ready(Ok(0)) => {
-						return Poll::Ready(Ok(BString::from(std::mem::take(input))));
+						return Poll::Ready(Ok(BString::from(input.take())));
 					},
-					Poll::Ready(Ok(n)) => input.extend_from_slice(&buf[..n]),
+					Poll::Ready(Ok(n)) => {
+						if input.extend_from_slice(&buf[..n]).is_err() {
+							drop(input.take());
+							return Poll::Ready(Err(too_long()));
+						}
+					},
 					Poll::Ready(Err(e)) => return Poll::Ready(Err(err(&e))),
 					Poll::Pending => return Poll::Pending,
 				}
@@ -891,5 +1092,32 @@ mod tests {
 		assert_eq!(dev_fd(b"/proc/thread-self/fd/5"), Some(5));
 		assert_eq!(dev_fd(b"/dev/fdx"), None);
 		assert_eq!(dev_fd(b"/proc/1/fd/3"), None);
+	}
+}
+
+#[cfg(test)]
+mod pace_tests {
+	use std::task::Waker;
+
+	use super::*;
+	use crate::bash::signal::Signal;
+
+	/// Contract: [`pace`], the check of an op that reads in parts and of
+	/// the builtin part loop ([`pace_part`]), stops the op at its first
+	/// check once a control request is pending, before the turn's reads or
+	/// bytes are spent: a cancel a `ControlHandle` sends from another thread
+	/// while a step runs ends the op at its next part or read. With no
+	/// request the op goes on. The session applies its own cancel only
+	/// between steps, so no session row can see this check.
+	#[test]
+	fn pace_stops_an_op_at_its_first_check_once_a_cancel_is_pending() {
+		let mut tcx = Context::from_waker(Waker::noop());
+		let ctl = Ctl::new();
+		let mut sc = Scratch::default();
+		let key = WaitKey::Read { fd: 0 };
+		assert_eq!(pace(&mut tcx, &ctl, &mut sc, key.clone()), Ok(()), "no request pending");
+		assert_eq!(sc.io().read().turn_reads, 0, "the check spends no read of the turn");
+		ctl.request_cancel(Signal::Term);
+		assert_eq!(pace(&mut tcx, &ctl, &mut sc, key.clone()), Err(key), "a cancel pending");
 	}
 }

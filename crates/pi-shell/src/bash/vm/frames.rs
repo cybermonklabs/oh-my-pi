@@ -32,8 +32,8 @@ use super::{
 	CallOutcome, Cx, Kernel, Shell, host_stdio,
 	proc::{
 		Atom, Awaited, ExecState, Frame, FrameKind, JobState, Live, LoopRec, PendingSub,
-		PendingWrite, Probe, ProbeResult, RedirProgress, Run, Saved, Saves, Scratch, ScratchIo,
-		ScratchZsh, ScriptKind, Stage, Target, Vproc,
+		PendingWrite, Probe, ProbeResult, ReadProgress, RedirProgress, Run, Saved, Saves, Scratch,
+		ScratchIo, ScratchZsh, ScriptKind, Stage, Target, Vproc,
 	},
 	state::{self, Root, Scope},
 };
@@ -60,7 +60,13 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 61;
+// 62: `Probe::Input` gained `bash_read`, a field of a serialized type, which
+// this comment's own rule makes a version change. The number had
+// stayed at 61, so an image written by a build with the old layout decoded as a
+// corrupt image under this one instead of being refused as incompatible: the
+// build id is a hash of the package version and these two numbers (engine.rs),
+// and the package version does not move within a release line.
+pub const FRAMES_VERSION: u32 = 62;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -425,6 +431,10 @@ struct ScratchImage {
 	/// (a probe that restarts an fs operation clears them itself).
 	probing:      Option<Probe>,
 	input:        Vec<u8>,
+	/// The progress a builtin that reads in parts left for its next run
+	/// ([`super::builtins::Resume`]): a restored `read` continues from it.
+	#[serde(default)]
+	resume:       Option<super::builtins::Resume>,
 	saved:        Vec<SavedImage>,
 	/// A bash `( … )`'s own `{var}` redirections made so far
 	/// ([`ScratchIo::var_fds`]).
@@ -529,7 +539,12 @@ fn scratch_image(
 			.map_or_default(|z| z.more.clone()),
 		probes: sc.probes().to_vec(),
 		probing: sc.probing().cloned(),
-		input: io.map_or_default(|io| io.input.clone()),
+		input: io
+			.and_then(|io| io.read.as_deref())
+			.map_or_default(|r| r.input.to_vec()),
+		resume: io
+			.and_then(|io| io.read.as_deref())
+			.and_then(|r| r.resume.clone()),
 		saved: saved_image(io.map_or_default(|io| io.saved.as_slice()), fds),
 		var_fds: io.and_then(|io| io.var_fds.as_deref().cloned()),
 		children: sc.children.clone(),
@@ -1167,6 +1182,20 @@ impl Shell {
 							state
 						});
 						let saved = objs.saved(cx.host, img.saved);
+						// The delimiters among the input a read held, which its
+						// probe counts as it reads (`ReadProgress::seen`): counted
+						// once here, so the restored read of several lines
+						// (`mapfile -n`) still stops at its last line.
+						#[expect(
+							clippy::naive_bytecount,
+							reason = "bytecount is not a pi-shell dependency"
+						)]
+						let seen = match &img.probing {
+							Some(Probe::Input { delim: Some(d), .. }) => {
+								img.input.iter().filter(|&&c| c == *d).count()
+							},
+							_ => 0,
+						};
 						// I/O progress only where the image holds some
 						// (`Scratch::io`).
 						let io = if img.redir_done == 0
@@ -1175,6 +1204,7 @@ impl Shell {
 							&& img.probes.is_empty()
 							&& img.probing.is_none()
 							&& img.input.is_empty()
+							&& img.resume.is_none()
 							&& saved.is_empty()
 							&& img.var_fds.is_none()
 						{
@@ -1190,7 +1220,17 @@ impl Shell {
 								probes: img.probes,
 								probing: img.probing,
 								search: None,
-								input: img.input,
+								read: (!img.input.is_empty() || img.resume.is_some()).then(|| {
+									Box::new(ReadProgress {
+										// An image holds at most the limit (a probe drops
+										// what passed it).
+										input: pi_builtins::held::Held::from_vec(img.input)
+											.unwrap_or_default(),
+										seen,
+										resume: img.resume,
+										..ReadProgress::default()
+									})
+								}),
 								walk: None,
 								zsh: (!img.redir_more.is_empty()).then(|| {
 									Box::new(ScratchZsh { more: img.redir_more, ..ScratchZsh::default() })
@@ -1591,6 +1631,38 @@ mod tests {
 			check(&header(IR_VERSION - 1, FRAMES_VERSION)),
 			Err(Incompatibility::IrVersion { found: IR_VERSION - 1, expected: IR_VERSION })
 		);
+	}
+
+	/// An image of the layout before `Probe::Input` gained `bash_read` (frames
+	/// 61, with that build's id) is refused as another build's, not decoded and
+	/// found corrupt. Before the number moved, such an image passed this check
+	/// (`Ok`) and failed later as `Corrupt`.
+	#[test]
+	fn an_image_of_the_layout_before_bash_read_is_refused_as_incompatible() {
+		const BEFORE_BASH_READ: u32 = 61;
+		let build_of = |frames: u32| {
+			let mut h = blake3::Hasher::new();
+			h.update(env!("CARGO_PKG_VERSION").as_bytes());
+			h.update(&IR_VERSION.to_le_bytes());
+			h.update(&frames.to_le_bytes());
+			*h.finalize().as_bytes()
+		};
+		let header = |frames| Header {
+			magic: MAGIC,
+			ir: IR_VERSION,
+			frames,
+			build: build_of(frames),
+			runs: Vec::new(),
+		};
+		// The control: this computation is this build's id, so the current layout
+		// passes.
+		assert_eq!(
+			build_of(FRAMES_VERSION),
+			Engine::build_id(),
+			"the build id is no longer computed this way"
+		);
+		assert_eq!(check(&header(FRAMES_VERSION)), Ok(()));
+		assert_eq!(check(&header(BEFORE_BASH_READ)), Err(Incompatibility::Build));
 	}
 
 	#[test]

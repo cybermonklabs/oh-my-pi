@@ -769,12 +769,14 @@ func (v ToolResultMessage) MarshalJSON() ([]byte, error) {
 }
 
 type BashExecutionMessage struct {
-	Command            string                     `json:"command"`
-	Output             string                     `json:"output"`
-	Cancelled          bool                       `json:"cancelled"`
-	Truncated          bool                       `json:"truncated"`
-	Timestamp          float64                    `json:"timestamp"`
-	ExitCode           *int64                     `json:"exitCode,omitempty"`
+	Command   string  `json:"command"`
+	Output    string  `json:"output"`
+	Cancelled bool    `json:"cancelled"`
+	Truncated bool    `json:"truncated"`
+	Timestamp float64 `json:"timestamp"`
+	ExitCode  *int64  `json:"exitCode,omitempty"`
+	// Cancelled, but the run had not ended 5 seconds after the cancel: its stop is not confirmed (`cancelled` is false).
+	StopUnconfirmed    *bool                      `json:"stopUnconfirmed,omitempty"`
 	Images             []ImageContent             `json:"images,omitempty"`
 	Meta               map[string]json.RawMessage `json:"meta,omitempty"`
 	ExcludeFromContext *bool                      `json:"excludeFromContext,omitempty"`
@@ -797,6 +799,7 @@ func (v *BashExecutionMessage) decodeFrom(raw map[string]json.RawMessage) error 
 	d.required("truncated", &out.Truncated)
 	d.required("timestamp", &out.Timestamp)
 	d.optional("exitCode", &out.ExitCode)
+	d.optional("stopUnconfirmed", &out.StopUnconfirmed)
 	d.optional("images", &out.Images)
 	d.optional("meta", &out.Meta)
 	d.optional("excludeFromContext", &out.ExcludeFromContext)
@@ -2627,15 +2630,18 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 }
 
 type BashResult struct {
-	Output              string  `json:"output"`
-	Cancelled           bool    `json:"cancelled"`
-	Truncated           bool    `json:"truncated"`
-	TotalLines          int64   `json:"totalLines"`
-	TotalBytes          int64   `json:"totalBytes"`
-	OutputLines         int64   `json:"outputLines"`
-	OutputBytes         int64   `json:"outputBytes"`
-	ExitCode            *int64  `json:"exitCode,omitempty"`
-	TimedOut            *bool   `json:"timedOut,omitempty"`
+	Output string `json:"output"`
+	// False for a cancel whose stop is not confirmed: see `stopUnconfirmed`.
+	Cancelled   bool   `json:"cancelled"`
+	Truncated   bool   `json:"truncated"`
+	TotalLines  int64  `json:"totalLines"`
+	TotalBytes  int64  `json:"totalBytes"`
+	OutputLines int64  `json:"outputLines"`
+	OutputBytes int64  `json:"outputBytes"`
+	ExitCode    *int64 `json:"exitCode,omitempty"`
+	TimedOut    *bool  `json:"timedOut,omitempty"`
+	// The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort_bash` fails with `stop_unconfirmed` then).
+	StopUnconfirmed     *bool   `json:"stopUnconfirmed,omitempty"`
 	ArtifactID          *string `json:"artifactId,omitempty"`
 	ArtifactElidedBytes *int64  `json:"artifactElidedBytes,omitempty"`
 	// Bytes dropped from the middle of `output`, which keeps the head and tail.
@@ -2674,6 +2680,7 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("outputBytes", &out.OutputBytes)
 	d.optional("exitCode", &out.ExitCode)
 	d.optional("timedOut", &out.TimedOut)
+	d.optional("stopUnconfirmed", &out.StopUnconfirmed)
 	d.optional("artifactId", &out.ArtifactID)
 	d.optional("artifactElidedBytes", &out.ArtifactElidedBytes)
 	d.optional("elidedBytes", &out.ElidedBytes)
@@ -8434,7 +8441,7 @@ func (c Commands) Bash(ctx context.Context, p BashCommand) (BashResult, error) {
 	return out, err
 }
 
-// AbortBash sends "abort_bash": Abort the running shell command.
+// AbortBash sends "abort_bash": Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed` when it had not ended 5 seconds after the cancel.
 func (c Commands) AbortBash(ctx context.Context) error {
 	return c.call(ctx, "abort_bash", nil, 0, nil)
 }
