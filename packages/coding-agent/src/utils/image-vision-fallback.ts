@@ -31,6 +31,7 @@ import type { Settings } from "../config/settings";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 import { cfgImagesBlockImages } from "../modes/settings";
 import type { CostGateApi } from "../session/cost-gate";
+import { withSendGates } from "../session/provider-send";
 import { cfgImagesDescribeForTextModels } from "../session/settings";
 import describeUserPrompt from "../prompts/tools/image-attachment-describe.md" with { type: "text" };
 import describeSystemPrompt from "../prompts/tools/image-attachment-describe-system.md" with { type: "text" };
@@ -76,8 +77,11 @@ export interface DescribeAttachedImagesDeps {
 	activeModelString?: string;
 	telemetryConfig?: AgentTelemetryConfig;
 	sessionId?: string;
-	/** Test seam: overrides the underlying completeSimple call. */
-	completeImpl?: typeof completeSimple;
+	/**
+	 * The completion the description goes out on: the send point's, with the request's ticket bound in
+	 * (`ticketedCompleteImpl` in `session/provider-send.ts`).
+	 */
+	completeImpl: typeof completeSimple;
 	/** The session tree's cost gate: at the cap images are not described, and each description's cost is added. */
 	costGate?: CostGateApi;
 }
@@ -308,33 +312,35 @@ async function describeImage(
 		// so it holds at the gate itself rather than following an older test.
 		if (agentPauseGate.paused) await agentPauseGate.waitUntilResumed(signal);
 		signal?.throwIfAborted();
-		if (deps.costGate?.check()) return null;
-		const response = await instrumentedCompleteSimple(
-			visionModel,
-			{
-				systemPrompt: [prompt.render(describeSystemPrompt)],
-				messages: [
-					{
-						role: "user",
-						content: [
-							{ type: "image", data: image.data, mimeType: image.mimeType },
-							{ type: "text", text: prompt.render(describeUserPrompt) },
-						],
-						timestamp: Date.now(),
-					},
-				],
-			},
-			{
-				apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId),
-				signal,
-				// Every request the completion layer puts on the wire holds here,
-				// immediately before the transport: this one, a thinking-loop
-				// re-sample, and each attempt with a rotated credential.
-				beforeDispatch: agentPauseGate.dispatchHold(signal),
-			},
-			{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
+		// The send point puts the request under the session tree's gates: a cost gate at its cap refuses it (the
+		// description is then skipped), and the request's cost is added to the gate.
+		const response = await withSendGates({ costGate: () => deps.costGate, settings: () => undefined }, () =>
+			instrumentedCompleteSimple(
+				visionModel,
+				{
+					systemPrompt: [prompt.render(describeSystemPrompt)],
+					messages: [
+						{
+							role: "user",
+							content: [
+								{ type: "image", data: image.data, mimeType: image.mimeType },
+								{ type: "text", text: prompt.render(describeUserPrompt) },
+							],
+							timestamp: Date.now(),
+						},
+					],
+				},
+				{
+					apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId),
+					signal,
+					// Every request the completion layer puts on the wire holds here,
+					// immediately before the transport: this one, a thinking-loop
+					// re-sample, and each attempt with a rotated credential.
+					beforeDispatch: agentPauseGate.dispatchHold(signal),
+				},
+				{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
+			),
 		);
-		deps.costGate?.record(response.usage.cost.total);
 		if (response.stopReason === "error" || response.stopReason === "aborted") {
 			logger.warn("image attachment description did not complete", {
 				stopReason: response.stopReason,

@@ -1,10 +1,10 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { asRecord } from "@oh-my-pi/pi-utils";
+import { noConversation, sendModelRequest } from "../../../session/provider-send";
 import {
 	type SearchCitation,
 	SearchProviderError,
@@ -20,6 +20,9 @@ import { withHardTimeout } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 100;
+
+/** The search request's ticket: it carries the tool call's query, no conversation text. */
+const TICKET = noConversation("web-search-openai");
 
 function getSearchQuery(params: SearchParams): { query: string; sites: string[] } {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
@@ -278,30 +281,35 @@ export async function searchOpenAIResponses(params: SearchParams): Promise<Searc
 	return withAuth(
 		keyOrResolver,
 		// A model call like any other: each attempt passes the model-call checkpoint, which holds it while a
-		// hold stands on this model and records a refusal it meets (the query is drawn from the conversation).
+		// hold stands on this model and records a refusal it meets (the query is drawn from the conversation). It
+		// goes out through the send point's fetch, over the vendor fetch a redirected model needs.
 		apiKey =>
-			guardModelRequest(params.model, async () => {
-				const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
-				const headers = new Headers(configuredHeaders);
-				headers.set("Authorization", `Bearer ${apiKey}`);
-				headers.set("Content-Type", "application/json");
-				applySessionHeader(headers, params.model.compat, params.sessionId);
-				const fetchImpl = vendorRequestFetch(params.fetch, isRedirectedOpenAIModel(params.model));
-				const response = await fetchImpl(responsesEndpoint(params.model.baseUrl), {
-					method: "POST",
-					headers,
-					body: JSON.stringify(body),
-					signal: withHardTimeout(params.signal, params.timeoutMs),
-				});
-				if (!response.ok) throw httpError(response.status, await response.text().catch(() => ""));
-				let payload: unknown;
-				try {
-					payload = await response.json();
-				} catch {
-					throw new SearchProviderError("openai", "OpenAI Responses API returned invalid JSON", 502);
-				}
-				return readResponse(payload, params.model.id, resultLimit);
-			}),
+			sendModelRequest(
+				params.model,
+				TICKET,
+				async fetchImpl => {
+					const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
+					const headers = new Headers(configuredHeaders);
+					headers.set("Authorization", `Bearer ${apiKey}`);
+					headers.set("Content-Type", "application/json");
+					applySessionHeader(headers, params.model.compat, params.sessionId);
+					const response = await fetchImpl(responsesEndpoint(params.model.baseUrl), {
+						method: "POST",
+						headers,
+						body: JSON.stringify(body),
+						signal: withHardTimeout(params.signal, params.timeoutMs),
+					});
+					if (!response.ok) throw httpError(response.status, await response.text().catch(() => ""));
+					let payload: unknown;
+					try {
+						payload = await response.json();
+					} catch {
+						throw new SearchProviderError("openai", "OpenAI Responses API returned invalid JSON", 502);
+					}
+					return readResponse(payload, params.model.id, resultLimit);
+				},
+				vendorRequestFetch(params.fetch, isRedirectedOpenAIModel(params.model)),
+			),
 		{
 			signal: params.signal,
 			missingKeyMessage: `OpenAI API credentials not found for selected provider "${params.model.provider}".`,

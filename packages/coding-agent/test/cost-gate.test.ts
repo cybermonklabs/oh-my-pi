@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createModelJobWidgetAuthor } from "@oh-my-pi/pi-coding-agent/job-widgets/author";
 import {
 	type Api,
@@ -23,14 +23,9 @@ import { PRINT_MODE_COST_CAP_EXIT_CODE, runPrintMode } from "@oh-my-pi/pi-coding
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import {
-	COST_GATE_NOTICE_SOURCE,
-	CostCapError,
-	CostGate,
-	guardStreamFn,
-} from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { COST_GATE_NOTICE_SOURCE, CostCapError, CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { noConversation, sendStream, withSendGates } from "@oh-my-pi/pi-coding-agent/session/provider-send";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { wrapStreamFnWithProviderConcurrency } from "@oh-my-pi/pi-coding-agent/task/provider-concurrency";
 import { cfgSessionMaxCost, cfgSessionWarnCost } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -137,42 +132,56 @@ describe("CostGate", () => {
 		expect(gate.spent).toBe(0);
 	});
 
-	it("guardStreamFn refuses at the cap without calling the provider and records each response", async () => {
-		const { gate } = gateWith({ "session.maxCost": 1 });
-		let calls = 0;
-		const provider: StreamFn = () => {
-			calls++;
-			return streamOf(response(1.5));
-		};
-		const guarded = guardStreamFn(provider, () => gate);
-		const model = createCostModel("test-cost-gate-guard");
+	describe("at the send point", () => {
+		const source = "cost-gate-send-point";
+		afterEach(() => unregisterCustomApis(source));
 
-		const stream = await guarded(model, { messages: [] });
-		await stream.result();
-		expect(gate.spent).toBe(1.5);
+		it("refuses at the cap without calling the provider and records each response", async () => {
+			const { gate, settings } = gateWith({ "session.maxCost": 1 });
+			const model = createCostModel("test-cost-gate-guard");
+			let calls = 0;
+			registerCustomApi(
+				model.api,
+				() => {
+					calls++;
+					return streamOf(response(1.5));
+				},
+				source,
+			);
+			const send = () =>
+				withSendGates({ costGate: () => gate, settings: () => settings }, () =>
+					sendStream(model, { messages: [] }, undefined, noConversation("skill-description")),
+				);
 
-		const refused = await rejectionOf(Promise.resolve(guarded(model, { messages: [] })));
-		expect(refused).toBeInstanceOf(CostCapError);
-		expect(calls).toBe(1);
-	});
+			await send().result();
+			expect(gate.spent).toBe(1.5);
 
-	it("checks a request that waited for a provider slot when it goes out", async () => {
-		const { gate, settings } = gateWith({ "session.maxCost": 1, "providers.ollama-cloud.maxConcurrency": 1 });
-		const first = new AssistantMessageEventStream();
-		let calls = 0;
-		const provider: StreamFn = () => (++calls === 1 ? first : streamOf(response(0.1)));
-		const send = wrapStreamFnWithProviderConcurrency(
-			settings,
-			guardStreamFn(provider, () => gate),
-		);
-		const model = { ...createCostModel("test-cost-gate-slot"), provider: "ollama-cloud" };
+			const refused = await rejectionOf(Promise.resolve().then(send));
+			expect(refused).toBeInstanceOf(CostCapError);
+			expect(calls).toBe(1);
+		});
 
-		await send(model, { messages: [] });
-		const queued = rejectionOf(Promise.resolve(send(model, { messages: [] })));
-		first.push({ type: "done", reason: "stop", message: response(1.2) });
+		it("checks a request that waited for a provider slot when it goes out", async () => {
+			const { gate, settings } = gateWith({ "session.maxCost": 1, "providers.ollama-cloud.maxConcurrency": 1 });
+			const model = { ...createCostModel("test-cost-gate-slot"), provider: "ollama-cloud" };
+			const first = new AssistantMessageEventStream();
+			let calls = 0;
+			registerCustomApi(model.api, () => (++calls === 1 ? first : streamOf(response(0.1))), source);
+			const send = () =>
+				withSendGates({ costGate: () => gate, settings: () => settings }, () =>
+					sendStream(model, { messages: [] }, undefined, noConversation("skill-description")),
+				);
 
-		expect(await queued).toBeInstanceOf(CostCapError);
-		expect(calls).toBe(1);
+			const opened = send();
+			const queued = rejectionOf(send().result());
+			await Bun.sleep(0);
+			expect(calls).toBe(1);
+			first.push({ type: "done", reason: "stop", message: response(1.2) });
+			await opened.result();
+
+			expect(await queued).toBeInstanceOf(CostCapError);
+			expect(calls).toBe(1);
+		});
 	});
 });
 

@@ -31,6 +31,7 @@ import {
 	withAnthropicVendorTls,
 } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { $env } from "@oh-my-pi/pi-utils";
+import { noConversation, type SendTicket, sendModelRequest } from "../../../session/provider-send";
 import type { AnthropicApiResponse, AnthropicCitation } from "../../../web/search/types";
 import type { SearchCitation, SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
@@ -42,6 +43,9 @@ import { classifyProviderHttpError, withHardTimeout } from "./utils";
 const DEFAULT_MAX_TOKENS = 4096;
 const WEB_SEARCH_TOOL_NAME = "web_search";
 const WEB_SEARCH_TOOL_TYPE = "web_search_20250305";
+
+/** The search request's ticket: it carries the tool call's query, no conversation text. */
+const TICKET = noConversation("web-search-anthropic");
 
 /**
  * Claude's search backend understands common Google-style operators, so most
@@ -324,10 +328,11 @@ function parseResponse(response: AnthropicApiResponse): SearchResponse {
 /**
  * Executes a web search using Anthropic's Claude with built-in web search tool.
  * @param params - Search parameters including query and optional settings
+ * @param ticket - The ticket the request goes out with: the search's no-conversation ticket unless a test passes one
  * @returns Search response with synthesized answer, sources, and citations
  * @throws {Error} If no Anthropic credentials are configured
  */
-export async function searchAnthropic(params: SearchParams): Promise<SearchResponse> {
+export async function searchAnthropic(params: SearchParams, ticket: SendTicket = TICKET): Promise<SearchResponse> {
 	const registryResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 	const searchApiKey = params.model.provider === "anthropic" ? $env.ANTHROPIC_SEARCH_API_KEY : undefined;
 	const keyOrResolver: ApiKey = searchApiKey
@@ -364,18 +369,26 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 				params.sessionId,
 				accountId,
 			);
-			return callSearch(
-				auth,
-				configuredHeaders,
+			// A model call like any other: it passes the model-call checkpoint, and goes out through the send point's
+			// fetch, which waits out `/pause` and checks the ticket in the step that sends (after the cch patch).
+			return sendModelRequest(
 				params.model,
-				plan,
-				metadataUserId,
-				params.systemPrompt,
-				params.maxOutputTokens,
-				params.temperature,
-				params.signal,
+				ticket,
+				ticketedFetch =>
+					callSearch(
+						auth,
+						configuredHeaders,
+						params.model,
+						plan,
+						metadataUserId,
+						params.systemPrompt,
+						params.maxOutputTokens,
+						params.temperature,
+						params.signal,
+						ticketedFetch,
+						params.timeoutMs,
+					),
 				fetchImpl,
-				params.timeoutMs,
 			);
 		},
 		{

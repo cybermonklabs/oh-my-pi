@@ -40,7 +40,9 @@ import type { ExtensionUIContext, ExtensionUIDialogOptions, ExtensionUISelectIte
 import { askTimeoutMs, cfgAskNotify } from "../modes/settings";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with { type: "text" };
+import { noConversation, ticketedCompleteImpl } from "../session/provider-send";
 import { cfgSpeechEnabled } from "../tts/settings";
+import type { SpeechRequestHost } from "../tts/speech-enhancer";
 import { vocalizer } from "../tts/vocalizer";
 import type { ToolSession } from ".";
 import { ToolAbortError } from "./tool-errors";
@@ -55,6 +57,17 @@ const NO_NAMED_CONTROLS_ERROR =
 // attributed to a UI-enforced timeout (for surfaces that close the dialog at
 // the deadline but never invoke `onTimeout`). Cancels beyond it are user Esc.
 const TIMEOUT_DETECTION_TOLERANCE_MS = 1_000;
+
+/**
+ * The speech rewrite of the ask tool's questions: the tool call's own argument, so it sends with a no-conversation
+ * ticket rather than a session's request builder.
+ */
+const ASK_SPEECH_HOST: SpeechRequestHost = {
+	requestSend: () => ({
+		completeImpl: ticketedCompleteImpl(noConversation("ask-question-speech")),
+		refusal: () => undefined,
+	}),
+};
 
 const askSchema = arkType({
 	html: arkType("string").describe("one HTML <form>"),
@@ -440,7 +453,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		// mode — it's the assistant addressing the user — gated only by speech.enabled
 		// (the vocalizer re-checks the setting and no-ops when disabled).
 		if (cfgSpeechEnabled.get(this.session.settings)) {
-			vocalizer.speak(named.map(field => questions.get(field) ?? field.name).join("\n"));
+			vocalizer.speak(named.map(field => questions.get(field) ?? field.name).join("\n"), ASK_SPEECH_HOST);
 		}
 
 		let answered: { data: HtmlFormData; timedOut?: boolean } | undefined;

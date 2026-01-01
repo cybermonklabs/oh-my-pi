@@ -11,10 +11,12 @@ import {
 } from "@oh-my-pi/pi-agent-core/agent-loop";
 import { SpeculativeOperationCoordinator } from "@oh-my-pi/pi-agent-core/speculative-execution";
 import type {
+	AgentBeforeModelCall,
 	AgentContext,
 	AgentEvent,
 	AgentLoopConfig,
 	AgentMessage,
+	AgentModelCall,
 	AgentTool,
 	AgentToolContext,
 	SpeculativePhysicalOutcome,
@@ -6038,6 +6040,422 @@ describe("agentLoop pre-model-call gate", () => {
 		// The run ends on the tool's result, which the next run answers: no aborted reply stands in for the stop.
 		expect(messages.at(-1)?.role).toBe("toolResult");
 		expect(messages.some(message => message.role === "assistant" && message.stopReason === "aborted")).toBe(false);
+	});
+
+	// A stop held on the call (`AgentModelCall.hold`) is the gate's answer, whatever the gate returns or throws after it.
+	describe("a stop held on the call", () => {
+		const handoff = { stop: true, reason: "hand the task to another model" } as const;
+		/**
+		 * One tool turn, then the request that opens the next turn, gated by `gate`; how many requests went out.
+		 * `onRequest` runs as each request goes out, after its gate answered; `extra` adds to the loop's config.
+		 */
+		async function gated(gate: AgentBeforeModelCall, onRequest?: () => void, extra?: Partial<AgentLoopConfig>) {
+			const executed: string[] = [];
+			const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+			const mock = createMockModel({
+				responses: [
+					{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+					{ content: ["went out"] },
+				],
+			});
+			const config: AgentLoopConfig = {
+				...extra,
+				model: mock.model,
+				convertToLlm: identityConverter,
+				beforeModelCall: gate,
+			};
+			const stream = agentLoop([createUserMessage("start")], context, config, undefined, (...args) => {
+				onRequest?.();
+				return mock.stream(...args);
+			});
+			for await (const _event of stream) {
+				// drain
+			}
+			const messages = await stream.result();
+			expect(executed).toEqual(["first"]);
+			return { requests: mock.calls.length, last: messages.at(-1)?.role };
+		}
+
+		it("stops the request when the gate returns undefined after it", async () => {
+			const result = await gated((_context, _signal, call) => {
+				if (call.turnBoundary) call.hold(handoff);
+				return undefined;
+			});
+			expect(result).toEqual({ requests: 1, last: "toolResult" });
+		});
+
+		it("stops the request when a later answer held or returned is none", async () => {
+			const result = await gated(async (_context, _signal, call) => {
+				if (!call.turnBoundary) return undefined;
+				call.hold(Promise.resolve(handoff));
+				call.hold(undefined);
+				return undefined;
+			});
+			expect(result).toEqual({ requests: 1, last: "toolResult" });
+		});
+
+		it("stops the request when the gate throws after it, and the run does not fail", async () => {
+			const result = await gated(async (_context, _signal, call) => {
+				if (!call.turnBoundary) return undefined;
+				call.hold(handoff);
+				throw new Error("cleanup failed after the stop");
+			});
+			expect(result).toEqual({ requests: 1, last: "toolResult" });
+		});
+
+		it("waits for an answer the gate held and never awaited", async () => {
+			const result = await gated((_context, _signal, call) => {
+				if (!call.turnBoundary) return undefined;
+				const answer = Promise.withResolvers<typeof handoff>();
+				call.hold(answer.promise);
+				// Settles only after the gate has answered.
+				queueMicrotask(() => answer.resolve(handoff));
+				return undefined;
+			});
+			expect(result).toEqual({ requests: 1, last: "toolResult" });
+		});
+
+		it("drops an answer held after the gate answered, also while an earlier one is waited for: the request goes out", async () => {
+			let boundary: AgentModelCall | undefined;
+			const atRequest = await gated(
+				(_context, _signal, call) => {
+					if (call.turnBoundary) boundary = call;
+					return undefined;
+				},
+				() => boundary?.hold(handoff),
+			);
+			const whileWaiting = await gated((_context, _signal, call) => {
+				if (!call.turnBoundary) return undefined;
+				const none = Promise.withResolvers<undefined>();
+				setTimeout(() => none.resolve(undefined), 20);
+				call.hold(none.promise);
+				setTimeout(() => call.hold(handoff), 0);
+				return undefined;
+			});
+			expect({ atRequest, whileWaiting, held: boundary !== undefined }).toEqual({
+				atRequest: { requests: 2, last: "assistant" },
+				whileWaiting: { requests: 2, last: "assistant" },
+				held: true,
+			});
+		});
+
+		it("takes holds only until the gate returns: a task it queued holds too late, also while an earlier answer is waited for", async () => {
+			// A control: a synchronous gate holds before it returns.
+			const before = await gated((_context, _signal, call) => {
+				if (call.turnBoundary) call.hold(handoff);
+				return undefined;
+			});
+			let afterReturn = false;
+			let queuedRan = false;
+			const queued = await gated((_context, _signal, call) => {
+				if (!call.turnBoundary) return undefined;
+				const first = Promise.withResolvers<undefined>();
+				call.hold(first.promise);
+				queueMicrotask(() => {
+					queuedRan = afterReturn;
+					call.hold(handoff);
+					first.resolve(undefined);
+				});
+				afterReturn = true;
+				return undefined;
+			});
+			// An async gate's steps after its first `await` run after it returned its promise.
+			const awaited = await gated(async (_context, _signal, call) => {
+				if (!call.turnBoundary) return undefined;
+				await Promise.resolve();
+				call.hold(handoff);
+				return undefined;
+			});
+			expect({ before, queued, queuedRan, awaited }).toEqual({
+				before: { requests: 1, last: "toolResult" },
+				queued: { requests: 2, last: "assistant" },
+				queuedRan: true,
+				awaited: { requests: 2, last: "assistant" },
+			});
+		});
+
+		it("takes a composed gate's holds only until that gate returns: a task the host gate queued neither stops the request nor skips the next gate", async () => {
+			const mock = createMockModel({ responses: [{ content: ["went out"] }] });
+			const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
+			const order: string[] = [];
+			agent.setBeforeModelCall((_context, _signal, call) => {
+				const first = Promise.withResolvers<undefined>();
+				call.hold(first.promise);
+				queueMicrotask(() => {
+					order.push("queued hold");
+					call.hold(handoff);
+					first.resolve(undefined);
+				});
+				order.push("host returning");
+				return undefined;
+			});
+			agent.addBeforeModelCall(() => {
+				order.push("added gate");
+			});
+
+			await agent.prompt("start");
+
+			expect({ order, requests: mock.calls.length }).toEqual({
+				order: ["host returning", "queued hold", "added gate"],
+				requests: 1,
+			});
+		});
+
+		it("gives a stop's accept the request its gate was given, one per request and the same for every composed gate", async () => {
+			const raw: { given: symbol[]; taken: symbol[] } = { given: [], taken: [] };
+			const loop = await gated((_context, _signal, call) => {
+				raw.given.push(call.request);
+				if (call.turnBoundary) call.hold({ ...handoff, accept: taken => raw.taken.push(taken.request) > 0 });
+				return undefined;
+			});
+			const executed: string[] = [];
+			const mock = createMockModel({
+				responses: [
+					{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+					{ content: ["should not be reached"] },
+				],
+			});
+			const agent = new Agent({
+				initialState: { model: mock.model, tools: [echoTool(executed)] },
+				streamFn: mock.stream,
+			});
+			const composed: { host: symbol[]; added: symbol[]; taken: symbol[] } = { host: [], added: [], taken: [] };
+			agent.setBeforeModelCall((_context, _signal, call) => {
+				composed.host.push(call.request);
+				return undefined;
+			});
+			agent.addBeforeModelCall((_context, _signal, call) => {
+				composed.added.push(call.request);
+				if (call.turnBoundary) {
+					call.hold({ ...handoff, accept: taken => composed.taken.push(taken.request) > 0 });
+				}
+				return undefined;
+			});
+			await agent.prompt("start");
+
+			expect({
+				loop,
+				rawRequests: raw.given.length,
+				rawDistinct: raw.given[0] !== raw.given[1],
+				rawTaken: raw.taken.length === 1 && raw.taken[0] === raw.given[1],
+				composedRequests: mock.calls.length,
+				hostIsAdded: composed.host.length === 2 && composed.host.every((each, at) => each === composed.added[at]),
+				composedDistinct: composed.host[0] !== composed.host[1],
+				composedTaken: composed.taken.length === 1 && composed.taken[0] === composed.added[1],
+				symbols: [...raw.given, ...composed.host].every(each => typeof each === "symbol"),
+			}).toEqual({
+				loop: { requests: 1, last: "toolResult" },
+				rawRequests: 2,
+				rawDistinct: true,
+				rawTaken: true,
+				composedRequests: 1,
+				hostIsAdded: true,
+				composedDistinct: true,
+				composedTaken: true,
+				symbols: true,
+			});
+		});
+
+		it("stops the request with the bare stop a refusing accept answers: it commits nothing and the request does not go out", async () => {
+			// The held stop would hand undelivered input to the continuation it commits; the bare stop commits none.
+			const handed: string[] = [];
+			const handoffUndeliveredQueuedMessages = (messages: readonly AgentMessage[]): readonly AgentMessage[] => {
+				handed.push(`${messages.length}`);
+				return [];
+			};
+			const reasons: unknown[] = [];
+			const bare = await gated(
+				(_context, _signal, call) => {
+					if (call.turnBoundary) {
+						call.hold({
+							...handoff,
+							requeueUndelivered: true,
+							accept: () => ({ stop: true, reason: "the cost cap was reached since" }),
+						});
+					}
+					return undefined;
+				},
+				undefined,
+				{ handoffUndeliveredQueuedMessages },
+			);
+			// Also when the gate threw after it held that stop: the request does not go out, so the throw is only logged.
+			const thrown = await gated(
+				async (_context, _signal, call) => {
+					if (!call.turnBoundary) return undefined;
+					call.hold({ ...handoff, requeueUndelivered: true, accept: () => ({ stop: true }) });
+					throw new Error("cleanup failed after the stop");
+				},
+				undefined,
+				{ handoffUndeliveredQueuedMessages },
+			).catch((error: unknown) => {
+				reasons.push(error);
+				return "threw";
+			});
+			expect({ bare, thrown, reasons, handed }).toEqual({
+				bare: { requests: 1, last: "toolResult" },
+				thrown: { requests: 1, last: "toolResult" },
+				reasons: [],
+				handed: [],
+			});
+		});
+
+		it("keeps the stop as it was held when the gate changes the object after holding it", async () => {
+			const accepted: string[] = [];
+			const awaited = await gated(async (_context, _signal, call) => {
+				if (!call.turnBoundary) return undefined;
+				const answer = Promise.resolve({ ...handoff, accept: () => accepted.push("awaited") > 0 });
+				call.hold(answer);
+				Object.assign(await answer, { accept: () => false });
+				return undefined;
+			});
+			const value = await gated((_context, _signal, call) => {
+				if (!call.turnBoundary) return undefined;
+				const answer = { ...handoff, accept: () => accepted.push("value") > 0 };
+				call.hold(answer);
+				Object.assign(answer, { accept: () => false });
+				return undefined;
+			});
+			expect({ awaited, value, accepted }).toEqual({
+				awaited: { requests: 1, last: "toolResult" },
+				value: { requests: 1, last: "toolResult" },
+				accepted: ["awaited", "value"],
+			});
+		});
+
+		it("sends the request when the stop's accept refuses it, and gives a taken stop's accept the call", async () => {
+			const accepted: string[] = [];
+			const refused = await gated((_context, _signal, call) => {
+				if (call.turnBoundary) call.hold({ ...handoff, accept: () => accepted.push("refused") < 0 });
+				return undefined;
+			});
+			const taken = await gated((_context, _signal, call) => {
+				if (call.turnBoundary) {
+					call.hold({ ...handoff, accept: given => accepted.push(given.turnBoundary ? "taken" : "other") > 0 });
+				}
+				return undefined;
+			});
+			expect({ refused, taken, accepted }).toEqual({
+				refused: { requests: 2, last: "assistant" },
+				taken: { requests: 1, last: "toolResult" },
+				accepted: ["refused", "taken"],
+			});
+		});
+
+		it("throws the gate's error when the gate threw after a held stop that its accept refuses", async () => {
+			const mock = createMockModel({ responses: [{ content: ["should not be reached"] }] });
+			const agent = new Agent({ streamFn: mock.stream });
+			agent.setBeforeModelCall(async (_context, _signal, call) => {
+				call.hold({ ...handoff, accept: () => false });
+				throw new Error("cleanup failed after the stop");
+			});
+
+			await agent.prompt("start");
+
+			expect({ requests: mock.calls.length, error: agent.state.error }).toEqual({
+				requests: 0,
+				error: "cleanup failed after the stop",
+			});
+		});
+
+		it("calls the host gate as the agent's member", async () => {
+			const mock = createMockModel({ responses: [{ content: ["done"] }] });
+			const agent = new Agent({ streamFn: mock.stream });
+			const receivers: boolean[] = [];
+			agent.setBeforeModelCall(function (this: unknown) {
+				receivers.push(this === agent);
+				return undefined;
+			});
+
+			await agent.prompt("start");
+
+			expect(receivers).toEqual([true]);
+		});
+
+		it("commits nothing for a run aborted or retired by the time the gate answered: the stop is bare", async () => {
+			const accepted: string[] = [];
+			const restored: string[] = [];
+			const requests: number[] = [];
+			for (const how of ["aborted", "retired"] as const) {
+				const executed: string[] = [];
+				const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+				const mock = createMockModel({
+					responses: [
+						{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+						{ content: ["should not be reached"] },
+					],
+				});
+				const controller = new AbortController();
+				let retired = false;
+				const config: AgentLoopConfig = {
+					model: mock.model,
+					convertToLlm: identityConverter,
+					isRunRetired: () => retired,
+					// A retired run's tool choice is the replacing run's state: it is not restored either.
+					onToolChoiceRejected: () => restored.push(how),
+					beforeModelCall: (_context, _signal, call) => {
+						if (!call.turnBoundary) return undefined;
+						call.hold({ ...handoff, accept: () => accepted.push(how) > 0 });
+						if (how === "aborted") controller.abort();
+						else retired = true;
+						return undefined;
+					},
+				};
+				const stream = agentLoop([createUserMessage("start")], context, config, controller.signal, mock.stream);
+				for await (const _event of stream) {
+					// drain
+				}
+				await stream.result().catch(() => undefined);
+				requests.push(mock.calls.length);
+			}
+			expect({ accepted, restored, requests }).toEqual({ accepted: [], restored: [], requests: [1, 1] });
+		});
+
+		it("fails the call on a held answer that rejects with no held stop, as a throw of the gate would", async () => {
+			const mock = createMockModel({ responses: [{ content: ["should not be reached"] }] });
+			const agent = new Agent({ streamFn: mock.stream });
+			agent.setBeforeModelCall((_context, _signal, call) => {
+				call.hold(Promise.reject(new Error("readiness failed")));
+				return undefined;
+			});
+
+			await agent.prompt("start");
+
+			expect({ requests: mock.calls.length, error: agent.state.error }).toEqual({
+				requests: 0,
+				error: "readiness failed",
+			});
+		});
+
+		it("is an added gate's answer: the gates after it do not run, and the first stop wins", async () => {
+			const executed: string[] = [];
+			const mock = createMockModel({
+				responses: [
+					{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+					{ content: ["should not be reached"] },
+				],
+			});
+			const agent = new Agent({
+				initialState: { model: mock.model, tools: [echoTool(executed)] },
+				streamFn: mock.stream,
+			});
+			const later: boolean[] = [];
+			agent.addBeforeModelCall((_context, _signal, call) => {
+				if (call.turnBoundary) call.hold(handoff);
+				return undefined;
+			});
+			agent.addBeforeModelCall((_context, _signal, call) => {
+				later.push(call.turnBoundary);
+				return call.turnBoundary ? { stop: true, reason: "a later gate" } : undefined;
+			});
+
+			await agent.prompt("start");
+
+			expect({ executed, requests: mock.calls.length, later }).toEqual({
+				executed: ["first"],
+				requests: 1,
+				later: [false],
+			});
+		});
 	});
 
 	it("tells the gate a re-sample of a paused reply (pause_turn) is no turn boundary", async () => {

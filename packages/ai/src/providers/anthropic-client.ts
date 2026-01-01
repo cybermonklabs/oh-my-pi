@@ -281,6 +281,9 @@ export class AnthropicHttpClient {
 				response = await this.#fetchOnce(fetchFn, url, method, headers, body, timeoutMs, callerSignal);
 			} catch (error) {
 				if (callerSignal?.aborted) throw createAbortError();
+				// A send a model-call guard held went nowhere: it is final, never retried here or wrapped as a
+				// connection error (a retryable one, which the provider's own loop would send again).
+				if (AIError.isHeldModelCall(error)) throw error;
 				if (attempt < maxRetries) {
 					await this.#backoff(attempt, undefined, callerSignal);
 					continue;

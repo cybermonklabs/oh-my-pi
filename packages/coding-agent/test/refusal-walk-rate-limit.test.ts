@@ -18,6 +18,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { generateSessionTitle } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
+import { sessionlessTicket } from "./helpers/send-ticket";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -226,6 +227,7 @@ describe("the title generator's walk after a cyber_policy refusal", () => {
 		const registry = createRegistry(upstream);
 		const generated = await generateSessionTitle(
 			"Investigate the resolver",
+			sessionlessTicket(),
 			registry.modelRegistry,
 			Settings.isolated({ ...RETRY_SETTINGS, modelRoles: roles }),
 			"title-session",

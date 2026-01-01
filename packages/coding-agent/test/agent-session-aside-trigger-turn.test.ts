@@ -438,7 +438,7 @@ describe("AgentSession triggerTurn aside", () => {
 	});
 
 	it("in an ACP session, one that lands after the run it was sent during has ended waits for the client's next turn", async () => {
-		const { session, mock, modelRegistry } = await createHarness();
+		const { session, mock } = await createHarness();
 		session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
 		// The aside's image normalization holds it until the switch below has changed the session generation.
 		// Prompts normalize too, with no images: those pass straight through.
@@ -458,7 +458,6 @@ describe("AgentSession triggerTurn aside", () => {
 			await failSwitch.promise;
 			throw new Error("forced switch failure");
 		});
-		let keyLookup: HeldKeyLookup | undefined;
 		try {
 			const sent = session.sendCustomMessage(
 				{
@@ -475,17 +474,15 @@ describe("AgentSession triggerTurn aside", () => {
 			await normalizeStarted.promise;
 			const switched = session.switchSession(path.join(tempDir.path(), "target.jsonl"));
 			await switchPaused.promise;
-			// A client prompt's setup holds the session while the switch is paused.
-			keyLookup = holdNextKeyLookup(modelRegistry);
-			const refused = session.prompt("CLIENT_SETUP");
-			await keyLookup.requested;
-			expect(session.isStreaming).toBe(true);
+			// A client prompt sent while the switch holds its target staged is refused: the request builder issues no
+			// ticket until the switch publishes or rolls back.
+			await expect(session.prompt("CLIENT_SETUP")).rejects.toThrow(
+				"has staged a conversation it has not published yet",
+			);
 
-			// The aside finds the session busy and waits out the generation change, past the prompt's end.
+			// The aside waits out the generation change.
 			releaseNormalize.resolve();
 			await setImmediate();
-			keyLookup.resolve(undefined);
-			await expect(refused).rejects.toThrow("No API key");
 			failSwitch.resolve();
 			await expect(switched).rejects.toThrow("forced switch failure");
 			expect(await sent).toBe(false);
@@ -493,8 +490,6 @@ describe("AgentSession triggerTurn aside", () => {
 		} finally {
 			releaseNormalize.resolve();
 			failSwitch.resolve();
-			keyLookup?.resolve(undefined);
-			keyLookup?.restore();
 			setSessionFileSpy.mockRestore();
 			normalizeSpy.mockRestore();
 		}

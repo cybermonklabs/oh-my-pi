@@ -1,0 +1,40 @@
+{
+	"name": "@oh-my-pi/pi-mnemopi",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": {
+			"types": "./src/index.ts",
+			"import": "./src/index.ts"
+		},
+		"./core": {
+			"types": "./src/core/index.ts",
+			"import": "./src/core/index.ts"
+		},
+		"./core/beam": {
+			"types": "./src/core/beam/index.ts",
+			"import": "./src/core/beam/index.ts"
+		},
+		"./beam": {
+			"types": "./src/core/beam/index.ts",
+			"import": "./src/core/beam/index.ts"
+		},
+		"./diagnose": {
+			"types": "./src/diagnose.ts",
+			"import": "./src/diagnose.ts"
+		},
+		"./mcp": {
+			"types": "./src/mcp-tools.ts",
+			"import": "./src/mcp-tools.ts"
+		},
+		"./cli": {
+			"types": "./src/cli.ts",
+			"import": "./src/cli.ts"
+		},
+		"./*": {
+			"types": "./src/*.ts",
+			"import": "./src/*.ts"
+		},
+		"./*.js": "./src/*.ts"
+	}
+}

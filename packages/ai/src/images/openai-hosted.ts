@@ -11,6 +11,7 @@ import {
 import { prompt, readSseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { guardedFetch } from "../model-call-guard";
 import { applySessionHeader } from "../providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import {
@@ -207,7 +208,8 @@ export async function generateHostedImage(
 		store: false,
 		...(stream ? { instructions: IMAGE_SYSTEM_INSTRUCTION, stream: true } : {}),
 	};
-	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(carrier));
+	// The send reads the model-call guards for the image model in its own step, after the key and the headers.
+	const fetchImpl = guardedFetch(model, vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(carrier)));
 	return withAuth(
 		options.apiKey,
 		async key => {

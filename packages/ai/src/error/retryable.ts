@@ -4,6 +4,7 @@ import {
 	ALIYUN_MM_GATEWAY_PATTERN,
 	CODEX_HTTP_BODY_READ_ERROR_PATTERN,
 	isCyberPolicyRefusal,
+	isHeldModelCall,
 	isRetryableStreamEnvelopeError,
 	isTransientStreamDropError,
 	isTransientStreamParseError,
@@ -48,10 +49,13 @@ function isTransientTransportMessage(message: string): boolean {
  * heuristics below: a server or gateway that already retried and answered
  * `false` must not be replayed by provider retry loops.
  * A `cyber_policy` refusal is never retryable, whatever a header says: it judges the request's
- * content, and each copy sent adds a refusal to the organization's record.
+ * content, and each copy sent adds a refusal to the organization's record. Nor is a send a model-call
+ * guard held (`isHeldModelCall`, also as a cause): nothing went out, and a resend meets the same hold.
  */
 export function isProviderRetryableError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
+	// A send a model-call guard held (a cost cap, a cooling route) went nowhere: sending it again meets the same hold.
+	if (isHeldModelCall(error)) return false;
 	if (isCyberPolicyRefusal(error)) return false;
 	if (isUsageLimit(error)) return false;
 	const verdict = getShouldRetryFromHeaders(getHeadersFromError(error));

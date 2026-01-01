@@ -114,6 +114,11 @@ export interface RowSessionOptions {
 	/** Model roles beside `default` (an `advisor` role, say), set before the session starts. */
 	roles?: Record<string, string>;
 	extra?: Partial<ConstructorParameters<typeof AgentSession>[0]>;
+	/**
+	 * Sees the agent the session is built over before the session exists, so a row can wrap what the session adds to
+	 * it (`Agent.addBeforeModelCall`, say) without rewriting the session.
+	 */
+	beforeSession?: (agent: Agent) => void;
 }
 
 export interface RowSession {
@@ -439,6 +444,7 @@ export function useRouteRows(options: { name: string; extraYml?: string; keyed?:
 			});
 			settings.setModelRole("default", routeOf(options.model));
 			for (const [role, selector] of Object.entries(options.roles ?? {})) settings.setModelRole(role, selector);
+			options.beforeSession?.(agent);
 			const live = new AgentSession({
 				agent,
 				sessionManager,

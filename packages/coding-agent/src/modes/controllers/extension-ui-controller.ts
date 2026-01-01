@@ -74,6 +74,8 @@ import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
 import { createExtensionAgentActions } from "../runtime-init";
+import { FailuresAfterCommit, failureAfterCommitMessage } from "../../session/failures-after-commit";
+import type { SessionManager } from "../../session/session-manager";
 
 const MAX_WIDGET_LINES = 10;
 
@@ -330,10 +332,18 @@ export class ExtensionUiController {
 			getContextUsage: () => this.ctx.session.getContextUsage(),
 			waitForIdle: () => this.ctx.session.agent.waitForIdle(),
 			reload: async () => {
-				await this.ctx.session.reload();
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				this.ctx.showStatus("Reloaded session");
+				// The re-render below clears a notice the session emitted while the reload ran, so a step that failed
+				// after the reload committed is taken here and shown after it.
+				const failedAfterCommit = new FailuresAfterCommit();
+				await this.ctx.session.reload({ failuresAfterCommit: failedAfterCommit });
+				try {
+					await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+					await this.ctx.reloadTodos();
+					this.ctx.showStatus("Reloaded session");
+				} finally {
+					// On every exit: a step of the work above that throws must not drop a failure of the reload.
+					for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+				}
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
@@ -342,60 +352,82 @@ export class ExtensionUiController {
 				// Create new session
 				this.clearExtensionTerminalInputListeners();
 				this.clearHookWidgets();
-				const success = await this.ctx.session.newSession({ parentSession: options?.parentSession });
+				// Shown after the transcript reset below, which clears a notice the session emits without this.
+				const failedAfterCommit = new FailuresAfterCommit();
+				const success = await this.ctx.session.newSession({
+					parentSession: options?.parentSession,
+					failuresAfterCommit: failedAfterCommit,
+				});
 				if (!success) {
 					return { cancelled: true };
 				}
-				setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
+				try {
+					setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
-				// Call setup callback if provided
-				if (options?.setup) {
-					await options.setup(this.ctx.sessionManager);
+					// Call setup callback if provided
+					if (options?.setup) await this.#setUpNewSession(options.setup, failedAfterCommit);
+
+					// Reset and update status line
+					this.ctx.statusLine.invalidate();
+					this.ctx.statusLine.resetActiveTime();
+					this.ctx.clearTransientSessionUi();
+					this.ctx.resetTranscript();
+
+					this.ctx.present([
+						new Spacer(1),
+						new Text(`${theme.fg("accent", `${theme.status.success} New session started`)}`, 1, 1),
+					]);
+					await this.ctx.reloadTodos();
+					this.ctx.ui.requestRender(true, { clearScrollback: true });
+				} finally {
+					for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 				}
-
-				// Reset and update status line
-				this.ctx.statusLine.invalidate();
-				this.ctx.statusLine.resetActiveTime();
-				this.ctx.clearTransientSessionUi();
-				this.ctx.resetTranscript();
-
-				this.ctx.present([
-					new Spacer(1),
-					new Text(`${theme.fg("accent", `${theme.status.success} New session started`)}`, 1, 1),
-				]);
-				await this.ctx.reloadTodos();
-				this.ctx.ui.requestRender(true, { clearScrollback: true });
 
 				return { cancelled: false };
 			},
 			branch: async entryId => {
 				await this.ctx.prepareSessionSwitch();
-				const result = await this.ctx.session.branch(entryId);
+				const failedAfterCommit = new FailuresAfterCommit();
+				const result = await this.ctx.session.branch(entryId, {
+					failuresAfterCommit: failedAfterCommit,
+				});
 				if (result.cancelled) {
 					return { cancelled: true };
 				}
 
-				// Update UI
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				this.ctx.editor.setDraft(result.selectedText, result.selectedImages);
-				this.ctx.showStatus("Branched to new session");
+				try {
+					// Update UI
+					await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+					await this.ctx.reloadTodos();
+					this.ctx.editor.setDraft(result.selectedText, result.selectedImages);
+					this.ctx.showStatus("Branched to new session");
+				} finally {
+					for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+				}
 
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
-				const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
+				const failedAfterCommit = new FailuresAfterCommit();
+				const result = await this.ctx.session.navigateTree(targetId, {
+					summarize: options?.summarize,
+					failuresAfterCommit: failedAfterCommit,
+				});
 				if (result.cancelled) {
 					return { cancelled: true };
 				}
 
-				// Update UI
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				if (result.editorText && !this.ctx.editor.getText().trim()) {
-					this.ctx.editor.setDraft(result.editorText, result.editorImages);
+				try {
+					// Update UI
+					await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+					await this.ctx.reloadTodos();
+					if (result.editorText && !this.ctx.editor.getText().trim()) {
+						this.ctx.editor.setDraft(result.editorText, result.editorImages);
+					}
+					this.ctx.showStatus("Navigated to selected point");
+				} finally {
+					for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 				}
-				this.ctx.showStatus("Navigated to selected point");
 
 				return { cancelled: false };
 			},
@@ -404,18 +436,25 @@ export class ExtensionUiController {
 				await this.ctx.prepareSessionSwitch();
 				this.clearHookWidgets();
 				let modelFallbackWarning: string | undefined;
+				// Shown after the re-render below, which would clear the notice the session emits without this.
+				const failedAfterCommit = new FailuresAfterCommit();
 				const result = await this.ctx.session.switchSession(sessionPath, {
 					onModelFallback: warning => {
 						modelFallbackWarning = warning;
 					},
+					failuresAfterCommit: failedAfterCommit,
 				});
 				if (!result) {
 					return { cancelled: true };
 				}
-				setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
+				try {
+					setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
+					await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+					await this.ctx.reloadTodos();
+					if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
+				} finally {
+					for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+				}
 				return { cancelled: false };
 			},
 		};
@@ -581,10 +620,16 @@ export class ExtensionUiController {
 			getContextUsage: () => this.ctx.session.getContextUsage(),
 			waitForIdle: () => this.ctx.session.agent.waitForIdle(),
 			reload: async () => {
-				await this.ctx.session.reload();
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				this.ctx.showStatus("Reloaded session");
+				// As above: a step that failed after the reload committed is shown after the re-render.
+				const failedAfterCommit = new FailuresAfterCommit();
+				await this.ctx.session.reload({ failuresAfterCommit: failedAfterCommit });
+				try {
+					await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+					await this.ctx.reloadTodos();
+					this.ctx.showStatus("Reloaded session");
+				} finally {
+					for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+				}
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
@@ -593,57 +638,79 @@ export class ExtensionUiController {
 				// Create new session
 				this.clearExtensionTerminalInputListeners();
 				this.clearHookWidgets();
-				const success = await this.ctx.session.newSession({ parentSession: options?.parentSession });
+				// As above: a step that failed after the new journal opened is shown after the transcript reset.
+				const failedAfterCommit = new FailuresAfterCommit();
+				const success = await this.ctx.session.newSession({
+					parentSession: options?.parentSession,
+					failuresAfterCommit: failedAfterCommit,
+				});
 				if (!success) {
 					return { cancelled: true };
 				}
 
-				// Call setup callback if provided
-				if (options?.setup) {
-					await options.setup(this.ctx.sessionManager);
+				try {
+					// Call setup callback if provided
+					if (options?.setup) await this.#setUpNewSession(options.setup, failedAfterCommit);
+
+					// Clear UI state
+					this.ctx.clearTransientSessionUi();
+					this.ctx.resetTranscript();
+
+					this.ctx.present([
+						new Spacer(1),
+						new Text(`${theme.fg("accent", `${theme.status.success} New session started`)}`, 1, 1),
+					]);
+					await this.ctx.reloadTodos();
+					this.ctx.ui.requestRender(true, { clearScrollback: true });
+				} finally {
+					for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 				}
-
-				// Clear UI state
-				this.ctx.clearTransientSessionUi();
-				this.ctx.resetTranscript();
-
-				this.ctx.present([
-					new Spacer(1),
-					new Text(`${theme.fg("accent", `${theme.status.success} New session started`)}`, 1, 1),
-				]);
-				await this.ctx.reloadTodos();
-				this.ctx.ui.requestRender(true, { clearScrollback: true });
 
 				return { cancelled: false };
 			},
 			branch: async entryId => {
 				await this.ctx.prepareSessionSwitch();
-				const result = await this.ctx.session.branch(entryId);
+				const failedAfterCommit = new FailuresAfterCommit();
+				const result = await this.ctx.session.branch(entryId, {
+					failuresAfterCommit: failedAfterCommit,
+				});
 				if (result.cancelled) {
 					return { cancelled: true };
 				}
 
-				// Update UI
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				this.ctx.editor.setDraft(result.selectedText, result.selectedImages);
-				this.ctx.showStatus("Branched to new session");
+				try {
+					// Update UI
+					await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+					await this.ctx.reloadTodos();
+					this.ctx.editor.setDraft(result.selectedText, result.selectedImages);
+					this.ctx.showStatus("Branched to new session");
+				} finally {
+					for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+				}
 
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
-				const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
+				const failedAfterCommit = new FailuresAfterCommit();
+				const result = await this.ctx.session.navigateTree(targetId, {
+					summarize: options?.summarize,
+					failuresAfterCommit: failedAfterCommit,
+				});
 				if (result.cancelled) {
 					return { cancelled: true };
 				}
 
-				// Update UI
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				if (result.editorText && !this.ctx.editor.getText().trim()) {
-					this.ctx.editor.setDraft(result.editorText, result.editorImages);
+				try {
+					// Update UI
+					await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+					await this.ctx.reloadTodos();
+					if (result.editorText && !this.ctx.editor.getText().trim()) {
+						this.ctx.editor.setDraft(result.editorText, result.editorImages);
+					}
+					this.ctx.showStatus("Navigated to selected point");
+				} finally {
+					for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 				}
-				this.ctx.showStatus("Navigated to selected point");
 
 				return { cancelled: false };
 			},
@@ -652,17 +719,24 @@ export class ExtensionUiController {
 				await this.ctx.prepareSessionSwitch();
 				this.clearHookWidgets();
 				let modelFallbackWarning: string | undefined;
+				// As above: a step that failed after the switch committed is shown after the re-render.
+				const failedAfterCommit = new FailuresAfterCommit();
 				const result = await this.ctx.session.switchSession(sessionPath, {
 					onModelFallback: warning => {
 						modelFallbackWarning = warning;
 					},
+					failuresAfterCommit: failedAfterCommit,
 				});
 				if (!result) {
 					return { cancelled: true };
 				}
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
+				try {
+					await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+					await this.ctx.reloadTodos();
+					if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
+				} finally {
+					for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+				}
 				return { cancelled: false };
 			},
 		};
@@ -670,6 +744,23 @@ export class ExtensionUiController {
 		const runnerUiContext = withTerminalLauncher(uiContext, _hasUI);
 		extensionRunner.initialize(actions, contextActions, commandActions, runnerUiContext, "tui");
 		this.#syncExtensionComposerShapes();
+	}
+
+	/**
+	 * Runs an extension's setup of the session its command context's `newSession` started. The setup runs after the
+	 * new session committed, so a setup that throws does not undo it: the failure is recorded with the transition's
+	 * other failures, and `newSession` still resolves as moved.
+	 */
+	async #setUpNewSession(
+		setup: (sessionManager: SessionManager) => Promise<void>,
+		failedAfterCommit: FailuresAfterCommit,
+	): Promise<void> {
+		const moved = `Started new session ${this.ctx.sessionManager.getSessionId()}`;
+		try {
+			await setup(this.ctx.sessionManager);
+		} catch (error) {
+			failedAfterCommit.add(failureAfterCommitMessage(moved, "new session", error));
+		}
 	}
 
 	/**

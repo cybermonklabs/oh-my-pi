@@ -53,6 +53,7 @@ import { type ImagesCliDependencies, runImagesCommand } from "@oh-my-pi/pi-codin
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
+import { noConversation, SessionSender, sendTranscription } from "@oh-my-pi/pi-coding-agent/session/provider-send";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { imageGenTool } from "@oh-my-pi/pi-coding-agent/tools/image-gen";
 import { searchAnthropic } from "@oh-my-pi/pi-coding-agent/web/search/providers/anthropic";
@@ -80,6 +81,13 @@ const TEST_KEY = "-----BEGIN CERTIFICATE-----\nVEVTVEtFWQ==\n-----END CERTIFICAT
 const TEST_CA = "-----BEGIN CERTIFICATE-----\nVEVTVENB\n-----END CERTIFICATE-----\n";
 const OPENAI_KEY = "sk-test-openai-key";
 const ANTHROPIC_KEY = "sk-ant-api03-test-key";
+/** The ticket of the model request a provider file upload serves; its sender never refuses it. */
+const UPLOAD_TICKET = new SessionSender(() => {}).issue("ephemeral", {
+	staleMarks: 0,
+	generation: 0,
+	leafId: null,
+	branchVersion: 0,
+});
 
 const VARIABLES = [
 	"OPENAI_BASE_URL",
@@ -969,6 +977,23 @@ const PATHS: readonly PathCase[] = [
 		route: base => [`POST ${base}/audio/transcriptions`],
 	},
 	{
+		id: "O10s",
+		name: "transcription through sendTranscription (the STT send point)",
+		vendor: "openai",
+		states: [...ADDRESS_STATES, "ca", "ca-unset"],
+		respond: () => Response.json({ text: "hello" }),
+		send: async (address, fetch) => {
+			await sendTranscription(
+				catalogModel("openai", "whisper-1", address),
+				{ audio: new Uint8Array([1, 2, 3]), mimeType: "audio/wav", fileName: "clip.wav", responseFormat: "json" },
+				{ apiKey: OPENAI_KEY, fetch },
+				noConversation("stt-dictation"),
+			);
+			return undefined;
+		},
+		route: base => [`POST ${base}/audio/transcriptions`],
+	},
+	{
 		id: "O11",
 		name: "file upload",
 		vendor: "openai",
@@ -976,7 +1001,10 @@ const PATHS: readonly PathCase[] = [
 		respond: () => Response.json({ id: "file-uploaded-1", bytes: 3, status: "processed" }),
 		send: async (address, fetch) => {
 			const client = createOpenAIFileClient(catalogModel("openai", OPENAI_CHAT_ID, address), OPENAI_KEY, fetch);
-			await client?.upload({ bytes: new Uint8Array([1, 2, 3]), mimeType: "image/png", filename: "pixel.png" });
+			await client?.upload(
+				{ bytes: new Uint8Array([1, 2, 3]), mimeType: "image/png", filename: "pixel.png" },
+				UPLOAD_TICKET,
+			);
 			return undefined;
 		},
 		// Only OpenAI's own service takes the upload; every other address gets no client and no request.
@@ -1149,7 +1177,10 @@ const PATHS: readonly PathCase[] = [
 				ANTHROPIC_KEY,
 				fetch,
 			);
-			await client?.upload({ bytes: new Uint8Array([1, 2, 3]), mimeType: "image/png", filename: "pixel.png" });
+			await client?.upload(
+				{ bytes: new Uint8Array([1, 2, 3]), mimeType: "image/png", filename: "pixel.png" },
+				UPLOAD_TICKET,
+			);
 			return undefined;
 		},
 		route: base => (base === ANTHROPIC_VENDOR_URL ? [`POST ${ANTHROPIC_VENDOR_URL}/v1/files`] : []),

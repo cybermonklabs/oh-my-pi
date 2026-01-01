@@ -21,6 +21,7 @@ import { deterministicUuid } from "../../utils/deterministic-id";
 import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
+	gatewayModelFetch,
 	gatewayRequestLogFields,
 	mirrorRequestAbort,
 	recordGatewayUsage,
@@ -86,7 +87,7 @@ export async function handleSystemOne(
 
 	const judge = createNativeJudge(model, {
 		apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "systemone", peer),
-		fetch: bootOpts.fetch,
+		fetch: gatewayModelFetch(bootOpts, model),
 	});
 
 	logger.info("auth-gateway request", {

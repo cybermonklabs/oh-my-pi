@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as http2 from "node:http2";
 import { AuthGatewaySessionStateStore } from "@oh-my-pi/pi-ai/auth-gateway";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { encodeStream as encodeAnthropicMessagesStream } from "@oh-my-pi/pi-ai/providers/anthropic-messages-server";
 import { buildGrpcRequest, type CursorOptions, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import { encodeStream as encodeChatCompletionsStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import type {
 	AssistantMessage,
+	DispatchHold,
 	Message,
 	Model,
 	ProviderSessionState,
@@ -941,6 +943,41 @@ describe("Cursor runs relayed across an external executor's requests", () => {
 			expect(aborted.stopReason).toBe("aborted");
 			expect(runs.map(run => [run.answers.length, run.cancelled])).toEqual([[1, true]]);
 			expect(states.size).toBe(0);
+		});
+	});
+
+	// The results a resuming request carries are its conversation, written on the parked run's open HTTP/2 stream
+	// with no request of their own: they go out in the same synchronous step as a read of that request's hold.
+	it("writes no result on the parked run when the resuming request's hold refuses at the wire", async () => {
+		const runs: ServedRun[] = [];
+		const states = new Map<string, ProviderSessionState>();
+		await withCursorServer(relayingCursor(runs), async baseUrl => {
+			const handedOff = await respond(baseUrl, [user], relayOptions(states));
+			expect(handedOff.stopReason).toBe("toolUse");
+
+			const refusal = new Error("stale ticket: request timed out, connection error (overloaded)");
+			let reads = 0;
+			const hold: DispatchHold = () => {};
+			hold.isClosed = () => {
+				reads += 1;
+				throw refusal;
+			};
+			hold.requiresWireRead = true;
+			const response = streamCursor(
+				model(baseUrl),
+				{ messages: [user, handedOff, readResult], tools },
+				relayOptions(states, { beforeDispatch: hold }),
+			);
+			for await (const _event of response) {
+				// drain
+			}
+			// A result that went out is answered before the reply settles: the fixture finishes the run on it.
+			const resumed = await response.result();
+
+			expect(runs.map(run => run.answers.length)).toEqual([0]);
+			expect(reads).toBe(1);
+			expect(resumed.stopReason).toBe("error");
+			expect("dispatchRefusalOf" in AIError ? AIError.dispatchRefusalOf(resumed) : resumed).toBe(refusal);
 		});
 	});
 

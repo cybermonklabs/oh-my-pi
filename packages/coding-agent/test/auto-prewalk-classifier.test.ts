@@ -15,6 +15,10 @@ import { MAX_TINY_MESSAGE_CHARS } from "@oh-my-pi/pi-coding-agent/tiny/message-p
 import { tinyModelClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { sessionlessTicket } from "./helpers/send-ticket";
+
+/** The ticket every judge request of this file carries to the send point. */
+const ticket = sessionlessTicket();
 
 const JEV_PREVIEW = {
 	id: "jev-preview",
@@ -45,7 +49,7 @@ function nativeJudgeDeps() {
 	authStorage.keys.setRuntime("typesafe", "ts-key");
 	const registry = new ModelRegistry(authStorage, "/nonexistent/auto-prewalk-models.yml");
 	vi.spyOn(registry, "getAvailable").mockReturnValue([JEV_PREVIEW]);
-	return { settings: Settings.isolated({ modelRoles: { judge: "typesafe/jev-preview" } }), registry };
+	return { settings: Settings.isolated({ modelRoles: { judge: "typesafe/jev-preview" } }), registry, ticket };
 }
 
 /** A System One answer; `choice` is the highest probability, as the real API reports. */
@@ -145,14 +149,14 @@ describe("classifyAutoPrewalk decision", () => {
 			"retry.fallbackChains": { judge: [`${LOCAL.provider}/${LOCAL.id}`] },
 		});
 		const available = vi.spyOn(registry, "getAvailable").mockReturnValue([LOCAL]);
-		resolveJudge({ settings: stale, registry, purpose: "seed" }).primaryModel();
+		resolveJudge({ settings: stale, registry, purpose: "seed", ticket }).primaryModel();
 		available.mockReturnValue([JEV_PREVIEW, LOCAL]);
 		const complete = vi.spyOn(tinyModelClient, "complete").mockResolvedValue("prewalk");
 		const fetchSpy = vi.spyOn(globalThis, "fetch");
 
 		expect(hasNativeJudge(stale, registry)).toBe(true);
 		await expect(
-			classifyAutoPrewalk({ request: REQUEST, history: [] }, { settings: stale, registry }),
+			classifyAutoPrewalk({ request: REQUEST, history: [] }, { settings: stale, registry, ticket }),
 		).rejects.toThrow("native");
 
 		expect(complete).not.toHaveBeenCalled();
@@ -166,9 +170,8 @@ describe("classifyAutoPrewalk decision", () => {
 		const complete = vi.spyOn(tinyModelClient, "complete").mockResolvedValue("prewalk");
 		const fetchSpy = vi.spyOn(globalThis, "fetch");
 
-		await expect(classifyAutoPrewalk({ request: REQUEST, history: [] }, { settings, registry })).resolves.toBe(
-			undefined,
-		);
+		const decision = classifyAutoPrewalk({ request: REQUEST, history: [] }, { settings, registry, ticket });
+		await expect(decision).resolves.toBe(undefined);
 
 		expect(complete).not.toHaveBeenCalled();
 		expect(fetchSpy).not.toHaveBeenCalled();

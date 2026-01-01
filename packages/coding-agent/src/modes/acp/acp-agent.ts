@@ -69,6 +69,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import type { AgentSessionDisposeOptions } from "../../session/agent-session-types";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
+import { failureAfterCommitMessage, FailuresAfterCommit } from "../../session/failures-after-commit";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { UsageStatistics } from "../../session/session-entries";
 import {
@@ -400,6 +401,11 @@ type ManagedSessionRecord = {
 	// clients (Zed) cannot drop them as notifications for an unknown session.
 	// `oauthCapable` marks http/sse servers, the only ones `/mcp reauth` can repair.
 	pendingMcpStartupChunks: Array<{ name: string; message: string; oauthCapable: boolean }>;
+	// Steps that failed after a session transition of this record committed (`failureAfterCommitMessage`), held
+	// until the client can attribute an update to this session: those of the switch or fork that opened it, and
+	// those of an extension's transition during `session_start`. Drained by `#emitBootstrapUpdates`, like the MCP
+	// startup failures above, so a client (Zed) cannot drop them as updates for an unknown session.
+	pendingFailuresAfterCommit: string[];
 	promptTurn: PromptTurnState | undefined;
 	promptQueue: PromptQueueState;
 	// Cancellation carriers for client prompts accepted on the wire whose
@@ -1985,12 +1991,16 @@ export class AcpAgent implements Agent {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
+		// The switch to the source and the fork each commit before steps that can still fail. The session would report
+		// those as notices no ACP client sees, and before the response the client cannot attribute an update to the
+		// fork's id: the record holds them for `#emitBootstrapUpdates`.
+		const failuresAfterCommit = new FailuresAfterCommit();
 		try {
-			const success = await session.switchSession(sourcePath);
+			const success = await session.switchSession(sourcePath, { failuresAfterCommit });
 			if (!success) {
 				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
 			}
-			const forked = await session.fork();
+			const forked = await session.fork(undefined, { failuresAfterCommit });
 			if (!forked) {
 				throw new Error(`ACP session fork failed: ${params.sessionId}`);
 			}
@@ -1998,7 +2008,9 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session, ACP_SESSION_DROP_DISPOSE);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
+		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext, {
+			failuresAfterCommit,
+		});
 	}
 
 	async #openStoredSession(
@@ -2012,8 +2024,11 @@ export class AcpAgent implements Agent {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
+		// As for a fork: the client gets each step that failed after the switch committed once the bootstrap updates
+		// go out, after the history `session/load` replays.
+		const failuresAfterCommit = new FailuresAfterCommit();
 		try {
-			const success = await session.switchSession(sessionPath);
+			const success = await session.switchSession(sessionPath, { failuresAfterCommit });
 			if (!success) {
 				throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
 			}
@@ -2021,16 +2036,24 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session, ACP_SESSION_DROP_DISPOSE);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, {
+			protocolSessionId,
+			failuresAfterCommit,
+		});
 	}
 
 	async #registerPreparedSession(
 		session: AgentSession,
 		mcpServers: McpServer[],
 		setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined,
-		protocolSessionId = session.sessionId,
+		options: { protocolSessionId?: string; failuresAfterCommit?: FailuresAfterCommit } = {},
 	): Promise<ManagedSessionRecord> {
-		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
+		const record = this.#createManagedSessionRecord(
+			session,
+			setToolUIContext,
+			options.protocolSessionId ?? session.sessionId,
+		);
+		record.pendingFailuresAfterCommit.push(...(options.failuresAfterCommit?.messages ?? []));
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
 		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
 		session.setClientBridge({
@@ -2071,6 +2094,7 @@ export class AcpAgent implements Agent {
 			mcpManager: undefined,
 			mcpRefreshChain: undefined,
 			pendingMcpStartupChunks: [],
+			pendingFailuresAfterCommit: [],
 			promptTurn: undefined,
 			autonomousCancelCleanup: undefined,
 			promptQueue: { promise: Promise.resolve(), release: undefined },
@@ -2459,6 +2483,53 @@ export class AcpAgent implements Agent {
 				messageId: crypto.randomUUID(),
 			},
 		});
+	}
+
+	/**
+	 * Runs a transition of `record`'s session that an extension started, and shows the client each step that failed
+	 * after the transition committed, once, on every exit: `transition` passes the {@link FailuresAfterCommit} on, so
+	 * the session records the failures there and emits no notice for them (a notice no ACP client sees).
+	 */
+	async #reportingFailuresAfterCommit<T>(
+		record: ManagedSessionRecord,
+		transition: (failuresAfterCommit: FailuresAfterCommit) => Promise<T>,
+	): Promise<T> {
+		const failuresAfterCommit = new FailuresAfterCommit();
+		try {
+			return await transition(failuresAfterCommit);
+		} finally {
+			await this.#deliverFailuresAfterCommit(record, failuresAfterCommit);
+		}
+	}
+
+	/**
+	 * Shows the client each of `failures` once. Before the client can attribute an update to the session (the
+	 * bootstrap guard or a prompt opens delivery), and behind failures still held for `#emitBootstrapUpdates`, they
+	 * wait in the record, so they arrive in order and are not dropped as updates for an unknown session.
+	 */
+	async #deliverFailuresAfterCommit(record: ManagedSessionRecord, failures: FailuresAfterCommit): Promise<void> {
+		if (!record.lifetimeUpdatesReady || record.pendingFailuresAfterCommit.length > 0) {
+			record.pendingFailuresAfterCommit.push(...failures.messages);
+			return;
+		}
+		for (const message of failures.messages) await this.#sendFailureAfterCommit(record, message);
+	}
+
+	/**
+	 * One step that failed after a transition committed, as an agent message chunk of its own. ACP has no notice or
+	 * error update outside a prompt's response, so this is the update its clients show as text in the conversation,
+	 * the one MCP startup failures and command output use. It never rejects: the transition committed, and a client
+	 * that cannot take the update does not undo it.
+	 */
+	async #sendFailureAfterCommit(record: ManagedSessionRecord, message: string): Promise<void> {
+		try {
+			await this.#emitCommandOutput(record, message);
+		} catch (error) {
+			logger.warn("Failed to send an ACP session transition failure", {
+				acpSessionId: record.protocolSessionId,
+				error,
+			});
+		}
 	}
 
 	#assertAbsoluteCwd(cwd: string): void {
@@ -2916,6 +2987,11 @@ export class AcpAgent implements Agent {
 	async #emitBootstrapUpdates(sessionId: string, record: ManagedSessionRecord): Promise<void> {
 		if (this.#sessions.get(sessionId) !== record) {
 			return;
+		}
+		// Steps that failed after a transition of this record committed come first: the switch or fork that opened
+		// the session, and an extension's transition during `session_start`, ran before the MCP servers connected.
+		for (const message of record.pendingFailuresAfterCommit.splice(0)) {
+			await this.#sendFailureAfterCommit(record, message);
 		}
 		// MCP startup failures queued by `#configureMcpServers` flush here,
 		// behind the bootstrap race guard, so the client can finally attribute
@@ -3486,28 +3562,51 @@ export class AcpAgent implements Agent {
 			{
 				getContextUsage: () => record.session.getContextUsage(),
 				waitForIdle: () => record.session.agent.waitForIdle(),
-				newSession: async options => {
-					const success = await record.session.newSession({ parentSession: options?.parentSession });
-					if (success && options?.setup) {
-						await options.setup(record.session.sessionManager);
-					}
-					return { cancelled: !success };
-				},
-				branch: async entryId => {
-					const result = await record.session.branch(entryId);
-					return { cancelled: result.cancelled };
-				},
-				navigateTree: async (targetId, options) => {
-					const result = await record.session.navigateTree(targetId, { summarize: options?.summarize });
-					return { cancelled: result.cancelled };
-				},
-				switchSession: async sessionPath => {
-					const success = await record.session.switchSession(sessionPath);
-					return { cancelled: !success };
-				},
-				reload: async () => {
-					await record.session.reload();
-				},
+				// Each transition below commits before steps that can still fail; the client is shown those failures
+				// once (`#reportingFailuresAfterCommit`), since the session's notices never reach it.
+				newSession: options =>
+					this.#reportingFailuresAfterCommit(record, async failuresAfterCommit => {
+						const success = await record.session.newSession({
+							parentSession: options?.parentSession,
+							failuresAfterCommit,
+						});
+						if (!success) return { cancelled: true };
+						if (options?.setup) {
+							// The setup runs after the new session committed, and its throw does not undo that: the call
+							// resolves as started, and the client is told the setup failed.
+							const sessionId = record.session.sessionId;
+							try {
+								await options.setup(record.session.sessionManager);
+							} catch (error) {
+								failuresAfterCommit.add(
+									failureAfterCommitMessage(`Started new session ${sessionId}`, "new session", error),
+								);
+							}
+						}
+						return { cancelled: false };
+					}),
+				branch: entryId =>
+					this.#reportingFailuresAfterCommit(record, async failuresAfterCommit => {
+						const result = await record.session.branch(entryId, { failuresAfterCommit });
+						return { cancelled: result.cancelled };
+					}),
+				navigateTree: (targetId, options) =>
+					this.#reportingFailuresAfterCommit(record, async failuresAfterCommit => {
+						const result = await record.session.navigateTree(targetId, {
+							summarize: options?.summarize,
+							failuresAfterCommit,
+						});
+						return { cancelled: result.cancelled };
+					}),
+				switchSession: sessionPath =>
+					this.#reportingFailuresAfterCommit(record, async failuresAfterCommit => {
+						const success = await record.session.switchSession(sessionPath, { failuresAfterCommit });
+						return { cancelled: !success };
+					}),
+				reload: () =>
+					this.#reportingFailuresAfterCommit(record, failuresAfterCommit =>
+						record.session.reload({ failuresAfterCommit }),
+					),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
 			},
 			uiContext,

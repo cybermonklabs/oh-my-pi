@@ -2,18 +2,27 @@ import { rm } from "node:fs/promises";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
-import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { agentPauseGate, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import {
+	type Api,
+	type ApiKeyResolver,
+	type AssistantMessage,
+	type Context,
+	completeOverStream,
+	type Model,
+	retryTransientCompletion,
+	type SimpleStreamOptions,
+} from "@oh-my-pi/pi-ai";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";
-import type { MnemopiLlmCompleteOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
+import type { MnemopiLlmCompleteOptions, MnemopiLlmCompletion } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import type * as MnemopiDiagnoseNs from "@oh-my-pi/pi-mnemopi/diagnose";
 import type { DiagnosticSummary } from "@oh-my-pi/pi-mnemopi/diagnose";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
-import { resolveRoleChain } from "../config/model-resolver";
+import { resolveRoleChain, type RoleChainCandidate } from "../config/model-resolver";
 import { sessionDisposalSignal } from "../hindsight/session-lifetime";
 import { type JudgmentUsageLedger, journalJudgmentUsage } from "../judgment";
 import type {
@@ -27,6 +36,8 @@ import type {
 import memoryConsolidationPrompt from "../prompts/system/memory-consolidation-system.md" with { type: "text" };
 import memoryExtractionPrompt from "../prompts/system/memory-extraction-system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { type NoConversationTicket, noConversation, type SessionSend } from "../session/provider-send";
+import { StaleRequestError } from "../session/session-request-census";
 import { tinyModelClient } from "../tiny/title-client";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
@@ -51,6 +62,7 @@ import {
 	resolveBankDbPath,
 	setMnemopiSessionState,
 } from "./state";
+import { carriedRetainedTurn, rebuildRetainedTurn, withoutTurnTicket } from "./turn-extraction";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgMnemopiInjectionTokenLimit } from "./settings";
@@ -153,6 +165,7 @@ export const mnemopiBackend: MemoryBackend = {
 				modelRegistry,
 				sessionId,
 				session.sessionManager,
+				ticket => session.noConversationStreamFn(ticket),
 			);
 			await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 			await installMnemopiState(session, config, getMnemopiSessionStateFromParent(options));
@@ -221,6 +234,7 @@ export const mnemopiBackend: MemoryBackend = {
 					session.modelRegistry,
 					session.sessionId,
 					session.sessionManager,
+					ticket => session.noConversationStreamFn(ticket),
 				);
 				await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 				state = await installMnemopiState(session, config);
@@ -487,6 +501,7 @@ async function loadMnemopiConfigWithProviders(
 	modelRegistry: ModelRegistry,
 	sessionId: string,
 	usageLedger: Partial<JudgmentUsageLedger>,
+	sideStream: NoConversationSideStream,
 ): Promise<MnemopiBackendConfig> {
 	const config = loadMnemopiConfig(settings, agentDir);
 	config.providerOptions = await resolveMnemopiProviderOptions(
@@ -495,6 +510,7 @@ async function loadMnemopiConfigWithProviders(
 		modelRegistry,
 		sessionId,
 		usageLedger,
+		sideStream,
 	);
 	return config;
 }
@@ -518,12 +534,253 @@ async function openrouterKeyResolver(
 	return modelRegistry.resolver("openrouter", { sessionId });
 }
 
+/** The ticket of every Mnemopi request but a retained turn's fact extraction: stored memories and tool text. */
+const NO_CONVERSATION = noConversation("mnemopi-consolidation");
+
+/** The session's side stream for a request that carries no conversation text: `AgentSession.noConversationStreamFn`. */
+export type NoConversationSideStream = (ticket: NoConversationTicket) => StreamFn;
+
+/** How one built memory request reaches a provider, and the stale refusal its ticket met, if any. */
+interface MemorySend {
+	send(
+		model: Model<Api>,
+		context: Context,
+		options: SimpleStreamOptions,
+		onAttempt: (message: AssistantMessage) => void,
+	): Promise<AssistantMessage>;
+	refusal(): StaleRequestError | undefined;
+}
+
+/**
+ * A request that carries no conversation text (consolidation, a `retain` tool's text), sent with
+ * {@link NO_CONVERSATION} on the session's side stream: the gates every side request passes (the route cooldown,
+ * the `/pause` hold the session's disposal ends, the provider's in-flight cap, the session tree's cost gate) before
+ * the send point checks the ticket. The completion over it re-samples a thinking-loop stall as `completeSimple` does.
+ */
+function noConversationSend(sideStream: NoConversationSideStream): MemorySend {
+	return {
+		send: (model, context, options, onAttempt) =>
+			completeOverStream(options.signal, () => sideStream(NO_CONVERSATION)(model, context, options), onAttempt),
+		refusal: () => undefined,
+	};
+}
+
+/**
+ * A request of the session's `mnemopi-extract` path, sent on the session's side stream (`SessionSend.streamFn`): the
+ * gates every side request passes (the route cooldown, the `/pause` hold the session's disposal ends, the provider's
+ * in-flight cap, the session tree's cost gate) before the send point checks its ticket. The completion over it
+ * re-samples a thinking-loop stall as `completeSimple` does (`completeOverStream`), and reports each attempt to
+ * `onAttempt`.
+ */
+function sessionMemorySend(request: SessionSend): MemorySend {
+	return {
+		send: (model, context, options, onAttempt) =>
+			completeOverStream(options.signal, () => request.streamFn(model, context, options), onAttempt),
+		refusal: () => request.refusal(),
+	};
+}
+
+/** What a pass over the candidates ends with when a send with its ticket is refused as stale. */
+const STALE = Symbol("stale");
+
+/**
+ * The completion Mnemopi calls for every memory request, over the memory role's `candidates` in order. A retained
+ * turn's fact extraction (`turn-extraction.ts`) sends with the session ticket its retention took; after a stale refusal
+ * it is built again once from the turn's entries still on the committed branch, and dropped when none is left or a
+ * second refusal comes. It answers Mnemopi as a host's extraction ends (`MnemopiLlmCompletionReply`): a dropped one
+ * gives `dropped`, so Mnemopi stores no facts and extracts nothing locally; a rebuilt one gives its `input`, the only
+ * text Mnemopi's local fallback may then read. An extraction of a retained transcript with no ticket is refused, never
+ * sent without one.
+ * Every other request (consolidation, a `retain` tool's text) carries no conversation text: it goes out on the
+ * session's side stream (`sideStream`) with {@link NO_CONVERSATION}.
+ */
+export function createMemoryCompletion(
+	candidates: readonly RoleChainCandidate[],
+	modelRegistry: ModelRegistry,
+	sessionId: string,
+	usageLedger: Partial<JudgmentUsageLedger>,
+	sideStream: NoConversationSideStream,
+): MnemopiLlmCompletion {
+	const noConversationRequest = noConversationSend(sideStream);
+	return async (prompt, opts) => {
+		// journalJudgmentUsage snapshots the session id. /new, fork, and session
+		// switch keep this function, so bind inside each call. An in-flight call
+		// keeps the callback it already created and still journals to its start.
+		const onUsage = journalJudgmentUsage(usageLedger);
+		const turn = opts?.task?.kind === "memory-extraction" ? carriedRetainedTurn() : undefined;
+		const turnRequest = turn?.request;
+		if (turn && !turnRequest) {
+			logger.warn("Mnemopi: refused a retained turn's fact extraction: it carries no session ticket", {
+				cause: turn.missing,
+			});
+			return null;
+		}
+		// `opts.beforeDispatch` is the hold of the memory that asked, which
+		// ends with that memory or its session; a caller with no memory
+		// behind it still waits a pause out. The caller's timeout bounds the
+		// model, not a human's `/pause`: wait a pause out before arming it.
+		// A pause engaged once it runs can still expire it, and the call
+		// then returns no completion, as a slow one does. The memory's hold
+		// also checks a retained turn's ticket for Mnemopi's own transports
+		// (`retainedTurnHold`); this completion sends with the ticket itself,
+		// once rebuilt with a new one, so it waits on the memory's hold
+		// without that check.
+		const hold = withoutTurnTicket(opts?.beforeDispatch) ?? agentPauseGate.dispatchHold();
+		try {
+			await hold();
+		} catch {
+			// The memory or its session went away while the call was held.
+			return null;
+		}
+		const signal =
+			typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
+				? AbortSignal.timeout(opts.timeout)
+				: undefined;
+
+		const pass = async (request: MemoryCompletionInput, via: MemorySend): Promise<string | null | typeof STALE> => {
+			// A stale ticket refuses every retry and every candidate alike: the refusal ends the pass.
+			const stale = new AbortController();
+			const retrySignal = signal ? AbortSignal.any([signal, stale.signal]) : stale.signal;
+			// After OpenAI refuses the prompt with `cyber_policy`, this request's walk skips its other OpenAI and
+			// unknown-family candidates (`refusal-walk.ts`).
+			const walk = new RefusalWalk();
+			for (const { model, thinkingLevel } of walk.candidates(candidates, entry => entry.model)) {
+				if (signal?.aborted) return null;
+				try {
+					if (model.api === "local-inference") {
+						const result = await tinyModelClient.complete(model.id, request.prompt, {
+							maxTokens: opts?.maxTokens,
+							systemPrompt: request.systemPrompt,
+							signal,
+						});
+						if (result !== null) return result;
+						if (signal?.aborted) return null;
+						logger.warn("Mnemopi: local memory completion failed; trying the next configured fallback.", {
+							provider: model.provider,
+							model: model.id,
+						});
+						continue;
+					}
+
+					const hasApiKey = await probeModelApiKey(modelRegistry, model, sessionId);
+					if (!hasApiKey) {
+						logger.warn("Mnemopi: memory completion model has no current API key; trying the next fallback.", {
+							provider: model.provider,
+							model: model.id,
+						});
+						continue;
+					}
+					// `auto` has no per-request classifier here, so it sends no effort, like an omitted suffix.
+					const level = concreteThinkingLevel(thinkingLevel);
+					const onAttempt = (message: AssistantMessage) =>
+						onUsage?.({
+							purpose: "memory",
+							role: "memory",
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							usage: message.usage,
+							stopReason: message.stopReason,
+							errorMessage: errorDisplayText(message),
+						});
+					const message = await retryTransientCompletion(
+						async () => {
+							try {
+								return await withLoopPhase("mnemopi.extract", () =>
+									via.send(
+										model,
+										{
+											...(request.systemPrompt ? { systemPrompt: [request.systemPrompt] } : {}),
+											messages: [{ role: "user", content: request.prompt, timestamp: Date.now() }],
+										},
+										{
+											apiKey: modelRegistry.resolver(model, sessionId),
+											sessionId,
+											maxTokens: opts?.maxTokens,
+											temperature: opts?.temperature,
+											reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
+											disableReasoning: shouldDisableReasoning(level) ? true : undefined,
+											signal,
+											// Each attempt holds at the provider boundary too.
+											beforeDispatch: hold,
+										},
+										onAttempt,
+									),
+								);
+							} catch (error) {
+								if (error instanceof StaleRequestError || via.refusal() !== undefined) stale.abort(error);
+								throw error;
+							}
+						},
+						{ provider: model.provider, signal: retrySignal },
+					);
+					if (via.refusal() !== undefined) return STALE;
+					if (message.stopReason === "aborted" || signal?.aborted) return null;
+					if (message.stopReason === "error") {
+						walk.note(model, message);
+						logger.warn("Mnemopi: memory completion model failed; trying the next configured fallback.", {
+							provider: model.provider,
+							model: model.id,
+							error: errorDisplayText(message),
+						});
+						continue;
+					}
+					return message.content
+						.filter(
+							(block): block is Extract<(typeof message.content)[number], { type: "text" }> =>
+								block.type === "text",
+						)
+						.map(block => block.text)
+						.join("\n")
+						.trim();
+				} catch (error) {
+					if (stale.signal.aborted || via.refusal() !== undefined) return STALE;
+					if (signal?.aborted) return null;
+					walk.note(model, error);
+					logger.warn("Mnemopi: memory completion model threw; trying the next configured fallback.", {
+						provider: model.provider,
+						model: model.id,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
+			return null;
+		};
+
+		if (!turn || !turnRequest) {
+			const result = await pass(resolveMemoryCompletionInput(prompt, opts), noConversationRequest);
+			return result === STALE ? null : result;
+		}
+		const first = await pass(resolveMemoryCompletionInput(prompt, opts), sessionMemorySend(turnRequest));
+		if (first !== STALE) return first;
+		const { request: rebuilt, input, dropped } = await rebuildRetainedTurn(turn);
+		if (!rebuilt || input === undefined) {
+			logger.warn("Mnemopi: dropped a retained turn's fact extraction after a stale refusal", { cause: dropped });
+			return { dropped: dropped ?? "the turn could not be built again" };
+		}
+		const second = await pass(
+			resolveMemoryCompletionInput(prompt, { ...opts, task: { kind: "memory-extraction", input } }),
+			sessionMemorySend(rebuilt),
+		);
+		if (second !== STALE) {
+			if (!second?.trim()) {
+				logger.warn("Mnemopi: a retained turn's rebuilt fact extraction gave no text; extracting it locally");
+			}
+			return { text: second, input };
+		}
+		const cause = rebuilt.refusal()?.message ?? "the rebuilt request was refused as stale";
+		logger.warn("Mnemopi: dropped a retained turn's fact extraction after a second stale refusal", { cause });
+		return { dropped: cause };
+	};
+}
+
 async function resolveMnemopiProviderOptions(
 	config: MnemopiBackendConfig,
 	settings: MemoryBackendStartOptions["settings"],
 	modelRegistry: ModelRegistry,
 	sessionId: string,
 	usageLedger: Partial<JudgmentUsageLedger>,
+	sideStream: NoConversationSideStream,
 ): Promise<MnemopiProviderOptions> {
 	const base: MnemopiProviderOptions = {
 		noEmbeddings: config.providerOptions.noEmbeddings,
@@ -562,126 +819,7 @@ async function resolveMnemopiProviderOptions(
 			return base;
 		}
 
-		const complete = async (prompt: string, opts?: MnemopiLlmCompleteOptions): Promise<string | null> => {
-			// journalJudgmentUsage snapshots the session id. /new, fork, and session
-			// switch keep this function, so bind inside each call. An in-flight call
-			// keeps the callback it already created and still journals to its start.
-			const onUsage = journalJudgmentUsage(usageLedger);
-			const request = resolveMemoryCompletionInput(prompt, opts);
-			// `opts.beforeDispatch` is the hold of the memory that asked, which
-			// ends with that memory or its session; a caller with no memory
-			// behind it still waits a pause out. The caller's timeout bounds the
-			// model, not a human's `/pause`: wait a pause out before arming it.
-			// A pause engaged once it runs can still expire it, and the call
-			// then returns no completion, as a slow one does.
-			const hold = opts?.beforeDispatch ?? agentPauseGate.dispatchHold();
-			try {
-				await hold();
-			} catch {
-				// The memory or its session went away while the call was held.
-				return null;
-			}
-			const signal =
-				typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
-					? AbortSignal.timeout(opts.timeout)
-					: undefined;
-
-			// After OpenAI refuses the prompt with `cyber_policy`, this request's walk skips its other OpenAI and
-			// unknown-family candidates (`refusal-walk.ts`).
-			const walk = new RefusalWalk();
-			for (const { model, thinkingLevel } of walk.candidates(candidates, entry => entry.model)) {
-				if (signal?.aborted) return null;
-				try {
-					if (model.api === "local-inference") {
-						const result = await tinyModelClient.complete(model.id, request.prompt, {
-							maxTokens: opts?.maxTokens,
-							systemPrompt: request.systemPrompt,
-							signal,
-						});
-						if (result !== null) return result;
-						if (signal?.aborted) return null;
-						logger.warn("Mnemopi: local memory completion failed; trying the next configured fallback.", {
-							provider: model.provider,
-							model: model.id,
-						});
-						continue;
-					}
-
-					const hasApiKey = await probeModelApiKey(modelRegistry, model, sessionId);
-					if (!hasApiKey) {
-						logger.warn("Mnemopi: memory completion model has no current API key; trying the next fallback.", {
-							provider: model.provider,
-							model: model.id,
-						});
-						continue;
-					}
-					// `auto` has no per-request classifier here, so it sends no effort, like an omitted suffix.
-					const level = concreteThinkingLevel(thinkingLevel);
-					const message = await retryTransientCompletion(
-						() =>
-							withLoopPhase("mnemopi.extract", () =>
-								completeSimple(
-									model,
-									{
-										...(request.systemPrompt ? { systemPrompt: [request.systemPrompt] } : {}),
-										messages: [{ role: "user", content: request.prompt, timestamp: Date.now() }],
-									},
-									{
-										apiKey: modelRegistry.resolver(model, sessionId),
-										sessionId,
-										maxTokens: opts?.maxTokens,
-										temperature: opts?.temperature,
-										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
-										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
-										signal,
-										// Each attempt holds at the provider boundary too.
-										beforeDispatch: hold,
-										onAttempt: message =>
-											onUsage?.({
-												purpose: "memory",
-												role: "memory",
-												api: model.api,
-												provider: model.provider,
-												model: model.id,
-												usage: message.usage,
-												stopReason: message.stopReason,
-												errorMessage: errorDisplayText(message),
-											}),
-									},
-								),
-							),
-						{ provider: model.provider, signal },
-					);
-					if (message.stopReason === "aborted" || signal?.aborted) return null;
-					if (message.stopReason === "error") {
-						walk.note(model, message);
-						logger.warn("Mnemopi: memory completion model failed; trying the next configured fallback.", {
-							provider: model.provider,
-							model: model.id,
-							error: errorDisplayText(message),
-						});
-						continue;
-					}
-					return message.content
-						.filter(
-							(block): block is Extract<(typeof message.content)[number], { type: "text" }> =>
-								block.type === "text",
-						)
-						.map(block => block.text)
-						.join("\n")
-						.trim();
-				} catch (error) {
-					if (signal?.aborted) return null;
-					walk.note(model, error);
-					logger.warn("Mnemopi: memory completion model threw; trying the next configured fallback.", {
-						provider: model.provider,
-						model: model.id,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				}
-			}
-			return null;
-		};
+		const complete = createMemoryCompletion(candidates, modelRegistry, sessionId, usageLedger, sideStream);
 
 		return {
 			...base,

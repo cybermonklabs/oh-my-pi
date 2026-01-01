@@ -103,6 +103,7 @@ import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync }
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import { resolveRoleModelCycle, roleThinkingLevelForModel, serviceTierForModel } from "../session/model-controls";
+import type { CompleteImpl } from "../session/provider-send";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import {
 	buildSessionContext,
@@ -111,12 +112,14 @@ import {
 } from "../session/session-context";
 import type { CustomEntry, SessionEntry } from "../session/session-entries";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
+import { StaleRequestError } from "../session/session-request-census";
 import { sessionMessagePersistenceKey } from "../session/turn-persistence";
 import type { SubagentParentInputs } from "../task/persisted-revive";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { type ApprovalGrantStore, getApprovalGrants } from "../tools/approval-cache";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../session/session-entries";
+import type { SpeechSendRequest } from "../tts/speech-enhancer";
 import { TokenRateMeter } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
 import { type RemoteObject, RpcClosedError, rpcSync } from "./rpc";
@@ -432,6 +435,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Custom entries appended here and not yet echoed back by the home worker. */
 	readonly #provisional = new Set<SessionEntry>();
 	#provisionalSeq = 0;
+	/** Id of the latest side request {@link requestSend} took on the home worker. */
+	#sideRequestSeq = 0;
 	#settings: Settings | undefined;
 	#tokenizer: { model: Model | undefined; tokenizer: Tokenizer } | undefined;
 	readonly #ruleSource: AgentViewRuleSource;
@@ -846,6 +851,37 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null> {
 		return this.#command("fetchUsageReports", signal);
+	}
+
+	/**
+	 * A rewrite request of `path` for a block this session spoke, which the home worker builds and sends: the worker
+	 * session's request builder builds it from the conversation that session publishes, and its side stream sends
+	 * every attempt with that one ticket (cooldowns, `/pause`, concurrency caps, cost gate). The worker resolves the
+	 * credential itself, so no key crosses: only the model, the context and the send options do. A stale refusal there
+	 * rejects the attempt here with a {@link StaleRequestError}, which `refusal` reports from then on; `release` tells
+	 * the worker that no attempt follows.
+	 */
+	requestSend(path: "speech-enhance"): SpeechSendRequest {
+		const id = ++this.#sideRequestSeq;
+		let refused: StaleRequestError | undefined;
+		const completeImpl: CompleteImpl = async (model, context, options) => {
+			const answer = await this.#command("sideRequestComplete", id, path, toWireData(model), context, {
+				maxTokens: options?.maxTokens,
+				disableReasoning: options?.disableReasoning,
+				metadata: options?.metadata,
+				signal: options?.signal,
+			});
+			if ("refused" in answer) {
+				refused = new StaleRequestError(answer.refused, path);
+				throw refused;
+			}
+			return answer.reply;
+		};
+		return {
+			completeImpl,
+			refusal: () => refused,
+			release: () => this.#notify("releaseSideRequest", id),
+		};
 	}
 
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null {

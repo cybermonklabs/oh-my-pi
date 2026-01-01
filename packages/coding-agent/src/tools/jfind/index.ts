@@ -30,6 +30,7 @@ import { rankedHeat } from "./passages";
 import { resolveSearchRoot } from "./tree";
 
 import { cfgFindEnabled } from "../settings";
+import { noConversation } from "../../session/provider-send";
 
 const findSchema = type({
 	query: "string",
@@ -107,6 +108,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			telemetry: this.session.getTelemetry?.(),
 			cache: sharedJudgmentCache(),
 			costGate: this.session.costGate,
+			ticket: noConversation("find"),
 		});
 		const experiment = this.session.spotlight;
 		const started = performance.now();

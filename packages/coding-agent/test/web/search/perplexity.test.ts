@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { PerplexityProvider, searchPerplexity } from "@oh-my-pi/pi-coding-agent/web/search/providers/perplexity";
 import { getAvailableAuthMethods } from "@oh-my-pi/pi-coding-agent/web/search/providers/perplexity-auth";
 
@@ -361,6 +362,26 @@ describe("Perplexity OAuth request shape", () => {
 		else process.env.PERPLEXITY_COOKIES = savedCookies;
 		if (savedModel === undefined) delete process.env.PI_PERPLEXITY_MODEL;
 		else process.env.PI_PERPLEXITY_MODEL = savedModel;
+	});
+
+	// The ask request is a model call like any other: the send point reads the Perplexity route's cooldown for it, and
+	// a cooling route holds it with nothing sent. The control without the guard sends once.
+	it.each([false, true])("holds the ask request while the Perplexity route cools down (cooling %p)", async cooling => {
+		let sent = 0;
+		const fetchMock = mockOAuth(() => {
+			sent++;
+		});
+		const drop = addModelCallGuard({
+			refuse: model => (cooling && model.provider === "perplexity" ? "perplexity is cooling down" : undefined),
+		});
+		try {
+			await searchPerplexity({ query: "quic vs tcp", authStorage: oauthAuthStorage, fetch: fetchMock }).catch(
+				() => undefined,
+			);
+			expect(sent).toBe(cooling ? 0 : 1);
+		} finally {
+			drop();
+		}
 	});
 
 	it("sends the bare query, never the API-style system prompt, to the ask endpoint", async () => {
