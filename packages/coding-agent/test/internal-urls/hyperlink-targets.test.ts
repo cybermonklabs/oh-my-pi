@@ -146,9 +146,11 @@ describe("resource links in chat markdown", () => {
 
 	it("expands labeled, reference, and table links to real local and artifact files", async () => {
 		const localFile = path.join(tempDir, "local", "reviewed findings#.json");
-		const artifactFile = path.join(tempDir, "42.txt");
+		// artifact:// names a tool log (`<id>.<tool>.log`); another file with a numeric prefix is not an artifact.
+		const artifactFile = path.join(tempDir, "42.bash.log");
 		await Bun.write(localFile, '{"reviewed":true}');
 		await Bun.write(artifactFile, "artifact output");
+		await Bun.write(path.join(tempDir, "7.txt"), "not an artifact");
 		const href = "local://reviewed%20findings%23.json";
 		const text = [
 			`[Reviewed findings](${href})`,
@@ -156,8 +158,10 @@ describe("resource links in chat markdown", () => {
 			"| Report |",
 			"| --- |",
 			"| [Artifact][output] |",
+			"| [Stray][stray] |",
 			"",
 			"[output]: artifact://42",
+			"[stray]: artifact://7",
 		].join("\n");
 		const targets = await resolveMarkdownLinkHrefs(terminalCaps.getMarkdownLinkUrls(text), {
 			localProtocolOptions: { getArtifactsDir: () => tempDir },
@@ -171,9 +175,11 @@ describe("resource links in chat markdown", () => {
 		const output = markdown.render(300).join("\n");
 		expect(extractAnyTerminatorLinkUri(output)).toBe(localUri);
 		expect(output).toContain(`\x1b]8;;${artifactUri}\x07`);
+		expect(output).toContain("\x1b]8;;artifact://7\x07");
 		const visible = stripVTControlCharacters(output);
 		expect(visible).toContain(`Reviewed findings (${href})`);
 		expect(visible).toContain("Artifact (artifact://42)");
+		expect(visible).toContain("Stray (artifact://7)");
 		expect(visible).not.toContain("file://");
 	});
 
