@@ -20,6 +20,7 @@ import {
 	renderSubagentHudLines,
 	SubagentHudComponent,
 } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { SubagentSpendTracker } from "@oh-my-pi/pi-coding-agent/modes/subagent-spend-tracker";
 import { type ObservableSession, SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -963,6 +964,10 @@ describe("InteractiveMode subagent observer UI sync", () => {
 			modelRegistry,
 		});
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus);
+		// These tests own the observer UI flush with fake timers they install after `init()`. The published-spend
+		// tracker's first pass, started after the first paint, schedules that flush on the real clock, and a flush
+		// pending there takes in every later observer change until it fires: keep the tracker from starting.
+		vi.spyOn(SubagentSpendTracker.prototype, "start").mockImplementation(() => {});
 	});
 
 	afterEach(async () => {

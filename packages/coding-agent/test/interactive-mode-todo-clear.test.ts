@@ -4,6 +4,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { SubagentSpendTracker } from "@oh-my-pi/pi-coding-agent/modes/subagent-spend-tracker";
 import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -50,6 +51,10 @@ describe("InteractiveMode todo HUD persistence", () => {
 			modelRegistry,
 		});
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus);
+		// These tests own the observer UI flush with fake timers they install after `init()`. The published-spend
+		// tracker's first pass, started after the first paint, schedules that flush on the real clock, and a flush
+		// pending there takes in every later observer change until it fires: keep the tracker from starting.
+		vi.spyOn(SubagentSpendTracker.prototype, "start").mockImplementation(() => {});
 	}
 
 	beforeAll(async () => {

@@ -4,6 +4,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { SubagentSpendTracker } from "@oh-my-pi/pi-coding-agent/modes/subagent-spend-tracker";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -51,6 +52,10 @@ describe("InteractiveMode live settings", () => {
 		vi.spyOn(mode.ui.terminal, "onGlyphProtocolReport").mockImplementation(callback => {
 			reportGlyphProtocol = callback;
 		});
+		// The registration case owns the observer UI flush with fake timers it installs after `init()`. The
+		// published-spend tracker's first pass, started after the first paint, schedules that flush on the real clock,
+		// and a flush pending there takes in every later registration until it fires: keep the tracker from starting.
+		vi.spyOn(SubagentSpendTracker.prototype, "start").mockImplementation(() => {});
 		await mode.init({ suppressWelcomeIntro: true });
 	});
 
