@@ -1630,7 +1630,9 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^SELECT holder FROM \S+ WHERE session_id = \? AND holder = \? (FOR SHARE NOWAIT|LOCK IN SHARE MODE NOWAIT)$/,
 	/^SET STATEMENT innodb_lock_wait_timeout = 1 FOR SELECT holder FROM \S+ WHERE false$/,
 	// MySQL and MariaDB: the kept table's own lock-wait bounds, session settings any login may set, on the
-	// connection its optional open reserves and then closes (see #openKeptTable).
+	// connection its optional open reserves: read first, set, and set back before the connection goes back (see
+	// #openKeptTable).
+	/^SELECT @@SESSION\.innodb_lock_wait_timeout AS innodb_lock_wait_timeout, @@SESSION\.lock_wait_timeout AS lock_wait_timeout$/,
 	/^SET SESSION (?:innodb_)?lock_wait_timeout = \d+$/,
 ];
 
