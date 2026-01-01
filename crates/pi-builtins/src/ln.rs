@@ -652,6 +652,7 @@ fn make_symlink(host: &Host, text: &Path, target: &Path, link: &Path) -> io::Res
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use std::{fs, path::PathBuf};
 

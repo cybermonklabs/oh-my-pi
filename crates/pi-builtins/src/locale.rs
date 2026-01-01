@@ -2110,6 +2110,7 @@ fn end_members(utility: &ChildHandle) {
 /// instead). Such a process is alive, and a signal through its handle
 /// reaches its threads, as the group signal from Linux 6.9 on does.
 #[cfg(target_os = "linux")]
+#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
 fn live_member(number: libc::pid_t, group: libc::pid_t) -> bool {
 	let Ok(stat) = std::fs::read(format!("/proc/{number}/stat")) else { return false };
 	let Some(end) = stat.iter().rposition(|byte| *byte == b')') else { return false };
@@ -2265,6 +2266,7 @@ pub(crate) fn numeric_symbols(host: &Host) -> NumericSymbols {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests;
 
 #[cfg(all(test, unix))]

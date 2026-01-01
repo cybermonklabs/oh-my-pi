@@ -23,6 +23,7 @@ build:clippy-strict --@rules_rust//rust/settings:clippy_flag=-Aclippy::cast_prec
 build:clippy-strict --@rules_rust//rust/settings:clippy_flag=-Aclippy::cast_ptr_alignment
 build:clippy-strict --@rules_rust//rust/settings:clippy_flag=-Aclippy::cast_sign_loss
 build:clippy-strict --@rules_rust//rust/settings:clippy_flag=-Aclippy::default_trait_access
+build:clippy-strict --@rules_rust//rust/settings:clippy_flag=-Aclippy::disallowed_methods
 build:clippy-strict --@rules_rust//rust/settings:clippy_flag=-Aclippy::enum_glob_use
 build:clippy-strict --@rules_rust//rust/settings:clippy_flag=-Aclippy::float_cmp
 build:clippy-strict --@rules_rust//rust/settings:clippy_flag=-Aclippy::inconsistent_struct_constructor

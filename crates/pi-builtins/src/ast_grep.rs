@@ -853,7 +853,7 @@ impl AstGrep {
 
 	async fn run_stdin(&self, host: &mut Host, lang: SupportLang, out: &mut (dyn Write + Send), printer: &mut Printer) -> Result<bool, i32> {
 		let mut bytes = Vec::new();
-		let read = host.read_stdin_to_end(&mut bytes, usize::MAX).await.and_then(|_| {
+		let read = host.read_stdin_to_end(&mut bytes).await.and_then(|_| {
 			String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
 		});
 		let source = match read {
@@ -1013,6 +1013,7 @@ impl AsyncUtility for AstGrep {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use super::*;
 	use crate::host::run_async_util;

@@ -200,3 +200,33 @@ fn result_unwrap_and_nullable() {
 	assert!(CancelSubagentCommand::decode(None).is_err());
 	assert!(<SteerCommand as Command>::decode(None).is_ok());
 }
+
+#[test]
+fn a_stop_that_is_not_confirmed_is_its_own_state() {
+	let unconfirmed: BashResult = serde_json::from_value(json!({
+		"output": "[Command cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed]\n",
+		"cancelled": false,
+		"stopUnconfirmed": true,
+		"truncated": false,
+		"totalLines": 1,
+		"totalBytes": 99,
+		"outputLines": 1,
+		"outputBytes": 99
+	}))
+	.unwrap();
+	assert!(!unconfirmed.cancelled);
+	assert_eq!(unconfirmed.stop_unconfirmed, Some(true));
+	assert_eq!(serde_json::to_value(&unconfirmed).unwrap()["stopUnconfirmed"], json!(true));
+	let stopped: BashResult = serde_json::from_value(json!({
+		"output": "[Command cancelled]\n",
+		"cancelled": true,
+		"truncated": false,
+		"totalLines": 1,
+		"totalBytes": 20,
+		"outputLines": 1,
+		"outputBytes": 20
+	}))
+	.unwrap();
+	assert!(stopped.cancelled);
+	assert_eq!(stopped.stop_unconfirmed, None);
+}

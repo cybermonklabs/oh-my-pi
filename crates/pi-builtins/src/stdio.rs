@@ -477,36 +477,34 @@ impl Source {
 		}
 	}
 
-	/// Reads the rest into `buf`; `io::ErrorKind::OutOfMemory` past `limit` bytes.
+	/// Reads the rest into `buf`, which holds at most
+	/// [`held::input_max`](crate::held::input_max) bytes.
 	///
 	/// Returns the bytes appended. On an error, or when the future is dropped,
 	/// `buf` keeps what was read within the limit.
 	///
 	/// # Errors
 	///
-	/// [`io::ErrorKind::OutOfMemory`] past `limit`, else the read error.
-	pub async fn read_to_end(&mut self, buf: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
+	/// [`held::TooLong`](crate::held::TooLong) (as an [`io::Error`], kind
+	/// [`io::ErrorKind::OutOfMemory`]) past the limit, else the read error.
+	pub async fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+		let limit = crate::held::input_max();
+		let start = buf.len();
+		crate::held::check_limit(start, limit)?;
 		let hint = self
 			.metadata
 			.as_ref()
 			.map_or(0, |meta| usize::try_from(meta.len()).unwrap_or(usize::MAX))
-			.min(limit);
-		buf.try_reserve(hint)
+			.min(limit - start);
+		buf.try_reserve_exact(hint)
 			.map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-		let mut chunk = vec![0; READ_CHUNK.min(limit.saturating_add(1))];
-		let mut total = 0;
+		let mut chunk = vec![0; READ_CHUNK];
 		loop {
 			let count = self.read(&mut chunk).await?;
 			if count == 0 {
-				return Ok(total);
+				return Ok(buf.len() - start);
 			}
-			let room = limit - total;
-			if count > room {
-				buf.extend_from_slice(&chunk[..room]);
-				return Err(io::Error::new(io::ErrorKind::OutOfMemory, "input exceeds the size limit"));
-			}
-			buf.extend_from_slice(&chunk[..count]);
-			total += count;
+			crate::held::append_within(buf, &chunk[..count], limit)?;
 		}
 	}
 
@@ -869,7 +867,30 @@ mod descriptor {
 	}
 }
 
+/// Tests that run on every platform.
+#[cfg(test)]
+mod limit_tests {
+	use super::*;
+
+	/// Past the limit the read fails with the named error and keeps what fits.
+	#[tokio::test(flavor = "current_thread")]
+	async fn read_to_end_stops_at_the_limit() {
+		let _limit = crate::held::TestLimit::set(4);
+		let (reader, mut writer) = std::io::pipe().unwrap();
+		writer.write_all(b"abcdef").unwrap();
+		drop(writer);
+		let mut source = Source::inherited(&OpenFile::from(reader)).unwrap();
+		let mut bytes = Vec::new();
+		let error = source.read_to_end(&mut bytes).await.unwrap_err();
+		assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+		assert!(crate::held::is_too_long(&error), "{error}");
+		assert_eq!(error.to_string(), "input longer than 4 bytes");
+		assert_eq!(bytes, b"abcd");
+	}
+}
+
 #[cfg(all(test, unix))]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use super::*;
 
@@ -880,7 +901,7 @@ mod tests {
 		let (reader, mut writer) = std::io::pipe().unwrap();
 		let mut source = Source::inherited(&OpenFile::from(reader)).unwrap();
 		let mut bytes = Vec::new();
-		let read = source.read_to_end(&mut bytes, usize::MAX);
+		let read = source.read_to_end(&mut bytes);
 		let write = async {
 			tokio::task::yield_now().await;
 			writer.write_all(b"late").unwrap();
@@ -889,19 +910,6 @@ mod tests {
 		let (count, ()) = tokio::join!(read, write);
 		assert_eq!(count.unwrap(), 4);
 		assert_eq!(bytes, b"late");
-	}
-
-	/// Past the limit the read fails and keeps what fits.
-	#[tokio::test(flavor = "current_thread")]
-	async fn read_to_end_stops_at_the_limit() {
-		let (reader, mut writer) = std::io::pipe().unwrap();
-		writer.write_all(b"abcdef").unwrap();
-		drop(writer);
-		let mut source = Source::inherited(&OpenFile::from(reader)).unwrap();
-		let mut bytes = Vec::new();
-		let error = source.read_to_end(&mut bytes, 4).await.unwrap_err();
-		assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
-		assert_eq!(bytes, b"abcd");
 	}
 
 	/// A FIFO opens without a writer and reads what one sends later.
@@ -913,7 +921,7 @@ mod tests {
 		fs.make_node(&path, pi_vfs::NodeKind::Fifo, 0o600).await.unwrap();
 		let mut source = Source::open(&fs, &path).await.unwrap();
 		let mut bytes = Vec::new();
-		let read = source.read_to_end(&mut bytes, usize::MAX);
+		let read = source.read_to_end(&mut bytes);
 		let write = async {
 			tokio::task::yield_now().await;
 			let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();

@@ -7,7 +7,7 @@ use std::{
 	collections::HashSet,
 	ffi::{OsStr, OsString},
 	fmt::NumBuffer,
-	io::{self, Read, Write},
+	io::{self, Write},
 	path::{Path, PathBuf},
 };
 
@@ -787,12 +787,13 @@ fn show_date(out: &mut Vec<u8>, time: Option<(i64, i64)>, format: &str, zone: &T
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 /// Reads all of `name` (`-` is standard input) for `-X` and `--files0-from`.
+/// The input is held whole: past the limit the read fails.
 fn read_input(host: &mut Host, name: &OsStr) -> io::Result<Vec<u8>> {
 	let mut data = Vec::new();
 	if name == "-" {
-		host.stdin.read_to_end(&mut data)?;
+		crate::held::read_to_end(&mut host.stdin, &mut data)?;
 	} else {
-		host.fs().open(host.resolve(name))?.read_to_end(&mut data)?;
+		crate::held::read_to_end(&mut host.fs().open(host.resolve(name))?, &mut data)?;
 	}
 	Ok(data)
 }
@@ -917,14 +918,25 @@ fn run(host: &mut Host, matches: &ArgMatches) -> i32 {
 		excludes.add(pattern);
 	}
 	let mut ok = true;
+	// The patterns are input held: each keeps its text and a token of about
+	// four words per byte. Past the limit the list fails as a read past it.
+	let limit = crate::held::input_max();
+	let mut held_bytes = 0usize;
 	for name in matches.get_many::<OsString>(options::EXCLUDE_FROM).into_iter().flatten() {
 		match read_input(host, name) {
 			Ok(data) => {
 				for line in data.split(|&b| b == b'\n') {
 					let line = line.trim_ascii_end();
-					if !line.is_empty() {
-						excludes.add(&String::from_utf8_lossy(line));
+					if line.is_empty() {
+						continue;
 					}
+					held_bytes += size_of::<Pattern>() + line.len() * (1 + 4 * size_of::<usize>());
+					if let Err(error) = crate::held::check_limit(held_bytes, limit) {
+						let _ = writeln!(host.stderr, "du: {}: {error}", name.maybe_quote());
+						ok = false;
+						break;
+					}
+					excludes.add(&String::from_utf8_lossy(line));
 				}
 			},
 			Err(error) => {
@@ -995,14 +1007,15 @@ fn run(host: &mut Host, matches: &ArgMatches) -> i32 {
 		let from_stdin = files_from == "-";
 		let mut data = Vec::new();
 		let mut read_failure = None;
+		// The list is input held whole: past the limit the read fails.
 		if from_stdin {
-			if let Err(error) = host.stdin.read_to_end(&mut data) {
+			if let Err(error) = crate::held::read_to_end(&mut host.stdin, &mut data) {
 				read_failure = Some(error);
 			}
 		} else {
 			match host.fs().open(host.resolve(files_from)) {
 				Ok(mut file) => {
-					if let Err(error) = file.read_to_end(&mut data) {
+					if let Err(error) = crate::held::read_to_end(&mut file, &mut data) {
 						read_failure = Some(error);
 					}
 				},
@@ -1016,11 +1029,27 @@ fn run(host: &mut Host, matches: &ArgMatches) -> i32 {
 				},
 			}
 		}
-		let mut names: Vec<Vec<u8>> = data.split(|&b| b == 0).map(<[u8]>::to_vec).collect();
+		// The names are input held too, each with its `Vec`: those past the
+		// limit are not kept, and the list fails as a read past it does.
+		let limit = crate::held::input_max();
+		let mut held_bytes = data.len();
+		let mut names: Vec<Vec<u8>> = Vec::new();
+		let mut cut = false;
+		for name in data.split(|&b| b == 0) {
+			held_bytes += name.len() + size_of::<Vec<u8>>();
+			if crate::held::check_limit(held_bytes, limit).is_err() {
+				cut = true;
+				break;
+			}
+			names.push(name.to_vec());
+		}
 		// A final name needs no terminator, and a terminator needs no name after
 		// it; a read error loses the name it interrupted.
-		if read_failure.is_some() || names.last().is_some_and(Vec::is_empty) {
+		if !cut && (read_failure.is_some() || names.last().is_some_and(Vec::is_empty)) {
 			names.pop();
+		}
+		if cut && read_failure.is_none() {
+			read_failure = Some(crate::held::TooLong { limit }.into());
 		}
 		// Reported once the names read before the failure are processed.
 		let read_error = read_failure

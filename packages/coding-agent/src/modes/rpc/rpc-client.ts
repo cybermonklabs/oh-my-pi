@@ -1326,10 +1326,11 @@ export class RpcClient {
 	}
 
 	/**
-	 * Abort running bash command.
+	 * Abort the running bash command. Resolves once its run has ended; throws (code
+	 * `stop_unconfirmed`) when it had not ended within the agent's bound.
 	 */
 	async abortBash(): Promise<void> {
-		await this.#send({ type: "abort_bash" });
+		this.#getData(await this.#send({ type: "abort_bash" }));
 	}
 
 	/**
