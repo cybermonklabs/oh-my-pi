@@ -1275,12 +1275,12 @@ describe("the transaction runner's state table", () => {
 		const tried = () => fake.connections.slice(from);
 		const closes = () => tried().reduce((sum, connection) => sum + connection.closes, 0);
 		fake.server.refuse.push({ match: /^BEGIN /, sqlstate: "25006" });
-		// Each store() starts a land, and the append a third; every pass tries the image first, since it was queued first.
-		storage.blobTier.store(IMAGE_HASH, IMAGE, "image/png");
-		storage.blobTier.store(ICON_HASH, ICON, "image/png");
+		// Each store() starts a land in the session's turn, and the append a third behind them: one land at a time.
+		storage.blobTier.store(IMAGE_HASH, IMAGE, "image/png", FILE);
+		storage.blobTier.store(ICON_HASH, ICON, "image/png", FILE);
 		const writer = storage.openWriter(FILE);
-		// The line names the icon first, which no pass tries: the append rejects for a named blob, with the image's
-		// last error as its cause.
+		// The append's pass tries the icon first, as the line names it, and no further: the append rejects for a
+		// named blob, with the icon's last error as its cause.
 		const line = `{"type":"message","images":["blob:sha256:${ICON_HASH}","blob:sha256:${IMAGE_HASH}"]}\n`;
 		const error = await rejection(writer.append(line));
 		expect({ reserved: tried().length, closes: closes() }).toEqual({ reserved: 3 * attempts, closes: 3 * attempts });
