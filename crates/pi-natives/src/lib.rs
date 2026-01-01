@@ -45,6 +45,8 @@ pub mod hpatch;
 pub mod html;
 /// Local IPC over Unix domain sockets / Windows named pipes.
 pub mod ipc;
+/// Session journal namespace: directory gate, no-replace rename, record lease.
+pub mod journal_ns;
 pub mod js;
 pub mod keys;
 pub mod line_match;
