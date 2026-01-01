@@ -8,13 +8,23 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ptree } from "@oh-my-pi/pi-utils";
-import {
-	buildRemoteCommand,
-	closeConnection,
-	ensureConnection,
-	getControlPathTemplate,
-} from "../../src/ssh/connection-manager";
+import { ptree, refreshDirsFromEnv } from "@oh-my-pi/pi-utils";
+
+// The connection manager picks its ControlMaster directory when it loads: `<config root>/ssh-control`, or a
+// directory in the shared /tmp when that path leaves no room for a socket name within sun_path. The test config
+// root, a directory inside this file's own temporary directory, is too deep for that on Linux, so the config root
+// here is the file's own temporary directory itself while the module loads. The module keeps the directory it
+// picked; the config root goes back to what it was (unset when it was unset) as soon as the module has loaded,
+// because without --isolate the test files of one `bun test` share this process and its environment.
+const configRootBefore = process.env.OMP_CONFIG_ROOT;
+process.env.OMP_CONFIG_ROOT = os.tmpdir();
+refreshDirsFromEnv();
+const { buildRemoteCommand, closeConnection, ensureConnection, getControlPathTemplate } =
+	await import("../../src/ssh/connection-manager").finally(() => {
+		if (configRootBefore === undefined) delete process.env.OMP_CONFIG_ROOT;
+		else process.env.OMP_CONFIG_ROOT = configRootBefore;
+		refreshDirsFromEnv();
+	});
 
 let binDir: string;
 let fakeSsh: string;

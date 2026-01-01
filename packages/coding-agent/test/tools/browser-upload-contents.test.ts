@@ -519,8 +519,13 @@ return "done";`);
 		} finally {
 			await prelude.invoke({ action: "close", name }, context);
 		}
-		// omp closed the page it launched, the last reader of the copies.
-		expect([...(await stagingFolders())].filter(folder => !before.has(folder))).toEqual([]);
+		// omp closed the page it launched, the last reader of the copies. Only this process's folders count:
+		// every staging folder it makes carries its pid, and other processes share the temp directory.
+		expect(
+			[...(await stagingFolders())].filter(
+				folder => !before.has(folder) && folder.startsWith(`omp-uploads-${process.pid}-`),
+			),
+		).toEqual([]);
 	}, 60_000);
 });
 
@@ -534,18 +539,24 @@ test("sweeps a staging folder a day after its last upload unless an open tab or 
 		orphaned: [`omp-uploads-99999999-sweep-orphaned`, dayAgo],
 		otherOmp: [`omp-uploads-${process.ppid}-sweep-other`, dayAgo],
 	} as const;
-	for (const [name, modified] of Object.values(folders)) {
-		const folder = path.join(os.tmpdir(), name);
-		await fs.mkdir(folder, { recursive: true });
-		await fs.utimes(folder, modified, modified);
-	}
+	// The sweep reads the whole temp directory, and the orphaned name is the same in every copy of this
+	// case: the temp directory is this case's own, so no other process's folders enter it or leave it.
+	const originalTmpdir = process.env.TMPDIR;
+	const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-upload-sweep-tmp-"));
+	process.env.TMPDIR = tmp;
 	try {
+		for (const [name, modified] of Object.values(folders)) {
+			const folder = path.join(os.tmpdir(), name);
+			await fs.mkdir(folder, { recursive: true });
+			await fs.utimes(folder, modified, modified);
+		}
 		await sweepUploadStaging(new Set([path.join(os.tmpdir(), folders.open[0])]), now);
 		const left = await stagingFolders();
 		expect(Object.values(folders).map(([name]) => left.has(name))).toEqual([true, false, false, true]);
 	} finally {
-		for (const [name] of Object.values(folders))
-			await fs.rm(path.join(os.tmpdir(), name), { recursive: true, force: true });
+		if (originalTmpdir === undefined) delete process.env.TMPDIR;
+		else process.env.TMPDIR = originalTmpdir;
+		await fs.rm(tmp, { recursive: true, force: true });
 	}
 });
 
@@ -647,9 +658,14 @@ test("stages a symlinked file's contents, once while the file is unchanged", asy
 test("marks the staging folder used when an upload reuses a copy, so the sweep keeps it", async () => {
 	const file = path.join(tempDir, "reused.txt");
 	await Bun.write(file, "reused");
-	const directory = path.join(os.tmpdir(), `omp-uploads-${process.pid}-reuse-${crypto.randomUUID().slice(0, 8)}`);
-	const staging = new UploadStaging(directory);
+	// The sweep reads the whole temp directory and deletes the stale folders of processes that are gone: the temp
+	// directory is this case's own, so the sweep neither reads nor deletes another process's folders.
+	const originalTmpdir = process.env.TMPDIR;
+	const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-upload-reuse-tmp-"));
+	process.env.TMPDIR = tmp;
 	try {
+		const directory = path.join(os.tmpdir(), `omp-uploads-${process.pid}-reuse`);
+		const staging = new UploadStaging(directory);
 		await staging.stage([await openUploadSource(file)]);
 		const dayAgo = new Date(Date.now() - 25 * 60 * 60 * 1000);
 		await fs.utimes(directory, dayAgo, dayAgo);
@@ -658,7 +674,9 @@ test("marks the staging folder used when an upload reuses a copy, so the sweep k
 		await sweepUploadStaging(new Set());
 		expect((await stagingFolders()).has(path.basename(directory))).toBe(true);
 	} finally {
-		await fs.rm(directory, { recursive: true, force: true });
+		if (originalTmpdir === undefined) delete process.env.TMPDIR;
+		else process.env.TMPDIR = originalTmpdir;
+		await fs.rm(tmp, { recursive: true, force: true });
 	}
 });
 

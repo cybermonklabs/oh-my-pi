@@ -1,4 +1,6 @@
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { isEnoent, logger, ptree } from "@oh-my-pi/pi-utils";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import { encodeMessageFrame, MessageFramer, MessageFramingError } from "../jsonrpc/message-framing";
@@ -247,7 +249,7 @@ export class DapClient {
 		env: Record<string, string | undefined>;
 		timeoutMs: number;
 	}): Promise<DapClient> {
-		const socketPath = `/tmp/dap-${adapter.name}-${Date.now()}-${Math.random().toString(36).slice(2)}.sock`;
+		const socketPath = adapterSocketPath(adapter.name);
 		const proc = ptree.spawn([adapter.resolvedCommand, ...adapter.args, `--listen=unix:${socketPath}`], {
 			cwd,
 			stdin: "pipe",
@@ -939,6 +941,28 @@ function socketToSink(socket: Bun.Socket<undefined>): DapWriteSink {
 			return undefined;
 		},
 	};
+}
+
+/**
+ * The longest path a Unix socket binds at: `sun_path` holds 104 bytes on macOS and 108 elsewhere, its NUL among
+ * them.
+ */
+const UNIX_SOCKET_PATH_MAX = process.platform === "darwin" ? 103 : 107;
+
+/**
+ * The path a socket-mode adapter listens at: a new name in the temporary directory TMPDIR names, so a
+ * process given a temporary directory of its own keeps the socket there, and not in the /tmp every process
+ * shares. Both ends get the path from here, so any directory works; /tmp is used only when the path in TMPDIR's
+ * directory would not fit `sun_path`.
+ *
+ * The path is made absolute here, once, against this process's working directory: the adapter runs in a working
+ * directory of its own, so a relative TMPDIR would name one file for the adapter, which binds it, and another for
+ * this process, which waits for it and dials it, and the launch would time out.
+ */
+function adapterSocketPath(adapterName: string): string {
+	const name = `dap-${adapterName}-${Date.now()}-${Math.random().toString(36).slice(2)}.sock`;
+	const preferred = path.resolve(os.tmpdir(), name);
+	return Buffer.byteLength(preferred) <= UNIX_SOCKET_PATH_MAX ? preferred : path.join("/tmp", name);
 }
 
 /**

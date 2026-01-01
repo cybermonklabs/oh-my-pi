@@ -1,0 +1,818 @@
+# Census of temporary- and home-directory paths in the tests
+
+What every test, bench and test-helper file, and the product source, names under the system's temporary
+directory or the home directory, in the tree this file is committed in. `bun scripts/test-temp-census.ts
+--write` writes it: oxlint 1.85.0 (the version bun.lock pins) runs the census rule in
+scripts/test-temp-census-rule.mjs over every .ts/.tsx/.mts file git tracks under the directories named
+below. "files read" is the count oxlint reported linting; the script writes nothing when that count is
+zero or differs from the files it gave oxlint, so an empty list cannot pass for a clean one.
+packages/coding-agent/test/test-temp-census.test.ts fails when this file is not what the script writes.
+
+A site named here is not a fault by itself: most literal /tmp/... strings are values nothing opens (a path a
+parser is given, a display string). What harms is a test that makes, changes or removes something in the
+shared temporary directory, or that depends on what another process left at a fixed path there.
+scripts/test-temp-guard.ts gives each test file a temporary directory of its own and fails a file that
+changes the system's.
+
+## Test, bench and test-helper files (packages/*/test/**, packages/*/bench/**)
+files read: 4742
+sites: 3918 in 1339 files
+
+kind            sites  files  meaning
+literal-temp     1586    412  a string or template that starts with /tmp, /var/tmp, /dev/shm or /private/tmp
+fixed-temp         33     15  os.tmpdir() or TMPDIR/TMP/TEMP joined with only fixed parts
+dynamic-temp      148    108  os.tmpdir() or TMPDIR joined with a computed part, not through mkdtemp
+bare-temp          80     47  os.tmpdir() or TMPDIR used alone (passed, compared, assigned)
+owned-temp       1761    849  the prefix of an mkdtemp call under os.tmpdir() or TMPDIR
+restore-temp       16      9  TMPDIR saved to put it back
+literal-home      110     51  a string or template that starts with ~ or $HOME
+fixed-home         59     38  os.homedir(), HOME or an XDG_* directory joined with only fixed parts
+dynamic-home       18     11  os.homedir(), HOME or an XDG_* directory joined with a computed part
+bare-home          93     73  os.homedir(), HOME or an XDG_* directory used alone
+owned-home          1      1  the prefix of an mkdtemp call under the home directory
+restore-home       13     10  HOME or an XDG_* directory saved to put it back
+
+## Product source (packages/*/src/**)
+files read: 3063
+sites: 280 in 132 files
+
+kind            sites  files  meaning
+literal-temp       11      6  a string or template that starts with /tmp, /var/tmp, /dev/shm or /private/tmp
+fixed-temp          1      1  os.tmpdir() or TMPDIR/TMP/TEMP joined with only fixed parts
+dynamic-temp       41     27  os.tmpdir() or TMPDIR joined with a computed part, not through mkdtemp
+bare-temp          11     11  os.tmpdir() or TMPDIR used alone (passed, compared, assigned)
+owned-temp         13     13  the prefix of an mkdtemp call under os.tmpdir() or TMPDIR
+literal-home      101     50  a string or template that starts with ~ or $HOME
+fixed-home         24     17  os.homedir(), HOME or an XDG_* directory joined with only fixed parts
+dynamic-home       21     20  os.homedir(), HOME or an XDG_* directory joined with a computed part
+bare-home          57     39  os.homedir(), HOME or an XDG_* directory used alone
+
+## Test files with a site that is not an mkdtemp prefix or a saved value (643)
+
+packages/agent/test/agent-loop.test.ts  literal-temp=1
+packages/agent/test/agent.test.ts  literal-temp=1
+packages/agent/test/remote-compaction.test.ts  literal-temp=4
+packages/agent/test/soft-tool-requirement.test.ts  literal-temp=1
+packages/agent/test/speculative-commit-gate.test.ts  literal-temp=13
+packages/agent/test/speculative-transform-once.test.ts  literal-temp=7
+packages/ai/test/anthropic-alignment.test.ts  dynamic-temp=1
+packages/ai/test/bedrock-tool-result-image.test.ts  literal-temp=1
+packages/ai/test/coreweave-login.test.ts  literal-home=2
+packages/ai/test/cursor-checkpoint-retry.test.ts  literal-temp=1
+packages/ai/test/cursor-edit-tool-call.test.ts  literal-temp=1
+packages/ai/test/cursor-exec-handlers.test.ts  literal-temp=14
+packages/ai/test/cursor-exec-modern.test.ts  literal-temp=1
+packages/ai/test/cursor-pause-held-append.test.ts  literal-temp=1
+packages/ai/test/cursor-pi-args.test.ts  literal-temp=14
+packages/ai/test/cursor-server-records.test.ts  literal-temp=3
+packages/ai/test/cursor-terminal-error.test.ts  literal-temp=1
+packages/ai/test/cursor-wire-model-fallback.test.ts  literal-temp=1
+packages/ai/test/deepseek-reasoning-content.test.ts  literal-temp=9
+packages/ai/test/factory-droid-completions-reasoning.test.ts  literal-temp=1
+packages/ai/test/factory-droid-gemini.test.ts  literal-temp=7
+packages/ai/test/factory-droid-provider.test.ts  literal-temp=1
+packages/ai/test/helpers/index.ts  fixed-home=1
+packages/ai/test/providers/google-auth.test.ts  fixed-home=1
+packages/ai/test/proxy.test.ts  dynamic-temp=1
+packages/ai/test/stream.test.ts  dynamic-temp=1
+packages/catalog/test/build.test.ts  fixed-temp=2
+packages/coding-agent/bench/muse-hashline.ts  bare-home=1
+packages/coding-agent/test/acp-builtins.test.ts  literal-temp=5
+packages/coding-agent/test/acp-event-mapper.test.ts  literal-temp=1
+packages/coding-agent/test/acp-lazy-startup.test.ts  literal-temp=2
+packages/coding-agent/test/advisor-devin-thinking.test.ts  literal-temp=1
+packages/coding-agent/test/advisor/advisor-visibility.test.ts  literal-temp=1
+packages/coding-agent/test/agent-hub-advisor-scroll.test.ts  literal-temp=9
+packages/coding-agent/test/agent-hub-ordering.test.ts  literal-temp=3
+packages/coding-agent/test/agent-hub-transcript-storage.test.ts  literal-temp=7
+packages/coding-agent/test/agent-loop-wait-interrupt.test.ts  literal-temp=1
+packages/coding-agent/test/agent-session-acp-permission.test.ts  literal-temp=42
+packages/coding-agent/test/agent-session-async-delivery.test.ts  literal-temp=2
+packages/coding-agent/test/agent-session-bash-detach.test.ts  dynamic-temp=1
+packages/coding-agent/test/agent-session-branching.test.ts  dynamic-temp=1
+packages/coding-agent/test/agent-session-btw-branch.test.ts  dynamic-temp=1
+packages/coding-agent/test/agent-session-checkpoint-rewind-branch.test.ts  literal-temp=1
+packages/coding-agent/test/agent-session-compaction.test.ts  dynamic-temp=1
+packages/coding-agent/test/agent-session-concurrent.test.ts  literal-temp=10 dynamic-temp=3
+packages/coding-agent/test/agent-session-entry-patch-persistence.test.ts  literal-temp=1
+packages/coding-agent/test/agent-session-persisted-keys-cache.test.ts  dynamic-temp=1
+packages/coding-agent/test/agent-session-queue-update-events.test.ts  dynamic-temp=1
+packages/coding-agent/test/agent-session-queued-steer-delivery.test.ts  literal-temp=1 dynamic-temp=2
+packages/coding-agent/test/agent-session-resolve-reminder.test.ts  literal-temp=1 dynamic-temp=1
+packages/coding-agent/test/agent-session-retry-kept-turn-reload.test.ts  literal-temp=1
+packages/coding-agent/test/agent-session-retry-ttsr.test.ts  literal-temp=2
+packages/coding-agent/test/agent-session-video-attachment.test.ts  literal-temp=1
+packages/coding-agent/test/anonymize-cli.test.ts  literal-temp=1
+packages/coding-agent/test/artifacts-concurrency.test.ts  dynamic-temp=1
+packages/coding-agent/test/artifacts-integrity.test.ts  dynamic-temp=1
+packages/coding-agent/test/artifacts-sanitization.test.ts  dynamic-temp=1
+packages/coding-agent/test/async-job-registrations.test.ts  literal-temp=1
+packages/coding-agent/test/auth-storage-rotation.test.ts  dynamic-temp=1
+packages/coding-agent/test/autolearn-tools-gating.test.ts  literal-temp=3
+packages/coding-agent/test/autoresearch-state.test.ts  literal-temp=2
+packages/coding-agent/test/available-commands.test.ts  literal-temp=3
+packages/coding-agent/test/bash-acp-terminal.test.ts  fixed-temp=1 bare-temp=1
+packages/coding-agent/test/bash-executor.test.ts  bare-temp=10
+packages/coding-agent/test/bash-failure-result.test.ts  literal-temp=1
+packages/coding-agent/test/blob-broker-live-settings.test.ts  bare-temp=1
+packages/coding-agent/test/blob-broker.test.ts  dynamic-temp=1
+packages/coding-agent/test/blob-exposure-tunnels.test.ts  literal-temp=3
+packages/coding-agent/test/blob-provider-fallback.test.ts  literal-temp=2
+packages/coding-agent/test/block-images.test.ts  dynamic-temp=1
+packages/coding-agent/test/btw-follow-up.test.ts  literal-home=2 dynamic-home=2 bare-home=3
+packages/coding-agent/test/capability/rule-buckets.test.ts  literal-temp=2
+packages/coding-agent/test/cfg-approval-timeout.test.ts  dynamic-temp=1
+packages/coding-agent/test/cleanse.test.ts  literal-temp=1
+packages/coding-agent/test/cli-argv-routing.test.ts  literal-temp=2
+packages/coding-agent/test/cli-cwd-flag.test.ts  literal-temp=1
+packages/coding-agent/test/cli-extension-path.test.ts  literal-temp=1
+packages/coding-agent/test/cli-model-role-thinking.test.ts  dynamic-temp=1
+packages/coding-agent/test/cli-non-tty-launch.test.ts  bare-temp=3
+packages/coding-agent/test/cli-provider-model-deferral.test.ts  dynamic-temp=3 bare-temp=2
+packages/coding-agent/test/cli-resume-model-fallback.test.ts  bare-temp=2
+packages/coding-agent/test/cli/collab-cli.test.ts  literal-temp=2
+packages/coding-agent/test/cli/skill-list.test.ts  literal-home=1
+packages/coding-agent/test/collab/chunked-welcome.test.ts  literal-temp=1
+packages/coding-agent/test/collab/controller.test.ts  literal-temp=2
+packages/coding-agent/test/collab/entry-patch-replication.test.ts  literal-temp=1
+packages/coding-agent/test/collab/guest-bus-mirror.test.ts  literal-temp=2
+packages/coding-agent/test/collab/guest-idle-reconciler.test.ts  literal-temp=1
+packages/coding-agent/test/collab/guest-lifecycle-mirror.test.ts  literal-temp=2
+packages/coding-agent/test/collab/guest-subagent-badge.test.ts  literal-temp=2
+packages/coding-agent/test/collab/guest-ui-request.test.ts  literal-temp=4
+packages/coding-agent/test/collab/helpers/throttled-host.ts  literal-temp=1
+packages/coding-agent/test/collab/host-no-peer-gate.test.ts  literal-temp=2
+packages/coding-agent/test/collab/host-registry.test.ts  literal-temp=2
+packages/coding-agent/test/collab/host-stream-supersede.test.ts  literal-temp=1
+packages/coding-agent/test/collab/host-transcript-storage.test.ts  literal-temp=5
+packages/coding-agent/test/collab/read-only.test.ts  literal-temp=2
+packages/coding-agent/test/collab/registry.test.ts  literal-temp=2
+packages/coding-agent/test/collab/replication-shrink.test.ts  literal-temp=2
+packages/coding-agent/test/collab/steer-queue.test.ts  literal-temp=2
+packages/coding-agent/test/command-controller-new-session.test.ts  literal-temp=1
+packages/coding-agent/test/commit-agentic-attribution.test.ts  literal-temp=2
+packages/coding-agent/test/compaction-hooks.test.ts  dynamic-temp=1
+packages/coding-agent/test/context-notes.test.ts  literal-temp=1
+packages/coding-agent/test/core/js-tool-bridge.test.ts  literal-temp=4
+packages/coding-agent/test/core/python-executor-owner-cleanup.test.ts  literal-temp=19
+packages/coding-agent/test/core/python-executor.lifecycle.test.ts  literal-temp=4
+packages/coding-agent/test/core/python-kernel-env.test.ts  literal-home=1
+packages/coding-agent/test/cost-gate-skill-description.test.ts  fixed-home=1
+packages/coding-agent/test/cursor-exec.test.ts  literal-temp=7 bare-temp=1
+packages/coding-agent/test/cursor-todo-persistence.test.ts  literal-temp=2
+packages/coding-agent/test/debug/dap-config.test.ts  bare-home=1
+packages/coding-agent/test/debug/dap-launch-failures.test.ts  dynamic-temp=1
+packages/coding-agent/test/debug/dap-multi-session.test.ts  literal-temp=17
+packages/coding-agent/test/declared-tools-memo-renders.test.ts  bare-temp=1
+packages/coding-agent/test/default-model-ambient-bedrock.test.ts  dynamic-temp=1
+packages/coding-agent/test/discovery/agent-fields.test.ts  literal-temp=1
+packages/coding-agent/test/discovery/builtin-defaults.test.ts  literal-temp=2
+packages/coding-agent/test/discovery/builtin-hooks.test.ts  bare-home=1
+packages/coding-agent/test/discovery/builtin-tools.test.ts  bare-home=1
+packages/coding-agent/test/discovery/claude-commands.test.ts  bare-home=1
+packages/coding-agent/test/discovery/claude-plugins-mcp-timeout.test.ts  bare-home=1
+packages/coding-agent/test/discovery/claude-plugins.test.ts  bare-home=1
+packages/coding-agent/test/discovery/claude-tools.test.ts  bare-home=1
+packages/coding-agent/test/discovery/codex-opencode-commands.test.ts  bare-home=1
+packages/coding-agent/test/discovery/codex-settings.test.ts  bare-home=1
+packages/coding-agent/test/discovery/custom-context-files.test.ts  bare-home=2
+packages/coding-agent/test/discovery/disabled-extensions.test.ts  bare-home=2
+packages/coding-agent/test/discovery/mcp-enabled-import.test.ts  bare-home=1
+packages/coding-agent/test/discovery/mcp-profile.test.ts  bare-home=1
+packages/coding-agent/test/discovery/pi-config-dir.test.ts  fixed-home=1
+packages/coding-agent/test/discovery/profile-isolation.test.ts  bare-home=1
+packages/coding-agent/test/edit-auto-generated-regressions.test.ts  dynamic-temp=1
+packages/coding-agent/test/eval-preludes.test.ts  literal-temp=1
+packages/coding-agent/test/eval/agent-bridge.test.ts  literal-temp=3
+packages/coding-agent/test/eval/kernel-session-registry.test.ts  literal-temp=40
+packages/coding-agent/test/eval/py/prelude.test.ts  literal-temp=1
+packages/coding-agent/test/eval/python-eval-state.test.ts  literal-temp=2
+packages/coding-agent/test/eval/speculation-evaluator.test.ts  literal-temp=2
+packages/coding-agent/test/eval/startup-warning.test.ts  literal-temp=1 fixed-home=1 bare-home=1
+packages/coding-agent/test/eval/worker-core.test.ts  fixed-temp=1
+packages/coding-agent/test/eval/workpool-bridge.test.ts  literal-temp=1
+packages/coding-agent/test/export-html-assistant-ordering.test.ts  literal-temp=1
+packages/coding-agent/test/export-html-markdown.test.ts  literal-temp=1
+packages/coding-agent/test/export-subsessions.test.ts  literal-temp=2
+packages/coding-agent/test/extensibility/custom-commands/annotate.test.ts  literal-temp=3
+packages/coding-agent/test/extensibility/custom-commands/ci-green.test.ts  literal-temp=1
+packages/coding-agent/test/extensibility/custom-commands/review.test.ts  literal-temp=2
+packages/coding-agent/test/extensibility/extension-load-notifications.test.ts  bare-home=1
+packages/coding-agent/test/extensibility/legacy-pi-override-fallback.test.ts  literal-temp=4
+packages/coding-agent/test/extensibility/legacy-pi-settings-manager.test.ts  literal-home=1 fixed-home=1
+packages/coding-agent/test/extension-context-agent-identity.test.ts  dynamic-temp=1
+packages/coding-agent/test/extension-context-async-jobs.test.ts  literal-temp=2
+packages/coding-agent/test/extensions-runner.test.ts  literal-temp=4
+packages/coding-agent/test/fixtures/bash-autobg-exit-probe.ts  literal-temp=1
+packages/coding-agent/test/fixtures/cache-publication-worker.ts  bare-home=1
+packages/coding-agent/test/fixtures/integrations-worker.ts  literal-temp=2
+packages/coding-agent/test/fixtures/legacy-pi-extension-cache-probe.ts  literal-temp=1
+packages/coding-agent/test/fixtures/memory-bridge-worker.ts  literal-temp=6
+packages/coding-agent/test/fixtures/rpc-output-stdout-writer.ts  bare-temp=1
+packages/coding-agent/test/fixtures/structured-subagent-spawner-release-probe.ts  literal-temp=1
+packages/coding-agent/test/flag-tables.test.ts  literal-temp=2
+packages/coding-agent/test/gc-cli.test.ts  literal-temp=4 bare-temp=2
+packages/coding-agent/test/getalltools-toolinfo.test.ts  literal-temp=1
+packages/coding-agent/test/helpers/native-lock-holder.ts  fixed-home=1
+packages/coding-agent/test/helpers/redis-session-fixture.ts  literal-home=5
+packages/coding-agent/test/helpers/snapshot-host.ts  bare-home=1
+packages/coding-agent/test/hindsight-backend.test.ts  literal-temp=41
+packages/coding-agent/test/hindsight-conversation-timestamps.test.ts  literal-temp=2
+packages/coding-agent/test/history-storage-search.test.ts  literal-temp=1
+packages/coding-agent/test/history-storage-sqlite-compat.test.ts  literal-temp=5
+packages/coding-agent/test/hook-editor.test.ts  literal-temp=1
+packages/coding-agent/test/inline-tool-descriptors-model-switch.test.ts  dynamic-temp=1
+packages/coding-agent/test/input-controller-internal-url-caller.test.ts  literal-temp=1
+packages/coding-agent/test/input-controller-keybindings.test.ts  literal-temp=1
+packages/coding-agent/test/install-command.test.ts  literal-home=1
+packages/coding-agent/test/interactive-mode-mcp-connecting.test.ts  literal-temp=1
+packages/coding-agent/test/interactive-mode-prompt-template-autocomplete.test.ts  bare-home=1
+packages/coding-agent/test/interactive-mode-startup-user-wait.test.ts  dynamic-temp=1
+packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts  literal-temp=1
+packages/coding-agent/test/internal-urls/agent-protocol-live.test.ts  literal-temp=1
+packages/coding-agent/test/internal-urls/caller-root-ab.test.ts  literal-temp=1
+packages/coding-agent/test/internal-urls/history-index-scaling.test.ts  literal-temp=1
+packages/coding-agent/test/internal-urls/history-protocol.test.ts  literal-temp=3
+packages/coding-agent/test/internal-urls/hyperlink-targets-storage.test.ts  literal-temp=1
+packages/coding-agent/test/internal-urls/hyperlink-targets.test.ts  fixed-temp=2
+packages/coding-agent/test/internal-urls/local-protocol.test.ts  fixed-temp=2 dynamic-temp=2
+packages/coding-agent/test/internal-urls/mcp-protocol.test.ts  bare-temp=1
+packages/coding-agent/test/internal-urls/router-spec-contracts.test.ts  literal-temp=1 bare-temp=1
+packages/coding-agent/test/internal-urls/rule-protocol.test.ts  literal-temp=2
+packages/coding-agent/test/internal-urls/ssh-home-paths.test.ts  literal-temp=1 literal-home=3 bare-home=1
+packages/coding-agent/test/internal-urls/ssh-protocol.test.ts  literal-temp=5
+packages/coding-agent/test/internal-urls/stale-roster-reads.test.ts  literal-temp=2
+packages/coding-agent/test/irc-bus-parked-state.test.ts  literal-temp=1
+packages/coding-agent/test/irc-origin-instance-ids.test.ts  literal-temp=12
+packages/coding-agent/test/issue-12067-repro.test.ts  literal-temp=1
+packages/coding-agent/test/issue-1528-discovery-default-max-tokens.test.ts  dynamic-temp=1
+packages/coding-agent/test/issue-2375-repro.test.ts  literal-temp=3 dynamic-temp=2
+packages/coding-agent/test/issue-2750-subagent-runtime-fallback.test.ts  literal-temp=14
+packages/coding-agent/test/issue-3031-repro.test.ts  literal-temp=2
+packages/coding-agent/test/issue-3506-repro.test.ts  literal-temp=3
+packages/coding-agent/test/issue-3601-repro.test.ts  literal-temp=4
+packages/coding-agent/test/issue-4348-repro.test.ts  literal-temp=4
+packages/coding-agent/test/issue-4919-extension-autocomplete-provider.test.ts  bare-home=1
+packages/coding-agent/test/issue-5764-registertool-loadmode.test.ts  literal-temp=1
+packages/coding-agent/test/issue-5780-repro.test.ts  dynamic-temp=1
+packages/coding-agent/test/issue-7352-repro.test.ts  literal-temp=2
+packages/coding-agent/test/issue-7955-extension-project-trusted.test.ts  literal-temp=2
+packages/coding-agent/test/issue-846-repro.test.ts  bare-home=2
+packages/coding-agent/test/issue-851-repro.test.ts  bare-home=1
+packages/coding-agent/test/issue-8769-repro.test.ts  literal-temp=2
+packages/coding-agent/test/issue-970-custom-provider-discovery.test.ts  dynamic-temp=1
+packages/coding-agent/test/issue-portkey-gateway-wire-model.test.ts  dynamic-temp=1
+packages/coding-agent/test/job-widgets/pipe-source.test.ts  bare-temp=1
+packages/coding-agent/test/job-widgets/registry.test.ts  fixed-home=1
+packages/coding-agent/test/keybindings-escape-components.test.ts  literal-temp=2
+packages/coding-agent/test/keybindings-selector-navigation.test.ts  literal-temp=5
+packages/coding-agent/test/lm-studio-fix.test.ts  dynamic-temp=1
+packages/coding-agent/test/lsp/issue-4910-diagnostics-bounded.test.ts  literal-temp=6
+packages/coding-agent/test/main-auto-resume-model-restore.test.ts  bare-temp=3
+packages/coding-agent/test/main-credential-scoped-model-selection.test.ts  dynamic-temp=1
+packages/coding-agent/test/marketplace/cli.test.ts  literal-home=2
+packages/coding-agent/test/marketplace/fetcher.test.ts  literal-home=1
+packages/coding-agent/test/marketplace/manager.test.ts  literal-home=1
+packages/coding-agent/test/marketplace/project-scope.test.ts  literal-temp=2
+packages/coding-agent/test/marketplace/registry.test.ts  literal-temp=4
+packages/coding-agent/test/mcp-command-reauth.test.ts  literal-temp=1
+packages/coding-agent/test/mcp-config-scope-dedup.test.ts  bare-home=1
+packages/coding-agent/test/mcp-connection-status-events.test.ts  fixed-home=1
+packages/coding-agent/test/mcp-env-policy.test.ts  fixed-home=1
+packages/coding-agent/test/mcp-exa-filter.test.ts  literal-temp=1
+packages/coding-agent/test/mcp-lazy-connect.test.ts  bare-home=1
+packages/coding-agent/test/mcp-startup-events.test.ts  literal-temp=1 fixed-home=3 bare-home=4
+packages/coding-agent/test/mcp-toggle-runtime.test.ts  literal-temp=4
+packages/coding-agent/test/mcp/config-request-id-format.test.ts  bare-home=1
+packages/coding-agent/test/mcp/tool-progress.test.ts  fixed-home=1
+packages/coding-agent/test/memories-runtime.test.ts  literal-temp=2 dynamic-temp=1 bare-home=4
+packages/coding-agent/test/memories-storage.test.ts  literal-temp=5
+packages/coding-agent/test/memory-backend-resolve.test.ts  literal-temp=4
+packages/coding-agent/test/memory-tools.test.ts  literal-temp=13
+packages/coding-agent/test/mnemopi-config.test.ts  literal-temp=2 literal-home=1 fixed-home=2
+packages/coding-agent/test/mnemopi-instructions.test.ts  literal-temp=4
+packages/coding-agent/test/model-discovery.test.ts  dynamic-temp=1
+packages/coding-agent/test/model-registry-command-values.test.ts  dynamic-temp=1
+packages/coding-agent/test/model-registry-runtime-provider.test.ts  dynamic-temp=1
+packages/coding-agent/test/model-registry.test.ts  dynamic-temp=1
+packages/coding-agent/test/modes/components/copy-selector.test.ts  literal-temp=5
+packages/coding-agent/test/modes/components/custom-editor-draft.test.ts  literal-temp=4
+packages/coding-agent/test/modes/components/move-overlay.test.ts  literal-home=2 fixed-home=1 bare-home=1
+packages/coding-agent/test/modes/components/plugin-list-marketplace.test.ts  literal-home=1 bare-home=1
+packages/coding-agent/test/modes/components/skill-message.test.ts  fixed-home=1
+packages/coding-agent/test/modes/components/tool-execution-spinner.test.ts  literal-temp=6
+packages/coding-agent/test/modes/components/user-message-keywords.test.ts  literal-temp=6
+packages/coding-agent/test/modes/controllers/bash-command.test.ts  literal-temp=12
+packages/coding-agent/test/modes/controllers/event-controller-args-reveal.test.ts  literal-temp=10
+packages/coding-agent/test/modes/controllers/event-controller-streamed-tool-id-reconcile.test.ts  literal-temp=10
+packages/coding-agent/test/modes/controllers/event-controller-tool-intent.test.ts  literal-temp=1
+packages/coding-agent/test/modes/controllers/event-controller-toolcall-finalize.test.ts  literal-temp=3
+packages/coding-agent/test/modes/controllers/extension-ui-controller.test.ts  literal-temp=1
+packages/coding-agent/test/modes/controllers/memory-command.test.ts  literal-temp=1
+packages/coding-agent/test/modes/controllers/omfg-rule.test.ts  literal-temp=1
+packages/coding-agent/test/modes/controllers/resume-outer-preflight.test.ts  literal-temp=1
+packages/coding-agent/test/modes/controllers/resume-preflight.test.ts  literal-temp=14
+packages/coding-agent/test/modes/controllers/selector-controller-overlay-focus.test.ts  literal-temp=4
+packages/coding-agent/test/modes/controllers/session-selector-delete.test.ts  literal-temp=2
+packages/coding-agent/test/modes/internal-url-autocomplete.test.ts  literal-temp=1
+packages/coding-agent/test/modes/print-persistence-failure.test.ts  literal-home=2
+packages/coding-agent/test/modes/theme/mermaid-rendering.test.ts  literal-temp=1
+packages/coding-agent/test/modes/utils/render-initial-messages.test.ts  literal-temp=10
+packages/coding-agent/test/modes/warp-events.test.ts  literal-temp=2
+packages/coding-agent/test/move-directory-autocomplete.test.ts  literal-home=2
+packages/coding-agent/test/pause-session-producers.test.ts  dynamic-temp=2 bare-home=2
+packages/coding-agent/test/plan-autosave.test.ts  literal-home=1 fixed-home=1
+packages/coding-agent/test/plugin-install-local.test.ts  literal-temp=1
+packages/coding-agent/test/plugin-uninstall-dry-run.test.ts  literal-temp=1
+packages/coding-agent/test/prewalk-discovery-provider.test.ts  dynamic-temp=1
+packages/coding-agent/test/prewalk-startup-degradation.test.ts  dynamic-temp=1
+packages/coding-agent/test/print-mode-plan-startup-hang.test.ts  dynamic-temp=1
+packages/coding-agent/test/print-mode-retry-prep.test.ts  literal-temp=1
+packages/coding-agent/test/profile-cli.test.ts  dynamic-home=3
+packages/coding-agent/test/read-edit-out-of-cwd.test.ts  literal-home=1 bare-home=1
+packages/coding-agent/test/read-tool-group-freeze.test.ts  literal-temp=3
+packages/coding-agent/test/read-tool-group.test.ts  literal-temp=24
+packages/coding-agent/test/redirected-endpoint-roster.test.ts  dynamic-temp=1
+packages/coding-agent/test/registry/agent-lifecycle.test.ts  literal-temp=23
+packages/coding-agent/test/registry/agent-tombstone-storage.test.ts  literal-temp=1
+packages/coding-agent/test/registry/persisted-mid-spawn-stub.test.ts  literal-temp=1
+packages/coding-agent/test/registry/persisted-roster-latch.test.ts  literal-temp=3
+packages/coding-agent/test/registry/release-under-limits.test.ts  literal-temp=2
+packages/coding-agent/test/repro-issue-1022-disabled-default-model.test.ts  dynamic-temp=1
+packages/coding-agent/test/repro-issue-6879-tool-double-render-retry.test.ts  literal-temp=2
+packages/coding-agent/test/rewind-selector.test.ts  literal-temp=3
+packages/coding-agent/test/rpc-cancel-subagent.test.ts  literal-temp=2
+packages/coding-agent/test/rpc-host-tools.test.ts  dynamic-temp=2
+packages/coding-agent/test/rpc-subagents.test.ts  literal-temp=15 dynamic-temp=1
+packages/coding-agent/test/rpc-user-input-order.test.ts  literal-temp=1
+packages/coding-agent/test/rpc.test.ts  dynamic-temp=2
+packages/coding-agent/test/runner-cache-restage.test.ts  dynamic-temp=4 bare-temp=1
+packages/coding-agent/test/runtime-provider-login-key-precedence.test.ts  dynamic-temp=1
+packages/coding-agent/test/sample-profile.test.ts  literal-temp=1
+packages/coding-agent/test/sdk-autolearn-active-tools.test.ts  dynamic-temp=1
+packages/coding-agent/test/sdk-computer-prelude-toggle.test.ts  dynamic-temp=1
+packages/coding-agent/test/sdk-custom-tools-per-session-binding.test.ts  literal-temp=4
+packages/coding-agent/test/sdk-default-role-discovery-config-provider.test.ts  dynamic-temp=1
+packages/coding-agent/test/sdk-default-role-discovery-local-provider.test.ts  dynamic-temp=1
+packages/coding-agent/test/sdk-default-role-extension-provider.test.ts  dynamic-temp=1
+packages/coding-agent/test/sdk-deferred-role-discovery.test.ts  dynamic-temp=1
+packages/coding-agent/test/sdk-dispose-postmortem.test.ts  dynamic-temp=2
+packages/coding-agent/test/sdk-edit-store-reset.test.ts  literal-temp=3
+packages/coding-agent/test/sdk-extensions-per-session-binding.test.ts  literal-temp=2
+packages/coding-agent/test/sdk-file-write-fallback-extension.test.ts  dynamic-temp=2
+packages/coding-agent/test/sdk-generate-image-tool-gating.test.ts  dynamic-temp=1
+packages/coding-agent/test/sdk-mcp-defer.test.ts  dynamic-temp=3
+packages/coding-agent/test/sdk-mcp-instructions.test.ts  dynamic-temp=2
+packages/coding-agent/test/sdk-model-selection.test.ts  dynamic-temp=2
+packages/coding-agent/test/sdk-restricted-extension-provider.test.ts  dynamic-temp=1
+packages/coding-agent/test/sdk-session-isolation.test.ts  literal-temp=2 dynamic-home=1
+packages/coding-agent/test/sdk-skills.test.ts  dynamic-temp=1 bare-home=1
+packages/coding-agent/test/sdk-tool-activation.test.ts  dynamic-temp=2
+packages/coding-agent/test/sdk-workpool-yield-schema.test.ts  dynamic-temp=1
+packages/coding-agent/test/secrets-obfuscator.test.ts  literal-temp=1
+packages/coding-agent/test/security/slash-command.test.ts  bare-home=1
+packages/coding-agent/test/session-bucket-isolation.test.ts  literal-temp=1
+packages/coding-agent/test/session-loader-stream.test.ts  literal-temp=1 dynamic-temp=1
+packages/coding-agent/test/session-manager-on-disk-8860.test.ts  literal-temp=1
+packages/coding-agent/test/session-manager/file-operations.test.ts  literal-temp=9 dynamic-temp=3 bare-temp=1
+packages/coding-agent/test/session-manager/migration.test.ts  literal-temp=2
+packages/coding-agent/test/session-manager/move-transcript-recovery.test.ts  literal-temp=3 bare-temp=1
+packages/coding-agent/test/session-manager/signature-persistence.test.ts  literal-temp=1
+packages/coding-agent/test/session-manager/workspace-directories.test.ts  literal-temp=1 literal-home=3 fixed-home=2 bare-home=1
+packages/coding-agent/test/session-read-only-hydration.test.ts  literal-temp=1
+packages/coding-agent/test/session-stop-continuation-recap.test.ts  dynamic-temp=1
+packages/coding-agent/test/session-symlinked-transcripts.test.ts  literal-temp=3
+packages/coding-agent/test/session/agent-session-live-settings.test.ts  dynamic-temp=2
+packages/coding-agent/test/session/default-thinking-level-live.test.ts  dynamic-temp=2
+packages/coding-agent/test/session/dump-all-archive.test.ts  literal-temp=1
+packages/coding-agent/test/session/emit-listener-isolation.test.ts  dynamic-temp=1
+packages/coding-agent/test/session/entry-patch-projections.test.ts  literal-temp=2
+packages/coding-agent/test/session/infra-6536-prefix-causes.test.ts  literal-temp=1
+packages/coding-agent/test/session/infra-6974-append-only.test.ts  bare-temp=1 bare-home=1
+packages/coding-agent/test/session/messages.test.ts  literal-temp=4
+packages/coding-agent/test/session/peek-session-init.test.ts  literal-temp=1
+packages/coding-agent/test/session/postgres-left-settings.test.ts  dynamic-temp=4
+packages/coding-agent/test/session/redis-session-actual-key.test.ts  literal-home=1
+packages/coding-agent/test/session/redis-session-path-index.test.ts  literal-home=13
+packages/coding-agent/test/session/redis-session-spend.test.ts  literal-home=2
+packages/coding-agent/test/session/resume-record-review.test.ts  bare-home=1
+packages/coding-agent/test/session/rv3-collab-welcome.test.ts  literal-temp=1
+packages/coding-agent/test/session/rv3-process.test.ts  fixed-temp=1 fixed-home=1
+packages/coding-agent/test/session/session-content-digest-race.test.ts  literal-temp=1
+packages/coding-agent/test/session/session-loader-explicit-storage.test.ts  literal-temp=1
+packages/coding-agent/test/session/session-manager-read-race-retry.test.ts  literal-temp=6
+packages/coding-agent/test/session/session-read-race-retry.test.ts  literal-temp=1
+packages/coding-agent/test/session/session-spend-publish.test.ts  dynamic-home=1
+packages/coding-agent/test/session/skill-title-input.test.ts  literal-temp=1
+packages/coding-agent/test/session/sql-session-id-lease.test.ts  bare-temp=1
+packages/coding-agent/test/session/sql-session-lease-picker.test.ts  bare-temp=2
+packages/coding-agent/test/session/sql-session-lease-signal.test.ts  bare-temp=1
+packages/coding-agent/test/session/sql-session-lease-startup-exit.test.ts  bare-temp=1
+packages/coding-agent/test/session/sql-session-lease-startup-keys.test.ts  literal-temp=1 fixed-temp=1 bare-temp=1
+packages/coding-agent/test/session/sql-session-load-race.test.ts  literal-temp=3
+packages/coding-agent/test/session/zz-r3-e2e.test.ts  literal-temp=1
+packages/coding-agent/test/settings-gated-tools-live.test.ts  dynamic-temp=1
+packages/coding-agent/test/settings-manager.test.ts  literal-temp=5
+packages/coding-agent/test/settings-reload-cwd.test.ts  literal-temp=3 dynamic-temp=1
+packages/coding-agent/test/shake.test.ts  literal-temp=1 literal-home=1
+packages/coding-agent/test/share.test.ts  literal-temp=2
+packages/coding-agent/test/sharpshooter-extract.test.ts  fixed-temp=5
+packages/coding-agent/test/skill-descriptions-xdg.test.ts  dynamic-temp=2
+packages/coding-agent/test/skill-rediscovery-keeps-extension-skill-paths.test.ts  bare-home=1
+packages/coding-agent/test/skill-url-plugin-upgrade.test.ts  bare-home=1
+packages/coding-agent/test/skillful-toggle.test.ts  bare-home=1
+packages/coding-agent/test/skills.test.ts  bare-temp=1 literal-home=4
+packages/coding-agent/test/slash-commands/collab-list.test.ts  literal-temp=1
+packages/coding-agent/test/slash-commands/handoff.test.ts  literal-temp=1
+packages/coding-agent/test/slash-commands/move-completion.test.ts  literal-home=3
+packages/coding-agent/test/slash-commands/move.test.ts  literal-temp=1
+packages/coding-agent/test/slash-commands/rename.test.ts  literal-temp=2
+packages/coding-agent/test/ssh-control-path.test.ts  literal-temp=3
+packages/coding-agent/test/ssh/connection-manager-control-path.test.ts  bare-temp=1
+packages/coding-agent/test/ssh/file-transfer-posix-guard.test.ts  literal-temp=2
+packages/coding-agent/test/stats-cli-summary.test.ts  literal-temp=1 dynamic-home=1 bare-home=1
+packages/coding-agent/test/status-line-time-spent.test.ts  literal-temp=3
+packages/coding-agent/test/streaming-output.test.ts  literal-temp=1
+packages/coding-agent/test/subagent-advisor.test.ts  literal-temp=1
+packages/coding-agent/test/subagent-hud-render.test.ts  literal-home=1 fixed-home=3 bare-home=2
+packages/coding-agent/test/subagent-mcp-follow.test.ts  dynamic-temp=1
+packages/coding-agent/test/system-prompt-dedup.test.ts  fixed-home=1 bare-home=1
+packages/coding-agent/test/system-prompt-inventory.test.ts  bare-home=1
+packages/coding-agent/test/system-prompt-kernel.test.ts  bare-home=1
+packages/coding-agent/test/system-prompt-model.test.ts  bare-home=1
+packages/coding-agent/test/task/async-description.test.ts  literal-temp=1
+packages/coding-agent/test/task/autoload-skills.test.ts  literal-temp=2
+packages/coding-agent/test/task/create-memo.test.ts  literal-temp=10
+packages/coding-agent/test/task/executor-async-quiescence.test.ts  literal-temp=6
+packages/coding-agent/test/task/executor-deferred-cleanup.test.ts  literal-temp=1
+packages/coding-agent/test/task/executor-irc-wake-yield-reset.test.ts  literal-temp=2
+packages/coding-agent/test/task/executor-pass-through.test.ts  literal-temp=1
+packages/coding-agent/test/task/executor-prewalk.test.ts  literal-temp=2
+packages/coding-agent/test/task/executor-probe-stage.test.ts  literal-temp=1
+packages/coding-agent/test/task/executor-recent-output.test.ts  literal-temp=1 bare-home=1
+packages/coding-agent/test/task/executor-result-acceptance.test.ts  literal-temp=26
+packages/coding-agent/test/task/executor-result-ownership.test.ts  literal-temp=1
+packages/coding-agent/test/task/executor-soft-budget.test.ts  literal-temp=4
+packages/coding-agent/test/task/executor-structured-sidecar.test.ts  literal-temp=3
+packages/coding-agent/test/task/executor-subagent-reminders.test.ts  literal-temp=9
+packages/coding-agent/test/task/executor-wall-clock.test.ts  literal-temp=1
+packages/coding-agent/test/task/executor-yield-loop.test.ts  literal-temp=1
+packages/coding-agent/test/task/isolation-release.test.ts  literal-temp=1
+packages/coding-agent/test/task/ovnfs.test.ts  literal-temp=1
+packages/coding-agent/test/task/persisted-revive.test.ts  literal-temp=2
+packages/coding-agent/test/task/result-summary.test.ts  literal-temp=1
+packages/coding-agent/test/task/seance.test.ts  literal-home=1 bare-home=1
+packages/coding-agent/test/task/session-agent-description.test.ts  literal-temp=1
+packages/coding-agent/test/task/spawn-advisory.test.ts  literal-temp=2
+packages/coding-agent/test/task/speculative-launch.test.ts  literal-temp=2
+packages/coding-agent/test/task/structured-subagent-refused-store.test.ts  bare-temp=1
+packages/coding-agent/test/task/structured-subagent-temp-lease-storage.test.ts  literal-temp=1
+packages/coding-agent/test/task/structured-subagent.test.ts  literal-temp=5
+packages/coding-agent/test/task/subagent-fallback-context-window.test.ts  literal-temp=1
+packages/coding-agent/test/task/subagent-lsp.test.ts  literal-temp=5
+packages/coding-agent/test/task/subagent-unavailable-model.test.ts  literal-temp=2
+packages/coding-agent/test/task/task-batch.test.ts  literal-temp=3
+packages/coding-agent/test/task/task-blocking-split.test.ts  literal-temp=1
+packages/coding-agent/test/task/task-file.test.ts  literal-temp=1
+packages/coding-agent/test/task/task-guards.test.ts  literal-temp=1
+packages/coding-agent/test/task/task-preflight.test.ts  literal-temp=1
+packages/coding-agent/test/task/task-schema.test.ts  literal-temp=3
+packages/coding-agent/test/task/task-spawn.test.ts  literal-temp=3
+packages/coding-agent/test/task/task-widget-inputs.test.ts  literal-temp=1
+packages/coding-agent/test/task/wire-schema.test.ts  literal-temp=5
+packages/coding-agent/test/task/workpool.test.ts  literal-temp=2
+packages/coding-agent/test/terminal-launch.test.ts  literal-temp=21
+packages/coding-agent/test/thread/agents-bridge.test.ts  literal-temp=3
+packages/coding-agent/test/thread/integrations.test.ts  literal-temp=1 dynamic-temp=1
+packages/coding-agent/test/thread/mcp-scoped-tools.test.ts  dynamic-temp=1
+packages/coding-agent/test/thread/mcp-tools-version.test.ts  dynamic-temp=1
+packages/coding-agent/test/thread/model-registry-mirror.test.ts  dynamic-temp=1
+packages/coding-agent/test/thread/reviver-ledger.test.ts  dynamic-temp=1
+packages/coding-agent/test/thread/worker-subagent-copies.test.ts  dynamic-temp=1 bare-home=1
+packages/coding-agent/test/tiny-mlx-server-bind.test.ts  fixed-temp=4
+packages/coding-agent/test/tools.test.ts  dynamic-temp=2 bare-temp=1
+packages/coding-agent/test/tools/agent-message.test.ts  literal-temp=1
+packages/coding-agent/test/tools/approval-restricted-folders.test.ts  literal-home=1 fixed-home=1
+packages/coding-agent/test/tools/ask.test.ts  literal-temp=2
+packages/coding-agent/test/tools/ast-edit.test.ts  literal-temp=1
+packages/coding-agent/test/tools/ast-grep.test.ts  literal-temp=1
+packages/coding-agent/test/tools/browser-attach.test.ts  literal-temp=2 dynamic-temp=2
+packages/coding-agent/test/tools/browser-cmux-element-click.test.ts  literal-temp=1
+packages/coding-agent/test/tools/browser-cmux-kind.test.ts  literal-temp=8
+packages/coding-agent/test/tools/browser-cmux-page-text.test.ts  literal-temp=1
+packages/coding-agent/test/tools/browser-cmux-release-mid-run.test.ts  literal-temp=17 bare-temp=1
+packages/coding-agent/test/tools/browser-freeze-settle.test.ts  literal-temp=18
+packages/coding-agent/test/tools/browser-inline-worker-run-release.test.ts  bare-temp=3
+packages/coding-agent/test/tools/browser-lifecycle-leak.test.ts  literal-temp=11
+packages/coding-agent/test/tools/browser-network.test.ts  dynamic-temp=1
+packages/coding-agent/test/tools/browser-open-download.test.ts  literal-temp=1
+packages/coding-agent/test/tools/browser-open-lease.test.ts  literal-temp=8 bare-temp=1
+packages/coding-agent/test/tools/browser-open-options.test.ts  fixed-temp=1
+packages/coding-agent/test/tools/browser-orphan-registry.test.ts  literal-temp=1
+packages/coding-agent/test/tools/browser-relay-detach.test.ts  literal-temp=1
+packages/coding-agent/test/tools/browser-relay-kind.test.ts  literal-temp=2
+packages/coding-agent/test/tools/browser-relay-tab-isolation.test.ts  literal-temp=1
+packages/coding-agent/test/tools/browser-schema.test.ts  literal-temp=1
+packages/coding-agent/test/tools/browser-shared-wedge.test.ts  literal-temp=13
+packages/coding-agent/test/tools/browser-tab-kill-aborts-tool-calls.test.ts  bare-temp=2
+packages/coding-agent/test/tools/browser-tab-runtime-dispose.test.ts  literal-temp=2 bare-temp=5
+packages/coding-agent/test/tools/browser-tab-worker-startup.test.ts  literal-temp=2
+packages/coding-agent/test/tools/browser-targets.test.ts  literal-temp=1
+packages/coding-agent/test/tools/browser-tern-adopt.test.ts  literal-temp=2
+packages/coding-agent/test/tools/browser-tern-kind.test.ts  literal-temp=5
+packages/coding-agent/test/tools/browser-tern-tab.test.ts  bare-temp=1
+packages/coding-agent/test/tools/browser-upload-contents.test.ts  dynamic-temp=4 bare-temp=1
+packages/coding-agent/test/tools/computer.test.ts  literal-temp=1 bare-home=1
+packages/coding-agent/test/tools/edit-renderer.test.ts  literal-temp=4
+packages/coding-agent/test/tools/eval-auto-background.test.ts  literal-temp=1
+packages/coding-agent/test/tools/eval-availability-contract.test.ts  literal-temp=3
+packages/coding-agent/test/tools/eval-description.test.ts  literal-temp=1
+packages/coding-agent/test/tools/eval-display-text.test.ts  literal-temp=1
+packages/coding-agent/test/tools/eval-fallback.test.ts  literal-temp=1 literal-home=1 bare-home=1
+packages/coding-agent/test/tools/eval-streaming-output.test.ts  literal-temp=1
+packages/coding-agent/test/tools/eval-timeout-contract.test.ts  literal-temp=1
+packages/coding-agent/test/tools/fetch-binary-dispatch.test.ts  dynamic-temp=1
+packages/coding-agent/test/tools/fetch-kagi-toggle.test.ts  dynamic-temp=1
+packages/coding-agent/test/tools/fetch-raw-mode.test.ts  dynamic-temp=4
+packages/coding-agent/test/tools/gh-cache-push.test.ts  bare-temp=1
+packages/coding-agent/test/tools/gh.test.ts  literal-temp=33
+packages/coding-agent/test/tools/github-cache.test.ts  literal-temp=11
+packages/coding-agent/test/tools/glob-directories.test.ts  literal-home=2 bare-home=1
+packages/coding-agent/test/tools/image-gen.test.ts  literal-temp=1
+packages/coding-agent/test/tools/index.test.ts  literal-temp=1
+packages/coding-agent/test/tools/irc.test.ts  literal-temp=5
+packages/coding-agent/test/tools/json-selector-ssh.test.ts  literal-temp=2 bare-temp=1
+packages/coding-agent/test/tools/launch-canonical-dir-permission.test.ts  dynamic-temp=1
+packages/coding-agent/test/tools/lsp-regressions.test.ts  literal-temp=2 fixed-temp=6 bare-home=1
+packages/coding-agent/test/tools/multi-grep-path.test.ts  literal-temp=2 bare-temp=1
+packages/coding-agent/test/tools/path-literal-colon-selector.test.ts  literal-temp=1
+packages/coding-agent/test/tools/path-utils-dotdot-selector.test.ts  literal-temp=1
+packages/coding-agent/test/tools/plan-mode-guard-local.test.ts  fixed-temp=1
+packages/coding-agent/test/tools/provider-schema-compatibility.test.ts  literal-temp=1
+packages/coding-agent/test/tools/read-artifact-large.test.ts  literal-home=1
+packages/coding-agent/test/tools/read-directory-range.test.ts  dynamic-temp=1
+packages/coding-agent/test/tools/read-fs-not-abortable.test.ts  dynamic-temp=1
+packages/coding-agent/test/tools/read-pdf-line-range.test.ts  dynamic-temp=1
+packages/coding-agent/test/tools/read-special-files.test.ts  dynamic-temp=1
+packages/coding-agent/test/tools/read-url-query.test.ts  bare-temp=1
+packages/coding-agent/test/tools/resolve.test.ts  literal-temp=2
+packages/coding-agent/test/tools/review.test.ts  literal-temp=2
+packages/coding-agent/test/tools/schema-validation.test.ts  literal-temp=1
+packages/coding-agent/test/tools/shell-tokenize.test.ts  literal-temp=2 literal-home=1
+packages/coding-agent/test/tools/split-internal-url-sel.test.ts  literal-temp=2
+packages/coding-agent/test/tools/ssh-url-approval.test.ts  literal-temp=1 bare-temp=5
+packages/coding-agent/test/tools/ssh-url-localhost-e2e.test.ts  literal-temp=2 bare-temp=1
+packages/coding-agent/test/tools/ssh-url-ungated-tools.test.ts  bare-temp=2
+packages/coding-agent/test/tools/strip-output-notice.test.ts  literal-temp=1
+packages/coding-agent/test/tools/task-async-fallback.test.ts  literal-temp=1
+packages/coding-agent/test/tools/todo.test.ts  literal-temp=1
+packages/coding-agent/test/tools/tool-output-hyperlinks.test.ts  literal-temp=3
+packages/coding-agent/test/tools/write-special-files.test.ts  dynamic-temp=1
+packages/coding-agent/test/tools/yield.test.ts  literal-temp=1
+packages/coding-agent/test/transcript-presenter.test.ts  literal-temp=3
+packages/coding-agent/test/ttsr-coordinator-buffer.test.ts  literal-temp=1
+packages/coding-agent/test/ttsr-live-settings.test.ts  literal-temp=2
+packages/coding-agent/test/update-cli.test.ts  bare-temp=1
+packages/coding-agent/test/usage-row-turn-time.test.ts  dynamic-temp=1
+packages/coding-agent/test/utilities.ts  dynamic-temp=1
+packages/coding-agent/test/utils/image-resize.test.ts  fixed-temp=4 fixed-home=1 bare-home=1
+packages/coding-agent/test/utils/markit-cache.test.ts  dynamic-temp=1 bare-home=1
+packages/coding-agent/test/utils/terminal-graphics.test.ts  literal-temp=1
+packages/coding-agent/test/vendor-base-url-paths.test.ts  bare-temp=2
+packages/coding-agent/test/vibe/send-attribution.test.ts  literal-temp=2
+packages/coding-agent/test/vibe/spawn-model-role.test.ts  literal-temp=1
+packages/coding-agent/test/welcome-history-resize.test.ts  literal-temp=1
+packages/coding-agent/test/write-streaming-preview-expand.test.ts  literal-temp=8
+packages/coding-agent/test/write-xdev-dispatch.test.ts  literal-temp=1 literal-home=1
+packages/coding-agent/test/xiaomi-tp-discovery-merge.test.ts  dynamic-temp=2
+packages/collab-web/test/export-viewer-build.test.ts  literal-temp=1
+packages/metaharness/test/runner.test.ts  literal-temp=11 bare-home=1
+packages/mnemopi/test/corrupt-model-quarantine.test.ts  dynamic-temp=1
+packages/mnemopi/test/issue-1832-embedding-population.test.ts  dynamic-temp=3
+packages/natives/bench/grep.ts  fixed-home=1
+packages/natives/test/ipc.test.ts  literal-temp=2
+packages/natives/test/natives-dir-override.test.ts  literal-home=1
+packages/natives/test/windows-staging.test.ts  literal-temp=4
+packages/omptype/test/zod.test.ts  literal-temp=3
+packages/stats/test/agent-type.test.ts  literal-temp=2
+packages/stats/test/db-cost.test.ts  literal-temp=12
+packages/stats/test/db-range.test.ts  literal-temp=7
+packages/stats/test/deep-entry.test.ts  literal-temp=1
+packages/stats/test/errors-range.test.ts  literal-temp=2
+packages/stats/test/fork-dedup.test.ts  literal-temp=13
+packages/stats/test/frustration.test.ts  literal-temp=2
+packages/stats/test/gain-aggregator.test.ts  literal-temp=5
+packages/stats/test/helpers/temp-agent.ts  dynamic-home=1 bare-home=1
+packages/stats/test/incremental-tail.test.ts  dynamic-home=1
+packages/stats/test/parser-large-session.test.ts  literal-temp=1
+packages/stats/test/parser-malformed-entries.test.ts  literal-temp=1
+packages/stats/test/priority-premium-requests.test.ts  literal-temp=6
+packages/stats/test/provider-stats.test.ts  literal-temp=2
+packages/stats/test/rollup.test.ts  literal-temp=3
+packages/stats/test/tool-stats.test.ts  literal-temp=2
+packages/stats/test/trace-builder.test.ts  literal-temp=9
+packages/tui/bench/_jskey.ts  literal-home=3
+packages/tui/test/advisor-config.test.ts  literal-home=1 fixed-home=2
+packages/tui/test/apps-native.test.ts  literal-temp=1
+packages/tui/test/ast-edit-render.test.ts  literal-temp=4
+packages/tui/test/attachment-chips.test.ts  literal-temp=1
+packages/tui/test/autocomplete.test.ts  literal-temp=60
+packages/tui/test/bash-render.test.ts  literal-home=1 fixed-home=1 bare-home=1
+packages/tui/test/context-viewer.test.ts  fixed-home=1
+packages/tui/test/custom-editor.test.ts  literal-temp=33 literal-home=7
+packages/tui/test/debug-server.test.ts  bare-temp=1
+packages/tui/test/deccara.test.ts  literal-temp=1
+packages/tui/test/editor-autocomplete-actions.test.ts  literal-temp=24
+packages/tui/test/editor.test.ts  literal-temp=3
+packages/tui/test/eval-agent-progress-render.test.ts  literal-temp=1
+packages/tui/test/eval-status-event-cap.test.ts  fixed-home=1 bare-home=2
+packages/tui/test/extension-dashboard-state.test.ts  literal-temp=1
+packages/tui/test/extension-inspector.test.ts  literal-temp=11 bare-home=1
+packages/tui/test/extension-list-mouse.test.ts  literal-temp=2
+packages/tui/test/github-ref-autocomplete.test.ts  literal-temp=1
+packages/tui/test/glob-render.test.ts  literal-temp=1 literal-home=1
+packages/tui/test/glyph-protocol.test.ts  literal-temp=1
+packages/tui/test/grep-render.test.ts  literal-temp=5
+packages/tui/test/grouped-file-output-render.test.ts  literal-temp=1
+packages/tui/test/history-frame-plan.test.ts  literal-temp=1
+packages/tui/test/html-form.test.ts  bare-temp=1
+packages/tui/test/hyperlink.test.ts  literal-temp=7
+packages/tui/test/image-budget.test.ts  literal-temp=1
+packages/tui/test/image-test.ts  literal-temp=1
+packages/tui/test/jobs-panel.test.ts  literal-home=1 fixed-home=2 bare-home=1
+packages/tui/test/keybindings-migration.test.ts  bare-home=1
+packages/tui/test/keys.test.ts  literal-temp=2
+packages/tui/test/kitty-graphics.test.ts  literal-temp=6
+packages/tui/test/kitty-keyboard-da1-ordering.test.ts  literal-temp=1
+packages/tui/test/link-browser.test.ts  literal-temp=1
+packages/tui/test/live-tool-session.test.ts  literal-temp=8
+packages/tui/test/macos-spelling.test.ts  literal-temp=1
+packages/tui/test/markdown.test.ts  literal-home=1
+packages/tui/test/native-panels-misc.test.ts  literal-temp=1
+packages/tui/test/native/blobs.test.ts  bare-home=1
+packages/tui/test/native/probe.test.ts  literal-temp=2
+packages/tui/test/native/transcript-native.test.ts  literal-temp=10
+packages/tui/test/notifications.test.ts  literal-temp=10
+packages/tui/test/path-renderer-invalid-args-render.test.ts  literal-temp=1
+packages/tui/test/prompt-action-autocomplete.test.ts  literal-temp=13
+packages/tui/test/read-pending-path-render.test.ts  literal-home=1 fixed-home=1
+packages/tui/test/read-render.test.ts  literal-temp=2 fixed-home=1 bare-home=1
+packages/tui/test/render-utils.test.ts  literal-home=14 fixed-home=1
+packages/tui/test/resize-alt-toggle-echo.test.ts  literal-temp=1
+packages/tui/test/resize-conpty-warp.test.ts  literal-temp=1
+packages/tui/test/resize-multiplexer-anchor.test.ts  literal-temp=1
+packages/tui/test/sixel-probe.test.ts  literal-temp=2
+packages/tui/test/status-line-path.test.ts  literal-temp=4 bare-temp=4 literal-home=1 fixed-home=1 bare-home=2
+packages/tui/test/stdin-buffer.test.ts  literal-home=1
+packages/tui/test/task-call-render.test.ts  literal-temp=2 literal-home=2 fixed-home=2 bare-home=1
+packages/tui/test/task-progress-render.test.ts  literal-home=5 fixed-home=3 bare-home=2
+packages/tui/test/terminal-appearance.test.ts  literal-temp=6
+packages/tui/test/terminal-capabilities.test.ts  literal-temp=24
+packages/tui/test/terminal-info.test.ts  literal-temp=1
+packages/tui/test/timeline-picker-native.test.ts  literal-temp=3
+packages/tui/test/tool-execution-preview-coalesce.test.ts  literal-temp=5
+packages/tui/test/tool-hanging-wrap.test.ts  literal-temp=1
+packages/tui/test/tool-result-control-sequences.test.ts  literal-temp=4
+packages/tui/test/tools-core-native.test.ts  literal-temp=2
+packages/tui/test/tools-native-edit.test.ts  literal-temp=24
+packages/tui/test/tools-native-shell.test.ts  fixed-temp=1
+packages/tui/test/usage-dashboard.test.ts  literal-home=1 bare-home=1
+packages/tui/test/usage-native-describe.test.ts  literal-temp=1
+packages/tui/test/write-pending-path-render.test.ts  literal-home=1 fixed-home=1
+packages/tui/test/write-streaming-incremental-render.test.ts  literal-temp=7
+packages/utils/test/dirs-config-root.test.ts  literal-home=1
+packages/utils/test/dirs-python-gateway.test.ts  fixed-home=3 dynamic-home=1
+packages/utils/test/dirs-test-plugin-state.test.ts  fixed-home=1 dynamic-home=1 bare-home=3
+packages/utils/test/dirs-xdg.test.ts  dynamic-home=1
+packages/utils/test/dirs.test.ts  fixed-temp=1 bare-temp=1
+packages/utils/test/install-id.test.ts  dynamic-temp=1 bare-home=1
+packages/utils/test/json-parse.test.ts  literal-temp=1
+packages/utils/test/natives-dir-override.test.ts  literal-home=1
+packages/utils/test/postmortem-epipe.test.ts  dynamic-temp=2
+packages/utils/test/procmgr.test.ts  dynamic-temp=1
+packages/utils/test/profiles.test.ts  fixed-home=9 dynamic-home=5 bare-home=3
+packages/utils/test/which.test.ts  literal-temp=2 dynamic-temp=1
+
+## Product files with a site that is not an mkdtemp prefix or a saved value (121)
+
+packages/ai/src/providers/aws-credentials.ts  fixed-home=1 dynamic-home=1 bare-home=1
+packages/ai/src/providers/google-auth.ts  fixed-home=1
+packages/ai/src/registry/oauth/devin-cli.ts  bare-home=1
+packages/ai/src/utils/aws-profile.ts  fixed-home=2
+packages/ai/src/utils/validation.ts  literal-home=1
+packages/coding-agent/src/advisor/watchdog.ts  bare-home=1
+packages/coding-agent/src/async/job-control.ts  literal-home=1
+packages/coding-agent/src/autolearn/managed-skills.ts  literal-home=1
+packages/coding-agent/src/blob-broker/daemon.ts  dynamic-temp=1
+packages/coding-agent/src/blob-broker/exposure.ts  dynamic-temp=1 bare-home=1
+packages/coding-agent/src/blob-broker/uploaders.ts  dynamic-temp=1
+packages/coding-agent/src/capability/index.ts  bare-home=1
+packages/coding-agent/src/cli/auth-broker-cli.ts  literal-home=1 bare-home=1
+packages/coding-agent/src/cli/classify-install-target.ts  literal-home=2
+packages/coding-agent/src/cli/commands/init-xdg.ts  literal-home=1 fixed-home=3 bare-home=4
+packages/coding-agent/src/cli/npm-registry.ts  dynamic-home=1
+packages/coding-agent/src/cli/profile-alias.ts  dynamic-home=1
+packages/coding-agent/src/cli/startup-cwd.ts  literal-temp=2 bare-temp=1 bare-home=1
+packages/coding-agent/src/cli/update-cli.ts  bare-temp=1 fixed-home=1 bare-home=1
+packages/coding-agent/src/commands/install.ts  literal-home=1
+packages/coding-agent/src/config.ts  dynamic-home=1
+packages/coding-agent/src/config/claude-paths.ts  bare-home=1
+packages/coding-agent/src/dap/client.ts  literal-temp=1 dynamic-temp=1
+packages/coding-agent/src/dap/config.ts  fixed-home=2 dynamic-home=1
+packages/coding-agent/src/debug/index.ts  literal-temp=1
+packages/coding-agent/src/discovery/at-imports.ts  literal-home=3 dynamic-home=1
+packages/coding-agent/src/discovery/helpers.ts  literal-temp=2 bare-temp=1 dynamic-home=1 bare-home=1
+packages/coding-agent/src/discovery/opencode.ts  literal-home=1 dynamic-home=1
+packages/coding-agent/src/edit/index.ts  bare-home=1
+packages/coding-agent/src/eval/js/shared/local-module-loader.ts  literal-home=1
+packages/coding-agent/src/eval/py/runtime.ts  literal-home=2 dynamic-home=1 bare-home=1
+packages/coding-agent/src/eval/runner-cache.ts  dynamic-temp=2
+packages/coding-agent/src/exec/bash-executor.ts  literal-home=3
+packages/coding-agent/src/extensibility/plugins/marketplace/fetcher.ts  literal-home=2 dynamic-home=1
+packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts  bare-temp=1
+packages/coding-agent/src/extensibility/skills.ts  bare-home=3
+packages/coding-agent/src/ida/client.ts  dynamic-temp=1 bare-temp=1
+packages/coding-agent/src/ida/install.ts  fixed-home=2 dynamic-home=1 bare-home=1
+packages/coding-agent/src/internal-urls/local-protocol.ts  dynamic-temp=2
+packages/coding-agent/src/lsp/client.ts  bare-home=1
+packages/coding-agent/src/lsp/lspmux.ts  dynamic-home=1 bare-home=1
+packages/coding-agent/src/lsp/mux/daemon.ts  bare-temp=1
+packages/coding-agent/src/main.ts  bare-home=3
+packages/coding-agent/src/memories/index.ts  literal-home=1
+packages/coding-agent/src/modes/controllers/command-controller.ts  dynamic-temp=2
+packages/coding-agent/src/modes/move-directory-source.ts  literal-home=2 dynamic-home=1 bare-home=1
+packages/coding-agent/src/predict/foreign-history.ts  fixed-home=1
+packages/coding-agent/src/session/agent-session.ts  dynamic-temp=3
+packages/coding-agent/src/session/codex-session-store.ts  fixed-home=1
+packages/coding-agent/src/session/session-anonymizer.ts  literal-home=2
+packages/coding-agent/src/session/session-paths.ts  bare-temp=1 bare-home=2
+packages/coding-agent/src/session/session-storage.ts  dynamic-temp=1
+packages/coding-agent/src/session/session-workspace.ts  literal-home=3 dynamic-home=1 bare-home=1
+packages/coding-agent/src/session/ttsr-coordinator.ts  literal-home=1 bare-home=1
+packages/coding-agent/src/slash-commands/builtin-completions.ts  literal-home=3 bare-home=1
+packages/coding-agent/src/spotlight/shape/command.ts  literal-home=2 dynamic-home=1
+packages/coding-agent/src/ssh/connection-manager.ts  literal-temp=1
+packages/coding-agent/src/stream/recording.ts  fixed-temp=1
+packages/coding-agent/src/task/discovery.ts  bare-home=1
+packages/coding-agent/src/task/structured-subagent.ts  dynamic-temp=1
+packages/coding-agent/src/task/worktree.ts  dynamic-temp=1
+packages/coding-agent/src/tools/browser/cmux/cmux-tab.ts  dynamic-temp=2
+packages/coding-agent/src/tools/browser/cmux/socket-client.ts  dynamic-home=1
+packages/coding-agent/src/tools/browser/downloads.ts  dynamic-temp=1
+packages/coding-agent/src/tools/browser/frames.ts  dynamic-temp=1
+packages/coding-agent/src/tools/browser/launch.ts  bare-home=1
+packages/coding-agent/src/tools/browser/tab-worker.ts  dynamic-temp=3
+packages/coding-agent/src/tools/browser/tern/tern-tab.ts  dynamic-temp=5
+packages/coding-agent/src/tools/browser/tracing.ts  dynamic-temp=1
+packages/coding-agent/src/tools/browser/upload-files.ts  dynamic-temp=1 bare-temp=1
+packages/coding-agent/src/tools/computer/worker.ts  dynamic-temp=1 literal-home=3
+packages/coding-agent/src/tools/github-cache.ts  fixed-home=1 bare-home=3
+packages/coding-agent/src/tools/image-gen.ts  dynamic-temp=1
+packages/coding-agent/src/tools/path-utils.ts  literal-home=3
+packages/coding-agent/src/tools/read-json.ts  dynamic-temp=1
+packages/coding-agent/src/tools/report-tool-issue.ts  literal-home=1 bare-home=1
+packages/coding-agent/src/tools/shell-tokenize.ts  literal-home=1
+packages/coding-agent/src/tools/sqlite-reader.ts  literal-home=1
+packages/coding-agent/src/tools/todo.ts  literal-home=1
+packages/coding-agent/src/utils/config-file-sources.ts  bare-home=1
+packages/coding-agent/src/utils/external-editor.ts  dynamic-temp=1
+packages/coding-agent/src/utils/shell-snapshot.ts  dynamic-temp=1 bare-home=1
+packages/coding-agent/src/vibe/runtime.ts  dynamic-temp=1
+packages/coding-agent/src/web/scrapers/youtube.ts  dynamic-temp=1
+packages/collab-web/src/lib/format.ts  literal-home=1
+packages/collab-web/src/tool-render/util.ts  literal-home=2
+packages/metaharness/src/runner.ts  literal-home=1
+packages/metaharness/src/web/app.tsx  literal-home=2
+packages/mnemopi/src/config.ts  fixed-home=3
+packages/mnemopi/src/core/banks.ts  fixed-home=1
+packages/mnemopi/src/core/content-sanitizer.ts  fixed-home=1
+packages/mnemopi/src/core/cost-log.ts  fixed-home=1
+packages/mnemopi/src/core/plugins.ts  fixed-home=1
+packages/mnemopi/src/core/triples.ts  bare-home=1
+packages/omptype/src/local-ref.ts  literal-home=1
+packages/tui/src/autocomplete.ts  literal-home=15 dynamic-home=1 bare-home=1
+packages/tui/src/charts/chart-plan.ts  literal-home=1
+packages/tui/src/chrome/error-block.ts  bare-home=1
+packages/tui/src/components/markdown.ts  literal-home=5
+packages/tui/src/html-form/media.ts  literal-home=2 dynamic-home=1
+packages/tui/src/keybindings.ts  literal-home=1
+packages/tui/src/keys.ts  literal-home=2
+packages/tui/src/latex-to-unicode.ts  literal-home=1
+packages/tui/src/overlays/extensions/inspector-model.ts  literal-home=1
+packages/tui/src/overlays/extensions/inspector-panel.ts  bare-home=6
+packages/tui/src/overlays/model-browser.ts  literal-home=6
+packages/tui/src/overlays/usage-dashboard.ts  literal-home=1 bare-home=1
+packages/tui/src/render/render-utils.ts  literal-home=2 bare-home=1
+packages/tui/src/setup/scenes/theme.ts  literal-home=2
+packages/tui/src/status-line/prompt-cache.ts  literal-home=1
+packages/tui/src/status-line/segments.ts  literal-temp=4 bare-temp=1 fixed-home=1 bare-home=1
+packages/tui/src/theme/symbols.ts  literal-home=1
+packages/tui/src/tools/read.ts  bare-home=1
+packages/utils/src/dirs.ts  dynamic-temp=3 bare-temp=1 dynamic-home=2 bare-home=4
+packages/utils/src/dom/selector.ts  literal-home=3
+packages/utils/src/env.ts  fixed-home=1
+packages/utils/src/logger.ts  literal-home=1 bare-home=1
+packages/utils/src/path.ts  literal-home=3 dynamic-home=1
+packages/utils/src/temp.ts  bare-temp=1
+packages/utils/src/turndown/gfm.ts  literal-home=1
+packages/utils/src/vterm/terminal.ts  literal-home=1
