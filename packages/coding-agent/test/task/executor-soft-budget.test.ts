@@ -739,11 +739,16 @@ describe("runSubprocess soft request budget", () => {
 		});
 
 		const handle = createMockSession(() => {});
+		// The session instance the peer's message came from. `IrcBridge` copies it into the
+		// `irc:incoming` record when the send carried one (`IrcMessage.fromInstance`). The wake relay
+		// answers that instance alone and sends nothing for a record that names none.
+		const peerInstance = "PeerAgent-instance";
 		AgentRegistry.global().register({
 			id: "PeerAgent",
 			displayName: "PeerAgent",
 			kind: "sub",
 			session: null,
+			instanceId: peerInstance,
 			status: "idle",
 		});
 		registerRunning(id, handle.session);
@@ -764,7 +769,7 @@ describe("runSubprocess soft request budget", () => {
 			customType: "irc:incoming",
 			content: "wake up and work",
 			display: true,
-			details: { id: "msg-1", from: "PeerAgent", message: "wake up and work" },
+			details: { id: "msg-1", from: "PeerAgent", message: "wake up and work", fromInstance: peerInstance },
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
