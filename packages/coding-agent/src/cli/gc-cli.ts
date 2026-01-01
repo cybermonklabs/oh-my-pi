@@ -1129,10 +1129,10 @@ async function runBlobGc(
 			if (options.apply) await unlinkBlobFile(file.path, result);
 		}
 		// Under SQL session storage, the blob table's rows no session names go as well, while the
-		// sessions read above are still held.
+		// sessions read above are still held. The table judges their age by the database's clock.
 		if (storage.blobTier) {
 			try {
-				result.table = await storage.blobTier.sweep(referenced.hashes, deleteBeforeMs, options.apply);
+				result.table = await storage.blobTier.sweep(referenced.hashes, GC_WRITE_GRACE_MS, options.apply);
 			} catch (error) {
 				result.errors.push(`blob table: ${error instanceof Error ? error.message : String(error)}`);
 			}
