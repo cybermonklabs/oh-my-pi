@@ -224,13 +224,9 @@ pub(super) fn target(
 			job.set_running();
 			job.notified = true;
 		}
-		let unreaped = ends(send) && !has_program(job);
-		if unreaped {
-			job.unreaped = true;
-		}
-		let id = job.id;
-		if unreaped {
-			ctx.vp.jobs.unreaped_marked();
+		let (id, number) = (job.id, job.number);
+		if ends(send) && !has_program(job) {
+			ctx.vp.jobs.mark_unreaped(number);
 		}
 		return Ok(Some(SigTarget::Job(id)));
 	}
@@ -261,11 +257,9 @@ pub(super) fn target(
 	// it ends that has no program yet, or one it finds gone, which bash's
 	// `kill` (that still finds a zombie) finds gone only once it reaped it.
 	if let Some(job) = named.and_then(|v| ctx.vp.jobs.by_vpid_mut(v)) {
+		let number = job.number;
 		match live {
-			Some(_) if ends(send) && !has_program(job) => {
-				job.unreaped = true;
-				ctx.vp.jobs.unreaped_marked();
-			},
+			Some(_) if ends(send) && !has_program(job) => ctx.vp.jobs.mark_unreaped(number),
 			Some(_) => {},
 			None => job.unreaped = false,
 		}
@@ -298,22 +292,24 @@ fn held(ctx: &mut Ctx<'_, '_>, arg: &[u8], send: Send) -> bool {
 	let JobLookup::Job(number) = ctx.vp.jobs.lookup(rest) else {
 		return false;
 	};
-	let Some(job) = ctx.vp.jobs.get_mut(number) else {
+	let Some(job) = ctx.vp.jobs.get(number) else {
 		return false;
 	};
+	let vpid = job.vpid;
 	if job.os_pid.is_some()
-		|| !ctx.k.bang_pending(job.vpid)
+		|| !ctx.k.bang_pending(vpid)
 		|| matches!(job.state, JobState::Stopped(_) | JobState::Done(_))
 	{
 		return false;
 	}
 	if let Some(sig) = send.signal() {
-		ctx.k.hold_signal(job.vpid, sig);
+		ctx.k.hold_signal(vpid, sig);
 		// Ended in obash's kernel if it spawns no program
 		// ([`crate::bash::store::Job::unreaped`]); one it spawns ends as the
-		// host reaps it (cleared as the job settles on it).
+		// host reaps it (cleared as the job settles on it). Marked through
+		// the table, so its next reap looks at the job.
 		if ends(send) {
-			job.unreaped = true;
+			ctx.vp.jobs.mark_unreaped(number);
 		}
 	}
 	true
