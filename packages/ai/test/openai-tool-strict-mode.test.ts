@@ -954,7 +954,16 @@ describe("OpenAI tool strict mode", () => {
 			maxTokens: 8192,
 		} as ModelSpec<"openai-responses">);
 
-		const payload = (await captureResponsesPayload(model)) as {
+		// The gate reads the provider id: this entry resolves its compat with no endpoint of its own.
+		expect(model.compat.supportsStrictMode).toBe(true);
+
+		// Azure supplies the endpoint at request time (`AZURE_OPENAI_BASE_URL`, a resource name, or the
+		// catalog entry), and the Responses transport refuses to send a request with no base URL at all,
+		// so the wire check dispatches with the endpoint such a run holds.
+		const payload = (await captureResponsesPayload({
+			...model,
+			baseUrl: "https://test-resource.openai.azure.com/openai/v1",
+		})) as {
 			tools?: Array<{ strict?: boolean }>;
 		};
 
