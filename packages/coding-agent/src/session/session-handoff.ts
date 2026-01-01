@@ -11,7 +11,7 @@ import { obfuscateProviderContext } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { HandoffResult, SessionHandoffOptions } from "./agent-session-types";
 import type { SessionSend } from "./provider-send";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 
 import { cfgCompactionHandoffSaveToDisk } from "./context-settings";
 
@@ -39,7 +39,7 @@ export function throwIfHandoffAborted(signal: AbortSignal): void {
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionHandoffHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	/**

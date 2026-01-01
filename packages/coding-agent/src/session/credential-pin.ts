@@ -18,7 +18,7 @@
  */
 
 import type { AuthStorage } from "./auth-storage";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 
 /** Account fields shared by `OAuthAccountIdentity` and `OAuthAccountSummary`. */
 interface CredentialPinIdentity {
@@ -62,7 +62,7 @@ export function credentialPinHash(provider: string, identity: CredentialPinIdent
  */
 export function recordCredentialPin(
 	authStorage: AuthStorage,
-	sessionManager: SessionManager,
+	sessionManager: SessionJournalView,
 	sessionId: string,
 	provider: string,
 ): void {
@@ -83,7 +83,11 @@ export function recordCredentialPin(
  * Seeds with the session's effective last-use time so stale resumes still fall
  * through to usage ranking.
  */
-export function seedCredentialPins(authStorage: AuthStorage, sessionManager: SessionManager, sessionId: string): void {
+export function seedCredentialPins(
+	authStorage: AuthStorage,
+	sessionManager: SessionJournalView,
+	sessionId: string,
+): void {
 	for (const [provider, pin] of sessionManager.getCredentialPins()) {
 		const accounts = authStorage.oauth.accounts(provider, sessionId);
 		if (accounts.length === 0) continue;

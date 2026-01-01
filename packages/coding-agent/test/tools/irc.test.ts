@@ -201,7 +201,8 @@ describe("IRC", () => {
 			registry.register({ id: "0-Sub", displayName: "task", kind: "sub", session: sub.session });
 			sub.setError(new Error("boom"));
 			const receipt = await bus.send({ from: "0-Main", to: "0-Sub", body: "ping" });
-			expect(receipt).toEqual({ to: "0-Sub", outcome: "failed", error: "boom" });
+			// The failed hand-off is kept in the recipient's mailbox for its next read, and the receipt says so.
+			expect(receipt).toEqual({ to: "0-Sub", outcome: "failed", error: "boom", kept: true });
 			expect((await bus.wait("0-Sub", {}, 5))?.body).toBe("ping");
 		});
 
@@ -939,6 +940,8 @@ describe("IRC", () => {
 				jobManager?: AsyncJobManager;
 				beforeFinish?: () => Promise<void>;
 				turnError?: Error;
+				/** The parent conversation spawned the child: its wake turns' reports are that conversation's. */
+				spawnedByParent?: boolean;
 			} = {},
 		) {
 			const run = 1;
@@ -1004,7 +1007,14 @@ describe("IRC", () => {
 				asyncJobManager: opts.jobManager,
 			} as unknown as AgentSession;
 			registry.register({ id, displayName: "task", kind: "sub", status: "idle", session, parentId: opts.parentId });
-			attachIrcWakeTurnMonitor(session, { id, agent: wakeAgent, storeMaskCwd: "/tmp" });
+			const spawnerInstance =
+				opts.spawnedByParent && opts.parentId ? refInstanceId(registry.get(opts.parentId)) : undefined;
+			attachIrcWakeTurnMonitor(session, {
+				id,
+				agent: wakeAgent,
+				storeMaskCwd: "/tmp",
+				...(spawnerInstance ? { spawner: { instanceId: spawnerInstance } } : {}),
+			});
 			return {
 				wake,
 				turnFinished: () => Promise.all(turns),
@@ -1217,8 +1227,12 @@ describe("IRC", () => {
 			expect(main.delivered).toEqual([]);
 			expect(delivered).toEqual([]);
 
-			// The parent's direct message still delivers the woken turn to the parent.
-			await executeSend({ registry, senderId: "Main" }, { to: "0-A", message: "status?" });
+			// The parent's direct message still delivers the woken turn to the parent: a real send stamps the
+			// conversation it came from, which the owner's job is bound to.
+			await executeSend(
+				{ registry, senderId: "Main", senderInstanceId: refInstanceId(registry.get("Main")) },
+				{ to: "0-A", message: "status?" },
+			);
 			await a.settled();
 			expect(delivered).toHaveLength(1);
 			expect(delivered[0]).toContain("Not for me.");
@@ -1229,7 +1243,13 @@ describe("IRC", () => {
 			const main = makeFakeSession();
 			registry.register({ id: "Main", displayName: "main", kind: "main", status: "idle", session: main.session });
 			const { jobManager, delivered } = parentJobs();
-			const child = registerIdleSubagent("0-A", { parentId: "Main", yields: true, jobManager });
+			// A child its parent's conversation spawned: its unasked yield is a report for that conversation.
+			const child = registerIdleSubagent("0-A", {
+				parentId: "Main",
+				yields: true,
+				jobManager,
+				spawnedByParent: true,
+			});
 
 			await executeSend({ registry, senderId: "Main" }, { to: "all", message: "everyone: status" });
 			await child.settled();

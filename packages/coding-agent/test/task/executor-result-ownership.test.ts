@@ -821,7 +821,7 @@ describe("subagent drive result ownership", () => {
 				const first = live.sessionManager.appendMessage(
 					assistantMessage({ stopReason: "stop", content: [{ type: "text", text: FIRST_TASK_TEXT }] }),
 				);
-				if (target.branch === "another") live.sessionManager.resetLeaf();
+				if (target.branch === "another") (live.sessionManager as SessionManager).resetLeaf();
 				live.sessionManager.appendMessage({ role: "user", content: "the second task", timestamp: Date.now() });
 				const second = live.sessionManager.appendMessage(
 					assistantMessage({ stopReason: "length", content: [{ type: "text", text: SECOND_TASK_TEXT }] }),

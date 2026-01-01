@@ -102,7 +102,7 @@ import type { EphemeralTurnOptions, EphemeralTurnResult, InputOrigin } from "../
 import type { CarryRule, CarryRuleOptions, CarryRuleSpec } from "../../session/cold-entry-policy";
 import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
-import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+import type { ReadonlySessionManager, SessionJournalView } from "../../session/session-manager";
 import type { SessionReducer } from "../../session/session-reducers";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { GlobToolDetails } from "@oh-my-pi/pi-tui/tools/glob";
@@ -1033,7 +1033,7 @@ export interface ExtensionCommandContext extends ExtensionContext {
 	/** Start a new session, optionally with initialization. */
 	newSession(options?: {
 		parentSession?: string;
-		setup?: (sessionManager: SessionManager) => Promise<void>;
+		setup?: (sessionManager: SessionJournalView) => Promise<void>;
 	}): Promise<{ cancelled: boolean }>;
 
 	/** Branch from a specific entry, creating a new session file. */
@@ -2750,7 +2750,7 @@ export interface ExtensionCommandContextActions {
 	waitForIdle: () => Promise<void>;
 	newSession: (options?: {
 		parentSession?: string;
-		setup?: (sessionManager: SessionManager) => Promise<void>;
+		setup?: (sessionManager: SessionJournalView) => Promise<void>;
 	}) => Promise<{ cancelled: boolean }>;
 	branch: (entryId: string) => Promise<{ cancelled: boolean }>;
 	navigateTree: (targetId: string, options?: { summarize?: boolean }) => Promise<NavigateTreeOutcome>;

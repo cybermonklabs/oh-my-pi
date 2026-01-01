@@ -51,6 +51,8 @@ export interface JobSnapshot {
 	id: string;
 	type: "bash" | "task" | "eval" | "message";
 	status: "running" | "completed" | "failed" | "cancelled";
+	/** A `cancelled` job whose own run reported the cancellation, so its owner is owed the notice. */
+	cancelledByRun?: boolean;
 	label: string;
 	/** What the job is for, in the model's words (a process job's `label` is its command line). */
 	intent?: string;
@@ -111,8 +113,11 @@ export interface JobSnapshot {
 	agentResults?: EvalHeldAgentResult[];
 }
 
-/** Outcome of cancelling one background job. */
-export type CancelStatus = "cancelled" | "not_found" | "already_completed";
+/**
+ * Outcome of cancelling one background job. `refused`: the job is bound to another conversation of the caller's name
+ * (another session instance), and a kill acts only on the caller's own conversation's jobs.
+ */
+export type CancelStatus = "cancelled" | "not_found" | "already_completed" | "refused";
 
 /** Cancellation outcome and its model-facing explanation. */
 export interface CancelOutcome {

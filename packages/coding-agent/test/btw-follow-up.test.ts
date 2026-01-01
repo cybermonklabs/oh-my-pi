@@ -9,7 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { type BtwHistoryRecord, BtwHistoryStore, getBtwTurns } from "@oh-my-pi/pi-coding-agent/session/btw-history";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { type SessionJournalView, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import * as atomicFile from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
@@ -77,7 +77,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function records(manager: SessionManager): Promise<readonly BtwHistoryRecord[]> {
+async function records(manager: SessionJournalView): Promise<readonly BtwHistoryRecord[]> {
 	const artifacts = manager.getArtifactsDir();
 	if (!artifacts) throw new Error("Expected persisted session artifacts");
 	return (await BtwHistoryStore.open(artifacts)).getRecords();

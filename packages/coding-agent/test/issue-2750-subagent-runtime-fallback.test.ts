@@ -132,14 +132,19 @@ describe("subagent runtime model resolution", () => {
 				if (!options?.model) throw new Error("Expected resolved model");
 				let activeModel = options.model;
 				let activeLevel: ThinkingLevel | undefined = level;
-				const recovery = new TurnRecovery({
-					model: () => activeModel,
-					thinkingLevel: () => activeLevel,
-					sessionManager: { getSessionId: () => "literal-model" },
-					settings: Settings.isolated({}),
-					modelRegistry: {},
-					configWarnings: [],
-				} as unknown as TurnRecoveryHost);
+				const journal = { getSessionId: () => "literal-model" } as unknown as SessionManager;
+				const recovery = new TurnRecovery(
+					{
+						model: () => activeModel,
+						thinkingLevel: () => activeLevel,
+						sessionManager: journal,
+						settings: Settings.isolated({}),
+						modelRegistry: {},
+						configWarnings: [],
+					} as unknown as TurnRecoveryHost,
+					{},
+					journal,
+				);
 				const session = createYieldingSession("none", async () => {
 					if (collide) {
 						// Same concatenated selector, different identity and reasoning.
@@ -194,19 +199,23 @@ describe("subagent runtime model resolution", () => {
 		let candidates: string[] = [];
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			if (!options?.settings || !options.sessionManager) throw new Error("Expected child settings and history");
-			const recovery = new TurnRecovery({
-				model: () => primary,
-				thinkingLevel: () => undefined,
-				sessionManager: options.sessionManager,
-				settings: options.settings,
-				modelRegistry: {
-					find: (provider: string, id: string) =>
-						[primary, fallback].find(m => m.provider === provider && m.id === id),
-					hasProvider: () => true,
-					getAvailable: () => [primary, fallback],
-				},
-				configWarnings: [],
-			} as unknown as TurnRecoveryHost);
+			const recovery = new TurnRecovery(
+				{
+					model: () => primary,
+					thinkingLevel: () => undefined,
+					sessionManager: options.sessionManager,
+					settings: options.settings,
+					modelRegistry: {
+						find: (provider: string, id: string) =>
+							[primary, fallback].find(m => m.provider === provider && m.id === id),
+						hasProvider: () => true,
+						getAvailable: () => [primary, fallback],
+					},
+					configWarnings: [],
+				} as unknown as TurnRecoveryHost,
+				{},
+				options.sessionManager,
+			);
 			return {
 				session: createYieldingSession("none", async () => {
 					const selector = "primary/bad-runtime-model";
@@ -1833,11 +1842,12 @@ describe("subagent runtime fallback on a real provider error", () => {
 			"retry.fallbackChains": { [NAMED]: [OTHER] },
 		});
 		await runNamedWorker("NamedChildParent", models, settings, { agentModel: [NAMED] });
+		const journal = {} as SessionManager;
 		const parent = new TurnRecovery(
 			{
 				model: () => named,
 				thinkingLevel: () => undefined,
-				sessionManager: {},
+				sessionManager: journal,
 				settings,
 				modelRegistry: {
 					find: (provider: string, id: string) => models.find(m => m.provider === provider && m.id === id),
@@ -1847,6 +1857,7 @@ describe("subagent runtime fallback on a real provider error", () => {
 				configWarnings: [],
 			} as unknown as TurnRecoveryHost,
 			{ deferFallbackChainValidation: true },
+			journal,
 		);
 		const candidates = parent
 			.retryFallbackChainKeys(NAMED)

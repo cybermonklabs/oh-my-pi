@@ -177,7 +177,7 @@ describe("AgentSession.branchFromBtw", () => {
 				return { content: ["The paid side answer."], usage: paidUsage, responseId: "paid-btw-reply" };
 			},
 		});
-		const manager = activeSession.sessionManager;
+		const manager = activeSession.sessionManager as SessionManager;
 		const now = Date.now();
 		const leafId = manager.appendMessage({ role: "user", content: "Seed.", timestamp: now });
 		activeSession.agent.replaceMessages(manager.buildSessionContext().messages);
@@ -287,10 +287,10 @@ describe("AgentSession.branchFromBtw", () => {
 		if (!advisor) throw new Error("Expected advisor agent to exist");
 		activeSession.sessionManager.appendMessage({ role: "user", content: "seed", timestamp: Date.now() });
 		await activeSession.sessionManager.flush();
-		const createBranchedSession = activeSession.sessionManager.createBranchedSession.bind(
-			activeSession.sessionManager,
-		);
-		vi.spyOn(activeSession.sessionManager, "createBranchedSession").mockImplementation(parentId => {
+		// createSession does not return its manager. The session's manager is the same object, so the cast reaches its writers.
+		const manager = activeSession.sessionManager as SessionManager;
+		const createBranchedSession = manager.createBranchedSession.bind(manager);
+		vi.spyOn(manager, "createBranchedSession").mockImplementation(parentId => {
 			const result = createBranchedSession(parentId);
 			const lateMessage = createBtwAssistant();
 			lateMessage.usage.cost.total = 9;

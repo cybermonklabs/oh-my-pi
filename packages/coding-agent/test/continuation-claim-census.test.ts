@@ -187,7 +187,7 @@ function recoveryFixture(messages: AgentMessage[] = []): { recovery: TurnRecover
 		shakeForRequestBodyReadTimeout: async () => false,
 		withBashBranchTransition: <T>(operation: () => T): T => operation(),
 	} as unknown as TurnRecoveryHost;
-	const recovery = new TurnRecovery(host);
+	const recovery = new TurnRecovery(host, {}, host.sessionManager as SessionManager);
 	built.recovery = recovery;
 	return { recovery, scheduled };
 }
