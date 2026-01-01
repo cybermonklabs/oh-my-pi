@@ -191,7 +191,7 @@ pub mod sys {
 	}
 
 	fn stat_field<T: FromStr>(pid: i32, index: usize) -> Option<T> {
-		stat_fields(&read_lossy(&format!("/proc/{pid}/stat"))?)?
+		stat_fields(&read_lossy(format!("/proc/{pid}/stat"))?)?
 			.nth(index)?
 			.parse()
 			.ok()
@@ -232,7 +232,7 @@ pub mod sys {
 }
 
 #[cfg(target_os = "linux")]
-mod proc_snapshot {
+mod platform {
 	use std::{collections::HashMap, fs, os::fd::AsFd, time::Duration};
 
 	use super::{CpuTimes, ProcessStatus, ThreadInfo, sys};
@@ -491,7 +491,7 @@ mod proc_snapshot {
 	}
 
 	fn read_stat(pid: i32) -> Option<Stat> {
-		parse_stat(&sys::read_lossy(&format!("/proc/{pid}/stat"))?)
+		parse_stat(&sys::read_lossy(format!("/proc/{pid}/stat"))?)
 	}
 
 	fn parse_stat(content: &str) -> Option<Stat> {
@@ -526,10 +526,10 @@ mod proc_snapshot {
 	/// zombie, or nobody waits for it, and it is being released
 	/// (`task_state_array` in fs/proc/array.c; `wait_task_zombie` and
 	/// `exit_notify` in kernel/exit.c). gVisor writes `X (dead)` for its dead
-	/// tasks too (pkg/sentry/kernel/task_sched.go). A leader that reads `Z`
+	/// tasks too (`pkg/sentry/kernel/task_sched.go`). A leader that reads `Z`
 	/// while the thread count is above one has not exited: another thread of
 	/// its process still runs (see `status`).
-	fn still_runs(stat: &Stat, start_time: u64) -> bool {
+	const fn still_runs(stat: &Stat, start_time: u64) -> bool {
 		stat.start_time == start_time
 			&& match stat.state {
 				'X' => false,
@@ -539,7 +539,7 @@ mod proc_snapshot {
 	}
 
 	fn status_ids(pid: i32, prefix: &str) -> Option<(u32, u32)> {
-		let content = sys::read_lossy(&format!("/proc/{pid}/status"))?;
+		let content = sys::read_lossy(format!("/proc/{pid}/status"))?;
 		let mut ids = content
 			.lines()
 			.find(|line| line.starts_with(prefix))?
@@ -577,7 +577,9 @@ mod proc_snapshot {
 		use super::{parse_stat, still_runs};
 
 		fn stat_line(state: &str) -> String {
-			format!("4242 (sleep) {state} 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0\n")
+			format!(
+				"4242 (sleep) {state} 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0\n"
+			)
 		}
 
 		/// A process read between its parent's wait and its release shows `X`
@@ -600,7 +602,8 @@ mod proc_snapshot {
 		fn a_zombie_leader_with_another_thread_still_runs() {
 			let runs = |state: &str, threads: u32| {
 				let line = format!(
-					"4242 (sleep) {state} 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 {threads} 0 987654 0 0\n"
+					"4242 (sleep) {state} 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 {threads} 0 \
+					 987654 0 0\n"
 				);
 				still_runs(&parse_stat(&line).expect("parses"), 987_654)
 			};
@@ -759,7 +762,7 @@ pub mod sys {
 }
 
 #[cfg(target_os = "macos")]
-mod proc_snapshot {
+mod platform {
 	use std::{
 		collections::HashMap,
 		ffi::CStr,
@@ -1622,7 +1625,7 @@ pub mod sys {
 }
 
 #[cfg(target_os = "windows")]
-mod proc_snapshot {
+mod platform {
 	use std::{
 		collections::HashMap,
 		os::windows::io::{AsRawHandle, HandleOrNull, OwnedHandle, RawHandle},
@@ -1975,7 +1978,7 @@ mod proc_snapshot {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-pub use proc_snapshot::{ProcInfo, threads_by_pid};
+pub use platform::{ProcInfo, threads_by_pid};
 
 /// The processes a signal must never reach: this one and its ancestors.
 ///
@@ -2069,7 +2072,11 @@ impl HostProcesses {
 	/// table to select its targets; this spares it a second).
 	pub(crate) fn resolve_in(all: &[ProcInfo]) -> Self {
 		let Ok(self_pid) = i32::try_from(std::process::id()) else {
-			return Self { pids: smallvec::SmallVec::new(), pgids: smallvec::SmallVec::new(), unread: None };
+			return Self {
+				pids:   smallvec::SmallVec::new(),
+				pgids:  smallvec::SmallVec::new(),
+				unread: None,
+			};
 		};
 		let lookup = |pid| {
 			all
@@ -2108,7 +2115,10 @@ impl HostProcesses {
 		let mut pgids = smallvec::SmallVec::new();
 		let mut unread = None;
 		let why = |error: Option<std::io::Error>| {
-			error.map_or_else(|| "it could not be read".to_owned(), |error| crate::host::strip_errno(&error))
+			error.map_or_else(
+				|| "it could not be read".to_owned(),
+				|error| crate::host::strip_errno(&error),
+			)
 		};
 
 		// We always protect ourselves, whether or not the snapshot lists us;
@@ -2288,13 +2298,22 @@ mod tests {
 		std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link).unwrap();
 		// The kernel names the process after the path it runs (`p\377q`);
 		// libtest wants a UTF-8 `argv[0]`.
-		let ran = std::os::unix::process::CommandExt::arg0(&mut std::process::Command::new(&link), "walk")
-			.args(["--ignored", "--exact", "proc_snapshot::tests::walk_from_a_process_named_p_377q"])
-			.env("PI_WALK_NAMED", "1")
-			.output()
-			.unwrap();
+		let ran =
+			std::os::unix::process::CommandExt::arg0(&mut std::process::Command::new(&link), "walk")
+				.args([
+					"--ignored",
+					"--exact",
+					"proc_snapshot::tests::walk_from_a_process_named_p_377q",
+				])
+				.env("PI_WALK_NAMED", "1")
+				.output()
+				.unwrap();
 		let said = String::from_utf8_lossy(&ran.stdout);
-		assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
+		assert!(
+			ran.status.success() && said.contains("1 passed"),
+			"{said}{}",
+			String::from_utf8_lossy(&ran.stderr)
+		);
 	}
 
 	/// Run by [`an_ancestor_whose_name_is_no_utf8_is_walked`] as a process
@@ -2337,14 +2356,19 @@ mod tests {
 			(12, "Cannot allocate memory"),
 			(5, "Input/output error"),
 		] {
-			let host = HostProcesses::walk(100, tree(&[(100, Some(42), Some(7), 50)]), |_| true, failing(errno));
+			let host = HostProcesses::walk(
+				100,
+				tree(&[(100, Some(42), Some(7), 50)]),
+				|_| true,
+				failing(errno),
+			);
 			assert_eq!(host.unread, Some((42, said.to_owned())), "errno {errno}");
 			assert!(host.blocks(4242), "errno {errno}: a signal went through above the unread parent");
 		}
 	}
 
 	/// No read fails: what `lookup` lacks raced, and reads now.
-	fn no_error(_pid: i32) -> Option<std::io::Error> {
+	const fn no_error(_pid: i32) -> Option<std::io::Error> {
 		None
 	}
 
@@ -2365,18 +2389,26 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let link = dir.path().join(std::ffi::OsStr::from_bytes(b"p\xffq"));
 		std::os::unix::fs::symlink(crate::host::on_path("sleep"), &link).unwrap();
-		let mut child = std::process::Command::new(&link).arg("600").spawn().unwrap();
+		let mut child = std::process::Command::new(&link)
+			.arg("600")
+			.spawn()
+			.unwrap();
 		let pid = i32::try_from(child.id()).unwrap();
 		// Until the exec named it.
 		while std::fs::read(format!("/proc/{pid}/comm")).ok().as_deref() != Some(b"p\xffq\n") {
 			std::thread::sleep(std::time::Duration::from_millis(10));
 		}
-		let found = ProcInfo::all().into_iter().find(|process| process.pid() == pid);
+		let found = ProcInfo::all()
+			.into_iter()
+			.find(|process| process.pid() == pid);
 		let start = super::sys::start_time(pid);
 		let _ = child.kill();
 		let _ = child.wait();
 		let found = found.expect("the process named p\\377q is in the snapshot");
-		assert_eq!((found.ppid(), start.is_some()), (Some(i32::try_from(std::process::id()).unwrap()), true));
+		assert_eq!(
+			(found.ppid(), start.is_some()),
+			(Some(i32::try_from(std::process::id()).unwrap()), true)
+		);
 	}
 
 	/// The threads of a process whose name is no UTF-8 are listed (`ps -M`):
@@ -2407,9 +2439,9 @@ mod tests {
 		let tasks = || std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, Iterator::count);
 		let all_named = || {
 			std::fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|entries| {
-				entries
-					.flatten()
-					.all(|task| std::fs::read(task.path().join("comm")).ok().as_deref() == Some(b"p\xffq\n"))
+				entries.flatten().all(|task| {
+					std::fs::read(task.path().join("comm")).ok().as_deref() == Some(b"p\xffq\n")
+				})
 			})
 		};
 		// Until the child has started its three threads (it makes `ready`
@@ -2423,7 +2455,9 @@ mod tests {
 			if std::time::Instant::now() >= deadline {
 				let _ = child.kill();
 				let _ = child.wait();
-				panic!("the process named p\\377q did not start its three threads, all named so, in 30 s");
+				panic!(
+					"the process named p\\377q did not start its three threads, all named so, in 30 s"
+				);
 			}
 			std::thread::sleep(std::time::Duration::from_millis(10));
 		}
@@ -2436,7 +2470,10 @@ mod tests {
 		let after = tasks();
 		let _ = child.kill();
 		let _ = child.wait();
-		assert_eq!(before, after, "the threads of the process named p\\377q changed while they were listed");
+		assert_eq!(
+			before, after,
+			"the threads of the process named p\\377q changed while they were listed"
+		);
 		assert_eq!(listed, Some(before), "the threads listed of the process named p\\377q");
 	}
 
@@ -2454,7 +2491,7 @@ mod tests {
 		};
 		// SAFETY: PR_SET_NAME reads the NUL-terminated name passed; it names
 		// the calling thread only.
-		unsafe { libc::prctl(libc::PR_SET_NAME, b"p\xffq\0".as_ptr()) };
+		unsafe { libc::prctl(libc::PR_SET_NAME, c"p\xffq".as_ptr()) };
 		for _ in 0..3 {
 			std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_secs(600)));
 		}
@@ -2525,10 +2562,18 @@ mod tests {
 	/// are ours. So too when our own entry was not read.
 	#[test]
 	fn an_unread_parent_we_can_signal_refuses_every_signal() {
-		let host = HostProcesses::walk(100, tree(&[(100, Some(42), Some(7), 50)]), |pid| pid == 42, failing(24));
+		let host = HostProcesses::walk(
+			100,
+			tree(&[(100, Some(42), Some(7), 50)]),
+			|pid| pid == 42,
+			failing(24),
+		);
 		let unread = host.unread.as_ref().map(|(pid, _)| *pid);
 		assert_eq!((host.pids.as_slice(), unread), (&[100][..], Some(42)));
-		assert!(host.blocks(4242) && host.blocks(-4242), "a signal went through above an unread ancestor");
+		assert!(
+			host.blocks(4242) && host.blocks(-4242),
+			"a signal went through above an unread ancestor"
+		);
 		assert!(host.protects(100) && !host.protects(4242));
 		let host = HostProcesses::walk(100, tree(&[]), |_| true, failing(24));
 		let unread = host.unread.as_ref().map(|(pid, _)| *pid);
@@ -2537,7 +2582,7 @@ mod tests {
 	}
 
 	/// No pid is signalable: every missing one is gone.
-	fn gone(_pid: i32) -> bool {
+	const fn gone(_pid: i32) -> bool {
 		false
 	}
 
