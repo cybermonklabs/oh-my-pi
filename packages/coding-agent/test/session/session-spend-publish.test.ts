@@ -1622,41 +1622,51 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 	it(
 		"marks a journal no copier could write, and leaves one the second copier recovered as its own copy",
 		async () => {
-			using temp = TempDir.createSync("@omp-spend-cpthrew-");
-			const storage = new FileSessionStorage();
-			const sourceSession = path.join(temp.path(), "src.jsonl");
-			const destSession = path.join(temp.path(), "dst.jsonl");
-			await publishJournal(storage, sourceSession, "rootaaaa", 0.5);
-			await publishJournal(storage, destSession, "rootbbbb", 0.5);
-			const from = path.join(temp.path(), "src");
-			await publishJournal(storage, path.join(from, "One.jsonl"), "srconeee", 3);
-			await publishJournal(storage, path.join(from, "Two.jsonl"), "srctwooo", 1.5);
 			// The tree copy throws before it reaches any journal. On file storage the transcript copy runs after it
 			// and copies the journals itself, so a mark made at the throw would put a placeholder where that copy
 			// was about to put the journal, and it never replaces a file already there: the mark would cause the
-			// very loss it reports. Here it copies `One` and cannot write `Two`.
-			const two = path.join(temp.path(), "dst", "Two.jsonl");
-			const realCp = fs.promises.cp;
-			const cp = spyOn(fs.promises, "cp").mockImplementation((async () => {
-				throw Object.assign(new Error("EIO: injected copy failure"), { code: "EIO" });
-			}) as typeof realCp);
-			const write = storage.writeLinesAtomic.bind(storage);
-			const writeSpy = spyOn(storage, "writeLinesAtomic").mockImplementation(async (file, lines, options) => {
-				if (file === two) throw Object.assign(new Error("ENOSPC: injected create failure"), { code: "ENOSPC" });
-				await write(file, lines, options);
-			});
-			try {
-				await copySessionArtifacts(sourceSession, destSession, storage);
-			} finally {
-				cp.mockRestore();
-				writeSpy.mockRestore();
+			// very loss it reports. Here it cannot write one journal and copies the other. Each journal is the lost
+			// one once: the transcript copy takes them in the order the directory lists them, which is the
+			// filesystem's (ext4 lists by name hash), and a copy that stopped at the lost journal kept the other
+			// only where the directory listed the lost one last.
+			for (const [lost, kept, keptCost] of [
+				["Two.jsonl", "One.jsonl", 3],
+				["One.jsonl", "Two.jsonl", 1.5],
+			] as Array<[lost: string, kept: string, keptCost: number]>) {
+				using temp = TempDir.createSync("@omp-spend-cpthrew-");
+				const storage = new FileSessionStorage();
+				const sourceSession = path.join(temp.path(), "src.jsonl");
+				const destSession = path.join(temp.path(), "dst.jsonl");
+				await publishJournal(storage, sourceSession, "rootaaaa", 0.5);
+				await publishJournal(storage, destSession, "rootbbbb", 0.5);
+				const from = path.join(temp.path(), "src");
+				await publishJournal(storage, path.join(from, "One.jsonl"), "srconeee", 3);
+				await publishJournal(storage, path.join(from, "Two.jsonl"), "srctwooo", 1.5);
+				const lostTarget = path.join(temp.path(), "dst", lost);
+				const realCp = fs.promises.cp;
+				const cp = spyOn(fs.promises, "cp").mockImplementation((async () => {
+					throw Object.assign(new Error("EIO: injected copy failure"), { code: "EIO" });
+				}) as typeof realCp);
+				const write = storage.writeLinesAtomic.bind(storage);
+				const writeSpy = spyOn(storage, "writeLinesAtomic").mockImplementation(async (file, lines, options) => {
+					if (file === lostTarget) {
+						throw Object.assign(new Error("ENOSPC: injected create failure"), { code: "ENOSPC" });
+					}
+					await write(file, lines, options);
+				});
+				try {
+					await copySessionArtifacts(sourceSession, destSession, storage);
+				} finally {
+					cp.mockRestore();
+					writeSpy.mockRestore();
+				}
+				// Per journal: the one the second copier recovered is a real copy with its own bytes; the one no
+				// copier wrote is an empty journal that reads unknown, named by walking the source itself.
+				const byJournal = await spendByJournal(storage, path.join(temp.path(), "dst"));
+				expect({ lost, keptOwnBytes: byJournal[kept]?.ownBytes }).toEqual({ lost, keptOwnBytes: keptCost });
+				expect(["unknown", keptCost]).toContain(byJournal[kept]?.read);
+				expect(byJournal[lost]).toEqual({ read: "unknown", ownBytes: 0 });
 			}
-			// Per journal: the one the second copier recovered is a real copy with its own bytes; the one no copier
-			// wrote is an empty journal that reads unknown, named by walking the source itself.
-			const byJournal = await spendByJournal(storage, path.join(temp.path(), "dst"));
-			expect(byJournal["One.jsonl"]?.ownBytes).toBe(3);
-			expect(["unknown", 3]).toContain(byJournal["One.jsonl"]?.read);
-			expect(byJournal["Two.jsonl"]).toEqual({ read: "unknown", ownBytes: 0 });
 		},
 		TIMEOUT,
 	);

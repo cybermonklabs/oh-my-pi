@@ -12,10 +12,11 @@
  * native content its request replays. The latest answer that figure adds to
  * the provider usage counts as the active model's request replays it.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { cloneJsonTree } from "@oh-my-pi/pi-utils";
-import { Agent, type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { Agent, type AgentMessage, Tokenizer, tokenizerCountingKey } from "@oh-my-pi/pi-agent-core";
+import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
+import type { AssistantMessage, ImageContent, Model, ProviderSessionState, UserMessage } from "@oh-my-pi/pi-ai";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -92,13 +93,17 @@ function maintenance(
 		providerSessionState?: Map<string, ProviderSessionState>;
 		sessionManager?: SessionManager;
 		imagePlaceholder?: (model: Model) => string | undefined;
+		/** The session's agent, when a test changes its history; built over `messages` when omitted. */
+		agent?: Agent;
 	} = {},
 ): SessionMaintenance {
 	const activeModel = options.activeModel ?? active;
-	const agent = new Agent({
-		initialState: { model: activeModel, systemPrompt: [], tools: [], messages },
-		imagePlaceholder: options.imagePlaceholder,
-	});
+	const agent =
+		options.agent ??
+		new Agent({
+			initialState: { model: activeModel, systemPrompt: [], tools: [], messages },
+			imagePlaceholder: options.imagePlaceholder,
+		});
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
 	// The tracker reads no model registry for the context figure.
 	const stats = options.tracked
@@ -631,5 +636,130 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		expect(maintenance(retained, options).contextFitsModel(sonnet)).toBe(false);
 		// Control: a candidate on another provider is not sent the blocks, so the same window holds the rest.
 		expect(maintenance(retained, options).contextFitsModel(candidate)).toBe(true);
+	});
+
+	// Each model call asks whether a rate limit has another route (`TurnRecovery.hasRateLimitFallback`), which judges
+	// every fallback candidate's fit: settled history is counted once per candidate, not once per check.
+	describe("a candidate that counts unlike the active model", () => {
+		const settled = "settled history ".repeat(500);
+		const history = (): AgentMessage[] => [
+			{ role: "user", content: settled, timestamp: 0 },
+			codexTurn("Answer.", 1),
+			{ role: "user", content: "And then?", timestamp: 2 },
+		];
+		// Another encoding than the active codex model's, so the check counts with the candidate's own tokenizer.
+		const claudeCandidate = () => ({ ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 200_000 });
+		/** How many times `checks` counted the settled message's text. */
+		const settledCounts = (checks: () => void): number => {
+			const counted = spyOn(Tokenizer.prototype, "countTokens");
+			try {
+				checks();
+				return counted.mock.calls.filter(([text]) => (Array.isArray(text) ? text : [text]).includes(settled))
+					.length;
+			} finally {
+				counted.mockRestore();
+			}
+		};
+
+		it("counts its settled history once across fit checks", () => {
+			const claude = claudeCandidate();
+			const m = maintenance(history());
+			expect(
+				settledCounts(() => {
+					for (let check = 0; check < 3; check++) expect(m.contextFitsModel(claude)).toBe(true);
+				}),
+			).toBe(1);
+		});
+
+		// Another model's thinking, which a model router is sent none of (`dropsForeignThinking`): about 4,000 tokens.
+		const foreignThinkingTurn = (): AssistantMessage => ({
+			...codexTurn("Answer.", 1),
+			content: [
+				{ type: "thinking", thinking: "t".repeat(16_000) },
+				{ type: "text", text: "Answer." },
+			],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			providerPayload: undefined,
+		});
+		// Set in place where no serialization of the model sees it: a tokenizer reads it when built.
+		const routeInPlace = (model: Model) => {
+			if (!model.compat) throw new Error("Expected the model's compat");
+			Object.defineProperty(model.compat, "modelRouter", { value: true, enumerable: false });
+		};
+
+		it("judges the fit again when the model changes in place what its tokenizer counts", () => {
+			// The candidate's budget holds the foreign turn only when it drops the thinking.
+			const router: Model<"openai-codex-responses"> = {
+				...candidate,
+				compat: { ...candidate.compat },
+				contextWindow: windowFor(2_000),
+			};
+			const m = maintenance([
+				{ role: "user", content: "Question?", timestamp: 0 },
+				foreignThinkingTurn(),
+				{ role: "user", content: "And then?", timestamp: 2 },
+			]);
+			expect(m.contextFitsModel(router)).toBe(false);
+			routeInPlace(router);
+			expect(m.contextFitsModel(router)).toBe(true);
+		});
+
+		it("has the agent's own tokenizer follow a foreign-thinking policy its model changes in place", () => {
+			const router: Model<"openai-codex-responses"> = { ...candidate, compat: { ...candidate.compat } };
+			const turn = foreignThinkingTurn();
+			const agent = new Agent({ initialState: { model: router, systemPrompt: [], tools: [], messages: [turn] } });
+			const before = agent.tokenizer.countMessage(turn);
+			routeInPlace(router);
+			const after = agent.tokenizer.countMessage(turn);
+			expect(after).toBeLessThan(before);
+			expect(after).toBe(new Tokenizer(router).countMessage(turn));
+		});
+
+		it("keeps model identities apart in the counting key", () => {
+			const first = { ...candidate, provider: "custom\0segment", id: "leaf" };
+			const second = { ...candidate, provider: "custom", id: "segment\0leaf" };
+			expect(tokenizerCountingKey(first)).not.toBe(tokenizerCountingKey(second));
+		});
+
+		it("counts its history again after the agent replaces the history", () => {
+			const claude = claudeCandidate();
+			const messages = history();
+			const agent = new Agent({ initialState: { model: active, systemPrompt: [], tools: [], messages } });
+			const m = maintenance(messages, { agent });
+			expect(
+				settledCounts(() => {
+					expect(m.contextFitsModel(claude)).toBe(true);
+					// A compaction installs a new array; the agent's own tokenizer forgets what it drops.
+					agent.replaceMessages(agent.state.messages);
+					expect(m.contextFitsModel(claude)).toBe(true);
+				}),
+			).toBe(2);
+		});
+
+		it("counts its history again after the session clears the conversation caches", () => {
+			const claude = claudeCandidate();
+			const m = maintenance(history());
+			expect(
+				settledCounts(() => {
+					expect(m.contextFitsModel(claude)).toBe(true);
+					// `/clear` and `/new` empty the agent's array in place, then the session drops what counted it.
+					m.clearConversationCaches();
+					expect(m.contextFitsModel(claude)).toBe(true);
+				}),
+			).toBe(2);
+		});
+
+		it("recounts a message its owner rewrote in place", () => {
+			const message: UserMessage = { role: "user", content: "Short question?", timestamp: 0 };
+			const claude = { ...claudeCandidate(), contextWindow: 2_000 };
+			const m = maintenance([message]);
+			expect(m.contextFitsModel(claude)).toBe(true);
+			// About 4,000 tokens in place, under the same identity, as a prune or shake rewrites a message.
+			message.content = "x".repeat(16_000);
+			invalidateMessageCache(message);
+			expect(m.contextFitsModel(claude)).toBe(false);
+		});
 	});
 });

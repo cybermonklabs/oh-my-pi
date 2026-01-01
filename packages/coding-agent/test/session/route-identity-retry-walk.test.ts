@@ -338,6 +338,57 @@ describe("the retry walk compares a route with the API", () => {
 		});
 	});
 
+	it("rechecks a cached fallback after setModelResolver moves it to another API", async () => {
+		const agent = new Agent({ initialState: { model: RESPONSES } });
+		const { recovery, registry } = await recoveryFor({
+			serving: RESPONSES,
+			requested: RESPONSES,
+			chains: { [`${RESPONSES.provider}/${RESPONSES.id}`]: [FALLBACK_SELECTOR] },
+			resolver: model => agent.resolveModel(model),
+		});
+		const fallbackRoute = () => {
+			const candidate = recovery.routeCandidates(RESPONSES).find(row => row.model.id === FALLBACK.id);
+			if (!candidate) throw new Error("Expected a fallback candidate");
+			return servingRouteKey(candidate.serving ?? candidate.model);
+		};
+		const available = registry.getAvailable();
+		const sameSelector = { ...FALLBACK, api: "openai-completions" } as Model;
+		expect(formatModelStringWithRouting(sameSelector)).toBe(formatModelStringWithRouting(FALLBACK));
+		expect(servingRouteKey(sameSelector)).not.toBe(servingRouteKey(FALLBACK));
+		expect(fallbackRoute()).toBe(servingRouteKey(FALLBACK));
+		agent.setModelResolver(model => (model.id === FALLBACK.id ? sameSelector : model));
+		expect(agent.resolveModel(FALLBACK).api).toBe(sameSelector.api);
+		expect(registry.getAvailable().find(model => model.id === FALLBACK.id)).toBe(
+			available.find(model => model.id === FALLBACK.id),
+		);
+		expect(fallbackRoute()).toBe(servingRouteKey(sameSelector));
+	});
+
+	it("chooses the fallback after it moves off its cooling API without a selector change", async () => {
+		const agent = new Agent({ initialState: { model: RESPONSES } });
+		const { recovery, router } = await recoveryFor({
+			serving: RESPONSES,
+			requested: RESPONSES,
+			chains: { [`${RESPONSES.provider}/${RESPONSES.id}`]: [FALLBACK_SELECTOR] },
+			resolver: model => agent.resolveModel(model),
+			settings: { "retry.maxDelayMs": 100 },
+		});
+		const newApi = { ...FALLBACK, api: "openai-completions" } as Model;
+		const choose = () => router.chooseNow(recovery.routeRequest(RESPONSES));
+		expect(formatModelStringWithRouting(newApi)).toBe(formatModelStringWithRouting(FALLBACK));
+		expect(choose().kind).toBe("model");
+		router.recordFailure(RESPONSES, { cause: "error", retryAfterMs: 60_000 });
+		router.recordFailure(FALLBACK, { cause: "error", retryAfterMs: 60_000 });
+		expect(choose().kind).toBe("blocked");
+		expect(router.cooldown(newApi)).toBeUndefined();
+		agent.setModelResolver(model => (model.id === FALLBACK.id ? newApi : model));
+		const answer = choose();
+		expect(answer.kind).toBe("model");
+		if (answer.kind === "model") {
+			expect(servingRouteKey(answer.candidate.serving ?? answer.candidate.model)).toBe(servingRouteKey(newApi));
+		}
+	});
+
 	describe("a failure on the route the requested model left", () => {
 		it.each([
 			{ left: "no retry is left", maxRetries: 0 },

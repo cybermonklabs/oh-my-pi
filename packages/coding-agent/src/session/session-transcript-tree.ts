@@ -112,6 +112,9 @@ function treePlacements(
  * what {@link treePlacements} selects. A key-indexed storage passes `*` so
  * the session's draft row goes too. A file already at the destination wins
  * unless it is an empty journal that the copy can fill with a guarded write.
+ * A transcript that cannot be copied does not stop the others: each one is
+ * tried, so a failure loses that transcript alone, whatever order the storage
+ * lists the tree in, and the failures are thrown once all were tried.
  * Returns the files it copied.
  */
 export async function copyTranscriptTree(
@@ -125,12 +128,23 @@ export async function copyTranscriptTree(
 	// loaded its view; a tree copy that missed them would drop children. It
 	// reads every tree the copy selects from and the destination's.
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
+	const failures: unknown[] = [];
 	for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
-		const placed = (await storage.exists(to))
-			? to.endsWith(".jsonl") && (await copyTranscriptIfSize(storage, from, to, 0))
-			: await copyTranscriptIfSize(storage, from, to, null);
-		if (!placed) continue;
-		copied.push({ from, to });
+		try {
+			const placed = (await storage.exists(to))
+				? to.endsWith(".jsonl") && (await copyTranscriptIfSize(storage, from, to, 0))
+				: await copyTranscriptIfSize(storage, from, to, null);
+			if (placed) copied.push({ from, to });
+		} catch (err) {
+			failures.push(err);
+		}
+	}
+	if (failures.length === 1) throw failures[0];
+	if (failures.length > 1) {
+		throw new AggregateError(
+			failures,
+			`${failures.length} transcripts were not copied: ${failures.map(err => toError(err).message).join("; ")}`,
+		);
 	}
 	return copied;
 }

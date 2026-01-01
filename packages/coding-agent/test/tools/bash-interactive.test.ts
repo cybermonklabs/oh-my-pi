@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -11,9 +12,12 @@ import { PtySession } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal";
 import {
+	BELOW_TOOL_NICE,
 	BELOW_TOOL_SCORE,
 	BELOW_TOOL_SCORE_TIMEOUT_MS,
 	belowToolScore,
+	SHELL_AND_CHILD_NICE,
+	threadNices,
 } from "../../../utils/test/helpers/tool-process";
 
 type InteractiveUi = Pick<NonNullable<AgentToolContext["ui"]>, "custom">;
@@ -138,8 +142,11 @@ describe("runInteractiveBashPty", () => {
 		BELOW_TOOL_SCORE_TIMEOUT_MS,
 	);
 
-	/** `true` as a pty call of a shell whose file is `body`; that file and the call's outcome. */
-	async function runInShell(body: string): Promise<{ shell: string; outcome: string }> {
+	/** `command` as a pty call of a shell whose file is `body`; that file, the call's outcome, and its output. */
+	async function runInShell(
+		body: string,
+		command = "true",
+	): Promise<{ shell: string; outcome: string; output: string }> {
 		const shell = path.join(tempDir.path(), "bash");
 		fs.writeFileSync(shell, body, { mode: 0o700 });
 		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
@@ -149,12 +156,30 @@ describe("runInteractiveBashPty", () => {
 			prefix: undefined,
 		});
 		const result = await runInteractiveBashPty(headlessUi(), {
-			command: "true",
+			command,
 			cwd: tempDir.path(),
 			timeoutMs: 15_000,
 		});
-		return { shell, outcome: result.exitCode === undefined ? result.output.trim() : `ran: ${result.exitCode}` };
+		const outcome = result.exitCode === undefined ? result.output.trim() : `ran: ${result.exitCode}`;
+		return { shell, outcome, output: result.output };
 	}
+
+	// Failure mode: the shell a pty call starts, a child it starts before it reaches the command (as its login files
+	// do), or the command's child runs at Oh My Pi's nice value, so their threads take CPU from Oh My Pi's own; or
+	// the spawn changes the nice value of a thread of Oh My Pi. The shell's file starts that child first.
+	it.skipIf(ptyUnavailable || !BELOW_TOOL_NICE)(
+		"starts the shell, a child of its startup, and the command's child at nice 19, not the host",
+		async () => {
+			const before = os.getPriority();
+			const { outcome, output } = await runInShell(
+				"#!/bin/sh\n/usr/bin/cut -d' ' -f19 /proc/self/stat\nexec /bin/sh -c \"$2\"\n",
+				SHELL_AND_CHILD_NICE,
+			);
+			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
+			expect(outcome).toBe("ran: 0");
+			expect(output.trim()).toBe("19\n19\n19");
+		},
+	);
 
 	// Failure mode: a shell that cannot start (a script whose `#!` interpreter is missing, a file without
 	// `#!` that the kernel cannot load) is reported as a command that ran and exited 127, or runs as shell
