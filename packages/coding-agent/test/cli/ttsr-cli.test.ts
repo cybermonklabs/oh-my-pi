@@ -56,7 +56,7 @@ function captureStreams(): void {
 function restoreStreams(): void {
 	process.stdout.write = originalStdoutWrite;
 	process.exit = originalExit;
-	process.exitCode = originalExitCode;
+	process.exitCode = originalExitCode ?? 0;
 }
 
 async function run(args: TtsrCommandArgs): Promise<void> {

@@ -17,6 +17,8 @@ import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob
 import {
 	IndexedSessionStorage,
 	SessionAppendBatchRolledBackError,
+	type SessionOpenAttempt,
+	type SessionOpenRefusal,
 	type SessionStorageBackend,
 	type SessionStorageBackendScope,
 	type SessionStorageChunk,
@@ -32,14 +34,19 @@ import { decodeSpendSummary, encodeSpendSummary, type SessionSpend } from "./ses
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
 	canonicalSessionIdPrefixEnd,
+	driverText,
 	isCanonicalSessionIdPrefix,
+	isSessionStoreOutage,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
+	readClientArray,
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
+	SessionClaimRefusedError,
 	SessionLeaseLostError,
 	SessionReadConflictError,
+	SqlDriverError,
 	type SessionStorage,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
@@ -139,8 +146,9 @@ export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	 */
 	reserve?(): Promise<SqlSessionStorageReservedConnection>;
 	/**
-	 * `Bun.SQL` exposes the parsed connection options here. We only consult
-	 * `adapter` to pick the dialect; the field is typed as
+	 * `Bun.SQL` exposes the parsed connection options here. The store reads
+	 * `adapter` to pick the dialect, `filename` on SQLite and `max` (the pool
+	 * width), each through its client boundary; `adapter` is typed as
 	 * `string | undefined` so the real `Bun.SQL` instance type slots in
 	 * without casting (it reports `string | undefined` across adapters).
 	 */
@@ -700,8 +708,6 @@ interface DialectQueries {
 	sessionRowsOf: ((count: number) => Statement) | undefined;
 	/** MySQL and SQLite: the columns of a table's primary key, in key order (PostgreSQL: {@link PG_PRIMARY_KEY}). */
 	primaryKey: Statement | undefined;
-	/** MySQL: statements that change no row and need, each, one privilege the store's writes need on the blob and reference tables. */
-	privilegeProbes: Array<{ table: string; privilege: string; probe: Statement }>;
 	/** The lease table's statements: PostgreSQL and MySQL only; a SQLite claim is an OS lock. */
 	lease: LeaseQueries | undefined;
 	/** The id table's statements. */
@@ -814,8 +820,6 @@ interface IdQueries {
 	byPrefixFrom: Statement;
 	/** MySQL and SQLite: the names of the indexes of `@table` led by `session_id` (PostgreSQL: {@link PG_SID_INDEXES}). */
 	sidIndexes: Statement | undefined;
-	/** MySQL: statements that change no row and need, each, one privilege the id row rule needs on the table. */
-	privilegeProbes: Array<{ table: string; privilege: string; probe: Statement }>;
 }
 
 /**
@@ -947,6 +951,10 @@ interface LeaseQueries {
 	 * reads {@link heldBy} as well, as MySQL's always has.
 	 */
 	heartbeat(count: number): Statement;
+	/**
+	 * The `session_id` of each row among `@sid0` … whose holder is one of `@hld0` …: the beat's read of the claims the
+	 * database still holds, and with one of each the read that confirms a claim whose outcome was unknown.
+	 */
 	heldBy(count: number): Statement;
 	release: Statement;
 	/**
@@ -1226,8 +1234,8 @@ interface ContentRow extends TitleColumns, SizeRow {
 interface SliceRow extends TitleColumns, SizeRow {
 	kind: number | string;
 	start_offset: number | bigint | string;
-	head: Uint8Array | null;
-	tail: Uint8Array | null;
+	head: ArrayBufferView | null;
+	tail: ArrayBufferView | null;
 }
 
 /** `readHeads` row: kind 0 is a session row, with its title, kind 1 a part in its head window. */
@@ -1235,7 +1243,7 @@ interface HeadRow extends TitleColumns, SizeRow {
 	kind: number | string;
 	path: string;
 	start_offset: number | bigint | string;
-	head: Uint8Array | null;
+	head: ArrayBufferView | null;
 }
 
 /** `readFrom` row: kind 0 is the session row (with its size and title), kind 1 a part covering the window. */
@@ -1243,7 +1251,7 @@ interface ReadFromRow extends TitleColumns {
 	kind: number | string;
 	start_offset: number | bigint | string;
 	byte_len: number | bigint | string | null;
-	bytes: Uint8Array | null;
+	bytes: ArrayBufferView | null;
 }
 
 /**
@@ -1257,7 +1265,7 @@ interface ReadFromRow extends TitleColumns {
 interface ChunksStartRow extends TitleColumns {
 	byte_len: number | bigint | string | null;
 	content_len: number | bigint | string;
-	head: Uint8Array | null;
+	head: ArrayBufferView | null;
 	first_part: number | bigint | string;
 	first_id: number | string | null;
 	/** MySQL: the start of the session's last part (see `DialectQueries.readChunksStart`), null when there is none. */
@@ -1274,7 +1282,7 @@ interface ChunksStartRow extends TitleColumns {
 interface PartRow {
 	start_offset: number | bigint | string;
 	content: string | null;
-	cut?: Uint8Array | null;
+	cut?: ArrayBufferView | null;
 }
 
 /** `stagedBytes` row. */
@@ -1341,14 +1349,14 @@ interface ChunksPass {
 /** `selectBlobs` row. */
 interface BlobRow {
 	sha256: string;
-	content: Uint8Array;
+	content: ArrayBufferView;
 	byte_len: number | bigint | string;
 }
 
 /** `blobDigests` row. */
 interface BlobDigestRow {
 	sha256: string;
-	digest: string | Uint8Array;
+	digest: string | ArrayBufferView;
 }
 
 /** A row with only a hash column. */
@@ -1623,7 +1631,7 @@ const STORE_RE = /^[0-9a-f]{16}$/;
  * logged. Where the store calls one of its own helpers in another module, the call site wraps what it catches
  * in this, because the call site is what knows whose error it is.
  */
-class StoreError extends Error {
+export class StoreError extends Error {
 	constructor(
 		message: string,
 		readonly reason?: StoreErrorReason,
@@ -1679,6 +1687,24 @@ async function retryLockRefusals<T>(boundMs: number, attempt: (deadline: number)
 class FenceLockRefused extends StoreError {
 	constructor(readonly refusal: unknown) {
 		super("SqlSessionStorage: a fence's lock read was refused within its bound", undefined, { cause: refusal });
+	}
+}
+
+/**
+ * A claim statement whose outcome is unknown (its write was sent and its connection ended before the answer), and
+ * whose confirming read failed too (see `SqlSessionStorageBackend.#confirmClaim`): the claim is not held, and its
+ * release deletes by its holder token whatever the statement may have left. Its `cause` is the claim statement's
+ * error, whose codes the refusal names; never leaves the store.
+ */
+class ClaimUnconfirmedError extends StoreError {
+	constructor(
+		claimError: unknown,
+		readonly confirmError: unknown,
+	) {
+		super("SqlSessionStorage: a claim whose outcome is unknown could not be confirmed", undefined, {
+			cause: claimError,
+		});
+		this.name = "ClaimUnconfirmedError";
 	}
 }
 
@@ -1924,6 +1950,17 @@ const MYSQL_PACKET_HEADROOM = 1024 * 1024;
  */
 const BLOB_PARTS_PATH = BLOB_PREFIX;
 const SCHEMA_DOCS = 'docs/session.md ("SQL session storage")';
+/** How the CLI opens the store with `createTable: false`, which a refusal to make a table names beside the option. */
+const CREATE_TABLE_OFF = "OMP_SESSION_SQL_CREATE_TABLE=0";
+/** `table a`, or `tables a, b and c` (for `noun` "table"): the tables or columns a refusal names. */
+function nameList(noun: string, names: readonly string[]): string {
+	if (names.length <= 1) return `${noun} ${names.join("")}`;
+	return `${noun}s ${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+/** `a`, `a and b`, or `a, b and c`: words a refusal lists, such as the privileges a login lacks. */
+function andList(words: readonly string[]): string {
+	return words.length <= 1 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
+}
 /** How long a SQLite connection waits for another process's write lock, when the client sets no wait itself. */
 const SQLITE_BUSY_TIMEOUT_MS = 5000;
 /** Attempts per write the database rolls back so that it can run again (see {@link isRetryableConflict}). */
@@ -2214,8 +2251,9 @@ type PgOperation =
 /**
  * The lease steps among {@link PgOperation}. Their logs name a failure by its codes and never by a message the
  * store did not write; {@link PG_REPAIR_WARNING} fires inside `#postgres`, which every lease step routes
- * through, so it keeps its message for every other operation and drops it for these. A release does reach it:
- * a `42501` there answered with four of those warnings, each carrying the driver's text.
+ * through, so it keeps its `sqlstate` and `message` pair for every other operation and drops it for these. A
+ * release does reach it: a `42501` there answered with four of those warnings. The message an operation keeps is
+ * a held client error's (see {@link heldErrorsClient}): the driver's codes, never its text.
  */
 const PG_LEASE_OPERATIONS: Partial<Record<PgOperation, true>> = {
 	claim: true,
@@ -2282,7 +2320,7 @@ function readOnlyRefusal(): StoreError {
 function pgCancelReason(error: Error, sqlstate: string | undefined): StoreErrorReason | undefined {
 	if (sqlstate === "25P04") return "transaction-timeout";
 	if (sqlstate !== "57014" && sqlstate !== "40001") return undefined;
-	const message = error.message.trim();
+	const message = driverText(error).trim();
 	for (const [pattern, reason] of PG_CANCEL_MESSAGES) if (pattern.test(message)) return reason;
 	return sqlstate === "57014" ? "cancelled" : undefined;
 }
@@ -2324,21 +2362,19 @@ function storeErrorFields(error: unknown): {
 	return { ...fields, reason: ours.reason ?? fields.reason, message: ours.message };
 }
 /**
- * What a lease fence's refusal hands its caller as the cause: the SQLSTATE and the driver code, which recovery
- * reads (`isPostgresLeaseFenceTimeout` matches `cause.errno === "55P03"`), and none of the driver's text. The
- * outer message is the store's own, but a consumer that prints a cause chain renders the inner one, and
- * `Bun.inspect()` does.
+ * What a lease fence's refusal hands its caller as the cause: the held client error itself (see
+ * {@link heldErrorsClient}; the same object, as every client error reaches the store held). It keeps the SQLSTATE
+ * and the driver code, which recovery reads (`isPostgresLeaseFenceTimeout` matches `cause.errno === "55P03"`), and
+ * the driver's own error as its `driverError`, which no message, `Bun.inspect()` or log line prints. The outer
+ * message is the store's own, but a consumer that prints a cause chain renders the inner one, and `Bun.inspect()`
+ * does: that one names the codes alone.
  */
 function leaseFenceCause(error: unknown): Error {
-	const { sqlstate, code } = storeErrorFields(error);
-	return Object.assign(new Error(""), {
-		...(sqlstate !== null ? { errno: sqlstate } : {}),
-		...(code !== null ? { code } : {}),
-	});
+	return SqlDriverError.of(error);
 }
 /** Whether `error` is {@link PG_READ_ONLY_CHECK}'s refusal. */
 function isPgReadOnlyRefusal(error: unknown): boolean {
-	return pgSqlstate(error) === "22P02" && error instanceof Error && error.message.includes(PG_READ_ONLY_MARK);
+	return pgSqlstate(error) === "22P02" && error instanceof Error && driverText(error).includes(PG_READ_ONLY_MARK);
 }
 /**
  * What a failure leaves of a PostgreSQL transaction of the store (see
@@ -2455,9 +2491,13 @@ function isPrivateSqliteDatabase(filename: unknown): boolean {
  * busy wait only ever waits on other processes. Private databases
  * ({@link isPrivateSqliteDatabase}), and wrappers that hide
  * `options.filename`, queue per client object.
+ *
+ * `filename` is that field as the store read it, through its client boundary
+ * (see `heldErrorsClient`). `client` is the raw client, and only a key here:
+ * the queue of a client object is found by its identity, so stores that share
+ * one client share it, and nothing of the client is read or called.
  */
-function sqliteQueue(client: SqlSessionStorageClient): SqliteQueue {
-	const filename = client.options.filename;
+function sqliteQueue(client: SqlSessionStorageClient, filename: unknown): SqliteQueue {
 	if (typeof filename !== "string" || isPrivateSqliteDatabase(filename)) {
 		let queue = sqliteClientQueues.get(client);
 		if (!queue) {
@@ -2509,7 +2549,10 @@ function sqliteWriteSlot(path: string): number {
 /** {@link SqliteWrites} by client: a store has one client, and stores that share a client share its connection. */
 const sqliteClientWrites = new WeakMap<SqlSessionStorageClient, SqliteWrites>();
 
-/** The write counts of `client`'s connection (see {@link SqliteWrites}), shared by every store on that client. */
+/**
+ * The write counts of `client`'s connection (see {@link SqliteWrites}), shared by every store on that client. `client`
+ * is the raw client, and only a key: its counts are found by its identity, and nothing of it is read or called.
+ */
 function sqliteWrites(client: SqlSessionStorageClient): SqliteWrites {
 	let writes = sqliteClientWrites.get(client);
 	if (!writes) {
@@ -2547,8 +2590,13 @@ function sqliteFileIdentity(file: string, create: boolean): string {
 	}
 }
 
+/** `client` is the store's own, behind its boundary (see `heldErrorsClient`), so its read of `options.adapter` is held. */
 function detectAdapter(client: SqlSessionStorageClient): SqlSessionStorageAdapter {
-	const reported = String(client.options?.adapter ?? "").toLowerCase();
+	const adapter: unknown = client.options?.adapter;
+	// A primitive converts without running any code. An object's conversion is the client's own code, which can
+	// throw the client's text where nothing holds it, so an object reports no dialect.
+	const reported =
+		typeof adapter === "object" || typeof adapter === "function" ? "" : String(adapter ?? "").toLowerCase();
 	if (reported === "postgres" || reported === "postgresql" || reported === "pg") return "postgres";
 	if (reported === "mysql" || reported === "mariadb") return "mysql";
 	if (reported === "sqlite" || reported === "sqlite3") return "sqlite";
@@ -2770,6 +2818,27 @@ interface TablesPresentRow {
 	in_recovery: boolean;
 }
 
+/** The store's tables as {@link PG_TABLES_PRESENT} and {@link MYSQL_TABLES_PRESENT} name them. */
+const STORE_TABLES = ["session", "parts", "lease", "blobs", "refs", "ids", "spend"] as const;
+
+/**
+ * Whether each of the store's MySQL or MariaDB tables exists, by name, as
+ * `CREATE TABLE IF NOT EXISTS` finds it (a view of that name counts too; the
+ * table check refuses what does not serve), each `1` or `0`: the look before
+ * MySQL start-up makes a table, as {@link PG_TABLES_PRESENT} is on PostgreSQL.
+ * Like that one it reads whether a table is there, and nothing of its shape:
+ * start-up then adds a missing column and checks the rest on both engines
+ * alike (see `init`).
+ */
+const MYSQL_TABLES_PRESENT = statement(
+	"mysql",
+	`SELECT ${STORE_TABLES.map(
+		name =>
+			"EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() " +
+			`AND TABLE_NAME = @${name}) AS \`${name}\``,
+	).join(", ")}`,
+);
+
 /** A relation's kind (`pg_class.relkind`), with its article, as a refusal names it. */
 const PG_RELATION_KINDS: Record<string, string> = {
 	r: "a table",
@@ -2902,6 +2971,38 @@ const ID_TABLE_NEEDS = { key: ["path"], privileges: ["SELECT", "INSERT", "UPDATE
  * (the reads `SELECT`, the writes `INSERT`, `UPDATE` and `DELETE`). A store whose login lacks any keeps no summaries.
  */
 const SPEND_TABLE_NEEDS = { key: ["path"], privileges: ["SELECT", "INSERT", "UPDATE", "DELETE"] } as const;
+/**
+ * The privileges the store uses on each MySQL or MariaDB table it needs (the session, parts, blob, reference, lease
+ * and id tables), in the order a refusal names them: every one of those tables takes reads, inserts, updates (an
+ * `ON DUPLICATE KEY UPDATE`, a move, a repair, a heartbeat) and deletes.
+ */
+const ROW_PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE"] as const;
+type RowPrivilege = (typeof ROW_PRIVILEGES)[number];
+/**
+ * MySQL and MariaDB: a statement on `relation` that needs `privilege` there and no other privilege, and that
+ * changes, locks and returns no row: a read of every column with `LIMIT 0`; an insert of `columns` from a derived
+ * table, under a `WHERE` that is never true; an update of the first of `columns` (a text key) to a constant, and a
+ * delete, under that `WHERE`. `columns` are the table's columns that every version of it has and that an insert
+ * must name: MariaDB refuses an insert that leaves out a column without a default (error 1364) even when it inserts
+ * no row. Only the read reads a column of the table: MySQL asks `SELECT` too for a column an update reads (`SET
+ * path = path`, error 1143) and for a table an insert selects from, which would refuse those probes to a login that
+ * lacks `SELECT` alone (measured on MySQL 8.4 and 5.7 and MariaDB 11.8).
+ */
+function mysqlPrivilegeProbe(relation: string, columns: readonly string[], privilege: RowPrivilege): string {
+	switch (privilege) {
+		case "SELECT":
+			return `SELECT * FROM ${relation} LIMIT 0`;
+		case "INSERT":
+			return (
+				`INSERT INTO ${relation} (${columns.join(", ")}) SELECT ${columns.map(() => "v").join(", ")} ` +
+				"FROM (SELECT '' AS v) AS probe WHERE 1 = 0"
+			);
+		case "UPDATE":
+			return `UPDATE ${relation} SET ${columns[0]} = '' WHERE 1 = 0`;
+		case "DELETE":
+			return `DELETE FROM ${relation} WHERE 1 = 0`;
+	}
+}
 
 /** What is wrong with a table's primary key `found`, compared as a set with `wanted`; undefined when nothing. */
 function primaryKeyProblem(found: readonly string[], wanted: readonly string[]): string | undefined {
@@ -3416,13 +3517,15 @@ function buildQueries(
 				`AND start_offset <= ${windowBound("offset", bigint)})`,
 		),
 		// Return only overlapping bytes, not a whole first or last part. The outer projection returns no offset,
-		// title or size payload, so the physical data returned equals the requested range's bytes.
+		// title or size payload, so the physical data returned equals the requested range's bytes and the kind
+		// that says which rows hold them: the session row's own bytes (kind 0), which are `''` where the range
+		// misses its content, and a part's (kind 1), which the row is selected for only where it overlaps.
 		readRange: sql(
-			`SELECT bytes FROM (` +
-				`SELECT 0 AS range_start, CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
+			`SELECT kind, bytes FROM (` +
+				`SELECT 0 AS kind, 0 AS range_start, CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
 				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ELSE ${emptyBytes} END AS bytes ` +
 				`FROM ${table} WHERE path = @path ` +
-				`UNION ALL SELECT start_offset AS range_start, ` +
+				`UNION ALL SELECT 1, start_offset AS range_start, ` +
 				`substr(${contentBytes}, ${position(`${greatest}(${bigint("@offset")}, start_offset) - start_offset + 1`)}, ` +
 				`${position(`${least}(${bigint("@end")}, start_offset + ${contentByteLength}) - ${greatest}(${bigint("@offset")}, start_offset)`)}) AS bytes ` +
 				`FROM ${parts} WHERE path = @path AND start_offset < ${bigint("@end")} ` +
@@ -3635,31 +3738,6 @@ function buildQueries(
 			),
 			sqlite: sql("SELECT name FROM pragma_table_info(@table) WHERE pk > 0 ORDER BY pk"),
 		}[adapter],
-		privilegeProbes: mysql
-			? [
-					{
-						table: `${name}_blobs`,
-						privilege: "INSERT",
-						probe: sql(
-							`INSERT INTO ${blobs} (sha256, content, byte_len, mime_type, created_ms) ` +
-								`SELECT sha256, content, byte_len, mime_type, created_ms FROM ${blobs} WHERE 1 = 0`,
-						),
-					},
-					{
-						table: `${name}_blobs`,
-						privilege: "UPDATE",
-						probe: sql(`UPDATE ${blobs} SET sha256 = sha256 WHERE 1 = 0`),
-					},
-					{ table: `${name}_blobs`, privilege: "DELETE", probe: sql(`DELETE FROM ${blobs} WHERE 1 = 0`) },
-					{
-						table: `${name}_refs`,
-						privilege: "INSERT",
-						probe: sql(`INSERT INTO ${refs} (path, sha256) SELECT path, sha256 FROM ${refs} WHERE 1 = 0`),
-					},
-					{ table: `${name}_refs`, privilege: "DELETE", probe: sql(`DELETE FROM ${refs} WHERE 1 = 0`) },
-					{ table: `${name}_refs`, privilege: "UPDATE", probe: sql(`UPDATE ${refs} SET path = path WHERE 1 = 0`) },
-				]
-			: [],
 		lease:
 			adapter === "sqlite"
 				? undefined
@@ -3764,23 +3842,6 @@ function buildQueries(
 						"WHERE c.seqno = 0 AND c.name = 'session_id' AND l.partial = 0",
 				),
 			}[adapter],
-			privilegeProbes: mysql
-				? [
-						{
-							table: `${name}_ids`,
-							privilege: "INSERT",
-							probe: sql(
-								`INSERT INTO ${ids} (path, session_id) SELECT path, session_id FROM ${ids} WHERE 1 = 0`,
-							),
-						},
-						{
-							table: `${name}_ids`,
-							privilege: "UPDATE",
-							probe: sql(`UPDATE ${ids} SET path = path WHERE 1 = 0`),
-						},
-						{ table: `${name}_ids`, privilege: "DELETE", probe: sql(`DELETE FROM ${ids} WHERE 1 = 0`) },
-					]
-				: [],
 		},
 		spend: {
 			createTable: mysql
@@ -4100,6 +4161,68 @@ function rowNumber(value: number | bigint | string): number {
 	if (typeof value === "bigint") return Number(value);
 	return Number.parseInt(value, 10);
 }
+
+/**
+ * A byte column of a row, as the bytes the store reads: the driver chooses which view it answers a BLOB with, and the
+ * client boundary keeps that kind ({@link byteViewCopy}), so a `DataView` or a typed array of wider items arrives
+ * here as itself. A `Uint8Array` (a `Buffer` is one) is its own bytes already; any other view is read as the bytes of
+ * its own range, so a read answers the bytes the column holds whatever kind the driver gave, where
+ * `new Uint8Array(view)` or a read of `length` would answer none or one byte in four. The value is the store's own
+ * copy by now, so its `buffer`, `byteOffset` and `byteLength` are read as any object of the store's is.
+ *
+ * A value that is no byte view at all holds the column's bytes nowhere the store can read them: a client that
+ * answers a BLOB with an `ArrayBuffer` (the boundary copies one as an object of its own, with no bytes), with text,
+ * or with a number hands the store a column it cannot read, and reading it as empty would answer a stored blob or a
+ * byte range as nothing and call that a successful read. It is refused under {@link CLIENT_COLUMN_NOT_A_VIEW},
+ * held as the client's own errors are, as an out-of-bounds view is ({@link CLIENT_VIEW_OUT_OF_BOUNDS}).
+ */
+function rowBytes(value: unknown, column = "a byte column"): Uint8Array | null {
+	if (value === null || value === undefined) return null;
+	if (!isByteView(value)) columnRefused(CLIENT_COLUMN_NOT_A_VIEW, column);
+	return value instanceof Uint8Array ? value : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+}
+
+/** The refusal of a column a statement reads as bytes that a client's row answers with something that is not a byte view. */
+const CLIENT_COLUMN_NOT_A_VIEW = "a client's row holds no byte view in a column the statement reads as bytes";
+
+/** The refusal of a column a statement reads as bytes that a client's row answers with none; held as a client error. */
+const CLIENT_COLUMN_WITHOUT_BYTES = "a client's row has no bytes in a required column";
+
+/**
+ * `what` of `column`, which names the statement that read it and the column within its row (`readRange.bytes`,
+ * `part.content`): the store's own refusal, so its message says which read of which column found nothing and
+ * reaches a caller's printer and this repository's logs as the store's words. The client's answer is its cause,
+ * held as every client error here is ({@link heldErrorsClient}), so a classifier that walks the chain and a caller
+ * that asks for the held text by name both read it where they read every other one.
+ */
+function columnRefused(what: string, column: string): never {
+	const refusal = `${what}: ${column}`;
+	throw new StoreError(`SqlSessionStorage: ${refusal}`, undefined, { cause: SqlDriverError.of(new Error(refusal)) });
+}
+
+/**
+ * No bytes, as a view: what a session row's own byte column holds where the window misses the row's content. The
+ * statement projects `''` there ({@link SqlStatements.readSlices} and the reads beside it), and a client may
+ * answer an empty projection with nothing at all, which means here what the statement meant: no bytes.
+ */
+const EMPTY_BYTES = new Uint8Array(0);
+
+/**
+ * The bytes of a byte column the row must hold, as {@link rowBytes} reads them, where `column` names the read and
+ * the column. A column a client answers with `null`, with `undefined`, or by leaving it out of the row holds no
+ * bytes at all. This is for a column the read is about to return bytes from: a part row, which every one of these
+ * statements selects only where it overlaps the window, and a `NOT NULL` column of a stored blob. Read as empty,
+ * the store would hand a caller a stored blob, a byte range or a session head that is short or empty and call that
+ * a successful read, so the statement is refused under {@link CLIENT_COLUMN_WITHOUT_BYTES} instead. A session
+ * row's own column is not read here: it is the statement's `''` where the window misses the row's content, so a
+ * row without it is read as {@link EMPTY_BYTES}. A union's own `NULL` placeholder in the branch a row kind does
+ * not read is never taken, and a column the reader uses to mean "no bytes here" (a part's `cut`) is read by
+ * {@link rowBytes} itself.
+ */
+function requiredRowBytes(value: unknown, column: string): Uint8Array {
+	return rowBytes(value, column) ?? columnRefused(CLIENT_COLUMN_WITHOUT_BYTES, column);
+}
+
 /**
  * The title metadata a session row's title columns hold: `undefined` when no
  * title update or titled full write set its time (`title_updated_at`), as on a
@@ -4111,7 +4234,7 @@ function rowTitle(row: TitleColumns): SessionTitleUpdate | undefined {
 	return { title: row.title ?? undefined, source, updatedAt: row.title_updated_at };
 }
 function isDuplicateColumnError(error: unknown): boolean {
-	const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+	const message = error instanceof Error ? driverText(error).toLowerCase() : String(error).toLowerCase();
 	return message.includes("duplicate column") || message.includes("already exists");
 }
 /**
@@ -4155,6 +4278,29 @@ function isPrivilegeRefusal(error: unknown): boolean {
 	if (errno === "42501" || errno === 1044 || errno === 1142 || errno === 1227) return true;
 	return typeof code === "string" && (code.startsWith("SQLITE_READONLY") || code === "SQLITE_AUTH");
 }
+/**
+ * A start-up `CREATE TABLE` or `ALTER TABLE` of the store's tables refused for want of the privilege, read by its
+ * code and never by the server's text: PostgreSQL `insufficient_privilege` (SQLSTATE 42501: no `CREATE` on the
+ * schema, or for an `ALTER`, not the table's owner), MySQL and MariaDB `ER_TABLEACCESS_DENIED_ERROR` (errno 1142:
+ * no `CREATE` or `ALTER` for the table, `CREATE` asked even of `CREATE TABLE IF NOT EXISTS` on a table that exists)
+ * and `ER_DBACCESS_DENIED_ERROR` (1044: no right on the database).
+ */
+function isDdlRefusal(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const errno = "errno" in error ? error.errno : undefined;
+	return errno === "42501" || errno === 1142 || errno === 1044;
+}
+/**
+ * A start-up privilege probe of a MySQL or MariaDB table ({@link mysqlPrivilegeProbe}) refused for want of the
+ * privilege, read by its code and never by the server's text: `ER_TABLEACCESS_DENIED_ERROR` (errno 1142, the login
+ * lacks it on the table) or `ER_COLUMNACCESS_DENIED_ERROR` (1143, it holds the privilege on some columns only, and
+ * not on the one the probe names).
+ */
+function isGrantRefusal(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const errno = "errno" in error ? error.errno : undefined;
+	return errno === 1142 || errno === 1143;
+}
 
 /**
  * A replacing rename met, on every one of its `attempts`, a destination row
@@ -4178,14 +4324,14 @@ export class SessionRenameRaceError extends Error {
 	}
 }
 
-/** Concatenate a window's pieces in byte-offset order; the session row's own bytes come first. */
-function joinSliceBytes(first: Uint8Array | null, pieces: Array<{ offset: number; bytes: Uint8Array | null }>): Buffer {
+/**
+ * Concatenate a window's pieces in byte-offset order; the session row's own bytes come first. Each piece is a byte
+ * column its row's statement projects for the bytes this read returns ({@link requiredRowBytes} at the read), so
+ * none of them is missing here: a piece read as empty would shorten the window and say nothing of what it dropped.
+ */
+function joinSliceBytes(first: Uint8Array, pieces: Array<{ offset: number; bytes: Uint8Array }>): Buffer {
 	pieces.sort((a, b) => a.offset - b.offset);
-	const chunks: Uint8Array[] = [];
-	for (const bytes of [first, ...pieces.map(piece => piece.bytes)]) {
-		if (bytes) chunks.push(bytes);
-	}
-	return Buffer.concat(chunks);
+	return Buffer.concat([first, ...pieces.map(piece => piece.bytes)]);
 }
 
 /** Bytes of a chunked read's digest on MySQL (see `DialectQueries.readChunksDigest`). */
@@ -4316,8 +4462,9 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	private constructor(backend: SqlSessionStorageBackend) {
 		super(backend);
 		this.#backend = backend;
-		// Claims and blob statements run outside the indexed queue, so they wait for a deferred open there.
-		backend.awaitOpen(() => this.pendingOpen());
+		// Claims and blob statements run outside the indexed queue, so they wait for a deferred open there,
+		// and a blob's failure says why the opening it waited on refused (see IndexedSessionStorage).
+		backend.awaitOpen(() => this.pendingOpenAttempt());
 		if (!backend.claims) return;
 		backend.onPathUnclaimed(file => this._evictReleasedPath(file));
 		// The last release of a claim waits for this store's queued writes under it.
@@ -4396,11 +4543,13 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 * DDL and migration run when something first reads, writes, refreshes,
 	 * claims or stores a blob (see {@link IndexedSessionStorage.openOnFirstUse}).
 	 * For a process that may never use the store (`omp --no-session`); a failed
-	 * open is that use's error, as `describeFailure` words it.
+	 * open is that use's error, as `describeFailure` words it, and a describer
+	 * that returns a {@link SessionOpenRefusal} also says what a blob's failure
+	 * may repeat of it.
 	 */
 	static createOnFirstUse(
 		options: SqlSessionStorageOptions,
-		describeFailure: (err: unknown) => Error,
+		describeFailure: (err: unknown) => Error | SessionOpenRefusal,
 	): SqlSessionStorage {
 		const storage = new SqlSessionStorage(new SqlSessionStorageBackend(options));
 		storage.openOnFirstUse(describeFailure);
@@ -4562,12 +4711,18 @@ class SqlBlobTier implements SessionBlobTier {
 
 	/** One land's pass over the queued blobs, in the order they were queued (see {@link SqlBlobTier}). */
 	async #landQueued(): Promise<void> {
-		// The driver's own words go in the cause, never in this message: a consumer that prints only the
-		// message then holds nothing a driver or a pooler wrote.
-		const failure = (hash: string, cause: Error, why = "") =>
+		// A driver's, a pooler's or a wrapped client's words go in the cause, never in this message: a
+		// consumer that prints only the message then holds nothing any of them wrote, and such a text can
+		// quote the connection string it tried. What this message does carry is the description the
+		// describer RETURNED for the opening this landing itself waited on, which `held` keeps (see
+		// {@link SqlSessionStorageBackend.awaitOpening}) — never a rejection's own message, whatever its
+		// type; and never another opening's words, since a later run of the open is another object. Without
+		// it a blob that was the first use of a store that could not open named no reason at all, while the
+		// same store's first write said which file named the database and why it refused.
+		const failure = (hash: string, cause: Error, words?: string, why = "") =>
 			new StoreError(
 				`SqlSessionStorage: session image ${hash} did not reach ${this.#backend.table}_blobs, ` +
-					`so no transcript naming it is written yet${why}`,
+					`so no transcript naming it is written yet${why}${words ? `: ${words}` : ""}`,
 				undefined,
 				{ cause },
 			);
@@ -4577,22 +4732,42 @@ class SqlBlobTier implements SessionBlobTier {
 		for (const [hash, blob] of queued) {
 			if (this.#queued.get(hash) !== blob) continue;
 			if (spent !== undefined) {
+				// Never tried, so it waited on no opening of its own and quotes none.
 				this.#failed.set(
 					hash,
 					failure(
 						hash,
 						spent.error,
+						undefined,
 						`: it was not tried after session image ${spent.hash} met only PostgreSQL connections no transaction can repair`,
 					),
 				);
 				continue;
 			}
+			// The opening this blob's last try waited on, if it waited on one at all, and how many tries it took.
+			const held: { attempt?: SessionOpenAttempt; tries?: number } = {};
 			try {
-				await this.#landOne(hash, blob.data, blob.mimeType);
+				await this.#landOne(hash, blob.data, blob.mimeType, held);
 				this.#failed.delete(hash);
 			} catch (err) {
-				const error = toError(err);
-				this.#failed.set(hash, failure(hash, error));
+				// Its words, and only if this is the refusal they were returned for: the try may have got
+				// past the open and failed at the insert, and that failure is not what they describe. The
+				// rejection is compared as it was thrown, never as `toError` remade it: a describer may give
+				// any error object, a Proxy among them, and a remade one is another object. The cause is then
+				// the error the describer gave, not a copy that lost its fields.
+				const refusal = held.attempt?.refusal;
+				const described = refusal !== undefined && refusal.error === err ? refusal : undefined;
+				const error = described?.error ?? toError(err);
+				const failed = failure(hash, error, described?.words);
+				this.#failed.set(hash, failed);
+				// The log says what the rejection says, and the codes under it; never the message of what it
+				// wraps, which is the driver's, a pooler's or a wrapped client's (see storeErrorFields).
+				logger.warn("Storing a session blob in the session database failed; the next write naming it tries again", {
+					hash,
+					bytes: blob.data.byteLength,
+					attempts: held.tries,
+					...storeErrorFields(failed),
+				});
 				if (this.#backend.repairsSpent(err)) spent = { hash, error };
 			}
 		}
@@ -4601,9 +4776,17 @@ class SqlBlobTier implements SessionBlobTier {
 	/**
 	 * Write one blob, in at most {@link BLOB_WRITE_ATTEMPTS} tries. Throws the
 	 * last try's error as the runner threw it, so {@link #landQueued} can ask
-	 * {@link SqlSessionStorageBackend.repairsSpent} about it.
+	 * {@link SqlSessionStorageBackend.repairsSpent} about it. `held` is left
+	 * holding the opening the LAST try waited on, which is the try whose error
+	 * this throws (see {@link SqlSessionStorageBackend.awaitOpening}), and the
+	 * number of tries.
 	 */
-	async #landOne(hash: string, data: Buffer, mimeType: string | undefined): Promise<void> {
+	async #landOne(
+		hash: string,
+		data: Buffer,
+		mimeType: string | undefined,
+		held: { attempt?: SessionOpenAttempt; tries?: number },
+	): Promise<void> {
 		// A row is never replaced by a later write, so bytes that do not hash to their key are kept out.
 		if (blobSha256(data) !== hash) {
 			this.#queued.delete(hash);
@@ -4617,9 +4800,10 @@ class SqlBlobTier implements SessionBlobTier {
 			return;
 		}
 		for (let attempt = 1; ; attempt++) {
+			held.tries = attempt;
 			try {
-				const limit = await this.#backend.maxBlobBytes();
-				const added = await this.#backend.insertBlob(hash, data, mimeType, limit);
+				const limit = await this.#backend.maxBlobBytes(held);
+				const added = await this.#backend.insertBlob(hash, data, mimeType, limit, held);
 				this.#queued.delete(hash);
 				this.#landed.set(hash, mimeType);
 				if (added) {
@@ -4638,12 +4822,6 @@ class SqlBlobTier implements SessionBlobTier {
 					await Bun.sleep(BLOB_RETRY_MS * 2 ** (attempt - 1));
 					continue;
 				}
-				logger.warn("Storing a session blob in the session database failed; the next write naming it tries again", {
-					hash,
-					bytes: data.byteLength,
-					attempts: attempt,
-					error: toError(err).message,
-				});
 				throw err;
 			}
 		}
@@ -4801,6 +4979,17 @@ interface LeaseClaim {
 	foreign: boolean;
 	/** The claim statement in flight, or the one that answered. */
 	attempt: Promise<boolean> | undefined;
+	/**
+	 * Whether a claim statement of this acquisition failed with an outage after its write was sent, so that whether
+	 * it wrote the row was unknown (see `#runClaim`). The release deletes by `holder` whenever this is set, also
+	 * when the claim never answered held.
+	 */
+	outcomeUnknown: boolean;
+	/**
+	 * Set by that release while the row such a statement may have written is not known to be deleted: its delete
+	 * failed or gave up, so the row ages out by the lease clock.
+	 */
+	rowLeft: boolean;
 	/** Heartbeat round current when the claim statement answered: only a later round can find the lease gone. */
 	heldRound: number;
 	/**
@@ -4911,6 +5100,312 @@ interface LeaseFence {
 	readonly file: string;
 }
 
+/**
+ * The engine's own `Reflect.get`, `Reflect.apply`, `Reflect.ownKeys`, `Array.isArray` and `ArrayBuffer.isView`, taken
+ * when this module loads, before any client's code runs: the client boundary ({@link heldErrorsClient}) reads, calls
+ * and copies through them, so a client's code that replaces the global ones later (a getter, a proxy's trap, a
+ * wrapper's module) changes none of its reads.
+ */
+const reflectGet = Reflect.get;
+const reflectApply = Reflect.apply;
+const reflectOwnKeys = Reflect.ownKeys;
+const isArray = Array.isArray;
+const isByteView = ArrayBuffer.isView;
+
+/**
+ * The engine's own reads of a byte view's own slots: `%TypedArray%.prototype`'s `Symbol.toStringTag`, which gives the
+ * kind of a typed array and `undefined` for anything else, and the `buffer`, `byteOffset` and `byteLength` of a typed
+ * array and of a `DataView`. Each is the prototype's getter called on the view, so it reads the slot the engine keeps:
+ * an own property a client laid over one (a getter that throws, or a length that lies) is never read and never runs.
+ * {@link byteViewCopy} copies a client's bytes through them.
+ */
+const typedArrayPrototype: object = Object.getPrototypeOf(Int8Array.prototype);
+function slotReader(prototype: object, key: PropertyKey): (view: unknown) => unknown {
+	const read = Object.getOwnPropertyDescriptor(prototype, key)?.get;
+	if (read === undefined) throw new Error(`this engine has no ${String(key)} getter for a byte view`);
+	return (view: unknown) => reflectApply(read, view, []);
+}
+const typedArrayKind = slotReader(typedArrayPrototype, Symbol.toStringTag) as (view: unknown) => string | undefined;
+const typedArrayBuffer = slotReader(typedArrayPrototype, "buffer") as (view: unknown) => ArrayBufferLike;
+const typedArrayOffset = slotReader(typedArrayPrototype, "byteOffset") as (view: unknown) => number;
+const typedArrayBytes = slotReader(typedArrayPrototype, "byteLength") as (view: unknown) => number;
+const dataViewBuffer = slotReader(DataView.prototype, "buffer") as (view: unknown) => ArrayBufferLike;
+const dataViewOffset = slotReader(DataView.prototype, "byteOffset") as (view: unknown) => number;
+const dataViewBytes = slotReader(DataView.prototype, "byteLength") as (view: unknown) => number;
+
+/**
+ * `%TypedArray%.prototype.at`, the engine's own, which throws for a typed array whose buffer was detached or resized
+ * below the range the view records. Such a view reads its own `byteOffset` and `byteLength` as 0, as a view of no
+ * bytes does, so {@link byteViewCopy} tells the two apart by this call; a `DataView`'s own `byteLength` getter
+ * throws for one, so it needs none. It reads one item of the view through its slots and calls nothing of the
+ * client's, not even an `at` the view brings.
+ */
+function slotProbe(prototype: object, key: PropertyKey): (...args: unknown[]) => unknown {
+	const probe: unknown = Object.getOwnPropertyDescriptor(prototype, key)?.value;
+	if (typeof probe !== "function") throw new Error(`this engine has no ${String(key)} for a byte view`);
+	return probe as (...args: unknown[]) => unknown;
+}
+const typedArrayAt = slotProbe(typedArrayPrototype, "at");
+
+/** A byte view's kind, as the boundary builds its copy: the constructor and the bytes one of its items takes. */
+interface ByteViewKind {
+	new (buffer: ArrayBufferLike, byteOffset: number, length: number): ArrayBufferView;
+	readonly BYTES_PER_ELEMENT: number;
+	readonly name: string;
+}
+
+/** `Float16Array` where this engine has it: TypeScript's library does not declare it, so it is read by name. */
+const float16Kind: unknown = Reflect.get(globalThis, "Float16Array");
+
+/** Every typed array kind of this engine, by the name its own slot gives (`Float16Array` only where the engine has it). */
+const byteViewKinds = new Map<string, ByteViewKind>(
+	(
+		[
+			Int8Array,
+			Uint8Array,
+			Uint8ClampedArray,
+			Int16Array,
+			Uint16Array,
+			Int32Array,
+			Uint32Array,
+			Float32Array,
+			Float64Array,
+			BigInt64Array,
+			BigUint64Array,
+			...(typeof float16Kind === "function" ? [float16Kind] : []),
+		] as ByteViewKind[]
+	).map(kind => [kind.name, kind]),
+);
+
+/**
+ * `view`, a client's byte view, as the store's own copy of its bytes in its own kind: a `Buffer` stays a `Buffer`, a
+ * `DataView` a `DataView` over the same bytes, and a typed array its own kind over the same bytes, so none of them
+ * reaches the store empty, narrowed or with its items converted (`new Uint8Array(view)` gives a `DataView` no bytes at
+ * all, and a 16-, 32- or 64-bit typed array one byte for each of its items). The bytes are read through the engine's
+ * own slot getters alone, never through a property of the view, so a client's getter over one of them never runs. A
+ * typed array kind this engine has and this boundary does not name keeps all of its bytes, as a `Uint8Array`.
+ *
+ * A view the client hands whose buffer was detached, or resized below the range the view records, holds no bytes any
+ * more: the statement is refused under {@link CLIENT_VIEW_OUT_OF_BOUNDS}, held as the client's own errors are. Bun
+ * reads such a view's own offset and length as 0, so a copy that trusted them would hand the store a column with no
+ * bytes and the read would answer, successfully, with nothing.
+ */
+function byteViewCopy(view: object): ArrayBufferView {
+	const named = typedArrayKind(view);
+	const typed = typeof named === "string";
+	let buffer: ArrayBufferLike;
+	let offset: number;
+	let length: number;
+	try {
+		if (typed) reflectApply(typedArrayAt, view, [0]);
+		buffer = typed ? typedArrayBuffer(view) : dataViewBuffer(view);
+		offset = typed ? typedArrayOffset(view) : dataViewOffset(view);
+		length = typed ? typedArrayBytes(view) : dataViewBytes(view);
+	} catch {
+		// The only throw these engine reads make: the view is detached or out of bounds (its own kind is read above,
+		// and `isByteView` has already answered that it is one).
+		throw new Error(CLIENT_VIEW_OUT_OF_BOUNDS);
+	}
+	const bytes = new Uint8Array(length);
+	bytes.set(new Uint8Array(buffer, offset, length));
+	if (view instanceof Buffer) return Buffer.from(bytes.buffer, 0, length);
+	const kind = typed ? byteViewKinds.get(named) : undefined;
+	if (kind !== undefined) return new kind(bytes.buffer, 0, length / kind.BYTES_PER_ELEMENT);
+	return typed ? bytes : new DataView(bytes.buffer, 0, length);
+}
+
+/** The refusal of a client's byte view that is out of bounds; the store holds it as a client error. */
+const CLIENT_VIEW_OUT_OF_BOUNDS = "a client's byte view is out of bounds: its buffer was detached or resized under it";
+
+/**
+ * How deep the client boundary ({@link heldErrorsClient}) copies a value of a statement's answer. A row of a database
+ * is flat — its fields are primitives, bytes, or an array of those — so no driver in use reaches this. A value that
+ * holds itself, or one nested deeper, would otherwise copy until the stack is spent, and the engine's `RangeError`
+ * would say nothing of where it came from; past the bound the statement is refused under
+ * {@link CLIENT_VALUE_TOO_DEEP}, held as the client's own errors are.
+ */
+const MAX_CLIENT_VALUE_DEPTH = 64;
+
+/** The refusal of a client's value nested past {@link MAX_CLIENT_VALUE_DEPTH}; the store holds it as a client error. */
+const CLIENT_VALUE_TOO_DEEP = `a client's value nests deeper than ${MAX_CLIENT_VALUE_DEPTH} levels`;
+
+/**
+ * `client` as the store calls it: every promise that it, a transaction handle it gives, or a connection it
+ * reserves rejects, rejects with a {@link SqlDriverError} instead, and every call or property read that throws
+ * throws one, at the same moment it would have. A driver's, a pooler's or a wrapped client's text can quote
+ * the connection string it tried, and the store hands what it caught to messages, to its callers' printers
+ * and to its logs; a {@link SqlDriverError} carries the codes every classifier reads and keeps the client's
+ * error where none of those reads it. This is the one place a client's error enters the store, so no throw
+ * site has to remember it.
+ *
+ * An error the store's own `transaction()` callback throws is not the client's: it leaves the transaction
+ * as it was thrown (a {@link StoreError}, a lease refusal, an error of a statement that is held already), and
+ * where the client rejects with an error of its own whose cause is that one (Bun's transaction does, when
+ * its rollback fails), the client's error is held and the store's stays its cause as it was thrown.
+ * `options`, `reserve` and `end` are the client's own, read at each use, and so is each field below `options`
+ * (`adapter`, `filename`, `max`): a wrapper's getter there can throw as well. Only a primitive `options` is handed
+ * on as it is; an object or a function is read field by field through the guard. What a call answers is never
+ * handed to `Promise.resolve` or to `await`: they read a promise's `constructor` themselves, and the engine reads
+ * more of it in jobs of its own. The boundary reads the answer's `then` and calls it inside its guard, and does the
+ * same with each value it fulfills with, so whatever any of those runs rejects, held. Nor is a promise of the
+ * store's resolved with an object of the client's, as the engine reads the `then` of each object a promise is
+ * resolved with, outside any guard: a statement's answer becomes the store's own array, a reserved connection becomes
+ * the store's own wrapper, and every other answer is dropped. That array is a copy made inside the guard, and the store
+ * reads nothing of the client's answer after it: each row becomes an object of the store's own with the row's own keys
+ * (symbols and keys it does not enumerate too), each field's value copied the same way (a primitive as it is, a byte
+ * view as the store's own copy of its bytes in the view's own kind, an array item by item, any other object or
+ * function as an object of its own keys), a nested answer (each statement's, where one query sends several) the same
+ * way as the whole, and the `affectedRows` and `command` the store reads are copied too. The copy is bounded
+ * ({@link MAX_CLIENT_VALUE_DEPTH}): a value nested deeper, or one that holds itself, refuses the statement under
+ * {@link CLIENT_VALUE_TOO_DEEP} rather than copying until the stack is spent. A row field that throws when the copy
+ * reads it rejects the statement, held, where the store would otherwise have met it outside any guard, later, in code
+ * that reads the row. The boundary calls no function it finds on a client's value but the members it calls by name
+ * (`unsafe`, `transaction`, `reserve`, `end`, a reserved connection's `release` and `close`) and an answer's `then`:
+ * it calls `reserve` and `end` itself, never a `call` found on them, and reads a statement's rows and an array field
+ * by `length` and index ({@link readClientArray}), never by the answer's own iterator. The raw client stays the key
+ * of everything that is keyed by it (the SQLite queue and write counts), so stores that share one client still share
+ * those; a key is found by its identity, and nothing of the client is read or called for it.
+ */
+function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageClient {
+	const held = (err: unknown): never => {
+		throw SqlDriverError.of(err);
+	};
+	const read = <T>(get: () => T): T => {
+		try {
+			return get();
+		} catch (err) {
+			return held(err);
+		}
+	};
+	// Whether `value` can run the client's code when it is read: an object or a function, never a primitive.
+	const foreign = (value: unknown): value is object =>
+		(typeof value === "object" && value !== null) || typeof value === "function";
+	// Settle `resolve` or `reject` with the client's `answer`, as the engine would, but with every read of the answer
+	// (its `then`, and each value it fulfills with) and every call of its `then` inside this guard: whatever they
+	// throw rejects. It never throws, as a foreign `then` can call it back.
+	const adopt = (answer: unknown, resolve: (value: unknown) => void, reject: (reason: unknown) => void): void => {
+		try {
+			const then: unknown = foreign(answer) ? reflectGet(answer, "then") : undefined;
+			if (typeof then === "function") {
+				reflectApply(then, answer, [(value: unknown) => adopt(value, resolve, reject), reject]);
+			} else {
+				resolve(answer);
+			}
+		} catch (err) {
+			reject(err);
+		}
+	};
+	// The client's `answer` as a promise of the store's own. It fulfills with `map` of the value the answer fulfills
+	// with, made inside `adopt`'s guard, and rejects with `hold` of what the answer rejected with or a read of it threw.
+	const settle = <T, R>(answer: unknown, map: (value: T) => R, hold: (reason: unknown) => unknown): Promise<R> => {
+		const { promise, resolve, reject } = Promise.withResolvers<R>();
+		adopt(
+			answer,
+			value => resolve(map(value as T)),
+			reason => reject(hold(reason)),
+		);
+		return promise;
+	};
+	// What the client's call `run` answers, held: a throw of `run` at once, as it would have thrown; a rejection, or a
+	// read of the answer that throws, as the promise's rejection.
+	const call = <T, R>(run: () => T | PromiseLike<T>, map: (value: T) => R): Promise<R> =>
+		settle(read(run), map, err => SqlDriverError.of(err));
+	// A value of a statement's answer (a row, or a field of one) as the store's own: a primitive as it is, a byte view
+	// as a copy of its bytes in its own kind ({@link byteViewCopy}: a `Buffer` stays a `Buffer`, a `DataView` a
+	// `DataView`, a typed array its own kind), an array item by item, any other object or function as an object of its
+	// own keys, each value copied the same way, to {@link MAX_CLIENT_VALUE_DEPTH} levels of it. `rows` calls it inside
+	// `adopt`'s guard, so what it throws rejects the statement, held.
+	const data = (value: unknown, depth: number): unknown => {
+		if (!foreign(value)) return value;
+		if (depth >= MAX_CLIENT_VALUE_DEPTH) throw new Error(CLIENT_VALUE_TOO_DEEP);
+		if (isByteView(value)) return byteViewCopy(value);
+		if (isArray(value)) return readClientArray(value).map(item => data(item, depth + 1));
+		const copy: Record<PropertyKey, unknown> = {};
+		for (const key of reflectOwnKeys(value)) {
+			const field = data(reflectGet(value, key), depth + 1);
+			// Assigned, `__proto__` would make `field` the copy's prototype, which every read of a missing key reads.
+			if (key === "__proto__") {
+				Object.defineProperty(copy, key, { value: field, enumerable: true, writable: true, configurable: true });
+			} else {
+				copy[key] = field;
+			}
+		}
+		return copy;
+	};
+	// A statement's answer as the store's own array: its rows, read by `length` and index, each copied by `data`, a
+	// nested answer the same way as a whole one, and the fields the store reads of it. Its nesting is bounded as a
+	// value's is: an answer that holds itself ends the statement under `CLIENT_VALUE_TOO_DEEP`, held.
+	const rows = (result: SqlSessionStorageResult, depth = 0): SqlSessionStorageResult => {
+		if (!foreign(result)) return result;
+		if (depth >= MAX_CLIENT_VALUE_DEPTH) throw new Error(CLIENT_VALUE_TOO_DEEP);
+		// Typed as the client's type says, as the read before the copy was: the copy keeps what the client gave.
+		const affectedRows = data(
+			reflectGet(result, "affectedRows"),
+			depth + 1,
+		) as SqlSessionStorageResult["affectedRows"];
+		const command = data(reflectGet(result, "command"), depth + 1) as SqlSessionStorageResult["command"];
+		const items = readClientArray(result).map(item =>
+			isArray(item) ? rows(item as SqlSessionStorageResult, depth + 1) : data(item, depth + 1),
+		);
+		return Object.assign(items, {
+			...(affectedRows === undefined ? {} : { affectedRows }),
+			...(command === undefined ? {} : { command }),
+		});
+	};
+	// An answer the store does not read.
+	const none = (): undefined => undefined;
+	const executor = (inner: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		unsafe: (query, values) => call(() => inner.unsafe(query, values), rows),
+	});
+	const reserved = (inner: SqlSessionStorageReservedConnection): SqlSessionStorageReservedConnection => ({
+		unsafe: (query, values) => call(() => inner.unsafe(query, values), rows),
+		release: () => call(() => inner.release(), none),
+		close: () => call(() => inner.close(), none),
+	});
+	return {
+		get options() {
+			const options = read(() => client.options);
+			if (!foreign(options)) return options;
+			// The proxy's target is the store's own empty object, never the client's: the engine checks each answer
+			// against the target's own property, and that check of the client's object (a wrapper's proxy there can
+			// throw in it too) would run after `read` returned, where nothing holds it.
+			const field = (_target: object, key: string | symbol) => read(() => reflectGet(options, key));
+			return new Proxy<typeof options>({}, { get: field });
+		},
+		unsafe: (query, values) => call(() => client.unsafe(query, values), rows),
+		transaction: async callback => {
+			// What the store's own callback threw, which leaves the transaction as it was thrown.
+			let thrown: { value: unknown } | undefined;
+			try {
+				// Held below, where what the store's own callback threw is told apart from the client's error.
+				await settle(
+					client.transaction(async transaction => {
+						try {
+							await callback(executor(transaction));
+						} catch (err) {
+							thrown = { value: err };
+							throw err;
+						}
+					}),
+					none,
+					err => err,
+				);
+			} catch (err) {
+				if (thrown !== undefined && err === thrown.value) throw err;
+				throw SqlDriverError.of(err, thrown?.value);
+			}
+		},
+		get reserve() {
+			const reserve = read(() => client.reserve);
+			return reserve ? () => call(() => reflectApply(reserve, client, []), reserved) : undefined;
+		},
+		get end() {
+			const end = read(() => client.end);
+			return end ? () => call(() => reflectApply(end, client, []), none) : undefined;
+		},
+	};
+}
+
 class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #client: SqlSessionStorageClient;
 	readonly #adapter: SqlSessionStorageAdapter;
@@ -4937,8 +5432,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * unset when it claims nothing.
 	 */
 	readonly #gate: "row" | "lock" | undefined;
-	/** The store's pending open, `undefined` once it is open; see {@link awaitOpen}. */
-	#pendingOpen: () => Promise<void> | undefined = () => undefined;
+	/** The run of the store's open in flight, `undefined` once it is open; see {@link awaitOpen}. */
+	#openAttempt: () => SessionOpenAttempt | undefined = () => undefined;
 	/** The SQLite database file a `lock` claim is keyed by. */
 	readonly #sqliteFile: string | undefined;
 	readonly #expiryMs: number;
@@ -5053,8 +5548,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly blobs: SqlBlobTier = new SqlBlobTier(this);
 
 	constructor(options: SqlSessionStorageOptions) {
-		this.#client = options.client;
-		this.#adapter = options.adapter ?? detectAdapter(options.client);
+		this.#client = heldErrorsClient(options.client);
+		this.#adapter = options.adapter ?? detectAdapter(this.#client);
 		const table = options.table ?? DEFAULT_TABLE;
 		if (!IDENT_RE.test(table)) {
 			throw new StoreError(
@@ -5084,9 +5579,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#createTable = options.createTable !== false;
 		this.#maxRowBlobBytes = options.maxBlobBytes ?? MAX_BLOB_BYTES;
 		this.#pgStatementBytes = options.pgAppendStatementBytes ?? PG_APPEND_STATEMENT_BYTES;
-		this.#sqliteQueue = this.#adapter === "sqlite" ? sqliteQueue(options.client) : undefined;
+		// Read through the boundary, once, for the queue's key and the file's; the raw client is only a key below.
+		const filename = this.#client.options.filename;
+		this.#sqliteQueue = this.#adapter === "sqlite" ? sqliteQueue(options.client, filename) : undefined;
 		this.#sqliteWrites = this.#adapter === "sqlite" ? sqliteWrites(options.client) : undefined;
-		const filename = options.client.options.filename;
 		this.#sqliteFile =
 			this.#adapter === "sqlite" && typeof filename === "string" && !isPrivateSqliteDatabase(filename)
 				? path.resolve(filename)
@@ -5159,7 +5655,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// accepts no write, so the store refuses to start on it.
 			const look =
 				this.#adapter === "postgres" && (this.#gate === "row" || this.#createTable)
-					? (((await this.#readOne("open", PG_TABLES_PRESENT, this.#pgTableNames())) as TablesPresentRow[])[0] ??
+					? (((await this.#readOne("open", PG_TABLES_PRESENT, this.#tableNames())) as TablesPresentRow[])[0] ??
 						undefined)
 					: undefined;
 			if (look?.in_recovery) {
@@ -5170,6 +5666,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (!this.#createTable) {
 				await this.#assertSchema();
 				this.#ids = await this.#hasTable(`${this.#table}_ids`);
+				await this.#checkGrants();
 				await this.#checkTables();
 				await this.#checkLockSyntax();
 				// Last, and on a connection of its own: the kept table is optional, so nothing a store needs may
@@ -5183,6 +5680,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const lease = this.#q.lease;
 			const { indexMade, ids } = await this.#createTables(look);
 			this.#ids = ids;
+			// MySQL: every row privilege on every table the store needs, before the column look below, which a table
+			// the login holds no right on would answer as a table without columns (see #checkGrants).
+			await this.#checkGrants();
 			// Probe before altering: PostgreSQL's ALTER TABLE waits for every open
 			// transaction on the table even when the column exists. PostgreSQL also
 			// checks that the caller owns the table before it reads IF NOT EXISTS, so
@@ -5201,13 +5701,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				),
 				holder: createIndex ? await this.#holderIndex(executor) : undefined,
 			}));
-			for (const { column, ddl } of this.#q.addColumns) {
-				if (columns.has(column)) continue;
+			const absent = this.#q.addColumns.filter(({ column }) => !columns.has(column));
+			for (const [index, { ddl }] of absent.entries()) {
 				try {
 					await this.#setup(ddl);
 				} catch (err) {
 					// Another process starting at the same moment added it first.
-					if (!isDuplicateColumnError(err)) throw err;
+					if (isDuplicateColumnError(err)) continue;
+					if (!isDdlRefusal(err)) throw err;
+					// The login may not alter the table: the refusal names the columns still to add, and what to do.
+					throw this.#alterRefusal(
+						absent.slice(index).map(({ column }) => column),
+						err,
+					);
 				}
 			}
 			// Only the start that found `byte_len` missing measures the rows written
@@ -5253,6 +5759,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				refs: 0,
 				state: "pending",
 				foreign: false,
+				outcomeUnknown: false,
+				rowLeft: false,
 				attempt: undefined,
 				heldRound: 0,
 				validUntil: Number.POSITIVE_INFINITY,
@@ -5308,10 +5816,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * its bound has passed. The read of the holder's lease is inside `waitMs`
 	 * too, the wait for a connection of the store's pool included: none once
 	 * it has passed, and the server ends one that waits for a lock on the
-	 * lease table when it passes, which refuses the claim. A claim statement that fails for another reason (the
-	 * database is unreachable) counts as held, as a file claim that cannot be
-	 * probed does: it never refuses a session, and the first write under it
-	 * runs the statement again.
+	 * lease table when it passes, which refuses the claim. A claim statement that fails for another reason
+	 * holds nothing unless the database confirms its row: one whose write
+	 * was sent before its connection ended (an outage, see
+	 * {@link isSessionStoreOutage}) may have committed, so the store reads
+	 * whether this acquisition's own row exists and holds the claim when it
+	 * does (see `#runClaim`). Otherwise it drops that claim, whose release
+	 * deletes by its holder token whatever an unknown outcome may have left,
+	 * and runs a new one a second later while it meets an outage: while
+	 * `waitMs` lasts, or once without `waitMs`, since no wait means no wait
+	 * for another holder, not no second try. A failure of any other kind (a
+	 * missing privilege, a constraint) rejects at once, and so does a claim
+	 * whose confirming read failed too, once that delete has run. Each
+	 * rejects with {@link SessionClaimRefusedError}, which names the codes
+	 * (never the driver's text) and says when the delete failed as well, so
+	 * that the row ages out by the lease clock.
 	 */
 	async acquire(
 		sessionId: string,
@@ -5324,6 +5843,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const lockDeadline =
 			started + Math.min(SQLITE_CLAIM_RELEASE_WINDOW_MS, options.waitMs ?? Number.POSITIVE_INFINITY);
 		let waiting = false;
+		// Whether a claim with no `waitMs` has had its one more try after an outage.
+		let outageRetried = false;
 		for (;;) {
 			const lockBound = options.waitMs === undefined ? LEASE_CLAIM_LOCK_BOUND_MS : deadline - performance.now();
 			const claim = this.claim(sessionId, file, options.onLost, lockBound);
@@ -5338,7 +5859,25 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (await this.#ensureClaimed(claim)) return claim;
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not claim a session", { sessionId, ...storeErrorFields(err) });
-				return claim;
+				// Not held: drop this registration as a refusal does. A claim whose outcome stayed unknown deletes the row
+				// it may have written there, by its holder token, before this goes on.
+				this.release(claim, file, options.onLost, settle);
+				await this.#releases.get(claim.sessionId);
+				const unconfirmed = err instanceof ClaimUnconfirmedError;
+				const refusal = new SessionClaimRefusedError(
+					sessionId,
+					err instanceof ClaimUnconfirmedError ? err.cause : err,
+					claim.rowLeft ? this.#expiryMs : undefined,
+				);
+				// Only an outage ends on its own: any other failure is the database's answer, and a claim it could
+				// neither answer nor confirm is cleared up as far as the store can.
+				if (unconfirmed || !isSessionStoreOutage(err)) throw refusal;
+				const remaining =
+					options.waitMs === undefined ? (outageRetried ? 0 : LEASE_WAIT_POLL_MS) : deadline - performance.now();
+				if (remaining <= 0) throw refusal;
+				outageRetried = true;
+				await Bun.sleep(Math.min(LEASE_WAIT_POLL_MS, remaining));
+				continue;
 			}
 			// Refused: drop this registration; a later claim starts a statement of its own.
 			// A claim another caller of this store still shares stays lost until they release it.
@@ -5387,8 +5926,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * same claim. The last reference waits until `settle` reports this
 	 * store's queued writes under the claim settled, then deletes the lease
 	 * row this store holds (or releases the SQLite lock), unless a new claim
-	 * revived it meanwhile; `drain()` waits for that delete, so a clean exit
-	 * frees the session at once.
+	 * revived it meanwhile, and so it does by the claim's holder token when a
+	 * claim statement's outcome stayed unknown, also if the claim never
+	 * answered held (see `#runClaim`). `drain()` waits for that delete, so a
+	 * clean exit frees the session at once.
 	 *
 	 * The release callback itself never waits. `SessionManager.close()` gives
 	 * its claim up before it drains. A delete would wait on writes in flight
@@ -5438,7 +5979,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 				const held = await (claim.attempt ?? Promise.resolve(false)).catch(() => false);
 				const lease = this.#q.lease;
-				if (!held || claim.state === "lost" || !lease) return;
+				// A held claim deletes its row unless it was lost. One whose claim statement's outcome was unknown (see
+				// #runClaim) deletes by its holder token even when it never answered held: the token names this
+				// acquisition alone, so the delete can remove no other claim's row.
+				if (!lease || (held ? claim.state === "lost" : !claim.outcomeUnknown)) return;
+				// Until the delete completes, the row an unknown outcome may have left is not known to be gone.
+				if (!held) claim.rowLeft = true;
 				// PostgreSQL's statement timeout covers a blocked DELETE, and MySQL's NOWAIT retries a refused lock
 				// within the same bound; this bound also covers waiting for a connection and for COMMIT to finish.
 				// At it the delete stops (see LeaseRelease) and the row is left to expire. `releaseHeld`'s own bound
@@ -5452,7 +5998,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (outcome === "timeout") {
 					leaseRelease?.cancel();
 					this.#releaseStopped(sessionId, leaseRelease);
-				}
+				} else claim.rowLeft = false;
 			})
 			.catch(err => {
 				// `releaseHeld`'s bound can stop this release before its own does, and the stop then arrives
@@ -5529,10 +6075,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * the open `pendingOpen` answers while one is pending: the store's open,
 	 * which runs on the first use when the store opens on first use (see
 	 * SqlSessionStorage.createOnFirstUse). A lease release needs no wait: it
-	 * deletes a lease only a claim statement took.
+	 * deletes a lease only a claim statement took. `openAttempt` answers with
+	 * the run in flight, which a blob's failure holds to say why its own
+	 * opening refused (see {@link SessionOpenAttempt}).
 	 */
-	awaitOpen(pendingOpen: () => Promise<void> | undefined): void {
-		this.#pendingOpen = pendingOpen;
+	awaitOpen(openAttempt: () => SessionOpenAttempt | undefined): void {
+		this.#openAttempt = openAttempt;
+	}
+
+	/**
+	 * Wait for the store's open while one is pending. `held`, where a caller passes one, is left holding the
+	 * run this call waited on — the only place its description may be read from, since a later run is
+	 * another object with words of its own (see {@link SqlBlobTier}).
+	 */
+	async awaitOpening(held?: { attempt?: SessionOpenAttempt }): Promise<void> {
+		const attempt = this.#openAttempt();
+		if (held) held.attempt = attempt;
+		if (attempt) await attempt.done;
 	}
 
 	/**
@@ -5666,8 +6225,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** The process that holds `sessionId`'s lease now, as its row names it. */
 	async claimHolder(sessionId: string): Promise<SessionClaimHolder | undefined> {
 		try {
-			const opening = this.#pendingOpen();
-			if (opening) await opening;
+			await this.awaitOpening();
 			const [row] = await this.#probeLease(sessionId);
 			return row ? { host: row.host, pid: rowNumber(row.pid) } : undefined;
 		} catch (err) {
@@ -5740,12 +6298,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * lock wait is bounded (the claim's `lockBoundMs`, see
 	 * {@link LEASE_CLAIM_LOCK_BOUND_MS}): a claim that waited that long behind
 	 * another transaction (the holder's write in flight) is refused, the
-	 * session held by that process.
+	 * session held by that process. A write sent before an outage (the
+	 * connection ended before its answer, or before `COMMIT`'s) may have
+	 * committed: the claim is held when its own row is there
+	 * ({@link #confirmClaim}), and fails with the statement's error when it is
+	 * not.
 	 */
 	async #runClaim(claim: LeaseClaim): Promise<boolean> {
 		const deadline = performance.now() + claim.lockBoundMs;
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		await claim.after;
 		for (const file of claim.paths.keys()) {
 			const [head] = await this.readSlices(file, SESSION_HEADER_PREFIX_BYTES, 0, false, "claim").catch(
@@ -5773,6 +6334,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		};
 		let sentAt = performance.now();
 		let held = false;
+		// Whether the claim's write went to the client: from then on an outage leaves unknown whether it committed.
+		let sent = false;
 		const { claimLock } = lease;
 		try {
 			if (claimLock) {
@@ -5783,6 +6346,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						const left = Math.max(1, Math.ceil(deadline - performance.now()));
 						await transaction.unsafe(`SET LOCAL lock_timeout = ${left}`);
 						sentAt = performance.now();
+						sent = true;
 						return (await run(transaction, lease.claim, values)).length > 0;
 					});
 					if (result !== undefined) {
@@ -5809,6 +6373,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 									this.#mysqlLocks === "mariadb" && lease.insertWithin
 										? lease.insertWithin(Math.max(0, deadline - performance.now()) / 1000)
 										: lease.insert;
+								sent = true;
 								await run(transaction, row ? lease.take : insert, values);
 								held = true;
 							}),
@@ -5825,13 +6390,57 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 			}
 		} catch (err) {
-			if (!isLockTimeoutError(err)) throw err;
-			// Another transaction holds the lease row (or the session's lock) for longer than a claim waits: its process holds the session.
-			logger.debug("SqlSessionStorage claim waited past its lock bound", { sessionId: claim.sessionId });
-			return false;
+			if (isLockTimeoutError(err)) {
+				// Another transaction holds the lease row (or the session's lock) for longer than a claim waits: its process holds the session.
+				logger.debug("SqlSessionStorage claim waited past its lock bound", { sessionId: claim.sessionId });
+				return false;
+			}
+			if (!sent || !isSessionStoreOutage(err)) throw err;
+			claim.outcomeUnknown = true;
+			held = await this.#confirmClaim(claim, lease, err);
+			if (!held) throw err;
 		}
 		if (held) claim.validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
 		return held;
+	}
+
+	/**
+	 * Whether `claim`'s own lease row exists, for a claim statement whose
+	 * outcome is unknown: its write was sent and its connection ended before
+	 * the answer, or before `COMMIT`'s, arrived. The row would carry this
+	 * acquisition's holder token, which no other claim writes, so finding it
+	 * proves this claim wrote it. The read runs on another connection (the
+	 * store closed the one that ended, or the pool dropped it) and gets
+	 * {@link LEASE_RELEASE_BOUND_MS} to answer. One that fails or does not
+	 * answer in time rejects with {@link ClaimUnconfirmedError}: the claim
+	 * is then not held, and its release deletes by the token whatever the
+	 * statement may have left (see {@link release}).
+	 */
+	async #confirmClaim(claim: LeaseClaim, lease: LeaseQueries, claimError: unknown): Promise<boolean> {
+		let found = false;
+		try {
+			const read = this.#readOne("claim", lease.heldBy(1), { sid0: claim.sessionId, hld0: claim.holder }).then(
+				rows => {
+					found = rows.length > 0;
+				},
+			);
+			if ((await withinBound(read, LEASE_RELEASE_BOUND_MS)) === "timeout") {
+				throw new StoreError(
+					`SqlSessionStorage: the read that confirms a claim gave no answer within ${LEASE_RELEASE_BOUND_MS} ms`,
+				);
+			}
+		} catch (confirmError) {
+			logger.debug("SqlSessionStorage could not confirm a claim whose outcome is unknown", {
+				sessionId: claim.sessionId,
+				...storeErrorFields(confirmError),
+			});
+			throw new ClaimUnconfirmedError(claimError, confirmError);
+		}
+		logger.debug("SqlSessionStorage read whether a claim whose outcome was unknown is held", {
+			sessionId: claim.sessionId,
+			held: found,
+		});
+		return found;
 	}
 
 	/** Mark `claim` lost, once, and tell every caller under it. */
@@ -6219,8 +6828,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async sweepExpiredLeases(): Promise<string[] | undefined> {
 		const lease = this.#q.lease;
 		if (!lease || this.#gate !== "row") return undefined;
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const values = {
 			sid: LEASE_SWEEP_MARKER,
 			marker: LEASE_SWEEP_MARKER,
@@ -6711,34 +7319,55 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link #postgres}), though it makes nothing. The spend table goes in
 	 * that one round trip too, where this login may make a table in the
 	 * schema; a login that may not leaves the store without summaries (see
-	 * {@link #spend}). On MySQL and SQLite each
-	 * table is made on its own, as before, the spend table next, and the id
-	 * table and its index last: a refusal of the spend table or the id table
-	 * for want of a privilege (MySQL errors 1044, 1142, 1227;
-	 * SQLite `SQLITE_READONLY`, `SQLITE_AUTH`) leaves the store without it,
-	 * unless the table is there (with its index, for the id table; MySQL refuses
-	 * `CREATE TABLE IF NOT EXISTS` without its privilege even for a table that
-	 * exists): the table check decides whether the store uses the spend table.
+	 * {@link #spend}). On MySQL one look at which tables exist goes first
+	 * too ({@link MYSQL_TABLES_PRESENT}), as on PostgreSQL by name alone, since
+	 * MySQL refuses `CREATE TABLE IF NOT EXISTS` to a login without `CREATE`
+	 * even for a table that exists: no table that is there is sent one, so a
+	 * login another login made the tables for opens the store with
+	 * `createTable` on. Each missing table is then made on its own, with `IF
+	 * NOT EXISTS`, so a store that makes it at the same moment does no harm;
+	 * on SQLite, which asks no privilege, every table is, as before. The
+	 * spend table goes next, where it is missing, and the id table and its
+	 * index last, whose statement runs whether or not the table is there: a
+	 * refusal of the spend table or the id table for want of a privilege
+	 * (MySQL errors 1044, 1142, 1227; SQLite `SQLITE_READONLY`, `SQLITE_AUTH`)
+	 * leaves the store without it, unless the table is there (with its index,
+	 * for the id table): the table check decides whether the store uses the
+	 * spend table. A login that may not make one of the other tables is
+	 * refused, with a {@link StoreError} that names the table and what to do
+	 * and holds the client's error as its cause: on MySQL by the error of
+	 * that table's statement ({@link #makeTable}), on PostgreSQL by that of
+	 * the round trip, once {@link #postgres} has tried it on new connections,
+	 * and only where this login has no `CREATE` on the schema. Both read the
+	 * error's code ({@link isDdlRefusal}), never its text.
 	 */
 	async #createTables(look: TablesPresentRow | undefined): Promise<{ indexMade: boolean; ids: boolean }> {
 		const lease = this.#q.lease;
 		const ids = this.#q.ids;
 		const idTable = `${this.#table}_ids`;
 		if (this.#adapter !== "postgres") {
-			await this.#setup(this.#q.createTable);
-			await this.#setup(this.#q.createPartsTable);
-			await this.#setup(this.#q.createBlobsTable);
-			await this.#setup(this.#q.createRefsTable);
+			// MySQL looks first: a table that is there is sent no CREATE TABLE, which MySQL refuses a login without
+			// CREATE even with IF NOT EXISTS. SQLite asks no privilege, and sends each one as before.
+			const there = this.#adapter === "mysql" ? await this.#mysqlTablesPresent() : undefined;
+			const make = async (present: boolean | undefined, table: string, statement: string): Promise<void> => {
+				if (!present) await this.#makeTable(table, statement);
+			};
+			await make(there?.session, this.#table, this.#q.createTable);
+			await make(there?.parts, `${this.#table}_parts`, this.#q.createPartsTable);
+			await make(there?.blobs, `${this.#table}_blobs`, this.#q.createBlobsTable);
+			await make(there?.refs, `${this.#table}_refs`, this.#q.createRefsTable);
 			if (this.#q.createRefsIndex) await this.#setup(this.#q.createRefsIndex);
-			if (lease) await this.#setup(lease.createTable);
-			try {
-				await this.#setup(this.#q.spend.createTable);
-			} catch (err) {
-				if (!isPrivilegeRefusal(err)) throw err;
-				logger.debug("SqlSessionStorage could not make the spend table", {
-					table: `${this.#table}_spend`,
-					reason: toError(err).message,
-				});
+			if (lease) await make(there?.lease, this.#leaseTable, lease.createTable);
+			if (!there?.spend) {
+				try {
+					await this.#setup(this.#q.spend.createTable);
+				} catch (err) {
+					if (!isPrivilegeRefusal(err)) throw err;
+					logger.debug("SqlSessionStorage could not make the spend table", {
+						table: `${this.#table}_spend`,
+						reason: toError(err).message,
+					});
+				}
 			}
 			try {
 				await this.#setup(ids.createTable);
@@ -6774,11 +7403,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		let indexMade = false;
 		let idsMade = idStatements !== undefined;
+		// The last attempt's refused batch and the tables it set out to make (see the catch below).
+		let refusedBatch: { error: unknown; tables: string[] } | undefined;
 		await this.#postgres("open", "start-up", async transaction => {
 			// Each attempt decides afresh: a transaction the server ended for idleness runs again (see #postgres).
 			indexMade = false;
 			idsMade = idStatements !== undefined;
-			const [now] = (await run(transaction, PG_TABLES_PRESENT, this.#pgTableNames())) as TablesPresentRow[];
+			const [now] = (await run(transaction, PG_TABLES_PRESENT, this.#tableNames())) as TablesPresentRow[];
 			const missing: string[] = [];
 			// The path index goes with the table, so the login that makes the table owns both.
 			if (!now?.session) {
@@ -6803,7 +7434,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 			}
 			if (canCreate && !now?.spend) missing.push(this.#q.spend.createTable);
-			if (missing.length > 0) await transaction.unsafe(missing.join("; "));
+			if (missing.length > 0) {
+				try {
+					await transaction.unsafe(missing.join("; "));
+				} catch (err) {
+					const tables: Array<readonly [boolean | undefined, string]> = [
+						[now?.session, this.#table],
+						[now?.parts, `${this.#table}_parts`],
+						[now?.blobs, `${this.#table}_blobs`],
+						[now?.refs, `${this.#table}_refs`],
+						[!lease || now?.lease, this.#leaseTable],
+					];
+					refusedBatch = { error: err, tables: tables.filter(([there]) => !there).map(([, table]) => table) };
+					throw err;
+				}
+			}
 			if (!idStatements?.length) return;
 			// A refusal caught here, inside the transaction, leaves its connection to it (see #postgres).
 			await transaction.unsafe("SAVEPOINT omp_session_ids");
@@ -6816,8 +7461,207 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				logger.debug("SqlSessionStorage keeps no id table", { table: idTable, why: toError(err).message });
 				idsMade = false;
 			}
+		}).catch((err: unknown) => {
+			// A login without CREATE on the schema, refused at the batch on every connection #postgres tried: the
+			// refusal names what it could not make and what to do. A login with CREATE there that is refused
+			// anyway (a tablespace it may not use) keeps the codes alone, as no remedy here would be true.
+			const batch = refusedBatch;
+			if (canCreate || batch === undefined || batch.error !== err || !isDdlRefusal(err)) throw err;
+			throw new StoreError(
+				`SqlSessionStorage: the store's login may not create ${nameList("table", batch.tables)} in schema ` +
+					`${quoteIdentifier(this.#schema ?? PG_SCHEMA)}. Grant it CREATE on that schema, or apply the schema ` +
+					`in ${SCHEMA_DOCS} yourself and open the store with createTable: false (${CREATE_TABLE_OFF}).`,
+				undefined,
+				{ cause: err },
+			);
 		});
 		return { indexMade, ids: idsMade };
+	}
+
+	/**
+	 * Run `statement`, the start-up `CREATE TABLE IF NOT EXISTS` of `table`, on MySQL or SQLite (see
+	 * {@link #setup}). A MySQL or MariaDB login refused it for want of the privilege ({@link isDdlRefusal}) is
+	 * refused naming the table and what to do, and the client's error, held, is the cause, so its codes reach a
+	 * start-up refusal. MySQL asks for `CREATE` even when the table exists. The look before it
+	 * ({@link #mysqlTablesPresent}) sends no table that is there here, so at the refusal the table is one the
+	 * look could not see (a table the login may not read, which `information_schema` hides from it), one another
+	 * login made after that look, or none: a statement that reads no row ({@link #probeTable}) says which, and so
+	 * which remedy comes first. A table the login may not read is no refusal here: the store needs the row grants on
+	 * each of its tables, which neither `CREATE` nor the schema gives, so start-up goes on, and the grants check that
+	 * follows the tables ({@link #checkGrants}) names it with every grant it lacks, beside any other table that lacks
+	 * one. A probe that fails otherwise leaves the wording for a table that is not there, whose remedies hold in
+	 * both other cases.
+	 */
+	async #makeTable(table: string, statement: string): Promise<void> {
+		try {
+			await this.#setup(statement);
+		} catch (err) {
+			if (this.#adapter !== "mysql" || !isDdlRefusal(err)) throw err;
+			const seen = await this.#probeTable(table).catch(() => "absent" as const);
+			if (seen === "unreadable") return;
+			const database = "on the database the connection string names";
+			throw new StoreError(
+				seen === "there"
+					? `SqlSessionStorage: table ${table} exists, but the store's login may not create it, and MySQL asks ` +
+							`for that privilege even when the table exists. Open the store with createTable: false ` +
+							`(${CREATE_TABLE_OFF}) to use the tables as they are, or grant the login CREATE ${database}.`
+					: `SqlSessionStorage: the store's login may not create table ${table}. Grant it CREATE ${database}, ` +
+							`or apply the schema in ${SCHEMA_DOCS} yourself and open the store with createTable: false ` +
+							`(${CREATE_TABLE_OFF}).`,
+				undefined,
+				{ cause: err },
+			);
+		}
+	}
+
+	/**
+	 * MySQL, `createTable` on: which of the store's tables are there ({@link MYSQL_TABLES_PRESENT}), read once
+	 * before any is made (see {@link #createTables}). `information_schema` lists only the tables the login has a
+	 * right on, so a table it may not read reads as missing here; {@link #makeTable} tells that case apart when the
+	 * table's `CREATE` is refused.
+	 */
+	async #mysqlTablesPresent(): Promise<Record<(typeof STORE_TABLES)[number], boolean>> {
+		const [row] = (await this.#readOne("open", MYSQL_TABLES_PRESENT, this.#tableNames())) as Array<
+			Record<string, number | bigint | string>
+		>;
+		return Object.fromEntries(
+			STORE_TABLES.map(name => [name, row?.[name] !== undefined && rowNumber(row[name]) === 1]),
+		) as Record<(typeof STORE_TABLES)[number], boolean>;
+	}
+
+	/**
+	 * MySQL and MariaDB: what the server says of `table`, one the store needs, which `information_schema` showed this
+	 * login none of, by a statement that reads no row (`SELECT 1 FROM <table> WHERE false`): `there` when it runs,
+	 * `absent` when it is refused with error 1146 (no such table), and `unreadable` when it is refused with error 1142
+	 * (the login may not read the table). `information_schema` lists only the tables a login has a right on, so a
+	 * table another login made and granted this one nothing on reads as missing there. The server checks the right
+	 * before it looks for the table, so a login with no right on the database gets 1142 for a table that is not there
+	 * too (measured on MySQL 8.4 and MariaDB 11.8): `unreadable` says the login may not read the table, not that it is
+	 * there. Any other error is thrown as the client gave it, held.
+	 */
+	async #probeTable(table: string): Promise<"there" | "absent" | "unreadable"> {
+		try {
+			await this.#client.unsafe(`SELECT 1 FROM ${this.#relation(table)} WHERE false`);
+			return "there";
+		} catch (err) {
+			const errno = err instanceof Error && "errno" in err ? err.errno : undefined;
+			if (errno === 1146) return "absent";
+			if (errno === 1142) return "unreadable";
+			throw err;
+		}
+	}
+
+	/**
+	 * MySQL and MariaDB: refuse to start unless the store's login holds each row privilege the store uses
+	 * ({@link ROW_PRIVILEGES}) on each table it needs: the session, parts, blob and reference tables, the lease table
+	 * for a store that claims, and the id table where the store keeps it ({@link #ids}). Runs once the tables are found
+	 * or made, and before anything reads their columns. `information_schema` lists a table, and its columns, to a
+	 * login with any one right on it, so the look cannot tell a login that may only insert into a table from one that
+	 * may use it, and it hides a table the login has no right on: each privilege is proved on each table by a statement
+	 * of its own that changes, locks and returns no row ({@link mysqlPrivilegeProbe}), one round trip each, in
+	 * autocommit. Every probe runs before the refusal, which names each table with every privilege it lacks
+	 * ({@link #grantsRefusal}), so granting what it names is the one remedy. A probe refused otherwise than for want of
+	 * the privilege ({@link isGrantRefusal}) is thrown as the client gave it, held. The spend and kept tables are
+	 * optional and prove their own grants ({@link #spendTableProblems}, {@link #openKeptTable}): a login that lacks
+	 * one there runs without them.
+	 */
+	async #checkGrants(): Promise<void> {
+		if (this.#adapter !== "mysql") return;
+		// Each table with the columns its insert probe names: all of them, but for the session table only those every
+		// version of it has, since start-up adds the others (each nullable) after this check.
+		const tables: Array<[string, readonly string[]]> = [
+			[this.#table, ["path", "content", "mtime_ms"]],
+			[`${this.#table}_parts`, Object.keys(PG_DECLARED_COLUMNS.parts)],
+			[`${this.#table}_blobs`, Object.keys(PG_DECLARED_COLUMNS.blobs)],
+			[`${this.#table}_refs`, Object.keys(PG_DECLARED_COLUMNS.refs)],
+		];
+		if (this.#gate === "row" && this.#q.lease) {
+			tables.push([this.#leaseTable, Object.keys(PG_DECLARED_COLUMNS.lease)]);
+		}
+		if (this.#ids) tables.push([`${this.#table}_ids`, Object.keys(PG_DECLARED_COLUMNS.ids)]);
+		const lacking = new Map<string, RowPrivilege[]>();
+		let refused: unknown;
+		for (const [table, columns] of tables) {
+			for (const privilege of ROW_PRIVILEGES) {
+				try {
+					await this.#client.unsafe(mysqlPrivilegeProbe(this.#relation(table), columns, privilege));
+				} catch (err) {
+					if (!isGrantRefusal(err)) throw err;
+					refused ??= err;
+					lacking.set(table, [...(lacking.get(table) ?? []), privilege]);
+				}
+			}
+		}
+		if (lacking.size === 0) return;
+		// The server shows a login nothing of a table it holds no privilege on, and refuses its probe of one that is
+		// missing with 1142 too (see #probeTable): of the tables that lack all four, those the look does not list may be
+		// missing. The look runs here only, on the refusal's path.
+		const unseen = [...lacking]
+			.filter(([, privileges]) => privileges.length === ROW_PRIVILEGES.length)
+			.map(([table]) => table);
+		let hidden: string[] = [];
+		if (unseen.length > 0) {
+			const present = await this.#mysqlTablesPresent().catch(() => undefined);
+			const names = this.#tableNames();
+			const listed = new Set(STORE_TABLES.filter(role => present?.[role]).map(role => String(names[role])));
+			hidden = unseen.filter(table => !listed.has(this.#relation(table)));
+		}
+		throw this.#grantsRefusal(lacking, refused, hidden);
+	}
+
+	/**
+	 * The refusal of a MySQL or MariaDB start-up whose login lacks row privileges the store uses on its tables:
+	 * `lacking` gives each such table the privileges it lacks there, in the order the store met them, and tables that
+	 * lack the same ones are named together, so the refusal is one remedy. `hidden` are tables the login sees nothing
+	 * of, which may also be missing: MySQL and MariaDB refuse a grant of row privileges alone on a missing table (error
+	 * 1146) and take one with `CREATE`, with which the store makes the table at start-up, so the refusal says that too.
+	 * It holds the client's error, `cause` (the first refusal of one), so its codes reach a start-up refusal.
+	 */
+	#grantsRefusal(
+		lacking: ReadonlyMap<string, readonly RowPrivilege[]>,
+		cause: unknown,
+		hidden: readonly string[] = [],
+	): StoreError {
+		const tablesLacking = new Map<string, string[]>();
+		for (const [table, privileges] of lacking) {
+			const named = andList(privileges);
+			tablesLacking.set(named, [...(tablesLacking.get(named) ?? []), table]);
+		}
+		const grants = [...tablesLacking].map(([privileges, tables]) => `${privileges} on ${nameList("table", tables)}`);
+		const one = hidden.length === 1 ? "it" : "one";
+		const missing =
+			hidden.length === 0
+				? ""
+				: ` This login sees nothing of ${nameList("table", hidden)}, which may also be missing: if the server ` +
+					`refuses a grant on ${one} for want of the table (error 1146), grant CREATE on it as well, and the ` +
+					`store makes it at start-up with createTable on, or apply the schema in ${SCHEMA_DOCS}.`;
+		return new StoreError(
+			`SqlSessionStorage: the store's login lacks privileges the store uses on its tables ` +
+				`(${andList(ROW_PRIVILEGES)} on each). Grant it ${grants.join("; ")}.${missing}`,
+			undefined,
+			{ cause },
+		);
+	}
+
+	/**
+	 * The refusal of a start-up whose login may not add `columns`, which the session table lacks, for want of
+	 * the privilege ({@link isDdlRefusal}): it names the table, the columns and what to do, and holds the
+	 * client's error, `cause`, so its codes reach a start-up refusal. On PostgreSQL only the table's owner may
+	 * alter it; on MySQL and MariaDB a login with `ALTER` on it may.
+	 */
+	#alterRefusal(columns: readonly string[], cause: unknown): StoreError {
+		const them = columns.length === 1 ? "it" : "them";
+		const named = nameList("column", columns);
+		const lacks = `SqlSessionStorage: table ${this.#table} has no ${named}, which the store adds at start-up`;
+		return new StoreError(
+			this.#adapter === "postgres"
+				? `${lacks}, and only the table's owner may add ${them}. Add ${them} as its owner, as the schema in ` +
+						`${SCHEMA_DOCS} gives ${them}, or open the store as the table's owner.`
+				: `${lacks}, and the store's login may not alter the table. Grant it ALTER on table ${this.#table}, or ` +
+						`add ${them} yourself as the schema in ${SCHEMA_DOCS} gives ${them}.`,
+			undefined,
+			{ cause },
+		);
 	}
 
 	/**
@@ -7108,8 +7952,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return (await this.#columns(name)).size > 0;
 	}
 
-	/** The names {@link PG_TABLES_PRESENT} looks up: the session, parts, lease, blob, reference, id and spend tables (the session table without a lease table). */
-	#pgTableNames(): StatementValues {
+	/** The names {@link PG_TABLES_PRESENT} and {@link MYSQL_TABLES_PRESENT} look up: the session, parts, lease, blob, reference, id and spend tables (the session table without a lease table). */
+	#tableNames(): StatementValues {
 		return {
 			session: this.#relation(this.#table),
 			parts: this.#relation(`${this.#table}_parts`),
@@ -7127,9 +7971,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * names accepts, on the lease table and matching no row (MySQL 8's
 	 * `FOR SHARE NOWAIT`; MariaDB's `LOCK IN SHARE MODE NOWAIT` and
 	 * `SET STATEMENT`), and refuse to start, naming the version and the
-	 * syntax, when the server rejects one: a server reporting another family's
-	 * version (a proxy, a fork) would otherwise fail every claim and fence. A
-	 * lock refusal is no syntax error: the statement parsed.
+	 * syntax, when the server rejects one as a syntax error (error 1064 on
+	 * MySQL and MariaDB): a server reporting another family's version (a
+	 * proxy, a fork) would otherwise fail every claim and fence. A lock
+	 * refusal is no syntax error: the statement parsed. A refusal for want of
+	 * a privilege (error 1142, or 1143 for a column) gives the grants refusal
+	 * ({@link #grantsRefusal}) for the lease table, naming every privilege the
+	 * store uses there: the grants check before it ({@link #checkGrants})
+	 * found each one held, so no probe tells which one the server now
+	 * refuses. Any other error is thrown as the client gave it, held, so the
+	 * start-up refusal shows its codes.
 	 */
 	async #checkLockSyntax(): Promise<void> {
 		const lease = this.#q.lease;
@@ -7154,6 +8005,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await check();
 			} catch (err) {
 				if (isLockTimeoutError(err)) continue;
+				if (isGrantRefusal(err)) throw this.#grantsRefusal(new Map([[this.#leaseTable, ROW_PRIVILEGES]]), err);
+				if (!(err instanceof Error && "errno" in err && err.errno === 1064)) throw err;
 				// The server's own words go in the cause, never in this message: moving driver text out of a
 				// message must not delete it, or a person loses the one thing that says why.
 				throw new StoreError(
@@ -7304,7 +8157,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * - Any other error, `work`'s own included: `ROLLBACK`, `release()`, and
 	 *   the error thrown. When the `ROLLBACK` fails, the store closes the
 	 *   connection and throws the first error.
-	 * - A refused `reserve()` is thrown as it is.
+	 * - A refused `reserve()` is thrown as the client's other errors are, held
+	 *   ({@link heldErrorsClient}); nothing is closed or released.
 	 * `work` must never wait for another transaction of this store: in a pool
 	 * of one server connection it would wait for its own.
 	 */
@@ -7445,7 +8299,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						PG_REPAIR_WARNING,
 						// A fenced write's opening carries the lease fence, so this warning is a lease step's
 						// whatever the write is named by — but only where this store uses lease rows at all.
-						// A store opened without claims has no fence in its `after`, and keeps its message.
+						// A store opened without claims has no fence in its `after`, and keeps its message: the codes
+						// of the held client error (see {@link heldErrorsClient}), never the driver's text.
 						PG_LEASE_OPERATIONS[operation] === true || (after !== undefined && this.#gate === "row")
 							? { operation, ...storeErrorFields(err), attempt }
 							: {
@@ -7712,20 +8567,33 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await run(transaction, this.#q.deleteParts, { path });
 	}
 
-	/** Refuse to start against a schema an external migration has not brought up to date. */
+	/**
+	 * Refuse to start against a schema an external migration has not brought up to date. On MySQL and MariaDB a
+	 * table this login sees no column of is probed ({@link #probeTable}), since `information_schema` hides a table
+	 * the login has no right on: one it may not read counts as there, not as missing, and the grants check that
+	 * follows ({@link #checkGrants}) names it with the grants it lacks.
+	 */
 	async #assertSchema(): Promise<void> {
 		const partsTable = `${this.#table}_parts`;
 		const blobsTable = `${this.#table}_blobs`;
 		const refsTable = `${this.#table}_refs`;
 		const missing: string[] = [];
+		// Whether `table` is there: it has columns, or on MySQL the probe finds it, or may not read it.
+		const there = async (table: string, columns?: Set<string>): Promise<boolean> => {
+			if ((columns ?? (await this.#columns(table))).size > 0) return true;
+			if (this.#adapter !== "mysql") return false;
+			return (await this.#probeTable(table)) !== "absent";
+		};
 		const sessionColumns = await this.#columns(this.#table);
-		if (sessionColumns.size === 0) missing.push(`table ${this.#table}`);
-		else if (!sessionColumns.has("byte_len")) missing.push(`column ${this.#table}.byte_len`);
-		if ((await this.#columns(partsTable)).size === 0) missing.push(`table ${partsTable}`);
-		if ((await this.#columns(blobsTable)).size === 0) missing.push(`table ${blobsTable}`);
-		if ((await this.#columns(refsTable)).size === 0) missing.push(`table ${refsTable}`);
+		if (!(await there(this.#table, sessionColumns))) missing.push(`table ${this.#table}`);
+		else if (sessionColumns.size > 0 && !sessionColumns.has("byte_len")) {
+			missing.push(`column ${this.#table}.byte_len`);
+		}
+		if (!(await there(partsTable))) missing.push(`table ${partsTable}`);
+		if (!(await there(blobsTable))) missing.push(`table ${blobsTable}`);
+		if (!(await there(refsTable))) missing.push(`table ${refsTable}`);
 		// Only a store that claims reads the lease table; one that does not, as before, needs none.
-		if (this.#gate === "row" && (await this.#columns(this.#leaseTable)).size === 0) {
+		if (this.#gate === "row" && !(await there(this.#leaseTable))) {
 			missing.push(`table ${this.#leaseTable}`);
 		}
 		if (missing.length === 0) return;
@@ -7986,14 +8854,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * MySQL and SQLite: the blob and reference tables' primary keys, and on
-	 * MySQL the privileges the store's blob writes and deletes need, each
-	 * proved by a statement that changes no row ({@link DialectQueries.privilegeProbes}).
-	 * A table without its key would take duplicate rows (MySQL) or refuse
-	 * every insert (`ON CONFLICT` names the key); a missing grant would fail
-	 * every write that names an image, or every session delete. The id table,
-	 * when the store keeps it ({@link #ids}), the same way, with its columns
-	 * and an index led by `session_id`. Then whether the store keeps spend
+	 * MySQL and SQLite: the blob and reference tables' primary keys. A table
+	 * without its key would take duplicate rows (MySQL) or refuse every insert
+	 * (`ON CONFLICT` names the key). The id table, when the store keeps it
+	 * ({@link #ids}), the same way, with its columns and an index led by
+	 * `session_id`. The row privileges the store's writes and deletes need on
+	 * those tables are proved before, on MySQL, by the grants check
+	 * ({@link #checkGrants}); SQLite has none. Then whether the store keeps spend
 	 * summaries ({@link #spendTableProblems}), once it found nothing to refuse.
 	 */
 	async #checkKeysAndGrants(): Promise<void> {
@@ -8018,10 +8885,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (keyProblem) problems.push(`table ${table} has ${keyProblem}`);
 			}
 		}
-		const probes = [...this.#q.privilegeProbes];
 		const indexes = this.#q.ids.sidIndexes;
 		if (this.#ids) {
-			probes.push(...this.#q.ids.privilegeProbes);
 			const columns = await this.#columns(idTable);
 			const found = Object.keys(PG_DECLARED_COLUMNS.ids)
 				.filter(column => !columns.has(column))
@@ -8031,25 +8896,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			if (found.length > 0) problems.push(`table ${idTable} has ${found.join(", ")}`);
 		}
-		// Why each probe failed, kept for the refusal's cause: an outage and a missing right read alike in
-		// the sentence below, and only the server's own words tell them apart.
-		const refusals: Error[] = [];
-		for (const { table, privilege, probe } of probes) {
-			try {
-				await this.#fencedTransaction("open", [], transaction => run(transaction, probe, {}).then(() => undefined));
-			} catch (err) {
-				refusals.push(toError(err));
-				problems.push(`the store's login cannot ${privilege} on table ${table}`);
-			}
-		}
 		if (problems.length > 0) {
 			throw new StoreError(
 				`SqlSessionStorage: ${problems.join("; ")}. The store starts only on blob, reference and id tables as ` +
-					`${SCHEMA_DOCS} gives them, which this login can write.`,
-				undefined,
-				// The first probe's own error: an outage and a missing right read alike above, and this is what
-				// tells them apart. `storeErrorFields` reads its codes through the chain.
-				refusals.length > 0 ? { cause: refusals[0] } : undefined,
+					`${SCHEMA_DOCS} gives them.`,
 			);
 		}
 		const spend = await this.#spendTableProblems();
@@ -8176,8 +9026,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * them.
 	 */
 	async readSpend(paths: readonly string[]): Promise<Map<string, number | undefined>> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const spends = new Map<string, number | undefined>();
 		for (const batch of batches([...new Set(paths)], SPEND_READ_BATCH)) {
 			const values = listValues("p", batch);
@@ -8240,19 +9089,36 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.#readOne(operation, this.#q.readSlices, { path, prefix: prefixBytes, suffix: suffixBytes }),
 		)) as SliceRow[];
 		let session: SliceRow | undefined;
-		const headParts: Array<{ offset: number; bytes: Uint8Array | null }> = [];
-		const tailParts: Array<{ offset: number; bytes: Uint8Array | null }> = [];
+		const headParts: Array<{ offset: number; bytes: Uint8Array }> = [];
+		const tailParts: Array<{ offset: number; bytes: Uint8Array }> = [];
 		for (const row of rows) {
 			const kind = rowNumber(row.kind);
+			// Each kind reads the column its branch of the statement projects; the other branch's is the union's
+			// own `NULL` placeholder, which no read here takes bytes from. A part row is read only where it
+			// overlaps the window, so its column holds bytes and is required; the session row's own column is
+			// the statement's `''` where the window misses its content, which a client may answer with nothing.
 			if (kind === 0) session = row;
-			else if (kind === 1) headParts.push({ offset: rowNumber(row.start_offset), bytes: row.head });
-			else tailParts.push({ offset: rowNumber(row.start_offset), bytes: row.tail });
+			else if (kind === 1) {
+				headParts.push({
+					offset: rowNumber(row.start_offset),
+					bytes: requiredRowBytes(row.head, "readSlices.head"),
+				});
+			} else {
+				tailParts.push({
+					offset: rowNumber(row.start_offset),
+					bytes: requiredRowBytes(row.tail, "readSlices.tail"),
+				});
+			}
 		}
 		if (!session) throw enoent(path);
 		this.#measured(path, session.byte_len);
 		return [
-			(keepBom ? utf8DecoderKeepingBom : utf8Decoder).decode(joinSliceBytes(session.head, headParts)),
-			utf8DecoderKeepingBom.decode(joinSliceBytes(session.tail, tailParts)),
+			(keepBom ? utf8DecoderKeepingBom : utf8Decoder).decode(
+				joinSliceBytes(rowBytes(session.head, "readSlices.head") ?? EMPTY_BYTES, headParts),
+			),
+			utf8DecoderKeepingBom.decode(
+				joinSliceBytes(rowBytes(session.tail, "readSlices.tail") ?? EMPTY_BYTES, tailParts),
+			),
 			rowTitle(session),
 		];
 	}
@@ -8289,13 +9155,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#readOne("readHeads", query, { ...listValues("p", batch), prefix: prefixBytes }),
 			)) as HeadRow[];
 			const sessions = new Map<string, HeadRow>();
-			const parts = new Map<string, Array<{ offset: number; bytes: Uint8Array | null }>>();
+			const parts = new Map<string, Array<{ offset: number; bytes: Uint8Array }>>();
 			for (const row of rows) {
 				if (rowNumber(row.kind) === 0) {
 					sessions.set(row.path, row);
 					continue;
 				}
-				const piece = { offset: rowNumber(row.start_offset), bytes: row.head };
+				const piece = { offset: rowNumber(row.start_offset), bytes: requiredRowBytes(row.head, "readHeads.head") };
 				const pieces = parts.get(row.path);
 				if (pieces) pieces.push(piece);
 				else parts.set(row.path, [piece]);
@@ -8303,7 +9169,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			for (const [path, session] of sessions) {
 				this.#measured(path, session.byte_len);
 				heads.set(path, {
-					head: decoder.decode(joinSliceBytes(session.head, parts.get(path) ?? [])),
+					head: decoder.decode(
+						joinSliceBytes(rowBytes(session.head, "readHeads.head") ?? EMPTY_BYTES, parts.get(path) ?? []),
+					),
 					title: rowTitle(session),
 				});
 			}
@@ -8314,10 +9182,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async readRange(path: string, offset: number, bytes: number): Promise<Uint8Array | null> {
 		const rows = (await this.#exclusive(() =>
 			this.#readOne("readRange", this.#q.readRange, { path, ...readFromBounds(offset, bytes) }),
-		)) as Array<{ bytes: Uint8Array | null }>;
+		)) as Array<{ kind: number; bytes: ArrayBufferView | null }>;
 		if (rows.length === 0) return null;
 		const sink = new ConcatSink();
-		for (const row of rows) if (row.bytes?.byteLength) sink.append(row.bytes);
+		for (const row of rows) {
+			// A part row is read only where it overlaps the range, so its column holds the range's bytes and is
+			// required: read as empty it would shorten the range and call that a successful read. The session
+			// row's own column is the statement's `''` where the range misses its content, which a client may
+			// answer with nothing; the statement projects the kind so this read tells them apart.
+			const bytes =
+				rowNumber(row.kind) === 0
+					? (rowBytes(row.bytes, "readRange.bytes") ?? EMPTY_BYTES)
+					: requiredRowBytes(row.bytes, "readRange.bytes");
+			if (bytes.byteLength) sink.append(bytes);
+		}
 		return sink.flush() ?? new Uint8Array(0);
 	}
 
@@ -8341,17 +9219,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		)) as ReadFromRow[];
 		let size: number | undefined;
 		let session: ReadFromRow | undefined;
-		const pieces: Array<{ offset: number; bytes: Uint8Array | null }> = [];
+		const pieces: Array<{ offset: number; bytes: Uint8Array }> = [];
 		for (const row of rows) {
 			if (rowNumber(row.kind) !== 0) {
-				pieces.push({ offset: rowNumber(row.start_offset), bytes: row.bytes });
+				pieces.push({ offset: rowNumber(row.start_offset), bytes: requiredRowBytes(row.bytes, "readFrom.bytes") });
 				continue;
 			}
 			size = this.#measured(path, row.byte_len);
 			session = row;
 		}
 		if (size === undefined || session === undefined) return null;
-		const bytes = joinSliceBytes(session.bytes, pieces);
+		// The session row's own bytes are the statement's `''` where the window starts past its content.
+		const bytes = joinSliceBytes(rowBytes(session.bytes, "readFrom.bytes") ?? EMPTY_BYTES, pieces);
 		// The statement read the window the row's title time picked: the one its title picks here.
 		const title = rowTitle(session);
 		const bounds = title ? titledBounds : untitledBounds;
@@ -8692,7 +9571,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let skip = Math.max(0, fromByte - pass.next);
 		// SQLite: the last part fetched, which the next page's query finds unchanged; none yet.
 		let last = this.#adapter === "sqlite" ? { last: -1, last_content: "" } : undefined;
-		const head = row.head && row.head.byteLength > 0 ? row.head : undefined;
+		// The row's own content from `fromByte`, which the statement projects as `''` where the read starts past
+		// that content: required only where the read returns bytes from it, as every read point here requires it.
+		const rowHead =
+			fromByte < rowNumber(row.content_len)
+				? requiredRowBytes(row.head, "readChunksStart.head")
+				: (rowBytes(row.head, "readChunksStart.head") ?? EMPTY_BYTES);
+		const head = rowHead.byteLength > 0 ? rowHead : undefined;
 		// The first query gave the head, or, for a read whose storage lays the title over its bytes and that
 		// runs in no snapshot, the title: the end check pairs it with the pages, as a head.
 		if (head || (pass.title && fromByte < SESSION_TITLE_SLOT_BYTES && !pass.snapshot)) pass.sources++;
@@ -8717,9 +9602,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const start = rowNumber(part.start_offset);
 				if (start !== pass.next) throw new SessionReadConflictError(path);
 				if (start >= stop) break;
+				// A column the client leaves out holds the part nowhere: `undefined` is as absent as `null` here, and
+				// a part with neither its cut nor its content is the client's error, not an engine type error.
+				const content = part.content ?? null;
 				// The part that holds the cut, the pass's last, comes back as its bytes before it, which no page follows.
-				if (last && part.content !== null) last = { last: start, last_content: part.content };
-				const bytes: Uint8Array = part.cut ?? Buffer.from(part.content!, "utf8");
+				if (last && content !== null) last = { last: start, last_content: content };
+				// One of the two columns holds the part: its cut, where the read stops in it, else its whole content.
+				const cut = rowBytes(part.cut);
+				const bytes: Uint8Array =
+					cut ??
+					(content === null
+						? columnRefused(CLIENT_COLUMN_WITHOUT_BYTES, "part.content")
+						: Buffer.from(content, "utf8"));
 				// MySQL: the part's digest, computed once when the tail check and the read's digest both take it.
 				let digest: Buffer | undefined;
 				if (pass.tail?.start === start) {
@@ -9296,10 +10190,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// The file's bytes from offset 0, as a full write passes them to the rule: a leading U+FEFF stays.
 		const before = utf8DecoderKeepingBom.decode(
 			joinSliceBytes(
-				rows.find(row => rowNumber(row.kind) === 0)?.head ?? null,
+				// The same rule as every read of these rows: the session row's own head is the statement's empty
+				// value where this prefix misses its content, and each part row holds the bytes it was read for.
+				rowBytes(rows.find(row => rowNumber(row.kind) === 0)?.head, "readSlices.head") ?? EMPTY_BYTES,
 				rows
 					.filter(row => rowNumber(row.kind) === 1)
-					.map(row => ({ offset: rowNumber(row.start_offset), bytes: row.head })),
+					.map(row => ({
+						offset: rowNumber(row.start_offset),
+						bytes: requiredRowBytes(row.head, "readSlices.head"),
+					})),
 			),
 		);
 		if (storedSessionHeader(before) !== undefined) return;
@@ -9466,8 +10365,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * back, so a delete of another session keeps them.
 	 */
 	async addReferences(path: string, hashes: readonly string[]): Promise<void> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const named = new Set(hashes);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
@@ -9486,8 +10384,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * dangling sweep drops.
 	 */
 	async backfillReferences(path: string, hashes: readonly string[]): Promise<void> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const named = new Set(hashes);
 		await this.#withBlobRefs(named, allowGone =>
 			this.#transaction("blob.reference", transaction => this.#addRefs(transaction, path, named, allowGone)),
@@ -9569,9 +10466,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * holds it (a part can be another blob's too), else inserted. Then the
 	 * parts' references. Answers whether this call added the row of `hash`.
 	 */
-	async insertBlob(hash: string, data: Uint8Array, mimeType: string | undefined, limit: number): Promise<boolean> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+	async insertBlob(
+		hash: string,
+		data: Uint8Array,
+		mimeType: string | undefined,
+		limit: number,
+		held?: { attempt?: SessionOpenAttempt },
+	): Promise<boolean> {
+		await this.awaitOpening(held);
 		const created = Date.now();
 		let added = false;
 		await this.#fencedTransaction("blob.insert", [], async transaction => {
@@ -9625,15 +10527,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `max_allowed_packet` is smaller (16 MiB by default on MariaDB, 64 MiB on
 	 * MySQL 8). Read once; a failed read is tried again by the next call. On
 	 * a store whose open is pending (see {@link awaitOpen}), the read waits for
-	 * it, so a server that refuses the connection fails the open, worded as the
-	 * refusal at start-up, before this sends anything.
+	 * it, so a server that refuses the connection fails the open, and the
+	 * blob's failure says so in the words its describer returned for THAT
+	 * opening, before this sends anything (see {@link SqlBlobTier} and
+	 * {@link awaitOpening}).
 	 */
-	maxBlobBytes(): Promise<number> {
+	async maxBlobBytes(held?: { attempt?: SessionOpenAttempt }): Promise<number> {
 		const bound = Math.min(this.#maxRowBlobBytes, MAX_BLOB_BYTES);
 		const query = this.#q.maxPacket;
-		if (!query) return Promise.resolve(bound);
-		const opening = this.#pendingOpen();
-		if (opening) return opening.then(() => this.maxBlobBytes());
+		if (!query) return bound;
+		await this.awaitOpening(held);
 		this.#maxBlobBytes ??= this.#exclusive(() => this.#readOne("blob.insert", query, {})).then(
 			rows => {
 				const packet = Number((rows as Array<{ max_packet?: unknown }>)[0]?.max_packet);
@@ -9652,8 +10555,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Of `hashes`, the ones the table holds, each with its size; reads no blob's bytes. */
 	async blobSizes(hashes: readonly string[]): Promise<Map<string, number>> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const sizes = new Map<string, number>();
 		for (const batch of batches(hashes, BLOB_READ_BATCH)) {
 			const query = this.#q.selectBlobSizes(batch.length);
@@ -9672,8 +10574,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * parted blob is read from its parts and handed on whole.
 	 */
 	async readBlobs(hashes: readonly string[], visit: (hash: string, data: Buffer) => Promise<void>): Promise<void> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		let batch: string[] = [];
 		let bytes = 0;
 		const readBatch = async (): Promise<void> => {
@@ -9694,7 +10595,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** A blob row's bytes; for a parted blob, its parts' bytes in order (a missing part leaves bytes that do not hash to the key). */
 	async #wholeBlob(row: BlobRow): Promise<Buffer> {
-		const content = Buffer.from(row.content.buffer, row.content.byteOffset, row.content.byteLength);
+		const bytes = requiredRowBytes(row.content, "blob.content");
+		const content = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 		if (rowNumber(row.byte_len) === content.byteLength) return content;
 		const keys = content.toString("latin1").match(/[0-9a-f]{64}/g) ?? [];
 		const parts = new Map<string, Buffer>();
@@ -9704,7 +10606,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#readOne("blob.read", query, listValues("h", batch)),
 			)) as BlobRow[];
 			for (const part of rows) {
-				parts.set(part.sha256, Buffer.from(part.content.buffer, part.content.byteOffset, part.content.byteLength));
+				const partBytes = requiredRowBytes(part.content, "blob.content");
+				parts.set(part.sha256, Buffer.from(partBytes.buffer, partBytes.byteOffset, partBytes.byteLength));
 			}
 		}
 		return Buffer.concat(keys.map(key => parts.get(key) ?? Buffer.alloc(0)));
@@ -9712,8 +10615,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Of `hashes`, the rows whose bytes do not hash to their key (a parted blob's row is not checked). */
 	async wrongBlobs(hashes: readonly string[]): Promise<string[]> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const wrong: string[] = [];
 		const digests = this.#q.blobDigests;
 		for (const batch of batches(hashes, BLOB_READ_BATCH)) {
@@ -9723,14 +10625,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				for (const row of (await this.#exclusive(() =>
 					this.#readOne("blob.wrong", query, values),
 				)) as BlobDigestRow[]) {
-					const digest = typeof row.digest === "string" ? row.digest : Buffer.from(row.digest).toString("latin1");
+					const digest =
+						typeof row.digest === "string"
+							? row.digest
+							: Buffer.from(requiredRowBytes(row.digest, "blob.digest")).toString("latin1");
 					if (digest.toLowerCase() !== row.sha256) wrong.push(row.sha256);
 				}
 				continue;
 			}
 			const query = this.#q.selectBlobs(batch.length);
 			for (const row of (await this.#exclusive(() => this.#readOne("blob.wrong", query, values))) as BlobRow[]) {
-				if (rowNumber(row.byte_len) === row.content.byteLength && blobSha256(row.content) !== row.sha256) {
+				const content = requiredRowBytes(row.content, "blob.content");
+				if (rowNumber(row.byte_len) === content.byteLength && blobSha256(content) !== row.sha256) {
 					wrong.push(row.sha256);
 				}
 			}
@@ -9740,8 +10646,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Rewrite the row of `hash` with `data`, bytes that hash to it; answers false for one over `limit`, left as it is. */
 	async repairBlob(hash: string, data: Uint8Array, limit: number): Promise<boolean> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		if (data.byteLength > limit) return false;
 		await this.#fencedTransaction("blob.repair", [], transaction =>
 			run(transaction, this.#q.repairBlob, { sha256: hash, content: data, len: data.byteLength }).then(
@@ -9753,8 +10658,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Whether the references table holds the mark {@link REFS_COMPLETE_PATH}: one read by its key. */
 	async referencesComplete(): Promise<boolean> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const rows = (await this.#exclusive(() =>
 			this.#readOne("blob.mark", this.#q.refsOf(1), listValues("p", [REFS_COMPLETE_PATH])),
 		)) as RefRow[];
@@ -9763,8 +10667,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Write the mark {@link REFS_COMPLETE_PATH}, in a transaction of its own (a reference row, the last of the lock order). */
 	async markReferencesComplete(): Promise<void> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		await this.#fencedTransaction("blob.mark", [], async transaction => {
 			await run(transaction, this.#q.insertRef, { path: REFS_COMPLETE_PATH, sha256: REFS_COMPLETE_HASH });
 		});
@@ -9772,8 +10675,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Of `hashes`, the ones a reference names, read by the references' `sha256` index, 100 hashes a read. */
 	async referencedBlobs(hashes: readonly string[]): Promise<Set<string>> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const named = new Set<string>();
 		for (const batch of batches(hashes, BLOB_READ_BATCH)) {
 			const query = this.#q.referenced(batch.length);
@@ -9793,8 +10695,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link #deleteOrphans}). Without `apply`, only counts.
 	 */
 	async sweepBlobs(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		if (apply) {
 			// The references of paths that have no session row, each dropped with its blob's row locked exclusive.
 			const dangling = (await this.#exclusive(() =>

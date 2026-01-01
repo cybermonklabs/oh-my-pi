@@ -19,6 +19,7 @@ import type {
 	SqlSessionStorageResult,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { heldClientError } from "../helpers/driver-text";
 import { byteSize, Longest } from "../helpers/longest-value";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, transcript } from "./sql-session-lease-fixture";
 
@@ -234,6 +235,18 @@ function outcome(promise: Promise<unknown>): Promise<{ ok: true } | { error: unk
 	);
 }
 
+/**
+ * What a held client error shows: its message, which is the client's codes alone, and whether the client's own
+ * error it keeps (`driverError`) is `client`. The store hands each client error on held, so a row that compared
+ * the store's error with the client's compares the error the held one keeps.
+ */
+function heldAs(error: unknown, client: Error): { message: string; holdsClient: boolean } {
+	return {
+		message: error instanceof Error ? error.message : String(error),
+		holdsClient: heldClientError(error) === client,
+	};
+}
+
 function sha256(text: string): string {
 	return new Bun.CryptoHasher("sha256").update(text).digest("hex");
 }
@@ -408,24 +421,27 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					held.release();
 					await zero;
 
-					expect(await Promise.all(queued)).toEqual([
-						{ error: commitLost },
-						{ error: commitLost },
-						{ error: commitLost },
-					]);
+					// Each line fails with the client's error held: its message is the codes alone (this one has
+					// none), and the error it keeps is the one the lost connection threw.
+					const lostHeld = { message: "SQL client error with no code", holdsClient: true };
+					expect(
+						(await Promise.all(queued)).map(settled =>
+							"error" in settled ? heldAs(settled.error, commitLost) : settled,
+						),
+					).toEqual([lostHeld, lostHeld, lostHeld]);
 					expect({
 						transactions: client.transactions
 							.slice(mark)
 							.filter(record => touchesSession(db, record))
 							.map(record => ({ committed: record.committed, lines: carried(record, Object.keys(lines)) })),
-						writerError: writer.getError(),
+						writerError: heldAs(writer.getError(), commitLost),
 					}).toEqual({
 						// No transaction after the batch's: none of its lines runs again.
 						transactions: [
 							{ committed: true, lines: ["zero"] },
 							{ committed: true, lines: ["one", "two", "three"] },
 						],
-						writerError: commitLost,
+						writerError: lostHeld,
 					});
 					const stored = header + lines.zero + lines.one + lines.two + lines.three;
 					const row = await db.row(file);
