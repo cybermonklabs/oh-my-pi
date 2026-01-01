@@ -87,7 +87,7 @@ function lostCommitReply(): {
 		values: unknown[] | undefined,
 	): Promise<SqlSessionStorageResult> => {
 		const result = await executor.unsafe(query, values);
-		if (armed && /^UPDATE \S+_parts SET path = /.test(query)) swapped = true;
+		if (armed && /^UPDATE \S+_parts(?: FORCE INDEX \(PRIMARY\))? SET path = /.test(query)) swapped = true;
 		// SQLite's transactions are statements on the client; PostgreSQL's, where the store reserves a connection, on it.
 		if (query === "COMMIT" && lost()) throw new Error(LOST_REPLY);
 		return result;

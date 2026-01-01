@@ -224,6 +224,62 @@ describe("omp gc --blobs with the references marked complete", () => {
 			expect(await tableHashes(db)).toEqual([]);
 		});
 
+		// Before the backfill, a stored transcript's text is the only record of the blobs it names, and gc's census
+		// reads the references from each line as JSON: JSON may spell any character of a string as a `\u` escape, so a
+		// census of the raw text alone missed a reference spelled `\u0062lob:sha256:…`, and the sweep deleted a blob a
+		// valid transcript names. A line that is not JSON keeps every blob its text names, spelled or escaped, and is
+		// reported (`unparsed`), not counted as naming nothing. Controls: a plain spelling is kept, and a blob nothing
+		// names goes, from the table and from this disk.
+		test.skipIf(!url)(
+			`an unmarked sweep keeps a blob a transcript names through a JSON escape, and reports a line that is not JSON, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await gcStore(db, []);
+				const labels = ["escaped", "plain", "broken", "orphan"] as const;
+				const local: Record<string, string> = {};
+				for (const label of labels) {
+					await tableBlob(db, label);
+					local[label] = await localBlob(label);
+				}
+				const escape = (text: string) => text.replace("blob:sha256:", "\\u0062lob:sha256:");
+				const escaped = escape(transcript("escaped", `blob:sha256:${hashFor("escaped")}`));
+				const plain = transcript("plain", `blob:sha256:${hashFor("plain")}`);
+				const header = transcript("broken", "").split("\n")[0];
+				const broken = `${header}\n${escape(`{"type":"message","id":"m1","data":"blob:sha256:${hashFor("broken")}"`)}\n`;
+				const files = {
+					escaped: sessionFile("escaped"),
+					plain: sessionFile("plain"),
+					broken: sessionFile("broken"),
+				};
+				await directSession(db, files.escaped, escaped);
+				await directSession(db, files.plain, plain);
+				await directSession(db, files.broken, broken);
+				// The premise: the escaped line is JSON whose string names the blob, its text does not spell the name,
+				// and no reference row records any of the three.
+				expect(escaped).not.toContain(`blob:sha256:${hashFor("escaped")}`);
+				expect(JSON.parse(escaped.split("\n")[1] ?? "").message.content).toBe(`blob:sha256:${hashFor("escaped")}`);
+				expect(await db.sql(`SELECT sha256 FROM ${db.table}_refs`)).toEqual([]);
+
+				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+				expect(result.blobs?.fromReferences).toBeUndefined();
+				expect(result.blobs?.errors).toEqual([]);
+				expect(result.blobs?.unparsed).toEqual([
+					`${files.broken}: 1 line is not JSON; the blobs their text names are kept`,
+				]);
+				expect(result.blobs?.table?.deleted).toBe(1);
+				expect(await tableHashes(db)).toEqual([hashFor("escaped"), hashFor("plain"), hashFor("broken")].sort());
+				const kept: Record<string, boolean> = {};
+				for (const label of labels) kept[label] = await present(local[label] ?? "");
+				expect(kept).toEqual({ escaped: true, plain: true, broken: true, orphan: false });
+				expect({
+					escaped: (await db.row(files.escaped))?.content,
+					plain: (await db.row(files.plain))?.content,
+					broken: (await db.row(files.broken))?.content,
+				}).toEqual({ escaped, plain, broken });
+			},
+		);
+
 		for (const marked of [true, false]) {
 			test.skipIf(!url)(
 				`${marked ? "a marked" : "an unmarked"} sweep of a store that loaded one directory loads every row first, keeps a blob named outside it and deletes the orphan, on ${adapter}`,
