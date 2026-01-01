@@ -3,6 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import { complete } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, Message, Model, Tool, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { maskKeys } from "./helpers/key-mask";
 import { e2eApiKey } from "./oauth";
 
 // Tool for testing
@@ -313,7 +314,9 @@ async function testProviderHandoff<TApi extends Api>(
 
 		// Check for error
 		if (response.stopReason === "error") {
-			console.log(`[${sourceLabel} → ${targetModel.provider}] Failed with error: ${response.errorMessage}`);
+			console.log(
+				`[${sourceLabel} → ${targetModel.provider}] Failed with error: ${maskKeys(String(response.errorMessage))}`,
+			);
 			return false;
 		}
 
