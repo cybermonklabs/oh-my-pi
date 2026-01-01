@@ -15,9 +15,9 @@ use crate::js;
 #[cfg(target_os = "linux")]
 mod legacy_abstract;
 #[cfg(unix)]
-mod unix;
+pub(crate) mod unix;
 #[cfg(target_os = "windows")]
-mod windows;
+pub(crate) mod windows;
 
 #[cfg(unix)]
 use unix as platform;
