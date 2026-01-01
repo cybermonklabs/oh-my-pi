@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
-import { type ChildProcess, execSync, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,9 +11,10 @@ import { complete, stream } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, ImageContent, Model, OptionsForApi, Tool, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { $which } from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "../../utils/src/temp";
-import { e2eApiKey, resolveApiKey } from "./oauth";
+import { maskKeys } from "./helpers/key-mask";
+import { ollamaLegsEnabled, startOllama } from "./helpers/local-ollama";
+import { e2eApiKey, e2eSetting, resolveApiKey } from "./oauth";
 
 // Resolve OAuth tokens at module level (async, runs before tests)
 const oauthTokens = await Promise.all([
@@ -26,12 +27,12 @@ const oauthTokens = await Promise.all([
 const [anthropicOAuthToken, githubCopilotToken, geminiCliToken, antigravityToken, openaiCodexToken] = oauthTokens;
 
 function hasBedrockCredentials(): boolean {
-	const region = e2eApiKey("AWS_REGION") ?? e2eApiKey("AWS_DEFAULT_REGION");
+	const region = e2eSetting("AWS_REGION") ?? e2eSetting("AWS_DEFAULT_REGION");
 	if (!region) return false;
 
 	// Conservative check: Bedrock needs a region plus either explicit env creds or a profile.
-	// Reads go through e2eApiKey so the live test only runs under E2E=1.
-	const awsProfile = e2eApiKey("AWS_PROFILE");
+	// Reads go through e2eApiKey and e2eSetting so the live test only runs under E2E=1.
+	const awsProfile = e2eSetting("AWS_PROFILE");
 	return Boolean(
 		(e2eApiKey("AWS_ACCESS_KEY_ID") && e2eApiKey("AWS_SECRET_ACCESS_KEY")) || (awsProfile && awsProfile.length > 0),
 	);
@@ -215,7 +216,7 @@ async function handleThinking<TApi extends Api>(model: Model<TApi>, options?: Op
 
 	const response = await s.result();
 
-	expect(response.stopReason, `Error: ${response.errorMessage}`).toBe("stop");
+	expect(response.stopReason, `Error: ${maskKeys(String(response.errorMessage))}`).toBe("stop");
 	expect(thinkingStarted).toBe(true);
 	expect(thinkingChunks.length).toBeGreaterThan(0);
 	expect(thinkingCompleted).toBe(true);
@@ -336,7 +337,7 @@ async function multiTurn<TApi extends Api>(model: Model<TApi>, options?: Options
 		context.messages.push(...results);
 
 		// If we got a stop response with text content, we're likely done
-		expect(response.stopReason, `Error: ${response.errorMessage}`).not.toBe("error");
+		expect(response.stopReason, `Error: ${maskKeys(String(response.errorMessage))}`).not.toBe("error");
 		if (response.stopReason === "stop") {
 			break;
 		}
@@ -808,8 +809,8 @@ describe("Generate E2E Tests", () => {
 
 	describe("Google Vertex Provider (gemini-3-flash-preview)", () => {
 		const vertexApiKey = e2eApiKey("GOOGLE_CLOUD_API_KEY");
-		const vertexProject = e2eApiKey("GOOGLE_CLOUD_PROJECT") || e2eApiKey("GCLOUD_PROJECT");
-		const vertexLocation = e2eApiKey("GOOGLE_CLOUD_LOCATION");
+		const vertexProject = e2eSetting("GOOGLE_CLOUD_PROJECT") || e2eSetting("GCLOUD_PROJECT");
+		const vertexLocation = e2eSetting("GOOGLE_CLOUD_LOCATION");
 		const isVertexConfigured = Boolean(vertexProject && vertexLocation);
 		const vertexOptions = { project: vertexProject, location: vertexLocation } as const;
 		const llm = getBundledModel("google-vertex", "gemini-3-flash-preview");
@@ -1727,7 +1728,7 @@ describe("Generate E2E Tests", () => {
 					},
 				);
 
-				expect(response.stopReason, `Error: ${response.errorMessage}`).not.toBe("error");
+				expect(response.stopReason, `Error: ${maskKeys(String(response.errorMessage))}`).not.toBe("error");
 
 				const payload = capturedPayload as {
 					additionalModelRequestFields?: {
@@ -1745,49 +1746,13 @@ describe("Generate E2E Tests", () => {
 		);
 	});
 
-	// Ollama tests require PI_LOCAL_LLM=1 and ollama installed
-	const ollamaInstalled = !!Bun.env.PI_LOCAL_LLM && !!$which("ollama");
-
-	describe.skipIf(!ollamaInstalled)("Ollama Provider (gpt-oss-20b via OpenAI Completions)", () => {
+	// Ollama tests require PI_TEST_LOCAL_LLM=1, no PI_TEST_NO_LOCAL_LLM, and ollama installed (./helpers/local-ollama.ts)
+	describe.skipIf(!ollamaLegsEnabled())("Ollama Provider (gpt-oss-20b via OpenAI Completions)", () => {
 		let llm: Model<"openai-completions"> | undefined;
 		let ollamaProcess: ChildProcess | null = null;
 
 		beforeAll(async () => {
-			if (!ollamaInstalled) return;
-			// Check if model is available, if not pull it
-			try {
-				execSync("ollama list | grep -q 'gpt-oss:20b'", { stdio: "ignore" });
-			} catch {
-				console.log("Pulling gpt-oss:20b model for Ollama tests...");
-				try {
-					execSync("ollama pull gpt-oss:20b", { stdio: "inherit" });
-				} catch {
-					console.warn("Failed to pull gpt-oss:20b model, tests will be skipped");
-					return;
-				}
-			}
-
-			// Start ollama server
-			ollamaProcess = spawn("ollama", ["serve"], {
-				stdio: "ignore",
-			});
-
-			// Wait for server to be ready
-			await new Promise<void>(resolve => {
-				const checkServer = async () => {
-					try {
-						const response = await fetch("http://localhost:11434/api/tags");
-						if (response.ok) {
-							resolve();
-						} else {
-							setTimeout(checkServer, 500);
-						}
-					} catch {
-						setTimeout(checkServer, 500);
-					}
-				};
-				setTimeout(checkServer, 1000); // Initial delay
-			});
+			ollamaProcess = await startOllama("gpt-oss:20b", 25_000);
 
 			llm = buildModel({
 				id: "gpt-oss:20b",
@@ -1819,7 +1784,7 @@ describe("Generate E2E Tests", () => {
 		it(
 			"should complete basic text generation",
 			async () => {
-				if (!llm) return;
+				if (!llm) throw new Error("the Ollama setup built no model");
 				await basicTextGeneration(llm, { apiKey: "test" });
 			},
 			{ retry: 3 },
@@ -1828,7 +1793,7 @@ describe("Generate E2E Tests", () => {
 		it(
 			"should handle tool calling",
 			async () => {
-				if (!llm) return;
+				if (!llm) throw new Error("the Ollama setup built no model");
 				await handleToolCall(llm, { apiKey: "test" });
 			},
 			{ retry: 3 },
@@ -1837,7 +1802,7 @@ describe("Generate E2E Tests", () => {
 		it(
 			"should handle streaming",
 			async () => {
-				if (!llm) return;
+				if (!llm) throw new Error("the Ollama setup built no model");
 				await handleStreaming(llm, { apiKey: "test" });
 			},
 			{ retry: 3 },
@@ -1846,7 +1811,7 @@ describe("Generate E2E Tests", () => {
 		it(
 			"should handle thinking mode",
 			async () => {
-				if (!llm) return;
+				if (!llm) throw new Error("the Ollama setup built no model");
 				await handleThinking(llm, { apiKey: "test", reasoning: Effort.Medium });
 			},
 			{ retry: 3 },
@@ -1855,7 +1820,7 @@ describe("Generate E2E Tests", () => {
 		it(
 			"should handle multi-turn with thinking and tools",
 			async () => {
-				if (!llm) return;
+				if (!llm) throw new Error("the Ollama setup built no model");
 				await multiTurn(llm, { apiKey: "test", reasoning: Effort.Medium });
 			},
 			{ retry: 3 },

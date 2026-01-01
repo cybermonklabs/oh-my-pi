@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { stream } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { maskKeys } from "./helpers/key-mask";
 import { e2eApiKey } from "./oauth";
 
 function makeContext(): Context {
@@ -31,7 +32,7 @@ describe.skipIf(!e2eApiKey("OPENAI_API_KEY"))("xhigh reasoning", () => {
 			}
 
 			const response = await s.result();
-			expect(response.stopReason, `Error: ${response.errorMessage}`).toBe("stop");
+			expect(response.stopReason, `Error: ${maskKeys(String(response.errorMessage))}`).toBe("stop");
 			expect(response.content.some(b => b.type === "text")).toBe(true);
 			expect(hasThinking || response.content.some(b => b.type === "thinking")).toBe(true);
 		});

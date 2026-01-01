@@ -9,7 +9,7 @@ interface ProbeResult {
 	retainedBytes: number;
 }
 
-const SHOULD_RUN = Bun.env.PI_SESSION_2GIB_INTEGRATION === "1";
+const SHOULD_RUN = Bun.env.PI_TEST_SESSION_2GIB_INTEGRATION === "1";
 const MAX_PEAK_BYTES = 5 * 1024 ** 3;
 const MAX_RETAINED_BYTES = 512 * 1024 ** 2;
 const probePath = path.resolve(import.meta.dir, "fixtures", "large-session-rewrite-probe.ts");
