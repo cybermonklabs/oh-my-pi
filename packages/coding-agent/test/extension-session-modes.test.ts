@@ -1,7 +1,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { getActiveRules, setActiveRules } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as discovery from "@oh-my-pi/pi-coding-agent/discovery";
@@ -11,7 +13,7 @@ import type {
 	ModeChangedEvent,
 	SessionModeResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { getActiveSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { getActiveSkills, type Skill, setActiveSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -175,24 +177,40 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	 * A real SDK session over `extension`; `cleanups` receives what releases it, in creation order. The SDK's
 	 * startup writes process-wide state, so a startup whose case has `ended` while its settings loaded stops there,
 	 * and the session takes `Main` only while no other session holds it, so a startup that outlives its file cannot
-	 * replace the next file's `Main`.
+	 * replace the next file's `Main`. `startup.skills` is the skill list it publishes; `startup.afterPublish` runs
+	 * at its first history admission after that publication, before it registers `Main`.
 	 */
 	async function startSession(
 		cleanups: CaseLifetime["cleanups"],
 		extension: ExtensionFactory,
 		settings: Record<string, unknown> = {},
 		ended = () => false,
+		startup: { skills?: Skill[]; afterPublish?: () => Promise<void>; discoverSkills?: boolean } = {},
 	) {
 		const dir = TempDir.createSync("omp-session-modes-");
 		cleanups.push(() => dir.removeSync());
 		await Settings.init({ inMemory: true, cwd: dir.path() });
 		if (ended()) throw new Error(CASE_ENDED);
+		const skills = startup.skills ?? [];
+		const sessionManager = SessionManager.create(dir.path(), dir.path());
+		const { afterPublish } = startup;
+		if (afterPublish) {
+			const admitHistory = sessionManager.admitHistory.bind(sessionManager);
+			let held = false;
+			sessionManager.admitHistory = async () => {
+				if (!held && getActiveSkills() === skills) {
+					held = true;
+					await afterPublish();
+				}
+				return await admitHistory();
+			};
+		}
 		const { session } = await createAgentSession({
 			cwd: dir.path(),
 			agentDir: dir.path(),
 			modelRegistry: registry,
 			model: getBundledModel("openai", "gpt-4o-mini"),
-			sessionManager: SessionManager.create(dir.path(), dir.path()),
+			sessionManager,
 			settings: Settings.isolated({
 				"plan.enabled": true,
 				"goal.enabled": true,
@@ -202,7 +220,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			}),
 			disableExtensionDiscovery: true,
 			extensions: [extension],
-			skills: [],
+			skills: startup.discoverSkills ? undefined : skills,
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
@@ -764,6 +782,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				const next = await createSession(() => {});
 				const nextSettings = Settings.instance;
 				const nextWrite = process.stdout.write;
+				const nextRules = getActiveRules();
 
 				gate.resolve();
 				await ending;
@@ -772,9 +791,10 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				expect(process.stdout.write).toBe(nextWrite);
 				expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(next.session);
 				expect(next.session.isDisposed).toBe(false);
-				// skill:// reads the skills the live top-level session published, and the async job pointer names the
-				// first live root: a late startup takes neither from the next fixture's session.
+				// skill:// and rule:// read the snapshots the live top-level session published, and the async job pointer
+				// names the first live root: a late startup takes none of them from the next fixture's session.
 				expect(getActiveSkills()).toBe(next.session.skills);
+				expect(getActiveRules()).toBe(nextRules);
 				expect(next.session.asyncJobManager).toBe(AsyncJobManager.instance());
 				await next.session.prompt("use the next fixture's model");
 				expect(next.provider.calls).toHaveLength(1);
@@ -784,6 +804,251 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			}
 		},
 	);
+
+	/**
+	 * A startup of `Main` held in its extension factory (before the SDK publishes its skill and rule snapshots) and
+	 * again at its first history admission after that publication (before it registers `Main`). Its registration
+	 * fails while another session holds `Main`.
+	 */
+	function heldStartup(skills: Skill[] = [], holdInFactory = true) {
+		const inFactory = Promise.withResolvers<void>();
+		const factoryGate = Promise.withResolvers<void>();
+		const published = Promise.withResolvers<void>();
+		const publishedGate = Promise.withResolvers<void>();
+		if (!holdInFactory) factoryGate.resolve();
+		const outcome = start((cleanups, ended) =>
+			startSession(
+				cleanups,
+				async () => {
+					inFactory.resolve();
+					await factoryGate.promise;
+				},
+				{},
+				ended,
+				{
+					skills,
+					afterPublish: async () => {
+						published.resolve();
+						await publishedGate.promise;
+					},
+				},
+			),
+		).then(
+			() => "unexpected successful startup",
+			(error: Error) => error.constructor.name,
+		);
+		return {
+			outcome,
+			inFactory: inFactory.promise,
+			/** Lets it publish; resolves with the snapshots it published, while it waits before its registration. */
+			async publish() {
+				factoryGate.resolve();
+				await published.promise;
+				return { skills: getActiveSkills(), rules: getActiveRules() };
+			},
+			/** Lets it go on to its registration; resolves with the name of what that threw. */
+			fail() {
+				publishedGate.resolve();
+				return outcome;
+			},
+			release() {
+				factoryGate.resolve();
+				publishedGate.resolve();
+			},
+		};
+	}
+
+	/** The session holding `Main` and the snapshots it published. */
+	async function liveMain() {
+		const live = await createSession(() => {});
+		expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(live.session);
+		return { session: live.session, skills: getActiveSkills(), rules: getActiveRules() };
+	}
+
+	it.each(["older first", "newer first"] as const)(
+		"two startups denied Main leave the live session's snapshots when they fail %s",
+		async order => {
+			const older = heldStartup();
+			const newer = heldStartup();
+			try {
+				await Promise.all([older.inFactory, newer.inFactory]);
+				const live = await liveMain();
+				const olderPublished = await older.publish();
+				const newerPublished = await newer.publish();
+				expect(newerPublished.skills).not.toBe(olderPublished.skills);
+				expect(newerPublished.rules).not.toBe(olderPublished.rules);
+				const [first, second] = order === "older first" ? [older, newer] : [newer, older];
+				expect(await first.fail()).toBe("AgentIdOwnedError");
+				// The other startup has not failed yet: its snapshots are the newest no failed startup published.
+				const pending = order === "older first" ? newerPublished : olderPublished;
+				expect(getActiveSkills()).toBe(pending.skills);
+				expect(getActiveRules()).toBe(pending.rules);
+				expect(await second.fail()).toBe("AgentIdOwnedError");
+				expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(live.session);
+				expect(getActiveSkills()).toBe(live.skills);
+				expect(getActiveRules()).toBe(live.rules);
+			} finally {
+				older.release();
+				newer.release();
+				await Promise.allSettled([older.outcome, newer.outcome]);
+			}
+		},
+	);
+
+	it("a startup denied Main leaves the live session's snapshots when it published after them", async () => {
+		const late = heldStartup();
+		try {
+			await late.inFactory;
+			const live = await liveMain();
+			await late.publish();
+			expect(await late.fail()).toBe("AgentIdOwnedError");
+			expect(getActiveSkills()).toBe(live.skills);
+			expect(getActiveRules()).toBe(live.rules);
+		} finally {
+			late.release();
+			await late.outcome;
+		}
+	});
+
+	it("a startup denied Main leaves the snapshots of the session that published after it", async () => {
+		const late = heldStartup([], false);
+		try {
+			await late.publish();
+			const live = await liveMain();
+			expect(await late.fail()).toBe("AgentIdOwnedError");
+			expect(getActiveSkills()).toBe(live.skills);
+			expect(getActiveRules()).toBe(live.rules);
+		} finally {
+			late.release();
+			await late.outcome;
+		}
+	});
+
+	it("a startup denied Main leaves the live session's skills when both pass the same skill list", async () => {
+		const shared: Skill[] = [];
+		const late = heldStartup(shared, false);
+		try {
+			expect((await late.publish()).skills).toBe(shared);
+			const live = await start((cleanups, ended) => startSession(cleanups, () => {}, {}, ended, { skills: shared }));
+			const liveRules = getActiveRules();
+			expect(live.session.skills).toBe(shared);
+			expect(await late.fail()).toBe("AgentIdOwnedError");
+			expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(live.session);
+			expect(getActiveSkills()).toBe(shared);
+			expect(getActiveRules()).toBe(liveRules);
+		} finally {
+			late.release();
+			await late.outcome;
+		}
+	});
+
+	it("a startup denied Main leaves snapshots set after its publication", async () => {
+		const late = heldStartup();
+		try {
+			await late.inFactory;
+			await liveMain();
+			await late.publish();
+			const reloadedSkills: Skill[] = [];
+			const reloadedRules = [...getActiveRules()];
+			setActiveSkills(reloadedSkills);
+			setActiveRules(reloadedRules);
+			expect(await late.fail()).toBe("AgentIdOwnedError");
+			expect(getActiveSkills()).toBe(reloadedSkills);
+			expect(getActiveRules()).toBe(reloadedRules);
+		} finally {
+			late.release();
+			await late.outcome;
+		}
+	});
+
+	it.each([false, true])("publishes a live rediscovery, with a pending denied startup = %s", async overlapping => {
+		const skillName = "reader-rediscovered-skill";
+		const late = heldStartup();
+		try {
+			await late.inFactory;
+			const { session } = await start((cleanups, ended) =>
+				startSession(cleanups, () => {}, { "skills.enabled": true }, ended, { discoverSkills: true }),
+			);
+			expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(session);
+			expect(getActiveSkills()).toBe(session.skills);
+			expect(session.skills.map(skill => skill.name)).not.toContain(skillName);
+			const provisional = await late.publish();
+			expect(getActiveSkills()).toBe(provisional.skills);
+			if (!overlapping) expect(await late.fail()).toBe("AgentIdOwnedError");
+			await Bun.write(
+				`${session.sessionManager.getCwd()}/.omp/skills/${skillName}/SKILL.md`,
+				`---\nname: ${skillName}\ndescription: Added for the live session.\n---\n\nbody\n`,
+			);
+			const discover = session.skillRediscoveryHost().rediscoverForUnknownName;
+			if (!discover) throw new Error("UNKNOWN: the live session does not support skill rediscovery");
+			const updated = await discover();
+			expect(updated?.map(skill => skill.name)).toContain(skillName);
+			expect(session.skills.map(skill => skill.name)).toContain(skillName);
+			if (overlapping) expect(await late.fail()).toBe("AgentIdOwnedError");
+			expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(session);
+			expect(getActiveSkills().map(skill => skill.name)).toContain(skillName);
+		} finally {
+			late.release();
+			await late.outcome;
+		}
+	});
+
+	// A startup that holds `Main` can publish again before it starts: a tool an extension registers after the SDK took
+	// its tool snapshot and before it listens for registrations is installed then, and the prompt rebuild that installs
+	// it publishes the rules it found. When that startup then fails, those rules go with it.
+	it("a startup that publishes again after taking Main and then fails leaves the snapshots from before it", async () => {
+		const before = { skills: [] as Skill[], rules: [...getActiveRules()] };
+		setActiveSkills(before.skills);
+		setActiveRules(before.rules);
+		const registry = AgentRegistry.global();
+		let api: Parameters<ExtensionFactory>[0] | undefined;
+		let firstRules: unknown;
+		let rulesAtFailure: unknown;
+		const registerIfAvailable = registry.registerIfAvailable.bind(registry);
+		vi.spyOn(registry, "registerIfAvailable").mockImplementationOnce((input, expected) => {
+			const ref = registerIfAvailable(input, expected);
+			api?.registerTool({
+				name: "late_startup_tool",
+				label: "Late Startup Tool",
+				description: "Registered while the SDK builds the session.",
+				parameters: type({}),
+				async execute() {
+					return { content: [{ type: "text", text: "late" }] };
+				},
+			});
+			return ref;
+		});
+		const attach = vi.spyOn(registry, "attachSession").mockImplementationOnce(() => {
+			rulesAtFailure = getActiveRules();
+			return false;
+		});
+		const outcome = await start((cleanups, ended) =>
+			startSession(
+				cleanups,
+				pi => {
+					api = pi;
+				},
+				{},
+				ended,
+				{
+					afterPublish: async () => {
+						firstRules = getActiveRules();
+					},
+				},
+			),
+		).then(
+			() => "unexpected successful startup",
+			(error: Error) => error.message,
+		);
+		expect(outcome).toContain("was replaced during session initialization");
+		expect(attach).toHaveBeenCalledTimes(1);
+		// The startup published twice: its first rules, then the rules of its rebuilt prompt.
+		expect(firstRules).toBeDefined();
+		expect(rulesAtFailure).not.toBe(firstRules);
+		expect(rulesAtFailure).not.toBe(before.rules);
+		expect(getActiveRules()).toBe(before.rules);
+		expect(getActiveSkills()).toBe(before.skills);
+	});
 
 	it("keeps the next TUI's presenter when a stopped startup hook resumes", async () => {
 		const entered = Promise.withResolvers<void>();

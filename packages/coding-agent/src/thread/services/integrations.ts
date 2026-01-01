@@ -15,8 +15,9 @@
  *   worker with synchronous getters (`rpcSync`), since `resolveLocalRoot` reads them synchronously;
  *   a worker-side one reaches main as a snapshot of its current values.
  * - **Prepared extensions** (`"prepared-extension"`): a `PreparedExtension` crosses as its module
- *   path and scope; the receiver re-imports the module on first bind, so the factory runs in the receiving
- *   thread against that thread's `ExtensionAPI`. Model providers such factories register in a
+ *   path, scope and module hash; the receiver re-imports the module on first bind, so the factory runs in the
+ *   receiving thread against that thread's `ExtensionAPI`, under the hash of the bytes that import ran (the sender's
+ *   when the file has not changed since). Model providers such factories register in a
  *   worker are dropped by the worker's model-registry mirror: the parent bound the same prepared
  *   extensions to main's registry, which the mirror follows (see `./auth`).
  *
@@ -27,7 +28,7 @@
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
-import { importExtensionModule } from "../../extensibility/extensions/loader";
+import { factoryImportedOnBind, importExtensionModule } from "../../extensibility/extensions/loader";
 import type { ExtensionFactory, ExtensionScope, PreparedExtension } from "../../extensibility/extensions/types";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import {
@@ -288,18 +289,16 @@ function isPreparedExtension(value: unknown): value is PreparedExtension {
 	);
 }
 
-/** A factory that imports `resolvedPath` in the calling thread on first use and runs its export. */
+/** A factory that imports `resolvedPath` in the thread that binds it, once per thread, and runs its export. */
 function threadLocalFactory(resolvedPath: string, scope: ExtensionScope): ExtensionFactory {
-	return async api => {
+	return factoryImportedOnBind(() => {
 		let pending = extensionImports.get(resolvedPath);
 		if (!pending) {
 			pending = importExtensionModule({ path: resolvedPath, scope }, resolvedPath);
 			extensionImports.set(resolvedPath, pending);
 		}
-		const prepared = await pending;
-		if (!prepared.factory) throw new Error(prepared.error ?? `Extension ${resolvedPath} exports no factory`);
-		await prepared.factory(api);
-	};
+		return pending;
+	});
 }
 
 function isWirePreparedExtension(value: unknown): value is WirePreparedExtension {

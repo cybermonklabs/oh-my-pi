@@ -46,7 +46,6 @@ import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import {
-	getActiveSkills,
 	type LoadSkillsResult,
 	loadSkills,
 	loadSkillsFromDir,
@@ -111,6 +110,7 @@ import {
 } from "../tools/xdev";
 import type { EditModeSetting } from "../edit/settings";
 import { resolveEditMode } from "../utils/edit-mode";
+import type { SnapshotPublication } from "../utils/published-snapshot";
 import { declaredTools, TOOL_DECLARATION_KEYS } from "../utils/tool-declarations";
 import {
 	extractPermissionLocations,
@@ -409,6 +409,8 @@ interface SessionToolsOptions {
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
 	skillsReloadable?: boolean;
+	/** The startup's skill snapshot publication this session publishes through (`AgentSessionConfig.skillsPublication`). */
+	skillsPublication?: SnapshotPublication<readonly Skill[]>;
 	/**
 	 * Fixed `skills` came from a parent forwarding its own discovery to a
 	 * subagent (perf only): `discoverStartupSkillPaths` still merges the
@@ -2347,6 +2349,7 @@ export class SessionTools {
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
 	#skillsReloadable: boolean;
+	readonly #skillsPublication: SnapshotPublication<readonly Skill[]> | undefined;
 	/** The skill rediscovery in flight, shared by concurrent misses (see {@link shareSkillRediscovery}). */
 	#skillsRediscovery: Promise<readonly Skill[]> | undefined;
 	/** Earliest time (ms since epoch) a name no loaded skill owns may start another rediscovery. */
@@ -2433,6 +2436,7 @@ export class SessionTools {
 		this.#skillWarnings = options.skillWarnings ?? [];
 		this.#skillsSettings = options.skillsSettings;
 		this.#skillsReloadable = options.skillsReloadable ?? true;
+		this.#skillsPublication = options.skillsPublication;
 		// Seed from the construction slate (top-level tools plus xd:// mounts).
 		// Left empty, getEnabledToolNames() falls back to live agent.state.tools,
 		// so an early reconcile (think after the startup model resolution)
@@ -2689,9 +2693,7 @@ export class SessionTools {
 			}
 			this.#skills = [...skills];
 			this.#promptSkills = this.#skills;
-			if (this.#host.agentKind() === "main") {
-				setActiveSkills(this.#skills);
-			}
+			this.#publishSkills(this.#skills);
 			await this.refreshBaseSystemPrompt();
 			this.#host.notifyCommandMetadataChanged();
 		});
@@ -2722,8 +2724,10 @@ export class SessionTools {
 	/**
 	 * Discovers this session's skills again and adopts them when they differ from the list (a skill
 	 * added, or one removed, which a stale-skill miss joining this pass must see gone); otherwise the
-	 * list, the prompt and the process snapshot stay as they were. The process snapshot follows only
-	 * while it is this session's list, so another session's stays published.
+	 * list, the prompt and the process snapshot stay as they were. The process snapshot follows through
+	 * this session's own publication ({@link #publishSkills}): a startup still deciding whether it runs
+	 * may show its own list on top meanwhile, and when it fails, `skill://` reads the list this session
+	 * adopted, not the one it left. Another session's publication stays published.
 	 */
 	#adoptNewSkills(): Promise<readonly Skill[]> {
 		return this.runToolRegistryMutation(async () => {
@@ -2737,15 +2741,25 @@ export class SessionTools {
 			) {
 				return this.#skills;
 			}
-			const published = getActiveSkills() === this.#skills;
 			this.#skills = discovered.skills;
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
-			if (published) setActiveSkills(this.#skills);
+			this.#publishSkills(this.#skills);
 			await this.refreshBaseSystemPrompt();
 			this.#host.notifyCommandMetadataChanged();
 			return this.#skills;
 		});
+	}
+
+	/**
+	 * Publishes this session's skill list to the process snapshot `skill://` reads: through its startup's publication
+	 * when it has one ({@link SessionToolsOptions.skillsPublication}), so the list stays provisional while that
+	 * startup may still fail and sits under any newer startup's publication; else, for a top-level session, as the
+	 * snapshot itself. A subagent publishes nothing.
+	 */
+	#publishSkills(skills: readonly Skill[]): void {
+		if (this.#skillsPublication) this.#skillsPublication.set(skills);
+		else if (this.#host.agentKind() === "main") setActiveSkills(skills);
 	}
 
 	/** A fresh discovery of this session's skills, with the skills settings it ran under. */
@@ -6091,9 +6105,7 @@ export class SessionTools {
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
 
-		if (this.#host.agentKind() === "main") {
-			setActiveSkills(this.#skills);
-		}
+		this.#publishSkills(this.#skills);
 	}
 
 	/**
@@ -6400,9 +6412,7 @@ export class SessionTools {
 		}
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
-		if (this.#host.agentKind() === "main") {
-			setActiveSkills(this.#skills);
-		}
+		this.#publishSkills(this.#skills);
 	}
 
 	/** Selects enabled tools, ignoring names absent from the registry. */

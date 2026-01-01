@@ -43,7 +43,7 @@ import { InternalUrlRouter } from "../../internal-urls/router";
 import { EventBus } from "../../utils/event-bus";
 import * as TypeBox from "../legacy-typebox";
 import { resolveExtensionDirectory } from "./directory-resolution";
-import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/legacy-pi-compat";
+import { installLegacyPiSpecifierShim, reloadLegacyPiModule } from "../plugins/legacy-pi-compat";
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
 
 import { resolvePath, withHostGuard } from "../utils";
@@ -539,18 +539,6 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 }
 
 /**
- * Hash the module before import. Prepared factories keep this value, so rebinding cannot accidentally name bytes
- * that changed on disk after the code was loaded. Inline factories have no module file.
- */
-async function extensionModuleHash(resolvedPath: string): Promise<string | undefined> {
-	try {
-		return new Bun.CryptoHasher("sha256").update(await Bun.file(resolvedPath).bytes()).digest("hex");
-	} catch {
-		return undefined;
-	}
-}
-
-/**
  * Create an Extension object with empty collections.
  */
 function createExtension(extensionPath: string, resolvedPath: string): Extension {
@@ -609,9 +597,8 @@ export async function importExtensionModule(
 	const { path: extensionPath, scope } = toExtensionPathEntry(input);
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
-		const moduleHash = await extensionModuleHash(resolvedPath);
-		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
-		const factory = getExtensionFactory(module);
+		const { module, entryBytes } = await withHostGuard(() => reloadLegacyPiModule(resolvedPath));
+		const factory = getExtensionFactory(module as LoadedExtensionModule);
 
 		if (typeof factory !== "function") {
 			return {
@@ -623,6 +610,12 @@ export async function importExtensionModule(
 			};
 		}
 
+		// The hash covers exactly the entry's bytes: the ones this load read once and ran, whatever another load of the
+		// same file or an edit did meanwhile, so rebinding a prepared factory cannot name other bytes. It does not cover
+		// imported modules: a change there needs the registration's `version` raised (docs/session.md). Inline factories
+		// have no file.
+		const moduleHash =
+			entryBytes === undefined ? undefined : new Bun.CryptoHasher("sha256").update(entryBytes).digest("hex");
 		return { path: extensionPath, scope, factory, resolvedPath, moduleHash, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -636,6 +629,42 @@ export async function importExtensionModule(
 	}
 }
 
+/**
+ * Factories that import their module in the thread that binds them, by the import each runs: a prepared extension
+ * another thread sent carries one (see {@link factoryImportedOnBind}).
+ */
+const importsOnBind = new WeakMap<ExtensionFactory, () => Promise<PreparedExtension>>();
+
+/**
+ * A factory that imports its module through `load` in the thread that binds it. A binding runs the factory that import
+ * gives under the hash of the bytes that import ran, not the hash the sending thread prepared: when the file changed
+ * in between, no record built under the old hash is read for the new code.
+ */
+export function factoryImportedOnBind(load: () => Promise<PreparedExtension>): ExtensionFactory {
+	const factory: ExtensionFactory = async api => {
+		const imported = await load();
+		if (!imported.factory) throw new Error(imported.error ?? `Extension ${imported.resolvedPath} exports no factory`);
+		await imported.factory(api);
+	};
+	importsOnBind.set(factory, load);
+	return factory;
+}
+
+/** What `prepared`, whose factory is `factory`, binds as: itself, or for a factory imported on bind, its import. */
+async function importOnBind(prepared: PreparedExtension, factory: ExtensionFactory): Promise<PreparedExtension> {
+	const load = importsOnBind.get(factory);
+	if (!load) return prepared;
+	const imported = await load();
+	if (imported.factory && imported.moduleHash !== prepared.moduleHash) {
+		logger.warn("Extension changed after another thread prepared it; bound under the hash of the bytes it ran", {
+			path: prepared.resolvedPath,
+			preparedHash: prepared.moduleHash,
+			runHash: imported.moduleHash,
+		});
+	}
+	return imported;
+}
+
 async function bindExtension(
 	extensionPath: string,
 	imported: PreparedExtension,
@@ -643,13 +672,18 @@ async function bindExtension(
 	eventBus: EventBus,
 	runtime: IExtensionRuntime,
 ): Promise<{ extension: Extension | null; error: string | null }> {
-	const factory = imported.factory;
-	if (imported.error !== null || factory === null) {
+	const preparedFactory = imported.factory;
+	if (imported.error !== null || preparedFactory === null) {
 		return { extension: null, error: imported.error };
 	}
 	try {
+		const bound = await importOnBind(imported, preparedFactory);
+		const factory = bound.factory;
+		if (factory === null) {
+			return { extension: null, error: bound.error ?? `Extension ${imported.resolvedPath} exports no factory` };
+		}
 		const extension = createExtension(extensionPath, imported.resolvedPath);
-		extension.moduleHash = imported.moduleHash;
+		extension.moduleHash = bound.moduleHash;
 		// A host factory whose handlers read no session history keeps that mark in every session it is bound into.
 		if (Object.hasOwn(factory, READS_NO_SESSION_HISTORY)) extension.readsNoSessionHistory = true;
 		// A host's inline factory has no module path: a child session rebinds it at `inline` scope, under the owner

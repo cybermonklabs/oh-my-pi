@@ -324,4 +324,49 @@ describe("integrations thread service", () => {
 		expect(outcome.error).toBeUndefined();
 		expect(received).toMatchObject({ extensions: scopes.map(scope => ({ path: prepared.path, scope })) });
 	}, 20_000);
+
+	// A worker recorded a reducer state the extension's old code built, under the hash main prepared, and the file
+	// changed before another worker imported the module. That worker runs the new code, so it must not read the old
+	// code's state as its own: it reads every entry instead. Workers build and read the record, so the reducers main
+	// registered, which no worker binds, take no part in its digest.
+	it("folds every entry with a worker's new extension code instead of reading a record of the old code", async () => {
+		const file = path.join(dir, "counting-extension.ts");
+		const id = `fixture.thread-edited.${dir}`;
+		const delivery = `thread-edited-delivery.${path.basename(dir)}`;
+		const source = (increment: number) => `export default function (pi) {
+	pi.registerSessionReducer({
+		id: ${JSON.stringify(id)},
+		version: 1,
+		scope: "file",
+		retains: "the deliveries counted",
+		init: () => ({ count: 0 }),
+		step(state, entry) {
+			if (entry.type === "custom" && entry.customType === ${JSON.stringify(delivery)}) state.count += ${increment};
+		},
+		read: state => state.count,
+		validate: state => typeof state === "object" && state !== null && Number.isSafeInteger(state.count),
+	});
+}
+`;
+		const sha256 = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+		await Bun.write(file, source(1));
+		const prepared = await importExtensionModule({ path: file, scope: "explicit" }, dir);
+		expect(prepared.error).toBeNull();
+		const { entries, sessionId } = await probe.recordDeliveries([prepared], dir, delivery);
+		const readInNewWorker = async () => {
+			await fixture.stop();
+			fixture = await startServiceWorker<IntegrationsProbe>(
+				new URL("../fixtures/integrations-worker.ts", import.meta.url),
+				[settingsThreadService, authService, integrationsThreadService],
+			);
+			probe = fixture.probe;
+			return probe.readReducer([prepared], dir, entries, sessionId, id);
+		};
+		// Control: a worker that imports the unchanged file reads the record.
+		expect(await readInNewWorker()).toEqual({ accepted: true, count: 3, moduleHash: sha256(source(1)) });
+
+		await Bun.write(file, source(10));
+
+		expect(await readInNewWorker()).toEqual({ accepted: false, count: 30, moduleHash: sha256(source(10)) });
+	}, 30_000);
 });
