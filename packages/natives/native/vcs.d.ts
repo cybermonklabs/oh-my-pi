@@ -74,18 +74,26 @@ export declare function clone(
 	signal?: AbortSignal,
 ): Promise<void>;
 
-/** Sever a copied working tree from shared git metadata. */
+/**
+ * Sever a copied working tree from shared git metadata. `signal` ends a wait
+ * for the source's worktree registration lock; `onNotice` hears what it says.
+ */
 export declare function detachGitDir(
 	worktreeRoot: string,
 	sourceCommonDir: string,
 	signal?: AbortSignal,
+	onNotice?: (error: Error | null, notice: string) => void,
 ): Promise<"no-git" | "independent" | "detached">;
 
 /** Preserve isolation-local Git objects in the source without changing its refs or index. */
 export declare function copyGitObjects(isolationRoot: string, sourceRoot: string): Promise<void>;
 
-/** Run Git's checkout hook in a new linked worktree and return its output and exit status. */
+/**
+ * Run the checkout hook of the checkout `sourceRoot` in its new linked worktree `worktreeRoot`, as
+ * `git worktree add` run in `sourceRoot` runs it; exit status 0 and no output when there is no hook.
+ */
 export declare function runPostCheckoutHook(
+	sourceRoot: string,
 	worktreeRoot: string,
 	head: string,
 ): Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array }>;

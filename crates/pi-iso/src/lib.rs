@@ -36,10 +36,16 @@ mod apfs;
 mod btrfs;
 pub mod cow;
 mod diff;
+pub mod git_process;
+mod hooks;
+mod identity;
 mod linux_reflink;
 mod overlayfs;
+pub mod pipes;
+pub mod pool;
 mod projfs;
 mod rcopy;
+mod registration;
 #[cfg(all(test, unix))]
 mod testprog;
 mod tree;
@@ -47,6 +53,12 @@ mod windows_block_clone;
 mod zfs;
 
 pub use diff::{ChangeKind, Diff, FileChange};
+pub use hooks::run_post_checkout;
+pub use identity::same_file;
+pub use registration::{
+	RegistrationGuard, RegistrationLockError, WAIT_LIMIT, WAIT_NOTICE, WaitHooks,
+	lock_worktree_registrations, lock_worktree_registrations_to_clean_up, with_wait_hooks,
+};
 pub use tree::CloneExclusions;
 
 /// Stable identifier for which backend a build was compiled with.
