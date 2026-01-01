@@ -24,12 +24,15 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { hasRestorableTurn } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { lastMessageReducer } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const MOCK_API_SOURCE = "restore-after-stop-before-retry-test";
 const SESSION_ID = "stop-before-retry-session";
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+const BRANCH_END_REFUSED = "The stored branch could not be read at the stop";
+const STOP_SAVE_REFUSED = "The stop record could not be saved";
 let savedEnv: Record<string, string | undefined> = {};
 let root: TempDir;
 const cleanups: Array<() => unknown> = [];
@@ -97,6 +100,34 @@ async function openStrandedSession(options: { abortAtContinuationStart?: boolean
 	settings.setModelRole("default", `${model.provider}/${model.id}`);
 	const sessionManager = SessionManager.create(root.join("home", "work"), root.join("sessions"));
 	const session = new AgentSession({ agent, sessionManager, settings, modelRegistry, providerSessionId: SESSION_ID });
+	// Instruments for a stop whose session cannot read where its stored branch ends (a session read from its newest
+	// compaction on whose resume record no longer holds), or cannot save the stop's record.
+	let readToRefuse = 0;
+	let reads = 0;
+	let refuseStopSave = false;
+	const refused: number[] = [];
+	const notices: string[] = [];
+	const read = sessionManager.readReducer.bind(sessionManager);
+	const historyLoaded = sessionManager.isHistoryLoaded.bind(sessionManager);
+	vi.spyOn(sessionManager, "isHistoryLoaded").mockImplementation(() => (readToRefuse ? false : historyLoaded()));
+	vi.spyOn(sessionManager, "readReducer").mockImplementation((...args: Parameters<typeof read>) => {
+		if (readToRefuse && args[0] === lastMessageReducer && ++reads === readToRefuse) {
+			refused.push(reads);
+			throw new Error(BRANCH_END_REFUSED);
+		}
+		return read(...args);
+	});
+	const appendMessage = sessionManager.appendMessage.bind(sessionManager);
+	vi.spyOn(sessionManager, "appendMessage").mockImplementation((...args: Parameters<typeof appendMessage>) => {
+		const [message] = args;
+		if (refuseStopSave && message.role === "assistant" && message.errorMessage === "Retry cancelled") {
+			throw new Error(STOP_SAVE_REFUSED);
+		}
+		return appendMessage(...args);
+	});
+	session.subscribe(event => {
+		if (event.type === "notice" && event.source === "retry") notices.push(event.message);
+	});
 	if (options.abortAtContinuationStart) {
 		session.setIrcWakeTurnObserver(() => {
 			session.abortRetry();
@@ -136,6 +167,21 @@ async function openStrandedSession(options: { abortAtContinuationStart?: boolean
 		window: window.promise,
 		secondRetry: secondRetry.promise,
 		release: () => release.resolve(),
+		refused,
+		notices,
+		/** Esc while the `index`th read of the stored branch's end it makes is refused. */
+		stopWithReadFailure(index: number): void {
+			readToRefuse = index;
+			try {
+				session.abortRetry();
+			} finally {
+				readToRefuse = 0;
+			}
+		},
+		/** Whether the session refuses to save the `Retry cancelled` record a stop ends the turn with. */
+		refuseStopSave(refuse: boolean): void {
+			refuseStopSave = refuse;
+		},
 		/** Quits (a dispose with no reason), then reads the file as `omp --restore` would. */
 		async quitAndReopen() {
 			disposed = true;
@@ -158,6 +204,47 @@ async function openStrandedSession(options: { abortAtContinuationStart?: boolean
 }
 
 describe("a stop after a key retry's backoff, before its continuation started", () => {
+	// Esc is durable: the stop is recorded whatever a read of the stored branch's end did, so `omp --restore` does not
+	// retry the turn the user stopped. Read 1 is the close's own read of the end; read 2 is its stop's check.
+	it.each([1, 2])(
+		"Esc prevents restore from retrying a stopped turn, even when branch read %i fails",
+		async index => {
+			const stranded = await openStrandedSession();
+			const prompt = stranded.session.prompt("go");
+			await stranded.window;
+			stranded.stopWithReadFailure(index);
+			stranded.release();
+			await prompt;
+			await stranded.session.waitForIdle();
+			const reopened = await stranded.quitAndReopen();
+			const retryStarts = stranded.retries.filter(event => event.type === "auto_retry_start").length;
+			expect(stranded.refused).toEqual([index]);
+			expect(retryStarts).toBe(1);
+			expect(stranded.retries.at(-1)).toEqual({ type: "auto_retry_end", finalError: "Retry cancelled" });
+			expect(reopened.restorable).toBe(false);
+			expect(stranded.notices.filter(message => message.includes("could not save the stop"))).toEqual([]);
+		},
+		30_000,
+	);
+
+	it("tells the user when the stop cannot be saved, so omp --restore can still retry the turn", async () => {
+		const stranded = await openStrandedSession();
+		const prompt = stranded.session.prompt("go");
+		await stranded.window;
+		stranded.refuseStopSave(true);
+		stranded.session.abortRetry();
+		stranded.release();
+		await prompt;
+		await stranded.session.waitForIdle();
+		stranded.refuseStopSave(false);
+		const reopened = await stranded.quitAndReopen();
+		expect(stranded.retries.at(-1)).toEqual({ type: "auto_retry_end", finalError: "Retry cancelled" });
+		expect(reopened.restorable).toBe(true);
+		expect(stranded.notices).toEqual([
+			`The retry was stopped, but the session could not save the stop (${STOP_SAVE_REFUSED}). So \`omp --restore\` can still retry the stopped turn.`,
+		]);
+	}, 30_000);
+
 	it("control: the held wait is the retry's continuation, which runs the retry once released", async () => {
 		const stranded = await openStrandedSession();
 		const prompt = stranded.session.prompt("go");
