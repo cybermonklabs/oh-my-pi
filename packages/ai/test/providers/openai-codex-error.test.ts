@@ -11,10 +11,17 @@ describe("isRetryableCodexFailureEvent", () => {
 		expect(isRetryableCodexFailureEvent({ code: "model_error" })).toBe(true);
 	});
 
-	it("prefers nested error.code over the top-level code (matching the factory)", () => {
-		// The error.code chain wins, so a non-retryable nested code with no retryable message
-		// is NOT retryable even though the top-level code is retryable.
-		expect(isRetryableCodexFailureEvent({ code: "server_error", error: { code: "bad_request" } })).toBe(false);
+	it("reads a retryable code anywhere in the frame, the top-level one included (matching the factory)", () => {
+		// A retryable server-error code anywhere in the frame is its verdict when no refusal code stands, so a
+		// top-level `server_error` beside a nested `bad_request` is retryable, and the factory reports that code.
+		const frame = { code: "server_error", error: { code: "bad_request" } };
+		expect(isRetryableCodexFailureEvent(frame)).toBe(true);
+		expect(createCodexProviderStreamError(frame).code).toBe("server_error");
+		expect(createCodexProviderStreamError(frame).retryable).toBe(true);
+	});
+
+	it("keeps a frame whose codes name no retryable error terminal (control)", () => {
+		expect(isRetryableCodexFailureEvent({ code: "invalid_request", error: { code: "bad_request" } })).toBe(false);
 	});
 
 	it("detects retryable messages when the code is absent or unknown", () => {
