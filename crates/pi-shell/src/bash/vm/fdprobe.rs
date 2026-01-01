@@ -399,12 +399,12 @@ fn read_once(
 		return Ok(err(&bad_fd()));
 	};
 	let regular = h.kind() == Some(FileKind::Regular);
-	let buf = &mut sc.io().input;
-	buf.clear();
-	buf.resize(max, 0);
+	// One read(2) of at most `max` bytes, within the limit of held input.
+	let max = max.min(super::probe::INPUT_MAX);
+	let mut buf = vec![0u8; max];
 	let mut got = 0;
 	loop {
-		match h.poll_read(tcx, &mut sc.io().input[got..]) {
+		match h.poll_read(tcx, &mut buf[got..]) {
 			Poll::Ready(Ok(n)) => {
 				got += n;
 				// The kernel fills a regular file's read but at the end;
@@ -419,7 +419,6 @@ fn read_once(
 				if got > 0 {
 					break;
 				}
-				sc.io().input.clear();
 				return Ok(err(&e));
 			},
 			Poll::Pending if got > 0 => break,
@@ -427,16 +426,14 @@ fn read_once(
 				if let Some(ns) = timeout_ns
 					&& timed_out(tcx, cx, sc, ns)
 				{
-					sc.io().input.clear();
 					return Ok(FdAnswer::Read { data: BString::default(), timed_out: true });
 				}
 				return Err(WaitKey::Read { fd });
 			},
 		}
 	}
-	let input = &mut sc.io().input;
-	input.truncate(got);
-	Ok(FdAnswer::Read { data: BString::from(std::mem::take(input)), timed_out: false })
+	buf.truncate(got);
+	Ok(FdAnswer::Read { data: BString::from(buf), timed_out: false })
 }
 
 /// zsh `bin_syswrite`'s loop of `write(2)`s. A chunk counts once it is out

@@ -871,6 +871,7 @@ fn is_isdir(err: &io::Error) -> bool {
 }
 
 #[cfg(all(test, unix))]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use std::{
 		ffi::OsString,

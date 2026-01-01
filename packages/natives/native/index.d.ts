@@ -3492,6 +3492,11 @@ export interface PtyRunResult {
   cancelled: boolean
   /** Whether command timed out. */
   timedOut: boolean
+  /**
+   * Set when the run stopped waiting for the child's exit (past the kill grace and the exit wait):
+   * the child was signalled, but its end is not confirmed.
+   */
+  stopUnconfirmed?: boolean
 }
 
 /** Options for running a command in a PTY session. */
@@ -4153,6 +4158,12 @@ export interface ShellRunResult {
    * The exit code is still the command's. Absent otherwise.
    */
   outputDropped?: boolean
+  /**
+   * True when the run was stopped but did not wind down within the
+   * shell's grace: its command was sent `KILL` with no word that the run
+   * ended, so its stop is not confirmed. Absent otherwise.
+   */
+  stopUnconfirmed?: boolean
 }
 
 /** Native non-executing visualization transformations. */

@@ -56,10 +56,13 @@ impl Spec<'_> {
 
 /// What one run of `mapfile` stores, as `(line number, line)` with lines
 /// numbered from 1 after the skipped ones, and the line whose callback is
-/// due: the next run stores it.
+/// due: the next run stores it. `too_long`: the input read grew past
+/// [`probe::INPUT_MAX`](crate::bash::vm::probe::INPUT_MAX), and the run
+/// fails.
 struct Batch {
 	lines:    Vec<(u64, BString)>,
 	callback: Option<(u64, BString)>,
+	too_long: bool,
 }
 
 /// `mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd]
@@ -153,7 +156,11 @@ pub fn mapfile(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			None => return done(1),
 		}
 	}
-	let Batch { lines, callback } = read_run(ctx, &spec, run)?;
+	let Batch { lines, callback, too_long } = read_run(ctx, &spec, run)?;
+	if too_long {
+		ctx.usage(format!("read error: {}: {}", spec.fd, crate::bash::vm::probe::too_long()));
+		return done(1);
+	}
 	if strip {
 		super::vars::strip_nameref(ctx, name)?;
 	}
@@ -193,7 +200,7 @@ fn unsigned(arg: &[u8]) -> Option<u64> {
 /// its callback's or the count, and nothing past them: a run after a
 /// callback first stores that callback's line, the previous run's last.
 fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super::Need> {
-	let mut batch = Batch { lines: Vec::new(), callback: None };
+	let mut batch = Batch { lines: Vec::new(), callback: None, too_long: false };
 	if spec.count == 0 && spec.callback.is_none() {
 		let probe = Probe::Input {
 			fd:         spec.fd,
@@ -202,18 +209,24 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 			nchars:     None,
 			part:       0,
 			timeout_ns: None,
+			bash_read:  false,
 		};
-		if let ProbeResult::Input { data, .. } = ctx.probe(probe)? {
-			let skip = usize::try_from(spec.skip).unwrap_or(usize::MAX);
-			let lines = data.split_inclusive(|&b| b == spec.delim).skip(skip);
-			batch.lines = (1..).zip(lines.map(|l| spec.stored(l))).collect();
+		match ctx.probe(probe)? {
+			ProbeResult::Input { data, .. } => {
+				let skip = usize::try_from(spec.skip).unwrap_or(usize::MAX);
+				let lines = data.split_inclusive(|&b| b == spec.delim).skip(skip);
+				batch.lines = (1..).zip(lines.map(|l| spec.stored(l))).collect();
+			},
+			ProbeResult::Bytes(Err(_)) => batch.too_long = true,
+			_ => {},
 		}
 		return Ok(batch);
 	}
-	// Up to `lines` lines as part `part`, and whether the input ended.
-	let read = |part: u64, lines: u64| -> Result<(BString, bool), super::Need> {
+	// Up to `lines` lines as part `part`, whether the input ended, and
+	// whether it was too long (which ends it too).
+	let read = |part: u64, lines: u64| -> Result<(BString, bool, bool), super::Need> {
 		let (Ok(part), Ok(lines)) = (u32::try_from(part), u32::try_from(lines)) else {
-			return Ok((BString::default(), true));
+			return Ok((BString::default(), true, false));
 		};
 		let probe = Probe::Input {
 			fd: spec.fd,
@@ -222,10 +235,12 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 			nchars: None,
 			part,
 			timeout_ns: None,
+			bash_read: false,
 		};
 		Ok(match ctx.probe(probe)? {
-			ProbeResult::Input { data, eof, .. } => (data, eof),
-			_ => (BString::default(), true),
+			ProbeResult::Input { data, eof, .. } => (data, eof, false),
+			ProbeResult::Bytes(Err(_)) => (BString::default(), true, true),
+			_ => (BString::default(), true, false),
 		})
 	};
 	let quantum = if spec.callback.is_some() {
@@ -245,9 +260,16 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 	// Lines the earlier runs read.
 	let before = run.saturating_mul(quantum);
 	let ended = if run == 0 {
-		spec.skip > 0 && read(0, spec.skip)?.1
+		if spec.skip > 0 {
+			let (_, ended, too_long) = read(0, spec.skip)?;
+			batch.too_long = too_long;
+			ended
+		} else {
+			false
+		}
 	} else {
-		let (data, ended) = read(run, want(run - 1))?;
+		let (data, ended, too_long) = read(run, want(run - 1))?;
+		batch.too_long = too_long;
 		if let Some(line) = data.split_inclusive(|&b| b == spec.delim).next_back() {
 			batch.lines.push((before, spec.stored(line)));
 		}
@@ -257,7 +279,8 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 	if ended || wanted == 0 {
 		return Ok(batch);
 	}
-	let (data, _) = read(run + 1, wanted)?;
+	let (data, _, too_long) = read(run + 1, wanted)?;
+	batch.too_long = too_long;
 	let mut lines: Vec<BString> = data
 		.split_inclusive(|&b| b == spec.delim)
 		.map(|l| spec.stored(l))

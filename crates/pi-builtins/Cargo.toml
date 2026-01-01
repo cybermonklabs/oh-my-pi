@@ -368,6 +368,9 @@ all = { level = "allow", priority = -1 }
 nursery = { level = "allow", priority = -1 }
 pedantic = { level = "allow", priority = -1 }
 cargo = { level = "allow", priority = -1 }
+# The gate on input held in memory: `clippy.toml` lists the readers that keep
+# input with no limit; `held` is the bounded path (INFRA-3570).
+disallowed_methods = "deny"
 
 [lints.rust]
 unfulfilled_lint_expectations = { level = "allow", priority = -1 }

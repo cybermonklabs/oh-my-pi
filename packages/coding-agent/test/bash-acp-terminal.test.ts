@@ -277,7 +277,7 @@ describe("BashTool ACP terminal routing", () => {
 		expect(releaseSpy).toHaveBeenCalledTimes(1);
 	});
 
-	it("kills and releases the client terminal when the caller aborts", async () => {
+	it("kills the client terminal, waits for its exit and releases it when the caller aborts", async () => {
 		shortenAcpWaits();
 		const pendingExit = Promise.withResolvers<{ exitCode: number | null; signal: string | null }>();
 		const controller = new AbortController();
@@ -290,7 +290,8 @@ describe("BashTool ACP terminal routing", () => {
 				controller.abort();
 				return { output: "partial", truncated: false };
 			},
-			kill: async () => {},
+			// The client answers the kill with the exit, as a real terminal does.
+			kill: async () => pendingExit.resolve({ exitCode: null, signal: "SIGTERM" }),
 			release: async () => {},
 		};
 		const bridge: ClientBridge = {
@@ -403,4 +404,56 @@ describe("BashTool ACP terminal routing", () => {
 		const text = result.content.find(c => c.type === "text");
 		expect(text?.text).toContain("done");
 	}, 8000);
+
+	// The held case waits the whole stop bound (ABORT_STOP_WAIT_MS, 5 s), past bun's default timeout.
+	it.each([true, false])(
+		"reports the abort once the client answers the kill with the exit (acknowledged=%s)",
+		async exitAcknowledged => {
+			shortenAcpWaits();
+			const controller = new AbortController();
+			const pendingExit = Promise.withResolvers<{ exitCode: number | null; signal: string | null }>();
+			const killReceived = Promise.withResolvers<void>();
+			let exitSeen = false;
+			const handle: ClientBridgeTerminalHandle = {
+				terminalId: "r7-await-exit",
+				waitForExit: async () =>
+					pendingExit.promise.then(status => {
+						exitSeen = true;
+						return status;
+					}),
+				currentOutput: async () => {
+					controller.abort();
+					return { output: "running", truncated: false };
+				},
+				kill: async () => {
+					killReceived.resolve();
+					if (exitAcknowledged) pendingExit.resolve({ exitCode: null, signal: "SIGTERM" });
+				},
+				release: async () => {},
+			};
+			const tool = new BashTool(
+				makeSession({ capabilities: { terminal: true }, createTerminal: async () => handle }),
+			);
+			try {
+				const outcome = await tool
+					.execute("r7-await-client-terminal-exit", { command: "sleep 60" }, controller.signal)
+					.then(
+						() => null,
+						(error: Error) => error,
+					);
+				await killReceived.promise;
+				console.error("client terminal exitSeen=", exitSeen, "; tool response=", outcome?.message);
+				expect(outcome).toBeInstanceOf(Error);
+				if (exitAcknowledged) {
+					expect(exitSeen).toBe(true);
+				} else {
+					expect(exitSeen).toBe(false);
+					expect(outcome?.message).toMatch(/stop .*not confirmed/i);
+				}
+			} finally {
+				pendingExit.resolve({ exitCode: null, signal: "SIGTERM" });
+			}
+		},
+		15_000,
+	);
 });

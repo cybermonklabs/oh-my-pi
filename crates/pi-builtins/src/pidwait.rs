@@ -24,6 +24,7 @@ impl Process for PidwaitCommand {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use std::{process::Command as ProcessCommand, time::Duration};
 

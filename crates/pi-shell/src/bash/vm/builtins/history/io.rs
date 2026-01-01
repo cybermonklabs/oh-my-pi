@@ -363,7 +363,7 @@ fn read(
 	path: &BString,
 ) -> Poll<HistAnswer> {
 	// The bytes so far, beside `sc.live` (the file).
-	let input = &mut sc.io.get_or_insert_with(Box::default).input;
+	let input = &mut sc.io.get_or_insert_with(Box::default).read().input;
 	loop {
 		match &mut sc.live {
 			Live::None => match cx.host.fs().open(BStr::new(path), OpenFlags::READ, 0) {
@@ -380,10 +380,16 @@ fn read(
 				let mut buf = [0u8; 16384];
 				match f.poll_read(tcx, &mut buf) {
 					Poll::Ready(Ok(0)) => {
-						let data = std::mem::take(input);
+						let data = input.take();
 						return Poll::Ready(Ok(HistOut::Bytes(BString::from(data))));
 					},
-					Poll::Ready(Ok(n)) => input.extend_from_slice(&buf[..n]),
+					// A history file is held as any input is: within the limit.
+					Poll::Ready(Ok(n)) => {
+						if let Err(e) = input.extend_from_slice(&buf[..n]) {
+							drop(input.take());
+							return Poll::Ready(Err(HistErr::of(&io::Error::from(e))));
+						}
+					},
 					Poll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
 					Poll::Pending => return Poll::Pending,
 				}
@@ -417,7 +423,7 @@ fn write(
 	});
 	// The count of bytes written, beside `sc.live` (the file, and what its
 	// writer thread took and has not written yet).
-	let input = &mut sc.io.get_or_insert_with(Box::default).input;
+	let input = &mut sc.io.get_or_insert_with(Box::default).read().input;
 	loop {
 		match &mut sc.live {
 			Live::None => match cx.host.fs().open(BStr::new(path), flags, mode) {
@@ -452,7 +458,8 @@ fn write(
 					Poll::Ready(Ok(n)) => {
 						let total = u64::try_from(done.saturating_add(n)).unwrap_or(u64::MAX);
 						input.clear();
-						input.extend_from_slice(&total.to_le_bytes());
+						// Eight bytes: always within the limit.
+						let _ = input.extend_from_slice(&total.to_le_bytes());
 					},
 					Poll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
 					Poll::Pending => return Poll::Pending,

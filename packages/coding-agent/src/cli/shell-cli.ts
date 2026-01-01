@@ -141,6 +141,8 @@ export async function runShellCommand(cmd: ShellCommandArgs): Promise<void> {
 					process.stderr.write(chalk.yellow("Command timed out.\n"));
 				} else if (result.cancelled) {
 					process.stderr.write(chalk.yellow("Command cancelled.\n"));
+				} else if (result.stopUnconfirmed) {
+					process.stderr.write(chalk.yellow("Command cancelled, but its stop is not confirmed.\n"));
 				} else if (result.exitCode !== 0 && result.exitCode !== undefined) {
 					process.stderr.write(chalk.yellow(`Exit code: ${result.exitCode}\n`));
 				}
