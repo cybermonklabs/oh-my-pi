@@ -135,7 +135,7 @@ describe.skipIf(!(SOAK_MS > 0))("SqlSessionStorage deadlock soak", () => {
 								return store.refresh().then(() => store.rename(src, dst));
 							},
 						],
-						["sweep", store => store.blobTier.sweep(new Set(), Date.now() + 60_000, true)],
+						["sweep", store => store.blobTier.sweep(new Set(), -60_000, true)],
 						[
 							"dangling",
 							async (_store, paths) => {
@@ -175,7 +175,7 @@ describe.skipIf(!(SOAK_MS > 0))("SqlSessionStorage deadlock soak", () => {
 								}
 								await store.refresh();
 								const settled = await Promise.allSettled([
-									store.blobTier.sweep(new Set(), Date.now() + 60_000, true),
+									store.blobTier.sweep(new Set(), -60_000, true),
 									(async () => {
 										await store.writeText(low, content);
 										await store.writeText(high, content);

@@ -535,8 +535,19 @@ function answer(
 					],
 		);
 	}
-	if (sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path IN (`)) {
-		return reply(strings.filter(path => server.sessions.has(path)).map(path => ({ path })));
+	// A row lock: the rows of the paths it names and, with a directory's range, every row under that directory (its
+	// value that ends with the separator), as the scoped load above. A directory delete names no path under it.
+	if (
+		sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path IN (`) ||
+		sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE (`)
+	) {
+		const dir = sql.includes(' COLLATE "C" >= ') ? strings.find(value => value.endsWith("/")) : undefined;
+		return reply(
+			[...server.sessions.keys()]
+				.filter(path => strings.includes(path) || (dir !== undefined && path.startsWith(dir)))
+				.sort()
+				.map(path => ({ path })),
+		);
 	}
 	if (sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path = `)) {
 		return reply(session === undefined ? [] : [{ path: session }]);
@@ -720,6 +731,10 @@ function answer(
 				.filter(([hash]) => !server.refs.some(ref => ref.sha256 === hash))
 				.map(([sha256, blob]) => ({ sha256, byte_len: blob.byteLen })),
 		);
+	}
+	// The database's clock, which the sweep measures gc's write grace from.
+	if (sql === "SELECT (extract(epoch from clock_timestamp()) * 1000)::bigint AS now_ms") {
+		return reply([{ now_ms: Date.now() }]);
 	}
 
 	if (sql.startsWith(`INSERT INTO ${REFS} `)) {
@@ -2302,7 +2317,7 @@ const OPERATIONS = {
 			// A reference a session deleted without its references left, and an image nothing references.
 			fake.server.refs.push({ path: GONE, sha256: ICON_HASH });
 			const storage = await claiming(fake);
-			expect(await storage.blobTier.sweep(new Set(), Date.now() + 60_000, true)).toEqual({
+			expect(await storage.blobTier.sweep(new Set(), -60_000, true)).toEqual({
 				candidates: 2,
 				deleted: 2,
 				bytes: ICON.byteLength + IMAGE.byteLength,
@@ -2312,6 +2327,7 @@ const OPERATIONS = {
 			[/^SELECT r\.path AS path, r\.sha256 AS sha256 FROM /, "read"],
 			[LOCK_BLOBS_EXCLUSIVE, "write"],
 			[/^DELETE FROM "public"\.omp_session_files_refs WHERE path = \$1 AND sha256 = \$2 AND NOT EXISTS /, "write"],
+			[/^SELECT \(extract\(epoch from clock_timestamp\(\)\) \* 1000\)::bigint AS now_ms$/, "read"],
 			[/^SELECT b\.sha256 AS sha256, b\.byte_len AS byte_len FROM /, "read"],
 			[/^DELETE FROM "public"\.omp_session_files_blobs WHERE sha256 IN /, "write"],
 		],
