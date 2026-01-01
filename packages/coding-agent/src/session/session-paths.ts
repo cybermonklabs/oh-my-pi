@@ -477,6 +477,25 @@ function recordCustomSessionFile(cwd: string, sessionFile: string, scope: Custom
 	}
 }
 
+/** {@link recordCustomSessionFile} on the thread pool. The marker's content is a function of its name, so order is moot. */
+async function recordCustomSessionFileAsync(
+	cwd: string,
+	sessionFile: string,
+	scope: CustomSessionFileScope | undefined,
+): Promise<void> {
+	if (scope?.remoteStorage) return;
+	try {
+		const resolvedSessionFile = path.resolve(cwd, sessionFile);
+		if (resolvedSessionFile.endsWith(".jsonl") && pathIsWithin(getSessionsDir(), resolvedSessionFile)) return;
+		await writeIfChangedAsync(
+			path.join(getCustomSessionFilesDir(), hashPath(resolvedSessionFile)),
+			resolvedSessionFile,
+		);
+	} catch (err) {
+		if (!isEnoent(err)) logger.debug("Custom session file record failed", { err });
+	}
+}
+
 /**
  * Write a breadcrumb linking the current terminal to a session file.
  * The breadcrumb contains the cwd and session path so --continue can
@@ -512,20 +531,81 @@ export function writeTerminalBreadcrumb(
 	if (!terminalId) return;
 
 	const breadcrumbFile = path.join(getTerminalSessionsDir(), terminalId);
-	const extras: string[] = [];
-	if (fresh) extras.push("fresh");
-	const identity = readCwdIdentity(cwd);
-	if (identity) extras.push(`${CWDSTAT_PREFIX}${identity.dev} ${identity.ino}`);
-	const extraBlock = extras.length > 0 ? `${extras.join("\n")}\n` : "";
-	const content = `${cwd}\n${sessionFile}\n${extraBlock}`;
+	const content = terminalBreadcrumbContent(cwd, sessionFile, fresh, readCwdIdentity(cwd));
+	latestTerminalBreadcrumb = { file: breadcrumbFile, content };
 	// Synchronous + best-effort. Infrequent (session create/switch/reset, never
 	// per-append), and writing in order matters: a lazy fresh-session crumb is
 	// re-stamped non-fresh the instant the session materializes, so an async
 	// fire-and-forget could land the two writes out of order and leave a
 	// materialized session marked fresh. Re-recording the same session (resume,
 	// cwd re-adoption) leaves an identical crumb alone instead of rewriting it.
+	// {@link writeTerminalBreadcrumbAsync} keeps that order its own way.
 	try {
 		writeIfChangedSync(breadcrumbFile, content);
+	} catch (err) {
+		if (!isEnoent(err)) logger.debug("Terminal breadcrumb write failed", { err });
+	}
+}
+
+function terminalBreadcrumbContent(
+	cwd: string,
+	sessionFile: string,
+	fresh: boolean,
+	identity: CwdIdentity | undefined,
+): string {
+	const extras: string[] = [];
+	if (fresh) extras.push("fresh");
+	if (identity) extras.push(`${CWDSTAT_PREFIX}${identity.dev} ${identity.ino}`);
+	const extraBlock = extras.length > 0 ? `${extras.join("\n")}\n` : "";
+	return `${cwd}\n${sessionFile}\n${extraBlock}`;
+}
+
+/** The terminal breadcrumb this process asked for last, by any writer: the one that must be on disk in the end. */
+let latestTerminalBreadcrumb: { file: string; content: string } | undefined;
+
+/** {@link writeIfChangedSync} on the thread pool. */
+async function writeIfChangedAsync(file: string, content: string): Promise<void> {
+	try {
+		if ((await fs.promises.readFile(file, "utf8")) === content) return;
+	} catch {
+		// Missing or unreadable: write it below.
+	}
+	await fs.promises.mkdir(path.dirname(file), { recursive: true });
+	await fs.promises.writeFile(file, content);
+}
+
+/**
+ * {@link writeTerminalBreadcrumb} for a caller that can await, such as a session move: every file operation runs on
+ * the thread pool. The order of the writes still holds: once this one has landed, a breadcrumb this process asked
+ * for since — a synchronous one may have landed before it — is written again, so the newest is what stays.
+ */
+export async function writeTerminalBreadcrumbAsync(
+	cwd: string,
+	sessionFile: string,
+	fresh = false,
+	scope?: CustomSessionFileScope,
+): Promise<void> {
+	await recordCustomSessionFileAsync(cwd, sessionFile, scope);
+
+	const terminalId = getTerminalId();
+	if (!terminalId) return;
+
+	const breadcrumbFile = path.join(getTerminalSessionsDir(), terminalId);
+	let identity: CwdIdentity | undefined;
+	try {
+		const st = await fs.promises.stat(path.resolve(cwd), { bigint: true });
+		if (st.isDirectory()) identity = { dev: st.dev.toString(), ino: st.ino.toString() };
+	} catch {
+		// No identity: the breadcrumb records none.
+	}
+	let written = { file: breadcrumbFile, content: terminalBreadcrumbContent(cwd, sessionFile, fresh, identity) };
+	latestTerminalBreadcrumb = written;
+	try {
+		await writeIfChangedAsync(written.file, written.content);
+		while (latestTerminalBreadcrumb && latestTerminalBreadcrumb !== written) {
+			written = latestTerminalBreadcrumb;
+			await writeIfChangedAsync(written.file, written.content);
+		}
 	} catch (err) {
 		if (!isEnoent(err)) logger.debug("Terminal breadcrumb write failed", { err });
 	}
