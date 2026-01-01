@@ -67,13 +67,18 @@ describe("a turn the agent loop forces to resolve a staged preview", () => {
 			);
 			let now = Date.now();
 			vi.spyOn(Date, "now").mockImplementation(() => now);
-			// When each request went out; the clock moves a minute after each.
+			// When each request went out; the clock moves a minute after each. A fetch that goes over the network
+			// returns before the provider answers, and the transport tells the session the request left once the fetch
+			// call accepted it, right after the call (`DispatchHold.onDispatch`): this gateway answers inside the call,
+			// so its minute passes after that step, not inside it, or the send would read as a minute later.
 			const sentAt: number[] = [];
 			let session: AgentSession | undefined;
 			let statusAtThird: PromptCacheStatus | undefined;
 			const { requests, restore } = mockGatewayFetch(turn => {
 				sentAt.push(now);
-				now += MINUTE_MS;
+				queueMicrotask(() => {
+					now += MINUTE_MS;
+				});
 				const usage = { cacheWriteTokens: 100 };
 				// The model calls `read` instead of resolving the preview, which forces `write` on the next turn.
 				if (turn === 1) return toolCallAnswer(turn, "read", { path: "README.md" }, usage);
