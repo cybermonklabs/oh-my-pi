@@ -1,21 +1,32 @@
 /**
  * `SessionManager.setSessionFile` with a claim on SQL storage that claims sessions, where #66's records of the
  * sessions a manager left and its appends to a left session (`appendCustomEntriesToFile`, a stopped work pool's
- * discards) meet the release's writer claim. Runs against SQLite always and against PostgreSQL and MySQL when
- * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database; a lease taken over needs a lease row, so
- * that case runs on PostgreSQL and MySQL only.
+ * discards) meet the release's writer claim, and what the close after such a switch waits for. Runs against SQLite
+ * always and against PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a
+ * database; a lease taken over needs a lease row, so that case and the close cases run on PostgreSQL and MySQL only.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { SessionAcquireOptions, SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import {
+	SessionManager,
+	type SessionPersistenceNotice,
+	setSessionSwitchDrainBoundMs,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SessionAcquireOptions, SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type {
+	SqlSessionStorage,
+	SqlSessionStorageClient,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import {
+	type GatedClient,
+	gatedClient,
 	LEASE_BACKENDS,
 	type LeaseDb,
 	LeaseProcess,
 	openLeaseDb,
 	ROW_LEASE_BACKENDS,
+	reserveWrapped,
 	transcript,
 	until,
 } from "./sql-session-lease-fixture";
@@ -95,6 +106,44 @@ function orderedClaims(
 			};
 		},
 	});
+}
+
+/**
+ * The first statement of a claim's lease release that touches the lease row (not a sweep's, not a write's fence),
+ * whatever the dialect quotes its table and placeholders: on MySQL and MariaDB its `FOR UPDATE NOWAIT` lock, on
+ * PostgreSQL its delete.
+ */
+const LEASE_RELEASE =
+	/^(?:DELETE FROM \S+ WHERE session_id = \S+ AND holder = \S+|SELECT holder FROM \S+ WHERE session_id = \S+ AND holder = \S+ FOR UPDATE NOWAIT)$/;
+/** How long each lease release waits before that statement: once, inside the release's own bound (2 s and a grace). */
+const RELEASE_HOLD_MS = 1500;
+
+/**
+ * `client`, whose lease releases wait {@link RELEASE_HOLD_MS} before they touch the lease row, holding no lock of it
+ * meanwhile: a release a switch does not wait for is still in flight when the switch returns, as on a busy store.
+ */
+function slowLeaseReleases(client: SqlSessionStorageClient): SqlSessionStorageClient {
+	const slow = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => {
+		// Once per transaction: a reserved connection runs one transaction after another.
+		let held = false;
+		return {
+			async unsafe(query, values) {
+				if (/^(?:BEGIN|START TRANSACTION|COMMIT|ROLLBACK)\b/i.test(query)) held = false;
+				else if (!held && LEASE_RELEASE.test(query)) {
+					held = true;
+					await Bun.sleep(RELEASE_HOLD_MS);
+				}
+				return executor.unsafe(query, values);
+			},
+		};
+	};
+	return {
+		options: client.options,
+		unsafe: (query, values) => client.unsafe(query, values),
+		transaction: callback => client.transaction(transaction => callback(slow(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, slow),
+	};
 }
 
 /**
@@ -481,7 +530,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			// nowhere) or records only what it read before the load: the fork, where the work now is, is never recorded
 			// as left, and its claim stays held by this manager.
 			await using db = await openLeaseDb(adapter, url ?? "");
-			const base = await db.open({ lease: STILL });
+			// Each lease release is held before its delete, so the fork's release is still in flight when a switch that
+			// does not wait for it returns: else the release, one statement, wins the race by itself.
+			const base = await db.open({ lease: STILL, wrap: slowLeaseReleases });
 			const parentId = Bun.randomUUIDv7();
 			const parent = fileOf(db, parentId);
 			const targetId = Bun.randomUUIDv7();
@@ -1198,5 +1249,102 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await manager.close();
 			await parentManager.close();
 		}, 60_000);
+	});
+}
+
+for (const { adapter, url } of ROW_LEASE_BACKENDS) {
+	describe.skipIf(!url)(`a close after a switch, on SQL storage (${adapter})`, () => {
+		for (const heldFormer of [true, false]) {
+			it(
+				heldFormer
+					? "returns while a new writer of the session it left holds that session, and reports it"
+					: "returns while another writer holds a session it never opened",
+				async () => {
+					// A new writer of the file this manager left holds that file for as long as its own work takes,
+					// and a switch away is not an exit: the close returns and REPORTS the path rather than
+					// standing behind that writer. A subagent's transcript under the left session is another
+					// matter, and is waited for (see sql-session-close-left): that write is this process's own.
+					// The second case, a file this manager never opened, is the control: a close that waits there
+					// as well would be waiting for the whole store again, which is the 96-minute hold.
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const parentId = Bun.randomUUIDv7();
+					const workerId = Bun.randomUUIDv7();
+					const otherId = Bun.randomUUIDv7();
+					const former = fileOf(db, parentId);
+					const current = fileOf(db, workerId);
+					const unrelated = fileOf(db, otherId);
+					let gate: GatedClient | undefined;
+					const store = await db.open({
+						lease: STILL,
+						wrap(client) {
+							gate = gatedClient(client, /^INSERT INTO \S*_blobs \([^)]*\) VALUES/, "before");
+							return gate.client;
+						},
+					});
+					if (!gate) throw new Error("the store took no gated client");
+					await store.writeText(former, transcript(parentId, "before the switch"));
+					await store.writeText(current, transcript(workerId, "the switch target"));
+					await store.writeText(unrelated, transcript(otherId, "another session"));
+					// The bound the close gives a session it left is set here, in the test: under `bun test` the
+					// preload strips every `OMP_*` name but `OMP_TEST_*`, so an environment override would
+					// measure nothing and look like a working instrument.
+					setSessionSwitchDrainBoundMs(300);
+					const manager = await SessionManager.open(former, path.dirname(former), store, {
+						suppressBreadcrumb: true,
+					});
+					await manager.claimOpenedSession();
+					await manager.setSessionFile(current, { claim: { waitMs: 1_000 } });
+					expect({
+						file: manager.getSessionFile(),
+						left: manager.getLeftSessions().map(entry => entry.file),
+					}).toEqual({ file: current, left: [former] });
+
+					// The new writer holds its own lease on the file it writes, and its image's insert waits at the
+					// gate, so its whole-body write stays on the wire for as long as the case wants.
+					const held = heldFormer ? former : unrelated;
+					const holderId = heldFormer ? parentId : otherId;
+					const release = await store.acquireSessionClaim?.(holderId, held);
+					if (!release) throw new Error("the new writer took no lease on the file it writes");
+					const image = Buffer.from(`the new writer's image: ${adapter} ${heldFormer}`);
+					const hash = new Bun.SHA256().update(image).digest("hex");
+					gate.close();
+					store.blobTier.store(hash, image, "image/png", held);
+					const writing = store.writeText(held, transcript(holderId, `republished with blob:sha256:${hash}`));
+					let closing: Promise<void> | undefined;
+					let closedWhileHeld: boolean;
+					const said: string[] = [];
+					const stopSaying = manager.onWaitNotice(line => said.push(line));
+					try {
+						await Promise.race([
+							gate.paused(),
+							writing.then(() => {
+								throw new Error("the new writer's write passed the gate");
+							}),
+						]);
+						let returned = false;
+						closing = manager.close().then(() => {
+							returned = true;
+						});
+						closedWhileHeld = await until(() => returned, 2_500).then(
+							() => true,
+							() => false,
+						);
+					} finally {
+						gate.open();
+						await Promise.all([closing, writing]);
+						release();
+						stopSaying();
+						setSessionSwitchDrainBoundMs(undefined);
+						await store.drain(held);
+					}
+					expect({
+						closedWhileHeld,
+						reported: heldFormer ? said.some(line => line.includes(held)) : true,
+						republished: (await db.row(held))?.content.includes(hash),
+					}).toEqual({ closedWhileHeld: true, reported: true, republished: true });
+				},
+				60_000,
+			);
+		}
 	});
 }
