@@ -64,6 +64,9 @@ function shellQuote(value: string): string {
 
 /** Make `shell` (`/bin/bash` by default) the user shell, with `homeDir` as its home; false on Windows or without it. */
 function configureBashUserShell(homeDir: string, shell = "/bin/bash"): boolean {
+	// Each mocked shell environment below is the shell's whole environment, so it names the test file's own
+	// temporary directory: without TMPDIR the shell would write its temporary files in /tmp, which every test
+	// process shares.
 	if (process.platform === "win32" || !fs.existsSync(shell)) return false;
 	cfgShellPath.set(Settings.instance, shell);
 	vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
@@ -71,6 +74,7 @@ function configureBashUserShell(homeDir: string, shell = "/bin/bash"): boolean {
 		args: ["-c"],
 		env: {
 			PATH: Bun.env.PATH ?? "",
+			TMPDIR: os.tmpdir(),
 			HOME: homeDir,
 			SHELL: shell,
 		},
@@ -537,6 +541,7 @@ exit 64
 			args: ["-l", "-c"],
 			env: {
 				PATH: Bun.env.PATH ?? "",
+				TMPDIR: os.tmpdir(),
 				HOME: tempDir,
 			},
 			prefix: undefined,
@@ -588,6 +593,7 @@ exit 64
 			args: ["-l", "-c"],
 			env: {
 				PATH: Bun.env.PATH ?? "",
+				TMPDIR: os.tmpdir(),
 				HOME: tempDir,
 			},
 			prefix: undefined,
@@ -673,6 +679,7 @@ exit 64
 			args: ["-l", "-c"],
 			env: {
 				PATH: Bun.env.PATH ?? "",
+				TMPDIR: os.tmpdir(),
 				HOME: tempDir,
 				SHELL: "/bin/bash",
 			},
@@ -725,6 +732,7 @@ exit 64
 			args: ["-l", "-c"],
 			env: {
 				PATH: Bun.env.PATH ?? "",
+				TMPDIR: os.tmpdir(),
 				HOME: shellDir,
 				// zsh reads `.zshrc` from `$ZDOTDIR` when set; terminal integrations
 				// export their own, which would bypass the fixture rc.
@@ -784,6 +792,7 @@ exit 64
 			args: ["-l", "-c"],
 			env: {
 				PATH: Bun.env.PATH ?? "",
+				TMPDIR: os.tmpdir(),
 				HOME: shellDir,
 			},
 			prefix: undefined,
@@ -828,6 +837,7 @@ exit 64
 			args: ["-l", "-c"],
 			env: {
 				PATH: Bun.env.PATH ?? "",
+				TMPDIR: os.tmpdir(),
 				HOME: shellDir,
 				ZDOTDIR: shellDir,
 				SHELL_SESSIONS_DISABLE: "1",
@@ -881,7 +891,13 @@ exit 64
 		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
 			shell: zshPath,
 			args: ["-l", "-c"],
-			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir, ZDOTDIR: tempDir, SHELL_SESSIONS_DISABLE: "1" },
+			env: {
+				PATH: Bun.env.PATH ?? "",
+				TMPDIR: os.tmpdir(),
+				HOME: tempDir,
+				ZDOTDIR: tempDir,
+				SHELL_SESSIONS_DISABLE: "1",
+			},
 			prefix: undefined,
 		});
 
@@ -1522,6 +1538,7 @@ exit 64
 			args: ["-l", "-c"],
 			env: {
 				PATH: Bun.env.PATH ?? "",
+				TMPDIR: os.tmpdir(),
 				HOME: tempDir,
 			},
 			prefix: undefined,
@@ -1529,6 +1546,7 @@ exit 64
 
 		const snapshotPath = await shellSnapshot.getOrCreateSnapshot(bashPath, {
 			PATH: Bun.env.PATH ?? "",
+			TMPDIR: os.tmpdir(),
 			HOME: tempDir,
 		});
 		const snapshot = fs.readFileSync(snapshotPath!, "utf8");

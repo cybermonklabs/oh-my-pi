@@ -163,6 +163,28 @@ async function drain(session: ToolSession, id: string, timeoutMs?: number): Prom
 	return result.items;
 }
 
+/**
+ * Drains batch `id` until each of `keys` has arrived or `timeoutMs` has passed, and returns every item that
+ * arrived. One drain returns what settled before it (with a short wait for settles close behind the first), so
+ * two items that settle further apart than that arrive in separate drains. A drain that returns nothing with
+ * time left ends the wait: the batch has nothing more.
+ */
+async function drainKeys(
+	session: ToolSession,
+	id: string,
+	keys: ReadonlyArray<string | number>,
+	timeoutMs: number,
+): Promise<JudgmentBatchItem[]> {
+	const deadline = Date.now() + timeoutMs;
+	const items: JudgmentBatchItem[] = [];
+	while (!keys.every(key => items.some(item => item.key === key)) && Date.now() < deadline) {
+		const drained = await drain(session, id, deadline - Date.now());
+		if (drained.length === 0) break;
+		items.push(...drained);
+	}
+	return items;
+}
+
 async function status(session: ToolSession, id: string): Promise<JudgmentBatchStatus> {
 	return (await runEvalJudgmentBatch({ op: "status", id }, { session })) as JudgmentBatchStatus;
 }
@@ -302,7 +324,7 @@ describe("judge_batch bridge", () => {
 			{ session },
 		)) as JudgmentBatchStatus;
 
-		const items = await drain(session, created.id, 5_000);
+		const items = await drainKeys(session, created.id, [0, 1], 5_000);
 		expect(items.find(item => item.key === 0)?.answers).toEqual({ tests: { type: "bool", bool: 1 } });
 		expect(items.find(item => item.key === 1)?.answers).toEqual({ tests: { type: "bool", bool: 1 } });
 		expect(complete).toHaveBeenCalledTimes(2);
@@ -345,7 +367,7 @@ describe("judge_batch bridge", () => {
 				},
 				{ session },
 			)) as JudgmentBatchStatus;
-			const items = await drain(session, created.id, 5_000);
+			const items = await drainKeys(session, created.id, ["valid", "broken"], 5_000);
 
 			expect(items.find(item => item.key === "valid")?.answers).toEqual({ tests: { type: "bool", bool: 1 } });
 			expect(items.find(item => item.key === "broken")?.error).toContain("invalid judgment image source");

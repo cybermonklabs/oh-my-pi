@@ -24,8 +24,10 @@
   sc.py skip-forms TREE NOT_MARKERS        each print of TREE/crates that says skip is read or named (JSON)
   sc.py skip-lines RESULTS NOT_MARKERS     each skip line a passing test printed is read or named (JSON)
   sc.py flaky-failed RESULT KNOWN          the failed tests of one result with a `flaky: ` entry, one a line
-  sc.py retried RESULT TEST REPORT SHAPE [SCOPE]   adds one retry (pass, partial, skip or fail) to RESULT;
-                                           SCOPE whole-unit (the default) or own-process (nextest)
+  sc.py retried RESULT TEST REPORT SHAPE [SCOPE [RUNNER]]   adds one retry (pass, partial, skip,
+                                           fail or unknown) to RESULT; SCOPE whole-unit (the
+                                           default) or own-process (nextest); RUNNER nextest (the
+                                           default) or other (bun: the outcome table is nextest's)
   sc.py junit-merge OUT JUNIT...           one JUnit report of several (nextest.sh's two passes)
   sc.py selftest                           the counters and the summary against hand-made inputs
   sc.py docs UNIT STREAM LOG EXIT SECS     `cargo doc --message-format=json -p pi-shell`: each broken intra-doc link (docs.sh)
@@ -79,12 +81,16 @@ gives no verdict for, a memory bench that did not build, did not end on its own 
 target line, a subagent memory test that printed no result record of the row's measurement or
 whose record, exit and bun's summary disagree, and a unit the plan expects that no job reported, or that two jobs reported,
 are UNKNOWN, and so is every row they belong to unless another unit of it failed (a fault outranks
-a unit that could not be read). A test that passed after printing a skip marker
+a unit that could not be read). A test that passed after printing a skip marker, and a test whose
+every failed attempt ended with a panic whose payload begins `UNKNOWN:` on its first line (it ran
+and checked nothing, so it is no more a failure than a pass),
 compared nothing: it is counted apart, named, and its unit is UNKNOWN, unless each of its skip
 lines is a sub-case that partial-skips.txt lets that test skip and the entry's witness line is in
 its output (then it passes and is listed as partial), it passed as the other user, or
 known-failures.txt names each of its skip lines for that row and user (`skips: `; then it reads
-KNOWN). A test that started and never ended is named. A failure with a `flaky: ` entry reads KNOWN
+KNOWN). One attempt that genuinely failed makes the test a failure: that attempt is the only
+evidence there is, and a marker on a later payload line names nothing.
+A test that started and never ended is named. A failure with a `flaky: ` entry reads KNOWN
 only when the test passed in a retry of its whole unit in the same job (the unit's command again,
 at most twice; on the platform rows, nextest's own retry of the test's own process).
 
@@ -200,6 +206,42 @@ SKIP_WORD = re.compile(
 )
 # A NOT-RUN line a test writes past libtest's capture, to stderr (parse_libtest matches it to its test).
 NOT_RUN = re.compile(r"NOT-RUN ([A-Za-z0-9_]+): [^\n]*")
+# A row that could not check what it is for ends in a panic whose payload says so. The marker is the
+# FIRST line of that payload and starts `UNKNOWN:`: a later payload line, a backtrace, another
+# thread's panic and the test's own output never say it, so an assertion failure's diagnostics stay
+# a failure. How every outcome element of a nextest report reads — what its `type` names, and
+# whether the attempt may say it checked nothing at all — is one definition, in
+# .github/sami/nextest_outcomes.py, which .github/platform-checks/pc.py loads too. A row of each
+# one's selftest proves the three readings of a result agree for every shape in that table.
+OUTCOMES_AT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sami",
+                           "nextest_outcomes.py")
+
+
+def _load_outcomes(path=OUTCOMES_AT):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("nextest_outcomes", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+OUTCOMES = _load_outcomes()
+
+
+def unchecked_payload(tag, type_, text, test_names=()):
+    """The payload line by which a failed attempt says it checked nothing, else "" (the shared
+    table). An attempt that names a timeout, a leak, an abort, a process that could not run, or a
+    shape the table does not name is a failure of its own and says nothing of the kind."""
+    return OUTCOMES.unchecked_payload(tag, type_, text, test_names)
+
+
+def shape_problem(tag, type_):
+    """Why an outcome element cannot be read, naming the shared table and its line, else "". The
+    table is closed: a type no row of it names reads as a failure here, and its unit reads UNKNOWN
+    with this text, the test's name and this file's, so the shape is never passed over."""
+    return OUTCOMES.shape_problem(tag, type_)
+
 
 ROWS = (
     ("pi-shell set (runner)", "set-runner"),
@@ -632,16 +674,16 @@ def skip_reading(name, out, rules):
 
 
 def skip_verdict(res):
-    """A unit whose passing tests printed a skip marker: those tests are not passes, and the unit
-    is UNKNOWN unless it already failed or is UNKNOWN for another reason. A partial pass (the
-    partial-skip list) stays a pass and is only listed."""
+    """A unit whose tests checked nothing and said so (they printed a skip marker and passed, or
+    their every failed attempt panicked with the marker): the unit is UNKNOWN unless it already
+    failed or is UNKNOWN for another reason. A partial pass (the partial-skip list) stays a pass
+    and is only listed. Such a test is no pass on any path, so its caller never counted it in
+    `passed`: this function does not take it out again."""
     s = res["self_skipped"]
-    if s:
-        res["passed"] -= len(s)
-        if res["status"] == "PASS":
-            res["status"] = "UNKNOWN"
-            res["skip_only"] = True
-            res["note"] = f"{len(s)} passing test(s) printed a skip marker and checked nothing: " + ", ".join(s[:12])
+    if s and res["status"] == "PASS":
+        res["status"] = "UNKNOWN"
+        res["skip_only"] = True
+        res["note"] = f"{len(s)} test(s) ran and checked nothing, and said so: " + ", ".join(s[:12])
     return res
 
 
@@ -727,6 +769,11 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
                 skip_lines[hit[0]].append(m.group(0).strip())
         elif nr not in unmatched:
             unmatched.append(nr)
+    # A test that printed a skip marker is no pass on any path out of here, so it leaves `passed`
+    # now and not at the verdict: every consumer then reads the same count. `ran_passed` keeps
+    # libtest's own count, which holds it, for the check against the suite event below.
+    ran_passed = passed
+    passed -= len(skipped)
 
     def r(status, note=""):
         return result(row, unit, who, status, exit_code, secs, passed, failed, ignored, failures, tests, note, skipped,
@@ -741,9 +788,9 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
         return r("UNKNOWN", note)
     if suite_end is None:
         return r("UNKNOWN", "no suite result read (was it run with --format json?)")
-    if (suite_end.get("passed"), suite_end.get("failed")) != (passed, failed):
+    if (suite_end.get("passed"), suite_end.get("failed")) != (ran_passed, failed):
         return r("UNKNOWN", f"the suite says passed={suite_end.get('passed')} failed={suite_end.get('failed')}, "
-                            f"the events {passed} and {failed}")
+                            f"the events {ran_passed} and {failed}")
     if (code == 0) != (failed == 0):
         return r("UNKNOWN", f"exit {exit_code} with {failed} failed")
     if unmatched and not failed:
@@ -774,26 +821,66 @@ def passed_attempt(out):
     return "skip" if SKIP_MARKER.search(out or "") else "pass"
 
 
-def nextest_attempts(flaky, rerun, out):
-    """The outcomes of nextest's own retries after a test's first attempt: for a flaky case (its
-    <flakyFailure>/<flakyError> attempts, then a last attempt whose output is the case's own), each
-    flaky attempt after the first failed and the last attempt passed or skipped; for a failed case's
-    <rerunFailure>/<rerunError> retries, each failed."""
+def failed_attempt(tag, type_, text, test_names=()):
+    """How an attempt that failed reads: `unknown` when no row of the shared table names its type
+    (shape_problem), `skip` when it names nothing else and its own thread's panic payload says in
+    its first line that it checked nothing (unchecked_payload), else `fail`. The one rule for every
+    attempt, whatever the other attempts of the same test did. The case itself still counts failed,
+    as the table says of a shape it cannot read; but what that attempt did is not known here, so
+    the attempt's own word is `unknown`, the record carries the type, and the unit reads UNKNOWN.
+    A retry that reads `unknown` is no pass: nothing takes a failure off the list for it."""
+    if shape_problem(tag, type_):
+        return "unknown"
+    return "skip" if unchecked_payload(tag, type_, text, test_names) else "fail"
+
+
+def nextest_attempts(flaky, rerun, out, test_names=()):
+    """The outcomes of nextest's own retries after a test's first attempt. `flaky` and `rerun` are
+    the case's <flakyFailure>/<flakyError> and <rerunFailure>/<rerunError> elements as
+    (tag, type, text): for a flaky case (its failed attempts, then a last attempt whose output is
+    the case's own), each flaky attempt after the first and then the last attempt, which passed or
+    skipped; for a failed case, each retry that failed. An attempt that checked nothing reads
+    `skip`, as a retry that passed after printing a skip marker does."""
     if flaky:
-        return ["fail"] * (flaky - 1) + [passed_attempt(out)]
-    return ["fail"] * rerun
+        return [failed_attempt(*a, test_names) for a in flaky[1:]] + [passed_attempt(out)]
+    return [failed_attempt(*a, test_names) for a in rerun]
 
 
-def junit_cases(path):
-    """(full name, kind, seconds, output, (retries, first failure, nextest's retry elements)) of
-    each <testcase> once. bun nests a <testsuite> per describe block, so walking every suite's
-    cases would count a nested case once per enclosing suite. kind is ok, failed, skipped or flaky.
+def own_retry(outcome, i, outcomes, of, first, unnamed=()):
+    """One record of a retry nextest ran itself: the attempt's outcome, the tests that ran with it
+    (its own process, so one of `of`), the case's first failure, and, where the outcome is
+    `unknown`, the shapes of this case the shared table has no row for, so that every reader of the
+    record — the summary first — names the type instead of calling the retry a failure."""
+    r = {"outcome": outcome, "ran": 1, "of": of, "shape": f"nextest's own retry {i} of {len(outcomes)}",
+         "scope": "own-process", "first_failure": first}
+    if outcome == "unknown":
+        r["unnamed"] = "; ".join(unnamed)
+    return r
+
+
+def junit_cases(path, nextest=True):
+    """(full name, kind, seconds, output, (retries, first failure, nextest's retry elements, the
+    payload lines that say the case checked nothing, the shapes no row of the table names)) of each
+    <testcase> once. `nextest` says who wrote the report: the shared outcome table is cargo-nextest's
+    vocabulary, so it reads the `type` of an outcome element only there. bun writes the name of the
+    exception its test raised (AssertionError, RangeError, a driver's error class), which says
+    nothing in that vocabulary: in a report from any other runner a <failure> or an <error> is a
+    failure of the test whatever its type, and no type makes a unit read UNKNOWN. bun nests a
+    <testsuite> per describe block, so walking every suite's cases would count a nested case once
+    per enclosing suite. kind is ok, failed, unchecked, skipped or flaky.
     nextest's own retries (its Jenkins JUnit: <flakyFailure>/<flakyError> for each failed attempt of
     a test that passed in the end, <rerunFailure>/<rerunError> for each failed retry of a test that
     failed every attempt) give `flaky` (failed, then passed: not a pass) and the retries' outcomes
     after the first attempt (nextest_attempts), with the first failure's message. A case with
     <failure> as well as flaky attempts (nextest's flaky-fail) is `failed`: the runner counted it
-    failed."""
+    failed.
+    `unchecked` is a case whose every failed attempt said, in its panic payload's first line, that
+    it checked nothing (unchecked_payload): it is neither a pass nor a failure, and those payload
+    lines are what it says about itself. They come out of here and nowhere else: a line of the
+    test's own standard output or error that reads like the marker is not a reason it gives, and
+    taking it for one would hide a known-skip entry that names the real reason. One attempt that
+    genuinely failed, an error raised while rerunning among them, makes the case `failed`: that
+    attempt is the only evidence there is."""
     root = ET.parse(path).getroot()
     parent = {c: p for p in root.iter() for c in p}
     for case in root.iter("testcase"):
@@ -807,10 +894,13 @@ def junit_cases(path):
         failed = [e for e in case if e.tag in ("failure", "error")]
         flaky = [e for e in case if e.tag in ("flakyFailure", "flakyError")]
         rerun = [e for e in case if e.tag in ("rerunFailure", "rerunError")] if failed else []
+        own = (name, full)
+        attempts = [(e.tag, (e.get("type") or "") if nextest else "", e.text or "") for e in failed + rerun]
+        marks = [unchecked_payload(tag, type_, text, own) for tag, type_, text in attempts]
         if case.find("skipped") is not None:
             kind = "skipped"
         elif failed:
-            kind = "failed"
+            kind = "unchecked" if all(marks) and not flaky else "failed"
         else:
             kind = "flaky" if flaky else "ok"
         out = "".join((e.text or "") for e in case if e.tag in ("system-out", "system-err"))
@@ -820,8 +910,14 @@ def junit_cases(path):
             lines = [l.strip() for l in (first.text or "").split("\n") if l.strip()]
             message = (first.get("message") or " ".join(lines[:2]))[:200]
         elements = len(flaky) or len(rerun)
-        retries = nextest_attempts(len(flaky), len(rerun), out) if elements else []
-        yield full, kind, t, out, (retries, message, elements)
+        tried = [(e.tag, (e.get("type") or "") if nextest else "", e.text or "") for e in (flaky or rerun)]
+        retries = nextest_attempts(tried if flaky else [], [] if flaky else tried, out, own) if elements else []
+        said = list(dict.fromkeys(marks)) if kind == "unchecked" else []
+        # Shapes the shared table does not name, in any outcome element of this case. Each is a
+        # failure already (unchecked_payload gave ""); the unit reads UNKNOWN and names them.
+        unnamed = ([p for p in dict.fromkeys(shape_problem(tag, type_) for tag, type_, _ in attempts + tried) if p]
+                   if nextest else [])
+        yield full, kind, t, out, (retries, message, elements, said, unnamed)
 
 
 def junit_merge(out, paths):
@@ -838,7 +934,8 @@ def junit_merge(out, paths):
     return sum(1 for _ in merged.iter("testcase"))
 
 
-def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, partial_path=PARTIAL_SKIPS):
+def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, partial_path=PARTIAL_SKIPS,
+                nextest=True):
     try:
         code = int(exit_code)
     except ValueError:
@@ -846,33 +943,47 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
     if not os.path.exists(junit):
         return result(row, unit, who, "UNKNOWN", exit_code, secs, note=f"exit {exit_code}, and no JUnit report")
     try:
-        cases = list(junit_cases(junit))
+        cases = list(junit_cases(junit, nextest))
     except ET.ParseError as e:
         return result(row, unit, who, "UNKNOWN", exit_code, secs, note=f"the JUnit report does not parse: {e}")
+    # A test that checked nothing and said so is no pass: neither a case whose every failed attempt
+    # said it, nor one that printed a skip marker and passed. `passed` holds neither of them, here
+    # or on any path out of this function, so no consumer counts such a test twice.
     passed = sum(1 for c in cases if c[1] == "ok")
     # A flaky case failed first and passed on nextest's own retry: it is a failure the known-failure
     # list's `flaky: ` rule reads with its retries; the runner counted it passed, so the exit check
-    # reads only the cases the runner counted failed.
+    # reads only the cases the runner counted failed. It counted an unchecked case failed (the test
+    # panicked), so the exit check reads those too.
     hard = [c[0] for c in cases if c[1] == "failed"]
+    unchecked = [c[0] for c in cases if c[1] == "unchecked"]
     failures = hard + [c[0] for c in cases if c[1] == "flaky"]
     ignored = sum(1 for c in cases if c[1] == "skipped")
     rules = partial_rules(partial_path)
     skipped, partial, skip_lines = [], [], {}
     for c in cases:
+        if c[1] == "unchecked":
+            skipped.append(c[0])
+            # Only what the case said in its panic payloads (junit_cases): a line of its own output
+            # that reads like the marker is not a reason it gave, and counting it as one would
+            # leave a known-skip entry that names the real reason unmatched.
+            skip_lines[c[0]] = c[4][3]
+            continue
         k = skip_reading(c[0], c[3], rules) if c[1] == "ok" else None
         if k and k[1]:
             partial.append((c[0], len(k[0]), k[1]))
         elif k:
             skipped.append(c[0])
             skip_lines[c[0]] = k[0]
+    # A case the runner counted a pass but that printed a skip marker is taken out of `passed` here,
+    # not at the verdict: every path out of this function reports the same count.
+    passed -= len(skipped) - len(unchecked)
     tests = [(c[0], c[2]) for c in cases if c[1] != "skipped"]
     of = len({n for n, _ in tests} | set(failures))
     retries = {}
     for c in cases:
-        outcomes, first, _ = c[4]
+        outcomes, first, _, _, case_unnamed = c[4]
         if outcomes:
-            retries[c[0]] = [{"outcome": o, "ran": 1, "of": of, "shape": f"nextest's own retry {i} of {len(outcomes)}",
-                              "scope": "own-process", "first_failure": first} for i, o in enumerate(outcomes, 1)]
+            retries[c[0]] = [own_retry(o, i, outcomes, of, first, case_unnamed) for i, o in enumerate(outcomes, 1)]
 
     def r(s, note=""):
         return result(row, unit, who, s, exit_code, secs, passed, len(failures), ignored, failures, tests, note, skipped,
@@ -887,8 +998,17 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
     unrecorded = [c[0] for c in cases if len(retries.get(c[0], [])) != c[4][2]]
     if unrecorded:
         return r("UNKNOWN", "a flaky case has no recorded retry: " + ", ".join(unrecorded[:12]))
-    if (code in ok_exits) != (not hard):
-        return r("UNKNOWN", f"exit {exit_code} with {len(hard)} failed")
+    # Decision of the round: the shared table is closed. A result whose shape no row of it names is
+    # a failure (it is in `failures` already), and the unit reads UNKNOWN naming this file, the
+    # test and the type, so the shape is never passed over and the table gets its row.
+    unnamed = [f"{c[0]}: {p}" for c in cases for p in c[4][4]]
+    if unnamed:
+        return r("UNKNOWN", f"{os.path.basename(__file__)}: a result this reader has no row for: "
+                            + "; ".join(unnamed[:6]))
+    counted = len(hard) + len(unchecked)
+    if (code in ok_exits) != (not counted):
+        said = f" ({len(unchecked)} of them checked nothing)" if unchecked else ""
+        return r("UNKNOWN", f"exit {exit_code} with {counted} failed{said}")
     return skip_verdict(r("FAIL" if failures else "PASS"))
 
 
@@ -897,7 +1017,10 @@ def parse_bun(junit, log, exit_code, secs, row, unit):
         text = open(log, encoding="utf-8", errors="replace").read()
     except OSError:
         text = ""
-    res = parse_junit(junit, exit_code, secs, row, unit, "runner", (0,), (1,))
+    # bun, not nextest: its `type` is the exception class the test raised, which the shared
+    # outcome table does not speak for. A typed <failure> here is the test failing, as it was
+    # before that table existed.
+    res = parse_junit(junit, exit_code, secs, row, unit, "runner", (0,), (1,), nextest=False)
     m = re.search(r"^Ran (\d+) tests? across (\d+) files?\.", text, re.M)
     if res["status"] != "UNKNOWN" and not m:
         res["status"] = "UNKNOWN"
@@ -1366,15 +1489,16 @@ def platform_results(pc_dir, commit):
         # A failure is named as the JUnit report names the test (binary::test), so the known-failure
         # list can name it. A timeout, or a test with no verdict, gets its verdict after the name, so no
         # entry makes it KNOWN. Its retries are nextest's own, in the same run (the shared reader,
-        # junit_cases: a <flakyFailure> attempt that then passed is a fail then a pass; each
-        # <rerunFailure> is a fail), one record each, scope own-process, over every repeat of every
-        # leg: failure_reason gives a flaky entry its reason only when one of them passed.
+        # junit_cases: a <flakyFailure> attempt that then passed is a fail then a pass; a failed
+        # retry is a fail, or a skip where that attempt checked nothing and said so), one record
+        # each, scope own-process, over every repeat of every leg: failure_reason gives a flaky
+        # entry its reason only when one of them passed.
         bad = []
         for t in mine:
             v = t.get("verdict")
             if v != "PASS":
                 bad.append(f"{t.get('binary')}::{t.get('test')}" + ("" if v in ("FAIL", "FLAKY") else f" ({v})"))
-        times, retries, unrecorded = [], {}, []
+        times, retries, unrecorded, unnamed = [], {}, [], []
         for _, d in legs.get(p, ()):
             try:
                 cases = list(junit_cases(os.path.join(d, "junit.xml")))
@@ -1383,14 +1507,14 @@ def platform_results(pc_dir, commit):
             times += [(c[0], c[2]) for c in cases if c[1] != "skipped"]
             of = len({c[0] for c in cases if c[1] != "skipped"})
             for c in cases:
-                outcomes, first, elements = c[4]
+                outcomes, first, elements, _, case_unnamed = c[4]
                 # Each of nextest's retry elements has its record, as parse_junit requires: else the
                 # reading of them is broken, and the case would read without its retries.
                 if len(outcomes) != elements:
                     unrecorded.append(c[0])
+                unnamed += [f"{c[0]}: {x}" for x in case_unnamed]
                 retries.setdefault(c[0], []).extend(
-                    {"outcome": o, "ran": 1, "of": of, "shape": f"nextest's own retry {i} of {len(outcomes)}",
-                     "scope": "own-process", "first_failure": first} for i, o in enumerate(outcomes, 1))
+                    own_retry(o, i, outcomes, of, first, case_unnamed) for i, o in enumerate(outcomes, 1))
         secs = max((int(kv.get("run_seconds") or 0) for kv, _ in legs.get(p, ())), default=0)
         exit_code = ",".join(kv.get("run_exit", "?") for kv, _ in legs.get(p, ())) or "-"
         ign = re.search(r"\bignored=(\d+)", line)
@@ -1400,6 +1524,11 @@ def platform_results(pc_dir, commit):
             status, note = "UNKNOWN", f"the verdict ({line}) and the report's test list disagree"
         if unrecorded:
             status, note = "UNKNOWN", "a flaky case has no recorded retry: " + ", ".join(sorted(set(unrecorded))[:12])
+        # The table is closed on this path too: a leg holding an outcome no row names reads UNKNOWN
+        # and names the reader, the test and the type, whatever the platform report's verdict says.
+        if unnamed:
+            status, note = "UNKNOWN", (f"{os.path.basename(__file__)}: a result this reader has no row for: "
+                                       + "; ".join(dict.fromkeys(unnamed))[:400])
         if status == "UNKNOWN" and build_failure(p):
             note += "; " + build_failure(p)
         out.append(result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad), len(bad),
@@ -1747,11 +1876,13 @@ def flaky_failed(result_path, known_path):
             if (known_reason(known, r["row"], r["who"], r["unit"], f) or "").startswith("flaky: ")]
 
 
-def record_retry(result_path, test, report, shape, scope="whole-unit"):
+def record_retry(result_path, test, report, shape, scope="whole-unit", runner="nextest"):
     """Reads one retry and adds to the result's `retries` for `test`: the outcome, how many of the
     unit's tests the retry ran, `shape` (the script's words for how it ran) and `scope`. REPORT is a
     libtest log or a JUnit report (nextest, bun). The outcome is `pass`, `partial`, `skip` (it passed
-    after a skip marker, or was skipped) or `fail` (it failed, did not end, or is not in the report).
+    after a skip marker, or was skipped), `fail` (it failed, did not end, or is not in the report),
+    or `unknown` (its outcome names a type no row of the shared table names, so what the retry did
+    is not known: the record carries the type and the result reads UNKNOWN naming it).
     With scope `whole-unit`, the retry is the unit's command again (the same binary or filter,
     threads and user), and a pass in it that did not run every test the unit ran is `partial`: a
     test alone or at another size is not the same race. With scope `own-process`, the runner gives
@@ -1759,14 +1890,28 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
     nextest's own retries; a pass then counts however many tests ran. Returns the outcome."""
     if scope not in ("whole-unit", "own-process"):
         sys.exit(f"retried: scope {scope!r} is neither whole-unit nor own-process")
-    outcome, ran = "fail", set()
+    if runner not in ("nextest", "other"):
+        sys.exit(f"retried: runner {runner!r} is neither nextest nor other")
+    outcome, ran, unnamed, unreadable = "fail", set(), "", []
     if report.endswith(".xml"):
         try:
-            for name, kind, _, out, _ in junit_cases(report):
+            for name, kind, _, out, extra in junit_cases(report, runner == "nextest"):
                 if kind != "skipped":
                     ran.add(name)
+                # Every case of the retry report, not the selected test alone: the retry ran the
+                # whole unit, so a shape no row of the table names anywhere in it is a result of
+                # this unit that the reader cannot read, whatever the selected test did. Reading
+                # only the selected test let a retry record a pass, and the unit a KNOWN failure,
+                # beside a case the same reader reads UNKNOWN.
+                unreadable += [f"{name}: {p}" for p in extra[4]]
                 if name == test:
-                    outcome = "fail" if kind == "failed" else "skip" if kind == "skipped" else passed_attempt(out)
+                    # A retry whose test checked nothing (its panic said so) is a skip, as a retry
+                    # that passed after printing the marker is: the one rule for every retry. A
+                    # retry carrying a type no row of the table names is read by neither rule: the
+                    # reader cannot say what it did, so it is `unknown` and names the type.
+                    unnamed = "; ".join(extra[4])
+                    outcome = ("unknown" if unnamed else "fail" if kind == "failed"
+                               else "skip" if kind in ("skipped", "unchecked") else passed_attempt(out))
         except (OSError, ET.ParseError):
             pass
     else:
@@ -1786,8 +1931,20 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
     n = len(ran & unit)
     if outcome == "pass" and n < of and scope == "whole-unit":
         outcome = "partial"
-    r.setdefault("retries", {}).setdefault(test, []).append(
-        {"outcome": outcome, "ran": n, "of": of, "shape": shape, "scope": scope})
+    record = {"outcome": outcome, "ran": n, "of": of, "shape": shape, "scope": scope}
+    if unnamed:
+        # The closed table on the retry path: the reader has no row for what this retry did, so the
+        # record keeps the type. Nothing here can turn into a pass: an unknown retry takes no
+        # failure off the list.
+        record["unnamed"] = unnamed
+    if unreadable:
+        # The unit reads UNKNOWN naming this file, each case of the retry the reader has no row
+        # for, and its type — the selected test's own shape among them.
+        said = (f"{os.path.basename(__file__)}: a retry this reader has no row for: "
+                + "; ".join(dict.fromkeys(unreadable))[:400])
+        r["status"] = "UNKNOWN"
+        r["note"] = f"{r['note']}; {said}" if r.get("note") else said
+    r.setdefault("retries", {}).setdefault(test, []).append(record)
     json.dump(r, open(result_path, "w", encoding="utf-8"))
     return outcome
 
@@ -2279,7 +2436,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
 
         def told(t):
             what = "in its own process again" if t["scope"] == "own-process" else "a rerun of the unit"
-            return f"{what}: {t['ran']} of {t['of']} tests, {t['shape']}"
+            # A retry whose outcome the shared table cannot read says so here, with the type: the
+            # line never reads as a retry that failed the test.
+            said = f"; {t['unnamed']}" if t.get("unnamed") else ""
+            return f"{what}: {t['ran']} of {t['of']} tests, {t['shape']}{said}"
 
         def first(t):
             return f"; first failure: {t['first_failure']}" if t.get("first_failure") else ""
@@ -2337,7 +2497,9 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     lines.append("Report only: nothing here gates a release. A row passes when every unit in it was read and passed, "
                  "and reads KNOWN when its only failures are on the known-failure list. A unit is UNKNOWN when its "
                  "runner did not end normally (libtest 0/101, nextest 0/100, bun 0/1 with its summary line, clippy "
-                 "0/101), when a passing test printed a skip marker and passed as no other user (even when every "
+                 "0/101), when a test checked nothing and said so (it printed a skip marker and passed, or its every "
+                 "failed attempt panicked with `UNKNOWN:` as the payload's first line) and passed as no other user "
+                 "(even when every "
                  "failure of the unit is known), when a clean clippy crate's planted control was not caught, when "
                  "clippy did not lint a unit of its crate (each one named: a finding it read still fails it), when the "
                  "platform checks gave its platform no verdict, when cargo fmt listed no target root or rustfmt could "
@@ -2900,6 +3062,184 @@ def selftest():
                 'skipped: no reflink here\n</system-out></testcase></testsuite></testsuites>')
     r = parse_junit(js, "0", 1, "b", "u", "r", (0,), (100,))
     check("nextest self-skip", (r["status"], r["self_skipped"]), ("UNKNOWN", ["p::t1"]))
+    # A row that could not check what it is for panics and says so in the payload's first line: it
+    # is neither a pass nor a failure, and it keeps the self-skip's credit (the same test's pass as
+    # the other user covers it). One genuine failed attempt makes the row a failure again.
+    panic = "thread 'p::t1' (99) panicked at crates/pi-natives/src/ipc/unix.rs:751:29:"
+    mark = f"{panic}\nUNKNOWN: as root the unlink does not fail; this row checked nothing\nstack backtrace:\n"
+    late = f"{panic}\nassertion `left == right` failed\n  left: 1\n right: 2\nUNKNOWN: and this part was not checked\n"
+    real = f"{panic}\nassertion failed\n"
+
+    def nx(fn, *elements):
+        p = os.path.join(d, fn)
+        with open(p, "w") as f:
+            f.write('<testsuites><testsuite name="p"><testcase classname="p" name="t1" time="1">'
+                    + "".join(elements) + "</testcase></testsuite></testsuites>")
+        return p
+
+    def fe(text, tag="failure"):
+        return f'<{tag} message="the test panicked">{text}</{tag}>'
+
+    ju_un = nx("unchecked.xml", fe(mark))
+    r = parse_junit(ju_un, "100", 1, "b", "u", "r", (0,), (100,))
+    check("nextest a row whose panic says it checked nothing",
+          (r["status"], r["passed"], r["failed"], r["self_skipped"], r.get("skip_only")),
+          ("UNKNOWN", 0, 0, ["p::t1"], True))
+    check("  the row's own words are kept as its skip line", r["skip_lines"].get("p::t1"), [mark.splitlines()[1]])
+    r = parse_junit(nx("later.xml", fe(late)), "100", 1, "b", "u", "r", (0,), (100,))
+    check("nextest a failure whose payload holds the marker on a later line",
+          (r["status"], r["failed"], r["failures"], r["self_skipped"]), ("FAIL", 1, ["p::t1"], []))
+    r = parse_junit(nx("mixed.xml", fe(mark), fe(real, "rerunFailure")), "100", 1, "b", "u", "r", (0,), (100,))
+    check("nextest a row that checked nothing and then failed on its retry",
+          (r["status"], r["failures"], r["self_skipped"]), ("FAIL", ["p::t1"], []))
+    r = parse_junit(nx("twice.xml", fe(mark), fe(mark, "rerunFailure")), "100", 1, "b", "u", "r", (0,), (100,))
+    check("nextest a row that checked nothing on every attempt",
+          (r["status"], r["failed"], r["self_skipped"], [x["outcome"] for x in r["retries"]["p::t1"]]),
+          ("UNKNOWN", 0, ["p::t1"], ["skip"]))
+    check("nextest the exit code reads an unchecked row as the runner counted it, with both numbers",
+          parse_junit(ju_un, "0", 1, "b", "u", "r", (0,), (100,))["note"],
+          "exit 0 with 1 failed (1 of them checked nothing)")
+    check("  a contradictory exit counts no pass for it",
+          (lambda x: (x["status"], x["passed"]))(parse_junit(ju_un, "0", 1, "b", "u", "r", (0,), (100,))),
+          ("UNKNOWN", 0))
+    # An error raised while rerunning is an attempt that failed: the row is a failure.
+    r = parse_junit(nx("rerun-error.xml", fe(mark), fe("could not complete retry", "rerunError")),
+                    "100", 1, "b", "u", "r", (0,), (100,))
+    check("nextest an unchecked row whose retry raised an error",
+          (r["status"], r["failures"], r["self_skipped"]), ("FAIL", ["p::t1"], []))
+    # Each attempt is read on its own: a retry that checked nothing is a skip, even where an
+    # earlier attempt failed and the row is a failure.
+    r = parse_junit(nx("failed-then-unchecked.xml", fe(real), fe(mark, "rerunFailure")),
+                    "100", 1, "b", "u", "r", (0,), (100,))
+    check("nextest a failed row records its unchecked retry as a skip",
+          (r["status"], [x["outcome"] for x in r["retries"]["p::t1"]]), ("FAIL", ["skip"]))
+    # The marker is read from the panic payload and from nowhere else: a line of the test's own
+    # standard error that reads like one is not a reason it gave, and the known-skip entry that
+    # names the real reason still matches.
+    entry = {("b", "r", "u", "p::t1"): [(literal_pattern(mark.splitlines()[1]), "accepted root limit",
+                                         mark.splitlines()[1])]}
+    r = parse_junit(nx("noisy-unchecked.xml", fe(mark), "<system-err>UNKNOWN: an earlier diagnostic "
+                       "from the child\n</system-err>"), "100", 1, "b", "u", "r", (0,), (100,))
+    check("nextest an unchecked row keeps only its payload lines as skip lines",
+          r["skip_lines"].get("p::t1"), [mark.splitlines()[1]])
+    check("  so its known-skip entry still matches",
+          known_skip(entry, "b", "r", "u", "p::t1", r["skip_lines"].get("p::t1", [])), "accepted root limit")
+    r = parse_junit(nx("repeated-marker.xml", fe(mark), f"<system-err>{mark.splitlines()[1]}\n</system-err>"),
+                    "100", 1, "b", "u", "r", (0,), (100,))
+    check("  a repeat of the payload line in the output is not a second skip line",
+          r["skip_lines"].get("p::t1"), [mark.splitlines()[1]])
+    # One table for every consumer of a test result (.github/sami/nextest_outcomes.py). Each shape
+    # of it, carried by a case whose panic payload says it checked nothing: this reader reads the
+    # case as the table reads the shape, so pc.py and this file cannot drift apart.
+    def typed(tag, type_, text=mark):
+        return f'<{tag} type="{type_}">{text}</{tag}>'
+
+    def shaped(fn, tag, type_, text=mark, code="100"):
+        els = [typed(tag, type_, text)]
+        if tag.startswith("rerun"):
+            els.insert(0, typed("failure", "test failure with exit code 101"))
+        return parse_junit(nx(fn, *els), code, 1, "b", "u", "r", (0,), (100,))
+
+    own_names, disagree = ("t1", "p::t1"), []
+    for n, (tag, type_, _) in enumerate(OUTCOMES.SHAPES):
+        got = shaped(f"shape-{n}.xml", tag, type_)
+        want = OUTCOMES.reads(tag, type_, bool(unchecked_payload(tag, type_, mark, own_names)))
+        reading = ("unchecked" if (got["status"], got["self_skipped"]) == ("UNKNOWN", ["p::t1"])
+                   else "fail" if (got["status"], got["failures"]) == ("FAIL", ["p::t1"]) else f"{got['status']}: {got['note']}")
+        if reading != ("unchecked" if want == "unchecked" else "fail"):
+            disagree.append(f"<{tag}> type {type_!r}: the case reads {reading}, the table {want}")
+        outcomes = [x["outcome"] for x in got["retries"].get("p::t1", [])]
+        if tag.startswith("rerun") and outcomes != ["skip" if want == "unchecked" else "fail"]:
+            disagree.append(f"<{tag}> type {type_!r}: the retry reads {outcomes}, the table {want}")
+    check("nextest every shape of the shared table reads as the table says",
+          "; ".join(disagree) or f"all {len(OUTCOMES.SHAPES)} shapes agree", f"all {len(OUTCOMES.SHAPES)} shapes agree")
+    # An outcome that names a failure of its own — a timeout, a leak, a retry nextest could not run
+    # to its end — is a failure whatever the panic in it says: only a plain failed attempt of the
+    # test's own thread can say the test checked nothing.
+    r = shaped("rerun-error-marked.xml", "rerunError", "execution failure")
+    check("nextest an unchecked row whose retry raised an error that says the same",
+          (r["status"], r["failures"], r["self_skipped"]), ("FAIL", ["p::t1"], []))
+    r = shaped("leak-fail-marked.xml", "error", "test exited with code 0, but leaked handles so was marked failed")
+    check("nextest a leak failure whose panic says it checked nothing is a failure",
+          (r["status"], r["failures"], r["self_skipped"]), ("FAIL", ["p::t1"], []))
+    r = shaped("timeout-marked.xml", "failure", "test timeout")
+    check("nextest a timeout whose panic says it checked nothing is a failure",
+          (r["status"], r["failures"], r["self_skipped"]), ("FAIL", ["p::t1"], []))
+    r = shaped("retry-timeout-marked.xml", "rerunFailure", "test timeout")
+    check("nextest a retry that timed out after the same payload is a failure",
+          (r["status"], r["failures"], [x["outcome"] for x in r["retries"]["p::t1"]]), ("FAIL", ["p::t1"], ["fail"]))
+    helper = ("thread '&lt;unnamed&gt;' (100) panicked at crates/pi-natives/src/ipc/unix.rs:10:5:\n"
+              "UNKNOWN: the helper thread could not check\n")
+    r = shaped("other-thread.xml", "failure", "test failure with exit code 101", helper)
+    check("nextest a panic from another thread is not the test saying it checked nothing",
+          (r["status"], r["failures"], r["self_skipped"]), ("FAIL", ["p::t1"], []))
+    r = shaped("own-thread.xml", "failure", "test failure with exit code 101")
+    check("  the control: the same payload from the test's own thread is a self-skip",
+          (r["status"], r["failures"], r["self_skipped"]), ("UNKNOWN", [], ["p::t1"]))
+    # The table is closed. A type no row of it names is a failure of the test — never a skip,
+    # never a pass — and the unit reads UNKNOWN naming this file, the test and the type, so the
+    # shape is never passed over. A type that holds a word of its own (`test infrastructure
+    # failure`) is such a shape: only `test`, `benchmark` and `script` name the unit's kind.
+    for type_, label in (("test fell over", "a type the table does not name"),
+                         ("test infrastructure failure", "a type that reads like a plain failure")):
+        r = shaped(f"unnamed-{type_.replace(' ', '-')}.xml", "failure", type_)
+        check(f"nextest {label} is a failure, and the unit says UNKNOWN naming it",
+              (r["status"], r["failures"], r["self_skipped"], r["passed"],
+               r["note"].startswith(f"{os.path.basename(__file__)}: a result this reader has no row for: p::t1: "
+                                    "nextest_outcomes.py:"), type_ in r["note"]),
+              ("UNKNOWN", ["p::t1"], [], 0, True, True))
+    # The same closed table on the retry path: a retry whose type no row names is `unknown`, not a
+    # failure the summary can lay at the test's door, and its record carries the type.
+    r = shaped("unnamed-retry.xml", "rerunFailure", "test wat")
+    rec = r["retries"]["p::t1"]
+    check("nextest a retry of a type the table does not name reads unknown and keeps the type",
+          (r["status"], [x["outcome"] for x in rec], rec[0].get("unnamed", "").startswith("nextest_outcomes.py:"),
+           "no row names a <rerunFailure> of type 'test wat'" in rec[0].get("unnamed", "")),
+          ("UNKNOWN", ["unknown"], True, True))
+    # A test that checked nothing is no pass on any path out of the reader: the UNKNOWN paths
+    # (a contradictory exit) report the same count as the normal one, and the summary's columns
+    # (passed / … / skipped themselves) hold each test of the unit once.
+    def mixed(fn, code):
+        p = os.path.join(d, fn)
+        with open(p, "w") as f:
+            f.write('<testsuites><testsuite name="p"><testcase classname="p" name="t1" time="1">' + fe(mark)
+                    + '</testcase><testcase classname="p" name="t2" time="1"/><testcase classname="p" name="t3" time="1"/>'
+                    '<testcase classname="p" name="t4" time="1"><system-out>NOT-RUN p::t4: skipped\n</system-out>'
+                    '</testcase></testsuite></testsuites>')
+        return parse_junit(p, code, 1, "b", "u", "r", (0,), (100,))
+
+    r = mixed("mixed-skips.xml", "100")
+    check("nextest passed holds the plain passes alone", (r["status"], r["passed"], sorted(r["self_skipped"])),
+          ("UNKNOWN", 2, ["p::t1", "p::t4"]))
+    check("  and the summary's columns count each test of the unit once",
+          (r["passed"] + r["failed"] + len(r["self_skipped"]), len(r["tests"])), (4, 4))
+    r = mixed("mixed-skips-exit0.xml", "0")
+    check("  and a contradictory exit reports the same count", (r["status"], r["passed"], r["note"]),
+          ("UNKNOWN", 2, "exit 0 with 1 failed (1 of them checked nothing)"))
+    r = parse_junit(nx("three-passes.xml"), "0", 1, "b", "u", "r", (0,), (100,))
+    check("  the control: a report of plain passes alone counts them all", (r["status"], r["passed"], r["self_skipped"]),
+          ("PASS", 1, []))
+    lt_skip = os.path.join(d, "self-skip-passed.log")
+    with open(lt_skip, "w") as f:
+        f.write('{"type":"test","event":"started","name":"a"}\n'
+                '{"type":"test","event":"ok","name":"a","stdout":"NOT-RUN a: skipped\\n"}\n'
+                '{"type":"test","event":"started","name":"b"}\n{"type":"test","event":"ok","name":"b"}\n'
+                '{"type":"suite","event":"ok","passed":2,"failed":0,"ignored":0,"measured":0,"filtered_out":0}\n')
+    r = parse_libtest(lt_skip, "0", 1, "b", "u", "r")
+    check("libtest a test that printed a skip marker and passed is no pass",
+          (r["status"], r["passed"], r["self_skipped"]), ("UNKNOWN", 1, ["a"]))
+    check("  and its unit's columns count each of its two tests once", r["passed"] + len(r["self_skipped"]), 2)
+    r = parse_libtest(lt_skip, "101", 1, "b", "u", "r")
+    check("  and a contradictory exit reports the same count", (r["status"], r["passed"], r["self_skipped"], r["note"]),
+          ("UNKNOWN", 1, ["a"], "exit 101 with 0 failed"))
+    lt_pass = os.path.join(d, "two-passes.log")
+    with open(lt_pass, "w") as f:
+        f.write('{"type":"test","event":"started","name":"a"}\n{"type":"test","event":"ok","name":"a"}\n'
+                '{"type":"test","event":"started","name":"b"}\n{"type":"test","event":"ok","name":"b"}\n'
+                '{"type":"suite","event":"ok","passed":2,"failed":0,"ignored":0,"measured":0,"filtered_out":0}\n')
+    r = parse_libtest(lt_pass, "0", 1, "b", "u", "r")
+    check("  the control: a log of plain passes alone counts them all", (r["status"], r["passed"], r["self_skipped"]),
+          ("PASS", 2, []))
     jn = os.path.join(d, "n.xml")
     with open(jn, "w") as f:
         f.write('<testsuites><testsuite name="file.test.ts"><testsuite name="outer"><testcase classname="outer" '
@@ -2944,6 +3284,60 @@ def selftest():
         f.write(" 2 pass\n 0 fail\nRan 2 tests across 1 file. [2.00s]\n")
     check("bun on its only platform, both cases passed", parse_bun_only_here(jw, wlog, "0", 1, "windows", "u")["status"],
           "PASS")
+    # `retried` reads every case of the retry report, not the selected test alone: that retry ran
+    # the whole unit, so a shape no row of the table names anywhere in it is a result of this unit
+    # the reader cannot read, and the unit says UNKNOWN naming that case and its type. The selected
+    # test keeps its own record: a pass of its attempt is still a pass of that attempt.
+    whole = os.path.join(d, "whole-unit-retry.xml")
+    for type_, want in (("test wat", "UNKNOWN"), ("test failure with exit code 101", "FAIL")):
+        with open(whole, "w") as f:
+            f.write('<testsuites><testsuite name="pi-builtins">'
+                    '<testcase classname="pi-builtins" name="t2" time="1"/>'
+                    f'<testcase classname="pi-builtins" name="t1" time="1"><failure type="{type_}">'
+                    "thread 't1' (1) panicked at src/lib.rs:1:1:\nleft 1, right 2\n</failure></testcase>"
+                    "</testsuite></testsuites>")
+        rjw = os.path.join(d, f"retry-whole-{type_.replace(' ', '-')}.json")
+        json.dump(result("builtins", "pi-builtins", "runner", "FAIL", 100, 1, passed=1, failed=1,
+                         failures=["pi-builtins::t2"], tests=[("pi-builtins::t1", 1.0), ("pi-builtins::t2", 1.0)]),
+                  open(rjw, "w"))
+        got = record_retry(rjw, "pi-builtins::t2", whole, "the whole unit again")
+        back = json.load(open(rjw))
+        check(f"record_retry of a whole-unit retry holding a {type_!r} on another case",
+              (got, back["retries"]["pi-builtins::t2"][-1]["outcome"], back["status"],
+               "pi-builtins::t1" in back["note"] and type_ in back["note"]),
+              ("pass", "pass", want, want == "UNKNOWN"))
+    # The shared outcome table is cargo-nextest's vocabulary. bun writes the class of the exception
+    # its test raised in `type` (AssertionError, RangeError, a driver's error class), which says
+    # nothing in that vocabulary: in its report a typed <failure> is the test failing, with its
+    # counts, and no type there makes a unit UNKNOWN. The control: the same element in a nextest
+    # report is a type no row names, so that unit reads UNKNOWN and names it.
+    bun_typed = os.path.join(d, "bun-typed.xml")
+    with open(bun_typed, "w") as f:
+        f.write('<testsuites name="bun test" tests="2" failures="1"><testsuite name="s" tests="2" failures="1">'
+                '<testcase classname="s" name="t1" time="1"><failure type="AssertionError" '
+                'message="expect(received).toBe(expected)">AssertionError: expect(received).toBe(expected)\n'
+                'Expected: 1\nReceived: 0\n</failure></testcase>'
+                '<testcase classname="s" name="t2" time="1"/></testsuite></testsuites>')
+    blog3 = os.path.join(d, "b3.log")
+    with open(blog3, "w") as f:
+        f.write(" 1 pass\n 1 fail\nRan 2 tests across 1 file. [2.00s]\n")
+    r = parse_bun(bun_typed, blog3, "1", 1, "ts-ca", "shard 1/10")
+    check("bun names the exception class in the type: the test failed, and the counts stand",
+          (r["status"], r["passed"], r["failed"], r["failures"], r["note"]), ("FAIL", 1, 1, ["s::t1"], ""))
+    rn = parse_junit(bun_typed, "100", 1, "b", "u", "r", (0,), (100,))
+    check("  the control: the same type in a nextest report is a shape no row names",
+          (rn["status"], "AssertionError" in rn["note"]), ("UNKNOWN", True))
+    # The same, for the retry the script ran itself: `sc.py retried ... other` is bun's, and the
+    # default is nextest's.
+    for runner, want in (("other", ("fail", "FAIL", None)), ("nextest", ("unknown", "UNKNOWN", True))):
+        rjt = os.path.join(d, f"retry-bun-{runner}.json")
+        json.dump(result("ts-ca", "shard 1/10", "runner", "FAIL", 1, 1, passed=1, failed=1, failures=["s::t1"],
+                         tests=[("s::t1", 1.0), ("s::t2", 1.0)]), open(rjt, "w"))
+        got = record_retry(rjt, "s::t1", bun_typed, "the unit again", "whole-unit", runner)
+        back = json.load(open(rjt))
+        last = back["retries"]["s::t1"][-1]
+        check(f"record_retry of the same report as {runner}'s",
+              (got, back["status"], ("AssertionError" in last["unnamed"]) if "unnamed" in last else None), want)
     check("check:ts timed out", parse_plain("124", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts could not run", parse_plain("127", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts failed", parse_plain("2", 1, "checkts", "check:ts", blog)["status"], "FAIL")
@@ -4569,6 +4963,14 @@ def selftest():
           ("FAILED `k`: KNOWN (flaky: a race; it passed on retry 2 of 2, a rerun of the unit: 2 of 2 tests, "
            "the binary again, --test-threads=4)" in out, "`p`: passed" in out,
            "| pi-shell set (runner) | **KNOWN** |" in out, rc), (True, False, True, 0))
+    json.dump(dict(zle_runner, retries={"k": [dict(rt("unknown"),
+                   unnamed="nextest_outcomes.py:45: no row names a <rerunFailure> of type 'test wat'; add one to TYPES")]}),
+              open(os.path.join(res, "zle-runner.json"), "w"))
+    rc, out = summary()
+    check("a flaky failure whose retry the table cannot read: the line names the type, and it is not KNOWN",
+          ("but no retry of its shape passed it: unknown (a rerun of the unit: 2 of 2 tests, "
+           "the binary again, --test-threads=4; nextest_outcomes.py:45: no row names a <rerunFailure> of type 'test wat'"
+           in out, "| pi-shell set (runner) | **FAIL** |" in out, rc), (True, True, 1))
     json.dump(dict(zle_runner, retries={"k": [rt("fail"), rt("fail")]}), open(os.path.join(res, "zle-runner.json"), "w"))
     rc, out = summary()
     check("a flaky failure that failed every try",
@@ -4650,6 +5052,24 @@ def selftest():
                          'p: the host half is skipped: names do not fold\n</system-err></testcase></testsuite></testsuites>')
     check("record_retry of a retry that skipped itself", (record_retry(rj, "k", rl, "4 threads"),
           record_retry(rj, "p::t", jsk, "the unit")), ("skip", "skip"))
+    # The closed table where the script ran the retry itself: an outcome type no row of
+    # .github/sami/nextest_outcomes.py names is read by neither rule, so the retry is `unknown`,
+    # the record keeps the type, and the unit reads UNKNOWN naming this reader, the test and the
+    # type. Nothing of it can read as a pass: no failure comes off the list for an unknown retry.
+    jun = os.path.join(d, "unnamed-retry-report.xml")
+    open(jun, "w").write('<testsuites><testsuite name="pi-builtins">'
+                         '<testcase classname="pi-builtins" name="t1" time="1"/>'
+                         '<testcase classname="pi-builtins" name="t2" time="1">'
+                         '<failure type="test wat">thread \'t2\' (1) panicked at src/lib.rs:1:1:\nleft 1, right 2\n'
+                         '</failure></testcase></testsuite></testsuites>')
+    got = record_retry(rjn, "pi-builtins::t2", jun, "the unit again", "own-process")
+    rr = json.load(open(rjn))
+    last = rr["retries"]["pi-builtins::t2"][-1]
+    check("record_retry of a retry whose type the table does not name",
+          (got, last["outcome"], "no row names a <failure> of type 'test wat'" in last.get("unnamed", ""), rr["status"],
+           rr["note"].startswith(f"{os.path.basename(__file__)}: a retry this reader has no row for: "
+                                 "pi-builtins::t2: nextest_outcomes.py:"), "test wat" in rr["note"]),
+          ("unknown", "unknown", True, "UNKNOWN", True, True))
     # Known self-skips (`skips: `, a sixth field: the skip line's start): a self-skip reads KNOWN only
     # when each of its lines starts as an entry of its row and user says; one user's entry never
     # covers the other user.
@@ -4775,7 +5195,7 @@ def selftest():
     # elements planted broken: no outcome for any retry).
     g = globals()
     kept = g["nextest_attempts"]
-    g["nextest_attempts"] = lambda flaky, rerun, out: []
+    g["nextest_attempts"] = lambda flaky, rerun, out, names=(): []
     try:
         r = nextest(cwd + fail_assert + flaky_mod_4, 100)
     finally:
@@ -4880,6 +5300,18 @@ def selftest():
           (f"FAILED {t}: **NEW** (flaky, and not on the known-failure list: it passed on retry 1 of 1" in out,
            "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc),
           (True, True, 1))
+    # The closed table on the platform retry path: a leg whose retry carries a type no row names
+    # reads UNKNOWN, named by this reader, the test and the type, whatever the report's verdict
+    # says, and the retry record keeps the type for the summary.
+    unnamed_retry = '<failure message="left 1, right 2"/><rerunFailure type="test wat" message="left 1, right 2"/>'
+    r, (rc, out) = platform_run("pcf-unnamed", "FAIL (1 failed: x) run=4 ignored=0", "FAIL", "0/2", [unnamed_retry])
+    check("a platform leg whose retry has a type the table does not name reads UNKNOWN",
+          (r["status"], [x["outcome"] for x in r["retries"].get(tn, [])],
+           r["note"].startswith(f"{os.path.basename(__file__)}: a result this reader has no row for: {tn}: "
+                                "nextest_outcomes.py:"), "test wat" in r["note"],
+           "no row names a <rerunFailure> of type 'test wat'" in r["retries"][tn][0].get("unnamed", ""),
+           "| macOS: pi-shell, platform checks | **UNKNOWN** |" in out),
+          ("UNKNOWN", ["unknown"], True, True, True, True))
     # A listed flaky test whose passing retry printed a skip line checked nothing on that try: the
     # shared reader (passed_attempt) gives `skip`, and the test reads NEW.
     open(known_file, "w").write(flaky_entry + "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
@@ -4894,7 +5326,7 @@ def selftest():
     # elements planted broken, as for parse_junit).
     g = globals()
     kept = g["nextest_attempts"]
-    g["nextest_attempts"] = lambda flaky, rerun, out: []
+    g["nextest_attempts"] = lambda flaky, rerun, out, names=(): []
     try:
         r, _ = platform_run("pcf6", "FAIL (1 failed: x) run=4 ignored=0", "FAIL", "0/2", [failed_twice, failed_twice])
     finally:

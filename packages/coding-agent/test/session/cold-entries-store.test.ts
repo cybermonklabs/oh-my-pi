@@ -39,7 +39,6 @@ import { DEEP_LEVELS, nestedChain, nestingOf } from "../../../ai/test/helpers/de
 
 /** Larger than any value a cold entry keeps in memory. */
 const BODY = "x".repeat(4096);
-const COLD_DIR = coldDirIn(os.tmpdir());
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 
 function usage() {
@@ -202,7 +201,7 @@ function textOf(found: SessionEntry): string {
 }
 
 /** Descriptors of this process open on a cold store file in `dir`, by fd number. */
-function coldStoreDescriptors(dir = COLD_DIR): Map<string, string> {
+function coldStoreDescriptors(dir: string): Map<string, string> {
 	const found = new Map<string, string>();
 	for (const fd of fs.readdirSync("/proc/self/fd")) {
 		let target: string;
@@ -762,23 +761,27 @@ describe("cold entry store", () => {
 		"leaves no store file in the directory and closes its descriptor once the last cold entry is gone",
 		async () => {
 			using dir = TempDir.createSync("@omp-cold-entries-");
+			using tmp = TempDir.createSync("@omp-cold-tmpdir-");
 			const file = await writeSession(dir.path());
-			const before = coldStoreDescriptors();
+			// The store's directory is this case's own, so another process's store files cannot enter the listing.
+			vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+			const coldDir = coldDirIn(tmp.path());
+			const before = coldStoreDescriptors(coldDir);
 
 			const opened = async (): Promise<string[]> => {
 				const manager = await open(file);
 				expect(manager.coldStoreStats().coldEntries).toBe(2);
-				const added = [...coldStoreDescriptors()].filter(([fd, target]) => before.get(fd) !== target);
+				const added = [...coldStoreDescriptors(coldDir)].filter(([fd, target]) => before.get(fd) !== target);
 				expect(added).toHaveLength(1);
 				const [fd, target] = added[0]!;
 				expect(target.endsWith(" (deleted)")).toBe(true);
-				expect(fs.readdirSync(COLD_DIR)).not.toContain(path.basename(target.replace(/ \(deleted\)$/, "")));
+				expect(fs.readdirSync(coldDir)).not.toContain(path.basename(target.replace(/ \(deleted\)$/, "")));
 				manager.releaseRetainedEntries();
 				return [fd, target];
 			};
 			const [fd, target] = await opened();
 
-			const stillOpen = () => coldStoreDescriptors().get(fd) === target;
+			const stillOpen = () => coldStoreDescriptors(coldDir).get(fd) === target;
 			await collectGarbage(() => !stillOpen());
 			expect(stillOpen()).toBe(false);
 		},
@@ -931,6 +934,8 @@ describe("cold entry store", () => {
 	// the process can have given to another file since, and parses that file's bytes as the entry.
 	it.skipIf(process.getuid === undefined)("refuses a read of a record from its file once the store closed", () => {
 		using tmp = TempDir.createSync("@omp-cold-closed-");
+		// The file store goes in this case's own directory, not the account's shared one under the temp dir.
+		vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
 		const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
 		const record = store.append(Buffer.from(JSON.stringify({ type: "custom", id: "c1", data: BODY })));
 		const before = store.parse(record, false);

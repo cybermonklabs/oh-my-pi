@@ -182,6 +182,8 @@ on:
       - .github/workflows/platform-checks.yml
       - .github/workflows/platform-checks-platform.yml
       - .github/platform-checks/**
+      # The outcome table pc.py reads: a change to it changes how every report is read.
+      - .github/sami/nextest_outcomes.py
 
 permissions:
   contents: read

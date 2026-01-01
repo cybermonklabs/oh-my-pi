@@ -20,10 +20,12 @@
 # per-byte progress can be reported; mlx-lm then loads that directory.
 
 import argparse
+import errno
 import fcntl
 import json
 import os
 import socket
+import stat
 import sys
 import threading
 import time
@@ -53,11 +55,50 @@ COMPLETE_MARKER = ".omp-complete.json"
 PROGRESS_INTERVAL_S = 0.1
 CHUNK_BYTES = 1 << 20
 IDLE_POLL_S = 5.0
+# How many times `Server._bind` opens its lock file before it gives up. It opens
+# the file again each time the path names another file than the one it locked;
+# past this bound the bind fails instead of looping for ever.
+MAX_LOCK_OPENS = 100
 
 
 def log(message):
     sys.stderr.write(f"{message}\n")
     sys.stderr.flush()
+
+
+def relocation_dir():
+    """The shared directory a socket path too long for `sun_path` is moved to (`relocation_dir` in the native
+    endpoint code): `/tmp/omp-<euid>`, which every user's processes can name."""
+    return f"/tmp/omp-{os.geteuid()}"
+
+
+def ensure_private_dir(directory):
+    """The native listener's check of the relocation directory (`open_private_dir` in the native Unix
+    transport): make it (0700) when absent, open it without following a symbolic link (O_NOFOLLOW with
+    O_DIRECTORY), and require of the opened descriptor a directory this user owns; group and other access is
+    taken away through it. A symbolic link, another kind of file, or a directory another user owns raises
+    PermissionError (EACCES), as the native listener rejects it."""
+    euid = os.geteuid()
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass
+    refused = PermissionError(errno.EACCES, f"{directory} is not a directory owned by uid {euid}")
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        # A symbolic link (ELOOP; EMLINK on FreeBSD) or not a directory (ENOTDIR).
+        if error.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            raise refused from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != euid:
+            raise refused
+        if info.st_mode & 0o077:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 # ── Hub download ───────────────────────────────────────────────────
@@ -295,11 +336,39 @@ class Server:
     def _bind(self, socket_path):
         """Clear a stale socket file (dead predecessor) but defer to a live one (a concurrent spawn that won)."""
         # Mirrors the native `IpcServer.listen`: same parent-dir creation (the
-        # endpoint may be relocated under /tmp/omp-<uid>), same flock on
-        # `<path>.bind.lock`, owner-only socket from the first instant.
-        os.makedirs(os.path.dirname(socket_path), mode=0o700, exist_ok=True)
-        lock_fd = os.open(f"{socket_path}.bind.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        # endpoint may be relocated under /tmp/omp-<uid>, which must pass the
+        # same check, `ensure_private_dir`), same flock on
+        # `<path>.bind.lock`, owner-only socket from the first instant. Like the
+        # native `BindLock`, the sidecar lasts only for the bind: it is removed
+        # while still locked, and a lock taken on a file the path no longer
+        # names is dropped and the path opened again, at most MAX_LOCK_OPENS
+        # times. The lock is never opened through a symbolic link: the open
+        # would lock the link's target while `lstat` reads the link, so the two
+        # could never match. A link there fails the bind and stays as it is.
+        parent = os.path.dirname(socket_path)
+        if parent == relocation_dir():
+            ensure_private_dir(parent)
+        else:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        lock_path = f"{socket_path}.bind.lock"
+        for _ in range(MAX_LOCK_OPENS):
+            try:
+                lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            except OSError:
+                if os.path.islink(lock_path):
+                    raise RuntimeError(f"{lock_path} is a symbolic link; the bind lock is not followed") from None
+                raise
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            held = os.fstat(lock_fd)
+            try:
+                named = os.lstat(lock_path)
+            except FileNotFoundError:
+                named = None
+            if named is not None and (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino):
+                break
+            os.close(lock_fd)
+        else:
+            raise RuntimeError(f"{lock_path} was replaced {MAX_LOCK_OPENS} times while this bind waited for its lock")
         try:
             if os.path.exists(socket_path):
                 probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -319,6 +388,10 @@ class Server:
             server.listen(16)
             return server
         finally:
+            try:
+                os.unlink(lock_path)
+            except FileNotFoundError:
+                pass
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
 
