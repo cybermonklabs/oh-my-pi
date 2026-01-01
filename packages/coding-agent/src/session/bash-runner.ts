@@ -13,7 +13,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
 import type { BashExecutionMessage } from "./messages";
-import type { SessionManager } from "./session-manager";
+import { LeftTranscriptWriteError, SessionEntryRefusedError, type SessionManager } from "./session-manager";
 
 import { cfgToolsMaxTimeout } from "../tools/settings";
 
@@ -29,11 +29,64 @@ export interface BashSessionTarget {
 	refs: number;
 	destination?: BashAppendDestination;
 	pending?: Promise<BashAppendDestination>;
+	/** The results appended to a detached destination: its close checks each against its storage. */
+	detachedEntries?: WrittenBashResult[];
+	/** Stops handing the detached destination's own write failures to the live session. */
+	stopReports?: () => void;
 }
 
 interface PendingBashMessage {
 	target: BashSessionTarget;
 	message: BashExecutionMessage;
+	/** The store refused it once before writing any of it; a second refusal does not queue it again. */
+	refused?: true;
+}
+
+/** A Bash result the session did not save: its append failed, or the close of its journal could not store it. */
+export interface LostBashResult {
+	command: string;
+	/** The error of the append, or of the journal's close. */
+	error: string;
+}
+
+/** A Bash result appended to a session's journal: the manager and the entry that hold it. */
+export interface WrittenBashResult {
+	command: string;
+	manager: SessionManager;
+	entryId: string;
+}
+
+/** The manager and the entry that hold an appended Bash result. */
+type AppendedEntry = Omit<WrittenBashResult, "command">;
+
+/** What an owned append did: the store refused it before writing any of it, or it appended it (to `appended`). */
+type AppendOutcome = { refusal: SessionEntryRefusedError } | { appended: AppendedEntry | undefined };
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** What a person reads about a {@link LostBashResult}: the command, and why its result is not in the session. */
+export function describeLostBashResult(lost: LostBashResult): string {
+	return `The Bash result of \`${lost.command}\` was not saved to the session: ${lost.error}`;
+}
+
+/**
+ * Names each of `results` that its journal's storage does not hold, after that journal's close rejected with
+ * `closeError`: logged at error level and handed to `onLost` with the close's error. Call it only once the close has
+ * settled, and only when it rejected: a close that stores the results names none of them.
+ */
+export function nameUnstoredBashResults(
+	results: readonly WrittenBashResult[],
+	closeError: unknown,
+	onLost: (lost: LostBashResult) => void,
+): void {
+	for (const result of results) {
+		if (result.manager.isEntryStored(result.entryId)) continue;
+		const lost = { command: result.command, error: errorText(closeError) };
+		logger.error("Bash result lost: its journal could not store it", lost);
+		onLost(lost);
+	}
 }
 
 export interface BashExecuteOptions {
@@ -63,6 +116,11 @@ export interface BashRunnerHost {
 	settings: Settings;
 	extensionRunner(): ExtensionRunner | undefined;
 	isStreaming(): boolean;
+	/**
+	 * Tells the live session's user of a Bash result that a detached journal (the transcript a session switch left)
+	 * could not store. Its command may have answered success already, so this is the one report that reaches them.
+	 */
+	reportLostBashResult(lost: LostBashResult): void;
 }
 
 /** Owns bash execution and preserves result ownership across transcript transitions. */
@@ -165,9 +223,10 @@ export class BashRunner {
 		}
 		if (target.destination) {
 			try {
-				this.#appendMessage(target.destination, message);
+				this.#appendForTarget(target, target.destination, message);
 			} finally {
-				void this.#releaseSessionTarget(target);
+				// A detached journal's close names what it could not store (see #closeDetached).
+				void this.#releaseSessionTarget(target).catch(() => undefined);
 			}
 			return;
 		}
@@ -196,12 +255,87 @@ export class BashRunner {
 		return this.#pendingMessages.length > 0;
 	}
 
-	/** Flushes deferred bash results without changing their captured ownership. */
-	async flushPending(): Promise<void> {
+	/**
+	 * Flushes deferred bash results without changing their captured ownership. A `stop` that answers true before an
+	 * append ends the flush there: the results not yet appended stay queued, ahead of any queued since. An append
+	 * that throws ends it too, with the results after it queued the same way, so one failed write never drops a later
+	 * result, and the flush throws. The failed result itself:
+	 * - the store refused it before writing any of it ({@link SessionEntryRefusedError}): it goes back to the front
+	 *   of the queue, the next flush writes it ahead of the rest, and the flush throws the refusal. A second refusal
+	 *   of it is a failure as below.
+	 * - any other failure may have written it, so it is not appended again: it is logged at error level as lost,
+	 *   handed to `onLost`, which a caller that will not throw the error (an aborted navigation) reports, and the
+	 *   flush throws an error that names its command ({@link describeLostBashResult}), the append's error its cause.
+	 * Each result appended to a journal that stays open is handed to `onWritten` with the entry that holds it.
+	 */
+	async flushPending(
+		stop?: () => boolean,
+		onLost?: (lost: LostBashResult) => void,
+		onWritten?: (written: WrittenBashResult) => void,
+	): Promise<void> {
 		if (this.#pendingMessages.length === 0) return;
 		const pending = this.#pendingMessages;
 		this.#pendingMessages = [];
-		for (const { target, message } of pending) await this.#appendOwnedMessage(target, message);
+		for (let index = 0; index < pending.length; index++) {
+			if (stop?.()) {
+				this.#pendingMessages = [...pending.slice(index), ...this.#pendingMessages];
+				return;
+			}
+			const queued = pending[index];
+			let outcome: AppendOutcome;
+			try {
+				outcome = await this.#appendOwnedMessage(queued.target, queued.message, queued.refused !== true);
+			} catch (error) {
+				this.#pendingMessages = [...pending.slice(index + 1), ...this.#pendingMessages];
+				const lost = { command: queued.message.command, error: errorText(error) };
+				logger.error("Bash result may be lost: its append failed and is not retried", lost);
+				onLost?.(lost);
+				throw new Error(describeLostBashResult(lost), { cause: error });
+			}
+			if ("refusal" in outcome) {
+				const { refusal } = outcome;
+				this.#pendingMessages = [
+					{ ...queued, refused: true },
+					...pending.slice(index + 1),
+					...this.#pendingMessages,
+				];
+				logger.warn("Bash result refused before it was written; it stays queued for the next flush", {
+					command: queued.message.command,
+					error: refusal.message,
+				});
+				throw refusal;
+			}
+			if (outcome.appended) onWritten?.({ command: queued.message.command, ...outcome.appended });
+		}
+	}
+
+	/**
+	 * Writes every deferred bash result before the session closes, in order, as {@link flushPending} writes them: a
+	 * result the store refused gets its one more try here too. Each result that cannot be written is logged at error
+	 * level and handed to `onLost`, so a close drops none unnamed. A result fails at most twice (a refusal, then any
+	 * failure), so the flushes end; a queue that outgrows that bound is named rather than left behind.
+	 *
+	 * Answers each result it appended to a journal that stays open. That journal's storage can still fail to hold one
+	 * (a full disk under the file writer); only the journal's own close settles that, so the caller passes these to
+	 * {@link nameUnstoredBashResults} once the close has rejected, and names none when it stores them.
+	 */
+	async flushPendingForClose(onLost: (lost: LostBashResult) => void): Promise<WrittenBashResult[]> {
+		const written: WrittenBashResult[] = [];
+		for (let flushes = 2 * this.#pendingMessages.length + 1; this.#pendingMessages.length > 0; flushes--) {
+			if (flushes === 0) {
+				for (const queued of this.#pendingMessages.splice(0)) {
+					const lost = { command: queued.message.command, error: "the session closed before it was written" };
+					logger.error("Bash result lost: the session closed before it was written", lost);
+					onLost(lost);
+					// A detached journal's close names what it could not store (see #closeDetached).
+					await this.#releaseSessionTarget(queued.target).catch(() => undefined);
+				}
+				break;
+			}
+			// A failed flush has already queued its refused result again, or logged and handed over its lost one.
+			await this.flushPending(undefined, onLost, result => written.push(result)).catch(() => {});
+		}
+		return written;
 	}
 
 	/** Runs a leaf rewrite while retaining in-flight bash on its originating branch. */
@@ -278,6 +412,9 @@ export class BashRunner {
 		if (transition.resolveOld) {
 			transition.oldTarget.pending = undefined;
 			transition.oldTarget.destination = oldDestination;
+			if (oldDestination.kind === "detached" && transition.oldTarget.refs > 0) {
+				this.#reportDetachedFailures(transition.oldTarget, oldDestination.manager);
+			}
 			transition.resolveOld(oldDestination);
 		}
 		transition.newTarget.pending = undefined;
@@ -333,32 +470,112 @@ export class BashRunner {
 	async #releaseSessionTarget(target: BashSessionTarget): Promise<void> {
 		if (target.refs <= 0) throw new Error("Bash session target released more than once");
 		target.refs--;
-		if (target.refs === 0 && target.destination?.kind === "detached") await target.destination.manager.close();
-	}
-
-	#appendMessage(destination: BashAppendDestination, message: BashExecutionMessage): void {
-		switch (destination.kind) {
-			case "current":
-				this.#host.agent.appendMessage(message);
-				destination.manager.appendMessage(message);
-				break;
-			case "detached":
-				destination.manager.appendMessage(message);
-				break;
-			case "branch":
-				destination.parentId = destination.manager.appendMessageToBranch(message, destination.parentId);
-				break;
+		if (target.refs === 0 && target.destination?.kind === "detached") {
+			await this.#closeDetached(target, target.destination.manager);
 		}
 	}
 
-	async #appendOwnedMessage(target: BashSessionTarget, message: BashExecutionMessage): Promise<void> {
+	/**
+	 * While commands that started before a session switch still run, their results go to a detached journal (the
+	 * transcript the switch left). A write its storage fails is the live session's to report: the detached journal
+	 * logs none itself, and the live journal's persistence observers (the terminal, an RPC or ACP client) hear it as
+	 * events a session transition left unwritten. Ends when the detached journal's close settles.
+	 */
+	#reportDetachedFailures(target: BashSessionTarget, detached: SessionManager): void {
+		const sessionFile = detached.getSessionFile();
+		if (!sessionFile) return;
+		const live = this.#host.sessionManager;
+		detached.leaveFailureReportsToOwner();
+		target.stopReports = detached.onPersistenceError(error => {
+			// A write can fail inside the append, before the entry it holds is in `detachedEntries`.
+			queueMicrotask(() => {
+				const unstored = (target.detachedEntries ?? []).filter(entry => !detached.isEntryStored(entry.entryId));
+				live.reportPersistenceError(
+					new LeftTranscriptWriteError(sessionFile, Math.max(1, unstored.length), error, "deferred"),
+				);
+			});
+		});
+	}
+
+	/**
+	 * Closes a detached journal once no running command owns a result in it any longer. A close that rejects left a
+	 * write its storage could not hold: each result appended to it that its storage still lacks is named to the live
+	 * session ({@link BashRunnerHost.reportLostBashResult}), which is the one report a command that answered success
+	 * before gets, and the close's error goes to the caller that released it last. A close that stores every result
+	 * names none.
+	 */
+	async #closeDetached(target: BashSessionTarget, detached: SessionManager): Promise<void> {
+		const entries = target.detachedEntries ?? [];
+		target.detachedEntries = undefined;
+		try {
+			await detached.close();
+		} catch (error) {
+			nameUnstoredBashResults(entries, error, lost => this.#host.reportLostBashResult(lost));
+			throw error;
+		} finally {
+			target.stopReports?.();
+			target.stopReports = undefined;
+		}
+	}
+
+	/** Appends `message` to `destination` and answers the manager and the entry that hold it. */
+	#appendMessage(destination: BashAppendDestination, message: BashExecutionMessage): AppendedEntry {
+		switch (destination.kind) {
+			case "current": {
+				// The store first: a refusal it raises before writing leaves the agent's context without the result too.
+				const entryId = destination.manager.appendMessage(message);
+				this.#host.agent.appendMessage(message);
+				return { manager: destination.manager, entryId };
+			}
+			case "detached":
+				return { manager: destination.manager, entryId: destination.manager.appendMessage(message) };
+			case "branch": {
+				const entryId = destination.manager.appendMessageToBranch(message, destination.parentId);
+				destination.parentId = entryId;
+				return { manager: destination.manager, entryId };
+			}
+		}
+	}
+
+	/**
+	 * Appends `message` for `target` to `destination`, and answers the entry that holds it in a journal that stays
+	 * open. A result appended to a detached journal is kept on the target instead: that journal's close checks it
+	 * against its storage (see {@link #closeDetached}).
+	 */
+	#appendForTarget(
+		target: BashSessionTarget,
+		destination: BashAppendDestination,
+		message: BashExecutionMessage,
+	): AppendedEntry | undefined {
+		const appended = this.#appendMessage(destination, message);
+		if (destination.kind !== "detached") return appended;
+		(target.detachedEntries ??= []).push({ command: message.command, ...appended });
+		return undefined;
+	}
+
+	/**
+	 * Appends `message` to the target's destination and releases the target. With `keepIfRefused`, a store refusal
+	 * raised before anything of the result was written is answered instead of thrown, and the target stays held for
+	 * another append.
+	 */
+	async #appendOwnedMessage(
+		target: BashSessionTarget,
+		message: BashExecutionMessage,
+		keepIfRefused = false,
+	): Promise<AppendOutcome> {
+		let refusal: SessionEntryRefusedError | undefined;
+		let appended: AppendedEntry | undefined;
 		try {
 			const destination = target.destination ?? (await target.pending);
 			if (!destination) throw new Error("Bash session target has no append destination");
-			this.#appendMessage(destination, message);
+			appended = this.#appendForTarget(target, destination, message);
+		} catch (error) {
+			if (!keepIfRefused || !(error instanceof SessionEntryRefusedError)) throw error;
+			refusal = error;
 		} finally {
-			await this.#releaseSessionTarget(target);
+			if (!refusal) await this.#releaseSessionTarget(target);
 		}
+		return refusal ? { refusal } : { appended };
 	}
 
 	async #recordResultForTarget(
