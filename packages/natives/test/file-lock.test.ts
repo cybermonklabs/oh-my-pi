@@ -35,3 +35,23 @@ test("FileLock binds release to one native owner", async () => {
 		await fs.rm(root, { recursive: true, force: true });
 	}
 });
+
+test("FileLock.tryAcquireExisting locks a path that exists and creates none", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-native-lock-"));
+	const filePath = path.join(root, "journal.jsonl");
+	try {
+		expect(() => FileLock.tryAcquireExisting(filePath)).toThrow("Failed to acquire native file lock");
+		expect(await Bun.file(filePath).exists()).toBe(false);
+
+		await Bun.write(filePath, "journal\n");
+		const first = FileLock.tryAcquireExisting(filePath);
+		expect(first.acquired).toBe(true);
+		const blocked = FileLock.tryAcquire(filePath);
+		expect(blocked.acquired).toBe(false);
+		blocked.release();
+		first.release();
+		expect(await Bun.file(filePath).text()).toBe("journal\n");
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});

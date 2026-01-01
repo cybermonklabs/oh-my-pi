@@ -265,6 +265,14 @@ export declare class FileLock {
   /** Try to acquire `path` without blocking. */
   static tryAcquire(path: string): FileLock
   /**
+   * Try to acquire `path` without blocking, only when `path` exists. Unlike
+   * `tryAcquire()`, it never creates `path`: a missing path fails ("No such
+   * file or directory") and leaves nothing behind. On Unix the lock is
+   * taken on that file itself, so it can lock a file that exists in a
+   * directory where no new file can be created.
+   */
+  static tryAcquireExisting(path: string): FileLock
+  /**
    * Whether any handle, in any process including this one, holds `path`.
    *
    * Observes without taking the lock: an `F_OFD_GETLK` query plus a
