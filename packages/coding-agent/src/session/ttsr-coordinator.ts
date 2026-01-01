@@ -32,7 +32,7 @@ import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContinuationRequest } from "./continuation-sources";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 import { TtsrToolInspector, toolArgumentsText } from "./ttsr-outputs";
 
 type TtsrContinueSkipReason =
@@ -83,7 +83,7 @@ interface TtsrInterruption {
 /** Capabilities the TTSR coordinator borrows from its owning session. */
 export interface TtsrCoordinatorHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	/** Schedules a post-prompt task; the session's returns the task's promise. */

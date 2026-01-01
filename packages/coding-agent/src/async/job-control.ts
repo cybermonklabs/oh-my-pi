@@ -12,12 +12,17 @@ import {
 	type AsyncJobManagerApi,
 	type AsyncJobType,
 	agentProgress,
+	type JobResultPayload,
+	NO_OWNER_CONVERSATION,
+	type ResultClaimHolder,
+	type ResultRefusal,
+	type ResultViewer,
 } from "./job-manager";
 
+import { type AgentRef, refInstanceId } from "../registry/agent-registry";
 import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
-import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 
 import type { ToolSession } from "../tools";
@@ -51,8 +56,9 @@ export function visibleJobs(manager: AsyncJobManagerApi, ids: string[], ownerId:
 /**
  * Settled jobs owned by `ownerId` whose completion was accepted but has not
  * reached the owner yet: delivery queued or awaiting yield-queue injection,
- * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
- * and currently watched results are excluded.
+ * dead-lettered, or skipped while a `wait` watched it. A result some route
+ * holds the claim on (taken by a snapshot or a delivery, or on its way as a
+ * marked owner report), acknowledged, or currently watched is excluded.
  */
 export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
 	return manager
@@ -60,9 +66,20 @@ export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | u
 		.filter(
 			job =>
 				(job.status === "completed" || job.status === "failed") &&
-				!manager.isJobResultConsumed(job.id) &&
+				manager.resultClaimHolder(job.id) === undefined &&
 				!manager.isDeliverySuppressed(job.id),
 		);
+}
+
+/**
+ * The conversation a tool call of `session` hands results to or shows them in: its session instance, and whether its
+ * branch still holds an entry (`AgentSessionHandle.holdsEntry`; a handle of a session homed on another thread has
+ * none, and every entry counts as held there).
+ */
+export function callerConversation(session: ToolSession): ResultViewer {
+	const self = session.getAgentSession?.();
+	const holdsEntry = self?.holdsEntry?.bind(self);
+	return { instanceId: self?.instanceId, holdsEntry };
 }
 
 /**
@@ -155,25 +172,35 @@ interface TrackedJobLike {
 	id: string;
 	type: AsyncJobType;
 	status: string;
+	/** See {@link AsyncJob.cancelledByRun}. */
+	cancelledByRun?: boolean;
 	label: string;
 	/** See {@link AsyncJob.intent}. */
 	intent?: string;
 	startTime: number;
 	endTime?: number;
 	latestDetails?: AsyncJobDetails;
-	resultText?: string;
-	errorText?: string;
-	structured?: StructuredSubagentOutput;
+	/** See {@link AsyncJob.registration}. */
+	registration?: string;
 	/** See {@link AsyncJob.agentOutputPublished}. */
 	agentOutputPublished?: boolean;
 }
 
-export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobSnapshot[] {
+/**
+ * Snapshots of `jobs` as the caller reads them now. A settled job's result is in its snapshot only when `payloads`
+ * holds it: what the caller's claim on it returned (`wait`, a kill), or its inspection (`proc://<id>`). No snapshot
+ * reads a result from its row.
+ */
+export function snapshotJobs(
+	session: ToolSession,
+	jobs: TrackedJobLike[],
+	payloads?: ReadonlyMap<string, JobResultPayload>,
+): JobSnapshot[] {
 	const now = Date.now();
 	return jobs.map(j => {
 		const current = session.asyncJobManager?.getJob(j.id);
 		const latest = current ?? j;
-		const resultConsumed = session.asyncJobManager?.isJobResultConsumed(latest.id) === true;
+		const payload = payloads?.get(latest.id);
 		let resolvedModel: string | undefined;
 		const exitCode = typeof latest.latestDetails?.exitCode === "number" ? latest.latestDetails.exitCode : undefined;
 		let resolvedModelIdentity: string | undefined;
@@ -221,10 +248,13 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 		}
 		const running = latest.status === "running";
 		const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;
+		// A running job's output metadata is progress; a settled job's is part of its result.
+		const meta = running ? latest.latestDetails?.meta : payload?.meta;
 		return {
 			id: latest.id,
 			type: latest.type,
 			status: latest.status as JobSnapshot["status"],
+			...(latest.cancelledByRun ? { cancelledByRun: true } : {}),
 			label: latest.label,
 			...(latest.intent ? { intent: latest.intent } : {}),
 			durationMs: Math.max(0, (latest.endTime ?? now) - latest.startTime),
@@ -241,13 +271,15 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 			...(contextTokens !== undefined && running ? { contextTokens } : {}),
 			...(contextWindow !== undefined && running ? { contextWindow } : {}),
 			...(widget ? { widget } : {}),
-			...(!resultConsumed && latest.resultText ? { resultText: latest.resultText } : {}),
-			...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
-			...(!resultConsumed && latest.latestDetails?.meta ? { meta: latest.latestDetails.meta } : {}),
-			...(!resultConsumed && latest.structured ? { structured: latest.structured } : {}),
+			...(payload?.text ? { resultText: payload.text } : {}),
+			...(payload?.error ? { errorText: payload.error } : {}),
+			...(meta ? { meta } : {}),
+			...(payload?.structured ? { structured: payload.structured } : {}),
 			// A settled job's result hands over its subagents' results too (a work pool's workers): a `wait` or a kill
-			// that lists the job carries them, or `omp --restore` reads the owner as still waiting on them.
-			...(!running && latest.latestDetails?.agentResults ? { agentResults: latest.latestDetails.agentResults } : {}),
+			// that takes the job's result carries them, or `omp --restore` reads the owner as still waiting on them.
+			...(!running && payload && latest.latestDetails?.agentResults
+				? { agentResults: latest.latestDetails.agentResults }
+				: {}),
 			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
 			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
 		};
@@ -313,6 +345,63 @@ export interface JobResultOptions {
 	 * call a genuinely late result had settled.
 	 */
 	startedAtMs?: number;
+	/**
+	 * The calling conversation's session instance (a `wait` passes the one it started in). A job whose row binds it
+	 * to another conversation of the caller's name ({@link AsyncJob.ownerInstanceId}; a rebind can move a wake job
+	 * there while a `wait` watches it) is not the caller's: the snapshot neither reports nor claims its result, which
+	 * stays for that conversation, and says only that the job moved. Absent: the instance of the caller's session
+	 * now (`callerConversation`), so a kill from a replacement conversation after `/new` takes nothing of the prior
+	 * one's.
+	 */
+	instanceId?: string;
+}
+
+/**
+ * Whose `row`'s result is, when it is not the caller's conversation's: another conversation of the caller's name
+ * (`moved`, naming that conversation's session only when the job's binding names it), or a turn a leaf move took
+ * off this conversation's branch (`left`).
+ */
+function awayFromCaller(row: Pick<AsyncJob, "id" | "type" | "ownerConversation">, reason: "moved" | "left"): string {
+	if (reason === "left") {
+		return `\`${row.id}\` [${row.type}] was asked for by a turn this conversation moved its leaf back past.`;
+	}
+	const { sessionId, title } = row.ownerConversation ?? {};
+	const session = sessionId ? ` (session ${sessionId}${title ? `, "${title}"` : ""})` : "";
+	return `\`${row.id}\` [${row.type}] moved to another conversation under your name${session}.`;
+}
+
+/**
+ * The line for a job whose result is not the caller's conversation's ({@link awayFromCaller}), with where its result
+ * went: as `holder`, the claim's holder before this call, says it went, else where it goes.
+ */
+export function describeMovedJob(
+	row: Pick<AsyncJob, "id" | "type" | "ownerConversation">,
+	reason: "moved" | "left",
+	holder: ResultClaimHolder | undefined,
+): string {
+	let went: string;
+	if (holder === "reported") went = "Its result was already reported to your name by IRC message; not repeated here.";
+	else if (holder === "reporting") went = "Its result is on its way to your name as an IRC report; not repeated here.";
+	else if (holder !== undefined) went = "Its result was already delivered or recovered; not repeated here.";
+	else if (reason === "left")
+		went = "Its result reaches you as a marked report, not as this conversation's task result.";
+	else went = "Its result goes to that conversation as its task result, not to this conversation.";
+	return `${awayFromCaller(row, reason)} ${went}`;
+}
+
+/**
+ * What `proc://<id>` shows a conversation in place of a settled result that is not its ({@link awayFromCaller}):
+ * the status only, and for a task where its full result stays readable (`agent://`, `history://`), whatever became
+ * of its delivery (a report that failed for good leaves it there alone).
+ */
+export function describeHiddenResult(
+	row: Pick<AsyncJob, "id" | "type" | "ownerConversation" | "agentId">,
+	reason: "moved" | "left",
+): string {
+	const away = `${awayFromCaller(row, reason)} This conversation sees its status only.`;
+	if (row.type !== "task") return away;
+	const agentId = row.agentId ?? row.id;
+	return `${away} Its full result stays readable at agent://${agentId} and history://${agentId}.`;
 }
 
 /**
@@ -344,11 +433,14 @@ function describeDelivery(
 	job: JobSnapshot,
 	op: "wait" | "cancel" | "jobs",
 	options: JobResultOptions,
-	alreadyConsumed: boolean,
+	heldBefore: ResultClaimHolder | undefined,
 	deliverySuperseded: boolean,
 	watchedByWait: boolean,
 ): string {
-	if (alreadyConsumed) return "Delivery: already delivered or recovered.";
+	// A result a marked owner report carried (`reportUndeliveredOwnerResult`) is in the transcript as that message.
+	if (heldBefore === "reported") return "Delivery: already reported to you by IRC message; not repeated here.";
+	if (heldBefore === "reporting") return "Delivery: on its way to you as an IRC report; not repeated here.";
+	if (heldBefore !== undefined) return "Delivery: already delivered or recovered.";
 	if (options.settledAtEntry === undefined) {
 		if (watchedByWait) return "Delivery: delivered directly to wait.";
 	} else if (!options.settledAtEntry.has(job.id)) {
@@ -387,19 +479,72 @@ export function buildJobResult(
 		seen.add(j.id);
 		return true;
 	});
-	const jobResults = snapshotJobs(session, uniqueJobs);
-	const alreadyConsumed = new Set(jobResults.filter(job => manager.isJobResultConsumed(job.id)).map(job => job.id));
+	const caller = callerConversation(session);
+	const viewer: ResultViewer = { instanceId: options.instanceId ?? caller.instanceId, holdsEntry: caller.holdsEntry };
+	// Who held each result's claim before this call, and whether a `wait` watched it as it settled: read before the
+	// claims below, which drop the queued pushes they supersede.
+	const heldBefore = new Map<string, ResultClaimHolder>();
+	for (const job of uniqueJobs) {
+		const holder = manager.resultClaimHolder(job.id, job.registration);
+		if (holder !== undefined) heldBefore.set(job.id, holder);
+	}
 	const watchedByWait = new Set(
 		op === "wait"
-			? jobResults
-					.filter(job => !alreadyConsumed.has(job.id) && manager.isDeliverySuppressed(job.id))
+			? uniqueJobs
+					.filter(job => !heldBefore.has(job.id) && manager.isDeliverySuppressed(job.id, job.registration))
 					.map(job => job.id)
 			: [],
 	);
+	// Take the claim on each settled result for the caller's conversation BEFORE anything is built from it: of every
+	// route that hands a result over (another `wait`, a kill, the marked IRC report, the completion push) exactly
+	// one gets it, and the payload this call shows is only what its claim returned. A result bound to another
+	// conversation of the caller's name, or asked for by a turn a leaf move took off the caller's branch, is
+	// neither claimed nor shown. The claim names the registration the caller tracked: a later job under the id is
+	// not its result, and a result whose row is gone is claimed where a pending delivery kept it, or not at all.
+	const payloads = new Map<string, JobResultPayload>();
+	const refused = new Map<string, ResultRefusal>();
+	for (const job of uniqueJobs) {
+		const row = manager.getJob(job.id);
+		const status = row?.registration === job.registration || job.registration === undefined ? row?.status : undefined;
+		if ((status ?? job.status) === "running") continue;
+		const claim = manager.claimResult(
+			{ id: job.id, registration: job.registration ?? row?.registration },
+			{ route: "snapshot", ...viewer },
+		);
+		if (claim.won) payloads.set(job.id, claim.payload);
+		else refused.set(job.id, claim.reason);
+	}
+	const snapshot = snapshotJobs(session, uniqueJobs, payloads);
+	// The jobs not the caller's conversation's. A running one bound to another conversation is listed as moved too:
+	// it can still move again, but the snapshot takes nothing of a running job. A settled one whose claim this call
+	// won is the caller's whatever its binding names: the claim decided it (a lost report's result is open to any
+	// conversation of the owner's name), and its result is in this call's output.
+	const away = new Map<string, { row: AsyncJob; reason: "moved" | "left" }>();
+	for (const job of snapshot) {
+		const row = manager.getJob(job.id);
+		if (!row || payloads.has(job.id)) continue;
+		const reason = refused.get(job.id);
+		if (reason === "moved" || reason === "left") {
+			away.set(job.id, { row, reason });
+		} else if (
+			viewer.instanceId !== undefined &&
+			row.ownerInstanceId !== undefined &&
+			row.ownerInstanceId !== viewer.instanceId
+		) {
+			away.set(job.id, { row, reason: "moved" });
+		}
+	}
+	const jobResults = snapshot.filter(job => !away.has(job.id));
+	// A settled result this call tracked whose claim found no row and no delivery that kept it: dropped, never
+	// delivered here or anywhere this call can name. Reported as an error, never as handed over. An owner's cancel
+	// had no result to lose.
+	const lost = new Set(
+		uniqueJobs
+			.filter(job => refused.get(job.id) === "gone" && (job.status !== "cancelled" || job.cancelledByRun))
+			.map(job => job.id),
+	);
 
-	manager.consumeJobResults(jobResults.filter(j => j.status !== "running").map(j => j.id));
-
-	// Read AFTER `consumeJobResults`: that call is what supersedes a queued push,
+	// Read AFTER the claims: a snapshot's claim is what supersedes a queued push,
 	// so reading before it would always miss the jobs this snapshot handed over
 	// and the line would promise a follow-up that cannot arrive (#16135 review).
 	const deliverySuperseded = new Set(
@@ -417,6 +562,14 @@ export function buildJobResult(
 		lines.push("");
 	}
 
+	if (away.size > 0) {
+		lines.push(`## Moved (${away.size})\n`);
+		for (const { row, reason } of away.values()) {
+			lines.push(`- ${describeMovedJob(row, reason, heldBefore.get(row.id))}`);
+		}
+		lines.push("");
+	}
+
 	if (completed.length > 0) {
 		lines.push(`## Completed (${completed.length})\n`);
 		for (const j of completed) {
@@ -431,13 +584,20 @@ export function buildJobResult(
 						: `Agent: history://${j.agentUrlId}`,
 				);
 			}
-			if (j.status !== "cancelled") {
+			// A cancellation the job's own run reported is delivered, as a failure is, so it has a delivery line;
+			// a cancel the owner asked for delivers nothing.
+			if (lost.has(j.id)) {
+				const surface = op === "wait" ? "this wait" : "this call";
+				lines.push(
+					`Delivery: failed — its result was dropped before ${surface} could take it (its row is gone and no delivery carries it); nothing was delivered.`,
+				);
+			} else if (j.status !== "cancelled" || j.cancelledByRun) {
 				lines.push(
 					describeDelivery(
 						j,
 						op,
 						options,
-						alreadyConsumed.has(j.id),
+						heldBefore.get(j.id),
 						deliverySuperseded.has(j.id),
 						watchedByWait.has(j.id),
 					),
@@ -501,11 +661,81 @@ export function buildJobResult(
 	return {
 		content: [{ type: "text", text: lines.join("\n").trimEnd() }],
 		details,
+		...(lost.size > 0 ? { isError: true } : {}),
 		// A wait where everything is still running carries no new information
 		// once a later wait exists — same predicate the TUI uses to displace
-		// stale waiting frames.
-		...(isWaitingPollDetails(details) ? { useless: true } : {}),
+		// stale waiting frames. A job that moved to another conversation is news.
+		...(away.size === 0 && isWaitingPollDetails(details) ? { useless: true } : {}),
 	};
+}
+
+/**
+ * What a kill acts on under one id, captured as it starts, before anything it awaits. A job is identified by its
+ * registration; an agent by its record's session instance. A job that registers under the id later is this target
+ * only when it runs the agent selected here (its `agentId` is the id, and the id's record still names the session
+ * instance selected here); any other registration under the id is not, whatever conversation it is bound to.
+ */
+export interface KillTarget {
+	/** The registration of the job the id held as the kill started; undefined when it held no job then. */
+	readonly registration: string | undefined;
+	/** The session instance of the agent record the id held as the kill started; undefined when it held none. */
+	readonly agentInstance: string | undefined;
+}
+
+/**
+ * What a kill acts on, captured as it starts, before anything it awaits: the caller's conversation and the
+ * {@link KillTarget} under each id it names. A conversation change, or a job or agent that takes a named id while the
+ * kill waits (a `proc://<id>/kill` awaits the daemon broker first, and each agent abort is awaited), is not what the
+ * kill selected.
+ */
+export interface KillSelection {
+	/** The caller's session instance as the kill started ({@link callerConversation}). */
+	instanceId: string | undefined;
+	/** The target under each named id as the kill started. */
+	targets: ReadonlyMap<string, KillTarget>;
+}
+
+/** The {@link KillTarget} under `id` now. */
+function killTargetOf(session: ToolSession, manager: AsyncJobManagerApi | undefined, id: string): KillTarget {
+	const agent = session.agentRegistry?.get(id);
+	return { registration: manager?.getJob(id)?.registration, agentInstance: agent ? refInstanceId(agent) : undefined };
+}
+
+/** The {@link KillSelection} of a kill of `ids` that starts now. */
+export function selectKill(
+	session: ToolSession,
+	manager: AsyncJobManagerApi | undefined,
+	ids: readonly string[],
+): KillSelection {
+	return {
+		instanceId: callerConversation(session).instanceId,
+		targets: new Map(ids.map(id => [id, killTargetOf(session, manager, id)])),
+	};
+}
+
+/** The agent record under `id` now when it is the one `target` selected: the same session instance. */
+function selectedAgent(session: ToolSession, id: string, target: KillTarget): AgentRef | undefined {
+	if (target.agentInstance === undefined) return undefined;
+	const ref = session.agentRegistry?.get(id);
+	return ref && refInstanceId(ref) === target.agentInstance ? ref : undefined;
+}
+
+/**
+ * The job row under `id` now when it is the one `target` selected: the selected registration, or, for an agent the
+ * kill selected with no job, a job of that agent's selected session instance (its own wake turn registering meanwhile).
+ */
+function selectedJob(
+	session: ToolSession,
+	manager: AsyncJobManagerApi,
+	id: string,
+	target: KillTarget,
+): AsyncJob | undefined {
+	const row = manager.getJob(id);
+	if (!row) return undefined;
+	if (target.registration !== undefined) return row.registration === target.registration ? row : undefined;
+	if (row.agentId !== id || !selectedAgent(session, id, target)) return undefined;
+	if (row.agentInstanceId !== undefined && row.agentInstanceId !== target.agentInstance) return undefined;
+	return row;
 }
 
 /** `cancel`: kill the named jobs; returns immediately with outcomes + snapshots. */
@@ -514,7 +744,7 @@ export async function executeCancel(
 	manager: AsyncJobManagerApi,
 	ownerId: string | undefined,
 	ids: string[],
-	options: { startedAtMs?: number; settledAtEntry?: ReadonlySet<string> } = {},
+	options: { startedAtMs?: number; settledAtEntry?: ReadonlySet<string>; selection?: KillSelection } = {},
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	// Same rule as `wait`: a job that settled after this call began is one this
 	// call is handing over, not a lost completion push (#16052). The caller may
@@ -522,14 +752,38 @@ export async function executeCancel(
 	// first, so stamping here would miss a job that settled during that await.
 	const callStartedAt = options.startedAtMs ?? Date.now();
 	const settledAtEntry = options.settledAtEntry ?? settledJobIds(manager, ownerId);
+	// The kill acts on what it selected as it started, whatever it awaited since (the caller's own selection when it
+	// awaited before this call), also across the awaits between the ids below. Every step after an await reaches a
+	// job or an agent only through its target, never by the bare id.
+	const callerInstance = options.selection?.instanceId ?? callerConversation(session).instanceId;
+	const targets = new Map(
+		ids.map(id => [id, options.selection?.targets.get(id) ?? killTargetOf(session, manager, id)] as const),
+	);
 	const cancelOutcomes: CancelOutcome[] = [];
-	for (const id of ids) {
-		const existing = manager.getJob(id);
+	for (const [id, target] of targets) {
+		const existing = selectedJob(session, manager, id, target);
+		if (!existing && manager.getJob(id)) {
+			// Another job took the id after the kill selected it (the selected one settled and was evicted, or a
+			// `/new` retired it): neither that job nor the agent behind it is the one the kill named.
+			cancelOutcomes.push({ id, status: "refused", message: replacedKill(id) });
+			continue;
+		}
 		if (!existing || existing.ownerId !== ownerId) {
 			// No job by this id (or it belongs to another agent): a budget-aborted
 			// keep-alive subagent lives on as a jobless registration long after its
-			// job row is reaped, so let cancel reach the agent registration too.
-			cancelOutcomes.push(await cancelAgentRegistration(session, ownerId, id));
+			// job row is reaped, so let cancel reach the agent registration too, when it is the one selected.
+			cancelOutcomes.push(await cancelSelectedAgent(session, ownerId, id, target, existing));
+			continue;
+		}
+		// A kill acts only on the jobs of the caller's own conversation. A job bound to another session instance of
+		// the caller's name (the conversation a `/new` or a switch left, or one bound to no conversation) is that one's:
+		// neither its run nor the agent behind it is touched, running or settled.
+		if (
+			existing.ownerInstanceId !== undefined &&
+			callerInstance !== undefined &&
+			existing.ownerInstanceId !== callerInstance
+		) {
+			cancelOutcomes.push({ id, status: "refused", message: refusedKill(existing) });
 			continue;
 		}
 		if (existing.status !== "running") {
@@ -537,7 +791,7 @@ export async function executeCancel(
 			// The agent registration behind it (job id == agent id for task
 			// spawns) can outlive the row as an idle/parked zombie — try the
 			// registration kill before reporting the row as already done.
-			const regOutcome = await cancelAgentRegistration(session, ownerId, id);
+			const regOutcome = await cancelSelectedAgent(session, ownerId, id, target, existing);
 			cancelOutcomes.push(
 				regOutcome.status === "cancelled"
 					? regOutcome
@@ -549,18 +803,72 @@ export async function executeCancel(
 			);
 			continue;
 		}
-		// The owner's cancel stops the job's run: a subagent of the job reads its kind from the reason.
-		const cancelled = manager.cancel(id, { ownerId }, plainTurnAbortReason("stop"));
+		// The owner's cancel stops the job's run: a subagent of the job reads its kind from the reason. `existing` is
+		// the selected row; the manager checks that the row under the id is still its registration in the step that
+		// cancels, which for a worker's manager is on main: a job that took the id meanwhile is not cancelled.
+		const cancelled = manager.cancel(
+			id,
+			{ ownerId, registration: existing.registration },
+			plainTurnAbortReason("stop"),
+		);
 		cancelOutcomes.push(
 			cancelled
 				? { id, status: "cancelled", message: `Cancelled background job ${id}.` }
 				: { id, status: "already_completed", message: `Background job ${id} is already completed.` },
 		);
 	}
-	return buildJobResult(session, manager, "cancel", visibleJobs(manager, ids, ownerId), cancelOutcomes, [], {
+	// The snapshot shows and claims only the rows the kill selected: a later job under a named id is not its result.
+	const selectedRows: AsyncJob[] = [];
+	for (const [id, target] of targets) {
+		const row = selectedJob(session, manager, id, target);
+		if (row && row.ownerId === ownerId) selectedRows.push(row);
+	}
+	return buildJobResult(session, manager, "cancel", selectedRows, cancelOutcomes, [], {
 		startedAtMs: callStartedAt,
 		settledAtEntry,
 	});
+}
+
+/** Why a kill left `row` alone: it is bound to another conversation of the caller's name, named by its instance. */
+function refusedKill(row: Pick<AsyncJob, "id" | "ownerInstanceId" | "ownerConversation">): string {
+	if (row.ownerInstanceId === NO_OWNER_CONVERSATION) {
+		return `Did not cancel background job ${row.id}: it is bound to no conversation of your name, and a kill acts only on this conversation's jobs.`;
+	}
+	const { sessionId, title } = row.ownerConversation ?? {};
+	const session = sessionId ? `, session ${sessionId}${title ? ` "${title}"` : ""}` : "";
+	return `Did not cancel background job ${row.id}: it is bound to another conversation under your name (instance ${row.ownerInstanceId}${session}), and a kill acts only on this conversation's jobs.`;
+}
+
+/** Why a kill left the job under `id` alone: another job took the id after the kill selected it. */
+function replacedKill(id: string): string {
+	return `Did not cancel background job ${id}: another job took that id after this kill started, and a kill acts only on the job it selected.`;
+}
+
+/** A kill target that selected nothing: neither a job nor an agent held the id as the kill started. */
+export const NO_TARGET: KillTarget = { registration: undefined, agentInstance: undefined };
+
+/**
+ * The agent kill ({@link cancelAgentRegistration}) of a kill's `target` under `id`, on the record the kill selected
+ * only. `selectedRow` is the selected job's row while it is still registered. When everything the kill selected is
+ * gone, it had already finished: an agent or a job registered under the id since is left alone.
+ */
+export async function cancelSelectedAgent(
+	session: ToolSession,
+	ownerId: string | undefined,
+	id: string,
+	target: KillTarget,
+	selectedRow?: AsyncJob,
+): Promise<CancelOutcome> {
+	const agent = selectedAgent(session, id, target);
+	if (agent) return cancelAgentRegistration(session, ownerId, id, agent);
+	if (selectedRow || (target.registration === undefined && target.agentInstance === undefined)) {
+		return { id, status: "not_found", message: `Background job not found: ${id}` };
+	}
+	return {
+		id,
+		status: "already_completed",
+		message: `Background job ${id} had already finished; nothing registered under that id since this kill started is touched.`,
+	};
 }
 
 /**
@@ -571,15 +879,19 @@ export async function executeCancel(
  * of a broker restart (issue #6315). Scoped to the caller's own descendants so
  * cross-agent kills stay impossible; an unowned caller (no owner id) reaches
  * only parentless subs. Never touches Main, the caller, or advisor transcripts.
+ * It acts on the record `expected` (by default the one under `id` as it starts), never on a record that takes the
+ * id while it awaits the abort.
  */
 export async function cancelAgentRegistration(
 	session: ToolSession,
 	ownerId: string | undefined,
 	id: string,
+	expected?: AgentRef,
 ): Promise<CancelOutcome> {
 	const registry = session.agentRegistry;
 	const ref = registry?.get(id);
-	if (ref?.kind !== "sub") {
+	// `expected` is the record minted with its generation: a copy read on another thread is another object.
+	if (ref?.kind !== "sub" || (expected !== undefined && ref.generation !== expected.generation)) {
 		return { id, status: "not_found", message: `Background job not found: ${id}` };
 	}
 	if (id === ownerId) {
@@ -593,12 +905,13 @@ export async function cancelAgentRegistration(
 		if (ref.status === "running" && ref.session) {
 			await ref.session.abort({ reason: USER_INTERRUPT_LABEL });
 		}
-		// A kill: the agent's own jobs stop with it, so their subagents end and `--restore` leaves them.
+		// A kill: the agent's own jobs stop with it, so their subagents end and `--restore` leaves them. Only the
+		// record read above is released: one that took the id while the abort was awaited is not this kill's.
 		if (lifecycle) {
-			await lifecycle.release(id, undefined, { dispose: { ownedJobsEnd: "stop" } });
+			await lifecycle.release(id, ref, { dispose: { ownedJobsEnd: "stop" } });
 		} else {
 			await ref.session?.dispose({ ownedJobsEnd: "stop" });
-			registry?.unregister(id);
+			registry?.unregister(id, ref);
 		}
 	} catch (error) {
 		return {

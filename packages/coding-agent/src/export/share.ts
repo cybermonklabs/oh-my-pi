@@ -41,7 +41,7 @@ import { SecretValueSet } from "../secrets/placeholder";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "../secrets/placeholder-scan";
 import { SYSTEM_PROMPT_CUSTOM_TYPE } from "../session/append-only-system-prompt";
 import { type SessionEntry, type SessionHeader, TITLE_CHANGE_ENTRY_TYPE } from "../session/session-entries";
-import type { SessionManager } from "../session/session-manager";
+import type { SessionJournalView } from "../session/session-manager";
 import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
 import type { SubSession } from "../session/sub-sessions";
 import { buildSessionData, type SessionData } from "./html";
@@ -105,7 +105,7 @@ export interface ShareSessionResult {
 }
 
 /** Build the snapshot that gets sealed and uploaded, redacted when an obfuscator is provided. */
-export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOptions): SessionData {
+export function buildShareSnapshot(sm: SessionJournalView, options?: ShareSessionOptions): SessionData {
 	const data = buildSessionData(sm, options?.state);
 	const obfuscator = options?.obfuscator?.hasSecrets() ? options.obfuscator : undefined;
 	// The viewer does not need local replay provenance. Replace entries in the snapshot's array, not in the journal.
@@ -550,7 +550,7 @@ function redactShareMessage(
 }
 
 /** Share the session; uploads to the share server unless `options.store` is `"gist"`. */
-export async function shareSession(sm: SessionManager, options?: ShareSessionOptions): Promise<ShareSessionResult> {
+export async function shareSession(sm: SessionJournalView, options?: ShareSessionOptions): Promise<ShareSessionResult> {
 	const data = buildShareSnapshot(sm, options);
 	const keyBytes = new Uint8Array(SHARE_KEY_BYTES);
 	crypto.getRandomValues(keyBytes);

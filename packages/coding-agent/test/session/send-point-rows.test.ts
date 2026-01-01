@@ -322,7 +322,7 @@ describe("the send point checks each request's ticket as the last step before it
 		using tempDir = TempDir.createSync("@omp-send-point-staged-");
 		const session = await openSession(tempDir);
 		const sent = stubAnthropic();
-		const manager = session.sessionManager;
+		const manager = session.sessionManager as SessionManager;
 		const newSession = manager.newSession.bind(manager);
 		const applyPendingPrompt = session.applyPendingPrompt.bind(session);
 		let sideStarts = 0;

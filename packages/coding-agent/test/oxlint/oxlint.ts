@@ -7,6 +7,7 @@
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
+import { asTsPrivate } from "./ts-private";
 
 export const REPOSITORY = path.resolve(import.meta.dir, "../../../..");
 export const OMP_PLUGIN = path.join(REPOSITORY, "scripts/oxlint/omp-plugin.mjs");
@@ -89,4 +90,27 @@ export function lintFixture(rule: string, tree: string, options: unknown[] = [])
 		root: path.join(FIXTURES, rule, tree),
 		rules: { [`omp/${rule}`]: ["error", ...options] },
 	});
+}
+
+/**
+ * The findings of `omp/<rule>` alone over a copy of `scripts/oxlint/fixtures/<rule>/<tree>` whose classes write their
+ * `#name` members as TypeScript's `private name` ({@link asTsPrivate}), line for line, and how many members the copy
+ * rewrote: so a test compares these findings with the tree's own, as both spellings name the same members.
+ */
+export async function lintFixtureAsTsPrivate(
+	rule: string,
+	tree: string,
+	options: unknown[] = [],
+): Promise<{ findings: OxlintFinding[]; rewritten: number }> {
+	const source = path.join(FIXTURES, rule, tree);
+	using dir = TempDir.createSync("@omp-oxlint-private-");
+	let rewritten = 0;
+	for (const file of new Bun.Glob("**/*").scanSync({ cwd: source })) {
+		const text = await Bun.file(path.join(source, file)).text();
+		const copy = /\.tsx?$/.test(file) ? asTsPrivate(text) : { text, names: [] };
+		rewritten += copy.names.length;
+		await Bun.write(dir.join(file), copy.text);
+	}
+	const findings = await runOxlint({ root: dir.path(), rules: { [`omp/${rule}`]: ["error", ...options] } });
+	return { findings, rewritten };
 }
