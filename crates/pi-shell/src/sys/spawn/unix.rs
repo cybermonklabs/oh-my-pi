@@ -5,13 +5,16 @@
 //! spawning thread (whose own signal mask never changes), that, on data
 //! prepared before the clone, places itself, takes a foreground job's
 //! terminal, sets the umask and cwd, installs the fds, sets every signal's
-//! disposition, empties its signal mask, sets its OOM adjustment and the
-//! resource limits, and execs the program. The clone copies none of the
-//! host's memory, and the kernel lets a vfork child set its own OOM
-//! adjustment without changing the host's. The adjustment, 1000, has the
+//! disposition, empties its signal mask, sets its OOM adjustment, its nice
+//! value and the resource limits, and execs the program. The clone copies
+//! none of the host's memory, and the kernel lets a vfork child set its own
+//! OOM adjustment without changing the host's. The adjustment, 1000, has the
 //! kernel kill the external and what it starts before the host when it
 //! picks one process to kill for lack of memory; it does not spare the host
-//! when a cgroup is killed as a whole (`memory.oom.group=1`).
+//! when a cgroup is killed as a whole (`memory.oom.group=1`). The nice
+//! value, 19, has the host's threads run first where the external's and
+//! theirs want the same CPU; the external still gets every CPU the host
+//! leaves.
 //!
 //! On macOS, `posix_spawn` whenever it can express the spec: placement via
 //! `POSIX_SPAWN_SETSID`/`SETPGROUP`, stdio and extra fds via `adddup2`, cwd
@@ -1779,11 +1782,11 @@ fn fd_number(name: &[u8]) -> Option<i32> {
 /// ([`ChildRedirs`]): a bare `fork` whose child installs its fds, applies
 /// the redirections in order (an open may wait for a FIFO's other end:
 /// only the child waits, as bash's does) and execs; on Linux it sets its
-/// OOM adjustment first, as the vfork child does. The parent returns at
-/// once with the pid; a failure in the child is reported on its own fd 2
-/// and its exit status (1 for a redirection, 127 or 126 for the exec). A
-/// `busy` report `(text, status)` replaces the exec failure's when the last
-/// try still finds the program busy ([`OnBusy::Child`]).
+/// OOM adjustment and its nice value first, as the vfork child does. The
+/// parent returns at once with the pid; a failure in the child is reported
+/// on its own fd 2 and its exit status (1 for a redirection, 127 or 126 for
+/// the exec). A `busy` report `(text, status)` replaces the exec failure's
+/// when the last try still finds the program busy ([`OnBusy::Child`]).
 fn fork_redirs(
 	prog: &Program<'_>,
 	fds: &[(i32, Source)],
@@ -1867,9 +1870,13 @@ fn fork_redirs(
 		// SAFETY: as above (the forked child).
 		unsafe {
 			// A fork child has memory of its own: the write changes only its
-			// value.
+			// value. It has one thread, the one that execs: the nice value is
+			// that thread's.
 			#[cfg(target_os = "linux")]
-			pi_builtins::prefer_oom_kill();
+			{
+				pi_builtins::prefer_oom_kill();
+				pi_builtins::lower_tool_priority();
+			}
 			match place {
 				Place::Session => {
 					libc::setsid();

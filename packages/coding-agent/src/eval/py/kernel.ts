@@ -398,7 +398,8 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 		);
 		let proc: Subprocess<"pipe", "pipe", "pipe">;
 		try {
-			// A tool process, from Python's startup on: its `sitecustomize` and what it starts run with the adjustment.
+			// A tool process, from Python's startup on: its `sitecustomize` and what it starts run with the OOM
+			// adjustment and the nice value of tool processes.
 			proc = await ptree.spawnToolProcess(
 				[runtime.pythonPath, "-u", scriptPath],
 				{

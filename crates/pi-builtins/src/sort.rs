@@ -45,7 +45,7 @@ impl Compressor {
 		if decompress {
 			command.arg("-d");
 		}
-		// On Linux the compressor gets the OOM adjustment of tool processes.
+		// On Linux the compressor gets the OOM adjustment and the nice value of tool processes.
 		crate::host::tool_process(&mut command, None, crate::host::ToolEnv::Cleared);
 		let mut child = command
 			.spawn()

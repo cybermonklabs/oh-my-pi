@@ -12735,7 +12735,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setAppendOnlyContext(undefined);
 		this.rawSseDebugBuffer.clear();
 		if (!options.keepTranscript) this.sessionManager.releaseRetainedEntries();
-		this.#maintenance.clearPrefixToolCalls();
+		this.#maintenance.clearConversationCaches();
 		// The newest request's arm holds a copy of the messages; the warmer let go of its own at dispose's cancel.
 		this.#lastRequestArm = undefined;
 		// The records of the newest replies hold those replies, so they go with the transcript (the reset above):
@@ -12887,7 +12887,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// newSession()).
 		this.#clearCheckpointRuntimeState();
 		this.#clearSessionScopedToolState();
-		this.#maintenance.clearPrefixToolCalls();
+		this.#maintenance.clearConversationCaches();
 
 		// Rotate provider-side session state so a provider that keeps conversation
 		// history server-side starts a brand-new exchange rather than resuming the
@@ -21219,7 +21219,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// The manager drops the old entries before it writes the new journal, so release
 				// what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				if (!bashSettled) this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 				bashSettled = true;
 			}
@@ -23826,7 +23826,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the commit below.
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 			// Even a reload of the same file loaded new entries in place of the ones the cache indexed.
-			this.#maintenance.clearPrefixToolCalls();
+			this.#maintenance.clearConversationCaches();
 			// The outgoing session's tool decisions are cleared at the commit, below.
 			clearsToolState = switchingToDifferentSession || didReloadConversationChange;
 			try {
@@ -24319,7 +24319,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} finally {
 					// Both manager calls replace the old entries before they write the new journal, so
 					// release what the cache indexed from them even when that write fails.
-					this.#maintenance.clearPrefixToolCalls();
+					this.#maintenance.clearConversationCaches();
 				}
 				this.#rehydrateCheckpointRewindState();
 				this.#todo.syncFromBranch();
@@ -24507,7 +24507,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} finally {
 					// The manager replaces the old entries before it writes the new journal, so release
 					// what the cache indexed from them even when that write fails.
-					this.#maintenance.clearPrefixToolCalls();
+					this.#maintenance.clearConversationCaches();
 				}
 				this.#rehydrateCheckpointRewindState();
 				if (imageDescriptionNotice) this.sessionManager.appendMessage(imageDescriptionNotice);

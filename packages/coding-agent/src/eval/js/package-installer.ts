@@ -153,7 +153,7 @@ export async function installJsPackages(options: InstallJsPackagesOptions): Prom
 					signal: options.signal,
 					allowNonZero: true,
 					stderr: "full",
-					// A tool process: the installer and what it starts run with OOM adjustment 1000.
+					// A tool process: the installer and what it starts run with OOM adjustment 1000 and nice value 19.
 					toolOomScore: true,
 				})
 				.catch((error: unknown) => {

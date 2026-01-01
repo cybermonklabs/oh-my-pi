@@ -656,8 +656,10 @@ async function executeUserShellPty(run: {
 	dump: (notice?: string) => Promise<OutputSummary & { images?: ImageContent[] }>;
 }): Promise<BashResult> {
 	const session = new PtySession();
-	// A tool process: the command first sets the shell's OOM adjustment, which what it starts inherits.
-	// The user's rc files run before it, and processes they start keep this process's value.
+	// A tool process. The spawn starts the shell at nice 19 (`toolNice`), before the user's rc files, and what it
+	// starts inherits that. The command first sets the shell's OOM adjustment, which what it starts inherits: the
+	// PTY spawn has no hook before the exec for that per-process value, so the rc files run before it, and
+	// processes they start keep this process's OOM adjustment.
 	const command = toolShellScript(run.command, shellBasename(run.shell).includes("fish") ? "fish" : "posix");
 	const result = await session.startArgv(
 		{
@@ -669,6 +671,7 @@ async function executeUserShellPty(run: {
 			signal: run.signal,
 			cols: run.pty.cols,
 			rows: run.pty.rows,
+			toolNice: true,
 		},
 		(err, chunk) => {
 			if (err || !chunk) return;
