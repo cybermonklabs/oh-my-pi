@@ -359,13 +359,16 @@ async function registeredCheckouts(repo: string): Promise<string[]> {
 	return checkouts.sort();
 }
 
-/** Whether `pid` is a live process. A zombie has exited, even before anyone reaps it. */
+/**
+ * Whether `pid` is a live process. A zombie has exited, even before anyone reaps it. A process that exits between the
+ * open of its `/proc/<pid>/stat` and the read of it gives ESRCH, which says the same as ENOENT: it is gone.
+ */
 function processAlive(pid: number): boolean {
 	let stat: string;
 	try {
 		stat = readFileSync(`/proc/${pid}/stat`, "utf8");
 	} catch (error) {
-		if (isEnoent(error)) return false;
+		if (isEnoent(error) || (error as NodeJS.ErrnoException).code === "ESRCH") return false;
 		throw error;
 	}
 	// The state follows the command name, which is in parentheses and may hold spaces or parentheses itself.
@@ -992,4 +995,381 @@ describe.skipIf(process.platform === "win32")("a half-written registration that 
 		};
 		expect(report).toEqual({ results: [failed, failed], notices: [told, told], stockFailed: true });
 	}, 60_000);
+});
+
+describe.skipIf(process.platform !== "linux")(
+	"reader probe: a dead omp writer's registration a start cannot read",
+	() => {
+		for (const [label, target, mode] of [
+			["control: its dir taken read-only (0o555)", "admin", 0o555],
+			["its dir without search permission (0o444)", "admin", 0o444],
+			["the worktrees dir without search permission (0o644)", "worktrees", 0o644],
+		] as const) {
+			it(`keeps the writer's intent while ${label}, and the next start after the permission is back removes it`, async () => {
+				const probe = await makeRepo(PAUSE_GIT);
+				const writer = spawnProbe(probe, "start", "a", {
+					PROBE_PARTIAL: "1",
+					PROBE_REPO: probe.repo,
+					PROBE_HEAD: git(probe, "rev-parse", "HEAD"),
+				});
+				const intentFile = path.join(probe.repo, ".git", "omp-worktree-registrations.intent");
+				const intentNames = async () => ((await readIfExists(intentFile)) ?? "").split("\n").slice(0, 2);
+				let pidOfGit = 0;
+				let chmodded = "";
+				try {
+					await waitUntil(
+						"half-written registration",
+						() => existsSync(path.join(probe.state, "entered")),
+						writer,
+					);
+					pidOfGit = Number(await fs.readFile(path.join(probe.state, "git-pid"), "utf8"));
+					const name = (await fs.readFile(path.join(probe.state, "partial-name"), "utf8")).trim();
+					const partial = path.join(probe.repo, ".git", "worktrees", name);
+					const partialGitdir = (await fs.readFile(path.join(probe.state, "partial-gitdir"), "utf8")).trim();
+					const writersIntent = await intentNames();
+					writer.process.kill("SIGKILL");
+					await writer.process.exited;
+					await waitUntil("git writer exit", () => !processAlive(pidOfGit));
+					chmodded = target === "admin" ? partial : path.dirname(partial);
+					await fs.chmod(chmodded, mode);
+					// Control: the permission is taken away (the row runs unprivileged).
+					const headStat = await fs.stat(path.join(partial, "HEAD")).then(
+						() => "readable",
+						(error: NodeJS.ErrnoException) => error.code,
+					);
+					const blocked = await spawnProbe(probe, "start", "b").done;
+					const afterBlocked = await intentNames();
+					await fs.chmod(chmodded, 0o755);
+					chmodded = "";
+					const partialAfterRestore = (await readIfExists(path.join(partial, "gitdir")))?.trim() === partialGitdir;
+					const next = await spawnProbe(probe, "start", "c").done;
+					const observed = {
+						headStat,
+						blocked: resultOf(blocked),
+						blockedNotices: noticesOf(blocked).map(notice => notice.notice),
+						afterBlocked,
+						partialAfterRestore,
+						next: resultOf(next),
+						nextNotices: noticesOf(next).map(notice => notice.notice),
+						partialLeft: (await readIfExists(path.join(partial, "gitdir")))?.trim() === partialGitdir,
+						intentLeft: existsSync(intentFile),
+					};
+					console.log("READER-UNREADABLE", label, JSON.stringify(observed));
+					expect(
+						{ writersIntent, headStat },
+						"control: the writer's intent was written and the permission is taken away",
+					).toEqual({
+						writersIntent: [name, String(writer.pid)],
+						headStat: mode === 0o555 ? "readable" : "EACCES",
+					});
+					expect({
+						afterBlocked: observed.afterBlocked,
+						partialAfterRestore,
+						next: observed.next,
+						partialLeft: observed.partialLeft,
+						intentLeft: observed.intentLeft,
+					}).toEqual({
+						afterBlocked: [name, String(writer.pid)],
+						partialAfterRestore: true,
+						next: "ok",
+						partialLeft: false,
+						intentLeft: false,
+					});
+				} finally {
+					if (chmodded) await fs.chmod(chmodded, 0o755);
+					await fs.writeFile(path.join(probe.state, "release"), "");
+					const deadline = Date.now() + 5_000;
+					while (pidOfGit > 0 && processAlive(pidOfGit) && Date.now() < deadline) await Bun.sleep(20);
+				}
+			}, 60_000);
+		}
+	},
+);
+
+/**
+ * A holder removes a half-written registration only where it reads that the registration is the one the dead writer's
+ * intent names. Its `gitdir` is that record: where the record, or a checkout one of the two names, cannot be read, the
+ * holder removes nothing, keeps the intent and says so, and a later start reads it again. The two controls are the
+ * readings that do answer: a `gitdir` that names another checkout (nothing of this intent's to remove) and one that
+ * names this intent's checkout through a symlink (removed).
+ */
+describe.skipIf(process.platform !== "linux")(
+	"a dead omp writer's registration a start cannot read the owner of",
+	() => {
+		for (const state of [
+			"control: its gitdir names another checkout",
+			"control: its gitdir names this checkout through a symlink",
+			"its gitdir cannot be read",
+			"the checkout its gitdir names cannot be reached",
+			"the record of what is being written cannot be read",
+			"the checkout it belongs to is gone",
+		] as const) {
+			it(`keeps what it cannot read where ${state}`, async () => {
+				const probe = await makeRepo(PAUSE_GIT);
+				const writer = spawnProbe(probe, "start", "a", {
+					PROBE_PARTIAL: "1",
+					PROBE_REPO: probe.repo,
+					PROBE_HEAD: git(probe, "rev-parse", "HEAD"),
+				});
+				let pidOfGit = 0;
+				let blockedPath = "";
+				let blockedMode = 0;
+				try {
+					await waitUntil(
+						"half-written registration",
+						() => existsSync(path.join(probe.state, "entered")),
+						writer,
+					);
+					pidOfGit = Number(await fs.readFile(path.join(probe.state, "git-pid"), "utf8"));
+					const name = (await fs.readFile(path.join(probe.state, "partial-name"), "utf8")).trim();
+					const admin = path.join(probe.repo, ".git", "worktrees", name);
+					const gitdir = path.join(admin, "gitdir");
+					const intentFile = path.join(probe.repo, ".git", "omp-worktree-registrations.intent");
+					const intentNames = async () => ((await readIfExists(intentFile)) ?? "").split("\n").slice(0, 2);
+					const ownCheckout = path.dirname((await fs.readFile(gitdir, "utf8")).trim());
+					const writersIntent = await intentNames();
+					writer.process.kill("SIGKILL");
+					await writer.process.exited;
+					await waitUntil("git writer exit", () => !processAlive(pidOfGit));
+					// A later add can reuse the name, so this file, not the name, says the original registration is there.
+					const original = path.join(admin, "original-registration");
+					await fs.writeFile(original, String(writer.pid));
+					const originalThere = async () => (await readIfExists(original)) === String(writer.pid);
+					/** Takes every permission from `file`, with the control that the read it blocks now fails. */
+					const block = async (file: string, read: () => Promise<unknown>) => {
+						blockedPath = file;
+						blockedMode = (await fs.stat(file)).mode & 0o777;
+						await fs.chmod(file, 0);
+						await expect(read(), "control: the read is blocked").rejects.toMatchObject({ code: "EACCES" });
+					};
+					const restore = async () => {
+						if (blockedPath && existsSync(blockedPath)) await fs.chmod(blockedPath, blockedMode);
+						blockedPath = "";
+					};
+					const other = path.join(root, "other-checkout");
+					const aliasParent = path.join(root, "alias-parent");
+					const alias = path.join(aliasParent, "checkout");
+					if (state.endsWith("names another checkout") || state === "its gitdir cannot be read") {
+						await fs.mkdir(other, { recursive: true });
+						await fs.writeFile(gitdir, `${path.join(other, ".git")}\n`);
+						expect(await fs.realpath(other)).not.toBe(await fs.realpath(ownCheckout));
+						if (state === "its gitdir cannot be read") await block(gitdir, () => fs.readFile(gitdir));
+					} else if (
+						state.endsWith("through a symlink") ||
+						state === "the checkout its gitdir names cannot be reached"
+					) {
+						await fs.mkdir(aliasParent, { recursive: true });
+						await fs.symlink(ownCheckout, alias, "dir");
+						await fs.writeFile(gitdir, `${path.join(alias, ".git")}\n`);
+						expect(await fs.realpath(alias)).toBe(await fs.realpath(ownCheckout));
+						if (state !== "control: its gitdir names this checkout through a symlink") {
+							await block(aliasParent, () => fs.stat(alias));
+						}
+					} else if (state === "the record of what is being written cannot be read") {
+						await block(intentFile, () => fs.readFile(intentFile));
+					} else {
+						await fs.rm(ownCheckout, { recursive: true });
+						await expect(fs.stat(ownCheckout), "control: the checkout is gone").rejects.toMatchObject({
+							code: "ENOENT",
+						});
+					}
+					const blocked = await spawnProbe(probe, "start", "b").done;
+					const keptOriginal = await originalThere();
+					// After the permission is back, so that the row reads the record itself and not the block on it.
+					await restore();
+					const afterBlocked = await intentNames();
+					const next = await spawnProbe(probe, "start", "c").done;
+					const observed = {
+						afterBlocked,
+						keptOriginal,
+						blocked: resultOf(blocked),
+						blockedNotices: noticesOf(blocked).map(notice => notice.notice),
+						next: resultOf(next),
+						originalLeft: await originalThere(),
+					};
+					console.log("READER-OWNERSHIP", state, JSON.stringify(observed));
+					expect(writersIntent, "control: the writer's intent was written").toEqual([name, String(writer.pid)]);
+					const quoted = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+					// The notice names what each side records, so that a reader sees both readings.
+					const cannotTell = (records: string) =>
+						new RegExp(
+							`^cannot tell which checkout the worktree registration \\S*/worktrees/${name} belongs to: ${records}, and the omp process that died was writing ${quoted(ownCheckout)}: `,
+						);
+					const unknown = expect.arrayContaining([
+						expect.stringMatching(
+							state === "the record of what is being written cannot be read"
+								? /^cannot read \S*omp-worktree-registrations\.intent, which names the worktree registrations omp processes are writing: /
+								: state === "its gitdir cannot be read"
+									? cannotTell("the checkout it records cannot be read")
+									: cannotTell(`it records the checkout ${quoted(alias)}`),
+						),
+					]);
+					if (state === "control: its gitdir names another checkout") {
+						// Nothing of this intent's: the registration stays, and the intent that named it goes.
+						expect({ afterBlocked, keptOriginal, originalLeft: observed.originalLeft }).toEqual({
+							afterBlocked: [""],
+							keptOriginal: true,
+							originalLeft: true,
+						});
+					} else if (state === "control: its gitdir names this checkout through a symlink") {
+						expect({ keptOriginal, blocked: observed.blocked, next: observed.next }).toEqual({
+							keptOriginal: false,
+							blocked: "ok",
+							next: "ok",
+						});
+					} else if (state === "its gitdir cannot be read") {
+						// Read again, the record names another checkout: the registration was never this holder's to remove.
+						expect({
+							afterBlocked,
+							keptOriginal,
+							blockedNotices: observed.blockedNotices,
+							originalLeft: observed.originalLeft,
+						}).toEqual({
+							afterBlocked: [name, String(writer.pid)],
+							keptOriginal: true,
+							blockedNotices: unknown,
+							originalLeft: true,
+						});
+					} else if (state === "the checkout it belongs to is gone") {
+						expect({
+							stranded: keptOriginal && afterBlocked[0] !== name,
+							originalLeft: observed.originalLeft,
+							next: observed.next,
+						}).toEqual({
+							stranded: false,
+							originalLeft: false,
+							next: "ok",
+						});
+					} else {
+						expect({
+							afterBlocked,
+							keptOriginal,
+							blockedNotices: observed.blockedNotices,
+							originalLeft: observed.originalLeft,
+							next: observed.next,
+						}).toEqual({
+							afterBlocked: [name, String(writer.pid)],
+							keptOriginal: true,
+							blockedNotices: unknown,
+							originalLeft: false,
+							next: "ok",
+						});
+					}
+				} finally {
+					if (blockedPath && existsSync(blockedPath)) await fs.chmod(blockedPath, blockedMode || 0o755);
+					await fs.writeFile(path.join(probe.state, "release"), "");
+					const deadline = Date.now() + 5_000;
+					while (pidOfGit > 0 && processAlive(pidOfGit) && Date.now() < deadline) await Bun.sleep(20);
+				}
+			}, 60_000);
+		}
+	},
+);
+
+/**
+ * `git worktree add` writes a registration's `gitdir` from the real path of the checkout (`strbuf_realpath`), while a
+ * start names the checkout as its caller spelled it, and Git 2.48 and later write that path from the registration
+ * under `worktree.useRelativePaths`. PAUSE_GIT writes the path as given, so no row above reads the two spellings of
+ * one checkout a symlink in the path leaves. These stand-ins write `gitdir` as each of those gits writes it.
+ */
+const PAUSE_GIT_REAL = PAUSE_GIT.replace(
+	'echo "$checkout/.git" > "$reg/gitdir"',
+	'echo "$(cd "$checkout" && pwd -P)/.git" > "$reg/gitdir"',
+);
+const PAUSE_GIT_RELATIVE = PAUSE_GIT.replace(
+	'echo "$checkout/.git" > "$reg/gitdir"',
+	'echo "$(realpath --relative-to="$reg" "$(cd "$checkout" && pwd -P)")/.git" > "$reg/gitdir"',
+);
+
+describe.skipIf(process.platform !== "linux")("a dead omp writer's registration git spelled its own way", () => {
+	for (const state of [
+		"control: the path holds no symlink and the checkout is there",
+		"control: the path holds no symlink and the checkout is gone",
+		"control: the path goes through a symlink and the checkout is there",
+		"the path goes through a symlink and the checkout is gone",
+		"the gitdir is written from the registration and the checkout is gone",
+	] as const) {
+		it(`is removed where ${state}`, async () => {
+			const relative = state.startsWith("the gitdir is written from the registration");
+			const standIn = relative ? PAUSE_GIT_RELATIVE : PAUSE_GIT_REAL;
+			expect(standIn, "control: the stand-in writes gitdir as git writes it").not.toBe(PAUSE_GIT);
+			const probe = await makeRepo(standIn);
+			if (state.includes("through a symlink")) {
+				await fs.mkdir(path.join(root, "iso-real"));
+				await fs.symlink(path.join(root, "iso-real"), path.join(root, "iso"), "dir");
+			}
+			const writer = spawnProbe(probe, "start", "a", {
+				PROBE_PARTIAL: "1",
+				PROBE_REPO: probe.repo,
+				PROBE_HEAD: git(probe, "rev-parse", "HEAD"),
+			});
+			let pidOfGit = 0;
+			try {
+				await waitUntil("half-written registration", () => existsSync(path.join(probe.state, "entered")), writer);
+				pidOfGit = Number(await fs.readFile(path.join(probe.state, "git-pid"), "utf8"));
+				const name = (await fs.readFile(path.join(probe.state, "partial-name"), "utf8")).trim();
+				const admin = path.join(probe.repo, ".git", "worktrees", name);
+				const intentFile = path.join(probe.repo, ".git", "omp-worktree-registrations.intent");
+				const intended = ((await readIfExists(intentFile)) ?? "").split("\n")[3] ?? "";
+				const recorded = (await fs.readFile(path.join(admin, "gitdir"), "utf8")).trim();
+				// The checkout as the start named it, and as git records it, while both are still there to read.
+				const given = path.join(root, "iso", "a", "m");
+				const real = await fs.realpath(given);
+				const spelled = {
+					absolute: path.isAbsolute(recorded),
+					leadsToTheCheckout: path.resolve(admin, path.dirname(recorded)) === real,
+					asGiven: recorded === path.join(given, ".git"),
+				};
+				writer.process.kill("SIGKILL");
+				await writer.process.exited;
+				await waitUntil("git writer exit", () => !processAlive(pidOfGit));
+				// A later add can reuse the name, so this file, not the name, says the original registration is there.
+				const original = path.join(admin, "original-registration");
+				await fs.writeFile(original, String(writer.pid));
+				const originalThere = async () => (await readIfExists(original)) === String(writer.pid);
+				if (state.endsWith("the checkout is gone")) {
+					await fs.rm(real, { recursive: true });
+					await expect(fs.stat(real), "control: the checkout is gone").rejects.toMatchObject({ code: "ENOENT" });
+				}
+				const blocked = await spawnProbe(probe, "start", "b").done;
+				const keptOriginal = await originalThere();
+				const afterBlocked = ((await readIfExists(intentFile)) ?? "").split("\n").slice(0, 2);
+				const next = await spawnProbe(probe, "start", "c").done;
+				const observed = {
+					recorded,
+					intended,
+					spelled,
+					afterBlocked,
+					keptOriginal,
+					blocked: resultOf(blocked),
+					blockedNotices: noticesOf(blocked).map(notice => notice.notice),
+					next: resultOf(next),
+					originalLeft: await originalThere(),
+				};
+				console.log("READER-REALPATH", state, JSON.stringify(observed));
+				expect(spelled, "control: how the stand-in spelled the checkout").toEqual({
+					absolute: !relative,
+					leadsToTheCheckout: true,
+					asGiven: !relative && !state.includes("through a symlink"),
+				});
+				expect({
+					intendedAsGitRecordsIt: intended === real,
+					keptOriginal,
+					originalLeft: observed.originalLeft,
+					blocked: observed.blocked,
+					next: observed.next,
+				}).toEqual({
+					intendedAsGitRecordsIt: true,
+					keptOriginal: false,
+					originalLeft: false,
+					blocked: "ok",
+					next: "ok",
+				});
+			} finally {
+				await fs.writeFile(path.join(probe.state, "release"), "");
+				const deadline = Date.now() + 5_000;
+				while (pidOfGit > 0 && processAlive(pidOfGit) && Date.now() < deadline) await Bun.sleep(20);
+			}
+		}, 60_000);
+	}
 });
