@@ -6,7 +6,11 @@ use std::collections::{HashMap, VecDeque};
 use bstr::BString;
 use serde::{Deserialize, Serialize};
 
-use super::{ARG_ITEMS, cut};
+use super::{
+	ARG_ITEMS,
+	artifact::{ArtifactWriter, HistorySink, Refused, SealPlan},
+	cut,
+};
 use crate::bash::{
 	event::{AssignScope, Construct, Event, EventData, RedirInfo, ResolvedKind},
 	ids::{CmdTag, Vpid},
@@ -58,6 +62,130 @@ pub const HISTORY_EVENTS: usize = 20_000;
 pub const HISTORY_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum retained payload bytes (semantic data and output combined).
 pub const HISTORY_BYTES: usize = 8 * 1024 * 1024;
+
+/// A retention limit of the journal, or of the trace artifact it appends its
+/// evictions to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryLimit {
+	/// [`HISTORY_EVENTS`] entries.
+	Events,
+	/// [`HISTORY_OUTPUT_BYTES`] of output.
+	OutputBytes,
+	/// [`HISTORY_BYTES`] of payload.
+	Bytes,
+	/// The trace artifact's most bytes of event JSON
+	/// ([`HistorySink::max_bytes`]).
+	ArtifactBytes,
+}
+
+impl HistoryLimit {
+	const ALL: [Self; 4] = [Self::Events, Self::OutputBytes, Self::Bytes, Self::ArtifactBytes];
+}
+
+/// Entries lost for good, oldest first, while the journal was over one
+/// limit: evicted with no trace artifact to take them, refused by it, or
+/// left out between its head and its tail.
+///
+/// `max`, `events` and `after` serialize as decimal strings, so no count
+/// rounds in a JavaScript number; they deserialize from a string or a
+/// number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryDrop {
+	/// The limit the journal was over.
+	pub limit:  HistoryLimit,
+	/// The limit's value when the entries were dropped.
+	#[serde(with = "decimal")]
+	pub max:    u64,
+	/// How many entries it dropped.
+	#[serde(with = "decimal")]
+	pub events: u64,
+	/// [`HistoryLimit::ArtifactBytes`] only: the artifact's events before
+	/// the dropped ones (its head; 0 when they come before its first).
+	#[serde(default, skip_serializing_if = "Option::is_none", with = "decimal::option")]
+	pub after:  Option<u64>,
+}
+
+/// A `u64` as a decimal string, read back from a string or a number.
+pub(super) mod decimal {
+	use serde::{Deserializer, Serializer, de};
+
+	/// Write `value` as a decimal string.
+	///
+	/// # Errors
+	/// The serializer's.
+	#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde `serialize_with` signature")]
+	pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.collect_str(value)
+	}
+
+	/// Read a decimal string (`0` or no leading zero) or a nonnegative
+	/// integer.
+	///
+	/// # Errors
+	/// Anything else, or a value past `u64::MAX`.
+	pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+		struct Visitor;
+		impl de::Visitor<'_> for Visitor {
+			type Value = u64;
+
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("a decimal string or a nonnegative integer")
+			}
+
+			fn visit_u64<E: de::Error>(self, value: u64) -> Result<u64, E> {
+				Ok(value)
+			}
+
+			fn visit_i64<E: de::Error>(self, value: i64) -> Result<u64, E> {
+				u64::try_from(value).map_err(|_| E::custom("a count is never negative"))
+			}
+
+			fn visit_str<E: de::Error>(self, value: &str) -> Result<u64, E> {
+				let digits = !value.is_empty()
+					&& value.bytes().all(|byte| byte.is_ascii_digit())
+					&& (value == "0" || !value.starts_with('0'));
+				if !digits {
+					return Err(E::custom(format!("{value:?} is not a decimal count")));
+				}
+				value
+					.parse()
+					.map_err(|_| E::custom(format!("{value} is past 18446744073709551615")))
+			}
+		}
+		deserializer.deserialize_any(Visitor)
+	}
+
+	/// A `u64` that may be absent, as a decimal string when present.
+	pub mod option {
+		use serde::{Deserializer, Serializer};
+
+		/// Write `value` as a decimal string, or nothing.
+		///
+		/// # Errors
+		/// The serializer's.
+		#[allow(clippy::ref_option, reason = "serde `serialize_with` signature")]
+		pub fn serialize<S: Serializer>(
+			value: &Option<u64>,
+			serializer: S,
+		) -> Result<S::Ok, S::Error> {
+			match value {
+				Some(value) => super::serialize(value, serializer),
+				None => serializer.serialize_none(),
+			}
+		}
+
+		/// Read a present value as [`super::deserialize`] does.
+		///
+		/// # Errors
+		/// As [`super::deserialize`].
+		pub fn deserialize<'de, D: Deserializer<'de>>(
+			deserializer: D,
+		) -> Result<Option<u64>, D::Error> {
+			super::deserialize(deserializer).map(Some)
+		}
+	}
+}
 
 fn bounded(bytes: &[u8]) -> BString {
 	text::cut(bytes, super::ARG_BYTES).into()
@@ -211,7 +339,35 @@ pub enum HistoryData {
 }
 
 impl HistoryData {
+	/// Whether the journal records an event of `data`'s kind: [`Self::of`]
+	/// records no other.
+	pub(super) const fn recorded(data: &EventData<'_>) -> bool {
+		matches!(
+			data,
+			EventData::RunStart { .. }
+				| EventData::RunEnd { .. }
+				| EventData::CmdStart { .. }
+				| EventData::CmdExpanded { .. }
+				| EventData::CmdEnd { .. }
+				| EventData::Pipeline { .. }
+				| EventData::Branch { .. }
+				| EventData::IterStart { .. }
+				| EventData::LoopEnd { .. }
+				| EventData::Background { .. }
+				| EventData::FuncEnter { .. }
+				| EventData::FuncExit { .. }
+				| EventData::Assign { .. }
+				| EventData::Diag { .. }
+				| EventData::Exit { .. }
+				| EventData::ErrExit { .. }
+				| EventData::Spawn { .. }
+		)
+	}
+
 	pub(super) fn of(ev: &Event<'_>) -> Option<Self> {
+		if !Self::recorded(&ev.data) {
+			return None;
+		}
 		Some(match ev.data {
 			EventData::RunStart { .. } => Self::RunStart,
 			EventData::RunEnd { status } => Self::RunEnd { status },
@@ -303,7 +459,13 @@ impl HistoryData {
 #[derive(Debug, Default)]
 pub(super) struct Journal {
 	pub entries:    VecDeque<HistoryEvent>,
-	pub truncated:  bool,
+	/// Entries lost for good, indexed as [`HistoryLimit::ALL`].
+	dropped:        [u64; 4],
+	/// Entries the artifact took and [`Self::trim`] then evicted, indexed as
+	/// [`HistoryLimit::ALL`] by the limit that evicted them.
+	spilled:        [u64; 3],
+	/// Where evicted entries go before the journal lets them go.
+	artifact:       Option<ArtifactWriter>,
 	output_bytes:   usize,
 	retained_bytes: usize,
 	producers:      HashMap<CmdTag, (u32, u32)>,
@@ -312,6 +474,11 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+	/// A journal that appends each entry it evicts to `sink`, when given.
+	pub fn new(sink: Option<HistorySink>) -> Self {
+		Self { artifact: sink.map(ArtifactWriter::new), ..Self::default() }
+	}
+
 	/// Exact CmdStart/CmdExpanded binding for this execution, never inferred.
 	pub fn producer(&self, tag: CmdTag) -> Option<(u32, u32)> {
 		self.producers.get(&tag).copied()
@@ -335,16 +502,196 @@ impl Journal {
 		self.trim();
 	}
 
+	/// The entries lost for good so far, per limit that dropped them; empty
+	/// when none was.
+	pub fn drops(&self) -> Vec<HistoryDrop> {
+		self.drops_with(SealPlan::default())
+	}
+
+	/// [`Self::drops`] as they stand once a seal follows `plan`: the `cut`
+	/// oldest retained entries and the `trim` newest entries of the
+	/// artifact's head count under [`HistoryLimit::ArtifactBytes`], and the
+	/// head ends `trim` entries earlier.
+	pub fn drops_with(&self, plan: SealPlan) -> Vec<HistoryDrop> {
+		let mut dropped = self.dropped;
+		let gap = &mut dropped[HistoryLimit::ArtifactBytes as usize];
+		*gap = gap.saturating_add(plan.cut).saturating_add(plan.trim);
+		HistoryLimit::ALL
+			.into_iter()
+			.zip(dropped)
+			.filter(|&(_, events)| events != 0)
+			.map(|(limit, events)| HistoryDrop {
+				limit,
+				max: self.limit_max(limit),
+				events,
+				after: (limit == HistoryLimit::ArtifactBytes)
+					.then(|| self.head().saturating_sub(plan.trim)),
+			})
+			.collect()
+	}
+
+	/// The value of `limit`: entries for [`HistoryLimit::Events`], bytes
+	/// otherwise.
+	fn limit_max(&self, limit: HistoryLimit) -> u64 {
+		match limit {
+			HistoryLimit::Events => HISTORY_EVENTS as u64,
+			HistoryLimit::OutputBytes => HISTORY_OUTPUT_BYTES as u64,
+			HistoryLimit::Bytes => HISTORY_BYTES as u64,
+			HistoryLimit::ArtifactBytes => self.artifact.as_ref().map_or(0, ArtifactWriter::max_bytes),
+		}
+	}
+
+	/// The trace artifact's head: the entries it took while the run went; 0
+	/// once a write failed, as the artifact then holds none.
+	fn head(&self) -> u64 {
+		self
+			.artifact
+			.as_ref()
+			.filter(|artifact| artifact.error().is_none())
+			.map_or(0, ArtifactWriter::head)
+	}
+
+	/// Entries the trace artifact holds that the journal no longer does.
+	pub fn spilled(&self) -> u64 {
+		self
+			.spilled
+			.iter()
+			.fold(0, |sum, &count| sum.saturating_add(count))
+	}
+
+	/// Whether an entry was lost for good.
+	pub fn lost(&self) -> bool {
+		self.dropped.iter().any(|&count| count != 0)
+	}
+
+	/// Whether `entries` starts after the run's first entry: lost for good
+	/// or held in the trace artifact.
+	pub fn starts_late(&self) -> bool {
+		self.lost() || self.spilled() != 0
+	}
+
+	/// The first write error of the trace artifact or its index.
+	pub fn error(&self) -> Option<String> {
+		Some(self.artifact.as_ref()?.error()?.to_owned())
+	}
+
+	/// Write the trace artifact's buffered bytes, before [`Self::seal_plan`]
+	/// reads its head's index records.
+	pub fn flush_artifact(&mut self) {
+		if let Some(artifact) = self.artifact.as_mut() {
+			artifact.flush();
+		}
+	}
+
+	/// What a seal leaves out so the trace artifact stays within its
+	/// `max_bytes` ([`ArtifactWriter::seal_plan`]; `trailer_len(cut, trim)` is
+	/// the trailer's length after that plan).
+	pub fn seal_plan(&self, trailer_len: impl Fn(u64, u64) -> u64) -> SealPlan {
+		self
+			.artifact
+			.as_ref()
+			.map_or_else(SealPlan::default, |artifact| artifact.seal_plan(&self.entries, trailer_len))
+	}
+
+	/// Follow `plan`: cut its `trim` newest entries from the artifact's head,
+	/// leave out its `cut` oldest retained entries, append the others and
+	/// `trailer` (the snapshot object without `history`, as it stands after
+	/// the plan) to the trace artifact and close it. The entries cut and left
+	/// out count under [`HistoryLimit::ArtifactBytes`]. `None` when no
+	/// artifact was configured; otherwise its event count, the same on each
+	/// call.
+	///
+	/// # Errors
+	/// A write failed, now or before: the artifact cannot be read, the
+	/// entries it held count as dropped, and every retained entry stays.
+	pub fn seal(&mut self, plan: SealPlan, trailer: &[u8]) -> Result<Option<u64>, String> {
+		let Some(artifact) = self.artifact.as_mut() else {
+			return Ok(None);
+		};
+		let cut = usize::try_from(plan.cut)
+			.unwrap_or(usize::MAX)
+			.min(self.entries.len());
+		match artifact.seal(self.entries.iter().skip(cut), trailer, plan) {
+			Ok(events) => {
+				for old in self.entries.drain(..cut) {
+					self.output_bytes -= old.data.output_len();
+					self.retained_bytes -= old.data.retained_bytes();
+				}
+				// The head's trimmed entries leave the artifact: no longer spilled.
+				let mut trimmed = plan.trim;
+				for spilled in &mut self.spilled {
+					let taken = trimmed.min(*spilled);
+					*spilled -= taken;
+					trimmed -= taken;
+				}
+				let gap = &mut self.dropped[HistoryLimit::ArtifactBytes as usize];
+				*gap = gap.saturating_add(cut as u64).saturating_add(plan.trim);
+				Ok(Some(events))
+			},
+			Err(error) => {
+				self.lose_spilled();
+				Err(error)
+			},
+		}
+	}
+
+	/// The artifact failed: the entries it took are lost for good, under the
+	/// limits that evicted them.
+	fn lose_spilled(&mut self) {
+		for (dropped, spilled) in self.dropped.iter_mut().zip(&mut self.spilled) {
+			*dropped = dropped.saturating_add(std::mem::take(spilled));
+		}
+	}
+
+	/// Hand `old`, evicted over `limit`, to the trace artifact, or count it
+	/// as dropped.
+	fn evict(&mut self, old: &HistoryEvent, limit: HistoryLimit) {
+		let refused = match self.artifact.as_mut().map(|artifact| artifact.append(old)) {
+			Some(Ok(())) => {
+				let spilled = &mut self.spilled[limit as usize];
+				*spilled = spilled.saturating_add(1);
+				return;
+			},
+			Some(Err(refused)) => Some(refused),
+			None => None,
+		};
+		let limit = match refused {
+			Some(Refused::Full) => HistoryLimit::ArtifactBytes,
+			Some(Refused::Failed) => {
+				self.lose_spilled();
+				limit
+			},
+			Some(Refused::Closed) | None => limit,
+		};
+		let dropped = &mut self.dropped[limit as usize];
+		*dropped = dropped.saturating_add(1);
+	}
+
+	/// The first limit the retained entries exceed, in [`HistoryLimit::ALL`]
+	/// order.
+	const fn over_limit(&self) -> Option<HistoryLimit> {
+		if self.entries.len() > HISTORY_EVENTS {
+			Some(HistoryLimit::Events)
+		} else if self.output_bytes > HISTORY_OUTPUT_BYTES {
+			Some(HistoryLimit::OutputBytes)
+		} else if self.retained_bytes > HISTORY_BYTES {
+			Some(HistoryLimit::Bytes)
+		} else {
+			None
+		}
+	}
+
+	/// Evict the oldest entries while any limit is exceeded: each goes to the
+	/// trace artifact first, else counts as dropped against the limit that
+	/// forced it.
 	fn trim(&mut self) {
-		while self.entries.len() > HISTORY_EVENTS
-			|| self.output_bytes > HISTORY_OUTPUT_BYTES
-			|| self.retained_bytes > HISTORY_BYTES
-		{
-			if let Some(old) = self.entries.pop_front() {
-				self.output_bytes -= old.data.output_len();
-				self.retained_bytes -= old.data.retained_bytes();
-				self.truncated = true;
-			}
+		while let Some(limit) = self.over_limit() {
+			let Some(old) = self.entries.pop_front() else {
+				break;
+			};
+			self.output_bytes -= old.data.output_len();
+			self.retained_bytes -= old.data.retained_bytes();
+			self.evict(&old, limit);
 		}
 	}
 
@@ -426,11 +773,13 @@ impl Journal {
 			}
 		}
 		if pending.len != 0 {
+			// A stream pushed out of the table ends its partial scalar as its
+			// EOF would: no byte is lost unseen.
 			if self.pending_text.len() == HISTORY_EVENTS
 				&& let Some(old) = self.pending_text.keys().next().copied()
+				&& let Some(evicted) = self.pending_text.remove(&old)
 			{
-				self.pending_text.remove(&old);
-				self.truncated = true;
+				self.output_pending(seq, t_ns, old, &evicted, evicted.len, "\u{fffd}".as_bytes());
 			}
 			self.pending_text.insert(fd, pending);
 		}

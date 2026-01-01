@@ -249,6 +249,9 @@ const CENSUS = {
 		"TanCommandController.start": { SessionManager: 1, "SessionManager.forkFrom": 1 },
 		removeCloneSession: { SessionManager: 1, "SessionManager.deleteSessionFile": 1 },
 	},
+	"packages/coding-agent/src/modes/controllers/tool-call-block.ts": {
+		sessionArtifactPath: { SessionManager: 1 },
+	},
 	"packages/coding-agent/src/modes/interactive-mode.ts": {
 		shouldEnterPlanModeOnStartup: { SessionManager: 1 },
 	},

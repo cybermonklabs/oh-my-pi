@@ -3,6 +3,7 @@ import { isReplyWrite } from "@oh-my-pi/pi-tui/chat/reply-write";
 import { ToolExecutionComponent, type ToolExecutionHandle } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import { createReplyWriteComponent } from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
 import { settings } from "../../config/settings";
+import type { SessionManager } from "../../session/session-manager";
 import type { InteractiveModeContext } from "../types";
 import { cfgTerminalShowImages } from "../settings";
 
@@ -29,14 +30,29 @@ export function createToolCallBlock(ctx: InteractiveModeContext, call: ToolCallB
 		reply.updateArgs(call.args);
 		return reply;
 	}
+	// The session the call ran in: a bash card's replay opens its trace's whole history from its artifacts. A collab
+	// guest's calls ran on the host, whose artifacts are not here.
+	const sessionManager = ctx.viewSession.sessionManager;
 	const component = new ToolExecutionComponent(
 		call.name,
 		call.args,
-		{ useBuiltInRenderer: builtIn, showImages: cfgTerminalShowImages.get(settings) },
+		{
+			useBuiltInRenderer: builtIn,
+			showImages: cfgTerminalShowImages.get(settings),
+			artifactPath: ctx.collabGuest ? undefined : url => sessionArtifactPath(sessionManager, url),
+		},
 		call.tool,
 		ctx.ui,
 		call.cwd,
 		call.id,
 	);
 	return component;
+}
+
+/** The file of a session artifact (`artifact://<id>`, or its bare id) in `sessionManager`'s store, or null when gone. */
+export function sessionArtifactPath(
+	sessionManager: Pick<SessionManager, "getArtifactPath">,
+	url: string,
+): Promise<string | null> {
+	return sessionManager.getArtifactPath(url.startsWith("artifact://") ? url.slice("artifact://".length) : url);
 }
