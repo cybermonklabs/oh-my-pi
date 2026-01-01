@@ -485,6 +485,60 @@ export declare class NativeOAuthCallback {
 }
 
 /**
+ * A directory opened by handle. Identity comes from the handle, so every
+ * spelling of one physical directory (a link, a relative path, another case
+ * on a folding volume) reports the same identity and contends for one gate.
+ */
+export declare class NsDirectory {
+  /**
+   * Open `path`, following symlinks in every component. Throws an Error
+   * with `code` ENOTDIR, ENOENT, EACCES, ….
+   */
+  static open(path: string): NsDirectory
+  /** Decimal volume identity; equals `String(fs.statSync(path, {bigint: true}).dev)`. */
+  get volume(): string
+  /** Decimal file identity; equals `String(fs.statSync(path, {bigint: true}).ino)`. */
+  get fileId(): string
+  /**
+   * Take the directory's gate without waiting. `true` = acquired, `false` =
+   * contention. Throws with `code` ENOLCK, EOPNOTSUPP or EACCES when the
+   * primitive is unavailable, EBADF after `close()`.
+   */
+  tryLockGate(): boolean
+  /** Release the gate this handle holds; a handle that holds none is a no-op. */
+  unlockGate(): void
+  /** Release the gate (if held) and the handle. Idempotent. */
+  close(): void
+}
+
+/** Long lease on an existing record file. */
+export declare class NsLease {
+  /**
+   * Open `path` without creating it and without following a final symlink.
+   * `windowsKey` names the `Global\` mutex on Windows. Throws with `code`
+   * ENOENT, ELOOP, EISDIR, ….
+   */
+  static openExisting(path: string, windowsKey: string): NsLease
+  get volume(): string
+  get fileId(): string
+  /**
+   * Linux `F_OFD_SETLK` write lock; other Unix `flock(LOCK_EX|LOCK_NB)`;
+   * Windows `Global\<windowsKey>`. `true` = acquired, `false` = contention.
+   */
+  tryLock(): boolean
+  /** Release the lease this handle holds; a handle that holds none is a no-op. */
+  unlock(): void
+  /** Release the lease (if held) and the handle. Idempotent. */
+  close(): void
+  /**
+   * Observe without taking the lock: Linux `F_OFD_GETLK`, other Unix
+   * `F_GETLK`, Windows a `\BaseNamedObjects` listing. `absent` when no file
+   * is at `path`.
+   */
+  static probe(path: string, windowsKey: string): "held" | "free" | "absent"
+}
+
+/**
  * The bytes crossing one shell run's pipeline pipes, during and after the run.
  *
  * For `cargo build 2>&1 | tail -5`, stream 1 holds what `cargo` has written
@@ -3220,6 +3274,44 @@ export declare function normalizePtyDimensions(cols: number, rows: number): PtyD
 
 /** Decode notebook JSON into the editable cell-marker text. */
 export declare function notebookToEditableText(json: string, displayPath: string): string
+
+/** Identity of a path, as `nsIdentity` returns it. */
+export interface NsIdentity {
+  volume: string
+  fileId: string
+  kind: "file" | "directory" | "symlink" | "other"
+  nlink: number
+  size: number
+}
+
+/**
+ * Identity of `path`; `follow = false` reports a final symlink itself.
+ * `null` when nothing is there (including a path through a non-directory).
+ */
+export declare function nsIdentity(path: string, follow: boolean): NsIdentity | null
+
+/**
+ * Rename `from` to `to` without ever replacing `to`. Linux
+ * `renameat2(RENAME_NOREPLACE)`, macOS `renamex_np(RENAME_EXCL)`, Windows
+ * `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`. Throws with `code`
+ * EEXIST when `to` exists (a dangling symlink included), EXDEV across
+ * volumes, ENOTSUP when the filesystem lacks the flag.
+ */
+export declare function nsRenameNoReplace(from: string, to: string): void
+
+/** The reservation anchor and whether it is usable as provisioned. */
+export interface NsReservationAnchor {
+  path: string
+  account: string
+  state: "ok" | "missing" | "wrong-owner" | "insecure-mode" | "unsupported"
+}
+
+/**
+ * The platform anchor (Linux `/var/lib/omp/session-locks/<uid>`, macOS
+ * `/var/db/omp/session-locks/<uid>`, Windows
+ * `%ProgramData%\omp\session-locks\<SID>`) and its state. Never creates it.
+ */
+export declare function nsReservationAnchor(): NsReservationAnchor
 
 /**
  * An opened application: its [`Application`] fields and the window it
