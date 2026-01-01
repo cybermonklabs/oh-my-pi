@@ -13,7 +13,7 @@ import { isRecord, logger, stableStringifyJson, stringifyDeepJson } from "@oh-my
 import { isSettingsInitialized, Settings } from "../config/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgMnemopiRecallContextTurns, cfgMnemopiRetainEveryNTurns } from "../mnemopi/settings";
-import type { ResumeRecord, SessionEntry } from "../session/session-entries";
+import type { ResumeMaskPolicy, ResumeRecord, SessionEntry } from "../session/session-entries";
 import { SessionHistoryNotLoadedError } from "../session/session-history-error";
 import type { SessionManager } from "../session/session-manager";
 import { sanitizeRehydratedOpenAIResponsesAssistantMessage } from "../session/messages";
@@ -24,10 +24,12 @@ import {
 	type StoredSessionLine,
 } from "../session/session-entry-ranges";
 import {
+	decodeEncodedJson,
 	decodeReducerState,
 	encodeReducerState,
 	pastReducerBound,
 	positionOf,
+	sessionReducersDigest,
 	type SessionEntryReader,
 	type SessionReducerWindowCache,
 	type SessionReducer,
@@ -50,6 +52,15 @@ import {
 	unfinishedAppendOf,
 } from "./append-entry";
 import { type HindsightMessage, sliceLastTurnsByUserBoundary } from "./content";
+import {
+	hindsightScopeOf,
+	isMaskedScope,
+	maskedScopeForms,
+	maskedScopeOf,
+	maskedScopesResolvable,
+	maskedScopeSpelled,
+	withHindsightScope,
+} from "./masked-scope";
 import type { RetainEntity } from "./client";
 import {
 	codesMatch,
@@ -203,7 +214,28 @@ export interface MemoryTranscriptState {
 	claims: MemoryClaim[];
 	/** Persisted cursors are metadata only; runtime reads still restore the authoritative bank cursor. */
 	mnemopiCursors: Record<string, number>;
+	/**
+	 * The masked form of each Hindsight scope a record of this session stored masked ({@link maskedScopeOf}), which
+	 * holds no part of the scope: a later record stores each such scope masked again, whatever the store mask then
+	 * holds. Absent while no record stored one.
+	 */
+	maskedScopes?: string[];
+	/**
+	 * The memory-transcript version of the build that stored this state in a record with a scope masked
+	 * ({@link MEMORY_TRANSCRIPT_VERSION}); absent where the record stores no scope masked. A build that refuses a
+	 * record of a later version cannot tell which scopes it stores masked, so it stores every scope masked
+	 * ({@link refusedRecordsMaskedScopes}).
+	 */
+	version?: number;
+	/**
+	 * Set where a record of this session could not be read for the scopes it stored masked (another key's, a later
+	 * version's, one that does not decode): every scope is stored masked, in this record and in each later one.
+	 */
+	maskedEveryScope?: true;
 }
+
+/** {@link memoryTranscriptReducer}'s version, as a state a record stores names it. */
+export const MEMORY_TRANSCRIPT_VERSION = 6;
 
 /** The `customType` of a message a stored state keeps without its body ({@link frameOf}). */
 const MESSAGE_FRAME_TYPE = "memory-transcript-message";
@@ -286,6 +318,229 @@ export interface MemoryTranscriptAnswer {
 
 function isHindsightRecord(entry: SessionEntry): boolean {
 	return entry.type === "custom" && HINDSIGHT_TYPES.has(entry.customType);
+}
+
+/**
+ * `state` with each Hindsight scope `replace` gives another name for renamed, in its records' scope fields and its
+ * append claims; `state` itself where it renames none. The entries it renames are copies.
+ */
+function withScopesReplaced(
+	state: MemoryTranscriptState,
+	replace: (scope: string) => string | undefined,
+): MemoryTranscriptState {
+	let journal: SessionEntry[] | undefined;
+	state.journal.forEach((entry, index) => {
+		const scope = hindsightScopeOf(entry);
+		const replacement = scope === undefined ? undefined : replace(scope);
+		if (replacement !== undefined)
+			(journal ??= state.journal.slice())[index] = withHindsightScope(entry, replacement);
+	});
+	let claims: MemoryClaim[] | undefined;
+	state.claims.forEach((claim, index) => {
+		const replacement = replace(claim.scope);
+		if (replacement !== undefined) (claims ??= state.claims.slice())[index] = { ...claim, scope: replacement };
+	});
+	return journal || claims ? { ...state, ...(journal && { journal }), ...(claims && { claims }) } : state;
+}
+
+/**
+ * What the records a build refused stored masked ({@link refusedRecordsMaskedScopes}): `all` where the build cannot
+ * tell which scopes one stored masked, so the record it writes stores every scope masked; else the masked forms of
+ * this user's key they store, each of which stays masked.
+ */
+export interface RefusedMaskedScopes {
+	readonly all: boolean;
+	readonly forms: ReadonlySet<string>;
+}
+
+const NONE_REFUSED: RefusedMaskedScopes = { all: false, forms: new Set() };
+
+/** Raised where a scope must be stored masked and no key can be read or made: the record is left out. */
+export class MaskedScopeKeyUnavailableError extends Error {
+	constructor() {
+		super("a Hindsight scope must be stored masked, and no key to mask it can be read or made");
+		this.name = "MaskedScopeKeyUnavailableError";
+	}
+}
+
+/**
+ * `state` as a resume record stores it: each Hindsight scope in its masked form ({@link maskedScopeOf}) where the
+ * session store mask holds a value the scope holds, where a record of this session stored the scope masked before
+ * (`maskedScopes`, and the forms of `refused`), and every scope where `refused.all`, whatever the mask now holds;
+ * undefined where the record stores the state as it is. The record then holds no part of such a scope, and
+ * `maskedScopes` lists every masked form it stores. A read of the scope finds its state again
+ * ({@link withScopesRestored}). Where no key can be read or made, a scope only the mask holds stays as it is, and the
+ * record's literal search finds it; a scope stored masked before, or any scope under `refused.all`, throws
+ * {@link MaskedScopeKeyUnavailableError}, which leaves the record out: such a scope is never stored as it is.
+ */
+export function maskMemoryTranscriptScopes(
+	state: MemoryTranscriptState,
+	holds: (text: string) => boolean,
+	refused: RefusedMaskedScopes = NONE_REFUSED,
+): MemoryTranscriptState | undefined {
+	const all = refused.all || state.maskedEveryScope === true;
+	const stored = new Set([...(state.maskedScopes ?? []), ...refused.forms]);
+	const written = new Set(stored);
+	const forms = new Map<string, string | undefined>();
+	const masked = withScopesReplaced(state, scope => {
+		if (isMaskedScope(scope)) return undefined;
+		if (!forms.has(scope)) {
+			// A scope stored masked before has its form in `stored`; telling which scopes those are needs the key.
+			const required = all || stored.size > 0;
+			const form = holds(scope) || required ? maskedScopeOf(scope) : undefined;
+			if (form === undefined && required) throw new MaskedScopeKeyUnavailableError();
+			const kept = form !== undefined && (all || stored.has(form) || holds(scope)) ? form : undefined;
+			forms.set(scope, kept);
+			if (kept !== undefined) written.add(kept);
+		}
+		return forms.get(scope);
+	});
+	// A build that masked nothing stores the state as it is: no field of this fix is added to such a record.
+	if (masked === state && written.size === 0 && !all) return undefined;
+	return {
+		...masked,
+		...(written.size > 0 && { maskedScopes: [...written].sort() }),
+		...(all && { maskedEveryScope: true as const }),
+		version: MEMORY_TRANSCRIPT_VERSION,
+	};
+}
+
+/** What one stored record or kept policy says it stored masked: every scope, or these masked forms, of any key. */
+interface StoredMasking {
+	readonly all: boolean;
+	readonly forms: readonly string[];
+}
+
+const EVERY_SCOPE: StoredMasking = { all: true, forms: [] };
+
+/**
+ * What `record`, a resume record as stored, stored masked, read without the key: every scope where it cannot be read
+ * (it holds no memory-transcript state that decodes to one of this shape), was stored by a build of a later
+ * memory-transcript version, itself stored every scope masked, or spells a masked form anywhere in a state of other
+ * reducers that names no version, whose fields this build cannot know; else the masked forms it stores.
+ */
+function recordMasking(record: unknown): StoredMasking {
+	const stored = storedStateOf(record);
+	if (stored === undefined) return EVERY_SCOPE;
+	const { state, digest } = stored;
+	const version = state.version ?? MEMORY_TRANSCRIPT_VERSION;
+	const later = !Number.isSafeInteger(version) || version > MEMORY_TRANSCRIPT_VERSION;
+	if (later || state.maskedEveryScope !== undefined) return EVERY_SCOPE;
+	let forms: string[];
+	try {
+		forms = [...storedMaskedScopes(state)];
+	} catch {
+		return EVERY_SCOPE;
+	}
+	// This version's layout, by its reducers or by the version it names: every masked form is in a field read here.
+	const known = digest === sessionReducersDigest() || state.version === MEMORY_TRANSCRIPT_VERSION;
+	return !known && holdsMaskedScope(state) ? EVERY_SCOPE : { all: false, forms };
+}
+
+/**
+ * What `policy`, a compaction's {@link ResumeMaskPolicy} as stored, keeps: every scope where it says so, or where it
+ * is not of that shape (a field this build does not know, a list of anything but masked forms); else its forms.
+ */
+function policyMasking(policy: unknown): StoredMasking {
+	if (!isRecord(policy) || Object.keys(policy).some(key => key !== "maskedScopes" && key !== "maskedEveryScope")) {
+		return EVERY_SCOPE;
+	}
+	if (policy.maskedEveryScope !== undefined) return EVERY_SCOPE;
+	const forms = policy.maskedScopes ?? [];
+	if (!Array.isArray(forms) || !forms.every(form => typeof form === "string" && isMaskedScope(form))) {
+		return EVERY_SCOPE;
+	}
+	return { all: false, forms };
+}
+
+/**
+ * What `refused`, the records a build did not compose on as they are stored, and `policies`, what records a write or a
+ * copy left out of compactions on the build's path stored masked ({@link ResumeMaskPolicy}), stored masked: `all`
+ * where any of them tells every scope ({@link recordMasking}, {@link policyMasking}) or stores a masked form this
+ * user's key does not resolve (another key's, an older unkeyed form, or any while there is no key), with no form: the
+ * record then stores every scope masked under this user's key and lists no form of another, so this user's key
+ * resolves every form it holds and a later open with that key takes it. Else the forms they store, all of this user's
+ * key. One that stores no masked form adds none. Never makes a key.
+ */
+export function refusedRecordsMaskedScopes(
+	refused: readonly unknown[],
+	policies: readonly unknown[] = [],
+): RefusedMaskedScopes {
+	const forms = new Set<string>();
+	const add = (masking: StoredMasking): boolean => {
+		for (const form of masking.forms) forms.add(form);
+		return !masking.all;
+	};
+	const told =
+		refused.every(record => add(recordMasking(record))) && policies.every(policy => add(policyMasking(policy)));
+	return told && maskedScopesResolvable(forms) ? { all: false, forms } : { all: true, forms: new Set() };
+}
+
+/**
+ * What a compaction keeps in the place of `record`, its resume record as stored, which a write or a copy leaves out
+ * ({@link ResumeMaskPolicy}): what the record stored masked ({@link recordMasking}), joined with `kept`, the policy the
+ * compaction held before; undefined where neither stores a masked form. Never reads or makes a key: a build that reads
+ * the policy tells whose key each form is of ({@link refusedRecordsMaskedScopes}).
+ */
+export function keptResumeMaskPolicy(record: unknown, kept: unknown): ResumeMaskPolicy | undefined {
+	const maskings = kept === undefined ? [recordMasking(record)] : [recordMasking(record), policyMasking(kept)];
+	if (maskings.some(masking => masking.all)) return { maskedEveryScope: true };
+	const forms = new Set(maskings.flatMap(masking => masking.forms));
+	return forms.size > 0 ? { maskedScopes: [...forms].sort() } : undefined;
+}
+
+/**
+ * Whether `state` spells a masked form anywhere, as text or in the UTF-16 codes a stored scope is spelled in: a
+ * record of reducers this build does not read may store one in a field of its own that {@link storedMaskedScopes}
+ * does not know.
+ */
+function holdsMaskedScope(state: MemoryTranscriptState): boolean {
+	const text = stringifyDeepJson(state) ?? "";
+	return maskedScopeSpelled(text);
+}
+
+/**
+ * The memory-transcript state `record` stores, decoded under no reducer, so one of another reducer digest is read
+ * too, with the digest of the reducers it was stored under; undefined where it holds none of this shape: a journal
+ * and claims as lists.
+ */
+function storedStateOf(record: unknown): { state: MemoryTranscriptState; digest: unknown } | undefined {
+	if (!isRecord(record) || !isRecord(record.reducers) || !isRecord(record.reducers.states)) return undefined;
+	const encoded = record.reducers.states[memoryTranscriptReducer.id];
+	if (typeof encoded !== "string") return undefined;
+	try {
+		const state = decodeEncodedJson(encoded);
+		if (!isRecord(state) || !Array.isArray(state.journal) || !Array.isArray(state.claims)) return undefined;
+		return { state: state as unknown as MemoryTranscriptState, digest: record.reducers.digest };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Every masked form `state` holds: in `maskedScopes`, in its records' scope fields and in its append claims. */
+function* storedMaskedScopes(state: MemoryTranscriptState): Generator<string> {
+	if (state.maskedScopes) yield* state.maskedScopes;
+	for (const entry of state.journal) {
+		const scope = isRecord(entry) ? hindsightScopeOf(entry) : undefined;
+		if (scope !== undefined && isMaskedScope(scope)) yield scope;
+	}
+	for (const claim of state.claims) {
+		const scope = isRecord(claim) ? claim.scope : undefined;
+		if (typeof scope === "string" && isMaskedScope(scope)) yield scope;
+	}
+}
+
+/**
+ * `state` with the masked form of each of `scopes` ({@link maskedScopeOf}) read as that scope again, so a record that
+ * stores a scope masked answers a read of it as a full read does, and the entries a later fold adds join the scope's
+ * stored ones. Never stored as it is: a record built on it masks each such scope again
+ * ({@link maskMemoryTranscriptScopes}). A state that holds no masked form is returned as it is, and this user's key is
+ * read only for one that does.
+ */
+function withScopesRestored(state: MemoryTranscriptState, scopes: Iterable<string>): MemoryTranscriptState {
+	if (storedMaskedScopes(state).next().done) return state;
+	const forms = maskedScopeForms(scopes);
+	return forms && forms.size > 0 ? withScopesReplaced(state, scope => forms.get(scope)) : state;
 }
 
 /** What `entry` keeps of a message when it is a stored state's frame of one ({@link frameOf}). */
@@ -519,6 +774,12 @@ function documentsOf(journal: readonly SessionEntry[], scope: string): Set<strin
  * entries, not their text.
  */
 function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptState {
+	// A record stores a scope the store mask holds masked, and a fold since then holds the scope itself: both forms
+	// would bound as two scopes, each keeping only its own markers. The scope's own form takes its stored entries back.
+	state = withScopesRestored(state, [
+		...retainScopes(state.journal).keys(),
+		...state.claims.map(claim => claim.scope),
+	]);
 	const { journal } = state;
 	const settings = memoryTranscriptSettings();
 	const lastTurns = settings.everyNTurns + settings.overlapTurns;
@@ -931,6 +1192,7 @@ export function memoryTranscriptWindow(
 	query: MemoryTranscriptQuery,
 ): SessionReducerWindowPlan {
 	query = resolveMemoryTranscriptQuery(state, query);
+	if (query.scope !== undefined) state = withScopesRestored(state, [query.scope]);
 	if (state.bound !== undefined) checkMemoryTranscriptBound(state, state.bound, query);
 	const { needed, firstAppendFrom } = transcriptBodyPlan(state, query);
 	const ids = new Set([...needed].map(index => state.journal[index]!.id));
@@ -1041,7 +1303,9 @@ export const memoryTranscriptReducer: SessionReducer<
 > = {
 	id: "core.memory-transcript",
 	// 5: a bound trims the tool results to what a first append can name and marks the map (`toolResultsKept`).
-	version: 5,
+	// 6: a record stores a Hindsight scope the store mask holds in a keyed masked form (`maskedScopes`). A reader of 5
+	// would read that form as another scope and find no state for the scope; the new digest makes it refuse the record.
+	version: MEMORY_TRANSCRIPT_VERSION,
 	scope: "file",
 	retains:
 		"by id and without their bodies, the messages and Hindsight records from each scope's retain position entry " +
@@ -1110,6 +1374,7 @@ export const memoryTranscriptReducer: SessionReducer<
 	bound: boundMemoryTranscript,
 	read(state, now, query, history) {
 		query = resolveMemoryTranscriptQuery(state, query);
+		if (query.scope !== undefined) state = withScopesRestored(state, [query.scope]);
 		if (state.bound !== undefined) checkMemoryTranscriptBound(state, state.bound, query);
 		const journal = readableJournal(state, query, history);
 		let userTurns = state.userTurnsBefore;
@@ -1242,7 +1507,15 @@ export const memoryTranscriptReducer: SessionReducer<
 		) &&
 		isRecord(state.mnemopiCursors) &&
 		Object.values(state.mnemopiCursors).every(Number.isSafeInteger) &&
-		(state.bound === undefined || Number.isSafeInteger(state.bound)),
+		(state.bound === undefined || Number.isSafeInteger(state.bound)) &&
+		(state.maskedScopes === undefined ||
+			(Array.isArray(state.maskedScopes) &&
+				state.maskedScopes.every(form => typeof form === "string" && isMaskedScope(form)))) &&
+		(state.version === undefined || state.version === MEMORY_TRANSCRIPT_VERSION) &&
+		(state.maskedEveryScope === undefined || state.maskedEveryScope === true) &&
+		// A masked form this user's key does not resolve names a scope no read here can find: such a record is refused,
+		// and the session is read whole, as with no record.
+		maskedScopesResolvable(storedMaskedScopes(state as unknown as MemoryTranscriptState)),
 };
 
 /** Fill physical provenance from the writer's observed lines, and reapply admission after adding range metadata. */
