@@ -43,7 +43,7 @@ set-root	root	pi-shell::zsh_mod_zpty	zsh_mod_zpty_non_blocking_read_takes_what_i
 set-runner	runner	pi-shell::zsh_jobs_pty	a_suspended_loop_takes_the_rest_of_the_loop_with_it	flaky: a race in the real zsh, not in obash (platform-reds row 18)
 set-runner	runner	pi-shell::zsh_mod_zpty	zsh_mod_zpty_non_blocking_read_takes_what_is_there	flaky: a race in Cut8 itself (12/30 vs 18/30 on gVisor)
 # Windows: the fork peer's platform-reds report, each red at upstream 9058ab9d (10/10 there); at bfd23484 in run 45278357371.
-windows	runner	pi-shell	pi-shell::shell::tests::builtins::uutils_find_display_and_actions_split_paths	fails at upstream 9058ab9d (platform-reds row 2): Windows command lookup returns a path without .exe (tools/extra.rs:385-389,427-430)
+# Row 2 (uutils_find_display_and_actions_split_paths) passes on Windows since this member's fixes (run 52571344064), so it is off the list.
 windows	runner	pi-shell	pi-shell::shell::tests::env_cwd::inherited_short_temp_matches_pwd_after_cd	fails at upstream 9058ab9d (platform-reds row 3): the fixture's TEMP has an 8.3 part and a trailing backslash (shell/tests/mod.rs:174-183)
 windows	runner	pi-shell	pi-shell::shell::tests::env_cwd::session_env_short_temp_matches_pwd_after_cd	fails at upstream 9058ab9d (platform-reds row 4): as row 3
 windows	runner	pi-shell	pi-shell::shell::tests::env_cwd::short_spelled_cwd_matches_stored_long_form	fails at upstream 9058ab9d (platform-reds row 5): the fixture's long path keeps RUNNER~1 (shell/tests/mod.rs:161-166)
