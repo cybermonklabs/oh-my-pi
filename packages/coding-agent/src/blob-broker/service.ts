@@ -13,6 +13,7 @@ import type { Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
+import type { SendTicket } from "../session/provider-send";
 import { type BlobBackend, LocalBlobBackend } from "./broker";
 import {
 	contextHasImages,
@@ -273,8 +274,11 @@ export class ImageUrlService {
 	 * Decorate images in configured backend order. The first source that can
 	 * represent an image wins; provider-native upload failures continue into
 	 * the following URL destinations without changing the session context.
+	 * `ticket` is the ticket of the model request the context is for: every
+	 * provider-file upload goes out under it, and without one the provider-file
+	 * source is skipped.
 	 */
-	async decorateContext(context: Context, model: Model): Promise<Context> {
+	async decorateContext(context: Context, model: Model, ticket?: SendTicket): Promise<Context> {
 		if (!contextHasImages(context)) return context;
 		const position = Math.min(this.#providerFilePosition, this.#configs.length);
 		let decorated = context;
@@ -286,7 +290,7 @@ export class ImageUrlService {
 				`range:0:${position}`,
 			);
 		}
-		if (this.#providerFiles) decorated = await this.#providerFiles.decorateContext(decorated, model);
+		if (this.#providerFiles) decorated = await this.#providerFiles.decorateContext(decorated, model, ticket);
 		if (position < this.#configs.length) {
 			decorated = await this.#decorateUrls(
 				decorated,
@@ -696,10 +700,13 @@ export class LiveImageUrlService implements SnapcompactFrameSink {
 		return service ? service.frameSink.framesFor(text, shape, maxFrames) : null;
 	}
 
-	/** Decorate `context` through the current service; identity when disabled. */
-	async decorateContext(context: Context, model: Model): Promise<Context> {
+	/**
+	 * Decorate `context` through the current service; identity when disabled. Provider-file uploads go out under
+	 * `ticket`, the model request's ticket ({@link ImageUrlService.decorateContext}).
+	 */
+	async decorateContext(context: Context, model: Model, ticket?: SendTicket): Promise<Context> {
 		const service = this.#current;
-		return service ? service.decorateContext(context, model) : context;
+		return service ? service.decorateContext(context, model, ticket) : context;
 	}
 
 	/** Stop observing settings and shut down the current service. */

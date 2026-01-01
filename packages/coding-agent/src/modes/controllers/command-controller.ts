@@ -141,6 +141,7 @@ import {
 	type TerminalLaunchResult,
 } from "../../subprocess/terminal-launch";
 import { resolveCliEntryCmd } from "../../subprocess/worker-client";
+import { FailuresAfterCommit, failureAfterCommitMessage } from "../../session/failures-after-commit";
 
 /** How long `/fork` waits for Tern to open the fork's pane. */
 const TERN_FORK_TIMEOUT_MS = 10_000;
@@ -1386,29 +1387,60 @@ export class CommandController {
 		}
 	}
 
-	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<void> {
+	async #runNewSessionFlow(options?: NewSessionOptions): Promise<void> {
 		this.ctx.clearTransientSessionUi();
 
 		await this.#cancelMaintenance();
-		if (!(await this.ctx.session.newSession(options))) return;
-		// A focused subagent view keeps its own history: return to the main session
-		// first so the transcript below cannot rebuild from the subagent's surviving
-		// conversation, then drop any turn-scoped anchors (coalescing timers,
-		// in-flight dispatches) the session boundary orphaned.
-		if (this.ctx.focusedAgentId) await this.ctx.unfocusSession();
-		this.ctx.eventController.resetTranscriptAnchors();
-		this.ctx.resetObserverRegistry();
-		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
+		// `/delete` drops the journal it leaves. A drop that fails keeps that journal in storage and is reported with
+		// the transition's other failures, so the notice below says "deleted" only when the journal is gone.
+		const droppedSessionFile = options?.drop ? this.ctx.sessionManager.getSessionFile() : undefined;
+		// The transcript is rebuilt below, which clears a notice the session emitted while the transition ran: a step
+		// that failed after the new journal opened is taken here and shown after that.
+		const failedAfterCommit = new FailuresAfterCommit();
+		if (
+			!(await this.ctx.session.newSession({
+				...options,
+				failuresAfterCommit: failedAfterCommit,
+			}))
+		) {
+			return;
+		}
+		try {
+			// A focused subagent view keeps its own history: return to the main session
+			// first so the transcript below cannot rebuild from the subagent's surviving
+			// conversation, then drop any turn-scoped anchors (coalescing timers,
+			// in-flight dispatches) the session boundary orphaned.
+			if (this.ctx.focusedAgentId) await this.ctx.unfocusSession();
+			this.ctx.eventController.resetTranscriptAnchors();
+			this.ctx.resetObserverRegistry();
+			setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
-		this.ctx.statusLine.invalidate();
-		this.ctx.statusLine.resetActiveTime();
-		this.ctx.updateEditorBorderColor();
-		this.ctx.clearTransientSessionUi();
-		this.ctx.resetTranscript();
+			this.ctx.statusLine.invalidate();
+			this.ctx.statusLine.resetActiveTime();
+			this.ctx.updateEditorBorderColor();
+			this.ctx.clearTransientSessionUi();
+			this.ctx.resetTranscript();
 
-		this.ctx.present([new Spacer(1), new Text(`${theme.fg("accent", `${theme.status.success} ${label}`)}`, 1, 1)]);
-		await this.ctx.reloadTodos();
+			const label =
+				droppedSessionFile && !(await this.#storageHolds(droppedSessionFile))
+					? "Session deleted"
+					: "New session started";
+			this.ctx.present([new Spacer(1), new Text(`${theme.fg("accent", `${theme.status.success} ${label}`)}`, 1, 1)]);
+			await this.ctx.reloadTodos();
+		} finally {
+			// On every exit of the work above: a step of it that throws must not drop a failure of the transition.
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+		}
 		this.ctx.ui.requestRender(true, { clearScrollback: true });
+	}
+
+	/** Whether the session's storage still holds `sessionFile`; a lookup that fails counts as held. */
+	async #storageHolds(sessionFile: string): Promise<boolean> {
+		try {
+			return await this.ctx.sessionManager.getStorage().exists(sessionFile);
+		} catch {
+			return true;
+		}
 	}
 
 	async handleClearCommand(): Promise<void> {
@@ -1429,28 +1461,35 @@ export class CommandController {
 
 	async handleResetContextCommand(): Promise<void> {
 		await this.#cancelMaintenance();
-		const result = await this.ctx.session.resetSessionContext();
+		const failedAfterCommit = new FailuresAfterCommit();
+		const result = await this.ctx.session.resetSessionContext({
+			failuresAfterCommit: failedAfterCommit,
+		});
 		if (!result) {
 			this.ctx.showWarning("Wait for the current response to finish or abort it before resetting the context.");
 			return;
 		}
-		// Drop the rendered transcript so the UI matches the now-empty model
-		// context (mirrors #runNewSessionFlow's teardown, minus the new session —
-		// the session id, title, and transcript file all survive).
-		this.ctx.clearTransientSessionUi();
-		this.ctx.resetTranscript();
-		this.ctx.statusLine.invalidate();
-		this.ctx.updateEditorBorderColor();
-		const noun = result.droppedCount === 1 ? "message" : "messages";
-		this.ctx.present([
-			new Spacer(1),
-			new Text(
-				`${theme.fg("accent", `${theme.status.success} Context reset — ${result.droppedCount} ${noun} dropped; session continues.`)}`,
-				1,
-				1,
-			),
-		]);
-		this.ctx.ui.requestRender(true, { clearScrollback: true });
+		try {
+			// Drop the rendered transcript so the UI matches the now-empty model
+			// context (mirrors #runNewSessionFlow's teardown, minus the new session —
+			// the session id, title, and transcript file all survive).
+			this.ctx.clearTransientSessionUi();
+			this.ctx.resetTranscript();
+			this.ctx.statusLine.invalidate();
+			this.ctx.updateEditorBorderColor();
+			const noun = result.droppedCount === 1 ? "message" : "messages";
+			this.ctx.present([
+				new Spacer(1),
+				new Text(
+					`${theme.fg("accent", `${theme.status.success} Context reset — ${result.droppedCount} ${noun} dropped; session continues.`)}`,
+					1,
+					1,
+				),
+			]);
+			this.ctx.ui.requestRender(true, { clearScrollback: true });
+		} finally {
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+		}
 	}
 
 	async handleDeleteCommand(): Promise<void> {
@@ -1458,7 +1497,7 @@ export class CommandController {
 			this.ctx.showError("Nothing to delete (in-memory session)");
 			return;
 		}
-		await this.#runNewSessionFlow({ drop: true }, "Session deleted");
+		await this.#runNewSessionFlow({ drop: true });
 	}
 
 	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {
@@ -1488,28 +1527,35 @@ export class CommandController {
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
 
-		const success = await this.ctx.session.fork();
+		// Shown after the fork's notice below; a notice the session emitted meanwhile would sit above it.
+		const failedAfterCommit = new FailuresAfterCommit();
+		const success = await this.ctx.session.fork(undefined, {
+			failuresAfterCommit: failedAfterCommit,
+		});
 		if (!success) {
 			this.ctx.showError("Fork failed (session not persisted or cancelled)");
 			return;
 		}
+		try {
+			this.ctx.statusLine.invalidate();
+			this.ctx.ui.requestRender();
 
-		this.ctx.statusLine.invalidate();
-		this.ctx.ui.requestRender();
-
-		this.ctx.present([
-			new Spacer(1),
-			new Text(
-				theme.fg(
-					"accent",
-					previousSessionId
-						? `${theme.status.success} Session forked · return to original: ${resumeCommand(previousSessionId)} or /resume ${previousSessionId}`
-						: `${theme.status.success} Session forked`,
+			this.ctx.present([
+				new Spacer(1),
+				new Text(
+					theme.fg(
+						"accent",
+						previousSessionId
+							? `${theme.status.success} Session forked · return to original: ${resumeCommand(previousSessionId)} or /resume ${previousSessionId}`
+							: `${theme.status.success} Session forked`,
+					),
+					1,
+					1,
 				),
-				1,
-				1,
-			),
-		]);
+			]);
+		} finally {
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+		}
 	}
 
 	async #handleForkTerminalCommand(placement: "pane" | "window"): Promise<void> {
@@ -1861,28 +1907,35 @@ export class CommandController {
 		if (this.ctx.sessionManager.isHistoryLoaded?.() === false) await this.ctx.sessionManager.loadHistory();
 
 		const previousState = this.ctx.sessionManager.captureState();
+		// A move that resolves moved the session, also when a step after its commit failed: that failure is taken here
+		// and shown once the cwd work below is done. A move that rejects did not move it.
+		const failedAfterCommit = new FailuresAfterCommit();
 		try {
-			await this.ctx.session.moveSession(resolvedPath);
+			await this.ctx.session.moveSession(resolvedPath, undefined, { failuresAfterCommit: failedAfterCommit });
 		} catch (err) {
 			this.ctx.showError(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
 			return false;
 		}
-		let applied = false;
 		try {
-			applied = await this.ctx.applyCwdChange(resolvedPath);
-		} catch (error) {
-			await this.#restoreAfterMoveFailure(previousState, error);
-			return false;
-		}
-		if (!applied) {
-			await this.#restoreAfterMoveFailure(previousState);
-			return false;
-		}
+			let applied = false;
+			try {
+				applied = await this.ctx.applyCwdChange(resolvedPath);
+			} catch (error) {
+				await this.#restoreAfterMoveFailure(previousState, error);
+				return false;
+			}
+			if (!applied) {
+				await this.#restoreAfterMoveFailure(previousState);
+				return false;
+			}
 
-		this.ctx.updateEditorBorderColor();
-		await this.ctx.reloadTodos();
-		this.ctx.ui.requestRender();
-		return true;
+			this.ctx.updateEditorBorderColor();
+			await this.ctx.reloadTodos();
+			this.ctx.ui.requestRender();
+			return true;
+		} finally {
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+		}
 	}
 
 	async handleRenameCommand(title: string): Promise<void> {
@@ -2492,11 +2545,18 @@ export class CommandController {
 			this.ctx.statusContainer.addChild(handoffLoader);
 			this.ctx.ui.requestRender();
 
+			// The transcript is rebuilt below, which clears a notice the session emitted during the handoff: a step that
+			// failed after its compaction was appended is taken here and shown after the rebuild.
+			const failedAfterCommit = new FailuresAfterCommit();
 			let committed = false;
 			try {
 				// Handoff generation runs as a oneshot request; the document is then
 				// committed as a compaction entry on this session.
-				const result = await this.ctx.session.handoff(customInstructions, { origin: "outside", pass });
+				const result = await this.ctx.session.handoff(customInstructions, {
+					origin: "outside",
+					pass,
+					failuresAfterCommit: failedAfterCommit,
+				});
 
 				if (!result) {
 					this.ctx.showError("Handoff cancelled");
@@ -2524,24 +2584,32 @@ export class CommandController {
 					this.ctx.showStatus(`Handoff document saved to: ${result.savedPath}`);
 				}
 			} catch (error) {
-				if (committed) releaseFailed = true;
-				const message = error instanceof Error ? error.message : String(error);
-				// `session.handoff()` normalizes genuine cancellations to this exact message; a
-				// provider error (even one named AbortError) is re-thrown verbatim so it surfaces
-				// as a real failure instead of a false "cancelled".
-				if (message === "Handoff cancelled") {
-					this.ctx.showError("Handoff cancelled");
-				} else if (error instanceof ManualPassNoOpError) {
-					// Nothing to hand off: not a failure, and the pass's release still sends the queued input.
-					this.ctx.showWarning(message);
+				if (committed) {
+					// The handoff committed and this replay of it failed: a failure after the commit like the session's
+					// own, not a failed handoff. The input queued during the handoff goes back to the editor.
+					releaseFailed = true;
+					failedAfterCommit.add(failureAfterCommitMessage("Handed off the session", "handoff", error));
 				} else {
-					// Persist the real failure so it is debuggable after the transient
-					// TUI error clears (#7993).
-					logger.error("Handoff failed", { error: message });
-					this.ctx.showError(`Handoff failed: ${message}`);
+					const message = error instanceof Error ? error.message : String(error);
+					// `session.handoff()` normalizes genuine cancellations to this exact message; a
+					// provider error (even one named AbortError) is re-thrown verbatim so it surfaces
+					// as a real failure instead of a false "cancelled".
+					if (message === "Handoff cancelled") {
+						this.ctx.showError("Handoff cancelled");
+					} else if (error instanceof ManualPassNoOpError) {
+						// Nothing to hand off: not a failure, and the pass's release still sends the queued input.
+						this.ctx.showWarning(message);
+					} else {
+						// Persist the real failure so it is debuggable after the transient
+						// TUI error clears (#7993).
+						logger.error("Handoff failed", { error: message });
+						this.ctx.showError(`Handoff failed: ${message}`);
+					}
 				}
 			} finally {
 				this.#finishHandoffUi(handoffLoader);
+				// On every exit of the replay above: a step of it that throws must not drop a failure of the handoff.
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 			}
 		} finally {
 			await this.#releasePass(pass, { returnToEditor: releaseFailed });

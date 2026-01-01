@@ -20,7 +20,16 @@
  * references to the originals.
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	Context,
+	Effort,
+	ImageContent,
+	Model,
+	ServiceTierByFamily,
+	ToolResultMessage,
+	UsageReport,
+} from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { IrcSessionDelivery } from "../session/session-instance";
@@ -279,6 +288,20 @@ export interface SessionAbortOptions {
 }
 
 /**
+ * The options of one side-request attempt that cross to the worker ({@link SessionHostProtocol.sideRequestComplete}).
+ * The worker adds the credential and the session id itself, so no key crosses.
+ */
+export type SideRequestWireOptions = {
+	maxTokens?: number;
+	disableReasoning?: boolean;
+	metadata?: Record<string, unknown>;
+	signal?: AbortSignal;
+};
+
+/** The worker's answer to one side-request attempt: the model's reply, or the message of the stale refusal it met. */
+export type SideRequestReply = { reply: AssistantMessage } | { refused: string };
+
+/**
  * Remote-object protocol (kind `"agent-session-host"`) the main thread speaks
  * to a worker's publisher: commands on the worker-homed session plus the
  * event-stream watch toggle.
@@ -352,6 +375,18 @@ export type SessionHostProtocol = {
 		[id: string, descriptors: readonly EvalToolDescriptor[]],
 		SubagentParentInputs | null
 	>;
+	/**
+	 * One attempt of side request `id`, which main's mirror took for a block the session spoke
+	 * (`RemoteAgentSession.requestSend`). The first attempt of an id opens the request with the session's request
+	 * builder, and every later attempt of that id sends with the same ticket. A stale refusal answers `refused` and ends
+	 * the request.
+	 */
+	sideRequestComplete: RpcMethod<
+		[id: number, path: "speech-enhance", model: Model, context: Context, options: SideRequestWireOptions],
+		SideRequestReply
+	>;
+	/** End side request `id`: no attempt of it follows. */
+	releaseSideRequest: RpcMethod<[id: number], void>;
 };
 
 /**

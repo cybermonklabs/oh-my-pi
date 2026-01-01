@@ -3,6 +3,7 @@ import { prompt, readSseJson } from "@oh-my-pi/pi-utils";
 import { type ApiKey, isApiKeyResolver, resolvedApiKeyBearer, withAuth } from "../auth-retry";
 import type { OAuthRequestIdentity } from "../auth/types";
 import * as AIError from "../error";
+import { guardedFetch } from "../model-call-guard";
 import { factoryDroidImageRoute } from "../providers/factory-droid";
 import { googleStreamChunkError } from "../providers/google-shared";
 import type { GenerateContentResponse } from "../providers/google-types";
@@ -93,7 +94,8 @@ export async function generateFactoryDroidImage(
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
-	const fetchImpl = options.fetch ?? fetch;
+	// Each POST reads the model-call guards in its own step, after the key and the headers it waits for.
+	const fetchImpl = guardedFetch(model, options.fetch ?? fetch);
 	const inputImages = request.inputImages ?? [];
 	const auth = trackIdentities(options.apiKey);
 	const result = await withAuth(

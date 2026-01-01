@@ -9,6 +9,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { isTinyLocalModelKey } from "./models";
 import { tinyModelClient } from "./title-client";
 import type { TinyChatMessage } from "./title-protocol";
@@ -116,10 +117,15 @@ async function runLocalInference(
 	}
 
 	try {
-		const text = await tinyModelClient.chat(model.id, buildLocalInferenceMessages(context), {
-			maxTokens: options?.maxTokens,
-			signal: options?.signal,
-		});
+		const messages = buildLocalInferenceMessages(context);
+		// `chat` hands the request to the worker before it awaits anything: it goes out in the same synchronous step
+		// as the last read of the request's dispatch hold. A hold that refuses there sends nothing.
+		const text = await dispatchWhenOpen(options?.beforeDispatch, options?.signal, () =>
+			tinyModelClient.chat(model.id, messages, {
+				maxTokens: options?.maxTokens,
+				signal: options?.signal,
+			}),
+		);
 		if (!text) {
 			if (options?.signal?.aborted) {
 				const reason = options.signal.reason;
@@ -163,5 +169,7 @@ export function streamLocalInferenceSimple(
 
 /** Register the local-inference transport with the shared API registry. */
 export function registerLocalInferenceApi(): void {
-	registerCustomApi(LOCAL_INFERENCE_API, streamLocalInferenceSimple, LOCAL_INFERENCE_SOURCE);
+	registerCustomApi(LOCAL_INFERENCE_API, streamLocalInferenceSimple, LOCAL_INFERENCE_SOURCE, undefined, {
+		readsDispatchHoldAtWire: true,
+	});
 }

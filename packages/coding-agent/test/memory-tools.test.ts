@@ -27,6 +27,7 @@ import {
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import type { RetainedTurn } from "@oh-my-pi/pi-coding-agent/mnemopi/turn-extraction";
 import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
@@ -220,6 +221,11 @@ function registerMnemopiState(
 	});
 	setMnemopiSessionState(registeredMnemopiState.session as never, registeredMnemopiState);
 	return registeredMnemopiState;
+}
+
+/** A retention's turn with no session ticket: a test that stores a transcript itself has no turn end to take one at. */
+function ticketlessTurn(state: MnemopiSessionState): RetainedTurn {
+	return { request: undefined, missing: "the test took no ticket", session: state.session, entryIds: [] };
 }
 
 describe("Hindsight tool factories", () => {
@@ -1337,9 +1343,13 @@ describe("Mnemopi backend lifecycle", () => {
 		// Legacy pre-fix bank: two incremental rows plus a cumulative row written
 		// by a resumed session whose in-memory cursor had reset to zero. None of
 		// them carry retained_through_user_turn metadata.
-		await seed.retainMessages([turn(1), turn(2)], `${TEST_SESSION_ID}-1`);
-		await seed.retainMessages([turn(3), turn(4)], `${TEST_SESSION_ID}-2`);
-		await seed.retainMessages([turn(1), turn(2), turn(3), turn(4), turn(5), turn(6)], `${TEST_SESSION_ID}-3`);
+		await seed.retainMessages([turn(1), turn(2)], `${TEST_SESSION_ID}-1`, ticketlessTurn(seed));
+		await seed.retainMessages([turn(3), turn(4)], `${TEST_SESSION_ID}-2`, ticketlessTurn(seed));
+		await seed.retainMessages(
+			[turn(1), turn(2), turn(3), turn(4), turn(5), turn(6)],
+			`${TEST_SESSION_ID}-3`,
+			ticketlessTurn(seed),
+		);
 		await seed.dispose({ consolidate: false });
 
 		const resumed = registerMnemopiState(config, {
@@ -1372,6 +1382,7 @@ describe("Mnemopi backend lifecycle", () => {
 				{ role: "user", content: "I never use semicolons" },
 			],
 			"source-1",
+			ticketlessTurn(state),
 		);
 
 		expect(rememberSpy).toHaveBeenCalledTimes(1);
@@ -1399,7 +1410,11 @@ describe("Mnemopi backend lifecycle", () => {
 			return "memory-id";
 		});
 
-		await state.retainMessages([{ role: "user", content: "I always prefer tabs" }], "source-1");
+		await state.retainMessages(
+			[{ role: "user", content: "I always prefer tabs" }],
+			"source-1",
+			ticketlessTurn(state),
+		);
 
 		// remember()'s SQLite writes and graph linking block the UI loop on large banks.
 		expect(phaseDuringRemember).toBe("mnemopi.retain");

@@ -16,6 +16,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { carrySendTicket } from "@oh-my-pi/pi-coding-agent/session/provider-send";
 import {
 	cfgProvidersAnthropicServerSideFallbackModels,
 	cfgProvidersMuseCodeStoreResponses,
@@ -25,6 +26,7 @@ import {
 	resolveWebsocketPreference,
 } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { logger } from "@oh-my-pi/pi-utils";
+import { sessionlessTicket } from "./helpers/send-ticket";
 
 /** Settings whose global (persisted) layer holds `storeResponses`; a runtime override would outrank the env var. */
 function persistedStore(value: boolean | undefined): Settings {
@@ -637,9 +639,13 @@ describe("createSettingsAwareStreamFn", () => {
 			}
 		}
 
-		/** A session turn: the settings-aware stream over the real `streamSimple`. */
+		/** A session turn: the settings-aware stream over the send point, which sends with the request's ticket. */
 		const viaSession = (settings: Settings, model: Model) => async (options: SimpleStreamOptions) => {
-			const stream = await createSettingsAwareStreamFn(settings)(model, context, options);
+			const stream = await createSettingsAwareStreamFn(settings)(
+				model,
+				context,
+				carrySendTicket(options, sessionlessTicket()),
+			);
 			return stream.result();
 		};
 
@@ -706,7 +712,7 @@ describe("createSettingsAwareStreamFn", () => {
 			const stream = await createSettingsAwareStreamFn(settings)(
 				codexModel,
 				{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
-				{ apiKey: `aaa.${payload}.bbb`, fetch },
+				carrySendTicket({ apiKey: `aaa.${payload}.bbb`, fetch }, sessionlessTicket()),
 			);
 			await stream.result();
 			return sent[0];

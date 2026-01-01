@@ -36,7 +36,7 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, refusedDispatch } from "../utils/dispatch-hold";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -279,7 +279,8 @@ interface OpenAIResponsesPolledResult {
  * parked on the caller's dispatch hold is charged to neither: each request's
  * timeout is a stop-the-clock guard, and the held time it reports pushes the
  * deadline back by as much. Returns the terminal object, or undefined on
- * give-up/abort.
+ * give-up/abort. A poll the caller's dispatch hold refuses ends the recovery:
+ * the refusal is thrown, and no later poll is made.
  *
  * @internal Exported for tests.
  */
@@ -336,7 +337,9 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 					body = decoded as OpenAIResponsesPolledResult;
 				}
 			}
-		} catch {
+		} catch (error) {
+			// A dispatch hold's refusal sent nothing, and no later poll sends it again.
+			if (AIError.isDispatchRefusal(error)) throw error;
 			body = undefined;
 		} finally {
 			attemptGuard.clear();
@@ -1250,6 +1253,8 @@ const streamOpenAIResponsesOnce = (
 							}
 							break;
 						} catch (error) {
+							// A dispatch hold's refusal sent nothing, and no fallback below sends it again.
+							if (refusedDispatch(error)) throw error;
 							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
 							const reasoningEffortFallback =
 								!heldPrefix && activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted

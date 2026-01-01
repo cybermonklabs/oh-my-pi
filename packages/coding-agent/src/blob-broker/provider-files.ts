@@ -1,5 +1,6 @@
 import type { Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import { refusalOf, type SendTicket } from "../session/provider-send";
 import { contextHasImages, decorateContextProviderFiles } from "./context-images";
 import {
 	hashProviderFileContent,
@@ -98,10 +99,21 @@ export class ProviderFileManager {
 		this.#factories = factories;
 	}
 
-	async decorateContext(context: Context, model: Model): Promise<Context> {
+	/**
+	 * Attach provider file references to the images of one model request. Every upload goes out under `ticket`, the
+	 * ticket of that request; a request with no ticket uploads nothing and keeps its images for the next backend.
+	 */
+	async decorateContext(context: Context, model: Model, ticket: SendTicket | undefined): Promise<Context> {
 		if (!model.input.includes("image") || !contextHasImages(context)) return context;
 		const images = imageBlocks(context);
 		if (!images.some(block => !block.url && block.data.length > 0)) return context;
+		if (!ticket) {
+			logger.debug("blob-broker: request carries no send ticket; provider-file decoration skipped", {
+				provider: model.provider,
+				model: model.id,
+			});
+			return context;
+		}
 
 		let credential: string | undefined;
 		try {
@@ -154,10 +166,20 @@ export class ProviderFileManager {
 						hash,
 						() => (group.bytes ??= Buffer.from(group.blocks[0].data, "base64")),
 						group.blocks[0].mimeType,
+						ticket,
 					);
 					const reference = toProviderFileReference(handle);
 					for (const block of group.blocks) referenceByBlock.set(block, reference);
 				} catch (error) {
+					// A stale ticket refuses the model request as well: nothing was sent and nothing is cached.
+					const refusal = refusalOf(ticket);
+					if (refusal) {
+						logger.debug("blob-broker: provider-file upload refused; trying next image backend", {
+							provider: model.provider,
+							error: refusal.message,
+						});
+						return;
+					}
 					logger.warn("blob-broker: provider-file upload failed; trying next image backend", {
 						provider: model.provider,
 						error: error instanceof Error ? error.message : String(error),
@@ -209,19 +231,25 @@ export class ProviderFileManager {
 		return null;
 	}
 
+	/**
+	 * The cached handle for `contentHash`, or one upload of it. Concurrent requests for the same content share the
+	 * upload, which goes out under the ticket of the request that started it; a failed or refused upload is cached
+	 * nowhere, so the next request uploads again under its own ticket.
+	 */
 	#ensureHandle(
 		client: ProviderFileClient,
 		credential: string,
 		contentHash: string,
 		getBytes: () => Uint8Array,
 		mimeType: string,
+		ticket: SendTicket,
 	): Promise<ProviderFileHandle> {
 		const cached = this.#cache.get(client.provider, credential, contentHash);
 		if (cached) return Promise.resolve(cached);
 		const key = JSON.stringify([client.provider, hashProviderFileCredential(credential), contentHash]);
 		let pending = this.#uploads.get(key);
 		if (!pending) {
-			pending = client.upload({ bytes: getBytes(), mimeType }).then(handle => {
+			pending = client.upload({ bytes: getBytes(), mimeType }, ticket).then(handle => {
 				this.#cache.set(client.provider, credential, contentHash, handle);
 				return handle;
 			});

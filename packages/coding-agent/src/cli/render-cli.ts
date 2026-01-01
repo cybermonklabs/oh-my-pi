@@ -31,6 +31,7 @@ import { SessionManager } from "../session/session-manager";
 import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
 import { enoent } from "../session/session-storage-errors";
 import { copyTranscript } from "../session/session-transcript-tree";
+import { carriedTicketStreamFn } from "../session/provider-send";
 
 export interface RenderCommandArgs {
 	/** Session file path or id prefix; default: most recent session for cwd. */
@@ -181,7 +182,11 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 		if (!model) throw new Error("No models available in the bundled catalog");
 
 		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: [], tools: [], messages: [] } }),
+			// The render never prompts; a request would need the ticket the session's own stream carries.
+			agent: new Agent({
+				initialState: { model, systemPrompt: [], tools: [], messages: [] },
+				streamFn: carriedTicketStreamFn,
+			}),
 			sessionManager,
 			settings,
 			modelRegistry,

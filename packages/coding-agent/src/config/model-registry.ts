@@ -5262,8 +5262,14 @@ export class ModelRegistry {
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
-			registerCustomApi(config.api, streamSimple, sourceId, (model, context, options) =>
-				streamSimple(model, context, options as SimpleStreamOptions),
+			// pi-ai reads the request's hold in the step that calls `streamSimple`; an extension that reads it at its
+			// own wire says so, and pi-ai records that (`CustomApiOptions.readsDispatchHoldAtWire`).
+			registerCustomApi(
+				config.api,
+				streamSimple,
+				sourceId,
+				(model, context, options) => streamSimple(model, context, options as SimpleStreamOptions),
+				{ readsDispatchHoldAtWire: config.readsDispatchHoldAtWire === true },
 			);
 		}
 
@@ -5842,6 +5848,8 @@ export interface ProviderConfigInput {
 	apiKey?: string;
 	api?: Api;
 	streamSimple?: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
+	/** Whether `streamSimple` reads the dispatch hold at its own wire (`CustomApiOptions.readsDispatchHoldAtWire`). */
+	readsDispatchHoldAtWire?: boolean;
 	headers?: Record<string, string>;
 	compat?: ModelSpec<Api>["compat"];
 	remoteCompaction?: RemoteCompactionConfig<Api>;

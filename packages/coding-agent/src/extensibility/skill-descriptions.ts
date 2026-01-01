@@ -3,8 +3,7 @@ import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentTelemetry, agentPauseGate, instrumentedCompleteSimple } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import type { Api, Model } from "@oh-my-pi/pi-ai";
 import {
 	getAgentDir,
 	getSkillDescriptionsDbPath,
@@ -22,10 +21,11 @@ import {
 	resolveRoleSelection,
 } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
-import { CostCapError, type CostGateApi } from "../session/cost-gate";
+import type { CostGateApi } from "../session/cost-gate";
 import compressDescriptionPrompt from "../prompts/skills/compress-description.md" with { type: "text" };
 import { Semaphore } from "../task/parallel";
 import type { Skill } from "./skills";
+import { noConversation, ticketedCompleteImpl, withSendGates } from "../session/provider-send";
 
 const MAX_PREVIEW_CHARS = 100;
 // A sentence or word cut shorter than this discards too much; cut at the budget instead.
@@ -105,48 +105,38 @@ export function createSkillDescriptionCompressor(
 			// The 30 s budget bounds the model, not a human's `/pause`: wait a pause
 			// out before arming it.
 			await agentPauseGate.dispatchHold()();
-			const gate = options.getCostGate?.();
-			gate?.admit();
-			// A refusal inside a provider's retry loop aborts the request, so no retry
-			// layer (`fetchWithRetry`, SDK clients) treats it as a transient network error.
-			const refused = new AbortController();
-			const refuseAttempt = (): void => {
-				const refusal = gate?.check();
-				if (!refusal) return;
-				const error = new CostCapError(refusal);
-				refused.abort(error);
-				throw error;
-			};
-			const signal = AbortSignal.any([AbortSignal.timeout(30_000), refused.signal]);
-			const beforeDispatch = agentPauseGate.dispatchHold(signal, gate ? refuseAttempt : undefined);
-			let response: AssistantMessage;
-			try {
-				response = await instrumentedCompleteSimple(
-					model,
-					{
-						messages: [{ role: "user", content: request, timestamp: Date.now() }],
-					},
-					{
-						apiKey: registry.resolver(model, options.sessionId),
-						sessionId: options.sessionId,
-						maxTokens: 1024,
-						disableReasoning: true,
-						temperature: 0,
-						signal,
-						// Held at the provider boundary too. A pause engaged once the
-						// budget runs can still expire it; that compression fails and
-						// is retried at the next prompt render, like any failed one.
-						beforeDispatch,
-						fetch: gate ? transportFetch(model, undefined, beforeDispatch) : undefined,
-						onAttempt: message => gate?.record(message.usage.cost.total),
-					},
-					{ telemetry: options.getTelemetry?.(), oneshotKind: "skill_description" },
-				);
-			} catch (error) {
-				if (refused.signal.aborted) throw refused.signal.reason;
-				throw error;
-			}
-			if (refused.signal.aborted) throw refused.signal.reason;
+			const signal = AbortSignal.timeout(30_000);
+			// The send point puts each attempt under the session tree's gates, which `getCostGate` and `settings`
+			// name (a compression may run while the session is still being built, outside its model-call scope):
+			// a cost gate at its cap refuses the attempt, one that waited for a provider slot included, and each
+			// attempt's cost is added to the gate.
+			const response = await withSendGates(
+				{ costGate: () => options.getCostGate?.(), settings: () => settings },
+				() =>
+					instrumentedCompleteSimple(
+						model,
+						{
+							messages: [{ role: "user", content: request, timestamp: Date.now() }],
+						},
+						{
+							apiKey: registry.resolver(model, options.sessionId),
+							sessionId: options.sessionId,
+							maxTokens: 1024,
+							disableReasoning: true,
+							temperature: 0,
+							signal,
+							// Held at the provider boundary too. A pause engaged once the
+							// budget runs can still expire it; that compression fails and
+							// is retried at the next prompt render, like any failed one.
+							beforeDispatch: agentPauseGate.dispatchHold(signal),
+						},
+						{
+							telemetry: options.getTelemetry?.(),
+							oneshotKind: "skill_description",
+							completeImpl: ticketedCompleteImpl(noConversation("skill-description")),
+						},
+					),
+			);
 			if (response.stopReason === "length") {
 				throw new SkillDescriptionLengthError("Model stopped: length");
 			}

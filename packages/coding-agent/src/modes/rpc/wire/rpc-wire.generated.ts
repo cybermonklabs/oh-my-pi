@@ -598,6 +598,8 @@ export interface ThinkingLevelCycleResult {
 
 export interface CancellationResult {
 	cancelled: boolean;
+	/** Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else. */
+	failuresAfterCommit?: string[];
 }
 
 /** `open_session` outcome; `resumed` is false when a fresh session was started. */
@@ -606,6 +608,8 @@ export interface OpenSessionResult {
 	resumed: boolean;
 	sessionId: string;
 	sessionFile?: string;
+	/** Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else. */
+	failuresAfterCommit?: string[];
 }
 
 export interface RemoveQueuedMessageResult {
@@ -644,6 +648,8 @@ export interface BranchMessage {
 export interface BranchResult {
 	text: string;
 	cancelled: boolean;
+	/** Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else. */
+	failuresAfterCommit?: string[];
 }
 
 export interface NavigateTreeResult {
@@ -652,6 +658,8 @@ export interface NavigateTreeResult {
 	aborted?: boolean;
 	/** The target was a user message: its text, for the editor; the leaf moved to its parent. */
 	editorText?: string;
+	/** Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else. */
+	failuresAfterCommit?: string[];
 }
 
 export interface TokenUsage {
@@ -802,6 +810,8 @@ export interface LogoutAccount {
 
 export interface HandoffResult {
 	savedPath?: string;
+	/** Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else. */
+	failuresAfterCommit?: string[];
 }
 
 /** `agentInvoked: false` means the prompt completed locally and no `prompt_result` follows. */

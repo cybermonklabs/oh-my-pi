@@ -36,6 +36,9 @@ export class RpcDictationBridge {
 				settings: current.settings,
 				registry: current.modelRegistry,
 				getSessionId: () => current.sessionId,
+				costGate: () => current.costGate,
+				ledger: current.sessionManager,
+				getCostGate: () => current.costGate,
 			}),
 	) {
 		this.#session = session;

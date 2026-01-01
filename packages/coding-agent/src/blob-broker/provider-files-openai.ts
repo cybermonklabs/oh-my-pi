@@ -1,5 +1,6 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveOpenAIVendorBaseUrl } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
+import { type SendTicket, type SendTarget, ticketedFetch } from "../session/provider-send";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -59,6 +60,9 @@ function fileName(request: ProviderFileUploadRequest): string {
 	return preferred && preferred !== "." && preferred !== ".." ? preferred : "image";
 }
 
+/** What each Files API request of this client is to the send point ({@link SendTarget}). */
+const UPLOAD_TARGET: SendTarget = { noModel: "provider-file", provider: "openai" };
+
 /**
  * Create an OpenAI Files API client for an official OpenAI Responses model.
  *
@@ -78,7 +82,7 @@ export function createOpenAIFileClient(
 
 	return {
 		provider: "openai",
-		async upload(uploadRequest: ProviderFileUploadRequest): Promise<ProviderFileHandle> {
+		async upload(uploadRequest: ProviderFileUploadRequest, ticket: SendTicket): Promise<ProviderFileHandle> {
 			const form = new FormData();
 			form.append("purpose", "vision");
 			form.append(
@@ -89,7 +93,13 @@ export function createOpenAIFileClient(
 
 			let response: Response;
 			try {
-				response = await request(OPENAI_FILES_URL, {
+				// `NO_MODEL_SENDS["provider-file"]`: a Files API upload runs no model, so the send point reads no cooldown
+				// for it; it takes OpenAI's in-flight slot, and meets the ticket, `/pause` and the cost gate.
+				response = await ticketedFetch(
+					ticket,
+					request,
+					UPLOAD_TARGET,
+				)(OPENAI_FILES_URL, {
 					method: "POST",
 					headers: { Authorization: authorization },
 					body: form,
@@ -124,14 +134,19 @@ export function createOpenAIFileClient(
 				},
 			};
 		},
-		async delete(handle: ProviderFileHandle): Promise<void> {
+		async delete(handle: ProviderFileHandle, ticket: SendTicket): Promise<void> {
 			if (handle.provider !== "openai" || typeof handle.id !== "string" || handle.id.trim().length === 0) {
 				throw new Error("Cannot delete an invalid OpenAI file handle");
 			}
 
 			let response: Response;
 			try {
-				response = await request(`${OPENAI_FILES_URL}/${encodeURIComponent(handle.id)}`, {
+				// No model, as the upload above.
+				response = await ticketedFetch(
+					ticket,
+					request,
+					UPLOAD_TARGET,
+				)(`${OPENAI_FILES_URL}/${encodeURIComponent(handle.id)}`, {
 					method: "DELETE",
 					headers: { Authorization: authorization },
 				});

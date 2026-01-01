@@ -661,7 +661,10 @@ describe("terminal maintenance record release", () => {
 		await waitUntil(journalHas("replay-parked-132"), "the parked prompt");
 		await session.waitForIdle();
 
-		expect(t.showError).toHaveBeenCalledWith("Handoff failed: replay failed");
+		// The replay runs after the handoff published its compaction: its failure is a failure after the commit.
+		expect(t.showError).toHaveBeenCalledWith(
+			"Handed off the session, but finishing the handoff failed: replay failed",
+		);
 		expect(t.editor).toEqual(["replay-batch-131"]);
 		expect(session.currentManualPass).toBeUndefined();
 		expect(models.calls).toHaveLength(1);

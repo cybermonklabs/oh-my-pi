@@ -890,6 +890,9 @@ export class CacheWarmer {
 			replayOptions.thinkingBudgets = thinkingBudgets;
 		}
 		try {
+			// The armed options carry the ticket the session's request builder issued for the request they replay, and
+			// the session's stream sends with it: the send point checks it as the last step before the replay leaves.
+			// A replay of the request before a committed transition is never sent: it is refused there, and dropped.
 			stream = await this.#deps.stream(run.model, run.context, replayOptions);
 		} catch {
 			return undefined;

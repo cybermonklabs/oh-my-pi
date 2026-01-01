@@ -269,7 +269,8 @@ describe("ImageUrlService", () => {
 		const service = makeService();
 		const context = makeContext();
 
-		const decorated = await service.decorateContext(context, anthropicModel);
+		// URL destinations only: no provider file is uploaded, so no request ticket is needed.
+		const decorated = await service.decorateContext(context, anthropicModel, undefined);
 		expect(decorated).not.toBe(context);
 		const [user, toolResult] = decorated.messages;
 		if (user.role !== "user" || typeof user.content === "string") throw new Error("unexpected shape");
@@ -283,7 +284,7 @@ describe("ImageUrlService", () => {
 		expect(toolImage.url).toMatch(/\.jpg$/);
 
 		// Same bytes on the next turn resolve to the same url.
-		const again = await service.decorateContext(makeContext(), anthropicModel);
+		const again = await service.decorateContext(makeContext(), anthropicModel, undefined);
 		const againUser = again.messages[0];
 		if (againUser.role !== "user" || typeof againUser.content === "string") throw new Error("unexpected shape");
 		const againImage = againUser.content[1];
@@ -291,10 +292,10 @@ describe("ImageUrlService", () => {
 		expect(againImage.url).toBe(image.url);
 
 		// Non-fetching API: untouched context, by reference.
-		expect(await service.decorateContext(context, makeModel("ollama-chat", "ollama"))).toBe(context);
+		expect(await service.decorateContext(context, makeModel("ollama-chat", "ollama"), undefined)).toBe(context);
 
 		service.quarantine("anthropic", "test");
-		expect(await service.decorateContext(context, anthropicModel)).toBe(context);
+		expect(await service.decorateContext(context, anthropicModel, undefined)).toBe(context);
 	});
 
 	it("serves lazy snapcompact frames on fetch and materializes them for inline retries", async () => {
@@ -480,7 +481,7 @@ describe("wrapStreamFnWithBlobUrlFallback", () => {
 		};
 		const wrapped = wrapStreamFnWithBlobUrlFallback(base as never, () => service);
 
-		const decorated = await service.decorateContext(makeContext(), anthropicModel);
+		const decorated = await service.decorateContext(makeContext(), anthropicModel, undefined);
 		const stream = await wrapped(anthropicModel, decorated, undefined);
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) events.push(event);
@@ -507,7 +508,7 @@ describe("wrapStreamFnWithBlobUrlFallback", () => {
 		};
 		const wrapped = wrapStreamFnWithBlobUrlFallback(base as never, () => service);
 
-		const decorated = await service.decorateContext(makeContext(), anthropicModel);
+		const decorated = await service.decorateContext(makeContext(), anthropicModel, undefined);
 		const stream = await wrapped(anthropicModel, decorated, undefined);
 		const result = await stream.result();
 		expect(result.stopReason).toBe("error");
