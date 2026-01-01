@@ -11,6 +11,7 @@ import { storeMaskingOf } from "../secrets/session-store-mask";
 import { discoverAuthStorage } from "../sdk";
 import { SessionManager } from "../session/session-manager";
 import { reserveStructuredSubagentId, runStructuredSubagent } from "../task/structured-subagent";
+import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "../tools";
 import { EventBus } from "../utils/event-bus";
@@ -200,11 +201,7 @@ export async function createCleanseAgentRuntime(options: {
 		async followUp(worker: number, diagnostics: readonly CleanseDiagnostic[]): Promise<boolean> {
 			const agentId = workerAgentIds.get(worker);
 			if (!agentId) return false;
-			const receipt = await IrcBus.global().send({
-				from: MAIN_AGENT_ID,
-				to: agentId,
-				body: prompt.render(followUpPrompt, { diagnostics: formatDiagnostics(diagnostics) }),
-			});
+			const receipt = await sendCleanseFollowUp(agentId, diagnostics);
 			if (receipt.outcome === "failed") return false;
 			sessionManager.appendCustomEntry("cleanse_follow_up", { worker, count: diagnostics.length });
 			return true;
@@ -221,6 +218,23 @@ export async function createCleanseAgentRuntime(options: {
 			await sessionManager.close();
 		},
 	};
+}
+
+/**
+ * Steer late diagnostics into the running cleanse worker `agentId`, as `Main`. The cleanse runtime sends under that
+ * name without being any conversation of it (it has no session of its own), so the send says so
+ * (`fromInstance: null`): the bus never records whichever conversation holds `Main` as having asked.
+ */
+export function sendCleanseFollowUp(
+	agentId: string,
+	diagnostics: readonly CleanseDiagnostic[],
+): Promise<IrcDeliveryReceipt> {
+	return IrcBus.global().send({
+		from: MAIN_AGENT_ID,
+		to: agentId,
+		body: prompt.render(followUpPrompt, { diagnostics: formatDiagnostics(diagnostics) }),
+		fromInstance: null,
+	});
 }
 
 /** Defensively validate discovery-agent output into runnable checker specs, skipping invalid entries. */

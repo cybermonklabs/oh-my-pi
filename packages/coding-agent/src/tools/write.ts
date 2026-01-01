@@ -34,6 +34,7 @@ import {
 } from "@oh-my-pi/pi-utils/ar";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
 
+import { callingConversation } from "../irc/calling-conversation";
 import {
 	extractUriScheme,
 	InternalUrlRouter,
@@ -991,6 +992,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const recovered = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
 		const path = recovered.path;
 		const target = router.writeTarget(path);
+		// The conversation making a message write, read from the calling session itself before anything below (a
+		// progress callback, an await, a registry lookup) can make a conversation that took the caller's name
+		// meanwhile its sender. Any other write reads none: on a worker that read would be a call to the main thread.
+		const caller = target?.url.protocol === "agent:" ? callingConversation(this.session) : undefined;
 		const policy = target?.spec.write;
 		if (rawContent === undefined && !(target && policy?.contentOptional?.(target.url))) {
 			throw new ToolError(`content is required for ${path}.`);
@@ -1081,6 +1086,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 							signal,
 							onWriteBegin: beginWrite,
 							toolCall: { id: _toolCallId, onUpdate, context },
+							caller,
 						}),
 					);
 					// The flag tells the prewalk gate this write was not implementation work.

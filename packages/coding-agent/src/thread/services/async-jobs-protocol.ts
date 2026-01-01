@@ -15,6 +15,7 @@
  * `ASYNC_JOB_MANAGER_SHUTDOWN_REASON` to a plain sentinel and
  * {@link fromWireReason} maps it back on the receiving thread.
  */
+import type { MessageFailureOwner } from "../../async/job-manager";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import {
@@ -38,6 +39,7 @@ import {
 	type ResultClaimHolder,
 	type ResultInspection,
 	type ResultRefusal,
+	type RetireRegistrationsOptions,
 } from "../../async/job-manager";
 import type { KeptMessageFate } from "../../irc/bus";
 import type { JobWidgetBrief } from "../../job-widgets/types";
@@ -138,7 +140,7 @@ export interface WireJobFeed {
 export interface WireRegisterOptions {
 	readonly id?: string;
 	readonly ownerId?: string;
-	readonly messageFailureOwners?: readonly string[];
+	readonly messageFailureOwners?: readonly MessageFailureOwner[];
 	readonly agentId?: string;
 	readonly agentInstanceId?: string;
 	readonly ownerInstanceId?: string;
@@ -169,7 +171,10 @@ export interface WireRunContext {
 /** A worker job body as main calls it. */
 export type WireJobRun = (ctx: WireRunContext) => Promise<string | AsyncJobRunResult>;
 
-/** A worker delivery sink as main calls it; `DELIVERY_REFUSED` when it refused the result (see the job manager). */
+/**
+ * A worker delivery sink as main calls it; `DELIVERY_REFUSED` when it refused the result (see the job manager):
+ * main hands a message's failure notice it refused on to the next owner captured with it.
+ */
 export type WireDeliverySink = (
 	jobId: string,
 	text: string,
@@ -224,7 +229,11 @@ export type AsyncJobManagerProtocol = {
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
 	waitForAll: RpcMethod<[], void>;
-	registerDeliverySink: RpcMethod<[ownerId: string, sink: WireDeliverySink], WireUnsubscribe>;
+	/** `instanceCheckedBySink`: see `DeliverySinkOptions.instanceCheckedBySink`. */
+	registerDeliverySink: RpcMethod<
+		[ownerId: string, sink: WireDeliverySink, instanceCheckedBySink: boolean],
+		WireUnsubscribe
+	>;
 	/** Synchronous on main: a worker's wake turn rebinds its job before its turn goes on. */
 	rebindOwnerConversation: RpcMethod<[ref: AsyncJobRegistrationRef, binding: OwnerConversationBinding], boolean>;
 	waitForOwnerJobs: RpcMethod<
@@ -234,7 +243,15 @@ export type AsyncJobManagerProtocol = {
 	cancelAndReapOwnerJobs: RpcMethod<[ownerId: string, deadlineAt: number, reason: unknown], AsyncJobReapResult>;
 	drainDeliveries: RpcMethod<[options: { timeoutMs?: number; filter?: AsyncJobFilter } | undefined], boolean>;
 	getOwnedRegistrations: RpcMethod<[ownerId: string], AsyncJobRegistrationRef[]>;
-	retireRegistrations: RpcMethod<[refs: readonly AsyncJobRegistrationRef[], ownerId: string, reason: unknown], void>;
+	retireRegistrations: RpcMethod<
+		[
+			refs: readonly AsyncJobRegistrationRef[],
+			ownerId: string,
+			reason: unknown,
+			options: RetireRegistrationsOptions | undefined,
+		],
+		void
+	>;
 	isRegistrationRetired: RpcMethod<[registration: string | undefined], boolean>;
 	isDeliverySuppressed: RpcMethod<[jobId: string, registration?: string], boolean>;
 	isDeliveryPending: RpcMethod<[jobId: string], boolean>;

@@ -36,12 +36,13 @@ import {
 	type AsyncJobProcess,
 	type AsyncJobRegisterOptions,
 	type AsyncJobRunContext,
+	DELIVERY_REFUSED,
 	ReportCustody,
 } from "../../async/job-manager";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
 import type { ThreadId } from "../identity";
-import { registerRpcError, type RpcServe } from "../rpc";
+import { RpcClosedError, registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import {
 	ASYNC_JOB_MANAGER_KIND,
@@ -344,15 +345,31 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
 		getOwnedRegistrations: (manager, ownerId) => manager.getOwnedRegistrations(ownerId),
-		retireRegistrations: (manager, refs, ownerId, reason) =>
-			manager.retireRegistrations(refs, ownerId, fromWireReason(reason)),
+		retireRegistrations: (manager, refs, ownerId, reason, options) =>
+			manager.retireRegistrations(refs, ownerId, fromWireReason(reason), options),
 		isRegistrationRetired: (manager, registration) => manager.isRegistrationRetired(registration),
 		waitForAll: manager => manager.waitForAll(),
-		registerDeliverySink: (manager, ownerId, sink) =>
+		registerDeliverySink: (manager, ownerId, sink, instanceCheckedBySink) =>
 			cleanups.track(
 				threadId,
-				manager.registerDeliverySink(ownerId, (jobId, text, job) =>
-					sink(jobId, text, job ? toJobWire(job) : undefined),
+				manager.registerDeliverySink(
+					ownerId,
+					async (jobId, text, job) => {
+						try {
+							return await sink(jobId, text, job ? toJobWire(job) : undefined);
+						} catch (error) {
+							if (!(error instanceof RpcClosedError) || job?.type !== "message") throw error;
+							// The worker's link closed before its sink returned a receipt. The worker's injection takes the
+							// result's claim on this row (`delivered`) as it puts the notice in its transcript: with that
+							// claim the notice is the worker's, and nobody else gets it. Without it, the notice goes back
+							// as refused, as a closing session's sink refuses a notice it did not put in its transcript,
+							// and on to the next owner captured with it, whatever the retention.
+							return manager.resultClaimHolder(jobId, job.registration) === "delivered"
+								? undefined
+								: DELIVERY_REFUSED;
+						}
+					},
+					instanceCheckedBySink ? { instanceCheckedBySink: true } : undefined,
 				),
 			),
 		rebindOwnerConversation: (manager, ref, binding) => manager.rebindOwnerConversation(ref, binding),

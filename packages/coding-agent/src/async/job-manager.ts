@@ -182,7 +182,8 @@ export interface AsyncJob {
 	/**
 	 * Session-instance id of the owner conversation this job's result is for (`session/session-instance.ts`):
 	 * only a delivery sink registered with that instance takes it ({@link DeliverySinkOptions.instanceId}), never
-	 * a newer holder of the owner's name. Unset, the owner's name decides.
+	 * a newer holder of the owner's name. Unset, the owner's name decides. A message job's failure notice handed to
+	 * one of its failure owners goes by that owner's name: the binding is the sender's name's.
 	 */
 	ownerInstanceId?: string;
 	/**
@@ -255,15 +256,30 @@ export interface AsyncJobProcess {
 
 /**
  * What a delivery sink returns when it did not take the result because the conversation it delivers into is not the
- * one the result is for (a worker's sink checks that on its own thread, where its conversation is known). That sink
- * has sent the result to the owner's name by IRC, marked ({@link reportUndeliveredOwnerResult}), under the result's
- * claim, as the job manager sends a result it refuses itself. The job manager neither counts it delivered nor tries
- * the sink again.
+ * one the result is for (a worker's sink checks that on its own thread, where its conversation is known). For a
+ * result that is no message, that sink has sent it to the owner's name by IRC, marked
+ * ({@link reportUndeliveredOwnerResult}), under the result's claim, as the job manager sends a result it refuses
+ * itself. The job manager neither counts it delivered nor tries the sink again. A message's failure notice it
+ * refuses goes on to the next owner captured with it. A session's sink also refuses a message's notice it did not
+ * put in its transcript because the session closed, or began another conversation, first; a claim its injection
+ * took on the notice goes back with the refusal.
  */
 export const DELIVERY_REFUSED = "refused";
 
-/** What a delivery sink returns: nothing once it took the result, or {@link DELIVERY_REFUSED}. */
-export type AsyncJobDeliveryOutcome = void | typeof DELIVERY_REFUSED;
+/**
+ * What a delivery sink returns when it put nothing in its conversation because the result's push was suppressed when
+ * it looked ({@link AsyncJobManagerApi.isDeliverySuppressed}): acknowledged, silent, or watched by a live `wait`. The
+ * job manager counts no delivery for a push a watch alone suppressed: the result stays owed until the wait takes it,
+ * or the watch ends and the push goes again ({@link AsyncJobManagerApi.unwatchJobs}). An acknowledged push was taken
+ * by whoever acknowledged it.
+ */
+export const DELIVERY_WITHHELD = "withheld";
+
+/**
+ * What a delivery sink returns: nothing once it took the result, {@link DELIVERY_REFUSED}, or
+ * {@link DELIVERY_WITHHELD}.
+ */
+export type AsyncJobDeliveryOutcome = void | typeof DELIVERY_REFUSED | typeof DELIVERY_WITHHELD;
 
 /** Delivery callback for a settled job's result text. */
 export type AsyncJobDeliverySink = (
@@ -277,10 +293,24 @@ export interface DeliverySinkOptions {
 	/** The session-instance id of the conversation the sink delivers into now (read at each delivery). */
 	instanceId?: () => string | undefined;
 	/**
+	 * The sink reads the conversation it delivers into itself, on its own thread (a worker's sink, whose session
+	 * this thread cannot read): it takes a job bound to an owner instance here, and returns {@link DELIVERY_REFUSED}
+	 * there for one bound to another instance.
+	 */
+	instanceCheckedBySink?: true;
+	/**
 	 * Whether that conversation still holds the turn that asked at entry `entryId` ({@link OwnerConversation.entryId}):
 	 * false once a leaf move left that turn off its branch, and its asker with it. Read at each delivery.
 	 */
 	holdsEntry?: (entryId: string) => boolean;
+	/**
+	 * While that conversation is in a transition to another one that can still roll back (a switch before its
+	 * commit): a promise that settles once the transition ends, by its commit or its rollback; otherwise undefined.
+	 * A message's notice bound to that conversation has neither stayed nor left meanwhile: the manager waits for the
+	 * end before it hands the notice to this sink or to the next owner, and a sink that checks the conversation on its
+	 * own thread waits for it before it checks.
+	 */
+	transitionEnd?: () => Promise<void> | undefined;
 }
 
 /** Options of an already-settled job's delivery (`publishCompleted`). */
@@ -312,14 +342,17 @@ export const NO_OWNER_CONVERSATION = "no-owner-conversation";
 /**
  * Whether a sink that delivers into the conversation `sink` names may take `job`: a job bound to an owner instance
  * goes to that instance only, and, when its binding names the entries the conversation asked at, only while that
- * conversation still holds a turn that asked at one of them ({@link holdsAnAsk}). A sink that names no instance takes
- * it (its own side checks, if any).
+ * conversation still holds a turn that asked at one of them ({@link holdsAnAsk}). A sink that names no instance never
+ * takes a job bound to one; a job bound to no conversation ({@link NO_OWNER_CONVERSATION}) goes only to such a sink.
+ * A sink that checks the conversation itself takes it here, and refuses it on its own thread
+ * ({@link DeliverySinkOptions.instanceCheckedBySink}).
  */
 export function sinkTakesJob(
 	job: Pick<AsyncJob, "ownerInstanceId" | "ownerConversation"> | undefined,
 	sink: DeliverySinkOptions | undefined,
 ): boolean {
-	if (job?.ownerInstanceId === undefined || sink?.instanceId === undefined) return true;
+	if (job?.ownerInstanceId === undefined || sink?.instanceCheckedBySink) return true;
+	if (sink?.instanceId === undefined) return job.ownerInstanceId === NO_OWNER_CONVERSATION;
 	if (sink.instanceId() !== job.ownerInstanceId) return false;
 	return holdsAnAsk(job.ownerConversation, sink.holdsEntry);
 }
@@ -650,9 +683,21 @@ export interface AsyncJobManagerOptions {
 	consumedResultEvictionMs?: number;
 }
 
+/**
+ * An ancestor that may take a message's failure notice, with the session instance its name must still deliver into.
+ * One recorded while it was changing conversation (`changing`) names no instance, and takes no notice.
+ */
+export interface MessageFailureOwner {
+	readonly id: string;
+	readonly instanceId?: string;
+	readonly changing?: true;
+}
+
 interface MessageDeliveryOwner {
 	ownerId: string;
 	sink: AsyncJobDeliverySink;
+	/** The conversation the owner's sink must still deliver into ({@link sinkTakesJob}). */
+	instanceId?: string;
 }
 
 interface AsyncJobDelivery {
@@ -723,7 +768,7 @@ export interface AsyncJobRegisterOptions {
 	ownerInstanceId?: string;
 	/** See {@link AsyncJob.ownerConversation}. */
 	ownerConversation?: OwnerConversation;
-	messageFailureOwners?: readonly string[];
+	messageFailureOwners?: readonly MessageFailureOwner[];
 	/** Registry id of the subagent this job runs; see {@link AsyncJob.agentId}. */
 	agentId?: string;
 	/** See {@link AsyncJob.agentInstanceId}. */
@@ -764,6 +809,17 @@ export interface AsyncJobCancelFilter extends AsyncJobFilter {
 export interface AsyncJobRegistrationRef {
 	id: string;
 	registration: string;
+}
+
+/** Options of {@link AsyncJobManagerApi.retireRegistrations}. */
+export interface RetireRegistrationsOptions {
+	/**
+	 * Hand each message's failure notice among the refs that the owner still holds to the next owner captured with it,
+	 * as a cancel for the owner does ({@link AsyncJobManagerApi.cancelAll}), and retire only the rest. A transition that
+	 * leaves the owner's conversation with no such cancel passes it (a switch, which retires exactly the work it
+	 * captured): a notice nobody took goes on, never with the conversation left.
+	 */
+	handOnNotices?: boolean;
 }
 
 /** A settled result's row: its id, and the registration that made it when the caller knows it. */
@@ -924,9 +980,15 @@ export interface AsyncJobManagerApi {
 	 * deliveries of the retired registrations. No sink is called for a retired registration's result
 	 * after this; a call already in progress (its receipt parked with the owner, which checks
 	 * {@link isRegistrationRetired}) is never retried. A row or delivery of another registration under
-	 * the same id is not touched.
+	 * the same id is not touched. With `options.handOnNotices`, the message notices among `refs` go on
+	 * first and are not retired ({@link RetireRegistrationsOptions}).
 	 */
-	retireRegistrations(refs: readonly AsyncJobRegistrationRef[], ownerId: string, reason?: unknown): void;
+	retireRegistrations(
+		refs: readonly AsyncJobRegistrationRef[],
+		ownerId: string,
+		reason?: unknown,
+		options?: RetireRegistrationsOptions,
+	): void;
 	/**
 	 * Whether {@link retireRegistrations} retired `registration`, for as long as a row or a queued or in-flight
 	 * delivery still carries it (a parked receipt checks it then). Once none does, nothing can bring the
@@ -1077,7 +1139,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #retiredRegistrations = new Set<string>();
 	#nextAutoId = 1;
 	readonly #deliverySinks = new Map<string, AsyncJobDeliverySink>();
-	/** The conversation each sink delivers into, for sinks registered naming one ({@link DeliverySinkOptions}). */
+	/** The conversation each sink delivers into, or that it checks itself ({@link DeliverySinkOptions}). */
 	readonly #sinkConversations = new WeakMap<AsyncJobDeliverySink, DeliverySinkOptions>();
 	readonly #messageOwners = new WeakMap<AsyncJob, readonly MessageDeliveryOwner[]>();
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
@@ -1210,9 +1272,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		};
 		if (type === "message" && options?.ownerId !== undefined) {
 			const owners: MessageDeliveryOwner[] = [];
-			for (const ownerId of new Set([options.ownerId, ...(options.messageFailureOwners ?? [])])) {
+			const seen = new Set<string>();
+			const sender = { id: options.ownerId, instanceId: options.ownerInstanceId };
+			// An ancestor recorded while it was changing conversation names none the notice could be bound to.
+			const ancestors = (options.messageFailureOwners ?? []).filter(owner => owner.instanceId !== undefined);
+			for (const { id: ownerId, instanceId } of [sender, ...ancestors]) {
+				if (seen.has(ownerId)) continue;
+				seen.add(ownerId);
 				const sink = this.#deliverySinks.get(ownerId);
-				if (sink) owners.push({ ownerId, sink });
+				if (sink) owners.push({ ownerId, sink, ...(instanceId !== undefined ? { instanceId } : {}) });
 			}
 			this.#messageOwners.set(job, owners);
 		}
@@ -1462,8 +1530,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Stop watching jobs. Settled jobs whose delivery was skipped while watched and not consumed are re-enqueued: a
-	 * completion, a failure, and a cancellation the job's own run reported ({@link AsyncJob.cancelledByRun}). A
+	 * Stop watching jobs. Settled jobs whose delivery was skipped while watched and not consumed are re-enqueued, also
+	 * one whose attempt a sink withheld for the watch ({@link DELIVERY_WITHHELD}): a completion, a failure, and a
+	 * cancellation the job's own run reported ({@link AsyncJob.cancelledByRun}). A
 	 * cancellation the owner asked for stays silent, as it does when nothing watched the job. An eviction the watch
 	 * held runs then ({@link #evictionsAfterWatch}), after the re-enqueue, so a result the wait left keeps its delivery.
 	 */
@@ -1493,12 +1562,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return removed;
 	}
 
+	/**
+	 * Record that the caller took these jobs' results (a wait or a consume). Drops their queued deliveries. The
+	 * acknowledgement outlives the row's eviction: the result an attempt in flight keeps then carries it
+	 * ({@link EvictedResult}), so a sink that refuses that attempt hands it to no other owner (`#refuseDelivery`).
+	 */
 	acknowledgeDeliveries(jobIds: string[]): number {
 		const uniqueJobIds = Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
-		if (uniqueJobIds.length === 0) return 0;
-
 		for (const jobId of uniqueJobIds) {
-			this.#suppressedDeliveries.add(jobId);
 			// The id's acknowledgement speaks for the row under it. With none, it speaks for the results its pending
 			// deliveries still carry (a row retention evicted): a later job that takes the id has marks of its own.
 			if (this.#jobs.has(jobId)) continue;
@@ -1506,6 +1577,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				if (delivery.jobId === jobId && delivery.evicted) delivery.evicted.acknowledged = true;
 			}
 		}
+		return this.#suppressDeliveries(uniqueJobIds);
+	}
+
+	/**
+	 * Suppress `jobIds` and drop their queued deliveries. Eviction takes this step alone, and it is no
+	 * acknowledgement: the result an attempt in flight keeps once the row goes carries only the acknowledgement the
+	 * row had before ({@link evictCompletedJobs}), so a notice nobody took still goes on along its route when a sink
+	 * refuses it after the eviction.
+	 */
+	#suppressDeliveries(jobIds: readonly string[]): number {
+		if (jobIds.length === 0) return 0;
+		for (const jobId of jobIds) this.#suppressedDeliveries.add(jobId);
 
 		const before = this.#deliveries.length;
 		this.#deliveries.splice(
@@ -1547,6 +1630,21 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	isJobResultConsumed(jobId: string): boolean {
 		const held = this.#claims.get(jobId);
 		return held !== undefined && held.holder !== "reporting";
+	}
+
+	/**
+	 * Whether a claim that holds for good is on `job`'s own result: by its id while the row is live, else on the result
+	 * a delivery kept when an eviction took the row ({@link #claimOf}). The claim a session's injection takes as it
+	 * builds the message (`delivered`) holds for good only once the result is in the transcript, which its attempt
+	 * learns when the sink returns: while an attempt of `job`'s own delivery is in flight, that claim is not yet held.
+	 * A dispose then hands the notice on, and the attempt decides: a sink that took it keeps the claim, and one that
+	 * refused it hands the claim back and sends the notice on along the new route.
+	 */
+	#isResultConsumed(job: AsyncJob): boolean {
+		const held = this.#claimOf({ id: job.id, registration: job.registration });
+		if (held === undefined || held.holder === "reporting") return false;
+		if (held.holder !== "delivered") return true;
+		return !this.#inFlightDeliveries.some(delivery => this.#isDeliveryOf(delivery, job));
 	}
 
 	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim {
@@ -1731,6 +1829,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * and which job keeps its result. The message carries no result, so the owner gets it once, from the row. A row
 	 * retention evicted while the report was out comes back for the owner the notice sends to it ({@link
 	 * #restoreLostReportRow}); the warning and the notice go either way, and say which it was.
+	 *
+	 * The notice follows the result: it names the owner of the row it promises, read as the notice is made, not the
+	 * owner the claim recorded. A retirement that hands the sender's notices on gives the row to the next owner
+	 * while the report is out ({@link #handoffMessageJobs}), and a `wait` of the owner the claim recorded would not
+	 * find that row. The recorded names answer for a result whose row is gone.
 	 */
 	#reportLost(ref: AsyncJobResultRef, custody: ReportCustody, cause: LostReportCause, report: LostReportTarget): void {
 		const held = this.#claimOf(ref);
@@ -1740,6 +1843,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.settleResultClaim(ref, false);
 		const job = this.#restoreLostReportRow(ref);
 		if (job) lostReportRows.add(job);
+		const ownerId = job?.ownerId ?? report.ownerId;
+		const ownerConversation = job ? job.ownerConversation : report.ownerConversation;
 		logger.warn(
 			job
 				? "Unconfirmed owner report lost; the job row keeps the result"
@@ -1747,12 +1852,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			{
 				jobId: report.jobId,
 				from: report.agentId,
-				to: report.ownerId,
+				to: ownerId,
 				cause,
 			},
 		);
-		if (report.ownerId !== undefined && report.agentId !== undefined) {
-			sendLostOwnerReportNotice(report.agentId, report.ownerId, report.jobId, report.ownerConversation, {
+		if (ownerId !== undefined && report.agentId !== undefined) {
+			sendLostOwnerReportNotice(report.agentId, ownerId, report.jobId, ownerConversation, {
 				resultGone: job === undefined,
 				// A notice holds the result only while it waits to be read: the read itself, a refusal no mailbox
 				// kept, and a kept copy dropped unread all end the wait and the hold with it ({@link
@@ -1858,31 +1963,80 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#cancelJobs(filter, reason);
 	}
 
-	#handoffMessageJobs(ownerId: string): void {
-		for (const job of this.#jobs.values()) {
-			if (job.ownerId !== ownerId || (job.status !== "running" && job.status !== "failed")) continue;
+	/**
+	 * A cancel for `ownerId` (a dispose, `/new`, a branch, a context reset) hands each message notice the owner still
+	 * holds to the next owner captured with it, so the retirement that follows the cancel does not take it. The notices
+	 * are on the owner's live rows, and on the rows an eviction (retention, zero retention, or an explicit one) took
+	 * while a delivery of theirs was queued or in flight, which that delivery keeps ({@link EvictedResult}). A row
+	 * goes on as the object itself, never a copy: its result is held beside it ({@link rowResults}), keyed by the row,
+	 * and the next owner's sink and claim read it there. A consumed notice stays. A notice whose push was acknowledged,
+	 * or whose registration was retired, goes on too, and the delivery drops it there as it would have dropped it at
+	 * the owner ({@link #isDeliveryDropped}). With `registrations`, only the notices of those registrations go on (a
+	 * switch's retirement of the work it captured, {@link RetireRegistrationsOptions.handOnNotices}). Returns the
+	 * registrations of the notices that went on: handed on here, or, among `registrations`, held by another owner
+	 * already, as a sink of this owner refused it meanwhile.
+	 */
+	#handoffMessageJobs(ownerId: string, registrations?: ReadonlySet<string>): Set<string> {
+		const handed = new Set<string>();
+		const rows = new Set(this.#jobs.values());
+		for (const delivery of [...this.#deliveries, ...this.#inFlightDeliveries]) {
+			if (delivery.evicted) rows.add(delivery.evicted.row);
+		}
+		for (const job of rows) {
+			if (job.status !== "running" && job.status !== "failed") continue;
+			if (registrations && (job.registration === undefined || !registrations.has(job.registration))) continue;
 			const owners = this.#messageOwners.get(job);
 			if (!owners) continue;
-			const remaining = owners.slice(owners.findIndex(owner => owner.ownerId === ownerId) + 1);
-			const fallback = this.#liveMessageOwner(remaining);
-			if (!fallback) continue;
-			// A notice whose attempt already started remains bound to that sink.
-			if (this.isJobResultConsumed(job.id) || this.#deliveryOf(this.#inFlightDeliveries, job) !== undefined) {
+			if (job.ownerId !== ownerId) {
+				if (registrations && job.registration !== undefined) handed.add(job.registration);
 				continue;
 			}
-			job.ownerId = fallback.ownerId;
+			const remaining = owners.slice(owners.findIndex(owner => owner.ownerId === ownerId) + 1);
+			const fallback = this.#liveMessageOwner(remaining);
+			if (!fallback || this.#isResultConsumed(job)) continue;
+			this.#handMessageJob(job, fallback);
 			const route = remaining.slice(remaining.indexOf(fallback));
 			this.#messageOwners.set(job, route);
-			for (const delivery of this.#deliveries) {
+			if (job.registration !== undefined) handed.add(job.registration);
+			// A notice whose attempt already started stays with that attempt's sink, which can still take it; it is
+			// the fallback's now, so the retirement that follows the owner's cancel (a dispose, `/new`, a branch) does
+			// not take it, and a sink that refuses it sends it on along the new route (`#refuseDelivery`).
+			for (const delivery of [...this.#deliveries, ...this.#inFlightDeliveries]) {
 				if (!this.#isDeliveryOf(delivery, job)) continue;
-				delivery.ownerId = fallback.ownerId;
+				this.#handMessageJob(delivery, fallback);
 				delivery.messageOwners = route;
 			}
 		}
+		return handed;
 	}
 
+	/**
+	 * Give a message job's notice (its row or a queued delivery of it) to `owner`, bound to the owner's conversation:
+	 * the sender's ({@link AsyncJob.ownerInstanceId}), or the one a failure owner held when it was recorded.
+	 */
+	#handMessageJob(target: { ownerId?: string; ownerInstanceId?: string }, owner: MessageDeliveryOwner): void {
+		if (target.ownerId === owner.ownerId) return;
+		target.ownerId = owner.ownerId;
+		if (owner.instanceId === undefined) delete target.ownerInstanceId;
+		else target.ownerInstanceId = owner.instanceId;
+	}
+
+	/**
+	 * The first of a message's notice owners whose sink is still the one recorded and takes the notice: not the
+	 * sender's name once its sink delivers into another conversation than the sender's. An owner whose session is in a
+	 * transition that can still roll back ({@link DeliverySinkOptions.transitionEnd}) counts too: the id it holds then
+	 * is the one the transition started, so whether its conversation keeps the notice is decided only at the end, and
+	 * the notice is not handed past it meanwhile. An attempt for it waits for that end ({@link #deliverAfterTransition}).
+	 */
 	#liveMessageOwner(owners: readonly MessageDeliveryOwner[] | undefined): MessageDeliveryOwner | undefined {
-		return owners?.find(owner => this.#deliverySinks.get(owner.ownerId) === owner.sink);
+		return owners?.find(owner => {
+			if (this.#deliverySinks.get(owner.ownerId) !== owner.sink) return false;
+			const conversation = this.#sinkConversations.get(owner.sink);
+			return (
+				sinkTakesJob({ ownerInstanceId: owner.instanceId }, conversation) ||
+				conversation?.transitionEnd?.() !== undefined
+			);
+		});
 	}
 
 	getOwnedRegistrations(ownerId: string): AsyncJobRegistrationRef[] {
@@ -1907,11 +2061,21 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return [...refs.values()];
 	}
 
-	retireRegistrations(refs: readonly AsyncJobRegistrationRef[], ownerId: string, reason?: unknown): void {
+	retireRegistrations(
+		refs: readonly AsyncJobRegistrationRef[],
+		ownerId: string,
+		reason?: unknown,
+		options?: RetireRegistrationsOptions,
+	): void {
+		// The notices a transition hands on are the next owner's now: their registrations are not retired.
+		const handed = options?.handOnNotices
+			? this.#handoffMessageJobs(ownerId, new Set(refs.map(ref => ref.registration)))
+			: undefined;
+		const retired = handed ? refs.filter(ref => !handed.has(ref.registration)) : refs;
 		// Marked before anything below runs: an abort listener, a delivery that settles or retries, or a
 		// result that lands while the rows are cancelled finds its registration already retired.
-		for (const ref of refs) this.#retiredRegistrations.add(ref.registration);
-		for (const ref of refs) {
+		for (const ref of retired) this.#retiredRegistrations.add(ref.registration);
+		for (const ref of retired) {
 			const job = this.#jobs.get(ref.id);
 			if (!job || job.registration !== ref.registration || job.ownerId !== ownerId) continue;
 			if (job.status === "running") {
@@ -1938,7 +2102,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		// Right after the removals above: a settled row evicted here, or a queued retry that outlived its row and was
 		// dropped here, may have been a registration's last carrier, and no later eviction or settlement prunes it.
 		// A ref with no row and no delivery at all is not kept either.
-		for (const ref of refs) this.#pruneRetired(ref.registration);
+		for (const ref of retired) this.#pruneRetired(ref.registration);
 	}
 
 	/**
@@ -1999,18 +2163,31 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * A delivery whose sink call is already in flight (or drained onto a caller's
 	 * yield queue) is guarded by the owner's delivery generation, not the per-id
 	 * suppression marker — that marker is cleared when the id is reused.
+	 *
+	 * Eviction is no acknowledgement: the result an attempt in flight keeps once
+	 * the row goes ({@link EvictedResult}) carries the acknowledgement the row had
+	 * before this step suppressed its id, so a notice nobody took that a sink
+	 * refuses after the eviction still goes on along its route
+	 * ({@link acknowledgeDeliveries}, `#refuseDelivery`).
+	 *
+	 * A row a live `wait` watches is neither suppressed nor evicted here: it goes
+	 * when the watch ends ({@link unwatchJobs}), after a wait that ended without
+	 * its result queued the delivery it skipped. Suppressing it first would read
+	 * as the wait's acknowledgement there, and the notice would go to no one.
 	 */
 	evictCompletedJobs(filter?: AsyncJobFilter): number {
 		let evicted = 0;
 		for (const job of this.#filterJobs(this.#jobs.values(), filter)) {
 			if (job.status !== "completed" && job.status !== "failed") continue;
-			this.acknowledgeDeliveries([job.id]);
 			// A row a live `wait` watches goes when the watch ends: the wait takes its result first.
 			if (this.#watchedJobs.has(job.id)) {
 				this.#evictionsAfterWatch.set(job.id, "now");
 				continue;
 			}
-			if (this.#evictJob(job.id)) evicted += 1;
+			// Whether a wait or a consume took the result, read before the suppress step below marks the id.
+			const acknowledged = this.#suppressedDeliveries.has(job.id);
+			this.#suppressDeliveries([job.id]);
+			if (this.#evictJob(job.id, acknowledged)) evicted += 1;
 		}
 		return evicted;
 	}
@@ -2031,7 +2208,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, options?: DeliverySinkOptions): () => void {
 		this.#deliverySinks.set(ownerId, sink);
-		if (options?.instanceId) this.#sinkConversations.set(sink, options);
+		if (options?.instanceId || options?.instanceCheckedBySink) this.#sinkConversations.set(sink, options);
 		return () => {
 			if (this.#deliverySinks.get(ownerId) === sink) this.#deliverySinks.delete(ownerId);
 		};
@@ -2390,7 +2567,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 	}
 
-	#evictJob(jobId: string): boolean {
+	#evictJob(jobId: string, acknowledged?: boolean): boolean {
 		clearTimeout(this.#evictionTimers.get(jobId));
 		this.#evictionTimers.delete(jobId);
 		const row = this.#jobs.get(jobId);
@@ -2398,7 +2575,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			// This row goes, so a promise of its result ends with it; a later row under the id keeps its own hold.
 			this.#heldLostResults.delete(row);
 			this.#endedHeldRetention.delete(row);
-			this.#keepEvictedResult(row);
+			this.#keepEvictedResult(row, acknowledged);
 		}
 		this.#suppressedDeliveries.delete(jobId);
 		this.#supersededDeliveries.delete(jobId);
@@ -2424,11 +2601,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/**
 	 * Hand `row`'s result to the deliveries of its registration still queued or in flight as its row goes
 	 * ({@link EvictedResult}): the row, its claim and whether its push was acknowledged, read from the marks of its id
-	 * before they go with it. A report of the result still out keeps it the same way, under its registration: that
-	 * report ends after this eviction, and its end reads the row here — a read takes the result, and a loss hands it
-	 * back to the owner, which the owner's notice promises.
+	 * before they go with it. An eviction that suppressed the id itself ({@link evictCompletedJobs}) passes the
+	 * acknowledgement the row had before that step: the suppression is no acknowledgement. A report of the result
+	 * still out keeps it the same way, under its registration: that report ends after this eviction, and its end reads
+	 * the row here — a read takes the result, and a loss hands it back to the owner, which the owner's notice promises.
 	 */
-	#keepEvictedResult(row: AsyncJob): void {
+	#keepEvictedResult(row: AsyncJob, acknowledged = this.#suppressedDeliveries.has(row.id)): void {
 		const pending = [...this.#deliveries, ...this.#inFlightDeliveries].filter(delivery =>
 			this.#isDeliveryOf(delivery, row),
 		);
@@ -2439,7 +2617,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const evicted: EvictedResult = {
 			row,
 			claim,
-			acknowledged: this.#suppressedDeliveries.has(row.id) || this.#silentResults.has(row),
+			acknowledged: acknowledged || this.#silentResults.has(row),
 			evictedAt: Date.now(),
 			...(report ? { report } : {}),
 		};
@@ -2672,7 +2850,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 		const messageOwners = this.#messageOwners.get(job);
 		const messageOwner = this.#liveMessageOwner(messageOwners);
-		if (messageOwner) job.ownerId = messageOwner.ownerId;
+		if (messageOwner) this.#handMessageJob(job, messageOwner);
 		const result = rowResults.get(job);
 		this.#queueDelivery({
 			jobId: job.id,
@@ -2763,16 +2941,33 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			return delivery.promise;
 		}
 		const messageOwner = this.#liveMessageOwner(delivery.messageOwners);
+		// The owner's session is in a transition that can still roll back: whether its conversation keeps the notice is
+		// decided at the transition's end, not by the id the transition installed meanwhile.
+		const transitionEnd = messageOwner && this.#sinkConversations.get(messageOwner.sink)?.transitionEnd?.();
+		if (transitionEnd) return this.#deliverAfterTransition(delivery, transitionEnd);
 		const sink =
 			delivery.messageOwners === undefined ? this.#resolveDeliverySink(delivery.ownerId) : messageOwner?.sink;
-		if (messageOwner) {
-			delivery.ownerId = messageOwner.ownerId;
-			delivery.messageOwners = [messageOwner];
-			const job = this.#deliveryRow(delivery);
+		if (messageOwner && delivery.messageOwners) {
+			this.#handMessageJob(delivery, messageOwner);
+			// The rest of the route stays: a sink that checks its instance itself can still refuse on its own thread.
+			delivery.messageOwners = delivery.messageOwners.slice(delivery.messageOwners.indexOf(messageOwner));
+			// Also the row the result keeps once retention evicted it: the sink and the owner's claim read that row.
+			const job = this.#deliveryRow(delivery) ?? delivery.evicted?.row;
 			if (job) {
-				job.ownerId = messageOwner.ownerId;
+				this.#handMessageJob(job, messageOwner);
 				this.#messageOwners.set(job, delivery.messageOwners);
 			}
+		}
+		if (delivery.messageOwners !== undefined && !messageOwner) {
+			// Neither the sending conversation nor an ancestor captured with it takes the notice: it goes to no other
+			// agent. The job row keeps the result until retention eviction.
+			logger.warn("Async job failure notice dropped: neither its sender nor a captured ancestor takes it", {
+				jobId: delivery.jobId,
+				ownerId: delivery.ownerId,
+			});
+			delivery.promise = Promise.resolve();
+			this.#notifyDeliverySettled(delivery);
+			return delivery.promise;
 		}
 		// A result another route already claimed (a `wait` recovered it, its report is on its way) is not handed over.
 		const ref: AsyncJobResultRef = { id: delivery.jobId, registration: delivery.registration };
@@ -2817,6 +3012,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const promise = (async () => {
 			this.#inFlightDeliveries.push(delivery);
 			let outcome: AsyncJobDeliveryOutcome | "failed" = "failed";
+			let owed = false;
 			// Every step below touches the row under this id only while it is still this delivery's
 			// registration's: once retention or a retirement evicted it, a later job may hold the id.
 			try {
@@ -2828,12 +3024,20 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					delivery.text,
 					this.#deliveryRow(delivery) ?? delivery.evicted?.row ?? this.#reconstructEvictedJob(delivery),
 				);
+				// A sink that refused the result sent it on: a message's notice goes on to the next owner captured with
+				// it, and any other result by the sink's marked owner report, under the result's claim. A session's sink
+				// that refused after its injection took the claim (the session closed, or left the conversation, before
+				// the notice reached its transcript) hands that claim back first, as a failed injection does.
+				if (outcome === DELIVERY_REFUSED) {
+					this.#handBackInjectionClaim(ref, delivery);
+					this.#refuseDelivery(delivery, sink);
+				}
+				// A sink that withheld the result put nothing in its conversation: a push a watch alone suppressed is
+				// still owed, and takes no claim below.
+				if (outcome === DELIVERY_WITHHELD) owed = this.#withholdDelivery(delivery);
 			} catch (error) {
 				// An injection that took the claim and then failed hands it back with the attempt.
-				const claim = this.#claimOf(ref);
-				if (claim?.holder === "delivered" && claim.registration === delivery.registration) {
-					this.#setClaim(ref, undefined);
-				}
+				this.#handBackInjectionClaim(ref, delivery);
 				delivery.attempt += 1;
 				delivery.lastError = error instanceof Error ? error.message : String(error);
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
@@ -2858,16 +3062,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#pruneRetired(delivery.registration);
 			}
 			const row = this.#deliveryRow(delivery);
-			if (outcome === DELIVERY_REFUSED) {
-				// A worker's sink found its conversation is not the one the result is for, and sent the marked report.
-				logger.warn("Async job delivery refused by the owner's sink: its conversation is not the result's", {
-					jobId: delivery.jobId,
-					ownerId: delivery.ownerId,
-				});
-			} else if (outcome !== "failed" && row) {
-				// A sink that took the result without the claim (one that is not a session's, or a session that dropped it
-				// as it closed) holds it now. Either way the claim holds for good once the attempt left
-				// #inFlightDeliveries, so it can arm the short eviction grace; a later job that took the id keeps its own.
+			// A refused result went on in `#refuseDelivery`, and an owed one waits for its watch or went again in
+			// `#withholdDelivery`: neither takes a claim here, and the row keeps its full retention.
+			const delivered = outcome !== "failed" && outcome !== DELIVERY_REFUSED && !owed;
+			if (delivered && row) {
+				// A sink that took the result without the claim (one that is not a session's, or a session that dropped a
+				// result of another kind than a message as it closed, retired with its conversation) holds it now. Either
+				// way the claim holds for good once the attempt left #inFlightDeliveries, so it can arm the short eviction
+				// grace; a later job that took the id keeps its own.
 				if (!this.#claims.has(delivery.jobId)) this.#takeClaim(row, "delivered", undefined);
 				else if (this.isJobResultConsumed(delivery.jobId)) {
 					this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs);
@@ -2877,6 +3079,95 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		})();
 		delivery.promise = promise;
 		return promise;
+	}
+
+	/**
+	 * Hold `delivery` until `transitionEnd`: its notice owner's session ended the transition it is in, by its commit
+	 * or its rollback. Meanwhile it counts as in flight, where a commit's hand-on finds it and gives it, and the row
+	 * it keeps, to the next owner captured with it ({@link #handoffMessageJobs}). Then it goes to the queue again, and
+	 * the next attempt picks its owner from what the transition left: the next owner after a commit, the same one
+	 * after a rollback.
+	 */
+	#deliverAfterTransition(delivery: AsyncJobDelivery, transitionEnd: Promise<void>): Promise<void> {
+		const promise = (async () => {
+			this.#inFlightDeliveries.push(delivery);
+			try {
+				await transitionEnd;
+			} catch (error) {
+				logger.warn("Async job delivery: the wait for an owner's transition failed", {
+					jobId: delivery.jobId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			} finally {
+				const index = this.#inFlightDeliveries.indexOf(delivery);
+				if (index !== -1) this.#inFlightDeliveries.splice(index, 1);
+			}
+			if (this.#isDeliveryDropped(delivery)) {
+				this.#notifyDeliverySettled(delivery);
+			} else {
+				delivery.nextAttemptAt = Date.now();
+				this.#queueDelivery(delivery);
+				this.#ensureDeliveryLoop();
+			}
+			this.#pruneRetired(delivery.registration);
+		})();
+		delivery.promise = promise;
+		return promise;
+	}
+
+	/** Hand back the claim an attempt's injection took on `delivery`'s result (`delivered`), when it took no result. */
+	#handBackInjectionClaim(ref: AsyncJobResultRef, delivery: AsyncJobDelivery): void {
+		const claim = this.#claimOf(ref);
+		if (claim?.holder === "delivered" && claim.registration === delivery.registration) this.#setClaim(ref, undefined);
+	}
+
+	/**
+	 * `delivery`'s sink withheld its result ({@link DELIVERY_WITHHELD}): the push was suppressed when it looked, and it
+	 * put nothing in its conversation. Returns whether the result is still owed: its push was not taken (acknowledged,
+	 * or silent), only watched. A push the watch still holds goes when the watch ends (`unwatchJobs`). A watch that
+	 * ended while the sink held the attempt queued nothing again, as the attempt was in flight: the push goes again
+	 * now, unless its registration was retired.
+	 */
+	#withholdDelivery(delivery: AsyncJobDelivery): boolean {
+		if (this.#isPushTaken(delivery)) return false;
+		if (!this.#isDeliveryDropped(delivery)) {
+			delivery.nextAttemptAt = Date.now();
+			this.#queueDelivery(delivery);
+		}
+		return true;
+	}
+
+	/**
+	 * Whether `delivery`'s push was taken, not only watched: acknowledged by a wait or a consume, or silent. Read from
+	 * the result the delivery kept once its row was evicted ({@link EvictedResult}), else from its row's id.
+	 */
+	#isPushTaken(delivery: AsyncJobDelivery): boolean {
+		if (delivery.evicted) return delivery.evicted.acknowledged;
+		const row = this.#deliveryRow(delivery);
+		return this.#suppressedDeliveries.has(delivery.jobId) || (row !== undefined && this.#silentResults.has(row));
+	}
+
+	/**
+	 * `sink` did not take the result: it found on its own thread that its name delivers into another conversation than
+	 * the one this result is for, or its session closed, or left that conversation, before a message's notice reached
+	 * the transcript. A message's notice goes on to the next owner captured with it, at once, also once its row was
+	 * evicted (the route is the delivery's own), unless its id is acknowledged or its registration retired. Any other
+	 * result went by the sink's marked owner report, under the result's claim.
+	 */
+	#refuseDelivery(delivery: AsyncJobDelivery, sink: AsyncJobDeliverySink): void {
+		logger.warn("Async job delivery refused by its sink: the owner's name holds another conversation, or closed", {
+			jobId: delivery.jobId,
+			ownerId: delivery.ownerId,
+		});
+		const route = delivery.messageOwners;
+		// An attempt acknowledged while the sink held it stays acknowledged after the row's eviction cleared its id:
+		// the result it keeps carries the acknowledgement ({@link EvictedResult}).
+		if (route === undefined || this.#isDeliveryDropped(delivery)) return;
+		delivery.messageOwners = route.slice(route.findIndex(owner => owner.sink === sink) + 1);
+		const job = this.#deliveryRow(delivery) ?? delivery.evicted?.row;
+		if (job) this.#messageOwners.set(job, delivery.messageOwners);
+		delivery.nextAttemptAt = Date.now();
+		this.#queueDelivery(delivery);
 	}
 
 	#notifyDeliverySettled(delivery: AsyncJobDelivery): void {

@@ -18,6 +18,7 @@ import type { ShellFsDirEntry } from "@oh-my-pi/pi-natives";
 import type { Settings } from "../config/settings";
 import type { Rule } from "../capability/rule";
 import type { Skill } from "../extensibility/skills";
+import type { CallingConversation } from "../irc/calling-conversation";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { LocalProtocolOptions } from "./local-protocol";
 import type { SessionEntry } from "../session/session-entries";
@@ -369,6 +370,12 @@ export interface WriteContext {
 	 * `proc://` stdin/stop/mode, `xd://` devices) require it and throw when it is absent.
 	 */
 	session?: ToolSession;
+	/**
+	 * The conversation that made this call, read from the calling session where the call started, before any
+	 * progress callback or await (the `write` tool's entry): who an `agent://` message is from, and which run of
+	 * it sent the message. Omitted, a handler that needs it reads the calling session when the handler starts.
+	 */
+	caller?: CallingConversation;
 	/** The `write` tool call dispatching this write; device dispatch (`xd://`) forwards it to the wrapped tool. */
 	toolCall?: {
 		id: string;

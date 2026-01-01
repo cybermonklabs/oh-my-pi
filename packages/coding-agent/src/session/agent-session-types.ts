@@ -24,7 +24,7 @@ import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import type { AsyncJob, AsyncJobDeliveryState, AsyncJobManager, AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { AgentDefinition } from "../task/types";
-import type { AgentRegistryApi } from "../registry/agent-registry";
+import type { AgentRegistryApi, RecordedAncestor } from "../registry/agent-registry";
 import type { SessionAccountPoolScope } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
 import type { PromptTemplate } from "../config/prompt-templates";
@@ -234,6 +234,13 @@ export interface InitialRetryFallbackState {
 
 /** Dependencies and initial state used to construct an AgentSession. */
 export interface AgentSessionConfig {
+	/** Registry id of the agent that spawned the session. */
+	parentAgentId?: string;
+	/**
+	 * The session's recorded ancestors ({@link AgentSessionHandle.lineage}): its registered ref's. Without one, the
+	 * session records them from its parent's ref when it is built ({@link lineageUnder}).
+	 */
+	lineage?: readonly RecordedAncestor[];
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;

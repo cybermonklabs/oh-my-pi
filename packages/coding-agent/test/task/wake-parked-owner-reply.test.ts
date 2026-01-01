@@ -10,8 +10,10 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { callingConversation } from "@oh-my-pi/pi-coding-agent/irc/calling-conversation";
 import { enqueueSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { useRouteRows } from "../helpers/model-route-rows";
@@ -19,6 +21,15 @@ import { inspectedResult } from "../helpers/job-result";
 
 const rows = useRouteRows({ name: "wake-parked-owner-reply" });
 const parent = "WakeParent";
+
+/**
+ * The sender of a message the session `self` queues, as a real `agent://` write of its own tool session reads it
+ * where the call starts: the conversation and the run of `self`.
+ */
+function senderOf(self: AgentSession) {
+	const caller = callingConversation({ getAgentSession: () => self });
+	return { senderInstanceId: caller.instanceId, senderSession: caller.session, senderRun: caller.run };
+}
 const child = "WakeChild";
 
 afterEach(() => {
@@ -77,7 +88,7 @@ it.each(["live", "parked"] as const)(
 				}
 				const result = enqueueSend(
 					manager,
-					{ registry, senderId: child, sessionFileHint: `${rows.dir}/Main/${child}.jsonl` },
+					{ registry, senderId: child, ...senderOf(live), sessionFileHint: `${rows.dir}/Main/${child}.jsonl` },
 					{ to: parent, message: "The answer, for the conversation that asked" },
 				);
 				queued = true;

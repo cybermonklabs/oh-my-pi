@@ -151,11 +151,16 @@ import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import { formatUsageResetWindow } from "@oh-my-pi/pi-tui/overlays/usage-display";
 import { type LoadAdvisorTranscriptCostsOptions, loadAdvisorTranscriptCosts } from "../advisor";
 import {
+	type AsyncJobDeliveryOutcome,
 	AsyncJobManager,
 	type AsyncJobManagerApi,
 	type AsyncJobManagerView,
 	type AsyncJobRegistrationRef,
 	type AsyncJobView,
+	DELIVERY_REFUSED,
+	DELIVERY_WITHHELD,
+	type DeliverySinkOptions,
+	sinkTakesJob,
 } from "../async";
 import { holdsAnAsk } from "../irc/owner-report";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
@@ -291,7 +296,13 @@ import {
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	lineageUnder,
+	type RecordedAncestor,
+} from "../registry/agent-registry";
 import { cfgSecretsEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
@@ -1927,6 +1938,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get instanceChanging(): boolean {
 		return this.#instanceChanges.size > 0;
 	}
+	/** See {@link AgentSessionHandle.lineage}. */
+	get lineage(): readonly RecordedAncestor[] {
+		return this.#lineage;
+	}
 	/**
 	 * Whether the conversation this session runs still holds the turn that asked at entry `entryId`: the leaf an ask
 	 * of this conversation was read at (`OwnerConversation.entryId`). It does while the message that started that turn
@@ -2487,6 +2502,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * across a `/new` or `/resume` is dropped regardless of job-id reuse.
 	 */
 	#asyncDeliveryEpoch = 0;
+	/**
+	 * The conversation this session's async delivery sink names: the current one. The manager checks a result's binding
+	 * against it before it calls the sink, and the sink checks a message's notice again after it formatted it. While a
+	 * transition that can still roll back is open, neither decides a message's notice until it ends
+	 * ({@link waitForIrcAdmission}, the wait a sender refused meanwhile makes too).
+	 */
+	readonly #asyncDeliveryConversation: DeliverySinkOptions = {
+		instanceId: () => this.#instanceId,
+		holdsEntry: entryId => this.holdsEntry(entryId),
+		transitionEnd: () => (this.instanceChanging && !this.#isDisposed ? this.waitForIrcAdmission() : undefined),
+	};
 
 	readonly #irc: IrcBridge;
 	#ircWakeTurnObserver: IrcWakeTurnObserver | undefined;
@@ -2504,6 +2530,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#openTurnObservation: TurnObservation | undefined;
 	// Agent identity (registry id) used for IRC routing and job ownership.
 	#agentId: string | undefined;
+	/** See {@link AgentSessionConfig.lineage}. */
+	readonly #lineage: readonly RecordedAncestor[];
 	/** Registry recording this agent blocked on the user while a {@link waitForUser} dialog is open. */
 	readonly #agentRegistry: AgentRegistryApi | undefined;
 	#agentKind: "main" | "sub" = "main";
@@ -5259,6 +5287,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#streamingEditGuard = new StreamingEditGuard(streamGuardsHost);
 		this.#loopGuards = new LoopGuards(streamGuardsHost);
 		this.#agentId = config.agentId;
+		const parentAgentId = config.parentAgentId;
+		this.#lineage =
+			config.lineage ??
+			lineageUnder(
+				parentAgentId,
+				parentAgentId === undefined
+					? undefined
+					: (config.agentRegistry ?? AgentRegistry.global()).get(parentAgentId),
+			);
 		this.#agentRegistry = config.agentRegistry;
 		this.#agentKind = config.agentKind ?? "main";
 		// A subagent's streamed text reaches no output sink until the run settles
@@ -5285,7 +5322,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
 				this.#agentId,
 				(jobId, text, job) => this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
-				{ instanceId: () => this.#instanceId, holdsEntry: entryId => this.holdsEntry(entryId) },
+				this.#asyncDeliveryConversation,
 			);
 			if (this.#agentKind === "main") {
 				const checkDeferredEnd = () => this.#inLogContext(() => this.#maybeFinishDeferredAgentEnd());
@@ -6455,12 +6492,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Retire `work` ({@link #captureOwnAsyncWork}) at a commit: its registrations are marked retired before their rows
 	 * are cancelled, so a result delivered, formatting or queued meanwhile never lands; its handles, batches and pools
-	 * are released by id. Nothing owner-wide: work the session took on since is not touched.
+	 * are released by id. Nothing owner-wide: work the session took on since is not touched. A message's failure notice
+	 * among them is not retired: it goes on to the next owner captured with it, as the cancel of a `/new` hands it on
+	 * ({@link #cancelOwnAsyncJobs}), and an attempt still in this session's sink refuses it there.
 	 */
 	#retireOwnAsyncWork(work: OwnAsyncWork, reason: unknown): void {
 		const ownerId = this.#agentId;
 		if (!ownerId) return;
-		if (work.registrations.length > 0) this.#jobEnder?.retireRegistrations(work.registrations, ownerId, reason);
+		if (work.registrations.length > 0) {
+			this.#jobEnder?.retireRegistrations(work.registrations, ownerId, reason, { handOnNotices: true });
+		}
 		releaseCompletionHandlesById(work.completionHandles);
 		releaseJudgmentBatchesById(work.judgmentBatches);
 		WorkPoolRegistry.global().releasePools(work.workPools);
@@ -7268,15 +7309,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * (spilling oversized output to an artifact), enqueue it as an async-result
 	 * follow-up, and settle only after the yield queue injects or discards it.
 	 * This keeps the job body recoverable through `proc://` while injection is pending.
+	 *
+	 * A message's failure notice this session did not put in its transcript is
+	 * refused ({@link DELIVERY_REFUSED}), never settled as taken: the session is
+	 * disposing, or a transition (`/new`, a switch, a branch, a context reset)
+	 * began another conversation, before the notice reached the transcript. A
+	 * transition that can still roll back is waited out first: its commit leaves
+	 * the notice gone from here, its rollback keeps it in this conversation. The
+	 * manager then counts no delivery and sends the notice on to the next owner
+	 * captured with it. A result of any other kind goes with the conversation it
+	 * belonged to: its registration is retired with it. A result whose push is
+	 * suppressed when the sink looks (acknowledged, silent, or watched by a live
+	 * `wait`) is withheld ({@link DELIVERY_WITHHELD}): nothing of it reaches the
+	 * transcript, and the manager counts no delivery for a push only a watch
+	 * suppressed, which stays owed for the wait or for the watch's end.
 	 */
 	async #deliverAsyncJobResult(
 		manager: AsyncJobManagerView,
 		jobId: string,
 		text: string,
 		job?: AsyncJobView,
-	): Promise<void> {
-		if (this.#isDisposed) return;
-		if (manager.isDeliverySuppressed(jobId, job?.registration)) return;
+	): Promise<AsyncJobDeliveryOutcome> {
+		const refused = job?.type === "message" ? DELIVERY_REFUSED : undefined;
+		if (this.#isDisposed) return refused;
+		if (manager.isDeliverySuppressed(jobId, job?.registration)) return DELIVERY_WITHHELD;
 		// A job of a transcript a switch committed away from: retired with it.
 		if (manager.isRegistrationRetired(job?.registration)) return;
 		// Snapshot the generation before the async format step: a `/new` during it
@@ -7285,18 +7341,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// job-id reuse clears it.
 		const epoch = this.#asyncDeliveryEpoch;
 		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
-		if (this.#isDisposed) return;
-		if (epoch !== this.#asyncDeliveryEpoch) return;
-		if (manager.isDeliverySuppressed(jobId, job?.registration)) return;
+		if (this.#isDisposed) return refused;
+		if (epoch !== this.#asyncDeliveryEpoch) return refused;
+		// A switch still open has not left this conversation: the id it installed reads as another one until it ends.
+		// Its commit hands the notice on ({@link #retireOwnAsyncWork}) and its rollback keeps it here, so a message's
+		// notice waits for that end before its binding is checked again.
+		const transitionEnd = refused !== undefined ? this.#asyncDeliveryConversation.transitionEnd?.() : undefined;
+		if (transitionEnd) {
+			await transitionEnd;
+			if (this.#isDisposed) return refused;
+			if (epoch !== this.#asyncDeliveryEpoch) return refused;
+		}
+		// A notice that left this conversation while it was formatted: a switch began another one and committed, or
+		// handed the notice on at its commit.
+		if (refused !== undefined && !sinkTakesJob(job, this.#asyncDeliveryConversation)) return refused;
+		if (manager.isDeliverySuppressed(jobId, job?.registration)) return DELIVERY_WITHHELD;
 		if (manager.isRegistrationRetired(job?.registration)) return;
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
-		await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", {
-			jobId,
-			result: formatted,
-			job,
-			durationMs,
-			epoch,
-		});
+		try {
+			await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", {
+				jobId,
+				result: formatted,
+				job,
+				durationMs,
+				epoch,
+			});
+		} catch (error) {
+			// The queue discarded the entry before it reached the transcript, as the session closed or left this
+			// conversation, or the notice left it: a message's notice goes on.
+			const left =
+				this.#isDisposed ||
+				epoch !== this.#asyncDeliveryEpoch ||
+				!sinkTakesJob(job, this.#asyncDeliveryConversation);
+			if (refused !== undefined && left) return refused;
+			throw error;
+		}
 	}
 
 	/**
