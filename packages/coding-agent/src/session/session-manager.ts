@@ -3203,6 +3203,30 @@ export interface SessionPersistenceNotice {
 }
 
 /**
+ * What {@link SessionManager.close} rejects with when the check a claim owes a read adopted with no claim held ran
+ * once the session was sealed ({@link SessionManager.seal}) and found that another writer had replaced the journal:
+ * a sealed session moves to no sibling, so it writes nothing more anywhere, and never on a journal that no longer
+ * holds what it wrote there. Its entries stay in the manager's memory (kept after the close with `keepEntries`) and
+ * are not saved.
+ */
+export class SessionJournalReplacedError extends Error {
+	constructor(
+		readonly sessionId: string,
+		/** The journal another writer replaced. */
+		readonly sessionFile: string,
+		/** How many entries the session holds in memory. */
+		readonly entries: number,
+		/** How many of them it had never handed to storage: the turns the refusal kept from that journal. */
+		readonly unsaved: number,
+	) {
+		super(
+			`Session ${sessionId} wrote nothing more to ${sessionFile}: another writer replaced that journal while the session closed. Its ${entries} entries, ${unsaved} of them never written, stay in memory and are not saved.`,
+		);
+		this.name = "SessionJournalReplacedError";
+	}
+}
+
+/**
  * What {@link SessionManager.flush}, {@link SessionManager.flushSync} and {@link SessionManager.close} reject with
  * once an `OMP_SESSION_EXCLUSIVE=1` stop sealed a session whose storage does not hold every entry: the stop writes
  * nothing more, so those entries are never saved, and the process ends. {@link SessionManager.setSessionFile}
@@ -3641,6 +3665,13 @@ export class SessionManager {
 	 */
 	#closeOutstanding: Promise<boolean> | undefined;
 	/**
+	 * Set while a close that gave up keeps this session's claim for work of its own that still runs: the check the
+	 * claim owes a read adopted with no claim held, or the close's own publish behind it. That work can still
+	 * write, and a write may land only under a claim this process holds. It settles once the work has settled and
+	 * its outcome has decided the claim ({@link #keepClaimUntilSettled}).
+	 */
+	#closeKeptClaim: Promise<void> | undefined;
+	/**
 	 * The write failures the close's own earlier phases took out of the store ({@link #closeLocked} drains the
 	 * closing path before the close's report runs). A drain TAKES the failure it reports: once taken, no later
 	 * drain, no scan and no {@link SessionStorage.refusedWritePaths} can show it, so a phase that swallowed one
@@ -3709,6 +3740,13 @@ export class SessionManager {
 	 */
 	#claimRecheckWait: { settled: Promise<void>; rewrite: boolean } | undefined;
 	/**
+	 * Every run of that check until it settles ({@link #recheckUnderClaim}), whichever claim started it: a write's,
+	 * which {@link #claimRecheckWait} also tracks with the write it holds, or an explicit claim's
+	 * ({@link claimOpenedSession}), which nothing else tracks. Each can still move the session and write, so
+	 * {@link close} waits for them, and keeps the claim while one runs on ({@link #claimChecksSettled}).
+	 */
+	readonly #claimChecks = new Set<Promise<void>>();
+	/**
 	 * Ids of the entries whose line, as this manager last loaded or wrote it,
 	 * holds {@link TRANSCRIPT_READ_CAP} bytes or more, newline aside: a collab
 	 * guest cannot fetch such a line, so {@link patchEntries} rewrites the file
@@ -3739,6 +3777,12 @@ export class SessionManager {
 	 * landed. {@link close} publishes the transcript once its drain settles.
 	 */
 	#closeOwesPublish = false;
+	/**
+	 * The journal whose claim's check, run once the session was sealed, found another writer replaced it
+	 * ({@link #onJournalReplaced}): a sealed session moves to no sibling, so it writes nothing more there, the
+	 * terminal write of {@link close} included, and that close rejects ({@link SessionJournalReplacedError}).
+	 */
+	#sealedJournalReplaced: string | undefined;
 	/** Lazy gate crossed (ensureOnDisk / loaded file): every entry must persist from now on. */
 	#forceFileCreation = false;
 	/**
@@ -4533,7 +4577,8 @@ export class SessionManager {
 	 * confirmed it (`acquireSessionClaim`, SQL storage): `held`, `refused` while
 	 * another live omp process holds it (the claim is then left unset, as for a
 	 * refused write-path claim), or `superseded` when another open or switch
-	 * replaced the session while the storage answered. A claim the database
+	 * replaced the session, or a close or a seal let it go, while the storage
+	 * answered: a claim that lands then goes at once. A claim the database
 	 * could not take rejects with `SessionClaimRefusedError` once its tries
 	 * are spent (see `SessionAcquireOptions.waitMs`), the claim left unset.
 	 * It moves nothing. A storage without `acquireSessionClaim` answers
@@ -4549,6 +4594,7 @@ export class SessionManager {
 		if (current?.sessionId === sessionId && current.release) return "held";
 		if (current && current.sessionId !== sessionId) current.release?.();
 		this.#sessionClaim = undefined;
+		const closes = this.#closes;
 		// Opening for writing claims as the journal's one writer, as #claimSession does.
 		const release = await this.#storage.acquireSessionClaim(sessionId, sessionFile, {
 			...options,
@@ -4556,7 +4602,14 @@ export class SessionManager {
 			handover: this.#reclaimsJournalHandedToClone(sessionId, sessionFile),
 			onLost: () => this.#onSessionClaimLost(sessionId),
 		});
-		if (this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) {
+		// A close or a seal meanwhile let the session go: a claim that lands after it goes at once, so a closed manager
+		// does not take the session back from the next process (as #waitForOpenFileClaim).
+		if (
+			this.#released ||
+			this.#closes !== closes ||
+			this.#sessionId !== sessionId ||
+			this.#sessionFile !== sessionFile
+		) {
 			release?.();
 			return "superseded";
 		}
@@ -4724,8 +4777,7 @@ export class SessionManager {
 		const sessionId = this.#sessionId;
 		const held = this.#storeHeldEntries(sessionFile);
 		if (held.length === 0 || (await this.#storeHoldsWritten(sessionFile, sessionId, held)) === "held") return;
-		if (this.#released || this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
-		this.#leaveReplacedJournal();
+		this.#onJournalReplaced(sessionFile, sessionId);
 	}
 
 	/**
@@ -4788,8 +4840,7 @@ export class SessionManager {
 			this.#heldByMigratedRead(sessionFile) ||
 			(await this.#storeHoldsWritten(sessionFile, sessionId, held)) !== "held"
 		) {
-			if (this.#released || this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
-			this.#leaveReplacedJournal();
+			this.#onJournalReplaced(sessionFile, sessionId);
 			return;
 		}
 		if (this.#released || this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
@@ -4797,8 +4848,7 @@ export class SessionManager {
 			await this.#setSessionFile(sessionFile, { keepClaim: true, owned: { sessionId, entries: held } });
 		} catch (error) {
 			if (!(error instanceof JournalOwnershipLostError)) throw error;
-			if (this.#released || this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
-			this.#leaveReplacedJournal();
+			this.#onJournalReplaced(sessionFile, sessionId);
 			return;
 		}
 		const waiting = entries.slice(handed).filter(entry => recorded.has(entry));
@@ -4905,6 +4955,17 @@ export class SessionManager {
 	}
 
 	/**
+	 * The journal at `sessionFile`, session `sessionId`'s when the claim's check began, was replaced: leave it for a
+	 * sibling ({@link #leaveReplacedJournal}). A sealed session moves to no sibling: it writes nothing more there
+	 * ({@link #sealedJournalReplaced}), and its close says so. Nothing when the session moved meanwhile.
+	 */
+	#onJournalReplaced(sessionFile: string, sessionId: string): void {
+		if (this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
+		if (this.#released) this.#sealedJournalReplaced = sessionFile;
+		else this.#leaveReplacedJournal();
+	}
+
+	/**
 	 * Leave the journal this manager holds, which another writer replaced before this manager's claim or under it
 	 * with no claim of its own ({@link #readAgainUnderClaim}, {@link #reloadIfWrittenElsewhere}), for a sibling
 	 * (`replaced`) that holds this session's own entries, the ones waiting for the claim at the parents they were
@@ -4971,6 +5032,11 @@ export class SessionManager {
 			},
 		);
 		if (tracked) tracked.run = run;
+		this.#claimChecks.add(run);
+		const forget = () => {
+			this.#claimChecks.delete(run);
+		};
+		void run.then(forget, forget);
 		return run;
 	}
 
@@ -5044,6 +5110,11 @@ export class SessionManager {
 	/** Wait until no check a write's claim started runs ({@link #claimRecheckWait}), one started meanwhile too. */
 	async #claimRecheckSettled(): Promise<void> {
 		while (this.#claimRecheckWait) await this.#claimRecheckWait.settled;
+	}
+
+	/** Wait until no run of the claim's check runs ({@link #claimChecks}), one started meanwhile too. Never rejects. */
+	async #claimChecksSettled(): Promise<void> {
+		while (this.#claimChecks.size > 0) await Promise.allSettled([...this.#claimChecks]);
 	}
 
 	/**
@@ -12222,6 +12293,8 @@ export class SessionManager {
 		if (this.#exclusiveStop) return;
 		if ((this.#released && !afterSeal) || this.#entriesReleased || this.#atomicEntryBatch) return;
 		if (this.#pendingDropOfSessionFile()) return;
+		// Nor on a journal another writer replaced, found once sealed: that close rejects instead.
+		if (this.#sessionFile !== undefined && this.#sealedJournalReplaced === this.#sessionFile) return;
 		if (this.#sessionFileRelocating || this.#atomicRewriteFenceEpoch === this.#diskEpoch) return;
 		// A queued write's conflict recovery publishes the whole transcript (see #recoverQueuedConflict).
 		if (this.#queuedConflictRecovery) return;
@@ -12547,7 +12620,10 @@ export class SessionManager {
 	 * manager last: an older entry of it cannot be read once its store is
 	 * closed. Rejects only while storage is still not proven to hold every
 	 * entry, and after an `OMP_SESSION_EXCLUSIVE=1` stop with the stop
-	 * ({@link SessionExclusiveStopError}) while it does not. While a
+	 * ({@link SessionExclusiveStopError}) while it does not. A sealed
+	 * session whose claim's check found another writer replaced its journal
+	 * writes nothing more there and rejects with
+	 * {@link SessionJournalReplacedError}, its entries kept in memory. While a
 	 * {@link dropSession} deletes the current file, this waits for the delete
 	 * to settle first. A close that rejects while the store refuses this
 	 * session's writes keeps the transcript (see {@link #hold}); a sealed
@@ -12688,8 +12764,10 @@ export class SessionManager {
 			if (this.#scopeLoad && (await within(SESSION_WAIT.scopeLoad, this.#scopeSettled())) !== "done") {
 				notDrained = [...new Set([...notDrained, ...closingNow()])];
 			}
-			// So is the check the claim owes a read adopted with no claim held (init-from-cut's recheck).
-			if ((await within(SESSION_WAIT.claimRecheck, this.#claimRecheckSettled())) !== "done") {
+			// So is the check the claim owes a read adopted with no claim held (init-from-cut's recheck), whichever claim
+			// started it: a write's, with the write that waits for it, or an explicit claim's (claimOpenedSession).
+			const checks = Promise.all([this.#claimRecheckSettled(), this.#claimChecksSettled()]);
+			if ((await within(SESSION_WAIT.claimRecheck, checks)) !== "done") {
 				notDrained = [...new Set([...notDrained, ...closingNow()])];
 			}
 			if (!this.#persist) {
@@ -12773,15 +12851,21 @@ export class SessionManager {
 				// later send, see #hold, or kept for an owner that stays open, see seal's `keepEntries`) still reads
 				// them: the store then goes when the hold ends (see #unhold), or when the entries are released (see
 				// releaseRetainedEntries).
-				if (!failed || (!this.#heldBasis && !this.#keepsEntries)) this.#releaseColdStore();
+				// Work this close gave up on that still runs (the claim's check, the close's own publish) can still
+				// write, so the claim, and the store those writes read, stay until it settles (#keepClaimUntilSettled).
+				const keepsClaim = abandoned.length > 0 && !this.#heldBasis;
+				if (!keepsClaim && (!failed || (!this.#heldBasis && !this.#keepsEntries))) this.#releaseColdStore();
 				else this.#closeLeftColdStore = true;
 				// Closing gives up this process's ownership claim; a later write
 				// reclaims it. It goes last: until the final publish has run, the
 				// claim keeps the session's write fence in place, so no write of this
 				// close can land after another process claimed the session. A held
 				// transcript keeps the claim until it is sent (see #unhold), so its
-				// send is fenced the same way.
-				if (!this.#heldBasis) this.#releaseSessionClaim();
+				// send is fenced the same way. So does work this close gave up on
+				// that still runs: another process may not claim the session
+				// before that work's writes have landed or failed.
+				if (keepsClaim) this.#keepClaimUntilSettled([...abandoned, ...this.#closeOutstandingWork()]);
+				else if (!this.#heldBasis) this.#releaseSessionClaim();
 				// Every wait below runs under what is left of the close's bound (SESSION_CLOSE_DRAIN_BOUND_MS): the
 				// process may exit once this close returns, so a store that never settles a write may not hold the
 				// close for ever. What is still unsettled at the bound is named below, and the close reports a
@@ -12879,10 +12963,11 @@ export class SessionManager {
 			// now. A transcript this close held settles when it is sent or dropped (see #heldSent, #dropHeld), and
 			// says so once: an end that came before this close returns already said it.
 			const holdSettled = settlesAtHold !== undefined && this.#journalSettles !== settlesAtHold;
-			if (!this.#heldBasis && !holdSettled) this.#settleJournal(this.#sessionFile);
+			if (!this.#heldBasis && !holdSettled && !this.#closeKeptClaim) this.#settleJournal(this.#sessionFile);
 			}
 			// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
-			this.#releaseHeldPaths();
+			// Work a close gave up on still writes to them: they go when it settles (see #keepClaimUntilSettled).
+			if (!this.#closeKeptClaim) this.#releaseHeldPaths();
 			// Those sends write to the same store, so they run under what is left of this close's bound as well.
 			const sendingAt: { path?: string } = {};
 			const sending = SessionManager.#sendRefusedSessions(this.#storage, this, sendingAt);
@@ -12921,6 +13006,54 @@ export class SessionManager {
 			settled.every(one => one.status === "fulfilled" && one.value !== false),
 		);
 		return refusal;
+	}
+
+	/**
+	 * Keep this session's claim while `work`, which a close gave up waiting for, still runs. The claim's check of a
+	 * read adopted with no claim held, and the close's own publish behind it, can still write; had the claim gone,
+	 * another process could claim the session meanwhile and those writes would land under its claim. Meanwhile the
+	 * session holds its transcript ({@link holdsTranscript}). When the work settles, its outcome decides: settled
+	 * clean, the claim goes, with the store and the key holds the close left; refused, the session holds its
+	 * transcript as a refused close does ({@link #hold}), which keeps the claim until that hold ends, and says so.
+	 * A later close waits for the same work ({@link #closeOutstanding}); a process that exits ends the claim's lease.
+	 */
+	#keepClaimUntilSettled(work: ReadonlyArray<Promise<unknown>>): void {
+		const kept: Promise<void> = Promise.allSettled(work).then(async settled => {
+			// `false` is a write of this manager's that settled by FAILING ({@link #trackOwnWrite}).
+			const clean = settled.every(one => one.status === "fulfilled" && one.value !== false);
+			if (
+				!clean &&
+				this.#heldBasis === undefined &&
+				this.#waitsForStore() &&
+				this.#sessionFile &&
+				this.#sealedJournalReplaced !== this.#sessionFile &&
+				!this.#entriesReleased &&
+				!this.#exclusiveStop &&
+				this.#shouldHaveSessionFile()
+			) {
+				await this.#hold().catch((error: unknown) => {
+					logger.warn("A close that gave up could not hold the transcript its refused work left", {
+						sessionFile: this.#sessionFile,
+						error: toError(error).message,
+					});
+				});
+			}
+			if (this.#closeKeptClaim !== kept) return;
+			this.#closeKeptClaim = undefined;
+			if (!clean) {
+				logger.warn("Work a close gave up waiting for was refused", {
+					sessionFile: this.#sessionFile,
+					held: this.#heldBasis !== undefined,
+				});
+			}
+			// A hold that began keeps the claim until it ends (see #unhold).
+			if (this.#heldBasis !== undefined) return;
+			this.#releaseSessionClaim();
+			if (this.#closeLeftColdStore && !this.#keepsEntries) this.#releaseColdStore();
+			this.#releaseHeldPaths();
+			this.#settleJournal(this.#sessionFile);
+		});
+		this.#closeKeptClaim = kept;
 	}
 
 	/** The writes a close that gave up left behind, for the wait a later close takes on them. */
@@ -13319,11 +13452,13 @@ export class SessionManager {
 	/**
 	 * Whether a close the store refused keeps this session's transcript in
 	 * memory until a later write that lands on the same store sends it (see
-	 * {@link #hold}). The session releases the transcript itself once the
-	 * hold ends; its owner need not keep anything else for it.
+	 * {@link #hold}), or a close that gave up keeps it, with the claim, while
+	 * work of its own still runs (see {@link #keepClaimUntilSettled}). The
+	 * session releases the transcript itself once the hold ends; its owner
+	 * need not keep anything else for it.
 	 */
 	holdsTranscript(): boolean {
-		return this.#heldBasis !== undefined;
+		return this.#heldBasis !== undefined || this.#closeKeptClaim !== undefined;
 	}
 
 	/**
@@ -13803,6 +13938,8 @@ export class SessionManager {
 			!this.#exclusiveStop &&
 			// Nor one whose claim's check of the read it adopted failed: what the store holds is not known.
 			!this.#claimRecheckFailed(this.#sessionFile) &&
+			// Nor one whose check found the journal replaced once sealed: it no longer holds what this session wrote.
+			this.#sealedJournalReplaced !== this.#sessionFile &&
 			this.#hasUnsavedEntries()
 		) {
 			// Deferred-publish only: a synchronous backend's drain() is a
@@ -13826,6 +13963,15 @@ export class SessionManager {
 		// A move the terminal publish made copies the artifacts to the sibling in the background: let it land.
 		await this.#pendingArtifactCopy?.done;
 		await this.#rejectIfStopLeftEntriesUnsaved();
+		// A sealed session whose claim's check found its journal replaced wrote nothing more there: its close never
+		// resolves as if the store held its entries.
+		const replaced = this.#sealedJournalReplaced;
+		if (replaced !== undefined && replaced === this.#sessionFile) {
+			const durable = this.#durable;
+			const handed = durable?.generation === this.#entriesGeneration ? durable.issued : 0;
+			const entries = this.#entries.length;
+			throw new SessionJournalReplacedError(this.#sessionId, replaced, entries, entries - handed);
+		}
 		// After a terminal release the entries are gone, so a latched failure
 		// cannot be shown harmless.
 		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
