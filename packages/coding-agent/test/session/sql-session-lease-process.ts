@@ -55,7 +55,11 @@ import { createSessionManager } from "../../src/main";
 import { openRpcSession } from "../../src/modes/rpc/rpc-mode";
 import { initializeExtensions } from "../../src/modes/runtime-init";
 import { createAgentSession } from "../../src/sdk";
-import { SessionManager, type SessionPersistenceNotice } from "../../src/session/session-manager";
+import {
+	type SessionJournalView,
+	SessionManager,
+	type SessionPersistenceNotice,
+} from "../../src/session/session-manager";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
@@ -112,11 +116,11 @@ function report(fields: Record<string, unknown>): void {
 	process.stdout.write(`${JSON.stringify(fields)}\n`);
 }
 
-function describe(manager: SessionManager): Record<string, unknown> {
+function describe(manager: SessionJournalView): Record<string, unknown> {
 	return { sessionId: manager.getSessionId(), sessionFile: manager.getSessionFile(), notices };
 }
 
-async function writeTurn(manager: SessionManager, text: string): Promise<void> {
+async function writeTurn(manager: SessionJournalView, text: string): Promise<void> {
 	manager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
 	await manager.flush();
 }

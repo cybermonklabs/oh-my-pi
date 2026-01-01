@@ -33,9 +33,20 @@
 		{
 			"files": ["packages/*/src/**/*.{ts,tsx}"],
 			"rules": {
+				"omp/instance-change-ends-jobs": "error",
+				"omp/instance-change-file-moves": "error",
+				"omp/job-result-claim": "error",
+				"omp/leaf-move-census": "error",
 				"omp/model-route-census": "error",
+				"omp/owner-report-publish-sites": "error",
+				"omp/provider-send": "error",
+				"omp/session-manager-census": "error",
+				"omp/session-write-ends": "error",
 				"omp/sql-store-error": "error",
-				"omp/provider-send": "error"
+				"omp/task-job-registration": "error",
+				"omp/wake-turn-owner-route": "error",
+				"omp/writer-field-reads": "error",
+				"omp/writer-type-casts": "error"
 			}
 		}
 	],
@@ -63,7 +74,6 @@
 		"packages/collab-web/test/**",
 		"packages/stats/test/**",
 		"packages/snapcompact/research/**",
-		"packages/coding-agent/src/export/html/**",
 		"scripts/oxlint/fixtures/**",
 		"**/*.js",
 		"**/*.mjs",

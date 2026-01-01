@@ -129,9 +129,9 @@ import { settleRequestCapture } from "./provider-request-capture";
 import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
-import type { SessionManager } from "./session-manager";
 import type { SessionSend } from "./provider-send";
 import { type SessionRequestPath, StaleRequestError } from "./session-request-census";
+import type { SessionJournalView, SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
 import {
@@ -640,7 +640,8 @@ export type RequestBodyReadTimeoutRecovery =
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	/** The session's journal, typed without the members that move its leaf or change its file. */
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	configWarnings: string[];
@@ -904,7 +905,7 @@ function branchAssistantEntry(
  * put its cut past every message (the cut may be any entry, and `SessionManager.appendCompaction` is public), and a
  * read of the history here would race the turn going on, since the continue reminder is recorded unawaited.
  */
-function storedLastMessage(sessionManager: SessionManager): LastMessage | undefined {
+function storedLastMessage(sessionManager: SessionJournalView): LastMessage | undefined {
 	if (sessionManager.isHistoryLoaded?.() === false) return sessionManager.readReducer(lastMessageReducer);
 	const branch = sessionManager.getBranchView();
 	for (let index = branch.length - 1; index >= 0; index--) {
@@ -933,7 +934,7 @@ function endsOnTurn(last: LastMessage | undefined, entryId: string | undefined, 
  * to the one the recovery looks for) must not be in what it searches.
  */
 async function storedBranchFor(
-	sessionManager: SessionManager,
+	sessionManager: SessionJournalView,
 	holds: (newest: readonly SessionEntry[]) => boolean,
 ): Promise<readonly SessionEntry[]> {
 	if (sessionManager.isHistoryLoaded?.() !== false) return sessionManager.getBranchView().slice();
@@ -1073,6 +1074,8 @@ function sameEntries(a: readonly unknown[], b: readonly unknown[]): boolean {
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
+	/** The host's journal with every member: the movers move the leaf through it. */
+	readonly #leafWriter: SessionManager;
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	readonly #exclusiveRetryFallbackRole: string | undefined;
 	/** The session's own list candidates ({@link modelCandidates}); a session switch replaces them. */
@@ -1388,8 +1391,9 @@ export class TurnRecovery {
 	/** Whether startup fallback-chain validation has run; later checks go through the post-discovery reconcile. */
 	#fallbackChainsValidated = false;
 
-	constructor(host: TurnRecoveryHost, options: TurnRecoveryOptions = {}) {
+	constructor(host: TurnRecoveryHost, options: TurnRecoveryOptions, leafWriter: SessionManager) {
 		this.#host = host;
+		this.#leafWriter = leafWriter;
 		this.#unexpectedStopJudgeTimeoutMs = options.unexpectedStopJudgeTimeoutMs ?? UNEXPECTED_STOP_TIMEOUT_MS;
 		this.#exclusiveRetryFallbackRole = options.exclusiveRetryFallbackRole;
 		this.#modelCandidates = options.modelCandidates;
@@ -2499,7 +2503,7 @@ export class TurnRecovery {
 		// read first.
 		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		const dropped = this.#takeOutAssistantTurn(message);
-		if (dropped) await this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept);
+		if (dropped) await this.#leafWriter.discardEntryDurably(dropped.entryId, dropped.kept);
 	}
 
 	/**
@@ -3832,7 +3836,7 @@ export class TurnRecovery {
 	#restoreFailedAssistantTurn(assistantMessage: AssistantMessage, assistantEntry: SessionEntry | undefined): void {
 		if (!isEmptyErrorTurn(assistantMessage)) {
 			if (assistantEntry?.type === "message") {
-				this.#host.sessionManager.appendEntryCopies([{ ...assistantEntry, message: assistantMessage }]);
+				this.#leafWriter.appendEntryCopies([{ ...assistantEntry, message: assistantMessage }]);
 			} else {
 				this.#host.sessionManager.appendMessage(assistantMessage);
 			}
@@ -3874,9 +3878,9 @@ export class TurnRecovery {
 		const targetParentId = prunePrompt ? parentEntry.parentId : branchEntry.parentId;
 		this.#host.withBashBranchTransition(() => {
 			if (targetParentId === null) {
-				this.#host.sessionManager.resetLeaf();
+				this.#leafWriter.resetLeaf();
 			} else {
-				this.#host.sessionManager.branch(targetParentId);
+				this.#leafWriter.branch(targetParentId);
 			}
 		});
 		this.#host.sessionManager.appendCustomEntry("accepted-terminal-empty-stop");
@@ -3897,7 +3901,7 @@ export class TurnRecovery {
 
 	#discardAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
 		const dropped = this.#takeOutAssistantTurn(assistantMessage);
-		if (dropped && dropped.kept.length > 0) this.#host.sessionManager.appendEntryCopies(dropped.kept);
+		if (dropped && dropped.kept.length > 0) this.#leafWriter.appendEntryCopies(dropped.kept);
 		return dropped?.entryId;
 	}
 
@@ -3939,9 +3943,9 @@ export class TurnRecovery {
 		}
 		this.#host.withBashBranchTransition(() => {
 			if (branchEntry.parentId === null) {
-				this.#host.sessionManager.resetLeaf();
+				this.#leafWriter.resetLeaf();
 			} else {
-				this.#host.sessionManager.branch(branchEntry.parentId);
+				this.#leafWriter.branch(branchEntry.parentId);
 			}
 		});
 		return branchEntry.id;
@@ -5142,7 +5146,7 @@ export class TurnRecovery {
 		// The marker moves the branch past the reply on disk, so a reload neither ends on the reply nor loses the rows
 		// after it, which follow the marker as copies. It leaves out the reply's error text, which the stored entry
 		// keeps: no part of the reply stays on the branch.
-		await this.#host.sessionManager.discardEntryDurably(droppedEntryId, kept, { recordErrorMessage: false });
+		await this.#leafWriter.discardEntryDurably(droppedEntryId, kept, { recordErrorMessage: false });
 	}
 
 	/**
@@ -7048,24 +7052,29 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Whether a stop of the generations up to `upToGeneration` ends the open retry ({@link abortRetry}). A stop cancels
+	 * only work it ended. An open attempt records the generation it retries, so a retry opened by a run admitted while
+	 * this stop unwinds — a newer generation — is left alone. Before any attempt is announced there is no such record,
+	 * and a failed run awaiting its end would then have every end cancelled by a stop that did not end it: with no
+	 * record, ask about the run whose events are being handled instead. A caller that names no generation ends
+	 * whatever is open, as a disposal must.
+	 */
+	stopEndsRetry(upToGeneration: number | undefined): boolean {
+		if (upToGeneration === undefined) return true;
+		return (this.#retryGeneration ?? this.#host.activeRunGeneration()) <= upToGeneration;
+	}
+
+	/**
 	 * Cancel an in-progress retry. The cancel stops the turn (the user's Esc, an
 	 * abort) unless `cutOff`: a process exit or shutdown cuts the turn off instead,
 	 * and `omp --restore` goes on with it as its failed attempt left it. Every live
 	 * end routine and resume stops deciding and every parked failure is dropped; an
 	 * attempt no live run owns closes now, and one a live run owns closes at that
 	 * run's next exit with this intent, unless `final` (a disposal past its drain).
+	 * A stop of earlier generations leaves a newer one's retry alone ({@link stopEndsRetry}).
 	 */
 	abortRetry(options: { cutOff?: boolean; final?: boolean; upToGeneration?: number } = {}): void {
-		// A stop cancels only work it ended. An open attempt records the generation it retries, so a
-		// retry opened by a run admitted while this stop unwinds — a newer generation — is left alone.
-		// Before any attempt is announced there is no such record, and a failed run awaiting its end
-		// would then have every end cancelled by a stop that did not end it: with no record, ask about
-		// the run whose events are being handled instead. A caller that names no generation cancels
-		// whatever is open, as a disposal must.
-		if (options.upToGeneration !== undefined) {
-			const retried = this.#retryGeneration ?? this.#host.activeRunGeneration();
-			if (retried > options.upToGeneration) return;
-		}
+		if (!this.stopEndsRetry(options.upToGeneration)) return;
 		this.#retryCancelStopsTurn = options.cutOff !== true;
 		this.#retryAbortController?.abort();
 		this.#retryGeneration = undefined;
@@ -7473,7 +7482,7 @@ export class TurnRecovery {
 		const anchorEntry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), anchor);
 		if (anchorEntry) {
 			this.#host.withBashBranchTransition(() => {
-				this.#host.sessionManager.branch(anchorEntry.id);
+				this.#leafWriter.branch(anchorEntry.id);
 			});
 		}
 		this.#host.agent.replaceMessages(messages.slice(0, replayStart));

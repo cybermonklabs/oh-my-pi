@@ -21,6 +21,7 @@ import { EventBus } from "../../src/utils/event-bus";
 import { runEach } from "../helpers/cleanup";
 import { collectGarbage } from "../helpers/heap-snapshot";
 import { type Probe, RuntimeWorkers } from "../helpers/runtime-service-workers";
+import { inspectedResult } from "../helpers/job-result";
 
 /** The timeout of each case's teardown: far past what stopping its workers takes. */
 const TEARDOWN_TIMEOUT_MS = 30_000;
@@ -188,7 +189,7 @@ describe("runtime thread services: async jobs", () => {
 		await probe("finish", id, "all done");
 		await job?.promise;
 		expect(manager.getJob(id)?.status).toBe("completed");
-		expect(manager.getJob(id)?.resultText).toBe("all done");
+		expect(inspectedResult(manager, id)?.text).toBe("all done");
 		expect(await awaited).toEqual({
 			isRow: true,
 			abortedBefore: false,

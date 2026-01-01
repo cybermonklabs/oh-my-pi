@@ -26,7 +26,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { type SessionJournalView, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sessionMessagePersistenceKey } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -283,7 +283,7 @@ interface KeptTurnSessions {
 	/** A session on `sessionManager`; disposed after the case. */
 	startSession(sessionManager: SessionManager, options?: KeptTurnSessionOptions): Promise<AgentSession>;
 	/** Writes what `sessionManager` holds to its file and opens that file again, as a resume does. */
-	reopen(sessionManager: SessionManager): Promise<SessionManager>;
+	reopen(sessionManager: SessionJournalView): Promise<SessionManager>;
 	/**
 	 * Each assistant turn of `session` as the transcript drew it live: the
 	 * message at its end, with the `retryRecovery` a later `auto_retry_end`

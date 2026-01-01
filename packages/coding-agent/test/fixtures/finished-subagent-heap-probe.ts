@@ -27,6 +27,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import * as natives from "@oh-my-pi/pi-natives";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { inspectedResult } from "../helpers/job-result";
 import type { ThreadCensus } from "./finished-subagent-heap-threads";
 
 const [root, modelsPath, batchesArg, ttlArg, spawnArg] = process.argv.slice(2);
@@ -431,8 +432,8 @@ async function exitLostSpawn(expected: number, subs: readonly AgentRef[]): Promi
 			id: job.id,
 			agentId: job.agentId,
 			status: job.status,
-			errorText: job.errorText?.slice(0, 1_000),
-			resultText: job.resultText?.slice(0, 1_000),
+			errorText: inspectedResult(jobs, job)?.error?.slice(0, 1_000),
+			resultText: inspectedResult(jobs, job)?.text?.slice(0, 1_000),
 		}));
 	const lostSpawn = { expected, started: subs.length, missing, jobs: missingJobs, quietMs: LOST_SPAWN_QUIET_MS };
 	await Bun.write(Bun.stdout, `${JSON.stringify({ lostSpawn })}\n`);

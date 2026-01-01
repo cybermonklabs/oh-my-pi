@@ -18,7 +18,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { SessionEntry, SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { type SessionJournalView, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getTestModel } from "./helpers/model-fixtures";
 import { UnleasedSessionStorage } from "./helpers/unleased-session-storage";
@@ -134,7 +134,7 @@ function isSessionMessageEntry(entry: SessionEntry): entry is SessionMessageEntr
 	return entry.type === "message";
 }
 
-function getMessageEntries(sessionManager: SessionManager): SessionMessageEntry[] {
+function getMessageEntries(sessionManager: SessionJournalView): SessionMessageEntry[] {
 	return sessionManager.getEntries().filter(isSessionMessageEntry);
 }
 
@@ -147,7 +147,7 @@ function getTextContent(message: Message): string | undefined {
 }
 
 function findPersistedMessageEntry(
-	sessionManager: SessionManager,
+	sessionManager: SessionJournalView,
 	role: Message["role"],
 	text: string,
 ): SessionMessageEntry {

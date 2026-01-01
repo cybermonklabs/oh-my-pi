@@ -15,6 +15,7 @@ import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stre
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { inspectedResult } from "../helpers/job-result";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -102,7 +103,8 @@ it("shares Vibe sibling cache routing by worker type while keeping conversations
 			const job = manager.getJob(spawned.jobId);
 			if (!job) throw new Error(`Missing Vibe job ${spawned.jobId}`);
 			await job.promise;
-			expect(job.status, job.errorText ?? job.resultText).toBe("completed");
+			const result = inspectedResult(manager, job);
+			expect(job.status, result?.error ?? result?.text).toBe("completed");
 		}
 		expect(requests.map(request => request.key)).toEqual([
 			"parent-cache-lineage:task",

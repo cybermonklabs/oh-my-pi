@@ -6,7 +6,7 @@ import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
 import type { InputOrigin, ManualPassInitiator } from "../session/agent-session-types";
-import type { SessionManager } from "../session/session-manager";
+import type { SessionJournalView } from "../session/session-manager";
 
 /** Declarative subcommand definition for commands like /mcp. */
 export interface SubcommandDef {
@@ -72,7 +72,7 @@ export type SlashCommandResult =
  */
 export interface SlashCommandRuntime {
 	session: AgentSession;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	cwd: string;
 	/** Cancellation of the host prompt/request, when supported. */

@@ -1419,7 +1419,8 @@ describe("InteractiveMode plan review rendering", () => {
 			return "Approve and execute";
 		});
 		vi.spyOn(mode, "handleClearCommand").mockImplementation(async () => {
-			await session.sessionManager.newSession();
+			// The setup does not keep its manager. The session's manager is the same object, so the cast reaches its writers.
+			await (session.sessionManager as SessionManager).newSession();
 		});
 		let artifactAtPrompt = "";
 		let planAtPrompt = "";
