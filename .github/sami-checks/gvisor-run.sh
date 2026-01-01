@@ -24,6 +24,9 @@
 set -uo pipefail
 who=$1 part=$2 shard=$3
 tool=$GITHUB_WORKSPACE/tool/.github/sami-checks
+# known-failures.txt is the tested commit's (the tree's), the list the summary reads: a `flaky: `
+# entry of that commit retries its unit here, and an entry only the dispatch branch has does not.
+known=$SC_TREE/.github/sami-checks/known-failures.txt
 per_test=$GITHUB_WORKSPACE/tool/.github/sami/libtest-bound.py
 res=/sc/res
 mkdir -p "$res/logs"
@@ -140,7 +143,8 @@ if [ "$part" = set ]; then
 		secs=$(python3 -c "import time; print(f'{time.time() - $s:.1f}')")
 		python3 "$tool/sc.py" libtest "$log" "$rc" "$secs" "gv-set-$who" "$ident" "$who" --absent "$ran" > "$res/$safe.json"
 		echo "BIN $ident $who exit=$rc ${secs}s $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["status"], "passed", r["passed"], "failed", r["failed"], r["note"])' "$res/$safe.json")"
-		mapfile -t flaky < <(python3 "$tool/sc.py" flaky-failed "$res/$safe.json" "$tool/known-failures.txt")
+		flaky_read=$(python3 "$tool/sc.py" flaky-failed "$res/$safe.json" "$known") || { echo "::error::sc.py flaky-failed could not read $known (above), so which failures of $ident to retry is not known"; exit 1; }
+		mapfile -t flaky < <(printf '%s' "$flaky_read")
 		for try in 1 2; do
 			[ "${#flaky[@]}" -gt 0 ] || break
 			rlog=$res/logs/$safe.retry$try.log
@@ -240,7 +244,8 @@ unit "$junit"
 rc=$?
 secs=$(($(date +%s) - s))
 python3 "$tool/sc.py" nextest "$junit" "$rc" "$secs" "gv-builtins-$who" pi-builtins "$who" --absent "$absent" > "$res/gv-builtins.json"
-mapfile -t flaky < <(python3 "$tool/sc.py" flaky-failed "$res/gv-builtins.json" "$tool/known-failures.txt")
+flaky_read=$(python3 "$tool/sc.py" flaky-failed "$res/gv-builtins.json" "$known") || { echo "::error::sc.py flaky-failed could not read $known (above), so which failures of pi-builtins to retry is not known"; exit 1; }
+mapfile -t flaky < <(printf '%s' "$flaky_read")
 for try in 1 2; do
 	[ "${#flaky[@]}" -gt 0 ] || break
 	rj=$res/logs/gv-builtins-$who.retry$try.xml
