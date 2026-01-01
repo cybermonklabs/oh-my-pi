@@ -151,41 +151,95 @@ export function writeFileAtomicallySync(filePath: string, content: string, mode:
 }
 
 /**
- * Move a live file across devices without exposing a partial destination.
- * The source remains authoritative while the copy is staged. Publication and
- * source removal are synchronous so in-process writers cannot land between them.
+ * Flush a staged file's bytes to disk without holding the event loop. An
+ * `fs.fsyncSync` of a freshly written large file blocks the loop for as long
+ * as the flush takes — hundreds of milliseconds for a 50 MB session journal,
+ * seconds on a slow disk — which stalls every other turn in the process. The
+ * descriptor's own `sync()` does the same work on the thread pool.
  */
-export async function moveFileAcrossDevices(source: string, destination: string): Promise<void> {
+export async function syncFileContents(filePath: string): Promise<void> {
+	const handle = await fs.promises.open(filePath, "r+");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
+/** What {@link moveFileAcrossDevices} reports about a move that landed. */
+export interface CrossDeviceMove {
+	/**
+	 * An error the move met after it landed (the copy linked in at the destination and the source's name gone):
+	 * removing its staged copy. It is logged; the move stands.
+	 */
+	laterError?: Error;
+}
+
+export interface CrossDeviceMoveOptions {
+	/**
+	 * Called with `true` just before the move checks that the source is still the file it copied, and with `false`
+	 * when it goes back to copy again or fails before the source's name is gone. In between, the move links the copy
+	 * in and removes the source, each awaited, so other code runs meanwhile: a writer in this process must not write
+	 * the source then, or its bytes would go with the source's name. Once the move landed it is not called again.
+	 */
+	publishing?: (active: boolean) => void;
+}
+
+/**
+ * Move a live file across devices without exposing a partial destination and without holding the event loop on the
+ * disk. The source remains authoritative while its copy is staged and flushed; a source that changed meanwhile (its
+ * identity, length or modification time) is copied again. Then the flushed copy is linked in at the destination,
+ * which fails if a file is there, and the source is removed. Once the source's name is gone the move has happened:
+ * a later error is logged and reported in the result, never thrown. Every step is awaited; the
+ * {@link CrossDeviceMoveOptions.publishing} window keeps writers in this process off the source while the last check,
+ * the link and the removal run.
+ */
+export async function moveFileAcrossDevices(
+	source: string,
+	destination: string,
+	options: CrossDeviceMoveOptions = {},
+): Promise<CrossDeviceMove> {
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
+	let laterError: Error | undefined;
 	try {
 		for (;;) {
-			const before = fs.statSync(source, { bigint: true });
+			const before = await fs.promises.stat(source, { bigint: true });
 			await fs.promises.copyFile(source, staging);
-			const after = fs.statSync(source, { bigint: true });
-			if (before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) continue;
-			// Flush the completed copy before making it discoverable. Neither the
-			// temporary copy nor an existing destination is ever a live write target.
-			const fd = fs.openSync(staging, "r+");
+			// Flush the completed copy before making it discoverable. Neither the temporary copy nor an existing
+			// destination is ever a live write target.
+			await syncFileContents(staging);
+			let landed = false;
+			options.publishing?.(true);
 			try {
-				fs.fsyncSync(fd);
+				const after = await fs.promises.stat(source, { bigint: true });
+				if (before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) continue;
+				await fs.promises.link(staging, destination);
+				try {
+					await fs.promises.unlink(source);
+				} catch (error) {
+					// A source whose name is already gone leaves the move done: the destination holds what it held.
+					if (!isEnoent(error)) {
+						await fs.promises.unlink(destination);
+						throw error;
+					}
+				}
+				landed = true;
 			} finally {
-				fs.closeSync(fd);
+				if (!landed) options.publishing?.(false);
 			}
-			fs.linkSync(staging, destination);
-			try {
-				fs.unlinkSync(source);
-			} catch (error) {
-				fs.unlinkSync(destination);
-				throw error;
-			}
-			return;
+			break;
 		}
 	} finally {
-		await fs.promises.unlink(staging).catch(error => {
-			if (!isEnoent(error))
-				logger.warn("Failed to remove staged move copy", { staging, error: toError(error).message });
-		});
+		try {
+			await fs.promises.unlink(staging);
+		} catch (error) {
+			if (!isEnoent(error)) {
+				laterError = toError(error);
+				logger.warn("Failed to remove staged move copy", { staging, error: laterError.message });
+			}
+		}
 	}
+	return laterError ? { laterError } : {};
 }
 
 /**
@@ -197,12 +251,7 @@ export async function replaceFileAcrossDevices(source: string, destination: stri
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
 	try {
 		await fs.promises.copyFile(source, staging);
-		const fd = fs.openSync(staging, "r+");
-		try {
-			fs.fsyncSync(fd);
-		} finally {
-			fs.closeSync(fd);
-		}
+		await syncFileContents(staging);
 		await replaceFileAtomically(staging, destination);
 	} catch (error) {
 		await fs.promises.rm(staging, { force: true });

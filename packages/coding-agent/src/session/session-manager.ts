@@ -258,6 +258,7 @@ import {
 	resolveManagedSessionRoot,
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
+	writeTerminalBreadcrumbAsync,
 } from "./session-paths";
 import { maskSessionEntry, maskTitleUpdate } from "./session-entry-mask";
 import { SessionBodyLinesChangedError } from "./session-body";
@@ -1932,6 +1933,11 @@ interface SessionFileRelocation {
 	phase: "source" | "renaming" | "dest";
 	/** File storage fell back to a cross-device copy: the source stays the live path until the copy removes it. */
 	copying?: boolean;
+	/**
+	 * The cross-device copy is being published: the copy's last check against the source, its link at the
+	 * destination and the source's removal are running, each awaited. A write waits for them to settle.
+	 */
+	publishing?: boolean;
 }
 
 interface AtomicEntryBatch {
@@ -3441,6 +3447,15 @@ export class SessionManager {
 		this.#breadcrumbFresh = fresh;
 		if (this.#suppressBreadcrumb) return;
 		writeTerminalBreadcrumb(cwd, sessionFile, fresh, {
+			remoteStorage: !(this.#storage instanceof FileSessionStorage),
+		});
+	}
+
+	/** {@link #rememberBreadcrumb} with its file operations on the thread pool, for a caller that can await (a move). */
+	async #rememberBreadcrumbAsync(cwd: string, sessionFile: string): Promise<void> {
+		this.#breadcrumbFresh = false;
+		if (this.#suppressBreadcrumb) return;
+		await writeTerminalBreadcrumbAsync(cwd, sessionFile, false, {
 			remoteStorage: !(this.#storage instanceof FileSessionStorage),
 		});
 	}
@@ -6440,13 +6455,20 @@ export class SessionManager {
 	 * filesystem: there the source stays the live path while it exists and a
 	 * cross-device copy runs, an existing path
 	 * is written otherwise, and its rename replaces what it moves onto, so
-	 * writes go to an existing destination there.
+	 * writes go to an existing destination there. While that copy is published
+	 * (`publishing`: its last check against the source, the link at the
+	 * destination and the source's removal, each awaited) there is no live
+	 * path either: a write to the source then would go with the name the
+	 * removal takes away, and the destination is not this manager's until the
+	 * removal lands. Those entries wait for the move to settle, as they do on
+	 * an indexed store.
 	 */
 	#liveRelocationWritePath(): string | null | undefined {
 		const relocating = this.#sessionFileRelocating;
 		if (!relocating) return null;
 		if (relocating.phase === "dest") return relocating.dest;
 		if (this.#storage.renameNoReplace) return relocating.phase === "source" ? relocating.source : undefined;
+		if (relocating.publishing) return undefined;
 		if (relocating.copying && this.#storage.existsSync(relocating.source)) return relocating.source;
 		if (this.#storage.existsSync(relocating.dest)) return relocating.dest;
 		if (this.#storage.existsSync(relocating.source)) return relocating.source;
@@ -9647,12 +9669,16 @@ export class SessionManager {
 	 * Move a session transcript through the storage that holds it. A file
 	 * backend cannot rename across devices, so it falls back to a copy; a
 	 * `"move"` records that in the relocation, so appends that land while the
-	 * copy runs reach the destination too. On a storage with a refusing rename
-	 * neither a `"move"` nor a `"rollback"` replaces: a destination (or, for a
-	 * rollback, an old path) another client wrote since fails with `EEXIST`
-	 * and changes neither path. The relocation's phase is `"renaming"` while
-	 * the rename runs, then where it left the journal: the destination of a
-	 * `"move"` that landed or a `"rollback"` that failed, else the source.
+	 * copy runs reach the destination too. While the copy is published (its
+	 * last check against the source, its link and the source's removal) a
+	 * write waits; when the copy goes back to copying, or fails with the source
+	 * in place, the entries that waited go to the source. On a storage with a
+	 * refusing rename neither a `"move"` nor a `"rollback"` replaces: a
+	 * destination (or, for a rollback, an old path) another client wrote since
+	 * fails with `EEXIST` and changes neither path. The relocation's phase is
+	 * `"renaming"` while the rename runs, then where it left the journal: the
+	 * destination of a `"move"` that landed or a `"rollback"` that failed, else
+	 * the source.
 	 */
 	async #moveSessionFile(from: string, to: string, mode: "move" | "rollback"): Promise<void> {
 		const relocating = this.#sessionFileRelocating;
@@ -9666,12 +9692,21 @@ export class SessionManager {
 				if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV")
 					throw error;
 				if (mode === "move" && relocating) relocating.copying = true;
-				await moveFileAcrossDevices(from, to);
+				await moveFileAcrossDevices(from, to, {
+					publishing: active => {
+						if (!relocating) return;
+						relocating.publishing = active;
+						if (!active && this.#hasUnsavedEntries()) this.#appendToCurrentSessionFile();
+					},
+				});
 			}
 			landed = true;
 		} finally {
 			// A move that landed, or a rollback that did not, leaves the journal at the destination.
-			if (relocating) relocating.phase = landed === (mode === "move") ? "dest" : "source";
+			if (relocating) {
+				relocating.publishing = false;
+				relocating.phase = landed === (mode === "move") ? "dest" : "source";
+			}
 		}
 	}
 
@@ -9819,7 +9854,8 @@ export class SessionManager {
 		let moveSucceeded = false;
 		try {
 			if (this.#persist && this.#sessionFile) {
-				this.#storage.ensureDirSync(nextSessionDir);
+				if (this.#storage.ensureDir) await this.#storage.ensureDir(nextSessionDir);
+				else this.#storage.ensureDirSync(nextSessionDir);
 				await this.#drainAndCloseWriter();
 				this.#clearDiskError();
 				relocationToken = this.#beginWholeWrite();
@@ -10039,7 +10075,7 @@ export class SessionManager {
 			}
 			moveSucceeded = true;
 
-			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
+			if (this.#sessionFile) await this.#rememberBreadcrumbAsync(resolvedCwd, this.#sessionFile);
 		} catch (error) {
 			if (relocationToken) {
 				if (this.#relocationWriteToken === relocationToken) this.#relocationWriteToken = undefined;
