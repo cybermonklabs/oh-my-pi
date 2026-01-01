@@ -142,52 +142,160 @@ postgresTest(
 
 /**
  * THIS store releases a claim and claims the same session again while the release is paused at the statement
- * before its DELETE, then lets that DELETE through inside the release bound, so it is sent and committed
- * rather than stopped. It therefore lands after the newer claim's row exists, and the only thing that keeps
- * it from removing that row is that it names the acquisition that sent it.
+ * before its DELETE. With `openBeforeReclaim` the pause ends at once, inside the release bound, so the DELETE is
+ * sent and commits before the claim; without it the pause outlasts the bound, which stops the release before it
+ * sends the DELETE. Two witnesses on the lease table tell which: a statement trigger that runs before each DELETE
+ * statement and takes a value of a sequence, which no rollback gives back (`deletesRun`, every DELETE that ran,
+ * committed or not), and one that runs after each DELETE statement and writes a row, which a rollback takes back
+ * (`committedDeletes`). With `plantRollback`, the test itself runs a DELETE of the lease rows and rolls it back once
+ * the reclaim holds the session, the case the first witness exists for.
  */
-async function reclaimBeforeTheDeleteLands() {
+async function reclaimBeforeTheDeleteLands(lagMs = 0, openBeforeReclaim = false, plantRollback = false) {
 	await using db = await openLeaseDb("postgres", POSTGRES!);
-	const deleteGate = pauseBeforeLeaseDelete();
+	const deleteGate = pauseBeforeLeaseDelete(lagMs);
 	const { storage, manager, file } = await seededManager(db, deleteGate.wrap);
 	const id = manager.getSessionId();
+	const committed = `public.${db.leaseTable}_dw`;
+	const ran = `public.${db.leaseTable}_dr`;
+	await db.sql(`CREATE SEQUENCE ${ran}`);
+	await db.sql(
+		`CREATE FUNCTION ${ran}() RETURNS trigger LANGUAGE plpgsql AS $$ ` +
+			`BEGIN PERFORM nextval('${ran}'); RETURN NULL; END; $$`,
+	);
+	await db.sql(
+		`CREATE TRIGGER lease_delete_ran BEFORE DELETE ON public.${db.leaseTable} ` +
+			`FOR EACH STATEMENT EXECUTE FUNCTION ${ran}()`,
+	);
+	await db.sql(`CREATE TABLE ${committed} (seen integer NOT NULL)`);
+	await db.sql(
+		`CREATE FUNCTION ${committed}() RETURNS trigger LANGUAGE plpgsql AS $$ ` +
+			`BEGIN INSERT INTO ${committed} VALUES (1); RETURN NULL; END; $$`,
+	);
+	await db.sql(
+		`CREATE TRIGGER lease_delete_witness AFTER DELETE ON public.${db.leaseTable} ` +
+			`FOR EACH STATEMENT EXECUTE FUNCTION ${committed}()`,
+	);
+	const deletesRun = async () => {
+		const [row] = await db.sql(`SELECT CASE WHEN is_called THEN last_value ELSE 0 END::int AS n FROM ${ran}`);
+		if (!row) throw new Error("UNKNOWN: the witness of DELETE statements that ran returned no count");
+		return Number(row.n);
+	};
+	const committedDeletes = async () => {
+		const [row] = await db.sql(`SELECT count(*)::int AS n FROM ${committed}`);
+		if (!row) throw new Error("UNKNOWN: the witness of committed DELETE statements returned no count");
+		return Number(row.n);
+	};
+	// The server's own count of rows deleted, which counts rolled-back deletes too, read for the record only: it
+	// reaches other sessions only once the deleting one reports its statistics, and it counts rows, not statements.
+	const rowsDeleted = async () => {
+		await db.sql("SELECT pg_catalog.pg_stat_clear_snapshot()");
+		const [row] = await db.sql(
+			"SELECT n_tup_del::int AS n FROM pg_catalog.pg_stat_user_tables WHERE relid = @1::regclass",
+			[`public.${db.leaseTable}`],
+		);
+		return row ? Number(row.n) : undefined;
+	};
+	expect({ ran: await deletesRun(), committed: await committedDeletes() }).toEqual({ ran: 0, committed: 0 });
+	const rowsDeletedBefore = await rowsDeleted();
 	const releasing = within(storage.releaseHeldClaims!(), 8000, "releaseHeldClaims to return");
 	void releasing.catch(() => undefined);
 	try {
 		const pid = await within(deleteGate.reached, 4000, "the statement before the lease DELETE");
 		// The release is past the point where the store forgets the claim, so this is a new acquisition and
-		// writes a holder of its own.
-		const again = await within(storage.acquireSessionClaim!(id, file), 4000, "the same store to claim again");
+		// writes a holder of its own. It waits for the release in flight (`LeaseClaim.after`), which the gate
+		// holds until the release's own bound stops it, about 2250 ms after it started; so the claim's 4000 ms
+		// start when the release ends, not at the gate, where they would leave the claim only what the release
+		// did not use.
+		if (openBeforeReclaim) deleteGate.open();
+		const claiming = storage.acquireSessionClaim!(id, file);
+		await releasing;
+		const again = await within(claiming, 4000, "the same store to claim again");
 		const [row] = await db.leases(id);
-		// Inside the release bound, so the DELETE is sent and committed rather than stopped at the deadline.
+		// Whatever the earlier release's statement does once the gate opens, its transaction then ends.
 		deleteGate.open();
 		await until(async () => (await openTransactions(db, pid)) === 0, 10_000, {
-			what: "the earlier release's DELETE to commit and end its transaction",
+			what: "the earlier release's transaction to end",
 		});
 		await releasing;
+		if (plantRollback) {
+			// The statistics flush makes the rolled-back delete reach `rowsDeleted` at once (PostgreSQL 15 and later).
+			await db.sql(
+				`DO $$ BEGIN BEGIN DELETE FROM public.${db.leaseTable}; ` +
+					`RAISE EXCEPTION USING ERRCODE = 'ZX001', MESSAGE = 'the test rolls its DELETE back'; ` +
+					"EXCEPTION WHEN SQLSTATE 'ZX001' THEN NULL; END; " +
+					"IF current_setting('server_version_num')::int >= 150000 THEN " +
+					"PERFORM pg_catalog.pg_stat_force_next_flush(); END IF; END; $$",
+			);
+		}
 		const after = await db.leases(id);
+		const counts = { ran: await deletesRun(), committed: await committedDeletes() };
+		const rowsDeletedAfter = await rowsDeleted();
+		process.stdout.write(
+			`${JSON.stringify({ openBeforeReclaim, plantRollback, ...counts, rowsDeletedBefore, rowsDeletedAfter })}\n`,
+		);
 		again?.();
-		return { reclaimed: typeof again, holderBefore: String(row?.holder), after };
+		return { reclaimed: typeof again, holderBefore: String(row?.holder), after, ...counts };
 	} finally {
 		deleteGate.open();
 		await manager.close().catch(() => undefined);
+		await db.sql(`DROP TRIGGER IF EXISTS lease_delete_witness ON public.${db.leaseTable}`);
+		await db.sql(`DROP TRIGGER IF EXISTS lease_delete_ran ON public.${db.leaseTable}`);
+		await db.sql(`DROP FUNCTION IF EXISTS ${committed}()`);
+		await db.sql(`DROP FUNCTION IF EXISTS ${ran}()`);
+		await db.sql(`DROP TABLE IF EXISTS ${committed}`);
+		await db.sql(`DROP SEQUENCE IF EXISTS ${ran}`);
 	}
 }
 
 postgresTest(
-	"a lease DELETE committed after a newer claim by the same store leaves that claim's row in place",
+	"a same-store reclaim while its release waits past the bound claims again, and the release sends no DELETE",
 	async () => {
-		const { reclaimed, holderBefore, after } = await reclaimBeforeTheDeleteLands();
-		// A control: the same store did claim the session again, and the earlier release's transaction did end
-		// after it, which is the DELETE committing. Without both, the row below would hold for another reason.
+		const { reclaimed, holderBefore, after, ran, committed } = await reclaimBeforeTheDeleteLands();
+		// The same store did claim the session again.
 		expect(reclaimed).toBe("function");
-		// One row, still the newer claim's. On the published carrier 66a77c47 this is the row a late DELETE
-		// removed. Read what this pins honestly: on this revision a new claim of a session waits for that
-		// session's release in flight (`LeaseClaim.after`), so the two are serialised and this row holds even
-		// with one holder token for the whole store — a mutation to a per-store token leaves it green. What
-		// the per-acquisition token covers is the window that serialisation leaves open: a release whose
-		// bound resolved while its COMMIT was already on the server, which no close can recall. That window
-		// is a race, so no row can take it deterministically; the token makes the outcome the same either way.
+		// The bound stopped the release at the statement before its DELETE: no DELETE ran, committed or rolled back,
+		// before the claim or after it. So this row pins that a claim waits for the release in flight
+		// (`LeaseClaim.after`) and keeps its row, not a late DELETE. No product path commits a DELETE after a newer
+		// claim's row exists: the claim writes the same primary key, so it waits for the DELETE's transaction to end
+		// first. A DELETE whose COMMIT lands after its release returned is the "close lands after the lock is
+		// released" row below.
+		expect({ ran, committed }).toEqual({ ran: 0, committed: 0 });
+		expect(after.map(lease => lease.holder)).toEqual([holderBefore]);
+	},
+	SLOW,
+);
+
+postgresTest(
+	"a same-store reclaim after its release's DELETE committed inside the bound claims again with a row of its own",
+	async () => {
+		const { reclaimed, holderBefore, after, ran, committed } = await reclaimBeforeTheDeleteLands(0, true);
+		expect(reclaimed).toBe("function");
+		// A control for both witnesses: the DELETE that ran and committed inside the bound is the one each counts.
+		expect({ ran, committed }).toEqual({ ran: 1, committed: 1 });
+		expect(after.map(lease => lease.holder)).toEqual([holderBefore]);
+	},
+	SLOW,
+);
+
+postgresTest(
+	"the witness of DELETE statements that ran counts a lease DELETE the server ran and rolled back",
+	async () => {
+		const { reclaimed, holderBefore, after, ran, committed } = await reclaimBeforeTheDeleteLands(0, false, true);
+		expect(reclaimed).toBe("function");
+		// A control for the no-DELETE row above: a DELETE that ran and was rolled back leaves no committed trace,
+		// and the reclaim's row, but the witness that row reads still counts it.
+		expect({ ran, committed }).toEqual({ ran: 1, committed: 0 });
+		expect(after.map(lease => lease.holder)).toEqual([holderBefore]);
+	},
+	SLOW,
+);
+
+postgresTest(
+	"a same-store reclaim queued behind a held release still claims when the claim itself runs late",
+	async () => {
+		const { reclaimed, holderBefore, after } = await reclaimBeforeTheDeleteLands(2500);
+		// A refused or timed-out claim would mean the claim's budget was spent waiting for the release.
+		expect(reclaimed).toBe("function");
 		expect(after.map(lease => lease.holder)).toEqual([holderBefore]);
 	},
 	SLOW,
@@ -197,16 +305,27 @@ async function openTransactions(db: LeaseDb, pid: number): Promise<number> {
 	return (await db.sql("SELECT pid FROM pg_stat_activity WHERE pid = @1 AND xact_start IS NOT NULL", [pid])).length;
 }
 
-function pauseBeforeLeaseDelete() {
+/**
+ * Pause the first lease release at the statement before its DELETE until `open`. With `lagMs`, the first statement
+ * any reserved connection sends after the pause waits that long first: a loaded node, where the reclaim that
+ * follows the release runs late.
+ */
+function pauseBeforeLeaseDelete(lagMs = 0) {
 	const reached = Promise.withResolvers<number>();
 	const gate = Promise.withResolvers<void>();
 	let paused = false;
+	let lag = lagMs;
 	const wrap = (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
 		options: client.options,
 		unsafe: client.unsafe.bind(client),
 		transaction: client.transaction.bind(client),
 		...reserveWrapped(client, connection => ({
 			async unsafe(query, values) {
+				if (paused && lag > 0) {
+					const ms = lag;
+					lag = 0;
+					await Bun.sleep(ms);
+				}
 				if (paused || query !== RELEASE_SETTINGS) return connection.unsafe(query, values);
 				paused = true;
 				const [row] = (await connection.unsafe(BACKEND_PID)) as Array<{ pid: number }>;
@@ -337,10 +456,27 @@ function observeLeaseCommit(db: LeaseDb) {
 	return { wrap, reached: reached.promise };
 }
 
-async function releaseWithBlockedCommit(name: string, unlockEarly: boolean) {
+/**
+ * `client` whose reserved connections start their close `lagMs` late. Bun's close of a connection sends PostgreSQL
+ * a cancel request, which is what ends a COMMIT the deferred trigger holds; on a loaded node that cancel can reach
+ * the server after the test has already released the advisory lock, and this stands in for that.
+ */
+function closingLate(client: SqlSessionStorageClient, lagMs: number): SqlSessionStorageClient {
+	const reserve = client.reserve?.bind(client);
+	if (!reserve || lagMs === 0) return client;
+	return {
+		...client,
+		async reserve() {
+			const connection = await reserve();
+			return { ...connection, close: () => Bun.sleep(lagMs).then(() => connection.close()) };
+		},
+	};
+}
+
+async function releaseWithBlockedCommit(name: string, unlockEarly: boolean, closeLagMs = 0) {
 	await using db = await openLeaseDb("postgres", POSTGRES!);
 	const commit = observeLeaseCommit(db);
-	const { storage, manager } = await seededManager(db, commit.wrap);
+	const { storage, manager } = await seededManager(db, client => closingLate(commit.wrap(client), closeLagMs));
 	const id = manager.getSessionId();
 	const locker = new SQL(db.dsn, { max: 1 });
 	const functionName = `${db.leaseTable}_wait`;
@@ -382,10 +518,13 @@ async function releaseWithBlockedCommit(name: string, unlockEarly: boolean) {
 		await releasing;
 		const callerMs = Math.round(performance.now() - started);
 		const open = await openTransactions(db, pid);
+		// Read while the advisory lock still holds the COMMIT: once it is released, the COMMIT commits unless the
+		// close's cancel reached the server first, and that is a race this read must not join.
+		const leasesAtReturn = (await db.leases(id)).length;
 		await unlock();
 		const answer = await within(answered, 10_000, "the server's COMMIT answer");
 		process.stdout.write(`${JSON.stringify({ test: name, callerMs, openAtReturn: open, ...answer })}\n`);
-		return { ...answer, open, leases: await db.leases(id) };
+		return { ...answer, open, leasesAtReturn, leases: await db.leases(id) };
 	} finally {
 		try {
 			await unlock();
@@ -407,15 +546,31 @@ async function releaseWithBlockedCommit(name: string, unlockEarly: boolean) {
 postgresTest(
 	"a lease release whose COMMIT is blocked in a deferred trigger returns without the transaction's outcome",
 	async () => {
-		const { command, elapsedMs, statementTimedOut, leases } = await releaseWithBlockedCommit("held-commit", false);
+		const { command, elapsedMs, statementTimedOut, leasesAtReturn } = await releaseWithBlockedCommit(
+			"held-commit",
+			false,
+		);
 		// A shorter wait or a statement timeout would mean PostgreSQL ended the COMMIT before the release deadline.
 		expect(elapsedMs).toBeGreaterThanOrEqual(2000);
 		expect(statementTimedOut).toBe(false);
 		// What the store knows when it returns: nothing. Its COMMIT never answered COMMIT and the lease row is
 		// still there, so the release is unconfirmed rather than done. Whether the backend is still listed
-		// depends on when its close lands, which is why that is not asserted here; the row below is what shows
-		// the transaction does end once the server is allowed to finish.
-		expect({ command, leases: leases.length }).toEqual({ command: undefined, leases: 1 });
+		// depends on when its close's cancel lands, which is why that is not asserted here; the rows below show
+		// the COMMIT can still commit after the return, and does once the server is allowed to finish.
+		expect({ command, leasesAtReturn }).toEqual({ command: undefined, leasesAtReturn: 1 });
+	},
+	SLOW,
+);
+
+postgresTest(
+	"a lease release whose COMMIT is blocked returns without its outcome when the close lands after the lock is released",
+	async () => {
+		const { command, leasesAtReturn, leases } = await releaseWithBlockedCommit("held-commit-late-close", false, 1500);
+		// The release returned with the row in place, as in the row above.
+		expect(leasesAtReturn).toBe(1);
+		// A control: the close came late, so the released lock let the COMMIT through and the row went. A read of
+		// the row after the unlock sees this, which is why the row above reads it before.
+		expect({ command, leases: leases.length }).toEqual({ command: "COMMIT", leases: 0 });
 	},
 	SLOW,
 );
