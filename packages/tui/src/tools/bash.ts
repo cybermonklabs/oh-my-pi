@@ -89,6 +89,23 @@ export interface BashToolDetails {
 	 */
 	trace?: ShellTrace;
 	/**
+	 * `artifact://<id>` of the run's sealed trace artifact (`bash-trace`) when {@link trace} starts mid-run: one
+	 * `ShellTrace` JSON whose `history` holds every event from the run's first. A replay reads it through
+	 * {@link traceIndex}. Absent when the trace is whole, or when the session had no artifact store.
+	 */
+	traceArtifact?: string;
+	/**
+	 * `artifact://<id>` of {@link traceArtifact}'s seek index (`bash-trace-index`): a 32-byte record per event.
+	 * Present exactly when {@link traceArtifact} is.
+	 */
+	traceIndex?: string;
+	/**
+	 * Why the run's trace artifact could not be saved: its first failed write (`trace artifact: <error>` or
+	 * `trace index: <error>`), or a seal that threw. Then neither {@link traceArtifact} nor {@link traceIndex} is set,
+	 * and {@link trace} counts the events the artifact lost as dropped.
+	 */
+	traceArtifactError?: string;
+	/**
 	 * Working directory the command ran in when the call set one, explicitly or by the
 	 * executor hoisting a leading `cd <dir>`; absent when it ran in the session cwd.
 	 * Pairs with {@link trace}: the traced script is the command after hoisting.

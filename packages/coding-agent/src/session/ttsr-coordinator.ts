@@ -190,10 +190,14 @@ export class TtsrCoordinator {
 		this.#manager?.resetBuffer();
 	}
 
-	/** Advances repeat-after-gap tracking at turn end. */
+	/**
+	 * Advances repeat-after-gap tracking at turn end, and drops the turn's tool-call inspections: its calls were
+	 * checked and judged by now, and the session keeps their arguments objects, which key them, for its life.
+	 */
 	onTurnEnd(): void {
 		this.#manager?.incrementMessageCount();
 		this.#emittedTriggerRules.clear();
+		this.#inspector.clear();
 	}
 	/** Checks one streamed message update and reports whether TTSR consumed it by aborting. */
 	async checkMessageUpdate(event: AgentEvent): Promise<boolean> {

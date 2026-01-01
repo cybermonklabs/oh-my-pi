@@ -105,7 +105,7 @@ export function deobfuscateAgentMessages(obfuscator: SecretObfuscator, messages:
 
 /**
  * Restore placeholders in assistant content: visible text and tool-call
- * arguments/intent/rawBlock. Thinking and signatures are opaque
+ * arguments/originalArguments/intent/rawBlock. Thinking and signatures are opaque
  * provider-replay/hidden-reasoning data and pass through byte-identical.
  */
 export function deobfuscateAssistantContent(
@@ -125,11 +125,23 @@ export function deobfuscateAssistantContent(
 
 		if (block.type === "toolCall") {
 			const args = deobfuscateToolArguments(obfuscator, block.arguments);
+			// A retry after a restart prepares the call from these, so they come back as `arguments` do.
+			const originalArguments =
+				block.originalArguments === undefined
+					? undefined
+					: deobfuscateToolArguments(obfuscator, block.originalArguments);
 			const intent = block.intent === undefined ? undefined : deob(block.intent);
 			const rawBlock = block.rawBlock === undefined ? undefined : deob(block.rawBlock);
-			if (args === block.arguments && intent === block.intent && rawBlock === block.rawBlock) return block;
+			if (
+				args === block.arguments &&
+				originalArguments === block.originalArguments &&
+				intent === block.intent &&
+				rawBlock === block.rawBlock
+			) {
+				return block;
+			}
 			changed = true;
-			return { ...block, arguments: args, intent, rawBlock };
+			return { ...block, arguments: args, originalArguments, intent, rawBlock };
 		}
 		return block;
 	});
@@ -614,11 +626,21 @@ function obfuscateAssistantContentForReplay(
 			const args = mapJsonStrings(block.arguments as JsonValue, obfuscate) as Record<string, unknown>;
 			const intent = block.intent === undefined ? undefined : obfuscate(block.intent);
 			const rawBlock = block.rawBlock === undefined ? undefined : obfuscate(block.rawBlock);
-			if (args === block.arguments && intent === block.intent && rawBlock === block.rawBlock) return block;
+			if (
+				args === block.arguments &&
+				intent === block.intent &&
+				rawBlock === block.rawBlock &&
+				block.originalArguments === undefined
+			) {
+				return block;
+			}
 			changed = true;
+			// The model's arguments from before a hook revised them are harness state for a retry: no provider reads
+			// them, and a loaded session holds them deobfuscated, so the outbound copy leaves them out.
+			const { originalArguments: _retryState, ...outbound } = block;
 			return args === block.arguments
-				? { ...block, intent, rawBlock }
-				: { ...block, arguments: args, intent, rawBlock, thoughtSignature: undefined };
+				? { ...outbound, intent, rawBlock }
+				: { ...outbound, arguments: args, intent, rawBlock, thoughtSignature: undefined };
 		}
 		return block;
 	});
