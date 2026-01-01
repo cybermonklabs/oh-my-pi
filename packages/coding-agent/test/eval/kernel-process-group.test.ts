@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { BaseKernel, isSignalableProcessGroup, killProcessGroup } from "../../src/eval/kernel-base";
 
 class TestKernel extends BaseKernel {
@@ -221,7 +223,9 @@ describe("BaseKernel shutdown", () => {
 	test.skipIf(!POSIX).each(["graceful", "timeout"] as const)(
 		"kills TERM-resistant descendants after a %s leader exit",
 		async exitMode => {
-			const pidFile = `/tmp/omp-kernel-process-group-${process.pid}-${Date.now()}`;
+			// The descendant's ready file, in a directory of the case's own.
+			using tempDir = TempDir.createSync("@omp-kernel-process-group-");
+			const pidFile = path.join(tempDir.path(), "ready");
 			const child = `sh -c 'trap "" TERM; echo ready > "$1"; exec sleep 30' sh '${pidFile}' &`;
 			const command =
 				exitMode === "graceful"
@@ -262,7 +266,6 @@ describe("BaseKernel shutdown", () => {
 				killProcessGroup(proc.pid, "SIGKILL");
 				proc.kill("SIGKILL");
 				await proc.exited;
-				await Bun.file(pidFile).delete();
 			}
 		},
 	);

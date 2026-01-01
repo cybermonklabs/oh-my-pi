@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { dlopen, FFIType } from "bun:ffi";
 import * as crypto from "node:crypto";
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
@@ -18,6 +19,20 @@ import { IpcConnection, IpcServer, ipcEndpoint } from "@oh-my-pi/pi-natives";
 const cleanupDirs: string[] = [];
 const openPublications: CollabHostPublication[] = [];
 const openServers: { server: IpcServer; connections: Set<IpcConnection> }[] = [];
+
+/** flock(2) from the C library, so a case can hold a bind lock the way a binder does. */
+function libcFlock(): (fd: number, operation: number) => number {
+	for (const name of ["libc.so.6", "libc.so", "/usr/lib/libSystem.B.dylib"]) {
+		try {
+			const libc = dlopen(name, { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
+			return (fd, operation) => libc.symbols.flock(fd, operation);
+		} catch {
+			// Not this platform's C library; try the next name.
+		}
+	}
+	throw new Error("no C library with flock(2) could be opened");
+}
+const LOCK_EX = 2;
 
 afterEach(async () => {
 	for (const pub of openPublications.splice(0)) {
@@ -703,6 +718,111 @@ describe("collab registry", () => {
 			await expect(fs.stat(pub.endpoint)).rejects.toMatchObject({ code: "ENOENT" });
 			await expect(fs.stat(`${pub.endpoint}.bind.lock`)).rejects.toMatchObject({ code: "ENOENT" });
 			expect(await listCollabHosts({ dir })).toEqual([]);
+		},
+	);
+
+	// A listener of an older build kept `<socket>.bind.lock` after its bind. When the host dies, the listing that
+	// prunes its entry is the last chance to remove that file: endpoint names are not reused.
+	describe.skipIf(process.platform === "win32")(
+		"pruning a dead entry removes the bind lock an older build left",
+		() => {
+			/** A dead host's metadata, named as a publication names it, and the lock file an older build left. */
+			async function deadHostWithLock(dir: string, pid: number): Promise<{ meta: string; lock: string }> {
+				const entryId = crypto.randomBytes(8).toString("hex");
+				const endpoint = ipcEndpoint(dir, entryId);
+				await writeMetadata(dir, `${entryId}.json`, {
+					version: COLLAB_REGISTRY_VERSION,
+					pid,
+					endpoint,
+					createdAt: Date.now(),
+					token: crypto.randomBytes(16).toString("hex"),
+				});
+				// The listener makes the socket's directory; a relocated endpoint's may not exist yet.
+				await fs.mkdir(path.dirname(endpoint), { recursive: true, mode: 0o700 });
+				const lock = `${endpoint}.bind.lock`;
+				await fs.writeFile(lock, "", { mode: 0o600 });
+				cleanupDirs.push(lock);
+				return { meta: path.join(dir, `${entryId}.json`), lock };
+			}
+
+			it("beside the endpoint, when the host's process is gone", async () => {
+				const dir = await tempDir();
+				const { meta, lock } = await deadHostWithLock(dir, freshDeadPid());
+				expect(lock.startsWith(dir + path.sep)).toBe(true);
+				expect(await listCollabHosts({ dir, timeoutMs: 250 })).toEqual([]);
+				expect({ meta: nodeFs.existsSync(meta), lock: nodeFs.existsSync(lock) }).toEqual({
+					meta: false,
+					lock: false,
+				});
+			});
+
+			it("in /tmp/omp-<euid>, when the endpoint was relocated there", async () => {
+				const dir = path.join(await tempDir(), "n".repeat(60), "m".repeat(60), "collab-hosts");
+				await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+				const { meta, lock } = await deadHostWithLock(dir, freshDeadPid());
+				expect(lock.startsWith(`/tmp/omp-${process.geteuid?.()}/`)).toBe(true);
+				expect(await listCollabHosts({ dir, timeoutMs: 250 })).toEqual([]);
+				expect({ meta: nodeFs.existsSync(meta), lock: nodeFs.existsSync(lock) }).toEqual({
+					meta: false,
+					lock: false,
+				});
+			});
+
+			it("when the process lives on but its endpoint is dead", async () => {
+				const dir = await tempDir();
+				const { meta, lock } = await deadHostWithLock(dir, process.pid);
+				expect(await listCollabHosts({ dir, timeoutMs: 250 })).toEqual([]);
+				expect({ meta: nodeFs.existsSync(meta), lock: nodeFs.existsSync(lock) }).toEqual({
+					meta: false,
+					lock: false,
+				});
+			});
+
+			it("but never follows or removes a symbolic link at the lock path", async () => {
+				const dir = await tempDir();
+				const { meta, lock } = await deadHostWithLock(dir, freshDeadPid());
+				const target = path.join(await tempDir(), "bystander.lock");
+				await fs.writeFile(target, "kept");
+				await fs.rm(lock);
+				await fs.symlink(target, lock);
+				expect(await listCollabHosts({ dir, timeoutMs: 250 })).toEqual([]);
+				expect(nodeFs.existsSync(meta)).toBe(false);
+				expect((await fs.lstat(lock)).isSymbolicLink()).toBe(true);
+				expect(await fs.readFile(target, "utf8")).toBe("kept");
+			});
+
+			it("leaves the entry for a later listing while another holder has its lock locked, and does not wait", async () => {
+				const dir = await tempDir();
+				const { meta, lock } = await deadHostWithLock(dir, freshDeadPid());
+				// The lock a bind in progress holds: flock(2) on another open file description, which conflicts with
+				// the native lock as another process's would.
+				const held = nodeFs.openSync(lock, nodeFs.constants.O_RDWR);
+				let listed: Promise<unknown> | undefined;
+				try {
+					expect(libcFlock()(held, LOCK_EX)).toBe(0);
+					listed = listCollabHosts({ dir, timeoutMs: 30 });
+					// A bound, not a wait: the race ends as soon as the listing returns. A listing that waits for the
+					// lock (which this case keeps until it closes the descriptor below) is still waiting at the bound.
+					const state = await Promise.race([
+						listed.then(() => "returned"),
+						Bun.sleep(2_000).then(() => "still waiting for the lock"),
+					]);
+					expect(state).toBe("returned");
+					expect({ meta: nodeFs.existsSync(meta), lock: nodeFs.existsSync(lock) }).toEqual({
+						meta: true,
+						lock: true,
+					});
+				} finally {
+					nodeFs.closeSync(held);
+					if (listed) await listed;
+				}
+				// Released: the next listing prunes the entry.
+				expect(await listCollabHosts({ dir, timeoutMs: 250 })).toEqual([]);
+				expect({ meta: nodeFs.existsSync(meta), lock: nodeFs.existsSync(lock) }).toEqual({
+					meta: false,
+					lock: false,
+				});
+			});
 		},
 	);
 });
