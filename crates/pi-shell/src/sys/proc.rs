@@ -755,6 +755,47 @@ mod tests {
 		let status = child.wait().unwrap();
 		assert!(!status.success());
 	}
+
+	/// The sweep after a KILL step scans the group, then signals each process
+	/// it read. A leader reaped in between, while another member of its group
+	/// lives on, is no error and gets no signal: the group keeps the leader's
+	/// pid, and Linux before 6.16 answers its `pidfd_open` with `EINVAL`, not
+	/// `ESRCH`. The member still gets KILL.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_sweep_skips_a_leader_reaped_after_the_scan_and_kills_the_rest_of_its_group() {
+		use std::os::unix::process::{CommandExt, ExitStatusExt};
+		let sleep = |group: i32| {
+			std::process::Command::new("/bin/sleep")
+				.arg("600")
+				.process_group(group)
+				.spawn()
+				.unwrap()
+		};
+		let mut leader = sleep(0);
+		let pgid = leader.id() as i32;
+		let mut member = sleep(pgid);
+		let mid = member.id() as i32;
+		let scanned = group_members(pgid).unwrap();
+		let mut read: Vec<i32> = scanned.iter().map(|p| p.pid).collect();
+		read.sort_unstable();
+		let mut both = vec![pgid, mid];
+		both.sort_unstable();
+		leader.kill().unwrap();
+		leader.wait().unwrap();
+		let held = info(mid).map(|p| p.pgid);
+		let sent = signal_all(scanned, Signal::Kill)
+			.map(|sent| sent.iter().map(|p| p.pid).collect::<Vec<_>>())
+			.map_err(|e| e.to_string());
+		if sent.is_err() {
+			let _ = member.kill();
+		}
+		let status = member.wait().unwrap();
+		assert_eq!(read, both, "the scan read the leader and the member");
+		assert_eq!(held, Some(pgid), "the control: the member holds the reaped leader's group");
+		assert_eq!(sent, Ok(vec![mid]), "the sweep's KILL");
+		assert_eq!(status.signal(), Some(libc::SIGKILL));
+	}
 }
 
 /// Test support for checks that need a process short of descriptors: each
