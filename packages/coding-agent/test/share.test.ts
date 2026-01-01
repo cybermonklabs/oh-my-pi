@@ -496,6 +496,8 @@ describe("buildShareSnapshot", () => {
 							id: "c1",
 							name: "read",
 							arguments: { path: `/x/${secret}` },
+							// A hook revised the call; the model's arguments stay beside it for a retry.
+							originalArguments: { path: `/y/${secret}` },
 							intent: `intent ${secret}`,
 							rawBlock: `raw ${secret}`,
 						},
@@ -557,7 +559,7 @@ describe("buildShareSnapshot", () => {
 
 		const flat = JSON.stringify(buildShareSnapshot(sm, { obfuscator }));
 
-		// Every freeform occurrence (text, tool-call args/intent/rawBlock, errorMessage, bash output + meta) is redacted.
+		// Every freeform occurrence (text, tool-call args/original args/intent/rawBlock, errorMessage, bash output + meta) is redacted.
 		expect(flat).not.toContain(secret);
 		// Opaque provider-replay payload is dropped wholesale — the sentinel is NOT a configured secret,
 		// so its absence proves the subtree was removed rather than merely obfuscated.
