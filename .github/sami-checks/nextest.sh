@@ -54,6 +54,8 @@ fi
 # GitHub-hosted ubuntu VM runs this script in no container); pi-vfs's FIFO read-open tests read it.
 pass() { # <TMPDIR> <filterset> <JUnit copy> <log>: one nextest run; returns its exit code
 	sudo rm -f "${junits[@]}"
+	# sc.py nextest names the filterset of a pass that ran no test (exit 94 or 4) from this line.
+	echo "nextest filterset: $2" >> "$4"
 	"${run[@]}" "${envv[@]}" TMPDIR="$1" PATH="$SC_TEST_PATH:$(dirname "$nx")" RUST_BACKTRACE=1 RSYNC_REFERENCE_REQUIRED=1 \
 		PI_TEST_STICKY_FIFO="$SC_STICKY_FIFO" PI_VFS_TEST_KERNEL=linux CARGO_TERM_COLOR=never \
 		"$nx" nextest run "${args[@]}" -E "$2" >> "$4" 2>&1 < /dev/null
@@ -95,7 +97,7 @@ s=$(date +%s)
 unit "$SC/res/logs/$safe.junit.xml" "$log"
 rc=$?
 secs=$(($(date +%s) - s))
-python3 "$tool/sc.py" nextest "$SC/res/logs/$safe.junit.xml" "$rc" "$secs" "$row" "$unit" "$who" > "$SC/res/$safe.json"
+python3 "$tool/sc.py" nextest "$SC/res/logs/$safe.junit.xml" "$rc" "$secs" "$row" "$unit" "$who" "$log" > "$SC/res/$safe.json"
 # When a test that known-failures.txt names `flaky: ` fails, the whole unit runs again (the same
 # filter, partition, passes, threads and user), at most twice, while such a test has not passed;
 # the summary reads its failure KNOWN only when it passed in such a retry.
