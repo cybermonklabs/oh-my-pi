@@ -1846,6 +1846,9 @@ describe("Mnemopi backend lifecycle", () => {
 	});
 
 	it("reports aborted searches and failed saves", async () => {
+		// The agent dir and cwd are this case's own, not fixed names in the shared /tmp.
+		using tmp = TempDir.createSync("@omp-memory-tools-");
+		const context = { agentDir: tmp.join("agent"), cwd: tmp.path() };
 		const state = registerMnemopiState();
 		const session = state.session;
 		setMnemopiSessionState(session, state);
@@ -1853,7 +1856,7 @@ describe("Mnemopi backend lifecycle", () => {
 		const controller = new AbortController();
 		controller.abort();
 		await expect(
-			mnemopiBackend.search!({ agentDir: "/tmp/agent", cwd: "/tmp", session }, "anything", {
+			mnemopiBackend.search!({ ...context, session }, "anything", {
 				signal: controller.signal,
 			}),
 		).resolves.toMatchObject({
@@ -1866,7 +1869,7 @@ describe("Mnemopi backend lifecycle", () => {
 			throw new Error("database or disk is full");
 		});
 		await expect(
-			mnemopiBackend.save!({ agentDir: "/tmp/agent", cwd: "/tmp", session }, { content: "memory that fails" }),
+			mnemopiBackend.save!({ ...context, session }, { content: "memory that fails" }),
 		).resolves.toMatchObject({
 			backend: "mnemopi",
 			stored: 0,

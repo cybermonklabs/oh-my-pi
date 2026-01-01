@@ -181,7 +181,7 @@ describe("managed-skills primitives", () => {
 
 		it("refuses to write through a broken symlinked root", async () => {
 			await fs.mkdir(path.dirname(getManagedSkillsDir()), { recursive: true });
-			await fs.symlink(path.join(os.tmpdir(), "omp-no-such-root"), getManagedSkillsDir());
+			await fs.symlink(path.join(tempHome, "omp-no-such-root"), getManagedSkillsDir());
 			await expect(
 				writeManagedSkill({ action: "create", name: "demo", description: "d", body: "b" }),
 			).rejects.toThrow(/broken symlink/);
