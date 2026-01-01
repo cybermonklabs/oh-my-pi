@@ -48,7 +48,12 @@ import { isSettingsInitialized, Settings } from "../config/settings";
 import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
 import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
 import { messageVersions } from "../hindsight/transcript";
-import { hasStoredMemoryTranscriptRanges, sealMemoryTranscriptRanges } from "../hindsight/memory-transcript";
+import {
+	hasStoredMemoryTranscriptRanges,
+	keptResumeMaskPolicy,
+	MaskedScopeKeyUnavailableError,
+	sealMemoryTranscriptRanges,
+} from "../hindsight/memory-transcript";
 import { hasStoredPromptRanges, sealStoredPromptRanges } from "./session-tools";
 import {
 	coalesceStoredSessionLines,
@@ -139,6 +144,7 @@ import {
 	type PathFence,
 	type ResetBoundaryEntry,
 	type ResumeIdSet,
+	type ResumeMaskPolicy,
 	type ResumeRecord,
 	type ServiceTierChangeEntry,
 	sessionEntryLeafId,
@@ -214,7 +220,12 @@ import {
 	recordWithinCap,
 	refreshedResumeRecord,
 } from "./resume-record";
-import { type ResumeStateMaskChange, resumeStateMaskChange } from "./resume-state-mask";
+import {
+	maskResumeState,
+	type ResumeStateMaskChange,
+	resumeBuiltStateMaskChange,
+	resumeStateMaskChange,
+} from "./resume-state-mask";
 import {
 	captureSessionReducer,
 	changesBeforeCut,
@@ -1988,6 +1999,8 @@ interface SessionLineLayout {
 	readonly lines: Map<string, StoredSessionLine>;
 	readonly maskEpochs: Map<string, StoreMaskEpoch>;
 	readonly resumes: Map<string, ResumeRecord | undefined>;
+	/** What a compaction whose record the walk left out keeps in its place ({@link keptResumeMaskPolicy}), by id. */
+	readonly maskPolicies: Map<string, ResumeMaskPolicy>;
 	readonly complete: boolean;
 	/**
 	 * A whole-body walk only, reset at the start of each walk: how many entries its masking pass has masked, how many
@@ -1996,6 +2009,17 @@ interface SessionLineLayout {
 	 * A compaction's line comes after every entry before its cut, so a full rewrite reads these without masking again.
 	 */
 	readonly maskPass?: { walked: number; same: number; storedSame: number };
+}
+
+/**
+ * Leave `entry`'s resume record out, in place, keeping what it stored masked in its place
+ * ({@link keptResumeMaskPolicy}): a copy goes without the record's body, never without its masking.
+ */
+function dropResumeRecord(entry: CompactionEntry): void {
+	if (entry.resume === undefined) return;
+	const policy = keptResumeMaskPolicy(entry.resume, entry.resumeMaskPolicy);
+	delete entry.resume;
+	if (policy) entry.resumeMaskPolicy = policy;
 }
 
 /**
@@ -2501,6 +2525,7 @@ function endedPass(body: SessionFileBody, sha256: string): SessionBodyPass {
 				lines: new Map(layout.lines),
 				maskEpochs: new Map(layout.maskEpochs),
 				resumes: new Map(layout.resumes),
+				maskPolicies: new Map(layout.maskPolicies),
 				complete: layout.complete,
 				maskPass: layout.maskPass && { ...layout.maskPass },
 			},
@@ -2869,12 +2894,16 @@ export class SessionManager {
 		"write-epoch": 0,
 		"rewrite-epoch": 0,
 		"base-state-literal": 0,
+		/** A state a build made, from a base or from every entry, holds a literal outside a Hindsight scope. */
+		"built-state-literal": 0,
 		"base-rule-changed": 0,
 		"encoded-state-literal": 0,
 		"state-decode-failed": 0,
 		"patch-source-changed": 0,
 		"restored-provenance": 0,
 		"foreign-session": 0,
+		/** A scope a record stored masked must stay masked, and no key to mask it can be read or made. */
+		"masked-scope-key": 0,
 	};
 	/** Complete-history rebuilds after the base-state literal or rule-identity check rejects a base; not record omissions. */
 	static readonly storeMaskRecordFallbacks = {
@@ -2883,6 +2912,11 @@ export class SessionManager {
 		"encoded-state-literal": 0,
 		"state-decode-failed": 0,
 	};
+	/**
+	 * Record builds that stored a Hindsight scope the mask holds in its masked form, so the record holds no part of it and
+	 * resume still finds the scope's state. Counted per build, before the record's later checks.
+	 */
+	static storeMaskRecordMaskedScopes = 0;
 	/**
 	 * How often a held transcript that nothing wakes says it is still held (see `#armHeldEscalation`). A send runs
 	 * only when another write lands on the store, so without this a quiet hold would report nothing at all.
@@ -6118,6 +6152,15 @@ export class SessionManager {
 			const { resume: _previous, ...compaction } = source;
 			source = resume ? { ...compaction, resume } : compaction;
 		}
+		// The record goes, its masking stays: a compaction whose record this line leaves out, for whatever reason, keeps
+		// what the record stored masked in its place, so a later record stores each such scope masked again.
+		if (read.type === "compaction" && read.resume !== undefined && source.type === "compaction" && !source.resume) {
+			const policy = keptResumeMaskPolicy(read.resume, read.resumeMaskPolicy);
+			if (policy) {
+				source = { ...source, resumeMaskPolicy: policy };
+				layout?.maskPolicies.set(source.id, policy);
+			}
+		}
 		const form = record === undefined ? "live" : "record";
 		const masked = isEntryPatchRecord(source)
 			? maskEntryPatchRecord(source, this.#index, mask, form)
@@ -6247,6 +6290,8 @@ export class SessionManager {
 				} else {
 					delete entry.resume;
 					this.#recordMaskEpochs.delete(entry);
+					const policy = stamp.layout.maskPolicies.get(entry.id);
+					if (policy) entry.resumeMaskPolicy = policy;
 				}
 			}
 		}
@@ -6408,6 +6453,7 @@ export class SessionManager {
 			lines: new Map(),
 			maskEpochs: new Map(),
 			resumes: new Map(),
+			maskPolicies: new Map(),
 			complete: true,
 			maskPass,
 		};
@@ -7186,6 +7232,7 @@ export class SessionManager {
 				lines: new Map(),
 				maskEpochs: new Map(),
 				resumes: new Map(),
+				maskPolicies: new Map(),
 				complete: false,
 			};
 			// Whole entries, at most SESSION_TAIL_APPEND_CHUNK_BYTES per append (an
@@ -7224,8 +7271,13 @@ export class SessionManager {
 					});
 					if (entry.type === "compaction" && layout.resumes.has(entry.id)) {
 						const resume = layout.resumes.get(entry.id);
-						if (resume) entry.resume = resume;
-						else delete entry.resume;
+						if (resume) {
+							entry.resume = resume;
+						} else {
+							delete entry.resume;
+							const policy = layout.maskPolicies.get(entry.id);
+							if (policy) entry.resumeMaskPolicy = policy;
+						}
 						this.#loadRevision++;
 					}
 				}
@@ -9188,7 +9240,7 @@ export class SessionManager {
 				if (fork?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(entry);
 				// A resume record holds the source's spend and copies of its entries as the source holds them, which
 				// these forks change: the copy goes without it, and a resume of it reads its entries in whole.
-				if ((fork?.resetInheritedCost || fork?.seance) && entry.type === "compaction") delete entry.resume;
+				if ((fork?.resetInheritedCost || fork?.seance) && entry.type === "compaction") dropResumeRecord(entry);
 				if (fork?.seance && entry.type === "session_init") entry = SessionManager.#neutralizedSessionInit(entry);
 				// The source's list candidates belong to its requested model, not to the consult, whose own model list
 				// alone gives it candidates: an inert copy keeps the tree position, and no restore reads it.
@@ -13015,6 +13067,31 @@ export class SessionManager {
 							const reason = resumeStateMaskChange(id, state, mask);
 							return reason !== undefined && this.#rejectMaskedBase(reason, compaction.id);
 						},
+			// The states this build made, from a previous record and the entries after its cut, or from every entry: an
+			// entry's encoded text reaches them unmasked. A Hindsight scope the mask holds is stored masked, so resume
+			// still finds its state, and so is one a record stored masked before, the base or one this build refused,
+			// with any mask or none; any other literal there leaves the compaction without a record.
+			recordStateMask: (id, state, refused) => {
+				let masked: unknown;
+				try {
+					masked = maskResumeState(id, state, mask, refused);
+				} catch (error) {
+					// No key to mask a scope that must stay masked: the record is left out, never written unmasked.
+					if (error instanceof MaskedScopeKeyUnavailableError) {
+						this.#omitMaskedRecord("masked-scope-key", compaction.id);
+					}
+					throw error;
+				}
+				if (masked !== undefined) SessionManager.storeMaskRecordMaskedScopes++;
+				return masked;
+			},
+			recordStateMaskChanged:
+				mask === null || mask.empty
+					? undefined
+					: (id, state) => {
+							const reason = resumeBuiltStateMaskChange(id, state, mask);
+							return reason !== undefined && this.#omitMaskedRecord(reason, compaction.id);
+						},
 		});
 		if (record) {
 			if (this.#journalProvenanceInvalid()) {
@@ -13817,7 +13894,7 @@ export class SessionManager {
 				}
 				// The original's resume record names its own cut and was folded on its own branch, which a copy whose
 				// kept entry is left off does not hold: the copy goes without it, as a fork's copy does.
-				delete copy.resume;
+				dropResumeRecord(copy);
 			}
 			this.#recordEntry(copy);
 		}
@@ -13907,10 +13984,20 @@ export class SessionManager {
 				entriesToKeep.push(entry);
 				continue;
 			}
-			const overrides: { parentId?: string | null; activeLeafId?: undefined; resume?: undefined } = {};
+			const overrides: {
+				parentId?: string | null;
+				activeLeafId?: undefined;
+				resume?: undefined;
+				resumeMaskPolicy?: ResumeMaskPolicy;
+			} = {};
 			if (reparented) overrides.parentId = parentId;
 			if (entry.activeLeafId !== undefined) overrides.activeLeafId = undefined;
-			if (dropsRecord) overrides.resume = undefined;
+			if (dropsRecord && entry.type === "compaction") {
+				overrides.resume = undefined;
+				// Its masking stays: the copy keeps what the record stored masked ({@link keptResumeMaskPolicy}).
+				const policy = keptResumeMaskPolicy(entry.resume, entry.resumeMaskPolicy);
+				if (policy) overrides.resumeMaskPolicy = policy;
+			}
 			// A cold entry is copied as a new cold entry over the same record; a whole one as a shallow copy.
 			entriesToKeep.push(isColdEntry(entry) ? copyColdEntry(entry, overrides) : { ...entry, ...overrides });
 		}
