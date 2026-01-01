@@ -31,3 +31,16 @@ tar --zstd -xOf "$SC/up/tests.tar.zst" target/nextest/binaries-metadata.json > "
 	{ echo "::error::the archive holds no target/nextest/binaries-metadata.json"; exit 1; }
 python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print("BINARIES", len(m["rust-binaries"]))' "$SC/build/binaries-metadata.json"
 du -k "$SC/up/tests.tar.zst" | sed 's/^/ARCHIVE KiB /'
+# obash's digest, taken here where the binary is built, and carried to the test legs beside the
+# archive (sc/up is the artifact): a leg that hashed the path it is about to probe would compare
+# the file with itself. A digest that is not 64 hex digits is left empty, and a leg with no
+# digest reads UNKNOWN rather than certifying the file at that path.
+obash=$CARGO_TARGET_DIR/debug/obash
+built=
+if [ -f "$obash" ] && [ ! -L "$obash" ]; then
+	built=$(sha256sum "$obash" 2> /dev/null | cut -d' ' -f1) || built=
+	case $built in *[!0-9a-f]* | "") built= ;; esac
+	[ "${#built}" -eq 64 ] || built=
+fi
+echo "obash_sha256=$built" > "$SC/up/build.env"
+echo "OBASH sha256 [${built:-none}]"

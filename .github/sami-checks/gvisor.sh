@@ -16,6 +16,10 @@ mkdir -p "$SC/res/logs" "$SC/meta" "$SC_TREE/target"
 for f in binaries-metadata.json cargo-metadata.json; do
 	cp "$CARGO_TARGET_DIR/nextest/$f" "$SC/meta/$f" || { echo "::error::the archive has no target/nextest/$f: it did not unpack"; exit 1; }
 done
+# The build job's record, which holds the sha256 it took of obash where it was built. The probe
+# inside the sandbox reads it from /sc/meta: a record that is missing leaves no digest, which the
+# probe refuses.
+cp "$SC/archive/build.env" "$SC/meta/build.env" 2> /dev/null || echo "no build.env beside the archive: the REACH probe will read no expected digest"
 # The archive's own target/nextest (its metadata copied to $SC/meta above) and the tree's target/
 # (nextest's store under --workspace-remap) are each a writable tmpfs, so nextest finds its store
 # where it looks while the rest of the archive stays read-only.

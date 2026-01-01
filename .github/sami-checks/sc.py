@@ -1057,6 +1057,18 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None, absen
     return skip_verdict(res)
 
 
+def unattested(res, why):
+    """RES when its job's REACH probe could not read the binary it ran: UNKNOWN, with no pass,
+    no failure and no test another reading could use, whatever path parse_libtest took, and what
+    it would have said kept under `unattested`. The runner used to print the refusal and send the
+    log on as if the binary were attested."""
+    return dict(res, status="UNKNOWN", passed=0, failed=0, tests=[], failures=[],
+                self_skipped=[], skip_only=False,
+                unattested={"why": why, "status": res["status"], "passed": res.get("passed", 0),
+                            "failed": res.get("failed", 0), "failures": list(res.get("failures", []))},
+                note=f"the REACH probe did not reach the binary it ran: {why}"[:400])
+
+
 def gv_control(log, exit_code, secs, row, unit, who, absent_dir=None):
     """The map-limit control's result: libtest's result, UNKNOWN unless every test of
     ORPHAN_CONTROL_TESTS ran to a verdict; the ones that did not are named."""
@@ -6543,6 +6555,26 @@ def selftest_body(d):
     ss = ran["output"][4]
     check("summary step: a job output it cannot write is named in the step summary written before it",
           ("**Exit 0 (PASS)**" in ss, ss.rstrip().endswith("so no reader can see this pass. 2 is not the failure code.")), (True, True))
+    # A REACH refusal reaches the result: the unit reads UNKNOWN with the reason, carries no pass
+    # and no failure, and keeps under unattested what it would have said. The control is the
+    # same log with no refusal, which reads its own verdict.
+    gv_log = os.path.join(d, "gv-unreached.log")
+    open(gv_log, "w").write("".join(json.dumps(e) + chr(10) for e in (
+        {"type": "suite", "event": "started", "test_count": 2},
+        {"type": "test", "event": "started", "name": "a"},
+        {"type": "test", "event": "ok", "name": "a", "exec_time": 1.0},
+        {"type": "test", "event": "started", "name": "b"},
+        {"type": "test", "event": "failed", "name": "b", "exec_time": 1.0, "stdout": "no"},
+        {"type": "suite", "event": "failed", "passed": 1, "failed": 1, "ignored": 0, "measured": 0, "filtered_out": 0})))
+    reached = parse_libtest(gv_log, "101", 2, "gv-set-root", "pi-shell::x", "root")
+    unreached_res = unattested(parse_libtest(gv_log, "101", 2, "gv-set-root", "pi-shell::x", "root"),
+                               "the kernel refused it: EACCES")
+    check("a REACH refusal makes the unit UNKNOWN and lends nothing",
+          (reached["status"], reached["failures"], unreached_res["status"], unreached_res["failures"],
+           unreached_res["tests"], unreached_res["passed"],
+           "the kernel refused it: EACCES" in unreached_res["note"],
+           unreached_res["unattested"]["failures"]),
+          ("FAIL", ["b"], "UNKNOWN", [], [], 0, True, ["b"]))
     # A unit two jobs reported is UNKNOWN.
     json.dump(result("checkts", "check:ts", "runner", "PASS", 0, 1, passed=1), open(os.path.join(res, "dup.json"), "w"))
     rc, out = summary()
@@ -10398,6 +10430,18 @@ def take_absent(args):
     return args[:i] + args[i + 2:], args[i + 1]
 
 
+
+
+def take_unreached(a):
+    """(the arguments without `--unreached WHY`, WHY or None). WHY is the runner's REACH refusal:
+    the unit then reads UNKNOWN and lends no reading to anything, because no job could say which
+    program ran."""
+    if "--unreached" not in a:
+        return a, None
+    i = a.index("--unreached")
+    return a[:i] + a[i + 2:], a[i + 1]
+
+
 def main(argv):
     if not argv:
         sys.exit(__doc__)
@@ -10411,15 +10455,19 @@ def main(argv):
     elif c == "windows-ts":
         cmd_windows_ts()
     elif c == "libtest":
+        a, why = take_unreached(a)
         a, absent_dir = take_absent(a)
-        print(json.dumps(parse_libtest(*a, absent_dir=absent_dir)))
+        res = parse_libtest(*a, absent_dir=absent_dir)
+        print(json.dumps(unattested(res, why) if why else res))
     elif c == "nextest":
         a, absent_dir = take_absent(a)
         junit, ex, secs, row, unit, who = a
         print(json.dumps(parse_junit(junit, ex, secs, row, unit, who, (0,), (100,), absent_dir=absent_dir)))
     elif c == "gv-control":
+        a, why = take_unreached(a)
         a, absent_dir = take_absent(a)
-        print(json.dumps(gv_control(*a, absent_dir=absent_dir)))
+        res = gv_control(*a, absent_dir=absent_dir)
+        print(json.dumps(unattested(res, why) if why else res))
     elif c == "bun":
         print(json.dumps(parse_bun(*a)))
     elif c == "bun-only-here":
