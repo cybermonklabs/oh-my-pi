@@ -26,7 +26,13 @@ import {
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
 
-import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath, type SessionBlobSweep } from "../session/blob-store";
+import {
+	BLOB_HASH_RE,
+	BLOB_STAGING_RE,
+	blobStagingPath,
+	decodeJsonEscapes,
+	type SessionBlobSweep,
+} from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
 import {
@@ -165,6 +171,12 @@ export interface BlobGcResult {
 	fromReferences?: true;
 	/** `--backfill-refs`: the stored sessions whose blob references it wrote, and whether it wrote the mark. */
 	backfill?: { sessions: number; marked: boolean };
+	/**
+	 * Transcripts with a line the census could not parse as JSON, each with how many: such a line is never read as
+	 * naming nothing; its text, as spelled and with JSON's escapes decoded, keeps every blob it names. Set only
+	 * when there are some.
+	 */
+	unparsed?: string[];
 }
 
 export interface ArchiveGcResult {
@@ -606,7 +618,8 @@ async function sessionTreeCensus(
 	}
 }
 
-function collectBlobHashesFromText(text: string, hashes: Set<string>): void {
+/** The blob references `text` spells, in the census's spelling ({@link BLOB_REF_RE}). */
+function collectSpelledBlobHashes(text: string, hashes: Set<string>): void {
 	for (const match of text.matchAll(BLOB_REF_RE)) {
 		const hash = match[1]?.toLowerCase();
 		if (hash && BLOB_HASH_RE.test(hash)) hashes.add(hash);
@@ -614,18 +627,60 @@ function collectBlobHashesFromText(text: string, hashes: Set<string>): void {
 }
 
 /**
- * {@link collectBlobHashesFromText} over the bytes `chunks` yields, a line at
- * a time, holding one chunk and the line it ends inside. A reference never
- * spans lines.
+ * The blobs one transcript line names, read as a reader of the line reads them: the line parsed as JSON, and
+ * every string in it (keys too) searched for references, so an escaped spelling (`\u0062lob:sha256:…`) names its
+ * blob as the plain one does. Answers whether the line parsed. A line that does not (a torn record, text that is
+ * not JSON) is never taken to name nothing: its text is searched as it is spelled and with JSON's escapes
+ * decoded, which finds every reference a reader could decode in it, and the caller reports the transcript.
  */
-async function collectBlobHashesFromChunks(chunks: AsyncIterable<Uint8Array>, hashes: Set<string>): Promise<void> {
+function collectBlobHashesFromLine(text: string, hashes: Set<string>): boolean {
+	if (text.trim() === "") return true;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		collectSpelledBlobHashes(text, hashes);
+		const decoded = decodeJsonEscapes(text);
+		collectSpelledBlobHashes(decoded.text + decoded.carry, hashes);
+		return false;
+	}
+	// A stack, not recursion: a line nested deeper than the call stack still parses.
+	const pending: unknown[] = [parsed];
+	while (pending.length > 0) {
+		const value = pending.pop();
+		if (typeof value === "string") collectSpelledBlobHashes(value, hashes);
+		else if (Array.isArray(value)) for (const entry of value) pending.push(entry);
+		else if (value !== null && typeof value === "object") {
+			for (const [key, entry] of Object.entries(value)) {
+				collectSpelledBlobHashes(key, hashes);
+				pending.push(entry);
+			}
+		}
+	}
+	return true;
+}
+
+/**
+ * {@link collectBlobHashesFromLine} over the bytes `chunks` yields, a line at a time, holding one chunk and the
+ * line it ends inside. A reference never spans lines. Answers how many lines did not parse.
+ */
+async function collectBlobHashesFromChunks(chunks: AsyncIterable<Uint8Array>, hashes: Set<string>): Promise<number> {
 	const decoder = new TextDecoder();
 	const lines = new ConcatSink();
+	let unparsed = 0;
 	for await (const chunk of chunks) {
-		for (const line of lines.appendAndFlushLines(chunk)) collectBlobHashesFromText(decoder.decode(line), hashes);
+		for (const line of lines.appendAndFlushLines(chunk)) {
+			if (!collectBlobHashesFromLine(decoder.decode(line), hashes)) unparsed++;
+		}
 	}
 	const tail = lines.flush();
-	if (tail) collectBlobHashesFromText(decoder.decode(tail), hashes);
+	if (tail && !collectBlobHashesFromLine(decoder.decode(tail), hashes)) unparsed++;
+	return unparsed;
+}
+
+/** The report of a transcript with lines the census could not parse (see {@link BlobGcResult.unparsed}). */
+function unparsedReport(file: string, lines: number): string {
+	return `${file}: ${lines} line${lines === 1 ? " is" : "s are"} not JSON; the blobs their text names are kept`;
 }
 
 /** The first way `after` differs from `before`, or undefined when it does not. */
@@ -683,7 +738,7 @@ async function collectReferencedBlobHashes(
 	sessionNames: string[],
 	blobDir: string,
 	track: ProgressTracker,
-): Promise<{ hashes: Set<string>; unresolved: string[]; leases: FileLockHandle[] }> {
+): Promise<{ hashes: Set<string>; unresolved: string[]; unparsed: string[]; leases: FileLockHandle[] }> {
 	// The names come from the census, so the set this reads is exactly the
 	// set that is compared afterwards. They are deduplicated as text and no
 	// further: a key that resolved symlinks dropped an alias before anything
@@ -697,6 +752,7 @@ async function collectReferencedBlobHashes(
 	const blobDirAtStart = await statIfPresent(blobDir);
 	const hashes = new Set<string>();
 	const unresolved: string[] = [];
+	const unparsed: string[] = [];
 	const read = new Set<string>();
 	// Held, not probed: released by the caller once the deletions are done.
 	const leases: FileLockHandle[] = [];
@@ -784,13 +840,17 @@ async function collectReferencedBlobHashes(
 			const magic = Buffer.allocUnsafe(2);
 			const { bytesRead } = await held.read(magic, 0, 2, 0);
 			const compressed = bytesRead === 2 && magic[0] === 0x1f && magic[1] === 0x8b;
-			// Read through the descriptor, not reopened by name. Keep raw-text
-			// matching: recoverable malformed records can still own blobs.
+			// Read through the descriptor, not reopened by name. Each line is read as JSON; one that is not keeps
+			// what its text names, since recoverable malformed records can still own blobs, and is reported.
+			let unparsedLines = 0;
 			await scanSessionLines(
 				Readable.toWeb(held.createReadStream({ autoClose: false, start: 0 })) as ReadableStream<Uint8Array>,
 				compressed,
-				line => collectBlobHashesFromText(decoder.decode(line), hashes),
+				line => {
+					if (!collectBlobHashesFromLine(decoder.decode(line), hashes)) unparsedLines++;
+				},
 			);
+			if (unparsedLines > 0) unparsed.push(unparsedReport(file, unparsedLines));
 		} catch (error) {
 			// A decision taken is a decision reported: a read that fails here
 			// used to throw out of the whole command, so a caller asking for
@@ -809,7 +869,7 @@ async function collectReferencedBlobHashes(
 	else if (standing.dev !== blobDirAtStart?.dev || standing.ino !== blobDirAtStart.ino) {
 		unresolved.push(`${blobDir}: its identity changed while the sweep was reading`);
 	}
-	return { hashes, unresolved, leases };
+	return { hashes, unresolved, unparsed, leases };
 }
 
 /**
@@ -1034,17 +1094,19 @@ async function runBlobGc(
 			let unwritten = 0;
 			for (const file of stored) {
 				let named = new Set<string>();
+				let unparsedLines = 0;
 				try {
 					// Raced by a rewrite: read it again, never skip it, or the blobs only it references would go.
-					await retryRacedRead(() => {
+					await retryRacedRead(async () => {
 						named = new Set();
-						return collectBlobHashesFromChunks(transcriptByteChunks(file, storage), named);
+						unparsedLines = await collectBlobHashesFromChunks(transcriptByteChunks(file, storage), named);
 					});
 				} catch (error) {
 					// Removed since the listing: it references nothing anymore.
 					if (codeOf(error) !== "ENOENT") throw error;
 					continue;
 				}
+				if (unparsedLines > 0) referenced.unparsed.push(unparsedReport(file, unparsedLines));
 				for (const hash of named) referenced.hashes.add(hash);
 				if (!writing?.backfillReferences || !backfill || named.size === 0) continue;
 				try {
@@ -1071,6 +1133,7 @@ async function runBlobGc(
 			errors: [],
 			...(marked ? { fromReferences: true } : {}),
 			...(backfill ? { backfill } : {}),
+			...(referenced.unparsed.length > 0 ? { unparsed: referenced.unparsed } : {}),
 		};
 		// A sweep that could not finish reading keeps. Every refusal above is a
 		// reading this run knows is incomplete — a path it could not follow, a
@@ -1129,10 +1192,10 @@ async function runBlobGc(
 			if (options.apply) await unlinkBlobFile(file.path, result);
 		}
 		// Under SQL session storage, the blob table's rows no session names go as well, while the
-		// sessions read above are still held.
+		// sessions read above are still held. The table judges their age by the database's clock.
 		if (storage.blobTier) {
 			try {
-				result.table = await storage.blobTier.sweep(referenced.hashes, deleteBeforeMs, options.apply);
+				result.table = await storage.blobTier.sweep(referenced.hashes, GC_WRITE_GRACE_MS, options.apply);
 			} catch (error) {
 				result.errors.push(`blob table: ${error instanceof Error ? error.message : String(error)}`);
 			}
@@ -2177,7 +2240,12 @@ function renderText(result: GcResult): string {
 		if (result.blobs.table) {
 			const table = result.blobs.table;
 			lines.push(`blob table: ${table.deleted}/${table.candidates} rows, ${formatBytes(table.bytes)}`);
+			if (table.claimed) lines.push(`blob table kept, claimed by a write meanwhile: ${table.claimed} rows`);
+			if (table.unaged) {
+				lines.push(`blob table kept, age not established at the database's clock: ${table.unaged} rows`);
+			}
 		}
+		for (const report of result.blobs.unparsed ?? []) lines.push(`blob refs from text, not JSON: ${report}`);
 		if (result.blobs.fromReferences) lines.push("blob refs: read from the references table (marked complete)");
 		if (result.blobs.backfill) {
 			const backfill = result.blobs.backfill;

@@ -212,11 +212,13 @@ export interface SessionBlobTier {
 	 */
 	reference(sessionPath: string, hashes: readonly string[]): Promise<void>;
 	/**
-	 * `omp gc`'s sweep: delete the blobs created before `beforeMs` that no
+	 * `omp gc`'s sweep: delete the blobs older than `graceMs` that no
 	 * session's references name and `referenced` (the hashes named in any
-	 * transcript gc read) lacks. Without `apply`, only counts.
+	 * transcript gc read) lacks. The age is the store's own clock at both
+	 * ends, never this process's; a blob whose age the store's clock does not
+	 * establish stays, and is counted. Without `apply`, only counts.
 	 */
-	sweep(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep>;
+	sweep(referenced: ReadonlySet<string>, graceMs: number, apply: boolean): Promise<SessionBlobSweep>;
 	/**
 	 * Whether the tier's references are complete: a full backfill (`omp gc --blobs --backfill-refs`) wrote
 	 * the references of every stored session's blobs and then this mark, so `gc` takes the blobs stored
@@ -235,11 +237,21 @@ export interface SessionBlobTier {
 	referenced?(hashes: readonly string[]): Promise<Set<string>>;
 }
 
-/** What {@link SessionBlobTier.sweep} found and deleted. */
+/** What {@link SessionBlobTier.sweep} found and deleted, and what it kept that it would have judged. */
 export interface SessionBlobSweep {
 	candidates: number;
 	deleted: number;
 	bytes: number;
+	/**
+	 * Blobs kept because the store's clock readings in the sweep disagreed on their age (the clock moved, or two
+	 * readings came from different clocks): old by one reading and new by another. Set only when there are some.
+	 */
+	unaged?: number;
+	/**
+	 * Candidates kept because a write landed each again after the sweep chose it: the write's claim of the row,
+	 * which the sweep's lock waited for while the write was open, stamped it new. Set only when there are some.
+	 */
+	claimed?: number;
 }
 
 export class BlobStore {
@@ -410,6 +422,56 @@ export function parseBlobRef(data: string): string | null {
 		return null;
 	}
 	return hash;
+}
+
+const JSON_SHORT_ESCAPES: Record<string, string> = {
+	'"': '"',
+	"\\": "\\",
+	"/": "/",
+	b: "\b",
+	f: "\f",
+	n: "\n",
+	r: "\r",
+	t: "\t",
+};
+
+/**
+ * `text` with its JSON string escapes decoded, read left to right as `JSON.parse` reads a string's
+ * contents: `\uXXXX` and the short escapes become their characters, `\\` one backslash, and an escape
+ * JSON does not have stays as it is. Decoding a whole line decodes every string in it the way a reader
+ * of the line does, since valid JSON has no backslash outside its strings, so a blob reference a reader
+ * finds by parsing the line is found in the decoded text, however it is spelled (`\u0062lob:sha256:…`
+ * names the same blob as `blob:sha256:…`). For text that arrives in pieces, `carry` is what the
+ * previous piece left: an escape its end cut, which this piece completes; answers the decoded text
+ * and the escape this piece's end cut, if any, for the next call.
+ */
+export function decodeJsonEscapes(text: string, carry = ""): { text: string; carry: string } {
+	const input = carry + text;
+	let out = "";
+	let copied = 0;
+	let at = input.indexOf("\\");
+	while (at >= 0) {
+		out += input.slice(copied, at);
+		const kind = input[at + 1];
+		if (kind === undefined) return { text: out, carry: input.slice(at) };
+		if (kind === "u") {
+			const digits = input.slice(at + 2, at + 6);
+			if (/^[0-9a-fA-F]{4}$/.test(digits)) {
+				out += String.fromCharCode(Number.parseInt(digits, 16));
+				copied = at + 6;
+			} else if (digits.length < 4 && /^[0-9a-fA-F]*$/.test(digits)) {
+				return { text: out, carry: input.slice(at) };
+			} else {
+				out += "\\u";
+				copied = at + 2;
+			}
+		} else {
+			out += JSON_SHORT_ESCAPES[kind] ?? `\\${kind}`;
+			copied = at + 2;
+		}
+		at = input.indexOf("\\", copied);
+	}
+	return { text: out + input.slice(copied), carry: "" };
 }
 
 /** Identify provider transport image data URLs so persistence can externalize and restore them losslessly. */
