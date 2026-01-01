@@ -48,7 +48,11 @@ import { isSettingsInitialized, Settings } from "../config/settings";
 import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
 import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
 import { messageVersions } from "../hindsight/transcript";
-import { hasStoredMemoryTranscriptRanges, sealMemoryTranscriptRanges } from "../hindsight/memory-transcript";
+import {
+	hasStoredMemoryTranscriptRanges,
+	MaskedScopeKeyUnavailableError,
+	sealMemoryTranscriptRanges,
+} from "../hindsight/memory-transcript";
 import { hasStoredPromptRanges, sealStoredPromptRanges } from "./session-tools";
 import {
 	coalesceStoredSessionLines,
@@ -214,7 +218,12 @@ import {
 	recordWithinCap,
 	refreshedResumeRecord,
 } from "./resume-record";
-import { type ResumeStateMaskChange, resumeStateMaskChange } from "./resume-state-mask";
+import {
+	maskResumeState,
+	type ResumeStateMaskChange,
+	resumeBuiltStateMaskChange,
+	resumeStateMaskChange,
+} from "./resume-state-mask";
 import {
 	captureSessionReducer,
 	changesBeforeCut,
@@ -2850,12 +2859,16 @@ export class SessionManager {
 		"write-epoch": 0,
 		"rewrite-epoch": 0,
 		"base-state-literal": 0,
+		/** A state a build made, from a base or from every entry, holds a literal outside a Hindsight scope. */
+		"built-state-literal": 0,
 		"base-rule-changed": 0,
 		"encoded-state-literal": 0,
 		"state-decode-failed": 0,
 		"patch-source-changed": 0,
 		"restored-provenance": 0,
 		"foreign-session": 0,
+		/** A scope a record stored masked must stay masked, and no key to mask it can be read or made. */
+		"masked-scope-key": 0,
 	};
 	/** Complete-history rebuilds after the base-state literal or rule-identity check rejects a base; not record omissions. */
 	static readonly storeMaskRecordFallbacks = {
@@ -2864,6 +2877,11 @@ export class SessionManager {
 		"encoded-state-literal": 0,
 		"state-decode-failed": 0,
 	};
+	/**
+	 * Record builds that stored a Hindsight scope the mask holds in its masked form, so the record holds no part of it and
+	 * resume still finds the scope's state. Counted per build, before the record's later checks.
+	 */
+	static storeMaskRecordMaskedScopes = 0;
 	/**
 	 * How often a held transcript that nothing wakes says it is still held (see `#armHeldEscalation`). A send runs
 	 * only when another write lands on the store, so without this a quiet hold would report nothing at all.
@@ -12911,6 +12929,31 @@ export class SessionManager {
 					: (id, state) => {
 							const reason = resumeStateMaskChange(id, state, mask);
 							return reason !== undefined && this.#rejectMaskedBase(reason, compaction.id);
+						},
+			// The states this build made, from a previous record and the entries after its cut, or from every entry: an
+			// entry's encoded text reaches them unmasked. A Hindsight scope the mask holds is stored masked, so resume
+			// still finds its state, and so is one a record stored masked before, the base or one this build refused,
+			// with any mask or none; any other literal there leaves the compaction without a record.
+			recordStateMask: (id, state, refused) => {
+				let masked: unknown;
+				try {
+					masked = maskResumeState(id, state, mask, refused);
+				} catch (error) {
+					// No key to mask a scope that must stay masked: the record is left out, never written unmasked.
+					if (error instanceof MaskedScopeKeyUnavailableError) {
+						this.#omitMaskedRecord("masked-scope-key", compaction.id);
+					}
+					throw error;
+				}
+				if (masked !== undefined) SessionManager.storeMaskRecordMaskedScopes++;
+				return masked;
+			},
+			recordStateMaskChanged:
+				mask === null || mask.empty
+					? undefined
+					: (id, state) => {
+							const reason = resumeBuiltStateMaskChange(id, state, mask);
+							return reason !== undefined && this.#omitMaskedRecord(reason, compaction.id);
 						},
 		});
 		if (record) {
