@@ -20,6 +20,7 @@ import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { syncFileContents } from "../utils/atomic-file";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
 import type { SessionBlobTier } from "./blob-store";
+import type { MemoryJournalNsMap } from "./journal-ns/tree/memory-store";
 import type {
 	SessionStorageChunk,
 	SessionStorageFullRead,
@@ -204,6 +205,20 @@ export class SessionWriteConflictError extends Error {
 		this.path = path;
 		this.expectedSize = expectedSize;
 		this.actualSize = actualSize;
+	}
+}
+
+/**
+ * A delete, rename, rewrite or title edit of a session file that a journal-ns capture reservation holds (C1.1: a
+ * capture reserved and not yet retained or refused). The store changed nothing: the file keeps its bytes.
+ */
+export class SessionCaptureReservedError extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(`Session file has a capture reserved and not yet retained: ${path}.`);
+		this.name = "SessionCaptureReservedError";
+		this.path = path;
 	}
 }
 
@@ -5134,6 +5149,68 @@ export class MemorySessionStorage implements SessionStorage {
 	#files = new Map<string, MemoryFileEntry>();
 	/** The spend summary each entry's last write published ({@link readSpend}); a rename keeps the entry and it. */
 	#spend = new WeakMap<MemoryFileEntry, SessionSpend>();
+	/** The journal-ns tree ledger's maps, kept beside the backing map and gone with it. */
+	#journalNsLedger = new Map<string, unknown>();
+	/**
+	 * Each path's journal incarnation: kept across appends and rewrites of one session's journal, dropped by an unlink,
+	 * a rename, or a write whose session header names another session than the one it replaces.
+	 */
+	#incarnations = new Map<string, string>();
+	/**
+	 * The journal-ns capture reservations of each path, by token (C1.1). They live in the process, as this store does,
+	 * and go with it. A path that has one refuses a rewrite, a title edit, a rename from it or onto it, and an unlink.
+	 */
+	#captures = new Map<string, Set<string>>();
+	/** The path of each capture reservation, by token. */
+	#captureKeys = new Map<string, string>();
+
+	/**
+	 * The journal-ns tree ledger's view of this store (build plan D.11, memory): the backing map is the namespace,
+	 * every key is an exact string, and the ledger lives and dies with the map.
+	 */
+	journalNsMap(): MemoryJournalNsMap {
+		return {
+			map: this.#files,
+			ledger: this.#journalNsLedger,
+			keys: () => [...this.#files.keys()],
+			read: key => {
+				const entry = this.#files.get(key);
+				return entry ? materializeMemoryEntry(entry) : undefined;
+			},
+			incarnation: key => {
+				if (!this.#files.has(key)) return undefined;
+				let incarnation = this.#incarnations.get(key);
+				if (!incarnation) {
+					incarnation = crypto.randomUUID();
+					this.#incarnations.set(key, incarnation);
+				}
+				return incarnation;
+			},
+			append: (key, text) => this.appendSync(key, text),
+			reserve: key => {
+				const token = crypto.randomUUID();
+				const held = this.#captures.get(key) ?? new Set<string>();
+				held.add(token);
+				this.#captures.set(key, held);
+				this.#captureKeys.set(token, key);
+				return token;
+			},
+			release: token => {
+				const key = this.#captureKeys.get(token);
+				if (key === undefined) return;
+				this.#captureKeys.delete(token);
+				const held = this.#captures.get(key);
+				held?.delete(token);
+				if (held?.size === 0) this.#captures.delete(key);
+			},
+			held: token => this.#captureKeys.has(token),
+		};
+	}
+
+	/** The refusal of a change that ends the bytes at `path` while a capture reservation holds it. */
+	#captured(path: string): SessionCaptureReservedError | undefined {
+		return this.#captures.has(path) ? new SessionCaptureReservedError(path) : undefined;
+	}
 
 	#requireEntry(path: string): MemoryFileEntry {
 		const entry = this.#files.get(path);
@@ -5159,13 +5236,24 @@ export class MemorySessionStorage implements SessionStorage {
 		if (options?.expectedSize !== undefined && actualSize !== options.expectedSize) {
 			throw new SessionWriteConflictError(path, options.expectedSize, actualSize);
 		}
+		const captured = this.#captured(path);
+		if (captured) throw captured;
+		const previous = this.#files.get(path);
 		const entry = createMemoryFileEntry(content, Date.now());
+		if (previous) {
+			const before = storedSessionHeaderRecord(materializeMemoryEntry(previous))?.header?.id;
+			const after = storedSessionHeaderRecord(content)?.header?.id;
+			// Another session's journal at the path is a new journal (design I: a reused name gets a new binding).
+			if (before !== undefined && after !== undefined && before !== after) this.#incarnations.delete(path);
+		}
 		this.#files.set(path, entry);
 		if (options?.spendCost !== undefined) this.#spend.set(entry, { cost: options.spendCost, size: entry.size });
 	}
 
 	async updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void> {
 		const entry = this.#requireEntry(path);
+		const captured = this.#captured(path);
+		if (captured) throw captured;
 		const next = createMemoryFileEntry(overlayTitleSlotContent(materializeMemoryEntry(entry), update), Date.now());
 		this.#files.set(path, next);
 		// A title changes no spend: a summary valid before stays valid.
@@ -5305,13 +5393,20 @@ export class MemorySessionStorage implements SessionStorage {
 	rename(path: string, nextPath: string): Promise<void> {
 		const entry = this.#files.get(path);
 		if (!entry) return Promise.reject(memoryFileNotFound(path));
+		const captured = this.#captured(path) ?? this.#captured(nextPath);
+		if (captured) return Promise.reject(captured);
 		this.#files.set(nextPath, entry);
 		this.#files.delete(path);
+		this.#incarnations.delete(path);
+		this.#incarnations.delete(nextPath);
 		return Promise.resolve();
 	}
 
 	unlink(path: string): Promise<void> {
+		const captured = this.#captured(path);
+		if (captured) return Promise.reject(captured);
 		this.#files.delete(path);
+		this.#incarnations.delete(path);
 		return Promise.resolve();
 	}
 	deleteSessionWithArtifacts(_sessionPath: string): Promise<void> {

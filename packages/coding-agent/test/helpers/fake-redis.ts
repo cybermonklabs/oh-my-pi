@@ -44,6 +44,14 @@ export interface FakeRedis extends RedisSessionStorageClient {
 /** A script's run, given its keys and its arguments; a missing hash field is null, as a script's nil reply is. */
 type FakeScript = (keys: string[], argv: string[]) => unknown;
 
+/** One write of a tree script's intent (see `TREE_COMMON` in redis-session-storage.ts). */
+interface TreeIntentWrite {
+	readonly op: "set" | "del" | "hset";
+	readonly key: string;
+	readonly field?: string;
+	readonly value?: string;
+}
+
 /** A write a script runs: its command, in lower case, and what it does. */
 type FakeWrite = readonly [command: string, write: () => void];
 
@@ -105,6 +113,17 @@ function isTitleMeta(value: string | null): boolean {
  * A fake server over two maps. It answers each script the storage sends by the marker on the script's first line,
  * doing in TypeScript what that script does on a server.
  */
+/** A `\\uD800`-`\\uDFFF` escape (not after an escaped backslash): what `JSON.stringify` writes for a lone surrogate. */
+const SURROGATE_ESCAPE = /(?<=(?:^|[^\\])(?:\\\\)*)\\u[dD][89a-fA-F][0-9a-fA-F]{2}/g;
+
+/**
+ * The tree scripts' `decoded` over cjson: cjson refuses a surrogate escape, so the scripts read the text again with
+ * each one as `\\u0000`. `JSON.parse` alone would accept what cjson refuses and hide a record the server cannot read.
+ */
+function scriptDecoded(text: string): unknown {
+	return JSON.parse(text.replace(SURROGATE_ESCAPE, "\\u0000"));
+}
+
 export function createFakeRedis(): FakeRedis {
 	const strings = new Map<string, string>();
 	const hashes = new Map<string, Map<string, string>>();
@@ -232,6 +251,21 @@ export function createFakeRedis(): FakeRedis {
 
 	/** The field of the generation hash that keeps `path`'s spend summary, as the scripts' `SPEND` names it. */
 	const spendField = (path: string): string => `\0spend\0${path}`;
+	/** The generation hash field of a path's capture reservations, as the storage's `CAPTURED` names it. */
+	const captureField = (path: string): string => `\0capt\0${path}`;
+	/** Whether a live capture reservation holds `path`, as the storage's `captured` decides it, on this clock. */
+	const captured = (generationKey: string, path: string): boolean => {
+		const raw = fieldOf(generationKey, captureField(path));
+		if (raw === null) return false;
+		let held: unknown;
+		try {
+			held = JSON.parse(raw);
+		} catch {
+			return true;
+		}
+		if (typeof held !== "object" || held === null) return true;
+		return Object.values(held).some(expires => typeof expires !== "number" || expires > Date.now());
+	};
 
 	/**
 	 * The summary text of `path`'s spend field while it is bound, as the scripts' `bound_spend` reads it: its summary
@@ -310,13 +344,221 @@ export function createFakeRedis(): FakeRedis {
 	/** Whether a read script trusts the index: the mark at `key` reads `done:`. */
 	const done = (key: string | undefined): boolean => key !== undefined && (markAt(key)?.startsWith("done:") ?? false);
 
+	/** A tree script's fault seam (its ARGV[1]): fail at `step`, after the writes before it. */
+	const treeStep = (fault: string, step: string): void => {
+		if (fault === step) throw new Error(`ERR OMP_TREE_FAULT ${step}`);
+	};
+
+	/** One write of a tree script's intent, as `TREE_COMMON`'s `apply` runs it. */
+	const applyTreeWrite = (write: TreeIntentWrite): void => {
+		if (write.op === "set") setString(write.key, write.value ?? "");
+		else if (write.op === "del") deleteKey(write.key);
+		else setField(write.key, write.field ?? "", write.value ?? "");
+	};
+
+	/**
+	 * `TREE_COMMON`'s `resolve`: roll forward every pending intent in `intentsKey` whose writes all name `declared`
+	 * keys; when one names a declared key and one that is not, write nothing and return the undeclared keys.
+	 */
+	const resolveTreeIntents = (intentsKey: string, declared: ReadonlySet<string>): string[] | undefined => {
+		const missing: string[] = [];
+		const todo: [string, TreeIntentWrite[]][] = [];
+		for (const [id, text] of hashAt(intentsKey) ?? []) {
+			const writes = JSON.parse(text) as TreeIntentWrite[];
+			if (!writes.some(write => declared.has(write.key))) continue;
+			const undeclared = writes.filter(write => !declared.has(write.key)).map(write => write.key);
+			if (undeclared.length > 0) missing.push(...undeclared);
+			else todo.push([id, writes]);
+		}
+		if (missing.length > 0) return missing;
+		for (const [id, writes] of todo) {
+			for (const write of writes) applyTreeWrite(write);
+			deleteField(intentsKey, id);
+		}
+		return undefined;
+	};
+
+	/**
+	 * A tree record against the stamp a commit expects (`TREE_COMMON`'s `stale_against`): `<revision>`, or
+	 * `<revision>\n<tree ID>\n<root incarnation>`. The record's own stamp when it is not the expected one.
+	 */
+	const staleAgainst = (key: string, want: string): string | undefined => {
+		const cut = want.indexOf("\n");
+		const expected = Number(cut < 0 ? want : want.slice(0, cut));
+		const text = strings.get(key);
+		if (text === undefined) return expected === 0 ? undefined : "0";
+		const record = scriptDecoded(text) as { revision: number; treeId: string; root: { incarnation: string } };
+		const tree = `${record.treeId}\n${record.root.incarnation}`;
+		const found = Number(record.revision);
+		return found !== expected || (cut >= 0 && want.slice(cut + 1) !== tree) ? `${found}\n${tree}` : undefined;
+	};
+
 	/** What each script does, by its marker, as the storage's script with that marker does it. */
 	const scripts: Record<string, FakeScript> = {
+		"-- OMP_TREE_CAS": (keys, [fault = "", operationId = "", trees = "0", receipts = "0", _extra, ...rest]) => {
+			const [intentsKey] = keys;
+			const nt = Number(trees);
+			const nr = Number(receipts);
+			const missing = resolveTreeIntents(intentsKey, new Set(keys));
+			if (missing) return ["undeclared", ...missing];
+			for (let i = 0; i < nt; i++) {
+				const want = rest[2 * i] ?? "0";
+				const found = want === "-1" ? undefined : staleAgainst(keys[1 + i], want);
+				if (found !== undefined) return ["stale", keys[1 + i], want, found];
+			}
+			for (let j = 0; j < nr; j++) {
+				const receipt = keys[1 + nt + j];
+				const published = fieldOf(receipt, "pending") !== null || fieldOf(receipt, "settled") !== null;
+				if (rest[2 * nt + 2 * j + 1] === "1" && published) return ["published", receipt];
+			}
+			const writes: TreeIntentWrite[] = [];
+			for (let i = 0; i < nt; i++) {
+				const next = rest[2 * i + 1];
+				if (next === "") writes.push({ op: "del", key: keys[1 + i] });
+				else if (next !== "=") writes.push({ op: "set", key: keys[1 + i], value: next });
+			}
+			for (let j = 0; j < nr; j++) {
+				const next = rest[2 * nt + 2 * j];
+				if (next === "") continue;
+				const held = fieldOf(keys[1 + nt + j], "capability");
+				const heldState =
+					held === null ? undefined : (scriptDecoded(held) as { capabilityId: string; state: string });
+				const nextState = scriptDecoded(next) as { capabilityId: string };
+				const kept = heldState?.state === "admitted" && heldState.capabilityId !== nextState.capabilityId;
+				if (!kept) writes.push({ op: "hset", key: keys[1 + nt + j], field: "capability", value: next });
+			}
+			if (writes.length > 0) {
+				treeStep(fault, "before-intent");
+				setField(intentsKey, operationId, JSON.stringify(writes));
+				treeStep(fault, "after-intent");
+				for (const [index, write] of writes.entries()) {
+					applyTreeWrite(write);
+					if (index === 0) treeStep(fault, "after-first-update");
+				}
+				treeStep(fault, "after-updates");
+				deleteField(intentsKey, operationId);
+			}
+			return [
+				"ok",
+				...keys.slice(1, 1 + nt).map(key => strings.get(key) ?? ""),
+				...keys.slice(1 + nt, 1 + nt + nr).map(key => fieldOf(key, "capability") ?? ""),
+			];
+		},
+		"-- OMP_COMMIT_MUTATION": (keys, argv) => {
+			const [
+				fault = "",
+				extra,
+				chain,
+				tree,
+				mutationId = "",
+				capability,
+				length,
+				generation,
+				receipt = "",
+				admitted,
+			] = argv;
+			const nc = Number(chain);
+			const nw = Number(tree);
+			const na = keys.length - 2 - nc - nw - Number(extra);
+			const appendKeys = keys.slice(0, na);
+			const appendArgv = argv.slice(10 + nc + 2 * nw, 16 + nc + 2 * nw);
+			const intentsKey = keys[na];
+			const receiptKey = keys[na + 1];
+			const mark = na > 4 && markAt(appendKeys[na - 1]) !== undefined ? 1 : 0;
+			const missing = resolveTreeIntents(intentsKey, new Set(keys));
+			if (missing) return ["undeclared", ...missing, mark];
+			for (let i = 0; i < nc + nw; i++) {
+				const want = argv[10 + i] ?? "0";
+				const found = staleAgainst(keys[na + 2 + i], want);
+				if (found !== undefined) return ["stale", keys[na + 2 + i], want, found, mark];
+			}
+			if ((fieldOf(receiptKey, "capability") ?? "") !== capability) return ["stale", receiptKey, "", "", mark];
+			const held = fieldOf(appendKeys[2], appendArgv[1] ?? "") ?? "";
+			if (byteLength(appendKeys[0]) !== Number(length) || held !== generation) return ["moved", mark];
+			setField(receiptKey, "pending", mutationId);
+			treeStep(fault, "after-pending");
+			const [grown, index] = scripts["-- OMP_APPEND"](appendKeys, appendArgv) as [number, number];
+			treeStep(fault, "after-body");
+			if (nw === 1) {
+				const next = argv[11 + nc] ?? "";
+				if (next === "") deleteKey(keys[na + 2 + nc]);
+				else setString(keys[na + 2 + nc], next);
+			}
+			if (admitted) setField(receiptKey, "capability", admitted);
+			setField(receiptKey, "settled", receipt);
+			deleteField(receiptKey, "pending");
+			return ["ok", grown, index];
+		},
+		"-- OMP_RETAINED_PUT": ([objectKey, generationKey, sourceKey], [meta = "", text = "", token = "", path = ""]) => {
+			if (token !== "") {
+				const raw = fieldOf(generationKey, captureField(path));
+				if (raw === null) return ["lost"];
+				let held: Record<string, unknown> | undefined;
+				try {
+					const parsed: unknown = JSON.parse(raw);
+					if (typeof parsed === "object" && parsed !== null) held = parsed as Record<string, unknown>;
+				} catch {
+					// As the script's pcall decides: a value it cannot read proves no live reservation.
+				}
+				if (!held) return ["lost"];
+				const expires = held[token];
+				if (expires === undefined) return ["lost"];
+				// A value that is not a number holds, as `captured` reads one it cannot measure.
+				const ms = Number(expires);
+				if (Number.isFinite(ms) && ms <= Date.now()) return ["lost"];
+				if (!strings.has(sourceKey)) return ["gone"];
+			}
+			if (strings.has(objectKey) || hashes.has(objectKey)) return ["exists"];
+			setField(objectKey, "meta", meta);
+			setField(objectKey, "text", text);
+			return ["ok"];
+		},
+		"-- OMP_RETAINED_REF": ([objectKey, refsKey], [op, meta, holder = ""]) => {
+			if (op === "remove") {
+				deleteField(refsKey, holder);
+				return ["removed"];
+			}
+			if (fieldOf(objectKey, "meta") !== meta) return ["missing"];
+			if (op === "add") {
+				setField(refsKey, holder, "1");
+				return ["added"];
+			}
+			const holders = [...(hashAt(refsKey)?.keys() ?? [])];
+			if (holders.length > 0) return ["referenced", ...holders];
+			deleteKey(objectKey);
+			return ["retired"];
+		},
+		"-- OMP_CAPTURE": ([generationKey], [op, path, token, expiryMs]) => {
+			const field = captureField(path);
+			const raw = fieldOf(generationKey, field);
+			let held: Record<string, unknown> = {};
+			try {
+				const parsed: unknown = raw === null ? {} : JSON.parse(raw);
+				if (typeof parsed === "object" && parsed !== null) held = parsed as Record<string, unknown>;
+			} catch {
+				// An unreadable value holds nothing a reservation keeps, as the script's pcall decides.
+			}
+			const now = Date.now();
+			const kept: Record<string, number> = {};
+			for (const [owner, expires] of Object.entries(held)) {
+				if (typeof expires === "number" && expires > now) kept[owner] = expires;
+			}
+			if (op === "renew" && kept[token] === undefined) return 0;
+			if (op === "release") delete kept[token];
+			else kept[token] = now + Number(expiryMs);
+			runWrites([
+				Object.keys(kept).length === 0
+					? ["hdel", () => deleteField(generationKey, field)]
+					: ["hset", () => setField(generationKey, field, JSON.stringify(kept))],
+			]);
+			return 1;
+		},
 		"-- OMP_WRITE_FULL": (keys, [content, path, mtimeMs, hasTitle, title, expected, token, _id, summary]) => {
 			const [fileKey, metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 4);
 			const actual = strings.has(fileKey) ? byteLength(fileKey) : -1;
 			if (expected !== "" && Number(expected) !== actual) return [0, actual, Number(index)];
+			if (captured(generationKey, path)) return [-2, 0, Number(index)];
 			// The script's reads of the hashes it writes, before its first write.
 			fieldOf(metaKey, path);
 			fieldOf(titleKey, path);
@@ -366,6 +608,10 @@ export function createFakeRedis(): FakeRedis {
 			if (staged !== Number(size)) {
 				runWrites([["del", () => deleteKey(stagingKey)]]);
 				return [-1, staged, Number(index)];
+			}
+			if (captured(generationKey, path)) {
+				runWrites([["del", () => deleteKey(stagingKey)]]);
+				return [-2, 0, Number(index)];
 			}
 			// The script's reads of the hashes it writes, before its first write.
 			fieldOf(metaKey, path);
@@ -439,6 +685,7 @@ export function createFakeRedis(): FakeRedis {
 			const [metaKey, titleKey, generationKey, fileKey] = keys;
 			const index = indexed(keys, 4);
 			if (!strings.has(fileKey)) return [0, Number(index)];
+			if (captured(generationKey, path)) return [-2, Number(index)];
 			const kept = heldToken(metaKey, generationKey, path) ?? token;
 			// The script's read of the title hash, before its first write.
 			fieldOf(titleKey, path);
@@ -602,6 +849,7 @@ export function createFakeRedis(): FakeRedis {
 			const [srcKey, dstKey, metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 5);
 			if (noReplace === "1" && strings.has(dstKey)) return [0, Number(index)];
+			if (src !== dst && (captured(generationKey, src) || captured(generationKey, dst))) return [-2, Number(index)];
 			// The script's reads of the hashes it writes, before its first write; the first, the title read, fails the
 			// script there, as the test set.
 			checkFailure("hget");
@@ -733,6 +981,8 @@ export function createFakeRedis(): FakeRedis {
 			}
 			const declared = new Set(keys.slice(wide ? 8 : 3));
 			if (paths.some(path => !declared.has(prefix + path))) return [0, paths, Number(index)];
+			const reserved = paths.find(path => captured(generationKey, path));
+			if (reserved !== undefined) return [-2, reserved, Number(index)];
 			// The script's reads of the hashes it writes, before its first write.
 			if (paths.length > 0) {
 				fieldOf(metaKey, paths[0]);
@@ -754,6 +1004,7 @@ export function createFakeRedis(): FakeRedis {
 							() => {
 								deleteField(generationKey, path);
 								deleteField(generationKey, spendField(path));
+								deleteField(generationKey, captureField(path));
 							},
 						],
 						...(index ? ([["hdel", () => deleteField(sizesKey, path)]] as FakeWrite[]) : []),
@@ -787,6 +1038,7 @@ export function createFakeRedis(): FakeRedis {
 				return 1;
 			}
 			if (command === "HSET") return setField(args[0], args[1], args[2]) ? 1 : 0;
+			if (command === "HGET") return fieldOf(args[0], args[1]);
 			if (command !== "EVAL") throw new Error(`Unsupported Redis command: ${command}`);
 			const [source = "", keyCount = ""] = args;
 			const count = Number(keyCount);
