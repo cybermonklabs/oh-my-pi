@@ -268,6 +268,37 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect(second.asset).toBe("asset-ok");
 	});
 
+	// Bun keeps every module it evaluates for the life of the process: an unchanged extension loaded again (by an
+	// isolated subagent's session, say) must not be evaluated, and kept, once more.
+	it("evaluates an unchanged extension graph once however often it loads, and again once a module of it changes", async () => {
+		const helperSource = (version: string): string => `export const helper = ${JSON.stringify(version)};`;
+		const dir = await writePackage({
+			"package.json": JSON.stringify({ name: "unchanged-reload-ext", type: "module" }),
+			"helper.js": helperSource("v1"),
+			"index.js": [
+				'import { helper } from "./helper.js";',
+				"globalThis.__ompUnchangedReloadEvaluations = (globalThis.__ompUnchangedReloadEvaluations ?? 0) + 1;",
+				"export const evaluation = globalThis.__ompUnchangedReloadEvaluations;",
+				"export { helper };",
+			].join("\n"),
+		});
+		const entry = path.join(dir, "index.js");
+		type Loaded = { evaluation: number; helper: string };
+		try {
+			// Three at once, as a batch of isolated subagents starts, then one more.
+			const together = (await Promise.all([1, 2, 3].map(() => loadLegacyPiModule(entry)))) as Loaded[];
+			const later = (await loadLegacyPiModule(entry)) as Loaded;
+			expect([...together, later].map(loaded => loaded.evaluation)).toEqual([1, 1, 1, 1]);
+			expect(later).toBe(together[0]!);
+
+			await fs.writeFile(path.join(dir, "helper.js"), helperSource("v2"), "utf8");
+			const edited = (await loadLegacyPiModule(entry)) as Loaded;
+			expect([edited.evaluation, edited.helper]).toEqual([2, "v2"]);
+		} finally {
+			Reflect.deleteProperty(globalThis, "__ompUnchangedReloadEvaluations");
+		}
+	});
+
 	it("reloads an edited relative helper module on same-process re-import", async () => {
 		const entrySource = (version: string): string =>
 			[
