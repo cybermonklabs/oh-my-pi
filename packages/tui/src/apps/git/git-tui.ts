@@ -196,6 +196,8 @@ class GitTuiComponent implements Component {
 	#highlightAbort: AbortController | null = null;
 	#generationAbort: AbortController | null = null;
 	#aiStageAbort: AbortController | null = null;
+	/** Aborted by `dispose`: ends the git status of a refresh in flight. */
+	readonly #refreshAbort = new AbortController();
 	#refreshTimer: NodeJS.Timeout | undefined;
 	#busy = false;
 	#status = "";
@@ -246,14 +248,23 @@ class GitTuiComponent implements Component {
 	}
 
 	async run(): Promise<void> {
-		await this.#refresh(true);
-		this.#refreshTimer = setInterval(() => void this.#refresh(false), REFRESH_MS);
+		// The close event is watched from the first refresh, not after it: a
+		// quit during that refresh must hide the overlay and abort the read it
+		// is waiting for (the dispose of the caller's `finally`), which it
+		// cannot do while this await holds.
+		let closed = false;
+		const close = this.#done.promise.then(() => {
+			closed = true;
+		});
+		await Promise.race([this.#refresh(true), close]);
+		if (!closed) this.#refreshTimer = setInterval(() => void this.#refresh(false), REFRESH_MS);
 		return this.#done.promise;
 	}
 
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
+		this.#refreshAbort.abort();
 		this.#loadAbort?.abort();
 		this.#highlightAbort?.abort();
 		this.#generationAbort?.abort();
@@ -269,11 +280,13 @@ class GitTuiComponent implements Component {
 	async #refresh(force: boolean): Promise<void> {
 		if (this.#disposed) return;
 		try {
-			const changed = await this.#model.refresh();
-			if (!changed && !force) return;
+			// The dispose abort ends the git status this read runs.
+			const changed = await this.#model.refresh(this.#refreshAbort.signal);
+			if (this.#disposed || (!changed && !force)) return;
 			this.#syncSidebar(true);
 			this.#loadDeferredDetails();
 		} catch (error) {
+			if (this.#disposed) return;
 			this.#setError(error);
 		}
 	}
