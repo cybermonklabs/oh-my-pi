@@ -299,6 +299,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 						"upstreamModel",
 						"serviceTier",
 						"stopReason",
+						"runId",
 					],
 					stringArrays: ["disabledFeatures"],
 					objects: {
@@ -311,7 +312,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				},
 				/** KR4, KR7. `details` is masked. */
 				toolResult: {
-					strings: ["toolCallId", "toolName", "attribution"],
+					strings: ["toolCallId", "toolName", "attribution", "runId"],
 					objects: { providerMetadata: "toolResultMetadata" },
 				},
 				/** KR4. `details` is masked. */

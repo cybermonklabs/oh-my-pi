@@ -28,6 +28,14 @@
  * snapshot tells eval activity before the cut from what a cold entry keeps in memory, so no context rebuild
  * reads them back into the cold store's cache of the records it read last.
  *
+ * A request's own copies of those messages are not values the live context keeps: a message that carries a
+ * local field reaches an api as a copy without it, and a turn with a tool call as fragments of its own, each
+ * made for the one request. They are read apart from the holders above, by identity, because a holder that
+ * keeps one after its request may discard the body first, leaving the message itself as all there is to see.
+ * A body copied out of its string as bytes is in no string either: the readings count the heap's buffers of
+ * a body's worth of bytes, and the probe keeps one of its own so that a reading showing none says it saw no
+ * buffer at all rather than reading as a release.
+ *
  * Compiled code is counted in the heap and can keep objects alive, so the probe runs with the JIT off and has
  * the engine drop the code of functions that stopped running at the next collection.
  */
@@ -46,22 +54,39 @@ interface ProbeResult {
 	persistedKeysSeenBefore: number;
 	dateCwdKeysSeenBefore: number;
 	keysUnseenBefore: string[];
+	requestCopiesObserved: number;
 	reachableAtCompaction: string[];
+	requestCopiesAtCompaction: string[];
 	agentMessagesAtCompaction: string[];
 	appendOnlyLogAtCompaction: string[];
 	heapStringsAtCompaction: string[];
+	largeBuffersAtCompaction: string[];
+	bufferWitnessAtCompaction: number;
 	persistedKeysAtCompaction: string[];
 	dateCwdKeysAtCompaction: string[];
 	dateCwdInjectionAtCompaction: boolean;
 	reachableAfterNextRequest: string[];
+	requestCopiesAfterNextRequest: string[];
 	dateCwdInjectionAfterNextRequest: boolean;
 	heapStringsAfterNextRequest: string[];
+	largeBuffersAfterNextRequest: string[];
+	bufferWitnessAfterNextRequest: number;
 	persistedKeysAfterNextRequest: string[];
 	dateCwdKeysAfterNextRequest: string[];
 	tokenizerChecked: number;
 	tokenizerKeptEstimates: number;
 	preCutEntriesWhole: string[];
 	transcriptMissing: string[];
+	bufferBaseline: string[];
+	bufferBaselineOfBodySize: string[];
+	bufferOverhead: number;
+	byteCopyWitnessAtCompaction: string[];
+	byteCopyWitnessAfterNextRequest: string[];
+	heldBufferWitnessAtCompaction: string[];
+	heldBufferWitnessAfterNextRequest: string[];
+	heldBufferWitnessBytes: number;
+	bodyBytes: Record<string, number>;
+	bufferWitnessBytes: number;
 }
 
 const LIST_FIELDS = [
@@ -69,17 +94,27 @@ const LIST_FIELDS = [
 	"unheldBefore",
 	"keysUnseenBefore",
 	"reachableAtCompaction",
+	"requestCopiesAtCompaction",
 	"agentMessagesAtCompaction",
 	"appendOnlyLogAtCompaction",
 	"heapStringsAtCompaction",
+	"largeBuffersAtCompaction",
 	"persistedKeysAtCompaction",
 	"dateCwdKeysAtCompaction",
 	"reachableAfterNextRequest",
+	"requestCopiesAfterNextRequest",
 	"heapStringsAfterNextRequest",
+	"largeBuffersAfterNextRequest",
 	"persistedKeysAfterNextRequest",
 	"dateCwdKeysAfterNextRequest",
 	"preCutEntriesWhole",
 	"transcriptMissing",
+	"bufferBaseline",
+	"bufferBaselineOfBodySize",
+	"byteCopyWitnessAtCompaction",
+	"byteCopyWitnessAfterNextRequest",
+	"heldBufferWitnessAtCompaction",
+	"heldBufferWitnessAfterNextRequest",
 ];
 
 function isProbeResult(value: unknown): value is ProbeResult {
@@ -95,7 +130,14 @@ function isProbeResult(value: unknown): value is ProbeResult {
 		typeof fields.dateCwdInjectionAfterNextRequest === "boolean" &&
 		typeof fields.dateCwdInjectionAtCompaction === "boolean" &&
 		typeof fields.tokenizerChecked === "number" &&
-		typeof fields.tokenizerKeptEstimates === "number"
+		typeof fields.tokenizerKeptEstimates === "number" &&
+		typeof fields.requestCopiesObserved === "number" &&
+		typeof fields.bufferWitnessAtCompaction === "number" &&
+		typeof fields.bufferWitnessAfterNextRequest === "number" &&
+		typeof fields.bufferWitnessBytes === "number" &&
+		typeof fields.heldBufferWitnessBytes === "number" &&
+		typeof fields.bufferOverhead === "number" &&
+		typeof fields.bodyBytes === "object"
 	);
 }
 
@@ -130,9 +172,10 @@ let probed: Promise<{ output: string; result: ProbeResult }> | undefined;
 /**
  * The probe's one run, which every case reads: its reading after the next request follows the one at the
  * compaction in the same session. No reading says anything unless the cut moved past every observed turn,
- * each holder kept values for those turns before it did, and the heap snapshot showed all but a couple of
- * each holder's keys: a key it cannot show is one this precondition does not read as unheld. The readings
- * after the cut still look for every key, and what they find is held.
+ * each holder kept values for those turns before it did, the probe was given copies of messages before the
+ * cut to follow by identity, each buffer reading showed the probe's own buffer, and the heap snapshot showed
+ * all but a couple of each holder's keys: a key it cannot show is one this precondition does not read as
+ * unheld. The readings after the cut still look for every key, and what they find is held.
  */
 function probeOnce(): Promise<{ output: string; result: ProbeResult }> {
 	probed ??= (async () => {
@@ -170,6 +213,40 @@ function probeOnce(): Promise<{ output: string; result: ProbeResult }> {
 		expect(result.dateCwdKeysSeenBefore, output).toBeGreaterThan(0);
 		expect(persistedUnseen, output).toBeLessThanOrEqual(unseenAllowed);
 		expect(dateCwdUnseen, output).toBeLessThanOrEqual(unseenAllowed);
+		// A reading over no copy, or one whose snapshot shows no buffer, is blind rather than clean: the
+		// copies of the request are what a holder of a message without its body keeps, and a body copied out
+		// of its string as bytes is in no string. The probe holds one buffer of a body's size to the end, and
+		// each buffer reading names what the session holds beyond the buffers it had before any body was sent,
+		// and every buffer the size of a body before the cut whatever it held then.
+		expect(result.requestCopiesObserved, output).toBeGreaterThan(0);
+		expect(result.bufferWitnessBytes, output).toBeGreaterThan(0);
+		expect(result.bufferWitnessAtCompaction, output).toBeGreaterThanOrEqual(result.bufferWitnessBytes);
+		expect(result.bufferWitnessAfterNextRequest, output).toBeGreaterThanOrEqual(result.bufferWitnessBytes);
+		// Each body is its own length, which is how a buffer of its bytes is read as that body's: the reading
+		// counts that length plus what the snapshot counts for a buffer beyond its bytes, which the probe reads
+		// from its own buffer. A buffer of a body's length is named in the readings whatever the heap held before
+		// any body was sent, so one there that a copy took the place of still reads as that copy.
+		const bodyLengths = Object.values(result.bodyBytes);
+		expect(bodyLengths.length, output).toBeGreaterThan(0);
+		expect(new Set(bodyLengths).size, output).toBe(bodyLengths.length);
+		expect(result.bufferOverhead, output).toBeGreaterThanOrEqual(0);
+		expect(result.bufferOverhead, output).toBeLessThanOrEqual(256);
+		// A copy of part of a body has no body's length, and its size can be one the session always holds: the
+		// reading names a copy by what it holds, so the probe keeps one copy of the first prompt's first bytes
+		// to the end and every reading must name it. A reading that does not name it read no copy at all. Its
+		// size is in the baseline, so a reading that names it cannot be naming it by the baseline or a length.
+		const witness = `Uint8Array ${65_536 + result.bufferOverhead} PROMPT-0`;
+		expect(result.bufferBaseline, output).toContain(`Uint8Array ${65_536 + result.bufferOverhead}`);
+		expect(result.byteCopyWitnessAtCompaction, output).toEqual([witness]);
+		expect(result.byteCopyWitnessAfterNextRequest, output).toEqual([witness]);
+		// What made a view says nothing about the bytes behind it: a view of a kind no maker of a copy
+		// returns holds a body as well as one of a kind they all return. Every reading reads the bytes of
+		// the buffers themselves, and the probe writes the first prompt into one of its own through such a
+		// view and holds it to the end. A reading that does not name it read no buffer's bytes at all.
+		const heldBuffer = `ArrayBuffer ${result.heldBufferWitnessBytes} PROMPT-0`;
+		expect(result.heldBufferWitnessBytes, output).toBeGreaterThan(0);
+		expect(result.heldBufferWitnessAtCompaction, output).toEqual([heldBuffer]);
+		expect(result.heldBufferWitnessAfterNextRequest, output).toEqual([heldBuffer]);
 		return run;
 	})();
 	return probed;
@@ -179,15 +256,18 @@ function probeOnce(): Promise<{ output: string; result: ProbeResult }> {
 // prompts, tool calls and results, steers and notes the compaction summarized in memory until its next request,
 // which may not come for a long time: through the append-only log, the cache warmer's armed request, the
 // Agent's messages, a conversion cache or the date/cwd reminder injector; and the persisted-message index and
-// the injector keep a key for each of them.
+// the injector keep a key for each of them. A holder of one of those messages keeps it whether or not it still
+// carries its body, and a copy of a body as bytes is in no string, so both are read on their own.
 it("keeps nothing of the messages before a compaction's cut at the compaction, before any further request", async () => {
 	const { output, result } = await probeOnce();
 
 	expect(result.reachableAtCompaction, output).toEqual([]);
+	expect(result.requestCopiesAtCompaction, output).toEqual([]);
 	expect(result.dateCwdInjectionAtCompaction, output).toBe(false);
 	expect(result.agentMessagesAtCompaction, output).toEqual([]);
 	expect(result.appendOnlyLogAtCompaction, output).toEqual([]);
 	expect(result.heapStringsAtCompaction, output).toEqual([]);
+	expect(result.largeBuffersAtCompaction, output).toEqual([]);
 	expect(result.persistedKeysAtCompaction, output).toEqual([]);
 	expect(result.dateCwdKeysAtCompaction, output).toEqual([]);
 }, 180_000);
@@ -199,7 +279,9 @@ it("keeps nothing of the messages before a compaction's cut once the next reques
 	const { output, result } = await probeOnce();
 
 	expect(result.reachableAfterNextRequest, output).toEqual([]);
+	expect(result.requestCopiesAfterNextRequest, output).toEqual([]);
 	expect(result.heapStringsAfterNextRequest, output).toEqual([]);
+	expect(result.largeBuffersAfterNextRequest, output).toEqual([]);
 	expect(result.dateCwdKeysAfterNextRequest, output).toEqual([]);
 	expect(result.tokenizerChecked, output).toBeGreaterThan(0);
 	expect(result.tokenizerKeptEstimates, output).toBe(0);
