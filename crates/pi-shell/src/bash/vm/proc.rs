@@ -181,27 +181,36 @@ pub type Rlimits = Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>;
 #[derive(Clone, Debug, Default)]
 pub struct VprocRare {
 	/// `getopts` progress between calls.
-	pub getopts:      GetoptsState,
+	pub getopts:       GetoptsState,
 	/// Open process-substitution fds: `(frame depth, fd)`, the depth being
 	/// the frame count when the op that opened it ran.
-	pub procsubs:     Vec<(u32, i32)>,
+	pub procsubs:      Vec<(u32, i32)>,
 	/// Coprocesses not reaped yet.
-	pub coprocs:      Vec<Coproc>,
+	pub coprocs:       Vec<Coproc>,
 	/// `set -o` states saved by `local -` in functions that returned, to
 	/// restore before the next op.
-	pub restore_opts: Vec<BString>,
+	pub restore_opts:  Vec<BString>,
 	/// Limits `ulimit` set in this vproc or inherited from its parent;
 	/// passed to externals, never applied to the host process.
-	pub rlimits:      Rlimits,
+	pub rlimits:       Rlimits,
+	/// A trap action returned since the last op boundary
+	/// ([`super::exec::pop_frame`] of a [`ScriptKind::Trap`] frame), and
+	/// the boundary has not read it yet. zsh 5.9 looks at the pending
+	/// traps when a trap action returns, so a `CHLD` trap that waits for
+	/// the command the action interrupted runs there, inside that command
+	/// and through its redirections; bash 5.2 keeps it until the command
+	/// returns, and so does obash in bash mode.
+	pub trap_returned: bool,
 }
 
 /// [`Vproc::rare`] of a vproc that has none.
 static NO_RARE: VprocRare = VprocRare {
-	getopts:      GetoptsState::NONE,
-	procsubs:     Vec::new(),
-	coprocs:      Vec::new(),
-	restore_opts: Vec::new(),
-	rlimits:      Vec::new(),
+	getopts:       GetoptsState::NONE,
+	procsubs:      Vec::new(),
+	coprocs:       Vec::new(),
+	restore_opts:  Vec::new(),
+	rlimits:       Vec::new(),
+	trap_returned: false,
 };
 
 impl Vproc {
