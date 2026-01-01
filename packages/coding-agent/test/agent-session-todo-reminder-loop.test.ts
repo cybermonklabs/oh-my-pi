@@ -12,7 +12,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 /**
- * Regression coverage for issue #2590: `#checkTodoCompletion` used to schedule
+ * Regression coverage for issue #2590: `TodoTracker.checkCompletion` used to schedule
  * `agent.continue()` after appending its `<system-reminder>`, so any text-only
  * acknowledgement from the agent ("paused at your instruction") triggered another
  * `agent_end`, which incremented the counter and fired the next reminder — no

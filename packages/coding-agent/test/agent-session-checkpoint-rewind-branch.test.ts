@@ -1160,7 +1160,7 @@ describe("AgentSession checkpoint rewind branch context", () => {
 					],
 					stopReason: "toolUse",
 				},
-				// Text-only stop while checkpoint is open → #enforceRewindBeforeYield.
+				// Text-only stop while checkpoint is open → AgentSession.enforceRewindBeforeYield.
 				{ content: ["done without rewind"], stopReason: "stop" },
 				{
 					content: [{ type: "toolCall", id: "call_rewind", name: "rewind", arguments: { report } }],
