@@ -25,7 +25,7 @@ import {
 	writeDaemonScopeMeta,
 } from "./paths";
 import type { DaemonReadySpec, DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
-import { daemonProcessDomain, hasLiveDaemonProjectPresence, pruneDeadDaemonRuntimeDirs } from "./presence";
+import { daemonProcessDomain, hasLiveDaemonProjectPresence, isProcessId, pruneDeadDaemonRuntimeDirs } from "./presence";
 import {
 	DAEMON_IDLE_GRACE_ENV,
 	DAEMON_PROJECT_DIR_ENV,
@@ -77,6 +77,24 @@ const PID_FILE = "broker.pid";
  * bind its endpoint before the lease is treated as stale (issue #11080).
  */
 const LEASE_HANDOFF_GRACE_MS = 500;
+/**
+ * How long a broker that agreed to retire waits for the client that asked to
+ * close its connection before it shuts down anyway. It shuts down at that close,
+ * after the client has its answer; this bounds a client that never closes, which
+ * would otherwise leave a broker that admits no client holding the scope.
+ */
+const RETIRE_CLOSE_WAIT_MS = 1_000;
+/**
+ * How long requests wait for startup's record recovery. Recovery reads each record a previous
+ * broker left and terminates its daemon where it must (up to 2.5 s each), so a scope with many
+ * records, or a file system that stalls, can hold it long. Once recovery has run this long, each
+ * request that waits for it, and each request made while it still runs, is answered with an error
+ * that names this bound. 10 s is less than the shortest default client deadline (15 s, a `start`
+ * that gives no readiness timeout), so such a client reads why instead of its own timeout.
+ */
+const RECOVERY_WAIT_MS = 10_000;
+/** How many requests may wait for recovery at once. One more is refused at once, by name. */
+const MAX_WAITING_REQUESTS = 64;
 const LOG_FILE = "output.log";
 const PREVIOUS_LOG_FILE = "output.previous.log";
 const DAEMON_SPAWN_OPTIONS = resolveDaemonSpawnOptions({
@@ -180,6 +198,8 @@ interface BrokerLease {
 	path: string;
 	/** Process-owned native lock; the OS drops it however this broker exits. */
 	lock: FileLock;
+	/** Whether this broker wrote `broker.pid`: only after it bound the endpoint, so the scope was its own. */
+	written: boolean;
 }
 
 interface DaemonLogRead {
@@ -200,8 +220,11 @@ function settledState(state: DaemonSnapshot["state"]): boolean {
 type DaemonPin =
 	/** The daemon, running and pinned: a kill through `process` reaches it alone. */
 	| { kind: "pinned"; process: Process }
-	/** Running (signal 0 reaches its pid), but not known to be the daemon now: kill nothing by its pid. */
-	| { kind: "unpinned" }
+	/**
+	 * Running (signal 0 reaches its pid, or is refused, which a process at the pid also gives), but
+	 * not known to be the daemon now: kill nothing by its pid. `denied` names the refusal (`EPERM`).
+	 */
+	| { kind: "unpinned"; denied?: string }
 	/** Exited, or its pid now names another process (a start mark not the daemon's). */
 	| { kind: "gone" };
 
@@ -209,8 +232,10 @@ type DaemonPin =
  * Pins the daemon process `target.pid` whose start mark is `target.processStart` (a snapshot,
  * or the target of a pending kill). `Process.fromPid` gives `null` both for a process that is
  * gone and for one it cannot pin now (no descriptor left), so a failed pin proves nothing:
- * `kill(pid, 0)` asks the kernel (`EPERM` is another user's process holding the number, never
- * the daemon this broker started). A pinned process whose start mark is not the recorded one
+ * `kill(pid, 0)` asks the kernel. Only `ESRCH` says no process holds the pid. Any other refusal
+ * (`EPERM`: a process this broker may not signal) says one does, which can be the daemon (one
+ * that changed its user), so it is unpinned: kept, supervised and tried again, never taken for
+ * gone. A pinned process whose start mark is not the recorded one
  * reused the pid: the daemon is gone. The mark is the kernel's own (`Process.startMark`), so no
  * clock is compared and a step of the wall clock changes nothing. A process that runs while no
  * mark can be compared is unpinned, never trusted and never taken for gone: a record with no
@@ -231,8 +256,10 @@ function pinDaemon(target: { pid?: number; processStart?: string }): DaemonPin {
 	try {
 		process.kill(pid, 0);
 		return { kind: "unpinned" };
-	} catch {
-		return { kind: "gone" };
+	} catch (error) {
+		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+		if (code === "ESRCH") return { kind: "gone" };
+		return { kind: "unpinned", denied: typeof code === "string" ? code : String(error) };
 	}
 }
 
@@ -469,19 +496,26 @@ class DaemonLog {
 }
 
 /**
- * Whether a live lease left by a broker that predates the native lock still
- * owns this scope. The recorded PID alone cannot answer it: PID reuse by an
- * unrelated process looks exactly like a live broker, while a real broker only
- * becomes observable when it binds the endpoint — milliseconds after writing
- * the lease. Probe, allow one startup grace, then probe again.
+ * Whether a broker that predates the native lock may own this scope. A lease
+ * naming a live process other than this one may be that broker, or an
+ * unrelated process that reused a crashed broker's pid. A lease that cannot be
+ * read or decoded names no process at all: an older broker may be writing it
+ * this moment. Either way only the endpoint can tell, and a real broker binds
+ * it milliseconds after writing the lease: probe, allow one startup grace,
+ * then probe again. Only an absent lease, this process's own, and one naming a
+ * process that has ended skip the probe; the bind still refuses an endpoint a
+ * live server answers (see {@link DaemonBroker.run}).
  */
 async function holdsLiveForeignLease(pidPath: string, endpoint: string): Promise<boolean> {
-	const pid = await readLeasePid(pidPath);
-	if (pid === undefined || pid === process.pid) return false;
-	try {
-		process.kill(pid, 0);
-	} catch {
-		return false; // Dead PID: the lease outlived its broker.
+	const lease = await readLeaseFile(pidPath);
+	if (lease.kind === "absent") return false;
+	if (lease.kind === "record") {
+		if (lease.pid === process.pid) return false;
+		try {
+			process.kill(lease.pid, 0);
+		} catch {
+			return false; // Dead PID: the lease outlived its broker.
+		}
 	}
 	if ((await probeBrokerEndpoint(endpoint)) === "live") return true;
 	await Bun.sleep(LEASE_HANDOFF_GRACE_MS);
@@ -494,16 +528,19 @@ async function holdsLiveForeignLease(pidPath: string, endpoint: string): Promise
  * the scope behind a stale lease again (issue #11080). It locks a sidecar
  * beside the runtime dir ({@link daemonBrokerLockPath}), so deleting the dir
  * does not free the scope while this broker runs. `broker.pid` stays as
- * human-readable metadata for `omp ps` and dead-scope pruning.
+ * human-readable metadata for `omp ps` and dead-scope pruning; it records this
+ * process's start mark beside its pid, so a process that later reuses the pid
+ * is not read as this broker. This writes nothing: {@link recordBrokerLease}
+ * writes `broker.pid` once the broker has bound the endpoint.
  *
  * A broker of an older build locks `broker.pid` itself, which this lock never
  * meets, and holds that lock before it writes its pid there. So the scope is
  * refused while anyone holds `broker.pid`'s lock: on Linux the open-file
  * description query plus the probe of the older build's abstract name, on
  * macOS `F_GETLK` (which sees the older `flock`), on Windows the mutex listing.
- * That is checked once, before this broker writes `broker.pid`, so an older
- * build that starts at the same moment can still take the scope: it can lock
- * `broker.pid` after the check and read it before this broker writes it.
+ * That is checked once, before the bind, so an older build that starts at the
+ * same moment can still take the scope: it can lock `broker.pid` after the
+ * check, and then the first of the two to bind the endpoint serves.
  */
 async function acquireBrokerLease(runtimeDir: string, endpoint: string): Promise<BrokerLease | null> {
 	const pidPath = path.join(runtimeDir, PID_FILE);
@@ -521,13 +558,27 @@ async function acquireBrokerLease(runtimeDir: string, endpoint: string): Promise
 			lock.release();
 			return null;
 		}
-		await fs.writeFile(pidPath, JSON.stringify({ pid: process.pid, domain: await daemonProcessDomain() }), {
-			mode: 0o600,
-		});
-		return { path: pidPath, lock };
+		return { path: pidPath, lock, written: false };
 	} catch (error) {
 		lock.release();
 		throw error;
+	}
+}
+
+/**
+ * Write `broker.pid` for this broker, which has bound the endpoint: before the
+ * bind the scope may still be a broker's of an older build, whose lease this
+ * must leave as it is. A runtime dir lost meanwhile is scope loss, on which the
+ * endpoint watcher ends this broker; nothing is written then.
+ */
+async function recordBrokerLease(lease: BrokerLease): Promise<void> {
+	const record = { pid: process.pid, domain: await daemonProcessDomain(), start: startMarkOf(process.pid) };
+	try {
+		await fs.writeFile(lease.path, JSON.stringify(record), { mode: 0o600 });
+		lease.written = true;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+		logger.warn("Daemon broker wrote no broker.pid: its runtime dir is gone", { path: lease.path });
 	}
 }
 
@@ -542,7 +593,9 @@ async function acquireBrokerLease(runtimeDir: string, endpoint: string): Promise
  */
 async function releaseBrokerLease(lease: BrokerLease): Promise<void> {
 	try {
-		if ((await readLeasePid(lease.path)) === process.pid) await fs.rm(lease.path, { force: true });
+		if (!lease.written) return;
+		const file = await readLeaseFile(lease.path);
+		if (file.kind === "record" && file.pid === process.pid) await fs.rm(lease.path, { force: true });
 	} finally {
 		lease.lock.release();
 	}
@@ -571,19 +624,31 @@ export function daemonBrokerLockPath(runtimeDir: string): string {
 	return `${path.resolve(runtimeDir)}.broker.lock`;
 }
 
-/** The PID a `broker.pid` records; undefined when it is missing or torn. */
-async function readLeasePid(pidPath: string): Promise<number | undefined> {
+/** `broker.pid` as one read gives it; `unreadable` when it cannot be read or decoded, or names no process id. */
+type LeaseFile = { kind: "absent" } | { kind: "unreadable"; why: string } | { kind: "record"; pid: number };
+
+async function readLeaseFile(pidPath: string): Promise<LeaseFile> {
+	let text: string;
 	try {
 		// `fs.readFile` (libuv) rather than `Bun.file().json()`: the CLI entry runs
 		// as a floating promise, so an await that completes without an active
 		// libuv handle lets Bun exit this worker before it ever listens — exactly
 		// what happens on the cold-start path when broker.pid is absent.
-		const raw: unknown = JSON.parse(await fs.readFile(pidPath, "utf8"));
-		if (typeof raw === "object" && raw !== null && "pid" in raw && typeof raw.pid === "number") return raw.pid;
-	} catch {
-		// Missing or torn lease: no broker recorded.
+		text = await fs.readFile(pidPath, "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return { kind: "absent" };
+		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+		return { kind: "unreadable", why: typeof code === "string" ? code : String(error) };
 	}
-	return undefined;
+	let raw: unknown;
+	try {
+		raw = JSON.parse(text);
+	} catch {
+		return { kind: "unreadable", why: "not JSON" };
+	}
+	const pid = isRecord(raw) ? raw.pid : undefined;
+	if (isProcessId(pid)) return { kind: "record", pid };
+	return { kind: "unreadable", why: typeof pid === "number" ? `its pid ${pid} is no process id` : "no pid in it" };
 }
 
 function connectPort(host: string, port: number): Promise<boolean> {
@@ -624,6 +689,8 @@ class DaemonBroker {
 	 */
 	readonly #startingNames = new Map<string, Promise<void>>();
 	readonly #clients = new Set<IpcConnection>();
+	/** This broker's own `Process.startMark`, which `ping` gives with its pid; `undefined` when it cannot be read. */
+	readonly #processStart = startMarkOf(process.pid);
 	readonly #leases = new Map<string, { record: ManagedDaemon; socket: IpcConnection }>();
 	readonly #socketLeases = new Map<IpcConnection, Set<string>>();
 	/** Pre-lease clients have no release operation: one implicit keeper per adopted record and live socket. */
@@ -638,8 +705,27 @@ class DaemonBroker {
 	#server: IpcServer | undefined;
 	/** Startup's record recovery, which shutdown() waits for so it can retire what recovery adopted. */
 	#recovery: Promise<void> | undefined;
+	/**
+	 * Settles once this broker serves requests (it bound the endpoint and recovered its records) or
+	 * shuts down. A client can connect as soon as the bind returns; its requests wait for this.
+	 */
+	readonly #serving = Promise.withResolvers<void>();
+	/** Set by {@link #serve}: requests run at once from then on. */
+	#served = false;
+	/** Requests waiting in {@link #awaitServing}, at most {@link MAX_WAITING_REQUESTS}. */
+	#waitingRequests = 0;
+	readonly #recoveryWaitMs: number;
+	/** Settles once recovery has run {@link #recoveryWaitMs}; requests are refused by name until it ends. */
+	readonly #recoveryOverdue = Promise.withResolvers<void>();
 	#idleTimer: NodeJS.Timeout | undefined;
 	#shuttingDown = false;
+	/**
+	 * Set when this broker agreed to retire (`retire`): it counted its clients and served no other, and from
+	 * then on it admits none. It shuts down once the client that asked closes, or after
+	 * {@link RETIRE_CLOSE_WAIT_MS}.
+	 */
+	#retiring = false;
+	#retireTimer: NodeJS.Timeout | undefined;
 
 	constructor(
 		projectDir: string,
@@ -648,6 +734,7 @@ class DaemonBroker {
 		idleGraceMs: number,
 		restartBackoffBaseMs: number,
 		endpointCheckMs: number,
+		recoveryWaitMs: number,
 		runtimeDirIdentity: Stats | undefined,
 	) {
 		this.#projectDir = projectDir;
@@ -657,14 +744,43 @@ class DaemonBroker {
 		this.#idleGraceMs = idleGraceMs;
 		this.#restartBackoffBaseMs = restartBackoffBaseMs;
 		this.#endpointCheckMs = endpointCheckMs;
+		this.#recoveryWaitMs = recoveryWaitMs;
 		this.#runtimeDirIdentity = runtimeDirIdentity;
 	}
 
-	async run(onListening?: () => void): Promise<void> {
+	/**
+	 * Bind the endpoint, then take the scope over and serve. `onBound` runs once the bind
+	 * returned (the caller writes `broker.pid` there), then the records a previous broker left are
+	 * recovered, which can signal their processes, and only then are requests served. The bind
+	 * comes first because it is the one check a broker of an older build, which holds no native
+	 * lock, cannot slip past: the native bind refuses an endpoint a live server answers
+	 * (EADDRINUSE). On that refusal this broker has touched nothing of the scope: it reports why it
+	 * did not start and returns.
+	 */
+	async run(onBound: () => Promise<void>, onListening?: () => void): Promise<void> {
 		try {
-			this.#recovery = this.#recoverRecords();
-			await this.#recovery;
-			await this.#listen(onListening);
+			const bound = await this.#bind();
+			if (bound === "in use") return;
+			if (bound === "bound") {
+				await onBound();
+				if (!this.#shuttingDown) {
+					const overdue = setTimeout(() => {
+						if (this.#shuttingDown) return;
+						logger.warn("Daemon broker recovery runs long: requests are refused until it ends", {
+							runtimeDir: this.#runtimeDir,
+							waitedMs: this.#recoveryWaitMs,
+						});
+						this.#recoveryOverdue.resolve();
+					}, this.#recoveryWaitMs);
+					this.#recovery = this.#recoverRecords();
+					try {
+						await this.#recovery;
+					} finally {
+						clearTimeout(overdue);
+					}
+				}
+				this.#serve(onListening);
+			}
 		} catch (error) {
 			// The caller releases the scope lease once this rejects, so whatever startup opened
 			// closes first: a bound server would go on accepting clients for a broker that no
@@ -680,7 +796,8 @@ class DaemonBroker {
 	}
 
 	/**
-	 * Bind the endpoint and start serving, unless a shutdown has been requested.
+	 * Bind the endpoint, unless a shutdown has been requested. `in use` where a live server
+	 * answers there: another broker serves the scope, and this one leaves it as it found it.
 	 *
 	 * shutdown() closes only the server it can see. One requested while the bind is pending (from
 	 * a signal through the postmortem callback, or from a client the native listener accepted
@@ -689,18 +806,37 @@ class DaemonBroker {
 	 * installing it. run() returns through the lease release only after this does, so the lease is
 	 * never released while that server still listens.
 	 */
-	async #listen(onListening?: () => void): Promise<void> {
-		if (this.#shuttingDown) return;
-		const server = await IpcServer.listen(
-			this.#endpoint,
-			{ framing: "lines", maxFrameBytes: MAX_REQUEST_BYTES },
-			socket => this.#accept(socket),
-		);
+	async #bind(): Promise<"bound" | "in use" | "shut down"> {
+		if (this.#shuttingDown) return "shut down";
+		let server: IpcServer;
+		try {
+			server = await IpcServer.listen(
+				this.#endpoint,
+				{ framing: "lines", maxFrameBytes: MAX_REQUEST_BYTES },
+				socket => this.#accept(socket),
+			);
+		} catch (error) {
+			const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+			if (code !== "EADDRINUSE") throw error;
+			logger.warn("Daemon broker did not start: another process serves its endpoint", {
+				endpoint: this.#endpoint,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return "in use";
+		}
 		if (this.#shuttingDown) {
 			await server.close();
-			return;
+			return "shut down";
 		}
 		this.#server = server;
+		return "bound";
+	}
+
+	/** Serve requests on the bound endpoint, unless a shutdown has been requested meanwhile. */
+	#serve(onListening?: () => void): void {
+		if (this.#shuttingDown) return;
+		this.#served = true;
+		this.#serving.resolve();
 		if (this.#runtimeDirIdentity) this.#watchEndpoint(this.#runtimeDirIdentity);
 		this.#scheduleIdleShutdown();
 		onListening?.();
@@ -709,14 +845,18 @@ class DaemonBroker {
 	async shutdown(): Promise<void> {
 		if (this.#shuttingDown) return this.#finished.promise;
 		this.#shuttingDown = true;
+		// Requests that waited for the broker to serve go unanswered: their sockets close below.
+		this.#serving.resolve();
 		// Recovery adopts no further record once this is set, but the one it is adopting lands in
 		// `#records` after the loop below would have passed it: its readiness poller would keep
 		// running and its reaped state would go unwritten. Waiting lets the loop retire it like the
-		// rest. A pending bind needs no wait: the one server it can produce, #listen closes itself.
+		// rest. A pending bind needs no wait: the one server it can produce, #bind closes itself.
 		// A recovery failure is run()'s to report.
 		await this.#recovery?.catch(() => undefined);
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
+		clearTimeout(this.#retireTimer);
+		this.#retireTimer = undefined;
 		clearInterval(this.#endpointTimer);
 		this.#endpointTimer = undefined;
 		// Defence, not the repair of an observed failure: stopping a record does native process
@@ -725,26 +865,31 @@ class DaemonBroker {
 		// bound, or `#finished` pending, which would strand run() and the lease release behind
 		// it. The failure still rejects `#finished`, so run() and every caller here report it.
 		const failures: unknown[] = [];
-		for (const record of this.#records.values()) {
-			const detached = record.spec.detached && !record.stopRequested && record.snapshot.pid !== undefined;
-			try {
-				if (!detached && !terminalState(record.snapshot.state)) await this.#stopRecord(record, 2_000);
-			} catch (error) {
-				failures.push(error);
-			}
-			// The detached daemon outlives this broker and the next one recovers it from
-			// metadata. Retire this broker's generation so a late exit or readiness
-			// callback cannot settle the stale record over the new owner's metadata.
-			if (detached) record.generation++;
-			clearTimeout(record.restartTimer);
-			clearTimeout(record.leaseIdleTimer);
-			try {
-				await record.log?.close();
-			} catch (error) {
-				failures.push(error);
-			}
-			await record.persistQueue;
-		}
+		// The records stop concurrently, each under the same grace: stopped one at a time, children
+		// that ignore SIGTERM add a grace each, and the broker's exit grows with their number (five
+		// such children took 13.6 s).
+		await Promise.all(
+			[...this.#records.values()].map(async record => {
+				const detached = record.spec.detached && !record.stopRequested && record.snapshot.pid !== undefined;
+				try {
+					if (!detached && !terminalState(record.snapshot.state)) await this.#stopRecord(record, 2_000);
+				} catch (error) {
+					failures.push(error);
+				}
+				// The detached daemon outlives this broker and the next one recovers it from
+				// metadata. Retire this broker's generation so a late exit or readiness
+				// callback cannot settle the stale record over the new owner's metadata.
+				if (detached) record.generation++;
+				clearTimeout(record.restartTimer);
+				clearTimeout(record.leaseIdleTimer);
+				try {
+					await record.log?.close();
+				} catch (error) {
+					failures.push(error);
+				}
+				await record.persistQueue;
+			}),
+		);
 		this.#ownerSockets.clear();
 		this.#leases.clear();
 		this.#socketLeases.clear();
@@ -768,29 +913,42 @@ class DaemonBroker {
 		// it holds and then closes the server, and closing leaves accepted connections open. One
 		// accepted after that point, while the close is pending or before a bind that was pending
 		// at shutdown returns, would stay open and be served after the scope lease is released.
-		if (this.#shuttingDown) {
+		// A retiring broker admits none either.
+		if (this.#shuttingDown || this.#retiring) {
 			socket.destroy();
 			return;
 		}
 		this.#sockets.add(socket);
 		let authenticated = false;
+		let closed = false;
 		// Oversized requests (> MAX_REQUEST_BYTES) close the connection natively.
 		socket.start(
 			line => {
-				void this.#handleLine(socket, line, () => {
-					if (authenticated) return;
-					authenticated = true;
-					this.#clients.add(socket);
-					clearTimeout(this.#idleTimer);
-					this.#idleTimer = undefined;
-				});
+				void this.#handleLine(
+					socket,
+					line,
+					() => closed || socket.closed,
+					() => {
+						if (authenticated) return;
+						// A broker that agreed to retire counted its clients when it agreed: a connection it
+						// accepted before then and that authenticates now is refused, not served and then cut off.
+						if (this.#retiring) throw new Error("Daemon broker is shutting down");
+						authenticated = true;
+						this.#clients.add(socket);
+						clearTimeout(this.#idleTimer);
+						this.#idleTimer = undefined;
+					},
+				);
 			},
 			() => {
+				closed = true;
 				this.#sockets.delete(socket);
 				if (!authenticated) return;
 				this.#clients.delete(socket);
 				this.#dropSocketLeases(socket);
-				this.#scheduleIdleShutdown();
+				// A retiring broker served no client but the one that asked it, which has now gone.
+				if (this.#retiring) this.#shutdownOnRequest();
+				else this.#scheduleIdleShutdown();
 				for (const [owner, registration] of this.#ownerSockets) {
 					if (registration.socket === socket) this.#ownerSockets.delete(owner);
 				}
@@ -804,7 +962,41 @@ class DaemonBroker {
 		);
 	}
 
-	async #handleLine(socket: IpcConnection, line: string, onAuthenticated: () => void): Promise<void> {
+	/**
+	 * Waits until this broker serves requests (see {@link run}): `false` when it shuts down instead.
+	 * Throws an error that names why, sent as the request's answer, when recovery runs past
+	 * {@link #recoveryWaitMs} or {@link MAX_WAITING_REQUESTS} requests already wait.
+	 */
+	async #awaitServing(): Promise<boolean> {
+		if (!this.#served && !this.#shuttingDown) {
+			if (this.#waitingRequests >= MAX_WAITING_REQUESTS) {
+				throw new Error(
+					`Daemon broker refused the request: ${MAX_WAITING_REQUESTS} requests already wait for its recovery`,
+				);
+			}
+			this.#waitingRequests++;
+			try {
+				await Promise.race([this.#serving.promise, this.#recoveryOverdue.promise]);
+			} finally {
+				this.#waitingRequests--;
+			}
+		}
+		if (this.#shuttingDown) return false;
+		if (!this.#served) throw new Error(this.#overdueMessage());
+		return true;
+	}
+
+	#overdueMessage(): string {
+		return `Daemon recovery did not finish in ${this.#recoveryWaitMs / 1000} s`;
+	}
+
+	async #handleLine(
+		socket: IpcConnection,
+		line: string,
+		isClosed: () => boolean,
+		onAuthenticated: () => void,
+	): Promise<void> {
+		const received = performance.now();
 		let id = "unknown";
 		try {
 			const decoded: unknown = JSON.parse(line);
@@ -812,8 +1004,28 @@ class DaemonBroker {
 			// reaching a broker that predates it) must fail the caller's request, not strand it
 			// until the client-side timeout.
 			if (isRecord(decoded) && typeof decoded.id === "string") id = decoded.id;
+			// The endpoint is bound before recovery (see run()): a request waits for the records it adopts.
+			if (!(await this.#awaitServing())) return;
 			const request = parseDaemonWireRequest(decoded);
 			if (request.token !== this.#token) throw new Error("Daemon broker authentication failed");
+			// A request that waited runs only for a caller that still waits for its answer. One whose
+			// connection closed is not authenticated either: its close was handled while it was no
+			// client, so counted now it would stay counted.
+			const waitedMs = performance.now() - received;
+			const expired = isClosed()
+				? "its connection closed"
+				: request.timeoutMs !== undefined && waitedMs >= request.timeoutMs
+					? `its caller's ${request.timeoutMs} ms deadline passed`
+					: undefined;
+			if (expired) {
+				logger.warn(`Daemon broker dropped a request while it recovered: ${expired}`, {
+					id,
+					op: request.operation.op,
+					waitedMs: Math.round(waitedMs),
+				});
+				if (isClosed()) return;
+				throw new Error(`Daemon ${request.operation.op} request expired while the broker recovered its records`);
+			}
 			onAuthenticated();
 			for (const owner of request.completionUnsubscribes ?? []) {
 				const subscriptionId = this.#completionSubscriptions.get(owner);
@@ -897,21 +1109,24 @@ class DaemonBroker {
 				if (controller && this.#inFlight.get(id)?.controller === controller) this.#inFlight.delete(id);
 			}
 			socket.send(JSON.stringify({ id, ok: true, result }));
-			if (request.operation.op === "shutdown") {
-				// run() rejects with the same failure; logging here keeps this trigger from
-				// becoming an unhandled rejection.
-				setTimeout(() => {
-					this.shutdown().catch(error => {
-						logger.warn("Daemon broker shutdown on request failed", {
-							error: error instanceof Error ? error.message : String(error),
-						});
-					});
-				}, 10);
+			if (request.operation.op === "shutdown") setTimeout(() => this.#shutdownOnRequest(), 10);
+			// A broker that agreed to retire shuts down once the asker has read this answer and closed (#accept).
+			if (result.op === "retire" && result.retired) {
+				this.#retireTimer = setTimeout(() => this.#shutdownOnRequest(), RETIRE_CLOSE_WAIT_MS);
 			}
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			socket.send(JSON.stringify({ id, ok: false, error: message }));
+			if (!isClosed()) socket.send(JSON.stringify({ id, ok: false, error: message }));
 		}
+	}
+
+	/** {@link shutdown} at a client's request. run() rejects with any failure; logging here keeps it handled. */
+	#shutdownOnRequest(): void {
+		this.shutdown().catch(error => {
+			logger.warn("Daemon broker shutdown on request failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
 	}
 
 	async #dispatch(
@@ -922,7 +1137,13 @@ class DaemonBroker {
 	): Promise<DaemonRpcResult> {
 		switch (operation.op) {
 			case "ping":
-				return { op: "ping", projectDir: this.#projectDir };
+				return {
+					op: "ping",
+					projectDir: this.#projectDir,
+					pid: process.pid,
+					processStart: this.#processStart,
+					clients: this.#clients.size,
+				};
 			case "start":
 				return this.#start(operation.spec, operation.owner, operation.replace, operation.awaitReady);
 			case "open":
@@ -980,6 +1201,16 @@ class DaemonBroker {
 			}
 			case "shutdown":
 				return { op: "shutdown" };
+			case "retire": {
+				// The count and the decision are one step, with no await between them: a client counted here
+				// is served on, and one that authenticates after it is refused (#accept). `clients` holds the
+				// asker. Another process than the one the asker names (a broker that replaced it) stays.
+				const clients = this.#clients.size;
+				const named = operation.pid === process.pid && operation.processStart === this.#processStart;
+				const retired = named && clients <= 1;
+				if (retired) this.#retiring = true;
+				return { op: "retire", retired, pid: process.pid, processStart: this.#processStart, clients };
+			}
 		}
 	}
 
@@ -1873,7 +2104,11 @@ class DaemonBroker {
 				await this.#refreshMark(record);
 				const pin = pinDaemon(record.snapshot);
 				if (pin.kind === "unpinned") {
-					throw new Error(`Daemon ${operation.name} runs, but cannot be pinned to signal it now`);
+					throw new Error(
+						pin.denied === undefined
+							? `Daemon ${operation.name} runs, but cannot be pinned to signal it now`
+							: `Daemon ${operation.name} runs, but this broker may not signal it (${pin.denied})`,
+					);
 				}
 				if (pin.kind === "gone") throw new Error(`Daemon ${operation.name} process is unavailable`);
 				pin.process.killTree(SIGNAL_NUMBER[operation.signal]);
@@ -2093,6 +2328,13 @@ class DaemonBroker {
 				const snapshot = parseDaemonSnapshot(decoded.daemon);
 				const spec = parseDaemonSpec(storedSpec);
 				const live = terminalState(snapshot.state) ? ({ kind: "gone" } as const) : pinDaemon(snapshot);
+				if (live.kind === "unpinned" && live.denied !== undefined) {
+					logger.warn("Daemon broker may not signal a recovered daemon, which runs: it keeps supervising it", {
+						name: snapshot.name,
+						pid: snapshot.pid,
+						error: live.denied,
+					});
+				}
 				const recoverableExit = !terminalState(snapshot.state) && snapshot.state !== "stopping";
 				const detached = spec.detached && recoverableExit && live.kind !== "gone";
 				// A daemon recovery must kill (a non-detached one of the previous broker,
@@ -2239,6 +2481,10 @@ class DaemonBroker {
 				logger.warn("Daemon broker idle shutdown failed", {
 					error: error instanceof Error ? error.message : String(error),
 				});
+				// A check that failed (the presence scan could not list or remove an entry) proved
+				// nothing: check again after the grace. Not set again, nothing ends the broker until a
+				// client comes and goes. A failed shutdown set #shuttingDown, which stops this.
+				this.#scheduleIdleShutdown();
 			});
 		}, this.#idleGraceMs);
 	}
@@ -2300,10 +2546,12 @@ export interface DaemonBrokerStartOptions {
 	restartBackoffBaseMs?: number;
 	/** How often the broker checks that its socket file and runtime dir are still the ones it started with. */
 	endpointCheckMs?: number;
+	/** How long requests wait for record recovery before each is answered with an error that names it. */
+	recoveryWaitMs?: number;
 	/**
-	 * Called once the broker accepts connections. An embedding host connects its
-	 * clients after this; a client that connects earlier finds no endpoint and
-	 * spawns a competing broker process.
+	 * Called once the broker serves requests: it bound the endpoint and recovered the records a
+	 * previous broker left. A client that connects after the bind and before this is answered
+	 * once the broker serves.
 	 */
 	onListening?: () => void;
 }
@@ -2337,20 +2585,6 @@ export async function startDaemonBrokerFromEnvironment(options: DaemonBrokerStar
 	if (!lease) return;
 	try {
 		setProcessName("omp daemon broker");
-		// Record the scope's project dir so `omp ps` can map this hash-keyed runtime
-		// dir back to its project offline.
-		void writeDaemonScopeMeta(runtimeDir, projectDir).catch(error => {
-			logger.warn("Failed to record daemon scope metadata", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-		});
-		// Reclaim sibling daemon scopes left behind by dead brokers (issue #8674).
-		// Detached and non-throwing so it never delays clients connecting to us.
-		void pruneDeadDaemonRuntimeDirs(runtimeDir).catch(error => {
-			logger.warn("Daemon runtime prune failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-		});
 		const token = (await Bun.file(path.join(runtimeDir, TOKEN_FILE)).text()).trim();
 		if (!token) throw new Error("Daemon broker token is empty");
 		const broker = new DaemonBroker(
@@ -2360,11 +2594,30 @@ export async function startDaemonBrokerFromEnvironment(options: DaemonBrokerStar
 			idleGraceMs,
 			restartBackoffBaseMs,
 			options.endpointCheckMs ?? ENDPOINT_CHECK_MS,
+			options.recoveryWaitMs ?? RECOVERY_WAIT_MS,
 			runtimeDirIdentity,
 		);
+		// Nothing of the scope is written until the endpoint is this broker's (see DaemonBroker.run).
+		const takeScope = async (): Promise<void> => {
+			await recordBrokerLease(lease);
+			// Record the scope's project dir so `omp ps` can map this hash-keyed runtime
+			// dir back to its project offline.
+			void writeDaemonScopeMeta(runtimeDir, projectDir).catch(error => {
+				logger.warn("Failed to record daemon scope metadata", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+			// Reclaim sibling daemon scopes left behind by dead brokers (issue #8674).
+			// Detached and non-throwing so it never delays clients connecting to us.
+			void pruneDeadDaemonRuntimeDirs(runtimeDir).catch(error => {
+				logger.warn("Daemon runtime prune failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+		};
 		const cancelCleanup = postmortem.register("daemon-broker", () => broker.shutdown());
 		try {
-			await broker.run(options.onListening);
+			await broker.run(takeScope, options.onListening);
 		} finally {
 			cancelCleanup();
 		}

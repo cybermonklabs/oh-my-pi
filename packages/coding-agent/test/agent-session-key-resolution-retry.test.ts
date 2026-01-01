@@ -59,6 +59,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { closeProjectDaemonBrokers } from "./helpers/daemon-brokers";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { restoringSessionManager } from "./helpers/restoring-session-manager";
@@ -143,6 +144,16 @@ afterEach(async () => {
 	}
 	AgentLifecycleManager.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
+	// A `wait` call started the project's daemon broker, and this process's connection keeps it running: end it
+	// here, while the dirs it was found by are still this test's.
+	try {
+		const brokersLeft = await closeProjectDaemonBrokers([root.join("home", "work")]);
+		if (brokersLeft.length > 0) {
+			failures.push(new Error(`Daemon broker teardown: ${brokersLeft.join("; ")}`));
+		}
+	} catch (error) {
+		failures.push(error);
+	}
 	unregisterCustomApis(MOCK_API_SOURCE);
 	vi.restoreAllMocks();
 	for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
