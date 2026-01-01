@@ -1145,9 +1145,12 @@ function toImportSpecifier(resolvedPath: string): string {
  * same-process reloads. `resolvedImportMtimeTag` can disable the tag for
  * resolved package and bare ESM imports inside third-party dependencies, whose
  * transitive ESM imports retain a query-free importer path for Bun's runtime
- * `node_modules` resolution. Host package rewrites (legacy
- * `@(scope)/pi-*`, TypeBox shim) always emit `file://` URLs because they resolve
- * to in-process host code that never changes between reloads.
+ * `node_modules` resolution. An alias or bare import of a data file (JSON
+ * settings, a text asset), which imports nothing, always carries `mtimeTag`, as
+ * a relative one does, so a reload reads its current bytes. Host package
+ * rewrites (legacy `@(scope)/pi-*`, TypeBox shim) always emit `file://` URLs
+ * because they resolve to in-process host code that never changes between
+ * reloads.
  */
 async function rewriteLegacyExtensionSource(
 	source: string,
@@ -1160,11 +1163,13 @@ async function rewriteLegacyExtensionSource(
 	await ensureLegacyPiOverridesReady();
 	const references = getExtensionSourceAnalysis(source, importerPath).references;
 	const replacements: Array<ExtensionSpecifierReference & { replacement: string }> = [];
+	const importTag = (target: string): string | null =>
+		isReloadableDataFile(target) ? mtimeTag : resolvedImportMtimeTag;
 	for (const reference of references) {
 		if (reference.kind !== "import") continue;
 
 		const specifier = reference.specifier;
-		let replacement: string | null = null;
+		let replacement: string | null = trackedFsSpecifier(specifier, importerPath);
 		const remappedSpecifier = remapLegacyPiSpecifier(specifier);
 		if (remappedSpecifier) {
 			try {
@@ -1178,12 +1183,14 @@ async function rewriteLegacyExtensionSource(
 			replacement = toImportSpecifier(TYPEBOX_SHIM_PATH);
 		}
 		if (!replacement && specifier.startsWith("#")) {
-			const resolved = packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, importerPath));
-			if (resolved) replacement = toGraphImportSpecifier(resolved, resolvedImportMtimeTag);
+			const resolved =
+				packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, importerPath)) ??
+				resolvePackageImportDataFile(specifier, importerPath);
+			if (resolved) replacement = toGraphImportSpecifier(resolved, importTag(resolved));
 		}
 		if (!replacement && isBareExtensionDependencySpecifier(specifier)) {
 			const resolved = await resolveExtensionBareDependency(specifier, importerPath);
-			if (resolved) replacement = toGraphImportSpecifier(resolved, resolvedImportMtimeTag);
+			if (resolved) replacement = toGraphImportSpecifier(resolved, importTag(resolved));
 		}
 		if (!replacement && mtimeTag && /^\.\.?\//.test(specifier) && !specifier.includes("?")) {
 			replacement = `${specifier}?mtime=${mtimeTag}`;
@@ -1243,14 +1250,24 @@ function hasSourceModuleExtension(p: string): boolean {
 	return (SOURCE_MODULE_EXTENSIONS as readonly string[]).includes(ext);
 }
 
-/**
- * Data modules Bun imports without a rewrite: an extension's own settings, a table, a text asset. They are not
- * rewritten or hooked, but a reload must see an edit to one of them ({@link extensionGraphFingerprint}).
- */
-const DATA_MODULE_EXTENSIONS = [".json", ".jsonc", ".toml", ".txt"] as const;
+/** A file an import reads as data: no source module, and no native addon, which a process loads once. */
+function isReloadableDataFile(p: string): boolean {
+	return !hasSourceModuleExtension(p) && path.extname(p).toLowerCase() !== ".node";
+}
 
-function isDataModulePath(candidate: string): boolean {
-	return (DATA_MODULE_EXTENSIONS as readonly string[]).includes(path.extname(candidate).toLowerCase());
+/**
+ * The data file a package `imports` alias (`#…`) selects for an `import`, as Bun resolves it from `importerPath`
+ * (with the `import` condition); null when the alias selects a module, a native addon or nothing. The extension's
+ * own alias resolution keeps source modules only.
+ */
+function resolvePackageImportDataFile(specifier: string, importerPath: string): string | null {
+	let resolved: string;
+	try {
+		resolved = Bun.resolveSync(specifier, path.dirname(importerPath));
+	} catch {
+		return null;
+	}
+	return path.isAbsolute(resolved) && isReloadableDataFile(resolved) ? resolved : null;
 }
 
 async function resolveSourceModuleFile(basePath: string): Promise<string | null> {
@@ -1642,6 +1659,19 @@ class ExtensionGraphSources {
 		return source;
 	}
 
+	/**
+	 * Read `modulePath`'s bytes once. Its source for this walk is their decoding, which equals what {@link read} would
+	 * return; a failed read fails both.
+	 */
+	readBytes(modulePath: string): Promise<Uint8Array> {
+		const bytes = Bun.file(modulePath).bytes();
+		this.#sources.set(
+			modulePath,
+			bytes.then(value => new TextDecoder().decode(value)),
+		);
+		return bytes;
+	}
+
 	analyze(modulePath: string): Promise<ExtensionSourceAnalysis> {
 		let analysis = this.#analyses.get(modulePath);
 		if (!analysis) {
@@ -1703,11 +1733,23 @@ async function isGraphOwnedCommonJsModule(
 	sourceType?: "script" | "module",
 	inheritedKind?: ExtensionModuleKind,
 ): Promise<boolean> {
-	const extension = path.extname(modulePath).toLowerCase();
-	if (modulePath === entryRealPath && extension !== ".cjs" && extension !== ".cts") {
-		return false;
-	}
+	if (modulePath === entryRealPath) return isCommonJsEntry(sources, entryRealPath);
 	return isCommonJsModulePath(sources, modulePath, sourceType, inheritedKind);
+}
+
+/**
+ * Whether extension entry `entryRealPath` runs as CommonJS. A `.cjs` or `.cts` entry does. A `.js` or `.jsx` entry
+ * does only when its own source is unambiguously CommonJS, as Bun runs such a file: a script (no `import` or `export`)
+ * that uses `require`, `exports` or `module.exports`, in a package not declared `"type": "module"`. Any other entry,
+ * one in a package declared `"type": "commonjs"` included, runs as an ES module: no importer gives an entry its kind.
+ */
+async function isCommonJsEntry(sources: ExtensionGraphSources, entryRealPath: string): Promise<boolean> {
+	const extension = path.extname(entryRealPath).toLowerCase();
+	if (extension === ".cjs" || extension === ".cts") return true;
+	if (extension !== ".js" && extension !== ".jsx") return false;
+	if (!(await sources.analyze(entryRealPath)).hasCommonJsSyntax) return false;
+	const packageRoot = await findPackageRoot(entryRealPath);
+	return (packageRoot ? await readPackageManifest(packageRoot) : null)?.type !== "module";
 }
 
 async function resolveNodePackageExport(
@@ -1947,6 +1989,8 @@ async function resolveExtensionCommonJsRequire(
 	importerPath: string,
 	sources?: ExtensionGraphSources,
 ): Promise<string | null> {
+	const trackedFs = trackedFsSpecifier(specifier, importerPath);
+	if (trackedFs) return trackedFs;
 	if (specifier.startsWith(".")) {
 		return sources
 			? sources.resolveRelativeRequire(specifier, importerPath)
@@ -2002,7 +2046,9 @@ async function collectExtensionSpecifierReplacements(
 		if (reference.kind === "require") {
 			resolved = await resolveExtensionCommonJsRequire(reference.specifier, importerPath, sources);
 		} else if (rewriteImports) {
-			if (reference.specifier.startsWith(".")) {
+			if (builtinFsFlavor(reference.specifier)) {
+				resolved = trackedFsSpecifier(reference.specifier, importerPath);
+			} else if (reference.specifier.startsWith(".")) {
 				const candidate = Bun.resolveSync(reference.specifier, path.dirname(importerPath));
 				resolved = hasSourceModuleExtension(candidate) ? await realpathOrSelf(candidate) : null;
 			} else if (reference.specifier.startsWith("#")) {
@@ -2082,9 +2128,26 @@ const extensionGraphCacheBustResolvedImportModules = new Map<string, Set<string>
 const commonJsFallbackModulePaths = new Map<string, string>();
 const extensionSynchronousSpecifierTargets = new Map<string, Map<string, string>>();
 const synchronousModuleSources = new Map<string, string>();
+// The ESM/TS dependency sources each reloading load's graph walk read, by the
+// load's `?mtime=` tag and module path. Every async hook serves a tagged import
+// from here, whichever load installed it, so a module that an earlier load or
+// another extension's graph already hooked is still read from disk once per
+// load. A load drops its tag once its import settles.
+const taggedLoadSources = new Map<string, Map<string, string>>();
+// The entry each reloading load imports, by the load's `?mtime=` tag: see
+// {@link TaggedEntry}.
+const taggedEntries = new Map<string, TaggedEntry>();
 const commonJsGraphModulePaths = new Set<string>();
 const COMMONJS_REQUIRE_GLOBAL = "__ompLegacyPiRequireGraphModule";
-const commonJsModuleDefinitions = new Map<string, { source: string; filename: string; dirname: string }>();
+
+/** A graph-owned CommonJS module's executable source, run as if it were file `filename`. */
+interface GraphCommonJsDefinition {
+	readonly source: string;
+	readonly filename: string;
+	readonly dirname: string;
+}
+
+const commonJsModuleDefinitions = new Map<string, GraphCommonJsDefinition>();
 const commonJsModuleCache = new Map<
 	string,
 	{
@@ -2143,7 +2206,14 @@ function evaluateGraphCommonJs(modulePath: string): unknown {
 	if (!definition) {
 		throw new Error(`Missing graph-owned CommonJS definition: ${modulePath}`);
 	}
+	return executeGraphCommonJs(modulePath, definition);
+}
 
+/**
+ * Run `definition` as a new module for `modulePath`, cached under that path so cycles and later `require()` calls
+ * reach the same `module.exports`.
+ */
+function executeGraphCommonJs(modulePath: string, definition: GraphCommonJsDefinition): unknown {
 	const nativeRequire = createRequire(definition.filename);
 	const module = {
 		exports: {},
@@ -2156,6 +2226,8 @@ function evaluateGraphCommonJs(modulePath: string): unknown {
 	commonJsModuleCache.set(modulePath, module);
 	const graphRequire: NodeJS.Require = Object.assign(
 		(specifier: string) => {
+			const trackedFs = trackedFsRequire(specifier, modulePath);
+			if (trackedFs) return trackedFs;
 			if (isBundledVirtualSpecifier(specifier)) {
 				const moduleKey = specifier.slice(BUNDLED_VIRTUAL_SCHEME.length);
 				const bundledModule = loadedBundledModules[moduleKey];
@@ -2171,7 +2243,10 @@ function evaluateGraphCommonJs(modulePath: string): unknown {
 			} catch {
 				// Builtins and virtual modules have no filesystem realpath.
 			}
-			return commonJsGraphModulePaths.has(graphPath) ? evaluateGraphCommonJs(graphPath) : nativeRequire(specifier);
+			if (commonJsGraphModulePaths.has(graphPath)) return evaluateGraphCommonJs(graphPath);
+			if (path.isAbsolute(resolved))
+				seeGraphRequire(modulePath, specifier, [resolved, graphPath], nativeRequire.cache);
+			return nativeRequire(specifier);
 		},
 		{
 			resolve: nativeRequire.resolve,
@@ -2190,6 +2265,80 @@ function evaluateGraphCommonJs(modulePath: string): unknown {
 		commonJsModuleCache.delete(modulePath);
 		throw error;
 	}
+}
+
+/** The namespace Bun's object loader exposes for a CommonJS `module.exports`: `default` plus its own string keys. */
+function graphCommonJsNamespace(moduleExports: unknown): Record<string, unknown> {
+	const moduleNamespace: Record<string, unknown> = Object.create(null);
+	moduleNamespace.default = moduleExports;
+	if ((typeof moduleExports === "object" && moduleExports !== null) || typeof moduleExports === "function") {
+		for (const key of Object.getOwnPropertyNames(moduleExports)) {
+			if (key !== "default") {
+				moduleNamespace[key] = Reflect.get(moduleExports, key);
+			}
+		}
+	}
+	return moduleNamespace;
+}
+
+/** How a load's walk prepared its entry: source to rewrite, source already rewritten, or a CommonJS definition. */
+type TaggedEntryForm =
+	| { readonly kind: "esm"; readonly source: string }
+	| { readonly kind: "synchronous"; readonly source: string }
+	| { readonly kind: "commonjs"; readonly definition: GraphCommonJsDefinition };
+
+/**
+ * The entry module one reloading load imports, as that load's own walk read and prepared it, under the load's
+ * `?mtime=` tag. Every graph hook serves that tagged path from here before it consults path-wide state or the disk,
+ * whichever load installed the hook and whatever kind of module the hook was installed for. Overlapping loads of one
+ * entry, and a hook an older graph left on the path, therefore cannot run other bytes than its `bytes`: the module
+ * hash names exactly the entry code that ran.
+ */
+class TaggedEntry {
+	readonly path: string;
+	/** The entry's bytes as the walk read them, once; the form below is derived from them. */
+	readonly bytes: Uint8Array;
+	readonly #form: TaggedEntryForm;
+	#served = false;
+
+	constructor(entryPath: string, bytes: Uint8Array, form: TaggedEntryForm) {
+		this.path = entryPath;
+		this.bytes = bytes;
+		this.#form = form;
+	}
+
+	/** Whether a hook loaded the entry from this record. */
+	get served(): boolean {
+		return this.#served;
+	}
+
+	serve(tag: string): Bun.OnLoadResult | Promise<Bun.OnLoadResult> {
+		this.#served = true;
+		const form = this.#form;
+		switch (form.kind) {
+			case "commonjs":
+				return {
+					exports: graphCommonJsNamespace(executeGraphCommonJs(this.path, form.definition)),
+					loader: "object",
+				};
+			case "synchronous":
+				return { contents: form.source, loader: getLoader(this.path) };
+			case "esm":
+				return rewriteLegacyExtensionSource(form.source, this.path, tag, tag).then(contents => ({
+					contents,
+					loader: getLoader(this.path),
+				}));
+		}
+	}
+}
+
+/** The load result for hook request `requestPath` when it names a reloading load's entry; otherwise `undefined`. */
+function serveTaggedEntry(requestPath: string): Bun.OnLoadResult | Promise<Bun.OnLoadResult> {
+	const queryIndex = requestPath.indexOf("?mtime=");
+	if (queryIndex < 0) return undefined;
+	const tag = requestPath.slice(queryIndex + "?mtime=".length);
+	const entry = taggedEntries.get(tag);
+	return entry?.path === requestPath.slice(0, queryIndex) ? entry.serve(tag) : undefined;
 }
 
 /**
@@ -2239,12 +2388,20 @@ async function realpathOrSelfUncached(p: string): Promise<string> {
 
 interface ExtensionModuleGraph {
 	readonly modules: Map<string, string>;
+	/** The entry's bytes, read once; `modules` holds its source from them. `undefined` when the walk could not read it. */
+	readonly entryBytes: Uint8Array | undefined;
 	/**
-	 * The data modules the graph imports (JSON settings, a TOML table, a text file), by real path: Bun reads
-	 * these itself, so they need no rewrite hook, but an edit to one changes what the extension does and must
-	 * therefore change the graph's fingerprint ({@link extensionGraphFingerprint}).
+	 * The data modules the graph's modules import or require (JSON settings, a TOML table, a text asset), by real path,
+	 * with their bytes (`null` for one that cannot be read): see {@link collectExtensionGraphAssets}. Bun reads these
+	 * itself, so they need no rewrite hook, but an edit to one changes what the extension does and so changes the
+	 * graph's fingerprint ({@link extensionGraphFingerprint}).
 	 */
-	readonly assets: Map<string, string>;
+	readonly assets: Map<string, Uint8Array | null>;
+	/**
+	 * The paths, as resolved and as real, of the data modules a `require()` reads: Bun's `require` cache keeps each by
+	 * its path, so a load that evaluates the graph again drops them first ({@link forgetRequiredDataFiles}).
+	 */
+	readonly requiredAssets: Set<string>;
 	readonly cacheBustResolvedImportModules: Set<string>;
 	readonly commonJsPaths: Set<string>;
 	readonly synchronousSourcePaths: Set<string>;
@@ -2262,24 +2419,18 @@ interface ExtensionModuleGraph {
  */
 async function collectExtensionModules(entryRealPath: string): Promise<ExtensionModuleGraph> {
 	const modules = new Map<string, string>();
-	const assets = new Map<string, string>();
-	/** Reads a data module the graph imports, so a change to it changes the graph's fingerprint. */
-	const recordAsset = async (candidate: string): Promise<void> => {
-		const assetPath = await realpathOrSelf(candidate);
-		if (assets.has(assetPath)) return;
-		try {
-			assets.set(assetPath, await Bun.file(assetPath).text());
-		} catch {
-			// Unreadable now (removed, or binary a reader cannot decode): the modules that import it carry the
-			// reload on their own.
-		}
-	};
 	const commonJsPaths = new Set<string>();
 	const synchronousSourcePaths = new Set<string>();
 	const queuedCacheBustResolvedImports = new Map<string, boolean>([[entryRealPath, true]]);
 	const queuedModuleKinds = new Map<string, ExtensionModuleKind>([[entryRealPath, "esm"]]);
 	const queuedEsmBranchPaths = new Set<string>();
 	const sources = new ExtensionGraphSources();
+	let entryBytes: Uint8Array | undefined;
+	try {
+		entryBytes = await sources.readBytes(entryRealPath);
+	} catch {
+		// The walk below skips an entry it cannot read, as it skips any module.
+	}
 	const queue: Array<{
 		file: string;
 		cacheBustResolvedImports: boolean;
@@ -2359,13 +2510,10 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 							resolvedEsmBranch = !targetIsCommonJs && esmBranch;
 							requiresSynchronousSourceHook = isRequired && !targetIsCommonJs;
 						}
-					} else if (candidate && isDataModulePath(candidate)) {
-						await recordAsset(candidate);
 					}
 				} else if (specifier.startsWith("#")) {
 					const candidate = packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, file));
-					if (candidate && isDataModulePath(candidate)) await recordAsset(candidate);
-					else if (candidate) {
+					if (candidate) {
 						const inheritedTargetKind = isRequired
 							? sourceIsCommonJs
 								? "commonjs"
@@ -2479,6 +2627,8 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 			}
 		}
 	}
+	// From the sources as read, before the rewrite below spells a CommonJS module's specifiers as paths.
+	const { assets, requiredAssets } = await collectExtensionGraphAssets(modules);
 	for (const [modulePath, source] of modules) {
 		if (commonJsPaths.has(modulePath)) {
 			modules.set(
@@ -2494,7 +2644,9 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 	}
 	return {
 		modules,
+		entryBytes: modules.has(entryRealPath) ? entryBytes : undefined,
 		assets,
+		requiredAssets,
 		commonJsPaths,
 		synchronousSourcePaths,
 		cacheBustResolvedImportModules: new Set(
@@ -2503,6 +2655,72 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 				.map(([modulePath]) => modulePath),
 		),
 	};
+}
+
+/**
+ * The data modules the sources in `modules` import or require: each file a relative, alias or bare dependency specifier
+ * selects that is no module of the graph, by real path, with its bytes (`null` for one that cannot be read). Each
+ * specifier resolves as the load resolves it: a `require()` with the `require` condition and a CommonJS lookup, an
+ * `import` with the `import` condition, so a package or `imports` alias whose conditions select different files gives
+ * the file its caller gets. A specifier that resolves nowhere, or to a built-in, gives none: the load reports it.
+ */
+async function collectExtensionGraphAssets(
+	modules: ReadonlyMap<string, string>,
+): Promise<{ assets: Map<string, Uint8Array | null>; requiredAssets: Set<string> }> {
+	const found = new Set<string>();
+	const requiredAssets = new Set<string>();
+	for (const [modulePath, source] of modules) {
+		let references: readonly ExtensionSpecifierReference[];
+		try {
+			references = getExtensionSourceAnalysis(source, modulePath).references;
+		} catch {
+			// The load reports the parse failure, and the fingerprint holds the module's text.
+			continue;
+		}
+		for (const { kind, specifier } of references) {
+			// A host package (a legacy `pi-*` name, TypeBox) is the host's code, the same across reloads.
+			if (remapLegacyPiSpecifier(specifier) || specifier === "typebox" || specifier === "@sinclair/typebox")
+				continue;
+			// What Bun itself resolves the specifier to, with the condition of the reference's kind.
+			const resolveAsBun = (): string =>
+				kind === "require"
+					? createRequire(modulePath).resolve(specifier)
+					: Bun.resolveSync(specifier, path.dirname(modulePath));
+			let resolved: string | null;
+			let target: string | null;
+			try {
+				if (specifier.startsWith(".")) resolved = resolveAsBun();
+				else if (specifier.startsWith("#")) {
+					// An alias to a source module is the graph's; one to a data file is left to Bun, which resolves it
+					// with the caller's condition.
+					resolved =
+						packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, modulePath)) ??
+						resolveAsBun();
+				} else {
+					resolved =
+						kind === "require"
+							? await resolveExtensionBareRequire(specifier, modulePath)
+							: await resolveExtensionBareDependency(specifier, modulePath);
+				}
+				target = resolved === null ? null : await realpathOrSelf(resolved);
+			} catch {
+				// Resolves nowhere: no data module, and the load reports the failure itself.
+				continue;
+			}
+			if (resolved === null || target === null || modules.has(target)) continue;
+			found.add(target);
+			if (kind === "require") requiredAssets.add(resolved).add(target);
+		}
+	}
+	const assets = new Map<string, Uint8Array | null>();
+	for (const assetPath of [...found].sort()) {
+		try {
+			assets.set(assetPath, await Bun.file(assetPath).bytes());
+		} catch {
+			assets.set(assetPath, null);
+		}
+	}
+	return { assets, requiredAssets };
 }
 
 /** Test seam for compiled-binary dependency graph discovery and rewriting. */
@@ -2514,12 +2732,8 @@ export async function __collectLegacyPiExtensionSourcesForTests(
 	return graph.modules;
 }
 
-/**
- * Register executable source with the shared CommonJS evaluator, which gives
- * ESM imports and sibling `require()` calls the same `module.exports` value and
- * cycle-aware cache.
- */
-function prepareGraphCommonJsDefinition(modulePath: string, source: string, targetPath = modulePath): void {
+/** The executable definition of CommonJS `source`, run as if it were file `targetPath`. */
+function graphCommonJsDefinition(source: string, targetPath: string): GraphCommonJsDefinition {
 	let commonJsSource = source;
 	if (commonJsSource.startsWith("#!")) {
 		const firstLineEnd = commonJsSource.indexOf("\n");
@@ -2529,11 +2743,16 @@ function prepareGraphCommonJsDefinition(modulePath: string, source: string, targ
 	const executableSource = targetPath.endsWith(".cts")
 		? commonJsTypeScriptTranspiler.transformSync(commonJsSource)
 		: commonJsSource;
-	commonJsModuleDefinitions.set(modulePath, {
-		source: executableSource,
-		filename: targetPath,
-		dirname: path.dirname(targetPath),
-	});
+	return { source: executableSource, filename: targetPath, dirname: path.dirname(targetPath) };
+}
+
+/**
+ * Register executable source with the shared CommonJS evaluator, which gives
+ * ESM imports and sibling `require()` calls the same `module.exports` value and
+ * cycle-aware cache.
+ */
+function prepareGraphCommonJsDefinition(modulePath: string, source: string, targetPath = modulePath): void {
+	commonJsModuleDefinitions.set(modulePath, graphCommonJsDefinition(source, targetPath));
 	commonJsModuleCache.delete(modulePath);
 }
 
@@ -2585,6 +2804,8 @@ async function installExtensionGraphHook(
 			name: `omp:legacy-pi-ext:${hookId}`,
 			setup(build) {
 				build.onLoad({ filter, namespace: "file" }, args => {
+					const entry = serveTaggedEntry(args.path);
+					if (entry !== undefined) return entry;
 					const queryIndex = args.path.indexOf("?mtime=");
 					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
 					const mtimeTag = queryIndex >= 0 ? args.path.slice(queryIndex + "?mtime=".length) : null;
@@ -2597,12 +2818,14 @@ async function installExtensionGraphHook(
 					if (synchronousSource !== undefined) {
 						return { contents: synchronousSource, loader: getLoader(sourcePath) };
 					}
-					const cached = asyncModules.get(sourcePath);
+					const loadSources = mtimeTag === null ? undefined : taggedLoadSources.get(mtimeTag);
+					const cached = loadSources?.get(sourcePath) ?? asyncModules.get(sourcePath);
 					const resolvedImportMtimeTag = cacheBustResolvedImportModules.has(sourcePath) ? mtimeTag : null;
 					return (async () => {
 						let raw: string;
 						if (cached !== undefined) {
 							// consume-once: preserves ?mtime edit-pickup for re-imports
+							loadSources?.delete(sourcePath);
 							asyncModules.delete(sourcePath);
 							raw = cached;
 						} else {
@@ -2626,22 +2849,11 @@ async function installExtensionGraphHook(
 			name: `omp:legacy-pi-ext:${hookId}`,
 			setup(build) {
 				build.onLoad({ filter, namespace: "file" }, args => {
+					const entry = serveTaggedEntry(args.path);
+					if (entry !== undefined) return entry;
 					const queryIndex = args.path.indexOf("?mtime=");
 					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
-					const moduleExports = evaluateGraphCommonJs(sourcePath);
-					const moduleNamespace: Record<string, unknown> = Object.create(null);
-					moduleNamespace.default = moduleExports;
-					if (
-						(typeof moduleExports === "object" && moduleExports !== null) ||
-						typeof moduleExports === "function"
-					) {
-						for (const key of Object.getOwnPropertyNames(moduleExports)) {
-							if (key !== "default") {
-								moduleNamespace[key] = Reflect.get(moduleExports, key);
-							}
-						}
-					}
-					return { exports: moduleNamespace, loader: "object" };
+					return { exports: graphCommonJsNamespace(evaluateGraphCommonJs(sourcePath)), loader: "object" };
 				});
 			},
 		});
@@ -2655,6 +2867,8 @@ async function installExtensionGraphHook(
 			name: `omp:legacy-pi-ext:${hookId}`,
 			setup(build) {
 				build.onLoad({ filter, namespace: "file" }, args => {
+					const entry = serveTaggedEntry(args.path);
+					if (entry !== undefined) return entry;
 					const queryIndex = args.path.indexOf("?mtime=");
 					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
 					const source = synchronousModuleSources.get(sourcePath);
@@ -2674,15 +2888,24 @@ async function installExtensionGraphHook(
  * graph, has a load-time rewrite hook. The entry graph can grow across reloads,
  * so each call registers hooks for paths not covered by earlier loads.
  *
- * Returns a clearable handle to drop cached sources that weren't consumed
- * during the initial load; `undefined` when no new modules were discovered.
+ * When `loadTag` names a reloading load (its `?mtime=` tag), the walk's ESM/TS
+ * dependency sources are kept under that tag for every async hook to serve,
+ * including hooks earlier loads installed, and the entry is kept as a
+ * {@link TaggedEntry} that every graph hook serves.
+ *
+ * Returns that entry (none without a tag, or when the walk could not read the
+ * entry), and a `clear()` that drops cached sources the initial load did not
+ * consume.
  */
 async function ensureExtensionGraphHook(
 	entryRealPath: string,
 	graph: ExtensionModuleGraph,
-): Promise<{ clear(): void } | undefined> {
+	loadTag: string | null,
+): Promise<{ entry: TaggedEntry | undefined; clear(): void }> {
+	installTrackedFsPlugin();
 	const {
 		modules: currentModules,
+		entryBytes,
 		commonJsPaths,
 		cacheBustResolvedImportModules: discoveredCacheBustModules,
 		synchronousSourcePaths,
@@ -2695,6 +2918,9 @@ async function ensureExtensionGraphHook(
 	for (const modulePath of discoveredCacheBustModules) {
 		cacheBustResolvedImportModules.add(modulePath);
 	}
+	// The form this load serves its entry in, decided from this walk alone: a
+	// path-wide map can hold another load's form by the time the import runs.
+	let entrySynchronousSource: string | undefined;
 	for (const [modulePath, source] of currentModules) {
 		if (commonJsPaths.has(modulePath)) {
 			await prepareGraphCommonJsModule(modulePath, source);
@@ -2706,8 +2932,24 @@ async function ensureExtensionGraphHook(
 			// hooks installed while it was synchronous still serve it from this
 			// map — keep the pre-rewritten bytes fresh instead of serving the
 			// stale snapshot from the walk that flagged it.
-			synchronousModuleSources.set(modulePath, await rewriteLegacyExtensionSource(source, modulePath));
+			const rewritten = await rewriteLegacyExtensionSource(source, modulePath);
+			synchronousModuleSources.set(modulePath, rewritten);
+			if (modulePath === entryRealPath) entrySynchronousSource = rewritten;
 		}
+	}
+	const entrySource = currentModules.get(entryRealPath);
+	let entry: TaggedEntry | undefined;
+	if (loadTag !== null && entryBytes !== undefined && entrySource !== undefined) {
+		// The entry runs its own bytes: no dependency substitution (such as
+		// linkedom's canvas fallback) applies to it.
+		const form: TaggedEntryForm = commonJsPaths.has(entryRealPath)
+			? { kind: "commonjs", definition: graphCommonJsDefinition(entrySource, entryRealPath) }
+			: synchronousSourcePaths.has(entryRealPath)
+				? { kind: "synchronous", source: entrySource }
+				: entrySynchronousSource !== undefined
+					? { kind: "synchronous", source: entrySynchronousSource }
+					: { kind: "esm", source: entrySource };
+		entry = new TaggedEntry(entryRealPath, entryBytes, form);
 	}
 	let hookedModules = extensionGraphHookModules.get(entryRealPath);
 	if (!hookedModules) {
@@ -2729,8 +2971,11 @@ async function ensureExtensionGraphHook(
 			}
 		}
 	}
-	if (pendingModules.size === 0 && commonJsPaths.size === 0) {
-		return undefined;
+	const loadSources = new Map<string, string>();
+	for (const [modulePath, source] of currentModules) {
+		if (modulePath !== entryRealPath && !commonJsPaths.has(modulePath) && !synchronousSourcePaths.has(modulePath)) {
+			loadSources.set(modulePath, source);
+		}
 	}
 
 	let asyncModules = new Map<string, string>();
@@ -2746,8 +2991,17 @@ async function ensureExtensionGraphHook(
 			hookedModules.add(modulePath);
 		}
 	}
+	if (loadTag !== null) {
+		taggedLoadSources.set(loadTag, loadSources);
+		if (entry) taggedEntries.set(loadTag, entry);
+	}
 	return {
+		entry,
 		clear() {
+			if (loadTag !== null) {
+				taggedLoadSources.delete(loadTag);
+				taggedEntries.delete(loadTag);
+			}
 			asyncModules.clear();
 			for (const modulePath of commonJsPaths) {
 				commonJsModuleDefinitions.delete(modulePath);
@@ -2757,32 +3011,540 @@ async function ensureExtensionGraphHook(
 	};
 }
 
-/**
- * The last load of each entry with `reload` (by its real path): the fingerprint of the module graph it evaluated and
- * the namespace it gave. Bun keeps every module it evaluates for the life of the process, a `?mtime=` import being a
- * module of its own, and nothing unloads one. So a load whose graph is unchanged returns this namespace: evaluating it
- * again for each session that loads the extension (an isolated subagent's, a revived one's in another directory)
- * would keep one more copy of every module of the graph, and of its state, each time.
- */
-const reloadedExtensionGraphs = new Map<string, { fingerprint: string; namespace: Promise<unknown> }>();
+/** The scheme of the fs module a graph module imports or requires for built-in fs: {@link trackedFsSpecifier}. */
+const TRACKED_FS_SCHEME = "omp-legacy-pi-fs:";
+const TRACKED_FS_NAMESPACE = "omp-legacy-pi-fs";
+
+type TrackedFsFlavor = "fs" | "promises";
+
+type FsFunction = (...args: unknown[]) => unknown;
+
+/** The fs module built-in `specifier` names (`fs` or `fs/promises`, with or without `node:`); `null` for any other. */
+function builtinFsFlavor(specifier: string): TrackedFsFlavor | null {
+	const name = specifier.startsWith("node:") ? specifier.slice("node:".length) : specifier;
+	return name === "fs" ? "fs" : name === "fs/promises" ? "promises" : null;
+}
 
 /**
- * The paths and contents of a graph's modules and of the data modules they import, hashed in path order: equal
- * exactly when nothing the extension evaluates has changed. The data modules are in it because Bun reads each of
- * them again under the reload tag the import carries, so a settings file edited between two loads changes what the
- * extension does although no source of it changed.
+ * What graph module `importerPath` imports or requires for built-in fs specifier `specifier`: its own fs module
+ * ({@link trackedFsModules}), which {@link installTrackedFsPlugin} serves. `null` for any other specifier.
  */
-function extensionGraphFingerprint(graph: ExtensionModuleGraph): string {
+function trackedFsSpecifier(specifier: string, importerPath: string): string | null {
+	const flavor = builtinFsFlavor(specifier);
+	return flavor && `${TRACKED_FS_SCHEME}${flavor}:${encodeURIComponent(importerPath)}`;
+}
+
+/** The fs module graph CommonJS module `modulePath` gets for `specifier`: a built-in fs name or its tracked one. */
+function trackedFsRequire(specifier: string, modulePath: string): object | null {
+	const flavor = specifier.startsWith(TRACKED_FS_SCHEME)
+		? (specifier.slice(TRACKED_FS_SCHEME.length, specifier.indexOf(":", TRACKED_FS_SCHEME.length)) as TrackedFsFlavor)
+		: builtinFsFlavor(specifier);
+	return flavor && trackedFsModules(modulePath)[flavor];
+}
+
+/** The `node:fs` object `require("fs")` gives, mutable: a graph module's fs is this one, as without tracking. */
+const nodeFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+
+/**
+ * The fs functions that read a file, a directory listing or a file's status, each with the synchronous function that
+ * reads the same again: {@link ExtensionGraphReads} sees a read through one as that call and the digest of its result.
+ */
+const FS_READS: Readonly<Record<TrackedFsFlavor, Readonly<Record<string, string>>>> = {
+	fs: {
+		readFileSync: "readFileSync",
+		readFile: "readFileSync",
+		existsSync: "existsSync",
+		exists: "existsSync",
+		statSync: "statSync",
+		stat: "statSync",
+		lstatSync: "lstatSync",
+		lstat: "lstatSync",
+		readdirSync: "readdirSync",
+		readdir: "readdirSync",
+		accessSync: "accessSync",
+		access: "accessSync",
+		realpathSync: "realpathSync",
+		realpath: "realpathSync",
+		readlinkSync: "readlinkSync",
+		readlink: "readlinkSync",
+	},
+	promises: {
+		readFile: "readFileSync",
+		stat: "statSync",
+		lstat: "lstatSync",
+		readdir: "readdirSync",
+		access: "accessSync",
+		realpath: "realpathSync",
+		readlink: "readlinkSync",
+	},
+};
+
+/** The fs functions that read through a descriptor, a stream or a directory handle: no later call repeats the read. */
+const FS_UNSEEN_READS: Readonly<Record<TrackedFsFlavor, ReadonlySet<string>>> = {
+	fs: new Set([
+		"open",
+		"openSync",
+		"openAsBlob",
+		"createReadStream",
+		"read",
+		"readSync",
+		"readv",
+		"readvSync",
+		"opendir",
+		"opendirSync",
+	]),
+	promises: new Set(["open", "opendir"]),
+};
+
+/** One read as a later call repeats it: `key` names the call, `again` makes it now and gives its digest. */
+interface FsRead {
+	readonly key: string;
+	readonly again: () => string | undefined;
+}
+
+/** `value` hashed with SHA-256, labelled text or bytes. */
+function contentDigest(value: string | ArrayBufferView): string {
 	const hasher = new Bun.CryptoHasher("sha256");
-	for (const sources of [graph.modules, graph.assets]) {
-		for (const modulePath of [...sources.keys()].sort()) {
-			const source = sources.get(modulePath)!;
-			// A path holds no NUL, and the length bounds the source: no two graphs hash the same bytes.
-			hasher.update(`${modulePath}\0${source.length}\0`);
-			hasher.update(source);
+	hasher.update(typeof value === "string" ? value : new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+	return `${typeof value === "string" ? "text" : "bytes"} ${hasher.digest("hex")}`;
+}
+
+/** A failed read as its digest: the error's code, or its message. */
+function fsFailureDigest(error: unknown): string {
+	const code = (error as NodeJS.ErrnoException | null)?.code;
+	return `failed ${typeof code === "string" ? code : error instanceof Error ? error.message : String(error)}`;
+}
+
+/** One entry of a directory listing (a name, a `Buffer` name, a `Dirent`) as text; `undefined` for another shape. */
+function fsListingEntry(entry: unknown): string | undefined {
+	if (typeof entry === "string") return entry;
+	if (entry instanceof Uint8Array) return Buffer.from(entry).toString("hex");
+	const dirent = entry as fs.Dirent | null;
+	if (typeof dirent?.isFile !== "function") return undefined;
+	const parent = String(Reflect.get(dirent, "parentPath") ?? "");
+	return `${parent}/${dirent.name} ${dirent.isFile()} ${dirent.isDirectory()} ${dirent.isSymbolicLink()}`;
+}
+
+/**
+ * What a read gave as its digest: content as its hash, a listing as the hash of its entries, a status as the fields an
+ * edit changes. `undefined` for a result of no shape a read gives, which no digest repeats.
+ */
+function fsReadDigest(value: unknown): string | undefined {
+	if (value === undefined || typeof value === "boolean") return String(value);
+	if (typeof value === "string" || ArrayBuffer.isView(value)) return contentDigest(value);
+	if (Array.isArray(value)) {
+		const entries = value.map(fsListingEntry);
+		return entries.includes(undefined) ? undefined : contentDigest(entries.join("\0"));
+	}
+	const status = value as fs.Stats | null;
+	if (typeof status?.isFile !== "function") return undefined;
+	return `status ${status.isFile()} ${status.isDirectory()} ${status.isSymbolicLink()} ${status.size} ${status.mtimeMs} ${status.ino}`;
+}
+
+/**
+ * The read synchronous fs function `syncName` makes with `args` (a path, then options), as a call that repeats it.
+ * `null` when the read names no path a later call can name again (a descriptor).
+ */
+function fsRead(syncName: string, args: readonly unknown[]): FsRead | null {
+	const [target, ...options] = args;
+	let file: string;
+	if (typeof target === "string") file = target;
+	else if (target instanceof URL && target.protocol === "file:") file = url.fileURLToPath(target);
+	else if (target instanceof Uint8Array) file = Buffer.from(target).toString();
+	else return null;
+	let optionsKey: string;
+	try {
+		optionsKey = JSON.stringify(options);
+	} catch {
+		return null;
+	}
+	return {
+		key: `${syncName}\0${file}\0${optionsKey}`,
+		again: () => {
+			try {
+				return fsReadDigest(Reflect.apply(Reflect.get(nodeFs, syncName) as FsFunction, nodeFs, [file, ...options]));
+			} catch (error) {
+				return fsFailureDigest(error);
+			}
+		},
+	};
+}
+
+/** Each graph module's fs modules, by the module's path: see {@link trackedFsModules}. */
+const trackedFsByModule = new Map<string, Readonly<Record<TrackedFsFlavor, object>>>();
+
+/**
+ * The `node:fs` and `node:fs/promises` of graph module `modulePath`: the process's own, but a read through one is a
+ * read of each reloading load whose graph has the module ({@link ExtensionGraphReads}). A property a module sets on
+ * one, as `graceful-fs` does, is set on the process's own.
+ */
+function trackedFsModules(modulePath: string): Readonly<Record<TrackedFsFlavor, object>> {
+	let modules = trackedFsByModule.get(modulePath);
+	if (!modules) {
+		const promises = trackedFsObject(nodeFs.promises, "promises", modulePath);
+		modules = { fs: trackedFsObject(nodeFs, "fs", modulePath, promises), promises };
+		trackedFsByModule.set(modulePath, modules);
+	}
+	return modules;
+}
+
+function trackedFsObject(real: object, flavor: TrackedFsFlavor, modulePath: string, promises?: object): object {
+	const wrappers = new Map<string, unknown>();
+	const get = (key: PropertyKey): unknown => {
+		if (key === "promises" && promises) return promises;
+		const value: unknown = Reflect.get(real, key);
+		if (typeof key !== "string" || typeof value !== "function") return value;
+		if (!Object.hasOwn(FS_READS[flavor], key) && !FS_UNSEEN_READS[flavor].has(key)) return value;
+		let wrapper = wrappers.get(key);
+		if (!wrapper) {
+			wrapper = trackedFsFunction(real, flavor, key, modulePath, value as FsFunction);
+			wrappers.set(key, wrapper);
+		}
+		return wrapper;
+	};
+	// A target of its own: the proxy reports each property of `real` as configurable, which only an object without
+	// that property may.
+	return new Proxy(Object.create(null) as object, {
+		get: (_target, key) => get(key),
+		set: (_target, key, value) => Reflect.set(real, key, value),
+		has: (_target, key) => Reflect.has(real, key),
+		ownKeys: () => Reflect.ownKeys(real),
+		getOwnPropertyDescriptor: (_target, key) => {
+			const descriptor = Reflect.getOwnPropertyDescriptor(real, key);
+			return (
+				descriptor && { configurable: true, enumerable: descriptor.enumerable, writable: true, value: get(key) }
+			);
+		},
+		defineProperty: (_target, key, descriptor) => Reflect.defineProperty(real, key, descriptor),
+		deleteProperty: (_target, key) => Reflect.deleteProperty(real, key),
+		getPrototypeOf: () => Reflect.getPrototypeOf(real),
+	});
+}
+
+/** `name` of `real`, called as itself, with each read it makes seen by the loads whose graph has `modulePath`. */
+function trackedFsFunction(
+	real: object,
+	flavor: TrackedFsFlavor,
+	name: string,
+	modulePath: string,
+	original: FsFunction,
+): FsFunction {
+	const syncName = FS_READS[flavor][name];
+	const takesCallback = flavor === "fs" && !name.endsWith("Sync");
+	function trackedRead(...args: unknown[]): unknown {
+		const call = (callArgs: unknown[]): unknown =>
+			Reflect.apply(Reflect.get(real, name) as FsFunction, real, callArgs);
+		const readers = graphReadsByModule.get(modulePath);
+		if (!readers) return call(args);
+		const callback = takesCallback ? args.at(-1) : undefined;
+		const read = syncName && fsRead(syncName, typeof callback === "function" ? args.slice(0, -1) : args);
+		if (!read) {
+			for (const reads of readers) reads.untrack();
+			return call(args);
+		}
+		const done = beginReads(readers);
+		if (typeof callback === "function") {
+			return call([
+				...args.slice(0, -1),
+				function (this: unknown, ...results: unknown[]): unknown {
+					// `exists` calls back with its answer alone; the others with an error or their result.
+					const [first, value] = results;
+					done(
+						read,
+						name === "exists" ? fsReadDigest(first) : first ? fsFailureDigest(first) : fsReadDigest(value),
+					);
+					return Reflect.apply(callback as FsFunction, this, results);
+				},
+			]);
+		}
+		let result: unknown;
+		try {
+			result = call(args);
+		} catch (error) {
+			done(read, fsFailureDigest(error));
+			throw error;
+		}
+		if (flavor === "fs") {
+			done(read, fsReadDigest(result));
+			return result;
+		}
+		return (result as Promise<unknown>).then(
+			value => {
+				done(read, fsReadDigest(value));
+				return value;
+			},
+			(error: unknown) => {
+				done(read, fsFailureDigest(error));
+				throw error;
+			},
+		);
+	}
+	// What else the function carries (`realpathSync.native`, `util.promisify.custom`) stays the process's own.
+	for (const key of Reflect.ownKeys(original)) {
+		const descriptor = Reflect.getOwnPropertyDescriptor(original, key);
+		if (descriptor && key !== "length" && key !== "name" && key !== "prototype") {
+			Reflect.defineProperty(trackedRead, key, descriptor);
 		}
 	}
+	return trackedRead;
+}
+
+/** The ESM namespace of tracked fs `module`: each property as a named export, and `module` as the default. */
+function trackedFsNamespace(module: object): Record<string, unknown> {
+	const namespace: Record<string, unknown> = Object.create(null);
+	for (const key of Object.getOwnPropertyNames(module)) {
+		if (key !== "default") namespace[key] = Reflect.get(module, key);
+	}
+	namespace.default = module;
+	return namespace;
+}
+
+let isTrackedFsPluginInstalled = false;
+
+/** Serves each {@link trackedFsSpecifier} as its graph module's fs, to an `import` and a `require()` alike. */
+function installTrackedFsPlugin(): void {
+	if (isTrackedFsPluginInstalled) return;
+	isTrackedFsPluginInstalled = true;
+	Bun.plugin({
+		name: "omp:legacy-pi-fs",
+		setup(build) {
+			build.onResolve({ filter: /^omp-legacy-pi-fs:/, namespace: "file" }, args => ({
+				path: args.path.slice(TRACKED_FS_SCHEME.length),
+				namespace: TRACKED_FS_NAMESPACE,
+			}));
+			build.onLoad({ filter: /.*/, namespace: TRACKED_FS_NAMESPACE }, args => {
+				const separator = args.path.indexOf(":");
+				const flavor = args.path.slice(0, separator) as TrackedFsFlavor;
+				const module = trackedFsModules(decodeURIComponent(args.path.slice(separator + 1)))[flavor];
+				return { exports: trackedFsNamespace(module), loader: "object" };
+			});
+		},
+	});
+}
+
+/** The records of the loads whose graph has each module, by the module's path: a read the module makes is theirs. */
+const graphReadsByModule = new Map<string, Set<ExtensionGraphReads>>();
+
+/** Starts a read for each of `readers`: the result ends it with what it read. */
+function beginReads(readers: ReadonlySet<ExtensionGraphReads>): (read: FsRead, digest: string | undefined) => void {
+	const ends = [...readers].map(reads => reads.begin());
+	return (read, digest) => {
+		for (const end of ends) end(read, digest);
+	};
+}
+
+/**
+ * Graph CommonJS module `modulePath` requires `files[0]` (`files`: its resolved and real paths), which is no module of
+ * the graph, through `specifier`. For each reloading load whose graph has the module, the file is a read of its bytes,
+ * and the load's first `require()` of it reads it afresh, since the require cache keeps a file by path whichever load
+ * parsed it. A source module the walk did not resolve the require to (one a computed path names) runs outside the
+ * graph, where no read it makes is seen; one it did resolve it to is the host's, which stays. A native addon stays
+ * too: a process cannot unload one.
+ */
+function seeGraphRequire(
+	modulePath: string,
+	specifier: string,
+	files: readonly string[],
+	cache: NodeJS.Dict<NodeJS.Module>,
+): void {
+	const readers = graphReadsByModule.get(modulePath);
+	const file = files[0];
+	if (!readers || file === undefined || path.extname(file).toLowerCase() === NATIVE_ADDON_EXTENSION) return;
+	if (hasSourceModuleExtension(file)) {
+		const walked = extensionSynchronousSpecifierTargets.get(modulePath);
+		if ([...(walked?.values() ?? [])].includes(specifier)) return;
+		for (const reads of readers) reads.untrack();
+	}
+	const read: FsRead = {
+		key: `require\0${file}`,
+		again: () => {
+			try {
+				return contentDigest(nodeFs.readFileSync(file));
+			} catch (error) {
+				return fsFailureDigest(error);
+			}
+		},
+	};
+	const first = [...readers].some(reads => !reads.has(read.key));
+	beginReads(readers)(read, read.again());
+	if (first) for (const required of files) delete cache[required];
+}
+
+/** Source text naming a way to read files that no tracked fs sees: see {@link readsFilesUnseen}. */
+const UNSEEN_READ_API_SOURCE = /\bBun\s*\.\s*(?:file|mmap)\b|["']bun["']|\bcreateRequire\b|\bgetBuiltinModule\b/;
+/** A `require(` or `import(` whose argument is no lone string literal (nor a first one): a computed path. */
+const COMPUTED_SPECIFIER_SOURCE =
+	/\b(require|import)\s*\(\s*(?!(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`$\\]*`)\s*[,)])/g;
+
+/**
+ * Whether a module of `graph` reads files where no fs of the graph sees it: through Bun's own file API (`Bun.file`,
+ * `Bun.mmap`, the `bun` module), through an fs reached another way (`createRequire`, `process.getBuiltinModule`), or
+ * in a module loaded by an `import()` of a computed path, or by an ES module's `require()` of one, which the walk
+ * does not find (a graph CommonJS module's `require()` is the graph's own: {@link seeGraphRequire}). Read off the
+ * source text, so a mention in a comment counts too.
+ */
+function readsFilesUnseen(graph: ExtensionModuleGraph): boolean {
+	for (const [modulePath, source] of graph.modules) {
+		if (UNSEEN_READ_API_SOURCE.test(source)) return true;
+		for (const [, call] of source.matchAll(COMPUTED_SPECIFIER_SOURCE)) {
+			if (call === "import" || !graph.commonJsPaths.has(modulePath)) return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * What one reloading load's graph read, for a later load of the same graph to decide whether it may reuse the load:
+ * each read a module of the graph made while the load ran, through its fs ({@link trackedFsModules}) or by a
+ * `require()` of a data file ({@link seeGraphRequire}), as a call that repeats it and the digest of what it gave. A
+ * read no call repeats (through a descriptor, a stream, a directory handle), a read starting after the load settled,
+ * and a graph that reads files where no fs sees it ({@link readsFilesUnseen}) leave the load unseen: no load reuses
+ * it. A read by code outside the graph (a host API the extension calls, a native addon, a child process) is not seen.
+ */
+class ExtensionGraphReads {
+	readonly #modules: readonly string[];
+	readonly #reads = new Map<string, { readonly again: () => string | undefined; readonly digest: string }>();
+	#running = 0;
+	#settled = false;
+	#unseen: boolean;
+
+	constructor(modules: Iterable<string>, unseen: boolean) {
+		this.#modules = [...modules];
+		this.#unseen = unseen;
+		for (const modulePath of this.#modules) {
+			let readers = graphReadsByModule.get(modulePath);
+			if (!readers) {
+				readers = new Set();
+				graphReadsByModule.set(modulePath, readers);
+			}
+			readers.add(this);
+		}
+	}
+
+	/** Starts a read: the result ends it with what it read. A read starting after the load settled is unseen. */
+	begin(): (read: FsRead, digest: string | undefined) => void {
+		if (this.#settled) {
+			this.#unseen = true;
+			return () => {};
+		}
+		this.#running++;
+		return (read, digest) => {
+			this.#running--;
+			const seen = this.#reads.get(read.key);
+			if (digest === undefined || (seen !== undefined && seen.digest !== digest)) this.#unseen = true;
+			else this.#reads.set(read.key, { again: read.again, digest });
+		};
+	}
+
+	/** Whether the load read what `key` names. */
+	has(key: string): boolean {
+		return this.#reads.has(key);
+	}
+
+	/** The load read what no later call repeats. */
+	untrack(): void {
+		this.#unseen = true;
+	}
+
+	/** The load settled: a read starting later is unseen. */
+	settle(): void {
+		this.#settled = true;
+	}
+
+	/** The load is no longer the one a later load may reuse: reads stop reaching this record. */
+	close(): void {
+		for (const modulePath of this.#modules) {
+			const readers = graphReadsByModule.get(modulePath);
+			readers?.delete(this);
+			if (readers?.size === 0) graphReadsByModule.delete(modulePath);
+		}
+	}
+
+	/** Whether a load of the same graph may reuse this one: every read was seen, has ended, and reads the same now. */
+	get current(): boolean {
+		if (this.#unseen || this.#running > 0) return false;
+		for (const { again, digest } of this.#reads.values()) {
+			if (again() !== digest) return false;
+		}
+		return true;
+	}
+}
+
+/**
+ * The last load of each entry with `reload` (by its real path): the fingerprint of the module graph it evaluated, the
+ * namespace it gave with the entry bytes it ran, and what its graph read. Bun keeps every module it evaluates for the
+ * life of the process, a `?mtime=` import being a module of its own, and nothing unloads one. So a load whose graph is
+ * unchanged, and finds every file that load read as it read it ({@link ExtensionGraphReads}), returns this load:
+ * evaluating it again for each session that loads the extension (an isolated subagent's, a revived one's in another
+ * directory) would keep one more copy of every module of the graph, and of its state, each time.
+ */
+const reloadedExtensionGraphs = new Map<
+	string,
+	{ fingerprint: string; load: Promise<ReloadedLegacyPiModule>; reads: ExtensionGraphReads }
+>();
+
+/**
+ * What a load of `graph` evaluates, hashed: equal exactly when a load would run the same code on the same data.
+ * - Each module's path and the text the load runs for it. A module the load rewrites (an ESM one, whose `onLoad` hook
+ *   rewrites it as it is imported) is hashed as that rewrite gives it, which spells out the file each package
+ *   `imports` alias (`#…`), bare dependency and `require()` of it resolves to: one that resolves elsewhere changes
+ *   the hash even when both targets stay in the graph with the same sources. A CommonJS or synchronous module is held
+ *   rewritten already.
+ * - Each data module the graph imports or requires (`assets`): its path and bytes. An edit to one evaluates the graph
+ *   again, which imports a relative, alias or bare dependency one again under its reload tag, and requires the ones in
+ *   `requiredAssets` afresh ({@link forgetRequiredDataFiles}), although no source changed.
+ * - The entry's bytes, which the load runs (`entryBytes`).
+ * A rewrite that fails is hashed as that failure and a data module that cannot be read as unreadable, so a graph the
+ * load cannot run never matches one it ran. Every field is hashed as its label, its byte length and its bytes.
+ */
+async function extensionGraphFingerprint(graph: {
+	readonly modules: ReadonlyMap<string, string>;
+	readonly assets: ReadonlyMap<string, Uint8Array | null>;
+	readonly commonJsPaths: ReadonlySet<string>;
+	readonly synchronousSourcePaths: ReadonlySet<string>;
+	readonly entryBytes?: Uint8Array;
+}): Promise<string> {
+	const hasher = new Bun.CryptoHasher("sha256");
+	const utf8 = new TextEncoder();
+	const field = (label: string, value: string | Uint8Array): void => {
+		const bytes = typeof value === "string" ? utf8.encode(value) : value;
+		hasher.update(`${label}\0${bytes.byteLength}\0`);
+		hasher.update(bytes);
+	};
+	for (const modulePath of [...graph.modules.keys()].sort()) {
+		const source = graph.modules.get(modulePath)!;
+		let loaded: string;
+		if (graph.commonJsPaths.has(modulePath) || graph.synchronousSourcePaths.has(modulePath)) loaded = source;
+		else {
+			try {
+				loaded = await rewriteLegacyExtensionSource(source, modulePath);
+			} catch (error) {
+				loaded = `${source}\0failed: ${error instanceof Error ? error.message : String(error)}`;
+			}
+		}
+		field(`module ${modulePath}`, loaded);
+	}
+	for (const assetPath of [...graph.assets.keys()].sort()) {
+		field(`data ${assetPath}`, graph.assets.get(assetPath) ?? "\0unreadable");
+	}
+	if (graph.entryBytes) field("entry bytes", graph.entryBytes);
 	return hasher.digest("hex");
+}
+
+/**
+ * Drops `files`, the files the graph requires that are no module of it (`requiredAssets`), from the process's
+ * `require` cache, so a load that evaluates the graph again reads each of them afresh: a `require()` caches
+ * whatever it loads by the file's path alone (JSON, TOML, YAML, text, Markdown, any other file), where an `import`
+ * carries the load's reload tag and so is a module of its own each load. Without this, a graph evaluated again for
+ * an edited file it requires gets what it read first. A holder of the old value keeps it, as after a Node reload. A
+ * native addon (`.node`) stays: a process cannot unload one, so its first load is the one every later `require()`
+ * gets.
+ */
+function forgetRequiredDataFiles(entryRealPath: string, files: Iterable<string>): void {
+	const cache = createRequire(entryRealPath).cache;
+	for (const file of files) {
+		if (path.extname(file).toLowerCase() !== ".node") delete cache[file];
+	}
 }
 
 /**
@@ -2794,66 +3556,170 @@ function extensionGraphFingerprint(graph: ExtensionModuleGraph): string {
  * temp-directory mirroring and no asset copying. Graph-scoped `onLoad` hooks
  * rewrite ESM/TS sources and expose evaluated CommonJS namespaces directly.
  *
- * With `reload` (the default), a call evaluates the module graph again when a
- * module of it changed since the entry's last load, so an edited extension is
- * picked up; an unchanged graph gives the namespace of that load, so a process
- * keeps one evaluation of each version of an extension however many sessions
- * load it. With `reload: false` the entry and its relative imports keep their
- * plain paths, so Bun evaluates them once per process and every importer shares
- * them, as a native `import()` would.
+ * With `reload` (the default, through {@link reloadLegacyPiModule}), a call
+ * evaluates the module graph again when a module of it, the target one of its
+ * imports resolves to, a data file it imports, or a file its last load read
+ * changed since the entry's last load, so an edited extension (or asset) is
+ * picked up; an unchanged graph gives the
+ * namespace of that load, so a process keeps one evaluation of each version of
+ * an extension however many sessions load it. With `reload: false`
+ * the entry and its relative imports keep their plain paths, so Bun evaluates
+ * them once per process and every importer shares them, as a native `import()`
+ * would.
  */
 export async function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
+	if (options.reload !== false) return (await reloadLegacyPiModule(resolvedPath)).module;
+	const entryRealPath = await resolveLegacyPiEntry(resolvedPath);
+	const graph = await ensureExtensionGraphHook(entryRealPath, await collectExtensionModules(entryRealPath), null);
+	try {
+		return await import(legacyPiEntrySpecifier(entryRealPath));
+	} finally {
+		graph.clear();
+	}
+}
+
+/** A reloaded legacy Pi module, with the entry bytes it ran. */
+export interface ReloadedLegacyPiModule {
+	readonly module: unknown;
+	/**
+	 * The entry's bytes as this load read them, once. The entry ran from exactly these bytes, whatever other load or
+	 * edit happened meanwhile. `undefined` when the load could not read the entry from disk (a compiled-in module).
+	 */
+	readonly entryBytes: Uint8Array | undefined;
+}
+
+/**
+ * Load a legacy Pi extension module with `reload` (see {@link loadLegacyPiModule}) and return the entry bytes it ran,
+ * so a caller can hash exactly the entry code that ran without reading the file a second time. The graph is
+ * evaluated again only when what it evaluates changed since the entry's last load ({@link extensionGraphFingerprint}),
+ * or a file that load read reads otherwise now or was read unseen ({@link ExtensionGraphReads}); otherwise this
+ * returns that load.
+ *
+ * @throws When the entry was not loaded from the bytes this load read, which no graph hook should allow.
+ */
+export async function reloadLegacyPiModule(resolvedPath: string): Promise<ReloadedLegacyPiModule> {
+	const entryRealPath = await resolveLegacyPiEntry(resolvedPath);
+	const graph = await collectExtensionModules(entryRealPath);
+	// An entry the walk could not read (a bundled virtual one) has no fingerprint: it is evaluated again, as before.
+	if (!graph.modules.has(entryRealPath)) return importReloadedGraph(entryRealPath, graph);
+	const fingerprint = await extensionGraphFingerprint(graph);
+	const last = reloadedExtensionGraphs.get(entryRealPath);
+	if (last?.fingerprint === fingerprint && last.reads.current) return last.load;
+	forgetRequiredDataFiles(entryRealPath, graph.requiredAssets);
+	last?.reads.close();
+	// Watching before the import starts, so every read the evaluation makes is the load's. A module the graph requires
+	// outside it (a CommonJS file an ES module requires) runs where no read is seen.
+	const reads = new ExtensionGraphReads(
+		graph.modules.keys(),
+		[...graph.requiredAssets].some(hasSourceModuleExtension) || readsFilesUnseen(graph),
+	);
+	// Recorded before the import settles, so concurrent loads of the same graph (a batch of isolated subagents
+	// starting together) share this one evaluation.
+	const load = importReloadedGraph(entryRealPath, graph);
+	reloadedExtensionGraphs.set(entryRealPath, { fingerprint, load, reads });
+	load.then(
+		() => reads.settle(),
+		() => {
+			reads.settle();
+			// A failed load is not kept, so the next load imports the graph again.
+			if (reloadedExtensionGraphs.get(entryRealPath)?.load === load) {
+				reads.close();
+				reloadedExtensionGraphs.delete(entryRealPath);
+			}
+		},
+	);
+	return load;
+}
+
+/** Installs `graph`'s load hooks and imports its entry as a new module, from the entry bytes the walk read. */
+async function importReloadedGraph(
+	entryRealPath: string,
+	graph: ExtensionModuleGraph,
+): Promise<ReloadedLegacyPiModule> {
+	const loadTag = nextLegacyPiLoadTag();
+	const hooked = await ensureExtensionGraphHook(entryRealPath, graph, loadTag);
+	try {
+		// Dynamic import is required: legacy extension entry paths are user/plugin supplied at runtime.
+		const module: unknown = await import(`${legacyPiEntrySpecifier(entryRealPath)}?mtime=${loadTag}`);
+		if (hooked.entry && !hooked.entry.served) {
+			throw new Error(`Extension entry ${entryRealPath} did not load from the bytes this load read`);
+		}
+		return { module, entryBytes: hooked.entry?.bytes };
+	} finally {
+		// Drop whatever the initial import didn't consume: graph modules only
+		// reached by lazy dynamic imports must be read from disk at their actual
+		// import time, not served from this load-time snapshot.
+		hooked.clear();
+	}
+}
+
+/** The real path of entry `resolvedPath`, once it is known Bun can import it and the host overrides are ready. */
+async function resolveLegacyPiEntry(resolvedPath: string): Promise<string> {
 	// Bun reports the realpath of a loaded module to `onLoad` and exposes it as
 	// `import.meta.url`. Resolve symlinks here too (macOS `/var`→`/private/var`,
 	// `bun link`/pnpm installs) so the rewrite filter matches the path Bun
 	// actually hands the hook.
 	const entryRealPath = await realpathOrSelf(path.resolve(resolvedPath));
 	// The entry is imported by its real path, so that is the one Bun must read.
-	if (!isBundledVirtualSpecifier(entryRealPath)) await assertBunCanImport(entryRealPath);
+	if (!isBundledVirtualSpecifier(entryRealPath)) {
+		await assertBunCanImport(entryRealPath);
+		assertBunResolvesEntry(entryRealPath);
+	}
 	await ensureLegacyPiOverridesReady();
-	const graph = await collectExtensionModules(entryRealPath);
-	if (options.reload === false) return importExtensionGraph(entryRealPath, graph, null);
-	// An entry the walk could not read (a bundled virtual one) has no fingerprint: it is evaluated again, as before.
-	if (!graph.modules.has(entryRealPath)) return importExtensionGraph(entryRealPath, graph, nextLegacyPiLoadTag());
-	const fingerprint = extensionGraphFingerprint(graph);
-	const last = reloadedExtensionGraphs.get(entryRealPath);
-	if (last?.fingerprint === fingerprint) return last.namespace;
-	// Recorded before the import settles, so concurrent loads of the same graph (a batch of isolated subagents
-	// starting together) share this one evaluation.
-	const namespace = importExtensionGraph(entryRealPath, graph, nextLegacyPiLoadTag());
-	reloadedExtensionGraphs.set(entryRealPath, { fingerprint, namespace });
-	// A failed load is not kept, so the next load imports the graph again.
-	namespace.catch(() => {
-		if (reloadedExtensionGraphs.get(entryRealPath)?.namespace === namespace) {
-			reloadedExtensionGraphs.delete(entryRealPath);
-		}
-	});
-	return namespace;
+	return entryRealPath;
 }
 
-/** Installs `graph`'s load hooks and imports its entry: by its plain path, or as a new module tagged `loadTag`. */
-async function importExtensionGraph(
-	entryRealPath: string,
-	graph: ExtensionModuleGraph,
-	loadTag: string | null,
-): Promise<unknown> {
-	const pendingSources = await ensureExtensionGraphHook(entryRealPath, graph);
+/**
+ * Make Bun resolve entry `entryRealPath` to that file. Bun keeps a directory's listing from its first lookup there,
+ * and resolves a `.js`, `.jsx`, `.mjs` or `.cjs` path that listing lacks to its TypeScript sibling: a `same.js`
+ * written beside an imported `same.ts` would run `same.ts`. A lookup there that finds nothing makes Bun read the
+ * directory again, so one is made when the entry resolves elsewhere. An entry Bun cannot find is left for the import
+ * to report.
+ *
+ * @throws When Bun resolves the entry to another file even after reading its directory again.
+ */
+function assertBunResolvesEntry(entryRealPath: string): void {
+	const specifier = legacyPiEntrySpecifier(entryRealPath);
+	const directory = path.dirname(specifier);
+	if (bunResolvesToItself(specifier, directory)) return;
 	try {
-		// Dynamic import is required: legacy extension entry paths are user/plugin supplied at runtime.
-		// Use the raw filesystem path so Bun keys the `?mtime` suffix as part of
-		// the module identity (on Windows too); Bun ignores query strings on
-		// `file://` specifiers, which would serve stale edited source.
-		const entrySpecifier = isBundledVirtualSpecifier(entryRealPath)
-			? toImportSpecifier(entryRealPath)
-			: stripWindowsExtendedLengthPathPrefix(entryRealPath);
-		if (loadTag === null) return await import(entrySpecifier);
-		return await import(`${entrySpecifier}?mtime=${loadTag}`);
-	} finally {
-		// Drop whatever the initial import didn't consume: graph modules only
-		// reached by lazy dynamic imports must be read from disk at their actual
-		// import time, not served from this load-time snapshot.
-		pendingSources?.clear();
+		Bun.resolveSync(`./.omp-entry-lookup-${crypto.randomUUID()}`, directory);
+	} catch {
+		// The miss is the point: Bun has read the directory again.
 	}
+	if (bunResolvesToItself(specifier, directory)) return;
+	throw new Error(`Bun resolves extension entry ${entryRealPath} to ${Bun.resolveSync(specifier, directory)}`);
+}
+
+/**
+ * Whether Bun resolves file path `specifier` from `directory` to that path (by its real path, for another spelling of
+ * it), or finds nothing there. A path, not an inode, names the module Bun loads: a hard link to a sibling shares the
+ * sibling's inode and is still another module.
+ */
+function bunResolvesToItself(specifier: string, directory: string): boolean {
+	let resolved: string;
+	try {
+		resolved = Bun.resolveSync(specifier, directory);
+	} catch {
+		return true;
+	}
+	if (resolved === specifier) return true;
+	try {
+		return fs.realpathSync(resolved) === fs.realpathSync(specifier);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The specifier that imports entry `entryRealPath`. Dynamic import is required: legacy extension entry paths are
+ * user/plugin supplied at runtime. The raw filesystem path makes Bun key a `?mtime` suffix as part of the module
+ * identity (on Windows too); Bun ignores query strings on `file://` specifiers, which would serve stale edited source.
+ */
+function legacyPiEntrySpecifier(entryRealPath: string): string {
+	return isBundledVirtualSpecifier(entryRealPath)
+		? toImportSpecifier(entryRealPath)
+		: stripWindowsExtendedLengthPathPrefix(entryRealPath);
 }
 
 function getLoader(path: string): "js" | "jsx" | "ts" | "tsx" {

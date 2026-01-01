@@ -101,6 +101,45 @@ export default function(pi) {
 		}
 	});
 
+	// A load whose hooks an earlier load installed must still evaluate the source its graph walk read: a second read
+	// costs another disk read per module, and an edit between the two reads runs code the entry's module hash does not
+	// name.
+	it("reads each module from disk once when the extension is loaded again", async () => {
+		const cwd = tempDir.absolute();
+		const extDir = path.join(cwd, "ext");
+		fs.mkdirSync(extDir, { recursive: true });
+		const depPath = path.join(extDir, "dep.ts");
+		fs.writeFileSync(depPath, `export const label = "reload-tool";\n`, "utf-8");
+		const entryPath = path.join(extDir, "index.ts");
+		fs.writeFileSync(entryPath, toolExtension(`import { label } from "./dep.ts";`, "label"), "utf-8");
+
+		expect((await loadExtensions([{ path: entryPath, scope: "explicit" }], cwd)).errors).toHaveLength(0);
+		reads.clear();
+		const reloaded = await loadExtensions([{ path: entryPath, scope: "explicit" }], cwd);
+
+		expect(reloaded.errors).toHaveLength(0);
+		expect(reloaded.extensions[0].tools.has("reload-tool")).toBe(true);
+		expect([reads.get(fs.realpathSync(entryPath)), reads.get(fs.realpathSync(depPath))]).toEqual([1, 1]);
+	});
+
+	it("reads a module from disk once when it is loaded directly after another extension's graph hooked it", async () => {
+		const cwd = tempDir.absolute();
+		const extDir = path.join(cwd, "ext");
+		fs.mkdirSync(extDir, { recursive: true });
+		const sharedPath = path.join(extDir, "shared.ts");
+		fs.writeFileSync(sharedPath, toolExtension("", '"shared-tool"'), "utf-8");
+		const importerPath = path.join(extDir, "importer.ts");
+		fs.writeFileSync(importerPath, toolExtension(`import "./shared.ts";`, '"importer-tool"'), "utf-8");
+
+		expect((await loadExtensions([{ path: importerPath, scope: "explicit" }], cwd)).errors).toHaveLength(0);
+		reads.clear();
+		const direct = await loadExtensions([{ path: sharedPath, scope: "explicit" }], cwd);
+
+		expect(direct.errors).toHaveLength(0);
+		expect(direct.extensions[0].tools.has("shared-tool")).toBe(true);
+		expect(reads.get(fs.realpathSync(sharedPath))).toBe(1);
+	});
+
 	it("should read graph modules skipped by the initial import from disk at import time", async () => {
 		const cwd = tempDir.absolute();
 		const extDir = path.join(cwd, "ext");
@@ -129,3 +168,19 @@ export default function(pi) {
 		expect(await ns.readLazy()).toBe("after");
 	});
 });
+
+/** An extension module that runs `imports` and registers one tool named by the expression `nameExpression`. */
+function toolExtension(imports: string, nameExpression: string): string {
+	return `${imports}
+export default function(pi) {
+	const name = ${nameExpression};
+	pi.registerTool({
+		name,
+		label: name,
+		description: "Test tool",
+		parameters: pi.typebox.Type.Object({}),
+		execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+	});
+}
+`;
+}

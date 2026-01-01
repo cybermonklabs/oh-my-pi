@@ -2406,12 +2406,12 @@ const SENDERS: Record<string, Site[]> = {
 			notSend: "imports a legacy extension module",
 		},
 		{
-			in: "importExtensionGraph",
+			in: "loadLegacyPiModule",
 			unreadable: "imports a module by a path built at run time, so the census cannot name the target",
 			notSend: "imports a legacy extension module",
 		},
 		{
-			in: "importExtensionGraph",
+			in: "importReloadedGraph",
 			unreadable: "imports a module by a path built at run time, so the census cannot name the target",
 			notSend: "imports a legacy extension module",
 		},
