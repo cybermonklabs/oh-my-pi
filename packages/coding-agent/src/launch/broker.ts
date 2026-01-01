@@ -77,6 +77,13 @@ const PID_FILE = "broker.pid";
  * bind its endpoint before the lease is treated as stale (issue #11080).
  */
 const LEASE_HANDOFF_GRACE_MS = 500;
+/**
+ * How long a broker that agreed to retire waits for the client that asked to
+ * close its connection before it shuts down anyway. It shuts down at that close,
+ * after the client has its answer; this bounds a client that never closes, which
+ * would otherwise leave a broker that admits no client holding the scope.
+ */
+const RETIRE_CLOSE_WAIT_MS = 1_000;
 const LOG_FILE = "output.log";
 const PREVIOUS_LOG_FILE = "output.previous.log";
 const DAEMON_SPAWN_OPTIONS = resolveDaemonSpawnOptions({
@@ -494,7 +501,9 @@ async function holdsLiveForeignLease(pidPath: string, endpoint: string): Promise
  * the scope behind a stale lease again (issue #11080). It locks a sidecar
  * beside the runtime dir ({@link daemonBrokerLockPath}), so deleting the dir
  * does not free the scope while this broker runs. `broker.pid` stays as
- * human-readable metadata for `omp ps` and dead-scope pruning.
+ * human-readable metadata for `omp ps` and dead-scope pruning; it records this
+ * process's start mark beside its pid, so a process that later reuses the pid
+ * is not read as this broker.
  *
  * A broker of an older build locks `broker.pid` itself, which this lock never
  * meets, and holds that lock before it writes its pid there. So the scope is
@@ -521,9 +530,8 @@ async function acquireBrokerLease(runtimeDir: string, endpoint: string): Promise
 			lock.release();
 			return null;
 		}
-		await fs.writeFile(pidPath, JSON.stringify({ pid: process.pid, domain: await daemonProcessDomain() }), {
-			mode: 0o600,
-		});
+		const record = { pid: process.pid, domain: await daemonProcessDomain(), start: startMarkOf(process.pid) };
+		await fs.writeFile(pidPath, JSON.stringify(record), { mode: 0o600 });
 		return { path: pidPath, lock };
 	} catch (error) {
 		lock.release();
@@ -624,6 +632,8 @@ class DaemonBroker {
 	 */
 	readonly #startingNames = new Map<string, Promise<void>>();
 	readonly #clients = new Set<IpcConnection>();
+	/** This broker's own `Process.startMark`, which `ping` gives with its pid; `undefined` when it cannot be read. */
+	readonly #processStart = startMarkOf(process.pid);
 	readonly #leases = new Map<string, { record: ManagedDaemon; socket: IpcConnection }>();
 	readonly #socketLeases = new Map<IpcConnection, Set<string>>();
 	/** Pre-lease clients have no release operation: one implicit keeper per adopted record and live socket. */
@@ -640,6 +650,13 @@ class DaemonBroker {
 	#recovery: Promise<void> | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
 	#shuttingDown = false;
+	/**
+	 * Set when this broker agreed to retire (`retire`): it counted its clients and served no other, and from
+	 * then on it admits none. It shuts down once the client that asked closes, or after
+	 * {@link RETIRE_CLOSE_WAIT_MS}.
+	 */
+	#retiring = false;
+	#retireTimer: NodeJS.Timeout | undefined;
 
 	constructor(
 		projectDir: string,
@@ -717,6 +734,8 @@ class DaemonBroker {
 		await this.#recovery?.catch(() => undefined);
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
+		clearTimeout(this.#retireTimer);
+		this.#retireTimer = undefined;
 		clearInterval(this.#endpointTimer);
 		this.#endpointTimer = undefined;
 		// Defence, not the repair of an observed failure: stopping a record does native process
@@ -725,26 +744,31 @@ class DaemonBroker {
 		// bound, or `#finished` pending, which would strand run() and the lease release behind
 		// it. The failure still rejects `#finished`, so run() and every caller here report it.
 		const failures: unknown[] = [];
-		for (const record of this.#records.values()) {
-			const detached = record.spec.detached && !record.stopRequested && record.snapshot.pid !== undefined;
-			try {
-				if (!detached && !terminalState(record.snapshot.state)) await this.#stopRecord(record, 2_000);
-			} catch (error) {
-				failures.push(error);
-			}
-			// The detached daemon outlives this broker and the next one recovers it from
-			// metadata. Retire this broker's generation so a late exit or readiness
-			// callback cannot settle the stale record over the new owner's metadata.
-			if (detached) record.generation++;
-			clearTimeout(record.restartTimer);
-			clearTimeout(record.leaseIdleTimer);
-			try {
-				await record.log?.close();
-			} catch (error) {
-				failures.push(error);
-			}
-			await record.persistQueue;
-		}
+		// The records stop concurrently, each under the same grace: stopped one at a time, children
+		// that ignore SIGTERM add a grace each, and the broker's exit grows with their number (five
+		// such children took 13.6 s).
+		await Promise.all(
+			[...this.#records.values()].map(async record => {
+				const detached = record.spec.detached && !record.stopRequested && record.snapshot.pid !== undefined;
+				try {
+					if (!detached && !terminalState(record.snapshot.state)) await this.#stopRecord(record, 2_000);
+				} catch (error) {
+					failures.push(error);
+				}
+				// The detached daemon outlives this broker and the next one recovers it from
+				// metadata. Retire this broker's generation so a late exit or readiness
+				// callback cannot settle the stale record over the new owner's metadata.
+				if (detached) record.generation++;
+				clearTimeout(record.restartTimer);
+				clearTimeout(record.leaseIdleTimer);
+				try {
+					await record.log?.close();
+				} catch (error) {
+					failures.push(error);
+				}
+				await record.persistQueue;
+			}),
+		);
 		this.#ownerSockets.clear();
 		this.#leases.clear();
 		this.#socketLeases.clear();
@@ -768,7 +792,8 @@ class DaemonBroker {
 		// it holds and then closes the server, and closing leaves accepted connections open. One
 		// accepted after that point, while the close is pending or before a bind that was pending
 		// at shutdown returns, would stay open and be served after the scope lease is released.
-		if (this.#shuttingDown) {
+		// A retiring broker admits none either.
+		if (this.#shuttingDown || this.#retiring) {
 			socket.destroy();
 			return;
 		}
@@ -779,6 +804,9 @@ class DaemonBroker {
 			line => {
 				void this.#handleLine(socket, line, () => {
 					if (authenticated) return;
+					// A broker that agreed to retire counted its clients when it agreed: a connection it
+					// accepted before then and that authenticates now is refused, not served and then cut off.
+					if (this.#retiring) throw new Error("Daemon broker is shutting down");
 					authenticated = true;
 					this.#clients.add(socket);
 					clearTimeout(this.#idleTimer);
@@ -790,7 +818,9 @@ class DaemonBroker {
 				if (!authenticated) return;
 				this.#clients.delete(socket);
 				this.#dropSocketLeases(socket);
-				this.#scheduleIdleShutdown();
+				// A retiring broker served no client but the one that asked it, which has now gone.
+				if (this.#retiring) this.#shutdownOnRequest();
+				else this.#scheduleIdleShutdown();
 				for (const [owner, registration] of this.#ownerSockets) {
 					if (registration.socket === socket) this.#ownerSockets.delete(owner);
 				}
@@ -897,21 +927,24 @@ class DaemonBroker {
 				if (controller && this.#inFlight.get(id)?.controller === controller) this.#inFlight.delete(id);
 			}
 			socket.send(JSON.stringify({ id, ok: true, result }));
-			if (request.operation.op === "shutdown") {
-				// run() rejects with the same failure; logging here keeps this trigger from
-				// becoming an unhandled rejection.
-				setTimeout(() => {
-					this.shutdown().catch(error => {
-						logger.warn("Daemon broker shutdown on request failed", {
-							error: error instanceof Error ? error.message : String(error),
-						});
-					});
-				}, 10);
+			if (request.operation.op === "shutdown") setTimeout(() => this.#shutdownOnRequest(), 10);
+			// A broker that agreed to retire shuts down once the asker has read this answer and closed (#accept).
+			if (result.op === "retire" && result.retired) {
+				this.#retireTimer = setTimeout(() => this.#shutdownOnRequest(), RETIRE_CLOSE_WAIT_MS);
 			}
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			socket.send(JSON.stringify({ id, ok: false, error: message }));
 		}
+	}
+
+	/** {@link shutdown} at a client's request. run() rejects with any failure; logging here keeps it handled. */
+	#shutdownOnRequest(): void {
+		this.shutdown().catch(error => {
+			logger.warn("Daemon broker shutdown on request failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
 	}
 
 	async #dispatch(
@@ -922,7 +955,13 @@ class DaemonBroker {
 	): Promise<DaemonRpcResult> {
 		switch (operation.op) {
 			case "ping":
-				return { op: "ping", projectDir: this.#projectDir };
+				return {
+					op: "ping",
+					projectDir: this.#projectDir,
+					pid: process.pid,
+					processStart: this.#processStart,
+					clients: this.#clients.size,
+				};
 			case "start":
 				return this.#start(operation.spec, operation.owner, operation.replace, operation.awaitReady);
 			case "open":
@@ -980,6 +1019,16 @@ class DaemonBroker {
 			}
 			case "shutdown":
 				return { op: "shutdown" };
+			case "retire": {
+				// The count and the decision are one step, with no await between them: a client counted here
+				// is served on, and one that authenticates after it is refused (#accept). `clients` holds the
+				// asker. Another process than the one the asker names (a broker that replaced it) stays.
+				const clients = this.#clients.size;
+				const named = operation.pid === process.pid && operation.processStart === this.#processStart;
+				const retired = named && clients <= 1;
+				if (retired) this.#retiring = true;
+				return { op: "retire", retired, pid: process.pid, processStart: this.#processStart, clients };
+			}
 		}
 	}
 
@@ -2239,6 +2288,10 @@ class DaemonBroker {
 				logger.warn("Daemon broker idle shutdown failed", {
 					error: error instanceof Error ? error.message : String(error),
 				});
+				// A check that failed (the presence scan could not list or remove an entry) proved
+				// nothing: check again after the grace. Not set again, nothing ends the broker until a
+				// client comes and goes. A failed shutdown set #shuttingDown, which stops this.
+				this.#scheduleIdleShutdown();
 			});
 		}, this.#idleGraceMs);
 	}

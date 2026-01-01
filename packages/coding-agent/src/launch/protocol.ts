@@ -103,11 +103,26 @@ export type DaemonOperation =
 	| { op: "describe"; name: string }
 	/** Abort this connection's in-flight `wait`/follow-`logs` request `requestId`. Legacy brokers reject it. */
 	| { op: "cancel"; requestId: string }
+	/**
+	 * Ask the broker named by `pid` and `processStart` to retire: to shut down if this connection is its only
+	 * client, and from that moment to admit none. The broker decides and closes its door in one step, so no
+	 * client can authenticate between the decision and the shutdown. A broker that serves another client, or
+	 * one that is not the named process, says so and stays. Legacy brokers reject it.
+	 */
+	| { op: "retire"; pid: number; processStart?: string }
 	| { op: "shutdown" };
 
 /** Typed broker result decoded before it reaches tool code. */
 export type DaemonRpcResult =
-	| { op: "ping"; projectDir: string }
+	| {
+			op: "ping";
+			projectDir: string;
+			/** The broker's pid and `Process.startMark`, which name its process alone. Older brokers leave them out. */
+			pid?: number;
+			processStart?: string;
+			/** Authenticated client connections the broker holds, the asker's included. Older brokers leave it out. */
+			clients?: number;
+	  }
 	| {
 			op: "start";
 			daemon: DaemonSnapshot;
@@ -141,6 +156,15 @@ export type DaemonRpcResult =
 	| { op: "mode"; daemon: DaemonSnapshot }
 	| { op: "describe"; daemon: DaemonSnapshot; spec: DaemonSpec; generation?: number }
 	| { op: "cancel"; cancelled: boolean }
+	| {
+			op: "retire";
+			/** The broker is retiring: it serves no other client and admits none from now on. */
+			retired: boolean;
+			/** Which process answered, and how many clients it held when it decided (the asker included). */
+			pid: number;
+			processStart?: string;
+			clients: number;
+	  }
 	| { op: "shutdown" };
 
 /** Authenticated request envelope used by socket clients. */
@@ -453,6 +477,12 @@ function parseDaemonOperation(value: unknown): DaemonOperation {
 			return { op, name: stringValue(source.name, "operation.name") };
 		case "cancel":
 			return { op, requestId: stringValue(source.requestId, "operation.requestId") };
+		case "retire":
+			return {
+				op,
+				pid: numberValue(source.pid, "operation.pid"),
+				processStart: optionalString(source.processStart, "operation.processStart"),
+			};
 		case "mode": {
 			const mode = stringValue(source.mode, "operation.mode");
 			if (mode !== "persist" && mode !== "session" && mode !== "detached")
@@ -469,7 +499,13 @@ export function parseDaemonRpcResult(operation: DaemonOperation, value: unknown)
 	const source = record(value, `${operation.op} result`);
 	switch (operation.op) {
 		case "ping":
-			return { op: "ping", projectDir: stringValue(source.projectDir, "result.projectDir") };
+			return {
+				op: "ping",
+				projectDir: stringValue(source.projectDir, "result.projectDir"),
+				pid: optionalNumber(source.pid, "result.pid"),
+				processStart: optionalString(source.processStart, "result.processStart"),
+				clients: optionalNumber(source.clients, "result.clients"),
+			};
 		case "start":
 			return {
 				op: "start",
@@ -531,6 +567,14 @@ export function parseDaemonRpcResult(operation: DaemonOperation, value: unknown)
 			};
 		case "cancel":
 			return { op: "cancel", cancelled: booleanValue(source.cancelled, "result.cancelled") };
+		case "retire":
+			return {
+				op: "retire",
+				retired: booleanValue(source.retired, "result.retired"),
+				pid: numberValue(source.pid, "result.pid"),
+				processStart: optionalString(source.processStart, "result.processStart"),
+				clients: numberValue(source.clients, "result.clients"),
+			};
 		case "shutdown":
 			return { op: "shutdown" };
 	}
