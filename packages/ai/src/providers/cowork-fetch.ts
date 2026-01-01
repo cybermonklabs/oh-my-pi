@@ -3,14 +3,37 @@ import * as https from "node:https";
 import * as stream from "node:stream";
 import * as tls from "node:tls";
 import * as zlib from "node:zlib";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, USER_AGENT } from "@oh-my-pi/pi-utils";
 import type { FetchImpl } from "../types";
+import { getClaudeCodeUserAgent, getClaudeCodeVersion } from "./claude-code-fingerprint";
+import { SENSITIVE_TOKEN_RE } from "./transform-messages";
 
-/** `host/path` for logging; query strings can carry keys. */
-function logTarget(input: string | URL | Request): string {
+/**
+ * `host/path` of `url` for a log line, with each value of `credentials` and each key shape redacted
+ * (`withoutSentCredentials`): a gateway can take a key in its path. The query is never logged: it can carry a key under
+ * any name.
+ */
+function logTarget(url: URL, credentials: string[]): string {
+	return withoutSentCredentials(`${url.host}${url.pathname}`, credentials);
+}
+
+/** The headers a request sends, as a record: from `init`, else from a `Request` input; none when they cannot be read. */
+function requestHeaders(input: string | URL | Request, init: RequestInit | undefined): Record<string, string> {
+	const source = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+	if (source === undefined) return {};
+	if (isHeaderRecord(source)) return source;
+	try {
+		return Object.fromEntries(new Headers(source));
+	} catch {
+		return {};
+	}
+}
+
+/** `logTarget` of a request that leaves this transport, from its input and init; `<unparseable>` for a bad URL. */
+function inputTarget(input: string | URL | Request, init: RequestInit | undefined): string {
 	try {
 		const url = new URL(input instanceof Request ? input.url : input.toString());
-		return `${url.host}${url.pathname}`;
+		return logTarget(url, sentCredentials(requestHeaders(input, init)));
 	} catch {
 		return "<unparseable>";
 	}
@@ -186,6 +209,187 @@ function createResponse(message: IncomingMessage, method: string, signal: AbortS
 /** Response headers worth naming when a provider rejects a request; `cf-ray` names the edge PoP. */
 const DIAGNOSTIC_HEADERS = ["cf-ray", "cf-mitigated", "server", "request-id", "retry-after", "x-should-retry"];
 
+/**
+ * Request headers known to carry no secret, by exact lower-case name; every other header the request sends is
+ * treated as a credential. Each is a header the product or the Anthropic SDK sets to a short, common value that, as a
+ * credential, would be redacted out of ordinary log text (a request-id or a `cf-ray` holds digits, `cli`, `true`):
+ * - `host`: the server's own name, which the log already shows in `url`;
+ * - `content-length`: the size of the body in bytes (a number such as `2`);
+ * - `content-type`, `accept`: `application/json`;
+ * - `accept-encoding`: `gzip, deflate, br, zstd`;
+ * - `connection`: `keep-alive`;
+ * - `anthropic-version`: the API version, a date such as `2023-06-01`;
+ * - `anthropic-dangerous-direct-browser-access`: `true`;
+ * - `x-app`: `cli`;
+ * - the SDK's telemetry: `x-stainless-arch` (`x64`), `x-stainless-lang` (`js`), `x-stainless-os` (`Linux`),
+ *   `x-stainless-package-version` (a version such as `0.81.0`), `x-stainless-retry-count` (`0`),
+ *   `x-stainless-runtime` (`node`), `x-stainless-runtime-version` (`v26.12.1`), `x-stainless-timeout` (`600`).
+ * A caller's value under one of these names is logged as it came, unless it is key-shaped (`withoutSentCredentials`).
+ * `user-agent` is not on the list: a caller can set it (model headers and `ANTHROPIC_CUSTOM_HEADERS` reach the request
+ * unchanged on the API-key and Cloudflare branches, and a `claude-cli` one on the OAuth branch), so only the value the
+ * product writes itself is known to carry no secret (`isProductUserAgent`). `anthropic-beta` is not on the list
+ * either: a caller sets it on the OAuth override path, and its value is long and distinctive, so redacting it changes
+ * no ordinary text.
+ */
+const PUBLIC_HEADERS: Record<string, true> = {
+	host: true,
+	"content-length": true,
+	"content-type": true,
+	accept: true,
+	"accept-encoding": true,
+	connection: true,
+	"anthropic-version": true,
+	"anthropic-dangerous-direct-browser-access": true,
+	"x-app": true,
+	"x-stainless-arch": true,
+	"x-stainless-lang": true,
+	"x-stainless-os": true,
+	"x-stainless-package-version": true,
+	"x-stainless-retry-count": true,
+	"x-stainless-runtime": true,
+	"x-stainless-runtime-version": true,
+	"x-stainless-timeout": true,
+};
+
+/** Words that make a header name a credential's, on the list of public headers or not. */
+const SECRET_NAME = /token|secret|key|auth|session|cookie|password|credential|signature/;
+
+/**
+ * Cookies known to carry no secret, by name: `locale` is a language tag such as `en`, which as a credential would
+ * redact every `en` in the log (a `server: envoy` would read `[redacted]voy`).
+ */
+const PUBLIC_COOKIES: Record<string, true> = { locale: true };
+
+/**
+ * A version a product writes, and nothing else: three dot-separated numbers of at most five digits (`2.1.326`). No
+ * suffix, prefix or longer number passes, so no opaque text, and no PIN, is taken for a version.
+ */
+const VERSION = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/;
+
+/**
+ * Whether `value` is a User-Agent the product writes itself: omp's own, which the transport sets when a request has
+ * none and which is a build constant; or Claude Code's, which the OAuth branch sends unless the caller gave a
+ * `claude-cli` one. Claude Code's version comes from `PI_AI_CLAUDE_CODE_VERSION` when that is set, so it is the
+ * product's own value only while it is a version: an operator who writes other text there writes a value this log
+ * treats as a credential.
+ */
+function isProductUserAgent(value: string): boolean {
+	if (value === USER_AGENT) return true;
+	return value === getClaudeCodeUserAgent() && VERSION.test(getClaudeCodeVersion());
+}
+
+/** Whether the header `name` with `value` is known to carry no secret: a name on the list, or the product's User-Agent. */
+function isPublicHeader(name: string, value: string): boolean {
+	const lower = name.toLowerCase();
+	if (lower === "user-agent") return isProductUserAgent(value.trim());
+	return PUBLIC_HEADERS[lower] === true && !SECRET_NAME.test(lower);
+}
+
+/**
+ * The parts of a User-Agent a server may read out of it and repeat on its own: each product (`name/version`), the
+ * name and the version of that product apart, the text of each comment, and each item of a comment (separated by `;`
+ * or `,`). A part that is a version is left out: a server that repeats `2.1.326` repeats no secret, and redacting a
+ * version would redact it out of ordinary log text.
+ */
+function userAgentParts(value: string): string[] {
+	const parts: string[] = [];
+	const add = (part: string): void => {
+		const shown = part.trim();
+		if (shown && !VERSION.test(shown)) parts.push(shown);
+	};
+	for (const match of value.matchAll(/\(([^()]*)\)|[^\s()]+/g)) {
+		const comment = match[1];
+		if (comment !== undefined) {
+			add(comment);
+			for (const item of comment.split(/[;,]/)) add(item);
+			continue;
+		}
+		const product = match[0];
+		add(product);
+		const slash = product.indexOf("/");
+		if (slash < 0) continue;
+		add(product.slice(0, slash));
+		add(product.slice(slash + 1));
+	}
+	return parts;
+}
+
+/** `value` without one pair of surrounding double quotes, as a server reads a quoted cookie value. */
+function unquoted(value: string): string {
+	return value.length >= 2 && value.startsWith('"') && value.endsWith('"') ? value.slice(1, -1) : value;
+}
+
+/**
+ * Every value `headers` sends that may be a credential, by what was sent rather than by what a header is called: the
+ * whole value of each header not known to carry no secret, the token of a `Bearer`, `Basic` or `Token` value, each
+ * part of a caller's User-Agent, and the value of each cookie, quoted and unquoted; each also as a URL path writes it
+ * (percent-encoded), where that differs.
+ */
+function sentCredentials(headers: Record<string, string>): string[] {
+	const values = new Set<string>();
+	for (const name in headers) {
+		const value = headers[name]?.trim();
+		if (!value || isPublicHeader(name, value)) continue;
+		values.add(value);
+		const token = value.replace(/^(?:Bearer|Basic|Token)\s+/i, "").trim();
+		if (token) values.add(token);
+		const lower = name.toLowerCase();
+		if (lower === "user-agent") for (const part of userAgentParts(value)) values.add(part);
+		if (lower !== "cookie") continue;
+		for (const pair of value.split(";")) {
+			const at = pair.indexOf("=");
+			if (at >= 0 && PUBLIC_COOKIES[pair.slice(0, at).trim().toLowerCase()] === true) continue;
+			const cookie = (at < 0 ? pair : pair.slice(at + 1)).trim();
+			if (!cookie) continue;
+			values.add(cookie);
+			const bare = unquoted(cookie);
+			if (bare) values.add(bare);
+		}
+	}
+	for (const value of [...values]) {
+		const encoded = encodeURIComponent(value);
+		if (encoded !== value) values.add(encoded);
+	}
+	return [...values];
+}
+
+/**
+ * `text` with each credential the request sent replaced by `[redacted]` wherever it occurs, at any length and inside
+ * a longer word too, and each key-shaped token (`SENSITIVE_TOKEN_RE`, the shapes credential redaction scrubs from
+ * outbound traffic) as well: a rejection log repeats no credential the request's headers sent, a value of a public
+ * header included, in a logged header or in the logged path, and no key the server names. Every occurrence of every
+ * value is found in the text as it came, and each run of characters any of them covers becomes one `[redacted]`, so a
+ * value that begins inside another, or overlaps a key, is hidden whole.
+ *
+ * Two limits, both the cost of matching what was sent:
+ * - a short sent value redacts the ordinary words of the log that hold it: with `x-api-key: en`, a `server: envoy`
+ *   reads `[redacted]voy`. That is the same cost `PUBLIC_COOKIES` lists `locale` to avoid, and it costs log quality,
+ *   never a secret.
+ * - a value the request sent in its body, and a part of a sent value the server repeats without the rest, are not
+ *   matched: a server that echoes either gets it logged as it came, unless it is key-shaped.
+ */
+function withoutSentCredentials(text: string, credentials: string[]): string {
+	const hidden = new Uint8Array(text.length);
+	for (const value of credentials) {
+		for (let at = text.indexOf(value); at >= 0; at = text.indexOf(value, at + 1)) {
+			hidden.fill(1, at, at + value.length);
+		}
+	}
+	for (const match of text.matchAll(SENSITIVE_TOKEN_RE)) hidden.fill(1, match.index, match.index + match[0].length);
+	let shown = "";
+	let at = 0;
+	while (at < text.length) {
+		if (!hidden[at]) {
+			shown += text[at];
+			at += 1;
+			continue;
+		}
+		while (at < text.length && hidden[at]) at += 1;
+		shown += "[redacted]";
+	}
+	return shown;
+}
+
 async function sendCoworkRequest(
 	url: URL,
 	init: CoworkRequestInit,
@@ -221,13 +425,14 @@ async function sendCoworkRequest(
 			message.once("close", release);
 			const status = message.statusCode ?? 0;
 			if (status >= 400) {
+				const credentials = sentCredentials(headers);
 				logger.debug("cowork transport rejected", {
-					url: `${url.host}${url.pathname}`,
+					url: logTarget(url, credentials),
 					status,
 					headers: Object.fromEntries(
 						DIAGNOSTIC_HEADERS.filter(name => message.headers[name] !== undefined).map(name => [
 							name,
-							String(message.headers[name]),
+							withoutSentCredentials(String(message.headers[name]), credentials),
 						]),
 					),
 				});
@@ -282,7 +487,7 @@ export const coworkFetch: FetchImpl = async (input, init) => {
 					: !isHeaderRecord(init.headers)
 						? "headers-not-record"
 						: "proxy-configured";
-		logger.debug("cowork transport bypassed", { url: logTarget(input), reason, proxy: initProxy(init) });
+		logger.debug("cowork transport bypassed", { url: inputTarget(input, init), reason, proxy: initProxy(init) });
 		return fallbackFetch(input, init);
 	}
 	let url: URL;
@@ -293,12 +498,12 @@ export const coworkFetch: FetchImpl = async (input, init) => {
 		return fallbackFetch(input, init);
 	}
 	if (url.protocol !== "https:") {
-		logger.debug("cowork transport bypassed", { url: `${url.host}${url.pathname}`, reason: "not-https" });
+		logger.debug("cowork transport bypassed", { url: inputTarget(url, init), reason: "not-https" });
 		return fallbackFetch(input, init);
 	}
 	const body = resolveBody(init.body);
 	if (init.body != null && body === undefined) {
-		logger.debug("cowork transport bypassed", { url: `${url.host}${url.pathname}`, reason: "unsupported-body" });
+		logger.debug("cowork transport bypassed", { url: inputTarget(url, init), reason: "unsupported-body" });
 		return fallbackFetch(input, init);
 	}
 	return sendCoworkRequest(url, init, init.headers, body);
