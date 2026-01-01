@@ -194,6 +194,8 @@ junit=$res/logs/gv-builtins-$who.junit.xml
 # pass TMPDIR FILTERSET JUNIT: one nextest run as WHO, its absence records in $absent; returns its exit code.
 pass() {
 	rm -f "${junits[@]}"
+	# sc.py nextest names the filterset of a pass that ran no test (exit 94 or 4) from this line.
+	echo "nextest filterset: $2" >> "$log"
 	(cd "$SC_TREE" && "${as[@]}" env -i "${envv[@]}" SC_ABSENT_DIR="$absent" TMPDIR="$1" CARGO_TERM_COLOR=never \
 		cargo-nextest nextest run --binaries-metadata /sc/meta/binaries-metadata.json --cargo-metadata /sc/meta/cargo-metadata.json \
 		--workspace-remap "$SC_TREE" --target-dir-remap "$CARGO_TARGET_DIR" --tool-config-file "sami-checks:$cfg" \
