@@ -83,20 +83,19 @@
 #   - clippy: cargo clippy --tests --no-deps --keep-going --message-format=json -- --cap-lints warn of
 #     pi-shell, pi-vcs, pi-vfs, pi-walker, pi-builtins and pi-natives, one unit per crate, then each
 #     crate again with an unused import planted as its control (.github/sami-checks/clippy.sh). A
-#     crate fails only on findings beyond .github/sami-checks/clippy-baseline.txt, the findings the
-#     release already has (the cut's rule, at no second build); its header says how to regenerate
-#     it. It lints Linux code only; code built only for macOS or Windows is linted for the gate in
-#     the platform rows. cargo builds no unit whose dependency did not compile, so each unit of a
-#     crate (its lib, bins and tests, from cargo metadata) that the log shows was not linted reads
-#     UNKNOWN, named; a finding the crate's run did read still fails it.
+#     crate fails only on findings beyond the tested commit's .github/sami-checks/clippy-baseline.txt,
+#     the findings the release already has (the cut's rule, at no second build); its header says how
+#     to regenerate it. It lints Linux code only; code built only for macOS or Windows is linted for the gate in the platform rows. cargo builds no unit whose dependency did not compile, so
+#     each unit of a crate (its lib, bins and tests, from cargo metadata) that the log shows was not
+#     linted reads UNKNOWN, named; a finding the crate's run did read still fails it.
 #   - rustfmt: cargo fmt --all --check -v in each cargo workspace the gate builds, the root one and
-#     each one .github/sami/rust-test-cargo-workspaces.txt lists (sdk/rust/omp-rpc), one unit per
-#     workspace, each place rustfmt would change named by path and line (.github/sami-checks/
-#     rustfmt.sh). rustfmt reads the rustfmt.toml nearest each file, so those workspaces take the
-#     root's, as a developer's cargo fmt there does. A place on lines the fork left as they are,
-#     whose run fails the same check at the tree's upstream base (its merge base with upstream's
-#     main, fetched in the job), is upstream's own and reads KNOWN; a place a fork change brought
-#     reads FAIL; one in a file the base's check did not read stays UNKNOWN.
+#     each one the tested commit's .github/sami/rust-test-cargo-workspaces.txt lists
+#     (sdk/rust/omp-rpc), one unit per workspace, each place rustfmt would change named by path and
+#     line (.github/sami-checks/rustfmt.sh). rustfmt reads the rustfmt.toml nearest each file, so
+#     those workspaces take the root's, as a developer's cargo fmt there does. A place on lines the
+#     fork left as they are, whose run fails the same check at the tree's upstream base (its merge
+#     base with upstream's main, fetched in the job), is upstream's own and reads KNOWN; a place a
+#     fork change brought reads FAIL; one in a file the base's check did not read stays UNKNOWN.
 #   - membench: pi-shell's memory bench (crates/pi-shell/benches/memory.rs), as `cargo bench -p
 #     pi-shell --bench memory` builds it (cargo's bench profile, which inherits the release profile)
 #     on the tree's toolchain, cold, then run once (.github/sami-checks/membench.sh). One unit: FAIL
@@ -161,22 +160,22 @@
 # and the units by time. A unit whose runner did not end normally (libtest 0 or 101, nextest 0 or
 # 100, bun 0 or 1 with its summary line, JUnit report and matching counts, clippy 0 or 101 with its
 # control caught and every unit of its crate linted), in which a passing test printed a skip
-# marker (unless the same test passed as
-# the other user, or each skip line is a sub-case .github/sami-checks/partial-skips.txt lets that
-# test skip and its witness line is in its output: a partial pass, listed), whose platform the
-# platform checks gave no verdict, or that no job or two jobs reported, is UNKNOWN, and so is its
-# row unless another of its units failed (a fault outranks a unit that could not be read). So is a
-# unit holding a test with a result whose shape no row of .github/sami/nextest_outcomes.py names,
-# every such test named, unless a failure of that unit can be read: that failure outranks them, and
-# the unit fails when a failure of it reads NEW (else it reads UNKNOWN, never KNOWN). A row
-# the run did not select reads NOT RUN, never PASS. The summary step exits 0 when every row that
-# ran passed, 1 when it found a fault (a row failed, a known-failure entry is listed for removal,
-# or the run is planted: a planted run always fails), and 2 when a row is UNKNOWN and it found no
-# fault, or when the summary stopped before its verdict: 2 says the run could not look, and is
-# never the code of a fault. The summary job fails on 1 and on 2 alike, so the run is red unless
-# every row that ran passed; the summary's first line under its verdict says which exit it is and
-# names the rows, and when a row that reads UNKNOWN lists failures it does not say that the run
-# found no fault. The step summary's first line, `sami-checks verdict: {...}`, is that result as one JSON
+# marker (unless the same test passed as the other user, or each skip line is a sub-case the tested
+# commit's .github/sami-checks/partial-skips.txt lets that test skip and its witness line is in its
+# output: a partial pass, listed), whose platform the platform checks gave no verdict, or that no
+# job or two jobs reported, is UNKNOWN, and so is its row unless another of its units failed (a
+# fault outranks a unit that could not be read). So is a unit holding a test with a result whose
+# shape no row of .github/sami/nextest_outcomes.py names, every such test named, unless a failure of
+# that unit can be read: that failure outranks them, and the unit fails when a failure of it reads
+# NEW (else it reads UNKNOWN, never KNOWN). A row the run did not select reads NOT RUN, never PASS.
+# The summary step exits 0 when every row that ran passed, 1 when it found a fault (a row failed, a
+# known-failure entry is listed for removal, or the run is planted: a planted run always fails), and
+# 2 when a row is UNKNOWN and it found no fault, or when the summary stopped before its verdict: 2
+# says the run could not look, and is never the code of a fault. The summary job fails on 1 and on 2
+# alike, so the run is red unless every row that ran passed; the summary's first line under its
+# verdict says which exit it is and names the rows, and when a row that reads UNKNOWN lists failures
+# it does not say that the run found no fault. The step summary's first line, `sami-checks verdict:
+# {...}`, is that result as one JSON
 # object (also the summary job's output `verdict`, a notice on the summary job and sc-report's
 # verdict.json): `verdict` over the rows that ran (FAIL when a row failed, a known-failure entry is
 # listed for removal or the run is planted; else UNKNOWN when a row is UNKNOWN; else PASS, KNOWN
@@ -203,23 +202,36 @@
 # Artifacts: sc-report (summary.md, verdict.json, and results.json, each unit's result, which the
 # next cut's summary compares with), sc-res-<job> (each unit's result and log), sc-build, and the
 # platform checks' own (pc-report, pc-results-*, pc-build-*).
-# Known failures: .github/sami-checks/known-failures.txt names tests that fail on every tree for a
-# reason the tree does not own yet; the summary shows each failure KNOWN (with the reason) or NEW, a
-# unit whose only failures are known reads KNOWN unless a test in it skipped itself and passed as no
-# other user, an entry of unit `*` names its test in any unit (shard) of its row, and an entry whose
-# test passed is listed for removal and fails the summary, unless its reason starts `flaky: `. A
-# failed test with a `flaky: ` entry makes its job run the whole unit again, at most twice, with the
-# same threads and user (set.sh, nextest.sh, ts.sh), and reads KNOWN only when it passed in such a
-# retry; a nextest JUnit case that failed and then passed on nextest's own retry is flaky, not a
-# pass. A `skips: ` entry names a self-skip by row, user, test and the start of its skip line, and
-# that self-skip reads KNOWN. pi-builtins' check_folded_sources tests run in a directory where names
-# fold (host.sh: ext4 casefold; nextest.sh SC_FOLDED). Each `bun test` gets the per-test timeout
-# the tree's own runner gives it (ts.sh: scripts/ci-test-ts.ts and ci.yml's OMP_TEST_TIMEOUT), not
-# bun's 5 s. The browser tests run against the Chrome for Testing build the tree's puppeteer-core
-# pins (bun.sh chrome), not the runner's google-chrome. Skip prints: the skip-forms job fails on a print of the
-# tree that says skip and that the summary's rule does not read; the summary job runs the same check
-# on every line a passing test printed (sc.py skip-lines), and both are units of the row "skip
-# prints the summary reads".
+# The tested commit's lists. Every list a check judges the tested commit by is that commit's own,
+# read from the job's tree/ checkout (needs.plan.outputs.commit), never the dispatch branch's tool/,
+# so a run dispatched on one branch against another commit reads the entries that commit carries:
+# known-failures.txt (the summary, and each row's `flaky: ` retry), partial-skips.txt (the row jobs
+# and the skip-forms job), skip-forms-not-markers.txt (the skip-forms job and the summary's
+# skip-lines), clippy-baseline.txt (the clippy row), .github/sami/rust-test-cargo-workspaces.txt (the
+# rustfmt row and the summary's rustfmt units), and every list of .github/sami the Rust gate reads
+# (sami-rust-test.yml: its scripts are the dispatch branch's, its lists the tested commit's, the same
+# rust-test-known-failures.txt rust-test-compare reads). A list is read only as the regular file the
+# commit holds: a link at the list, or at a directory between it and .github, stops its reader
+# (sc.py list_file, rust-test-results-compare.sh, rust-test-tree-lists.sh), and so does a missing
+# list where nothing could be judged without it. The scripts and the code are the dispatch
+# branch's; pi-shell-seconds.txt stays there too, as its header says.
+# Known failures: the tested commit's .github/sami-checks/known-failures.txt names tests that fail on
+# every tree for a reason the tree does not own yet; the summary shows each failure KNOWN (with the
+# reason) or NEW, a unit whose only failures are known reads KNOWN unless a test in it skipped
+# itself and passed as no other user, an entry of unit `*` names its test in any unit (shard) of its
+# row, and an entry whose test passed is listed for removal and fails the summary, unless its reason
+# starts `flaky: `. A failed test with a `flaky: ` entry makes its job run the whole unit again, at
+# most twice, with the same threads and user (set.sh, nextest.sh, ts.sh), and reads KNOWN only when
+# it passed in such a retry; a nextest JUnit case that failed and then passed on nextest's own retry
+# is flaky, not a pass. A `skips: ` entry names a self-skip by row, user, test and the start of its
+# skip line, and that self-skip reads KNOWN. pi-builtins' check_folded_sources tests run in a
+# directory where names fold (host.sh: ext4 casefold; nextest.sh SC_FOLDED). Each `bun test` gets
+# the per-test timeout the tree's own runner gives it (ts.sh: scripts/ci-test-ts.ts and ci.yml's
+# OMP_TEST_TIMEOUT), not bun's 5 s. The browser tests run against the Chrome for Testing build the
+# tree's puppeteer-core pins (bun.sh chrome), not the runner's google-chrome. Skip prints: the
+# skip-forms job fails on a print of the tree that says skip and that the summary's rule does not
+# read; the summary job runs the same check on every line a passing test printed (sc.py
+# skip-lines), and both are units of the row "skip prints the summary reads".
 # Docs and CHANGELOGs: the docs job runs `cargo doc --no-deps -p pi-shell` with
 # -D rustdoc::broken_intra_doc_links on the tree's toolchain, cold like the build job, twice: as
 # published (unit `public`) and with --document-private-items (unit `private`), and names each
@@ -300,6 +312,11 @@ on:
         description: "The run whose sc-report the summary compares this run's failures with (first seen at this cut): a run id, or empty for the newest completed push of release-candidate before this run"
         required: false
         default: ""
+        type: string
+      e9_ref:
+        description: "The ref the summary takes the tested commit's merge base from: a ts failure the merge base fails too reads KNOWN, naming the base's run"
+        required: false
+        default: "INFRA-3570/e9-composition-sami"
         type: string
       request_id:
         description: "The id `legion gh` gives a dispatch, which this run's title carries; leave it empty"
@@ -1097,8 +1114,9 @@ jobs:
   rust-test-compare:
     # The seeded run's per-test results against the cold control's: the same tests with the same
     # status, test by test (.github/sami/rust-test-results-compare.sh). A test of a target listed
-    # `flaky: ` in rust-test-known-failures.txt is compared by its final status, since Bazel runs
-    # such a target again after a failed attempt. A difference, a missing results file or an empty
+    # `flaky: ` in the tested commit's rust-test-known-failures.txt (tree/: both gates ran with that
+    # commit's lists, sami-rust-test.yml's rust-test-tree-lists.sh) is compared by its final status,
+    # since Bazel runs such a target again after a failed attempt. A difference, a missing results file or an empty
     # one fails this job, and the summary then reads the rust_test row failed: a seed that changes
     # what the gate reports is a seed nothing may trust.
     name: rust test results, seeded against cold
@@ -1110,6 +1128,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
+          persist-credentials: false
+          sparse-checkout: .github/sami
+      # The tested commit's known-failure list, not the dispatch branch's. A checkout that fails
+      # leaves no list: the comparison's finding then reads UNKNOWN by name and this job fails, so
+      # the summary reads the rust_test row FAILED.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        continue-on-error: true
+        with:
+          path: tree
+          ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
           sparse-checkout: .github/sami
       # A missing artifact is the comparison's UNKNOWN, by name, not a download error.
@@ -1158,7 +1186,7 @@ jobs:
           SAMI_FINDINGS: ${{ github.workspace }}/sc/findings/compare.tsv
         run: |
           mkdir -p "$(dirname "$SAMI_FINDINGS")"
-          bash tool/.github/sami/rust-test-results-compare.sh "$SC/cold" "$SC/seeded" tool/.github/sami/rust-test-known-failures.txt
+          bash tool/.github/sami/rust-test-results-compare.sh "$SC/cold" "$SC/seeded" "$SC_TREE/.github/sami/rust-test-known-failures.txt"
       - name: The findings the summary compares with the previous cut's
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1310,7 +1338,17 @@ jobs:
         with:
           path: tool
           persist-credentials: false
-          # .github/sami: the rustfmt row's units are the workspaces its rust-test-cargo-workspaces.txt lists.
+          sparse-checkout: .github/sami-checks
+      # The lists the summary reads are the tested commit's, not the dispatch branch's:
+      # known-failures.txt, skip-forms-not-markers.txt (skip-lines), and .github/sami's
+      # rust-test-cargo-workspaces.txt (the rustfmt row's units). A checkout that fails leaves no
+      # list: the summary then stops with UNKNOWN (exit 2) and writes no verdict.json.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        continue-on-error: true
+        with:
+          path: tree
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
           sparse-checkout: |
             .github/sami-checks
             .github/sami
@@ -1379,6 +1417,19 @@ jobs:
           SC_COMMIT: ${{ needs.plan.outputs.commit }}
           SC_INPUT_PREVIOUS: ${{ inputs.previous }}
         run: python3 tool/.github/sami-checks/sc.py previous-report "$SC/previous"
+      # The report of a run of the tested commit's merge base with the E9 composition (the input
+      # e9_ref), for a ts row's failure that the merge base fails as well: sc.py base-report takes
+      # the merge base from the compare API, which needs no history in this sparse checkout, finds
+      # the newest completed run that tested it and puts that run's results.json in $SC/base beside
+      # about.json, which names the run or says why none could be read. A ts failure no list names
+      # then reads UNKNOWN, never PASS, and so it does when this step fails before about.json.
+      - name: The merge base's report
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SC_COMMIT: ${{ needs.plan.outputs.commit }}
+          SC_E9_REF: ${{ inputs.e9_ref || 'INFRA-3570/e9-composition-sami' }}
+        run: python3 tool/.github/sami-checks/sc.py base-report "$SC/base"
       - name: Summary
         id: summary
         env:
@@ -1396,6 +1447,7 @@ jobs:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
           SC_VERDICT: ${{ github.workspace }}/sc/report/verdict.json
           SC_PREVIOUS: ${{ github.workspace }}/sc/previous
+          SC_BASE: ${{ github.workspace }}/sc/base
           # The result of each job whose findings are units of a Rust row (sc.py
           # RUST_FINDING_STEPS): a job that did not run wrote no findings file and left no gap,
           # and a job that ran and wrote none is UNKNOWN. The cold control's two jobs run on every
@@ -1416,11 +1468,26 @@ jobs:
           python3 tool/.github/sami-checks/sc.py rust-findings "$SC/findings" "$SC/results/sc-res-rust-findings" ||
             echo "::error title=rust-findings::sc.py rust-findings failed, so the Rust rows' findings were not compared with the previous cut's"
           rc=0
-          # The run-time half of skip-forms, a unit of its row: a result the summary reads like any other
-          # (no file, as when this command fails, reads UNKNOWN).
-          python3 tool/.github/sami-checks/sc.py skip-lines "$SC/results" tool/.github/sami-checks/skip-forms-not-markers.txt \
-            > "$SC/results/sc-skip-lines/skip-lines.json" || echo "::error title=skip-lines::sc.py skip-lines failed; its unit reads UNKNOWN"
-          python3 tool/.github/sami-checks/sc.py summary "$SC/results" "$SC/build" tool/.github/sami-checks/known-failures.txt > "$SC/report/summary.md" || rc=$?
+          # The tested commit's exception list is read on every run, whatever the run plans: it is
+          # one of the lists this step judges by, so a list it cannot read judges nothing and stops
+          # the step by name, with no verdict, as the known-failure list below does.
+          not_markers=$SC_TREE/.github/sami-checks/skip-forms-not-markers.txt
+          python3 tool/.github/sami-checks/sc.py skip-lines-list "$not_markers" ||
+            { echo "::error title=skip-lines::the tested commit's $not_markers could not be read (above), so the summary stops with UNKNOWN (exit 2) and writes no verdict"; exit 2; }
+          # The scan of this run's own output is the skip prints row's run-time unit and nothing
+          # else's, so it runs only on a run that plans that row (SC_ROWS, the plan's comma list;
+          # empty names every row). A report of this run that it cannot read is not a list: sc.py
+          # names the file and leaves this unit UNKNOWN, and a failure here at all leaves no result,
+          # which reads UNKNOWN too. Either way every other row keeps its verdict and the summary
+          # below still publishes one.
+          case ",${SC_ROWS:-skipforms}," in *,skipforms,*)
+            python3 tool/.github/sami-checks/sc.py skip-lines "$SC/results" "$not_markers" \
+              > "$SC/results/sc-skip-lines/skip-lines.json" ||
+              echo "::error title=skip-lines::sc.py skip-lines failed (above), so the skip prints row's run-time unit reads UNKNOWN" ;;
+          esac
+          known=$SC_TREE/.github/sami-checks/known-failures.txt
+          [ -f "$known" ] || echo "::warning title=known failures::the tested commit $SC_COMMIT has no .github/sami-checks/known-failures.txt here, so the summary stops with UNKNOWN (exit 2) and writes no verdict"
+          python3 tool/.github/sami-checks/sc.py summary "$SC/results" "$SC/build" "$known" > "$SC/report/summary.md" || rc=$?
           # From here the step ends with the summary's own exit (0 PASS, 1 FAIL, 2 UNKNOWN). A command
           # below that fails is named and keeps a fault at 1; a pass it leaves unwritten is no pass, so
           # the verdict file and summary.md then read UNKNOWN (sc.py unreadable-pass) and the step ends
@@ -1461,7 +1528,7 @@ jobs:
 
   skip-forms:
     # Every print of the tree that says skip, not run, gave up or nothing checked is read by sc.py's
-    # SKIP_MARKER or named in skip-forms-not-markers.txt; a new form fails this job and its row.
+    # SKIP_MARKER or named in the tested commit's skip-forms-not-markers.txt; a new form fails this job and its row.
     name: skip prints the summary reads
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'skip-forms')
@@ -1481,11 +1548,14 @@ jobs:
           path: tree
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-          sparse-checkout: crates
+          # The scan's lists, skip-forms-not-markers.txt and partial-skips.txt, are the tested commit's.
+          sparse-checkout: |
+            crates
+            .github/sami-checks
       - name: Scan
         run: |
           mkdir -p "$SC/res"
-          python3 tool/.github/sami-checks/sc.py skip-forms tree tool/.github/sami-checks/skip-forms-not-markers.txt > "$SC/res/skip-forms.json"
+          python3 tool/.github/sami-checks/sc.py skip-forms tree tree/.github/sami-checks/skip-forms-not-markers.txt > "$SC/res/skip-forms.json"
           python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["status"], r["note"]); [print(f) for f in r["failures"]]; sys.exit(r["status"] != "PASS")' "$SC/res/skip-forms.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'skip-forms' }}
