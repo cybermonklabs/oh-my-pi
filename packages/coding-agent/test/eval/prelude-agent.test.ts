@@ -418,11 +418,13 @@ describe("eval js output() options (issue #17455)", () => {
 		const sandbox = await loadOutputPrelude(tmp);
 		const registry = AgentRegistry.global();
 		for (const id of ["Scout", "Report"]) {
+			// The banner speaks for the agent that owns the output: its transcript is beside `<id>.md`.
 			registry.register({
 				id,
 				displayName: id,
 				kind: "sub",
 				session: { isStreaming: true } as AgentSession,
+				sessionFile: path.join(tmp.path(), "artifacts", `${id}.jsonl`),
 				status: "running",
 			});
 		}

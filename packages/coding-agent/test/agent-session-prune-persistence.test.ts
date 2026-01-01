@@ -794,10 +794,17 @@ describe("AgentSession per-turn prune persistence", () => {
 				}, 45_000);
 			}
 
-			// A turn (SETTLE_TIMEOUT_MS, 5 s), the failed `/new` (DISPOSE_TIMEOUT_MS, 20 s), then collection
-			// (COLLECT_DEADLINE_MS, 15 s): 45 s covers them.
-			it("releases the summarized-away call the stale pass looked up when /new fails to save its new journal", async () => {
+			/** The ids on the session's branch, read outside the test body so no entry stays bound there. */
+			function branchIds(): string[] {
+				return sessionManager.getBranch().map(entry => entry.id);
+			}
+
+			// A turn (SETTLE_TIMEOUT_MS, 5 s), the failed `/new` and the `/new` after it (DISPOSE_TIMEOUT_MS, 20 s each),
+			// then collection (COLLECT_DEADLINE_MS, 15 s): 60 s covers them.
+			it("keeps the conversation when /new fails to save its new journal, and releases the summarized-away call once it ends", async () => {
 				const call = await lookUpSummarizedAwayCall();
+				const conversation = branchIds();
+				const sessionFile = sessionManager.getSessionFile();
 				const failure = new Error("injected journal write failure");
 				const ensureOnDisk = vi.spyOn(sessionManager, "ensureOnDisk").mockRejectedValue(failure);
 				let outcome: unknown;
@@ -814,11 +821,16 @@ describe("AgentSession per-turn prune persistence", () => {
 					ensureOnDisk.mockRestore();
 				}
 
-				// The manager dropped the old conversation, then failed to write the new journal.
+				// A /new whose new journal fails to open rolls back to the session it left, entries and journal.
 				expect(outcome).toBe(failure);
-				expect(sessionManager.getBranch()).toEqual([]);
+				expect(branchIds()).toEqual(conversation);
+				expect(sessionManager.getSessionFile()).toBe(sessionFile);
+
+				// The failed /new keeps nothing of that conversation: once a /new ends it, the call is released.
+				const ended = await withTimeout(session.newSession(), DISPOSE_TIMEOUT_MS, "Timed out on the second /new");
+				expect(ended).toBe(true);
 				expect(await collected(call, COLLECT_DEADLINE_MS)).toBe(true);
-			}, 45_000);
+			}, 60_000);
 
 			// Two turns and `/clear` between them, each within SETTLE_TIMEOUT_MS (5 s): 20 s covers them.
 			it("leaves the history before /clear out of the passes after it", async () => {
