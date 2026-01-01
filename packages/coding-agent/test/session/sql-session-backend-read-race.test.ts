@@ -20,6 +20,7 @@ import type {
 	SqlSessionStorageResult,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { heldClientError } from "../helpers/driver-text";
 import { line, MiB, partRace, TIMESTAMP } from "./chunked-read-race";
 import { LEASE_BACKENDS, openLeaseDb, rejection, reserveWrapped, STILL } from "./sql-session-lease-fixture";
 
@@ -167,11 +168,20 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			);
 
 			expect(race.ran).toBe(true);
+			// The client's error reaches the caller held: its message is the codes alone (the lost reply has none),
+			// and the client's own words are kept as the held error's `driverError`.
+			const driver = heldClientError(error);
 			expect({
 				error: error instanceof Error ? error.message : String(error),
+				words: driver instanceof Error ? driver.message : String(driver),
 				indexedSize: writer.statSync(file).size,
 				stored: (await db.row(file))?.content === rival.join(""),
-			}).toEqual({ error: LOST_REPLY, indexedSize: Buffer.byteLength(previous.join("")), stored: true });
+			}).toEqual({
+				error: "SQL client error with no code",
+				words: LOST_REPLY,
+				indexedSize: Buffer.byteLength(previous.join("")),
+				stored: true,
+			});
 		}, 120_000);
 	});
 }

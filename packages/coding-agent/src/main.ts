@@ -138,7 +138,12 @@ import {
 	SessionManager,
 	SessionMoveRefusedError,
 } from "./session/session-manager";
-import { defaultSessionStorage, type SessionClaimHolder, setDefaultSessionStorage } from "./session/session-storage";
+import {
+	defaultSessionStorage,
+	type SessionClaimHolder,
+	SessionClaimRefusedError,
+	setDefaultSessionStorage,
+} from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { sessionFactsReducer } from "./session/open-facts";
@@ -3324,6 +3329,13 @@ export async function runRootCommand(
 	} catch (error) {
 		stopPendingStartupComposer();
 		stopStartupWatchdog();
+		// A session claim the store could not take ends the launch on its own one line, which names the session,
+		// the codes and that nothing was written, as a refused storage configuration does: never a stack. The exit
+		// runs cleanup, which gives back any lease the launch already holds.
+		if (error instanceof SessionClaimRefusedError) {
+			process.stderr.write(`${chalk.red(`Error: ${error.message}`)}\n`);
+			await postmortem.exitAfterCleanup(1);
+		}
 		throw error;
 	}
 }

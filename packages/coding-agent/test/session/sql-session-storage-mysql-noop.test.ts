@@ -73,9 +73,16 @@ function mysqlFake(): {
 					errno: 1142,
 				});
 			}
+			// The look for the store's tables before start-up makes any: this fresh database holds none.
+			if (sql.startsWith("SELECT EXISTS (SELECT 1 FROM information_schema.TABLES ")) {
+				return mysqlResult(0, [{ session: 0, parts: 0, lease: 0, blobs: 0, refs: 0, ids: 0, spend: 0 }]);
+			}
 			if (sql.startsWith("CREATE TABLE") || sql.startsWith("ALTER TABLE")) return mysqlResult(0);
 			// A fresh table: the column probe finds nothing, so the store adds every column.
 			if (sql.startsWith("SELECT column_name")) return mysqlResult(0);
+			// The start-up grants check: a statement per table and row privilege that changes, locks and returns no row,
+			// each of which this login holds.
+			if (sql.endsWith(" LIMIT 0") || sql.endsWith(" WHERE 1 = 0")) return mysqlResult(0);
 			// The start that adds byte_len measures the rows written before it: this fresh table has none.
 			if (sql.startsWith("UPDATE omp_session_files SET byte_len = ")) return mysqlResult(0);
 			// The blob and reference tables' keys, as docs/session.md gives them.
