@@ -3641,6 +3641,13 @@ export class SessionManager {
 	 */
 	#closeOutstanding: Promise<boolean> | undefined;
 	/**
+	 * Set while a close that gave up keeps this session's claim for work of its own that still runs: the check the
+	 * claim owes a read adopted with no claim held, or the close's own publish behind it. That work can still
+	 * write, and a write may land only under a claim this process holds. It settles once the work has settled and
+	 * its outcome has decided the claim ({@link #keepClaimUntilSettled}).
+	 */
+	#closeKeptClaim: Promise<void> | undefined;
+	/**
 	 * The write failures the close's own earlier phases took out of the store ({@link #closeLocked} drains the
 	 * closing path before the close's report runs). A drain TAKES the failure it reports: once taken, no later
 	 * drain, no scan and no {@link SessionStorage.refusedWritePaths} can show it, so a phase that swallowed one
@@ -12773,15 +12780,21 @@ export class SessionManager {
 				// later send, see #hold, or kept for an owner that stays open, see seal's `keepEntries`) still reads
 				// them: the store then goes when the hold ends (see #unhold), or when the entries are released (see
 				// releaseRetainedEntries).
-				if (!failed || (!this.#heldBasis && !this.#keepsEntries)) this.#releaseColdStore();
+				// Work this close gave up on that still runs (the claim's check, the close's own publish) can still
+				// write, so the claim, and the store those writes read, stay until it settles (#keepClaimUntilSettled).
+				const keepsClaim = abandoned.length > 0 && !this.#heldBasis;
+				if (!keepsClaim && (!failed || (!this.#heldBasis && !this.#keepsEntries))) this.#releaseColdStore();
 				else this.#closeLeftColdStore = true;
 				// Closing gives up this process's ownership claim; a later write
 				// reclaims it. It goes last: until the final publish has run, the
 				// claim keeps the session's write fence in place, so no write of this
 				// close can land after another process claimed the session. A held
 				// transcript keeps the claim until it is sent (see #unhold), so its
-				// send is fenced the same way.
-				if (!this.#heldBasis) this.#releaseSessionClaim();
+				// send is fenced the same way. So does work this close gave up on
+				// that still runs: another process may not claim the session
+				// before that work's writes have landed or failed.
+				if (keepsClaim) this.#keepClaimUntilSettled([...abandoned, ...this.#closeOutstandingWork()]);
+				else if (!this.#heldBasis) this.#releaseSessionClaim();
 				// Every wait below runs under what is left of the close's bound (SESSION_CLOSE_DRAIN_BOUND_MS): the
 				// process may exit once this close returns, so a store that never settles a write may not hold the
 				// close for ever. What is still unsettled at the bound is named below, and the close reports a
@@ -12879,10 +12892,11 @@ export class SessionManager {
 			// now. A transcript this close held settles when it is sent or dropped (see #heldSent, #dropHeld), and
 			// says so once: an end that came before this close returns already said it.
 			const holdSettled = settlesAtHold !== undefined && this.#journalSettles !== settlesAtHold;
-			if (!this.#heldBasis && !holdSettled) this.#settleJournal(this.#sessionFile);
+			if (!this.#heldBasis && !holdSettled && !this.#closeKeptClaim) this.#settleJournal(this.#sessionFile);
 			}
 			// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
-			this.#releaseHeldPaths();
+			// Work a close gave up on still writes to them: they go when it settles (see #keepClaimUntilSettled).
+			if (!this.#closeKeptClaim) this.#releaseHeldPaths();
 			// Those sends write to the same store, so they run under what is left of this close's bound as well.
 			const sendingAt: { path?: string } = {};
 			const sending = SessionManager.#sendRefusedSessions(this.#storage, this, sendingAt);
@@ -12921,6 +12935,53 @@ export class SessionManager {
 			settled.every(one => one.status === "fulfilled" && one.value !== false),
 		);
 		return refusal;
+	}
+
+	/**
+	 * Keep this session's claim while `work`, which a close gave up waiting for, still runs. The claim's check of a
+	 * read adopted with no claim held, and the close's own publish behind it, can still write; had the claim gone,
+	 * another process could claim the session meanwhile and those writes would land under its claim. Meanwhile the
+	 * session holds its transcript ({@link holdsTranscript}). When the work settles, its outcome decides: settled
+	 * clean, the claim goes, with the store and the key holds the close left; refused, the session holds its
+	 * transcript as a refused close does ({@link #hold}), which keeps the claim until that hold ends, and says so.
+	 * A later close waits for the same work ({@link #closeOutstanding}); a process that exits ends the claim's lease.
+	 */
+	#keepClaimUntilSettled(work: ReadonlyArray<Promise<unknown>>): void {
+		const kept: Promise<void> = Promise.allSettled(work).then(async settled => {
+			// `false` is a write of this manager's that settled by FAILING ({@link #trackOwnWrite}).
+			const clean = settled.every(one => one.status === "fulfilled" && one.value !== false);
+			if (
+				!clean &&
+				this.#heldBasis === undefined &&
+				this.#waitsForStore() &&
+				this.#sessionFile &&
+				!this.#entriesReleased &&
+				!this.#exclusiveStop &&
+				this.#shouldHaveSessionFile()
+			) {
+				await this.#hold().catch((error: unknown) => {
+					logger.warn("A close that gave up could not hold the transcript its refused work left", {
+						sessionFile: this.#sessionFile,
+						error: toError(error).message,
+					});
+				});
+			}
+			if (this.#closeKeptClaim !== kept) return;
+			this.#closeKeptClaim = undefined;
+			if (!clean) {
+				logger.warn("Work a close gave up waiting for was refused", {
+					sessionFile: this.#sessionFile,
+					held: this.#heldBasis !== undefined,
+				});
+			}
+			// A hold that began keeps the claim until it ends (see #unhold).
+			if (this.#heldBasis !== undefined) return;
+			this.#releaseSessionClaim();
+			if (this.#closeLeftColdStore && !this.#keepsEntries) this.#releaseColdStore();
+			this.#releaseHeldPaths();
+			this.#settleJournal(this.#sessionFile);
+		});
+		this.#closeKeptClaim = kept;
 	}
 
 	/** The writes a close that gave up left behind, for the wait a later close takes on them. */
@@ -13319,11 +13380,13 @@ export class SessionManager {
 	/**
 	 * Whether a close the store refused keeps this session's transcript in
 	 * memory until a later write that lands on the same store sends it (see
-	 * {@link #hold}). The session releases the transcript itself once the
-	 * hold ends; its owner need not keep anything else for it.
+	 * {@link #hold}), or a close that gave up keeps it, with the claim, while
+	 * work of its own still runs (see {@link #keepClaimUntilSettled}). The
+	 * session releases the transcript itself once the hold ends; its owner
+	 * need not keep anything else for it.
 	 */
 	holdsTranscript(): boolean {
-		return this.#heldBasis !== undefined;
+		return this.#heldBasis !== undefined || this.#closeKeptClaim !== undefined;
 	}
 
 	/**
