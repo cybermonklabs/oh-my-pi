@@ -13,8 +13,8 @@ import type { ExecOptions, ExecResult } from "../../exec/exec";
 import type * as PiCodingAgent from "../../index";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import type { CustomMessagePayload } from "../../session/messages";
-import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { NavigateTreeOutcome } from "../session-handler-types";
+import type { ReadonlySessionManager, SessionJournalView } from "../../session/session-manager";
 import type { BashToolDetails } from "@oh-my-pi/pi-tui/tools/bash";
 import type { GlobToolDetails } from "@oh-my-pi/pi-tui/tools/glob";
 import type { GrepToolDetails } from "@oh-my-pi/pi-tui/tools/grep";
@@ -218,7 +218,7 @@ export interface HookCommandContext extends HookContext {
 
 	/**
 	 * Start a new session, optionally with a setup callback to initialize it.
-	 * The setup callback receives a writable SessionManager for the new session.
+	 * The setup callback receives the new session's manager: it can append entries, not move the leaf or change the file.
 	 *
 	 * @param options.parentSession - Path to parent session for lineage tracking
 	 * @param options.setup - Async callback to initialize the new session (e.g., append messages)
@@ -235,7 +235,7 @@ export interface HookCommandContext extends HookContext {
 	 */
 	newSession(options?: {
 		parentSession?: string;
-		setup?: (sessionManager: SessionManager) => Promise<void>;
+		setup?: (sessionManager: SessionJournalView) => Promise<void>;
 	}): Promise<{ cancelled: boolean }>;
 
 	/**

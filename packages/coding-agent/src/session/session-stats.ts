@@ -28,7 +28,7 @@ import {
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 import { cfgSkillful } from "./settings";
 import { usageReducer } from "./session-usage";
 
@@ -58,7 +58,7 @@ interface PendingContextSnapshot {
 export interface SessionStatsTrackerHost {
 	session: NonMessageTokenSource & { readonly settings?: Settings };
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	modelRegistry: ModelRegistry;
 	model(): Model | undefined;
 	sessionId(): string;

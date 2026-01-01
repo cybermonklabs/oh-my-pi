@@ -30,11 +30,13 @@
  */
 import {
 	type AsyncJob,
+	AsyncJobCancelledError,
 	AsyncJobError,
 	AsyncJobManager,
 	type AsyncJobProcess,
 	type AsyncJobRegisterOptions,
 	type AsyncJobRunContext,
+	ReportCustody,
 } from "../../async/job-manager";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
@@ -47,6 +49,7 @@ import {
 	type AsyncJobWire,
 	fromWireReason,
 	type JobFeedDelta,
+	type ResultClaimWire,
 	toWireSignal,
 	type WireJobFeed,
 	type WireRegisterOptions,
@@ -56,6 +59,7 @@ import { RemoteAsyncJobManager } from "./async-jobs-remote";
 import { ignoreSettle, PeerCleanups } from "./support";
 
 registerRpcError("AsyncJobError", message => new AsyncJobError(message));
+registerRpcError("AsyncJobCancelledError", message => new AsyncJobCancelledError(message));
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main side
@@ -156,15 +160,13 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		endTime: job.endTime,
 		label: job.label,
 		intent: job.intent,
-		resultText: job.resultText,
-		errorText: job.errorText,
-		structured: job.structured,
 		progressText: job.progressText,
 		latestDetails: job.latestDetails,
 		ownerId: job.ownerId,
 		agentId: job.agentId,
 		agentInstanceId: job.agentInstanceId,
 		ownerInstanceId: job.ownerInstanceId,
+		ownerConversation: job.ownerConversation,
 		agentOutputPublished: job.agentOutputPublished,
 		queued: job.queued,
 		foreground: job.foreground,
@@ -199,6 +201,7 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 		agentId: options?.agentId,
 		agentInstanceId: options?.agentInstanceId,
 		ownerInstanceId: options?.ownerInstanceId,
+		ownerConversation: options?.ownerConversation,
 		onProgress: options?.onProgress,
 		queued: options?.queued,
 		foreground: options?.foreground,
@@ -246,6 +249,15 @@ function workerRunContext(ctx: AsyncJobRunContext, feed: JobFeedMirror | undefin
 
 /** Everything workers registered on main managers (sinks, listeners, subscriptions). */
 const cleanups = new PeerCleanups(ASYNC_JOB_MANAGER_KIND);
+
+/**
+ * The branch read a wire claimant or viewer sends ({@link ResultClaimantWire}), as the manager reads one of its
+ * own thread: a thread that found no ask of its branch denies every entry here, and one that found an ask, or
+ * could not read its branch, leaves the manager's own check to decide (`holdsAnAsk`).
+ */
+function branchOf(holdsAsk: boolean | undefined): ((entryId: string) => boolean) | undefined {
+	return holdsAsk === false ? () => false : undefined;
+}
 
 function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
 	return {
@@ -304,6 +316,31 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		acknowledgeDeliveries: (manager, jobIds) => manager.acknowledgeDeliveries(jobIds),
 		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
+		claimResult: (manager, ref, claimant): ResultClaimWire => {
+			const claim = manager.claimResult(ref, { ...claimant, holdsEntry: branchOf(claimant.holdsAsk) });
+			if (!claim.won) return claim;
+			// A report this worker sends: main holds its custody, and the worker's end, while no copy of the report is
+			// in main's bus, loses the report. A custody that ended first ignores the exit, and one that ends later
+			// releases this callback then, so a settled report leaves none registered for the worker's exit.
+			const custody = ReportCustody.of(claim.rowThreadFate);
+			if (custody && !custody.ended) {
+				const release = cleanups.track(threadId, () => custody.senderGone());
+				custody.onEnded(release);
+			}
+			return {
+				won: true,
+				payload: claim.payload,
+				registration: manager.getJob(ref.id)?.registration,
+				...(claim.rowThreadFate ? { fate: claim.rowThreadFate } : {}),
+			};
+		},
+		settleResultClaim: (manager, ref, delivered) => manager.settleResultClaim(ref, delivered),
+		inspectResult: (manager, ref, viewer) =>
+			manager.inspectResult(ref, { instanceId: viewer.instanceId, holdsEntry: branchOf(viewer.holdsAsk) }),
+		resultIsOpenTo: (manager, ref, viewer) =>
+			manager.resultIsOpenTo(ref, { instanceId: viewer.instanceId, holdsEntry: branchOf(viewer.holdsAsk) }),
+		resultClaimHolder: (manager, jobId, registration) => manager.resultClaimHolder(jobId, registration),
+		resultAskingEntries: (manager, ref) => manager.resultAskingEntries(ref),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
 		getOwnedRegistrations: (manager, ownerId) => manager.getOwnedRegistrations(ownerId),
@@ -318,11 +355,12 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 					sink(jobId, text, job ? toJobWire(job) : undefined),
 				),
 			),
+		rebindOwnerConversation: (manager, ref, binding) => manager.rebindOwnerConversation(ref, binding),
 		waitForOwnerJobs: (manager, ownerId, options) => manager.waitForOwnerJobs(ownerId, options),
 		cancelAndReapOwnerJobs: (manager, ownerId, deadlineAt, reason) =>
 			manager.cancelAndReapOwnerJobs(ownerId, deadlineAt, fromWireReason(reason)),
 		drainDeliveries: (manager, options) => manager.drainDeliveries(options),
-		isDeliverySuppressed: (manager, jobId) => manager.isDeliverySuppressed(jobId),
+		isDeliverySuppressed: (manager, jobId, registration) => manager.isDeliverySuppressed(jobId, registration),
 		isDeliveryPending: (manager, jobId) => manager.isDeliveryPending(jobId),
 		isDeliverySuperseded: (manager, jobId) => manager.isDeliverySuperseded(jobId),
 		whenSettled: async (manager, jobId) => {

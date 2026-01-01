@@ -178,6 +178,12 @@ describe("the retry walk compares a route with the API", () => {
 		const resolver = options.resolver ?? ((model: Model) => model);
 		const events: { type: string; to?: string }[] = [];
 		const route = { serving: options.serving };
+		const journal: SessionManager = {
+			getLastModelChangeRole: () => undefined,
+			getBranch: () => [],
+			getBranchView: () => [],
+			getSessionId: () => "test-session",
+		} as never;
 		const host: TurnRecoveryHost = {
 			agent: {
 				state: agentState,
@@ -186,12 +192,7 @@ describe("the retry walk compares a route with the API", () => {
 				},
 				resolveModel: resolver,
 			} as never,
-			sessionManager: {
-				getLastModelChangeRole: () => undefined,
-				getBranch: () => [],
-				getBranchView: () => [],
-				getSessionId: () => "test-session",
-			} as never,
+			sessionManager: journal,
 			persistedAssistantEntryId: () => undefined,
 			settings,
 			modelRegistry: registry,
@@ -231,7 +232,7 @@ describe("the retry walk compares a route with the API", () => {
 			shakeForRequestBodyReadTimeout: async () => false,
 			withBashBranchTransition: <T>(operation: () => T): T => operation(),
 		};
-		return { recovery: new TurnRecovery(host), router, registry, answers, events, route };
+		return { recovery: new TurnRecovery(host, {}, journal), router, registry, answers, events, route };
 	}
 
 	/** The answer's route (`servingRouteKey`), or its kind when it names no model. */

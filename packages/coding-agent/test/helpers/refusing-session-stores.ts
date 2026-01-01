@@ -7,7 +7,7 @@
 import { vi } from "bun:test";
 import * as path from "node:path";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SessionJournalView } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	type SessionStorageWriteOptions,
@@ -266,7 +266,7 @@ export function storedIds(content: string): string[] {
 }
 
 /** The ids the manager holds, header first. */
-export function heldIds(manager: SessionManager): string[] {
+export function heldIds(manager: SessionJournalView): string[] {
 	return [manager.getHeader()?.id as string, ...manager.getEntries().map(entry => entry.id)];
 }
 

@@ -13,15 +13,15 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
 import type { BashExecutionMessage } from "./messages";
-import { SessionEntryRefusedError, type SessionManager } from "./session-manager";
+import { SessionEntryRefusedError, type SessionJournalView } from "./session-manager";
 
 import { cfgToolsMaxTimeout } from "../tools/settings";
 
 /** Destination that owns a bash result after a session or branch transition. */
 export type BashAppendDestination =
-	| { kind: "current"; manager: SessionManager }
-	| { kind: "detached"; manager: SessionManager }
-	| { kind: "branch"; manager: SessionManager; parentId: string | null };
+	| { kind: "current"; manager: SessionJournalView }
+	| { kind: "detached"; manager: SessionJournalView }
+	| { kind: "branch"; manager: SessionJournalView; parentId: string | null };
 
 /** Reference-counted session target captured when a bash execution starts. */
 export interface BashSessionTarget {
@@ -48,7 +48,7 @@ export interface LostBashResult {
 /** A queued Bash result a flush appended to a session's journal: the manager and the entry that hold it. */
 export interface WrittenBashResult {
 	command: string;
-	manager: SessionManager;
+	manager: SessionJournalView;
 	entryId: string;
 }
 
@@ -82,7 +82,7 @@ export interface BashSessionTransition {
 	oldSessionId: string;
 	oldSessionFile: string | undefined;
 	oldLeafId: string | null;
-	detachedManager: SessionManager | undefined;
+	detachedManager: SessionJournalView | undefined;
 	resolveOld: ((destination: BashAppendDestination) => void) | undefined;
 	resolveNew: (destination: BashAppendDestination) => void;
 }
@@ -90,7 +90,7 @@ export interface BashSessionTransition {
 /** Capabilities the bash runner borrows from its owning session. */
 export interface BashRunnerHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	extensionRunner(): ExtensionRunner | undefined;
 	isStreaming(): boolean;
@@ -293,7 +293,7 @@ export class BashRunner {
 	 * journal's storage still does not hold is logged at error level and handed to `onLost` with that flush's error.
 	 */
 	async flushPendingForClose(onLost: (lost: LostBashResult) => void): Promise<void> {
-		const written = new Map<SessionManager, WrittenBashResult[]>();
+		const written = new Map<SessionJournalView, WrittenBashResult[]>();
 		const onWritten = (result: WrittenBashResult) => {
 			const results = written.get(result.manager);
 			if (results) results.push(result);
@@ -344,7 +344,7 @@ export class BashRunner {
 	/** Snapshots the owner of in-flight bash before a session or branch transition. */
 	beginSessionTransition(options?: { persistDetached?: boolean }): BashSessionTransition {
 		const oldTarget = this.#sessionTarget;
-		let detachedManager: SessionManager | undefined;
+		let detachedManager: SessionJournalView | undefined;
 		let resolveOld: ((destination: BashAppendDestination) => void) | undefined;
 		if (oldTarget.refs > 0) {
 			detachedManager = this.#host.sessionManager.cloneCurrentSession({ persist: options?.persistDetached });
@@ -476,7 +476,7 @@ export class BashRunner {
 				destination.manager.appendMessage(message);
 				return undefined;
 			case "branch": {
-				const entryId = destination.manager.appendMessageToBranch(message, destination.parentId);
+				const entryId = destination.manager.appendMessageKeepingLeaf(message, destination.parentId);
 				destination.parentId = entryId;
 				return { manager: destination.manager, entryId };
 			}

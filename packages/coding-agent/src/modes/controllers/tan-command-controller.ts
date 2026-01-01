@@ -198,7 +198,7 @@ export class TanCommandController {
 		// The clone lives where this session lives, so a failed dispatch removes it from there.
 		const parentStorage = this.ctx.sessionManager.getStorage();
 		let jobId = "";
-		let forkedClone: SessionManager | undefined;
+		let forkedCloneManager: SessionManager | undefined;
 		try {
 			const cloneManager = await SessionManager.forkFrom(parentFile, cwd, sessionDir, parentStorage, {
 				copyArtifacts: false,
@@ -214,7 +214,7 @@ export class TanCommandController {
 				// parent's in-flight call as its own pending work (issue #11118).
 				repairInterruptedTail: true,
 			});
-			forkedClone = cloneManager;
+			forkedCloneManager = cloneManager;
 
 			jobId = manager.register(
 				"task",
@@ -429,7 +429,7 @@ export class TanCommandController {
 				{ ownerId, agentId: cloneId },
 			);
 		} catch (error) {
-			await removeCloneSession(cloneFile, forkedClone, parentStorage);
+			await removeCloneSession(cloneFile, forkedCloneManager, parentStorage);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return false;
 		}

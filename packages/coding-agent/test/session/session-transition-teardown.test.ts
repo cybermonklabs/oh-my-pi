@@ -142,7 +142,7 @@ describe("a transition tears nothing of the outgoing session down before its com
 			skipPythonPreflight: true,
 		});
 		openSessions.push(session);
-		return { a, b, session };
+		return { a, b, session, sessionManager };
 	}
 
 	/** A running job of the session's agent: its abort signal, and its row's status. */
@@ -238,8 +238,10 @@ describe("a transition tears nothing of the outgoing session down before its com
 
 		/** Fail right after the manager moved to B, before anything reads it. */
 		function failAtOpen(session: AgentSession): void {
-			const setSessionFile = session.sessionManager.setSessionFile.bind(session.sessionManager);
-			spyOn(session.sessionManager, "setSessionFile").mockImplementationOnce(async (...args) => {
+			// The caller does not pass its manager. The session's manager is the same object, so the cast reaches its writers.
+			const manager = session.sessionManager as SessionManager;
+			const setSessionFile = manager.setSessionFile.bind(manager);
+			spyOn(manager, "setSessionFile").mockImplementationOnce(async (...args) => {
 				await setSessionFile(...args);
 				throw new Error("injected failure at the open");
 			});
@@ -401,7 +403,7 @@ describe("a transition tears nothing of the outgoing session down before its com
 				"its new journal fails to open",
 				"injected open failure",
 				(session: AgentSession) =>
-					spyOn(session.sessionManager, "newSession").mockImplementationOnce(async () => {
+					spyOn(session.sessionManager as SessionManager, "newSession").mockImplementationOnce(async () => {
 						throw new Error("injected open failure");
 					}),
 			],
@@ -1098,11 +1100,11 @@ describe("a transition tears nothing of the outgoing session down before its com
 					emitted(session, MARK);
 				});
 			};
-			const { a, session } = await runA(tempDir, { extensions: [hook] });
+			const { a, session, sessionManager } = await runA(tempDir, { extensions: [hook] });
 			if (transition === "/new") {
 				// The event arrives once the manager holds the new journal, before the publish: A's, written there after.
-				const newSession = session.sessionManager.newSession.bind(session.sessionManager);
-				spyOn(session.sessionManager, "newSession").mockImplementationOnce(async (...args) => {
+				const newSession = sessionManager.newSession.bind(sessionManager);
+				spyOn(sessionManager, "newSession").mockImplementationOnce(async (...args) => {
 					const result = await newSession(...args);
 					emitted(session, MARK);
 					return result;
@@ -1354,7 +1356,7 @@ describe("a transition tears nothing of the outgoing session down before its com
 		async (_case, decision) => {
 			using tempDir = TempDir.createSync("@omp-teardown-queued-write-");
 			const QUEUED = "MARK_QUEUED_BEHIND_THE_CAPTURE";
-			const { a, session } = await runA(tempDir);
+			const { a, session, sessionManager } = await runA(tempDir);
 			const model = session.model;
 			if (!model) throw new Error("Expected the session's model");
 			const captureEntered = Promise.withResolvers<void>();
@@ -1387,8 +1389,8 @@ describe("a transition tears nothing of the outgoing session down before its com
 			const staged = Promise.withResolvers<void>();
 			const proceed = Promise.withResolvers<void>();
 			// The manager takes the new journal's id; the transition holds it until this returns.
-			const newSession = session.sessionManager.newSession.bind(session.sessionManager);
-			spyOn(session.sessionManager, "newSession").mockImplementationOnce(async options => {
+			const newSession = sessionManager.newSession.bind(sessionManager);
+			spyOn(sessionManager, "newSession").mockImplementationOnce(async options => {
 				await newSession(options);
 				staged.resolve();
 				await proceed.promise;
@@ -1466,8 +1468,10 @@ describe("a transition tears nothing of the outgoing session down before its com
 		const staged = Promise.withResolvers<string>();
 		const proceed = Promise.withResolvers<void>();
 		const outgoing = session.sessionManager.getSessionFile();
-		const newSession = session.sessionManager.newSession.bind(session.sessionManager);
-		spyOn(session.sessionManager, "newSession").mockImplementationOnce(async options => {
+		// The caller does not pass its manager. The session's manager is the same object, so the cast reaches its writers.
+		const manager = session.sessionManager as SessionManager;
+		const newSession = manager.newSession.bind(manager);
+		spyOn(manager, "newSession").mockImplementationOnce(async options => {
 			await newSession(options);
 			const stagedFile = session.sessionManager.getSessionFile();
 			if (!stagedFile || stagedFile === outgoing) throw new Error("Expected the replacement journal to be staged");
@@ -2855,7 +2859,7 @@ describe("a transition tears nothing of the outgoing session down before its com
 	it("a reply whose capture ends inside /move, after it repoints the writer, lands in the moved journal", async () => {
 		using tempDir = TempDir.createSync("@omp-pending-move-window-");
 		const { a, session } = await runA(tempDir);
-		const manager = session.sessionManager;
+		const manager = session.sessionManager as SessionManager;
 		const target = tempDir.join("moved");
 		fs.mkdirSync(target, { recursive: true });
 		const MARK = "MARK_REPLY_SETTLED_INSIDE_THE_MOVE";

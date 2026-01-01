@@ -45,6 +45,7 @@ import {
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { contentText } from "../fixtures/queued-withdrawal";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { inspectedResult } from "../helpers/job-result";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -166,13 +167,13 @@ describe("task spawn routing", () => {
 		expect(text).toContain(`job \`${jobId}\``);
 		const job = manager.getJob(jobId!);
 		expect(job?.status).toBe("running");
-		expect(job?.resultText).toBeUndefined();
+		expect(inspectedResult(manager, job)?.text).toBeUndefined();
 
 		gate.resolve();
 		await job!.promise;
 
 		expect(job!.status).toBe("completed");
-		expect(job!.resultText).toContain("history://Spawnling");
+		expect(inspectedResult(manager, job)?.text).toContain("history://Spawnling");
 		expect(runSpy).toHaveBeenCalledTimes(1);
 		expect(runSpy.mock.calls[0]?.[0].modelOverride).toEqual(["openai/gpt-4.1-mini"]);
 	});
@@ -340,7 +341,8 @@ describe("task spawn routing", () => {
 			const job = manager.getJob(result.details?.async?.jobId ?? "");
 			await job!.promise;
 
-			const delivered = `${job!.resultText ?? ""}${job!.errorText ?? ""}`;
+			const settled = inspectedResult(manager, job);
+			const delivered = `${settled?.text ?? ""}${settled?.error ?? ""}`;
 			expect(delivered).toContain("Sandboxed ran isolated and cannot be resumed or messaged");
 			expect(delivered).toContain("history://Sandboxed");
 			expect(delivered).not.toContain("is now idle");
@@ -1027,7 +1029,7 @@ describe("task spawn routing", () => {
 			} else {
 				expect(delayed.status).toBe("failed");
 				expect(launched.map(launch => launch.agent)).toEqual(["task"]);
-				expect(delayed.errorText).toContain(
+				expect(inspectedResult(session.asyncJobManager!, delayed)?.error).toContain(
 					mode === "disable" ? 'Agent "m1" is disabled in settings' : "no longer authorized by its input",
 				);
 			}

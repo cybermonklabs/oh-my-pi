@@ -30,19 +30,18 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		restoreState(snapshot);
 	});
 	const shutdown = vi.fn(async () => {});
+	const dropActiveSession = vi.fn(async () => {});
 	const withBtwSessionMove = vi.fn(async (operation: () => Promise<boolean>) => {
 		const moved = await operation();
 		if (moved) state.completedBtwVisible = false;
 		return moved;
 	});
 	const ctx = {
-		session: { isStreaming: false, moveSession },
+		session: { isStreaming: false, moveSession, rollBackMove: rollbackMove, dropActiveSession },
 		sessionManager: {
 			getCwd: () => state.cwd,
 			captureState,
 			restoreState,
-			rollbackMove,
-			dropSession: vi.fn(async () => {}),
 		},
 		settings: {
 			flush: vi.fn(settingsFlush ?? (async () => {})),
@@ -60,7 +59,18 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		present,
 		shutdown,
 	} as unknown as InteractiveModeContext;
-	return { ctx, state, present, captureState, restoreState, rollbackMove, shutdown, sessionDir, withBtwSessionMove };
+	return {
+		ctx,
+		state,
+		present,
+		captureState,
+		restoreState,
+		rollbackMove,
+		dropActiveSession,
+		shutdown,
+		sessionDir,
+		withBtwSessionMove,
+	};
 }
 
 describe("CommandController /move", () => {
@@ -182,14 +192,14 @@ describe("CommandController /move", () => {
 		const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-move-source-"));
 		const targetDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-move-target-"));
 		try {
-			const { ctx, state, present } = createMoveContext(sourceDir);
+			const { ctx, state, present, dropActiveSession } = createMoveContext(sourceDir);
 			const controller = new CommandController(ctx);
 
 			await controller.handleMoveCommand(targetDir);
 
 			expect(state.movedTo).toBe(targetDir);
 			expect(state.completedBtwVisible).toBe(false);
-			expect(ctx.sessionManager.dropSession).not.toHaveBeenCalled();
+			expect(dropActiveSession).not.toHaveBeenCalled();
 			expect(ctx.applyCwdChange).toHaveBeenCalledWith(targetDir);
 			expect(ctx.updateEditorBorderColor).toHaveBeenCalled();
 			expect(ctx.reloadTodos).toHaveBeenCalled();

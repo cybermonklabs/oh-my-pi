@@ -64,7 +64,7 @@ import {
 	DISCARDED_ENTRY_BRANCH_MARKER,
 	extractSessionInit,
 	type PersistedSessionInit,
-	type SessionManager,
+	type SessionJournalView,
 } from "../session/session-manager";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { SubSession, SubSessionFile } from "../session/sub-sessions";
@@ -1406,11 +1406,11 @@ function spawnedInCurrentConversation(sub: RestoreSubject, spawned: SpawnedSubag
  * each subagent's was summarized before its transcript was released. A missing parent judges nothing.
  */
 class SpawnRecords {
-	readonly #sessionManager: SessionManager;
+	readonly #sessionManager: SessionJournalView;
 	readonly #subSessions: Record<string, RestoreSubject>;
 	#session: SpawnedSubagents | undefined;
 
-	constructor(sessionManager: SessionManager, subSessions: Record<string, RestoreSubject>) {
+	constructor(sessionManager: SessionJournalView, subSessions: Record<string, RestoreSubject>) {
 		this.#sessionManager = sessionManager;
 		this.#subSessions = subSessions;
 	}
