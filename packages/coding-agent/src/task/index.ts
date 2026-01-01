@@ -747,6 +747,57 @@ interface MergedSyncPayloads {
 }
 
 /**
+ * The details a task call's background jobs report: the call's progress rows, how many of its background spawns
+ * have settled, and the merged results of its inline spawns. Each job row of the call keeps this object, through its
+ * progress reports and its widget, until the row is evicted, so it holds data only and reaches no run. The call's
+ * own scope lists every spawn's run: a row that closed over that scope kept the whole finished batch, its subagents'
+ * tool output included, alive for as long as any one row of the batch was.
+ */
+class TaskBatchDetails {
+	/** One progress record per item, in call order; a background job updates its own record in place. */
+	readonly progress: AgentProgress[];
+	primaryJobId: string;
+	projectAgentsDir: string | null = null;
+	readonly results: SingleResult[] = [];
+	usage: Usage | undefined;
+	outputPaths: string[] | undefined;
+	readonly #asyncCount: number;
+	readonly #startedAt: number;
+	#settled = 0;
+	#failed = 0;
+
+	constructor(progress: AgentProgress[], asyncCount: number, primaryJobId: string, startedAt: number) {
+		this.progress = progress;
+		this.#asyncCount = asyncCount;
+		this.primaryJobId = primaryJobId;
+		this.#startedAt = startedAt;
+	}
+
+	/** Counts one background spawn as settled, and as failed when `failed` is true. */
+	settle(failed: boolean): void {
+		this.#settled += 1;
+		if (failed) this.#failed += 1;
+	}
+
+	/** The call's details now: copies of the progress rows, the inline results and the background half's state. */
+	read(): TaskToolDetails {
+		return {
+			projectAgentsDir: this.projectAgentsDir,
+			results: [...this.results],
+			totalDurationMs: Date.now() - this.#startedAt,
+			usage: this.usage,
+			outputPaths: this.outputPaths,
+			progress: this.progress.map(row => ({ ...row })),
+			async: {
+				state: this.#settled < this.#asyncCount ? "running" : this.#failed > 0 ? "failed" : "completed",
+				jobId: this.primaryJobId,
+				type: "task",
+			},
+		};
+	}
+}
+
+/**
  * Merge per-spawn sync payloads into one result view. `index` is each spawn's
  * position in the original call so batch rows keep stable ordering; a missing
  * payload (cancelled before start) becomes an explanatory content line. An
@@ -1637,29 +1688,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// shared progress snapshot through their jobs: the async half stays
 		// "running" until every job settles, then turns "failed" if any spawn
 		// failed. Blocking spawns run inline below and land in `results` before
-		// the call returns, so post-return job updates never drop them.
-		let settledCount = 0;
-		let failedCount = 0;
-		let primaryJobId = asyncSpawns[0].agentId;
-		const syncResults: SingleResult[] = [];
-		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
-		let syncUsage: Usage | undefined;
-		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
-		let syncOutputPaths: string[] | undefined;
-		let syncProjectAgentsDir: string | null = null;
-		const buildAsyncDetails = (): TaskToolDetails => ({
-			projectAgentsDir: syncProjectAgentsDir,
-			results: [...syncResults],
-			totalDurationMs: Date.now() - callStartedAt,
-			usage: syncUsage,
-			outputPaths: syncOutputPaths,
-			progress: spawns.map(spawn => ({ ...spawn.progress })),
-			async: {
-				state: settledCount < asyncSpawns.length ? "running" : failedCount > 0 ? "failed" : "completed",
-				jobId: primaryJobId,
-				type: "task",
-			},
-		});
+		// the call returns, so post-return job updates never drop them. A job
+		// row keeps what its job is given, so the jobs get `batch` and never a
+		// closure of this scope: this scope holds every spawn's run.
+		const batch = new TaskBatchDetails(
+			spawns.map(spawn => spawn.progress),
+			asyncSpawns.length,
+			asyncSpawns[0].agentId,
+			callStartedAt,
+		);
 
 		const started: Array<{ agentId: string; jobId: string }> = [];
 		const failedSchedules: string[] = [];
@@ -1675,14 +1712,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					acceptedModelAlias: spawn.acceptedModelAlias,
 					progress: spawn.progress,
 					ircEnabled,
-					buildDetails: buildAsyncDetails,
+					batch,
 					onUpdate,
-					onSettled: failed => {
-						settledCount += 1;
-						if (failed) failedCount += 1;
-					},
 				});
-				if (started.length === 0) primaryJobId = jobId;
+				if (started.length === 0) batch.primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId });
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -1690,8 +1723,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				spawn.run?.discard(`background job registration failed: ${message}`);
 				failedSchedules.push(`${spawn.agentId}: ${message}`);
 				spawn.progress.status = "failed";
-				settledCount += 1;
-				failedCount += 1;
+				batch.settle(true);
 			}
 		}
 
@@ -1732,7 +1764,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const { agentId } = started[0];
 				onUpdate?.({
 					content: [{ type: "text", text: `Spawned agent \`${agentId}\`...` }],
-					details: buildAsyncDetails(),
+					details: batch.read(),
 				});
 				return withAdvisory({
 					content: [
@@ -1741,12 +1773,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							text: renderSpawnFeedback(false),
 						},
 					],
-					details: buildAsyncDetails(),
+					details: batch.read(),
 				});
 			}
 			onUpdate?.({
 				content: [{ type: "text", text: `Spawned ${started.length} agents...` }],
-				details: buildAsyncDetails(),
+				details: batch.read(),
 			});
 			return withAdvisory({
 				content: [
@@ -1755,7 +1787,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						text: renderSpawnFeedback(false),
 					},
 				],
-				details: buildAsyncDetails(),
+				details: batch.read(),
 			});
 		}
 
@@ -1770,7 +1802,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					text: `Running ${syncLabel} inline; ${started.length} background agent${started.length === 1 ? "" : "s"} spawned...`,
 				},
 			],
-			details: buildAsyncDetails(),
+			details: batch.read(),
 		});
 		const payloads = await this.#runSyncSpawns({
 			toolCallId,
@@ -1787,11 +1819,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			})),
 			onItemProgress: onUpdate
 				? (index, progress) => {
-						const spawn = spawns.find(candidate => candidate.index === index);
-						if (spawn) spawn.progress = { ...progress, index };
+						const position = spawns.findIndex(candidate => candidate.index === index);
+						if (position >= 0) {
+							const next = { ...progress, index };
+							spawns[position].progress = next;
+							batch.progress[position] = next;
+						}
 						onUpdate({
 							content: [{ type: "text", text: `Running ${syncLabel} inline...` }],
-							details: buildAsyncDetails(),
+							details: batch.read(),
 						});
 					}
 				: undefined,
@@ -1800,10 +1836,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			syncSpawns.map(spawn => ({ item: spawn.item, index: spawn.index })),
 			payloads,
 		);
-		syncResults.push(...merged.results);
-		syncUsage = merged.usage;
-		syncOutputPaths = merged.outputPaths;
-		syncProjectAgentsDir = merged.projectAgentsDir;
+		batch.results.push(...merged.results);
+		batch.usage = merged.usage;
+		batch.outputPaths = merged.outputPaths;
+		batch.projectAgentsDir = merged.projectAgentsDir;
 		// Settle the inline spawns' progress rows from their merged results so
 		// post-return job updates carry final statuses, not the last snapshot.
 		for (let position = 0; position < syncSpawns.length; position++) {
@@ -1828,15 +1864,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return withAdvisory({
 			content: [{ type: "text", text: text.length > 0 ? text : "No results." }],
 			...(merged.isError ? { isError: true } : {}),
-			details: buildAsyncDetails(),
+			details: batch.read(),
 		});
 	}
 
 	/**
 	 * Register one background job that runs a single spawn to completion and
-	 * delivers its yield text. The job body mirrors the sync path; `buildDetails`
-	 * supplies the (possibly batch-shared) progress snapshot and `onSettled`
-	 * feeds the caller's aggregate counters.
+	 * delivers its yield text. The job body mirrors the sync path; `batch`
+	 * gives the (possibly batch-shared) progress snapshot and takes the
+	 * caller's aggregate counters.
 	 */
 	#registerSpawnJob(options: {
 		manager: AsyncJobManagerApi;
@@ -1849,9 +1885,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		acceptedModelAlias?: AcceptedModelAlias;
 		progress: AgentProgress;
 		ircEnabled: boolean;
-		buildDetails: () => TaskToolDetails;
+		/** The call's shared details. The job row keeps it, so it is data only: never a closure over the call. */
+		batch: TaskBatchDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
-		onSettled?: (failed: boolean) => void;
 	}): string {
 		const {
 			manager,
@@ -1863,9 +1899,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			acceptedModelAlias,
 			progress,
 			ircEnabled,
-			buildDetails,
+			batch,
 			onUpdate,
-			onSettled,
 		} = options;
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
@@ -1942,7 +1977,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					}
 					const updateText =
 						update.content.find(part => part.type === "text")?.text ?? `Running background task ${agentId}...`;
-					await reportProgress(updateText, buildDetails() as unknown as Record<string, unknown>);
+					await reportProgress(updateText, batch.read() as unknown as Record<string, unknown>);
 				};
 				const activeRun = (spawnRun ??= this.#launch({
 					toolCallId,
@@ -1971,7 +2006,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					},
 				});
 				// An acquire-time abort and a post-acquire abort take the same
-				// path: progress + onSettled have to fire even when the spawn
+				// path: progress + the settle count have to fire even when the spawn
 				// never reached the executor, otherwise the batch aggregate state
 				// stays "running" forever.
 				const permitHeld = await activeRun.started.then(
@@ -1980,7 +2015,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				);
 				if (!permitHeld || runSignal.aborted) {
 					progress.status = "aborted";
-					onSettled?.(true);
+					batch.settle(true);
 					throw new Error("Aborted before execution");
 				}
 				try {
@@ -1988,7 +2023,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.status = "running";
 					await reportProgress(
 						`Running background task ${agentId}...`,
-						buildDetails() as unknown as Record<string, unknown>,
+						batch.read() as unknown as Record<string, unknown>,
 					);
 					const result = await activeRun.result;
 					const finalText = result.content.find(part => part.type === "text")?.text ?? "(no output)";
@@ -2030,11 +2065,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						delete progress.resolvedThinkingLevel;
 						delete progress.resolvedModelIsFallback;
 					}
-					onSettled?.(resultFailed);
+					batch.settle(resultFailed);
 					const statusText = resultFailed
 						? `Background task ${agentId} failed.`
 						: `Background task ${agentId} complete.`;
-					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
+					await reportProgress(statusText, batch.read() as unknown as Record<string, unknown>);
 					const deliveryText = `${finalText}${await buildFollowUpHint(
 						singleResult?.aborted === true,
 						singleResult?.budgetCrossed
@@ -2053,9 +2088,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					}
 					progress.status = "failed";
 					progress.durationMs = Math.max(0, Date.now() - startedAt);
-					onSettled?.(true);
+					batch.settle(true);
 					const statusText = `Background task ${agentId} failed.`;
-					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
+					await reportProgress(statusText, batch.read() as unknown as Record<string, unknown>);
 					const message = error instanceof Error ? error.message : String(error);
 					const hint = AgentRegistry.global().get(agentId) ? await buildFollowUpHint(false) : "";
 					throw new TaskJobError(`${message}${hint}`);
@@ -2075,7 +2110,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					intent: this.session.getToolCallIntent?.(toolCallId),
 				}),
 				onProgress: text => {
-					onUpdate?.({ content: [{ type: "text", text }], details: buildDetails() });
+					onUpdate?.({ content: [{ type: "text", text }], details: batch.read() });
 				},
 			},
 		);

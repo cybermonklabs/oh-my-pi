@@ -26,6 +26,8 @@
 //! released on close. Each of those calls [`released`], which counts as
 //! finished work, so the freed pages are trimmed in turn.
 
+use napi_derive::napi;
+
 /// Marks one blocking native job as running for the idle trimmer.
 #[must_use = "work counts as running only while the guard is alive"]
 pub struct NativeWork(());
@@ -60,6 +62,41 @@ impl Drop for NativeWork {
 pub fn released() {
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	allocator::settled();
+}
+
+/// What the idle trimmer has done, for code that reads memory only after a
+/// trim: a trim is done once its `malloc_trim` call has returned, not when the
+/// call starts. Each count is of finished work (jobs ended and results
+/// released), so a trim covers every job counted at or below its value.
+#[napi(object)]
+pub struct NativeTrimState {
+	/// Counted native jobs running now.
+	pub running:  u32,
+	/// Jobs ended and results released so far.
+	pub finished: i64,
+	/// The `finished` count the latest trim covers, set when its call starts.
+	pub trimmed:  i64,
+	/// The `finished` count the latest trim whose call returned covered. Below
+	/// `trimmed`, a trim call has started and not returned.
+	pub returned: i64,
+}
+
+/// The idle trimmer's counts now; `null` where nothing trims (anything but
+/// Linux with glibc).
+#[napi]
+#[cfg_attr(
+	not(all(target_os = "linux", target_env = "gnu")),
+	allow(clippy::missing_const_for_fn, reason = "only the glibc build has a trimmer")
+)]
+pub fn native_trim_state() -> Option<NativeTrimState> {
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	{
+		Some(allocator::state())
+	}
+	#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+	{
+		None
+	}
 }
 
 /// Owns a job result until it leaves Rust, then reports it [`released`].
@@ -125,7 +162,10 @@ mod allocator {
 	struct Activity {
 		running:  usize,
 		finished: u64,
+		/// The generation the latest trim covers, set when its call starts.
 		trimmed:  u64,
+		/// The generation the latest trim whose call returned covered.
+		returned: u64,
 	}
 
 	impl Activity {
@@ -148,7 +188,7 @@ mod allocator {
 	impl Trimmer {
 		const fn new() -> Self {
 			Self {
-				activity: Mutex::new(Activity { running: 0, finished: 0, trimmed: 0 }),
+				activity: Mutex::new(Activity { running: 0, finished: 0, trimmed: 0, returned: 0 }),
 				idle:     Condvar::new(),
 			}
 		}
@@ -176,6 +216,18 @@ mod allocator {
 			}
 		}
 
+		/// The counters now; a trim call is in progress while `returned` is
+		/// below `trimmed`.
+		fn state(&self) -> super::NativeTrimState {
+			let activity = self.activity.lock();
+			super::NativeTrimState {
+				running:  u32::try_from(activity.running).unwrap_or(u32::MAX),
+				finished: i64::try_from(activity.finished).unwrap_or(i64::MAX),
+				trimmed:  i64::try_from(activity.trimmed).unwrap_or(i64::MAX),
+				returned: i64::try_from(activity.returned).unwrap_or(i64::MAX),
+			}
+		}
+
 		/// Trim after each quiet period that follows finished work; never
 		/// returns.
 		///
@@ -196,6 +248,8 @@ mod allocator {
 				}
 				activity.trimmed = generation;
 				MutexGuard::unlocked(&mut activity, &mut release);
+				// Only now, with the call returned, is this trim done.
+				activity.returned = generation;
 			}
 		}
 	}
@@ -226,6 +280,11 @@ mod allocator {
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	pub(super) fn settled() {
 		TRIMMER.settled();
+	}
+
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	pub(super) fn state() -> super::NativeTrimState {
+		TRIMMER.state()
 	}
 
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -283,6 +342,38 @@ mod allocator {
 				.recv_timeout(Duration::from_secs(10))
 				.expect("trim once that job ends");
 			assert!(trimmed.recv_timeout(QUIET * 4).is_err());
+		}
+
+		#[test]
+		fn the_returned_count_moves_only_once_the_trim_call_returns() {
+			const QUIET: Duration = Duration::from_millis(20);
+			let (entered_tx, entered) = mpsc::channel();
+			let (proceed_tx, proceed) = mpsc::channel::<()>();
+			let trimmer = spawn_trimmer(QUIET, move || {
+				entered_tx.send(()).unwrap();
+				proceed.recv().unwrap();
+			});
+
+			trimmer.begin();
+			trimmer.end();
+			entered
+				.recv_timeout(Duration::from_secs(10))
+				.expect("the trim call starts");
+			// The call has not returned: the trim it covers is not done.
+			let started = trimmer.state();
+			assert_eq!(started.trimmed, 1);
+			assert_eq!(started.returned, 0);
+
+			proceed_tx.send(()).unwrap();
+			let done = Duration::from_secs(10);
+			let since = std::time::Instant::now();
+			while trimmer.state().returned != 1 {
+				assert!(since.elapsed() < done, "the call returned and nothing recorded it");
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			let after = trimmer.state();
+			assert_eq!(after.finished, 1);
+			assert_eq!(after.running, 0);
 		}
 
 		#[test]

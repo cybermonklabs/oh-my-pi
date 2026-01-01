@@ -7031,7 +7031,7 @@ describe("AgentSession retry fallback", () => {
 		expect(getLastAssistantMessage(session).content).toEqual([{ type: "text", text: "clean" }]);
 		// session_stop hooks must fire after each settled turn — including the
 		// refusal turn (regression: prior to PR #3594's review fix, the refusal
-		// branch short-circuited before `#emitSessionStopEvent`).
+		// branch short-circuited before `AgentSession.emitSessionStopEvent`).
 		expect(sessionStopCalls).toEqual([1, 2]);
 		expect(sessionStopLastAssistantMessages[0]?.stopReason).toBe("error");
 		expect(sessionStopLastAssistantMessages[0]?.stopDetails).toEqual({

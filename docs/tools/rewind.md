@@ -48,7 +48,7 @@ The returned tool result is not the final rewind. `AgentSession` waits until `tu
 3. It trims `params.report`; if empty, it throws `ToolError("Report cannot be empty.")`.
 4. It returns a `toolResult()` with `details.report` and `details.rewound = true`.
 5. On the successful rewind tool result, `AgentSession` extracts the report from `details.report` or the first text content block and stores it in `#pendingRewindReport`.
-6. At `turn_end`, `#extractRewindReport()` finds the pending or successful rewind result and calls `#applyRewind()`.
+6. At `turn_end`, `AgentSession.extractRewindReport()` finds the pending or successful rewind result and calls `#applyRewind()`.
 7. `#applyRewind()` first calls `sessionManager.branchWithSummary(checkpointEntryId, report, { startedAt })`, recording a `branch_summary` at the checkpoint branch point. If that entry no longer resolves, it logs a warning and branches from root instead.
 8. It appends a hidden persisted `rewind-report` custom message. Its content is rendered from `prompts/system/rewind-report.md`, which tells the next turn that the checkpoint completed, not to call `rewind` again, and includes the report; details contain `{ report, startedAt, rewoundAt }`.
 9. It reparents completed sibling tool calls and results from the same assistant batch onto the retained branch (excluding `rewind`, including write-device dispatches). It sets `#lastCompletedRewind`, rebuilds display/LLM context, and replaces the active messages. Earlier exploration and the successful rewind tool result are absent from the next provider call; completed sibling work remains visible and persists across resume.
