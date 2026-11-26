@@ -16,6 +16,8 @@
 - Fixed outdated intelligence scores and missing output speeds in the bundled catalog, such as Claude Fable 5.1 on OpenRouter and Vercel AI Gateway.
 - Fixed catalog refreshes that briefly hid available models and caused "Unknown model" errors. Codex models now stay available when ChatGPT's model list is slow or fails. Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).
 
+- Fixed Google model discovery ignoring the provider's configured `baseUrl` and sending the key in the URL; a built-in provider pointed away from its own endpoint now keeps its discovered roster within its own model families, cached apart from the vendor endpoint's.
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
