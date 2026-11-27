@@ -9908,4 +9908,28 @@ mod tests {
 			);
 		}
 	}
+
+	#[test]
+	fn l_lists_the_bytes_of_a_character_in_octal() {
+		// As in GNU sed 4.9, in the C and the C.UTF-8 locale alike, `l` lists
+		// each byte of a character of several bytes as an octal escape, and a
+		// newline of the pattern space as `\n`. Folding parts the escapes but
+		// splits none, and a width of 0 folds nothing.
+		for (args, stdin, expected) in [
+			(&["-n", "l"][..], "café ok\n", "caf\\303\\251 ok$\n"),
+			(&["-n", "l"], "\u{1f980}\n", "\\360\\237\\246\\200$\n"),
+			(&["-n", "l 5"], "café ok\n", "caf\\\n\\303\\\n\\251\\\n ok$\n"),
+			(&["-n", "l 0"], "café\n", "caf\\303\\251$\n"),
+			(&["-n", "N;l"], "x\ny\n", "x\\ny$\n"),
+			(&["-n", "l"], "a\tb\\\x01\x7f\n", "a\\tb\\\\\\001\\177$\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
+			assert_eq!(
+				(code, capture.out().as_str()),
+				(0, expected),
+				"{args:?}: {}",
+				capture.err()
+			);
+		}
+	}
 }
