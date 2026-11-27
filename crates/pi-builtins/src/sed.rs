@@ -8331,7 +8331,11 @@ fn flush_appends(output: &mut OutputBuffer, context: &mut ProcessingContext) -> 
 	Ok(())
 }
 
-/// List the passed pattern space in unambiguous form.
+/// List the passed pattern space in unambiguous form. As GNU sed does, in the
+/// C and the C.UTF-8 locale alike, each byte that is not printable ASCII is an
+/// escape: a character of several bytes is the octal escape of each (`é` is
+/// `\303\251`), and a newline of the pattern space is `\n`. A `max_width` of 0
+/// folds nothing.
 fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize) -> SedResult<()> {
 	// Special case for an empty pattern space
 	if line.is_empty() {
@@ -8341,36 +8345,27 @@ fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize) -> SedResul
 		return Ok(());
 	}
 
-	let line = line.as_str()?;
 	let mut buff = String::new();
 	let mut line_width = 0;
 
-	for ch in line.chars() {
-		if ch == '\n' {
-			buff.push_str("$\n");
-			output.write_str(&buff)?;
-			line_width = 0;
-			continue;
-		}
-
+	for &byte in line.as_bytes() {
 		let mut char_buff = [0u8; 1];
-		let out_str: Cow<str> = match ch {
-			'\x07' => Cow::Borrowed(r"\a"),
-			'\x08' => Cow::Borrowed(r"\b"),
-			'\x0b' => Cow::Borrowed(r"\v"),
-			'\x0c' => Cow::Borrowed(r"\f"),
-			'\\' => Cow::Borrowed(r"\\"),
-			'\r' => Cow::Borrowed(r"\r"),
-			'\t' => Cow::Borrowed(r"\t"),
-			c if c.is_ascii_control() => Cow::Owned(format!("\\{:03o}", ch as u8)),
-			c if c == ' ' || c.is_ascii_graphic() => Cow::Borrowed(ch.encode_utf8(&mut char_buff)),
-			c if (c as u32) <= 0xffff => Cow::Owned(format!("\\u{:04X}", c as u32)),
-			_ => Cow::Owned(format!("\\U{:08X}", ch as u32)),
+		let out_str: Cow<str> = match byte {
+			b'\x07' => Cow::Borrowed(r"\a"),
+			b'\x08' => Cow::Borrowed(r"\b"),
+			b'\x0b' => Cow::Borrowed(r"\v"),
+			b'\x0c' => Cow::Borrowed(r"\f"),
+			b'\n' => Cow::Borrowed(r"\n"),
+			b'\\' => Cow::Borrowed(r"\\"),
+			b'\r' => Cow::Borrowed(r"\r"),
+			b'\t' => Cow::Borrowed(r"\t"),
+			b' '..=b'~' => Cow::Borrowed(char::from(byte).encode_utf8(&mut char_buff)),
+			_ => Cow::Owned(format!("\\{byte:03o}")),
 		};
 
 		// See if folding is required before adding out_str and terminator.
 		let out_len = out_str.len();
-		if line_width + out_len + 1 > max_width {
+		if max_width > 0 && line_width + out_len + 1 > max_width {
 			buff.push_str("\\\n");
 			output.write_str(&buff)?;
 			line_width = 0;
@@ -8380,10 +8375,8 @@ fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize) -> SedResul
 		line_width += out_len;
 	}
 
-	if !buff.is_empty() {
-		buff.push_str("$\n");
-		output.write_str(buff)?;
-	}
+	buff.push_str("$\n");
+	output.write_str(buff)?;
 	Ok(())
 }
 
