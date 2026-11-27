@@ -4027,5 +4027,58 @@ mod tests {
 		let (code, out, err) = run(&["-Eo", "{1}"], input).await;
 		assert_eq!((code, out.as_str()), (0, "1}\n"), "{err}");
 	}
+
+	/// Runs `grep` with `args` on `stdin` in the shell locale `locale`
+	/// (`LC_ALL`), returning its exit status and the bytes of its stdout.
+	async fn run_in_locale(args: &[&str], stdin: &[u8], locale: &str) -> (i32, Vec<u8>) {
+		let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+		host.set_test_var("LC_ALL", locale);
+		let code = run_parsed(args, &mut host).await;
+		(code, capture.stdout())
+	}
+
+	/// In the C locale each byte is a character, so on a line that is not
+	/// UTF-8 `.`, a bracket expression, `-w`'s word edges, `-P` and the
+	/// longest match `-o` prints read the bytes 0xE9 and 0xC3 one character
+	/// each, and `[^\351]` holds every byte but 0xE9. Failure mode: such a
+	/// line was read as UTF-8, where neither byte is a character, so `f.o`
+	/// skipped `f\xe9o`, `-w caf` found `caf` inside a word, `-P` matched
+	/// nothing there, `-o -e f -e f.o` printed `f`, and `-c '[^\351]'` did not
+	/// count all five lines. Each expectation is GNU grep 3.11's stdout under
+	/// `LC_ALL=C`.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_c_locale_reads_a_line_that_is_not_utf8_a_byte_to_a_character() {
+		let input = b"caf\xe9 foo\nx\xc3(y foo\nplain foo bar\ncafe\nf\xe9o\n";
+		for (args, expected) in [
+			(&["-o", "f.o"][..], &b"foo\nfoo\nfoo\nf\xe9o\n"[..]),
+			(&["caf."], b"caf\xe9 foo\ncafe\n"),
+			(&["-n", "x.("], b"2:x\xc3(y foo\n"),
+			(&["-i", "X.(Y"], b"x\xc3(y foo\n"),
+			(&["-v", "[^a-z ]"], b"plain foo bar\ncafe\n"),
+			(&["-c", r"^.\{8\}$"], b"2\n"),
+			(&["-oE", "caf|x."], b"caf\nx\xc3\ncaf\n"),
+			(&["-o", "-e", "f", "-e", "f.o"], b"f\nfoo\nfoo\nfoo\nf\nf\xe9o\n"),
+			(&["-w", "caf"], b"caf\xe9 foo\n"),
+			(&["-ow", "f.o"], b"foo\nfoo\nfoo\nf\xe9o\n"),
+			(&["-P", "caf."], b"caf\xe9 foo\ncafe\n"),
+			(&["-cP", r"x.\("], b"1\n"),
+		] {
+			assert_eq!(
+				run_in_locale(args, input, "C").await,
+				(0, expected.to_vec()),
+				"grep {args:?}"
+			);
+		}
+		#[cfg(unix)]
+		{
+			use std::os::unix::ffi::OsStrExt as _;
+
+			let argv = [OsStr::new("grep"), OsStr::new("-c"), OsStr::from_bytes(b"[^\xe9]")];
+			let (cwd, vars) = (std::env::temp_dir(), [("LC_ALL", "C")]);
+			let lines = b"caf\xe9\nab\xffc\nok\nx\xc3(y\n\xff\xfe\n";
+			let (code, out, _) = crate::host::run_extra_bytes(&argv, lines, &cwd, &vars).await;
+			assert_eq!((code, out.as_slice()), (0, &b"5\n"[..]), "grep -c [^\\xe9]");
+		}
+	}
 }
 
