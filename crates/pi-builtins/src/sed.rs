@@ -9925,4 +9925,35 @@ mod tests {
 			);
 		}
 	}
+
+	#[test]
+	fn a_last_line_without_a_newline_keeps_lacking_it() {
+		// GNU sed 4.9 writes the newline a line lacks only before more output
+		// to the same stream. `nb` and `nd` hold `a\nb` and `c\nd`, each
+		// without its last newline.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("nb"), "a\nb").unwrap();
+		std::fs::write(dir.path().join("nd"), "c\nd").unwrap();
+		std::fs::write(dir.path().join("f"), "x\n").unwrap();
+		for (args, stdin, expected) in [
+			// A `w /dev/stdout` file lacks a newline of its own, apart from the
+			// one sed's output lacks, and that one comes before the first line
+			// of the next file.
+			(&["w /dev/stdout"][..], "a\nb", "a\na\nbb"),
+			(&["p;w /dev/stdout"], "a", "aa\na"),
+			(&["w /dev/stdout", "nb", "nd"], "", "a\na\nbb\nc\n\nc\ndd"),
+			// `0r` writes its file before the newline `nb` lacks.
+			(&["-s", "0r f", "nb", "nd"], "", "x\na\nbx\n\nc\nd"),
+			// `r` ends the line before its file, also after `N` with no next
+			// line, and for a file it cannot read.
+			(&["-e", "1r f", "-e", "N"], "a", "a\nx\n"),
+			(&["r nonexistent"], "a", "a\n"),
+			// `Q` writes no newline the line before it lacks.
+			(&["3Q", "nb", "f"], "", "a\nb"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+	}
 }
