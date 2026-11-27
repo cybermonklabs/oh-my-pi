@@ -5668,6 +5668,19 @@ impl OutputBuffer {
 		self.write_chunk(&IOChunk::from_content(IOChunkContent::new_owned(s, has_newline)))
 	}
 
+	/// Write `bytes` as they are, leaving the newline the output lacks
+	/// pending: a `w /dev/stdout` file keeps a missing newline of its own,
+	/// as GNU sed's does.
+	pub fn write_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
+		#[cfg(unix)]
+		self.flush_slice(WriteRange::Complete)?;
+		self.out.write_all(bytes)?;
+		if bytes.contains(&b'\n') {
+			self.flush_completed_line()?;
+		}
+		Ok(())
+	}
+
 	/// Copy the specified file, opened through `fs`, to the output.
 	pub fn copy_file(&mut self, fs: &BlockingFs, path: &Path) -> io::Result<()> {
 		// Flush snapshot writes, if any.
@@ -7494,7 +7507,8 @@ impl InPlace {
 	/// to the context settings.
 	fn begin_resolved(&mut self, file_name: &Path) -> SedResult<&mut OutputBuffer> {
 		if !self.in_place {
-			self.output = stdout_output(&self.stdout, self.stdout_is_file);
+			// One stdout for every input file: it carries the newline a file's
+			// last line lacks to the next line written, as GNU sed does.
 			return Ok(&mut self.output);
 		}
 
@@ -7787,9 +7801,12 @@ enum Target {
 /// Writer that tracks its file name for better error messages
 pub struct NamedWriter {
 	/// The file name as the script spelled it.
-	pub path: PathBuf,
-	target:   Target,
-	location: ScriptLocation,
+	pub path:        PathBuf,
+	target:          Target,
+	location:        ScriptLocation,
+	/// The last line written lacked its newline, which GNU sed writes only
+	/// before the next line written to the same file.
+	missing_newline: bool,
 }
 
 impl NamedWriter {
@@ -7820,28 +7837,47 @@ impl NamedWriter {
 			},
 		};
 
-		let writer = Rc::new(RefCell::new(NamedWriter { path, target, location }));
+		let writer =
+			Rc::new(RefCell::new(NamedWriter { path, target, location, missing_newline: false }));
 
 		FLUSH_LIST.with(|list| list.borrow_mut().push(Rc::clone(&writer)));
 		Ok(writer)
 	}
 
-	/// Write a line to the file with a newline, returning descriptive errors.
+	/// Write a line to the file, with a newline if `has_newline`, returning
+	/// descriptive errors.
 	///
 	/// `output` is sed's current output: stdout, or the temporary file under
 	/// `-i`, in which case `/dev/stdout` still means the real stdout.
 	pub fn write_line(
 		&mut self,
 		line: &str,
+		has_newline: bool,
 		output: &mut OutputBuffer,
 		in_place: bool,
 		host: &mut Host,
 	) -> SedResult<()> {
+		let line = line.as_bytes();
+		let missing_newline = std::mem::replace(&mut self.missing_newline, !has_newline);
 		let result = match &mut self.target {
-			Target::File(writer) => writeln!(writer, "{line}"),
-			Target::Stdout if in_place => writeln!(host.stdout, "{line}"),
-			Target::Stdout => output.write_str(format!("{line}\n")),
-			Target::Stderr => writeln!(host.stderr, "{line}"),
+			Target::File(writer) => {
+				write_line_to(|bytes| writer.write_all(bytes), line, missing_newline, has_newline)
+			},
+			Target::Stdout if in_place => write_line_to(
+				|bytes| host.stdout.write_all(bytes),
+				line,
+				missing_newline,
+				has_newline,
+			),
+			Target::Stdout => {
+				write_line_to(|bytes| output.write_raw(bytes), line, missing_newline, has_newline)
+			},
+			Target::Stderr => write_line_to(
+				|bytes| host.stderr.write_all(bytes),
+				line,
+				missing_newline,
+				has_newline,
+			),
 			Target::Closed => Err(std::io::Error::other("file already closed")),
 		};
 		result.map_err(|e| {
@@ -7870,6 +7906,24 @@ impl NamedWriter {
 			.unwrap_err()
 		})
 	}
+}
+
+/// Write `line` after the newline the previous line lacked, if it did, and
+/// with its own newline if it has one.
+fn write_line_to(
+	mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
+	line: &[u8],
+	missing_newline: bool,
+	has_newline: bool,
+) -> std::io::Result<()> {
+	if missing_newline {
+		write(b"\n")?;
+	}
+	write(line)?;
+	if has_newline {
+		write(b"\n")?;
+	}
+	Ok(())
 }
 
 /// Flush buffered content to the files and close them, returning
@@ -8284,7 +8338,9 @@ fn substitute(
 
 		// Write to file if needed.
 		if let Some(writer) = &sub.write_file {
-			writer.borrow_mut().write_line(pattern.as_str()?, output, context.in_place, host)?;
+			let has_newline = pattern.is_newline_terminated();
+			let mut writer = writer.borrow_mut();
+			writer.write_line(pattern.as_str()?, has_newline, output, context.in_place, host)?;
 		}
 		context.substitution_made = true;
 	}
@@ -8323,6 +8379,9 @@ fn flush_appends(output: &mut OutputBuffer, context: &mut ProcessingContext) -> 
 				output.write_str(&**text)?;
 			},
 			AppendElement::Path(path) => {
+				// The newline the output lacks comes first, also for a file
+				// that cannot be read.
+				output.flush_pending_newline()?;
 				output.copy_file(context.paths.fs(), path)?;
 			},
 		}
@@ -8548,6 +8607,12 @@ fn process_file(
 					break;
 				},
 				'N' => {
+					// With no next line GNU sed ends the script: the pattern
+					// space is printed as it is, then the text `a` or `r`
+					// queued.
+					if reader.last_line()? && (context.last_file || context.separate) {
+						break;
+					}
 					flush_appends(output, context)?;
 					// Append to pattern `\n` and the next line
 					// Rather than reading input here, which would result
@@ -8579,11 +8644,11 @@ fn process_file(
 					break;
 				},
 				'Q' => {
-					// Quit immediatelly.
+					// Quit at once: no pattern space, no text `a` or `r`
+					// queued, and no newline the last line written lacks.
 					host.fail(*extract_variant!(command, Number) as i32);
 					context.stop_processing = true;
-					context.quiet = true;
-					break;
+					break 'lines;
 				},
 				'r' => {
 					// Copy the file to standard output at a later point.
@@ -8612,7 +8677,9 @@ fn process_file(
 				'w' => {
 					// Append the pattern space to the specified file.
 					let writer = extract_variant!(command, NamedWriter);
-					writer.borrow_mut().write_line(pattern.as_str()?, output, context.in_place, host)?;
+					let has_newline = pattern.is_newline_terminated();
+					let mut writer = writer.borrow_mut();
+					writer.write_line(pattern.as_str()?, has_newline, output, context.in_place, host)?;
 				},
 				'x' => {
 					// Exchange the contents of the pattern and hold spaces.
@@ -8655,21 +8722,9 @@ fn process_file(
 		flush_appends(output, context)?;
 
 		if context.stop_processing {
+			// `q` ends the last line written, as GNU sed does.
 			output.flush_pending_newline()?;
 			break;
-		}
-	}
-
-	// Handle any N command remains.
-	if context.separate
-		&& !context.quiet
-		&& let Some(action) = context.input_action.take()
-	{
-		let mut pending = action.prepend;
-		pending.push('\n');
-		output.write_str(pending)?;
-		if context.unbuffered {
-			output.flush()?;
 		}
 	}
 
