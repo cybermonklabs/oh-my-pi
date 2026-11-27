@@ -944,7 +944,7 @@ fn a_locale_utility_that_misbehaves_is_reported() {
 		("diagnostic-first", "printf 'warning: alien\\nUTF-8\\n'\n", "where one codeset was due"),
 		("nul", "printf 'UTF-8\\000junk\\n'\n", "where one codeset was due"),
 		("flood", "dd if=/dev/zero bs=1024 count=4096 2>/dev/null | tr '\\\\0' 'X'\n", "wrote more than"),
-		("closes-and-lingers", "printf 'UTF-8\\n'\nexec 1>&-\nsleep 30\n", "was ended before it finished"),
+		("closes-and-lingers", "printf 'UTF-8\\n'\nexec 1>&-\nsleep 30\n", "it made no progress for 5 s"),
 	];
 	for (name, body, expected) in cases {
 		let program = dir.path().join(name);
@@ -958,6 +958,53 @@ fn a_locale_utility_that_misbehaves_is_reported() {
 			_ => panic!("{name}: {answer:?}"),
 		}
 	}
+}
+
+/// A utility that is still working when the stall bound has passed is
+/// answered: the bound counts only time in which the utility's group makes
+/// no progress. Under load a query whose utility finishes can take well over
+/// 5 s (10.2 s measured in the pi-builtins test binary beside 64 busy loops,
+/// the utility itself using 1 to 18 ms of CPU and waiting in a runqueue and
+/// in ext4's journal), and the 5 s wall-clock bound this replaced ended it.
+/// This utility runs a loop for 7 s of wall clock, then answers.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_utility_still_working_after_the_stall_bound_is_answered() {
+	let dir = tempfile::tempdir().unwrap();
+	let program = dir.path().join("slow");
+	crate::testprog::write(
+		&program,
+		"#!/bin/bash\nend=$((SECONDS + 7))\nwhile ((SECONDS < end)); do :; done\nprintf 'ISO-8859-1\\n'\n",
+	);
+	let env = |_: &str| None;
+	let answer = crate::locale::codeset_from_utility_for_test(&program, "C.UTF-8", &env);
+	assert!(
+		matches!(&answer, crate::locale::Codeset::Loaded(codeset) if codeset == "ISO-8859-1"),
+		"{answer:?}"
+	);
+}
+
+/// The work may be in a process the utility no longer has as a child: here
+/// the utility starts a grandchild that works for 7 s and the child between
+/// them exits at once, so the grandchild is reparented and only the process
+/// group still holds it. The utility sleeps meanwhile and answers after it.
+/// Reading the utility's children alone calls that group quiet and ends the
+/// query at the stall bound; reading the group sees the grandchild run.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_utility_whose_work_moved_out_of_its_children_is_answered() {
+	let dir = tempfile::tempdir().unwrap();
+	let program = dir.path().join("reparented");
+	crate::testprog::write(
+		&program,
+		"#!/bin/bash\n( ( end=$((SECONDS + 7)); while ((SECONDS < end)); do :; done ) & ) \nsleep 8\nprintf 'ISO-8859-1\\n'\n",
+	);
+	let env = |_: &str| None;
+	let answer = crate::locale::codeset_from_utility_for_test(&program, "C.UTF-8", &env);
+	assert!(
+		matches!(&answer, crate::locale::Codeset::Loaded(codeset) if codeset == "ISO-8859-1"),
+		"{answer:?}"
+	);
 }
 
 /// A child forked while the utility is written, as another test's thread
