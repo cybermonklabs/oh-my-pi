@@ -10208,4 +10208,47 @@ mod tests {
 			assert_eq!(std::fs::read_to_string(dir.path().join("f2")).unwrap(), second, "{script}");
 		}
 	}
+
+	#[test]
+	fn an_empty_match_inside_a_character_steps_one_byte() {
+		// GNU sed 4.9 searches a pattern a byte at a time unless it is read without
+		// case or holds a word anchor, `\w`, `\s` or a bracket expression with a
+		// class, a range, a negation or a character outside ASCII. After an empty
+		// match such a search steps one byte, so an empty match falls inside a
+		// character too; each expectation is GNU's output in C.UTF-8.
+		for (args, stdin, expected) in [
+			(&["s/x*/-/g"][..], "café\n", &b"-c-a-f-\xc3-\xa9-\n"[..]),
+			(&["s/ */_/g"], "café au\n", b"_c_a_f_\xc3_\xa9_a_u_\n"),
+			(&[r"s/\(x*\)/<\1>/g"], "café\n", b"<>c<>a<>f<>\xc3<>\xa9<>\n"),
+			// Beside a back-reference: the fifth match is the one inside the `é`.
+			(&[r"s/\(x*\)\1/-/g"], "café\n", b"-c-a-f-\xc3-\xa9-\n"),
+			(&[r"s/\(x*\)\1/-/5"], "café\n", b"caf\xc3-\xa9\n"),
+			// The fourth match follows the `a`; the line is UTF-8 again for `.`.
+			(&["s/x*/-/4;s/./X/g"], "éa\n", b"XXX\n"),
+			// A list of ASCII characters is searched a byte at a time, and so is a
+			// class repeated zero times, which glibc drops before it decides.
+			(&["s/[x]*/-/g"], "éa\n", b"-\xc3-\xa9-a-\n"),
+			(&["s/[a-]*/-/g"], "éa\n", b"-\xc3-\xa9-\n"),
+			(&[r"s/[[:alpha:]]\{0\}/-/g"], "éa\n", b"-\xc3-\xa9-a-\n"),
+			(&["-E", r"s/\w{0}/-/g"], "éa\n", b"-\xc3-\xa9-a-\n"),
+			// A range or the `I` flag makes the search go a character at a time, and an
+			// anchored pattern has no empty match inside a character.
+			(&["s/[a-z]*/-/g"], "éa\n", "-é-\n".as_bytes()),
+			(&["s/x*/-/Ig"], "éa\n", "-é-a-\n".as_bytes()),
+			(&[r"s/^\(x\)*\1*/-/g"], "é\n", "-é\n".as_bytes()),
+			// An alternation or a repeated group steps a whole character: there the
+			// engines' first match can differ from GNU's longest, and a step of one
+			// byte would count a match GNU never reaches.
+			(&[r"s/x*\|a/-/4;t;s/^/no:/"], "éa\n", "no:éa\n".as_bytes()),
+			(&["-E", "s/a*|b/-/4"], "éb\n", "éb\n".as_bytes()),
+			(&[r"s/ab\|abc\|x*/-/4;t;s/^/no:/"], "éabc\n", "no:éabc\n".as_bytes()),
+			(&[r"s/\(a*\)\(ab\)\{0,1\}/-/4;t;s/^/no:/"], "éaab\n", "no:éaab\n".as_bytes()),
+			(&[r"s/\(\)\(x*\|a\)\1/-/4;t;s/^/no:/"], "éa\n", "no:éa\n".as_bytes()),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
+			assert_eq!(code, 0, "{args:?}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected, "{args:?}");
+			assert_eq!(capture.err(), "", "{args:?}");
+		}
+	}
 }
