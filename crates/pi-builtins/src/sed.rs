@@ -11806,4 +11806,81 @@ mod tests {
 			assert_eq!((code, capture.out().as_str(), capture.err()), (1, "", err), "{args:?}");
 		}
 	}
+
+	const SEQ3: &str = "1\n2\n3\n";
+	const SEQ5: &str = "1\n2\n3\n4\n5\n";
+	const SEQ10: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+
+	#[test]
+	fn step_addresses_answer_or_refuse_as_gnu() {
+		// GNU sed 4.9 reads `first~step` as one address, which it tests on
+		// each line, and no digits after the `~` of `first~` as 0: `first~` is
+		// the line `first`.
+		for (args, input, expected, status) in [
+			// `0~` is line 0, which a regex may end.
+			(&["-n", "0~,/2/p"][..], SEQ5, "1\n2\n", 0),
+			(&["-n", "1d;1~2p"], SEQ5, "3\n5\n", 0),
+			(&["-n", "2~3,+1p"], SEQ10, "2\n3\n5\n6\n8\n9\n", 0),
+			(&["-n", "0~4,5p"], SEQ10, "4\n5\n8\n", 0),
+			// One address, which `Q` takes, and on which `c` writes its text
+			// at each line.
+			(&["-n", "1~2Q 5"], SEQ3, "", 5),
+			(&["-n", "1~2c foo"], SEQ3, "foo\nfoo\n", 0),
+			(&["1~2!c foo"], SEQ3, "1\nfoo\n3\n", 0),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, input, "/");
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (status, expected), "{args:?}: {}", capture.err());
+		}
+		// What GNU refuses is refused with GNU's message, and nothing runs: a
+		// `~` after an address that is no line number, which is a command;
+		// line 0 alone; a `,` with no address after it; `--posix`'s `l` with
+		// two addresses.
+		for (args, input, message) in [
+			(&["-n", "$~2p"][..], SEQ5, "char 2: unknown command: `~'"),
+			(&["-n", "$~p"], SEQ5, "char 2: unknown command: `~'"),
+			(&["-n", "/1/~p"], SEQ5, "char 4: unknown command: `~'"),
+			(&["-n", "/1/I~p"], SEQ5, "char 5: unknown command: `~'"),
+			(&["-n", "/1/~2p"], SEQ5, "char 4: unknown command: `~'"),
+			(&["/a/~2p"], "a\n", "char 4: unknown command: `~'"),
+			(&["-n", "0~p"], SEQ5, "char 3: invalid usage of line address 0"),
+			(&["-n", "0~,p"], SEQ5, "char 4: unexpected `,'"),
+			(&["--posix", "-n", "1,2l"], SEQ3, "char 4: command only uses one address"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, input, "/");
+			assert_eq!(
+				(code, capture.out().as_str(), capture.err()),
+				(1, "", format!("sed: -e expression #1, {message}\n")),
+				"{args:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn ranges_end_as_gnu_ends_them() {
+		// As GNU sed 4.9 does: a range whose first address is a line number
+		// starts on the first line at or past it that the command sees, once;
+		// one that ends at a line number the command passed ends unselected,
+		// and an `addr,+N` or `addr,~N` past such a line ends selected; `c`
+		// writes its text where the range ends, and not where the input ends
+		// inside it.
+		for (args, input, expected) in [
+			(&[r"3,4c\X"][..], SEQ5, "1\n2\nX\n5\n"),
+			(&[r"1,+0d;3,4c\X"], SEQ5, "2\nX\n5\n"),
+			(&[r"3,10c\X"], SEQ5, "1\n2\n"),
+			(&[r"2,+1c\X"], SEQ5, "1\nX\n4\n5\n"),
+			(&[r"2,3!c\X"], SEQ5, "X\n2\n3\nX\nX\n"),
+			(&[r"3d;2,4c\X"], SEQ5, "1\nX\n5\n"),
+			(&["-n", "3d;2,+1p"], SEQ10, "2\n4\n"),
+			(&["-n", "4d;2,~4p"], SEQ10, "2\n3\n5\n"),
+			(&["-n", "$!N;3,5p"], SEQ10, "3\n4\n"),
+			(&["-n", "$!N;3,~4p"], SEQ10, "3\n4\n5\n6\n7\n8\n"),
+			(&[r"$!N;3,5c\X"], SEQ10, "1\n2\n5\n6\n7\n8\n9\n10\n"),
+			(&["-n", "2d;2,3p"], SEQ10, "3\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, input, "/");
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+	}
 }
