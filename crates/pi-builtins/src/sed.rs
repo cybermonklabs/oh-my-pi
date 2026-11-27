@@ -10616,4 +10616,35 @@ mod tests {
 			assert_eq!(capture.stdout(), expected, "{locale} {script}");
 		}
 	}
+
+	#[test]
+	fn case_conversion_maps_one_character_to_one() {
+		// GNU sed 4.9's `\U`, `\L`, `\u` and `\l` map each character to one in
+		// a UTF-8 locale, by Unicode's simple case mappings: `ß` and `ﬁ` have
+		// no one-character upper case and stay.
+		for (script, input, expected) in [
+			(r"s/a./\U&/", "abc\n", "ABc\n"),
+			(r"s/.*/\U&/", "straße\n", "STRAßE\n"),
+			(r"s/.*/\U&/", "\u{fb01}\n", "\u{fb01}\n"),
+			(r"s/.*/\u&/", "ß\n", "ß\n"),
+			(r"s/.*/\L&/", "STRASSE\n", "strasse\n"),
+			(r"s/.*/\L&/", "\u{130}\n", "i\n"),
+			(r"s/.*/\l&/", "\u{130}X\n", "iX\n"),
+			(r"s/.*/\U&/", "\u{1fb3}\n", "\u{1fbc}\n"),
+			(r"s/.*/\u&/", "\u{1fb3}x\n", "\u{1fbc}x\n"),
+			(r"s/ *//g;s/.*/\U&/", "café au lait\n", "CAFÉAULAIT\n"),
+			// `\u` and `\l` change the next character alone, past an empty
+			// group; `\U` and `\L` run on, up to `\E`.
+			(r"s/.*/\L\u&/", "hello world\n", "Hello world\n"),
+			(r"s/a/\Ufoo\lBAR/", "ab\n", "FOObARb\n"),
+			(r"s/\(\)\(H\)/\l\1\2/", "HELLO\n", "hELLO\n"),
+			(r"s/\(a\)\(b\)/\U\1\E\2/", "ab\n", "Ab\n"),
+			// An escaped delimiter is the delimiter.
+			(r"sUaU\UU", "aU\n", "UU\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&[script], input, "/");
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{script}: {}", capture.err());
+		}
+	}
 }
