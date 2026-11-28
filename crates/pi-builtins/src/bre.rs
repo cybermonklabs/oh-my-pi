@@ -102,7 +102,6 @@ impl BreError {
 }
 
 /// glibc's `RE_DUP_MAX`, the largest count an interval may hold.
-#[cfg(feature = "util.grep")]
 const RE_DUP_MAX: u32 = 0x7fff;
 
 /// An ERE interval, as glibc's `parse_dup_op` reads the text after its `{`.
@@ -237,7 +236,13 @@ pub(crate) fn bre_to_ere(
 	// ordinary character. Keyed off `has_atom` alone, both carets became
 	// zero-width anchors and every line matched.
 	let mut anchored = false;
+	// Whether the last token was `` \` `` or `\'` kept as the escaped
+	// character before an interval (see `repetition_follows`). Its interval
+	// without a least count is then written `{0,n}`, as the release before G7
+	// wrote it: the engines take no `{,n}`.
+	let mut escape_kept = false;
 	while let Some(c) = chars.next() {
+		let after_kept_escape = std::mem::take(&mut escape_kept);
 		if c == '\\' {
 			match chars.peek() {
 				Some('(') => {
@@ -300,6 +305,10 @@ pub(crate) fn bre_to_ere(
 					// it does anywhere else.
 					if !closes_interval(&chars) {
 						continue;
+					}
+					// A least count of 0 after a kept escape (see `escape_kept`).
+					if after_kept_escape && matches!(chars.peek(), Some(',' | '\\')) {
+						result.push('0');
 					}
 					// The interval as written, up to its `\}`, so that no escape
 					// in it but `\,` turns into part of a count.
@@ -369,10 +378,11 @@ pub(crate) fn bre_to_ere(
 				// these escapes were read (see `repetition_follows`).
 				Some(&next @ ('`' | '\'')) => {
 					chars.next();
-					if repetition_follows(&chars) {
+					if repetition_follows(&chars, has_atom) {
 						result.push('\\');
 						result.push(next);
 						has_atom = true;
+						escape_kept = true;
 					} else {
 						result.push_str(haystack.text_anchor(next == '\''));
 						has_atom = false;
@@ -502,7 +512,8 @@ fn ends_branch(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
 }
 
 /// Whether a BRE repetition operator comes next: `*`, `\?`, `\+` or an
-/// interval `\{…\}` (see [`opens_interval`]).
+/// interval `\{…\}` (see [`opens_interval`]). After an atom (`has_atom`)
+/// `\{,n\}` and `\{,\}` are intervals too, as GNU reads them.
 ///
 /// After `` \` `` or `\'` GNU's answer depends on which of its matchers
 /// decides: its dfa repeats the anchor, while glibc's regex reads the
@@ -510,13 +521,13 @@ fn ends_branch(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
 /// pattern list choose the matcher, and for sed the command does. So such an
 /// operator repeats the escaped character, as it did before these escapes
 /// were read as anchors, in every utility and for every caller.
-fn repetition_follows(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+fn repetition_follows(chars: &std::iter::Peekable<std::str::Chars<'_>>, has_atom: bool) -> bool {
 	let mut rest = chars.clone();
 	match rest.next() {
 		Some('*') => true,
 		Some('\\') => match rest.next() {
 			Some('?' | '+') => true,
-			Some('{') => opens_interval(rest, true),
+			Some('{') => opens_interval(rest, true, has_atom),
 			_ => false,
 		},
 		_ => false,
@@ -525,9 +536,15 @@ fn repetition_follows(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool 
 
 /// Whether an interval follows a `{` (`\{` in a BRE): `{m}`, `{m,}` or
 /// `{m,n}` with m <= n (`\,` for the comma in a BRE), closed by `}` (`\}` in
-/// a BRE). Any other brace after `` \` `` or `\'` is text, as is one without
-/// a least count (`{,n}` or `{,}`): an interval there needs its least count.
-fn opens_interval(mut rest: std::iter::Peekable<std::str::Chars<'_>>, bre: bool) -> bool {
+/// a BRE). After an atom in a BRE (`after_atom`) `{,n}` and `{,}` open one
+/// too, as GNU reads them, while n is at most 32767 ([`RE_DUP_MAX`]); at the
+/// start of a branch an interval needs its least count. Any other brace
+/// after `` \` `` or `\'` is text.
+fn opens_interval(
+	mut rest: std::iter::Peekable<std::str::Chars<'_>>,
+	bre: bool,
+	after_atom: bool,
+) -> bool {
 	fn count(rest: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u32> {
 		let mut value = None;
 		while let Some(digit) = rest.next_if(char::is_ascii_digit) {
@@ -546,7 +563,10 @@ fn opens_interval(mut rest: std::iter::Peekable<std::str::Chars<'_>>, bre: bool)
 	} else {
 		rest.next() == Some('}')
 	};
-	closed && least.is_some() && !matches!((least, most), (Some(l), Some(m)) if l > m)
+	closed
+		&& (least.is_some()
+			|| (after_atom && comma && most.is_none_or(|most| most <= RE_DUP_MAX)))
+		&& !matches!((least, most), (Some(l), Some(m)) if l > m)
 }
 
 /// Whether glibc reads `\c` as `c` itself, as it reads `\d` as `d` and `\x`
@@ -780,7 +800,7 @@ pub(crate) fn ere_to_rust(pattern: &str) -> Result<std::borrow::Cow<'_, str>, Br
 						Some('{') => {
 							let mut rest = chars.clone();
 							rest.next();
-							opens_interval(rest, false)
+							opens_interval(rest, false, false)
 						},
 						_ => false,
 					} =>
@@ -1274,7 +1294,8 @@ mod tests {
 			(&["-c", r"x\'*"], "xa\nb\n", (0, "1\n")),
 			(&["-cE", r"x\`*"], "xa\nb\n", (0, "1\n")),
 			// A brace that opens no interval is text, and before it `` \` ``
-			// and `\'` stay anchors. An interval needs its least count there.
+			// and `\'` stay anchors. At the start of a branch an interval needs
+			// its least count.
 			(&["-nE", r"\`{a"], "{a\n`{a\n", (0, "1:{a\n")),
 			(&["-nE", r"\`{1,2,3}"], "{1,2,3}\n", (0, "1:{1,2,3}\n")),
 			(&["-cE", r"x\'{a"], "x'{a\nx\n", (1, "0\n")),
