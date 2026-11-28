@@ -6267,6 +6267,20 @@ mod tests {
 		assert!(capture.err().is_empty());
 	}
 
+	/// Failure mode: `grep -H a nosuch p 2>&1 | cat` wrote `p:a` before the
+	/// diagnostic GNU grep writes first (stdout and stderr were two buffers,
+	/// delivered stdout first, though both were one pipe), and the diagnostic
+	/// ended in Rust's ` (os error 2)`.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_missing_operand_is_reported_where_it_is_met() {
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("p"), "a\n").unwrap();
+		let argv = ["grep", "-H", "a", "nosuch", "p"];
+		let written = crate::host::run_extra_into_one_pipe(&argv, tree.path(), &[]).await;
+		let gnu = "grep: nosuch: No such file or directory\np:a\n";
+		assert_eq!(written, (2, gnu.to_owned()));
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn byte_offsets_labels_and_nul_separators_are_rendered() {
 		let (code, out, err) = run(&["-bn", "hit"], "no\nhit\n").await;
