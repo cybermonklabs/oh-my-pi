@@ -611,26 +611,62 @@ pub mod matchers {
 		use std::{
 			error::Error,
 			ffi::OsString,
-			io::Write,
+			io::{self, Write},
 			path::{Path, PathBuf},
 			sync::{Mutex, PoisonError},
 		};
 
 		use super::{Matcher, MatcherIO, WalkEntry};
-		use crate::host::{ShellCommand, command_line_too_long, line_bytes};
+		use crate::host::{CommandStatus, Host, ShellCommand, command_line_too_long, line_bytes};
 
-		/// `{}` replacement for `-execdir`: the entry name relative to its parent.
-		fn execdir_arg(path: &Path) -> PathBuf {
+		/// A start point's operand split as GNU find splits it for `-execdir`,
+		/// as written: the directory before its last name (`.` where there is
+		/// none), and that name with any trailing `/`. `None` below the start
+		/// points, and for a root (`/`) or a provider path.
+		fn split_start_point(entry: &WalkEntry) -> Option<(&Path, &str)> {
+			if entry.depth() != 0 || pi_vfs::is_virtual_path(entry.path()) {
+				return None;
+			}
+			let operand = entry.display_path().to_str()?;
+			let trimmed = operand.trim_end_matches('/');
+			if trimmed.is_empty() {
+				return None;
+			}
+			let Some(end) = trimmed.rfind('/') else {
+				return Some((Path::new("."), operand));
+			};
+			// The root, or a Windows drive, keeps its slash.
+			let dir = &operand[..end];
+			let dir = if dir.is_empty() || dir.ends_with(':') { &operand[..=end] } else { dir };
+			Some((Path::new(dir), &operand[end + 1..]))
+		}
+
+		/// `{}` replacement for `-execdir`: the entry name relative to its
+		/// parent; for a start point, its last name as written, with one of any
+		/// trailing slashes (`.` is `./.`, `sub//` is `./sub/`).
+		fn execdir_arg(entry: &WalkEntry) -> PathBuf {
+			if let Some((_, name)) = split_start_point(entry) {
+				let trimmed = name.trim_end_matches('/');
+				let slash = if trimmed.len() < name.len() { "/" } else { "" };
+				return PathBuf::from(format!("./{trimmed}{slash}"));
+			}
+			let path = entry.path();
 			match pi_vfs::file_name(path) {
 				Some(name) => Path::new(".").join(name),
 				None => Path::new(".").join(path),
 			}
 		}
 
-		/// Working directory for running `-execdir` on `path`; `None` keeps the
-		/// current directory. Provider directories are fine: builtins run there,
-		/// and the shell refuses external programs with its own diagnostic.
-		fn execdir_dir(path: &Path) -> Option<&Path> {
+		/// Working directory for running `-execdir` on `entry`; `None` keeps the
+		/// current directory. A start point runs in the directory before its
+		/// last name ([`split_start_point`]), anything else in its parent.
+		/// Provider directories are fine: builtins run there, and the shell
+		/// refuses external programs with its own diagnostic.
+		pub(crate) fn execdir_dir(entry: &WalkEntry) -> Option<&Path> {
+			if let Some((dir, _)) = split_start_point(entry) {
+				return Some(dir);
+			}
+			let path = entry.path();
 			match pi_vfs::parent_path(path) {
 				// Root paths like "/" have no parent.  Run them from the root to match GNU
 				// find.
@@ -638,6 +674,27 @@ pub mod matchers {
 				// Paths like "foo" have a parent of "".  Avoid chdir("").
 				Some(parent) if parent.is_empty() => None,
 				Some(parent) => Some(parent),
+			}
+		}
+
+		/// Whether the command `name` that `-exec` ran succeeded. One that did
+		/// not run, or that a signal killed, is reported as GNU findutils
+		/// reports it, with the quotes of the locale find runs in (`'NAME'` in
+		/// the C locale): `find: ‘nosuch’: No such file or directory`, `find:
+		/// ‘./cmd’ terminated by signal 9`.
+		fn succeeded(host: &mut Host, name: &str, outcome: io::Result<CommandStatus>) -> bool {
+			match outcome {
+				Ok(CommandStatus::Signaled(signal)) => {
+					let name = crate::locale::gnu_quote(crate::locale::ctype_is_utf8_here(host) == Some(true), name);
+					let _ = writeln!(host.stderr, "find: {name} terminated by signal {signal}");
+					false
+				},
+				Ok(status) => status.success(),
+				Err(error) => {
+					let name = crate::locale::gnu_quote(crate::locale::ctype_is_utf8_here(host) == Some(true), name);
+					let _ = writeln!(host.stderr, "find: {name}: {}", crate::host::run_strerror(&error));
+					false
+				},
 			}
 		}
 
@@ -679,7 +736,7 @@ pub mod matchers {
 		impl Matcher for SingleExecMatcher {
 			async fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
 				let path_to_file = if self.exec_in_parent_dir {
-					execdir_arg(file_info.path())
+					execdir_arg(file_info)
 				} else {
 					file_info.display_path().to_path_buf()
 				};
@@ -698,7 +755,7 @@ pub mod matchers {
 				// and status 126: one command cannot be split.
 				let mut command = ShellCommand::new(argv);
 				if self.exec_in_parent_dir
-					&& let Some(dir) = execdir_dir(file_info.path())
+					&& let Some(dir) = execdir_dir(file_info)
 				{
 					command = command.current_dir(dir);
 				}
@@ -710,13 +767,8 @@ pub mod matchers {
 					.lock()
 					.unwrap_or_else(PoisonError::into_inner)
 					.flush();
-				match matcher_io.host().run_command_async(command).await {
-					Ok(status) => status.success(),
-					Err(e) => {
-						failed_to_run(matcher_io, &self.executable, &e);
-						false
-					},
-				}
+				let outcome = matcher_io.host().run_command_async(command).await;
+				succeeded(matcher_io.host(), &self.executable, outcome)
 			}
 
 			fn has_side_effects(&self) -> bool {
@@ -790,44 +842,19 @@ pub mod matchers {
 						.unwrap_or_else(PoisonError::into_inner)
 						.flush();
 					match matcher_io.host().run_command_async(shell_command).await {
-						Ok(status) => {
-							if !status.success() {
-								matcher_io.set_exit_code(1);
-							}
-						},
 						Err(e) if files.len() > 1 && too_long(&e, command, line, matcher_io.host().cwd()) => {
 							let middle = files.start + files.len() / 2;
 							pending.push(middle..files.end);
 							pending.push(files.start..middle);
 						},
-						Err(e) if too_long(&e, command, line, matcher_io.host().cwd()) => {
-							too_long_alone(matcher_io, &self.executable, &e);
-							matcher_io.set_exit_code(1);
-						},
-						Err(e) => {
-							failed_to_run(matcher_io, &self.executable, &e);
-							matcher_io.set_exit_code(1);
+						outcome => {
+							if !succeeded(matcher_io.host(), &self.executable, outcome) {
+								matcher_io.set_exit_code(1);
+							}
 						},
 					}
 				}
 			}
-		}
-
-		/// Reports that the command `executable` could not be started (nothing
-		/// executable has its name): `Failed to run NAME: ERROR`.
-		fn failed_to_run(matcher_io: &mut MatcherIO<'_>, executable: &str, error: &std::io::Error) {
-			let _ = writeln!(&mut matcher_io.host().stderr, "Failed to run {executable}: {error}");
-		}
-
-		/// Reports that the system refused `executable`'s line with one file as
-		/// too long, which no split can help: `find: ‘NAME’: strerror`, with the
-		/// quotes of the locale find runs in (`'NAME'` in the C locale), as GNU's
-		/// find quotes it.
-		fn too_long_alone(matcher_io: &mut MatcherIO<'_>, executable: &str, error: &std::io::Error) {
-			let host = matcher_io.host();
-			let name = crate::locale::gnu_quote(crate::locale::ctype_is_utf8(host), executable);
-			let text = crate::host::run_strerror(error);
-			let _ = writeln!(&mut host.stderr, "find: {name}: {text}");
 		}
 
 		/// Whether `error` is the system refusing `command`'s line of `line`
@@ -842,7 +869,7 @@ pub mod matchers {
 		impl Matcher for MultiExecMatcher {
 			async fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
 				let path_to_file = if self.exec_in_parent_dir {
-					execdir_arg(file_info.path())
+					execdir_arg(file_info)
 				} else {
 					file_info.display_path().to_path_buf()
 				};
@@ -858,7 +885,7 @@ pub mod matchers {
 				};
 				if let Some(mut full) = full {
 					if self.exec_in_parent_dir
-						&& let Some(dir) = execdir_dir(file_info.path())
+						&& let Some(dir) = execdir_dir(file_info)
 					{
 						full.current_dir(dir);
 					}
@@ -1433,17 +1460,23 @@ pub mod matchers {
 
 		use super::{Matcher, MatcherIO, WalkEntry};
 
+		/// The depth of a matcher over `submatchers` (see [`Matcher::depth`]).
+		fn depth_over(submatchers: &[Box<dyn Matcher>]) -> usize {
+			1 + submatchers.iter().map(|matcher| matcher.depth()).max().unwrap_or(0)
+		}
+
 		/// This matcher contains a collection of other matchers. A file only matches
 		/// if it matches ALL the contained sub-matchers. For sub-matchers that have
 		/// side effects, the side effects occur in the same order as the sub-matchers
 		/// were pushed into the collection.
 		pub struct AndMatcher {
 			submatchers: Vec<Box<dyn Matcher>>,
+			depth:       usize,
 		}
 
 		impl AndMatcher {
 			pub fn new(submatchers: Vec<Box<dyn Matcher>>) -> Self {
-				Self { submatchers }
+				Self { depth: depth_over(&submatchers), submatchers }
 			}
 		}
 
@@ -1483,6 +1516,10 @@ pub mod matchers {
 					.submatchers
 					.iter()
 					.any(super::Matcher::has_side_effects)
+			}
+
+			fn depth(&self) -> usize {
+				self.depth
 			}
 
 			async fn finished_dir(&self, dir: &Path, matcher_io: &mut MatcherIO) {
@@ -1528,11 +1565,12 @@ pub mod matchers {
 		/// were pushed into the collection.
 		pub struct OrMatcher {
 			submatchers: Vec<Box<dyn Matcher>>,
+			depth:       usize,
 		}
 
 		impl OrMatcher {
 			pub fn new(submatchers: Vec<Box<dyn Matcher>>) -> Self {
-				Self { submatchers }
+				Self { depth: depth_over(&submatchers), submatchers }
 			}
 		}
 
@@ -1572,6 +1610,10 @@ pub mod matchers {
 					.submatchers
 					.iter()
 					.any(super::Matcher::has_side_effects)
+			}
+
+			fn depth(&self) -> usize {
+				self.depth
 			}
 
 			async fn finished_dir(&self, dir: &Path, matcher_io: &mut MatcherIO) {
@@ -1639,11 +1681,12 @@ pub mod matchers {
 		/// occur in the same order as the sub-matchers were pushed into the collection.
 		pub struct ListMatcher {
 			submatchers: Vec<Box<dyn Matcher>>,
+			depth:       usize,
 		}
 
 		impl ListMatcher {
 			pub fn new(submatchers: Vec<Box<dyn Matcher>>) -> Self {
-				Self { submatchers }
+				Self { depth: depth_over(&submatchers), submatchers }
 			}
 		}
 
@@ -1667,6 +1710,10 @@ pub mod matchers {
 					.submatchers
 					.iter()
 					.any(super::Matcher::has_side_effects)
+			}
+
+			fn depth(&self) -> usize {
+				self.depth
 			}
 
 			async fn finished_dir(&self, dir: &Path, matcher_io: &mut MatcherIO) {
@@ -1781,11 +1828,13 @@ pub mod matchers {
 		/// Matcher that wraps another matcher and inverts matching criteria.
 		pub struct NotMatcher {
 			submatcher: Box<dyn Matcher>,
+			depth:      usize,
 		}
 
 		impl NotMatcher {
 			pub fn new(submatcher: impl Matcher) -> Self {
-				Self { submatcher: submatcher.into_box() }
+				let submatcher = submatcher.into_box();
+				Self { depth: 1 + submatcher.depth(), submatcher }
 			}
 		}
 
@@ -1801,6 +1850,10 @@ pub mod matchers {
 
 			fn has_side_effects(&self) -> bool {
 				self.submatcher.has_side_effects()
+			}
+
+			fn depth(&self) -> usize {
+				self.depth
 			}
 
 			async fn finished_dir(&self, dir: &Path, matcher_io: &mut MatcherIO) {
@@ -4204,6 +4257,13 @@ pub mod matchers {
 			false
 		}
 
+		/// How many matchers deep the tree under this one is, this one
+		/// included. Evaluating a tree and dropping it recurse once a level, so
+		/// the parser refuses one deeper than [`MAX_DEPTH`].
+		fn depth(&self) -> usize {
+			1
+		}
+
 		/// Notification that find is leaving a given directory.
 		async fn finished_dir(&self, _finished_directory: &Path, _matcher_io: &mut MatcherIO) {}
 
@@ -4239,6 +4299,10 @@ pub mod matchers {
 
 		fn has_side_effects(&self) -> bool {
 			(**self).has_side_effects()
+		}
+
+		fn depth(&self) -> usize {
+			(**self).depth()
 		}
 
 		async fn finished_dir(&self, finished_directory: &Path, matcher_io: &mut MatcherIO) {
@@ -4310,7 +4374,7 @@ pub mod matchers {
 		config: &mut Config,
 		host: &mut Host,
 	) -> Result<Box<dyn Matcher>, Box<dyn Error>> {
-		let (_, top_level_matcher) = build_matcher_tree(args, config, 0, false, host).await?;
+		let top_level_matcher = build_matcher_tree(args, config, host).await?;
 
 		// if the matcher doesn't have any side-effects, then we default to printing
 		if !top_level_matcher.has_side_effects() {
@@ -4494,17 +4558,33 @@ pub mod matchers {
 		Ok(file)
 	}
 
-	/// The main "translate command-line args into a matcher" function. Will call
-	/// itself recursively if it encounters an opening bracket. A successful return
-	/// consists of a tuple containing the new index into the args array to use (if
-	/// called recursively) and the resulting matcher.
+	/// The deepest a tree of matchers may be (see [`Matcher::depth`]).
+	/// Evaluating the tree and dropping it recurse once a level, so a deeper
+	/// one, such as `! \( ! \( … \) \)` nested 100,000 deep, would overflow the
+	/// stack; it is refused instead. A nest of parentheses alone keeps no
+	/// level, however deep: a group of one expression is that expression.
+	const MAX_DEPTH: usize = 1000;
+
+	/// The main "translate command-line args into a matcher" function.
+	///
+	/// A parenthesized expression is read as an expression of its own, with
+	/// the default regex type, and becomes one condition of the expression
+	/// it is in. The expressions a `(` interrupted wait on a stack, not in
+	/// recursive calls, so a nest 10,000 deep, which GNU find reads, does not
+	/// overflow the stack. A tree deeper than [`MAX_DEPTH`] is refused.
 	async fn build_matcher_tree(
 		args: &[&str],
 		config: &mut Config,
-		arg_index: usize,
-		mut expecting_bracket: bool,
 		host: &mut Host,
-	) -> Result<(usize, Box<dyn Matcher>), Box<dyn Error>> {
+	) -> Result<Box<dyn Matcher>, Box<dyn Error>> {
+		/// An expression a `(` interrupted, with its regex type and whether its
+		/// next condition is negated.
+		struct Enclosing {
+			matcher:             ListMatcherBuilder,
+			regex_type:          regex::RegexType,
+			invert_next_matcher: bool,
+		}
+		let mut enclosing: Vec<Enclosing> = Vec::new();
 		let mut top_level_matcher = ListMatcherBuilder::new();
 
 		let mut regex_type = regex::RegexType::default();
@@ -4513,7 +4593,7 @@ pub mod matchers {
 		// order of arguments is important
 		// arguments can start with + as well as -
 		// multiple-character flags don't start with a double dash
-		let mut i = arg_index;
+		let mut i = 0;
 		let mut invert_next_matcher = false;
 		while i < args.len() {
 			let possible_submatcher = match args[i] {
@@ -4862,24 +4942,33 @@ pub mod matchers {
 					None
 				},
 				"(" => {
-					let (new_arg_index, sub_matcher) =
-						Box::pin(build_matcher_tree(args, config, i + 1, true, host)).await?;
-					i = new_arg_index;
-					Some(sub_matcher)
+					enclosing.push(Enclosing {
+						matcher: std::mem::replace(&mut top_level_matcher, ListMatcherBuilder::new()),
+						regex_type,
+						invert_next_matcher,
+					});
+					regex_type = regex::RegexType::default();
+					invert_next_matcher = false;
+					None
 				},
 				")" => {
-					if !expecting_bracket {
+					let Some(outer) = enclosing.pop() else {
 						return Err(From::from(
 							"invalid expression: expected expression before closing parentheses ')'.",
 						));
-					}
+					};
 
 					let bracket = args[i - 1];
 					if bracket == "(" {
 						return Err(From::from("invalid expression; empty parentheses are not allowed."));
 					}
 
-					return Ok((i, top_level_matcher.build()));
+					// The expression inside is one condition of the one the `(`
+					// interrupted, which goes on as it was.
+					let inner = std::mem::replace(&mut top_level_matcher, outer.matcher);
+					regex_type = outer.regex_type;
+					invert_next_matcher = outer.invert_next_matcher;
+					Some(inner.build())
 				},
 				"-follow" => {
 					// This option affects multiple matchers.
@@ -4962,7 +5051,7 @@ pub mod matchers {
 							#[cfg(target_os = "linux")]
 							if x_option == "B" {
 								return Err(From::from(
-									"find: This system does not provide a way to find the birth time of a \
+									"This system does not provide a way to find the birth time of a \
 									 file.",
 								));
 							}
@@ -4974,7 +5063,7 @@ pub mod matchers {
 									let utf8 = crate::locale::ctype_is_utf8(host);
 									let quoted = crate::locale::gnu_quote(utf8, args[i + 1]);
 									return Err(From::from(format!(
-										"find: I cannot figure out how to interpret {quoted} as a date or time"
+										"I cannot figure out how to interpret {quoted} as a date or time"
 									)));
 								};
 								i += 1;
@@ -4996,19 +5085,23 @@ pub mod matchers {
 			i += 1;
 			if config.help_requested || config.version_requested {
 				// Ignore anything, even invalid expressions, after -help/-version
-				expecting_bracket = false;
+				enclosing.clear();
 				break;
 			}
-			if let Some(submatcher) = possible_submatcher {
+			if let Some(mut submatcher) = possible_submatcher {
 				if invert_next_matcher {
-					top_level_matcher.new_and_condition(NotMatcher::new(submatcher));
+					submatcher = NotMatcher::new(submatcher).into_box();
 					invert_next_matcher = false;
-				} else {
-					top_level_matcher.new_and_condition(submatcher);
 				}
+				if submatcher.depth() > MAX_DEPTH {
+					return Err(From::from(format!(
+						"the expression is nested more than {MAX_DEPTH} levels deep"
+					)));
+				}
+				top_level_matcher.new_and_condition(submatcher);
 			}
 		}
-		if expecting_bracket {
+		if !enclosing.is_empty() {
 			return Err(From::from(
 				"invalid expression; I was expecting to find a ')' somewhere but did not see one.",
 			));
@@ -5016,7 +5109,7 @@ pub mod matchers {
 		if config.files0_argument.is_some() {
 			parse_files0_args(config, host).await?;
 		}
-		Ok((i, top_level_matcher.build()))
+		Ok(top_level_matcher.build())
 	}
 
 	// https://www.gnu.org/software/findutils/manual/html_node/find_html/Starting-points.html
@@ -5239,8 +5332,10 @@ async fn apply_find_entry(
 	let mut matcher_io = matchers::MatcherIO::new(deps, host);
 
 	// Allocated only when the directory changes, not for every entry. Every
-	// path comes from one walk, so the same directory is spelled the same.
-	let new_dir = pi_vfs::parent_path(entry.path());
+	// path comes from one walk, so the same directory is spelled the same. It
+	// is the directory `-execdir` runs in: a start point's own batch runs where
+	// its operand names.
+	let new_dir = matchers::exec::execdir_dir(&entry);
 	if new_dir.map(Path::as_os_str) != current_dir.as_deref().map(Path::as_os_str) {
 		if let Some(dir) = current_dir.take() {
 			matcher.finished_dir(dir.as_path(), &mut matcher_io).await;
@@ -5593,7 +5688,7 @@ impl AsyncUtility for Find {
 					.lock()
 					.unwrap_or_else(PoisonError::into_inner)
 					.flush();
-				let _ = writeln!(host.stderr, "Error: {error}");
+				let _ = writeln!(host.stderr, "find: {error}");
 				1
 			},
 		};
