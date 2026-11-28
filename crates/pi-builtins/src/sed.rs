@@ -10139,4 +10139,55 @@ mod tests {
 			assert_eq!((code, out.as_str()), (0, expected), "{args:?}: {}", capture.err());
 		}
 	}
+
+	#[test]
+	fn n_prints_and_reads_the_next_line() {
+		// As in GNU sed 4.9, `n` prints the pattern space, reads the next line
+		// in its place and goes on with the next command. With no next line it
+		// ends the script, and the pattern space is printed as at any end.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("in"), "1\n2\n3\n").unwrap();
+		for (args, stdin, expected) in [
+			(&["n;d"][..], "a\nb\nc\n", "a\nc\n"),
+			(&["-n", "n;p"], "a\nb\nc\n", "b\n"),
+			(&["n;="], "a\nb\nc\n", "a\n2\nb\nc\n"),
+			(&["n;s/^/X/"], "a\nb", "a\nXb"),
+			// The text of `a` comes before the line `n` reads; a `}` ends the
+			// flags of `s`.
+			(&["-e", "1{a A", "-e", "n;s/^/Y/}", "-e", "s/^/X/"], "a\nb\nc\n", "a\nA\nXYb\nXc\n"),
+			// `n` reads on into the next file, but not under `-s`.
+			(&["n;n;n;s/^/X/", "in", "in"], "", "1\n2\n3\nX1\n2\n3\n"),
+			(&["-s", "n;n;n;s/^/X/", "in", "in"], "", "1\n2\n3\n1\n2\n3\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			assert_eq!(
+				(code, capture.out().as_str()),
+				(0, expected),
+				"{args:?}: {}",
+				capture.err()
+			);
+		}
+	}
+
+	#[test]
+	fn in_place_edits_each_file_on_its_own() {
+		// As in GNU sed, `-i` implies `-s`: line numbers, `$`, `n` and `N` stop
+		// at the end of each file.
+		for (script, first, second) in [
+			("n;d", "a\n", "b\n"),
+			(r"N;s/\n/+/", "a\n", "b+c\n"),
+			("$s/$/!/", "a!\n", "b\nc!\n"),
+			("$d", "", "b\n"),
+			("1s/^/>/", ">a\n", ">b\nc\n"),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join("f1"), "a\n").unwrap();
+			std::fs::write(dir.path().join("f2"), "b\nc\n").unwrap();
+			let (code, capture) =
+				crate::host::run_util::<Sed>(&["-i", script, "f1", "f2"], "", dir.path());
+			assert_eq!(code, 0, "{script}: {}", capture.err());
+			assert_eq!(std::fs::read_to_string(dir.path().join("f1")).unwrap(), first, "{script}");
+			assert_eq!(std::fs::read_to_string(dir.path().join("f2")).unwrap(), second, "{script}");
+		}
+	}
 }
