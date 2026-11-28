@@ -2416,4 +2416,28 @@ mod tests {
 		assert_eq!(code, 0);
 		assert_eq!(out, "[\"x\",\"y\"]\n");
 	}
+
+	/// Failure mode: handed its arguments' bytes, `jq` refused a filter, a
+	/// `--arg` value or a `--args` operand that is not UTF-8 (`invalid
+	/// UTF-8`, exit 2), where jq 1.7 reads such text with U+FFFD in place of
+	/// each bad byte: each of these prints the string `"�"`, exit 0.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn text_that_is_not_utf8_reads_as_jq_reads_it() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		let cases: [(&[&[u8]], &[u8]); 3] = [
+			(&[b"-nc", b"--arg", b"x", b"\xff", b"$x"], b"\"\xef\xbf\xbd\"\n"),
+			(&[b"-nc", b"\"\xff\""], b"\"\xef\xbf\xbd\"\n"),
+			(&[b"-nc", b"$ARGS.positional", b"--args", b"\xff"], b"[\"\xef\xbf\xbd\"]\n"),
+		];
+		for (args, want) in cases {
+			let argv: Vec<&OsStr> = std::iter::once(OsStr::new("jq"))
+				.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+				.collect();
+			let (code, out, err) =
+				crate::host::run_extra_bytes(&argv, b"", &std::env::temp_dir(), &[]).await;
+			assert_eq!((code, out.as_slice(), err.as_slice()), (0, want, &b""[..]), "{argv:?}");
+		}
+	}
 }

@@ -1743,6 +1743,26 @@ mod tests {
 		}
 	}
 
+	/// Failure mode: handed both assignments' bytes, `env -i $'A\xff'=1
+	/// $'A\xef\xbf\xbd'=2` kept the first of the two names a lossy copy makes
+	/// equal (`A�`), so the command saw `A�=1`. GNU's command sees both and
+	/// `printenv $'A\xef\xbf\xbd'` prints `2`; the command's environment
+	/// holds only text names, so the later assignment wins, as it did when
+	/// `env` got both names lossily.
+	#[cfg(all(unix, feature = "util.printenv"))]
+	#[tokio::test]
+	async fn of_two_names_equal_only_lossily_the_later_counts() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		use crate::host::run_extra_bytes;
+
+		let argv: [&[u8]; 6] =
+			[b"env", b"-i", b"A\xff=1", b"A\xef\xbf\xbd=2", b"printenv", b"A\xef\xbf\xbd"];
+		let argv = argv.map(OsStr::from_bytes);
+		let (code, out, err) = run_extra_bytes(&argv, b"", &std::env::temp_dir(), &[]).await;
+		assert_eq!((code, out.as_slice(), err.as_slice()), (0, &b"2\n"[..], &b""[..]));
+	}
+
 	#[tokio::test]
 	async fn command_status_and_stdin_pass_through() {
 		#[cfg(unix)]

@@ -657,6 +657,36 @@ mod tests {
 		assert_eq!(fs::read_link(root.join("b")).unwrap(), PathBuf::from("../a"));
 	}
 
+	/// Failure mode: handed a source's bytes, `ln` refused a name that is not
+	/// UTF-8 (`cannot stat '\377'`) when it links into a directory, where
+	/// GNU's links it under its own name: `ln -s $'\xff' dir` and `ln -st dir
+	/// $'\xff'` make the symbolic link `dir/\377` to `\377`, and `ln $'\xff'
+	/// dir` the hard link `dir/\377`, each with exit 0 and no output.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_source_whose_name_is_not_utf8_is_linked_under_its_name() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		let cases: [&[&[u8]]; 3] =
+			[&[b"-s", b"\xff", b"dir"], &[b"-st", b"dir", b"\xff"], &[b"\xff", b"dir"]];
+		for args in cases {
+			let (_dir, root) = canonical_tempdir();
+			fs::write(root.join(OsStr::from_bytes(b"\xff")), "x\n").unwrap();
+			fs::create_dir(root.join("dir")).unwrap();
+			let argv: Vec<&OsStr> = std::iter::once(OsStr::new("ln"))
+				.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+				.collect();
+			let (code, out, err) = crate::host::run_extra_bytes(&argv, b"", &root, &[]).await;
+			assert_eq!((code, out.as_slice(), err.as_slice()), (0, &b""[..], &b""[..]), "{argv:?}");
+			let link = root.join(OsStr::from_bytes(b"dir/\xff"));
+			if args[0] == b"\xff" {
+				assert_eq!(fs::read(&link).unwrap(), b"x\n", "{argv:?}");
+			} else {
+				assert_eq!(fs::read_link(&link).unwrap(), OsStr::from_bytes(b"\xff"), "{argv:?}");
+			}
+		}
+	}
+
 	/// `-r` text is relative to the link's directory; the Windows link kind
 	/// must come from the target itself, or a directory gets a file link.
 	#[cfg(windows)]

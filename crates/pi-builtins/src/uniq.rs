@@ -1079,4 +1079,24 @@ mod tests {
 			 information.\n"
 		);
 	}
+
+	/// Failure mode: handed an operand's bytes, a word that is not UTF-8
+	/// skipped the scan that ends `--group`'s optional value, so the next
+	/// `-1` (skip one field) was taken for that value and refused. GNU's
+	/// `uniq in --group $'\xff' -1` writes the one group of `a\na\nb\n`
+	/// (every line equal past its first field) to the file `\377`, exit 0.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_word_that_is_not_utf8_ends_an_options_optional_value() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("in"), "a\na\nb\n").unwrap();
+		let argv: [&[u8]; 5] = [b"uniq", b"in", b"--group", b"\xff", b"-1"];
+		let argv = argv.map(OsStr::from_bytes);
+		let (code, out, err) = crate::host::run_extra_bytes(&argv, b"", dir.path(), &[]).await;
+		assert_eq!((code, out.as_slice(), err.as_slice()), (0, &b""[..], &b""[..]));
+		let written = fs::read(dir.path().join(OsStr::from_bytes(b"\xff"))).unwrap();
+		assert_eq!(written, b"a\na\nb\n");
+	}
 }

@@ -785,4 +785,38 @@ mod tests {
 		assert!(stdout.contains("temporary file or directory"));
 		assert_eq!(stderr, "");
 	}
+
+	/// Failure mode: handed a template's bytes, `mktemp` refused one that is
+	/// not UTF-8 (`template contains invalid UTF-8`), where GNU's keeps its
+	/// bytes: `mktemp $'\xff'XXX` creates and prints `\377` and three random
+	/// letters or digits, `--suffix=$'\xff' aXXX` a name ending in `\377`, and
+	/// `-d $'\xfe'XXX` a directory, each with exit 0.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_template_that_is_not_utf8_keeps_its_bytes() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		let cases: [(&[&[u8]], &[u8], &[u8]); 3] = [
+			(&[b"\xffXXX"], b"\xff", b""),
+			(&[b"--suffix=\xff", b"aXXX"], b"a", b"\xff"),
+			(&[b"-d", b"\xfeXXX"], b"\xfe", b""),
+		];
+		for (args, prefix, suffix) in cases {
+			let (_dir, root) = canonical_tempdir();
+			let argv: Vec<&OsStr> = std::iter::once(OsStr::new("mktemp"))
+				.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+				.collect();
+			let (code, out, err) = crate::host::run_extra_bytes(&argv, b"", &root, &[]).await;
+			assert_eq!((code, err.as_slice()), (0, &b""[..]), "{argv:?}");
+			let name = out.strip_suffix(b"\n").unwrap_or(&out);
+			let random = name
+				.strip_prefix(prefix)
+				.and_then(|rest| rest.strip_suffix(suffix))
+				.unwrap_or_default();
+			assert!(random.len() == 3 && random.iter().all(u8::is_ascii_alphanumeric), "{argv:?}: {out:?}");
+			let created = root.join(OsStr::from_bytes(name));
+			let made = if args[0] == b"-d" { created.is_dir() } else { created.is_file() };
+			assert!(made, "{argv:?}: {out:?}");
+		}
+	}
 }
