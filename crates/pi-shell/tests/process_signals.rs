@@ -5625,6 +5625,109 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 	run_sent_raced(cases, &raced);
 }
 
+/// A command that must die of the group's `INT` only after shell work of its
+/// own: its `/bin/sh` traps the `INT`, and its trap forks and waits for a
+/// `/bin/sleep 0.2`, resets `INT` and sends it to itself, so it dies of the
+/// signal 200 ms after it came, still running, with a child of its own, when
+/// the shell that waits for it takes the signal. A trap runs whatever the
+/// polled sleep did, so no `/bin/sh` swallows the signal (the reason
+/// [`BLOCKS`] replaced [`SENT`] for a command that must die of it). `mark`
+/// is the file it makes once it has started, if any.
+fn dies_later(mark: Option<&str>) -> String {
+	let make = mark.map_or_else(String::new, |m| format!(": > \"{m}\"; "));
+	format!(
+		"/bin/sh -c 'trap \"trap - INT; /bin/sleep 0.2; kill -INT \\$\\$\" INT; {make}{SENT}; exec \
+		 /bin/sleep 3'"
+	)
+}
+
+/// [`bash_acts_on_int_only_once_its_foreground_command_died_of_it`]'s rows
+/// whose foreground command dies of the `INT`, with a command that dies of it
+/// only after work of its own ([`dies_later`]): the shell acts on the `INT`
+/// it held once the command it waited for died of it, however long after the
+/// signal, and not when the signal came. In those rows the command is `cat`
+/// on the run's FIFO ([`BLOCKS`]), which the `kill` that sends the signal
+/// also kills, so a shell that decides from whether its command still runs
+/// when it takes the `INT` passes them; this command still runs then. Each
+/// row runs alone, and the test names every row that fails.
+#[test]
+fn bash_acts_on_int_once_a_command_that_works_after_it_dies_of_it() {
+	let dies = dies_later(None);
+	let last = "/bin/sh -c 'until [ -e \"$F.a\" ]; do /bin/sleep 0.01; done; rm -f \"$F.a\"; : > \
+	            \"$F\"; exec /bin/cat'";
+	let case = |script, stdout, end| SentCase {
+		shell: "bash",
+		script,
+		sig: libc::SIGINT,
+		group: true,
+		stdout,
+		end,
+		waits: true,
+	};
+	let died = Signal(libc::SIGINT);
+	let pipeline = format!("trap 'echo x' EXIT; {} | {last}; echo after", dies_later(Some("$F.a")));
+	// bash's own timing, as for the row of `BLOCKS` it stands beside.
+	let raced = [(pipeline.clone(), &b"after\nx\n"[..], Exit(0))];
+	let rows = [
+		(
+			"an external",
+			case(format!("trap 'echo x' EXIT; {}; echo after", dies_later(Some("$F"))), b"x\n", died),
+		),
+		(
+			"a subshell",
+			case(
+				format!("trap 'echo x' EXIT; ( : > \"$F\"; {dies}; echo after-sleep ); echo after"),
+				b"x\n",
+				died,
+			),
+		),
+		(
+			"a while stage",
+			case(
+				format!(
+					"trap 'echo x' EXIT; printf 'a\\nb\\n' | while read -r l; do : > \"$F\"; {dies}; \
+					 echo $l; done; echo after"
+				),
+				b"x\n",
+				died,
+			),
+		),
+		("a pipeline", case(pipeline, b"x\n", died)),
+		(
+			"an external, no EXIT trap",
+			case(format!("{}; echo after", dies_later(Some("$F"))), b"", died),
+		),
+		(
+			"a subshell's EXIT trap",
+			case(
+				format!("( trap 'echo sub' EXIT; {}; echo more ); echo after", dies_later(Some("$F"))),
+				b"sub\n",
+				died,
+			),
+		),
+	];
+	let mut wrong = Vec::new();
+	for (row, case) in rows {
+		let alternative: Vec<_> = raced
+			.iter()
+			.filter(|(script, ..)| *script == case.script)
+			.cloned()
+			.collect();
+		let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			run_sent_raced(vec![case], &alternative);
+		}));
+		if let Err(payload) = run {
+			let text = payload
+				.downcast_ref::<String>()
+				.map(String::as_str)
+				.or_else(|| payload.downcast_ref::<&str>().copied())
+				.unwrap_or("(a panic with no text)");
+			wrong.push(format!("{row}: {text}"));
+		}
+	}
+	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// bash `termsig_sighandler`: a terminating signal that comes while the EXIT
 /// trap a first one began runs ends the shell at once, by the new signal, in
 /// a subshell and in the root (the trap's own `kill`, so no timing).

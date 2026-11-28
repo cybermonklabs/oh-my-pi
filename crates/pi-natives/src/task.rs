@@ -887,6 +887,91 @@ mod tests {
 		});
 	}
 
+	/// Dropping the caller aborts the work at once: the work's gate opens
+	/// right after the drop, and an abort requested by the drop keeps the work
+	/// from running past it (a task is cancelled before its next poll). An
+	/// abort that lands later lets the work run on. No step waits on a clock
+	/// except the generous bound on the drop signal.
+	#[test]
+	fn dropping_the_caller_aborts_the_work_before_it_runs_again() {
+		use std::{
+			future::Future,
+			pin::Pin,
+			sync::{
+				Arc,
+				atomic::{AtomicBool, Ordering},
+			},
+			task::{Context, Poll},
+			time::Duration,
+		};
+
+		/// Sends on its channel when dropped.
+		struct SignalOnDrop(flume::Sender<()>);
+
+		impl Drop for SignalOnDrop {
+			fn drop(&mut self) {
+				let _ = self.0.send(());
+			}
+		}
+
+		/// `inner`, which says `started` the first time it is pending.
+		struct Waiting<F> {
+			started: Option<flume::Sender<()>>,
+			inner:   F,
+		}
+
+		impl<F: Future + Unpin> Future for Waiting<F> {
+			type Output = F::Output;
+
+			fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+				let polled = Pin::new(&mut self.inner).poll(cx);
+				if polled.is_pending()
+					&& let Some(started) = self.started.take()
+				{
+					let _ = started.send(());
+				}
+				polled
+			}
+		}
+
+		let host = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		let (started_tx, started_rx) = flume::bounded::<()>(1);
+		let (dropped_tx, dropped_rx) = flume::bounded::<()>(1);
+		let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+		let ran_on = Arc::new(AtomicBool::new(false));
+		let ran_on_probe = Arc::clone(&ran_on);
+
+		host.block_on(async move {
+			let work = Box::pin(on_filesystem_runtime("dropped", async move {
+				let _dropped = SignalOnDrop(dropped_tx);
+				let _ = Waiting { started: Some(started_tx), inner: gate_rx }.await;
+				ran_on_probe.store(true, Ordering::SeqCst);
+			}));
+			let mut work = Some(work);
+			tokio::select! {
+				_ = work.as_mut().unwrap() => panic!("the work finished before it was dropped"),
+				started = started_rx.recv_async() => started.expect("the work never started"),
+			}
+			drop(work.take());
+			// The gate opens at once: only an abort the drop already requested
+			// stops the work here.
+			let _ = gate_tx.send(());
+			tokio::time::timeout(Duration::from_secs(10), dropped_rx.recv_async())
+				.await
+				.expect("the dropped work was never dropped")
+				.expect("the work's drop signal never arrived");
+			assert!(
+				!ran_on.load(Ordering::SeqCst),
+				"the work ran on after its caller was dropped, so a closed session leaves filesystem \
+				 work running"
+			);
+		});
+	}
+
 	#[test]
 	fn queued_filesystem_workers_settle_on_abort_and_timeout() {
 		use std::{
