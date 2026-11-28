@@ -164,6 +164,62 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 	codeset_is_utf8(name)
 }
 
+/// Whether the shell's `LC_CTYPE` is known to make each byte a character: no
+/// locale named, C or POSIX by name, or a locale this process's libc loads
+/// with `MB_CUR_MAX` 1 (ISO-8859-1). UTF-8 and the multibyte locales
+/// (GB18030, EUC-JP, EUC-KR, Big5, Shift JIS) are not, and neither is a
+/// locale nothing could be asked about.
+pub(crate) fn ctype_is_single_byte(host: &Host) -> bool {
+	let Some(name) = shell_locale(host, "LC_CTYPE") else {
+		return true;
+	};
+	matches!(name, "C" | "POSIX") || loads_with_one_byte_characters(host, name)
+}
+
+/// Whether this process's libc loads `name` for `LC_CTYPE` with `MB_CUR_MAX`
+/// 1. libc loads a locale as a command the shell starts would only where the
+/// shell's locale environment is this process's own, with no relative entry
+/// in it, and a name with a `;` in it is no one locale's. In those cases, and
+/// where the load fails, nothing is known and the answer is no.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn loads_with_one_byte_characters(host: &Host, name: &str) -> bool {
+	unsafe extern "C" {
+		// The libc crate binds neither `MB_CUR_MAX` nor the function behind it.
+		fn __ctype_get_mb_cur_max() -> libc::size_t;
+	}
+	let shell: LocaleEnv =
+		LOCALE_ENV_VARS.map(|var| host.var(var).filter(|value| !value.is_empty()).map(std::ffi::OsString::from));
+	let ours: LocaleEnv = LOCALE_ENV_VARS.map(|var| std::env::var_os(var).filter(|value| !value.is_empty()));
+	if reads_as_a_composite(name) || shell != ours || needs_working_directory(&ours) {
+		return false;
+	}
+	let Ok(name) = std::ffi::CString::new(name) else {
+		return false;
+	};
+	// SAFETY: `name` is a valid NUL-terminated string; a non-null result is a
+	// fresh locale object, which `uselocale` makes this thread's only while
+	// `MB_CUR_MAX` is read, puts the previous one back, and is freed here.
+	unsafe {
+		let handle = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
+		if handle.is_null() {
+			return false;
+		}
+		let previous = libc::uselocale(handle);
+		let one = !previous.is_null() && __ctype_get_mb_cur_max() <= 1;
+		if !previous.is_null() {
+			libc::uselocale(previous);
+		}
+		libc::freelocale(handle);
+		one
+	}
+}
+
+/// Without glibc's `MB_CUR_MAX` nothing can be asked.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn loads_with_one_byte_characters(_host: &Host, _name: &str) -> bool {
+	false
+}
+
 /// Whether a codeset libc named is UTF-8, in either of its spellings.
 #[cfg(unix)]
 fn is_utf8_charset(codeset: &str) -> bool {
