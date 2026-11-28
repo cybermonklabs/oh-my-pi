@@ -10059,4 +10059,41 @@ mod tests {
 		}
 		assert!(wrong.is_empty(), "GNU's answer differs:\n{}", wrong.join("\n"));
 	}
+
+	#[test]
+	fn null_data_reads_nul_records_and_matches_m_in_each() {
+		// Under -z GNU sed 4.9 reads records that end at a NUL, and `N` joins
+		// two with a NUL. It searches an `M` regex in each NUL-ended line of
+		// the pattern space on its own: `^` and `$` match beside a NUL, not
+		// beside a newline, and no match holds a NUL. A last record without
+		// its NUL keeps lacking it.
+		for (script, stdin, expected) in [
+			("N;s/^/X/Mg", "a\nb\0c\nd\0", "Xa\nb\0Xc\nd\0"),
+			("N;s/$/X/Mg", "a\nb\0c\nd\0", "a\nbX\0c\ndX\0"),
+			("N;s/b.c/X/M", "a\nb\0c\nd\0", "a\nb\0c\nd\0"),
+			(r"N;s/\(b\)$/[\1]/Mg", "a\nb\0c\nd\0", "a\n[b]\0c\nd\0"),
+			("s/b/B/", "a\0b", "a\0B"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&["-z", script], stdin, "/");
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{script}: {}", capture.err());
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn execute_strips_the_record_delimiter() {
+		// GNU sed 4.9 strips one record delimiter, the NUL under -z, from the
+		// end of what the command of `s///e` writes, and no carriage return.
+		for (args, stdin, expected) in [
+			(&["-z", "s/x/echo y/e"][..], "x\0", "y\n\0"),
+			(&["-z", r#"s/x/printf "y\\0"/e"#], "x\0", "y\0"),
+			(&["-z", "s/.*/&/e"], "echo hi\0", "hi\n\0"),
+			(&[r#"s/x/printf "y\\r\\n"/e"#], "x\n", "y\r\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+	}
 }
