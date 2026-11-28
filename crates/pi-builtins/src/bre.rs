@@ -805,6 +805,211 @@ pub(crate) fn check_brackets(pattern: &str, ignore_case: bool, bytes: bool) -> R
 	Ok(())
 }
 
+/// Rewrites `pattern`, in the `regex` crate's syntax (a translation of this
+/// module, an ERE, or an escaped `-F` string), so that the engines' folding
+/// of case (`grep -i`, sed's `I`) reads it as glibc's does in a UTF-8 locale,
+/// where `fold` says the pattern folds case in one. glibc compares a range
+/// with the upper case of its ends there: `[a-Z]` runs from `A` to `Z`, and
+/// `[A-z]` holds no `_`. The upper case of `ı` is `I` there, so `ı` is a
+/// case of `I` and `i`, which Unicode's simple case folding keeps apart: a
+/// list that holds one of them, as a member, in a range or in a class, holds
+/// all three. A pattern with a bracket expression this reading does not
+/// follow (one no `]` closes, or one holding a nested set, a collating
+/// element, a set operation or an escape such as `\d`) is left as it is.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+pub(crate) fn case_as_glibc(
+	pattern: std::borrow::Cow<'_, str>,
+	fold: bool,
+) -> std::borrow::Cow<'_, str> {
+	if !fold || !pattern.contains(['[', 'I', 'i', DOTLESS_I]) {
+		return pattern;
+	}
+	let mut written = String::with_capacity(pattern.len() + 8);
+	let mut chars = pattern.chars().peekable();
+	while let Some(c) = chars.next() {
+		match c {
+			'\\' => {
+				written.push(c);
+				written.extend(chars.next());
+			},
+			'[' => {
+				if push_bracket_as_glibc(&mut written, &mut chars).is_none() {
+					return pattern;
+				}
+			},
+			'I' | 'i' | DOTLESS_I => {
+				written.push('[');
+				written.push_str(CASES_OF_I);
+				written.push(']');
+			},
+			_ => written.push(c),
+		}
+	}
+	std::borrow::Cow::Owned(written)
+}
+
+/// `ı`, whose upper case in a glibc UTF-8 locale is `I`.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+const DOTLESS_I: char = '\u{131}';
+
+/// The letters glibc matches with any one of them under `-i`.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+const CASES_OF_I: &str = "Ii\u{131}";
+
+/// Appends the rest of a bracket expression whose `[` `chars` has passed, as
+/// [`case_as_glibc`] reads it; `None` where that reading does not follow it.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+fn push_bracket_as_glibc(
+	written: &mut String,
+	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<()> {
+	written.push('[');
+	if chars.next_if_eq(&'^').is_some() {
+		written.push('^');
+	}
+	// Whether the list holds one of `CASES_OF_I`, which then needs them all.
+	let mut holds_i = false;
+	// A `]` first in the list is a member, as the `regex` crate reads it.
+	let mut first = true;
+	loop {
+		let c = chars.next()?;
+		if c == ']' && !first {
+			if holds_i {
+				written.push_str(CASES_OF_I);
+			}
+			written.push(c);
+			return Some(());
+		}
+		first = false;
+		if c == '[' {
+			// A class name, `[:alpha:]`.
+			chars.next_if_eq(&':')?;
+			let start = written.len();
+			written.push_str("[:");
+			loop {
+				let c = chars.next()?;
+				written.push(c);
+				if c == ':' && chars.next_if_eq(&']').is_some() {
+					written.push(']');
+					break;
+				}
+			}
+			holds_i |= matches!(
+				&written[start..],
+				"[:alnum:]" | "[:alpha:]" | "[:graph:]" | "[:lower:]" | "[:print:]" | "[:upper:]"
+			);
+			continue;
+		}
+		// `&&`, `--` and `~~` are the `regex` crate's set operations.
+		if matches!(c, '&' | '-' | '~') && chars.peek() == Some(&c) {
+			return None;
+		}
+		let low = class_member(c, chars)?;
+		let mut ahead = chars.clone();
+		if ahead.next() != Some('-') || matches!(ahead.peek(), None | Some(']')) {
+			holds_i |= CASES_OF_I.contains(low.0);
+			push_class_member(written, low);
+			continue;
+		}
+		chars.next();
+		let high = chars.next()?;
+		let high = class_member(high, chars)?;
+		// A range with an end that is not ASCII stays as written: C.UTF-8
+		// refuses such an end that is a character, and a byte outside UTF-8
+		// does not fold the other end.
+		let (low, high) = if low.0.is_ascii() && high.0.is_ascii() {
+			((low.0.to_ascii_uppercase(), low.1), (high.0.to_ascii_uppercase(), high.1))
+		} else {
+			(low, high)
+		};
+		holds_i |= (low.0..=high.0).contains(&'I');
+		push_class_member(written, low);
+		written.push('-');
+		push_class_member(written, high);
+	}
+}
+
+/// What `c`, read in a bracket expression in the `regex` crate's syntax,
+/// stands for: the character, and whether a `\` escaped it; `None` for a
+/// nested set or an escape such as `\d`.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+fn class_member(
+	c: char,
+	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<(char, bool)> {
+	match c {
+		'[' => None,
+		'\\' => chars.next().filter(|escaped| !escaped.is_ascii_alphanumeric()).map(|c| (c, true)),
+		_ => Some((c, false)),
+	}
+}
+
+/// Appends a member [`class_member`] read, escaped as it was.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+fn push_class_member(written: &mut String, (c, escaped): (char, bool)) {
+	if escaped {
+		written.push('\\');
+	}
+	written.push(c);
+}
+
+/// The letter classes of `pattern`, in the `regex` crate's syntax (a
+/// translation of this module, or an ERE), written as glibc defines them in
+/// a UTF-8 locale, where the `regex` crate reads them as ASCII: `[:alpha:]`
+/// holds every letter and every digit that is not ASCII, `[:alnum:]` every
+/// letter and digit, `[:lower:]` and `[:upper:]` the title-case letters too,
+/// and with case ignored (`ignore_case`) `[:lower:]` and `[:upper:]` are
+/// `[:alpha:]`, so `中` is a case of `[[:lower:]]`. A class name is one only
+/// inside a bracket expression; the `regex` crate nests them, and reads a `]`
+/// first in one, after any `^`, as a member.
+#[cfg(feature = "util.grep")]
+pub(crate) fn utf8_letter_classes(
+	pattern: std::borrow::Cow<'_, str>,
+	ignore_case: bool,
+) -> std::borrow::Cow<'_, str> {
+	const ALPHA: &str = r"\p{Alphabetic}[\p{Nd}--0-9]";
+	let class = |name: &str| match name {
+		"alpha" => Some(ALPHA),
+		"upper" | "lower" if ignore_case => Some(ALPHA),
+		"alnum" => Some(r"\p{Alphabetic}\p{Nd}"),
+		"upper" => Some(r"\p{Uppercase}\p{Changes_When_Lowercased}"),
+		"lower" => Some(r"\p{Lowercase}\x{1C5}\x{1C8}\x{1CB}\x{1F2}"),
+		_ => None,
+	};
+	if !pattern.contains("[:") {
+		return pattern;
+	}
+	let mut written = String::with_capacity(pattern.len() + 64);
+	// How many bracket expressions are open.
+	let mut depth = 0usize;
+	let mut rest = &*pattern;
+	while let Some(c) = rest.chars().next() {
+		let mut taken = c.len_utf8();
+		if c == '\\' {
+			taken += rest[1..].chars().next().map_or(0, char::len_utf8);
+		} else if depth > 0
+			&& let Some(body) = rest.strip_prefix("[:")
+			&& let Some(len) = body.find(":]")
+		{
+			if let Some(class) = class(&body[..len]) {
+				written.push_str(class);
+				rest = &rest[len + 4..];
+				continue;
+			}
+			taken = len + 4;
+		} else if c == '[' {
+			depth += 1;
+			taken += usize::from(rest[taken..].starts_with('^'));
+			taken += usize::from(rest[taken..].starts_with(']'));
+		} else if c == ']' && depth > 0 {
+			depth -= 1;
+		}
+		written.push_str(&rest[..taken]);
+		rest = &rest[taken..];
+	}
+	std::borrow::Cow::Owned(written)
+}
+
 /// What precedes a repetition operator in an ERE.
 #[cfg(feature = "util.grep")]
 #[derive(Clone, Copy, PartialEq, Eq)]

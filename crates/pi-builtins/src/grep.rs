@@ -803,15 +803,18 @@ fn exceeds_size_limit(error: &grep_regex::Error) -> bool {
 
 /// The most memory, in bytes, that each automaton the engine compiles from
 /// the patterns of one search (`-e` and `-f` together) may take while they
-/// read `[:alpha:]` as the Unicode letters (see [`alpha_by_locale`]); the
-/// engine's own limit is 100 MiB. That class compiles to tens of KiB, where
-/// the ASCII one takes tens of bytes, and every copy a repeat makes counts in
-/// full, so a pattern that repeats it built slowly: `[[:alpha:]]\{1,2000\}`
-/// took 0.6 s, and `\{1,5000\}` passed the engine's limit after 1.9 s and was
-/// matched as its own text. The bound admits 44 copies of `[[:alpha:]]`, with
-/// `-i` or without, built within 10 ms; a bigger build stops at the bound as
-/// soon, and every pattern of the search is built with the ASCII class, as
-/// before.
+/// read their letter classes as glibc's in a UTF-8 locale (see
+/// [`bre::utf8_letter_classes`]); the engine's own limit is 100 MiB. Such a
+/// class compiles to tens of KiB, where the ASCII one takes tens of bytes, and
+/// every copy a repeat makes counts in full, so a pattern that repeats it
+/// built slowly: `[[:alpha:]]\{1,2000\}` took 0.6 s, and `\{1,5000\}` passed
+/// the engine's limit after 1.9 s and was matched as its own text. The bound
+/// admits 42 copies of `[[:alpha:]]` as glibc reads it, with `-i` or without,
+/// built within 10 ms; a bigger build stops at the bound as soon. Where a
+/// pattern holds `[:alpha:]` the search is then built once more under the
+/// same bound, with `[:alpha:]` alone as the Unicode letters
+/// ([`alpha_by_locale`]), which admits 44 copies; past that every pattern of
+/// the search is built with the ASCII classes, as before.
 const UTF8_ALPHA_SIZE_LIMIT: usize = 2 << 20;
 
 /// `builder`, refusing a program bigger than [`UTF8_ALPHA_SIZE_LIMIT`].
@@ -975,6 +978,46 @@ fn folds_otherwise(members: &[u8], ascii_case: &[bool; 256]) -> bool {
 	})
 }
 
+/// `pattern`, in the `regex` crate's syntax, as GNU grep reads it in the
+/// shell's locale, UTF-8 where `utf8`: there under `-i` folding case as glibc
+/// does ([`bre::case_as_glibc`], which reads the class names); and outside one
+/// as [`for_locale`] writes it for `unicode`, a byte to a character where the
+/// locale is single-byte. In a UTF-8 locale its letter classes are glibc's
+/// where [`bre::utf8_letter_classes`] rewrites them, under
+/// [`UTF8_ALPHA_SIZE_LIMIT`].
+fn read_in_locale(
+	pattern: std::borrow::Cow<'_, str>,
+	utf8: bool,
+	unicode: bool,
+	ignore_case: bool,
+) -> std::borrow::Cow<'_, str> {
+	if utf8 { bre::case_as_glibc(pattern, ignore_case) } else { for_locale(pattern, unicode) }
+}
+
+/// The letter classes of `pattern` in a UTF-8 locale: glibc's where `glibc`
+/// ([`bre::utf8_letter_classes`]), else `[:alpha:]` alone as the Unicode
+/// letters ([`alpha_by_locale`]).
+fn letters_in_locale(
+	pattern: std::borrow::Cow<'_, str>,
+	glibc: bool,
+	ignore_case: bool,
+) -> std::borrow::Cow<'_, str> {
+	if glibc { bre::utf8_letter_classes(pattern, ignore_case) } else { alpha_by_locale(pattern) }
+}
+
+/// The readings of the letter classes ([`letters_in_locale`]) a search tries
+/// under [`UTF8_ALPHA_SIZE_LIMIT`], in order: glibc's where `glibc`, and then,
+/// where a pattern holds `[:alpha:]`, `[:alpha:]` alone as the Unicode
+/// letters, which is smaller; elsewhere that one alone. Each is tried only
+/// where the one before it was over the bound.
+fn letter_readings<P: AsRef<str>>(glibc: bool, patterns: &[P]) -> &'static [bool] {
+	match (glibc, patterns.iter().any(|pattern| pattern.as_ref().contains("[:alpha:]"))) {
+		(false, _) => &[false],
+		(true, true) => &[true, false],
+		(true, false) => &[true],
+	}
+}
+
 /// Compile all patterns using the last-selected matcher mode, and the regex
 /// that extends the matches `-o` prints; see [`build_longest`].
 fn build_matcher(
@@ -1074,10 +1117,19 @@ fn build_matcher(
 	if cli.null_data {
 		builder.line_terminator(Some(b'\0'));
 	}
+	// Whether the shell's locale is UTF-8, where this process can tell without
+	// starting one ([`crate::locale::ctype_is_utf8_here`]). Where it cannot, the
+	// patterns are read as before: no case is folded as glibc folds it, and in
+	// a UTF-8 locale `[:alpha:]` alone is the Unicode letters.
+	let utf8_here = crate::locale::ctype_is_utf8_here(host);
+	let utf8 = utf8_here == Some(true);
 	if mode == MatchMode::Fixed {
 		let escaped: Vec<String> = patterns
 			.iter()
-			.map(|pattern| for_locale(regex::escape(pattern).into(), unicode).into_owned())
+			.map(|pattern| {
+				read_in_locale(regex::escape(pattern).into(), utf8, unicode, ignore_case)
+					.into_owned()
+			})
 			.collect();
 		return builder
 			.build_many(&escaped)
@@ -1087,12 +1139,17 @@ fn build_matcher(
 			});
 	}
 
-	// In a UTF-8 locale `[:alpha:]` is the Unicode letters, where the patterns
-	// of the search (`-e` and `-f`) build with them together within
-	// `UTF8_ALPHA_SIZE_LIMIT`; elsewhere every pattern is built as before,
-	// with the ASCII class.
-	let letters = patterns.iter().any(|pattern| pattern.contains("[:alpha:]"))
-		&& crate::locale::ctype_is_utf8(host);
+	// In a UTF-8 locale the letter classes are glibc's, where the patterns of
+	// the search (`-e` and `-f`) build with them together within
+	// `UTF8_ALPHA_SIZE_LIMIT`, else with `[:alpha:]` alone as the Unicode
+	// letters within it ([`letter_readings`]); elsewhere every pattern is built
+	// as before, with the ASCII classes, and `[:alpha:]` as the Unicode letters
+	// where the locale is UTF-8 but could not be asked here.
+	let glibc_letters = utf8 && patterns.iter().any(|pattern| pattern.contains("[:"));
+	let letters = glibc_letters
+		|| (utf8_here.is_none()
+			&& patterns.iter().any(|pattern| pattern.contains("[:alpha:]"))
+			&& crate::locale::ctype_is_utf8(host));
 	if mode == MatchMode::Default {
 		// BRE is a distinct dialect, not ERE with different escaping: `\+` is
 		// the operator and a bare `+` is a literal. Translating through the
@@ -1114,20 +1171,25 @@ fn build_matcher(
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
 				)
-				.map(|ere| for_locale(ere.into(), unicode).into_owned())
+				.map(|ere| read_in_locale(ere.into(), utf8, unicode, ignore_case).into_owned())
 			})
 			.collect::<Result<_, _>>()
 			.map_err(|e: bre::BreError| e.message().to_owned())?;
 		if letters {
-			let with_letters: Vec<String> =
-				translated.iter().map(|ere| alpha_by_locale(ere.into()).into_owned()).collect();
 			let bounded = utf8_alpha_builder(&builder);
-			if let Ok((matcher, sanitized)) =
-				build_default_matcher(&bounded, &with_letters, patterns, unicode, TooBig::Refused)
-			{
-				let compiled = sanitized.as_deref().unwrap_or(&with_letters);
-				let longest = build_longest(prints_matches, compiled, cli, ignore_case, unicode);
-				return Ok((Compiled::Rust(matcher), longest));
+			for &glibc in letter_readings(glibc_letters, patterns) {
+				let with_letters: Vec<String> = translated
+					.iter()
+					.map(|ere| letters_in_locale(ere.into(), glibc, ignore_case).into_owned())
+					.collect();
+				// The build fails where the bound refuses a pattern.
+				if let Ok((matcher, sanitized)) =
+					build_default_matcher(&bounded, &with_letters, patterns, unicode, TooBig::Refused)
+				{
+					let compiled = sanitized.as_deref().unwrap_or(&with_letters);
+					let longest = build_longest(prints_matches, compiled, cli, ignore_case, unicode);
+					return Ok((Compiled::Rust(matcher), longest));
+				}
 			}
 		}
 		let (matcher, sanitized) =
@@ -1143,16 +1205,26 @@ fn build_matcher(
 		.iter()
 		.map(|pattern| {
 			bre::check_brackets(pattern, ignore_case, !unicode)?;
-			bre::ere_to_rust(pattern).map(|ere| for_locale(ere, unicode))
+			bre::ere_to_rust(pattern).map(|ere| read_in_locale(ere, utf8, unicode, ignore_case))
 		})
 		.collect::<Result<Vec<_>, _>>()
 		.map_err(|e: bre::BreError| e.message().to_owned())?;
 	if letters {
-		let with_letters: Vec<_> =
-			patterns.iter().map(|ere| alpha_by_locale((&**ere).into())).collect();
-		if let Ok(matcher) = utf8_alpha_builder(&builder).build_many(&with_letters) {
-			let longest = build_longest(prints_matches, &with_letters, cli, ignore_case, unicode);
-			return Ok((Compiled::Rust(matcher), longest));
+		let bounded = utf8_alpha_builder(&builder);
+		for &glibc in letter_readings(glibc_letters, &patterns) {
+			let with_letters: Vec<_> = patterns
+				.iter()
+				.map(|ere| letters_in_locale((&**ere).into(), glibc, ignore_case))
+				.collect();
+			match bounded.build_many(&with_letters) {
+				Ok(matcher) => {
+					let longest = build_longest(prints_matches, &with_letters, cli, ignore_case, unicode);
+					return Ok((Compiled::Rust(matcher), longest));
+				},
+				// Only the bound's refusal sends the patterns to the next reading.
+				Err(error) if exceeds_size_limit(&error) => {},
+				Err(_) => break,
+			}
 		}
 	}
 
@@ -3479,41 +3551,67 @@ mod tests {
 
 	/// In a UTF-8 locale `[[:alpha:]]` holds thousands of characters, and the
 	/// engine compiles each copy a repeat makes in full, so the patterns of a
-	/// search get the Unicode letters only while they fit in
-	/// `UTF8_ALPHA_SIZE_LIMIT` together, and past it the ASCII class, as
-	/// before. The bound admits 44 copies, with `-i` or without: on the line
-	/// `é` GNU grep 3.11 counts 1 with 44 copies and with 45, and this grep
-	/// counts 1 with 44 and 0 with 45, as the ASCII class does. A search past
-	/// the engine's own limit matches `a`, as in GNU grep. Regressed: it
-	/// exited 2, or matched only its own text and counted 0 with no message.
+	/// search get glibc's letters only while they fit in
+	/// `UTF8_ALPHA_SIZE_LIMIT` together, then `[:alpha:]` alone as the Unicode
+	/// letters while those fit, and past that the ASCII class, as before. The
+	/// bound admits 42 copies of glibc's class and 44 of the Unicode letters,
+	/// with `-i` or without: on the line `é` GNU grep 3.11 counts 1 with 42 to
+	/// 45 copies, and this grep counts 1 with 42 to 44 and 0 with 45, as the
+	/// ASCII class does. A search past the engine's own limit matches `a`, as
+	/// in GNU grep. Each row runs in C.UTF-8 and, where it is installed, in
+	/// en_US.UTF-8, with this process's locale environment. Regressed: it
+	/// exited 2, or matched only its own text and counted 0 with no message;
+	/// and with 43 and 44 copies it counted 0, when the search went from
+	/// glibc's class to the ASCII one at once.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn repeated_letters_past_the_size_bound_are_ascii() {
 		let tree = tempfile::tempdir().unwrap();
 		std::fs::write(tree.path().join("classes"), "[[:alpha:]]\\{1,40\\}\n".repeat(100)).unwrap();
+		let mut locales = vec!["C.UTF-8"];
+		#[cfg(unix)]
+		{
+			if crate::locale::locale_loadable("en_US.UTF-8", libc::LC_CTYPE_MASK) {
+				locales.push("en_US.UTF-8");
+			} else {
+				eprintln!("skipping en_US.UTF-8: the locale is not installed");
+			}
+		}
 		let mut failed = Vec::new();
-		for (args, stdin, expected) in [
-			// Just inside the bound, and just past it.
-			(&["-c", r"[[:alpha:]]\{1,44\}"][..], "é\n", (0, "1\n")),
-			(&["-c", r"[[:alpha:]]\{1,45\}"], "é\n", (1, "0\n")),
-			(&["-ci", r"[[:alpha:]]\{1,44\}"], "é\n", (0, "1\n")),
-			(&["-ci", r"[[:alpha:]]\{1,45\}"], "é\n", (1, "0\n")),
-			// Past the engine's limit, a BRE: the bounded build refuses the
-			// whole list at once.
-			(&["-c", r"[[:alpha:]]\{1,5000\}"], "a\n", (0, "1\n")),
-			// An ERE, built without the literal fallback.
-			(&["-cE", "[[:alpha:]]{1,5000}"], "a\n", (0, "1\n")),
-			// Beside a back-reference the list does not parse, and the
-			// bounded build refuses the class in its own pattern.
-			(&["-c", "-e", r"[[:alpha:]]\{1,5000\}", "-e", r"\(b\)\1"], "a\n", (0, "1\n")),
-			// 100 patterns that each fit in the bound, counted together.
-			(&["-c", "-f", "classes"], "a\n", (0, "1\n")),
-		] {
-			let (mut host, capture) = Host::for_test_async("grep", stdin, tree.path());
-			host.set_test_var("LC_ALL", "C.UTF-8");
-			let code = run_parsed(args, &mut host).await;
-			let (out, err) = (capture.out(), capture.err());
-			if (code, out.as_str()) != expected {
-				failed.push(format!("grep {args:?} on {stdin:?}: {code}, {out:?}: {err}"));
+		for locale in locales {
+			for (args, stdin, expected) in [
+				// Just inside the bound of glibc's class, past it and inside the
+				// bound of the Unicode letters, and past both.
+				(&["-c", r"[[:alpha:]]\{1,42\}"][..], "é\n", (0, "1\n")),
+				(&["-c", r"[[:alpha:]]\{1,43\}"], "é\n", (0, "1\n")),
+				(&["-c", r"[[:alpha:]]\{1,44\}"], "é\n", (0, "1\n")),
+				(&["-c", r"[[:alpha:]]\{1,45\}"], "é\n", (1, "0\n")),
+				(&["-ci", r"[[:alpha:]]\{1,42\}"], "é\n", (0, "1\n")),
+				(&["-ci", r"[[:alpha:]]\{1,43\}"], "é\n", (0, "1\n")),
+				(&["-ci", r"[[:alpha:]]\{1,44\}"], "é\n", (0, "1\n")),
+				(&["-ci", r"[[:alpha:]]\{1,45\}"], "é\n", (1, "0\n")),
+				// Past the engine's limit, a BRE: the bounded build refuses the
+				// whole list at once.
+				(&["-c", r"[[:alpha:]]\{1,5000\}"], "a\n", (0, "1\n")),
+				// An ERE, built without the literal fallback.
+				(&["-cE", "[[:alpha:]]{1,5000}"], "a\n", (0, "1\n")),
+				// Beside a back-reference the list does not parse, and the
+				// bounded build refuses the class in its own pattern.
+				(&["-c", "-e", r"[[:alpha:]]\{1,5000\}", "-e", r"\(b\)\1"], "a\n", (0, "1\n")),
+				// 100 patterns that each fit in the bound, counted together.
+				(&["-c", "-f", "classes"], "a\n", (0, "1\n")),
+			] {
+				let (mut host, capture) = Host::for_test_async("grep", stdin, tree.path());
+				host.set_test_var("LC_ALL", locale);
+				for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+					if let Ok(value) = std::env::var(var) {
+						host.set_test_var(var, &value);
+					}
+				}
+				let code = run_parsed(args, &mut host).await;
+				let (out, err) = (capture.out(), capture.err());
+				if (code, out.as_str()) != expected {
+					failed.push(format!("LC_ALL={locale} grep {args:?} on {stdin:?}: {code}, {out:?}: {err}"));
+				}
 			}
 		}
 		assert!(failed.is_empty(), "{failed:#?}");
@@ -4888,7 +4986,8 @@ mod tests {
 	/// also in a class that holds `I`. In the C locale a range reads as written
 	/// and `-i` folds ASCII letters only. A back-reference in one pattern
 	/// leaves the others as they are, and `ı` stays a case of `I` on a line
-	/// that is not UTF-8, beside a pattern byte that is not UTF-8 too.
+	/// that is not UTF-8, beside a pattern byte that is not UTF-8 too. Each row
+	/// runs with this process's locale environment.
 	/// Regressed: `I` and `[[:upper:]]` did not match `ı`, `[a-Z]` was searched
 	/// as its own text (`-E` exited 2), `[A-z]` counted `_`, and `[[:lower:]]`
 	/// and `[[:upper:]]` held ASCII letters alone, `[[:alpha:]]` no digit.
@@ -4922,8 +5021,16 @@ mod tests {
 			("C.UTF-8", &["-ci", "-e", "^I$", "-e", r"\(y\)\1"], "\u{131}\n", (0, "1\n")),
 			("C.UTF-8", &["-ci", "-e", "[A-z]", "-e", r"\(y\)\1"], "_\n", (1, "0\n")),
 		] {
+			let (mut host, capture) = Host::for_test_async("grep", stdin.as_bytes(), "/");
+			host.set_test_var("LC_ALL", locale);
+			for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+				if let Ok(value) = std::env::var(var) {
+					host.set_test_var(var, &value);
+				}
+			}
+			let code = run_parsed(args, &mut host).await;
 			assert_eq!(
-				run_in_locale(args, stdin.as_bytes(), locale).await,
+				(code, capture.stdout()),
 				(expected.0, expected.1.as_bytes().to_vec()),
 				"LC_ALL={locale} grep {args:?}"
 			);
@@ -4941,7 +5048,13 @@ mod tests {
 				let argv: Vec<&OsStr> = std::iter::once(OsStr::new("grep"))
 					.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
 					.collect();
-				let vars = [("LC_ALL", "C.UTF-8")];
+				let copied: Vec<(&str, String)> = ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"]
+					.into_iter()
+					.filter_map(|var| std::env::var(var).ok().map(|value| (var, value)))
+					.collect();
+				let vars: Vec<(&str, &str)> = std::iter::once(("LC_ALL", "C.UTF-8"))
+					.chain(copied.iter().map(|(var, value)| (*var, value.as_str())))
+					.collect();
 				let (code, out, _) =
 					crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
 				let shown: Vec<String> =
