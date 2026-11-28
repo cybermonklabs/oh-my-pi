@@ -21,8 +21,13 @@ import { readSessionHeaderIdSync } from "./session-header-id";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
 
-/** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
-const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
+/**
+ * Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. It reads too: an
+ * append expected at a size first reads the writer's last line back through it.
+ */
+const SESSION_WRITE_FLAGS = fs.constants.O_RDWR | fs.constants.O_CREAT;
+/** Bytes at most, from its end, of the line a writer last wrote that it reads back before an append expected there. */
+const LAST_LINE_CHECK_BYTES = 4096;
 const utf8Decoder = new TextDecoder("utf-8");
 
 /**
@@ -63,6 +68,37 @@ export interface SessionStorageStat {
 	mtime: Date;
 }
 
+/**
+ * A session file opened for reading once, through one descriptor: every range
+ * comes from the file it opened, however the session path changes afterwards
+ * (see {@link SessionStorageWriter.openReaderSync}).
+ */
+export interface SessionFileReader {
+	/** UTF-8 bytes the file held when the reader opened it. */
+	readonly size: number;
+	/**
+	 * Where the last line written by the writer that opened this reader ends
+	 * in this file, or `undefined` when that writer wrote no line to this file
+	 * (none yet, or the session path named another file since) or the file no
+	 * longer holds that line's last bytes there.
+	 */
+	readonly writtenEnd: number | undefined;
+	/** The bytes `[start, end)` of the file, or fewer when it ends sooner. */
+	readRangeSync(start: number, end: number): Uint8Array;
+	close(): void;
+}
+
+/** Where {@link SessionStorageWriter.appendExpectedSync} may land a line. */
+export interface SessionAppendExpectation {
+	/**
+	 * UTF-8 bytes the file must hold before the line. The file must also be the one the writer holds, still named by
+	 * the session path, and when the writer's last line ended there, the file must still hold that line's last bytes.
+	 */
+	size: number;
+	/** When set, the file must also be the one this reader opened, and the session path must still name it. */
+	file?: SessionFileReader;
+}
+
 export interface SessionStorageWriter {
 	/**
 	 * Append one newline-terminated line.
@@ -84,6 +120,17 @@ export interface SessionStorageWriter {
 	 * Indexed backends update the local index immediately and queue remote I/O.
 	 */
 	appendSync?(line: string): void;
+	/**
+	 * {@link appendSync} that lands the line only where `expected` allows. The
+	 * check runs under the lock the append takes, right before the write, so
+	 * no writer that takes that lock changes the file between them. When it
+	 * fails, nothing is written, no error is latched, and it throws a
+	 * {@link SessionWriteConflictError} whose `actualSize` is what the file
+	 * held. Optional, with {@link openReaderSync}: file storage implements both.
+	 */
+	appendExpectedSync?(line: string, expected: SessionAppendExpectation): void;
+	/** Open the file the session path names for reading (see {@link SessionFileReader}). */
+	openReaderSync?(): SessionFileReader;
 	/** Resolve once all queued appends complete. No fsync. */
 	flush(): Promise<void>;
 	/** Drain synchronously flushable queued work when the backend supports it. No fsync. */
@@ -301,6 +348,78 @@ function statPathByHandle(filePath: string): fs.BigIntStats | undefined {
 	}
 }
 
+/** Whether `fd` holds `bytes` right before offset `end`. */
+function holdsBytesBefore(fd: number, end: number, bytes: Uint8Array): boolean {
+	const start = end - bytes.length;
+	if (start < 0) return false;
+	const read = Buffer.allocUnsafe(bytes.length);
+	for (let got = 0; got < read.length;) {
+		const count = fs.readSync(fd, read, got, read.length - got, start + got);
+		if (count === 0) return false;
+		got += count;
+	}
+	return read.equals(bytes);
+}
+
+/**
+ * The last line a writer wrote to the file it holds: where it ends, and up to
+ * {@link LAST_LINE_CHECK_BYTES} of its last bytes.
+ */
+interface WrittenLine {
+	end: number;
+	tail: Uint8Array;
+}
+
+/** {@link SessionFileReader} of the file backend: one read-only descriptor. */
+class FileSessionReader implements SessionFileReader {
+	readonly size: number;
+	readonly writtenEnd: number | undefined;
+	/** Identity of the file the reader opened, read through its descriptor. */
+	readonly ino: bigint;
+	readonly dev: bigint;
+	#fd: number;
+
+	/**
+	 * Open `fpath`; `writtenEnd` holds only when that is `written`, the file
+	 * `lastLine` was written to, and it still holds that line's last bytes.
+	 */
+	constructor(fpath: string, written: { ino: bigint; dev: bigint }, lastLine: WrittenLine | undefined) {
+		const fd = fs.openSync(fpath, "r");
+		try {
+			const opened = fs.fstatSync(fd, { bigint: true });
+			this.ino = opened.ino;
+			this.dev = opened.dev;
+			this.size = Number(opened.size);
+			this.writtenEnd =
+				lastLine &&
+				opened.ino === written.ino &&
+				opened.dev === written.dev &&
+				holdsBytesBefore(fd, lastLine.end, lastLine.tail)
+					? lastLine.end
+					: undefined;
+		} catch (err) {
+			fs.closeSync(fd);
+			throw err;
+		}
+		this.#fd = fd;
+	}
+
+	readRangeSync(start: number, end: number): Uint8Array {
+		const buffer = Buffer.allocUnsafe(Math.max(0, end - start));
+		let read = 0;
+		while (read < buffer.length) {
+			const bytes = fs.readSync(this.#fd, buffer, read, buffer.length - read, start + read);
+			if (bytes === 0) break;
+			read += bytes;
+		}
+		return buffer.subarray(0, read);
+	}
+
+	close(): void {
+		fs.closeSync(this.#fd);
+	}
+}
+
 class FileSessionStorageWriter implements SessionStorageWriter {
 	#fd: number;
 	/** Identity of the file `#fd` is open on: fixed for the descriptor's lifetime, so read once per descriptor. */
@@ -310,6 +429,11 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * last found it naming `#fd`; reset whenever `#fd` changes.
 	 */
 	#pathIdentity: { ino: bigint; dev: bigint } | undefined;
+	/**
+	 * The last line this writer wrote to the file `#fd` holds (see {@link WrittenLine}): `undefined` before the first
+	 * and after a re-open.
+	 */
+	#lastLine: WrittenLine | undefined;
 	#fpath: string;
 	#publishLock: ((append: () => void, landed: () => boolean) => void) | undefined;
 	#closed = false;
@@ -381,13 +505,11 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * A publish that renamed a fresh file over the session path leaves this
 	 * writer's descriptor on the orphaned previous inode, where the append would
 	 * be silently lost. Under the publish lock no cooperating replacement can
-	 * interleave, so re-open the live path when its identity changed.
+	 * interleave, so re-open the live path once its identity changed.
 	 *
-	 * Returns the size of the descriptor the next write appends to (the append
-	 * rollback point).
+	 * Returns the size of the new descriptor (the append rollback point).
 	 */
-	#reopenIfReplaced(): number {
-		if (this.#pathNamesHeld() !== false) return fs.fstatSync(this.#fd).size;
+	#reopen(): number {
 		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
 		writerRegistry.unregister(this);
 		try {
@@ -398,6 +520,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#fd = nextFd;
 		this.#heldIdentity = undefined;
 		this.#pathIdentity = undefined;
+		this.#lastLine = undefined;
 		writerRegistry.register(this, nextFd, this);
 		const next = fs.fstatSync(nextFd, { bigint: true });
 		this.#heldIdentity = { ino: next.ino, dev: next.dev };
@@ -407,7 +530,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	/**
 	 * Whether the descriptor the last append wrote through is still the file the
 	 * session path names. A vanished path counts as landed: nothing replaced it,
-	 * and `#reopenIfReplaced` would append to the same descriptor again.
+	 * and `#reopen` would not run, so the next append uses the same descriptor.
 	 */
 	#holdsLivePath(): boolean {
 		return this.#pathNamesHeld() !== false;
@@ -420,7 +543,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		return error;
 	}
 
-	/** Append `line` at the end of the held descriptor, rolling back to `originalSize` on failure. */
+	/** Append `line` at the end of the held descriptor, rolling back to `originalSize` on failure, and record it as the last line. */
 	#writeNow(line: string, originalSize: number): void {
 		const buf = Buffer.from(line, "utf-8");
 		let offset = 0;
@@ -461,9 +584,27 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 			}
 			throw writeError;
 		}
+		const tail =
+			buf.length > LAST_LINE_CHECK_BYTES ? Buffer.from(buf.subarray(buf.length - LAST_LINE_CHECK_BYTES)) : buf;
+		this.#lastLine = { end: originalSize + buf.length, tail };
 	}
 
 	appendSync(line: string): void {
+		this.#append(line, undefined);
+	}
+
+	appendExpectedSync(line: string, expected: SessionAppendExpectation): void {
+		const refused = this.#append(line, expected);
+		if (refused) throw refused;
+	}
+
+	openReaderSync(): SessionFileReader {
+		if (this.#closed) throw new Error("Writer closed");
+		return new FileSessionReader(this.#fpath, this.#heldFile(), this.#lastLine);
+	}
+
+	/** Append `line`; with `expected`, only when the file it would land in meets it, else write nothing and return the conflict. */
+	#append(line: string, expected: SessionAppendExpectation | undefined): SessionWriteConflictError | undefined {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		// Write in-body so software crash after the call still sees the entry.
@@ -472,18 +613,47 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		// post-checkpoint event. flush/flushSync remain no-op drains (no fsync).
 		// The publish lock serializes the append against a concurrent rewrite's
 		// check-then-rename, which would otherwise erase the appended turn.
+		let refused: SessionWriteConflictError | undefined;
+		const write = (size: number, replaced: boolean): void => {
+			refused = undefined;
+			if (expected) {
+				// The file this writer holds, still named by the path: a file renamed over it fails, whatever it holds.
+				let lands = !replaced && size === expected.size;
+				// And still ending there with this writer's last line: a same-size rewrite in place fails.
+				const last = this.#lastLine;
+				if (lands && last?.end === size) lands = holdsBytesBefore(this.#fd, size, last.tail);
+				const { file } = expected;
+				if (lands && file) {
+					const held = this.#heldFile();
+					lands =
+						file instanceof FileSessionReader &&
+						file.ino === held.ino &&
+						file.dev === held.dev &&
+						this.#pathNamesHeld() === true;
+				}
+				if (!lands) {
+					refused = new SessionWriteConflictError(this.#fpath, expected.size, size);
+					return;
+				}
+			}
+			this.#writeNow(line, size);
+		};
 		try {
 			if (this.#publishLock) {
 				this.#publishLock(
-					() => this.#writeNow(line, this.#reopenIfReplaced()),
+					() => {
+						const replaced = this.#pathNamesHeld() === false;
+						write(replaced ? this.#reopen() : fs.fstatSync(this.#fd).size, replaced);
+					},
 					() => this.#holdsLivePath(),
 				);
 			} else {
-				this.#writeNow(line, fs.fstatSync(this.#fd).size);
+				write(fs.fstatSync(this.#fd).size, expected !== undefined && this.#pathNamesHeld() === false);
 			}
 		} catch (err) {
 			throw this.#recordError(err);
 		}
+		return refused;
 	}
 
 	async append(line: string): Promise<void> {
@@ -679,7 +849,7 @@ export function probeSessionLeases(sessionIds: readonly string[]): SessionLeaseR
 }
 
 /** Approximate size (UTF-16 units synchronously, bytes through a sink) buffered per staging-file write when streaming a body. */
-const LINE_STREAM_CHUNK = 1 << 20;
+export const LINE_STREAM_CHUNK = 1 << 20;
 
 /**
  * Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation.
