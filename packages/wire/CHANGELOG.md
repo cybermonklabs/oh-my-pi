@@ -8,6 +8,10 @@
 - Added the TSP picker `search` mode `bar`: the search is a pill beside the list with the `scopes` as round buttons after it, and a click on one sends `action {act:"scope", value}`.
 - Added `query` to the TSP picker's caret `anchor`: the `[from, to]` range of the anchor editor's text the picker's `query` is typed as, which a `bar` search shows instead of the editor.
 
+### Changed
+
+- The `entry` host frame's type admits `EntryPatchEntry`, the `entry_patch` record a host now sends live; guests apply it to the entries they hold and never show it ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.2.1] - 2026-11-25
 
 ### Added
