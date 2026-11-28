@@ -1689,17 +1689,17 @@ fn compile_label_command(
 	cmd: &mut Command,
 	_context: &mut ProcessingContext,
 ) -> SedResult<CommandHandling> {
-	/// Return true if `c` is in the POSIX portable filename character set.
-	fn is_portable_filename_char(c: char) -> bool {
-		c.is_ascii_alphanumeric()  // A–Z, a–z, 0–9
-        || matches!(c, '.' | '_' | '-')
+	/// Return true if `c` ends a label. As in GNU sed, a label holds any other
+	/// character: `:a+b` names `a+b`.
+	fn ends_label(c: char) -> bool {
+		c.is_whitespace() || matches!(c, ';' | '}' | '#')
 	}
 
 	line.advance(); // Skip the command character
 	line.eat_spaces(); // Skip any leading whitespace
 
 	let mut label = String::new();
-	while !line.eol() && is_portable_filename_char(line.current()) {
+	while !line.eol() && !ends_label(line.current()) {
 		label.push(line.current());
 		line.advance();
 	}
