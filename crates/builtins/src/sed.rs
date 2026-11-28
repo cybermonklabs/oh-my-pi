@@ -1190,6 +1190,7 @@ fn compile_regex(
 		crate::bre::bre_to_ere(pattern, crate::bre::Backrefs::Supported, crate::bre::StackedRepeats::Refused).map(std::borrow::Cow::Owned)
 	}
 	.map_err(|e| e.gnu_message().to_string())?;
+	let translated = write_u_escapes(&translated, icase);
 	let multiline_classes;
 	let pattern = if multiline {
 		multiline_classes = exclude_newline_from_negated_classes(translated.as_ref());
@@ -1220,6 +1221,33 @@ fn compile_regex(
 	})?;
 
 	Ok(Some(compiled))
+}
+
+/// Writes the `\u` pairs `parse_regex` leaves for the engines, which would
+/// read `\u0061` as `a`: GNU reads an escaped `u` in a regex as the letter,
+/// and under `I` as nothing at all (measured: `sed 's/\u0061/X/I'` leaves
+/// `u0061` and `U0061`). Every other escape pair is copied as it is.
+fn write_u_escapes(pattern: &str, icase: bool) -> std::borrow::Cow<'_, str> {
+	if !pattern.contains(r"\u") {
+		return std::borrow::Cow::Borrowed(pattern);
+	}
+	let mut result = String::with_capacity(pattern.len());
+	let mut chars = pattern.chars();
+	while let Some(c) = chars.next() {
+		if c != '\\' {
+			result.push(c);
+			continue;
+		}
+		match chars.next() {
+			Some('u') => result.push_str(if icase { r"(?:\b\B)" } else { "u" }),
+			Some(next) => {
+				result.push('\\');
+				result.push(next);
+			},
+			None => result.push('\\'),
+		}
+	}
+	std::borrow::Cow::Owned(result)
 }
 
 /// Adds `\n` to every negated bracket class of a translated pattern: under
@@ -3683,8 +3711,9 @@ fn create_control_char(x: char) -> Option<char> {
 	char::from_u32(u32::from(transformed))
 }
 
-/// Parse a character escape valid in all contexts (RE pattern, substitution,
-/// transliterarion) and return the corresponding char.
+/// Parse a character escape of a regex, a substitution or a transliteration
+/// and return the corresponding char. In a regex and a bracket `\u` and `\U`
+/// never reach it: GNU reads them as the letters there.
 /// At entry line.current() must have advanced after the `\\`.
 /// Advance line to the first character not part of the escape.
 /// Return `None` if an invalid escape has been specified.
@@ -3870,7 +3899,10 @@ fn parse_character_class(
 			if line.eol() {
 				break;
 			}
-			if let Some(decoded) = parse_char_escape(line) {
+			// `\u` and `\U` name no character in a bracket either: the
+			// backslash and the letter are members, as GNU reads them.
+			let decoded = if matches!(line.current(), 'u' | 'U') { None } else { parse_char_escape(line) };
+			if let Some(decoded) = decoded {
 				result.push(decoded);
 			} else {
 				result.push('\\');
@@ -3984,6 +4016,19 @@ pub fn parse_regex(
 					_ => None,
 				} {
 					result.push_str(anchor);
+					line.advance();
+					continue;
+				}
+				// GNU reads `\u` and `\U` in a regex as the letters: in GNU they
+				// convert case in a replacement, and name no character here.
+				// `\U` is its letter; `\u` stays a pair, because under `I` GNU's
+				// escaped `u` matches nothing, and `compile_regex` writes it
+				// once it knows the flags.
+				if matches!(line.current(), 'u' | 'U') {
+					if line.current() == 'u' {
+						result.push('\\');
+					}
+					result.push(line.current());
 					line.advance();
 					continue;
 				}
@@ -10297,6 +10342,42 @@ mod tests {
 		assert_eq!(
 			(code, capture.err().as_str()),
 			(1, "sed: -e expression #1, char 4: unknown command: `M'\n")
+		);
+	}
+
+	// Failure: `\u` and `\U` in a regex or a bracket were read as Unicode
+	// escapes, so `s/\u007bx/Y/` searched `{x`, `s/\u0028x)/Y/` opened a group
+	// and `[\u003a]` was `[:]`. GNU reads them as the letters there, and in GNU
+	// they convert case only in a replacement.
+	#[test]
+	fn builtin_reads_u_escapes_in_a_regex_as_the_letters() {
+		for (args, stdin, out) in [
+			(&[r"s/\u007bx/Y/"][..], "u007bx\n{x\n", "Y\n{x\n"),
+			(&[r"s/\U0000007bx/Y/"][..], "U0000007bx\n", "Y\n"),
+			(&[r"s/\u0061/Y/"][..], "u0061\na\n", "Y\na\n"),
+			(&["-E", r"s/\u0061/Y/"][..], "u0061\na\n", "Y\na\n"),
+			(&["-n", r"/\u0061/p"][..], "u0061\na\n", "u0061\n"),
+			(&[r"s/x\u/Y/"][..], "xu\n", "Y\n"),
+			// Without the decoding there is no bracket to read as a class.
+			(&[r"s/\u005b:alpha:]/X/"][..], "a\nx\n", "a\nx\n"),
+			// In a bracket the backslash and the letter are members.
+			(&[r"s/[\u003a]/X/"][..], "u\n:\n\\\n", "X\n:\nX\n"),
+			(&[r"s/[\U0000003a]/X/"][..], "U\n", "X\n"),
+			(&[r"s/[\u003aa\u003a]/X/"][..], ":\na\nb\n", ":\nX\nb\n"),
+			// Under `I` an escaped `u` matches nothing, and `U` matches either
+			// case.
+			(&[r"s/\u0061/X/I"][..], "u0061\nU0061\na\nA\n", "u0061\nU0061\na\nA\n"),
+			(&[r"s/x\u*/Y/I"][..], "xu\nxU\n", "Yu\nYU\n"),
+			(&["-n", r"/\u0061/Ip"][..], "u0061\nb\n", ""),
+			(&[r"s/\U0000007bx/Y/I"][..], "U0000007bx\nu0000007BX\n", "Y\nY\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
+			assert_eq!((code, capture.out().as_str()), (0, out), "{args:?}: {}", capture.err());
+		}
+		let (code, capture) = crate::host::run_util::<Sed>(&["-E", r"s/\u0028x)/Y/"], "u0028x)\n", "/");
+		assert_eq!(
+			(code, capture.out().as_str(), capture.err()),
+			(1, "", "sed: -e expression #1, char 13: Unmatched ) or \\)\n".to_owned())
 		);
 	}
 
