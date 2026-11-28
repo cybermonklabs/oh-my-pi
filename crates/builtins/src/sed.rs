@@ -202,11 +202,10 @@ pub enum Address {
 #[derive(Debug)]
 /// A single part of an RE replacement
 pub enum ReplacementPart {
-	Literal(String),      // Normal text
+	Literal(Vec<u8>),     // Normal text, as bytes (a numeric escape is one byte)
 	WholeMatch,           // &
 	Group(u32),           // \1 to \9
 	Case(CaseConversion), // \U, \L, \E, \u, \l (GNU extension)
-	Unconverted(char),    // \ before a non-ASCII character: copied as it is
 }
 
 /// A case conversion of the text that follows it in a replacement
@@ -323,13 +322,6 @@ impl CaseState {
 		}
 		result.extend_from_slice(&text[copied..]);
 	}
-
-	/// Append an escaped non-ASCII character. GNU sed copies it as it is,
-	/// and drops a `\u` or `\l` not yet used, while `\U` and `\L` go on.
-	fn append_unconverted(&mut self, ch: char, result: &mut Vec<u8>) {
-		self.next = None;
-		result.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
-	}
 }
 
 // The maximum value allowed in regex quantifier
@@ -377,13 +369,12 @@ impl ReplacementTemplate {
 		let mut case = CaseState::default();
 		for part in &self.parts {
 			match part {
-				ReplacementPart::Literal(s) => case.append(s.as_bytes(), result),
+				ReplacementPart::Literal(s) => case.append(s, result),
 				ReplacementPart::WholeMatch => case.append(caps.get(0).unwrap().as_bytes(), result),
 				ReplacementPart::Group(n) => {
 					case.append(caps.get(*n as usize).map_or(&[][..], |m| m.as_bytes()), result);
 				},
 				ReplacementPart::Case(conversion) => case.set(*conversion),
-				ReplacementPart::Unconverted(ch) => case.append_unconverted(*ch, result),
 			}
 		}
 	}
@@ -393,11 +384,10 @@ impl ReplacementTemplate {
 		let mut case = CaseState::default();
 		for part in &self.parts {
 			match part {
-				ReplacementPart::Literal(s) => case.append(s.as_bytes(), result),
+				ReplacementPart::Literal(s) => case.append(s, result),
 				ReplacementPart::WholeMatch => case.append(m.as_bytes(), result),
 				ReplacementPart::Group(_) => panic!("unexpected Regex group replacement"),
 				ReplacementPart::Case(conversion) => case.set(*conversion),
-				ReplacementPart::Unconverted(ch) => case.append_unconverted(*ch, result),
 			}
 		}
 	}
@@ -1384,6 +1374,11 @@ fn exclude_newline_from_negated_classes(pattern: &str) -> String {
 	result
 }
 
+/// Append the UTF-8 bytes of `c`.
+fn push_char(bytes: &mut Vec<u8>, c: char) {
+	bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+}
+
 /// Compile a regular expression replacement string. Outside `posix` mode
 /// `\U`, `\L`, `\E`, `\u` and `\l` convert case, as in GNU sed.
 pub fn compile_replacement(
@@ -1392,7 +1387,7 @@ pub fn compile_replacement(
 	posix: bool,
 ) -> SedResult<ReplacementTemplate> {
 	let mut parts = Vec::new();
-	let mut literal = String::new();
+	let mut literal = Vec::new();
 
 	let delimiter = line.current();
 	line.advance();
@@ -1413,7 +1408,7 @@ pub fn compile_replacement(
 				// An escaped newline continues the replacement on the next line.
 				if line.eol() {
 					if let Some(next_line_string) = lines.next_line()? {
-						literal.push('\n');
+						literal.push(b'\n');
 						*line = ScriptCharProvider::new(&next_line_string);
 						continue;
 					}
@@ -1440,14 +1435,14 @@ pub fn compile_replacement(
 					// of the replacement, where a case conversion that a NUL
 					// ended starts again.
 					'\\' | '&' => {
-						literal.push(line.current());
+						push_char(&mut literal, line.current());
 						parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
 						line.advance();
 					},
 
 					// Literal delimiter
 					v if v == delimiter => {
-						literal.push(line.current());
+						push_char(&mut literal, line.current());
 						line.advance();
 					},
 
@@ -1477,31 +1472,36 @@ pub fn compile_replacement(
 							parse_char_escape(line)
 						};
 						if let Some(decoded) = decoded {
-							literal.push(decoded);
+							if numeric {
+								// As in GNU sed, a numeric escape gives one byte,
+								// its value modulo 256, which a case conversion reads
+								// with the bytes around it. GNU reads one that gives
+								// `&` or `\` as `\&` or `\\`, which end a piece.
+								let byte = decoded as u32 as u8;
+								literal.push(byte);
+								if matches!(byte, b'&' | b'\\') {
+									parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+								}
+							} else {
+								push_char(&mut literal, decoded);
+							}
 							// GNU reads `\c\\` as one escape, the control character
 							// of `\`, so what follows it is plain text.
 							if control && decoded == '\x1c' && !line.eol() && line.current() == '\\' {
 								line.advance();
 							}
-							// GNU reads a numeric escape that gives `&` or `\` as
-							// `\&` or `\\`, which end a piece.
-							if numeric && matches!(decoded, '&' | '\\') {
-								parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
-							}
 						} else {
 							// GNU drops the backslash of an unknown escape, which
 							// ends a piece of the replacement after its character.
-							// It copies an escaped non-ASCII character as it is.
-							let c = line.current();
-							if c.is_ascii() {
-								literal.push(c);
-								parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
-							} else {
-								if !literal.is_empty() {
-									parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
-								}
-								parts.push(ReplacementPart::Unconverted(c));
-							}
+							// An escaped non-ASCII character is copied as it is, as
+							// GNU does: the piece ends after its first byte and its
+							// other bytes start the next, so neither is a character
+							// to convert.
+							let mut buf = [0; 4];
+							let bytes = line.current().encode_utf8(&mut buf).as_bytes();
+							literal.push(bytes[0]);
+							parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+							literal.extend_from_slice(&bytes[1..]);
 							line.advance();
 						}
 					},
@@ -1517,7 +1517,7 @@ pub fn compile_replacement(
 			},
 
 			c => {
-				literal.push(c);
+				push_char(&mut literal, c);
 				line.advance();
 			},
 		}
@@ -2765,7 +2765,7 @@ mod tests {
 		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
 		assert_eq!(template.parts.len(), 1);
-		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == "hello"));
+		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == b"hello"));
 	}
 
 	#[test]
@@ -2774,7 +2774,7 @@ mod tests {
 		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
 		assert_eq!(template.parts.len(), 1);
-		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == "hell/o"));
+		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == b"hell/o"));
 	}
 
 	#[test]
@@ -2783,9 +2783,9 @@ mod tests {
 		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
 		assert_eq!(template.parts.len(), 4);
-		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == "prefix "));
+		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == b"prefix "));
 		assert!(matches!(&template.parts[1], ReplacementPart::Group(1)));
-		assert!(matches!(&template.parts[2], ReplacementPart::Literal(s) if s == " and "));
+		assert!(matches!(&template.parts[2], ReplacementPart::Literal(s) if s == b" and "));
 		assert!(matches!(&template.parts[3], ReplacementPart::Group(2)));
 	}
 
@@ -2795,7 +2795,7 @@ mod tests {
 		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
 		assert_eq!(template.parts.len(), 2);
-		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == "The match was: "));
+		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == b"The match was: "));
 		assert!(matches!(&template.parts[1], ReplacementPart::WholeMatch));
 	}
 
@@ -2805,7 +2805,7 @@ mod tests {
 		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
 		assert_eq!(template.parts.len(), 2);
-		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == "The match was: "));
+		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == b"The match was: "));
 		assert!(matches!(&template.parts[1], ReplacementPart::WholeMatch));
 	}
 
@@ -2814,15 +2814,15 @@ mod tests {
 		let (mut lines, mut chars) = make_providers("/Simon \\& Garfunkel/");
 		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
-		let text: String = template
+		let text: Vec<u8> = template
 			.parts
 			.iter()
-			.map(|part| match part {
-				ReplacementPart::Literal(s) => s.as_str(),
+			.flat_map(|part| match part {
+				ReplacementPart::Literal(s) => s.iter().copied(),
 				other => panic!("unexpected part {other:?}"),
 			})
 			.collect();
-		assert_eq!(text, "Simon & Garfunkel");
+		assert_eq!(text, b"Simon & Garfunkel");
 	}
 
 	#[test]
@@ -2833,7 +2833,7 @@ mod tests {
 		assert_eq!(template.parts.len(), 1);
 		assert!(matches!(
 			 &template.parts[0],
-			 ReplacementPart::Literal(s) if s == "line\nnewline\tend"
+			 ReplacementPart::Literal(s) if s == b"line\nnewline\tend"
 		));
 	}
 
@@ -2851,7 +2851,7 @@ mod tests {
 		assert_eq!(template.parts.len(), 1);
 		assert!(matches!(
 			 &template.parts[0],
-			 ReplacementPart::Literal(s) if s == "first line\n continued"
+			 ReplacementPart::Literal(s) if s == b"first line\n continued"
 		));
 	}
 
@@ -3020,7 +3020,7 @@ mod tests {
 
 		compile_subst_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap();
 		let CommandData::Substitution(subst) = &cmd.data else { panic!("Expected a substitution") };
-		assert!(matches!(&subst.replacement.parts[..], [ReplacementPart::Literal(text)] if text == "bar"));
+		assert!(matches!(&subst.replacement.parts[..], [ReplacementPart::Literal(text)] if text == b"bar"));
 	}
 
 	#[test]
@@ -3059,7 +3059,7 @@ mod tests {
 			CommandData::Substitution(subst) => {
 				assert_eq!(subst.replacement.parts.len(), 1);
 				assert!(
-					matches!(&subst.replacement.parts[0], ReplacementPart::Literal(s) if s == "bar")
+					matches!(&subst.replacement.parts[0], ReplacementPart::Literal(s) if s == b"bar")
 				);
 			},
 			_ => panic!("Expected CommandData::Substitution"),
@@ -10664,6 +10664,16 @@ mod tests {
 			(r"s/a/\Ua\x00bc\d038de/", &b"A\0bc&DE\n"[..]),
 			(r"s/a/\Ua\x00bc\o134de/", &b"A\0bc\\DE\n"[..]),
 			(r"s/a/\Ua\x00bc\x41de/", &b"A\0bcAde\n"[..]),
+			// A numeric escape gives one byte, its value modulo 256, and the
+			// bytes of a piece are read together: escapes that spell `é` are
+			// converted as `é`, and a byte that is no character is copied.
+			// The byte, not the value, decides whether the escape is `&`.
+			(r"s/a/\xc3\xa9/", "é\n".as_bytes()),
+			(r"s/a/\U\xc3\xa9\o303\o251\d195\d169/", "ÉÉÉ\n".as_bytes()),
+			(r"s/a/\u\xc3\xa9x/", "Éx\n".as_bytes()),
+			(r"s/a/\U\xe9x/", &b"\xe9X\n"[..]),
+			(r"s/a/\d300/", &b",\n"[..]),
+			(r"s/a/\Ua\x00bc\d294de/", &b"A\0bc&DE\n"[..]),
 		] {
 			let (code, capture) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
 			let stdout = capture.stdout();

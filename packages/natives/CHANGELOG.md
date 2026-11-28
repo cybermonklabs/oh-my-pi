@@ -9,6 +9,7 @@
 - Snapcompact renders with one installed font per transcript instead of shipping bitmap and Silver fonts.
 - Removed `htmlToMarkdown`, `htmlToText`, and `LynxSession`. Use `renderHtml` for offline HTML rendering or `Reader` for URL reads; interactive terminal browsing is no longer available.
 - Outside `--posix`, the `sed` builtin reads `\u` and `\U` in a replacement as GNU sed's case conversions, no longer as the escapes `\uXXXX` and `\UXXXXXXXX`: `s/a/\u0041x/` now writes `0041x`, where it wrote `Ax` ([#20932](https://github.com/can1357/oh-my-pi/pull/20932) by [@sjawhar](https://github.com/sjawhar))
+- A numeric escape (`\xHH`, `\oNNN`, `\dNNN`) in a `sed` builtin replacement gives one byte, its value modulo 256, as in GNU sed, no longer the UTF-8 bytes of a character: `s/a/\xe9/` now writes the byte `0xe9`, where it wrote `é`, and `s/a/\U\xc3\xa9/` writes `É` ([#20932](https://github.com/can1357/oh-my-pi/pull/20932) by [@sjawhar](https://github.com/sjawhar))
 
 ### Added
 
