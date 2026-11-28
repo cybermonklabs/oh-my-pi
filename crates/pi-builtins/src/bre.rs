@@ -12,8 +12,8 @@ use std::fmt::Write as _;
 ///
 /// `sed` compiles with `fancy-regex`, which does; `grep` compiles with
 /// `grep-regex` (the `regex` crate), which does not. When back-references are
-/// unsupported the sequence is passed through unchanged, leaving the caller's
-/// own compilation failure to decide what happens next.
+/// unsupported the sequence is passed through unchanged, for the caller to
+/// run: `grep` searches such a pattern with its own back-reference search.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(dead_code, reason = "each variant is used by a different utility feature")]
 pub(crate) enum Backrefs {
@@ -84,6 +84,10 @@ pub(crate) enum BreError {
 	/// An interval count above glibc's `RE_DUP_MAX`, 32767.
 	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
 	TooBig,
+	/// A back-reference to a group the pattern does not hold, such as `\1` or
+	/// `\(a\)\2`.
+	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
+	InvalidBackReference,
 }
 
 impl BreError {
@@ -97,6 +101,7 @@ impl BreError {
 			Self::InvalidRangeEnd => "Invalid range end",
 			Self::InvalidInterval => r"Invalid content of \{\}",
 			Self::TooBig => "Regular expression too big",
+			Self::InvalidBackReference => "Invalid back reference",
 		}
 	}
 }
@@ -1266,14 +1271,11 @@ mod tests {
 
 	#[test]
 	fn back_references_pass_through_when_the_engine_does_not() {
-		// THE FALLBACK CONTRACT, stated because `grep` depends on it.
+		// THE PASS-THROUGH CONTRACT, stated because `grep` depends on it.
 		//
-		// `grep-regex` cannot compile a back-reference at all. Rather than
-		// inventing a translation, the sequence is emitted unchanged, so the
-		// pattern fails to compile and `grep`'s `build_default_matcher`
-		// escapes it and matches it LITERALLY - which is exactly what
-		// happened before this module existed. The behaviour is unchanged by
-		// the refactor; it is not an endorsement of matching `\1` literally.
+		// `grep-regex` cannot compile a back-reference at all, so the
+		// sequence is emitted unchanged, and `grep` writes each `\1`-`\9` it
+		// finds as a named group for its own back-reference search.
 		assert_eq!(
 			bre_to_ere(r"\(a\)\1", Backrefs::Unsupported, LoneBrace::Invalid, Haystack::Lines)
 				.expect("translatable"),
