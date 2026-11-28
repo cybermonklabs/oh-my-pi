@@ -865,6 +865,22 @@ fn read_in_locale(
 	if utf8 { bre::case_as_glibc(pattern, ignore_case) } else { for_locale(pattern, unicode) }
 }
 
+/// `pattern`, a `-P` pattern, read as GNU grep 3.11 built against PCRE2 10.43
+/// or later reads it in a UTF-8 locale (`utf8`): PCRE2 runs with its Unicode
+/// properties there, and `\d` holds the ASCII digits alone
+/// (`PCRE2_EXTRA_ASCII_BSD`, the option `(?aD)` sets), so `٣` is no `\d` while
+/// `\p{Nd}` holds it.
+///
+/// GNU grep sets that option on the compile context. `grep-pcre2` and the
+/// `pcre2` crate have no setter for it, and `grep-pcre2` writes the start of
+/// the pattern string, so the option is written inline, at the start of each
+/// pattern's group. A pattern whose own `)` closes that group takes what
+/// follows out of its scope: `printf '٣\n' | grep -Pcw 'x)|(\d'` counts 1
+/// here, as before this option, where GNU grep counts 0.
+fn perl_ascii_digits(pattern: &str, utf8: bool) -> std::borrow::Cow<'_, str> {
+	if utf8 { format!("(?aD){pattern}").into() } else { pattern.into() }
+}
+
 /// Compile all patterns using the last-selected matcher mode, and the regex
 /// that extends the matches `-o` prints; see [`build_longest`].
 fn build_matcher(
@@ -893,8 +909,10 @@ fn build_matcher(
 			.utf(unicode)
 			.ucp(unicode)
 			.jit_if_available(pcre2_jit_enabled(host.var("OMP_PCRE2_JIT")));
+		let patterns: Vec<std::borrow::Cow<'_, str>> =
+			patterns.iter().map(|pattern| perl_ascii_digits(pattern, utf8)).collect();
 		return builder
-			.build_many(patterns)
+			.build_many(&patterns)
 			.map(|matcher| (Engine::Pcre(matcher), None))
 			.map_err(|error| error.to_string());
 	}
