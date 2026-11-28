@@ -749,13 +749,14 @@ fn normalize_context_args(argv: Vec<OsString>) -> Vec<OsString> {
 /// match the text `(a)\1` rather than the bytes the user typed. The literal
 /// fallback must reproduce the user's pattern, which is what it did before the
 /// translation step existed. Returns the patterns that compiled instead of
-/// `patterns` when any fell back. A pattern the engine refuses only as bigger
-/// than its size limit falls back too where `too_big` is
-/// [`TooBig::Literal`].
+/// `patterns` when any fell back. `unicode` is as for [`for_locale`]. A
+/// pattern the engine refuses only as bigger than its size limit falls back
+/// too where `too_big` is [`TooBig::Literal`].
 fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 	builder: &RegexMatcherBuilder,
 	patterns: &[P],
 	fallbacks: &[F],
+	unicode: bool,
 	too_big: TooBig,
 ) -> Result<(RegexMatcher, Option<Vec<String>>), String> {
 	debug_assert_eq!(patterns.len(), fallbacks.len());
@@ -774,7 +775,7 @@ fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 			match builder.build(pattern) {
 				Ok(_) => Ok(pattern.to_owned()),
 				Err(error) if refused(&error) => Err(error.to_string()),
-				Err(_) => Ok(regex::escape(fallback.as_ref())),
+				Err(_) => Ok(for_locale(regex::escape(fallback.as_ref()).into(), unicode).into_owned()),
 			}
 		})
 		.collect::<Result<_, _>>()?;
@@ -820,6 +821,34 @@ fn utf8_alpha_builder(builder: &RegexMatcherBuilder) -> RegexMatcherBuilder {
 	bounded
 }
 
+/// `pattern`, written in the `regex` crate's syntax, for a matcher built with
+/// Unicode on where `unicode`, else off. With Unicode off (a single-byte
+/// locale, where each byte is a character) each character outside ASCII is
+/// written as the `\x` escapes of its UTF-8 bytes, which the `regex` crate then
+/// reads as those bytes: `é*` repeats its last byte and `[é]` holds either
+/// byte, as GNU grep reads them. A character after a backslash is left for the
+/// `regex` crate to refuse, as before.
+fn for_locale(pattern: std::borrow::Cow<'_, str>, unicode: bool) -> std::borrow::Cow<'_, str> {
+	use std::fmt::Write as _;
+
+	if unicode || pattern.is_ascii() {
+		return pattern;
+	}
+	let mut written = String::with_capacity(pattern.len() * 4);
+	let mut escaped = false;
+	for c in pattern.chars() {
+		if c.is_ascii() || escaped {
+			written.push(c);
+		} else {
+			for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+				let _ = write!(written, r"\x{byte:02X}");
+			}
+		}
+		escaped = c == '\\' && !escaped;
+	}
+	std::borrow::Cow::Owned(written)
+}
+
 /// Compile all patterns using the last-selected matcher mode, and the regex
 /// that extends the matches `-o` prints; see [`build_longest`].
 fn build_matcher(
@@ -830,14 +859,23 @@ fn build_matcher(
 	ignore_case: bool,
 	prints_matches: bool,
 ) -> Result<(Engine, Option<meta::Regex>), String> {
+	// Where the locale is known to be single-byte (C, POSIX, and a byte locale
+	// such as ISO-8859-1, whose `MB_CUR_MAX` is 1) each byte is a character, as
+	// GNU grep reads it: `.` and a bracket expression match one byte, and the
+	// classes, word edges and case folding are ASCII. In UTF-8 and in a
+	// multibyte locale that is not (GB18030, EUC-JP) a byte is not always a
+	// character, and where libc cannot be asked it is not known to be one; in
+	// each the line is read as text, as before.
+	let utf8 = crate::locale::ctype_is_utf8(host);
+	let unicode = utf8 || !crate::locale::ctype_is_single_byte(host);
 	if mode == MatchMode::Perl {
 		let mut builder = PcreMatcherBuilder::new();
 		builder
 			.caseless(ignore_case)
 			.word(cli.word && !cli.line_regexp)
 			.whole_line(cli.line_regexp)
-			.utf(true)
-			.ucp(true)
+			.utf(unicode)
+			.ucp(unicode)
 			.jit_if_available(pcre2_jit_enabled(host.var("OMP_PCRE2_JIT")));
 		return builder
 			.build_many(patterns)
@@ -852,17 +890,22 @@ fn build_matcher(
 	let mut builder = RegexMatcherBuilder::new();
 	builder
 		.case_insensitive(ignore_case && !patterns.is_empty())
+		.unicode(unicode)
 		.word(cli.word && !cli.line_regexp)
 		.whole_line(cli.line_regexp);
 	if cli.null_data {
 		builder.line_terminator(Some(b'\0'));
 	}
 	if mode == MatchMode::Fixed {
-		let escaped: Vec<String> = patterns.iter().map(|pattern| regex::escape(pattern)).collect();
+		let escaped: Vec<String> = patterns
+			.iter()
+			.map(|pattern| for_locale(regex::escape(pattern).into(), unicode).into_owned())
+			.collect();
 		return builder
 			.build_many(&escaped)
 			.map(|matcher| {
-				(Engine::Rust(matcher), build_longest(prints_matches, &escaped, cli, ignore_case))
+				let longest = build_longest(prints_matches, &escaped, cli, ignore_case, unicode);
+				(Engine::Rust(matcher), longest)
 			})
 			.map_err(|error| error.to_string());
 	}
@@ -871,8 +914,7 @@ fn build_matcher(
 	// of the search (`-e` and `-f`) build with them together within
 	// `UTF8_ALPHA_SIZE_LIMIT`; elsewhere every pattern is built as before,
 	// with the ASCII class.
-	let utf8 = patterns.iter().any(|pattern| pattern.contains("[:alpha:]"))
-		&& crate::locale::ctype_is_utf8(host);
+	let letters = utf8 && patterns.iter().any(|pattern| pattern.contains("[:alpha:]"));
 	if mode == MatchMode::Default {
 		// BRE is a distinct dialect, not ERE with different escaping: `\+` is
 		// the operator and a bare `+` is a literal. Translating through the
@@ -894,25 +936,27 @@ fn build_matcher(
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
 				)
+				.map(|ere| for_locale(ere.into(), unicode).into_owned())
 			})
 			.collect::<Result<_, _>>()
 			.map_err(|e: bre::BreError| e.message().to_owned())?;
-		if utf8 {
-			let letters: Vec<String> =
+		if letters {
+			let with_letters: Vec<String> =
 				translated.iter().map(|ere| alpha_by_locale(ere.into()).into_owned()).collect();
 			let bounded = utf8_alpha_builder(&builder);
 			if let Ok((matcher, sanitized)) =
-				build_default_matcher(&bounded, &letters, patterns, TooBig::Refused)
+				build_default_matcher(&bounded, &with_letters, patterns, unicode, TooBig::Refused)
 			{
-				let compiled = sanitized.as_deref().unwrap_or(&letters);
-				let longest = build_longest(prints_matches, compiled, cli, ignore_case);
+				let compiled = sanitized.as_deref().unwrap_or(&with_letters);
+				let longest = build_longest(prints_matches, compiled, cli, ignore_case, unicode);
 				return Ok((Engine::Rust(matcher), longest));
 			}
 		}
 		let (matcher, sanitized) =
-			build_default_matcher(&builder, &translated, patterns, TooBig::Literal)?;
+			build_default_matcher(&builder, &translated, patterns, unicode, TooBig::Literal)?;
 		let compiled = sanitized.as_deref().unwrap_or(&translated);
-		return Ok((Engine::Rust(matcher), build_longest(prints_matches, compiled, cli, ignore_case)));
+		let longest = build_longest(prints_matches, compiled, cli, ignore_case, unicode);
+		return Ok((Engine::Rust(matcher), longest));
 	}
 
 	// The `regex` crate reads an ERE's repetition otherwise than GNU grep: it
@@ -922,15 +966,15 @@ fn build_matcher(
 		.iter()
 		.map(|pattern| {
 			bre::check_brackets(pattern, ignore_case)?;
-			bre::ere_to_rust(pattern)
+			bre::ere_to_rust(pattern).map(|ere| for_locale(ere, unicode))
 		})
 		.collect::<Result<Vec<_>, _>>()
 		.map_err(|e: bre::BreError| e.message().to_owned())?;
-	if utf8 {
-		let letters: Vec<_> =
+	if letters {
+		let with_letters: Vec<_> =
 			patterns.iter().map(|ere| alpha_by_locale((&**ere).into())).collect();
-		if let Ok(matcher) = utf8_alpha_builder(&builder).build_many(&letters) {
-			let longest = build_longest(prints_matches, &letters, cli, ignore_case);
+		if let Ok(matcher) = utf8_alpha_builder(&builder).build_many(&with_letters) {
+			let longest = build_longest(prints_matches, &with_letters, cli, ignore_case, unicode);
 			return Ok((Engine::Rust(matcher), longest));
 		}
 	}
@@ -938,7 +982,8 @@ fn build_matcher(
 	builder
 		.build_many(&patterns)
 		.map(|matcher| {
-			(Engine::Rust(matcher), build_longest(prints_matches, &patterns, cli, ignore_case))
+			let longest = build_longest(prints_matches, &patterns, cli, ignore_case, unicode);
+			(Engine::Rust(matcher), longest)
 		})
 		.map_err(|error| error.to_string())
 }
@@ -947,16 +992,17 @@ fn build_matcher(
 /// starts where it does, as GNU grep prints it: the engine takes the first
 /// pattern, and the first alternative, that matches at a position. It is the
 /// alternation of the `patterns` the engine compiled, read as the engine reads
-/// them, under [`MatchKind::All`], so that a search anchored at a match's
-/// start ends at the last match there. `None` where `-o` prints no match
-/// (`!prints_matches`) or no match can be longer than the engine's: under
-/// `-x`, for one pattern with no alternative and no repetition, or when it
-/// does not compile.
+/// them (with Unicode where `unicode`), under [`MatchKind::All`], so that a
+/// search anchored at a match's start ends at the last match there. `None`
+/// where `-o` prints no match (`!prints_matches`) or no match can be longer
+/// than the engine's: under `-x`, for one pattern with no alternative and no
+/// repetition, or when it does not compile.
 fn build_longest<P: AsRef<str>>(
 	prints_matches: bool,
 	patterns: &[P],
 	cli: &GrepArgs,
 	ignore_case: bool,
+	unicode: bool,
 ) -> Option<meta::Regex> {
 	if !prints_matches
 		|| cli.line_regexp
@@ -981,7 +1027,7 @@ fn build_longest<P: AsRef<str>>(
 		meta::Regex::config().match_kind(MatchKind::All).auto_prefilter(false).utf8_empty(false);
 	meta::Regex::builder()
 		.configure(config)
-		.syntax(syntax::Config::new().case_insensitive(ignore_case).utf8(false))
+		.syntax(syntax::Config::new().case_insensitive(ignore_case).unicode(unicode).utf8(false))
 		.build(&pattern)
 		.ok()
 }
@@ -4045,7 +4091,17 @@ mod tests {
 	/// skipped `f\xe9o`, `-w caf` found `caf` inside a word, `-P` matched
 	/// nothing there, `-o -e f -e f.o` printed `f`, and `-c '[^\351]'` did not
 	/// count all five lines. Each expectation is GNU grep 3.11's stdout under
-	/// `LC_ALL=C`.
+	/// `LC_ALL=C`. A multibyte locale that is not UTF-8 is no byte locale: in
+	/// zh_CN.GB18030 `\xa8\xa6` is the letter é, so `-iw fox` finds no word in
+	/// `\xa8\xa6fox`, and GNU grep 3.11 exits 1 with no output. Failure mode: the
+	/// bytes were read as characters there too, and the line matched. The row
+	/// runs twice: in the process's own locale environment, and in a shell that
+	/// exports a `LOCPATH` this process lacks, holding that locale, where libc
+	/// here cannot be asked and the line is still read as text. A byte locale
+	/// libc loads with `MB_CUR_MAX` 1 reads a byte to a character as C does: in
+	/// de_DE.ISO-8859-1 `-o f.o` prints `f\xe9o`. Failure mode: the probe
+	/// answered no and the line was read as text. Each is skipped where the
+	/// system does not make the locale.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn the_c_locale_reads_a_line_that_is_not_utf8_a_byte_to_a_character() {
 		let input = b"caf\xe9 foo\nx\xc3(y foo\nplain foo bar\ncafe\nf\xe9o\n";
@@ -4078,6 +4134,61 @@ mod tests {
 			let lines = b"caf\xe9\nab\xffc\nok\nx\xc3(y\n\xff\xfe\n";
 			let (code, out, _) = crate::host::run_extra_bytes(&argv, lines, &cwd, &vars).await;
 			assert_eq!((code, out.as_slice()), (0, &b"5\n"[..]), "grep -c [^\\xe9]");
+		}
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		{
+			let locale = "zh_CN.GB18030";
+			if crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
+				let (mut host, capture) = Host::for_test_async("grep", &b"\xa8\xa6fox\n"[..], "/");
+				host.set_test_var("LC_ALL", locale);
+				for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+					if let Ok(value) = std::env::var(var) {
+						host.set_test_var(var, &value);
+					}
+				}
+				let code = run_parsed(&["-iw", "fox"], &mut host).await;
+				assert_eq!((code, capture.stdout()), (1, Vec::new()), "grep -iw fox in {locale}");
+			} else {
+				eprintln!("skipping: the {locale} locale is not installed");
+			}
+		}
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		{
+			let locales = tempfile::tempdir().unwrap();
+			let made = std::process::Command::new("localedef")
+				.args(["-c", "-i", "zh_CN", "-f", "GB18030"])
+				.arg(locales.path().join("zh_CN.GB18030"))
+				.output();
+			if made.is_ok() && locales.path().join("zh_CN.GB18030/LC_CTYPE").exists() {
+				let (mut host, capture) = Host::for_test_async("grep", &b"\xa8\xa6fox\n"[..], "/");
+				host.set_test_var("LC_ALL", "zh_CN.GB18030");
+				host.set_test_var("LOCPATH", locales.path().to_str().unwrap());
+				let code = run_parsed(&["-iw", "fox"], &mut host).await;
+				assert_eq!(
+					(code, capture.stdout()),
+					(1, Vec::new()),
+					"grep -iw fox in zh_CN.GB18030 of the shell's LOCPATH"
+				);
+			} else {
+				eprintln!("skipping: localedef cannot make the zh_CN.GB18030 locale");
+			}
+		}
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		{
+			let locale = "de_DE.ISO-8859-1";
+			if crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
+				let (mut host, capture) = Host::for_test_async("grep", &b"f\xe9o\n"[..], "/");
+				host.set_test_var("LC_ALL", locale);
+				for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+					if let Ok(value) = std::env::var(var) {
+						host.set_test_var(var, &value);
+					}
+				}
+				let code = run_parsed(&["-o", "f.o"], &mut host).await;
+				assert_eq!((code, capture.stdout()), (0, b"f\xe9o\n".to_vec()), "grep -o f.o in {locale}");
+			} else {
+				eprintln!("skipping: the {locale} locale is not installed");
+			}
 		}
 	}
 }
