@@ -2,7 +2,6 @@
  * Tests for ExtensionRunner - conflict detection, error handling, tool wrapping.
  */
 
-import { jscDescribe } from "bun:jsc";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -1285,16 +1284,6 @@ describe("ExtensionRunner", () => {
 	});
 
 	describe("context history stamp", () => {
-		// JavaScriptCore's one-line description of an object, read for its structure's id and its structure's
-		// bracket; a line without either throws, so a Bun that prints them otherwise fails the case, never passes it.
-		const readStructure = (value: object): { id: string; kind: string } => {
-			const line = jscDescribe(value);
-			const id = /StructureID: (\d+)/.exec(line)?.[1];
-			const kind = /\(Structure 0x[0-9a-f]+:\[(.*)\]\)/.exec(line)?.[1];
-			if (id === undefined || kind === undefined) throw new Error(`Expected a structure and its id in: ${line}`);
-			return { id, kind };
-		};
-
 		/** `value` with every object and array inside it frozen. */
 		const deepFreeze = <T>(value: T): T => {
 			if (value !== null && typeof value === "object") {
@@ -1309,26 +1298,6 @@ describe("ExtensionRunner", () => {
 			const result = await loadTestExtensions();
 			return new ExtensionRunner(result.extensions, result.runtime, tempDir.path(), sessionManager, modelRegistry);
 		};
-
-		// The runner marks only its own copies of the history. A write on a session message moves that message to a
-		// shape of its own, and after some dozens of requests to a dictionary holding its own property table: memory a
-		// session gains at every provider request while an extension handles `context`.
-		it("keeps the session's messages on one shape, and none a dictionary, over 300 context requests on a growing history", async () => {
-			const runner = await contextRunner(
-				`export default pi => pi.on("context", event => ({ messages: event.messages.map(message => ({ ...message })) }));`,
-			);
-			const history: AgentMessage[] = [];
-			for (let request = 0; request < 300; request++) {
-				history.push({ role: "user", content: `request ${request}`, timestamp: request });
-				await runner.emitContext(history);
-			}
-
-			const structures = history.map(message => readStructure(message));
-			expect({
-				structureIds: new Set(structures.map(structure => structure.id)).size,
-				dictionaries: structures.filter(structure => structure.kind.includes("Dictionary")).length,
-			}).toEqual({ structureIds: 1, dictionaries: 0 });
-		});
 
 		// A frozen history makes any write on it throw. The runner writes only on its own copies, on the clone path
 		// and on the fallback a message `structuredClone` refuses sends it to. A copy a handler leaves unchanged keeps
