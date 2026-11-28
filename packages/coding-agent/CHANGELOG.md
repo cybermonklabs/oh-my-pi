@@ -357,6 +357,7 @@
 - Model discovery reads the reasoning effort ladder, default level and mandatory flag from `/v1/models` rows that publish them as a `reasoning: { supported_efforts, default_effort, mandatory }` object (the OpenRouter shape), not only from flat `supported_reasoning_levels` ([#20879](https://github.com/can1357/oh-my-pi/pull/20879) by [@Xytronix](https://github.com/Xytronix))
 - Agent Activity no longer drops the first response it reads after a sync that showed no row for the agent (a prompt read before its answer, or a response whose text an `entry_patch` record removed) ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 - A collab guest keeps the host's whole model context when the host's entries link to an entry guests never receive, at join, after a compaction and after an `entry_patch` record ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+- After a resume, a reload or a compaction, the model again sees a turn that a cut stream or a malformed function call ended and that the session continued from, with the reminder that continued it, instead of a continuation with nothing before it
 
 ### Removed
 

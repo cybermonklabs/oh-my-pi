@@ -3,7 +3,8 @@
  * entries it already holds.
  *
  * Some passes change an entry after its line is written: a retry saga marks
- * the attempts it recovered (`retryRecovery`), compaction stamps its dead-end
+ * the attempts it recovered (`retryRecovery`), a continuation marks the failed
+ * turn it continued from (`continued`), compaction stamps its dead-end
  * `warning` and corrects `tokensAfter`, snapcompact stores its archive without
  * reasoning (`preserveData`), and an elide pass replaces heavy content with
  * placeholders. `SessionManager.patchEntries` sets those fields on the live
@@ -133,6 +134,7 @@ function toEntryFields({ warning, tokensAfter, preserveData, content }: EntryFie
 
 function toMessageFields({
 	retryRecovery,
+	continued,
 	contextSnapshot,
 	elidedOutputTokens,
 	prunedAt,
@@ -140,6 +142,7 @@ function toMessageFields({
 }: MessageFieldsPatch): MessageFieldsPatch {
 	const fields: Writable<MessageFieldsPatch> = {};
 	if (retryRecovery !== undefined) fields.retryRecovery = cloneJsonTree(retryRecovery);
+	if (continued !== undefined) fields.continued = continued;
 	if (contextSnapshot !== undefined) fields.contextSnapshot = cloneJsonTree(contextSnapshot);
 	if (elidedOutputTokens !== undefined) fields.elidedOutputTokens = elidedOutputTokens;
 	if (prunedAt !== undefined) fields.prunedAt = prunedAt;
