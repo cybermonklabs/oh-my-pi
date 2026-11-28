@@ -82,6 +82,15 @@ rust_binary(
 # 158.6 s, so max(2 x 158.6, 158.6 + 240) = 398.6 s: "long" (900 s), not the
 # 300 s of a medium test, which a hang that starts after 60 s would reach
 # unnamed.
+#
+# That timeout bounds a hang; a slowdown of the whole target, every test
+# still reporting, it lets run to 900 s. The run budget bounds that: the
+# runner stops the binary at LIBTEST_BOUND_RUN_BUDGET seconds and fails the
+# run, naming the target. 400 s is 1.4 times the longest correct run of 26 in
+# the gate (285.7 s, sami-checks run 45981292826; then 280.8 s, 46118404752,
+# and 280.0 s, 46036206702). The 300 s the target had before d813268bed was
+# never crossed by a correct run, but by 14 s at most, so the slowdowns
+# between 300 and 400 s that it caught it caught only by that margin.
 rust_test(
     name = "pi-shell_test",
     timeout = "long",
@@ -94,6 +103,7 @@ rust_test(
     crate = ":pi-shell",
     data = glob(["src/testkit/fixtures/**"]),
     edition = "2024",
+    env = {"LIBTEST_BOUND_RUN_BUDGET": "400"},
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     rustc_flags = select({
         # Cargo.toml `[profile.dev.package.pi-shell]`: the bash engine's
@@ -183,6 +193,22 @@ _LONG_INTEGRATION_TESTS = [
     "zle_hist_pty",
 ]
 
+# Their run budgets (LIBTEST_BOUND_RUN_BUDGET, as for pi-shell_test above):
+# the 300 s each had as a medium test, which no correct run crossed in 28
+# gate runs (2026-11-25 to 2026-11-28; the longest: zsh_comp_y02 211.2 s in
+# 45821320132, zsh_comp_y01 108.5 s in 46107470864, zle_widgets_pty 108.3 s
+# in 45762751760, zle_hist_pty 76.9 s in 45722788663). zsh_comp_y03 has none:
+# correct runs took 313.2 s (45981292826) and 364.0 s (46118404752), and two
+# were stopped at 300 s while still reporting (45762751760, 45821320132), so
+# its old 300 s failed correct runs. zle_vi_pty has none: upstream deleted
+# its file (e1ec8e1159), so the release this lands in has no such target.
+_RUN_BUDGETS = {
+    "zsh_comp_y02": "300",
+    "zle_widgets_pty": "300",
+    "zsh_comp_y01": "300",
+    "zle_hist_pty": "300",
+}
+
 rust_test_suite(
     name = "pi-shell_integration_tests",
     srcs = glob(
@@ -215,6 +241,8 @@ rust_test_suite(
 # 45351216411). Measured as _LONG_INTEGRATION_TESTS are, in the same eight
 # gate runs, it needs more: of its 8 correct runs, the longest took 480.5 s
 # (run 45762775961), so max(2 x 480.5, 480.5 + 240) = 961.0 s, past "long".
+# Its run budget is the 900 s it had before: no correct gate run crossed it
+# (the longest, 528 s or more by a Bazel progress line in 45657005123).
 rust_test(
     name = "pi-shell_integration_tests_tests/zsh_computil_args_pty_test",
     timeout = "eternal",
@@ -224,6 +252,7 @@ rust_test(
     crate_root = "tests/zsh_computil_args_pty.rs",
     data = _INTEGRATION_DATA,
     edition = "2024",
+    env = {"LIBTEST_BOUND_RUN_BUDGET": "900"},
     proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
     rustc_env = _INTEGRATION_RUSTC_ENV,
     rustc_flags = _INTEGRATION_RUSTC_FLAGS,
@@ -240,6 +269,7 @@ rust_test(
         crate_root = "tests/" + f + ".rs",
         data = _INTEGRATION_DATA,
         edition = "2024",
+        env = {"LIBTEST_BOUND_RUN_BUDGET": _RUN_BUDGETS[f]} if f in _RUN_BUDGETS else {},
         proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
         rustc_env = _INTEGRATION_RUSTC_ENV,
         rustc_flags = _INTEGRATION_RUSTC_FLAGS,
