@@ -304,13 +304,15 @@ enum CommandExecutionError {
 	// exit code 255
 	UrgentlyFailed,
 	Killed { name: OsString, signal: i32 },
-	/// The command could not be started: nothing executable has its name
-	/// (`PermissionDenied`), or the host could not start it. Status 126, and
-	/// xargs stops, with `xargs: Command could not be run: ERROR`. A refusal of
-	/// its `exec` by the system (`EACCES`, a `#!` interpreter's error, a
-	/// working directory past `PATH_MAX`) is no error here: the shell reports
-	/// it and the command's status is 126.
-	CannotRun(io::Error),
+	/// The command named so could not be started: nothing executable has its
+	/// name (`PermissionDenied`: no execute bit, a directory, or a `#!`
+	/// interpreter that cannot be executed), or the host could not start it.
+	/// Status 126, and xargs stops, with `xargs: NAME: strerror`, as GNU's
+	/// xargs reports it. A refusal of its `exec` by the system that the lookup
+	/// does not foresee (a `#!` interpreter past `NAME_MAX`, a working
+	/// directory past `PATH_MAX`) is no error here: the shell reports it and
+	/// the command's status is 126.
+	CannotRun { name: OsString, error: io::Error },
 	/// Nothing runs under this command name (status 127).
 	NotFound(OsString),
 	/// The system refuses a command line as too long even with one input
@@ -327,7 +329,9 @@ impl CommandExecutionError {
 		let (name, text) = match self {
 			Self::UrgentlyFailed => return b"Command exited with code 255".to_vec(),
 			Self::Killed { name, signal } => (name, format!(": terminated by signal {signal}")),
-			Self::CannotRun(err) => return format!("Command could not be run: {err}").into_bytes(),
+			Self::CannotRun { name, error } => {
+				(name, format!(": {}", crate::host::run_strerror(error)))
+			},
 			Self::NotFound(name) => (name, ": No such file or directory".to_owned()),
 			Self::ArgumentSize => {
 				return b"can't call exec() due to argument size restrictions".to_vec();
@@ -368,7 +372,7 @@ fn cannot_run(error: io::Error, name: &OsStr) -> CommandExecutionError {
 	if error.kind() == io::ErrorKind::NotFound {
 		CommandExecutionError::NotFound(name.to_owned())
 	} else {
-		CommandExecutionError::CannotRun(error)
+		CommandExecutionError::CannotRun { name: name.to_owned(), error }
 	}
 }
 
@@ -1295,7 +1299,7 @@ impl Utility for Xargs {
 					match command_error {
 						CommandExecutionError::UrgentlyFailed => 124,
 						CommandExecutionError::Killed { .. } => 125,
-						CommandExecutionError::CannotRun(_) => 126,
+						CommandExecutionError::CannotRun { .. } => 126,
 						CommandExecutionError::NotFound(_) => 127,
 						CommandExecutionError::ArgumentSize => 1,
 					}
@@ -2009,7 +2013,7 @@ mod tests {
 		let (code, _, err) = run_simple(&["cd"], "definitely-missing-dir\n").await;
 		assert_eq!(code, 123);
 		assert!(err.contains("cd:"), "got: {err:?}");
-		assert!(!err.contains("could not be run"), "got: {err:?}");
+		assert!(!err.contains("xargs:"), "got: {err:?}");
 	}
 
 	#[tokio::test]
@@ -2019,16 +2023,15 @@ mod tests {
 		assert_eq!(err, "xargs: definitely-not-a-real-command-xyz: No such file or directory\n");
 	}
 
-	/// A file that cannot be executed: 126 and `xargs: Command could not be
-	/// run: ERROR`, as at 9058ab9d (not `xargs: NAME: strerror`).
+	/// A file that cannot be executed: 126 and `xargs: NAME: strerror`, as
+	/// GNU's xargs reports it.
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn unexecutable_command_yields_126() {
 		let file = tempfile::NamedTempFile::new().expect("temporary command");
 		let command = file.path().to_str().expect("utf8 temporary path");
 		let (code, _, err) = run_simple(&[command], "x\n").await;
-		let denied = io::Error::from_raw_os_error(libc::EACCES);
-		assert_eq!((code, err), (126, format!("xargs: Command could not be run: {denied}\n")));
+		assert_eq!((code, err), (126, format!("xargs: {command}: Permission denied\n")));
 	}
 
 	#[tokio::test]
