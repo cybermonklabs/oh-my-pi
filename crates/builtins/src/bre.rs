@@ -975,4 +975,116 @@ mod tests {
 			assert_eq!(ere_to_rust(pattern, true), Err(BreError::RepetitionOperandMissing), "{pattern}");
 		}
 	}
+
+	/// GNU grep and sed refuse each pattern below where glibc's regex
+	/// compiler or GNU's dfa does: a class name without its outer brackets,
+	/// and a collating element beyond ASCII where the locale named has no
+	/// collation rules. Regressed: the pattern was searched, and its count or
+	/// substitution taken for GNU's answer.
+	#[cfg(all(feature = "util.grep", feature = "util.sed"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_bracket_expression_gnu_refuses_is_refused() {
+		use crate::{
+			grep::Grep,
+			host::{AsyncUtility, Host, run_async_util, run_util},
+			sed::Sed,
+		};
+
+		async fn grep_in(locale: &str, args: &[&str], stdin: &str) -> (i32, String) {
+			let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			let argv = std::iter::once("grep").chain(args.iter().copied());
+			let parsed = <Grep as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+			let code = parsed.run(&mut host).await;
+			let _ = host.sync_output().await;
+			(code, capture.out())
+		}
+
+		let refused = (2, String::new());
+		let one = (0, "1\n".to_owned());
+		for (locale, args, stdin, expected) in [
+			// "character class syntax is [[:space:]], not [:space:]", in an
+			// ERE and after `^` too.
+			("C.UTF-8", &["-c", "[:alpha:]"][..], "a:\n", &refused),
+			("C.UTF-8", &["-cE", "[:alpha:]"], "a:\n", &refused),
+			("C.UTF-8", &["-c", "[^:alpha:]"], "a:\n", &refused),
+			// "Invalid collation character": C, POSIX and C.UTF-8 have no
+			// collation rules, so a collating element is one byte there.
+			("C.UTF-8", &["-c", "[[.\u{e9}.]]"], "\u{e9}\n", &refused),
+			("C.UTF-8", &["-c", "[[=\u{e9}=]]"], "\u{e9}\n", &refused),
+			("POSIX", &["-c", "[[.\u{e9}.]]"], "\u{e9}\n", &refused),
+			// The forms GNU takes: colons around a range or a class, and a
+			// collating element in ASCII.
+			("C.UTF-8", &["-c", "[:a-z:]"], "a:\n", &one),
+			("C.UTF-8", &["-c", "[:[:digit:]:]"], "a:\n", &one),
+			("C.UTF-8", &["-c", "[[=a=]]"], "a\n\u{e9}\n", &one),
+		] {
+			assert_eq!(&grep_in(locale, args, stdin).await, expected, "LC_ALL={locale} grep {args:?}");
+		}
+		// A locale with collation rules takes `[[=é=]]`, as glibc reads it
+		// there, and GNU reads a locale the system cannot load as C. No
+		// locale here names `é` a collating symbol, so `[[.é.]]` is refused.
+		#[cfg(unix)]
+		{
+			let locale = "en_US.UTF-8";
+			let loadable = crate::locale::locale_loadable(locale, libc::LC_COLLATE_MASK);
+			let expected = if loadable { &one } else { &refused };
+			let args = ["-c", "[[=\u{e9}=]]"];
+			assert_eq!(&grep_in(locale, &args, "\u{e9}\nx\n").await, expected, "{locale} loadable: {loadable}");
+			let args = ["-c", "[[.\u{e9}.]]"];
+			assert_eq!(&grep_in(locale, &args, "\u{e9}\nx\n").await, &refused, "{locale}");
+		}
+		let (code, capture) = run_async_util::<Grep>(&["-c", "[:alpha:]"], "a:\n", "/").await;
+		assert_eq!(
+			(code, capture.out(), capture.err()),
+			(2, String::new(), "grep: character class syntax is [[:space:]], not [:space:]\n".to_owned())
+		);
+
+		// GNU sed's dfa refuses the class name with its panic status, 4, once
+		// glibc compiled the pattern; glibc's own errors come first.
+		for (args, stdin, code) in [
+			(&["s/[:alpha:]/X/"][..], "a:\n", 4),
+			(&[r"s/\([:alpha:]\)/x/"], "x\n", 4),
+			(&["-n", "/[:alpha:]/p"], "x\n", 4),
+			(&["s/[:alpha:][z-a]/x/"], "x\n", 1),
+		] {
+			let (status, capture) = run_util::<Sed>(args, stdin, "/");
+			assert_eq!((status, capture.out().as_str()), (code, ""), "sed {args:?}: {}", capture.err());
+		}
+		let (_, capture) = run_util::<Sed>(&["s/[:alpha:]/X/"], "a:\n", "/");
+		assert_eq!(capture.err(), "sed: character class syntax is [[:space:]], not [:space:]\n");
+		// `\u` and `\U` are the letters in a regex, so neither pattern holds
+		// a class name without its outer brackets.
+		for (args, stdin) in [(&[r"s/\u005b:alpha:]/X/"][..], "x\n"), (&[r"s/[\u003aa\u003a]/X/"], "b\n")] {
+			let (status, capture) = run_util::<Sed>(args, stdin, "/");
+			assert_eq!((status, capture.out().as_str()), (0, stdin), "sed {args:?}: {}", capture.err());
+		}
+
+		// Unless `POSIXLY_CORRECT` is set, even empty, where GNU sed's dfa only
+		// warns; `--posix` keeps the refusal, and grep refuses either way.
+		let sed_with = |posixly_correct: Option<&str>, args: &[&str], stdin: &str| {
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			if let Some(value) = posixly_correct {
+				host.set_test_var("POSIXLY_CORRECT", value);
+			}
+			let argv = std::iter::once("sed").chain(args.iter().copied());
+			let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+			(crate::host::Utility::run(parsed, &mut host), capture.out())
+		};
+		for (posixly_correct, args, stdin, expected) in [
+			(Some("1"), &["s/[:alpha:]/X/"][..], "a:\n", (0, "X:\n")),
+			(Some("1"), &["-n", "/[:alpha:]/p"], "a:\n", (0, "a:\n")),
+			(Some(""), &["s/[:alpha:]/X/"], "x\n", (0, "x\n")),
+			(None, &["--posix", "s/[:alpha:]/X/"], "a:\n", (4, "")),
+		] {
+			let (code, out) = sed_with(posixly_correct, args, stdin);
+			assert_eq!((code, out.as_str()), expected, "POSIXLY_CORRECT={posixly_correct:?} sed {args:?}");
+		}
+		let (mut host, capture) = Host::for_test_async("grep", "a:\n", "/");
+		host.set_test_var("POSIXLY_CORRECT", "1");
+		let parsed = <Grep as clap::Parser>::try_parse_from(["grep", "-c", "[:alpha:]"]).expect("arguments parse");
+		let code = parsed.run(&mut host).await;
+		let _ = host.sync_output().await;
+		assert_eq!((code, capture.out()), refused, "POSIXLY_CORRECT=1 grep");
+	}
 }
