@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `AgentOptions.imagePlaceholder` (read with `Agent.imagePlaceholderFor(model)`) and `TokenizerOptions.imagePlaceholder`: the text a request carries in place of each image, which the tokenizer then counts instead of the image's pixels ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+- Added `wrapFileMention(path, content)`, the `<file>` wrapper an `@file` mention sends for one file, so a host's converter and the tokenizer count the same text ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- Fixed branch summaries overrunning the summarizer's input on branches with described images or saved call notices ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added
