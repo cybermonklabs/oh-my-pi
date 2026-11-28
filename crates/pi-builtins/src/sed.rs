@@ -360,8 +360,9 @@ pub enum CommandData {
 pub struct InputAction {
 	/// Next command to execute (rather than commands from start)
 	pub next_command: Option<Rc<RefCell<Command>>>,
-	/// Data to prepend to the read contents
-	pub prepend:      String,
+	/// Data to prepend to the read contents (`N`), or `None` where the read
+	/// line replaces the pattern space (`n`)
+	pub prepend:      Option<String>,
 }
 
 #[cfg(test)]
@@ -1447,7 +1448,10 @@ fn compile_subst_command(
 	}
 	cmd.data = CommandData::Substitution(subst);
 
-	parse_command_ending(lines, line, cmd)?;
+	// As in GNU sed, a `}` ends the flags: it is left to close the block.
+	if line.eol() || line.current() != '}' {
+		parse_command_ending(lines, line, cmd)?;
+	}
 	Ok(CommandHandling::Continue)
 }
 
@@ -1589,7 +1593,7 @@ pub fn compile_subst_flags(
 				return Ok(()); // 'w' is the last flag allowed
 			},
 
-			';' | '\n' => break,
+			';' | '\n' | '}' => break,
 
 			other => {
 				return compilation_error(lines, line, format!("invalid substitute flag: '{other}'"));
@@ -8595,14 +8599,14 @@ fn process_file(
 		// Set the script command from which to start.
 		let mut current: Option<Rc<RefCell<Command>>> =
 			if let Some(action) = context.input_action.take() {
-				// Continue processing the `N` command.
-				let current_line = pattern.as_str()?;
-				// `N` joins the lines with the record separator, a NUL under -z.
-				let mut combined_lines = action.prepend;
-				combined_lines.push(char::from(context.separator()));
-				combined_lines.push_str(current_line);
+				// Continue processing the `n` or `N` command.
+				if let Some(mut combined_lines) = action.prepend {
+					// `N` joins the lines with the record separator, a NUL under -z.
+					combined_lines.push(char::from(context.separator()));
+					combined_lines.push_str(pattern.as_str()?);
 
-				pattern.set_to_string(combined_lines, pattern.is_newline_terminated());
+					pattern.set_to_string(combined_lines, pattern.is_newline_terminated());
+				}
 				action.next_command
 			} else {
 				// Start from the script top.
@@ -8709,7 +8713,20 @@ fn process_file(
 					list(output, &pattern, width)?;
 				},
 				'n' => {
-					break;
+					// With no next line, end the script: the pattern space is
+					// printed as at the end of any cycle.
+					if reader.last_line()? && (context.last_file || context.separate) {
+						break;
+					}
+					// Print the pattern space, and go on with the next command
+					// once the next line is read in its place, as for `N`.
+					if !context.quiet {
+						write_chunk(output, context, &pattern)?;
+					}
+					flush_appends(output, context)?;
+					context.input_action =
+						Some(InputAction { next_command: command.next.clone(), prepend: None });
+					continue 'lines;
 				},
 				'N' => {
 					// With no next line GNU sed ends the script: the pattern
@@ -8727,7 +8744,7 @@ fn process_file(
 					// copying the accumulated pattern space each time.
 					context.input_action = Some(InputAction {
 						next_command: command.next.clone(),
-						prepend:      std::mem::take(pattern.fields_mut()?.0),
+						prepend:      Some(std::mem::take(pattern.fields_mut()?.0)),
 					});
 					continue 'lines;
 				},
@@ -8885,13 +8902,13 @@ pub fn process_all_files(
 		context.input_name = path.quote().to_string();
 		process_file(commands.clone(), &mut reader, output, context, host)?;
 
-		// Handle any N command remains.
+		// Handle any N command remains; `n` printed its pattern space already.
 		if context.last_file
 			&& !context.separate
 			&& !context.quiet
 			&& let Some(action) = context.input_action.take()
+			&& let Some(mut pending) = action.prepend
 		{
-			let mut pending = action.prepend;
 			pending.push('\n');
 			output.write_str(pending)?;
 		}
@@ -9605,7 +9622,8 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths, utf8: bool) -> Proces
 		length:           matches.get_one::<u32>("length").map_or(70, |v| *v as usize),
 		quiet:            matches.get_flag("quiet"),
 		posix:            matches.get_flag("posix"),
-		separate:         matches.get_flag("separate"),
+		// As in GNU sed, `-i` implies `-s`: each file is edited on its own.
+		separate:         matches.get_flag("separate") || matches.contains_id("in-place"),
 		sandbox:          matches.get_flag("sandbox"),
 		unbuffered:       matches.get_flag("unbuffered"),
 		null_data:        matches.get_flag("null-data"),
