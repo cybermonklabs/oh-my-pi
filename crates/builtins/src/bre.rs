@@ -1185,4 +1185,73 @@ mod tests {
 		let _ = host.sync_output().await;
 		assert_eq!((code, capture.out()), refused, "POSIXLY_CORRECT=1 grep");
 	}
+
+	/// Repetition operators and intervals read as glibc and GNU's dfa read
+	/// them for GNU grep and nl, and GNU sed. Regressed: a leading `*` or
+	/// `{1}` stopped grep, a `\{` with nothing to repeat was refused where
+	/// grep and nl read it as text, and a brace after a word assertion or a
+	/// malformed interval after an atom was read the other way round.
+	#[cfg(all(feature = "util.grep", feature = "util.nl", feature = "util.sed"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn repetition_operators_and_intervals_read_as_glibc_reads_them() {
+		use crate::{
+			grep::Grep,
+			host::{run_async_util, run_util},
+			nl::Nl,
+			sed::Sed,
+		};
+
+		for (args, stdin, expected) in [
+			// An ERE operator with nothing to repeat is skipped.
+			(&["-cE", "*x"][..], "x\n", (0, "1\n")),
+			(&["-cE", "(*a)"], "a\nb\n", (0, "1\n")),
+			// After an anchor an operator repeats it, as GNU's dfa reads it,
+			// but glibc skips it, so a `)` right after it closes no group.
+			(&["-cE", "^*{1,2,3}"], "{1,2,3}\n", (0, "1\n")),
+			(&["-cE", "(^*a)"], "a\nab\nx\n", (0, "2\n")),
+			// A BRE `\{` with nothing to repeat is text, whatever its count.
+			(&["-c", r"\{"], "{\n", (0, "1\n")),
+			(&["-c", r"\{1"], "{1\n", (0, "1\n")),
+			(&["-c", r"\{32768\}"], "{32768}\n", (0, "1\n")),
+			// A guard, refused before this change too: GNU's dfa still refuses
+			// a class name without its outer brackets after it.
+			(&["-c", r"\{1[:alpha:]"], "a\n", (2, "")),
+			// At the start of a branch, after a word assertion a brace that
+			// makes no interval is text.
+			(&["-c", r"\B\{\}"], "{}\n", (0, "1\n")),
+			(&["-cE", r"\B{}"], "{}\n", (0, "1\n")),
+			// After an atom a repetition repeats the word assertion, as before:
+			// GNU's answer depends on which of its matchers decides, 1 in the
+			// C locale, where these rows run, and 0 in a UTF-8 locale.
+			(&["-c", r"a\<*"], "a\n", (0, "1\n")),
+			// After an atom glibc refuses an interval with a third part, but
+			// right after `` \` `` or `\'` the brace stays text, as before.
+			(&["-cE", r"\w{1,2,3}"], "x{1,2,3}\n", (2, "")),
+			(&["-cE", "(^){1,2,3}"], "x\n", (2, "")),
+			(&["-cE", r"x\`{1,2,3}"], "a\n", (1, "0\n")),
+			// An ERE that starts with an interval reads its text after `{`.
+			(&["-Eow", "{1}"], "{1}\n", (0, "1}\n")),
+			(&["-Eo", "{1}y"], "x{1}y\n", (0, "1}y\n")),
+		] {
+			let (code, capture) = run_async_util::<Grep>(args, stdin, "/").await;
+			assert_eq!((code, capture.out().as_str()), expected, "grep {args:?}: {}", capture.err());
+		}
+		for (args, message) in [
+			(&["-E", "a{1,2,3}"][..], r"Invalid content of \{\}"),
+			(&["-E", "(^*)"], r"Unmatched ( or \("),
+			// With nothing to repeat GNU's dfa reads the count, in its words.
+			(&["-E", "{32768}"], "regular expression too big"),
+		] {
+			let (code, capture) = run_async_util::<Grep>(args, "a\n", "/").await;
+			let err = format!("grep: {message}\n");
+			assert_eq!((code, capture.out(), capture.err()), (2, String::new(), err), "grep {args:?}");
+		}
+
+		// nl reads the brace as text too, and GNU sed refuses it; the sed row
+		// is a guard, refused before this change too.
+		let (code, capture) = run_util::<Nl>(&[r"-bp\{"], "a\n{\n", "/");
+		assert_eq!((code, capture.out().as_str()), (0, "       a\n     1\t{\n"), "{}", capture.err());
+		let (code, capture) = run_util::<Sed>(&["-n", r"/\{1[:alpha:]/p"], "a\n", "/");
+		assert_eq!((code, capture.out().as_str()), (1, ""), "{}", capture.err());
+	}
 }
