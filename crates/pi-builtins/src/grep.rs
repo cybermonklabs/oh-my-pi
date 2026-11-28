@@ -503,6 +503,21 @@ struct Options {
 	longest:             Option<meta::Regex>,
 }
 
+impl Options {
+	/// Writes the group separator and the record terminator after it, and
+	/// returns whether there is a separator (none without a context option or
+	/// under `--no-group-separator`). The sink and
+	/// [`FileSearch::write_separator`] both write it through here.
+	fn write_group_separator(&self, out: &mut impl Write) -> io::Result<bool> {
+		let Some(separator) = &self.group_separator else {
+			return Ok(false);
+		};
+		out.write_all(separator)?;
+		out.write_all(&[self.record.terminator])?;
+		Ok(true)
+	}
+}
+
 #[derive(Clone)]
 struct PathRule {
 	include: bool,
@@ -1067,7 +1082,8 @@ struct UnselectedContext {
 	after_printed: bool,
 	/// The lines of trailing context still to print, from `held`'s front.
 	pending:       usize,
-	/// Whether a run was met, so the next group is separated from it.
+	/// Whether a run was met, in this input or an earlier one, so the next
+	/// group is separated from it.
 	used:          bool,
 	/// Whether the last line read is one `-v` would select.
 	in_run:        bool,
@@ -1091,20 +1107,25 @@ impl UnselectedContext {
 
 /// A search sink that renders GNU-compatible records and tracks selection.
 struct GrepSink<'a, M: Matcher, W: Write> {
-	out:         &'a mut W,
-	matcher:     &'a M,
-	display:     &'a [u8],
-	opts:        &'a Options,
-	match_count: u64,
-	any_match:   bool,
-	binary:      bool,
+	out:          &'a mut W,
+	matcher:      &'a M,
+	display:      &'a [u8],
+	opts:         &'a Options,
+	match_count:  u64,
+	any_match:    bool,
+	binary:       bool,
 	/// Where the last line the search reported ends, to tell where a new
 	/// group of lines starts.
-	last_end:    Option<u64>,
+	last_end:     Option<u64>,
 	/// The lines of trailing context left once `-m`'s count is reached.
-	after_left:  usize,
+	after_left:   usize,
 	/// The context `-v` with a negative `-m` prints, when it does.
-	unselected:  Option<UnselectedContext>,
+	unselected:   Option<UnselectedContext>,
+	/// Whether an earlier input started a group of lines or selected a line:
+	/// the first line this input prints then follows the group separator.
+	grouped:      bool,
+	/// See [`Searched::opened_group`].
+	opened_group: bool,
 }
 
 impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
@@ -1163,12 +1184,15 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 	}
 
 	/// Writes the group separator before the line at `offset` when it does
-	/// not follow the last line the search reported. GNU grep prints it
-	/// wherever a context option was given, with a count of 0 too, and under
-	/// `-o`, which prints no context line.
+	/// not follow the last line the search reported, or, for the first line
+	/// of the input, when an earlier input started a group of lines or
+	/// selected a line. GNU grep prints it wherever a context option was
+	/// given, with a count of 0 too, and under `-o`, which prints no context
+	/// line.
 	fn separate(&mut self, offset: u64, length: usize) -> io::Result<()> {
-		let gap = self.last_end.is_some_and(|end| end != offset);
+		let gap = self.last_end.map_or(self.grouped, |end| end != offset);
 		self.last_end = Some(offset.saturating_add(length as u64));
+		self.opened_group = true;
 		if gap {
 			self.write_separator()?;
 		}
@@ -1176,9 +1200,7 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 	}
 
 	fn write_separator(&mut self) -> io::Result<()> {
-		if let Some(separator) = &self.opts.group_separator {
-			self.out.write_all(separator)?;
-			self.out.write_all(&[self.opts.record.terminator])?;
+		if self.opts.write_group_separator(self.out)? {
 			self.flush_record()?;
 		}
 		Ok(())
@@ -1232,6 +1254,7 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 			}
 			state.pending = self.opts.after;
 			state.used = true;
+			self.opened_group = true;
 		}
 		state.in_run = selected;
 		state.held_bytes += line.len();
@@ -1476,10 +1499,36 @@ fn display_path_for_operand(operand: &OsStr, resolved: &Path, path: &Path) -> Pa
 
 /// One searched file's output, handed to the consumer in path order.
 struct FileSearch {
-	out:       Vec<u8>,
-	err:       Vec<u8>,
-	had_error: bool,
-	matched:   io::Result<bool>,
+	out:          Vec<u8>,
+	err:          Vec<u8>,
+	had_error:    bool,
+	matched:      io::Result<bool>,
+	/// See [`Searched::opened_group`].
+	opened_group: bool,
+}
+
+impl FileSearch {
+	/// Writes the group separator when the file started a group of lines and
+	/// an earlier input started one or selected a line (`grouped`): the file
+	/// was searched as though none had.
+	fn write_separator(&self, out: &mut impl Write, opts: &Options, grouped: bool) -> io::Result<()> {
+		if self.opened_group && grouped {
+			opts.write_group_separator(out)?;
+		}
+		Ok(())
+	}
+}
+
+/// What the search of one input tells the inputs after it, also when an error
+/// ended it early: the lines it printed before that keep their separators.
+struct Searched {
+	/// Whether the input selected a line.
+	matched:      bool,
+	/// Whether it started a group of lines: printed a line, or, under `-v`
+	/// with a negative `-m`, began a run. An input searched as though no
+	/// earlier input had started one or selected a line gets the group
+	/// separator before its output when one had.
+	opened_group: bool,
 }
 
 /// What one search worker reuses across files: its searcher, read buffer, output buffer, and the opener of a walked tree's files.
@@ -1588,11 +1637,13 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 	}
 
 	/// Classifies one file's search result; a broken pipe stops the search, any other error is reported per file.
-	fn finish(&self, display_path: &Path, searched: io::Result<bool>, out: Vec<u8>) -> FileSearch {
+	/// What the file selected and printed before an error counts as for a file searched to its end.
+	fn finish(&self, display_path: &Path, searched: (Searched, io::Result<()>), out: Vec<u8>) -> FileSearch {
+		let (searched, outcome) = searched;
 		let mut err = Vec::new();
 		let mut had_error = false;
-		let matched = match searched {
-			Ok(matched) => Ok(matched),
+		let matched = match outcome {
+			Ok(()) => Ok(searched.matched),
 			// Propagate BrokenPipe to stop the search; the host maps its status.
 			Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(error),
 			Err(error) => {
@@ -1605,27 +1656,32 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 						describe_search_error(&error)
 					);
 				}
-				Ok(false)
+				Ok(searched.matched)
 			},
 		};
-		FileSearch { out, err, had_error, matched }
+		FileSearch { out, err, had_error, matched, opened_group: searched.opened_group }
 	}
 
 	/// Pushes `input` through the worker's searcher into its output buffer, failing with the cancellation error once the halt is raised.
+	/// The file is searched as though no earlier input had started a group of lines (see [`Searched::opened_group`]). Returns what it
+	/// selected and started, also when an error ended it early, with that error.
 	async fn push_input(
 		&self,
 		input: &mut Input,
 		display: &[u8],
 		worker: &mut Worker,
-	) -> io::Result<bool> {
+	) -> (Searched, io::Result<()>) {
 		let Worker { searcher, buf, out, .. } = worker;
 		if lists_unmatched(&self.opts) {
-			if self.halt.raised() {
-				return Err(pi_vfs::cancelled());
+			let listed = async {
+				if self.halt.raised() {
+					return Err(pi_vfs::cancelled());
+				}
+				input.read(buf).await?;
+				self.opts.record.write_path_record(out, Some(display))
 			}
-			input.read(buf).await?;
-			self.opts.record.write_path_record(out, Some(display))?;
-			return Ok(false);
+			.await;
+			return (Searched { matched: false, opened_group: false }, listed);
 		}
 		let terminator = bound_terminator(searcher, &self.matcher);
 		let mut sink = GrepSink {
@@ -1639,24 +1695,29 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 			last_end: None,
 			after_left: 0,
 			unselected: self.opts.unselected_context.then(UnselectedContext::default),
+			grouped: false,
+			opened_group: false,
 		};
 		let mut search = searcher.search_push(&self.matcher, &mut sink);
-		let mut run = 0;
-		loop {
-			if self.halt.raised() {
-				return Err(pi_vfs::cancelled());
+		let pushed = async {
+			let mut run = 0;
+			loop {
+				if self.halt.raised() {
+					return Err(pi_vfs::cancelled());
+				}
+				let read = input.read(buf).await?;
+				if read == 0 {
+					break;
+				}
+				check_run(terminator, &mut run, &buf[..read])?;
+				if !search.push(&buf[..read])? {
+					break;
+				}
 			}
-			let read = input.read(buf).await?;
-			if read == 0 {
-				break;
-			}
-			check_run(terminator, &mut run, &buf[..read])?;
-			if !search.push(&buf[..read])? {
-				break;
-			}
+			search.finish()
 		}
-		search.finish()?;
-		Ok(sink.any_match)
+		.await;
+		(Searched { matched: sink.any_match, opened_group: sink.opened_group }, pushed)
 	}
 
 	/// Opens `path`, the listed file at walk-relative `rel` (`None` for a file
@@ -1732,7 +1793,7 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 				display_path.display()
 			);
 		}
-		FileSearch { out: Vec::new(), err, had_error: true, matched: Ok(false) }
+		FileSearch { out: Vec::new(), err, had_error: true, matched: Ok(false), opened_group: false }
 	}
 
 	/// Whether `input` — already opened — is the file stdout lands in.
@@ -1758,7 +1819,13 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 		display_path: &Path,
 	) -> FileSearch {
 		match self.open(worker, rel, path).await {
-			Ok(None) => FileSearch { out: Vec::new(), err: Vec::new(), had_error: false, matched: Ok(false) },
+			Ok(None) => FileSearch {
+				out:          Vec::new(),
+				err:          Vec::new(),
+				had_error:    false,
+				matched:      Ok(false),
+				opened_group: false,
+			},
 			Ok(Some(mut input)) => {
 				if self.opts.refuse_output_file && self.is_output_file(&input).await {
 					return self.refused(display_path);
@@ -1773,14 +1840,16 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 				if !self.opts.no_messages {
 					let _ = writeln!(err, "grep: {}: {error}", display_path.display());
 				}
-				FileSearch { out: Vec::new(), err, had_error: true, matched: Ok(false) }
+				FileSearch { out: Vec::new(), err, had_error: true, matched: Ok(false), opened_group: false }
 			},
 		}
 	}
 }
 
 /// Recursively searches a directory operand ([`exec::adaptive`]: inline, then on parallel workers), pruning
-/// excluded directories and writing each file's output in path order.
+/// excluded directories and writing each file's output in path order. `grouped` says an earlier input started a
+/// group of lines or selected a line, and is set as this operand's files do; each file is searched as though
+/// none had, and gets its group separator as its output is written.
 #[allow(clippy::too_many_arguments)]
 async fn search_dir<M: Matcher + Clone + Send + Sync + 'static, W: Write + Send>(
 	host: &mut Host,
@@ -1792,6 +1861,7 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static, W: Write + Send>
 	rules: &PathRules,
 	follow_links: bool,
 	outer: &Arc<AtomicBool>,
+	grouped: &mut bool,
 	out: &mut W,
 	had_error: &mut bool,
 ) -> io::Result<bool> {
@@ -1859,9 +1929,10 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static, W: Write + Send>
 	});
 	while let Some(found) = results.next().await {
 		// Most files print nothing; their empty writes are skipped.
-		if !found.out.is_empty() {
-			let written = out
-				.write_all(&found.out)
+		if !found.out.is_empty() || found.opened_group {
+			let written = found
+				.write_separator(out, opts, *grouped)
+				.and_then(|()| out.write_all(&found.out))
 				.and_then(|()| if opts.line_buffered { out.flush() } else { Ok(()) });
 			if let Err(error) = written {
 				failed = Some(error);
@@ -1882,7 +1953,10 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static, W: Write + Send>
 		}
 		*had_error |= found.had_error;
 		match found.matched {
-			Ok(matched) => any |= matched,
+			Ok(matched) => {
+				any |= matched;
+				*grouped |= matched || found.opened_group;
+			},
 			Err(error) => {
 				failed = Some(error);
 				break;
@@ -2119,21 +2193,27 @@ fn build_searcher(cli: &GrepArgs, opts: &Options, max_count: Option<u64>) -> Sea
 }
 
 /// Searches stdin chunk by chunk, flushing output after each chunk so matches
-/// are visible before end of input.
+/// are visible before end of input. `grouped` says an earlier input started a
+/// group of lines or selected a line. Returns what it selected and started,
+/// also when an error ended it early, with that error.
 async fn search_stdin<M: Matcher + Clone + Send + Sync + 'static>(
 	host: &mut Host,
 	matcher: &M,
 	builder: &SearcherBuilder,
 	display: Vec<u8>,
 	opts: &Options,
+	grouped: bool,
 	out: &mut impl Write,
-) -> io::Result<bool> {
+) -> (Searched, io::Result<()>) {
 	if lists_unmatched(opts) {
-		let mut buf = vec![0u8; FIRST_READ];
-		host.read_stdin(&mut buf).await?;
-		opts.record.write_path_record(out, Some(display.as_slice()))?;
-		host.flush_output().await?;
-		return Ok(false);
+		let listed = async {
+			let mut buf = vec![0u8; FIRST_READ];
+			host.read_stdin(&mut buf).await?;
+			opts.record.write_path_record(out, Some(display.as_slice()))?;
+			host.flush_output().await
+		}
+		.await;
+		return (Searched { matched: false, opened_group: false }, listed);
 	}
 	let mut searcher = builder.build();
 	let terminator = bound_terminator(&searcher, matcher);
@@ -2147,26 +2227,33 @@ async fn search_stdin<M: Matcher + Clone + Send + Sync + 'static>(
 		binary: false,
 		last_end: None,
 		after_left: 0,
-		unselected: opts.unselected_context.then(UnselectedContext::default),
+		unselected: opts
+			.unselected_context
+			.then(|| UnselectedContext { used: grouped, ..UnselectedContext::default() }),
+		grouped,
+		opened_group: false,
 	};
 	let mut search = searcher.search_push(matcher, &mut sink);
 	let mut buf = vec![0u8; READ_CHUNK];
-	let mut run = 0;
-	loop {
-		let read = host.read_stdin(&mut buf).await?;
-		if read == 0 {
-			break;
+	let pushed = async {
+		let mut run = 0;
+		loop {
+			let read = host.read_stdin(&mut buf).await?;
+			if read == 0 {
+				break;
+			}
+			check_run(terminator, &mut run, &buf[..read])?;
+			let more = search.push(&buf[..read])?;
+			host.flush_output().await?;
+			if !more {
+				break;
+			}
 		}
-		check_run(terminator, &mut run, &buf[..read])?;
-		let more = search.push(&buf[..read])?;
-		host.flush_output().await?;
-		if !more {
-			break;
-		}
+		search.finish()?;
+		host.flush_output().await
 	}
-	search.finish()?;
-	host.flush_output().await?;
-	Ok(sink.any_match)
+	.await;
+	(Searched { matched: sink.any_match, opened_group: sink.opened_group }, pushed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2186,6 +2273,9 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 	let (_guard, outer) = HaltGuard::new();
 	let mut out = host.stdout_writer();
 	let mut any_match = false;
+	// Whether an input started a group of lines or selected a line; see
+	// [`Searched`].
+	let mut grouped = false;
 	let mut had_error = false;
 
 	for operand in files {
@@ -2212,8 +2302,13 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 				continue;
 			}
 			let display = input_name.as_encoded_bytes();
-			match search_stdin(host, matcher, &builder, display.to_vec(), opts, &mut out).await {
-				Ok(matched) => any_match |= matched,
+			let (searched, outcome) =
+				search_stdin(host, matcher, &builder, display.to_vec(), opts, grouped, &mut out).await;
+			// What it selected or started before an error counts too.
+			any_match |= searched.matched;
+			grouped |= searched.matched || searched.opened_group;
+			match outcome {
+				Ok(()) => {},
 				// Abort remaining work; the host maps the BrokenPipe status.
 				Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
 					return crate::host::SIGPIPE_EXIT_CODE;
@@ -2247,6 +2342,7 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 							rules,
 							follow_links,
 							&outer,
+							&mut grouped,
 							&mut out,
 							&mut had_error,
 						)
@@ -2299,8 +2395,9 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 					Ok(found) => found,
 					Err(join) => std::panic::resume_unwind(join.into_panic()),
 				};
-				let written = out
-					.write_all(&found.out)
+				let written = found
+					.write_separator(&mut out, opts, grouped)
+					.and_then(|()| out.write_all(&found.out))
 					.and_then(|()| if opts.line_buffered { out.flush() } else { Ok(()) });
 				if written.is_err() {
 					return crate::host::SIGPIPE_EXIT_CODE;
@@ -2311,7 +2408,10 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 				}
 				had_error |= found.had_error;
 				match found.matched {
-					Ok(matched) => any_match |= matched,
+					Ok(matched) => {
+						any_match |= matched;
+						grouped |= matched || found.opened_group;
+					},
 					Err(_) => return crate::host::SIGPIPE_EXIT_CODE,
 				}
 			},
