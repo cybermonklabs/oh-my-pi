@@ -2541,9 +2541,11 @@ export class ExtensionRunner {
 			currentMessages = structuredCloneDeep(messages);
 		} catch {
 			// Messages may contain non-cloneable objects (e.g. in ToolResultMessage.details
-			// or ProviderPayload). Fall back to a shallow array clone — extensions should
-			// return new message arrays rather than mutating in place.
-			currentMessages = [...messages];
+			// or ProviderPayload). Fall back to a shallow copy of each message: the copies are
+			// the hook's own, so its history stamp never lands on a session message, and a
+			// handler's in-place edit of a top-level field stays on its copy. Nested values are
+			// still the session's: extensions should return new messages rather than mutate them.
+			currentMessages = messages.map(message => ({ ...message }));
 		}
 		for (let index = 0; index < currentMessages.length; index++) {
 			const message = currentMessages[index];
@@ -2583,16 +2585,15 @@ export class ExtensionRunner {
 			}
 		}
 
+		// The stamp comes off each copy before the comparison, so a copy left unchanged equals its
+		// session message; the session's messages are only read, never written.
 		for (const message of currentMessages) {
 			const historyIndex = getContextHistoryIndex(message);
-			const historyMessage = historyIndex === undefined ? undefined : messages[historyIndex];
-			if (historyMessage && historyIndex !== undefined) setContextHistoryIndex(historyMessage, historyIndex);
-			const unchanged = historyMessage !== undefined && jsonDeepEquals(message, historyMessage);
 			clearContextHistoryIndex(message);
-			if (historyMessage) clearContextHistoryIndex(historyMessage);
+			const historyMessage = historyIndex === undefined ? undefined : messages[historyIndex];
+			const unchanged = historyMessage !== undefined && jsonDeepEquals(message, historyMessage);
 			if (!unchanged) markPerCallContextMessage(message);
 		}
-		for (const message of messages) clearContextHistoryIndex(message);
 		// An aborted handler is skipped and its input kept unchanged. Never hand that
 		// untransformed (possibly unredacted) context back to a caller as if every hook ran.
 		signal?.throwIfAborted();
