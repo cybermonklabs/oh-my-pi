@@ -7651,5 +7651,95 @@ mod tests {
 			assert_eq!((code, out.as_slice()), (0, expected), "grep {args:?}");
 		}
 	}
+
+	/// In a UTF-8 locale `-i` matches a character and the counterparts GNU
+	/// grep 3.11 gives it: its upper case, that one's lower case, and the
+	/// lower-case letters whose upper case it is (`ſ` for `s`, `ς` for `σ`).
+	/// It does not add Unicode's case folding: `k` and the Kelvin sign, `å` and
+	/// the Ångström sign, `ω` and the Ohm sign, and `ß` and `ẞ` stay apart.
+	/// This holds in bracket expressions and ranges too, with `-F`, `-w` and
+	/// `-x`, and beside a byte that is not UTF-8. A class such as
+	/// `[[:lower:]]` holds every case of its letters. Failure mode: `-i` was
+	/// Unicode's simple case folding, so `grep -ic k` counted a line holding
+	/// the Kelvin sign. Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn case_counterparts_in_a_utf8_locale_are_gnus() {
+		let kelvin = "\u{212a}".as_bytes();
+		for (locale, args, stdin, expected) in [
+			// The Kelvin sign, the Ångström sign, the Ohm sign and `ẞ` are the
+			// counterparts of no other letter, and have none.
+			("C.UTF-8", &[&b"-ic"[..], b"k"][..], "\u{212a}\n".as_bytes(), (1, &b"0\n"[..])),
+			("C.UTF-8", &[b"-ic", b"k"], b"\xe2\x84\xaa\xff\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", b"K"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-iFc", b"k"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", kelvin], b"K\nk\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", kelvin], b"k\xff\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", b"[k]"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", b"[^k]"], "\u{212a}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[a-z]"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", b"[a-\xe9]"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-icw", b"k"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-icx", b"k"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{c5}".as_bytes()], "\u{212b}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{e5}".as_bytes()], b"\xe2\x84\xab\xff\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{212b}".as_bytes()], "\u{e5}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{3c9}".as_bytes()], "\u{2126}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{2126}".as_bytes()], "\u{3c9}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{3a9}".as_bytes()], "\u{2126}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{df}".as_bytes()], "\u{1e9e}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{1e9e}".as_bytes()], "\u{df}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{1e9e}".as_bytes()], "\u{1e9e}\n".as_bytes(), (0, b"1\n")),
+			// The counterparts GNU gives: the upper case, its lower case, and
+			// the lower-case letters whose upper case it is.
+			("C.UTF-8", &[b"-ic", b"aB"], b"ab\nAB\n", (0, b"2\n")),
+			("C.UTF-8", &[b"-iEc", b"a|B"], b"ab\nAB\n", (0, b"2\n")),
+			("C.UTF-8", &[b"-io", b"\xc3\xa9"], b"\xc3\xa9\xc3\x89\n", (0, b"\xc3\xa9\n\xc3\x89\n")),
+			("C.UTF-8", &[b"-ic", "\u{e9}".as_bytes()], b"\xc3\x89\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"s"], "\u{17f}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"S"], "\u{17f}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", "\u{17f}".as_bytes()], b"S\ns\n", (0, b"2\n")),
+			("C.UTF-8", &[b"-ic", "\u{3c3}".as_bytes()], "\u{3c2}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", "\u{3c2}".as_bytes()], "\u{3a3}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", "\u{3bc}".as_bytes()], "\u{b5}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", "\u{b5}".as_bytes()], "\u{3bc}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", "\u{1f80}".as_bytes()], "\u{1f88}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", "\u{1f88}".as_bytes()], "\u{1f80}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[s\xe9]"], b"\xc5\xbf\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[\xc2\xb5\xe9]"], b"\xce\xbc\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[\xce\xa3\xe9]"], b"\xcf\x82\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[^\xce\xa3\xe9]"], b"\xcf\x82\xff\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", b"[\xcf\x82\xe9]"], b"\xcf\x83\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[\xe1\xbe\x80\xe9]"], b"\xe1\xbe\x88\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[\xc5\xbf\xe9]"], b"s\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[a-z]"], "\u{17f}\n\u{131}\n".as_bytes(), (0, b"2\n")),
+			("C.UTF-8", &[b"-io", b"x.y"], "x\u{212a}y\n".as_bytes(), (0, "x\u{212a}y\n".as_bytes())),
+			// A class holds every case of its letters.
+			(
+				"C.UTF-8",
+				&[b"-ic", b"[[:lower:]]"],
+				"\u{212a}\n\u{17f}\n\u{131}\n".as_bytes(),
+				(0, b"3\n"),
+			),
+			(
+				"C.UTF-8",
+				&[b"-ic", b"[^[:lower:]]"],
+				"\u{212a}\n\u{17f}\n\u{131}\n".as_bytes(),
+				(1, b"0\n"),
+			),
+			("C.UTF-8", &[b"-ic", b"[[:xdigit:]]"], "\u{212a}\n\u{17f}\n".as_bytes(), (1, b"0\n")),
+			// The C locale folds ASCII alone.
+			("C", &[b"-ic", b"k"], "\u{212a}\nK\n".as_bytes(), (0, b"1\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin, locale).await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			let line = stdin.escape_ascii().to_string();
+			assert_eq!(
+				(code, out.as_slice()),
+				expected,
+				"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+			);
+		}
+	}
 }
 
