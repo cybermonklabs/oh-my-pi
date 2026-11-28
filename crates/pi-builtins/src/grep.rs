@@ -1454,6 +1454,17 @@ impl Drop for HaltGuard {
 /// Bytes requested per asynchronous input read.
 const READ_CHUNK: usize = 64 * 1024;
 
+/// Bytes GNU grep 3.11 asks for in its first read of an input: `-L -m 0`
+/// reads this much of standard input before it lists it.
+const FIRST_READ: usize = 96 * 1024;
+
+/// Whether the search is `-L -m 0`, which selects no line: as GNU grep does,
+/// it lists each input once its first read returns, and never runs the
+/// matcher.
+const fn lists_unmatched(opts: &Options) -> bool {
+	matches!(opts.max_count, Some(0)) && opts.files_without_match
+}
+
 fn display_path_for_operand(operand: &OsStr, resolved: &Path, path: &Path) -> PathBuf {
 	let rel = path.strip_prefix(resolved).unwrap_or(path);
 	if rel.is_empty() {
@@ -1608,6 +1619,14 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 		worker: &mut Worker,
 	) -> io::Result<bool> {
 		let Worker { searcher, buf, out, .. } = worker;
+		if lists_unmatched(&self.opts) {
+			if self.halt.raised() {
+				return Err(pi_vfs::cancelled());
+			}
+			input.read(buf).await?;
+			self.opts.record.write_path_record(out, Some(display))?;
+			return Ok(false);
+		}
 		let terminator = bound_terminator(searcher, &self.matcher);
 		let mut sink = GrepSink {
 			out,
@@ -2109,6 +2128,13 @@ async fn search_stdin<M: Matcher + Clone + Send + Sync + 'static>(
 	opts: &Options,
 	out: &mut impl Write,
 ) -> io::Result<bool> {
+	if lists_unmatched(opts) {
+		let mut buf = vec![0u8; FIRST_READ];
+		host.read_stdin(&mut buf).await?;
+		opts.record.write_path_record(out, Some(display.as_slice()))?;
+		host.flush_output().await?;
+		return Ok(false);
+	}
 	let mut searcher = builder.build();
 	let terminator = bound_terminator(&searcher, matcher);
 	let mut sink = GrepSink {
@@ -2349,6 +2375,13 @@ impl AsyncUtility for Grep {
 		},
 	};
 	let (files_with_matches, files_without_match) = resolve_file_list_modes(&matches);
+	// `-m 0` selects no line, so GNU grep exits before it compiles a pattern
+	// or opens an input, save that `-L` lists each input. `-q` lists nothing,
+	// nor does a standard output on the null device, which GNU takes for
+	// `-q`.
+	if max_count == Some(0) && (!files_without_match || cli.quiet || host.stdout_is_null_device()) {
+		return 1;
+	}
 	// GNU answers with no pattern (`-f` of an empty file) before it opens any
 	// input, unless `-v` selects every line: no line can be selected, so it
 	// prints no count and reports no missing file. Only `-L`, which lists the
