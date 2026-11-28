@@ -11433,4 +11433,26 @@ mod tests {
 			}
 		}
 	}
+
+	#[test]
+	fn w_files_close_in_reverse_open_order() {
+		// GNU sed 4.9 closes its `w` files in the reverse of the order it
+		// opened them, so when two names of one file write it, the first
+		// opened writes it last. Input `1 2 3`, or `1 2` and `3` as two files
+		// under `-s`; `d/o` after the run.
+		for (args, written) in [
+			(&["-n", "-e", "2w ./d/o", "-e", "w d/o"][..], "2\n2\n3\n"),
+			(&["-n", "-e", "1w ./d/o", "-e", "3w d/o"], "1\n"),
+			(&["-s", "-n", "-e", "w ./d/o", "-e", "$w d/o", "in1", "in2"], "1\n2\n3\n"),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::create_dir(dir.path().join("d")).unwrap();
+			std::fs::write(dir.path().join("in1"), "1\n2\n").unwrap();
+			std::fs::write(dir.path().join("in2"), "3\n").unwrap();
+			let (code, capture) = crate::host::run_util::<Sed>(args, "1\n2\n3\n", dir.path());
+			assert_eq!((code, capture.err().as_str()), (0, ""), "{args:?}");
+			let file = std::fs::read_to_string(dir.path().join("d/o")).unwrap();
+			assert_eq!(file, written, "{args:?}");
+		}
+	}
 }
