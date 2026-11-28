@@ -529,6 +529,44 @@ async fn dropping_a_walk_cancels_it() {
 	assert!(settled < 300, "walk kept visiting after it was dropped: {settled}");
 }
 
+/// Dropping a walk stops its visits at the drop: a visit that starts after
+/// `drop` returned is one whose worker checked the halt before the drop set
+/// it, at most one per worker. No step waits on a clock except the bound on
+/// the workers' exit.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_a_walk_stops_its_visits_at_the_drop() {
+	use std::sync::atomic::AtomicBool;
+	let tmp = TempDir::new("drop-at");
+	for d in 0..200 {
+		let dir = tmp.path().join(format!("d{d:03}"));
+		std::fs::create_dir_all(&dir).expect("dir");
+		std::fs::write(dir.join("f"), "").expect("file");
+	}
+	let dropped = Arc::new(AtomicBool::new(false));
+	let late = Arc::new(AtomicUsize::new(0));
+	let (seen_dropped, counted_late) = (Arc::clone(&dropped), Arc::clone(&late));
+	let opts = Options { workers: Some(1), ..Default::default() };
+	let mut walked = walk(&Fs::native(), tmp.path(), &opts, move |_, _, out: &mut Vec<()>| {
+		if seen_dropped.load(Ordering::SeqCst) {
+			counted_late.fetch_add(1, Ordering::SeqCst);
+		}
+		out.push(());
+		Action::Continue
+	})
+	.await
+	.expect("walk");
+	assert!(walked.next().await.is_some());
+	drop(walked);
+	dropped.store(true, Ordering::SeqCst);
+	let deadline = std::time::Instant::now() + Duration::from_secs(10);
+	while Arc::strong_count(&late) > 1 {
+		assert!(std::time::Instant::now() < deadline, "the dropped walk kept its workers");
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	let late = late.load(Ordering::SeqCst);
+	assert!(late <= 1, "{late} visits started after the walk was dropped");
+}
+
 /// Signals when dropped.
 struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
 

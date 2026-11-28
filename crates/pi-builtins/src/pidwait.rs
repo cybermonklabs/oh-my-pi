@@ -135,4 +135,48 @@ mod tests {
 			Ok(())
 		})
 	}
+
+	/// A waiting `pidwait` leaves the blocking pool free all along its wait,
+	/// not only at its first suspension: the pool's one thread is probed at
+	/// once and then every 20 ms for about 320 ms while pidwait runs beside.
+	/// A wait that takes the thread at any point leaves the next probe queued.
+	#[test]
+	fn waiting_leaves_the_blocking_pool_free_throughout() -> anyhow::Result<()> {
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.max_blocking_threads(1)
+			.enable_all()
+			.build()?;
+		runtime.block_on(async {
+			#[cfg(unix)]
+			let mut child = ProcessCommand::new("sleep").arg("30").spawn()?;
+			#[cfg(windows)]
+			let mut child = ProcessCommand::new("ping")
+				.args(["-n", "30", "127.0.0.1"])
+				.stdout(std::process::Stdio::null())
+				.spawn()?;
+			let pid = child.id().to_string();
+			let argv = ["pidwait", "-p", &pid];
+			let probes = async {
+				for probe in 0..16 {
+					let ran =
+						tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| {})).await;
+					if !matches!(ran, Ok(Ok(()))) {
+						return Some(probe);
+					}
+					tokio::time::sleep(Duration::from_millis(20)).await;
+				}
+				None
+			};
+			// `None`: pidwait returned while its process was still running.
+			let probed = tokio::select! {
+				_ = run_proc::<PidwaitCommand>(&argv, None) => None,
+				stuck = probes => Some(stuck),
+			};
+			let _ = child.kill();
+			let _ = child.wait();
+			let stuck = probed.expect("pidwait returned while its process was running");
+			assert_eq!(stuck, None, "a blocking task could not run while pidwait was waiting");
+			Ok(())
+		})
+	}
 }
