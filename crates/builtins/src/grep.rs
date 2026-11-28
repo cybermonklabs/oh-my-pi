@@ -1153,7 +1153,8 @@ impl Drop for HaltGuard {
 const READ_CHUNK: usize = 64 * 1024;
 
 /// Bytes GNU grep 3.11 asks for in its first read of an input: `-L -m 0`
-/// reads this much of standard input before it lists it.
+/// reads this much of standard input before it lists it. GNU reads on when
+/// those bytes hold no line end, which the builtin does not.
 const FIRST_READ: usize = 96 * 1024;
 
 fn display_path_for_operand(operand: &OsStr, resolved: &Path, path: &Path) -> PathBuf {
@@ -1309,8 +1310,10 @@ async fn scan_into<M: Matcher, W: Write, D: Write>(
 ) -> io::Result<SearchResult> {
 	if sink.opts.max_count == Some(0) {
 		// `-L -m 0`, the one search that runs at a zero limit (see
-		// `Grep::run`), selects no line: as GNU grep does, it lists the
-		// input once its first read returns, and never runs the matcher.
+		// `Grep::run`), selects no line: it lists the input after one read
+		// and never runs the matcher. GNU grep runs no matcher either, but
+		// lists the input only once its reads hold a line end or reach the
+		// input's end, so it reads further where the first read holds none.
 		input.read(buf).await?;
 		sink.write_path_record()?;
 		deliver_scan_output(input.host(), delivery.as_mut()).await?;
@@ -2440,8 +2443,8 @@ mod tests {
 			assert_eq!(run_with_stdout_file(args, tree.path(), null).await, (1, String::new()), "grep {args:?}");
 		}
 
-		// GNU's first read of standard input is 96 KiB: of 100,000 bytes it
-		// leaves 1,696 to the next reader.
+		// GNU's first read of standard input is 96 KiB: of 100,000 bytes of
+		// short lines it leaves 1,696 to the next reader.
 		let big = tree.path().join("big");
 		std::fs::write(&big, "a\n".repeat(50_000)).unwrap();
 		let stdin = Arc::new(std::fs::File::open(&big).unwrap());

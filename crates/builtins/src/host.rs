@@ -248,6 +248,11 @@ fn handle_metadata(file: &OpenFile) -> Option<Metadata> {
 /// Whether `file` is the null device: on Unix a character device that is
 /// `/dev/null` itself (the same device and inode), on Windows a character
 /// device that is no console (`NUL`).
+///
+/// On Windows this is deliberately the shell's own reading of a character
+/// device (`crates/shell/src/sys/fs.rs`, `classify`): it does not tell `NUL`
+/// from a serial or printer port, so stdout on `COM1` or `LPT1` counts as the
+/// null device too.
 #[cfg(unix)]
 fn is_null_device(file: &OpenFile) -> bool {
 	use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
