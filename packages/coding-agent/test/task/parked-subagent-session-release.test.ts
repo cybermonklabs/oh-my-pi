@@ -25,6 +25,7 @@ import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
 import { localSession } from "../helpers/local-session";
+import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
 
 const AGENT_ID = "ParkedRelease";
 const MOCK_API_SOURCE = "test/parked-subagent-session-release";
