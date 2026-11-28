@@ -75,8 +75,6 @@ pub struct ProcessingContext {
 	pub input_name:           String,
 	/// Current input line number
 	pub line_number:          usize,
-	/// True if this is the last address of a range
-	pub last_address:         bool,
 	/// True if the line read is the last line
 	pub last_line:            bool,
 	/// True if the file is the last file of the ones specified
@@ -135,8 +133,22 @@ pub enum Address {
 	Line(usize),       // Specific line
 	RelLine(usize),    // Relative line
 	Last,              // Last line
-	StepMatch(usize),  // Lines matching specified step from first
-	StepEnd(usize),    // Range ending at specified step from first
+	Step(usize, usize), // `first~step`: lines `first`, `first + step`, … (step above 0)
+	StepEnd(usize),    // Range ending at the next multiple of the step
+}
+
+/// Progress of a command's address range through the input.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RangeState {
+	/// Waiting for a line its first address selects.
+	#[default]
+	Idle,
+	/// Selecting lines: up to line `end` where the range set one when it
+	/// started, else up to the line its second address matches.
+	Active { end: Option<usize> },
+	/// Ended for the rest of the input: a range whose first address is a line
+	/// number selects lines once.
+	Closed,
 }
 
 #[derive(Debug)]
@@ -449,7 +461,7 @@ pub struct Command {
 	pub addr1:      Option<Address>,              // Start address
 	pub addr2:      Option<Address>,              // End address
 	pub non_select: bool,                         // True if '!'
-	pub start_line: Option<usize>,                // Start line number (or None if unlatched)
+	pub range:      RangeState,                   // Where the address range stands
 	pub data:       CommandData,                  // Command-specific data
 	pub next:       Option<Rc<RefCell<Command>>>, // Pointer to next command
 	pub location:   ScriptLocation,               // Command's definition location
@@ -462,7 +474,7 @@ impl Default for Command {
 			addr1:      None,
 			addr2:      None,
 			non_select: false,
-			start_line: None,
+			range:      RangeState::Idle,
 			data:       CommandData::None,
 			next:       None,
 			location:   ScriptLocation::default(),
@@ -1089,60 +1101,28 @@ fn compile_address_range(
 	}
 
 	line.eat_spaces();
-	if n_addr == 1 && !line.eol() && matches!(line.current(), ',' | '~') {
-		let is_step_match = line.current() == '~'; // E.g. 0~2: Pick even-numbered lines
+	if n_addr == 1 && !line.eol() && line.current() == ',' {
 		line.advance();
 		line.eat_spaces();
-		let is_step_end = if line.current() == '~' {
-			// E.g. /foo/,~10: Start at foo, include all lines until multiple of 10 is
-			// reached.
+		let addr2 = if !context.posix && !line.eol() && line.current() == '~' {
+			// E.g. /foo/,~10: from foo to the next line whose number is a
+			// multiple of 10. GNU reads a missing N as 0.
 			line.advance();
 			line.eat_spaces();
-			true
+			Address::StepEnd(parse_number(lines, line, false)?.unwrap_or(0))
+		} else if !line.eol() && (is_address_char(line.current()) || line.current() == '+') {
+			compile_address(lines, line, context)?
 		} else {
-			false
+			return compilation_error(lines, line, "unexpected `,'");
 		};
 
-		if (is_step_match || is_step_end) && context.posix {
-			// ~ steps are a GNU extension.
-			return compilation_error(lines, line, "~step is invalid in POSIX mode");
+		// GNU refuses it once it has read the command's character.
+		if is_line0 && !matches!(addr2, Address::Re(_)) {
+			line.eat_spaces();
+			return compilation_error(lines, line, ERR_ADDRESS_0_USAGE);
 		}
-
-		// Look for second address.
-		if !line.eol() {
-			let addr2 = compile_address(lines, line, context)?;
-			// Set step_n to the number specified in the (required numeric) address.
-			let step_n = if is_step_match || is_step_end {
-				match addr2 {
-					Address::Line(n) => n,
-					_ => {
-						return compilation_error(
-							lines,
-							line,
-							"~step can only be specified on numeric addresses",
-						);
-					},
-				}
-			} else {
-				0 // dummy, not used
-			};
-
-			// GNU refuses it once it has read the command's character.
-			if is_line0 && !matches!(addr2, Address::Re(_)) && !is_step_match {
-				line.eat_spaces();
-				return compilation_error(lines, line, ERR_ADDRESS_0_USAGE);
-			}
-
-			// If needed, transform Address::Line into Address::Step*.
-			cmd.addr2 = if is_step_match {
-				Some(Address::StepMatch(step_n))
-			} else if is_step_end {
-				Some(Address::StepEnd(step_n))
-			} else {
-				Some(addr2)
-			};
-			n_addr += 1;
-		}
+		cmd.addr2 = Some(addr2);
+		n_addr += 1;
 	}
 
 	// Zero-address read command check
@@ -1179,8 +1159,7 @@ fn read_file_path(lines: &ScriptLineProvider, line: &mut ScriptCharProvider) -> 
 }
 
 /// Compile and return a single range address specification.
-// Due to their irregular syntax ~ addresses are returned as Line() and adjusted
-// in compile_address_range().
+// The `~N` second address is compiled in compile_address_range().
 fn compile_address(
 	lines: &ScriptLineProvider,
 	line: &mut ScriptCharProvider,
@@ -1248,6 +1227,17 @@ fn compile_address(
 		},
 		c if c.is_ascii_digit() => {
 			let number = parse_number(lines, line, true)?.unwrap();
+			// `first~step` (GNU extension) is the line `first` and each
+			// `step`th line after it; no digits, or 0, leave the line `first`
+			// alone. After any other address the `~` is a command.
+			line.eat_spaces();
+			if !context.posix && !line.eol() && line.current() == '~' {
+				line.advance();
+				line.eat_spaces();
+				if let Some(step) = parse_number(lines, line, false)?.filter(|&step| step > 0) {
+					return Ok(Address::Step(number, step));
+				}
+			}
 			Ok(Address::Line(number))
 		},
 		_ => panic!("invalid context address"),
@@ -2191,6 +2181,10 @@ fn get_verified_cmd_spec(
 	let cmd_spec = get_cmd_spec(lines, line, ch, posix)?;
 
 	if n_addr > cmd_spec.n_addr {
+		// GNU's words for a command that takes one address.
+		if cmd_spec.n_addr == 1 {
+			return compilation_error(lines, line, "command only uses one address");
+		}
 		return compilation_error(
 			lines,
 			line,
@@ -2223,7 +2217,9 @@ fn get_cmd_spec(
 			Ok(CommandSpec { n_addr: 2, handler: compile_empty_command })
 		},
 		'z' if !posix => Ok(CommandSpec { n_addr: 2, handler: compile_empty_command }),
-		'l' => Ok(CommandSpec { n_addr: 2, handler: compile_number_command }),
+		'l' => {
+			Ok(CommandSpec { n_addr: if posix { 1 } else { 2 }, handler: compile_number_command })
+		},
 		'q' => {
 			Ok(CommandSpec { n_addr: if posix { 1 } else { 2 }, handler: compile_number_command })
 		},
@@ -2378,7 +2374,7 @@ mod tests {
 
 		assert!(result.is_err());
 		let msg = result.unwrap_err().to_string();
-		assert_eq!(msg, "file input.sed line 3: command q expects up to 1 address(es), found 2");
+		assert_eq!(msg, "file input.sed line 3: command only uses one address");
 	}
 
 	#[test]
@@ -2398,7 +2394,7 @@ mod tests {
 		let result = get_verified_cmd_spec(&lines, &line, 2, true);
 		assert!(result.is_err());
 		let msg = result.unwrap_err().to_string();
-		assert_eq!(msg, "file input.sed line 1: command i expects up to 1 address(es), found 2");
+		assert_eq!(msg, "file input.sed line 1: command only uses one address");
 	}
 
 	// parse_number
@@ -2644,9 +2640,10 @@ mod tests {
 		let mut cmd = Rc::new(RefCell::new(Command::default()));
 		let n_addr = compile_address_range(&lines, &mut chars, &mut cmd, &ctx()).unwrap();
 
-		assert_eq!(n_addr, 2);
-		assert!(matches!(cmd.borrow().addr1, Some(Address::Line(0))));
-		assert!(matches!(cmd.borrow().addr2, Some(Address::StepMatch(2))));
+		// `first~step` is one address, as in GNU sed.
+		assert_eq!(n_addr, 1);
+		assert!(matches!(cmd.borrow().addr1, Some(Address::Step(0, 2))));
+		assert!(cmd.borrow().addr2.is_none());
 	}
 
 	#[test]
@@ -9111,7 +9108,8 @@ use crate::sed::error_handling::{IoContext, SedResult};
 
 use crate::sed::{
 	command::{
-		Address, AppendElement, Command, CommandData, InputAction, ProcessingContext, Transliteration,
+		Address, AppendElement, Command, CommandData, InputAction, ProcessingContext, RangeState,
+		Transliteration,
 	},
 	error_handling::{ScriptLocation, input_runtime_error},
 	fast_io::{IOChunk, LineReader, OutputBuffer},
@@ -9150,6 +9148,11 @@ fn match_address(
 
 		Address::Line(lineno) => Ok(context.line_number == *lineno),
 
+		Address::Step(first, step) => {
+			let linenum = context.line_number;
+			Ok(linenum >= *first && (linenum - first).is_multiple_of(*step))
+		},
+
 		// Recognize "$" as the last line of last file. This is consistent
 		// with the original 7th Research Edition implementation:
 		// https://github.com/dspinellis/unix-history-repo/blob/Research-V7/usr/src/cmd/sed/sed1.c#L665
@@ -9158,95 +9161,114 @@ fn match_address(
 		// and is probably an overkill.
 		Address::Last => Ok(reader.last_line()? && (context.last_file || context.separate)),
 
-		_ => panic!("invalid address type in match_address"),
+		Address::RelLine(_) | Address::StepEnd(_) => panic!("a range end used as an address"),
 	}
 }
 
-#[allow(dead_code)]
-/// Return true if the command applies to the given pattern.
+/// How a command's addresses select the current line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+	/// The command does not run.
+	No,
+	/// The command runs.
+	Yes,
+	/// The command runs on the last line of its range.
+	RangeEnd,
+}
+
+/// Return how the command's addresses and `!` select the current line, and
+/// move its range on, as GNU sed does:
+/// - A range starts on a line its first address matches. One whose first
+///   address is a line number starts on the first line at or past it that
+///   the command sees, unless that line is past a line-number end, and selects
+///   lines once.
+/// - On the line it starts, a range ends where its end is a line number at or
+///   before that line, `+0` or `~0`, or `$` or a `first~step` that matches
+///   it. A regex end is first tested on the next line.
+/// - `+N` ends the range N lines past the line it started on, and `~N` on the
+///   next line past it that is a multiple of N. A line-number end the
+///   command passed without seeing it ends the range on a line it does not
+///   select; a passed `+N` or `~N` end selects it.
 fn applies(
 	command: &mut Command,
 	reader: &mut LineReader,
 	pattern: &mut IOChunk,
 	context: &mut ProcessingContext,
-) -> SedResult<bool> {
-	let linenum = context.line_number;
-
-	let result = if command.addr1.is_none() && command.addr2.is_none() {
-		// No address
-		Ok(true)
-	} else if let Some(addr2) = &command.addr2 {
-		// Two addresses
-		if let Some(start) = command.start_line {
-			// Range is already latched active.
-			match addr2 {
-				Address::RelLine(n) => {
-					if linenum - start > *n {
-						command.start_line = None;
-						Ok(false)
-					} else {
-						Ok(true)
-					}
-				},
-				Address::Line(n) => {
-					// Special case: already ended
-					if linenum > *n {
-						command.start_line = None;
-						Ok(false)
-					} else {
-						Ok(true)
-					}
-				},
-				Address::StepMatch(step) => Ok((linenum - start).is_multiple_of(*step)),
-				Address::StepEnd(step) => {
-					// Inclusive end on multiple of step
-					if linenum.is_multiple_of(*step) {
-						command.start_line = None;
-					}
-					Ok(true)
-				},
-				_ => {
-					if match_address(addr2, reader, pattern, context, &command.location)? {
-						command.start_line = None;
-						context.last_address = true;
-					}
-					Ok(true)
-				},
-			}
-		} else if let Some(addr1) = &command.addr1 {
-			// See if latch must start.
-			if match_address(addr1, reader, pattern, context, &command.location)? {
-				match addr2 {
-					Address::Line(n) if linenum >= *n => {
-						context.last_address = true;
-					},
-					Address::RelLine(n) if *n == 0 => {
-						context.last_address = true;
-					},
-					_ => {
-						command.start_line = Some(linenum);
-					},
-				}
-				Ok(true)
+) -> SedResult<Selection> {
+	let line = context.line_number;
+	let Command { addr1, addr2, range, non_select, location, .. } = command;
+	let selection = match (addr1.as_ref(), addr2.as_ref()) {
+		(None, _) => Selection::Yes,
+		(Some(addr1), None) => {
+			if match_address(addr1, reader, pattern, context, location)? {
+				Selection::Yes
 			} else {
-				Ok(false)
+				Selection::No
 			}
-		} else {
-			Ok(false)
-		}
-	} else if let Some(addr1) = &command.addr1 {
-		// Single address
-		Ok(match_address(addr1, reader, pattern, context, &command.location)?)
-	} else {
-		// All allowed cases have been covered by the above logic.
-		panic!("impossible address combination");
+		},
+		(Some(addr1), Some(addr2)) => match *range {
+			RangeState::Closed => Selection::No,
+			RangeState::Active { end } => {
+				let (selected, ends) = match end {
+					Some(end) if line > end && matches!(addr2, Address::Line(_)) => (false, true),
+					Some(end) => (true, line >= end),
+					None => (true, match_address(addr2, reader, pattern, context, location)?),
+				};
+				if ends {
+					*range = range_done(addr1);
+				}
+				match (selected, ends) {
+					(false, _) => Selection::No,
+					(true, false) => Selection::Yes,
+					(true, true) => Selection::RangeEnd,
+				}
+			},
+			RangeState::Idle => {
+				let starts = match addr1 {
+					Address::Line(n) => {
+						line == *n || (line > *n && !matches!(addr2, Address::Line(end) if *end < line))
+					},
+					_ => match_address(addr1, reader, pattern, context, location)?,
+				};
+				if starts {
+					// Line numbers wrap as GNU's do.
+					let end = match addr2 {
+						Address::Line(end) if *end > line => Some(*end),
+						Address::RelLine(n) if *n > 0 => Some(line.wrapping_add(*n)),
+						Address::StepEnd(n) if *n > 0 => Some((line / *n + 1).wrapping_mul(*n)),
+						_ => None,
+					};
+					let ends_here = match addr2 {
+						Address::Line(_) | Address::RelLine(_) | Address::StepEnd(_) => end.is_none(),
+						Address::Re(_) => false,
+						Address::Last | Address::Step(..) => {
+							match_address(addr2, reader, pattern, context, location)?
+						},
+					};
+					if ends_here {
+						*range = range_done(addr1);
+						Selection::RangeEnd
+					} else {
+						*range = RangeState::Active { end };
+						Selection::Yes
+					}
+				} else {
+					Selection::No
+				}
+			},
+		},
 	};
+	Ok(match (*non_select, selection) {
+		(false, selection) => selection,
+		(true, Selection::No) => Selection::Yes,
+		(true, _) => Selection::No,
+	})
+}
 
-	if command.non_select {
-		result.map(|v| !v)
-	} else {
-		result
-	}
+/// The state of a range that ended: one whose first address is a line number
+/// does not start again in the same input.
+fn range_done(addr1: &Address) -> RangeState {
+	if matches!(addr1, Address::Line(_)) { RangeState::Closed } else { RangeState::Idle }
 }
 
 /// Write the specified chunk to the output for a given processing context.
@@ -9661,7 +9683,8 @@ fn process_file(
 		while let Some(command_rc) = current.take() {
 			let mut command = command_rc.borrow_mut();
 
-			if !applies(&mut command, reader, &mut pattern, context)? {
+			let selection = applies(&mut command, reader, &mut pattern, context)?;
+			if selection == Selection::No {
 				// Advance to next command
 				current.clone_from(&command.next);
 				continue;
@@ -9696,10 +9719,14 @@ fn process_file(
 					break;
 				},
 				'c' => {
-					// At range end replace pattern space with text and
-					// start the next cycle.
+					// Replace the pattern space with the text where the range
+					// ends and start the next cycle. As in GNU sed, a `c` with
+					// one address, or a negated one, writes it on each line it
+					// runs on, and one on a range the input ends inside writes
+					// none.
 					pattern.clear();
-					if command.addr2.is_none() || context.last_address || reader.last_line()? {
+					if command.addr2.is_none() || command.non_select || selection == Selection::RangeEnd
+					{
 						let text = extract_variant!(command, Text);
 						output.write_str(text.as_ref())?;
 					}
@@ -9898,18 +9925,17 @@ fn process_file(
 	Ok(())
 }
 
-/// Mark all address ranges non-active (and 0-starting ones as active).
+/// Mark all address ranges non-active (and 0-starting ones as active), and
+/// let each start again: waiting for their first address, and those from
+/// line 0 already selecting.
 fn reset_latched_address_ranges(range_commands: &mut [Rc<RefCell<Command>>]) {
 	for cmd_rc in range_commands.iter() {
 		let mut cmd = cmd_rc.borrow_mut();
-
-		cmd.start_line =
-            // Check for address-spec line 0 pre-latch extension.
-            if let Some(addr1) = &cmd.addr1 && matches!(addr1, Address::Line(0)) {
-                Some(0)
-            } else {
-                None
-            };
+		cmd.range = if matches!(cmd.addr1, Some(Address::Line(0))) {
+			RangeState::Active { end: None }
+		} else {
+			RangeState::Idle
+		};
 	}
 }
 
@@ -10732,7 +10758,6 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths, utf8: bool) -> Proces
 		// Other context
 		input_name:           "<stdin>".to_string(),
 		line_number:          0,
-		last_address:         false,
 		last_line:            false,
 		last_file:            false,
 		stop_processing:      false,
