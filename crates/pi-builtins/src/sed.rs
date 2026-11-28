@@ -1187,6 +1187,7 @@ fn compile_address(
 	context: &ProcessingContext,
 ) -> SedResult<Address> {
 	let mut icase = false;
+	let mut multiline = false;
 
 	if line.eol() {
 		return compilation_error(lines, line, "expected context address");
@@ -1208,17 +1209,31 @@ fn compile_address(
 			// Skip over delimiter
 			line.advance();
 
+			// The flags `I` and `M`, in any order, each as often as given,
+			// with blanks before and between them, as GNU sed reads them;
+			// under --posix there are none, and the letter is a command.
 			line.eat_spaces();
-			if !line.eol() && line.current() == 'I' {
-				icase = true;
+			while !context.posix && !line.eol() && matches!(line.current(), 'I' | 'M') {
+				match line.current() {
+					'I' => icase = true,
+					_ => multiline = true,
+				}
 				line.advance();
+				let after = line.get_pos();
+				line.eat_spaces();
+				if line.eol() || !matches!(line.current(), 'I' | 'M') {
+					line.set_position(after);
+				}
+			}
+			if re.pattern.is_empty() && (icase || multiline) {
+				return compilation_error_before(lines, line, "cannot specify modifiers on empty regexp");
 			}
 
 			// GNU compiles an address regex before reading the command after it.
 			if let Some(msg) = regex_error(&re, context, icase) {
 				return compilation_error_before(lines, line, msg);
 			}
-			let regex = compile_regex(&re.pattern, context, icase, false)
+			let regex = compile_regex(&re.pattern, context, icase, multiline)
 				.or_else(|msg| compilation_error_before(lines, line, msg))?;
 			Ok(Address::Re(regex.map(Rc::new)))
 		},
@@ -1420,8 +1435,9 @@ fn translate_bre(
 
 /// Compile `pattern`, in the engine's syntax, with the `I` and `M` flags, and
 /// under -z (`null_data`); in a UTF-8 locale (`utf8`) `I` folds case as glibc
-/// does there, and a letter class holds the letters that are not ASCII. The
-/// caller places an error in the script.
+/// does there, and a letter class holds the letters that are not ASCII. Under
+/// `M` a negated bracket expression holds no newline. The caller places an
+/// error in the script.
 fn build_regex(
 	pattern: &str,
 	icase: bool,
@@ -1433,6 +1449,11 @@ fn build_regex(
 	// In a UTF-8 locale a letter class holds the letters that are not ASCII,
 	// and under `I` `[:lower:]` and `[:upper:]` are `[:alpha:]`.
 	let pattern = if utf8 { crate::bre::utf8_letter_classes(pattern, icase) } else { pattern };
+	let pattern = if multiline {
+		std::borrow::Cow::Owned(exclude_newline_from_negated_brackets(&pattern))
+	} else {
+		pattern
+	};
 	// Under -z GNU sed searches an `M` regex in each NUL-ended line of the
 	// pattern space on its own (`Regex::Lines`): there `^` and `$` match only
 	// at the ends of that line, and `.` matches no newline.
@@ -1456,6 +1477,26 @@ fn build_regex(
 	let compiled = Regex::new(&pattern).map_err(|e| format!("invalid regex '{pattern}': {e}"))?;
 
 	Ok(if nul_lines { Regex::Lines(Box::new(compiled)) } else { compiled })
+}
+
+/// Return `pattern`, in the engine's syntax, with each negated bracket
+/// expression made to exclude the newline, as GNU sed's `M` flag has it:
+/// `printf 'ab\nba\n' | sed 'N;s/[^a]/X/Mg'` prints `aX` and `Xa`. A `]` first
+/// in the list stays first, where it is a member.
+fn exclude_newline_from_negated_brackets(pattern: &str) -> String {
+	let mut result = String::with_capacity(pattern.len() + 2);
+	let mut chars = pattern.chars().peekable();
+	while let Some(c) = chars.next() {
+		result.push(c);
+		if c == '\\' {
+			result.extend(chars.next());
+		} else if c == '[' && chars.next_if_eq(&'^').is_some() {
+			result.push('^');
+			result.extend(chars.next_if_eq(&']'));
+			result.push_str(r"\n");
+		}
+	}
+	result
 }
 
 /// Compile a regular expression replacement string. Outside `posix` mode
