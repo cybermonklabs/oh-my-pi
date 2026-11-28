@@ -74,12 +74,13 @@ describe("builtin output and diagnostics sent to one file with 2>&1", () => {
 	});
 
 	// Regressed: the same for find, whose `-delete` refused in a directory it cannot write.
+	// One file, so no listing order decides the output; `-delete` implies
+	// `-depth`, so `ro` itself is printed after the refusal for `ro/a`.
 	it.skipIf(!readOnlyRefuses)("find -delete refused in a directory it cannot write", async () => {
 		const command =
-			"mkdir -p ro; touch ro/a ro/b; chmod 555 ro; LC_ALL=C find ro -type f -print -delete 2>&1; echo $?; chmod 755 ro";
+			"mkdir -p ro; touch ro/a; chmod 555 ro; LC_ALL=C find ro -print -type f -delete 2>&1; echo $?; chmod 755 ro";
 		expect(await run(command)).toEqual({
-			output:
-				"ro/a\nfind: cannot delete 'ro/a': Permission denied\nro/b\nfind: cannot delete 'ro/b': Permission denied\n1\n",
+			output: "ro/a\nfind: cannot delete 'ro/a': Permission denied\nro\n1\n",
 			exitCode: 0,
 		});
 	});

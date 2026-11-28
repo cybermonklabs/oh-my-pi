@@ -5732,6 +5732,54 @@ mod tests {
 		assert_eq!(capture.out(), "./a.txt\n");
 	}
 
+	/// Failure mode: `find nosuch a.txt 2>&1 | cat` wrote `a.txt` before the
+	/// diagnostic GNU find writes first (stdout and stderr were two buffers,
+	/// delivered stdout first, though both were one pipe), and the diagnostic
+	/// read `Error: /abs/path/nosuch: … (os error 2)`, where GNU find names the
+	/// start point as given, in the locale's quotes; a refused `-delete` came
+	/// after the output of the entries the walk reached after it.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_missing_operand_is_reported_where_it_is_met() {
+		let (_dir, root) = fixture();
+		let missing = "find: 'nosuch': No such file or directory\n";
+		let cases: [(&[&str], String); 3] = [
+			(&["find", "nosuch", "a.txt"], format!("{missing}a.txt\n")),
+			(&["find", "a.txt", "nosuch"], format!("a.txt\n{missing}")),
+			(&["find", "nosuch"], missing.to_owned()),
+		];
+		for (argv, gnu) in cases {
+			let written = crate::host::run_extra_into_one_pipe(argv, &root, &[("LC_ALL", "C")]).await;
+			assert_eq!(written, (1, gnu), "{argv:?}");
+		}
+		// glibc has C.UTF-8 built in; there GNU's quotes are typographic.
+		if cfg!(target_os = "linux") {
+			let utf8 = [("LC_ALL", "C.UTF-8")];
+			let written =
+				crate::host::run_extra_into_one_pipe(&["find", "nosuch"], &root, &utf8).await;
+			assert_eq!(written, (1, "find: ‘nosuch’: No such file or directory\n".to_owned()));
+		}
+		// A directory it cannot write refuses `-delete`, unless the process
+		// overrides file permissions (as root does). `-delete` implies
+		// `-depth`, so `ro` itself is printed after the refusal for `ro/a`.
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+
+			let ro = root.join("ro");
+			fs::create_dir(&ro).unwrap();
+			fs::write(ro.join("a"), b"x").unwrap();
+			fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+			if fs::write(ro.join("probe"), b"").is_err() {
+				let argv = ["find", "ro", "-print", "-type", "f", "-delete"];
+				let written =
+					crate::host::run_extra_into_one_pipe(&argv, &root, &[("LC_ALL", "C")]).await;
+				fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+				let gnu = "ro/a\nfind: cannot delete 'ro/a': Permission denied\nro\n";
+				assert_eq!(written, (1, gnu.to_owned()));
+			}
+		}
+	}
+
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn exec_uses_shell_cwd_and_captures_child_stdout() {
