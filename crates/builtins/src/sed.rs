@@ -10664,6 +10664,16 @@ mod tests {
 			(r"s/a/\Ua\x00bc\d038de/", &b"A\0bc&DE\n"[..]),
 			(r"s/a/\Ua\x00bc\o134de/", &b"A\0bc\\DE\n"[..]),
 			(r"s/a/\Ua\x00bc\x41de/", &b"A\0bcAde\n"[..]),
+			// A numeric escape gives one byte, its value modulo 256, and the
+			// bytes of a piece are read together: escapes that spell `é` are
+			// converted as `é`, and a byte that is no character is copied.
+			// The byte, not the value, decides whether the escape is `&`.
+			(r"s/a/\xc3\xa9/", "é\n".as_bytes()),
+			(r"s/a/\U\xc3\xa9\o303\o251\d195\d169/", "ÉÉÉ\n".as_bytes()),
+			(r"s/a/\u\xc3\xa9x/", "Éx\n".as_bytes()),
+			(r"s/a/\U\xe9x/", &b"\xe9X\n"[..]),
+			(r"s/a/\d300/", &b",\n"[..]),
+			(r"s/a/\Ua\x00bc\d294de/", &b"A\0bc&DE\n"[..]),
 		] {
 			let (code, capture) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
 			let stdout = capture.stdout();
