@@ -803,15 +803,15 @@ fn exceeds_size_limit(error: &grep_regex::Error) -> bool {
 
 /// The most memory, in bytes, that each automaton the engine compiles from
 /// the patterns of one search (`-e` and `-f` together) may take while they
-/// read `[:alpha:]` as the Unicode letters (see [`alpha_by_locale`]); the
-/// engine's own limit is 100 MiB. That class compiles to tens of KiB, where
-/// the ASCII one takes tens of bytes, and every copy a repeat makes counts in
-/// full, so a pattern that repeats it built slowly: `[[:alpha:]]\{1,2000\}`
-/// took 0.6 s, and `\{1,5000\}` passed the engine's limit after 1.9 s and was
-/// matched as its own text. The bound admits 44 copies of `[[:alpha:]]`, with
-/// `-i` or without, built within 10 ms; a bigger build stops at the bound as
-/// soon, and every pattern of the search is built with the ASCII class, as
-/// before.
+/// read their letter classes as glibc's in a UTF-8 locale (see
+/// [`bre::utf8_letter_classes`]); the engine's own limit is 100 MiB. Such a
+/// class compiles to tens of KiB, where the ASCII one takes tens of bytes, and
+/// every copy a repeat makes counts in full, so a pattern that repeats it
+/// built slowly: `[[:alpha:]]\{1,2000\}` took 0.6 s, and `\{1,5000\}` passed
+/// the engine's limit after 1.9 s and was matched as its own text. The bound
+/// admits 42 copies of `[[:alpha:]]`, with `-i` or without, built within 10
+/// ms; a bigger build stops at the bound as soon, and every pattern of the
+/// search is built with the ASCII classes, as before.
 const UTF8_ALPHA_SIZE_LIMIT: usize = 2 << 20;
 
 /// `builder`, refusing a program bigger than [`UTF8_ALPHA_SIZE_LIMIT`].
@@ -847,6 +847,20 @@ fn for_locale(pattern: std::borrow::Cow<'_, str>, utf8: bool) -> std::borrow::Co
 		escaped = c == '\\' && !escaped;
 	}
 	std::borrow::Cow::Owned(written)
+}
+
+/// `pattern`, in the `regex` crate's syntax, as GNU grep reads it in the
+/// shell's locale, UTF-8 where `utf8`: there under `-i` folding case as glibc
+/// does ([`bre::case_as_glibc`], which reads the class names); and outside one
+/// a byte to a character ([`for_locale`]). In a UTF-8 locale its letter
+/// classes are glibc's where [`bre::utf8_letter_classes`] rewrites them, under
+/// [`UTF8_ALPHA_SIZE_LIMIT`].
+fn read_in_locale(
+	pattern: std::borrow::Cow<'_, str>,
+	utf8: bool,
+	ignore_case: bool,
+) -> std::borrow::Cow<'_, str> {
+	if utf8 { bre::case_as_glibc(pattern, ignore_case) } else { for_locale(pattern, false) }
 }
 
 /// Compile all patterns using the last-selected matcher mode, and the regex
@@ -894,7 +908,9 @@ fn build_matcher(
 	if mode == MatchMode::Fixed {
 		let escaped: Vec<String> = patterns
 			.iter()
-			.map(|pattern| for_locale(regex::escape(pattern).into(), utf8).into_owned())
+			.map(|pattern| {
+				read_in_locale(regex::escape(pattern).into(), utf8, ignore_case).into_owned()
+			})
 			.collect();
 		return builder
 			.build_many(&escaped)
@@ -905,11 +921,11 @@ fn build_matcher(
 			.map_err(|error| error.to_string());
 	}
 
-	// In a UTF-8 locale `[:alpha:]` is the Unicode letters, where the patterns
-	// of the search (`-e` and `-f`) build with them together within
+	// In a UTF-8 locale the letter classes are glibc's, where the patterns of
+	// the search (`-e` and `-f`) build with them together within
 	// `UTF8_ALPHA_SIZE_LIMIT`; elsewhere every pattern is built as before,
-	// with the ASCII class.
-	let letters = utf8 && patterns.iter().any(|pattern| pattern.contains("[:alpha:]"));
+	// with the ASCII classes.
+	let letters = utf8 && patterns.iter().any(|pattern| pattern.contains("[:"));
 	if mode == MatchMode::Default {
 		// BRE is a distinct dialect, not ERE with different escaping: `\+` is
 		// the operator and a bare `+` is a literal. Translating through the
@@ -931,13 +947,15 @@ fn build_matcher(
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
 				)
-				.map(|ere| for_locale(ere.into(), utf8).into_owned())
+				.map(|ere| read_in_locale(ere.into(), utf8, ignore_case).into_owned())
 			})
 			.collect::<Result<_, _>>()
 			.map_err(|e: bre::BreError| e.message().to_owned())?;
 		if letters {
-			let with_letters: Vec<String> =
-				translated.iter().map(|ere| alpha_by_locale(ere.into()).into_owned()).collect();
+			let with_letters: Vec<String> = translated
+				.iter()
+				.map(|ere| bre::utf8_letter_classes(ere.into(), ignore_case).into_owned())
+				.collect();
 			let bounded = utf8_alpha_builder(&builder);
 			if let Ok((matcher, sanitized)) =
 				build_default_matcher(&bounded, &with_letters, patterns, utf8, TooBig::Refused)
@@ -961,13 +979,15 @@ fn build_matcher(
 		.iter()
 		.map(|pattern| {
 			bre::check_brackets(pattern, ignore_case)?;
-			bre::ere_to_rust(pattern).map(|ere| for_locale(ere, utf8))
+			bre::ere_to_rust(pattern).map(|ere| read_in_locale(ere, utf8, ignore_case))
 		})
 		.collect::<Result<Vec<_>, _>>()
 		.map_err(|e: bre::BreError| e.message().to_owned())?;
 	if letters {
-		let with_letters: Vec<_> =
-			patterns.iter().map(|ere| alpha_by_locale((&**ere).into())).collect();
+		let with_letters: Vec<_> = patterns
+			.iter()
+			.map(|ere| bre::utf8_letter_classes((&**ere).into(), ignore_case))
+			.collect();
 		if let Ok(matcher) = utf8_alpha_builder(&builder).build_many(&with_letters) {
 			let longest = build_longest(prints_matches, &with_letters, cli, ignore_case, utf8);
 			return Ok((Engine::Rust(matcher), longest));
@@ -1054,54 +1074,6 @@ impl<M: Matcher> Matcher for LongestMatch<'_, M> {
 	fn new_captures(&self) -> Result<M::Captures, M::Error> {
 		self.matcher.new_captures()
 	}
-}
-
-/// `pattern`, in the `regex` crate's syntax, with each `[:alpha:]` of a
-/// bracket expression written as the Unicode letters, as in a UTF-8 locale.
-/// GNU grep reads the class by the locale, so in a UTF-8 one `ß` is a letter
-/// (`printf 'ß\n' | grep -c '[[:alpha:]]'` is 1), and the `regex` crate reads
-/// it as ASCII alone.
-fn alpha_by_locale(pattern: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
-	if !pattern.contains("[:alpha:]") {
-		return pattern;
-	}
-	let mut out = String::with_capacity(pattern.len() + 8);
-	// How many bracket expressions are open: the `regex` crate nests them.
-	let mut depth = 0usize;
-	let mut chars = pattern.char_indices().peekable();
-	while let Some((at, c)) = chars.next() {
-		match c {
-			'\\' => {
-				out.push(c);
-				if let Some((_, escaped)) = chars.next() {
-					out.push(escaped);
-				}
-			},
-			'[' if depth > 0 && pattern[at..].starts_with("[:alpha:]") => {
-				out.push_str(r"\p{Alphabetic}");
-				for _ in 1.."[:alpha:]".len() {
-					chars.next();
-				}
-			},
-			'[' => {
-				out.push(c);
-				depth += 1;
-				// A `]` first in the expression, after any `^`, is a member.
-				if chars.next_if(|&(_, next)| next == '^').is_some() {
-					out.push('^');
-				}
-				if chars.next_if(|&(_, next)| next == ']').is_some() {
-					out.push(']');
-				}
-			},
-			']' if depth > 0 => {
-				out.push(c);
-				depth -= 1;
-			},
-			_ => out.push(c),
-		}
-	}
-	std::borrow::Cow::Owned(out)
 }
 
 /// What GNU grep 3.11 prints for `-v` with a negative `-m` and a context
@@ -3134,9 +3106,9 @@ mod tests {
 	/// engine compiles each copy a repeat makes in full, so the patterns of a
 	/// search get the Unicode letters only while they fit in
 	/// `UTF8_ALPHA_SIZE_LIMIT` together, and past it the ASCII class, as
-	/// before. The bound admits 44 copies, with `-i` or without: on the line
-	/// `é` GNU grep 3.11 counts 1 with 44 copies and with 45, and this grep
-	/// counts 1 with 44 and 0 with 45, as the ASCII class does. A search past
+	/// before. The bound admits 42 copies, with `-i` or without: on the line
+	/// `é` GNU grep 3.11 counts 1 with 42 copies and with 43, and this grep
+	/// counts 1 with 42 and 0 with 43, as the ASCII class does. A search past
 	/// the engine's own limit matches `a`, as in GNU grep. Regressed: it
 	/// exited 2, or matched only its own text and counted 0 with no message.
 	#[tokio::test(flavor = "multi_thread")]
@@ -3146,10 +3118,10 @@ mod tests {
 		let mut failed = Vec::new();
 		for (args, stdin, expected) in [
 			// Just inside the bound, and just past it.
-			(&["-c", r"[[:alpha:]]\{1,44\}"][..], "é\n", (0, "1\n")),
-			(&["-c", r"[[:alpha:]]\{1,45\}"], "é\n", (1, "0\n")),
-			(&["-ci", r"[[:alpha:]]\{1,44\}"], "é\n", (0, "1\n")),
-			(&["-ci", r"[[:alpha:]]\{1,45\}"], "é\n", (1, "0\n")),
+			(&["-c", r"[[:alpha:]]\{1,42\}"][..], "é\n", (0, "1\n")),
+			(&["-c", r"[[:alpha:]]\{1,43\}"], "é\n", (1, "0\n")),
+			(&["-ci", r"[[:alpha:]]\{1,42\}"], "é\n", (0, "1\n")),
+			(&["-ci", r"[[:alpha:]]\{1,43\}"], "é\n", (1, "0\n")),
 			// Past the engine's limit, a BRE: the bounded build refuses the
 			// whole list at once.
 			(&["-c", r"[[:alpha:]]\{1,5000\}"], "a\n", (0, "1\n")),
