@@ -12,6 +12,7 @@ use std::{
 	ffi::{OsStr, OsString},
 	fmt,
 	io::{self, Write},
+	ops::RangeInclusive,
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
@@ -968,21 +969,27 @@ fn for_locale(pattern: std::borrow::Cow<'_, str>, unicode: bool) -> std::borrow:
 /// In a UTF-8 locale, the bytes of the patterns that are not UTF-8: the
 /// translators read each as a private-use character no pattern holds, its
 /// stand-in ([`Self::text`]), and [`Self::finish`] writes each stand-in of a
-/// translation back as its byte.
+/// translation back as its byte; and under `-i` each character's case
+/// counterparts, as GNU grep gives them.
 struct StandIns {
 	/// The first of the 128 private-use characters that stand in for the
 	/// bytes 0x80 to 0xFF: a block no pattern holds a character of.
 	base:        u32,
 	/// `-i`.
 	ignore_case: bool,
+	/// Whether a range under `-i` also holds Unicode's simple case folding of
+	/// its characters ([`with_counterparts`]): in every UTF-8 locale but
+	/// C.UTF-8, as GNU grep 3.11 reads it.
+	fold_ranges: bool,
 }
 
 impl StandIns {
-	/// `None` where every pattern is UTF-8, and where the patterns hold a
-	/// character of every such block; a byte that is not UTF-8 is then read
-	/// as U+FFFD, as before.
-	fn new(patterns: &[Vec<u8>], ignore_case: bool) -> Option<Self> {
-		if patterns.iter().all(|pattern| std::str::from_utf8(pattern).is_ok()) {
+	/// `None` where every pattern is UTF-8 and the search is not caseless,
+	/// and where the patterns hold a character of every such block; a byte
+	/// that is not UTF-8 is then read as U+FFFD, and case is folded by the
+	/// matchers, as before.
+	fn new(patterns: &[Vec<u8>], ignore_case: bool, fold_ranges: bool) -> Option<Self> {
+		if !ignore_case && patterns.iter().all(|pattern| std::str::from_utf8(pattern).is_ok()) {
 			return None;
 		}
 		let held = |base: u32| {
@@ -996,7 +1003,7 @@ impl StandIns {
 		(0..0x400)
 			.map(|block| 0x10_FF80 - 0x80 * block)
 			.find(|&base| !held(base))
-			.map(|base| Self { base, ignore_case })
+			.map(|base| Self { base, ignore_case, fold_ranges })
 	}
 
 	/// `pattern` as the translators read it: its UTF-8 as text, and each
@@ -1025,8 +1032,13 @@ impl StandIns {
 	/// its value. Without case such a range holds the characters whose upper
 	/// case is in it, its other end upper-cased (`[z-\351]` is `Z` to `é`), as
 	/// GNU grep reads it.
+	///
+	/// Without case each other character also matches its [`counterparts`],
+	/// and a class every case of its letters ([`ascii_letter_cases`]): there
+	/// the matchers fold no case of their own, as Unicode's case folding
+	/// matches more than GNU grep (`k` and the Kelvin sign).
 	fn finish<'a>(&self, pattern: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
-		if !pattern.chars().any(|c| self.byte(c).is_some()) {
+		if !self.ignore_case && !pattern.chars().any(|c| self.byte(c).is_some()) {
 			return pattern;
 		}
 		let Ok(mut tree) = ast::parse::Parser::new().parse(&pattern) else {
@@ -1038,13 +1050,24 @@ impl StandIns {
 		std::borrow::Cow::Owned(written)
 	}
 
-	/// Writes each stand-in of `tree` as [`Self::finish`] reads it.
+	/// Writes each stand-in of `tree`, and without case each character's
+	/// counterparts, as [`Self::finish`] reads them.
 	fn read_bytes(&self, tree: &mut Ast) {
 		match tree {
 			Ast::Literal(literal) => {
-				if let Some(byte) = self.byte(literal.c) {
-					let span = literal.span;
+				let (span, c) = (literal.span, literal.c);
+				if let Some(byte) = self.byte(c) {
 					*tree = byte_literal(span, byte);
+				} else if self.ignore_case {
+					let literal = ast::ClassSetItem::Literal(ast::Literal::clone(literal));
+					let item = with_counterparts(span, literal, c..=c, false);
+					if matches!(item, ast::ClassSetItem::Union(_)) {
+						*tree = Ast::class_bracketed(ast::ClassBracketed {
+							span,
+							negated: false,
+							kind: ast::ClassSet::Item(item),
+						});
+					}
 				}
 			},
 			Ast::ClassBracketed(class) => self.read_class_bytes(class),
@@ -1098,14 +1121,20 @@ impl StandIns {
 	fn read_item_bytes(&self, item: &mut ast::ClassSetItem) {
 		match item {
 			ast::ClassSetItem::Literal(literal) => {
-				if self.byte(literal.c).is_some() {
-					let span = literal.span;
+				let (span, c) = (literal.span, literal.c);
+				if self.byte(c).is_some() {
 					*item = ast::ClassSetItem::Empty(span);
+				} else if self.ignore_case {
+					*item = with_counterparts(span, item.clone(), c..=c, false);
 				}
 			},
 			ast::ClassSetItem::Range(range) => {
 				let (start, end) = (self.byte(range.start.c), self.byte(range.end.c));
 				if start.is_none() && end.is_none() {
+					if self.ignore_case {
+						let (span, chars) = (range.span, range.start.c..=range.end.c);
+						*item = with_counterparts(span, item.clone(), chars, self.fold_ranges);
+					}
 					return;
 				}
 				let first = start.map_or(range.start.c, char::from);
@@ -1121,6 +1150,14 @@ impl StandIns {
 				}
 				range.start = char_literal(range.start.span, first);
 				range.end = char_literal(range.end.span, last);
+			},
+			ast::ClassSetItem::Ascii(ascii) if self.ignore_case && !ascii.negated => {
+				let (span, cases) = (ascii.span, ascii_letter_cases(&ascii.kind));
+				if !cases.is_empty() {
+					let mut items = vec![item.clone()];
+					items.extend(class_items(span, cases));
+					*item = ast::ClassSetItem::Union(ast::ClassSetUnion { span, items });
+				}
 			},
 			ast::ClassSetItem::Bracketed(class) => self.read_class_bytes(class),
 			ast::ClassSetItem::Union(union) => {
@@ -1177,44 +1214,32 @@ fn holds_nothing(set: &ast::ClassSet) -> bool {
 	matches!(set, ast::ClassSet::Item(item) if item_holds_nothing(item))
 }
 
-/// The characters whose upper case ([`upper`]) lowers to another one and
-/// that GNU grep matches with that upper case: `ſ` (`S` lowers to `s`),
-/// `ı`, `ς`, `µ`, the title-case digraphs (`ǅ`) and the like. A range read
-/// without case holds each where it holds its upper case
-/// ([`upper_case_range`]): `[a-\351]` holds `ı` and `ſ`. GNU grep 3.11
-/// leaves out nine such letters, the Cyrillic ones from U+1C80 to U+1C88:
-/// `ᲀ` matches `В` and `в`, but neither of them matches `ᲀ`.
-/// Written by `tools/gen-grep-case.py` from Unicode 16.0's `UnicodeData.txt`.
-const UNPAIRED_LOWER: [char; 18] = [
-	'\u{b5}', '\u{131}', '\u{17f}', '\u{1c5}', '\u{1c8}', '\u{1cb}', '\u{1f2}', '\u{345}',
-	'\u{3c2}', '\u{3d0}', '\u{3d1}', '\u{3d5}', '\u{3d6}', '\u{3f0}', '\u{3f1}', '\u{3f5}',
-	'\u{1e9b}', '\u{1fbe}',
-];
-
-/// `c`'s upper case: Unicode's simple mapping, where a mapping to several
-/// characters (`ß` to `SS`) leaves `c`, but a letter with a ypogegrammeni
-/// (`ᾀ`) has its titlecase letter (`ᾈ`).
+/// `c`'s upper case in a UTF-8 locale, as GNU grep 3.11 reads it on glibc
+/// 2.41: Unicode 16.0's simple upper-case mapping ([`UPPER_RUNS`]), or `c`
+/// where it has none. `char::to_uppercase` would not do: it follows the
+/// toolchain's newer Unicode, and its full mappings make `ß` two characters
+/// where the locale keeps it, and `ᾀ` two where the locale gives `ᾈ`.
 fn upper(c: char) -> char {
-	let mut mapped = c.to_uppercase();
-	match (mapped.next(), mapped.next()) {
-		(Some(upper), None) => upper,
-		_ => {
-			let simple = match u32::from(c) {
-				0x1F80..=0x1F87 | 0x1F90..=0x1F97 | 0x1FA0..=0x1FA7 => char::from_u32(u32::from(c) + 8),
-				0x1FB3 | 0x1FC3 | 0x1FF3 => char::from_u32(u32::from(c) + 9),
-				_ => None,
-			};
-			simple.unwrap_or(c)
-		},
-	}
+	mapped(&UPPER_RUNS, c)
 }
 
-/// `c`'s lower case: Unicode's simple mapping, where `İ` is `i`.
+/// `c`'s lower case in a UTF-8 locale, as [`upper`] gives its upper case:
+/// Unicode 16.0's simple lower-case mapping ([`LOWER_RUNS`]), or `c`.
 fn lower(c: char) -> char {
-	let mut mapped = c.to_lowercase();
-	match (mapped.next(), mapped.next()) {
-		(Some(lower), None) => lower,
-		_ if c == '\u{130}' => 'i',
+	mapped(&LOWER_RUNS, c)
+}
+
+/// The character that `runs` ([`UPPER_RUNS`] or [`LOWER_RUNS`]) map `c` to,
+/// or `c` where no run holds it.
+fn mapped(runs: &[(u32, u32, u32, i32)], c: char) -> char {
+	let code = u32::from(c);
+	let next = runs.partition_point(|&(first, ..)| first <= code);
+	match next.checked_sub(1).and_then(|run| runs.get(run)) {
+		Some(&(first, last, step, delta))
+			if code <= last && (code - first).is_multiple_of(step) =>
+		{
+			code.checked_add_signed(delta).and_then(char::from_u32).unwrap_or(c)
+		},
 		_ => c,
 	}
 }
@@ -1225,8 +1250,8 @@ fn upper_case_range(span: ast::Span, low: char, high: char) -> ast::ClassSetItem
 	let range = u32::from(low)..=u32::from(high);
 	let holds = |c: char| range.contains(&u32::from(c));
 	// Such a character is in the range, or is the lower case of a character
-	// in it, or an unpaired lower-case letter.
-	let mut members: Vec<char> = range
+	// in it, or an unpaired lower-case letter (`UNPAIRED_LOWER`).
+	let members: Vec<char> = range
 		.clone()
 		.filter_map(char::from_u32)
 		.flat_map(|c| {
@@ -1234,8 +1259,90 @@ fn upper_case_range(span: ast::Span, low: char, high: char) -> ast::ClassSetItem
 			[holds(upper(c)).then_some(c), (lowered != c && upper(lowered) == c).then_some(lowered)]
 		})
 		.flatten()
-		.chain(UNPAIRED_LOWER.into_iter().filter(|&c| holds(upper(c))))
+		.chain(UNPAIRED_LOWER.iter().filter(|&&(_, up)| holds(up)).map(|&(c, _)| c))
 		.collect();
+	ast::ClassSetItem::Union(ast::ClassSetUnion { span, items: class_items(span, members) })
+}
+
+/// The characters other than `c` that a `c` in the pattern matches without
+/// case in a UTF-8 locale, as GNU grep matches them: `c`'s upper case
+/// ([`upper`]), that one's lower case where the two are a pair, and the
+/// [`UNPAIRED_LOWER`] letters of that upper case. So `s`, `S` and `ſ` match
+/// each other; the Kelvin sign, its own upper case, matches only itself, as
+/// its lower case `k` pairs with `K`; and `ᲀ` matches `В` and `в`, which do
+/// not match it.
+fn counterparts(c: char) -> impl Iterator<Item = char> {
+	let up = upper(c);
+	let low = lower(up);
+	let pair = (low != up && upper(low) == up).then_some(low);
+	let unpaired =
+		UNPAIRED_LOWER.iter().filter(move |&&(_, of)| of == up).map(|&(letter, _)| letter);
+	std::iter::once(up).chain(pair).chain(unpaired).filter(move |&other| other != c)
+}
+
+/// `item`, a member of a bracket expression that holds the characters
+/// `chars`, with the [`counterparts`] of each beside it, and where `fold` the
+/// characters Unicode's simple case folding puts beside them (the Kelvin sign
+/// beside `k`, `ſ` beside `s`).
+fn with_counterparts(
+	span: ast::Span,
+	item: ast::ClassSetItem,
+	chars: RangeInclusive<char>,
+	fold: bool,
+) -> ast::ClassSetItem {
+	let mut others: Vec<char> =
+		chars.clone().flat_map(counterparts).filter(|c| !chars.contains(c)).collect();
+	if fold {
+		let mut folded =
+			hir::ClassUnicode::new([hir::ClassUnicodeRange::new(*chars.start(), *chars.end())]);
+		folded.case_fold_simple();
+		others.extend(
+			folded.iter().flat_map(|range| range.start()..=range.end()).filter(|c| !chars.contains(c)),
+		);
+	}
+	if others.is_empty() {
+		return item;
+	}
+	let mut items = vec![item];
+	items.extend(class_items(span, others));
+	ast::ClassSetItem::Union(ast::ClassSetUnion { span, items })
+}
+
+/// The letters that the ASCII class `kind` lacks and that GNU grep's class
+/// of letters holds without case: the other case of each of its letters,
+/// Unicode's simple case folding of them (the Kelvin sign for `k`, `ſ` for
+/// `s`) and their [`counterparts`] (`ı` for `i`). Without case `[:upper:]`
+/// and `[:lower:]` hold every letter, as in GNU grep.
+fn ascii_letter_cases(kind: &ast::ClassAsciiKind) -> Vec<char> {
+	use ast::ClassAsciiKind as Kind;
+
+	let holds: fn(&u8) -> bool = match kind {
+		Kind::Lower => u8::is_ascii_lowercase,
+		Kind::Upper => u8::is_ascii_uppercase,
+		Kind::Xdigit => u8::is_ascii_hexdigit,
+		Kind::Alnum | Kind::Alpha | Kind::Ascii | Kind::Graph | Kind::Print | Kind::Word => {
+			u8::is_ascii_alphabetic
+		},
+		Kind::Blank | Kind::Cntrl | Kind::Digit | Kind::Punct | Kind::Space => return Vec::new(),
+	};
+	let letters: Vec<char> = (b'A'..=b'z')
+		.filter(|byte| byte.is_ascii_alphabetic() && holds(byte))
+		.map(char::from)
+		.collect();
+	let mut folded =
+		hir::ClassUnicode::new(letters.iter().map(|&c| hir::ClassUnicodeRange::new(c, c)));
+	folded.case_fold_simple();
+	folded
+		.iter()
+		.flat_map(|range| range.start()..=range.end())
+		.chain(letters.iter().copied().flat_map(counterparts))
+		.filter(|c| !letters.contains(c))
+		.collect()
+}
+
+/// The bracket-expression items that hold `members`: a range for each run of
+/// them.
+fn class_items(span: ast::Span, mut members: Vec<char>) -> Vec<ast::ClassSetItem> {
 	members.sort_unstable();
 	members.dedup();
 	let mut items = Vec::new();
@@ -1254,7 +1361,7 @@ fn upper_case_range(span: ast::Span, low: char, high: char) -> ast::ClassSetItem
 			end: char_literal(span, last),
 		}));
 	}
-	ast::ClassSetItem::Union(ast::ClassSetUnion { span, items })
+	items
 }
 
 /// `pattern`'s bytes in PCRE2's syntax for a matcher without UTF (where each
@@ -1879,14 +1986,10 @@ type ScratchFn = Box<dyn Fn() -> Scratch + Send + Sync>;
 
 impl ByteWords {
 	/// The reading of `patterns`, compiled as the `regex` crate's matcher
-	/// compiles them under `-w` (`word`), `-x` (`line`) and `-i`; `None` where
-	/// no word edge is read.
-	fn new<P: AsRef<str>>(
-		patterns: &[P],
-		word: bool,
-		line: bool,
-		ignore_case: bool,
-	) -> Option<Self> {
+	/// compiles them under `-w` (`word`) and `-x` (`line`), with no case
+	/// folding of its own ([`StandIns::finish`]); `None` where no word
+	/// edge is read.
+	fn new<P: AsRef<str>>(patterns: &[P], word: bool, line: bool) -> Option<Self> {
 		let word = word && !line;
 		if patterns.is_empty()
 			|| !(word || patterns.iter().any(|pattern| holds_word_assertion(pattern.as_ref())))
@@ -1905,8 +2008,7 @@ impl ByteWords {
 		} else {
 			alternation
 		};
-		let config = syntax::Config::new().case_insensitive(ignore_case).utf8(false);
-		let hir = syntax::parse_with(&pattern, &config).ok()?;
+		let hir = syntax::parse_with(&pattern, &syntax::Config::new().utf8(false)).ok()?;
 		let nfa = thompson::Compiler::new()
 			.configure(
 				thompson::Config::new().utf8(false).which_captures(thompson::WhichCaptures::None),
@@ -2216,12 +2318,13 @@ impl From<NoError> for BackrefLimit {
 impl Backrefs {
 	/// The search of `patterns`, as [`name_back_references`] wrote them and
 	/// the locale (`utf8`) reads them, under `-w` (`word`), `-x` (`line`) and
-	/// `-i`.
+	/// `-i`, with the automaton's own case folding where `fold`.
 	fn new(
 		patterns: &[String],
 		word: bool,
 		line: bool,
 		ignore_case: bool,
+		fold: bool,
 		utf8: bool,
 	) -> Result<Self, String> {
 		let wrapped: Vec<String> = patterns
@@ -2236,7 +2339,9 @@ impl Backrefs {
 				}
 			})
 			.collect();
-		let config = syntax::Config::new().case_insensitive(ignore_case).unicode(utf8).utf8(false);
+		// Where the patterns hold GNU's case counterparts (`fold` off), the
+		// automaton's own case folding would widen them.
+		let config = syntax::Config::new().case_insensitive(fold).unicode(utf8).utf8(false);
 		let nfa = thompson::Compiler::new()
 			.syntax(config)
 			.configure(
@@ -2757,10 +2862,11 @@ fn holds_word_assertion(pattern: &str) -> bool {
 /// crate cannot run (`None` where no pattern holds one). Each of those is
 /// read with the letter classes of `letters` ([`letters_in_locale`], glibc's
 /// where it holds `true`; none where `None`) and with its stand-ins as their
-/// bytes ([`read_back`]), and the search reads a line as the matcher does
-/// with Unicode on where `unicode` (see [`for_locale`]). The patterns are
-/// EREs where `extended`, whose bracket expressions hold no back-reference.
-/// `Backrefs` finds the longest match at a start itself.
+/// bytes ([`read_back`]), which under `-i` writes GNU's case counterparts
+/// where it reads the patterns, and the search reads a line as the matcher
+/// does with Unicode on where `unicode` (see [`for_locale`]). The patterns
+/// are EREs where `extended`, whose bracket expressions hold no
+/// back-reference. `Backrefs` finds the longest match at a start itself.
 fn split_back_references<'t, P: AsRef<str>>(
 	translated: Vec<P>,
 	texts: &'t [String],
@@ -2792,7 +2898,8 @@ fn split_back_references<'t, P: AsRef<str>>(
 	let backrefs = if written.is_empty() {
 		None
 	} else {
-		Some(Backrefs::new(&written, cli.word, cli.line_regexp, ignore_case, unicode)?)
+		let fold = ignore_case && stand_ins.is_none();
+		Some(Backrefs::new(&written, cli.word, cli.line_regexp, ignore_case, fold, unicode)?)
 	};
 	Ok((plain, plain_texts, backrefs))
 }
@@ -2849,7 +2956,12 @@ fn build_matcher(
 	let utf8 = utf8_here == Some(true);
 	// In a UTF-8 locale a pattern byte that is not UTF-8 stands in as a
 	// character no pattern holds, and is read back as that byte ([`StandIns`]).
-	let stand_ins = if utf8 && mode != MatchMode::Perl { StandIns::new(raw, ignore_case) } else { None };
+	// Under `-i` a range also holds Unicode's simple case folding of its
+	// characters in every UTF-8 locale but C.UTF-8, as in GNU grep 3.11.
+	let fold_ranges = crate::locale::shell_locale(host, "LC_CTYPE")
+		.is_some_and(|name| name.split(['.', '@']).next() != Some("C"));
+	let stand_ins =
+		if utf8 && mode != MatchMode::Perl { StandIns::new(raw, ignore_case, fold_ranges) } else { None };
 	// Where each byte is a character a pattern is read a byte to a character,
 	// each as the character of its value, so that a byte that is not UTF-8
 	// (`$'\xe9'`) is the one character it is. Elsewhere the text of a pattern
@@ -2936,10 +3048,13 @@ fn build_matcher(
 	// Under `-v` or `-L` an empty pattern list (`-f` of an empty file) is still
 	// searched, and must match nothing. `grep-regex` folds case by parsing the
 	// patterns joined by `|`, which for none is the empty regex: it matches
-	// every line. Unfolded, the list compiles to an empty alternation.
+	// every line. Unfolded, the list compiles to an empty alternation. In a
+	// UTF-8 locale the patterns hold GNU's case counterparts, which the
+	// matcher's own case folding would widen ([`StandIns::finish`]).
+	let fold = ignore_case && stand_ins.is_none();
 	let mut builder = RegexMatcherBuilder::new();
 	builder
-		.case_insensitive(ignore_case && !patterns.is_empty())
+		.case_insensitive(fold && !patterns.is_empty())
 		.unicode(unicode)
 		.word(cli.word && !cli.line_regexp && edges.is_none())
 		.whole_line(cli.line_regexp);
@@ -2958,7 +3073,7 @@ fn build_matcher(
 			.build_many(&escaped)
 			.map_err(|error| error.to_string())
 			.and_then(|matcher| {
-				rust_matcher(Some(matcher), &escaped, None, cli, ignore_case, unicode, prints_matches, edges.as_ref(), utf8)
+				rust_matcher(Some(matcher), &escaped, None, cli, fold, unicode, prints_matches, edges.as_ref(), utf8)
 			});
 	}
 
@@ -3015,7 +3130,7 @@ fn build_matcher(
 		};
 		let patterns = &plain[..];
 		if translated.is_empty() && backrefs.is_some() {
-			return rust_matcher(None, &translated, backrefs, cli, ignore_case, unicode, prints_matches, None, utf8);
+			return rust_matcher(None, &translated, backrefs, cli, fold, unicode, prints_matches, None, utf8);
 		}
 		if letters {
 			let bounded = utf8_alpha_builder(&builder);
@@ -3036,7 +3151,7 @@ fn build_matcher(
 					TooBig::Refused,
 				) {
 					let compiled = sanitized.as_deref().unwrap_or(&with_letters);
-					return rust_matcher(Some(matcher), compiled, backrefs, cli, ignore_case, unicode, prints_matches, None, utf8);
+					return rust_matcher(Some(matcher), compiled, backrefs, cli, fold, unicode, prints_matches, None, utf8);
 				}
 			}
 		}
@@ -3051,7 +3166,7 @@ fn build_matcher(
 			TooBig::Literal,
 		)?;
 		let compiled = sanitized.as_deref().unwrap_or(&translated);
-		return rust_matcher(Some(matcher), compiled, backrefs, cli, ignore_case, unicode, prints_matches, edges.as_ref(), utf8);
+		return rust_matcher(Some(matcher), compiled, backrefs, cli, fold, unicode, prints_matches, edges.as_ref(), utf8);
 	}
 
 	// The `regex` crate reads an ERE's repetition otherwise than GNU grep: it
@@ -3084,7 +3199,7 @@ fn build_matcher(
 		(patterns, Vec::new(), None)
 	};
 	if patterns.is_empty() && backrefs.is_some() {
-		return rust_matcher(None, &patterns, backrefs, cli, ignore_case, unicode, prints_matches, None, utf8);
+		return rust_matcher(None, &patterns, backrefs, cli, fold, unicode, prints_matches, None, utf8);
 	}
 	if letters {
 		let bounded = utf8_alpha_builder(&builder);
@@ -3095,7 +3210,7 @@ fn build_matcher(
 				.collect();
 			match bounded.build_many(&with_letters) {
 				Ok(matcher) => {
-					return rust_matcher(Some(matcher), &with_letters, backrefs, cli, ignore_case, unicode, prints_matches, None, utf8);
+					return rust_matcher(Some(matcher), &with_letters, backrefs, cli, fold, unicode, prints_matches, None, utf8);
 				},
 				// Only the bound's refusal sends the patterns to the next reading.
 				Err(error) if exceeds_size_limit(&error) => {},
@@ -3110,7 +3225,7 @@ fn build_matcher(
 		.build_many(&patterns)
 		.map_err(|error| error.to_string())
 		.and_then(|matcher| {
-			rust_matcher(Some(matcher), &patterns, backrefs, cli, ignore_case, unicode, prints_matches, edges.as_ref(), utf8)
+			rust_matcher(Some(matcher), &patterns, backrefs, cli, fold, unicode, prints_matches, edges.as_ref(), utf8)
 		})
 }
 
@@ -3129,13 +3244,14 @@ enum Compiled {
 /// back-reference ([`split_back_references`]); `matcher` is `None` where every
 /// pattern holds one. Or where `-w` takes its edges from the locale (`edges`)
 /// and no pattern holds one, the matcher of [`ByteEdges`], which finds the
-/// longest match itself.
+/// longest match itself. Each folds case where `fold`, which is off where the
+/// patterns hold GNU's case counterparts ([`StandIns::finish`]).
 fn rust_matcher<P: AsRef<str>>(
 	matcher: Option<RegexMatcher>,
 	patterns: &[P],
 	backrefs: Option<Backrefs>,
 	cli: &GrepArgs,
-	ignore_case: bool,
+	fold: bool,
 	unicode: bool,
 	prints_matches: bool,
 	edges: Option<&Arc<[bool; 256]>>,
@@ -3143,14 +3259,12 @@ fn rust_matcher<P: AsRef<str>>(
 ) -> Result<(Compiled, Option<meta::Regex>), String> {
 	match (matcher, edges, backrefs) {
 		(Some(matcher), Some(words), None) => {
-			ByteEdges::new(matcher, patterns, cli.null_data, ignore_case, Arc::clone(words))
+			ByteEdges::new(matcher, patterns, cli.null_data, fold, Arc::clone(words))
 				.map(|edges| (Compiled::Edges(edges), None))
 		},
 		(regex, _, backrefs) => {
-			let longest = build_longest(prints_matches, patterns, cli, ignore_case, unicode);
-			let words = utf8
-				.then(|| ByteWords::new(patterns, cli.word, cli.line_regexp, ignore_case))
-				.flatten();
+			let longest = build_longest(prints_matches, patterns, cli, fold, unicode);
+			let words = utf8.then(|| ByteWords::new(patterns, cli.word, cli.line_regexp)).flatten();
 			let terminator = if cli.null_data { b'\0' } else { b'\n' };
 			let matcher = RustMatcher { regex, words, backrefs, longest: None, terminator };
 			Ok((Compiled::Rust(matcher), longest))
@@ -4938,6 +5052,134 @@ impl AsyncUtility for Grep {
 	}
 }
 }
+
+/// Unicode 16.0's simple upper-case mappings, the upper cases glibc 2.41
+/// gives in a UTF-8 locale: each run `(first, last, step, delta)` maps
+/// `first`, `first + step`, … `last` to itself plus `delta`, and holds no
+/// other character that has an upper case.
+/// Written by `tools/gen-grep-case.py` from Unicode 16.0's `UnicodeData.txt`.
+static UPPER_RUNS: [(u32, u32, u32, i32); 205] = [
+	(0x61, 0x7a, 1, -32), (0xb5, 0xb5, 1, 743), (0xe0, 0xf6, 1, -32), (0xf8, 0xfe, 1, -32),
+	(0xff, 0xff, 1, 121), (0x101, 0x12f, 2, -1), (0x131, 0x131, 1, -232), (0x133, 0x137, 2, -1),
+	(0x13a, 0x148, 2, -1), (0x14b, 0x177, 2, -1), (0x17a, 0x17e, 2, -1), (0x17f, 0x17f, 1, -300),
+	(0x180, 0x180, 1, 195), (0x183, 0x185, 2, -1), (0x188, 0x188, 1, -1), (0x18c, 0x18c, 1, -1),
+	(0x192, 0x192, 1, -1), (0x195, 0x195, 1, 97), (0x199, 0x199, 1, -1), (0x19a, 0x19a, 1, 163),
+	(0x19b, 0x19b, 1, 42561), (0x19e, 0x19e, 1, 130), (0x1a1, 0x1a5, 2, -1), (0x1a8, 0x1a8, 1, -1),
+	(0x1ad, 0x1ad, 1, -1), (0x1b0, 0x1b0, 1, -1), (0x1b4, 0x1b6, 2, -1), (0x1b9, 0x1b9, 1, -1),
+	(0x1bd, 0x1bd, 1, -1), (0x1bf, 0x1bf, 1, 56), (0x1c5, 0x1c5, 1, -1), (0x1c6, 0x1c6, 1, -2),
+	(0x1c8, 0x1c8, 1, -1), (0x1c9, 0x1c9, 1, -2), (0x1cb, 0x1cb, 1, -1), (0x1cc, 0x1cc, 1, -2),
+	(0x1ce, 0x1dc, 2, -1), (0x1dd, 0x1dd, 1, -79), (0x1df, 0x1ef, 2, -1), (0x1f2, 0x1f2, 1, -1),
+	(0x1f3, 0x1f3, 1, -2), (0x1f5, 0x1f5, 1, -1), (0x1f9, 0x21f, 2, -1), (0x223, 0x233, 2, -1),
+	(0x23c, 0x23c, 1, -1), (0x23f, 0x240, 1, 10815), (0x242, 0x242, 1, -1), (0x247, 0x24f, 2, -1),
+	(0x250, 0x250, 1, 10783), (0x251, 0x251, 1, 10780), (0x252, 0x252, 1, 10782), (0x253, 0x253, 1, -210),
+	(0x254, 0x254, 1, -206), (0x256, 0x257, 1, -205), (0x259, 0x259, 1, -202), (0x25b, 0x25b, 1, -203),
+	(0x25c, 0x25c, 1, 42319), (0x260, 0x260, 1, -205), (0x261, 0x261, 1, 42315), (0x263, 0x263, 1, -207),
+	(0x264, 0x264, 1, 42343), (0x265, 0x265, 1, 42280), (0x266, 0x266, 1, 42308), (0x268, 0x268, 1, -209),
+	(0x269, 0x269, 1, -211), (0x26a, 0x26a, 1, 42308), (0x26b, 0x26b, 1, 10743), (0x26c, 0x26c, 1, 42305),
+	(0x26f, 0x26f, 1, -211), (0x271, 0x271, 1, 10749), (0x272, 0x272, 1, -213), (0x275, 0x275, 1, -214),
+	(0x27d, 0x27d, 1, 10727), (0x280, 0x280, 1, -218), (0x282, 0x282, 1, 42307), (0x283, 0x283, 1, -218),
+	(0x287, 0x287, 1, 42282), (0x288, 0x288, 1, -218), (0x289, 0x289, 1, -69), (0x28a, 0x28b, 1, -217),
+	(0x28c, 0x28c, 1, -71), (0x292, 0x292, 1, -219), (0x29d, 0x29d, 1, 42261), (0x29e, 0x29e, 1, 42258),
+	(0x345, 0x345, 1, 84), (0x371, 0x373, 2, -1), (0x377, 0x377, 1, -1), (0x37b, 0x37d, 1, 130),
+	(0x3ac, 0x3ac, 1, -38), (0x3ad, 0x3af, 1, -37), (0x3b1, 0x3c1, 1, -32), (0x3c2, 0x3c2, 1, -31),
+	(0x3c3, 0x3cb, 1, -32), (0x3cc, 0x3cc, 1, -64), (0x3cd, 0x3ce, 1, -63), (0x3d0, 0x3d0, 1, -62),
+	(0x3d1, 0x3d1, 1, -57), (0x3d5, 0x3d5, 1, -47), (0x3d6, 0x3d6, 1, -54), (0x3d7, 0x3d7, 1, -8),
+	(0x3d9, 0x3ef, 2, -1), (0x3f0, 0x3f0, 1, -86), (0x3f1, 0x3f1, 1, -80), (0x3f2, 0x3f2, 1, 7),
+	(0x3f3, 0x3f3, 1, -116), (0x3f5, 0x3f5, 1, -96), (0x3f8, 0x3f8, 1, -1), (0x3fb, 0x3fb, 1, -1),
+	(0x430, 0x44f, 1, -32), (0x450, 0x45f, 1, -80), (0x461, 0x481, 2, -1), (0x48b, 0x4bf, 2, -1),
+	(0x4c2, 0x4ce, 2, -1), (0x4cf, 0x4cf, 1, -15), (0x4d1, 0x52f, 2, -1), (0x561, 0x586, 1, -48),
+	(0x10d0, 0x10fa, 1, 3008), (0x10fd, 0x10ff, 1, 3008), (0x13f8, 0x13fd, 1, -8), (0x1c80, 0x1c80, 1, -6254),
+	(0x1c81, 0x1c81, 1, -6253), (0x1c82, 0x1c82, 1, -6244), (0x1c83, 0x1c84, 1, -6242), (0x1c85, 0x1c85, 1, -6243),
+	(0x1c86, 0x1c86, 1, -6236), (0x1c87, 0x1c87, 1, -6181), (0x1c88, 0x1c88, 1, 35266), (0x1c8a, 0x1c8a, 1, -1),
+	(0x1d79, 0x1d79, 1, 35332), (0x1d7d, 0x1d7d, 1, 3814), (0x1d8e, 0x1d8e, 1, 35384), (0x1e01, 0x1e95, 2, -1),
+	(0x1e9b, 0x1e9b, 1, -59), (0x1ea1, 0x1eff, 2, -1), (0x1f00, 0x1f07, 1, 8), (0x1f10, 0x1f15, 1, 8),
+	(0x1f20, 0x1f27, 1, 8), (0x1f30, 0x1f37, 1, 8), (0x1f40, 0x1f45, 1, 8), (0x1f51, 0x1f57, 2, 8),
+	(0x1f60, 0x1f67, 1, 8), (0x1f70, 0x1f71, 1, 74), (0x1f72, 0x1f75, 1, 86), (0x1f76, 0x1f77, 1, 100),
+	(0x1f78, 0x1f79, 1, 128), (0x1f7a, 0x1f7b, 1, 112), (0x1f7c, 0x1f7d, 1, 126), (0x1f80, 0x1f87, 1, 8),
+	(0x1f90, 0x1f97, 1, 8), (0x1fa0, 0x1fa7, 1, 8), (0x1fb0, 0x1fb1, 1, 8), (0x1fb3, 0x1fb3, 1, 9),
+	(0x1fbe, 0x1fbe, 1, -7205), (0x1fc3, 0x1fc3, 1, 9), (0x1fd0, 0x1fd1, 1, 8), (0x1fe0, 0x1fe1, 1, 8),
+	(0x1fe5, 0x1fe5, 1, 7), (0x1ff3, 0x1ff3, 1, 9), (0x214e, 0x214e, 1, -28), (0x2170, 0x217f, 1, -16),
+	(0x2184, 0x2184, 1, -1), (0x24d0, 0x24e9, 1, -26), (0x2c30, 0x2c5f, 1, -48), (0x2c61, 0x2c61, 1, -1),
+	(0x2c65, 0x2c65, 1, -10795), (0x2c66, 0x2c66, 1, -10792), (0x2c68, 0x2c6c, 2, -1), (0x2c73, 0x2c73, 1, -1),
+	(0x2c76, 0x2c76, 1, -1), (0x2c81, 0x2ce3, 2, -1), (0x2cec, 0x2cee, 2, -1), (0x2cf3, 0x2cf3, 1, -1),
+	(0x2d00, 0x2d25, 1, -7264), (0x2d27, 0x2d27, 1, -7264), (0x2d2d, 0x2d2d, 1, -7264), (0xa641, 0xa66d, 2, -1),
+	(0xa681, 0xa69b, 2, -1), (0xa723, 0xa72f, 2, -1), (0xa733, 0xa76f, 2, -1), (0xa77a, 0xa77c, 2, -1),
+	(0xa77f, 0xa787, 2, -1), (0xa78c, 0xa78c, 1, -1), (0xa791, 0xa793, 2, -1), (0xa794, 0xa794, 1, 48),
+	(0xa797, 0xa7a9, 2, -1), (0xa7b5, 0xa7c3, 2, -1), (0xa7c8, 0xa7ca, 2, -1), (0xa7cd, 0xa7cd, 1, -1),
+	(0xa7d1, 0xa7d1, 1, -1), (0xa7d7, 0xa7db, 2, -1), (0xa7f6, 0xa7f6, 1, -1), (0xab53, 0xab53, 1, -928),
+	(0xab70, 0xabbf, 1, -38864), (0xff41, 0xff5a, 1, -32), (0x10428, 0x1044f, 1, -40), (0x104d8, 0x104fb, 1, -40),
+	(0x10597, 0x105a1, 1, -39), (0x105a3, 0x105b1, 1, -39), (0x105b3, 0x105b9, 1, -39), (0x105bb, 0x105bc, 1, -39),
+	(0x10cc0, 0x10cf2, 1, -64), (0x10d70, 0x10d85, 1, -32), (0x118c0, 0x118df, 1, -32), (0x16e60, 0x16e7f, 1, -32),
+	(0x1e922, 0x1e943, 1, -34),
+];
+
+/// Unicode 16.0's simple lower-case mappings, the lower cases glibc 2.41
+/// gives in a UTF-8 locale, in runs as [`UPPER_RUNS`].
+/// Written by `tools/gen-grep-case.py` from Unicode 16.0's `UnicodeData.txt`.
+static LOWER_RUNS: [(u32, u32, u32, i32); 187] = [
+	(0x41, 0x5a, 1, 32), (0xc0, 0xd6, 1, 32), (0xd8, 0xde, 1, 32), (0x100, 0x12e, 2, 1),
+	(0x130, 0x130, 1, -199), (0x132, 0x136, 2, 1), (0x139, 0x147, 2, 1), (0x14a, 0x176, 2, 1),
+	(0x178, 0x178, 1, -121), (0x179, 0x17d, 2, 1), (0x181, 0x181, 1, 210), (0x182, 0x184, 2, 1),
+	(0x186, 0x186, 1, 206), (0x187, 0x187, 1, 1), (0x189, 0x18a, 1, 205), (0x18b, 0x18b, 1, 1),
+	(0x18e, 0x18e, 1, 79), (0x18f, 0x18f, 1, 202), (0x190, 0x190, 1, 203), (0x191, 0x191, 1, 1),
+	(0x193, 0x193, 1, 205), (0x194, 0x194, 1, 207), (0x196, 0x196, 1, 211), (0x197, 0x197, 1, 209),
+	(0x198, 0x198, 1, 1), (0x19c, 0x19c, 1, 211), (0x19d, 0x19d, 1, 213), (0x19f, 0x19f, 1, 214),
+	(0x1a0, 0x1a4, 2, 1), (0x1a6, 0x1a6, 1, 218), (0x1a7, 0x1a7, 1, 1), (0x1a9, 0x1a9, 1, 218),
+	(0x1ac, 0x1ac, 1, 1), (0x1ae, 0x1ae, 1, 218), (0x1af, 0x1af, 1, 1), (0x1b1, 0x1b2, 1, 217),
+	(0x1b3, 0x1b5, 2, 1), (0x1b7, 0x1b7, 1, 219), (0x1b8, 0x1b8, 1, 1), (0x1bc, 0x1bc, 1, 1),
+	(0x1c4, 0x1c4, 1, 2), (0x1c5, 0x1c5, 1, 1), (0x1c7, 0x1c7, 1, 2), (0x1c8, 0x1c8, 1, 1),
+	(0x1ca, 0x1ca, 1, 2), (0x1cb, 0x1db, 2, 1), (0x1de, 0x1ee, 2, 1), (0x1f1, 0x1f1, 1, 2),
+	(0x1f2, 0x1f4, 2, 1), (0x1f6, 0x1f6, 1, -97), (0x1f7, 0x1f7, 1, -56), (0x1f8, 0x21e, 2, 1),
+	(0x220, 0x220, 1, -130), (0x222, 0x232, 2, 1), (0x23a, 0x23a, 1, 10795), (0x23b, 0x23b, 1, 1),
+	(0x23d, 0x23d, 1, -163), (0x23e, 0x23e, 1, 10792), (0x241, 0x241, 1, 1), (0x243, 0x243, 1, -195),
+	(0x244, 0x244, 1, 69), (0x245, 0x245, 1, 71), (0x246, 0x24e, 2, 1), (0x370, 0x372, 2, 1),
+	(0x376, 0x376, 1, 1), (0x37f, 0x37f, 1, 116), (0x386, 0x386, 1, 38), (0x388, 0x38a, 1, 37),
+	(0x38c, 0x38c, 1, 64), (0x38e, 0x38f, 1, 63), (0x391, 0x3a1, 1, 32), (0x3a3, 0x3ab, 1, 32),
+	(0x3cf, 0x3cf, 1, 8), (0x3d8, 0x3ee, 2, 1), (0x3f4, 0x3f4, 1, -60), (0x3f7, 0x3f7, 1, 1),
+	(0x3f9, 0x3f9, 1, -7), (0x3fa, 0x3fa, 1, 1), (0x3fd, 0x3ff, 1, -130), (0x400, 0x40f, 1, 80),
+	(0x410, 0x42f, 1, 32), (0x460, 0x480, 2, 1), (0x48a, 0x4be, 2, 1), (0x4c0, 0x4c0, 1, 15),
+	(0x4c1, 0x4cd, 2, 1), (0x4d0, 0x52e, 2, 1), (0x531, 0x556, 1, 48), (0x10a0, 0x10c5, 1, 7264),
+	(0x10c7, 0x10c7, 1, 7264), (0x10cd, 0x10cd, 1, 7264), (0x13a0, 0x13ef, 1, 38864), (0x13f0, 0x13f5, 1, 8),
+	(0x1c89, 0x1c89, 1, 1), (0x1c90, 0x1cba, 1, -3008), (0x1cbd, 0x1cbf, 1, -3008), (0x1e00, 0x1e94, 2, 1),
+	(0x1e9e, 0x1e9e, 1, -7615), (0x1ea0, 0x1efe, 2, 1), (0x1f08, 0x1f0f, 1, -8), (0x1f18, 0x1f1d, 1, -8),
+	(0x1f28, 0x1f2f, 1, -8), (0x1f38, 0x1f3f, 1, -8), (0x1f48, 0x1f4d, 1, -8), (0x1f59, 0x1f5f, 2, -8),
+	(0x1f68, 0x1f6f, 1, -8), (0x1f88, 0x1f8f, 1, -8), (0x1f98, 0x1f9f, 1, -8), (0x1fa8, 0x1faf, 1, -8),
+	(0x1fb8, 0x1fb9, 1, -8), (0x1fba, 0x1fbb, 1, -74), (0x1fbc, 0x1fbc, 1, -9), (0x1fc8, 0x1fcb, 1, -86),
+	(0x1fcc, 0x1fcc, 1, -9), (0x1fd8, 0x1fd9, 1, -8), (0x1fda, 0x1fdb, 1, -100), (0x1fe8, 0x1fe9, 1, -8),
+	(0x1fea, 0x1feb, 1, -112), (0x1fec, 0x1fec, 1, -7), (0x1ff8, 0x1ff9, 1, -128), (0x1ffa, 0x1ffb, 1, -126),
+	(0x1ffc, 0x1ffc, 1, -9), (0x2126, 0x2126, 1, -7517), (0x212a, 0x212a, 1, -8383), (0x212b, 0x212b, 1, -8262),
+	(0x2132, 0x2132, 1, 28), (0x2160, 0x216f, 1, 16), (0x2183, 0x2183, 1, 1), (0x24b6, 0x24cf, 1, 26),
+	(0x2c00, 0x2c2f, 1, 48), (0x2c60, 0x2c60, 1, 1), (0x2c62, 0x2c62, 1, -10743), (0x2c63, 0x2c63, 1, -3814),
+	(0x2c64, 0x2c64, 1, -10727), (0x2c67, 0x2c6b, 2, 1), (0x2c6d, 0x2c6d, 1, -10780), (0x2c6e, 0x2c6e, 1, -10749),
+	(0x2c6f, 0x2c6f, 1, -10783), (0x2c70, 0x2c70, 1, -10782), (0x2c72, 0x2c72, 1, 1), (0x2c75, 0x2c75, 1, 1),
+	(0x2c7e, 0x2c7f, 1, -10815), (0x2c80, 0x2ce2, 2, 1), (0x2ceb, 0x2ced, 2, 1), (0x2cf2, 0x2cf2, 1, 1),
+	(0xa640, 0xa66c, 2, 1), (0xa680, 0xa69a, 2, 1), (0xa722, 0xa72e, 2, 1), (0xa732, 0xa76e, 2, 1),
+	(0xa779, 0xa77b, 2, 1), (0xa77d, 0xa77d, 1, -35332), (0xa77e, 0xa786, 2, 1), (0xa78b, 0xa78b, 1, 1),
+	(0xa78d, 0xa78d, 1, -42280), (0xa790, 0xa792, 2, 1), (0xa796, 0xa7a8, 2, 1), (0xa7aa, 0xa7aa, 1, -42308),
+	(0xa7ab, 0xa7ab, 1, -42319), (0xa7ac, 0xa7ac, 1, -42315), (0xa7ad, 0xa7ad, 1, -42305), (0xa7ae, 0xa7ae, 1, -42308),
+	(0xa7b0, 0xa7b0, 1, -42258), (0xa7b1, 0xa7b1, 1, -42282), (0xa7b2, 0xa7b2, 1, -42261), (0xa7b3, 0xa7b3, 1, 928),
+	(0xa7b4, 0xa7c2, 2, 1), (0xa7c4, 0xa7c4, 1, -48), (0xa7c5, 0xa7c5, 1, -42307), (0xa7c6, 0xa7c6, 1, -35384),
+	(0xa7c7, 0xa7c9, 2, 1), (0xa7cb, 0xa7cb, 1, -42343), (0xa7cc, 0xa7cc, 1, 1), (0xa7d0, 0xa7d0, 1, 1),
+	(0xa7d6, 0xa7da, 2, 1), (0xa7dc, 0xa7dc, 1, -42561), (0xa7f5, 0xa7f5, 1, 1), (0xff21, 0xff3a, 1, 32),
+	(0x10400, 0x10427, 1, 40), (0x104b0, 0x104d3, 1, 40), (0x10570, 0x1057a, 1, 39), (0x1057c, 0x1058a, 1, 39),
+	(0x1058c, 0x10592, 1, 39), (0x10594, 0x10595, 1, 39), (0x10c80, 0x10cb2, 1, 64), (0x10d50, 0x10d65, 1, 32),
+	(0x118a0, 0x118bf, 1, 32), (0x16e40, 0x16e5f, 1, 32), (0x1e900, 0x1e921, 1, 34),
+];
+
+/// The characters whose upper case ([`upper`]) lowers to another one and
+/// that GNU grep matches with that upper case, each beside it: `ſ` (`S`
+/// lowers to `s`), `ς`, `µ`, `ı`, the title-case digraphs (`ǅ`) and the
+/// like. GNU grep 3.11 leaves out nine such letters, the Cyrillic ones
+/// from U+1C80 to U+1C88: `ᲀ` matches `В` and `в`, but neither of them
+/// matches `ᲀ`.
+/// Written by `tools/gen-grep-case.py` from Unicode 16.0's `UnicodeData.txt`.
+static UNPAIRED_LOWER: [(char, char); 18] = [
+	('\u{b5}', '\u{39c}'), ('\u{131}', '\u{49}'), ('\u{17f}', '\u{53}'), ('\u{1c5}', '\u{1c4}'),
+	('\u{1c8}', '\u{1c7}'), ('\u{1cb}', '\u{1ca}'), ('\u{1f2}', '\u{1f1}'), ('\u{345}', '\u{399}'),
+	('\u{3c2}', '\u{3a3}'), ('\u{3d0}', '\u{392}'), ('\u{3d1}', '\u{398}'), ('\u{3d5}', '\u{3a6}'),
+	('\u{3d6}', '\u{3a0}'), ('\u{3f0}', '\u{39a}'), ('\u{3f1}', '\u{3a1}'), ('\u{3f5}', '\u{395}'),
+	('\u{1e9b}', '\u{1e60}'), ('\u{1fbe}', '\u{399}'),
+];
 
 #[cfg(test)]
 mod tests {
@@ -7769,6 +8011,142 @@ mod tests {
 				expected,
 				"LC_ALL={locale} grep {shown:?} on {line}: {err}"
 			);
+		}
+	}
+
+	/// Under `-i` a range holds the characters whose simple case folding is in
+	/// it in every UTF-8 locale but C.UTF-8, as GNU grep 3.11 reads it:
+	/// `[a-z]` holds the Kelvin sign in en_US.UTF-8, de_DE.UTF-8 and
+	/// tr_TR.UTF-8, and not in C.UTF-8. A letter alone in a bracket does not:
+	/// `[k]` holds no Kelvin sign anywhere. In tr_TR.UTF-8 `İ` is in no range.
+	/// Each row gives GNU's exit status for the line in en_US.UTF-8,
+	/// de_DE.UTF-8, tr_TR.UTF-8 and C.UTF-8, each without `-i` and then with
+	/// it; a `.` is left out, where GNU reads the range by the locale's
+	/// collation (`[A-Z]` holds the Kelvin sign without `-i` in en_US.UTF-8)
+	/// or under `-i` holds `İ` or `ı` by another rule, and this grep reads the
+	/// range as before. Failure mode: under `-i` outside C.UTF-8 a range held
+	/// only the counterparts of its letters, so `grep -i '[a-z]'` did not
+	/// match the Kelvin sign. Each locale is skipped where it does not load.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn ranges_fold_case_as_gnu_outside_c_utf8() {
+		let rows: [(&str, [(&str, &str); 9]); 8] = [
+			("\u{212a}", [
+				("[a-z]", "10101011"),
+				("[A-Z]", ".0.0.011"),
+				("[k]", "11111111"),
+				("[K]", "11111111"),
+				("[s]", "11111111"),
+				("[S]", "11111111"),
+				("[j-l]", "10101011"),
+				("[J-L]", ".0.0.011"),
+				("[a-zA-Z]", ".0.0.011"),
+			]),
+			("\u{17f}", [
+				("[a-z]", ".0.0.010"),
+				("[A-Z]", "10101010"),
+				("[k]", "11111111"),
+				("[K]", "11111111"),
+				("[s]", "10101010"),
+				("[S]", "10101010"),
+				("[j-l]", "11111111"),
+				("[J-L]", "11111111"),
+				("[a-zA-Z]", ".0.0.010"),
+			]),
+			("K", [
+				("[a-z]", "10101010"),
+				("[A-Z]", "00000000"),
+				("[k]", "10101010"),
+				("[K]", "00000000"),
+				("[s]", "11111111"),
+				("[S]", "11111111"),
+				("[j-l]", "10101010"),
+				("[J-L]", "00000000"),
+				("[a-zA-Z]", "00000000"),
+			]),
+			("k", [
+				("[a-z]", "00000000"),
+				("[A-Z]", "10101010"),
+				("[k]", "00000000"),
+				("[K]", "10101010"),
+				("[s]", "11111111"),
+				("[S]", "11111111"),
+				("[j-l]", "00000000"),
+				("[J-L]", "10101010"),
+				("[a-zA-Z]", "00000000"),
+			]),
+			("S", [
+				("[a-z]", "10101010"),
+				("[A-Z]", "00000000"),
+				("[k]", "11111111"),
+				("[K]", "11111111"),
+				("[s]", "10101010"),
+				("[S]", "00000000"),
+				("[j-l]", "11111111"),
+				("[J-L]", "11111111"),
+				("[a-zA-Z]", "00000000"),
+			]),
+			("s", [
+				("[a-z]", "00000000"),
+				("[A-Z]", "10101010"),
+				("[k]", "11111111"),
+				("[K]", "11111111"),
+				("[s]", "00000000"),
+				("[S]", "10101010"),
+				("[j-l]", "11111111"),
+				("[J-L]", "11111111"),
+				("[a-zA-Z]", "00000000"),
+			]),
+			("\u{130}", [
+				("[a-z]", "1.1.1111"),
+				("[A-Z]", "....1111"),
+				("[k]", "11111111"),
+				("[K]", "11111111"),
+				("[s]", "11111111"),
+				("[S]", "11111111"),
+				("[j-l]", "11111111"),
+				("[J-L]", "11111111"),
+				("[a-zA-Z]", "....1111"),
+			]),
+			("\u{131}", [
+				("[a-z]", ".0.01.10"),
+				("[A-Z]", "10101.10"),
+				("[k]", "11111111"),
+				("[K]", "11111111"),
+				("[s]", "11111111"),
+				("[S]", "11111111"),
+				("[j-l]", "11111111"),
+				("[J-L]", "11111111"),
+				("[a-zA-Z]", ".0.01.10"),
+			]),
+		];
+		let locales = ["en_US.UTF-8", "de_DE.UTF-8", "tr_TR.UTF-8", "C.UTF-8"];
+		for (at, locale) in locales.into_iter().enumerate() {
+			if !crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (line, patterns) in rows {
+				let stdin = format!("{line}\n");
+				for (pattern, exits) in patterns {
+					for (flag, exit) in [(&b"-e"[..], 2 * at), (b"-ie", 2 * at + 1)] {
+						let code = match exits.as_bytes()[exit] {
+							b'0' => 0,
+							b'1' => 1,
+							_ => continue,
+						};
+						let out: &[u8] = if code == 0 { stdin.as_bytes() } else { b"" };
+						let args = [flag, pattern.as_bytes()];
+						let (got, printed, err) = run_bytes(&args, stdin.as_bytes(), locale).await;
+						assert_eq!(
+							(got, printed.as_slice()),
+							(code, out),
+							"LC_ALL={locale} grep {} {pattern} on {line}: {err}",
+							String::from_utf8_lossy(flag)
+						);
+					}
+				}
+			}
 		}
 	}
 }
