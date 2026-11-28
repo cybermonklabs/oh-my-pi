@@ -5127,5 +5127,85 @@ mod tests {
 			);
 		}
 	}
+
+	/// On a line that is not UTF-8, in a UTF-8 locale, GNU grep's `\<`, `\>`,
+	/// `\b` and `\B` take a byte that is not UTF-8 for the character of its
+	/// value: a word character where that is a letter (0xFF is `ÿ`, 0xAA `ª`),
+	/// else not (0x80, 0xB2 `²`). `-w`'s edges take it for no word character,
+	/// and `-o` prints the longest match at a start, within the line and not
+	/// its terminator. No match starts inside a character. `-o` reads a long
+	/// line's matches in one pass, and a line that is not UTF-8 is skipped
+	/// where the word's bytes do not occur, or where the patterns cannot match
+	/// even with every word edge holding. Failure mode: the `regex` crate took
+	/// every such byte for no word character and held no `\B` beside one, and
+	/// its `-w` matched nothing beside one, so `grep -w a` skipped `a\xff`; a
+	/// search that read such a line a byte at a time held `\B` inside `€` and
+	/// `-w ''` inside `é`, stepped through every byte of such a line for a word
+	/// it does not hold, and `-ow` checked the whole line for UTF-8 again at
+	/// each match, so its time grew with the square of the line's length. Each
+	/// expectation is GNU grep 3.11's.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn word_edges_beside_a_byte_that_is_not_utf8_are_read_as_gnu_in_a_utf8_locale() {
+		for (args, stdin, (code, out)) in [
+			(&["-cw", "a"][..], &b"a\xff\n"[..], (0, &b"1\n"[..])),
+			(&["-Ecw", "a"], b"a\xff\n", (0, b"1\n")),
+			(&["-Fcw", "a"], b"a\xff\n", (0, b"1\n")),
+			(&["-ow", "a"], b"a\xff a\n", (0, b"a\na\n")),
+			(&["-bow", "ab"], b"x\xffab\n", (0, b"2:ab\n")),
+			(&["-ow", "a.*"], b"ab\xffcd\n", (0, b"ab\n")),
+			(&["-ow", "[^x]*"], b"\xffab\xff\n", (0, b"ab\n")),
+			(&["-ow", r"a\|a b"], b"a b\xff\n", (0, b"a b\n")),
+			(&["-aow", r"\<a\|a b\|a b c"], b"\x80a b cd\n", (0, b"a b\n")),
+			(&["-c", r"b\>"], b"ab\xff\n", (1, b"0\n")),
+			(&["-c", r"b\B"], b"ab\xff\n", (0, b"1\n")),
+			(&["-ic", r"a\>"], b"A\xff\n", (1, b"0\n")),
+			(&["-c", r"a\>"], b"a\xaa b\n", (1, b"0\n")),
+			(&["-c", r"a\>"], b"a\xb2 b\n", (0, b"1\n")),
+			(&["-c", r" \B"], b" \x80\n", (0, b"1\n")),
+			(&["-c", r"\B$"], b"a\x80\n", (0, b"1\n")),
+			(&["-ao", r"\<[a-z]\>"], b"a\x80b c\n", (0, b"a\nb\nc\n")),
+			(&["-cw", r"a\>"], b"a\xff b\n", (1, b"0\n")),
+			(&["-c", r"\B"], b"a\xe2\x82\xac\xff\n", (1, b"0\n")),
+			(&["-c", r"\>"], b"\xe2\x82\xac\x80\n", (1, b"0\n")),
+			(&["-cw", ""], b"a\xc3\xa9\xffb\n", (1, b"0\n")),
+			(&["-cw", "a*"], b"a\xc3\xa9\xffb\n", (1, b"0\n")),
+			(&["-ciE", r"(the )?\bcat"], b"the  cat\xff\n", (0, b"1\n")),
+			(&["-cE", r"(\<x )*\<end"], b"x , end\xff\n", (0, b"1\n")),
+		] {
+			let line = stdin.escape_ascii().to_string();
+			let found = run_in_locale(args, stdin, "C.UTF-8").await;
+			assert_eq!(found, (code, out.to_vec()), "grep {args:?} on {line}");
+		}
+		// 524,288 matches on one line of 2 MiB: well within the bound in one
+		// pass, far past it when the line is read again for each match. With
+		// two patterns `-o` also takes the longest match at each start.
+		let line = [b"foo ".repeat(1 << 19), b"\n".to_vec()].concat();
+		for args in [&["-ow", "foo"][..], &["-ow", "-e", "foo", "-e", "fo"]] {
+			let started = std::time::Instant::now();
+			let (code, out) = run_in_locale(args, &line, "C.UTF-8").await;
+			let elapsed = started.elapsed();
+			assert_eq!((code, out == b"foo\n".repeat(1 << 19)), (0, true), "grep {args:?}");
+			assert!(
+				elapsed < std::time::Duration::from_secs(5),
+				"grep {args:?} on a line of 2 MiB took {elapsed:?}"
+			);
+		}
+		// 131,072 lines (7.25 MiB) that are not UTF-8 and lack the word: within
+		// the bound when skipped to where the word's bytes occur, or rejected
+		// with the word edges taken to hold, far past it when stepped through
+		// a byte at a time.
+		let lines =
+			b"abcd\xffefgh ijklmn opq rstuv wxyz abcdefg hijklmn opqrstuvw\n".repeat(1 << 17);
+		for pattern in ["zzzzzzzzq", "[a-z]*Error"] {
+			let started = std::time::Instant::now();
+			let found = run_in_locale(&["-cw", pattern], &lines, "C.UTF-8").await;
+			let elapsed = started.elapsed();
+			assert_eq!(found, (1, b"0\n".to_vec()), "grep -cw {pattern}");
+			assert!(
+				elapsed < std::time::Duration::from_secs(1),
+				"grep -cw {pattern} on 7.25 MiB took {elapsed:?}"
+			);
+		}
+	}
 }
 
