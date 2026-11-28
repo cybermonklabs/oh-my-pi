@@ -1894,6 +1894,20 @@ async fn find_exec_runs_commands() {
 	assert_eq!(out(&mut s, "find . -name x -exec cat {} +").await, "hello\n");
 }
 
+/// A shell a utility starts in another directory (`find -execdir`) has that
+/// directory as `$PWD`: like `sh`, it does not keep an inherited `$PWD` that
+/// names another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_run_in_another_directory_gets_it_as_pwd() {
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	std::fs::create_dir_all(root.join("sub/inner")).unwrap();
+	let mut s = session_in(&root, &[]);
+	let sub = root.join("sub").display().to_string();
+	let command = "find sub -mindepth 1 -name inner -execdir sh -c 'echo \"$PWD\"; pwd' {} \\;";
+	assert_eq!(out(&mut s, command).await, format!("{sub}\n{sub}\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ifne_runs_its_command_on_input() {
 	let mut s = session();
