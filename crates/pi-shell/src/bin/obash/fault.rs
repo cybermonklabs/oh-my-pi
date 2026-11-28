@@ -895,6 +895,7 @@ mod os {
 	}
 
 	/// The set of signals whose bits (n - 1) are set in `bits`.
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
 	fn set_of(bits: u64) -> libc::sigset_t {
 		// SAFETY: sigset_t is plain data; sigemptyset initializes it.
 		let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
@@ -927,14 +928,42 @@ mod os {
 	}
 
 	/// Set this thread's signal mask to the signals in `bits`.
+	///
+	/// On Linux with the system call on the kernel's 64-signal set, which
+	/// `bits` is: glibc's `sigaddset` refuses its internal signals 32 and 33
+	/// and its `pthread_sigmask` leaves them out of a set it sets, so either
+	/// would drop a block of them that [`block_signals`] read.
 	pub fn set_signal_mask(bits: u64) -> io::Result<()> {
-		let set = set_of(bits);
-		// SAFETY: the set is valid; the old mask is not wanted.
-		let rc = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const set, ptr::null_mut()) };
-		if rc == 0 {
-			Ok(())
-		} else {
-			Err(io::Error::from_raw_os_error(rc))
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		{
+			// SAFETY: the kernel only reads the set; the old mask is not
+			// wanted.
+			let rc = unsafe {
+				libc::syscall(
+					libc::SYS_rt_sigprocmask,
+					libc::SIG_SETMASK,
+					&raw const bits,
+					ptr::null_mut::<u64>(),
+					size_of::<u64>(),
+				)
+			};
+			if rc == 0 {
+				Ok(())
+			} else {
+				Err(io::Error::last_os_error())
+			}
+		}
+		#[cfg(not(any(target_os = "linux", target_os = "android")))]
+		{
+			let set = set_of(bits);
+			// SAFETY: the set is valid; the old mask is not wanted.
+			let rc =
+				unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const set, ptr::null_mut()) };
+			if rc == 0 {
+				Ok(())
+			} else {
+				Err(io::Error::from_raw_os_error(rc))
+			}
 		}
 	}
 
