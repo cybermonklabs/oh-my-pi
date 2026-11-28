@@ -2137,4 +2137,32 @@ mod tests {
 		assert_eq!(out, "a\n");
 		assert_eq!(err, "echo a ?...");
 	}
+
+	/// A command xargs cannot run is reported as GNU findutils 4.10's xargs
+	/// reports it: the command's name, then `strerror`'s text, with status
+	/// 126.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_command_that_cannot_run_answers_as_gnu() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let dir = tempfile::TempDir::new().expect("tempdir");
+		let root = dir.path();
+		std::fs::create_dir(root.join("d")).expect("make d");
+		std::fs::write(root.join("noexec"), "#!/bin/sh\necho hi\n").expect("write noexec");
+		let script = root.join("badint2");
+		std::fs::write(&script, format!("#!{}\n", root.join("noexec").display())).expect("write badint2");
+		std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+			.expect("make badint2 executable");
+		for (argv, err) in [
+			(&["./noexec"][..], "xargs: ./noexec: Permission denied\n"),
+			(&["-P2", "./noexec"][..], "xargs: ./noexec: Permission denied\n"),
+			(&["-I{}", "./noexec", "{}"][..], "xargs: ./noexec: Permission denied\n"),
+			(&["./d"][..], "xargs: ./d: Permission denied\n"),
+			(&["./badint2"][..], "xargs: ./badint2: Permission denied\n"),
+		] {
+			let (code, out, error) = xargs_in(root, argv, "a\n").await;
+			assert_eq!((code, out.as_str(), error.as_str()), (126, "", err), "xargs {argv:?}");
+		}
+	}
 }
