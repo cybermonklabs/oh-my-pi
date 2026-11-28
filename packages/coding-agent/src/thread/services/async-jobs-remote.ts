@@ -235,6 +235,10 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return localUnsubscribe(this.#remote.callSync("onJobSettled", listener));
 	}
 
+	onDeliverySettled(listener: () => void): () => void {
+		return localUnsubscribe(this.#remote.callSync("onDeliverySettled", listener));
+	}
+
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
 		const local: LocalInputs | undefined =
 			options?.process || options?.widgetInputs

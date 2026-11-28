@@ -238,7 +238,9 @@ const unsubscribe = session.subscribe(event => {
 
 `agent_end` includes `messages`, optional telemetry fields, and
 `isTerminal?: boolean`. When `isTerminal` is `false`, maintenance or async
-delivery will resume the session before its true final settle. Subscribers that
+delivery may resume the session. If a scheduled continuation is dropped or an
+async wait ends without a wake, the session can publish a second, terminal
+`agent_end` for the same loop. Subscribers that
 use `agent_end` as a completion signal MUST wait for `isTerminal !== false`.
 Treat an absent field as terminal for compatibility with older runtimes.
 
