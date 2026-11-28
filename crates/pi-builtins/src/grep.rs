@@ -5317,5 +5317,77 @@ mod tests {
 			);
 		}
 	}
+
+	/// A multibyte locale that is not UTF-8 is no byte locale: a pattern is
+	/// read as text, and a character whose bytes are UTF-8 matches itself.
+	/// `LC_ALL=<locale> grep <args>` on `stdin` matches the line, as GNU grep
+	/// 3.11 does. Failure mode: each byte of the pattern was read as a
+	/// character of its value, and no line matched. The locale sits in a temp
+	/// dir that the shell exports as `LOCPATH` and this process lacks, where
+	/// libc here cannot be asked and the pattern is still text. It is skipped
+	/// where the system does not make the locale.
+	#[cfg(all(unix, target_os = "linux", target_env = "gnu"))]
+	async fn a_multibyte_pattern_matches_its_line(
+		locale: &str,
+		source: &str,
+		charmap: &str,
+		args: &[&[u8]],
+		stdin: &[u8],
+	) {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let locales = tempfile::tempdir().unwrap();
+		let made = std::process::Command::new("localedef")
+			.args(["-c", "-i", source, "-f", charmap])
+			.arg(locales.path().join(locale))
+			.output();
+		if made.is_err() || !locales.path().join(locale).join("LC_CTYPE").exists() {
+			eprintln!("skipping: localedef cannot make the {locale} locale");
+			return;
+		}
+		let argv: Vec<&OsStr> = std::iter::once(OsStr::new("grep"))
+			.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+			.collect();
+		let vars = [("LC_ALL", locale), ("LOCPATH", locales.path().to_str().unwrap())];
+		let cwd = std::env::temp_dir();
+		let (code, out, err) = crate::host::run_extra_bytes(&argv, stdin, &cwd, &vars).await;
+		let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+		assert_eq!(
+			(code, out.as_slice()),
+			(0, stdin),
+			"LC_ALL={locale} grep {shown:?}: {}",
+			String::from_utf8_lossy(&err)
+		);
+	}
+
+	/// In zh_TW.BIG5 `\xc7\xb3` is one character, and UTF-8 for U+01F3: `-iwE`
+	/// finds it as a word, as GNU grep 3.11 does.
+	#[cfg(all(unix, target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_big5_character_in_a_pattern_matches_its_line() {
+		a_multibyte_pattern_matches_its_line(
+			"zh_TW.BIG5",
+			"zh_TW",
+			"BIG5",
+			&[b"-iwE", b"\xc7\xb3"],
+			b"\xc7\xb3\n",
+		)
+		.await;
+	}
+
+	/// In zh_CN.GB18030 `\xd2\xbb` is one character, and UTF-8 for U+04BB:
+	/// `-w` finds it as a word, as GNU grep 3.11 does.
+	#[cfg(all(unix, target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_gb18030_character_in_a_pattern_matches_its_line() {
+		a_multibyte_pattern_matches_its_line(
+			"zh_CN.GB18030",
+			"zh_CN",
+			"GB18030",
+			&[b"-w", b"\xd2\xbb"],
+			b"\xd2\xbb\n",
+		)
+		.await;
+	}
 }
 
