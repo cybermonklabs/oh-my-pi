@@ -1371,4 +1371,24 @@ mod tests {
 			);
 		}
 	}
+
+	/// The dotless-`ı` fold copies an escape as written: an escaped letter with
+	/// the braced argument the `regex` crate reads after it, inside a list or
+	/// outside, so the letters of `\p{Alphabetic}` are no `i` to fold, and a
+	/// class escape such as `\s` keeps its backslash. Regressed: the fold read
+	/// `\p{Alphabetic}` as the literal `p{Alphabetic}` with its `i`s folded, and
+	/// wrote `[^\s\S]` as `[^sS]`.
+	#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+	#[test]
+	fn the_dotless_i_fold_copies_escapes_as_written() {
+		for (pattern, folded) in [
+			(r"\p{Alphabetic}i", "\\p{Alphabetic}(?:[Ii]|\u{131})"),
+			(r"[\p{Alphabetic}]", r"[\p{Alphabetic}]"),
+			(r"[^\P{Alphabetic}I]", "[^\\P{Alphabetic}IIi\u{131}]"),
+			(r"[^\s\S]", r"[^\s\S]"),
+			(r"\b{start}i\w{2}", "\\b{start}(?:[Ii]|\u{131})\\w{2}"),
+		] {
+			assert_eq!(fold_dotless_i(Cow::Borrowed(pattern), true), folded, "{pattern}");
+		}
+	}
 }
