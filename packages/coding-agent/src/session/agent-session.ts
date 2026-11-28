@@ -6300,6 +6300,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					maintenanceRoute("resume-post-turn-maintenance");
 				} else {
 					maintenanceRoute("speculative-handoff-running");
+					if (
+						msg.stopReason === "stop" &&
+						!successfulYieldMessage &&
+						!this.#yieldTerminationPending &&
+						!msg.content.some(block => block.type === "toolCall")
+					) {
+						// Keep the stop final during a speculative handoff. The hook can
+						// still request a continuation, unlike during a blocking handoff.
+						maintenanceRoute("skip-post-turn-maintenance");
+						await stop("normal");
+						return;
+					}
 				}
 			}
 

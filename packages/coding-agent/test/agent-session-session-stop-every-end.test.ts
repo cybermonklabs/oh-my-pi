@@ -3,7 +3,7 @@ import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
@@ -1069,3 +1069,51 @@ it("speculative states: retryable error retries before any stop notification", a
 
 it("speculative states: grace-band stop notifies without starting a threshold handoff", () =>
 	runningSpeculation("openai-responses", "observe", GRACE_BAND));
+
+it.each<{ name: string; content: AssistantMessage["content"] }>([
+	{
+		name: "unsigned thinking-only",
+		content: [{ type: "thinking", thinking: "Unfinished reasoning." }],
+	},
+	{
+		name: "signed thinking-only",
+		content: [{ type: "thinking", thinking: "Unfinished reasoning.", thinkingSignature: "sig" }],
+	},
+	{
+		name: "signed thinking with completed server-tool output",
+		content: [
+			{ type: "thinking", thinking: "Review the search result.", thinkingSignature: "sig" },
+			{ type: "anthropicServerTool", block: { type: "server_tool_use", id: "search-1", name: "web_search" } },
+			{
+				type: "anthropicServerTool",
+				block: { type: "web_search_tool_result", tool_use_id: "search-1", content: [] },
+			},
+		],
+	},
+	{
+		name: "signed narration",
+		content: [{ type: "thinking", thinking: "Here is the result.", thinkingSignature: "sig", narration: true }],
+	},
+])("settles $name without retry during speculative handoff", async ({ content }) => {
+	const f = await setup([reply(SEED, BAND)], "observe", {
+		family: "anthropic-messages",
+		settings: { "features.unexpectedStopDetection": "mechanical" },
+	});
+	const held = holdHandoff();
+	await startSpeculation(f, held.started.promise, "Earlier context to summarize. ".repeat(100));
+	const seed = f.session.getLastAssistantMessage();
+	if (!seed) throw new Error("Expected the earlier assistant reply");
+	// Inject provider-native blocks the mock stream cannot encode.
+	const message: AssistantMessage = { ...seed, content, timestamp: seed.timestamp + 1 };
+	const continueSpy = vi.spyOn(f.session.agent, "continue").mockResolvedValue();
+	f.session.agent.appendMessage(message);
+	f.session.agent.emitExternalEvent({ type: "message_end", message });
+	await scheduler.yield();
+	f.session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+	await idle(f);
+
+	expect(held.spy).toHaveBeenCalledTimes(1);
+	expect(f.session.compactionSpeculation).toBe("running");
+	expect(continueSpy).not.toHaveBeenCalled();
+	expect(f.events).toEqual([stop(""), end("")]);
+});
