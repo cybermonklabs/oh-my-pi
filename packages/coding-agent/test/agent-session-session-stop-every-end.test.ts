@@ -3,7 +3,7 @@ import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
@@ -11,7 +11,8 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { AgentEndEvent } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
+import type { AgentEndEvent, SessionStopEvent } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
+import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
 import {
 	AgentSession,
 	type AgentSessionEvent,
@@ -46,6 +47,7 @@ interface Options {
 	tools?: AgentTool[];
 	kind?: "main" | "sub";
 	jobs?: AsyncJobManager;
+	onStop?: (event: SessionStopEvent) => void;
 }
 interface Case {
 	name: string;
@@ -154,6 +156,7 @@ async function setup(responses: MockHandler[], answer: Answer, options: Options 
 			pi.on("session_stop", async event => {
 				// Record completion, not entry, so the order assertion verifies that the host awaits the handler.
 				await scheduler.yield();
+				options.onStop?.(event);
 				const text = assistantText(event.last_assistant_message);
 				events.push(stop(text));
 				if (target === undefined || text !== target) return;
@@ -871,6 +874,71 @@ register(
 	},
 	true,
 );
+
+it("passes the compacted history to stop handlers when compaction blocks continuation", async () => {
+	const messagesAtStop: AgentMessage[][] = [];
+	const f = await setup([reply(SEED), reply(TARGET, GRACE_BAND)], "continue", {
+		family: "anthropic-messages",
+		settings: { "compaction.methodOrder": ["soft"], "compaction.asyncEnabled": false },
+		onStop: event => messagesAtStop.push(event.messages),
+	});
+	const removed = "Earlier context to summarize.";
+	await prompt(f, `${removed} `.repeat(400));
+	f.events.length = 0;
+	messagesAtStop.length = 0;
+
+	const compact = holdSoftCompaction();
+	const turn = prompt(f);
+	try {
+		await reached(compact.started.promise, "the threshold compaction request");
+		vi.spyOn(f.session, "getContextUsage").mockReturnValue({ tokens: 120_000, contextWindow: WINDOW, percent: 94 });
+	} finally {
+		compact.finish.resolve();
+		await turn;
+	}
+
+	expect(f.session.messages).toContainEqual(expect.objectContaining({ role: "compactionSummary", summary: SUMMARY }));
+	expect(f.events).toEqual([stop(TARGET), end(TARGET)]);
+	expect(f.mock.calls).toHaveLength(2);
+	expect(messagesAtStop).toHaveLength(1);
+	expect(messagesAtStop[0]).toContainEqual(expect.objectContaining({ role: "compactionSummary", summary: SUMMARY }));
+	expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
+});
+
+it("clears active stop feedback when abort interrupts a blocked settle before cleanup finishes", async () => {
+	const stopHookActive: boolean[] = [];
+	const f = await setup([reply(TARGET), reply(FOLLOW_UP), reply(NEXT)], "continue", {
+		onStop: event => stopHookActive.push(event.stop_hook_active),
+	});
+	const settling = Promise.withResolvers<void>();
+	const release = gate<void>(undefined);
+	const check = SessionMaintenance.prototype.checkCompaction;
+	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementation(async function (
+		this: SessionMaintenance,
+		msg,
+		...args
+	) {
+		if (assistantText(msg) !== FOLLOW_UP) return check.call(this, msg, ...args);
+		settling.resolve();
+		await release.promise;
+		return { continuationScheduled: false, automaticContinuationBlocked: true };
+	});
+
+	const turn = f.session.prompt("Start the turn the hook will continue.");
+	await reached(settling.promise, "the continued turn's compaction check");
+	// Fail after the interrupted end settles but before abort's own continuation reset.
+	vi.spyOn(GoalRuntime.prototype, "onTaskAborted").mockRejectedValueOnce(new Error("Abort cleanup failed"));
+	const aborted = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+	release.resolve();
+	await expect(aborted).rejects.toThrow("Abort cleanup failed");
+	await turn;
+	await idle(f);
+	expect(stopHookActive).toEqual([false]);
+
+	await prompt(f, "Start a new turn.");
+	expect(stopHookActive).toEqual([false, false]);
+});
+
 register({
 	name: "provider abort with tool call refuses continuation but notifies",
 	continuation: "refused",
@@ -1069,3 +1137,51 @@ it("speculative states: retryable error retries before any stop notification", a
 
 it("speculative states: grace-band stop notifies without starting a threshold handoff", () =>
 	runningSpeculation("openai-responses", "observe", GRACE_BAND));
+
+it.each<{ name: string; content: AssistantMessage["content"] }>([
+	{
+		name: "unsigned thinking-only",
+		content: [{ type: "thinking", thinking: "Unfinished reasoning." }],
+	},
+	{
+		name: "signed thinking-only",
+		content: [{ type: "thinking", thinking: "Unfinished reasoning.", thinkingSignature: "sig" }],
+	},
+	{
+		name: "signed thinking with completed server-tool output",
+		content: [
+			{ type: "thinking", thinking: "Review the search result.", thinkingSignature: "sig" },
+			{ type: "anthropicServerTool", block: { type: "server_tool_use", id: "search-1", name: "web_search" } },
+			{
+				type: "anthropicServerTool",
+				block: { type: "web_search_tool_result", tool_use_id: "search-1", content: [] },
+			},
+		],
+	},
+	{
+		name: "signed narration",
+		content: [{ type: "thinking", thinking: "Here is the result.", thinkingSignature: "sig", narration: true }],
+	},
+])("settles $name without retry during speculative handoff", async ({ content }) => {
+	const f = await setup([reply(SEED, BAND)], "observe", {
+		family: "anthropic-messages",
+		settings: { "features.unexpectedStopDetection": "mechanical" },
+	});
+	const held = holdHandoff();
+	await startSpeculation(f, held.started.promise, "Earlier context to summarize. ".repeat(100));
+	const seed = f.session.getLastAssistantMessage();
+	if (!seed) throw new Error("Expected the earlier assistant reply");
+	// Inject provider-native blocks the mock stream cannot encode.
+	const message: AssistantMessage = { ...seed, content, timestamp: seed.timestamp + 1 };
+	const continueSpy = vi.spyOn(f.session.agent, "continue").mockResolvedValue();
+	f.session.agent.appendMessage(message);
+	f.session.agent.emitExternalEvent({ type: "message_end", message });
+	await scheduler.yield();
+	f.session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+	await idle(f);
+
+	expect(held.spy).toHaveBeenCalledTimes(1);
+	expect(f.session.compactionSpeculation).toBe("running");
+	expect(continueSpy).not.toHaveBeenCalled();
+	expect(f.events).toEqual([stop(""), end("")]);
+});
