@@ -9890,4 +9890,22 @@ mod tests {
 			);
 		}
 	}
+
+	#[test]
+	fn a_hash_after_a_command_starts_a_comment() {
+		// As in GNU sed 4.9, a `#` after a `;` starts a comment, and a label
+		// holds any character but a blank, `;`, `}` and `#`.
+		for (args, expected) in [
+			(&["-n", "p;#c"][..], "a\nb\n"),
+			(&["-n", "-e", ":a+b", "-e", "s/a/X/;ta+b;p"], "X\nb\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, "a\nb\n", "/");
+			assert_eq!(
+				(code, capture.out().as_str()),
+				(0, expected),
+				"{args:?}: {}",
+				capture.err()
+			);
+		}
+	}
 }
