@@ -291,6 +291,8 @@ export async function spawnToolProcess<
 	const launched = process.platform === "linux" ? await spawnToolLauncher(cmd, options) : null;
 	if (!launched) {
 		launch.signal?.throwIfAborted();
+		// Aborted while the launcher started, which the abort may have refused: the program's spawn is aborted.
+		options.signal?.throwIfAborted();
 		return Bun.spawn<In, Out, Err>(cmd, options);
 	}
 	const report = await untilLaunched(launched.report, launch.signal);

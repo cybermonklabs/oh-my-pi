@@ -1273,13 +1273,15 @@ fn fork_redirs(
 	// SAFETY: the child calls only async-signal-safe functions on data
 	// prepared above, without allocating, and ends in `execve` or `_exit`.
 	let pid = unsafe { libc::fork() };
+	// Read before the restore, which sets `errno` where it fails.
+	let forked = (pid < 0).then(io::Error::last_os_error);
 	if pid != 0 {
 		// Restores the mask saved above, a block of glibc's signals 32 and
 		// 33 included (`restore_mask`).
 		crate::sys::restore_mask(&old);
 	}
-	if pid < 0 {
-		return Err(io::Error::last_os_error());
+	if let Some(err) = forked {
+		return Err(err);
 	}
 	if pid == 0 {
 		// SAFETY: as above (the forked child).

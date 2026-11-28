@@ -1470,9 +1470,16 @@ static REPORT_START_MASK: extern "C" fn() = report_start_mask;
 /// where [`MASK_PROBE`] is set, write the mask this process started with to
 /// fd 1, as 16 hex digits, and exit with [`MASK_PROBE_RAN`]; elsewhere
 /// return. It reads the kernel's mask ([`read_mask`]), so it answers where
-/// `/proc` has no `SigBlk` line, and it reads it before `main`, on the main
-/// thread: a test runs on a thread libtest starts, and glibc's
-/// `pthread_create` takes its signals 32 and 33 out of a new thread's mask.
+/// `/proc` has no `SigBlk` line. It reads it before `main`, on the main
+/// thread, because the mask `execve` left does not last until a test runs:
+/// the process's first `pthread_create` (libtest starts the thread a test
+/// runs on) unblocks 32 and 33 on the creating thread with the raw call,
+/// once (`late_init` in glibc 2.36 and 2.39 `nptl/pthread_create.c`), and a
+/// new thread starts with its creator's mask less 32; 33 stays blocked
+/// where the creator had it. The read relies on no mask call coming before
+/// it: glibc 2.34 and later make none between `execve` and `.init_array`.
+/// Before 2.34, libpthread's initializer unblocked 32 and 33 there, so on
+/// such a glibc the probe cannot see a block of them the program inherited.
 /// Before `main` it calls only the C library: no allocation, no `std` I/O.
 #[cfg(target_os = "linux")]
 extern "C" fn report_start_mask() {
@@ -1638,6 +1645,33 @@ fn a_spawn_keeps_the_spawning_threads_block_on_signals_32_and_33() {
 	.join()
 	.unwrap();
 	assert!(changed.is_empty(), "the spawning thread's mask {held:#x} became {changed:?}");
+}
+
+/// Failure mode: a terminal handover outside a spawn
+/// (`crate::sys::tty::set_foreground`, which blocks `SIGTTOU` around its
+/// `tcsetpgrp`) puts the thread's mask back through glibc's
+/// `pthread_sigmask`, which leaves glibc's own signals 32 and 33 out of a
+/// set it sets: a thread that blocks them through the raw call has them
+/// unblocked after the handover.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminal_handover_keeps_the_threads_block_on_signals_32_and_33() {
+	let (held, after) = thread::spawn(|| {
+		change_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
+		let held = thread_mask();
+		assert_eq!(held & GLIBC_SIGNALS, GLIBC_SIGNALS, "the raw block took");
+		// Any descriptor serves as the terminal: the handover (`tcsetpgrp`)
+		// then fails, harmlessly, between the mask's block and its restore.
+		let null = std::fs::File::open("/dev/null").unwrap();
+		// SAFETY: getpgrp only reads this process's group.
+		let pgid = unsafe { libc::getpgrp() };
+		let handed = crate::sys::tty::set_foreground(null.as_raw_fd(), pgid);
+		assert!(handed.is_err(), "/dev/null took a foreground group");
+		(held, thread_mask())
+	})
+	.join()
+	.unwrap();
+	assert_eq!(after, held, "the thread's mask {held:#x} became {after:#x}");
 }
 
 /// System calls a seccomp filter refuses, as a container's or a sandbox's

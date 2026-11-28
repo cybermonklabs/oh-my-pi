@@ -144,17 +144,23 @@ export async function runBoundedProbe(
 	};
 	signal?.addEventListener("abort", onAbort, { once: true });
 	try {
-		proc = await ptree.spawnToolProcess(command, {
-			cwd,
-			env,
-			stdin: "ignore",
-			stdout: "ignore",
-			stderr: "ignore",
-			windowsHide: true,
-			detached,
-			signal: starting.signal,
-			killSignal: "SIGKILL",
-		});
+		try {
+			proc = await ptree.spawnToolProcess(command, {
+				cwd,
+				env,
+				stdin: "ignore",
+				stdout: "ignore",
+				stderr: "ignore",
+				windowsHide: true,
+				detached,
+				signal: starting.signal,
+				killSignal: "SIGKILL",
+			});
+		} catch (error) {
+			// The bound or the abort came while it started, and ended the start: the probe never ran.
+			if (timedOut || aborted) return { exitCode: null, timedOut, aborted };
+			throw error;
+		}
 		// The bound or the abort came while it started.
 		if (timedOut || aborted) forceKill();
 		const exitCode = await proc.exited;

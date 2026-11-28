@@ -453,6 +453,41 @@ describe.skipIf(process.platform !== "linux")("exec of a tool process", () => {
 		RUN_TIMEOUT_MS,
 	);
 
+	// Failure mode: a spawn whose signal aborts while its launcher starts, which the aborted signal then refuses, spawns
+	// the program itself under that signal: the spawn fails with the runtime's own `AbortError` instead of the signal's
+	// reason, and is one the caller gave up on.
+	it(
+		"fails with its signal's reason, spawning nothing in its place, where the signal aborts as its launcher starts",
+		async () => {
+			const controller = new AbortController();
+			const reason = new Error("the caller gave up");
+			const children: Subprocess[] = [];
+			const spawned: string[] = [];
+			const spawns = recordSpawns(children, cmd => {
+				spawned.push(cmd[0]);
+				if (cmd[0] === LAUNCHER) controller.abort(reason);
+				return cmd;
+			});
+			let failure: unknown;
+			try {
+				failure = await spawnToolProcess(["/bin/sh", "-c", "exit 0"], {
+					stdout: "ignore",
+					signal: controller.signal,
+				}).then(
+					() => "started",
+					(error: unknown) => error,
+				);
+			} finally {
+				spawns.mockRestore();
+				await endAll(children);
+			}
+			expect(failure).toBe(reason);
+			// The launcher's spawn alone, which the abort refused.
+			expect(spawned).toEqual([LAUNCHER]);
+		},
+		RUN_TIMEOUT_MS,
+	);
+
 	// Failure mode: a program that starts and exits 127 is taken for one that could not start.
 	it(
 		"reports a program that exits 127 as one that ran",
