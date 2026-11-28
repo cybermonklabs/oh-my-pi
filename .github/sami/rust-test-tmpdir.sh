@@ -63,7 +63,7 @@ case "${TEST_TARGET:-}" in
 	rustdoc_flags="'-Zunstable-options' '--no-capture' '--test-args=-Zunstable-options --format=json --show-output --test-threads=1' '--test-runtool=/bin/sh' '--test-runtool-arg=-c' '--test-runtool-arg=echo $mark-begins; \"\$0\" 2>&1; s=\$?; echo $mark-ends; exit \$s'"
 	# The script, its `env -` line keeping the environment; $(sed) drops its
 	# last newline, so the options end its last line.
-	script="$(sed 's/^exec env - \\$/exec env \\/' "$runner")"
+	script="$(cat "$runner")"
 	exec bash -c "$script $rustdoc_flags" "$runner"
 	;;
 esac
