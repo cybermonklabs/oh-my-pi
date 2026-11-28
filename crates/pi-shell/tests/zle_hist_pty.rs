@@ -455,3 +455,26 @@ fn a_slow_rc_file_still_gets_the_keys_to_the_line_editor() {
 		assert!(real.contains("bck-i-search: ech"), "zsh screen:\n{real}");
 	}
 }
+
+/// The keys after ESC-a (accept-and-hold) go in the same write as it, so
+/// they wait unread while the match runs, and reach the line held for the
+/// next edit.
+#[test]
+fn keys_typed_ahead_of_an_accept_and_hold_line() {
+	let _ = same_log(SHOW, "\x12thr\x1ba\x18p");
+}
+
+/// The keys of [`incremental_search_accept_and_hold`] a key at a time,
+/// 60 ms apart ([`Pty::type_keys`]): `^Xp^Xq` reach the terminal while the
+/// match may still run.
+#[test]
+fn keys_typed_one_at_a_time_after_accept_and_hold() {
+	let (ours, real) = screens(SHOW, |pty| {
+		pty.type_keys("\x12thr\x1ba\x18p\x18q", std::time::Duration::from_millis(60))?;
+		pty.zle_sync(TIMEOUT)
+	})
+	.expect("pty session");
+	if let Some(real) = real {
+		assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
+	}
+}

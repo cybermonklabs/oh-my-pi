@@ -331,3 +331,37 @@ fn eof_on_an_empty_line_exits() {
 fn ignoreeof_warns() {
 	same("setopt ignoreeof\n", |pty| keys(pty, "\x04"));
 }
+
+/// Keys typed ahead of a line the shell still runs. The keys after the
+/// accepting key go in the same write, so they wait unread while the
+/// accepted line runs (a typist faster than the shell); zsh keeps them for
+/// the next line, and the terminal, which took them in the editor's modes,
+/// does not echo them.
+fn type_ahead(pty: &mut Pty, text: &str) -> io::Result<()> {
+	pty.write(text)?;
+	pty.zle_sync(TIMEOUT)
+}
+
+#[test]
+fn keys_typed_ahead_of_a_running_line() {
+	same("", |pty| type_ahead(pty, "echo a long line of text\rprint $COLUMNS\r"));
+	same("PS2='%_> '", |pty| type_ahead(pty, "if true\rthen echo \"a\rb\"\rfi\r"));
+	same("", |pty| type_ahead(pty, "print -z echo stacked\r\r"));
+	same("bindkey '^X' accept-line\n", |pty| type_ahead(pty, "echo one\x18echo two\r"));
+}
+
+/// The same keys a key at a time, 60 ms apart ([`Pty::type_keys`]): the
+/// keys after the accepting key reach the terminal while the accepted line
+/// may still run, in the shell's modes or in the next editor's.
+fn type_as_a_typist(pty: &mut Pty, text: &str) -> io::Result<()> {
+	pty.type_keys(text, std::time::Duration::from_millis(60))?;
+	pty.zle_sync(TIMEOUT)
+}
+
+#[test]
+fn keys_typed_one_at_a_time_across_a_running_line() {
+	same("", |pty| type_as_a_typist(pty, "echo a long line of text\rprint $COLUMNS\r"));
+	same("PS2='%_> '", |pty| type_as_a_typist(pty, "if true\rthen echo \"a\rb\"\rfi\r"));
+	same("", |pty| type_as_a_typist(pty, "print -z echo stacked\r\r"));
+	same("bindkey '^X' accept-line\n", |pty| type_as_a_typist(pty, "echo one\x18echo two\r"));
+}
