@@ -104,7 +104,7 @@ impl BreError {
 /// glibc's `RE_DUP_MAX`, the largest count an interval may hold.
 const RE_DUP_MAX: u32 = 0x7fff;
 
-/// An ERE interval, as glibc's `parse_dup_op` reads the text after its `{`.
+/// An ERE interval, read from the text after its `{`.
 #[cfg(feature = "util.grep")]
 enum Interval {
 	/// `{m}`, `{m,}` or `{m,n}`: the least count and the most, `None` for no
@@ -166,9 +166,9 @@ enum Stop {
 	End,
 }
 
-/// glibc's `fetch_number`: a count read up to `,`, the closing brace or the
-/// end of the pattern, where it is [`Count::Bad`]. Each count stops at
-/// 32768, which is already too big.
+/// A count of an interval, read up to `,`, the closing brace or the end of
+/// the pattern, where it is [`Count::Bad`]. Each count stops at 32768, which
+/// is already too big.
 #[cfg(feature = "util.grep")]
 fn fetch_count(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (Count, Stop) {
 	let mut count = Count::Empty;
@@ -708,8 +708,8 @@ fn take_bracket_expression(
 	Err(BreError::UnmatchedBracket)
 }
 
-/// `c`'s upper case where that is one character, as glibc's `towupper` maps
-/// it, else `c`.
+/// `c`'s upper case where Unicode's upper-case mapping of `c` is one
+/// character, else `c` itself.
 fn simple_upper(c: char) -> char {
 	let mut upper = c.to_uppercase();
 	match (upper.next(), upper.next()) {
