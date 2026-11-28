@@ -2409,7 +2409,8 @@ mod tests {
 	/// Both explicit buffering flags must keep output in AsyncOut until the
 	/// host drains it. Their old raw StreamWriter wrote from this runtime
 	/// worker and blocked before the reader below could run; the reader
-	/// drains once the write is seen waiting for room
+	/// drains once the write is seen waiting for room and has gone on
+	/// waiting for half a second with the runtime free
 	/// ([`crate::host::drain_once_the_write_waits`]).
 	#[cfg(target_os = "linux")]
 	fn explicit_buffering_to_a_full_pipe_yields_to_the_reader(flag: &str) {
