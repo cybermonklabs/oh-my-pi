@@ -5,9 +5,11 @@
 //!
 //! As in pi, a command is looked up before it runs, so the utility reports
 //! a missing or unexecutable command in its own words (`xargs: nope: No such
-//! file or directory`, status 127): a builtin (an engine intrinsic, a tool or
-//! an extra) runs through `command`, so shell functions never run, as in
-//! pi's earlier shell; any other name is searched on the
+//! file or directory`, status 127), and the lookup refuses what `execve`
+//! refuses: a directory, a file without an execute bit, and a script whose
+//! `#!` interpreter is missing or cannot be executed. A builtin (an engine
+//! intrinsic, a tool or an extra) runs through `command`, so shell functions
+//! never run, as in pi's earlier shell; any other name is searched on the
 //! command's own `PATH` (with environment changes applied; the C library's
 //! default path without one) and runs by absolute path through `builtin
 //! exec -a`, so the program sees the name it was asked for and no function
@@ -589,15 +591,32 @@ fn has_separator(name: &OsStr) -> bool {
 	bytes.contains(&b'/') || (cfg!(windows) && bytes.contains(&b'\\'))
 }
 
-/// `Some(true)` for an executable file at `path`, `Some(false)` for a file
-/// that is not executable, `None` for nothing (or a directory).
+/// What `path` names as a command, as `execve` would take it: `Some(true)`
+/// for a program; `Some(false)` for a directory, a file without an execute
+/// bit, or a script whose `#!` interpreter cannot be executed (`EACCES`);
+/// `None` for nothing, or for a script whose `#!` interpreter is missing
+/// (`ENOENT`). A relative interpreter, a `#!` line the kernel takes as cut
+/// (`ENOEXEC`: `execvp` runs the file with `/bin/sh`), and any other failure
+/// are left to the run.
 #[cfg(unix)]
 fn executable(path: &Path) -> Option<bool> {
-	use std::os::unix::fs::PermissionsExt as _;
-	let meta = std::fs::metadata(path)
-		.ok()
-		.filter(std::fs::Metadata::is_file)?;
-	Some(meta.permissions().mode() & 0o111 != 0)
+	use std::os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _};
+	let runs = |meta: &std::fs::Metadata| meta.is_file() && meta.permissions().mode() & 0o111 != 0;
+	if !runs(&std::fs::metadata(path).ok()?) {
+		return Some(false);
+	}
+	let Ok(Some(shebang)) = crate::sys::shebang::read(path) else {
+		return Some(true);
+	};
+	let interpreter = Path::new(OsStr::from_bytes(&shebang.interpreter));
+	if !interpreter.is_absolute() {
+		return Some(true);
+	}
+	match std::fs::metadata(interpreter) {
+		Ok(meta) => Some(runs(&meta)),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+		Err(_) => Some(true),
+	}
 }
 
 #[cfg(not(unix))]

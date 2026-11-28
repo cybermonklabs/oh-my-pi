@@ -712,11 +712,16 @@ async fn env_does_not_hand_up_a_refusal_after_reading_env0_from() {
 /// (`1` to `3`), `findroot` with a file in it and one in `findroot/a`, and
 /// - `noexec`, a script without the execute bit, which no lookup finds
 ///   executable;
-/// - `ia`, a script whose `#!` interpreter is `noexec`: the system refuses its
-///   `exec` with `EACCES` (also for root, as no execute bit is set);
+/// - `d`, a directory, which the lookup refuses as `execve` refuses it
+///   (`EACCES`);
+/// - `ia`, a script whose `#!` interpreter is `noexec`, which the lookup
+///   refuses as `execve` refuses it (`EACCES`, also for root, as no execute bit
+///   is set);
 /// - `s`, a script whose `#!` interpreter is a symlink to a name past
-///   `NAME_MAX` (`ENAMETOOLONG` of a path, on a line no system refuses);
-/// - `mi`, a script whose `#!` interpreter does not exist (`ENOENT`);
+///   `NAME_MAX` (`ENAMETOOLONG` of a path, on a line no system refuses), which
+///   only the system refuses;
+/// - `mi`, a script whose `#!` interpreter does not exist, which the lookup
+///   finds as nothing, as `execve` fails (`ENOENT`);
 /// - `bin`, an executable that is no program (`ENOEXEC`), which runs as a
 ///   script, as `execvp` runs it with `/bin/sh`.
 #[cfg(target_os = "linux")]
@@ -743,12 +748,11 @@ fn cannot_run_dir() -> tempfile::TempDir {
 	dir
 }
 
-/// The scripts of [`cannot_run_dir`] whose `exec` the system refuses, with
-/// the `strerror` text of the refusal: `EACCES`, `ENOENT` of a `#!`
-/// interpreter, and `ENAMETOOLONG` of one.
+/// The script of [`cannot_run_dir`] whose `exec` the system refuses though
+/// the lookup finds it runnable, with the `strerror` text of the refusal:
+/// `ENAMETOOLONG` of its `#!` interpreter.
 #[cfg(target_os = "linux")]
-const REFUSED_EXECS: [(&str, &str); 3] =
-	[("ia", "Permission denied"), ("mi", "No such file or directory"), ("s", "File name too long")];
+const REFUSED_EXECS: [(&str, &str); 1] = [("s", "File name too long")];
 
 /// How many lines of `stderr` are the shell's diagnostic for `program`
 /// refused with the text `said`: a line naming `program` and saying `said`
@@ -780,34 +784,39 @@ async fn assert_xargs_cannot_run(dir: &Path, program: &str, status: i32, said: &
 }
 
 /// A command no lookup finds: 127 and `xargs: NAME: No such file or
-/// directory`, and xargs stops, for a name on `PATH`, a path, and a
-/// directory (no lookup finds one runnable), as at 9058ab9d.
+/// directory`, and xargs stops, for a name on `PATH`, a path, and a script
+/// whose `#!` interpreter does not exist (`execve` fails with `ENOENT`).
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_stops_with_127_for_a_command_it_cannot_find() {
 	let dir = cannot_run_dir();
-	for program in ["no-such-command-here", "./nosuch", "./d"] {
+	for program in ["no-such-command-here", "./nosuch", "./mi"] {
 		let said = format!("xargs: {program}: No such file or directory");
 		assert_xargs_cannot_run(dir.path(), program, 127, &said).await;
 	}
 }
 
-/// A file the lookup finds but none may run (no execute bit): 126 and
-/// `xargs: Command could not be run: permission denied`, and xargs stops,
-/// as at 9058ab9d (not `xargs: NAME: Permission denied`).
+/// A file the lookup finds but none may run: no execute bit, a directory,
+/// or a script whose `#!` interpreter cannot be executed (`execve` fails
+/// with `EACCES`): 126 and `xargs: Command could not be run: permission
+/// denied`, and xargs stops, as at 9058ab9d (not `xargs: NAME: Permission
+/// denied`).
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_stops_with_126_for_a_command_it_may_not_run() {
 	let dir = cannot_run_dir();
 	let said = "xargs: Command could not be run: permission denied";
-	assert_xargs_cannot_run(dir.path(), "./noexec", 126, said).await;
+	for program in ["./noexec", "./d", "./ia"] {
+		assert_xargs_cannot_run(dir.path(), program, 126, said).await;
+	}
 }
 
 /// A program whose `exec` the system refuses for anything but a line too
-/// long (`EACCES`, a `#!` interpreter missing, or past `NAME_MAX`): the shell
-/// reports it for each line (status 126), xargs goes on to every line and
-/// exits 123, and splits nothing. Under `timeout`, which ran, it is timeout's
-/// failure in coreutils' words (status 126, xargs 123).
+/// long, though the lookup finds it runnable (a `#!` interpreter past
+/// `NAME_MAX`): the shell reports it for each line (status 126), xargs goes
+/// on to every line and exits 123, and splits nothing. Under `timeout`,
+/// which ran, it is timeout's failure in coreutils' words (status 126,
+/// xargs 123).
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_leaves_a_refused_exec_to_the_shell() {
@@ -848,10 +857,11 @@ async fn xargs_runs_a_file_that_is_no_program_as_a_script() {
 }
 
 /// `find -exec … +` and `-exec … ;` with a command no lookup finds
-/// runnable: `Failed to run NAME: ERROR` for each command line, in any
-/// locale, as at 9058ab9d; find goes on, and exits 1 for `+` (0 for `;`,
-/// whose failure is only the test's). One batch per directory with
-/// `-execdir`.
+/// runnable (nothing has its name; no execute bit; a directory; a `#!`
+/// interpreter that cannot be executed or does not exist): `Failed to run
+/// NAME: ERROR` for each command line, in any locale, as at 9058ab9d; find
+/// goes on, and exits 1 for `+` (0 for `;`, whose failure is only the
+/// test's). One batch per directory with `-execdir`.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn find_reports_a_command_it_cannot_start() {
@@ -870,7 +880,9 @@ async fn find_reports_a_command_it_cannot_start() {
 		for (program, said) in [
 			("no-such-command-here", "entity not found"),
 			("./noexec", "permission denied"),
-			("./d", "entity not found"),
+			("./d", "permission denied"),
+			("./ia", "permission denied"),
+			("./mi", "entity not found"),
 		] {
 			check(format!("find findroot -type f -exec {program} {{}} +"), program, said, 1, 1).await;
 			check(format!("find findroot -type f -exec {program} {{}} \\;"), program, said, 2, 0)
@@ -884,10 +896,11 @@ async fn find_reports_a_command_it_cannot_start() {
 }
 
 /// `find -exec … +`, `-exec … ;` and `-execdir … +` with a program whose
-/// `exec` the system refuses for anything but a line too long: the shell
-/// reports it once per command line (status 126), find writes nothing of
-/// its own, goes on, and exits 1 for `+` (0 for `;`). A file that is no
-/// program runs as a script, as `execvp` runs it.
+/// `exec` the system refuses for anything but a line too long, though the
+/// lookup finds it runnable ([`REFUSED_EXECS`]): the shell reports it once
+/// per command line (status 126), find writes nothing of its own, goes on,
+/// and exits 1 for `+` (0 for `;`). A file that is no program runs as a
+/// script, as `execvp` runs it.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn find_leaves_a_refused_exec_to_the_shell() {
@@ -1417,29 +1430,21 @@ async fn a_script_without_a_shebang_gets_the_path_it_ran_by_as_dollar_zero() {
 }
 
 /// A `#!` interpreter that does not exist, under xargs and `find -exec`,
-/// `-exec ;` and `-execdir`: the shell's diagnostic names the path the
-/// program ran by, byte for byte as at 9058ab9d (measured there), in the C
-/// and UTF-8 locales, with base's statuses.
+/// `-exec ;` and `-execdir`: the lookup finds the script as nothing, as
+/// `execve` fails with `ENOENT`, so the utility reports it in its own
+/// words, in the C and UTF-8 locales: xargs stops with 127, and find goes
+/// on and exits 1 for `+` (0 for `;`).
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_missing_interpreter_is_reported_as_at_base() {
+async fn a_missing_interpreter_is_reported_as_no_such_file() {
 	let dir = cannot_run_dir();
-	let p = dir.path().display().to_string();
-	let said = |path: &str| {
-		format!(
-			"bash: {path}: /nonexistent/interpreter: bad interpreter: No such file or directory\n"
-		)
-	};
-	let by_path = said(&format!("{p}/./mi"));
+	let xargs = "xargs: ./mi: No such file or directory\n".to_owned();
+	let find = |name: &str| format!("Failed to run {name}: entity not found\n");
 	let cases = [
-		("printf 'a\\nb\\n' | xargs -n1 ./mi", 123, by_path.repeat(2)),
-		("find findroot -name f1 -exec ./mi {} +", 1, by_path.clone()),
-		("find findroot -name f1 -exec ./mi {} \\;", 0, by_path.clone()),
-		(
-			"find findroot -name f2 -execdir ../../mi {} +",
-			1,
-			said(&format!("{p}/findroot/a/../../mi")),
-		),
+		("printf 'a\\nb\\n' | xargs -n1 ./mi", 127, xargs),
+		("find findroot -name f1 -exec ./mi {} +", 1, find("./mi")),
+		("find findroot -name f1 -exec ./mi {} \\;", 0, find("./mi")),
+		("find findroot -name f2 -execdir ../../mi {} +", 1, find("../../mi")),
 	];
 	for locale in ["C", "C.UTF-8"] {
 		let mut s = session_in(dir.path(), &[("LC_ALL", locale)]);
