@@ -91,6 +91,12 @@ pub(crate) enum BreError {
 	/// A back-reference to a group not closed before it in its own
 	/// alternative, such as `\(a\)\|\(b\)\1`, `a\1` or `\(a\)\2`.
 	InvalidBackReference,
+	/// A `)` in an ERE with no `(` open before it, such as `a)`.
+	#[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed refuses it"))]
+	UnmatchedCloseGroup,
+	/// A `(` in an ERE that no `)` closes, such as `(a`.
+	#[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed refuses it"))]
+	UnmatchedOpenGroup,
 }
 
 impl BreError {
@@ -105,6 +111,8 @@ impl BreError {
 			Self::InvalidInterval => r"Invalid content of \{\}",
 			Self::TooBig => "Regular expression too big",
 			Self::InvalidBackReference => "Invalid back reference",
+			Self::UnmatchedCloseGroup => r"Unmatched ) or \)",
+			Self::UnmatchedOpenGroup => r"Unmatched ( or \(",
 		}
 	}
 }
@@ -1266,6 +1274,33 @@ pub(crate) fn check_ranges(pattern: &str) -> Result<(), BreError> {
 		}
 	}
 	Ok(())
+}
+
+/// Refuses an ERE `pattern` whose groups do not pair, as GNU sed does: a `)`
+/// with no `(` open before it ("Unmatched ) or \)"), or a `(` left open
+/// ("Unmatched ( or \("). A parenthesis in a bracket expression or after a
+/// backslash is text; a bracket expression with no closing `]` is left to
+/// the engine.
+#[cfg(feature = "util.sed")]
+pub(crate) fn check_ere_groups(pattern: &str) -> Result<(), BreError> {
+	let mut depth = 0usize;
+	let mut chars = pattern.chars().peekable();
+	while let Some(c) = chars.next() {
+		match c {
+			'\\' => {
+				chars.next();
+			},
+			'[' => {
+				if take_bracket_expression(&mut chars, false).is_err() {
+					return Ok(());
+				}
+			},
+			'(' => depth += 1,
+			')' => depth = depth.checked_sub(1).ok_or(BreError::UnmatchedCloseGroup)?,
+			_ => {},
+		}
+	}
+	if depth == 0 { Ok(()) } else { Err(BreError::UnmatchedOpenGroup) }
 }
 
 #[cfg(test)]
