@@ -7202,6 +7202,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#settleStoppedAgentEnd(stopState: AgentRunStopState, end: DeferredAgentEnd, route: StopRoute): Promise<void> {
+		// Abort excludes stop hooks. Publish before the prompt unwinds so its flush
+		// can mark this end non-terminal when queued input will resume the run.
+		if (this.#abortInProgress) return this.#settleAgentEnd(end.event, end.messages);
 		return this.#stopAgentEndSerial.run(async () => {
 			const continuation = STOP_CONTINUATION[route];
 			if (
