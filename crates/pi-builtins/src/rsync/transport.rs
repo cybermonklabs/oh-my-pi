@@ -558,6 +558,10 @@ fn sock_halves(
 struct Pipe {
 	state:   Mutex<PipeState>,
 	changed: Condvar,
+	/// Test builds only: the bytes writers put into this direction
+	/// ([`duplex_bytes`]).
+	#[cfg(test)]
+	carried: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Default)]
@@ -659,6 +663,8 @@ impl Write for PipeWriter {
 			if room > 0 {
 				let n = room.min(buf.len());
 				state.buf.extend(&buf[..n]);
+				#[cfg(test)]
+				self.pipe.carried.fetch_add(n as u64, Ordering::Relaxed);
 				if state.armed && state.boundary.is_none() {
 					state.boundary = Some(n);
 				}
@@ -708,13 +714,68 @@ pub(crate) fn local_pair(cancel: Arc<AtomicBool>) -> (Connection, Connection) {
 			ctl:    ctl.clone(),
 		}
 	};
-	let new_pipe =
-		|| Arc::new(Pipe { state: Mutex::new(PipeState::default()), changed: Condvar::new() });
+	let new_pipe = || {
+		Arc::new(Pipe {
+			state:                Mutex::new(PipeState::default()),
+			changed:              Condvar::new(),
+			#[cfg(test)]
+			carried:              Arc::default(),
+		})
+	};
 	let to_server = new_pipe();
 	let to_client = new_pipe();
+	#[cfg(test)]
+	duplex_bytes::record(&to_server.carried, &to_client.carried);
 	let client = half(&cancel, &ConnCtl::default(), &to_client, &to_server);
 	let server = half(&cancel, &ConnCtl::default(), &to_server, &to_client);
 	(client, server)
+}
+
+/// Test support: the bytes each in-process duplex carried, counted where a
+/// writer puts them into the pipe ([`local_pair`]), apart from the session's
+/// own byte counters, as a remote shell's `tee` counts a connection.
+#[cfg(test)]
+pub(crate) mod duplex_bytes {
+	use std::{
+		sync::{
+			Arc, Mutex,
+			atomic::{AtomicU64, Ordering},
+		},
+		thread::{self, ThreadId},
+	};
+
+	type Pair = (ThreadId, Arc<AtomicU64>, Arc<AtomicU64>);
+
+	/// Each pair made, with the thread that made it: a local copy makes its
+	/// pair on the thread that runs the client.
+	static PAIRS: Mutex<Vec<Pair>> = Mutex::new(Vec::new());
+
+	pub(super) fn record(to_server: &Arc<AtomicU64>, to_client: &Arc<AtomicU64>) {
+		let pair = (thread::current().id(), Arc::clone(to_server), Arc::clone(to_client));
+		PAIRS
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.push(pair);
+	}
+
+	/// Takes the pairs the calling thread made since it last took them, in
+	/// order: the bytes the client half wrote and the bytes the server half
+	/// wrote, each.
+	pub(crate) fn take_this_threads() -> Vec<(u64, u64)> {
+		let me = thread::current().id();
+		let mut pairs = PAIRS
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		let (mine, others): (Vec<Pair>, Vec<Pair>) =
+			pairs.drain(..).partition(|(made_by, ..)| *made_by == me);
+		*pairs = others;
+		mine
+			.iter()
+			.map(|(_, to_server, to_client)| {
+				(to_server.load(Ordering::Relaxed), to_client.load(Ordering::Relaxed))
+			})
+			.collect()
+	}
 }
 
 /// Reader over a child's stdout pipe on Windows, where anonymous pipes cannot
