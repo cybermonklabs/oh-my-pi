@@ -858,37 +858,39 @@ async fn xargs_runs_a_file_that_is_no_program_as_a_script() {
 
 /// `find -exec … +` and `-exec … ;` with a command no lookup finds
 /// runnable (nothing has its name; no execute bit; a directory; a `#!`
-/// interpreter that cannot be executed or does not exist): `Failed to run
-/// NAME: ERROR` for each command line, in any locale, as at 9058ab9d; find
-/// goes on, and exits 1 for `+` (0 for `;`, whose failure is only the
-/// test's). One batch per directory with `-execdir`.
+/// interpreter that cannot be executed or does not exist): GNU findutils'
+/// `find: ‘NAME’: strerror` for each command line, in the quotes of the
+/// locale (`'NAME'` in C); find goes on, and exits 1 for `+` (0 for `;`,
+/// whose failure is only the test's). One batch per directory with
+/// `-execdir`.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn find_reports_a_command_it_cannot_start() {
 	let dir = cannot_run_dir();
 	let p = dir.path();
 	let abs = |name: &str| p.join(name).display().to_string();
-	for locale in ["C", "C.UTF-8"] {
+	for (locale, open, close) in [("C", '\'', '\''), ("C.UTF-8", '‘', '’')] {
 		let mut s = session_in(p, &[("LC_ALL", locale)]);
 		let mut check = async |command: String, program: &str, said: &str, times: usize, rc: i32| {
 			let ran = run(&mut s, &format!("{command}; echo rc=$?")).await;
 			assert_eq!(ran.stdout, format!("rc={rc}\n"), "{locale} {command}: {}", ran.stderr);
-			let message = format!("Failed to run {program}: {said}");
+			let message = format!("find: {open}{program}{close}: {said}");
 			let said: Vec<&str> = ran.stderr.lines().collect();
 			assert_eq!(said, vec![message.as_str(); times], "{locale} {command}");
 		};
 		for (program, said) in [
-			("no-such-command-here", "entity not found"),
-			("./noexec", "permission denied"),
-			("./d", "permission denied"),
-			("./ia", "permission denied"),
-			("./mi", "entity not found"),
+			("no-such-command-here", "No such file or directory"),
+			("./noexec", "Permission denied"),
+			("./d", "Permission denied"),
+			("./ia", "Permission denied"),
+			("./mi", "No such file or directory"),
 		] {
 			check(format!("find findroot -type f -exec {program} {{}} +"), program, said, 1, 1).await;
 			check(format!("find findroot -type f -exec {program} {{}} \\;"), program, said, 2, 0)
 				.await;
 		}
-		for (name, said) in [("noexec", "permission denied"), ("nosuch", "entity not found")] {
+		let execdirs = [("noexec", "Permission denied"), ("nosuch", "No such file or directory")];
+		for (name, said) in execdirs {
 			let execdir = format!("find findroot -type f -execdir {} {{}} +", abs(name));
 			check(execdir, &abs(name), said, 2, 1).await;
 		}
@@ -1432,21 +1434,21 @@ async fn a_script_without_a_shebang_gets_the_path_it_ran_by_as_dollar_zero() {
 /// A `#!` interpreter that does not exist, under xargs and `find -exec`,
 /// `-exec ;` and `-execdir`: the lookup finds the script as nothing, as
 /// `execve` fails with `ENOENT`, so the utility reports it in its own
-/// words, in the C and UTF-8 locales: xargs stops with 127, and find goes
-/// on and exits 1 for `+` (0 for `;`).
+/// words, as GNU findutils does, in the C and UTF-8 locales: xargs stops
+/// with 127, and find goes on and exits 1 for `+` (0 for `;`).
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_missing_interpreter_is_reported_as_no_such_file() {
 	let dir = cannot_run_dir();
-	let xargs = "xargs: ./mi: No such file or directory\n".to_owned();
-	let find = |name: &str| format!("Failed to run {name}: entity not found\n");
-	let cases = [
-		("printf 'a\\nb\\n' | xargs -n1 ./mi", 127, xargs),
-		("find findroot -name f1 -exec ./mi {} +", 1, find("./mi")),
-		("find findroot -name f1 -exec ./mi {} \\;", 0, find("./mi")),
-		("find findroot -name f2 -execdir ../../mi {} +", 1, find("../../mi")),
-	];
-	for locale in ["C", "C.UTF-8"] {
+	for (locale, open, close) in [("C", '\'', '\''), ("C.UTF-8", '‘', '’')] {
+		let xargs = "xargs: ./mi: No such file or directory\n".to_owned();
+		let find = |name: &str| format!("find: {open}{name}{close}: No such file or directory\n");
+		let cases = [
+			("printf 'a\\nb\\n' | xargs -n1 ./mi", 127, xargs),
+			("find findroot -name f1 -exec ./mi {} +", 1, find("./mi")),
+			("find findroot -name f1 -exec ./mi {} \\;", 0, find("./mi")),
+			("find findroot -name f2 -execdir ../../mi {} +", 1, find("../../mi")),
+		];
 		let mut s = session_in(dir.path(), &[("LC_ALL", locale)]);
 		for (command, status, stderr) in &cases {
 			let ran = run(&mut s, command).await;
