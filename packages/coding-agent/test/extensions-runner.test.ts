@@ -1394,7 +1394,9 @@ describe("ExtensionRunner", () => {
 						calls++;
 						return {
 							messages: event.messages.map((message, index) =>
-								calls === 3 && index === 0 ? { ...message, content: "read b.ts" } : { ...message },
+								calls === 3 && index === 0 && message.role === "user"
+									? { ...message, content: "read b.ts" }
+									: { ...message },
 							),
 						};
 					});
