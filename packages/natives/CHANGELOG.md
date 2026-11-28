@@ -36,6 +36,7 @@
 - Fixed native memory growth for each new `AbortSignal` passed to a native call (each bash tool run, and grep, glob and the other calls that take a signal) ([#20895](https://github.com/can1357/oh-my-pi/pull/20895) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the `sed` builtin's `l` listing a character such as `é` as `\u00E9` instead of the octal escape of each byte (`\303\251`), a newline of the pattern space as a line break instead of `\n`, and folding before every character with `l 0` ([#20894](https://github.com/can1357/oh-my-pi/pull/20894) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the builtin `sed` reading `\u` and `\U` in a regex or a bracket expression as Unicode escapes, so that `s/\u0061/Y/` matched `a`; as in GNU sed they are now the letters `u` and `U` there, and under `I` `\u` matches nothing and `\U` matches `u` and `U`
+- Fixed the builtin `sed -E` reading a `{` as a literal brace where it starts the pattern, a group or an alternative, or follows `^` or `$`, when it is written `\{` with `{` as the delimiter (`s{\{x{Y{`) or as `\x7b`, `\o173`, `\d123` or `\c;`; it now stops with GNU's "Invalid preceding regular expression"
 
 ## [19.2.1] - 2026-11-25
 
