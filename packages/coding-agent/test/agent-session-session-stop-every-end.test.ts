@@ -817,6 +817,60 @@ for (const family of ["openai-responses", "anthropic-messages"] as const) {
 		drive: answer => runningSpeculation(family, answer),
 	});
 }
+register(
+	{
+		name: "trailing tool call with a scheduled compaction continuation settles as continuing",
+		continuation: "allowed",
+		async drive(answer) {
+			const f = await setup(
+				[
+					reply(SEED),
+					{
+						...reply(TARGET),
+						stopReason: "error",
+						errorMessage: "context_length_exceeded: Your input exceeds the context window of this model.",
+						content: [TARGET, toolCall],
+					},
+					reply(FOLLOW_UP),
+				],
+				answer,
+				{
+					family: "anthropic-messages",
+					settings: { "compaction.methodOrder": ["soft"], "compaction.asyncEnabled": false },
+				},
+			);
+			await prompt(f, "Earlier context to summarize. ".repeat(400));
+			f.events.length = 0;
+			f.sessionEvents.length = 0;
+			const compact = holdSoftCompaction();
+			const turn = prompt(f);
+			try {
+				await reached(compact.started.promise, "the overflow compaction request");
+			} finally {
+				compact.finish.resolve();
+				await turn;
+			}
+
+			expect(f.sessionEvents.find(event => event.type === "auto_compaction_start")).toMatchObject({
+				reason: "overflow",
+			});
+			const failedReply = f.sessionEvents.find(
+				event =>
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					event.message.stopReason === "error",
+			);
+			expect(failedReply).toMatchObject({ message: { content: expect.arrayContaining([toolCall]) } });
+			expect(f.events).toEqual([
+				expect.objectContaining({ kind: "end", willContinue: true, awaitingAsyncWork: false }),
+				stop(FOLLOW_UP),
+				end(FOLLOW_UP),
+			]);
+			expect(f.mock.calls).toHaveLength(3);
+		},
+	},
+	true,
+);
 register({
 	name: "provider abort with tool call refuses continuation but notifies",
 	continuation: "refused",
