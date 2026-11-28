@@ -150,15 +150,39 @@ impl Launch<'_> {
 	}
 }
 
-/// The `#!` line of the file at `path`, owned. `Ok(None)` when the file has
-/// none.
+/// The `#!` line of the file at `path`, owned, as the kernel takes it.
+///
+/// `Ok(None)` when the file has none, or when the kernel takes its
+/// interpreter as cut (see `cut`): it then refuses the line (`ENOEXEC`), and
+/// `execvp` runs the file with `/bin/sh`.
 pub fn read(path: &Path) -> io::Result<Option<OwnedShebang>> {
 	let mut head = [0u8; HEAD_LEN];
 	let n = read_head(path, &mut head)?;
+	if cut(&head) {
+		return Ok(None);
+	}
 	Ok(parse(&head[..n]).map(|s| OwnedShebang {
 		interpreter: BString::from(s.interpreter.as_bytes()),
 		arg:         s.arg.map(|a| BString::from(a.as_bytes())),
 	}))
+}
+
+/// Whether Linux `load_script` takes the `#!` line in `buf`, the kernel's
+/// buffer (a file's first [`HEAD_LEN`] bytes, zeros past a shorter file), as
+/// cut: it holds no newline, and no space, tab or NUL follows the
+/// interpreter's first byte in it ("we must assume the interpreter path is
+/// truncated"), or it holds only blanks.
+fn cut(buf: &[u8; HEAD_LEN]) -> bool {
+	let Some(line) = buf.strip_prefix(b"#!") else {
+		return false;
+	};
+	if line.contains(&b'\n') {
+		return false;
+	}
+	match line.iter().position(|&c| c != b' ' && c != b'\t') {
+		None => true,
+		Some(start) => !line[start..].iter().any(|&c| matches!(c, b' ' | b'\t' | 0)),
+	}
 }
 
 /// Whether the file at `path` starts with `#!` (Windows `test -x`).
