@@ -3178,6 +3178,100 @@ mod tests {
 		}
 	}
 
+	/// Failure: `grep -A1 b abc abc` printed the groups of the two files with
+	/// no `--` between them. Under a context option GNU grep puts the group
+	/// separator before the first group of lines of an input whenever an
+	/// earlier input selected a line, even one that printed nothing (`-o`, a
+	/// binary file) and even where the two groups' lines would be adjacent;
+	/// an input that selects nothing adds none, and `-c`, `-l` and `-L` print
+	/// none. Each answer is GNU grep 3.11's, measured in the C and C.UTF-8
+	/// locales.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn context_groups_of_different_inputs_are_separated() {
+		let tree = tempfile::tempdir().unwrap();
+		for (name, text) in [
+			("abc", &b"a\nb\nc\n"[..]),
+			("t", b"x\n"),
+			("empty", b""),
+			("endb", b"x\nb\n"),
+			("startb", b"b\nx\n"),
+			("twog", b"b\nx\ny\nz\nb\n"),
+			("bin", b"a\nb\0\nc\n"),
+			("dsep/1", b"a\nb\nc\n"),
+			("dsep/2", b"a\nb\nc\n"),
+			("dsep2/f", b"b\n"),
+		] {
+			let path = tree.path().join(name);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, text).unwrap();
+		}
+		let two = "abc:b\nabc-c\n--\nabc:b\nabc-c\n";
+		let one = "abc:b\nabc-c\n";
+		let stdin = "(standard input):b\n(standard input)-c\n";
+		let dirs = "dsep/1:b\ndsep/1-c\n--\ndsep/2:b\ndsep/2-c\n";
+		// Standard input holds the lines of `abc`. Each row exits 0 and writes
+		// nothing to stderr.
+		for (args, want) in [
+			(&["-A1", "b", "abc", "abc"][..], two),
+			(&["-B1", "b", "abc", "abc"], "abc-a\nabc:b\n--\nabc-a\nabc:b\n"),
+			(&["-C1", "b", "abc", "abc"], "abc-a\nabc:b\nabc-c\n--\nabc-a\nabc:b\nabc-c\n"),
+			(&["-A0", "b", "abc", "abc"], "abc:b\n--\nabc:b\n"),
+			(&["-C0", "b", "abc", "abc"], "abc:b\n--\nabc:b\n"),
+			(&["-c", "-A1", "b", "abc", "abc"], "abc:1\nabc:1\n"),
+			(&["-l", "-A1", "b", "abc", "abc"], "abc\nabc\n"),
+			(&["-L", "-A1", "b", "abc", "t"], "t\n"),
+			(&["-A1", "b", "abc"], "b\nc\n"),
+			(&["-h", "-A1", "b", "abc", "abc"], "b\nc\n--\nb\nc\n"),
+			(&["-n", "-A1", "b", "abc", "abc"], "abc:2:b\nabc-3-c\n--\nabc:2:b\nabc-3-c\n"),
+			(&["-A1", "b", "abc", "t"], one),
+			(&["-A1", "b", "t", "abc"], one),
+			(&["-A1", "b", "abc", "empty", "abc"], two),
+			(&["-A1", "b", "abc", "t", "abc"], two),
+			(&["-A1", "b", "-", "abc"], &format!("{stdin}--\n{one}")),
+			(&["-A1", "b", "abc", "-", "abc"], &format!("{one}--\n{stdin}--\n{one}")),
+			(&["-A1", "b", "endb", "startb"], "endb:b\n--\nstartb:b\nstartb-x\n"),
+			(&["-B1", "b", "endb", "startb"], "endb-x\nendb:b\n--\nstartb:b\n"),
+			(&["-A0", "b", "endb", "startb"], "endb:b\n--\nstartb:b\n"),
+			(&["-A1", "b", "twog"], "b\nx\n--\nb\n"),
+			(&["-A1", "b", "twog", "abc"], &format!("twog:b\ntwog-x\n--\ntwog:b\n--\n{one}")),
+			(&["-m1", "-A1", "b", "twog", "abc"], &format!("twog:b\ntwog-x\n--\n{one}")),
+			(&["-v", "-A1", "b", "abc", "abc"], "abc:a\nabc-b\nabc:c\n--\nabc:a\nabc-b\nabc:c\n"),
+			(&["-A1", "--group-separator=XX", "b", "abc", "abc"], "abc:b\nabc-c\nXX\nabc:b\nabc-c\n"),
+			(&["-A1", "--group-separator=", "b", "abc", "abc"], "abc:b\nabc-c\n\nabc:b\nabc-c\n"),
+			(&["-A1", "--no-group-separator", "b", "abc", "abc"], "abc:b\nabc-c\nabc:b\nabc-c\n"),
+			(&["b", "abc", "abc"], "abc:b\nabc:b\n"),
+			(&["-o", "b", "abc", "abc"], "abc:b\nabc:b\n"),
+			(&["-o", "-A1", "b", "abc", "abc"], "abc:b\n--\nabc:b\n"),
+			(&["-o", "-A1", "-e", "b", "-e", "q*", "t", "abc"], "--\nabc:b\n"),
+			(&["-o", "-A1", "-e", "b", "-e", "q*", "abc", "t", "abc"], "abc:b\n--\n--\nabc:b\n"),
+			(&["-I", "-A1", "b", "abc", "bin", "abc"], two),
+			(&["-r", "-A1", "b", "dsep"], dirs),
+			(&["-r", "-A1", "b", "dsep", "abc"], &format!("{dirs}--\n{one}")),
+			(&["-r", "-A1", "b", "dsep2", "dsep"], &format!("dsep2/f:b\n--\n{dirs}")),
+			(&["--line-buffered", "-A1", "b", "abc", "abc"], two),
+			(&["--line-buffered", "-r", "-A1", "b", "dsep"], dirs),
+			(&["--line-buffered", "-A1", "b", "abc", "-"], &format!("{one}--\n{stdin}")),
+		] {
+			let (code, capture) = run_async_util::<Grep>(args, "a\nb\nc\n", tree.path()).await;
+			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, want, ""), "{args:?}");
+		}
+		// A binary file that matches selects a line and prints none of it.
+		let binary = "grep: bin: binary file matches\n";
+		for (args, code, want, want_err) in [
+			(&["-A1", "b", "abc", "bin", "abc"][..], 0, two, binary),
+			(&["-A1", "b", "bin", "abc"], 0, &format!("--\n{one}"), binary),
+			(&["-A1", "b", "abc", "bin"], 0, one, binary),
+			(&["-A1", "b", "abc", "dsep", "abc"], 2, two, "grep: dsep: Is a directory\n"),
+		] {
+			let (got, capture) = run_async_util::<Grep>(args, "", tree.path()).await;
+			assert_eq!(
+				(got, capture.out().as_str(), capture.err().as_str()),
+				(code, want, want_err),
+				"{args:?}"
+			);
+		}
+	}
+
 	/// Failure: a missing operand or `-f` file printed Rust's ` (os error 2)`
 	/// after GNU's `strerror` text.
 	#[tokio::test(flavor = "multi_thread")]
