@@ -394,3 +394,30 @@ fn compsys_files_with_a_glob_pattern() {
 fn compsys_hidden_files() {
 	files_case("ls .\t");
 }
+
+/// Completion lists sort by the collation of `LC_COLLATE`, set directly or
+/// through `LC_ALL`: glibc's `en_US.UTF-8` orders case and punctuation apart
+/// from byte order. A `compadd` list (the sort of the permanent match lists)
+/// and an option list with descriptions (`_describe`), compared with the real
+/// zsh. The completion snapshot cases run in the C collation
+/// (`zsh_comp_pty`'s `LC_COLLATE=C`), so they cannot tell.
+#[test]
+fn completion_lists_follow_lc_collate() {
+	let locales = std::process::Command::new("locale").arg("-a").output();
+	if !locales.is_ok_and(|o| {
+		String::from_utf8_lossy(&o.stdout)
+			.lines()
+			.any(|l| l == "en_US.utf8")
+	}) {
+		zsh_oracle::uncompared("no en_US.UTF-8 locale on this machine");
+		return;
+	}
+	for var in ["LC_ALL", "LC_COLLATE"] {
+		let rc = format!(
+			"{var}=en_US.UTF-8\n{}",
+			widget("compadd -J g -- Foobar FooBaz quux Quux _alpha .beta Alpha b-c bc")
+		);
+		same(&rc, |pty| keys(pty, ": \x14"));
+		same(&format!("{var}=en_US.UTF-8\n{COMPINIT}"), |pty| keys(pty, "print -\t"));
+	}
+}
