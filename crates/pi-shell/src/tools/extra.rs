@@ -624,4 +624,55 @@ mod tests {
 		assert!(!is_name("a-b"));
 		assert!(!is_name(""));
 	}
+
+	/// The lookup refuses a command as `execve` refuses it, so `xargs` and
+	/// `find -exec` report what GNU's report: a directory or a file without an
+	/// execute bit cannot be executed, and a script cannot run when its `#!`
+	/// interpreter is missing or cannot be executed itself. A `#!` line the
+	/// kernel takes as cut (`ENOEXEC`) runs, as `execvp` runs it with `/bin/sh`.
+	#[cfg(unix)]
+	#[test]
+	fn a_command_lookup_fails_as_execve_fails() {
+		use std::{io::ErrorKind, os::unix::fs::PermissionsExt as _};
+
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		std::fs::create_dir(root.join("d")).unwrap();
+		std::fs::write(root.join("noexec"), "#!/bin/sh\necho hi\n").unwrap();
+		for (name, text) in [
+			("runs", "#!/bin/sh\necho hi\n".to_owned()),
+			("badint", "#!/nonexistent/sh\n".to_owned()),
+			("badint2", format!("#!{}\n", root.join("noexec").display())),
+			("dirint", format!("#!{}\n", root.join("d").display())),
+			// No blank in the kernel's 256 bytes: the interpreter may go on.
+			("long", format!("#!/{}\necho hi\n", "0".repeat(300))),
+		] {
+			let path = root.join(name);
+			std::fs::write(&path, text).unwrap();
+			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+		}
+		let lookup = Lookup {
+			path:   Some(root.display().to_string()),
+			cwd:    root.to_path_buf(),
+			config: ToolConfig::default(),
+		};
+		for (name, expected) in [
+			("./runs", Ok(())),
+			("./d", Err(ErrorKind::PermissionDenied)),
+			("./noexec", Err(ErrorKind::PermissionDenied)),
+			("./badint", Err(ErrorKind::NotFound)),
+			("./badint2", Err(ErrorKind::PermissionDenied)),
+			("./dirint", Err(ErrorKind::PermissionDenied)),
+			("./long", Ok(())),
+			// Searched on `PATH` as `execvp` searches it.
+			("d", Err(ErrorKind::PermissionDenied)),
+			("badint", Err(ErrorKind::NotFound)),
+		] {
+			let outcome = lookup
+				.program(&ShellCommand::new(vec![name.into()]))
+				.map(drop)
+				.map_err(|error| error.kind());
+			assert_eq!(outcome, expected, "{name}");
+		}
+	}
 }

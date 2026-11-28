@@ -298,4 +298,31 @@ mod tests {
 		assert_eq!(read(&script).unwrap(), None);
 		fs::remove_dir_all(&dir).unwrap();
 	}
+
+	/// A `#!` line is read as Linux `load_script` reads it: when the kernel's
+	/// 256 bytes hold no newline, and no blank or NUL follows the interpreter in
+	/// them, the kernel takes the path as cut and refuses the line (`ENOEXEC`),
+	/// so the file has no `#!` line it runs by.
+	#[test]
+	fn a_line_the_kernel_takes_as_cut_is_none() {
+		let dir = tempfile::tempdir().unwrap();
+		let script = dir.path().join("s");
+		let zeros = |n: usize| "0".repeat(n);
+		for (text, interpreter) in [
+			(format!("#!/{}\necho hi\n", zeros(300)), None),
+			// Exactly the 256 bytes, with no newline.
+			(format!("#!/{}", zeros(253)), None),
+			// Shorter: the buffer's zero padding ends the interpreter.
+			(format!("#!/{}", zeros(252)), Some(format!("/{}", zeros(252)))),
+			(format!("#!/{}", zeros(100)), Some(format!("/{}", zeros(100)))),
+			// A blank in the buffer ends it.
+			(format!("#!/bin/sh {}\n", zeros(300)), Some("/bin/sh".to_owned())),
+		] {
+			fs::write(&script, &text).unwrap();
+			let got = read(&script)
+				.unwrap()
+				.map(|line| line.interpreter.to_string());
+			assert_eq!(got, interpreter, "{} bytes", text.len());
+		}
+	}
 }
