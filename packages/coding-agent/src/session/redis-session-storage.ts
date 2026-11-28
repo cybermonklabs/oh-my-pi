@@ -132,13 +132,17 @@ return {head, tail, redis.call("HGET", KEYS[2], ARGV[1])}`;
 // destination file keys, the meta hash and the title hash; ARGV the source and
 // destination paths, the destination's mtime, and "1" when a taken
 // destination leaves everything as it was (returns 0). A destination title the
-// source has none for is deleted. A missing source fails the RENAME, its
-// first write, so the script changes nothing.
+// source has none for is deleted. Redis keeps the writes a script made before
+// it failed, so the script reads both hashes before the RENAME, its first
+// write: a hash key that holds another type fails its read (the HGET or the
+// HEXISTS), and a missing source fails the RENAME. A script that fails before
+// the RENAME changes nothing.
 const MOVE_SCRIPT = `-- OMP_MOVE
 if ARGV[4] == "1" and redis.call("EXISTS", KEYS[2]) == 1 then
 	return 0
 end
 local title = redis.call("HGET", KEYS[4], ARGV[1])
+redis.call("HEXISTS", KEYS[3], ARGV[1])
 redis.call("RENAME", KEYS[1], KEYS[2])
 redis.call("HDEL", KEYS[3], ARGV[1])
 redis.call("HSET", KEYS[3], ARGV[2], ARGV[3])
