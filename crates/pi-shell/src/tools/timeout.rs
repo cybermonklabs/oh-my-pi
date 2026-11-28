@@ -15,9 +15,9 @@
 //! to them ([`Phase::TooLong`]), and they retry the line in halves, each with
 //! a `timeout` of its own, as GNU's retry a line whose `timeout` the system
 //! refused. A program it cannot run is reported as coreutils' `timeout`
-//! reports it: `timeout: failed to run command ‘NAME’: strerror` (quoted as
-//! GNU's `quote` does in the locale), status 126, or 127 when nothing is
-//! found (a `#!` interpreter included).
+//! reports it: `timeout: failed to run command ‘NAME’: strerror`, with
+//! `NAME` in the locale's quotes, as coreutils 9.7's `timeout` writes it,
+//! status 126, or 127 when nothing is found (a `#!` interpreter included).
 
 use std::time::Duration;
 

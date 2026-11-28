@@ -1078,9 +1078,9 @@ async fn timeout_reports_a_command_it_cannot_run_as_coreutils() {
 
 /// Failure mode: `timeout` and `nohup` quoted a program they could not run
 /// from a lossy copy of its name (`‘�’` for the byte `\xff`), where GNU's
-/// quote the name's bytes (`timeout` as `quote` does in the locale, `nohup`
-/// as a shell word), with status 127 when nothing was found and 126 for a
-/// program the system refuses. Under `set -x` only the line that runs
+/// quote the name's bytes (`timeout` in the locale's quotes, as `env` does,
+/// `nohup` as a shell word), with status 127 when nothing was found and 126
+/// for a program the system refuses. Under `set -x` only the line that runs
 /// `timeout` or `nohup` is traced, as bash traces it (bash 5.2), for a
 /// builtin's name as for a program's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1141,7 +1141,7 @@ async fn nohup_reports_a_command_it_cannot_run_as_coreutils() {
 }
 
 /// A name the wrappers cannot find is quoted as coreutils 9.4 quotes it:
-/// `env` and `timeout` as GNU's `quote` in the locale (`'it\'s'` in C,
+/// `env` and `timeout` in the locale's quotes (`'it\'s'` in C,
 /// `‘it's’` in UTF-8, C escapes for a tab, octal escapes for `é` in C),
 /// `nohup` as a shell word (`"it's"`, `'t'$'\t''ab'`). `env` adds its hint
 /// for a name with a blank, which a `#!` line may have split.

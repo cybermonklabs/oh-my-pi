@@ -7,7 +7,9 @@
 //! change the C locale of the whole host process.
 //!
 //! Used by `sort` and `comm` (collation), `sort` (numerics), `uniq`, `date`,
-//! `du`, `df`, `env`, and `fold`.
+//! `du`, `df`, `env`, and `fold`, and by `env`, `find` and the shell's
+//! `timeout` and `nohup` to quote the name of a command they cannot run,
+//! and by `find` to quote a `-newerXY` date it cannot read.
 
 #![allow(dead_code, reason = "each utility uses a subset")]
 
@@ -22,6 +24,7 @@ use icu_decimal::provider::{Baked, DecimalSymbolsV1};
 use icu_locale_core::Locale;
 use icu_provider::{DataIdentifierBorrowed, DataLocale, DataProvider, DataRequest};
 use parking_lot::Mutex;
+use xutf::{GeneralCategory, Ucd};
 
 use crate::host::Host;
 
@@ -229,156 +232,161 @@ pub fn ctype_is_utf8_in<'v>(var: impl Fn(&str) -> Option<&'v str>) -> bool {
 	codeset_is_utf8(ctype)
 }
 
-/// `name` quoted for a diagnostic as GNU's `quote` (quotearg's
-/// `locale_quoting_style`) quotes it, `utf8` being whether the utility's
-/// `LC_CTYPE` is UTF-8 ([`ctype_is_utf8`] for a caller with a [`Host`],
-/// [`ctype_is_utf8_in`] for one with an environment), as coreutils' `env`
-/// and `timeout` and findutils' `find` print a command they could not run:
-/// `‘name’` in UTF-8, `'name'` otherwise (the C locale). A closing quote in
-/// the name is escaped (`\’` in UTF-8, `\'` in C) and a backslash is `\\`; a
-/// character that is not printable in the locale is a C escape (`\t`, `\n`,
-/// …) or the octal escapes of its bytes (`\303\251` for `é` in the C locale).
-/// See [`gnu_quote_bytes`].
+/// [`gnu_quote_bytes`] of a name that is text.
 pub fn gnu_quote(utf8: bool, name: &str) -> String {
 	gnu_quote_bytes(utf8, name.as_bytes())
 }
 
-/// [`gnu_quote`] of the bytes `name`, which need not be UTF-8: a byte that
-/// is no character in the locale is its octal escape (`‘\377’`), as
-/// coreutils prints a name the shell handed it as bytes.
+/// `name` in quotes, as coreutils 9.7's `env` and `timeout` name a command
+/// they cannot run: `‘…’` in a UTF-8 locale (`utf8`) and `'…'` in C. Inside
+/// the quotes a backslash and the closing quote take a backslash before
+/// them, and what the locale cannot print takes [`push_escaped`]'s escapes:
+/// in C each byte outside printable ASCII, in UTF-8 each byte of an invalid
+/// sequence and each character [`printable`] refuses. The opening quote and
+/// `"` stay as they are, and so does `'` in UTF-8: `‘it's’`, `'it\'s'`.
 pub fn gnu_quote_bytes(utf8: bool, name: &[u8]) -> String {
-	let (open, close) = if utf8 { ('‘', '’') } else { ('\'', '\'') };
-	let mut out = String::with_capacity(name.len() + 2);
+	let (open, close) = if utf8 { ('\u{2018}', '\u{2019}') } else { ('\'', '\'') };
+	let mut out = String::with_capacity(name.len() + 2 * close.len_utf8());
 	out.push(open);
-	for unit in units(name, utf8) {
-		match unit {
-			Ok('\\') => out.push_str("\\\\"),
-			Ok(c) if c == close => {
-				out.push('\\');
-				out.push(c);
-			},
-			Ok(c) if printable(c, utf8) => out.push(c),
-			unit => escape(&mut out, unit),
-		}
-	}
+	for_each_unit(name, utf8, |unit| match unit {
+		Ok(c) if c == '\\' || c == close => {
+			out.push('\\');
+			out.push(c);
+		},
+		Ok(c) if printable(c) => out.push(c),
+		Ok(c) => push_escaped(&mut out, c),
+		Err(byte) => push_octal(&mut out, byte),
+	});
 	out.push(close);
 	out
 }
 
-/// `name` quoted as GNU's `quoteaf` (quotearg's
-/// `shell_escape_always_quoting_style`) quotes it, `utf8` as for
-/// [`gnu_quote`], as coreutils' `nohup` prints a command it could not run:
-/// a word a shell reads back as `name`. `'name'`, with a `'` as `'\''` and a
-/// character not printable in the locale as `$'\t'`, `$'\303\251'`, …;
-/// but `"name"` for a name holding a `'` whose characters are all safe in
-/// both C and shell double quotes (`"it's"`). See [`gnu_quote_shell_bytes`].
+/// [`gnu_quote_shell_bytes`] of a name that is text.
 pub fn gnu_quote_shell(utf8: bool, name: &str) -> String {
 	gnu_quote_shell_bytes(utf8, name.as_bytes())
 }
 
-/// [`gnu_quote_shell`] of the bytes `name`, which need not be UTF-8: a byte
-/// that is no character in the locale is its octal escape in `$'…'`
-/// (`''$'\377'`).
+/// `name` as a shell word, as coreutils 9.7's `nohup` writes a program it
+/// cannot run: a word a POSIX shell reads back as the same bytes, between
+/// ASCII quotes in every locale. It goes between single quotes, a `'` in it
+/// is written `'\''`, and each run of what the locale cannot print is
+/// written as `$'…'` between them, with [`push_escaped`]'s escapes:
+/// `'a'$'\n''b'`, `''$'\377'`. A name that holds a `'` and only printable
+/// characters, none of which [`keeps_single_quotes`], goes between double
+/// quotes instead: `"it's"`.
 pub fn gnu_quote_shell_bytes(utf8: bool, name: &[u8]) -> String {
-	let safe = |c: char| {
-		c.is_ascii_alphanumeric() || "%+,-./:]_@'".contains(c) || (!c.is_ascii() && printable(c, utf8))
-	};
+	if name.contains(&b'\'')
+		&& let Ok(text) = std::str::from_utf8(name)
+		&& (utf8 || text.is_ascii())
+		&& text.char_indices().all(|(at, c)| printable(c) && !keeps_single_quotes(at, c))
+	{
+		return format!("\"{text}\"");
+	}
 	let mut out = String::with_capacity(name.len() + 2);
-	if name.contains(&b'\'') && units(name, utf8).all(|unit| unit.is_ok_and(safe)) {
-		out.push('"');
-		out.extend(units(name, utf8).flatten());
-		out.push('"');
-		return out;
-	}
 	out.push('\'');
-	// Inside a `$'…'` of escapes, closed (and the quotes reopened) at the
-	// next printable character.
+	// Whether `out` ends inside a `$'…'` run.
 	let mut escaping = false;
-	for unit in units(name, utf8) {
-		match unit {
-			Ok(c) if printable(c, utf8) => {
-				if escaping {
-					out.push_str("''");
-					escaping = false;
-				}
-				if c == '\'' {
-					out.push_str("'\\''");
-				} else {
-					out.push(c);
-				}
-			},
-			unit => {
-				if !escaping {
-					out.push_str("'$'");
-					escaping = true;
-				}
-				escape(&mut out, unit);
-			},
-		}
-	}
+	for_each_unit(name, utf8, |unit| match unit {
+		Ok('\'') => {
+			out.push_str("'\\''");
+			escaping = false;
+		},
+		Ok(c) if printable(c) => {
+			if escaping {
+				out.push_str("''");
+				escaping = false;
+			}
+			out.push(c);
+		},
+		_ => {
+			if !escaping {
+				out.push_str("'$'");
+				escaping = true;
+			}
+			match unit {
+				Ok(c) => push_escaped(&mut out, c),
+				Err(byte) => push_octal(&mut out, byte),
+			}
+		},
+	});
 	out.push('\'');
 	out
 }
 
-/// `name` as quotearg reads it, one unit at a time: a character, or `Err`
-/// with a byte that starts none (in UTF-8 each byte of an invalid sequence,
-/// in any other locale each byte past ASCII).
-fn units(name: &[u8], utf8: bool) -> impl Iterator<Item = Result<char, u8>> + '_ {
-	let mut rest = name;
-	std::iter::from_fn(move || {
-		let &byte = rest.first()?;
-		let c = if byte.is_ascii() {
-			Some(char::from(byte))
-		} else if utf8 {
-			// The character the bytes start with, if they start with one.
-			let head = rest[..rest.len().min(4)].utf8_chunks().next();
-			head.and_then(|chunk| chunk.valid().chars().next())
-		} else {
-			None
-		};
-		rest = &rest[c.map_or(1, char::len_utf8)..];
-		Some(c.ok_or(byte))
-	})
+/// Whether `c`, at byte `at` of a name holding a `'`, keeps the name out of
+/// double quotes in [`gnu_quote_shell_bytes`]. Measured with `nohup` over
+/// every name of up to three printable ASCII characters: these 21
+/// characters do, `#` and `~` only after the first character.
+fn keeps_single_quotes(at: usize, c: char) -> bool {
+	match c {
+		'#' | '~' => at > 0,
+		'!' | '"' | '$' | '&' | '(' | ')' | '*' | ';' | '<' | '=' | '>' | '?' | '[' | '\\' | '^'
+		| '`' | '{' | '|' | '}' => true,
+		_ => false,
+	}
 }
 
-/// Whether quotearg prints `c` as itself: printable ASCII, or in a UTF-8
-/// locale a character glibc's `iswprint` takes: any but a control and the
-/// line and paragraph separators (U+2028, U+2029), which coreutils prints as
-/// `\342\200\250` and `\342\200\251`.
-fn printable(c: char, utf8: bool) -> bool {
-	if c.is_ascii() {
-		(' '..='~').contains(&c)
+/// Calls `f` with each unit of `name` as the locale reads it: `Ok` with a
+/// character, or `Err` with a byte that is not part of one (in C each byte
+/// outside ASCII, in UTF-8 each byte of an invalid sequence).
+fn for_each_unit(name: &[u8], utf8: bool, mut f: impl FnMut(Result<char, u8>)) {
+	if utf8 {
+		for chunk in name.utf8_chunks() {
+			chunk.valid().chars().for_each(|c| f(Ok(c)));
+			chunk.invalid().iter().for_each(|&byte| f(Err(byte)));
+		}
 	} else {
-		utf8 && !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')
+		for &byte in name {
+			f(if byte.is_ascii() { Ok(char::from(byte)) } else { Err(byte) });
+		}
 	}
 }
 
-/// quotearg's backslash escape of a unit it does not print: a C escape, else
-/// the octal escape of each of its bytes.
-fn escape(out: &mut String, unit: Result<char, u8>) {
-	use std::fmt::Write as _;
-	let letter = match unit {
-		Ok('\x07') => Some('a'),
-		Ok('\x08') => Some('b'),
-		Ok('\x0c') => Some('f'),
-		Ok('\n') => Some('n'),
-		Ok('\r') => Some('r'),
-		Ok('\t') => Some('t'),
-		Ok('\x0b') => Some('v'),
-		_ => None,
+/// Whether a name is written with `c` as it is: every assigned character but
+/// the controls and the line and paragraph separators (U+2028, U+2029).
+/// Private-use and format characters count as printable; unassigned code
+/// points and noncharacters do not. Measured on every code point under
+/// glibc 2.41's `C.UTF-8`, the set is exactly that of Unicode 16.0, the
+/// version of `xutf`'s categories.
+fn printable(c: char) -> bool {
+	!matches!(
+		c.general_category(),
+		GeneralCategory::Control
+			| GeneralCategory::Surrogate
+			| GeneralCategory::Unassigned
+			| GeneralCategory::LineSeparator
+			| GeneralCategory::ParagraphSeparator
+	)
+}
+
+/// Appends the escape of a character the locale cannot print: its C letter
+/// escape (`\a \b \t \n \v \f \r`), or else `\` and three octal digits for
+/// each of its UTF-8 bytes.
+fn push_escaped(out: &mut String, c: char) {
+	let letter = match c {
+		'\x07' => 'a',
+		'\x08' => 'b',
+		'\t' => 't',
+		'\n' => 'n',
+		'\x0b' => 'v',
+		'\x0c' => 'f',
+		'\r' => 'r',
+		_ => {
+			for &byte in c.encode_utf8(&mut [0; 4]).as_bytes() {
+				push_octal(out, byte);
+			}
+			return;
+		},
 	};
-	if let Some(letter) = letter {
-		out.push('\\');
-		out.push(letter);
-		return;
-	}
-	let mut buf = [0; 4];
-	let bytes: &[u8] = match &unit {
-		Ok(c) => c.encode_utf8(&mut buf).as_bytes(),
-		Err(byte) => std::slice::from_ref(byte),
-	};
-	for byte in bytes {
-		let _ = write!(out, "\\{byte:03o}");
+	out.push('\\');
+	out.push(letter);
+}
+
+/// Appends `byte` as `\` and three octal digits.
+fn push_octal(out: &mut String, byte: u8) {
+	out.push('\\');
+	for shift in [6, 3, 0] {
+		out.push(char::from(b'0' + ((byte >> shift) & 7)));
 	}
 }
 
@@ -2085,10 +2093,10 @@ mod tests;
 mod quote_tests {
 	use super::{ctype_is_utf8_in, gnu_quote, gnu_quote_shell};
 
-	/// `quote` and `quoteaf` as coreutils 9.4 prints a command it could not
-	/// run, measured with `/usr/bin/timeout 5 NAME` and `/usr/bin/nohup NAME`
-	/// in the C and C.UTF-8 locales: for each name, the C `quote`, the UTF-8
-	/// `quote`, and `quoteaf` in C and in UTF-8.
+	/// How coreutils 9.4 names a command it could not run, measured with
+	/// `/usr/bin/timeout 5 NAME` and `/usr/bin/nohup NAME` in the C and
+	/// C.UTF-8 locales: for each name, `timeout`'s quoting in C and in
+	/// UTF-8, then `nohup`'s shell word in C and in UTF-8.
 	#[test]
 	fn names_are_quoted_as_coreutils_quotes_them() {
 		let cases = [

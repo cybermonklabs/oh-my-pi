@@ -1708,9 +1708,9 @@ mod tests {
 
 	/// Failure mode: `env` quoted a command it could not run from a lossy
 	/// copy of the name (`‘�’` for the byte `\xff`), printed U+2028 as itself
-	/// and left a `’` in the name unescaped, where GNU's quotes the bytes as
-	/// gnulib's `quote` does: `‘…’` in a UTF-8 locale and `'…'` in C, with an
-	/// octal escape for each byte the locale cannot print and a backslash
+	/// and left a `’` in the name unescaped, where coreutils 9.7's `env`
+	/// quotes the name's bytes: `‘…’` in a UTF-8 locale and `'…'` in C, with
+	/// an octal escape for each byte the locale cannot print and a backslash
 	/// before a closing quote. `xargs` wrote U+FFFD for that byte, where
 	/// GNU's writes the name as given.
 	#[cfg(unix)]

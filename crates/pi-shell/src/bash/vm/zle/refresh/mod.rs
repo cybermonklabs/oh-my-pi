@@ -199,7 +199,7 @@ fn zr_strncmp(o: &[Elem], n: &[Elem], len: i32, omw: &[u32], nmw: &[u32]) -> boo
 	false
 }
 
-/// C `iswprint` in a UTF-8 locale.
+/// Whether a UTF-8 locale prints `c`: not NUL, and of a known width.
 fn iswprint(c: char) -> bool {
 	c != '\0' && wcwidth(c) >= 0
 }

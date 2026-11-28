@@ -51,7 +51,7 @@ fn utf8_char(s: &[u8]) -> &[u8] {
 	&s[..locale::char_len(Charset::Utf8, s, false).unwrap_or(1)]
 }
 
-/// Whether `ch` (one valid UTF-8 character) is printable (`iswprint`).
+/// Whether `ch` (one valid UTF-8 character) is printable: not a control.
 fn printable_char(ch: &[u8]) -> bool {
 	std::str::from_utf8(ch)
 		.ok()

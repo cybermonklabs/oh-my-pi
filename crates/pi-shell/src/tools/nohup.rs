@@ -13,8 +13,9 @@
 //! with a `nohup` of its own, as GNU's retry a line whose `nohup` the system
 //! refused. A command it cannot run is reported as coreutils' `nohup`
 //! reports it: `nohup: failed to run command NAME: strerror`, with `NAME`
-//! quoted as a shell word (GNU's `quoteaf`: `'a b'`, `"it's"`), status 126,
-//! or 127 when nothing is found (a `#!` interpreter included).
+//! written as a shell word, as coreutils 9.7's `nohup` writes it (`'a b'`,
+//! `"it's"`), status 126, or 127 when nothing is found (a `#!` interpreter
+//! included).
 
 use bstr::{BString, ByteSlice};
 
