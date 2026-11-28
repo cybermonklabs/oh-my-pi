@@ -5312,9 +5312,11 @@ async fn process_dir_walk_request(
 	let mut ret = 0;
 	let tree_options = find_tree_options(config);
 	match pi_walker::walk::Tree::new(&layer, resolved_root, &tree_options).await {
-		Err(pi_walker::walk::WalkError::Root { path, error }) => {
+		Err(pi_walker::walk::WalkError::Root { error, .. }) => {
 			ret = 1;
-			let _ = writeln!(host.stderr, "Error: {}: {error}", path.display());
+			let utf8 = crate::locale::ctype_is_utf8(host);
+			let name = crate::locale::gnu_quote_bytes(utf8, operand.as_os_str().as_encoded_bytes());
+			let _ = writeln!(host.stderr, "find: {name}: {}", crate::host::strip_errno(&error));
 		},
 		Ok(mut tree) => {
 			let mut pace = host.output_pace();

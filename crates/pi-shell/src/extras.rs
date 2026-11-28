@@ -209,6 +209,9 @@ pub(crate) fn invocation(
 		.collect();
 	let [stdin, stdout, stderr] = stdio;
 	invocation.stdio = [open_fd(stdin, false), open_fd(stdout, true), open_fd(stderr, true)];
+	// `2>&1` puts one fd object in both slots; the extra's duplicates of a
+	// regular file or of an in-memory pipe cannot show that.
+	invocation.stdout_is_stderr = stdout.is_open() && stdout.same(stderr);
 	invocation.fds = extra_fds
 		.iter()
 		.filter(|(_, fd)| fd.is_open())
