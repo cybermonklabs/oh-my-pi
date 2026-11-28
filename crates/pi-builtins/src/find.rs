@@ -6423,4 +6423,120 @@ mod tests {
 			assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "{operand:?}: the contents stay");
 		}
 	}
+
+	/// A command `-exec` cannot run, or that a signal kills, is reported as GNU
+	/// findutils 4.10 reports it: the name in the locale's quotes, then
+	/// `strerror`'s text or the signal. With `;` the action is false and find
+	/// goes on (status 0); with `+` the status is 1.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn exec_failures_answer_as_findutils() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let (_dir, root) = fixture();
+		fs::create_dir(root.join("d")).unwrap();
+		fs::write(root.join("noexec"), "#!/bin/sh\necho hi\n").unwrap();
+		for (name, text) in [("xkill", "#!/bin/sh\nkill -9 $$\n"), ("badint", "#!/nonexistent/sh\n")] {
+			fs::write(root.join(name), text).unwrap();
+			fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+		}
+		let copied: Vec<(&str, String)> = ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"]
+			.into_iter()
+			.filter_map(|var| std::env::var(var).ok().map(|value| (var, value)))
+			.collect();
+		for (locale, action, command, end, code, err) in [
+			("C.UTF-8", "-exec", "nosuch", ";", 0, "find: ‘nosuch’: No such file or directory\n"),
+			("C", "-exec", "nosuch", ";", 0, "find: 'nosuch': No such file or directory\n"),
+			("C.UTF-8", "-exec", "nosuch", "+", 1, "find: ‘nosuch’: No such file or directory\n"),
+			("C.UTF-8", "-exec", "./noexec", ";", 0, "find: ‘./noexec’: Permission denied\n"),
+			("C.UTF-8", "-exec", "./noexec", "+", 1, "find: ‘./noexec’: Permission denied\n"),
+			("C.UTF-8", "-exec", "./d", ";", 0, "find: ‘./d’: Permission denied\n"),
+			("C.UTF-8", "-exec", "./badint", ";", 0, "find: ‘./badint’: No such file or directory\n"),
+			("C.UTF-8", "-exec", "./xkill", ";", 0, "find: ‘./xkill’ terminated by signal 9\n"),
+			("C.UTF-8", "-exec", "./xkill", "+", 1, "find: ‘./xkill’ terminated by signal 9\n"),
+			("C.UTF-8", "-execdir", "./noexec", ";", 0, "find: ‘./noexec’: Permission denied\n"),
+		] {
+			let argv = ["find", ".", "-maxdepth", "0", action, command, "{}", end];
+			let vars: Vec<(&str, &str)> = std::iter::once(("LC_ALL", locale))
+				.chain(copied.iter().map(|(var, value)| (*var, value.as_str())))
+				.collect();
+			let (status, out, error) = crate::host::run_extra(&argv, "", &root, &vars).await;
+			assert_eq!(
+				(status, out.as_str(), error.as_str()),
+				(code, "", err),
+				"LC_ALL={locale} {action} {command} {{}} {end}"
+			);
+		}
+	}
+
+	/// `-execdir` on a start point splits the operand as written, as GNU
+	/// findutils does: `{}` is its last name (`.` gives `./.`, `sub/` gives
+	/// `./sub/`), and the command runs in the directory before that name, or
+	/// in `.` where there is none.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn execdir_on_a_start_point_runs_where_findutils_runs_it() {
+		let (_dir, root) = fixture();
+		fs::create_dir_all(root.join("sub/inner")).unwrap();
+		let top = root.display().to_string();
+		let sub = root.join("sub").display().to_string();
+		for (start, end, dir, arg) in [
+			(".", ";", &top, "./."),
+			("./", ";", &top, "././"),
+			("sub/", ";", &top, "./sub/"),
+			("sub/.", ";", &sub, "./."),
+			("sub/inner", ";", &sub, "./inner"),
+			(".", "+", &top, "./."),
+		] {
+			let argv =
+				["find", start, "-maxdepth", "0", "-execdir", "pwd", "{}", end, "-execdir", "echo", "{}", end];
+			let (code, out, err) = crate::host::run_extra(&argv, "", &root, &[]).await;
+			assert_eq!((code, out, err.as_str()), (0, format!("{dir}\n{arg}\n"), ""), "{start} {end}");
+		}
+	}
+
+	/// Parentheses are read without recursion: a nest 10,000 deep, which GNU
+	/// findutils 4.10 reads, is read, and one left unclosed is refused as GNU
+	/// refuses it. Evaluating an expression and dropping it recurse once for
+	/// each level it keeps, so one that keeps more than 1,000 is refused with
+	/// exit 1, where GNU takes minutes. Each runs on a 1 MiB stack, which
+	/// recursing for every parenthesis overflows.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn parentheses_nested_deep_are_read_or_refused() {
+		let (_dir, root) = fixture();
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.thread_stack_size(1024 * 1024)
+			.enable_all()
+			.build()
+			.unwrap();
+		let nest = |depth: usize, open: &[&str], closed: bool| {
+			let mut args = vec![".".to_owned()];
+			for _ in 0..depth {
+				args.extend(open.iter().map(|arg| (*arg).to_owned()));
+			}
+			args.extend(["-name".to_owned(), "a.txt".to_owned()]);
+			if closed {
+				args.extend(std::iter::repeat_n(")".to_owned(), depth));
+			}
+			let root = root.clone();
+			runtime.spawn(async move {
+				let args: Vec<&str> = args.iter().map(String::as_str).collect();
+				let (code, capture) = run_async_util::<Find>(&args, "", &root).await;
+				(code, capture.out(), capture.err())
+			})
+		};
+		let unclosed = "find: invalid expression; I was expecting to find a ')' somewhere but did not see one.\n";
+		let too_deep = "find: the expression is nested more than 1000 levels deep\n";
+		for (depth, open, closed, expected) in [
+			(10_000, &["("][..], true, (0, "./a.txt\n", "")),
+			(10_000, &["("][..], false, (1, "", unclosed)),
+			(100_000, &["!", "("][..], true, (1, "", too_deep)),
+			(100_000, &["-true", "("][..], true, (1, "", too_deep)),
+		] {
+			let (code, out, err) = nest(depth, open, closed).await.unwrap();
+			assert_eq!((code, out.as_str(), err.as_str()), expected, "{depth} x {open:?}, closed: {closed}");
+		}
+		runtime.shutdown_background();
+	}
 }
