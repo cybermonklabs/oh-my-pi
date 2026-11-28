@@ -4597,3 +4597,34 @@ fn an_interactive_shell_runs_its_exit_trap_on_a_hup() -> io::Result<()> {
 	}
 	Ok(())
 }
+
+/// An interactive bash (job control on, so it takes in a background job's
+/// stop) that waits for a foreground command holds a trapped signal until
+/// the command ends, also when the background job that sent it stops
+/// meanwhile. The foreground command ends once the job has stopped (and
+/// the shell has had time to take the stop in): `child` before `trapped`.
+#[test]
+fn an_interactive_bash_holds_a_trap_across_a_background_stop() -> io::Result<()> {
+	let mut shell = Spawn::obash_as("bash")
+		.size(50, 200)
+		.args(["--norc", "--noprofile", "-i"])
+		.env("PS1", "P$ ")
+		.spawn()?;
+	let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
+	shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
+	shell.write("trap 'echo trapped' USR1\r")?;
+	shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
+	shell.write(
+		"/bin/sh -c 'kill -USR1 $PPID; kill -STOP $$' & p=$!; /bin/sh -c 'until ps -o stat= -p \
+		 \"$1\" | grep -q T; do sleep 0.01; done; sleep 0.2; echo child' _ \"$p\"; echo done\r",
+	)?;
+	shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 3)?;
+	let screen = shell.screen().contents();
+	let order: Vec<&str> = screen
+		.lines()
+		.filter(|row| *row == "child" || *row == "trapped")
+		.collect();
+	shell.write("kill -KILL %1\r")?;
+	assert_eq!(order, ["child", "trapped"], "{screen}");
+	Ok(())
+}

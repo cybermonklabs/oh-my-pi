@@ -618,6 +618,30 @@ impl Pty {
 		}
 	}
 
+	/// Wait until the program has read every key typed so far and blocks
+	/// again ([`wait_blocked`]): the next key then reaches a reader that
+	/// waits for it, as a typist's does.
+	///
+	/// # Errors
+	///
+	/// `TimedOut` when the keys stay unread.
+	pub fn wait_keys_taken(&mut self, timeout: Duration) -> io::Result<()> {
+		let term = self.open_tty()?;
+		let deadline = Instant::now() + timeout;
+		loop {
+			self.pump()?;
+			if unread(&term)? == 0 {
+				break;
+			}
+			if Instant::now() >= deadline {
+				return Err(self.timeout("the program to read the keys"));
+			}
+			thread::sleep(Duration::from_millis(5));
+		}
+		wait_blocked(self.pid());
+		Ok(())
+	}
+
 	/// Wait until the shell has handled every key typed so far and its line
 	/// editor waits for the next one, the display up to date (needs
 	/// [`Spawn::zle_sync`] and the shell to have sourced

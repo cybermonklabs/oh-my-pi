@@ -147,3 +147,65 @@ fn ctrl_c_ends_a_foreground_command_like_zsh() -> io::Result<()> {
 	assert_eq!(statuses, [Some(libc::SIGINT), Some(libc::SIGINT)]);
 	Ok(())
 }
+
+/// The resize comes while the shell waits in `read` (the first `stty`
+/// reaped, then the shell left idle), and both screens agree.
+/// [`a_resize_is_seen_by_both`] resizes as soon as the first size is on the
+/// screen, which may be before the shell reads.
+#[test]
+fn a_resize_while_the_shell_waits_in_read_is_seen_by_both() -> io::Result<()> {
+	if !have_real_zsh() {
+		return Ok(());
+	}
+	let script = "stty size; read x; stty size";
+	let (obash, zsh) = differential(
+		Spawn::zsh().args(["-f", "-c", script]),
+		Spawn::real_zsh().args(["-f", "-c", script]),
+		|pty| {
+			pty.read_until("24 80", TIMEOUT)?;
+			// `stty` reaped: the shell has gone on to `read`.
+			pty.wait_processes_gone(TIMEOUT)?;
+			std::thread::sleep(Duration::from_millis(200));
+			pty.resize(30, 100)?;
+			pty.write("\r")?;
+			pty.read_until("30 100", TIMEOUT)?;
+			pty.wait(TIMEOUT).map(drop)
+		},
+	)?;
+	assert_eq!(obash, zsh);
+	Ok(())
+}
+
+/// The resize comes while the shell waits for a child that reads the
+/// terminal (`cat`, seen running in the terminal's session), and both
+/// screens agree.
+#[test]
+fn a_resize_while_the_shell_waits_for_a_child_is_seen_by_both() -> io::Result<()> {
+	if !have_real_zsh() {
+		return Ok(());
+	}
+	let script = "cat; stty size";
+	let (obash, zsh) = differential(
+		Spawn::zsh().args(["-f", "-c", script]),
+		Spawn::real_zsh().args(["-f", "-c", script]),
+		|pty| {
+			let deadline = std::time::Instant::now() + TIMEOUT;
+			while !pi_shell::sys::proc::session_members(pty.pid())?
+				.iter()
+				.any(|p| p.name == "cat" && p.state != pi_shell::sys::proc::ProcState::Zombie)
+			{
+				if std::time::Instant::now() >= deadline {
+					return Err(io::Error::new(io::ErrorKind::TimedOut, "`cat` never ran"));
+				}
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			std::thread::sleep(Duration::from_millis(200));
+			pty.resize(30, 100)?;
+			pty.write("\r\x04")?;
+			pty.read_until("30 100", TIMEOUT)?;
+			pty.wait(TIMEOUT).map(drop)
+		},
+	)?;
+	assert_eq!(obash, zsh);
+	Ok(())
+}

@@ -87,3 +87,19 @@ fn ignored_traps_are_inherited_by_external_programs() {
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	assert_eq!(out.stdout, b"inherited\n");
 }
+
+/// A signal trapped while the shell waits for a foreground command is held
+/// until that command ends, also when a background job sends it and the
+/// shell reaps that job while it waits. The foreground command ends only
+/// once the job is gone (`kill -0` fails once the shell has reaped it), so
+/// the reap comes inside the wait on any machine.
+#[test]
+fn trapped_signal_waits_for_foreground_command_across_a_background_reap() {
+	let out = output(obash().args([
+		"-c",
+		"trap 'echo trapped' USR1; /bin/kill -USR1 $$ & p=$!; /bin/sh -c 'while kill -0 \"$1\" \
+		 2>/dev/null; do sleep 0.01; done; echo child' _ \"$p\"; echo done",
+	]));
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert_eq!(out.stdout, b"child\ntrapped\ndone\n");
+}
