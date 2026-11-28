@@ -779,6 +779,8 @@ impl Searcher {
     {
         self.check_config(&matcher).map_err(S::Error::error_config)?;
 
+        #[cfg(test)]
+        std::thread::sleep(std::time::Duration::from_secs(4)); // RESTOREBOUNDS gate plant (grep-searcher_test only), never merged
         // We can search the slice directly, unless we need to do transcoding.
         if self.slice_needs_transcoding(slice) {
             log::trace!(
