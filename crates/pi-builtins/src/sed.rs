@@ -5322,7 +5322,6 @@ impl<'a> IOChunk<'a> {
 				content.clear();
 				*has_newline = false;
 			},
-			#[cfg(unix)]
 			_ => {
 				self.content = IOChunkContent::new_owned(String::new(), false);
 			},
@@ -5338,7 +5337,9 @@ impl<'a> IOChunk<'a> {
 	/// a NUL under -z).
 	pub fn is_newline_terminated(&self) -> bool {
 		match &self.content {
-			IOChunkContent::Owned { has_newline, .. } => *has_newline,
+			IOChunkContent::Owned { has_newline, .. } | IOChunkContent::Bytes { has_newline, .. } => {
+				*has_newline
+			},
 			// The full span holds the separator that ended the line.
 			#[cfg(unix)]
 			IOChunkContent::SliceInput { content, full_span } => full_span.len() > content.len(),
@@ -5363,9 +5364,22 @@ impl<'a> IOChunk<'a> {
 				*content = new_content;
 				*has_newline = add_newline;
 			},
-			#[cfg(unix)]
 			_ => {
 				self.content = IOChunkContent::new_owned(new_content, add_newline);
+			},
+		}
+	}
+
+	/// Set the object's contents to the specified bytes, which need not be
+	/// UTF-8: a substitution can part a character (`s/x*/-/g` on `é`).
+	/// Convert it into Owned if they are UTF-8.
+	pub fn set_bytes(&mut self, new_content: Vec<u8>, add_newline: bool) {
+		match String::from_utf8(new_content) {
+			Ok(text) => self.set_to_string(text, add_newline),
+			Err(e) => {
+				self.utf8_verified.set(false);
+				self.content =
+					IOChunkContent::Bytes { content: e.into_bytes(), has_newline: add_newline };
 			},
 		}
 	}
@@ -5385,6 +5399,9 @@ impl<'a> IOChunk<'a> {
 				}
 			},
 			IOChunkContent::Owned { content, .. } => Ok(content),
+			IOChunkContent::Bytes { content, .. } => {
+				str::from_utf8(content).map_err(|e| SedError::new(2, e.to_string()))
+			},
 		}
 	}
 
@@ -5394,6 +5411,7 @@ impl<'a> IOChunk<'a> {
 			#[cfg(unix)]
 			IOChunkContent::SliceInput { content, .. } => content,
 			IOChunkContent::Owned { content, .. } => content.as_bytes(),
+			IOChunkContent::Bytes { content, .. } => content,
 		}
 	}
 
@@ -5407,6 +5425,14 @@ impl<'a> IOChunk<'a> {
 				Ok(valid_str) => {
 					let has_newline = full_span.len() > content.len();
 					self.content = IOChunkContent::new_owned(valid_str.to_string(), has_newline);
+					self.utf8_verified.set(true);
+					Ok(())
+				},
+				Err(e) => Err(SedError::new(2, e.to_string())),
+			},
+			IOChunkContent::Bytes { content, has_newline } => match std::str::from_utf8(content) {
+				Ok(valid_str) => {
+					self.content = IOChunkContent::new_owned(valid_str.to_string(), *has_newline);
 					self.utf8_verified.set(true);
 					Ok(())
 				},
@@ -5444,6 +5470,11 @@ enum IOChunkContent<'a> {
 		#[cfg(not(unix))]
 		_phantom:    PhantomData<&'a ()>, // Silence E0392 warning
 	},
+	/// Content that is not UTF-8: a substitution parted a character.
+	Bytes {
+		content:     Vec<u8>, // Line content without newline
+		has_newline: bool,    // True if \n-terminated
+	},
 }
 
 impl IOChunkContent<'_> {
@@ -5468,6 +5499,7 @@ impl IOChunkContent<'_> {
 				std::str::from_utf8_unchecked(content)
 			},
 			IOChunkContent::Owned { content, .. } => content,
+			IOChunkContent::Bytes { .. } => unreachable!("content that is not UTF-8"),
 		}
 	}
 
@@ -5478,6 +5510,7 @@ impl IOChunkContent<'_> {
 			IOChunkContent::SliceInput { content, .. } => content.len(),
 
 			IOChunkContent::Owned { content, .. } => content.len(),
+			IOChunkContent::Bytes { content, .. } => content.len(),
 		}
 	}
 }
@@ -5842,10 +5875,11 @@ impl OutputBuffer {
 				self.pending_newline = !new_chunk.is_newline_terminated();
 			},
 
-			IOChunkContent::Owned { content, has_newline, .. } => {
+			IOChunkContent::Owned { .. } | IOChunkContent::Bytes { .. } => {
+				let has_newline = new_chunk.is_newline_terminated();
 				self.flush_slice(WriteRange::Complete)?;
-				self.out.write_all(content.as_bytes())?;
-				if *has_newline {
+				self.out.write_all(new_chunk.as_bytes())?;
+				if has_newline {
 					self.out.write_all(&[self.separator])?;
 				}
 				self.pending_newline = !has_newline;
@@ -5914,19 +5948,16 @@ impl OutputBuffer {
 			self.flush_completed_line()?;
 		}
 
-		match &chunk.content {
-			IOChunkContent::Owned { content, has_newline, .. } => {
-				self.out.write_all(content.as_bytes())?;
-				if *has_newline {
-					self.out.write_all(&[self.separator])?;
-				}
-				self.pending_newline = !has_newline;
-				if *has_newline {
-					self.flush_completed_line()?;
-				}
-				Ok(())
-			},
+		let has_newline = chunk.is_newline_terminated();
+		self.out.write_all(chunk.as_bytes())?;
+		if has_newline {
+			self.out.write_all(&[self.separator])?;
 		}
+		self.pending_newline = !has_newline;
+		if has_newline {
+			self.flush_completed_line()?;
+		}
+		Ok(())
 	}
 
 	/// Write a deferred newline if the last output didn't end with one.
@@ -6730,7 +6761,7 @@ pub mod fast_regex {
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use std::{error::Error, sync::LazyLock};
+use std::{cell::OnceCell, error::Error, iter::Peekable, str::Chars, sync::LazyLock};
 
 use fancy_regex::{
 	CaptureMatches as FancyCaptureMatches, Captures as FancyCaptures, Regex as FancyRegex,
@@ -6915,12 +6946,138 @@ pub fn remove_escapes(pattern: &str) -> String {
 	result
 }
 
+/// Whether GNU's regex searches `pattern`, in the engine's syntax (see
+/// `crate::bre`), a byte at a time in a UTF-8 locale, so that an empty match
+/// falls inside a character of several bytes: `sed 's/x*/-/g'` on `é` prints
+/// `-\303-\251-`. glibc does so unless the pattern is read without case or
+/// holds `\w`, `\W`, `\s`, `\S`, a word anchor, or a bracket expression that
+/// negates or holds a class, a range or a character outside ASCII: such a
+/// pattern it searches a character at a time (`sed 's/[a-z]*/-/g'` on `éa`
+/// prints `-é-`). An atom repeated zero times it drops before it decides.
+///
+/// An alternation or a repeated group keeps a whole-character step, even
+/// where glibc searches it a byte at a time: there the engines' first match
+/// can differ from GNU's longest, and a step of one byte after it would count
+/// matches GNU never reaches (`sed 's/x*\|a/-/4'` on `éa` changes nothing).
+fn searched_by_byte(pattern: &str) -> bool {
+	if pattern.contains('|') {
+		return false;
+	}
+	byte_atoms(&mut pattern.chars().peekable())
+}
+
+/// Reads atoms up to the end of the pattern or the `)` that closes their
+/// group, and answers whether glibc searches each of them a byte at a time.
+fn byte_atoms(chars: &mut Peekable<Chars<'_>>) -> bool {
+	let mut by_byte = true;
+	while let Some(c) = chars.next() {
+		let atom = match c {
+			')' => break,
+			'\\' => !matches!(chars.next(), Some('w' | 'W' | 's' | 'S' | 'b' | 'B' | '<' | '>')),
+			'[' => plain_bracket(chars),
+			'(' => {
+				let mut icase = false;
+				let mut flags_only = false;
+				if chars.next_if_eq(&'?').is_some() {
+					while let Some(flag) = chars.next_if(|&flag| flag != ')' && flag != ':') {
+						icase |= flag == 'i';
+					}
+					flags_only = chars.next() == Some(')');
+				}
+				let group = flags_only || byte_atoms(chars);
+				// A group with its own repetition keeps the whole-character step;
+				// one repeated zero times is dropped below, as glibc drops it.
+				let repeated = !flags_only && matches!(chars.peek(), Some('*' | '+' | '?' | '{'));
+				group && !icase && !repeated
+			},
+			_ => true,
+		};
+		by_byte &= atom || zero_count_follows(chars);
+	}
+	by_byte
+}
+
+/// Whether the bracket expression whose `[` is already read lists ASCII
+/// characters alone, which glibc reads as a set of bytes: it negates nothing
+/// and holds no class, equivalence class, collating symbol or range. Reads
+/// past its `]`.
+fn plain_bracket(chars: &mut Peekable<Chars<'_>>) -> bool {
+	let mut plain = chars.next_if_eq(&'^').is_none();
+	// A `]` first in the list is one of its members.
+	let mut members = usize::from(chars.next_if_eq(&']').is_some());
+	while let Some(c) = chars.next() {
+		match c {
+			']' => break,
+			'\\' => plain &= chars.next().is_some_and(|c| c.is_ascii()),
+			'[' if matches!(chars.peek(), Some(':' | '.' | '=')) => {
+				plain = false;
+				let kind = chars.next();
+				while let Some(c) = chars.next() {
+					if Some(c) == kind && chars.next_if_eq(&']').is_some() {
+						break;
+					}
+				}
+			},
+			// A `-` between two members makes a range.
+			'-' if members > 0 && chars.peek() != Some(&']') => plain = false,
+			c => plain &= c.is_ascii(),
+		}
+		members += 1;
+	}
+	plain
+}
+
+/// Whether an interval that repeats the atom just read at most zero times
+/// comes next: `{0}` or `{0,0}`.
+fn zero_count_follows(chars: &Peekable<Chars<'_>>) -> bool {
+	let mut ahead = chars.clone();
+	if ahead.next() != Some('{') {
+		return false;
+	}
+	let interval: String = ahead.take_while(|&c| c != '}').collect();
+	let most = interval.rsplit(',').next().unwrap_or_default();
+	!most.is_empty() && most.bytes().all(|digit| digit == b'0')
+}
+
+/// Whether `at` starts a character of `text`, or ends `text`, as
+/// `str::is_char_boundary` answers for a `str`.
+fn starts_char(text: &[u8], at: usize) -> bool {
+	text.get(at).is_none_or(|&byte| (byte as i8) >= -0x40)
+}
+
+/// The groups of the empty match GNU finds inside each character of several
+/// bytes in `text`, a line that is UTF-8, for a fancy pattern it searches a
+/// byte at a time; `None` where it finds none there. Read once into `cell`.
+fn empty_inside_chars<'t>(
+	re: &FancyRegex,
+	cell: &'t OnceCell<Option<Box<[bool]>>>,
+	text: &str,
+) -> Option<&'t [bool]> {
+	if text.is_ascii() {
+		return None;
+	}
+	cell.get_or_init(|| {
+		// Inside a character neither `^` nor `$` holds, and no atom reads the
+		// byte that follows, so the pattern matches there what it matches
+		// between `a` and `b` when made to match nothing.
+		let probe = FancyRegex::new(&format!(r"\A(?s:.)(?:{})(?s:.)\z", re.as_str())).ok()?;
+		let caps = probe.captures("ab").ok()??;
+		Some((0..caps.len()).map(|i| caps.get(i).is_some()).collect())
+	})
+	.as_deref()
+}
+
 #[derive(Clone, Debug)]
 /// A regular expression that can be implemented in diverse efficient ways
 pub enum Regex {
 	Literal(LiteralMatcher), // Fastest: literal bytes
-	Byte(ByteRegex),         // Slower: byte-based RE
-	Fancy(FancyRegex),       // Slowest: RE supporting UTF-8 and back-references
+	/// Slower: byte-based RE, and whether GNU searches it a byte at a time
+	/// (see [`searched_by_byte`])
+	Byte(ByteRegex, bool),
+	/// Slowest: RE supporting UTF-8 and back-references. Where GNU searches
+	/// it a byte at a time, the groups that take part in the empty match it
+	/// finds inside a character, if it finds one, read on first use.
+	Fancy(FancyRegex, Option<OnceCell<Option<Box<[bool]>>>>),
 	/// An `M` regex under -z, which GNU sed searches in each NUL-ended line of
 	/// the pattern space on its own, so that no match holds a NUL.
 	Lines(Box<Regex>),
@@ -6980,9 +7137,10 @@ impl Regex {
 	/// Construct the most efficient RE-like matching engine possible.
 	pub fn new(pattern: &str) -> Result<Self, Box<dyn Error>> {
 		if NEEDS_FANCY_RE.is_match(pattern) {
-			Ok(Self::Fancy(FancyRegex::new(&ensure_dotall(pattern))?))
+			let inside_chars = searched_by_byte(pattern).then(OnceCell::new);
+			Ok(Self::Fancy(FancyRegex::new(&ensure_dotall(pattern))?, inside_chars))
 		} else if NEEDS_RE.is_match(pattern) {
-			Ok(Self::Byte(ByteRegex::new(&ensure_dotall(pattern))?))
+			Ok(Self::Byte(ByteRegex::new(&ensure_dotall(pattern))?, searched_by_byte(pattern)))
 		} else {
 			Ok(Self::Literal(LiteralMatcher::new(&remove_escapes(pattern))))
 		}
@@ -6991,14 +7149,14 @@ impl Regex {
 	/// Whether the pattern may hold a back-reference: only such a pattern
 	/// runs on fancy-regex (`NEEDS_FANCY_RE`).
 	pub fn may_hold_backrefs(&self) -> bool {
-		matches!(self, Self::Fancy(_))
+		matches!(self, Self::Fancy(..))
 	}
 
 	/// The pattern space as this regex reads it.
 	fn haystack<'t>(&self, chunk: &'t IOChunk) -> SedResult<Haystack<'t>> {
 		let text = match self {
-			Regex::Literal(_) | Regex::Byte(_) => None,
-			Regex::Fancy(_) => Some(chunk.as_str()?),
+			Regex::Literal(_) | Regex::Byte(..) => None,
+			Regex::Fancy(..) => Some(chunk.as_str()?),
 			Regex::Lines(re) => return re.haystack(chunk),
 		};
 		Ok(Haystack { bytes: chunk.as_bytes(), text })
@@ -7012,8 +7170,8 @@ impl Regex {
 	fn is_match_in(&self, hay: Haystack) -> SedResult<bool> {
 		match self {
 			Regex::Literal(m) => Ok(m.is_match(hay.bytes)),
-			Regex::Byte(re) => Ok(re.is_match(hay.bytes)),
-			Regex::Fancy(re) => re.is_match(hay.text())
+			Regex::Byte(re, _) => Ok(re.is_match(hay.bytes)),
+			Regex::Fancy(re, _) => re.is_match(hay.text())
 				.map_err(|e| SedError::new(2, e.to_string())),
 			Regex::Lines(re) => {
 				for (_, line) in hay.lines() {
@@ -7040,9 +7198,32 @@ impl Regex {
 				},
 			))),
 
-			Regex::Byte(re) => CaptureMatches::Byte(re.captures_iter(hay.bytes), offset),
+			// The engine reports an empty match inside a character too, which
+			// GNU finds only where it searches the pattern a byte at a time.
+			Regex::Byte(re, by_byte) => CaptureMatches::Byte(
+				re.captures_iter(hay.bytes),
+				offset,
+				(!by_byte).then_some(hay.bytes),
+			),
 
-			Regex::Fancy(re) => CaptureMatches::Fancy(re.captures_iter(hay.text()), offset),
+			Regex::Fancy(re, inside_chars) => {
+				let text = hay.text();
+				// The engine steps a character after an empty match; where GNU
+				// finds an empty match inside a character, step a byte.
+				if let Some(groups) =
+					inside_chars.as_ref().and_then(|cell| empty_inside_chars(re, cell, text))
+				{
+					return CaptureMatches::FancyByBytes(FancyByBytes {
+						re,
+						text,
+						groups,
+						offset,
+						at: 0,
+						previous_end: None,
+					});
+				}
+				CaptureMatches::Fancy(re.captures_iter(text), offset)
+			},
 
 			Regex::Lines(re) => CaptureMatches::Lines(Box::new(
 				hay.lines().flat_map(move |(start, line)| re.captures_iter_in(line, offset + start)),
@@ -7054,8 +7235,8 @@ impl Regex {
 	pub fn captures_len(&self) -> usize {
 		match self {
 			Regex::Literal(_) => 1, // Only group 0
-			Regex::Byte(re) => re.captures_len(),
-			Regex::Fancy(re) => re.captures_len(),
+			Regex::Byte(re, _) => re.captures_len(),
+			Regex::Fancy(re, _) => re.captures_len(),
 			Regex::Lines(re) => re.captures_len(),
 		}
 	}
@@ -7071,9 +7252,9 @@ impl Regex {
 				m.find(hay.bytes).map(|(start, end, text)| Groups::Literal(Match { start, end, text }))
 			},
 
-			Regex::Byte(re) => re.captures(hay.bytes).map(Groups::Byte),
+			Regex::Byte(re, _) => re.captures(hay.bytes).map(Groups::Byte),
 
-			Regex::Fancy(re) => re.captures(hay.text())
+			Regex::Fancy(re, _) => re.captures(hay.text())
 				.map_err(|e| SedError::new(2, e.to_string()))?
 				.map(Groups::Fancy),
 
@@ -7098,7 +7279,7 @@ impl Regex {
 		match self {
 			Regex::Literal(m) => Ok(m.find(hay.bytes).map(|(start, end, text)| Match { start, end, text })),
 
-			Regex::Byte(re) => {
+			Regex::Byte(re, _) => {
 				let haystack = hay.bytes;
 				if let Some(m) = re.find(haystack) {
 					// Attempt UTF-8 decode for the match region only
@@ -7110,7 +7291,7 @@ impl Regex {
 				}
 			},
 
-			Regex::Fancy(re) => match re.find(hay.text()) {
+			Regex::Fancy(re, _) => match re.find(hay.text()) {
 				Ok(Some(m)) => Ok(Some(Match { start: m.start(), end: m.end(), text: m.as_str() })),
 				Ok(None) => Ok(None),
 				Err(e) => Err(SedError::new(2, e.to_string())),
@@ -7131,9 +7312,12 @@ impl Regex {
 /// Unified enum for holding either byte or fancy capture iterators.
 pub enum CaptureMatches<'t> {
 	Literal(Box<dyn Iterator<Item = SedResult<Captures<'t>>> + 't>),
-	/// The matches, and where the searched text starts in the pattern space
-	Byte(ByteCaptureMatches<'t, 't>, usize),
+	/// The matches, where the searched text starts in the pattern space, and
+	/// the text in which an empty match inside a character is skipped, where
+	/// GNU searches the pattern a character at a time
+	Byte(ByteCaptureMatches<'t, 't>, usize, Option<&'t [u8]>),
 	Fancy(FancyCaptureMatches<'t, 't>, usize),
+	FancyByBytes(FancyByBytes<'t>),
 	/// The matches in each NUL-ended line, of [`Regex::Lines`]
 	Lines(Box<dyn Iterator<Item = SedResult<Captures<'t>>> + 't>),
 }
@@ -7144,9 +7328,12 @@ impl<'t> Iterator for CaptureMatches<'t> {
 	fn next(&mut self) -> Option<Self::Item> {
 		match self {
 			CaptureMatches::Literal(iter) | CaptureMatches::Lines(iter) => iter.next(),
-			CaptureMatches::Byte(iter, offset) => {
-				iter.next().map(|caps| Ok(Captures { groups: Groups::Byte(caps), offset: *offset }))
-			},
+			CaptureMatches::Byte(iter, offset, by_char) => iter
+				.find(|caps| {
+					by_char.is_none_or(|text| caps.get(0).is_none_or(|m| starts_char(text, m.start())))
+				})
+				.map(|caps| Ok(Captures { groups: Groups::Byte(caps), offset: *offset })),
+			CaptureMatches::FancyByBytes(iter) => iter.next(),
 			CaptureMatches::Fancy(iter, offset) => match iter.next() {
 				Some(Ok(caps)) => Some(Ok(Captures { groups: Groups::Fancy(caps), offset: *offset })),
 				Some(Err(e)) => {
@@ -7155,6 +7342,55 @@ impl<'t> Iterator for CaptureMatches<'t> {
 				None => None,
 			},
 		}
+	}
+}
+
+/// The matches of a fancy pattern that GNU searches a byte at a time in
+/// `text`, a line that is UTF-8, and that matches empty inside a character,
+/// with `groups` taking part: after an empty match the search goes on at the
+/// next byte, where inside a character it finds that empty match, and
+/// elsewhere the engine finds the first match from there.
+pub struct FancyByBytes<'t> {
+	re:           &'t FancyRegex,
+	text:         &'t str,
+	groups:       &'t [bool],
+	/// Where `text` starts in the pattern space
+	offset:       usize,
+	at:           usize,
+	previous_end: Option<usize>,
+}
+
+impl<'t> Iterator for FancyByBytes<'t> {
+	type Item = SedResult<Captures<'t>>;
+
+	fn next(&mut self) -> Option<Self::Item> {
+		while self.at <= self.text.len() {
+			let (groups, start, end) = if self.text.is_char_boundary(self.at) {
+				match self.re.captures_from_pos(self.text, self.at) {
+					Ok(Some(caps)) => {
+						let m = caps.get(0).expect("a match has group 0");
+						let (start, end) = (m.start(), m.end());
+						(Groups::Fancy(caps), start, end)
+					},
+					Ok(None) => break,
+					Err(e) => {
+						self.at = self.text.len() + 1;
+						return Some(Err(SedError::new(2, format!("error retrieving RE captures: {e}"))));
+					},
+				}
+			} else {
+				(Groups::Empty { at: self.at, groups: self.groups }, self.at, self.at)
+			};
+			self.at = end + usize::from(start == end);
+			// An empty match right after a match is no match, as in GNU sed.
+			if start == end && self.previous_end == Some(end) {
+				continue;
+			}
+			self.previous_end = Some(end);
+			return Some(Ok(Captures { groups, offset: self.offset }));
+		}
+		self.at = self.text.len() + 1;
+		None
 	}
 }
 
@@ -7199,6 +7435,8 @@ enum Groups<'t> {
 	Literal(Match<'t>), // only group 0
 	Byte(ByteCaptures<'t>),
 	Fancy(FancyCaptures<'t>),
+	/// An empty match inside a character, and which groups take part in it
+	Empty { at: usize, groups: &'t [bool] },
 }
 
 impl<'t> Captures<'t> {
@@ -7220,6 +7458,9 @@ impl<'t> Captures<'t> {
 			Groups::Fancy(caps) => {
 				caps.get(i).map(|m| Match { start: m.start(), end: m.end(), text: m.as_str() })
 			},
+			Groups::Empty { at, groups } => {
+				(groups.get(i) == Some(&true)).then_some(Match { start: *at, end: *at, text: "" })
+			},
 		};
 		Ok(m.map(|m| m.shifted(self.offset)))
 	}
@@ -7230,6 +7471,7 @@ impl<'t> Captures<'t> {
 			Groups::Literal(_) => 1,
 			Groups::Byte(caps) => caps.len(),
 			Groups::Fancy(caps) => caps.len(),
+			Groups::Empty { groups, .. } => groups.len(),
 		}
 	}
 
@@ -7311,13 +7553,13 @@ mod tests {
 	#[test]
 	fn assert_byte_selection() {
 		let re = Regex::new(r"x*").unwrap();
-		assert!(matches!(re, Regex::Byte(_)));
+		assert!(matches!(re, Regex::Byte(..)));
 	}
 
 	#[test]
 	fn assert_fancy() {
 		let re = Regex::new(r"(.)\1").unwrap();
-		assert!(matches!(re, Regex::Fancy(_)));
+		assert!(matches!(re, Regex::Fancy(..)));
 	}
 
 	#[test]
@@ -8340,10 +8582,11 @@ fn substitute(
 
 	let mut count = 0;
 	let mut last_end = 0;
-	let mut result = String::new();
+	// Bytes: an empty match inside a character parts it, as in GNU sed.
+	let mut result: Vec<u8> = Vec::new();
 	let mut replaced = false;
 
-	let mut text: Option<&str> = None;
+	let mut text: Option<&[u8]> = None;
 
 	// In a UTF-8 locale a reusing address of a pattern `utf8_reads_as_s`
 	// names reads the pattern as `s` does.
@@ -8367,11 +8610,11 @@ fn substitute(
 			match regex.find(pattern) {
 				Err(e) => Err(e),
 				Ok(Some(m)) => {
-					text = Some(pattern.as_str()?);
-					result.push_str(&text.unwrap()[last_end..m.start()]);
+					text = Some(pattern.as_str()?.as_bytes());
+					result.extend_from_slice(&text.unwrap()[last_end..m.start()]);
 
 					let replacement = sub.replacement.apply_match(&m);
-					result.push_str(&replacement);
+					result.extend_from_slice(replacement.as_bytes());
 					replaced = true;
 					last_end = m.end();
 					Ok(())
@@ -8386,11 +8629,11 @@ fn substitute(
 				Err(e) => Err(e),
 				Ok(Some(caps)) => {
 					let m = caps.get(0)?.unwrap();
-					text = Some(pattern.as_str()?);
-					result.push_str(&text.unwrap()[last_end..m.start()]);
+					text = Some(pattern.as_str()?.as_bytes());
+					result.extend_from_slice(&text.unwrap()[last_end..m.start()]);
 
 					let replacement = sub.replacement.apply_captures(command, &caps)?;
-					result.push_str(&replacement);
+					result.extend_from_slice(replacement.as_bytes());
 					replaced = true;
 					last_end = m.end();
 					Ok(())
@@ -8414,17 +8657,17 @@ fn substitute(
 
 					// Always write the unmatched text before this match.
 					if text.is_none() {
-						text = Some(pattern.as_str()?);
+						text = Some(pattern.as_str()?.as_bytes());
 					}
-					result.push_str(&text.unwrap()[last_end..m.start()]);
+					result.extend_from_slice(&text.unwrap()[last_end..m.start()]);
 
 					if sub.occurrence == 0 || count == sub.occurrence {
 						let replacement = sub.replacement.apply_captures(command, &caps)?;
-						result.push_str(&replacement);
+						result.extend_from_slice(replacement.as_bytes());
 						replaced = true;
 					} else {
 						// Not the target match — leave the match unchanged.
-						result.push_str(m.as_str());
+						result.extend_from_slice(m.as_str().as_bytes());
 					}
 
 					last_end = m.end();
@@ -8447,9 +8690,9 @@ fn substitute(
 
 	// Handle substitution success.
 	if replaced {
-		result.push_str(&text.unwrap()[last_end..]);
+		result.extend_from_slice(&text.unwrap()[last_end..]);
 
-		pattern.set_to_string(result, pattern.is_newline_terminated());
+		pattern.set_bytes(result, pattern.is_newline_terminated());
 
 		// Execute the pattern space as a shell command if the 'e' flag is set
 		if sub.execute {
