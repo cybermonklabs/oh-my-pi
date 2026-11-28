@@ -5699,5 +5699,70 @@ mod tests {
 			);
 		}
 	}
+
+	/// A pattern byte that is not UTF-8 (`$'\351'`) is that byte. In the C
+	/// locale every byte of a pattern is a character; in a UTF-8 locale such a
+	/// byte matches the same byte of a line, even one inside a character, no
+	/// character in a bracket expression, and the character of its value as a
+	/// range's end (without case, the characters whose upper case is in the
+	/// range); PCRE2 refuses it there. Beside a word assertion such a byte is
+	/// the character of its value (0xFF `ÿ`, a letter), and beside `-w`'s
+	/// edges no word character. Failure mode: `-e` refused the byte, and
+	/// elsewhere it was read as U+FFFD, which matched no line. Each
+	/// expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_pattern_byte_that_is_not_utf8_matches_as_gnu_in_a_utf8_locale() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("pf"), b"\xe9\n").unwrap();
+		let not_utf8: &[u8] = b"caf\xe9\nab\xffc\nok\nx\xc3(y\n\xff\xfe\n";
+		let utf8 = "caf\u{e9}\nabc\nna\u{ef}ve\n".as_bytes();
+		for (locale, args, stdin, expected) in [
+			("C", &[&b"-e"[..], b"\xe9"][..], not_utf8, (0, &b"caf\xe9\n"[..])),
+			("C", &[b"-f", b"pf"], not_utf8, (0, b"caf\xe9\n")),
+			("C", &[b"-o", b"[\xc3]"], utf8, (0, b"\xc3\n\xc3\n")),
+			("C", &[b"-P", b".\xff"], not_utf8, (0, b"ab\xffc\n")),
+			("C", &[b"-P", b"\\c\xe9"], not_utf8, (2, b"")),
+			("C.UTF-8", &[b"-a", b"-e", b"\xe9"], not_utf8, (0, b"caf\xe9\n")),
+			("C.UTF-8", &[b"-c", b"\xc3"], utf8, (0, b"2\n")),
+			("C.UTF-8", &[b"-o", b"[\xe9-\xff]"], utf8, (0, "\u{e9}\n\u{ef}\n".as_bytes())),
+			("C.UTF-8", &[b"-P", b"\xe9"], utf8, (2, b"")),
+			("C.UTF-8", &[b"-o", b"[\xc0-\xff]"], b"\xff\xc3\xa9\n", (0, "\u{e9}\n".as_bytes())),
+			(
+				"C.UTF-8",
+				&[b"-o", b"-e", b"[\xc0-\xff]", b"-e", br"\(k\)\1"],
+				b"\xff\xc3\xa9\n",
+				(0, "\u{e9}\n".as_bytes()),
+			),
+			("C.UTF-8", &[b"-ic", b"[^\xe0-\xe1]"], "\u{e1}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[_-\xe9]"], b"z\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-cx", b"a\\B\xff"], b"a\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cx", b"a\\>\xff"], b"a\xff\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-aox", b"a\\B\xff"], b"a\xff\n", (0, b"a\xff\n")),
+			("C.UTF-8", &[b"-aow", b"a\\|a\xff"], b"a\xff b\n", (0, b"a\xff\n")),
+			("C.UTF-8", &[b"-o", b"[^\xc0-\xff]"], b"\xc3\xa9\xffx\n", (0, b"x\n")),
+			(
+				"C.UTF-8",
+				&[b"-c", b"-e", b"^[[:alpha:]]", b"-e", b"\xe9x"],
+				b"\xc3\xa9\xff\n",
+				(0, b"1\n"),
+			),
+		] {
+			let argv: Vec<&OsStr> = std::iter::once(OsStr::new("grep"))
+				.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+				.collect();
+			let vars = [("LC_ALL", locale)];
+			let (code, out, err) = crate::host::run_extra_bytes(&argv, stdin, dir.path(), &vars).await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!(
+				(code, out.as_slice()),
+				expected,
+				"LC_ALL={locale} grep {shown:?}: {}",
+				String::from_utf8_lossy(&err)
+			);
+		}
+	}
 }
 
