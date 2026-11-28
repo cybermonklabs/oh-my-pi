@@ -366,12 +366,16 @@ mod ctrl_c_and_the_next_editor {
 	/// [`KEY`] after `^C` sees it echoed by obash and not by zsh. Measured from
 	/// the `^C` until the terminal has echo off again after it was seen on, or
 	/// until the next prompt is drawn with echo off (a window shorter than one
-	/// look).
+	/// look). Each shell runs [`TRIALS`] sessions and its shortest window
+	/// counts: a loaded machine lengthens some windows by chance, a shell that
+	/// holds the terminal lengthens every one.
 	#[test]
 	fn ctrl_c_gives_the_terminal_back_to_the_editor_within_zshs_time() {
+		/// Sessions per shell.
+		const TRIALS: usize = 3;
 		assert!(have_real_zsh(), "no real zsh to compare with");
 		let mut windows: Vec<Duration> = Vec::new();
-		let run = |pty: &mut Pty| -> io::Result<()> {
+		let mut run = |pty: &mut Pty| -> io::Result<()> {
 			start(pty)?;
 			let term = terminal_of(pty.pid())?;
 			let t0 = Instant::now();
@@ -397,19 +401,22 @@ mod ctrl_c_and_the_next_editor {
 			pty.write("echo $?\r")?;
 			pty.zle_sync(TIMEOUT)
 		};
-		let (ours, real) = match differential(spawn(false), spawn(true), run) {
-			Ok(s) => s,
-			Err(e) => panic!("pty session failed: {e}"),
-		};
-		assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
-		let (ours_w, zsh_w) = match windows.as_slice() {
-			[o, z] => (*o, *z),
-			w => panic!("two windows expected: {w:?}"),
-		};
-		eprintln!("window after ^C: obash {ours_w:?}, zsh {zsh_w:?}");
+		for _ in 0..TRIALS {
+			let (ours, real) = match differential(spawn(false), spawn(true), &mut run) {
+				Ok(s) => s,
+				Err(e) => panic!("pty session failed: {e}"),
+			};
+			assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
+		}
+		assert_eq!(windows.len(), 2 * TRIALS, "one window per session: {windows:?}");
+		// `differential` runs obash first, then zsh.
+		let shortest = |shell: usize| windows.iter().skip(shell).step_by(2).min().copied();
+		let (ours_w, zsh_w) = (shortest(0).unwrap(), shortest(1).unwrap());
+		eprintln!("windows after ^C (obash, zsh alternating): {windows:?}");
 		assert!(
 			ours_w <= zsh_w + KEY,
-			"obash gave the terminal back to its editor {ours_w:?} after ^C, zsh {zsh_w:?}"
+			"obash gave the terminal back to its editor {ours_w:?} after ^C at the soonest, zsh \
+			 {zsh_w:?}; every window: {windows:?}"
 		);
 	}
 
