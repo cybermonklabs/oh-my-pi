@@ -729,8 +729,10 @@ use crate::sed::{
 		Address, CaseConversion, Command, CommandData, ProcessingContext, RegexMode,
 		ReplacementPart, ReplacementTemplate, Substitution, Transliteration,
 	},
-	delimited_parser::{parse_byte_escape, parse_char_escape, parse_regex, parse_transliteration},
-	error_handling::{ScriptLocation, compilation_error, semantic_error},
+	delimited_parser::{
+		RegexSource, parse_byte_escape, parse_char_escape, parse_regex, parse_transliteration,
+	},
+	error_handling::{ScriptLocation, compilation_error, compilation_error_before, semantic_error},
 	fast_regex::Regex,
 	named_writer::NamedWriter,
 	script_char_provider::ScriptCharProvider,
@@ -739,8 +741,7 @@ use crate::sed::{
 
 const DEFAULT_OUTPUT_WIDTH: usize = 60;
 
-const ERR_ADDRESS_0_USAGE: &str =
-	"address 0 can only be used with ~step, a second regular expression, or a read command";
+const ERR_ADDRESS_0_USAGE: &str = "invalid usage of line address 0";
 const ERR_SANDBOX: &str = "command not allowed with --sandbox";
 
 const ERR_UNKNOWN_OPTION_TO_S: &str = "unknown option to 's'";
@@ -1019,6 +1020,13 @@ fn compile_sequence(
 		cmd_mut.code = line.current();
 		match (cmd_spec.handler)(lines, line, &mut cmd_mut, context)? {
 			CommandHandling::GetNext => {
+				// After a `!` with no address, a `#` starts a comment, as in GNU.
+				if n_addr == 0 && !line.eol() && line.current() == '#' {
+					while !line.eol() {
+						line.advance();
+					}
+					continue;
+				}
 				cmd_spec = get_verified_cmd_spec(lines, line, n_addr, context.posix)?;
 				cmd_mut.code = line.current();
 				(cmd_spec.handler)(lines, line, &mut cmd_mut, context)?;
@@ -1108,7 +1116,9 @@ fn compile_address_range(
 				0 // dummy, not used
 			};
 
+			// GNU refuses it once it has read the command's character.
 			if is_line0 && !matches!(addr2, Address::Re(_)) && !is_step_match {
+				line.eat_spaces();
 				return compilation_error(lines, line, ERR_ADDRESS_0_USAGE);
 			}
 
@@ -1193,7 +1203,13 @@ fn compile_address(
 				line.advance();
 			}
 
-			Ok(Address::Re(compile_regex(lines, line, &re, context, icase, false)?.map(Rc::new)))
+			// GNU compiles an address regex before reading the command after it.
+			if let Some(msg) = regex_error(&re, context, icase) {
+				return compilation_error_before(lines, line, msg);
+			}
+			let regex = compile_regex(&re.pattern, context, icase, false)
+				.or_else(|msg| compilation_error_before(lines, line, msg))?;
+			Ok(Address::Re(regex.map(Rc::new)))
 		},
 		'$' => {
 			line.advance();
@@ -1265,31 +1281,56 @@ fn parse_command_ending(
 
 // The BRE→ERE translation lives in `crate::bre`, shared with `grep`.
 
+/// The syntax error GNU's matcher reports first in `re`, where the parser
+/// found an invalid interval: an error of the pattern before it, such as a
+/// reversed range, else that one.
+fn regex_error(re: &RegexSource, context: &ProcessingContext, icase: bool) -> Option<&'static str> {
+	let error = re.error?;
+	let earlier = translate_regex(&re.pattern[..re.error_at], context, icase).err();
+	Some(earlier.map_or(error, crate::bre::BreError::message))
+}
+
+/// `pattern` in the engine's syntax where it differs: a BRE translated, an
+/// ERE as it is. A pattern the dialect cannot express fails as glibc does,
+/// so `sed 's/\{1,3\}/X/'` reports an invalid RE rather than substituting,
+/// and so does a range that runs backwards where the case matters.
+fn translate_regex(
+	pattern: &str,
+	context: &ProcessingContext,
+	icase: bool,
+) -> Result<Option<String>, crate::bre::BreError> {
+	if !icase {
+		crate::bre::check_ranges(pattern)?;
+	}
+	if context.regex_extended {
+		return Ok(None);
+	}
+	crate::bre::bre_to_ere(
+		pattern,
+		crate::bre::Backrefs::Supported,
+		crate::bre::LoneBrace::Invalid,
+		crate::bre::Haystack::Text,
+	)
+	.map(Some)
+}
+
 /// Compile the provided regular expression string into a corresponding engine.
 /// An empty pattern results in None, which means that the last RE employed
-/// at runtime will be used.
+/// at runtime will be used. The caller places an error in the script.
 fn compile_regex(
-	lines: &ScriptLineProvider,
-	line: &ScriptCharProvider,
 	pattern: &str,
 	context: &ProcessingContext,
 	icase: bool,
 	multiline: bool,
-) -> SedResult<Option<Regex>> {
+) -> Result<Option<Regex>, String> {
 	if pattern.is_empty() {
 		return Ok(None);
 	}
 
-	// Convert basic to extended regular expression if needed. A BRE the
-	// dialect cannot express is a compilation error, matching real sed:
-	// `sed 's/\{1,3\}/X/'` reports an invalid RE rather than substituting.
-	let translated = if context.regex_extended {
-		None
-	} else {
-		Some(translate_bre(lines, line, pattern, crate::bre::Haystack::Text)?)
-	};
+	let translated = translate_regex(pattern, context, icase)
+		.map_err(|e| format!("invalid regex '{pattern}': {}", e.message()))?;
 	let pattern = translated.as_deref().unwrap_or(pattern);
-	build_regex(lines, line, pattern, icase, multiline, context.utf8, context.null_data).map(Some)
+	build_regex(pattern, icase, multiline, context.utf8, context.null_data).map(Some)
 }
 
 /// The pattern of an `s` command with `M` as a `//` address that reuses it
@@ -1325,7 +1366,9 @@ fn compile_addr_regex(
 		return Ok(None);
 	}
 	let translated = translate_bre(lines, line, pattern, crate::bre::Haystack::Lines)?;
-	build_regex(lines, line, &translated, icase, true, context.utf8, false).map(Some)
+	build_regex(&translated, icase, true, context.utf8, false)
+		.map(Some)
+		.or_else(|msg| compilation_error(lines, line, msg))
 }
 
 /// Whether, in a UTF-8 locale, GNU sed reads a `//` address that reuses
@@ -1363,16 +1406,14 @@ fn translate_bre(
 
 /// Compile `pattern`, in the engine's syntax, with the `I` and `M` flags, and
 /// under -z (`null_data`); in a UTF-8 locale (`utf8`) `I` folds case as glibc
-/// does there.
+/// does there. The caller places an error in the script.
 fn build_regex(
-	lines: &ScriptLineProvider,
-	line: &ScriptCharProvider,
 	pattern: &str,
 	icase: bool,
 	multiline: bool,
 	utf8: bool,
 	null_data: bool,
-) -> SedResult<Regex> {
+) -> Result<Regex, String> {
 	let pattern = crate::bre::case_as_glibc(pattern.into(), icase && utf8);
 	// Under -z GNU sed searches an `M` regex in each NUL-ended line of the
 	// pattern space on its own (`Regex::Lines`): there `^` and `$` match only
@@ -1394,10 +1435,7 @@ fn build_regex(
 	};
 
 	// Compile into engine.
-	let compiled = Regex::new(&pattern).map_err(|e| {
-		compilation_error::<Regex>(lines, line, format!("invalid regex '{pattern}': {e}"))
-			.unwrap_err()
-	})?;
+	let compiled = Regex::new(&pattern).map_err(|e| format!("invalid regex '{pattern}': {e}"))?;
 
 	Ok(if nul_lines { Regex::Lines(Box::new(compiled)) } else { compiled })
 }
@@ -1560,13 +1598,13 @@ fn compile_subst_command(
 	} else {
 		RegexMode::Basic
 	};
-	let pattern = parse_regex(lines, line, regex_mode)?;
+	let parsed = parse_regex(lines, line, regex_mode)?;
 	let mut subst = Box::new(Substitution::default());
 
 	subst.replacement = compile_replacement(lines, line, context.posix)?;
 	compile_subst_flags(lines, line, &mut subst, context.posix, context.sandbox, &context.paths)?;
 
-	if pattern.is_empty() && (subst.ignore_case || subst.multiline) {
+	if parsed.pattern.is_empty() && (subst.ignore_case || subst.multiline) {
 		return compilation_error(
 			lines,
 			line,
@@ -1574,15 +1612,20 @@ fn compile_subst_command(
 		);
 	}
 
-	// Compile regex with now known modifier flags.
-	subst.regex = compile_regex(lines, line, &pattern, context, subst.ignore_case, subst.multiline)?
+	// Compile regex with now known modifier flags; GNU reports regex errors here.
+	if let Some(msg) = regex_error(&parsed, context, subst.ignore_case) {
+		return compilation_error(lines, line, msg);
+	}
+	subst.regex = compile_regex(&parsed.pattern, context, subst.ignore_case, subst.multiline)
+		.or_else(|msg| compilation_error(lines, line, msg))?
 		.map(Rc::new);
 	if subst.multiline
 		&& let Some(regex) = &subst.regex
 	{
 		subst.addr_regex =
-			compile_addr_regex(lines, line, &pattern, context, subst.ignore_case, regex)?.map(Rc::new);
-		subst.addr_utf8 = subst.addr_regex.is_some() && utf8_reads_as_s(&pattern);
+			compile_addr_regex(lines, line, &parsed.pattern, context, subst.ignore_case, regex)?
+				.map(Rc::new);
+		subst.addr_utf8 = subst.addr_regex.is_some() && utf8_reads_as_s(&parsed.pattern);
 	}
 
 	// Catch invalid group references at compile time, if possible.
@@ -1675,6 +1718,9 @@ pub fn compile_subst_flags(
 			},
 
 			'p' => {
+				if subst.print_flag {
+					return compilation_error(lines, line, "multiple `p' options to `s' command");
+				}
 				subst.print_flag = true;
 				line.advance();
 			},
@@ -1871,7 +1917,8 @@ fn compile_label_command(
 
 	if label.is_empty() {
 		if cmd.code == ':' {
-			return compilation_error(lines, line, "empty label");
+			// GNU puts back the character that ends the empty label.
+			return compilation_error_before(lines, line, "\":\" lacks a label");
 		}
 		cmd.data = CommandData::Label(None);
 	} else {
@@ -2123,7 +2170,7 @@ fn get_cmd_spec(
 		's' => Ok(CommandSpec { n_addr: 2, handler: compile_subst_command }),
 		'w' => Ok(CommandSpec { n_addr: 2, handler: compile_write_file_command }),
 		'y' => Ok(CommandSpec { n_addr: 2, handler: compile_trans_command }),
-		_ => compilation_error(lines, line, format!("invalid command code `{cmd_code}'")),
+		_ => compilation_error(lines, line, format!("unknown command: `{cmd_code}'")),
 	}
 }
 
@@ -2215,7 +2262,7 @@ mod tests {
 		let err = result.unwrap_err();
 		let msg = err.to_string();
 
-		assert!(msg.contains("test.sed:42:5: error: unexpected token"));
+		assert_eq!(msg, "file test.sed line 42: unexpected token");
 	}
 
 	#[test]
@@ -2232,7 +2279,7 @@ mod tests {
 		let err = result.unwrap_err();
 		let msg = err.to_string();
 
-		assert_eq!(msg, "input.txt:3:1: error: invalid command 'x'");
+		assert_eq!(msg, "file input.txt line 3: invalid command 'x'");
 	}
 
 	// get_verified_cmd_spec
@@ -2244,7 +2291,7 @@ mod tests {
 
 		assert!(result.is_err());
 		let msg = result.unwrap_err().to_string();
-		assert!(msg.contains("test.sed:1:1: error: command expected"));
+		assert_eq!(msg, "file test.sed line 1: command expected");
 	}
 
 	#[test]
@@ -2255,7 +2302,7 @@ mod tests {
 
 		assert!(result.is_err());
 		let msg = result.unwrap_err().to_string();
-		assert!(msg.contains("script.sed:2:1: error: invalid command code `@'"));
+		assert_eq!(msg, "file script.sed line 2: unknown command: `@'");
 	}
 
 	#[test]
@@ -2266,7 +2313,7 @@ mod tests {
 
 		assert!(result.is_err());
 		let msg = result.unwrap_err().to_string();
-		assert!(msg.contains("input.sed:3:1: error: command q expects up to 1 address(es), found 2"));
+		assert_eq!(msg, "file input.sed line 3: command q expects up to 1 address(es), found 2");
 	}
 
 	#[test]
@@ -2286,7 +2333,7 @@ mod tests {
 		let result = get_verified_cmd_spec(&lines, &line, 2, true);
 		assert!(result.is_err());
 		let msg = result.unwrap_err().to_string();
-		assert!(msg.contains("input.sed:1:1: error: command i expects up to 1 address(es), found 2"));
+		assert_eq!(msg, "file input.sed line 1: command i expects up to 1 address(es), found 2");
 	}
 
 	// parse_number
@@ -2318,14 +2365,9 @@ mod tests {
 	}
 
 	// compile_re
-	fn dummy_providers() -> (ScriptLineProvider, ScriptCharProvider) {
-		make_providers("dummy input")
-	}
-
 	#[test]
 	fn test_compile_re_basic() {
-		let (lines, chars) = dummy_providers();
-		let regex = compile_regex(&lines, &chars, "abc", &ctx(), false, false)
+		let regex = compile_regex("abc", &ctx(), false, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("abc")).unwrap());
@@ -2334,10 +2376,9 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_extended() {
-		let (lines, chars) = make_providers("acaa\nbbb\nccc");
 		let mut ctx = ctx();
 		ctx.regex_extended = true;
-		let regex = compile_regex(&lines, &chars, "cc{0,}", &ctx, false, false)
+		let regex = compile_regex("cc{0,}", &ctx, false, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -2352,8 +2393,7 @@ mod tests {
 		// REGRESSION: `s/^\+/X/` used to substitute at the start of EVERY
 		// line, because `\+` became `+` unconditionally and `^+` compiles as
 		// `(?:^)+`. Real sed changes only lines that begin with a plus.
-		let (lines, chars) = dummy_providers();
-		let regex = compile_regex(&lines, &chars, r"^\+", &ctx(), false, false)
+		let regex = compile_regex(r"^\+", &ctx(), false, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("+added")).unwrap());
@@ -2366,22 +2406,17 @@ mod tests {
 		// Real sed refuses this rather than substituting: emitting the
 		// operator would give `{1,3}` or, after an anchor, `^{1,3}` - which
 		// fancy-regex accepts and matches at every line start.
-		let (lines, chars) = dummy_providers();
 		for pattern in [r"\{1,3\}", r"^\{1,3\}"] {
-			let err = compile_regex(&lines, &chars, pattern, &ctx(), false, false)
+			let err = compile_regex(pattern, &ctx(), false, false)
 				.expect_err("a brace quantifier with no operand must not compile");
-			assert!(
-				err.to_string().contains("repetition-operator operand invalid"),
-				"{pattern}: {err}"
-			);
+			assert!(err.contains("repetition-operator operand invalid"), "{pattern}: {err}");
 		}
 	}
 
 	#[test]
 	fn test_compile_re_basic_caret_is_an_anchor_inside_a_group() {
 		// `\(^a\)` anchors in a BRE; escaping the caret matched nothing.
-		let (lines, chars) = dummy_providers();
-		let regex = compile_regex(&lines, &chars, r"\(^alpha\)", &ctx(), false, false)
+		let regex = compile_regex(r"\(^alpha\)", &ctx(), false, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("alpha")).unwrap());
@@ -2390,8 +2425,7 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_case_insensitive() {
-		let (lines, chars) = dummy_providers();
-		let regex = compile_regex(&lines, &chars, "abc", &ctx(), true, false)
+		let regex = compile_regex("abc", &ctx(), true, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("abc")).unwrap());
@@ -2401,15 +2435,13 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_invalid() {
-		let (lines, chars) = dummy_providers();
-		let result = compile_regex(&lines, &chars, "a[d", &ctx(), false, false);
+		let result = compile_regex("a[d", &ctx(), false, false);
 		assert!(result.is_err()); // Should fail due to open bracketed expression
 	}
 
 	#[test]
 	fn test_compile_re_multiline_start() {
-		let (lines, chars) = dummy_providers();
-		let regex = compile_regex(&lines, &chars, "^bar", &ctx(), false, true)
+		let regex = compile_regex("^bar", &ctx(), false, true)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -2421,8 +2453,7 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_multiline_end() {
-		let (lines, chars) = dummy_providers();
-		let regex = compile_regex(&lines, &chars, "foo$", &ctx(), false, true)
+		let regex = compile_regex("foo$", &ctx(), false, true)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -3333,7 +3364,7 @@ mod tests {
 
 		cmd.code = ':';
 		let err = compile_label_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap_err();
-		assert!(err.to_string().contains("empty label"));
+		assert!(err.to_string().contains("\":\" lacks a label"));
 	}
 
 	#[test]
@@ -4181,8 +4212,21 @@ fn scan_delimiter(lines: &ScriptLineProvider, line: &mut ScriptCharProvider) -> 
 	Ok(delimiter)
 }
 
+/// A delimited regular expression as parsed from the script.
+#[derive(Debug)]
+pub struct RegexSource {
+	/// The pattern, with sed's character escapes decoded.
+	pub pattern:  String,
+	/// An invalid interval; GNU reports it only once the whole command is
+	/// read.
+	pub error:    Option<&'static str>,
+	/// The bytes of `pattern` before `error`, where an earlier error of the
+	/// pattern would come first (see `compiler::regex_error`).
+	pub error_at: usize,
+}
+
 /// Parse the regular expression delimited by the current line
-/// character and return it as a string.
+/// character and return it.
 /// On return, the line is on the closing delimiter.
 /// In Basic mode, quantifiers like {m,n} must be escaped (\{m,n\}).
 /// In Extended mode, quantifiers like {m,n} don't require escaping.
@@ -4190,9 +4234,11 @@ pub fn parse_regex(
 	lines: &ScriptLineProvider,
 	line: &mut ScriptCharProvider,
 	regex_mode: RegexMode,
-) -> SedResult<String> {
+) -> SedResult<RegexSource> {
 	let delimiter = scan_delimiter(lines, line)?;
 	let mut result = String::new();
+	let mut error = None;
+	let mut error_at = 0;
 	while !line.eol() {
 		match line.current() {
 			'[' if delimiter != '[' => {
@@ -4212,11 +4258,20 @@ pub fn parse_regex(
 					continue;
 				}
 				if line.current() == '{' && matches!(regex_mode, RegexMode::Basic) {
-					validate_quantifier_structure(lines, line, delimiter, RegexMode::Basic)?;
-					let quantifier = validate_quantifier_numbers(lines, line)?;
-					result.push('\\');
-					result.push('{');
-					result.push_str(&quantifier);
+					match validate_quantifier_structure(line, delimiter, RegexMode::Basic)
+						.and_then(|()| validate_quantifier_numbers(line))
+					{
+						Ok(quantifier) => {
+							result.push('\\');
+							result.push('{');
+							result.push_str(&quantifier);
+						},
+						Err(msg) => {
+							if error.is_none() {
+								(error, error_at) = (Some(msg), result.len());
+							}
+						},
+					}
 					continue;
 				}
 				if line.current() == '}' {
@@ -4262,10 +4317,19 @@ pub fn parse_regex(
 				continue;
 			},
 			'{' if delimiter != '{' && matches!(regex_mode, RegexMode::Extended) => {
-				validate_quantifier_structure(lines, line, delimiter, RegexMode::Extended)?;
-				let quantifier = validate_quantifier_numbers(lines, line)?;
-				result.push('{');
-				result.push_str(&quantifier);
+				match validate_quantifier_structure(line, delimiter, RegexMode::Extended)
+					.and_then(|()| validate_quantifier_numbers(line))
+				{
+					Ok(quantifier) => {
+						result.push('{');
+						result.push_str(&quantifier);
+					},
+					Err(msg) => {
+						if error.is_none() {
+							(error, error_at) = (Some(msg), result.len());
+						}
+					},
+				}
 				continue;
 			},
 			'}' if delimiter != '}' => {
@@ -4274,7 +4338,7 @@ pub fn parse_regex(
 				continue;
 			},
 
-			c if c == delimiter => return Ok(result),
+			c if c == delimiter => return Ok(RegexSource { pattern: result, error, error_at }),
 			c => result.push(c),
 		}
 		line.advance();
@@ -4283,12 +4347,12 @@ pub fn parse_regex(
 }
 
 // Check for closing brace and the structure/content.
+// On failure the line is left where scanning stopped.
 fn validate_quantifier_structure(
-	lines: &ScriptLineProvider,
 	line: &mut ScriptCharProvider,
 	delimiter: char,
 	regex_mode: RegexMode,
-) -> SedResult<()> {
+) -> Result<(), &'static str> {
 	let invalid_content_error_msg = "Invalid content of \\{\\}";
 	let mut found_closing_brace = false;
 	let mut seen_comma = false;
@@ -4351,11 +4415,11 @@ fn validate_quantifier_structure(
 	}
 
 	if !found_closing_brace {
-		return compilation_error(lines, line, "Unmatched \\{");
+		return Err("Unmatched \\{");
 	}
 
 	if invalid_content_detected {
-		return compilation_error(lines, line, invalid_content_error_msg);
+		return Err(invalid_content_error_msg);
 	}
 
 	line.set_position(initial_pos);
@@ -4366,23 +4430,16 @@ fn validate_quantifier_structure(
 // `validate_quantifier_structure` guarantees the run contains only ASCII
 // digits, so the sole failure mode is a value exceeding what fits, which sed
 // reports as "Regular expression too big" (same as exceeding RE_DUP_MAX).
-fn parse_quantifier_bound(
-	lines: &ScriptLineProvider,
-	line: &mut ScriptCharProvider,
-	digits: &str,
-) -> SedResult<usize> {
+fn parse_quantifier_bound(digits: &str) -> Result<usize, &'static str> {
 	match digits.parse::<usize>() {
 		Ok(val) if val <= RE_DUP_MAX => Ok(val),
-		_ => compilation_error(lines, line, "Regular expression too big"),
+		_ => Err("Regular expression too big"),
 	}
 }
 
 // Performs validations on m and/or n values of the quantifier
 // and returns the valid content as a string (without braces).
-fn validate_quantifier_numbers(
-	lines: &ScriptLineProvider,
-	line: &mut ScriptCharProvider,
-) -> SedResult<String> {
+fn validate_quantifier_numbers(line: &mut ScriptCharProvider) -> Result<String, &'static str> {
 	line.advance(); // Skip the opening brace.
 
 	// Collect m. It may be empty for the {,n} and {,} forms, which mean {0,n}
@@ -4405,22 +4462,14 @@ fn validate_quantifier_numbers(
 	}
 
 	// An absent m defaults to 0; both m and n are bounded by RE_DUP_MAX.
-	let m_val = if m.is_empty() {
-		0
-	} else {
-		parse_quantifier_bound(lines, line, &m)?
-	};
-	let n_val = if n.is_empty() {
-		None
-	} else {
-		Some(parse_quantifier_bound(lines, line, &n)?)
-	};
+	let m_val = if m.is_empty() { 0 } else { parse_quantifier_bound(&m)? };
+	let n_val = if n.is_empty() { None } else { Some(parse_quantifier_bound(&n)?) };
 
 	// Validate m <= n if both present.
 	if let Some(n_val) = n_val
 		&& m_val > n_val
 	{
-		return compilation_error(lines, line, "Invalid content of \\{\\}");
+		return Err("Invalid content of \\{\\}");
 	}
 
 	// Rebuild the validated content (without braces), defaulting an absent m
@@ -4835,7 +4884,7 @@ mod tests {
 	fn test_simple_regex() {
 		let (lines, mut line) = make_providers("/abc/");
 		let parsed = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap();
-		assert_eq!(parsed, "abc");
+		assert_eq!(parsed.pattern, "abc");
 		assert_eq!(line.current(), '/');
 	}
 
@@ -4843,7 +4892,7 @@ mod tests {
 	fn test_regex_with_escaped_delimiter() {
 		let (lines, mut line) = make_providers("/ab\\/c/");
 		let parsed = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap();
-		assert_eq!(parsed, "ab/c");
+		assert_eq!(parsed.pattern, "ab/c");
 		assert_eq!(line.current(), '/');
 	}
 
@@ -4851,7 +4900,7 @@ mod tests {
 	fn test_regex_with_capture() {
 		let (lines, mut line) = make_providers(r"/\(.\)/c/");
 		let parsed = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap();
-		assert_eq!(parsed, r"\(.\)");
+		assert_eq!(parsed.pattern, r"\(.\)");
 		assert_eq!(line.current(), '/');
 	}
 
@@ -4859,7 +4908,7 @@ mod tests {
 	fn test_regex_with_escape_sequence() {
 		let (lines, mut line) = make_providers("/ab\\n/");
 		let parsed = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap();
-		assert_eq!(parsed, "ab\n");
+		assert_eq!(parsed.pattern, "ab\n");
 		assert_eq!(line.current(), '/');
 	}
 
@@ -4867,72 +4916,73 @@ mod tests {
 	fn test_basic_regex_quantifier() {
 		let (lines, mut line) = make_providers("/a\\{2,3\\}/p");
 		let parsed = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap();
-		assert_eq!(parsed, "a\\{2,3\\}");
+		assert_eq!(parsed.pattern, "a\\{2,3\\}");
 		assert_eq!(line.current(), '/');
 	}
 
 	#[test]
 	fn test_basic_regex_with_unmatched_brace_quantifier() {
+		// GNU reports an interval's error once the whole command is read.
 		let (lines, mut line) = make_providers("/a\\{2,3/p");
-		let err = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap_err();
-		assert!(err.to_string().contains("Unmatched \\{"));
+		let err = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap().error.unwrap();
+		assert!(err.contains("Unmatched \\{"));
 	}
 
 	#[test]
 	fn test_basic_regex_with_invalid_content() {
 		let (lines, mut line) = make_providers("/a\\{2d,3\\}/p");
-		let err = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let err = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap().error.unwrap();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	#[test]
 	fn test_extended_regex_quantifier() {
 		let (lines, mut line) = make_providers("/a{2,3}/p");
 		let parsed = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap();
-		assert_eq!(parsed, "a{2,3}");
+		assert_eq!(parsed.pattern, "a{2,3}");
 		assert_eq!(line.current(), '/');
 	}
 
 	#[test]
 	fn test_extended_regex_with_unmatched_brace_quantifier() {
 		let (lines, mut line) = make_providers("/a{2,3/p");
-		let err = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap_err();
-		assert!(err.to_string().contains("Unmatched \\{"));
+		let err = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap().error.unwrap();
+		assert!(err.contains("Unmatched \\{"));
 	}
 
 	#[test]
 	fn test_extended_regex_with_empty_quantifier() {
 		let (lines, mut line) = make_providers("/a{}/p");
-		let err = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let err = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap().error.unwrap();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	#[test]
 	fn test_extended_regex_with_whitespace_quantifier() {
 		let (lines, mut line) = make_providers("/a{}/p");
-		let err = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let err = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap().error.unwrap();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	#[test]
 	fn test_extended_regex_with_invalid_m() {
 		let (lines, mut line) = make_providers("/a{2d,3}/p");
-		let err = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let err = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap().error.unwrap();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	#[test]
 	fn test_extended_regex_with_invalid_n() {
 		let (lines, mut line) = make_providers("/a{2,-3}/p");
-		let err = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let err = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap().error.unwrap();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	#[test]
 	fn test_extended_regex_with_m_gt_n() {
 		let (lines, mut line) = make_providers("/a{3,2}/p");
-		let err = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let err = parse_regex(&lines, &mut line, RegexMode::Extended).unwrap().error.unwrap();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	#[test]
@@ -4963,7 +5013,7 @@ mod tests {
 	fn test_regex_with_character_class() {
 		let (lines, mut line) = make_providers("/[a-z]/");
 		let parsed = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap();
-		assert_eq!(parsed, "[a-z]");
+		assert_eq!(parsed.pattern, "[a-z]");
 		assert_eq!(line.current(), '/');
 	}
 
@@ -4971,7 +5021,7 @@ mod tests {
 	fn test_regex_with_bracket_delimiter() {
 		let (lines, mut line) = make_providers("[abc[");
 		let parsed = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap();
-		assert_eq!(parsed, "abc");
+		assert_eq!(parsed.pattern, "abc");
 		assert_eq!(line.current(), '[');
 	}
 
@@ -4979,7 +5029,7 @@ mod tests {
 	fn test_bracket_regex_with_bracket_delimiter() {
 		let (lines, mut line) = make_providers("[a\\[0-9]bc[");
 		let parsed = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap();
-		assert_eq!(parsed, "a[0-9]bc");
+		assert_eq!(parsed.pattern, "a[0-9]bc");
 		assert_eq!(line.current(), '[');
 	}
 
@@ -4987,7 +5037,7 @@ mod tests {
 	fn test_regex_with_escaped_bracket_in_character_class() {
 		let (lines, mut line) = make_providers("/[a\\]z]/");
 		let parsed = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap();
-		assert_eq!(parsed, "[a\\]z]");
+		assert_eq!(parsed.pattern, "[a\\]z]");
 		assert_eq!(line.current(), '/');
 	}
 
@@ -4995,7 +5045,7 @@ mod tests {
 	fn test_regex_with_delimiter_inside_character_class() {
 		let (lines, mut line) = make_providers("/[a/c]/");
 		let parsed = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap();
-		assert_eq!(parsed, "[a/c]");
+		assert_eq!(parsed.pattern, "[a/c]");
 		assert_eq!(line.current(), '/');
 	}
 
@@ -5003,7 +5053,7 @@ mod tests {
 	fn test_regex_with_escaped_paren_and_backslash() {
 		let (lines, mut line) = make_providers("/\\(\\\\/");
 		let parsed = parse_regex(&lines, &mut line, RegexMode::Basic).unwrap();
-		assert_eq!(parsed, "\\(\\\\");
+		assert_eq!(parsed.pattern, "\\(\\\\");
 		assert_eq!(line.current(), '/');
 	}
 
@@ -5011,152 +5061,144 @@ mod tests {
 	//BRE tests
 	#[test]
 	fn test_validate_quantifier_structure_bre_valid() {
-		let (lines, mut line) = make_providers("{2,3\\}");
-		validate_quantifier_structure(&lines, &mut line, '/', RegexMode::Basic).unwrap();
+		let mut line = ScriptCharProvider::new("{2,3\\}");
+		validate_quantifier_structure(&mut line, '/', RegexMode::Basic).unwrap();
 		assert_eq!(line.current(), '{'); // Line should be back on the opening brace
 	}
 
 	#[test]
 	fn test_validate_quantifier_structure_bre_with_unmatched_brace() {
-		let (lines, mut line) = make_providers("{2,3");
-		let err =
-			validate_quantifier_structure(&lines, &mut line, '/', RegexMode::Basic).unwrap_err();
-		assert!(err.to_string().contains("Unmatched \\{"));
+		let mut line = ScriptCharProvider::new("{2,3");
+		let err = validate_quantifier_structure(&mut line, '/', RegexMode::Basic).unwrap_err();
+		assert!(err.contains("Unmatched \\{"));
 	}
 
 	#[test]
 	fn test_validate_quantifier_structure_bre_with_empty_content() {
-		let (lines, mut line) = make_providers("{\\}");
-		let err =
-			validate_quantifier_structure(&lines, &mut line, '/', RegexMode::Basic).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let mut line = ScriptCharProvider::new("{\\}");
+		let err = validate_quantifier_structure(&mut line, '/', RegexMode::Basic).unwrap_err();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	#[test]
 	fn test_validate_quantifier_structure_bre_with_invalid_char() {
-		let (lines, mut line) = make_providers("{2d,3\\}");
-		let err =
-			validate_quantifier_structure(&lines, &mut line, '/', RegexMode::Basic).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let mut line = ScriptCharProvider::new("{2d,3\\}");
+		let err = validate_quantifier_structure(&mut line, '/', RegexMode::Basic).unwrap_err();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	#[test]
 	fn test_validate_quantifier_structure_bre_with_double_comma() {
-		let (lines, mut line) = make_providers("{2,3,\\}");
-		let err =
-			validate_quantifier_structure(&lines, &mut line, '/', RegexMode::Basic).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let mut line = ScriptCharProvider::new("{2,3,\\}");
+		let err = validate_quantifier_structure(&mut line, '/', RegexMode::Basic).unwrap_err();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	// ERE tests
 	#[test]
 	fn test_validate_quantifier_structure_ere_valid() {
-		let (lines, mut line) = make_providers("{2,3}");
-		validate_quantifier_structure(&lines, &mut line, '/', RegexMode::Extended).unwrap();
+		let mut line = ScriptCharProvider::new("{2,3}");
+		validate_quantifier_structure(&mut line, '/', RegexMode::Extended).unwrap();
 		assert_eq!(line.current(), '{'); // Line should be back on the opening brace
 	}
 
 	#[test]
 	fn test_validate_quantifier_structure_ere_with_unmatched_brace() {
-		let (lines, mut line) = make_providers("{2,3");
-		let err =
-			validate_quantifier_structure(&lines, &mut line, '/', RegexMode::Extended).unwrap_err();
-		assert!(err.to_string().contains("Unmatched \\{"));
+		let mut line = ScriptCharProvider::new("{2,3");
+		let err = validate_quantifier_structure(&mut line, '/', RegexMode::Extended).unwrap_err();
+		assert!(err.contains("Unmatched \\{"));
 	}
 
 	#[test]
 	fn test_validate_quantifier_structure_ere_with_empty_content() {
-		let (lines, mut line) = make_providers("{}");
-		let err =
-			validate_quantifier_structure(&lines, &mut line, '/', RegexMode::Extended).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let mut line = ScriptCharProvider::new("{}");
+		let err = validate_quantifier_structure(&mut line, '/', RegexMode::Extended).unwrap_err();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	#[test]
 	fn test_validate_quantifier_structure_ere_with_invalid_char() {
-		let (lines, mut line) = make_providers("{2d,3}");
-		let err =
-			validate_quantifier_structure(&lines, &mut line, '/', RegexMode::Extended).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let mut line = ScriptCharProvider::new("{2d,3}");
+		let err = validate_quantifier_structure(&mut line, '/', RegexMode::Extended).unwrap_err();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	#[test]
 	fn test_validate_quantifier_structure_ere_with_double_comma() {
-		let (lines, mut line) = make_providers("{2,3,}");
-		let err =
-			validate_quantifier_structure(&lines, &mut line, '/', RegexMode::Extended).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let mut line = ScriptCharProvider::new("{2,3,}");
+		let err = validate_quantifier_structure(&mut line, '/', RegexMode::Extended).unwrap_err();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	// validate_quantifier_numbers
 	#[test]
 	fn test_validate_quantifier_numbers_with_m() {
-		let (lines, mut line) = make_providers("{2}");
-		let result = validate_quantifier_numbers(&lines, &mut line).unwrap();
+		let mut line = ScriptCharProvider::new("{2}");
+		let result = validate_quantifier_numbers(&mut line).unwrap();
 		assert_eq!(result, "2");
 		assert_eq!(line.current(), '}');
 	}
 
 	#[test]
 	fn test_validate_quantifier_numbers_with_single_comma() {
-		let (lines, mut line) = make_providers("{,}");
-		let result = validate_quantifier_numbers(&lines, &mut line).unwrap();
+		let mut line = ScriptCharProvider::new("{,}");
+		let result = validate_quantifier_numbers(&mut line).unwrap();
 		assert_eq!(result, "0,");
 		assert_eq!(line.current(), '}');
 	}
 
 	#[test]
 	fn test_validate_quantifier_numbers_with_comma_n() {
-		let (lines, mut line) = make_providers("{,3}");
-		let result = validate_quantifier_numbers(&lines, &mut line).unwrap();
+		let mut line = ScriptCharProvider::new("{,3}");
+		let result = validate_quantifier_numbers(&mut line).unwrap();
 		assert_eq!(result, "0,3");
 		assert_eq!(line.current(), '}');
 	}
 
 	#[test]
 	fn test_validate_quantifier_numbers_valid() {
-		let (lines, mut line) = make_providers("{2,3}");
-		let result = validate_quantifier_numbers(&lines, &mut line).unwrap();
+		let mut line = ScriptCharProvider::new("{2,3}");
+		let result = validate_quantifier_numbers(&mut line).unwrap();
 		assert_eq!(result, "2,3");
 		assert_eq!(line.current(), '}');
 	}
 
 	#[test]
 	fn test_validate_quantifier_numbers_with_m_too_big() {
-		let (lines, mut line) = make_providers("{32768}");
-		let err = validate_quantifier_numbers(&lines, &mut line).unwrap_err();
-		assert!(err.to_string().contains("Regular expression too big"));
+		let mut line = ScriptCharProvider::new("{32768}");
+		let err = validate_quantifier_numbers(&mut line).unwrap_err();
+		assert!(err.contains("Regular expression too big"));
 	}
 
 	#[test]
 	fn test_validate_quantifier_numbers_with_n_too_big() {
-		let (lines, mut line) = make_providers("{2,32768}");
-		let err = validate_quantifier_numbers(&lines, &mut line).unwrap_err();
-		assert!(err.to_string().contains("Regular expression too big"));
+		let mut line = ScriptCharProvider::new("{2,32768}");
+		let err = validate_quantifier_numbers(&mut line).unwrap_err();
+		assert!(err.contains("Regular expression too big"));
 	}
 
 	#[test]
 	fn test_validate_quantifier_numbers_with_m_gt_n() {
-		let (lines, mut line) = make_providers("{3,2}");
-		let err = validate_quantifier_numbers(&lines, &mut line).unwrap_err();
-		assert!(err.to_string().contains("Invalid content of \\{\\}"));
+		let mut line = ScriptCharProvider::new("{3,2}");
+		let err = validate_quantifier_numbers(&mut line).unwrap_err();
+		assert!(err.contains("Invalid content of \\{\\}"));
 	}
 
 	#[test]
 	fn test_validate_quantifier_numbers_with_leading_comma_n_too_big() {
 		// The {,n} form must bound n by RE_DUP_MAX just like {m,n}.
-		let (lines, mut line) = make_providers("{,32768}");
-		let err = validate_quantifier_numbers(&lines, &mut line).unwrap_err();
-		assert!(err.to_string().contains("Regular expression too big"));
+		let mut line = ScriptCharProvider::new("{,32768}");
+		let err = validate_quantifier_numbers(&mut line).unwrap_err();
+		assert!(err.contains("Regular expression too big"));
 	}
 
 	#[test]
 	fn test_validate_quantifier_numbers_with_overflowing_m() {
 		// A digit run too large for usize is reported as too big, not as
 		// invalid content.
-		let (lines, mut line) = make_providers("{99999999999999999999999}");
-		let err = validate_quantifier_numbers(&lines, &mut line).unwrap_err();
-		assert!(err.to_string().contains("Regular expression too big"));
+		let mut line = ScriptCharProvider::new("{99999999999999999999999}");
+		let err = validate_quantifier_numbers(&mut line).unwrap_err();
+		assert!(err.contains("Regular expression too big"));
 	}
 
 	// parse_transliteration
@@ -5221,6 +5263,7 @@ pub mod error_handling {
 
 use std::{fmt, io, rc::Rc};
 
+use crate::host::strip_errno;
 use crate::sed::{
 	command::ProcessingContext, script_char_provider::ScriptCharProvider,
 	script_line_provider::ScriptLineProvider,
@@ -5229,25 +5272,45 @@ use crate::sed::{
 /// Error reported while compiling or executing a sed program.
 #[derive(Debug)]
 pub struct SedError {
-	code: i32,
-	message: String,
+	code:    i32,
+	/// The message as GNU writes it: a script file's name is its bytes.
+	message: Vec<u8>,
 }
 
 impl SedError {
 	/// Creates an error carrying sed's observable exit status.
 	pub fn new(code: i32, message: impl ToString) -> Self {
-		Self { code, message: message.to_string() }
+		Self { code, message: message.to_string().into_bytes() }
+	}
+
+	/// An error GNU places in the script: `place` (`-e expression #1, char
+	/// 3` or `file F line 2`), then `message`.
+	pub fn placed(code: i32, place: &[u8], message: impl fmt::Display) -> Self {
+		let mut bytes = place.to_vec();
+		bytes.extend_from_slice(format!(": {message}").as_bytes());
+		Self { code, message: bytes }
+	}
+
+	/// A file that failed as GNU sed reports it, `couldn't write 4 items to
+	/// stdout: No space left on device`, with its exit status, 4.
+	pub fn failed(what: impl fmt::Display, error: &io::Error) -> Self {
+		Self::new(4, format!("{what}: {}", strip_errno(error)))
 	}
 
 	/// Returns the exit status associated with this failure.
 	pub const fn code(&self) -> i32 {
 		self.code
 	}
+
+	/// The message as GNU writes it.
+	pub fn bytes(&self) -> &[u8] {
+		&self.message
+	}
 }
 
 impl fmt::Display for SedError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.write_str(&self.message)
+		f.write_str(&String::from_utf8_lossy(&self.message))
 	}
 }
 
@@ -5255,7 +5318,8 @@ impl std::error::Error for SedError {}
 
 impl From<io::Error> for SedError {
 	fn from(error: io::Error) -> Self {
-		Self::new(2, error)
+		// An output that failed already holds GNU's text and status.
+		error.downcast::<Self>().unwrap_or_else(|error| Self::new(2, error))
 	}
 }
 
@@ -5298,6 +5362,34 @@ impl<T> IoContext<T> for io::Result<T> {
 	}
 }
 
+/// Where a script piece came from, as GNU sed names it in its errors.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScriptOrigin {
+	/// The Nth string expression; the script operand is #1.
+	Expression(usize),
+	/// A `-f` script file, its name as given on the command line (bytes),
+	/// and a line in it.
+	File(Rc<[u8]>, usize),
+}
+
+impl Default for ScriptOrigin {
+	fn default() -> Self {
+		Self::Expression(1)
+	}
+}
+
+impl ScriptOrigin {
+	/// GNU's `-e expression #N, char M` or `file F line L` place; `offset` is M.
+	pub fn describe(&self, offset: usize) -> Vec<u8> {
+		match self {
+			Self::Expression(number) => format!("-e expression #{number}, char {offset}").into_bytes(),
+			Self::File(name, line) => {
+				[b"file ".as_slice(), &name[..], format!(" line {line}").as_bytes()].concat()
+			},
+		}
+	}
+}
+
 #[derive(Clone, Debug)]
 /// The location in a script where a command is defined.
 pub struct ScriptLocation {
@@ -5323,19 +5415,34 @@ impl ScriptLocation {
 	}
 }
 
-/// Fails with a compile error at the provider location.
+/// Fails with a compile error found after reading the current character, in
+/// GNU's format.
 pub fn compilation_error<T>(
 	lines: &ScriptLineProvider,
 	line: &ScriptCharProvider,
 	msg: impl ToString,
 ) -> SedResult<T> {
-	Err(SedError::new(
-		1,
-		format!(
-			"{}:{}:{}: error: {}",
-			lines.get_input_name(), lines.get_line_number(), line.get_pos() + 1, msg.to_string()
-		),
-	))
+	located_compilation_error(lines, line, true, msg)
+}
+
+/// Fails with a compile error found before reading the current character, in
+/// GNU's format.
+pub fn compilation_error_before<T>(
+	lines: &ScriptLineProvider,
+	line: &ScriptCharProvider,
+	msg: impl ToString,
+) -> SedResult<T> {
+	located_compilation_error(lines, line, false, msg)
+}
+
+fn located_compilation_error<T>(
+	lines: &ScriptLineProvider,
+	line: &ScriptCharProvider,
+	consumed: bool,
+	msg: impl ToString,
+) -> SedResult<T> {
+	let place = lines.origin().describe(lines.char_offset(line, consumed));
+	Err(SedError::placed(1, &place, msg.to_string()))
 }
 
 fn location_error<T>(location: &ScriptLocation, msg: impl ToString, code: i32) -> SedResult<T> {
@@ -5863,8 +5970,70 @@ pub struct OutputBuffer {
 	pending_newline:   bool,
 	/// The byte written where a line ends: NUL under -z, else the newline
 	separator:         u8,
+	/// For sed's stdout: where GNU sed's writes would have failed.
+	stdio:             Option<Stdio>,
 	#[cfg(test)]
 	low_level_flushes: usize, // Number of system call flushes
+}
+
+/// The size of glibc's stdio buffer, where GNU sed's writes of its output
+/// and `w` files fail.
+pub const STDIO_BUFFER: usize = 4096;
+
+/// GNU sed's stdout as glibc buffers it: [`STDIO_BUFFER`] bytes, flushed by
+/// a write that does not fit. The builtin may write sooner (a line at a time
+/// to a pipe or a device), so a failure waits for the write that would have
+/// flushed GNU's buffer (`couldn't write 4 items to stdout`), or for the last
+/// flush (`couldn't flush stdout`).
+#[derive(Default)]
+struct Stdio {
+	/// Bytes in GNU's buffer.
+	pending: usize,
+	/// The first write or flush that failed.
+	failure: Option<io::Error>,
+}
+
+impl Stdio {
+	/// Keeps the first failure of a write or a flush.
+	fn keep(&mut self, result: io::Result<()>) {
+		if let Err(error) = result
+			&& self.failure.is_none()
+		{
+			self.failure = Some(error);
+		}
+	}
+
+	/// Counts a write of `len` bytes that gave `result`, and fails where it
+	/// flushes GNU's buffer after a failure.
+	fn wrote(&mut self, len: usize, result: io::Result<()>) -> io::Result<()> {
+		self.keep(result);
+		self.pending += len;
+		if self.pending <= STDIO_BUFFER {
+			return Ok(());
+		}
+		// The buffer is filled and flushed, and whole blocks past it written.
+		self.pending %= STDIO_BUFFER;
+		match self.failure.take() {
+			Some(error) => Err(failed(format_args!("couldn't write {len} items to stdout"), &error)),
+			None => Ok(()),
+		}
+	}
+
+	/// The last flush, which gave `result`: fails with any failure kept.
+	fn flushed(&mut self, result: io::Result<()>) -> io::Result<()> {
+		self.keep(result);
+		self.pending = 0;
+		match self.failure.take() {
+			Some(error) => Err(failed("couldn't flush stdout", &error)),
+			None => Ok(()),
+		}
+	}
+}
+
+/// An output that failed, with GNU sed's text and status (see
+/// [`SedError::failed`]).
+fn failed(what: impl std::fmt::Display, error: &io::Error) -> io::Error {
+	io::Error::other(SedError::failed(what, error))
 }
 
 /// Threshold above which a coalesced snapshot flush counts as a low-level flush
@@ -5880,22 +6049,43 @@ const MIN_DIRECT_WRITE: usize = 4 * 1024;
 const MAX_PENDING_WRITE_NON_FILE: usize = 64 * 1024;
 
 impl OutputBuffer {
-	#[cfg(not(unix))]
+	/// Create buffered output.
 	pub fn new(w: Box<dyn OutputWrite + 'static>, line_buffered: bool) -> Self {
+		Self::buffered(BufWriter::new(w), line_buffered, None)
+	}
+
+	/// Sed's stdout, buffered as glibc buffers GNU sed's, which fails where
+	/// GNU sed's would (see [`Stdio`]).
+	pub fn stdout(w: Box<dyn OutputWrite + 'static>, line_buffered: bool) -> Self {
+		let out = BufWriter::with_capacity(STDIO_BUFFER, w);
+		Self::buffered(out, line_buffered, Some(Stdio::default()))
+	}
+
+	#[cfg(not(unix))]
+	fn buffered(
+		out: BufWriter<Box<dyn OutputWrite + 'static>>,
+		line_buffered: bool,
+		stdio: Option<Stdio>,
+	) -> Self {
 		Self {
-			out: BufWriter::new(w),
+			out,
 			line_buffered,
 			pending_newline: false,
 			separator: b'\n',
+			stdio,
 			#[cfg(test)]
 			low_level_flushes: 0,
 		}
 	}
 
 	#[cfg(unix)]
-	pub fn new(w: Box<dyn OutputWrite + 'static>, line_buffered: bool) -> Self {
+	fn buffered(
+		out: BufWriter<Box<dyn OutputWrite + 'static>>,
+		line_buffered: bool,
+		stdio: Option<Stdio>,
+	) -> Self {
 		Self {
-			out: BufWriter::new(w),
+			out,
 			line_buffered,
 			max_pending_write: if line_buffered {
 				MAX_PENDING_WRITE_NON_FILE
@@ -5905,8 +6095,60 @@ impl OutputBuffer {
 			slice_chunk: None,
 			pending_newline: false,
 			separator: b'\n',
+			stdio,
 			#[cfg(test)]
 			low_level_flushes: 0,
+		}
+	}
+
+	/// Writes `item`, one of GNU sed's writes. On stdout a failure waits for
+	/// the write GNU's buffer would have met it at (see [`Stdio`]).
+	fn put(&mut self, item: &[u8]) -> io::Result<()> {
+		let written = self.out.write_all(item);
+		match &mut self.stdio {
+			Some(stdio) => stdio.wrote(item.len(), written),
+			None => written,
+		}
+	}
+
+	/// Writes `records`, a span of whole input records. GNU sed writes each
+	/// record's text and its separator as items of their own, which is where
+	/// its stdout fails (see [`Stdio`]).
+	#[cfg(unix)]
+	fn put_records(&mut self, records: &[u8]) -> io::Result<()> {
+		let written = self.out.write_all(records);
+		let Some(stdio) = &mut self.stdio else {
+			return written;
+		};
+		stdio.keep(written);
+		let mut start = 0;
+		for end in memchr::memchr_iter(self.separator, records) {
+			stdio.wrote(end - start, Ok(()))?;
+			stdio.wrote(1, Ok(()))?;
+			start = end + 1;
+		}
+		stdio.wrote(records.len() - start, Ok(()))
+	}
+
+	/// Flushes the buffered data. On stdout a failure waits for the write or
+	/// the flush GNU's buffer would have met it at (see [`Stdio`]).
+	fn flush_out(&mut self) -> io::Result<()> {
+		let flushed = self.out.flush();
+		match &mut self.stdio {
+			Some(stdio) => {
+				stdio.keep(flushed);
+				Ok(())
+			},
+			None => flushed,
+		}
+	}
+
+	/// Flushes the buffered data: on stdout the last flush, as GNU's at exit.
+	fn flush_buffered(&mut self) -> io::Result<()> {
+		let flushed = self.out.flush();
+		match &mut self.stdio {
+			Some(stdio) => stdio.flushed(flushed),
+			None => flushed,
 		}
 	}
 
@@ -5933,7 +6175,7 @@ impl OutputBuffer {
 	pub fn write_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
 		#[cfg(unix)]
 		self.flush_slice(WriteRange::Complete)?;
-		self.out.write_all(bytes)?;
+		self.put(bytes)?;
 		if bytes.contains(&b'\n') {
 			self.flush_completed_line()?;
 		}
@@ -5954,14 +6196,15 @@ impl OutputBuffer {
 		};
 
 		let mut reader = BufReader::new(file);
-		if self.line_buffered {
+		// GNU writes a file in reads of 8 KiB, each an item (see [`Stdio`]).
+		if self.line_buffered || self.stdio.is_some() {
 			let mut buf = [0; 8 * 1024];
 			loop {
 				let len = reader.read(&mut buf)?;
 				if len == 0 {
 					break;
 				}
-				self.out.write_all(&buf[..len])?;
+				self.put(&buf[..len])?;
 				if buf[..len].contains(&b'\n') {
 					self.flush_completed_line()?;
 				}
@@ -5979,7 +6222,7 @@ impl OutputBuffer {
 			{
 				self.low_level_flushes += 1;
 			}
-			self.out.flush()?;
+			self.flush_out()?;
 		}
 		Ok(())
 	}
@@ -6017,7 +6260,7 @@ impl OutputBuffer {
 
 		if self.pending_newline {
 			self.flush_slice(WriteRange::Complete)?;
-			self.out.write_all(&[self.separator])?;
+			self.put(&[self.separator])?;
 			self.pending_newline = false;
 			self.flush_completed_line()?;
 		}
@@ -6063,9 +6306,9 @@ impl OutputBuffer {
 			IOChunkContent::Owned { .. } | IOChunkContent::Bytes { .. } => {
 				let has_newline = new_chunk.is_newline_terminated();
 				self.flush_slice(WriteRange::Complete)?;
-				self.out.write_all(new_chunk.as_bytes())?;
+				self.put(new_chunk.as_bytes())?;
 				if has_newline {
-					self.out.write_all(&[self.separator])?;
+					self.put(&[self.separator])?;
 				}
 				self.pending_newline = !has_newline;
 			},
@@ -6087,16 +6330,15 @@ impl OutputBuffer {
 	// irrelevant and every flush writes the complete pending span.
 	#[cfg(unix)]
 	fn flush_slice(&mut self, _cover: WriteRange) -> io::Result<()> {
-		if let Some(chunk) = self.slice_chunk.as_mut() {
+		if let Some(chunk) = &self.slice_chunk {
+			let (out_ptr, len) = (chunk.out_ptr, chunk.len);
 			#[cfg(test)]
-			if chunk.len >= MIN_DIRECT_WRITE {
+			if len >= MIN_DIRECT_WRITE {
 				self.low_level_flushes += 1;
 			}
-			let slice = unsafe { std::slice::from_raw_parts(chunk.out_ptr, chunk.len) };
-			self.out.write_all(slice)?;
-			let written = slice.len();
-			chunk.len -= written;
-			unsafe { chunk.out_ptr = chunk.out_ptr.add(written) };
+			let slice = unsafe { std::slice::from_raw_parts(out_ptr, len) };
+			self.put_records(slice)?;
+			self.slice_chunk = Some(SliceOutput { out_ptr: unsafe { out_ptr.add(len) }, len: 0 });
 		}
 		Ok(())
 	}
@@ -6105,7 +6347,7 @@ impl OutputBuffer {
 	pub fn flush_pending_newline(&mut self) -> io::Result<()> {
 		if self.pending_newline {
 			self.flush_slice(WriteRange::Complete)?;
-			self.out.write_all(&[self.separator])?;
+			self.put(&[self.separator])?;
 			self.pending_newline = false;
 			self.flush_completed_line()?;
 		}
@@ -6115,7 +6357,14 @@ impl OutputBuffer {
 	/// Flush everything: pending snapshot and buffered data.
 	pub fn flush(&mut self) -> io::Result<()> {
 		self.flush_slice(WriteRange::Complete)?; // flush snapshot if any
-		self.out.flush() // then flush buffered data
+		self.flush_buffered() // then flush buffered data
+	}
+
+	/// Writes out the pending snapshot and the buffered data at the end of
+	/// an input file, where GNU sed does not flush (see [`Self::flush_out`]).
+	pub fn write_out(&mut self) -> io::Result<()> {
+		self.flush_slice(WriteRange::Complete)?;
+		self.flush_out()
 	}
 }
 
@@ -6128,15 +6377,15 @@ impl OutputBuffer {
 		}
 
 		if self.pending_newline {
-			self.out.write_all(&[self.separator])?;
+			self.put(&[self.separator])?;
 			self.pending_newline = false;
 			self.flush_completed_line()?;
 		}
 
 		let has_newline = chunk.is_newline_terminated();
-		self.out.write_all(chunk.as_bytes())?;
+		self.put(chunk.as_bytes())?;
 		if has_newline {
-			self.out.write_all(&[self.separator])?;
+			self.put(&[self.separator])?;
 		}
 		self.pending_newline = !has_newline;
 		if has_newline {
@@ -6148,7 +6397,7 @@ impl OutputBuffer {
 	/// Write a deferred newline if the last output didn't end with one.
 	pub fn flush_pending_newline(&mut self) -> io::Result<()> {
 		if self.pending_newline {
-			self.out.write_all(&[self.separator])?;
+			self.put(&[self.separator])?;
 			self.pending_newline = false;
 			self.flush_completed_line()?;
 		}
@@ -6157,7 +6406,13 @@ impl OutputBuffer {
 
 	/// Flush everything: pending snapshot and buffered data.
 	pub fn flush(&mut self) -> io::Result<()> {
-		self.out.flush() // then flush buffered data
+		self.flush_buffered() // then flush buffered data
+	}
+
+	/// Writes out the buffered data at the end of an input file, where GNU
+	/// sed does not flush (see [`Self::flush_out`]).
+	pub fn write_out(&mut self) -> io::Result<()> {
+		self.flush_out()
 	}
 }
 
@@ -6762,6 +7017,7 @@ mod tests {
 			slice_chunk: None,
 			pending_newline: false,
 			separator: b'\n',
+			stdio: None,
 			low_level_flushes: 0,
 		};
 		(buf, file)
@@ -8128,7 +8384,7 @@ impl InPlace {
 
 	/// Finish (potentially in-place) editing.
 	pub fn end(&mut self) -> SedResult<()> {
-		self.output.flush()?;
+		self.output.write_out()?;
 
 		if !self.in_place {
 			return Ok(());
@@ -8173,11 +8429,18 @@ impl InPlace {
 			format!("error persisting temporary file {} to {}", temp.path.quote(), orig.quote())
 		})
 	}
+
+	/// The last flush of stdout, after every `w` file is closed, as GNU sed
+	/// flushes its stdout at exit: fails with any write to it that failed.
+	pub fn finish(&mut self) -> SedResult<()> {
+		Ok(self.output.flush()?)
+	}
 }
 
-/// Sed's standard output, line-buffered unless it is a regular file.
+/// Sed's standard output, line-buffered unless it is a regular file, which
+/// fails where GNU sed's would.
 fn stdout_output(stdout: &OpenFile, stdout_is_file: bool) -> OutputBuffer {
-	OutputBuffer::new(Box::new(stdout.clone()), !stdout_is_file)
+	OutputBuffer::stdout(Box::new(stdout.clone()), !stdout_is_file)
 }
 
 #[cfg(test)]
@@ -8344,18 +8607,19 @@ pub mod named_writer {
 
 use std::{
 	cell::RefCell,
+	fmt::{self, Display},
 	io::{BufWriter, Write},
-	path::PathBuf,
+	path::{Path, PathBuf},
 	rc::Rc,
 };
 
-use crate::openfile::{DescriptorPath, STDERR_FD, STDOUT_FD};
+use crate::openfile::{DescriptorPath, OpenFile, STDERR_FD, STDOUT_FD};
 use pi_vfs::{File, OpenOptions};
 use crate::host::{Host, ShellPaths};
-use crate::sed::fast_io::OutputBuffer;
+use crate::sed::fast_io::{OutputBuffer, STDIO_BUFFER};
 
 use uucore::display::Quotable;
-use crate::sed::error_handling::SedResult;
+use crate::sed::error_handling::{SedError, SedResult};
 
 use crate::sed::error_handling::{ScriptLocation, runtime_error};
 
@@ -8374,8 +8638,21 @@ enum Target {
 	Stdout,
 	/// `w /dev/stderr`: sed's own error stream.
 	Stderr,
+	/// Another name for this invocation's stdout or stderr, as `/dev/fd/1`
+	/// or `//dev/stdout`: GNU sed opens it as a file of its own, with a
+	/// buffer of its own, which takes the stream at the first line written.
+	Descriptor { fd: i32, stream: Option<Stream> },
 	/// A file already flushed and closed by [`flush_all`].
 	Closed,
+}
+
+/// A buffer of its own over this invocation's stdout or stderr.
+struct Stream(BufWriter<OpenFile>);
+
+impl fmt::Debug for Stream {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("Stream")
+	}
 }
 
 #[derive(Debug)]
@@ -8391,7 +8668,9 @@ pub struct NamedWriter {
 }
 
 impl NamedWriter {
-	/// Create a new writer, truncate the file, and register it for flushing.
+	/// The writer of the file `path` names: the one an earlier `w` opened for
+	/// the same name as spelled, as GNU sed keeps one for each name, or a new
+	/// writer of the truncated file, registered for flushing.
 	///
 	/// `paths` resolves `path` the way the shell would open it and supplies
 	/// the filesystem that opens it.
@@ -8400,9 +8679,20 @@ impl NamedWriter {
 		paths: &ShellPaths,
 		location: ScriptLocation,
 	) -> SedResult<Rc<RefCell<Self>>> {
-		let target = match DescriptorPath::parse(&path) {
-			Some(DescriptorPath::Fd(STDOUT_FD)) => Target::Stdout,
-			Some(DescriptorPath::Fd(STDERR_FD)) => Target::Stderr,
+		let name = path.as_os_str();
+		let opened = FLUSH_LIST.with(|list| {
+			list.borrow().iter().find(|writer| writer.borrow().path.as_os_str() == name).cloned()
+		});
+		if let Some(writer) = opened {
+			return Ok(writer);
+		}
+
+		let target = match (path.to_str(), DescriptorPath::parse(&path)) {
+			(Some("/dev/stdout"), _) => Target::Stdout,
+			(Some("/dev/stderr"), _) => Target::Stderr,
+			(_, Some(DescriptorPath::Fd(fd @ (STDOUT_FD | STDERR_FD)))) => {
+				Target::Descriptor { fd, stream: None }
+			},
 			_ => {
 				let file = paths
 					.fs()
@@ -8414,7 +8704,7 @@ impl NamedWriter {
 						runtime_error::<()>(&location, format!("creating file {}: {}", path.quote(), e))
 							.unwrap_err()
 					})?;
-				Target::File(BufWriter::new(file))
+				Target::File(BufWriter::with_capacity(STDIO_BUFFER, file))
 			},
 		};
 
@@ -8425,8 +8715,8 @@ impl NamedWriter {
 		Ok(writer)
 	}
 
-	/// Write a line to the file, with a newline if `has_newline`, returning
-	/// descriptive errors.
+	/// Write a line to the file, with a newline if `has_newline`. A write to
+	/// a file or to stdout fails as GNU sed reports it.
 	///
 	/// `output` is sed's current output: stdout, or the temporary file under
 	/// `-i`, in which case `/dev/stdout` still means the real stdout.
@@ -8440,31 +8730,50 @@ impl NamedWriter {
 	) -> SedResult<()> {
 		let line = line.as_bytes();
 		let missing_newline = std::mem::replace(&mut self.missing_newline, !has_newline);
-		let result = match &mut self.target {
-			Target::File(writer) => {
-				write_line_to(|bytes| writer.write_all(bytes), line, missing_newline, has_newline)
-			},
-			Target::Stdout if in_place => write_line_to(
-				|bytes| host.stdout.write_all(bytes),
+		let name = self.path.display();
+		let (location, path) = (&self.location, &self.path);
+		match &mut self.target {
+			Target::File(writer) => write_items(
+				|item| writer.write_all(item).map_err(|error| failed_write(item, &name, &error)),
 				line,
 				missing_newline,
 				has_newline,
 			),
-			Target::Stdout => {
-				write_line_to(|bytes| output.write_raw(bytes), line, missing_newline, has_newline)
+			Target::Descriptor { fd, stream } => {
+				let stream = stream.get_or_insert_with(|| {
+					let file = if *fd == STDOUT_FD { host.stdout_clone() } else { host.stderr_clone() };
+					Stream(BufWriter::with_capacity(STDIO_BUFFER, file))
+				});
+				write_items(
+					|item| stream.0.write_all(item).map_err(|error| failed_write(item, &name, &error)),
+					line,
+					missing_newline,
+					has_newline,
+				)
 			},
-			Target::Stderr => write_line_to(
-				|bytes| host.stderr.write_all(bytes),
+			Target::Stdout if in_place => write_items(
+				|item| host.stdout.write_all(item).map_err(|e| write_error(location, path, e)),
 				line,
 				missing_newline,
 				has_newline,
 			),
-			Target::Closed => Err(std::io::Error::other("file already closed")),
-		};
-		result.map_err(|e| {
-			runtime_error::<()>(&self.location, format!("writing to file {}: {e}", self.path.quote()))
-				.unwrap_err()
-		})
+			// Sed's stdout fails as GNU sed's does already.
+			Target::Stdout => write_items(
+				|item| Ok(output.write_raw(item)?),
+				line,
+				missing_newline,
+				has_newline,
+			),
+			Target::Stderr => write_items(
+				|item| host.stderr.write_all(item).map_err(|e| write_error(location, path, e)),
+				line,
+				missing_newline,
+				has_newline,
+			),
+			Target::Closed => {
+				Err(write_error(location, path, std::io::Error::other("file already closed")))
+			},
+		}
 	}
 
 	/// Flush the writer and close its file, returning a descriptive error.
@@ -8472,39 +8781,49 @@ impl NamedWriter {
 	/// Closing explicitly surfaces errors a filesystem provider reports only
 	/// when the handle closes, which dropping it would discard.
 	pub fn close(&mut self) -> SedResult<()> {
-		let writer = match std::mem::replace(&mut self.target, Target::Closed) {
-			Target::File(writer) => writer,
+		let closed = match std::mem::replace(&mut self.target, Target::Closed) {
+			Target::File(writer) => {
+				writer.into_inner().map_err(|e| e.into_error()).and_then(File::close)
+			},
+			Target::Descriptor { stream: Some(mut stream), .. } => stream.0.flush(),
 			other => {
 				self.target = other;
 				return Ok(());
 			},
 		};
-		writer.into_inner().map_err(|e| e.into_error()).and_then(File::close).map_err(|e| {
-			runtime_error::<()>(
-				&self.location,
-				format!("writing to file {}: {}", self.path.quote(), e),
-			)
-			.unwrap_err()
-		})
+		closed.map_err(|e| write_error(&self.location, &self.path, e))
 	}
 }
 
+/// The error of a write to the file `path` that failed, at the command's
+/// `location`.
+fn write_error(location: &ScriptLocation, path: &Path, error: impl Display) -> SedError {
+	runtime_error::<()>(location, format!("writing to file {}: {error}", path.quote())).unwrap_err()
+}
+
 /// Write `line` after the newline the previous line lacked, if it did, and
-/// with its own newline if it has one.
-fn write_line_to(
-	mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
+/// with its own newline if it has one: GNU sed writes each as an item of its
+/// own, and reports the one that failed.
+fn write_items(
+	mut put: impl FnMut(&[u8]) -> SedResult<()>,
 	line: &[u8],
 	missing_newline: bool,
 	has_newline: bool,
-) -> std::io::Result<()> {
+) -> SedResult<()> {
 	if missing_newline {
-		write(b"\n")?;
+		put(b"\n")?;
 	}
-	write(line)?;
+	put(line)?;
 	if has_newline {
-		write(b"\n")?;
+		put(b"\n")?;
 	}
 	Ok(())
+}
+
+/// GNU sed's failure of a write of `item` to the file `name`: `couldn't
+/// write 4 items to F`.
+fn failed_write(item: &[u8], name: &dyn Display, error: &std::io::Error) -> SedError {
+	SedError::failed(format_args!("couldn't write {} items to {name}", item.len()), error)
 }
 
 /// Flush buffered content to the files and close them, returning
@@ -9396,10 +9715,9 @@ pub fn process_all_files(
 		}
 	}
 
-	// Flush all output files
+	// Flush all output files, then stdout, as GNU sed closes them at exit.
 	named_writer::flush_all()?;
-
-	Ok(())
+	in_place.finish()
 }
 }
 pub mod script_char_provider {
@@ -9461,6 +9779,12 @@ impl ScriptCharProvider {
 	/// Return current position
 	pub fn get_pos(&self) -> usize {
 		self.pos
+	}
+
+	/// Returns the UTF-8 byte offset of the current position; GNU counts
+	/// script bytes.
+	pub fn byte_pos(&self) -> usize {
+		self.line[..self.pos.min(self.line.len())].iter().map(|c| c.len_utf8()).sum()
 	}
 }
 
@@ -9563,7 +9887,13 @@ use std::{
 use uucore::display::Quotable;
 
 use crate::openfile::OpenFile;
-use crate::{host::ShellPaths, sed::error_handling::{IoContext, SedResult}};
+use crate::{
+	host::ShellPaths,
+	sed::{
+		error_handling::{IoContext, ScriptOrigin, SedResult},
+		script_char_provider::ScriptCharProvider,
+	},
+};
 
 #[derive(Debug, PartialEq)]
 /// The specification of a script: through a string or a file
@@ -9575,10 +9905,18 @@ pub enum ScriptValue {
 /// The provider of script lines across all specified scripts
 /// Scripts can be specified to sed as files or as strings.
 pub struct ScriptLineProvider {
-	sources: Vec<ScriptValue>,
-	state:   State,
-	stdin:   Option<OpenFile>,
-	paths:   ShellPaths,
+	sources:     Vec<ScriptValue>,
+	state:       State,
+	stdin:       Option<OpenFile>,
+	paths:       ShellPaths,
+	/// String expressions opened so far; GNU numbers them from 1.
+	expressions: usize,
+	/// GNU's origin of the current line.
+	origin:      ScriptOrigin,
+	/// Bytes of the current string expression before the current line.
+	line_start:  usize,
+	/// Bytes of the current line, including its newline.
+	line_len:    usize,
 }
 
 /// Encapsulation of the script line provider's state
@@ -9597,12 +9935,36 @@ impl ScriptLineProvider {
 	/// Construct the script provider from the specified script sources
 	#[cfg(test)]
 	pub fn new(sources: Vec<ScriptValue>) -> Self {
-		Self { sources, state: State::NotStarted, stdin: None, paths: ShellPaths::default() }
+		Self::with_parts(sources, None, ShellPaths::default())
 	}
 
 	/// Constructs a provider with the builtin stdin stream.
 	pub fn with_stdin(sources: Vec<ScriptValue>, stdin: OpenFile, paths: ShellPaths) -> Self {
-		Self { sources, state: State::NotStarted, stdin: Some(stdin), paths }
+		Self::with_parts(sources, Some(stdin), paths)
+	}
+
+	fn with_parts(sources: Vec<ScriptValue>, stdin: Option<OpenFile>, paths: ShellPaths) -> Self {
+		Self {
+			sources,
+			state: State::NotStarted,
+			stdin,
+			paths,
+			expressions: 0,
+			origin: ScriptOrigin::default(),
+			line_start: 0,
+			line_len: 0,
+		}
+	}
+
+	/// Returns GNU's origin of the current script line.
+	pub fn origin(&self) -> &ScriptOrigin {
+		&self.origin
+	}
+
+	/// Returns GNU's `char` count at `line`: the expression bytes read,
+	/// counting the current character when `consumed`.
+	pub fn char_offset(&self, line: &ScriptCharProvider, consumed: bool) -> usize {
+		self.line_start + line.byte_pos() + usize::from(consumed && !line.eol())
 	}
 
 	/// Return the currently processed script line number.
@@ -9635,6 +9997,11 @@ impl ScriptLineProvider {
 						Some(*index + 1) // finished reading this source
 					} else {
 						*line_number += 1;
+						self.line_start += self.line_len;
+						self.line_len = bytes;
+						if let ScriptOrigin::File(_, file_line) = &mut self.origin {
+							*file_line = *line_number;
+						}
 						// Remove trailing newline
 						if line.ends_with('\n') {
 							line.pop();
@@ -9660,8 +10027,12 @@ impl ScriptLineProvider {
 			return Ok(());
 		}
 
+		self.line_start = 0;
+		self.line_len = 0;
 		match &self.sources[next_index] {
 			ScriptValue::StringVal(s) => {
+				self.expressions += 1;
+				self.origin = ScriptOrigin::Expression(self.expressions);
 				let cursor = std::io::Cursor::new(s.clone());
 				self.state = State::Active {
 					index:       next_index,
@@ -9671,6 +10042,7 @@ impl ScriptLineProvider {
 				};
 			},
 			ScriptValue::PathVal(p) => {
+				self.origin = ScriptOrigin::File(p.as_os_str().as_encoded_bytes().into(), 0);
 				if p.to_string_lossy() == "-" {
 					self.state = State::Active {
 						index:       next_index,
@@ -9717,15 +10089,14 @@ impl fmt::Debug for State {
 impl ScriptLineProvider {
 	pub fn with_active_state(input_name: &str, line_number: usize) -> Self {
 		Self {
-			sources: vec![],
-			stdin: None,
-			paths: ShellPaths::default(),
-			state:   State::Active {
+			state: State::Active {
 				input_name: input_name.to_string(),
 				line_number,
 				index: 0,
 				reader: Box::new(BufReader::new(std::io::Cursor::new(Vec::<u8>::new()))),
 			},
+			origin: ScriptOrigin::File(input_name.as_bytes().into(), line_number),
+			..Self::with_parts(vec![], None, ShellPaths::default())
 		}
 	}
 }
@@ -10149,8 +10520,11 @@ impl Utility for Sed {
 		match sed_main(&self.matches, host) {
 			Ok(()) => host.exit_code(),
 			Err(error) => {
+				// GNU writes a script file's name as its bytes.
+				let message = [Self::NAME.as_bytes(), b": ", error.bytes(), b"\n"].concat();
+				let _ = host.stderr.write_all(&message);
 				let code = error.code();
-				host.error(error, if code == 0 { 1 } else { code });
+				host.fail(if code == 0 { 1 } else { code });
 				host.exit_code()
 			}
 		}

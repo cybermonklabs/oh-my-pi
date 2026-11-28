@@ -74,8 +74,12 @@ pub(crate) enum BreError {
 	/// A class name without its outer brackets, such as `[:alpha:]`.
 	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
 	MisspelledClass,
-	/// A range whose end sorts before its start, such as `[Z-a]` under `-i`.
-	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
+	/// A range whose end sorts before its start, such as `[z-a]`, or `[Z-a]`
+	/// under `-i`.
+	#[cfg_attr(
+		not(any(feature = "util.grep", feature = "util.sed")),
+		allow(dead_code, reason = "only grep and sed refuse it")
+	)]
 	InvalidRangeEnd,
 	/// An ERE interval with a most below its least, or a third part, such as
 	/// `a{1,2,3}` or `a{2,1}`.
@@ -645,6 +649,9 @@ struct Bracket {
 	/// them under `-i`: `[Z-a]`, where `a` folds to `A`.
 	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
 	folds_backwards:  bool,
+	/// A range whose end sorts before its start: `[z-a]`.
+	#[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed refuses it"))]
+	backwards:        bool,
 }
 
 /// Consume a bracket expression, returning its body without the outer `[]`.
@@ -686,7 +693,7 @@ fn take_bracket_expression(
 	// element or range has been read.
 	let colon_first = !leading_close && probe.peek() == Some(&':');
 	let (mut colon_last, mut other, mut structured) = (false, false, false);
-	let mut folds_backwards = false;
+	let (mut folds_backwards, mut backwards) = (false, false);
 	// The character the last member stands for, where it may start a range,
 	// and the start of a range whose `-` has been read.
 	let mut endpoint = leading_close.then_some(']');
@@ -698,7 +705,7 @@ fn take_bracket_expression(
 				*chars = probe;
 				body.push(c);
 				let misspelled_class = colon_first && colon_last && other && !structured;
-				return Ok(Bracket { body, misspelled_class, folds_backwards });
+				return Ok(Bracket { body, misspelled_class, folds_backwards, backwards });
 			},
 			'-' if range_start.is_none()
 				&& endpoint.is_some()
@@ -753,6 +760,7 @@ fn take_bracket_expression(
 		other |= c != ':';
 		if let Some(start) = range_start.take() {
 			folds_backwards |= member.is_some_and(|end| simple_upper(start) > simple_upper(end));
+			backwards |= member.is_some_and(|end| start > end);
 			endpoint = None;
 		} else {
 			endpoint = member;
@@ -1190,6 +1198,31 @@ fn escaped_digit_in_interval(chars: &std::iter::Peekable<std::str::Chars<'_>>) -
 		}
 	}
 	false
+}
+
+/// Refuses a range of a bracket expression of `pattern`, a BRE or an ERE,
+/// whose end sorts before its start (`[z-a]`, "Invalid range end"), as
+/// glibc, which GNU sed compiles with, refuses it where the case matters. A
+/// bracket expression glibc refuses otherwise is left to the translation.
+#[cfg(feature = "util.sed")]
+pub(crate) fn check_ranges(pattern: &str) -> Result<(), BreError> {
+	let mut chars = pattern.chars().peekable();
+	while let Some(c) = chars.next() {
+		match c {
+			'\\' => {
+				chars.next();
+			},
+			'[' => {
+				if let Ok(bracket) = take_bracket_expression(&mut chars, false)
+					&& bracket.backwards
+				{
+					return Err(BreError::InvalidRangeEnd);
+				}
+			},
+			_ => {},
+		}
+	}
+	Ok(())
 }
 
 #[cfg(test)]
