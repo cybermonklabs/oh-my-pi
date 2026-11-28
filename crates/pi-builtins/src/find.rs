@@ -5312,9 +5312,13 @@ async fn process_dir_walk_request(
 	let mut ret = 0;
 	let tree_options = find_tree_options(config);
 	match pi_walker::walk::Tree::new(&layer, resolved_root, &tree_options).await {
-		Err(pi_walker::walk::WalkError::Root { path, error }) => {
+		Err(pi_walker::walk::WalkError::Root { error, .. }) => {
 			ret = 1;
-			let _ = writeln!(host.stderr, "Error: {}: {error}", path.display());
+			// Typographic quotes where this process can tell, starting no
+			// process, that the shell's locale is UTF-8; else ASCII ones.
+			let utf8 = crate::locale::ctype_is_utf8_here(host) == Some(true);
+			let name = crate::locale::gnu_quote_bytes(utf8, operand.as_os_str().as_encoded_bytes());
+			let _ = writeln!(host.stderr, "find: {name}: {}", crate::host::strip_errno(&error));
 		},
 		Ok(mut tree) => {
 			let mut pace = host.output_pace();
@@ -5751,9 +5755,17 @@ mod tests {
 			let written = crate::host::run_extra_into_one_pipe(argv, &root, &[("LC_ALL", "C")]).await;
 			assert_eq!(written, (1, gnu), "{argv:?}");
 		}
-		// glibc has C.UTF-8 built in; there GNU's quotes are typographic.
+		// glibc has C.UTF-8 built in; there GNU's quotes are typographic. The
+		// shell has this process's locale environment, as a command it starts
+		// would.
 		if cfg!(target_os = "linux") {
-			let utf8 = [("LC_ALL", "C.UTF-8")];
+			let copied: Vec<(&str, String)> = ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"]
+				.into_iter()
+				.filter_map(|var| std::env::var(var).ok().map(|value| (var, value)))
+				.collect();
+			let utf8: Vec<(&str, &str)> = std::iter::once(("LC_ALL", "C.UTF-8"))
+				.chain(copied.iter().map(|(var, value)| (*var, value.as_str())))
+				.collect();
 			let written =
 				crate::host::run_extra_into_one_pipe(&["find", "nosuch"], &root, &utf8).await;
 			assert_eq!(written, (1, "find: ‘nosuch’: No such file or directory\n".to_owned()));
