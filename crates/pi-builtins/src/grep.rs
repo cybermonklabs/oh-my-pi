@@ -21,8 +21,8 @@ use std::{
 
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, ValueEnum, parser::ValueSource};
 use globset::{Glob, GlobMatcher};
-use grep_matcher::{LineTerminator, Matcher};
-use grep_pcre2::RegexMatcherBuilder as PcreMatcherBuilder;
+use grep_matcher::{ByteSet, LineMatchKind, LineTerminator, Matcher, NoCaptures, NoError};
+use grep_pcre2::{RegexMatcher as PcreMatcher, RegexMatcherBuilder as PcreMatcherBuilder};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{
 	BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch,
@@ -31,10 +31,27 @@ use pi_walker::{
 	FileType,
 	exec,
 	fs::FileOpener,
-	grep::{Engine, pcre2_jit_enabled},
+	grep::pcre2_jit_enabled,
 	walk,
 };
-use regex_automata::{Anchored, MatchKind, meta, util::syntax};
+use regex_automata::{
+	Anchored,
+	MatchKind,
+	Span,
+	meta,
+	nfa::thompson::{self, State},
+	util::{
+		look::{Look, LookMatcher},
+		pool::Pool,
+		prefilter::Prefilter,
+		primitives::StateID,
+		syntax,
+	},
+};
+use regex_syntax::{
+	hir::{self, Hir, HirKind},
+	is_word_character,
+};
 use crate::bre;
 use crate::host::{AsyncUtility, Host, StdoutFile};
 use crate::stdio;
@@ -147,31 +164,25 @@ impl RecordFormat {
 
 /// Calls `visit` with each non-empty match in `line`, left to right as `-o`
 /// prints them, plus its absolute byte offset given the line's `line_offset`.
+/// The matcher's own iteration lets it read the line once for all matches.
 pub(crate) fn for_each_nonempty_match<M: Matcher>(
 	matcher: &M,
 	line: &[u8],
 	line_offset: u64,
 	mut visit: impl FnMut(grep_matcher::Match, u64) -> io::Result<()>,
 ) -> io::Result<()> {
-	let mut at = 0usize;
-	while at <= line.len() {
-		let Some(found) = matcher
-			.find_at(line, at)
-			.map_err(|error| io::Error::other(error.to_string()))?
-		else {
-			break;
-		};
-		if found.is_empty() {
-			at = found.end() + 1;
-			continue;
-		}
-		let match_offset = line_offset.saturating_add(
-			u64::try_from(found.start()).map_err(|error| io::Error::other(error.to_string()))?,
-		);
-		visit(found, match_offset)?;
-		at = found.end();
-	}
-	Ok(())
+	matcher
+		.try_find_iter_at(line, 0, |found| -> io::Result<bool> {
+			if found.is_empty() {
+				return Ok(true);
+			}
+			let match_offset = line_offset.saturating_add(
+				u64::try_from(found.start()).map_err(|error| io::Error::other(error.to_string()))?,
+			);
+			visit(found, match_offset)?;
+			Ok(true)
+		})
+		.map_err(|error| io::Error::other(error.to_string()))?
 }
 
 #[derive(Parser, Debug)]
@@ -498,9 +509,6 @@ struct Options {
 	/// Whether an input that is the file stdout lands in is refused; see
 	/// [`Grep::run`].
 	refuse_output_file:  bool,
-	/// Extends each match `-o` prints to the longest that starts there; see
-	/// [`build_longest`].
-	longest:             Option<meta::Regex>,
 }
 
 impl Options {
@@ -879,6 +887,532 @@ fn perl_ascii_digits(pattern: &str, utf8: bool) -> std::borrow::Cow<'_, str> {
 	if utf8 { format!("(?aD){pattern}").into() } else { pattern.into() }
 }
 
+/// The matcher a search runs: the `regex` crate's, or PCRE2's (`-P`).
+enum GrepMatcher {
+	Rust(RustMatcher),
+	Pcre(PcreMatcher),
+}
+
+/// The `regex` crate's matcher, which reads a line that is not UTF-8 with
+/// [`ByteWords`] where the patterns hold a word edge, and under `-o` extends
+/// each match it finds on another line by `longest` ([`build_longest`]).
+#[derive(Clone)]
+struct RustMatcher {
+	regex:   RegexMatcher,
+	words:   Option<ByteWords>,
+	/// `None` where `-o` prints no match or no match can be longer than the
+	/// `regex` crate's.
+	longest: Option<meta::Regex>,
+}
+
+impl RustMatcher {
+	/// The [`ByteWords`] that read `haystack`, where it is not UTF-8.
+	fn words_for(&self, haystack: &[u8]) -> Option<&ByteWords> {
+		self.words.as_ref().filter(|_| std::str::from_utf8(haystack).is_err())
+	}
+
+	/// The leftmost match at or after `at`, read by `words` where the line is
+	/// one [`Self::words_for`] gives it to, else by the `regex` crate and
+	/// extended to the longest that starts there by `longest`.
+	fn find_with(
+		&self,
+		words: Option<&ByteWords>,
+		haystack: &[u8],
+		at: usize,
+	) -> Option<grep_matcher::Match> {
+		if let Some(words) = words {
+			return words.leftmost_longest(haystack, at);
+		}
+		// The `regex` crate's matcher never fails.
+		let found = self.regex.find_at(haystack, at).ok().flatten();
+		let (Some(first), Some(longest)) = (found, &self.longest) else {
+			return found;
+		};
+		let input =
+			regex_automata::Input::new(haystack).range(first.start()..).anchored(Anchored::Yes);
+		Some(match longest.search(&input) {
+			Some(last) if last.end() > first.end() => first.with_end(last.end()),
+			_ => first,
+		})
+	}
+}
+
+impl Matcher for RustMatcher {
+	type Captures = NoCaptures;
+	type Error = NoError;
+
+	fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<grep_matcher::Match>, NoError> {
+		Ok(self.find_with(self.words_for(haystack), haystack, at))
+	}
+
+	fn new_captures(&self) -> Result<NoCaptures, NoError> {
+		Ok(NoCaptures::new())
+	}
+
+	// Choosing a line needs only where some match ends: the first pass.
+	fn shortest_match_at(&self, haystack: &[u8], at: usize) -> Result<Option<usize>, NoError> {
+		match self.words_for(haystack) {
+			Some(words) => Ok(words.match_end(haystack, at)),
+			None => self.regex.shortest_match_at(haystack, at),
+		}
+	}
+
+	// The line is checked for UTF-8 once, not again for each match.
+	fn try_find_iter_at<F, E>(
+		&self,
+		haystack: &[u8],
+		at: usize,
+		mut matched: F,
+	) -> Result<Result<(), E>, NoError>
+	where
+		F: FnMut(grep_matcher::Match) -> Result<bool, E>,
+	{
+		let words = self.words_for(haystack);
+		if words.is_none() && self.longest.is_none() {
+			return self.regex.try_find_iter_at(haystack, at, matched);
+		}
+		// The steps of `Matcher::try_find_iter_at`: past an empty match by
+		// one byte, and no empty match right after a match.
+		let (mut at, mut last_end) = (at, None);
+		while at <= haystack.len() {
+			let Some(found) = self.find_with(words, haystack, at) else {
+				break;
+			};
+			if found.is_empty() {
+				at = found.end() + 1;
+				if Some(found.end()) == last_end {
+					continue;
+				}
+			} else {
+				at = found.end();
+			}
+			last_end = Some(found.end());
+			match matched(found) {
+				Ok(true) => {},
+				Ok(false) => return Ok(Ok(())),
+				Err(error) => return Ok(Err(error)),
+			}
+		}
+		Ok(Ok(()))
+	}
+
+	// With `ByteWords` the searcher hands over one line at a time, so that a
+	// line that is not UTF-8 is read on its own.
+	fn non_matching_bytes(&self) -> Option<&ByteSet> {
+		self.words.is_none().then(|| self.regex.non_matching_bytes()).flatten()
+	}
+
+	fn line_terminator(&self) -> Option<LineTerminator> {
+		self.words.is_none().then(|| self.regex.line_terminator()).flatten()
+	}
+
+	fn find_candidate_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, NoError> {
+		match self.words {
+			Some(_) => Ok(self.shortest_match(haystack)?.map(LineMatchKind::Candidate)),
+			None => self.regex.find_candidate_line(haystack),
+		}
+	}
+}
+
+/// GNU grep's word edges on a line that is not UTF-8, in a UTF-8 locale.
+///
+/// The `regex` crate takes a byte that is not UTF-8 for no word character,
+/// and holds no `\B` beside one. GNU grep's `\<`, `\>`, `\b` and `\B` take
+/// such a byte for the character of its value (0xFF is `ÿ`, a word
+/// character; 0x80 none), and `-w`'s edges take it for no word character.
+/// Such a line is searched with the patterns' automaton under those readings,
+/// for GNU's leftmost-longest match.
+#[derive(Clone)]
+struct ByteWords {
+	nfa:        thompson::NFA,
+	looks:      LookMatcher,
+	/// The patterns with every word edge taken to hold: they match wherever
+	/// the patterns can, so a line they reject has no match.
+	candidates: meta::Regex,
+	/// Finds where one of the patterns' prefixes starts, where they have one:
+	/// no match starts elsewhere.
+	prefilter:  Option<Prefilter>,
+	/// The thread lists and stack of a search, kept for the next one.
+	scratch:    Arc<Pool<Scratch, ScratchFn>>,
+}
+
+/// Makes the [`Scratch`] of a [`ByteWords`] search, sized for its automaton.
+type ScratchFn = Box<dyn Fn() -> Scratch + Send + Sync>;
+
+impl ByteWords {
+	/// The reading of `patterns`, compiled as the `regex` crate's matcher
+	/// compiles them under `-w` (`word`), `-x` (`line`) and `-i`; `None` where
+	/// no word edge is read.
+	fn new<P: AsRef<str>>(
+		patterns: &[P],
+		word: bool,
+		line: bool,
+		ignore_case: bool,
+	) -> Option<Self> {
+		let word = word && !line;
+		if patterns.is_empty()
+			|| !(word || patterns.iter().any(|pattern| holds_word_assertion(pattern.as_ref())))
+		{
+			return None;
+		}
+		let alternation = patterns
+			.iter()
+			.map(|pattern| format!("(?:{})", pattern.as_ref()))
+			.collect::<Vec<_>>()
+			.join("|");
+		let pattern = if line {
+			format!("^(?:{alternation})$")
+		} else if word {
+			format!(r"\b{{start-half}}(?:{alternation})\b{{end-half}}")
+		} else {
+			alternation
+		};
+		let config = syntax::Config::new().case_insensitive(ignore_case).utf8(false);
+		let hir = syntax::parse_with(&pattern, &config).ok()?;
+		let nfa = thompson::Compiler::new()
+			.configure(
+				thompson::Config::new().utf8(false).which_captures(thompson::WhichCaptures::None),
+			)
+			.build_from_hir(&hir)
+			.ok()?;
+		let candidates = meta::Regex::builder()
+			.configure(
+				meta::Regex::config()
+					.utf8_empty(false)
+					.which_captures(thompson::WhichCaptures::Implicit),
+			)
+			.build_from_hir(&without_word_edges(&hir))
+			.ok()?;
+		let prefilter = Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir);
+		let states = nfa.states().len();
+		let scratch: ScratchFn = Box::new(move || Scratch::new(states));
+		Some(Self {
+			nfa,
+			looks: LookMatcher::new(),
+			candidates,
+			prefilter,
+			scratch: Arc::new(Pool::new(scratch)),
+		})
+	}
+
+	/// The leftmost match at or after `at`, extended to the longest that
+	/// starts there, as GNU grep takes it.
+	fn leftmost_longest(&self, haystack: &[u8], at: usize) -> Option<grep_matcher::Match> {
+		let mut scratch = self.scratch.get();
+		let start = self.search(&mut scratch, haystack, at, true)?.start();
+		self.search(&mut scratch, haystack, start, false)
+	}
+
+	/// The end of a match at or after `at`, not always the longest: enough to
+	/// choose a line.
+	fn match_end(&self, haystack: &[u8], at: usize) -> Option<usize> {
+		self.search(&mut self.scratch.get(), haystack, at, true).map(|found| found.end())
+	}
+
+	/// Steps the automaton's threads together over `haystack` from `at`, each
+	/// with the position its match started at. `unanchored`, a thread starts
+	/// at each position until one matches, and the first match in the `regex`
+	/// crate's priority is kept, once [`ByteWords::candidates`] finds that a
+	/// match can start at or after `at`; anchored, the threads start at `at`
+	/// alone and the longest match is kept.
+	fn search(
+		&self,
+		scratch: &mut Scratch,
+		haystack: &[u8],
+		at: usize,
+		unanchored: bool,
+	) -> Option<grep_matcher::Match> {
+		if unanchored
+			&& !self
+				.candidates
+				.is_match(regex_automata::Input::new(haystack).span(at..haystack.len()))
+		{
+			return None;
+		}
+		let Scratch { current, next, stack } = scratch;
+		current.clear();
+		next.clear();
+		let mut found = None;
+		let mut position = at;
+		while position <= haystack.len() {
+			// With no thread live, the next match starts where a prefix does.
+			if unanchored
+				&& found.is_none()
+				&& current.order.is_empty()
+				&& let Some(prefilter) = &self.prefilter
+			{
+				match prefilter.find(haystack, Span::from(position..haystack.len())) {
+					Some(prefix) => {
+						// The states a dead thread reached here say nothing of
+						// the new position.
+						current.clear();
+						position = prefix.start;
+					},
+					None => break,
+				}
+			}
+			if position == at || (unanchored && found.is_none()) {
+				if !splits_char(haystack, position) {
+					let start = self.nfa.start_anchored();
+					self.follow(current, stack, start, haystack, position, position);
+				}
+			} else if current.order.is_empty() {
+				break;
+			}
+			let byte = haystack.get(position).copied();
+			for &state in &current.order {
+				let start = current.start[state.as_usize()];
+				let target = match (self.nfa.state(state), byte) {
+					(State::Match { .. }, _) => {
+						found = Some(grep_matcher::Match::new(start, position));
+						if unanchored {
+							// The threads after this one have a lower priority.
+							break;
+						}
+						None
+					},
+					(State::ByteRange { trans }, Some(byte)) => {
+						trans.matches_byte(byte).then_some(trans.next)
+					},
+					(State::Sparse(sparse), Some(byte)) => sparse.matches_byte(byte),
+					(State::Dense(dense), Some(byte)) => dense.matches_byte(byte),
+					_ => None,
+				};
+				if let Some(target) = target {
+					self.follow(next, stack, target, haystack, position + 1, start);
+				}
+			}
+			std::mem::swap(current, next);
+			next.clear();
+			position += 1;
+		}
+		found
+	}
+
+	/// Adds to `threads` the states that `from` reaches at `at` without
+	/// reading a byte, in priority order, for a match that started at `start`.
+	/// `stack` is empty before and after.
+	fn follow(
+		&self,
+		threads: &mut Threads,
+		stack: &mut Vec<StateID>,
+		from: StateID,
+		haystack: &[u8],
+		at: usize,
+		start: usize,
+	) {
+		stack.push(from);
+		while let Some(state) = stack.pop() {
+			if !threads.visit(state, start) {
+				continue;
+			}
+			match self.nfa.state(state) {
+				State::Look { look, next } => {
+					if self.holds(*look, haystack, at) {
+						stack.push(*next);
+					}
+				},
+				State::Union { alternates } => stack.extend(alternates.iter().rev()),
+				State::BinaryUnion { alt1, alt2 } => stack.extend([*alt2, *alt1]),
+				State::Capture { next, .. } => stack.push(*next),
+				State::Fail => {},
+				State::ByteRange { .. } | State::Sparse(_) | State::Dense(_) | State::Match { .. } => {
+					threads.order.push(state);
+				},
+			}
+		}
+	}
+
+	/// Whether `look` holds at `at`, its word edges read as GNU grep reads
+	/// them.
+	fn holds(&self, look: Look, haystack: &[u8], at: usize) -> bool {
+		let assertion = |unit: Option<Result<char, u8>>| {
+			unit.is_some_and(|unit| is_word_character(unit.unwrap_or_else(char::from)))
+		};
+		let edge = |unit: Option<Result<char, u8>>| {
+			unit.is_some_and(|unit| unit.is_ok_and(is_word_character))
+		};
+		// Each side is read only where the look needs it.
+		let before = || unit_before(haystack, at);
+		let after = || unit_after(haystack, at);
+		match look {
+			Look::WordUnicode => assertion(before()) != assertion(after()),
+			Look::WordUnicodeNegate => assertion(before()) == assertion(after()),
+			Look::WordStartUnicode => !assertion(before()) && assertion(after()),
+			Look::WordEndUnicode => assertion(before()) && !assertion(after()),
+			Look::WordStartHalfUnicode => !edge(before()),
+			Look::WordEndHalfUnicode => !edge(after()),
+			_ => self.looks.matches(look, haystack, at),
+		}
+	}
+}
+
+impl Matcher for ByteWords {
+	type Captures = NoCaptures;
+	type Error = NoError;
+
+	fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<grep_matcher::Match>, NoError> {
+		Ok(self.leftmost_longest(haystack, at))
+	}
+
+	fn new_captures(&self) -> Result<NoCaptures, NoError> {
+		Ok(NoCaptures::new())
+	}
+}
+
+/// What a [`ByteWords`] search works in, kept for the next search so that
+/// none allocates: the threads at this position and at the next, and the
+/// stack of [`ByteWords::follow`].
+struct Scratch {
+	current: Threads,
+	next:    Threads,
+	stack:   Vec<StateID>,
+}
+
+impl Scratch {
+	fn new(states: usize) -> Self {
+		Self { current: Threads::new(states), next: Threads::new(states), stack: Vec::new() }
+	}
+}
+
+/// The states a [`ByteWords`] search holds at one position.
+struct Threads {
+	/// The states that read a byte or match, in priority order.
+	order:   Vec<StateID>,
+	/// The states reached at this position, forgotten for the next.
+	visited: Vec<StateID>,
+	seen:    Vec<bool>,
+	/// Where the match of each reached state started.
+	start:   Vec<usize>,
+}
+
+impl Threads {
+	fn new(states: usize) -> Self {
+		Self {
+			order:   Vec::new(),
+			visited: Vec::new(),
+			seen:    vec![false; states],
+			start:   vec![0; states],
+		}
+	}
+
+	/// Marks `state` reached by a match that started at `start`; false if it
+	/// was already.
+	fn visit(&mut self, state: StateID, start: usize) -> bool {
+		let index = state.as_usize();
+		if self.seen[index] {
+			return false;
+		}
+		self.seen[index] = true;
+		self.start[index] = start;
+		self.visited.push(state);
+		true
+	}
+
+	fn clear(&mut self) {
+		for state in self.visited.drain(..) {
+			self.seen[state.as_usize()] = false;
+		}
+		self.order.clear();
+	}
+}
+
+/// The character that ends at `at`, or the byte before `at` where that is not
+/// UTF-8 (`Err`).
+fn unit_before(haystack: &[u8], at: usize) -> Option<Result<char, u8>> {
+	let last = *haystack[..at].last()?;
+	Some((1..=at.min(4)).find_map(|len| one_char(&haystack[at - len..at])).ok_or(last))
+}
+
+/// The character that starts at `at`, or the byte at `at` where that is not
+/// UTF-8 (`Err`).
+fn unit_after(haystack: &[u8], at: usize) -> Option<Result<char, u8>> {
+	let first = *haystack.get(at)?;
+	Some(
+		(1..=(haystack.len() - at).min(4))
+			.find_map(|len| one_char(&haystack[at..at + len]))
+			.ok_or(first),
+	)
+}
+
+/// The character `bytes` encode, where they are the UTF-8 of one.
+fn one_char(bytes: &[u8]) -> Option<char> {
+	let mut chars = std::str::from_utf8(bytes).ok()?.chars();
+	chars.next().filter(|_| chars.next().is_none())
+}
+
+/// Whether `at` falls inside the UTF-8 encoding of one character: only a
+/// continuation byte can be there.
+fn splits_char(haystack: &[u8], at: usize) -> bool {
+	haystack.get(at).is_some_and(|byte| (0x80..0xc0).contains(byte))
+		&& (at.saturating_sub(3)..at).any(|start| {
+			(at - start + 1..=4)
+				.any(|len| haystack.get(start..start + len).and_then(one_char).is_some())
+		})
+}
+
+/// `expr` with each word edge taken to hold (an empty match): it matches
+/// wherever `expr` can, and maybe elsewhere too.
+fn without_word_edges(expr: &Hir) -> Hir {
+	match expr.kind() {
+		HirKind::Look(
+			hir::Look::Start
+			| hir::Look::End
+			| hir::Look::StartLF
+			| hir::Look::EndLF
+			| hir::Look::StartCRLF
+			| hir::Look::EndCRLF,
+		)
+		| HirKind::Empty
+		| HirKind::Literal(_)
+		| HirKind::Class(_) => expr.clone(),
+		HirKind::Look(_) => Hir::empty(),
+		HirKind::Repetition(repetition) => Hir::repetition(hir::Repetition {
+			min:    repetition.min,
+			max:    repetition.max,
+			greedy: repetition.greedy,
+			sub:    Box::new(without_word_edges(&repetition.sub)),
+		}),
+		HirKind::Capture(capture) => Hir::capture(hir::Capture {
+			index: capture.index,
+			name:  capture.name.clone(),
+			sub:   Box::new(without_word_edges(&capture.sub)),
+		}),
+		HirKind::Concat(exprs) => Hir::concat(exprs.iter().map(without_word_edges).collect()),
+		HirKind::Alternation(exprs) => {
+			Hir::alternation(exprs.iter().map(without_word_edges).collect())
+		},
+	}
+}
+
+/// Whether `pattern`, in the `regex` crate's syntax, holds a word assertion
+/// (`\b`, `\B`, `\<`, `\>`).
+fn holds_word_assertion(pattern: &str) -> bool {
+	let mut chars = pattern.chars();
+	while let Some(c) = chars.next() {
+		if c == '\\' && chars.next().is_some_and(|next| matches!(next, 'b' | 'B' | '<' | '>')) {
+			return true;
+		}
+	}
+	false
+}
+
+/// The `regex` crate's matcher `regex` of the `compiled` patterns, which in a
+/// UTF-8 locale (`utf8`) reads a line that is not UTF-8 with GNU grep's word
+/// edges ([`ByteWords`]). Its `longest` is set where `-o` prints matches.
+fn rust_matcher<P: AsRef<str>>(
+	regex: RegexMatcher,
+	compiled: &[P],
+	cli: &GrepArgs,
+	ignore_case: bool,
+	utf8: bool,
+) -> GrepMatcher {
+	let words = utf8
+		.then(|| ByteWords::new(compiled, cli.word, cli.line_regexp, ignore_case))
+		.flatten();
+	GrepMatcher::Rust(RustMatcher { regex, words, longest: None })
+}
+
 /// Compile all patterns using the last-selected matcher mode, and the regex
 /// that extends the matches `-o` prints; see [`build_longest`].
 fn build_matcher(
@@ -888,7 +1422,7 @@ fn build_matcher(
 	mode: MatchMode,
 	ignore_case: bool,
 	prints_matches: bool,
-) -> Result<(Engine, Option<meta::Regex>), String> {
+) -> Result<(GrepMatcher, Option<meta::Regex>), String> {
 	// Outside a UTF-8 locale (the C locale) each byte is a character, as GNU
 	// grep reads it: `.` and a bracket expression match one byte, and the
 	// classes, word edges and case folding are ASCII.
@@ -906,7 +1440,7 @@ fn build_matcher(
 			patterns.iter().map(|pattern| perl_ascii_digits(pattern, utf8)).collect();
 		return builder
 			.build_many(&patterns)
-			.map(|matcher| (Engine::Pcre(matcher), None))
+			.map(|matcher| (GrepMatcher::Pcre(matcher), None))
 			.map_err(|error| error.to_string());
 	}
 
@@ -934,7 +1468,7 @@ fn build_matcher(
 			.build_many(&escaped)
 			.map(|matcher| {
 				let longest = build_longest(prints_matches, &escaped, cli, ignore_case, utf8);
-				(Engine::Rust(matcher), longest)
+				(rust_matcher(matcher, &escaped, cli, ignore_case, utf8), longest)
 			})
 			.map_err(|error| error.to_string());
 	}
@@ -980,14 +1514,14 @@ fn build_matcher(
 			{
 				let compiled = sanitized.as_deref().unwrap_or(&with_letters);
 				let longest = build_longest(prints_matches, compiled, cli, ignore_case, utf8);
-				return Ok((Engine::Rust(matcher), longest));
+				return Ok((rust_matcher(matcher, compiled, cli, ignore_case, utf8), longest));
 			}
 		}
 		let (matcher, sanitized) =
 			build_default_matcher(&builder, &translated, patterns, utf8, TooBig::Literal)?;
 		let compiled = sanitized.as_deref().unwrap_or(&translated);
 		let longest = build_longest(prints_matches, compiled, cli, ignore_case, utf8);
-		return Ok((Engine::Rust(matcher), longest));
+		return Ok((rust_matcher(matcher, compiled, cli, ignore_case, utf8), longest));
 	}
 
 	// The `regex` crate reads an ERE's repetition otherwise than GNU grep: it
@@ -1008,7 +1542,7 @@ fn build_matcher(
 			.collect();
 		if let Ok(matcher) = utf8_alpha_builder(&builder).build_many(&with_letters) {
 			let longest = build_longest(prints_matches, &with_letters, cli, ignore_case, utf8);
-			return Ok((Engine::Rust(matcher), longest));
+			return Ok((rust_matcher(matcher, &with_letters, cli, ignore_case, utf8), longest));
 		}
 	}
 
@@ -1016,7 +1550,7 @@ fn build_matcher(
 		.build_many(&patterns)
 		.map(|matcher| {
 			let longest = build_longest(prints_matches, &patterns, cli, ignore_case, utf8);
-			(Engine::Rust(matcher), longest)
+			(rust_matcher(matcher, &patterns, cli, ignore_case, utf8), longest)
 		})
 		.map_err(|error| error.to_string())
 }
@@ -1063,35 +1597,6 @@ fn build_longest<P: AsRef<str>>(
 		.syntax(syntax::Config::new().case_insensitive(ignore_case).unicode(utf8).utf8(false))
 		.build(&pattern)
 		.ok()
-}
-
-/// `matcher`, each match it finds extended by `longest` (see
-/// [`build_longest`]).
-struct LongestMatch<'a, M> {
-	matcher: &'a M,
-	longest: Option<&'a meta::Regex>,
-}
-
-impl<M: Matcher> Matcher for LongestMatch<'_, M> {
-	type Captures = M::Captures;
-	type Error = M::Error;
-
-	fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<grep_matcher::Match>, M::Error> {
-		let found = self.matcher.find_at(haystack, at)?;
-		let (Some(first), Some(longest)) = (found, self.longest) else {
-			return Ok(found);
-		};
-		let input =
-			regex_automata::Input::new(haystack).range(first.start()..).anchored(Anchored::Yes);
-		Ok(Some(match longest.search(&input) {
-			Some(last) if last.end() > first.end() => first.with_end(last.end()),
-			_ => first,
-		}))
-	}
-
-	fn new_captures(&self) -> Result<M::Captures, M::Error> {
-		self.matcher.new_captures()
-	}
 }
 
 /// What GNU grep 3.11 prints for `-v` with a negative `-m` and a context
@@ -1206,9 +1711,11 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 		line_number: Option<u64>,
 		line_offset: u64,
 	) -> io::Result<()> {
-		let opts = self.opts;
-		let matcher = LongestMatch { matcher: self.matcher, longest: opts.longest.as_ref() };
-		for_each_nonempty_match(&matcher, line, line_offset, |found, match_offset| {
+		// Match the line without its terminator, as GNU grep does: no class
+		// holds it, and `$` anchors at the line's end.
+		let line = line.strip_suffix(&[self.opts.record.terminator]).unwrap_or(line);
+		let matcher = self.matcher;
+		for_each_nonempty_match(matcher, line, line_offset, |found, match_offset| {
 			self.write_prefix(line_number, match_offset, b':')?;
 			self.write_record(&line[found.start()..found.end()])
 		})
@@ -2528,7 +3035,7 @@ impl AsyncUtility for Grep {
 		&& !cli.quiet
 		&& !files_with_matches
 		&& !files_without_match;
-	let (matcher, longest) = match build_matcher(
+	let (mut matcher, longest) = match build_matcher(
 		host,
 		&patterns,
 		&cli,
@@ -2542,6 +3049,11 @@ impl AsyncUtility for Grep {
 			return 2;
 		},
 	};
+	// The matcher extends each match `-o` prints, and reads the line once for
+	// all of them (`RustMatcher::try_find_iter_at`).
+	if let GrepMatcher::Rust(rust) = &mut matcher {
+		rust.longest = longest;
+	}
 	// A search that selects no record never writes to the file it reads, so
 	// that file is not its own output and the refusal below must stay off. An
 	// empty pattern file leaves nothing to match, and an inverted empty
@@ -2607,12 +3119,11 @@ impl AsyncUtility for Grep {
 		select_none,
 		unselected_context: select_none && context_given,
 		refuse_output_file,
-		longest,
 	};
 	let follow_links = resolve_follow_links(&cli, &matches);
 
 	match matcher {
-		Engine::Rust(matcher) => execute_search(
+		GrepMatcher::Rust(matcher) => execute_search(
 			host,
 			&cli,
 			&matcher,
@@ -2624,7 +3135,7 @@ impl AsyncUtility for Grep {
 			max_count,
 		)
 		.await,
-		Engine::Pcre(matcher) => execute_search(
+		GrepMatcher::Pcre(matcher) => execute_search(
 			host,
 			&cli,
 			&matcher,
