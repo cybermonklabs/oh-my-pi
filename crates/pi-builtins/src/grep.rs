@@ -4845,20 +4845,6 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
-	async fn unsupported_backreference_falls_back_to_the_users_own_text() {
-		// `grep-regex` cannot compile a back-reference, so the pattern is
-		// matched literally. That literal must be what the user typed: after
-		// translation the pattern reads `(a)\1`, and escaping THAT made
-		// `\(a\)\1` match the text `(a)\1` instead of `\(a\)\1`.
-		let (code, out, err) = run(&["-c", r"\(a\)\1"], "x\\(a\\)\\1y\nnope\n").await;
-		assert_eq!(code, 0, "{err}");
-		assert_eq!(out, "1\n", "fallback must match the original pattern text");
-		let (code, out, _) = run(&["-c", r"\(a\)\1"], "x(a)\\1y\nnope\n").await;
-		assert_eq!(code, 1, "translated text must not be what is matched");
-		assert_eq!(out, "0\n");
-	}
-
-	#[tokio::test(flavor = "multi_thread")]
 	async fn only_the_first_caret_of_a_branch_anchors() {
 		// Measured: `grep -c '^^'` counts lines beginning with a literal
 		// caret, and `sed 's/^^/X/'` rewrites only those. Treating the second
@@ -5242,6 +5228,173 @@ mod tests {
 				"LC_ALL={locale} grep {shown:?}: {}",
 				String::from_utf8_lossy(&err)
 			);
+		}
+	}
+
+	/// Runs `grep` with `args`, which need not be UTF-8, on `stdin` in the
+	/// shell locale `locale` (`LC_ALL`), returning its exit status and the
+	/// bytes of its stdout and its stderr.
+	#[cfg(unix)]
+	async fn run_bytes(args: &[&[u8]], stdin: &[u8], locale: &str) -> (i32, Vec<u8>, String) {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let argv: Vec<&OsStr> = std::iter::once(OsStr::new("grep"))
+			.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+			.collect();
+		let vars = [("LC_ALL", locale)];
+		let (code, out, err) =
+			crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+		(code, out, String::from_utf8_lossy(&err).into_owned())
+	}
+
+	/// A back-reference runs as GNU grep 3.11 runs it, in a BRE (`\(a\)\1`)
+	/// and in an ERE (`(a)\1`): in one branch of an alternation, beside other
+	/// patterns (each numbers its own groups), and under `-o` (the longest
+	/// match of any pattern at a start), `-w`, `-x`, `-v` and `-i` (where the
+	/// group's text matches in either case). It reads a line as the locale
+	/// does. In the C locale each byte is a character. In a UTF-8 locale, GNU's
+	/// word edges hold beside a byte that is not UTF-8, and a pattern byte
+	/// matches the same byte of a line. A back-reference to no group exits 2.
+	/// A line whose search goes past the step bound is refused, exit 2, with
+	/// a message that names back-references; GNU counts it `0`. Failure mode:
+	/// a BRE with a back-reference was searched as its own text, so `\(a\)\1`
+	/// matched `x\(a\)\1y` and no `aa`, and an ERE with one was refused, exit
+	/// 2. Each other expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_runs_or_is_refused_never_searched_as_text() {
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &[&b"-c"[..], br"\(a\)\1"][..], &b"aa\n"[..], (0, &b"1\n"[..])),
+			("C.UTF-8", &[b"-cE", br"(a)\1"], b"aa\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-c", br"\(a\)\1"], b"x\\(a\\)\\1y\nnope\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-c", br"\(a\)\1"], b"x(a)\\1y\nnope\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-cE", br"(a)\1"], b"a\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-c", br"\1"], b"a\n", (2, b"")),
+			("C.UTF-8", &[b"-c", br"\(a\)\2"], b"a\n", (2, b"")),
+			("C.UTF-8", &[br"\(a\)\(b\)\2\1"], b"abba\nabab\n", (0, b"abba\n")),
+			("C.UTF-8", &[b"-e", br"\(a\)", b"-e", br"\(b\)\1"], b"bb\nab\n", (0, b"bb\nab\n")),
+			("C.UTF-8", &[b"-c", br"\(a\)*b\1"], b"b\nab\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-o", br"\(a\(b\)\)\2"], b"abb\n", (0, b"abb\n")),
+			("C.UTF-8", &[b"-x", br"\(ab\)\1\{2\}"], b"ababab\nabab\n", (0, b"ababab\n")),
+			("C.UTF-8", &[b"-w", br"\(a\)\1"], b"aa\naab\nb aa\n", (0, b"aa\nb aa\n")),
+			("C.UTF-8", &[b"-v", br"\(a\)\1"], b"aa\nab\n", (0, b"ab\n")),
+			("C.UTF-8", &[b"-c", br"^\(.*\)\1$"], b"xyzxyz\nxyzxy\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cF", br"\(a\)\1"], b"aa\n", (1, b"0\n")),
+			// `-o` prints the longest match of any pattern at each start.
+			("C.UTF-8", &[b"-o", br"\(.\)\1"], b"xaaybbz\n", (0, b"aa\nbb\n")),
+			("C.UTF-8", &[b"-o", br"\(b\)\|\(b\)\(c\)\2"], b"bcc\n", (0, b"b\n")),
+			("C.UTF-8", &[b"-o", br"\(a\)\1\|a\|b"], b"aa b\n", (0, b"aa\nb\n")),
+			("C.UTF-8", &[b"-o", br"a\|ab\|\(x\)\1"], b"ab ab\n", (0, b"ab\nab\n")),
+			("C.UTF-8", &[b"-o", br"\(a\)\|\(x\)\2"], b"xx\n", (0, b"xx\n")),
+			("C.UTF-8", &[b"-oE", br"(a|ab)(c|bcd)?\1"], b"abcabc abab\n", (0, b"abcab\nabab\n")),
+			("C.UTF-8", &[b"-oE", br"(a*)\1"], b"aaa\n", (0, b"aa\n")),
+			("C.UTF-8", &[b"-oE", br"(a*)*\1b"], b"aaaaab\n", (0, b"aaaaab\n")),
+			// Without case the group's text matches in either case, by the
+			// locale's rules.
+			("C.UTF-8", &[b"-ic", br"\(a\)\1"], b"aA\n", (0, b"1\n")),
+			("C", &[b"-ic", br"\(a\)\1"], b"aA\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"\\(\xc3\xa9\\)\\1"], b"\xc3\xa9\xc3\x89\n", (0, b"1\n")),
+			("C", &[b"-ic", b"\\(\xc3\xa9\\)\\1"], b"\xc3\xa9\xc3\x89\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", br"\(x\)\1\|[a-Z]"], b"b\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", br"K\(a\)\1*"], b"ka\n", (0, b"1\n")),
+			(
+				"C.UTF-8",
+				&[b"-io", br"\(\w\)\1\|\<."],
+				b"a\xff z_0123456789 \xe2\x84\xaa\n",
+				(0, "a\nz\n\u{212a}\n".as_bytes()),
+			),
+			// The bytes of a line, as the locale reads them.
+			("C", &[b"-c", br"\(.\)\1"], b"\xe9\xe9\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-c", br"\(.\)\1"], b"\xe9\xe9\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-c", br"\(.\)\1"], "\u{e9}\u{e9}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-c", br"^\w\|\(x\)\1"], b"\xc3\xa9\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-acw", br"\<a\|a b\|\(x\)\1"], b"\x80a b cd\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-aow", br"\<a\|a b\|\(x\)\1"], b"\x80a b cd\n", (0, b"a b\n")),
+			("C.UTF-8", &[b"-aow", br"\<a\|a b\|a b c\(\)\1"], b"\x80a b cd\n", (0, b"a b\n")),
+			("C.UTF-8", &[b"-ow", br"\<a\|a b\|\(x\)\1"], b"a b cd\n", (0, b"a b\n")),
+			("C.UTF-8", &[b"-cw", br"b\>\|\(x\)\1"], b"\xffb c\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cw", br"\(a\)\1*"], b"a\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-c", br"\(x\)\1\|\B$"], b"\x80\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-c", br"\(x\)\1\|\B"], b"a\x80\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-c", br"\B$\|\(x\)\1"], b"a\x80\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-c", br"b\>\|\(x\)\1"], b"ab\x80\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-c", br"b\B\|\(x\)\1"], b"ab\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"b\>|(x)\1"], b"ab\xff\n", (1, b"0\n")),
+			// A pattern byte that is not UTF-8 matches the same byte of a line,
+			// one inside a character too.
+			("C.UTF-8", &[b"-ac", b"\\(a\\)\x80\\1"], b"a\x80a\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ac", b"\\(a\x80\\)\\1"], b"a\x80a\x80\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-c", b"-e", b"\xc3", b"-e", br"\(x\)\1"], b"caf\xc3\xa9\n", (0, b"1\n")),
+			(
+				"C.UTF-8",
+				&[b"-o", b"-e", b"[\xc0-\xff]", b"-e", br"\(k\)\1"],
+				b"\xff\xc3\xa9\n",
+				(0, "\u{e9}\n".as_bytes()),
+			),
+		] {
+			let (code, out, err) = run_bytes(args, stdin, locale).await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			let line = stdin.escape_ascii().to_string();
+			assert_eq!(
+				(code, out.as_slice()),
+				expected,
+				"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+			);
+		}
+
+		// GNU counts `0` here; the search of the line goes past the step bound.
+		let line = format!("x{}c\n", "a".repeat(40));
+		let (code, out, err) = run_bytes(&[b"-cE", br"(a*)*\1b"], line.as_bytes(), "C.UTF-8").await;
+		assert_eq!((code, out.as_slice()), (2, &b""[..]), "{err}");
+		assert!(err.starts_with("grep: (standard input): "), "{err}");
+		assert!(err.contains("back-reference"), "{err}");
+		assert_eq!(err.lines().count(), 1, "{err}");
+	}
+
+	/// In a pattern list where some patterns hold a back-reference and some
+	/// do not, `-o` prints at each place the match that starts first, of
+	/// either kind, and the longer one where both start at the same place,
+	/// also under `-w` and `-i`. A line that either kind matches is selected,
+	/// also far into a long input and under `-x` and `-z`, and `-v` selects
+	/// only a line that neither matches. Failure mode: the patterns with a
+	/// back-reference were searched as their own text, so a line that only
+	/// they matched was missed, and `-o` printed the other kind's match where
+	/// theirs started first or ran longer. Each expectation is GNU grep
+	/// 3.11's.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn patterns_with_and_without_back_references_match_as_gnu_in_one_list() {
+		for (args, stdin, expected) in [
+			// Both start at the same place: the longer one.
+			(&["-o", "-e", "aab", "-e", r"\(.\)\1"][..], &b"aab cc\n"[..], (0, &b"aab\ncc\n"[..])),
+			(&["-o", "-e", "x", "-e", r"\(x\)\1y"], b"xxy x\n", (0, b"xxy\nx\n")),
+			// The one that starts first, of either kind.
+			(&["-o", "-e", "ab", "-e", r"\(c\)\1"], b"ab cc\n", (0, b"ab\ncc\n")),
+			(&["-o", "-e", "ab", "-e", r"\(c\)\1"], b"cc ab\n", (0, b"cc\nab\n")),
+			// A match that overlaps the one printed before it is not printed.
+			(&["-o", "-e", "cd", "-e", r"\(b\)\1c"], b"bbcd\n", (0, b"bbc\n")),
+			// A line that one kind alone matches.
+			(&["-e", "ab", "-e", r"\(x\)\1"], b"ab\nxx\nzz\n", (0, b"ab\nxx\n")),
+			// Under `-w`, `-x`, `-i`, `-v` and `-z`.
+			(&["-ow", "-e", "xx", "-e", r"\(x\)\1y"], b"xxy xx\n", (0, b"xxy\nxx\n")),
+			(&["-x", "-e", "xx", "-e", r"\(x\)\1y"], b"xxy\nxx\nxxyy\n", (0, b"xxy\nxx\n")),
+			(&["-oi", "-e", "X", "-e", r"\(x\)\1Y"], b"xXy x\n", (0, b"xXy\nx\n")),
+			(&["-v", "-e", "ab", "-e", r"\(x\)\1"], b"ab\nxx\nzz\n", (0, b"zz\n")),
+			(&["-z", "-e", "ab", "-e", r"\(x\)\1"], b"ab\0xx\0zz\0", (0, b"ab\0xx\0")),
+		] {
+			let (code, out) = run_in_locale(args, stdin, "C.UTF-8").await;
+			let line = stdin.escape_ascii();
+			assert_eq!((code, out.as_slice()), expected, "grep {args:?} on {line}");
+		}
+
+		// Far into a long input, also beside a pattern that matches an empty
+		// line.
+		for (input, plain, expected) in [
+			(format!("{}xx\nab\n", "zz\n".repeat(2000)), "ab", &b"2001:xx\n2002:ab\n"[..]),
+			(format!("{}\nxx\n", "abc\n".repeat(100)), "^$", b"101:\n102:xx\n"),
+		] {
+			let args = ["-n", "-e", plain, "-e", r"\(x\)\1"];
+			let (code, out) = run_in_locale(&args, input.as_bytes(), "C.UTF-8").await;
+			assert_eq!((code, out.as_slice()), (0, expected), "grep {args:?}");
 		}
 	}
 }
