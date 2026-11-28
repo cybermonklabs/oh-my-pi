@@ -10784,4 +10784,89 @@ mod tests {
 			assert_eq!((code, out.as_str()), (0, expected), "{script}: {}", capture.err());
 		}
 	}
+
+	#[test]
+	fn compile_errors_read_as_gnu_writes_them() {
+		// GNU sed 4.9's status and message (after `sed: `) on the input `a`,
+		// with nothing on stdout.
+		let cases: [(&[&str], &str); 4] = [
+			// An error is placed by the characters GNU has read.
+			(&["0,5 p"], "-e expression #1, char 5: invalid usage of line address 0"),
+			(&[": ;"], "-e expression #1, char 2: \":\" lacks a label"),
+			(&["s/a/b/pp"], "-e expression #1, char 8: multiple `p' options to `s' command"),
+			// An invalid interval is reported once its whole command is read,
+			// after an error of the pattern before it, with glibc's text.
+			(&[r"s/[z-a]a\{2,1\}/x/"], "-e expression #1, char 18: Invalid range end"),
+		];
+		for (args, message) in cases {
+			let (status, capture) = crate::host::run_util::<Sed>(args, "a\n", "/");
+			assert_eq!(
+				(status, capture.out().as_str(), capture.err()),
+				(1, "", format!("sed: {message}\n")),
+				"{args:?}"
+			);
+		}
+
+		// A script file's name is written as its bytes.
+		#[cfg(target_os = "linux")]
+		{
+			use std::os::unix::ffi::OsStrExt as _;
+
+			let dir = tempfile::tempdir().unwrap();
+			let name = std::ffi::OsStr::from_bytes(b"n\xff");
+			std::fs::write(dir.path().join(name), "k\n").unwrap();
+			let argv = ["sed".as_ref(), "-f".as_ref(), name].map(std::ffi::OsString::from);
+			let (mut host, capture) = Host::for_test("sed", "a\n", dir.path());
+			let status = Sed { matches: uu_app().try_get_matches_from(argv).unwrap() }.run(&mut host);
+			assert_eq!(
+				(status, capture.stdout(), capture.stderr()),
+				(1, Vec::new(), b"sed: file n\xff line 1: unknown command: `k'\n".to_vec())
+			);
+		}
+
+		// A comment may follow `!`.
+		let (status, capture) = crate::host::run_util::<Sed>(&["!#foo"], "a\n", "/");
+		assert_eq!((status, capture.out().as_str(), capture.err().as_str()), (0, "a\n", ""));
+
+		// A file that cannot be written fails where GNU's 4,096-byte stdio
+		// buffer meets the error: at the item (a line's text, or its newline)
+		// that does not fit, or at the last flush.
+		#[cfg(target_os = "linux")]
+		{
+			let numbers: String = (1..=100_000).map(|n| format!("{n}\n")).collect();
+			let long = format!("{}\n", "a".repeat(104)).repeat(1000);
+			let abc = "abc\n".repeat(1025);
+			let abcdefg = "abcdefg\n".repeat(1000);
+			let zeros = "a".repeat(5000);
+			let full = "/dev/full";
+			let cases: [(&[&str], &str, &str, &str); 12] = [
+				(&["-n", "w /dev/full"], &numbers, "", "couldn't write 4 items to /dev/full"),
+				(&["-n", "-e", "w /dev/full", "-e", "w /dev/full"], &numbers, "", "couldn't write 3 items to /dev/full"),
+				(&["-n", "w /dev/full"], &long, "", "couldn't write 104 items to /dev/full"),
+				(&["-n", "w /dev/full"], &abc, "", "couldn't write 3 items to /dev/full"),
+				(&["-n", "w /dev/full"], &abcdefg, "", "couldn't write 7 items to /dev/full"),
+				(&["-n", "w /dev/full"], &zeros, "", "couldn't write 5000 items to /dev/full"),
+				// Sed's own stdout on a full device.
+				(&["p"], "a\n", full, "couldn't flush stdout"),
+				(&["-n", "w /dev/stdout"], "a\n", full, "couldn't flush stdout"),
+				(&["-n", "w /dev/stdout"], &numbers, full, "couldn't write 4 items to stdout"),
+				(&["-n", "w //dev/stdout"], &numbers, full, "couldn't write 4 items to //dev/stdout"),
+				(&["-n", "w /dev/fd/1"], &numbers, full, "couldn't write 4 items to /dev/fd/1"),
+				(&["-n", "w /proc/self/fd/1"], &numbers, full, "couldn't write 4 items to /proc/self/fd/1"),
+			];
+			for (args, stdin, stdout, message) in cases {
+				let (mut host, capture) = Host::for_test("sed", stdin, "/");
+				if !stdout.is_empty() {
+					let file = std::fs::OpenOptions::new().write(true).open(stdout).unwrap();
+					host.set_test_stdout(crate::openfile::OpenFile::File(std::sync::Arc::new(file)));
+				}
+				let status = Sed { matches: test_matches(args) }.run(&mut host);
+				assert_eq!(
+					(status, capture.out().as_str(), capture.err()),
+					(4, "", format!("sed: {message}: No space left on device\n")),
+					"{args:?}"
+				);
+			}
+		}
+	}
 }
