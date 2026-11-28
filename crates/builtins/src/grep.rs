@@ -1152,6 +1152,10 @@ impl Drop for HaltGuard {
 /// Bytes requested per asynchronous input read.
 const READ_CHUNK: usize = 64 * 1024;
 
+/// Bytes GNU grep 3.11 asks for in its first read of an input: `-L -m 0`
+/// reads this much of standard input before it lists it.
+const FIRST_READ: usize = 96 * 1024;
+
 fn display_path_for_operand(operand: &OsStr, resolved: &Path, path: &Path) -> PathBuf {
 	let rel = path.strip_prefix(resolved).unwrap_or(path);
 	if rel.is_empty() {
@@ -1303,6 +1307,15 @@ async fn scan_into<M: Matcher, W: Write, D: Write>(
 	buf: &mut [u8],
 	mut delivery: Option<RecordDelivery<'_, D>>,
 ) -> io::Result<SearchResult> {
+	if sink.opts.max_count == Some(0) {
+		// `-L -m 0`, the one search that runs at a zero limit (see
+		// `Grep::run`), selects no line: as GNU grep does, it lists the
+		// input once its first read returns, and never runs the matcher.
+		input.read(buf).await?;
+		sink.write_path_record()?;
+		deliver_scan_output(input.host(), delivery.as_mut()).await?;
+		return Ok(sink.result);
+	}
 	let terminator = bound_terminator(searcher, sink.matcher);
 	let binary = sink.binary;
 	let mode = sink.opts.binary_files;
@@ -1877,7 +1890,7 @@ async fn search_stdin<M: Matcher>(
 		Some(_) => host.stdin.file().seek_async(SeekFrom::Current(0)).await.ok(),
 		None => None,
 	};
-	let mut buf = vec![0u8; READ_CHUNK];
+	let mut buf = vec![0u8; if opts.max_count == Some(0) { FIRST_READ } else { READ_CHUNK }];
 	let result = scan(
 		&mut ScanInput::Stdin(host),
 		&mut builder.build(),
@@ -1908,9 +1921,6 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 	rules: &PathRules,
 	opts: &Options,
 ) -> i32 {
-	if opts.max_count == Some(0) {
-		return 1;
-	}
 	let builder = build_searcher(cli, opts);
 	let fs = host.vfs();
 	let (_guard, outer) = HaltGuard::new();
@@ -2105,6 +2115,14 @@ impl AsyncUtility for Grep {
 			return 2;
 		},
 	};
+	let (files_with_matches, files_without_match) = resolve_file_list_modes(&matches);
+	// `-m 0` selects no line, so GNU grep exits before it compiles a pattern
+	// or opens an input, save that `-L` lists each input. `-q` lists nothing,
+	// nor does a standard output on the null device, which GNU takes for
+	// `-q`.
+	if max_count == Some(0) && (!files_without_match || cli.quiet || host.stdout_is_null_device()) {
+		return 1;
+	}
 	let matcher = match build_matcher(
 		host,
 		&patterns,
@@ -2132,7 +2150,6 @@ impl AsyncUtility for Grep {
 	let selects_no_record = (zero_patterns && !cli.invert) || inverted_empty_pattern;
 	patterns.clear();
 
-	let (files_with_matches, files_without_match) = resolve_file_list_modes(&matches);
 	let suppress_context =
 		cli.count || files_with_matches || files_without_match || cli.quiet || cli.only_matching;
 	let context = resolve_context(&cli, &matches);
