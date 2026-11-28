@@ -2,6 +2,7 @@
  * Tests for ExtensionRunner - conflict detection, error handling, tool wrapping.
  */
 
+import { jscDescribe } from "bun:jsc";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -1271,6 +1272,130 @@ describe("ExtensionRunner", () => {
 
 			// Two objects that refer to each other differ from one that refers to itself, as `Bun.deepEquals` answers.
 			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, true]);
+		});
+	});
+
+	describe("context history stamp", () => {
+		// JavaScriptCore's one-line description of an object, read for its structure's id and its structure's
+		// bracket; a line without either throws, so a Bun that prints them otherwise fails the case, never passes it.
+		const readStructure = (value: object): { id: string; kind: string } => {
+			const line = jscDescribe(value);
+			const id = /StructureID: (\d+)/.exec(line)?.[1];
+			const kind = /\(Structure 0x[0-9a-f]+:\[(.*)\]\)/.exec(line)?.[1];
+			if (id === undefined || kind === undefined) throw new Error(`Expected a structure and its id in: ${line}`);
+			return { id, kind };
+		};
+
+		/** `value` with every object and array inside it frozen. */
+		const deepFreeze = <T>(value: T): T => {
+			if (value !== null && typeof value === "object") {
+				for (const child of Object.values(value)) deepFreeze(child);
+				Object.freeze(value);
+			}
+			return value;
+		};
+
+		/** A copy of `value` at every level; a function, which `structuredClone` refuses, stays itself. */
+		const copyDeep = (value: unknown): unknown => {
+			if (Array.isArray(value)) return value.map(child => copyDeep(child));
+			if (value === null || typeof value !== "object") return value;
+			return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, copyDeep(child)]));
+		};
+
+		const contextRunner = async (extensionCode: string) => {
+			fs.writeFileSync(path.join(extensionsDir, "context-stamp.ts"), extensionCode);
+			const result = await loadTestExtensions();
+			return new ExtensionRunner(result.extensions, result.runtime, tempDir.path(), sessionManager, modelRegistry);
+		};
+
+		// The runner marks only its own copies of the history. A write on a session message moves that message to a
+		// shape of its own, and after some dozens of requests to a dictionary holding its own property table: memory a
+		// session gains at every provider request while an extension handles `context`.
+		it("keeps the session's messages on one shape, and none a dictionary, over 300 context requests on a growing history", async () => {
+			const runner = await contextRunner(
+				`export default pi => pi.on("context", event => ({ messages: event.messages.map(message => ({ ...message })) }));`,
+			);
+			const history: AgentMessage[] = [];
+			for (let request = 0; request < 300; request++) {
+				history.push({ role: "user", content: `request ${request}`, timestamp: request });
+				await runner.emitContext(history);
+			}
+
+			const structures = history.map(message => readStructure(message));
+			expect({
+				structureIds: new Set(structures.map(structure => structure.id)).size,
+				dictionaries: structures.filter(structure => structure.kind.includes("Dictionary")).length,
+			}).toEqual({ structureIds: 1, dictionaries: 0 });
+		});
+
+		// A session's history may be frozen, as a store's read-back hands it over. The runner writes only on its own
+		// copies, on the clone path and on the fallback a message `structuredClone` refuses sends it to, and a copy
+		// a handler leaves unchanged keeps its place in the cached prefix while the one it rewrites is this call's own.
+		it("never writes on a frozen history, through the copy and through the fallback, and keeps its per-call marks", async () => {
+			const rewriteOnThirdCall = `export default pi => {
+				let calls = 0;
+				pi.on("context", event => {
+					calls++;
+					return {
+						messages: event.messages.map(message =>
+							calls === 3 && message.role === "user" ? { ...message, content: "read b.ts" } : { ...message },
+						),
+					};
+				});
+			};`;
+			const expectFrozenHistoryKept = async (details: Record<string, unknown>) => {
+				const runner = await contextRunner(rewriteOnThirdCall);
+				const history = deepFreeze<AgentMessage[]>([
+					{ role: "user", content: "read a.ts", timestamp: 1 },
+					createAssistantMessage("reading a.ts"),
+					{
+						role: "toolResult",
+						toolCallId: "call-1",
+						toolName: "read",
+						content: [{ type: "text", text: "a.ts has 12 lines" }],
+						details,
+						isError: false,
+						timestamp: 3,
+					},
+				]);
+				const before = copyDeep(history);
+
+				const marks: boolean[][] = [];
+				for (let call = 1; call <= 3; call++) {
+					const projected = await runner.emitContext(history);
+					marks.push(projected.map(message => isPerCallContextMessage(message)));
+				}
+
+				expect(history).toEqual<unknown>(before);
+				expect(marks).toEqual([
+					[false, false, false],
+					[false, false, false],
+					[true, false, false],
+				]);
+			};
+
+			// Every message is data `structuredClone` copies: the handler gets the runner's clone.
+			await expectFrozenHistoryKept({ lines: 12 });
+			// `structuredClone` refuses a function: the runner copies the history on its fallback.
+			await expectFrozenHistoryKept({ lines: 12, format: () => "12 lines" });
+		});
+
+		// A spread copy carries its history position past a message the handler puts in front of it. Were it to lose
+		// that position, each message behind the insertion would read as rewritten and fall out of the cached prefix.
+		it("recognizes a handler's unchanged spread copies behind a message the handler inserts", async () => {
+			const runner = await contextRunner(
+				`export default pi => pi.on("context", event => ({
+					messages: [{ role: "user", content: "a.ts is generated", timestamp: 0 }, ...event.messages.map(message => ({ ...message }))],
+				}));`,
+			);
+
+			const projected = await runner.emitContext([
+				{ role: "user", content: "read a.ts", timestamp: 1 },
+				createAssistantMessage("reading a.ts"),
+				{ role: "user", content: "and b.ts", timestamp: 3 },
+			]);
+
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([true, false, false, false]);
 		});
 	});
 
