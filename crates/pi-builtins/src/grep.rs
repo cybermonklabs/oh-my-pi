@@ -5082,5 +5082,31 @@ mod tests {
 			}
 		}
 	}
+
+	/// GNU grep 3.11 reads `-P`'s `\d` as the ASCII digits alone in a UTF-8
+	/// locale, whichever PCRE2 it is built with, while `\p{Nd}` still holds
+	/// every decimal digit, `é` is still one character of either case, and a
+	/// line that is not UTF-8 is still searched. Failure mode: `\d` matched
+	/// `٣` (U+0663), as PCRE2's Unicode properties read it. Each expectation is
+	/// GNU grep 3.11's in the C.UTF-8 locale.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn perl_mode_reads_digits_as_ascii_in_a_utf8_locale() {
+		for (args, stdin, (code, out)) in [
+			(&["-Pc", r"\d"][..], &b"\xd9\xa3\n"[..], (1, &b"0\n"[..])),
+			(&["-Pxc", r"\D"], b"\xd9\xa3\n", (0, b"1\n")),
+			(&["-Po", r"\d+"], b"x\xd9\xa33\n", (0, b"3\n")),
+			(&["-Pc", r"\p{Nd}"], b"\xd9\xa3\n", (0, b"1\n")),
+			(&["-Pcw", "a"], b"a\xff\n", (0, b"1\n")),
+			(&["-Pic", "\u{e9}"], b"\xc3\x89\xff\n", (0, b"1\n")),
+			(&["-Po", "."], b"\xc3\xa9\xff\n", (0, "\u{e9}\n".as_bytes())),
+			(&["-Pc", "a.b"], b"a\xffb\n", (1, b"0\n")),
+		] {
+			assert_eq!(
+				run_in_locale(args, stdin, "C.UTF-8").await,
+				(code, out.to_vec()),
+				"grep {args:?}"
+			);
+		}
+	}
 }
 
