@@ -461,7 +461,7 @@ fn prompt_sp_default_mark_and_attributes() {
 				if it.peek() == Some(&'[') {
 					it.next();
 					let mut p = String::new();
-					while let Some(d) = it.next() {
+					for d in it.by_ref() {
 						if ('\x40'..='\x7e').contains(&d) {
 							if d == 'm' {
 								s.push('{');
