@@ -4191,5 +4191,78 @@ mod tests {
 			}
 		}
 	}
+
+	/// GNU grep 3.11's answers. In a UTF-8 locale the letter classes are
+	/// glibc's: `[:alpha:]` holds every letter and the digits that are not
+	/// ASCII, `[:upper:]` and `[:lower:]` the title-case letters too. `-i`
+	/// compares a range with the upper case of its ends, so `[a-Z]` runs from
+	/// `A` to `Z`, `[A-z]` holds no `_` and `[Z-a]` is refused; it reads
+	/// `[:lower:]` and `[:upper:]` as `[:alpha:]`, so `中` is a case of
+	/// `[[:lower:]]`; and `ı`, whose upper case is `I` there, is a case of `I`,
+	/// also in a class that holds `I`. In the C locale a range reads as written
+	/// and `-i` folds ASCII letters only. A back-reference in one pattern
+	/// leaves the others as they are, and `ı` stays a case of `I` on a line
+	/// that is not UTF-8, beside a pattern byte that is not UTF-8 too.
+	/// Regressed: `I` and `[[:upper:]]` did not match `ı`, `[a-Z]` was searched
+	/// as its own text (`-E` exited 2), `[A-z]` counted `_`, and `[[:lower:]]`
+	/// and `[[:upper:]]` held ASCII letters alone, `[[:alpha:]]` no digit.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_leaves_the_other_patterns_classes_as_they_are() {
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &["-ic", "I"][..], "\u{131}\n", (0, "1\n")),
+			("C.UTF-8", &["-ic", "[^I]"], "\u{131}\n", (1, "0\n")),
+			("C.UTF-8", &["-iFc", "I"], "\u{131}\n", (0, "1\n")),
+			("C.UTF-8", &["-ic", "\u{131}"], "I\n", (0, "1\n")),
+			("C.UTF-8", &["-ic", "[[:upper:]]"], "\u{131}\n", (0, "1\n")),
+			("C.UTF-8", &["-ic", "[^[:upper:]]"], "\u{131}\n", (1, "0\n")),
+			("C.UTF-8", &["-iEc", "[]I]"], "\u{131}\n", (0, "1\n")),
+			("C", &["-ic", "[^[:upper:]]"], "\u{131}\n", (0, "1\n")),
+			("C", &["-ic", "I"], "\u{131}\n", (1, "0\n")),
+			("C", &["-ic", "\u{131}"], "I\n", (1, "0\n")),
+			("C.UTF-8", &["-ic", "[a-Z]"], "b\n", (0, "1\n")),
+			("C.UTF-8", &["-iEc", "[a-Z]"], "b\n", (0, "1\n")),
+			("C.UTF-8", &["-ic", "[A-z]"], "_\n", (1, "0\n")),
+			("C", &["-ic", "[a-Z]"], "a\nB\n", (1, "0\n")),
+			("C", &["-ic", "[A-z]"], "_\n", (0, "1\n")),
+			("C.UTF-8", &["-ci", "^[[:lower:]]$"], "\u{4e2d}\n", (0, "1\n")),
+			("C.UTF-8", &["-ci", "^[^[:lower:]]$"], "\u{4e2d}\n", (1, "0\n")),
+			("C.UTF-8", &["-ci", "[Z-a]"], "x\n", (2, "")),
+			("C.UTF-8", &["-c", "[[:alpha:]]"], "\u{663}\n", (0, "1\n")),
+			("C.UTF-8", &["-c", "[[:upper:]]"], "\u{1c5}\n", (0, "1\n")),
+			("C.UTF-8", &["-c", "-e", "^[[:lower:]]$", "-e", r"\(y\)\1"], "\u{aa}\n", (0, "1\n")),
+			("C.UTF-8", &["-c", "-e", "^[[:alpha:]]$", "-e", r"\(y\)\1"], "\u{216b}\n", (0, "1\n")),
+			("C.UTF-8", &["-c", "-e", r"\w", "-e", r"q\(z\)\1"], "\u{b2}\n", (1, "0\n")),
+			("C.UTF-8", &["-ci", "-e", "^[[:lower:]]$", "-e", r"\(y\)\1"], "A\n", (0, "1\n")),
+			("C.UTF-8", &["-ci", "-e", "^I$", "-e", r"\(y\)\1"], "\u{131}\n", (0, "1\n")),
+			("C.UTF-8", &["-ci", "-e", "[A-z]", "-e", r"\(y\)\1"], "_\n", (1, "0\n")),
+		] {
+			assert_eq!(
+				run_in_locale(args, stdin.as_bytes(), locale).await,
+				(expected.0, expected.1.as_bytes().to_vec()),
+				"LC_ALL={locale} grep {args:?}"
+			);
+		}
+		#[cfg(unix)]
+		{
+			use std::os::unix::ffi::OsStrExt as _;
+
+			for (args, stdin, expected) in [
+				(&[&b"-ic"[..], b"-e", b"\xc4\xb1", b"-e", b"\xe9x"][..], &b"I\xff\n"[..], &b"1\n"[..]),
+				(&[b"-ic", b"[\xc4\xb1\xe9]"], b"I\xff\n", b"1\n"),
+				(&[b"-ic", b"\xc4\xb1"], b"I\xff\n", b"1\n"),
+				(&[b"-aio", b"\\<\xc4\xb1"], b"zqxjvbpygfwmucldrhno \xff I\n", b"I\n"),
+			] {
+				let argv: Vec<&OsStr> = std::iter::once(OsStr::new("grep"))
+					.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+					.collect();
+				let vars = [("LC_ALL", "C.UTF-8")];
+				let (code, out, _) =
+					crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+				let shown: Vec<String> =
+					args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				assert_eq!((code, out.as_slice()), (0, expected), "LC_ALL=C.UTF-8 grep {shown:?}");
+			}
+		}
+	}
 }
 
