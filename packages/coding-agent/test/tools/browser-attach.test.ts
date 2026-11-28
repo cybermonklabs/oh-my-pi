@@ -1440,3 +1440,104 @@ describe("probeCdpStatus", () => {
 		}
 	});
 });
+
+// The open's viewport must reach a connected browser's tab whatever that tab shows when the open adopts it. Each
+// start page needs no network outside this test: a blank page, a page of Chromium's own (one that commits without
+// the network, unlike chrome://newtab) and a web page this test serves.
+describe.skipIf(!CHROMIUM_AVAILABLE)("a connected browser's tab takes the viewport an open asks for", () => {
+	let server: Bun.Server<undefined> | undefined;
+	beforeAll(() => {
+		server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch() {
+				return new Response("<!doctype html><title>start</title><p>start page</p>", {
+					headers: { "content-type": "text/html" },
+				});
+			},
+		});
+	});
+	afterAll(() => {
+		server?.stop(true);
+	});
+
+	const startPages: Array<[string, () => string]> = [
+		["a blank page", () => "about:blank"],
+		["a page of Chromium's own", () => "chrome://version/"],
+		["a web page", () => `http://127.0.0.1:${server!.port}/`],
+	];
+	for (const [label, startUrl] of startPages) {
+		test(`on ${label}`, async () => {
+			const exe = await ensureChromiumExecutable();
+			if (!exe) throw new Error("Expected a Chromium executable");
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-connected-start-"));
+			const port = await findFreeCdpPort();
+			const child = Bun.spawn(
+				[
+					exe,
+					"--headless=new",
+					"--no-sandbox",
+					"--no-first-run",
+					"--use-mock-keychain",
+					"--window-size=900,700",
+					"--force-device-scale-factor=2",
+					...RENDERER_PRIORITY_ARGS,
+					`--user-data-dir=${root}`,
+					`--remote-debugging-port=${port}`,
+					"about:blank",
+				],
+				{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+			);
+			const session = makeSession();
+			const prelude = createBrowserPrelude(session);
+			const invoke = (parameters: unknown) => prelude.invoke(parameters, { session, toolCallId: "connected-start" });
+			const name = `connected-start-${crypto.randomUUID()}`;
+			try {
+				await waitForCdp(`http://127.0.0.1:${port}`, 15_000);
+				// The tab shows the start page before the open: a client of the test's own navigates it there, since
+				// headless Chromium started on chrome://version/ shows chrome://new-tab-page/ instead (the review's run).
+				const start = startUrl();
+				const puppeteer = await loadPuppeteer();
+				const driver = await puppeteer.connect({ browserURL: `http://127.0.0.1:${port}`, defaultViewport: null });
+				const [startTab] = await driver.pages();
+				if (!startTab) throw new Error("Chromium has no tab");
+				await startTab.goto(start);
+				await driver.disconnect();
+				// Each open names that page as its target. The open that sizes the tab comes once the page has
+				// committed: while a tab's first navigation is pending, Chromium applies no size at all (its own defect,
+				// reported apart), which is not what these rows test.
+				const app = { cdp_url: `http://127.0.0.1:${port}`, target: start };
+				const href = { action: "run", name, code: "return await tab.evaluate(() => location.href);" };
+				let committed = false;
+				while (!committed) {
+					// Chromium tells this test nothing when a page commits, so each round adopts the tab without a size
+					// and asks the page.
+					let details: unknown;
+					try {
+						await invoke({ action: "open", name, app });
+						details = (await invoke(href)).details;
+					} catch {
+						// No target matches a page that has not committed yet; the next round asks again.
+					}
+					committed = !!details && typeof details === "object" && "value" in details && details.value === start;
+					await invoke({ action: "close", name }).catch(() => {});
+					if (!committed) await Bun.sleep(100);
+				}
+				const asked = { width: 390, height: 844, deviceScaleFactor: 2 };
+				const sized = await invoke({ action: "open", name, app, viewport: { width: 390, height: 844 } });
+				expect(sized.details).toMatchObject({ viewport: asked });
+				const page = await invoke({
+					action: "run",
+					name,
+					code: "return await tab.evaluate(() => ({ width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio }));",
+				});
+				expect(page.details).toMatchObject({ value: asked });
+			} finally {
+				await invoke({ action: "close", name }).catch(() => {});
+				await gracefulKillTreeOnce(child.pid);
+				await child.exited;
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		}, 30_000);
+	}
+});
