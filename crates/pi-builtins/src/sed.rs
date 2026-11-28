@@ -138,6 +138,7 @@ pub enum Address {
 /// A single part of an RE replacement
 pub enum ReplacementPart {
 	Literal(String), // Normal text
+	Byte(u8),        // A byte a numeric escape names, from 0x80 up
 	WholeMatch,      // &
 	Group(u32),      // \1 to \9
 }
@@ -181,14 +182,15 @@ impl ReplacementTemplate {
 		Self { parts, max_group_number: max_group_number.try_into().unwrap() }
 	}
 
-	/// Apply the template to the given RE captures.
+	/// Apply the template to the given RE captures, which may hold bytes that
+	/// are not UTF-8.
 	/// Example:
 	/// let result = regex.replace_all(input, |caps: &Captures| {
 	///    template.apply_captures(&command, caps) });
 	/// Returns an error if a backreference in the template was not matched by
 	/// the RE.
-	pub fn apply_captures(&self, command: &Command, caps: &Captures) -> SedResult<String> {
-		let mut result = String::new();
+	pub fn apply_captures(&self, command: &Command, caps: &Captures) -> SedResult<Vec<u8>> {
+		let mut result = Vec::new();
 
 		// Invalid group numbers may end here through (unkown at compile time)
 		// reused REs.
@@ -201,15 +203,17 @@ impl ReplacementTemplate {
 
 		for part in &self.parts {
 			match part {
-				ReplacementPart::Literal(s) => result.push_str(s),
+				ReplacementPart::Literal(s) => result.extend_from_slice(s.as_bytes()),
+
+				ReplacementPart::Byte(byte) => result.push(*byte),
 
 				ReplacementPart::WholeMatch => {
-					result.push_str(caps.get(0)?.map_or_default(|m| m.as_str()));
+					result.extend_from_slice(caps.get(0)?.map_or_default(|m| m.as_bytes()));
 				},
 
 				ReplacementPart::Group(n) => {
 					let i: usize = (*n).try_into().unwrap();
-					result.push_str(caps.get(i)?.map_or_default(|m| m.as_str()));
+					result.extend_from_slice(caps.get(i)?.map_or_default(|m| m.as_bytes()));
 				},
 			}
 		}
@@ -218,14 +222,16 @@ impl ReplacementTemplate {
 	}
 
 	/// Apply the template to the given RE single match.
-	pub fn apply_match(&self, m: &Match) -> String {
-		let mut result = String::new();
+	pub fn apply_match(&self, m: &Match) -> Vec<u8> {
+		let mut result = Vec::new();
 
 		for part in &self.parts {
 			match part {
-				ReplacementPart::Literal(s) => result.push_str(s),
+				ReplacementPart::Literal(s) => result.extend_from_slice(s.as_bytes()),
 
-				ReplacementPart::WholeMatch => result.push_str(m.as_str()),
+				ReplacementPart::Byte(byte) => result.push(*byte),
+
+				ReplacementPart::WholeMatch => result.extend_from_slice(m.as_bytes()),
 
 				ReplacementPart::Group(_) => {
 					panic!("unexpected Regex group replacement")
@@ -388,7 +394,7 @@ mod tests {
 		let cmd = Command::default();
 
 		let result = template.apply_captures(&cmd, &caps).unwrap();
-		assert_eq!(result, "");
+		assert_eq!(result, b"");
 	}
 
 	#[test]
@@ -400,7 +406,7 @@ mod tests {
 		let cmd = Command::default();
 
 		let result = template.apply_captures(&cmd, &caps).unwrap();
-		assert_eq!(result, "hello");
+		assert_eq!(result, b"hello");
 	}
 
 	#[test]
@@ -415,7 +421,7 @@ mod tests {
 		let cmd = Command::default();
 
 		let result = template.apply_captures(&cmd, &caps).unwrap();
-		assert_eq!(result, "got: foo42");
+		assert_eq!(result, b"got: foo42");
 	}
 
 	#[test]
@@ -430,7 +436,7 @@ mod tests {
 		let cmd = Command::default();
 
 		let result = template.apply_captures(&cmd, &caps).unwrap();
-		assert_eq!(result, "number: 42");
+		assert_eq!(result, b"number: 42");
 	}
 
 	#[test]
@@ -447,7 +453,7 @@ mod tests {
 		let cmd = Command::default();
 
 		let result = template.apply_captures(&cmd, &caps).unwrap();
-		assert_eq!(result, "key: x, value: 123");
+		assert_eq!(result, b"key: x, value: 123");
 	}
 
 	#[test]
@@ -603,7 +609,7 @@ use crate::sed::{
 		Address, Command, CommandData, ProcessingContext, RegexMode, ReplacementPart,
 		ReplacementTemplate, Substitution, Transliteration,
 	},
-	delimited_parser::{parse_char_escape, parse_regex, parse_transliteration},
+	delimited_parser::{parse_byte_escape, parse_char_escape, parse_regex, parse_transliteration},
 	error_handling::{ScriptLocation, compilation_error, semantic_error},
 	fast_regex::Regex,
 	named_writer::NamedWriter,
@@ -1337,7 +1343,13 @@ pub fn compile_replacement(
 
 						// other escape sequences
 						_ => {
-							if let Some(decoded) = parse_char_escape(line) {
+							// A numeric escape from 0x80 up is a byte, as in GNU sed.
+							if let Some(byte) = parse_byte_escape(line) {
+								if !literal.is_empty() {
+									parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+								}
+								parts.push(ReplacementPart::Byte(byte));
+							} else if let Some(decoded) = parse_char_escape(line) {
 								literal.push(decoded);
 							} else {
 								literal.push('\\');
@@ -3703,6 +3715,7 @@ use crate::sed::error_handling::SedResult;
 use crate::sed::{
 	command::{RE_DUP_MAX, RegexMode},
 	error_handling::compilation_error,
+	fast_regex::byte_marker,
 	script_char_provider::ScriptCharProvider,
 	script_line_provider::ScriptLineProvider,
 };
@@ -3865,6 +3878,41 @@ pub fn parse_char_escape(line: &mut ScriptCharProvider) -> Option<char> {
 			}
 		},
 		_ => None,
+	}
+}
+
+/// Parse a numeric escape (`\dNNN`, `\oNNN` or `\xHH`) that names a byte from
+/// 0x80 up, which GNU sed writes as that byte, not as the character of the
+/// same code. At entry line.current() must have advanced after the `\\`.
+/// Advance line past the escape if it is one, else leave it where it was.
+pub fn parse_byte_escape(line: &mut ScriptCharProvider) -> Option<u8> {
+	if line.eol() {
+		return None;
+	}
+	let at = line.get_pos();
+	let (is_digit, ndigits, radix): (fn(char) -> bool, usize, u32) = match line.current() {
+		'd' => (|c| c.is_ascii_digit(), 3, 10),
+		'o' => (is_ascii_octal_digit, 3, 8),
+		'x' => (|c| c.is_ascii_hexdigit(), 2, 16),
+		_ => return None,
+	};
+	line.advance();
+	let byte = parse_numeric_escape(line, is_digit, ndigits, radix)
+		.and_then(|decoded| u8::try_from(u32::from(decoded)).ok())
+		.filter(|byte| *byte >= 0x80);
+	if byte.is_none() {
+		line.set_position(at);
+	}
+	byte
+}
+
+/// Append to a pattern the bytes numeric escapes name: where they are UTF-8
+/// the characters they encode, and each other byte as its marker (see
+/// [`byte_marker`]), which the engines read as that byte.
+fn push_pattern_bytes(pattern: &mut String, bytes: &[u8]) {
+	for chunk in bytes.utf8_chunks() {
+		pattern.push_str(chunk.valid());
+		pattern.extend(chunk.invalid().iter().copied().map(byte_marker));
 	}
 }
 
@@ -4045,6 +4093,25 @@ pub fn parse_regex(
 					// omits the backspace escape for exactly this conflict.
 					result.push_str("\\b");
 					line.advance();
+					continue;
+				}
+				if let Some(byte) = parse_byte_escape(line) {
+					// A run of byte escapes is read whole, so that one that is
+					// UTF-8 is the character it encodes (`\xc3\xa9` is `é`).
+					let mut bytes = vec![byte];
+					loop {
+						let at = line.get_pos();
+						if line.eol() || line.current() != '\\' {
+							break;
+						}
+						line.advance();
+						let Some(byte) = parse_byte_escape(line) else {
+							line.set_position(at);
+							break;
+						};
+						bytes.push(byte);
+					}
+					push_pattern_bytes(&mut result, &bytes);
 					continue;
 				}
 				if let Some(decoded) = parse_char_escape(line) {
@@ -6742,7 +6809,9 @@ pub mod fast_regex {
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use std::{cell::OnceCell, error::Error, iter::Peekable, str::Chars, sync::LazyLock};
+use std::{
+	cell::OnceCell, error::Error, fmt::Write as _, iter::Peekable, str::Chars, sync::LazyLock,
+};
 
 use fancy_regex::{
 	CaptureMatches as FancyCaptureMatches, Captures as FancyCaptures, Regex as FancyRegex,
@@ -6789,6 +6858,7 @@ static NEEDS_RE: LazyLock<RustRegex> = LazyLock::new(|| {
              | \\[WwDdSsPp]      # Unicode classes
              | \\[AzBb]          # Empty matches
              | \\[0-9]           # Back-references
+             | [\x{10FF80}-\x{10FFFF}] # Bytes numeric escapes name
            )
         ",
 	)
@@ -6905,6 +6975,32 @@ impl LiteralMatcher {
 			},
 		}
 	}
+}
+
+/// The character that stands, in a pattern, for a byte from 0x80 up that a
+/// numeric escape names and that is no character (`\xe9`): a private-use
+/// character of the last plane, which no step of the BRE translation reads
+/// as syntax. The byte engine reads it back as that byte ([`spell_bytes`]).
+pub fn byte_marker(byte: u8) -> char {
+	char::from_u32(0x10_FF00 + u32::from(byte)).expect("a scalar value")
+}
+
+/// Spell for `regex::bytes` each byte marker (see [`byte_marker`]) of
+/// `pattern`: in Unicode mode `\xHH` names a character, `(?-u:\xHH)` the byte.
+fn spell_bytes(pattern: &str) -> std::borrow::Cow<'_, str> {
+	let is_marker = |c: char| ('\u{10FF80}'..='\u{10FFFF}').contains(&c);
+	if !pattern.contains(is_marker) {
+		return std::borrow::Cow::Borrowed(pattern);
+	}
+	let mut result = String::with_capacity(pattern.len() + 8);
+	for c in pattern.chars() {
+		if is_marker(c) {
+			let _ = write!(result, r"(?-u:\x{:02X})", u32::from(c) - 0x10_FF00);
+		} else {
+			result.push(c);
+		}
+	}
+	std::borrow::Cow::Owned(result)
 }
 
 /// Return the passed pattern without any backslash escapes.
@@ -7121,7 +7217,8 @@ impl Regex {
 			let inside_chars = searched_by_byte(pattern).then(OnceCell::new);
 			Ok(Self::Fancy(FancyRegex::new(&ensure_dotall(pattern))?, inside_chars))
 		} else if NEEDS_RE.is_match(pattern) {
-			Ok(Self::Byte(ByteRegex::new(&ensure_dotall(pattern))?, searched_by_byte(pattern)))
+			let regex = ByteRegex::new(&spell_bytes(&ensure_dotall(pattern)))?;
+			Ok(Self::Byte(regex, searched_by_byte(pattern)))
 		} else {
 			Ok(Self::Literal(LiteralMatcher::new(&remove_escapes(pattern))))
 		}
@@ -7175,6 +7272,7 @@ impl Regex {
 		match self {
 			Regex::Literal(m) => CaptureMatches::Literal(Box::new(m.iter(hay.bytes).map(
 				move |(start, end, text)| {
+					let text = text.as_bytes();
 					Ok(Captures { groups: Groups::Literal(Match { start, end, text }), offset })
 				},
 			))),
@@ -7230,7 +7328,9 @@ impl Regex {
 	fn captures_in<'t>(&self, hay: Haystack<'t>, offset: usize) -> SedResult<Option<Captures<'t>>> {
 		let groups = match self {
 			Regex::Literal(m) => {
-				m.find(hay.bytes).map(|(start, end, text)| Groups::Literal(Match { start, end, text }))
+				m.find(hay.bytes).map(|(start, end, text)| {
+					Groups::Literal(Match { start, end, text: text.as_bytes() })
+				})
 			},
 
 			Regex::Byte(re, _) => re.captures(hay.bytes).map(Groups::Byte),
@@ -7258,14 +7358,13 @@ impl Regex {
 
 	fn find_in<'t>(&self, hay: Haystack<'t>) -> SedResult<Option<Match<'t>>> {
 		match self {
-			Regex::Literal(m) => Ok(m.find(hay.bytes).map(|(start, end, text)| Match { start, end, text })),
+			Regex::Literal(m) => Ok(m.find(hay.bytes)
+				.map(|(start, end, text)| Match { start, end, text: text.as_bytes() })),
 
 			Regex::Byte(re, _) => {
 				let haystack = hay.bytes;
 				if let Some(m) = re.find(haystack) {
-					// Attempt UTF-8 decode for the match region only
-					let text = std::str::from_utf8(&haystack[m.start()..m.end()])
-						.map_err(|e| SedError::new(2, e.to_string()))?;
+					let text = &haystack[m.start()..m.end()];
 					Ok(Some(Match { start: m.start(), end: m.end(), text }))
 				} else {
 					Ok(None)
@@ -7273,7 +7372,9 @@ impl Regex {
 			},
 
 			Regex::Fancy(re, _) => match re.find(hay.text()) {
-				Ok(Some(m)) => Ok(Some(Match { start: m.start(), end: m.end(), text: m.as_str() })),
+				Ok(Some(m)) => {
+					Ok(Some(Match { start: m.start(), end: m.end(), text: m.as_str().as_bytes() }))
+				},
 				Ok(None) => Ok(None),
 				Err(e) => Err(SedError::new(2, e.to_string())),
 			},
@@ -7380,7 +7481,7 @@ impl<'t> Iterator for FancyByBytes<'t> {
 pub struct Match<'t> {
 	start: usize,   // Match start
 	end:   usize,   // Match end
-	text:  &'t str, // Actual match
+	text:  &'t [u8], // Actual match, which need not be UTF-8
 }
 
 /// Provide interface compatible with Regex::Match.
@@ -7393,7 +7494,7 @@ impl<'t> Match<'t> {
 		self.end
 	}
 
-	pub fn as_str(&self) -> &'t str {
+	pub fn as_bytes(&self) -> &'t [u8] {
 		self.text
 	}
 
@@ -7428,19 +7529,14 @@ impl<'t> Captures<'t> {
 		let m = match &self.groups {
 			Groups::Literal(m) => (i == 0).then(|| m.clone()),
 			Groups::Byte(caps) => match caps.get(i) {
-				Some(m) => Some(Match {
-					start: m.start(),
-					end:   m.end(),
-					text:  std::str::from_utf8(m.as_bytes())
-						.map_err(|e| SedError::new(1, e.to_string()))?,
-				}),
+				Some(m) => Some(Match { start: m.start(), end: m.end(), text: m.as_bytes() }),
 				None => None,
 			},
 			Groups::Fancy(caps) => {
-				caps.get(i).map(|m| Match { start: m.start(), end: m.end(), text: m.as_str() })
+				caps.get(i).map(|m| Match { start: m.start(), end: m.end(), text: m.as_str().as_bytes() })
 			},
 			Groups::Empty { at, groups } => {
-				(groups.get(i) == Some(&true)).then_some(Match { start: *at, end: *at, text: "" })
+				(groups.get(i) == Some(&true)).then_some(Match { start: *at, end: *at, text: b"" })
 			},
 		};
 		Ok(m.map(|m| m.shifted(self.offset)))
@@ -8575,11 +8671,11 @@ fn substitute(
 			match regex.find(pattern) {
 				Err(e) => Err(e),
 				Ok(Some(m)) => {
-					text = Some(pattern.as_str()?.as_bytes());
+					text = Some(pattern.as_bytes());
 					result.extend_from_slice(&text.unwrap()[last_end..m.start()]);
 
 					let replacement = sub.replacement.apply_match(&m);
-					result.extend_from_slice(replacement.as_bytes());
+					result.extend_from_slice(&replacement);
 					replaced = true;
 					last_end = m.end();
 					Ok(())
@@ -8594,11 +8690,11 @@ fn substitute(
 				Err(e) => Err(e),
 				Ok(Some(caps)) => {
 					let m = caps.get(0)?.unwrap();
-					text = Some(pattern.as_str()?.as_bytes());
+					text = Some(pattern.as_bytes());
 					result.extend_from_slice(&text.unwrap()[last_end..m.start()]);
 
 					let replacement = sub.replacement.apply_captures(command, &caps)?;
-					result.extend_from_slice(replacement.as_bytes());
+					result.extend_from_slice(&replacement);
 					replaced = true;
 					last_end = m.end();
 					Ok(())
@@ -8622,17 +8718,17 @@ fn substitute(
 
 					// Always write the unmatched text before this match.
 					if text.is_none() {
-						text = Some(pattern.as_str()?.as_bytes());
+						text = Some(pattern.as_bytes());
 					}
 					result.extend_from_slice(&text.unwrap()[last_end..m.start()]);
 
 					if sub.occurrence == 0 || count == sub.occurrence {
 						let replacement = sub.replacement.apply_captures(command, &caps)?;
-						result.extend_from_slice(replacement.as_bytes());
+						result.extend_from_slice(&replacement);
 						replaced = true;
 					} else {
 						// Not the target match — leave the match unchanged.
-						result.extend_from_slice(m.as_str().as_bytes());
+						result.extend_from_slice(m.as_bytes());
 					}
 
 					last_end = m.end();
