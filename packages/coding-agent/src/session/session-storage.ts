@@ -63,6 +63,33 @@ export interface SessionStorageStat {
 	mtime: Date;
 }
 
+/**
+ * A session file opened for reading once, through one descriptor: every range
+ * comes from the file it opened, however the session path changes afterwards
+ * (see {@link SessionStorageWriter.openReaderSync}).
+ */
+export interface SessionFileReader {
+	/** UTF-8 bytes the file held when the reader opened it. */
+	readonly size: number;
+	/**
+	 * Where the last line written by the writer that opened this reader ends
+	 * in this file, or `undefined` when that writer wrote no line to this file:
+	 * none yet, or the session path named another file since.
+	 */
+	readonly writtenEnd: number | undefined;
+	/** The UTF-8 bytes `[start, end)` of the file, or fewer when it ends sooner. */
+	readTextRangeSync(start: number, end: number): string;
+	close(): void;
+}
+
+/** Where {@link SessionStorageWriter.appendExpectedSync} may land a line. */
+export interface SessionAppendExpectation {
+	/** UTF-8 bytes the file must hold before the line. */
+	size: number;
+	/** When set, the file must also be the one this reader opened, and the session path must still name it. */
+	file?: SessionFileReader;
+}
+
 export interface SessionStorageWriter {
 	/**
 	 * Append one newline-terminated line.
@@ -84,6 +111,17 @@ export interface SessionStorageWriter {
 	 * Indexed backends update the local index immediately and queue remote I/O.
 	 */
 	appendSync?(line: string): void;
+	/**
+	 * {@link appendSync} that lands the line only where `expected` allows. The
+	 * check runs under the lock the append takes, right before the write, so
+	 * no writer that takes that lock changes the file between them. When it
+	 * fails, nothing is written, no error is latched, and it throws a
+	 * {@link SessionWriteConflictError} whose `actualSize` is what the file
+	 * held. Optional, with {@link openReaderSync}: file storage implements both.
+	 */
+	appendExpectedSync?(line: string, expected: SessionAppendExpectation): void;
+	/** Open the file the session path names for reading (see {@link SessionFileReader}). */
+	openReaderSync?(): SessionFileReader;
 	/** Resolve once all queued appends complete. No fsync. */
 	flush(): Promise<void>;
 	/** Drain synchronously flushable queued work when the backend supports it. No fsync. */
@@ -301,6 +339,48 @@ function statPathByHandle(filePath: string): fs.BigIntStats | undefined {
 	}
 }
 
+/** {@link SessionFileReader} of the file backend: one read-only descriptor. */
+class FileSessionReader implements SessionFileReader {
+	readonly size: number;
+	readonly writtenEnd: number | undefined;
+	/** Identity of the file the reader opened, read through its descriptor. */
+	readonly ino: bigint;
+	readonly dev: bigint;
+	#fd: number;
+
+	/** Open `fpath`; `writtenEnd` holds only when that is `written`, the file it ends in. */
+	constructor(fpath: string, written: { ino: bigint; dev: bigint }, writtenEnd: number | undefined) {
+		const fd = fs.openSync(fpath, "r");
+		let opened: fs.BigIntStats;
+		try {
+			opened = fs.fstatSync(fd, { bigint: true });
+		} catch (err) {
+			fs.closeSync(fd);
+			throw err;
+		}
+		this.#fd = fd;
+		this.ino = opened.ino;
+		this.dev = opened.dev;
+		this.size = Number(opened.size);
+		this.writtenEnd = opened.ino === written.ino && opened.dev === written.dev ? writtenEnd : undefined;
+	}
+
+	readTextRangeSync(start: number, end: number): string {
+		const buffer = Buffer.allocUnsafe(Math.max(0, end - start));
+		let read = 0;
+		while (read < buffer.length) {
+			const bytes = fs.readSync(this.#fd, buffer, read, buffer.length - read, start + read);
+			if (bytes === 0) break;
+			read += bytes;
+		}
+		return buffer.toString("utf8", 0, read);
+	}
+
+	close(): void {
+		fs.closeSync(this.#fd);
+	}
+}
+
 class FileSessionStorageWriter implements SessionStorageWriter {
 	#fd: number;
 	/** Identity of the file `#fd` is open on: fixed for the descriptor's lifetime, so read once per descriptor. */
@@ -310,6 +390,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * last found it naming `#fd`; reset whenever `#fd` changes.
 	 */
 	#pathIdentity: { ino: bigint; dev: bigint } | undefined;
+	/** Where the last line this writer wrote ends in the file `#fd` holds: `undefined` before the first and after a re-open. */
+	#writtenEnd: number | undefined;
 	#fpath: string;
 	#publishLock: ((append: () => void, landed: () => boolean) => void) | undefined;
 	#closed = false;
@@ -398,6 +480,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#fd = nextFd;
 		this.#heldIdentity = undefined;
 		this.#pathIdentity = undefined;
+		this.#writtenEnd = undefined;
 		writerRegistry.register(this, nextFd, this);
 		const next = fs.fstatSync(nextFd, { bigint: true });
 		this.#heldIdentity = { ino: next.ino, dev: next.dev };
@@ -420,8 +503,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		return error;
 	}
 
-	/** Append `line` at the end of the held descriptor, rolling back to `originalSize` on failure. */
-	#writeNow(line: string, originalSize: number): void {
+	/** Append `line` at the end of the held descriptor, rolling back to `originalSize` on failure. Returns where it ends. */
+	#writeNow(line: string, originalSize: number): number {
 		const buf = Buffer.from(line, "utf-8");
 		let offset = 0;
 		try {
@@ -461,9 +544,25 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 			}
 			throw writeError;
 		}
+		return originalSize + buf.length;
 	}
 
 	appendSync(line: string): void {
+		this.#append(line, undefined);
+	}
+
+	appendExpectedSync(line: string, expected: SessionAppendExpectation): void {
+		const refused = this.#append(line, expected);
+		if (refused) throw refused;
+	}
+
+	openReaderSync(): SessionFileReader {
+		if (this.#closed) throw new Error("Writer closed");
+		return new FileSessionReader(this.#fpath, this.#heldFile(), this.#writtenEnd);
+	}
+
+	/** Append `line`; with `expected`, only when the file it would land in meets it, else write nothing and return the conflict. */
+	#append(line: string, expected: SessionAppendExpectation | undefined): SessionWriteConflictError | undefined {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		// Write in-body so software crash after the call still sees the entry.
@@ -472,18 +571,40 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		// post-checkpoint event. flush/flushSync remain no-op drains (no fsync).
 		// The publish lock serializes the append against a concurrent rewrite's
 		// check-then-rename, which would otherwise erase the appended turn.
+		let refused: SessionWriteConflictError | undefined;
+		const write = (size: number): void => {
+			refused = undefined;
+			if (expected) {
+				let lands = size === expected.size;
+				const { file } = expected;
+				if (lands && file) {
+					const held = this.#heldFile();
+					lands =
+						file instanceof FileSessionReader &&
+						file.ino === held.ino &&
+						file.dev === held.dev &&
+						this.#pathNamesHeld() === true;
+				}
+				if (!lands) {
+					refused = new SessionWriteConflictError(this.#fpath, expected.size, size);
+					return;
+				}
+			}
+			this.#writtenEnd = this.#writeNow(line, size);
+		};
 		try {
 			if (this.#publishLock) {
 				this.#publishLock(
-					() => this.#writeNow(line, this.#reopenIfReplaced()),
+					() => write(this.#reopenIfReplaced()),
 					() => this.#holdsLivePath(),
 				);
 			} else {
-				this.#writeNow(line, fs.fstatSync(this.#fd).size);
+				write(fs.fstatSync(this.#fd).size);
 			}
 		} catch (err) {
 			throw this.#recordError(err);
 		}
+		return refused;
 	}
 
 	async append(line: string): Promise<void> {
@@ -679,7 +800,7 @@ export function probeSessionLeases(sessionIds: readonly string[]): SessionLeaseR
 }
 
 /** Approximate size (UTF-16 units synchronously, bytes through a sink) buffered per staging-file write when streaming a body. */
-const LINE_STREAM_CHUNK = 1 << 20;
+export const LINE_STREAM_CHUNK = 1 << 20;
 
 /**
  * Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation.

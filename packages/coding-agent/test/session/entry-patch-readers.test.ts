@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
+import { TRANSCRIPT_READ_CAP } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { readRpcSubagentTranscript } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -195,6 +196,95 @@ describe("entry patch records and the readers of a session", () => {
 			} finally {
 				await resumed.close();
 			}
+		} finally {
+			await manager.close();
+		}
+	});
+
+	// A session's previous process, or any other writer of the journal, can append a record between two of this
+	// manager's appends. Without keeping it at the next append, the live session shows the recovered attempt as a
+	// failure until a full rewrite, and that rewrite moves the record past the entries this manager appended after
+	// it, out of the order the file had.
+	it("applies a patch record another writer appended at this session's next append, and keeps it in file order through a full rewrite", async () => {
+		using dir = TempDir.createSync("@omp-entry-patch-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		try {
+			manager.appendMessage(user("go"));
+			const failedId = manager.appendMessage(failedAttempt());
+			const leafId = manager.appendMessage(assistant("Recovered after retry."));
+			await manager.flush();
+			const file = sessionFileOf(manager);
+
+			const record = {
+				type: "custom",
+				customType: "entry_patch",
+				id: "otherwriter",
+				parentId: leafId,
+				timestamp: TIMESTAMP,
+				data: { patches: [{ entryId: failedId, message: { retryRecovery: RECOVERED } }] },
+			};
+			await fs.appendFile(file, `${JSON.stringify(record)}\n`);
+			// This manager's next append finds the record past what it wrote.
+			const nextId = manager.appendMessage(user("next"));
+			await manager.flush();
+			const live = patchedFields(messagesOf(manager)).retryRecovery;
+
+			await manager.rewriteEntries();
+			await manager.flush();
+			const written = Bun.JSONL.parse(await Bun.file(file).text()) as { id?: string }[];
+			const ids = written.flatMap(entry => (entry.id ? [entry.id] : []));
+			const resumed = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			try {
+				expect({
+					live,
+					afterLeaf: ids.slice(ids.indexOf(leafId) + 1),
+					resumedAfterRewrite: patchedFields(messagesOf(resumed)).retryRecovery,
+				}).toEqual({ live: RECOVERED, afterLeaf: ["otherwriter", nextId], resumedAfterRewrite: RECOVERED });
+			} finally {
+				await resumed.close();
+			}
+		} finally {
+			await manager.close();
+		}
+	});
+
+	// A collab guest never reads a line of TRANSCRIPT_READ_CAP bytes or more, so a patch of an entry whose line
+	// reaches it rewrites the file, which writes the line shortened. An entry another writer appended, kept at this
+	// session's next append with no rewrite, must count as such a line too, or the patch appends a record and the
+	// guest still cannot read the entry.
+	it("rewrites the file to patch an entry of the collab fetch cap or more that another writer appended", async () => {
+		using dir = TempDir.createSync("@omp-entry-patch-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		try {
+			manager.appendMessage(user("list the files"));
+			manager.appendMessage(assistant("Listing them."));
+			const callId = manager.appendMessage(toolCall("call_1", "ls -R"));
+			await manager.flush();
+			const file = sessionFileOf(manager);
+
+			// Ten blocks of 450,000 bytes: each is under what a block persists whole, together over the cap.
+			const content = Array.from({ length: 10 }, () => ({ type: "text" as const, text: "X".repeat(450_000) }));
+			const heavy = {
+				type: "message",
+				id: "otherwriter",
+				parentId: callId,
+				timestamp: TIMESTAMP,
+				message: { ...toolResult("call_1", ""), content },
+			};
+			await fs.appendFile(file, `${JSON.stringify(heavy)}\n`);
+			manager.appendMessage(assistant("Listed."));
+			await manager.flush();
+			// The append keeps the entry (the case above); only an entry the session holds can be patched.
+			expect(manager.getEntry("otherwriter")).toBeDefined();
+			await manager.patchEntries([
+				{ entryId: "otherwriter", message: { content: [{ type: "text", text: PLACEHOLDER }], prunedAt: 5 } },
+			]);
+
+			const line = (await Bun.file(file).text()).split("\n").find(text => text.includes('"id":"otherwriter"'));
+			if (line === undefined) throw new Error("Expected a line for entry otherwriter");
+			expect(Buffer.byteLength(line, "utf8")).toBeLessThan(TRANSCRIPT_READ_CAP);
 		} finally {
 			await manager.close();
 		}

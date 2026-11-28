@@ -216,6 +216,35 @@ describe("SessionManager JSONL software-crash durability", () => {
 		await resumed.close();
 	});
 
+	// If this regresses, a session resumed while its previous process was still closing resumes the next time on
+	// that process's exit marker instead of the branch the resumed session went on with, losing its newest entries:
+	// a full rewrite after the marker landed moves it past the resumed session's entries, and a load takes the last
+	// entry of the file as the leaf.
+	it("resumes the resumed session's branch after its previous process appended an exit marker", async () => {
+		const cwd = makeTempDir("@pi-previous-exit-cwd-");
+		const previous = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const seedId = previous.appendMessage(assistantMessage("seed"));
+		const sessionFile = previous.getSessionFile();
+		if (!sessionFile) throw new Error("Expected session file");
+		await previous.flush();
+
+		const resumed = await SessionManager.open(sessionFile);
+		const exitId = previous.appendCustomEntry("session_exit", { reason: "dispose", kind: "normal" });
+		await previous.close();
+		const promptId = resumed.appendMessage({ role: "user", content: "after resume", timestamp: Date.now() });
+		// Any later full rewrite (a prune, an elide, a migration) writes the entries in the order the session holds them.
+		await resumed.rewriteEntries();
+		await resumed.close();
+
+		const reopened = await SessionManager.open(sessionFile);
+		expect({
+			order: reopened.getEntries().map(entry => entry.id),
+			branch: reopened.getBranch().map(entry => entry.id),
+			exitParent: reopened.getEntry(exitId)?.parentId,
+		}).toEqual({ order: [seedId, exitId, promptId], branch: [seedId, promptId], exitParent: seedId });
+		await reopened.close();
+	});
+
 	it("rejects a corrupt session header without overwriting recoverable transcript bytes", async () => {
 		const cwd = makeTempDir("@pi-corrupt-header-cwd-");
 		const sessionFile = path.join(cwd, "corrupt-session.jsonl");
