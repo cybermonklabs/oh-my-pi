@@ -11456,4 +11456,49 @@ mod tests {
 			assert_eq!(file, written, "{args:?}");
 		}
 	}
+
+	#[test]
+	fn alternation_takes_the_longest_match() {
+		// GNU sed 4.9's status, stdout and stderr on `stdin` under `LC_ALL=locale`.
+		let cases: [(&str, &[&str], &str, i32, &str, &str); 9] = [
+			// The longest of the alternatives at the leftmost position, then
+			// at each position after it.
+			("C.UTF-8", &["-E", "s/a|ab/X/"], "ab\n", 0, "X\n", ""),
+			("C.UTF-8", &["-E", "s/a*|b/x/g"], "baaac\n", 0, "xxcx\n", ""),
+			// `\<` is the start of a word.
+			("C.UTF-8", &[r"s/\</</g"], "ab\n", 0, "<ab\n", ""),
+			// A back-reference to a group of another alternative is refused.
+			(
+				"C.UTF-8",
+				&[r"s/\(a\)\|\(b\)\1/X/"],
+				"bb\n",
+				1,
+				"",
+				"sed: -e expression #1, char 19: Invalid back reference\n",
+			),
+			// In a UTF-8 locale a letter class holds the letters that are not
+			// ASCII, and under `I` `[:lower:]` is `[:alpha:]`.
+			("C.UTF-8", &["s/[[:lower:]]/X/I"], "\u{4e2d}\n", 0, "X\n", ""),
+			("C.UTF-8", &["s/[[:lower:]]/X/"], "\u{4e2d}\n", 0, "\u{4e2d}\n", ""),
+			("C", &["s/[[:lower:]]/X/I"], "\u{4e2d}\n", 0, "\u{4e2d}\n", ""),
+			// --posix checks no group reference.
+			("C.UTF-8", &["--posix", r"/a/s//[\1]/"], "ab\n", 0, "[]b\n", ""),
+			("C.UTF-8", &["--posix", r"s/a/[\1]/"], "ab\n", 0, "[]b\n", ""),
+		];
+		for (locale, args, stdin, code, out, err) in cases {
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+				if let Ok(value) = std::env::var(var) {
+					host.set_test_var(var, &value);
+				}
+			}
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			assert_eq!(
+				(status, capture.out().as_str(), capture.err().as_str()),
+				(code, out, err),
+				"LC_ALL={locale} sed {args:?}"
+			);
+		}
+	}
 }
