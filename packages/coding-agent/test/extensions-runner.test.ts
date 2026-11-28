@@ -1377,6 +1377,49 @@ describe("ExtensionRunner", () => {
 			expect(history.map(message => getContextHistoryIndex(message))).toEqual([undefined, undefined, undefined]);
 		});
 
+		// A session message a handler hands back must not make the next handler's unchanged copy of it read as
+		// rewritten: that copy keeps its place in the cached prefix, on the call after a rewrite as on any other.
+		it("keeps an unchanged copy in the cached prefix after a rewrite when an earlier handler hands back the session's messages", async () => {
+			const history: AgentMessage[] = [
+				{ role: "user", content: "read a.ts", timestamp: 1 },
+				createAssistantMessage("reading a.ts"),
+				{ role: "user", content: "and b.ts", timestamp: 3 },
+			];
+			let calls = 0;
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("context", () => ({ messages: history }));
+					pi.on("context", event => {
+						calls++;
+						return {
+							messages: event.messages.map((message, index) =>
+								calls === 3 && index === 0 ? { ...message, content: "read b.ts" } : { ...message },
+							),
+						};
+					});
+				},
+				tempDir.path(),
+				new EventBus(),
+				runtime,
+			);
+			const runner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+
+			const marks: boolean[][] = [];
+			for (let call = 1; call <= 4; call++) {
+				const projected = await runner.emitContext(history);
+				marks.push(projected.map(message => isPerCallContextMessage(message)));
+			}
+
+			expect(marks).toEqual([
+				[false, false, false],
+				[false, false, false],
+				[true, false, false],
+				[false, false, false],
+			]);
+			expect(history.map(message => getContextHistoryIndex(message))).toEqual([undefined, undefined, undefined]);
+		});
+
 		// A spread copy carries its history position past a message the handler puts in front of it. Were it to lose
 		// that position, each message behind the insertion would read as rewritten and fall out of the cached prefix.
 		it("recognizes a handler's unchanged spread copies behind a message the handler inserts", async () => {
