@@ -28,6 +28,8 @@
 #   - the seed is the gate's and it is no cache: no job of sami-build.yml names
 #     it, no job of sami-checks.yml holds a cache token, and no two calls of
 #     sami-rust-test.yml share an artifact name (seed_lint, cases Y*).
+#   - the Linux job's build of each crate's doctests with its own features
+#     (rust-test.sh's doctest_own_features, cases O*).
 # Each case checks an exit code and a message. RUST_TEST_SH runs the cases
 # against another copy of the test step, and LEGACY=1 drops the argument
 # checks that copy predates (to show which cases an older step fails).
@@ -488,6 +490,31 @@ finished='${CARGO_FINISHED-0.00s}'
 # cargo names each test binary it runs; what follows on stderr is the binary's.
 [ "\$sel" = --doc ] || echo "     Running tests/wire.rs (target/debug/deps/wire-0)" >&2
 if [ "\$sel" = --doc ]; then
+	# The Linux job's build of one crate's doctests with the crate's own
+	# features (doctest_own_features): feature unification pinned to
+	# "selected", --locked, one thread, one crate by its manifest and no wider
+	# selection, never in the macOS job. It writes each manifest it built to
+	# own-builds.txt, which run shows with OWN_RECORD=1. OWN_MODE=fail: its
+	# doctests do not build.
+	case " \$* " in *' -Zfeature-unification --config resolver.feature-unification="selected" '*)
+		[ -z "\${RUST_TEST_ONLY:-}" ] || { echo "stub: a doctest build with the crate's own features in the macOS job" >&2; exit 2; }
+		m="" prev=""
+		for a in "\$@"; do
+			case "\$a" in --workspace | --all | -p | -p* | --package | --package=* | --exclude | --exclude=*) echo "stub: a doctest build with own features that selects more than its manifest's crate (\$a)" >&2; exit 2 ;; esac
+			[ "\$prev" != --manifest-path ] || m="\$a"
+			prev="\$a"
+		done
+		case "\$m" in crates/*/Cargo.toml) ;; *) echo "stub: a doctest build with own features of no crate under crates/ (\$*)" >&2; exit 2 ;; esac
+		printf '%s\n' "\$m" >>"$w/own-builds.txt"
+		case " \$* " in *" --locked "*) ;; *) echo "stub: a doctest build with own features without --locked" >&2; exit 2 ;; esac
+		[ "\$threads" = 1 ] || { echo "stub: a doctest build with own features without --test-threads=1" >&2; exit 2; }
+		if [ "${OWN_MODE:-pass}" = fail ]; then
+			echo "error[E0599]: no function or associated item named new_const found for struct SmallVec in the current scope" >&2
+			exit 101
+		fi
+		printf '\nrunning 1 test\ntest src/lib.rs - f (line 3) ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'
+		exit 0 ;;
+	esac
 	case " \${RUSTDOCFLAGS:-} " in *" -Zunstable-options --no-capture "*) ;; *) echo "stub: cargo test --doc without RUSTDOCFLAGS --no-capture (\${RUSTDOCFLAGS:-})" >&2; exit 2 ;; esac
 	[ "\$threads" = 1 ] || { echo "stub: cargo test --doc without --test-threads=1" >&2; exit 2; }
 	# A crate's doctests under //crates run under cargo only in the macOS job
@@ -563,6 +590,10 @@ EOF
 	# The per-test results the compare job reads, one `results: ` line each.
 	if [ -f "$w/tmp/rust-test/results/results.tsv" ]; then
 		out+=$'\n'"$(sed 's/^/results: /' "$w/tmp/rust-test/results/results.tsv")"
+	fi
+	# The manifests the own-features doctest builds named, in order (O*).
+	if [ "${OWN_RECORD:-0}" = 1 ]; then
+		out+=$'\n'"own-features builds: $( [ -f "$w/own-builds.txt" ] && tr '\n' ' ' <"$w/own-builds.txt" | sed 's/ $//' || echo none)"
 	fi
 	# Each error annotation, as the summary's first-seen comparison reads it
 	# (SAMI_FINDINGS): one `findings: ` line a record, and whether the step
@@ -865,9 +896,10 @@ NOT_MSG='::error' run J105-bazel-ignore-doc-block-is-no-test 0 '```ignore doc bl
 CARGO_MODE=doc-ignored NOT_MSG='::error' run J106-cargo-ignore-doc-block-is-no-test 0 'sdk/rust/demo src/lib.rs - g \(line 9\) \(cargo.s log\)' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 run J109-no-ignore-doc-blocks 0 '```ignore doc blocks, not tests, marked ignore by upstream: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
 CARGO_MODE=ignored-and-doc-ignored NOT_MSG='ignore doctest|src/lib.rs - g.*(fail|runs in no invocation)' run J112-ignore-doc-block-passes-ignored-cargo-test-fails 1 "sdk/rust/demo:test:wire a::slow is #\\[ignore\\]d and runs in no invocation" '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
-# B3: on Linux the crates' doctests run only in Bazel: the stub refuses a
-# cargo test --doc of a crate under crates/ there (D1 shows none ran), and
-# the job reads the doctests from the source instead (D1-D34 below).
+# B3: on Linux the crates' doctests run in Bazel, and under cargo only as the
+# build of each crate's doctests with its own features (O1-O5): the stub
+# refuses any other cargo test --doc of a crate under crates/ there, and the
+# job reads the doctests from the source (D1-D34 below).
 # D1-D34: on Linux each crate with a Bazel doctest target has its doctests
 # read from its source (.github/sami/rust-test-doctest-forms.awk, no build):
 # a line of a doctest rustdoc runs that prints or holds a skip word fails the
@@ -1101,6 +1133,25 @@ FLAKY="$D m::langinfo" ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS
 # K11: with RUST_TEST_ONLY too, each cargo run (the cargo workspace's targets
 # and the doctests) has its row in the step summary.
 ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" NOT_MSG='::error|::warning' run K11-only-cargo-timing-rows 0 '^summary rows: 4$' '' 'exit 9'
+# O1-O5: on Linux every crate with a Bazel doctest target also has its
+# doctests built and run as a cargo test --doc of that crate alone, with
+# cargo's feature unification pinned to "selected", on every run
+# (doctest_own_features); one whose doctests fail so fails the job, named.
+# OBODY: two crates with a doctest target, crates/pi-diff and crates/pi-vfs
+# (whose source it writes, one plain doctest at line 3). With OWN_RECORD=1
+# the case's output names, in order, each manifest the stub was asked to
+# build, and the stub refuses a build that selects more than its manifest's
+# crate (--workspace, -p, --package, --all, --exclude).
+OBODY="mkdir -p \"\$W/repo/crates/pi-vfs/src\" && printf '%s\n' \"\$(cat \"\$W/repo/crates/pi-diff/src/lib.rs\")\" >\"\$W/repo/crates/pi-vfs/src/lib.rs\"; { $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; dt //crates/pi-vfs:pi-vfs_doc_test PASSED doc_pass; } >\"\$bep\"; exit 0"
+OWN_RECORD=1 NOT_MSG='stub:|::error' run O1-every-crate-is-built-every-run 0 "^own-features builds: crates/pi-diff/Cargo\\.toml crates/pi-vfs/Cargo\\.toml\$" '' "$OBODY"
+OWN_RECORD=1 NOT_MSG='stub:|::error' run O1b-every-crate-is-counted 0 "^Doctests with each crate's own features: built 2 of 2 crates in [0-9.]+ s, 0 failed\$" '' "$OBODY"
+OWN_RECORD=1 NOT_MSG='stub:|::error' run O2-each-crate-alone 0 "^Doctests with each crate's own features: crates/pi-vfs: exit 0 in [0-9.]+ s\$" '' "$OBODY"
+OWN_MODE=fail NOT_MSG='stub:' run O3-a-crate-whose-doctests-fail-fails-the-job 1 "::error title=Rust tests::crates/pi-diff: its doctests do not build or pass with the crate's own features \\(cargo test --locked --doc -Zfeature-unification --config resolver\\.feature-unification=\"selected\" --manifest-path crates/pi-diff/Cargo\\.toml, exit 101\\), though Bazel's doctest target and the macOS job build them with the workspace's: error\\[E0599\\]" '' "$OBODY"
+OWN_MODE=fail NOT_MSG='stub:' run O3b-every-failed-crate-is-named 1 "built 2 of 2 crates in [0-9.]+ s, 2 failed \\(crates/pi-diff crates/pi-vfs\\)\$" '' "$OBODY"
+NOT_MSG='stub:|::error' run O4-no-doctest-target-builds-none 0 "^Doctests with each crate's own features: no crate has a Bazel doctest target in this run, so none is built\$" '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+# O5: the macOS job (RUST_TEST_ONLY) builds no crate's doctests this way: its
+# cargo doctests are the workspace's (K17), and the stub refuses this form.
+ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" NOT_MSG="stub:|::error|own features" run O5-macos-job-builds-none-with-own-features 0 'Ran here, as .github/sami/only.txt names' '' 'exit 9'
 
 # --- rust-test-macos-inventory.sh ------------------------------------------------
 # irun <name> <want> <message regex> <targets> <mac binaries> <linux listings>

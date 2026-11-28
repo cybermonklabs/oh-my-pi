@@ -35,7 +35,9 @@
 #   - a sticky-directory FIFO test (`refused_in_a_sticky_directory` in its
 #     name) does not run alone twice, as the runner's user given the FIFO
 #     RUST_TEST_STICKY_FIFO names and as root, or prints there (`UNKNOWN:`,
-#     it checked nothing).
+#     it checked nothing);
+#   - a crate's doctests fail when they are built as a `cargo test --doc` of
+#     that crate alone, with its own features (see doctest_own_features).
 # It leaves each test binary's listing in $RUNNER_TEMP/rust-test/listings
 # (index.tsv names the binary of each), which sami-checks.yml's
 # rust-test-drift job compares with the early listings the macOS job's
@@ -1003,6 +1005,8 @@ run_cargo() {
 			cargo_test "$dir:doc" "$dir/Cargo.toml" cargo --doc -Zfeature-unification --config 'resolver.feature-unification="workspace"' --
 		done <"$tmp/doc-dirs.txt"
 	fi
+	# On Linux, each crate's doctests with its own features, too (below).
+	[ -n "$only" ] || doctest_own_features
 	# The #[ignore]d cargo tests run alone on Linux, where the network can be
 	# taken away (rust-test-offline.sh).
 	[ -z "$only" ] || return 0
@@ -1018,6 +1022,49 @@ run_cargo() {
 			*) stop "$sami/rust-test-ignored.txt: $target is no cargo test target (<directory>:<lib|bin|test|example|bench>:<name>)" ;;
 		esac
 	done
+}
+
+# Each crate's doctests with the crate's own features (Linux). Bazel's
+# doctest targets build every crate against one feature set per dependency,
+# the union over the workspace (crate_universe's crate_features), and the
+# macOS job's cargo doctests unify features over the workspace (above), so a
+# crate whose doctest needs a dependency feature that only another workspace
+# crate enables passes both. Here every crate with a Bazel doctest target has
+# its doctests built and run as a `cargo test --doc` of that crate alone,
+# with cargo's feature unification pinned to "selected" (no cargo config can
+# make it the workspace's), on every run, and a crate whose doctests fail so
+# fails the job, named. Every crate on every run: a change list cannot choose
+# the crates soundly, since which files a crate's doctest build reads is not
+# fully known (rustdoc reads files for doctests, and proc macros read files,
+# that no dep-info lists; a file can be reached through a symlink). Cold, on
+# 4 CPUs, the builds take about 11 to 13 minutes, and the Linux job still
+# ends before the macOS job.
+doctest_check=(test --locked --doc -Zfeature-unification --config 'resolver.feature-unification="selected"')
+doctest_own_features() {
+	local dir code t0 t1 n=0 all
+	local -a failed=()
+	local say="Doctests with each crate's own features"
+	if [ ! -s "$tmp/doc-dirs.txt" ]; then
+		echo "$say: no crate has a Bazel doctest target in this run, so none is built"
+		return 0
+	fi
+	all="$(now)"
+	while read -r dir; do
+		n=$((n + 1))
+		t0="$(now)"
+		code=0
+		rustup run "$channel" cargo "${doctest_check[@]}" --manifest-path "$dir/Cargo.toml" -- --test-threads=1 </dev/null >"$tmp/logs/doctest-own-features-$n.log" 2>&1 || code=$?
+		t1="$(now)"
+		echo "$say: $dir: exit $code in $(LC_ALL=C awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", b - a }') s"
+		if [ "$code" != 0 ]; then
+			failed+=("$dir")
+			echo "::group::$dir: cargo test --doc with the crate's own features exited $code"
+			tail -n 50 "$tmp/logs/doctest-own-features-$n.log"
+			echo "::endgroup::"
+			error "Rust tests" "$dir: its doctests do not build or pass with the crate's own features (cargo ${doctest_check[*]} --manifest-path $dir/Cargo.toml, exit $code), though Bazel's doctest target and the macOS job build them with the workspace's: $(grep -m 1 -E '^error' "$tmp/logs/doctest-own-features-$n.log" || tail -n 1 "$tmp/logs/doctest-own-features-$n.log")"
+		fi
+	done <"$tmp/doc-dirs.txt"
+	echo "$say: built $n of $(count "$tmp/doc-dirs.txt") crates in $(LC_ALL=C awk -v a="$all" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }') s, ${#failed[@]} failed${failed[*]+ (${failed[*]})}"
 }
 
 # Bazel skips, without an error and without a result in the event log, a test
@@ -1045,9 +1092,10 @@ check_results_exist() {
 	done < <(LC_ALL=C comm -23 "$tmp/test-targets.txt" "$tmp/with-result.txt")
 }
 
-# The cargo workspaces run in both jobs; the crates' cargo doctests run only
-# in the macOS job (above): there, that is how a cargo test or a doctest
-# compiled only on macOS runs.
+# The cargo workspaces run in both jobs; the crates' cargo doctests run with
+# the workspace's features only in the macOS job (above): there, that is how a
+# cargo test or a doctest compiled only on macOS runs. On Linux each crate's
+# doctests run with the crate's own features (doctest_own_features).
 run_cargo
 if [ -z "$only" ]; then
 	for i in "${!ignored_cargo[@]}"; do
