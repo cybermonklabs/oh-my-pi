@@ -5,7 +5,9 @@
 #   - rust-test.sh, the test step, against stubs of bazelisk and rustup. The
 #     bazelisk stub checks each invocation's arguments, then writes the build
 #     event log and the test logs a case describes, laid out as Bazel lays
-#     them out, with a test binary beside each log that lists its tests.
+#     them out, with a test binary beside each log that lists its tests. A
+#     doctest target's log is its run: the script rules_rust writes, run under
+#     the tree's rust-test-tmpdir.sh, with a stub of rustdoc (doc_run).
 #   - fetch-verified.sh, with a stub in place of curl.
 #   - rust-test-parity.sh, against stubs of cargo and bazelisk query.
 #   - rust-test-early-listings.sh, against stubs of cargo metadata and
@@ -33,6 +35,8 @@
 # checks that copy predates (to show which cases an older step fails).
 # TOOLBIN, a directory, goes first on PATH (to run with the runner's jq 1.6
 # and mawk).
+# RUST_TEST_TMPDIR_SH runs them against another copy of rust-test-tmpdir.sh,
+# under which a doctest target's runner runs (doc_run).
 # Usage: run.sh [<case name regex>]
 # The log and event-log writers below run inside the bazelisk stub, which
 # sets logs, W and bep, and the stub bodies are single-quoted on purpose.
@@ -49,6 +53,7 @@ for f in diff-failed.json diff-ok.json early.json fail.json fine.json root-nonro
 	fi
 done
 step="${RUST_TEST_SH:-$repo/.github/sami/rust-test.sh}"
+tmpdir_sh="${RUST_TEST_TMPDIR_SH:-$repo/.github/sami/rust-test-tmpdir.sh}"
 only="${1:-}"
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
@@ -134,16 +139,134 @@ lt_child_summary() {
 	lt_partial
 	printf '\nrunning 1 test\ntest c::x ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n'
 }
-# doc_pass / doc_fail <names...>: rules_rust's doctest runner, always text.
-doc_pass() { printf '\nrunning 1 test\ntest src/lib.rs - f (line 3) ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n'; }
+# doc_pass / doc_fail <names...>: a rust_doc_test target's run (doc_run): one
+# passing doctest, `src/lib.rs - f (line 3)`, or the named ones, each failing.
+doc_pass() { doc_run 'src/lib.rs - f (line 3)' ok; }
 doc_fail() {
-	printf '\nrunning %d tests\n' "$#"
-	for n in "$@"; do printf 'test %s ... FAILED\n' "$n"; done
-	printf '\nfailures:\n\n'
-	for n in "$@"; do printf -- '---- %s stdout ----\nboom\n\n' "$n"; done
-	printf '\nfailures:\n'
-	for n in "$@"; do printf '    %s\n' "$n"; done
-	printf '\ntest result: FAILED. 0 passed; %d failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n' "$#"
+	local n a=()
+	for n in "$@"; do a+=("$n" fail); done
+	doc_run "${a[@]}"
+}
+# doc_run <name> <ok|fail> [<name> <ok|fail>]...: the target runs as Bazel runs
+# a rules_rust 0.71.3 rust_doc_test, and its stdout and stderr both go to the
+# log, as in a test.log. Its executable is the script rustdoc_test_writer
+# writes ($W/docbin/runner.sh, written by run), whose last line runs rustdoc
+# through process_wrapper under `env -`, and which takes no arguments. Bazel
+# runs it under the step's --run_under (the tree's rust-test-tmpdir.sh, which
+# run copies into the case's repository), with the step's test arguments, in
+# an environment of the step's --test_env values and TEST_TARGET only, from a
+# directory of its own. Its rustdoc is a stub ($W/docbin/rustdoc) that runs
+# these doctests and writes what rustdoc writes for the options it was given.
+# The first doctest's program runs DOC_RUN's shell text (the case's run-time
+# output, which can read its environment); a failing one then panics.
+doc_run() {
+	local i=0 prog a targs=() tenv=()
+	: >"$W/docbin/doctests.tsv"
+	while [ "$#" -ge 2 ]; do
+		i=$((i + 1))
+		prog="$W/docbin/doctest-$i"
+		{
+			echo '#!/bin/bash'
+			if [ "$i" = 1 ]; then cat "$W/docbin/doc-run.txt"; fi
+			if [ "$2" = fail ]; then printf '%s\n' "echo \"thread 'main' panicked at src/lib.rs:4:5: boom\" >&2" 'exit 101'; fi
+		} >"$prog"
+		chmod +x "$prog"
+		printf '%s\t%s\t%s\n' "$1" "$2" "$prog" >>"$W/docbin/doctests.tsv"
+		shift 2
+	done
+	for a in "${args[@]}"; do
+		case "$a" in
+			--test_arg=*) targs+=("${a#--test_arg=}") ;;
+			--test_env=*) tenv+=("${a#--test_env=}") ;;
+		esac
+	done
+	mkdir -p "$W/runfiles"
+	# shellcheck disable=SC2086 # the run_under command is words, as Bazel splits it
+	(cd "$W/runfiles" && env -i ${tenv[@]+"${tenv[@]}"} TEST_TARGET="$TARGET_LABEL" $under "$W/docbin/runner.sh" ${targs[@]+"${targs[@]}"}) 2>&1
+}
+
+# doc_bin <dir>: what doc_run runs. runner.sh is the script rules_rust
+# 0.71.3's rustdoc_test_writer writes for a rust_doc_test (its shape: the
+# `external` link, `exec env -`, an environment line, then one line of
+# single-quoted words that runs rustdoc through process_wrapper, rustdoc's
+# own arguments in a params file); process_wrapper runs the command after its
+# `--`; rustdoc runs each doctest of doctests.tsv (<name> <ok|fail>
+# <program>) in a process of its own, and writes libtest's record when its
+# test arguments ask for JSON (-Zunstable-options --format=json), else
+# libtest's text, as rustdoc does. A doctest's output reaches the log only
+# with --no-capture, through --test-runtool when one is given; without it,
+# rustdoc keeps the output and drops a passing doctest's. After each doctest
+# it writes doc-compile.txt to its stderr, as rustdoc writes rustc's messages
+# on compiling it.
+doc_bin() {
+	local d="$1"
+	mkdir -p "$d"
+	printf 'crates/pi-diff/src/lib.rs\n--crate-name=pi_diff\n--edition=2024\n--test\n' >"$d/rustdoc.params"
+	{
+		printf '#!/usr/bin/env bash\n\nif [[ ! -e %s ]]; then ln -s ../ external ; fi\n\nexec env - \\\n' "'external'"
+		printf "SYSROOT='%s/sysroot' \\\\\n" "$d"
+		printf "'%s/process_wrapper' '--subst' 'pwd=\${pwd}' '--' '%s/rustdoc' '@%s/rustdoc.params'\n" "$d" "$d" "$d"
+	} >"$d/runner.sh"
+	printf '#!/bin/bash\nwhile [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n' >"$d/process_wrapper"
+	cat >"$d/rustdoc" <<'RUSTDOC'
+#!/bin/bash
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"
+test=0 nocap=0 runtool="" rtargs=() targs=()
+for a in "$@"; do
+	case "$a" in
+		@*) while IFS= read -r l; do [ "$l" != --test ] || test=1; done <"${a#@}" ;;
+		--test) test=1 ;;
+		--no-capture) nocap=1 ;;
+		--test-args=*) read -r -a words <<<"${a#--test-args=}"; targs+=("${words[@]}") ;;
+		--test-runtool=*) runtool="${a#--test-runtool=}" ;;
+		--test-runtool-arg=*) rtargs+=("${a#--test-runtool-arg=}") ;;
+	esac
+done
+[ "$test" = 1 ] || { echo "rustdoc stub: not run with --test" >&2; exit 2; }
+json=0 unstable=0
+for a in ${targs[@]+"${targs[@]}"}; do case "$a" in --format=json) json=1 ;; -Zunstable-options) unstable=1 ;; esac; done
+[ "$unstable" = 1 ] || json=0
+run_doctest() { # <program>
+	if [ "$nocap" = 1 ] && [ -n "$runtool" ]; then "$runtool" ${rtargs[@]+"${rtargs[@]}"} "$1"
+	elif [ "$nocap" = 1 ]; then "$1"
+	else "$1" >/dev/null 2>&1; fi
+}
+n="$(awk 'END { print NR }' "$here/doctests.tsv")" passed=0 failed=0 names=()
+if [ "$json" = 1 ]; then printf '{ "type": "suite", "event": "started", "test_count": %d }\n' "$n"; else printf '\nrunning %d tests\n' "$n"; fi
+while IFS=$'\t' read -r name _ prog; do
+	if [ "$json" = 1 ]; then printf '{ "type": "test", "event": "started", "name": "%s" }\n' "$name"; fi
+	run_doctest "$prog" </dev/null
+	rc=$?
+	# rustdoc's own messages on compiling the doctest (rustc's), which it
+	# writes to its stderr once the doctest has run (doctest.rs's Bomb).
+	[ ! -s "$here/doc-compile.txt" ] || cat "$here/doc-compile.txt" >&2
+	if [ "$rc" = 0 ]; then
+		passed=$((passed + 1))
+		if [ "$json" = 1 ]; then printf '{ "type": "test", "name": "%s", "event": "ok" }\n' "$name"; else printf 'test %s ... ok\n' "$name"; fi
+	else
+		failed=$((failed + 1))
+		names+=("$name")
+		if [ "$json" = 1 ]; then printf '{ "type": "test", "name": "%s", "event": "failed", "stdout": "Test executable failed (exit status: 101).\\n" }\n' "$name"; else printf 'test %s ... FAILED\n' "$name"; fi
+	fi
+done <"$here/doctests.tsv"
+verdict=ok
+[ "$failed" = 0 ] || verdict=failed
+if [ "$json" = 1 ]; then
+	printf '{ "type": "suite", "event": "%s", "passed": %d, "failed": %d, "ignored": 0, "measured": 0, "filtered_out": 0, "exec_time": 0.1 }\n' "$verdict" "$passed" "$failed"
+else
+	if [ "$failed" != 0 ]; then
+		printf '\nfailures:\n\n'
+		for name in "${names[@]}"; do printf -- '---- %s stdout ----\nTest executable failed (exit status: 101).\n\n' "$name"; done
+		printf '\nfailures:\n'
+		for name in "${names[@]}"; do printf '    %s\n' "$name"; done
+		verdict=FAILED
+	fi
+	printf '\ntest result: %s. %d passed; %d failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n' "$verdict" "$passed" "$failed"
+fi
+[ "$failed" = 0 ] || exit 101
+RUSTDOC
+	chmod +x "$d/runner.sh" "$d/process_wrapper" "$d/rustdoc"
 }
 
 # --- build event log writers ---------------------------------------------------
@@ -192,13 +315,18 @@ fakebin() {
 # a line with raw output included (the binary lists every test it ran).
 record_names() { sed 's/^.*{ "type": /{ "type": /' "$1" | jq -R -r 'fromjson? | select(type == "object" and .type == "test" and (.event == "ok" or .event == "failed" or .event == "ignored")) | .name'; }
 # target <rule> <label> <status> <writer...>: a target and its one log; its
-# binary lists the tests its record reports, plus EXTRA_LISTED.
+# binary lists the tests its record reports, plus EXTRA_LISTED. The writer
+# runs with TARGET_LABEL set to the label. The log is read-only, as Bazel
+# leaves a test.log (the step's copy of it is too: run 46163553278), and a
+# later invocation of the target replaces it.
 target() {
 	local rule="$1" label="$2" status="$3" f
 	shift 3
 	f="$(tpath "$label")"
 	mkdir -p "$(dirname "$f")"
-	"$@" >"$f"
+	rm -f -- "$f"
+	TARGET_LABEL="$label" "$@" >"$f"
+	chmod a-w -- "$f"
 	# shellcheck disable=SC2046,SC2086 # one word per test name
 	fakebin "$label" $(record_names "$f") ${EXTRA_LISTED:-}
 	cfg "$label" "$rule"
@@ -224,7 +352,9 @@ listed() {
 	fakebin "$label" "${list[@]}"
 	f="$(tpath "$label")"
 	mkdir -p "$(dirname "$f")"
+	rm -f -- "$f"
 	FILTERED=$((${#list[@]} - ${#ran[@]})) FMT=json lt_pass "${ran[@]}" >"$f"
+	chmod a-w -- "$f"
 	cfg "$label" "rust_test rule"
 	summary "$label" PASSED "" "$f"
 }
@@ -274,8 +404,11 @@ own_default() {
 # lines whose reason is `opt: a sweep`), IGN_OPT_BODY (the stub's answer to
 # such a test's -c opt bazel test, which must come after a -c opt bazel build
 # of its target), OPT_BUILD_BODY (its answer to that build: by default an
-# event log with a wall time of 98765 ms, and exit 0) and NO_KERNEL (`1`: the
-# step runs with no PI_VFS_TEST_KERNEL, which every other case sets to linux).
+# event log with a wall time of 98765 ms), NO_KERNEL (`1`: the step runs with
+# no PI_VFS_TEST_KERNEL, which every other case sets to linux), DOC_RUN
+# (shell text the first doctest of a doctest target runs: what it prints at
+# run time; doc_run) and DOC_COMPILE (lines rustdoc writes on its stderr after
+# each doctest, as its compile messages).
 run() {
 	local name="$1" want="$2" msg="$3" entries="$4" body="$5"
 	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
@@ -321,6 +454,13 @@ run() {
 	# replaces it; DOC_SRC=none leaves the crate with no .rs file.
 	mkdir -p "$w/repo/crates/pi-diff/src"
 	[ "${DOC_SRC:-}" = none ] || printf '%s\n' "${DOC_SRC:-$doc_src_plain}" >"$w/repo/crates/pi-diff/src/lib.rs"
+	# The rust_doc_test runner doc_run runs, and the --run_under it runs
+	# under: the tree's rust-test-tmpdir.sh (RUST_TEST_TMPDIR_SH, another
+	# copy), where the step names it.
+	doc_bin "$w/docbin"
+	printf '%s\n' "${DOC_RUN:-:}" >"$w/docbin/doc-run.txt"
+	if [ -n "${DOC_COMPILE:-}" ]; then printf '%s\n' "$DOC_COMPILE" >"$w/docbin/doc-compile.txt"; else : >"$w/docbin/doc-compile.txt"; fi
+	cp -- "$tmpdir_sh" "$w/repo/.github/sami/rust-test-tmpdir.sh"
 	cat >"$w/bin/bazelisk" <<EOF
 #!/usr/bin/env bash
 set -u
@@ -328,7 +468,7 @@ W="$w"
 logs="$w/logs"
 OWN_TESTS="${OWN_TESTS:-}"
 OWN_PRINTS="${OWN_PRINTS:-}"
-$(declare -f lt_pass lt_fail lt_out lt_ignored lt_partial lt_child_summary doc_pass doc_fail cfg summary metrics attempt unbuilt tpath bpath fakebin record_names target rt dt nt listed sanct query_names own_default)
+$(declare -f lt_pass lt_fail lt_out lt_ignored lt_partial lt_child_summary doc_pass doc_fail doc_run cfg summary metrics attempt unbuilt tpath bpath fakebin record_names target rt dt nt listed sanct query_names own_default)
 args=("\$@")
 if [ "\${args[0]#--bazelrc=}" != "\${args[0]}" ]; then args=("\${args[@]:1}"); fi
 if [ "\${args[0]}" = query ]; then
@@ -593,6 +733,9 @@ B=//crates/pi-builtins:pi-builtins_test
 D=//crates/pi-diff:pi-diff_test
 V=//crates/pi-vcs:pi-vcs_test
 DOC=//crates/pi-diff:pi-diff_doc_test
+# The first line rust-test-tmpdir.sh writes to a doctest target's log: the marks
+# around each doctest's own output, for the cases that write a log by hand.
+MARKS='rust-test-tmpdir.sh: each doctest\047s own output is between the lines 0123456789abcdef-begins and 0123456789abcdef-ends\n'
 # $DOC's crate source by default: one plain doctest, its fence at line 3.
 doc_src_plain=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\npub fn f() {}'
 RT=//crates/pi-builtins:rsync_root_test
@@ -645,11 +788,60 @@ run J32-incompatible-test-skipped 1 '//crates/pi-natives:mac_only_test is a test
 run J33-tag-filtered-test 1 '//crates/pi-diff:slow_test is a test target, but bazel test has no result' '' "query_names $PR $D //crates/pi-diff:slow_test; { $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 run J34-query-fails 1 'bazel query for the test targets failed' '' "echo 2 >\"\$W/query.rc\"; query_names; { $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 run J35-query-empty 1 'bazel query names no test target' '' ": >\"\$W/query.txt\"; : >\"\$W/query.json\"; { $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
-# The doctest runner's header plans 128, the last summary is a child's "1 passed".
-run J36-doctest-child-summary 1 'header plans 128 doctests and its last summary counts 1' '' "{ $P; dt $DOC PASSED printf 'running 128 tests\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'; } >\"\$bep\"; exit 0"
-run J37-doctest-no-header 1 'header plans -1 doctests' '' "{ $P; dt $DOC PASSED printf 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'; } >\"\$bep\"; exit 0"
+# A doctest target's log is rustdoc's libtest record (rust-test-tmpdir.sh): one
+# that plans 128 doctests and reports 1 ended early, whatever a summary in it
+# says; one in the runner's own text (rustdoc given none of the step's
+# options, as rules_rust's runner runs it alone) holds no record, so nothing
+# shows what its doctests printed.
+run J36-doctest-record-planned-more-than-reported 1 'pi-diff_doc_test is PASSED, but libtest planned 128 tests and reported 1' '' "{ $P; dt $DOC PASSED printf '$MARKS{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 128 }\n{ \"type\": \"test\", \"name\": \"src/lib.rs - f (line 3)\", \"event\": \"ok\" }\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'; } >\"\$bep\"; exit 0"
+run J37-doctest-log-in-the-runners-text-fails 1 'pi-diff_doc_test is PASSED and its log names no marks of its doctests. own output' '' "{ $P; dt $DOC PASSED printf 'running 1 test\ntest src/lib.rs - f (line 3) ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'; } >\"\$bep\"; exit 0"
 run J38-rust-test-text-child-summary 1 'holds no libtest record' '' "lt_cs_text() { FMT=text lt_child_summary; }; { $P; rt $D PASSED lt_cs_text; } >\"\$bep\"; exit 0"
-run J39-doctest-one-test-header 0 '' '' "{ $P; dt $DOC PASSED printf 'running 1 test\ntest src/lib.rs - f (line 3) ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'; } >\"\$bep\"; exit 0"
+NOT_MSG='::error' run J39-doctest-record-written-out-passes 0 '' '' "{ $P; dt $DOC PASSED printf '$MARKS{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 1 }\n{ \"type\": \"test\", \"event\": \"started\", \"name\": \"crates/pi-diff/src/lib.rs - f (line 3)\" }\n{ \"type\": \"test\", \"name\": \"crates/pi-diff/src/lib.rs - f (line 3)\", \"event\": \"ok\" }\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'; } >\"\$bep\"; exit 0"
+# DX1-DX7 (INFRA-5336's coverage audit, D-cut14-c-16 to -21): on Linux the
+# skip scan reads what a Bazel doctest printed at run time (doc_run: the
+# runner rules_rust writes, run under the tree's rust-test-tmpdir.sh), also
+# through code the doctest reader does not see, here f's body, outside the
+# doctest. A doctest whose callee writes a skip line on stderr (DX1, the
+# audit's probe) or a line in other words (DX2) fails as it does on macOS
+# (K12, K13); one that rust-test-known-output.txt names passes (DX2b). A raw
+# skip line followed by a line on stderr is that doctest's skip (DX3, K8's
+# shape); output with no newline before the result (DX4) and an object that
+# only names a libtest type (DX5, DX6) are the doctest's output. A marked
+# line outside every doctest must be one rust-test-known-raw-output.txt
+# names (DX7); an unmarked one is rustdoc's own, shown and no failure (DX7b).
+# A doctest runs in the test's environment: the step's --test_env values and
+# the TMPDIR rust-test-tmpdir.sh makes, which the runner's `env -` would drop
+# (DX8: the doctest skips without them). A line in libtest's own shape that a
+# callee prints inside its doctest, a whole suite of no tests (DX9, from the
+# GPT-6.1 Sol review of 3d898a5d) or another test's result (DX9b), is the
+# doctest's output, not part of the record. rustdoc's compile messages
+# (rustc's warning that gold linked the doctest, on every real Bazel doctest:
+# run 46157186394) are no doctest's output (DX10), and do not hide one that
+# is (DX10b). What decides is where a line was written, not its shape: a
+# `timeout` event of the doctest that its program prints is its output (DX11,
+# from the GPT-6.1 Sol review of 1088c67d), and libtest's own, outside the
+# marks, is not (DX11b).
+DOC_CALLS=$'//! The crate.\n//!\n//! ```\n//! pi_diff::f();\n//! ```\npub fn f() { eprintln!("skipped: no reference rsync"); }'
+DOC_SRC="$DOC_CALLS" DOC_RUN='echo "{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 0 }"; echo "{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 0, \"failed\": 0, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.0 }"' NOT_MSG='stub:|ended before' run DX9-doctest-prints-a-whole-libtest-suite 1 "^::error title=Rust test printed::$DOC src/lib.rs - f \\(line 3\\) printed and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_CALLS" DOC_RUN='echo "{ \"type\": \"test\", \"event\": \"ok\", \"name\": \"another::test\" }"' NOT_MSG='stub:|ended before' run DX9b-doctest-prints-another-tests-result 1 "^::error title=Rust test printed::$DOC src/lib.rs - f \\(line 3\\) printed and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_CALLS" DOC_RUN='echo "skipped: no reference rsync" >&2' NOT_MSG='stub:' run DX1-doctest-whose-callee-skips-at-run-time-fails 1 "^::error title=Rust test skipped::$DOC src/lib.rs - f \\(line 3\\) skipped itself and is not in \\.github/sami/rust-test-known-skips\\.txt" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_CALLS" DOC_RUN='echo "no free port: nothing to test" >&2' NOT_MSG='stub:|skipped itself' run DX2-doctest-whose-callee-prints-at-run-time-fails 1 "^::error title=Rust test printed::$DOC src/lib.rs - f \\(line 3\\) printed and is not in \\.github/sami/rust-test-known-output\\.txt" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+KNOWN_OUTPUT="$KNOWN_OUTPUT
+$DOC src/lib.rs - f (line 3)" DOC_SRC="$DOC_CALLS" DOC_RUN='echo "compared 3 of 3"' NOT_MSG='stub:|::error' run DX2b-doctest-output-the-list-names-passes 0 "^Known output, printed as expected: $DOC src/lib.rs - f \\(line 3\\)\$" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_CALLS" DOC_RUN='echo "skipped: no reference rsync"; echo "a line on stderr" >&2' NOT_MSG='stub:' run DX3-doctest-raw-skip-then-stderr-line-is-its-skip 1 "^::error title=Rust test skipped::$DOC src/lib.rs - f \\(line 3\\) skipped itself and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_CALLS" DOC_RUN='printf "no free port: nothing to test"' NOT_MSG='stub:|ended before|outside libtest.s record that' run DX4-doctest-output-without-newline-is-its-output 1 "^::error title=Rust test printed::$DOC src/lib.rs - f \\(line 3\\) printed and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_CALLS" DOC_RUN="echo '{\"type\": \"test\", \"note\": \"no free port: nothing to test\"}'" NOT_MSG='stub:|outside libtest.s record that' run DX5-doctest-prints-typed-test-object 1 "^::error title=Rust test printed::$DOC src/lib.rs - f \\(line 3\\) printed and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_CALLS" DOC_RUN="echo '{\"type\": \"suite\", \"note\": \"no free port: nothing to test\"}'" NOT_MSG='stub:|outside libtest.s record that' run DX6-doctest-prints-typed-suite-object 1 "^::error title=Rust test printed::$DOC src/lib.rs - f \\(line 3\\) printed and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+NOT_MSG='stub:' run DX7-doctest-log-line-outside-every-doctest-fails 1 "^::error title=Rust test printed::$DOC wrote 1 lines outside libtest's record that \\.github/sami/rust-test-known-raw-output\\.txt does not name .*: no free port: nothing to test\$" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED printf '$MARKS{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 1 }\n{ \"type\": \"test\", \"event\": \"started\", \"name\": \"src/lib.rs - f (line 3)\" }\n{ \"type\": \"test\", \"name\": \"src/lib.rs - f (line 3)\", \"event\": \"ok\" }\n0123456789abcdef-begins\nno free port: nothing to test\n0123456789abcdef-ends\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_CALLS" DOC_RUN='case "${RSYNC_REFERENCE_REQUIRED:-}|${PATH%%:*}|${TMPDIR:-}" in "1|/stub/rsync-ref/bin|"*/reflink/test.*) ;; *) echo "skipped: the gate environment did not reach the doctest (${RSYNC_REFERENCE_REQUIRED:-unset}|${PATH:-unset}|${TMPDIR:-unset})" >&2 ;; esac' NOT_MSG='stub:|::error' run DX8-doctest-runs-in-the-gate-environment 0 '^Doctests read from the source of 1 crates: 1; Bazel ran 1; lines that print or skip: 0$' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+NOT_MSG='stub:|::error' run DX7b-doctest-log-unmarked-line-is-rustdocs-own 0 "^::notice title=Rust doctests::$DOC: rustdoc wrote 1 lines of its own \\(compile messages and reports, no doctest.s output\\), the first: no free port: nothing to test\$" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED printf '$MARKS{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 1 }\n{ \"type\": \"test\", \"event\": \"started\", \"name\": \"src/lib.rs - f (line 3)\" }\n{ \"type\": \"test\", \"name\": \"src/lib.rs - f (line 3)\", \"event\": \"ok\" }\nno free port: nothing to test\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'; } >\"\$bep\"; exit 0"
+DOC_GOLD='warning: the gold linker is deprecated and has known bugs with Rust
+  |
+  = help: consider using LLD or ld from GNU binutils instead'
+DOC_COMPILE="$DOC_GOLD" NOT_MSG='stub:|::error' run DX10-rustdocs-compile-messages-are-no-doctests-output 0 "^::notice title=Rust doctests::$DOC: rustdoc wrote 3 lines of its own \\(compile messages and reports, no doctest.s output\\), the first: warning: the gold linker is deprecated" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_COMPILE="$DOC_GOLD" DOC_SRC="$DOC_CALLS" DOC_RUN='echo "skipped: no reference rsync" >&2' NOT_MSG='stub:' run DX10b-compile-messages-hide-no-skip 1 "^::error title=Rust test skipped::$DOC src/lib.rs - f \\(line 3\\) skipped itself and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_CALLS" DOC_RUN='echo "{ \"type\": \"test\", \"event\": \"timeout\", \"name\": \"src/lib.rs - f (line 3)\" }"' NOT_MSG='stub:|ended before' run DX11-doctest-prints-its-own-timeout-event 1 "^::error title=Rust test printed::$DOC src/lib.rs - f \\(line 3\\) printed and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+NOT_MSG='stub:|::error' run DX11b-libtests-own-timeout-notice-is-no-output 0 '^Doctests read from the source of 1 crates: 1; Bazel ran 1; lines that print or skip: 0$' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED printf '$MARKS{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 1 }\n{ \"type\": \"test\", \"event\": \"started\", \"name\": \"src/lib.rs - f (line 3)\" }\n0123456789abcdef-begins\n0123456789abcdef-ends\n{ \"type\": \"test\", \"event\": \"timeout\", \"name\": \"src/lib.rs - f (line 3)\" }\n{ \"type\": \"test\", \"name\": \"src/lib.rs - f (line 3)\", \"event\": \"ok\" }\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'; } >\"\$bep\"; exit 0"
 
 # The standalone cargo workspaces.
 run J40-cargo-ws-pass 0 '' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
@@ -721,7 +913,7 @@ SANCTIONED="$B s::x::byte_totals" run J67-sanctioned-matches-two 1 'takes out 2 
 SANCTIONED="$B s::x::byte_totals" run J68-sanctioned-renamed 1 'takes out 0 tests of the main invocation' '' "{ $P; sanct a::one s::x::differ -- a::one s::x::differ; } >\"\$bep\"; exit 0"
 SANCTIONED="$B s::x::byte_totals" run J69-sanctioned-ran 1 "$B s::x::byte_totals ran in the main invocation" '' "{ $P; sanct a::one b::build_skipped s::x::byte_totals -- a::one s::x::byte_totals; } >\"\$bep\"; exit 0"
 SANCTIONED="$B s::x::byte_totals" run J70-sanctioned-matches-another-binary 1 'takes out 2 tests of the main invocation' '' "{ $P; sanct a::one s::x::byte_totals -- a::one; listed $D d::one d::s::x::byte_totals -- d::one; } >\"\$bep\"; exit 0"
-run J71-doctest-taken-out 1 'took a doctest out' '' "{ $P; dt $DOC PASSED printf 'running 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s\n'; } >\"\$bep\"; exit 0"
+run J71-doctest-taken-out 1 'took a doctest out' '' "{ $P; dt $DOC PASSED printf '$MARKS{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 1 }\n{ \"type\": \"test\", \"event\": \"started\", \"name\": \"src/lib.rs - f (line 3)\" }\n{ \"type\": \"test\", \"name\": \"src/lib.rs - f (line 3)\", \"event\": \"ok\" }\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 1, \"exec_time\": 0.1 }\n'; } >\"\$bep\"; exit 0"
 
 # Own-process tests: skipped in the main run, then run alone with --exact.
 # The stub's own-process answer runs the target's tests (OWN_TESTS) that the
@@ -860,7 +1052,7 @@ CARGO_MODE=ignored IGNORED_RUN="sdk/rust/demo:test:wire a::gone" run J104b-cargo
 # B2: an \`\`\`ignore doc block is no test (upstream marks it so that rustdoc
 # never runs it): it is counted and named, in Bazel's doctest log and in
 # cargo's, and fails nothing; an #[ignore]d cargo test beside it still fails.
-DOCIGN="dt $DOC PASSED printf 'running 2 tests\ntest src/lib.rs - f (line 3) ... ok\ntest src/lib.rs - g (line 9) ... ignored\n\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'"
+DOCIGN="dt $DOC PASSED printf '$MARKS{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 2 }\n{ \"type\": \"test\", \"event\": \"started\", \"name\": \"src/lib.rs - f (line 3)\" }\n{ \"type\": \"test\", \"name\": \"src/lib.rs - f (line 3)\", \"event\": \"ok\" }\n{ \"type\": \"test\", \"event\": \"started\", \"name\": \"src/lib.rs - g (line 9)\" }\n{ \"type\": \"test\", \"name\": \"src/lib.rs - g (line 9)\", \"event\": \"ignored\" }\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 1, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'"
 NOT_MSG='::error' run J105-bazel-ignore-doc-block-is-no-test 0 '```ignore doc blocks, not tests, marked ignore by upstream: 1' '' "{ $P; rt $D PASSED lt_pass a::one; $DOCIGN; } >\"\$bep\"; exit 0"
 CARGO_MODE=doc-ignored NOT_MSG='::error' run J106-cargo-ignore-doc-block-is-no-test 0 'sdk/rust/demo src/lib.rs - g \(line 9\) \(cargo.s log\)' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 run J109-no-ignore-doc-blocks 0 '```ignore doc blocks, not tests, marked ignore by upstream: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
@@ -1229,27 +1421,54 @@ BAD_SHA=1 fetch F5-not-a-sha256 1 'is not a sha256' https://a/t=ok
 # --- rust-test-tmpdir.sh ---------------------------------------------------------
 if [ -z "$only" ] || [[ T1-each-action-its-own-tmpdir =~ $only ]]; then
 	t="$(mktemp -d "$scratch/tmpdir.XXXXXX")"
-	a="$(sh "$repo/.github/sami/rust-test-tmpdir.sh" "$t" sh -c 'echo "$TMPDIR"' 2>&1)"
-	b="$(sh "$repo/.github/sami/rust-test-tmpdir.sh" "$t" sh -c 'echo "$TMPDIR"' 2>&1)"
+	a="$(sh "$tmpdir_sh" "$t" sh -c 'echo "$TMPDIR"' 2>&1)"
+	b="$(sh "$tmpdir_sh" "$t" sh -c 'echo "$TMPDIR"' 2>&1)"
 	rc=0
 	{ [ "$a" != "$b" ] && [ -d "$a" ] && [ -d "$b" ] && [ "$(dirname "$a")" = "$t" ] && [ "$(dirname "$b")" = "$t" ]; } || rc=1
 	verdict T1-each-action-its-own-tmpdir 0 "$rc" '' "$a $b"
 fi
 
 # T2: a test binary that asks for libtest's JSON runs under libtest-bound.py
-# (shown by its --list, which this one fails); T3: a doctest target does not.
-for c in T2-a-libtest-binary-runs-under-the-bound T3-a-doctest-target-runs-as-it-is; do
+# (shown by its --list, which this one fails). T3: a doctest target's runner,
+# the script rules_rust writes (doc_bin), runs with rustdoc's options at the
+# end of its last line, exactly these, with none of the test arguments every
+# target gets, and in the test's environment, the script's own variables
+# winning; T3b: a doctest target's executable of another shape (a binary, as
+# rules_rust's compiled doctests' runner is) stops, by name.
+for c in T2-a-libtest-binary-runs-under-the-bound T3-a-doctest-runner-gets-rustdocs-options T3b-a-doctest-runner-of-another-shape-stops; do
 	if [ -n "$only" ] && ! [[ $c =~ $only ]]; then continue; fi
 	t="$(mktemp -d "$scratch/tmpdir.XXXXXX")"
-	target=//crates/demo:demo_test
-	[ "$c" = T3-a-doctest-target-runs-as-it-is ] && target=//crates/demo:demo_doc_test
-	out="$(TEST_TARGET=$target sh "$repo/.github/sami/rust-test-tmpdir.sh" "$t" sh -c 'case "$1" in --list) exit 3 ;; esac; echo ran' _ -Zunstable-options --format=json 2>&1)"
-	rc=$?
-	if [ "$c" = T2-a-libtest-binary-runs-under-the-bound ]; then
-		verdict "$c" 0 "$rc" 'libtest-bound: .* runs without a bound per test: its --list failed' "$out"
-	else
-		NOT_MSG='libtest-bound' verdict "$c" 0 "$rc" '^ran$' "$out"
-	fi
+	case "$c" in
+		T2-*)
+			out="$(TEST_TARGET=//crates/demo:demo_test sh "$tmpdir_sh" "$t" sh -c 'case "$1" in --list) exit 3 ;; esac; echo ran' _ -Zunstable-options --format=json 2>&1)"
+			rc=$?
+			verdict "$c" 0 "$rc" 'libtest-bound: .* runs without a bound per test: its --list failed' "$out"
+			;;
+		T3-*)
+			doc_bin "$t/docbin"
+			printf '#!/bin/bash\nprintf "env: RSYNC_REFERENCE_REQUIRED=%%s SYSROOT=%%s\\n" "${RSYNC_REFERENCE_REQUIRED:-unset}" "${SYSROOT:-unset}"\nprintf "arg: %%s\\n" "$@"\n' >"$t/docbin/rustdoc"
+			out="$(cd "$t" && RSYNC_REFERENCE_REQUIRED=1 SYSROOT=/the/test/s TEST_TARGET=//crates/demo:demo_doc_test sh "$tmpdir_sh" "$t" "$t/docbin/runner.sh" -Zunstable-options --format=json --show-output --skip x 2>&1)"
+			rc=$?
+			# The mark is drawn per run: read it from the announcement.
+			mark="$(printf '%s\n' "$out" | sed -n '1s/^rust-test-tmpdir\.sh: each doctest.s own output is between the lines \([0-9a-f]\{16\}\)-begins and \1-ends$/\1/p')"
+			want="rust-test-tmpdir.sh: each doctest's own output is between the lines $mark-begins and $mark-ends
+env: RSYNC_REFERENCE_REQUIRED=1 SYSROOT=$t/docbin/sysroot
+arg: @$t/docbin/rustdoc.params
+arg: -Zunstable-options
+arg: --no-capture
+arg: --test-args=-Zunstable-options --format=json --show-output --test-threads=1
+arg: --test-runtool=/bin/sh
+arg: --test-runtool-arg=-c
+arg: --test-runtool-arg=echo $mark-begins; \"\$0\" 2>&1; s=\$?; echo $mark-ends; exit \$s"
+			{ [ -n "$mark" ] && [ "$out" = "$want" ]; } || rc=1
+			verdict "$c" 0 "$rc" '' "$out"
+			;;
+		T3b-*)
+			out="$(TEST_TARGET=//crates/demo:demo_doc_test sh "$tmpdir_sh" "$t" "$(type -P true)" 2>&1)"
+			rc=$?
+			verdict "$c" 1 "$rc" "^rust-test-tmpdir\\.sh: .*/true is not the rustdoc --test script rules_rust's rustdoc_test_writer writes" "$out"
+			;;
+	esac
 done
 
 # --- libtest-bound.py ------------------------------------------------------------
