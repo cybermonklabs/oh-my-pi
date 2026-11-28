@@ -73,8 +73,8 @@ def write_spec(td, tests, extra=None):
 
 
 def env_for(spec, log, env_extra=None):
-    """The fake's environment; TEST_TIMEOUT (Bazel's) only where a case gives it."""
-    env = {k: v for k, v in os.environ.items() if k != "TEST_TIMEOUT"}
+    """The fake's environment; TEST_TIMEOUT (Bazel's), the run budget and TEST_TARGET only where a case gives them."""
+    env = {k: v for k, v in os.environ.items() if k not in ("TEST_TIMEOUT", "LIBTEST_BOUND_RUN_BUDGET", "TEST_TARGET")}
     return dict(env, FAKE_SPEC=spec, FAKE_LOG=log, **(env_extra or {}))
 
 
@@ -288,6 +288,51 @@ def main():
         case("outer-timeout-ignored", ci == 0 and results(events(oi)).get("m::slow4") == ["ignored"]
              and cj not in (0, 101, "timeout") and "m::slow4 (6 s)" in ej,
              f"not run: exit {ci}, m::slow4 {results(events(oi)).get('m::slow4')}; with --ignored: exit {cj}")
+
+        # The run budget (LIBTEST_BOUND_RUN_BUDGET, from a target's BUILD.bazel env). Eight tests of
+        # 0.4 s on one thread: each reports long before its 60 s bound, so only the budget can stop
+        # them. Past a 1 s budget the run fails at the budget, long before its own 3.2 s: tests that
+        # had not started are not_run, the target is named on stderr and in the test it was running
+        # (when one was), and the counts add up. Three tests of 0.2 s under a 3 s budget, and with no
+        # budget, are the binary's own run, byte for byte but its timings.
+        t = {f"m::s{i}": "slow:0.4" for i in range(8)}
+        one = [*JSON, "--test-threads", "1"]
+        target = "//crates/pkg:pkg_test"
+        cb, ob, eb, sb, _ = run(td, t, one, cfg="long.toml",
+                                env_extra={"LIBTEST_BOUND_RUN_BUDGET": "1", "TEST_TARGET": target})
+        evs = events(ob)
+        add_up, not_run = adds_up(evs)
+        why = [e.get("stdout", "") for e in evs if e.get("type") == "test" and e.get("event") == "failed"]
+        named = all(w.startswith("libtest-bound:") and "past its run budget of 1 s" in w and target in w for w in why)
+        case("run-budget-crossed", cb == 101 and len(why) <= 1 and named and f"{target} ran" in eb
+             and "past its run budget of 1 s" in eb and add_up and (not_run or 0) >= 1,
+             f"exit {cb}, failed {len(why)} named {named}, counts add up {add_up}, not_run {not_run}, {sb:.1f} s, "
+             f"stderr {eb.strip()[:120]!r}")
+
+        def bare(text):
+            return re.sub(r'"exec_time": [0-9.]+', "", text)
+
+        t = {f"m::s{i}": "slow:0.2" for i in range(3)}
+        alone_code, alone_out, _, _, _ = run(td, t, one, runner_on=False)
+        cu, ou, eu, _, _ = run(td, t, one, cfg="long.toml", env_extra={"LIBTEST_BOUND_RUN_BUDGET": "3", "TEST_TARGET": target})
+        same_u = bare(ou) == bare(alone_out)
+        case("run-budget-under", cu == alone_code == 0 and same_u and eu == "",
+             f"exit {cu} (alone {alone_code}), same bytes {same_u}, stderr {eu.strip()[:80]!r}")
+        cn, on, en, _, _ = run(td, t, one, cfg="long.toml", env_extra={"TEST_TARGET": target})
+        same_n = bare(on) == bare(alone_out)
+        case("run-budget-unset", cn == 0 and same_n and en == "", f"exit {cn}, same bytes {same_n}, stderr {en.strip()[:80]!r}")
+
+        # A budget that is not a whole number of seconds above 0, or that is not below Bazel's timeout
+        # (TEST_TIMEOUT: Bazel would stop the binary first), is refused before the binary runs.
+        cx, _, ex, _, ax = run(td, base, [*JSON], env_extra={"LIBTEST_BOUND_RUN_BUDGET": "3s"})
+        c6, _, e6, _, a6 = run(td, base, [*JSON], env_extra={"LIBTEST_BOUND_RUN_BUDGET": "6", "TEST_TIMEOUT": "6"})
+        c5, _, _, _, a5 = run(td, base, [*JSON], env_extra={"LIBTEST_BOUND_RUN_BUDGET": "5", "TEST_TIMEOUT": "6"})
+        runs6 = [a for a in a6 if "--list" not in a]
+        runs5 = [a for a in a5 if "--list" not in a]
+        case("run-budget-refused", cx not in (0, 101, "timeout") and "LIBTEST_BOUND_RUN_BUDGET is '3s'" in ex and not ax
+             and c6 not in (0, 101, "timeout") and "run budget is 6 s" in e6 and not runs6 and c5 == 0 and len(runs5) == 1,
+             f"'3s': exit {cx}, binary calls {len(ax)}; 6 under TEST_TIMEOUT 6: exit {c6}, runs {len(runs6)}; "
+             f"5: exit {c5}, runs {len(runs5)}")
 
         # SIGTERM, the caller's bound for the whole run (Bazel's test timeout): the binary is stopped,
         # the record names the test it was running as stopped from outside, not by its bound, and

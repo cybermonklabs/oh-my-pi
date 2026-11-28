@@ -77,31 +77,36 @@ threads-required = "num-test-threads"
 # is no spare slot, one piece working while another waits. Eight pieces sharing
 # the pool held every thread under heavy load,
 # each finishing only when the whole matrix would have, and the run was stopped
-# with 2,027 tests never run. Each
-# piece's bound is the 20 periods of 60 s (1,200 s) the single test already had,
-# because the quantity the runner compares with it is a *silence*, not a test's
-# own duration: it stops the binary when no test has reported for the largest
-# bound among the tests started and unreported. The longest such silence measured
-# at the gate's own cell shape (2 CPUs of quota) is 217.6 s beside 16 busy loops
-# and 594.9 s beside 32, so 1,200 s is 5.5 and 2.0 times it. Nothing is raised:
-# the matrix had this allowance as one test, and now it reports four times inside
-# it instead of once at the end. One override per piece, because the gate's runner (`libtest-bound.py`)
-# reads a filter that names one test and refuses a regular expression.
+# with 2,027 tests never run. Each piece's bound is 5 periods of 60 s (300 s):
+# a quarter of the 1,200 s the single test had, so a cp slowdown that takes the
+# whole matrix past 1,200 s takes a piece past 300 s and fails it, here and
+# under the gate's runner (`libtest-bound.py`), where a piece's result is the
+# only event of its silence once the other tests have reported. Giving each
+# piece the whole 1,200 s let such a slowdown pass: a cp slowdown taking the
+# matrix to about 2,000 s, red at 1,200 s as one test, ran green in four pieces
+# of about 510 s each. In the gate the longest piece took 123.3 s (sami-checks
+# run 46114158392, gVisor row), and the whole matrix before the split at most
+# 600.5 s (45657005123): 2.4 times inside this bound, and 2.0 times inside the
+# whole test's 1,200 s. The silences measured at the gate's cell shape beside
+# busy loops (217.6 s beside 16, 594.9 s beside 32) are cluster cells no CI
+# runner has been shown to match. One override per piece, because the gate's
+# runner (`libtest-bound.py`) reads a filter that names one test and refuses a
+# regular expression.
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_1)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_2)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_3)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_4)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 
 
@@ -109,19 +114,19 @@ slow-timeout = { period = "60s", terminate-after = 20 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_1)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_2)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_3)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_4)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 
 
@@ -175,134 +180,140 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 # runner's quiet timer never came down to the 240 s default above, so these
 # tests' own bound was never applied to them; with the matrix split they are
 # the longest silence of a run. They are split the same way, into four pieces
-# of 500 runs each, and each piece has its own bound here: 5 periods of 60 s
-# (300 s), more than five times the longest such piece measured in the same
-# whole-binary runs, 56.3 s.
+# of 500 runs each, and each piece has its own bound here: 1 period of 60 s,
+# a quarter of the 240 s each 2,000-run test had, so a slowdown of the removal
+# that would have taken a test past 240 s takes a piece past 60 s. A bound of
+# 300 s per piece let a slowdown of 0.3 s per run pass, four pieces of about
+# 150 s each. In the gate the longest piece took 2.5 s (sami-checks run
+# 46114158392, gVisor row), and the whole 2,000-run test before the split at
+# most 6.5 s (45273671287). Cluster runs beside 64 busy loops, where the
+# 2,000-run tests took 849 to 922 s and failed their 240 s, are a load no CI
+# runner has been shown to match.
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(pi-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
