@@ -78,6 +78,15 @@ const STATUS_MAP: Record<string, ObservableSession["status"]> = {
 	aborted: "aborted",
 };
 
+/**
+ * The progress a row keeps once its run has ended: a copy without the executor's `extractedToolData` (every `yield`
+ * payload and nested `task` result of the run) and `currentToolArgs`, which no reader of an ended row shows.
+ */
+function endedProgress(progress: AgentProgress): AgentProgress {
+	const { extractedToolData: _extractedToolData, currentToolArgs: _currentToolArgs, ...kept } = progress;
+	return kept;
+}
+
 export class SessionObserverRegistry {
 	#sessions = new Map<string, ObservableSession>();
 	#listeners = new Set<(kind: SessionObserverChangeKind) => void>();
@@ -176,9 +185,27 @@ export class SessionObserverRegistry {
 		this.#notifyListeners("reset");
 	}
 
-	/** Drop the row of `id` (an agent that parked or left the agent registry); false when there was none. */
-	removeSession(_id: string): boolean {
-		return false;
+	/**
+	 * Drop the row of `id`, an agent that parked or left the agent registry, with its sort entries, so a later row
+	 * of the id sorts as a new one. False when there was no row.
+	 */
+	removeSession(id: string): boolean {
+		const session = this.#sessions.get(id);
+		if (!session) return false;
+		this.#sessions.delete(id);
+		this.#sortOrderById.delete(id);
+		const parentToolCallId = session.parentToolCallId;
+		if (parentToolCallId !== undefined) {
+			let shared = false;
+			for (const other of this.#sessions.values()) {
+				if (other.parentToolCallId !== parentToolCallId) continue;
+				shared = true;
+				break;
+			}
+			if (!shared) this.#parentSortOrderById.delete(parentToolCallId);
+		}
+		this.#notifyListeners("lifecycle");
+		return true;
 	}
 
 	dispose(): void {
@@ -234,7 +261,9 @@ export class SessionObserverRegistry {
 							if (payload.sessionFile) existing.sessionFile = payload.sessionFile;
 							// A kept-alive or parked agent's next turn restarts its clock; the prior turn's
 							// snapshot must not be aged across the idle gap before the new turn's first frame.
+							// An ended run lets go of its run data.
 							if (payload.status === "started") existing.progressAt = undefined;
+							else if (existing.progress) existing.progress = endedProgress(existing.progress);
 						} else {
 							this.#sessions.set(payload.id, {
 								id: payload.id,
@@ -272,7 +301,7 @@ export class SessionObserverRegistry {
 							existing.index = payload.index;
 							existing.parentToolCallId = payload.parentToolCallId ?? existing.parentToolCallId;
 							existing.detached = payload.detached ?? existing.detached;
-							existing.progress = progress;
+							existing.progress = existing.status === "active" ? progress : endedProgress(progress);
 							existing.progressAt = now;
 							if (progress.description) existing.description = progress.description;
 							if (payload.sessionFile) existing.sessionFile = payload.sessionFile;

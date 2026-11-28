@@ -838,6 +838,8 @@ export async function reviveWarmSubagent(expectedAgentRef: AgentRef, state: Warm
 				oauthAccountPools: Object.hasOwn(agentAccountPools, inputs.wake.agent.name)
 					? agentAccountPools[inputs.wake.agent.name]
 					: undefined,
+				// The revived agent's spawns join the main session's tree its record names.
+				rootSessionId: expectedAgentRef.history?.rootSessionId,
 			}));
 		} catch (error) {
 			mcpFollower?.dispose();

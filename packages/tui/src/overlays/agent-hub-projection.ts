@@ -126,9 +126,12 @@ export function progressMetrics(progress: AgentProgress | undefined): AgentMetri
 	};
 }
 
-/** Task text of a hub row: the observed row's description or task, else the agent's current activity. */
+/**
+ * Task text of a hub row: the observed row's description or task, else what the agent's record keeps (its last
+ * run's description once the row has left at park, then its current activity).
+ */
 export function hubTaskText(ref: AgentRecordLike, observed: ObservableSession | undefined): string | undefined {
-	return observed?.description ?? observed?.progress?.task ?? ref.activity;
+	return observed?.description ?? observed?.progress?.task ?? ref.history?.description ?? ref.activity;
 }
 
 /** Model role of a hub row: the observed run's, else the one the agent's record keeps. */

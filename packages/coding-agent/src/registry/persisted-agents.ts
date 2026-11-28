@@ -910,12 +910,16 @@ export async function registerPersistedSubagents(
 	let vibeOwnedIds: Promise<Set<string>> | undefined;
 	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
 	const root = sessionFile.slice(0, -6);
+	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
+	let rootSessionId: Promise<string | undefined> | undefined;
+	const readRootSessionId = () => (rootSessionId ??= readSessionHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
 		registry,
 		root,
 		options.rootParentId,
 		vibeOwned,
+		readRootSessionId,
 		transcripts,
 		shouldContinue,
 		sessionFile,
@@ -964,6 +968,7 @@ async function registerPersistedSubagentsFromDir(
 	dir: string,
 	parentId: string | undefined,
 	vibeOwned: () => Promise<ReadonlySet<string>>,
+	rootSessionId: () => Promise<string | undefined>,
 	transcripts: PersistedTranscript[],
 	shouldContinue: () => boolean,
 	rootSessionFile: string,
@@ -1016,6 +1021,7 @@ async function registerPersistedSubagentsFromDir(
 			path.join(dir, fsId),
 			id,
 			vibeOwned,
+			rootSessionId,
 			transcripts,
 			shouldContinue,
 			rootSessionFile,
@@ -1113,7 +1119,10 @@ async function registerPersistedSubagentsFromDir(
 			// user task literally named `<owner>/advisor`): leave it, skip the advisor.
 			if (existing && existing.kind !== "advisor") continue;
 			if (existing?.sessionFile !== sessionFile) {
-				const metadata = await readPersistedAgentMetadata(sessionFile, [], storage);
+				const [metadata, rootId] = await Promise.all([
+					readPersistedAgentMetadata(sessionFile, [], storage),
+					rootSessionId(),
+				]);
 				if (!shouldContinue()) return;
 				// The id is reused across `/new`; refresh it to the current session's file.
 				if (existing) registry.unregister(advisorId);
@@ -1127,7 +1136,7 @@ async function registerPersistedSubagentsFromDir(
 					activity: metadata.activity,
 					createdAt: metadata.createdAt,
 					lastActivity: metadata.lastActivity,
-					history: { ...metadata.history, readOnly: true },
+					history: { ...metadata.history, readOnly: true, rootSessionId: rootId },
 					status: "parked",
 				});
 				owned?.set(advisorId, sessionFile);
@@ -1239,11 +1248,10 @@ async function registerPersistedSubagentsFromDir(
 			}
 		} else {
 			const expected = existing ?? null;
-			const metadata = await readPersistedAgentMetadata(
-				sessionFile,
-				nestedPatchFilesFor(dir, name, localEntries),
-				storage,
-			);
+			const [metadata, rootId] = await Promise.all([
+				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, localEntries), storage),
+				rootSessionId(),
+			]);
 			if (!shouldContinue()) return;
 			// Metadata reads yield, and a session can take this journal while
 			// they do: a resume claims its file before it registers its agent.
@@ -1300,7 +1308,7 @@ async function registerPersistedSubagentsFromDir(
 					activity: metadata.activity,
 					createdAt: metadata.createdAt,
 					lastActivity: metadata.lastActivity,
-					history: metadata.history,
+					history: { ...metadata.history, rootSessionId: rootId },
 					status: tombstoned ? ("aborted" as const) : ("parked" as const),
 				};
 				const vacated = stillUnclaimed || (expected !== null && registry.unregister(id, expected));

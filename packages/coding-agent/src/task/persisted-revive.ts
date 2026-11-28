@@ -515,6 +515,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			parentTaskPrefix: bareAgentId(ref.id, ref.parentId),
 			asyncJobManager: spec.asyncJobManager,
 			parentAgentId: ref.parentId,
+			// A revived agent joins the live root session's tree, and so do its spawns.
+			rootSessionId: spec.root.sessionManager.getSessionId(),
 			oauthAccountPools,
 			// A per-call model is held to the operator's current grants, not the transcript's,
 			// never switches models, and keeps the live task.maxEffort ceiling the spawn ran under.

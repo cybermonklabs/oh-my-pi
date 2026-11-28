@@ -171,12 +171,12 @@ function statusBadge(status: AgentStatus): string {
 	}
 }
 
-/** Figures of the viewer's stats line: the observed run's progress. */
+/** Figures of the viewer's stats line: the observed run's progress, else the usage the agent's record keeps. */
 export function agentStats(
 	progress: AgentProgress | undefined,
-	_history: AgentRecordLike["history"],
+	history: AgentRecordLike["history"],
 ): AgentMetricsSummary | undefined {
-	return progressMetrics(progress);
+	return progressMetrics(progress) ?? history?.metrics;
 }
 
 export class AgentTranscriptViewer implements Component {
