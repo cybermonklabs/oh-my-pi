@@ -59,11 +59,11 @@ pub struct ProcessingContext {
 	/// the shell would open them, and supplies the filesystem that every
 	/// sed file access (including `-i`) goes through.
 	pub paths:            ShellPaths,
-	/// Whether the shell's `LC_CTYPE` is UTF-8, asked of the host the first
-	/// time an `s` command whose address form depends on it runs (see
-	/// `Substitution::addr_utf8`): asking can start the system's `locale`
-	/// utility, which no other `sed` run needs.
-	pub utf8_ctype:       Option<bool>,
+	/// Whether the shell's `LC_CTYPE` is UTF-8, asked of the host when `sed`
+	/// starts: there `I` folds case as glibc does
+	/// ([`crate::bre::case_as_glibc`]), and an `s` command's address form may
+	/// go unused (see `Substitution::addr_utf8`).
+	pub utf8:             bool,
 
 	// Other context
 	/// Currently processed input file name (not script) in quoted form
@@ -1154,7 +1154,8 @@ fn compile_regex(
 	} else {
 		Some(translate_bre(lines, line, pattern, crate::bre::Haystack::Text)?)
 	};
-	build_regex(lines, line, translated.as_deref().unwrap_or(pattern), icase, multiline).map(Some)
+	build_regex(lines, line, translated.as_deref().unwrap_or(pattern), icase, multiline, context.utf8)
+		.map(Some)
 }
 
 /// The pattern of an `s` command with `M` as a `//` address that reuses it
@@ -1190,7 +1191,7 @@ fn compile_addr_regex(
 		return Ok(None);
 	}
 	let translated = translate_bre(lines, line, pattern, crate::bre::Haystack::Lines)?;
-	build_regex(lines, line, &translated, icase, true).map(Some)
+	build_regex(lines, line, &translated, icase, true, context.utf8).map(Some)
 }
 
 /// Whether, in a UTF-8 locale, GNU sed reads a `//` address that reuses
@@ -1226,14 +1227,17 @@ fn translate_bre(
 	})
 }
 
-/// Compile `pattern`, in the engine's syntax, with the `I` and `M` flags.
+/// Compile `pattern`, in the engine's syntax, with the `I` and `M` flags; in
+/// a UTF-8 locale (`utf8`) `I` folds case as glibc does there.
 fn build_regex(
 	lines: &ScriptLineProvider,
 	line: &ScriptCharProvider,
 	pattern: &str,
 	icase: bool,
 	multiline: bool,
+	utf8: bool,
 ) -> SedResult<Regex> {
+	let pattern = crate::bre::case_as_glibc(pattern.into(), icase && utf8);
 	let mut modifiers = String::new();
 	if icase {
 		modifiers.push('i');
@@ -8150,9 +8154,7 @@ fn substitute(
 
 	// In a UTF-8 locale a reusing address of a pattern `utf8_reads_as_s`
 	// names reads the pattern as `s` does.
-	let addr_regex = sub.addr_regex.as_ref().filter(|_| {
-		!sub.addr_utf8 || !*context.utf8_ctype.get_or_insert_with(|| crate::locale::ctype_is_utf8(host))
-	});
+	let addr_regex = sub.addr_regex.as_ref().filter(|_| !sub.addr_utf8 || !context.utf8);
 	let regex = re_or_saved_re(
 		sub.regex.as_ref(),
 		addr_regex,
@@ -9236,7 +9238,7 @@ const USAGE: &str = "sed [OPTION]... [script] [file]...";
 // path, and exit-code mapping live in the crate-level `run` wrapper.
 fn sed_main(matches: &ArgMatches, host: &mut Host) -> SedResult<()> {
 	let (scripts, files) = get_scripts_files(matches)?;
-	let mut context = build_context(matches, host.paths());
+	let mut context = build_context(matches, host.paths(), crate::locale::ctype_is_utf8(host));
 
 	let executable = compiler::compile_with_stdin(scripts, &mut context, host.stdin.file().clone())?;
 	process_all_files(executable, files, &mut context, host)?;
@@ -9437,7 +9439,7 @@ fn get_scripts_files(matches: &ArgMatches) -> SedResult<(Vec<ScriptValue>, Vec<P
 }
 
 // Parse CLI flag arguments and return a ProcessingContext struct based on them
-fn build_context(matches: &ArgMatches, paths: &ShellPaths) -> ProcessingContext {
+fn build_context(matches: &ArgMatches, paths: &ShellPaths, utf8: bool) -> ProcessingContext {
 	ProcessingContext {
 		all_output_files: matches.get_flag("all-output-files"),
 		debug:            matches.get_flag("debug"),
@@ -9455,7 +9457,7 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths) -> ProcessingContext 
 		unbuffered:       matches.get_flag("unbuffered"),
 		null_data:        matches.get_flag("null-data"),
 		paths:            paths.clone(),
-		utf8_ctype:       None,
+		utf8,
 
 		// Other context
 		input_name:           "<stdin>".to_string(),
@@ -9616,7 +9618,7 @@ mod tests {
 	#[test]
 	fn test_defaults() {
 		let matches = test_matches(&[]);
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(!ctx.all_output_files);
 		assert!(!ctx.debug);
@@ -9651,7 +9653,7 @@ mod tests {
 			"-z",
 		]);
 
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(ctx.all_output_files);
 		assert!(ctx.debug);
@@ -9671,7 +9673,7 @@ mod tests {
 	#[test]
 	fn test_multiple_same_arguments() {
 		let matches = test_matches(&["-E", "-r"]);
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(ctx.regex_extended);
 	}
@@ -9679,7 +9681,7 @@ mod tests {
 	#[test]
 	fn test_in_place_with_suffix() {
 		let matches = test_matches(&["-i.bak"]);
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(ctx.in_place);
 		assert_eq!(ctx.in_place_suffix, Some(".bak".to_string()));
@@ -9690,7 +9692,7 @@ mod tests {
 		// clap accepts `-Ei` as `-E -i`, so the BSD empty suffix must be
 		// removed from this valid GNU flag cluster as well.
 		let matches = test_matches(&["-Ei", "", "s/x/y/", "file.txt"]);
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(ctx.regex_extended);
 		assert!(ctx.in_place);
@@ -9720,8 +9722,8 @@ mod tests {
 		let matches_default = test_matches(&[]);
 		let matches_custom = test_matches(&["-l", "120"]);
 
-		let ctx_default = build_context(&matches_default, &ShellPaths::default());
-		let ctx_custom = build_context(&matches_custom, &ShellPaths::default());
+		let ctx_default = build_context(&matches_default, &ShellPaths::default(), false);
+		let ctx_custom = build_context(&matches_custom, &ShellPaths::default(), false);
 
 		assert_eq!(ctx_default.length, 70);
 		assert_eq!(ctx_custom.length, 120);
