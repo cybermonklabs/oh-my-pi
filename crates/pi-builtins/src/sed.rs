@@ -1348,7 +1348,8 @@ fn regex_error(re: &RegexSource, context: &ProcessingContext, icase: bool) -> Op
 /// `pattern` in the engine's syntax where it differs: a BRE translated, an
 /// ERE as it is. A pattern the dialect cannot express fails as glibc does,
 /// so `sed 's/\{1,3\}/X/'` reports an invalid RE rather than substituting,
-/// and so does a range that runs backwards where the case matters.
+/// and so does a range that runs backwards where the case matters, and an
+/// ERE whose groups do not pair.
 fn translate_regex(
 	pattern: &str,
 	context: &ProcessingContext,
@@ -1358,6 +1359,7 @@ fn translate_regex(
 		crate::bre::check_ranges(pattern)?;
 	}
 	if context.regex_extended {
+		crate::bre::check_ere_groups(pattern)?;
 		return Ok(None);
 	}
 	crate::bre::bre_to_ere(
@@ -1384,7 +1386,9 @@ fn compile_regex(
 
 	let translated = translate_regex(pattern, context, icase).map_err(|e| match e {
 		// GNU's words alone, as GNU sed writes them.
-		crate::bre::BreError::InvalidBackReference => e.message().to_string(),
+		crate::bre::BreError::InvalidBackReference
+		| crate::bre::BreError::UnmatchedCloseGroup
+		| crate::bre::BreError::UnmatchedOpenGroup => e.message().to_string(),
 		_ => format!("invalid regex '{pattern}': {}", e.message()),
 	})?;
 	let pattern = translated.as_deref().unwrap_or(pattern);
@@ -4276,7 +4280,10 @@ fn parse_character_class(
 			if line.eol() {
 				break;
 			}
-			if let Some(decoded) = parse_char_escape(line) {
+			// `\u` and `\U` name no character in a bracket either: the
+			// backslash and the letter are members, as GNU sed reads them.
+			let decoded = if matches!(line.current(), 'u' | 'U') { None } else { parse_char_escape(line) };
+			if let Some(decoded) = decoded {
 				result.push(decoded);
 			} else {
 				result.push('\\');
@@ -4400,6 +4407,13 @@ pub fn parse_regex(
 						bytes.push(byte);
 					}
 					push_pattern_bytes(&mut result, &bytes);
+					continue;
+				}
+				// GNU sed reads `\u` and `\U` in a regex as the letters: they
+				// convert case in a replacement, and name no character here.
+				if matches!(line.current(), 'u' | 'U') {
+					result.push(line.current());
+					line.advance();
 					continue;
 				}
 				if let Some(decoded) = parse_char_escape(line) {
