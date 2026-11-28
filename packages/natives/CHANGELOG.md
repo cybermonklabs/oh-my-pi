@@ -37,6 +37,7 @@
 - Fixed the `sed` builtin's `l` listing a character such as `é` as `\u00E9` instead of the octal escape of each byte (`\303\251`), a newline of the pattern space as a line break instead of `\n`, and folding before every character with `l 0` ([#20894](https://github.com/can1357/oh-my-pi/pull/20894) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the builtin `sed` reading `\u` and `\U` in a regex or a bracket expression as Unicode escapes, so that `s/\u0061/Y/` matched `a`; as in GNU sed they are now the letters `u` and `U` there, and under `I` `\u` matches nothing and `\U` matches `u` and `U`
 - Fixed the builtin `grep` and `sed` searching `[:alpha:]` written without its outer brackets (in `sed` unless `POSIXLY_CORRECT` is set, as in GNU sed), and `grep` searching a collating element GNU refuses, such as `[[.é.]]`, or `[[=é=]]` in the C and C.UTF-8 locales; both now stop with GNU's error
+- Fixed the builtin `grep`, `sed` and `nl` reading repetition operators and intervals otherwise than GNU grep and sed: a leading `*` in `grep -E`, a `\{` with nothing to repeat, and a repetition or brace after a word assertion at the start of a branch now read as in GNU grep and sed, and a malformed interval after an atom, such as `a{1,2,3}`, is refused
 
 ## [19.2.1] - 2026-11-25
 

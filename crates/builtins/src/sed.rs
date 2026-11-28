@@ -1191,7 +1191,13 @@ fn compile_regex(
 	let translated = if context.regex_extended {
 		crate::bre::ere_to_rust(pattern, false)
 	} else {
-		crate::bre::bre_to_ere(pattern, crate::bre::Backrefs::Supported, crate::bre::StackedRepeats::Refused).map(std::borrow::Cow::Owned)
+		crate::bre::bre_to_ere(
+			pattern,
+			crate::bre::Backrefs::Supported,
+			crate::bre::StackedRepeats::Refused,
+			crate::bre::LoneBrace::Invalid,
+		)
+		.map(std::borrow::Cow::Owned)
 	}
 	.map_err(|e| e.gnu_message().to_string())?;
 	let translated = write_u_escapes(&translated, icase);

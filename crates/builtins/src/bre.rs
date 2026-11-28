@@ -29,6 +29,18 @@ pub(crate) enum StackedRepeats {
 	Refused,
 }
 
+/// What a BRE `\{` with nothing to repeat is, which the GNU tools read apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code, reason = "each variant is used by a different utility feature")]
+pub(crate) enum LoneBrace {
+	/// Text, as GNU grep and nl read it: `grep -c '\{'` counts a line
+	/// holding `{`.
+	Literal,
+	/// An error, as GNU sed reads it: "Invalid preceding regular
+	/// expression".
+	Invalid,
+}
+
 /// A pattern the BRE dialect cannot express.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(
@@ -58,6 +70,9 @@ pub(crate) enum BreError {
 	InvalidInterval,
 	/// An ERE interval bound above glibc's `RE_DUP_MAX` (32767).
 	IntervalTooBig,
+	/// The same with nothing to repeat, which GNU grep's dfa refuses in its
+	/// own words.
+	LeadingIntervalTooBig,
 	/// An ERE ending in an unescaped `\`.
 	TrailingBackslash,
 	/// An ERE back-reference to a group that is not closed before it.
@@ -96,6 +111,7 @@ impl BreError {
 			Self::UnmatchedBrace => r"Unmatched \{",
 			Self::InvalidInterval => r"Invalid content of \{\}",
 			Self::IntervalTooBig => "Regular expression too big",
+			Self::LeadingIntervalTooBig => "regular expression too big",
 			Self::TrailingBackslash => "Trailing backslash",
 			Self::InvalidBackReference => "Invalid back reference",
 			Self::MisspelledClass => "character class syntax is [[:space:]], not [:space:]",
@@ -112,15 +128,21 @@ impl BreError {
 ///
 /// A repetition character with **no preceding atom** is emitted as a literal,
 /// per POSIX: "an asterisk that is the first character of an RE ... shall lose
-/// its special meaning". The same applies directly after `^`, `\(` or `\|`.
-/// This matters because the target engines accept `^+` and compile it as
-/// `(?:^)+`, which matches the empty string at every line start - so a pattern
-/// meant to find a few lines silently matches all of them.
+/// its special meaning". The same applies directly after `^`, `\(` or `\|`,
+/// or a word assertion. This matters because the target engines accept `^+`
+/// and compile it as `(?:^)+`, which matches the empty string at every line
+/// start - so a pattern meant to find a few lines silently matches all of
+/// them. A `\{` there is text or an error as `lone_brace` says.
 ///
 /// Malformed patterns are refused with glibc's error, as GNU grep and sed do:
 /// unbalanced `\(`/`\)`, an unclosed or malformed `\{…\}`, a back-reference
 /// to a group not yet closed, a trailing `\`, and bad bracket expressions.
-pub(crate) fn bre_to_ere(pattern: &str, backrefs: Backrefs, stacked: StackedRepeats) -> Result<String, BreError> {
+pub(crate) fn bre_to_ere(
+	pattern: &str,
+	backrefs: Backrefs,
+	stacked: StackedRepeats,
+	lone_brace: LoneBrace,
+) -> Result<String, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
 	// Numbers of the groups still open, how many were opened, and a bit per
@@ -206,10 +228,8 @@ pub(crate) fn bre_to_ere(pattern: &str, backrefs: Backrefs, stacked: StackedRepe
 				},
 				Some('{') => {
 					chars.next();
-					// A brace quantifier with nothing to repeat is an ERROR in
-					// both tools, not a literal brace: measured,
-					// `grep '\{1,4\}'` and `sed 's/\{1,3\}/X/'` each report
-					// "repetition-operator operand invalid".
+					// With nothing to repeat, GNU grep and nl read the brace as
+					// text, and GNU sed refuses it.
 					//
 					// It cannot simply be emitted as an operator and left to
 					// the engine. `^\{1,4\}` becomes `^{1,4}`, which BOTH
@@ -218,12 +238,16 @@ pub(crate) fn bre_to_ere(pattern: &str, backrefs: Backrefs, stacked: StackedRepe
 					// selects every line with a success exit status. That is
 					// the same fail-open this module exists to close, and it
 					// has to be refused here because no later layer sees it.
-					if !has_atom || stacking {
+					if !has_atom && lone_brace == LoneBrace::Literal {
+						result.push_str(r"\{");
+						has_atom = true;
+					} else if !has_atom || stacking {
 						return Err(BreError::RepetitionOperandMissing);
+					} else {
+						group_stacked(&mut result, piece_start, was_repeat);
+						push_bre_interval(&mut result, &mut chars)?;
+						after_repeat = true;
 					}
-					group_stacked(&mut result, piece_start, was_repeat);
-					push_bre_interval(&mut result, &mut chars)?;
-					after_repeat = true;
 				},
 				Some('}') => {
 					// Closes no interval: an ordinary brace.
@@ -253,6 +277,18 @@ pub(crate) fn bre_to_ere(pattern: &str, backrefs: Backrefs, stacked: StackedRepe
 						},
 					}
 					has_atom = true;
+				},
+				// At the start of a branch a word assertion is no atom: a
+				// repetition or a `\{` after it is text, and so is a caret,
+				// which anchors only at the start of a branch. After an atom
+				// it is an escape like any other, which an operator repeats.
+				Some(&next @ ('b' | 'B' | '<' | '>')) if !has_atom => {
+					chars.next();
+					result.push('\\');
+					result.push(next);
+					has_atom = false;
+					anchored = true;
+					not_atom = true;
 				},
 				Some(&next) => {
 					// Preserve other escaped characters.
@@ -622,15 +658,39 @@ pub(crate) fn check_collating_elements(pattern: &str, collation_rules: bool) -> 
 	Ok(())
 }
 
+/// What precedes a token of an ERE.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operand {
+	/// Nothing: the start of a branch.
+	None,
+	/// An anchor: `^`, `$`, and for grep a word assertion.
+	Anchor,
+	/// Anything else, which a repetition repeats.
+	Atom,
+}
+
 /// Translate bracket expressions in an ERE, rejecting repetition without an
-/// operand and the other patterns glibc refuses. Both tools read a
-/// non-interval `{` as a literal; grep also reads an unopened `)` as one,
-/// where sed rejects it.
+/// operand and the other patterns glibc refuses. After an atom both tools
+/// read a `{` that opens no interval as a literal; grep also reads an
+/// unopened `)` as one, where sed rejects it. Where sed refuses a repetition
+/// with nothing to repeat, grep reads it as glibc and GNU's dfa read it:
+///
+/// - An operator with nothing to repeat is skipped (`*x` is `x`), and a `)`
+///   right after one is text, so `(*)` holds an unclosed group.
+/// - After an anchor an operator repeats it, as GNU's dfa, which decides
+///   which lines match, reads `a$*` and `^{2}`; glibc skips it, as at the
+///   start of a branch, so `(^*)` holds an unclosed group too.
+/// - At the start of a branch glibc skips the `{` of an interval and reads
+///   the rest as text, which GNU prints for `-o`: `{1}y` is `1}y`.
+/// - A `{` with nothing to repeat that makes no interval is text (`^{}`,
+///   `\B{1,2,3}`), and wherever GNU's dfa reads an interval it refuses a
+///   count above 32767.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 pub(crate) fn ere_to_rust(pattern: &str, grep: bool) -> Result<Cow<'_, str>, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
-	let mut has_atom = false;
+	let mut operand = Operand::None;
 	// Numbers of the groups still open, the count opened so far, and a bit
 	// per closed group `\1`-`\9` may name.
 	let mut open_groups = Vec::new();
@@ -642,9 +702,17 @@ pub(crate) fn ere_to_rust(pattern: &str, grep: bool) -> Result<Cow<'_, str>, Bre
 	let mut group_starts = Vec::new();
 	let mut piece_start = 0usize;
 	let mut after_repeat = false;
+	// Grep only: whether glibc skipped the last token, an operator with
+	// nothing to repeat or one after an anchor.
+	let mut skipped = false;
+	// Whether the last token was `` \` `` or `\'`, which sed writes as `\A`
+	// and `\z` before this reads its pattern.
+	let mut buffer_anchor = false;
 	while let Some(c) = chars.next() {
 		let token_start = result.len();
 		let was_repeat = std::mem::take(&mut after_repeat);
+		let after_skip = std::mem::take(&mut skipped);
+		let after_buffer_anchor = std::mem::take(&mut buffer_anchor);
 		match c {
 			'\\' => {
 				result.push(c);
@@ -656,16 +724,21 @@ pub(crate) fn ere_to_rust(pattern: &str, grep: bool) -> Result<Cow<'_, str>, Bre
 							return Err(BreError::InvalidBackReference);
 						}
 						result.push(next);
+						buffer_anchor = matches!(next, '`' | '\'');
+						operand = if grep && matches!(next, 'b' | 'B' | '<' | '>') {
+							Operand::Anchor
+						} else {
+							Operand::Atom
+						};
 					},
 					None => return Err(BreError::TrailingBackslash),
 				}
-				has_atom = true;
 				piece_start = token_start;
 				continue;
 			},
 			'[' => {
 				push_bracket_expression(&mut result, &mut chars)?;
-				has_atom = true;
+				operand = Operand::Atom;
 				piece_start = token_start;
 				continue;
 			},
@@ -673,38 +746,65 @@ pub(crate) fn ere_to_rust(pattern: &str, grep: bool) -> Result<Cow<'_, str>, Bre
 				groups += 1;
 				open_groups.push(groups);
 				group_starts.push(token_start);
-				has_atom = false;
+				operand = Operand::None;
 			},
 			')' => {
-				match open_groups.pop() {
+				match if after_skip { None } else { open_groups.pop() } {
 					Some(group) => {
 						if group <= 9 {
 							closed_groups |= 1 << group;
 						}
 						piece_start = group_starts.pop().unwrap_or(token_start);
 					},
-					// GNU grep reads a `)` that closes no group as a literal.
+					// GNU grep reads a `)` that closes no group as a literal,
+					// as it reads one right after an operator glibc skipped.
 					None if grep => {
 						result.push('\\');
 						piece_start = token_start;
 					},
 					None => return Err(BreError::UnmatchedCloseParen),
 				}
-				has_atom = true;
+				operand = Operand::Atom;
 			},
-			'|' | '^' | '$' => has_atom = false,
-			'*' | '+' | '?' if !has_atom => {
-				return Err(BreError::RepetitionOperandMissing);
+			'|' => operand = Operand::None,
+			'^' | '$' => {
+				operand = Operand::Anchor;
+				piece_start = token_start;
 			},
-			'*' | '+' | '?' => {
-				group_stacked(&mut result, piece_start, was_repeat);
-				after_repeat = true;
+			'*' | '+' | '?' => match operand {
+				Operand::Atom => {
+					group_stacked(&mut result, piece_start, was_repeat);
+					after_repeat = true;
+				},
+				_ if !grep => return Err(BreError::RepetitionOperandMissing),
+				Operand::None => {
+					skipped = true;
+					continue;
+				},
+				Operand::Anchor => {
+					group_stacked(&mut result, piece_start, was_repeat);
+					after_repeat = true;
+					skipped = true;
+				},
 			},
-			'{' => match classify_brace(chars.clone()) {
-				Brace::Interval | Brace::Invalid(BreError::IntervalTooBig) if !has_atom => {
+			'{' => match (operand, classify_brace(chars.clone())) {
+				(Operand::Atom, Brace::Interval { least, most }) if most.unwrap_or(least) > DUP_MAX => {
+					return Err(BreError::IntervalTooBig);
+				},
+				(Operand::Atom, Brace::Invalid) => return Err(BreError::InvalidInterval),
+				// Right after `` \` `` or `\'` a brace with a third part stays
+				// text, as it was before.
+				(Operand::Atom, Brace::ThirdPart) if !after_buffer_anchor => {
+					return Err(BreError::InvalidInterval);
+				},
+				(Operand::None | Operand::Anchor, Brace::Interval { .. }) if !grep => {
 					return Err(BreError::RepetitionOperandMissing);
 				},
-				Brace::Interval => {
+				(_, Brace::Interval { most: Some(most), .. }) if most > DUP_MAX => {
+					return Err(BreError::LeadingIntervalTooBig);
+				},
+				(Operand::None, Brace::Interval { .. }) => continue,
+				(Operand::Atom | Operand::Anchor, Brace::Interval { .. }) => {
 					group_stacked(&mut result, piece_start, was_repeat);
 					result.push('{');
 					// The engine needs the lower bound glibc leaves implicit.
@@ -720,16 +820,14 @@ pub(crate) fn ere_to_rust(pattern: &str, grep: bool) -> Result<Cow<'_, str>, Bre
 					after_repeat = true;
 					continue;
 				},
-				Brace::Invalid(error) if has_atom => return Err(error),
-				// glibc reads a brace with nothing to repeat as a literal.
-				Brace::Literal | Brace::Invalid(_) => {
+				(_, Brace::Literal | Brace::Invalid | Brace::ThirdPart) => {
 					result.push('\\');
-					has_atom = true;
+					operand = Operand::Atom;
 					piece_start = token_start;
 				},
 			},
 			_ => {
-				has_atom = true;
+				operand = Operand::Atom;
 				piece_start = token_start;
 			},
 		}
@@ -742,19 +840,24 @@ pub(crate) fn ere_to_rust(pattern: &str, grep: bool) -> Result<Cow<'_, str>, Bre
 	Ok(if result == pattern { Cow::Borrowed(pattern) } else { Cow::Owned(result) })
 }
 
-/// How GNU grep reads an ERE `{`.
+/// How glibc's regex compiler reads the text after an ERE `{`.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 enum Brace {
-	/// `{n}`, `{n,}`, `{,m}`, `{n,m}` or `{,}`: a repetition.
-	Interval,
+	/// `{n}`, `{n,}`, `{,m}`, `{n,m}` or `{,}`: a repetition of at least
+	/// `least` and at most `most` (`None`: no bound), each clamped just above
+	/// `RE_DUP_MAX` as glibc clamps it.
+	Interval { least: u32, most: Option<u32> },
 	/// Never closed, or not numeric: an ordinary character.
 	Literal,
-	/// Closed but malformed: `{}`, `n > m`, or a bound above 32767.
-	Invalid(BreError),
+	/// Closed but malformed, which glibc refuses in any syntax: `{}` or
+	/// `n > m`.
+	Invalid,
+	/// A third part (`{1,2,3}`, `{1,,}`, `{1,2,`), which glibc refuses after
+	/// an atom.
+	ThirdPart,
 }
 
-/// Classifies the text just past a `{` the way glibc's `parse_dup_op` does,
-/// bounds clamped just above `RE_DUP_MAX` as glibc clamps them.
+/// Classifies the text just past a `{` the way glibc's regex compiler does.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 fn classify_brace(mut chars: Peekable<Chars<'_>>) -> Brace {
 	let number = |chars: &mut Peekable<Chars<'_>>| {
@@ -765,39 +868,36 @@ fn classify_brace(mut chars: Peekable<Chars<'_>>) -> Brace {
 		}
 		value
 	};
-	let min = number(&mut chars);
-	let max = match chars.next() {
-		Some('}') if min.is_some() => min,
-		Some('}') => return Brace::Invalid(BreError::InvalidInterval),
+	let least = number(&mut chars);
+	let most = match chars.next() {
+		Some('}') if least.is_some() => least,
+		Some('}') => return Brace::Invalid,
 		Some(',') => {
-			let max = number(&mut chars);
-			if chars.next() != Some('}') {
-				return Brace::Literal;
+			let most = number(&mut chars);
+			match chars.next() {
+				Some('}') => most,
+				Some(',') => return Brace::ThirdPart,
+				_ => return Brace::Literal,
 			}
-			max
 		},
 		_ => return Brace::Literal,
 	};
-	let min = min.unwrap_or(0);
-	if max.is_some_and(|max| min > max) {
-		Brace::Invalid(BreError::InvalidInterval)
-	} else if max.unwrap_or(min) > DUP_MAX {
-		Brace::Invalid(BreError::IntervalTooBig)
-	} else {
-		Brace::Interval
-	}
+	let least = least.unwrap_or(0);
+	if most.is_some_and(|most| least > most) { Brace::Invalid } else { Brace::Interval { least, most } }
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 
+	/// The BRE with stacked repeats allowed, and a `\{` with nothing to
+	/// repeat refused, as GNU sed refuses it.
 	fn ere(pattern: &str) -> String {
-		bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed).expect("translatable")
+		bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed, LoneBrace::Invalid).expect("translatable")
 	}
 
 	fn ere_err(pattern: &str) -> Option<BreError> {
-		bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed).err()
+		bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed, LoneBrace::Invalid).err()
 	}
 
 	// Relocated from `sed`, which owned this translation before `grep` shared it.
@@ -870,7 +970,7 @@ mod tests {
 		assert_eq!(ere(r"x\(ab\)*\+"), "x(?:(ab)*)+");
 		assert_eq!(ere(r"[ab]\{2\}*\?"), "(?:(?:[ab]{2})*)?");
 		assert_eq!(ere(r"^**"), r"^\**");
-		let sed = |pattern| bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Refused);
+		let sed = |pattern| bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Refused, LoneBrace::Invalid);
 		assert_eq!(sed(r"a**"), Err(BreError::RepetitionOperandMissing));
 		assert_eq!(sed(r"a\?\{2\}"), Err(BreError::RepetitionOperandMissing));
 		assert_eq!(sed(r"a*\+").as_deref(), Ok("(?:a*)+"));
@@ -916,7 +1016,8 @@ mod tests {
 		// happened before this module existed. The behaviour is unchanged by
 		// the refactor; it is not an endorsement of matching `\1` literally.
 		assert_eq!(
-			bre_to_ere(r"\(a\)\1", Backrefs::Unsupported, StackedRepeats::Allowed).expect("translatable"),
+			bre_to_ere(r"\(a\)\1", Backrefs::Unsupported, StackedRepeats::Allowed, LoneBrace::Literal)
+				.expect("translatable"),
 			r"(a)\1"
 		);
 		// The grouping exists only for engines that support them, where a
@@ -948,17 +1049,20 @@ mod tests {
 
 	#[test]
 	fn escaped_brace_quantifier_with_no_operand_is_rejected() {
-		// Neither a literal nor an operator: an ERROR, which is what both
-		// tools do. Emitting the operator and leaving it to the engine was
-		// measurably wrong - `^{2}` and `^{1,4}` COMPILE as `(?:^){2}`, which
-		// matches at every line start, so the pattern silently selected the
-		// whole file with exit 0.
+		// Not an operator: an ERROR to GNU sed, and text to GNU grep and nl.
+		// Emitting the operator and leaving it to the engine was measurably
+		// wrong - `^{2}` and `^{1,4}` COMPILE as `(?:^){2}`, which matches at
+		// every line start, so the pattern silently selected the whole file
+		// with exit 0.
 		assert_eq!(ere_err(r"^\{2\}"), Some(BreError::RepetitionOperandMissing));
 		assert_eq!(ere_err(r"\{1,4\}"), Some(BreError::RepetitionOperandMissing));
 		assert_eq!(ere_err(r"\(\{2\}\)"), Some(BreError::RepetitionOperandMissing));
 		assert_eq!(ere_err(r"a\|\{2\}"), Some(BreError::RepetitionOperandMissing));
 		// With an operand it is an ordinary quantifier.
 		assert_eq!(ere_err(r"a\{2\}"), None);
+		let literal = |pattern| bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed, LoneBrace::Literal);
+		assert_eq!(literal(r"^\{1,4\}"), Ok(r"^\{1,4\}".to_owned()));
+		assert_eq!(literal(r"\B\{\}"), Ok(r"\B\{\}".to_owned()));
 	}
 
 	#[test]
@@ -1008,14 +1112,39 @@ mod tests {
 		assert_eq!(ere(r".\+"), r".+");
 	}
 
-	// ── ERE operand validation ───────────────────────────────────────────────
+	// ── ERE repetition, as GNU grep reads it ─────────────────────────────────
 
 	#[cfg(feature = "util.grep")]
 	#[test]
-	fn ere_rejects_repetition_with_no_operand() {
-		for pattern in ["^+", "^*", "^?", "^{2}", "*x", "+", "(+)", "a|+b", "(|+)"] {
-			assert_eq!(ere_to_rust(pattern, true), Err(BreError::RepetitionOperandMissing), "{pattern}");
+	fn ere_skips_an_operator_with_nothing_to_repeat() {
+		for (pattern, translated) in [
+			("*x", "x"),
+			("+", ""),
+			("a|+b", "a|b"),
+			// After an anchor the operator repeats the anchor, as GNU's dfa
+			// reads it.
+			("^+", "^+"),
+			("^{2}", "^{2}"),
+			// At the start of a branch glibc skips the `{` of an interval.
+			("{1}", "1}"),
+			("{3,}", "3,}"),
+			("(|{6})", "(|6})"),
+			("{,5}", ",5}"),
+		] {
+			assert_eq!(ere_to_rust(pattern, true).as_deref(), Ok(translated), "{pattern}");
 		}
+		// A `)` right after a skipped operator, or after one that repeats an
+		// anchor, is text, so the group stays open, as GNU refuses it.
+		for pattern in ["(+)", "(|+)", "(^*)", r"(\b?)"] {
+			assert_eq!(ere_to_rust(pattern, true), Err(BreError::UnmatchedParen), "{pattern}");
+		}
+		assert_eq!(ere_to_rust("^{32768}", true), Err(BreError::LeadingIntervalTooBig));
+		// After an atom glibc refuses an interval with a third part.
+		for pattern in ["a{1,2,3}", "a{1,,}", "(^){1,2,3}", r"\w{1,2,3}"] {
+			assert_eq!(ere_to_rust(pattern, true), Err(BreError::InvalidInterval), "{pattern}");
+		}
+		// Right after `` \` `` or `\'` the brace stays text, as it was before.
+		assert_eq!(ere_to_rust(r"x\`{1,2,3}", true).as_deref(), Ok(r"x\`\{1,2,3}"));
 	}
 
 	#[cfg(feature = "util.grep")]
@@ -1037,8 +1166,8 @@ mod tests {
 			r"\\",
 			// A `{` that opens no interval is a LITERAL, not an operator.
 			// Measured: `grep -E '^{'` and `grep -E '{a}'` match nothing and
-			// report no error, while `grep -E '{1}'` IS invalid. Rejecting
-			// every `{` refused patterns the real tool accepts.
+			// report no error. Rejecting every `{` refused patterns the real
+			// tool accepts.
 			"^{",
 			"{",
 			"{a}",
@@ -1064,14 +1193,6 @@ mod tests {
 			assert_eq!(ere_to_rust(pattern, false), Err(error), "{pattern}");
 		}
 		assert!(ere_to_rust("(a)+{1}|b**", false).is_ok());
-	}
-
-	#[cfg(feature = "util.grep")]
-	#[test]
-	fn ere_rejects_only_intervals_that_really_open() {
-		for pattern in ["{1}", "^{2}", "{3,}", "{4,5}", "(|{6})", "{,5}"] {
-			assert_eq!(ere_to_rust(pattern, true), Err(BreError::RepetitionOperandMissing), "{pattern}");
-		}
 	}
 
 	/// GNU grep and sed refuse each pattern below where glibc's regex
@@ -1184,5 +1305,74 @@ mod tests {
 		let code = parsed.run(&mut host).await;
 		let _ = host.sync_output().await;
 		assert_eq!((code, capture.out()), refused, "POSIXLY_CORRECT=1 grep");
+	}
+
+	/// Repetition operators and intervals read as glibc and GNU's dfa read
+	/// them for GNU grep and nl, and GNU sed. Regressed: a leading `*` or
+	/// `{1}` stopped grep, a `\{` with nothing to repeat was refused where
+	/// grep and nl read it as text, and a brace after a word assertion or a
+	/// malformed interval after an atom was read the other way round.
+	#[cfg(all(feature = "util.grep", feature = "util.nl", feature = "util.sed"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn repetition_operators_and_intervals_read_as_glibc_reads_them() {
+		use crate::{
+			grep::Grep,
+			host::{run_async_util, run_util},
+			nl::Nl,
+			sed::Sed,
+		};
+
+		for (args, stdin, expected) in [
+			// An ERE operator with nothing to repeat is skipped.
+			(&["-cE", "*x"][..], "x\n", (0, "1\n")),
+			(&["-cE", "(*a)"], "a\nb\n", (0, "1\n")),
+			// After an anchor an operator repeats it, as GNU's dfa reads it,
+			// but glibc skips it, so a `)` right after it closes no group.
+			(&["-cE", "^*{1,2,3}"], "{1,2,3}\n", (0, "1\n")),
+			(&["-cE", "(^*a)"], "a\nab\nx\n", (0, "2\n")),
+			// A BRE `\{` with nothing to repeat is text, whatever its count.
+			(&["-c", r"\{"], "{\n", (0, "1\n")),
+			(&["-c", r"\{1"], "{1\n", (0, "1\n")),
+			(&["-c", r"\{32768\}"], "{32768}\n", (0, "1\n")),
+			// A guard, refused before this change too: GNU's dfa still refuses
+			// a class name without its outer brackets after it.
+			(&["-c", r"\{1[:alpha:]"], "a\n", (2, "")),
+			// At the start of a branch, after a word assertion a brace that
+			// makes no interval is text.
+			(&["-c", r"\B\{\}"], "{}\n", (0, "1\n")),
+			(&["-cE", r"\B{}"], "{}\n", (0, "1\n")),
+			// After an atom a repetition repeats the word assertion, as before:
+			// GNU's answer depends on which of its matchers decides, 1 in the
+			// C locale, where these rows run, and 0 in a UTF-8 locale.
+			(&["-c", r"a\<*"], "a\n", (0, "1\n")),
+			// After an atom glibc refuses an interval with a third part, but
+			// right after `` \` `` or `\'` the brace stays text, as before.
+			(&["-cE", r"\w{1,2,3}"], "x{1,2,3}\n", (2, "")),
+			(&["-cE", "(^){1,2,3}"], "x\n", (2, "")),
+			(&["-cE", r"x\`{1,2,3}"], "a\n", (1, "0\n")),
+			// An ERE that starts with an interval reads its text after `{`.
+			(&["-Eow", "{1}"], "{1}\n", (0, "1}\n")),
+			(&["-Eo", "{1}y"], "x{1}y\n", (0, "1}y\n")),
+		] {
+			let (code, capture) = run_async_util::<Grep>(args, stdin, "/").await;
+			assert_eq!((code, capture.out().as_str()), expected, "grep {args:?}: {}", capture.err());
+		}
+		for (args, message) in [
+			(&["-E", "a{1,2,3}"][..], r"Invalid content of \{\}"),
+			(&["-E", "(^*)"], r"Unmatched ( or \("),
+			// With nothing to repeat GNU's dfa reads the count, in its words.
+			(&["-E", "{32768}"], "regular expression too big"),
+		] {
+			let (code, capture) = run_async_util::<Grep>(args, "a\n", "/").await;
+			let err = format!("grep: {message}\n");
+			assert_eq!((code, capture.out(), capture.err()), (2, String::new(), err), "grep {args:?}");
+		}
+
+		// nl reads the brace as text too, and GNU sed refuses it; the sed row
+		// is a guard, refused before this change too.
+		let (code, capture) = run_util::<Nl>(&[r"-bp\{"], "a\n{\n", "/");
+		assert_eq!((code, capture.out().as_str()), (0, "       a\n     1\t{\n"), "{}", capture.err());
+		let (code, capture) = run_util::<Sed>(&["-n", r"/\{1[:alpha:]/p"], "a\n", "/");
+		assert_eq!((code, capture.out().as_str()), (1, ""), "{}", capture.err());
 	}
 }
