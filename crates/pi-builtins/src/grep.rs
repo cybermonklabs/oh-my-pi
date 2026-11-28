@@ -4086,7 +4086,52 @@ mod tests {
 	/// skipped `f\xe9o`, `-w caf` found `caf` inside a word, `-P` matched
 	/// nothing there, `-o -e f -e f.o` printed `f`, and `-c '[^\351]'` did not
 	/// count all five lines. Each expectation is GNU grep 3.11's stdout under
-	/// `LC_ALL=C`.
+	/// `LC_ALL=C`. A multibyte locale that is not UTF-8 is no byte locale: in
+	/// zh_CN.GB18030 `\xa8\xa6` is the letter é, so `-iw fox` finds no word in
+	/// `\xa8\xa6fox`, and GNU grep 3.11 exits 1 with no output. Failure mode: the
+	/// bytes were read as characters there too, and the line matched. The row
+	/// runs twice: in the process's own locale environment, and in a shell that
+	/// exports a `LOCPATH` this process lacks, holding that locale, where libc
+	/// here cannot be asked and the line is still read as text. A byte locale
+	/// libc loads with `MB_CUR_MAX` 1 reads a byte to a character as C does: in
+	/// de_DE.ISO-8859-1 `-o f.o` prints `f\xe9o`. Failure mode: the probe
+	/// answered no and the line was read as text. A byte locale with letters
+	/// outside ASCII takes the word characters of `-w` from the locale, as GNU
+	/// grep does: in de_DE.ISO-8859-1 `\xaa` and `\xe9` are letters, so `-w a`
+	/// finds no word in `a\xaa` and `-w .` none in `\xe9\xe9\xe9`, where `\x80`
+	/// is none and `a\x80` holds the word `a`; likewise in tr_TR.ISO-8859-9.
+	/// Failure mode: the word edges were ASCII's, and each of those lines
+	/// matched. A byte of a pattern that is not UTF-8 is the character it is
+	/// there too, where the text of the pattern gives one U+FFFD for it, written
+	/// as the three bytes EF BF BD: in de_DE.ISO-8859-1 `-wE '\xaa*'` selects
+	/// `\x80.\xa0` through the empty repeat, `-wE '[-\xb2]'` selects no `\xbf`,
+	/// `-wE '(\x81\x33\xea\x35)*'` no `\x813\xea5x`, and `-c 'caf\xe9'` counts
+	/// `caf\xe9`. A range and a class are read by the locale's own collation and
+	/// ctype, where the byte reading has ASCII's: `-c '[^a-z]'`, `-c
+	/// '[^[:alpha:]]'` and `-c '\W'` count no `\xe1` or `\xe9`, which are
+	/// letters there, and `-wE '[\xaa-\xe9]'` selects no `\xc7`, which the
+	/// locale puts outside the range. Failure mode: the search read the byte as
+	/// outside the class, or inside the range by its value, and counted or
+	/// selected it. In C a `\` in an ERE's bracket expression is a member:
+	/// `-cE '[\W]'` counts no `\xe9`, and `-cE '[\pL]'` counts `p`; in
+	/// de_DE.ISO-8859-1 `-cE '[\W]'` counts no `\xe9` either. Failure mode: the
+	/// engine read the `\` as an escape, counted `\xe9` as a byte that is no
+	/// word character, and refused `\pL` with Unicode off. In C `-cP '\xaa*x'`
+	/// counts `x`, and so it does where the pattern comes with an option that is
+	/// not UTF-8 either (`--exclude-dir=\xe9`, `--exclude=\xe9`). Failure mode:
+	/// PCRE2 without UTF mode read the U+FFFD of the pattern's text as three
+	/// bytes and repeated the last; and that option made the whole argument
+	/// list read again as text, the pattern with it. `-ic '[\xdf-\xe0]'` is no
+	/// error in C. Failure mode: the range ran backwards once `à` was
+	/// upper-cased by Unicode's rules. `-owE 'x\xa4\xa2*|y'` prints `x\xa4`
+	/// from `\xa4\xa4x\xa4\xa2a` in C. Failure mode: the pattern byte was the
+	/// pattern's U+FFFD and matched nothing. In de_DE.ISO-8859-1 `-ic
+	/// '[^\xe9]'` counts no `\xc9` and `-c '[^[=a=]]'` no `\xe1`, and `-cP
+	/// '\W'`, `-cP '[^[:alpha:]]'` and `-cP '[[:^alpha:]]'` count no letter.
+	/// Failure mode: the byte reading folded ASCII alone, held no `\xe1` in
+	/// `[=a=]`, and read each letter as outside the class. There `-cP '[^a-z]'`
+	/// counts `\xe1`, a range read by the values of its ends. Each is skipped
+	/// where the system does not make the locale.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn the_c_locale_reads_a_line_that_is_not_utf8_a_byte_to_a_character() {
 		let input = b"caf\xe9 foo\nx\xc3(y foo\nplain foo bar\ncafe\nf\xe9o\n";
@@ -4119,6 +4164,150 @@ mod tests {
 			let lines = b"caf\xe9\nab\xffc\nok\nx\xc3(y\n\xff\xfe\n";
 			let (code, out, _) = crate::host::run_extra_bytes(&argv, lines, &cwd, &vars).await;
 			assert_eq!((code, out.as_slice()), (0, &b"5\n"[..]), "grep -c [^\\xe9]");
+			let rows: [(&[&[u8]], &[u8], (i32, &[u8])); 7] = [
+				(&[b"-cP", b"\xaa*x"], b"x\n", (0, b"1\n")),
+				(&[b"-cE", b"[\\W]"], b"\xe9\n", (1, b"0\n")),
+				(&[b"-cE", b"[\\pL]"], b"p\n", (0, b"1\n")),
+				(&[b"-ic", b"[\xdf-\xe0]"], b"a\n", (1, b"0\n")),
+				(&[b"-c", b"--exclude-dir=\xe9", b"-e", b"\xaa*x"], b"x\n", (0, b"1\n")),
+				(&[b"-c", b"--exclude=\xe9", b"-e", b"\xaa*x"], b"x\n", (0, b"1\n")),
+				(&[b"-owE", b"-e", b"x\xa4\xa2*|y"], b"\xa4\xa4x\xa4\xa2a\n", (0, b"x\xa4\n")),
+			];
+			for (args, input, expected) in rows {
+				let argv: Vec<&OsStr> =
+					std::iter::once(OsStr::new("grep")).chain(args.iter().map(|arg| OsStr::from_bytes(arg))).collect();
+				let (code, out, _) = crate::host::run_extra_bytes(&argv, input, &cwd, &vars).await;
+				assert_eq!((code, out.as_slice()), expected, "grep {args:?}");
+			}
+		}
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		{
+			let locale = "zh_CN.GB18030";
+			if crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
+				let (mut host, capture) = Host::for_test_async("grep", &b"\xa8\xa6fox\n"[..], "/");
+				host.set_test_var("LC_ALL", locale);
+				for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+					if let Ok(value) = std::env::var(var) {
+						host.set_test_var(var, &value);
+					}
+				}
+				let code = run_parsed(&["-iw", "fox"], &mut host).await;
+				assert_eq!((code, capture.stdout()), (1, Vec::new()), "grep -iw fox in {locale}");
+			} else {
+				eprintln!("skipping: the {locale} locale is not installed");
+			}
+		}
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		{
+			let locales = tempfile::tempdir().unwrap();
+			let made = std::process::Command::new("localedef")
+				.args(["-c", "-i", "zh_CN", "-f", "GB18030"])
+				.arg(locales.path().join("zh_CN.GB18030"))
+				.output();
+			if made.is_ok() && locales.path().join("zh_CN.GB18030/LC_CTYPE").exists() {
+				let (mut host, capture) = Host::for_test_async("grep", &b"\xa8\xa6fox\n"[..], "/");
+				host.set_test_var("LC_ALL", "zh_CN.GB18030");
+				host.set_test_var("LOCPATH", locales.path().to_str().unwrap());
+				let code = run_parsed(&["-iw", "fox"], &mut host).await;
+				assert_eq!(
+					(code, capture.stdout()),
+					(1, Vec::new()),
+					"grep -iw fox in zh_CN.GB18030 of the shell's LOCPATH"
+				);
+			} else {
+				eprintln!("skipping: localedef cannot make the zh_CN.GB18030 locale");
+			}
+		}
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		{
+			let locale = "de_DE.ISO-8859-1";
+			if crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
+				let (mut host, capture) = Host::for_test_async("grep", &b"f\xe9o\n"[..], "/");
+				host.set_test_var("LC_ALL", locale);
+				for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+					if let Ok(value) = std::env::var(var) {
+						host.set_test_var(var, &value);
+					}
+				}
+				let code = run_parsed(&["-o", "f.o"], &mut host).await;
+				assert_eq!((code, capture.stdout()), (0, b"f\xe9o\n".to_vec()), "grep -o f.o in {locale}");
+			} else {
+				eprintln!("skipping: the {locale} locale is not installed");
+			}
+		}
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		{
+			for (locale, args, input, expected) in [
+				("de_DE.ISO-8859-1", &["-w", "a"][..], &b"a\xaa\n"[..], (1, &b""[..])),
+				("de_DE.ISO-8859-1", &["-w", "."], b"\xe9\xe9\xe9\n", (1, b"")),
+				("de_DE.ISO-8859-1", &["-w", "."], b"\xe9\n", (0, b"\xe9\n")),
+				("de_DE.ISO-8859-1", &["-w", "a"], b"a\x80\n", (0, b"a\x80\n")),
+				("de_DE.ISO-8859-1", &["-ow", "a"], b"\xe9 a\xaa a\n", (0, b"a\n")),
+				("tr_TR.ISO-8859-9", &["-w", "a"], b"a\xfd\n", (1, b"")),
+			] {
+				if !crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
+					eprintln!("skipping: the {locale} locale is not installed");
+					continue;
+				}
+				let (mut host, capture) = Host::for_test_async("grep", input, "/");
+				host.set_test_var("LC_ALL", locale);
+				for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+					if let Ok(value) = std::env::var(var) {
+						host.set_test_var(var, &value);
+					}
+				}
+				let code = run_parsed(args, &mut host).await;
+				assert_eq!(
+					(code, capture.stdout()),
+					(expected.0, expected.1.to_vec()),
+					"grep {args:?} in {locale}"
+				);
+			}
+		}
+		#[cfg(all(unix, target_os = "linux", target_env = "gnu"))]
+		{
+			use std::os::unix::ffi::OsStrExt as _;
+
+			let locale = "de_DE.ISO-8859-1";
+			if crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
+				let mut vars = vec![("LC_ALL".to_owned(), locale.to_owned())];
+				for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+					if let Ok(value) = std::env::var(var) {
+						vars.push((var.to_owned(), value));
+					}
+				}
+				let vars: Vec<(&str, &str)> =
+					vars.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+				for (flags, pattern, input, expected) in [
+					("-wE", &b"\xaa*"[..], &b"\x80.\xa0\n"[..], (0, &b"\x80.\xa0\n"[..])),
+					("-wE", b"[-\xb2]", b"\xbf\xb2\xdd\n", (1, b"")),
+					("-c", b"caf\xe9", b"caf\xe9\n", (0, b"1\n")),
+					("-wE", b"(\x81\x33\xea\x35)*", b"\x81\x33\xea\x35x\n", (1, b"")),
+					("-cwE", b"(\xa4\xa2)*.", b"y\xa4\xa2yx\n", (0, b"1\n")),
+					("-c", b"[^a-z]", b"\xe1\n", (1, b"0\n")),
+					("-c", b"[^[:alpha:]]", b"\xe1\n", (1, b"0\n")),
+					("-c", b"\\W", b"\xe9\n", (1, b"0\n")),
+					("-wE", b"[\xaa-\xe9]", b"\xc7\n", (1, b"")),
+					("-cE", b"[\\W]", b"\xe9\n", (1, b"0\n")),
+					("-ic", b"[^\xe9]", b"\xc9\n", (1, b"0\n")),
+					("-c", b"[^[=a=]]", b"\xe1\n", (1, b"0\n")),
+					("-cP", b"\\W", b"\xe9\n", (1, b"0\n")),
+					("-cP", b"[^[:alpha:]]", b"\xe1\n", (1, b"0\n")),
+					("-cP", b"[[:^alpha:]]", b"\xe1\n", (1, b"0\n")),
+					("-cP", b"[^a-z]", b"\xe1\n", (0, b"1\n")),
+				] {
+					let argv = [OsStr::new("grep"), OsStr::new(flags), OsStr::new("-e"), OsStr::from_bytes(pattern)];
+					let (code, out, _) =
+						crate::host::run_extra_bytes(&argv, input, &std::env::temp_dir(), &vars).await;
+					assert_eq!(
+						(code, out.as_slice()),
+						expected,
+						"grep {flags} {pattern:?} in {locale}"
+					);
+				}
+			} else {
+				eprintln!("skipping: the {locale} locale is not installed");
+			}
 		}
 	}
 }
