@@ -107,6 +107,13 @@ pub struct ProcessingContext {
 	pub append_elements:      Vec<AppendElement>,
 }
 
+impl ProcessingContext {
+	/// The byte that ends a record: NUL under -z, else the newline.
+	pub const fn separator(&self) -> u8 {
+		if self.null_data { b'\0' } else { b'\n' }
+	}
+}
+
 #[derive(Clone, Debug)]
 /// Elements that shall be appended at the end of each command processing cycle
 pub enum AppendElement {
@@ -1159,8 +1166,8 @@ fn compile_regex(
 	} else {
 		Some(translate_bre(lines, line, pattern, crate::bre::Haystack::Text)?)
 	};
-	build_regex(lines, line, translated.as_deref().unwrap_or(pattern), icase, multiline, context.utf8)
-		.map(Some)
+	let pattern = translated.as_deref().unwrap_or(pattern);
+	build_regex(lines, line, pattern, icase, multiline, context.utf8, context.null_data).map(Some)
 }
 
 /// The pattern of an `s` command with `M` as a `//` address that reuses it
@@ -1196,7 +1203,7 @@ fn compile_addr_regex(
 		return Ok(None);
 	}
 	let translated = translate_bre(lines, line, pattern, crate::bre::Haystack::Lines)?;
-	build_regex(lines, line, &translated, icase, true, context.utf8).map(Some)
+	build_regex(lines, line, &translated, icase, true, context.utf8, false).map(Some)
 }
 
 /// Whether, in a UTF-8 locale, GNU sed reads a `//` address that reuses
@@ -1232,8 +1239,9 @@ fn translate_bre(
 	})
 }
 
-/// Compile `pattern`, in the engine's syntax, with the `I` and `M` flags; in
-/// a UTF-8 locale (`utf8`) `I` folds case as glibc does there.
+/// Compile `pattern`, in the engine's syntax, with the `I` and `M` flags, and
+/// under -z (`null_data`); in a UTF-8 locale (`utf8`) `I` folds case as glibc
+/// does there.
 fn build_regex(
 	lines: &ScriptLineProvider,
 	line: &ScriptCharProvider,
@@ -1241,13 +1249,20 @@ fn build_regex(
 	icase: bool,
 	multiline: bool,
 	utf8: bool,
+	null_data: bool,
 ) -> SedResult<Regex> {
 	let pattern = crate::bre::case_as_glibc(pattern.into(), icase && utf8);
+	// Under -z GNU sed searches an `M` regex in each NUL-ended line of the
+	// pattern space on its own (`Regex::Lines`): there `^` and `$` match only
+	// at the ends of that line, and `.` matches no newline.
+	let nul_lines = multiline && null_data;
 	let mut modifiers = String::new();
 	if icase {
 		modifiers.push('i');
 	}
-	if multiline {
+	if nul_lines {
+		modifiers.push_str("-s");
+	} else if multiline {
 		modifiers.push('m');
 	}
 	let pattern = if modifiers.is_empty() {
@@ -1257,10 +1272,12 @@ fn build_regex(
 	};
 
 	// Compile into engine.
-	Regex::new(&pattern).map_err(|e| {
+	let compiled = Regex::new(&pattern).map_err(|e| {
 		compilation_error::<Regex>(lines, line, format!("invalid regex '{pattern}': {e}"))
 			.unwrap_err()
-	})
+	})?;
+
+	Ok(if nul_lines { Regex::Lines(Box::new(compiled)) } else { compiled })
 }
 
 /// Compile a regular expression replacement string.
@@ -5196,8 +5213,9 @@ use crate::{host::Host, sed::error_handling::SedError};
 /// Cursor for zero-copy iteration over an in-memory file snapshot.
 #[cfg(unix)]
 pub struct SliceLineCursor<'a> {
-	data: &'a [u8], // Snapshot data
-	pos:  usize,    // Position within the data
+	data:      &'a [u8], // Snapshot data
+	pos:       usize,    // Position within the data
+	separator: u8,       // The byte that ends a record
 }
 
 #[cfg(unix)]
@@ -5209,8 +5227,8 @@ pub struct NextSliceLine<'a> {
 
 #[cfg(unix)]
 impl<'a> SliceLineCursor<'a> {
-	fn new(data: &'a [u8]) -> Self {
-		Self { data, pos: 0 }
+	fn new(data: &'a [u8], separator: u8) -> Self {
+		Self { data, pos: 0, separator }
 	}
 
 	/// Return the next line, if available, or None.
@@ -5220,24 +5238,15 @@ impl<'a> SliceLineCursor<'a> {
 		}
 
 		let start = self.pos;
-
-		let mut end = if let Some(pos) = memchr(b'\n', &self.data[start..]) {
-			pos + start
-		} else {
-			self.data.len()
+		let (content_end, end) = match memchr(self.separator, &self.data[start..]) {
+			// The full span holds the separator.
+			Some(pos) => (start + pos, start + pos + 1),
+			None => (self.data.len(), self.data.len()),
 		};
-
-		if end < self.data.len() {
-			end += 1; // include \n in full span
-		}
 
 		self.pos = end;
 		let full_span = &self.data[start..end];
-		let content = if full_span.ends_with(b"\n") {
-			&full_span[..full_span.len() - 1]
-		} else {
-			full_span
-		};
+		let content = &self.data[start..content_end];
 
 		Ok(Some(NextSliceLine { content, full_span }))
 	}
@@ -5250,31 +5259,33 @@ impl<'a> SliceLineCursor<'a> {
 
 /// Buffered line reader from any BufRead input.
 pub struct ReadLineCursor {
-	reader: Box<dyn BufRead>,
-	buffer: String,
+	reader:    Box<dyn BufRead>,
+	separator: u8, // The byte that ends a record
 }
 
 impl ReadLineCursor {
 	/// Construct from anything that implements `Read`.
-	fn new<R: Read + 'static>(r: R) -> Self {
+	fn new<R: Read + 'static>(r: R, separator: u8) -> Self {
 		let buf = BufReader::new(r);
-		Self { reader: Box::new(buf), buffer: String::new() }
+		Self { reader: Box::new(buf), separator }
 	}
 
 
-	/// If a line is available, return it and its \n termination.
+	/// If a line is available, return it and whether its separator ended it.
 	fn get_line(&mut self) -> io::Result<Option<(String, bool)>> {
-		self.buffer.clear();
-		// read_line *includes* the '\n' if present
-		let bytes_read = self.reader.read_line(&mut self.buffer)?;
+		let mut line = Vec::new();
+		// read_until *includes* the separator if present
+		let bytes_read = self.reader.read_until(self.separator, &mut line)?;
 		if bytes_read == 0 {
 			return Ok(None);
 		}
-		// O(1) check whether it ended in '\n'
-		let has_newline = self.buffer.ends_with('\n');
-		// strip it if you don’t want to expose it to the caller
-		if has_newline { self.buffer.pop(); }
-		let line = std::mem::take(&mut self.buffer);
+		let has_newline = line.last() == Some(&self.separator);
+		if has_newline {
+			line.pop();
+		}
+		let line = String::from_utf8(line).map_err(|_| {
+			io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")
+		})?;
 		Ok(Some((line, has_newline)))
 	}
 
@@ -5319,18 +5330,14 @@ impl<'a> IOChunk<'a> {
 		self.content.len() == 0
 	}
 
-	/// Return true if the content ends with a newline.
+	/// Return true if the content ends with a newline (the record separator,
+	/// a NUL under -z).
 	pub fn is_newline_terminated(&self) -> bool {
 		match &self.content {
 			IOChunkContent::Owned { has_newline, .. } => *has_newline,
+			// The full span holds the separator that ended the line.
 			#[cfg(unix)]
-			IOChunkContent::SliceInput { full_span, .. } => {
-				if let Some(&last) = full_span.last() {
-					last == b'\n'
-				} else {
-					false
-				}
-			},
+			IOChunkContent::SliceInput { content, full_span } => full_span.len() > content.len(),
 		}
 	}
 
@@ -5394,7 +5401,7 @@ impl<'a> IOChunk<'a> {
 			#[cfg(unix)]
 			IOChunkContent::SliceInput { content, full_span, .. } => match std::str::from_utf8(content) {
 				Ok(valid_str) => {
-					let has_newline = full_span.last().copied() == Some(b'\n');
+					let has_newline = full_span.len() > content.len();
 					self.content = IOChunkContent::new_owned(valid_str.to_string(), has_newline);
 					self.utf8_verified.set(true);
 					Ok(())
@@ -5489,32 +5496,32 @@ pub enum LineReader<'a> {
 }
 
 /// Return a LineReader that uses the ReadInput method fot the specified file.
-fn line_reader_read_input(file: impl Read + 'static) -> io::Result<LineReader<'static>> {
+fn line_reader_read_input(file: impl Read + 'static, separator: u8) -> io::Result<LineReader<'static>> {
 	let boxed: Box<dyn Read> = Box::new(file);
 	let reader = BufReader::new(boxed);
-	Ok(LineReader::ReadInput(ReadLineCursor::new(reader)))
+	Ok(LineReader::ReadInput(ReadLineCursor::new(reader, separator)))
 }
 
 /// Return a LineReader that serves all of `file`, read into memory up front.
 #[cfg(unix)]
-fn line_reader_slice_input(mut file: impl Read) -> io::Result<LineReader<'static>> {
+fn line_reader_slice_input(mut file: impl Read, separator: u8) -> io::Result<LineReader<'static>> {
 	let mut data = Vec::new();
 	file.read_to_end(&mut data)?;
 	// SAFETY: the heap buffer of `data` is never mutated or reallocated, and it
 	// lives in the same variant as the cursor borrowing it.
 	let slice: &'static [u8] = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
-	Ok(LineReader::SliceInput { _data: data, cursor: SliceLineCursor::new(slice) })
+	Ok(LineReader::SliceInput { _data: data, cursor: SliceLineCursor::new(slice, separator) })
 }
 
 impl<'a> LineReader<'a> {
-	/// Open the specified file for line input.
+	/// Open the specified file for input of records that end at `separator`.
 	// Use "-" to read from the standard input.
-	pub fn open_with_host(path: &PathBuf, host: &mut Host) -> io::Result<Self> {
+	pub fn open_with_host(path: &PathBuf, host: &mut Host, separator: u8) -> io::Result<Self> {
 		if path.as_os_str() == "-" {
 			// read the context stdin.
 			let boxed: Box<dyn Read> = Box::new(host.stdin.file().clone());
 			let reader = BufReader::new(boxed);
-			return Ok(LineReader::ReadInput(ReadLineCursor::new(reader)));
+			return Ok(LineReader::ReadInput(ReadLineCursor::new(reader, separator)));
 		}
 
 		// input file operands resolve
@@ -5527,24 +5534,24 @@ impl<'a> LineReader<'a> {
 		// (pipes, process substitution) stream.
 		#[cfg(unix)]
 		if file.native().is_some() && file.metadata().is_ok_and(|meta| meta.is_file()) {
-			return line_reader_slice_input(file);
+			return line_reader_slice_input(file, separator);
 		}
 
-		line_reader_read_input(file)
+		line_reader_read_input(file, separator)
 	}
 
 	/// Opens a file directly for unit tests.
 	#[cfg(test)]
 	pub fn open(path: &PathBuf) -> io::Result<Self> {
 		let (mut host, _) = Host::for_test("sed", "", ".");
-		Self::open_with_host(path, &mut host)
+		Self::open_with_host(path, &mut host, b'\n')
 	}
 
 	/// Open the specified file to read as a stream.
 	#[cfg(test)]
 	pub fn open_stream(path: &PathBuf) -> io::Result<Self> {
 		let file = std::fs::File::open(path)?;
-		line_reader_read_input(file)
+		line_reader_read_input(file, b'\n')
 	}
 
 	/// Return the next line, if available.
@@ -5618,6 +5625,8 @@ pub struct OutputBuffer {
 	// True when the last write didn't end with \n; the \n is deferred so
 	// that commands like `p` don't emit a spurious newline under -n.
 	pending_newline:   bool,
+	/// The byte written where a line ends: NUL under -z, else the newline
+	separator:         u8,
 	#[cfg(test)]
 	low_level_flushes: usize, // Number of system call flushes
 }
@@ -5641,6 +5650,7 @@ impl OutputBuffer {
 			out: BufWriter::new(w),
 			line_buffered,
 			pending_newline: false,
+			separator: b'\n',
 			#[cfg(test)]
 			low_level_flushes: 0,
 		}
@@ -5658,9 +5668,17 @@ impl OutputBuffer {
 			},
 			slice_chunk: None,
 			pending_newline: false,
+			separator: b'\n',
 			#[cfg(test)]
 			low_level_flushes: 0,
 		}
+	}
+
+	/// End each line with `separator`, the NUL under -z, instead of the
+	/// newline.
+	pub fn with_separator(mut self, separator: u8) -> Self {
+		self.separator = separator;
+		self
 	}
 
 	/// Schedule the specified String or &str for eventual output
@@ -5671,6 +5689,20 @@ impl OutputBuffer {
 			s.truncate(s.len() - 1);
 		}
 		self.write_chunk(&IOChunk::from_content(IOChunkContent::new_owned(s, has_newline)))
+	}
+
+	/// Write `text`, the text of `a`, after the separator the output lacks:
+	/// its own newline ends it, also under -z, where a line ends with a NUL,
+	/// as GNU sed's does.
+	pub fn write_text(&mut self, text: &str) -> io::Result<()> {
+		if text.is_empty() {
+			return Ok(());
+		}
+		self.flush_pending_newline()?;
+		let separator = std::mem::replace(&mut self.separator, b'\n');
+		let written = self.write_str(text);
+		self.separator = separator;
+		written
 	}
 
 	/// Write `bytes` as they are, leaving the newline the output lacks
@@ -5763,7 +5795,7 @@ impl OutputBuffer {
 
 		if self.pending_newline {
 			self.flush_slice(WriteRange::Complete)?;
-			self.out.write_all(b"\n")?;
+			self.out.write_all(&[self.separator])?;
 			self.pending_newline = false;
 			self.flush_completed_line()?;
 		}
@@ -5810,7 +5842,7 @@ impl OutputBuffer {
 				self.flush_slice(WriteRange::Complete)?;
 				self.out.write_all(content.as_bytes())?;
 				if *has_newline {
-					self.out.write_all(b"\n")?;
+					self.out.write_all(&[self.separator])?;
 				}
 				self.pending_newline = !has_newline;
 			},
@@ -5850,7 +5882,7 @@ impl OutputBuffer {
 	pub fn flush_pending_newline(&mut self) -> io::Result<()> {
 		if self.pending_newline {
 			self.flush_slice(WriteRange::Complete)?;
-			self.out.write_all(b"\n")?;
+			self.out.write_all(&[self.separator])?;
 			self.pending_newline = false;
 			self.flush_completed_line()?;
 		}
@@ -5873,7 +5905,7 @@ impl OutputBuffer {
 		}
 
 		if self.pending_newline {
-			self.out.write_all(b"\n")?;
+			self.out.write_all(&[self.separator])?;
 			self.pending_newline = false;
 			self.flush_completed_line()?;
 		}
@@ -5882,7 +5914,7 @@ impl OutputBuffer {
 			IOChunkContent::Owned { content, has_newline, .. } => {
 				self.out.write_all(content.as_bytes())?;
 				if *has_newline {
-					self.out.write_all(b"\n")?;
+					self.out.write_all(&[self.separator])?;
 				}
 				self.pending_newline = !has_newline;
 				if *has_newline {
@@ -5896,7 +5928,7 @@ impl OutputBuffer {
 	/// Write a deferred newline if the last output didn't end with one.
 	pub fn flush_pending_newline(&mut self) -> io::Result<()> {
 		if self.pending_newline {
-			self.out.write_all(b"\n")?;
+			self.out.write_all(&[self.separator])?;
 			self.pending_newline = false;
 			self.flush_completed_line()?;
 		}
@@ -6509,6 +6541,7 @@ mod tests {
 			#[cfg(unix)]
 			slice_chunk: None,
 			pending_newline: false,
+			separator: b'\n',
 			low_level_flushes: 0,
 		};
 		(buf, file)
@@ -6516,9 +6549,12 @@ mod tests {
 
 	#[cfg(unix)]
 	fn make_slice_chunk(bytes: &'static [u8]) -> IOChunk<'static> {
+		// As the line cursors do, the content leaves out the newline that
+		// ends the line, and the full span holds it.
+		let content = bytes.strip_suffix(b"\n").unwrap_or(bytes);
 		IOChunk {
 			utf8_verified: Cell::new(true),
-			content:       IOChunkContent::SliceInput { content: bytes, full_span: bytes },
+			content:       IOChunkContent::SliceInput { content, full_span: bytes },
 		}
 	}
 
@@ -6881,6 +6917,36 @@ pub enum Regex {
 	Literal(LiteralMatcher), // Fastest: literal bytes
 	Byte(ByteRegex),         // Slower: byte-based RE
 	Fancy(FancyRegex),       // Slowest: RE supporting UTF-8 and back-references
+	/// An `M` regex under -z, which GNU sed searches in each NUL-ended line of
+	/// the pattern space on its own, so that no match holds a NUL.
+	Lines(Box<Regex>),
+}
+
+/// The text a search reads: its bytes, and the same bytes as text for the
+/// engine that reads text.
+#[derive(Clone, Copy)]
+struct Haystack<'t> {
+	bytes: &'t [u8],
+	text:  Option<&'t str>,
+}
+
+impl<'t> Haystack<'t> {
+	/// The text the engine that reads text searches.
+	fn text(self) -> &'t str {
+		self.text.expect("a fancy regex reads the pattern space as text")
+	}
+
+	/// Each NUL-ended line, the last one ended by the end of the text, with
+	/// where it starts. A NUL splits no character.
+	fn lines(self) -> impl Iterator<Item = (usize, Self)> {
+		let ends = memchr::memchr_iter(b'\0', self.bytes).chain(std::iter::once(self.bytes.len()));
+		let mut start = 0;
+		ends.map(move |end| {
+			let line_start = std::mem::replace(&mut start, end + 1);
+			let bytes = &self.bytes[line_start..end];
+			(line_start, Self { bytes, text: self.text.map(|t| &t[line_start..end]) })
+		})
+	}
 }
 
 /// Ensure that a regex matches GNU sed's default semantics for `.`
@@ -6924,36 +6990,59 @@ impl Regex {
 		matches!(self, Self::Fancy(_))
 	}
 
+	/// The pattern space as this regex reads it.
+	fn haystack<'t>(&self, chunk: &'t IOChunk) -> SedResult<Haystack<'t>> {
+		let text = match self {
+			Regex::Literal(_) | Regex::Byte(_) => None,
+			Regex::Fancy(_) => Some(chunk.as_str()?),
+			Regex::Lines(re) => return re.haystack(chunk),
+		};
+		Ok(Haystack { bytes: chunk.as_bytes(), text })
+	}
+
 	/// Check if the regex matches the content of the IOChunk.
 	pub fn is_match(&self, chunk: &mut IOChunk) -> SedResult<bool> {
+		self.is_match_in(self.haystack(chunk)?)
+	}
+
+	fn is_match_in(&self, hay: Haystack) -> SedResult<bool> {
 		match self {
-			Regex::Literal(m) => Ok(m.is_match(chunk.as_bytes())),
-			Regex::Byte(re) => Ok(re.is_match(chunk.as_bytes())),
-			Regex::Fancy(re) => {
-				let text = chunk.as_str()?;
-				re.is_match(text)
-					.map_err(|e| SedError::new(2, e.to_string()))
+			Regex::Literal(m) => Ok(m.is_match(hay.bytes)),
+			Regex::Byte(re) => Ok(re.is_match(hay.bytes)),
+			Regex::Fancy(re) => re.is_match(hay.text())
+				.map_err(|e| SedError::new(2, e.to_string())),
+			Regex::Lines(re) => {
+				for (_, line) in hay.lines() {
+					if re.is_match_in(line)? {
+						return Ok(true);
+					}
+				}
+				Ok(false)
 			},
 		}
 	}
 
 	/// Return an iterator over capture groups.
 	pub fn captures_iter<'t>(&'t self, chunk: &'t IOChunk) -> SedResult<CaptureMatches<'t>> {
+		Ok(self.captures_iter_in(self.haystack(chunk)?, 0))
+	}
+
+	/// The matches in `hay`, which starts at `offset` in the pattern space.
+	fn captures_iter_in<'t>(&'t self, hay: Haystack<'t>, offset: usize) -> CaptureMatches<'t> {
 		match self {
-			Regex::Literal(m) => {
-				let haystack = chunk.as_bytes();
-				Ok(CaptureMatches::Literal(Box::new(
-					m.iter(haystack)
-						.map(|(start, end, text)| Ok(Captures::Literal(Match { start, end, text }))),
-				)))
-			},
+			Regex::Literal(m) => CaptureMatches::Literal(Box::new(m.iter(hay.bytes).map(
+				move |(start, end, text)| {
+					Ok(Captures { groups: Groups::Literal(Match { start, end, text }), offset })
+				},
+			))),
 
-			Regex::Byte(re) => Ok(CaptureMatches::Byte(re.captures_iter(chunk.as_bytes()))),
+			Regex::Byte(re) => CaptureMatches::Byte(re.captures_iter(hay.bytes), offset),
 
-			Regex::Fancy(re) => {
-				let text = chunk.as_str()?;
-				Ok(CaptureMatches::Fancy(re.captures_iter(text)))
-			},
+			Regex::Fancy(re) => CaptureMatches::Fancy(re.captures_iter(hay.text()), offset),
+
+			Regex::Lines(re) => CaptureMatches::Lines(Box::new(
+				hay.lines().flat_map(move |(start, line)| re.captures_iter_in(line, offset + start)),
+			)),
 		}
 	}
 
@@ -6963,49 +7052,50 @@ impl Regex {
 			Regex::Literal(_) => 1, // Only group 0
 			Regex::Byte(re) => re.captures_len(),
 			Regex::Fancy(re) => re.captures_len(),
+			Regex::Lines(re) => re.captures_len(),
 		}
 	}
 
 	/// Return the elements of the first capture.
 	pub fn captures<'t>(&self, chunk: &'t IOChunk) -> SedResult<Option<Captures<'t>>> {
-		match self {
+		self.captures_in(self.haystack(chunk)?, 0)
+	}
+
+	fn captures_in<'t>(&self, hay: Haystack<'t>, offset: usize) -> SedResult<Option<Captures<'t>>> {
+		let groups = match self {
 			Regex::Literal(m) => {
-				let haystack = chunk.as_bytes();
-				match m.find(haystack) {
-					Some((start, end, text)) => Ok(Some(Captures::Literal(Match { start, end, text }))),
-					None => Ok(None),
-				}
+				m.find(hay.bytes).map(|(start, end, text)| Groups::Literal(Match { start, end, text }))
 			},
 
-			Regex::Byte(re) => {
-				let bytes = chunk.as_bytes();
-				Ok(re.captures(bytes).map(Captures::Byte))
-			},
+			Regex::Byte(re) => re.captures(hay.bytes).map(Groups::Byte),
 
-			Regex::Fancy(re) => {
-				let text = chunk.as_str()?;
-				match re.captures(text) {
-					Ok(Some(caps)) => Ok(Some(Captures::Fancy(caps))),
-					Ok(None) => Ok(None),
-					Err(e) => Err(SedError::new(2, e.to_string())),
+			Regex::Fancy(re) => re.captures(hay.text())
+				.map_err(|e| SedError::new(2, e.to_string()))?
+				.map(Groups::Fancy),
+
+			Regex::Lines(re) => {
+				for (start, line) in hay.lines() {
+					if let Some(caps) = re.captures_in(line, offset + start)? {
+						return Ok(Some(caps));
+					}
 				}
+				None
 			},
-		}
+		};
+		Ok(groups.map(|groups| Captures { groups, offset }))
 	}
 
 	/// Return a non-capturing result for a single match.
 	pub fn find<'t>(&self, chunk: &'t IOChunk) -> SedResult<Option<Match<'t>>> {
+		self.find_in(self.haystack(chunk)?)
+	}
+
+	fn find_in<'t>(&self, hay: Haystack<'t>) -> SedResult<Option<Match<'t>>> {
 		match self {
-			Regex::Literal(m) => {
-				let haystack = chunk.as_bytes();
-				match m.find(haystack) {
-					Some((start, end, text)) => Ok(Some(Match { start, end, text })),
-					None => Ok(None),
-				}
-			},
+			Regex::Literal(m) => Ok(m.find(hay.bytes).map(|(start, end, text)| Match { start, end, text })),
 
 			Regex::Byte(re) => {
-				let haystack = chunk.as_bytes();
+				let haystack = hay.bytes;
 				if let Some(m) = re.find(haystack) {
 					// Attempt UTF-8 decode for the match region only
 					let text = std::str::from_utf8(&haystack[m.start()..m.end()])
@@ -7016,15 +7106,19 @@ impl Regex {
 				}
 			},
 
-			Regex::Fancy(re) => {
-				let text = chunk.as_str()?;
-				match re.find(text) {
-					Ok(Some(m)) => {
-						Ok(Some(Match { start: m.start(), end: m.end(), text: m.as_str() }))
-					},
-					Ok(None) => Ok(None),
-					Err(e) => Err(SedError::new(2, e.to_string())),
+			Regex::Fancy(re) => match re.find(hay.text()) {
+				Ok(Some(m)) => Ok(Some(Match { start: m.start(), end: m.end(), text: m.as_str() })),
+				Ok(None) => Ok(None),
+				Err(e) => Err(SedError::new(2, e.to_string())),
+			},
+
+			Regex::Lines(re) => {
+				for (start, line) in hay.lines() {
+					if let Some(m) = re.find_in(line)? {
+						return Ok(Some(m.shifted(start)));
+					}
 				}
+				Ok(None)
 			},
 		}
 	}
@@ -7033,8 +7127,11 @@ impl Regex {
 /// Unified enum for holding either byte or fancy capture iterators.
 pub enum CaptureMatches<'t> {
 	Literal(Box<dyn Iterator<Item = SedResult<Captures<'t>>> + 't>),
-	Byte(ByteCaptureMatches<'t, 't>),
-	Fancy(FancyCaptureMatches<'t, 't>),
+	/// The matches, and where the searched text starts in the pattern space
+	Byte(ByteCaptureMatches<'t, 't>, usize),
+	Fancy(FancyCaptureMatches<'t, 't>, usize),
+	/// The matches in each NUL-ended line, of [`Regex::Lines`]
+	Lines(Box<dyn Iterator<Item = SedResult<Captures<'t>>> + 't>),
 }
 
 impl<'t> Iterator for CaptureMatches<'t> {
@@ -7042,10 +7139,12 @@ impl<'t> Iterator for CaptureMatches<'t> {
 
 	fn next(&mut self) -> Option<Self::Item> {
 		match self {
-			CaptureMatches::Literal(iter) => iter.next(),
-			CaptureMatches::Byte(iter) => iter.next().map(|caps| Ok(Captures::Byte(caps))),
-			CaptureMatches::Fancy(iter) => match iter.next() {
-				Some(Ok(caps)) => Some(Ok(Captures::Fancy(caps))),
+			CaptureMatches::Literal(iter) | CaptureMatches::Lines(iter) => iter.next(),
+			CaptureMatches::Byte(iter, offset) => {
+				iter.next().map(|caps| Ok(Captures { groups: Groups::Byte(caps), offset: *offset }))
+			},
+			CaptureMatches::Fancy(iter, offset) => match iter.next() {
+				Some(Ok(caps)) => Some(Ok(Captures { groups: Groups::Fancy(caps), offset: *offset })),
 				Some(Err(e)) => {
 					Some(Err(SedError::new(2, format!("error retrieving RE captures: {e}"))))
 				},
@@ -7076,10 +7175,23 @@ impl<'t> Match<'t> {
 	pub fn as_str(&self) -> &'t str {
 		self.text
 	}
+
+	/// The match in a pattern space where the searched text starts at `offset`.
+	fn shifted(self, offset: usize) -> Self {
+		Self { start: self.start + offset, end: self.end + offset, text: self.text }
+	}
 }
 
 /// Provide interface compatible with Regex::Captures.
-pub enum Captures<'t> {
+pub struct Captures<'t> {
+	groups: Groups<'t>,
+	/// Where the searched text starts in the pattern space: past a NUL for a
+	/// line of [`Regex::Lines`], else 0.
+	offset: usize,
+}
+
+/// The groups of a match, as the engine that found it gives them.
+enum Groups<'t> {
 	Literal(Match<'t>), // only group 0
 	Byte(ByteCaptures<'t>),
 	Fancy(FancyCaptures<'t>),
@@ -7090,30 +7202,30 @@ impl<'t> Captures<'t> {
 	/// Returns Ok(None) if the group didn't match.
 	/// Returns Err if UTF-8 conversion fails (in Byte variant).
 	pub fn get(&self, i: usize) -> SedResult<Option<Match<'t>>> {
-		match self {
-			Captures::Literal(m) => Ok(if i == 0 { Some(m.clone()) } else { None }),
-			Captures::Byte(caps) => match caps.get(i) {
-				Some(m) => Ok(Some(Match {
+		let m = match &self.groups {
+			Groups::Literal(m) => (i == 0).then(|| m.clone()),
+			Groups::Byte(caps) => match caps.get(i) {
+				Some(m) => Some(Match {
 					start: m.start(),
 					end:   m.end(),
 					text:  std::str::from_utf8(m.as_bytes())
 						.map_err(|e| SedError::new(1, e.to_string()))?,
-				})),
-				None => Ok(None),
+				}),
+				None => None,
 			},
-			Captures::Fancy(caps) => match caps.get(i) {
-				Some(m) => Ok(Some(Match { start: m.start(), end: m.end(), text: m.as_str() })),
-				None => Ok(None),
+			Groups::Fancy(caps) => {
+				caps.get(i).map(|m| Match { start: m.start(), end: m.end(), text: m.as_str() })
 			},
-		}
+		};
+		Ok(m.map(|m| m.shifted(self.offset)))
 	}
 
 	/// Return the number of capture groups (including group 0).
 	pub fn len(&self) -> usize {
-		match self {
-			Captures::Literal(_) => 1,
-			Captures::Byte(caps) => caps.len(),
-			Captures::Fancy(caps) => caps.len(),
+		match &self.groups {
+			Groups::Literal(_) => 1,
+			Groups::Byte(caps) => caps.len(),
+			Groups::Fancy(caps) => caps.len(),
 		}
 	}
 
@@ -7461,13 +7573,13 @@ pub struct InPlace {
 	stdout_is_file:      bool,
 	fs:                  BlockingFs,
 	pub output:          OutputBuffer,
+	/// The byte that ends a line written: NUL under -z, else the newline
+	separator:           u8,
 	pub in_place:        bool,
 	pub in_place_suffix: Option<String>,
 	pub follow_symlinks: bool,
 	pub temp_file:       Option<TempFile>,
 	pub original_path:   Option<PathBuf>,
-	/// -z: each input file starts a new stdout ([`InPlace::begin_resolved`]).
-	null_data:           bool,
 }
 
 impl InPlace {
@@ -7475,8 +7587,10 @@ impl InPlace {
 	/// Depending on its settings it may or may not perform in-place
 	/// editing, backup the original file, or follow symlinks.
 	pub fn new_with_stdout(context: ProcessingContext, stdout: OpenFile, stdout_is_file: bool) -> Self {
+		let separator = context.separator();
 		Self {
-			output: stdout_output(&stdout, stdout_is_file),
+			output: stdout_output(&stdout, stdout_is_file).with_separator(separator),
+			separator,
 			stdout,
 			stdout_is_file,
 			fs: context.paths.fs().clone(),
@@ -7485,7 +7599,6 @@ impl InPlace {
 			follow_symlinks: context.follow_symlinks,
 			temp_file: None,
 			original_path: None,
-			null_data: context.null_data,
 		}
 	}
 
@@ -7515,16 +7628,9 @@ impl InPlace {
 	/// to the context settings.
 	fn begin_resolved(&mut self, file_name: &Path) -> SedResult<&mut OutputBuffer> {
 		if !self.in_place {
-			// One stdout for every input file: it carries the newline a file's
-			// last line lacks to the next line written, as GNU sed does. Until
-			// -z splits records at NUL, a file under -z is read by its
-			// newlines, so a last record that ends in its NUL reads as a last
-			// line that lacks its newline, and the newline carried would be
-			// wrong there: under -z each file starts a new stdout, which drops
-			// it.
-			if self.null_data {
-				self.output = stdout_output(&self.stdout, self.stdout_is_file);
-			}
+			// One stdout for every input file: it carries the separator a
+			// file's last record lacks (the newline, or the NUL under -z) to the
+			// next record written, as GNU sed does.
 			return Ok(&mut self.output);
 		}
 
@@ -7554,7 +7660,7 @@ impl InPlace {
 		}
 
 		let writer = temp_file.file.as_ref().expect("temporary file open").try_clone()?;
-		self.output = OutputBuffer::new(Box::new(writer), false);
+		self.output = OutputBuffer::new(Box::new(writer), false).with_separator(self.separator);
 		self.temp_file = Some(temp_file);
 		self.original_path = Some(file_name.to_path_buf());
 
@@ -7575,7 +7681,7 @@ impl InPlace {
 
 		// Release the output's handle, then close the last one to surface
 		// deferred write errors before the file replaces the original.
-		self.output = stdout_output(&self.stdout, self.stdout_is_file);
+		self.output = stdout_output(&self.stdout, self.stdout_is_file).with_separator(self.separator);
 		temp.close()
 			.map_err_context(|| format!("error writing temporary file {}", temp.path.quote()))?;
 
@@ -7820,8 +7926,9 @@ pub struct NamedWriter {
 	pub path:        PathBuf,
 	target:          Target,
 	location:        ScriptLocation,
-	/// The last line written lacked its newline, which GNU sed writes only
-	/// before the next line written to the same file.
+	/// The last line written lacked its separator (the newline, or the NUL
+	/// under -z), which GNU sed writes only before the next line written to
+	/// the same file.
 	missing_newline: bool,
 }
 
@@ -7860,8 +7967,8 @@ impl NamedWriter {
 		Ok(writer)
 	}
 
-	/// Write a line to the file, with a newline if `has_newline`, returning
-	/// descriptive errors.
+	/// Write a line to the file, ended by `separator` (the newline, or the
+	/// NUL under -z) if `has_newline`, returning descriptive errors.
 	///
 	/// `output` is sed's current output: stdout, or the temporary file under
 	/// `-i`, in which case `/dev/stdout` still means the real stdout.
@@ -7869,6 +7976,7 @@ impl NamedWriter {
 		&mut self,
 		line: &str,
 		has_newline: bool,
+		separator: u8,
 		output: &mut OutputBuffer,
 		in_place: bool,
 		host: &mut Host,
@@ -7876,23 +7984,33 @@ impl NamedWriter {
 		let line = line.as_bytes();
 		let missing_newline = std::mem::replace(&mut self.missing_newline, !has_newline);
 		let result = match &mut self.target {
-			Target::File(writer) => {
-				write_line_to(|bytes| writer.write_all(bytes), line, missing_newline, has_newline)
-			},
+			Target::File(writer) => write_line_to(
+				|bytes| writer.write_all(bytes),
+				line,
+				missing_newline,
+				has_newline,
+				separator,
+			),
 			Target::Stdout if in_place => write_line_to(
 				|bytes| host.stdout.write_all(bytes),
 				line,
 				missing_newline,
 				has_newline,
+				separator,
 			),
-			Target::Stdout => {
-				write_line_to(|bytes| output.write_raw(bytes), line, missing_newline, has_newline)
-			},
+			Target::Stdout => write_line_to(
+				|bytes| output.write_raw(bytes),
+				line,
+				missing_newline,
+				has_newline,
+				separator,
+			),
 			Target::Stderr => write_line_to(
 				|bytes| host.stderr.write_all(bytes),
 				line,
 				missing_newline,
 				has_newline,
+				separator,
 			),
 			Target::Closed => Err(std::io::Error::other("file already closed")),
 		};
@@ -7924,20 +8042,21 @@ impl NamedWriter {
 	}
 }
 
-/// Write `line` after the newline the previous line lacked, if it did, and
-/// with its own newline if it has one.
+/// Write `line` after the separator the previous line lacked, if it did, and
+/// with its own separator (the newline, or the NUL under -z) if it has one.
 fn write_line_to(
 	mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
 	line: &[u8],
 	missing_newline: bool,
 	has_newline: bool,
+	separator: u8,
 ) -> std::io::Result<()> {
 	if missing_newline {
-		write(b"\n")?;
+		write(&[separator])?;
 	}
 	write(line)?;
 	if has_newline {
-		write(b"\n")?;
+		write(&[separator])?;
 	}
 	Ok(())
 }
@@ -8340,11 +8459,13 @@ fn substitute(
 				.unwrap_err()
 			})?;
 			let mut shell_out = String::from_utf8_lossy_owned(output_bytes.stdout);
-			if shell_out.ends_with("\r\n") {
-				// On windows, both return carriage and newline characters are used
+			// Strip one record separator, the newline or the NUL under -z, as
+			// GNU sed does; a carriage return stays. cmd.exe ends its lines
+			// with CRLF.
+			let separator = char::from(context.separator());
+			if cfg!(windows) && separator == '\n' && shell_out.ends_with("\r\n") {
 				shell_out.truncate(shell_out.len() - 2);
-			} else if shell_out.ends_with('\n') {
-				// Strip the trailing newline, as GNU sed does
+			} else if shell_out.ends_with(separator) {
 				shell_out.pop();
 			}
 			pattern.set_to_string(shell_out, pattern.is_newline_terminated());
@@ -8356,9 +8477,10 @@ fn substitute(
 
 		// Write to file if needed.
 		if let Some(writer) = &sub.write_file {
-			let has_newline = pattern.is_newline_terminated();
+			let (line, has_newline) = (pattern.as_str()?, pattern.is_newline_terminated());
 			let mut writer = writer.borrow_mut();
-			writer.write_line(pattern.as_str()?, has_newline, output, context.in_place, host)?;
+			let separator = context.separator();
+			writer.write_line(line, has_newline, separator, output, context.in_place, host)?;
 		}
 		context.substitution_made = true;
 	}
@@ -8394,7 +8516,8 @@ fn flush_appends(output: &mut OutputBuffer, context: &mut ProcessingContext) -> 
 	for elem in &context.append_elements {
 		match elem {
 			AppendElement::Text(text) => {
-				output.write_str(&**text)?;
+				// The text of `a` ends with its own newline, also under -z.
+				output.write_text(&**text)?;
 			},
 			AppendElement::Path(path) => {
 				// The newline the output lacks comes first, also for a file
@@ -8511,8 +8634,9 @@ fn process_file(
 			if let Some(action) = context.input_action.take() {
 				// Continue processing the `N` command.
 				let current_line = pattern.as_str()?;
+				// `N` joins the lines with the record separator, a NUL under -z.
 				let mut combined_lines = action.prepend;
-				combined_lines.push('\n');
+				combined_lines.push(char::from(context.separator()));
 				combined_lines.push_str(current_line);
 
 				pattern.set_to_string(combined_lines, pattern.is_newline_terminated());
@@ -8695,9 +8819,10 @@ fn process_file(
 				'w' => {
 					// Append the pattern space to the specified file.
 					let writer = extract_variant!(command, NamedWriter);
-					let has_newline = pattern.is_newline_terminated();
+					let (line, has_newline) = (pattern.as_str()?, pattern.is_newline_terminated());
 					let mut writer = writer.borrow_mut();
-					writer.write_line(pattern.as_str()?, has_newline, output, context.in_place, host)?;
+					let separator = context.separator();
+					writer.write_line(line, has_newline, separator, output, context.in_place, host)?;
 				},
 				'x' => {
 					// Exchange the contents of the pattern and hold spaces.
@@ -8781,7 +8906,7 @@ pub fn process_all_files(
 
 	for (index, path) in files.iter().enumerate() {
 		context.last_file = index == last_file_index;
-		let mut reader = LineReader::open_with_host(path, host)
+		let mut reader = LineReader::open_with_host(path, host, context.separator())
 			.map_err_context(|| format!("error opening input file {}", path.quote()))?;
 		let resolved_path = host.resolve(path);
 		let output = in_place.begin(&resolved_path)?;
@@ -10078,6 +10203,113 @@ mod tests {
 			let out = capture.out();
 			assert_eq!((code, out.as_str()), (0, expected), "{script}: {}", capture.err());
 		}
+		// Over files, a last record without its NUL lacks it only until more
+		// output follows, also output from the next file, with -s or without;
+		// the last file's last record keeps lacking it. `f` and `h` end
+		// without a NUL, `g` with one, and `m` is one record without one.
+		// Each answer is GNU sed 4.9's, the same in C and in C.UTF-8; every
+		// row that differs is reported.
+		let dir = tempfile::tempdir().unwrap();
+		for (name, content) in [("f", "a\0b"), ("g", "c\0d\0"), ("h", "x\ny\0z"), ("m", "a")] {
+			std::fs::write(dir.path().join(name), content).unwrap();
+		}
+		let mut wrong = Vec::new();
+		for (args, expected) in [
+			(&["-z", "p", "f", "f"][..], "a\0a\0b\0b\0a\0a\0b\0b"),
+			(&["-sz", "p", "f", "f"], "a\0a\0b\0b\0a\0a\0b\0b"),
+			(&["-z", "s/a/X/", "f", "f"], "X\0b\0X\0b"),
+			(&["-sz", "s/a/X/", "f", "f"], "X\0b\0X\0b"),
+			(&["-z", r"$!N;s/\x00/@/", "f", "f"], "a@b\0a@b"),
+			(&["-sz", r"$!N;s/\x00/@/", "f", "f"], "a@b\0a@b"),
+			(&["-z", "y/a/A/", "f", "f"], "A\0b\0A\0b"),
+			(&["-sz", "y/a/A/", "f", "f"], "A\0b\0A\0b"),
+			(&["-sz", "-n", "$p", "f", "f"], "b\0b"),
+			(&["-z", "N;P;D", "f", "f"], "a\0b\0a\0b"),
+			(&["-sz", "N;P;D", "f", "f"], "a\0b\0a\0b"),
+			(&["-z", "p", "f", "g"], "a\0a\0b\0b\0c\0c\0d\0d\0"),
+			(&["-sz", "p", "f", "g"], "a\0a\0b\0b\0c\0c\0d\0d\0"),
+			(&["-z", "p", "h", "h"], "x\ny\0x\ny\0z\0z\0x\ny\0x\ny\0z\0z"),
+			(&["-sz", "p", "h", "h"], "x\ny\0x\ny\0z\0z\0x\ny\0x\ny\0z\0z"),
+			(&["-z", "p", "m", "m"], "a\0a\0a\0a"),
+			(&["-sz", "p", "m", "m"], "a\0a\0a\0a"),
+			// Guards, which held before this change: no output follows a record
+			// that lacks its NUL.
+			(&["-z", "-n", "$p", "f", "f"], "b"),
+			(&["-z", "p", "f"], "a\0a\0b\0b"),
+			(&["-z", "p", "g", "f"], "c\0c\0d\0d\0a\0a\0b\0b"),
+			(&["-sz", "p", "g", "f"], "c\0c\0d\0d\0a\0a\0b\0b"),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (mut host, capture) = Host::for_test("sed", "", dir.path());
+				host.set_test_var("LC_ALL", locale);
+				for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+					if let Ok(value) = std::env::var(var) {
+						host.set_test_var(var, &value);
+					}
+				}
+				let argv = std::iter::once(&"sed").chain(args).map(OsString::from).collect();
+				let argv = Sed::rewrite_argv(argv).unwrap();
+				let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+				let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+				let out = capture.stdout();
+				if (code, out.as_slice()) != (0, expected.as_bytes()) {
+					let (out, err) = (String::from_utf8_lossy(&out), capture.err());
+					wrong.push(format!("LC_ALL={locale} sed {args:?}: ({code}, {out:?}) {err:?}"));
+				}
+			}
+		}
+		assert!(wrong.is_empty(), "GNU's answer differs:\n{}", wrong.join("\n"));
+		// A `w` file ends each record with the NUL under -z, as stdout does,
+		// while the text of `a` ends with its own newline. Each answer is GNU
+		// sed 4.9's, its stdout and the file written; every row that differs
+		// is reported.
+		let (z, z2, mbz) = ("a\0b\0c\nd\0", "one\ntwo\0three\0", "é\0à\0");
+		let mut wrong = Vec::new();
+		for (locale, args, stdin, stdout, written) in [
+			("C", &["-z", "-n", "w o"][..], "a\0b", "", Some(("o", "a\0b"))),
+			("C.UTF-8", &["-z", "-n", "w o"], "a\0b", "", Some(("o", "a\0b"))),
+			("C", &["-z", "-n", "w w.txt", "in"], "", "", Some(("w.txt", "a\nb\0c\nd\0"))),
+			("C.UTF-8", &["-z", "-n", "w w.txt", "in"], "", "", Some(("w.txt", "a\nb\0c\nd\0"))),
+			("C.UTF-8", &["-nz", "a X", "z2"], "", "X\nX\n", None),
+			("C.UTF-8", &["-nz", "$a X", "z2"], "", "X\n", None),
+			("C.UTF-8", &["-nz", "$a X", "nonl"], "", "X\n", None),
+			("C.UTF-8", &["-nz", "w wo", "z"], "", "", Some(("wo", z))),
+			("C.UTF-8", &["--null-data", "w wo", "z"], "", z, Some(("wo", z))),
+			("C.UTF-8", &["-z", "w wo", "z2"], "", z2, Some(("wo", z2))),
+			("C.UTF-8", &["-sz", "w wo", "z2"], "", z2, Some(("wo", z2))),
+			("C.UTF-8", &["-z", "-s", "w wo", "z2"], "", z2, Some(("wo", z2))),
+			("C.UTF-8", &["-z", "w wo", "mbz"], "", mbz, Some(("wo", mbz))),
+			("C.UTF-8", &["-nz", "w wo", "mbz"], "", "", Some(("wo", mbz))),
+			("C.UTF-8", &["-z", "w wo", "z"], "", z, Some(("wo", z))),
+			("C.UTF-8", &["-nz", "w wo", "z2"], "", "", Some(("wo", z2))),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			let files = [("in", "a\nb\0c\nd\0"), ("z", z), ("z2", z2), ("mbz", mbz), ("nonl", "a\nb")];
+			for (name, content) in files {
+				std::fs::write(dir.path().join(name), content).unwrap();
+			}
+			let (mut host, capture) = Host::for_test("sed", stdin, dir.path());
+			host.set_test_var("LC_ALL", locale);
+			for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+				if let Ok(value) = std::env::var(var) {
+					host.set_test_var(var, &value);
+				}
+			}
+			let argv = std::iter::once(&"sed").chain(args).map(OsString::from).collect();
+			let argv = Sed::rewrite_argv(argv).unwrap();
+			let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+			let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+			let out = capture.stdout();
+			let file =
+				written.map(|(name, _)| std::fs::read(dir.path().join(name)).unwrap_or_default());
+			let want = written.map(|(_, content)| content.as_bytes());
+			if (code, out.as_slice(), file.as_deref()) != (0, stdout.as_bytes(), want) {
+				let (out, err) = (String::from_utf8_lossy(&out), capture.err());
+				let file = file.as_deref().map(String::from_utf8_lossy);
+				wrong.push(format!("LC_ALL={locale} sed {args:?}: ({code}, {out:?}, {file:?}) {err:?}"));
+			}
+		}
+		assert!(wrong.is_empty(), "GNU's answer differs:\n{}", wrong.join("\n"));
 	}
 
 	#[cfg(unix)]
