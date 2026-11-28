@@ -8856,12 +8856,13 @@ fn failed_write(item: &[u8], name: &dyn Display, error: &std::io::Error) -> SedE
 }
 
 /// Flush buffered content to the files and close them, returning
-/// descriptive errors.
+/// descriptive errors. GNU sed closes them in the reverse of the order it
+/// opened them, so of two names of one file the first opened writes it last.
 // the registry is drained (not just
 // iterated) so open files do not outlive the invocation on a reused thread.
 pub fn flush_all() -> SedResult<()> {
 	FLUSH_LIST.with(|cell| {
-		for handle in cell.borrow_mut().drain(..) {
+		for handle in cell.borrow_mut().drain(..).rev() {
 			handle.borrow_mut().close()?;
 		}
 
