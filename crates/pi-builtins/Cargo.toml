@@ -76,6 +76,9 @@ num-traits = "0.2"
 onig = { version = "6.4", default-features = false }
 os_display = "0.1.4"
 parse_datetime = "0.16"
+# `grep -P`: PCRE2's own message for a pattern that is not UTF-8 in a UTF-8
+# locale, which the `pcre2` crate cannot be given.
+pcre2-sys.workspace = true
 pi-ast = { workspace = true, optional = true }
 pi-diff.workspace = true
 pi-walker.workspace = true
