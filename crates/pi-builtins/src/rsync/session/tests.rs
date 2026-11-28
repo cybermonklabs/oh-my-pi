@@ -400,9 +400,10 @@ fn local_delete_copies_terminate() {
 /// be the source tree, because a difference of whole headers alone does not
 /// say the payload is the same: a counter wrong by a whole multiple of four,
 /// within the bound, passes this check, and only `assert_same_tree` sees the
-/// copy itself; the counters themselves are checked against the bytes on a
-/// connection (`a_pushs_totals_move_with_the_bytes_on_the_connection`). The
-/// bound is measured headroom, not a guarantee rsync makes.
+/// copy itself; the counters themselves are checked against the bytes on the
+/// connection (`a_local_copys_totals_move_with_the_bytes_on_its_duplex`,
+/// `a_pushs_totals_move_with_the_bytes_on_the_connection`). The bound is
+/// measured headroom, not a guarantee rsync makes.
 /// The test runs in a process of its own, away from the other tests'
 /// threads.
 #[test]
@@ -531,9 +532,8 @@ fn counted_pushes(rsync: &Path) -> Vec<((i64, i64), (i64, i64))> {
 	(0..5).map(push).collect()
 }
 
-/// What a push put on the connection each way and did not count:
-/// the bytes counted on the wire less the client's totals.
-#[cfg(unix)]
+/// What a transfer put on its connection each way and did not count: the
+/// bytes counted on the connection less the client's totals.
 fn uncounted(((sent, received), (up, down)): &((i64, i64), (i64, i64))) -> (i64, i64) {
 	(up - sent, down - received)
 }
@@ -543,9 +543,9 @@ fn uncounted(((sent, received), (up, down)): &((i64, i64), (i64, i64))) -> (i64,
 /// a remote shell counts on the wire moves with however the frames fell
 /// (`local_copy_byte_totals_differ_only_by_frame_headers`), and the totals
 /// move with it, to the byte. A counter wrong by a whole header, or by any
-/// number of bytes, on one push of five is a difference here. The counters
-/// are the multiplex layer's, which every transport shares: a local copy's
-/// in-process duplex counts nothing of its own, and has no wire to count.
+/// number of bytes, on one push of five is a difference here. A local copy's
+/// in-process duplex has no wire outside the process; its own check is
+/// `a_local_copys_totals_move_with_the_bytes_on_its_duplex`.
 #[cfg(unix)]
 #[test]
 fn a_pushs_totals_move_with_the_bytes_on_the_connection() {
@@ -558,6 +558,69 @@ fn a_pushs_totals_move_with_the_bytes_on_the_connection() {
 			first,
 			"copy {copy}: wire bytes less the client's totals: {pushes:?}"
 		);
+	}
+}
+
+/// A local copy's `sent` and `received` totals are the bytes its client put
+/// into the in-process duplex and its server half put back, less the same
+/// bytes in every copy. Five copies of one tree report their totals as
+/// `--stats` does (the summary, taken at handle_stats) and five as the
+/// `--log-file` exit line does (the live counters, the goodbye too); each
+/// duplex is counted where a writer puts bytes into it
+/// (`transport::duplex_bytes`, test builds only), apart from the session's
+/// counters. The frames fall as timing has them
+/// (`local_copy_byte_totals_differ_only_by_frame_headers`), and the duplex
+/// and each report move together, to the byte. A counter or a summary wrong
+/// by a whole header, or by any number of bytes, on one copy of five, in a
+/// local copy alone or in every transfer, is a difference here.
+#[test]
+fn a_local_copys_totals_move_with_the_bytes_on_its_duplex() {
+	use crate::rsync::transport::duplex_bytes;
+
+	let dir = tempfile::tempdir().unwrap();
+	let src = dir.path().join("src");
+	make_tree(&src);
+	for i in 0..20 {
+		fs::write(src.join(format!("sub/f{i}")), format!("file {i}\n").repeat(i + 1)).unwrap();
+	}
+	drop(duplex_bytes::take_this_threads());
+	for (report, prefix) in [("--stats", "s"), ("--log-file", "l")] {
+		let mut copies: Vec<((i64, i64), (i64, i64))> = Vec::new();
+		for copy in 0..5 {
+			let log = format!("--log-file={prefix}{copy}.log");
+			let flag = if report == "--stats" {
+				report
+			} else {
+				log.as_str()
+			};
+			let dest = format!("{prefix}{copy}/");
+			let (code, out, err) = run(&["-a", flag, "src/", dest.as_str()], dir.path());
+			assert_eq!((code, err.as_str()), (0, ""), "{report} copy {copy}: {out}");
+			assert_same_tree(&src, &dir.path().join(&dest));
+			let pairs = duplex_bytes::take_this_threads();
+			let [(to_server, to_client)] = pairs[..] else {
+				panic!(
+					"{report} copy {copy}: not one in-process duplex made on this thread: {pairs:?}"
+				);
+			};
+			let totals = if report == "--stats" {
+				sent_received(out.lines().find(|l| l.starts_with("sent ")).unwrap())
+			} else {
+				log_exit_line(
+					&fs::read_to_string(dir.path().join(format!("{prefix}{copy}.log"))).unwrap(),
+				)
+			};
+			copies
+				.push((totals, (i64::try_from(to_server).unwrap(), i64::try_from(to_client).unwrap())));
+		}
+		let first = uncounted(&copies[0]);
+		for (copy, counted) in copies.iter().enumerate() {
+			assert_eq!(
+				uncounted(counted),
+				first,
+				"{report} copy {copy}: duplex bytes less the client's totals: {copies:?}"
+			);
+		}
 	}
 }
 
