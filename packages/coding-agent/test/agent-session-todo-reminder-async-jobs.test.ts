@@ -260,7 +260,7 @@ describe("AgentSession todo reminder async-job deferral", () => {
 		expect(extensionRunner.emitSessionStop).not.toHaveBeenCalled();
 	});
 
-	it("invokes session_stop exactly once on the next stop after the owned job drains", async () => {
+	it("invokes session_stop when the owned delivery drains and again on the next stop", async () => {
 		vi.spyOn(session.agent, "continue").mockResolvedValue();
 		const job = registerGatedJob("Main");
 
@@ -272,10 +272,12 @@ describe("AgentSession todo reminder async-job deferral", () => {
 		job.resolve();
 		await manager.waitForAll();
 		await manager.drainDeliveries();
+		await session.waitForIdle();
+		expect(extensionRunner.emitSessionStop).toHaveBeenCalledTimes(1);
 
 		emitTextOnlyStop();
 		await session.waitForIdle();
 
-		expect(extensionRunner.emitSessionStop).toHaveBeenCalledTimes(1);
+		expect(extensionRunner.emitSessionStop).toHaveBeenCalledTimes(2);
 	});
 });
