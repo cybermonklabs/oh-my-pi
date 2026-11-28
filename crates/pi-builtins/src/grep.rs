@@ -3251,6 +3251,115 @@ mod tests {
 		assert_eq!((code, out.as_slice(), err.as_slice()), (0, &b"a\n\xe9\na\n"[..], &b""[..]));
 	}
 
+	/// Failure: `grep -A1 b abc abc` printed the groups of the two files with
+	/// no `--` between them. Under a context option GNU grep puts the group
+	/// separator before the first group of lines of an input whenever an
+	/// earlier input started a group or selected a line, even one that printed
+	/// nothing (`-o` whose only matches are empty), and even where the two
+	/// groups' lines would be adjacent; an input that selects nothing adds
+	/// none, and `-c`, `-l` and `-L` print none. Under `-v` with a negative
+	/// `-m` an input whose run of lines starts a group counts too. Each answer
+	/// is GNU grep 3.11's, measured in the C and C.UTF-8 locales.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn context_groups_of_different_inputs_are_separated() {
+		let tree = tempfile::tempdir().unwrap();
+		for (name, text) in [
+			("abc", "a\nb\nc\n"),
+			("t", "x\n"),
+			("empty", ""),
+			("endb", "x\nb\n"),
+			("startb", "b\nx\n"),
+			("twog", "b\nx\ny\nz\nb\n"),
+			("dsep/1", "a\nb\nc\n"),
+			("dsep/2", "a\nb\nc\n"),
+			("dsep2/f", "b\n"),
+		] {
+			let path = tree.path().join(name);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, text).unwrap();
+		}
+		let two = "abc:b\nabc-c\n--\nabc:b\nabc-c\n";
+		let one = "abc:b\nabc-c\n";
+		let stdin = "(standard input):b\n(standard input)-c\n";
+		let dirs = "dsep/1:b\ndsep/1-c\n--\ndsep/2:b\ndsep/2-c\n";
+		// Standard input holds the lines of `abc`. Each row exits 0 and writes
+		// nothing to stderr.
+		for (args, want) in [
+			(&["-A1", "b", "abc", "abc"][..], two),
+			(&["-B1", "b", "abc", "abc"], "abc-a\nabc:b\n--\nabc-a\nabc:b\n"),
+			(&["-C1", "b", "abc", "abc"], "abc-a\nabc:b\nabc-c\n--\nabc-a\nabc:b\nabc-c\n"),
+			(&["-A0", "b", "abc", "abc"], "abc:b\n--\nabc:b\n"),
+			(&["-C0", "b", "abc", "abc"], "abc:b\n--\nabc:b\n"),
+			(&["-c", "-A1", "b", "abc", "abc"], "abc:1\nabc:1\n"),
+			(&["-l", "-A1", "b", "abc", "abc"], "abc\nabc\n"),
+			(&["-L", "-A1", "b", "abc", "t"], "t\n"),
+			(&["-A1", "b", "abc"], "b\nc\n"),
+			(&["-h", "-A1", "b", "abc", "abc"], "b\nc\n--\nb\nc\n"),
+			(&["-n", "-A1", "b", "abc", "abc"], "abc:2:b\nabc-3-c\n--\nabc:2:b\nabc-3-c\n"),
+			(&["-A1", "b", "abc", "t"], one),
+			(&["-A1", "b", "t", "abc"], one),
+			(&["-A1", "b", "abc", "empty", "abc"], two),
+			(&["-A1", "b", "abc", "t", "abc"], two),
+			(&["-A1", "b", "-", "abc"], &format!("{stdin}--\n{one}")),
+			(&["-A1", "b", "abc", "-", "abc"], &format!("{one}--\n{stdin}--\n{one}")),
+			(&["-A1", "b", "endb", "startb"], "endb:b\n--\nstartb:b\nstartb-x\n"),
+			(&["-B1", "b", "endb", "startb"], "endb-x\nendb:b\n--\nstartb:b\n"),
+			(&["-A0", "b", "endb", "startb"], "endb:b\n--\nstartb:b\n"),
+			(&["-A1", "b", "twog"], "b\nx\n--\nb\n"),
+			(&["-A1", "b", "twog", "abc"], &format!("twog:b\ntwog-x\n--\ntwog:b\n--\n{one}")),
+			(&["-m1", "-A1", "b", "twog", "abc"], &format!("twog:b\ntwog-x\n--\n{one}")),
+			(&["-v", "-A1", "b", "abc", "abc"], "abc:a\nabc-b\nabc:c\n--\nabc:a\nabc-b\nabc:c\n"),
+			(&["-A1", "--group-separator=XX", "b", "abc", "abc"], "abc:b\nabc-c\nXX\nabc:b\nabc-c\n"),
+			(&["-A1", "--group-separator=", "b", "abc", "abc"], "abc:b\nabc-c\n\nabc:b\nabc-c\n"),
+			(&["-A1", "--no-group-separator", "b", "abc", "abc"], "abc:b\nabc-c\nabc:b\nabc-c\n"),
+			(&["b", "abc", "abc"], "abc:b\nabc:b\n"),
+			(&["-o", "b", "abc", "abc"], "abc:b\nabc:b\n"),
+			(&["-o", "-A1", "b", "abc", "abc"], "abc:b\n--\nabc:b\n"),
+			(&["-o", "-A1", "-e", "b", "-e", "q*", "t", "abc"], "--\nabc:b\n"),
+			(&["-o", "-A1", "-e", "b", "-e", "q*", "abc", "t", "abc"], "abc:b\n--\n--\nabc:b\n"),
+			(&["-r", "-A1", "b", "dsep"], dirs),
+			(&["-r", "-A1", "b", "dsep", "abc"], &format!("{dirs}--\n{one}")),
+			(&["-r", "-A1", "b", "dsep2", "dsep"], &format!("dsep2/f:b\n--\n{dirs}")),
+			(&["--line-buffered", "-A1", "b", "abc", "abc"], two),
+			(&["--line-buffered", "-r", "-A1", "b", "dsep"], dirs),
+			(&["--line-buffered", "-A1", "b", "abc", "-"], &format!("{one}--\n{stdin}")),
+		] {
+			let (code, capture) = run_async_util::<Grep>(args, "a\nb\nc\n", tree.path()).await;
+			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, want, ""), "{args:?}");
+		}
+		// `-v` with a negative `-m` selects no line and exits 1.
+		let runs = "abc-a\n--\nabc-b\n";
+		for (args, code, want, want_err) in [
+			(&["-A1", "b", "abc", "dsep", "abc"][..], 2, two, "grep: dsep: Is a directory\n"),
+			(&["-v", "-m", "-1", "-A1", "b", "abc", "abc"], 1, &format!("{runs}--\n{runs}"), ""),
+			(&["-v", "-m", "-1", "-B1", "b", "abc", "abc"], 1, "--\nabc-b\n--\n--\nabc-b\n", ""),
+			(&["-v", "-m", "-1", "-C1", "b", "abc", "abc"], 1, "abc-a\nabc-b\nabc-c\n--\nabc-a\nabc-b\nabc-c\n", ""),
+			(&["-v", "-m", "-1", "-A1", "b", "abc", "t"], 1, &format!("{runs}--\nt-x\n"), ""),
+			(&["-v", "-m", "-1", "-A1", "b", "t", "abc"], 1, &format!("t-x\n--\n{runs}"), ""),
+			(&["-v", "-m", "-1", "-A1", "x", "t", "abc"], 1, "abc-a\n", ""),
+			(
+				&["-v", "-m", "-1", "-A1", "b", "-", "abc"],
+				1,
+				&format!("(standard input)-a\n--\n(standard input)-b\n--\n{runs}"),
+				"",
+			),
+			(
+				&["-r", "-v", "-m", "-1", "-A1", "b", "dsep"],
+				1,
+				"dsep/1-a\n--\ndsep/1-b\n--\ndsep/2-a\n--\ndsep/2-b\n",
+				"",
+			),
+			(&["--line-buffered", "-v", "-m", "-1", "-A1", "b", "abc", "abc"], 1, &format!("{runs}--\n{runs}"), ""),
+		] {
+			let (got, capture) = run_async_util::<Grep>(args, "a\nb\nc\n", tree.path()).await;
+			assert_eq!(
+				(got, capture.out().as_str(), capture.err().as_str()),
+				(code, want, want_err),
+				"{args:?}"
+			);
+		}
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn recursive_rules_filter_walk_and_preserve_relative_names() {
 		let tree = tempfile::tempdir().unwrap();
