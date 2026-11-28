@@ -734,15 +734,21 @@ fn normalize_context_args(argv: Vec<OsString>) -> Vec<OsString> {
 /// match the text `(a)\1` rather than the bytes the user typed. The literal
 /// fallback must reproduce the user's pattern, which is what it did before the
 /// translation step existed. Returns the patterns that compiled instead of
-/// `patterns` when any fell back.
+/// `patterns` when any fell back. A pattern the engine refuses only as bigger
+/// than its size limit falls back too where `too_big` is
+/// [`TooBig::Literal`].
 fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 	builder: &RegexMatcherBuilder,
 	patterns: &[P],
 	fallbacks: &[F],
+	too_big: TooBig,
 ) -> Result<(RegexMatcher, Option<Vec<String>>), String> {
 	debug_assert_eq!(patterns.len(), fallbacks.len());
+	let refused =
+		|error: &grep_regex::Error| too_big == TooBig::Refused && exceeds_size_limit(error);
 	let error = match builder.build_many(patterns) {
 		Ok(matcher) => return Ok((matcher, None)),
+		Err(error) if refused(&error) => return Err(error.to_string()),
 		Err(error) => error,
 	};
 	let sanitized: Vec<String> = patterns
@@ -750,17 +756,53 @@ fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 		.zip(fallbacks.iter())
 		.map(|(pattern, fallback)| {
 			let pattern = pattern.as_ref();
-			if builder.build(pattern).is_ok() {
-				pattern.to_owned()
-			} else {
-				regex::escape(fallback.as_ref())
+			match builder.build(pattern) {
+				Ok(_) => Ok(pattern.to_owned()),
+				Err(error) if refused(&error) => Err(error.to_string()),
+				Err(_) => Ok(regex::escape(fallback.as_ref())),
 			}
 		})
-		.collect();
+		.collect::<Result<_, _>>()?;
 	builder
 		.build_many(&sanitized)
 		.map(|matcher| (matcher, Some(sanitized)))
 		.map_err(|_| error.to_string())
+}
+
+/// What [`build_default_matcher`] makes of a pattern the engine refuses as
+/// bigger than its size limit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TooBig {
+	/// It matches the pattern's text, as any other pattern the engine refuses.
+	Literal,
+	/// It fails, so that the caller can build the pattern otherwise.
+	Refused,
+}
+
+/// Whether the engine refused a program bigger than its size limit, which
+/// `grep-regex` reports in a line of its own, never with a pattern's text.
+fn exceeds_size_limit(error: &grep_regex::Error) -> bool {
+	error.to_string().starts_with("compiled regex exceeds size limit")
+}
+
+/// The most memory, in bytes, that each automaton the engine compiles from
+/// the patterns of one search (`-e` and `-f` together) may take while they
+/// read `[:alpha:]` as the Unicode letters (see [`alpha_by_locale`]); the
+/// engine's own limit is 100 MiB. That class compiles to tens of KiB, where
+/// the ASCII one takes tens of bytes, and every copy a repeat makes counts in
+/// full, so a pattern that repeats it built slowly: `[[:alpha:]]\{1,2000\}`
+/// took 0.6 s, and `\{1,5000\}` passed the engine's limit after 1.9 s and was
+/// matched as its own text. The bound admits 44 copies of `[[:alpha:]]`, with
+/// `-i` or without, built within 10 ms; a bigger build stops at the bound as
+/// soon, and every pattern of the search is built with the ASCII class, as
+/// before.
+const UTF8_ALPHA_SIZE_LIMIT: usize = 2 << 20;
+
+/// `builder`, refusing a program bigger than [`UTF8_ALPHA_SIZE_LIMIT`].
+fn utf8_alpha_builder(builder: &RegexMatcherBuilder) -> RegexMatcherBuilder {
+	let mut bounded = builder.clone();
+	bounded.size_limit(UTF8_ALPHA_SIZE_LIMIT);
+	bounded
 }
 
 /// Compile all patterns using the last-selected matcher mode, and the regex
@@ -810,6 +852,10 @@ fn build_matcher(
 			.map_err(|error| error.to_string());
 	}
 
+	// In a UTF-8 locale `[:alpha:]` is the Unicode letters, where the patterns
+	// of the search (`-e` and `-f`) build with them together within
+	// `UTF8_ALPHA_SIZE_LIMIT`; elsewhere every pattern is built as before,
+	// with the ASCII class.
 	let utf8 = patterns.iter().any(|pattern| pattern.contains("[:alpha:]"))
 		&& crate::locale::ctype_is_utf8(host);
 	if mode == MatchMode::Default {
@@ -833,11 +879,23 @@ fn build_matcher(
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
 				)
-				.map(|ere| alpha_by_locale(ere.into(), utf8).into_owned())
 			})
 			.collect::<Result<_, _>>()
 			.map_err(|e: bre::BreError| e.message().to_owned())?;
-		let (matcher, sanitized) = build_default_matcher(&builder, &translated, patterns)?;
+		if utf8 {
+			let letters: Vec<String> =
+				translated.iter().map(|ere| alpha_by_locale(ere.into()).into_owned()).collect();
+			let bounded = utf8_alpha_builder(&builder);
+			if let Ok((matcher, sanitized)) =
+				build_default_matcher(&bounded, &letters, patterns, TooBig::Refused)
+			{
+				let compiled = sanitized.as_deref().unwrap_or(&letters);
+				let longest = build_longest(prints_matches, compiled, cli, ignore_case);
+				return Ok((Engine::Rust(matcher), longest));
+			}
+		}
+		let (matcher, sanitized) =
+			build_default_matcher(&builder, &translated, patterns, TooBig::Literal)?;
 		let compiled = sanitized.as_deref().unwrap_or(&translated);
 		return Ok((Engine::Rust(matcher), build_longest(prints_matches, compiled, cli, ignore_case)));
 	}
@@ -849,10 +907,18 @@ fn build_matcher(
 		.iter()
 		.map(|pattern| {
 			bre::check_brackets(pattern, ignore_case)?;
-			bre::ere_to_rust(pattern).map(|ere| alpha_by_locale(ere, utf8))
+			bre::ere_to_rust(pattern)
 		})
 		.collect::<Result<Vec<_>, _>>()
 		.map_err(|e: bre::BreError| e.message().to_owned())?;
+	if utf8 {
+		let letters: Vec<_> =
+			patterns.iter().map(|ere| alpha_by_locale((&**ere).into())).collect();
+		if let Ok(matcher) = utf8_alpha_builder(&builder).build_many(&letters) {
+			let longest = build_longest(prints_matches, &letters, cli, ignore_case);
+			return Ok((Engine::Rust(matcher), longest));
+		}
+	}
 
 	builder
 		.build_many(&patterns)
@@ -935,15 +1001,12 @@ impl<M: Matcher> Matcher for LongestMatch<'_, M> {
 }
 
 /// `pattern`, in the `regex` crate's syntax, with each `[:alpha:]` of a
-/// bracket expression written as the Unicode letters where `utf8`. GNU grep
-/// reads the class by the locale, so in a UTF-8 one `ß` is a letter (`printf
-/// 'ß\n' | grep -c '[[:alpha:]]'` is 1), and the `regex` crate reads it as
-/// ASCII alone.
-fn alpha_by_locale(
-	pattern: std::borrow::Cow<'_, str>,
-	utf8: bool,
-) -> std::borrow::Cow<'_, str> {
-	if !utf8 || !pattern.contains("[:alpha:]") {
+/// bracket expression written as the Unicode letters, as in a UTF-8 locale.
+/// GNU grep reads the class by the locale, so in a UTF-8 one `ß` is a letter
+/// (`printf 'ß\n' | grep -c '[[:alpha:]]'` is 1), and the `regex` crate reads
+/// it as ASCII alone.
+fn alpha_by_locale(pattern: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+	if !pattern.contains("[:alpha:]") {
 		return pattern;
 	}
 	let mut out = String::with_capacity(pattern.len() + 8);
