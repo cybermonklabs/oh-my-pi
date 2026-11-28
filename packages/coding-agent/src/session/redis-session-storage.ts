@@ -49,7 +49,9 @@ const DEFAULT_SCAN_COUNT = 500;
 // ARGV the content, the session's path, its mtime, "1" with its title metadata
 // (else "0" and ""), and the size the write expects the key to have ("" for
 // any, -1 for none). A size other than the expected writes nothing and returns
-// {0, the size or -1}.
+// {0, the size or -1}. Redis keeps a failed script's earlier writes, so the
+// script reads both hashes before the SET, its first write: a hash key that
+// holds another type fails that HGET, and the script changes nothing.
 const WRITE_FULL_SCRIPT = `-- OMP_WRITE_FULL
 local expected = ARGV[6]
 if expected ~= "" then
@@ -61,6 +63,8 @@ if expected ~= "" then
 		return {0, actual}
 	end
 end
+redis.call("HGET", KEYS[2], ARGV[2])
+redis.call("HGET", KEYS[3], ARGV[2])
 redis.call("SET", KEYS[1], ARGV[1])
 redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
 if ARGV[4] == "1" then
@@ -74,7 +78,11 @@ return {1, string.len(ARGV[1])}`;
 // ARGV the line, the session's path and its mtime. An append that creates the
 // key first deletes the title metadata the path may still hold for no body (a
 // title another store stored after the session there was removed), so the
-// session it starts shows no title it never had.
+// session it starts shows no title it never had. Redis keeps the writes a
+// script made before it failed: a meta key that holds another type fails the
+// HSET after the APPEND, and the line stays in the body with no time in the
+// meta hash. The script reads no hash first, because it runs once for each
+// session entry.
 const APPEND_SCRIPT = `-- OMP_APPEND
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	redis.call("HDEL", KEYS[3], ARGV[2])
@@ -86,11 +94,16 @@ return size`;
 // KEYS[1] is the meta hash, KEYS[2] the title hash and KEYS[3] the file key;
 // ARGV the session's path, its mtime and its title metadata. Returns 0, and
 // writes nothing, when the key is missing: a store whose index still lists a
-// session another store removed stores no title for a body that is gone.
+// session another store removed stores no title for a body that is gone. Redis
+// keeps a failed script's earlier writes, so the script reads the title hash
+// before its first write: a title key that holds another type fails that HGET,
+// and the script changes nothing. The meta hash needs no read: its HSET is the
+// first write, so a failure there changes nothing.
 const UPDATE_TITLE_SCRIPT = `-- OMP_UPDATE_TITLE
 if redis.call("EXISTS", KEYS[3]) == 0 then
 	return 0
 end
+redis.call("HGET", KEYS[2], ARGV[1])
 redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 return 1`;
@@ -134,15 +147,16 @@ return {head, tail, redis.call("HGET", KEYS[2], ARGV[1])}`;
 // destination leaves everything as it was (returns 0). A destination title the
 // source has none for is deleted. Redis keeps the writes a script made before
 // it failed, so the script reads both hashes before the RENAME, its first
-// write: a hash key that holds another type fails its read (the HGET or the
-// HEXISTS), and a missing source fails the RENAME. A script that fails before
-// the RENAME changes nothing.
+// write: a hash key that holds another type fails its read (an HGET), and a
+// missing source fails the RENAME. A script that fails before the RENAME
+// changes nothing. A Redis account that may run RENAME but not a later HSET or
+// HDEL still fails the script after the RENAME.
 const MOVE_SCRIPT = `-- OMP_MOVE
 if ARGV[4] == "1" and redis.call("EXISTS", KEYS[2]) == 1 then
 	return 0
 end
 local title = redis.call("HGET", KEYS[4], ARGV[1])
-redis.call("HEXISTS", KEYS[3], ARGV[1])
+redis.call("HGET", KEYS[3], ARGV[1])
 redis.call("RENAME", KEYS[1], KEYS[2])
 redis.call("HDEL", KEYS[3], ARGV[1])
 redis.call("HSET", KEYS[3], ARGV[2], ARGV[3])
@@ -159,9 +173,11 @@ return 1`;
 // a child set after the scan cannot survive, and a replacement written after
 // the delete keeps its metadata. ARGV[1] is the file-key prefix, ARGV[2] a
 // SCAN pattern for the directory ("" for none), ARGV[3..] explicit paths. It
-// deletes every key it found or was given before any metadata. Files beside
-// the store (the artifacts directory on disk) are the caller's, removed after
-// the script.
+// deletes every key it found or was given before any metadata. Redis keeps a
+// failed script's earlier writes, so the script reads both hashes before its
+// first DEL: a hash key that holds another type fails that HGET, and the
+// script changes nothing. Files beside the store (the artifacts directory on
+// disk) are the caller's, removed after the script.
 const REMOVE_SCRIPT = `-- OMP_REMOVE
 local prefix = ARGV[1]
 local paths = {}
@@ -177,6 +193,10 @@ if ARGV[2] ~= "" then
 			paths[#paths + 1] = string.sub(key, #prefix + 1)
 		end
 	until cursor == "0"
+end
+if #paths > 0 then
+	redis.call("HGET", KEYS[1], paths[1])
+	redis.call("HGET", KEYS[2], paths[1])
 end
 for _, path in ipairs(paths) do
 	redis.call("DEL", prefix .. path)

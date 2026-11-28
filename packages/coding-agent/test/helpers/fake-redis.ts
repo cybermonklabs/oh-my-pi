@@ -3,8 +3,9 @@
  * It mirrors only the surface the storage uses: the client methods, and each script the storage sends, answered by
  * the marker on the script's first line (`-- OMP_…`) with what that script does on a server. A test reads and
  * writes keys as another client would with the few `bun` RedisClient methods it also answers (`exists`, `del`,
- * `hget`, `hset`, `hdel`), or through its two maps. Each key is a string or a hash, as the storage keeps it: the
- * fake does not answer a command on a key of the other type with the WRONGTYPE error a server gives.
+ * `hget`, `hset`, `hdel`), or through its two maps. Each key is a string or a hash, and a hash command on a key
+ * that holds a string fails with the WRONGTYPE error a server gives: in a script, the writes before it stay, and
+ * none after it runs. A string command does not check its key's type.
  */
 import type { RedisSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 
@@ -56,9 +57,18 @@ export function createFakeRedis(): FakeRedis {
 		calls.push({ method, args });
 	};
 
+	/** The hash at `key`, if any; a key that holds a string fails a hash command with WRONGTYPE, as on a server. */
+	const hashAt = (key: string): Map<string, string> | undefined => {
+		if (strings.has(key)) throw new Error("WRONGTYPE Operation against a key holding the wrong kind of value");
+		return hashes.get(key);
+	};
+
+	/** HGET's reply: `field` of the hash `key`, null when missing. */
+	const readField = (key: string, field: string): string | null => hashAt(key)?.get(field) ?? null;
+
 	/** Set `field` of the hash `key`; whether the field is new. */
 	const setField = (key: string, field: string, value: string): boolean => {
-		let hash = hashes.get(key);
+		let hash = hashAt(key);
 		if (!hash) {
 			hash = new Map();
 			hashes.set(key, hash);
@@ -70,7 +80,7 @@ export function createFakeRedis(): FakeRedis {
 
 	/** Delete `field` of the hash `key`, and the hash with its last field as Redis does; whether there was one. */
 	const deleteField = (key: string, field: string): boolean => {
-		const hash = hashes.get(key);
+		const hash = hashAt(key);
 		if (!hash?.delete(field)) return false;
 		if (hash.size === 0) hashes.delete(key);
 		return true;
@@ -113,8 +123,9 @@ export function createFakeRedis(): FakeRedis {
 	};
 
 	/**
-	 * Run a script's writes in order, each just after it meets the failure a test set for its command. A failure
-	 * fails the script there, and the writes before it stay as they ran, as on a server.
+	 * Run a script's writes in order, each just after it meets the failure a test set for its command. A failure, or
+	 * a hash write on a key that holds a string, fails the script there, and the writes before it stay as they ran,
+	 * as on a server.
 	 */
 	const runWrites = (writes: readonly FakeWrite[]): void => {
 		for (const [command, write] of writes) {
@@ -128,6 +139,8 @@ export function createFakeRedis(): FakeRedis {
 		"-- OMP_WRITE_FULL": ([fileKey, metaKey, titleKey], [content, path, mtimeMs, hasTitle, title, expected]) => {
 			const actual = strings.has(fileKey) ? byteLength(fileKey) : -1;
 			if (expected !== "" && Number(expected) !== actual) return [0, actual];
+			hashAt(metaKey);
+			hashAt(titleKey);
 			runWrites([
 				[
 					"set",
@@ -155,6 +168,7 @@ export function createFakeRedis(): FakeRedis {
 		},
 		"-- OMP_UPDATE_TITLE": ([metaKey, titleKey, fileKey], [path, mtimeMs, title]) => {
 			if (!strings.has(fileKey)) return 0;
+			hashAt(titleKey);
 			runWrites([
 				["hset", () => setField(metaKey, path, mtimeMs)],
 				["hset", () => setField(titleKey, path, title)],
@@ -163,17 +177,18 @@ export function createFakeRedis(): FakeRedis {
 		},
 		"-- OMP_READ_FULL": ([fileKey, titleKey], [path]) => {
 			const text = strings.get(fileKey);
-			return text === undefined ? null : [text, hashes.get(titleKey)?.get(path) ?? null];
+			return text === undefined ? null : [text, readField(titleKey, path)];
 		},
 		"-- OMP_READ_SLICES": ([fileKey, titleKey], [path, prefix, suffix]) => {
 			if (!strings.has(fileKey)) return null;
 			const head = Number(prefix) > 0 ? byteRange(fileKey, 0, Number(prefix) - 1) : "";
 			const tail = Number(suffix) > 0 ? byteRange(fileKey, -Number(suffix), -1) : "";
-			return [head, tail, hashes.get(titleKey)?.get(path) ?? null];
+			return [head, tail, readField(titleKey, path)];
 		},
 		"-- OMP_MOVE": ([srcKey, dstKey, metaKey, titleKey], [src, dst, mtimeMs, noReplace]) => {
 			if (noReplace === "1" && strings.has(dstKey)) return 0;
-			const title = hashes.get(titleKey)?.get(src);
+			const title = readField(titleKey, src);
+			hashAt(metaKey);
 			const content = strings.get(srcKey);
 			if (content === undefined) {
 				// The RENAME, the script's first write, fails there: as the test set, else as Redis does.
@@ -191,7 +206,7 @@ export function createFakeRedis(): FakeRedis {
 				["hdel", () => deleteField(metaKey, src)],
 				["hset", () => setField(metaKey, dst, mtimeMs)],
 				["hdel", () => deleteField(titleKey, src)],
-				title === undefined
+				title === null
 					? ["hdel", () => deleteField(titleKey, dst)]
 					: ["hset", () => setField(titleKey, dst, title)],
 			]);
@@ -200,6 +215,10 @@ export function createFakeRedis(): FakeRedis {
 		"-- OMP_REMOVE": ([metaKey, titleKey], [prefix, pattern, ...given]) => {
 			const paths = [...given];
 			if (pattern) for (const key of keysMatching(pattern)) paths.push(key.slice(prefix.length));
+			if (paths.length > 0) {
+				hashAt(metaKey);
+				hashAt(titleKey);
+			}
 			runWrites([
 				...paths.map((path): FakeWrite => ["del", () => deleteKey(prefix + path)]),
 				...paths.flatMap((path): FakeWrite[] => [
@@ -275,7 +294,7 @@ export function createFakeRedis(): FakeRedis {
 		async hgetall(key) {
 			record("hgetall", [key]);
 			checkFailure("hgetall");
-			return Object.fromEntries(hashes.get(key) ?? []);
+			return Object.fromEntries(hashAt(key) ?? []);
 		},
 		async exists(key) {
 			record("exists", [key]);
@@ -290,7 +309,7 @@ export function createFakeRedis(): FakeRedis {
 		async hget(key, field) {
 			record("hget", [key, field]);
 			checkFailure("hget");
-			return hashes.get(key)?.get(field) ?? null;
+			return readField(key, field);
 		},
 		async hset(key, field, value) {
 			record("hset", [key, field, value]);

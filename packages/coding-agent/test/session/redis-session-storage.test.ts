@@ -20,6 +20,8 @@
  * - a move takes the key's mtime and title with it, `renameNoReplace`
  *   leaves a destination another client set as it was, and a move whose meta
  *   hash key holds another type fails before it changes anything;
+ * - a full write, a title update or a removal whose hash key holds another
+ *   type fails before it changes anything;
  * - every read takes a session's title metadata in the script that reads its
  *   bytes, so another store's rename or clear shows at once, and a move or a
  *   rewrite carries no earlier title onto the next body;
@@ -469,6 +471,52 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		});
 	}, 30_000);
 
+	// If this regresses, a full write, a title update or a removal whose meta or title hash key another client
+	// replaced with a string makes its first writes before the script fails on that hash: Redis keeps them, so the
+	// session's body or time changes, or its body goes, while the store's index goes back to what it listed before.
+	const wrongTypeCases: ReadonlyArray<{
+		operation: string;
+		hash: "meta" | "title";
+		run: (storage: RedisSessionStorage, path: string) => Promise<void>;
+	}> = [
+		{ operation: "a full write", hash: "meta", run: (storage, path) => storage.writeText(path, bodyOf("rewritten")) },
+		{
+			operation: "a full write",
+			hash: "title",
+			run: (storage, path) => storage.writeText(path, bodyOf("rewritten")),
+		},
+		{
+			operation: "a title update",
+			hash: "title",
+			run: (storage, path) =>
+				storage.updateSessionTitle(path, { title: "Never stored", source: "user", updatedAt: "t2" }),
+		},
+		{ operation: "a removal", hash: "meta", run: (storage, path) => storage.unlink(path) },
+	];
+	for (const { operation, hash, run } of wrongTypeCases) {
+		const other = hash === "meta" ? "title" : "meta";
+		it(`fails ${operation} whose ${hash} hash key holds a string before it changes anything`, async () => {
+			await using cleanup = new AsyncDisposableStack();
+			const { client, prefix } = open(cleanup);
+			const storage = await RedisSessionStorage.create({ client, prefix });
+			const path = "/s/unchanged.jsonl";
+			await storage.writeText(path, bodyOf("stored"));
+			await client.hset(`${prefix}title`, path, JSON.stringify({ title: "Kept", source: "user", updatedAt: "t1" }));
+			const kept = { ...(await client.hgetall(`${prefix}${other}`)) };
+			const stat = storage.statSync(path);
+			// Another client replaces the hash, and the fields it held, with a string.
+			await client.set(`${prefix}${hash}`, "not a hash");
+
+			await expect(run(storage, path)).rejects.toThrow(/WRONGTYPE/);
+			expect({
+				body: await client.get(`${prefix}file:${path}`),
+				[hash]: await client.get(`${prefix}${hash}`),
+				[other]: { ...(await client.hgetall(`${prefix}${other}`)) },
+				index: storage.statSync(path),
+			}).toEqual({ body: bodyOf("stored"), [hash]: "not a hash", [other]: kept, index: stat });
+		}, 30_000);
+	}
+
 	it("deleteSessionWithArtifacts removes a child key another client set after the refresh", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
@@ -807,41 +855,11 @@ function serverRedis(url: string, cleanup: AsyncDisposableStack): CaseRedis {
 	return { client: connect(), prefix, connect };
 }
 
-/** A write command, as a script's source calls it. */
-const SCRIPT_WRITE = /redis\.call\("(?:SET|APPEND|RENAME|DEL|HSET|HDEL)"/;
-/** An HEXISTS call in a script's source, with the number of the key it reads. */
-const SCRIPT_HEXISTS = /redis\.call\("HEXISTS", KEYS\[(\d+)\]/g;
-
-/**
- * `fake`, failing a script as a server does when an HEXISTS the script calls before its first write reads a key that
- * holds a string: with WRONGTYPE, before the script changes anything. The fake answers a script by its marker, not
- * its source, so this reads those calls from the source; it does not follow the script's branches.
- */
-function wrongTypeOnHexists(fake: FakeRedis): FakeRedis {
-	return {
-		...fake,
-		async send(command, args) {
-			if (command === "EVAL") {
-				const [source = "", keyCount = "0"] = args;
-				const keys = args.slice(2, 2 + Number(keyCount));
-				const firstWrite = source.search(SCRIPT_WRITE);
-				const reads = firstWrite < 0 ? source : source.slice(0, firstWrite);
-				for (const [, key] of reads.matchAll(SCRIPT_HEXISTS)) {
-					if (fake.strings.has(keys[Number(key) - 1] ?? "")) {
-						throw new Error("WRONGTYPE Operation against a key holding the wrong kind of value");
-					}
-				}
-			}
-			return fake.send(command, args);
-		},
-	};
-}
-
 const REDIS_URL = process.env.OMP_TEST_REDIS_URL;
 
 describe("RedisSessionStorage titles, moves and removals (fake)", () => {
 	scriptCases(() => {
-		const fake = wrongTypeOnHexists(createFakeRedis());
+		const fake = createFakeRedis();
 		return { client: fake, prefix: "omp:sessions:", connect: () => fake };
 	});
 });
