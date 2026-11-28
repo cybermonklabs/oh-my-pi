@@ -35,7 +35,9 @@
 #   - a sticky-directory FIFO test (`refused_in_a_sticky_directory` in its
 #     name) does not run alone twice, as the runner's user given the FIFO
 #     RUST_TEST_STICKY_FIFO names and as root, or prints there (`UNKNOWN:`,
-#     it checked nothing).
+#     it checked nothing);
+#   - a crate's doctests fail when they are built as a `cargo test --doc` of
+#     that crate alone, with its own features (see doctest_own_features).
 # It leaves each test binary's listing in $RUNNER_TEMP/rust-test/listings
 # (index.tsv names the binary of each), which sami-checks.yml's
 # rust-test-drift job compares with the early listings the macOS job's
@@ -110,6 +112,11 @@
 # SAMI_FINDINGS is set, each error annotation is also a line of that file
 # (.github/sami/findings.sh), and its last line says the script reached its
 # end, for sami-checks.yml's first-seen comparison.
+# On Linux, RUST_TEST_DOCTEST_BASE names the directory
+# .github/sami/rust-test-doctest-base.sh filled: the parent release, what
+# changed since, and the record its run left (doctest_own_features); unset,
+# every crate's doctests are built with their own features, and no record is
+# left.
 # .github/sami/tests/run.sh runs this script against stubs of bazelisk and
 # rustup.
 set -euo pipefail
@@ -1003,6 +1010,8 @@ run_cargo() {
 			cargo_test "$dir:doc" "$dir/Cargo.toml" cargo --doc -Zfeature-unification --config 'resolver.feature-unification="workspace"' --
 		done <"$tmp/doc-dirs.txt"
 	fi
+	# On Linux, each crate's doctests with its own features, too (below).
+	[ -n "$only" ] || doctest_own_features
 	# The #[ignore]d cargo tests run alone on Linux, where the network can be
 	# taken away (rust-test-offline.sh).
 	[ -z "$only" ] || return 0
@@ -1018,6 +1027,256 @@ run_cargo() {
 			*) stop "$sami/rust-test-ignored.txt: $target is no cargo test target (<directory>:<lib|bin|test|example|bench>:<name>)" ;;
 		esac
 	done
+}
+
+# Each crate's doctests with the crate's own features (Linux). Bazel's
+# doctest targets build every crate against one feature set per dependency,
+# the union over the workspace (crate_universe's crate_features), and the
+# macOS job's cargo doctests unify features over the workspace (above), so a
+# crate whose doctest needs a dependency feature that only another workspace
+# crate enables passes both. Here a crate's doctests are built and run as a
+# `cargo test --doc` of that crate alone, with cargo's feature unification
+# pinned to "selected" (no cargo config can make it the workspace's), and a
+# crate whose doctests fail so fails the job, named. A crate is built when
+# anything that decides that result may have changed since the parent
+# release, or when that release's run did not record it as passing. What
+# changed and that record come from .github/sami/rust-test-doctest-base.sh,
+# in the directory RUST_TEST_DOCTEST_BASE names:
+#   - every crate, when Cargo.lock, a workspace Cargo.toml (the root's or a
+#     path package's), cargo's config (.cargo/config.toml, .cargo/config) or
+#     the toolchain file (rust-toolchain.toml, rust-toolchain) changed, or
+#     when the parent release, what changed or its record cannot be read;
+#   - else each crate the record does not name, or names with no input;
+#     each under whose directory, or the directory of a path package its
+#     resolved graph reaches (any kind of dependency, a patched crate too), a
+#     file changed; and each one of whose inputs changed.
+# A crate's inputs are the files of the repository its build read, as its
+# build tells them (doctest_inputs): rustc's dep-info of each unit cargo
+# built or reused for it, which lists each source, `#[path]` module and
+# include_str! file the compiler read wherever it lies, and each path a
+# build script names in rerun-if-changed. A crate whose inputs cannot all be
+# read is not recorded as passing, so the next run builds it again.
+# The record this run leaves for the next ($tmp/doctest-features/record, the
+# artifact rust-test-doctest-features-linux) names every crate whose
+# doctests pass so at this commit, with its inputs: those not built here (the
+# parent's record named them, and nothing they read or reach changed) and
+# those built here that passed. A crate that failed is left out.
+doctest_check=(test --locked --doc --message-format=json-render-diagnostics -Zfeature-unification --config 'resolver.feature-unification="selected"')
+doctest_record_header="rust-test-doctest-features 2 cargo ${doctest_check[*]} -- --test-threads=1"
+# record_why <record> <commit> <whose>: why <record> is not this check's
+# whole record of <commit>, or nothing. The reader of the parent's record and
+# the writer of this run's both ask it.
+record_why() {
+	if [ "$(sed -n 1p "$1")" != "$doctest_record_header" ]; then
+		echo "the record of $3 was made by another check: [$(sed -n 1p "$1")]"
+	elif [ "$(sed -n 2p "$1")" != "commit	$2" ]; then
+		echo "the record of $3 names another commit: [$(sed -n 2p "$1")]"
+	elif [ "$(tail -n 1 "$1")" != "end	$(awk '/^good\t/ { n++ } END { print n + 0 }' "$1")" ]; then
+		echo "the record of $3 does not end with its count of good crates, so it may be cut short"
+	fi
+}
+# doctest_inputs <cargo log> <list>: write to <list> the files of the
+# repository the build in <cargo log> read, one a line: each file the
+# dep-info of each unit cargo named (compiler-artifact, built or reused)
+# lists, and each path a build script of a path package names in
+# rerun-if-changed (build-script-executed). Relative paths are the workspace
+# root's, where cargo runs rustc. When they cannot all be read (a unit with
+# no dep-info, a build script with no output, or a doctest line that
+# includes a file, which rustdoc reads and no dep-info lists), it prints why
+# and fails.
+doctest_inputs() {
+	local log="$1" list="$2" root line f b d found pkg out_dir
+	local -a fs=()
+	root="$(pwd -P)"
+	: >"$list.raw"
+	jq -R -r 'fromjson? | select(type == "object" and .reason == "compiler-artifact") | .filenames | join("\t")' "$log" >"$list.units" 2>/dev/null ||
+		{ echo "its cargo log could not be read"; return 1; }
+	[ -s "$list.units" ] || { echo "cargo named no unit of its build"; return 1; }
+	while IFS= read -r line; do
+		found=""
+		IFS=$'\t' read -ra fs <<<"$line"
+		for f in ${fs[@]+"${fs[@]}"}; do
+			# deps/libfoo-<hash>.rlib, .rmeta or .so: rustc wrote deps/foo-<hash>.d;
+			# an uplifted libfoo.rlib: cargo wrote libfoo.d beside it.
+			b="${f##*/}"
+			b="${b%%.*}"
+			for d in "${f%/*}/${b#lib}.d" "${f%/*}/$b.d"; do
+				[ -f "$d" ] || continue
+				# Make rules: `<outputs>: <inputs>`, and rustc's each input alone,
+				# `<input>:`; a space in a path is `\ `.
+				awk '/^#/ { next }
+					{
+						l = $0; gsub(/\\ /, "\001", l)
+						if (l ~ /:$/) { sub(/:$/, "", l); m = 1; a[1] = l }
+						else { j = index(l, ": "); if (j == 0) next; m = split(substr(l, j + 2), a, " ") }
+						for (i = 1; i <= m; i++) { gsub(/\001/, " ", a[i]); if (a[i] != "") print a[i] }
+					}' "$d" >>"$list.raw"
+				found=1
+			done
+		done
+		[ -n "$found" ] || { echo "cargo named a unit with no dep-info beside it (${fs[0]:-})"; return 1; }
+	done <"$list.units"
+	jq -R -r 'fromjson? | select(type == "object" and .reason == "build-script-executed") | [.package_id, .out_dir] | @tsv' "$log" >"$list.scripts" 2>/dev/null ||
+		{ echo "its cargo log could not be read"; return 1; }
+	while IFS=$'\t' read -r pkg out_dir; do
+		[ -f "${out_dir%/out}/output" ] || { echo "the build script of $pkg left no output"; return 1; }
+		# A registry package's build script reads its own files, outside the repository.
+		case "$pkg" in path+file://*) ;; *) continue ;; esac
+		pkg="${pkg#path+file://}"
+		pkg="${pkg%%#*}"
+		sed -n -e 's/^cargo::\{0,1\}rerun-if-changed=//p' "${out_dir%/out}/output" | while IFS= read -r f; do
+			case "$f" in /*) printf '%s\n' "$f" ;; *) printf '%s/%s\n' "$pkg" "$f" ;; esac
+		done >>"$list.raw"
+	done <"$list.scripts"
+	awk -v root="$root" '{
+		p = $0
+		if (substr(p, 1, 1) != "/") p = root "/" p
+		n = split(p, s, "/"); k = 0
+		for (i = 1; i <= n; i++) {
+			if (s[i] == "" || s[i] == ".") continue
+			if (s[i] == "..") { if (k > 0) k--; continue }
+			t[++k] = s[i]
+		}
+		q = ""; for (i = 1; i <= k; i++) q = q "/" t[i]
+		if (index(q, root "/") == 1) { q = substr(q, length(root) + 2); if (q !~ /^target\//) print q }
+	}' "$list.raw" | LC_ALL=C sort -u >"$list"
+	[ -s "$list" ] || { echo "its dep-info names no file of the repository"; return 1; }
+	awk '/\.rs$/' "$list" | tr '\n' '\0' >"$list.rs"
+	f="$(xargs -0 grep -l -E '^[[:space:]]*(//[/!]|\*|#!?\[doc).*include(_str|_bytes)?!' /dev/null <"$list.rs" 2>/dev/null | sed -n 1p || true)"
+	[ -z "$f" ] || { echo "a doc comment in $f includes a file, which rustdoc reads for a doctest and no dep-info lists"; return 1; }
+}
+doctest_own_features() {
+	local base="${RUST_TEST_DOCTEST_BASE:-}" out="$tmp/doctest-features" why="" scope head="" release="" record dir f code t0 t1 built=0
+	local -a failed=() good=()
+	local -A reason=() inputs=()
+	local say="Doctests with each crate's own features"
+	mkdir -p "$out"
+	if [ ! -s "$tmp/doc-dirs.txt" ]; then
+		echo "$say: no crate has a Bazel doctest target in this run, so none is built"
+		return 0
+	fi
+	if [ -z "$base" ]; then
+		why="RUST_TEST_DOCTEST_BASE is not set"
+	else
+		[ ! -s "$base/head" ] || head="$(sed -n 1p "$base/head")"
+		[ ! -s "$base/release" ] || release="$(sed -n 1p "$base/release")"
+		if [ -s "$base/why" ]; then
+			why="$(sed -n 1p "$base/why")"
+		elif [ ! -s "$base/commit" ] || [ ! -f "$base/changed" ] || [ ! -s "$base/record" ]; then
+			why="$base holds no parent commit, change list or record"
+		else
+			why="$(record_why "$base/record" "$(sed -n 1p "$base/commit")" "$release")"
+		fi
+	fi
+	# The path packages of the workspace (`pkg <dir>`), and those each one's
+	# resolved graph reaches, itself among them (`dep <dir> <dir>`).
+	if [ -z "$why" ]; then
+		if ! rustup run "$channel" cargo metadata --locked --format-version 1 --manifest-path Cargo.toml >"$out/metadata.json" 2>"$out/metadata.err"; then
+			why="cargo metadata failed: $(tail -n 1 "$out/metadata.err")"
+		elif ! jq -r '.workspace_root as $root
+			| (.packages | map({key: .id, value: .}) | from_entries) as $pk
+			| (.resolve.nodes | map({key: .id, value: [.deps[].pkg]}) | from_entries) as $deps
+			| def rel($id): $pk[$id].manifest_path | ltrimstr($root + "/") | sub("/?Cargo\\.toml$"; "");
+			  def reach($id): {seen: {}, todo: [$id]}
+				| until(.todo == []; .todo[0] as $i | .todo |= .[1:]
+					| if .seen[$i] then . else .seen[$i] = true | .todo += ($deps[$i] // []) end)
+				| .seen | keys;
+			[.packages[] | select(.source == null) | .id] as $paths
+			| ($paths[] | "pkg\t" + rel(.)),
+			  ($paths[] | . as $p | reach($p)[] | select($pk[.] != null and $pk[.].source == null) | "dep\t" + rel($p) + "\t" + rel(.))' \
+			"$out/metadata.json" >"$out/graph.tsv" 2>"$out/graph.err" || ! grep -q '^pkg	' "$out/graph.tsv"; then
+			why="cargo metadata's resolve could not be read: $(tail -n 1 "$out/graph.err")"
+		fi
+	fi
+	# A change to a file every crate's build reads.
+	if [ -z "$why" ]; then
+		f="$(awk -F'\t' 'NR == FNR { if ($1 == "pkg" && $2 != "") m[$2 "/Cargo.toml"] = 1; next }
+			$0 == "Cargo.toml" || $0 == "Cargo.lock" || $0 == ".cargo/config.toml" || $0 == ".cargo/config" ||
+			$0 == "rust-toolchain.toml" || $0 == "rust-toolchain" || ($0 in m) { print; exit }' "$out/graph.tsv" "$base/changed")"
+		[ -z "$f" ] || why="$f changed since $release, and every crate's build reads it"
+	fi
+	if [ -n "$why" ]; then
+		scope="every crate, as $why"
+		while read -r dir; do reason["$dir"]="$why"; done <"$tmp/doc-dirs.txt"
+	else
+		scope="against $release ($(sed -n 1p "$base/commit"), $(count "$base/changed") changed paths)"
+		# Each crate the record does not name, or names with no input; each
+		# under a directory its graph reaches a file changed; each with a changed
+		# input, or a changed file under an input directory (the first is the
+		# reason).
+		while IFS=$'\t' read -r dir f; do
+			reason["$dir"]="$f"
+		done < <(awk -F'\t' -v rel="$release" '
+			FILENAME == ARGV[1] { if ($1 == "dep") reach[$2] = reach[$2] "\t" $3; else if ($1 == "pkg") pkg[$2] = 1; next }
+			FILENAME == ARGV[2] { if ($1 == "good") good[$2] = 1; else if ($1 == "input") { input[$2, $3] = 1; has[$2] = 1 }; next }
+			FILENAME == ARGV[3] { changed[++nc] = $0; next }
+			{
+				dir = $0
+				if (!(dir in pkg)) { print dir "\tit is no path package of cargo metadata"; next }
+				if (!(dir in good)) { print dir "\tthe record of " rel " does not name it"; next }
+				if (!(dir in has)) { print dir "\tthe record of " rel " names no input of it"; next }
+				n = split(substr(reach[dir], 2), r, "\t")
+				for (c = 1; c <= nc; c++) for (k = 1; k <= n; k++)
+					if (index(changed[c], r[k] "/") == 1) { print dir "\t" changed[c] " changed" (r[k] == dir ? "" : " (" r[k] ", which it depends on)"); next }
+				for (c = 1; c <= nc; c++)
+					for (p = changed[c]; p != ""; p = (i > 0 ? substr(p, 1, i - 1) : "")) {
+						if ((dir, p) in input) { print dir "\t" changed[c] " changed (" (p == changed[c] ? "a file" : p ", a directory") " its build read)"; next }
+						i = match(p, /\/[^\/]*$/)
+					}
+			}' "$out/graph.tsv" "$base/record" "$base/changed" "$tmp/doc-dirs.txt")
+	fi
+	while read -r dir; do
+		if [ -z "${reason[$dir]+set}" ]; then
+			echo "$say: $dir: not built, as nothing it reads or reaches changed since $release, and that release's run passed it"
+			good+=("$dir")
+			awk -F'\t' -v d="$dir" '$1 == "input" && $2 == d { print $3 }' "$base/record" >"$out/inputs-of-parent-$((${#good[@]}))"
+			inputs["$dir"]="$out/inputs-of-parent-$((${#good[@]}))"
+			continue
+		fi
+		built=$((built + 1))
+		t0="$(now)"
+		code=0
+		rustup run "$channel" cargo "${doctest_check[@]}" --manifest-path "$dir/Cargo.toml" -- --test-threads=1 </dev/null >"$out/$built.log" 2>&1 || code=$?
+		t1="$(now)"
+		echo "$say: $dir: built, as ${reason[$dir]}: exit $code in $(LC_ALL=C awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", b - a }') s"
+		if [ "$code" = 0 ]; then
+			if f="$(doctest_inputs "$out/$built.log" "$out/inputs-$built")"; then
+				good+=("$dir")
+				inputs["$dir"]="$out/inputs-$built"
+				[ -f "$out/graph.tsv" ] && f="$out/graph.tsv" || f=/dev/null
+				echo "$say: $dir: $(count "$out/inputs-$built") inputs, $(awk -F'\t' -v d="$dir" 'BEGIN { r[++n] = d } FILENAME == ARGV[1] { if ($1 == "dep" && $2 == d) r[++n] = $3; next } { for (k = 1; k <= n; k++) if (index($0, r[k] "/") == 1) next; o[++m] = $0 } END { printf "%d outside the directories it reaches", m; for (i = 1; i <= m && i <= 20; i++) printf "%s%s", (i == 1 ? ": " : " "), o[i] }' "$f" "$out/inputs-$built")"
+			else
+				echo "::warning title=Doctests with own features::$dir passed, but $f, so its inputs are not known: it is not recorded as passing, and the next run builds it again"
+			fi
+		else
+			failed+=("$dir")
+			echo "::group::$dir: cargo test --doc with the crate's own features exited $code"
+			tail -n 50 "$out/$built.log"
+			echo "::endgroup::"
+			error "Rust tests" "$dir: its doctests do not build or pass with the crate's own features (cargo ${doctest_check[*]} --manifest-path $dir/Cargo.toml, exit $code), though Bazel's doctest target and the macOS job build them with the workspace's: $(grep -m 1 -E '^error' "$out/$built.log" || tail -n 1 "$out/$built.log")"
+		fi
+	done <"$tmp/doc-dirs.txt"
+	# The record for the next run: the commit the base step named as this one,
+	# and every crate that passed here or was not built. The summary reads it
+	# back as the next run will.
+	if [ -z "$head" ]; then
+		record="none: no base step named this commit"
+	else
+		{
+			printf '%s\ncommit\t%s\n' "$doctest_record_header" "$head"
+			for dir in ${good[@]+"${good[@]}"}; do printf 'good\t%s\n' "$dir"; done
+			for dir in ${good[@]+"${good[@]}"}; do sed "s|^|input	$dir	|" "${inputs[$dir]}"; done
+			printf 'end\t%s\n' "${#good[@]}"
+		} >"$out/record"
+		f="$(record_why "$out/record" "$head" "this run")"
+		if [ -n "$f" ]; then
+			error "Rust tests" "the record this run leaves for the next cannot be read: $f"
+			record="none: $f"
+		else
+			record="commit $head, $(awk '/^good\t/ { n++ } END { print n + 0 }' "$out/record") of $(count "$tmp/doc-dirs.txt") crates good ($(awk -F'\t' '$1 == "good" { printf "%s%s", s, $2; s = " " }' "$out/record")), $(awk '/^input\t/ { n++ } END { print n + 0 }' "$out/record") inputs"
+		fi
+	fi
+	echo "$say: built $built of $(count "$tmp/doc-dirs.txt") crates, ${#failed[@]} failed${failed[*]+ (${failed[*]})}; $scope; record for the next run: $record"
 }
 
 # Bazel skips, without an error and without a result in the event log, a test
@@ -1045,9 +1304,10 @@ check_results_exist() {
 	done < <(LC_ALL=C comm -23 "$tmp/test-targets.txt" "$tmp/with-result.txt")
 }
 
-# The cargo workspaces run in both jobs; the crates' cargo doctests run only
-# in the macOS job (above): there, that is how a cargo test or a doctest
-# compiled only on macOS runs.
+# The cargo workspaces run in both jobs; the crates' cargo doctests run with
+# the workspace's features only in the macOS job (above): there, that is how a
+# cargo test or a doctest compiled only on macOS runs. On Linux each crate's
+# doctests run with the crate's own features (doctest_own_features).
 run_cargo
 if [ -z "$only" ]; then
 	for i in "${!ignored_cargo[@]}"; do

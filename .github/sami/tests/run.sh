@@ -28,6 +28,11 @@
 #   - the seed is the gate's and it is no cache: no job of sami-build.yml names
 #     it, no job of sami-checks.yml holds a cache token, and no two calls of
 #     sami-rust-test.yml share an artifact name (seed_lint, cases Y*).
+#   - the Linux job's build of each crate's doctests with its own features:
+#     which crates rust-test.sh builds (cases O*), and
+#     rust-test-doctest-base.sh, which finds what that choice compares with,
+#     against a stub of gh and a local repository in place of the fork (cases
+#     DB*).
 # Each case checks an exit code and a message. RUST_TEST_SH runs the cases
 # against another copy of the test step, and LEGACY=1 drops the argument
 # checks that copy predates (to show which cases an older step fails).
@@ -466,6 +471,15 @@ mode="${CARGO_MODE:-pass}"
 FMT=json
 $(declare -f lt_pass lt_fail lt_partial lt_ignored lt_out)
 if [ "\$2" = metadata ]; then
+	# The root workspace's metadata, with its resolve (doctest_own_features):
+	# ROOT_META, or a failure with ROOT_META_FAIL=1.
+	case " \$* " in *" --manifest-path Cargo.toml "*)
+		[ "${ROOT_META_FAIL:-0}" != 1 ] || { echo "error: failed to load manifest" >&2; exit 101; }
+		cat <<'ROOTMETA'
+$(printf '%s' "${ROOT_META:-}")
+ROOTMETA
+		exit 0 ;;
+	esac
 	[ "\$mode" = meta-fail ] && { echo "error: boom" >&2; exit 101; }
 	if [ "\$mode" = empty ]; then echo '{"packages":[]}'; exit 0; fi
 	echo '{"packages":[{"name":"demo","targets":[{"name":"demo","kind":["lib"],"crate_types":["lib"],"test":true,"doctest":true},{"name":"wire","kind":["test"],"crate_types":["bin"],"test":true,"doctest":false}]}]}'
@@ -488,6 +502,42 @@ finished='${CARGO_FINISHED-0.00s}'
 # cargo names each test binary it runs; what follows on stderr is the binary's.
 [ "\$sel" = --doc ] || echo "     Running tests/wire.rs (target/debug/deps/wire-0)" >&2
 if [ "\$sel" = --doc ]; then
+	# The Linux job's build of one crate's doctests with the crate's own
+	# features (doctest_own_features): feature unification pinned to
+	# "selected", --locked, cargo's JSON messages, one thread, never in the
+	# macOS job. As cargo does, it names each unit and build script it built
+	# (JSON), beside each unit rustc's dep-info: the crate's src/lib.rs, a file
+	# outside its directory through #[path] (../../../shared/sol.rs), a
+	# registry crate's file and one its build generated under target/; its
+	# build script names build-input.txt and ../../shared/dir in
+	# rerun-if-changed. OWN_MODE: fail (the doctests do not build), nojson (no
+	# JSON message), nodepinfo (a unit with no dep-info), noscriptoutput (a
+	# build script with no output).
+	case " \$* " in *' -Zfeature-unification --config resolver.feature-unification="selected" '*)
+		[ -z "\${RUST_TEST_ONLY:-}" ] || { echo "stub: a doctest build with the crate's own features in the macOS job" >&2; exit 2; }
+		case " \$* " in *" --manifest-path crates/"*"/Cargo.toml "*) ;; *) echo "stub: a doctest build with own features of no crate under crates/ (\$*)" >&2; exit 2 ;; esac
+		case " \$* " in *" --locked "*) ;; *) echo "stub: a doctest build with own features without --locked" >&2; exit 2 ;; esac
+		case " \$* " in *" --message-format=json-render-diagnostics "*) ;; *) echo "stub: a doctest build with own features without cargo's JSON messages" >&2; exit 2 ;; esac
+		[ "\$threads" = 1 ] || { echo "stub: a doctest build with own features without --test-threads=1" >&2; exit 2; }
+		mode="${OWN_MODE:-pass}"
+		if [ "\$mode" = fail ]; then
+			echo "error[E0599]: no function or associated item named new_const found for struct SmallVec in the current scope" >&2
+			exit 101
+		fi
+		c="" prev=""
+		for a in "\$@"; do [ "\$prev" != --manifest-path ] || c="\${a%/Cargo.toml}"; prev="\$a"; done
+		root="\$(pwd -P)" && deps="\$root/target/debug/deps" && build="\$root/target/debug/build/doc-crate-0123"
+		mkdir -p "\$deps" "\$build/out"
+		[ "\$mode" = nodepinfo ] || printf '%s: %s/src/lib.rs %s/src/../../../shared/sol.rs\n%s/libdoc_crate-0123.rmeta: %s/src/lib.rs %s/src/../../../shared/sol.rs\n\n%s/src/lib.rs:\n%s/src/../../../shared/sol.rs:\n/cargo/registry/src/smallvec-1.16.2/src/lib.rs:\n%s/out/gen.rs:\n' \
+			"\$deps/doc_crate-0123.d" "\$c" "\$c" "\$deps" "\$c" "\$c" "\$c" "\$c" "\$build" >"\$deps/doc_crate-0123.d"
+		[ "\$mode" = noscriptoutput ] || printf 'cargo:rerun-if-changed=build-input.txt\ncargo::rerun-if-changed=../../shared/dir\ncargo:rustc-cfg=planted\n' >"\$build/output"
+		if [ "\$mode" != nojson ]; then
+			printf '{"reason":"compiler-artifact","package_id":"path+file://%s/%s#doc-crate@1.0.0","filenames":["%s/libdoc_crate-0123.rlib","%s/libdoc_crate-0123.rmeta"],"fresh":false}\n' "\$root" "\$c" "\$deps" "\$deps"
+			printf '{"reason":"build-script-executed","package_id":"path+file://%s/%s#doc-crate@1.0.0","out_dir":"%s/out"}\n' "\$root" "\$c" "\$build"
+		fi
+		printf '\nrunning 1 test\ntest crates/pi-diff/src/lib.rs - f (line 3) ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'
+		exit 0 ;;
+	esac
 	case " \${RUSTDOCFLAGS:-} " in *" -Zunstable-options --no-capture "*) ;; *) echo "stub: cargo test --doc without RUSTDOCFLAGS --no-capture (\${RUSTDOCFLAGS:-})" >&2; exit 2 ;; esac
 	[ "\$threads" = 1 ] || { echo "stub: cargo test --doc without --test-threads=1" >&2; exit 2; }
 	# A crate's doctests under //crates run under cargo only in the macOS job
@@ -865,9 +915,10 @@ NOT_MSG='::error' run J105-bazel-ignore-doc-block-is-no-test 0 '```ignore doc bl
 CARGO_MODE=doc-ignored NOT_MSG='::error' run J106-cargo-ignore-doc-block-is-no-test 0 'sdk/rust/demo src/lib.rs - g \(line 9\) \(cargo.s log\)' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 run J109-no-ignore-doc-blocks 0 '```ignore doc blocks, not tests, marked ignore by upstream: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
 CARGO_MODE=ignored-and-doc-ignored NOT_MSG='ignore doctest|src/lib.rs - g.*(fail|runs in no invocation)' run J112-ignore-doc-block-passes-ignored-cargo-test-fails 1 "sdk/rust/demo:test:wire a::slow is #\\[ignore\\]d and runs in no invocation" '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
-# B3: on Linux the crates' doctests run only in Bazel: the stub refuses a
-# cargo test --doc of a crate under crates/ there (D1 shows none ran), and
-# the job reads the doctests from the source instead (D1-D34 below).
+# B3: on Linux the crates' doctests run in Bazel, and under cargo only as the
+# build of each crate's doctests with its own features (O1-O28): the stub
+# refuses any other cargo test --doc of a crate under crates/ there, and the
+# job reads the doctests from the source (D1-D34 below).
 # D1-D34: on Linux each crate with a Bazel doctest target has its doctests
 # read from its source (.github/sami/rust-test-doctest-forms.awk, no build):
 # a line of a doctest rustdoc runs that prints or holds a skip word fails the
@@ -1101,6 +1152,133 @@ FLAKY="$D m::langinfo" ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS
 # K11: with RUST_TEST_ONLY too, each cargo run (the cargo workspace's targets
 # and the doctests) has its row in the step summary.
 ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" NOT_MSG='::error|::warning' run K11-only-cargo-timing-rows 0 '^summary rows: 4$' '' 'exit 9'
+# O1-O28: on Linux each crate's doctests are also built as a cargo test --doc
+# of that crate alone, with cargo's feature unification pinned to "selected"
+# (doctest_own_features), when anything that decides that build may have
+# changed since the parent release, or when that release's run did not record
+# the crate as passing. orun <name> <want> <message regex> <changed paths>
+# <record>: a Linux run with one crate with doctests (crates/pi-diff), and
+# RUST_TEST_DOCTEST_BASE a directory as rust-test-doctest-base.sh fills it:
+# this commit, the parent release and its commit, <changed paths> (one a
+# line) and <record> (none: no record), or OWHY alone (the base step could
+# not look). The rustup stub answers the root's cargo metadata from
+# ROOT_META (crates/pi-diff reaches crates/pi-vfs and, through the registry
+# crate grep, the patched crates/vendor/grep-searcher; crates/pi-shell
+# depends on pi-diff and is not reached), refuses an own-features build
+# without --locked, JSON messages, one thread or the "selected" pin, writes
+# the dep-info and build script output of its build (its comment says what
+# they name: four inputs, two of them outside every directory it reaches),
+# and fails as OWN_MODE says. The step's record for the next run is on its
+# last line.
+OHDR='rust-test-doctest-features 2 cargo test --locked --doc --message-format=json-render-diagnostics -Zfeature-unification --config resolver.feature-unification="selected" -- --test-threads=1'
+OPARENT=c893bf9353041b3b26013dc2e3720758702e0ff5
+OHEAD=d39d902ef2a94d3165a714f6711b4a268d8f4049
+OREC="$OHDR
+commit	$OPARENT
+good	crates/pi-diff
+input	crates/pi-diff	crates/pi-diff/src/lib.rs
+input	crates/pi-diff	shared/dir
+input	crates/pi-diff	shared/sol.rs
+end	1"
+opkg() { printf '{"id":"%s","name":"%s","source":%s,"manifest_path":"%s"}' "$1" "$1" "$2" "$3"; }
+ROOT_META="$(printf '{"workspace_root":"/w","packages":[%s,%s,%s,%s,%s,%s],"resolve":{"nodes":[%s]}}' \
+	"$(opkg pi-diff null /w/crates/pi-diff/Cargo.toml)" "$(opkg pi-vfs null /w/crates/pi-vfs/Cargo.toml)" \
+	"$(opkg pi-shell null /w/crates/pi-shell/Cargo.toml)" "$(opkg grep-searcher null /w/crates/vendor/grep-searcher/Cargo.toml)" \
+	"$(opkg grep '"registry+https://github.com/rust-lang/crates.io-index"' /cargo/registry/grep-0.4.1/Cargo.toml)" \
+	"$(opkg smallvec '"registry+https://github.com/rust-lang/crates.io-index"' /cargo/registry/smallvec-1.16.2/Cargo.toml)" \
+	'{"id":"pi-diff","deps":[{"pkg":"pi-vfs"},{"pkg":"grep"},{"pkg":"smallvec"}]},{"id":"pi-vfs","deps":[{"pkg":"smallvec"}]},{"id":"pi-shell","deps":[{"pkg":"pi-diff"},{"pkg":"pi-vfs"}]},{"id":"grep","deps":[{"pkg":"grep-searcher"}]},{"id":"grep-searcher","deps":[]},{"id":"smallvec","deps":[]}')"
+orun() {
+	local name="$1" want="$2" msg="$3" changed="$4" record="$5" b
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	b="$(mktemp -d "$scratch/docbase.XXXXXX")"
+	printf '%s\n' "$OHEAD" >"$b/head"
+	if [ -n "${OWHY:-}" ]; then
+		printf '%s\n' "$OWHY" >"$b/why"
+	else
+		printf 'v18.18.6-sami.20261128-055533\n' >"$b/release"
+		printf '%s\n' "$OPARENT" >"$b/commit"
+		printf '%s\n' "$changed" | grep -v '^$' >"$b/changed"
+		[ "$record" = none ] || printf '%s\n' "$record" >"$b/record"
+	fi
+	export RUST_TEST_DOCTEST_BASE="$b"
+	run "$name" "$want" "$msg" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+	unset RUST_TEST_DOCTEST_BASE
+}
+OSUM="Doctests with each crate's own features: built"
+OREL='v18\.18\.6-sami\.20261128-055533'
+OGOOD="record for the next run: commit $OHEAD, 1 of 1 crates good \\(crates/pi-diff\\), 4 inputs\$"
+OLINE="Doctests with each crate's own features: crates/pi-diff: built, as"
+# O1: no base directory (a run outside the workflow): every crate is built,
+# and no record is left, since no step said which commit this is.
+NOT_MSG='stub:|::error' run O1-no-base-builds-every-crate 0 "$OSUM 1 of 1 crates, 0 failed; every crate, as RUST_TEST_DOCTEST_BASE is not set; record for the next run: none" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+OWHY='no completed push run of sami-checks.yml on release-candidate at v18.18.6-sami.20261128-055533' NOT_MSG='stub:|::error' orun O2-base-step-could-not-look 0 "$OSUM 1 of 1 crates, 0 failed; every crate, as no completed push run of sami-checks\\.yml on release-candidate at $OREL; $OGOOD" '' ''
+# O3: nothing it reaches changed (a crate that depends on it, another
+# package's source, the gate's own scripts): not built, and still good.
+NOT_MSG='stub:|::error|: built, as' orun O3-nothing-it-reaches-changed 0 "$OSUM 0 of 1 crates, 0 failed; against $OREL \\($OPARENT, 3 changed paths\\); record for the next run: commit $OHEAD, 1 of 1 crates good \\(crates/pi-diff\\), 3 inputs\$" 'crates/pi-shell/src/lib.rs
+packages/coding-agent/src/main.ts
+.github/sami/rust-test.sh' "$OREC"
+NOT_MSG='stub:|::error' orun O4-its-own-file-changed 0 "$OLINE crates/pi-diff/src/lib\\.rs changed: exit 0 in [0-9.]+ s\$" 'crates/pi-diff/src/lib.rs' "$OREC"
+NOT_MSG='stub:|::error' orun O5-a-path-dependency-changed 0 "$OLINE crates/pi-vfs/src/lib\\.rs changed \\(crates/pi-vfs, which it depends on\\): exit 0" 'crates/pi-vfs/src/lib.rs' "$OREC"
+NOT_MSG='stub:|::error' orun O6-a-patched-crate-reached-through-a-registry-crate-changed 0 "$OLINE crates/vendor/grep-searcher/src/searcher\\.rs changed \\(crates/vendor/grep-searcher, which it depends on\\): exit 0" 'crates/vendor/grep-searcher/src/searcher.rs' "$OREC"
+# O7-O11: a file every crate's build reads: every crate is built.
+NOT_MSG='stub:|::error' orun O7-cargo-lock-changed 0 "$OLINE Cargo\\.lock changed since $OREL, and every crate's build reads it: exit 0" 'crates/pi-shell/src/lib.rs
+Cargo.lock' "$OREC"
+NOT_MSG='stub:|::error' orun O8-root-manifest-changed 0 "$OLINE Cargo\\.toml changed since $OREL, and every crate's build reads it: exit 0" 'Cargo.toml' "$OREC"
+NOT_MSG='stub:|::error' orun O9-manifest-of-a-crate-it-does-not-reach-changed 0 "$OLINE crates/pi-shell/Cargo\\.toml changed since $OREL, and every crate's build reads it: exit 0" 'crates/pi-shell/Cargo.toml' "$OREC"
+NOT_MSG='stub:|::error' orun O10-cargo-config-changed 0 "$OLINE \\.cargo/config\\.toml changed since $OREL, and every crate's build reads it: exit 0" '.cargo/config.toml' "$OREC"
+NOT_MSG='stub:|::error' orun O11-toolchain-file-changed 0 "$OLINE rust-toolchain\\.toml changed since $OREL, and every crate's build reads it: exit 0" 'rust-toolchain.toml' "$OREC"
+# O12: the parent's run did not record it as passing (it failed there, or
+# that run never got here): built though nothing it reaches changed.
+NOT_MSG='stub:|::error' orun O12-crate-the-parents-record-does-not-name 0 "$OLINE the record of $OREL does not name it: exit 0" 'packages/coding-agent/src/main.ts' "$OHDR
+commit	$OPARENT
+end	0"
+# O13-O15b: a record this check cannot trust: every crate is built.
+NOT_MSG='stub:|::error' orun O13-record-of-another-check 0 "$OLINE the record of $OREL was made by another check: .*: exit 0" 'packages/coding-agent/src/main.ts' "rust-test-doctest-features 1 cargo test --locked --doc -- --test-threads=1
+commit	$OPARENT
+good	crates/pi-diff
+end	1"
+NOT_MSG='stub:|::error' orun O14-record-of-another-commit 0 "$OLINE the record of $OREL names another commit: .*: exit 0" 'packages/coding-agent/src/main.ts' "$OHDR
+commit	$OHEAD
+good	crates/pi-diff
+end	1"
+NOT_MSG='stub:|::error' orun O15-record-cut-short 0 "$OLINE the record of $OREL does not end with its count of good crates, so it may be cut short: exit 0" 'packages/coding-agent/src/main.ts' "$OHDR
+commit	$OPARENT
+good	crates/pi-diff"
+NOT_MSG='stub:|::error' orun O15b-no-record 0 "$OLINE .* holds no parent commit, change list or record: exit 0" 'packages/coding-agent/src/main.ts' none
+# O16: a crate whose doctests fail with its own features fails the job,
+# named, and the record leaves it out, so the next run builds it again.
+OWN_MODE=fail NOT_MSG='stub:' orun O16-own-features-build-fails 1 "::error title=Rust tests::crates/pi-diff: its doctests do not build or pass with the crate's own features \\(cargo test --locked --doc --message-format=json-render-diagnostics -Zfeature-unification --config resolver\\.feature-unification=\"selected\" --manifest-path crates/pi-diff/Cargo\\.toml, exit 101\\).*: error\\[E0599\\]" 'crates/pi-diff/src/lib.rs' "$OREC"
+OWN_MODE=fail NOT_MSG='stub:' orun O16b-a-failed-crate-leaves-the-record 1 "$OSUM 1 of 1 crates, 1 failed \\(crates/pi-diff\\); against $OREL .*; record for the next run: commit $OHEAD, 0 of 1 crates good \\(\\), 0 inputs\$" 'crates/pi-diff/src/lib.rs' "$OREC"
+# O17, O18: a graph it cannot read builds every crate; a crate with doctests
+# that is no path package of the graph is built.
+ROOT_META_FAIL=1 NOT_MSG='stub:|::error' orun O17-metadata-fails 0 "$OLINE cargo metadata failed: error: failed to load manifest: exit 0" 'packages/coding-agent/src/main.ts' "$OREC"
+ROOT_META="$(printf '%s' "$ROOT_META" | jq -c '.packages |= map(select(.id != "pi-diff")) | .resolve.nodes |= map(select(.id != "pi-diff") | .deps |= map(select(.pkg != "pi-diff")))')" NOT_MSG='stub:|::error' orun O18-crate-no-path-package-of-the-graph 0 "$OLINE it is no path package of cargo metadata: exit 0" 'packages/coding-agent/src/main.ts' "$OREC"
+# O19: the macOS job (RUST_TEST_ONLY) builds no crate's doctests this way:
+# its cargo doctests are the workspace's (K17), and the stub refuses this form.
+ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" NOT_MSG="stub:|::error|own features" run O19-macos-job-builds-none-with-own-features 0 'Ran here, as .github/sami/only.txt names' '' 'exit 9'
+# O20-O22: its inputs, the files its build read, as the parent's record names
+# them: a file outside every directory it reaches (sol's review of d53412f2:
+# a #[path] module at the repository's root), a file under an input
+# directory (a build script's rerun-if-changed), and a crate the record names
+# with no input, which is built, never passed.
+NOT_MSG='stub:|::error' orun O20-an-input-outside-its-directories-changed 0 "$OLINE shared/sol\\.rs changed \\(a file its build read\\): exit 0" 'shared/sol.rs' "$OREC"
+NOT_MSG='stub:|::error' orun O21-a-file-under-an-input-directory-changed 0 "$OLINE shared/dir/defs/x\\.toml changed \\(shared/dir, a directory its build read\\): exit 0" 'shared/dir/defs/x.toml' "$OREC"
+NOT_MSG='stub:|::error' orun O22-the-record-names-no-input-of-it 0 "$OLINE the record of $OREL names no input of it: exit 0" 'packages/coding-agent/src/main.ts' "$OHDR
+commit	$OPARENT
+good	crates/pi-diff
+end	1"
+# O23: the inputs of its build, read from rustc's dep-info and the build
+# script's rerun-if-changed and made whole: a registry crate's file and a
+# file under target/ are left out.
+NOT_MSG='stub:|::error' orun O23-its-inputs-are-what-its-build-read 0 "^Doctests with each crate's own features: crates/pi-diff: 4 inputs, 2 outside the directories it reaches: shared/dir shared/sol\\.rs\$" 'crates/pi-diff/src/lib.rs' "$OREC"
+# O24-O28: inputs that cannot all be read: the crate passes, is not recorded
+# as passing, and the next run builds it again.
+OWN_MODE=nojson NOT_MSG='stub:|::error' orun O24-no-unit-named 0 "::warning title=Doctests with own features::crates/pi-diff passed, but cargo named no unit of its build, so its inputs are not known" 'crates/pi-diff/src/lib.rs' "$OREC"
+OWN_MODE=nodepinfo NOT_MSG='stub:|::error' orun O25-a-unit-with-no-dep-info 0 "::warning title=Doctests with own features::crates/pi-diff passed, but cargo named a unit with no dep-info beside it" 'crates/pi-diff/src/lib.rs' "$OREC"
+OWN_MODE=noscriptoutput NOT_MSG='stub:|::error' orun O26-a-build-script-with-no-output 0 "::warning title=Doctests with own features::crates/pi-diff passed, but the build script of path\\+file://.*crates/pi-diff#doc-crate@1\\.0\\.0 left no output" 'crates/pi-diff/src/lib.rs' "$OREC"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! let _ = include_str!("../../../shared/x.txt");\n//! ```\npub fn f() {}' NOT_MSG='stub:|::error' orun O27-a-doctest-that-includes-a-file 0 "::warning title=Doctests with own features::crates/pi-diff passed, but a doc comment in crates/pi-diff/src/lib\\.rs includes a file" 'crates/pi-diff/src/lib.rs' "$OREC"
+OWN_MODE=nojson NOT_MSG='stub:|::error' orun O28-unread-inputs-leave-the-record 0 "record for the next run: commit $OHEAD, 0 of 1 crates good \\(\\), 0 inputs\$" 'crates/pi-diff/src/lib.rs' "$OREC"
+unset ROOT_META
 
 # --- rust-test-macos-inventory.sh ------------------------------------------------
 # irun <name> <want> <message regex> <targets> <mac binaries> <linux listings>
@@ -2217,6 +2395,136 @@ run F4-a-step-that-stops-writes-no-end-line 1 '^findings cut short$' '' "{ $P; r
 run F4b-a-step-that-stops-records-where-it-stopped 1 "^findings: stop	Rust tests	bazel test exited 8 \\(main\\), which is neither a test nor a build failure\$" '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 8"
 FINDINGS_FILE=/sc-findings-in-no-directory/findings.tsv run F5-a-findings-file-that-cannot-be-written-changes-no-verdict 1 '^findings: none$' '' "{ $P; rt $B FAILED lt_fail x::k1; } >\"\$bep\"; exit 3"
 FINDINGS_FILE=/sc-findings-in-no-directory/findings.tsv run F5b-and-says-so 1 '::warning title=Findings::/sc-findings-in-no-directory/findings\.tsv could not be written' '' "{ $P; rt $B FAILED lt_fail x::k1; } >\"\$bep\"; exit 3"
+
+# --- what the own-features doctest build compares with: rust-test-doctest-base.sh --
+# obrun <name> <want> <message regex> <body>: the base step in a workspace of
+# its own. A local repository stands in for the fork, with three commits: O
+# (2026-11-26), P (2026-11-27, the parent release, tagged
+# v18.18.6-sami.20261127-100000) and H (2026-11-28, this commit: it changes
+# Cargo.lock and crates/a/src/lib.rs); the tree under test is a clone of it at
+# H. The gh stub answers from the case's files in $gh: `ob_runs <run>...` the
+# push runs at the parent, newest first; `ob_artifact <run> <id> <name>
+# <expired>` an artifact of a run; `ob_zip <id> <file> <text>` that
+# artifact's zip, holding <file>. The body runs first, with $w, $fork (the
+# stand-in's bare repository), $gh, $O, $P and $H set. A case's output holds
+# the step's lines, each gh query (`gh: <path> <field=value...>`), and each
+# file the step wrote, as `base <file>: <its lines, joined by | >`, with the
+# three commits' ids written <O>, <P> and <H>.
+base_sh="${RUST_TEST_DOCTEST_BASE_SH:-$repo/.github/sami/rust-test-doctest-base.sh}"
+ob_runs() { printf '{"workflow_runs":[%s]}\n' "$(for r in "$@"; do printf '{"id":%s},' "$r"; done | sed 's/,$//')" >"$gh/runs.json"; }
+ob_artifact() { jq -c --argjson id "$2" --arg n "$3" --argjson x "$4" '.artifacts += [{id: $id, name: $n, expired: $x}]' "$gh/artifacts-$1.json" 2>/dev/null >"$gh/a.tmp" || printf '{"artifacts":[{"id":%s,"name":"%s","expired":%s}]}\n' "$2" "$3" "$4" >"$gh/a.tmp"; mv "$gh/a.tmp" "$gh/artifacts-$1.json"; }
+ob_zip() { python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w"); z.writestr(sys.argv[2], sys.argv[3]); z.close()' "$gh/zip-$1.zip" "$2" "$3"; }
+obrun() {
+	local name="$1" want="$2" msg="$3" body="$4" w out rc fork gh O P H f
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/docbase.XXXXXX")"
+	mkdir -p "$w/bin" "$w/gh" "$w/src/crates/a/src"
+	fork="$w/fork.git" gh="$w/gh"
+	ob_git() { GIT_AUTHOR_DATE="$1" GIT_COMMITTER_DATE="$1" git -C "$w/src" -c user.name=h -c user.email=h@example.invalid -c commit.gpgsign=false -c tag.gpgsign=false "${@:2}"; }
+	git -c init.defaultBranch=main init -q "$w/src"
+	printf 'zero\n' >"$w/src/crates/a/src/lib.rs"
+	printf 'lock 1\n' >"$w/src/Cargo.lock"
+	printf 'same\n' >"$w/src/README.md"
+	ob_git 2026-11-26T10:00:00Z add -A && ob_git 2026-11-26T10:00:00Z commit -q -m O
+	O="$(git -C "$w/src" rev-parse HEAD)"
+	printf 'one\n' >"$w/src/crates/a/src/lib.rs"
+	ob_git 2026-11-27T10:00:00Z commit -q -a -m P
+	P="$(git -C "$w/src" rev-parse HEAD)"
+	printf 'two\n' >"$w/src/crates/a/src/lib.rs"
+	printf 'lock 2\n' >"$w/src/Cargo.lock"
+	# A name git quotes unless told not to (sol's review of 64822120).
+	printf 'x\n' >"$w/src/crates/a/src/é.rs"
+	ob_git 2026-11-28T07:00:00Z add -A
+	ob_git 2026-11-28T07:00:00Z commit -q -a -m H
+	H="$(git -C "$w/src" rev-parse HEAD)"
+	git -C "$w/src" tag v18.18.6-sami.20261127-100000 "$P"
+	git clone -q --bare "$w/src" "$fork"
+	git -C "$fork" config uploadpack.allowFilter true
+	git -C "$fork" config uploadpack.allowAnySHA1InWant true
+	git clone -q "$fork" "$w/tree"
+	cat >"$w/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+# The harness's gh: it answers `gh api` from this case's files, with the -q
+# filter applied by jq, as gh does, and writes each query to queries.txt.
+set -u
+if [ "${GH_STUB_FAIL:-0}" = 1 ]; then
+	echo "gh: HTTP 403: this token cannot read the repository's runs" >&2
+	exit 1
+fi
+path="" q="" fields=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	api) ;;
+	-X) shift ;;
+	-f | -F)
+		fields+=" $2"
+		shift
+		;;
+	-q)
+		q="$2"
+		shift
+		;;
+	*) [ -n "$path" ] || path="$1" ;;
+	esac
+	shift
+done
+echo "gh: $path$fields" >>"$GH_STUB/queries.txt"
+id="${path%/*}"
+id="${id##*/}"
+case "$path" in
+*/actions/workflows/sami-checks.yml/runs) file="$GH_STUB/runs.json" ;;
+*/artifacts) file="$GH_STUB/artifacts-$id.json" ;;
+*/zip)
+	[ -f "$GH_STUB/zip-$id.zip" ] || { echo "gh: HTTP 404: no artifact $id" >&2; exit 1; }
+	cat "$GH_STUB/zip-$id.zip"
+	exit 0
+	;;
+*)
+	echo "gh stub: no answer for [$path]" >&2
+	exit 4
+	;;
+esac
+[ -f "$file" ] || file=/dev/null
+if [ -n "$q" ]; then jq -r "$q" "$file"; else cat "$file"; fi
+EOF
+	chmod +x "$w/bin/gh"
+	printf '{"workflow_runs":[]}\n' >"$gh/runs.json"
+	eval "$body"
+	out="$(cd "$w/tree" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" GH_STUB="$gh" GH_STUB_FAIL="${GH_STUB_FAIL:-0}" \
+		GITHUB_REPOSITORY=cybermonklabs/oh-my-pi bash --noprofile --norc "$base_sh" "$w/out" 2>&1)"
+	rc=$?
+	[ ! -f "$gh/queries.txt" ] || out+=$'\n'"$(cat "$gh/queries.txt")"
+	for f in head release commit changed record why; do
+		[ ! -f "$w/out/$f" ] || out+=$'\n'"base $f: $(awk 'NR > 1 { printf " | " } { printf "%s", $0 }' "$w/out/$f")"
+	done
+	out="${out//$O/<O>}"
+	out="${out//$P/<P>}"
+	out="${out//$H/<H>}"
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+OBREC='ob_runs 300; ob_artifact 300 7 rust-test-doctest-features-linux false; ob_zip 7 record "the record of P"'
+OBTAG='release=v18\.18\.6-sami\.20261127-100000 commit=<P>'
+# DB1-DB4: the parent release, what changed since it, the query that finds its
+# run, and the record that run left.
+NOT_MSG='why=' obrun DB1-finds-the-parent-and-its-record 0 "^DOCTESTBASE $OBTAG run=300 artifact=rust-test-doctest-features-linux record=yes changed=3\$" "$OBREC"
+obrun DB2-what-changed-since-the-parent 0 '^base changed: Cargo\.lock \| crates/a/src/lib\.rs \| crates/a/src/é\.rs$' "$OBREC"
+obrun DB3-the-parents-push-runs-of-the-candidate-branch 0 '^gh: repos/cybermonklabs/oh-my-pi/actions/workflows/sami-checks\.yml/runs head_sha=<P> branch=release-candidate event=push status=completed per_page=10$' "$OBREC"
+obrun DB4-the-record-and-this-commit 0 '^base record: the record of P$' "$OBREC"
+obrun DB4b-this-commit-is-named 0 '^base head: <H>$' "$OBREC"
+# DB5, DB6: the parent is the newest v*-sami.* tag by date that is not on this
+# commit, as carry-check.sh chooses its --prev: a tag on this commit is passed
+# over, and so is an older one whose name sorts later.
+NOT_MSG='why=' obrun DB5-a-tag-on-this-commit-is-passed-over 0 "^DOCTESTBASE $OBTAG run=300" "$OBREC; git -C \"\$fork\" tag v18.18.6-sami.20261128-070000 \"\$H\""
+NOT_MSG='why=' obrun DB6-the-newest-tag-by-date-not-by-name 0 "^DOCTESTBASE $OBTAG run=300" "$OBREC; git -C \"\$fork\" tag v99.0.0-sami.20991231-000000 \"\$O\""
+# DB7-DB12: what it cannot find is said, the step passes, and the test step
+# then builds every crate.
+obrun DB7-no-tag-but-on-this-commit 0 '^base why: the fork has no v\*-sami\.\* tag but on this commit$' "git -C \"\$fork\" tag -d v18.18.6-sami.20261127-100000 >/dev/null; git -C \"\$fork\" tag v18.18.6-sami.20261128-070000 \"\$H\""
+obrun DB8-no-run-of-the-parent 0 "^base why: no completed push run of sami-checks\\.yml on release-candidate at v18\\.18\\.6-sami\\.20261127-100000 \\(<P>\\)\$" ''
+obrun DB9-the-record-has-expired 0 '^base why: no run of v18\.18\.6-sami\.20261127-100000 \(<P>\) has an unexpired rust-test-doctest-features-linux artifact holding a record$' 'ob_runs 300; ob_artifact 300 7 rust-test-doctest-features-linux true; ob_zip 7 record x'
+NOT_MSG='why=' obrun DB10-the-cold-controls-record 0 "^DOCTESTBASE $OBTAG run=300 artifact=rust-test-doctest-features-linux-cold record=yes" 'ob_runs 300; ob_artifact 300 8 rust-test-doctest-features-linux-cold false; ob_zip 8 record "the cold record"'
+GH_STUB_FAIL=1 obrun DB11-the-run-search-fails 0 "^base why: the search for v18\\.18\\.6-sami\\.20261127-100000's runs failed: gh: HTTP 403" "$OBREC"
+obrun DB12-an-artifact-without-a-record 0 '^DOCTESTBASE run 300: artifact rust-test-doctest-features-linux \(7\) holds no record' 'ob_runs 300; ob_artifact 300 7 rust-test-doctest-features-linux false; ob_zip 7 other "not the record"'
+NOT_MSG='why=' obrun DB13-an-older-run-holds-it 0 "^DOCTESTBASE $OBTAG run=300 artifact=rust-test-doctest-features-linux record=yes" 'ob_runs 301 300; printf "{\"artifacts\":[]}\n" >"$gh/artifacts-301.json"; ob_artifact 300 7 rust-test-doctest-features-linux false; ob_zip 7 record "the record of P"'
 
 # --- the build seed: .github/sami/gate-seed.sh ------------------------------------
 # srun <name> <want> <message regex> <body>: the gate's two seed steps, as

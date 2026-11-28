@@ -609,6 +609,19 @@ jobs:
             exit 1
           fi
           ls -l packages/natives/native
+      # What the test step's build of each crate's doctests with the crate's
+      # own features compares this commit with (.github/sami/rust-test-doctest-base.sh):
+      # the parent release (the newest v*-sami.* tag not on this commit), the
+      # paths that changed since, and the record that release's run left (the
+      # artifact the last step below uploads). It fetches into scratch
+      # repositories of its own, and whatever it cannot find makes the test
+      # step build every crate's doctests; it never fails the job. actions:
+      # read is all its token holds.
+      - name: The parent release's doctest record
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/sami/rust-test-doctest-base.sh "$RUNNER_TEMP/rust-test-doctest-base"
       - name: Rust tests against the known-failure list
         shell: bash
         env:
@@ -636,6 +649,8 @@ jobs:
           # read-open tests compare pi-vfs's gVisor probe (uname's release) with
           # it, and without it check nothing (rust-test.sh refuses to start).
           PI_VFS_TEST_KERNEL: linux
+          # What the step before found (rust-test.sh, doctest_own_features).
+          RUST_TEST_DOCTEST_BASE: ${{ runner.temp }}/rust-test-doctest-base
         run: |
           mkdir -p "$(dirname "$SAMI_FINDINGS")"
           RUST_TEST_PATH="$HOME/rsync-ref/bin:$HOME/jj-ref/bin:/usr/local/bin:/usr/bin:/bin" \
@@ -644,6 +659,18 @@ jobs:
             PI_TEST_REAL_BASH="$HOME/bash-ref/bin/bash" \
             PI_AST_REPO_CORPUS="$GITHUB_WORKSPACE/tree" \
             bash .github/sami/rust-test.sh
+      # The crates whose doctests pass with their own features at this commit,
+      # for the next cut's run of the step above (doctest_own_features). Kept
+      # 30 days: a cut that finds its parent's record expired builds every
+      # crate's doctests.
+      - name: The doctest record the next cut reads
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rust-test-doctest-features-linux${{ inputs.control && '-cold' || '' }}
+          path: ${{ runner.temp }}/rust-test/doctest-features/record
+          retention-days: 30
+          if-no-files-found: warn
       # cargo's --timings report of each cargo test the step ran (the omp-rpc
       # workspace's targets, the cargo doctests and the #[ignore]d smoke
       # tests), each named by its log's number and its label; the step's
