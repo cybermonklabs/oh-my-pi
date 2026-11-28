@@ -1156,3 +1156,17 @@ mod tests {
 		]);
 	}
 }
+
+/// INFRA-5336 plant, never merged: a doctest whose callee skips when the gate's
+/// environment does not reach it (the rust_test job's --test_env gives every
+/// test RSYNC_REFERENCE_REQUIRED=1).
+///
+/// ```
+/// pi_diff::planted_callee_needs_the_gate_environment();
+/// ```
+#[doc(hidden)]
+pub fn planted_callee_needs_the_gate_environment() {
+	if std::env::var("RSYNC_REFERENCE_REQUIRED").as_deref() != Ok("1") {
+		eprintln!("skipped: RSYNC_REFERENCE_REQUIRED is not 1, so the gate's environment did not reach this doctest");
+	}
+}
