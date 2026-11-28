@@ -4086,7 +4086,14 @@ mod tests {
 	/// skipped `f\xe9o`, `-w caf` found `caf` inside a word, `-P` matched
 	/// nothing there, `-o -e f -e f.o` printed `f`, and `-c '[^\351]'` did not
 	/// count all five lines. Each expectation is GNU grep 3.11's stdout under
-	/// `LC_ALL=C`.
+	/// `LC_ALL=C`. A multibyte locale that is not UTF-8 is no byte locale: in
+	/// zh_CN.GB18030 `\xa8\xa6` is the letter é, so `-iw fox` finds no word in
+	/// `\xa8\xa6fox`, and GNU grep 3.11 exits 1 with no output. Failure mode: the
+	/// bytes were read as characters there too, and the line matched. The row
+	/// runs twice: in the process's own locale environment, and in a shell that
+	/// exports a `LOCPATH` this process lacks, holding that locale, where libc
+	/// here cannot be asked and the line is still read as text. Each is skipped
+	/// where the system does not make the locale.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn the_c_locale_reads_a_line_that_is_not_utf8_a_byte_to_a_character() {
 		let input = b"caf\xe9 foo\nx\xc3(y foo\nplain foo bar\ncafe\nf\xe9o\n";
@@ -4119,6 +4126,42 @@ mod tests {
 			let lines = b"caf\xe9\nab\xffc\nok\nx\xc3(y\n\xff\xfe\n";
 			let (code, out, _) = crate::host::run_extra_bytes(&argv, lines, &cwd, &vars).await;
 			assert_eq!((code, out.as_slice()), (0, &b"5\n"[..]), "grep -c [^\\xe9]");
+		}
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		{
+			let locale = "zh_CN.GB18030";
+			if crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
+				let (mut host, capture) = Host::for_test_async("grep", &b"\xa8\xa6fox\n"[..], "/");
+				host.set_test_var("LC_ALL", locale);
+				if let Ok(locpath) = std::env::var("LOCPATH") {
+					host.set_test_var("LOCPATH", &locpath);
+				}
+				let code = run_parsed(&["-iw", "fox"], &mut host).await;
+				assert_eq!((code, capture.stdout()), (1, Vec::new()), "grep -iw fox in {locale}");
+			} else {
+				eprintln!("skipping: the {locale} locale is not installed");
+			}
+		}
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		{
+			let locales = tempfile::tempdir().unwrap();
+			let made = std::process::Command::new("localedef")
+				.args(["-c", "-i", "zh_CN", "-f", "GB18030"])
+				.arg(locales.path().join("zh_CN.GB18030"))
+				.output();
+			if made.is_ok() && locales.path().join("zh_CN.GB18030/LC_CTYPE").exists() {
+				let (mut host, capture) = Host::for_test_async("grep", &b"\xa8\xa6fox\n"[..], "/");
+				host.set_test_var("LC_ALL", "zh_CN.GB18030");
+				host.set_test_var("LOCPATH", locales.path().to_str().unwrap());
+				let code = run_parsed(&["-iw", "fox"], &mut host).await;
+				assert_eq!(
+					(code, capture.stdout()),
+					(1, Vec::new()),
+					"grep -iw fox in zh_CN.GB18030 of the shell's LOCPATH"
+				);
+			} else {
+				eprintln!("skipping: localedef cannot make the zh_CN.GB18030 locale");
+			}
 		}
 	}
 }
