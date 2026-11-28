@@ -926,6 +926,15 @@ DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n/// ```\n#[
 # carries no doc text, and passes.
 DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n/// Example:\n///\n///     assert!(true);\n#[\ndoc = "     println!(\\"missed\\");"\n]\npub fn f() {}' NOT_MSG='stub:' run D32-doc-attribute-over-lines-is-unread 1 'UNKNOWN: crates/pi-diff/src/lib.rs:9: a doc attribute over more than one line' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
 DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[cfg_attr(\n    docsrs,\n    doc(cfg(feature = \"x\"))\n)]\npub fn f() {}' NOT_MSG='stub:|::error' run D33-attribute-over-lines-with-doc-cfg-passes 0 'Doctests read from the source of 1 crates: 1; Bazel ran 1; lines that print or skip: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# D35 (coverage audit, INFRA-5336, D-cut14-c-24): D34 (below) for each info
+# string the reader's kind() takes as a fence rustdoc runs or builds (each
+# token kind it names: should_panic, test_harness, standalone_crate, an
+# edition, an error code, no_run, compile_fail, ignore-<target>, rust, and two
+# together), so that a doctest of any of them Bazel did not run is UNKNOWN, as
+# J114's comparison with the cargo re-run saw whatever the info string.
+for info in should_panic test_harness standalone_crate edition2021 E0308 no_run compile_fail compile_fail,E0308 ignore-windows rust rust,should_panic; do
+	DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n//!\n//! ```'"$info"$'\n//! assert_eq!(1, 1);\n//! ```\npub fn f() {}' NOT_MSG='stub:' run "D35-${info//,/-}-doctest-bazel-did-not-run-is-unknown" 1 'UNKNOWN: crates/pi-diff/src/lib.rs:7: the doctest reader found a doctest here that no Bazel doctest target ran' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+done
 # D34, from the fork peer's review of 353156e9 (its case X1): a doctest the
 # reader finds that Bazel's doctest target did not run is UNKNOWN, as the
 # cargo re-run's comparison was, both ways.
