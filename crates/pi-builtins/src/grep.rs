@@ -1018,6 +1018,22 @@ fn letter_readings<P: AsRef<str>>(glibc: bool, patterns: &[P]) -> &'static [bool
 	}
 }
 
+/// `pattern`, a `-P` pattern, read as GNU grep 3.11 built against PCRE2 10.43
+/// or later reads it in a UTF-8 locale (`utf8`): PCRE2 runs with its Unicode
+/// properties there, and `\d` holds the ASCII digits alone
+/// (`PCRE2_EXTRA_ASCII_BSD`, the option `(?aD)` sets), so `٣` is no `\d` while
+/// `\p{Nd}` holds it.
+///
+/// GNU grep sets that option on the compile context. `grep-pcre2` and the
+/// `pcre2` crate have no setter for it, and `grep-pcre2` writes the start of
+/// the pattern string, so the option is written inline, at the start of each
+/// pattern's group. A pattern whose own `)` closes that group takes what
+/// follows out of its scope: `printf '٣\n' | grep -Pcw 'x)|(\d'` counts 1
+/// here, as before this option, where GNU grep counts 0.
+fn perl_ascii_digits(pattern: &str, utf8: bool) -> std::borrow::Cow<'_, str> {
+	if utf8 { format!("(?aD){pattern}").into() } else { pattern.into() }
+}
+
 /// Compile all patterns using the last-selected matcher mode, and the regex
 /// that extends the matches `-o` prints; see [`build_longest`].
 fn build_matcher(
@@ -1098,8 +1114,14 @@ fn build_matcher(
 			.utf(utf)
 			.ucp(utf)
 			.jit_if_available(pcre2_jit_enabled(host.var("OMP_PCRE2_JIT")));
+		// Whether the shell's locale is UTF-8, where this process can tell
+		// without starting one ([`crate::locale::ctype_is_utf8_here`]); where it
+		// cannot, `\d` is read as before.
+		let utf8 = crate::locale::ctype_is_utf8_here(host) == Some(true);
+		let patterns: Vec<std::borrow::Cow<'_, str>> =
+			patterns.iter().map(|pattern| perl_ascii_digits(pattern, utf8)).collect();
 		return builder
-			.build_many(patterns)
+			.build_many(&patterns)
 			.map(|matcher| (Compiled::Pcre(matcher), None))
 			.map_err(|error| error.to_string());
 	}
@@ -4523,6 +4545,21 @@ mod tests {
 		(code, capture.stdout())
 	}
 
+	/// [`run_in_locale`] with this process's locale environment (`LOCPATH`,
+	/// `PATH_LOCALE`, `LOCALE_ARCHIVE`, `GCONV_PATH`) in the shell too, as a
+	/// command this process starts would have it.
+	async fn run_in_own_locale(args: &[&str], stdin: &[u8], locale: &str) -> (i32, Vec<u8>) {
+		let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+		host.set_test_var("LC_ALL", locale);
+		for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+			if let Ok(value) = std::env::var(var) {
+				host.set_test_var(var, &value);
+			}
+		}
+		let code = run_parsed(args, &mut host).await;
+		(code, capture.stdout())
+	}
+
 	/// In the C locale each byte is a character, so on a line that is not
 	/// UTF-8 `.`, a bracket expression, `-w`'s word edges, `-P` and the
 	/// longest match `-o` prints read the bytes 0xE9 and 0xC3 one character
@@ -5069,7 +5106,8 @@ mod tests {
 	/// every decimal digit, `é` is still one character of either case, and a
 	/// line that is not UTF-8 is still searched. Failure mode: `\d` matched
 	/// `٣` (U+0663), as PCRE2's Unicode properties read it. Each expectation is
-	/// GNU grep 3.11's in the C.UTF-8 locale.
+	/// GNU grep 3.11's in the C.UTF-8 locale, with this process's locale
+	/// environment.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn perl_mode_reads_digits_as_ascii_in_a_utf8_locale() {
 		for (args, stdin, (code, out)) in [
@@ -5083,7 +5121,7 @@ mod tests {
 			(&["-Pc", "a.b"], b"a\xffb\n", (1, b"0\n")),
 		] {
 			assert_eq!(
-				run_in_locale(args, stdin, "C.UTF-8").await,
+				run_in_own_locale(args, stdin, "C.UTF-8").await,
 				(code, out.to_vec()),
 				"grep {args:?}"
 			);
