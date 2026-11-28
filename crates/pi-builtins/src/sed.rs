@@ -550,6 +550,29 @@ pub enum CommandData {
 	Transliteration(Box<Transliteration>),      // Transliteration command 'y'
 }
 
+/// Dropping the commands of a block, each dropping the next, would recurse
+/// once for each block and each command: a script of blocks nested 100,000
+/// deep, which GNU sed runs, would overflow the stack. The commands that only
+/// this data holds are emptied one by one with a stack of their own instead.
+impl Drop for CommandData {
+	fn drop(&mut self) {
+		let CommandData::BranchTarget(target) = self else {
+			return;
+		};
+		let mut owned = Vec::from_iter(target.take());
+		while let Some(cmd) = owned.pop() {
+			// A command held elsewhere too lives on as it is.
+			if Rc::strong_count(&cmd) == 1 {
+				let mut cmd = cmd.borrow_mut();
+				owned.extend(cmd.next.take());
+				if let CommandData::BranchTarget(target) = &mut cmd.data {
+					owned.extend(target.take());
+				}
+			}
+		}
+	}
+}
+
 #[derive(Debug, Clone)]
 /// Action to execute after reading a new input line
 pub struct InputAction {
@@ -850,169 +873,145 @@ fn compile_with_provider(
 	// Link the ends of command blocks to their following commands.
 	// This converts the tree into a graph, so it must be the last
 	// conversion that traverses the structure as a tree.
-	if context.parsed_block_nesting > 0 {
-		return Err(SedError::new(1, "unmatched `{'"));
-	}
 	patch_block_endings(result.clone());
 
 	Ok(result)
 }
 
-/// For every Command in the top-level `head` chain, look for
-/// `CommandData::BranchTarget(Some(sub_head))` '{' commands.
-/// Recursively patch the sub-chain, then splice its tail back to the
-/// original “next” pointer of the *parent* (falling back to its own
-/// parent_next if its own next was `None`).
+/// Link the last command of each `{` block to the command after the block:
+/// the block's own next, or, for a block that ends the block it is in, the
+/// command that one goes on to.
+/// The blocks are walked with a stack of their own, not by recursion, so a
+/// script of blocks nested 100,000 deep, which GNU sed runs, does not overflow
+/// the stack. A chain's last command is linked on only after the chain has
+/// been walked, so no walk leaves its chain.
 fn patch_block_endings(head: Option<Rc<RefCell<Command>>>) {
-	fn patch_block_endings_to_parent(
-		mut cur: Option<Rc<RefCell<Command>>>,
-		parent_next: Option<Rc<RefCell<Command>>>,
-	) {
+	// Each chain to walk, with the command its last command goes on to.
+	let mut chains = vec![(head, None)];
+	while let Some((mut cur, parent_next)) = chains.pop() {
+		let mut tail = None;
 		while let Some(rc_cmd) = cur {
-			// Borrow mutably just long enough to inspect/rewire this node
-			let cmd = rc_cmd.borrow_mut();
-			// Save this node’s own next pointer
+			let cmd = rc_cmd.borrow();
 			let own_next = cmd.next.clone();
-			// Decide what “splice target” to use:
-			//   - if this node has its own_next, use that
-			//   - otherwise, fall back to parent_next
-			let splice_target = own_next.clone().or(parent_next.clone());
-
-			// If it has a sub-block, recurse and then patch its tail
-			if let CommandData::BranchTarget(Some(ref sub_head)) = cmd.data
+			if let CommandData::BranchTarget(Some(sub_head)) = &cmd.data
 				&& cmd.code == '{'
 			{
-				// 1) recurse into the sub-chain, passing splice_target
-				patch_block_endings_to_parent(Some(sub_head.clone()), splice_target.clone());
-
-				// 2) find the tail of that sub-chain
-				let mut tail = sub_head.clone();
-				loop {
-					let next_in_sub = tail.borrow().next.clone();
-					match next_in_sub {
-						Some(n) => tail = n,
-						None => break,
-					}
-				}
-
-				// 3) splice the tail’s `.next` to splice_target
-				tail.borrow_mut().next.clone_from(&splice_target);
+				let splice_target = own_next.clone().or_else(|| parent_next.clone());
+				chains.push((Some(sub_head.clone()), splice_target));
 			}
-
-			// drop the borrow before moving on
 			drop(cmd);
-
-			// advance to the next sibling in this level
+			tail = Some(rc_cmd);
 			cur = own_next;
 		}
+		// The top-level chain has no parent, so its last command stays last.
+		if let Some(tail) = tail {
+			tail.borrow_mut().next = parent_next;
+		}
 	}
+}
 
-	// top-level has no parent, so pass None
-	patch_block_endings_to_parent(head, None);
+/// The commands of the tree `head` in script order, the commands of a block
+/// before those after it; a block is entered as its command is returned. The
+/// tree is walked with a stack of its own, not by recursion, so a script of
+/// blocks nested 100,000 deep, which GNU sed runs, does not overflow the stack.
+fn commands(head: Option<Rc<RefCell<Command>>>) -> impl Iterator<Item = Rc<RefCell<Command>>> {
+	// The commands after each block entered.
+	let mut after_blocks = Vec::new();
+	let mut cur = head;
+	std::iter::from_fn(move || {
+		let rc_cmd = cur.take().or_else(|| after_blocks.pop())?;
+		let cmd = rc_cmd.borrow();
+		if let CommandData::BranchTarget(Some(body)) = &cmd.data {
+			after_blocks.extend(cmd.next.clone());
+			cur = Some(Rc::clone(body));
+		} else {
+			cur.clone_from(&cmd.next);
+		}
+		drop(cmd);
+		Some(rc_cmd)
+	})
 }
 
 /// Populate the context's label map with references to associated commands.
 fn populate_label_map(
-	mut cur: Option<Rc<RefCell<Command>>>,
+	head: Option<Rc<RefCell<Command>>>,
 	context: &mut ProcessingContext,
 ) -> SedResult<()> {
-	while let Some(rc_cmd) = cur.take() {
-		// Borrow mutably just long enough to inspect/rewire this node
-		let cmd = rc_cmd.borrow_mut();
-
-		// Extract any label to insert after borrow ends
-		let maybe_label = match &cmd.data {
-			CommandData::BranchTarget(Some(sub_head)) => {
-				populate_label_map(Some(sub_head.clone()), context)?;
-				None
-			},
-			CommandData::Label(Some(label)) => Some(label.clone()),
-			_ => None,
-		};
-
-		if let Some(label) = maybe_label
+	for rc_cmd in commands(head) {
+		let cmd = rc_cmd.borrow();
+		if let CommandData::Label(Some(label)) = &cmd.data
 			&& cmd.code == ':'
 		{
-			if context.label_to_command_map.contains_key(&label) {
+			if context.label_to_command_map.contains_key(label) {
 				return semantic_error(&cmd.location, format!("duplicate label `{label}'"));
 			}
-			context.label_to_command_map.insert(label, rc_cmd.clone());
+			context.label_to_command_map.insert(label.clone(), Rc::clone(&rc_cmd));
 		}
-
-		cur.clone_from(&cmd.next);
 	}
 	Ok(())
 }
 
 /// Populate the context's address range command list with references to
 /// associated commands.
-fn populate_range_commands(mut cur: Option<Rc<RefCell<Command>>>, context: &mut ProcessingContext) {
-	while let Some(rc_cmd) = cur.take() {
-		// Borrow mutably just long enough to inspect/rewire this node
-		let cmd = rc_cmd.borrow_mut();
-
-		// Recursively process blocks.
-		if let CommandData::BranchTarget(Some(sub_head)) = &cmd.data {
-			populate_range_commands(Some(Rc::clone(sub_head)), context);
-		}
-
-		if cmd.addr2.is_some() {
+fn populate_range_commands(head: Option<Rc<RefCell<Command>>>, context: &mut ProcessingContext) {
+	for rc_cmd in commands(head) {
+		if rc_cmd.borrow().addr2.is_some() {
 			// Save detected range command.
-			context.range_commands.push(Rc::clone(&rc_cmd));
+			context.range_commands.push(rc_cmd);
 		}
-
-		cur.clone_from(&cmd.next);
 	}
 }
 
 /// Replace branch labels with references to the corresponding commands.
 /// Raise an error on undefined labels.
 fn resolve_branch_targets(
-	mut cur: Option<Rc<RefCell<Command>>>,
+	head: Option<Rc<RefCell<Command>>>,
 	context: &mut ProcessingContext,
 ) -> SedResult<()> {
-	while let Some(rc_cmd) = cur.take() {
-		// Borrow mutably just long enough to inspect/rewire this node
+	for rc_cmd in commands(head) {
 		let mut cmd = rc_cmd.borrow_mut();
-
-		// Recurse into blocks
-		if let CommandData::BranchTarget(Some(sub_head)) = &cmd.data {
-			resolve_branch_targets(Some(sub_head.clone()), context)?;
-		}
-
 		// Only for 't' or 'b' commands:
-		if matches!(cmd.code, 't' | 'b') {
-			// Take ownership of the current data
-			let old_data = mem::replace(&mut cmd.data, CommandData::None);
-
-			// Build the replacement
-			let new_data = match old_data {
-				CommandData::Label(Some(label)) => {
-					let target = context
-						.label_to_command_map
-						.get(&label)
-						.cloned()
-						.ok_or_else(|| {
-							semantic_error::<()>(&cmd.location, format!("undefined label `{label}'"))
-								.unwrap_err()
-						})?;
-					CommandData::BranchTarget(Some(target))
-				},
-				CommandData::Label(None) => CommandData::BranchTarget(None),
-				other => other, // put back anything else unchanged
-			};
-
-			// Store it back
-			cmd.data = new_data;
+		if !matches!(cmd.code, 't' | 'b') {
+			continue;
 		}
-
-		// Advance to the next sibling
-		cur.clone_from(&cmd.next);
+		let target = match &cmd.data {
+			CommandData::Label(Some(label)) => Some(
+				context.label_to_command_map.get(label).cloned().ok_or_else(|| {
+					semantic_error::<()>(&cmd.location, format!("undefined label `{label}'"))
+						.unwrap_err()
+				})?,
+			),
+			CommandData::Label(None) => None,
+			_ => continue, // anything else stays as it is
+		};
+		cmd.data = CommandData::BranchTarget(target);
 	}
 	Ok(())
 }
 
+/// Close the innermost block open: the commands read since it opened become
+/// its body, and it becomes the tail of the sequence it is in.
+fn close_block(
+	open_blocks: &mut Vec<OpenBlock>,
+	head: &mut Option<Rc<RefCell<Command>>>,
+) -> Option<Rc<RefCell<Command>>> {
+	let OpenBlock { outer_head, block } = open_blocks.pop()?;
+	block.borrow_mut().data = CommandData::BranchTarget(mem::replace(head, outer_head));
+	Some(block)
+}
+
+/// A `{` block whose commands are being read.
+struct OpenBlock {
+	/// The head of the sequence the block is in.
+	outer_head: Option<Rc<RefCell<Command>>>,
+	/// The `{` command, that sequence's tail.
+	block:      Rc<RefCell<Command>>,
+}
+
 /// Compile provided scripts into a sequence of commands.
+/// The commands of a block are compiled with a stack of the blocks open, not
+/// by recursion, so a script of blocks nested 100,000 deep, which GNU sed
+/// runs, does not overflow the stack.
 fn compile_sequence(
 	lines: &mut ScriptLineProvider,
 	line: &mut ScriptCharProvider,
@@ -1020,6 +1019,7 @@ fn compile_sequence(
 ) -> SedResult<Option<Rc<RefCell<Command>>>> {
 	let mut head: Option<Rc<RefCell<Command>>> = None;
 	let mut tail: Option<Rc<RefCell<Command>>> = None;
+	let mut open_blocks = Vec::new();
 
 	loop {
 		line.eat_spaces();
@@ -1041,6 +1041,9 @@ fn compile_sequence(
 		if line.eol() || line.current() == '#' {
 			match lines.next_line()? {
 				None => {
+					if !open_blocks.is_empty() {
+						return Err(SedError::new(1, "unmatched `{'"));
+					}
 					return Ok(head);
 				},
 				Some(line_string) => {
@@ -1060,32 +1063,45 @@ fn compile_sequence(
 		// Compile the command according to its specification.
 		let mut cmd_mut = cmd.borrow_mut();
 		cmd_mut.code = line.current();
-		match (cmd_spec.handler)(lines, line, &mut cmd_mut, context)? {
-			CommandHandling::GetNext => {
-				// After a `!` with no address, a `#` starts a comment, as in GNU.
-				if n_addr == 0 && !line.eol() && line.current() == '#' {
-					while !line.eol() {
-						line.advance();
-					}
-					continue;
+		let mut handling = (cmd_spec.handler)(lines, line, &mut cmd_mut, context)?;
+		if handling == CommandHandling::GetNext {
+			// After a `!` with no address, a `#` starts a comment, as in GNU.
+			if n_addr == 0 && !line.eol() && line.current() == '#' {
+				while !line.eol() {
+					line.advance();
 				}
-				cmd_spec = get_verified_cmd_spec(lines, line, n_addr, context.posix)?;
-				cmd_mut.code = line.current();
-				(cmd_spec.handler)(lines, line, &mut cmd_mut, context)?;
-			},
-			CommandHandling::Return => return Ok(head),
-			CommandHandling::Continue => (),
+				continue;
+			}
+			cmd_spec = get_verified_cmd_spec(lines, line, n_addr, context.posix)?;
+			cmd_mut.code = line.current();
+			handling = (cmd_spec.handler)(lines, line, &mut cmd_mut, context)?;
 		}
+		if handling == CommandHandling::Return {
+			// `}` ends the innermost block open.
+			drop(cmd_mut);
+			match close_block(&mut open_blocks, &mut head) {
+				Some(block) => tail = Some(block),
+				None => return Ok(head),
+			}
+			continue;
+		}
+		let opens_block = cmd_mut.code == '{';
 		drop(cmd_mut);
 
-		if let Some(ref t) = tail {
+		if let Some(t) = &tail {
 			// there's already a tail: link it
 			t.borrow_mut().next = Some(cmd.clone());
 		} else {
 			// first element: set head
 			head = Some(cmd.clone());
 		}
-		tail = Some(cmd);
+		if opens_block {
+			// The commands up to the matching `}` are the block's.
+			open_blocks.push(OpenBlock { outer_head: head.take(), block: cmd });
+			tail = None;
+		} else {
+			tail = Some(cmd);
+		}
 	}
 }
 
@@ -1293,6 +1309,8 @@ fn parse_number(
 }
 
 /// Parse the end of a command, failing with an error on extra characters.
+/// As in GNU sed, a `}` ends a command too: it is left to close the block, so
+/// `{{p}}` needs no `;`.
 fn parse_command_ending(
 	lines: &ScriptLineProvider,
 	line: &mut ScriptCharProvider,
@@ -1300,6 +1318,9 @@ fn parse_command_ending(
 ) -> SedResult<()> {
 	if !line.eol() && line.current() == ';' {
 		line.advance();
+		return Ok(());
+	}
+	if !line.eol() && line.current() == '}' {
 		return Ok(());
 	}
 
@@ -1714,10 +1735,7 @@ fn compile_subst_command(
 	}
 	cmd.data = CommandData::Substitution(subst);
 
-	// As in GNU sed, a `}` ends the flags: it is left to close the block.
-	if line.eol() || line.current() != '}' {
-		parse_command_ending(lines, line, cmd)?;
-	}
+	parse_command_ending(lines, line, cmd)?;
 	Ok(CommandHandling::Continue)
 }
 
@@ -1953,17 +1971,15 @@ fn compile_write_file_command(
 	Ok(CommandHandling::Continue)
 }
 
-// Handles {
+// Handles {; compile_sequence reads the block's commands.
 fn compile_block_command(
-	lines: &mut ScriptLineProvider,
+	_lines: &mut ScriptLineProvider,
 	line: &mut ScriptCharProvider,
-	cmd: &mut Command,
+	_cmd: &mut Command,
 	context: &mut ProcessingContext,
 ) -> SedResult<CommandHandling> {
 	line.advance(); // move past '{'
 	context.parsed_block_nesting += 1;
-	let block_body = compile_sequence(lines, line, context)?;
-	cmd.data = CommandData::BranchTarget(block_body);
 	Ok(CommandHandling::Continue)
 }
 
@@ -7359,6 +7375,7 @@ use std::{
 	cell::{OnceCell, RefCell},
 	error::Error,
 	fmt::Write as _,
+	io,
 	iter::Peekable,
 	str::Chars,
 	sync::LazyLock,
@@ -7370,7 +7387,7 @@ use fancy_regex::{
 use memchr::memmem;
 use regex::{
 	Regex as RustRegex,
-	bytes::{Captures as ByteCaptures, Regex as ByteRegex},
+	bytes::{Captures as ByteCaptures, Regex as ByteRegex, RegexBuilder as ByteRegexBuilder},
 };
 use regex_automata::{
 	Anchored, Input, MatchKind,
@@ -7596,42 +7613,54 @@ pub fn remove_escapes(pattern: &str) -> String {
 /// where glibc searches it a byte at a time: there the engines' first match
 /// can differ from GNU's longest, and a step of one byte after it would count
 /// matches GNU never reaches (`sed 's/x*\|a/-/4'` on `éa` changes nothing).
+/// The groups are read with a stack of their own, not by recursion, so a
+/// pattern of groups nested 100,000 deep does not overflow the stack.
 pub(crate) fn searched_by_byte(pattern: &str) -> bool {
 	if pattern.contains('|') {
 		return false;
 	}
-	byte_atoms(&mut pattern.chars().peekable())
-}
-
-/// Reads atoms up to the end of the pattern or the `)` that closes their
-/// group, and answers whether glibc searches each of them a byte at a time.
-fn byte_atoms(chars: &mut Peekable<Chars<'_>>) -> bool {
+	let mut chars = pattern.chars().peekable();
+	// For each group open: whether the atoms before it are searched a byte at
+	// a time, and whether the group reads without case (`(?i:`).
+	let mut outer = Vec::new();
+	// Whether the atoms read so far in the innermost group are.
 	let mut by_byte = true;
-	while let Some(c) = chars.next() {
-		let atom = match c {
-			')' => break,
-			'\\' => !matches!(chars.next(), Some('w' | 'W' | 's' | 'S' | 'b' | 'B' | '<' | '>')),
-			'[' => plain_bracket(chars),
-			'(' => {
+	loop {
+		let atom = match chars.next() {
+			// The end of the pattern ends each group open; a `)` the innermost.
+			None | Some(')') => {
+				let Some((outer_by_byte, icase)) = outer.pop() else {
+					return by_byte;
+				};
+				// A group with its own repetition keeps the whole-character step;
+				// one repeated zero times is dropped below, as glibc drops it.
+				let repeated = matches!(chars.peek(), Some('*' | '+' | '?' | '{'));
+				let group = by_byte && !icase && !repeated;
+				by_byte = outer_by_byte;
+				group
+			},
+			Some('\\') => !matches!(chars.next(), Some('w' | 'W' | 's' | 'S' | 'b' | 'B' | '<' | '>')),
+			Some('[') => plain_bracket(&mut chars),
+			Some('(') => {
 				let mut icase = false;
-				let mut flags_only = false;
 				if chars.next_if_eq(&'?').is_some() {
 					while let Some(flag) = chars.next_if(|&flag| flag != ')' && flag != ':') {
 						icase |= flag == 'i';
 					}
-					flags_only = chars.next() == Some(')');
+					if chars.next() == Some(')') {
+						// Flags alone, which apply to no atom of their own.
+						by_byte &= !icase || zero_count_follows(&chars);
+						continue;
+					}
 				}
-				let group = flags_only || byte_atoms(chars);
-				// A group with its own repetition keeps the whole-character step;
-				// one repeated zero times is dropped below, as glibc drops it.
-				let repeated = !flags_only && matches!(chars.peek(), Some('*' | '+' | '?' | '{'));
-				group && !icase && !repeated
+				outer.push((by_byte, icase));
+				by_byte = true;
+				continue;
 			},
-			_ => true,
+			Some(_) => true,
 		};
-		by_byte &= atom || zero_count_follows(chars);
+		by_byte &= atom || zero_count_follows(&chars);
 	}
-	by_byte
 }
 
 /// Whether the bracket expression whose `[` is already read lists ASCII
@@ -7736,7 +7765,7 @@ impl Longest {
 	/// The engine of `pattern`, spelled for `regex::bytes`, or `None` where
 	/// it cannot be built.
 	fn new(pattern: &str) -> Option<Box<Self>> {
-		let syntax = syntax::Config::new().utf8(false);
+		let syntax = syntax::Config::new().utf8(false).nest_limit(NEST_LIMIT);
 		let nfa = thompson::Config::new().utf8(false);
 		let dfa = DFA::builder()
 			.syntax(syntax)
@@ -7844,6 +7873,27 @@ pub fn ensure_dotall(pattern: &str) -> String {
 	}
 }
 
+/// The deepest nesting a pattern may have, as the regex crate counts it. GNU
+/// sed reads a pattern of groups nested 3,000 deep.
+const NEST_LIMIT: u32 = 4096;
+
+/// Run `compile`, which recurses once for each level a pattern nests: on this
+/// thread for a pattern too short to nest deeper than the regex crate's default
+/// limit of 250, else on a thread whose stack holds `NEST_LIMIT` levels.
+fn compile_nested<T: Send>(pattern: &str, compile: impl FnOnce() -> T + Send) -> io::Result<T> {
+	const SHALLOW_LEN: usize = 250;
+	const STACK_PER_LEVEL: usize = 16 * 1024;
+	if pattern.len() <= SHALLOW_LEN {
+		return Ok(compile());
+	}
+	std::thread::scope(|scope| {
+		let compiler = std::thread::Builder::new()
+			.stack_size(NEST_LIMIT as usize * STACK_PER_LEVEL)
+			.spawn_scoped(scope, compile)?;
+		Ok(compiler.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+	})
+}
+
 impl Regex {
 	/// [`Regex::with_step`] with the step `pattern` itself takes: the tests
 	/// build their regexes so.
@@ -7861,8 +7911,11 @@ impl Regex {
 			Ok(Self::Fancy(FancyRegex::new(&ensure_dotall(pattern))?, inside_chars))
 		} else if NEEDS_RE.is_match(pattern) {
 			let spelled = spell_bytes(&ensure_dotall(pattern)).into_owned();
-			let regex = ByteRegex::new(&spelled)?;
-			Ok(Self::Byte(regex, by_byte, Longest::new(&spelled)))
+			let (regex, longest) = compile_nested(&spelled, || {
+				let regex = ByteRegexBuilder::new(&spelled).nest_limit(NEST_LIMIT).build();
+				(regex, Longest::new(&spelled))
+			})?;
+			Ok(Self::Byte(regex?, by_byte, longest))
 		} else {
 			Ok(Self::Literal(LiteralMatcher::new(&remove_escapes(pattern))))
 		}
