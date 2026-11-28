@@ -4790,8 +4790,12 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 			Err(error) => {
 				had_error = true;
 				if !opts.no_messages {
-					let _ =
-						writeln!(host.stderr, "grep: {}: {error}", operand.display());
+					let _ = writeln!(
+						host.stderr,
+						"grep: {}: {}",
+						operand.display(),
+						crate::host::strip_errno(&error)
+					);
 				}
 			},
 		}
