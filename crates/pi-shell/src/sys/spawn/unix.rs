@@ -626,8 +626,10 @@ fn job_terminal(place: Place, pgroup: PgroupSpec) -> io::Result<Option<RawFd>> {
 
 /// Make `pgid` the foreground group of terminal `tty` (zsh `attachtty`),
 /// with `SIGTTOU` blocked: the caller may itself be in a background group
-/// by now (the shell after its job took the terminal). Async-signal-safe:
-/// the forked child calls it before it execs.
+/// by now (the shell after its job took the terminal). The mask goes back
+/// through `crate::sys::restore_mask`, which keeps a block of glibc's
+/// signals 32 and 33. Async-signal-safe: the forked child calls it before
+/// it execs.
 fn attach_tty(tty: RawFd, pgid: i32) {
 	// SAFETY: sigset_t is plain data; the calls only read and write the sets
 	// passed, and tcsetpgrp takes no pointers.
@@ -638,7 +640,7 @@ fn attach_tty(tty: RawFd, pgid: i32) {
 		libc::sigaddset(&raw mut ttou, libc::SIGTTOU);
 		libc::pthread_sigmask(libc::SIG_BLOCK, &raw const ttou, &raw mut old);
 		libc::tcsetpgrp(tty, pgid);
-		libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut());
+		crate::sys::restore_mask(&old);
 	}
 }
 
@@ -1853,8 +1855,9 @@ fn fork_redirs(
 	// prepared above, without allocating, and ends in `execve` or `_exit`.
 	let pid = unsafe { libc::fork() };
 	if pid != 0 {
-		// SAFETY: restores the mask saved above.
-		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut()) };
+		// Restores the mask saved above, a block of glibc's signals 32 and
+		// 33 included (`restore_mask`).
+		crate::sys::restore_mask(&old);
 	}
 	if pid < 0 {
 		return Err(io::Error::last_os_error());

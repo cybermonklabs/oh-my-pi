@@ -1343,7 +1343,8 @@ where
 pub(crate) const LEAVE_AFTER: Duration = Duration::from_secs(1);
 
 /// Blocks every signal but [`SignalsBlocked::FAULTS`] in the calling thread
-/// until dropped, which restores the mask it found.
+/// until dropped, which restores the mask it found, a block of glibc's
+/// signals 32 and 33 included ([`restore_mask`]).
 struct SignalsBlocked(libc::sigset_t);
 
 impl SignalsBlocked {
@@ -1367,16 +1368,45 @@ impl SignalsBlocked {
 			}
 			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const blocked, &raw mut old);
 		}
+		// `old` is the kernel's answer, glibc's signals 32 and 33 included:
+		// glibc leaves them out only of a set it sets.
 		Self(old)
 	}
 }
 
 impl Drop for SignalsBlocked {
 	fn drop(&mut self) {
-		// SAFETY: the mask `new` read back from this thread.
+		restore_mask(&self.0);
+	}
+}
+
+/// Put back `old`, the mask `pthread_sigmask` read from the calling thread.
+/// On Linux with the system call on the kernel's 64-signal set, the first
+/// word of `old`: glibc's `pthread_sigmask` leaves its internal signals 32
+/// and 33 out of a set it sets, so it would drop a block of them the thread
+/// had (one made with the system call). The twin of
+/// `pi_shell::sys::restore_mask`, which this crate cannot call: pi-shell
+/// depends on it.
+fn restore_mask(old: &libc::sigset_t) {
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	{
+		const _: () = assert!(size_of::<libc::sigset_t>() >= size_of::<u64>());
+		// SAFETY: `old` is an initialized set at least as large as the
+		// kernel's, which the kernel only reads; no old set is wanted.
 		unsafe {
-			libc::pthread_sigmask(libc::SIG_SETMASK, &raw const self.0, std::ptr::null_mut());
-		}
+			libc::syscall(
+				libc::SYS_rt_sigprocmask,
+				libc::SIG_SETMASK,
+				std::ptr::from_ref(old).cast::<u64>(),
+				std::ptr::null_mut::<u64>(),
+				size_of::<u64>(),
+			)
+		};
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
+	{
+		// SAFETY: `old` is the mask pthread_sigmask gave this thread.
+		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
 	}
 }
 

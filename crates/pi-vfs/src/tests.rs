@@ -1966,3 +1966,48 @@ fn a_fifo_opens_helper_thread_runs_with_the_callers_signals_blocked() {
 	assert!(open_ones.is_empty(), "signals open on the helper: {open_ones:?}");
 	assert!(blocked_faults.is_empty(), "fault signals blocked on the helper: {blocked_faults:?}");
 }
+
+/// Failure mode: starting a FIFO open's helper thread puts the calling
+/// thread's mask back through glibc's `pthread_sigmask`, which leaves glibc's
+/// own signals 32 and 33 out of a set it sets: a thread that blocks them with
+/// the system call has them unblocked once the open has started.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn starting_a_fifo_open_keeps_the_callers_block_on_signals_32_and_33() {
+	/// `rt_sigprocmask(how, set)` on the calling thread with the kernel's
+	/// 64-signal set (`pthread_sigmask` leaves glibc's own signals out); the
+	/// mask before the call. A null `set` only reads.
+	fn kernel_mask(how: libc::c_int, set: Option<u64>) -> u64 {
+		let mut old = 0u64;
+		let set = set.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+		// SAFETY: `set` is null or a valid set, `old` is writable, and the
+		// size is the kernel's.
+		let rc = unsafe {
+			libc::syscall(libc::SYS_rt_sigprocmask, how, set, &raw mut old, size_of::<u64>())
+		};
+		assert_eq!(rc, 0, "rt_sigprocmask: {}", std::io::Error::last_os_error());
+		old
+	}
+	/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
+	const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
+	let dir = TempDir::new("fifo-mask-32-33");
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	let meta = std::fs::metadata(&fifo).unwrap();
+	let (held, after) = std::thread::spawn(move || {
+		kernel_mask(libc::SIG_BLOCK, Some(GLIBC_SIGNALS));
+		let held = kernel_mask(libc::SIG_BLOCK, None);
+		assert_eq!(held & GLIBC_SIGNALS, GLIBC_SIGNALS, "the raw block took");
+		// The helper gives up at once: only the mask around its start counts.
+		let open = FifoOpen::start(&fifo, &meta, false, false, false, |_, _| {
+			Err::<std::fs::File, _>(std::io::Error::from(std::io::ErrorKind::Unsupported))
+		});
+		drop(open);
+		(held, kernel_mask(libc::SIG_BLOCK, None))
+	})
+	.join()
+	.unwrap();
+	assert_eq!(after, held, "the calling thread's mask {held:#x} became {after:#x}");
+}
