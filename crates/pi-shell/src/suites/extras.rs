@@ -475,7 +475,8 @@ async fn a_builtins_refused_exec_is_not_retried() {
 			ran.stderr
 		);
 		assert_eq!(too_long_reports(&ran.stderr), 1, "{command}: {}", ran.stderr);
-		assert!(!ran.stderr.contains("could not be run"), "{command}: {}", ran.stderr);
+		let own = |line: &str| line.starts_with("xargs:") || line.starts_with("find:");
+		assert!(!ran.stderr.lines().any(own), "{command}: {}", ran.stderr);
 	}
 }
 
@@ -769,8 +770,7 @@ fn shell_reports(stderr: &str, program: &str, said: &str) -> usize {
 /// Runs `xargs -t -n1 PROGRAM < words` in `dir` ([`cannot_run_dir`]) for a
 /// program no lookup finds runnable, and asserts that xargs tries the first
 /// line only, stops, and exits `status`, with the one line `said` and
-/// nothing else: the text and status of xargs at 9058ab9d, which this PR
-/// keeps (only a line too long changed).
+/// nothing else, as GNU's xargs does.
 #[cfg(target_os = "linux")]
 async fn assert_xargs_cannot_run(dir: &Path, program: &str, status: i32, said: &str) {
 	let ran = run(&mut session_in(dir, &[]), &format!("xargs -t -n1 {program} < words")).await;
@@ -798,16 +798,15 @@ async fn xargs_stops_with_127_for_a_command_it_cannot_find() {
 
 /// A file the lookup finds but none may run: no execute bit, a directory,
 /// or a script whose `#!` interpreter cannot be executed (`execve` fails
-/// with `EACCES`): 126 and `xargs: Command could not be run: permission
-/// denied`, and xargs stops, as at 9058ab9d (not `xargs: NAME: Permission
-/// denied`).
+/// with `EACCES`): 126 and `xargs: NAME: Permission denied`, as GNU's xargs
+/// reports it, and xargs stops.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_stops_with_126_for_a_command_it_may_not_run() {
 	let dir = cannot_run_dir();
-	let said = "xargs: Command could not be run: permission denied";
 	for program in ["./noexec", "./d", "./ia"] {
-		assert_xargs_cannot_run(dir.path(), program, 126, said).await;
+		let said = format!("xargs: {program}: Permission denied");
+		assert_xargs_cannot_run(dir.path(), program, 126, &said).await;
 	}
 }
 
