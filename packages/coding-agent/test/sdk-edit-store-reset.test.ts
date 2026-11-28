@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -26,7 +27,7 @@ describe("sdk edit-store session reset", () => {
 		} catch {}
 	});
 
-	it("clears the tool-side hashline store on /new so stale tags stop resolving (#13370)", async () => {
+	async function createSession(): Promise<AgentSession> {
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const modelRegistry = new ModelRegistry(authStorage);
@@ -65,7 +66,11 @@ describe("sdk edit-store session reset", () => {
 			enableMCP: false,
 			enableLsp: false,
 		});
-		session = result.session;
+		return result.session;
+	}
+
+	it("clears the tool-side hashline store on /new so stale tags stop resolving (#13370)", async () => {
+		session = await createSession();
 
 		// Record a tag exactly the way the read tool does: through the TOOL
 		// session's store (the sdk-built host context), not the AgentSession's
@@ -82,4 +87,26 @@ describe("sdk edit-store session reset", () => {
 		// so the stale tag can't be presented as "issued in this session".
 		expect(toolStore.byHashText("/tmp/omp-13370/a.rs", tag)).toBeNull();
 	});
+
+	it("dispose clears a session's edit stores", async () => {
+		// Regression: a parked subagent's disposed session keeps both edit stores
+		// full — up to 64 MiB of native snapshots each — until a garbage
+		// collection that their small JS wrappers never trigger.
+		session = await createSession();
+		const file = path.join(tempDir.path(), "a.rs");
+		// The read tool snapshots into the tool session's store; `@file`
+		// mentions snapshot into the AgentSession's own.
+		const toolSession: ToolSession = Reflect.get(session.getToolByName("read") ?? {}, "session");
+		const toolStore = getEditStore(toolSession);
+		const sessionStore = getEditStore(session);
+		toolStore.recordSnapshot(file, "read through the tool\n", undefined);
+		sessionStore.recordSnapshot(file, "mentioned in a prompt\n", undefined);
+		expect(toolStore.headText(file)).toBe("read through the tool\n");
+		expect(sessionStore.headText(file)).toBe("mentioned in a prompt\n");
+
+		await session.dispose();
+
+		expect(toolStore.headText(file)).toBeNull();
+		expect(sessionStore.headText(file)).toBeNull();
+	}, 30_000);
 });
