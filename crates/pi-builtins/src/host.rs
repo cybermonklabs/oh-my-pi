@@ -1060,6 +1060,44 @@ mod umask_tests {
 		assert_eq!(mask, super::umask_without_fork(), "the read and the clone route disagree");
 	}
 
+	/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
+	const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
+
+	/// Change the calling thread's mask by `how` with `set` through the system
+	/// call, which takes glibc's signals 32 and 33 too (`pthread_sigmask`
+	/// leaves them out); the mask it had, as the kernel holds it. `SIG_BLOCK`
+	/// with an empty set only reads it.
+	fn raw_mask(how: libc::c_int, set: u64) -> u64 {
+		let mut old = 0u64;
+		// SAFETY: the kernel's 64-signal sets, valid for the call.
+		let rc = unsafe {
+			libc::syscall(libc::SYS_rt_sigprocmask, how, &raw const set, &raw mut old, size_of::<u64>())
+		};
+		assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+		old
+	}
+
+	/// Failure mode: the clone read of the mask puts the thread's signal mask
+	/// back through glibc's `pthread_sigmask`, which leaves glibc's own
+	/// signals 32 and 33 out of a set it sets: a thread that blocked them with
+	/// the system call has them unblocked after the read. The test calls the
+	/// clone route itself, so it runs where `/proc/self/status` has a `Umask:`
+	/// line and `read_process_umask` would never clone.
+	#[test]
+	fn the_clone_read_keeps_the_threads_block_on_signals_32_and_33() {
+		let (held, read, after) = std::thread::spawn(|| {
+			raw_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
+			let held = raw_mask(libc::SIG_BLOCK, 0);
+			let read = super::umask_without_fork();
+			(held, read, raw_mask(libc::SIG_BLOCK, 0))
+		})
+		.join()
+		.unwrap();
+		assert_eq!(held & GLIBC_SIGNALS, GLIBC_SIGNALS, "the raw block took");
+		assert!(read.is_some(), "the clone route read no mask, so it put no mask back");
+		assert_eq!(after, held, "the thread's mask {held:#x} became {after:#x}");
+	}
+
 	use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 	/// This process's pid, for [`count_if_in_child`] to tell the clone child
