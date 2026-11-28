@@ -2661,6 +2661,11 @@ pub struct Invocation {
 	/// ([`Host::hand_up_too_long`]), prints nothing for it, and exits 126.
 	/// Zero until then; `None` when nobody asks.
 	pub too_long_to_caller: Option<Arc<AtomicI32>>,
+	/// Whether fd 1 and fd 2 are one open file (`2>&1`), so the extra writes
+	/// its output and diagnostics through one buffer, in call order: two
+	/// duplicates of one regular file or of one provider file cannot show
+	/// it. `false` unless the host sets it.
+	pub stdout_is_stderr: bool,
 }
 
 impl Invocation {
@@ -2688,14 +2693,27 @@ impl Invocation {
 			commands: None,
 			reported_error: None,
 			too_long_to_caller: None,
+			stdout_is_stderr: false,
 		}
 	}
 
 	/// Opens the descriptors as shareable [`OpenFile`]s; `default_name` stands
 	/// in for an empty [`Invocation::name`].
 	pub(crate) fn open(self, default_name: &str) -> Opened {
-		let Self { name, argv, env, cwd, stdio, fds, fs, cancel, commands, reported_error, too_long_to_caller } =
-			self;
+		let Self {
+			name,
+			argv,
+			env,
+			cwd,
+			stdio,
+			fds,
+			fs,
+			cancel,
+			commands,
+			reported_error,
+			too_long_to_caller,
+			stdout_is_stderr,
+		} = self;
 		Opened {
 			name: if name.is_empty() { default_name.to_string() } else { name },
 			argv,
@@ -2711,6 +2729,7 @@ impl Invocation {
 			commands,
 			reported_error,
 			too_long_to_caller,
+			stdout_is_stderr,
 		}
 	}
 }
@@ -2729,6 +2748,7 @@ pub(crate) struct Opened {
 	pub commands:       Option<Box<dyn CommandRunner>>,
 	pub reported_error: Option<Arc<AtomicBool>>,
 	pub too_long_to_caller: Option<Arc<AtomicI32>>,
+	pub stdout_is_stderr: bool,
 }
 
 impl Opened {
@@ -4203,6 +4223,59 @@ mod testing {
 		(code, read(output), read(error))
 	}
 
+	/// Runs the extra `argv` through [`run`](crate::extras::run) from `cwd`
+	/// with the environment `env` alone and one pipe on fd 1 and fd 2, as the
+	/// shell hands `cmd 2>&1 | …` its in-memory pipeline pipe: two provider
+	/// files onto one buffer, with
+	/// [`Invocation::stdout_is_stderr`](crate::extras::Invocation::stdout_is_stderr)
+	/// set. Returns the status and the bytes in the order they reached the
+	/// pipe.
+	pub(crate) async fn run_extra_into_one_pipe(
+		argv: &[&str],
+		cwd: &std::path::Path,
+		env: &[(&str, &str)],
+	) -> (i32, String) {
+		let pipe = Arc::new(Mutex::new(Vec::new()));
+		let end = || crate::extras::Fd::Vfs(pi_vfs::File::from_handle(PipeEnd(Arc::clone(&pipe))));
+		let mut invocation = crate::extras::Invocation::new(
+			argv.iter().map(ToString::to_string).collect(),
+			cwd.to_path_buf(),
+			pi_vfs::Fs::native(),
+		);
+		invocation.env =
+			env.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect();
+		invocation.stdio = [crate::extras::Fd::Closed, end(), end()];
+		invocation.stdout_is_stderr = true;
+		let code = crate::extras::run(invocation).await;
+		let bytes = pipe.lock().clone();
+		(code, String::from_utf8_lossy_owned(bytes))
+	}
+
+	/// The write end of an in-memory pipe as a provider file: every write
+	/// appends to the buffer it shares with the other ends.
+	#[derive(Debug)]
+	struct PipeEnd(Arc<Mutex<Vec<u8>>>);
+
+	#[async_trait::async_trait]
+	impl pi_vfs::FileHandle for PipeEnd {
+		async fn read(&self, _buf: &mut [u8]) -> io::Result<usize> {
+			Ok(0)
+		}
+
+		async fn write(&self, buf: &[u8]) -> io::Result<usize> {
+			self.0.lock().extend_from_slice(buf);
+			Ok(buf.len())
+		}
+
+		async fn seek(&self, _pos: io::SeekFrom) -> io::Result<u64> {
+			Err(io::Error::other("unseekable"))
+		}
+
+		async fn metadata(&self) -> io::Result<pi_vfs::Metadata> {
+			Err(io::Error::other("no metadata"))
+		}
+	}
+
 	/// A `sh -c` script that prints an `@ N` line for its N arguments, then
 	/// each of them on a line of its own.
 	#[cfg(target_os = "linux")]
@@ -4748,6 +4821,38 @@ mod testing {
 
 			drop((reader, reader2));
 		}
+
+		/// Failure mode: `cat p nosuch p >f 2>&1` wrote both copies of `p` and
+		/// then the diagnostic, where GNU cat writes them in call order: the
+		/// shell hands fd 1 and fd 2 their own duplicates of `f`, which no
+		/// `Destination` tells from two opens, so each got its own buffer.
+		#[cfg(feature = "util.cat")]
+		#[tokio::test(flavor = "multi_thread")]
+		async fn stdout_and_stderr_into_one_regular_file_keep_call_order() {
+			use std::io::{Read, Seek};
+
+			use crate::extras::{Fd, Invocation};
+
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join("p"), "a\n").unwrap();
+			let mut file = tempfile::tempfile().unwrap();
+			let mut invocation = Invocation::new(
+				["cat", "p", "nosuch", "p"].map(String::from).to_vec(),
+				dir.path().to_path_buf(),
+				pi_vfs::Fs::native(),
+			);
+			invocation.stdio =
+				[Fd::Closed, Fd::File(file.try_clone().unwrap()), Fd::File(file.try_clone().unwrap())];
+			invocation.stdout_is_stderr = true;
+
+			let code = crate::extras::run(invocation).await;
+
+			let mut written = String::new();
+			file.rewind().unwrap();
+			file.read_to_string(&mut written).unwrap();
+			let gnu = "a\ncat: nosuch: No such file or directory\na\n";
+			assert_eq!((code, written.as_str()), (1, gnu));
+		}
 	}
 
 	#[cfg(unix)]
@@ -5121,7 +5226,7 @@ pub(crate) use testing::hook_at;
 pub(crate) use testing::SwapTree;
 #[cfg(test)]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
-pub(crate) use testing::{run_extra_bytes, run_extra_with};
+pub(crate) use testing::{run_extra_bytes, run_extra_into_one_pipe, run_extra_with};
 #[cfg(all(test, unix))]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::{Refused, Refusing, on_path};
