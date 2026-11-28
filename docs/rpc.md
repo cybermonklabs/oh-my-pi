@@ -968,7 +968,9 @@ Each command replaces the whole filter state: omitting `messageUpdates` resets i
 `isTerminal: false` means a continuation or possible async delivery remains.
 `awaitingAsyncWork: true` identifies a non-terminal end whose only possible
 resume is a background-job result; cancelled or suppressed delivery may mean
-no follow-up run occurs. The optional fields keep older frames terminal-compatible
+no follow-up run occurs. If a scheduled continuation is dropped or an async
+wait ends without a wake, the session can publish a second, terminal `agent_end`
+for the same loop. The optional fields keep older frames terminal-compatible
 when `isTerminal` is absent. Use `yielded` for a prompt's yield and
 `session_settled` for quiescence, rather than assuming every non-terminal end
 guarantees another turn.
