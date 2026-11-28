@@ -3094,6 +3094,7 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, Early> {
 		cancel: token,
 		reported_error,
 		too_long_to_caller,
+		stdout_is_stderr,
 		..
 	} = invocation;
 	let (stdin, stdout, stderr_file) = match (or_null(stdin), or_null(stdout), or_null(stderr_file)) {
@@ -3135,7 +3136,8 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, Early> {
 	// An async utility's writers never touch a descriptor: they append to
 	// memory-backed `AsyncOut`s that the host drains asynchronously.
 	let mut async_out = None;
-	let (merged_out, stderr) = if stdout_destination.shares_with(&stderr_destination) {
+	let merged = stdout_is_stderr || stdout_destination.shares_with(&stderr_destination);
+	let (merged_out, stderr) = if merged {
 		if async_io {
 			let out = async_out_for(
 				stderr_file,
@@ -3302,7 +3304,8 @@ impl ProcContext {
 		};
 		let (stdout, stderr) = match &invocation.stdio {
 			[_, Some(stdout), Some(stderr)]
-				if Destination::of(stdout).shares_with(&Destination::of(stderr)) =>
+				if invocation.stdout_is_stderr
+					|| Destination::of(stdout).shares_with(&Destination::of(stderr)) =>
 			{
 				let merged = out(stderr, GuardedStream::Stdout);
 				(Some(merged.clone()), Some(merged))
