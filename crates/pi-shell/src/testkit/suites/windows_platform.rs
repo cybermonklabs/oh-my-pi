@@ -134,3 +134,18 @@ fn async_commands_list_traps_set_between_them() {
 	let bash = "( trap -p ) & wait; trap 'echo t' TERM; ( trap -p ) & wait; echo done";
 	assert_eq!(run_on(ModeId::Bash, Platform::Windows, bash), "trap -- 'echo t' SIGTERM\ndone\n");
 }
+
+/// bash's asynchronous commands forked before and after the shell set a
+/// trap both ignore `INT`, on a Windows engine as on Linux: a `kill -INT` of
+/// itself does nothing in either.
+/// [`async_commands_list_traps_set_between_them`] reads only what `trap -p`
+/// lists, which is the same whether `INT` is ignored or not.
+#[test]
+fn async_commands_forked_before_and_after_a_trap_ignore_int() {
+	let src = "( kill -INT $BASHPID; echo a1 ) & wait; trap 'echo t' TERM; ( kill -INT $BASHPID; \
+	           echo a2 ) & wait; echo done";
+	for platform in [Platform::Windows, Platform::Linux] {
+		let windows = platform == Platform::Windows;
+		assert_eq!(run_on(ModeId::Bash, platform, src), "a1\na2\ndone\n", "windows={windows}");
+	}
+}
