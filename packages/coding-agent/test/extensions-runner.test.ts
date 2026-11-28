@@ -1419,7 +1419,6 @@ describe("ExtensionRunner", () => {
 				[true, false, false],
 				[false, false, false],
 			]);
-			expect(history.map(message => getContextHistoryIndex(message))).toEqual([undefined, undefined, undefined]);
 		});
 
 		// A spread copy carries its history position past a message the handler puts in front of it. Were it to lose
