@@ -10494,4 +10494,30 @@ mod tests {
 			assert_eq!(capture.err(), "", "{args:?}");
 		}
 	}
+
+	#[test]
+	fn a_line_that_is_not_utf8_passes_through() {
+		// GNU sed 4.9 writes the byte a numeric escape from 0x80 up names, in a
+		// pattern and in a replacement; a run of such escapes that is UTF-8 is
+		// the character it encodes. In a UTF-8 locale a byte of a line that is
+		// not UTF-8 is no character, and `.` passes it by.
+		let dir = tempfile::tempdir().unwrap();
+		let input = &b"caf\xe9 foo\nx\xc3(y foo\nplain foo bar\ncafe\nf\xe9o\n"[..];
+		for (locale, script, file, expected) in [
+			("C", r"s/\xe9/e/g", input, &b"cafe foo\nx\xc3(y foo\nplain foo bar\ncafe\nfeo\n"[..]),
+			("C.UTF-8", r"s/\xe9/e/g", input, b"cafe foo\nx\xc3(y foo\nplain foo bar\ncafe\nfeo\n"),
+			("C", r"s/(/\xe9/", input, b"caf\xe9 foo\nx\xc3\xe9y foo\nplain foo bar\ncafe\nf\xe9o\n"),
+			("C.UTF-8", r"s/\xe9/&&/", input, b"caf\xe9\xe9 foo\nx\xc3(y foo\nplain foo bar\ncafe\nf\xe9\xe9o\n"),
+			("C.UTF-8", r"s/\xc3\xa9/E/", "café\n".as_bytes(), b"cafE\n"),
+			("C.UTF-8", r"s/(/\xc3\xa9/", b"x(\n", "xé\n".as_bytes()),
+			("C.UTF-8", "s/f.o/Y/g", b"foo \xc3( caf\xe9 foo\nplain foo\nf\xe9o\n", b"Y \xc3( caf\xe9 Y\nplain Y\nf\xe9o\n"),
+		] {
+			std::fs::write(dir.path().join("in"), file).unwrap();
+			let (mut host, capture) = Host::for_test("sed", "", dir.path());
+			host.set_test_var("LC_ALL", locale);
+			let status = Sed { matches: test_matches(&[script, "in"]) }.run(&mut host);
+			assert_eq!(status, 0, "{locale} {script}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected, "{locale} {script}");
+		}
+	}
 }
