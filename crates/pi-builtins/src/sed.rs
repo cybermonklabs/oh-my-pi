@@ -11661,4 +11661,80 @@ mod tests {
 			);
 		}
 	}
+
+	/// GNU sed 4.9's answers, the same in the C and C.UTF-8 locales. Under `M`
+	/// a negated bracket expression holds no newline, and -z searches an `M`
+	/// regex in each NUL-ended record on its own: no match holds a NUL, `^`
+	/// and `$` match at a record's ends, and `.` and `[^x]` match no newline.
+	/// `M` after an address regex, alone or with `I`, sets the same flag; no
+	/// flag follows an empty regex, and under --posix `I` and `M` there are
+	/// commands. Failure modes: `[^...]` matched the newline under `M`, `M`
+	/// after an address was refused as an unknown command, and `I` was read
+	/// after an empty regex and under --posix.
+	#[test]
+	fn a_negated_bracket_holds_no_newline_under_m() {
+		for (args, stdin, expected) in [
+			// Each NUL-ended record on its own under -z.
+			(&["-z", "N;s/[^x]*/X/Mg"][..], "a\nb\0c\nd\0", "X\nX\0X\nX\0"),
+			(&["-z", "N;s/^/X/Mg"], "a\nb\0c\nd\0", "Xa\nb\0Xc\nd\0"),
+			(&["-z", "N;s/$/X/Mg"], "a\nb\0c\nd\0", "a\nbX\0c\ndX\0"),
+			(&["-z", "N;s/b.c/X/M"], "a\nb\0c\nd\0", "a\nb\0c\nd\0"),
+			// `^` after the NUL: the match starts in the second record.
+			(&["-z", "N;s/^[^#]*=/Y/M"], "x\0k=v\0", "x\0Yv\0"),
+			// A bracket that stops at the NUL still reaches `^` or `$` there.
+			(&["-z", "N;/^[^#]*=/M!d"], "x\0k=v\0", "x\0k=v\0"),
+			(&["-z", "N;/=[^#]*$/M!d"], "k=v\0x\0", "k=v\0x\0"),
+			// The longest of `^` and `b` in each record.
+			(&["-z", r"N;s/\(^\|b\)/[&]/Mg"], "a\0b\0", "[]a\0[b]\0"),
+			(&["-Ez", "N;s/(^|b)/[&]/Mg"], "a\0b\0", "[]a\0[b]\0"),
+			// No newline in a negated bracket expression under `M`.
+			(&["N;s/[^[:alpha:]]/X/Mg"], "a1\n2b\n", "aX\nXb\n"),
+			(&["N;N;s/[^x]*$/X/M"], "a\nb\nc\n", "X\nb\nc\n"),
+			(&["N;s/[^a]/X/Mg"], "ab\nba\n", "aX\nXa\n"),
+			(&["N;s/[^a]/X/IMg"], "aB\nba\n", "aX\nXa\n"),
+			(&["N;s/[^x]*/X/M2"], "ab\ncd\n", "ab\nX\n"),
+			(&["-E", "N;s/[^x]+/X/Mg"], "ab\ncd\n", "X\nX\n"),
+			(&["N;s/a[^x]b/X/M"], "a\nb\n", "a\nb\n"),
+			(&["N;s/[^]x]/Y/Mg"], "a\nb\n", "Y\nY\n"),
+			(&["-n", "N;/a[^x]b/Mp"], "a\nb\n", ""),
+			// Without `M` the newline is a member, and under it `\W` and
+			// `[^\n]` read as before.
+			(&["N;s/a[^x]b/X/"], "a\nb\n", "X\n"),
+			(&["N;s/[^a]/X/g"], "ab\nba\n", "aXXXa\n"),
+			(&[r"N;s/[^\n]/X/Mg"], "ab\ncd\n", "XX\nXX\n"),
+			(&[r"N;s/\W/X/Mg"], "a b\nc\n", "aXbXc\n"),
+			(&["N;s/a.b/X/M"], "a\nb\n", "a\nb\n"),
+			// `M` after an address regex: `^` and `$` match beside a newline.
+			(&["-n", "N;/a$/Mp"], "a\nb\n", "a\nb\n"),
+			(&["-n", "N;/a$/p"], "a\nb\n", ""),
+			(&["-n", "N;/^b/IMp"], "a\nB\n", "a\nB\n"),
+			(&["-n", "N;/^b/MIp"], "a\nB\n", "a\nB\n"),
+			(&["-n", "N;/^b/I Mp"], "a\nB\n", "a\nB\n"),
+			(&["-n", "N;/^b/ Mp"], "a\nb\n", "a\nb\n"),
+			(&["-n", "N;/^b/MMp"], "a\nb\n", "a\nb\n"),
+			(&["-n", "N;/^b/M!p"], "a\nb\n", ""),
+			(&["-n", "N;/^b/M{p;}"], "a\nb\n", "a\nb\n"),
+			(&["-n", r"N;\,^b,Mp"], "a\nb\n", "a\nb\n"),
+			(&["-En", "N;/^b|^c/Mp"], "a\nb\n", "a\nb\n"),
+			(&["-n", "/^b/M,$p"], "a\nb\nc\n", "b\nc\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
+			assert_eq!(
+				(code, capture.out().as_str()),
+				(0, expected),
+				"{args:?}: {}",
+				capture.err()
+			);
+		}
+		for (args, message) in [
+			(&["-n", "/a/p;//Mp"][..], "char 8: cannot specify modifiers on empty regexp"),
+			(&["-n", "/a/p;//Ip"], "char 8: cannot specify modifiers on empty regexp"),
+			(&["-n", "--posix", "N;/^b/Mp"], "char 7: unknown command: `M'"),
+			(&["-n", "--posix", "N;/^b/Ip"], "char 7: unknown command: `I'"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, "a\nb\n", "/");
+			let err = format!("sed: -e expression #1, {message}\n");
+			assert_eq!((code, capture.out().as_str(), capture.err()), (1, "", err), "{args:?}");
+		}
+	}
 }
