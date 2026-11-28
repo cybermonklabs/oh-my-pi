@@ -54,7 +54,8 @@ pub(crate) enum RangeCase {
 	/// and by glibc with each range read by its upper-cased ends: a plain
 	/// list holds what both readings hold, so `[@-aa-Z]` holds no `_`, and a
 	/// negated one leaves out what either holds, so `[^a-Z]` holds no letter.
-	/// A list that holds such a range and a member outside ASCII is refused.
+	/// A list that holds such a range and a member or a range end outside ASCII
+	/// is refused.
 	Filtered,
 	/// glibc's reading in the C locale: as `Folded`, in ASCII's case rules.
 	/// GNU's dfa leaves a bracket that holds an equivalence class or a
@@ -507,7 +508,7 @@ fn push_bracket_expression(
 		if c == ']' {
 			// Under `Filtered`, a list that holds a range that runs backwards
 			// is written whole as its ASCII members, so one that also holds a
-			// member outside ASCII is refused.
+			// member or a range end outside ASCII is refused.
 			if let Some(list) = filtered && list.backward {
 				if list.outside_ascii {
 					return Err(BreError::InvalidCharacterRange);
@@ -723,7 +724,7 @@ struct FilteredList {
 	ends: u128,
 	/// Whether a range runs backwards as written.
 	backward: bool,
-	/// Whether a member is outside ASCII.
+	/// Whether a member or a range end is outside ASCII.
 	outside_ascii: bool,
 }
 
@@ -798,7 +799,9 @@ fn class_holds(name: &str, c: u8) -> bool {
 /// the translation leaves unescaped, and an unescaped `-` in it joins a range.
 /// `ı` is written outside a list that is not negated, `(?:[Ii]|ı)`, so that
 /// sed's single-byte engine, which reads a line that is not UTF-8, takes its
-/// two bytes together and never one alone.
+/// two bytes together and never one alone. An escape is copied as written,
+/// with the braced argument of an escaped letter, so a `\p{Alphabetic}` that
+/// an earlier step wrote stays as it is.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 pub(crate) fn fold_dotless_i(pattern: Cow<'_, str>, fold: bool) -> Cow<'_, str> {
 	if !fold || !pattern.contains(['[', 'I', 'i', DOTLESS_I]) {
@@ -808,9 +811,9 @@ pub(crate) fn fold_dotless_i(pattern: Cow<'_, str>, fold: bool) -> Cow<'_, str> 
 	let mut chars = pattern.chars().peekable();
 	while let Some(c) = chars.next() {
 		match c {
-			'\\' => {
-				written.push(c);
-				written.extend(chars.next());
+			'\\' => match chars.next() {
+				Some(escaped) => push_escape(&mut written, escaped, &mut chars),
+				None => written.push(c),
 			},
 			'[' => {
 				if !push_bracket_folding_dotless_i(&mut written, &mut chars) {
@@ -835,6 +838,25 @@ const CASES_OF_I: &str = "Ii\u{131}";
 /// [`CASES_OF_I`] with `ı` outside the list.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 const CASES_OF_I_APART: &str = "(?:[Ii]|\u{131})";
+
+/// Appends, as written, the escape of `escaped`, whose `\` and character
+/// `chars` has passed, with the braced argument the `regex` crate reads after
+/// an escaped letter, as in `\p{Alphabetic}` or `\x{131}`: its letters are no
+/// members to fold.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+fn push_escape(written: &mut String, escaped: char, chars: &mut Peekable<Chars<'_>>) {
+	written.push('\\');
+	written.push(escaped);
+	if escaped.is_ascii_alphabetic() && chars.next_if_eq(&'{').is_some() {
+		written.push('{');
+		for c in chars.by_ref() {
+			written.push(c);
+			if c == '}' {
+				break;
+			}
+		}
+	}
+}
 
 /// Appends the rest of a translated bracket expression whose `[` `chars` has
 /// passed, as [`fold_dotless_i`] reads it, and tells whether a `]` closed it.
@@ -879,6 +901,13 @@ fn push_bracket_folding_dotless_i(written: &mut String, chars: &mut Peekable<Cha
 				continue;
 			},
 			'\\' => match chars.next() {
+				// A class escape, such as `\s` or `\p{Alphabetic}`, stays as
+				// written: the translation escapes no letter it means as a
+				// member, so `[^\s\S]` keeps its backslashes.
+				Some(escaped) if escaped.is_ascii_alphabetic() => {
+					push_escape(written, escaped, chars);
+					continue;
+				},
 				Some(escaped) => escaped,
 				None => return false,
 			},
@@ -1369,6 +1398,26 @@ mod tests {
 				Err(BreError::RepetitionOperandMissing),
 				"{pattern}"
 			);
+		}
+	}
+
+	/// The dotless-`ı` fold copies an escape as written: an escaped letter with
+	/// the braced argument the `regex` crate reads after it, inside a list or
+	/// outside, so the letters of `\p{Alphabetic}` are no `i` to fold, and a
+	/// class escape such as `\s` keeps its backslash. Regressed: the fold read
+	/// `\p{Alphabetic}` as the literal `p{Alphabetic}` with its `i`s folded, and
+	/// wrote `[^\s\S]` as `[^sS]`.
+	#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+	#[test]
+	fn the_dotless_i_fold_copies_escapes_as_written() {
+		for (pattern, folded) in [
+			(r"\p{Alphabetic}i", "\\p{Alphabetic}(?:[Ii]|\u{131})"),
+			(r"[\p{Alphabetic}]", r"[\p{Alphabetic}]"),
+			(r"[^\P{Alphabetic}I]", "[^\\P{Alphabetic}IIi\u{131}]"),
+			(r"[^\s\S]", r"[^\s\S]"),
+			(r"\b{start}i\w{2}", "\\b{start}(?:[Ii]|\u{131})\\w{2}"),
+		] {
+			assert_eq!(fold_dotless_i(Cow::Borrowed(pattern), true), folded, "{pattern}");
 		}
 	}
 }

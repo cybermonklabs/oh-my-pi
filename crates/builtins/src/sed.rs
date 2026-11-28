@@ -9291,8 +9291,8 @@ const USAGE: &str = "sed [OPTION]... [script] [file]...";
 // path, and exit-code mapping live in the crate-level `run` wrapper.
 fn sed_main(matches: &ArgMatches, host: &mut Host) -> SedResult<()> {
 	let (scripts, files) = get_scripts_files(matches)?;
-	let mut context = build_context(matches, host.paths());
-	context.utf8 = crate::locale::ctype_is_utf8(host);
+	let utf8 = crate::locale::ctype_is_utf8(host);
+	let mut context = build_context(matches, host.paths(), utf8);
 
 	let executable = compiler::compile_with_stdin(scripts, &mut context, host.stdin.file().clone())?;
 	process_all_files(executable, files, &mut context, host)?;
@@ -9492,8 +9492,9 @@ fn get_scripts_files(matches: &ArgMatches) -> SedResult<(Vec<ScriptValue>, Vec<P
 	Ok((scripts, files))
 }
 
-// Parse CLI flag arguments and return a ProcessingContext struct based on them
-fn build_context(matches: &ArgMatches, paths: &ShellPaths) -> ProcessingContext {
+// Parse CLI flag arguments and return a ProcessingContext struct based on them,
+// for a shell whose `LC_CTYPE` is a UTF-8 locale where `utf8` says so
+fn build_context(matches: &ArgMatches, paths: &ShellPaths, utf8: bool) -> ProcessingContext {
 	ProcessingContext {
 		all_output_files: matches.get_flag("all-output-files"),
 		debug:            matches.get_flag("debug"),
@@ -9513,7 +9514,7 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths) -> ProcessingContext 
 		paths:            paths.clone(),
 
 		// Other context
-		utf8:                 false,
+		utf8,
 		script_end:           String::new(),
 		input_name:           PathBuf::from("-"),
 		line_number:          0,
@@ -9660,7 +9661,7 @@ mod tests {
 	#[test]
 	fn test_defaults() {
 		let matches = test_matches(&[]);
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(!ctx.all_output_files);
 		assert!(!ctx.debug);
@@ -9695,7 +9696,7 @@ mod tests {
 			"-z",
 		]);
 
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(ctx.all_output_files);
 		assert!(ctx.debug);
@@ -9715,7 +9716,7 @@ mod tests {
 	#[test]
 	fn test_multiple_same_arguments() {
 		let matches = test_matches(&["-E", "-r"]);
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(ctx.regex_extended);
 	}
@@ -9723,7 +9724,7 @@ mod tests {
 	#[test]
 	fn test_in_place_with_suffix() {
 		let matches = test_matches(&["-i.bak"]);
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(ctx.in_place);
 		assert_eq!(ctx.in_place_suffix, Some(".bak".to_string()));
@@ -9734,7 +9735,7 @@ mod tests {
 		// clap accepts `-Ei` as `-E -i`, so the BSD empty suffix must be
 		// removed from this valid GNU flag cluster as well.
 		let matches = test_matches(&["-Ei", "", "s/x/y/", "file.txt"]);
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(ctx.regex_extended);
 		assert!(ctx.in_place);
@@ -9764,8 +9765,8 @@ mod tests {
 		let matches_default = test_matches(&[]);
 		let matches_custom = test_matches(&["-l", "120"]);
 
-		let ctx_default = build_context(&matches_default, &ShellPaths::default());
-		let ctx_custom = build_context(&matches_custom, &ShellPaths::default());
+		let ctx_default = build_context(&matches_default, &ShellPaths::default(), false);
+		let ctx_custom = build_context(&matches_custom, &ShellPaths::default(), false);
 
 		assert_eq!(ctx_default.length, 70);
 		assert_eq!(ctx_custom.length, 120);
@@ -10439,6 +10440,20 @@ mod tests {
 		assert_eq!((code, capture.out().as_str()), (0, "b\n"), "{}", capture.err());
 	}
 
+	/// A known difference from GNU sed 4.9, which reads this list: in the C
+	/// locale `printf '_\n' | sed 's/[é@-aa-Z]/x/I'` prints `_`. `I` there reads
+	/// a list that holds a range that runs backwards whole, and writes it as
+	/// its ASCII members, so a list that also holds a member outside ASCII is
+	/// refused with `Invalid range end`, as it was before that reading. A change
+	/// that reads such a list as GNU does turns this row into GNU's answer.
+	#[test]
+	fn the_i_flag_refuses_a_backward_range_beside_a_member_outside_ascii() {
+		let (mut host, capture) = Host::for_test("sed", b"_\n", "/");
+		host.set_test_var("LC_ALL", "C");
+		let status = Sed { matches: test_matches(&["s/[é@-aa-Z]/x/I"]) }.run(&mut host);
+		assert_eq!((status, capture.stdout().as_slice()), (1, &b""[..]), "{}", capture.err());
+	}
+
 	/// GNU sed 4.9's answers, measured in C.UTF-8 and in C. With `I` glibc
 	/// checks a range against the upper case of its ends, in the locale's
 	/// rules, so `[Z-a]` runs backwards. In a UTF-8 locale a character is in
@@ -10451,10 +10466,8 @@ mod tests {
 	/// `[@-aa-Z]` no `_`, and a negated one leaves out what either reading
 	/// holds, so `[^a-Z]` leaves out the letters; on an address with `M` the
 	/// first reading alone decides, and `[^a-Z]` leaves out only the newline.
-	/// Such a list that also holds a member outside ASCII is refused here,
-	/// where GNU takes it: `[é@-aa-Z]`. A bracket that holds an equivalence
-	/// class or a collating symbol reads each range by its upper-cased ends,
-	/// so `[[.a.]-Z]` holds `b`.
+	/// A bracket that holds an equivalence class or a collating symbol reads
+	/// each range by its upper-cased ends, so `[[.a.]-Z]` holds `b`.
 	/// Regressed: `[a-Z]` was refused, `[Z-a]` was taken, and `[A-z]` replaced
 	/// `_` in a UTF-8 locale.
 	#[test]
@@ -10500,7 +10513,6 @@ mod tests {
 			("C", &["s/[@-aa-Z]/x/I"], b"_\n", (0, b"_\n")),
 			("C", &["s/[^a-~a-Z]/x/I"], b"_\n", (0, b"_\n")),
 			("C", &["s/[[:digit:]a-ZA-z]/x/I"], b"_\n", (0, b"_\n")),
-			("C", &["s/[é@-aa-Z]/x/I"], b"_\n", (1, b"")),
 			("C", &["s/[[.a.]-Z]/x/I"], b"b\n", (0, b"x\n")),
 			("C", &["-n", "/[[=a=]a-Z]/IMp"], b"b\n", (0, b"b\n")),
 			("C", &["s/[a-Z]/x/I"], b"b\xff\n", (0, b"b\xff\n")),
