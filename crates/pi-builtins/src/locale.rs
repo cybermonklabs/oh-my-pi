@@ -164,6 +164,89 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 	codeset_is_utf8(name)
 }
 
+/// How the bytes read where the shell's `LC_CTYPE` is known to make each byte
+/// a character ([`single_byte_locale`]).
+pub(crate) enum SingleByte {
+	/// The word characters are ASCII's, `[0-9A-Za-z_]`: C and POSIX by name,
+	/// no locale named, or a byte locale none of whose bytes outside ASCII is a
+	/// letter or a digit.
+	Ascii,
+	/// The word characters of a byte locale libc loads, as GNU grep reads them
+	/// for `-w`: each byte `isalnum_l` takes for one, and `_`. Some byte
+	/// outside ASCII is one (`é` in ISO-8859-1).
+	Words(Box<[bool; 256]>),
+}
+
+/// How the bytes read where the shell's `LC_CTYPE` is known to make each byte
+/// a character: no locale named, C or POSIX by name, or a locale this
+/// process's libc loads with `MB_CUR_MAX` 1 (ISO-8859-1). `None` for UTF-8 and
+/// the multibyte locales (GB18030, EUC-JP, EUC-KR, Big5, Shift JIS), and for a
+/// locale nothing could be asked about.
+pub(crate) fn single_byte_locale(host: &Host) -> Option<SingleByte> {
+	let Some(name) = shell_locale(host, "LC_CTYPE") else {
+		return Some(SingleByte::Ascii);
+	};
+	if matches!(name, "C" | "POSIX") {
+		return Some(SingleByte::Ascii);
+	}
+	byte_locale_words(host, name)
+}
+
+/// What this process's libc makes of `name` for `LC_CTYPE`, where it loads
+/// with `MB_CUR_MAX` 1. libc loads a locale as a command the shell starts
+/// would only where the shell's locale environment is this process's own, with
+/// no relative entry in it, and a name with a `;` in it is no one locale's. In
+/// those cases, and where the load fails, nothing is known and the answer is
+/// `None`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn byte_locale_words(host: &Host, name: &str) -> Option<SingleByte> {
+	unsafe extern "C" {
+		// The libc crate binds neither `MB_CUR_MAX` nor the function behind it,
+		// nor `isalnum_l`.
+		fn __ctype_get_mb_cur_max() -> libc::size_t;
+		fn isalnum_l(c: libc::c_int, locale: libc::locale_t) -> libc::c_int;
+	}
+	let shell: LocaleEnv =
+		LOCALE_ENV_VARS.map(|var| host.var(var).filter(|value| !value.is_empty()).map(std::ffi::OsString::from));
+	let ours: LocaleEnv = LOCALE_ENV_VARS.map(|var| std::env::var_os(var).filter(|value| !value.is_empty()));
+	if reads_as_a_composite(name) || shell != ours || needs_working_directory(&ours) {
+		return None;
+	}
+	let name = std::ffi::CString::new(name).ok()?;
+	// SAFETY: `name` is a valid NUL-terminated string; a non-null result is a
+	// fresh locale object, which `uselocale` makes this thread's only while
+	// `MB_CUR_MAX` is read, puts the previous one back, and is freed here.
+	let words = unsafe {
+		let handle = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
+		if handle.is_null() {
+			return None;
+		}
+		let previous = libc::uselocale(handle);
+		let one = !previous.is_null() && __ctype_get_mb_cur_max() <= 1;
+		if !previous.is_null() {
+			libc::uselocale(previous);
+		}
+		let words = one.then(|| {
+			let mut words = Box::new([false; 256]);
+			for byte in 0..=u8::MAX {
+				words[usize::from(byte)] = byte == b'_' || isalnum_l(libc::c_int::from(byte), handle) != 0;
+			}
+			words
+		});
+		libc::freelocale(handle);
+		words?
+	};
+	let ascii: [bool; 256] =
+		std::array::from_fn(|byte| matches!(byte as u8, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_'));
+	Some(if *words == ascii { SingleByte::Ascii } else { SingleByte::Words(words) })
+}
+
+/// Where the C library gives no `MB_CUR_MAX` of a locale, nothing can be asked.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn byte_locale_words(_host: &Host, _name: &str) -> Option<SingleByte> {
+	None
+}
+
 /// Whether a codeset libc named is UTF-8, in either of its spellings.
 #[cfg(unix)]
 fn is_utf8_charset(codeset: &str) -> bool {
