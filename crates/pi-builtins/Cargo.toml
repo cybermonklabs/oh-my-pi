@@ -86,8 +86,8 @@ regex = "1.11"
 # `grep -o`'s longest match at each position (`MatchKind::All`), and `grep`'s
 # word edges on a line that is not UTF-8 (a Thompson NFA).
 regex-automata = "0.4"
-# `grep`: the word characters of the `regex` crate, for a line that is not
-# UTF-8.
+# `grep`: the `regex` crate's syntax tree, for pattern bytes that are not
+# UTF-8, and its word characters, for a line that is not UTF-8.
 regex-syntax = "0.8"
 rustc-hash = "2.1.1"
 self_cell = "1.0.4"
