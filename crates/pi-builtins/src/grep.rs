@@ -749,13 +749,14 @@ fn normalize_context_args(argv: Vec<OsString>) -> Vec<OsString> {
 /// match the text `(a)\1` rather than the bytes the user typed. The literal
 /// fallback must reproduce the user's pattern, which is what it did before the
 /// translation step existed. Returns the patterns that compiled instead of
-/// `patterns` when any fell back. A pattern the engine refuses only as bigger
-/// than its size limit falls back too where `too_big` is
-/// [`TooBig::Literal`].
+/// `patterns` when any fell back. `utf8` is the locale's, as for
+/// [`for_locale`]. A pattern the engine refuses only as bigger than its size
+/// limit falls back too where `too_big` is [`TooBig::Literal`].
 fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 	builder: &RegexMatcherBuilder,
 	patterns: &[P],
 	fallbacks: &[F],
+	utf8: bool,
 	too_big: TooBig,
 ) -> Result<(RegexMatcher, Option<Vec<String>>), String> {
 	debug_assert_eq!(patterns.len(), fallbacks.len());
@@ -774,7 +775,7 @@ fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 			match builder.build(pattern) {
 				Ok(_) => Ok(pattern.to_owned()),
 				Err(error) if refused(&error) => Err(error.to_string()),
-				Err(_) => Ok(regex::escape(fallback.as_ref())),
+				Err(_) => Ok(for_locale(regex::escape(fallback.as_ref()).into(), utf8).into_owned()),
 			}
 		})
 		.collect::<Result<_, _>>()?;
@@ -820,6 +821,34 @@ fn utf8_alpha_builder(builder: &RegexMatcherBuilder) -> RegexMatcherBuilder {
 	bounded
 }
 
+/// `pattern`, written in the `regex` crate's syntax, for a matcher built with
+/// Unicode on where `utf8`, else off. With Unicode off (the C locale, where
+/// each byte is a character) each character outside ASCII is written as the
+/// `\x` escapes of its UTF-8 bytes, which the `regex` crate then reads as
+/// those bytes: `é*` repeats its last byte and `[é]` holds either byte, as GNU
+/// grep reads them. A character after a backslash is left for the `regex`
+/// crate to refuse, as before.
+fn for_locale(pattern: std::borrow::Cow<'_, str>, utf8: bool) -> std::borrow::Cow<'_, str> {
+	use std::fmt::Write as _;
+
+	if utf8 || pattern.is_ascii() {
+		return pattern;
+	}
+	let mut written = String::with_capacity(pattern.len() * 4);
+	let mut escaped = false;
+	for c in pattern.chars() {
+		if c.is_ascii() || escaped {
+			written.push(c);
+		} else {
+			for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+				let _ = write!(written, r"\x{byte:02X}");
+			}
+		}
+		escaped = c == '\\' && !escaped;
+	}
+	std::borrow::Cow::Owned(written)
+}
+
 /// Compile all patterns using the last-selected matcher mode, and the regex
 /// that extends the matches `-o` prints; see [`build_longest`].
 fn build_matcher(
@@ -830,14 +859,18 @@ fn build_matcher(
 	ignore_case: bool,
 	prints_matches: bool,
 ) -> Result<(Engine, Option<meta::Regex>), String> {
+	// Outside a UTF-8 locale (the C locale) each byte is a character, as GNU
+	// grep reads it: `.` and a bracket expression match one byte, and the
+	// classes, word edges and case folding are ASCII.
+	let utf8 = crate::locale::ctype_is_utf8(host);
 	if mode == MatchMode::Perl {
 		let mut builder = PcreMatcherBuilder::new();
 		builder
 			.caseless(ignore_case)
 			.word(cli.word && !cli.line_regexp)
 			.whole_line(cli.line_regexp)
-			.utf(true)
-			.ucp(true)
+			.utf(utf8)
+			.ucp(utf8)
 			.jit_if_available(pcre2_jit_enabled(host.var("OMP_PCRE2_JIT")));
 		return builder
 			.build_many(patterns)
@@ -852,17 +885,22 @@ fn build_matcher(
 	let mut builder = RegexMatcherBuilder::new();
 	builder
 		.case_insensitive(ignore_case && !patterns.is_empty())
+		.unicode(utf8)
 		.word(cli.word && !cli.line_regexp)
 		.whole_line(cli.line_regexp);
 	if cli.null_data {
 		builder.line_terminator(Some(b'\0'));
 	}
 	if mode == MatchMode::Fixed {
-		let escaped: Vec<String> = patterns.iter().map(|pattern| regex::escape(pattern)).collect();
+		let escaped: Vec<String> = patterns
+			.iter()
+			.map(|pattern| for_locale(regex::escape(pattern).into(), utf8).into_owned())
+			.collect();
 		return builder
 			.build_many(&escaped)
 			.map(|matcher| {
-				(Engine::Rust(matcher), build_longest(prints_matches, &escaped, cli, ignore_case))
+				let longest = build_longest(prints_matches, &escaped, cli, ignore_case, utf8);
+				(Engine::Rust(matcher), longest)
 			})
 			.map_err(|error| error.to_string());
 	}
@@ -871,8 +909,7 @@ fn build_matcher(
 	// of the search (`-e` and `-f`) build with them together within
 	// `UTF8_ALPHA_SIZE_LIMIT`; elsewhere every pattern is built as before,
 	// with the ASCII class.
-	let utf8 = patterns.iter().any(|pattern| pattern.contains("[:alpha:]"))
-		&& crate::locale::ctype_is_utf8(host);
+	let letters = utf8 && patterns.iter().any(|pattern| pattern.contains("[:alpha:]"));
 	if mode == MatchMode::Default {
 		// BRE is a distinct dialect, not ERE with different escaping: `\+` is
 		// the operator and a bare `+` is a literal. Translating through the
@@ -894,25 +931,27 @@ fn build_matcher(
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
 				)
+				.map(|ere| for_locale(ere.into(), utf8).into_owned())
 			})
 			.collect::<Result<_, _>>()
 			.map_err(|e: bre::BreError| e.message().to_owned())?;
-		if utf8 {
-			let letters: Vec<String> =
+		if letters {
+			let with_letters: Vec<String> =
 				translated.iter().map(|ere| alpha_by_locale(ere.into()).into_owned()).collect();
 			let bounded = utf8_alpha_builder(&builder);
 			if let Ok((matcher, sanitized)) =
-				build_default_matcher(&bounded, &letters, patterns, TooBig::Refused)
+				build_default_matcher(&bounded, &with_letters, patterns, utf8, TooBig::Refused)
 			{
-				let compiled = sanitized.as_deref().unwrap_or(&letters);
-				let longest = build_longest(prints_matches, compiled, cli, ignore_case);
+				let compiled = sanitized.as_deref().unwrap_or(&with_letters);
+				let longest = build_longest(prints_matches, compiled, cli, ignore_case, utf8);
 				return Ok((Engine::Rust(matcher), longest));
 			}
 		}
 		let (matcher, sanitized) =
-			build_default_matcher(&builder, &translated, patterns, TooBig::Literal)?;
+			build_default_matcher(&builder, &translated, patterns, utf8, TooBig::Literal)?;
 		let compiled = sanitized.as_deref().unwrap_or(&translated);
-		return Ok((Engine::Rust(matcher), build_longest(prints_matches, compiled, cli, ignore_case)));
+		let longest = build_longest(prints_matches, compiled, cli, ignore_case, utf8);
+		return Ok((Engine::Rust(matcher), longest));
 	}
 
 	// The `regex` crate reads an ERE's repetition otherwise than GNU grep: it
@@ -922,15 +961,15 @@ fn build_matcher(
 		.iter()
 		.map(|pattern| {
 			bre::check_brackets(pattern, ignore_case)?;
-			bre::ere_to_rust(pattern)
+			bre::ere_to_rust(pattern).map(|ere| for_locale(ere, utf8))
 		})
 		.collect::<Result<Vec<_>, _>>()
 		.map_err(|e: bre::BreError| e.message().to_owned())?;
-	if utf8 {
-		let letters: Vec<_> =
+	if letters {
+		let with_letters: Vec<_> =
 			patterns.iter().map(|ere| alpha_by_locale((&**ere).into())).collect();
-		if let Ok(matcher) = utf8_alpha_builder(&builder).build_many(&letters) {
-			let longest = build_longest(prints_matches, &letters, cli, ignore_case);
+		if let Ok(matcher) = utf8_alpha_builder(&builder).build_many(&with_letters) {
+			let longest = build_longest(prints_matches, &with_letters, cli, ignore_case, utf8);
 			return Ok((Engine::Rust(matcher), longest));
 		}
 	}
@@ -938,7 +977,8 @@ fn build_matcher(
 	builder
 		.build_many(&patterns)
 		.map(|matcher| {
-			(Engine::Rust(matcher), build_longest(prints_matches, &patterns, cli, ignore_case))
+			let longest = build_longest(prints_matches, &patterns, cli, ignore_case, utf8);
+			(Engine::Rust(matcher), longest)
 		})
 		.map_err(|error| error.to_string())
 }
@@ -947,16 +987,17 @@ fn build_matcher(
 /// starts where it does, as GNU grep prints it: the engine takes the first
 /// pattern, and the first alternative, that matches at a position. It is the
 /// alternation of the `patterns` the engine compiled, read as the engine reads
-/// them, under [`MatchKind::All`], so that a search anchored at a match's
-/// start ends at the last match there. `None` where `-o` prints no match
-/// (`!prints_matches`) or no match can be longer than the engine's: under
-/// `-x`, for one pattern with no alternative and no repetition, or when it
-/// does not compile.
+/// them (with Unicode where `utf8`), under [`MatchKind::All`], so that a
+/// search anchored at a match's start ends at the last match there. `None`
+/// where `-o` prints no match (`!prints_matches`) or no match can be longer
+/// than the engine's: under `-x`, for one pattern with no alternative and no
+/// repetition, or when it does not compile.
 fn build_longest<P: AsRef<str>>(
 	prints_matches: bool,
 	patterns: &[P],
 	cli: &GrepArgs,
 	ignore_case: bool,
+	utf8: bool,
 ) -> Option<meta::Regex> {
 	if !prints_matches
 		|| cli.line_regexp
@@ -981,7 +1022,7 @@ fn build_longest<P: AsRef<str>>(
 		meta::Regex::config().match_kind(MatchKind::All).auto_prefilter(false).utf8_empty(false);
 	meta::Regex::builder()
 		.configure(config)
-		.syntax(syntax::Config::new().case_insensitive(ignore_case).utf8(false))
+		.syntax(syntax::Config::new().case_insensitive(ignore_case).unicode(utf8).utf8(false))
 		.build(&pattern)
 		.ok()
 }
