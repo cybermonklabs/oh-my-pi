@@ -110,6 +110,8 @@ export function sumSubagentTreeCost(args: {
 	refs: readonly AgentRef[];
 	observers: SessionObserverRegistry;
 	rootSessionFile: string | undefined;
+	/** Id of the main session whose tree is summed. */
+	rootSessionId?: string;
 	sessionCosts: WeakMap<object, AgentCostSnapshot>;
 }): number {
 	const { observers, rootSessionFile, sessionCosts } = args;

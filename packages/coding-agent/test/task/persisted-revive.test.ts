@@ -50,6 +50,7 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { resolveEffectiveSubagentPolicy } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/run-record";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -64,6 +65,8 @@ import { createSessionDefaults } from "../helpers/session-defaults";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 
 const tempDirs: TempDir[] = [];
+/** Session id of the live root session the revives join. */
+const ROOT_SESSION_ID = "root-session";
 
 /** Matches `DEFAULT_SPAWN_AGENT` — the agent an unqualified `task` spawn resolves to. */
 const TASK_AGENT: AgentDefinition = {
@@ -255,6 +258,7 @@ function createFactory(cwd: string, eventBus?: EventBus, owner: ReviveOwnerOptio
 		sessionManager: {
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
+			getSessionId: () => ROOT_SESSION_ID,
 		},
 		get sessionFile() {
 			return path.join(cwd, "parent.jsonl");
@@ -321,6 +325,33 @@ describe("persisted subagent revival", () => {
 		expect(onError).toHaveBeenCalledTimes(1);
 		expect(emit).toHaveBeenCalledWith({ type: "session_start" });
 	});
+
+	it("hands a cold-revived agent the live root session, which its spawns join", async () => {
+		// Regression: a subagent revived from its transcript passes on no main session, so a subagent it spawns leaves
+		// the status line's subagent cost of the session it belongs to.
+		const cwd = makeTempDir("@pi-revive-root-session-");
+		const sessionFile = await createPersistedSession(cwd);
+		MCPManager.setInstance(fakeMcpManager(() => []));
+		const create = vi
+			.spyOn(sdkModule, "createAgentSession")
+			.mockImplementation(async () => ({ session: createRevivedSession([]).session }) as CreateAgentSessionResult);
+
+		const ref = createRef(sessionFile);
+		const reviver = await createFactory(cwd)(ref);
+		if (!reviver) throw new Error("Expected a persisted reviver");
+		await reviver(ref);
+
+		const revived = create.mock.calls[0]?.[0];
+		expect(revived?.rootSessionId).toBe(ROOT_SESSION_ID);
+		// The revived session's task tool passes that root on to its spawns.
+		expect(
+			spawnRootSessionId({
+				taskDepth: revived?.taskDepth,
+				getSessionId: () => "revived-session",
+				getRootSessionId: () => revived?.rootSessionId,
+			}),
+		).toBe(ROOT_SESSION_ID);
+	}, 15_000);
 
 	it("loads only extensions allowed by the live owner's root policy", async () => {
 		const cwd = makeTempDir("@pi-revive-owner-roots-");
@@ -1348,7 +1379,11 @@ describe("persisted subagent revival", () => {
 			const ref = { ...createRef(sessionFile), parentId: parent };
 			const factory = createPersistedSubagentReviverFactory({
 				session: {
-					sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+					sessionManager: {
+						getCwd: () => cwd,
+						getArtifactManager: () => undefined,
+						getSessionId: () => "root-session",
+					},
 					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 					getSessionAgents: () => [],
 					model: rootModel,

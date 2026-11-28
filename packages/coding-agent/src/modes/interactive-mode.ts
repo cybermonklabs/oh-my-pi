@@ -148,6 +148,7 @@ import { AgentRegistry, agentAncestors, MAIN_AGENT_ID } from "../registry/agent-
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentCostSnapshot } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
 import { sumSubagentTreeCost } from "./agent-hub-runtime";
+import { bindObserverRowsToParks } from "./observer-park-binding";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
@@ -4912,11 +4913,19 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#agentRegistrySubscriptionTarget !== registry) {
 			this.#agentRegistryUnsubscribe?.();
 			this.#agentRegistrySubscriptionTarget = registry;
-			this.#agentRegistryUnsubscribe = registry.onChange(() => {
+			const unsubscribe = registry.onChange(() => {
 				// Restoring a roster emits one event per agent. Rebuild the badge and
 				// lists once per burst through the observer scheduler.
 				this.#scheduleObserverUiSync("progress");
 			});
+			// A parked or removed agent's observer row leaves, after the todo reconcile its run's end scheduled.
+			const unbindParks = bindObserverRowsToParks(registry, this.#observerRegistry, () =>
+				this.#flushPendingObserverUiSync(),
+			);
+			this.#agentRegistryUnsubscribe = () => {
+				unsubscribe();
+				unbindParks();
+			};
 		}
 		const agentIds = getRunningSubagentBadgeAgentIds(registry);
 		this.#runningSubagentCount = agentIds.length;
@@ -4932,6 +4941,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				refs: AgentRegistry.global().list(),
 				observers: this.#observerRegistry,
 				rootSessionFile,
+				rootSessionId: this.sessionManager.getSessionId(),
 				sessionCosts: this.#subagentSessionCosts,
 			});
 		}
@@ -5352,6 +5362,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#flushObserverUiSync();
 		}, SUBAGENT_OBSERVER_UI_COALESCE_MS);
 		this.#observerUiSyncTimer.unref?.();
+	}
+
+	/** Run a scheduled observer UI sync now, so the todo reconcile it owes reads the rows before one leaves. */
+	#flushPendingObserverUiSync(): void {
+		if (!this.#observerUiSyncTimer) return;
+		clearTimeout(this.#observerUiSyncTimer);
+		this.#observerUiSyncTimer = undefined;
+		this.#flushObserverUiSync();
 	}
 
 	#flushObserverUiSync(): void {

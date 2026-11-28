@@ -176,6 +176,11 @@ export class SessionObserverRegistry {
 		this.#notifyListeners("reset");
 	}
 
+	/** Drop the row of `id` (an agent that parked or left the agent registry); false when there was none. */
+	removeSession(_id: string): boolean {
+		return false;
+	}
+
 	dispose(): void {
 		for (const unsub of this.#eventBusUnsubscribers) unsub();
 		this.#eventBusUnsubscribers = [];

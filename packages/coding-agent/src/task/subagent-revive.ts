@@ -183,6 +183,8 @@ const SPEC_OPTION_SOURCES = {
 	awaitingAssignment: "live",
 	mcpTools: "live",
 	mcpToolScope: "live",
+	// The revive takes the main session the agent's registry record names.
+	rootSessionId: "live",
 	agentDir: "shared",
 	inheritedSessionAgents: "shared",
 	authStorage: "shared",

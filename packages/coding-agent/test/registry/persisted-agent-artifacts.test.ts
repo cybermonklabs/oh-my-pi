@@ -1,7 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 function transcript(): string {
@@ -44,4 +46,50 @@ describe("persisted agent isolation artifacts", () => {
 			path.join(agentDir, "Worker.nested-10-vendor_tools.patch"),
 		]);
 	});
+});
+
+describe("a restored subagent's root session", () => {
+	it("counts the restored agent in the subagent tree cost of the session whose tree it was restored from", async () => {
+		// Regression: a subagent restored from disk leaves its session's status-line subagent cost when that total
+		// is taken by the session's id rather than its file (a run with no session file), or counts in another
+		// main session's total.
+		using tempDir = TempDir.createSync("@omp-artifacts-root-session-");
+		const dir = tempDir.path();
+		const rootFile = path.join(dir, "main.jsonl");
+		await Bun.write(
+			rootFile,
+			`${JSON.stringify({ type: "session", id: "root-session", timestamp: "2026-08-07T10:30:00.000Z" })}\n`,
+		);
+		const spent = JSON.stringify({
+			type: "message",
+			id: "a1",
+			parentId: "si",
+			timestamp: "2026-08-07T10:35:00.000Z",
+			message: {
+				role: "assistant",
+				content: [],
+				provider: "anthropic",
+				model: "claude-sonnet-5",
+				stopReason: "stop",
+				usage: { input: 10, output: 20, totalTokens: 30, cost: { total: 0.5 } },
+			},
+		});
+		await Bun.write(path.join(dir, "main", "Worker.jsonl"), `${transcript()}\n${spent}\n`);
+
+		const registry = new AgentRegistry();
+		await registerPersistedSubagents(registry, rootFile);
+		expect(registry.get("Worker")?.history?.rootSessionId).toBe("root-session");
+
+		const total = (rootSessionFile: string | undefined, rootSessionId: string): number =>
+			sumSubagentTreeCost({
+				refs: registry.list(),
+				observers: new SessionObserverRegistry(),
+				rootSessionFile,
+				rootSessionId,
+				sessionCosts: new WeakMap(),
+			});
+		expect(total(rootFile, "root-session")).toBeCloseTo(0.5, 10);
+		expect(total(undefined, "root-session")).toBeCloseTo(0.5, 10);
+		expect(total(path.join(dir, "other.jsonl"), "other-session")).toBe(0);
+	}, 15_000);
 });

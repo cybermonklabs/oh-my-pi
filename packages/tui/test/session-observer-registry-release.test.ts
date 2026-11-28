@@ -7,10 +7,15 @@ import {
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "../src/overlays/session-observer-registry";
+import type { AgentProgress } from "../src/tools/task";
 import { becomesCollectible } from "./gc";
 
 const ID = "0-Indexer";
 const DESCRIPTION = "Index the repository";
+const MODEL = "anthropic/claude-sonnet-4-5";
+const TASK = `Index every source file.\n${"context line\n".repeat(4096)}`;
+const ASSIGNMENT = `Report each exported symbol.\n${"constraint line\n".repeat(4096)}`;
+const RECENT_TOOLS: AgentProgress["recentTools"] = [{ tool: "read", args: "src/index.ts", endMs: 1_000 }];
 
 /** An event bus with every listener per channel, so the registry's two subscriptions both receive each frame. */
 function createBus(): { bus: EventBusLike; emit: (channel: string, data: unknown) => void } {
@@ -36,54 +41,74 @@ function lifecycle(status: SubagentLifecyclePayload["status"]): SubagentLifecycl
 	return { id: ID, agent: "task", agentSource: "bundled", description: DESCRIPTION, status, index: 0 };
 }
 
+/** A progress frame of the subagent as the task executor sends it, with `progress` over its fields. */
+function progressFrame(progress: Partial<AgentProgress>): SubagentProgressPayload {
+	return {
+		index: 0,
+		agent: "task",
+		agentSource: "bundled",
+		task: TASK,
+		assignment: ASSIGNMENT,
+		progress: {
+			index: 0,
+			id: ID,
+			agent: "task",
+			agentSource: "bundled",
+			status: "running",
+			task: TASK,
+			assignment: ASSIGNMENT,
+			description: DESCRIPTION,
+			recentTools: [],
+			recentOutput: [],
+			toolCount: 0,
+			requests: 0,
+			tokens: 0,
+			cost: 0,
+			durationMs: 0,
+			...progress,
+		},
+	};
+}
+
 /**
  * Runs one subagent from start to completion through `emit`: a progress frame
- * whose `extractedToolData.yield` holds a large result, as the task executor
- * sends it. Returns only a weak reference to that result.
+ * whose `extractedToolData.yield` holds a large result and whose current tool
+ * call has arguments, as the task executor sends it. Returns only a weak
+ * reference to that result.
  */
 function runSubagentToCompletion(emit: (channel: string, data: unknown) => void): WeakRef<object> {
 	const yielded = {
 		summary: "indexed ".repeat(128 * 1024),
 		files: Array.from({ length: 4096 }, (_, line) => ({ path: `src/file-${line}.ts`, symbols: line })),
 	};
-	const task = `Index every source file.\n${"context line\n".repeat(4096)}`;
-	const assignment = `Report each exported symbol.\n${"constraint line\n".repeat(4096)}`;
 	emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
-	emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
-		index: 0,
-		agent: "task",
-		agentSource: "bundled",
-		task,
-		assignment,
-		progress: {
-			index: 0,
-			id: ID,
-			agent: "task",
-			agentSource: "bundled",
+	emit(
+		TASK_SUBAGENT_PROGRESS_CHANNEL,
+		progressFrame({
 			status: "completed",
-			task,
-			assignment,
-			description: DESCRIPTION,
-			recentTools: [],
-			recentOutput: [],
+			currentToolArgs: "src/index.ts",
+			recentTools: RECENT_TOOLS,
 			toolCount: 7,
 			requests: 3,
 			tokens: 12_000,
 			contextTokens: 9_000,
+			contextWindow: 200_000,
 			cost: 0.25,
 			durationMs: 4_000,
+			resolvedModel: MODEL,
 			extractedToolData: { yield: [yielded] },
-		},
-	} satisfies SubagentProgressPayload);
+		}),
+	);
 	emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("completed"));
 	return new WeakRef(yielded);
 }
 
 describe("SessionObserverRegistry after a subagent completes", () => {
-	it("releases the subagent's yield payload", async () => {
-		// Regression: the registry keeps every finished subagent's last progress
-		// frame, so each `yield` payload and nested task result stays in memory
-		// until the session switches, and every further subagent run adds more.
+	it("releases a finished run's yield data and keeps what the hub and viewer read", async () => {
+		// Regression: the registry kept every finished subagent's last progress frame, so each `yield` payload and
+		// nested task result stayed in memory until the session switched, and every further subagent run added more.
+		// The finished agent's hub row, Activity tab and transcript viewer stats must still show its task, model,
+		// context gauge, recent tools, tool count, time and cost.
 		const registry = new SessionObserverRegistry();
 		const { bus, emit } = createBus();
 		registry.subscribeToEventBus(bus, bus);
@@ -91,25 +116,59 @@ describe("SessionObserverRegistry after a subagent completes", () => {
 			const yielded = runSubagentToCompletion(emit);
 
 			expect(await becomesCollectible(yielded)).toBe(true);
-			// The release is not a dropped row: the finished agent stays listed.
-			expect(registry.getSession(ID)?.status).toBe("completed");
+			// The release is not a dropped row: the finished agent stays listed with what its readers show.
+			const entry = registry.getSession(ID);
+			expect(entry).toMatchObject({ status: "completed", label: DESCRIPTION, description: DESCRIPTION });
+			expect(entry?.progress).toMatchObject({
+				task: TASK,
+				assignment: ASSIGNMENT,
+				resolvedModel: MODEL,
+				contextTokens: 9_000,
+				contextWindow: 200_000,
+				recentTools: RECENT_TOOLS,
+				toolCount: 7,
+				durationMs: 4_000,
+				cost: 0.25,
+			});
+			expect(entry?.progress).not.toHaveProperty("extractedToolData");
+			expect(entry?.progress).not.toHaveProperty("currentToolArgs");
 		} finally {
 			registry.dispose();
 		}
 	}, 15_000);
 
-	it("keeps the subagent's status, label and progress counters", () => {
-		// Regression: the Agent Hub row of a finished subagent loses its status,
-		// label, tool count, time, cost or context gauge.
+	it("stores a late frame of the finished run without its run data, and the next turn's frames whole", () => {
+		// Regression: a progress frame that arrives after the run ended brings the run's yield data back into the
+		// row for the rest of the session; or the agent's next turn loses its live yield and nested task data.
 		const registry = new SessionObserverRegistry();
 		const { bus, emit } = createBus();
 		registry.subscribeToEventBus(bus, bus);
 		try {
 			runSubagentToCompletion(emit);
 
-			const entry = registry.getSession(ID);
-			expect(entry).toMatchObject({ status: "completed", label: DESCRIPTION, description: DESCRIPTION });
-			expect(entry?.progress).toMatchObject({ toolCount: 7, durationMs: 4_000, cost: 0.25, contextTokens: 9_000 });
+			emit(
+				TASK_SUBAGENT_PROGRESS_CHANNEL,
+				progressFrame({
+					status: "completed",
+					toolCount: 8,
+					currentToolArgs: "src/late.ts",
+					extractedToolData: { yield: [{ late: true }] },
+				}),
+			);
+			const late = registry.getSession(ID)?.progress;
+			expect(late?.toolCount).toBe(8);
+			expect(late).not.toHaveProperty("extractedToolData");
+			expect(late).not.toHaveProperty("currentToolArgs");
+
+			emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+			const nextTurn = { yield: [{ turn: 2 }] };
+			emit(
+				TASK_SUBAGENT_PROGRESS_CHANNEL,
+				progressFrame({ currentToolArgs: "src/next.ts", extractedToolData: nextTurn }),
+			);
+			const running = registry.getSession(ID)?.progress;
+			expect(running?.extractedToolData).toBe(nextTurn);
+			expect(running?.currentToolArgs).toBe("src/next.ts");
 		} finally {
 			registry.dispose();
 		}

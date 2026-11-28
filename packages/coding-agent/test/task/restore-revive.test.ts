@@ -179,6 +179,7 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 			getLeafId: () => null,
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
+			getSessionId: () => "root-session",
 		},
 		asyncJobManager: manager,
 		settings,

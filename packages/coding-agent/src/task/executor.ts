@@ -172,6 +172,7 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "./types";
 import { seanceIsolationOptions } from "./seance-policy";
+import { recordRunSummary } from "./run-record";
 import type { PreparedSeanceSession } from "./seance";
 import {
 	type AgentProgress,
@@ -623,6 +624,13 @@ export interface ExecutorOptions {
 	 * passes its own `getAgentId()`).
 	 */
 	parentAgentId?: string;
+	/**
+	 * Id of the main session whose subagent tree this spawn joins: the spawning session's own when it is the main
+	 * one, else the root it was spawned under. Recorded on the agent's registry record (`history.rootSessionId`), where
+	 * the status line's subagent cost finds it, and handed to its session for its own spawns. Absent: nothing is
+	 * recorded, and the agent's transcript places it.
+	 */
+	rootSessionId?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
 	/**
@@ -3075,6 +3083,8 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		: undefined;
 	progress.status = wasAborted ? "aborted" : exitCode === 0 ? "completed" : "failed";
 	monitor.scheduleProgress(true);
+	// The row this run's frames fed leaves when the agent parks: its record keeps what the row showed.
+	recordRunSummary(AgentRegistry.global(), id, progress);
 
 	// Emit lifecycle end event after finalization so yield status is reflected
 	const settledPayload = {

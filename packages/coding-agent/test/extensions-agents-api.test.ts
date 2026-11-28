@@ -678,7 +678,7 @@ describe("ExtensionAPI agents", () => {
 		const childId = path.basename(childFile, ".jsonl");
 
 		const parentSessionStub = {
-			sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+			sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "root-session" },
 			get sessionFile() {
 				return parentFile;
 			},
@@ -892,7 +892,7 @@ describe("ExtensionAPI agents", () => {
 		const cId = path.basename(cFile, ".jsonl");
 
 		const topSessionStub = {
-			sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+			sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "root-session" },
 			get sessionFile() {
 				return topFile;
 			},

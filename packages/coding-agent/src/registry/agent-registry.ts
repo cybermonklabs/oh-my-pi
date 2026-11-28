@@ -51,6 +51,10 @@ export interface AgentRunLifecycle {
 
 /** Historical identity and telemetry that remain available after the live session is disposed. */
 export interface AgentHistorySummary {
+	/** The spawn's description, cut to one line (never the task text), as the agent's last run left it. */
+	description?: string;
+	/** Id of the main session whose subagent tree this agent belongs to, recorded at spawn or restore. */
+	rootSessionId?: string;
 	agent?: string;
 	modelRole?: string;
 	resolvedModel?: string;
