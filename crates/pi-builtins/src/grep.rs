@@ -1403,6 +1403,56 @@ fn perl_ascii_digits(pattern: &str, utf8: bool) -> std::borrow::Cow<'_, str> {
 	if utf8 { format!("(?aD){pattern}").into() } else { pattern.into() }
 }
 
+/// What GNU grep 3.11 prints for a `-P` pattern that PCRE2 refuses: PCRE2's
+/// own message, without the offset `grep-pcre2` writes before it. The builder
+/// closes each pattern in a group, so where `pattern` ends in a `\` or a `\c`
+/// that escapes nothing, PCRE2 takes the group's `)` for the escaped character
+/// and finds the group or a bracket expression unclosed; GNU grep says the
+/// escape is at the pattern's end: `-P '\'` gives `\ at end of pattern`.
+fn perl_error(pattern: Option<&[u8]>, error: &grep_pcre2::Error) -> String {
+	let text = error.to_string();
+	let message = text
+		.strip_prefix("PCRE2: error compiling pattern")
+		.and_then(|rest| {
+			let rest = rest
+				.strip_prefix(" at offset ")
+				.map_or(rest, |rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()));
+			rest.strip_prefix(": ")
+		})
+		.unwrap_or(&text);
+	if matches!(message, "missing closing parenthesis" | "missing terminating ] for character class")
+		&& let Some(escape) = pattern.and_then(escape_at_end)
+	{
+		return format!("{escape} at end of pattern");
+	}
+	message.to_owned()
+}
+
+/// The escape that ends `pattern`, a `-P` pattern, with nothing after it to
+/// escape: `\`, or `\c` without its operand. Between `\Q` and `\E` a `\` is
+/// itself.
+fn escape_at_end(pattern: &[u8]) -> Option<&'static str> {
+	let mut quoted = false;
+	let mut rest = pattern;
+	while let [byte, tail @ ..] = rest {
+		rest = match (quoted, *byte, tail) {
+			(true, b'\\', [b'E', after @ ..]) => {
+				quoted = false;
+				after
+			},
+			(false, b'\\', []) => return Some("\\"),
+			(false, b'\\', [b'c']) => return Some("\\c"),
+			(false, b'\\', [b'Q', after @ ..]) => {
+				quoted = true;
+				after
+			},
+			(false, b'\\', [b'c', _, after @ ..] | [_, after @ ..]) => after,
+			_ => tail,
+		};
+	}
+	None
+}
+
 /// The `regex` crate's matcher, which reads a line that is not UTF-8 with
 /// [`ByteWords`] where the patterns hold a word edge, and under `-o` extends
 /// each match it finds on another line by `longest` ([`build_longest`]).
@@ -1989,6 +2039,11 @@ fn build_matcher(
 		_ => None,
 	};
 	if mode == MatchMode::Perl {
+		// GNU grep takes one `-P` pattern: it refuses two that differ, and
+		// searches one given twice.
+		if raw.iter().any(|pattern| Some(pattern) != raw.first()) {
+			return Err("the -P option only supports a single pattern".to_owned());
+		}
 		// Where each byte is a character PCRE2 runs without UTF and reads each
 		// byte of a pattern as one ([`perl_bytes`]). In a UTF-8 locale it
 		// refuses a pattern that is not UTF-8, as GNU grep does; elsewhere it
@@ -2022,7 +2077,7 @@ fn build_matcher(
 		return builder
 			.build_many(&patterns)
 			.map(|matcher| (Compiled::Pcre(matcher), None))
-			.map_err(|error| error.to_string());
+			.map_err(|error| perl_error(raw.first().map(Vec::as_slice), &error));
 	}
 
 	// Under `-v` or `-L` an empty pattern list (`-f` of an empty file) is still
@@ -6013,6 +6068,116 @@ mod tests {
 				"grep {args:?}"
 			);
 		}
+	}
+
+	/// GNU grep 3.11 refuses a `-P` pattern that PCRE2 does not compile with
+	/// PCRE2's own message alone, and says a `\` or a `\c` that escapes nothing
+	/// is at the pattern's end. It takes one `-P` pattern and refuses two that
+	/// differ, from `-e`, `-f` or the lines of one pattern, while one pattern
+	/// given twice, a file of one empty line and an empty file are searched.
+	/// Failure mode: the message began `PCRE2: error compiling pattern at
+	/// offset N:`, `\` and `\c` alone gave `missing closing parenthesis` and
+	/// `[\` `missing terminating ] for character class`, and two patterns were
+	/// searched as either. Each row runs in C, C.UTF-8 and de_DE.ISO-8859-1
+	/// (skipped where the system does not make it) with this process's locale
+	/// environment, and each expectation is GNU grep 3.11's (exit, stdout and
+	/// stderr).
+	#[cfg(all(unix, target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_perl_pattern_is_refused_in_gnu_greps_words() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let dir = tempfile::tempdir().unwrap();
+		for (name, body) in [("two", &b"a\nb\n"[..]), ("one", b"a\n"), ("empty", b""), ("newline", b"\n")] {
+			std::fs::write(dir.path().join(name), body).unwrap();
+		}
+		let deep = [b"(".repeat(300), b")".repeat(300)].concat();
+		let not_compiled: [(&[u8], &str); 19] = [
+			(b"(?i^)", "unrecognized character after (? or (?-"),
+			(b"(", "missing closing parenthesis"),
+			(b"[", "missing terminating ] for character class"),
+			(b"(?<", "subpattern name expected"),
+			(b"a{2,1}", "numbers out of order in {} quantifier"),
+			(b"(?P<1>)", "subpattern name must start with a non-digit"),
+			(b"\\i", "unrecognized character follows \\"),
+			(b"*a", "quantifier does not follow a repeatable item"),
+			(b"(?<=a+)b", "length of lookbehind assertion is not limited"),
+			(b"[[:foo:]]", "unknown POSIX class name"),
+			(b"(?<n>a)(?<n>b)", "two named subpatterns have the same name (PCRE2_DUPNAMES not set)"),
+			(b"\\k<x>", "reference to non-existent subpattern"),
+			(&deep, "parentheses are too deeply nested"),
+			(b"a{65536}", "number too big in {} quantifier"),
+			(b"(*FOO)", "(*VERB) not recognized or malformed"),
+			(b"a)", "unmatched closing parenthesis"),
+			(b"[z-a]", "range out of order in character class"),
+			(b"\\x{110000}", "character code point value in \\x{} or \\o{} is too large"),
+			(b"\\p{Foo}", "unknown property after \\P or \\p"),
+		];
+		let single = "the -P option only supports a single pattern";
+		let lines = b"a\nb\nc\n";
+		let refused = |text: &str| format!("grep: {text}\n").into_bytes();
+		let mut failed = Vec::new();
+		for locale in ["C", "C.UTF-8", "de_DE.ISO-8859-1"] {
+			if locale != "C" && !crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			let mut rows: Vec<(Vec<&[u8]>, &[u8], (i32, &[u8], Vec<u8>))> = not_compiled
+				.iter()
+				.map(|&(pattern, text)| (vec![&b"-P"[..], pattern], &b"a\n"[..], (2, &b""[..], refused(text))))
+				.collect();
+			if locale != "C.UTF-8" {
+				let text = "\\c must be followed by a printable ASCII character";
+				rows.push((vec![&b"-P"[..], b"\\c\xe9"], b"a\n", (2, b"", refused(text))));
+			}
+			rows.push((vec![&b"-P"[..], b"\\"], b"a\n", (2, b"", refused("\\ at end of pattern"))));
+			if locale != "de_DE.ISO-8859-1" {
+				for (pattern, text) in [
+					(&b"a\\\\\\"[..], "\\ at end of pattern"),
+					(b"[\\", "\\ at end of pattern"),
+					(b"\\c", "\\c at end of pattern"),
+				] {
+					rows.push((vec![&b"-P"[..], pattern], b"a\nb\\\nabc\n", (2, b"", refused(text))));
+				}
+				rows.push((vec![&b"-P"[..], b"\\\\"], b"a\nb\\\nabc\n", (0, b"b\\\n", Vec::new())));
+				rows.push((vec![&b"-P"[..], b"a\\E"], b"a\nb\\\nabc\n", (0, b"a\nabc\n", Vec::new())));
+			}
+			for args in [
+				&[&b"-P"[..], b"-e", b"a", b"-e", b"b"][..],
+				&[b"-cP", b"-e", b"a", b"-e", b"b"],
+				&[b"-P", b"-f", b"two"],
+				&[b"-P", b"-f", b"one", b"-e", b"b"],
+				&[b"-P", b"a\nb"],
+				&[b"-zP", b"-e", b"a", b"-e", b"b"],
+				&[b"-P", b"-e", b"a", b"-e", b"("],
+			] {
+				rows.push((args.to_vec(), lines, (2, b"", refused(single))));
+			}
+			rows.push((vec![&b"-P"[..], b"-f", b"empty"], lines, (1, b"", Vec::new())));
+			rows.push((vec![&b"-P"[..], b"-f", b"newline"], lines, (0, lines, Vec::new())));
+			rows.push((vec![&b"-P"[..], b"-e", b"a", b"-e", b"a"], lines, (0, b"a\n", Vec::new())));
+			let copied: Vec<(&str, String)> = ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"]
+				.into_iter()
+				.filter_map(|var| std::env::var(var).ok().map(|value| (var, value)))
+				.collect();
+			let vars: Vec<(&str, &str)> = std::iter::once(("LC_ALL", locale))
+				.chain(copied.iter().map(|(var, value)| (*var, value.as_str())))
+				.collect();
+			for (args, stdin, (code, out, err)) in rows {
+				let argv: Vec<&OsStr> =
+					std::iter::once(OsStr::new("grep")).chain(args.iter().map(|arg| OsStr::from_bytes(arg))).collect();
+				let found = crate::host::run_extra_bytes(&argv, stdin, dir.path(), &vars).await;
+				if found != (code, out.to_vec(), err.clone()) {
+					let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+					failed.push(format!(
+						"LC_ALL={locale} grep {shown:?}: {:?} where GNU grep 3.11 gives {:?}",
+						(found.0, found.1.escape_ascii().to_string(), found.2.escape_ascii().to_string()),
+						(code, out.escape_ascii().to_string(), err.escape_ascii().to_string()),
+					));
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{} rows:\n{}", failed.len(), failed.join("\n"));
 	}
 
 	/// On a line that is not UTF-8, in a UTF-8 locale, GNU grep's `\<`, `\>`,
