@@ -5498,10 +5498,52 @@ mod testing {
 		}
 	}
 
+	/// Ready once this runtime has answered `pings` pings, sent 25 ms apart
+	/// from a thread of its own. A write that waits in the kernel on the
+	/// runtime's only thread answers none from then on, however long it
+	/// first waited on a timer: this never becomes ready, and the caller's
+	/// 5 s deadline ([`sent_within_5s`]) names the run.
+	#[cfg(all(
+		target_os = "linux",
+		any(feature = "util.cat", feature = "util.rg", feature = "util.find")
+	))]
+	async fn while_the_runtime_answers(pings: usize) {
+		let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel::<std::sync::mpsc::Sender<()>>();
+		let (all, answered_all) = tokio::sync::oneshot::channel::<()>();
+		std::thread::spawn(move || {
+			for _ in 0..pings {
+				std::thread::sleep(std::time::Duration::from_millis(25));
+				let (answer, answered) = std::sync::mpsc::channel();
+				if ask.send(answer).is_err() || answered.recv().is_err() {
+					return;
+				}
+			}
+			let _ = all.send(());
+		});
+		// Answers until the thread hangs up, and then waits for ever: the
+		// thread says it is done through `answered_all`, sent before it hangs up.
+		let answering = async {
+			while let Some(answer) = asked.recv().await {
+				let _ = answer.send(());
+			}
+			std::future::pending::<()>().await;
+		};
+		tokio::select! {
+			done = answered_all => done.expect("the pinging thread ended before its last ping was answered"),
+			() = answering => unreachable!("answering never ends"),
+		}
+	}
+
 	/// Reads the `capacity` bytes the fill left in the full pipe `reader`
 	/// reads, once the write into that pipe is seen waiting for room
-	/// ([`once_the_write_waits`]). Read before that, the write would find
-	/// room, and a write that waits in the kernel would pass too.
+	/// ([`once_the_write_waits`]) and has gone on waiting for half a second
+	/// with this runtime free: the runtime answers a thread that pings it
+	/// every 25 ms ([`while_the_runtime_answers`]), and the pipe still holds
+	/// all it held. Read before the write waits, the write would find room,
+	/// and a write that waits in the kernel would pass too. Read as soon as
+	/// it waits, a write that waits on a timer for a while and only then in
+	/// the kernel would pass; half a second is past the 100 ms this drain
+	/// once slept, which caught that.
 	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
 	pub(crate) async fn drain_once_the_write_waits(
 		mut reader: std::fs::File,
@@ -5509,6 +5551,8 @@ mod testing {
 		pool: &str,
 	) -> std::fs::File {
 		once_the_write_waits(&reader, capacity, pool).await;
+		while_the_runtime_answers(20).await;
+		assert_eq!(queued(&reader).unwrap(), capacity, "something read the full pipe");
 		reader.read_exact(&mut vec![0; capacity]).unwrap();
 		reader
 	}
@@ -5588,7 +5632,12 @@ mod testing {
 
 	/// Usage text to a pipe nothing drains ends once the run is cancelled
 	/// (its timeout): the report must not keep the run. The cancel comes
-	/// once the report is seen waiting for room ([`once_the_write_waits`]).
+	/// once the report is seen waiting for room ([`once_the_write_waits`])
+	/// and has gone on waiting for half a second, past the 200 ms the cancel
+	/// once came at, the runtime answering pings all that while
+	/// ([`while_the_runtime_answers`]). A report that waited on a timer and
+	/// then in the kernel holds the thread from the moment it gave up the
+	/// timer, and the cancel never runs.
 	#[cfg(all(target_os = "linux", feature = "util.cat"))]
 	#[test]
 	fn help_to_a_pipe_nothing_drains_ends_when_the_run_is_cancelled() {
@@ -5605,6 +5654,7 @@ mod testing {
 			let status = runtime.block_on(async {
 				let cancel = async {
 					once_the_write_waits(&observed, capacity, &pool).await;
+					while_the_runtime_answers(20).await;
 					token.cancel();
 				};
 				let (status, ()) = tokio::join!(run_utility::<crate::cat::Cat>(invocation), cancel);
