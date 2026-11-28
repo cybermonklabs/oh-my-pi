@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The context figure in the status line and `/context` now counts the model's latest answer, which the next request sends, instead of reading low by that answer's size until the next response arrives ([#20888](https://github.com/can1357/oh-my-pi/pull/20888) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

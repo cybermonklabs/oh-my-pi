@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `withoutUnreplayedBlocks` and `replaysAnthropicServerTools` in `providers/transform-messages`: an assistant turn without the tool calls and native server-tool blocks its replay to the target drops, so callers outside `transformMessages` count the blocks the request sends ([#20888](https://github.com/can1357/oh-my-pi/pull/20888) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
