@@ -12091,4 +12091,42 @@ mod tests {
 		let status = Sed { matches: test_matches(&["y/aa/12/"]) }.run(&mut host);
 		assert_eq!((status, capture.stdout()), (0, b"2\n".to_vec()), "{}", capture.err());
 	}
+
+	#[test]
+	fn blocks_nested_a_hundred_thousand_deep_run_as_gnu() {
+		// GNU sed 4.9 runs a script of blocks nested 100,000 deep, which must
+		// not overflow the stack while it is compiled, linked or dropped.
+		let blocks = format!("{}p{}", "{".repeat(100_000), "}".repeat(100_000));
+		let (code, capture) = crate::host::run_util::<Sed>(&["-n", &blocks], "a\n", "/");
+		assert_eq!((code, capture.out().as_str()), (0, "a\n"), "{}", capture.err());
+	}
+
+	#[test]
+	fn unclosed_deep_blocks_are_refused_with_exit_1() {
+		// GNU sed 4.9 refuses them with "unmatched `{'" and exit 1.
+		let blocks = format!("{}p", "{".repeat(100_000));
+		let (code, capture) = crate::host::run_util::<Sed>(&["-n", &blocks], "a\n", "/");
+		let err = capture.err();
+		assert_eq!((code, capture.out().as_str()), (1, ""), "{err}");
+		assert!(err.starts_with("sed: ") && err.contains("unmatched `{'"), "{err}");
+	}
+
+	#[test]
+	fn groups_nested_three_thousand_deep_answer_as_gnu() {
+		// GNU sed 4.9 matches a pattern of groups nested 3,000 deep.
+		let groups = format!("s/{}a{}/x/", "(".repeat(3_000), ")".repeat(3_000));
+		let (code, capture) = crate::host::run_util::<Sed>(&["-E", &groups], "a\n", "/");
+		assert_eq!((code, capture.out().as_str()), (0, "x\n"), "{}", capture.err());
+	}
+
+	#[test]
+	fn groups_nested_a_hundred_thousand_deep_are_refused_and_the_process_lives() {
+		// GNU sed 4.9 overflows its stack on such a pattern and dies; the
+		// builtin refuses it with exit 1, and the process lives on.
+		let groups = format!("s/{}a|b{}/X/", "(".repeat(100_000), ")".repeat(100_000));
+		let (code, capture) = crate::host::run_util::<Sed>(&["-E", &groups], "a\n", "/");
+		let err = capture.err();
+		assert_eq!((code, capture.out().as_str()), (1, ""), "{err}");
+		assert!(err.starts_with("sed: "), "{err}");
+	}
 }
