@@ -10,6 +10,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { EditStore } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -108,5 +109,102 @@ describe("sdk edit-store session reset", () => {
 
 		expect(toolStore.headText(file)).toBeNull();
 		expect(sessionStore.headText(file)).toBeNull();
+	}, 30_000);
+
+	it("a released store drops a late write", async () => {
+		// An in-flight tool call (an advisor's, aborted at teardown) can still
+		// record after dispose released the stores; a released store keeps
+		// nothing, or the snapshot waits for that same collection.
+		session = await createSession();
+		const file = path.join(tempDir.path(), "a.rs");
+		const toolSession: ToolSession = Reflect.get(session.getToolByName("read") ?? {}, "session");
+		const toolStore = getEditStore(toolSession);
+		const sessionStore = getEditStore(session);
+
+		await session.dispose();
+
+		toolStore.recordSnapshot(file, "read after dispose\n", undefined);
+		sessionStore.recordSnapshot(file, "mentioned after dispose\n", undefined);
+		expect(toolStore.headText(file)).toBeNull();
+		expect(sessionStore.headText(file)).toBeNull();
+	}, 30_000);
+
+	it("a late write to a store first used after dispose stores nothing", async () => {
+		session = await createSession();
+		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const file = path.join(tempDir.path(), "a.rs");
+		const diskFile = path.join(tempDir.path(), "b.rs");
+		await Bun.write(diskFile, "on disk\n");
+		const expectedTag = new EditStore().recordSnapshot(file, "first read after dispose\n", undefined);
+		const toolSession: ToolSession = Reflect.get(session.getToolByName("read") ?? {}, "session");
+		const advisorRead = session.getAdvisorAgent()?.state.tools.find(tool => tool.name === "read");
+		if (!advisorRead) throw new Error("Expected the advisor's read tool");
+		const advisorToolSession: ToolSession = Reflect.get(advisorRead, "session");
+		expect(advisorToolSession.getAgentId?.()).toBe("advisor");
+		// No tool ran, so no owner has a store yet.
+		expect(toolSession.editStore).toBeUndefined();
+		expect(session.editStore).toBeUndefined();
+		expect(advisorToolSession.editStore).toBeUndefined();
+
+		await session.dispose();
+
+		for (const owner of [toolSession, session, advisorToolSession]) {
+			// What a tool call still in flight does: it reaches the store through
+			// the released owner, reads a file, and records text it already holds.
+			const store = getEditStore(owner);
+			expect(store.recordSnapshotFile(diskFile)).toBeNull();
+			expect(store.recordSnapshot(file, "first read after dispose\n", undefined)).toBe(expectedTag);
+			expect(store.headText(file)).toBeNull();
+			expect(store.headText(diskFile)).toBeNull();
+		}
+	}, 30_000);
+
+	it("dispose releases the advisor's edit store", async () => {
+		session = await createSession();
+		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const advisorRead = session.getAdvisorAgent()?.state.tools.find(tool => tool.name === "read");
+		if (!advisorRead) throw new Error("Expected the advisor's read tool");
+		// The advisor's tools snapshot into their own tool session's store.
+		const advisorToolSession: ToolSession = Reflect.get(advisorRead, "session");
+		expect(advisorToolSession.getAgentId?.()).toBe("advisor");
+		const advisorStore = getEditStore(advisorToolSession);
+		const file = path.join(tempDir.path(), "a.rs");
+		advisorStore.recordSnapshot(file, "read by the advisor\n", undefined);
+		expect(advisorStore.headText(file)).toBe("read by the advisor\n");
+
+		await session.dispose();
+
+		expect(advisorStore.headText(file)).toBeNull();
+		advisorStore.recordSnapshot(file, "read by the advisor after dispose\n", undefined);
+		expect(advisorStore.headText(file)).toBeNull();
+	}, 30_000);
+
+	it("an advisor runtime rebuild keeps the advisors' edit store open", async () => {
+		// Only dispose closes it: rebuilt advisors run the same tools on the same
+		// tool session, so a store closed when a runtime stops would drop their reads.
+		session = await createSession();
+		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const advisor = session.getAdvisorAgent();
+		const advisorRead = advisor?.state.tools.find(tool => tool.name === "read");
+		if (!advisorRead) throw new Error("Expected the advisor's read tool");
+		const advisorToolSession: ToolSession = Reflect.get(advisorRead, "session");
+		const file = path.join(tempDir.path(), "a.rs");
+		getEditStore(advisorToolSession).recordSnapshot(file, "read before the rebuild\n", undefined);
+
+		expect(session.applyAdvisorConfigs([{ name: "Security" }], undefined)).toBe(1);
+
+		const rebuilt = session.getAdvisorAgent();
+		expect(rebuilt).toBeDefined();
+		expect(rebuilt).not.toBe(advisor);
+		const rebuiltRead = rebuilt?.state.tools.find(tool => tool.name === "read");
+		if (!rebuiltRead) throw new Error("Expected the rebuilt advisor's read tool");
+		const rebuiltToolSession: ToolSession = Reflect.get(rebuiltRead, "session");
+		const rebuiltStore = getEditStore(rebuiltToolSession);
+		expect(rebuiltStore.headText(file)).toBe("read before the rebuild\n");
+		rebuiltStore.recordSnapshot(file, "read after the rebuild\n", undefined);
+		expect(rebuiltStore.headText(file)).toBe("read after the rebuild\n");
 	}, 30_000);
 });
