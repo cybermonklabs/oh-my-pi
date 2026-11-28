@@ -65,7 +65,9 @@ const READ_WINDOW_BYTES = 1024 * 1024;
 // mtime, "1" with its title metadata (else "0" and ""), the size the write
 // expects the key to have ("" for any, -1 for none) and the new generation's
 // token. A size other than the expected writes nothing and returns {0, the
-// size or -1}.
+// size or -1}. Redis keeps a failed script's earlier writes, so the script
+// reads the three hashes before the SET, its first write: a hash key that
+// holds another type fails that HGET, and the script changes nothing.
 const WRITE_FULL_SCRIPT = `-- OMP_WRITE_FULL
 local expected = ARGV[6]
 if expected ~= "" then
@@ -77,6 +79,9 @@ if expected ~= "" then
 		return {0, actual}
 	end
 end
+redis.call("HGET", KEYS[2], ARGV[2])
+redis.call("HGET", KEYS[3], ARGV[2])
+redis.call("HGET", KEYS[4], ARGV[2])
 redis.call("SET", KEYS[1], ARGV[1])
 redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
 if ARGV[4] == "1" then
@@ -100,7 +105,11 @@ return size`;
 // for no key), ARGV[6] the body's byte length, ARGV[7] the new generation's
 // token. Returns {1, size} once swapped; {0, actual} when the size check
 // refuses, and {-1, staged} when the staging key does not hold the body (it
-// expired), both after deleting the staging key.
+// expired), both after deleting the staging key, the only write before they
+// return. Redis keeps a failed script's earlier writes, so after those checks
+// the script reads the three hashes before the SET or RENAME, its first
+// write: a hash key that holds another type fails that HGET, and the script
+// changes nothing (its caller then deletes the staging key).
 const WRITE_STAGED_SCRIPT = `-- OMP_WRITE_STAGED
 local expected = ARGV[5]
 if expected ~= "" then
@@ -118,6 +127,9 @@ if staged ~= tonumber(ARGV[6]) then
 	redis.call("DEL", KEYS[1])
 	return {-1, staged}
 end
+redis.call("HGET", KEYS[3], ARGV[1])
+redis.call("HGET", KEYS[4], ARGV[1])
+redis.call("HGET", KEYS[5], ARGV[1])
 if staged == 0 then
 	redis.call("SET", KEYS[2], "")
 else
@@ -153,7 +165,13 @@ end`;
 // and KEYS[4] the title hash. An append that creates the key first deletes
 // the title metadata its path may hold for no body (one an older build's
 // title update stored after the session there was removed), so the session
-// it starts shows no title it never had.
+// it starts shows no title it never had. Redis keeps the writes a script made
+// before it failed: a meta key that holds another type fails the HSET after
+// the APPEND, and the line stays in the body with no time in the meta hash
+// and no new generation. The script reads no hash first but those its held
+// token reads, because it runs once for each session entry: the generation
+// hash, and the meta hash only while the generation hash holds a generation
+// for the path.
 const APPEND_SCRIPT = `-- OMP_APPEND
 ${HELD_TOKEN}
 local token = held_token(KEYS[2], KEYS[3], ARGV[2]) or ARGV[4]
@@ -168,13 +186,19 @@ return size`;
 // KEYS[1] is the meta hash, KEYS[2] the title hash, KEYS[3] the generation
 // hash and KEYS[4] the file key. Returns 0, and writes nothing, when the file
 // key is missing: a store whose index still lists a session another store
-// removed stores no title for a body that is gone.
+// removed stores no title for a body that is gone. Redis keeps a failed
+// script's earlier writes, so the script reads the title hash before its
+// first write: a title key that holds another type fails that HGET, and the
+// script changes nothing. The held token reads the generation hash before it
+// too, and the meta hash needs no read: its HSET is the first write, so a
+// failure there changes nothing.
 const UPDATE_TITLE_SCRIPT = `-- OMP_UPDATE_TITLE
 ${HELD_TOKEN}
 if redis.call("EXISTS", KEYS[4]) == 0 then
 	return 0
 end
 local token = held_token(KEYS[1], KEYS[3], ARGV[1]) or ARGV[4]
+redis.call("HGET", KEYS[2], ARGV[1])
 redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 redis.call("HSET", KEYS[3], ARGV[1], token .. " " .. ARGV[2])
@@ -369,13 +393,19 @@ return 1`;
 // generation hash; ARGV the source and destination paths, the destination's
 // mtime, "1" when a taken destination leaves everything as it was (returns
 // 0), and the destination's new generation token. A destination title the
-// source has none for is deleted. A missing source fails the RENAME, its
-// first write, so the script changes nothing.
+// source has none for is deleted. Redis keeps the writes a script made before
+// it failed, so the script reads the three hashes before the RENAME, its first
+// write: a hash key that holds another type fails its read (an HGET), and a
+// missing source fails the RENAME. A script that fails before the RENAME
+// changes nothing. A Redis account that may run RENAME but not a later HSET or
+// HDEL still fails the script after the RENAME.
 const MOVE_SCRIPT = `-- OMP_MOVE
 if ARGV[4] == "1" and redis.call("EXISTS", KEYS[2]) == 1 then
 	return 0
 end
 local title = redis.call("HGET", KEYS[4], ARGV[1])
+redis.call("HGET", KEYS[3], ARGV[1])
+redis.call("HGET", KEYS[5], ARGV[1])
 redis.call("RENAME", KEYS[1], KEYS[2])
 redis.call("HDEL", KEYS[3], ARGV[1])
 redis.call("HSET", KEYS[3], ARGV[2], ARGV[3])
@@ -395,8 +425,11 @@ return 1`;
 // replacement written after the delete keeps its metadata. ARGV[1] is the
 // file-key prefix, ARGV[2] a SCAN pattern for the directory ("" for none),
 // ARGV[3..] explicit paths. It deletes every key it found or was given
-// before any metadata. Files beside the store (the artifacts directory on
-// disk) are the caller's, removed after the script.
+// before any metadata. Redis keeps a failed script's earlier writes, so the
+// script reads the three hashes before its first DEL: a hash key that holds
+// another type fails that HGET, and the script changes nothing. Files beside
+// the store (the artifacts directory on disk) are the caller's, removed after
+// the script.
 const REMOVE_SCRIPT = `-- OMP_REMOVE
 local prefix = ARGV[1]
 local paths = {}
@@ -412,6 +445,11 @@ if ARGV[2] ~= "" then
 			paths[#paths + 1] = string.sub(key, #prefix + 1)
 		end
 	until cursor == "0"
+end
+if #paths > 0 then
+	redis.call("HGET", KEYS[1], paths[1])
+	redis.call("HGET", KEYS[2], paths[1])
+	redis.call("HGET", KEYS[3], paths[1])
 end
 for _, path in ipairs(paths) do
 	redis.call("DEL", prefix .. path)

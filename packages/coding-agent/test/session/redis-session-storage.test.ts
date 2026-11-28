@@ -22,6 +22,8 @@
  * - no title is stored or read for a session whose body is gone, and a
  *   session an append starts at its path shows none;
  * - a move that fails at its title read changes neither path;
+ * - a full write, whole or staged, a title update, a move or a removal whose
+ *   hash key holds another type fails before it changes anything;
  * - title metadata without a time is none, and an empty title with one a
  *   clear.
  *
@@ -902,6 +904,77 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		expect(await client.hget(`${prefix}meta`, "/s/a.jsonl")).toBeNull();
 		expect(await client.hget(`${prefix}meta`, "/s/c.jsonl")).not.toBeNull();
 	}, 30_000);
+
+	// If this regresses, a full write (whole or staged), a title update, a move or a removal whose meta, title or
+	// generation hash key another client replaced with a string makes its first writes before the script fails on
+	// that hash: Redis keeps them, so the session's body, time or title changes, moves or goes, while the store's
+	// index goes back to what it listed before.
+	const wrongTypeCases: ReadonlyArray<{
+		operation: string;
+		/**
+		 * The hash keys the cases replace with a string, one each: those the script writes after its first write and
+		 * reads for nothing else (a title update's held token reads the generation hash, and a move reads the title it
+		 * carries).
+		 */
+		hashes: ReadonlyArray<"meta" | "title" | "generation">;
+		run: (storage: RedisSessionStorage, path: string, dst: string) => Promise<void>;
+	}> = [
+		{
+			operation: "a full write",
+			hashes: ["meta", "title", "generation"],
+			run: (storage, path) => storage.writeText(path, bodyOf("rewritten")),
+		},
+		{
+			operation: "a staged full write",
+			hashes: ["meta", "title", "generation"],
+			run: (storage, path) => storage.writeLinesAtomic(path, rewriteLines("rewritten")),
+		},
+		{
+			operation: "a title update",
+			hashes: ["title"],
+			run: (storage, path) =>
+				storage.updateSessionTitle(path, { title: "Never stored", source: "user", updatedAt: "t2" }),
+		},
+		{ operation: "a move", hashes: ["meta", "generation"], run: (storage, path, dst) => storage.rename(path, dst) },
+		{ operation: "a removal", hashes: ["meta", "title", "generation"], run: (storage, path) => storage.unlink(path) },
+	];
+	for (const { operation, hashes, run } of wrongTypeCases) {
+		for (const hash of hashes) {
+			it(`fails ${operation} whose ${hash} hash key holds a string before it changes anything`, async () => {
+				await using cleanup = new AsyncDisposableStack();
+				const { client, prefix } = open(cleanup);
+				const storage = await RedisSessionStorage.create({ client, prefix });
+				const path = "/s/unchanged.jsonl";
+				const dst = "/s/moved.jsonl";
+				await storage.writeText(path, bodyOf("stored"));
+				await client.hset(
+					`${prefix}title`,
+					path,
+					JSON.stringify({ title: "Kept", source: "user", updatedAt: "t1" }),
+				);
+				// Another client replaces the hash, and the fields it held, with a string.
+				await client.set(`${prefix}${hash}`, "not a hash");
+				// Both bodies, every hash key the script writes (the string as it is) and the store's index of both paths.
+				const held = async (): Promise<Record<string, unknown>> => {
+					const keys: Record<string, unknown> = {
+						bodies: [await client.get(`${prefix}file:${path}`), await client.get(`${prefix}file:${dst}`)],
+						index: [storage.statSync(path), storage.existsSync(dst)],
+					};
+					for (const name of ["meta", "title", "generation"]) {
+						keys[name] =
+							name === hash
+								? await client.get(`${prefix}${name}`)
+								: { ...(await client.hgetall(`${prefix}${name}`)) };
+					}
+					return keys;
+				};
+				const before = await held();
+
+				await expect(run(storage, path, dst)).rejects.toThrow(/WRONGTYPE/);
+				expect(await held()).toEqual(before);
+			}, 30_000);
+		}
+	}
 
 	it("deleting a session removes, in one command, every key and its metadata under the directory", async () => {
 		await using cleanup = new AsyncDisposableStack();

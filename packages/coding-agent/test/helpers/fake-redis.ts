@@ -3,9 +3,10 @@
  * It mirrors only the surface the storage uses: the client methods, the `DEL` it sends with `send`, and each script
  * the storage sends, answered by the marker on the script's first line (`-- OMP_…`) with what that script does on a
  * server. A test reads and writes keys as another client would with the few `bun` RedisClient methods it also
- * answers (`exists`, `del`, `hget`, `hset`, `hdel`), or through its two maps. Each key is a string or a hash, as the
- * storage keeps it: the fake does not answer a command on a key of the other type with the WRONGTYPE error a server
- * gives, and it keeps no expiry, so a streamed write's staging key stays until a script deletes or renames it.
+ * answers (`exists`, `del`, `hget`, `hset`, `hdel`), or through its two maps. Each key is a string or a hash, and a
+ * hash command on a key that holds a string fails with the WRONGTYPE error a server gives: in a script, the writes
+ * before it stay, and none after it runs. A string command does not check its key's type, and the fake keeps no
+ * expiry, so a streamed write's staging key stays until a script deletes or renames it.
  */
 import type { RedisSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { UNVERSIONED } from "@oh-my-pi/pi-coding-agent/session/redis-window-generation";
@@ -95,9 +96,18 @@ export function createFakeRedis(): FakeRedis {
 		strings.set(key, value);
 	};
 
+	/** The hash at `key`, if any; a key that holds a string fails a hash command with WRONGTYPE, as on a server. */
+	const hashAt = (key: string): Map<string, string> | undefined => {
+		if (strings.has(key)) throw new Error("WRONGTYPE Operation against a key holding the wrong kind of value");
+		return hashes.get(key);
+	};
+
+	/** HGET's reply: `field` of the hash `key`, null when missing. */
+	const fieldOf = (key: string, field: string): string | null => hashAt(key)?.get(field) ?? null;
+
 	/** Set `field` of the hash `key`; whether the field is new. */
 	const setField = (key: string, field: string, value: string): boolean => {
-		let hash = hashes.get(key);
+		let hash = hashAt(key);
 		if (!hash) {
 			hash = new Map();
 			hashes.set(key, hash);
@@ -109,7 +119,7 @@ export function createFakeRedis(): FakeRedis {
 
 	/** Delete `field` of the hash `key`, and the hash with its last field as Redis does; whether there was one. */
 	const deleteField = (key: string, field: string): boolean => {
-		const hash = hashes.get(key);
+		const hash = hashAt(key);
 		if (!hash?.delete(field)) return false;
 		if (hash.size === 0) hashes.delete(key);
 		return true;
@@ -134,17 +144,14 @@ export function createFakeRedis(): FakeRedis {
 	const byteRange = (key: string, start: number, end: number): string =>
 		byteWindow(Buffer.from(strings.get(key) ?? "", "utf-8"), start, end).toString("utf-8");
 
-	/** The title metadata the hash `titleKey` holds for `path`, as a script's HGET replies it. */
-	const titleOf = (titleKey: string, path: string): string | null => hashes.get(titleKey)?.get(path) ?? null;
-
 	/**
 	 * The token `path`'s generation holds (`<token> <mtime>` in the hash `generationKey`) while the mtime beside it
 	 * is the one the hash `metaKey` holds, as the scripts' `held_token` reads it; `undefined` when it holds none.
 	 */
 	const heldToken = (metaKey: string, generationKey: string, path: string): string | undefined => {
-		const held = hashes.get(generationKey)?.get(path);
-		const match = held === undefined ? null : /^(\S+) (.*)$/s.exec(held);
-		return match && match[2] === hashes.get(metaKey)?.get(path) ? match[1] : undefined;
+		const held = fieldOf(generationKey, path);
+		const match = held === null ? null : /^(\S+) (.*)$/s.exec(held);
+		return match && match[2] === fieldOf(metaKey, path) ? match[1] : undefined;
 	};
 
 	/**
@@ -161,7 +168,8 @@ export function createFakeRedis(): FakeRedis {
 
 	/**
 	 * Run a script's writes in the order the script runs its commands. Each write first meets the failure a test set
-	 * for its command, which fails the script there: the writes before it stay as they ran, as on a server.
+	 * for its command; that failure, or a hash write on a key that holds a string, fails the script there: the writes
+	 * before it stay as they ran, as on a server.
 	 */
 	const runWrites = (writes: readonly FakeWrite[]): void => {
 		for (const [command, write] of writes) {
@@ -178,6 +186,10 @@ export function createFakeRedis(): FakeRedis {
 		) => {
 			const actual = strings.has(fileKey) ? byteLength(fileKey) : -1;
 			if (expected !== "" && Number(expected) !== actual) return [0, actual];
+			// The script's reads of the hashes it writes, before its first write.
+			fieldOf(metaKey, path);
+			fieldOf(titleKey, path);
+			fieldOf(generationKey, path);
 			runWrites([
 				["set", () => setString(fileKey, content)],
 				["hset", () => setField(metaKey, path, mtimeMs)],
@@ -206,6 +218,10 @@ export function createFakeRedis(): FakeRedis {
 				runWrites([["del", () => deleteKey(stagingKey)]]);
 				return [-1, staged];
 			}
+			// The script's reads of the hashes it writes, before its first write.
+			fieldOf(metaKey, path);
+			fieldOf(titleKey, path);
+			fieldOf(generationKey, path);
 			const body = strings.get(stagingKey) ?? "";
 			runWrites([
 				staged === 0
@@ -240,6 +256,8 @@ export function createFakeRedis(): FakeRedis {
 		"-- OMP_UPDATE_TITLE": ([metaKey, titleKey, generationKey, fileKey], [path, mtimeMs, title, token]) => {
 			if (!strings.has(fileKey)) return 0;
 			const kept = heldToken(metaKey, generationKey, path) ?? token;
+			// The script's read of the title hash, before its first write.
+			fieldOf(titleKey, path);
 			runWrites([
 				["hset", () => setField(metaKey, path, mtimeMs)],
 				["hset", () => setField(titleKey, path, title)],
@@ -249,13 +267,13 @@ export function createFakeRedis(): FakeRedis {
 		},
 		"-- OMP_READ_FULL": ([fileKey, titleKey], [path]) => {
 			const text = strings.get(fileKey);
-			return text === undefined ? null : [text, titleOf(titleKey, path)];
+			return text === undefined ? null : [text, fieldOf(titleKey, path)];
 		},
 		"-- OMP_READ_SLICES": ([fileKey, titleKey], [path, prefix, suffix]) => {
 			if (!strings.has(fileKey)) return null;
 			const head = Number(prefix) > 0 ? byteRange(fileKey, 0, Number(prefix) - 1) : "";
 			const tail = Number(suffix) > 0 ? byteRange(fileKey, -Number(suffix), -1) : "";
-			return [head, tail, titleOf(titleKey, path)];
+			return [head, tail, fieldOf(titleKey, path)];
 		},
 		"-- OMP_READ_FROM": ([fileKey, titleKey], [first, most, path]) => {
 			const bytes = bytesOf(fileKey);
@@ -271,7 +289,7 @@ export function createFakeRedis(): FakeRedis {
 				while (after < rest.length && rest[after] >= 0x80 && rest[after] < 0xc0) after++;
 				text = byteWindow(bytes, from - before, stop + after - 1).toString("utf-8");
 			}
-			return [bytes.length, text, titleOf(titleKey, path), before];
+			return [bytes.length, text, fieldOf(titleKey, path), before];
 		},
 		"-- OMP_READ_WINDOW": ([fileKey, metaKey, generationKey, titleKey], [first, most, until, path]) => {
 			const bytes = bytesOf(fileKey);
@@ -282,7 +300,7 @@ export function createFakeRedis(): FakeRedis {
 				if (bytes.length < stop) return [bytes.length];
 			}
 			const generation = heldToken(metaKey, generationKey, path) ?? UNVERSIONED;
-			const title = until === "" ? titleOf(titleKey, path) : null;
+			const title = until === "" ? fieldOf(titleKey, path) : null;
 			const from = Number(first);
 			if (from >= stop) return [bytes.length, generation, 0, "", "", 0, title];
 			const start = from > 0 && until === "" ? from - backToStart(bytes, from, 0) : from;
@@ -295,7 +313,7 @@ export function createFakeRedis(): FakeRedis {
 		"-- OMP_CHECK_WINDOWS": ([fileKey, titleKey], [path, titled, title, first, ...windows]) => {
 			const bytes = bytesOf(fileKey);
 			if (!bytes) return 0;
-			const held = titleOf(titleKey, path);
+			const held = fieldOf(titleKey, path);
 			if ((held !== null) !== (titled === "1") || (held !== null && held !== title)) return 0;
 			let at = Number(first);
 			for (let i = 0; i < windows.length; i += 2) {
@@ -309,9 +327,12 @@ export function createFakeRedis(): FakeRedis {
 		},
 		"-- OMP_MOVE": ([srcKey, dstKey, metaKey, titleKey, generationKey], [src, dst, mtimeMs, noReplace, token]) => {
 			if (noReplace === "1" && strings.has(dstKey)) return 0;
-			// The title read, before the script's first write: it fails the script there, as the test set.
+			// The script's reads of the hashes it writes, before its first write; the first, the title read, fails the
+			// script there, as the test set.
 			checkFailure("hget");
-			const title = hashes.get(titleKey)?.get(src);
+			const title = fieldOf(titleKey, src);
+			fieldOf(metaKey, src);
+			fieldOf(generationKey, src);
 			const content = strings.get(srcKey);
 			if (content === undefined) {
 				// The RENAME, the script's first write, fails there: as the test set, else as Redis does.
@@ -329,7 +350,7 @@ export function createFakeRedis(): FakeRedis {
 				["hdel", () => deleteField(metaKey, src)],
 				["hset", () => setField(metaKey, dst, mtimeMs)],
 				["hdel", () => deleteField(titleKey, src)],
-				title === undefined
+				title === null
 					? ["hdel", () => deleteField(titleKey, dst)]
 					: ["hset", () => setField(titleKey, dst, title)],
 				["hdel", () => deleteField(generationKey, src)],
@@ -340,6 +361,12 @@ export function createFakeRedis(): FakeRedis {
 		"-- OMP_REMOVE": ([metaKey, titleKey, generationKey], [prefix, pattern, ...given]) => {
 			const paths = [...given];
 			if (pattern) for (const key of keysMatching(pattern)) paths.push(key.slice(prefix.length));
+			// The script's reads of the hashes it writes, before its first write.
+			if (paths.length > 0) {
+				fieldOf(metaKey, paths[0]);
+				fieldOf(titleKey, paths[0]);
+				fieldOf(generationKey, paths[0]);
+			}
 			runWrites([
 				...paths.map((path): FakeWrite => ["del", () => deleteKey(prefix + path)]),
 				...paths.flatMap((path): FakeWrite[] => [
@@ -417,7 +444,7 @@ export function createFakeRedis(): FakeRedis {
 		async hgetall(key) {
 			record("hgetall", [key]);
 			checkFailure("hgetall");
-			return Object.fromEntries(hashes.get(key) ?? []);
+			return Object.fromEntries(hashAt(key) ?? []);
 		},
 		async exists(key) {
 			record("exists", [key]);
@@ -432,7 +459,7 @@ export function createFakeRedis(): FakeRedis {
 		async hget(key, field) {
 			record("hget", [key, field]);
 			checkFailure("hget");
-			return hashes.get(key)?.get(field) ?? null;
+			return fieldOf(key, field);
 		},
 		async hset(key, field, value) {
 			record("hset", [key, field, value]);
