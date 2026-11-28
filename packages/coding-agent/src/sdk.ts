@@ -96,6 +96,7 @@ import { LiveImageUrlService } from "./blob-broker/service";
 import { wrapStreamFnWithBlobUrlFallback } from "./blob-broker/stream-fallback";
 import { initializeWithSettings } from "./discovery";
 import { setInvocationConfiguredExtensions, withOmpExtensionRootScope } from "./discovery/omp-extension-roots";
+import { getEditStore } from "./edit/store";
 import { disposeVmContextsByOwner } from "./eval/js/context-manager";
 import { getEnabledEvalPreludes, type EvalPreludeDefinition } from "./eval/preludes";
 import { disposeAllKernelSessions, disposeKernelSessionsByOwner } from "./eval/py/executor";
@@ -5553,9 +5554,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// after a reset (#13370). The tools snapshot into THIS store, not the
 		// AgentSession's own lazy field.
 		session.registerSessionChangeCallback(() => toolSession.editStore?.clear());
-		// Dispose empties it too, or a parked subagent's store keeps its native
-		// snapshots until a collection its small JS wrapper never triggers.
-		session.addRetainedMemoryRelease(() => toolSession.editStore?.clear());
+		// Dispose closes it, and the advisors' store: a parked subagent's stores would
+		// otherwise keep their native snapshots until a collection their small JS
+		// wrappers never trigger. Closed, and created closed when none exists yet, so
+		// a tool call still in flight cannot fill one again after the release.
+		session.addRetainedMemoryRelease(() => {
+			getEditStore(toolSession).close();
+			getEditStore(advisorToolSession).close();
+		});
 		if (ownedSkillDescriptionStore) {
 			// Let in-flight compressions land before releasing the file.
 			session.addDisposer(

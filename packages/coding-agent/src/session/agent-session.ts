@@ -7867,7 +7867,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#maintenance.clearPrefixToolCalls();
 		// Native snapshots (up to 64 MiB per store) behind a small JS wrapper that
 		// never pressures a collection into freeing them; nothing reads them after dispose.
-		this.editStore?.clear();
+		// Closed, not cleared, and created closed when none exists yet: a call still in
+		// flight would otherwise fill it again, or open a fresh store, after the release.
+		getEditStore(this).close();
 		for (const release of this.#retainedMemoryReleases) release();
 	}
 

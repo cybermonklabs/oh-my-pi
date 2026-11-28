@@ -281,7 +281,7 @@ impl EditStore {
 	}
 
 	/// Read `absolutePath` from disk and record it; null when the file is
-	/// unreadable or larger than 4 MiB.
+	/// unreadable or larger than 4 MiB, or the store is closed.
 	#[napi]
 	pub fn record_snapshot_file(
 		&self,
@@ -366,6 +366,13 @@ impl EditStore {
 	#[napi]
 	pub fn clear(&self) {
 		self.inner.clear();
+	}
+
+	/// Clear the store for good: every later write is dropped and every read
+	/// finds nothing.
+	#[napi]
+	pub fn close(&self) {
+		self.inner.close();
 	}
 }
 
