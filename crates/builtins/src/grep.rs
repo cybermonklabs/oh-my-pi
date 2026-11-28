@@ -2370,6 +2370,82 @@ mod tests {
 		assert!(out.is_empty());
 	}
 
+	/// GNU grep 3.11's `-L -m 0` selects no line, yet lists each input it
+	/// opens once its first read returns, and never runs the matcher: a `-P`
+	/// pattern that passes PCRE2's match limit on the input cannot fail it.
+	/// Every other `-m 0` search exits 1 before it compiles the pattern or
+	/// opens an input: without `-L`, under `-q`, and with a standard output
+	/// on the null device, which GNU takes for `-q`. Regressed: `-L -m 0`
+	/// listed nothing, and `-m 0` refused an invalid pattern it never used.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn files_without_match_at_a_zero_limit_lists_each_input() {
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("t"), "x\n").unwrap();
+		std::fs::write(tree.path().join("abc"), "a\nb\nc\n").unwrap();
+		std::fs::write(tree.path().join("bt"), format!("{}b\n", "a".repeat(40))).unwrap();
+		std::fs::create_dir_all(tree.path().join("d/sub")).unwrap();
+		std::fs::write(tree.path().join("d/t"), "x\n").unwrap();
+		std::fs::write(tree.path().join("d/sub/u"), "a\n").unwrap();
+		let tree_listing = "d/sub/u\nd/t\n".replace('/', std::path::MAIN_SEPARATOR_STR);
+		for (args, stdin, expected) in [
+			(&["-L", "-m0", "x", "t"][..], "", (1, "t\n", "")),
+			(&["-L", "-m0", "x", "t", "abc"], "", (1, "t\nabc\n", "")),
+			(&["-c", "-L", "-m0", "x", "t", "abc"], "", (1, "t\nabc\n", "")),
+			(&["-L", "-m0", "-P", "^(a|aa)+$", "bt"], "", (1, "bt\n", "")),
+			(&["-rL", "-m0", "x", "d"], "", (1, tree_listing.as_str(), "")),
+			(&["-L", "-m0", "x"], "x\n", (1, "(standard input)\n", "")),
+			(&["-q", "-L", "-m0", "x", "nosuch"], "", (1, "", "")),
+			(&["-l", "-m0", "x", "t"], "", (1, "", "")),
+			(&["-l", "-m0", "-E", "a(", "abc"], "", (1, "", "")),
+			(&["-q", "-L", "-m0", "-E", "a(", "abc"], "", (1, "", "")),
+			(&["-L", "-l", "-m0", "-E", "a(", "abc"], "", (1, "", "")),
+			(&["-L", "-m0", "-E", "a(", "abc"], "", (2, "", "grep: Unmatched ( or \\(\n")),
+		] {
+			let (code, capture) = run_async_util::<Grep>(args, stdin, tree.path()).await;
+			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), expected, "grep {args:?}");
+		}
+		let (code, capture) = run_async_util::<Grep>(&["-L", "-m0", "x", "t", "nosuch"], "", tree.path()).await;
+		assert_eq!((code, capture.out().as_str()), (2, "t\n"));
+		assert!(capture.err().contains("nosuch"), "{}", capture.err());
+		// Without the zero limit the matcher passes its match limit on `bt`.
+		let (code, capture) = run_async_util::<Grep>(&["-L", "-P", "^(a|aa)+$", "bt"], "", tree.path()).await;
+		assert_eq!((code, capture.out().as_str()), (2, ""), "{}", capture.err());
+
+		// A standard output on the null device: no pattern is compiled and no
+		// input is opened, so neither an invalid pattern nor a missing input
+		// draws a message.
+		let null = std::path::Path::new(if cfg!(windows) { "NUL" } else { "/dev/null" });
+		for args in [
+			&["-L", "-m0", "x", "nosuch"][..],
+			&["-L", "-m0", "x", "t", "nosuch"],
+			&["-L", "-m0", "-E", "a(", "abc"],
+		] {
+			assert_eq!(run_with_stdout_file(args, tree.path(), null).await, (1, String::new()), "grep {args:?}");
+		}
+
+		// GNU's first read of standard input is 96 KiB: of 100,000 bytes it
+		// leaves 1,696 to the next reader.
+		let big = tree.path().join("big");
+		std::fs::write(&big, "a\n".repeat(50_000)).unwrap();
+		let stdin = Arc::new(std::fs::File::open(&big).unwrap());
+		let (mut host, capture) = Host::for_test_async("grep", "", tree.path());
+		host.set_test_stdin(openfiles::OpenFile::File(Arc::clone(&stdin)));
+		let code = run_parsed(&["-L", "-m0", "x"], &mut host).await;
+		host.sync_output().await.unwrap();
+		assert_eq!((code, capture.out().as_str()), (1, "(standard input)\n"), "{}", capture.err());
+		assert_eq!(std::io::Seek::stream_position(&mut &*stdin).unwrap(), 98_304);
+
+		// One read of an input that never ends, then the listing.
+		#[cfg(unix)]
+		{
+			let listed = run_async_util::<Grep>(&["-L", "-m0", "x", "/dev/zero"], "", tree.path());
+			let (code, capture) = tokio::time::timeout(std::time::Duration::from_secs(10), listed)
+				.await
+				.expect("grep -L -m0 read /dev/zero past its first read");
+			assert_eq!((code, capture.out().as_str()), (1, "/dev/zero\n"), "{}", capture.err());
+		}
+	}
+
 	/// `-e` exists so a pattern may start with `-` (GNU grep); clap used to
 	/// read `-e --canary` as an unknown `--canary` flag and exit 2.
 	#[tokio::test(flavor = "multi_thread")]
