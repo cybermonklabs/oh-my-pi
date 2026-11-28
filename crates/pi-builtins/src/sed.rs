@@ -59,6 +59,11 @@ pub struct ProcessingContext {
 	/// the shell would open them, and supplies the filesystem that every
 	/// sed file access (including `-i`) goes through.
 	pub paths:            ShellPaths,
+	/// Whether the shell's `LC_CTYPE` is UTF-8, where this process can tell
+	/// without starting one ([`crate::locale::ctype_is_utf8_here`]): there `I`
+	/// folds case as glibc does ([`crate::bre::case_as_glibc`]). Where it
+	/// cannot, `I` folds case as before.
+	pub utf8:             bool,
 	/// Whether the shell's `LC_CTYPE` is UTF-8, asked of the host the first
 	/// time an `s` command whose address form depends on it runs (see
 	/// `Substitution::addr_utf8`): asking can start the system's `locale`
@@ -1154,7 +1159,8 @@ fn compile_regex(
 	} else {
 		Some(translate_bre(lines, line, pattern, crate::bre::Haystack::Text)?)
 	};
-	build_regex(lines, line, translated.as_deref().unwrap_or(pattern), icase, multiline).map(Some)
+	build_regex(lines, line, translated.as_deref().unwrap_or(pattern), icase, multiline, context.utf8)
+		.map(Some)
 }
 
 /// The pattern of an `s` command with `M` as a `//` address that reuses it
@@ -1190,7 +1196,7 @@ fn compile_addr_regex(
 		return Ok(None);
 	}
 	let translated = translate_bre(lines, line, pattern, crate::bre::Haystack::Lines)?;
-	build_regex(lines, line, &translated, icase, true).map(Some)
+	build_regex(lines, line, &translated, icase, true, context.utf8).map(Some)
 }
 
 /// Whether, in a UTF-8 locale, GNU sed reads a `//` address that reuses
@@ -1226,14 +1232,17 @@ fn translate_bre(
 	})
 }
 
-/// Compile `pattern`, in the engine's syntax, with the `I` and `M` flags.
+/// Compile `pattern`, in the engine's syntax, with the `I` and `M` flags; in
+/// a UTF-8 locale (`utf8`) `I` folds case as glibc does there.
 fn build_regex(
 	lines: &ScriptLineProvider,
 	line: &ScriptCharProvider,
 	pattern: &str,
 	icase: bool,
 	multiline: bool,
+	utf8: bool,
 ) -> SedResult<Regex> {
+	let pattern = crate::bre::case_as_glibc(pattern.into(), icase && utf8);
 	let mut modifiers = String::new();
 	if icase {
 		modifiers.push('i');
@@ -9236,7 +9245,8 @@ const USAGE: &str = "sed [OPTION]... [script] [file]...";
 // path, and exit-code mapping live in the crate-level `run` wrapper.
 fn sed_main(matches: &ArgMatches, host: &mut Host) -> SedResult<()> {
 	let (scripts, files) = get_scripts_files(matches)?;
-	let mut context = build_context(matches, host.paths());
+	let mut context =
+		build_context(matches, host.paths(), crate::locale::ctype_is_utf8_here(host) == Some(true));
 
 	let executable = compiler::compile_with_stdin(scripts, &mut context, host.stdin.file().clone())?;
 	process_all_files(executable, files, &mut context, host)?;
@@ -9437,7 +9447,7 @@ fn get_scripts_files(matches: &ArgMatches) -> SedResult<(Vec<ScriptValue>, Vec<P
 }
 
 // Parse CLI flag arguments and return a ProcessingContext struct based on them
-fn build_context(matches: &ArgMatches, paths: &ShellPaths) -> ProcessingContext {
+fn build_context(matches: &ArgMatches, paths: &ShellPaths, utf8: bool) -> ProcessingContext {
 	ProcessingContext {
 		all_output_files: matches.get_flag("all-output-files"),
 		debug:            matches.get_flag("debug"),
@@ -9455,6 +9465,7 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths) -> ProcessingContext 
 		unbuffered:       matches.get_flag("unbuffered"),
 		null_data:        matches.get_flag("null-data"),
 		paths:            paths.clone(),
+		utf8,
 		utf8_ctype:       None,
 
 		// Other context
@@ -9616,7 +9627,7 @@ mod tests {
 	#[test]
 	fn test_defaults() {
 		let matches = test_matches(&[]);
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(!ctx.all_output_files);
 		assert!(!ctx.debug);
@@ -9651,7 +9662,7 @@ mod tests {
 			"-z",
 		]);
 
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(ctx.all_output_files);
 		assert!(ctx.debug);
@@ -9671,7 +9682,7 @@ mod tests {
 	#[test]
 	fn test_multiple_same_arguments() {
 		let matches = test_matches(&["-E", "-r"]);
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(ctx.regex_extended);
 	}
@@ -9679,7 +9690,7 @@ mod tests {
 	#[test]
 	fn test_in_place_with_suffix() {
 		let matches = test_matches(&["-i.bak"]);
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(ctx.in_place);
 		assert_eq!(ctx.in_place_suffix, Some(".bak".to_string()));
@@ -9690,7 +9701,7 @@ mod tests {
 		// clap accepts `-Ei` as `-E -i`, so the BSD empty suffix must be
 		// removed from this valid GNU flag cluster as well.
 		let matches = test_matches(&["-Ei", "", "s/x/y/", "file.txt"]);
-		let ctx = build_context(&matches, &ShellPaths::default());
+		let ctx = build_context(&matches, &ShellPaths::default(), false);
 
 		assert!(ctx.regex_extended);
 		assert!(ctx.in_place);
@@ -9720,8 +9731,8 @@ mod tests {
 		let matches_default = test_matches(&[]);
 		let matches_custom = test_matches(&["-l", "120"]);
 
-		let ctx_default = build_context(&matches_default, &ShellPaths::default());
-		let ctx_custom = build_context(&matches_custom, &ShellPaths::default());
+		let ctx_default = build_context(&matches_default, &ShellPaths::default(), false);
+		let ctx_custom = build_context(&matches_custom, &ShellPaths::default(), false);
 
 		assert_eq!(ctx_default.length, 70);
 		assert_eq!(ctx_custom.length, 120);
@@ -9849,9 +9860,9 @@ mod tests {
 	/// GNU sed 4.9's answers. Under `I` in a UTF-8 locale glibc compares a
 	/// range with the upper case of its ends, so `[a-Z]` runs from `A` to `Z`
 	/// and `[A-z]` holds no `_`, and `ı`, whose upper case is `I` there, is a
-	/// case of `I`, as `grep -i` reads them. Regressed: `[a-Z]` was refused as
-	/// a range that runs backwards, `[A-z]` matched `_`, and `I` did not
-	/// match `ı`.
+	/// case of `I`, as `grep -i` reads them. Each row runs with this process's
+	/// locale environment. Regressed: `[a-Z]` was refused as a range that runs
+	/// backwards, `[A-z]` matched `_`, and `I` did not match `ı`.
 	#[test]
 	fn the_i_flag_folds_ranges_and_the_dotless_i_in_a_utf8_locale() {
 		for (script, stdin, expected) in [
@@ -9863,6 +9874,11 @@ mod tests {
 		] {
 			let (mut host, capture) = Host::for_test("sed", stdin.as_bytes().to_vec(), "/");
 			host.set_test_var("LC_ALL", "C.UTF-8");
+			for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+				if let Ok(value) = std::env::var(var) {
+					host.set_test_var(var, &value);
+				}
+			}
 			let argv = Sed::rewrite_argv(vec!["sed".into(), script.into()]).unwrap();
 			let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
 			let code = crate::host::run_caught::<Sed>(parsed, &mut host);

@@ -164,6 +164,45 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 	codeset_is_utf8(name)
 }
 
+/// [`ctype_is_utf8`]'s answer where this process's libc can give it alone,
+/// and `None` elsewhere. That is where it loads a locale as a command the
+/// shell starts would, the rule of [`byte_locale_words`]: the shell's locale
+/// environment ([`LOCALE_ENV_VARS`]) is this process's own, no entry of it
+/// is relative, and no category's name holds a `;`. There the answer is
+/// false for no locale, C and POSIX, and where a category the environment
+/// names does not load; else whether the codeset of the loaded `LC_CTYPE` is
+/// UTF-8. It starts no process.
+#[cfg(unix)]
+pub(crate) fn ctype_is_utf8_here(host: &Host) -> Option<bool> {
+	let shell: LocaleEnv =
+		LOCALE_ENV_VARS.map(|var| host.var(var).filter(|value| !value.is_empty()).map(std::ffi::OsString::from));
+	let ours: LocaleEnv = LOCALE_ENV_VARS.map(|var| std::env::var_os(var).filter(|value| !value.is_empty()));
+	if shell != ours
+		|| needs_working_directory(&ours)
+		|| LOCALE_CATEGORIES.iter().any(|(category, _)| shell_locale(host, category).is_some_and(reads_as_a_composite))
+	{
+		return None;
+	}
+	let Some(ctype) = shell_locale(host, "LC_CTYPE") else {
+		return Some(false);
+	};
+	for (category, mask) in LOCALE_CATEGORIES {
+		if let Some(name) = shell_locale(host, category)
+			&& !matches!(name, "C" | "POSIX")
+			&& !newlocale_loads(name, *mask)
+		{
+			return Some(false);
+		}
+	}
+	Some(matches!(loaded_codeset_here(ctype), Codeset::Loaded(codeset) if is_utf8_charset(&codeset)))
+}
+
+/// Where there is no system locale to load, nothing is asked.
+#[cfg(not(unix))]
+pub(crate) fn ctype_is_utf8_here(_host: &Host) -> Option<bool> {
+	None
+}
+
 /// How the bytes read where the shell's `LC_CTYPE` is known to make each byte
 /// a character ([`single_byte_locale`]).
 pub(crate) enum SingleByte {
@@ -600,6 +639,13 @@ pub(crate) fn locale_loadable(locale: &str, mask: libc::c_int) -> bool {
 		// a query it cannot put to libc is not a yes.
 		return matches!(locale_utility_accepts(&category_variables(mask), locale, &ours, None), Loadable::Yes);
 	}
+	newlocale_loads(locale, mask)
+}
+
+/// Whether this process's `newlocale` loads `locale` for the categories in
+/// `mask`, which starts no process.
+#[cfg(unix)]
+fn newlocale_loads(locale: &str, mask: libc::c_int) -> bool {
 	let Ok(locale) = std::ffi::CString::new(locale) else {
 		return false;
 	};
