@@ -88,9 +88,8 @@ pub(crate) enum BreError {
 	/// An interval count above glibc's `RE_DUP_MAX`, 32767.
 	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
 	TooBig,
-	/// A back-reference to a group the pattern does not hold, such as `\1` or
-	/// `\(a\)\2`.
-	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
+	/// A back-reference to a group not closed before it in its own
+	/// alternative, such as `\(a\)\|\(b\)\1`, `a\1` or `\(a\)\2`.
 	InvalidBackReference,
 }
 
@@ -255,6 +254,15 @@ pub(crate) fn bre_to_ere(
 	// Whether the last token was an anchor (see `starts_anchor`): an interval
 	// without a least count then opens none (see `repetition_follows`).
 	let mut after_anchor = false;
+	// The groups opened so far, the number of each one open, and which of
+	// groups 1 to 9 are closed. As glibc, a back-reference names only a group
+	// closed before it in its own alternative: `\(a\)\|\(b\)\1` is refused.
+	let mut groups = 0u32;
+	let mut open_groups = Vec::new();
+	let mut closed_groups = 0u16;
+	// For the pattern and each open group: the groups closed before it, and
+	// those its finished alternatives closed.
+	let mut alternatives = vec![(0u16, 0u16)];
 	while let Some(c) = chars.next() {
 		let after_kept_escape = std::mem::take(&mut escape_kept);
 		let in_run = std::mem::replace(&mut after_anchor, starts_anchor(c, &chars));
@@ -263,12 +271,23 @@ pub(crate) fn bre_to_ere(
 				Some('(') => {
 					chars.next();
 					result.push('('); // Group start
+					groups += 1;
+					open_groups.push(groups);
+					alternatives.push((closed_groups, 0));
 					has_atom = false;
 					anchored = false;
 				},
 				Some(')') => {
 					chars.next();
 					result.push(')'); // Group end
+					if let Some(group) = open_groups.pop() {
+						if let Some((_, finished)) = alternatives.pop() {
+							closed_groups |= finished;
+						}
+						if group <= 9 {
+							closed_groups |= 1 << group;
+						}
+					}
 					has_atom = true;
 				},
 				Some('?') => {
@@ -292,6 +311,10 @@ pub(crate) fn bre_to_ere(
 				Some('|') => {
 					chars.next();
 					result.push('|'); // Alternation operator
+					if let Some((before, finished)) = alternatives.last_mut() {
+						*finished |= closed_groups;
+						closed_groups = *before;
+					}
 					has_atom = false;
 					anchored = false;
 				},
@@ -367,6 +390,11 @@ pub(crate) fn bre_to_ere(
 					// by '1', not group 11.
 					let v = *v;
 					chars.next();
+					if backrefs == Backrefs::Supported
+						&& closed_groups & (1 << v.to_digit(10).expect("a digit")) == 0
+					{
+						return Err(BreError::InvalidBackReference);
+					}
 					match backrefs {
 						Backrefs::Supported => result.push_str(&format!(r"(?:\{v})")),
 						Backrefs::Unsupported => {
@@ -981,7 +1009,7 @@ fn push_class_member(written: &mut String, (c, escaped): (char, bool)) {
 /// `[:alpha:]`, so `中` is a case of `[[:lower:]]`. A class name is one only
 /// inside a bracket expression; the `regex` crate nests them, and reads a `]`
 /// first in one, after any `^`, as a member.
-#[cfg(feature = "util.grep")]
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
 pub(crate) fn utf8_letter_classes(
 	pattern: std::borrow::Cow<'_, str>,
 	ignore_case: bool,
