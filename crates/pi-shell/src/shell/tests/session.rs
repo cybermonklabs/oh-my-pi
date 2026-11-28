@@ -439,6 +439,9 @@ fn is_zombie(pid: u32) -> bool {
 /// it must fire. That the timer fires is the claim, not its length: a write
 /// that waits in the kernel there holds the capture's reader too, so the run
 /// never returns and the bound fails the test, whatever the timer's length.
+/// A 2 s timer started once the run has returned must fire too: nothing the
+/// run leaves behind may hold the worker in the 2 s after it, however long
+/// the run took.
 #[cfg(unix)]
 #[test]
 fn a_run_that_overfills_its_capture_lets_a_timer_beside_it_fire() {
@@ -461,11 +464,14 @@ fn a_run_that_overfills_its_capture_lets_a_timer_beside_it_fire() {
 			)
 			.await;
 			timer.await.expect("the timer task");
+			tokio::spawn(tokio::time::sleep(Duration::from_secs(2)))
+				.await
+				.expect("the timer after the run");
 			run
 		}));
 	});
 	let (result, output) = rx.recv_timeout(BOUND).unwrap_or_else(|_| {
-		panic!("DEADLINE fired: the run or the timer beside it did not settle within {BOUND:?}")
+		panic!("DEADLINE fired: the run or a timer did not settle within {BOUND:?}")
 	});
 	assert_eq!(result.exit_code, Some(0), "{result:?}");
 	assert_eq!(output.len(), 300_002, "every byte of the run reached the capture");

@@ -787,7 +787,7 @@ pub(crate) mod held {
 	/// unpark between. A shell that waits for that output to be out sleeps
 	/// there until the output is out; a shell that does not wait has by then
 	/// run what comes next. `Err` names what was seen last once 10 s pass.
-	pub(crate) fn once_the_shell_waits<T>(
+	fn once_the_shell_waits<T>(
 		runtime: &tokio::runtime::Handle,
 		before: &HashSet<u32>,
 		mut look: impl FnMut() -> T,
@@ -812,6 +812,29 @@ pub(crate) mod held {
 			}
 			std::thread::sleep(Duration::from_millis(1));
 		}
+	}
+
+	/// How long the shell must still be waiting once it is first seen
+	/// waiting. The held output stays held all that time, so a shell that
+	/// waits for it sleeps through it; a wait that gives up after a shorter
+	/// bound, or a park on something other than the held output, has run
+	/// what comes next by then. 2 s is the hold these tests had before they
+	/// waited for the event: their input, not a value the shell computes.
+	pub(crate) const STILL_WAITING: Duration = Duration::from_secs(2);
+
+	/// `look`'s result once the shell is first seen waiting on output a
+	/// writer thread holds ([`once_the_shell_waits`]), and again
+	/// [`STILL_WAITING`] later, with that output still held: `[first,
+	/// later]`. `Err` names what was seen last if the shell is never seen
+	/// waiting within 10 s.
+	pub(crate) fn while_the_shell_waits<T>(
+		runtime: &tokio::runtime::Handle,
+		before: &HashSet<u32>,
+		mut look: impl FnMut() -> T,
+	) -> Result<[T; 2], String> {
+		let first = once_the_shell_waits(runtime, before, &mut look)?;
+		std::thread::sleep(STILL_WAITING);
+		Ok([first, look()])
 	}
 }
 
@@ -1266,9 +1289,10 @@ mod tests {
 	/// Runs `script` with fd 2 a full pipe, on the writer-thread route (the
 	/// test's child process), and fd 1 a regular file, which holds a
 	/// command's line as soon as the command wrote it. Nothing reads the pipe
-	/// until the shell is seen waiting ([`held::once_the_shell_waits`]), so
-	/// what a command hands to its writer thread stays there: a later
-	/// command's line on fd 1 by then shows that the later command ran before
+	/// until the shell is first seen waiting and again 2 s later
+	/// ([`held::while_the_shell_waits`]), so what a command hands to its
+	/// writer thread stays there: a later command's line on fd 1 at either
+	/// look shows that the later command ran before
 	/// the earlier command's output was out. Then the pipe is drained, and the
 	/// later command must run. Returns fd 1 while the pipe was held, fd 1 at
 	/// the end, and what the drained pipe held after its fill.
@@ -1291,9 +1315,10 @@ mod tests {
 		let out_w = std::fs::File::create(&out).unwrap();
 		let (driver, writers, seen) = (runtime.handle().clone(), held::writer_threads(), out.clone());
 		let held_thread = std::thread::spawn(move || {
-			let while_held = held::once_the_shell_waits(&driver, &writers, || {
+			let while_held = held::while_the_shell_waits(&driver, &writers, || {
 				std::fs::read_to_string(&seen).unwrap()
-			});
+			})
+			.map(|looks| looks.concat());
 			let mut all = Vec::new();
 			held_r.read_to_end(&mut all).unwrap();
 			(while_held, all)
@@ -1316,8 +1341,9 @@ mod tests {
 	}
 
 	/// One held-stderr case in the test's own child process: `after` is
-	/// absent while fd 2 is held, and present once it drains, and the held
-	/// text `held` reached fd 2.
+	/// absent while fd 2 is held, when the shell is first seen waiting and
+	/// still 2 s later, and present once it drains, and the held text `held`
+	/// reached fd 2.
 	#[cfg(target_os = "linux")]
 	fn next_command_waits_for_held_stderr(test: &str, script: &str, held: &str) {
 		crate::sys::in_blocking_writer_process(test, || {
