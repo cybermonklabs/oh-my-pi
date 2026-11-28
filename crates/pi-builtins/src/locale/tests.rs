@@ -15,8 +15,8 @@ const SHELL_ONLY_LOCALE: &str = "omp_rsync_latin1";
 /// `localedef`. ISO-8859-1 represents every byte, so rsync 3.5.1 under it
 /// prints a non-ASCII name's bytes (measured: `env -i LOCPATH=… LC_ALL=…
 /// rsync -ai "src/ünï.txt" dst/` prints them) where the C locale escapes
-/// them. `None` on a host without locale sources, which cannot host the
-/// scenario at all.
+/// them. `None` on a host without locale sources: the calling test skips
+/// what needs the locale.
 #[cfg(target_os = "linux")]
 fn shell_only_locale(dir: &Path) -> Option<PathBuf> {
 	let locales = dir.join("locales");

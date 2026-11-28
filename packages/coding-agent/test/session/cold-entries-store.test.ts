@@ -12,7 +12,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { convertToColdEntry, isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
-import type { RuntimeIdentity } from "@oh-my-pi/pi-coding-agent/session/runtime-identity";
 import {
 	CURRENT_SESSION_VERSION,
 	type SessionEntry,
@@ -100,10 +99,9 @@ async function writeTranscript(dir: string, records: readonly FixtureRecord[]): 
 
 /**
  * A session whose compaction keeps `u2` on: `u1` and `a1` lie before the cut,
- * and so does `m1`, a model change, which stays whole by kind. Every entry
- * carries `runtime` when given.
+ * and so does `m1`, a model change, which stays whole by kind.
  */
-function writeSession(dir: string, runtime?: RuntimeIdentity): Promise<string> {
+function writeSession(dir: string): Promise<string> {
 	const records: FixtureRecord[] = [
 		{ type: "message", id: "u1", message: { role: "user", content: `u1 ${BODY}`, timestamp: 1 } },
 		{ type: "model_change", id: "m1", model: "anthropic/claude-sonnet-4-20250514" },
@@ -112,7 +110,7 @@ function writeSession(dir: string, runtime?: RuntimeIdentity): Promise<string> {
 		{ type: "compaction", id: "c1", summary: `c1 ${BODY}`, firstKeptEntryId: "u2", tokensBefore: 1000 },
 		{ type: "message", id: "a2", message: assistant(`a2 ${BODY}`) },
 	];
-	return writeTranscript(dir, runtime ? records.map(record => ({ ...record, runtime })) : records);
+	return writeTranscript(dir, records);
 }
 
 /** Raw subprocess events a tool kept; a written line leaves them out. */
@@ -803,25 +801,9 @@ describe("cold entry store", () => {
 		},
 	);
 
-	it("shares one runtime object among the loaded entries a source checkout wrote", async () => {
-		using dir = TempDir.createSync("@omp-cold-entries-");
-		const runtime: RuntimeIdentity = {
-			version: "18.18.6",
-			commit: "0123456789abcdef0123456789abcdef01234567",
-			branch: "feature/session-memory",
-		};
-		const manager = await open(await writeSession(dir.path(), runtime));
-
-		// u1 and a1 are cold, u2 and a2 whole.
-		const runtimes = ["u1", "a1", "u2", "a2"].map(id => entry(manager, id).runtime);
-		expect(runtimes[0]).toEqual(runtime);
-		for (const shared of runtimes) expect(shared).toBe(runtimes[0]);
-	});
-
-	it("resolves the image reference a loaded entry's small runtime holds, as it does a larger runtime's", async () => {
+	it("resolves the image reference a loaded entry's runtime holds", async () => {
 		// If this regresses, a resumed entry whose runtime holds a provider image URL keeps that image's
-		// `blob:sha256:` reference in memory when the runtime is small enough to share among the entries,
-		// where a larger runtime, or the same value in any other field, gets its data URL back.
+		// `blob:sha256:` reference in memory, where the same value in any other field gets its data URL back.
 		using dir = TempDir.createSync("@omp-cold-entries-");
 		const dataUrl = `data:image/png;base64,${Buffer.alloc(48, 5).toString("base64")}`;
 		const runtime = {

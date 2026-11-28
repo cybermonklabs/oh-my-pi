@@ -3,7 +3,7 @@
 // stored the refused assistant turn. Every later request then replayed that
 // orphan as a bare user message, the quoted refusal got the next turn refused,
 // and the session could take no turn again — 14 Legion roles in 13 pods on
-// 2026-11-04 (INFRA-1191, measured in dispatch://INFRA-1182 over 493 replays).
+// 2026-11-04, measured over 493 replays.
 //
 // Three contracts here: the placeholder's model-visible text carries no
 // provider words, an orphan is never stored, and a session that already has

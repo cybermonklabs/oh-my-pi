@@ -49,7 +49,7 @@ import {
 	settingsStoreMask,
 } from "../secrets/session-store-mask";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
-import { type BlobPutOptions, type BlobPutResult, BlobStore, isBlobRef, lazyImageDataSync } from "./blob-store";
+import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import {
 	coldEntryForPersistence,
 	convertColdEntries,
@@ -58,7 +58,6 @@ import {
 	hydrateColdEntry,
 	hydrateKeptEntries,
 	isColdEntry,
-	jsonTextMayFit,
 	wholeTargetsOf,
 } from "./cold-entries";
 import {
@@ -739,8 +738,7 @@ export function conversationTip(
  */
 export class SessionEntryIndex {
 	#entriesById = new Map<string, SessionEntry>();
-	/** Children by parent: a lone child (most entries have one) is stored without an array. */
-	#children = new Map<string | null, SessionEntry | SessionEntry[]>();
+	#children = new Map<string | null, SessionEntry[]>();
 	#labels = new Map<string, string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
@@ -804,9 +802,8 @@ export class SessionEntryIndex {
 		}
 
 		const bucket = this.#children.get(entry.parentId);
-		if (bucket === undefined) this.#children.set(entry.parentId, entry);
-		else if (Array.isArray(bucket)) bucket.push(entry);
-		else this.#children.set(entry.parentId, [bucket, entry]);
+		if (bucket) bucket.push(entry);
+		else this.#children.set(entry.parentId, [entry]);
 
 		if (entry.type === "label") {
 			if (entry.label) this.#labels.set(entry.targetId, entry.label);
@@ -863,9 +860,7 @@ export class SessionEntryIndex {
 	}
 
 	childrenOf(parentId: string): SessionEntry[] {
-		const bucket = this.#children.get(parentId);
-		if (bucket === undefined) return [];
-		return Array.isArray(bucket) ? [...bucket] : [bucket];
+		return [...(this.#children.get(parentId) ?? [])];
 	}
 
 	labelFor(id: string): string | undefined {
@@ -1029,76 +1024,6 @@ export interface SessionContextBuildOptions extends BuildSessionContextOptions {
 	 * its accessors.
 	 */
 	measureOnly?: boolean;
-}
-
-/** Short strings shared across a load's entries; longer ones are mostly unique. */
-const INTERNED_STRING_MAX_UNITS = 64;
-/** Runtimes are shared up to this JSON length: a source checkout's, with commit and branch, runs past 64. */
-const INTERNED_RUNTIME_MAX_UNITS = 256;
-/** Distinct values one load shares at most, so unique values cannot grow the tables without bound. */
-const INTERNED_VALUES_MAX = 16_384;
-
-/**
- * Shares equal values among the entries one load parses, which the parser
- * gives each its own copy of: short strings of the entry and of its message
- * (a string's identity is not observable), each `parentId` with its parent's
- * `id`, and the `runtime` identity, the same for every entry one build wrote,
- * which is frozen once shared. Memory per entry is what a long session's
- * older entries keep in memory, so the copies add up.
- */
-class LoadedValueInterner {
-	readonly #strings = new Map<string, string>();
-	readonly #runtimes = new Map<string, object>();
-
-	/** Share `entry`'s values with the entries already interned; `parent` is its parent entry, if loaded. */
-	intern(entry: SessionEntry, parent: SessionEntry | undefined): void {
-		const holder = entry as unknown as Record<string, unknown>;
-		this.#internStrings(holder);
-		if (parent && entry.parentId === parent.id) holder.parentId = parent.id;
-		const runtime = holder.runtime;
-		if (typeof runtime === "object" && runtime !== null) holder.runtime = this.#internRuntime(runtime);
-		const message = entry.type === "message" ? holder.message : undefined;
-		if (typeof message === "object" && message !== null && !Array.isArray(message)) {
-			this.#internStrings(message as Record<string, unknown>);
-		}
-	}
-
-	#internStrings(holder: Record<string, unknown>): void {
-		for (const key of Object.keys(holder)) {
-			if (key === "id" || key === "parentId" || key === "timestamp") continue;
-			const value = holder[key];
-			if (typeof value !== "string" || value.length > INTERNED_STRING_MAX_UNITS) continue;
-			const shared = this.#strings.get(value);
-			if (shared !== undefined) holder[key] = shared;
-			else if (this.#strings.size < INTERNED_VALUES_MAX) this.#strings.set(value, value);
-		}
-	}
-
-	#internRuntime(runtime: object): object {
-		const key = internedRuntimeKey(runtime);
-		if (key === undefined) return runtime;
-		const shared = this.#runtimes.get(key);
-		if (shared) return shared;
-		if (this.#runtimes.size >= INTERNED_VALUES_MAX) return runtime;
-		this.#runtimes.set(key, Object.freeze(runtime));
-		return runtime;
-	}
-}
-
-/**
- * The JSON text of `runtime` as the key the loaded entries share it under, or
- * `undefined` when it is longer than {@link INTERNED_RUNTIME_MAX_UNITS} or
- * holds a blob reference, and so is shared with nothing: the load resolves a
- * reference in place after the stream, which a frozen runtime would refuse.
- * {@link jsonTextMayFit} rejects a large runtime without serializing it, so
- * an entry carrying one nested deeper than `JSON.stringify` recurses (a
- * transcript line can nest 400,000 levels) is read without the `RangeError`
- * serializing it raises, and one it accepts serializes.
- */
-function internedRuntimeKey(runtime: object): string | undefined {
-	if (!jsonTextMayFit(runtime, INTERNED_RUNTIME_MAX_UNITS, isBlobRef)) return undefined;
-	const key = stringifyJson(runtime);
-	return key !== undefined && key.length <= INTERNED_RUNTIME_MAX_UNITS ? key : undefined;
 }
 
 /** A session file streamed into memory, its older entries cold; see `SessionManager.#loadTranscript`. */
@@ -4667,18 +4592,6 @@ export class SessionManager {
 		this.#index = loaded.index;
 		this.#resetColdCut(loaded.coldStore, false);
 		warnRepairedUsage(loaded.repairedUsage);
-		SessionManager.#releaseLoadedTranscript(loaded);
-	}
-
-	/**
-	 * Empty a {@link LoadedTranscript} its manager took over. The promise that
-	 * delivered it can stay referenced by an engine cache after the load, and
-	 * would keep every entry alive after the manager released them.
-	 */
-	static #releaseLoadedTranscript(loaded: LoadedTranscript): void {
-		loaded.entries = [];
-		loaded.index = new SessionEntryIndex();
-		loaded.coldStore = undefined;
 	}
 
 	/**
@@ -4767,25 +4680,18 @@ export class SessionManager {
 			}
 		}
 		const measureLines = transcriptBytes >= TRANSCRIPT_READ_CAP;
-		// The entries live only in `intake`, emptied before this returns: an
-		// async function keeps its locals in a scope that its closures (and an
-		// engine call-site cache holding the last visitor) can keep alive, and
-		// that scope must not keep the transcript alive once the manager lets go.
-		const interner = new LoadedValueInterner();
 		// The blobs every entry names, cold ones too, by hash with their MIME types (see the end of the pass); only
 		// the blob tier's pass reads them, so without a tier none are collected.
 		const named = this.#blobs.tier ? new Map<string, string | undefined>() : undefined;
+		const entries: SessionEntry[] = [];
+		const index = new SessionEntryIndex();
 		const intake: {
-			entries: SessionEntry[];
-			index: SessionEntryIndex;
 			store: ColdEntryStore | undefined;
 			/** Entries before this index were offered to the store by a compaction's kept start. */
 			cooled: number;
 			/** Entries carrying replay metadata a resume strips, sanitized once the load-time passes ran. */
 			unsanitized: SessionEntry[];
 		} = {
-			entries: [],
-			index: new SessionEntryIndex(),
 			store: undefined,
 			cooled: 0,
 			unsanitized: [],
@@ -4840,15 +4746,14 @@ export class SessionManager {
 				) {
 					intake.unsanitized.push(entry);
 				}
-				interner.intern(entry, entry.parentId === null ? undefined : intake.index.get(entry.parentId));
-				intake.entries.push(entry);
-				intake.index.insert(entry);
+				entries.push(entry);
+				index.insert(entry);
 				// Before the entry can go cold: the blobs it names, which the open writes back and references.
 				if (named) collectBlobRefNames(entry, named);
 				if (this.#coldStoreEnabled && entry.type === "compaction") {
-					const keptStart = streamedKeptStart(intake.entries, entry, intake.cooled, id => intake.index.has(id));
+					const keptStart = streamedKeptStart(entries, entry, intake.cooled, id => index.has(id));
 					for (; intake.cooled < keptStart; intake.cooled++) {
-						const older = intake.entries[intake.cooled]!;
+						const older = entries[intake.cooled]!;
 						if (coldKindOf(older).wholeByKind) continue;
 						convertToColdEntry(older, openStore, { imagesExternalized: true, paced: true });
 					}
@@ -4862,23 +4767,21 @@ export class SessionManager {
 				throw new SessionReadConflictError(filePath);
 			}
 			if (header && !migration) migration = startMigration(header);
-			intake.index.settleLeaf(intake.entries);
-			const boundary = this.#coldStoreEnabled
-				? coldBoundary(intake.entries, intake.index.branchView(), undefined)
-				: undefined;
-			if (boundary) hydrateKeptEntries(intake.entries, boundary, { resolveBlobs: false });
+			index.settleLeaf(entries);
+			const boundary = this.#coldStoreEnabled ? coldBoundary(entries, index.branchView(), undefined) : undefined;
+			if (boundary) hydrateKeptEntries(entries, boundary, { resolveBlobs: false });
 			// Prune records, then patch records, apply after migration, to targets
 			// made whole without their images (wholeTargetsOf); convertColdEntries
 			// below returns those to the store.
-			const targets = wholeTargetsOf(intake.index);
-			applyToolResultPrunes(intake.entries, targets);
-			applyEntryPatches(intake.entries, targets);
+			const targets = wholeTargetsOf(index);
+			applyToolResultPrunes(entries, targets);
+			applyEntryPatches(entries, targets);
 			// Sanitize after the load-time passes, as a load of the whole transcript
 			// does, since a pass can change what an entry replays: every whole entry,
 			// and each entry the stream found replay metadata on, made whole for it.
 			for (const entry of intake.unsanitized) hydrateColdEntry(entry, { resolveBlobs: false });
 			intake.unsanitized = [];
-			for (const entry of intake.entries) {
+			for (const entry of entries) {
 				if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) sanitized = true;
 			}
 			// Put in the store every entry the boundary leaves cold that the load
@@ -4886,36 +4789,32 @@ export class SessionManager {
 			// kept start that the leaf's path leaves, and one a load-time pass
 			// (writing through an accessor) or the replay-metadata stripping made
 			// whole, which goes back with the values it now holds.
-			if (boundary) convertColdEntries(intake.entries, boundary, openStore, { paced: true });
+			if (boundary) convertColdEntries(entries, boundary, openStore, { paced: true });
 			// The blobs this session names get its reference rows, so another session's delete keeps them: those
 			// of every entry the stream read (`named`), the ones now cold included. A fork's come with its own write.
 			// The active snapcompact compaction is looked up among every entry, since a cold entry (a patch record)
 			// can lie on its branch, by tree fields a cold entry keeps; only the whole entries are walked for blobs.
 			await resolveBlobRefsInEntries(
-				intake.entries.filter(entry => !isColdEntry(entry)),
+				entries.filter(entry => !isColdEntry(entry)),
 				this.#blobs,
 				fork ? undefined : filePath,
-				{ collected: named, transcript: intake.entries },
+				{ collected: named, transcript: entries },
 			);
-			if (intake.store && !intake.entries.some(isColdEntry)) {
+			if (intake.store && !entries.some(isColdEntry)) {
 				intake.store.close();
 				intake.store = undefined;
 			}
-			const loaded: LoadedTranscript = {
+			return {
 				...visited,
 				header: visited.invalidHeader ? undefined : header,
-				entries: intake.entries,
-				index: intake.index,
+				entries,
+				index,
 				coldStore: intake.store,
 				migrated: migration?.needed ?? false,
 				sanitized,
 				repairedUsage,
 				oversizedLines,
 			};
-			intake.entries = [];
-			intake.index = new SessionEntryIndex();
-			intake.store = undefined;
-			return loaded;
 		} catch (error) {
 			intake.store?.close();
 			throw error;
@@ -7521,7 +7420,6 @@ export class SessionManager {
 		manager.#resetColdCut(loaded.coldStore, false);
 		// Stripped replay metadata changed loaded entries in place, as a resume counts it.
 		if (loaded.sanitized) manager.#bodyRevision++;
-		SessionManager.#releaseLoadedTranscript(loaded);
 		if (options?.repairInterruptedTail) {
 			const repairedFrom = history.length;
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
@@ -7658,9 +7556,6 @@ export class SessionManager {
 			preloaded,
 			opened: { probedCwd: probed.header?.cwd, sessionDir, initialCwd: options?.initialCwd },
 		});
-		// A finished async call can stay referenced by an engine cache; drop the
-		// probe's copy of the entries so it cannot outlive the manager's.
-		if (probed.loaded) probed.loaded.entries = [];
 		return manager;
 	}
 
