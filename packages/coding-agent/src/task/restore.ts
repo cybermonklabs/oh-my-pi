@@ -25,7 +25,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, stringProperty } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails, taskCardAgentIds } from "@oh-my-pi/pi-tui/tools/task";
-import { AsyncJobError } from "../async";
+import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { readEvalAgentJobRecord } from "../eval/agent-job-records";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
@@ -224,45 +224,60 @@ async function restoreSubagents(
 		return relaunchedByCutOffCall(branch, children.relaunched, children.others);
 	};
 	for (const { key, sub, ref, init } of relaunches) {
-		const id = sub.agentId;
-		const sessionFileOfRef = ref.sessionFile;
-		const agentName = persistedAgentName(ref.displayName, init);
-		const structured = init.tools.includes("yield");
-		const restoreSkipped = skippedByCallOf(key);
-		manager.register(
-			"task",
-			id,
-			async ({ signal }) => {
-				const result = await runSubagentFollowUpTurn({
-					id,
-					agent: persistedAgentDefinition(ref.displayName, init),
-					message: init.task,
-					restore: true,
-					restoreSkipped,
-					structured,
-					workPoolYieldItems: init.workPoolYieldItems,
-					outputSchema: init.outputSchema,
-					outputSchemaMode: init.outputSchemaMode,
-					signal,
-					eventBus: options.eventBus,
-					subagentEventBus: options.subagentEventBus,
-					artifactsDir: path.dirname(sessionFileOfRef),
-					maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
-					...softRequestBudgetFor(agentName, session.settings),
-				});
-				const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
-				const structuredOutput = result.structuredOutput;
-				if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
-					throw new AsyncJobError(text, structuredOutput);
-				}
-				return structuredOutput ? { text, structured: structuredOutput } : text;
-			},
-			{ id, agentId: id, ownerId: ref.parentId },
-		);
+		registerRelaunch(session, options, manager, sub.agentId, ref, init, skippedByCallOf(key));
 	}
 	const ids = relaunches.map(({ sub }) => sub.agentId);
 	if (ids.length > 0) logger.info("Restored interrupted subagents", { ids });
 	return { ids, skippedByCall: skippedByCallOf(null) };
+}
+
+/**
+ * Registers the job that goes on with relaunched subagent `id`'s cut-off turn. The job lives as long as that turn
+ * runs, so it is built here, apart from {@link restoreSubagents}: a closure made there shares the scope that holds
+ * every transcript restore read, and would keep them all in memory for as long as the job runs.
+ */
+function registerRelaunch(
+	session: AgentSession,
+	options: RestoreOptions,
+	manager: AsyncJobManagerApi,
+	id: string,
+	ref: Relaunch["ref"],
+	init: Relaunch["init"],
+	restoreSkipped: RestoreSkippedCalls,
+): void {
+	const sessionFileOfRef = ref.sessionFile;
+	const agentName = persistedAgentName(ref.displayName, init);
+	const structured = init.tools.includes("yield");
+	manager.register(
+		"task",
+		id,
+		async ({ signal }) => {
+			const result = await runSubagentFollowUpTurn({
+				id,
+				agent: persistedAgentDefinition(ref.displayName, init),
+				message: init.task,
+				restore: true,
+				restoreSkipped,
+				structured,
+				workPoolYieldItems: init.workPoolYieldItems,
+				outputSchema: init.outputSchema,
+				outputSchemaMode: init.outputSchemaMode,
+				signal,
+				eventBus: options.eventBus,
+				subagentEventBus: options.subagentEventBus,
+				artifactsDir: path.dirname(sessionFileOfRef),
+				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
+				...softRequestBudgetFor(agentName, session.settings),
+			});
+			const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+			const structuredOutput = result.structuredOutput;
+			if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
+				throw new AsyncJobError(text, structuredOutput);
+			}
+			return structuredOutput ? { text, structured: structuredOutput } : text;
+		},
+		{ id, agentId: id, ownerId: ref.parentId },
+	);
 }
 
 /** A subagent of a parent's transcript, and the calls of the parent its current run was requested under ({@link SpawnRecords.callsOf}). */
