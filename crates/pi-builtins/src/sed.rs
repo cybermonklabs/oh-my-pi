@@ -9845,4 +9845,33 @@ mod tests {
 		assert_eq!(code, 0, "{}", capture.err());
 		assert_eq!(std::fs::read(dir.path().join("output.txt")).unwrap(), b"saved\n");
 	}
+
+	/// GNU sed 4.9's answers. Under `I` in a UTF-8 locale glibc compares a
+	/// range with the upper case of its ends, so `[a-Z]` runs from `A` to `Z`
+	/// and `[A-z]` holds no `_`, and `ı`, whose upper case is `I` there, is a
+	/// case of `I`, as `grep -i` reads them. Regressed: `[a-Z]` was refused as
+	/// a range that runs backwards, `[A-z]` matched `_`, and `I` did not
+	/// match `ı`.
+	#[test]
+	fn the_i_flag_folds_ranges_and_the_dotless_i_in_a_utf8_locale() {
+		for (script, stdin, expected) in [
+			("s/[a-Z]/x/I", "b\n", "x\n"),
+			("s/[A-z]/x/I", "_\n", "_\n"),
+			("/[A-z]/Id", "_\n", "_\n"),
+			("s/I/x/I", "\u{131}\n", "x\n"),
+			("s/[[:upper:]]/x/I", "\u{131}\n", "x\n"),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin.as_bytes().to_vec(), "/");
+			host.set_test_var("LC_ALL", "C.UTF-8");
+			let argv = Sed::rewrite_argv(vec!["sed".into(), script.into()]).unwrap();
+			let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+			let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+			assert_eq!(
+				(code, capture.out().as_str()),
+				(0, expected),
+				"sed {script}: {}",
+				capture.err()
+			);
+		}
+	}
 }
