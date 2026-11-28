@@ -64,6 +64,9 @@ pub struct ProcessingContext {
 	pub length:           usize,
 	pub quiet:            bool,
 	pub posix:            bool,
+	/// Whether the shell sets `POSIXLY_CORRECT`, even empty, under which
+	/// GNU's dfa takes a class name without its outer brackets.
+	pub posixly_correct:  bool,
 	pub separate:         bool,
 	pub sandbox:          bool,
 	pub unbuffered:       bool,
@@ -1099,6 +1102,7 @@ fn compile_address(
 			}
 			let regex = compile_regex(&re.pattern, context, icase, multiline)
 				.or_else(|msg| compilation_error_before(lines, line, msg))?;
+			check_class_syntax(&re.pattern, context)?;
 			Ok(Address::Re(regex.map(Rc::new)))
 		},
 		'$' => {
@@ -1418,6 +1422,7 @@ fn compile_subst_command(
 	{
 		return subst_flags_error(lines, line, invalid_reference(subst.replacement.max_group_number));
 	}
+	check_class_syntax(&parsed.pattern, context)?;
 	cmd.data = CommandData::Substitution(subst);
 
 	parse_command_ending(lines, line)?;
@@ -1432,6 +1437,17 @@ fn subst_flags_error<T>(lines: &ScriptLineProvider, line: &ScriptCharProvider, m
 	} else {
 		compilation_error_through_newline(lines, line, msg)
 	}
+}
+
+/// GNU's dfa refuses a class name without its outer brackets, such as
+/// `[:alpha:]`, once glibc has compiled the pattern: with no location, and
+/// with sed's panic status, 4. Under `POSIXLY_CORRECT`, even empty, it only
+/// warns, and sed takes the pattern.
+fn check_class_syntax(pattern: &str, context: &ProcessingContext) -> SedResult<()> {
+	if context.posixly_correct {
+		return Ok(());
+	}
+	crate::bre::check_class_syntax(pattern).map_err(|error| SedError::new(4, error.gnu_message()))
 }
 
 // Handles y
@@ -9317,6 +9333,7 @@ const USAGE: &str = "sed [OPTION]... [script] [file]...";
 fn sed_main(matches: &ArgMatches, host: &mut Host) -> SedResult<()> {
 	let (scripts, files) = get_scripts_files(matches)?;
 	let mut context = build_context(matches, host.paths());
+	context.posixly_correct = host.var("POSIXLY_CORRECT").is_some();
 
 	let executable = compiler::compile_with_stdin(scripts, &mut context, host.stdin.file().clone())?;
 	process_all_files(executable, files, &mut context, host)?;
@@ -9530,6 +9547,7 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths) -> ProcessingContext 
 		length:           matches.get_one::<u32>("length").map_or(70, |v| *v as usize),
 		quiet:            matches.get_flag("quiet"),
 		posix:            matches.get_flag("posix"),
+		posixly_correct:  false,
 		separate:         matches.get_flag("separate"),
 		sandbox:          matches.get_flag("sandbox"),
 		unbuffered:       matches.get_flag("unbuffered"),
