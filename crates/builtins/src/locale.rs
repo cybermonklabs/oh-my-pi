@@ -192,3 +192,25 @@ pub(crate) fn numeric_symbols(host: &Host) -> NumericSymbols {
 		},
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::codeset_is_utf8;
+
+	/// A locale name is UTF-8 by its codeset, also when it is the codeset
+	/// alone, as in `LC_CTYPE=UTF-8`. Only a name the system loads counts
+	/// (see `ctype_is_utf8`), and glibc loads none named `UTF-8`. Regressed:
+	/// a bare `UTF-8` read as a name with no codeset.
+	#[test]
+	fn a_bare_utf8_name_is_a_utf8_codeset() {
+		for (name, utf8) in [
+			("UTF-8", true),
+			("utf8", true),
+			("en_US", false),
+			("C.UTF-8", true),
+			("de_DE.ISO-8859-1@euro", false),
+		] {
+			assert_eq!(codeset_is_utf8(name), utf8, "{name}");
+		}
+	}
+}
