@@ -5373,7 +5373,8 @@ mod ended_subshell_output {
 	/// is in the socket, so after the test may have read it: while the shell
 	/// is blocked, the test waits for that wake
 	/// ([`ControlHandle::poll_runnable`]), as a host does, and fails if the
-	/// shell has not idled within `IDLE_BOUND` of the line.
+	/// shell has not idled within `IDLE_BOUND` of the line, or within
+	/// `WORK_BOUND` steps that did not block.
 	#[test]
 	fn a_cancel_runs_no_trap_in_an_ended_subshell() {
 		/// From fd 2's line to the idle shell. Measured with this loop on
@@ -5382,6 +5383,12 @@ mod ended_subshell_output {
 		/// 64 busy loops). 10 s is over 100 times that and well inside the
 		/// 240 s a test gets in `.config/nextest.toml`.
 		const IDLE_BOUND: Duration = Duration::from_secs(10);
+		/// The shell's own work from fd 2's line to the idle shell, in steps
+		/// that did not block: a step that only finds the shell waiting for the
+		/// writer thread is not counted, so the bound does not depend on when
+		/// that thread runs, and a shell that spins in place of ending the
+		/// cancelled run fails here long before `IDLE_BOUND`.
+		const WORK_BOUND: u32 = 1_000;
 		crate::sys::in_blocking_writer_process(
 			concat!(module_path!(), "::a_cancel_runs_no_trap_in_an_ended_subshell"),
 			|| {
@@ -5395,7 +5402,7 @@ mod ended_subshell_output {
 				let ctl = rig.shell().control();
 				let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
 				let mut cx = Context::from_waker(&waker);
-				let mut ended = false;
+				let (mut ended, mut working) = (false, 0u32);
 				loop {
 					let (shell, host, store) = rig.parts();
 					let step = shell.step(&mut Cx { host, store }, Budget::default());
@@ -5404,7 +5411,6 @@ mod ended_subshell_output {
 						"the cancelled run did not end and idle within {IDLE_BOUND:?} of fd 2's line"
 					);
 					match step {
-						Step::Done { .. } => ended = true,
 						Step::Idle => break,
 						Step::Blocked => {
 							while ctl.poll_runnable(&mut cx).is_pending() {
@@ -5417,7 +5423,15 @@ mod ended_subshell_output {
 								std::thread::park_timeout(left);
 							}
 						},
-						_ => {},
+						step => {
+							ended |= matches!(step, Step::Done { .. });
+							working += 1;
+							assert!(
+								working < WORK_BOUND,
+								"the cancelled run did not end and idle within {WORK_BOUND} steps that \
+								 did not block"
+							);
+						},
 					}
 				}
 				assert!(ended, "the shell idled before it reported the cancelled run's end");
