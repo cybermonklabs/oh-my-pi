@@ -1156,3 +1156,27 @@ mod tests {
 		]);
 	}
 }
+
+/// INFRA-5336 plant, never merged: a doctest whose callee writes a skip line
+/// on stderr at run time, then another line (the coverage audit's DX1 and
+/// D-cut14-c-21 shapes).
+///
+/// ```
+/// pi_diff::planted_callee_skips();
+/// ```
+#[doc(hidden)]
+pub fn planted_callee_skips() {
+	eprintln!("skipped: no reference rsync");
+	eprintln!("a line on stderr after the skip");
+}
+
+/// INFRA-5336 plant, never merged: a doctest whose callee writes a line in
+/// other words on stdout at run time (D-cut14-c-17).
+///
+/// ```
+/// pi_diff::planted_callee_reports();
+/// ```
+#[doc(hidden)]
+pub fn planted_callee_reports() {
+	println!("no free port: nothing to test");
+}
