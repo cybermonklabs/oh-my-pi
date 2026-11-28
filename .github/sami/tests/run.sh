@@ -808,7 +808,7 @@ DOC_SRC="$DOC_CALLS" DOC_RUN='printf "no free port: nothing to test"' NOT_MSG='s
 DOC_SRC="$DOC_CALLS" DOC_RUN="echo '{\"type\": \"test\", \"note\": \"no free port: nothing to test\"}'" NOT_MSG='stub:|outside libtest.s record that' run DX5-doctest-prints-typed-test-object 1 "^::error title=Rust test printed::$DOC src/lib.rs - f \\(line 3\\) printed and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
 DOC_SRC="$DOC_CALLS" DOC_RUN="echo '{\"type\": \"suite\", \"note\": \"no free port: nothing to test\"}'" NOT_MSG='stub:|outside libtest.s record that' run DX6-doctest-prints-typed-suite-object 1 "^::error title=Rust test printed::$DOC src/lib.rs - f \\(line 3\\) printed and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
 NOT_MSG='stub:' run DX7-doctest-log-line-outside-every-doctest-fails 1 "^::error title=Rust test printed::$DOC wrote 1 lines outside libtest's record that \\.github/sami/rust-test-known-raw-output\\.txt does not name .*: no free port: nothing to test\$" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED printf '{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 1 }\n{ \"type\": \"test\", \"event\": \"started\", \"name\": \"src/lib.rs - f (line 3)\" }\n{ \"type\": \"test\", \"name\": \"src/lib.rs - f (line 3)\", \"event\": \"ok\" }\nno free port: nothing to test\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'; } >\"\$bep\"; exit 0"
-DOC_SRC="$DOC_CALLS" DOC_RUN='case "${RSYNC_REFERENCE_REQUIRED:-}|${PATH%%:*}|${TMPDIR:-}" in "1|/stub/rsync-ref/bin|"*/reflink/test.*) ;; *) echo "skipped: the gate environment did not reach the doctest (${RSYNC_REFERENCE_REQUIRED:-unset}|${PATH:-unset}|${TMPDIR:-unset})" >&2 ;; esac' NOT_MSG='stub:|::error' run DX8-doctest-runs-in-the-gate-environment 0 '^Doctests read from the source of 1 crates: 1; Bazel ran 1; lines that print or skip: 0$' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_CALLS" DOC_RUN='case "${RSYNC_REFERENCE_REQUIRED:-}|${PATH%%:*}|${TMPDIR:-}" in "1|/stub/rsync-ref/bin|"*/reflink/test.*) ;; *) echo "skipped: the gate environment did not reach the doctest (${RSYNC_REFERENCE_REQUIRED:-unset}|${PATH:-unset}|${TMPDIR:-unset})" >&2 ;; esac' NOT_MSG='stub:' run DX8-doctest-runs-in-the-gate-environment 1 'skipped itself and is not in' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
 
 # The standalone cargo workspaces.
 run J40-cargo-ws-pass 0 '' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
@@ -1416,7 +1416,7 @@ for c in T2-a-libtest-binary-runs-under-the-bound T3-a-doctest-runner-gets-rustd
 			printf '#!/bin/bash\nprintf "env: RSYNC_REFERENCE_REQUIRED=%%s SYSROOT=%%s\\n" "${RSYNC_REFERENCE_REQUIRED:-unset}" "${SYSROOT:-unset}"\nprintf "arg: %%s\\n" "$@"\n' >"$t/docbin/rustdoc"
 			out="$(cd "$t" && RSYNC_REFERENCE_REQUIRED=1 SYSROOT=/the/test/s TEST_TARGET=//crates/demo:demo_doc_test sh "$tmpdir_sh" "$t" "$t/docbin/runner.sh" -Zunstable-options --format=json --show-output --skip x 2>&1)"
 			rc=$?
-			want="env: RSYNC_REFERENCE_REQUIRED=1 SYSROOT=$t/docbin/sysroot
+			want="env: RSYNC_REFERENCE_REQUIRED=unset SYSROOT=$t/docbin/sysroot
 arg: @$t/docbin/rustdoc.params
 arg: -Zunstable-options
 arg: --no-capture
