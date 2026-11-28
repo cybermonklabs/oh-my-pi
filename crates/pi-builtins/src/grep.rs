@@ -49,6 +49,7 @@ use regex_automata::{
 	},
 };
 use regex_syntax::{
+	ast::{self, Ast},
 	hir::{self, Hir, HirKind},
 	is_word_character,
 };
@@ -757,14 +758,16 @@ fn normalize_context_args(argv: Vec<OsString>) -> Vec<OsString> {
 /// match the text `(a)\1` rather than the bytes the user typed. The literal
 /// fallback must reproduce the user's pattern, which is what it did before the
 /// translation step existed. Returns the patterns that compiled instead of
-/// `patterns` when any fell back. `unicode` is as for [`for_locale`]. A
-/// pattern the engine refuses only as bigger than its size limit falls back
-/// too where `too_big` is [`TooBig::Literal`].
+/// `patterns` when any fell back. `unicode` is as for [`for_locale`], and each
+/// stand-in of `stand_ins` in a fallback is read as its byte, as in the
+/// patterns. A pattern the engine refuses only as bigger than its size limit
+/// falls back too where `too_big` is [`TooBig::Literal`].
 fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 	builder: &RegexMatcherBuilder,
 	patterns: &[P],
 	fallbacks: &[F],
 	unicode: bool,
+	stand_ins: Option<&StandIns>,
 	too_big: TooBig,
 ) -> Result<(RegexMatcher, Option<Vec<String>>), String> {
 	debug_assert_eq!(patterns.len(), fallbacks.len());
@@ -783,7 +786,10 @@ fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 			match builder.build(pattern) {
 				Ok(_) => Ok(pattern.to_owned()),
 				Err(error) if refused(&error) => Err(error.to_string()),
-				Err(_) => Ok(for_locale(regex::escape(fallback.as_ref()).into(), unicode).into_owned()),
+				Err(_) => {
+					let escaped = for_locale(regex::escape(fallback.as_ref()).into(), unicode);
+					Ok(read_back(stand_ins, escaped).into_owned())
+				},
 			}
 		})
 		.collect::<Result<_, _>>()?;
@@ -857,6 +863,352 @@ fn for_locale(pattern: std::borrow::Cow<'_, str>, unicode: bool) -> std::borrow:
 		escaped = c == '\\' && !escaped;
 	}
 	std::borrow::Cow::Owned(written)
+}
+
+/// In a UTF-8 locale, the bytes of the patterns that are not UTF-8: the
+/// translators read each as a private-use character no pattern holds, its
+/// stand-in ([`Self::text`]), and [`Self::finish`] writes each stand-in of a
+/// translation back as its byte.
+struct StandIns {
+	/// The first of the 128 private-use characters that stand in for the
+	/// bytes 0x80 to 0xFF: a block no pattern holds a character of.
+	base:        u32,
+	/// `-i`.
+	ignore_case: bool,
+}
+
+impl StandIns {
+	/// `None` where every pattern is UTF-8, and where the patterns hold a
+	/// character of every such block; a byte that is not UTF-8 is then read
+	/// as U+FFFD, as before.
+	fn new(patterns: &[Vec<u8>], ignore_case: bool) -> Option<Self> {
+		if patterns.iter().all(|pattern| std::str::from_utf8(pattern).is_ok()) {
+			return None;
+		}
+		let held = |base: u32| {
+			patterns.iter().any(|pattern| {
+				pattern.utf8_chunks().any(|chunk| {
+					chunk.valid().chars().any(|c| (base..base + 0x80).contains(&u32::from(c)))
+				})
+			})
+		};
+		// The blocks of the private-use planes 15 and 16, from the top.
+		(0..0x400)
+			.map(|block| 0x10_FF80 - 0x80 * block)
+			.find(|&base| !held(base))
+			.map(|base| Self { base, ignore_case })
+	}
+
+	/// `pattern` as the translators read it: its UTF-8 as text, and each
+	/// other byte as its stand-in.
+	fn text(&self, pattern: &[u8]) -> String {
+		let mut text = String::with_capacity(pattern.len());
+		for chunk in pattern.utf8_chunks() {
+			text.push_str(chunk.valid());
+			text.extend(chunk.invalid().iter().map(|&byte| {
+				char::from_u32(self.base + u32::from(byte & 0x7F)).unwrap_or(char::REPLACEMENT_CHARACTER)
+			}));
+		}
+		text
+	}
+
+	/// The byte that `c`, a character of a [`Self::text`], stands in for.
+	fn byte(&self, c: char) -> Option<u8> {
+		let offset = u32::from(c).checked_sub(self.base)?;
+		u8::try_from(offset).ok().filter(|&offset| offset < 0x80).map(|offset| 0x80 | offset)
+	}
+
+	/// `pattern`, a translation of a [`Self::text`] in the `regex` crate's
+	/// syntax, with each stand-in read as its byte. A stand-in matches its
+	/// byte, inside a character too. In a bracket expression it is no member,
+	/// as no character is such a byte, and it ends a range as the character of
+	/// its value. Without case such a range holds the characters whose upper
+	/// case is in it, its other end upper-cased (`[z-\351]` is `Z` to `é`), as
+	/// GNU grep reads it.
+	fn finish<'a>(&self, pattern: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
+		if !pattern.chars().any(|c| self.byte(c).is_some()) {
+			return pattern;
+		}
+		let Ok(mut tree) = ast::parse::Parser::new().parse(&pattern) else {
+			return pattern;
+		};
+		self.read_bytes(&mut tree);
+		let mut written = String::with_capacity(pattern.len() * 2);
+		let _ = ast::print::Printer::new().print(&tree, &mut written);
+		std::borrow::Cow::Owned(written)
+	}
+
+	/// Writes each stand-in of `tree` as [`Self::finish`] reads it.
+	fn read_bytes(&self, tree: &mut Ast) {
+		match tree {
+			Ast::Literal(literal) => {
+				if let Some(byte) = self.byte(literal.c) {
+					let span = literal.span;
+					*tree = byte_literal(span, byte);
+				}
+			},
+			Ast::ClassBracketed(class) => self.read_class_bytes(class),
+			Ast::Repetition(repetition) => self.read_bytes(&mut repetition.ast),
+			Ast::Group(group) => self.read_bytes(&mut group.ast),
+			Ast::Alternation(alternation) => {
+				alternation.asts.iter_mut().for_each(|ast| self.read_bytes(ast));
+			},
+			Ast::Concat(concat) => concat.asts.iter_mut().for_each(|ast| self.read_bytes(ast)),
+			_ => {},
+		}
+	}
+
+	fn read_class_bytes(&self, class: &mut ast::ClassBracketed) {
+		self.read_set_bytes(&mut class.kind);
+		if holds_nothing(&class.kind) {
+			// A list of bytes that are not UTF-8 alone holds no character, and
+			// its negation every one.
+			let span = class.span;
+			let literal = |c| {
+				Box::new(ast::ClassSet::Item(ast::ClassSetItem::Literal(char_literal(span, c))))
+			};
+			class.kind = if class.negated {
+				ast::ClassSet::Item(ast::ClassSetItem::Range(ast::ClassSetRange {
+					span,
+					start: char_literal(span, '\0'),
+					end: char_literal(span, char::MAX),
+				}))
+			} else {
+				ast::ClassSet::BinaryOp(ast::ClassSetBinaryOp {
+					span,
+					kind: ast::ClassSetBinaryOpKind::Intersection,
+					lhs: literal('a'),
+					rhs: literal('b'),
+				})
+			};
+			class.negated = false;
+		}
+	}
+
+	fn read_set_bytes(&self, set: &mut ast::ClassSet) {
+		match set {
+			ast::ClassSet::Item(item) => self.read_item_bytes(item),
+			ast::ClassSet::BinaryOp(op) => {
+				self.read_set_bytes(&mut op.lhs);
+				self.read_set_bytes(&mut op.rhs);
+			},
+		}
+	}
+
+	fn read_item_bytes(&self, item: &mut ast::ClassSetItem) {
+		match item {
+			ast::ClassSetItem::Literal(literal) => {
+				if self.byte(literal.c).is_some() {
+					let span = literal.span;
+					*item = ast::ClassSetItem::Empty(span);
+				}
+			},
+			ast::ClassSetItem::Range(range) => {
+				let (start, end) = (self.byte(range.start.c), self.byte(range.end.c));
+				if start.is_none() && end.is_none() {
+					return;
+				}
+				let first = start.map_or(range.start.c, char::from);
+				let last = end.map_or(range.end.c, char::from);
+				if self.ignore_case {
+					let low = if start.is_some() { first } else { upper(first) };
+					let high = if end.is_some() { last } else { upper(last) };
+					if low <= high {
+						let span = range.span;
+						*item = upper_case_range(span, low, high);
+						return;
+					}
+				}
+				range.start = char_literal(range.start.span, first);
+				range.end = char_literal(range.end.span, last);
+			},
+			ast::ClassSetItem::Bracketed(class) => self.read_class_bytes(class),
+			ast::ClassSetItem::Union(union) => {
+				union.items.iter_mut().for_each(|item| self.read_item_bytes(item));
+			},
+			_ => {},
+		}
+	}
+}
+
+/// `pattern` with each stand-in of `stand_ins` read as its byte
+/// ([`StandIns::finish`]); as it is where there are none.
+fn read_back<'a>(stand_ins: Option<&StandIns>, pattern: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
+	let Some(stand_ins) = stand_ins else {
+		return pattern;
+	};
+	stand_ins.finish(pattern)
+}
+
+/// `(?-u:\xHH)`: the byte `byte`, inside a character too.
+fn byte_literal(span: ast::Span, byte: u8) -> Ast {
+	let item = |kind| ast::FlagsItem { span, kind };
+	Ast::group(ast::Group {
+		span,
+		kind: ast::GroupKind::NonCapturing(ast::Flags {
+			span,
+			items: vec![
+				item(ast::FlagsItemKind::Negation),
+				item(ast::FlagsItemKind::Flag(ast::Flag::Unicode)),
+			],
+		}),
+		ast: Box::new(Ast::literal(ast::Literal {
+			span,
+			kind: ast::LiteralKind::HexFixed(ast::HexLiteralKind::X),
+			c: char::from(byte),
+		})),
+	})
+}
+
+/// `\x{…}`: the character `c`.
+fn char_literal(span: ast::Span, c: char) -> ast::Literal {
+	ast::Literal { span, kind: ast::LiteralKind::HexBrace(ast::HexLiteralKind::X), c }
+}
+
+/// Whether `set` holds no item, once the stand-ins left it.
+fn holds_nothing(set: &ast::ClassSet) -> bool {
+	fn item_holds_nothing(item: &ast::ClassSetItem) -> bool {
+		match item {
+			ast::ClassSetItem::Empty(_) => true,
+			ast::ClassSetItem::Union(union) => union.items.iter().all(item_holds_nothing),
+			_ => false,
+		}
+	}
+	matches!(set, ast::ClassSet::Item(item) if item_holds_nothing(item))
+}
+
+/// The characters whose upper case ([`upper`]) lowers to another one and
+/// that GNU grep matches with that upper case: `ſ` (`S` lowers to `s`),
+/// `ı`, `ς`, `µ`, the title-case digraphs (`ǅ`) and the like. A range read
+/// without case holds each where it holds its upper case
+/// ([`upper_case_range`]): `[a-\351]` holds `ı` and `ſ`. GNU grep 3.11
+/// leaves out nine such letters, the Cyrillic ones from U+1C80 to U+1C88:
+/// `ᲀ` matches `В` and `в`, but neither of them matches `ᲀ`.
+/// Written by `tools/gen-grep-case.py` from Unicode 16.0's `UnicodeData.txt`.
+const UNPAIRED_LOWER: [char; 18] = [
+	'\u{b5}', '\u{131}', '\u{17f}', '\u{1c5}', '\u{1c8}', '\u{1cb}', '\u{1f2}', '\u{345}',
+	'\u{3c2}', '\u{3d0}', '\u{3d1}', '\u{3d5}', '\u{3d6}', '\u{3f0}', '\u{3f1}', '\u{3f5}',
+	'\u{1e9b}', '\u{1fbe}',
+];
+
+/// `c`'s upper case: Unicode's simple mapping, where a mapping to several
+/// characters (`ß` to `SS`) leaves `c`, but a letter with a ypogegrammeni
+/// (`ᾀ`) has its titlecase letter (`ᾈ`).
+fn upper(c: char) -> char {
+	let mut mapped = c.to_uppercase();
+	match (mapped.next(), mapped.next()) {
+		(Some(upper), None) => upper,
+		_ => {
+			let simple = match u32::from(c) {
+				0x1F80..=0x1F87 | 0x1F90..=0x1F97 | 0x1FA0..=0x1FA7 => char::from_u32(u32::from(c) + 8),
+				0x1FB3 | 0x1FC3 | 0x1FF3 => char::from_u32(u32::from(c) + 9),
+				_ => None,
+			};
+			simple.unwrap_or(c)
+		},
+	}
+}
+
+/// `c`'s lower case: Unicode's simple mapping, where `İ` is `i`.
+fn lower(c: char) -> char {
+	let mut mapped = c.to_lowercase();
+	match (mapped.next(), mapped.next()) {
+		(Some(lower), None) => lower,
+		_ if c == '\u{130}' => 'i',
+		_ => c,
+	}
+}
+
+/// The bracket-expression items that hold the characters whose upper case
+/// ([`upper`]) is from `low` to `high`.
+fn upper_case_range(span: ast::Span, low: char, high: char) -> ast::ClassSetItem {
+	let range = u32::from(low)..=u32::from(high);
+	let holds = |c: char| range.contains(&u32::from(c));
+	// Such a character is in the range, or is the lower case of a character
+	// in it, or an unpaired lower-case letter.
+	let mut members: Vec<char> = range
+		.clone()
+		.filter_map(char::from_u32)
+		.flat_map(|c| {
+			let lowered = lower(c);
+			[holds(upper(c)).then_some(c), (lowered != c && upper(lowered) == c).then_some(lowered)]
+		})
+		.flatten()
+		.chain(UNPAIRED_LOWER.into_iter().filter(|&c| holds(upper(c))))
+		.collect();
+	members.sort_unstable();
+	members.dedup();
+	let mut items = Vec::new();
+	let mut members = members.into_iter().peekable();
+	while let Some(first) = members.next() {
+		let mut last = first;
+		while let Some(&next) = members.peek()
+			&& u32::from(next) == u32::from(last) + 1
+		{
+			last = next;
+			members.next();
+		}
+		items.push(ast::ClassSetItem::Range(ast::ClassSetRange {
+			span,
+			start: char_literal(span, first),
+			end: char_literal(span, last),
+		}));
+	}
+	ast::ClassSetItem::Union(ast::ClassSetUnion { span, items })
+}
+
+/// `pattern`'s bytes in PCRE2's syntax for a matcher without UTF (where each
+/// byte is a character), where PCRE2 reads each byte as a character: the
+/// builder takes text, so each byte outside ASCII is written `\x{..}`. A byte
+/// after a backslash is itself; the byte after `\c` is its operand, kept for
+/// PCRE2 to refuse; and in `\Q…\E` the quoting stops around the escape.
+fn perl_bytes(pattern: &[u8]) -> String {
+	use std::fmt::Write as _;
+
+	let mut written = String::with_capacity(pattern.len() * 2);
+	let mut quoted = false;
+	let mut rest = pattern;
+	while let [byte, tail @ ..] = rest {
+		rest = tail;
+		match (byte, rest) {
+			(b'\\', [b'E', tail @ ..]) if quoted => {
+				quoted = false;
+				written.push_str(r"\E");
+				rest = tail;
+			},
+			(&byte, _) if quoted => {
+				if byte.is_ascii() {
+					written.push(char::from(byte));
+				} else {
+					let _ = write!(written, r"\E\x{{{byte:02x}}}\Q");
+				}
+			},
+			(b'\\', [b'Q', tail @ ..]) => {
+				quoted = true;
+				written.push_str(r"\Q");
+				rest = tail;
+			},
+			(b'\\', [b'c', operand, tail @ ..]) => {
+				written.push_str(r"\c");
+				written.push(char::from(*operand));
+				rest = tail;
+			},
+			(b'\\', [next, tail @ ..]) if !next.is_ascii() => {
+				let _ = write!(written, r"\x{{{next:02x}}}");
+				rest = tail;
+			},
+			(b'\\', [next, tail @ ..]) => {
+				written.push('\\');
+				written.push(char::from(*next));
+				rest = tail;
+			},
+			(&byte, _) if byte.is_ascii() => written.push(char::from(byte)),
+			(&byte, _) => {
+				let _ = write!(written, r"\x{{{byte:02x}}}");
+			},
+		}
+	}
+	written
 }
 
 /// Whether `pattern`, of `mode`, holds what GNU grep reads otherwise than the
@@ -1038,14 +1390,11 @@ fn letter_readings<P: AsRef<str>>(glibc: bool, patterns: &[P]) -> &'static [bool
 	}
 }
 
-/// `pattern`, a `-P` pattern, read as GNU grep 3.11 built against PCRE2 10.43
-/// or later reads it in a UTF-8 locale (`utf8`): PCRE2 runs with its Unicode
-/// properties there, and `\d` holds the ASCII digits alone
-/// (`PCRE2_EXTRA_ASCII_BSD`, the option `(?aD)` sets), so `٣` is no `\d` while
-/// `\p{Nd}` holds it.
-///
-/// GNU grep sets that option on the compile context. `grep-pcre2` and the
-/// `pcre2` crate have no setter for it, and `grep-pcre2` writes the start of
+/// `pattern`, a `-P` pattern, as GNU grep 3.11 reads it in a UTF-8 locale
+/// (`utf8`): PCRE2 runs with its Unicode properties there, and `\d` holds the
+/// ASCII digits alone, so `٣` is no `\d` while `\p{Nd}` holds it. PCRE2's
+/// option for that (`PCRE2_EXTRA_ASCII_BSD`, which `(?aD)` sets) has no setter
+/// in `grep-pcre2` or the `pcre2` crate, and `grep-pcre2` writes the start of
 /// the pattern string, so the option is written inline, at the start of each
 /// pattern's group. A pattern whose own `)` closes that group takes what
 /// follows out of its scope: `printf '٣\n' | grep -Pcw 'x)|(\d'` counts 1
@@ -1601,16 +1950,28 @@ fn build_matcher(
 		!(read && raw.iter().any(|pattern| reads_a_class_by_the_locale(pattern, mode, ignore_case, ascii_case)))
 	});
 	let unicode = single_byte.is_none();
+	// Whether the shell's locale is UTF-8, where this process can tell without
+	// starting one ([`crate::locale::ctype_is_utf8_here`]). Where it cannot, the
+	// patterns are read as before: no case is folded as glibc folds it, in a
+	// UTF-8 locale `[:alpha:]` alone is the Unicode letters and `-P`'s `\d` is
+	// Unicode's, and a pattern byte that is not UTF-8 is U+FFFD.
+	let utf8_here = crate::locale::ctype_is_utf8_here(host);
+	let utf8 = utf8_here == Some(true);
+	// In a UTF-8 locale a pattern byte that is not UTF-8 stands in as a
+	// character no pattern holds, and is read back as that byte ([`StandIns`]).
+	let stand_ins = if utf8 && mode != MatchMode::Perl { StandIns::new(raw, ignore_case) } else { None };
 	// Where each byte is a character a pattern is read a byte to a character,
 	// each as the character of its value, so that a byte that is not UTF-8
-	// (`$'\xe9'`) is the one character it is. The text of a pattern has one
-	// U+FFFD for it, which `for_locale` writes as three bytes: `\xe9*` would
-	// repeat the last of them, and `[\xe9]` hold all three. `-P` reads the
-	// text, in UTF mode where a pattern is not UTF-8.
+	// (`$'\xe9'`) is the one character it is. Elsewhere the text of a pattern
+	// has one U+FFFD for it, which `for_locale` writes as three bytes: `\xe9*`
+	// would repeat the last of them, and `[\xe9]` hold all three.
 	let texts: Vec<String> = raw
 		.iter()
 		.map(|pattern| {
-			if unicode || mode == MatchMode::Perl {
+			if let Some(stand_ins) = &stand_ins {
+				return stand_ins.text(pattern);
+			}
+			if unicode {
 				String::from_utf8_lossy(pattern).into_owned()
 			} else {
 				pattern.iter().copied().map(char::from).collect()
@@ -1618,6 +1979,7 @@ fn build_matcher(
 		})
 		.collect();
 	let patterns = &texts[..];
+	let byte_letters = matches!(single_byte, Some(crate::locale::SingleByte::Words { .. }));
 	let edges = match single_byte {
 		Some(crate::locale::SingleByte::Words { words, .. })
 			if cli.word && !cli.line_regexp && !patterns.is_empty() && mode != MatchMode::Perl =>
@@ -1627,9 +1989,28 @@ fn build_matcher(
 		_ => None,
 	};
 	if mode == MatchMode::Perl {
-		// PCRE2 reads the text's U+FFFD as one character only in UTF mode, so
-		// a pattern that is not UTF-8 is searched as it was before.
-		let utf = unicode || raw.iter().any(|pattern| std::str::from_utf8(pattern).is_err());
+		// Where each byte is a character PCRE2 runs without UTF and reads each
+		// byte of a pattern as one ([`perl_bytes`]). In a UTF-8 locale it
+		// refuses a pattern that is not UTF-8, as GNU grep does; elsewhere it
+		// reads the pattern's text in UTF mode, as before.
+		// In a byte locale with letters outside ASCII PCRE2's tables take those
+		// letters for no word character, so a pattern that is not UTF-8 is read
+		// as text in UTF mode there, as before.
+		let utf = unicode
+			|| (byte_letters && raw.iter().any(|pattern| std::str::from_utf8(pattern).is_err()));
+		let patterns = raw
+			.iter()
+			.map(|pattern| {
+				if !utf {
+					return Ok(perl_bytes(pattern));
+				}
+				match std::str::from_utf8(pattern) {
+					Ok(text) => Ok(perl_ascii_digits(text, utf8).into_owned()),
+					Err(_) if utf8 => Err("-P supports only UTF-8 patterns in a UTF-8 locale".to_owned()),
+					Err(_) => Ok(String::from_utf8_lossy(pattern).into_owned()),
+				}
+			})
+			.collect::<Result<Vec<_>, String>>()?;
 		let mut builder = PcreMatcherBuilder::new();
 		builder
 			.caseless(ignore_case)
@@ -1638,12 +2019,6 @@ fn build_matcher(
 			.utf(utf)
 			.ucp(utf)
 			.jit_if_available(pcre2_jit_enabled(host.var("OMP_PCRE2_JIT")));
-		// Whether the shell's locale is UTF-8, where this process can tell
-		// without starting one ([`crate::locale::ctype_is_utf8_here`]); where it
-		// cannot, `\d` is read as before.
-		let utf8 = crate::locale::ctype_is_utf8_here(host) == Some(true);
-		let patterns: Vec<std::borrow::Cow<'_, str>> =
-			patterns.iter().map(|pattern| perl_ascii_digits(pattern, utf8)).collect();
 		return builder
 			.build_many(&patterns)
 			.map(|matcher| (Compiled::Pcre(matcher), None))
@@ -1663,18 +2038,12 @@ fn build_matcher(
 	if cli.null_data {
 		builder.line_terminator(Some(b'\0'));
 	}
-	// Whether the shell's locale is UTF-8, where this process can tell without
-	// starting one ([`crate::locale::ctype_is_utf8_here`]). Where it cannot, the
-	// patterns are read as before: no case is folded as glibc folds it, and in
-	// a UTF-8 locale `[:alpha:]` alone is the Unicode letters.
-	let utf8_here = crate::locale::ctype_is_utf8_here(host);
-	let utf8 = utf8_here == Some(true);
 	if mode == MatchMode::Fixed {
 		let escaped: Vec<String> = patterns
 			.iter()
 			.map(|pattern| {
-				read_in_locale(regex::escape(pattern).into(), utf8, unicode, ignore_case)
-					.into_owned()
+				let read = read_in_locale(regex::escape(pattern).into(), utf8, unicode, ignore_case);
+				read_back(stand_ins.as_ref(), read).into_owned()
 			})
 			.collect();
 		return builder
@@ -1726,19 +2095,34 @@ fn build_matcher(
 			for &glibc in letter_readings(glibc_letters, patterns) {
 				let with_letters: Vec<String> = translated
 					.iter()
-					.map(|ere| letters_in_locale(ere.into(), glibc, ignore_case).into_owned())
+					.map(|ere| {
+						read_back(stand_ins.as_ref(), letters_in_locale(ere.into(), glibc, ignore_case)).into_owned()
+					})
 					.collect();
 				// The build fails where the bound refuses a pattern.
-				if let Ok((matcher, sanitized)) =
-					build_default_matcher(&bounded, &with_letters, patterns, unicode, TooBig::Refused)
-				{
+				if let Ok((matcher, sanitized)) = build_default_matcher(
+					&bounded,
+					&with_letters,
+					patterns,
+					unicode,
+					stand_ins.as_ref(),
+					TooBig::Refused,
+				) {
 					let compiled = sanitized.as_deref().unwrap_or(&with_letters);
 					return rust_matcher(matcher, compiled, cli, ignore_case, unicode, prints_matches, None, utf8);
 				}
 			}
 		}
-		let (matcher, sanitized) =
-			build_default_matcher(&builder, &translated, patterns, unicode, TooBig::Literal)?;
+		let translated: Vec<String> =
+			translated.into_iter().map(|ere| read_back(stand_ins.as_ref(), ere.into()).into_owned()).collect();
+		let (matcher, sanitized) = build_default_matcher(
+			&builder,
+			&translated,
+			patterns,
+			unicode,
+			stand_ins.as_ref(),
+			TooBig::Literal,
+		)?;
 		let compiled = sanitized.as_deref().unwrap_or(&translated);
 		return rust_matcher(matcher, compiled, cli, ignore_case, unicode, prints_matches, edges.as_ref(), utf8);
 	}
@@ -1759,7 +2143,7 @@ fn build_matcher(
 		for &glibc in letter_readings(glibc_letters, &patterns) {
 			let with_letters: Vec<_> = patterns
 				.iter()
-				.map(|ere| letters_in_locale((&**ere).into(), glibc, ignore_case))
+				.map(|ere| read_back(stand_ins.as_ref(), letters_in_locale((&**ere).into(), glibc, ignore_case)))
 				.collect();
 			match bounded.build_many(&with_letters) {
 				Ok(matcher) => {
@@ -1771,6 +2155,8 @@ fn build_matcher(
 			}
 		}
 	}
+	let patterns: Vec<std::borrow::Cow<'_, str>> =
+		patterns.into_iter().map(|ere| read_back(stand_ins.as_ref(), ere)).collect();
 
 	builder
 		.build_many(&patterns)
@@ -5122,7 +5508,9 @@ mod tests {
 	/// read as text, where `\xe1` is no character. There `-c '\xe9\B'` and `-cE
 	/// '\xe9\B'` count no `\xe9`, and `-c '\xe9\<a'` and `-cE '\xe9\<a'` no
 	/// `\xe9a`. Failure mode: the engine's word edges were ASCII's, where
-	/// `\xe9` is no word character. Where `LANG` names a locale
+	/// `\xe9` is no word character. So do `-cP '\xe9\B'`, and `-cwP '\xe9'` on
+	/// `\xe9\xe9`. Failure mode: PCRE2 without UTF read the pattern's bytes with
+	/// ASCII's word characters, where `\xe9` is none. Where `LANG` names a locale
 	/// that does not load (`xx_YY.ISO-8859-1`) and `LC_CTYPE` is
 	/// de_DE.ISO-8859-1, `-w a` selects `a\xaa`. Failure mode: the word
 	/// characters were de_DE.ISO-8859-1's, where `\xaa` is a letter. In
@@ -5331,6 +5719,8 @@ mod tests {
 					("-cE", b"\xe9\\B", b"\xe9\n", (1, b"0\n")),
 					("-c", b"\xe9\\<a", b"\xe9a\n", (1, b"0\n")),
 					("-cE", b"\xe9\\<a", b"\xe9a\n", (1, b"0\n")),
+					("-cwP", b"\xe9", b"\xe9\xe9\n", (1, b"0\n")),
+					("-cP", b"\xe9\\B", b"\xe9\n", (1, b"0\n")),
 				] {
 					let argv = [OsStr::new("grep"), OsStr::new(flags), OsStr::new("-e"), OsStr::from_bytes(pattern)];
 					let (code, out, _) =
@@ -5727,8 +6117,9 @@ mod tests {
 	/// range); PCRE2 refuses it there. Beside a word assertion such a byte is
 	/// the character of its value (0xFF `ÿ`, a letter), and beside `-w`'s
 	/// edges no word character. Failure mode: `-e` refused the byte, and
-	/// elsewhere it was read as U+FFFD, which matched no line. Each
-	/// expectation is GNU grep 3.11's.
+	/// elsewhere it was read as U+FFFD, which matched no line. Each row runs
+	/// with this process's locale environment. Each expectation is GNU grep
+	/// 3.11's.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_pattern_byte_that_is_not_utf8_matches_as_gnu_in_a_utf8_locale() {
@@ -5772,7 +6163,13 @@ mod tests {
 			let argv: Vec<&OsStr> = std::iter::once(OsStr::new("grep"))
 				.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
 				.collect();
-			let vars = [("LC_ALL", locale)];
+			let copied: Vec<(&str, String)> = ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"]
+				.into_iter()
+				.filter_map(|var| std::env::var(var).ok().map(|value| (var, value)))
+				.collect();
+			let vars: Vec<(&str, &str)> = std::iter::once(("LC_ALL", locale))
+				.chain(copied.iter().map(|(var, value)| (*var, value.as_str())))
+				.collect();
 			let (code, out, err) = crate::host::run_extra_bytes(&argv, stdin, dir.path(), &vars).await;
 			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
 			assert_eq!(
@@ -5782,6 +6179,78 @@ mod tests {
 				String::from_utf8_lossy(&err)
 			);
 		}
+	}
+
+	/// A multibyte locale that is not UTF-8 is no byte locale: a pattern is
+	/// read as text, and a character whose bytes are UTF-8 matches itself.
+	/// `LC_ALL=<locale> grep <args>` on `stdin` matches the line, as GNU grep
+	/// 3.11 does. Failure mode: each byte of the pattern was read as a
+	/// character of its value, and no line matched. The locale sits in a temp
+	/// dir that the shell exports as `LOCPATH` and this process lacks, where
+	/// libc here cannot be asked and the pattern is still text. It is skipped
+	/// where the system does not make the locale.
+	#[cfg(all(unix, target_os = "linux", target_env = "gnu"))]
+	async fn a_multibyte_pattern_matches_its_line(
+		locale: &str,
+		source: &str,
+		charmap: &str,
+		args: &[&[u8]],
+		stdin: &[u8],
+	) {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let locales = tempfile::tempdir().unwrap();
+		let made = std::process::Command::new("localedef")
+			.args(["-c", "-i", source, "-f", charmap])
+			.arg(locales.path().join(locale))
+			.output();
+		if made.is_err() || !locales.path().join(locale).join("LC_CTYPE").exists() {
+			eprintln!("skipping: localedef cannot make the {locale} locale");
+			return;
+		}
+		let argv: Vec<&OsStr> = std::iter::once(OsStr::new("grep"))
+			.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+			.collect();
+		let vars = [("LC_ALL", locale), ("LOCPATH", locales.path().to_str().unwrap())];
+		let cwd = std::env::temp_dir();
+		let (code, out, err) = crate::host::run_extra_bytes(&argv, stdin, &cwd, &vars).await;
+		let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+		assert_eq!(
+			(code, out.as_slice()),
+			(0, stdin),
+			"LC_ALL={locale} grep {shown:?}: {}",
+			String::from_utf8_lossy(&err)
+		);
+	}
+
+	/// In zh_TW.BIG5 `\xc7\xb3` is one character, and UTF-8 for U+01F3: `-iwE`
+	/// finds it as a word, as GNU grep 3.11 does.
+	#[cfg(all(unix, target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_big5_character_in_a_pattern_matches_its_line() {
+		a_multibyte_pattern_matches_its_line(
+			"zh_TW.BIG5",
+			"zh_TW",
+			"BIG5",
+			&[b"-iwE", b"\xc7\xb3"],
+			b"\xc7\xb3\n",
+		)
+		.await;
+	}
+
+	/// In zh_CN.GB18030 `\xd2\xbb` is one character, and UTF-8 for U+04BB:
+	/// `-w` finds it as a word, as GNU grep 3.11 does.
+	#[cfg(all(unix, target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_gb18030_character_in_a_pattern_matches_its_line() {
+		a_multibyte_pattern_matches_its_line(
+			"zh_CN.GB18030",
+			"zh_CN",
+			"GB18030",
+			&[b"-w", b"\xd2\xbb"],
+			b"\xd2\xbb\n",
+		)
+		.await;
 	}
 }
 
