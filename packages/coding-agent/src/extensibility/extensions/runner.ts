@@ -2586,7 +2586,7 @@ export class ExtensionRunner {
 		}
 
 		// The stamp comes off each copy before the comparison, so a copy left unchanged equals its
-		// session message; the session's messages are only read, never written.
+		// session message; the hook itself puts no stamp on a session message.
 		for (const message of currentMessages) {
 			const historyIndex = getContextHistoryIndex(message);
 			clearContextHistoryIndex(message);
@@ -2594,6 +2594,10 @@ export class ExtensionRunner {
 			const unchanged = historyMessage !== undefined && jsonDeepEquals(message, historyMessage);
 			if (!unchanged) markPerCallContextMessage(message);
 		}
+		// A handler can hand back a session message it holds from outside the event: the position loop
+		// then lends that message a stamp, and a later handler can drop it, so nothing above clears it.
+		// On a message that carries no stamp this changes nothing.
+		for (const message of messages) clearContextHistoryIndex(message);
 		// An aborted handler is skipped and its input kept unchanged. Never hand that
 		// untransformed (possibly unredacted) context back to a caller as if every hook ran.
 		signal?.throwIfAborted();

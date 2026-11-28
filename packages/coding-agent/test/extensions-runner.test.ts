@@ -11,12 +11,20 @@ import { type AgentMessage, type AgentTool, type AgentToolContext, runInToolCall
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { isPerCallContextMessage, kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	getContextHistoryIndex,
+	isPerCallContextMessage,
+	kCursorExecResolved,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import {
+	ExtensionRuntime,
+	loadExtensionFromFactory,
+	loadExtensions,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
 	ExtensionRunner,
@@ -34,6 +42,7 @@ import type {
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { getProjectAgentDir, isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { DEEP_LEVELS, nestedChain, nestingOf } from "../../ai/test/helpers/deep-nesting";
@@ -1295,13 +1304,6 @@ describe("ExtensionRunner", () => {
 			return value;
 		};
 
-		/** A copy of `value` at every level; a function, which `structuredClone` refuses, stays itself. */
-		const copyDeep = (value: unknown): unknown => {
-			if (Array.isArray(value)) return value.map(child => copyDeep(child));
-			if (value === null || typeof value !== "object") return value;
-			return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, copyDeep(child)]));
-		};
-
 		const contextRunner = async (extensionCode: string) => {
 			fs.writeFileSync(path.join(extensionsDir, "context-stamp.ts"), extensionCode);
 			const result = await loadTestExtensions();
@@ -1328,9 +1330,10 @@ describe("ExtensionRunner", () => {
 			}).toEqual({ structureIds: 1, dictionaries: 0 });
 		});
 
-		// A session's history may be frozen, as a store's read-back hands it over. The runner writes only on its own
-		// copies, on the clone path and on the fallback a message `structuredClone` refuses sends it to, and a copy
-		// a handler leaves unchanged keeps its place in the cached prefix while the one it rewrites is this call's own.
+		// A frozen history makes any write on it throw. The runner writes only on its own copies, on the clone path
+		// and on the fallback a message `structuredClone` refuses sends it to. A copy a handler leaves unchanged keeps
+		// its place in the cached prefix, the one it rewrites is this call's own, and the next call's unchanged copy
+		// of that message is back in the prefix.
 		it("never writes on a frozen history, through the copy and through the fallback, and keeps its per-call marks", async () => {
 			const rewriteOnThirdCall = `export default pi => {
 				let calls = 0;
@@ -1358,19 +1361,18 @@ describe("ExtensionRunner", () => {
 						timestamp: 3,
 					},
 				]);
-				const before = copyDeep(history);
 
 				const marks: boolean[][] = [];
-				for (let call = 1; call <= 3; call++) {
+				for (let call = 1; call <= 4; call++) {
 					const projected = await runner.emitContext(history);
 					marks.push(projected.map(message => isPerCallContextMessage(message)));
 				}
 
-				expect(history).toEqual<unknown>(before);
 				expect(marks).toEqual([
 					[false, false, false],
 					[false, false, false],
 					[true, false, false],
+					[false, false, false],
 				]);
 			};
 
@@ -1378,6 +1380,32 @@ describe("ExtensionRunner", () => {
 			await expectFrozenHistoryKept({ lines: 12 });
 			// `structuredClone` refuses a function: the runner copies the history on its fallback.
 			await expectFrozenHistoryKept({ lines: 12, format: () => "12 lines" });
+		});
+
+		// A handler can hand back a session message it holds from outside the event, and the runner then lends that
+		// message the history position of the copy at its place; a later handler can drop it. A position left on the
+		// session's message would be read at a later request as that message's place in the history.
+		it("leaves no history position on a session message that a handler hands back", async () => {
+			const history: AgentMessage[] = [
+				{ role: "user", content: "read a.ts", timestamp: 1 },
+				createAssistantMessage("reading a.ts"),
+				{ role: "user", content: "and b.ts", timestamp: 3 },
+			];
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("context", () => ({ messages: history }));
+					pi.on("context", event => ({ messages: event.messages.map(message => ({ ...message })) }));
+				},
+				tempDir.path(),
+				new EventBus(),
+				runtime,
+			);
+			const runner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+
+			await runner.emitContext(history);
+
+			expect(history.map(message => getContextHistoryIndex(message))).toEqual([undefined, undefined, undefined]);
 		});
 
 		// A spread copy carries its history position past a message the handler puts in front of it. Were it to lose
