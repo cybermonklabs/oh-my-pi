@@ -1280,6 +1280,15 @@ mod tests {
 			(&["-cE", r"x\'{a"], "x'{a\nx\n", (1, "0\n")),
 			(&["-n", r"\`\{a"], "{a\n`{a\n", (0, "1:{a\n")),
 			(&["-n", r"\`\{,2\}"], "{,2}\n`{,2}\n", (0, "1:{,2}\n")),
+			// After an atom `\{,n\}` and `\{,\}` are intervals, so the escape
+			// before one is the character the release before G7 repeated, and
+			// the interval is its `{0,n}`: no fallback to the pattern as text
+			// (GNU counts 1 on the last three rows).
+			(&["-c", r"foo\|x\`\{,2\}y"], "foo\n", (0, "1\n")),
+			(&["-c", r"x\`\{,2\}y"], "x\\`\\{,2\\}y\n", (1, "0\n")),
+			(&["-c", r"x\`\{,2\}y"], "x`y\nxy\n", (0, "2\n")),
+			(&["-c", r"x\'\{,2\}y"], "x'y\nxy\n", (0, "2\n")),
+			(&["-c", r"x\`\{,\}y"], "x`y\nxy\n", (0, "2\n")),
 		] {
 			let (code, capture) = run_async_util::<Grep>(args, stdin, "/").await;
 			assert_eq!((code, capture.out().as_str()), expected, "grep {args:?}: {}", capture.err());
@@ -1295,6 +1304,27 @@ mod tests {
 		for (args, stdin, expected) in [
 			(r"-bp\`\{a", "{a\n`{a\n", "     1\t{a\n       `{a\n"),
 			(r"-bp\`\{,2\}", "{,2}\n`{,2}\n", "     1\t{,2}\n       `{,2}\n"),
+		] {
+			let (code, capture) = run_util::<Nl>(&[args], stdin, "/");
+			assert_eq!((code, capture.out().as_str()), (0, expected), "nl {args}: {}", capture.err());
+		}
+		// After an atom `\{,n\}` and `\{,\}` are intervals, as GNU reads them,
+		// so nl repeats the escaped character before one, as before G7 (GNU
+		// numbers no line). A brace there that opens no interval is text, and
+		// the escape stays an anchor, as for `\{,n\}` with n above 32767: GNU
+		// numbers no line.
+		for (args, stdin, expected) in [
+			(r"-bpx\`\{,2\}y", "x`y\nxy\n", "     1\tx`y\n     2\txy\n"),
+			(r"-bpx\'\{,2\}y", "x'y\nxy\n", "     1\tx'y\n     2\txy\n"),
+			(r"-bpx\`\{,\}y", "x`y\nxy\n", "     1\tx`y\n     2\txy\n"),
+			(r"-bpx\'\{,\}y", "x'y\nxy\n", "     1\tx'y\n     2\txy\n"),
+			(r"-bpx\`\{a", "x`{a\nx{a\n", "       x`{a\n       x{a\n"),
+			(r"-bpx\`\{1", "x`{1\nx{1\n", "       x`{1\n       x{1\n"),
+			(r"-bpx\`\{a\}", "x`{a}\nx{a}\n", "       x`{a}\n       x{a}\n"),
+			(r"-bpx\`\{1,2,3\}", "x`{1,2,3}\nx{1,2,3}\n", "       x`{1,2,3}\n       x{1,2,3}\n"),
+			(r"-bpx\'\{a", "x'{a\nx{a\n", "       x'{a\n       x{a\n"),
+			(r"-bpx\`\{2,1\}", "x`{2,1}\nx{2,1}\n", "       x`{2,1}\n       x{2,1}\n"),
+			(r"-bpx\`\{,40000\}y", "x`y\nxy\n", "       x`y\n       xy\n"),
 		] {
 			let (code, capture) = run_util::<Nl>(&[args], stdin, "/");
 			assert_eq!((code, capture.out().as_str()), (0, expected), "nl {args}: {}", capture.err());
