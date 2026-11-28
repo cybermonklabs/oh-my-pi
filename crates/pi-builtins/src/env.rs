@@ -1130,21 +1130,32 @@ impl Run<'_> {
 
 /// The environment changes taking the shell's exported `initial` variables
 /// to `env`. Entries without `=` cannot be variables and are dropped; of
-/// several with one name the first counts, as `getenv` finds it.
+/// several with one name the first counts, as `getenv` finds it. Of names
+/// that only a lossy copy makes equal (`A\xff`, `A\u{FFFD}`), which the
+/// command's text environment cannot hold apart, the later counts, as when
+/// `env` got both lossily and the second assignment replaced the first.
 fn environment_changes(
 	mut command: ShellCommand,
 	initial: &[(String, String)],
 	env: &[Vec<u8>],
 	cleared: bool,
 ) -> ShellCommand {
+	let mut seen: Vec<&[u8]> = Vec::with_capacity(env.len());
 	let mut wanted: Vec<(String, String)> = Vec::with_capacity(env.len());
 	for entry in env {
 		let Some(eq) = memchr::memchr(b'=', entry) else {
 			continue;
 		};
-		let name = String::from_utf8_lossy(&entry[..eq]).into_owned();
-		if wanted.iter().all(|(seen, _)| *seen != name) {
-			wanted.push((name, String::from_utf8_lossy(&entry[eq + 1..]).into_owned()));
+		let raw = &entry[..eq];
+		if seen.contains(&raw) {
+			continue;
+		}
+		seen.push(raw);
+		let name = String::from_utf8_lossy(raw).into_owned();
+		let value = String::from_utf8_lossy(&entry[eq + 1..]).into_owned();
+		match wanted.iter_mut().find(|(known, _)| *known == name) {
+			Some(slot) => slot.1 = value,
+			None => wanted.push((name, value)),
 		}
 	}
 	if cleared {

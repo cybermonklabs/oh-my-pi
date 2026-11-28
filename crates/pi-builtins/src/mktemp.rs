@@ -7,7 +7,7 @@ use std::{
 	env,
 	ffi::{OsStr, OsString},
 	io::{self, ErrorKind, Write},
-	iter,
+	ops::Range,
 	path::{Path, PathBuf, is_separator},
 };
 
@@ -50,16 +50,16 @@ const FALLBACK_TMPDIR: &str = "/tmp";
 #[derive(Error, Debug)]
 enum MkTempError {
 	#[error("with --suffix, template {} must end in X", .0.quote())]
-	MustEndInX(String),
+	MustEndInX(OsString),
 
 	#[error("too few X's in template {}", .0.quote())]
-	TooFewXs(String),
+	TooFewXs(OsString),
 
 	#[error("invalid template, {}, contains directory separator", .0.quote())]
-	PrefixContainsDirSeparator(String),
+	PrefixContainsDirSeparator(OsString),
 
 	#[error("invalid suffix {}, contains directory separator", .0.quote())]
-	SuffixContainsDirSeparator(String),
+	SuffixContainsDirSeparator(OsString),
 
 	#[error("invalid template, {}; with --tmpdir, it may not be absolute", .0.quote())]
 	InvalidTemplate(OsString),
@@ -145,16 +145,15 @@ struct Params {
 	/// The directory that will contain the temporary entry.
 	directory: PathBuf,
 	/// The non-random prefix of the temporary entry.
-	prefix: String,
+	prefix: OsString,
 	/// The number of random characters in the name.
 	num_rand_chars: usize,
 	/// The non-random suffix of the temporary entry.
-	suffix: String,
+	suffix: OsString,
 }
 
 /// Finds the last contiguous block of at least three `X` characters.
-fn find_last_contiguous_block_of_xs(s: &str) -> Option<(usize, usize)> {
-	let bytes = s.as_bytes();
+fn find_last_contiguous_block_of_xs(bytes: &[u8]) -> Option<(usize, usize)> {
 	let end = bytes.iter().rposition(|&b| b == b'X')?;
 	let mut start = end;
 	while start > 0 && bytes[start - 1] == b'X' {
@@ -163,36 +162,38 @@ fn find_last_contiguous_block_of_xs(s: &str) -> Option<(usize, usize)> {
 	(end + 1 - start >= 3).then_some((start, end + 1))
 }
 
+/// The bytes `range` of `template`, whose bounds are each an end of it or
+/// beside an ASCII byte (an `X` of the random run, a separator).
+fn template_part(template: &OsStr, range: Range<usize>) -> &OsStr {
+	// SAFETY: each bound is an end of the string or sits right before or
+	// after an ASCII byte, a valid boundary for `from_encoded_bytes_unchecked`.
+	unsafe { OsStr::from_encoded_bytes_unchecked(&template.as_encoded_bytes()[range]) }
+}
+
+/// Whether `part` holds a directory separator (each is one ASCII byte: `/`,
+/// plus `\` on Windows).
+fn has_separator(part: &OsStr) -> bool {
+	part.as_encoded_bytes().iter().any(|&b| is_separator(char::from(b)))
+}
+
 impl Params {
 	fn from(options: Options) -> Result<Self, MkTempError> {
-		// `-t` follows GNU's permissive treatment of invalid UTF-8. Regular
-		// templates retain the upstream strict validation.
-		let mut template_str = if options.treat_as_template {
-			options.template.to_string_lossy().into_owned()
-		} else {
-			options
-				.template
-				.to_str()
-				.ok_or_else(|| {
-					MkTempError::InvalidTemplate("template contains invalid UTF-8".into())
-				})?
-				.to_string()
-		};
-
-		if options.suffix.is_some() && !template_str.ends_with('X') {
-			return Err(MkTempError::MustEndInX(template_str));
+		// The template's bytes, which need not be UTF-8: as GNU's,
+		// `mktemp $'\xff'XXX` creates a name that starts with that byte.
+		let mut template = options.template;
+		if options.suffix.is_some() && template.as_encoded_bytes().last() != Some(&b'X') {
+			return Err(MkTempError::MustEndInX(template));
 		}
 
-		let (i, j) = match find_last_contiguous_block_of_xs(&template_str) {
+		let (i, j) = match find_last_contiguous_block_of_xs(template.as_encoded_bytes()) {
 			Some(indices) => indices,
 			// BSD `mktemp -t PREFIX` treats PREFIX as a name prefix.
 			None if options.treat_as_template => {
-				template_str.push('.');
-				template_str.push_str("XXXXXXXXXX");
-				let j = template_str.len();
+				template.push(".XXXXXXXXXX");
+				let j = template.len();
 				(j - 10, j)
 			},
-			None => return Err(MkTempError::TooFewXs(template_str)),
+			None => return Err(MkTempError::TooFewXs(template)),
 		};
 
 		// Split the template prefix into its directory part (through the last
@@ -201,19 +202,20 @@ impl Params {
 		// empty file-name prefix distinct from the option directory's last
 		// component, which matters for URL directories.
 		let tmpdir = options.tmpdir;
-		let prefix_from_template = &template_str[..i];
-		if options.treat_as_template && prefix_from_template.contains(is_separator) {
-			return Err(MkTempError::PrefixContainsDirSeparator(template_str));
+		let prefix_from_template = template_part(&template, 0..i);
+		if options.treat_as_template && has_separator(prefix_from_template) {
+			return Err(MkTempError::PrefixContainsDirSeparator(template));
 		}
 		if tmpdir.is_some() && Path::new(prefix_from_template).is_absolute() {
-			return Err(MkTempError::InvalidTemplate(template_str.into()));
+			return Err(MkTempError::InvalidTemplate(template));
 		}
-		// Every separator is one byte: `/`, plus `\` on Windows.
-		let (template_dir, prefix) = match prefix_from_template.rfind(is_separator) {
-			Some(pos) => prefix_from_template.split_at(pos + 1),
-			None => ("", prefix_from_template),
-		};
-		let prefix = prefix.to_owned();
+		let split = prefix_from_template
+			.as_encoded_bytes()
+			.iter()
+			.rposition(|&b| is_separator(char::from(b)))
+			.map_or(0, |pos| pos + 1);
+		let template_dir = template_part(&template, 0..split);
+		let prefix = template_part(&template, split..i).to_os_string();
 		let directory = match tmpdir {
 			Some(tmpdir) if template_dir.is_empty() => tmpdir,
 			Some(tmpdir) => pi_vfs::join_path(&tmpdir, Path::new(template_dir)),
@@ -221,12 +223,11 @@ impl Params {
 		};
 
 		// Combine a suffix embedded in the template with `--suffix`.
-		let suffix_from_option = options
-			.suffix
-			.map_or_default(|s| s.to_string_lossy().into_owned());
-		let suffix_from_template = &template_str[j..];
-		let suffix = format!("{suffix_from_template}{suffix_from_option}");
-		if suffix.contains(is_separator) {
+		let mut suffix = template_part(&template, j..template.len()).to_os_string();
+		if let Some(suffix_from_option) = options.suffix {
+			suffix.push(suffix_from_option);
+		}
+		if has_separator(&suffix) {
 			return Err(MkTempError::SuffixContainsDirSeparator(suffix));
 		}
 
@@ -438,18 +439,12 @@ fn app() -> Command {
 		)
 }
 
-fn dry_exec(tmpdir: &Path, prefix: &str, rand: usize, suffix: &str) -> PathBuf {
-	let len = prefix.len() + suffix.len() + rand;
-	let mut buf = Vec::with_capacity(len);
-	buf.extend(prefix.as_bytes());
-	buf.extend(iter::repeat_n(b'X', rand));
-	buf.extend(suffix.as_bytes());
-
-	let bytes = &mut buf[prefix.len()..prefix.len() + rand];
+fn dry_exec(tmpdir: &Path, prefix: &OsStr, rand: usize, suffix: &OsStr) -> PathBuf {
+	let mut random = vec![b'X'; rand];
 	SmallRng::try_from_rng(&mut rngs::SysRng)
-		.unwrap_or_else(|_| SmallRng::seed_from_u64(bytes.as_ptr().addr() as u64))
-		.fill(bytes);
-	for byte in bytes {
+		.unwrap_or_else(|_| SmallRng::seed_from_u64(random.as_ptr().addr() as u64))
+		.fill(&mut random[..]);
+	for byte in &mut random {
 		*byte = match *byte % 62 {
 			v @ 0..=9 => v + b'0',
 			v @ 10..=35 => v - 10 + b'a',
@@ -457,9 +452,11 @@ fn dry_exec(tmpdir: &Path, prefix: &str, rand: usize, suffix: &str) -> PathBuf {
 			_ => unreachable!(),
 		};
 	}
+	let mut name = prefix.to_os_string();
 	// Every byte was mapped into the ASCII alphanumeric range.
-	let buf = String::from_utf8(buf).unwrap();
-	display_join(tmpdir, &buf)
+	name.push(String::from_utf8(random).unwrap());
+	name.push(suffix);
+	display_join(tmpdir, &name)
 }
 
 /// Creates a temporary file (owner-only, `0o600`) or directory (`0o700`)
@@ -468,9 +465,9 @@ fn make_temp(
 	fs: &BlockingFs,
 	dir: &Path,
 	display_dir: &Path,
-	prefix: &str,
+	prefix: &OsStr,
 	rand: usize,
-	suffix: &str,
+	suffix: &OsStr,
 	make_dir: bool,
 ) -> Result<PathBuf, MkTempError> {
 	let options = TempOptions::new().prefix(prefix).random_len(rand).suffix(suffix);
@@ -489,7 +486,9 @@ fn make_temp(
 	created.map_err(|err| {
 		if err.kind() == ErrorKind::NotFound {
 			let kind = if make_dir { "directory" } else { "file" };
-			let filename = format!("{prefix}{}{suffix}", "X".repeat(rand));
+			let mut filename = prefix.to_os_string();
+			filename.push("X".repeat(rand));
+			filename.push(suffix);
 			MkTempError::NotFound(
 				kind.to_string(),
 				display_join(display_dir, &filename),
@@ -503,9 +502,9 @@ fn make_temp(
 fn exec(
 	host: &Host,
 	dir: &Path,
-	prefix: &str,
+	prefix: &OsStr,
 	rand: usize,
-	suffix: &str,
+	suffix: &OsStr,
 	make_dir: bool,
 ) -> Result<PathBuf, MkTempError> {
 	// Only the filesystem-facing form is resolved. The returned path retains
@@ -513,12 +512,12 @@ fn exec(
 	let resolved_dir = host.resolve(dir);
 	let created = make_temp(host.fs(), &resolved_dir, dir, prefix, rand, suffix, make_dir)?;
 	let filename = pi_vfs::file_name(&created).expect("temporary path has a file name");
-	Ok(display_join(dir, &filename.to_string_lossy()))
+	Ok(display_join(dir, &filename))
 }
 
 /// Path of `name` inside `dir` as printed: separators `/`, as GNU mktemp
 /// concatenates them, except where Windows requires native spelling.
-fn display_join(dir: &Path, name: &str) -> PathBuf {
+fn display_join(dir: &Path, name: &OsStr) -> PathBuf {
 	let joined = pi_vfs::join_path(dir, Path::new(name));
 	forward_slash_display(&joined).unwrap_or(joined)
 }

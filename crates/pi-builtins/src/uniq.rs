@@ -417,10 +417,14 @@ fn filter_args(
 		}
 		handle_preceding_options(slice, preceding_long_opt_req_value, preceding_short_opt_req_value);
 	} else {
-		// Cannot cleanly convert os_slice to UTF-8
-		// Do not process and return as-is
-		// This will cause failure later on, but we should not handle it here
-		// and let clap panic on invalid UTF-8 argument
+		// A word that is not UTF-8 (a file name the shell handed as bytes) is
+		// kept as it is, but it still ends a preceding option's value, as any
+		// word does: `uniq in --group $'\xff' -1` reads `-1` as an option.
+		handle_preceding_options(
+			&os_slice.to_string_lossy(),
+			preceding_long_opt_req_value,
+			preceding_short_opt_req_value,
+		);
 		filter = Some(os_slice);
 	}
 	filter

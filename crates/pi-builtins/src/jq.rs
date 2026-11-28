@@ -101,28 +101,27 @@ mod cli {
 	}
 
 	impl Cli {
-		fn positional(&mut self, mode: &Mode, arg: OsString) -> Result<(), Error> {
+		fn positional(&mut self, mode: &Mode, arg: OsString) {
 			if self.filter.is_none() {
 				self.filter = Some(if self.from_file {
 					Filter::FromFile(arg.into())
 				} else {
-					Filter::Inline(arg.into_string()?)
-				})
+					Filter::Inline(text(arg))
+				});
 			} else {
 				match mode {
 					Mode::Files => self.files.push(arg.into()),
-					Mode::Args => self.args.push(arg.into_string()?),
-					//Mode::JsonArgs => self.jsonargs.push(arg.into_string()?),
+					Mode::Args => self.args.push(text(arg)),
+					//Mode::JsonArgs => self.jsonargs.push(text(arg)),
 				}
 			}
-			Ok(())
 		}
 
 		fn long(&mut self, mode: &mut Mode, arg: &str, args: &mut Args) -> Result<(), Error> {
 			let int = |s: OsString| s.into_string().ok()?.parse().ok();
 			match arg {
 				// handle all arguments after "--"
-				"" => args.try_for_each(|arg| self.positional(mode, arg))?,
+				"" => args.for_each(|arg| self.positional(mode, arg)),
 
 				"null-input" => self.short('n', args)?,
 				"raw-input" => self.short('R', args)?,
@@ -142,11 +141,11 @@ mod cli {
 				"library-path" => self.short('L', args)?,
 				"arg" => {
 					let (name, value) = parse_key_val("--arg", args)?;
-					self.arg.push((name, value.into_string()?));
+					self.arg.push((name, text(value)));
 				},
 				"argjson" => {
 					let (name, value) = parse_key_val("--argjson", args)?;
-					self.argjson.push((name, value.into_string()?));
+					self.argjson.push((name, text(value)));
 				},
 				"slurpfile" => self.slurpfile.push(parse_key_val("--slurpfile", args)?),
 				"rawfile" => self.rawfile.push(parse_key_val("--rawfile", args)?),
@@ -199,13 +198,13 @@ mod cli {
 						Some(rest) => cli.long(&mut mode, rest, &mut args)?,
 						None => match s.strip_prefix("-") {
 							Some(rest) => rest.chars().try_for_each(|c| cli.short(c, &mut args))?,
-							None => cli.positional(&mode, arg)?,
+							None => cli.positional(&mode, arg),
 						},
 					},
 					// we've got invalid UTF-8, so it is no valid flag
 					// note that we do not check here whether arg starts with `-`,
 					// because this seems to be quite difficult to do in a portable way
-					None => cli.positional(&mode, arg)?,
+					None => cli.positional(&mode, arg),
 				}
 			}
 			Ok(cli)
@@ -225,7 +224,6 @@ mod cli {
 	#[derive(Debug)]
 	pub enum Error {
 		Flag(String),
-		Utf8(OsString),
 		KeyValue(&'static str),
 		Int(&'static str),
 		Path(&'static str),
@@ -235,7 +233,6 @@ mod cli {
 		fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 			match self {
 				Self::Flag(s) => write!(f, "unknown flag: {s}"),
-				Self::Utf8(s) => write!(f, "invalid UTF-8: {s:?}"),
 				Self::KeyValue(o) => write!(f, "{o} expects a key and a value"),
 				Self::Int(o) => write!(f, "{o} expects an integer"),
 				Self::Path(o) => write!(f, "{o} expects a path"),
@@ -243,16 +240,16 @@ mod cli {
 		}
 	}
 
-	/// Conversion of errors from [`OsString::into_string`].
-	impl From<OsString> for Error {
-		fn from(e: OsString) -> Self {
-			Self::Utf8(e)
-		}
+	/// A text argument as jq 1.7 reads it: a byte that is no part of a UTF-8
+	/// character becomes U+FFFD (`jq -n --arg x $'\xff' '$x'` prints `"�"`).
+	/// A file name keeps its bytes.
+	fn text(arg: OsString) -> String {
+		arg.into_string().unwrap_or_else(|arg| arg.to_string_lossy().into_owned())
 	}
 
 	fn parse_key_val(arg: &'static str, args: &mut Args) -> Result<(String, OsString), Error> {
 		let err = || Error::KeyValue(arg);
-		let key = args.next().ok_or_else(err)?.into_string()?;
+		let key = text(args.next().ok_or_else(err)?);
 		let val = args.next().ok_or_else(err)?;
 		Ok((key, val))
 	}
