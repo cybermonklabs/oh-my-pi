@@ -9342,7 +9342,10 @@ impl NamedWriter {
 	}
 
 	/// Write a line to the file, with a newline if `has_newline`. A write to
-	/// a file or to stdout fails as GNU sed reports it.
+	/// a file or to stdout fails as GNU sed reports it. Under `-u`
+	/// (`unbuffered`) a file takes each line when it is written, as GNU sed
+	/// does, so a run that a cancel or a closed reader stops before it closes
+	/// its files has left those lines in them.
 	///
 	/// `output` is sed's current output: stdout, or the temporary file under
 	/// `-i`, in which case `/dev/stdout` still means the real stdout.
@@ -9352,6 +9355,7 @@ impl NamedWriter {
 		has_newline: bool,
 		output: &mut OutputBuffer,
 		in_place: bool,
+		unbuffered: bool,
 		host: &mut Host,
 	) -> SedResult<()> {
 		let line = line.as_bytes();
@@ -9359,12 +9363,18 @@ impl NamedWriter {
 		let name = self.path.display();
 		let (location, path) = (&self.location, &self.path);
 		match &mut self.target {
-			Target::File(writer) => write_items(
-				|item| writer.write_all(item).map_err(|error| failed_write(item, &name, &error)),
-				line,
-				missing_newline,
-				has_newline,
-			),
+			Target::File(writer) => {
+				write_items(
+					|item| writer.write_all(item).map_err(|error| failed_write(item, &name, &error)),
+					line,
+					missing_newline,
+					has_newline,
+				)?;
+				if unbuffered {
+					writer.flush().map_err(|error| SedError::failed(format_args!("couldn't flush {name}"), &error))?;
+				}
+				Ok(())
+			},
 			Target::Descriptor { fd, stream } => {
 				let stream = stream.get_or_insert_with(|| {
 					let file = if *fd == STDOUT_FD { host.stdout_clone() } else { host.stderr_clone() };
@@ -10000,7 +10010,7 @@ fn substitute(
 		if let Some(writer) = &sub.write_file {
 			let has_newline = pattern.is_newline_terminated();
 			let mut writer = writer.borrow_mut();
-			writer.write_line(pattern.as_str()?, has_newline, output, context.in_place, host)?;
+			writer.write_line(pattern.as_str()?, has_newline, output, context.in_place, context.unbuffered, host)?;
 		}
 		context.substitution_made = true;
 	}
@@ -10371,7 +10381,7 @@ fn process_file(
 					let writer = extract_variant!(command, NamedWriter);
 					let has_newline = pattern.is_newline_terminated();
 					let mut writer = writer.borrow_mut();
-					writer.write_line(pattern.as_str()?, has_newline, output, context.in_place, host)?;
+					writer.write_line(pattern.as_str()?, has_newline, output, context.in_place, context.unbuffered, host)?;
 				},
 				'x' => {
 					// Exchange the contents of the pattern and hold spaces.
@@ -12554,6 +12564,60 @@ mod tests {
 		drop(host);
 		assert_ne!(code, 0);
 		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+	}
+
+	/// Under `-u` GNU sed 4.9 has written each `w` line when it wrote it, so
+	/// the signal of `timeout` finds the line in the file. With `f` a named
+	/// pipe, `{ printf 'abc\n'; sleep 2; } >f & timeout 0.5 sed -u -n 'w out' f`
+	/// and the same with `-e p` give status 124 and leave `out` holding `abc\n`,
+	/// in C and in C.UTF-8.
+	#[test]
+	fn w_files_stay_written_under_u_when_sed_is_cancelled() {
+		use crate::openfile::OpenFile;
+
+		for locale in ["C", "C.UTF-8"] {
+			for args in [&["sed", "-u", "-n", "w out"][..], &["sed", "-u", "-n", "-e", "p", "-e", "w out"]] {
+				let dir = tempfile::tempdir().unwrap();
+				let (mut host, _capture) = crate::host::Host::for_test("sed", "", dir.path());
+				host.set_test_var("LC_ALL", locale);
+				let cancel = host.cancel_flag_for_test();
+				host.set_test_stdin(OpenFile::stream(Box::new(CancelAfterInput { input: b"abc\n", cancel })));
+				let parsed = <Sed as clap::Parser>::try_parse_from(args).unwrap();
+				let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+				drop(host);
+				assert_ne!(code, 0, "{locale} {args:?}");
+				assert_eq!(
+					std::fs::read_to_string(dir.path().join("out")).unwrap(),
+					"abc\n",
+					"{locale} {args:?}"
+				);
+			}
+		}
+	}
+
+	/// Under `-u` a closed reader of the diagnostic finds the `w` line already
+	/// written:
+	/// `{ sleep 0.3; sed -u -n -e 'w out' -e 's//x/' in 2>&1 >/dev/null; } | true`,
+	/// with `in` holding `abc\n`, gives status 141 and leaves `out` holding
+	/// `abc\n`, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[test]
+	fn w_files_stay_written_under_u_when_the_diagnostic_meets_a_closed_reader() {
+		use crate::openfile::OpenFile;
+
+		for locale in ["C", "C.UTF-8"] {
+			let dir = tempfile::tempdir().unwrap();
+			let (mut host, _capture) = crate::host::Host::for_test("sed", "abc\n", dir.path());
+			host.set_test_var("LC_ALL", locale);
+			let (reader, writer) = std::io::pipe().unwrap();
+			drop(reader);
+			host.set_test_stderr(OpenFile::from(writer));
+			let parsed =
+				<Sed as clap::Parser>::try_parse_from(["sed", "-u", "-n", "-e", "w out", "-e", "s//x/"]).unwrap();
+			let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+			assert_eq!(code, crate::host::SIGPIPE_EXIT_CODE, "{locale}");
+			assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "abc\n", "{locale}");
+		}
 	}
 
 	#[test]
