@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AssistantMessage.continued` marks a failed turn a later turn continued from instead of sending it again (a cut stream after visible text, a cut stream or a reasonless abort after complete tool calls, a malformed function call), set once the continuation succeeded
+
 ### Fixed
 
 - Requests now switch to another account or a fallback model when a provider rejects them for insufficient credit ([#20403](https://github.com/can1357/oh-my-pi/pull/20403) by [@JamieJ5926](https://github.com/JamieJ5926)).

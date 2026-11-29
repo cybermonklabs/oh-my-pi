@@ -969,7 +969,7 @@ fn escaped_unit(buf: &[u8], at: usize) -> Option<u16> {
 struct ContentPatch<'a> {
 	content:   Content<'a>,
 	/// The patch also sets a field only an assistant message has
-	/// (`retryRecovery`, `contextSnapshot`, `elidedOutputTokens`).
+	/// (`retryRecovery`, `continued`, `contextSnapshot`, `elidedOutputTokens`).
 	assistant: bool,
 	/// The patch also sets `prunedAt`, which only a tool result has.
 	result:    bool,
@@ -1031,6 +1031,7 @@ fn entry_patches(buf: &[u8]) -> HashMap<Cow<'_, str>, Vec<ContentPatch<'_>>> {
 				continue;
 			}
 			let assistant = message.retry_recovery.is_some()
+				|| message.continued.is_some()
 				|| message.context_snapshot.is_some()
 				|| message.elided_output_tokens.is_some();
 			let result = message.pruned_at.is_some();
@@ -1067,6 +1068,9 @@ fn is_entry_patch_data(data: &Value) -> bool {
 			&& patch.get("message").is_none_or(|fields| {
 				fields.as_object().is_some_and(|fields| {
 					fields.get("retryRecovery").is_none_or(Value::is_object)
+						&& fields
+							.get("continued")
+							.is_none_or(|value| value == &Value::Bool(true))
 						&& fields
 							.get("contextSnapshot")
 							.is_none_or(is_context_snapshot)
@@ -1622,6 +1626,8 @@ impl EntryFields {
 struct MessageFields<'a> {
 	#[serde(default, rename = "retryRecovery")]
 	retry_recovery:       Option<IgnoredAny>,
+	#[serde(default)]
+	continued:            Option<IgnoredAny>,
 	#[serde(default, rename = "contextSnapshot")]
 	context_snapshot:     Option<IgnoredAny>,
 	#[serde(default, rename = "elidedOutputTokens")]
@@ -1955,6 +1961,41 @@ mod tests {
 			}]),
 		));
 		assert_eq!(records(&patched), records(&conversation("prompt", "reply", "output")));
+	}
+
+	// `continued` marks an assistant turn a later turn continued from. The
+	// TypeScript readers skip a patch that sets it on another role (a misfit,
+	// skipped alone) and a record that sets it to anything but `true`
+	// (malformed, skipped whole), and apply a patch that sets it with an
+	// assistant turn's content; a reader that decided otherwise would show
+	// content those readers never show.
+	#[test]
+	fn records_that_set_continued_apply_only_to_an_assistant_message() {
+		let mut patched = conversation("prompt", "reply", "output");
+		patched.push(record(
+			"p1",
+			json!([
+				{ "entryId": "u1", "message": { "content": "elided prompt", "continued": true } },
+				{
+					"entryId": "a1",
+					"message": {
+						"content": [
+							{ "type": "text", "text": "elided reply" },
+							{ "type": "toolCall", "id": "c1", "name": "bash", "arguments": { "command": "ls" } },
+						],
+						"continued": true,
+					},
+				},
+			]),
+		));
+		patched.push(record(
+			"p2",
+			json!([
+				{ "entryId": "t1", "message": { "content": [{ "type": "text", "text": "elided output" }] } },
+				{ "entryId": "a1", "message": { "continued": false } },
+			]),
+		));
+		assert_eq!(records(&patched), records(&conversation("prompt", "elided reply", "output")));
 	}
 
 	/// `lines` as a transcript, with each `LONE` in its strings written as the
