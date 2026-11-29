@@ -8,6 +8,7 @@ import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	type RecoveryCompactionResult,
 	kUsageLimitRequestProvider,
@@ -108,7 +109,9 @@ function codexQuota(content: Block[] = []): AssistantMessage {
 }
 
 function reminderText(message: AgentMessage | undefined): string {
-	if (message?.role !== "developer") throw new Error("expected developer reminder");
+	if (message?.role !== "custom" || message.customType !== CONTINUE_REMINDER_MESSAGE_TYPE) {
+		throw new Error("expected the continue reminder");
+	}
 	return typeof message.content === "string"
 		? message.content
 		: message.content.map(part => (part.type === "text" ? part.text : "")).join("");
@@ -760,25 +763,33 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			"Continue exactly where it stopped",
 			"stream-stall-continue",
 		],
-	])("continues a %s once replay is refused, capped per prompt", (_label, turn, handle, phrase, source) => {
-		const message = turn();
-		const { recovery, messages, continues } = continuationHost(message);
-		expect(recovery.isRetryableError(message)).toBe(false);
-		expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
-		expect(handle(recovery, message)).toBe(true);
-		expect(messages[0]).toBe(message);
-		const text = reminderText(messages[1]);
-		expect(text).toContain(phrase);
-		expect(text).toContain("Attempt #1/3");
-		expect(continues).toEqual([source]);
+	])(
+		"continues a %s with a hidden reminder once replay is refused, capped per prompt",
+		(_label, turn, handle, phrase, source) => {
+			const message = turn();
+			const { recovery, messages, continues } = continuationHost(message);
+			expect(recovery.isRetryableError(message)).toBe(false);
+			expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
+			expect(handle(recovery, message)).toBe(true);
+			expect(messages[0]).toBe(message);
+			expect(messages[1]).toMatchObject({
+				role: "custom",
+				customType: CONTINUE_REMINDER_MESSAGE_TYPE,
+				display: false,
+			});
+			const text = reminderText(messages[1]);
+			expect(text).toContain(phrase);
+			expect(text).toContain("Attempt #1/3");
+			expect(continues).toEqual([source]);
 
-		expect(handle(recovery, message)).toBe(true);
-		expect(handle(recovery, message)).toBe(true);
-		expect(handle(recovery, message)).toBe(false);
-		expect(continues).toHaveLength(3);
-		recovery.resetForNewPrompt();
-		expect(handle(recovery, message)).toBe(true);
-	});
+			expect(handle(recovery, message)).toBe(true);
+			expect(handle(recovery, message)).toBe(true);
+			expect(handle(recovery, message)).toBe(false);
+			expect(continues).toHaveLength(3);
+			recovery.resetForNewPrompt();
+			expect(handle(recovery, message)).toBe(true);
+		},
+	);
 
 	it("ignores errors that are not malformed function calls", () => {
 		const message = msg([TEXT], { errorMessage: "500 Internal Server Error" });

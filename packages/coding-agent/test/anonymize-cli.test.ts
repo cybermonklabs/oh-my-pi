@@ -259,4 +259,112 @@ describe("omp anonymize output", () => {
 			await exported.close();
 		}
 	});
+
+	// A preserved retry keeps the failed turn (its text, a complete tool call and that call's result)
+	// and, once its continuation succeeds, writes the saga's `retryRecovery` and the turn's `continued`
+	// mark in one appended `entry_patch` record. If the export drops `continued` (the anonymizer at the
+	// base did), a reopened export leaves out the kept turn and its tool result, unlike the source
+	// session; if it drops `retryRecovery`, the export draws the recovered turn as a plain failure.
+	it("keeps both marks a preserved retry recorded on its kept turn in one appended record", async () => {
+		const assistant: Omit<AssistantMessage, "content" | "stopReason"> = {
+			role: "assistant",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			timestamp: 1,
+			usage: {
+				input: 120,
+				output: 30,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 150,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		};
+		const recovered: AssistantRetryRecovery = {
+			kind: "auto-retry",
+			status: "recovered",
+			attempt: 1,
+			recoveredAt: "2026-10-01T00:00:03.000Z",
+			recovery: "plain",
+			note: "overloaded; continued",
+			supersededBy: { timestamp: 3, provider: "anthropic", model: "claude-sonnet-4-5" },
+		};
+		const writer = SessionManager.create(
+			tempDir.path(),
+			path.join(tempDir.path(), "sessions"),
+			new FileSessionStorage(),
+		);
+		let source: string | undefined;
+		try {
+			writer.appendMessage({ role: "user", content: "Update the invoice parser", timestamp: 1 });
+			const failedId = writer.appendMessage({
+				...assistant,
+				stopReason: "error",
+				errorMessage: "529 overloaded_error",
+				content: [
+					{ type: "text", text: "partial answer" },
+					{ type: "toolCall", id: "toolu_01readabcdef", name: "read", arguments: { path: "billing.ts" } },
+				],
+			});
+			writer.appendMessage({
+				role: "toolResult",
+				toolCallId: "toolu_01readabcdef",
+				toolName: "read",
+				content: [{ type: "text", text: "export const customer = 'alice';" }],
+				isError: false,
+				timestamp: 2,
+			});
+			writer.appendMessage({
+				...assistant,
+				stopReason: "stop",
+				content: [{ type: "text", text: " and the rest." }],
+			});
+			await writer.flush();
+			// What a preserved retry appends once its continuation succeeded.
+			await writer.patchEntries([{ entryId: failedId, message: { retryRecovery: recovered, continued: true } }]);
+			await writer.flush();
+			source = writer.getSessionFile();
+		} finally {
+			await writer.close();
+		}
+		if (!source) throw new Error("Expected a persisted session file");
+		const out = path.join(tempDir.path(), "out");
+		await runAnonymizeCommand({ session: source, out });
+
+		const original = await SessionManager.open(source, tempDir.path(), undefined, { suppressBreadcrumb: true });
+		let originalContext: ContextShape;
+		try {
+			originalContext = contextShape(original);
+		} finally {
+			await original.close();
+		}
+		const exported = await SessionManager.open(path.join(out, "session.jsonl"), tempDir.path(), undefined, {
+			initialCwd: tempDir.path(),
+			suppressBreadcrumb: true,
+		});
+		try {
+			const failed = exported
+				.getEntries()
+				.flatMap(entry => (entry.type === "message" ? [entry.message] : []))
+				.find(message => message.role === "assistant" && message.stopReason === "error");
+			const context = [
+				{ role: "user", blocks: "string" },
+				{ role: "assistant", blocks: ["text", "toolCall"] },
+				{ role: "toolResult", blocks: ["text"] },
+				{ role: "assistant", blocks: ["text"] },
+			];
+			expect({
+				continued: failed?.role === "assistant" ? failed.continued : undefined,
+				retryRecovery: failed?.role === "assistant" ? failed.retryRecovery : undefined,
+				context: { original: originalContext, exported: contextShape(exported) },
+			}).toEqual({
+				continued: true,
+				retryRecovery: expect.objectContaining({ kind: "auto-retry", status: "recovered", recovery: "plain" }),
+				context: { original: context, exported: context },
+			});
+		} finally {
+			await exported.close();
+		}
+	});
 });

@@ -1,14 +1,14 @@
 """`entry_patch` records of a session transcript, for the Python readers of the file.
 
 A pass that changes an entry after its line is written (a retry saga's marker, a
-compaction's dead-end `warning` or corrected `tokensAfter`, a snapcompact
-archive, an elide pass's placeholders) appends one `custom` entry with
-`customType` `entry_patch` that names entries already in the file and the fields
-to set on them, instead of rewriting the file. The original lines stay, so a
-reader that shows or derives anything from those fields applies the records
-first: `collect_entry_patches` over the transcript's lines, `last_target_lines`
-to locate the last entry for each target id, then `patch_entry` on each entry
-as it reads them again.
+continuation's `continued` mark, a compaction's dead-end `warning` or corrected
+`tokensAfter`, a snapcompact archive, an elide pass's placeholders) appends one
+`custom` entry with `customType` `entry_patch` that names entries already in the
+file and the fields to set on them, instead of rewriting the file. The original
+lines stay, so a reader that shows or derives anything from those fields applies
+the records first: `collect_entry_patches` over the transcript's lines,
+`last_target_lines` to locate the last entry for each target id, then
+`patch_entry` on each entry as it reads them again.
 
 This module decides as `@oh-my-pi/pi-utils/entry-patches`
 (`packages/utils/src/entry-patches.ts`) does: records apply in file order, so the
@@ -54,7 +54,7 @@ _CONTENT_TAKES_STRING = {
 # Entry fields only a `compaction` entry has.
 _COMPACTION_FIELDS = ("warning", "tokensAfter", "preserveData")
 # Message fields only an assistant message has.
-_ASSISTANT_FIELDS = ("retryRecovery", "contextSnapshot", "elidedOutputTokens")
+_ASSISTANT_FIELDS = ("retryRecovery", "continued", "contextSnapshot", "elidedOutputTokens")
 
 
 def _is_content_block(block: Any) -> bool:
@@ -134,6 +134,7 @@ def _is_message_fields(fields: Any) -> bool:
     return (
         isinstance(fields, dict)
         and ("retryRecovery" not in fields or isinstance(fields["retryRecovery"], dict))
+        and ("continued" not in fields or fields["continued"] is True)
         and ("contextSnapshot" not in fields or _is_context_snapshot(fields["contextSnapshot"]))
         and ("elidedOutputTokens" not in fields or _is_count(fields["elidedOutputTokens"]))
         and ("prunedAt" not in fields or _is_count(fields["prunedAt"]))

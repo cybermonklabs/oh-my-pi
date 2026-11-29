@@ -3,12 +3,13 @@
  * applies them.
  *
  * A pass that changes an entry after its line is written (a retry saga's
- * marker, a compaction's dead-end `warning` or corrected `tokensAfter`, a
- * snapcompact archive, an elide pass's placeholders) appends one `custom`
- * entry with `customType` {@link ENTRY_PATCH_CUSTOM_TYPE} that names entries
- * already in the file and the fields to set on them, instead of rewriting the
- * file. The original lines stay, so a reader that shows or derives anything
- * from those fields applies the records first:
+ * marker, a continuation's `continued` mark, a compaction's dead-end `warning`
+ * or corrected `tokensAfter`, a snapcompact archive, an elide pass's
+ * placeholders) appends one `custom` entry with `customType`
+ * {@link ENTRY_PATCH_CUSTOM_TYPE} that names entries already in the file and
+ * the fields to set on them, instead of rewriting the file. The original lines
+ * stay, so a reader that shows or derives anything from those fields applies
+ * the records first:
  *
  * - over the entries of a whole transcript, {@link applyEntryPatches};
  * - over windows of one transcript read one after another (a tail that grows,
@@ -60,6 +61,8 @@ export interface EntryFieldsPatch {
 export interface MessageFieldsPatch {
 	/** Assistant `retryRecovery`: how a retry saga settled the attempt. */
 	readonly retryRecovery?: object;
+	/** Assistant `continued`: a later turn continued from this failed turn, which stays in model context. */
+	readonly continued?: true;
 	/** Assistant `contextSnapshot`: the usage anchor's record of tokens a history rewrite removed. */
 	readonly contextSnapshot?: object;
 	/** Assistant `elidedOutputTokens`. */
@@ -230,6 +233,7 @@ function isMessageFields(value: unknown): value is MessageFieldsPatch {
 	return (
 		isRecord(value) &&
 		(value.retryRecovery === undefined || isRecord(value.retryRecovery)) &&
+		(value.continued === undefined || value.continued === true) &&
 		(value.contextSnapshot === undefined || isContextSnapshot(value.contextSnapshot)) &&
 		isCount(value.elidedOutputTokens) &&
 		isCount(value.prunedAt) &&
@@ -327,6 +331,7 @@ export function entryAcceptsPatch(entry: object, patch: EntryPatch): boolean {
 	const role = entry.message.role;
 	const assistantFields =
 		message.retryRecovery !== undefined ||
+		message.continued !== undefined ||
 		message.contextSnapshot !== undefined ||
 		message.elidedOutputTokens !== undefined;
 	if (assistantFields && role !== "assistant") return false;
@@ -399,6 +404,10 @@ function writeFields<E extends object>(
 	if (message.role === "assistant") {
 		if (patched.retryRecovery !== undefined && take("message.retryRecovery")) {
 			message.retryRecovery = ownCopy(message, "retryRecovery", patched.retryRecovery);
+			claimed = true;
+		}
+		if (patched.continued !== undefined && take("message.continued")) {
+			message.continued = patched.continued;
 			claimed = true;
 		}
 		if (patched.contextSnapshot !== undefined && take("message.contextSnapshot")) {

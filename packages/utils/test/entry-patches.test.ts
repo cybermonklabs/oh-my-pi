@@ -7,7 +7,7 @@ interface Entry {
 	id: string;
 	customType?: string;
 	data?: unknown;
-	message?: { role: string; content: unknown; prunedAt?: number; contextSnapshot?: unknown };
+	message?: { role: string; content: unknown; prunedAt?: number; contextSnapshot?: unknown; continued?: true };
 }
 
 function user(id: string, text: string): Entry {
@@ -136,6 +136,38 @@ describe("applyEntryPatches", () => {
 		const target = reply("a1");
 		applyEntryPatches([target, recordOf("p1", [{ entryId: "a1", message: { content, contextSnapshot } }])]);
 		expect(target.message).toEqual({ role: "assistant", content, contextSnapshot });
+	});
+
+	// `continued` keeps a failed assistant turn that a later turn continued from in the model context a reader
+	// rebuilds. A reader that dropped it would leave that turn out of a resumed session; one that set it on
+	// another role, or took any value but `true`, would apply a record every other reader skips.
+	it("sets continued on an assistant message, skips it on another role, and skips a record that sets it to anything but true", () => {
+		const prompt = user("u1", "kept");
+		const turn = reply("a1");
+		const skips: EntryPatchSkip[] = [];
+		applyEntryPatches(
+			[
+				prompt,
+				turn,
+				recordOf("p1", [
+					{ entryId: "a1", message: { continued: true } },
+					{ entryId: "u1", message: { continued: true } },
+				]),
+				recordOf("p2", [
+					{ entryId: "u1", message: { content: "elided" } },
+					{ entryId: "a1", message: { continued: false } },
+				]),
+			],
+			{ onSkip: skip => skips.push(skip) },
+		);
+		expect({ turn: turn.message, prompt: prompt.message, skips }).toEqual({
+			turn: { role: "assistant", content: [{ type: "text", text: "answer" }], continued: true },
+			prompt: { role: "user", content: "kept" },
+			skips: [
+				{ reason: "misfit", recordId: "p1", entryId: "u1" },
+				{ reason: "malformed", recordId: "p2" },
+			],
+		});
 	});
 });
 
