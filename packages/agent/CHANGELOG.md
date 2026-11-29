@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `PrefixToolCallCache`, passed to the prune and shake passes as `prefixToolCalls`, and `compactionKeptStart()` ([#20714](https://github.com/can1357/oh-my-pi/pull/20714) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- Fixed prune and shake reading the whole history on every pass after a compaction that kept no entry ([#20714](https://github.com/can1357/oh-my-pi/pull/20714) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the next compaction after a compaction that ran across `/clear`: it now covers the turns between that `/clear` and the earlier compaction, and nothing from before that `/clear` ([#20714](https://github.com/can1357/oh-my-pi/pull/20714) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

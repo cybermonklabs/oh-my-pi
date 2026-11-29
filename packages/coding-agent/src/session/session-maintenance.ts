@@ -27,6 +27,7 @@ import {
 	COMPACTION_RECOVERY_BAND,
 	compact,
 	compactionContextTokens,
+	compactionKeptStart,
 	countResponsesHistoryTokens,
 	createCompactionSummaryMessage,
 	DEFAULT_SHAKE_CONFIG,
@@ -55,7 +56,7 @@ import {
 	pruneToolOutputs,
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
-import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
+import { PrefixToolCallCache, type ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
@@ -125,7 +126,7 @@ import {
 	getReadableCompactionEntry,
 	isTranscriptEntry,
 } from "./session-context";
-import type { CompactionEntry, SessionEntry } from "./session-entries";
+import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import type { HandoffGenerationOptions } from "./session-handoff";
 import type { SessionManager } from "./session-manager";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
@@ -294,6 +295,35 @@ function findUsageAnchorIndex(branchEntries: readonly SessionEntry[], compaction
 		return index;
 	}
 	return -1;
+}
+
+/** The entries the prune and shake passes read, and their compaction boundary (`keepBoundaryId`). */
+interface PassHistory<Entries extends readonly SessionEntry[]> {
+	entries: Entries;
+	keepBoundaryId: string | undefined;
+}
+
+/**
+ * The entries of `branch` the prune and shake passes read: those after its latest `/clear`
+ * ({@link entriesAfterLatestReset}), where the prompt starts. A compaction after that `/clear`
+ * bounds them where its kept context starts on the whole branch (`compactionKeptStart`). One
+ * that ran across the `/clear` keeps context from before it, so the prompt sends every entry
+ * after the `/clear` and it bounds nothing among them. The tail alone cannot show this: it
+ * lacks the entry that `providerReplayThroughEntryId` names, so the boundary would fall back
+ * to the compaction and skip the live turns before it.
+ */
+function historyAfterLatestReset(branch: SessionEntry[]): PassHistory<SessionEntry[]>;
+function historyAfterLatestReset(branch: readonly SessionEntry[]): PassHistory<readonly SessionEntry[]>;
+function historyAfterLatestReset(branch: readonly SessionEntry[]): PassHistory<readonly SessionEntry[]> {
+	const entries = entriesAfterLatestReset(branch);
+	const start = branch.length - entries.length;
+	for (let index = branch.length - 1; index >= start; index--) {
+		const entry = branch[index];
+		if (entry.type !== "compaction") continue;
+		const bounded = compactionKeptStart(branch, entry, index) > start;
+		return { entries, keepBoundaryId: bounded ? entry.firstKeptEntryId : undefined };
+	}
+	return { entries, keepBoundaryId: undefined };
 }
 
 /** A terminal payload rejection may be byte-sized history or irreducible media, not necessarily token overflow. */
@@ -699,6 +729,15 @@ export class SessionMaintenance {
 		readonly AgentMessage[],
 		{ key: string; length: number; first: AgentMessage | undefined }
 	>();
+	/**
+	 * Tool calls before the latest compaction boundary, kept across the prune and
+	 * shake passes while that boundary and `bodyRevision` hold: any in-place
+	 * rewrite, as every persisted prune makes, bumps that revision, and the next
+	 * pass's first miss indexes the prefix again. It holds one boundary's calls: a
+	 * new compaction, branch, or root replaces them, and
+	 * {@link clearPrefixToolCalls} drops them when the conversation ends.
+	 */
+	readonly #prefixToolCalls = new PrefixToolCallCache(() => this.#host.sessionManager.bodyRevision);
 	readonly #host: SessionMaintenanceHost;
 
 	get #model(): Model | undefined {
@@ -764,6 +803,19 @@ export class SessionMaintenance {
 	/** Clears per-prompt recovery counters when a new user prompt starts. */
 	resetForNewPrompt(): void {
 		this.#incompleteRecoveryAttempts = 0;
+	}
+
+	/**
+	 * Drops the tool calls cached from the outgoing conversation's summarized-away
+	 * history. The session calls this when another conversation replaces it
+	 * (`/new`, `/clear`, a resume or reload, a branch), as soon as the old entries
+	 * are gone even when the new journal then fails to save, and when it releases
+	 * its memory on dispose, so the cache keeps none of the entries it let go of.
+	 * After `/clear` the passes read only the entries after its boundary, so they
+	 * cannot index the cleared history again.
+	 */
+	clearPrefixToolCalls(): void {
+		this.#prefixToolCalls.clear();
 	}
 
 	/** Whether blocking compaction owns prompt admission. */
@@ -840,8 +892,9 @@ export class SessionMaintenance {
 	}
 
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const { entries: branchEntries, keepBoundaryId } = historyAfterLatestReset(
+			this.#host.sessionManager.getBranchView(),
+		);
 		const model = this.#host.model();
 		const result = pruneToolOutputs(
 			branchEntries,
@@ -852,6 +905,7 @@ export class SessionMaintenance {
 				// Cache-stable boundary: never re-write the warm, already-sent prefix
 				// (deep stale/age victims) or summarized-away entries every turn.
 				keepBoundaryId,
+				prefixToolCalls: this.#prefixToolCalls,
 				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
 				cacheWarmSuffixTokens: model?.thinking?.prefixBinding === true ? 0 : PRUNE_CACHE_WARM_SUFFIX_TOKENS,
 				cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
@@ -887,8 +941,9 @@ export class SessionMaintenance {
 	async #pruneStaleToolResults(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const { entries: branchEntries, keepBoundaryId } = historyAfterLatestReset(
+			this.#host.sessionManager.getBranchView(),
+		);
 		const model = this.#host.model();
 		const result = pruneSupersededToolResults(
 			branchEntries,
@@ -901,6 +956,7 @@ export class SessionMaintenance {
 				// Never re-write summarized-away entries; only flush the whole sent
 				// region once the cache is genuinely cold (idle exceeds the 1h TTL).
 				keepBoundaryId,
+				prefixToolCalls: this.#prefixToolCalls,
 				idleFlushMs: PRUNE_IDLE_FLUSH_MS,
 				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
 				suffixTokenLimit: model?.thinking?.prefixBinding === true ? 0 : undefined,
@@ -1139,15 +1195,18 @@ export class SessionMaintenance {
 		assertCurrent();
 		const branchEntries = this.#host.sessionManager.getBranch();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
+		// Only the entries after the latest `/clear` reach the prompt; a compaction before it bounds nothing.
+		const sent = historyAfterLatestReset(branchEntries);
 		const config = this.#withPlanProtection({
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
 			// Skip entries summarized away by the latest compaction — shaking them
 			// only churns persisted history with no prompt/cache effect. The cut is
 			// unconditional on the wire (see `buildSessionContext`), so a compaction
 			// the active model cannot replay still hides its prefix from the prompt.
-			keepBoundaryId: latestCompaction?.firstKeptEntryId,
+			keepBoundaryId: sent.keepBoundaryId,
+			prefixToolCalls: this.#prefixToolCalls,
 		});
-		let regions = collectShakeRegions(branchEntries, this.#tokenizer, config);
+		let regions = collectShakeRegions(sent.entries, this.#tokenizer, config);
 		if (opts.toolResultsOnly) regions = regions.filter(region => region.kind === "toolResult");
 		if (regions.length === 0) {
 			return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
