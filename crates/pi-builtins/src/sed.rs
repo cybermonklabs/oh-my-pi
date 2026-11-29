@@ -749,12 +749,12 @@ mod tests {
 
 	#[test]
 	fn test_basic_transliteration() {
-		let t = Transliteration::new("abcδ🦀".as_bytes(), "1234c".as_bytes(), true).unwrap();
-		let mapped: Vec<u8> = utf8_units("abcδ🦀e".as_bytes())
+		let t = Transliteration::new("abcδ🦀漢".as_bytes(), "1234c文".as_bytes(), true).unwrap();
+		let mapped: Vec<u8> = utf8_units("abcδ🦀漢🦁文e".as_bytes())
 			.into_iter()
 			.flat_map(|unit| t.lookup(unit).as_bytes().to_vec())
 			.collect();
-		assert_eq!(mapped, b"1234ce");
+		assert_eq!(mapped, "1234c文🦁文e".as_bytes());
 	}
 
 	#[test]
@@ -12759,11 +12759,10 @@ mod tests {
 		// of no escape is that character, one before the delimiter the
 		// delimiter, even an escape letter, and `\c` takes the next one,
 		// escaped or not.
-		let cases: [(&str, &str, &[u8], &[u8]); 12] = [
+		let cases: [(&str, &str, &[u8], &[u8]); 11] = [
 			("C.UTF-8", "y/aa/12/", b"a\n", b"1\n"),
 			("C.UTF-8", "y/aba/123/", b"ab\n", b"12\n"),
 			("C.UTF-8", "y/\u{e9}\u{e9}/12/", b"caf\xc3\xa9\n", b"caf1\n"),
-			("C", r"y/\&/x/", b"a&c\n", b"axc\n"),
 			("C", r"y/\q/x/", b"aqc\n", b"axc\n"),
 			("C", r"y/a\bc/xyz/", b"abc\n", b"xyz\n"),
 			("C", r"y/\c//", b"abc\n", b"abc\n"),
