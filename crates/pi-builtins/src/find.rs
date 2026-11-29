@@ -6090,6 +6090,40 @@ mod tests {
 		}
 	}
 
+	/// Failure mode: a directory below a start point that cannot be read was
+	/// reported as `Error: /abs/w/ro/sub: Permission denied (os error 13)`,
+	/// where GNU find writes `find: 'w/ro/sub': Permission denied` (in
+	/// C.UTF-8 `‘w/ro/sub’`), as it does for a start point it cannot read.
+	/// The walk goes on and the status is 1. A process that overrides file
+	/// permissions (root) reads the directory, so the test is skipped there.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_directory_below_a_start_point_that_cannot_be_read_is_reported_as_gnu_find_reports_it() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let (_dir, root) = fixture();
+		let sub = root.join("w/ro/sub");
+		fs::create_dir_all(&sub).unwrap();
+		fs::set_permissions(&sub, fs::Permissions::from_mode(0)).unwrap();
+		if fs::read_dir(&sub).is_err() {
+			let mut locales = vec![("C", "'w/ro/sub'")];
+			if cfg!(target_os = "linux") {
+				locales.push(("C.UTF-8", "‘w/ro/sub’"));
+			}
+			for (locale, quoted) in locales {
+				let (code, out, err) =
+					crate::host::run_extra(&["find", "w"], "", &root, &[("LC_ALL", locale)]).await;
+				let gnu = format!("find: {quoted}: Permission denied\n");
+				assert_eq!(
+					(code, out.as_str(), err.as_str()),
+					(1, "w\nw/ro\nw/ro/sub\n", gnu.as_str()),
+					"LC_ALL={locale}"
+				);
+			}
+		}
+		fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+	}
+
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn exec_uses_shell_cwd_and_captures_child_stdout() {
