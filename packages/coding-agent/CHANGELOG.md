@@ -30,6 +30,8 @@
 
 ### Fixed
 
+- The status line and `/context` count each image as the notice the request sends in its place when `images.blockImages` is on or the model cannot read images, not at its pixel size, also in a session resumed from an earlier version ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+- Retry fallback judges each candidate model by the request that model would be sent: it no longer skips a model that fits because of images or reasoning that only the active model's request carried, and it counts the reasoning and web-search results that a Claude model on the same provider replays ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
 - Models hub thinking-level chips now use the configured symbol preset (NerdFont, ascii) instead of always drawing unicode glyphs ([#21016](https://github.com/can1357/oh-my-pi/issues/21016))
 - Extensions loaded by the compiled binary can import `@oh-my-pi/pi-coding-agent/autolearn/settings` ([#16454](https://github.com/can1357/oh-my-pi/issues/16454))
 - The todo reminder no longer auto-continues a turn that ends a question round with a recommendation (`➡️ Recommended: …`, `I recommend …`) ([#17253](https://github.com/can1357/oh-my-pi/issues/17253))
