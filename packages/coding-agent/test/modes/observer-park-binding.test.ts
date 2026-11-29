@@ -5,7 +5,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { bindObserverRowsToParks } from "@oh-my-pi/pi-coding-agent/modes/observer-park-binding";
-import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { recordRunSummary } from "@oh-my-pi/pi-coding-agent/task/run-record";
 import { hubModelRole, hubTaskText } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
 import { modelChip } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
@@ -114,11 +114,6 @@ function spawn(registry: AgentRegistry, id: string, sessionFile: string | null):
 	registry.register({ id, displayName: "task", kind: "sub", parentId: MAIN_AGENT_ID, session: null, sessionFile });
 }
 
-/** A host's reading of whether an agent has a session file, as `InteractiveMode` gives the binding. */
-function hostHasSessionFile(ref: AgentRef): boolean {
-	return ref.sessionFile !== null;
-}
-
 function rowIds(observers: SessionObserverRegistry): string[] {
 	return observers.getSessions().map(row => row.id);
 }
@@ -131,7 +126,7 @@ describe("observer rows of ended agents", () => {
 		const registry = new AgentRegistry();
 		const { observers, emit } = observe();
 		const rowsBeforeRemove: string[][] = [];
-		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {
+		const unbind = bindObserverRowsToParks(registry, observers, () => {
 			rowsBeforeRemove.push(rowIds(observers));
 		});
 		try {
@@ -173,7 +168,7 @@ describe("observer rows of ended agents", () => {
 		const registry = new AgentRegistry();
 		const { observers, emit } = observe();
 		const rowsBeforeRemove: string[][] = [];
-		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {
+		const unbind = bindObserverRowsToParks(registry, observers, () => {
 			rowsBeforeRemove.push(rowIds(observers));
 		});
 		try {
@@ -192,35 +187,23 @@ describe("observer rows of ended agents", () => {
 		}
 	}, 15_000);
 
-	it("stay for an agent killed with a session file, which can still resume, as the host or its guest says", () => {
+	it("stay for an agent killed with a session file, which can still resume", () => {
 		// Regression: a kill sets `aborted` too, but an agent killed with a session file can still resume, so
-		// dropping its row loses it from the hub and HUD; a collaboration guest's mirror holds the host's agents with
-		// no session file, so reading the ref's own file there drops the row of every killed agent.
+		// dropping its row loses it from the hub and HUD.
 		const registry = new AgentRegistry();
 		const { observers, emit } = observe();
 		const rowsBeforeRemove: string[][] = [];
-		// Whether each agent has a session file, as the host's snapshots tell a guest.
-		const hostSnapshot: Record<string, boolean> = { Killed: true, Mirrored: true };
-		const unbind = bindObserverRowsToParks(
-			registry,
-			observers,
-			ref => hostSnapshot[ref.id] === true,
-			() => {
-				rowsBeforeRemove.push(rowIds(observers));
-			},
-		);
+		const unbind = bindObserverRowsToParks(registry, observers, () => {
+			rowsBeforeRemove.push(rowIds(observers));
+		});
 		try {
 			spawn(registry, "Killed", path.join(artifacts, "Killed.jsonl"));
-			// A guest's mirror of a host agent that has a transcript.
-			spawn(registry, "Mirrored", null);
 			finishRun(registry, emit, progressOf("Killed"), "call-1");
-			finishRun(registry, emit, progressOf("Mirrored"), "call-2");
 
 			registry.setStatus("Killed", "aborted", registry.get("Killed"));
-			registry.setStatus("Mirrored", "aborted", registry.get("Mirrored"));
-			expect([registry.get("Killed")?.status, registry.get("Mirrored")?.status]).toEqual(["aborted", "aborted"]);
+			expect(registry.get("Killed")?.status).toBe("aborted");
 			expect(rowsBeforeRemove).toEqual([]);
-			expect(rowIds(observers)).toEqual(["Killed", "Mirrored"]);
+			expect(rowIds(observers)).toEqual(["Killed"]);
 		} finally {
 			unbind();
 			observers.dispose();
@@ -236,7 +219,7 @@ describe("observer frames after an agent has ended", () => {
 		const registry = new AgentRegistry();
 		const { observers, emit } = observe();
 		const statusesBeforeRemove: (string | undefined)[] = [];
-		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {
+		const unbind = bindObserverRowsToParks(registry, observers, () => {
 			statusesBeforeRemove.push(observers.getSession("Worker")?.status);
 		});
 		try {
@@ -265,7 +248,7 @@ describe("observer frames after an agent has ended", () => {
 		observers.onChange(kind => {
 			heard.push(kind);
 		});
-		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {
+		const unbind = bindObserverRowsToParks(registry, observers, () => {
 			heard.push(`beforeRemove:${observers.getSession("Helper")?.status}`);
 		});
 		try {
@@ -297,23 +280,25 @@ describe("observer frames after an agent has ended", () => {
 		}
 	}, 15_000);
 
-	it("keep the row a revive's started frame makes after the agent parked, before or after its status changes", () => {
-		// Regression: a revived agent's next turn shows no row in the hub or HUD because its agent was parked when
-		// the turn's first frames arrived.
+	it("keep the row a revived agent's turn makes, its status set before the turn's started frame", () => {
+		// Regression: a revived agent's next turn shows no row in the hub or HUD, because the agent's row once left
+		// at park.
 		const registry = new AgentRegistry();
 		const { observers, emit } = observe();
-		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {});
+		const unbind = bindObserverRowsToParks(registry, observers, () => {});
 		try {
 			spawn(registry, "Worker", path.join(artifacts, "Worker.jsonl"));
 			finishRun(registry, emit, progressOf("Worker"));
 			registry.setStatus("Worker", "parked");
 			expect(rowIds(observers)).toEqual([]);
 
-			// The revived turn's start reaches the observer while the registry still says `parked`.
+			// The host's order: the revive sets the agent `idle`, then its follow-up turn sends `started`, then the
+			// turn's progress.
+			registry.setStatus("Worker", "idle");
 			emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycleOf("Worker", "started"));
 			expect(rowIds(observers)).toEqual(["Worker"]);
-			registry.setStatus("Worker", "running");
 			emit(TASK_SUBAGENT_PROGRESS_CHANNEL, progressFrame(progressOf("Worker", { status: "running" })));
+			expect(rowIds(observers)).toEqual(["Worker"]);
 			expect(observers.getSession("Worker")?.status).toBe("active");
 		} finally {
 			unbind();
@@ -321,16 +306,18 @@ describe("observer frames after an agent has ended", () => {
 		}
 	}, 15_000);
 
-	it("keep a row its started frame made for an agent the registry does not hold yet, as a collaboration guest's", () => {
-		// Regression: a collaboration guest's registry learns of a host agent from snapshots sent up to 100 ms after
-		// that agent's frames, so a live subagent's row would leave on its next progress frame.
+	it("keep a row its started frame made for an agent the registry does not hold yet, through the turn's progress", () => {
+		// Regression: a live turn's row leaves the hub and HUD on the turn's next progress frame, because the rule
+		// takes every row of an agent the registry does not hold, not only a row that frame made. A host's spawn
+		// registers its agent before the turn's `started` frame, so the registry lags a `started` frame only if that
+		// order changes; the row `started` made stays then too.
 		const registry = new AgentRegistry();
 		const { observers, emit } = observe();
-		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {});
+		const unbind = bindObserverRowsToParks(registry, observers, () => {});
 		try {
-			startTurn(emit, progressOf("HostWorker", { status: "running" }));
-			emit(TASK_SUBAGENT_PROGRESS_CHANNEL, progressFrame(progressOf("HostWorker", { status: "running" })));
-			expect(observers.getSession("HostWorker")?.status).toBe("active");
+			startTurn(emit, progressOf("Starting", { status: "running" }));
+			emit(TASK_SUBAGENT_PROGRESS_CHANNEL, progressFrame(progressOf("Starting", { status: "running" })));
+			expect(observers.getSession("Starting")?.status).toBe("active");
 		} finally {
 			unbind();
 			observers.dispose();
@@ -403,7 +390,7 @@ describe("a parked agent with no observer row", () => {
 		// parked record instead of the turn.
 		const registry = new AgentRegistry();
 		const { observers, emit } = observe();
-		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {});
+		const unbind = bindObserverRowsToParks(registry, observers, () => {});
 		try {
 			spawn(registry, "Worker", path.join(artifacts, "Worker.jsonl"));
 			finishRun(

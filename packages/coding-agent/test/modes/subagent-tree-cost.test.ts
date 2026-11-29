@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
-import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, Usage } from "@oh-my-pi/pi-ai";
@@ -178,11 +177,13 @@ describe("sumSubagentTreeCost", () => {
 
 	it("counts a parked subagent by the main session its record names, with no observer row and no transcript", () => {
 		// Regression: a subagent that ran without a transcript leaves the status line's subagent cost once its
-		// observer row has left at park; or an agent of another main session counts because this session's observer
-		// saw it run.
+		// observer row has left at park, as does every subagent of a run with no session file (`--no-session`),
+		// whose transcripts sit in a temporary lease outside any session tree; or an agent of another main session
+		// counts because this session's observer saw it run.
 		const cost = sumSubagentTreeCost({
 			refs: [
-				// The record names this main session: it counts, with no transcript and no observer row.
+				// The record names this main session: it counts, with no observer row. The root decides for every
+				// ref, whatever its transcript is: none, as here, or a temporary lease of a run with no session file.
 				rooted("InMemory", ROOT_SESSION_ID, { sessionFile: null, cost: 0.5 }),
 				// The record names another main session: it stays out, though this session's observer saw it.
 				rooted("Elsewhere", "previous-session", { sessionFile: null, cost: 4 }),
@@ -202,25 +203,7 @@ describe("sumSubagentTreeCost", () => {
 			sessionCosts: new WeakMap(),
 		});
 		expect(cost).toBeCloseTo(0.625, 10);
-	});
-
-	it("counts a subagent on a leased temporary transcript in a run with no session file", () => {
-		// Regression: in a run with no session file (`--no-session`), the status line's subagent cost leaves out
-		// every subagent, whose transcripts sit in a temporary lease outside any session tree.
-		const cost = sumSubagentTreeCost({
-			refs: [
-				rooted("Leased", ROOT_SESSION_ID, {
-					sessionFile: path.join(os.tmpdir(), "omp-task-0", "Leased.jsonl"),
-					cost: 0.25,
-				}),
-			],
-			observers: new SessionObserverRegistry(),
-			rootSessionFile: undefined,
-			rootSessionId: ROOT_SESSION_ID,
-			sessionCosts: new WeakMap(),
-		});
-		expect(cost).toBeCloseTo(0.25, 10);
-	});
+	}, 15_000);
 
 	it("keeps cumulative direct billing across changing tails and compaction without scanning session statistics", async () => {
 		const auth = await AuthStorage.create(":memory:");

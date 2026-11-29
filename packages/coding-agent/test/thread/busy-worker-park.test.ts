@@ -768,14 +768,7 @@ function observeRows(): SessionObserverRegistry {
 	const observers = new SessionObserverRegistry();
 	cleanups.add(() => observers.dispose());
 	observers.subscribeToEventBus(eventBus, eventBus);
-	cleanups.add(
-		bindObserverRowsToParks(
-			AgentRegistry.global(),
-			observers,
-			ref => ref.sessionFile !== null,
-			() => {},
-		),
-	);
+	cleanups.add(bindObserverRowsToParks(AgentRegistry.global(), observers, () => {}));
 	return observers;
 }
 

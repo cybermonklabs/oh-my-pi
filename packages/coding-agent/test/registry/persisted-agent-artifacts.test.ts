@@ -89,6 +89,7 @@ describe("a restored subagent's root session", () => {
 				sessionCosts: new WeakMap(),
 			});
 		expect(total(undefined, "root-session")).toBeCloseTo(0.5, 10);
-		expect(total(path.join(dir, "other.jsonl"), "other-session")).toBe(0);
+		// The root id wins over the file: the agent's transcript sits under this file, but its record names another id.
+		expect(total(rootFile, "other-session")).toBe(0);
 	}, 15_000);
 });

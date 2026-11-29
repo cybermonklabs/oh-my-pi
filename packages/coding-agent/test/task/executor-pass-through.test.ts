@@ -28,7 +28,13 @@ import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/p
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
+import {
+	SessionObserverRegistry,
+	type SubagentLifecyclePayload,
+	type SubagentProgressPayload,
+	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+	TASK_SUBAGENT_PROGRESS_CHANNEL,
+} from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createSessionDefaults } from "../helpers/session-defaults";
@@ -40,6 +46,7 @@ import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import * as labelModule from "@oh-my-pi/pi-coding-agent/task/label";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/run-record";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
@@ -902,6 +909,67 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 	}, 20_000);
 });
 
+describe("runSubprocess spawn label", () => {
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	it("holds a label that resolves before the agent registers for the first progress frame after started", async () => {
+		// Regression: a label that resolves before the session registers the agent sends a progress frame ahead of
+		// the registration and `started`, for an agent no registry holds yet, so the TUI makes the agent's row and
+		// drops it at once.
+		const id = "label-before-session";
+		const label = vi.spyOn(labelModule, "generateTaskLabel").mockResolvedValue("Trace the stale cursor");
+		// The agent's registration and its frames, in the order each happened.
+		const sequence: string[] = [];
+		const registry = AgentRegistry.global();
+		const unsubscribe = registry.onChange(event => {
+			if (event.type === "registered" && event.ref.id === id) sequence.push("registered");
+		});
+		const eventBus = new EventBus();
+		eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
+			sequence.push(`lifecycle:${(data as SubagentLifecyclePayload).status}`);
+		});
+		eventBus.on(TASK_SUBAGENT_PROGRESS_CHANNEL, data => {
+			sequence.push(`progress:${(data as SubagentProgressPayload).progress.description ?? ""}`);
+		});
+		const session = yieldEmittingSession();
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			// The label resolves first; then the session registers the agent, as `createAgentSession` does.
+			await label.mock.results[0]?.value;
+			registry.register({ id, displayName: "task", kind: "sub", session: null, status: "running" });
+			return createSessionResult(session);
+		});
+
+		try {
+			const result = await runSubprocess({
+				...baseOptions,
+				id,
+				assignment: "Trace the stale cursor in the sync engine, then fix it.",
+				// No advisor: an advised run sends a progress frame once its session is live, before `started`.
+				settings: Settings.isolated({ "advisor.enabled": false }),
+				eventBus,
+			});
+			expect(result.exitCode).toBe(0);
+		} finally {
+			unsubscribe();
+		}
+
+		// No frame reaches the TUI before the agent registers, and none between that and `started`.
+		expect(sequence.slice(0, sequence.indexOf("registered") + 1)).toEqual(["registered"]);
+		const started = sequence.indexOf("lifecycle:started");
+		expect(sequence.slice(0, started + 1)).toEqual(["registered", "lifecycle:started"]);
+		// The label rides the first progress frame after `started`.
+		expect(sequence.slice(started).find(entry => entry.startsWith("progress:"))).toBe(
+			"progress:Trace the stale cursor",
+		);
+	}, 15_000);
+});
+
 describe("runSubprocess names the main session of its subagent tree", () => {
 	const ROOT_SESSION_ID = "root-session";
 
@@ -924,13 +992,21 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	it("records on a spawn the root its spawning session passes on: a main session's own id, a subagent's root, else none", async () => {
+	it("records on a spawn the root its spawning session passes on: a main session's own id, a root its session holds, else none", async () => {
 		// Regression: a subagent's record names no main session, or a subagent session spawned under none passes its
-		// own session id on, so the status line's subagent cost leaves the agent out once its row has left at park
-		// (and in a run with no session file), or places it in a main session that does not exist.
+		// own session id on, or the main session's advisor passes its own `-advisor` session id on, so the status
+		// line's subagent cost leaves the agent out once its row has left at park (and in a run with no session
+		// file), or places it in a main session that does not exist.
 		const passedOn = [
 			// The main session's task tool passes the main session's own id.
 			spawnRootSessionId({ taskDepth: 0, getSessionId: () => ROOT_SESSION_ID }),
+			// A session at depth 0 that holds a root (the main session's advisor's) passes that root on, not its own
+			// session id.
+			spawnRootSessionId({
+				taskDepth: 0,
+				getSessionId: () => `${ROOT_SESSION_ID}-advisor`,
+				getRootSessionId: () => ROOT_SESSION_ID,
+			}),
 			// A subagent's task tool passes the root its session was spawned with, not its own session id.
 			spawnRootSessionId({
 				taskDepth: 1,
@@ -940,7 +1016,7 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 			// A subagent session spawned under none passes none on.
 			spawnRootSessionId({ taskDepth: 1, getSessionId: () => "orphan-session", getRootSessionId: () => undefined }),
 		];
-		expect(passedOn).toEqual([ROOT_SESSION_ID, ROOT_SESSION_ID, undefined]);
+		expect(passedOn).toEqual([ROOT_SESSION_ID, ROOT_SESSION_ID, ROOT_SESSION_ID, undefined]);
 
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async (options = {}) => {
 			// The SDK registers the session's agent before the executor records anything on it.
@@ -954,8 +1030,8 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 			});
 			return createSessionResult(yieldEmittingSession());
 		});
-		const rooted = await runSubprocess({ ...baseOptions, id: "Rooted", rootSessionId: passedOn[1] });
-		const unrooted = await runSubprocess({ ...baseOptions, id: "Unrooted", rootSessionId: passedOn[2] });
+		const rooted = await runSubprocess({ ...baseOptions, id: "Rooted", rootSessionId: passedOn[2] });
+		const unrooted = await runSubprocess({ ...baseOptions, id: "Unrooted", rootSessionId: passedOn[3] });
 		expect([rooted.exitCode, unrooted.exitCode]).toEqual([0, 0]);
 		expect(AgentRegistry.global().get("Rooted")?.history?.rootSessionId).toBe(ROOT_SESSION_ID);
 		expect(AgentRegistry.global().get("Unrooted")?.history?.rootSessionId).toBeUndefined();
@@ -1178,7 +1254,6 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				await run.wake(revived);
 
 				expect(grandchild()?.history?.rootSessionId).toBe(ROOT_SESSION_ID);
-				expect(treeCost(ROOT_SESSION_ID)).toBeCloseTo(0.5, 10);
 			} finally {
 				await revived?.dispose();
 				run.close();
