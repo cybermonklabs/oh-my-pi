@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AssistantMessage.continued` marks a failed turn a later turn continued from instead of sending it again (a cut stream after visible text, a cut stream or a reasonless abort after complete tool calls, a malformed function call), set once the continuation succeeded
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

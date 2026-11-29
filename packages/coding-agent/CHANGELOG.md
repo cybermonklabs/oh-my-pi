@@ -14,6 +14,7 @@
 
 - **Agent Activity:** A response that follows one whose text an `entry_patch` record removed is no longer dropped ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 - **Collab:** A guest keeps the host's whole model context after an `entry_patch` record, live and at join ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+- **Sessions:** After a resume, a reload or a compaction, the model again sees a turn that a cut stream or a malformed function call ended and that the session continued from, with the reminder that continued it, instead of a continuation with nothing before it
 
 ## [19.3.0] - 2026-11-28
 
