@@ -2656,6 +2656,18 @@ mod tests {
 			// the `}` the first one leaves as text, and grep no longer exits 2.
 			(&[b"-c", br"\(x*\)\1\'*\{,2\}y"], b"y\n", NONE, BOTH),
 			(&[b"-n", br"\(x*\)\1\`\{,2\}\{,2\}y"], b"y\n{,2}y\n{,2}{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			// Under `-x` GNU grep runs the pattern between `^` and `$`, so the
+			// escape and its interval come after an anchor; where it checks the
+			// text reading too (C.UTF-8, for `[^q]` and `\B`) no line matches both
+			// readings. In C it reads the anchor repeated alone, which the whole
+			// line must match. The C rows are guards: they pass without the fix
+			// that added them.
+			(&[br"-nx", br"x*\`\{,2\}y\|[^q]q"], b"y\n{,2}y\nxy\n|q\n", (0, b"1:y\n3:xy\n4:|q\n"), &["C"]),
+			(&[br"-nx", br"x*\`\{,2\}y\|[^q]q"], b"y\n{,2}y\nxy\n|q\n", (0, b"4:|q\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"x*\`\B\{,2\}"], b"{,2}\n\ny\n", (0, b"2:\n"), &["C"]),
+			(&[br"-nx", br"x*\`\B\{,2\}"], b"{,2}\n\ny\n", (1, b""), &["C.UTF-8"]),
+			(&[br"-nx", br"x*\`\B\{,2\}*"], b"{,2}\n\ny\n", (0, b"2:\n"), &["C"]),
+			(&[br"-nx", br"x*\`\B\{,2\}*"], b"{,2}\n\ny\n", (1, b""), &["C.UTF-8"]),
 		];
 		assert_rows("grep", rows).await;
 	}
