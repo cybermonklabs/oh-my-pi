@@ -818,4 +818,40 @@ mod tests {
 			assert!(made, "{argv:?}: {out:?}");
 		}
 	}
+
+	/// Failure mode: a template or suffix with a byte that is not UTF-8 reached
+	/// a refusal, which quoted it as `os_display` does, with no locale: `$'\xFF'`
+	/// where GNU writes `'\377'` in C and `‘\377’` in C.UTF-8. Each of the
+	/// four refusals names the template or suffix as GNU does, with exit 1.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_refused_template_or_suffix_is_quoted_as_gnu_quotes_it() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		// The arguments, then the message with the quoted name between its
+		// head and its tail.
+		let cases: [(&[&[u8]], &str, &str, &str); 4] = [
+			(&[b"\xff"], "too few X's in template ", "\\377", ""),
+			(&[b"--suffix=s", b"\xffY"], "with --suffix, template ", "\\377Y", " must end in X"),
+			(&[b"-t", b"a\xff/bXXX"], "invalid template, ", "a\\377/bXXX", ", contains directory separator"),
+			(&[b"--suffix=/\xff", b"aXXX"], "invalid suffix ", "/\\377", ", contains directory separator"),
+		];
+		for (args, head, shown, tail) in cases {
+			for (locale, open, close) in [("C", '\'', '\''), ("C.UTF-8", '\u{2018}', '\u{2019}')] {
+				let (_dir, root) = canonical_tempdir();
+				let argv: Vec<&OsStr> = std::iter::once(OsStr::new("mktemp"))
+					.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+					.collect();
+				let vars = [("LC_ALL", locale)];
+				let (code, out, err) = crate::host::run_extra_bytes(&argv, b"", &root, &vars).await;
+				let want = format!("mktemp: {head}{open}{shown}{close}{tail}\n");
+				let err = String::from_utf8_lossy(&err);
+				assert_eq!(
+					(code, out.as_slice(), err.as_ref()),
+					(1, &b""[..], want.as_str()),
+					"{locale} {argv:?}"
+				);
+			}
+		}
+	}
 }
