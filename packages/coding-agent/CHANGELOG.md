@@ -6,6 +6,10 @@
 
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
 
+### Changed
+
+- Discarding a failed assistant turn no longer rewrites the whole session file, so it no longer slows down as a session grows; the discarded turn stays in the file off the active branch and still counts toward usage totals ([#20889](https://github.com/can1357/oh-my-pi/pull/20889) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Sessions with missing images, such as sessions synced from another machine, now show text placeholders and continue instead of failing every turn ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria)).
