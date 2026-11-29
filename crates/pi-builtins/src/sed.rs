@@ -11373,6 +11373,75 @@ mod tests {
 	}
 
 	#[test]
+	fn labels_and_blanks_answer_as_gnu() {
+		// GNU sed 4.9 ends a label at a blank (space or tab), `;`, `}` or `#`,
+		// keeps any other character in it, and reads the next command after it.
+		// Only a blank may come before the `#` of a comment after a command, an
+		// `s` flag or a number: a vertical tab there is junk. A CR right before
+		// the newline still ends an `s` command's flags (a CRLF script).
+		for (args, stdin, expected) in [
+			(&["-n", "-e", ":a+b", "-e", "s/a/X/;ta+b;p"][..], "a\nb\n", "X\nb\n"),
+			(&["-n", "bL\x0bR; :L\x0bR; p"], "a\n", "a\n"),
+			(&["-n", "tx p;:x"], "a\n", "a\n"),
+			// After a label, as between any commands, a vertical tab is skipped.
+			(&["ba \x0bp;:a"], "a\n", "a\n"),
+			(&["-n", "p\t#c"], "a\n", "a\n"),
+			(&["s/a/X/g\r\np"], "a\nb\n", "X\nX\nb\nb\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
+			assert_eq!((code, capture.out().as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+		// GNU sed 4.9 refuses each of these, exit 1: a vertical tab after a
+		// command, an `s` flag, a number or an address, and a CR that no newline
+		// follows after the flags. Between commands GNU skips only ASCII
+		// whitespace, and after an address, after `!` and before the flags of an
+		// address only a blank, so a no-break space or a vertical tab there is an
+		// unknown command, also after a label.
+		for script in [
+			"p\x0b#c",
+			"s/a/X/p\x0b#c",
+			"l\x0b1",
+			"1\x0bp",
+			"s/a/X/\r",
+			"s/a/X/\r;p",
+			"ba \u{a0}p;:a",
+			"ba 1\x0bp;:a",
+			"ba !\x0bp;:a",
+			"ba /x/\x0bIp;:a",
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&["-n", script], "a\n", "/");
+			assert_eq!((code, capture.out().as_str()), (1, ""), "{script:?}: {}", capture.err());
+		}
+	}
+
+	#[test]
+	fn a_label_ends_at_its_first_nul() {
+		// GNU sed 4.9 reads a label in a script file up to its usual end, but
+		// keeps only what comes before a NUL in it: `b x\0tail` jumps to `:x`,
+		// and `:x\0tail` defines `x`.
+		let dir = tempfile::tempdir().unwrap();
+		let script = dir.path().join("s.sed");
+		for (args, text, expected) in [
+			(&["-f", "s.sed"][..], &b"b x\0tail\n:x\np\n"[..], "a\na\n"),
+			(&["-f", "s.sed"], b"b x\n:x\0tail\np\n", "a\na\n"),
+			// The label still ends at `;`, so `p` is the next command.
+			(&["-n", "-f", "s.sed"], b"t x\0y;p\n:x\np\n", "a\na\n"),
+			// A label that starts with a NUL is empty: `b` jumps to the end.
+			(&["-n", "-f", "s.sed"], b"b \0x\np\n", ""),
+		] {
+			std::fs::write(&script, text).unwrap();
+			let (code, capture) = crate::host::run_util::<Sed>(args, "a\n", dir.path());
+			let text = String::from_utf8_lossy(text);
+			assert_eq!((code, capture.out().as_str()), (0, expected), "{text:?}: {}", capture.err());
+		}
+		// So is the label of a `:` that starts with a NUL, which GNU refuses.
+		std::fs::write(&script, b":\0x\np\n").unwrap();
+		let (code, capture) = crate::host::run_util::<Sed>(&["-n", "-f", "s.sed"], "a\n", dir.path());
+		assert_eq!((code, capture.out().as_str()), (1, ""), "{}", capture.err());
+		assert!(capture.err().contains("\":\" lacks a label"), "{}", capture.err());
+	}
+
+	#[test]
 	fn l_lists_the_bytes_of_a_character_in_octal() {
 		// As in GNU sed 4.9, in the C and the C.UTF-8 locale alike, `l` lists
 		// each byte of a character of several bytes as an octal escape, and a
