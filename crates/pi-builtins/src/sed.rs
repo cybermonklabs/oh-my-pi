@@ -6554,6 +6554,18 @@ impl OutputBuffer {
 		self.write_chunk(&IOChunk::from_content(IOChunkContent::new_owned(s, has_newline)))
 	}
 
+	/// Schedule `text`, a text GNU sed writes as it is, which ends in a
+	/// newline also under -z, where the lines of the output end in a NUL (see
+	/// [`Self::with_separator`]): the text of an `a` command. The newline the
+	/// output lacks comes first, as the separator.
+	pub fn write_text(&mut self, text: &str) -> io::Result<()> {
+		if self.separator == b'\n' || !text.ends_with('\n') {
+			return self.write_str(text);
+		}
+		self.flush_pending_newline()?;
+		self.write_raw(text.as_bytes())
+	}
+
 	/// Write `bytes` as they are, leaving the newline the output lacks
 	/// pending: a `w /dev/stdout` file keeps a missing newline of its own,
 	/// as GNU sed's does.
@@ -10043,7 +10055,7 @@ fn flush_appends(output: &mut OutputBuffer, context: &mut ProcessingContext) -> 
 	for elem in &context.append_elements {
 		match elem {
 			AppendElement::Text(text) => {
-				output.write_str(&**text)?;
+				output.write_text(text)?;
 			},
 			AppendElement::Path(path) => {
 				// The newline the output lacks comes first, also for a file
@@ -11769,6 +11781,46 @@ mod tests {
 		let (code, capture) = crate::host::run_util::<Sed>(&["-z", "s/a/X/"], "a\0b\0", "/");
 		assert_eq!(code, 0);
 		assert_eq!(capture.stdout(), b"X\0b\0");
+	}
+
+	/// GNU sed 4.9 writes the text of `a` as it is, so under -z it ends in a
+	/// newline, where each line of the output ends in a NUL. The text of `i`
+	/// and `c`, the line number of `=` and the listing of `l` end in the NUL,
+	/// and `r` copies its file as it is: those rows were right and stay so.
+	/// After a last record that lacks its NUL the NUL comes first. Regressed:
+	/// the text of `a` ended in the NUL.
+	#[test]
+	fn the_text_of_a_ends_in_a_newline_under_z() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f"), "F1\nF2\n").unwrap();
+		let mut failed = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			for (args, stdin, expected) in [
+				(&["-nz", "a X"][..], &b"a\0b\0"[..], &b"X\nX\n"[..]),
+				(&["-z", "a X"], b"a\0b\0", b"a\0X\nb\0X\n"),
+				(&["-z", "a X"], b"a\0b", b"a\0X\nb\0X\n"),
+				(&["-nz", "$a X"], b"a\0b\0", b"X\n"),
+				(&["-z", "2a X"], b"a\0b\0c\0", b"a\0b\0X\nc\0"),
+				(&["-z", r"a foo\nbar"], b"a\0b\0", b"a\0foo\nbar\nb\0foo\nbar\n"),
+				// Without -z the text of `a` ends in the newline, as before.
+				(&["a X"], b"a\nb\n", b"a\nX\nb\nX\n"),
+				// Guards: these end in the NUL at the commit before the fix.
+				(&["-nz", "i X"], b"a\0b\0", b"X\0X\0"),
+				(&["-nz", "c X"], b"a\0b\0", b"X\0X\0"),
+				(&["-nz", "="], b"a\0b\0", b"1\x002\0"),
+				(&["-nz", "l"], b"a\0b\0", b"a$\0b$\0"),
+				(&["-z", "r f"], b"a\0b\0", b"a\0F1\nF2\nb\0F1\nF2\n"),
+			] {
+				let (mut host, capture) = Host::for_test("sed", stdin.to_vec(), dir.path());
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(args) }.run(&mut host);
+				let out = capture.stdout();
+				if status != 0 || out != expected {
+					failed.push(format!("{locale} {args:?} on {stdin:?}: {status}, {out:?} for {expected:?}"));
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{failed:#?}");
 	}
 
 	#[test]
