@@ -855,13 +855,16 @@ const BACKREF_GROUP: &str = "backref";
 /// `(?P<backref1_0>\x00)`. [`Backrefs`] reads such a group as the
 /// back-reference, never as the byte; the byte is there because the syntax
 /// tree repeats an empty group at most once, so that `\1\{2\}` would read as
-/// `\1`.
+/// `\1`. A back-reference to a group that GNU grep gives no text, as
+/// [`IntervalReading`] finds, is written `(?:\b\B)`, which matches nothing.
 fn name_back_references(pattern: &str) -> String {
 	use std::fmt::Write as _;
 
 	let mut written = String::with_capacity(pattern.len() + 24);
 	let mut chars = pattern.chars();
 	let mut count = 0;
+	// The groups the back-references name: bit `n` for group `n`.
+	let mut named = 0u16;
 	while let Some(c) = chars.next() {
 		if c != '\\' {
 			written.push(c);
@@ -871,6 +874,7 @@ fn name_back_references(pattern: &str) -> String {
 			Some(digit @ '1'..='9') => {
 				let _ = write!(written, r"(?P<{BACKREF_GROUP}{digit}_{count}>\x00)");
 				count += 1;
+				named |= 1 << (u32::from(digit) - u32::from('0'));
 			},
 			Some(next) => {
 				written.push(c);
@@ -879,7 +883,245 @@ fn name_back_references(pattern: &str) -> String {
 			None => written.push(c),
 		}
 	}
-	written
+	// Only an interval can hold such a group.
+	if written.contains('{') { IntervalReading::apply(written, named) } else { written }
+}
+
+/// How GNU grep 3.11 reads a back-reference to a group under an interval
+/// `{n,m}`, which it reads as `n` copies of the group, or `m` where `n` is 0
+/// (`{0,1}`, `{1,m}` and `{0,}` read as the plain `?`, `{1}` and `*`).
+/// Measured against it, where there are two copies or more:
+///
+/// - Where the operand is of a fixed width in characters, a back-reference to
+///   a group in it matches the text of the last copy, and `{0,m}` takes all
+///   `m` copies: `\(a\)\{0,2\}\1` needs `aaa`, not `aa`. The first reading is
+///   the plain one; the second writes `{0,m}` as `{m}`.
+/// - Where the operand is of a fixed width but for an empty alternative
+///   (`a?`, `a{0,1}`, `a|`), every copy is a text of that width, as if the
+///   alternative were not written: `\(a\?\)\{2\}\1` needs `aaa`, not `aa`.
+/// - Where the operand can be empty or vary in length otherwise (`a*`, `a+`,
+///   `a*b`, an empty group), a back-reference to a group in it matches
+///   nothing, and is written as an expression that matches nothing.
+struct IntervalReading {
+	/// The groups a back-reference names: bit `n` for group `n`.
+	named: u16,
+	/// The capture groups met so far, not counting those that stand for a
+	/// back-reference.
+	groups: usize,
+	/// The groups whose back-references match nothing.
+	silent: u16,
+	/// Each back-reference met: where it is written and the group it names.
+	references: Vec<(ast::Span, usize)>,
+	/// Each `{0,m}` to write `{m}`: where it is written, and `m`.
+	rewrites: Vec<(ast::Span, usize)>,
+	/// Each empty alternative with its `|`, and each `?` or `{0,1}`, to take
+	/// away.
+	deletions: Vec<ast::Span>,
+}
+
+impl IntervalReading {
+	/// `pattern`, as [`name_back_references`] wrote it, read as GNU grep reads
+	/// its back-references to groups under an interval.
+	fn apply(mut pattern: String, named: u16) -> String {
+		let Ok(tree) = ast::parse::Parser::new().parse(&pattern) else {
+			return pattern;
+		};
+		let mut reading = Self {
+			named,
+			groups: 0,
+			silent: 0,
+			references: Vec::new(),
+			rewrites: Vec::new(),
+			deletions: Vec::new(),
+		};
+		reading.walk(&tree);
+		let mut edits: Vec<(ast::Span, String)> = Vec::new();
+		for &(span, copies) in &reading.rewrites {
+			let text = &pattern[span.start.offset..span.end.offset];
+			if text.starts_with('{') && text.ends_with('}') {
+				edits.push((span, format!("{{{copies}}}")));
+			}
+		}
+		edits.extend(reading.deletions.iter().map(|&span| (span, String::new())));
+		for &(span, group) in &reading.references {
+			if reading.silent & (1 << group) != 0 {
+				edits.push((span, r"(?:\b\B)".to_owned()));
+			}
+		}
+		edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start.offset));
+		edits.dedup_by(|a, b| a.0 == b.0);
+		for (span, text) in edits {
+			pattern.replace_range(span.start.offset..span.end.offset, &text);
+		}
+		pattern
+	}
+
+	/// Reads `tree`, giving the groups a back-reference names that it holds.
+	fn walk(&mut self, tree: &Ast) -> u16 {
+		match tree {
+			Ast::Group(group) => self.group(group),
+			Ast::Repetition(repetition) => self.repetition(repetition),
+			Ast::Concat(concat) => concat.asts.iter().fold(0, |named, part| named | self.walk(part)),
+			Ast::Alternation(alternation) => {
+				alternation.asts.iter().fold(0, |named, branch| named | self.walk(branch))
+			},
+			_ => 0,
+		}
+	}
+
+	fn group(&mut self, group: &ast::Group) -> u16 {
+		if is_back_reference(group) {
+			if let ast::GroupKind::CaptureName { name, .. } = &group.kind
+				&& let Some(number) = back_reference_number(&name.name)
+			{
+				self.references.push((group.span, number));
+			}
+			return 0;
+		}
+		let number = if matches!(group.kind, ast::GroupKind::NonCapturing(_)) {
+			None
+		} else {
+			self.groups += 1;
+			Some(self.groups)
+		};
+		let mut named = self.walk(&group.ast);
+		if let Some(number) = number.filter(|&number| number <= 9 && self.named & (1 << number) != 0)
+		{
+			named |= 1 << number;
+		}
+		named
+	}
+
+	fn repetition(&mut self, repetition: &ast::Repetition) -> u16 {
+		let named = self.walk(&repetition.ast);
+		let ast::RepetitionKind::Range(_) = repetition.op.kind else {
+			return named;
+		};
+		let (least, most) = repetition_counts(&repetition.op.kind);
+		let copies = if least > 0 { least } else { most.unwrap_or(1) };
+		if named == 0 || copies < 2 {
+			return named;
+		}
+		let (narrowest, widest) = width(&repetition.ast);
+		if narrowest == 0 || widest != Some(narrowest) {
+			match without_empty_alternative(&repetition.ast) {
+				Some(deletions) => self.deletions.extend(deletions),
+				None => {
+					self.silent |= named;
+					return named;
+				},
+			}
+		}
+		if least == 0 {
+			self.rewrites.push((repetition.op.span, copies));
+		}
+		named
+	}
+}
+
+/// Whether `group` stands for a back-reference, as [`name_back_references`]
+/// wrote it.
+fn is_back_reference(group: &ast::Group) -> bool {
+	matches!(&group.kind, ast::GroupKind::CaptureName { name, .. } if name.name.starts_with(BACKREF_GROUP))
+}
+
+/// The least and the most (`None` for no most) times a repetition repeats.
+fn repetition_counts(kind: &ast::RepetitionKind) -> (usize, Option<usize>) {
+	use ast::{RepetitionKind, RepetitionRange};
+
+	let count = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+	match kind {
+		RepetitionKind::ZeroOrOne => (0, Some(1)),
+		RepetitionKind::ZeroOrMore => (0, None),
+		RepetitionKind::OneOrMore => (1, None),
+		RepetitionKind::Range(RepetitionRange::Exactly(n)) => (count(*n), Some(count(*n))),
+		RepetitionKind::Range(RepetitionRange::AtLeast(n)) => (count(*n), None),
+		RepetitionKind::Range(RepetitionRange::Bounded(n, m)) => (count(*n), Some(count(*m))),
+	}
+}
+
+/// The least and the most (`None` for no most) characters `tree` matches. A
+/// back-reference matches text of any length.
+fn width(tree: &Ast) -> (usize, Option<usize>) {
+	match tree {
+		Ast::Empty(_) | Ast::Flags(_) | Ast::Assertion(_) => (0, Some(0)),
+		Ast::Literal(_)
+		| Ast::Dot(_)
+		| Ast::ClassUnicode(_)
+		| Ast::ClassPerl(_)
+		| Ast::ClassBracketed(_) => (1, Some(1)),
+		Ast::Group(group) if is_back_reference(group) => (0, None),
+		Ast::Group(group) => width(&group.ast),
+		Ast::Concat(concat) => {
+			concat.asts.iter().map(width).fold((0, Some(0)), |(least, most), (narrow, wide)| {
+				(least.saturating_add(narrow), most.zip(wide).map(|(a, b)| a.saturating_add(b)))
+			})
+		},
+		Ast::Alternation(alternation) => alternation
+			.asts
+			.iter()
+			.map(width)
+			.reduce(|(least, most), (narrow, wide)| {
+				(least.min(narrow), most.zip(wide).map(|(a, b)| a.max(b)))
+			})
+			.unwrap_or((0, Some(0))),
+		Ast::Repetition(repetition) => {
+			let (narrow, wide) = width(&repetition.ast);
+			let (least, most) = repetition_counts(&repetition.op.kind);
+			let most = match (wide, most) {
+				(Some(a), Some(b)) => Some(a.saturating_mul(b)),
+				(Some(0), None) | (None, Some(0)) => Some(0),
+				_ => None,
+			};
+			(narrow.saturating_mul(least), most)
+		},
+	}
+}
+
+/// Where to cut `tree`, the operand of an interval, so that nothing but a
+/// text of one fixed width is left: the `?` or `{0,1}` of a group of that
+/// width, or the empty alternative of two or more alternatives of it, with
+/// its `|`. `None` where `tree` is not such an operand.
+fn without_empty_alternative(tree: &Ast) -> Option<Vec<ast::Span>> {
+	let fixed = |part: &Ast| {
+		let (narrowest, widest) = width(part);
+		narrowest > 0 && widest == Some(narrowest)
+	};
+	match tree {
+		Ast::Group(group) if !is_back_reference(group) => without_empty_alternative(&group.ast),
+		Ast::Repetition(repetition)
+			if repetition.greedy
+				&& matches!(
+					repetition.op.kind,
+					ast::RepetitionKind::ZeroOrOne
+						| ast::RepetitionKind::Range(ast::RepetitionRange::Bounded(0, 1))
+				) && fixed(&repetition.ast) =>
+		{
+			Some(vec![repetition.op.span])
+		},
+		Ast::Alternation(alternation) if alternation.asts.len() >= 2 => {
+			let empty = alternation.asts.iter().position(|branch| matches!(branch, Ast::Empty(_)))?;
+			let (narrowest, widest) = alternation
+				.asts
+				.iter()
+				.filter(|branch| !matches!(branch, Ast::Empty(_)))
+				.map(width)
+				.reduce(|(least, most), (narrow, wide)| {
+					(least.min(narrow), most.zip(wide).map(|(a, b)| a.max(b)))
+				})?;
+			if narrowest == 0 || widest != Some(narrowest) {
+				return None;
+			}
+			// The `|` before the empty alternative, or after it where it is the first.
+			let asts = &alternation.asts;
+			Some(vec![if empty == 0 {
+				ast::Span::new(asts[0].span().start, asts[1].span().start)
+			} else {
+				ast::Span::new(asts[empty - 1].span().end, asts[empty].span().end)
+			}])
+		},
+		_ => None,
+	}
 }
 
 /// The group number a group named by [`name_back_references`] refers to.
@@ -6464,6 +6706,78 @@ mod tests {
 				"grep {:?} on {stdin:?}: {err}",
 				args.iter().map(|arg| String::from_utf8_lossy(arg)).collect::<Vec<_>>()
 			);
+		}
+	}
+
+	/// A back-reference to a group under an interval of two copies or more
+	/// matches as it does in GNU grep 3.11: nothing where the group's text can
+	/// be empty or vary in length (`\(a*\)\{2\}\1`, `\(\(a*\)\)\{2\}\2` and
+	/// `\(a\+\)\{2\}\1`), the text of the last copy where it has one width, with
+	/// `\{0,m\}` taking all `m` copies (`\(a\)\{0,2\}\1` needs three `a`), and
+	/// where an empty alternative is its only variation, as in `\(a\?\)\{2\}\1`
+	/// and `\(a\|\)\{2\}\1`, copies of the width of the rest (`aaa` matches and
+	/// `aa` does not). A back-reference after a `{1}`, a `{0,1}` or a star reads
+	/// the plain way. Failure mode: such a back-reference matched `aa` after
+	/// `\(a*\)\{2\}`, where GNU grep counts `0`. Each expectation is GNU grep
+	/// 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_to_a_group_under_an_interval_matches_as_gnu_does() {
+		for (args, stdin, expected) in [
+			(&[&b"-c"[..], br"\(a*\)\{2\}\1"][..], &b"aa\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(a*\)\{2\}\1"], b"\n", (1, b"0\n")),
+			(&[b"-c", br"\(\)\{2\}\1"], b"\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\)\{0,2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\{0,1\}\)\{2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)\)\{2\}\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a*\)\{3\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-cx", br"^\(a*\)\{2\}\1$"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(x*\)\{2\}\1y"], b"xy\n", (1, b"0\n")),
+			(&[b"-cE", br"(a*){2}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-cE", br"(a){0,2}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\+\)\{2\}\1"], b"aaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\)\{0,3\}\1"], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{2\}\1"], b"aabaaab\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\?\)\{2\}\1"], b"aa\n", (1, b"0\n")),
+			// Where the interval cannot match the empty text, or has fewer
+			// than two copies, the back-reference reads the plain way.
+			(&[b"-c", br"\(a\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{1\}\1"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab\)\1\{2\}"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{0,2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{0,3\}\1"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{0,1\}\1"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a*\)\+\1"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a*\)\{2\}\)\1"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{2,\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-cE", br"(a){2}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{1,2\}\1"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(x\)\(a*\)\{2\}\1"], b"xaax\n", (0, b"1\n")),
+			// An empty alternative leaves copies of the width of the rest.
+			(&[b"-c", br"\(a\?\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\|a\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\|a\)\{2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\{0,1\}\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\?\)\{0,2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\?\)\{0,2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\?\)\{3\}\1"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\?\)\{3\}\1"], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\?\)\)\{2\}\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\?\)\)\{2\}\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|b\|\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab\|\)\{2\}\1"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab\|\)\{2\}\1"], b"abab\n", (1, b"0\n")),
+			(&[b"-cE", br"(a?){2}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-cE", br"(a|){2}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\?\)\{2,\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\?\)\{2,3\}\1"], b"aaa\n", (0, b"1\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin, "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			let line = stdin.escape_ascii();
+			assert_eq!((code, out.as_slice()), expected, "grep {shown:?} on {line}: {err}");
 		}
 	}
 
