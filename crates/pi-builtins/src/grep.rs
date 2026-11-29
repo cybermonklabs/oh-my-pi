@@ -1960,6 +1960,11 @@ struct Backrefs {
 	utf8:        bool,
 	/// The buffers of finished searches, for the next ones.
 	caches:      Arc<parking_lot::Mutex<Vec<BackrefCache>>>,
+	/// Under `-w`, the search of each pattern alone, with no word edge: GNU
+	/// grep, when the longest match at a start fails its word test, tries
+	/// only shorter matches that are not empty, so an empty match is none
+	/// where the pattern matches more there ([`Backrefs::longer_than_empty`]).
+	plain:       Option<Arc<[Backrefs]>>,
 }
 
 /// The steps one [`Backrefs`] search may take: this many, and
@@ -2053,6 +2058,17 @@ impl Backrefs {
 			}
 		}
 		let first_bytes = Self::first_bytes(&nfa, &targets);
+		// A pattern that holds a back-reference is searched alone for the
+		// longer match, so that the word edges do not hide it.
+		let plain = if word && !line {
+			let alone = patterns
+				.iter()
+				.map(|pattern| Self::new(std::slice::from_ref(pattern), false, false, ignore_case, utf8))
+				.collect::<Result<Vec<_>, _>>()?;
+			Some(alone.into())
+		} else {
+			None
+		};
 		Ok(Self {
 			nfa,
 			looks: LookMatcher::new(),
@@ -2061,7 +2077,22 @@ impl Backrefs {
 			ignore_case,
 			utf8,
 			caches: Arc::default(),
+			plain,
 		})
+	}
+
+	/// Whether, under `-w`, the pattern `pattern` matches more than the empty
+	/// text at `start` of `haystack`, with no word edge asked.
+	fn longer_than_empty(
+		&self,
+		haystack: &[u8],
+		start: usize,
+		pattern: usize,
+	) -> Result<bool, BackrefLimit> {
+		let Some(alone) = self.plain.as_ref().and_then(|plain| plain.get(pattern)) else {
+			return Ok(false);
+		};
+		Ok(alone.find_at(haystack, start, start, true)?.is_some_and(|found| found.end() > start))
 	}
 
 	/// The bytes that a match of `nfa` can start with, or `None` where a
@@ -2279,7 +2310,11 @@ impl BackrefSearch<'_> {
 				self.steps = self.steps.checked_sub(1).ok_or(BackrefLimit)?;
 				let byte = haystack.get(at).copied();
 				let read = match nfa.state(state) {
-					State::Match { .. } => {
+					State::Match { pattern_id } => {
+						let pattern = pattern_id.as_usize();
+						if at == start && backrefs.longer_than_empty(haystack, start, pattern)? {
+							break;
+						}
 						found = found.max(Some(at));
 						if !longest || at == haystack.len() {
 							return Ok(found);
