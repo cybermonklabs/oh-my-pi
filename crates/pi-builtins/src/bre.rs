@@ -1364,7 +1364,10 @@ fn upper_range_holds(c: char, from: char, to: char) -> bool {
 /// Appends the range `from`-`to`, of ASCII ends in order once upper-cased,
 /// as glibc reads it with its ends in upper case: the runs of the characters
 /// [`upper_range_holds`] holds, which hold both cases of each letter in
-/// them, so that the engine's folding of case adds none.
+/// them, so that the engine's folding of case adds no ASCII case. grep's
+/// matchers, which read a range so in a UTF-8 locale, fold no case of their
+/// own; sed compiles the runs under `(?i)`, whose folding still adds `ſ`
+/// (U+017F) and the Kelvin sign (U+212A) to a run that holds `s` or `k`.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 fn push_upper_range(written: &mut String, from: char, to: char) {
 	let mut run: Option<(char, char)> = None;
