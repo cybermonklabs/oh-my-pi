@@ -6235,6 +6235,50 @@ mod tests {
 		}
 	}
 
+	/// GNU grep 3.11's answers, measured in locales made with `localedef`.
+	/// Outside C and C.UTF-8 GNU reads a range under `-i` by the locale's
+	/// collation order, where in them it reads it by the code points of its ends
+	/// in upper case: `ı` is no member of `[!-~]` in az_IR.UTF-8, de_DE.UTF-8 and
+	/// en_US.UTF-8, and a `[^!-~]` holds it. The release reads such a range as
+	/// the engine does, which gives these answers. Each runs where the system
+	/// loads the locale, and a test host takes the process's `LOCPATH`.
+	/// Regressed: a range was read by the code points of its ends in upper case
+	/// in every UTF-8 locale.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_range_under_i_is_read_as_the_engine_reads_it_outside_code_point_order() {
+		let locpath = std::env::var("LOCPATH").ok();
+		for locale in ["az_IR.UTF-8", "de_DE.UTF-8", "en_US.UTF-8"] {
+			let host_in = |stdin: &str| {
+				let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+				host.set_test_var("LC_ALL", locale);
+				if let Some(locpath) = &locpath {
+					host.set_test_var("LOCPATH", locpath);
+				}
+				(host, capture)
+			};
+			let (probe, _) = host_in("");
+			if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set)
+			{
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (args, stdin, expected) in [
+				(&["-ic", "[!-~]"][..], "\u{131}\n", (1, "0\n")),
+				(&["-ic", "[^!-~]"], "\u{131}\n", (0, "1\n")),
+			] {
+				let (mut host, capture) = host_in(stdin);
+				let code = run_parsed(args, &mut host).await;
+				assert_eq!(
+					(code, capture.stdout()),
+					(expected.0, expected.1.as_bytes().to_vec()),
+					"LC_ALL={locale} grep {args:?} on {stdin:?}: {}",
+					capture.err()
+				);
+			}
+		}
+	}
+
 	/// GNU grep 3.11 reads `-P`'s `\d` as the ASCII digits alone in a UTF-8
 	/// locale, whichever PCRE2 it is built with, while `\p{Nd}` still holds
 	/// every decimal digit, `é` is still one character of either case, and a
