@@ -7787,6 +7787,51 @@ mod tests {
 		}
 	}
 
+	/// A back-reference names only a group closed before it in its own
+	/// alternative, in a BRE and in an ERE alike: `\(a\)\|\(b\)\1`,
+	/// `\(a\|\1\)`, `(a)|\1b` and `a\1` are refused, exit 2, with `Invalid
+	/// back reference`, as GNU grep 3.11 refuses them, and the patterns that
+	/// name a group closed in the same alternative run. Failure mode: the BRE
+	/// and the ERE ran, and `\(a\)\|\(b\)\1` counted `0` on `bb`. Each
+	/// expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_to_a_group_not_closed_before_it_is_refused_as_gnu_does() {
+		for (args, stdin, expected) in [
+			(&[&b"-c"[..], br"\(a\)\|\(b\)\1"][..], &b"bb\n"[..], (2, &b""[..])),
+			(&[b"-c", br"\(a\)\|\(b\)\1"], b"aa\n", (2, b"")),
+			(&[b"-c", br"\(a\|\1\)"], b"aa\n", (2, b"")),
+			(&[b"-cE", br"(a)|(b)\1"], b"bb\n", (2, b"")),
+			(&[b"-cE", br"(a|\1)"], b"aa\n", (2, b"")),
+			(&[b"-cE", br"(a)|\1b"], b"ab\n", (2, b"")),
+			(&[b"-c", br"\(a\)\|\1b"], b"ab\n", (2, b"")),
+			(&[b"-c", br"\(a\)\2"], b"aa\n", (2, b"")),
+			(&[b"-cE", br"(a)\2"], b"aa\n", (2, b"")),
+			(&[b"-c", br"a\1"], b"aa\n", (2, b"")),
+			(&[b"-cE", br"a\1"], b"aa\n", (2, b"")),
+			// A group closed before the back-reference, in its own alternative.
+			(&[b"-c", br"\(a\)\(b\)\1"], b"aba\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|b\)\1"], b"bb\n", (0, b"1\n")),
+			(&[b"-cE", br"((a)|b)\2"], b"aa\n", (0, b"1\n")),
+			(&[b"-cE", br"(a)(b)\2\1"], b"abba\n", (0, b"1\n")),
+			(&[b"-cE", br"(a)\1|b"], b"aa\n", (0, b"1\n")),
+			(&[b"-cE", br"((a)\2)|b"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\|b\)\2"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\|\(b\)\)\3"], b"bb\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\|b\|\(c\)\2"], b"cc\n", (0, b"1\n")),
+			(&[b"-cE", br"(a)|b|(c)\2"], b"cc\n", (0, b"1\n")),
+			(&[b"-cE", br"(a)|(b)|(c)\3"], b"cc\n", (0, b"1\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin, "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			let line = stdin.escape_ascii();
+			assert_eq!((code, out.as_slice()), expected, "grep {shown:?} on {line}: {err}");
+			if code == 2 {
+				assert_eq!(err, "grep: Invalid back reference\n", "grep {shown:?} on {line}");
+			}
+		}
+	}
+
 	/// In a pattern list where some patterns hold a back-reference and some
 	/// do not, `-o` prints at each place the match that starts first, of
 	/// either kind, and the longer one where both start at the same place,
