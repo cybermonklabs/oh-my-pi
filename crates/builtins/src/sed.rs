@@ -11536,4 +11536,98 @@ mod tests {
 		crate::host::run_util::<Sed>(&["p"], "x\n", dir.path());
 		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
 	}
+
+	/// GNU sed 4.9 writes its diagnostic when the error happens and its `w`
+	/// files when it exits, so where stderr and `w` name one file
+	/// (`printf 'abc\n' | sed -n -e 'w out' -e 's//x/' 2>out`), the `w` file
+	/// writes `abc\n` over the start of the diagnostic.
+	#[test]
+	fn the_diagnostic_is_written_before_the_w_files() {
+		use crate::openfile::OpenFile;
+
+		let dir = tempfile::tempdir().unwrap();
+		let (mut host, _capture) = crate::host::Host::for_test("sed", "abc\n", dir.path());
+		host.set_test_stderr(OpenFile::from(std::fs::File::create(dir.path().join("out")).unwrap()));
+		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-n", "-e", "w out", "-e", "s//x/"]).unwrap();
+		let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+		drop(host);
+		assert_eq!(code, 1);
+		assert_eq!(
+			std::fs::read_to_string(dir.path().join("out")).unwrap(),
+			"abc\n -e expression #2, char 0: no previous regular expression\n"
+		);
+	}
+
+	/// A closed reader of the diagnostic kills GNU sed 4.9 with SIGPIPE before
+	/// it writes its `w` files:
+	/// `{ sleep 0.3; sed -n -e 'w out' -e 's//x/' in 2>&1 >/dev/null; } | true`,
+	/// with `in` holding `abc\n`, gives status 141 and leaves `out` empty.
+	#[cfg(unix)]
+	#[test]
+	fn w_files_stay_unwritten_when_the_diagnostic_meets_a_closed_reader() {
+		use crate::openfile::OpenFile;
+
+		let dir = tempfile::tempdir().unwrap();
+		let (mut host, _capture) = crate::host::Host::for_test("sed", "abc\n", dir.path());
+		let (reader, writer) = std::io::pipe().unwrap();
+		drop(reader);
+		host.set_test_stderr(OpenFile::from(writer));
+		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-n", "-e", "w out", "-e", "s//x/"]).unwrap();
+		let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+		assert_eq!(code, crate::host::SIGPIPE_EXIT_CODE);
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+	}
+
+	/// Input that hands out its bytes, then raises the cancel flag and fails
+	/// the next read as cancelled, as the read of a named pipe operand does
+	/// when `timeout` cancels `sed` while that read waits for input.
+	struct CancelAfterInput {
+		input:  &'static [u8],
+		cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	}
+
+	impl std::io::Read for CancelAfterInput {
+		fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+			if self.input.is_empty() {
+				self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+				return Err(omp_vfs::cancelled());
+			}
+			let n = self.input.len().min(buf.len());
+			buf[..n].copy_from_slice(&self.input[..n]);
+			self.input = &self.input[n..];
+			Ok(n)
+		}
+	}
+
+	impl std::io::Write for CancelAfterInput {
+		fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	impl crate::openfile::Stream for CancelAfterInput {}
+
+	/// The signal of `timeout` kills GNU sed 4.9 before it writes its `w`
+	/// files. With `f` a named pipe,
+	/// `{ printf 'abc\n'; sleep 2; } >f & timeout 0.5 sed -n 'w out' f` gives
+	/// status 124 and leaves `out` empty. The cancel fails the read of `f`;
+	/// here it fails a read of stdin the same way.
+	#[test]
+	fn w_files_stay_unwritten_when_sed_is_cancelled() {
+		use crate::openfile::OpenFile;
+
+		let dir = tempfile::tempdir().unwrap();
+		let (mut host, _capture) = crate::host::Host::for_test("sed", "", dir.path());
+		let cancel = host.cancel_flag();
+		host.set_test_stdin(OpenFile::stream(Box::new(CancelAfterInput { input: b"abc\n", cancel })));
+		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-n", "w out"]).unwrap();
+		let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+		drop(host);
+		assert_ne!(code, 0);
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+	}
 }
