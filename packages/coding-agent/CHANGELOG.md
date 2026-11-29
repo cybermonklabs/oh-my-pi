@@ -5,6 +5,11 @@
 ### Added
 
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
+- **SDK:** The SDK exports `applyEntryPatches`, which applies a session's `entry_patch` records to the entries the raw session loaders return; RPC `get_entries`, `get_tree` and `get_subagent_messages` return entries with those fields already applied ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+
+### Changed
+
+- **Sessions:** Recovered retries, compaction stamps and elide passes append a small record instead of rewriting the whole session file, so they stay fast on long sessions; when an entry they change has a line of 4 MiB or more, the file is still rewritten, so a collab guest can fetch that entry. The session picker's preview can still show a prompt's original text when the record lies between the file's head and tail windows ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
@@ -31,6 +36,8 @@
 - `omp --help` now works without loading the native addon ([#20733](https://github.com/can1357/oh-my-pi/pull/20733) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
 - `/usage` now displays percentage-only Z.AI quotas as percentages rather than labeling them as credits used ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Fixed startup failures when multiple `omp` processes initialize the same database or another process is writing to an up-to-date database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- **Agent Activity:** A response that follows one whose text an `entry_patch` record removed is no longer dropped ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+- **Collab:** A guest keeps the host's whole model context after an `entry_patch` record, live and at join ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 

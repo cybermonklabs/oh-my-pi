@@ -265,8 +265,8 @@ interface HeldSession extends AsyncDisposable {
 	/** An append to a row. */
 	readonly append: RegExp;
 	/**
-	 * Edit an entry in place and start `rewriteEntries()`, as closing a retried model call does when it records the
-	 * outcome on the refused attempt (`#markPendingRetryErrors` in turn-recovery.ts). Its full write waits at the store,
+	 * Edit an entry in place and start `rewriteEntries()`, as dropping images does (`dropImages` in
+	 * session-maintenance.ts). Its full write waits at the store,
 	 * after the storage index already holds its size, until `client.allowReplace` resolves.
 	 */
 	startHeldRewrite(): Promise<void>;
