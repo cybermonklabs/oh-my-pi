@@ -1147,7 +1147,7 @@ pub(crate) fn case_as_glibc(
 				written.extend(chars.next());
 			},
 			'[' => {
-				if push_bracket_as_glibc(&mut written, &mut chars, false).is_none() {
+				if push_bracket_as_glibc(&mut written, &mut chars, Ranges::Utf8).is_none() {
 					return pattern;
 				}
 			},
@@ -1164,38 +1164,66 @@ pub(crate) fn case_as_glibc(
 
 /// Rewrites `pattern`, in the `regex` crate's syntax (a BRE as this module
 /// writes it, or an ERE), so that the engine's folding of case under sed's
-/// `I` reads its brackets as GNU sed does in a byte locale: there a range
-/// holds what it holds both as written and with its ends in upper case, and
-/// in a negated bracket leaves out what either holds (measured: `s/[1-z]/X/I`
-/// leaves `_`, which `[1-z]` holds and `[1-Z]` does not, `s/[a-\u]/X/I`
-/// leaves `a` and changes `u` and `U`, and `s/[^\U-u]/X/I` changes no
-/// letter). A range whose ends run backwards in upper case is written so,
-/// and refused, as `[Z-a]` is. A pattern with a bracket expression this
-/// reading does not follow is left as it is (see [`case_as_glibc`]).
+/// `I` reads its brackets as GNU sed does in a byte locale. There GNU sed
+/// reads a range of ASCII ends two ways: with its ends in upper case (see
+/// [`upper_range_holds`]) it finds where each match starts and ends, but only
+/// in a pattern space where the pattern also matches with its ranges as
+/// written (measured: `s/[a-\u]/X/I` leaves `a`, which `[A-\u]` holds and
+/// `[a-\u]` as written does not, and makes `au` `Xu` and `ua` with `g` `XX`;
+/// `s/[^1-z]/X/I` makes `_!` `X!`, and `s/[^u-~]/X/I` makes `au` `Xu`; the
+/// address `/[1-z]/I` selects no line `_`). Returns the pattern with the
+/// ends in upper case, and where a range holds other characters as written,
+/// the pattern with the ranges as written: the gate that must match first.
+/// In the gate a back-reference matches any text (measured:
+/// `s/\([a-\u]\)\1b/X/I` makes `uxbaab` `uxbX` and leaves `aa`). As written,
+/// a range whose ends run backwards holds nothing, so a list of only such
+/// ranges matches nothing, or negated any character. A range whose ends run
+/// backwards in upper case is written so, and refused, as `[Z-a]` is. A
+/// pattern with a bracket expression this reading does not follow is left
+/// as it is (see [`case_as_glibc`]).
 #[cfg(feature = "util.sed")]
 pub(crate) fn case_as_glibc_bytes(
 	pattern: std::borrow::Cow<'_, str>,
-) -> std::borrow::Cow<'_, str> {
+) -> (std::borrow::Cow<'_, str>, Option<String>) {
 	if !pattern.contains('[') {
-		return pattern;
+		return (pattern, None);
 	}
+	let Some((upper, differs)) = ranges_as_glibc_bytes(&pattern, Ranges::Upper) else {
+		return (pattern, None);
+	};
+	if !differs {
+		return (std::borrow::Cow::Owned(upper), None);
+	}
+	match ranges_as_glibc_bytes(&pattern, Ranges::AsWritten) {
+		Some((gate, _)) => (std::borrow::Cow::Owned(upper), Some(gate)),
+		None => (pattern, None),
+	}
+}
+
+/// `pattern` with the ranges of its bracket expressions written as `ranges`
+/// says for [`case_as_glibc_bytes`], and as written each back-reference as
+/// any text, and with [`Ranges::Upper`] whether a range of ASCII ends holds
+/// other characters as written than with its ends in upper case; `None`
+/// where that reading does not follow a bracket expression.
+#[cfg(feature = "util.sed")]
+fn ranges_as_glibc_bytes(pattern: &str, ranges: Ranges) -> Option<(String, bool)> {
 	let mut written = String::with_capacity(pattern.len() + 8);
+	let mut differs = false;
 	let mut chars = pattern.chars().peekable();
 	while let Some(c) = chars.next() {
 		match c {
-			'\\' => {
-				written.push(c);
-				written.extend(chars.next());
+			'\\' => match chars.next() {
+				Some('1'..='9') if ranges == Ranges::AsWritten => written.push_str("(?s:.*)"),
+				next => {
+					written.push(c);
+					written.extend(next);
+				},
 			},
-			'[' => {
-				if push_bracket_as_glibc(&mut written, &mut chars, true).is_none() {
-					return pattern;
-				}
-			},
+			'[' => differs |= push_bracket_as_glibc(&mut written, &mut chars, ranges)?,
 			_ => written.push(c),
 		}
 	}
-	std::borrow::Cow::Owned(written)
+	Some((written, differs))
 }
 
 /// `ı`, whose upper case in a glibc UTF-8 locale is `I`.
@@ -1206,15 +1234,31 @@ const DOTLESS_I: char = '\u{131}';
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 const CASES_OF_I: &str = "Ii\u{131}";
 
-/// Appends the rest of a bracket expression whose `[` `chars` has passed, as
-/// [`case_as_glibc`] reads it, or with `both` as [`case_as_glibc_bytes`]
-/// does; `None` where that reading does not follow it.
+/// How [`push_bracket_as_glibc`] writes a range.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+#[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed reads a byte locale's ranges"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ranges {
+	/// With its ends in upper case, and a list that holds a case of `I`
+	/// holding them all, as [`case_as_glibc`] reads it.
+	Utf8,
+	/// With its ends in upper case, as [`case_as_glibc_bytes`] finds matches.
+	Upper,
+	/// As written, as [`case_as_glibc_bytes`]'s gate reads it.
+	AsWritten,
+}
+
+/// Appends the rest of a bracket expression whose `[` `chars` has passed,
+/// its ranges written as `ranges` says. Returns, with [`Ranges::Upper`],
+/// whether a range of ASCII ends in it holds other characters as written
+/// than with its ends in upper case, or `None` where that reading does not
+/// follow it.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 fn push_bracket_as_glibc(
 	written: &mut String,
 	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-	both: bool,
-) -> Option<()> {
+	ranges: Ranges,
+) -> Option<bool> {
 	let start = written.len();
 	written.push('[');
 	let negated = chars.next_if_eq(&'^').is_some();
@@ -1225,22 +1269,27 @@ fn push_bracket_as_glibc(
 	// Whether the list holds one of `CASES_OF_I`, which then needs them all
 	// in a UTF-8 locale.
 	let mut holds_i = false;
+	let mut differs = false;
 	// A `]` first in the list is a member, as the `regex` crate reads it.
 	let mut first = true;
 	loop {
 		let c = chars.next()?;
 		if c == ']' && !first {
-			if holds_i && !both {
+			if holds_i && ranges == Ranges::Utf8 {
 				written.push_str(CASES_OF_I);
 			}
-			// Read both ways, a list whose ranges hold nothing matches nothing.
-			if written.len() == body && !negated {
-				written.truncate(start);
-				written.push_str(NO_MATCH);
-				return Some(());
+			// As written, a list of ranges that hold nothing matches nothing,
+			// and negated any character.
+			if written.len() == body {
+				if !negated {
+					written.truncate(start);
+					written.push_str(NO_MATCH);
+					return Some(differs);
+				}
+				written.push_str(r"\P{Any}");
 			}
 			written.push(c);
-			return Some(());
+			return Some(differs);
 		}
 		first = false;
 		if c == '[' {
@@ -1285,8 +1334,13 @@ fn push_bracket_as_glibc(
 		} else {
 			(low, high)
 		};
-		if both && ascii && upper_low.0 <= upper_high.0 {
-			push_both_readings(written, low.0, high.0, negated);
+		if ranges != Ranges::Utf8 && ascii && upper_low.0 <= upper_high.0 {
+			differs |= ranges == Ranges::Upper && holds_otherwise_as_written(low.0, high.0);
+			if ranges == Ranges::Upper {
+				push_upper_range(written, low.0, high.0);
+			} else if low.0 <= high.0 {
+				push_class_range(written, low.0, high.0);
+			}
 			continue;
 		}
 		holds_i |= (upper_low.0..=upper_high.0).contains(&'I');
@@ -1296,29 +1350,39 @@ fn push_bracket_as_glibc(
 	}
 }
 
-/// Appends the range `from`-`to`, of ASCII ends in order once upper-cased,
-/// as [`case_as_glibc_bytes`] reads it: in a negated list the range in upper
-/// case and, where it is in order, as written; in any other list what both
-/// of those hold, a letter of either case counting as the letter.
+/// Whether the range `from`-`to`, of ASCII ends in order once upper-cased,
+/// holds other characters as written than with its ends in upper case (see
+/// [`upper_range_holds`]). As written a letter of either case counts as the
+/// letter, and ends that run backwards hold nothing.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
-fn push_both_readings(written: &mut String, from: char, to: char, negated: bool) {
-	let (upper_from, upper_to) = (from.to_ascii_uppercase(), to.to_ascii_uppercase());
-	if negated {
-		push_class_range(written, upper_from, upper_to);
-		if from <= to {
-			push_class_range(written, from, to);
-		}
-		return;
-	}
-	let holds = |c: char, low: char, high: char| {
-		let range = low..=high;
+fn holds_otherwise_as_written(from: char, to: char) -> bool {
+	let holds = |c: char| {
+		let range = from..=to;
 		range.contains(&c)
 			|| range.contains(&c.to_ascii_uppercase())
 			|| range.contains(&c.to_ascii_lowercase())
 	};
+	('\0'..='\x7f').any(|c| holds(c) != upper_range_holds(c, from, to))
+}
+
+/// Whether glibc's reading of the range `from`-`to` with its ends in upper
+/// case holds the ASCII `c`: whether the upper case of `c` is in the range
+/// of the ends' upper case (measured: under `I` `[u-~]` holds `_` and `Z`,
+/// and not `a`, whose upper case is outside `U` to `~`).
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+fn upper_range_holds(c: char, from: char, to: char) -> bool {
+	(from.to_ascii_uppercase()..=to.to_ascii_uppercase()).contains(&c.to_ascii_uppercase())
+}
+
+/// Appends the range `from`-`to`, of ASCII ends in order once upper-cased,
+/// as glibc reads it with its ends in upper case: the runs of the characters
+/// [`upper_range_holds`] holds, which hold both cases of each letter in
+/// them, so that the engine's folding of case adds none.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+fn push_upper_range(written: &mut String, from: char, to: char) {
 	let mut run: Option<(char, char)> = None;
 	for c in '\0'..='\x7f' {
-		if holds(c, from, to) && holds(c, upper_from, upper_to) {
+		if upper_range_holds(c, from, to) {
 			run = Some(run.map_or((c, c), |(low, _)| (low, c)));
 		} else if let Some((low, high)) = run.take() {
 			push_class_range(written, low, high);

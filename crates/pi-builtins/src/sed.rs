@@ -1473,8 +1473,10 @@ fn translate_bre(
 /// Compile `pattern`, in the engine's syntax, with the `I` and `M` flags, and
 /// under -z (`null_data`); `I` folds case as glibc does in the locale, and in
 /// a UTF-8 locale (`utf8`) a letter class holds the letters that are not
-/// ASCII. Under `M` a negated bracket expression holds no newline. The caller
-/// places an error in the script.
+/// ASCII. Under `I` in a byte locale a pattern whose ranges hold other
+/// characters as written than with their ends in upper case is compiled both
+/// ways, as a [`Regex::Gated`]. Under `M` a negated bracket expression holds
+/// no newline. The caller places an error in the script.
 fn build_regex(
 	pattern: &str,
 	icase: bool,
@@ -1485,47 +1487,53 @@ fn build_regex(
 	let pattern = write_escaped_u(pattern, icase);
 	// Under `I` glibc reads a bracket's ranges with their ends in upper case
 	// in a UTF-8 locale, and as written too in a byte locale.
-	let pattern = if icase && !utf8 {
+	let (pattern, gate) = if icase && !utf8 {
 		crate::bre::case_as_glibc_bytes(pattern)
 	} else {
-		crate::bre::case_as_glibc(pattern, icase && utf8)
-	};
-	// GNU's choice of a byte or a character step ([`searched_by_byte`]) reads
-	// the letter classes as written: a pattern read without case steps a
-	// character at a time.
-	let by_byte = !icase && searched_by_byte(&pattern);
-	// In a UTF-8 locale a letter class holds the letters that are not ASCII,
-	// and under `I` `[:lower:]` and `[:upper:]` are `[:alpha:]`.
-	let pattern = if utf8 { crate::bre::utf8_letter_classes(pattern, icase) } else { pattern };
-	let pattern = if multiline {
-		std::borrow::Cow::Owned(exclude_newline_from_negated_brackets(&pattern))
-	} else {
-		pattern
+		(crate::bre::case_as_glibc(pattern, icase && utf8), None)
 	};
 	// Under -z GNU sed searches an `M` regex in each NUL-ended line of the
 	// pattern space on its own (`Regex::Lines`): there `^` and `$` match only
 	// at the ends of that line, and `.` matches no newline.
 	let nul_lines = multiline && null_data;
-	let mut modifiers = String::new();
-	if icase {
-		modifiers.push('i');
-	}
-	if nul_lines {
-		modifiers.push_str("-s");
-	} else if multiline {
-		modifiers.push('m');
-	}
-	let pattern = if modifiers.is_empty() {
-		pattern.to_string()
-	} else {
-		format!("(?{modifiers}){pattern}")
+	let compile = |pattern: std::borrow::Cow<'_, str>| -> Result<Regex, String> {
+		// GNU's choice of a byte or a character step ([`searched_by_byte`])
+		// reads the letter classes as written: a pattern read without case
+		// steps a character at a time.
+		let by_byte = !icase && searched_by_byte(&pattern);
+		// In a UTF-8 locale a letter class holds the letters that are not
+		// ASCII, and under `I` `[:lower:]` and `[:upper:]` are `[:alpha:]`.
+		let pattern = if utf8 { crate::bre::utf8_letter_classes(pattern, icase) } else { pattern };
+		let pattern = if multiline {
+			std::borrow::Cow::Owned(exclude_newline_from_negated_brackets(&pattern))
+		} else {
+			pattern
+		};
+		let mut modifiers = String::new();
+		if icase {
+			modifiers.push('i');
+		}
+		if nul_lines {
+			modifiers.push_str("-s");
+		} else if multiline {
+			modifiers.push('m');
+		}
+		let pattern = if modifiers.is_empty() {
+			pattern.to_string()
+		} else {
+			format!("(?{modifiers}){pattern}")
+		};
+
+		// Compile into engine.
+		let compiled =
+			Regex::with_step(&pattern, by_byte).map_err(|e| format!("invalid regex '{pattern}': {e}"))?;
+		Ok(if nul_lines { Regex::Lines(Box::new(compiled)) } else { compiled })
 	};
-
-	// Compile into engine.
-	let compiled =
-		Regex::with_step(&pattern, by_byte).map_err(|e| format!("invalid regex '{pattern}': {e}"))?;
-
-	Ok(if nul_lines { Regex::Lines(Box::new(compiled)) } else { compiled })
+	let matcher = compile(pattern)?;
+	Ok(match gate {
+		Some(gate) => Regex::Gated(Box::new(compile(gate.into())?), Box::new(matcher)),
+		None => matcher,
+	})
 }
 
 /// `pattern` with each [`ESCAPED_U`] written as GNU sed reads `\u` in a
@@ -7801,6 +7809,11 @@ pub enum Regex {
 	/// An `M` regex under -z, which GNU sed searches in each NUL-ended line of
 	/// the pattern space on its own, so that no match holds a NUL.
 	Lines(Box<Regex>),
+	/// A gate and a matcher: the matches of the matcher, in a pattern space
+	/// the gate matches. Under `I` in a byte locale GNU sed reads a range both
+	/// as written (the gate) and with its ends in upper case (the matcher;
+	/// see `crate::bre::case_as_glibc_bytes`).
+	Gated(Box<Regex>, Box<Regex>),
 }
 
 /// GNU reports the leftmost-longest match, the `regex` crate the
@@ -7978,7 +7991,11 @@ impl Regex {
 	/// Whether the pattern may hold a back-reference: only such a pattern
 	/// runs on fancy-regex (`NEEDS_FANCY_RE`).
 	pub fn may_hold_backrefs(&self) -> bool {
-		matches!(self, Self::Fancy(..))
+		match self {
+			Self::Fancy(..) => true,
+			Self::Gated(_, matcher) => matcher.may_hold_backrefs(),
+			_ => false,
+		}
 	}
 
 	/// The pattern space as this regex reads it.
@@ -7987,6 +8004,7 @@ impl Regex {
 			Regex::Literal(_) | Regex::Byte(..) => None,
 			Regex::Fancy(..) => Some(chunk.as_str()?),
 			Regex::Lines(re) => return re.haystack(chunk),
+			Regex::Gated(gate, matcher) => matcher.haystack(chunk)?.text.or(gate.haystack(chunk)?.text),
 		};
 		Ok(Haystack { bytes: chunk.as_bytes(), text })
 	}
@@ -8010,6 +8028,7 @@ impl Regex {
 				}
 				Ok(false)
 			},
+			Regex::Gated(gate, matcher) => Ok(gate.is_match_in(hay)? && matcher.is_match_in(hay)?),
 		}
 	}
 
@@ -8062,6 +8081,12 @@ impl Regex {
 			Regex::Lines(re) => CaptureMatches::Lines(Box::new(
 				hay.lines().flat_map(move |(start, line)| re.captures_iter_in(line, offset + start)),
 			)),
+
+			Regex::Gated(gate, matcher) => match gate.is_match_in(hay) {
+				Ok(true) => matcher.captures_iter_in(hay, offset),
+				Ok(false) => CaptureMatches::Gated(None),
+				Err(e) => CaptureMatches::Gated(Some(e)),
+			},
 		}
 	}
 
@@ -8071,7 +8096,7 @@ impl Regex {
 			Regex::Literal(_) => 1, // Only group 0
 			Regex::Byte(re, ..) => re.captures_len(),
 			Regex::Fancy(re, _) => re.captures_len(),
-			Regex::Lines(re) => re.captures_len(),
+			Regex::Lines(re) | Regex::Gated(_, re) => re.captures_len(),
 		}
 	}
 
@@ -8103,6 +8128,10 @@ impl Regex {
 					}
 				}
 				None
+			},
+
+			Regex::Gated(gate, matcher) => {
+				return if gate.is_match_in(hay)? { matcher.captures_in(hay, offset) } else { Ok(None) };
 			},
 		};
 		Ok(groups.map(|groups| Captures { groups, offset }))
@@ -8142,6 +8171,10 @@ impl Regex {
 				}
 				Ok(None)
 			},
+
+			Regex::Gated(gate, matcher) => {
+				if gate.is_match_in(hay)? { matcher.find_in(hay) } else { Ok(None) }
+			},
 		}
 	}
 }
@@ -8154,6 +8187,9 @@ pub enum CaptureMatches<'t> {
 	FancyByBytes(FancyByBytes<'t>),
 	/// The matches in each NUL-ended line, of [`Regex::Lines`]
 	Lines(Box<dyn Iterator<Item = SedResult<Captures<'t>>> + 't>),
+	/// The matches of a [`Regex::Gated`] whose gate does not match: none, or
+	/// the error of the gate's search.
+	Gated(Option<SedError>),
 }
 
 impl<'t> Iterator for CaptureMatches<'t> {
@@ -8163,6 +8199,7 @@ impl<'t> Iterator for CaptureMatches<'t> {
 		match self {
 			CaptureMatches::Literal(iter) | CaptureMatches::Lines(iter) => iter.next(),
 			CaptureMatches::Byte(iter) => iter.next(),
+			CaptureMatches::Gated(error) => error.take().map(Err),
 			CaptureMatches::FancyByBytes(iter) => iter.next(),
 			CaptureMatches::Fancy(iter, offset) => match iter.next() {
 				Some(Ok(caps)) => Some(Ok(Captures { groups: Groups::Fancy(caps), offset: *offset })),
@@ -12311,8 +12348,10 @@ mod tests {
 			(1, "", "sed: -e expression #1, char 13: Unmatched ) or \\)\n".to_owned())
 		);
 		// Under `I` GNU reads a bracket's ranges with their ends in upper case,
-		// and in C as written too: there a range holds what both readings
-		// hold, and a negated bracket leaves out what either holds.
+		// and in C as written too: there the pattern matches only in a pattern
+		// space where it matches with its ranges as written, and each match it
+		// finds is one with their ends in upper case. Failure mode: a range held
+		// only what both readings hold, so `au` became `aX`.
 		for (locale, args, stdin, out) in [
 			("C", &[r"s/[a-\u]/X/I"][..], "a\nu\nU\n!\n", "a\nX\nX\n!\n"),
 			("C.UTF-8", &[r"s/[a-\u]/X/I"][..], "a\nu\nU\n!\n", "X\nX\nX\n!\n"),
@@ -12320,6 +12359,33 @@ mod tests {
 			("C", &[r"s/[1-z]/X/I"][..], "_\na\nZ\n", "_\nX\nX\n"),
 			("C", &["-E", r"s/[^\U-u]/X/I"][..], "a\nu\nU\n1\n:\n", "a\nu\nU\nX\nX\n"),
 			("C.UTF-8", &["-E", r"s/[^\U-u]/X/I"][..], "a\nu\nU\n1\n:\n", "X\nu\nU\nX\nX\n"),
+			("C", &[r"s/[a-\u]/X/I"][..], "au\n", "Xu\n"),
+			("C", &[r"s/[a-\u]/X/Ig"][..], "ua\n", "XX\n"),
+			("C", &[r"s/[a-\u]*/X/I"][..], "au\n", "X\n"),
+			("C", &[r"s/[a-\u]/X/2I"][..], "aau\n", "aXu\n"),
+			("C", &[r"s/^[a-\u]/X/I"][..], "au\n", "au\n"),
+			("C", &["-E", r"s/[a-\u]+/X/I"][..], "ua\n", "X\n"),
+			("C", &[r"s/[a-\u]\|b/X/Ig"][..], "ab\na\n", "XX\na\n"),
+			// Where the ranges as written decide, a back-reference matches any
+			// text.
+			("C", &[r"s/\([a-\u]\)\1/X/I"][..], "aau\naauu\naa\n", "Xu\nXuu\naa\n"),
+			("C", &[r"s/\([a-\u]\)\1b/X/I"][..], "uxbaab\nubaab\n", "uxbX\nubX\n"),
+			("C", &[r"s/\([^1-z]\)\1*/X/I"][..], "_!\n", "X!\n"),
+			("C", &[r"s/[^\U-u]/X/I"][..], "a!\n", "X!\n"),
+			("C", &[r"s/[^1-z]/X/I"][..], "_!\na_\n", "X!\na_\n"),
+			// With its ends in upper case `[u-~]` holds what has its upper case
+			// from `U` to `~`: `_` and `Z`, not `a`.
+			("C", &[r"s/[^u-~]/X/I"][..], "a\n_\n[\n`\nU\nau\n", "X\n_\n[\n`\nU\nXu\n"),
+			("C", &[r"s/[u-~]/X/Ig"][..], "aZ:1\n", "aX:1\n"),
+			("C", &["-n", r"/[a-\u][1-z]/Ip"][..], "u_a1\nu_\n", "u_a1\n"),
+			("C", &["-n", r"/[1-z]/Ip"][..], "_\n", ""),
+			("C", &["-n", r"/[a-\u]/I{s//X/;p}"][..], "a\nu\nau\n", "X\nXu\n"),
+			("C", &[r"s/[a-\u]/X/I;ta;s/$/ no/;:a"][..], "au\na\n", "Xu\na no\n"),
+			("C", &[r"N;s/^[a-\u]$/X/MIg"][..], "u\na\n", "X\nX\n"),
+			("C", &["-z", r"N;s/[a-\u]/X/MIg"][..], "u\0a\0", "X\0X\0"),
+			("C", &["-z", r"N;s/^[a-\u]$/X/MIg"][..], "a\0u\0", "X\0X\0"),
+			// As written `a-B` holds nothing, so negated it holds any character.
+			("C", &[r"s/[^a-B]1\|[a-\u]2/X/I"][..], "a1b2\n", "a1X\n"),
 		] {
 			let (mut host, capture) = Host::for_test("sed", stdin, std::path::Path::new("/"));
 			host.set_test_var("LC_ALL", locale);
