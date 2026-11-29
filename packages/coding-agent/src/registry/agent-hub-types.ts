@@ -63,6 +63,8 @@ export interface AgentRecordLike {
 		/** Cumulative own-session AI credits, counted where calls are recorded (assistant messages, model_usage). */
 		directAiu?: AiuTotals;
 		readOnly?: boolean;
+		/** Id of the main session whose subagent tree the agent belongs to, recorded at spawn or restore. */
+		rootSessionId?: string;
 		outputPath?: string;
 		patchPath?: string;
 		branchName?: string;

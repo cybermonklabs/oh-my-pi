@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the subagent cost total (status line, `/session`, RPC and ACP) leaving out the subagents of a `--no-session` run and subagents that ran without a session file
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
