@@ -10418,6 +10418,71 @@ mod tests {
 	}
 
 	#[test]
+	fn a_line_that_is_not_utf8_passes_through() {
+		// GNU sed 4.9 writes the bytes numeric escapes name, in a pattern and in a
+		// replacement. In the C locale each byte of a line that is not UTF-8 is a
+		// character; in a UTF-8 locale such a byte is none, and `.` passes it by.
+		let input = b"caf\xe9 foo\nx\xc3(y foo\nplain foo bar\ncafe\nf\xe9o\n";
+		let mixed = b"foo \xc3( caf\xe9 foo\nplain foo\nf\xe9o\n";
+		for (locale, args, stdin, expected) in [
+			("C", &[r"s/\xe9/e/g"][..], &input[..], &b"cafe foo\nx\xc3(y foo\nplain foo bar\ncafe\nfeo\n"[..]),
+			("C.UTF-8", &[r"s/\xe9/e/g"], input, b"cafe foo\nx\xc3(y foo\nplain foo bar\ncafe\nfeo\n"),
+			("C", &[r"s/(/\xe9/"], input, b"caf\xe9 foo\nx\xc3\xe9y foo\nplain foo bar\ncafe\nf\xe9o\n"),
+			("C.UTF-8", &[r"s/\xc3\xa9/E/"], "café\n".as_bytes(), b"cafE\n"),
+			("C.UTF-8", &[r"s/(/\xc3\xa9/"], b"x(\n", "xé\n".as_bytes()),
+			("C", &["s/f.o/Y/g"], mixed, b"Y \xc3( caf\xe9 Y\nplain Y\nY\n"),
+			("C.UTF-8", &["s/f.o/Y/g"], mixed, b"Y \xc3( caf\xe9 Y\nplain Y\nf\xe9o\n"),
+			// A word class or anchor, `\s`, `\p`, `\P` or the `I` flag keeps such a line
+			// on the byte reading, which answers here as GNU does and Rust's Unicode
+			// tables do not.
+			("C.UTF-8", &[r"s/ca*f\>/X/"], b"caf\xe9 x\n", b"caf\xe9 x\n"),
+			("C.UTF-8", &[r"s/\<fo*/X/"], b"\xfffoo\n", b"\xfffoo\n"),
+			("C.UTF-8", &[r"s/\w/X/g"], b"e\xcc\x81\xff\n", b"X\xcc\x81\xff\n"),
+			("C.UTF-8", &[r"s/\bx/X/"], b"e\xcc\x81x\xff\n", b"e\xcc\x81X\xff\n"),
+			("C.UTF-8", &[r"s/\s/X/g"], b"\xc2\xa0\xff\n", b"\xc2\xa0\xff\n"),
+			("C.UTF-8", &["s/k/X/Ig"], b"\xe2\x84\xaa\xff\n", b"\xe2\x84\xaa\xff\n"),
+			// `\p` and `\P` are the letters, as GNU reads them.
+			("C.UTF-8", &[r"s/\pL/X/"], b"a\xff\n", b"a\xff\n"),
+			("C.UTF-8", &[r"/\pL/d"], b"a\xff\n", b"a\xff\n"),
+			("C.UTF-8", &[r"/\pN/d"], b"a1\xff\n", b"a1\xff\n"),
+			("C.UTF-8", &[r"s/\PL/X/"], b"aPL\xff\n", b"aX\xff\n"),
+			// A pattern that keeps the byte reading reads a numeric escape as the
+			// character of its code, as before: that reading would read a line that is
+			// UTF-8 by bytes too.
+			("C.UTF-8", &[r"s/\w\xe9*/X/"], "長\n".as_bytes(), b"X\n"),
+			("C.UTF-8", &[r"s/.\xe9/X/I"], b"\xe9\xe9b\n", b"\xe9\xe9b\n"),
+			// An escaped delimiter after a byte escape is the delimiter's character.
+			("C", &[r"sx\o351\xe9xYx"], b"\xe9\xe9\n", b"\xe9\xe9\n"),
+			("C", &[r"sd\xe9\d233dYd"], b"\xe9\xe9\n", b"\xe9\xe9\n"),
+			("C", &[r"so\xe9\o351oYo"], b"\xe9\xe9\n", b"\xe9\xe9\n"),
+			// A quantifier stacked on a byte escape repeats the whole byte.
+			("C", &[r"s/\xe9*\?/X/"], b"abc\n", b"Xabc\n"),
+			("C", &[r"s/\xe9*\?/X/g"], b"a\xe9\xe9b\n", b"XaXbX\n"),
+			("C", &[r"s/\xe9\+\?/X/"], b"\xe9\xe9b\n", b"Xb\n"),
+			("C", &["-E", r"s/\xe9+?/X/"], b"abc\n", b"Xabc\n"),
+			("C.UTF-8", &["-E", r"s/\xe9+?/X/"], b"abc\n", b"Xabc\n"),
+			("C.UTF-8", &["-E", r"s/\xe9+?/X/"], b"\xe9\xe9b\n", b"Xb\n"),
+			("C", &["-E", r"s/\xe9*+/X/"], b"\xe9\xe9b\n", b"Xb\n"),
+			("C", &["-E", r"s/\xe9{2}{1}/X/"], b"a\xe9\xe9b\n", b"aXb\n"),
+			// `y` reads a numeric escape as the byte too.
+			("C", &[r"y/\xe9/Z/"], b"caf\xe9\n", b"cafZ\n"),
+			("C.UTF-8", &[r"y/\xe9/Z/"], b"caf\xe9\n", b"cafZ\n"),
+			("C.UTF-8", &[r"s/a/\xe9/;y/\xe9/Z/"], b"a\n", b"Z\n"),
+			// In the C locale a run of escapes whose bytes are UTF-8 keeps the
+			// characters of their codes in the pattern, the replacement and `y`.
+			("C", &[r"s/.\xc3\xa9*/X/"], b"abc\n", b"abc\n"),
+			("C", &[r"s/a/\xc3\xa9/;y/\xc3\xa9/ZZ/"], b"a\n", b"ZZ\n"),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			assert_eq!(status, 0, "{locale} {args:?}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected, "{locale} {args:?}");
+			assert_eq!(capture.err(), "", "{locale} {args:?}");
+		}
+	}
+
+	#[test]
 	fn builtin_substitutes_literal_posix_bracket_members() {
 		for (script, expected) in [
 			(r"s/[][\.^$*+?(){}|\\]/_/g", "a_b_c_\n"),
