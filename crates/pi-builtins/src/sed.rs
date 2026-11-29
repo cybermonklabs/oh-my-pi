@@ -12977,4 +12977,70 @@ mod tests {
 		let status = Sed { matches: test_matches(&["s/[\u{10ff75}]/X/"]) }.run(&mut host);
 		assert_eq!((status, capture.out().as_str()), (0, "u\nX\n"), "{}", capture.err());
 	}
+
+	/// GNU sed 4.9's answers, measured in a locale made with `localedef`. In a
+	/// byte locale that orders characters by a collation table
+	/// (de_DE.ISO-8859-1) GNU reads an `M` address under `I` as it does in
+	/// C.UTF-8, not by the ranges as written alone as it does in C:
+	/// `/[1-z]/MIp` leaves `_` and `/[1-z]/MId` keeps it, where in C the first
+	/// selects it. The rows run where the system loads the locale, and a test
+	/// host takes the process's `LOCPATH`. Regressed: the ranges as written
+	/// alone decided such an address in every byte locale.
+	#[cfg(unix)]
+	#[test]
+	fn an_m_address_under_the_i_flag_keeps_both_readings_where_the_locale_is_collated() {
+		let locale = "de_DE.ISO-8859-1";
+		let locpath = std::env::var("LOCPATH").ok();
+		let host_in = |stdin: &str| {
+			let (mut host, capture) = Host::for_test("sed", stdin.as_bytes().to_vec(), "/");
+			host.set_test_var("LC_ALL", locale);
+			if let Some(locpath) = &locpath {
+				host.set_test_var("LOCPATH", locpath);
+			}
+			(host, capture)
+		};
+		let (probe, _) = host_in("");
+		if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set) {
+			eprintln!("skipping: the {locale} locale is not installed");
+			return;
+		}
+		for (args, stdin, out) in [
+			(&["-n", r"/[1-z]/MIp"][..], "_\n", ""),
+			(&[r"/[1-z]/MId"][..], "_\n", "_\n"),
+			(&["-z", "-n", r"/[1-z]/MIp"][..], "_\0", ""),
+			// The rows that no reading of the address changes.
+			(&["-n", r"/\([1-z]\)\1/MIp"][..], "__\n", ""),
+			(&["-n", r"/\([1-z]\)x/MIp"][..], "_x\n", ""),
+			(&[r"s/[1-z]/X/MI"][..], "_\n", "_\n"),
+			(&["-n", r"/[1-z]/Ip"][..], "_\n", ""),
+		] {
+			let (mut host, capture) = host_in(stdin);
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			let err = capture.err();
+			assert_eq!(
+				(status, capture.out().as_str()),
+				(0, out),
+				"LC_ALL={locale} sed {args:?} on {stdin:?}: {err}"
+			);
+		}
+	}
+
+	/// GNU sed 4.9's answers, measured with `LC_ALL` naming a locale that is not
+	/// installed: its `setlocale` fails and leaves the C locale, where an `M`
+	/// address under `I` is decided by the ranges as written alone, so the
+	/// answers are C's, not those of a locale ordered by a collation table.
+	#[cfg(unix)]
+	#[test]
+	fn an_m_address_under_the_i_flag_is_read_as_in_c_where_the_locale_does_not_load() {
+		for (args, stdin, out) in [
+			(&["-n", r"/[1-z]/MIp"][..], "_\n", "_\n"),
+			(&[r"/[1-z]/MId"][..], "_\n", ""),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin.as_bytes().to_vec(), "/");
+			host.set_test_var("LC_ALL", "xx_YY.ISO-8859-1");
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			let err = capture.err();
+			assert_eq!((status, capture.out().as_str()), (0, out), "sed {args:?} on {stdin:?}: {err}");
+		}
+	}
 }
