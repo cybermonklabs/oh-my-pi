@@ -801,7 +801,7 @@ use crate::sed::{
 		parse_transliteration,
 	},
 	error_handling::{ScriptLocation, compilation_error, compilation_error_before, semantic_error},
-	fast_regex::Regex,
+	fast_regex::{NEEDS_FANCY_RE, Regex},
 	named_writer::NamedWriter,
 	script_char_provider::ScriptCharProvider,
 	script_line_provider::{ScriptLineProvider, ScriptValue},
@@ -1526,19 +1526,23 @@ fn build_regex(
 	// Under `I` glibc reads a bracket's ranges with their ends in upper case
 	// in a UTF-8 locale, and as written too in a byte locale; where the locale
 	// does not order characters by code point (`codepoint`) it reads them by
-	// its collation, and the engine reads them here.
+	// its collation, and the engine reads them here. With Turkish case rules a
+	// pattern that holds a back-reference is read as the engine reads it: the
+	// engine's folding of case cannot keep `i` apart from `I` in the text a
+	// back-reference repeats, and GNU's reading of the text is not followed.
+	// That reading drops the upper-cased range reading of such a pattern too.
+	// `NEEDS_FANCY_RE` is the test the engine's own choice of matcher uses; it
+	// holds `\1` to `\9` wherever they stand, `[\1]` too, so this is wider
+	// than a back-reference on purpose, and never worse than S.
+	let dotless_i = if turkic && NEEDS_FANCY_RE.is_match(&pattern) {
+		crate::bre::DotlessI::Apart
+	} else {
+		crate::bre::DotlessI::new(icase && utf8, turkic)
+	};
 	let (pattern, gate) = if icase && !utf8 {
 		if codepoint { crate::bre::case_as_glibc_bytes(pattern) } else { (pattern, None) }
 	} else {
-		(
-			crate::bre::case_as_glibc(
-				pattern,
-				crate::bre::DotlessI::new(icase && utf8, turkic),
-				true,
-				codepoint,
-			),
-			None,
-		)
+		(crate::bre::case_as_glibc(pattern, dotless_i, true, codepoint), None)
 	};
 	// Under -z GNU sed searches an `M` regex in each NUL-ended line of the
 	// pattern space on its own (`Regex::Lines`): there `^` and `$` match only
@@ -7736,7 +7740,7 @@ use crate::sed::fast_io::IOChunk;
 // For example, r"\\1" and r"[\1]" will match, whereas only a number
 // after an odd number of backslashes and outside a character class
 // should match.
-static NEEDS_FANCY_RE: LazyLock<RustRegex> =
+pub(super) static NEEDS_FANCY_RE: LazyLock<RustRegex> =
 	LazyLock::new(|| regex::Regex::new(r"\\[1-9]").unwrap());
 
 /// All characters signifying that the match must be handled by an RE
@@ -12160,6 +12164,52 @@ mod tests {
 				"LC_ALL=xx_YY.UTF-8 sed {args:?} on {stdin:?}: {}",
 				capture.err()
 			);
+		}
+	}
+
+	/// GNU sed 4.9 and S leave each of these lines as it is, measured in locales
+	/// made with `localedef`: in a locale with Turkish case rules a
+	/// back-reference under `I` repeats `Ii` by a group of `ı` no more than `ii`
+	/// by one of `İ`, and GNU finds no match of a pattern that is a whole line
+	/// of ASCII ending in `i`. The release reads such a pattern as S does; GNU
+	/// folds `ı` and `İ` otherwise, as `II` for `\(ı\)\1` shows. The rows run in
+	/// tr_TR.UTF-8 and crh_UA.UTF-8 where the system loads them with those
+	/// rules, and a test host takes the process's `LOCPATH`. Regressed: the
+	/// pattern was read with Turkish case rules, which took `i` for `İ` and `ı`
+	/// for `I` in the text the back-reference repeats.
+	#[test]
+	fn a_back_reference_under_the_i_flag_in_a_turkic_locale_is_read_as_the_engine_reads_it() {
+		let locpath = std::env::var("LOCPATH").ok();
+		for locale in ["tr_TR.UTF-8", "crh_UA.UTF-8"] {
+			let host_in = |stdin: &str| {
+				let (mut host, capture) = Host::for_test("sed", stdin.as_bytes().to_vec(), "/");
+				host.set_test_var("LC_ALL", locale);
+				if let Some(locpath) = &locpath {
+					host.set_test_var("LOCPATH", locpath);
+				}
+				(host, capture)
+			};
+			let (probe, _) = host_in("");
+			if !crate::locale::ctype_is_utf8(&probe) || !crate::locale::ctype_is_turkic(&probe) {
+				eprintln!("skipping: the {locale} locale has no Turkish case rules here");
+				continue;
+			}
+			for (script, stdin) in [
+				("s/\\(\u{131}\\)\\1/<&>/I", "Ii\n"),
+				("s/\\(\u{130}\\)\\1/<&>/I", "ii\n"),
+				("s/\\(\u{130}\\)x\\1/<&>/I", "ixi\n"),
+			] {
+				let (mut host, capture) = host_in(stdin);
+				let argv = Sed::rewrite_argv(vec!["sed".into(), script.into()]).unwrap();
+				let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+				let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+				assert_eq!(
+					(code, capture.out().as_str()),
+					(0, stdin),
+					"LC_ALL={locale} sed {script:?} on {stdin:?}: {}",
+					capture.err()
+				);
+			}
 		}
 	}
 
