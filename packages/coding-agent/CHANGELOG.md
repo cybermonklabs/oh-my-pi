@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `omp session pack` no longer reads the whole transcript into memory, and `omp session unpack` no longer reads the whole archive into memory ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
