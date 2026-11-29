@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,10 +6,12 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { SpeculativeOperationContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
+import * as editStoreModule from "@oh-my-pi/pi-coding-agent/edit/store";
 import { CodingAgentSpeculativeExecutionHost } from "@oh-my-pi/pi-coding-agent/speculation/host";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { getConflictHistory } from "@oh-my-pi/pi-coding-agent/tools/conflict-detect";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import type { EditStore } from "@oh-my-pi/pi-natives";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
 const TINY_PNG_BASE64 =
@@ -29,6 +31,18 @@ function createSession(cwd: string): ToolSession {
 	};
 }
 
+/** The stores the read tools of `session` open for a speculative read, in the order they first reach them. */
+function speculativeReadStores(session: ToolSession): EditStore[] {
+	const stores: EditStore[] = [];
+	const getStore = editStoreModule.getEditStore;
+	vi.spyOn(editStoreModule, "getEditStore").mockImplementation(owner => {
+		const store = getStore(owner);
+		if (owner !== session && !stores.includes(store)) stores.push(store);
+		return store;
+	});
+	return stores;
+}
+
 describe("read speculation assessment", () => {
 	let testDir: string;
 
@@ -42,6 +56,7 @@ describe("read speculation assessment", () => {
 	});
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		removeSyncWithRetries(testDir);
 	});
 
@@ -167,6 +182,37 @@ describe("read speculation assessment", () => {
 		expect(store.headText(absolutePath)).toBe("plain text");
 		expect(snapshotHash ? store.seenLines(absolutePath, snapshotHash) : null).toEqual([1]);
 	});
+
+	// If this regresses, the store a speculative read snapshots its file into keeps that snapshot in native memory once the
+	// read commits or is discarded, until a garbage collection that the store's small wrapper never triggers.
+	for (const ending of ["commits", "is discarded", "is discarded while it reads"] as const) {
+		it(`closes the store a speculative read snapshots into once the read ${ending}`, async () => {
+			const session = createSession(testDir);
+			const stores = speculativeReadStores(session);
+			const policy = new ReadTool(session).speculation.finalized;
+			const args = { path: "plain.txt" };
+			const toolCall = { type: "toolCall" as const, id: "ending-read", name: "read", arguments: args };
+			const assessment = await policy.assess({ args });
+			if (!assessment.eligible) throw new Error("expected speculative read admission");
+			const context = { toolCall, args, effect: assessment.effect };
+			const discard = { ...context, reason: "candidate discarded" };
+			const execution = policy.execute(context, new AbortController().signal);
+			if (ending === "is discarded while it reads") await policy.discard(discard);
+			const outcome = await execution;
+			if (ending === "commits") await policy.commit({ ...context, physicalOutcome: outcome }, outcome);
+			if (ending === "is discarded") await policy.discard(discard);
+
+			const absolutePath = fs.realpathSync(path.join(testDir, "plain.txt"));
+			// A closed store holds nothing and drops a later write.
+			const held = stores.map(store => {
+				const snapshot = store.headText(absolutePath);
+				store.recordSnapshot(absolutePath, "written after the read ended\n", undefined);
+				return { snapshot, lateWrite: store.headText(absolutePath) };
+			});
+			expect(held).toEqual([{ snapshot: null, lateWrite: null }]);
+		});
+	}
+
 	it("renders speculative symlink reads under the requested lexical path", async () => {
 		const targetPath = path.join(testDir, "real.txt");
 		fs.writeFileSync(targetPath, "linked content");

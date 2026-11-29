@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import {
 	type Api,
@@ -26,6 +27,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import * as skillsModule from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { artifactsDirsFromRegistry } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
@@ -39,8 +41,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 import { cfgSecretsMaskSessionStore } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { cfgContextPromotionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -48,7 +51,7 @@ import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
-import { __resetDirsFromEnvForTests, isRecord, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, getAgentDir, isRecord, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
@@ -881,8 +884,14 @@ interface SkillParent {
 	close(): void;
 }
 
+/** What the agent a parent spawns autoloads, and how the parent rediscovers its skills for a name its list lacks. */
+interface AutoloadOptions {
+	autoloadSkills: string[];
+	refreshSkills(): Promise<void>;
+}
+
 /** A parent session whose skills are what `skills` returns when a child spawns. */
-async function skillParent(skills: () => readonly Skill[]): Promise<SkillParent> {
+async function skillParent(skills: () => readonly Skill[], autoload?: AutoloadOptions): Promise<SkillParent> {
 	const cwd = path.join(root, "home", "work");
 	await fs.mkdir(cwd, { recursive: true });
 	const { authStorage, modelRegistry, settings, releaseRecordings } = childModel();
@@ -894,6 +903,7 @@ async function skillParent(skills: () => readonly Skill[]): Promise<SkillParent>
 				systemPrompt: "test",
 				source: "project",
 				tools: ["read"],
+				...(autoload && { autoloadSkills: autoload.autoloadSkills }),
 			},
 		],
 		projectAgentsDir: null,
@@ -915,6 +925,7 @@ async function skillParent(skills: () => readonly Skill[]): Promise<SkillParent>
 		get skills() {
 			return skills();
 		},
+		...(autoload && { refreshSkills: autoload.refreshSkills }),
 		contextFiles: [],
 		promptTemplates: [],
 		rules: [],
@@ -1022,9 +1033,45 @@ async function revivedSkillNames(id: string): Promise<string[]> {
 	return namesOf(localSession(await AgentLifecycleManager.global().ensureLive(id)).skills);
 }
 
-/** Observes weakly the skill list child `id`'s live session holds (outside the test body). */
-function weakRefToLiveSkills(id: string): WeakRef<readonly Skill[]> {
-	return new WeakRef(localSession(AgentRegistry.global().get(id)?.session).skills);
+/** Observes weakly the skill list child `id`'s live session holds, and whether it is frozen (outside the test body). */
+function observeLiveSkills(id: string): { ref: WeakRef<readonly Skill[]>; frozen: boolean } {
+	const skills = localSession(AgentRegistry.global().get(id)?.session).skills;
+	return { ref: new WeakRef(skills), frozen: Object.isFrozen(skills) };
+}
+
+/** Writes a skill file for each of `names` in the user's skill directory, where a session's discovery finds it. */
+async function writeUserSkills(names: readonly string[]): Promise<void> {
+	for (const name of names) {
+		await Bun.write(
+			path.join(getAgentDir(), "skills", name, "SKILL.md"),
+			`---\nname: ${name}\ndescription: The ${name} skill\n---\nUse the ${name} skill.\n`,
+		);
+	}
+}
+
+/** A top-level session in `cwd` with no fixed skill list: it finds its skills by discovery each time it reloads them. */
+function discoveringSession(cwd: string): { session: AgentSession; close(): Promise<void> } {
+	const authStorage = createInMemoryAuthStorage();
+	const session = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: createMockModel({ handler: doneHandler }), systemPrompt: ["test"], tools: [] },
+			convertToLlm,
+		}),
+		sessionManager: SessionManager.inMemory(cwd),
+		settings: Settings.isolated(),
+		modelRegistry: new ModelRegistry(authStorage),
+		skillsReloadable: true,
+	});
+	return {
+		session,
+		close: async () => {
+			await session.dispose();
+			authStorage.close();
+			// A top-level session's reload publishes its list as the process's active skills.
+			skillsModule.resetActiveSkillsForTests();
+		},
+	};
 }
 
 // If this regresses, a child spawned once its parent replaced its skill list (as a skill refresh does) gets the old
@@ -1088,6 +1135,48 @@ it("spawns a child with its parent's skill list as edited in place and revives a
 	}
 }, 60_000);
 
+// If this regresses, each spawn whose agent autoloads a skill its parent lacks has the parent rediscover its skills into
+// a new list, so each child gets a copy of its own, which it keeps while parked, even though discovery found the same
+// skills.
+it("spawns children that autoload a skill their parent lacks with one list when discovery finds the same skills", async () => {
+	const cwd = path.join(root, "home", "work");
+	await fs.mkdir(cwd, { recursive: true });
+	await writeUserSkills(["alpha", "beta"]);
+	const discovering = discoveringSession(cwd);
+	try {
+		const parentSession = discovering.session;
+		await parentSession.reloadSkills();
+		let reloads = 0;
+		// Wired as the SDK wires a session's tools: the session's live list, and a reload of its own discovery.
+		const parent = await skillParent(() => parentSession.skills, {
+			autoloadSkills: ["absent"],
+			refreshSkills: () => {
+				reloads++;
+				return parentSession.reloadSkills();
+			},
+		});
+		try {
+			await parent.spawn("AutoloadFirst");
+			await parent.spawn("AutoloadSecond");
+			const [first, second] = ["AutoloadFirst", "AutoloadSecond"].map(
+				id => localSession(AgentRegistry.global().get(id)?.session).skills,
+			);
+			expect({ reloads, names: [namesOf(first), namesOf(second)], shared: first === second }).toEqual({
+				reloads: 2,
+				names: [
+					["alpha", "beta"],
+					["alpha", "beta"],
+				],
+				shared: true,
+			});
+		} finally {
+			parent.close();
+		}
+	} finally {
+		await discovering.close();
+	}
+}, 60_000);
+
 // If this regresses, a parent that empties its skill list in place keeps its copy of the old list in memory for as long
 // as the list lives, even once no child holds that copy.
 it("lets the copy of a parent's skill list go once a child spawns from the emptied list", async () => {
@@ -1097,19 +1186,20 @@ it("lets the copy of a parent's skill list go once a child spawns from the empti
 	const parent = await skillParent(() => parentSkills);
 	try {
 		const first = await parent.spawn("EvictedFirst");
-		const copyRef = weakRefToLiveSkills("EvictedFirst");
+		const copy = observeLiveSkills("EvictedFirst");
 		// End the only child holding the copy, with its reviver.
 		const released = await AgentLifecycleManager.global().release("EvictedFirst");
 		parentSkills.length = 0;
 		const emptied = await parent.spawn("EvictedSecond");
 		parent.releaseRecordings();
 		// The parent's list is still live here, so the copy is collected only if nothing keeps it for that list.
-		const copyCollected = await collected(copyRef, COLLECT_DEADLINE_MS);
+		const copyCollected = await collected(copy.ref, COLLECT_DEADLINE_MS);
 		// Refilled with the same skills, in the same order.
 		parentSkills.push(alpha, beta);
 		const refilled = await parent.spawn("EvictedThird");
-		expect({ first, released, emptied, copyCollected, refilled }).toEqual({
+		expect({ first, frozen: copy.frozen, released, emptied, copyCollected, refilled }).toEqual({
 			first: ["alpha", "beta"],
+			frozen: true,
 			released: true,
 			emptied: [],
 			copyCollected: true,
@@ -1286,6 +1376,51 @@ it("counts one skill list for each parked task child given a copy of its own", a
 		);
 	} finally {
 		parent.close();
+	}
+}, 120_000);
+
+// If this regresses, each `task` child whose agent autoloads a skill its parent lacks has the parent rediscover its
+// skills into a new list, even when discovery finds the same skills, so each child gets a copy of the parent's whole
+// skill list of its own, and a parked one keeps it for as long as it can be revived.
+it("keeps no copy of its parent's skill list for each parked task child that autoloads a skill the parent lacks", async () => {
+	const fixture = markedSkills("fixture");
+	// Each pass of the parent's discovery finds the fixture's skills, in a new list as a pass returns them. They are the
+	// fixture's own objects, which the census counts the lists of.
+	const discovery = vi
+		.spyOn(skillsModule, "loadSkills")
+		.mockImplementation(async () => ({ skills: [...fixture.skills], warnings: [] }));
+	const discovering = discoveringSession(path.join(root, "home", "work"));
+	try {
+		const parentSession = discovering.session;
+		await parentSession.reloadSkills();
+		let reloads = 0;
+		const parent = await skillParent(() => parentSession.skills, {
+			autoloadSkills: ["absent"],
+			refreshSkills: () => {
+				reloads++;
+				return parentSession.reloadSkills();
+			},
+		});
+		try {
+			const spawnChild = async (id: string) => {
+				await parent.spawn(id);
+				return id;
+			};
+			// The spy keeps each pass's result, so it is dropped with the mock model's recordings before each census.
+			const releaseRecordings = () => {
+				parent.releaseRecordings();
+				discovery.mockClear();
+			};
+			const retention = await parkedChildRetention(fixture, spawnChild, releaseRecordings);
+			expect(reloads).toBe(WARMUP_CHILDREN + MEASURED_CHILDREN);
+			expect(retention.after.fixture - retention.before.fixture, JSON.stringify(retention)).toBeLessThan(
+				TRANSIENT_LISTS,
+			);
+		} finally {
+			parent.close();
+		}
+	} finally {
+		await discovering.close();
 	}
 }, 120_000);
 
