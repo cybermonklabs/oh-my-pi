@@ -2912,11 +2912,12 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 
 	/// Takes one line in the mode of [`UnselectedContext`]. Where a run of
 	/// lines `-v` would select starts, it prints the trailing context the last
-	/// run left, then the group separator unless the leading context reaches
-	/// back to the last line printed, then that leading context; then it holds
-	/// the line. Once the lines held pass [`READ_CHUNK`] bytes, it prints the
-	/// trailing context due and keeps only the leading context the next run
-	/// may take.
+	/// run left, then the group separator, then the leading context; then it
+	/// holds the line. The separator is left out before the first run, in this
+	/// input or an earlier one ([`UnselectedContext::used`]), and where the
+	/// leading context reaches back to the last line printed. Once the lines
+	/// held pass [`READ_CHUNK`] bytes, it prints the trailing context due and
+	/// keeps only the leading context the next run may take.
 	fn unselected_step(
 		&mut self,
 		state: &mut UnselectedContext,
@@ -2926,8 +2927,9 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 		offset: u64,
 	) -> io::Result<()> {
 		if selected && !state.in_run {
-			// A run starts: the trailing context the last one left, then the
-			// leading context back to the last line printed.
+			// A run starts: the trailing context the last one left, the
+			// separator unless this is the first run or the leading context
+			// meets the last line printed, then that leading context.
 			self.print_pending(state)?;
 			let lead = self.opts.before.min(state.held.len());
 			if state.used && !(state.after_printed && lead == state.held.len()) {
