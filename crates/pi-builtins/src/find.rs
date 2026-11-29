@@ -5605,6 +5605,40 @@ fn find_tree_options(config: &Config) -> pi_walker::walk::TreeOptions {
 	}
 }
 
+/// `path`, which a walk of `resolved_root` reached, as GNU find names it: the
+/// start point as it was written, then the path below it.
+fn walk_display_path(operand: &Path, resolved_root: &Path, path: &Path) -> PathBuf {
+	let shown = match path.strip_prefix(resolved_root) {
+		Ok(rel) if rel.as_os_str().is_empty() => operand.to_path_buf(),
+		Ok(rel) => pi_vfs::join_path(operand, rel),
+		Err(_) => path.to_path_buf(),
+	};
+	crate::host::forward_slash_display(&shown).unwrap_or(shown)
+}
+
+/// The directory of the walk of `resolved_root` that `path`, a directory it
+/// could not enter, is the same directory as: the outermost of `path`'s
+/// parents (the start point included) with its device and inode, which is
+/// what a symlink loop is. `None` when `path` is none of them.
+async fn loop_ancestor(layer: &pi_walker::Fs, resolved_root: &Path, path: &Path) -> Option<PathBuf> {
+	let rel = path.strip_prefix(resolved_root).ok()?;
+	let mut session = layer.session();
+	let id = session.identify(path).await.ok()?;
+	let names: Vec<_> = rel.components().collect();
+	let mut candidate = resolved_root.to_path_buf();
+	for name in &names {
+		if session
+			.identify(&candidate)
+			.await
+			.is_ok_and(|other| (other.dev, other.ino) == (id.dev, id.ino))
+		{
+			return Some(candidate);
+		}
+		candidate.push(name);
+	}
+	None
+}
+
 async fn process_dir_walk_request(
 	config: &Config,
 	deps: &dyn Dependencies,
@@ -5671,17 +5705,30 @@ async fn process_dir_walk_request(
 					},
 					pi_walker::walk::Event::Error(error) => {
 						ret = 1;
-						// As GNU find names the directory it could not read: the start
-						// point as written, then the path below it.
-						let shown = match error.path.strip_prefix(resolved_root) {
-							Ok(rel) if rel.as_os_str().is_empty() => operand.to_path_buf(),
-							Ok(rel) => pi_vfs::join_path(operand, rel),
-							Err(_) => error.path.clone(),
-						};
-						let shown = crate::host::forward_slash_display(&shown).unwrap_or(shown);
+						// As GNU find names a directory it could not read, or one
+						// that leads back to a directory it is in.
 						let utf8 = crate::locale::ctype_is_utf8(host);
-						let name = crate::locale::gnu_quote_bytes(utf8, shown.as_os_str().as_encoded_bytes());
-						let _ = writeln!(host.stderr, "find: {name}: {}", crate::host::strip_errno(&error.error));
+						let quoted = |path: &Path| {
+							let shown = walk_display_path(operand, resolved_root, path);
+							crate::locale::gnu_quote_bytes(utf8, shown.as_os_str().as_encoded_bytes())
+						};
+						let name = quoted(&error.path);
+						match loop_ancestor(&layer, resolved_root, &error.path).await {
+							Some(ancestor) => {
+								let _ = writeln!(
+									host.stderr,
+									"find: File system loop detected; {name} is part of the same file system loop as {}.",
+									quoted(&ancestor)
+								);
+							},
+							None => {
+								let _ = writeln!(
+									host.stderr,
+									"find: {name}: {}",
+									crate::host::strip_errno(&error.error)
+								);
+							},
+						}
 						let _ = host.flush_output().await;
 					},
 				}
@@ -6132,6 +6179,48 @@ mod tests {
 			}
 		}
 		fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+	}
+
+	/// Failure mode: with `-L`, a symlink to a directory the walk is in was
+	/// reported as `find: 'l/a/up': filesystem loop detected`, where GNU
+	/// findutils 4.10 writes `find: File system loop detected; 'l/a/up' is
+	/// part of the same file system loop as 'l'.` (in C.UTF-8 `‘…’`), names
+	/// the start point as it was written (`l/`, `./l`), does not list the
+	/// link, and exits 1. A link that leads to a directory above the start
+	/// point is not this case: GNU stops one level further down than the
+	/// walk does, which this row does not cover.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_symlink_loop_is_reported_as_gnu_find_reports_it() {
+		let (_dir, root) = fixture();
+		fs::create_dir_all(root.join("l/a")).unwrap();
+		std::os::unix::fs::symlink("..", root.join("l/a/up")).unwrap();
+		fs::create_dir(root.join("d")).unwrap();
+		std::os::unix::fs::symlink(".", root.join("d/self")).unwrap();
+		let mut locales = vec![("C", '\'', '\'')];
+		if cfg!(target_os = "linux") {
+			locales.push(("C.UTF-8", '\u{2018}', '\u{2019}'));
+		}
+		let mut wrong = Vec::new();
+		for (locale, open, close) in locales {
+			for (start, out, descendant, ancestor) in [
+				("l", "l\nl/a\n", "l/a/up", "l"),
+				("l/", "l/\nl/a\n", "l/a/up", "l/"),
+				("./l", "./l\n./l/a\n", "./l/a/up", "./l"),
+				("d", "d\n", "d/self", "d"),
+			] {
+				let (code, got, err) =
+					crate::host::run_extra(&["find", "-L", start], "", &root, &[("LC_ALL", locale)]).await;
+				let gnu = format!(
+					"find: File system loop detected; {open}{descendant}{close} is part of the same file \
+					 system loop as {open}{ancestor}{close}.\n"
+				);
+				if (code, got.as_str(), err.as_str()) != (1, out, gnu.as_str()) {
+					wrong.push(format!("LC_ALL={locale} find -L {start}: {:?}", (code, got, err)));
+				}
+			}
+		}
+		assert!(wrong.is_empty(), "{wrong:#?}");
 	}
 
 	#[cfg(unix)]
