@@ -1119,6 +1119,11 @@ pub(crate) fn grep_escape_interval(patterns: &[String], utf8: bool, word: bool) 
 /// would match `i` with `I`, which Turkish case rules keep apart, so each of
 /// the four is written by itself with folding off: `(?-i:[Iı])`.
 ///
+/// Where the locale does not order characters by code point (`codepoint`: the
+/// C and POSIX locales, and C.UTF-8), GNU reads a range by its collation
+/// order, which this does not follow: a range stays as written, for the engine
+/// to read, and holds none of the cases of `ı` that its ends bring.
+///
 /// A pattern with a bracket expression this reading does not follow (one no
 /// `]` closes, or one holding a nested set, a collating element, a set
 /// operation or an escape such as `\d`) is left as it is.
@@ -1127,6 +1132,7 @@ pub(crate) fn case_as_glibc(
 	pattern: std::borrow::Cow<'_, str>,
 	dotless_i: DotlessI,
 	engine_folds: bool,
+	codepoint: bool,
 ) -> std::borrow::Cow<'_, str> {
 	if dotless_i == DotlessI::Apart
 		|| !pattern.contains(|c| c == '[' || dotless_i.holds(c) || dotless_i.turkic_letter(c))
@@ -1142,7 +1148,7 @@ pub(crate) fn case_as_glibc(
 				written.extend(chars.next());
 			},
 			'[' => {
-				let ranges = Ranges::Utf8 { dotless_i, engine_folds };
+				let ranges = Ranges::Utf8 { dotless_i, engine_folds, codepoint };
 				if push_bracket_as_glibc(&mut written, &mut chars, ranges).is_none() {
 					return pattern;
 				}
@@ -1297,8 +1303,9 @@ enum Ranges {
 	/// With its ends in upper case (see [`upper_range_holds`]), and a list
 	/// that holds `ı` or one of its cases holding them all, as
 	/// [`case_as_glibc`] reads it, where the engine folds case itself or not
-	/// (`engine_folds`).
-	Utf8 { dotless_i: DotlessI, engine_folds: bool },
+	/// (`engine_folds`); as written where the locale orders characters by
+	/// something else than code point (`codepoint`).
+	Utf8 { dotless_i: DotlessI, engine_folds: bool, codepoint: bool },
 	/// With its ends in upper case, as [`case_as_glibc_bytes`] finds matches.
 	Upper,
 	/// As written, as [`case_as_glibc_bytes`]'s gate reads it.
@@ -1325,9 +1332,9 @@ fn push_bracket_as_glibc(
 	let body = written.len();
 	// Whether the list holds `ı` or one of its cases, which then needs them
 	// all in a UTF-8 locale.
-	let (dotless_i, engine_folds) = match ranges {
-		Ranges::Utf8 { dotless_i, engine_folds } => (dotless_i, engine_folds),
-		Ranges::Upper | Ranges::AsWritten => (DotlessI::Apart, false),
+	let (dotless_i, engine_folds, codepoint) = match ranges {
+		Ranges::Utf8 { dotless_i, engine_folds, codepoint } => (dotless_i, engine_folds, codepoint),
+		Ranges::Upper | Ranges::AsWritten => (DotlessI::Apart, false, true),
 	};
 	// With Turkish case rules and an engine that folds case itself, the four
 	// letters of `i` a list holds are written outside it, each pair with
@@ -1414,6 +1421,19 @@ fn push_bracket_as_glibc(
 		chars.next();
 		let high = chars.next()?;
 		let high = class_member(high, chars)?;
+		if !codepoint {
+			if dotless_i == DotlessI::CaseOfI && low.0 <= high.0 {
+				// With Turkish case rules a range holds none of `i` and `I`
+				// but by its low end.
+				push_range_without_i(written, low.0, high.0);
+				push_low_end_letters(low.0, wrap, written, &mut dotted, &mut capital);
+				continue;
+			}
+			push_class_member(written, low);
+			written.push('-');
+			push_class_member(written, high);
+			continue;
+		}
 		// A range with an end that is not ASCII stays as written: C.UTF-8
 		// refuses such an end that is a character, and a byte outside UTF-8
 		// does not fold the other end.
@@ -1429,22 +1449,7 @@ fn push_bracket_as_glibc(
 			if dotless_i == DotlessI::CaseOfI {
 				// A range holds none of the four letters but by its low end.
 				push_upper_range(written, low.0, high.0, true);
-				let (dot, cap) = match low.0 {
-					'I' => (true, true),
-					'i' => (true, false),
-					_ => (false, false),
-				};
-				if wrap {
-					dotted |= dot;
-					capital |= cap;
-				} else {
-					if dot {
-						written.push_str("i\u{130}");
-					}
-					if cap {
-						written.push_str("I\u{131}");
-					}
-				}
+				push_low_end_letters(low.0, wrap, written, &mut dotted, &mut capital);
 			} else if ranges != Ranges::AsWritten {
 				push_upper_range(written, low.0, high.0, false);
 			} else if low.0 <= high.0 {
@@ -1456,6 +1461,57 @@ fn push_bracket_as_glibc(
 		push_class_member(written, upper_low);
 		written.push('-');
 		push_class_member(written, upper_high);
+	}
+}
+
+/// Appends the range `low`-`high`, in order, to a list in the `regex` crate's
+/// syntax without `i` and `I`, which a range holds by its low end alone under
+/// Turkish case rules (see [`push_low_end_letters`]).
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+fn push_range_without_i(written: &mut String, low: char, high: char) {
+	let char_at = |code: u32, fallback: char| char::from_u32(code).unwrap_or(fallback);
+	let mut from = u32::from(low);
+	let to = u32::from(high);
+	for hole in [u32::from('I'), u32::from('i')] {
+		if (from..=to).contains(&hole) {
+			if from < hole {
+				push_class_range(written, char_at(from, low), char_at(hole - 1, low));
+			}
+			from = hole + 1;
+		}
+	}
+	if from <= to {
+		push_class_range(written, char_at(from, high), high);
+	}
+}
+
+/// What a range with the low end `low` holds of `i`, `I`, `ı` and `İ` under
+/// Turkish case rules: all four for `I` and `i` and `İ` for `i`, and none for
+/// another low end. Written to the list, or, where an engine folds case itself
+/// (`wrap`), noted for the pair written outside the list.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+fn push_low_end_letters(
+	low: char,
+	wrap: bool,
+	written: &mut String,
+	dotted: &mut bool,
+	capital: &mut bool,
+) {
+	let (dot, cap) = match low {
+		'I' => (true, true),
+		'i' => (true, false),
+		_ => (false, false),
+	};
+	if wrap {
+		*dotted |= dot;
+		*capital |= cap;
+	} else {
+		if dot {
+			written.push_str("i\u{130}");
+		}
+		if cap {
+			written.push_str("I\u{131}");
+		}
 	}
 }
 
@@ -2650,9 +2706,43 @@ mod tests {
 			("i", DotlessI::Apart, true, "i"),
 		] {
 			assert_eq!(
-				case_as_glibc(std::borrow::Cow::Borrowed(pattern), dotless_i, engine_folds),
+				case_as_glibc(std::borrow::Cow::Borrowed(pattern), dotless_i, engine_folds, true),
 				folded,
 				"{pattern} as {dotless_i:?}, engine folds: {engine_folds}"
+			);
+		}
+	}
+
+	/// Outside C and C.UTF-8 a range stays as written, where in them it runs by
+	/// the code point of its ends' upper case: `[a-A]` runs backwards as written
+	/// and from `A` to `A` in upper case. Regressed: such a range was read by
+	/// its ends' upper case in every UTF-8 locale.
+	#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+	#[test]
+	fn a_range_stays_as_written_outside_code_point_order() {
+		for (pattern, codepoint, folded) in [
+			("[a-A]", false, "[a-A]"),
+			("[a-_]", false, "[a-_]"),
+			("[a-A]", true, "[Aa]"),
+			("[a-_]", true, "[A-_a-zIi\u{131}]"),
+		] {
+			assert_eq!(
+				case_as_glibc(std::borrow::Cow::Borrowed(pattern), DotlessI::CaseOfIi, true, codepoint),
+				folded,
+				"{pattern}, code point order: {codepoint}"
+			);
+		}
+		// With Turkish case rules a range as written still holds none of `i`
+		// and `I` but by its low end.
+		for (pattern, engine_folds, folded) in [
+			("[a-z]", false, "[a-hj-z]"),
+			("[I-Z]", false, "[J-Zi\u{130}I\u{131}]"),
+			("[I-Z]", true, "(?:[J-Z]|(?-i:[i\u{130}I\u{131}]))"),
+		] {
+			assert_eq!(
+				case_as_glibc(std::borrow::Cow::Borrowed(pattern), DotlessI::CaseOfI, engine_folds, false),
+				folded,
+				"{pattern} with Turkish case rules, engine folds: {engine_folds}"
 			);
 		}
 	}
