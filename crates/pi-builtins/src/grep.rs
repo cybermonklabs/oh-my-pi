@@ -81,8 +81,9 @@ pub(crate) struct RecordFormat {
 	/// End a printed path with NUL instead of its separator or newline
 	/// (`grep -Z`, `rg -0`).
 	pub null_paths:     bool,
-	/// Ends each line record: `\n`, or NUL under `grep -z`. A file-name or a
-	/// count record ends with a newline either way, as GNU grep 3.11's do.
+	/// Ends each line record and the binary-file notice: `\n`, or NUL under
+	/// `grep -z`. A file-name or a count record ends with a newline either
+	/// way, as GNU grep 3.11's do.
 	pub terminator:     u8,
 }
 
