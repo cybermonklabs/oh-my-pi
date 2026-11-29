@@ -18,19 +18,14 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import type { ToolPathWithSource } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
-import type { CustomTool, CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { LoadExtensionsResult, PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import {
-	createMCPProxyTools,
-	type ExecutorOptions,
-	followMCPTools,
-	runSubprocess,
-} from "@oh-my-pi/pi-coding-agent/task/executor";
+import { type ExecutorOptions, followMCPTools, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import {
@@ -42,14 +37,6 @@ import {
 } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import type { ThreadService } from "@oh-my-pi/pi-coding-agent/thread/services";
-import { agentsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
-import { identityThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/identity";
-import {
-	SubagentWorker,
-	SubagentWorkerPool,
-	setSubagentWorkerPoolForTests,
-} from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { manyToolName } from "../fixtures/many-tools-mcp";
@@ -66,19 +53,27 @@ import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
-import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
-import type { HomedLaunchProbe, HomedLaunchProbeGlobals } from "../fixtures/homed-launch-worker";
-import { LEASE_BACKENDS, openLeaseDb, STILL } from "../session/sql-session-lease-fixture";
 import { Cleanups, runEach } from "../helpers/cleanup";
-import { FakeChatServer } from "../helpers/fake-chat-server";
+import {
+	callLoader,
+	fileIdentity,
+	LAUNCH_STORAGES,
+	launchSettings,
+	leaseOf,
+	mcpViewOf,
+	mockModels,
+	onWorkerPool,
+	openStorageLeg,
+	recordClaims,
+	recordFrames,
+	recordOf,
+	startHomedParentWorker,
+	storedEntries,
+	treeEntries,
+} from "../helpers/launch-fixtures";
 import { holdsReservation, recordReservations } from "../helpers/launch-reservation";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import {
-	FileSessionStorage,
-	isSessionLeaseHeld,
-	type SessionStorage,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
 
@@ -1375,128 +1370,6 @@ describe("runSubprocess run summary", () => {
 });
 
 /**
- * One entry of a directory tree: a file as its text when its bytes are UTF-8 text, else as their length and SHA-256;
- * a symlink as its target; a directory as itself. Equal entries are equal bytes.
- */
-type TreeEntry = { text: string } | { bytes: number; sha256: string } | { symlink: string } | { directory: true };
-
-function fileEntry(bytes: Buffer): TreeEntry {
-	const text = bytes.toString("utf8");
-	if (!text.includes("\0") && Buffer.from(text, "utf8").equals(bytes)) return { text };
-	return { bytes: bytes.length, sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex") };
-}
-
-/** Every entry under `dir`, at any depth, as a {@link TreeEntry} by its path relative to `dir`. */
-async function treeEntries(dir: string): Promise<Record<string, TreeEntry>> {
-	const entries: Record<string, TreeEntry> = {};
-	for (const entry of await fs.promises.readdir(dir, { recursive: true, withFileTypes: true })) {
-		const file = path.join(entry.parentPath, entry.name);
-		const relative = path.relative(dir, file);
-		if (entry.isSymbolicLink()) entries[relative] = { symlink: await fs.promises.readlink(file) };
-		else if (entry.isDirectory()) entries[relative] = { directory: true };
-		else entries[relative] = fileEntry(await fs.promises.readFile(file));
-	}
-	return entries;
-}
-
-/**
- * Every file a key-indexed `storage` (SQL storage) holds under `dir`, by its path relative to `dir`, as its text, once
- * the writes it queued have landed; `null` for a storage on disk, whose files {@link treeEntries} reads.
- */
-async function storedEntries(storage: SessionStorage, dir: string): Promise<Record<string, TreeEntry> | null> {
-	if (!storage.listAllSync) return null;
-	await storage.drain();
-	await storage.refresh?.();
-	const entries: Record<string, TreeEntry> = {};
-	for (const file of storage.listAllSync()) {
-		if (!path.resolve(file).startsWith(`${path.resolve(dir)}${path.sep}`)) continue;
-		entries[path.relative(dir, file)] = { text: await storage.readText(file) };
-	}
-	return entries;
-}
-
-/** Which file sits at `file`: its inode and modification time in nanoseconds, as strings; `null` when nothing is. */
-async function fileIdentity(file: string): Promise<{ ino: string; mtimeNs: string } | null> {
-	try {
-		const stat = await fs.promises.stat(file, { bigint: true });
-		return { ino: stat.ino.toString(), mtimeNs: stat.mtimeNs.toString() };
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-		throw error;
-	}
-}
-
-/**
- * Who holds the file-storage ownership lease of session `sessionId`, whose lock files live in `dir` (see
- * `tryAcquireSessionLease`; a plain-token id names its lock file): whether it is held, every lock file there, and the
- * session's lock file as bytes and identity (`null` where the platform keeps no lock file).
- */
-async function leaseOf(dir: string, sessionId: string) {
-	const lockFile = path.join(dir, sessionId);
-	const identity = await fileIdentity(lockFile);
-	let lockFiles: string[] = [];
-	try {
-		lockFiles = (await fs.promises.readdir(dir)).sort();
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-	}
-	return {
-		held: isSessionLeaseHeld(sessionId),
-		lockFiles,
-		lockFile: identity && { contents: fileEntry(await fs.promises.readFile(lockFile)), ...identity },
-	};
-}
-
-/** A claim a storage granted on a session: the session, its path relative to the test's root, and whether it writes. */
-interface GrantedClaim {
-	sessionId: string;
-	file: string;
-	writer: boolean;
-}
-
-/**
- * Records every claim `storage` grants from now on, through `claimSession` and `acquireSessionClaim` (the store's
- * claimed paths), and returns a reader of the claims whose release has not run, in the order they were granted, each
- * with its path relative to `root`.
- */
-function recordClaims(storage: SessionStorage, root: string): () => GrantedClaim[] {
-	const granted: Array<GrantedClaim & { released: boolean }> = [];
-	const track = (
-		release: (() => void) | null,
-		sessionId: string,
-		sessionPath: string,
-		writer: boolean,
-	): (() => void) | null => {
-		if (!release) return null;
-		const claim = { sessionId, file: path.relative(root, path.resolve(sessionPath)), writer, released: false };
-		granted.push(claim);
-		return () => {
-			claim.released = true;
-			release();
-		};
-	};
-	const claimSession = storage.claimSession?.bind(storage);
-	if (claimSession) {
-		vi.spyOn(storage, "claimSession").mockImplementation((sessionId, sessionPath, options) =>
-			track(claimSession(sessionId, sessionPath, options), sessionId, sessionPath, options?.writer === true),
-		);
-	}
-	const acquireSessionClaim = storage.acquireSessionClaim?.bind(storage);
-	if (acquireSessionClaim) {
-		vi.spyOn(storage, "acquireSessionClaim").mockImplementation(async (sessionId, sessionPath, options) =>
-			track(
-				await acquireSessionClaim(sessionId, sessionPath, options),
-				sessionId,
-				sessionPath,
-				options?.writer === true,
-			),
-		);
-	}
-	return () =>
-		granted.filter(claim => !claim.released).map(({ sessionId, file, writer }) => ({ sessionId, file, writer }));
-}
-
-/**
  * Records every transcript `storage` is asked to publish whole, append to, or delete with its artifacts from now on,
  * under `root`, and returns a reader of them in the order they were asked, each as what was asked and the path
  * relative to `root`. A transcript written and then deleted again shows here, where the files left show nothing.
@@ -1530,172 +1403,6 @@ function recordTranscriptWrites(storage: SessionStorage, root: string): () => st
 		return deleteSessionWithArtifacts(file);
 	});
 	return () => [...asked];
-}
-
-/** The session storage a launch runs on, and how that storage records the owner's lease. */
-interface StorageLeg {
-	readonly storage: SessionStorage;
-	/**
-	 * Session `sessionId`'s lease (the owner's by default) as the storage records it, apart from the claims
-	 * {@link recordClaims} reads.
-	 */
-	lease(sessionId?: string): Promise<unknown>;
-	/** Whether the storage records the owner's lease as held, where it keeps one beyond the store's own claims. */
-	readonly held?: () => Promise<boolean | null>;
-	close(): PromiseLike<void>;
-}
-
-/** The session storages a refused launch runs on: files, and SQL storage on SQLite and on each server a URL names. */
-const LAUNCH_STORAGES: ReadonlyArray<{ name: string; adapter?: SqlSessionStorageAdapter; url: string | undefined }> = [
-	{ name: "file", url: "file" },
-	...LEASE_BACKENDS.map(({ adapter, url }) => ({ name: adapter, adapter, url })),
-];
-
-/**
- * The storage `backend` names, with its reads of a session's lease (session `sessionId`'s by default): on file storage
- * the OS lock under `ownersDir`; on SQL storage whether the store found its claim lost and, on a server, the lease
- * rows. A SQLite claim is an OS lock the store keeps in this process, with no lease row: only its claim calls show it.
- */
-async function openStorageLeg(
-	backend: { adapter?: SqlSessionStorageAdapter; url: string | undefined },
-	ownersDir: string,
-	sessionId: string,
-): Promise<StorageLeg> {
-	const { adapter, url } = backend;
-	if (!adapter) {
-		return {
-			storage: new FileSessionStorage(),
-			lease: (id = sessionId) => leaseOf(ownersDir, id),
-			held: async () => isSessionLeaseHeld(sessionId),
-			close: async () => {},
-		};
-	}
-	if (!url) throw new Error(`No ${adapter} database is named for this run.`);
-	const db = await openLeaseDb(adapter, url);
-	try {
-		const storage = await db.open({ lease: STILL });
-		if (adapter === "sqlite") {
-			return {
-				storage,
-				lease: async (id = sessionId) => ({ lost: storage.sessionClaimLost?.(id) ?? false }),
-				close: () => db[Symbol.asyncDispose](),
-			};
-		}
-		const rows = async (id: string) => (await db.leases(id)).map(({ holder, host, pid }) => ({ holder, host, pid }));
-		return {
-			storage,
-			lease: async (id = sessionId) => ({ rows: await rows(id), lost: storage.sessionClaimLost?.(id) ?? false }),
-			held: async () => (await rows(sessionId)).length > 0,
-			close: () => db[Symbol.asyncDispose](),
-		};
-	} catch (error) {
-		await db[Symbol.asyncDispose]();
-		throw error;
-	}
-}
-
-/** `server/tool` of the tool beta's lazy loader adds while a call to it runs. */
-const BETA_LOADED = `beta/${LOADED_TOOL}`;
-
-/** `server/tool` of the tools among `tools` that a server added while a call to it ran ({@link LOADED_TOOL}). */
-function loadedTools(tools: readonly { mcpServerName?: string; mcpToolName?: string }[]): string[] {
-	return tools
-		.filter(tool => tool.mcpToolName === LOADED_TOOL)
-		.map(tool => `${tool.mcpServerName}/${tool.mcpToolName}`)
-		.sort();
-}
-
-/** Call `server`'s loader as the session whose MCP view is `scope`, or as the owning session without one. */
-async function callLoader(manager: MCPManager, server: string, scope?: string): Promise<void> {
-	const tools = scope === undefined ? manager.getTools() : createMCPProxyTools(manager, scope);
-	const loader = tools.find(tool => tool.mcpServerName === server && tool.mcpToolName === LOADER_TOOL);
-	if (!loader?.execute) throw new Error(`The MCP fixture's ${server} offers no ${LOADER_TOOL}.`);
-	await loader.execute(`${scope ?? "owning-session"}-load-${server}`, {}, undefined, {} as CustomToolContext);
-}
-
-/**
- * The MCP view `scope` names on `manager`, where only the owning session's view sees {@link BETA_LOADED}: whether it
- * is open, the tools a server added that it sees, and its grants. Opening a view that is open changes nothing; one
- * that is not opens from the owning session's view, sees beta's tool, and is closed again. An open view's grants are
- * read by closing it and opening it again with them, as a park and its revive do.
- */
-function mcpViewOf(manager: MCPManager, scope: string) {
-	manager.openToolScope(scope);
-	const tools = loadedTools(manager.getTools(scope));
-	const open = !tools.includes(BETA_LOADED);
-	const grants = manager.closeToolScope(scope);
-	if (open) {
-		manager.openToolScope(scope, null);
-		manager.grantToolScope(scope, grants);
-	}
-	return { open, tools, grants };
-}
-
-/** Every field of `ref`: its live session by reference, every other field by value. */
-function recordOf(ref: AgentRef | undefined) {
-	if (!ref) return undefined;
-	const { session, ...fields } = ref;
-	return { session, fields: structuredClone({ ...fields, sessionFile: ref.sessionFile }) };
-}
-
-/** A frame a bus sent under an agent id. */
-interface FrameUnderId {
-	bus: string;
-	channel: string;
-	status: unknown;
-	description: unknown;
-}
-
-/**
- * Records every frame each of `buses` sends from now on, on every channel, and returns a reader of the frames whose
- * `id` or `progress.id` is a given id.
- */
-function recordFrames(buses: Record<string, EventBus>): (id: string) => FrameUnderId[] {
-	const sent = Object.entries(buses).map(([bus, eventBus]) => ({ bus, emit: vi.spyOn(eventBus, "emit") }));
-	return id =>
-		sent.flatMap(({ bus, emit }) =>
-			emit.mock.calls.flatMap(([channel, data]): FrameUnderId[] => {
-				if (typeof data !== "object" || data === null) return [];
-				const frame = data as {
-					id?: unknown;
-					status?: unknown;
-					description?: unknown;
-					progress?: { id?: unknown; status?: unknown; description?: unknown };
-				};
-				if (frame.id !== id && frame.progress?.id !== id) return [];
-				return [
-					{
-						bus,
-						channel,
-						status: frame.status ?? frame.progress?.status,
-						description: frame.description ?? frame.progress?.description,
-					},
-				];
-			}),
-		);
-}
-
-/**
- * Starts a subagent worker whose agent registry and lifecycle are main's, the thread of a parent homed there, and
- * returns the launches that parent makes; `cleanups` stops the worker and waits until its thread has ended.
- */
-async function startHomedParentWorker(cleanups: Cleanups): Promise<HomedLaunchProbe> {
-	const homedParent = Promise.withResolvers<HomedLaunchProbe>();
-	const probeService: ThreadService = {
-		name: "homed-launch-probe",
-		globals: (): HomedLaunchProbeGlobals => ({ ready: probe => homedParent.resolve(probe) }),
-	};
-	const worker = new SubagentWorker({
-		entry: new URL("../fixtures/homed-launch-worker.ts", import.meta.url),
-		services: [identityThreadService, agentsThreadService, probeService],
-		initTimeoutMs: 60_000,
-	});
-	cleanups.add(async () => {
-		worker.terminate("test end");
-		await worker.ended;
-	});
-	await worker.ready;
-	return homedParent.promise;
 }
 
 /** `entries` without session `<id>.jsonl` and its artifacts directory `<id>/`: what deleting that session removes. */
@@ -1770,34 +1477,11 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 		45_000,
 	);
 
-	/**
-	 * The models a launch here resolves, the mock model first (answering as `handler` does), and a label that resolves
-	 * at once.
-	 */
-	function launchModels(handler: MockHandler = () => ({ content: ["The refused launch's reply."] })) {
+	/** The models a launch here resolves (see {@link mockModels}), on an auth storage the test's teardown closes. */
+	function launchModels(handler?: MockHandler) {
 		const authStorage = createInMemoryAuthStorage();
 		cleanups.add(() => authStorage.close());
-		authStorage.keys.setRuntime("mock", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
-		const mock = createMockModel({ handler });
-		const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
-		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
-		// The label resolves at once, so a label frame sent before the refusal is among the frames recorded.
-		vi.spyOn(labelModule, "generateTaskLabel").mockResolvedValue("The refused launch's label");
-		return { authStorage, modelRegistry };
-	}
-
-	/** The settings a launch here runs with: the mock model, and nothing that runs beside its turn. */
-	function launchSettings(): Settings {
-		return Settings.isolated({
-			"async.enabled": false,
-			"compaction.enabled": false,
-			"retry.enabled": false,
-			"todo.enabled": false,
-			"todo.reminders": false,
-			"advisor.enabled": false,
-			modelRoles: { default: "mock/mock-model" },
-		});
+		return { authStorage, modelRegistry: mockModels(authStorage, handler) };
 	}
 
 	/**
@@ -2442,7 +2126,7 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 					second: { exitCode: 1, error: `Error: Agent "${id}" is already owned by another session generation.` },
 					transcriptWrites: [],
 					// The first consult's removal took its fork and nothing else.
-					artifacts: withoutSession(before.artifacts, id),
+					artifacts: before.artifacts && withoutSession(before.artifacts, id),
 					stored: before.stored && withoutSession(before.stored, id),
 					record: before.record,
 				});
@@ -2770,43 +2454,6 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 		}).toEqual({ exitCode: 1, heldWhileRemoving: true, heldAfterRemoval: false, reservable: true });
 	}, 60_000);
 
-	/**
-	 * A chat server a worker's model registry finds through `models.yml` in the scratch agent dir, models and settings
-	 * that resolve its model, and a pool that places every run on one real subagent worker; the test's teardown stops
-	 * the server and the pool.
-	 */
-	async function onWorkerPool() {
-		const server = new FakeChatServer();
-		cleanups.add(() => server.stop());
-		const modelsPath = await server.writeModelsYml(path.join(scratch, "home", ".omp", "agent"));
-		const authStorage = createInMemoryAuthStorage();
-		cleanups.add(() => authStorage.close());
-		const modelRegistry = new ModelRegistry(authStorage, modelsPath);
-		await modelRegistry.refresh();
-		const pool = new SubagentWorkerPool({
-			maxWorkers: () => 1,
-			idleMs: 600_000,
-			hostsOnMain: false,
-			worker: { initTimeoutMs: 60_000 },
-		});
-		setSubagentWorkerPoolForTests(pool);
-		cleanups.add(() => {
-			setSubagentWorkerPoolForTests(undefined);
-			pool.dispose();
-		});
-		const settings = Settings.isolated({
-			"async.enabled": false,
-			"compaction.enabled": false,
-			"retry.enabled": false,
-			"todo.enabled": false,
-			"todo.reminders": false,
-			"advisor.enabled": false,
-			"task.completionProbe": false,
-			modelRoles: { default: FakeChatServer.MODEL },
-		});
-		return { server, pool, models: { authStorage, modelRegistry }, settings };
-	}
-
 	it("releases a worker-homed launch's id reservation when its worker ends while the launch holds it", async () => {
 		// If this regresses, a launch on a worker that ends mid-run keeps its id reserved on main for good, and every
 		// later launch of the id is refused as if a live agent held it.
@@ -2817,13 +2464,14 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 		const runs: Array<Promise<unknown>> = [];
 		// Awaited once the server and the pool below are gone, which ends the run.
 		cleanups.add(() => Promise.allSettled(runs));
-		const { server, pool, models, settings } = await onWorkerPool();
+		const { server, pool, authStorage, modelRegistry, launch } = await onWorkerPool(
+			cleanups,
+			path.join(scratch, "home", ".omp", "agent"),
+		);
 		const running = runSubprocess({
-			...taskLaunch({ id, cwd, artifactsDir, models }),
-			agent: { ...baseAgent, systemPrompt: server.marker, tools: ["read"] },
+			...taskLaunch({ id, cwd, artifactsDir, models: { authStorage, modelRegistry } }),
+			...launch,
 			task: server.holdTask,
-			modelOverride: FakeChatServer.MODEL,
-			settings,
 		});
 		runs.push(running);
 		await server.held();
@@ -2852,14 +2500,15 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 		const { cwd, artifactsDir } = await launchDirs();
 		const registry = AgentRegistry.global();
 		const tokenOf = recordReservations(registry);
-		const { server, pool, models, settings } = await onWorkerPool();
+		const { pool, authStorage, modelRegistry, launch } = await onWorkerPool(
+			cleanups,
+			path.join(scratch, "home", ".omp", "agent"),
+		);
 
 		const result = await runSubprocess({
-			...taskLaunch({ id, cwd, artifactsDir, models }),
-			agent: { ...baseAgent, systemPrompt: server.marker, tools: ["read"] },
+			...taskLaunch({ id, cwd, artifactsDir, models: { authStorage, modelRegistry } }),
+			...launch,
 			task: "ping",
-			modelOverride: FakeChatServer.MODEL,
-			settings,
 		});
 
 		const reservation = registry.reserveLaunch(id);
