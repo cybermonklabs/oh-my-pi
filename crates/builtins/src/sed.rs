@@ -11081,6 +11081,9 @@ mod tests {
 			(&["s/[x]*/-/g"], "éa\n", b"-\xc3-\xa9-a-\n"),
 			(&[r"s/[[:alpha:]]\{0\}/-/g"], "éa\n", b"-\xc3-\xa9-a-\n"),
 			(&["-E", r"s/\w{0}/-/g"], "éa\n", b"-\xc3-\xa9-a-\n"),
+			// A `|` in a bracket expression, or BRE's `|`, is a pipe, not an alternation.
+			(&["s/[|]*/-/g"], "é\n", b"-\xc3-\xa9-\n"),
+			(&["s/|*/-/g"], "é\n", b"-\xc3-\xa9-\n"),
 			// A range or the `I` flag makes the search go a character at a time, and the
 			// anchored `^x*` has no empty match inside a character.
 			(&["s/[a-z]*/-/g"], "éa\n", "-é-\n".as_bytes()),
