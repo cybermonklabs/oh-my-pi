@@ -44,7 +44,7 @@ import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, s
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockHandler, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentIdOwnedError, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import * as labelModule from "@oh-my-pi/pi-coding-agent/task/label";
@@ -1306,7 +1306,7 @@ describe("runSubprocess run summary", () => {
 		// Hub shows the refused launch's task, model and output as the owner's once the owner's row has left.
 		const id = "same-id";
 		const registry = AgentRegistry.global();
-		// An idle generation is no dead corpse: the SDK reclaims nothing and refuses the launch.
+		// An idle generation is no dead corpse: nothing reclaims it, and the launch is refused.
 		const owner = registry.register({
 			id,
 			displayName: "task",
@@ -1337,7 +1337,7 @@ describe("runSubprocess run summary", () => {
 				options.expectedAgentRef === undefined
 					? registry.register(input)
 					: registry.registerIfAvailable(input, options.expectedAgentRef);
-			if (!claimed) throw new Error(`Agent "${input.id}" is already owned by another session generation.`);
+			if (!claimed) throw new AgentIdOwnedError(input.id);
 			return createSessionResult(yieldEmittingSession());
 		});
 		const launch = () =>
@@ -1353,6 +1353,7 @@ describe("runSubprocess run summary", () => {
 		const refused = await launch();
 		expect(refused.exitCode).toBe(1);
 		expect(refused.error).toContain("already owned by another session generation");
+		expect(refused.outputPath).toBeUndefined();
 		expect(registry.get(id)).toBe(owner);
 		expect(owner.history).toEqual(before);
 

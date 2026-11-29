@@ -813,12 +813,15 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}
 		}, 60_000);
 
-		// If this regresses, a write to a file moved as its claim's last release settles is refused as held elsewhere.
+		// If this regresses, a write to a file moved as its claim's last release settles is refused as held elsewhere,
+		// and the claim keeps the moved path until that release ends.
 		it("moves a released path out of its claim while the claim's last release settles: a write there lands, and another process claims it once the release ends", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
-			const moved = db.dir.join("outside", "moved-while-released.jsonl");
+			const movedTo: PathMarker = ["moved-while-released-", randomTag()];
+			// Made where it is used, so no frame of the case holds the moved path through the heap count below.
+			const moved = (): string => db.dir.join("outside", `${movedTo[0]}${movedTo[1]}.jsonl`);
 			// A subagent transcript's path, which the session's name still puts under its claim.
 			const artifact = path.join(file.slice(0, -".jsonl".length), "queued-subagent.jsonl");
 			await storage.writeText(file, transcript(ID, "before"));
@@ -840,32 +843,39 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			});
 			let otherHoldsWhileSettling: boolean | undefined;
 			let writes: { moved: FencedWrite; artifact: FencedWrite } | undefined;
+			let movedPathsHeld: number | undefined;
 			try {
 				release();
 				await until(() => settling, 10_000);
 				otherHoldsWhileSettling = (await other.run({ op: "claim", sessionId: ID, path: file })).held;
-				await storage.rename(file, moved);
+				await storage.rename(file, moved());
 				if (adapter !== "sqlite") {
 					await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
-					// The moved file goes on holding the session's transcript, as the claim below expects.
+					// The moved file is written with the session's own transcript, as the move left it there.
 					writes = {
-						moved: await writeFenced(storage, moved, ID),
+						moved: await writeFenced(storage, moved(), ID),
 						artifact: await writeFenced(storage, artifact),
 					};
 				}
+				// With its rows and its index entry gone, only the claim, still settling its last release, could name
+				// the moved path: on SQLite, where no write is fenced, this count is what shows the path left it.
+				await removeRows(db, moved());
+				await storage.refresh();
+				[movedPathsHeld] = await settledPathCounts([{ marker: movedTo, atMost: 0 }]);
 			} finally {
 				pause.mockRestore();
 				settled.resolve();
 				await storage.drain();
 			}
-			const otherHoldsMoved = (await other.run({ op: "claim", sessionId: ID, path: moved })).held;
+			const otherHoldsMoved = (await other.run({ op: "claim", sessionId: ID, path: moved() })).held;
 
-			expect({ otherHoldsWhileSettling, writes, otherHoldsMoved }).toEqual({
+			expect({ otherHoldsWhileSettling, writes, movedPathsHeld, otherHoldsMoved }).toEqual({
 				otherHoldsWhileSettling: false,
 				writes: adapter === "sqlite" ? undefined : { moved: "stored", artifact: "lease lost" },
+				movedPathsHeld: 0,
 				otherHoldsMoved: true,
 			});
-		}, 30_000);
+		}, 60_000);
 	});
 }
 

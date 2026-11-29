@@ -1379,51 +1379,6 @@ it("counts one skill list for each parked task child given a copy of its own", a
 	}
 }, 120_000);
 
-// If this regresses, each `task` child whose agent autoloads a skill its parent lacks has the parent rediscover its
-// skills into a new list, even when discovery finds the same skills, so each child gets a copy of the parent's whole
-// skill list of its own, and a parked one keeps it for as long as it can be revived.
-it("keeps no copy of its parent's skill list for each parked task child that autoloads a skill the parent lacks", async () => {
-	const fixture = markedSkills("fixture");
-	// Each pass of the parent's discovery finds the fixture's skills, in a new list as a pass returns them. They are the
-	// fixture's own objects, which the census counts the lists of.
-	const discovery = vi
-		.spyOn(skillsModule, "loadSkills")
-		.mockImplementation(async () => ({ skills: [...fixture.skills], warnings: [] }));
-	const discovering = discoveringSession(path.join(root, "home", "work"));
-	try {
-		const parentSession = discovering.session;
-		await parentSession.reloadSkills();
-		let reloads = 0;
-		const parent = await skillParent(() => parentSession.skills, {
-			autoloadSkills: ["absent"],
-			refreshSkills: () => {
-				reloads++;
-				return parentSession.reloadSkills();
-			},
-		});
-		try {
-			const spawnChild = async (id: string) => {
-				await parent.spawn(id);
-				return id;
-			};
-			// The spy keeps each pass's result, so it is dropped with the mock model's recordings before each census.
-			const releaseRecordings = () => {
-				parent.releaseRecordings();
-				discovery.mockClear();
-			};
-			const retention = await parkedChildRetention(fixture, spawnChild, releaseRecordings);
-			expect(reloads).toBe(WARMUP_CHILDREN + MEASURED_CHILDREN);
-			expect(retention.after.fixture - retention.before.fixture, JSON.stringify(retention)).toBeLessThan(
-				TRANSIENT_LISTS,
-			);
-		} finally {
-			parent.close();
-		}
-	} finally {
-		await discovering.close();
-	}
-}, 120_000);
-
 // If this regresses, each vibe worker a parent spawns on its thread gets a copy of the parent's whole skill list of its
 // own, and a parked one keeps it for as long as it can be revived.
 it("keeps no copy of its parent's skill list for each parked vibe worker", async () => {

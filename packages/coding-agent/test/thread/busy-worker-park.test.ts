@@ -89,12 +89,6 @@ const BETA_LOADED = `beta/${LOADED_TOOL}`;
 const EMPTY_SEED = "never-opened";
 /** The context of the owning session's own MCP calls here: the loader takes no arguments for it to resolve. */
 const OWNER_CONTEXT = {} as CustomToolContext;
-/**
- * The negative control of the busy-worker case's payload check, set only for a control run: that case's worker then
- * starts on `test/fixtures/subagent-payload-keeper-worker.ts`, which keeps every tool result in a module-level array
- * that the walk of the parked subagent's own objects cannot see, and the case must fail naming that array.
- */
-const PAYLOAD_KEEPER_CONTROL = Bun.env.OMP_TEST_PAYLOAD_KEEPER === "1";
 /** The file the parked subagent's one read returns, in the work dir: its tool result's text. */
 const PAYLOAD_FILE = "parked-payload.txt";
 /** Seeds of {@link payloadMarker} and {@link controlMarker}; each marker is built only where a text or a count needs it. */
@@ -1088,6 +1082,48 @@ function recordFacts(id: string): { status: string | undefined; mcpToolGrants: u
 	return { status: ref?.status, mcpToolGrants: ref?.history?.mcpToolGrants };
 }
 
+/** What the busy-worker cases read of `Parked`, parked on the pool's one worker while that worker still runs `Busy`. */
+interface ParkedBesideBusy {
+	readonly worker: SubagentWorker;
+	/** How many events a main-thread listener saw on `Parked`'s mirror while it ran. */
+	readonly events: number;
+	/** Whether the worker was alive and `Busy` still running once both heaps were read. */
+	readonly stillHosting: boolean;
+	readonly main: ParkedLook;
+	readonly inWorker: ParkedLook;
+}
+
+/**
+ * Hold `Busy` in its model call on the pool's one worker, run `Parked` there and let its idle time park it, then read
+ * each thread's heap for `Parked` while the worker still runs `Busy`, and only then let `Busy` answer. `Busy` is a
+ * one-shot helper, which has no revive state, so each revive state the worker holds is `Parked`'s.
+ */
+async function parkBesideBusy(): Promise<ParkedBesideBusy> {
+	settings = isolatedSettings(PARK_TTL_MS);
+	const busy = server.gate("Busy");
+	const busyRun = runSubprocess(runOptions("Busy", { keepAlive: false }));
+	await busy.held;
+	const { worker, events } = await runWatchedAndPark("Parked");
+	expect(mirrorOf("Busy").home).toBe(worker.threadId);
+
+	// The one string carrying the control marker in each heap: held here through main's snapshots, and by each
+	// snapshot request to the worker through that snapshot.
+	const control = `Control ${controlMarker()}`;
+	const main = await settledLook(mainSnapshot, graph => lookAtParked("main", graph, "Parked"));
+	const file = path.join(root, "worker.heapsnapshot");
+	const inWorker = await settledLook(
+		() => workerSnapshot(worker.threadId, file, control),
+		graph => lookAtParked("worker", graph, "Parked"),
+	);
+	const stillHosting = worker.alive && AgentRegistry.global().get("Busy")?.status === "running";
+	// Read after every snapshot, so that this frame held the control string through each; `control: 1` checks it.
+	const _controlHeld = control.endsWith(controlMarker());
+
+	busy.open();
+	expect((await busyRun).output).toBe(answerOf("Busy"));
+	return { worker, events, stillHosting, main, inWorker };
+}
+
 describe("a worker-homed subagent parked while its worker hosts another", () => {
 	it(
 		"keeps no closure and no text of a parked subagent's run in either thread while its worker hosts another, and revives it on a follow-up",
@@ -1096,31 +1132,7 @@ describe("a worker-homed subagent parked while its worker hosts another", () => 
 			// worker exits, a reviver closure, its ledger entry and its drop hook on main and a reviver closure
 			// over its whole revive state on the worker, or a copy of its transcript or its tool results in either
 			// thread.
-			if (PAYLOAD_KEEPER_CONTROL) usePool(workerPool("subagent-payload-keeper-worker.ts", 600_000));
-			settings = isolatedSettings(PARK_TTL_MS);
-			// The other subagent, held in its model call: a one-shot helper, which has no revive state, so each revive
-			// state the worker holds is the parked subagent's.
-			const busy = server.gate("Busy");
-			const busyRun = runSubprocess(runOptions("Busy", { keepAlive: false }));
-			await busy.held;
-			const { worker, events } = await runWatchedAndPark("Parked");
-			expect(mirrorOf("Busy").home).toBe(worker.threadId);
-
-			// The one string carrying the control marker in each heap: held here through main's snapshots, and by each
-			// snapshot request to the worker through that snapshot.
-			const control = `Control ${controlMarker()}`;
-			const main = await settledLook(mainSnapshot, graph => lookAtParked("main", graph, "Parked"));
-			const file = path.join(root, "worker.heapsnapshot");
-			const inWorker = await settledLook(
-				() => workerSnapshot(worker.threadId, file, control),
-				graph => lookAtParked("worker", graph, "Parked"),
-			);
-			const stillHosting = worker.alive && AgentRegistry.global().get("Busy")?.status === "running";
-			// Read after every snapshot, so that the case held the control string through each.
-			const controlHeld = control.endsWith(controlMarker());
-
-			busy.open();
-			expect((await busyRun).output).toBe(answerOf("Busy"));
+			const { worker, events, stillHosting, main, inWorker } = await parkBesideBusy();
 			const answer = await followUp("Parked");
 			const facts = ({ holders, payload, control: strings, ledger }: ParkedLook) => ({
 				holders,
@@ -1132,7 +1144,6 @@ describe("a worker-homed subagent parked while its worker hosts another", () => 
 				{
 					watched: events > 0,
 					stillHosting,
-					controlHeld,
 					reviveStateInWorker: inWorker.reviveStates > 0,
 					main: facts(main),
 					worker: facts(inWorker),
@@ -1142,7 +1153,6 @@ describe("a worker-homed subagent parked while its worker hosts another", () => 
 			).toEqual({
 				watched: true,
 				stillHosting: true,
-				controlHeld: true,
 				reviveStateInWorker: true,
 				// Main keeps the adoption as plain data naming the worker and the agent (its token is a small integer).
 				main: {
@@ -1160,6 +1170,28 @@ describe("a worker-homed subagent parked while its worker hosts another", () => 
 				},
 				answer: "remembered Parked",
 			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"finds a parked run's tool result that its worker keeps out of the walk's sight, through the holder that keeps it",
+		async () => {
+			// If this regresses, the case above passes while a thread still keeps the parked run's text outside the
+			// subagent's own objects: its payload check no longer sees such a copy. The worker here starts on a
+			// fixture that keeps every tool result in a module-level array, `keptToolResults`, which nothing of the
+			// subagent's references, so the walk finds no holder and the payload check must find the text there.
+			usePool(workerPool("subagent-payload-keeper-worker.ts", 600_000));
+			const { stillHosting, inWorker } = await parkBesideBusy();
+			expect(
+				{
+					stillHosting,
+					holders: inWorker.holders,
+					payloadFound: inWorker.payload.length > 0,
+					payloadOutsideKeeper: inWorker.payload.filter(holder => !holder.includes("keptToolResults")),
+				},
+				lookReport([inWorker]),
+			).toEqual({ stillHosting: true, holders: [], payloadFound: true, payloadOutsideKeeper: [] });
 		},
 		TEST_TIMEOUT_MS,
 	);
