@@ -6554,6 +6554,12 @@ impl OutputBuffer {
 		self.write_chunk(&IOChunk::from_content(IOChunkContent::new_owned(s, has_newline)))
 	}
 
+	/// Schedule `line`, ended by the separator, the newline or under -z the
+	/// NUL.
+	pub fn write_line(&mut self, line: &str) -> io::Result<()> {
+		self.write_chunk(&IOChunk::from_content(IOChunkContent::new_owned(line.to_owned(), true)))
+	}
+
 	/// Schedule `text`, a text GNU sed writes as it is, which ends in a
 	/// newline also under -z, where the lines of the output end in a NUL (see
 	/// [`Self::with_separator`]): the text of an `a` command. The newline the
@@ -10245,8 +10251,9 @@ fn process_file(
 					break;
 				},
 				'D' => {
-					// Delete up to \n and start a new cycle without new input.
-					if let Some(pos) = pattern.as_str()?.find('\n') {
+					// Delete up to the record separator, the newline and under -z
+					// the NUL, and start a new cycle without new input.
+					if let Some(pos) = pattern.as_str()?.find(char::from(context.separator())) {
 						let (s, _) = pattern.fields_mut()?;
 						s.drain(..=pos);
 						current.clone_from(&commands);
@@ -10335,8 +10342,8 @@ fn process_file(
 				},
 				'P' => {
 					let line = pattern.as_str()?;
-					if let Some(pos) = line.find('\n') {
-						output.write_str(&line[..=pos])?;
+					if let Some(pos) = line.find(char::from(context.separator())) {
+						output.write_line(&line[..pos])?;
 					} else {
 						write_chunk(output, context, &pattern)?;
 					}
@@ -11812,6 +11819,38 @@ mod tests {
 				(&["-z", "r f"], b"a\0b\0", b"a\0F1\nF2\nb\0F1\nF2\n"),
 			] {
 				let (mut host, capture) = Host::for_test("sed", stdin.to_vec(), dir.path());
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(args) }.run(&mut host);
+				let out = capture.stdout();
+				if status != 0 || out != expected {
+					failed.push(format!("{locale} {args:?} on {stdin:?}: {status}, {out:?} for {expected:?}"));
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
+	/// GNU sed 4.9 ends the first line of the pattern space, for `P` and `D`,
+	/// at the record separator: under -z the first NUL, so a newline inside a
+	/// record ends nothing. `$!N;P;D` is a loop over the records two at a time.
+	/// The rows without -z, and `P` of records without a newline, were right
+	/// and stay so. Regressed: both ended the line at the first newline.
+	#[test]
+	fn p_and_d_end_a_line_at_the_nul_under_z() {
+		let mut failed = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			for (args, stdin, expected) in [
+				(&["-nz", "P"][..], &b"a\nb\0c\nd\0"[..], &b"a\nb\0c\nd\0"[..]),
+				(&["-nz", "P"], b"a\nb\0c", b"a\nb\0c"),
+				(&["-nz", "N;P"], b"a\0b\0c\0", b"a\0"),
+				(&["-z", "$!N;P;D"], b"a\nb\0c\nd\0", b"a\nb\0c\nd\0"),
+				(&["-z", "$!N;P;D"], b"a\nb\0c", b"a\nb\0c"),
+				// Guards: right at the commit before the fix.
+				(&["-nz", "P"], b"a\0b\0", b"a\0b\0"),
+				(&["-n", "N;P"], b"a\nb\n", b"a\n"),
+				(&["$!N;P;D"], b"a\nb\nc\n", b"a\nb\nc\n"),
+			] {
+				let (mut host, capture) = Host::for_test("sed", stdin.to_vec(), "/");
 				host.set_test_var("LC_ALL", locale);
 				let status = Sed { matches: test_matches(args) }.run(&mut host);
 				let out = capture.stdout();
