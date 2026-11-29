@@ -646,9 +646,10 @@ mod tests {
 
 	/// The lookup refuses a command as `execve` refuses it, so `xargs` and
 	/// `find -exec` report what GNU's report: a directory or a file without an
-	/// execute bit cannot be executed, and a script cannot run when its `#!`
-	/// interpreter is missing or cannot be executed itself. A `#!` line the
-	/// kernel takes as cut (`ENOEXEC`) runs, as `execvp` runs it with `/bin/sh`.
+	/// execute bit cannot be executed, and, on Linux, a script cannot run when
+	/// its `#!` interpreter is missing or cannot be executed itself. A `#!` line
+	/// the kernel takes as cut (`ENOEXEC`) runs, as `execvp` runs it with
+	/// `/bin/sh`.
 	#[cfg(unix)]
 	#[test]
 	fn a_command_lookup_fails_as_execve_fails() {
@@ -663,8 +664,18 @@ mod tests {
 			("badint", "#!/nonexistent/sh\n".to_owned()),
 			("badint2", format!("#!{}\n", root.join("noexec").display())),
 			("dirint", format!("#!{}\n", root.join("d").display())),
-			// No blank in the kernel's 256 bytes: the interpreter may go on.
-			("long", format!("#!/{}\necho hi\n", "0".repeat(300))),
+			// An interpreter path longer than the head the kernel reads: the
+			// kernel takes the path as cut short and refuses the file with
+			// `ENOEXEC`, and `execvp` runs it with `/bin/sh`.
+			("long", format!("#!/{}\necho ran \"$@\"\n", "0".repeat(300))),
+			// The kernel splits the `#!` line on blanks only, so a carriage
+			// return that ends it is part of the interpreter's name: `crlf`
+			// names `/bin/sh\r`, which is missing, and `crlfi` names `i\r`,
+			// which runs. After a blank, the carriage return is the argument.
+			("crlf", "#!/bin/sh\r\necho hi\n".to_owned()),
+			("i\r", "#!/bin/sh\necho hi\n".to_owned()),
+			("crlfi", format!("#!{}\r\necho hi\n", root.join("i").display())),
+			("crlfsp", "#!/bin/sh \r\necho hi\n".to_owned()),
 		] {
 			let path = root.join(name);
 			std::fs::write(&path, text).unwrap();
@@ -675,18 +686,27 @@ mod tests {
 			cwd:    root.to_path_buf(),
 			config: ToolConfig::default(),
 		};
-		for (name, expected) in [
+		let mut rows = vec![
 			("./runs", Ok(())),
 			("./d", Err(ErrorKind::PermissionDenied)),
 			("./noexec", Err(ErrorKind::PermissionDenied)),
-			("./badint", Err(ErrorKind::NotFound)),
-			("./badint2", Err(ErrorKind::PermissionDenied)),
-			("./dirint", Err(ErrorKind::PermissionDenied)),
-			("./long", Ok(())),
 			// Searched on `PATH` as `execvp` searches it.
 			("d", Err(ErrorKind::PermissionDenied)),
-			("badint", Err(ErrorKind::NotFound)),
-		] {
+		];
+		// Only on Linux does the lookup read a script's `#!` interpreter.
+		if cfg!(target_os = "linux") {
+			rows.extend([
+				("./badint", Err(ErrorKind::NotFound)),
+				("./badint2", Err(ErrorKind::PermissionDenied)),
+				("./dirint", Err(ErrorKind::PermissionDenied)),
+				("./long", Ok(())),
+				("./crlf", Err(ErrorKind::NotFound)),
+				("./crlfi", Ok(())),
+				("./crlfsp", Ok(())),
+				("badint", Err(ErrorKind::NotFound)),
+			]);
+		}
+		for (name, expected) in rows {
 			let outcome = lookup
 				.program(&ShellCommand::new(vec![name.into()]))
 				.map(drop)
