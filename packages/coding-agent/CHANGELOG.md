@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the TUI keeping every finished subagent's yields and task results in memory for the whole session
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

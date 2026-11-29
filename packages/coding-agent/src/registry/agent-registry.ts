@@ -45,6 +45,10 @@ export interface AgentRunLifecycle {
 
 /** Historical identity and telemetry that remain available after the live session is disposed. */
 export interface AgentHistorySummary {
+	/** The spawn's description, one line of at most 200 characters (never the task text), as the last run left it. */
+	description?: string;
+	/** The last run's newest output line that says something, as one plain-text line cut to 200 characters. */
+	outcome?: string;
 	agent?: string;
 	modelRole?: string;
 	resolvedModel?: string;

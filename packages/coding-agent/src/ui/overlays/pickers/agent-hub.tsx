@@ -82,6 +82,7 @@ import {
 	activitySummary,
 	activityTitle,
 	agentCurrent,
+	agentModelRole,
 	agentTask,
 	compareFrozenRanks,
 	type FrozenRank,
@@ -912,7 +913,7 @@ export function AgentHub<T extends AgentRecordLike>(
 		const metrics = metricsFor(ref, session);
 		const task = agentTask(ref, session);
 		const badges: NonNullable<TspPickerItem["badges"]>[number][] = [];
-		const role = session?.progress?.modelRole ?? ref.history?.modelRole;
+		const role = agentModelRole(ref, session);
 		if (role && props.getRoleInfo)
 			badges.push({ text: roleBadge(role, props.getRoleInfo(role)).text, title: "Model role" });
 		if (ref.kind === "advisor") badges.push({ text: "read-only", tone: "warning" });
@@ -1029,7 +1030,7 @@ export function AgentHub<T extends AgentRecordLike>(
 			if (model.fallback) value.push(span("fallback → ", "warning"));
 			value.push(span(model.text, "mono"));
 			if (model.level && model.levelColor) value.push(span(SEP, "dim"), span(model.level, model.levelColor));
-			const role = session?.progress?.modelRole ?? ref.history?.modelRole;
+			const role = agentModelRole(ref, session);
 			if (role && props.getRoleInfo) {
 				const badge = roleBadge(role, props.getRoleInfo(role));
 				value.push(span(SEP, "dim"), span(badge.text, badge.color));
@@ -1216,7 +1217,7 @@ export function AgentHub<T extends AgentRecordLike>(
 
 	const entryOf = (ref: T, at: number): HubEntry => {
 		const session = observed(ref.id);
-		const role = session?.progress?.modelRole ?? ref.history?.modelRole;
+		const role = agentModelRole(ref, session);
 		const task = agentTask(ref, session);
 		return {
 			id: ref.id,
@@ -1255,7 +1256,7 @@ export function AgentHub<T extends AgentRecordLike>(
 		const session = observed(ref.id);
 		const progress = session?.progress;
 		const metrics = metricsFor(ref, session);
-		const role = progress?.modelRole ?? ref.history?.modelRole;
+		const role = agentModelRole(ref, session);
 		const artifacts = ref.history;
 		return {
 			id: ref.id,
@@ -1287,7 +1288,7 @@ export function AgentHub<T extends AgentRecordLike>(
 
 	const activityLine = (row: AgentActivityRow): HubActivityLine => {
 		const ref = registry.get(row.agentId);
-		const role = observedById.get(row.agentId)?.progress?.modelRole ?? ref?.history?.modelRole;
+		const role = agentModelRole(ref, observedById.get(row.agentId));
 		return {
 			...recentActivityLine(row),
 			id: row.id,
