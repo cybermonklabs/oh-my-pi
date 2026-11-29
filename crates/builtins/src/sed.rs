@@ -11161,6 +11161,32 @@ mod tests {
 		}
 	}
 
+	/// GNU sed 4.9 reads nothing from `R /dev/stdin/`, `r /dev/stdin/` or
+	/// another descriptor's name followed by `/` or `/.`, which asks for its
+	/// file as a directory; such a name never reads standard input again from
+	/// its start. Input file `x` holding `1 2`, standard input a file holding
+	/// `A`; GNU's output.
+	#[tokio::test]
+	async fn r_reads_nothing_from_a_descriptor_named_as_a_directory() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("x"), "1\n2\n").unwrap();
+		for (script, expected) in [
+			(&["-e", "1R /dev/stdin", "-e", "2R /dev/stdin/"][..], "1\nA\n2\n"),
+			(&["-e", "1R /dev/stdin", "-e", "2R /dev/stdin/."], "1\nA\n2\n"),
+			(&["-e", "1R /dev/stdin", "-e", "2R /dev/stdin/./"], "1\nA\n2\n"),
+			(&["-e", "1R /dev/stdin/", "-e", "2R /dev/stdin"], "1\n2\nA\n"),
+			(&["-e", "2R /dev/fd/0/"], "1\n2\n"),
+			(&["-e", "2R /proc/self/fd/0/"], "1\n2\n"),
+			(&["-e", "1r /dev/stdin/"], "1\n2\n"),
+			(&["-e", "1r /dev/fd/0/."], "1\n2\n"),
+			(&["-e", "0r /dev/stdin/"], "1\n2\n"),
+		] {
+			let argv = [&["sed"][..], script, &["x"]].concat();
+			let (code, out, err) = crate::host::run_extra(&argv, "A\n", dir.path(), &[]).await;
+			assert_eq!((code, out.as_str(), err.as_str()), (0, expected, ""), "{script:?}");
+		}
+	}
+
 	/// GNU sed 4.9's answers, measured in C.UTF-8 and in C. With `I` glibc
 	/// checks a range against the upper case of its ends, in the locale's
 	/// rules, so `[Z-a]` runs backwards. In a UTF-8 locale a character is in
