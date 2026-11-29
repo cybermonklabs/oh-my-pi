@@ -31,6 +31,9 @@
 - `omp --help` now works without loading the native addon ([#20733](https://github.com/can1357/oh-my-pi/pull/20733) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
 - `/usage` now displays percentage-only Z.AI quotas as percentages rather than labeling them as credits used ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Fixed startup failures when multiple `omp` processes initialize the same database or another process is writing to an up-to-date database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- Worker subagents use less memory: the main thread keeps one copy of each equal message that a watched worker subagent's entries and message list both hold, instead of two ([#20831](https://github.com/can1357/oh-my-pi/pull/20831) by [@sjawhar](https://github.com/sjawhar))
+- Worker subagents use less memory once a released foreground job finishes: its run callbacks no longer keep that job's row and output mirror in the main thread's memory (completed background jobs keep their rows as before), and a progress update the job sends after its result arrived is ignored ([#20831](https://github.com/can1357/oh-my-pi/pull/20831) by [@sjawhar](https://github.com/sjawhar))
+- Worker subagents use less memory after a released foreground job ends: the worker drops its output once the main thread discards the job's row, after both the release and the job's end, instead of keeping it for 10 minutes; a job the main thread moves to the background first keeps its output, and a job id the main thread hands out again shows none of the earlier job's process or output ([#20831](https://github.com/can1357/oh-my-pi/pull/20831) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
