@@ -4933,17 +4933,18 @@ mod tests {
 		}
 	}
 
-	/// In a UTF-8 locale `[[:alpha:]]` holds thousands of characters, and the
+	/// A letter class of a UTF-8 locale holds thousands of characters, and the
 	/// engine compiles each copy a repeat makes in full, so the patterns of a
-	/// search get the Unicode letters only while they fit in
-	/// `UTF8_ALPHA_SIZE_LIMIT` together, and past it the ASCII class, as
-	/// before. The bound admits 42 copies, with `-i` or without: on the line
+	/// search get those classes only while they fit in
+	/// `UTF8_CLASSES_SIZE_LIMIT` together, and past it the engine's ASCII
+	/// classes, as before. The bound admits 42 copies of `[[:alpha:]]`, and
+	/// 42 of `[[:upper:]]` under `-i`, where it is `[[:alpha:]]`: on the line
 	/// `é` GNU grep 3.11 counts 1 with 42 copies and with 43, and this grep
-	/// counts 1 with 42 and 0 with 43, as the ASCII class does. A search past
-	/// the engine's own limit matches `a`, as in GNU grep. Regressed: it
-	/// exited 2, or matched only its own text and counted 0 with no message.
+	/// counts 1 with 42 and 0 with 43, as before. A search past the engine's
+	/// own limit matches `a`, as in GNU grep. Regressed: it exited 2, or
+	/// matched only its own text and counted 0 with no message.
 	#[tokio::test(flavor = "multi_thread")]
-	async fn repeated_letters_past_the_size_bound_are_ascii() {
+	async fn repeated_letter_classes_past_the_size_bound_are_ascii() {
 		let tree = tempfile::tempdir().unwrap();
 		std::fs::write(tree.path().join("classes"), "[[:alpha:]]\\{1,40\\}\n".repeat(100)).unwrap();
 		let mut failed = Vec::new();
@@ -4951,8 +4952,8 @@ mod tests {
 			// Just inside the bound, and just past it.
 			(&["-c", r"[[:alpha:]]\{1,42\}"][..], "é\n", (0, "1\n")),
 			(&["-c", r"[[:alpha:]]\{1,43\}"], "é\n", (1, "0\n")),
-			(&["-ci", r"[[:alpha:]]\{1,42\}"], "é\n", (0, "1\n")),
-			(&["-ci", r"[[:alpha:]]\{1,43\}"], "é\n", (1, "0\n")),
+			(&["-ci", r"[[:upper:]]\{1,42\}"], "é\n", (0, "1\n")),
+			(&["-ci", r"[[:upper:]]\{1,43\}"], "é\n", (1, "0\n")),
 			// Past the engine's limit, a BRE: the bounded build refuses the
 			// whole list at once.
 			(&["-c", r"[[:alpha:]]\{1,5000\}"], "a\n", (0, "1\n")),
@@ -4966,6 +4967,10 @@ mod tests {
 		] {
 			let (mut host, capture) = Host::for_test_async("grep", stdin, tree.path());
 			host.set_test_var("LC_ALL", "C.UTF-8");
+			if !crate::locale::ctype_is_utf8(&host) {
+				eprintln!("skipping: the C.UTF-8 locale is not installed");
+				return;
+			}
 			let code = run_parsed(args, &mut host).await;
 			let (out, err) = (capture.out(), capture.err());
 			if (code, out.as_str()) != expected {
