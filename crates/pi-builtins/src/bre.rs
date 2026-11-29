@@ -92,6 +92,11 @@ pub(crate) enum EscapeInterval {
 		/// branch there: in C.UTF-8 `grep -n 'x*\B\`\{,2\}y'` selects `{,2}y`
 		/// and not `ay`, where in C it selects `ay` and not `{,2}y`.
 		words_anywhere: bool,
+		/// Under `-x` GNU grep runs the pattern between `^` and `$`: an anchor
+		/// comes before every escape and one after every branch, so that
+		/// `grep -nx 'x*\`\{,2\}y\|[^q]q'` in C.UTF-8 selects the line `|q` and
+		/// not `{,2}y`.
+		whole_line: bool,
 	},
 	/// As GNU grep reads a pattern list that holds a back-reference, where
 	/// the release before G7 had no reading to keep (it selected no line `aa`
@@ -111,6 +116,11 @@ pub(crate) enum EscapeInterval {
 	BackReference {
 		/// As for [`EscapeInterval::Both`].
 		words_anywhere: bool,
+		/// As for [`EscapeInterval::Both`]: under `-x` an anchor comes before
+		/// every `` \` ``, unless a back-reference precedes it, which makes GNU
+		/// grep read the escape as if no anchor came before. `\'` is at the end
+		/// of the line, which that anchor does not keep it from matching.
+		whole_line: bool,
 	},
 }
 
@@ -326,10 +336,16 @@ pub(crate) fn bre_to_ere(
 	let mut after_anchor = false;
 	let mut run_after_atom = false;
 	// Whether `^`, `` \` `` or `\'` anchors earlier in the current branch,
-	// whether a word assertion does, and both for each open group as they
-	// were where it opened.
+	// whether a word assertion does, whether the anchor GNU grep runs a
+	// pattern between under `-x` still comes before, and all three for each
+	// open group as they were where it opened. That anchor is there at the
+	// start of every branch of grep's list with a back-reference
+	// (`line_start`), until a back-reference comes.
+	let line_start =
+		matches!(escape_interval, EscapeInterval::BackReference { whole_line: true, .. });
 	let mut branch_anchored = false;
 	let mut branch_word = false;
+	let mut line_anchored = line_start;
 	let mut group_anchored = Vec::new();
 	// The groups opened so far, the number of each one open, and which of
 	// groups 1 to 9 are closed. As glibc, a back-reference names only a group
@@ -373,7 +389,7 @@ pub(crate) fn bre_to_ere(
 					groups += 1;
 					open_groups.push(groups);
 					alternatives.push((closed_groups, 0));
-					group_anchored.push((branch_anchored, branch_word));
+					group_anchored.push((branch_anchored, branch_word, line_anchored));
 					group_starts.push(token_start);
 					has_atom = false;
 					anchored = false;
@@ -426,8 +442,8 @@ pub(crate) fn bre_to_ere(
 						*finished |= closed_groups;
 						closed_groups = *before;
 					}
-					(branch_anchored, branch_word) =
-						group_anchored.last().copied().unwrap_or((false, false));
+					(branch_anchored, branch_word, line_anchored) =
+						group_anchored.last().copied().unwrap_or((false, false, line_start));
 					has_atom = false;
 					anchored = false;
 				},
@@ -526,6 +542,7 @@ pub(crate) fn bre_to_ere(
 					// which `-e '^x*\`*y' -e '\(a\)\1'` does not.
 					branch_anchored = false;
 					branch_word = false;
+					line_anchored = false;
 				},
 				// A word assertion is no atom: a caret after it is text, as a
 				// caret anchors only at a branch start. Right before a
@@ -584,12 +601,34 @@ pub(crate) fn bre_to_ere(
 						has_atom = true;
 						after_anchor = false;
 					} else if after_atom
-						&& readings_conflict(&chars, escape_interval, branch_anchored, branch_word)
+						&& readings_conflict(
+							&chars,
+							escape_interval,
+							branch_anchored,
+							branch_word,
+							line_anchored && next == '`',
+						)
 					{
 						result.push_str(NO_MATCH);
 						skip_anchors(&mut chars);
 						bre_operators(&mut chars);
 						has_atom = true;
+						after_anchor = false;
+					} else if after_atom
+						&& line_anchored
+						&& next == '`'
+						&& operators_may_match_nothing(&chars)
+					{
+						// Under `-x` GNU grep selects a line only where both
+						// readings match all of it. The operators read as text match
+						// it only where they repeat nothing, so the escape is the
+						// anchor alone and they are dropped: `x*\`*\{,2\}y` selects
+						// the line y and not the line *y.
+						result.push_str(anchor);
+						bre_operators(&mut chars);
+						has_atom = false;
+						anchored = true;
+						branch_anchored = true;
 						after_anchor = false;
 					} else if !matches!(escape_interval, EscapeInterval::BackReference { .. })
 						&& repetition_follows(&chars)
@@ -1006,40 +1045,65 @@ fn bre_operators(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option
 /// where the escape stays an anchor whatever the operator repeats, and
 /// before operators that repeat the anchor at least once. Elsewhere
 /// ([`EscapeInterval::Both`]) only an interval without a least count reads
-/// as text: another operator keeps the escaped character.
+/// as text: another operator keeps the escaped character. `at_line_start`
+/// says that `` \` `` comes after the anchor GNU grep runs a pattern
+/// between under `-x`, which in the list with a back-reference makes the
+/// readings conflict unless the operators, read as text, can match the empty
+/// text ([`operators_may_match_nothing`]).
 fn readings_conflict(
 	chars: &std::iter::Peekable<std::str::Chars<'_>>,
 	escape_interval: EscapeInterval,
 	anchored: bool,
 	word: bool,
+	at_line_start: bool,
 ) -> bool {
 	match escape_interval {
-		EscapeInterval::Both { words_anywhere } => {
+		EscapeInterval::Both { words_anywhere, whole_line } => {
 			let mut rest = chars.clone();
 			let run = skip_run(&mut rest, true);
 			if !interval_without_least_follows(&rest) {
 				return false;
 			}
 			if !run {
-				return anchored || (word && !words_anywhere);
+				return anchored || whole_line || (word && !words_anywhere);
 			}
 			// An anchor between the escape and the interval is the one the
 			// interval repeats, so the escape is an anchor before it: the
 			// readings cannot both match a line where something must follow
 			// the operators.
 			bre_operators(&mut rest);
-			!ends_branch(&rest)
+			whole_line || !ends_branch(&rest)
 		},
-		EscapeInterval::BackReference { words_anywhere } => {
+		EscapeInterval::BackReference { words_anywhere, .. } => {
 			let anchored = anchored || (word && !words_anywhere);
 			let mut rest = chars.clone();
 			let run = rest.next().is_some_and(|c| starts_anchor(c, &rest));
 			let mut rest = chars.clone();
 			skip_anchors(&mut rest);
-			bre_operators(&mut rest).is_some_and(|at_least_once| run || anchored || at_least_once)
+			bre_operators(&mut rest).is_some_and(|at_least_once| {
+				let text_needs_chars = at_line_start && !operators_may_match_nothing(chars);
+				run || anchored || at_least_once || text_needs_chars
+			})
 		},
 		EscapeInterval::Repeated | EscapeInterval::Text => false,
 	}
+}
+
+/// Whether the operators at `chars`, read as text after `` \` `` or `\'`
+/// in grep's list with a back-reference, can match the empty text: the first
+/// is the one character `*`, `\?` or `\+`, and an operator after it repeats
+/// it no time (`*`, `\?`, an interval with a least count of 0). An interval
+/// is the text `{,2}` or `{1}`, which an operator after it cannot repeat
+/// away: so `x*\`*\{,2\}y` matches the line y under `-x` as GNU grep reads
+/// it, and `x*\`*\+y` and `x*\`\{,2\}y` match none.
+fn operators_may_match_nothing(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+	let mut rest = chars.clone();
+	let one_character = match rest.next() {
+		Some('*') => true,
+		Some('\\') => matches!(rest.next(), Some('?' | '+')),
+		_ => false,
+	};
+	one_character && bre_operators(&mut rest).is_some_and(|at_least_once| !at_least_once)
 }
 
 /// What the engines read as matching nothing: a word edge that is none.
@@ -1234,7 +1298,8 @@ pub(crate) fn check_brackets(pattern: &str, ignore_case: bool) -> Result<(), Bre
 
 /// How GNU grep reads an operator after `` \` `` or `\'` in a pattern of
 /// `patterns`, BREs or EREs (see [`EscapeInterval`]), in a UTF-8 locale
-/// (`utf8`) or not and under `-w` (`word`) or not. Measured on GNU grep 3.11
+/// (`utf8`) or not, under `-w` (`word`) or not and under `-x` (`whole_line`)
+/// or not. Measured on GNU grep 3.11
 /// as uid 1000: where a pattern of the list holds a back-reference, every
 /// operator after either escape reads as [`EscapeInterval::BackReference`]
 /// says. Elsewhere an interval without a least count right after an atom
@@ -1247,7 +1312,12 @@ pub(crate) fn check_brackets(pattern: &str, ignore_case: bool) -> Result<(), Bre
 /// `grep -c 'x\`\{,2\}y\|[^q]q'` counts no line `xy`, and with
 /// `[[:digit:]]`, `[q]`, `.`, `-i` or `-x` in its place it counts one.
 #[cfg(feature = "util.grep")]
-pub(crate) fn grep_escape_interval(patterns: &[String], utf8: bool, word: bool) -> EscapeInterval {
+pub(crate) fn grep_escape_interval(
+	patterns: &[String],
+	utf8: bool,
+	word: bool,
+	whole_line: bool,
+) -> EscapeInterval {
 	let (mut back_reference, mut text) = (false, utf8 && word);
 	for pattern in patterns {
 		let mut chars = pattern.chars().peekable();
@@ -1273,9 +1343,9 @@ pub(crate) fn grep_escape_interval(patterns: &[String], utf8: bool, word: bool) 
 		}
 	}
 	if back_reference {
-		EscapeInterval::BackReference { words_anywhere: utf8 }
+		EscapeInterval::BackReference { words_anywhere: utf8, whole_line }
 	} else if text {
-		EscapeInterval::Both { words_anywhere: utf8 }
+		EscapeInterval::Both { words_anywhere: utf8, whole_line }
 	} else {
 		EscapeInterval::Repeated
 	}
@@ -2655,6 +2725,31 @@ mod tests {
 			// the `}` the first one leaves as text, and grep no longer exits 2.
 			(&[b"-c", br"\(x*\)\1\'*\{,2\}y"], b"y\n", NONE, BOTH),
 			(&[b"-n", br"\(x*\)\1\`\{,2\}\{,2\}y"], b"y\n{,2}y\n{,2}{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			// Under `-x` GNU grep runs the pattern between `^` and `$`, so the
+			// escape and its interval come after an anchor; where it checks the
+			// text reading too (C.UTF-8, for `[^q]` and `\B`) no line matches both
+			// readings. In C it reads the anchor repeated alone, which the whole
+			// line must match. The C rows are guards: they pass without the fix
+			// that added them.
+			(&[br"-nx", br"x*\`\{,2\}y\|[^q]q"], b"y\n{,2}y\nxy\n|q\n", (0, b"1:y\n3:xy\n4:|q\n"), &["C"]),
+			(&[br"-nx", br"x*\`\{,2\}y\|[^q]q"], b"y\n{,2}y\nxy\n|q\n", (0, b"4:|q\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"x*\`\B\{,2\}"], b"{,2}\n\ny\n", (0, b"2:\n"), &["C"]),
+			(&[br"-nx", br"x*\`\B\{,2\}"], b"{,2}\n\ny\n", (1, b""), &["C.UTF-8"]),
+			// The same in grep's list with a back-reference: `` \` `` after an
+			// atom is an anchor before the pattern's operators, whatever the
+			// branch, so that where they read as text that cannot be empty no
+			// line matches both readings, and where it can be, `*\{,2\}`, only
+			// the lines the anchor alone matches do: the line y, and not *y. A
+			// back-reference before the escape makes GNU grep read it as if no
+			// anchor came before, and `\'` ends the line that anchor comes
+			// before. The `\'` row and the `\1` row are guards: they pass
+			// without the fix that added them.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"foo\|x*\`\{,2\}y", br"-e", br"\(a\)\1"], b"foo\ny\n{,2}y\nxy\n", (0, b"1:foo\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\nxy\n", (0, b"1:y\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*\{,2\}", br"-e", br"\(a\)\1"], b"y\n\n*\n", (0, b"2:\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\'\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (1, b""), BOTH),
+			(&[br"-nx", br"\(x*\)\1\`\{,2\}y"], b"y\n{,2}y\nxy\n", (0, b"2:{,2}y\n"), BOTH),
 		];
 		assert_rows("grep", rows).await;
 	}
