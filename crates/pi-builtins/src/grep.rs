@@ -897,8 +897,9 @@ struct PatternReading {
 	/// In a UTF-8 locale, the first of the 128 private-use characters that
 	/// stand in the text for the bytes 0x80 to 0xFF where a pattern holds one
 	/// that is not UTF-8: a block no pattern holds a character of. `None`
-	/// where the patterns hold a character of every such block; their bytes
-	/// are then read as U+FFFD.
+	/// where the patterns hold a character of every such block, and where the
+	/// pattern is read as S reads it (`lossy`); their bytes are then read as
+	/// U+FFFD.
 	stand_ins:   Option<u32>,
 	/// `-i`.
 	ignore_case: bool,
@@ -913,9 +914,12 @@ struct PatternReading {
 }
 
 impl PatternReading {
+	/// `lossy` reads each byte that is not UTF-8 as U+FFFD, as S does, so no
+	/// stand-in is chosen for it.
 	fn new(
 		patterns: &[Vec<u8>],
 		utf8: bool,
+		lossy: bool,
 		ignore_case: bool,
 		turkic: bool,
 		codepoint: bool,
@@ -928,7 +932,7 @@ impl PatternReading {
 			})
 		};
 		// The blocks of the private-use planes 15 and 16, from the top.
-		let stand_ins = if utf8 {
+		let stand_ins = if utf8 && !lossy {
 			(0..0x400).map(|block| 0x10_FF80 - 0x80 * block).find(|&base| !held(base))
 		} else {
 			None
@@ -2722,22 +2726,21 @@ fn build_matcher(
 
 	// In a byte locale that GNU grep orders by a collation table (not C or
 	// POSIX) a range with an end that is a byte reads as S reads it: the
-	// pattern is text, each byte that is not UTF-8 is U+FFFD, and the engine
-	// reads the range as written and folds case; GNU orders such an end by
-	// the locale's collation. Turkish case rules are asked for only where `-i`
-	// folds case in a UTF-8 locale, `ı` being a case of `I` alone there.
+	// pattern is text, each byte that is not UTF-8 is U+FFFD (`lossy`), and the
+	// engine reads the range as written and folds case; GNU orders such an end
+	// by the locale's collation. Case is read as in the byte locale: Turkish
+	// case rules are asked for only where `-i` folds case in a UTF-8 locale,
+	// `ı` being a case of `I` alone there.
 	let codepoint = crate::locale::collation_is_codepoint(host);
 	let byte_locale = !utf8;
 	let utf8 =
 		utf8 || (mode != MatchMode::Fixed && !codepoint && holds_range_with_byte_end(patterns));
-	let turkic = utf8 && ignore_case && crate::locale::ctype_is_turkic(host);
+	let turkic = !byte_locale && utf8 && ignore_case && crate::locale::ctype_is_turkic(host);
 	// The translators read text: outside a UTF-8 locale (the C locale) each
 	// byte is a character, as GNU grep reads it, and in a UTF-8 one a byte that
 	// is not UTF-8 stands in as a character no pattern holds.
-	let mut reading = PatternReading::new(patterns, utf8, ignore_case, turkic, codepoint);
-	if byte_locale && utf8 {
-		reading.stand_ins = None;
-	}
+	let reading =
+		PatternReading::new(patterns, utf8, byte_locale && utf8, ignore_case, turkic, codepoint);
 	let texts: Vec<String> = patterns.iter().map(|pattern| reading.text(pattern)).collect();
 	// Under `-i` a range with an end outside ASCII is left to the engine, as S
 	// reads it, where GNU orders by a collation table; a byte outside UTF-8 in
@@ -6544,6 +6547,44 @@ mod tests {
 			let (code, out, _) = crate::host::run_extra_bytes(&argv, b"\xc3\n", Path::new("/"), &vars).await;
 			assert_eq!((code, out.as_slice()), (0, &b"1\n"[..]), "LC_ALL={locale}");
 		}
+	}
+
+	/// In tr_TR.ISO-8859-9, a byte locale with Turkish case rules, a pattern
+	/// with a range that has a byte as an end reads its case as a byte locale
+	/// does and only the range as S does: `printf 'Ia\n' | grep -ic
+	/// 'i[a-\xff]'` counts 1, as S does. GNU grep refuses such a range there,
+	/// with exit 2. Regressed: the locale was asked for Turkish case rules once
+	/// the range had turned the reading into a UTF-8 one, and `i` then took `İ`
+	/// for its upper case and did not match `I`. The row runs where the system
+	/// loads the locale with those rules, and a test host takes the process's
+	/// `LOCPATH`.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_byte_locale_with_turkish_case_rules_reads_case_as_a_byte_locale_does() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let locale = "tr_TR.ISO-8859-9";
+		let mut vars = vec![("LC_ALL", locale)];
+		let locpath = std::env::var("LOCPATH").ok();
+		if let Some(locpath) = &locpath {
+			vars.push(("LOCPATH", locpath.as_str()));
+		}
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		for (key, value) in &vars {
+			probe.set_test_var(key, value);
+		}
+		let set = matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set);
+		if !set || !crate::locale::ctype_is_turkic(&probe) {
+			eprintln!("skipping: the {locale} locale is not installed, or has no Turkish case rules here");
+			return;
+		}
+		let argv = [OsStr::new("grep"), OsStr::new("-ic"), OsStr::from_bytes(b"i[a-\xff]")];
+		let (code, out, _) = crate::host::run_extra_bytes(&argv, b"Ia\n", Path::new("/"), &vars).await;
+		assert_eq!(
+			(code, out.as_slice()),
+			(0, &b"1\n"[..]),
+			"LC_ALL={locale} grep -ic 'i[a-\\xff]' on \"Ia\""
+		);
 	}
 
 	#[test]

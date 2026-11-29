@@ -1282,15 +1282,16 @@ fn df_grouping(line: &str) -> Option<char> {
 ))]
 #[tokio::test]
 async fn the_utilities_honour_a_locale_only_the_shell_exports() {
-	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = utility_locales(dir.path()) else { return };
 	// The premise is that this process finds no locale of its own, so that
 	// only the shell's `LOCPATH` reaches one. This process's environment cannot
-	// be changed safely here, so a process with `LOCPATH` set skips the test.
+	// be changed safely here, so a process with `LOCPATH` set skips the test,
+	// before any locale is built.
 	if std::env::var_os("LOCPATH").is_some() {
 		eprintln!("skipping: this process has LOCPATH set, and the locales are found through the shell's LOCPATH alone");
 		return;
 	}
+	let dir = tempfile::tempdir().unwrap();
+	let Some(locales) = utility_locales(dir.path()) else { return };
 	let script = format!(
 		"{CLEAN_LOCALE}\nexport LOCPATH='{}'\n( export LC_ALL=de_XX.UTF-8\n  printf '1,9\\n1,10\\n' | sort -sn\n  du -h \
 		 --apparent-size f1536\n  df -B \"'1\" --output=size . | tail -n 1 )\n( export LC_ALL=en_XX.UTF-8 \
