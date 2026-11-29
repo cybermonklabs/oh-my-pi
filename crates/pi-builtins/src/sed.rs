@@ -11862,6 +11862,77 @@ mod tests {
 		assert!(failed.is_empty(), "{failed:#?}");
 	}
 
+	/// In a BRE glibc refuses a `*` or `\{` right after a repetition operator
+	/// (`Invalid preceding regular expression`), and GNU sed 4.9 exits 1
+	/// before it reads a line, whatever the line: `a**`, `a\?*`, `a*\{2\}`,
+	/// `\(ab\)\{2\}*`, with a numeric escape or a character that is not ASCII
+	/// before the pair as well. It accepts a `\?` or a `\+` after one, a group
+	/// repeated again, a `*` where nothing precedes it, and each of these in an
+	/// ERE; those rows were right and stay so. Regressed: the builtin read the
+	/// pair as two repeats and substituted.
+	#[test]
+	fn a_star_or_interval_after_a_repetition_is_refused_in_a_bre() {
+		let mut failed = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			for (args, stdin, expected) in [
+				(&[r"s/a**/X/g"][..], "abc\n", (1, "")),
+				(&[r"s/a\?*/X/g"], "abc\n", (1, "")),
+				(&[r"s/a\+*/X/g"], "abc\n", (1, "")),
+				(&[r"s/a*\{2\}/X/g"], "abc\n", (1, "")),
+				(&[r"s/a\{1\}*/X/g"], "abc\n", (1, "")),
+				(&[r"s/a\{1\}\{2\}/X/g"], "abc\n", (1, "")),
+				(&[r"s/a\?\{2\}/X/g"], "abc\n", (1, "")),
+				(&[r"s/a\{,2\}*/X/g"], "abc\n", (1, "")),
+				(&[r"s/a\{0\}*/X/g"], "abc\n", (1, "")),
+				(&[r"s/a***/X/g"], "abc\n", (1, "")),
+				(&[r"s/a\?\?*/X/g"], "abc\n", (1, "")),
+				(&[r"s/\(ab\)*\{2\}/X/g"], "abc\n", (1, "")),
+				(&[r"s/\(ab\)\{2\}*/X/g"], "abc\n", (1, "")),
+				(&[r"s/\(a\|b\)**/X/g"], "abc\n", (1, "")),
+				(&[r"s/a*\|b**/X/g"], "abc\n", (1, "")),
+				(&[r"s/.**/X/g"], "abc\n", (1, "")),
+				(&[r"s/[a]**/X/g"], "abc\n", (1, "")),
+				(&[r"s/\.**/X/g"], "abc\n", (1, "")),
+				(&[r"s/^a**/X/g"], "abc\n", (1, "")),
+				(&[r"s/a**$/X/g"], "abc\n", (1, "")),
+				(&[r"s/\xe9\?*/X/g"], "\u{9577}\n", (1, "")),
+				(&[r"s/\x41\?*/X/g"], "caf\u{e9}\n", (1, "")),
+				(&[r"s/\xe9**/X/g"], "\u{9577}\n", (1, "")),
+				(&["s/\u{e9}\\?*/X/g"], "\u{9577}\n", (1, "")),
+				// Guards: right at the commit before the fix.
+				(&[r"s/a*\?/X/g"], "abc\n", (0, "XbXcX\n")),
+				(&[r"s/a*\+/X/g"], "abc\n", (0, "XbXcX\n")),
+				(&[r"s/a\?\?/X/g"], "abc\n", (0, "XbXcX\n")),
+				(&[r"s/a\?\+/X/g"], "abc\n", (0, "XbXcX\n")),
+				(&[r"s/a\+\+/X/g"], "abc\n", (0, "Xbc\n")),
+				(&[r"s/\(a*\)*/X/g"], "abc\n", (0, "XbXcX\n")),
+				(&[r"s/\(a\?\)*/X/g"], "abc\n", (0, "XbXcX\n")),
+				(&[r"s/^**/X/g"], "abc\n", (0, "Xabc\n")),
+				(&[r"s/^*/X/g"], "abc\n", (0, "abc\n")),
+				(&[r"s/\(^*\)/X/g"], "abc\n", (0, "abc\n")),
+				(&[r"s/*a/X/g"], "abc\n", (0, "abc\n")),
+				(&[r"s/a\|*b/X/g"], "abc\n", (0, "Xbc\n")),
+				(&[r"s/\(*\)/X/g"], "abc\n", (0, "abc\n")),
+				(&[r"s/a\**/X/g"], "abc\n", (0, "Xbc\n")),
+				(&[r"s/a\{1,2\}\*/X/g"], "abc\n", (0, "abc\n")),
+				(&["-E", "s/a**/X/g"], "abc\n", (0, "XbXcX\n")),
+				(&["-E", "s/a+*/X/g"], "abc\n", (0, "XbXcX\n")),
+				(&["-E", "s/a?*/X/g"], "abc\n", (0, "XbXcX\n")),
+				(&["-E", "s/a{2}*/X/g"], "abc\n", (0, "XaXbXcX\n")),
+				(&["-E", "s/(a*)*/X/g"], "abc\n", (0, "XbXcX\n")),
+			] {
+				let (mut host, capture) = Host::for_test("sed", stdin, "/");
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(args) }.run(&mut host);
+				let out = capture.out();
+				if (status, out.as_str()) != expected {
+					failed.push(format!("{locale} {args:?} on {stdin:?}: {status}, {out:?} for {expected:?}"));
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
 	#[test]
 	fn builtin_edits_relative_path_in_place() {
 		let dir = tempfile::tempdir().unwrap();
