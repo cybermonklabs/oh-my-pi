@@ -12070,22 +12070,98 @@ mod tests {
 	fn w_files_close_in_reverse_open_order() {
 		// GNU sed 4.9 closes its `w` files in the reverse of the order it
 		// opened them, so when two names of one file write it, the first
-		// opened writes it last. Input `1 2 3`, or `1 2` and `3` as two files
-		// under `-s`; `d/o` after the run.
+		// opened writes it last. A name that writes more than one block (the
+		// file's `st_blksize`, at most 8 KiB) has written those blocks before
+		// then, and the other name's close writes over its start. Input
+		// `1 2 3`, or `1 2` and `3` as two files under `-s`, or `big` (999
+		// lines `aaaa`, then `ZZZZ`: 5,000 bytes); `d/o` after the run.
+		let big = format!("{}ZZZZ\n", "aaaa\n".repeat(999));
+		// Of `big`'s 5,000 bytes, `./d/o` has written one block (a new file's
+		// `st_blksize`, at most 8 KiB, or 4096; 4096 on most filesystems) when
+		// `d/o` closes and writes `ZZZZ` over its start; then `./d/o` writes
+		// the rest. Where the block holds all of `big`, `./d/o` writes it whole
+		// over `d/o`'s line.
+		let probe = tempfile::tempfile().unwrap();
+		let blksize = pi_vfs::Metadata::from_file(&probe).unwrap().blksize().filter(|&size| size > 0);
+		let block = blksize.map_or(4096, |size| size.min(8192));
+		let big_written = if block < u64::try_from(big.len()).unwrap() {
+			format!("ZZZZ\n{}ZZZZ\n", "aaaa\n".repeat(998))
+		} else {
+			big.clone()
+		};
 		for (args, written) in [
 			(&["-n", "-e", "2w ./d/o", "-e", "w d/o"][..], "2\n2\n3\n"),
 			(&["-n", "-e", "1w ./d/o", "-e", "3w d/o"], "1\n"),
 			(&["-s", "-n", "-e", "w ./d/o", "-e", "$w d/o", "in1", "in2"], "1\n2\n3\n"),
+			(&["-n", "-e", "w ./d/o", "-e", "$w d/o", "big"], big_written.as_str()),
 		] {
 			let dir = tempfile::tempdir().unwrap();
 			std::fs::create_dir(dir.path().join("d")).unwrap();
 			std::fs::write(dir.path().join("in1"), "1\n2\n").unwrap();
 			std::fs::write(dir.path().join("in2"), "3\n").unwrap();
+			std::fs::write(dir.path().join("big"), &big).unwrap();
 			let (code, capture) = crate::host::run_util::<Sed>(args, "1\n2\n3\n", dir.path());
 			assert_eq!((code, capture.err().as_str()), (0, ""), "{args:?}");
 			let file = std::fs::read_to_string(dir.path().join("d/o")).unwrap();
 			assert_eq!(file, written, "{args:?}");
 		}
+	}
+
+	/// GNU sed 4.9 closes every `w` file when closing one fails, so it fails
+	/// (exit 4) with `out` holding both lines. The backward branch matters:
+	/// without it, a writer left open is still written when the script is
+	/// dropped. (The builtin's status for the failed write is its own.)
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn w_files_all_close_when_one_fails() {
+		let dir = tempfile::tempdir().unwrap();
+		let args = ["-n", "-e", ":a", "-e", "w out", "-e", "w /dev/full", "-e", "/x/ba"];
+		let (code, capture) = crate::host::run_util::<Sed>(&args, "1\n2\n", dir.path());
+		assert_ne!(code, 0, "{}", capture.err());
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "1\n2\n");
+	}
+
+	/// GNU sed 4.9 writes its `w` files when it stops on an error: `w out` takes
+	/// the line, then `s//x/` fails (exit 1; the builtin's status is its own).
+	/// `in9` is one 9,000-byte line with no newline; `abc` comes on stdin.
+	#[test]
+	fn w_files_are_written_when_sed_stops_on_an_error() {
+		let in9 = format!("{:>9000}", "x");
+		for (args, stdin, written) in [
+			(&["-n", "-e", "w out", "-e", "s//x/", "in9"][..], "", in9.as_str()),
+			(&["-n", "-e", "w out", "-e", "s//x/"], "abc\n", "abc\n"),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join("in9"), &in9).unwrap();
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			assert_ne!(code, 0, "{args:?}: {}", capture.err());
+			let out = std::fs::read_to_string(dir.path().join("out")).unwrap();
+			assert_eq!(out.len(), written.len(), "{args:?}");
+			assert_eq!(out, written, "{args:?}");
+		}
+	}
+
+	/// A closed reader kills GNU sed 4.9 with SIGPIPE before it writes its `w`
+	/// files: `{ sleep 0.3; seq 2000; } | sed -n -e '1w out' -e p | true`
+	/// leaves `out` empty, and nothing writes it later: here, the next `sed`
+	/// on the same thread.
+	#[cfg(unix)]
+	#[test]
+	fn w_files_stay_unwritten_when_a_closed_reader_stops_sed() {
+		use crate::openfile::OpenFile;
+
+		let dir = tempfile::tempdir().unwrap();
+		let input: String = (1..=2000).map(|n| format!("{n}\n")).collect();
+		let (mut host, capture) = crate::host::Host::for_test("sed", input, dir.path());
+		let (reader, writer) = std::io::pipe().unwrap();
+		drop(reader);
+		host.set_test_stdout(OpenFile::from(writer));
+		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-n", "-e", "1w out", "-e", "p"]).unwrap();
+		let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+		assert_eq!((code, capture.err().as_str()), (crate::host::SIGPIPE_EXIT_CODE, ""));
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+		crate::host::run_util::<Sed>(&["p"], "x\n", dir.path());
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
 	}
 
 	#[test]
