@@ -11969,6 +11969,106 @@ mod tests {
 		}
 	}
 
+	/// GNU sed 4.9's answers, measured in locales made with `localedef`. Outside
+	/// C and C.UTF-8 GNU reads a range under `I` by the locale's collation
+	/// order, where in them it reads it by the code points of its ends in upper
+	/// case: `s/[a-_]/X/I` is refused as an invalid range end in az_IR.UTF-8,
+	/// de_DE.UTF-8, en_US.UTF-8 and de_DE.ISO-8859-1, and in the UTF-8 ones `ı`
+	/// is no member of `[!-~]`. The release reads such a range as the engine
+	/// does, which gives these answers; it differs where the collation accepts
+	/// a range the engine refuses (`[a-A]`). Each runs where the system loads
+	/// the locale, and a test host takes the process's `LOCPATH`. Regressed: a
+	/// range was read by the code points of its ends in upper case in every
+	/// locale.
+	#[cfg(unix)]
+	#[test]
+	fn a_range_under_the_i_flag_is_read_as_the_engine_reads_it_outside_code_point_order() {
+		let locpath = std::env::var("LOCPATH").ok();
+		for (locale, utf8) in [
+			("az_IR.UTF-8", true),
+			("de_DE.UTF-8", true),
+			("en_US.UTF-8", true),
+			("de_DE.ISO-8859-1", false),
+		] {
+			let host_in = |stdin: &str| {
+				let (mut host, capture) = Host::for_test("sed", stdin.as_bytes().to_vec(), "/");
+				host.set_test_var("LC_ALL", locale);
+				if let Some(locpath) = &locpath {
+					host.set_test_var("LOCPATH", locpath);
+				}
+				(host, capture)
+			};
+			let (probe, _) = host_in("");
+			if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set)
+			{
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (args, stdin, expected) in [
+				(&["s/[a-_]/X/I"][..], "a\n", (1, "")),
+				(&["-E", "s/[^a-_]/X/I"], "a\n", (1, "")),
+				(&["s/[c-_]/X/I"], "d\n", (1, "")),
+				(&["-n", r"/[a-\u]/I{s//X/;p}"], "a\nu\nau\n", (1, "")),
+				(&["s/[\\u0061-_]/X/I"], "a\n", (1, "")),
+				(&["-E", "s/[Z-\\U]/X/I"], "a\n", (1, "")),
+				(&["s/[\\u0061-z]/X/I"], "_\n[\n", (0, "_\n[\n")),
+				(&["s/[!-~]/x/I"], "\u{131}\n", (0, "\u{131}\n")),
+			] {
+				if !utf8 && stdin == "\u{131}\n" {
+					continue;
+				}
+				let (mut host, capture) = host_in(stdin);
+				let mut argv = vec!["sed".into()];
+				argv.extend(args.iter().map(|arg| (*arg).into()));
+				let argv = Sed::rewrite_argv(argv).unwrap();
+				let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+				let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+				assert_eq!(
+					(code, capture.out().as_str()),
+					expected,
+					"LC_ALL={locale} sed {args:?} on {stdin:?}: {}",
+					capture.err()
+				);
+			}
+		}
+	}
+
+	/// GNU sed 4.9 stays in the C locale where its environment names a locale
+	/// the system cannot load, and reads a range by code point there: `a` is
+	/// left by `s/[a-_]/X/I` and by `s/[a-A]/X/I`, and `_` is replaced by
+	/// `s/[\u0061-_]/X/`. Regressed: such a name read as a locale with a
+	/// collation table, where a range is read as the engine does and each of
+	/// these is refused as an invalid range end. The rows run where libc can
+	/// be asked whether the name loads.
+	#[cfg(unix)]
+	#[test]
+	fn a_locale_the_system_cannot_load_reads_a_range_by_code_point() {
+		for (args, stdin, expected) in [
+			(&["s/[a-_]/X/I"][..], "a\n", "a\n"),
+			(&["s/[a-A]/X/I"], "a\n", "a\n"),
+			(&["s/[\\u0061-_]/X/"], "_\n", "X\n"),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin.as_bytes().to_vec(), "/");
+			host.set_test_var("LC_ALL", "xx_YY.UTF-8");
+			if !matches!(crate::locale::shell_locale_initialises(&host), crate::locale::ShellLocale::C)
+			{
+				eprintln!("skipping: libc cannot be asked whether the locale loads");
+				return;
+			}
+			let mut argv = vec!["sed".into()];
+			argv.extend(args.iter().map(|arg| (*arg).into()));
+			let argv = Sed::rewrite_argv(argv).unwrap();
+			let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+			let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+			assert_eq!(
+				(code, capture.out().as_str()),
+				(0, expected),
+				"LC_ALL=xx_YY.UTF-8 sed {args:?} on {stdin:?}: {}",
+				capture.err()
+			);
+		}
+	}
+
 	#[test]
 	fn a_hash_after_a_command_starts_a_comment() {
 		// As in GNU sed 4.9, a `#` after a `;` starts a comment, and a label
