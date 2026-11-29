@@ -104,7 +104,7 @@ export interface VisitEntriesFromFileStreamOptions {
 	shouldContinue?: () => boolean;
 	/** Stop after this many valid or malformed JSONL records have been consumed. */
 	maxRecords?: number;
-	/** Read at most this many bytes from the file's current prefix. */
+	/** Read at most this many bytes from the file's current prefix, or from `chunks` where it is given. */
 	maxBytes?: number;
 	/** Yield to the macrotask queue after this many bytes have been consumed. */
 	yieldEveryBytes?: number;
@@ -115,8 +115,9 @@ export interface VisitEntriesFromFileStreamOptions {
 	/** Rethrow missing source instead of visiting nothing (fork backstop). */
 	throwIfMissing?: boolean;
 	/**
-	 * Called with each stream chunk's byte length as it is consumed. Lets
-	 * callers derive the exact snapshot size without re-stating the file.
+	 * Called with each stream chunk's byte length as it is consumed: of the
+	 * file, or of `chunks` where it is given. Lets callers derive the exact
+	 * snapshot size without re-stating the file.
 	 */
 	onBytesConsumed?: (bytes: number) => void;
 	/**
@@ -125,6 +126,8 @@ export interface VisitEntriesFromFileStreamOptions {
 	 * the file at `filePath` is streamed.
 	 */
 	storage?: SessionStorage;
+	/** The transcript's bytes, e.g. a decompressed archive, read instead of `filePath`. */
+	chunks?: AsyncIterable<Uint8Array>;
 }
 
 /** Controls how a missing session file is handled. */
@@ -444,7 +447,9 @@ export async function visitEntriesFromFileStream(
 		// delivering its bytes (macOS) or ignores the bound and streams the whole
 		// file (Windows).
 		let unread = maxBytes;
-		const chunks = options.storage ? transcriptByteChunks(filePath, options.storage) : Bun.file(filePath).stream();
+		const chunks =
+			options.chunks ??
+			(options.storage ? transcriptByteChunks(filePath, options.storage) : Bun.file(filePath).stream());
 		for await (const streamed of chunks) {
 			const chunk = streamed.byteLength > unread ? streamed.subarray(0, unread) : streamed;
 			unread -= chunk.byteLength;
@@ -488,14 +493,14 @@ export async function visitEntriesFromFileStream(
 	return parser.titleSlot;
 }
 /**
- * The ≥8MiB streaming load (works on any size), of `filePath` or of `options.storage`.
+ * The ≥8MiB streaming load (works on any size), of `filePath`, of `options.storage`, or of `options.chunks`.
  * ENOENT after bytes were read raises `SessionReadConflictError` (see
  * {@link throwIfReadCutShort}), which {@link loadSessionFile} answers by
  * reading again from the start, never returning the prefix read.
  */
 export async function loadEntriesFromFileStream(
 	filePath: string,
-	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing" | "storage">,
+	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing" | "storage" | "chunks">,
 ): Promise<SessionLoadResult> {
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
@@ -516,6 +521,7 @@ export async function loadEntriesFromFileStream(
 					bytesConsumed += bytes;
 				},
 				storage: options?.storage,
+				chunks: options?.chunks,
 			},
 		);
 	} catch (err) {
