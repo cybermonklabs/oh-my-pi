@@ -149,7 +149,6 @@ pub enum RangeState {
 /// A single part of an RE replacement
 pub enum ReplacementPart {
 	Literal(String),      // Normal text
-	Byte(u8),             // A byte a numeric escape names, from 0x80 up
 	WholeMatch,           // &
 	Group(u32),           // \1 to \9
 	Case(CaseConversion), // \U, \L, \E, \u, \l (GNU extension)
@@ -345,8 +344,6 @@ impl ReplacementTemplate {
 			match part {
 				ReplacementPart::Literal(s) => case.append(s.as_bytes(), &mut result),
 
-				ReplacementPart::Byte(byte) => case.append(&[*byte], &mut result),
-
 				ReplacementPart::WholeMatch => {
 					case.append(caps.get(0)?.map_or_default(|m| m.as_bytes()), &mut result);
 				},
@@ -373,8 +370,6 @@ impl ReplacementTemplate {
 		for part in &self.parts {
 			match part {
 				ReplacementPart::Literal(s) => case.append(s.as_bytes(), &mut result),
-
-				ReplacementPart::Byte(byte) => case.append(&[*byte], &mut result),
 
 				ReplacementPart::WholeMatch => case.append(m.as_bytes(), &mut result),
 
@@ -408,7 +403,8 @@ pub struct Substitution {
 
 /// A character of `y`'s strings and of the pattern space as the locale reads
 /// it: in a UTF-8 locale a character, or a byte that starts none; in the C
-/// locale a byte.
+/// locale a byte, except that a numeric escape of `y` is a character in
+/// either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Unit {
 	bytes: [u8; 4],
@@ -416,7 +412,7 @@ pub struct Unit {
 }
 
 impl Unit {
-	fn new(bytes: &[u8]) -> Self {
+	pub fn new(bytes: &[u8]) -> Self {
 		let mut unit = Self { bytes: [0; 4], len: bytes.len() as u8 };
 		unit.bytes[..bytes.len()].copy_from_slice(bytes);
 		unit
@@ -455,22 +451,34 @@ pub struct Transliteration {
 	bytes: [Unit; 256],
 	/// The targets of characters of more than one byte.
 	chars: HashMap<Unit, Unit>,
+	/// Whether the pattern space is read by characters, as in a UTF-8 locale:
+	/// also in the C locale where a string holds a character of more than one
+	/// byte, which only a numeric escape writes there.
+	by_chars: bool,
 }
 
 impl Transliteration {
 	/// Maps the units of `source` to those of `target`, as the locale reads
-	/// them (`utf8`), or `None` where their numbers differ. GNU sed's table
-	/// keeps the last target of a byte in the C locale, and its list the
-	/// first target of a character in a UTF-8 locale.
+	/// them (`utf8`), or `None` where their numbers differ (see
+	/// [`Self::from_units`]). The unit tests read strings so; a script gives
+	/// the units, which a numeric escape makes of its own.
+	#[cfg(test)]
 	pub fn new(source: &[u8], target: &[u8], utf8: bool) -> Option<Self> {
-		let source: Vec<Unit> = units(source, utf8).collect();
-		let target: Vec<Unit> = units(target, utf8).collect();
+		Self::from_units(units(source, utf8).collect(), units(target, utf8).collect(), utf8)
+	}
+
+	/// Maps each unit of `source` to that of `target` at its place, or `None`
+	/// where their numbers differ. GNU sed's table keeps the last target of a
+	/// byte in the C locale, and its list the first target of a character in a
+	/// UTF-8 locale (`utf8`).
+	pub fn from_units(source: Vec<Unit>, target: Vec<Unit>, utf8: bool) -> Option<Self> {
 		if source.len() != target.len() {
 			return None;
 		}
 		let mut result = Self {
-			bytes: std::array::from_fn(|byte| Unit::new(&[byte as u8])),
-			chars: HashMap::new(),
+			bytes:    std::array::from_fn(|byte| Unit::new(&[byte as u8])),
+			chars:    HashMap::new(),
+			by_chars: utf8 || source.iter().chain(&target).any(|unit| unit.as_bytes().len() > 1),
 		};
 		// The last mapping of a unit written holds.
 		let mut pairs: Vec<(Unit, Unit)> = source.into_iter().zip(target).collect();
@@ -494,6 +502,11 @@ impl Transliteration {
 			&[byte] => self.bytes[usize::from(byte)],
 			_ => self.chars.get(&unit).copied().unwrap_or(unit),
 		}
+	}
+
+	/// Whether the pattern space is read by characters, as in a UTF-8 locale.
+	pub fn by_chars(&self) -> bool {
+		self.by_chars
 	}
 }
 
@@ -587,7 +600,7 @@ mod tests {
 
 	// Return the captures for the RE applied to the specified string
 	fn caps_for<'a>(re: &str, chunk: &'a mut IOChunk) -> Captures<'a> {
-		Regex::new(re, None)
+		Regex::new(re)
 			.unwrap()
 			.captures(chunk)
 			.unwrap()
@@ -789,10 +802,7 @@ use crate::sed::{
 		Address, CaseConversion, Command, CommandData, ProcessingContext, RegexMode,
 		ReplacementPart, ReplacementTemplate, Substitution, Transliteration,
 	},
-	delimited_parser::{
-		RegexSource, parse_byte_escape, parse_char_escape, parse_regex,
-		parse_transliteration,
-	},
+	delimited_parser::{RegexSource, parse_char_escape, parse_regex, parse_transliteration},
 	error_handling::{ScriptLocation, compilation_error, compilation_error_before, semantic_error},
 	fast_regex::Regex,
 	named_writer::NamedWriter,
@@ -1244,7 +1254,7 @@ fn compile_address(
 				return compilation_error_before(lines, line, msg);
 			}
 			let regex =
-				compile_regex(&re.pattern, context, icase, multiline, re.escaped_u, re.byte_markers)
+				compile_regex(&re.pattern, context, icase, multiline, re.escaped_u, re.numeric_escape)
 					.or_else(|msg| compilation_error_before(lines, line, msg))?;
 			Ok(Address::Re(regex.map(Rc::new)))
 		},
@@ -1341,7 +1351,8 @@ fn parse_command_ending(
 /// reversed range, else that one.
 fn regex_error(re: &RegexSource, context: &ProcessingContext, icase: bool) -> Option<&'static str> {
 	let error = re.error?;
-	let earlier = translate_regex(&re.pattern[..re.error_at], context, icase).err();
+	let earlier =
+		translate_regex(&re.pattern[..re.error_at], context, icase, re.numeric_escape).err();
 	Some(earlier.map_or(error, crate::bre::BreError::message))
 }
 
@@ -1349,11 +1360,13 @@ fn regex_error(re: &RegexSource, context: &ProcessingContext, icase: bool) -> Op
 /// ERE as it is. A pattern the dialect cannot express fails as glibc does,
 /// so `sed 's/\{1,3\}/X/'` reports an invalid RE rather than substituting,
 /// and so does a range that runs backwards where the case matters, and an
-/// ERE whose groups do not pair.
+/// ERE whose groups do not pair. A BRE that holds a numeric escape from 0x80
+/// up (`numeric_escape`) is translated as `crate::bre_base` reads it.
 fn translate_regex(
 	pattern: &str,
 	context: &ProcessingContext,
 	icase: bool,
+	numeric_escape: bool,
 ) -> Result<Option<String>, crate::bre::BreError> {
 	if !icase {
 		crate::bre::check_ranges(pattern)?;
@@ -1361,6 +1374,9 @@ fn translate_regex(
 	if context.regex_extended {
 		crate::bre::check_ere_groups(pattern)?;
 		return Ok(None);
+	}
+	if numeric_escape {
+		return crate::bre_base::bre_to_ere(pattern, crate::bre::Backrefs::Supported).map(Some);
 	}
 	crate::bre::bre_to_ere(
 		pattern,
@@ -1374,8 +1390,9 @@ fn translate_regex(
 
 /// Compile the provided regular expression string into a corresponding engine.
 /// An empty pattern results in None, which means that the last RE employed
-/// at runtime will be used. `escaped_u` stands for `\u` in the pattern;
-/// `byte_markers` is the pattern's [`RegexSource::byte_markers`].
+/// at runtime will be used. `escaped_u` is the character that stands for `\u`
+/// in the pattern (see `RegexSource::escaped_u`), and `numeric_escape` says
+/// it holds a numeric escape from 0x80 up (see `RegexSource::numeric_escape`).
 /// The caller places an error in the script.
 fn compile_regex(
 	pattern: &str,
@@ -1383,13 +1400,13 @@ fn compile_regex(
 	icase: bool,
 	multiline: bool,
 	escaped_u: Option<char>,
-	byte_markers: Option<u32>,
+	numeric_escape: bool,
 ) -> Result<Option<Regex>, String> {
 	if pattern.is_empty() {
 		return Ok(None);
 	}
 
-	let translated = translate_regex(pattern, context, icase).map_err(|e| match e {
+	let translated = translate_regex(pattern, context, icase, numeric_escape).map_err(|e| match e {
 		// GNU's words alone, as GNU sed writes them.
 		crate::bre::BreError::InvalidBackReference
 		| crate::bre::BreError::UnmatchedCloseGroup
@@ -1404,7 +1421,7 @@ fn compile_regex(
 		context.utf8,
 		context.null_data,
 		escaped_u,
-		byte_markers,
+		numeric_escape,
 	)
 	.map(Some)
 }
@@ -1434,17 +1451,18 @@ fn compile_addr_regex(
 	icase: bool,
 	regex: &Regex,
 	escaped_u: Option<char>,
-	byte_markers: Option<u32>,
+	numeric_escape: bool,
 ) -> SedResult<Option<Regex>> {
 	if context.regex_extended
 		|| context.null_data
+		|| numeric_escape
 		|| regex.may_hold_backrefs()
 		|| !(pattern.contains(r"\`") || pattern.contains(r"\'"))
 	{
 		return Ok(None);
 	}
 	let translated = translate_bre(lines, line, pattern, crate::bre::Haystack::Lines)?;
-	build_regex(&translated, icase, true, context.utf8, false, escaped_u, byte_markers)
+	build_regex(&translated, icase, true, context.utf8, false, escaped_u, false)
 		.map(Some)
 		.or_else(|msg| compilation_error(lines, line, msg))
 }
@@ -1489,8 +1507,10 @@ fn translate_bre(
 /// ASCII. Under `I` in a byte locale a pattern whose ranges hold other
 /// characters as written than with their ends in upper case is compiled both
 /// ways, as a [`Regex::Gated`]. Under `M` a negated bracket expression holds
-/// no newline. `escaped_u` stands for `\u` in the pattern, and the markers
-/// for bytes start at `byte_markers`. The caller places an error in the script.
+/// no newline. `escaped_u` is the character that stands for `\u` in the
+/// pattern. A pattern with a numeric escape from 0x80 up (`numeric_escape`)
+/// is searched for its first match, as before the longest was taken. The
+/// caller places an error in the script.
 fn build_regex(
 	pattern: &str,
 	icase: bool,
@@ -1498,7 +1518,7 @@ fn build_regex(
 	utf8: bool,
 	null_data: bool,
 	escaped_u: Option<char>,
-	byte_markers: Option<u32>,
+	numeric_escape: bool,
 ) -> Result<Regex, String> {
 	let pattern = write_escaped_u(pattern, escaped_u, icase);
 	// Under `I` glibc reads a bracket's ranges with their ends in upper case
@@ -1537,8 +1557,8 @@ fn build_regex(
 		};
 
 		// Compile into engine.
-		let compiled =
-			Regex::new(&pattern, byte_markers).map_err(|e| format!("invalid regex '{pattern}': {e}"))?;
+		let compiled = Regex::new(&pattern).map_err(|e| format!("invalid regex '{pattern}': {e}"))?;
+		let compiled = if numeric_escape { compiled.without_longest() } else { compiled };
 		Ok(if nul_lines { Regex::Lines(Box::new(compiled)) } else { compiled })
 	};
 	let matcher = compile(pattern)?;
@@ -1665,16 +1685,19 @@ pub fn compile_replacement(
 						_ => {
 							let numeric = matches!(line.current(), 'd' | 'o' | 'x');
 							let control = line.current() == 'c';
-							// A numeric escape from 0x80 up is a byte, as in GNU sed.
-							if let Some(byte) = parse_byte_escape(line) {
-								if !literal.is_empty() {
-									parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
-								}
-								parts.push(ReplacementPart::Byte(byte));
-							} else if let Some(decoded) =
+							if let Some(decoded) =
 								if line.current() == 'b' { None } else { parse_char_escape(line) }
 							{
-								literal.push(decoded);
+								// GNU sed copies the byte a numeric escape from 0x80 up names as
+								// it is, so a case conversion leaves the character of its code.
+								if numeric && !decoded.is_ascii() {
+									if !literal.is_empty() {
+										parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+									}
+									parts.push(ReplacementPart::Unconverted(decoded));
+								} else {
+									literal.push(decoded);
+								}
 								// GNU reads `\c\\` as one escape, the control character
 								// of `\`, so what follows it is plain text.
 								if control && decoded == '\x1c' && !line.eol() && line.current() == '\\' {
@@ -1792,7 +1815,7 @@ fn compile_subst_command(
 		subst.ignore_case,
 		subst.multiline,
 		parsed.escaped_u,
-		parsed.byte_markers,
+		parsed.numeric_escape,
 	)
 	.or_else(|msg| compilation_error(lines, line, msg))?
 	.map(Rc::new);
@@ -1807,7 +1830,7 @@ fn compile_subst_command(
 			subst.ignore_case,
 			regex,
 			parsed.escaped_u,
-			parsed.byte_markers,
+			parsed.numeric_escape,
 		)?
 		.map(Rc::new);
 		subst.addr_utf8 = subst.addr_regex.is_some() && utf8_reads_as_s(&parsed.pattern);
@@ -1848,9 +1871,9 @@ fn compile_trans_command(
 		);
 	}
 
-	let source = parse_transliteration(lines, line)?;
-	let target = parse_transliteration(lines, line)?;
-	let Some(transliteration) = Transliteration::new(&source, &target, context.utf8) else {
+	let source = parse_transliteration(lines, line, context.utf8)?;
+	let target = parse_transliteration(lines, line, context.utf8)?;
+	let Some(transliteration) = Transliteration::from_units(source, target, context.utf8) else {
 		return compilation_error(lines, line, "strings for `y' command are different lengths");
 	};
 	cmd.data = CommandData::Transliteration(Box::new(transliteration));
@@ -2561,7 +2584,7 @@ mod tests {
 	// compile_re
 	#[test]
 	fn test_compile_re_basic() {
-		let regex = compile_regex("abc", &ctx(), false, false, None, None)
+		let regex = compile_regex("abc", &ctx(), false, false, None, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("abc")).unwrap());
@@ -2572,7 +2595,7 @@ mod tests {
 	fn test_compile_re_extended() {
 		let mut ctx = ctx();
 		ctx.regex_extended = true;
-		let regex = compile_regex("cc{0,}", &ctx, false, false, None, None)
+		let regex = compile_regex("cc{0,}", &ctx, false, false, None, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -2587,7 +2610,7 @@ mod tests {
 		// REGRESSION: `s/^\+/X/` used to substitute at the start of EVERY
 		// line, because `\+` became `+` unconditionally and `^+` compiles as
 		// `(?:^)+`. Real sed changes only lines that begin with a plus.
-		let regex = compile_regex(r"^\+", &ctx(), false, false, None, None)
+		let regex = compile_regex(r"^\+", &ctx(), false, false, None, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("+added")).unwrap());
@@ -2601,7 +2624,7 @@ mod tests {
 		// operator would give `{1,3}` or, after an anchor, `^{1,3}` - which
 		// fancy-regex accepts and matches at every line start.
 		for pattern in [r"\{1,3\}", r"^\{1,3\}"] {
-			let err = compile_regex(pattern, &ctx(), false, false, None, None)
+			let err = compile_regex(pattern, &ctx(), false, false, None, false)
 				.expect_err("a brace quantifier with no operand must not compile");
 			assert!(err.contains("repetition-operator operand invalid"), "{pattern}: {err}");
 		}
@@ -2610,7 +2633,7 @@ mod tests {
 	#[test]
 	fn test_compile_re_basic_caret_is_an_anchor_inside_a_group() {
 		// `\(^a\)` anchors in a BRE; escaping the caret matched nothing.
-		let regex = compile_regex(r"\(^alpha\)", &ctx(), false, false, None, None)
+		let regex = compile_regex(r"\(^alpha\)", &ctx(), false, false, None, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("alpha")).unwrap());
@@ -2619,7 +2642,7 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_case_insensitive() {
-		let regex = compile_regex("abc", &ctx(), true, false, None, None)
+		let regex = compile_regex("abc", &ctx(), true, false, None, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("abc")).unwrap());
@@ -2629,13 +2652,13 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_invalid() {
-		let result = compile_regex("a[d", &ctx(), false, false, None, None);
+		let result = compile_regex("a[d", &ctx(), false, false, None, false);
 		assert!(result.is_err()); // Should fail due to open bracketed expression
 	}
 
 	#[test]
 	fn test_compile_re_multiline_start() {
-		let regex = compile_regex("^bar", &ctx(), false, true, None, None)
+		let regex = compile_regex("^bar", &ctx(), false, true, None, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -2647,7 +2670,7 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_multiline_end() {
-		let regex = compile_regex("foo$", &ctx(), false, true, None, None)
+		let regex = compile_regex("foo$", &ctx(), false, true, None, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -4082,9 +4105,8 @@ use std::char;
 use crate::sed::error_handling::SedResult;
 
 use crate::sed::{
-	command::{RE_DUP_MAX, RegexMode},
+	command::{RE_DUP_MAX, RegexMode, Unit, units},
 	error_handling::compilation_error,
-	fast_regex::{TOP_BYTE_MARKERS, byte_marker},
 	script_char_provider::ScriptCharProvider,
 	script_line_provider::ScriptLineProvider,
 };
@@ -4250,75 +4272,13 @@ pub fn parse_char_escape(line: &mut ScriptCharProvider) -> Option<char> {
 	}
 }
 
-/// Parse a numeric escape (`\dNNN`, `\oNNN` or `\xHH`) that names a byte from
-/// 0x80 up, which GNU sed writes as that byte, not as the character of the
-/// same code. At entry line.current() must have advanced after the `\\`.
-/// Advance line past the escape if it is one, else leave it where it was.
-pub fn parse_byte_escape(line: &mut ScriptCharProvider) -> Option<u8> {
-	if line.eol() {
-		return None;
-	}
-	let at = line.get_pos();
-	let (is_digit, ndigits, radix): (fn(char) -> bool, usize, u32) = match line.current() {
-		'd' => (|c| c.is_ascii_digit(), 3, 10),
-		'o' => (is_ascii_octal_digit, 3, 8),
-		'x' => (|c| c.is_ascii_hexdigit(), 2, 16),
-		_ => return None,
-	};
-	line.advance();
-	let byte = parse_numeric_escape(line, is_digit, ndigits, radix)
-		.and_then(|decoded| u8::try_from(u32::from(decoded)).ok())
-		.filter(|byte| *byte >= 0x80);
-	if byte.is_none() {
-		line.set_position(at);
-	}
-	byte
-}
-
-/// Append to a pattern the bytes numeric escapes name: where they are UTF-8
-/// the characters they encode, and each other byte as its marker in the top
-/// block (see [`byte_marker`]), which the engines read as that byte; `markers`
-/// notes where each marker starts, for [`place_byte_markers`].
-fn push_pattern_bytes(pattern: &mut String, bytes: &[u8], markers: &mut Vec<usize>) {
-	for chunk in bytes.utf8_chunks() {
-		pattern.push_str(chunk.valid());
-		for &byte in chunk.invalid() {
-			markers.push(pattern.len());
-			pattern.push(byte_marker(TOP_BYTE_MARKERS, byte));
-		}
-	}
-}
-
-/// Moves the byte markers [`push_pattern_bytes`] wrote at `markers` in
-/// `pattern` to the first block of 128 private-use characters, from the top
-/// of planes 15 and 16 down, that no other character of `pattern` falls in,
-/// as grep picks its stand-ins: a character the script writes in the top
-/// block is then that character, not a byte. Returns the block's first
-/// character, or `None` where the pattern names no byte that is not UTF-8.
-/// Where the pattern holds a character of every block, the markers stay in
-/// the top one.
-fn place_byte_markers(pattern: &mut String, markers: &[usize]) -> Option<u32> {
-	if markers.is_empty() {
-		return None;
-	}
-	let held = |base: u32| {
-		let mut next = markers.iter().peekable();
-		pattern.char_indices().any(|(at, c)| {
-			next.next_if_eq(&&at).is_none() && (base..base + 0x80).contains(&u32::from(c))
-		})
-	};
-	let base = (0..0x400)
-		.map(|block| TOP_BYTE_MARKERS - 0x80 * block)
-		.find(|&base| !held(base))
-		.unwrap_or(TOP_BYTE_MARKERS);
-	if base != TOP_BYTE_MARKERS {
-		for &at in markers {
-			let marker = pattern[at..].chars().next().expect("a marker starts here");
-			let moved = char::from_u32(u32::from(marker) - TOP_BYTE_MARKERS + base).expect("a scalar value");
-			pattern.replace_range(at..at + marker.len_utf8(), moved.encode_utf8(&mut [0; 4]));
-		}
-	}
-	Some(base)
+/// [`parse_char_escape`] in a pattern, noting in `numeric_escape` that the
+/// escape is a numeric one from 0x80 up (see [`RegexSource::numeric_escape`]).
+fn parse_pattern_escape(line: &mut ScriptCharProvider, numeric_escape: &mut bool) -> Option<char> {
+	let numeric = matches!(line.current(), 'd' | 'o' | 'x');
+	let decoded = parse_char_escape(line)?;
+	*numeric_escape |= numeric && !decoded.is_ascii();
+	Some(decoded)
 }
 
 /// Parse a POSIX RE character class returning it as a string.
@@ -4326,11 +4286,13 @@ fn place_byte_markers(pattern: &mut String, markers: &[usize]) -> Option<u32> {
 /// sequences when a delimiter appears within a character class.
 /// While at it, handle escaped characters for the sake of consistency.
 /// An ERE (`regex_mode`) goes to the engine as it is, a BRE through
-/// [`crate::bre::bre_to_ere`].
+/// [`crate::bre::bre_to_ere`]. `numeric_escape` is set where the expression
+/// holds a numeric escape from 0x80 up (see [`RegexSource::numeric_escape`]).
 fn parse_character_class(
 	lines: &ScriptLineProvider,
 	line: &mut ScriptCharProvider,
 	regex_mode: RegexMode,
+	numeric_escape: &mut bool,
 ) -> SedResult<String> {
 	let mut result = String::new();
 
@@ -4425,7 +4387,7 @@ fn parse_character_class(
 			// The engine reads `\u` and `\U` in a list as escapes, so in an
 			// ERE the backslash is written escaped.
 			let letter = matches!(line.current(), 'u' | 'U');
-			let decoded = if letter { None } else { parse_char_escape(line) };
+			let decoded = if letter { None } else { parse_pattern_escape(line, numeric_escape) };
 			if let Some(decoded) = decoded {
 				result.push(decoded);
 			} else {
@@ -4470,24 +4432,25 @@ const ESCAPED_U: char = '\u{FDD0}';
 #[derive(Debug)]
 pub struct RegexSource {
 	/// The pattern, with sed's character escapes decoded.
-	pub pattern:      String,
+	pub pattern:        String,
 	/// An invalid interval; GNU reports it only once the whole command is
 	/// read.
-	pub error:        Option<&'static str>,
+	pub error:          Option<&'static str>,
 	/// The bytes of `pattern` before `error`, where an earlier error of the
 	/// pattern would come first (see `compiler::regex_error`).
-	pub error_at:     usize,
+	pub error_at:       usize,
 	/// The character `pattern` holds for each `\u` outside a bracket, one it
 	/// holds nowhere else, or `None` where it holds no such `\u`. GNU sed
 	/// reads it as the letter `u`, and under `I` as matching nothing
 	/// (measured: `sed 's/\u0061/X/I'` leaves `u0061` and `U0061`, and
 	/// `s/x\u*/Y/I` makes `xu` `Yu`). The flags come after the pattern, so
 	/// the compiler writes it once it knows them.
-	pub escaped_u:    Option<char>,
-	/// The first of the 128 characters that stand in `pattern` for the bytes
-	/// 0x80 to 0xFF its numeric escapes name, where it names one that is not
-	/// UTF-8 (see [`place_byte_markers`]).
-	pub byte_markers: Option<u32>,
+	pub escaped_u:      Option<char>,
+	/// Whether the pattern holds a numeric escape from 0x80 up (`\xe9`,
+	/// `\o351`, `\d233`), which is the character of its code here, where GNU
+	/// sed reads a byte. Such a pattern is translated and searched as the
+	/// release this one builds on did (see `compile_regex`).
+	pub numeric_escape: bool,
 }
 
 /// Writes each `\u` of `pattern`, the [`ESCAPED_U`] at each of the byte
@@ -4538,11 +4501,11 @@ pub fn parse_regex(
 	let mut error_at = 0;
 	// Where `result` holds an `ESCAPED_U` for a `\u`.
 	let mut escaped_u_at = Vec::new();
-	let mut markers = Vec::new();
+	let mut numeric_escape = false;
 	while !line.eol() {
 		match line.current() {
 			'[' if delimiter != '[' => {
-				let cc = parse_character_class(lines, line, regex_mode)?;
+				let cc = parse_character_class(lines, line, regex_mode, &mut numeric_escape)?;
 				result.push_str(&cc);
 				continue;
 			},
@@ -4587,25 +4550,6 @@ pub fn parse_regex(
 					line.advance();
 					continue;
 				}
-				if let Some(byte) = parse_byte_escape(line) {
-					// A run of byte escapes is read whole, so that one that is
-					// UTF-8 is the character it encodes (`\xc3\xa9` is `é`).
-					let mut bytes = vec![byte];
-					loop {
-						let at = line.get_pos();
-						if line.eol() || line.current() != '\\' {
-							break;
-						}
-						line.advance();
-						let Some(byte) = parse_byte_escape(line) else {
-							line.set_position(at);
-							break;
-						};
-						bytes.push(byte);
-					}
-					push_pattern_bytes(&mut result, &bytes, &mut markers);
-					continue;
-				}
 				// GNU sed reads `\u` and `\U` in a regex as the letters: they
 				// convert case in a replacement, and name no character here.
 				// `\U` is its letter; `\u` is `ESCAPED_U`, as under `I` it
@@ -4621,7 +4565,7 @@ pub fn parse_regex(
 					line.advance();
 					continue;
 				}
-				if let Some(decoded) = parse_char_escape(line) {
+				if let Some(decoded) = parse_pattern_escape(line, &mut numeric_escape) {
 					result.push(decoded);
 				} else {
 					// Pass through \<any> to RE engine for further treatment
@@ -4654,11 +4598,14 @@ pub fn parse_regex(
 			},
 
 			c if c == delimiter => {
-				// Moving byte markers preserves their width. Mark `\u` second
-				// because it can change the offsets in `markers`.
-				let byte_markers = place_byte_markers(&mut result, &markers);
 				let escaped_u = mark_escaped_u(&mut result, &escaped_u_at, &mut error_at);
-				return Ok(RegexSource { pattern: result, error, error_at, escaped_u, byte_markers });
+				return Ok(RegexSource {
+					pattern: result,
+					error,
+					error_at,
+					escaped_u,
+					numeric_escape,
+				});
 			},
 			c => result.push(c),
 		}
@@ -4808,16 +4755,22 @@ fn validate_quantifier_numbers(line: &mut ScriptCharProvider) -> Result<String, 
 const ERR_UNTERMINATED_Y: &str = "unterminated `y' command";
 
 /// Parse the string of a `y` command, delimited by the current line
-/// character, as GNU sed reads it, into bytes: after a backslash the
-/// delimiter, a backslash and a newline are themselves, `\a`, `\f`, `\n`,
-/// `\r`, `\t` and `\v` are control characters, `\cX` is the control
-/// character of X, `\dNNN`, `\oNNN` and `\xHH` are bytes, and any other
-/// character is itself. On return the line is on the closing delimiter.
+/// character, as GNU sed reads it, into the units the locale reads (`utf8`):
+/// after a backslash the delimiter, a backslash and a newline are themselves,
+/// `\a`, `\f`, `\n`, `\r`, `\t` and `\v` are control characters, `\cX` is the
+/// control character of X, `\dNNN`, `\oNNN` and `\xHH` are the character of
+/// their number, as a script reads them (see [`escaped_number`]), a unit of
+/// its own in either locale, and any other character is itself. On return the
+/// line is on the closing delimiter.
 pub fn parse_transliteration(
 	lines: &mut ScriptLineProvider,
 	line: &mut ScriptCharProvider,
-) -> SedResult<Vec<u8>> {
+	utf8: bool,
+) -> SedResult<Vec<Unit>> {
 	let delimiter = scan_delimiter(lines, line)?;
+	// The units so far, and the bytes after them that the locale has yet to
+	// read as units.
+	let mut parsed = Vec::new();
 	let mut result = Vec::new();
 	// GNU reads the escapes once the string is read, so an error in one is
 	// placed at its end.
@@ -4831,7 +4784,10 @@ pub fn parse_transliteration(
 		if c == delimiter {
 			return match error {
 				Some(message) => compilation_error(lines, line, message),
-				None => Ok(result),
+				None => {
+					parsed.extend(units(&result, utf8));
+					Ok(parsed)
+				},
 			};
 		}
 		line.advance();
@@ -4863,9 +4819,22 @@ pub fn parse_transliteration(
 			'r' => result.push(b'\r'),
 			't' => result.push(b'\t'),
 			'v' => result.push(0x0b),
-			'd' => push_number(&mut result, line, 10, 3, b'd'),
-			'o' => push_number(&mut result, line, 8, 3, b'o'),
-			'x' => push_number(&mut result, line, 16, 2, b'x'),
+			'd' | 'o' | 'x' => {
+				let (radix, digits) = match escaped {
+					'd' => (10, 3),
+					'o' => (8, 3),
+					_ => (16, 2),
+				};
+				match escaped_number(line, radix, digits) {
+					None => result.push(escaped as u8),
+					Some(number) if number.is_ascii() => result.push(number as u8),
+					Some(number) => {
+						parsed.extend(units(&result, utf8));
+						result.clear();
+						parsed.push(Unit::new(number.encode_utf8(&mut [0; 4]).as_bytes()));
+					},
+				}
+			},
 			'c' => {
 				// `\c` takes the next character, a backslash or the delimiter
 				// escaped; before the delimiter itself it is nothing.
@@ -4896,16 +4865,12 @@ fn push_char(result: &mut Vec<u8>, c: char) {
 	result.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
 }
 
-/// Pushes the byte of the number of at most `digits` digits in `radix` after
-/// an escape's `letter`, or the letter where no digit follows: GNU sed keeps
-/// the number's low byte (`\d300` is `,`).
-fn push_number(
-	result: &mut Vec<u8>,
-	line: &mut ScriptCharProvider,
-	radix: u32,
-	digits: usize,
-	letter: u8,
-) {
+/// The character of the number of at most `digits` digits in `radix` after
+/// an escape, or `None` where no digit follows. It is the character of the
+/// number's code, as the rest of a script reads a numeric escape and as a
+/// replacement writes it, so that no escape writes a byte that is not UTF-8
+/// and `y` finds what a replacement wrote (`\d300` is U+012C in both).
+fn escaped_number(line: &mut ScriptCharProvider, radix: u32, digits: usize) -> Option<char> {
 	let (mut value, mut read) = (0u32, 0);
 	while read < digits
 		&& !line.eol()
@@ -4915,7 +4880,10 @@ fn push_number(
 		read += 1;
 		line.advance();
 	}
-	result.push(if read == 0 { letter } else { value as u8 });
+	if read == 0 {
+		return None;
+	}
+	Some(char::from_u32(value).expect("a number of at most three digits is a character"))
 }
 
 #[cfg(test)]
@@ -5157,7 +5125,7 @@ mod tests {
 	fn test_basic_character_class() {
 		let mut line = char_provider_from("[qr]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false).unwrap();
 		assert_eq!(result, "[qr]");
 	}
 
@@ -5165,7 +5133,7 @@ mod tests {
 	fn test_negated_class() {
 		let mut line = char_provider_from("[^abc]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false).unwrap();
 		assert_eq!(result, "[^abc]");
 	}
 
@@ -5173,7 +5141,7 @@ mod tests {
 	fn test_leading_close_bracket() {
 		let mut line = char_provider_from("[]abc]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false).unwrap();
 		assert_eq!(result, "[]abc]");
 	}
 
@@ -5181,7 +5149,7 @@ mod tests {
 	fn test_leading_negated_close_bracket() {
 		let mut line = char_provider_from("[^]abc]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false).unwrap();
 		assert_eq!(result, "[^]abc]");
 	}
 
@@ -5189,7 +5157,7 @@ mod tests {
 	fn test_escaped_character_begin() {
 		let mut line = char_provider_from("[\\nabc]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false).unwrap();
 		assert_eq!(result, "[\nabc]");
 	}
 
@@ -5197,7 +5165,7 @@ mod tests {
 	fn test_escaped_character_middle() {
 		let mut line = char_provider_from("[a\\nbc]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false).unwrap();
 		assert_eq!(result, "[a\nbc]");
 	}
 
@@ -5205,7 +5173,7 @@ mod tests {
 	fn test_escaped_character_end() {
 		let mut line = char_provider_from("[abc\\n]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false).unwrap();
 		assert_eq!(result, "[abc\n]");
 	}
 
@@ -5213,7 +5181,7 @@ mod tests {
 	fn test_escaped_delimiter() {
 		let mut line = char_provider_from("[a\\]bc]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false).unwrap();
 		assert_eq!(result, "[a\\]bc]");
 	}
 
@@ -5221,7 +5189,7 @@ mod tests {
 	fn test_posix_class() {
 		let mut line = char_provider_from("[[:digit:]]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false).unwrap();
 		assert_eq!(result, "[[:digit:]]");
 	}
 
@@ -5229,7 +5197,7 @@ mod tests {
 	fn test_equivalence_class() {
 		let mut line = char_provider_from("[[=a=]]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false).unwrap();
 		assert_eq!(result, "[[=a=]]");
 	}
 
@@ -5237,7 +5205,7 @@ mod tests {
 	fn test_collating_symbol() {
 		let mut line = char_provider_from("[[.ch.]]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false).unwrap();
 		assert_eq!(result, "[[.ch.]]");
 	}
 
@@ -5245,7 +5213,7 @@ mod tests {
 	fn test_unterminated_class_error() {
 		let mut line = char_provider_from("[abc"); // missing closing ]
 		let lines = test_lines();
-		let err = parse_character_class(&lines, &mut line, RegexMode::Basic);
+		let err = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false);
 		assert!(err.is_err());
 	}
 
@@ -5253,7 +5221,7 @@ mod tests {
 	fn test_unterminated_posix_class_error() {
 		let mut line = char_provider_from("[[:digit:]");
 		let lines = test_lines();
-		let err = parse_character_class(&lines, &mut line, RegexMode::Basic);
+		let err = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false);
 		assert!(err.is_err());
 	}
 
@@ -5261,7 +5229,7 @@ mod tests {
 	fn test_unterminated_escape_error() {
 		let mut line = char_provider_from("[abc\\"); // missing closing ]
 		let lines = test_lines();
-		let err = parse_character_class(&lines, &mut line, RegexMode::Basic);
+		let err = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false);
 		assert!(err.is_err());
 	}
 
@@ -5269,7 +5237,7 @@ mod tests {
 	fn test_malformed_posix_like_pattern_treated_as_literal() {
 		let mut line = char_provider_from("[[x]yz]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic, &mut false).unwrap();
 		assert_eq!(result, "[[x]");
 	}
 
@@ -5596,49 +5564,73 @@ mod tests {
 	}
 
 	// parse_transliteration
+	/// The bytes of `units`, one after the other.
+	fn bytes_of(units: &[Unit]) -> Vec<u8> {
+		units.iter().flat_map(|unit| unit.as_bytes().iter().copied()).collect()
+	}
+
 	#[test]
 	fn test_simple_transliteration() {
 		let (mut lines, mut line) = make_providers("/abc/");
-		let parsed = parse_transliteration(&mut lines, &mut line).unwrap();
-		assert_eq!(parsed, b"abc");
+		let parsed = parse_transliteration(&mut lines, &mut line, true).unwrap();
+		assert_eq!(bytes_of(&parsed), b"abc");
 		assert_eq!(line.current(), '/');
 	}
 
 	#[test]
 	fn test_transliteration_with_escaped_delimiter() {
 		let (mut lines, mut line) = make_providers("/ab\\/c/");
-		let parsed = parse_transliteration(&mut lines, &mut line).unwrap();
-		assert_eq!(parsed, b"ab/c");
+		let parsed = parse_transliteration(&mut lines, &mut line, true).unwrap();
+		assert_eq!(bytes_of(&parsed), b"ab/c");
 		assert_eq!(line.current(), '/');
 	}
 
 	#[test]
 	fn test_transliteration_with_escaped_backslash() {
 		let (mut lines, mut line) = make_providers("/ab\\\\c/");
-		let parsed = parse_transliteration(&mut lines, &mut line).unwrap();
-		assert_eq!(parsed, b"ab\\c");
+		let parsed = parse_transliteration(&mut lines, &mut line, true).unwrap();
+		assert_eq!(bytes_of(&parsed), b"ab\\c");
 		assert_eq!(line.current(), '/');
 	}
 
 	#[test]
 	fn test_transliteration_with_escape_sequence() {
 		let (mut lines, mut line) = make_providers("/ab\\n/");
-		let parsed = parse_transliteration(&mut lines, &mut line).unwrap();
-		assert_eq!(parsed, b"ab\n");
+		let parsed = parse_transliteration(&mut lines, &mut line, true).unwrap();
+		assert_eq!(bytes_of(&parsed), b"ab\n");
 		assert_eq!(line.current(), '/');
+	}
+
+	#[test]
+	fn test_transliteration_reads_a_numeric_escape_as_a_character_in_either_locale() {
+		// `\xe9` is the character U+00E9, one unit even where the locale reads a
+		// byte at a time; the raw `é` is one unit only in a UTF-8 locale.
+		for (utf8, text, bytes, lengths) in [
+			(false, r"/\xe9/", &b"\xc3\xa9"[..], &[2][..]),
+			(true, r"/\xe9/", b"\xc3\xa9", &[2]),
+			(false, r"/a\x41\d233/", b"aA\xc3\xa9", &[1, 1, 2]),
+			(false, "/\u{e9}/", b"\xc3\xa9", &[1, 1]),
+			(true, "/\u{e9}/", b"\xc3\xa9", &[2]),
+		] {
+			let (mut lines, mut line) = make_providers(text);
+			let parsed = parse_transliteration(&mut lines, &mut line, utf8).unwrap();
+			assert_eq!(bytes_of(&parsed), bytes, "{text} {utf8}");
+			let found: Vec<usize> = parsed.iter().map(|unit| unit.as_bytes().len()).collect();
+			assert_eq!(found, lengths, "{text} {utf8}");
+		}
 	}
 
 	#[test]
 	fn errors_on_unterminated_transliteration() {
 		let (mut lines, mut line) = make_providers("/unterminated");
-		let err = parse_transliteration(&mut lines, &mut line).unwrap_err();
+		let err = parse_transliteration(&mut lines, &mut line, true).unwrap_err();
 		assert!(err.to_string().contains(ERR_UNTERMINATED_Y));
 	}
 
 	#[test]
 	fn errors_on_esc_at_tr_eol() {
 		let (mut lines, mut line) = make_providers("/foo\\");
-		let err = parse_transliteration(&mut lines, &mut line).unwrap_err();
+		let err = parse_transliteration(&mut lines, &mut line, true).unwrap_err();
 		assert!(err.to_string().contains(ERR_UNTERMINATED_Y));
 	}
 }
@@ -7587,15 +7579,7 @@ pub mod fast_regex {
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use std::{
-	cell::RefCell,
-	error::Error,
-	fmt::Write as _,
-	io,
-	iter::Peekable,
-	str::Chars,
-	sync::LazyLock,
-};
+use std::{cell::RefCell, error::Error, io, iter::Peekable, str::Chars, sync::LazyLock};
 
 use fancy_regex::{
 	CaptureMatches as FancyCaptureMatches, Captures as FancyCaptures, Regex as FancyRegex,
@@ -7769,43 +7753,6 @@ impl LiteralMatcher {
 	}
 }
 
-/// The first of the top block of 128 private-use characters in plane 16,
-/// where a pattern's byte markers go unless the pattern holds one of them
-/// (see `compiler::place_byte_markers`).
-pub const TOP_BYTE_MARKERS: u32 = 0x10_FF80;
-
-/// The character that stands, in a pattern whose markers start at `markers`,
-/// for a byte from 0x80 up that a numeric escape names and that is no
-/// character (`\xe9`): a private-use character of planes 15 and 16, which no
-/// step of the BRE translation reads as syntax. The byte engine reads it back
-/// as that byte ([`spell_bytes`]).
-pub fn byte_marker(markers: u32, byte: u8) -> char {
-	char::from_u32(markers + u32::from(byte - 0x80)).expect("a scalar value")
-}
-
-/// Spell for `regex::bytes` each byte marker of `pattern`, the 128 characters
-/// from `markers` (see [`byte_marker`]): in Unicode mode `\xHH` names a
-/// character, `(?-u:\xHH)` the byte. A pattern that names no byte (`None`)
-/// has no marker, so each of its characters is that character.
-fn spell_bytes(pattern: &str, markers: Option<u32>) -> std::borrow::Cow<'_, str> {
-	let Some(markers) = markers else {
-		return std::borrow::Cow::Borrowed(pattern);
-	};
-	let byte = |c: char| u32::from(c).checked_sub(markers).filter(|&offset| offset < 0x80);
-	if !pattern.chars().any(|c| byte(c).is_some()) {
-		return std::borrow::Cow::Borrowed(pattern);
-	}
-	let mut result = String::with_capacity(pattern.len() + 8);
-	for c in pattern.chars() {
-		if let Some(offset) = byte(c) {
-			let _ = write!(result, r"(?-u:\x{:02X})", 0x80 + offset);
-		} else {
-			result.push(c);
-		}
-	}
-	std::borrow::Cow::Owned(result)
-}
-
 /// Return the passed pattern without any backslash escapes.
 pub fn remove_escapes(pattern: &str) -> String {
 	let mut chars = pattern.chars().peekable();
@@ -7844,14 +7791,11 @@ pub fn remove_escapes(pattern: &str) -> String {
 /// the fancy engine, which steps a whole character, and never comes here.
 /// So does a pattern with a character outside ASCII, which the engines read
 /// as one character where GNU in the C locale reads its bytes, so that a
-/// quantifier repeats only the last one (`é\{0\}` is the byte `\303` there);
-/// a byte marker, from `byte_markers` (see [`byte_marker`]), is a byte, not
-/// such a character.
+/// quantifier repeats only the last one (`é\{0\}` is the byte `\303` there).
 /// The groups are read with a stack of their own, not by recursion, so a
 /// pattern of groups nested 100,000 deep does not overflow the stack.
-fn searched_by_byte(pattern: &str, byte_markers: Option<u32>) -> bool {
-	let is_marker = |c: char| byte_markers.is_some_and(|base| (base..base + 0x80).contains(&u32::from(c)));
-	if has_alternation(pattern) || !pattern.chars().all(|c| c.is_ascii() || is_marker(c)) {
+fn searched_by_byte(pattern: &str) -> bool {
+	if has_alternation(pattern) || !pattern.is_ascii() {
 		return false;
 	}
 	let mut chars = pattern.chars().peekable();
@@ -8132,19 +8076,17 @@ fn compile_nested<T: Send>(pattern: &str, compile: impl FnOnce() -> T + Send) ->
 }
 
 impl Regex {
-	/// Construct the most efficient RE-like matching engine possible for
-	/// `pattern`, whose byte markers, where it names a byte, start at
-	/// `byte_markers` (see [`byte_marker`]).
-	pub fn new(pattern: &str, byte_markers: Option<u32>) -> Result<Self, Box<dyn Error>> {
+	/// Construct the most efficient RE-like matching engine possible.
+	pub fn new(pattern: &str) -> Result<Self, Box<dyn Error>> {
 		if NEEDS_FANCY_RE.is_match(pattern) {
 			Ok(Self::Fancy(FancyRegex::new(&ensure_dotall(pattern))?))
-		} else if byte_markers.is_some() || NEEDS_RE.is_match(pattern) {
-			let spelled = spell_bytes(&ensure_dotall(pattern), byte_markers).into_owned();
-			let (regex, longest) = compile_nested(&spelled, || {
-				let regex = ByteRegexBuilder::new(&spelled).nest_limit(NEST_LIMIT).build();
-				(regex, Longest::new(&spelled))
+		} else if NEEDS_RE.is_match(pattern) {
+			let dotall = ensure_dotall(pattern);
+			let (regex, longest) = compile_nested(&dotall, || {
+				let regex = ByteRegexBuilder::new(&dotall).nest_limit(NEST_LIMIT).build();
+				(regex, Longest::new(&dotall))
 			})?;
-			Ok(Self::Byte(regex?, searched_by_byte(pattern, byte_markers), longest))
+			Ok(Self::Byte(regex?, searched_by_byte(pattern), longest))
 		} else {
 			Ok(Self::Literal(LiteralMatcher::new(&remove_escapes(pattern))))
 		}
@@ -8157,6 +8099,20 @@ impl Regex {
 			Self::Fancy(..) => true,
 			Self::Gated(_, matcher) => matcher.may_hold_backrefs(),
 			_ => false,
+		}
+	}
+
+	/// This regex as before the longest match was taken: where the engine of
+	/// the longest match is the one a pattern would have had, it has none, so
+	/// the first match holds.
+	pub fn without_longest(self) -> Self {
+		match self {
+			Self::Byte(regex, by_byte, _) => Self::Byte(regex, by_byte, None),
+			Self::Lines(regex) => Self::Lines(Box::new(regex.without_longest())),
+			Self::Gated(gate, matcher) => {
+				Self::Gated(Box::new(gate.without_longest()), Box::new(matcher.without_longest()))
+			},
+			regex => regex,
 		}
 	}
 
@@ -8559,25 +8515,25 @@ mod tests {
 	// Regex::new
 	#[test]
 	fn assert_byte_selection() {
-		let re = Regex::new(r"x*", None).unwrap();
+		let re = Regex::new(r"x*").unwrap();
 		assert!(matches!(re, Regex::Byte(..)));
 	}
 
 	#[test]
 	fn assert_fancy() {
-		let re = Regex::new(r"(.)\1", None).unwrap();
+		let re = Regex::new(r"(.)\1").unwrap();
 		assert!(matches!(re, Regex::Fancy(..)));
 	}
 
 	#[test]
 	fn assert_literal() {
-		let re = Regex::new(r"x\.", None).unwrap();
+		let re = Regex::new(r"x\.").unwrap();
 		assert!(matches!(re, Regex::Literal(_)));
 	}
 
 	#[test]
 	fn handles_invalid_regex_gracefully() {
-		let err = Regex::new("(", None).unwrap_err().to_string();
+		let err = Regex::new("(").unwrap_err().to_string();
 		assert!(
 			err.contains("unclosed group") || err.contains("error parsing"),
 			"Unexpected error: {err:?}"
@@ -10009,14 +9965,14 @@ fn substitute(
 }
 
 /// Apply the specified transliteration in the provided pattern space, read
-/// by the units of a UTF-8 locale (`utf8`) or the C locale.
-fn transliterate(pattern: &mut IOChunk, trans: &Transliteration, utf8: bool) {
+/// by the units it reads (see `Transliteration::by_chars`).
+fn transliterate(pattern: &mut IOChunk, trans: &Transliteration) {
 	let bytes = pattern.as_bytes();
 	let mut result = Vec::new();
 	let mut replaced = false;
 	let mut start = 0;
 	let mut last_end = 0;
-	for unit in units(bytes, utf8) {
+	for unit in units(bytes, trans.by_chars()) {
 		let end = start + unit.as_bytes().len();
 		let mapped = trans.lookup(unit);
 		if mapped != unit {
@@ -10385,7 +10341,7 @@ fn process_file(
 				},
 				'y' => {
 					let trans = extract_variant!(command, Transliteration);
-					transliterate(&mut pattern, trans, context.utf8);
+					transliterate(&mut pattern, trans);
 				},
 				'z' => {
 					// Clear the pattern contents, but preserve newline state
@@ -12141,15 +12097,13 @@ mod tests {
 		}
 		// GNU's output in the locale given: a back-reference steps a whole
 		// character; a `|` in a bracket expression, or BRE's `|`, is a pipe, not
-		// an alternation; a byte a numeric escape names is a byte, searched a
-		// byte at a time; and a character outside ASCII steps a whole character
+		// an alternation; and a character outside ASCII steps a whole character
 		// (in the C locale GNU reads `é` as two bytes, so `é\{0\}` matches
 		// `\303` alone).
 		for (locale, args, stdin, expected) in [
 			("C.UTF-8", &["-E", r"s/a?(a*)\1/-/3"][..], "aaé\n", "aaé-\n".as_bytes()),
 			("C.UTF-8", &["s/[|]*/-/g"], "é\n", b"-\xc3-\xa9-\n"),
 			("C.UTF-8", &["s/|*/-/g"], "é\n", b"-\xc3-\xa9-\n"),
-			("C.UTF-8", &[r"s/\xa9*/-/g"], "caféa\n", b"-c-a-f-\xc3-a-\n"),
 			("C", &[r"s/é\{0\}/-/4"], "éa\n", "éa\n".as_bytes()),
 		] {
 			let (mut host, capture) = Host::for_test("sed", stdin, "/");
@@ -12162,19 +12116,18 @@ mod tests {
 
 	#[test]
 	fn a_line_that_is_not_utf8_passes_through() {
-		// GNU sed 4.9 writes the byte a numeric escape from 0x80 up names, in a
-		// pattern and in a replacement; a run of such escapes that is UTF-8 is
-		// the character it encodes. In a UTF-8 locale a byte of a line that is
-		// not UTF-8 is no character, and `.` passes it by.
+		// GNU sed 4.9 passes a line that is not UTF-8 through `s`, `p` and the
+		// auto-print. In a UTF-8 locale a byte of such a line is no character,
+		// and `.` passes it by.
 		let dir = tempfile::tempdir().unwrap();
 		let input = &b"caf\xe9 foo\nx\xc3(y foo\nplain foo bar\ncafe\nf\xe9o\n"[..];
 		for (locale, script, file, expected) in [
-			("C", r"s/\xe9/e/g", input, &b"cafe foo\nx\xc3(y foo\nplain foo bar\ncafe\nfeo\n"[..]),
-			("C.UTF-8", r"s/\xe9/e/g", input, b"cafe foo\nx\xc3(y foo\nplain foo bar\ncafe\nfeo\n"),
-			("C", r"s/(/\xe9/", input, b"caf\xe9 foo\nx\xc3\xe9y foo\nplain foo bar\ncafe\nf\xe9o\n"),
-			("C.UTF-8", r"s/\xe9/&&/", input, b"caf\xe9\xe9 foo\nx\xc3(y foo\nplain foo bar\ncafe\nf\xe9\xe9o\n"),
-			("C.UTF-8", r"s/\xc3\xa9/E/", "café\n".as_bytes(), b"cafE\n"),
-			("C.UTF-8", r"s/(/\xc3\xa9/", b"x(\n", "xé\n".as_bytes()),
+			("C", "s/foo/X/", input, &b"caf\xe9 X\nx\xc3(y X\nplain X bar\ncafe\nf\xe9o\n"[..]),
+			("C.UTF-8", "s/foo/X/", input, b"caf\xe9 X\nx\xc3(y X\nplain X bar\ncafe\nf\xe9o\n"),
+			("C", "s/o/0/g", input, b"caf\xe9 f00\nx\xc3(y f00\nplain f00 bar\ncafe\nf\xe90\n"),
+			("C.UTF-8", "s/o/0/g", input, b"caf\xe9 f00\nx\xc3(y f00\nplain f00 bar\ncafe\nf\xe90\n"),
+			("C.UTF-8", "s/./-/g", input, b"---\xe9----\n-\xc3------\n-------------\n----\n-\xe9-\n"),
+			("C.UTF-8", "p", b"caf\xe9\n", b"caf\xe9\ncaf\xe9\n"),
 			("C.UTF-8", "s/f.o/Y/g", b"foo \xc3( caf\xe9 foo\nplain foo\nf\xe9o\n", b"Y \xc3( caf\xe9 Y\nplain Y\nf\xe9o\n"),
 		] {
 			std::fs::write(dir.path().join("in"), file).unwrap();
@@ -12186,11 +12139,69 @@ mod tests {
 		}
 	}
 
+	/// In the C locale GNU sed 4.9 counts a pattern space by bytes, so the two
+	/// bytes `\xc3\xa9` are two characters to a `.`. A numeric escape from
+	/// 0x80 up is the character of its code here, so the run is two
+	/// characters too (`Ã` and `©`); each answer is GNU's and the answer of
+	/// the release this one builds on.
+	#[test]
+	fn a_run_of_numeric_escapes_counts_as_characters_in_the_c_locale() {
+		for (script, expected) in [
+			(r"s/a/\xc3\xa9/;s/./X/g", "XX\n"),
+			(r"s/a/\xc3\xa9/;s/^..$/Y/", "Y\n"),
+			(r"s/a/\xc3/;s/$/\xa9/;s/^..$/Y/", "Y\n"),
+			(r"s/a/\xe9\xc3\xa9/;s/^...$/Y/", "Y\n"),
+		] {
+			let (mut host, capture) = Host::for_test("sed", "a\n", "/");
+			host.set_test_var("LC_ALL", "C");
+			let status = Sed { matches: test_matches(&[script]) }.run(&mut host);
+			assert_eq!(status, 0, "{script}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected.as_bytes(), "{script}");
+		}
+	}
+
+	/// A back-reference repeats the character a numeric escape names, in a
+	/// pattern and in what `s` and `y` write, whatever the pattern space holds
+	/// besides: U+10FFE9 twice is not `é` twice. Each answer is GNU's.
+	#[test]
+	fn a_back_reference_repeats_the_character_a_numeric_escape_names() {
+		for locale in ["C", "C.UTF-8"] {
+			for (script, stdin, expected) in [
+				// U+10FFE9 twice: not the character `é` twice.
+				(r"s/\(\xe9\)\1/X/", &b"\xf4\x8f\xbf\xa9\xf4\x8f\xbf\xa9\n"[..], &b"\xf4\x8f\xbf\xa9\xf4\x8f\xbf\xa9\n"[..]),
+				(r"s/a/\xe9\xe9/;s/\(\xe9\)\1/X/", b"a\n", b"X\n"),
+				(r"y/a/\xe9/;s/\(\xe9\)\1/X/", b"aa\n", b"X\n"),
+			] {
+				let (mut host, capture) = Host::for_test("sed", stdin, "/");
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(&[script]) }.run(&mut host);
+				assert_eq!(status, 0, "{locale} {script}: {}", capture.err());
+				assert_eq!(capture.stdout(), expected, "{locale} {script}");
+			}
+		}
+	}
+
+	/// `N`, `G`, `h` and the other commands that hold the pattern space as
+	/// text meet text after a numeric escape wrote it, not a byte that is no
+	/// character. Each answer is GNU's.
+	#[test]
+	fn a_numeric_escape_leaves_a_pattern_space_of_text() {
+		for (script, stdin, expected) in [
+			(r"s/a/\xe9/;N;s/\xe9\nb/X/", "a\nb\n", "X\n"),
+			(r"s/a/\xe9/;h;s/.*/Z/;G;s/Z\n\xe9/X/", "a\n", "X\n"),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", "C");
+			let status = Sed { matches: test_matches(&[script]) }.run(&mut host);
+			assert_eq!(status, 0, "{script}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected.as_bytes(), "{script}");
+		}
+	}
+
 	#[test]
 	fn a_character_of_the_byte_marker_block_is_that_character() {
 		// GNU sed 4.9 reads U+10FF80 to U+10FFFF written in a script as those
-		// characters, beside the bytes that numeric escapes name in the same
-		// pattern, in a pattern, a bracket expression and an address.
+		// characters, in a pattern, a bracket expression and an address.
 		let lines = |line: &str| format!("{line}\n").into_bytes();
 		for (locale, args, stdin, expected) in [
 			("C.UTF-8", &["s/\u{10ffe9}/X/"][..], lines("\u{10ffe9}"), &b"X\n"[..]),
@@ -12198,10 +12209,32 @@ mod tests {
 			("C.UTF-8", &["s/\u{10ff80}/X/"], lines("\u{10ff80}"), b"X\n"),
 			("C.UTF-8", &["-n", "/\u{10ffe9}/p"], lines("\u{10ffe9}"), "\u{10ffe9}\n".as_bytes()),
 			("C.UTF-8", &["s/[\u{10ffe9}]/X/"], lines("a\u{10ffe9}b"), b"aXb\n"),
-			("C.UTF-8", &["s/\u{10ffe9}\\xe9/X/"], b"\xf4\x8f\xbf\xa9\xe9\n".to_vec(), b"X\n"),
-			("C", &["s/\\xff\u{10ffff}/X/"], b"x\xff\xf4\x8f\xbf\xbf\n".to_vec(), b"xX\n"),
 		] {
 			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			assert_eq!(status, 0, "{locale} {args:?}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected, "{locale} {args:?}");
+		}
+	}
+
+	/// A pattern with a numeric escape from 0x80 up is the character of its
+	/// code here, where GNU sed reads a byte, so it is translated and searched
+	/// as the release this one builds on did, not with the glibc reading of a
+	/// repetition pair: `\xe9*\?` is no greedy run of `é` in `café`. Each answer
+	/// is GNU's, and that release's.
+	#[test]
+	fn a_repetition_pair_after_a_numeric_escape_is_read_as_the_base_release_reads_it() {
+		let cafe = "caf\u{e9}\n".as_bytes();
+		let twice = "a\u{e9}\u{e9}b\n".as_bytes();
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &[r"s/.\xe9*\?/X/g"][..], cafe, "XXXX\n".as_bytes()),
+			("C.UTF-8", &["-E", r"s/.\xe9*?/X/g"], cafe, "XXXX\n".as_bytes()),
+			("C.UTF-8", &[r"s/\w\xe9*\?/X/g"], cafe, "XXXX\n".as_bytes()),
+			("C.UTF-8", &[r"s/.\xe9*\?/X/"], twice, "X\u{e9}\u{e9}b\n".as_bytes()),
+			("C", &[r"s/.\xe9*\?/X/"], twice, "X\u{e9}\u{e9}b\n".as_bytes()),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin.to_vec(), "/");
 			host.set_test_var("LC_ALL", locale);
 			let status = Sed { matches: test_matches(args) }.run(&mut host);
 			assert_eq!(status, 0, "{locale} {args:?}: {}", capture.err());
@@ -12274,17 +12307,6 @@ mod tests {
 			(r"s/a/\Ua\x00bc\x41de/", &b"A\0bcAde\n"[..]),
 		] {
 			let (code, capture) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
-			let stdout = capture.stdout();
-			assert_eq!((code, stdout.as_slice()), (0, expected), "{script}: {}", capture.err());
-		}
-		// A byte that is no UTF-8 character is copied as it is: `\U` goes on
-		// past it, and a `\u` before it changes nothing.
-		for (script, expected) in [
-			(r"s/\(\xff\)c/\U\1x/", &b"ab\xffXd\n"[..]),
-			(r"s/\(\xff\)c/\u\1x/", &b"ab\xffxd\n"[..]),
-		] {
-			let (mut host, capture) = Host::for_test("sed", &b"ab\xffcd\n"[..], "/");
-			let code = Sed { matches: test_matches(&[script]) }.run(&mut host);
 			let stdout = capture.stdout();
 			assert_eq!((code, stdout.as_slice()), (0, expected), "{script}: {}", capture.err());
 		}
@@ -12733,29 +12755,17 @@ mod tests {
 
 		// GNU sed 4.9's stdout. In a UTF-8 locale `y` reads characters, and a
 		// byte that starts none as one, and the first target of a character
-		// holds; in the C locale it reads bytes. `\xHH` and `\dNNN` are bytes,
-		// a backslash before a character of no escape is that character, one
-		// before the delimiter the delimiter, even an escape letter, and `\c`
-		// takes the next one, escaped or not.
-		let cases: [(&str, &str, &[u8], &[u8]); 24] = [
+		// holds; in the C locale it reads bytes. A backslash before a character
+		// of no escape is that character, one before the delimiter the
+		// delimiter, even an escape letter, and `\c` takes the next one,
+		// escaped or not.
+		let cases: [(&str, &str, &[u8], &[u8]); 12] = [
 			("C.UTF-8", "y/aa/12/", b"a\n", b"1\n"),
 			("C.UTF-8", "y/aba/123/", b"ab\n", b"12\n"),
 			("C.UTF-8", "y/\u{e9}\u{e9}/12/", b"caf\xc3\xa9\n", b"caf1\n"),
-			("C.UTF-8", r"y/a\xff/\xffa/", b"a\xff\n", b"\xffa\n"),
-			("C.UTF-8", "y/ab/\u{10ff80}\\xff/", b"ab\n", b"\xf4\x8f\xbe\x80\xff\n"),
-			("C.UTF-8", "y/ab/\\xe9\u{10ff80}/", b"ab\n", b"\xe9\xf4\x8f\xbe\x80\n"),
-			("C.UTF-8", "y/\\x80/\u{10ff80}/", b"x\x80\n", b"x\xf4\x8f\xbe\x80\n"),
-			("C.UTF-8", r"y/\xe9/e/", b"caf\xe9 foo\n", b"cafe foo\n"),
-			("C.UTF-8", r"y/\xe9/e/", b"caf\xc3\xa9\n", b"caf\xc3\xa9\n"),
-			("C.UTF-8", r"y/\xc3\xa9/e/", b"caf\xc3\xa9\xff\n", b"cafe\xff\n"),
-			("C.UTF-8", r"y/e/\xe9/", b"cafe\n", b"caf\xe9\n"),
-			("C.UTF-8", r"y/e/\xc3\xa9/", b"cafe\n", b"caf\xc3\xa9\n"),
-			("C", r"y/\xc3\xa9/eE/", b"caf\xc3\xa9\n", b"cafeE\n"),
 			("C", r"y/\&/x/", b"a&c\n", b"axc\n"),
 			("C", r"y/\q/x/", b"aqc\n", b"axc\n"),
 			("C", r"y/a\bc/xyz/", b"abc\n", b"xyz\n"),
-			("C", r"y/a/\d300/", b"abc\n", b",bc\n"),
-			("C", r"y/\d300/x/", b"a,c\n", b"axc\n"),
 			("C", r"y/\c//", b"abc\n", b"abc\n"),
 			("C", r"y/\c\//x/", b"abo\n", b"abx\n"),
 			("C", r"y/\c\\/x/", b"a\x1cc\n", b"axc\n"),
@@ -12784,11 +12794,59 @@ mod tests {
 		}
 
 		// A `y` error comes before a later `w` file is opened.
-		for (locale, script) in [("C", "y/\u{e9}/e/"), ("C.UTF-8", r"y/\xc3\xa9/ab/")] {
+		for (locale, script) in [("C", "y/\u{e9}/e/"), ("C.UTF-8", "y/ab/c/")] {
 			std::fs::write(dir.path().join("o"), "keep\n").unwrap();
 			let (status, ..) = run(locale, &["-e", script, "-e", "w o"], b"x\n", dir.path());
 			assert_eq!(status, 1, "{locale} {script:?}");
 			assert_eq!(std::fs::read_to_string(dir.path().join("o")).unwrap(), "keep\n");
+		}
+	}
+
+	/// A numeric escape from 0x80 up in `y` is the character of its code in
+	/// either locale, one unit of the string, as it is in a pattern and in a
+	/// replacement, so that what `y` writes is text and a later pattern finds
+	/// it, and `y` finds what a replacement wrote: the number is read whole,
+	/// so `\d300` is U+012C in `y` and in a replacement alike. GNU sed 4.9
+	/// reads a byte there (`y/e/\xe9/` writes the byte E9, `y/a/\d300/` the
+	/// byte `,`), so some of these answers are not its own.
+	#[test]
+	fn y_reads_a_numeric_escape_as_the_character_of_its_code() {
+		for (locale, script, stdin, expected) in [
+			("C.UTF-8", r"y/e/\xe9/", &b"cafe\n"[..], "caf\u{e9}\n"),
+			("C", r"y/e/\xe9/", b"cafe\n", "caf\u{e9}\n"),
+			("C.UTF-8", r"y/\xe9/e/", "caf\u{e9}\n".as_bytes(), "cafe\n"),
+			("C.UTF-8", r"y/\xc3\xa9/ab/", b"abc\n", "abc\n"),
+			("C", r"y/\xe9/e/", b"abc\n", "abc\n"),
+			("C", r"y/a/\d233/", b"abc\n", "\u{e9}bc\n"),
+			("C", r"y/a/\d300/", b"abc\n", "\u{12c}bc\n"),
+			("C", r"s/a/\d300/;y/\d300/Z/", b"a\n", "Z\n"),
+			("C", r"s/a/\xc3\xa9/;y/\xc3\xa9/ZZ/", b"a\n", "ZZ\n"),
+			("C.UTF-8", r"y/ab/\xe9\o351/;s/\xe9/X/g", b"abc\n", "XXc\n"),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin.to_vec(), "/");
+			host.set_test_var("LC_ALL", locale);
+			let status = Sed { matches: test_matches(&[script]) }.run(&mut host);
+			assert_eq!(status, 0, "{locale} {script:?}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected.as_bytes(), "{locale} {script:?}");
+		}
+	}
+
+	/// GNU sed 4.9 copies the byte a numeric escape from 0x80 up names as it
+	/// is, so a case conversion leaves it, and the address that follows finds
+	/// it. Here the character of the code stays as it is.
+	#[test]
+	fn a_case_conversion_leaves_what_a_numeric_escape_wrote() {
+		for (script, expected) in [
+			(r"s/a/\L\xc3\xa9/;/\xc3\xa9/d", ""),
+			(r"s/a/\U\xe9/;/\xe9/d", ""),
+			(r"s/a/\u\xe9x/;/\xe9x/d", ""),
+			(r"s/a/\Ua\xe9/", "A\u{e9}\n"),
+		] {
+			let (mut host, capture) = Host::for_test("sed", "a\n", "/");
+			host.set_test_var("LC_ALL", "C.UTF-8");
+			let status = Sed { matches: test_matches(&[script]) }.run(&mut host);
+			assert_eq!(status, 0, "{script}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected.as_bytes(), "{script}");
 		}
 	}
 

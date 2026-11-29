@@ -69,6 +69,11 @@ mod basename;
 /// and `nl`.
 #[cfg(feature = "util.bre")]
 mod bre;
+/// The translation `sed` read a BRE with before its repetition operators were
+/// read as glibc reads them, kept for a pattern with a numeric escape from 0x80
+/// up.
+#[cfg(feature = "util.sed")]
+mod bre_base;
 #[cfg(feature = "util.cat")]
 mod cat;
 /// The `cksum` builtin plus the shared checksum machinery behind `md5sum`,
