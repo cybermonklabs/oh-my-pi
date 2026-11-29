@@ -5,6 +5,7 @@ import {
 	type Api,
 	type AssistantMessage,
 	type ImageContent,
+	type Message,
 	type Model,
 	type ModelSpec,
 	registerCustomApi,
@@ -176,11 +177,15 @@ describe("the session's token count follows its image policy", () => {
 	}, 15_000);
 
 	/**
-	 * An SDK session on `vision`; each resource is registered for teardown as it
-	 * is acquired. `countedLocally` is the status count with no provider usage to
-	 * anchor on: every message counted as the next request sends it.
+	 * An SDK session on `vision`, resumed from `saved` when given; each resource
+	 * is registered for teardown as it is acquired. `countedLocally` is the
+	 * status count with no provider usage to anchor on: every message counted as
+	 * the next request sends it.
 	 */
-	async function createImagePolicySession(vision: Model = getBundledModel("anthropic", "claude-sonnet-4-5")) {
+	async function createImagePolicySession(
+		vision: Model = getBundledModel("anthropic", "claude-sonnet-4-5"),
+		saved: Message[] = [],
+	) {
 		const tempDir = TempDir.createSync("@pi-image-policy-count-");
 		cleanups.push(() => tempDir.removeSync());
 		const textOnly: Model = { ...vision, input: ["text"] };
@@ -189,6 +194,7 @@ describe("the session's token count follows its image policy", () => {
 		cleanups.push(() => authStorage.close());
 		authStorage.keys.setRuntime(vision.provider, "test-key");
 		const sessionManager = SessionManager.inMemory(tempDir.path());
+		for (const message of saved) sessionManager.appendMessage(message);
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
@@ -276,6 +282,40 @@ describe("the session's token count follows its image policy", () => {
 
 		cfgImagesBlockImages.override(settings, true);
 		expect(counted()).toBe(countedLocally());
+	}, 30_000);
+
+	// A reply saved before the image policy was recorded may have been charged
+	// for each image's pixels. Resumed, it went on anchoring the status count
+	// after `images.blockImages` put a notice in place of each image, which
+	// kept reporting those pixels until the next reply.
+	it("does not anchor on a resumed reply without a recorded image policy once images are sent as text", async () => {
+		const vision = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const providerPrompt = 50_000;
+		/** A prompt and a reply whose snapshot predates the recorded image policy. */
+		const saved = (prompt: Message): Message[] => [
+			prompt,
+			{
+				...providerReply(vision, providerPrompt),
+				contextSnapshot: { promptTokens: providerPrompt, nonMessageTokens: 0, compactionEpoch: 0 },
+			},
+		];
+		const withImage = await createImagePolicySession(
+			vision,
+			saved({ role: "user", content: [{ type: "text", text: "What is in this image?" }, PIXEL], timestamp: 1 }),
+		);
+
+		expect(withImage.session.getContextUsage()?.tokens).toBeGreaterThanOrEqual(providerPrompt);
+		cfgImagesBlockImages.override(withImage.settings, true);
+		expect(withImage.countedLocally()).toBeLessThan(providerPrompt);
+		expect(withImage.session.getContextUsage()?.tokens).toBe(withImage.countedLocally());
+
+		// Control: a prompt with no image costs the same under either policy, so its reply still anchors.
+		const textOnly = await createImagePolicySession(
+			vision,
+			saved({ role: "user", content: "What is in this file?", timestamp: 1 }),
+		);
+		cfgImagesBlockImages.override(textOnly.settings, true);
+		expect(textOnly.session.getContextUsage()?.tokens).toBeGreaterThanOrEqual(providerPrompt);
 	}, 30_000);
 
 	// The reply was saved under the setting read then, not the one its request

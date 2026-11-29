@@ -61,19 +61,25 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		requestModelId?: string;
 	};
 
-/** The model an assistant turn's native reasoning (signed thinking, Responses history) is replayed to. */
+/** The model an assistant turn's native reasoning (signed thinking, Responses history) or server tools are replayed to. */
 interface ReasoningReplayReader {
 	api: string;
 	provider: string;
 	id: string;
 }
 
-function reasoningReplayReader(model: TokenizerModel | null | undefined): ReasoningReplayReader | undefined {
+function modelIdentity(model: TokenizerModel | null | undefined): ReasoningReplayReader | undefined {
 	if (!model?.api || !model.provider || !model.id) return undefined;
-	// Filtering targets strip native reasoning items before the request is encoded.
-	const compat = model.compat;
-	if (compat && "filterReasoningHistory" in compat && compat.filterReasoningHistory) return undefined;
 	return { api: model.api, provider: model.provider, id: model.id };
+}
+
+function reasoningReplayReader(model: TokenizerModel | null | undefined): ReasoningReplayReader | undefined {
+	const identity = modelIdentity(model);
+	if (!identity) return undefined;
+	// Filtering targets strip native reasoning items before the request is encoded.
+	const compat = model?.compat;
+	if (compat && "filterReasoningHistory" in compat && compat.filterReasoningHistory) return undefined;
+	return identity;
 }
 
 /** Identity of the reader whose replayed reasoning a {@link Tokenizer} counts; equal keys count it alike. */
@@ -95,10 +101,9 @@ export interface TokenizerOptions {
 	 * Text the counted input carries in place of each image block, snapcompact
 	 * frames included: a request that sends no images (the coding-agent's
 	 * `images.blockImages` notice, or its notice for a model that cannot read
-	 * them) or the plain-text transcript a summarizer reads. Each image then
-	 * counts this text, not its pixels; a request that collapses a run of
-	 * adjacent images into one notice is overcounted by the rest. Unset, each
-	 * image is charged at its pixel size.
+	 * them). Each image then counts this text, not its pixels; a request that
+	 * collapses a run of adjacent images into one notice is overcounted by the
+	 * rest. Unset, each image is charged at its pixel size.
 	 */
 	imagePlaceholder?: string;
 }
@@ -239,6 +244,8 @@ export class Tokenizer {
 	readonly #frameBilling: snapcompact.FrameBilling;
 	readonly frameBillingKey: string;
 	readonly #reasoningReader: ReasoningReplayReader | undefined;
+	/** The counted model's identity, set even when filtering leaves no reasoning reader. */
+	readonly #model: ReasoningReplayReader | undefined;
 	readonly #dropsOllamaThinking: boolean;
 	readonly #dropsCompletionsThinking: boolean;
 	/** Claude's own API and prefix-bound hosts keep another model's signature from their deployment. */
@@ -263,10 +270,9 @@ export class Tokenizer {
 	/**
 	 * Per-message estimate memo. Keyed by message identity, deliberately not a
 	 * symbol-tagged property: callers spread messages to derive throwaway
-	 * variants for counting (`estimateBranchSummaryTokens` does
-	 * `countMessage({ ...message, content: truncated })`), and a property-borne
-	 * cache would ride along the spread. Identity keying gives clones a fresh
-	 * count.
+	 * variants for counting (`countMessage({ ...message, content: kept })`),
+	 * and a property-borne cache would ride along the spread. Identity keying
+	 * gives clones a fresh count.
 	 */
 	#estimates = new WeakMap<AgentMessage, MessageEstimate>();
 
@@ -282,6 +288,7 @@ export class Tokenizer {
 		this.#frameBilling = snapcompact.frameBilling(model ?? undefined);
 		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
 		this.#reasoningReader = reasoningReplayReader(model);
+		this.#model = modelIdentity(model);
 		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
 		this.#dropsCompletionsThinking = completionsDropsOwnThinking(model);
 		const compat = model?.compat;
@@ -430,6 +437,22 @@ export class Tokenizer {
 	}
 
 	/**
+	 * Whether `message`'s native Anthropic server-tool blocks reach this reader:
+	 * `transformMessages` replays them only to an Anthropic Messages model on
+	 * the provider that produced them, and only that wire sends them. Without a
+	 * reader model every block is charged.
+	 */
+	#receivesServerToolBlocks(message: AssistantMessage): boolean {
+		const reader = this.#model;
+		return (
+			reader === undefined ||
+			(reader.api === "anthropic-messages" &&
+				message.api === "anthropic-messages" &&
+				message.provider === reader.provider)
+		);
+	}
+
+	/**
 	 * The replayed native Responses reasoning {@link countMessage} charges
 	 * across `messages`: the part of a count that changes with the reading
 	 * model. A replay whose backend reported no reasoning tokens counts at the
@@ -557,10 +580,10 @@ export class Tokenizer {
 					} else if (block.type === "anthropicServerTool") {
 						// Native Anthropic server-tool call/result replayed verbatim on the
 						// wire (server_tool_use input and opaque result content). The provider
-						// still bills for it on same-provider replay; excluded from the
-						// compaction floor like other encrypted reasoning because its local
-						// byte size diverges from provider billing.
-						if (!excludeEncryptedReasoning) {
+						// still bills for it on same-provider replay; another reader is not
+						// sent it. Excluded from the compaction floor like other encrypted
+						// reasoning because its local byte size diverges from provider billing.
+						if (!excludeEncryptedReasoning && this.#receivesServerToolBlocks(message)) {
 							fragments.push(stringifyDeepJson(block.block, COUNTED_JSON) ?? "null");
 						}
 					}

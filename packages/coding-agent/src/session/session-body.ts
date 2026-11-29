@@ -37,7 +37,11 @@ const SPOOL_DIR_LABEL = "Session spool directory";
 export interface FullBody {
 	byteLength: number;
 	title: SessionTitleUpdate | undefined;
-	publish(mtimeMs: number, expectedSize: number | null | undefined): Promise<void>;
+	/**
+	 * Store the body, unless `mayPublish` (the commit guard) answers false
+	 * before the write starts or, for a streamed write, at the stream's end.
+	 */
+	publish(mtimeMs: number, expectedSize: number | null | undefined, mayPublish?: () => boolean): Promise<void>;
 	/** Whether the backend holds exactly this body. */
 	isStored(): Promise<boolean>;
 	/** Free what the body holds, once its publish (and any read-back) has settled. */
@@ -409,6 +413,39 @@ async function* streamLines(lines: Iterable<string>, measured: MeasuredLines): A
 /** A backend's streamed full write. */
 type WriteFullStream = NonNullable<SessionStorageBackend["writeFullStream"]>;
 
+/** What the stream of a guarded publish throws at its end when the commit guard failed while the backend read it. */
+const SUPERSEDED_STREAM_MESSAGE = "A session rewrite's commit guard failed while the store read its body";
+
+/**
+ * Publish through `write`, a backend's streamed write of `chunks`, once
+ * `mayPublish` passes, and check `mayPublish` again at the stream's normal
+ * end: the backend commits only once it has read the stream through
+ * ({@link SessionStorageBackend.writeFullStream}), so a guard that fails
+ * while it reads (a seal, a superseding rewrite) fails the stream, and the
+ * backend replaces nothing. The publish then settles as one the guard
+ * refused before it began.
+ */
+async function publishStream(
+	write: (chunks: AsyncIterable<Uint8Array>) => Promise<void>,
+	chunks: AsyncIterable<Uint8Array>,
+	mayPublish: (() => boolean) | undefined,
+): Promise<void> {
+	if (!mayPublish) return write(chunks);
+	if (!mayPublish()) return;
+	let refused = false;
+	async function* guarded(guard: () => boolean): AsyncGenerator<Uint8Array> {
+		yield* chunks;
+		if (guard()) return;
+		refused = true;
+		throw new Error(SUPERSEDED_STREAM_MESSAGE);
+	}
+	try {
+		await write(guarded(mayPublish));
+	} catch (err) {
+		if (!refused) throw err;
+	}
+}
+
 /**
  * The bodies of the full writes of one store over `backend`, which a failed
  * publish compares with what `storedChunks` reads back.
@@ -432,7 +469,10 @@ export class FullBodies {
 		return {
 			byteLength: Buffer.byteLength(content, "utf-8"),
 			title,
-			publish: (mtimeMs, expectedSize) => this.#backend.writeFull(path, content, mtimeMs, title, expectedSize),
+			publish: async (mtimeMs, expectedSize, mayPublish) => {
+				if (mayPublish?.() === false) return;
+				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize);
+			},
 			isStored: async () => (await this.#backend.readFull(path)) === content,
 		};
 	}
@@ -513,15 +553,12 @@ export class FullBodies {
 		return {
 			byteLength: kept.byteLength,
 			title: kept.title,
-			publish: (mtimeMs, expectedSize) =>
-				writeFullStream.call(
-					this.#backend,
-					path,
+			publish: (mtimeMs, expectedSize, mayPublish) =>
+				publishStream(
+					chunks =>
+						writeFullStream.call(this.#backend, path, chunks, kept.byteLength, mtimeMs, kept.title, expectedSize),
 					kept.chunks(),
-					kept.byteLength,
-					mtimeMs,
-					kept.title,
-					expectedSize,
+					mayPublish,
 				),
 			// Compared by size and SHA-256, chunk by chunk: only a backend without
 			// `readChunks` reads the stored side whole.
@@ -591,16 +628,21 @@ export class FullBodies {
 		return {
 			byteLength: measured.bytes,
 			title: measured.title,
-			publish: async (mtimeMs, expectedSize) => {
+			publish: async (mtimeMs, expectedSize, mayPublish) => {
 				try {
-					await writeFullStream.call(
-						this.#backend,
-						path,
+					await publishStream(
+						chunks =>
+							writeFullStream.call(
+								this.#backend,
+								path,
+								chunks,
+								measured.bytes,
+								mtimeMs,
+								measured.title,
+								expectedSize,
+							),
 						streamLines(lines, measured),
-						measured.bytes,
-						mtimeMs,
-						measured.title,
-						expectedSize,
+						mayPublish,
 					);
 				} catch (err) {
 					if (!(err instanceof SessionWriteConflictError) && !(err instanceof SessionLeaseLostError)) {

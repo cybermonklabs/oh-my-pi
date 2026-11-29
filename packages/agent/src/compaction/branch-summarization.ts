@@ -5,8 +5,7 @@
  * a summary of the branch being left so context isn't lost.
  */
 
-import type { Api, ApiKey, AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import { messageContentText } from "@oh-my-pi/pi-ai/dialect/rendering";
+import type { Api, ApiKey, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
@@ -31,7 +30,6 @@ import {
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversationForSummary,
 	stripReadSelector,
-	truncateToolResultForSummary,
 } from "./utils";
 
 // ============================================================================
@@ -83,8 +81,9 @@ export interface GenerateBranchSummaryOptions {
 	metadata?: Record<string, unknown>;
 	/**
 	 * Convert app-specific messages before serializing the branch summary
-	 * prompt. The token budget counts each message as converted, so text put in
-	 * place of an image (an image description) is charged at its length.
+	 * prompt. The token budget counts the transcript of the converted rows, so
+	 * text put in place of an image (an image description) is charged at its
+	 * length.
 	 */
 	convertToLlm?: ConvertToLlm;
 	/**
@@ -212,47 +211,10 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 }
 
 /**
- * What the summarizer's transcript carries for an image block its converter
- * keeps: the dialect renderers write each as an `[Image: <mime>]` marker,
- * never its pixels.
+ * The summarizer's transcript of branch rows: the text
+ * {@link generateBranchSummary} sends between its `<conversation>` tags.
  */
-const TRANSCRIPT_IMAGE = messageContentText([{ type: "image", mimeType: "image/png" }]);
-
-/**
- * Tokens the summarizer's input spends on `sent`, messages `convertToLlm`
- * produced, which the request serializes as plain text: an image the
- * converter replaced with text (a host's image description) counts that text,
- * any other image `tokenizer`'s {@link Tokenizer.imagePlaceholder}; tool
- * results truncated as serialization truncates them; assistants without their
- * native replay items or opaque reasoning payloads, which the text never
- * carries.
- */
-function countSummaryInput(sent: readonly Message[], tokenizer: Tokenizer): number {
-	let tokens = 0;
-	for (const message of sent) {
-		if (message.role === "assistant") {
-			tokens += tokenizer.countMessage(
-				{ ...message, providerPayload: undefined },
-				{ excludeEncryptedReasoning: true },
-			);
-			continue;
-		}
-		if (message.role !== "toolResult") {
-			tokens += tokenizer.countMessage(message);
-			continue;
-		}
-		const text = message.content
-			.filter((c): c is { type: "text"; text: string } => c.type === "text")
-			.map(c => c.text)
-			.join("");
-		if (!text) continue;
-		tokens += tokenizer.countMessage({
-			...message,
-			content: [{ type: "text", text: truncateToolResultForSummary(text) }],
-		});
-	}
-	return tokens;
-}
+export type BranchTranscript = (messages: AgentMessage[]) => string;
 
 /**
  * Prepare entries for summarization with token budget.
@@ -265,20 +227,18 @@ function countSummaryInput(sent: readonly Message[], tokenizer: Tokenizer): numb
  * - Existing branch_summary entries' details (for cumulative tracking)
  *
  * @param entries - Entries in chronological order
- * @param tokenizer - Counts what the summarizer reads: {@link generateBranchSummary}
- *   builds one that counts each image left in the transcript as its {@link TRANSCRIPT_IMAGE} marker
- * @param tokenBudget - Maximum tokens to include (0 = no limit)
- * @param convertToLlm - The conversion the summary request applies, so the branch is counted as sent
+ * @param tokenizer - Counts the summarizer's tokens
+ * @param tokenBudget - Maximum tokens of transcript to include (0 = no limit)
+ * @param transcript - The transcript the summary request sends for the selected rows; default: the rows
+ *   converted by {@link defaultConvertToLlm}, as the plain text of a summarizer with no dialect
  */
 export function prepareBranchEntries(
 	entries: SessionEntry[],
 	tokenizer: Tokenizer,
 	tokenBudget: number = 0,
-	convertToLlm: ConvertToLlm = defaultConvertToLlm,
+	transcript: BranchTranscript = rows => serializeConversationForSummary(defaultConvertToLlm(rows)),
 ): BranchPreparation {
 	const messages: AgentMessage[] = [];
-	/** What each of `messages` costs converted alone. */
-	const messageTokens: number[] = [];
 	const fileOps = snapcompact.createFileOps();
 	let totalTokens = 0;
 
@@ -300,6 +260,8 @@ export function prepareBranchEntries(
 		}
 	}
 
+	const transcriptTokens = (rows: AgentMessage[]): number => tokenizer.countTokens(transcript(rows));
+
 	// Second pass: walk from newest to oldest, adding messages until token budget
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
@@ -309,16 +271,26 @@ export function prepareBranchEntries(
 		// Extract file ops from assistant messages (tool calls)
 		extractFileOpsFromMessage(message, fileOps);
 
-		const tokens = countSummaryInput(convertToLlm([message]), tokenizer);
+		// The row's own transcript: what it adds to the summarizer's input, give or take its neighbors.
+		const tokens = transcriptTokens([message]);
 
 		// Check budget before adding
 		if (tokenBudget > 0 && totalTokens + tokens > tokenBudget) {
+			// A converter can send a row shorter beside the row after it, so measure the row with the
+			// rows already selected before it is left out. The coding-agent already strips a
+			// user-interrupted turn's unfinished reasoning on its own, without the `interrupted-thinking`
+			// row after it.
+			const withRow = transcriptTokens([message, ...messages]);
+			if (withRow <= tokenBudget) {
+				messages.unshift(message);
+				totalTokens = withRow;
+				continue;
+			}
 			// If this is a summary entry, try to fit it anyway as it's important context
 			if (entry.type === "compaction" || entry.type === "branch_summary") {
 				if (totalTokens < tokenBudget * 0.9) {
 					messages.unshift(message);
-					messageTokens.unshift(tokens);
-					totalTokens += tokens;
+					totalTokens = withRow;
 				}
 			}
 			// Stop - we've hit the budget
@@ -326,21 +298,36 @@ export function prepareBranchEntries(
 		}
 
 		messages.unshift(message);
-		messageTokens.unshift(tokens);
 		totalTokens += tokens;
 	}
 
-	// The request converts the selected rows together, where a converter can emit text no row converts to
-	// alone (a notice that closes what an earlier selected row opened, sent only once both are selected).
-	// Drop the oldest rows until the transcript as sent fits as well. The per-row total stays the
-	// allowance when it is larger, so a summary entry admitted past the budget above is not dropped for it.
+	// The request renders the selected rows as one transcript, which can carry more than the rows
+	// do one by one: the separators between turns, or a converter's text for rows converted together
+	// (a notice that closes what an earlier selected row opened, sent only once both are selected).
+	// Keep the newest rows whose transcript fits. A summary entry admitted past the budget above
+	// keeps the transcript it was admitted with.
 	if (tokenBudget > 0) {
-		while (
-			messages.length > 0 &&
-			countSummaryInput(convertToLlm(messages), tokenizer) > Math.max(tokenBudget, totalTokens)
-		) {
-			messages.shift();
-			totalTokens -= messageTokens.shift() ?? 0;
+		const allowance = Math.max(tokenBudget, totalTokens);
+		totalTokens = transcriptTokens(messages);
+		if (totalTokens > allowance) {
+			// Bisect for the oldest start whose transcript fits. Every start kept is measured, so the
+			// result fits even if leaving out an older row made the rest longer; since leaving one out
+			// normally only shortens it, this keeps the longest suffix that fits.
+			let over = 0;
+			let fits = messages.length;
+			let fitTokens = 0;
+			while (fits - over > 1) {
+				const start = (over + fits) >>> 1;
+				const startTokens = transcriptTokens(messages.slice(start));
+				if (startTokens <= allowance) {
+					fits = start;
+					fitTokens = startTokens;
+				} else {
+					over = start;
+				}
+			}
+			messages.splice(0, fits);
+			totalTokens = fitTokens;
 		}
 	}
 
@@ -371,32 +358,37 @@ export async function generateBranchSummary(
 	// Token budget = context window minus reserved space for prompt + response
 	const contextWindow = model.contextWindow || 128000;
 	const tokenBudget = contextWindow - reserveTokens;
-	const tokenizer = new Tokenizer(model, { imagePlaceholder: TRANSCRIPT_IMAGE });
+	const tokenizer = new Tokenizer(model);
 
-	const { messages: branchMessages, fileOps } = prepareBranchEntries(entries, tokenizer, tokenBudget, convertToLlm);
+	// A snapcompact summary rendered for another model may carry reasoning
+	// sections and their legend, which Claude refuses (issue #6093).
+	const readsThinking = snapcompact.readerIncludesThinking(model);
+	const dialect = preferredDialect(model.id);
+	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
+	// Transform to LLM-compatible messages, then serialize to text
+	// Serialization prevents the model from treating it as a conversation to continue
+	const transcript: BranchTranscript = rows =>
+		serializeConversationForSummary(
+			convertToLlm(
+				readsThinking
+					? rows
+					: rows.map(row =>
+							row.role === "compactionSummary"
+								? { ...row, summary: snapcompact.textWithoutThinking(row.summary) }
+								: row,
+						),
+			),
+			dialect,
+			dropThinking,
+		);
+
+	const { messages: branchMessages, fileOps } = prepareBranchEntries(entries, tokenizer, tokenBudget, transcript);
 
 	if (branchMessages.length === 0) {
 		return { summary: "No content to summarize" };
 	}
 
-	// A snapcompact summary rendered for another model may carry reasoning
-	// sections and their legend, which Claude refuses (issue #6093).
-	const messages = snapcompact.readerIncludesThinking(model)
-		? branchMessages
-		: branchMessages.map(message =>
-				message.role === "compactionSummary"
-					? { ...message, summary: snapcompact.textWithoutThinking(message.summary) }
-					: message,
-			);
-
-	// Transform to LLM-compatible messages, then serialize to text
-	// Serialization prevents the model from treating it as a conversation to continue
-	const llmMessages = convertToLlm(messages);
-	const conversationText = serializeConversationForSummary(
-		llmMessages,
-		preferredDialect(model.id),
-		resolveCatalogPolicy(model).classifierCotExtraction === true,
-	);
+	const conversationText = transcript(branchMessages);
 
 	// Build prompt
 	const instructions = customInstructions || BRANCH_SUMMARY_PROMPT;

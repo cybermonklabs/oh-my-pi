@@ -205,6 +205,19 @@ export interface UserMessageLink {
 }
 
 /**
+ * The final error of an assistant message that the session discarded, which the
+ * discard marker records. The session wrote the message before a retry cap set
+ * the error, so the message's own entry does not carry it.
+ * `applySessionParseResults` in `db.ts` writes it to the stored request row of
+ * that message.
+ */
+export interface MessageErrorUpdate {
+	sessionFile: string;
+	entryId: string;
+	errorMessage: string;
+}
+
+/**
  * One tool call extracted from an assistant message's `toolCall` content
  * blocks. `callsInTurn` records how many calls that assistant turn contained
  * so aggregation can split the turn's real provider usage evenly per call.

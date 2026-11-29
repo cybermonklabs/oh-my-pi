@@ -13,7 +13,7 @@
 - `AssistantMessage.continued` marks a failed turn a later turn continued from instead of sending it again (a rate limit or a cut stream after visible text, a cut stream or a reasonless abort after complete tool calls, tool calls that provably never ran, a malformed function call), set once the continuation succeeded
 - Model usage health now names why an account is depleted (`depletedBy`: `usage`, `account-policy` or `auth`) ([#19682](https://github.com/can1357/oh-my-pi/pull/19682) by [@sjawhar](https://github.com/sjawhar))
 - Added `isImageBlock` in `types`: whether an unchecked value (persisted content, an app message field) is shaped as an image block, with an `image` type and string `data`
-- `withoutUnreplayedBlocks` and `replaysAnthropicServerTools` in `providers/transform-messages`: an assistant turn without the tool calls and native server-tool blocks its replay to the target drops, so callers outside `transformMessages` count the blocks the request sends
+- `withoutUnreplayedBlocks` and `latestHistoryRewriteAt` in `providers/transform-messages`: an assistant turn without the blocks `transformMessages` drops from it, its credential-shaped tokens redacted under the active policy, and the newest history rewrite before a turn, so callers outside `transformMessages` can count what a request sends
 
 ### Fixed
 

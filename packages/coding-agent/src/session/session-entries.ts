@@ -482,8 +482,9 @@ export function todoSnapshotPhases(entry: SessionEntry): unknown[] | undefined {
 
 /**
  * The entries of `branch` after its latest `/clear` boundary ({@link ResetBoundaryEntry}), or `branch`
- * itself when it has none: the history the model still sees, since the prompt starts after that boundary
- * (`buildSessionContext`). A compaction or other entry before it shapes nothing in this tail.
+ * itself when it has none: the history after `/clear`. The prompt starts here unless a later compaction
+ * kept context from before this boundary. The prune and shake passes handle that case on the whole branch.
+ * A compaction or other entry before it shapes nothing in this tail.
  */
 export function entriesAfterLatestReset(branch: SessionEntry[]): SessionEntry[];
 export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readonly SessionEntry[];

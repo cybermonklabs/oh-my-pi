@@ -27,6 +27,7 @@ import {
 } from "@oh-my-pi/pi-utils/entry-patches";
 import type {
 	AgentType,
+	MessageErrorUpdate,
 	MessageStatsInput,
 	SessionEntry,
 	SessionMessageEntry,
@@ -670,16 +671,34 @@ function startsNewRequest(entry: SessionEntry): boolean {
 /** `DISCARDED_ENTRY_BRANCH_MARKER` of coding-agent's session manager: the `details.kind` of a discard marker. */
 const DISCARDED_ENTRY_BRANCH = "discarded-entry-branch";
 
+/** What a discard marker records ({@link discardMarker}). */
+interface DiscardMarker {
+	discardedEntryId: string;
+	/** The discarded assistant message's final error. A retry cap sets it after the session wrote the message. */
+	errorMessage?: string;
+}
+
 /**
- * The entry that `entry` discards, if `entry` is the marker coding-agent's `discardEntryDurably()` appends: a
- * `branch_summary` under the discarded entry's parent, whose details name it. The discarded entry stays in the
- * transcript off the active branch.
+ * What `entry` records, if it is the marker coding-agent's `discardEntryDurably()` appends: a `branch_summary` under
+ * the discarded entry's parent, whose details name it. The discarded entry stays in the transcript off the active
+ * branch.
  */
-function discardedEntryId(entry: SessionEntry): string | undefined {
+function discardMarker(entry: SessionEntry): DiscardMarker | undefined {
 	if (entry.type !== "branch_summary" || !("details" in entry)) return undefined;
 	const { details } = entry;
 	if (!isRecord(details) || details.kind !== DISCARDED_ENTRY_BRANCH) return undefined;
-	return typeof details.discardedEntryId === "string" ? details.discardedEntryId : undefined;
+	if (typeof details.discardedEntryId !== "string") return undefined;
+	return {
+		discardedEntryId: details.discardedEntryId,
+		errorMessage: typeof details.errorMessage === "string" ? details.errorMessage : undefined,
+	};
+}
+
+/** The `messages` update for the final error that `entry`, if it is a discard marker, records for its message. */
+function messageErrorUpdate(sessionFile: string, entry: SessionEntry): MessageErrorUpdate | undefined {
+	const marker = discardMarker(entry);
+	if (marker?.errorMessage === undefined) return undefined;
+	return { sessionFile, entryId: marker.discardedEntryId, errorMessage: marker.errorMessage };
 }
 
 /** The latest reply link: the reply's entry id and the user message it answers. */
@@ -733,7 +752,7 @@ class ReplyTracker {
 			return undefined;
 		}
 		const latest = this.#latest;
-		if (latest && discardedEntryId(entry) === latest.reply) {
+		if (latest && discardMarker(entry)?.discardedEntryId === latest.reply) {
 			this.#latest = undefined;
 			this.#waiting.set(latest.user, latest.user);
 			// The marker sits under the discarded reply's parent, and the retry descends from it.
@@ -780,19 +799,19 @@ export function parseAllSessionEntries(bytes: Uint8Array): SessionEntry[] {
 /**
  * Rebuild the cursor state of `bytes` (a transcript prefix, at the start of the bytes `patches` were collected
  * from): the last service tier, the awaited replies, and the Spotlight state, from entries carrying the fields
- * `patches` sets. `onReplyChange` receives each reply link the prefix makes or retracts.
+ * `patches` sets. `onEntry` receives each entry, with the reply link it makes or retracts.
  */
 function scanPrefixState(
 	bytes: Uint8Array,
 	spotlight: SpotlightCollector,
 	patches: EntryPatches,
 	replies: ReplyTracker,
-	onReplyChange: (entry: SessionEntry, change: ReplyChange) => void,
+	onEntry: (entry: SessionEntry, change: ReplyChange | undefined) => void,
 ): ServiceTierByFamily | undefined {
 	let currentServiceTier: ServiceTierByFamily | undefined;
 	visitSessionEntriesLenient(bytes, (entry, at) => {
 		const change = replies.visit(entry);
-		if (change) onReplyChange(entry, change);
+		onEntry(entry, change);
 		if (isServiceTierChange(entry)) currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
 		else if (!isEntryPatchRecord(entry)) {
 			patchEntry(entry, patches, at);
@@ -841,6 +860,8 @@ export interface ParseSessionResult {
 	stats: MessageStatsInput[];
 	userStats: UserMessageStats[];
 	userLinks: UserMessageLink[];
+	/** Final errors of discarded messages; each applies after the message rows of the same batch. */
+	messageErrors: MessageErrorUpdate[];
 	toolCalls: ToolCallStats[];
 	toolResults: ToolResultLink[];
 	spotlight: SpotlightParseRows;
@@ -865,6 +886,7 @@ interface DerivedRows {
 	stats: MessageStatsInput[];
 	userStats: UserMessageStats[];
 	userLinks: UserMessageLink[];
+	messageErrors: MessageErrorUpdate[];
 	toolCalls: ToolCallStats[];
 	toolResults: ToolResultLink[];
 	/** The service tier in force after the entries. */
@@ -901,6 +923,7 @@ function deriveRows(
 		stats: [],
 		userStats: [],
 		userLinks: [],
+		messageErrors: [],
 		toolCalls: [],
 		toolResults: [],
 		serviceTier,
@@ -924,6 +947,12 @@ function deriveRows(
 		if (reply) {
 			const link = userLinkUpdate(sessionPath, entry, reply);
 			if (link) rows.userLinks.push(link);
+		}
+		// The discarded message's row can come from an earlier tail read or from this one: the update applies after both.
+		const error = messageErrorUpdate(sessionPath, entry);
+		if (error) {
+			rows.messageErrors.push(error);
+			return;
 		}
 		// A record is no entry of the session: the entries it names carry its fields.
 		if (isEntryPatchRecord(entry)) return;
@@ -1024,6 +1053,7 @@ export async function parseSessionFile(
 			const targets: ReadonlySet<string> = resume ? new Set(state?.patchTargets) : NO_TARGETS;
 			let serviceTier: ServiceTierByFamily | undefined;
 			const prefixLinks: UserMessageLink[] = [];
+			const prefixErrors: MessageErrorUpdate[] = [];
 			if (resume) {
 				serviceTier = state?.serviceTier ?? undefined;
 				spotlight = new SpotlightCollector(sessionPath, folder, state?.spotlight ?? emptySpotlightState());
@@ -1034,13 +1064,17 @@ export async function parseSessionFile(
 				// The prefix's rows are stored. A reader before REPLY_VERSION 2 stored its links too, but kept a discarded
 				// reply's: the prompt still credits that reply, and the guarded update refuses the retry's link. Its links
 				// match these up to the first retraction, so replay the link changes from there on, and none of the rows.
+				// That reader also ignored the final errors that discard markers record; writing one again changes nothing.
 				let retracted = false;
-				const relink = (entry: SessionEntry, change: ReplyChange): void => {
+				const replayPrefix = (entry: SessionEntry, change: ReplyChange | undefined): void => {
+					const error = messageErrorUpdate(sessionPath, entry);
+					if (error) prefixErrors.push(error);
+					if (!change) return;
 					retracted ||= !change.linked;
 					const link = retracted ? userLinkUpdate(sessionPath, entry, change) : undefined;
 					if (link) prefixLinks.push(link);
 				};
-				serviceTier = scanPrefixState(bytes.subarray(0, start), prefix, patches, replies, relink);
+				serviceTier = scanPrefixState(bytes.subarray(0, start), prefix, patches, replies, replayPrefix);
 				spotlight = new SpotlightCollector(sessionPath, folder, prefix.state);
 			}
 			const tailRows = deriveRows(
@@ -1055,6 +1089,7 @@ export async function parseSessionFile(
 			);
 			rows = tailRows;
 			rows.userLinks.unshift(...prefixLinks);
+			rows.messageErrors.unshift(...prefixErrors);
 			// A resumed read adds the ids its records name; a read from the first byte collected every record.
 			patchTargets = resume
 				? [...new Set([...targets, ...storedFieldTargets(tailPatches)])]
@@ -1094,6 +1129,7 @@ export async function parseSessionFile(
 				stats: [],
 				userStats: [],
 				userLinks: [],
+				messageErrors: [],
 				toolCalls: [],
 				toolResults: [],
 				spotlight: emptySpotlightRows(),
@@ -1108,6 +1144,7 @@ export async function parseSessionFile(
 		stats: rows.stats,
 		userStats: rows.userStats,
 		userLinks: rows.userLinks,
+		messageErrors: rows.messageErrors,
 		toolCalls: rows.toolCalls,
 		toolResults: rows.toolResults,
 		spotlight: spotlight.rows,

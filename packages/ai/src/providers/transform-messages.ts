@@ -534,39 +534,116 @@ export function isSurvivingAssistant(msg: AssistantMessage, model?: Model): bool
  * the same provider's Anthropic Messages model keeps them; every other target
  * drops them. Without a target, they are kept.
  */
-export function replaysAnthropicServerTools(source: AssistantMessage, model?: Model): boolean {
+function replaysAnthropicServerTools(source: AssistantMessage, model?: Model): boolean {
 	return (
 		model === undefined ||
 		(isAnthropicMessagesModel(model) && source.api === "anthropic-messages" && source.provider === model.provider)
 	);
 }
 
+/** Request state, beyond its target model, that decides which blocks of a turn the request replays. */
+export interface ReplayRequestState {
+	/** The credential the request authenticates with (`transformMessages`' `targetCredentialId`). */
+	credentialId?: number;
+	/** The newest history rewrite before the turn ({@link latestHistoryRewriteAt}). */
+	historyRewrittenAt?: number;
+}
+
+/** A transcript message as {@link historyRewriteAt} reads it. */
+export interface HistoryRewriteMarker {
+	role: string;
+	historyRewriteAt?: number;
+	prunedAt?: number;
+}
+
 /**
- * `msg` without the blocks {@link transformMessages} drops whatever their
- * position when it replays `msg` to `model`: the tool calls whose id or name
- * {@link sanitizeMalformedToolCalls} cannot replay, and the native server-tool
- * blocks the target does not read ({@link replaysAnthropicServerTools}); `msg`
- * itself when it has neither. Pass the target `model` to apply its limits;
- * without one, any provider-declarable tool name and every server-tool block
+ * When `message` rewrote the history before it: a rewritten user turn's
+ * `historyRewriteAt`, a pruned tool result's `prunedAt`; `undefined` for every
+ * other message.
+ */
+function historyRewriteAt(message: HistoryRewriteMarker): number | undefined {
+	if (message.role === "user") return message.historyRewriteAt;
+	if (message.role === "toolResult") return message.prunedAt;
+	return undefined;
+}
+
+/** The newest {@link historyRewriteAt} of `messages[0..end)`; `undefined` when none of them rewrote history. */
+export function latestHistoryRewriteAt(messages: readonly HistoryRewriteMarker[], end: number): number | undefined {
+	let latest: number | undefined;
+	for (let index = 0; index < end; index++) {
+		const rewriteAt = historyRewriteAt(messages[index]);
+		if (rewriteAt !== undefined && (latest === undefined || rewriteAt > latest)) latest = rewriteAt;
+	}
+	return latest;
+}
+
+/**
+ * Whether `model`'s request unbinds `turn`'s reasoning (thinking and redacted
+ * thinking). It is bound to the credential that minted it, so a signing
+ * Anthropic target reached with another `credentialId` drops it; unknown
+ * provenance on either side keeps legacy replay for imported and older
+ * sessions. On a prefix-bound target (`thinking.prefixBinding`) it is also
+ * bound to the history before it, so a rewrite of that history at or after
+ * the turn (`historyRewrittenAt`) invalidates it.
+ */
+function unbindsThinking(
+	turn: AssistantMessage,
+	model: Model,
+	credentialId: number | undefined,
+	historyRewrittenAt: number | undefined,
+): boolean {
+	const foreignCredential =
+		isAnthropicMessagesModel(model) &&
+		model.compat.signingEndpoint === true &&
+		turn.credentialId !== undefined &&
+		credentialId !== undefined &&
+		turn.credentialId !== credentialId;
+	return (
+		foreignCredential ||
+		(model.thinking?.prefixBinding === true &&
+			historyRewrittenAt !== undefined &&
+			turn.timestamp <= historyRewrittenAt)
+	);
+}
+
+/**
+ * `msg` without the blocks {@link transformMessages} drops from it for
+ * `model` whatever its position: the tool calls whose id or name
+ * {@link sanitizeMalformedToolCalls} cannot replay, the native server-tool
+ * blocks the target does not read ({@link replaysAnthropicServerTools}), and
+ * the reasoning `request` unbinds ({@link unbindsThinking}); with
+ * credential-shaped tokens redacted when the active policy redacts them
+ * ({@link withCredentialRedaction}). `msg` itself when none of these applies.
+ * Pass the target `model` to apply its limits; without one, any
+ * provider-declarable tool name, every server-tool block and all reasoning
  * survive.
  */
-export function withoutUnreplayedBlocks(msg: AssistantMessage, model?: Model): AssistantMessage {
+export function withoutUnreplayedBlocks(
+	msg: AssistantMessage,
+	model?: Model,
+	request?: ReplayRequestState,
+): AssistantMessage {
+	const turn = isCredentialRedactionActive() ? redactSensitiveCredentialsInAssistant(msg) : msg;
 	const { allowedName, maxLength } = toolCallNameLimits(model);
-	const keepsServerTools = replaysAnthropicServerTools(msg, model);
+	const keepsServerTools = replaysAnthropicServerTools(turn, model);
+	const thinkingBound =
+		model !== undefined && unbindsThinking(turn, model, request?.credentialId, request?.historyRewrittenAt);
 	let content: AssistantMessage["content"] | undefined;
-	for (let index = 0; index < msg.content.length; index++) {
-		const block = msg.content[index];
+	for (let index = 0; index < turn.content.length; index++) {
+		const block = turn.content[index];
 		const dropped =
 			block.type === "toolCall"
 				? isMalformedToolCall(block, allowedName, maxLength)
-				: block.type === "anthropicServerTool" && !keepsServerTools;
+				: block.type === "anthropicServerTool"
+					? !keepsServerTools
+					: thinkingBound && (block.type === "thinking" || block.type === "redactedThinking");
 		if (dropped) {
-			content ??= msg.content.slice(0, index);
+			content ??= turn.content.slice(0, index);
 		} else {
 			content?.push(block);
 		}
 	}
-	return content ? { ...msg, content } : msg;
+	return content ? { ...turn, content } : turn;
 }
 
 /** Whether `msg` carries mid-conversation Anthropic request controls (`clearAt`, `effort`, `toolChanges`). */
@@ -911,46 +988,48 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 			return (changed ? { ...toolResultMsg, content } : toolResultMsg) as Message;
 		}
 
-		if (msg.role === "assistant") {
-			const assistantMsg = msg as AssistantMessage;
-			let changed = false;
-			const content = assistantMsg.content.map((block): AssistantMessage["content"][number] => {
-				if (block.type === "text") {
-					const redacted = redactSensitiveCredentials(block.text);
-					if (redacted !== block.text) {
-						changed = true;
-						return { ...block, text: redacted };
-					}
-				} else if (block.type === "thinking") {
-					const redacted = redactSensitiveCredentials(block.thinking);
-					if (redacted !== block.thinking) {
-						changed = true;
-						return { ...block, thinking: redacted, thinkingSignature: undefined };
-					}
-				} else if (block.type === "toolCall") {
-					if (block.arguments) {
-						const { result: redactedArgs, changed: argsChanged } = redactSensitiveInObject(block.arguments);
-						if (argsChanged) {
-							changed = true;
-							const castArgs =
-								redactedArgs && typeof redactedArgs === "object" && !Array.isArray(redactedArgs)
-									? (redactedArgs as Record<string, unknown>)
-									: undefined;
-							return {
-								...block,
-								arguments: castArgs,
-								thoughtSignature: undefined,
-							} as AssistantMessage["content"][number];
-						}
-					}
-				}
-				return block;
-			});
-			return (changed ? { ...assistantMsg, content } : assistantMsg) as Message;
-		}
+		if (msg.role === "assistant") return redactSensitiveCredentialsInAssistant(msg);
 
 		return msg;
 	});
+}
+
+/** `msg` with its credential-shaped tokens redacted; the caller checks that redaction is active. */
+function redactSensitiveCredentialsInAssistant(msg: AssistantMessage): AssistantMessage {
+	let changed = false;
+	const content = msg.content.map((block): AssistantMessage["content"][number] => {
+		if (block.type === "text") {
+			const redacted = redactSensitiveCredentials(block.text);
+			if (redacted !== block.text) {
+				changed = true;
+				return { ...block, text: redacted };
+			}
+		} else if (block.type === "thinking") {
+			const redacted = redactSensitiveCredentials(block.thinking);
+			if (redacted !== block.thinking) {
+				changed = true;
+				return { ...block, thinking: redacted, thinkingSignature: undefined };
+			}
+		} else if (block.type === "toolCall") {
+			if (block.arguments) {
+				const { result: redactedArgs, changed: argsChanged } = redactSensitiveInObject(block.arguments);
+				if (argsChanged) {
+					changed = true;
+					const castArgs =
+						redactedArgs && typeof redactedArgs === "object" && !Array.isArray(redactedArgs)
+							? (redactedArgs as Record<string, unknown>)
+							: undefined;
+					return {
+						...block,
+						arguments: castArgs,
+						thoughtSignature: undefined,
+					} as AssistantMessage["content"][number];
+				}
+			}
+		}
+		return block;
+	});
+	return changed ? { ...msg, content } : msg;
 }
 
 export function transformMessages<TApi extends Api>(
@@ -982,25 +1061,17 @@ export function transformMessages<TApi extends Api>(
 	const responsesCompositeIdMap = new Map<string, string>();
 
 	const latestSurvivingAssistantIndex = getLatestSurvivingAssistantIndex(messages, model);
-	const invalidBoundThinkingAssistantIndexes = new Set<number>();
+	// The newest history rewrite before each assistant turn, for prefix-bound thinking (`unbindsThinking`).
+	const historyRewrittenAt = new Map<number, number>();
 	if (model.thinking?.prefixBinding) {
 		let latestRewriteAt: number | undefined;
 		for (let index = 0; index < messages.length; index++) {
 			const message = messages[index]!;
-			if (message.role === "user" && message.historyRewriteAt !== undefined) {
-				latestRewriteAt =
-					latestRewriteAt === undefined
-						? message.historyRewriteAt
-						: Math.max(latestRewriteAt, message.historyRewriteAt);
-			} else if (message.role === "toolResult" && message.prunedAt !== undefined) {
-				latestRewriteAt =
-					latestRewriteAt === undefined ? message.prunedAt : Math.max(latestRewriteAt, message.prunedAt);
-			} else if (
-				message.role === "assistant" &&
-				latestRewriteAt !== undefined &&
-				message.timestamp <= latestRewriteAt
-			) {
-				invalidBoundThinkingAssistantIndexes.add(index);
+			const rewriteAt = historyRewriteAt(message);
+			if (rewriteAt !== undefined) {
+				latestRewriteAt = latestRewriteAt === undefined ? rewriteAt : Math.max(latestRewriteAt, rewriteAt);
+			} else if (message.role === "assistant" && latestRewriteAt !== undefined) {
+				historyRewrittenAt.set(index, latestRewriteAt);
 			}
 		}
 	}
@@ -1092,13 +1163,9 @@ export function transformMessages<TApi extends Api>(
 			// conservative direction (degraded reasoning, not broken requests).
 			const isOfficialAnthropicSource = isAnthropicReplay && assistantMsg.provider === "anthropic";
 			const isSigningAnthropicTarget = isAnthropicTarget && model.compat.signingEndpoint;
-			// Signatures and redacted thinking are bound to the credential that minted them.
-			// Unknown provenance preserves legacy replay for imported and older sessions.
-			const foreignCredential =
-				isSigningAnthropicTarget &&
-				assistantMsg.credentialId !== undefined &&
-				targetCredentialId !== undefined &&
-				assistantMsg.credentialId !== targetCredentialId;
+			// Thinking bound to another credential, or to a prefix a history rewrite
+			// invalidated, is dropped.
+			const thinkingBound = unbindsThinking(assistantMsg, model, targetCredentialId, historyRewrittenAt.get(index));
 			const signingAnthropicInvolved = isOfficialAnthropicSource || isSigningAnthropicTarget;
 			// Compatible Anthropic-messages reasoning targets that accept
 			// unsigned thinking natively (Z.AI, DeepSeek, the generic
@@ -1163,13 +1230,7 @@ export function transformMessages<TApi extends Api>(
 				!assistantMsg.content.some(anthropicVisibleThinkingSurvivesReplay);
 
 			const transformedContent = assistantMsg.content.flatMap((block, blockIndex) => {
-				if (foreignCredential && (block.type === "thinking" || block.type === "redactedThinking")) return [];
-				if (
-					invalidBoundThinkingAssistantIndexes.has(index) &&
-					(block.type === "thinking" || block.type === "redactedThinking")
-				) {
-					return [];
-				}
+				if (thinkingBound && (block.type === "thinking" || block.type === "redactedThinking")) return [];
 				if (block.type === "thinking") {
 					// Only an aborted/errored turn's final (mid-stream) block can hold a
 					// partial signature; abandoned tool-use turns strip all. Drop the

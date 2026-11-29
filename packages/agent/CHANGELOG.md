@@ -12,6 +12,7 @@
 - Added `PrefixToolCallCache`, passed to the prune and shake passes as `prefixToolCalls`, and `compactionKeptStart()`
 - Added `AgentOptions.imagePlaceholder` (read with `Agent.imagePlaceholderFor(model)`) and `TokenizerOptions.imagePlaceholder`: the text a request carries in place of each image, which the tokenizer then counts instead of the image's pixels
 - Added `wrapFileMention(path, content)`, the `<file>` wrapper an `@file` mention sends for one file, so a host's converter and the tokenizer count the same text
+- `prepareBranchEntries` takes the summary request's transcript (`BranchTranscript`) and keeps the newest entries whose transcript fits the budget
 - `promptTokensOmitOutput` in `compaction`: whether `calculatePromptTokens` reads a usage's prompt buckets, which leave out the turn's own output
 
 ### Fixed
@@ -31,7 +32,8 @@
 - The context figure that the status line, compaction and the rate-limit fallback read now counts `$` Python output, `@file` mentions and a `!` command's terminal images, and no longer counts a `!!` or `$$` output that no request carries
 - Counting a stored custom message whose content is neither text nor blocks no longer throws
 - Fixed prune and shake reading the whole history on every pass after a compaction that kept no entry
-- Fixed branch summaries overrunning the summarizer's input on branches with described images or saved call notices
+- Fixed branch summaries overrunning the summarizer's input on branches of many short turns, described images or saved call notices, and leaving out an answer whose unfinished reasoning the summary request drops
+- Fixed the tokenizer charging a model for Anthropic server-tool calls and results (web search, tool search) that only Anthropic models on the producing provider are sent
 - Fixed compaction of a long history continuing to send summary requests after it was cancelled or had already failed
 
 ### Breaking Changes

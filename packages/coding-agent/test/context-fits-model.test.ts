@@ -8,9 +8,9 @@
  * carry text in place of each image is not charged the pixels the active
  * model's request carried. The status count is the active model's figure, so
  * it judges only the active model, and only when that model produced the usage
- * it anchors on; any other candidate is judged by its own count. The latest
- * answer that figure adds to the provider usage counts as the active model's
- * request replays it.
+ * it anchors on; any other candidate is judged by its own count, including the
+ * native content its request replays. The latest answer that figure adds to
+ * the provider usage counts as the active model's request replays it.
  */
 import { describe, expect, it } from "bun:test";
 import { cloneJsonTree } from "@oh-my-pi/pi-utils";
@@ -330,8 +330,8 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		const bedrock = getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-5-5");
 		const sessionManager = SessionManager.inMemory();
 		sessionManager.appendMessage({ role: "user", content: "Find the call sites.", timestamp: 1 });
-		// A native web search: its call and its ~2,500-token result, under the turn's 3,000-token output, so the
-		// output cap cannot hide them.
+		// A native web search: its call and its ~2,500-token result. The turn's 300 output tokens count only what the
+		// model wrote, not the result the server inserted, so the output cap leaves the result out.
 		const answer: AssistantMessage = {
 			role: "assistant",
 			content: [
@@ -361,10 +361,10 @@ describe("SessionMaintenance.contextFitsModel", () => {
 			model: claudeApi.id,
 			usage: {
 				input: 10_000,
-				output: 3_000,
+				output: 300,
 				cacheRead: 0,
 				cacheWrite: 0,
-				totalTokens: 13_000,
+				totalTokens: 10_300,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
 			stopReason: "stop",
@@ -533,5 +533,100 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		expect(
 			maintenance(retained, options).contextFitsModel({ ...sonnet, contextWindow: windowFor(sonnetTokens - 100) }),
 		).toBe(false);
+	});
+
+	// A sibling Claude model on the same deployment replays the active model's
+	// signed reasoning, billed at that turn's output size. Judged by the local
+	// floor, which leaves such reasoning to provider usage, the sibling was
+	// reported to fit a window that the replayed reasoning overflows.
+	it("charges a sibling Claude candidate the signed reasoning it replays", () => {
+		const opus = getBundledModel("anthropic", "claude-opus-5");
+		const sibling = { ...getBundledModel("anthropic", "claude-opus-5-5"), contextWindow: 2_000 };
+		const signed: AssistantMessage = {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "Check the call sites first.", thinkingSignature: "c2lnbmF0dXJl" },
+				{ type: "text", text: "Done." },
+			],
+			api: opus.api,
+			provider: opus.provider,
+			model: opus.id,
+			usage: {
+				input: 100,
+				output: 5_000,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 5_100,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		};
+		const retained: AgentMessage[] = [
+			{ role: "user", content: "Question?", timestamp: 0 },
+			signed,
+			{ role: "user", content: "And then?", timestamp: 2 },
+		];
+		const options = { usageTokens: 5_200, activeModel: opus };
+
+		expect(maintenance(retained, options).contextFitsModel(sibling)).toBe(false);
+		// Control: a candidate on another API gets the reasoning as visible text, which the same window holds.
+		expect(maintenance(retained, options).contextFitsModel(candidate)).toBe(true);
+	});
+
+	// An Anthropic model on the same provider is sent the active model's native
+	// server-tool blocks unchanged; another provider drops them. The local
+	// floor leaves those blocks to provider usage, so a large search result was
+	// free and the fallback request overflowed the candidate's window.
+	it("charges a same-provider Anthropic candidate the server-tool results it replays", () => {
+		const opus = getBundledModel("anthropic", "claude-opus-4-8");
+		const sonnet = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
+		const search: AssistantMessage = {
+			role: "assistant",
+			content: [
+				{
+					type: "anthropicServerTool",
+					block: {
+						type: "server_tool_use",
+						id: "srvtoolu_1",
+						name: "web_search",
+						input: { query: "release notes" },
+					},
+				},
+				{
+					type: "anthropicServerTool",
+					block: {
+						type: "web_search_tool_result",
+						tool_use_id: "srvtoolu_1",
+						// About 2,000 tokens: more than the candidate's 1,700-token budget.
+						content: [{ type: "web_search_result", encrypted_content: "c".repeat(8_000) }],
+					},
+				},
+				{ type: "text", text: "The release notes list three fixes." },
+			],
+			api: opus.api,
+			provider: opus.provider,
+			model: opus.id,
+			usage: {
+				input: 2_100,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2_110,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		};
+		const retained: AgentMessage[] = [
+			{ role: "user", content: "What changed?", timestamp: 0 },
+			search,
+			{ role: "user", content: "And then?", timestamp: 2 },
+		];
+		const options = { usageTokens: 2_200, activeModel: opus };
+
+		expect(maintenance(retained, options).contextFitsModel(sonnet)).toBe(false);
+		// Control: a candidate on another provider is not sent the blocks, so the same window holds the rest.
+		expect(maintenance(retained, options).contextFitsModel(candidate)).toBe(true);
 	});
 });

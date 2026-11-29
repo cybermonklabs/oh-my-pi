@@ -7083,13 +7083,21 @@ export class SessionManager {
 	 *
 	 * The discarded entry stays in the journal off-branch, so a discarded
 	 * assistant turn keeps its billed usage: session totals and `omp stats`
-	 * count every entry.
+	 * count every entry. Its line on disk is the one written when it was
+	 * appended, so the marker also records the turn's `errorMessage`: a retry
+	 * cap sets it on the in-memory message after that append.
 	 */
 	async discardEntryDurably(entryId: string): Promise<void> {
 		const entry = this.#index.get(entryId);
 		if (!entry) return;
 		const children = this.#index.childrenOf(entryId);
-		this.branchWithSummary(entry.parentId, "", { kind: DISCARDED_ENTRY_BRANCH_MARKER, discardedEntryId: entryId });
+		const errorMessage =
+			entry.type === "message" && entry.message.role === "assistant" ? entry.message.errorMessage : undefined;
+		this.branchWithSummary(entry.parentId, "", {
+			kind: DISCARDED_ENTRY_BRANCH_MARKER,
+			discardedEntryId: entryId,
+			...(errorMessage === undefined ? {} : { errorMessage }),
+		});
 		if (children.every((child): child is ServiceTierChangeEntry => child.type === "service_tier_change")) {
 			for (const child of children) this.appendServiceTierChange(child.serviceTier);
 		}
