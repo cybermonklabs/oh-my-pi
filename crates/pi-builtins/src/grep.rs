@@ -6407,6 +6407,76 @@ mod tests {
 		}
 	}
 
+	/// GNU grep 3.11 reads a range in de_DE.ISO-8859-1 by the locale's
+	/// collation, and so does S, over characters, where an end is a byte
+	/// outside ASCII: none of these nine commands finds a match, and none is an
+	/// error (two have no `-i`). The release read such a range by the values
+	/// of its bytes, so four counted 1 where a byte lay between the ends, and
+	/// five refused a range whose ends it took backwards. Each runs where the
+	/// system loads the locale, and a test host takes the process's `LOCPATH`.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_range_with_a_byte_end_in_a_collated_byte_locale_answers_as_gnu() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let mut vars = vec![("LC_ALL", "de_DE.ISO-8859-1")];
+		let locpath = std::env::var("LOCPATH").ok();
+		if let Some(locpath) = &locpath {
+			vars.push(("LOCPATH", locpath.as_str()));
+		}
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		for (key, value) in &vars {
+			probe.set_test_var(key, value);
+		}
+		if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set)
+		{
+			eprintln!("skipping: the de_DE.ISO-8859-1 locale is not installed");
+			return;
+		}
+		let mut differ = Vec::new();
+		for (flags, pattern, stdin) in [
+			(&b"-c"[..], &b"[a-\xff]"[..], &b"\xc3\n"[..]),
+			(b"-ic", b"[\xff-z]", b"_\n"),
+			(b"-ic", b"[\xc3-z]", b"a\n"),
+			(b"-ic", b"[\xc3-z]", b"_\n"),
+			(b"-ic", b"[\xc3-z]", b"\xff\n"),
+			(b"-ic", b"[\xc3-z]", b"\xc4\xb1\n"),
+			(b"-ic", b"[\x80-\xff]", b"\xe9\n"),
+			(b"-c", b"[\x80-\xff]", b"\xc3\n"),
+			(b"-ic", b"[\x80-\xff]", b"\xc3\n"),
+		] {
+			let argv = [OsStr::new("grep"), OsStr::from_bytes(flags), OsStr::from_bytes(pattern)];
+			let (code, out, _) = crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+			if (code, out.as_slice()) != (1, &b"0\n"[..]) {
+				differ.push(format!(
+					"grep {} {} on {}: ({code}, {})",
+					flags.escape_ascii(),
+					pattern.escape_ascii(),
+					stdin.escape_ascii(),
+					out.escape_ascii()
+				));
+			}
+		}
+		assert!(differ.is_empty(), "LC_ALL=de_DE.ISO-8859-1, {} of 9 differ:\n{}", differ.len(), differ.join("\n"));
+	}
+
+	/// GNU grep 3.11 reads a range by the values of its bytes in the C and
+	/// POSIX locales: `\xc3` is in `[a-\xff]`, and one line counts. The release
+	/// read it so, and still does where a range with a byte end reads otherwise
+	/// in a collated byte locale.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_range_with_a_byte_end_in_the_c_and_posix_locales_reads_by_byte_value() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		for locale in ["C", "POSIX"] {
+			let argv = [OsStr::new("grep"), OsStr::new("-c"), OsStr::from_bytes(b"[a-\xff]")];
+			let vars = [("LC_ALL", locale)];
+			let (code, out, _) = crate::host::run_extra_bytes(&argv, b"\xc3\n", Path::new("/"), &vars).await;
+			assert_eq!((code, out.as_slice()), (0, &b"1\n"[..]), "LC_ALL={locale}");
+		}
+	}
+
 	/// GNU grep 3.11 reads `-P`'s `\d` as the ASCII digits alone in a UTF-8
 	/// locale, whichever PCRE2 it is built with, while `\p{Nd}` still holds
 	/// every decimal digit, `é` is still one character of either case, and a
