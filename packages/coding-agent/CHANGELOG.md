@@ -79,6 +79,7 @@
 - Selective commits: a bare `take(path)` now refuses, naming the units, when it would add `pre-existing` lines or another agent's lines to the commit ([#20036](https://github.com/can1357/oh-my-pi/issues/20036), [#20221](https://github.com/can1357/oh-my-pi/pull/20221) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - The `cache` status segment shows again under the built-in `nerd` and `full` presets, and the preset's `hostname`, `time` and `time_spent` segments update on their own again ([#20911](https://github.com/can1357/oh-my-pi/issues/20911)).
 - A tool card that is still running, such as a `hub` wait, keeps animating and shows its result when a new turn starts before it finishes ([#11136](https://github.com/can1357/oh-my-pi/issues/11136)).
+- The context figure in the status line and `/context` now counts the model's latest answer, which the next request sends, instead of reading low by that answer's size until the next response arrives ([#20888](https://github.com/can1357/oh-my-pi/pull/20888) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
