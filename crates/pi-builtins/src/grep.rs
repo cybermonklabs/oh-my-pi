@@ -514,16 +514,18 @@ struct Options {
 }
 
 impl Options {
-	/// Writes the group separator and the record terminator after it, and
-	/// returns whether there is a separator (none without a context option or
-	/// under `--no-group-separator`). The sink and
-	/// [`FileSearch::write_separator`] both write it through here.
+	/// Writes the group separator and a newline after it, and returns whether
+	/// there is a separator (none without a context option or under
+	/// `--no-group-separator`). The sink and [`FileSearch::write_separator`]
+	/// both write it through here.
 	fn write_group_separator(&self, out: &mut impl Write) -> io::Result<bool> {
 		let Some(separator) = &self.group_separator else {
 			return Ok(false);
 		};
 		out.write_all(separator)?;
-		out.write_all(&[self.record.terminator])?;
+		// GNU grep ends the separator with a newline under `-z` too, where
+		// the records it separates end with NUL.
+		out.write_all(b"\n")?;
 		Ok(true)
 	}
 }
@@ -5428,8 +5430,9 @@ mod tests {
 	/// nothing (`-o` whose only matches are empty), and even where the two
 	/// groups' lines would be adjacent; an input that selects nothing adds
 	/// none, and `-c`, `-l` and `-L` print none. Under `-v` with a negative
-	/// `-m` an input whose run of lines starts a group counts too. Each answer
-	/// is GNU grep 3.11's, measured in the C and C.UTF-8 locales.
+	/// `-m` an input whose run of lines starts a group counts too. Under `-z`
+	/// the separator ends with a newline, though the records end with NUL.
+	/// Each answer is GNU grep 3.11's, measured in the C and C.UTF-8 locales.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn context_groups_of_different_inputs_are_separated() {
 		let tree = tempfile::tempdir().unwrap();
@@ -5443,6 +5446,11 @@ mod tests {
 			("dsep/1", "a\nb\nc\n"),
 			("dsep/2", "a\nb\nc\n"),
 			("dsep2/f", "b\n"),
+			("bin", "a\nb\0\nc\n"),
+			("zabc", "a\0b\0c\0"),
+			("ztwog", "b\0x\0y\0z\0b\0"),
+			("dz/1", "a\0b\0c\0"),
+			("dz/2", "a\0b\0c\0"),
 		] {
 			let path = tree.path().join(name);
 			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -5453,6 +5461,7 @@ mod tests {
 		let stdin = "(standard input):b\n(standard input)-c\n";
 		let sep = std::path::MAIN_SEPARATOR_STR;
 		let dirs = &"dsep/1:b\ndsep/1-c\n--\ndsep/2:b\ndsep/2-c\n".replace('/', sep);
+		let zdirs = &"dz/1:b\0dz/1-c\0--\ndz/2:b\0dz/2-c\0".replace('/', sep);
 		// Standard input holds the lines of `abc`. Each row exits 0 and writes
 		// nothing to stderr.
 		for (args, want) in [
@@ -5483,11 +5492,15 @@ mod tests {
 			(&["-A1", "--group-separator=XX", "b", "abc", "abc"], "abc:b\nabc-c\nXX\nabc:b\nabc-c\n"),
 			(&["-A1", "--group-separator=", "b", "abc", "abc"], "abc:b\nabc-c\n\nabc:b\nabc-c\n"),
 			(&["-A1", "--no-group-separator", "b", "abc", "abc"], "abc:b\nabc-c\nabc:b\nabc-c\n"),
+			(&["-z", "-A1", "b", "zabc", "zabc"], "zabc:b\0zabc-c\0--\nzabc:b\0zabc-c\0"),
+			(&["-z", "-A1", "b", "ztwog"], "b\0x\0--\nb\0"),
+			(&["-z", "-r", "-A1", "b", "dz"], zdirs),
 			(&["b", "abc", "abc"], "abc:b\nabc:b\n"),
 			(&["-o", "b", "abc", "abc"], "abc:b\nabc:b\n"),
 			(&["-o", "-A1", "b", "abc", "abc"], "abc:b\n--\nabc:b\n"),
 			(&["-o", "-A1", "-e", "b", "-e", "q*", "t", "abc"], "--\nabc:b\n"),
 			(&["-o", "-A1", "-e", "b", "-e", "q*", "abc", "t", "abc"], "abc:b\n--\n--\nabc:b\n"),
+			(&["-I", "-A1", "b", "abc", "bin", "abc"], two),
 			(&["-r", "-A1", "b", "dsep"], dirs),
 			(&["-r", "-A1", "b", "dsep", "abc"], &format!("{dirs}--\n{one}")),
 			(&["-r", "-A1", "b", "dsep2", "dsep"], &format!("dsep2{sep}f:b\n--\n{dirs}")),
@@ -5528,6 +5541,47 @@ mod tests {
 				(code, want, want_err),
 				"{args:?}"
 			);
+		}
+	}
+
+	/// Failure: under `-I`, a file whose NUL comes after its first read printed
+	/// the lines before the NUL, then was skipped as binary, which dropped both
+	/// its lines' place among the groups and its selected lines: under `-r`
+	/// those lines had no `--` in front though an earlier file had selected a
+	/// line, and the lines of the inputs after it had no `--` in front either.
+	/// Each answer is GNU grep 3.11's, measured in the C and C.UTF-8 locales;
+	/// under `-r` the files of a directory are in path order.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_file_skipped_as_binary_after_printing_keeps_its_group_separator() {
+		let tree = tempfile::tempdir().unwrap();
+		let late_nul = [&b"b\n"[..], &b"x\n".repeat(600_000)[..], b"\0\nb\n"].concat();
+		for (name, text) in [
+			("ipqr/p", &b"a\nb\nc\n"[..]),
+			("ipqr/q", &late_nul[..]),
+			("ipqr/r", b"a\nb\nc\n"),
+			("iq/1", &late_nul[..]),
+			("iq/2", b"a\nb\nc\n"),
+		] {
+			let path = tree.path().join(name);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, text).unwrap();
+		}
+		let sep = std::path::MAIN_SEPARATOR_STR;
+		let ipqr = "ipqr/p:b\nipqr/p-c\n--\nipqr/q:b\nipqr/q-x\n--\nipqr/r:b\nipqr/r-c\n";
+		let ipqr = ipqr.replace('/', sep);
+		let iq = "iq/1:b\n--\niq/2:b\n".replace('/', sep);
+		// Standard input holds the lines of `ipqr/q`. Each row exits 0 and
+		// writes nothing to stderr.
+		let stdin = std::str::from_utf8(&late_nul).unwrap();
+		for (args, want) in [
+			(&["-r", "-I", "-A1", "b", "ipqr"][..], ipqr.as_str()),
+			(&["-I", "-A0", "b", "ipqr/q", "ipqr/p"], "ipqr/q:b\n--\nipqr/p:b\n"),
+			(&["-I", "-A0", "b", "-", "ipqr/p"], "(standard input):b\n--\nipqr/p:b\n"),
+			(&["-r", "-I", "-A0", "b", "iq"], iq.as_str()),
+			(&["--line-buffered", "-r", "-I", "-A0", "b", "iq"], iq.as_str()),
+		] {
+			let (code, capture) = run_async_util::<Grep>(args, stdin, tree.path()).await;
+			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, want, ""), "{args:?}");
 		}
 	}
 
