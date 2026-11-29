@@ -12163,6 +12163,52 @@ mod tests {
 		}
 	}
 
+	/// GNU sed 4.9 and S leave each of these lines as it is, measured in locales
+	/// made with `localedef`: in a locale with Turkish case rules a
+	/// back-reference under `I` repeats `Ii` by a group of `ı` no more than `ii`
+	/// by one of `İ`, and GNU finds no match of a pattern that is a whole line
+	/// of ASCII ending in `i`. The release reads such a pattern as S does; GNU
+	/// folds `ı` and `İ` otherwise, as `II` for `\(ı\)\1` shows. The rows run in
+	/// tr_TR.UTF-8 and crh_UA.UTF-8 where the system loads them with those
+	/// rules, and a test host takes the process's `LOCPATH`. Regressed: the
+	/// pattern was read with Turkish case rules, which took `i` for `İ` and `ı`
+	/// for `I` in the text the back-reference repeats.
+	#[test]
+	fn a_back_reference_under_the_i_flag_in_a_turkic_locale_is_read_as_the_engine_reads_it() {
+		let locpath = std::env::var("LOCPATH").ok();
+		for locale in ["tr_TR.UTF-8", "crh_UA.UTF-8"] {
+			let host_in = |stdin: &str| {
+				let (mut host, capture) = Host::for_test("sed", stdin.as_bytes().to_vec(), "/");
+				host.set_test_var("LC_ALL", locale);
+				if let Some(locpath) = &locpath {
+					host.set_test_var("LOCPATH", locpath);
+				}
+				(host, capture)
+			};
+			let (probe, _) = host_in("");
+			if !crate::locale::ctype_is_utf8(&probe) || !crate::locale::ctype_is_turkic(&probe) {
+				eprintln!("skipping: the {locale} locale has no Turkish case rules here");
+				continue;
+			}
+			for (script, stdin) in [
+				("s/\\(\u{131}\\)\\1/<&>/I", "Ii\n"),
+				("s/\\(\u{130}\\)\\1/<&>/I", "ii\n"),
+				("s/\\(\u{130}\\)x\\1/<&>/I", "ixi\n"),
+			] {
+				let (mut host, capture) = host_in(stdin);
+				let argv = Sed::rewrite_argv(vec!["sed".into(), script.into()]).unwrap();
+				let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+				let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+				assert_eq!(
+					(code, capture.out().as_str()),
+					(0, stdin),
+					"LC_ALL={locale} sed {script:?} on {stdin:?}: {}",
+					capture.err()
+				);
+			}
+		}
+	}
+
 	#[test]
 	fn a_hash_after_a_command_starts_a_comment() {
 		// As in GNU sed 4.9, a `#` after a `;` starts a comment, and a label
