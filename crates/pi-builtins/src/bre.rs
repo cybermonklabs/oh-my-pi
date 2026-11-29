@@ -2461,6 +2461,12 @@ mod tests {
 			(&[b"-n", br"x*\B\`\{,2\}y"], b"ay\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
 			(&[b"-nw", br"\(x*\)\1\B\`*y"], b"*y\n*yay\n", (0, b"1:*y\n"), &["C.UTF-8"]),
 			(&[b"-nw", br"\(x*\)\1\B\`*y"], b"*y\n*yay\n", (1, b""), &["C"]),
+			// A second interval right after the interval of a repeated escape
+			// is stepped over too, as the first is: the anchor is optional, and
+			// `{,2}` is no text. In C, where `\B` before the escapes pins the
+			// line to start with y, GNU grep selects no line `{,2}y`.
+			(&[b"-cE", br"\B\`\`{,2}{,2}y"], b"{,2}y\n", NONE, &["C"]),
+			(&[b"-nE", br"\`{,2}{,2}y"], b"y\nxy\n{,2}y\n", (0, b"1:y\n2:xy\n3:{,2}y\n"), BOTH),
 		];
 		let mut differ = Vec::new();
 		for &(args, stdin, (code, out), locales) in rows {
