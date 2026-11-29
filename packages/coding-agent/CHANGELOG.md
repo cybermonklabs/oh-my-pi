@@ -30,6 +30,7 @@
 
 ### Fixed
 
+- On Linux, bash tool commands and eval kernels, with the processes they start, are now preferred over Oh My Pi when the kernel's OOM killer picks one process to kill ([#20824](https://github.com/can1357/oh-my-pi/pull/20824) by [@sjawhar](https://github.com/sjawhar))
 - Models hub thinking-level chips now use the configured symbol preset (NerdFont, ascii) instead of always drawing unicode glyphs ([#21016](https://github.com/can1357/oh-my-pi/issues/21016))
 - Extensions loaded by the compiled binary can import `@oh-my-pi/pi-coding-agent/autolearn/settings` ([#16454](https://github.com/can1357/oh-my-pi/issues/16454))
 - The todo reminder no longer auto-continues a turn that ends a question round with a recommendation (`➡️ Recommended: …`, `I recommend …`) ([#17253](https://github.com/can1357/oh-my-pi/issues/17253))
