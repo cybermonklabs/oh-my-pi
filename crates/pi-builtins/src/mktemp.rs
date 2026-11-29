@@ -21,7 +21,6 @@ use rand::{
 	rngs::{self, SmallRng},
 };
 use thiserror::Error;
-use uucore::display::Quotable;
 
 use crate::host::{Host, Utility, forward_slash_display, format_usage, matches_parser, os_bytes};
 
@@ -47,9 +46,10 @@ const TMPDIR_ENV_VARS: &[&str] = &["TMPDIR", "TMP", "TEMP"];
 
 const FALLBACK_TMPDIR: &str = "/tmp";
 
-/// A refusal. The four that name a template or suffix, which may hold bytes
-/// that are not UTF-8, carry it already quoted as GNU quotes it in the
-/// shell's locale (see [`Params::from`]): the error's `Display` has no host.
+/// A refusal. Those that name a template, a suffix or a path, which may hold
+/// bytes that are not UTF-8, carry it already quoted as GNU quotes it in the
+/// shell's locale (see [`Params::from`] and [`exec`]): the error's
+/// `Display` has no host.
 #[derive(Error, Debug)]
 enum MkTempError {
 	#[error("with --suffix, template {0} must end in X")]
@@ -64,14 +64,14 @@ enum MkTempError {
 	#[error("invalid suffix {0}, contains directory separator")]
 	SuffixContainsDirSeparator(String),
 
-	#[error("invalid template, {}; with --tmpdir, it may not be absolute", .0.quote())]
-	InvalidTemplate(OsString),
+	#[error("invalid template, {0}; with --tmpdir, it may not be absolute")]
+	InvalidTemplate(String),
 
 	#[error("too many templates")]
 	TooManyTemplates,
 
-	#[error("failed to create {} via template {}: No such file or directory", .0, .1.quote())]
-	NotFound(String, PathBuf),
+	#[error("failed to create {0} via template {1}: No such file or directory")]
+	NotFound(&'static str, String),
 
 	#[error(transparent)]
 	Io(#[from] io::Error),
@@ -215,7 +215,7 @@ impl Params {
 			return Err(MkTempError::PrefixContainsDirSeparator(quoted(&template)));
 		}
 		if tmpdir.is_some() && Path::new(prefix_from_template).is_absolute() {
-			return Err(MkTempError::InvalidTemplate(template));
+			return Err(MkTempError::InvalidTemplate(quoted(&template)));
 		}
 		let split = prefix_from_template
 			.as_encoded_bytes()
@@ -472,14 +472,13 @@ fn dry_exec(tmpdir: &Path, prefix: &OsStr, rand: usize, suffix: &OsStr) -> PathB
 fn make_temp(
 	fs: &BlockingFs,
 	dir: &Path,
-	display_dir: &Path,
 	prefix: &OsStr,
 	rand: usize,
 	suffix: &OsStr,
 	make_dir: bool,
-) -> Result<PathBuf, MkTempError> {
+) -> io::Result<PathBuf> {
 	let options = TempOptions::new().prefix(prefix).random_len(rand).suffix(suffix);
-	let created = if make_dir {
+	if make_dir {
 		fs.create_temp_dir(dir, &options)
 	} else {
 		fs.create_temp(dir, &options).and_then(|(path, file)| match file.close() {
@@ -490,21 +489,7 @@ fn make_temp(
 				Err(error)
 			},
 		})
-	};
-	created.map_err(|err| {
-		if err.kind() == ErrorKind::NotFound {
-			let kind = if make_dir { "directory" } else { "file" };
-			let mut filename = prefix.to_os_string();
-			filename.push("X".repeat(rand));
-			filename.push(suffix);
-			MkTempError::NotFound(
-				kind.to_string(),
-				display_join(display_dir, &filename),
-			)
-		} else {
-			err.into()
-		}
-	})
+	}
 }
 
 fn exec(
@@ -518,7 +503,25 @@ fn exec(
 	// Only the filesystem-facing form is resolved. The returned path retains
 	// the spelling implied by the user's operands, which scripts consume.
 	let resolved_dir = host.resolve(dir);
-	let created = make_temp(host.fs(), &resolved_dir, dir, prefix, rand, suffix, make_dir)?;
+	let created = make_temp(host.fs(), &resolved_dir, prefix, rand, suffix, make_dir).map_err(|err| {
+		if err.kind() == ErrorKind::NotFound {
+			// The template as the user wrote it, quoted as GNU quotes it in
+			// the shell's locale.
+			let mut filename = prefix.to_os_string();
+			filename.push("X".repeat(rand));
+			filename.push(suffix);
+			let template = display_join(dir, &filename);
+			MkTempError::NotFound(
+				if make_dir { "directory" } else { "file" },
+				crate::locale::gnu_quote_bytes(
+					crate::locale::ctype_is_utf8(host),
+					template.as_os_str().as_encoded_bytes(),
+				),
+			)
+		} else {
+			err.into()
+		}
+	})?;
 	let filename = pi_vfs::file_name(&created).expect("temporary path has a file name");
 	Ok(display_join(dir, &filename))
 }
@@ -861,5 +864,44 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	/// Failure mode: the two refusals that name a template and were left on
+	/// `os_display`'s quote, which takes no locale, wrote `'…'` in C.UTF-8
+	/// where GNU writes `‘…’`, and `$'/\xFFXXX'` where GNU writes `'/\377XXX'`
+	/// in C and `‘/\377XXX’` in C.UTF-8: `--tmpdir` with a template that is
+	/// absolute (`invalid template`) and a directory that does not exist
+	/// (`failed to create file via template`). The rows in C with a template
+	/// that is text are guards: they pass before the fix.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn the_other_refusals_that_name_a_template_are_quoted_as_gnu_quotes_it() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		let invalid = "invalid template, {}; with --tmpdir, it may not be absolute";
+		let missing = "failed to create file via template {}: No such file or directory";
+		let cases: [(&str, &[&[u8]], &str, &str); 6] = [
+			("C", &[b"--tmpdir", b"/abcXXX"], invalid, "'/abcXXX'"),
+			("C.UTF-8", &[b"--tmpdir", b"/abcXXX"], invalid, "\u{2018}/abcXXX\u{2019}"),
+			("C", &[b"--tmpdir", b"/\xffXXX"], invalid, "'/\\377XXX'"),
+			("C.UTF-8", &[b"--tmpdir", b"/\xffXXX"], invalid, "\u{2018}/\\377XXX\u{2019}"),
+			("C", &[b"-p", b"/nosuchdir", b"aXXX"], missing, "'/nosuchdir/aXXX'"),
+			("C.UTF-8", &[b"-p", b"/nosuchdir", b"aXXX"], missing, "\u{2018}/nosuchdir/aXXX\u{2019}"),
+		];
+		let mut wrong = Vec::new();
+		for (locale, args, message, quoted) in cases {
+			let (_dir, root) = canonical_tempdir();
+			let argv: Vec<&OsStr> = std::iter::once(OsStr::new("mktemp"))
+				.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+				.collect();
+			let vars = [("LC_ALL", locale)];
+			let (code, out, err) = crate::host::run_extra_bytes(&argv, b"", &root, &vars).await;
+			let want = format!("mktemp: {}\n", message.replace("{}", quoted));
+			let err = String::from_utf8_lossy(&err).into_owned();
+			if (code, out.as_slice(), err.as_str()) != (1, &b""[..], want.as_str()) {
+				wrong.push(format!("{locale} {argv:?}: {err:?}, want {want:?}"));
+			}
+		}
+		assert!(wrong.is_empty(), "{wrong:#?}");
 	}
 }
