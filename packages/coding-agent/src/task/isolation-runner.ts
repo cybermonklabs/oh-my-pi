@@ -467,13 +467,6 @@ function renderIsolationError(context: IsolationErrorContext): string {
 }
 
 /**
- * Ids whose isolated launch on this thread is between its id check and the end of its run. The workspace slot is
- * keyed by the id, so a second isolated launch of an id is refused while the first is still on its way to
- * registering it, as it is once the first holds it.
- */
-const launchingIsolatedIds = new Set<string>();
-
-/**
  * Run a subagent inside an isolation worktree and capture its changes.
  *
  * Branch mode: on success, commits the diff onto `omp/task/${agentId}` and
@@ -534,8 +527,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let runEndCleanup: Promise<void> | undefined;
 	/** The run's IRC wake hold, released only once the run-end capture is done. */
 	let releaseIrcWakes: (() => void) | undefined;
-	/** Set once this launch holds its id's reservation in {@link launchingIsolatedIds}. */
-	let reserved = false;
+	/** The launch reservation of the id this launch holds, from the registry on main. */
+	let reservation: string | undefined;
 	const refusal = (): SingleResult => ({
 		...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)),
 		isolated: true,
@@ -636,13 +629,13 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	try {
 		// The workspace slot is keyed by the id, and an agent holding the id owns the
 		// checkout there: the id must be free before the workspace opens. The launch
-		// reserves the id in the same synchronous step as it checks the reservations,
-		// so no second isolated launch of the id passes while this one awaits the
-		// registry check below.
-		if (launchingIsolatedIds.has(opts.agentId)) return refusal();
-		launchingIsolatedIds.add(opts.agentId);
-		reserved = true;
-		if (!(await freeAgentIdForSpawn(AgentRegistry.global(), opts.agentId))) return refusal();
+		// reserves the id in main's registry, in one step with checking that no other
+		// launch on any thread holds it, then asks whether the id is free while it
+		// holds that reservation.
+		const registry = AgentRegistry.global();
+		reservation = registry.reserveLaunch(opts.agentId);
+		if (reservation === undefined) return refusal();
+		if (!(await freeAgentIdForSpawn(registry, opts.agentId))) return refusal();
 		workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
 		const isolationDir = workspace.dir;
 		const runChanges = await trackChanges(workspace, opts.context.repoRoot);
@@ -650,6 +643,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		const result = await runSubprocess({
 			...opts.baseOptions,
 			worktree: isolationDir,
+			launchReservation: reservation,
 			preloadedExtensionPaths: undefined,
 			preloadedPreparedExtensions: undefined,
 			preloadedCustomToolPaths: undefined,
@@ -800,6 +794,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	} catch (err) {
 		return rememberAgentArtifacts(opts.buildFailureResult(err));
 	} finally {
+		/** The workspace cleanup this `finally` hands on to go on after the result. */
+		let handedOn: Promise<unknown> | undefined;
 		try {
 			// The run-end capture is done with the worktree. A release asked for
 			// before now captures and cleans up from here, and owns the cleanup; the
@@ -815,6 +811,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			const released = isolationRelease.end();
 			if (released && deferredCleanup && !deferredCleanupAwaited) {
 				trackLateCleanup(released, { agentId: opts.agentId, resource: "isolation" });
+				handedOn = released;
 				opts.baseOptions.onCleanupDeferred?.(released.catch(() => undefined));
 			} else if (released) {
 				await released.catch(error => {
@@ -855,21 +852,36 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					.whenReleased(opts.agentId)
 					.then(() => isolationRelease.settled ?? takeCleanupOver());
 				trackLateCleanup(completion, { agentId: opts.agentId, resource: "isolation" });
+				handedOn = completion;
 				opts.baseOptions.onCleanupDeferred?.(completion.catch(() => undefined));
 			} else {
 				// No release was asked for or is in flight, and no adoption holds
 				// the agent: this run's end takes the cleanup over, which a release
 				// called later only waits for.
 				const cleanup = takeCleanupOver();
-				if (deferredCleanup) trackLateCleanup(cleanup, { agentId: opts.agentId, resource: "isolation" });
-				else await cleanup;
+				if (deferredCleanup) {
+					trackLateCleanup(cleanup, { agentId: opts.agentId, resource: "isolation" });
+					handedOn = cleanup;
+				} else {
+					await cleanup;
+				}
 			}
 			// The run's end is done with the worktree: a held peer message may now wake a turn in it.
 			if (releaseIrcWakes && opts.baseOptions.deferIrcWakeRelease)
 				opts.baseOptions.deferIrcWakeRelease(releaseIrcWakes);
 			else releaseIrcWakes?.();
 		} finally {
-			if (reserved) launchingIsolatedIds.delete(opts.agentId);
+			// The id is this launch's until the workspace cleanup this `finally` hands on, and the cleanup the run
+			// deferred, have settled, whether they succeed or fail: until then a second launch of the id would open
+			// its workspace where that cleanup still deletes.
+			const held = reservation;
+			if (held !== undefined) {
+				const registry = AgentRegistry.global();
+				const release = () => registry.releaseLaunch(opts.agentId, held);
+				const pending = [handedOn, deferredCleanup].filter(cleanup => cleanup !== undefined);
+				if (pending.length > 0) void Promise.allSettled(pending).then(release);
+				else release();
+			}
 		}
 	}
 }

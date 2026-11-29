@@ -126,6 +126,14 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		return this.#remote.callSync("reopen", id, expected);
 	}
 
+	reserveLaunch(id: string, token?: string): string | undefined {
+		return this.#remote.callSync("reserveLaunch", id, token);
+	}
+
+	releaseLaunch(id: string, token: string): void {
+		this.#remote.callSync("releaseLaunch", id, token);
+	}
+
 	setHistory(
 		id: string,
 		history: AgentHistorySummary,

@@ -18,9 +18,10 @@
  *   revive runs; the worker keeps the revive state itself.
  * - on worker death: every adoption that names that worker drops its warm
  *   revive (the next `ensureLive` cold-revives through the persisted factory),
- *   every registry ref holding a session homed there is detached and turns
- *   `parked` (session file on disk) or `aborted`, and the mirrors close, so
- *   in-flight commands reject with an error naming the worker. The thread
+ *   the launch reservations it took are released, every registry ref holding
+ *   a session homed there is detached and turns `parked` (session file on
+ *   disk) or `aborted`, and the mirrors close, so in-flight commands reject
+ *   with an error naming the worker. The thread
  *   holds each such agent's journal until it has stopped, so the lifecycle
  *   holds a ref with a session file as a park in flight until then
  *   (`AgentLifecycleManager.parkUntil`), and a revive waits for it.
@@ -138,6 +139,8 @@ export class MainSessionBridge {
 	/** The worker's revive table functions, which every adoption from it shares (see `RemoteAgentLifecycle.adopt`). */
 	#reviveParked: ((expected: AgentRef, entry: ParkedReviveEntry) => Promise<AgentSessionHandle>) | undefined;
 	#dropParked: ((entry: ParkedReviveEntry) => unknown) | undefined;
+	/** Launch reservations this worker took and has not released, by id. */
+	readonly #launches = new Map<string, { registry: AgentRegistry; token: string }>();
 	/** Aborts IRC waits the worker parked on main. */
 	readonly exited = new AbortController();
 
@@ -253,6 +256,23 @@ export class MainSessionBridge {
 		});
 	}
 
+	/**
+	 * Reserve `id` in `registry` for a launch on this worker (see {@link AgentRegistry.reserveLaunch}); a new
+	 * reservation is kept here until the worker releases it or exits. A confirmation of a token another thread holds
+	 * records nothing here: that reservation stays its holder's.
+	 */
+	reserveLaunch(registry: AgentRegistry, id: string, token?: string): string | undefined {
+		const reserved = registry.reserveLaunch(id, token);
+		if (reserved !== undefined && token === undefined) this.#launches.set(id, { registry, token: reserved });
+		return reserved;
+	}
+
+	/** Release this worker's launch reservation of `id` when `token` holds it. */
+	releaseLaunch(registry: AgentRegistry, id: string, token: string): void {
+		registry.releaseLaunch(id, token);
+		if (this.#launches.get(id)?.token === token) this.#launches.delete(id);
+	}
+
 	/** The worker died: see the module doc for the ordering. */
 	exit(reason: string): void {
 		this.exited.abort(new Error(`Subagent worker ${this.#peer.threadId} exited: ${reason}`));
@@ -267,6 +287,8 @@ export class MainSessionBridge {
 		for (const lifecycle of this.#lifecycles) {
 			lifecycle.forgetRevivers(reviveOnWorker, adoption => adoption.threadId === threadId);
 		}
+		for (const [id, launch] of this.#launches) launch.registry.releaseLaunch(id, launch.token);
+		this.#launches.clear();
 		const registry = AgentRegistry.global();
 		const mainLifecycle = AgentLifecycleManager.global();
 		const ended = this.#peer.ended;
@@ -323,6 +345,8 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 		register: (registry, input) => registry.register(input),
 		registerIfAvailable: (registry, input, expected) => registry.registerIfAvailable(input, expected),
 		reopen: (registry, id, expected) => registry.reopen(id, expected),
+		reserveLaunch: (registry, id, token) => bridge.reserveLaunch(registry, id, token),
+		releaseLaunch: (registry, id, token) => bridge.releaseLaunch(registry, id, token),
 		setHistory: (registry, id, history, expectedSessionFile, expected) =>
 			registry.setHistory(id, history, expectedSessionFile, expected),
 		setStatus: (registry, id, status, expected) => registry.setStatus(id, status, expected),

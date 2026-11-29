@@ -331,6 +331,16 @@ export interface AgentRegistryApi {
 	/** Start a fresh `parked` generation for the killed ref `expected`. */
 	reopen(id: string, expected: AgentRef): AgentRef | undefined;
 	/**
+	 * Reserve `id` for a fresh launch in one step, or confirm a reservation. Without `token`: when no launch holds a
+	 * reservation of `id` and no agent holds it, reserve it and return a new token; a parked agent without a session
+	 * lets the reservation through, since only `freeAgentIdForSpawn`, which the launch runs while it holds the
+	 * reservation, can tell a dead one it reclaims from one that is revivable (a refusal there releases the
+	 * reservation). Else `undefined`. With `token`: `token` when it holds the reservation of `id`, else `undefined`.
+	 */
+	reserveLaunch(id: string, token?: string): string | undefined;
+	/** Release the launch reservation of `id` when `token` holds it. */
+	releaseLaunch(id: string, token: string): void;
+	/**
 	 * Attach transcript-derived identity and telemetry without changing lifecycle state, when `id` still matches
 	 * `expected` and its transcript is `expectedSessionFile`, each when given.
 	 */
@@ -414,6 +424,8 @@ export class AgentRegistry implements AgentRegistryApi {
 	readonly #listeners = new Set<RegistryListener>();
 	/** Last generation minted for a ref object of this registry. */
 	#generation = 0;
+	/** Launch reservations: the token of the launch holding each reserved id. */
+	readonly #launches = new Map<string, string>();
 	/** Which of these agents are blocked until others finish. */
 	readonly awaits: AgentAwaitsApi = new AgentAwaits();
 
@@ -475,6 +487,21 @@ export class AgentRegistry implements AgentRegistryApi {
 		const current = this.#refs.get(input.id);
 		if (expected === null) return current ? undefined : this.register(input);
 		return current === expected && current.status === "parked" && !current.session ? current : undefined;
+	}
+
+	reserveLaunch(id: string, token?: string): string | undefined {
+		const held = this.#launches.get(id);
+		if (token !== undefined) return held === token ? token : undefined;
+		if (held !== undefined) return undefined;
+		const current = this.#refs.get(id);
+		if (current && (current.status !== "parked" || current.session)) return undefined;
+		const reserved = crypto.randomUUID();
+		this.#launches.set(id, reserved);
+		return reserved;
+	}
+
+	releaseLaunch(id: string, token: string): void {
+		if (this.#launches.get(id) === token) this.#launches.delete(id);
 	}
 
 	/**

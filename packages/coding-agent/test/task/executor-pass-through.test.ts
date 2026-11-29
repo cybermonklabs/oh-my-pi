@@ -45,12 +45,17 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { ThreadService } from "@oh-my-pi/pi-coding-agent/thread/services";
 import { agentsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
 import { identityThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/identity";
-import { SubagentWorker } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
+import {
+	SubagentWorker,
+	SubagentWorkerPool,
+	setSubagentWorkerPoolForTests,
+} from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
+import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { manyToolName } from "../fixtures/many-tools-mcp";
 import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -65,6 +70,8 @@ import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
 import type { HomedLaunchProbe, HomedLaunchProbeGlobals } from "../fixtures/homed-launch-worker";
 import { LEASE_BACKENDS, openLeaseDb, STILL } from "../session/sql-session-lease-fixture";
 import { Cleanups, runEach } from "../helpers/cleanup";
+import { FakeChatServer } from "../helpers/fake-chat-server";
+import { holdsReservation, recordReservations } from "../helpers/launch-reservation";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import {
 	FileSessionStorage,
@@ -1763,13 +1770,16 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 		45_000,
 	);
 
-	/** The models a launch here resolves, the mock model first, and a label that resolves at once. */
-	function launchModels() {
+	/**
+	 * The models a launch here resolves, the mock model first (answering as `handler` does), and a label that resolves
+	 * at once.
+	 */
+	function launchModels(handler: MockHandler = () => ({ content: ["The refused launch's reply."] })) {
 		const authStorage = createInMemoryAuthStorage();
 		cleanups.add(() => authStorage.close());
 		authStorage.keys.setRuntime("mock", "test-key");
 		const modelRegistry = new ModelRegistry(authStorage);
-		const mock = createMockModel({ handler: () => ({ content: ["The refused launch's reply."] }) });
+		const mock = createMockModel({ handler });
 		const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
 		// The label resolves at once, so a label frame sent before the refusal is among the frames recorded.
@@ -2440,4 +2450,436 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 			90_000,
 		);
 	}
+
+	/** The work dir (under the scratch home: project discovery stops at os.homedir()) and artifacts dir of a launch. */
+	async function launchDirs(): Promise<{ cwd: string; artifactsDir: string }> {
+		const cwd = path.join(scratch, "home", "work");
+		const artifactsDir = path.join(scratch, "artifacts");
+		await fs.promises.mkdir(cwd, { recursive: true });
+		await fs.promises.mkdir(artifactsDir, { recursive: true });
+		return { cwd, artifactsDir };
+	}
+
+	/** The options of a one-shot task launch of `id`, whose result is its last reply. */
+	function taskLaunch(args: {
+		id: string;
+		cwd: string;
+		artifactsDir: string;
+		models: Pick<ExecutorOptions, "authStorage" | "modelRegistry">;
+	}): ExecutorOptions {
+		return {
+			cwd: args.cwd,
+			artifactsDir: args.artifactsDir,
+			agent: { ...baseAgent, tools: ["read"] },
+			task: "The launch's task",
+			assignment: "The launch's assignment",
+			index: 0,
+			id: args.id,
+			parentToolCallId: "launch-call",
+			modelOverride: "mock/mock-model",
+			...args.models,
+			settings: launchSettings(),
+			enableLsp: false,
+			enableMCP: false,
+			enableIrc: false,
+			keepAlive: false,
+			structured: false,
+		};
+	}
+
+	it("a launch given a token no reservation holds is refused, writes nothing under the id and leaves no reservation", async () => {
+		// If this regresses, a launch that names a reservation it does not hold (a caller's that ended, or none)
+		// passes as if it held the id, and writes and registers under it beside the launch that does.
+		const id = "UnreservedToken";
+		const { cwd, artifactsDir } = await launchDirs();
+		const registry = AgentRegistry.global();
+		const storage = new FileSessionStorage();
+		const before = {
+			artifacts: await treeEntries(artifactsDir),
+			lockFiles: (await leaseOf(ownersDir, id)).lockFiles,
+		};
+		const transcriptWrites = recordTranscriptWrites(storage, artifactsDir);
+
+		const result = await runSubprocess({
+			...taskLaunch({ id, cwd, artifactsDir, models: launchModels() }),
+			sessionStorage: storage,
+			launchReservation: "no-such-reservation",
+		});
+
+		const reservation = registry.reserveLaunch(id);
+		if (reservation !== undefined) registry.releaseLaunch(id, reservation);
+		expect({
+			exitCode: result.exitCode,
+			// The first line of the error: the stack below it names source lines.
+			error: result.error?.split("\n", 1)[0],
+			transcriptWrites: transcriptWrites(),
+			artifacts: await treeEntries(artifactsDir),
+			lockFiles: (await leaseOf(ownersDir, id)).lockFiles,
+			record: registry.get(id),
+			// The refused launch left no reservation of the id behind.
+			reservable: reservation !== undefined,
+		}).toEqual({
+			exitCode: 1,
+			error: `Error: Agent "${id}" is already owned by another session generation.`,
+			transcriptWrites: [],
+			...before,
+			record: undefined,
+			reservable: true,
+		});
+	}, 60_000);
+
+	/** Each way a one-shot launch of a free id ends, and what its result shows. */
+	const RELEASE_PATHS: ReadonlyArray<{
+		name: string;
+		id: string;
+		/** The model's answer to the first launch's first request; every other request gets one line. */
+		firstAnswer?: MockResponse;
+		/** What the first launch's session creation does in place of creating the session. */
+		firstSession?: (abort: AbortController) => Promise<CreateAgentSessionResult>;
+		/** Whether the first launch registered the id and asked the model. */
+		askedModel: boolean;
+		expectFirst: (first: SingleResult) => void;
+	}> = [
+		{
+			name: "success",
+			id: "ExecutorReleaseSuccess",
+			askedModel: true,
+			expectFirst: first => {
+				expect({ exitCode: first.exitCode, error: first.error }).toEqual({ exitCode: 0, error: undefined });
+			},
+		},
+		{
+			name: "failure after registration",
+			id: "ExecutorReleaseFailure",
+			firstAnswer: { throw: "provider error after registration" },
+			askedModel: true,
+			expectFirst: first => {
+				expect({ exitCode: first.exitCode, aborted: Boolean(first.aborted) }).toEqual({
+					exitCode: 1,
+					aborted: false,
+				});
+				expect(first.error).toContain("provider error after registration");
+			},
+		},
+		{
+			name: "an abort before registration",
+			id: "ExecutorReleaseAbort",
+			// The caller cancels while session creation is under way, which never settles.
+			firstSession: abort => {
+				abort.abort("caller cancelled");
+				return Promise.withResolvers<never>().promise;
+			},
+			askedModel: false,
+			expectFirst: first => {
+				expect({ exitCode: first.exitCode, aborted: Boolean(first.aborted) }).toEqual({
+					exitCode: 1,
+					aborted: true,
+				});
+			},
+		},
+		{
+			name: "a throw before registration",
+			id: "ExecutorReleaseThrow",
+			firstSession: async () => {
+				throw new Error("session startup failed before registration");
+			},
+			askedModel: false,
+			expectFirst: first => {
+				expect({ exitCode: first.exitCode, aborted: Boolean(first.aborted) }).toEqual({
+					exitCode: 1,
+					aborted: false,
+				});
+				expect(first.error).toContain("session startup failed before registration");
+			},
+		},
+	];
+
+	for (const row of RELEASE_PATHS) {
+		it(`releases its id reservation after ${row.name}`, async () => {
+			// If this regresses, a launch that ended (done, failed, cancelled, or thrown before its session registered
+			// the id) keeps its id reserved, and every later launch of the id is refused as if a live agent held it;
+			// or a launch lets the reservation go once its session registered the id, before its run is over.
+			const id = row.id;
+			const { cwd, artifactsDir } = await launchDirs();
+			const registry = AgentRegistry.global();
+			const tokenOf = recordReservations(registry);
+			let heldAtModelRequest: boolean | undefined;
+			let requests = 0;
+			const models = launchModels(() => {
+				// The first model request comes after the session registered the id.
+				heldAtModelRequest ??= registry.get(id) !== undefined && holdsReservation(registry, id, tokenOf(id));
+				const firstAnswer = requests++ === 0 ? row.firstAnswer : undefined;
+				return firstAnswer ?? { content: ["The launch's reply."] };
+			});
+			const abort = new AbortController();
+			const firstSession = row.firstSession;
+			if (firstSession) {
+				const createAgentSession = sdkModule.createAgentSession;
+				let sessions = 0;
+				vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options =>
+					sessions++ === 0 ? firstSession(abort) : createAgentSession(options),
+				);
+			}
+
+			const first = await runSubprocess({
+				...taskLaunch({ id, cwd, artifactsDir, models }),
+				signal: abort.signal,
+			});
+			row.expectFirst(first);
+			const afterFirst = {
+				reserved: tokenOf(id) !== undefined,
+				heldAtModelRequest,
+				heldAfterRun: holdsReservation(registry, id, tokenOf(id)),
+				record: registry.get(id),
+			};
+			const second = await runSubprocess(taskLaunch({ id, cwd, artifactsDir, models }));
+
+			expect({
+				...afterFirst,
+				second: { exitCode: second.exitCode, error: second.error, output: second.output.trim() },
+			}).toEqual({
+				reserved: true,
+				heldAtModelRequest: row.askedModel ? true : undefined,
+				heldAfterRun: false,
+				record: undefined,
+				second: { exitCode: 0, error: undefined, output: "The launch's reply." },
+			});
+		}, 60_000);
+	}
+
+	it("holds its id reservation until a one-shot run's deferred session disposal settles, and refuses a launch of the id meanwhile", async () => {
+		// If this regresses, a one-shot run whose session disposal outlasts its cleanup grace lets its id go once the
+		// registry dropped it, while that disposal still runs, and a second launch of the id starts beside it.
+		const id = "DeferredDisposal";
+		const { cwd, artifactsDir } = await launchDirs();
+		const registry = AgentRegistry.global();
+		const tokenOf = recordReservations(registry);
+		const models = launchModels(() => ({ content: ["The launch's reply."] }));
+		const disposal = Promise.withResolvers<void>();
+		let deferred: Promise<void> | undefined;
+		cleanups.add(async () => {
+			disposal.resolve();
+			await deferred;
+		});
+		// The first run's session disposal waits for the test, past the run's cleanup grace.
+		const createAgentSession = sdkModule.createAgentSession;
+		let sessions = 0;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			const created = await createAgentSession(options);
+			if (sessions++ === 0) {
+				const dispose = created.session.dispose.bind(created.session);
+				vi.spyOn(created.session, "dispose").mockImplementation(async disposeOptions => {
+					await disposal.promise;
+					await dispose(disposeOptions);
+				});
+			}
+			return created;
+		});
+
+		const first = await runSubprocess({
+			...taskLaunch({ id, cwd, artifactsDir, models }),
+			cleanupGraceMs: 200,
+			onCleanupDeferred: completion => {
+				deferred = completion;
+			},
+		});
+		const firstDeferred = deferred;
+		if (!firstDeferred) throw new Error("The first run's session disposal ended within its cleanup grace.");
+		const whileDisposing = { held: holdsReservation(registry, id, tokenOf(id)), record: registry.get(id) };
+		const second = await runSubprocess(taskLaunch({ id, cwd, artifactsDir, models }));
+		disposal.resolve();
+		await firstDeferred;
+
+		expect({
+			first: first.exitCode,
+			whileDisposing,
+			second: {
+				exitCode: second.exitCode,
+				// The first line of the error: the stack below it names source lines.
+				error: second.error?.split("\n", 1)[0],
+			},
+			heldAfterDisposal: holdsReservation(registry, id, tokenOf(id)),
+		}).toEqual({
+			first: 0,
+			whileDisposing: { held: true, record: undefined },
+			second: { exitCode: 1, error: `Error: Agent "${id}" is already owned by another session generation.` },
+			heldAfterDisposal: false,
+		});
+	}, 60_000);
+
+	it("releases its id reservation once a failed consult's deferred fork removal settles, though the removal fails", async () => {
+		// If this regresses, a consult whose fork removal failed after the run handed it on keeps its id reserved for
+		// good, and every later launch of the id is refused as if a live agent held it.
+		const id = OWNER_ID;
+		const cwd = path.join(scratch, "home", "work");
+		await fs.promises.mkdir(cwd, { recursive: true });
+		const storage = new FileSessionStorage();
+		const { sourceFile, artifactsDir } = await writeHostSession(storage, cwd);
+		const registry = AgentRegistry.global();
+		const tokenOf = recordReservations(registry);
+		const models = launchModels();
+		// The consult fails in its setup, after its session registered the id, as it records its revival contract.
+		const createAgentSession = sdkModule.createAgentSession;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			const created = await createAgentSession(options);
+			vi.spyOn(created.session.sessionManager, "appendSessionInit").mockImplementationOnce(() => {
+				throw new Error("The consult's setup failed before it was ready.");
+			});
+			return created;
+		});
+		// Its fork removal waits at the delete, past the cleanup grace, and the delete then fails.
+		const forkRemovalAtDelete = Promise.withResolvers<void>();
+		const releaseForkRemoval = Promise.withResolvers<void>();
+		vi.spyOn(storage, "deleteSessionWithArtifacts").mockImplementation(async () => {
+			forkRemovalAtDelete.resolve();
+			await releaseForkRemoval.promise;
+			throw new Error("The fork could not be deleted.");
+		});
+		let deferred: Promise<void> | undefined;
+		cleanups.add(async () => {
+			releaseForkRemoval.resolve();
+			await deferred;
+		});
+
+		const consulted = await runSubprocess({
+			...consult("failed", { id, cwd, artifactsDir, sourceFile, sessionStorage: storage, models }),
+			cleanupGraceMs: 500,
+			onCleanupDeferred: completion => {
+				deferred = completion;
+			},
+		});
+		const removal = deferred;
+		if (!removal) throw new Error("The consult's fork removal ended within its cleanup grace.");
+		await Promise.race([
+			forkRemovalAtDelete.promise,
+			removal.then(() => {
+				throw new Error("The consult's cleanup ended without deleting its fork.");
+			}),
+		]);
+		const heldWhileRemoving = holdsReservation(registry, id, tokenOf(id));
+		releaseForkRemoval.resolve();
+		await removal;
+
+		const reservation = registry.reserveLaunch(id);
+		if (reservation !== undefined) registry.releaseLaunch(id, reservation);
+		expect({
+			exitCode: consulted.exitCode,
+			heldWhileRemoving,
+			heldAfterRemoval: holdsReservation(registry, id, tokenOf(id)),
+			reservable: reservation !== undefined,
+		}).toEqual({ exitCode: 1, heldWhileRemoving: true, heldAfterRemoval: false, reservable: true });
+	}, 60_000);
+
+	/**
+	 * A chat server a worker's model registry finds through `models.yml` in the scratch agent dir, models and settings
+	 * that resolve its model, and a pool that places every run on one real subagent worker; the test's teardown stops
+	 * the server and the pool.
+	 */
+	async function onWorkerPool() {
+		const server = new FakeChatServer();
+		cleanups.add(() => server.stop());
+		const modelsPath = await server.writeModelsYml(path.join(scratch, "home", ".omp", "agent"));
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.add(() => authStorage.close());
+		const modelRegistry = new ModelRegistry(authStorage, modelsPath);
+		await modelRegistry.refresh();
+		const pool = new SubagentWorkerPool({
+			maxWorkers: () => 1,
+			idleMs: 600_000,
+			hostsOnMain: false,
+			worker: { initTimeoutMs: 60_000 },
+		});
+		setSubagentWorkerPoolForTests(pool);
+		cleanups.add(() => {
+			setSubagentWorkerPoolForTests(undefined);
+			pool.dispose();
+		});
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"todo.enabled": false,
+			"todo.reminders": false,
+			"advisor.enabled": false,
+			"task.completionProbe": false,
+			modelRoles: { default: FakeChatServer.MODEL },
+		});
+		return { server, pool, models: { authStorage, modelRegistry }, settings };
+	}
+
+	it("releases a worker-homed launch's id reservation when its worker ends while the launch holds it", async () => {
+		// If this regresses, a launch on a worker that ends mid-run keeps its id reserved on main for good, and every
+		// later launch of the id is refused as if a live agent held it.
+		const id = "WorkerEndsMidLaunch";
+		const { cwd, artifactsDir } = await launchDirs();
+		const registry = AgentRegistry.global();
+		const tokenOf = recordReservations(registry);
+		const runs: Array<Promise<unknown>> = [];
+		// Awaited once the server and the pool below are gone, which ends the run.
+		cleanups.add(() => Promise.allSettled(runs));
+		const { server, pool, models, settings } = await onWorkerPool();
+		const running = runSubprocess({
+			...taskLaunch({ id, cwd, artifactsDir, models }),
+			agent: { ...baseAgent, systemPrompt: server.marker, tools: ["read"] },
+			task: server.holdTask,
+			modelOverride: FakeChatServer.MODEL,
+			settings,
+		});
+		runs.push(running);
+		await server.held();
+		const [worker] = pool.workers();
+		if (!worker) throw new Error("The pool placed the launch on the main thread.");
+		const heldMidRun = holdsReservation(registry, id, tokenOf(id));
+		worker.terminate("worker ended during its launch");
+		await worker.ended;
+		const result = await running;
+
+		const reservation = registry.reserveLaunch(id);
+		if (reservation !== undefined) registry.releaseLaunch(id, reservation);
+		expect({
+			exitCode: result.exitCode,
+			reserved: tokenOf(id) !== undefined,
+			heldMidRun,
+			heldAfterExit: holdsReservation(registry, id, tokenOf(id)),
+			reservable: reservation !== undefined,
+		}).toEqual({ exitCode: 1, reserved: true, heldMidRun: true, heldAfterExit: false, reservable: true });
+	}, 120_000);
+
+	it("releases a worker-homed launch's id reservation when the launch ends on its worker", async () => {
+		// If this regresses, a launch that ran on a worker keeps its id reserved on main while the worker lives on,
+		// and every later launch of the id is refused as if a live agent held it.
+		const id = "EndsOnWorker";
+		const { cwd, artifactsDir } = await launchDirs();
+		const registry = AgentRegistry.global();
+		const tokenOf = recordReservations(registry);
+		const { server, pool, models, settings } = await onWorkerPool();
+
+		const result = await runSubprocess({
+			...taskLaunch({ id, cwd, artifactsDir, models }),
+			agent: { ...baseAgent, systemPrompt: server.marker, tools: ["read"] },
+			task: "ping",
+			modelOverride: FakeChatServer.MODEL,
+			settings,
+		});
+
+		const reservation = registry.reserveLaunch(id);
+		if (reservation !== undefined) registry.releaseLaunch(id, reservation);
+		expect({
+			onWorker: pool.workers().length,
+			exitCode: result.exitCode,
+			output: result.output.trim(),
+			reserved: tokenOf(id) !== undefined,
+			held: holdsReservation(registry, id, tokenOf(id)),
+			record: registry.get(id),
+			reservable: reservation !== undefined,
+		}).toEqual({
+			onWorker: 1,
+			exitCode: 0,
+			output: "pong",
+			reserved: true,
+			held: false,
+			record: undefined,
+			reservable: true,
+		});
+	}, 120_000);
 });

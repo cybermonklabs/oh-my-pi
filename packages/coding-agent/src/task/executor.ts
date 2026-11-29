@@ -76,10 +76,12 @@ import {
 	AgentIdOwnedError,
 	AgentLifecycleManager,
 	type AgentReviveState,
+	freeAgentIdForSpawn,
 } from "../registry/agent-lifecycle";
 import {
 	type AgentRef,
 	AgentRegistry,
+	type AgentRegistryApi,
 	OUTPUT_FILE_EXTENSION,
 	SESSION_FILE_EXTENSION,
 } from "../registry/agent-registry";
@@ -440,6 +442,12 @@ export interface ExecutorOptions {
 	description?: string;
 	index: number;
 	id: string;
+	/**
+	 * Token of the launch reservation of {@link id} the caller holds (the isolation runner's; see
+	 * {@link AgentRegistryApi.reserveLaunch}). The run confirms it instead of reserving the id, and leaves its release
+	 * to the caller.
+	 */
+	launchReservation?: string;
 	parentToolCallId?: string;
 	/**
 	 * Spawn runs as a detached background job (parent turn not blocked on it).
@@ -4464,6 +4472,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		storeMaskCwd,
 	});
 
+	/**
+	 * The launch reservation of `id` this run took, and the registry holding it (a caller's, `options.launchReservation`,
+	 * stays the caller's to release). The run holds it until nothing of the run can still write or delete anything
+	 * under the id: until its late cleanups settle, else to its end.
+	 */
+	let heldReservation: { registry: AgentRegistryApi; token: string } | undefined;
+	/** Settles once every cleanup the run deferred past its deadline has settled; unset when it deferred none. */
+	let lateCleanupsSettled: Promise<void> | undefined;
+
 	const runSubagent = async (): Promise<FinalizeRunArgs["done"]> => {
 		const sessionAbortController = new AbortController();
 		const abortSignal = monitor.abortSignal;
@@ -4505,6 +4522,21 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 
 		try {
 			checkAbort();
+			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Its first step, before the transcript
+			// opens or forks (opening a missing one writes it and claims a lease for a new session), reserves the id in
+			// main's registry, or confirms the caller's reservation, and asks whether the id is free while it holds
+			// that, so no second launch of the id passes in between. Session creation checks again.
+			const registry = AgentRegistry.global();
+			const reservation = registry.reserveLaunch(id, options.launchReservation);
+			if (reservation === undefined) {
+				refused = true;
+				throw new AgentIdOwnedError(id);
+			}
+			if (options.launchReservation === undefined) heldReservation = { registry, token: reservation };
+			if (!(await freeAgentIdForSpawn(registry, id))) {
+				refused = true;
+				throw new AgentIdOwnedError(id);
+			}
 			// Pin authStorage to modelRegistry.authStorage — mirrors the createAgentSession invariant.
 			const registryFromParent = options.modelRegistry !== undefined;
 			const modelRegistry =
@@ -4924,6 +4956,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					sessionManager.setTaskSiblingCandidate(`${options.parentPromptCacheKey}:${agent.name}`);
 				}
 			} catch (err) {
+				// Another agent holds the id: session creation refused it before writing anything keyed by it.
+				if (err instanceof AgentIdOwnedError) refused = true;
 				mcpFollower?.dispose();
 				// Abort raced session startup. The session may still resolve later
 				// holding live LSP/MCP child processes — dispose it when it does so
@@ -4959,7 +4993,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (preparedSession) untrackedSession = undefined;
 			// Run-state notifications precede deferrable wire-level `agent_end`,
 			// so adopted keep-alive lifecycle cannot get stuck during prompt unwind.
-			const registry = AgentRegistry.global();
 			registry.syncSessionStatus(id, session);
 			if (options.rootSessionId !== undefined) registry.setHistory(id, { rootSessionId: options.rootSessionId });
 			const runRef = registry.get(id);
@@ -5193,8 +5226,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			abortReasonText = outcome.abortReasonText;
 		} catch (err) {
 			exitCode = 1;
-			// Another agent holds the id: the session refused it before writing anything keyed by it.
-			refused = err instanceof AgentIdOwnedError;
 			if (!abortSignal.aborted) {
 				error = err instanceof Error ? err.stack || err.message : String(err);
 			}
@@ -5380,6 +5411,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			if (lateCleanups.length > 0) {
 				const completion = Promise.allSettled(lateCleanups).then(() => {});
+				lateCleanupsSettled = completion;
 				trackLateCleanup(completion, { id, resource: "subagent" });
 				options.onCleanupDeferred?.(completion);
 			}
@@ -5463,5 +5495,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		// turns, unless the caller still has work to finish first.
 		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
 		else releaseIrcWakes?.();
+		// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
+		const held = heldReservation;
+		if (held) {
+			const release = () => held.registry.releaseLaunch(id, held.token);
+			if (lateCleanupsSettled) void lateCleanupsSettled.then(release);
+			else release();
+		}
 	}
 }
