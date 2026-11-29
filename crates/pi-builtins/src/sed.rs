@@ -12899,6 +12899,23 @@ mod tests {
 			("C", &[r"s/[u-~]/X/Ig"][..], "aZ:1\n", "aX:1\n"),
 			("C", &["-n", r"/[a-\u][1-z]/Ip"][..], "u_a1\nu_\n", "u_a1\n"),
 			("C", &["-n", r"/[1-z]/Ip"][..], "_\n", ""),
+			// With `M` an address whose pattern holds no back-reference is decided
+			// by the ranges as written alone: `/[1-z]/MI` selects `_`, which
+			// `/[1-z]/I` and `s/[1-z]/X/MI` leave, and `/[u-~]/MI` leaves it as
+			// `/[u-~]/I` does. A back-reference keeps both readings, also under -z;
+			// a group alone does not. A `//` address that reuses the regex of an
+			// `s` with `M` is decided as an address is, and the `s//` that reuses
+			// an address's regex is not.
+			("C", &["-n", r"/[1-z]/MIp"][..], "_\n", "_\n"),
+			("C", &[r"/[1-z]/MId"][..], "_\n", ""),
+			("C", &["-z", "-n", r"/[1-z]/MIp"][..], "_\0", "_\0"),
+			("C", &["-n", r"/\([1-z]\)\1/MIp"][..], "__\n", ""),
+			("C", &["-z", "-n", r"/\([1-z]\)\1/MIp"][..], "__\0", ""),
+			("C", &["-n", r"/[u-~]/MIp"][..], "_\n", ""),
+			("C", &[r"s/[1-z]/X/MI"][..], "_\n", "_\n"),
+			("C", &["-n", r"/\([1-z]\)x/MIp"][..], "_x\n", "_x\n"),
+			("C", &["-n", r"s/[1-z]/X/MI;//p"][..], "_\n", "_\n"),
+			("C", &["-n", r"/[1-z]/MI{s//X/;p}"][..], "_\n", "_\n"),
 			("C", &["-n", r"/[a-\u]/I{s//X/;p}"][..], "a\nu\nau\n", "X\nXu\n"),
 			("C", &[r"s/[a-\u]/X/I;ta;s/$/ no/;:a"][..], "au\na\n", "Xu\na no\n"),
 			("C", &[r"N;s/^[a-\u]$/X/MIg"][..], "u\na\n", "X\nX\n"),
