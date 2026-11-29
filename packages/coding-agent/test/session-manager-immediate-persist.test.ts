@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { MemorySessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	type WriteTextAtomicOptions,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
 
 const tempDirs: TempDir[] = [];
@@ -389,10 +394,13 @@ describe("SessionManager JSONL software-crash durability", () => {
 		}
 	});
 
-	it("reparents metadata children and keeps billed usage when durably discarding an entry", async () => {
+	// If this regresses, discarding a failed turn rewrites the whole session file again, a write that grows with the
+	// session, or the discarded turn's billed usage and the metadata recorded after it leave the reloaded session.
+	it("appends instead of rewriting when durably discarding an entry, carrying metadata children onto the new branch and keeping billed usage", async () => {
 		const cwd = makeTempDir("@pi-discard-metadata-cwd-");
 		const sessionDir = path.join(cwd, "sessions");
-		const manager = SessionManager.create(cwd, sessionDir);
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(cwd, sessionDir, storage);
 		const sessionFile = manager.getSessionFile();
 		if (!sessionFile) throw new Error("Expected a persisted session file path");
 
@@ -401,30 +409,76 @@ describe("SessionManager JSONL software-crash durability", () => {
 		const discardedId = manager.appendMessage(discarded);
 		const serviceTierId = manager.appendServiceTierChange(null);
 		const usageBefore = manager.getUsageStatistics();
+		await manager.flush();
+		const bytesBefore = await Bun.file(sessionFile).text();
+		const inodeBefore = (await fs.promises.stat(sessionFile)).ino;
+		// Every full rewrite publishes its body through one of these, in place or by rename.
+		const fullRewrites = [spyOn(storage, "writeTextSync"), spyOn(storage, "writeTextAtomic")];
+		try {
+			await manager.discardEntryDurably(discardedId);
+			expect(fullRewrites.reduce((calls, spy) => calls + spy.mock.calls.length, 0)).toBe(0);
+		} finally {
+			for (const spy of fullRewrites) spy.mockRestore();
+		}
+		await manager.close();
+		// The discard did not replace the file, and the bytes written before it are still in place.
+		expect((await fs.promises.stat(sessionFile)).ino).toBe(inodeBefore);
+		expect((await Bun.file(sessionFile).text()).slice(0, bytesBefore.length)).toBe(bytesBefore);
+
+		const reloaded = await SessionManager.open(sessionFile, sessionDir);
+		const branch = reloaded.getBranch();
+		expect(branch.some(entry => entry.id === discardedId || entry.id === serviceTierId)).toBe(false);
+		expect(branch.some(entry => entry.type === "model_usage")).toBe(false);
+		// The discarded turn stays in the journal off the branch and still carries its billed usage.
+		expect(reloaded.getEntries()).toContainEqual(
+			expect.objectContaining({
+				id: discardedId,
+				message: expect.objectContaining({
+					provider: discarded.provider,
+					model: discarded.model,
+					usage: discarded.usage,
+				}),
+			}),
+		);
+		expect(branch.slice(-2)).toMatchObject([
+			{
+				type: "branch_summary",
+				summary: "",
+				details: { kind: "discarded-entry-branch", discardedEntryId: discardedId },
+				parentId: priorId,
+			},
+			{ type: "service_tier_change", serviceTier: null },
+		]);
+		expect(reloaded.getUsageStatistics()).toEqual(usageBefore);
+		await reloaded.close();
+	});
+
+	// If this regresses, a turn that a retry cap failed after the session wrote it reloads, and reaches `omp stats`, as a
+	// success: the discard appends and never rewrites the turn's line, so only the marker can record the error.
+	it("records the late error of a discarded assistant turn in the branch marker", async () => {
+		const cwd = makeTempDir("@pi-discard-error-cwd-");
+		const sessionDir = path.join(cwd, "sessions");
+		const manager = SessionManager.create(cwd, sessionDir);
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file path");
+
+		manager.appendMessage(assistantMessage("prior turn"));
+		const discarded: AssistantMessage = assistantMessage("");
+		const discardedId = manager.appendMessage(discarded);
+		// The empty-stop retry cap sets the error on the message object after the session wrote it.
+		discarded.errorMessage = "Assistant returned empty stop after retry cap";
 		await manager.discardEntryDurably(discardedId);
 		await manager.close();
 
 		const reloaded = await SessionManager.open(sessionFile, sessionDir);
-		const branch = reloaded.getBranch();
-		expect(branch.some(entry => entry.id === discardedId)).toBe(false);
-		expect(branch).toContainEqual(expect.objectContaining({ id: serviceTierId, parentId: priorId }));
-		expect(branch.some(entry => entry.type === "model_usage")).toBe(false);
-		expect(reloaded.getEntries()).toContainEqual(
-			expect.objectContaining({
-				type: "model_usage",
-				parentId: serviceTierId,
-				provider: discarded.provider,
-				model: discarded.model,
-				usage: discarded.usage,
-			}),
-		);
-		expect(branch.at(-1)).toMatchObject({
+		expect(reloaded.getBranch().at(-1)).toMatchObject({
 			type: "branch_summary",
-			summary: "",
-			details: { kind: "discarded-entry-branch", discardedEntryId: discardedId },
-			parentId: serviceTierId,
+			details: {
+				kind: "discarded-entry-branch",
+				discardedEntryId: discardedId,
+				errorMessage: "Assistant returned empty stop after retry cap",
+			},
 		});
-		expect(reloaded.getUsageStatistics()).toEqual(usageBefore);
 		await reloaded.close();
 	});
 

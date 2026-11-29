@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Discarding a failed assistant turn no longer rewrites the whole session file, so it no longer slows down as a session grows; the discarded turn stays in the file off the active branch and still counts toward usage totals ([#20889](https://github.com/can1357/oh-my-pi/pull/20889) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
