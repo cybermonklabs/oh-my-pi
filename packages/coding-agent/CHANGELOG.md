@@ -10,6 +10,7 @@
 ### Changed
 
 - `omp session pack` no longer reads the whole transcript into memory, and `omp session unpack` no longer reads the whole archive into memory ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+- HTML session exports no longer read a whole compressed (`.jsonl.gz`) subagent transcript into memory
 
 ### Fixed
 
