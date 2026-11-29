@@ -7179,26 +7179,27 @@ mod tests {
 
 	/// A search that holds a back-reference keeps what one start explores within
 	/// a bound of memory, and a start that would take more ends the search,
-	/// exit 2, with a message that names back-references: `\(a*\)*\1[^a]` on
-	/// 4,000 `a` would take gigabytes, as `\(a*\)*\1b` on `x`, 4,000 `a` and
-	/// `c` did before a line without a `b` was left out of the search. Nothing
-	/// is required of a match where its only text is a class of nearly every
-	/// character, where the repetition of the text may not turn (`b\?`), or
-	/// where an alternative holds none. A line within the bound is searched,
-	/// and so is a file of many such lines, each from an empty memo, and a line
-	/// of 400,000 starts that each enter a union and find nothing, whose memo
-	/// is dropped from one start to the next. Failure mode: the memory grew
-	/// with the line until a pod that ran other work gave out.
+	/// exit 2, with a message that names back-references: `\(a*\)*\1c` on
+	/// 4,000 `a`, `b` and `c` would take gigabytes (no `c` can follow what the
+	/// group and its back-reference match, and a line without a `c` is left
+	/// out of the search, as `\(a*\)*\1b` on `x`, 4,000 `a` and `c` was).
+	/// Nothing is required of a match where its only text is a class of nearly
+	/// every character, where the repetition of the text may not turn (`b\?`),
+	/// or where an alternative holds none. A line within the bound is
+	/// searched, and so is a file of many such lines, each from an empty memo,
+	/// and a line of 400,000 starts that each enter a union and find nothing,
+	/// whose memo is dropped from one start to the next. Failure mode: the
+	/// memory grew with the line until a pod that ran other work gave out.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_back_reference_search_that_would_outgrow_its_memory_ends_with_an_error() {
 		let x = |run: usize, end: &str| format!("x{}{end}\n", "a".repeat(run));
-		let a = |run: usize| format!("{}\n", "a".repeat(run));
+		let a = |run: usize| format!("{}bc\n", "a".repeat(run));
 		for (args, stdin) in [
-			(&[&b"-c"[..], br"\(a*\)*\1[^a]"][..], a(4000)),
-			(&[b"-o", br"\(a*\)*\1[^a]"], a(4000)),
-			(&[b"-c", br"\(a*\)*\1\(b\|[^a]\)"], a(4000)),
-			(&[b"-c", br"\(a*\)*\1b\?[^a]"], a(4000)),
+			(&[&b"-c"[..], br"\(a\+\)*\1c"][..], a(4000)),
+			(&[b"-o", br"\(a\+\)*\1c"], a(4000)),
+			(&[b"-c", br"\(a\+\)*\1\(c\|d\)"], a(4000)),
+			(&[b"-c", br"\(a\+\)*\1[^ab]"], a(4000)),
 		] {
 			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
 			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
@@ -7239,31 +7240,101 @@ mod tests {
 
 	/// The starts of one line do not add up to the bound of memory: a line of
 	/// 400 starts that each find nothing after 5,000 unions, 2 MB in all
-	/// (`\(a\)x*\1[^ax]` on 400 of `a` and 5,000 `x`), is counted `0` as GNU
-	/// grep 3.11 counts it, and with `-v` selected, alone and in a file of
-	/// three such lines of 250 starts. A file of 300 lines of 100 `a` for
-	/// `\(a*\)*\1[^a]`, each of which leaves a memo that no other line meets
-	/// and none of which holds a match, is counted `0` (GNU grep takes 0.3 s
-	/// a line).
-	/// Failure mode: the memo was kept from one start to the next once a start
-	/// left 4,096 configurations, so that the starts of a line added up to the
-	/// bound and the line ended with the error, exit 2.
+	/// (`\(a\)x*\1[^ax]` on 400 of `a` and 5,000 `x`, then a `b` that no start
+	/// reaches), is counted `0` as GNU grep 3.11 counts it, and with `-v`
+	/// selected, alone and in a file of three such lines of 250 starts. A file
+	/// of 300 lines of 100 `a`, `b` and `c` for `\(a\+\)*\1c`, each of which
+	/// leaves a memo that no other line meets and none of which holds a match,
+	/// is counted `0` (GNU grep does not answer the file in 10 s). Without the
+	/// `b` the relaxed matcher rejects the line. Failure mode: the memo was kept from
+	/// one start to the next once a start left 4,096 configurations, so that
+	/// the starts of a line added up to the bound and the line ended with the
+	/// error, exit 2.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn the_starts_of_a_back_reference_search_do_not_add_up_to_its_bound() {
-		let line = |count: usize| format!("{}\n", format!("a{}", "x".repeat(5000)).repeat(count));
+		let line = |count: usize, end: &str| {
+			format!("{}{end}\n", format!("a{}", "x".repeat(5000)).repeat(count))
+		};
 		let mut failed = Vec::new();
 		for (args, stdin, expected) in [
-			(&[&b"-c"[..], br"\(a\)x*\1[^ax]"][..], line(400), (1, "0\n")),
-			(&[b"-vc", br"\(a\)x*\1[^ax]"], line(400), (0, "1\n")),
-			(&[b"-c", br"\(a\)x*\1[^ax]"], line(250).repeat(3), (1, "0\n")),
-			(&[b"-c", br"\(a*\)*\1[^a]"], format!("{}\n", "a".repeat(100)).repeat(300), (1, "0\n")),
+			(&[&b"-c"[..], br"\(a\)x*\1[^ax]"][..], line(400, "b"), (1, "0\n")),
+			(&[b"-vc", br"\(a\)x*\1[^ax]"], line(400, "b"), (0, "1\n")),
+			(&[b"-c", br"\(a\)x*\1[^ax]"], line(250, "b").repeat(3), (1, "0\n")),
+			(&[b"-c", br"\(a\)x*\1[^ax]"], line(400, ""), (1, "0\n")),
+			(&[b"-vc", br"\(a\)x*\1[^ax]"], line(400, ""), (0, "1\n")),
+			(&[b"-c", br"\(a\+\)*\1c"], format!("{}bc\n", "a".repeat(100)).repeat(300), (1, "0\n")),
 		] {
 			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
 			if (code, out.as_slice()) != (expected.0, expected.1.as_bytes()) {
 				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
 				let out = String::from_utf8_lossy(&out);
 				failed.push(format!("grep {shown:?} on {} bytes: exit {code} {out:?}: {err}", stdin.len()));
+			}
+		}
+		assert!(failed.is_empty(), "{}", failed.join("\n"));
+	}
+
+	/// A line that the patterns read without their back-references do not
+	/// match is not searched, as GNU grep does not search it. `\(a*\)[ax]*\1[^ax]`
+	/// on 1,000 `a` and 2,000 `x`, which holds no byte outside `a` and `x` and
+	/// so no match, counts `0` in the C locale, as GNU grep 3.11 counts it,
+	/// where the one start of the search passed the bound of memory and the
+	/// search ended with the error; so for `-v` (the line is selected), `-w`,
+	/// `-x`, `-E`, 2,000 `a` and 4,000 `x`, and the patterns of 4,000 `a` that
+	/// need a byte other than `a` (GNU grep has no answer for the long lines
+	/// in `C.UTF-8`, where it runs out of memory or takes more than 10 s, so
+	/// those rows are what no match gives). A line that holds the byte is
+	/// searched and its match found
+	/// (`aaxxb`), also under `-x`, `-w` and `-o`, with a character outside
+	/// `a` and `x`, with a byte that is not UTF-8 in the C locale (a character
+	/// there), and under `-i` in a UTF-8 locale, where `[^ax]` leaves out `A`
+	/// and `X` as well; in a UTF-8 locale a byte that is not UTF-8 is not a
+	/// `[^ax]`, as in GNU grep (`0`). Failure mode: the search ran on such a
+	/// line and ended with the error, exit 2.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_search_leaves_out_a_line_that_its_patterns_without_back_references_reject()
+	 {
+		let line = |a: usize, x: usize, end: &str| {
+			format!("{}{}{end}\n", "a".repeat(a), "x".repeat(x)).into_bytes()
+		};
+		let mut failed = Vec::new();
+		for (locale, args, stdin, expected) in [
+			("C", &[&b"-c"[..], br"\(a*\)[ax]*\1[^ax]"][..], line(1000, 2000, ""), (1, "0\n")),
+			("C", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], line(2000, 4000, ""), (1, "0\n")),
+			("C", &[b"-vc", br"\(a*\)[ax]*\1[^ax]"], line(1000, 2000, ""), (0, "1\n")),
+			("C", &[b"-wc", br"\(a*\)[ax]*\1[^ax]"], line(1000, 2000, ""), (1, "0\n")),
+			("C", &[b"-xc", br"\(a*\)[ax]*\1[^ax]"], line(1000, 2000, ""), (1, "0\n")),
+			("C", &[b"-c", br"\(a*\)x*\1[^ax]"], line(1000, 2000, ""), (1, "0\n")),
+			("C", &[b"-cE", br"(a*)[ax]*\1[^ax]"], line(1000, 2000, ""), (1, "0\n")),
+			("C.UTF-8", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], line(1000, 2000, ""), (1, "0\n")),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1[^a]"], line(4000, 0, ""), (1, "0\n")),
+			("C.UTF-8", &[b"-o", br"\(a*\)*\1[^a]"], line(4000, 0, ""), (1, "")),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1\(b\|[^a]\)"], line(4000, 0, ""), (1, "0\n")),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1b\?[^a]"], line(4000, 0, ""), (1, "0\n")),
+			("C", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], line(2, 2, "b"), (0, "1\n")),
+			("C.UTF-8", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], line(2, 2, "b"), (0, "1\n")),
+			("C.UTF-8", &[b"-xc", br"\(a*\)[ax]*\1[^ax]"], line(2, 2, "b"), (0, "1\n")),
+			("C.UTF-8", &[b"-wc", br"\(a*\)[ax]*\1[^ax]"], line(2, 2, "b"), (0, "1\n")),
+			("C.UTF-8", &[b"-o", br"\(a*\)[ax]*\1[^ax]"], line(2, 2, "b"), (0, "aaxxb\n")),
+			("C", &[b"-c", br"\(a\+\)[ax]*\1c"], line(3, 2, "bc"), (1, "0\n")),
+			("C", &[b"-c", br"\(a\+\)[ax]*\1c"], line(2, 0, "c"), (0, "1\n")),
+			("C", &[b"-c", br"\(a\+\)*\1c"], line(3, 0, "bc"), (1, "0\n")),
+			("C.UTF-8", &[b"-ic", br"\(a*\)[ax]*\1[^ax]"], b"AAXX\n".to_vec(), (1, "0\n")),
+			("C.UTF-8", &[b"-ic", br"\(a*\)[ax]*\1[^ax]"], b"AAXXB\n".to_vec(), (0, "1\n")),
+			("C.UTF-8", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], b"aax\xc3\xa9\n".to_vec(), (0, "1\n")),
+			("C", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], b"aax\xe9\n".to_vec(), (0, "1\n")),
+			("C.UTF-8", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], b"aax\xff\n".to_vec(), (1, "0\n")),
+		] {
+			let (code, out, err) = run_bytes(args, &stdin, locale).await;
+			if (code, out.as_slice()) != (expected.0, expected.1.as_bytes()) {
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let out = String::from_utf8_lossy(&out);
+				failed.push(format!(
+					"LC_ALL={locale} grep {shown:?} on {} bytes: exit {code} {out:?}: {err}",
+					stdin.len()
+				));
 			}
 		}
 		assert!(failed.is_empty(), "{}", failed.join("\n"));
@@ -7384,12 +7455,15 @@ mod tests {
 	}
 
 	/// The texts a back-reference search requires of a line are texts every
-	/// match holds: for each pattern below, in a UTF-8 locale, with `-i` in the
-	/// C locale, with `-x`, and with `-i` in a UTF-8 locale, every line of up to
-	/// five characters of a small alphabet (with an upper case letter, for
-	/// `-i`) gives the same match whether the search leaves out the lines that
-	/// lack a required text or searches them all. Failure mode: a required text
-	/// that some match does not hold left out a line that has one.
+	/// match holds, and the matcher of the patterns without their
+	/// back-references rejects no line that holds a match: for each pattern
+	/// below, in a UTF-8 locale, with `-i` in the C locale, with `-x`, and with
+	/// `-i` in a UTF-8 locale (each pattern read as the shell reads it, with
+	/// the case counterparts), every line of up to five characters of a small
+	/// alphabet (with an upper case letter, for `-i`) gives the same match
+	/// whether the search leaves out the lines that lack a required text or
+	/// that the relaxed matcher rejects, or searches them all. Failure mode: a
+	/// line that holds a match left out.
 	#[test]
 	fn the_texts_a_back_reference_search_requires_never_leave_out_a_line_with_a_match() {
 		let mut lines: Vec<Vec<u8>> = vec![Vec::new()];
@@ -7438,7 +7512,8 @@ mod tests {
 				(false, true, true),
 				(true, false, true),
 			] {
-				let written = name_back_references(pattern);
+				let reading = PatternReading::new(&[pattern.as_bytes().to_vec()], utf8, ignore_case);
+				let written = reading.finish(name_back_references(&reading.classes(pattern.into())));
 				let with = Backrefs::new(&[written], false, line_regexp, ignore_case, utf8, false)
 					.expect("a pattern with back-references to groups it holds");
 				let mut without = with.clone();
