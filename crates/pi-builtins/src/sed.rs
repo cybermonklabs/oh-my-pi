@@ -12556,6 +12556,60 @@ mod tests {
 		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
 	}
 
+	/// Under `-u` GNU sed 4.9 has written each `w` line when it wrote it, so
+	/// the signal of `timeout` finds the line in the file. With `f` a named
+	/// pipe, `{ printf 'abc\n'; sleep 2; } >f & timeout 0.5 sed -u -n 'w out' f`
+	/// and the same with `-e p` give status 124 and leave `out` holding `abc\n`,
+	/// in C and in C.UTF-8.
+	#[test]
+	fn w_files_stay_written_under_u_when_sed_is_cancelled() {
+		use crate::openfile::OpenFile;
+
+		for locale in ["C", "C.UTF-8"] {
+			for args in [&["sed", "-u", "-n", "w out"][..], &["sed", "-u", "-n", "-e", "p", "-e", "w out"]] {
+				let dir = tempfile::tempdir().unwrap();
+				let (mut host, _capture) = crate::host::Host::for_test("sed", "", dir.path());
+				host.set_test_var("LC_ALL", locale);
+				let cancel = host.cancel_flag_for_test();
+				host.set_test_stdin(OpenFile::stream(Box::new(CancelAfterInput { input: b"abc\n", cancel })));
+				let parsed = <Sed as clap::Parser>::try_parse_from(args).unwrap();
+				let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+				drop(host);
+				assert_ne!(code, 0, "{locale} {args:?}");
+				assert_eq!(
+					std::fs::read_to_string(dir.path().join("out")).unwrap(),
+					"abc\n",
+					"{locale} {args:?}"
+				);
+			}
+		}
+	}
+
+	/// Under `-u` a closed reader of the diagnostic finds the `w` line already
+	/// written:
+	/// `{ sleep 0.3; sed -u -n -e 'w out' -e 's//x/' in 2>&1 >/dev/null; } | true`,
+	/// with `in` holding `abc\n`, gives status 141 and leaves `out` holding
+	/// `abc\n`, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[test]
+	fn w_files_stay_written_under_u_when_the_diagnostic_meets_a_closed_reader() {
+		use crate::openfile::OpenFile;
+
+		for locale in ["C", "C.UTF-8"] {
+			let dir = tempfile::tempdir().unwrap();
+			let (mut host, _capture) = crate::host::Host::for_test("sed", "abc\n", dir.path());
+			host.set_test_var("LC_ALL", locale);
+			let (reader, writer) = std::io::pipe().unwrap();
+			drop(reader);
+			host.set_test_stderr(OpenFile::from(writer));
+			let parsed =
+				<Sed as clap::Parser>::try_parse_from(["sed", "-u", "-n", "-e", "w out", "-e", "s//x/"]).unwrap();
+			let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+			assert_eq!(code, crate::host::SIGPIPE_EXIT_CODE, "{locale}");
+			assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "abc\n", "{locale}");
+		}
+	}
+
 	#[test]
 	fn alternation_takes_the_longest_match() {
 		// GNU sed 4.9's status, stdout and stderr on `stdin` under `LC_ALL=locale`.
