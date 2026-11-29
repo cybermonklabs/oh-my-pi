@@ -65,6 +65,9 @@ pub struct ProcessingContext {
 	/// unused (see `Substitution::addr_utf8`), and `y` reads its strings and
 	/// the pattern space by characters, not bytes.
 	pub utf8:             bool,
+	/// Whether `LC_CTYPE` is a UTF-8 locale with Turkish case rules, which take
+	/// `i` to `İ` and keep the dotless `ı` apart from `i` under `I`.
+	pub turkic:           bool,
 
 	// Other context
 	/// Currently processed input file name (not script) in quoted form
@@ -1402,6 +1405,7 @@ fn compile_regex(
 		icase,
 		multiline,
 		context.utf8,
+		context.turkic,
 		context.null_data,
 		escaped_u,
 		byte_markers,
@@ -1444,9 +1448,18 @@ fn compile_addr_regex(
 		return Ok(None);
 	}
 	let translated = translate_bre(lines, line, pattern, crate::bre::Haystack::Lines)?;
-	build_regex(&translated, icase, true, context.utf8, false, escaped_u, byte_markers)
-		.map(Some)
-		.or_else(|msg| compilation_error(lines, line, msg))
+	build_regex(
+		&translated,
+		icase,
+		true,
+		context.utf8,
+		context.turkic,
+		false,
+		escaped_u,
+		byte_markers,
+	)
+	.map(Some)
+	.or_else(|msg| compilation_error(lines, line, msg))
 }
 
 /// Whether, in a UTF-8 locale, GNU sed reads a `//` address that reuses
@@ -1486,7 +1499,8 @@ fn translate_bre(
 /// Compile `pattern`, in the engine's syntax, with the `I` and `M` flags, and
 /// under -z (`null_data`); `I` folds case as glibc does in the locale, and in
 /// a UTF-8 locale (`utf8`) a letter class holds the letters that are not
-/// ASCII. Under `I` in a byte locale a pattern whose ranges hold other
+/// ASCII, with Turkish case rules (`turkic`) taking the dotless `ı` as a case
+/// of `I` alone. Under `I` in a byte locale a pattern whose ranges hold other
 /// characters as written than with their ends in upper case is compiled both
 /// ways, as a [`Regex::Gated`]. Under `M` a negated bracket expression holds
 /// no newline. `escaped_u` stands for `\u` in the pattern, and the markers
@@ -1496,6 +1510,7 @@ fn build_regex(
 	icase: bool,
 	multiline: bool,
 	utf8: bool,
+	turkic: bool,
 	null_data: bool,
 	escaped_u: Option<char>,
 	byte_markers: Option<u32>,
@@ -1506,7 +1521,14 @@ fn build_regex(
 	let (pattern, gate) = if icase && !utf8 {
 		crate::bre::case_as_glibc_bytes(pattern)
 	} else {
-		(crate::bre::case_as_glibc(pattern, icase && utf8), None)
+		(
+			crate::bre::case_as_glibc(
+				pattern,
+				crate::bre::DotlessI::new(icase && utf8, turkic),
+				true,
+			),
+			None,
+		)
 	};
 	// Under -z GNU sed searches an `M` regex in each NUL-ended line of the
 	// pattern space on its own (`Regex::Lines`): there `^` and `$` match only
@@ -11138,7 +11160,9 @@ const USAGE: &str = "sed [OPTION]... [script] [file]...";
 // path, and exit-code mapping live in the crate-level `run` wrapper.
 fn sed_main(matches: &ArgMatches, host: &mut Host) -> SedResult<()> {
 	let (scripts, files) = get_scripts_files(matches)?;
-	let mut context = build_context(matches, host.paths(), crate::locale::ctype_is_utf8(host));
+	let utf8 = crate::locale::ctype_is_utf8(host);
+	let turkic = utf8 && crate::locale::ctype_is_turkic(host);
+	let mut context = build_context(matches, host.paths(), utf8, turkic);
 
 	let executable = compiler::compile_with_stdin(scripts, &mut context, host.stdin.file().clone())?;
 	process_all_files(executable, files, &mut context, host)?;
@@ -11339,7 +11363,12 @@ fn get_scripts_files(matches: &ArgMatches) -> SedResult<(Vec<ScriptValue>, Vec<P
 }
 
 // Parse CLI flag arguments and return a ProcessingContext struct based on them
-fn build_context(matches: &ArgMatches, paths: &ShellPaths, utf8: bool) -> ProcessingContext {
+fn build_context(
+	matches: &ArgMatches,
+	paths: &ShellPaths,
+	utf8: bool,
+	turkic: bool,
+) -> ProcessingContext {
 	ProcessingContext {
 		all_output_files: matches.get_flag("all-output-files"),
 		debug:            matches.get_flag("debug"),
@@ -11359,6 +11388,7 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths, utf8: bool) -> Proces
 		null_data:        matches.get_flag("null-data"),
 		paths:            paths.clone(),
 		utf8,
+		turkic,
 
 		// Other context
 		input_name:           "<stdin>".to_string(),
@@ -11565,7 +11595,7 @@ mod tests {
 	#[test]
 	fn test_defaults() {
 		let matches = test_matches(&[]);
-		let ctx = build_context(&matches, &ShellPaths::default(), false);
+		let ctx = build_context(&matches, &ShellPaths::default(), false, false);
 
 		assert!(!ctx.all_output_files);
 		assert!(!ctx.debug);
@@ -11600,7 +11630,7 @@ mod tests {
 			"-z",
 		]);
 
-		let ctx = build_context(&matches, &ShellPaths::default(), false);
+		let ctx = build_context(&matches, &ShellPaths::default(), false, false);
 
 		assert!(ctx.all_output_files);
 		assert!(ctx.debug);
@@ -11620,7 +11650,7 @@ mod tests {
 	#[test]
 	fn test_multiple_same_arguments() {
 		let matches = test_matches(&["-E", "-r"]);
-		let ctx = build_context(&matches, &ShellPaths::default(), false);
+		let ctx = build_context(&matches, &ShellPaths::default(), false, false);
 
 		assert!(ctx.regex_extended);
 	}
@@ -11628,7 +11658,7 @@ mod tests {
 	#[test]
 	fn test_in_place_with_suffix() {
 		let matches = test_matches(&["-i.bak"]);
-		let ctx = build_context(&matches, &ShellPaths::default(), false);
+		let ctx = build_context(&matches, &ShellPaths::default(), false, false);
 
 		assert!(ctx.in_place);
 		assert_eq!(ctx.in_place_suffix, Some(".bak".to_string()));
@@ -11639,7 +11669,7 @@ mod tests {
 		// clap accepts `-Ei` as `-E -i`, so the BSD empty suffix must be
 		// removed from this valid GNU flag cluster as well.
 		let matches = test_matches(&["-Ei", "", "s/x/y/", "file.txt"]);
-		let ctx = build_context(&matches, &ShellPaths::default(), false);
+		let ctx = build_context(&matches, &ShellPaths::default(), false, false);
 
 		assert!(ctx.regex_extended);
 		assert!(ctx.in_place);
@@ -11669,8 +11699,8 @@ mod tests {
 		let matches_default = test_matches(&[]);
 		let matches_custom = test_matches(&["-l", "120"]);
 
-		let ctx_default = build_context(&matches_default, &ShellPaths::default(), false);
-		let ctx_custom = build_context(&matches_custom, &ShellPaths::default(), false);
+		let ctx_default = build_context(&matches_default, &ShellPaths::default(), false, false);
+		let ctx_custom = build_context(&matches_custom, &ShellPaths::default(), false, false);
 
 		assert_eq!(ctx_default.length, 70);
 		assert_eq!(ctx_custom.length, 120);
@@ -11823,6 +11853,117 @@ mod tests {
 				(code, capture.out().as_str()),
 				(0, expected),
 				"sed {script}: {}",
+				capture.err()
+			);
+		}
+	}
+
+	/// GNU sed 4.9's answers, measured in locales made with `localedef`. In one
+	/// with Turkish case rules, which take `i` to `İ` (tr_TR.UTF-8, az_AZ.UTF-8,
+	/// crh_UA.UTF-8, ku_TR.UTF-8, tt_RU.UTF-8@iqtelif), `I` takes the dotless `ı`
+	/// as a case of `I` alone, so `i` does not match it, as a pattern letter, in
+	/// an ERE or as a member of a list, and `[h-j]` does not hold it; `ı` does
+	/// not match `i` either. az_IR.UTF-8, an Azerbaijani locale without those
+	/// rules, takes `ı` as a case of `i` too, as other UTF-8 locales do. The test
+	/// runs tr_TR.UTF-8 and crh_UA.UTF-8 for those rules and az_IR.UTF-8 for an
+	/// Azerbaijani locale without them, each where the system loads it. glibc's
+	/// data gives the first two Turkish case rules, so there a probe that misses
+	/// them fails the test; elsewhere such a locale is skipped. A test host has
+	/// no environment of its own, so each takes the process's `LOCPATH`, which
+	/// names where such locales are made. Regressed: `I` took `ı` as a case of
+	/// `i` in every UTF-8 locale.
+	#[test]
+	fn the_i_flag_takes_the_dotless_i_as_no_case_of_i_under_turkish_case_rules() {
+		let locpath = std::env::var("LOCPATH").ok();
+		let host_in = |locale: &str, stdin: &str| {
+			let (mut host, capture) = Host::for_test("sed", stdin.as_bytes().to_vec(), "/");
+			host.set_test_var("LC_ALL", locale);
+			if let Some(locpath) = &locpath {
+				host.set_test_var("LOCPATH", locpath);
+			}
+			(host, capture)
+		};
+		for (locale, turkish) in
+			[("tr_TR.UTF-8", true), ("crh_UA.UTF-8", true), ("az_IR.UTF-8", false)]
+		{
+			let (probe, _) = host_in(locale, "");
+			if !crate::locale::ctype_is_utf8(&probe) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			if turkish && !crate::locale::ctype_is_turkic(&probe) {
+				assert!(
+					!cfg!(all(target_os = "linux", target_env = "gnu")),
+					"{locale} loads here without Turkish case rules"
+				);
+				eprintln!("skipping: the {locale} locale has no Turkish case rules here");
+				continue;
+			}
+			let (dotless, dotted) = ("\u{131}\n", "i\n");
+			for (args, stdin, under_turkish_rules, otherwise) in [
+				(&["s/i/x/I"][..], dotless, dotless, Some("x\n")),
+				(&["-n", "/i/Ip"], dotless, "", Some(dotless)),
+				(&["-E", "s/i|x/y/I"], dotless, dotless, Some("y\n")),
+				(&["s/[i]/x/I"], dotless, dotless, Some("x\n")),
+				(&["s/[^i]/x/I"], dotless, "x\n", Some(dotless)),
+				(&["-E", "s/[h-j]/x/I"], dotless, dotless, Some("x\n")),
+				(&["s/\u{131}/x/I"], dotted, dotted, Some("x\n")),
+				(&["s/[\u{131}]/x/I"], dotted, dotted, Some("x\n")),
+				(&["s/[^\u{131}]/x/I"], dotted, "x\n", Some(dotted)),
+				(&["s/[I-Z]/x/I"], dotless, "x\n", Some("x\n")),
+				// Outside Turkish case rules, a `C.UTF-8` row pins this.
+				(&["s/I/x/I"], dotless, "x\n", None),
+			] {
+				let Some(expected) = (if turkish { Some(under_turkish_rules) } else { otherwise })
+				else {
+					continue;
+				};
+				let (mut host, capture) = host_in(locale, stdin);
+				let mut argv = vec!["sed".into()];
+				argv.extend(args.iter().map(|arg| (*arg).into()));
+				let argv = Sed::rewrite_argv(argv).unwrap();
+				let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+				let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+				assert_eq!(
+					(code, capture.out().as_str()),
+					(0, expected),
+					"LC_ALL={locale} sed {args:?} on {stdin:?}: {}",
+					capture.err()
+				);
+			}
+		}
+	}
+
+	/// GNU sed 4.9 reads the same locale the same way whichever way the shell
+	/// names where it is made. A shell whose `LOCPATH` differs from the
+	/// process's own (here with a trailing `/`) loads data this process cannot
+	/// ask, so the name decides: `tr_TR.UTF-8` and `crh_UA.UTF-8` have Turkish
+	/// case rules, `az_IR.UTF-8` has not. Regressed: such a shell read as one
+	/// without them. The rows run where the system loads the locale.
+	#[test]
+	fn the_turkish_case_rules_are_read_from_the_name_where_the_locale_cannot_be_asked() {
+		let Some(locpath) = std::env::var("LOCPATH").ok() else {
+			eprintln!("skipping: no LOCPATH names where the locales are made");
+			return;
+		};
+		for (locale, turkish) in
+			[("tr_TR.UTF-8", true), ("crh_UA.UTF-8", true), ("az_IR.UTF-8", false)]
+		{
+			let (mut host, capture) = Host::for_test("sed", "\u{131}\n".as_bytes().to_vec(), "/");
+			host.set_test_var("LC_ALL", locale);
+			host.set_test_var("LOCPATH", &format!("{locpath}/"));
+			if !crate::locale::ctype_is_utf8(&host) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			let argv = Sed::rewrite_argv(vec!["sed".into(), "s/i/x/I".into()]).unwrap();
+			let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+			let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+			let expected = if turkish { "\u{131}\n" } else { "x\n" };
+			assert_eq!(
+				(code, capture.out().as_str()),
+				(0, expected),
+				"LC_ALL={locale} sed s/i/x/I on \u{131}: {}",
 				capture.err()
 			);
 		}

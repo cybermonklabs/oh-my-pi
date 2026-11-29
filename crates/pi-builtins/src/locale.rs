@@ -164,6 +164,73 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 	codeset_is_utf8(name)
 }
 
+/// Whether the shell's `LC_CTYPE` loads with Turkish case rules, whose upper
+/// case of `i` is `İ`, so the dotless `ı` is a case of `I` alone. The loaded
+/// locale is asked, through `newlocale` and `towupper_l`, since a name does
+/// not tell: in glibc, `crh_UA` and `ku_TR` have these rules and `az_IR` has
+/// not. No locale from the shell, or one the system cannot load, is the C
+/// locale, which has not.
+///
+/// The question is put to this process's libc, which finds the locale data a
+/// command the shell starts would only while the shell's locale environment
+/// is this process's own ([`shares_locale_context`]) and the name is no
+/// composite ([`reads_as_a_composite`]); the `locale` utility, which
+/// [`loaded_codeset`] asks otherwise, reports no case rules. Where the shell's
+/// locale environment differs the locale cannot be asked, and the name
+/// decides ([`names_turkish_case_rules`]); a composite name is the C locale.
+#[cfg(unix)]
+pub(crate) fn ctype_is_turkic(host: &Host) -> bool {
+	unsafe extern "C" {
+		// The libc crate binds neither `towupper_l` nor its `wint_t`, a 32-bit
+		// integer on these systems.
+		fn towupper_l(wc: u32, locale: libc::locale_t) -> u32;
+	}
+	let Some(name) = shell_locale(host, "LC_CTYPE") else {
+		return false;
+	};
+	let shell: LocaleEnv = LOCALE_ENV_VARS
+		.map(|var| host.var(var).filter(|value| !value.is_empty()).map(std::ffi::OsString::from));
+	let child = host.child_env();
+	if reads_as_a_composite(name) {
+		return false;
+	}
+	if !shares_locale_context(&shell, child.native_cwd().ok()) {
+		return names_turkish_case_rules(name);
+	}
+	let Ok(name) = std::ffi::CString::new(name) else {
+		return false;
+	};
+	// SAFETY: `name` is a valid NUL-terminated string; a non-null result is
+	// a fresh locale object owned here, read once and freed.
+	unsafe {
+		let handle = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
+		if handle.is_null() {
+			return false;
+		}
+		let turkic = towupper_l(u32::from('i'), handle) == u32::from('İ');
+		libc::freelocale(handle);
+		turkic
+	}
+}
+
+/// Whether a locale name is one of those whose glibc data has Turkish case
+/// rules: `tr_TR`, `crh_UA`, `ku_TR`, `az_AZ` and `tt_RU@iqtelif`. Used only
+/// where the loaded locale cannot be asked; `az_IR`, which has none, is not
+/// among them.
+#[cfg(unix)]
+fn names_turkish_case_rules(name: &str) -> bool {
+	let language = name.split(['_', '.', '@']).next().unwrap_or(name);
+	matches!(language, "tr" | "crh" | "ku")
+		|| name.starts_with("az_AZ")
+		|| (name.starts_with("tt_RU") && name.ends_with("@iqtelif"))
+}
+
+/// Windows has no system locale to load, so no Turkish case rules.
+#[cfg(not(unix))]
+pub(crate) fn ctype_is_turkic(_host: &Host) -> bool {
+	false
+}
+
 /// Whether a codeset libc named is UTF-8, in either of its spellings.
 #[cfg(unix)]
 fn is_utf8_charset(codeset: &str) -> bool {
@@ -652,19 +719,12 @@ pub(crate) fn loaded_codeset(
 	}
 	let shell: LocaleEnv =
 		LOCALE_ENV_VARS.map(|name| env(name).filter(|value| !value.is_empty()).map(std::ffi::OsString::from));
-	let ours: LocaleEnv = LOCALE_ENV_VARS.map(|name| std::env::var_os(name).filter(|value| !value.is_empty()));
-	// The working directory is part of the question only while something is
-	// relative to it. Asking for it otherwise would let a directory no
-	// process can enter decide the locale, which it does not for the
-	// reference binary.
 	let shell_cwd = child.and_then(|child| child.native_cwd().ok());
-	let ours_cwd = std::env::current_dir().ok();
-	let relative = needs_working_directory(&shell) || needs_working_directory(&ours);
-	let same_cwd = !relative || (shell_cwd.is_some() && shell_cwd == ours_cwd.as_deref());
+	let shared_context = shares_locale_context(&shell, shell_cwd);
 	// A name `newlocale` would split per category has to go to the utility
 	// even when nothing else would send it there, because only `setlocale`
 	// reads it the way the reference does.
-	if shell == ours && same_cwd && !reads_as_a_composite(locale) {
+	if shared_context && !reads_as_a_composite(locale) {
 		return loaded_codeset_here(locale);
 	}
 	let cwd = match needs_working_directory(&shell) {
@@ -680,6 +740,23 @@ pub(crate) fn loaded_codeset(
 		},
 	};
 	codeset_from_locale_utility(locale, &shell, cwd)
+}
+
+/// Whether this process's libc reads locale data as a command the shell
+/// starts would, with the shell's locale environment `shell` and working
+/// directory `shell_cwd`: the environment is this process's own, and the
+/// working directory is the same wherever an entry of it is relative to one.
+///
+/// The working directory is part of the question only while something is
+/// relative to it. Asking for it otherwise would let a directory no process
+/// can enter decide the locale, which it does not for the reference binary.
+#[cfg(unix)]
+fn shares_locale_context(shell: &LocaleEnv, shell_cwd: Option<&std::path::Path>) -> bool {
+	let ours: LocaleEnv = LOCALE_ENV_VARS.map(|name| std::env::var_os(name).filter(|value| !value.is_empty()));
+	let ours_cwd = std::env::current_dir().ok();
+	let relative = needs_working_directory(shell) || needs_working_directory(&ours);
+	let same_cwd = !relative || (shell_cwd.is_some() && shell_cwd == ours_cwd.as_deref());
+	*shell == ours && same_cwd
 }
 
 /// What `nl_langinfo(CODESET)` reports for the C locale, in libc's spellings.
