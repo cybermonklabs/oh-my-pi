@@ -11936,6 +11936,49 @@ mod tests {
 		assert!(failed.is_empty(), "{failed:#?}");
 	}
 
+	/// A row of [`sed_rows`]: the arguments, the standard input, the status,
+	/// the standard output (`None` where the row does not assert it) and the
+	/// standard error.
+	type SedRow<'a> = (&'a [&'a str], &'a str, i32, Option<&'a str>, &'a str);
+
+	/// Runs `rows` in the C and the C.UTF-8 locale and describes each that
+	/// does not answer as its row says.
+	fn sed_rows(rows: &[SedRow]) -> Vec<String> {
+		let mut failed = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			for &(args, stdin, status, out, err) in rows {
+				let (mut host, capture) = Host::for_test("sed", stdin, "/");
+				host.set_test_var("LC_ALL", locale);
+				let code = Sed { matches: test_matches(args) }.run(&mut host);
+				let (got_out, got_err) = (capture.out(), capture.err());
+				if code != status || out.is_some_and(|out| out != got_out) || err != got_err {
+					failed.push(format!(
+						"{locale} {args:?} on {stdin:?}: {code}, {got_out:?}, {got_err:?} for {status}, {out:?}, {err:?}"
+					));
+				}
+			}
+		}
+		failed
+	}
+
+	/// GNU sed 4.9 reports a `*` or `\{` right after a repetition operator in
+	/// a BRE as `Invalid preceding regular expression`, at the end of the `s`
+	/// command, as it reports each error of an expression. The rows pass at
+	/// the commit before this one, which already refuses the pair so; they
+	/// keep its words and its place.
+	#[test]
+	fn a_refused_pair_of_repetition_operators_is_reported_as_gnu_sed_reports_it() {
+		let rows: [SedRow; 5] = [
+			(&["s/a**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 9: Invalid preceding regular expression\n"),
+			(&["-n", "s/a**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 9: Invalid preceding regular expression\n"),
+			(&[r"s/a\?*/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 10: Invalid preceding regular expression\n"),
+			(&[r"s/a*\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/a\{2\}*/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+		];
+		let failed = sed_rows(&rows);
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
 	#[test]
 	fn builtin_edits_relative_path_in_place() {
 		let dir = tempfile::tempdir().unwrap();
