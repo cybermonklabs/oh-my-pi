@@ -4658,6 +4658,12 @@ pub fn parse_transliteration(
 		}
 		let escaped = line.current();
 		line.advance();
+		// An escaped delimiter is the delimiter, even one that is an escape
+		// letter: `yn\nnxn` maps `n`, as GNU sed reads it.
+		if escaped == delimiter {
+			push_char(&mut result, escaped);
+			continue;
+		}
 		match escaped {
 			'a' => result.push(0x07),
 			'f' => result.push(0x0c),
@@ -11913,9 +11919,10 @@ mod tests {
 		// GNU sed 4.9's stdout. In a UTF-8 locale `y` reads characters, and a
 		// byte that starts none as one, and the first target of a character
 		// holds; in the C locale it reads bytes. `\xHH` and `\dNNN` are bytes,
-		// a backslash before a character of no escape is that character, and
-		// `\c` takes the next one, escaped or not.
-		let cases: [(&str, &str, &[u8], &[u8]); 22] = [
+		// a backslash before a character of no escape is that character, one
+		// before the delimiter the delimiter, even an escape letter, and `\c`
+		// takes the next one, escaped or not.
+		let cases: [(&str, &str, &[u8], &[u8]); 24] = [
 			("C.UTF-8", "y/aa/12/", b"a\n", b"1\n"),
 			("C.UTF-8", "y/aba/123/", b"ab\n", b"12\n"),
 			("C.UTF-8", "y/\u{e9}\u{e9}/12/", b"caf\xc3\xa9\n", b"caf1\n"),
@@ -11938,6 +11945,8 @@ mod tests {
 			("C", r"y/\c\//x/", b"abo\n", b"abx\n"),
 			("C", r"y/\c\\/x/", b"a\x1cc\n", b"axc\n"),
 			("C", "N;y/\\\n/x/", b"a\nb\n", b"axb\n"),
+			("C", r"yn\nnxn", b"n\n", b"x\n"),
+			("C.UTF-8", r"ya\aaxa", b"a\n", b"x\n"),
 		];
 		let dir = tempfile::tempdir().unwrap();
 		for (locale, script, stdin, out) in cases {
