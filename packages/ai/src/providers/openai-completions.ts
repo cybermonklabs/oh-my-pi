@@ -12,6 +12,7 @@ import {
 	parseStreamingJson,
 	parseStreamingJsonThrottled,
 	type ServerSentEvent,
+	stringifyDeepJson,
 } from "@oh-my-pi/pi-utils";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
@@ -580,7 +581,7 @@ function normalizeStreamingContentText(content: unknown): string {
 function serializeToolArguments(value: unknown): string {
 	if (value && typeof value === "object" && !Array.isArray(value)) {
 		try {
-			return JSON.stringify(value);
+			return stringifyDeepJson(value) ?? "{}";
 		} catch {
 			return "{}";
 		}
@@ -592,7 +593,7 @@ function serializeToolArguments(value: unknown): string {
 		try {
 			const parsed = JSON.parse(trimmed);
 			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-				return JSON.stringify(parsed);
+				return stringifyDeepJson(parsed) ?? "{}";
 			}
 		} catch {}
 		return "{}";
