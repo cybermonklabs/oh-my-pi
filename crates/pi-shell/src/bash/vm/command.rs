@@ -4681,6 +4681,11 @@ fn settle_builtin(
 			Some(Flow::Call)
 		},
 		Control::Wait(w) => {
+			// `fg`'s job takes the terminal and runs on once the line is out.
+			if let Some((leader, cont)) = w.fg {
+				e.writes
+					.push_back(PendingWrite::then_foreground(leader, cont));
+			}
 			e.wait_for = w.children;
 			e.wait_into = w.into.map(Box::new);
 			e.waiting = Some(if w.any {
@@ -5544,9 +5549,10 @@ fn output(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Option<
 			None => {},
 		}
 		if done {
-			// A job held back behind this output runs on now (bash `bg`).
-			if let Some(id) = st(vp).writes.pop_front().and_then(|w| w.cont) {
-				super::jobctl::continue_job(k, id);
+			// A job held back behind this output runs on now (bash `bg`;
+			// `fg` gives it the terminal first).
+			if let Some(w) = st(vp).writes.pop_front() {
+				resume(k, vp, cx, w.fg, w.cont);
 			}
 			continue;
 		}
@@ -5566,6 +5572,34 @@ fn output(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Option<
 			},
 			Poll::Pending => return Some(Flow::Block(WaitKey::Write { fd })),
 		}
+	}
+}
+
+/// The job an entry of the command's output held back, now that what was
+/// queued before it is out ([`PendingWrite::then_continue`],
+/// [`PendingWrite::then_foreground`]): `fg`'s job takes the terminal, then
+/// a job that was stopped is continued. An `fg` job that stopped or ended
+/// while its line went out (a signal from elsewhere, a running job's end)
+/// is left alone: that ended its wait, and the terminal stays the shell's.
+fn resume(
+	k: &mut Kernel,
+	vp: &Vproc,
+	cx: &mut Cx<'_>,
+	fg: Option<crate::bash::ids::Vpid>,
+	cont: Option<crate::bash::ids::JobId>,
+) {
+	if let Some(leader) = fg {
+		if !vp
+			.jobs
+			.by_vpid(leader)
+			.is_some_and(|j| j.state == JobState::Running)
+		{
+			return;
+		}
+		super::jobctl::give_terminal(k, cx, leader);
+	}
+	if let Some(id) = cont {
+		super::jobctl::continue_job(k, id);
 	}
 }
 
@@ -5656,7 +5690,7 @@ fn write_failed(
 	// A job held back behind the output still runs on once the rest is out.
 	st(vp)
 		.writes
-		.retain(|queued| queued.fd != fd || queued.cont.is_some());
+		.retain(|queued| queued.fd != fd || queued.cont.is_some() || queued.fg.is_some());
 	if fd == 2 {
 		return None;
 	}

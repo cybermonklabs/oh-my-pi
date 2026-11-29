@@ -635,7 +635,7 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if list.is_empty() {
 		return done(status);
 	}
-	let wait = Wait { children: list, all: false, any: false, into, force };
+	let wait = Wait { children: list, all: false, any: false, into, force, fg: None };
 	Ok(Outcome { status, control: Control::Wait(wait) })
 }
 
@@ -788,7 +788,7 @@ fn wait_all(ctx: &mut Ctx<'_, '_>, force: bool) -> R {
 	{
 		list.push(last);
 	}
-	let wait = Wait { children: list, all: true, any: false, into: None, force };
+	let wait = Wait { children: list, all: true, any: false, into: None, force, fg: None };
 	Ok(Outcome { status: 0, control: Control::Wait(wait) })
 }
 
@@ -814,7 +814,8 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 			(ctx.vp.jobs.by_vpid(pid).is_none() && kept).then_some(pid)
 		});
 		if let Some(pid) = kept {
-			let wait = Wait { children: vec![pid], all: false, any: true, into, force: true };
+			let wait =
+				Wait { children: vec![pid], all: false, any: true, into, force: true, fg: None };
 			return Ok(Outcome { status: 0, control: Control::Wait(wait) });
 		}
 		for a in args {
@@ -854,6 +855,6 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 	if list.is_empty() {
 		return done(127);
 	}
-	let wait = Wait { children: list, all: false, any: true, into, force: true };
+	let wait = Wait { children: list, all: false, any: true, into, force: true, fg: None };
 	Ok(Outcome { status: 0, control: Control::Wait(wait) })
 }
