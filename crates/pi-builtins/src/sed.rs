@@ -10587,6 +10587,13 @@ pub fn process_all_files(
 		}
 	}
 
+	// A cancel that lands after the last operand has ended, while an edit
+	// is committed or a pending `N` line is written, is seen by no later
+	// line or read. Check again before the `w` files are written out.
+	if host.stdin.is_cancelled() {
+		return Err(pi_vfs::cancelled().into());
+	}
+
 	// Flush all output files, then stdout, as GNU sed closes them at exit.
 	named_writer::flush_all()?;
 	in_place.finish()
@@ -12609,7 +12616,7 @@ mod tests {
 				let dir = tempfile::tempdir().unwrap();
 				let (mut host, _capture) = crate::host::Host::for_test("sed", "", dir.path());
 				host.set_test_var("LC_ALL", locale);
-				let cancel = host.cancel_flag_for_test();
+				let cancel = host.cancel_flag();
 				host.set_test_stdin(OpenFile::stream(Box::new(CancelAfterInput { input: b"abc\n", after: None, cancel })));
 				let parsed = <Sed as clap::Parser>::try_parse_from(args).unwrap();
 				let code = crate::host::run_caught::<Sed>(parsed, &mut host);
