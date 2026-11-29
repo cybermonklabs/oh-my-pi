@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed finished subagents, `/new` and advisor restarts keeping file snapshots in native memory until garbage collection
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

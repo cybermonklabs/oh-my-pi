@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `EditStore.close()`, which empties the store and drops every later write
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
