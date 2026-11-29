@@ -2961,6 +2961,18 @@ mod tests {
 		}
 	}
 
+	/// GNU grep 3.11 finds the `a` before the NUL with `-qIv -m -1`.
+	/// With a 96 KiB read the two bytes arrive together and `-I` skips them.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_quiet_inverted_search_finds_a_line_before_late_binary_data() {
+		let tree = tempfile::tempdir().unwrap();
+		let input = format!("{}{}\na\n{}\0\n", "b\n".repeat(23_552), "b".repeat(65_535), "b\n".repeat(23_039));
+		std::fs::write(tree.path().join("f"), input).unwrap();
+		let args = ["-qIv", "-m", "-1", "b", "f"];
+		let (code, capture) = run_async_util::<Grep>(&args, "", tree.path()).await;
+		assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, "", ""), "grep {args:?}");
+	}
+
 	/// GNU grep 3.11 reads a negative `-m` that fits in 64 bits as no limit,
 	/// except that under `-v` it selects no line, yet prints the context and
 	/// group separators its output state leaves, and reads its input to the
@@ -4320,21 +4332,18 @@ mod tests {
 		}
 	}
 
-	/// Reads as `b\n`, then fails with `Input/output error`, as a terminal does
-	/// once its other side is gone.
+	/// Returns one read of text, then fails with `Input/output error`.
 	#[cfg(unix)]
-	#[derive(Debug, Default)]
-	struct FailsAfterALine(Mutex<bool>);
+	#[derive(Debug)]
+	struct FailsAfterALine(Mutex<Option<&'static [u8]>>);
 
 	#[cfg(unix)]
 	#[async_trait::async_trait]
 	impl omp_vfs::FileHandle for FailsAfterALine {
 		async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-			if std::mem::replace(&mut *self.0.lock(), true) {
-				return Err(io::Error::from_raw_os_error(libc::EIO));
-			}
-			buf[..2].copy_from_slice(b"b\n");
-			Ok(2)
+			let line = self.0.lock().take().ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
+			buf[..line.len()].copy_from_slice(line);
+			Ok(line.len())
 		}
 
 		async fn write(&self, _buf: &[u8]) -> io::Result<usize> {
@@ -4394,7 +4403,7 @@ mod tests {
 			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 			std::fs::write(path, text).unwrap();
 		}
-		let failing = || omp_vfs::File::from_handle(FailsAfterALine::default());
+		let failing = || omp_vfs::File::from_handle(FailsAfterALine(Mutex::new(Some(b"b\n"))));
 		for (args, want, failed) in [
 			(&["-A0", "b", "bad", "abc"][..], "bad:b\n--\nabc:b\n", "bad"),
 			(&["--line-buffered", "-A0", "b", "bad", "abc"], "bad:b\n--\nabc:b\n", "bad"),
@@ -4420,6 +4429,40 @@ mod tests {
 				"{args:?}"
 			);
 		}
+	}
+
+	#[cfg(unix)]
+	async fn negative_count_context_before_a_read_error(context: &str, want: &str) {
+		let tree = tempfile::tempdir().unwrap();
+		let root = tree.path().canonicalize().unwrap();
+		let lines = b"a\nb\nc\n";
+		std::fs::write(root.join("next"), lines).unwrap();
+		let args = ["grep", "-h", "-v", "-m", "-1", context, "b", "-", "next"];
+		let mut invocation = Invocation::new(args.map(str::to_owned).into(), root, omp_vfs::Fs::native());
+		let (mut out, mut err) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
+		invocation.stdio = [
+			openfiles::Fd::Vfs(omp_vfs::File::from_handle(FailsAfterALine(Mutex::new(Some(lines))))),
+			openfiles::Fd::File(out.try_clone().unwrap()),
+			openfiles::Fd::File(err.try_clone().unwrap()),
+		];
+		let code = run_async_utility::<Grep>(invocation).await;
+		assert_eq!(
+			(code, written(&mut out).as_str(), written(&mut err).as_str()),
+			(2, want, "grep: (standard input): Input/output error\n"),
+			"{args:?}"
+		);
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_negative_count_keeps_pending_context_when_the_next_read_fails() {
+		negative_count_context_before_a_read_error("-A1", "a\n--\nb\n--\na\n--\nb\n").await;
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_negative_count_keeps_zero_context_separators_on_read_error() {
+		negative_count_context_before_a_read_error("-A0", "--\n--\n--\n").await;
 	}
 
 	/// Failure: a missing operand or `-f` file printed Rust's ` (os error 2)`
