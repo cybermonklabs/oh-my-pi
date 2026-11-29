@@ -92,6 +92,11 @@ pub(crate) enum EscapeInterval {
 		/// branch there: in C.UTF-8 `grep -n 'x*\B\`\{,2\}y'` selects `{,2}y`
 		/// and not `ay`, where in C it selects `ay` and not `{,2}y`.
 		words_anywhere: bool,
+		/// Under `-x` GNU grep runs the pattern between `^` and `$`: an anchor
+		/// comes before every escape and one after every branch, so that
+		/// `grep -nx 'x*\`\{,2\}y\|[^q]q'` in C.UTF-8 selects the line `|q` and
+		/// not `{,2}y`.
+		whole_line: bool,
 	},
 	/// As GNU grep reads a pattern list that holds a back-reference, where
 	/// the release before G7 had no reading to keep (it selected no line `aa`
@@ -1014,21 +1019,21 @@ fn readings_conflict(
 	word: bool,
 ) -> bool {
 	match escape_interval {
-		EscapeInterval::Both { words_anywhere } => {
+		EscapeInterval::Both { words_anywhere, whole_line } => {
 			let mut rest = chars.clone();
 			let run = skip_run(&mut rest, true);
 			if !interval_without_least_follows(&rest) {
 				return false;
 			}
 			if !run {
-				return anchored || (word && !words_anywhere);
+				return anchored || whole_line || (word && !words_anywhere);
 			}
 			// An anchor between the escape and the interval is the one the
 			// interval repeats, so the escape is an anchor before it: the
 			// readings cannot both match a line where something must follow
 			// the operators.
 			bre_operators(&mut rest);
-			!ends_branch(&rest)
+			whole_line || !ends_branch(&rest)
 		},
 		EscapeInterval::BackReference { words_anywhere } => {
 			let anchored = anchored || (word && !words_anywhere);
@@ -1234,7 +1239,8 @@ pub(crate) fn check_brackets(pattern: &str, ignore_case: bool) -> Result<(), Bre
 
 /// How GNU grep reads an operator after `` \` `` or `\'` in a pattern of
 /// `patterns`, BREs or EREs (see [`EscapeInterval`]), in a UTF-8 locale
-/// (`utf8`) or not and under `-w` (`word`) or not. Measured on GNU grep 3.11
+/// (`utf8`) or not, under `-w` (`word`) or not and under `-x` (`whole_line`)
+/// or not. Measured on GNU grep 3.11
 /// as uid 1000: where a pattern of the list holds a back-reference, every
 /// operator after either escape reads as [`EscapeInterval::BackReference`]
 /// says. Elsewhere an interval without a least count right after an atom
@@ -1247,7 +1253,12 @@ pub(crate) fn check_brackets(pattern: &str, ignore_case: bool) -> Result<(), Bre
 /// `grep -c 'x\`\{,2\}y\|[^q]q'` counts no line `xy`, and with
 /// `[[:digit:]]`, `[q]`, `.`, `-i` or `-x` in its place it counts one.
 #[cfg(feature = "util.grep")]
-pub(crate) fn grep_escape_interval(patterns: &[String], utf8: bool, word: bool) -> EscapeInterval {
+pub(crate) fn grep_escape_interval(
+	patterns: &[String],
+	utf8: bool,
+	word: bool,
+	whole_line: bool,
+) -> EscapeInterval {
 	let (mut back_reference, mut text) = (false, utf8 && word);
 	for pattern in patterns {
 		let mut chars = pattern.chars().peekable();
@@ -1275,7 +1286,7 @@ pub(crate) fn grep_escape_interval(patterns: &[String], utf8: bool, word: bool) 
 	if back_reference {
 		EscapeInterval::BackReference { words_anywhere: utf8 }
 	} else if text {
-		EscapeInterval::Both { words_anywhere: utf8 }
+		EscapeInterval::Both { words_anywhere: utf8, whole_line }
 	} else {
 		EscapeInterval::Repeated
 	}
@@ -2656,6 +2667,18 @@ mod tests {
 			// the `}` the first one leaves as text, and grep no longer exits 2.
 			(&[b"-c", br"\(x*\)\1\'*\{,2\}y"], b"y\n", NONE, BOTH),
 			(&[b"-n", br"\(x*\)\1\`\{,2\}\{,2\}y"], b"y\n{,2}y\n{,2}{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			// Under `-x` GNU grep runs the pattern between `^` and `$`, so the
+			// escape and its interval come after an anchor; where it checks the
+			// text reading too (C.UTF-8, for `[^q]` and `\B`) no line matches both
+			// readings. In C it reads the anchor repeated alone, which the whole
+			// line must match. The C rows are guards: they pass without the fix
+			// that added them.
+			(&[br"-nx", br"x*\`\{,2\}y\|[^q]q"], b"y\n{,2}y\nxy\n|q\n", (0, b"1:y\n3:xy\n4:|q\n"), &["C"]),
+			(&[br"-nx", br"x*\`\{,2\}y\|[^q]q"], b"y\n{,2}y\nxy\n|q\n", (0, b"4:|q\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"x*\`\B\{,2\}"], b"{,2}\n\ny\n", (0, b"2:\n"), &["C"]),
+			(&[br"-nx", br"x*\`\B\{,2\}"], b"{,2}\n\ny\n", (1, b""), &["C.UTF-8"]),
+			(&[br"-nx", br"x*\`\B\{,2\}*"], b"{,2}\n\ny\n", (0, b"2:\n"), &["C"]),
+			(&[br"-nx", br"x*\`\B\{,2\}*"], b"{,2}\n\ny\n", (1, b""), &["C.UTF-8"]),
 		];
 		assert_rows("grep", rows).await;
 	}
