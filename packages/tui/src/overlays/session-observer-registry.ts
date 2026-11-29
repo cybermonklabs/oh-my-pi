@@ -71,14 +71,9 @@ export interface ObservableSession {
 /** Coarse source of an observer change; callers use it to separate lifecycle work from high-frequency progress. */
 export type SessionObserverChangeKind = "main" | "reset" | "lifecycle" | "progress";
 
-/**
- * One frame the registry applied: the row it touched, whether it was a lifecycle `started` frame, and whether it made
- * the row.
- */
+/** One frame the registry applied: the row it touched. */
 export interface ObservedFrame {
 	readonly id: string;
-	readonly started: boolean;
-	readonly made: boolean;
 }
 
 const STATUS_MAP: Record<string, ObservableSession["status"]> = {
@@ -305,7 +300,7 @@ export class SessionObserverRegistry {
 							});
 						}
 						this.#notifyListeners("lifecycle");
-						this.#notifyFrame({ id: payload.id, started: payload.status === "started", made: !existing });
+						this.#notifyFrame({ id: payload.id });
 					}),
 				),
 			);
@@ -349,7 +344,7 @@ export class SessionObserverRegistry {
 							});
 						}
 						this.#notifyListeners("progress");
-						this.#notifyFrame({ id, started: false, made: !existing });
+						this.#notifyFrame({ id });
 					}),
 				),
 			);

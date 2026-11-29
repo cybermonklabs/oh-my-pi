@@ -8,9 +8,8 @@ import type { AgentRef, AgentRegistryApi } from "../registry/agent-registry";
  * its row). Its row leaves then, and when it leaves `agentRegistry`.
  *
  * A frame can reach the observer after that (a late end frame, or the last frames of a `keepAlive: false` run, which
- * `agentRegistry` already let go). A frame other than `started` loses the row it made or changed when the agent has
- * ended, and the row it made when `agentRegistry` does not hold the agent. A `started` frame always keeps its row, as
- * a revive's turn starts with one.
+ * `agentRegistry` already let go). After each frame, the agent's row leaves when `agentRegistry` does not hold the
+ * agent or the agent has ended.
  *
  * `beforeRemove` runs first, while the row is still there, for work its run's end scheduled on the row. Returns the
  * unsubscribe function.
@@ -32,15 +31,8 @@ export function bindObserverRowsToParks(
 		if (event.type === "removed" || (event.type === "status_changed" && ended(event.ref))) remove(event.ref.id);
 	});
 	const unsubscribeFrames = observers.onFrame(frame => {
-		if (frame.started) return;
 		const ref = agentRegistry.get(frame.id);
-		if (ref) {
-			// The agent has ended: whatever the frame did to the row, it goes.
-			if (ended(ref)) remove(frame.id);
-		} else if (frame.made) {
-			// The registry does not hold the agent: only a row this frame made goes.
-			remove(frame.id);
-		}
+		if (!ref || ended(ref)) remove(frame.id);
 	});
 	return () => {
 		unsubscribeRegistry();

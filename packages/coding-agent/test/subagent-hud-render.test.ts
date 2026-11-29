@@ -938,8 +938,8 @@ describe("InteractiveMode subagent observer UI sync", () => {
 
 	/**
 	 * Registers each of `ids` running in the registry InteractiveMode binds to, as a spawn does before the agent's
-	 * first frame (its label waits for the live session); the TUI drops a row that a progress frame makes for an
-	 * agent the registry does not hold.
+	 * first frame (its label waits for the live session); the TUI drops a row that a frame makes for an agent the
+	 * registry does not hold.
 	 */
 	function spawnAgents(...ids: string[]): void {
 		for (const id of ids) {
@@ -1206,6 +1206,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	});
 
 	it("applies the setting over a clicked expand override", async () => {
+		spawnAgents(...Array.from({ length: 5 }, (_, index) => `Override${index}`));
 		await mode.init({ suppressWelcomeIntro: true });
 		for (let index = 0; index < 5; index++) {
 			eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, makeLifecycle(`Override${index}`, index, `job ${index}`));

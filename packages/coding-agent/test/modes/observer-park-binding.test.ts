@@ -305,24 +305,6 @@ describe("observer frames after an agent has ended", () => {
 			observers.dispose();
 		}
 	}, 15_000);
-
-	it("keep a row its started frame made for an agent the registry does not hold yet, through the turn's progress", () => {
-		// Regression: a live turn's row leaves the hub and HUD on the turn's next progress frame, because the rule
-		// takes every row of an agent the registry does not hold, not only a row that frame made. A host's spawn
-		// registers its agent before the turn's `started` frame, so the registry lags a `started` frame only if that
-		// order changes; the row `started` made stays then too.
-		const registry = new AgentRegistry();
-		const { observers, emit } = observe();
-		const unbind = bindObserverRowsToParks(registry, observers, () => {});
-		try {
-			startTurn(emit, progressOf("Starting", { status: "running" }));
-			emit(TASK_SUBAGENT_PROGRESS_CHANNEL, progressFrame(progressOf("Starting", { status: "running" })));
-			expect(observers.getSession("Starting")?.status).toBe("active");
-		} finally {
-			unbind();
-			observers.dispose();
-		}
-	}, 15_000);
 });
 
 describe("an agent's registry record", () => {
