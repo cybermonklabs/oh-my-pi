@@ -2536,8 +2536,6 @@ mod tests {
 	#[cfg(all(unix, feature = "util.grep"))]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn an_escape_anchor_selects_only_where_both_readings_can_match() {
-		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
-
 		const BOTH: &[&str] = &["C", "C.UTF-8"];
 		const NONE: (i32, &[u8]) = (1, b"0\n");
 		let rows: &[(&[&[u8]], &[u8], (i32, &[u8]), &[&str])] = &[
@@ -2593,9 +2591,23 @@ mod tests {
 			(&[b"-c", br"\(x*\)\1\'*\{,2\}y"], b"y\n", NONE, BOTH),
 			(&[b"-n", br"\(x*\)\1\`\{,2\}\{,2\}y"], b"y\n{,2}y\n{,2}{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
 		];
+		assert_rows("grep", rows).await;
+	}
+
+	/// A row of the tests below: the arguments, the standard input, the status
+	/// and the standard output GNU gives, and the locales GNU was measured in.
+	#[cfg(all(unix, any(feature = "util.grep", feature = "util.nl")))]
+	type Row<'a> = (&'a [&'a [u8]], &'a [u8], (i32, &'a [u8]), &'a [&'a str]);
+
+	/// Runs each row with `program` in each locale it names, and fails with
+	/// every row whose answer is not GNU's.
+	#[cfg(all(unix, any(feature = "util.grep", feature = "util.nl")))]
+	async fn assert_rows(program: &str, rows: &[Row<'_>]) {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
 		let mut differ = Vec::new();
 		for &(args, stdin, (code, out), locales) in rows {
-			let argv: Vec<&OsStr> = std::iter::once(OsStr::new("grep"))
+			let argv: Vec<&OsStr> = std::iter::once(OsStr::new(program))
 				.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
 				.collect();
 			for &locale in locales {
@@ -2610,7 +2622,7 @@ mod tests {
 					let shown: Vec<String> =
 						args.iter().map(|arg| format!("'{}'", arg.escape_ascii())).collect();
 					differ.push(format!(
-						"LC_ALL={locale} grep {} on \"{}\": ({got}, \"{}\"), GNU ({code}, \"{}\")",
+						"LC_ALL={locale} {program} {} on \"{}\": ({got}, \"{}\"), GNU ({code}, \"{}\")",
 						shown.join(" "),
 						stdin.escape_ascii(),
 						got_out.escape_ascii(),
@@ -2620,5 +2632,25 @@ mod tests {
 			}
 		}
 		assert!(differ.is_empty(), "{} rows differ:\n{}", differ.len(), differ.join("\n"));
+	}
+
+	/// GNU nl reads an operator after another one as repeating the repetition,
+	/// as glibc nests them: after `` \` `` and the `^` that is text there,
+	/// `\{,2\}\{,2\}` numbers the lines `y` and `^y` and not `{,2}y`.
+	/// GNU nl 9.7's answers, measured as uid 1000 in each locale a row names.
+	/// Regressed: the engine nl compiles with read a brace after a repetition
+	/// as text, and refused a `*` there.
+	#[cfg(all(unix, feature = "util.nl"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_operator_after_another_repeats_the_repetition() {
+		const BOTH: &[&str] = &["C", "C.UTF-8"];
+		let rows: &[Row] = &[
+			(&[br"-bp\`^\{,2\}\{,2\}y"], b"y\n{,2}y\n^y\n", (0, b"     1\ty\n       {,2}y\n     2\t^y\n"), BOTH),
+			(&[br"-bp\`$\{,2\}\{,2\}y"], b"y\n{,2}y\n$y\n", (0, b"     1\ty\n       {,2}y\n     2\t$y\n"), BOTH),
+			(&[br"-bpx*\`^\{,2\}\{,2\}y\|[^q]q"], b"y\n{,2}y\naq\n", (0, b"     1\ty\n       {,2}y\n     2\taq\n"), BOTH),
+			(&[br"-bpx\{2\}\{2\}y"], b"xxy\nxxxxy\n", (0, b"       xxy\n     1\txxxxy\n"), BOTH),
+			(&[br"-bpx\{2\}*y"], b"y\nxxxy\n", (0, b"     1\ty\n     2\txxxy\n"), BOTH),
+		];
+		assert_rows("nl", rows).await;
 	}
 }
