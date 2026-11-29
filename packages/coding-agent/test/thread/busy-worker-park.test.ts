@@ -1,9 +1,9 @@
 /**
  * What a worker-homed task subagent leaves in each thread once it parks while its worker still hosts another
- * subagent, and how its adoption lives on across that worker's life (INFRA-5582 part 9, plan D1, check
- * c-busy-worker-park). Real child `AgentSession`s homed on one pooled worker (the direct-module entry, wrapped by
- * a test fixture), watched from main as a focused view watches them, against a scripted OpenAI-compatible server.
- * Also what main keeps of the subagents of a worker that exits, as a crash ends it.
+ * subagent, and how its adoption lives on across that worker's life. Real child `AgentSession`s homed on one pooled
+ * worker (the direct-module entry, wrapped by a test fixture), watched from main as a focused view watches them,
+ * against a scripted OpenAI-compatible server. Also what main keeps of the subagents of a worker that exits, as a
+ * crash ends it.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -43,6 +43,7 @@ import type { SubagentHeapRequest, SubagentHeapWritten } from "../fixtures/subag
 import type { SubagentUnpublishedScope } from "../fixtures/subagent-unpublished-hook";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { Cleanups, runEach } from "../helpers/cleanup";
+import { COLLECT_DEADLINE_MS } from "../helpers/gc";
 import {
 	collectGarbage,
 	HeapGraph,
@@ -59,7 +60,7 @@ const SCRIPT_ID = Bun.randomUUIDv7("hex");
 const AGENT_MARKER = `omp-test-agent-${SCRIPT_ID}`;
 /** A subagent's turn, by the text its last user message carries: its task, or a follow-up. */
 const TURN_PATTERN = new RegExp(`omp-test-(task|follow-up)-(\\w+)-${SCRIPT_ID}`);
-/** The parked subagent's idle time before the lifecycle parks it (check c-busy-worker-park names it). */
+/** The parked subagent's idle time before the lifecycle parks it. */
 const PARK_TTL_MS = 200;
 /** How long a test pool's worker that hosts nothing lives on (production: 60 s). */
 const IDLE_EXIT_MS = 300;
@@ -81,6 +82,27 @@ const BETA_LOADED = `beta/${LOADED_TOOL}`;
 const EMPTY_SEED = "never-opened";
 /** The context of the owning session's own MCP calls here: the loader takes no arguments for it to resolve. */
 const OWNER_CONTEXT = {} as CustomToolContext;
+/**
+ * The negative control of the busy-worker case's payload check, set only for a control run: that case's worker then
+ * starts on `test/fixtures/subagent-payload-keeper-worker.ts`, which keeps every tool result in a module-level array
+ * that the walk of the parked subagent's own objects cannot see, and the case must fail naming that array.
+ */
+const PAYLOAD_KEEPER_CONTROL = Bun.env.OMP_TEST_PAYLOAD_KEEPER === "1";
+/** The file the parked subagent's one read returns, in the work dir: its tool result's text. */
+const PAYLOAD_FILE = "parked-payload.txt";
+/** Seeds of {@link payloadMarker} and {@link controlMarker}; each marker is built only where a text or a count needs it. */
+const PAYLOAD_SEED = crypto.randomUUID();
+const CONTROL_SEED = crypto.randomUUID();
+
+/** Carried by the parked subagent's task and by the text of its one tool result. */
+function payloadMarker(): string {
+	return `P${PAYLOAD_SEED}:`;
+}
+
+/** Carried by the one string the busy-worker case holds in each heap through that heap's snapshot. */
+function controlMarker(): string {
+	return `C${CONTROL_SEED}:`;
+}
 
 /** The task a subagent named `name` runs; the scripted model answers it with {@link answerOf}. */
 function taskOf(name: string): string {
@@ -113,8 +135,10 @@ function isChatMessage(value: unknown): value is ChatMessage {
 	return typeof value === "object" && value !== null && typeof Reflect.get(value, "role") === "string";
 }
 
-/** One streamed model reply: text, or a call of the function `tool` with no arguments. */
-type ScriptedReply = { readonly text: string } | { readonly tool: string };
+/** One streamed model reply: text, or a call of the function `tool` with the arguments `args`. */
+type ScriptedReply =
+	| { readonly text: string }
+	| { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
 
 function chunks(reply: ScriptedReply): string {
 	const base = { id: "chatcmpl-fake", object: "chat.completion.chunk", created: 0, model: "fake-model" };
@@ -128,7 +152,7 @@ function chunks(reply: ScriptedReply): string {
 							index: 0,
 							id: `call_${reply.tool}`,
 							type: "function",
-							function: { name: reply.tool, arguments: "{}" },
+							function: { name: reply.tool, arguments: JSON.stringify(reply.args) },
 						},
 					],
 				};
@@ -145,18 +169,25 @@ interface TurnGate {
 	readonly open: PromiseWithResolvers<void>;
 }
 
+/** The call a subagent's task turn makes before the turn that answers it, and the results that let that turn answer. */
+interface FirstCall {
+	readonly tool: string;
+	readonly args: Readonly<Record<string, unknown>>;
+	readonly answers: (result: string) => boolean;
+}
+
 /**
  * Scripted model. A subagent's own turn (its system prompt carries {@link AGENT_MARKER}) is read from its last
- * user message: {@link taskOf}`(name)` → first a call of the function {@link callsFirst} names for `name`, if any,
- * then {@link answerOf}`(name)` once that call answered `ok` (else `tool failed: <result>`), the answering turn held
- * first while a {@link gate} for `name` is set; {@link followUpOf}`(name)` → `remembered <name>` when the request
- * also carries that task and its answer, else `forgot <name>`. Everything else → `pong`.
+ * user message: {@link taskOf}`(name)` → first the call {@link callsFirst} or {@link readsFirst} set for `name`, if
+ * any, then {@link answerOf}`(name)` once that call's result lets it answer (else `tool failed: <result>`), the
+ * answering turn held first while a {@link gate} for `name` is set; {@link followUpOf}`(name)` → `remembered <name>`
+ * when the request also carries that task and its answer, else `forgot <name>`. Everything else → `pong`.
  */
 class ParkModelServer {
 	readonly #server: Bun.Server<undefined>;
 	readonly #gates = new Map<string, TurnGate>();
-	/** Per subagent name, the function its task turn calls before it answers. */
-	readonly #firstCalls = new Map<string, string>();
+	/** Per subagent name, the call its task turn makes before it answers. */
+	readonly #firstCalls = new Map<string, FirstCall>();
 
 	constructor() {
 		this.#server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => this.#fetch(request) });
@@ -169,9 +200,18 @@ class ParkModelServer {
 		return { held: gate.held.promise, open: () => gate.open.resolve() };
 	}
 
-	/** Make the task of `name` call the function `tool` (no arguments) before the turn that answers it. */
+	/** Make the task of `name` call the function `tool` (no arguments), answered `ok`, before the turn that answers it. */
 	callsFirst(name: string, tool: string): void {
-		this.#firstCalls.set(name, tool);
+		this.#firstCalls.set(name, { tool, args: {}, answers: result => result === "ok" });
+	}
+
+	/** Make the task of `name` read `file` before the turn that answers it, which answers once the read gave the payload. */
+	readsFirst(name: string, file: string): void {
+		this.#firstCalls.set(name, {
+			tool: "read",
+			args: { path: file },
+			answers: result => result.includes(payloadMarker()),
+		});
 	}
 
 	async writeModelsYml(agentDir: string): Promise<string> {
@@ -232,7 +272,7 @@ class ParkModelServer {
 			const firstCall = this.#firstCalls.get(name);
 			const last = messages.at(-1);
 			if (firstCall !== undefined && last?.role !== "tool") {
-				reply = { tool: firstCall };
+				reply = { tool: firstCall.tool, args: firstCall.args };
 			} else {
 				const gate = this.#gates.get(name);
 				if (gate) {
@@ -241,7 +281,7 @@ class ParkModelServer {
 					await gate.open.promise;
 				}
 				const result = firstCall === undefined ? "ok" : messageText(last?.content).trim();
-				reply = { text: result === "ok" ? answerOf(name) : `tool failed: ${result}` };
+				reply = { text: (firstCall?.answers(result) ?? true) ? answerOf(name) : `tool failed: ${result}` };
 			}
 		}
 		return new Response(chunks(reply), { headers: { "content-type": "text/event-stream" } });
@@ -263,8 +303,8 @@ function mirrorOf(id: string): RemoteAgentSession {
 	return session;
 }
 
-/** Ask the worker `threadId` (through the heap fixture) for a heap snapshot of its thread. */
-async function workerSnapshot(threadId: string, file: string): Promise<V8HeapSnapshot> {
+/** Ask the worker `threadId` (through the heap fixture) for a heap snapshot of its thread, holding `control` through it. */
+async function workerSnapshot(threadId: string, file: string, control?: string): Promise<V8HeapSnapshot> {
 	const channel = new BroadcastChannel(HEAP_CHANNEL);
 	try {
 		const written = Promise.withResolvers<void>();
@@ -272,7 +312,7 @@ async function workerSnapshot(threadId: string, file: string): Promise<V8HeapSna
 			const data: Partial<SubagentHeapWritten> | null = typeof event.data === "object" ? event.data : null;
 			if (data?.written === file) written.resolve();
 		};
-		const request: SubagentHeapRequest = { path: file, threadId };
+		const request: SubagentHeapRequest = { path: file, threadId, control };
 		channel.postMessage(request);
 		await written.promise;
 	} finally {
@@ -525,6 +565,114 @@ function walkReport(walks: readonly ThreadWalk[]): string {
 	return lines.join("\n");
 }
 
+/** String node kinds: a flat string, a rope, or a slice. */
+const STRING_KINDS: Readonly<Record<string, true>> = {
+	string: true,
+	"concatenated string": true,
+	"sliced string": true,
+};
+
+/**
+ * The strings of `graph` that carry the marker `marker` builds, each by its retainer path: every string longer than
+ * the marker that holds it (each string made from the marker is longer; the marker alone carries nothing). The marker
+ * is built after the snapshot, so the count's own copy is not in it. A snapshot with no string text to search is an
+ * error, never no strings.
+ */
+function markedStrings(thread: string, graph: HeapGraph, marker: () => string): string[] {
+	let text: string | undefined;
+	let searched = 0;
+	const nodes = graph.stringNodes(candidate => {
+		text ??= marker();
+		if (candidate !== "") searched++;
+		return candidate.length > text.length && candidate.includes(text);
+	});
+	if (searched === 0) throw new Error(`${thread}: the heap snapshot has no string text to search`);
+	const paths = graph.retainerPaths(nodes, node => isNamedHolder(graph, node));
+	return nodes.map(node => paths.get(node) ?? "?").sort();
+}
+
+/**
+ * The entries naming the parked subagent in `graph`, read apart from its payload: every object whose `agentId` is
+ * `agentId`, as its class and its properties that hold a heap value, a string by its text (a small integer, as an
+ * adoption's token, is no heap value).
+ */
+function ledgerEntries(graph: HeapGraph, agentId: string): string[] {
+	return graph
+		.objectsWithStringProperty("agentId", agentId)
+		.map(node => {
+			const fields = graph
+				.edges(node)
+				.filter(edge => edge.type === "property")
+				.map(edge => {
+					const value = STRING_KINDS[graph.type(edge.to)]
+						? JSON.stringify(graph.name(edge.to))
+						: `${graph.type(edge.to)} ${graph.name(edge.to)}`;
+					return `${edge.name}: ${value}`;
+				})
+				.sort();
+			return `${graph.name(node)}{${fields.join(", ")}}`;
+		})
+		.sort();
+}
+
+/**
+ * What one heap holds of the parked subagent: the walk's holders and revive states, the strings carrying its run's
+ * payload, how many strings carry the control marker (1: the string the case holds there, in a snapshot that shows
+ * string text), and its ledger entries.
+ */
+interface ParkedLook extends ThreadWalk {
+	readonly payload: readonly string[];
+	readonly control: number;
+	readonly ledger: readonly string[];
+}
+
+function lookAtParked(thread: string, graph: HeapGraph, agentId: string): ParkedLook {
+	return {
+		...walkParked(thread, graph, agentId),
+		payload: markedStrings(thread, graph, payloadMarker),
+		control: markedStrings(thread, graph, controlMarker).length,
+		ledger: ledgerEntries(graph, agentId),
+	};
+}
+
+/**
+ * `look` at the heap snapshot `snapshot` takes, taken again after a pause while a string still carries the payload,
+ * as the index count cases poll their marked strings: until none does, or {@link COLLECT_DEADLINE_MS} passed, which
+ * outlasts the seconds JSC's JIT work can keep a dropped string. Each look keeps only what it found, so no parsed
+ * snapshot is alive at the next; and this frame holds no string of the parked subagent's, which the walk would find.
+ */
+async function settledLook(
+	snapshot: () => Promise<V8HeapSnapshot>,
+	look: (graph: HeapGraph) => ParkedLook,
+): Promise<ParkedLook> {
+	const deadline = Date.now() + COLLECT_DEADLINE_MS;
+	for (;;) {
+		const found = look(new HeapGraph(await snapshot()));
+		if (found.payload.length === 0 || Date.now() > deadline) return found;
+		// A real wait: what lets JSC drop a string its JIT work held is time passing, which no fake clock gives.
+		await Bun.sleep(100);
+	}
+}
+
+/** A heap snapshot of this thread, after full collections. */
+async function mainSnapshot(): Promise<V8HeapSnapshot> {
+	await collectGarbage();
+	return takeV8HeapSnapshot();
+}
+
+/** {@link walkReport}, then each heap's strings carrying the parked run's payload, by retainer path. */
+function lookReport(looks: readonly ParkedLook[]): string {
+	const lines = [
+		walkReport(looks),
+		"the strings carrying the parked run's payload (none expected), by retainer path:",
+	];
+	for (const look of looks) {
+		lines.push(`  ${look.thread}: ${look.payload.length} string(s), ${look.control} control string(s)`);
+		for (const holder of look.payload) lines.push(`    ${holder}`);
+	}
+	return lines.join("\n");
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Setup
 // ─────────────────────────────────────────────────────────────────────────────
@@ -722,12 +870,16 @@ async function runAndPark(name: string): Promise<SubagentWorker> {
 
 /**
  * Run `name` on the pool's one worker while a main-thread listener watches its mirror, then let its idle time
- * park it; returns that worker and how many events the listener saw. Its own frame holds the mirror, so nothing
- * here keeps it once it returns.
+ * park it; returns that worker and how many events the listener saw. The run carries the payload: its task and the
+ * text of its one tool result, a read of {@link PAYLOAD_FILE}, carry {@link payloadMarker}, and it answers only once
+ * that read gave the payload. Its own frame holds the mirror, so nothing here keeps it once it returns.
  */
 async function runWatchedAndPark(name: string): Promise<{ worker: SubagentWorker; events: number }> {
+	const payloadFile = path.join(cwd, PAYLOAD_FILE);
+	await Bun.write(payloadFile, `${payloadMarker()}tool-result\n`);
+	server.readsFirst(name, payloadFile);
 	const gate = server.gate(name);
-	const running = runSubprocess(runOptions(name));
+	const running = runSubprocess(runOptions(name, { task: `${taskOf(name)} ${payloadMarker()}task` }));
 	await gate.held;
 	const mirror = mirrorOf(name);
 	const worker = pool.forThread(mirror.home);
@@ -919,11 +1071,13 @@ function recordFacts(id: string): { status: string | undefined; mcpToolGrants: u
 
 describe("a worker-homed subagent parked while its worker hosts another", () => {
 	it(
-		"keeps no closure of a parked subagent's run in either thread while its worker hosts another, and revives it on a follow-up",
+		"keeps no closure and no text of a parked subagent's run in either thread while its worker hosts another, and revives it on a follow-up",
 		async () => {
 			// If this regresses, every subagent that parks while its worker still runs another keeps, until that
 			// worker exits, a reviver closure, its ledger entry and its drop hook on main and a reviver closure
-			// over its whole revive state on the worker.
+			// over its whole revive state on the worker, or a copy of its transcript or its tool results in either
+			// thread.
+			if (PAYLOAD_KEEPER_CONTROL) usePool(workerPool("subagent-payload-keeper-worker.ts", 600_000));
 			settings = isolatedSettings(PARK_TTL_MS);
 			// The other subagent, held in its model call: a one-shot helper, which has no revive state, so each revive
 			// state the worker holds is the parked subagent's.
@@ -933,31 +1087,58 @@ describe("a worker-homed subagent parked while its worker hosts another", () => 
 			const { worker, events } = await runWatchedAndPark("Parked");
 			expect(mirrorOf("Busy").home).toBe(worker.threadId);
 
-			await collectGarbage();
-			const main = walkParked("main", new HeapGraph(takeV8HeapSnapshot()), "Parked");
+			// The one string carrying the control marker in each heap: held here through main's snapshots, and by each
+			// snapshot request to the worker through that snapshot.
+			const control = `Control ${controlMarker()}`;
+			const main = await settledLook(mainSnapshot, graph => lookAtParked("main", graph, "Parked"));
 			const file = path.join(root, "worker.heapsnapshot");
-			const inWorker = walkParked("worker", new HeapGraph(await workerSnapshot(worker.threadId, file)), "Parked");
+			const inWorker = await settledLook(
+				() => workerSnapshot(worker.threadId, file, control),
+				graph => lookAtParked("worker", graph, "Parked"),
+			);
 			const stillHosting = worker.alive && AgentRegistry.global().get("Busy")?.status === "running";
+			// Read after every snapshot, so that the case held the control string through each.
+			const controlHeld = control.endsWith(controlMarker());
 
 			busy.open();
 			expect((await busyRun).output).toBe(answerOf("Busy"));
 			const answer = await followUp("Parked");
+			const facts = ({ holders, payload, control: strings, ledger }: ParkedLook) => ({
+				holders,
+				payload,
+				control: strings,
+				ledger,
+			});
 			expect(
 				{
 					watched: events > 0,
 					stillHosting,
+					controlHeld,
 					reviveStateInWorker: inWorker.reviveStates > 0,
-					main: main.holders,
-					worker: inWorker.holders,
+					main: facts(main),
+					worker: facts(inWorker),
 					answer,
 				},
-				walkReport([main, inWorker]),
+				lookReport([main, inWorker]),
 			).toEqual({
 				watched: true,
 				stillHosting: true,
+				controlHeld: true,
 				reviveStateInWorker: true,
-				main: [],
-				worker: [],
+				// Main keeps the adoption as plain data naming the worker and the agent (its token is a small integer).
+				main: {
+					holders: [],
+					payload: [],
+					control: 1,
+					ledger: [`Object{agentId: "Parked", threadId: ${JSON.stringify(worker.threadId)}}`],
+				},
+				// The worker keeps the revive state in its table, by the adoption's token.
+				worker: {
+					holders: [],
+					payload: [],
+					control: 1,
+					ledger: ['Object{agentId: "Parked", revive: object Object}'],
+				},
 				answer: "remembered Parked",
 			});
 		},
