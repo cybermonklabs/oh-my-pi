@@ -1375,9 +1375,6 @@ fn translate_regex(
 		crate::bre::check_ere_groups(pattern)?;
 		return Ok(None);
 	}
-	if numeric_escape {
-		return crate::bre_base::bre_to_ere(pattern, crate::bre::Backrefs::Supported).map(Some);
-	}
 	crate::bre::bre_to_ere(
 		pattern,
 		crate::bre::Backrefs::Supported,
