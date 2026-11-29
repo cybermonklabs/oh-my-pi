@@ -178,13 +178,20 @@ function createMockSession(
 	};
 }
 
-function mockCreateAgentSession(session: AgentSession) {
-	return vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-		session,
-		extensionsResult: {} as unknown as LoadExtensionsResult,
-		setToolUIContext: () => {},
-		eventBus: new EventBus(),
-	} satisfies CreateAgentSessionResult);
+/**
+ * Stands in for session creation, which registers a fresh spawn's agent (`register`); a revive passes the parked
+ * ref it reuses.
+ */
+function mockCreateAgentSession(session: AgentSession, register: () => void) {
+	return vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+		if (options?.expectedAgentRef === null) register();
+		return {
+			session,
+			extensionsResult: {} as unknown as LoadExtensionsResult,
+			setToolUIContext: () => {},
+			eventBus: new EventBus(),
+		} satisfies CreateAgentSessionResult;
+	});
 }
 // Use a bundled scout so these runSubprocess tests exercise the built-in
 // ceiling together with a lower task.softRequestBudget setting.
@@ -281,8 +288,7 @@ describe("runSubprocess soft request budget", () => {
 				isError: false,
 			} as AgentSessionEvent);
 		});
-		const createAgentSessionSpy = mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		const createAgentSessionSpy = mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 		const parentSessionFile = `${tempDir.path()}/parent.jsonl`;
 
 		const result = await runSubprocess({ ...baseOptions(id), sessionFile: parentSessionFile, outputSchema: {} });
@@ -354,8 +360,7 @@ describe("runSubprocess soft request budget", () => {
 			}
 		});
 		const advisorActive = vi.spyOn(handle.session, "isAdvisorActive");
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await runSubprocess({
 			...baseOptions(id, eventBus),
@@ -428,8 +433,7 @@ describe("runSubprocess soft request budget", () => {
 				emit({ type: "message_end", message } as unknown as AgentSessionEvent);
 			}
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await runSubprocess(baseOptions(id));
 		expect(result.aborted).toBe(true);
@@ -489,8 +493,7 @@ describe("runSubprocess soft request budget", () => {
 				}
 			},
 		);
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session, workerSessionFile);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session, workerSessionFile));
 
 		const result = await runSubprocess({ ...baseOptions(id), signal: controller.signal });
 
@@ -533,8 +536,7 @@ describe("runSubprocess soft request budget", () => {
 			},
 			() => promptStopped.resolve(),
 		);
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session, workerSessionFile);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session, workerSessionFile));
 		const manager = new AsyncJobManager({ maxRunningJobs: 1 });
 		AsyncJobManager.setInstance(manager);
 		manager.register(
@@ -596,6 +598,8 @@ describe("runSubprocess soft request budget", () => {
 		let capturedOptions: { subagentEventBus?: EventBus } | undefined;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			capturedOptions = options;
+			// Session creation registers the spawned agent.
+			registerRunning(id, handle.session);
 			return {
 				session: handle.session,
 				extensionsResult: {} as unknown as LoadExtensionsResult,
@@ -603,7 +607,6 @@ describe("runSubprocess soft request budget", () => {
 				eventBus: new EventBus(),
 			} satisfies CreateAgentSessionResult;
 		});
-		registerRunning(id, handle.session);
 
 		const terminal = waitForTerminal();
 		await runSubprocess(baseOptions(id, sessionBus, treeBus));
@@ -640,6 +643,8 @@ describe("runSubprocess soft request budget", () => {
 			emit({ type: "message_end", message } as unknown as AgentSessionEvent);
 		});
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			// Session creation registers the spawned agent.
+			registerRunning(id, handle.session);
 			return {
 				session: handle.session,
 				extensionsResult: {} as unknown as LoadExtensionsResult,
@@ -647,7 +652,6 @@ describe("runSubprocess soft request budget", () => {
 				eventBus: new EventBus(),
 			} satisfies CreateAgentSessionResult;
 		});
-		registerRunning(id, handle.session);
 
 		await runSubprocess(baseOptions(id, sharedBus, sharedBus));
 		await terminal.promise;
@@ -665,8 +669,7 @@ describe("runSubprocess soft request budget", () => {
 			emit({ type: "message_end", message } as unknown as AgentSessionEvent);
 			controller.abort();
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await runSubprocess({ ...baseOptions(id), signal: controller.signal });
 

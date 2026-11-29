@@ -585,8 +585,11 @@ describe("clock-only progress", () => {
 			}
 			for (const event of yieldEvents()) emit(event);
 		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({ session } as CreateAgentSessionResult);
-		AgentRegistry.global().register({ id, displayName: id, kind: "sub", session });
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			// Session creation registers the spawned agent.
+			AgentRegistry.global().register({ id, displayName: id, kind: "sub", session });
+			return { session } as CreateAgentSessionResult;
+		});
 
 		try {
 			await runSubprocess({

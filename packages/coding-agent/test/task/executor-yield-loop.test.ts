@@ -119,13 +119,20 @@ function createMockSession(
 	};
 }
 
-function mockCreateAgentSession(session: AgentSession) {
-	return vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-		session,
-		extensionsResult: {} as unknown as LoadExtensionsResult,
-		setToolUIContext: () => {},
-		eventBus: new EventBus(),
-	} satisfies CreateAgentSessionResult);
+/**
+ * Stands in for session creation, which registers a fresh spawn's agent (`register`); a revive passes the parked
+ * ref it reuses.
+ */
+function mockCreateAgentSession(session: AgentSession, register: () => void) {
+	return vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+		if (options?.expectedAgentRef === null) register();
+		return {
+			session,
+			extensionsResult: {} as unknown as LoadExtensionsResult,
+			setToolUIContext: () => {},
+			eventBus: new EventBus(),
+		} satisfies CreateAgentSessionResult;
+	});
 }
 
 const baseAgent: AgentDefinition = {
@@ -254,8 +261,7 @@ describe("runSubprocess incremental yield loops", () => {
 			if (promptIndex === 1) return "dropped";
 			emitTerminalYieldTurn("DELIVERED", emit, pushMessage);
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
@@ -270,8 +276,7 @@ describe("runSubprocess incremental yield loops", () => {
 	it("fails after four dropped assignments without sending a yield reminder", async () => {
 		const id = "LostScout";
 		const handle = createMockSession(() => "dropped");
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
@@ -286,8 +291,7 @@ describe("runSubprocess incremental yield loops", () => {
 			if (promptIndex < 4) return "dropped";
 			emitTerminalYieldTurn("RECOVERED", emit, pushMessage);
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
@@ -312,8 +316,7 @@ describe("runSubprocess incremental yield loops", () => {
 			}
 			emitTerminalYieldTurn("REMINDER", emit, pushMessage);
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
@@ -334,8 +337,7 @@ describe("runSubprocess incremental yield loops", () => {
 			pushMessage(message);
 			emit({ type: "message_end", message } as AgentSessionEvent);
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
@@ -374,8 +376,7 @@ describe("runSubprocess incremental yield loops", () => {
 			emitIncrementalYieldTurn(1, droppedFinal.emit, droppedFinal.pushMessage);
 			droppedFinal = undefined;
 		};
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
@@ -398,8 +399,7 @@ describe("runSubprocess incremental yield loops", () => {
 				emitIncrementalYieldTurn(i, emit, pushMessage);
 			}
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await drive(runSubprocess(baseOptions(id, 2)));
 
@@ -429,8 +429,7 @@ describe("runSubprocess incremental yield loops", () => {
 				emitIncrementalYieldTurn(i, emit, pushMessage);
 			}
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
@@ -474,8 +473,7 @@ describe("runSubprocess incremental yield loops", () => {
 			}
 			emitTerminalYieldTurn("FRESH", emit, pushMessage);
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
@@ -493,8 +491,7 @@ describe("runSubprocess incremental yield loops", () => {
 			emitTerminalYieldTurn("PARKED", emit, pushMessage);
 		});
 		handle.asyncPending.value = true;
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		mockCreateAgentSession(handle.session, () => registerRunning(id, handle.session));
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
