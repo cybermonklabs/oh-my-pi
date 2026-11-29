@@ -285,6 +285,11 @@ export class CollabGuestLink {
 		return this.#readOnly;
 	}
 
+	/** Whether the host's agent `id` has a session file, as the last snapshot said; the local mirror's refs hold none. */
+	hasSessionFile(id: string): boolean {
+		return this.#agentHasTranscript.get(id) === true;
+	}
+
 	/** Shows the read-only status hint when applicable; true when the action must be dropped. */
 	#rejectReadOnly(): boolean {
 		if (!this.#readOnly) return false;
@@ -822,6 +827,8 @@ export class CollabGuestLink {
 			}
 		}
 		for (const snap of agents) {
+			// Kept before the registry changes, so its listeners read this snapshot's value.
+			this.#agentHasTranscript.set(snap.id, snap.hasSessionFile);
 			if (this.agentRegistry.get(snap.id)) {
 				this.agentRegistry.setStatus(snap.id, snap.status);
 			} else {
@@ -842,7 +849,6 @@ export class CollabGuestLink {
 				ref.lastActivity = snap.lastActivity;
 				ref.displayName = snap.displayName;
 			}
-			this.#agentHasTranscript.set(snap.id, snap.hasSessionFile);
 		}
 	}
 

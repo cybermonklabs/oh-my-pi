@@ -49,9 +49,20 @@ export function taskSummary(task: string): string {
 	return sanitizeDisplaySingleLine(task.replace(ASSIGNMENT_PREFIX, ""));
 }
 
-/** What a row's agent is working on: the observer's description, its progress task, else its own activity line. */
+/**
+ * What a row's agent is working on: the observer's description, its progress task, else what its record keeps (its
+ * last run's description once the row has left at park), else its own activity line.
+ */
 export function agentTask(ref: AgentRecordLike, observed: ObservableSession | undefined): string | undefined {
-	return observed?.description ?? observed?.progress?.task ?? ref.activity;
+	return observed?.description ?? observed?.progress?.task ?? ref.history?.description ?? ref.activity;
+}
+
+/** The model role a row's work ran under: the observed run's, else the one the agent's record keeps. */
+export function agentModelRole(
+	ref: AgentRecordLike | undefined,
+	observed: ObservableSession | undefined,
+): string | undefined {
+	return observed?.progress?.modelRole ?? ref?.history?.modelRole;
 }
 
 /** What the agent does right now: its current tool (and args), its last intent, else its activity line. */

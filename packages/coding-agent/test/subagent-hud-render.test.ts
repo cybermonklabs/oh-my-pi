@@ -16,6 +16,7 @@ import {
 	settings,
 } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import {
 	type ObservableSession,
 	SessionObserverRegistry,
@@ -1001,6 +1002,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		vi.restoreAllMocks();
 		setActiveTodoDescriptions([]);
 		resetSettingsForTest();
+		AgentRegistry.resetGlobalForTests();
 	});
 
 	/** The pinned subagents HUD as the terminal draws it, its clock at the wall clock. */
@@ -1013,8 +1015,18 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		}
 	};
 	const todoText = (): string[] => renderRows(() => TodoHud({ model: mode.hud.todo }));
+	/**
+	 * Register `ids` as running subagents, as a spawn does before its first frame: a frame for an agent the registry
+	 * does not hold leaves no row.
+	 */
+	const registerRunning = (...ids: string[]): void => {
+		for (const id of ids) {
+			AgentRegistry.global().register({ id, displayName: id, kind: "sub", session: null, status: "running" });
+		}
+	};
 
 	it("coalesces a burst of progress observer changes into one HUD rebuild", async () => {
+		registerRunning(...Array.from({ length: 6 }, (_, index) => `BurstAgent${index}`));
 		await mode.init({ suppressWelcomeIntro: true });
 		const rebuild = vi.spyOn(mode.hud.subagents.entries, "set");
 		vi.useFakeTimers();
@@ -1039,6 +1051,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	});
 
 	it("does not repaint unchanged background progress after the HUD settles", async () => {
+		registerRunning("Background");
 		await mode.init({ suppressWelcomeIntro: true });
 		vi.useFakeTimers();
 		const payload = makeProgressPayload("Background", 0, "Compile", true);
@@ -1067,6 +1080,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 
 	it("updates native checklist matches outside the terminal TODO window", async () => {
 		cfgDisplayPinnedAgents.override(Settings.instance, "off");
+		registerRunning("Reviewer");
 		await mode.init({ suppressWelcomeIntro: true });
 		const checklistStatus = (): unknown => {
 			const tree = createRoot(dispose => {
@@ -1112,6 +1126,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	it("lights the transcript todo card's matching task after the sticky HUD auto-cleared", async () => {
 		cfgDisplayPinnedAgents.override(Settings.instance, "off");
 		cfgTasksTodoClearDelay.override(session.settings, 0);
+		registerRunning("Reviewer");
 		await mode.init({ suppressWelcomeIntro: true });
 		vi.useFakeTimers();
 		const target = "Verify transcript repaint";
@@ -1206,6 +1221,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 
 	it("advances a quiet call's elapsed marker from the terminal clock, without rebuilding the HUD", async () => {
 		cfgDisplaySubagentLivePreview.override(Settings.instance, true);
+		registerRunning("Sleeper");
 		await mode.init({ suppressWelcomeIntro: true });
 		vi.useFakeTimers();
 		setSystemTime(1_000_000);
@@ -1229,6 +1245,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 
 	it("drops the elapsed marker for an identical new call", async () => {
 		cfgDisplaySubagentLivePreview.override(Settings.instance, true);
+		registerRunning("Builder");
 		await mode.init({ suppressWelcomeIntro: true });
 		vi.useFakeTimers();
 		setSystemTime(1_000_000);
