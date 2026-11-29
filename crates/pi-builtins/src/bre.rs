@@ -152,6 +152,10 @@ pub(crate) enum BreError {
 	/// A `(` in an ERE that no `)` closes, such as `(a`.
 	#[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed refuses it"))]
 	UnmatchedOpenGroup,
+	/// A `*` or `\{` right after a repetition operator in a BRE, such as `a**`
+	/// or `a\?*`, which glibc refuses in the syntax GNU sed reads a BRE with.
+	#[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed refuses it"))]
+	InvalidPreceding,
 }
 
 impl BreError {
@@ -168,6 +172,7 @@ impl BreError {
 			Self::InvalidBackReference => "Invalid back reference",
 			Self::UnmatchedCloseGroup => r"Unmatched ) or \)",
 			Self::UnmatchedOpenGroup => r"Unmatched ( or \(",
+			Self::InvalidPreceding => "Invalid preceding regular expression",
 		}
 	}
 }
@@ -1816,6 +1821,65 @@ pub(crate) fn check_ere_groups(pattern: &str) -> Result<(), BreError> {
 		}
 	}
 	if depth == 0 { Ok(()) } else { Err(BreError::UnmatchedOpenGroup) }
+}
+
+/// Refuses a BRE `pattern` where a `*` or `\{` comes right after a repetition
+/// operator, as glibc does in the syntax GNU sed reads a BRE with ("Invalid
+/// preceding regular expression"): `a**`, `a\?*`, `a*\{2\}` and
+/// `\(ab\)\{2\}*`. A `\?` or `\+` may follow one (`a*\?`), a group may be
+/// repeated again (`\(a*\)*`), and a `*` with nothing to repeat is text
+/// (`^**`, `\(*\)`). An anchor repeats nothing, so what follows it starts
+/// anew. GNU grep and nl read a BRE without that refusal, so only sed calls
+/// this. A bracket expression with no closing `]` is left to the
+/// translation.
+#[cfg(feature = "util.sed")]
+pub(crate) fn check_repeated_operators(pattern: &str) -> Result<(), BreError> {
+	let mut chars = pattern.chars().peekable();
+	// Whether an atom, perhaps with operators after it, ends what was read.
+	let mut has_atom = false;
+	// Whether the last token was a repetition operator.
+	let mut after_operator = false;
+	// Whether a caret here anchors: at the start of the pattern, and right
+	// after `\(` or `\|`.
+	let mut branch_start = true;
+	while let Some(c) = chars.next() {
+		let at_branch_start = std::mem::replace(&mut branch_start, false);
+		let after_repetition = std::mem::replace(&mut after_operator, false);
+		match c {
+			'\\' => match chars.next() {
+				Some('(' | '|') => {
+					has_atom = false;
+					branch_start = true;
+				},
+				Some('{') if has_atom => {
+					if after_repetition {
+						return Err(BreError::InvalidPreceding);
+					}
+					skip_bre_interval(&mut chars);
+					after_operator = true;
+				},
+				Some('?' | '+') if has_atom => after_operator = true,
+				Some('`' | '\'' | '<' | '>' | 'b' | 'B') => has_atom = false,
+				_ => has_atom = true,
+			},
+			'[' => {
+				if take_bracket_expression(&mut chars, false).is_err() {
+					return Ok(());
+				}
+				has_atom = true;
+			},
+			'*' if has_atom => {
+				if after_repetition {
+					return Err(BreError::InvalidPreceding);
+				}
+				after_operator = true;
+			},
+			'^' if at_branch_start => has_atom = false,
+			'$' if ends_branch(&chars) => has_atom = false,
+			_ => has_atom = true,
+		}
+	}
+	Ok(())
 }
 
 #[cfg(test)]
