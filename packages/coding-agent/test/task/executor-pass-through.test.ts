@@ -48,6 +48,8 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import * as labelModule from "@oh-my-pi/pi-coding-agent/task/label";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/run-record";
+import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
+import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
@@ -1477,6 +1479,42 @@ function recordClaims(storage: SessionStorage, root: string): () => GrantedClaim
 		granted.filter(claim => !claim.released).map(({ sessionId, file, writer }) => ({ sessionId, file, writer }));
 }
 
+/**
+ * Records every transcript `storage` is asked to publish whole, append to, or delete with its artifacts from now on,
+ * under `root`, and returns a reader of them in the order they were asked, each as what was asked and the path
+ * relative to `root`. A transcript written and then deleted again shows here, where the files left show nothing.
+ */
+function recordTranscriptWrites(storage: SessionStorage, root: string): () => string[] {
+	const asked: string[] = [];
+	const record = (what: string, file: string): void => {
+		const relative = path.relative(root, path.resolve(file));
+		if (!relative.startsWith("..")) asked.push(`${what} ${relative}`);
+	};
+	const writeTextAtomic = storage.writeTextAtomic.bind(storage);
+	vi.spyOn(storage, "writeTextAtomic").mockImplementation((file, content, options) => {
+		record("publish", file);
+		return writeTextAtomic(file, content, options);
+	});
+	const writeLinesAtomic = storage.writeLinesAtomic?.bind(storage);
+	if (writeLinesAtomic) {
+		vi.spyOn(storage, "writeLinesAtomic").mockImplementation((file, lines, options) => {
+			record("publish", file);
+			return writeLinesAtomic(file, lines, options);
+		});
+	}
+	const openWriter = storage.openWriter.bind(storage);
+	vi.spyOn(storage, "openWriter").mockImplementation((file, options) => {
+		record("append", file);
+		return openWriter(file, options);
+	});
+	const deleteSessionWithArtifacts = storage.deleteSessionWithArtifacts.bind(storage);
+	vi.spyOn(storage, "deleteSessionWithArtifacts").mockImplementation(file => {
+		record("delete", file);
+		return deleteSessionWithArtifacts(file);
+	});
+	return () => [...asked];
+}
+
 /** The session storage a launch runs on, and how that storage records the owner's lease. */
 interface StorageLeg {
 	readonly storage: SessionStorage;
@@ -1680,6 +1718,51 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 		45_000,
 	);
 
+	/** The models a launch here resolves, the mock model first, and a label that resolves at once. */
+	function launchModels() {
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.add(() => authStorage.close());
+		authStorage.keys.setRuntime("mock", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage);
+		const mock = createMockModel({ handler: () => ({ content: ["The refused launch's reply."] }) });
+		const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+		// The label resolves at once, so a label frame sent before the refusal is among the frames recorded.
+		vi.spyOn(labelModule, "generateTaskLabel").mockResolvedValue("The refused launch's label");
+		return { authStorage, modelRegistry };
+	}
+
+	/** The settings a launch here runs with: the mock model, and nothing that runs beside its turn. */
+	function launchSettings(): Settings {
+		return Settings.isolated({
+			"async.enabled": false,
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"todo.enabled": false,
+			"todo.reminders": false,
+			"advisor.enabled": false,
+			modelRoles: { default: "mock/mock-model" },
+		});
+	}
+
+	/**
+	 * Registers the owner of {@link OWNER_ID} as live, its transcript at `sessionFile` and its output at `outputPath`: a
+	 * session is attached, and it runs a follow-up turn.
+	 */
+	function registerLiveOwner(sessionFile: string, outputPath: string) {
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: OWNER_ID,
+			displayName: "task",
+			kind: "sub",
+			session: createMockSession(() => {}),
+			sessionFile,
+			status: "running",
+			history: { agent: "task", outputPath },
+		});
+		return registry;
+	}
+
 	for (const backend of LAUNCH_STORAGES) {
 		it.skipIf(!backend.url)(
 			`a refused same-id launch leaves the owner's files and record as they were (${backend.name} storage)`,
@@ -1719,17 +1802,7 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 					: (leg.storage.claimSession?.(OWNER_SESSION_ID, sessionFile, ownerClaim) ?? null);
 				if (!releaseOwnerClaim) throw new Error("The owner could not claim its session.");
 				cleanups.add(releaseOwnerClaim);
-				// The owner is live: a session is attached, and it runs a follow-up turn.
-				const registry = AgentRegistry.global();
-				registry.register({
-					id: OWNER_ID,
-					displayName: "task",
-					kind: "sub",
-					session: createMockSession(() => {}),
-					sessionFile,
-					status: "running",
-					history: { agent: "task", outputPath: path.join(artifactsDir, `${OWNER_ID}.md`) },
-				});
+				const registry = registerLiveOwner(sessionFile, path.join(artifactsDir, `${OWNER_ID}.md`));
 				// The owner's observer row, built from the owner's own frames: its turn started, then reported progress.
 				const eventBus = new EventBus();
 				const subagentEventBus = new EventBus();
@@ -1809,15 +1882,7 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 					},
 					{ ownerId: OWNER_ID },
 				);
-				const authStorage = createInMemoryAuthStorage();
-				cleanups.add(() => authStorage.close());
-				authStorage.keys.setRuntime("mock", "test-key");
-				const modelRegistry = new ModelRegistry(authStorage);
-				const mock = createMockModel({ handler: () => ({ content: ["The refused launch's reply."] }) });
-				const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
-				vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
-				// The label resolves at once, so a label frame sent before the refusal is among the frames recorded.
-				vi.spyOn(labelModule, "generateTaskLabel").mockResolvedValue("The refused launch's label");
+				const { authStorage, modelRegistry } = launchModels();
 
 				/** Each resource keyed by the owner's id or its session's. */
 				const resources = async () => ({
@@ -1853,15 +1918,7 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 					modelOverride: "mock/mock-model",
 					authStorage,
 					modelRegistry,
-					settings: Settings.isolated({
-						"async.enabled": false,
-						"compaction.enabled": false,
-						"retry.enabled": false,
-						"todo.enabled": false,
-						"todo.reminders": false,
-						"advisor.enabled": false,
-						modelRoles: { default: "mock/mock-model" },
-					}),
+					settings: launchSettings(),
 					sessionStorage: leg.storage,
 					enableLsp: false,
 					enableMCP: true,
@@ -1905,4 +1962,138 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 			90_000,
 		);
 	}
+
+	for (const backend of LAUNCH_STORAGES) {
+		it.skipIf(!backend.url)(
+			`a refused prepared (seance) launch writes no transcript in the owner's directory and leaves its files as they were (${backend.name} storage)`,
+			async () => {
+				// If this regresses, a seance consult launched under an id a live agent owns forks the consulted session
+				// onto the owner's transcript. The storage's write fence keeps the owner's bytes, so the fork moves to a
+				// sibling beside it, copies the owner's artifacts there, and is deleted on the refusal while that copy can
+				// still land; on PostgreSQL the fenced write fails the launch instead, and its empty report replaces the
+				// owner's.
+				const cwd = path.join(scratch, "home", "work");
+				await fs.promises.mkdir(cwd, { recursive: true });
+				const leg = await openStorageLeg(backend, ownersDir, OWNER_SESSION_ID);
+				cleanups.add(() => leg.close());
+				const timestamp = "2026-01-01T00:00:00.000Z";
+				// The consulted session; its artifacts directory holds the files of the agents it spawned.
+				const sourceFile = path.join(scratch, "sessions", "host.jsonl");
+				const artifactsDir = sourceFile.slice(0, -".jsonl".length);
+				await fs.promises.mkdir(artifactsDir, { recursive: true });
+				const sourceEntries = [
+					{ type: "session", version: CURRENT_SESSION_VERSION, id: "host-session", timestamp, cwd },
+					{
+						type: "message",
+						id: "host-message",
+						parentId: null,
+						timestamp,
+						message: { role: "user", content: "The host's request", timestamp: 1 },
+					},
+				];
+				await leg.storage.writeText(sourceFile, sourceEntries.map(entry => `${JSON.stringify(entry)}\n`).join(""));
+				// The owner's transcript, in the storage the launch shares; a tool output in its artifacts directory and
+				// its report, on disk.
+				const sessionFile = path.join(artifactsDir, `${OWNER_ID}.jsonl`);
+				const header = { type: "session", version: CURRENT_SESSION_VERSION, id: OWNER_SESSION_ID, timestamp, cwd };
+				await leg.storage.writeText(sessionFile, `${JSON.stringify(header)}\n`);
+				await leg.storage.drain();
+				await Bun.write(path.join(artifactsDir, OWNER_ID, "0.read.log"), "The owner's tool output.\n");
+				await Bun.write(path.join(artifactsDir, `${OWNER_ID}.md`), "The owner's report.\n");
+				const registry = registerLiveOwner(sessionFile, path.join(artifactsDir, `${OWNER_ID}.md`));
+				const seance = getBundledAgent("seance");
+				if (!seance) throw new Error("The bundled seance agent is missing.");
+				const owner = async () => ({
+					artifacts: await treeEntries(artifactsDir),
+					stored: await storedEntries(leg.storage, artifactsDir),
+					record: recordOf(registry.get(OWNER_ID)),
+				});
+				const before = await owner();
+				const transcriptWrites = recordTranscriptWrites(leg.storage, artifactsDir);
+
+				const result = await runSubprocess({
+					cwd,
+					artifactsDir,
+					agent: seance,
+					task: "The refused consult's task",
+					assignment: "The refused consult's assignment",
+					index: 1,
+					id: OWNER_ID,
+					parentToolCallId: "refused-call",
+					modelOverride: "mock/mock-model",
+					...launchModels(),
+					settings: launchSettings(),
+					preparedSession: { fork: { sourceFile }, promptSuffix: () => "Consulting the host session." },
+					sessionStorage: leg.storage,
+					enableLsp: false,
+					enableMCP: false,
+					enableIrc: false,
+				});
+
+				expect({
+					exitCode: result.exitCode,
+					// The first line of the error: the stack below it names source lines.
+					error: result.error?.split("\n", 1)[0],
+					...(await owner()),
+					transcriptWrites: transcriptWrites(),
+				}).toEqual({
+					exitCode: 1,
+					error: `Error: Agent "${OWNER_ID}" is already owned by another session generation.`,
+					...before,
+					transcriptWrites: [],
+				});
+			},
+			60_000,
+		);
+	}
+
+	it("a refused launch whose owner keeps its transcript in another directory creates no file in its own", async () => {
+		// If this regresses, a launch refused for an id a live agent owns leaves a transcript under that id in its
+		// artifacts directory that no agent writes, which a later launch of the id from that directory resumes as its own.
+		const cwd = path.join(scratch, "home", "work");
+		const artifactsDir = path.join(scratch, "artifacts");
+		await fs.promises.mkdir(cwd, { recursive: true });
+		await fs.promises.mkdir(artifactsDir, { recursive: true });
+		// The owner runs under another parent: its transcript and its report are in that parent's directory.
+		const ownerDir = path.join(scratch, "other-parent");
+		const sessionFile = path.join(ownerDir, `${OWNER_ID}.jsonl`);
+		const header = {
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: OWNER_SESSION_ID,
+			timestamp: "2026-01-01T00:00:00.000Z",
+			cwd,
+		};
+		await Bun.write(sessionFile, `${JSON.stringify(header)}\n`);
+		await Bun.write(path.join(ownerDir, `${OWNER_ID}.md`), "The owner's report.\n");
+		const registry = registerLiveOwner(sessionFile, path.join(ownerDir, `${OWNER_ID}.md`));
+		const files = async () => ({
+			launch: await treeEntries(artifactsDir),
+			owner: await treeEntries(ownerDir),
+			record: recordOf(registry.get(OWNER_ID)),
+		});
+		const before = await files();
+
+		const result = await runSubprocess({
+			cwd,
+			artifactsDir,
+			agent: { ...baseAgent, tools: ["read"] },
+			task: "The refused launch's task",
+			assignment: "The refused launch's assignment",
+			index: 1,
+			id: OWNER_ID,
+			parentToolCallId: "refused-call",
+			modelOverride: "mock/mock-model",
+			...launchModels(),
+			settings: launchSettings(),
+			sessionStorage: new FileSessionStorage(),
+			enableLsp: false,
+			enableMCP: false,
+			enableIrc: false,
+		});
+
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain(`Agent "${OWNER_ID}" is already owned by another session generation.`);
+		expect(await files()).toEqual(before);
+	}, 60_000);
 });
