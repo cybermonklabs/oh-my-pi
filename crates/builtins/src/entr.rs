@@ -175,7 +175,7 @@ impl AsyncUtility for Entr {
 			Err(error) => return fail(host, strip_errno(&error)),
 		};
 		let terminal = if options.non_interactive { None } else { Terminal::open(host) };
-		let shell = host.var("SHELL").map_or_else(|| OsString::from("/bin/sh"), OsString::from);
+		let shell = host.var_os("SHELL").map_or_else(|| OsString::from("/bin/sh"), std::ffi::OsStr::to_os_string);
 		let label = base_name(if options.shell { &shell } else { &utility[0] });
 		let status = match options.status {
 			0 => None,
@@ -891,9 +891,10 @@ impl StatusFilter {
 	/// Starts awk on the status script, installing the example script when
 	/// there is none. `Err` is the status of an error that ends `entr`.
 	async fn start(host: &mut Host, fs: &omp_vfs::Fs, level: u8, label: String) -> Result<Self, i32> {
-		let script = match host.var("ENTR_STATUS_SCRIPT").filter(|script| !script.is_empty()) {
+		// Both names by their bytes, as the shell holds them.
+		let script = match host.var_os("ENTR_STATUS_SCRIPT").filter(|script| !script.is_empty()) {
 			Some(script) => PathBuf::from(script),
-			None => match host.var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+			None => match host.var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
 				Some(home) => Path::new(home).join(".entr").join("status.awk"),
 				None => return Err(fail(host, "getpwuid")),
 			},
@@ -983,7 +984,7 @@ fn system_awk(host: &Host) -> Option<PathBuf> {
 	std::iter::once(PathBuf::from("/usr/bin/awk"))
 		.chain(
 			host
-				.var("PATH")
+				.var_os("PATH")
 				.into_iter()
 				.flat_map(std::env::split_paths)
 				.map(|directory| directory.join("awk")),

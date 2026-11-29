@@ -1343,6 +1343,7 @@ mod follow {
 		//! File handle management for `tail --follow`.
 		use std::{
 			collections::HashMap,
+			ffi::{OsStr, OsString},
 			io::{BufRead, BufReader, Write},
 			path::{Path, PathBuf},
 		};
@@ -1466,8 +1467,8 @@ mod follow {
 					return Ok(false);
 				}
 				if self.needs_header(path, verbose) {
-					let display_name = self.get(path).display_name.clone();
-					self.header_printer.print(display_name.as_str(), writer);
+					let name = self.get(path).name.clone();
+					self.header_printer.print(&name, writer);
 				}
 				if let Some(reader) = self.get_mut(path).reader.as_mut() {
 					loop {
@@ -1504,6 +1505,8 @@ mod follow {
 			pub reader:          Option<BufReader<File>>,
 			pub metadata:        Option<Metadata>,
 			pub display_name:    String,
+			/// The name as given, as its header writes it.
+			pub name:            OsString,
 			/// Consecutive checks that read nothing from `reader`; with
 			/// `--follow=name` the name is rechecked once this reaches
 			/// `--max-unchanged-stats`.
@@ -1514,9 +1517,10 @@ mod follow {
 			pub fn new(
 				reader: Option<BufReader<File>>,
 				metadata: Option<Metadata>,
-				display_name: &str,
+				name: &OsStr,
 			) -> Self {
-				Self { reader, metadata, display_name: display_name.to_owned(), unchanged_stats: 0 }
+				let display_name = name.to_string_lossy().into_owned();
+				Self { reader, metadata, display_name, name: name.to_os_string(), unchanged_stats: 0 }
 			}
 		}
 	}
@@ -1527,6 +1531,7 @@ mod follow {
 		//! `--sleep-interval`, woken early by [`omp_xfs::watch`] for the native
 		//! operands it reports changed.
 		use std::{
+			ffi::OsStr,
 			io::{self, BufReader, ErrorKind, Seek, SeekFrom, Write},
 			path::{Path, PathBuf},
 			sync::{
@@ -1639,7 +1644,7 @@ mod follow {
 			pub fn add_path(
 				&mut self,
 				path: &Path,
-				display_name: &str,
+				name: &OsStr,
 				reader: Option<BufReader<File>>,
 				update_last: bool,
 			) -> TailResult<()> {
@@ -1647,7 +1652,7 @@ mod follow {
 					let metadata = self.files.fs().metadata(path).ok();
 					self
 						.files
-						.insert(path, PathData::new(reader, metadata, display_name), update_last);
+						.insert(path, PathData::new(reader, metadata, name), update_last);
 				}
 		
 				Ok(())
@@ -1656,11 +1661,11 @@ mod follow {
 			pub fn add_bad_path(
 				&mut self,
 				path: &Path,
-				display_name: &str,
+				name: &OsStr,
 				update_last: bool,
 			) -> TailResult<()> {
 				if self.retry && self.follow.is_some() {
-					return self.add_path(path, display_name, None, update_last);
+					return self.add_path(path, name, None, update_last);
 				}
 		
 				Ok(())
@@ -2030,7 +2035,7 @@ mod follow {
 	// Provide minimal stubs matching the real Observer API so tail compiles.
 	#[cfg(target_os = "wasi")]
 	mod wasi_stubs {
-		use std::{io::BufReader, path::Path};
+		use std::{ffi::OsStr, io::BufReader, path::Path};
 	
 		use crate::openfile::OpenFile;
 		use omp_vfs::File;
@@ -2055,7 +2060,7 @@ mod follow {
 			pub fn add_path(
 				&mut self,
 				_path: &Path,
-				_display_name: &str,
+				_name: &OsStr,
 				_reader: Option<BufReader<File>>,
 				_update_last: bool,
 			) -> TailResult<()> {
@@ -2066,7 +2071,7 @@ mod follow {
 			pub fn add_bad_path(
 				&mut self,
 				_path: &Path,
-				_display_name: &str,
+				_name: &OsStr,
 				_update_last: bool,
 			) -> TailResult<()> {
 				Ok(())
@@ -2216,7 +2221,7 @@ mod parse {
 mod paths {
 	//! Path and metadata helpers for `tail`.
 	use std::{
-		ffi::OsStr,
+		ffi::{OsStr, OsString},
 		io::{Seek, SeekFrom, Write},
 		path::{Path, PathBuf},
 	};
@@ -2224,7 +2229,10 @@ mod paths {
 	use crate::openfile::{DescriptorPath, STDIN_FD};
 	use omp_vfs::{BlockingFs, File, Metadata};
 
-	use crate::{host::Host, tail::text};
+	use crate::{
+		host::{Host, os_bytes_lossy},
+		tail::text,
+	};
 	
 	#[derive(Debug, Clone)]
 	pub enum InputKind {
@@ -2258,6 +2266,9 @@ mod paths {
 	pub struct Input {
 		kind:             InputKind,
 		pub display_name: String,
+		/// The name as given (`standard input` for stdin), as headers write it:
+		/// `==> x\377 <==` holds that byte.
+		pub name:         OsString,
 	}
 	
 	impl Input {
@@ -2265,12 +2276,13 @@ mod paths {
 			let string = string.as_ref();
 	
 			let kind = string.into();
-			let display_name = match kind {
-				InputKind::File(_) => string.to_string_lossy().to_string(),
-				InputKind::Stdin => "standard input".to_string(),
+			let name = match kind {
+				InputKind::File(_) => string.to_os_string(),
+				InputKind::Stdin => OsString::from("standard input"),
 			};
+			let display_name = name.to_string_lossy().into_owned();
 	
-			Self { kind, display_name }
+			Self { kind, display_name, name }
 		}
 	
 		/// Resolves a file operand against the shell working directory.
@@ -2304,7 +2316,11 @@ mod paths {
 	
 	impl Default for Input {
 		fn default() -> Self {
-			Self { kind: InputKind::Stdin, display_name: "standard input".to_string() }
+			Self {
+				kind:         InputKind::Stdin,
+				display_name: "standard input".to_string(),
+				name:         OsString::from("standard input"),
+			}
 		}
 	}
 	
@@ -2320,16 +2336,20 @@ mod paths {
 		}
 	
 		pub fn print_input(&mut self, input: &Input, writer: &mut impl Write) {
-			self.print(input.display_name.as_str(), writer);
+			self.print(&input.name, writer);
 		}
 	
-		pub fn print(&mut self, string: &str, writer: &mut impl Write) {
+		/// Writes the header of the file `name`, its bytes as given.
+		pub fn print(&mut self, name: &OsStr, writer: &mut impl Write) {
 			if self.verbose {
-				let _ = writeln!(
-					writer,
-					"{}==> {string} <==",
-					if self.first_header { "" } else { "\n" },
-				);
+				let mut header = Vec::with_capacity(name.len() + 10);
+				if !self.first_header {
+					header.push(b'\n');
+				}
+				header.extend_from_slice(b"==> ");
+				header.extend_from_slice(&os_bytes_lossy(name));
+				header.extend_from_slice(b" <==\n");
+				let _ = writer.write_all(&header);
 				self.first_header = false;
 			}
 		}
@@ -2972,7 +2992,7 @@ fn tail_file(
 			"tail: cannot open '{}' for reading: No such file or directory",
 			input.display_name
 		);
-		observer.add_bad_path(path, input.display_name.as_str(), false)?;
+		observer.add_bad_path(path, &input.name, false)?;
 		return Ok(());
 	}
 
@@ -3002,7 +3022,7 @@ fn tail_file(
 		if !observer.follow_name_retry() {
 			return Ok(());
 		}
-		observer.add_bad_path(path, input.display_name.as_str(), false)?;
+		observer.add_bad_path(path, &input.name, false)?;
 	} else {
 		#[cfg(unix)]
 		let open_result = open_file(
@@ -3031,19 +3051,19 @@ fn tail_file(
 					unbounded_tail(&mut reader, settings, &mut observer.stdout)?;
 				}
 				if paths::path_is_tailable(&fs, path) {
-					observer.add_path(path, input.display_name.as_str(), Some(reader), true)?;
+					observer.add_path(path, &input.name, Some(reader), true)?;
 				} else {
-					observer.add_bad_path(path, input.display_name.as_str(), false)?;
+					observer.add_bad_path(path, &input.name, false)?;
 				}
 			},
 			Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-				observer.add_bad_path(path, input.display_name.as_str(), false)?;
+				observer.add_bad_path(path, &input.name, false)?;
 				let message = format!("cannot open '{}' for reading: {e}", input.display_name);
 				let _ = writeln!(observer.stderr, "tail: {message}");
 				host.fail(1);
 			},
 			Err(e) => {
-				observer.add_bad_path(path, input.display_name.as_str(), false)?;
+				observer.add_bad_path(path, &input.name, false)?;
 				return Err(TailError::message(format!(
 					"cannot open '{}' for reading: {e}",
 					input.display_name

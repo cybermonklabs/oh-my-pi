@@ -216,6 +216,7 @@ fn app() -> Command {
 			Arg::new(options::TIME_STYLE)
 				.long(options::TIME_STYLE)
 				.value_name("STYLE")
+				.value_parser(clap::value_parser!(OsString))
 				.help("time/date format with --time; see TIME_STYLE below"),
 		)
 		.arg(
@@ -233,6 +234,7 @@ fn app() -> Command {
 				.long(options::EXCLUDE)
 				.value_name("PATTERN")
 				.help("exclude files that match PATTERN")
+				.value_parser(clap::value_parser!(OsString))
 				.action(ArgAction::Append),
 		)
 		.arg(flag(
@@ -280,18 +282,27 @@ fn bytes_to_os(bytes: &[u8]) -> OsString {
 // ── Exclusion patterns ────────────────────────────────────────────────────────
 
 /// `--exclude`/`-X` patterns. As in GNU, a pattern excludes a file when it
-/// matches the whole path or any part of it after a `/`.
-#[derive(Default)]
+/// matches the whole path or any part of it after a `/`. Patterns and names
+/// match by their bytes ([`crate::host::BytePatterns`]).
 struct Exclude {
-	patterns: Vec<Pattern>,
+	patterns: crate::host::BytePatterns<Pattern>,
+}
+
+impl Default for Exclude {
+	fn default() -> Self {
+		Self { patterns: crate::host::BytePatterns::new(glob_or_literal) }
+	}
+}
+
+/// `pattern` as a glob; one that is not a valid glob (`[a`) matches
+/// literally, as `fnmatch` treats it.
+fn glob_or_literal(pattern: &str) -> Pattern {
+	parse_glob::from_str(pattern)
+		.unwrap_or_else(|_| Pattern::new(&Pattern::escape(pattern)).expect("escaped pattern is valid"))
 }
 
 impl Exclude {
-	/// Adds `pattern`; one that is not a valid glob (`[a`) matches literally,
-	/// as `fnmatch` treats it.
-	fn add(&mut self, pattern: &str) {
-		let pattern = parse_glob::from_str(pattern)
-			.unwrap_or_else(|_| Pattern::new(&Pattern::escape(pattern)).expect("escaped pattern is valid"));
+	fn add(&mut self, pattern: &[u8]) {
 		self.patterns.push(pattern);
 	}
 
@@ -299,16 +310,15 @@ impl Exclude {
 		if self.patterns.is_empty() {
 			return false;
 		}
-		let name = String::from_utf8_lossy(name);
-		let suffixes = std::iter::once(name.as_ref()).chain(
-			name.match_indices('/')
-				.map(|(slash, _)| &name[slash + 1..])
-				.filter(|rest| !rest.starts_with('/')),
-		);
-		let suffixes: Vec<&str> = suffixes.collect();
-		self.patterns
-			.iter()
-			.any(|pattern| suffixes.iter().any(|suffix| pattern.matches(suffix)))
+		self.patterns.with_name(name, |patterns, name| {
+			let suffixes = std::iter::once(name).chain(
+				name.match_indices('/')
+					.map(|(slash, _)| &name[slash + 1..])
+					.filter(|rest| !rest.starts_with('/')),
+			);
+			let suffixes: Vec<&str> = suffixes.collect();
+			patterns.iter().any(|pattern| suffixes.iter().any(|suffix| pattern.matches(suffix)))
+		})
 	}
 }
 
@@ -344,7 +354,8 @@ struct Config {
 	symbols:       NumericSymbols,
 	inodes:        bool,
 	nul:           bool,
-	time:          Option<(TimeKind, String, TimeZone)>,
+	/// The time shown, its format, the block the format is read with, and the zone.
+	time:          Option<(TimeKind, String, crate::host::StandIns, TimeZone)>,
 	/// Quoting style for names when stdout is a terminal.
 	quote_output:  Option<QuotingStyle>,
 	/// Whether names are UTF-8 for output quoting.
@@ -752,9 +763,9 @@ impl Walker<'_> {
 		} else {
 			cfg.block_size.format(value, cfg.symbols).into_bytes()
 		};
-		if let Some((_, format, zone)) = &cfg.time {
+		if let Some((_, format, stand_ins, zone)) = &cfg.time {
 			line.push(b'\t');
-			show_date(&mut line, info.tmax, format, zone);
+			show_date(&mut line, info.tmax, format, *stand_ins, zone);
 		}
 		line.push(b'\t');
 		match cfg.quote_output {
@@ -789,7 +800,13 @@ fn entry_time(meta: &Metadata, cfg: &Config) -> Option<(i64, i64)> {
 
 /// GNU `show_date`, falling back to the raw seconds when the time cannot be
 /// broken down.
-fn show_date(out: &mut Vec<u8>, time: Option<(i64, i64)>, format: &str, zone: &TimeZone) {
+fn show_date(
+	out: &mut Vec<u8>,
+	time: Option<(i64, i64)>,
+	format: &str,
+	stand_ins: crate::host::StandIns,
+	zone: &TimeZone,
+) {
 	let Some((seconds, nanos)) = time else {
 		out.extend_from_slice(b"???");
 		return;
@@ -805,7 +822,9 @@ fn show_date(out: &mut Vec<u8>, time: Option<(i64, i64)>, format: &str, zone: &T
 		format,
 		&mut StdIoWrite(&mut rendered),
 	);
-	if formatted.is_ok() {
+	if formatted.is_ok() && stand_ins.held_by(format) {
+		out.extend_from_slice(&stand_ins.restore(&rendered));
+	} else if formatted.is_ok() {
 		out.extend_from_slice(&rendered);
 	} else {
 		out.extend_from_slice(seconds.format_into(&mut NumBuffer::new()).as_bytes());
@@ -840,10 +859,13 @@ fn size_error(error: &ParseSizeError, option: &str, value: &str) -> String {
 /// The `strftime` format for `--time`: `--time-style`, else `TIME_STYLE`
 /// (its `posix-` prefixes, `locale`, and lines after the first of a
 /// `+FORMAT` ignored), else `long-iso`. Styles may be abbreviated.
-fn time_format(host: &Host, style: Option<&str>) -> Result<String, String> {
+/// Each byte of the style that is not UTF-8 stands in it as a character of
+/// its own (`stand_ins`), written back as that byte.
+fn time_format(host: &Host, style: Option<&str>, stand_ins: crate::host::StandIns) -> Result<String, String> {
+	let from_env = host.var_os("TIME_STYLE").map(|style| stand_ins.text(&os_bytes_lossy(style)).into_owned());
 	let style = match style {
 		Some(style) => style.to_owned(),
-		None => match host.var("TIME_STYLE") {
+		None => match from_env.as_deref() {
 			None | Some("locale") => "long-iso".to_owned(),
 			Some(style) if style.starts_with('+') => style.split('\n').next().unwrap_or_default().to_owned(),
 			Some(mut style) => {
@@ -941,8 +963,9 @@ fn run(host: &mut Host, matches: &ArgMatches) -> i32 {
 	};
 
 	let mut excludes = Exclude::default();
-	for pattern in matches.get_many::<String>(options::EXCLUDE).into_iter().flatten() {
-		excludes.add(pattern);
+	// Each glob and each name matched by their bytes.
+	for pattern in matches.get_many::<OsString>(options::EXCLUDE).into_iter().flatten() {
+		excludes.add(&os_bytes_lossy(pattern));
 	}
 	let mut ok = true;
 	for name in matches.get_many::<OsString>(options::EXCLUDE_FROM).into_iter().flatten() {
@@ -951,7 +974,7 @@ fn run(host: &mut Host, matches: &ArgMatches) -> i32 {
 				for line in data.split(|&b| b == b'\n') {
 					let line = line.trim_ascii_end();
 					if !line.is_empty() {
-						excludes.add(&String::from_utf8_lossy(line));
+						excludes.add(line);
 					}
 				}
 			},
@@ -996,9 +1019,12 @@ fn run(host: &mut Host, matches: &ArgMatches) -> i32 {
 			Some("atime") => TimeKind::Access,
 			Some(_) => TimeKind::Change,
 		};
-		let style = matches.get_one::<String>(options::TIME_STYLE).map(String::as_str);
-		match time_format(host, style) {
-			Ok(format) => Some((kind, format, shell_time_zone(host))),
+		let given = matches.get_one::<OsString>(options::TIME_STYLE).map(|style| os_bytes_lossy(style));
+		let from_env = host.var_os("TIME_STYLE").map(os_bytes_lossy);
+		let stand_ins = crate::host::StandIns::avoiding(given.as_deref().into_iter().chain(from_env.as_deref()));
+		let style = given.as_deref().map(|style| stand_ins.text(style).into_owned());
+		match time_format(host, style.as_deref(), stand_ins) {
+			Ok(format) => Some((kind, format, stand_ins, shell_time_zone(host))),
 			Err(message) => return host.usage_error(message, 1),
 		}
 	} else {
@@ -1339,7 +1365,7 @@ mod tests {
 
 		let excludes = |pattern: &str, name: &str| {
 			let mut exclude = Exclude::default();
-			exclude.add(pattern);
+			exclude.add(pattern.as_bytes());
 			exclude.matches(name.as_bytes())
 		};
 		assert!(excludes("*.log", "./a/b/x.log"));

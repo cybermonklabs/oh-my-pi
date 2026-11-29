@@ -6,18 +6,20 @@
 //! filesystem instead, keeping URL (`scheme://`) spellings intact.
 
 use std::{
-	ffi::OsStr,
+	ffi::{OsStr, OsString},
 	path::{Path, PathBuf},
 };
 
-#[cfg(any(feature = "util.cp", feature = "util.mv"))]
+#[cfg(any(feature = "util.cp", feature = "util.mv", feature = "util.ln"))]
 use clap::ArgMatches;
 use omp_vfs::{BlockingFs, child_path, file_name, parent_path, with_file_name};
 use uucore::backup_control::BackupMode;
+#[cfg(any(feature = "util.cp", feature = "util.mv", feature = "util.ln"))]
+use uucore::backup_control;
 #[cfg(any(feature = "util.cp", feature = "util.mv"))]
-use uucore::{backup_control, display::Quotable};
+use uucore::display::Quotable;
 
-#[cfg(any(feature = "util.cp", feature = "util.mv"))]
+#[cfg(any(feature = "util.cp", feature = "util.mv", feature = "util.ln"))]
 use crate::host::Host;
 
 /// Resolves a `--backup` CONTROL word (unique prefixes allowed); the error is
@@ -72,19 +74,26 @@ pub(crate) fn determine_backup_mode(matches: &ArgMatches, host: &Host) -> Result
 	}
 }
 
+/// The `-S`/`--suffix` argument, its value taken as bytes: `-S $'\xff'`
+/// backs `z` up as `z\377`.
+#[cfg(any(feature = "util.cp", feature = "util.mv", feature = "util.ln"))]
+pub(crate) fn suffix_arg() -> clap::Arg {
+	backup_control::arguments::suffix().value_parser(clap::value_parser!(OsString))
+}
+
 /// The backup suffix from `-S`, else the shell's `SIMPLE_BACKUP_SUFFIX`, else
-/// `~`; a suffix containing `/` falls back to `~`.
-#[cfg(any(feature = "util.cp", feature = "util.mv"))]
-pub(crate) fn determine_backup_suffix(matches: &ArgMatches, host: &Host) -> String {
+/// `~`, as bytes; a suffix containing `/` falls back to `~`.
+#[cfg(any(feature = "util.cp", feature = "util.mv", feature = "util.ln"))]
+pub(crate) fn determine_backup_suffix(matches: &ArgMatches, host: &Host) -> OsString {
 	let suffix = matches
-		.get_one::<String>(backup_control::arguments::OPT_SUFFIX)
-		.map(String::as_str)
-		.or_else(|| host.var("SIMPLE_BACKUP_SUFFIX"))
-		.unwrap_or(backup_control::DEFAULT_BACKUP_SUFFIX);
-	if suffix.contains('/') {
-		backup_control::DEFAULT_BACKUP_SUFFIX.to_string()
+		.get_one::<OsString>(backup_control::arguments::OPT_SUFFIX)
+		.map(OsString::as_os_str)
+		.or_else(|| host.var_os("SIMPLE_BACKUP_SUFFIX"))
+		.unwrap_or(OsStr::new(backup_control::DEFAULT_BACKUP_SUFFIX));
+	if crate::host::os_bytes_lossy(suffix).contains(&b'/') {
+		OsString::from(backup_control::DEFAULT_BACKUP_SUFFIX)
 	} else {
-		suffix.to_string()
+		suffix.to_os_string()
 	}
 }
 

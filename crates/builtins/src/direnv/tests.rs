@@ -322,7 +322,9 @@ async fn stdlib_callbacks_print_bash() {
 #[tokio::test]
 async fn required_approval_watches_the_input_and_its_marker() {
 	let tree = Sandbox::new();
-	let absolute = |relative: &str| super::lossy(&omp_vfs::normalize_lexically(&tree.path(relative)));
+	let absolute = |relative: &str| {
+		omp_vfs::normalize_lexically(&tree.path(relative)).to_str().expect("utf-8 path").to_owned()
+	};
 	let rc = absolute("proj/.envrc");
 	let input = absolute("proj/manifest");
 	tree.write("proj/manifest", "allowed");
@@ -336,9 +338,9 @@ async fn required_approval_watches_the_input_and_its_marker() {
 		.and_then(|s| s.strip_suffix("';"))
 		.expect("watch-list export");
 	let times = super::FileTimes::unmarshal(encoded).expect("decode watches");
-	assert!(times.0.iter().any(|t| t.path == input && t.hash.as_ref() == Some(&hash)));
+	assert!(times.0.iter().any(|t| t.path == Path::new(&input) && t.hash.as_ref() == Some(&hash)));
 	let marker = absolute(&marker);
-	assert!(times.0.iter().any(|t| t.path == marker && t.exists));
+	assert!(times.0.iter().any(|t| t.path == Path::new(&marker) && t.exists));
 	std::fs::remove_file(&marker).expect("remove approval");
 	let (code, _, _) = tree.run("proj", tree.env(&[("DIRENV_WATCHES", encoded)]), &["current", &marker]).await;
 	assert_eq!(code, 1);

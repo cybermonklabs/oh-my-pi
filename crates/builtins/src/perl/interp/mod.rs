@@ -390,7 +390,7 @@ pub(in crate::perl) struct Interp<'h> {
 	destroy_draining: bool,
 	in_overload: usize,
 	in_constant: bool,
-	loading: FxHashSet<Rc<str>>,
+	loading: FxHashSet<Rc<[u8]>>,
 	unitchecks: Vec<PhaseBlock>,
 	checks: Vec<PhaseBlock>,
 	inits: Vec<PhaseBlock>,

@@ -38,7 +38,7 @@ use self::{
 };
 use crate::{
 	extras::Fd,
-	host::{AsyncUtility, CommandStatus, Host, ShellCommand, strip_errno},
+	host::{AsyncUtility, CommandStatus, Host, ShellCommand, os_string, strip_errno},
 };
 
 /// The release whose behavior this follows.
@@ -369,7 +369,7 @@ pub(crate) struct Watchexec {
 		value_name = "COMMAND",
 		required_unless_present_any = ["completions", "manual", "only_emit_events"]
 	)]
-	command: Vec<OsString>,
+	command: Vec<String>,
 
 	/// Generate a shell completions script
 	#[arg(long, value_name = "SHELL", conflicts_with_all = ["command", "manual"])]
@@ -897,6 +897,7 @@ impl AsyncUtility for Watchexec {
 	const NAME: &'static str = "watchexec";
 	const RUNS_COMMANDS: bool = true;
 	const USAGE_ERROR: u8 = 2;
+	const TEXT_TAKES_LOSSY_COPY: bool = false;
 
 	fn rewrite_argv(argv: Vec<OsString>) -> Result<Vec<OsString>, String> {
 		Ok(attach_optional_values(argv))
@@ -932,7 +933,6 @@ impl Watchexec {
 		let Some(file) = self
 			.command
 			.first()
-			.and_then(|first| first.to_str())
 			.and_then(|first| first.strip_prefix('@'))
 		else {
 			return Ok(self);
@@ -946,7 +946,7 @@ impl Watchexec {
 		};
 		let argv = std::iter::once(OsString::from(Self::NAME))
 			.chain(text.lines().map(OsString::from))
-			.chain(self.command[1..].iter().cloned())
+			.chain(self.command[1..].iter().map(OsString::from))
 			.collect();
 		match Self::try_parse_from(attach_optional_values(argv)) {
 			Ok(parsed) => Ok(parsed),
@@ -973,17 +973,12 @@ impl Watchexec {
 		if self.only_emit_events {
 			return (None, String::new());
 		}
-		let words: Vec<String> = self
-			.command
-			.iter()
-			.map(|word| word.to_string_lossy().into_owned())
-			.collect();
-		let line = words.join(" ");
+		let line = self.command.join(" ");
 		let shell = self.shell.as_deref().map(str::trim);
 		let program = if self.no_shell || self.no_shell_long || shell == Some("none") {
 			Program::Argv(match self.command.as_slice() {
-				[only] => split_words(&only.to_string_lossy()),
-				command => command.to_vec(),
+				[only] => split_words(only),
+				command => command.iter().map(OsString::from).collect(),
 			})
 		} else if let Some(shell) = shell.filter(|shell| !shell.is_empty()) {
 			// `PROGRAM [OPTIONS] -c LINE`; the host runs a shell it knows in
@@ -1008,18 +1003,20 @@ impl Watchexec {
 			.chain(self.watch_non_recursive.iter().map(|path| (path.clone(), false)))
 			.collect();
 		if let Some(list) = &self.watch_file {
-			let text = if list.as_os_str() == "-" {
+			// One path a line, each named by its bytes.
+			let bytes = if list.as_os_str() == "-" {
 				let mut bytes = Vec::new();
 				host.read_stdin_to_end(&mut bytes, 16 << 20).await?;
-				String::from_utf8_lossy(&bytes).into_owned()
+				bytes
 			} else {
-				host.vfs().read_to_string(host.resolve(list)).await?
+				host.vfs().read(host.resolve(list)).await?
 			};
 			named.extend(
-				text
-					.lines()
+				bytes
+					.split(|&byte| byte == b'\n')
+					.map(|line| line.strip_suffix(b"\r").unwrap_or(line))
 					.filter(|line| !line.is_empty())
-					.map(|line| (PathBuf::from(line), true)),
+					.map(|line| (PathBuf::from(os_string(line)), true)),
 			);
 		}
 		if let [(only, _)] = named.as_slice()
@@ -1049,8 +1046,9 @@ impl Watchexec {
 	/// the `--filter` patterns.
 	async fn filters(&self, host: &mut Host) -> Result<Vec<String>, Fatal> {
 		let mut filters = self.filter.clone();
+		// The list's bytes: each entry names a file by them.
 		let from_env = host
-			.var("WATCHEXEC_FILTER_FILES")
+			.var_os("WATCHEXEC_FILTER_FILES")
 			.map(|list| std::env::split_paths(list).collect::<Vec<_>>())
 			.unwrap_or_default();
 		for file in self.filter_file.iter().chain(&from_env) {
@@ -1159,14 +1157,14 @@ impl Watchexec {
 			.map(|file| host.resolve(file))
 			.chain(
 				host
-					.var("WATCHEXEC_IGNORE_FILES")
+					.var_os("WATCHEXEC_IGNORE_FILES")
 					.into_iter()
 					.flat_map(std::env::split_paths)
 					.map(|file| host.resolve(file)),
 			)
 			.collect();
 		let homes = {
-			let var = |name: &str| host.var(name).map(str::to_owned);
+			let var = |name: &str| host.var_os(name).map(PathBuf::from);
 			Homes {
 				home:       var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }),
 				xdg_config: var("XDG_CONFIG_HOME"),
@@ -1625,7 +1623,7 @@ impl Session {
 				})
 				.await;
 				if let Ok(Ok(file)) = written {
-					command = command.env("WATCHEXEC_EVENTS_FILE", file.path().to_string_lossy());
+					command = command.env("WATCHEXEC_EVENTS_FILE", file.path().as_os_str());
 					events_file = Some(file);
 				}
 			},

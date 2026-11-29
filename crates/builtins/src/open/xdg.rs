@@ -7,6 +7,7 @@
 //! Everything here reads files only; [`super::linux`] launches.
 
 use std::{
+	ffi::{OsStr, OsString},
 	fs,
 	io::{self, Read as _},
 	path::{Path, PathBuf},
@@ -68,7 +69,8 @@ fn associations(file: &Path, mime: &str) -> Option<Associations> {
 impl Dirs {
 	/// The directories the environment `var` reads names, with the
 	/// specification's defaults for what it leaves unset.
-	pub(super) fn from_env<'a>(var: impl Fn(&str) -> Option<&'a str>) -> Self {
+	/// Each directory is named by the value's bytes.
+	pub(super) fn from_env<'a>(var: impl Fn(&str) -> Option<&'a OsStr>) -> Self {
 		let set = |name: &str| var(name).filter(|value| !value.is_empty());
 		let home = set("HOME").map(PathBuf::from);
 		let own = |name: &str, fallback: &str| {
@@ -78,10 +80,7 @@ impl Dirs {
 				.or_else(|| home.as_ref().map(|home| home.join(fallback)))
 		};
 		let shared = |name: &str, fallback: &'static str| {
-			set(name)
-				.unwrap_or(fallback)
-				.split(':')
-				.map(PathBuf::from)
+			std::env::split_paths(set(name).unwrap_or_else(|| OsStr::new(fallback)))
 				.filter(|dir| dir.is_absolute())
 				.collect::<Vec<_>>()
 		};
@@ -90,6 +89,7 @@ impl Dirs {
 		let mut data: Vec<PathBuf> = own("XDG_DATA_HOME", ".local/share").into_iter().collect();
 		data.extend(shared("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
 		let desktops = set("XDG_CURRENT_DESKTOP")
+			.map(OsStr::to_string_lossy)
 			.unwrap_or_default()
 			.split(':')
 			.filter(|name| !name.is_empty())
@@ -511,8 +511,8 @@ impl Entry {
 	pub(super) fn command_lines(
 		&self,
 		targets: &[Target],
-		extra: &[String],
-	) -> Result<Vec<Vec<String>>, String> {
+		extra: &[OsString],
+	) -> Result<Vec<Vec<OsString>>, String> {
 		let unusable = |why: &str| format!("{}: {why}", self.file.display());
 		let exec = self.exec.as_deref().ok_or_else(|| unusable("no Exec to run"))?;
 		let words = exec_words(exec).ok_or_else(|| unusable("unterminated quote in Exec"))?;
@@ -533,10 +533,11 @@ impl Entry {
 			.collect())
 	}
 
-	fn command_line(&self, words: &[String], targets: &[Target], extra: &[String]) -> Vec<String> {
+	/// The command line for `targets`, each file named by its bytes.
+	fn command_line(&self, words: &[String], targets: &[Target], extra: &[OsString]) -> Vec<OsString> {
 		let plain = |target: &Target| match target {
-			Target::File(path) => path.to_string_lossy().into_owned(),
-			Target::Url(url) => url.clone(),
+			Target::File(path) => path.clone().into_os_string(),
+			Target::Url(url) => OsString::from(url),
 		};
 		let mut argv = Vec::with_capacity(words.len() + targets.len() + extra.len());
 		let mut placed = false;
@@ -547,42 +548,42 @@ impl Entry {
 					placed = true;
 				},
 				"%U" => {
-					argv.extend(targets.iter().map(Target::to_url));
+					argv.extend(targets.iter().map(|target| OsString::from(target.to_url())));
 					placed = true;
 				},
 				"%i" => {
 					if let Some(icon) = self.icon.as_ref().filter(|icon| !icon.is_empty()) {
-						argv.push("--icon".to_owned());
-						argv.push(icon.clone());
+						argv.push(OsString::from("--icon"));
+						argv.push(OsString::from(icon));
 					}
 				},
 				_ => {
-					let mut expanded = String::with_capacity(word.len());
+					let mut expanded = OsString::with_capacity(word.len());
 					let mut dropped = false;
 					let mut chars = word.chars();
 					while let Some(c) = chars.next() {
 						if c != '%' {
-							expanded.push(c);
+							expanded.push(c.encode_utf8(&mut [0; 4]));
 							continue;
 						}
 						match chars.next() {
-							Some('%') => expanded.push('%'),
+							Some('%') => expanded.push("%"),
 							Some('f' | 'F') => {
 								placed = true;
 								match targets.first() {
-									Some(target) => expanded.push_str(&plain(target)),
+									Some(target) => expanded.push(plain(target)),
 									None => dropped = true,
 								}
 							},
 							Some('u' | 'U') => {
 								placed = true;
 								match targets.first() {
-									Some(target) => expanded.push_str(&target.to_url()),
+									Some(target) => expanded.push(target.to_url()),
 									None => dropped = true,
 								}
 							},
-							Some('c') => expanded.push_str(&self.name),
-							Some('k') => expanded.push_str(&self.file.to_string_lossy()),
+							Some('c') => expanded.push(&self.name),
+							Some('k') => expanded.push(self.file.as_os_str()),
 							// Deprecated codes, and any unknown one, stand for nothing.
 							_ => dropped = true,
 						}
@@ -769,7 +770,7 @@ mod tests {
 				("XDG_DATA_DIRS", "/nonexistent/share"),
 				("XDG_CURRENT_DESKTOP", desktop),
 			];
-			Dirs::from_env(|name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| *value))
+			Dirs::from_env(|name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| OsStr::new(*value)))
 		}
 	}
 
@@ -874,8 +875,8 @@ mod tests {
 		entry
 	}
 
-	fn lines(exec: &str, targets: &[Target], extra: &[&str]) -> Vec<Vec<String>> {
-		let extra: Vec<String> = extra.iter().map(ToString::to_string).collect();
+	fn lines(exec: &str, targets: &[Target], extra: &[&str]) -> Vec<Vec<OsString>> {
+		let extra: Vec<OsString> = extra.iter().map(OsString::from).collect();
 		entry(exec).command_lines(targets, &extra).expect("command lines")
 	}
 

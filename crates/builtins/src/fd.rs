@@ -26,7 +26,7 @@ use regex::{Regex, RegexBuilder};
 
 use self::exec::{Exec, ExecArgs};
 use crate::{
-	host::{AsyncUtility, Host, forward_slash_display},
+	host::{AsyncUtility, Host, forward_slash_display, os_bytes_lossy},
 	root_guard,
 };
 
@@ -536,6 +536,8 @@ impl AsyncUtility for FdCli {
 	const NAME: &'static str = "fd";
 	const RUNS_COMMANDS: bool = true;
 	const USAGE_ERROR: u8 = 2;
+	/// fd 10.2.0 refuses a pattern or option value that is not UTF-8.
+	const TEXT_TAKES_LOSSY_COPY: bool = false;
 
 	async fn run(mut self, host: &mut Host) -> i32 {
 		let quiet = self.quiet;
@@ -777,11 +779,11 @@ fn print_match<W: Write>(
 	match &config.format {
 		Some(format) => out.write_all(format.render(path, &config.separator).to_string_lossy().as_bytes())?,
 		None => {
-			let mut text = display_text(path, &config.separator);
+			let mut text = display_bytes(path, &config.separator);
 			if file_type == FileType::Dir {
-				text.push_str(&config.separator);
+				text.extend_from_slice(config.separator.as_bytes());
 			}
-			out.write_all(text.as_bytes())?;
+			out.write_all(&text)?;
 		},
 	}
 	out.write_all(if config.print0 { b"\0" } else { b"\n" })
@@ -1255,6 +1257,25 @@ fn shown_path<'p>(config: &SearchConfig, path: &'p Path) -> &'p Path {
 
 fn strip_current_dir(path: &Path) -> &Path {
 	path.strip_prefix(".").unwrap_or(path)
+}
+
+/// `path` printed with `/` separators, each replaced by `--path-separator`,
+/// as bytes: like fd, a name that is not UTF-8 prints as its bytes.
+fn display_bytes(path: &Path, separator: &str) -> Vec<u8> {
+	let shown = forward_slash_display(path);
+	let bytes = os_bytes_lossy(shown.as_deref().unwrap_or(path).as_os_str());
+	if separator == "/" {
+		return bytes.into_owned();
+	}
+	let mut out = Vec::with_capacity(bytes.len());
+	for &byte in bytes.iter() {
+		if byte == b'/' {
+			out.extend_from_slice(separator.as_bytes());
+		} else {
+			out.push(byte);
+		}
+	}
+	out
 }
 
 /// `path` printed with `/` separators, each replaced by `--path-separator`.

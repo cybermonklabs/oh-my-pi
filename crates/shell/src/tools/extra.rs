@@ -34,7 +34,7 @@
 //! `KILL` also goes to the externals the tree left running, as for `timeout`.
 
 use std::{
-	ffi::OsStr,
+	ffi::{OsStr, OsString},
 	future::Future,
 	io,
 	path::PathBuf,
@@ -163,7 +163,11 @@ impl Extra {
 			invocation.cancel = Some(cancel.clone());
 			invocation.source_snapshot = call.source_snapshot;
 			let lookup = Lookup {
-				path:   invocation.env.get("PATH").cloned(),
+				path:   invocation
+					.env_bytes
+					.get("PATH")
+					.cloned()
+					.or_else(|| invocation.env.get("PATH").map(OsString::from)),
 				cwd:    invocation.cwd.clone(),
 				config: turn.config.clone(),
 			};
@@ -339,12 +343,13 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 				source.extend_from_slice(b"export ");
 				source.extend_from_slice(name.as_bytes());
 				source.push(b'=');
-				quote(&mut source, value.as_bytes());
+				quote(&mut source, &os_bytes(value));
 				source.extend_from_slice(b"; ");
 			},
 			EnvChange::Remove(name) => foreign_env.push((Some(BString::from(name.as_bytes())), None)),
-			EnvChange::Set(name, value) => foreign_env
-				.push((Some(BString::from(name.as_bytes())), Some(BString::from(value.as_bytes())))),
+			EnvChange::Set(name, value) => {
+				foreign_env.push((Some(BString::from(name.as_bytes())), Some(os_bytes(value))));
+			},
 		}
 	}
 	let mut args: Vec<BString> = command.args().iter().map(|arg| os_bytes(arg)).collect();
@@ -499,8 +504,8 @@ fn cancelled() -> io::Error {
 
 /// What a command name runs, as of the utility's start.
 struct Lookup {
-	/// The utility's `PATH`.
-	path:   Option<String>,
+	/// The utility's `PATH`, as its bytes.
+	path:   Option<OsString>,
 	/// The utility's working directory.
 	cwd:    PathBuf,
 	config: ToolConfig,
@@ -534,12 +539,12 @@ impl Lookup {
 			.fold(self.path.as_deref(), |path, change| match change {
 				EnvChange::Clear => None,
 				EnvChange::Remove(var) if var == "PATH" => None,
-				EnvChange::Set(var, value) if var == "PATH" => Some(value.as_str()),
+				EnvChange::Set(var, value) if var == "PATH" => Some(value.as_os_str()),
 				_ => path,
 			})
-			.unwrap_or(DEFAULT_PATH);
+			.unwrap_or_else(|| OsStr::new(DEFAULT_PATH));
 		let mut denied = false;
-		for dir in std::env::split_paths(OsStr::new(path)) {
+		for dir in std::env::split_paths(path) {
 			match executable(cwd.join(dir).join(name)) {
 				Some(Candidate::Runs(file)) => return Ok(Program::Path(file)),
 				Some(Candidate::Denied) => denied = true,

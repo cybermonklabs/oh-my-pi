@@ -29,7 +29,7 @@ use std::{
 use clap::Parser;
 
 use crate::{
-	host::{Host, Utility, format_usage, strip_errno},
+	host::{Host, Utility, format_usage, os_bytes_lossy, strip_errno},
 	locale,
 };
 
@@ -113,9 +113,10 @@ pub(crate) struct Column {
 	/// width of output in number of characters
 	#[arg(short = 'c', long, alias = "columns", value_name = "width", allow_hyphen_values = true)]
 	output_width:        Option<String>,
-	/// columns separator for table output (default is two spaces)
+	/// columns separator for table output (default is two spaces), written
+	/// as its bytes
 	#[arg(short = 'o', long, value_name = "string", allow_hyphen_values = true)]
-	output_separator:    Option<String>,
+	output_separator:    Option<OsString>,
 	/// possible table delimiters
 	#[arg(short = 's', long, value_name = "string", allow_hyphen_values = true)]
 	separator:           Option<String>,
@@ -258,10 +259,11 @@ impl Column {
 		let arts: Vec<String> = (0..table.rows.len())
 			.map(|row| table.art(row, symbols))
 			.collect();
-		let separator = self.output_separator.as_deref().unwrap_or("  ");
+		let separator = self.output_separator.as_deref().map_or(Cow::Borrowed(&b"  "[..]), os_bytes_lossy);
+		let separator = &*separator;
 		table.measure(&arts, width);
 		if let Some(width) = width {
-			table.fit(width, text_width(separator));
+			table.fit(width, text_width(&String::from_utf8_lossy(separator)));
 		}
 		// Pages exist only on a sized output; a tree prints its header once.
 		let page = (self.table_header_repeat && width.is_some() && !table.is_tree())
@@ -1452,7 +1454,7 @@ struct Printer<'a> {
 	symbols:   &'a Symbols,
 	/// Visible columns, in display order.
 	visible:   Vec<usize>,
-	separator: &'a str,
+	separator: &'a [u8],
 	out:       &'a mut Vec<u8>,
 	/// Lines ended so far, which pages the `-e` header.
 	lines:     usize,
@@ -1557,7 +1559,7 @@ impl<'a> Printer<'a> {
 			self.pad(col.width.saturating_sub(used + chunk_width));
 		}
 		if !last {
-			self.out.extend_from_slice(self.separator.as_bytes());
+			self.out.extend_from_slice(self.separator);
 		}
 		rest
 	}
@@ -1610,7 +1612,7 @@ impl<'a> Printer<'a> {
 		if len > width && !col.trunc {
 			self.break_line(at, row);
 		} else if !last {
-			self.out.extend_from_slice(self.separator.as_bytes());
+			self.out.extend_from_slice(self.separator);
 		}
 		rest
 	}
@@ -1634,7 +1636,7 @@ impl<'a> Printer<'a> {
 		}
 		self.pad(col.width.saturating_sub(used));
 		if !last {
-			self.out.extend_from_slice(self.separator.as_bytes());
+			self.out.extend_from_slice(self.separator);
 		}
 	}
 

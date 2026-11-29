@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the bash tool's built-in commands reading a file or command name that is not UTF-8 as U+FFFD: `cat $'\xff'` and `rm $'\xff'` act on the file of that name, as GNU's do, and so do the builtins that read, print or pass on such a name, from `find`, `xargs` and `date -r` to the checksum tools, `sed` and `grep` patterns and `direnv`; a command name that cannot run is written as GNU writes it, quoted by `env` (`env: ‘\377’: No such file or directory`) and as given by `xargs`; and `awk` counts as one character each byte that is not part of a character and each 4- to 6-byte form above U+10FFFF that is not overlong, as GNU awk does, and leaves such a byte out of a bracket expression
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

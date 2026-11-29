@@ -12,6 +12,7 @@
 
 use std::{
 	collections::HashMap,
+	ffi::OsString,
 	fs::{File, OpenOptions},
 	future::Future,
 	io,
@@ -381,12 +382,13 @@ fn failed(message: impl Into<String>) -> Failure {
 struct Desktop<'a> {
 	request:     &'a Request,
 	dirs:        Dirs,
-	/// The shell's exported environment, then `--env`'s additions.
-	env:         Vec<(String, String)>,
+	/// The shell's exported environment, each value by its bytes, then
+	/// `--env`'s additions.
+	env:         Vec<(String, OsString)>,
 	/// The shell's working directory, when it is a host directory.
 	cwd:         Option<PathBuf>,
-	/// The shell's `PATH`.
-	path:        Option<String>,
+	/// The shell's `PATH`, by its bytes.
+	path:        Option<OsString>,
 	browser:     Option<String>,
 	terminal:    Option<String>,
 	/// The shell's `DBUS_SESSION_BUS_ADDRESS`.
@@ -404,20 +406,20 @@ impl<'a> Desktop<'a> {
 	fn new(request: &'a Request, host: &Host) -> Self {
 		let var = |name: &str| host.var(name).filter(|value| !value.is_empty());
 		let owned = |name: &str| var(name).map(str::to_owned);
-		let mut env: Vec<(String, String)> = host
-			.env()
-			.map(|(name, value)| (name.to_owned(), value.to_owned()))
+		let mut env: Vec<(String, OsString)> = host
+			.env_os()
+			.map(|(name, value)| (name.to_owned(), value.to_os_string()))
 			.collect();
-		env.extend(request.env.iter().cloned());
+		env.extend(request.env.iter().map(|(name, value)| (name.clone(), OsString::from(value))));
 		Self {
 			request,
-			dirs: Dirs::from_env(&var),
+			dirs: Dirs::from_env(|name| host.var_os(name)),
 			env,
 			cwd: host
 				.fs()
 				.is_native_local(host.cwd())
 				.then(|| host.cwd().to_path_buf()),
-			path: owned("PATH"),
+			path: host.var_os("PATH").filter(|path| !path.is_empty()).map(std::ffi::OsStr::to_os_string),
 			browser: owned("BROWSER"),
 			terminal: owned("TERMINAL"),
 			bus_address: owned("DBUS_SESSION_BUS_ADDRESS"),
@@ -523,11 +525,12 @@ impl<'a> Desktop<'a> {
 		if self.executable(name).is_none() {
 			return Err(no_handler(format!("Unable to find application named '{name}'")));
 		}
+		// Each file is named by its bytes.
 		let mut argv = Vec::with_capacity(1 + targets.len() + self.request.args.len());
-		argv.push(name.to_owned());
+		argv.push(OsString::from(name));
 		argv.extend(targets.iter().map(|target| match target {
-			Target::File(path) => path.to_string_lossy().into_owned(),
-			Target::Url(url) => url.clone(),
+			Target::File(path) => path.clone().into_os_string(),
+			Target::Url(url) => OsString::from(url),
 		}));
 		argv.extend(self.request.args.iter().cloned());
 		self.spawn(&argv, None)
@@ -700,7 +703,7 @@ impl<'a> Desktop<'a> {
 	fn browse(&mut self, browser: &str, url: &str) -> Result<(), Failure> {
 		let started = xdg::browser_commands(browser, url)
 			.iter()
-			.any(|argv| self.spawn(argv, None).is_ok());
+			.any(|argv| self.spawn(&argv.iter().map(OsString::from).collect::<Vec<_>>(), None).is_ok());
 		if started {
 			Ok(())
 		} else {
@@ -710,7 +713,7 @@ impl<'a> Desktop<'a> {
 
 	/// `argv` as the command line of a terminal window running it, for a
 	/// `Terminal=true` entry.
-	fn in_terminal(&self, argv: Vec<String>) -> Result<Vec<String>, Failure> {
+	fn in_terminal(&self, argv: Vec<OsString>) -> Result<Vec<OsString>, Failure> {
 		let (terminal, flag) = if self.executable("xdg-terminal-exec").is_some() {
 			("xdg-terminal-exec", "--")
 		} else if self.executable("x-terminal-emulator").is_some() {
@@ -718,11 +721,12 @@ impl<'a> Desktop<'a> {
 		} else if let Some(terminal) = self.terminal.as_deref() {
 			(terminal, "-e")
 		} else {
-			return Err(no_handler(format!("{}: needs a terminal, and none is installed", argv.join(" "))));
+			let shown: Vec<_> = argv.iter().map(|word| word.to_string_lossy()).collect();
+			return Err(no_handler(format!("{}: needs a terminal, and none is installed", shown.join(" "))));
 		};
 		let mut wrapped = Vec::with_capacity(argv.len() + 2);
-		wrapped.push(terminal.to_owned());
-		wrapped.push(flag.to_owned());
+		wrapped.push(OsString::from(terminal));
+		wrapped.push(OsString::from(flag));
 		wrapped.extend(argv);
 		Ok(wrapped)
 	}
@@ -755,13 +759,13 @@ impl<'a> Desktop<'a> {
 	/// Starts `argv` in its own session, with the shell's environment and the
 	/// request's standard streams (the null device where it names none), in
 	/// `directory` or else the shell's working directory.
-	fn spawn(&mut self, argv: &[String], directory: Option<&Path>) -> Result<(), Failure> {
+	fn spawn(&mut self, argv: &[OsString], directory: Option<&Path>) -> Result<(), Failure> {
 		let Some((name, arguments)) = argv.split_first() else {
 			return Err(failed("nothing to run"));
 		};
 		let program = self
-			.executable(name)
-			.ok_or_else(|| no_handler(format!("{name}: command not found")))?;
+			.executable(&name.to_string_lossy())
+			.ok_or_else(|| no_handler(format!("{}: command not found", name.to_string_lossy())))?;
 		let mut command = Command::new(program);
 		command
 			.arg0(name)
@@ -788,7 +792,7 @@ impl<'a> Desktop<'a> {
 				_ => command.stderr(stream),
 			};
 		}
-		let child = command.spawn().map_err(|err| failed(format!("{name}: {err}")))?;
+		let child = command.spawn().map_err(|err| failed(format!("{}: {err}", name.to_string_lossy())))?;
 		self.children.push(child);
 		Ok(())
 	}

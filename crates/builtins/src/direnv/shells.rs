@@ -5,14 +5,19 @@
 //! order is Go's random map order.
 
 use std::{
+	ffi::OsStr,
 	fmt::Write as _,
 	hash::{BuildHasher, RandomState},
+	io::Write as _,
 };
 
 use serde_json::Value;
 
-/// A variable to set (`Some`) or remove (`None`), by name.
-pub(super) type Change<'a> = (&'a str, Option<&'a str>);
+use crate::host::os_bytes_lossy;
+
+/// A variable to set (`Some`) or remove (`None`), by name; a value is the
+/// bytes the shell holds.
+pub(super) type Change<'a> = (&'a str, Option<&'a OsStr>);
 
 /// The shells `direnv` exports to, by the name the command line gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,14 +68,16 @@ impl Shell {
 	///
 	/// The GitHub Actions format cannot delimit a value that contains two
 	/// fresh random delimiters.
-	pub(super) fn export(self, changes: &[Change<'_>]) -> Result<String, String> {
-		let mut out = String::new();
+	/// A value's bytes go out as they are, or as the shell's escapes of them;
+	/// JSON holds their lossy copy, as Go's `encoding/json` writes them.
+	pub(super) fn export(self, changes: &[Change<'_>]) -> Result<Vec<u8>, String> {
+		let mut out = Vec::new();
 		match self {
 			Self::Bash | Self::Zsh => {
 				for &(key, value) in changes {
 					match value {
 						Some(value) => {
-							let _ = write!(out, "export {}={};", bash_escape(key), bash_escape(value));
+							let _ = write!(out, "export {}={};", bash_escape(key), bash_escape(os_bytes_lossy(value)));
 						},
 						None => {
 							let _ = write!(out, "unset {};", bash_escape(key));
@@ -82,24 +89,24 @@ impl Shell {
 				for &(key, value) in changes {
 					match value {
 						Some(value) if key == "PATH" => {
-							out.push_str("set -x -g PATH");
-							for dir in value.split(':') {
-								out.push(' ');
+							out.extend_from_slice(b"set -x -g PATH");
+							for dir in os_bytes_lossy(value).split(|&byte| byte == b':') {
+								out.push(b' ');
 								fish_escape(&mut out, dir);
 							}
-							out.push(';');
+							out.push(b';');
 						},
 						Some(value) => {
-							out.push_str("set -x -g ");
-							fish_escape(&mut out, key);
-							out.push(' ');
-							fish_escape(&mut out, value);
-							out.push(';');
+							out.extend_from_slice(b"set -x -g ");
+							fish_escape(&mut out, key.as_bytes());
+							out.push(b' ');
+							fish_escape(&mut out, &os_bytes_lossy(value));
+							out.push(b';');
 						},
 						None => {
-							out.push_str("set -e -g ");
-							fish_escape(&mut out, key);
-							out.push(';');
+							out.extend_from_slice(b"set -e -g ");
+							fish_escape(&mut out, key.as_bytes());
+							out.push(b';');
 						},
 					}
 				}
@@ -108,38 +115,38 @@ impl Shell {
 				for &(key, value) in changes {
 					match value {
 						Some(value) if key == "PATH" => {
-							out.push_str("set path = (");
-							for dir in value.split(':') {
-								out.push(' ');
+							out.extend_from_slice(b"set path = (");
+							for dir in os_bytes_lossy(value).split(|&byte| byte == b':') {
+								out.push(b' ');
 								tcsh_escape(&mut out, dir);
 							}
-							out.push_str(" );");
+							out.extend_from_slice(b" );");
 						},
 						Some(value) => {
-							out.push_str("setenv ");
-							tcsh_escape(&mut out, key);
-							out.push(' ');
-							tcsh_escape(&mut out, value);
-							out.push_str(" ;");
+							out.extend_from_slice(b"setenv ");
+							tcsh_escape(&mut out, key.as_bytes());
+							out.push(b' ');
+							tcsh_escape(&mut out, &os_bytes_lossy(value));
+							out.extend_from_slice(b" ;");
 						},
 						None => {
-							out.push_str("unsetenv ");
-							tcsh_escape(&mut out, key);
-							out.push_str(" ;");
+							out.extend_from_slice(b"unsetenv ");
+							tcsh_escape(&mut out, key.as_bytes());
+							out.extend_from_slice(b" ;");
 						},
 					}
 				}
 			},
 			Self::Vim => {
 				for &(key, value) in changes {
-					out.push_str("call setenv(");
-					vim_escape(&mut out, key);
-					out.push(',');
+					out.extend_from_slice(b"call setenv(");
+					vim_escape(&mut out, key.as_bytes());
+					out.push(b',');
 					match value {
-						Some(value) => vim_escape(&mut out, value),
-						None => out.push_str("v:null"),
+						Some(value) => vim_escape(&mut out, &os_bytes_lossy(value)),
+						None => out.extend_from_slice(b"v:null"),
 					}
-					out.push_str(")\n");
+					out.extend_from_slice(b")\n");
 				}
 			},
 			Self::Pwsh => {
@@ -149,14 +156,18 @@ impl Shell {
 				}
 				for &(key, value) in changes {
 					if let Some(value) = value.filter(|_| !key.is_empty()) {
-						let _ = write!(out, "${{env:{}}}='{}';", pwsh_key(key), value.replace('\'', "''"));
+						let _ = write!(out, "${{env:{}}}='", pwsh_key(key));
+						out.extend_from_slice(&replace_bytes(&os_bytes_lossy(value), b"'", b"''"));
+						out.extend_from_slice(b"';");
 					}
 				}
 			},
 			Self::Systemd => {
 				for &(key, value) in changes {
 					if let Some(value) = value {
-						let _ = writeln!(out, "{key}={}", systemd_value(value));
+						let _ = write!(out, "{key}=");
+						out.extend_from_slice(&systemd_value(&os_bytes_lossy(value)));
+						out.push(b'\n');
 					}
 				}
 			},
@@ -166,24 +177,31 @@ impl Shell {
 					let (Some(value), true) = (value, gha_key(key)) else {
 						continue;
 					};
+					let value = os_bytes_lossy(value);
+					let holds = |delimiter: &str| {
+						key.contains(delimiter) || memchr::memmem::find(&value, delimiter.as_bytes()).is_some()
+					};
 					let mut delimiter = gha_delimiter();
-					if key.contains(&delimiter) || value.contains(&delimiter) {
+					if holds(&delimiter) {
 						delimiter = gha_delimiter();
-						if key.contains(&delimiter) || value.contains(&delimiter) {
+						if holds(&delimiter) {
 							return Err(format!("delimiter collision after regeneration for key {key}"));
 						}
 					}
-					let _ = write!(out, "{key}<<{delimiter}\n{value}\n{delimiter}\n");
+					let _ = write!(out, "{key}<<{delimiter}\n");
+					out.extend_from_slice(&value);
+					let _ = write!(out, "\n{delimiter}\n");
 				}
 			},
-			Self::Json => json_map(&mut out, changes, true),
-			Self::Elvish | Self::Murex => {
-				json_map(&mut out, changes, false);
-				out.push('\n');
-			},
-			Self::Gzenv => {
-				json_map(&mut out, changes, false);
-				out = super::gzenv_encode(&out);
+			Self::Json | Self::Elvish | Self::Murex | Self::Gzenv => {
+				let mut json = String::new();
+				json_map(&mut json, changes, self == Self::Json);
+				match self {
+					Self::Elvish | Self::Murex => json.push('\n'),
+					Self::Gzenv => json = super::gzenv_encode(&json),
+					_ => {},
+				}
+				out = json.into_bytes();
 			},
 		}
 		Ok(out)
@@ -195,7 +213,7 @@ impl Shell {
 	/// # Errors
 	///
 	/// direnv's message for a target that is no interactive shell.
-	pub(super) fn hook(self, self_path: &str) -> Result<String, &'static str> {
+	pub(super) fn hook(self, self_path: impl AsRef<OsStr>) -> Result<Vec<u8>, &'static str> {
 		let template = match self {
 			Self::Bash => BASH_HOOK,
 			Self::Zsh => ZSH_HOOK,
@@ -211,23 +229,24 @@ impl Shell {
 				return Err("this feature is not supported. Install the direnv.vim plugin instead");
 			},
 		};
-		Ok(template
-			.replace("{{.BashSelfPath}}", &bash_escape(self_path))
-			.replace("{{.PwshSelfPath}}", &self_path.replace('\'', "''"))
-			.replace("{{.SelfPath}}", self_path))
+		let self_path = os_bytes_lossy(self_path.as_ref());
+		let hook = replace_bytes(template.as_bytes(), b"{{.BashSelfPath}}", bash_escape(&self_path).as_bytes());
+		let hook = replace_bytes(&hook, b"{{.PwshSelfPath}}", &replace_bytes(&self_path, b"'", b"''"));
+		Ok(replace_bytes(&hook, b"{{.SelfPath}}", &self_path))
 	}
 }
 
 /// `str` as one bash (or zsh) word: as it is when no byte needs quoting,
 /// else inside `$'…'` with control and high bytes as escapes, so the word
 /// never spans lines or carries non-ASCII bytes.
-pub(super) fn bash_escape(str: &str) -> String {
+pub(super) fn bash_escape(str: impl AsRef<[u8]>) -> String {
+	let str = str.as_ref();
 	if str.is_empty() {
 		return "''".to_owned();
 	}
 	let mut out = String::with_capacity(str.len() + 4);
 	let mut quoted = false;
-	for byte in str.bytes() {
+	for &byte in str {
 		match byte {
 			b'\t' => out.push_str("\\t"),
 			b'\n' => out.push_str("\\n"),
@@ -256,48 +275,48 @@ pub(super) fn bash_escape(str: &str) -> String {
 
 /// `str` as one fish word: single-quoted, with control and high bytes
 /// spliced in as unquoted escapes.
-fn fish_escape(out: &mut String, str: &str) {
-	out.push('\'');
-	for byte in str.bytes() {
+fn fish_escape(out: &mut Vec<u8>, str: &[u8]) {
+	out.push(b'\'');
+	for &byte in str {
 		match byte {
-			b'\t' => out.push_str("'\\t'"),
-			b'\n' => out.push_str("'\\n'"),
-			b'\r' => out.push_str("'\\r'"),
+			b'\t' => out.extend_from_slice(b"'\\t'"),
+			b'\n' => out.extend_from_slice(b"'\\n'"),
+			b'\r' => out.extend_from_slice(b"'\\r'"),
 			b'\'' | b'\\' => {
-				out.push('\\');
-				out.push(char::from(byte));
+				out.push(b'\\');
+				out.push(byte);
 			},
-			b' '..=b'~' => out.push(char::from(byte)),
+			b' '..=b'~' => out.push(byte),
 			_ => {
 				let _ = write!(out, "'\\X{byte:02x}'");
 			},
 		}
 	}
-	out.push('\'');
+	out.push(b'\'');
 }
 
 /// `str` as one tcsh word: every special byte quoted on its own.
-fn tcsh_escape(out: &mut String, str: &str) {
+fn tcsh_escape(out: &mut Vec<u8>, str: &[u8]) {
 	if str.is_empty() {
-		out.push_str("''");
+		out.extend_from_slice(b"''");
 		return;
 	}
-	for byte in str.bytes() {
+	for &byte in str {
 		match byte {
-			b'\t' => out.push_str("\\t"),
-			b'\n' => out.push_str("\\n"),
-			b'\r' => out.push_str("\\r"),
+			b'\t' => out.extend_from_slice(b"\\t"),
+			b'\n' => out.extend_from_slice(b"\\n"),
+			b'\r' => out.extend_from_slice(b"\\r"),
 			b' ' | b'\'' | b'\\' => {
-				out.push('\\');
-				out.push(char::from(byte));
+				out.push(b'\\');
+				out.push(byte);
 			},
 			b',' | b'-' | b'.' | b'/' | b'0'..=b'9' | b'@' | b'A'..=b'Z' | b']'..=b'z' => {
-				out.push(char::from(byte));
+				out.push(byte);
 			},
 			b'!'..=b'~' => {
-				out.push('"');
-				out.push(char::from(byte));
-				out.push('"');
+				out.push(b'"');
+				out.push(byte);
+				out.push(b'"');
 			},
 			_ => {
 				let _ = write!(out, "\\x{byte:02x}");
@@ -307,16 +326,16 @@ fn tcsh_escape(out: &mut String, str: &str) {
 }
 
 /// `str` as a vim string literal.
-fn vim_escape(out: &mut String, str: &str) {
-	out.push('\'');
-	for c in str.chars() {
-		match c {
-			'\n' => out.push_str("\\n"),
-			'\'' => out.push_str("''"),
-			c => out.push(c),
+fn vim_escape(out: &mut Vec<u8>, str: &[u8]) {
+	out.push(b'\'');
+	for &byte in str {
+		match byte {
+			b'\n' => out.extend_from_slice(b"\\n"),
+			b'\'' => out.extend_from_slice(b"''"),
+			byte => out.push(byte),
 		}
 	}
-	out.push('\'');
+	out.push(b'\'');
 }
 
 /// `key` inside PowerShell's `${env:…}`, which takes no wildcard or
@@ -340,15 +359,32 @@ fn pwsh_key(key: &str) -> String {
 
 /// `value` for a systemd `EnvironmentFile`: quoted once it holds a newline,
 /// backslash or quote, keeping quotes it already wears.
-fn systemd_value(value: &str) -> String {
-	if !value.contains(['\n', '\\', '"', '\'']) {
-		return value.to_owned();
+fn systemd_value(value: &[u8]) -> Vec<u8> {
+	if !value.iter().any(|byte| matches!(byte, b'\n' | b'\\' | b'"' | b'\'')) {
+		return value.to_vec();
 	}
-	let inside = |quote: char| value.strip_prefix(quote).and_then(|rest| rest.strip_suffix(quote));
-	match inside('\'') {
-		Some(inner) => format!("'{}'", inner.replace('\'', "\\'")),
-		None => format!("\"{}\"", inside('"').unwrap_or(value).replace('"', "\\\"")),
+	let inside = |quote: u8| value.strip_prefix(&[quote]).and_then(|rest| rest.strip_suffix(&[quote]));
+	let (quote, inner, escaped): (&[u8], &[u8], &[u8]) = match inside(b'\'') {
+		Some(inner) => (b"'", inner, b"\\'"),
+		None => (b"\"", inside(b'"').unwrap_or(value), b"\\\""),
+	};
+	let mut out = quote.to_vec();
+	out.extend_from_slice(&replace_bytes(inner, quote, escaped));
+	out.extend_from_slice(quote);
+	out
+}
+
+/// `text` with each `from` replaced by `to`.
+fn replace_bytes(text: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+	let mut out = Vec::with_capacity(text.len());
+	let mut rest = text;
+	while let Some(at) = memchr::memmem::find(rest, from) {
+		out.extend_from_slice(&rest[..at]);
+		out.extend_from_slice(to);
+		rest = &rest[at + from.len()..];
 	}
+	out.extend_from_slice(rest);
+	out
 }
 
 /// Whether `key` is a name `$GITHUB_ENV` accepts.
@@ -383,7 +419,7 @@ pub(super) fn json_map(out: &mut String, changes: &[Change<'_>], indent: bool) {
 		json_string(out, key);
 		out.push_str(if indent { ": " } else { ":" });
 		match value {
-			Some(value) => json_string(out, value),
+			Some(value) => json_string(out, &value.to_string_lossy()),
 			None => out.push_str("null"),
 		}
 	}
@@ -623,6 +659,8 @@ else {
 
 #[cfg(test)]
 mod tests {
+	use std::ffi::OsStr;
+
 	use super::{Shell, bash_escape};
 
 	/// Contract: `eval "$(direnv export bash)"` must restore every byte of a
@@ -638,8 +676,8 @@ mod tests {
 	/// Contract: each target spells a set, a removal and `PATH` its own way.
 	#[test]
 	fn every_shell_spells_sets_and_removals() {
-		let changes = [("GONE", None), ("PATH", Some("/a b:/c")), ("V", Some("it's"))];
-		let export = |shell: Shell| shell.export(&changes).expect("export");
+		let changes = [("GONE", None), ("PATH", Some(OsStr::new("/a b:/c"))), ("V", Some(OsStr::new("it's")))];
+		let export = |shell: Shell| String::from_utf8(shell.export(&changes).expect("export")).expect("utf-8");
 		assert_eq!(
 			export(Shell::Bash),
 			"unset GONE;export PATH=$'/a b:/c';export V=$'it\\'s';"
@@ -679,9 +717,10 @@ mod tests {
 	/// hook calls direnv by the given path, and a non-shell target refuses.
 	#[test]
 	fn hooks_name_direnv_and_refuse_non_shells() {
-		let zsh = Shell::detect("-zsh").expect("zsh").hook("/opt/my direnv").expect("hook");
+		let hook = |shell: Shell, path: &str| String::from_utf8(shell.hook(path).expect("hook")).expect("utf-8");
+		let zsh = hook(Shell::detect("-zsh").expect("zsh"), "/opt/my direnv");
 		assert!(zsh.contains("vars=\"$($'/opt/my direnv' export zsh)\""), "{zsh}");
-		let fish = Shell::detect("/usr/bin/fish").expect("fish").hook("direnv").expect("hook");
+		let fish = hook(Shell::detect("/usr/bin/fish").expect("fish"), "direnv");
 		assert!(fish.contains("\"direnv\" export fish | source;"), "{fish}");
 		assert_eq!(Shell::Json.hook("direnv"), Err("this feature is not supported"));
 		assert_eq!(Shell::detect("nushell"), None);

@@ -308,6 +308,12 @@ pub(crate) fn bre_to_ere(
 					chars.next();
 					result.push('\\');
 					result.push(next);
+					// A `\xHH` escape, as sed writes a byte, is one atom: a stacked
+					// quantifier must wrap it whole.
+					if next == 'x' {
+						result.extend(chars.next_if(char::is_ascii_hexdigit));
+						result.extend(chars.next_if(char::is_ascii_hexdigit));
+					}
 					has_atom = true;
 				},
 				None => return Err(BreError::TrailingBackslash),
@@ -981,6 +987,11 @@ pub(crate) fn ere_to_rust(
 							return Err(BreError::InvalidBackReference);
 						}
 						result.push(next);
+						// A `\xHH` escape is one atom, as in `bre_to_ere`.
+						if next == 'x' {
+							result.extend(chars.next_if(char::is_ascii_hexdigit));
+							result.extend(chars.next_if(char::is_ascii_hexdigit));
+						}
 					},
 					None => return Err(BreError::TrailingBackslash),
 				}

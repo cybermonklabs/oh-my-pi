@@ -15,6 +15,7 @@ use crate::proctree;
 mod builtins;
 mod direnv;
 mod env_cwd;
+mod name_bytes;
 mod process_control;
 mod redirections;
 mod session;

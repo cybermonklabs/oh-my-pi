@@ -7,7 +7,7 @@ use std::io::Write;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use uucore::line_ending::LineEnding;
 
-use crate::host::{Host, Utility, format_usage, matches_parser};
+use crate::host::{Host, Utility, format_usage, matches_parser, os_bytes_lossy};
 
 const OPT_NULL: &str = "null";
 const ARG_VARIABLES: &str = "variables";
@@ -34,13 +34,16 @@ impl Utility for Printenv {
 		if variables.len() == 0 {
 			// Hash map iteration order is intentionally hidden from callers. Sort by
 			// name so repeated invocations produce the same environment dump.
+			// Each value is written as its bytes: `X=$'\xff' printenv` writes the byte.
 			let mut environment = host
-				.env()
-				.map(|(name, value)| (name.to_owned(), value.to_owned()))
+				.env_os()
+				.map(|(name, value)| (name.to_owned(), os_bytes_lossy(value).into_owned()))
 				.collect::<Vec<_>>();
 			environment.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 			for (name, value) in environment {
-				if let Err(error) = write!(host.stdout, "{name}={value}{separator}") {
+				let mut line = format!("{name}=").into_bytes();
+				line.extend_from_slice(&value);
+				if let Err(error) = host.stdout.write_all(&line).and_then(|()| write!(host.stdout, "{separator}")) {
 					host.error(error, 1);
 					return 1;
 				}
@@ -60,8 +63,8 @@ impl Utility for Printenv {
 				error_found = true;
 				continue;
 			}
-			if let Some(value) = host.var(env_var).map(str::to_owned) {
-				if let Err(error) = write!(host.stdout, "{value}{separator}") {
+			if let Some(value) = host.var_os(env_var).map(|value| os_bytes_lossy(value).into_owned()) {
+				if let Err(error) = host.stdout.write_all(&value).and_then(|()| write!(host.stdout, "{separator}")) {
 					host.error(error, 1);
 					return 1;
 				}

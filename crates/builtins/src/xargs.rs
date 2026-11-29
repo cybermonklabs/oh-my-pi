@@ -8,13 +8,17 @@ use std::{
 	ffi::{OsStr, OsString},
 	fmt::Display,
 	io::{self, Read, Write},
+	path::PathBuf,
 };
 
 use clap::{Arg, ArgAction, ArgMatches};
 
 use crate::{
 	exec_line,
-	host::{CommandStatus, Host, RunningCommand, ShellCommand, Utility, matches_parser},
+	host::{
+		CommandStatus, Host, RunningCommand, ShellCommand, Utility, matches_parser, os_bytes_lossy,
+		os_string,
+	},
 };
 
 mod options {
@@ -36,7 +40,7 @@ mod options {
 }
 
 struct Options {
-	arg_file:                Option<String>,
+	arg_file:                Option<PathBuf>,
 	delimiter:               Option<u8>,
 	interactive:            bool,
 	exit_if_pass_char_limit: bool,
@@ -46,7 +50,8 @@ struct Options {
 	max_procs:               usize,
 	no_run_if_empty:         bool,
 	null:                    bool,
-	replace:                 Option<String>,
+	/// `-I`/`-i`'s replace string, as its bytes.
+	replace:                 Option<OsString>,
 	verbose:                 bool,
 }
 
@@ -291,16 +296,25 @@ enum CommandExecutionError {
 	NotFound(OsString),
 }
 
+impl CommandExecutionError {
+	/// The diagnostic, with a command's name as its bytes, as GNU's xargs
+	/// writes it: `n\377: No such file or directory` for `xargs $'n\377'`.
+	fn message(&self) -> Vec<u8> {
+		let (name, text) = match self {
+			Self::UrgentlyFailed { name } => (name, ": exited with status 255; aborting".to_owned()),
+			Self::Killed { name, signal } => (name, format!(": terminated by signal {signal}")),
+			Self::CannotRun(err) => return format!("Command could not be run: {err}").into_bytes(),
+			Self::NotFound(name) => (name, ": No such file or directory".to_owned()),
+		};
+		let mut message = os_bytes_lossy(name).into_owned();
+		message.extend_from_slice(text.as_bytes());
+		message
+	}
+}
+
 impl Display for CommandExecutionError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self {
-			Self::UrgentlyFailed { name } => write!(f, "{}: exited with status 255; aborting", name.to_string_lossy()),
-			Self::Killed { name, signal } => {
-				write!(f, "{}: terminated by signal {signal}", name.to_string_lossy())
-			},
-			Self::CannotRun(err) => write!(f, "Command could not be run: {err}"),
-			Self::NotFound(name) => write!(f, "{}: No such file or directory", name.to_string_lossy()),
-		}
+		f.write_str(&String::from_utf8_lossy(&self.message()))
 	}
 }
 
@@ -398,13 +412,13 @@ struct CommandBuilderOptions {
 	interactive: bool,
 	limiters:    LimiterCollection,
 	verbose:     bool,
-	replace:     Option<String>,
+	replace:     Option<OsString>,
 }
 impl CommandBuilderOptions {
 	fn new(
 		action: ExecAction,
 		mut limiters: LimiterCollection,
-		replace: Option<String>,
+		replace: Option<OsString>,
 	) -> Result<Self, ExhaustedCommandSpace> {
 		let initial_args = match &action {
 			ExecAction::Command(args) => args.iter().map(std::convert::AsRef::as_ref).collect(),
@@ -445,15 +459,9 @@ impl CommandBuilder<'_> {
 		let final_args: Vec<OsString> = if let Some(replace_str) = &self.options.replace {
 			// Replace all occurrences in initial args with the extra arg,
 			// Thanks to `MaxArgsCommandSizeLimiter`, we only process a single extra arg
-			// here.
-			let replacement = self.extra_args[0].to_string_lossy();
-			initial_args
-				.iter()
-				.map(|arg| {
-					let arg_str = arg.to_string_lossy();
-					OsString::from(arg_str.replace(replace_str, &replacement))
-				})
-				.collect()
+			// here. Both are bytes: `-I{} cat {}` opens the file the input names.
+			let replacement = os_bytes_lossy(&self.extra_args[0]);
+			initial_args.iter().map(|arg| replace_bytes(arg, &os_bytes_lossy(replace_str), &replacement)).collect()
 		} else {
 			// don't do any replacement
 			initial_args
@@ -463,13 +471,15 @@ impl CommandBuilder<'_> {
 				.collect()
 		};
 
-		let mut line = entry_point.to_string_lossy().into_owned();
+		// The words' bytes, as they run.
+		let mut line = os_bytes_lossy(entry_point).into_owned();
 		for arg in &final_args {
-			line.push(' ');
-			line.push_str(&arg.to_string_lossy());
+			line.push(b' ');
+			line.extend_from_slice(&os_bytes_lossy(arg));
 		}
 		if self.options.interactive {
-			let _ = write!(host.stderr, "{line} ?...");
+			line.extend_from_slice(b" ?...");
+			let _ = host.stderr.write_all(&line);
 			let _ = host.stderr.flush();
 			let mut response = Vec::new();
 			let mut byte = [0_u8; 1];
@@ -484,12 +494,29 @@ impl CommandBuilder<'_> {
 			}
 		} else if self.options.verbose {
 			// GNU-style `-t`: echo the command line about to run on stderr.
-			let _ = writeln!(host.stderr, "{line}");
+			line.push(b'\n');
+			let _ = host.stderr.write_all(&line);
 		}
 
 		let argv = std::iter::once(entry_point.to_owned()).chain(final_args).collect();
 		jobs.spawn(host, argv)
 	}
+}
+
+/// `arg` with each occurrence of `from` replaced by `to`, as bytes.
+fn replace_bytes(arg: &OsStr, from: &[u8], to: &[u8]) -> OsString {
+	let arg = os_bytes_lossy(arg);
+	let mut out = Vec::with_capacity(arg.len());
+	let mut rest = &arg[..];
+	while !from.is_empty()
+		&& let Some(at) = memchr::memmem::find(rest, from)
+	{
+		out.extend_from_slice(&rest[..at]);
+		out.extend_from_slice(to);
+		rest = &rest[at + from.len()..];
+	}
+	out.extend_from_slice(rest);
+	os_string(&out)
 }
 
 enum InputSource {
@@ -599,7 +626,7 @@ impl ArgumentReader for WhitespaceDelimitedArgumentReader {
 		}
 
 		Ok(Some(Argument {
-			arg:  String::from_utf8_lossy_owned(result).into(),
+			arg:  os_string(&result),
 			kind: if terminated_by_newline {
 				ArgumentKind::HardTerminated
 			} else {
@@ -654,7 +681,7 @@ impl ArgumentReader for ByteDelimitedArgumentReader {
 				continue;
 			}
 			return Ok(Some(Argument {
-				arg:  String::from_utf8_lossy_owned(result).into(),
+				arg:  os_string(&result),
 				kind: ArgumentKind::HardTerminated,
 			}));
 		}
@@ -842,7 +869,7 @@ fn normalize_options<'a>(
 	host: &mut Host,
 	options: &'a Options,
 	matches: &'a ArgMatches,
-) -> (Option<usize>, Option<usize>, &'a Option<String>, Option<u8>) {
+) -> (Option<usize>, Option<usize>, &'a Option<OsString>, Option<u8>) {
 	let (max_args, max_lines, replace) =
 		match (options.max_args, options.max_lines, &options.replace) {
 			// These 3 options are mutually exclusive.
@@ -919,7 +946,8 @@ fn app() -> clap::Command {
 			Arg::new(options::ARG_FILE)
 				.short('a')
 				.long(options::ARG_FILE)
-				.help("Read arguments from the given file instead of stdin"),
+				.help("Read arguments from the given file instead of stdin")
+				.value_parser(clap::value_parser!(PathBuf)),
 		)
 		.arg(
 			Arg::new(options::DELIMITER)
@@ -1006,7 +1034,7 @@ fn app() -> clap::Command {
 				.short('i')
 				.num_args(0..=1)
 				.require_equals(true)
-				.value_parser(clap::value_parser!(String))
+				.value_parser(clap::value_parser!(OsString))
 				.value_name("R")
 				.help("If R is specified, the same as -I R; otherwise, the same as -I {}"),
 		)
@@ -1021,7 +1049,7 @@ fn app() -> clap::Command {
                     (mutually exclusive with -L and -n)",
 				)
 				.overrides_with(options::REPLACE)
-				.value_parser(clap::value_parser!(String)),
+				.value_parser(clap::value_parser!(OsString)),
 		)
 }
 
@@ -1029,8 +1057,8 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 
 	let options = Options {
 		arg_file:                matches
-			.get_one::<String>(options::ARG_FILE)
-			.map(std::borrow::ToOwned::to_owned),
+			.get_one::<PathBuf>(options::ARG_FILE)
+			.cloned(),
 		delimiter:               matches.get_one::<u8>(options::DELIMITER).copied(),
 		interactive:             matches.get_flag(options::INTERACTIVE),
 		exit_if_pass_char_limit: matches.get_flag(options::EXIT),
@@ -1049,8 +1077,8 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 			.find_map(|&option| {
 				matches.contains_id(option).then(|| {
 					matches
-						.get_one::<String>(option)
-						.map_or_else(|| "{}".to_string(), std::borrow::ToOwned::to_owned)
+						.get_one::<OsString>(option)
+						.map_or_else(|| OsString::from("{}"), std::borrow::ToOwned::to_owned)
 				})
 			}),
 		verbose:                 matches.get_flag(options::VERBOSE),
@@ -1092,12 +1120,12 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 	let args: Box<dyn ArgumentReader> = match (&options.arg_file, delimiter) {
 		(Some(path), Some(delimiter)) => {
 			let file = host.fs().open(host.resolve(path))
-				.map_err(|e| format!("Failed to open {path}: {e}"))?;
+				.map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
 			Box::new(ByteDelimitedArgumentReader::new(file, delimiter))
 		},
 		(Some(path), None) => {
 			let file = host.fs().open(host.resolve(path))
-				.map_err(|e| format!("Failed to open {path}: {e}"))?;
+				.map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
 			Box::new(WhitespaceDelimitedArgumentReader::new(file))
 		},
 		(None, Some(delimiter)) => Box::new(ByteDelimitedArgumentReader::stdin(delimiter)),
@@ -1128,7 +1156,13 @@ impl Utility for Xargs {
 			Ok(CommandResult::Success) => 0,
 			Ok(CommandResult::Failure) => 123,
 			Err(error) => {
-				let _ = writeln!(host.stderr, "xargs: {error}");
+				let mut line = b"xargs: ".to_vec();
+				match &error {
+					XargsError::CommandExecution(command_error) => line.extend(command_error.message()),
+					error => line.extend_from_slice(error.to_string().as_bytes()),
+				}
+				line.push(b'\n');
+				let _ = host.stderr.write_all(&line);
 				if let XargsError::CommandExecution(command_error) = error {
 					match command_error {
 						CommandExecutionError::UrgentlyFailed { .. } => 124,

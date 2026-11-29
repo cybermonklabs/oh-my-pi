@@ -138,16 +138,15 @@ fn prepare(call: &ToolCall, config: &ToolConfig, waker: Waker) -> flume::Receive
 			next: Next::Git { args: call.argv[1..].to_vec(), to_stderr: false },
 		});
 	}
-	let args: Vec<String> = call.argv[1..]
-		.iter()
-		.map(|a| a.to_str_lossy().into_owned())
-		.collect();
+	// The layers read the words as text; git runs with their bytes.
+	let raw = call.argv[1..].to_vec();
+	let args: Vec<String> = raw.iter().map(|a| a.to_str_lossy().into_owned()).collect();
 	let cwd = call.cwd.to_path_lossy().into_owned();
 	let env = call.env.clone();
 	let config = config.clone();
 	let (tx, rx) = flume::bounded(1);
 	let job = move || {
-		let _ = tx.send(run_layers(layers, &args, &cwd, &env, &config));
+		let _ = tx.send(run_layers(layers, &args, raw, &cwd, &env, &config));
 		waker.wake();
 	};
 	if let Err(err) = std::thread::Builder::new().name("pi-git".into()).spawn(job) {
@@ -159,10 +158,12 @@ fn prepare(call: &ToolCall, config: &ToolConfig, waker: Waker) -> flume::Receive
 	rx
 }
 
-/// The guard, then in-process `worktree add`. Blocks on repository I/O.
+/// The guard, then in-process `worktree add`, which read `args`, the text of
+/// the words `raw`. Blocks on repository I/O.
 fn run_layers(
 	layers: GitLayers,
 	args: &[String],
+	raw: Vec<BString>,
 	cwd: &Path,
 	env: &EnvView,
 	config: &ToolConfig,
@@ -186,8 +187,11 @@ fn run_layers(
 			},
 		}
 	}
-	let plain = |out| Prepared { out, next: Next::Git { args: args_of(args), to_stderr: false } };
-	if !layers.smart_worktree || env_redirected(exported) {
+	// `worktree add` in process reads the words' text: a word that is not
+	// UTF-8 leaves the command to git, which names the worktree by its bytes.
+	let all_text = raw.iter().all(|word| word.to_str().is_ok());
+	let plain = |out| Prepared { out, next: Next::Git { args: raw, to_stderr: false } };
+	if !layers.smart_worktree || !all_text || env_redirected(exported) {
 		return plain(out);
 	}
 	let Some(request) = AddRequest::parse(args) else {

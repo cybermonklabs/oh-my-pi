@@ -415,7 +415,7 @@ fn load(host: &mut Host, script: &[u8], search: bool) -> Result<(Vec<u8>, Option
 	} else {
 		let script_path = path(script);
 		let resolved = if search && script_path.file_name() == Some(script_path.as_os_str()) {
-			let env_path = host.var("PATH").unwrap_or("");
+			let env_path = host.var_os("PATH").unwrap_or_default();
 			let mut denied = None;
 			let mut dot = false;
 			let mut found = None;
@@ -497,7 +497,7 @@ fn arguments<'a, 'b>(args: &'a [&'b [u8]], enabled: bool) -> (Vec<(PStr, PStr)>,
 fn defer(host: &mut Host, argv: &[OsString], deferrable: &mut bool) -> Option<i32> {
 	if !std::mem::take(deferrable) || host.var("OMP_PERL_FALLBACK") == Some("0") || host.is_cancelled() { return None; }
 	let name = if cfg!(windows) { "perl.exe" } else { "perl" };
-	let program = std::env::split_paths(host.var("PATH")?)
+	let program = std::env::split_paths(host.var_os("PATH")?)
 		.filter(|dir| !dir.as_os_str().is_empty())
 		.map(|dir| host.resolve(dir.join(name)))
 		.find(|candidate| host.fs().metadata(candidate).is_ok_and(|meta| meta.is_file() && (cfg!(not(unix)) || meta.mode() & 0o111 != 0)))?;
@@ -540,11 +540,12 @@ fn startup(invocation: &[OsString], args: &[&[u8]], host: &mut Host) -> Result<i
 		let _ = host.stdout.write_all(display_text(kind).as_bytes());
 		return Ok(0);
 	}
-	if options.taint == 0 && let Some(env) = host.var("PERL5OPT").filter(|s| !s.is_empty()) {
-		if env.trim_ascii_start().starts_with("-T") {
+	// The switches' bytes: `PERL5OPT=-I$'l\xff'` names the directory of that byte.
+	if options.taint == 0 && let Some(env) = host.var_os("PERL5OPT").map(|v| os_bytes_lossy(v).into_owned()).filter(|s| !s.is_empty()) {
+		if env.trim_ascii_start().starts_with(b"-T") {
 			options.taint = 1;
 		} else {
-			let parsed = options.parse(&words(env.as_bytes()).collect::<Vec<_>>(), Origin::Environment, &mut notes);
+			let parsed = options.parse(&words(&env).collect::<Vec<_>>(), Origin::Environment, &mut notes);
 			if options.unsupported && let Some(status) = defer(host, invocation, &mut deferrable) { return Ok(status); }
 			emit_notes(host, &mut notes, &mut deferrable);
 			parsed.map_err(usage)?;
@@ -604,9 +605,10 @@ fn startup(invocation: &[OsString], args: &[&[u8]], host: &mut Host) -> Result<i
 			}
 		}
 	}
-	if options.taint == 0 && let Some(lib) = host.var("PERL5LIB").or_else(|| host.var("PERLLIB")) {
+	// The directories' bytes: `PERL5LIB=$'l\xff'` names the directory of that byte.
+	if options.taint == 0 && let Some(lib) = host.var_os("PERL5LIB").or_else(|| host.var_os("PERLLIB")) {
 		let sep = if cfg!(windows) { b';' } else { b':' };
-		options.inc.extend(lib.as_bytes().split(|&b| b == sep).filter(|dir| !dir.is_empty()).map(PStr::from_bytes));
+		options.inc.extend(os_bytes_lossy(lib).split(|&b| b == sep).filter(|dir| !dir.is_empty()).map(PStr::from_bytes));
 	}
 	let source = options.compose(source);
 	let (switches, args) = arguments(args, options.switches);

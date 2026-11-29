@@ -34,7 +34,7 @@
 use std::{
 	cell::Cell,
 	collections::HashMap,
-	ffi::OsString,
+	ffi::{OsStr, OsString},
 	future::poll_fn,
 	io::{self, BufWriter, LineWriter, Read, Write},
 	panic::{AssertUnwindSafe, catch_unwind},
@@ -104,6 +104,11 @@ pub(crate) trait Utility: clap::Parser + Send + Sync + 'static {
 	/// `basename` on macOS) and the utility reports the option itself.
 	const DEFERS_TO_PATH: bool = true;
 
+	/// Whether a text argument given bytes that are not UTF-8 gets its lossy
+	/// copy. Set `false` for a tool that refuses such an argument with clap's
+	/// error, as `watchexec` does.
+	const TEXT_TAKES_LOSSY_COPY: bool = true;
+
 	/// Rewrites raw `argv` before clap parses it.
 	///
 	/// A few utilities accept syntax clap cannot model — GNU's obsolete
@@ -147,6 +152,9 @@ pub(crate) trait AsyncUtility: clap::Parser + Send + Sync + 'static {
 	/// Whether the body asks [`Host::path_is_stdout`].
 	const CHECKS_STDOUT_PATH: bool = false;
 
+	/// See [`Utility::TEXT_TAKES_LOSSY_COPY`].
+	const TEXT_TAKES_LOSSY_COPY: bool = true;
+
 	/// Rewrites raw `argv` before clap parses it; see [`Utility::rewrite_argv`].
 	fn rewrite_argv(argv: Vec<OsString>) -> Result<Vec<OsString>, String> {
 		Ok(argv)
@@ -189,6 +197,8 @@ pub(crate) struct Host {
 	name:                  String,
 	paths:                 ShellPaths,
 	env:                   HashMap<String, String>,
+	/// The bytes of each value of `env` that is not UTF-8.
+	env_bytes:             HashMap<String, OsString>,
 	cancel:                Arc<AtomicBool>,
 	exit_code:             i32,
 	stdin_is_search_input: bool,
@@ -991,10 +1001,21 @@ impl Host {
 		self.env.get(key).map(String::as_str)
 	}
 
+	/// [`Host::var`] with the value's bytes as the shell holds them:
+	/// `TMPDIR=$'\xff'` names the directory whose name is that byte.
+	pub fn var_os(&self, key: &str) -> Option<&OsStr> {
+		self.env_bytes.get(key).map(OsString::as_os_str).or_else(|| self.env.get(key).map(OsStr::new))
+	}
+
 	/// The exported shell environment, for building a child process
 	/// environment (`env_clear().envs(host.env())`).
 	pub fn env(&self) -> impl Iterator<Item = (&str, &str)> {
 		self.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+	}
+
+	/// [`Host::env`] with each value's bytes as the shell holds them.
+	pub fn env_os(&self) -> impl Iterator<Item = (&str, &OsStr)> {
+		self.env.keys().map(|name| (name.as_str(), self.var_os(name).unwrap_or_default()))
 	}
 
 	/// Whether the host has asked this invocation to stop (shell abort or
@@ -1245,13 +1266,7 @@ impl Host {
 		ChildEnv {
 			cwd:    self.paths.cwd().to_path_buf(),
 			filesystem: self.fs().clone(),
-			env:    Arc::new(
-				self
-					.env
-					.iter()
-					.map(|(k, v)| (k.clone(), v.clone()))
-					.collect(),
-			),
+			env:    Arc::new(self.env_os().map(|(k, v)| (k.to_owned(), v.to_os_string())).collect()),
 			stderr: self.stderr.dup_file(),
 		}
 	}
@@ -1466,8 +1481,9 @@ pub enum EnvChange {
 	Clear,
 	/// Remove the named variable, exported or not (`env -u`).
 	Remove(String),
-	/// Set and export the variable (`env NAME=VALUE`).
-	Set(String, String),
+	/// Set and export the variable (`env NAME=VALUE`), the value's bytes as
+	/// given.
+	Set(String, OsString),
 }
 
 impl ShellCommand {
@@ -1606,7 +1622,7 @@ impl ShellCommand {
 
 	/// Sets `name` to `value` in the command's environment (`env NAME=VALUE`).
 	/// See [`ShellCommand::env_clear`] for the scope of the change.
-	pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+	pub fn env(mut self, name: impl Into<String>, value: impl Into<OsString>) -> Self {
 		self.env.push(EnvChange::Set(name.into(), value.into()));
 		self
 	}
@@ -1938,7 +1954,7 @@ impl Destination {
 pub(crate) struct ChildEnv {
 	cwd:    PathBuf,
 	filesystem: BlockingFs,
-	env:    Arc<Vec<(String, String)>>,
+	env:    Arc<Vec<(String, OsString)>>,
 	stderr: OpenFile,
 }
 
@@ -2252,6 +2268,171 @@ pub(crate) fn os_bytes_lossy(value: &std::ffi::OsStr) -> std::borrow::Cow<'_, [u
 	}
 }
 
+/// The first character of the top block of stand-ins, U+10FF80; the other
+/// blocks lie below it, 128 characters each, down to U+F0000 (the private-use
+/// planes 16 and 15).
+const STAND_IN_TOP: u32 = 0x10_FF80;
+/// How many blocks of 128 stand-ins planes 15 and 16 hold.
+const STAND_IN_BLOCKS: usize = 0x400;
+
+/// A block of 128 private-use characters that stand for the bytes 0x80 to
+/// 0xFF where they are not part of a UTF-8 character, so that texts read
+/// with it match and render by bytes: a glob `x\xff` matches the name `x\377`
+/// and not `x\376`, as GNU's do, where their lossy copies are alike. The
+/// block is one that the texts read with it hold no real character of
+/// ([`StandIns::avoiding`]), so a real U+10FF80 stays that character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StandIns {
+	/// The block's first character; `None` when the texts hold a character
+	/// of every block, and such a byte then reads as U+FFFD.
+	base: Option<u32>,
+}
+
+impl StandIns {
+	/// The first block, from U+10FF80 down, that none of `texts` holds a
+	/// character of.
+	pub(crate) fn avoiding<'a>(texts: impl IntoIterator<Item = &'a [u8]>) -> Self {
+		let mut held = [0u64; STAND_IN_BLOCKS / 64];
+		for text in texts {
+			// Only a 4-byte form led by 0xF3 or 0xF4 lies in planes 15 and 16.
+			if !text.iter().any(|&byte| byte >= 0xF3) {
+				continue;
+			}
+			for chunk in text.utf8_chunks() {
+				for c in chunk.valid().chars() {
+					if let Some(block) = stand_in_block(c) {
+						held[block / 64] |= 1 << (block % 64);
+					}
+				}
+			}
+		}
+		let free = (0..STAND_IN_BLOCKS).find(|&block| held[block / 64] & (1 << (block % 64)) == 0);
+		Self { base: free.map(|block| STAND_IN_TOP - 0x80 * u32::try_from(block).unwrap_or(0)) }
+	}
+
+	/// `bytes` as text, each byte that is not part of a UTF-8 character as
+	/// its stand-in.
+	pub(crate) fn text(self, bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+		if let Ok(text) = std::str::from_utf8(bytes) {
+			return std::borrow::Cow::Borrowed(text);
+		}
+		let mut text = String::with_capacity(bytes.len() + 8);
+		for chunk in bytes.utf8_chunks() {
+			text.push_str(chunk.valid());
+			text.extend(chunk.invalid().iter().map(|&byte| {
+				self.base
+					.and_then(|base| char::from_u32(base + u32::from(byte & 0x7F)))
+					.unwrap_or(char::REPLACEMENT_CHARACTER)
+			}));
+		}
+		std::borrow::Cow::Owned(text)
+	}
+
+	/// The byte that `c` stands in for, if it is a stand-in.
+	pub(crate) fn byte(self, c: char) -> Option<u8> {
+		let offset = u32::from(c).checked_sub(self.base?)?;
+		u8::try_from(offset).ok().filter(|&offset| offset < 0x80).map(|offset| 0x80 | offset)
+	}
+
+	/// Whether `text` holds a stand-in.
+	pub(crate) fn held_by(self, text: &str) -> bool {
+		text.chars().any(|c| self.byte(c).is_some())
+	}
+
+	/// `text` with each stand-in written as the byte it stands for: what a
+	/// format read with this block renders, written back.
+	pub(crate) fn restore(self, text: &[u8]) -> Vec<u8> {
+		let mut out = Vec::with_capacity(text.len());
+		for chunk in text.utf8_chunks() {
+			for c in chunk.valid().chars() {
+				match self.byte(c) {
+					Some(byte) => out.push(byte),
+					None => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+				}
+			}
+			out.extend_from_slice(chunk.invalid());
+		}
+		out
+	}
+
+	/// Whether `bytes` hold a real character of this block, so that they
+	/// cannot be read with it.
+	pub(crate) fn clashes(self, bytes: &[u8]) -> bool {
+		let Some(base) = self.base else { return false };
+		bytes.iter().any(|&byte| byte >= 0xF3)
+			&& bytes
+				.utf8_chunks()
+				.any(|chunk| chunk.valid().chars().any(|c| (base..base + 0x80).contains(&u32::from(c))))
+	}
+}
+
+/// The index of the block of stand-ins that `c` lies in, from the top.
+fn stand_in_block(c: char) -> Option<usize> {
+	let c = u32::from(c);
+	let lowest = STAND_IN_TOP - 0x80 * (u32::try_from(STAND_IN_BLOCKS).unwrap_or(0) - 1);
+	(c >= lowest).then(|| usize::try_from((STAND_IN_TOP + 0x7F - c) / 0x80).unwrap_or(0))
+}
+
+/// Patterns given as bytes (globs), each compiled over its text read with
+/// one block of [`StandIns`] that they hold no character of. A name is read
+/// with the same block; a name that holds a character of that block is
+/// matched against the patterns compiled again for a block that neither
+/// holds, so a stand-in only ever meets a stand-in.
+#[derive(Clone)]
+pub(crate) struct BytePatterns<P> {
+	patterns:  Vec<Vec<u8>>,
+	stand_ins: StandIns,
+	compiled:  Vec<P>,
+	compile:   fn(&str) -> P,
+}
+
+impl<P> BytePatterns<P> {
+	/// No patterns yet; `compile` builds one from its text.
+	pub(crate) fn new(compile: fn(&str) -> P) -> Self {
+		Self { patterns: Vec::new(), stand_ins: StandIns::avoiding([]), compiled: Vec::new(), compile }
+	}
+
+	/// Adds the pattern `bytes`, compiling all of them again for another
+	/// block when it holds a character of theirs.
+	pub(crate) fn push(&mut self, bytes: &[u8]) {
+		self.patterns.push(bytes.to_vec());
+		if self.stand_ins.clashes(bytes) {
+			self.stand_ins = StandIns::avoiding(self.patterns.iter().map(Vec::as_slice));
+			self.compiled = self.patterns.iter().map(|pattern| (self.compile)(&self.stand_ins.text(pattern))).collect();
+		} else {
+			self.compiled.push((self.compile)(&self.stand_ins.text(bytes)));
+		}
+	}
+
+	pub(crate) fn is_empty(&self) -> bool {
+		self.patterns.is_empty()
+	}
+
+	/// The block a pattern added now would be read with.
+	pub(crate) const fn stand_ins(&self) -> StandIns {
+		self.stand_ins
+	}
+
+	/// `with` given the compiled patterns, in the order added, and the text of
+	/// `name`, both read with one block.
+	pub(crate) fn with_name<R>(&self, name: &[u8], with: impl FnOnce(&[P], &str) -> R) -> R {
+		if !self.stand_ins.clashes(name) {
+			return with(&self.compiled, &self.stand_ins.text(name));
+		}
+		let stand_ins = StandIns::avoiding(self.patterns.iter().map(Vec::as_slice).chain([name]));
+		let compiled: Vec<P> = self.patterns.iter().map(|pattern| (self.compile)(&stand_ins.text(pattern))).collect();
+		with(&compiled, &stand_ins.text(name))
+	}
+}
+
+/// `bytes` as an `OsString`: the same bytes on Unix, a lossy copy only where
+/// the platform's strings cannot hold them (Windows, for bytes that are not
+/// UTF-8).
+pub(crate) fn os_string(bytes: &[u8]) -> std::ffi::OsString {
+	uucore::os_string_from_vec(bytes.to_vec())
+		.unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned().into())
+}
+
 /// What the shared adapter needs to know about a utility, whichever trait it
 /// implements.
 #[derive(Clone, Copy)]
@@ -2264,6 +2445,7 @@ struct Spec {
 	/// Whether the body is async, so its output is memory-backed (see
 	/// [`AsyncOut`]).
 	async_io:           bool,
+	lossy_text:         bool,
 	rewrite_argv:       fn(Vec<OsString>) -> Result<Vec<OsString>, String>,
 }
 
@@ -2276,6 +2458,7 @@ impl Spec {
 			checks_stdout_path: U::CHECKS_STDOUT_PATH,
 			owns_cancellation:  U::OWNS_CANCELLATION,
 			async_io:           false,
+			lossy_text:         U::TEXT_TAKES_LOSSY_COPY,
 			rewrite_argv:       U::rewrite_argv,
 		}
 	}
@@ -2288,6 +2471,7 @@ impl Spec {
 			checks_stdout_path: U::CHECKS_STDOUT_PATH,
 			owns_cancellation:  false,
 			async_io:           true,
+			lossy_text:         U::TEXT_TAKES_LOSSY_COPY,
 			rewrite_argv:       U::rewrite_argv,
 		}
 	}
@@ -2301,10 +2485,16 @@ pub struct Invocation {
 	/// The name the extra was invoked as: selects the extra and names it in
 	/// diagnostics (`sg` runs `ast-grep` and still says `sg`).
 	pub name:           String,
-	/// The arguments, `argv[0]` included.
-	pub argv:           Vec<String>,
-	/// The exported environment.
+	/// The arguments, `argv[0]` included, as the shell holds them: on Unix
+	/// any bytes, not only UTF-8. A parser that takes an argument as
+	/// `OsString` gets its bytes; one that reads it as text, a lossy copy.
+	pub argv:           Vec<OsString>,
+	/// The exported environment, each value that is not UTF-8 as its lossy
+	/// copy.
 	pub env:            HashMap<String, String>,
+	/// The bytes of each value of [`Invocation::env`] that is not UTF-8, by
+	/// name: `TMPDIR=$'\xff'` is `"\u{FFFD}"` there and the byte here.
+	pub env_bytes:      HashMap<String, OsString>,
 	/// The shell's working directory, which relative paths resolve against.
 	pub cwd:            PathBuf,
 	/// Descriptors 0, 1, and 2; [`Fd::Closed`] reads as end of input and
@@ -2337,10 +2527,19 @@ impl Invocation {
 	/// environment, closed stdio, no cancellation, and no command runner.
 	#[must_use]
 	pub fn new(argv: Vec<String>, cwd: PathBuf, fs: omp_vfs::Fs) -> Self {
+		Self::with_os_args(argv.into_iter().map(OsString::from).collect(), cwd, fs)
+	}
+
+	/// An invocation of `argv` as [`Invocation::new`] makes one, with each
+	/// argument the bytes the shell holds: `cat $'\xff'` opens the file whose
+	/// name is that byte, not one named U+FFFD.
+	#[must_use]
+	pub fn with_os_args(argv: Vec<OsString>, cwd: PathBuf, fs: omp_vfs::Fs) -> Self {
 		Self {
-			name: argv.first().cloned().unwrap_or_default(),
+			name: argv.first().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
 			argv,
 			env: HashMap::new(),
+			env_bytes: HashMap::new(),
 			cwd,
 			stdio: [Fd::Closed, Fd::Closed, Fd::Closed],
 			fds: Vec::new(),
@@ -2360,6 +2559,7 @@ impl Invocation {
 			name,
 			argv,
 			env,
+			env_bytes,
 			cwd,
 			stdio,
 			fds,
@@ -2374,6 +2574,7 @@ impl Invocation {
 			name: if name.is_empty() { default_name.to_string() } else { name },
 			argv,
 			env,
+			env_bytes,
 			cwd,
 			stdio: stdio.map(OpenFile::from_fd),
 			fds: fds
@@ -2394,8 +2595,9 @@ impl Invocation {
 /// closed one.
 pub(crate) struct Opened {
 	pub name:           String,
-	pub argv:           Vec<String>,
+	pub argv:           Vec<OsString>,
 	pub env:            HashMap<String, String>,
+	pub env_bytes:      HashMap<String, OsString>,
 	pub cwd:            PathBuf,
 	pub stdio:          [Option<OpenFile>; 3],
 	pub fds:            Vec<(i32, OpenFile)>,
@@ -2485,18 +2687,22 @@ struct Prepared<P> {
 /// failure).
 fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepared<P>, i32> {
 	let mut invocation = invocation.open(spec.name);
-	let argv: Vec<OsString> = std::mem::take(&mut invocation.argv).into_iter().map(OsString::from).collect();
+	let argv = std::mem::take(&mut invocation.argv);
 	let [_, stdout, stderr] = &invocation.stdio;
 
-	let argv = match (spec.rewrite_argv)(argv) {
-		Ok(argv) => argv,
-		Err(message) => {
-			write_to(stderr.as_ref(), format_args!("{}: {message}\n", spec.name));
-			return Err(spec.usage_error.into());
-		},
-	};
-
-	let parsed = match P::try_parse_from(&argv) {
+	let words = (spec.rewrite_argv)(argv).map_err(|message| {
+		write_to(stderr.as_ref(), format_args!("{}: {message}\n", spec.name));
+		i32::from(spec.usage_error)
+	})?;
+	// A parser that takes an argument as `OsString` gets its bytes (`cat
+	// $'\xff'` opens the file of that name). clap fills no text argument from
+	// bytes that are not UTF-8: such an argument gets its lossy copy, and every
+	// other keeps its bytes, unless the tool refuses it as clap does.
+	let mut parsed = P::try_parse_from(&words);
+	if spec.lossy_text && refuses_bytes(&parsed) {
+		parsed = parse_text_lossy::<P>(words);
+	}
+	let parsed = match parsed {
 		Ok(parsed) => parsed,
 		Err(err) => {
 			// clap reports `--help` and `--version` as errors; those belong on
@@ -2521,6 +2727,36 @@ fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepar
 		(runner, requests)
 	});
 	Ok(Prepared { parsed, host, commands, cancel, cancel_flag, _cancel_on_drop: cancel_on_drop })
+}
+
+/// Whether clap refused `parsed` for a text argument that is not UTF-8.
+fn refuses_bytes<P>(parsed: &Result<P, clap::Error>) -> bool {
+	parsed.as_ref().is_err_and(|err| err.kind() == clap::error::ErrorKind::InvalidUtf8)
+}
+
+/// Parses `words`, each word that clap reads as text and that is not UTF-8
+/// replaced by its lossy copy, every other word keeping its bytes:
+/// `comm --output-delimiter=$'\xff' a$'\xff' b` writes the delimiter U+FFFD
+/// and still opens `a\377`. clap parses from left to right and refuses the
+/// first such word it meets, so the shortest prefix of `words` that it refuses
+/// ends with that word.
+fn parse_text_lossy<P: clap::Parser>(mut words: Vec<OsString>) -> Result<P, clap::Error> {
+	loop {
+		let parsed = P::try_parse_from(&words);
+		if !refuses_bytes(&parsed) {
+			return parsed;
+		}
+		let refused = (1..words.len())
+			.filter(|&at| words[at].to_str().is_none())
+			.find(|&at| refuses_bytes(&P::try_parse_from(&words[..=at])));
+		match refused {
+			Some(at) => words[at] = OsString::from(words[at].to_string_lossy().into_owned()),
+			// No prefix is refused alone: the lossy copy of every word.
+			None => {
+				return P::try_parse_from(words.iter().map(|word| OsString::from(word.to_string_lossy().into_owned())));
+			},
+		}
+	}
 }
 
 /// Awaits `body` (`None` when its task failed) while serving the utility's
@@ -2709,6 +2945,7 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 	let Opened {
 		name: invoked,
 		env,
+		env_bytes,
 		stdio: [stdin, stdout, stderr_file],
 		cancel: token,
 		reported_error,
@@ -2811,6 +3048,7 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 		name: invoked,
 		paths,
 		env,
+		env_bytes,
 		cancel,
 		exit_code: 0,
 		stdin_is_search_input,
@@ -2902,12 +3140,15 @@ pub(crate) struct ProcContext {
 	stdout:           Option<AsyncOut>,
 	stderr:           Option<AsyncOut>,
 	sigpipe:          Arc<Sigpipe>,
+	/// The arguments after the name, as the shell holds them (the parser
+	/// reads their lossy copies).
+	args:             Vec<OsString>,
 }
 
 impl ProcContext {
-	/// Takes over an invocation; `with_paths` also captures the path resolver
-	/// ([`Process::USES_PATHS`]).
-	fn from_invocation(invocation: Opened, with_paths: bool) -> Self {
+	/// Takes over an invocation whose arguments after the name are `args`;
+	/// `with_paths` also captures the path resolver ([`Process::USES_PATHS`]).
+	fn from_invocation(invocation: Opened, args: Vec<OsString>, with_paths: bool) -> Self {
 		let (paths, vfs) = if with_paths {
 			let paths = invocation.paths();
 			let vfs = paths.fs().to_async();
@@ -2950,7 +3191,15 @@ impl ProcContext {
 			stdout,
 			stderr,
 			sigpipe,
+			args,
 		}
+	}
+
+	/// The arguments after the name, as the shell holds them: on Unix any
+	/// bytes, where the parser read their lossy copies (`lsof $'\xff'` names
+	/// the file whose name is that byte).
+	pub fn args(&self) -> &[OsString] {
+		&self.args
 	}
 
 	/// Standard output, buffered in memory until [`ProcContext::flush_output`];
@@ -3063,8 +3312,12 @@ impl Write for ProcStream {
 /// status 141 for a closed reader and 1 otherwise.
 pub(crate) async fn run_process<P: Process>(invocation: Invocation) -> i32 {
 	let mut invocation = invocation.open("");
-	let argv = P::rewrite_argv(std::mem::take(&mut invocation.argv));
-	let context = ProcContext::from_invocation(invocation, P::USES_PATHS);
+	// A process builtin's parser reads its arguments as text: a lossy copy of
+	// one that is not UTF-8, as for a text argument of a utility.
+	let given = std::mem::take(&mut invocation.argv);
+	let argv = given.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+	let argv = P::rewrite_argv(argv);
+	let context = ProcContext::from_invocation(invocation, given.into_iter().skip(1).collect(), P::USES_PATHS);
 	run_process_in::<P>(argv, &context).await
 }
 
@@ -3307,6 +3560,7 @@ mod testing {
 				name:                  name.to_string(),
 				paths:                 ShellPaths::with_cwd(cwd),
 				env:                   HashMap::new(),
+				env_bytes:             HashMap::new(),
 				cancel,
 				exit_code:             0,
 				stdin_is_search_input: false,
@@ -3519,10 +3773,10 @@ mod testing {
 		(code, String::from_utf8_lossy_owned(stdout), String::from_utf8_lossy_owned(stderr))
 	}
 
-	/// [`run_extra`] with raw byte streams: `stdin` in, stdout and stderr out
-	/// unconverted.
+	/// [`run_extra`] with raw bytes: each argument as the shell holds it,
+	/// `stdin` in, stdout and stderr out unconverted.
 	pub(crate) async fn run_extra_bytes(
-		argv: &[&str],
+		argv: &[impl AsRef<std::ffi::OsStr>],
 		stdin: &[u8],
 		cwd: &std::path::Path,
 		env: &[(&str, &str)],
@@ -3533,7 +3787,7 @@ mod testing {
 	/// [`run_extra_bytes`] that `cancel` cancels, as the shell cancels a
 	/// command it kills.
 	pub(crate) async fn run_extra_cancellable(
-		argv: &[&str],
+		argv: &[impl AsRef<std::ffi::OsStr>],
 		stdin: &[u8],
 		cwd: &std::path::Path,
 		env: &[(&str, &str)],
@@ -3554,8 +3808,8 @@ mod testing {
 			output.try_clone().expect("stdout"),
 			error.try_clone().expect("stderr"),
 		);
-		let mut invocation = crate::extras::Invocation::new(
-			argv.iter().map(ToString::to_string).collect(),
+		let mut invocation = crate::extras::Invocation::with_os_args(
+			argv.iter().map(|arg| arg.as_ref().to_os_string()).collect(),
 			cwd.to_path_buf(),
 			omp_vfs::Fs::native(),
 		);
@@ -3676,7 +3930,7 @@ mod testing {
 							runner.env.remove(name);
 						},
 						EnvChange::Set(name, value) => {
-							runner.env.insert(name.clone(), value.clone());
+							runner.env.insert(name.clone(), value.to_string_lossy().into_owned());
 						},
 					}
 				}

@@ -18,7 +18,7 @@ use uucore::{
 	format::{Format, num_format, num_format::FloatVariant},
 };
 
-use crate::host::{Host, Utility, format_usage, matches_parser};
+use crate::host::{Host, Utility, format_usage, matches_parser, os_bytes_lossy};
 
 mod number {
 use num_traits::Zero;
@@ -475,7 +475,7 @@ struct SeqOptions<'a> {
 	separator:   OsString,
 	terminator:  OsString,
 	equal_width: bool,
-	format:      Option<&'a str>,
+	format:      Option<&'a OsStr>,
 }
 
 /// A range of floats.
@@ -565,7 +565,7 @@ fn seq_main(matches: &ArgMatches, host: &mut Host) -> Result<(), Box<dyn Error>>
 			.cloned()
 			.unwrap_or_else(|| OsString::from("\n")),
 		equal_width: matches.get_flag(OPT_EQUAL_WIDTH),
-		format:      matches.get_one::<String>(OPT_FORMAT).map(String::as_str),
+		format:      matches.get_one::<OsString>(OPT_FORMAT).map(OsString::as_os_str),
 	};
 
 	if options.equal_width && options.format.is_some() {
@@ -605,7 +605,8 @@ fn seq_main(matches: &ArgMatches, host: &mut Host) -> Result<(), Box<dyn Error>>
 	// If a format was passed on the command line, use that.
 	// If not, use some default format based on parameters precision.
 	let (format, padding, fast_allowed) = if let Some(str) = options.format {
-		(Format::<num_format::Float, &ExtendedBigDecimal>::parse(str)?, 0, false)
+		// The format's bytes, written as they are around its directive.
+		(Format::<num_format::Float, &ExtendedBigDecimal>::parse(&*os_bytes_lossy(str))?, 0, false)
 	} else {
 		let precision = select_precision(&first, &increment, &last);
 
@@ -688,6 +689,7 @@ fn uu_app() -> Command {
 			Arg::new(OPT_FORMAT)
 				.short('f')
 				.long(OPT_FORMAT)
+				.value_parser(clap::value_parser!(OsString))
 				.help("use printf style floating-point FORMAT"),
 		)
 		.arg(

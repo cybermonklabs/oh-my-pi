@@ -212,7 +212,7 @@ fn configuration(request: &Request, host: &Host) -> Retained<NSWorkspaceOpenConf
 	configuration.setHides(request.hide);
 	configuration.setCreatesNewApplicationInstance(request.new_instance);
 	if !request.args.is_empty() {
-		let arguments: Vec<_> = request.args.iter().map(|arg| NSString::from_str(arg)).collect();
+		let arguments: Vec<_> = request.args.iter().map(|arg| NSString::from_str(&arg.to_string_lossy())).collect();
 		configuration.setArguments(&NSArray::from_retained_slice(&arguments));
 	}
 	let mut environment: HashMap<&str, &str> = host.env().collect();

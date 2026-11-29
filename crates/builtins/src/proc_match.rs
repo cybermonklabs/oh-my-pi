@@ -13,13 +13,14 @@
 
 use std::{
 	collections::{HashMap, HashSet},
+	ffi::OsString,
 	future::Future,
 	io::{self, Write},
 	time::Duration,
 };
 
 use crate::{
-	host::{INTERRUPTED_EXIT_CODE, ProcContext, ShellPaths},
+	host::{INTERRUPTED_EXIT_CODE, ProcContext, ShellPaths, os_bytes_lossy, os_string},
 	proc_select::{parse_group_list, parse_i32_list, parse_terminal_list, parse_user_list},
 	proc_snapshot,
 	stdio::Source,
@@ -50,7 +51,8 @@ struct ProcMatchOptions {
 	real_groups:       Vec<u32>,
 	terminals:         Vec<Option<u64>>,
 	pids:              Vec<i32>,
-	pid_files:         Vec<String>,
+	/// `-F`'s files, each named by the bytes of its argument.
+	pid_files:         Vec<OsString>,
 	explicit_pid:      bool,
 	require_lock:      bool,
 	older:             Option<Duration>,
@@ -61,7 +63,8 @@ struct ProcMatchOptions {
 	list_name:         bool,
 	list_full:         bool,
 	quiet:             bool,
-	delimiter:         String,
+	/// `-d`'s delimiter, as its bytes.
+	delimiter:         Vec<u8>,
 	signal:            i32,
 	queue:             Option<i32>,
 	echo:              bool,
@@ -142,7 +145,16 @@ pub(crate) fn run<'a>(
 							};
 							output.push(line);
 						}
-						writeln!(context.stdout(), "{}", output.join(&options.delimiter))?;
+						// The items between the delimiter's bytes, as procps writes them.
+						let mut bytes = Vec::new();
+						for (at, item) in output.iter().enumerate() {
+							if at > 0 {
+								bytes.extend_from_slice(&options.delimiter);
+							}
+							bytes.extend_from_slice(item.as_bytes());
+						}
+						bytes.push(b'\n');
+						context.stdout().write_all(&bytes)?;
 					}
 				},
 				ProcMatchMode::Kill => {
@@ -513,7 +525,7 @@ async fn parse_proc_match(
 	context: &ProcContext,
 	stdin: &mut ProcStdin,
 ) -> std::result::Result<ParseProcResult, (u8, String)> {
-	let mut options = match parse_proc_match_args(mode, argv, context.paths())? {
+	let mut options = match parse_proc_match_args(mode, argv, context.args(), context.paths())? {
 		ParseProcResult::Options(options) => *options,
 		other => return Ok(other),
 	};
@@ -531,13 +543,22 @@ async fn parse_proc_match(
 	Ok(ParseProcResult::Options(Box::new(options)))
 }
 
+/// `raw` holds the bytes of the words `argv` reads as text; a `-F` value
+/// takes its bytes from there when the two line up.
 fn parse_proc_match_args(
 	mode: ProcMatchMode,
 	argv: &[String],
+	raw: &[OsString],
 	paths: &ShellPaths,
 ) -> std::result::Result<ParseProcResult, (u8, String)> {
+	let aligned = raw.len() == argv.len() && raw.iter().zip(argv).all(|(raw, text)| raw.to_string_lossy() == *text);
+	// The bytes of word `index` from `skip` on, or of `text` when the words do not line up.
+	let value_bytes = |index: usize, skip: usize, text: &str| match raw.get(index).filter(|_| aligned) {
+		Some(word) => os_string(os_bytes_lossy(word).get(skip..).unwrap_or_default()),
+		None => OsString::from(text),
+	};
 	let mut options =
-		ProcMatchOptions { delimiter: "\n".to_string(), signal: 15, ..Default::default() };
+		ProcMatchOptions { delimiter: b"\n".to_vec(), signal: 15, ..Default::default() };
 	let mut index = 0;
 	let mut options_done = false;
 	while index < argv.len() {
@@ -608,9 +629,11 @@ fn parse_proc_match_args(
 				"--uid" => parse_user_list(value.unwrap_or_default(), &mut options.real_users)?,
 				"--group" => parse_group_list(value.unwrap_or_default(), &mut options.real_groups)?,
 				"--terminal" => parse_terminal_list(value.unwrap_or_default(), &mut options.terminals, paths)?,
-				"--pidfile" => options
-					.pid_files
-					.push(value.unwrap_or_default().to_string()),
+				"--pidfile" => options.pid_files.push(match inline_value {
+					// The bytes after `--pidfile=`.
+					Some(value) => value_bytes(index, "--pidfile=".len(), value),
+					None => value_bytes(index, 0, value.unwrap_or_default()),
+				}),
 				"--pid" => {
 					options.explicit_pid = true;
 					parse_i32_list(value.unwrap_or_default(), &mut options.pids)?;
@@ -629,7 +652,13 @@ fn parse_proc_match_args(
 				"--list-name" => options.list_name = true,
 				"--list-full" => options.list_full = true,
 				"--quiet" => options.quiet = true,
-				"--delimiter" => options.delimiter = value.unwrap_or_default().to_string(),
+				"--delimiter" => {
+					options.delimiter = match inline_value {
+						Some(value) => value_bytes(index, "--delimiter=".len(), value),
+						None => value_bytes(index, 0, value.unwrap_or_default()),
+					}
+					.into_encoded_bytes();
+				},
 				"--signal" if mode == ProcMatchMode::Kill => {
 					options.signal = signal_number(value.unwrap_or_default())
 						.ok_or_else(|| (2, "invalid signal".to_string()))?;
@@ -663,9 +692,11 @@ fn parse_proc_match_args(
 						'P' | 'g' | 's' | 'u' | 'U' | 'G' | 't' | 'F' | 'p' | 'O' | 'r' | 'd'
 					) || (option == 'q' && mode == ProcMatchMode::Kill && cfg!(target_os = "linux"));
 				let owned_value;
+				let mut owned_value_at = None;
 				let value = if takes_value {
 					if short_index + 1 < chars.len() {
 						owned_value = chars[short_index + 1..].iter().collect::<String>();
+						owned_value_at = Some(1 + short_index + 1);
 						short_index = chars.len();
 						owned_value.as_str()
 					} else {
@@ -695,7 +726,9 @@ fn parse_proc_match_args(
 					'U' => parse_user_list(value, &mut options.real_users)?,
 					'G' => parse_group_list(value, &mut options.real_groups)?,
 					't' => parse_terminal_list(value, &mut options.terminals, paths)?,
-					'F' => options.pid_files.push(value.to_string()),
+					// The option letters before an attached value are ASCII, so its
+					// bytes start after them.
+					'F' => options.pid_files.push(value_bytes(index, owned_value_at.unwrap_or(0), value)),
 					'L' => options.require_lock = true,
 					'p' => {
 						options.explicit_pid = true;
@@ -731,7 +764,7 @@ fn parse_proc_match_args(
 						options.quiet = true;
 					},
 					'q' => return Err((2, "unrecognized option '-q'".to_string())),
-					'd' => options.delimiter = value.to_string(),
+					'd' => options.delimiter = value_bytes(index, owned_value_at.unwrap_or(0), value).into_encoded_bytes(),
 					'e' if mode != ProcMatchMode::Grep => options.echo = true,
 					'I' if mode == ProcMatchMode::Kill && cfg!(target_os = "macos") => {
 						options.interactive = true;
@@ -782,6 +815,7 @@ async fn resolve_pid_files(
 	let fs = context.vfs();
 	let files = std::mem::take(&mut options.pid_files);
 	for file in &files {
+		let shown = file.to_string_lossy();
 		let contents = if file == "-" {
 			if options.require_lock {
 				return Err((2, "-L cannot be used with '-F -'".to_string()));
@@ -794,20 +828,20 @@ async fn resolve_pid_files(
 			let pidfile = fs
 				.open(paths.resolve(file))
 				.await
-				.map_err(|err| (3, format!("cannot read pidfile '{file}': {err}")))?;
+				.map_err(|err| (3, format!("cannot read pidfile '{shown}': {err}")))?;
 			if options.require_lock
 				&& !pidfile
 					.is_locked_async()
 					.await
-					.map_err(|err| (3, format!("cannot inspect pidfile '{file}': {err}")))?
+					.map_err(|err| (3, format!("cannot inspect pidfile '{shown}': {err}")))?
 			{
-				return Err((3, format!("pidfile '{file}' is not locked")));
+				return Err((3, format!("pidfile '{shown}' is not locked")));
 			}
 			let mut contents = String::new();
 			pidfile
 				.read_to_string_async(&mut contents)
 				.await
-				.map_err(|err| (3, format!("cannot read pidfile '{file}': {err}")))?;
+				.map_err(|err| (3, format!("cannot read pidfile '{shown}': {err}")))?;
 			contents
 		};
 		let pid = contents
@@ -815,7 +849,7 @@ async fn resolve_pid_files(
 			.next()
 			.and_then(|value| value.parse::<i32>().ok())
 			.filter(|pid| *pid > 0)
-			.ok_or_else(|| (3, format!("invalid pidfile '{file}'")))?;
+			.ok_or_else(|| (3, format!("invalid pidfile '{shown}'")))?;
 		options.pids.push(pid);
 	}
 	Ok(())
@@ -838,7 +872,7 @@ fn validate_proc_match_options(
 		return Err((2, "-n and -o are mutually exclusive".to_string()));
 	}
 	if mode != ProcMatchMode::Grep
-		&& (options.list_name || options.list_full || options.delimiter != "\n")
+		&& (options.list_name || options.list_full || options.delimiter != b"\n")
 	{
 		return Err((2, "unsupported output-format option for this command".to_string()));
 	}

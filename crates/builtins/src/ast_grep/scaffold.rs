@@ -5,6 +5,7 @@
 //! non-terminal error instead of opening one.
 
 use std::{
+	ffi::{OsStr, OsString},
 	io::Write as _,
 	path::{Path, PathBuf},
 };
@@ -24,9 +25,9 @@ pub(super) struct New {
 	#[command(subcommand)]
 	entity: Option<Entity>,
 
-	/// The id of the item to create.
+	/// The id of the item to create; its file is named by the bytes.
 	#[arg(value_name = "NAME", global = true)]
-	name: Option<String>,
+	name: Option<OsString>,
 
 	/// The language of the item to create.
 	#[arg(short, long, global = true, value_parser = parse_lang)]
@@ -54,7 +55,7 @@ enum Entity {
 }
 
 /// Runs `ast-grep new`; returns its exit status.
-pub(super) async fn execute(host: &mut Host, new: &New, config: Option<&str>) -> i32 {
+pub(super) async fn execute(host: &mut Host, new: &New, config: Option<&Path>) -> i32 {
 	let project = match load_project_setup(host, config).await {
 		Ok(project) => project,
 		Err(code) => return code,
@@ -104,7 +105,14 @@ fn confirm(host: &mut Host, new: &New) -> Result<bool, i32> {
 	if new.yes { Ok(true) } else { Err(non_terminal(host)) }
 }
 
-fn ask_name(host: &mut Host, new: &New) -> Result<String, i32> {
+/// The file of the item `name`: its bytes, then `suffix`.
+fn file_name(name: &OsStr, suffix: &str) -> OsString {
+	let mut file = name.to_os_string();
+	file.push(suffix);
+	file
+}
+
+fn ask_name(host: &mut Host, new: &New) -> Result<OsString, i32> {
 	if let Some(name) = &new.name {
 		Ok(name.clone())
 	} else if new.yes {
@@ -221,7 +229,7 @@ async fn create_rule(host: &mut Host, new: &New, found: &ProjectSetup) -> i32 {
 		return non_terminal(host);
 	}
 	let rule_dir = found.root.join(&found.config.rule_dirs[0]);
-	let path = rule_dir.join(format!("{name}.yml"));
+	let path = rule_dir.join(file_name(&name, ".yml"));
 	if host.vfs().metadata(&path).await.is_ok() {
 		return file_already_exists(host, &path);
 	}
@@ -229,7 +237,7 @@ async fn create_rule(host: &mut Host, new: &New, found: &ProjectSetup) -> i32 {
 		Ok(lang) => lang,
 		Err(code) => return code,
 	};
-	if let Err(error) = host.vfs().write(&path, default_rule(&name, lang)).await {
+	if let Err(error) = host.vfs().write(&path, default_rule(&name.to_string_lossy(), lang)).await {
 		return plain_error(host, &error.to_string());
 	}
 	let _ = writeln!(host.stdout, "Created rules at {}", path.display());
@@ -252,7 +260,7 @@ invalid:
 	)
 }
 
-async fn create_test(host: &mut Host, test_configs: &Option<Vec<TestConfig>>, name: Option<String>) -> i32 {
+async fn create_test(host: &mut Host, test_configs: &Option<Vec<TestConfig>>, name: Option<OsString>) -> i32 {
 	let Some(tests) = test_configs else {
 		return no_test_dir(host);
 	};
@@ -267,11 +275,11 @@ async fn create_test(host: &mut Host, test_configs: &Option<Vec<TestConfig>>, na
 	let Some(name) = name else {
 		return non_terminal(host);
 	};
-	let path = host.resolve(tests[0].test_dir.join(format!("{name}-test.yml")));
+	let path = host.resolve(tests[0].test_dir.join(file_name(&name, "-test.yml")));
 	if host.vfs().metadata(&path).await.is_ok() {
 		return file_already_exists(host, &path);
 	}
-	if let Err(error) = host.vfs().write(&path, default_test(&name)).await {
+	if let Err(error) = host.vfs().write(&path, default_test(&name.to_string_lossy())).await {
 		return plain_error(host, &error.to_string());
 	}
 	let _ = writeln!(host.stdout, "Created test at {}", path.display());
@@ -305,7 +313,7 @@ async fn create_util(host: &mut Host, new: &New, found: &ProjectSetup) -> i32 {
 		Ok(name) => name,
 		Err(code) => return code,
 	};
-	let path = util_dir.join(format!("{name}.yml"));
+	let path = util_dir.join(file_name(&name, ".yml"));
 	if host.vfs().metadata(&path).await.is_ok() {
 		return file_already_exists(host, &path);
 	}
@@ -313,7 +321,7 @@ async fn create_util(host: &mut Host, new: &New, found: &ProjectSetup) -> i32 {
 		Ok(lang) => lang,
 		Err(code) => return code,
 	};
-	if let Err(error) = host.vfs().write(&path, default_util(&name, lang)).await {
+	if let Err(error) = host.vfs().write(&path, default_util(&name.to_string_lossy(), lang)).await {
 		return plain_error(host, &error.to_string());
 	}
 	let _ = writeln!(host.stdout, "Created util at {}", path.display());

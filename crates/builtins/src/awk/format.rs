@@ -20,8 +20,15 @@ pub(super) struct Flags {
 	pub width: usize,
 }
 
-/// Number of characters in `s`: UTF-8 lead bytes and stray bytes.
+/// Number of characters in `s`, as GNU awk counts them in a UTF-8 locale: see
+/// [`runs`].
 pub(super) fn char_count(s: &[u8]) -> usize {
+	runs(s).map(|(text, odd)| lead_count(text.as_bytes()) + usize::from(odd > 0)).sum()
+}
+
+/// Number of characters in the UTF-8 text `s`: its bytes that are not
+/// continuation bytes.
+fn lead_count(s: &[u8]) -> usize {
 	const CONTINUATIONS: xutf::UnitSet = xutf::UnitSet::from_ranges(&[0x80..=0xbf]);
 	if s.len() >= 64 {
 		s.len() - CONTINUATIONS.count::<xutf::Utf8>(s)
@@ -30,18 +37,62 @@ pub(super) fn char_count(s: &[u8]) -> usize {
 	}
 }
 
-/// Byte length of the first `chars` characters of `s`.
+/// Byte length of the first `chars` characters of `s`, counted as
+/// [`char_count`] counts them.
 pub(super) fn char_prefix(s: &[u8], chars: usize) -> usize {
 	let mut seen = 0;
-	for (index, &b) in s.iter().enumerate() {
-		if b & 0xC0 != 0x80 {
+	let mut at = 0;
+	for (text, odd) in runs(s) {
+		for (index, _) in text.char_indices() {
 			if seen == chars {
-				return index;
+				return at + index;
 			}
 			seen += 1;
 		}
+		at += text.len();
+		if odd > 0 {
+			if seen == chars {
+				return at;
+			}
+			seen += 1;
+			at += odd;
+		}
 	}
 	s.len()
+}
+
+/// The runs of `s`: each a run of UTF-8 text and the byte length of the one
+/// character after it that is not UTF-8, 0 after the last run. GNU awk reads
+/// such a character in a UTF-8 locale as one byte, or as a whole 4- to 6-byte
+/// form that is not overlong and whose value runs from U+110000 to
+/// U+7FFFFFFF: `\xf4\x90\x80\x80` is one character, `\xf0\x8f\xbf\xbf` four.
+fn runs(s: &[u8]) -> impl Iterator<Item = (&str, usize)> {
+	let mut rest = s;
+	std::iter::from_fn(move || {
+		let text = rest.utf8_chunks().next()?.valid();
+		let after = &rest[text.len()..];
+		let odd = if after.is_empty() { 0 } else { wide_len(after).unwrap_or(1) };
+		rest = &after[odd..];
+		Some((text, odd))
+	})
+}
+
+/// Length of the 4- to 6-byte form at the start of `s` that is not overlong
+/// and whose value runs from U+110000 to U+7FFFFFFF; `None` for any other
+/// start.
+fn wide_len(s: &[u8]) -> Option<usize> {
+	let (len, bits, least) = match *s.first()? {
+		0xf4..=0xf7 => (4, 0x07, 0x11_0000),
+		0xf8..=0xfb => (5, 0x03, 0x20_0000),
+		0xfc..=0xfd => (6, 0x01, 0x400_0000),
+		_ => return None,
+	};
+	let tail = s.get(1..len)?;
+	if tail.iter().any(|&byte| byte & 0xc0 != 0x80) {
+		return None;
+	}
+	let value = tail.iter().fold(u32::from(s[0] & bits), |value, &byte| value << 6 | u32::from(byte & 0x3f));
+	(value >= least).then_some(len)
 }
 
 /// Appends `sign`, `prefix` and `body` padded to the flags' width.
@@ -357,13 +408,31 @@ mod tests {
 		String::from_utf8(out).unwrap()
 	}
 
+	/// Each byte that is not part of a UTF-8 character is one character. GNU
+	/// awk 5.3.2 in C.UTF-8 measures the same strings so: `length` is 134,
+	/// `substr(s, 1, 130)` is 130 bytes, and `substr("\200a\200b", 1, 0)`
+	/// is empty.
 	#[test]
 	fn character_helpers_preserve_raw_byte_semantics() {
 		let mut bytes = vec![b'a'; 130];
 		bytes.extend_from_slice(&[0x80, 0xbf, 0xc0, 0xff]);
-		assert_eq!(char_count(&bytes), 132);
-		assert_eq!(char_prefix(&bytes, 130), 132);
-		assert_eq!(char_prefix(&[0x80, b'a', 0x80, b'b'], 0), 1);
+		assert_eq!(char_count(&bytes), 134);
+		assert_eq!(char_prefix(&bytes, 130), 130);
+		assert_eq!(char_prefix(&[0x80, b'a', 0x80, b'b'], 0), 0);
+	}
+
+	/// A 4- to 6-byte form with a value from U+110000 to U+7FFFFFFF that is
+	/// not overlong is one character, as GNU awk counts it in C.UTF-8
+	/// (5.2.1, measured): `printf '\364\220\200\200x'` has `length` 2, and
+	/// its `substr(s, 2)` is `x`. An overlong form is a character a byte.
+	#[test]
+	fn a_form_beyond_unicode_is_one_character() {
+		let forms: [(&[u8], usize); 3] =
+			[(b"\xf4\x90\x80\x80x", 4), (b"\xf8\x88\x80\x80\x80x", 5), (b"\xfc\x84\x80\x80\x80\x80x", 6)];
+		for (bytes, first) in forms {
+			assert_eq!((char_count(bytes), char_prefix(bytes, 1)), (2, first), "{bytes:x?}");
+		}
+		assert_eq!(char_count(b"\xf8\x80\x80\x80\x80x"), 6);
 	}
 
 	#[test]

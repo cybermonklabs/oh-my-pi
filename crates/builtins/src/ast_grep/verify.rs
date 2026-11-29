@@ -390,7 +390,7 @@ fn write_detail(out: &mut Vec<u8>, id: &str, status: &CaseStatus<'_>) -> Result<
 impl Test {
 	/// Runs the project's (or `--test-dir`'s) test cases; exit status 4 when
 	/// one fails or matches no rule.
-	pub(super) async fn execute(&self, host: &mut Host, config: Option<&str>) -> Result<bool, i32> {
+	pub(super) async fn execute(&self, host: &mut Host, config: Option<&Path>) -> Result<bool, i32> {
 		let Project { root, config: project, mut rules } = load_project(host, config).await?;
 		if let Some(filter) = &self.filter {
 			rules.retain(|rule| filter.is_match(&rule.id));

@@ -31,7 +31,7 @@ use super::{
 	value::{Bytes, Value, push_number},
 };
 use crate::{
-	host::{Host, RunningCommand, ShellCommand, StreamWriter, strip_errno},
+	host::{Host, RunningCommand, ShellCommand, StreamWriter, os_bytes_lossy, strip_errno},
 	openfile::Fd,
 };
 
@@ -451,8 +451,8 @@ impl<'a> Interp<'a> {
 		if let Some(environ) = prog.array_slot("ENVIRON") {
 			let vars: Vec<(Bytes, Value)> = interp
 				.host
-				.env()
-				.map(|(key, value)| (Rc::from(key.as_bytes()), Value::strnum(value.as_bytes())))
+				.env_os()
+				.map(|(key, value)| (Rc::from(key.as_bytes()), Value::strnum(&os_bytes_lossy(value))))
 				.collect();
 			interp.arrays[environ].extend(vars);
 		}

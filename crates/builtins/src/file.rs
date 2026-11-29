@@ -43,7 +43,7 @@ use self::{
 	magic::{BINTEST, Buf, Db, Limits, Matcher, NoTail, Report, TEXTTEST, TailSource},
 };
 use crate::{
-	host::{Host, Utility, matches_parser, os_bytes_lossy, strip_errno},
+	host::{Host, Utility, matches_parser, os_bytes_lossy, os_string, strip_errno},
 	time_zone::shell_time_zone,
 };
 
@@ -1128,7 +1128,9 @@ impl Scan<'_> {
 		let display = os_bytes_lossy(name);
 		if wid > 0 && !layout.brief {
 			let shown: &[u8] = if std_in { b"/dev/stdin" } else { &display };
-			let _ = out.write_all(shown);
+			// As file(1) writes a name: each byte that does not print as part of
+			// a character as `\ooo`, unless `-r`.
+			let _ = out.write_all(&printable(shown, self.opts.raw));
 			if layout.nul > 0 {
 				let _ = out.write_all(b"\0");
 			}
@@ -1169,7 +1171,7 @@ impl Scan<'_> {
 fn read_magic_files(host: &Host, list: &OsStr) -> io::Result<Vec<Vec<u8>>> {
 	let mut sources = Vec::new();
 	for entry in os_bytes_lossy(list).split(|&c| c == b':') {
-		let path = host.resolve(&*String::from_utf8_lossy(entry));
+		let path = host.resolve(os_string(entry));
 		let mut files = Vec::new();
 		if host.fs().is_dir(&path) {
 			for child in host.fs().read_dir(&path)? {
@@ -1348,8 +1350,8 @@ impl Utility for FileCli {
 				if host.is_cancelled() {
 					return 130;
 				}
-				let name = String::from_utf8_lossy(name);
-				failed |= scan.process(host, &mut out, &layout, OsStr::new(&*name), wid);
+				// The name's bytes, as `file -f` reads them.
+				failed |= scan.process(host, &mut out, &layout, &os_string(name), wid);
 			}
 		}
 
