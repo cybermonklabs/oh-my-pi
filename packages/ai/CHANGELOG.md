@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `withoutUnreplayedBlocks`, `replaysAnthropicServerTools`, `historyRewriteAt` and `latestHistoryRewriteAt` in `providers/transform-messages`: an assistant turn as its replay to the target sends it (credential-shaped tokens redacted under the active policy, and without its malformed tool calls, the native server-tool blocks the target drops, and the reasoning that the request's credential or a later history rewrite unbinds), so callers outside `transformMessages` count the blocks the request sends ([#20888](https://github.com/can1357/oh-my-pi/pull/20888) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
