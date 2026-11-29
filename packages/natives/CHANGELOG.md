@@ -19,6 +19,7 @@
 - Fixed shell `grep -z` ending `-c` counts, `-l` and `-L` file names and the `--` context separator with NUL instead of a newline, as GNU grep does ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the bash tool's built-in `xargs`, `find -exec` and `env` treating a directory as a missing command and running a script whose `#!` interpreter is missing or not executable; such a command is now refused before it runs, as `execve` refuses it ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the shell's `read -t` ignoring its timeout on input that never blocks (`read -t 0.5 x < /dev/zero`), and a cancelled command leaving such a read running ([#20795](https://github.com/can1357/oh-my-pi/pull/20795) by [@itskaism](https://github.com/itskaism))
+- Fixed the builtin `grep`, `sed` and `nl` reading a backslash before an ordinary character as an engine escape: `\d` and `\x` now match `d` and `x` in `grep`, `\A` and `\z` match `A` and `z` in `sed`, and `` \` `` and `\'` with no repetition operator after them anchor at the start and the end in `grep` and `nl`, as in GNU grep and sed
 
 ## [19.3.0] - 2026-11-28
 
