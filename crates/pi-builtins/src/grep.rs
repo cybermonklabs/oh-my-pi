@@ -7396,6 +7396,49 @@ mod tests {
 		}
 	}
 
+	/// A loop that can match the empty text (`\(a*\)*`, `\(a\?\)*`, `\(a\|\)*`)
+	/// inside a group or another repetition matches only text its turns do not
+	/// leave empty in GNU grep 3.11, so `\(\(a*\)*\)*\1b` counts `0` on `b`
+	/// and on `bb`, and the back-references to the groups of the outermost
+	/// group or repetition match nothing here. A single loop, one whose
+	/// operand cannot be empty, or one under a count (`\{2\}`, `\?`) reads the
+	/// plain way. Failure mode: the back-reference matched the empty text of
+	/// the group, so `b` matched. Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_into_nested_loops_matches_nothing_as_gnu_does() {
+		for (args, stdin, expected) in [
+			(&[&b"-c"[..], br"\(\(a*\)*\)*\1b"][..], &b"b\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(\(a*\)*\)*\1b"], b"bb\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)*\)*\1b"], b"ba\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)*\)*\1b"], b"xb\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)*\)\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)*\)\1b"], b"ab\n", (1, b"0\n")),
+			(&[b"-cE", br"((a*)*)*\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\?\)*\)*\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\?\)*\)\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\|\)*\)*\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)\+\)*\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)\{1,\}\)*\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*b*\)*\)*\1c"], b"c\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)*\)*\2b"], b"b\n", (1, b"0\n")),
+			// One loop, an operand that cannot be empty, or a count: plain.
+			(&[b"-c", br"\(a*\)*\1b"], b"b\n", (0, b"1\n")),
+			(&[b"-c", br"\(a*\)*\1b"], b"ab\n", (0, b"1\n")),
+			(&[b"-cE", br"(a*)*\1b"], b"b\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)*\)*\1b"], b"b\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\+\)*\)*\1b"], b"b\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a*\)\)*\1b"], b"b\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a*\)\{2\}\)*\1b"], b"b\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a*\)\?\)*\1b"], b"b\n", (0, b"1\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin, "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			let line = stdin.escape_ascii();
+			assert_eq!((code, out.as_slice()), expected, "grep {shown:?} on {line}: {err}");
+		}
+	}
+
 	/// In a pattern list where some patterns hold a back-reference and some
 	/// do not, `-o` prints at each place the match that starts first, of
 	/// either kind, and the longer one where both start at the same place,
