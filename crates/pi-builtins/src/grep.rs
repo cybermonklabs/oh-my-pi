@@ -6754,6 +6754,122 @@ mod tests {
 		}
 	}
 
+	/// A turn of a group under an interval with optional turns (`\{1,2\}`) that
+	/// matches the empty text, after a turn that matched, is no turn, as in GNU
+	/// grep 3.11: the groups keep the text of the turn before, so
+	/// `\(\(a\)\?\)\{1,2\}\1\2` counts `0` on `aa` (it needs `aaa`), not `1`. A
+	/// turn under a loop (`\(a*\)*\1b` counts `1` on `ab`), or of a group no
+	/// back-reference reads, is taken as before. Failure mode: the search took the
+	/// empty turn and read the group as the empty text. Each expectation is GNU
+	/// grep 3.11's, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_empty_turn_after_a_turn_of_a_group_under_an_optional_interval_is_no_turn() {
+		for (args, stdin, expected) in [
+			// A turn that matches the empty text after one that matched is no turn: the
+			// groups keep the text of the turn before.
+			(&[&b"-c"[..], br"\(\(a\)\?\)\{1,2\}\1\2"][..], &b"\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(\(a\)\?\)\{1,2\}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{1,2\}\1\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{1,2\}\1\2"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{1,2\}\1\2"], b"aab\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\{0,1\}\)\{1,2\}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\{0,1\}\)\{1,2\}\1\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(ab\)\?\)\{1,2\}\1\2"], b"abab\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(ab\)\?\)\{1,2\}\1\2"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\|b\)\?\)\{1,2\}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\|b\)\?\)\{1,2\}\1\2"], b"abb\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\|b\)\?\)\{1,2\}\1\2"], b"aabb\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{1,2\}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{1,2\}\1\2"], b"abab\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\|b\)\{1,2\}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\|b\)\{1,2\}\1\2"], b"aab\n", (1, b"0\n")),
+			(&[b"-cE", br"((a)?){1,2}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-cE", br"((a)?){1,2}\1\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-o", br"\(\(a\)\?\)\{1,2\}\1\2"], b"aa\n", (1, b"")),
+			(&[b"-o", br"\(\(a\)\?\)\{1,2\}\1\2"], b"aaa\n", (0, b"aaa\n")),
+			// A turn under a loop, or of a group no back-reference reads, or that matches
+			// text, is taken as before.
+			(&[b"-c", br"\(a\(b\)\?\)\{1,2\}\2"], b"abab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{1,2\}\2"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{1,2\}\3"], b"abab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{1,2\}\3"], b"xabab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{1,2\}\2"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a*\)*\1b"], b"ab\n", (0, b"1\n")),
+			(&[b"-o", br"\(a\|\)*\1"], b"ababab\n", (0, b"a\na\na\n")),
+			(&[b"-o", br"\(a*\)*\1b"], b"ab\n", (0, b"ab\n")),
+			(&[b"-x", br"\(a*\)*\1b"], b"ab\n", (0, b"ab\n")),
+			(&[b"-w", br"\(a*\)*\1b"], b"ab\n", (0, b"ab\n")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
+		}
+	}
+
+	/// GNU grep 3.11 tries a pattern that can match the empty text, each
+	/// back-reference matching any text, only where its first candidate starts:
+	/// at the start of the line, or where `-o` goes on. Where an empty
+	/// alternative or a `?` is cut away from such a pattern, so is the search:
+	/// `\(a\|\)\{2\}\1` counts `0` on `xaaa` and prints `aaa` twice for six `a`.
+	/// Failure mode: it matched `aaa` after the `x`. Each expectation is GNU grep
+	/// 3.11's, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_pattern_that_can_be_empty_is_tried_where_the_search_starts_only() {
+		for (args, stdin, expected) in [
+			// An interval over a group with an empty alternative or a `?`, which the search
+			// reads without the empty turn, is tried at the first start only.
+			(&[&b"-c"[..], br"\(a\|\)\{2\}\1"][..], &b"xaaa\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"aaab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"baaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"xxaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"axaaa\n", (1, b"0\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1"], b"aaaaaa\n", (0, b"aaa\naaa\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1"], b"aaabaaa\n", (0, b"aaa\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1"], b"aaaaaaa\n", (0, b"aaa\naaa\n")),
+			(&[b"-c", br"\(a\|b\|\)\{2\}\1"], b"xabb\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|b\|\)\{2\}\1"], b"abb\n", (0, b"1\n")),
+			(&[b"-o", br"\(a\|b\|\)\{2\}\1"], b"aabaab\n", (1, b"")),
+			(&[b"-o", br"\(a\|b\|\)\{2\}\1"], b"abbabb\n", (0, b"abb\nabb\n")),
+			(&[b"-c", br"\(a\?\)\{2\}\1"], b"xaaa\n", (1, b"0\n")),
+			(&[b"-o", br"\(a\?\)\{2\}\1"], b"aaaaaaa\n", (0, b"aaa\naaa\n")),
+			(&[b"-cE", br"(a|){2}\1"], b"xaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\|b\)\?\)\{2\}\1"], b"aabb\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\|b\)\?\)\{2\}\1"], b"abb\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\|b\)\?\)\{2\}\1"], b"xabb\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{0,2\}\1"], b"xaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|zz"], b"xaaa\n", (1, b"0\n")),
+			// Not at the first start only: a text that cannot be empty, an assertion at its
+			// end, a `?` around a group a back-reference names, and a letter before it.
+			(&[b"-c", br"\(a\|\)\{2\}\1b"], b"xaaab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1$"], b"xaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\1\2"], b"xaaaa\n", (0, b"1\n")),
+			(&[b"-c", br"x\(a\|\)\{2\}\1"], b"xaaa\n", (0, b"1\n")),
+			(&[b"-c", br"x\(a\|\)\{2\}\1"], b"axaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\>"], b"xaaa\n", (0, b"1\n")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
+		}
+	}
+
 	/// Under `-i` a back-reference matches the text of its group in either
 	/// case, but a character whose upper case is longer in UTF-8 than it is
 	/// (U+019B, U+023F, U+0250 and 17 more, with an upper case of three bytes
