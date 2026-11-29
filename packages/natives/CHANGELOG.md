@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed builtin `sed` substitutions to step one byte after an empty match inside a multibyte character, as GNU sed does
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
