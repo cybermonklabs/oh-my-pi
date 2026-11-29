@@ -1140,8 +1140,13 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 		stepped.map(|()| true)
 	}
 
-	/// GNU's `prtext` where a run of lines `-v` would select starts, then the
-	/// line held, and the end of GNU's buffer where what is held reaches it.
+	/// Takes one line in the mode of [`UnselectedContext`]. Where a run of
+	/// lines `-v` would select starts, it prints the trailing context the last
+	/// run left, then the group separator unless the leading context reaches
+	/// back to the last line printed, then that leading context; then it holds
+	/// the line. Once the lines held pass [`READ_CHUNK`] bytes, it prints the
+	/// trailing context due and keeps only the leading context the next run
+	/// may take.
 	fn unselected_step(
 		&mut self,
 		state: &mut UnselectedContext,
@@ -1169,8 +1174,9 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 		state.held_bytes += line.len();
 		state.held.push_back(HeldLine { bytes: line.to_vec(), line_number, offset });
 		if state.held_bytes > READ_CHUNK {
-			// Where GNU's buffer ends: the trailing context due is printed,
-			// and only the leading context the next run may take is kept.
+			// Past `READ_CHUNK` bytes held: the trailing context due is
+			// printed, and only the leading context the next run may take is
+			// kept.
 			self.print_pending(state)?;
 			let keep = self.opts.before.min(state.held.len());
 			state.after_printed &= keep == state.held.len();
