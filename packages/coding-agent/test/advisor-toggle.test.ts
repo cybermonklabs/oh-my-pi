@@ -1,20 +1,25 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import * as sessionAdvisors from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { __resetDirsFromEnvForTests, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -47,6 +52,7 @@ describe("AgentSession advisor toggle", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
 		authStorage.keys.setRuntime("openrouter", "test-key");
+		authStorage.keys.setRuntime("mock", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const replacement = getBundledModel("openai", "gpt-4o-mini");
@@ -1358,4 +1364,92 @@ describe("AgentSession advisor toggle", () => {
 		});
 		expect(subSession.getAdvisorStats().advisors.map(a => a.name)).toEqual(["Subagent Verifier", "Universal Guard"]);
 	});
+
+	it("records the main session's id on a spawn its advisor's task tool makes, so the spawn joins that tree", async () => {
+		// Regression: an advisor's tool session copies the main one's depth and names its own `-advisor` session id,
+		// so a subagent its `task` grant spawns records that id as its root and leaves the main session's subagent
+		// tree cost.
+		const mockApiSource = "test/advisor-toggle-task-spawn";
+		const home = tempDir.join("home");
+		const cwd = tempDir.join("work");
+		await fs.mkdir(home, { recursive: true });
+		await fs.mkdir(cwd, { recursive: true });
+		// The spawn discovers agent definitions under HOME: keep the user's own out.
+		const originalHome = process.env.HOME;
+		restoreEnv("HOME", home);
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		registerMockApi(mockApiSource);
+		AgentRegistry.resetGlobalForTests();
+		const mock = createMockModel({
+			// Side requests (the spawn's tiny-model label) carry no tools; the subagent's one request costs 0.5.
+			handler: context =>
+				context.tools?.length
+					? { content: ["Reported."], usage: { cost: { total: 0.5 } } }
+					: { content: ["Label"] },
+		});
+		const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+		// The SDK hands each main session's advisors this factory, which builds their tools on an advisor tool session.
+		const RealSessionAdvisors = sessionAdvisors.SessionAdvisors;
+		let advisorTools: sessionAdvisors.AdvisorToolFactory | undefined;
+		const advisorsSpy = vi.spyOn(sessionAdvisors, "SessionAdvisors").mockImplementation(function (
+			host: sessionAdvisors.SessionAdvisorsHost,
+			options: sessionAdvisors.SessionAdvisorsOptions,
+		) {
+			advisorTools = options.tools;
+			return new RealSessionAdvisors(host, options);
+		} as never);
+		let main: AgentSession | undefined;
+		try {
+			({ session: main } = await createAgentSession({
+				cwd,
+				authStorage,
+				modelRegistry,
+				model: mock,
+				settings: Settings.isolated({
+					"async.enabled": false,
+					"advisor.enabled": false,
+					"retry.enabled": false,
+					modelRoles: { default: "mock/mock-model" },
+				}),
+				sessionManager: SessionManager.create(cwd, tempDir.join("sessions")),
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: ["read"],
+			}));
+			// The spawned subagent's session builds advisors of its own.
+			advisorsSpy.mockRestore();
+			const task = advisorTools?.create(new Set(["task"])).tools.find(tool => tool.name === "task");
+			if (!task) throw new Error("Expected the advisor's task tool");
+			await task.execute("advisor-task", {
+				agent: "task",
+				name: "Advised",
+				task: "Report.",
+				solutionSpace: "One line.",
+			});
+
+			const advised = AgentRegistry.global()
+				.list()
+				.find(ref => ref.parentId === "advisor");
+			expect(advised?.history?.rootSessionId).toBe(main.sessionManager.getSessionId());
+			expect(main.getSubagentTreeSpend().cost).toBeCloseTo(0.5, 10);
+		} finally {
+			await main?.dispose();
+			await AgentLifecycleManager.global().dispose();
+			AgentLifecycleManager.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+			AgentStorage.close();
+			unregisterCustomApis(mockApiSource);
+			vi.restoreAllMocks();
+			restoreEnv("HOME", originalHome);
+		}
+	}, 60_000);
 });
