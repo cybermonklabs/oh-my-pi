@@ -2618,7 +2618,7 @@ mod tests {
 		for pattern in [r"\{1,3\}", r"^\{1,3\}"] {
 			let err = compile_regex(pattern, &ctx(), false, false, None, None)
 				.expect_err("a brace quantifier with no operand must not compile");
-			assert!(err.contains("repetition-operator operand invalid"), "{pattern}: {err}");
+			assert!(err.contains("Invalid preceding regular expression"), "{pattern}: {err}");
 		}
 	}
 
@@ -11740,7 +11740,7 @@ mod tests {
 			crate::host::run_util::<Sed>(&[r"s/^\{1,3\}/X/"], "alpha\n+added\n", "/");
 		assert_ne!(code, 0, "must not substitute: {:?}", capture.out());
 		assert!(
-			capture.err().contains("repetition-operator operand invalid"),
+			capture.err().contains("Invalid preceding regular expression"),
 			"{}",
 			capture.err()
 		);
@@ -12060,6 +12060,97 @@ mod tests {
 			(&[r"s/\1\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid back reference\n"),
 			(&[r"s/a\{2\}\1*/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid back reference\n"),
 			(&[r"s/a\1\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 14: Invalid back reference\n"),
+		];
+		let failed = sed_rows(&rows);
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
+	/// A `\{` with nothing to repeat is `Invalid preceding regular expression`
+	/// in GNU sed 4.9, at the start of a pattern, after `\(` and `\|`, and
+	/// after an anchor or a word escape, whatever follows it: `\{2\}`, `\{`,
+	/// `\<\{2\}`, `a\|\{2\}`. The builtin refused most of them in other words
+	/// (`invalid regex '\{2\}': repetition-operator operand invalid`, or
+	/// `Unmatched \{`) and read a `\{` after a word escape or `\'` as a repeat
+	/// of it. A `\{` after a `$` that is text, a `*` that is text or a group
+	/// is an interval, and under `--posix` the word escapes and `\|` are text
+	/// that it repeats: those rows pass at the commit before. The rows for
+	/// `--posix` and a word escape assert that nothing is refused, as the
+	/// builtin still reads the escape as an anchor there.
+	#[test]
+	fn a_brace_with_nothing_to_repeat_is_refused_in_gnu_words() {
+		let rows: [SedRow; 70] = [
+			(&[r"s/\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid preceding regular expression\n"),
+			(&[r"s/\{2\}*/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 12: Invalid preceding regular expression\n"),
+			(&[r"s/\<\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/\'\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/\`\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/^\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 12: Invalid preceding regular expression\n"),
+			(&[r"s/^\{2\}*/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/\(\{2\}\)/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+			(&[r"s/a\|\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 14: Invalid preceding regular expression\n"),
+			(&[r"s/\b\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/\B\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/\>\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/\{/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 8: Invalid preceding regular expression\n"),
+			(&[r"s/\{x/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 9: Invalid preceding regular expression\n"),
+			(&[r"s/\{,2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 12: Invalid preceding regular expression\n"),
+			(&[r"s/\{2,\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 12: Invalid preceding regular expression\n"),
+			(&[r"s/\{1,2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/\{0\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid preceding regular expression\n"),
+			(&[r"s/\{\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 10: Invalid preceding regular expression\n"),
+			(&[r"s/\(^\{2\}\)/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 16: Invalid preceding regular expression\n"),
+			(&[r"s/x\(\{2\}\)/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 16: Invalid preceding regular expression\n"),
+			(&[r"s/^\(\{2\}\)/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 16: Invalid preceding regular expression\n"),
+			(&[r"s/\{2\}\?/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/\{2\}\+/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/\{2\}\{3\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 16: Invalid preceding regular expression\n"),
+			(&[r"s/\{2\}\1/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/\{2\}\(a\)\2/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 18: Invalid preceding regular expression\n"),
+			(&["--posix", r"s/\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid preceding regular expression\n"),
+			(&["--posix", r"s/^\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 12: Invalid preceding regular expression\n"),
+			(&["--posix", r"s/\(\{2\}\)/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+			(&["--posix", r"s/\{/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 8: Invalid preceding regular expression\n"),
+			(&[r"s/$\{2\}/X/g"], "abc\n", 0, Some("abc\n"), ""),
+			(&[r"s/^*\{2\}/X/g"], "abc\n", 0, Some("abc\n"), ""),
+			(&[r"s/\(*\{2\}\)/X/g"], "abc\n", 0, Some("abc\n"), ""),
+			(&[r"s/*\{2\}/X/g"], "abc\n", 0, Some("abc\n"), ""),
+			(&[r"s/\*\{2\}/X/g"], "abc\n", 0, Some("abc\n"), ""),
+			(&[r"s/\.\{2\}/X/g"], "abc\n", 0, Some("abc\n"), ""),
+			(&[r"s/\(a\)\{2\}/X/g"], "abc\n", 0, Some("abc\n"), ""),
+			(&["--posix", r"s/\<\{2\}/X/g"], "abc\n", 0, None, ""),
+			(&["--posix", r"s/x\<\{2\}/X/g"], "abc\n", 0, None, ""),
+			(&["--posix", r"s/a\b\{2\}/X/g"], "abc\n", 0, None, ""),
+			(&["--posix", r"s/\<\{2\}\?/X/g"], "abc\n", 0, None, ""),
+			(&["--posix", r"s/a\(\<\{2\}\)/X/g"], "abc\n", 0, None, ""),
+			(&["--posix", r"s/\B\{2\}/X/g"], "abc\n", 0, None, ""),
+			// An interval that is invalid too: the `\{` is read first.
+			(&[r"s/a\|\{/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid preceding regular expression\n"),
+			(&[r"s/a\|\{x/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 12: Invalid preceding regular expression\n"),
+			(&[r"s/\{99999\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+			(&[r"s/\{2,1\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/\(\{x\)/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/\(\{/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 10: Invalid preceding regular expression\n"),
+			(&[r"s/^\{x/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 10: Invalid preceding regular expression\n"),
+			(&[r"s/^\{/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 9: Invalid preceding regular expression\n"),
+			(&[r"s/\<\{x/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid preceding regular expression\n"),
+			(&[r"s/\<\{/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 10: Invalid preceding regular expression\n"),
+			(&[r"s/a*\{x/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid preceding regular expression\n"),
+			(&[r"s/a*\{/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 10: Invalid preceding regular expression\n"),
+			(&[r"s/a*\{2/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid preceding regular expression\n"),
+			(&[r"s/a*\{x\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&[r"s/a*\{99999\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 17: Invalid preceding regular expression\n"),
+			(&[r"s/\{\}\1/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 12: Invalid preceding regular expression\n"),
+			(&["--posix", r"s/a*\{x/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid preceding regular expression\n"),
+			// Guards: the interval is the first fault. These pass at the commit before.
+			(&[r"s/a\{x\}*/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid content of \\{\\}\n"),
+			(&[r"s/a\{x/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 10: Unmatched \\{\n"),
+			(&[r"s/a\{2,1\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 14: Invalid content of \\{\\}\n"),
+			(&[r"s/a\{99999\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 16: Regular expression too big\n"),
+			(&[r"s/\1\{x/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid back reference\n"),
+			(&[r"s/a\{2\}*\{x/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 16: Invalid preceding regular expression\n"),
+			(&["--posix", r"s/\<\{x/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Unmatched \\{\n"),
+			(&["--posix", r"s/a\|\{/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Unmatched \\{\n"),
+			(&["--posix", r"s/a\|\{x/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 12: Unmatched \\{\n"),
 		];
 		let failed = sed_rows(&rows);
 		assert!(failed.is_empty(), "{failed:#?}");
