@@ -2162,7 +2162,9 @@ impl Backrefs {
 
 	/// Where the text `group` of `haystack` matches again at `at`: the same
 	/// bytes, or under `-i` each character in either case by the locale's
-	/// rules, where a byte that is not UTF-8 matches itself alone.
+	/// rules, where a byte that is not UTF-8 matches itself alone and a
+	/// character whose upper case is longer in UTF-8 than it is matches that
+	/// upper case, not itself.
 	fn same_text(
 		&self,
 		haystack: &[u8],
@@ -2178,7 +2180,12 @@ impl Backrefs {
 			let (ours, our_len) = self.unit(text, from)?;
 			let (theirs, their_len) = self.unit(haystack, to)?;
 			let same = match (ours, theirs) {
-				(Ok(ours), Ok(theirs)) => ours == theirs || upper(ours) == upper(theirs),
+				// GNU grep does not match a character with itself where its upper case is
+				// longer in UTF-8 than the character is (U+019B, whose upper case, U+A7DC,
+				// takes three bytes where it takes two); it still matches it with that
+				// upper case.
+				(Ok(ours), Ok(theirs)) if ours == theirs => upper(ours).len_utf8() <= ours.len_utf8(),
+				(Ok(ours), Ok(theirs)) => upper(ours) == upper(theirs),
 				(Err(ours), Err(theirs)) => ours.eq_ignore_ascii_case(&theirs),
 				_ => false,
 			};
@@ -6428,6 +6435,34 @@ mod tests {
 				(code, out.as_slice()),
 				(expected.0, expected.1.as_bytes()),
 				"LC_ALL={locale} grep {shown:?} on {stdin:?}: {err}"
+			);
+		}
+	}
+
+	/// Under `-i` a back-reference matches the text of its group in either
+	/// case, but a character whose upper case is longer in UTF-8 than it is
+	/// (U+019B, U+023F, U+0250 and 17 more, with an upper case of three bytes
+	/// where they take two) does not match itself, as GNU grep 3.11 does not
+	/// match it, and it still matches its upper case. Failure mode: `\(ƛ\)\1`
+	/// selected `ƛƛ`. Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_ignored_case_back_reference_does_not_match_a_character_with_a_longer_upper_case_with_itself() {
+		for (args, stdin, expected) in [
+			(&[&b"-ic"[..], "\\(\u{19b}\\)\\1".as_bytes()][..], "\u{19b}\u{19b}\n", (1, &b"0\n"[..])),
+			(&[b"-ic", "\\(a\u{19b}\\)\\1".as_bytes()], "a\u{19b}a\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(\u{23f}\\)\\1".as_bytes()], "\u{23f}\u{23f}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(\u{250}\\)\\1".as_bytes()], "\u{250}\u{250}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(\u{287}\\)\\1".as_bytes()], "\u{287}\u{287}\n", (1, b"0\n")),
+			// The character still matches its upper case.
+			(&[b"-ic", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{a7dc}\n", (0, b"1\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
+			assert_eq!(
+				(code, out.as_slice()),
+				expected,
+				"grep {:?} on {stdin:?}: {err}",
+				args.iter().map(|arg| String::from_utf8_lossy(arg)).collect::<Vec<_>>()
 			);
 		}
 	}
