@@ -873,7 +873,7 @@ pub(crate) fn case_as_glibc(
 				written.extend(chars.next());
 			},
 			'[' => {
-				if push_bracket_as_glibc(&mut written, &mut chars).is_none() {
+				if push_bracket_as_glibc(&mut written, &mut chars, false).is_none() {
 					return pattern;
 				}
 			},
@@ -881,6 +881,42 @@ pub(crate) fn case_as_glibc(
 				written.push('[');
 				written.push_str(CASES_OF_I);
 				written.push(']');
+			},
+			_ => written.push(c),
+		}
+	}
+	std::borrow::Cow::Owned(written)
+}
+
+/// Rewrites `pattern`, in the `regex` crate's syntax (a BRE as this module
+/// writes it, or an ERE), so that the engine's folding of case under sed's
+/// `I` reads its brackets as GNU sed does in a byte locale: there a range
+/// holds what it holds both as written and with its ends in upper case, and
+/// in a negated bracket leaves out what either holds (measured: `s/[1-z]/X/I`
+/// leaves `_`, which `[1-z]` holds and `[1-Z]` does not, `s/[a-\u]/X/I`
+/// leaves `a` and changes `u` and `U`, and `s/[^\U-u]/X/I` changes no
+/// letter). A range whose ends run backwards in upper case is written so,
+/// and refused, as `[Z-a]` is. A pattern with a bracket expression this
+/// reading does not follow is left as it is (see [`case_as_glibc`]).
+#[cfg(feature = "util.sed")]
+pub(crate) fn case_as_glibc_bytes(
+	pattern: std::borrow::Cow<'_, str>,
+) -> std::borrow::Cow<'_, str> {
+	if !pattern.contains('[') {
+		return pattern;
+	}
+	let mut written = String::with_capacity(pattern.len() + 8);
+	let mut chars = pattern.chars().peekable();
+	while let Some(c) = chars.next() {
+		match c {
+			'\\' => {
+				written.push(c);
+				written.extend(chars.next());
+			},
+			'[' => {
+				if push_bracket_as_glibc(&mut written, &mut chars, true).is_none() {
+					return pattern;
+				}
 			},
 			_ => written.push(c),
 		}
@@ -897,25 +933,37 @@ const DOTLESS_I: char = '\u{131}';
 const CASES_OF_I: &str = "Ii\u{131}";
 
 /// Appends the rest of a bracket expression whose `[` `chars` has passed, as
-/// [`case_as_glibc`] reads it; `None` where that reading does not follow it.
+/// [`case_as_glibc`] reads it, or with `both` as [`case_as_glibc_bytes`]
+/// does; `None` where that reading does not follow it.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 fn push_bracket_as_glibc(
 	written: &mut String,
 	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+	both: bool,
 ) -> Option<()> {
+	let start = written.len();
 	written.push('[');
-	if chars.next_if_eq(&'^').is_some() {
+	let negated = chars.next_if_eq(&'^').is_some();
+	if negated {
 		written.push('^');
 	}
-	// Whether the list holds one of `CASES_OF_I`, which then needs them all.
+	let body = written.len();
+	// Whether the list holds one of `CASES_OF_I`, which then needs them all
+	// in a UTF-8 locale.
 	let mut holds_i = false;
 	// A `]` first in the list is a member, as the `regex` crate reads it.
 	let mut first = true;
 	loop {
 		let c = chars.next()?;
 		if c == ']' && !first {
-			if holds_i {
+			if holds_i && !both {
 				written.push_str(CASES_OF_I);
+			}
+			// Read both ways, a list whose ranges hold nothing matches nothing.
+			if written.len() == body && !negated {
+				written.truncate(start);
+				written.push_str(r"(?:\b\B)");
+				return Some(());
 			}
 			written.push(c);
 			return Some(());
@@ -957,15 +1005,78 @@ fn push_bracket_as_glibc(
 		// A range with an end that is not ASCII stays as written: C.UTF-8
 		// refuses such an end that is a character, and a byte outside UTF-8
 		// does not fold the other end.
-		let (low, high) = if low.0.is_ascii() && high.0.is_ascii() {
+		let ascii = low.0.is_ascii() && high.0.is_ascii();
+		let (upper_low, upper_high) = if ascii {
 			((low.0.to_ascii_uppercase(), low.1), (high.0.to_ascii_uppercase(), high.1))
 		} else {
 			(low, high)
 		};
-		holds_i |= (low.0..=high.0).contains(&'I');
-		push_class_member(written, low);
+		if both && ascii && upper_low.0 <= upper_high.0 {
+			push_both_readings(written, low.0, high.0, negated);
+			continue;
+		}
+		holds_i |= (upper_low.0..=upper_high.0).contains(&'I');
+		push_class_member(written, upper_low);
 		written.push('-');
-		push_class_member(written, high);
+		push_class_member(written, upper_high);
+	}
+}
+
+/// Appends the range `from`-`to`, of ASCII ends in order once upper-cased,
+/// as [`case_as_glibc_bytes`] reads it: in a negated list the range in upper
+/// case and, where it is in order, as written; in any other list what both
+/// of those hold, a letter of either case counting as the letter.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+fn push_both_readings(written: &mut String, from: char, to: char, negated: bool) {
+	let (upper_from, upper_to) = (from.to_ascii_uppercase(), to.to_ascii_uppercase());
+	if negated {
+		push_class_range(written, upper_from, upper_to);
+		if from <= to {
+			push_class_range(written, from, to);
+		}
+		return;
+	}
+	let holds = |c: char, low: char, high: char| {
+		let range = low..=high;
+		range.contains(&c)
+			|| range.contains(&c.to_ascii_uppercase())
+			|| range.contains(&c.to_ascii_lowercase())
+	};
+	let mut run: Option<(char, char)> = None;
+	for c in '\0'..='\x7f' {
+		if holds(c, from, to) && holds(c, upper_from, upper_to) {
+			run = Some(run.map_or((c, c), |(low, _)| (low, c)));
+		} else if let Some((low, high)) = run.take() {
+			push_class_range(written, low, high);
+		}
+	}
+	if let Some((low, high)) = run {
+		push_class_range(written, low, high);
+	}
+}
+
+/// Appends the ASCII range `low`-`high` to a list in the `regex` crate's
+/// syntax, one character where they are the same.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+fn push_class_range(written: &mut String, low: char, high: char) {
+	push_class_char(written, low);
+	if high != low {
+		written.push('-');
+		push_class_char(written, high);
+	}
+}
+
+/// Appends the ASCII `c` to a list in the `regex` crate's syntax: escaped
+/// where it is punctuation, and as its `\x` escape where it is a control.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+fn push_class_char(written: &mut String, c: char) {
+	if c.is_ascii_control() {
+		let _ = write!(written, r"\x{:02X}", u32::from(c));
+	} else {
+		if c.is_ascii_punctuation() {
+			written.push('\\');
+		}
+		written.push(c);
 	}
 }
 

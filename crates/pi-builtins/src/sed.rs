@@ -780,7 +780,8 @@ use crate::sed::{
 		ReplacementPart, ReplacementTemplate, Substitution, Transliteration,
 	},
 	delimited_parser::{
-		RegexSource, parse_byte_escape, parse_char_escape, parse_regex, parse_transliteration,
+		ESCAPED_U, RegexSource, parse_byte_escape, parse_char_escape, parse_regex,
+		parse_transliteration,
 	},
 	error_handling::{ScriptLocation, compilation_error, compilation_error_before, semantic_error},
 	fast_regex::Regex,
@@ -1453,10 +1454,10 @@ fn translate_bre(
 }
 
 /// Compile `pattern`, in the engine's syntax, with the `I` and `M` flags, and
-/// under -z (`null_data`); in a UTF-8 locale (`utf8`) `I` folds case as glibc
-/// does there, and a letter class holds the letters that are not ASCII. Under
-/// `M` a negated bracket expression holds no newline. The caller places an
-/// error in the script.
+/// under -z (`null_data`); `I` folds case as glibc does in the locale, and in
+/// a UTF-8 locale (`utf8`) a letter class holds the letters that are not
+/// ASCII. Under `M` a negated bracket expression holds no newline. The caller
+/// places an error in the script.
 fn build_regex(
 	pattern: &str,
 	icase: bool,
@@ -1464,7 +1465,14 @@ fn build_regex(
 	utf8: bool,
 	null_data: bool,
 ) -> Result<Regex, String> {
-	let pattern = crate::bre::case_as_glibc(pattern.into(), icase && utf8);
+	let pattern = write_escaped_u(pattern, icase);
+	// Under `I` glibc reads a bracket's ranges with their ends in upper case
+	// in a UTF-8 locale, and as written too in a byte locale.
+	let pattern = if icase && !utf8 {
+		crate::bre::case_as_glibc_bytes(pattern)
+	} else {
+		crate::bre::case_as_glibc(pattern, icase && utf8)
+	};
 	// In a UTF-8 locale a letter class holds the letters that are not ASCII,
 	// and under `I` `[:lower:]` and `[:upper:]` are `[:alpha:]`.
 	let pattern = if utf8 { crate::bre::utf8_letter_classes(pattern, icase) } else { pattern };
@@ -1496,6 +1504,16 @@ fn build_regex(
 	let compiled = Regex::new(&pattern).map_err(|e| format!("invalid regex '{pattern}': {e}"))?;
 
 	Ok(if nul_lines { Regex::Lines(Box::new(compiled)) } else { compiled })
+}
+
+/// `pattern` with each [`ESCAPED_U`] written as GNU sed reads `\u` in a
+/// regex: the letter `u`, and under `I` (`icase`) a match of nothing, which
+/// a repetition repeats as one, so that `x\u*` matches `x`.
+fn write_escaped_u(pattern: &str, icase: bool) -> std::borrow::Cow<'_, str> {
+	if !pattern.contains(ESCAPED_U) {
+		return std::borrow::Cow::Borrowed(pattern);
+	}
+	std::borrow::Cow::Owned(pattern.replace(ESCAPED_U, if icase { r"(?:\b\B)" } else { "u" }))
 }
 
 /// Return `pattern`, in the engine's syntax, with each negated bracket
@@ -4167,9 +4185,12 @@ fn push_pattern_bytes(pattern: &mut String, bytes: &[u8]) {
 /// This functionality is needed to avoid terminating delimited
 /// sequences when a delimiter appears within a character class.
 /// While at it, handle escaped characters for the sake of consistency.
+/// An ERE (`regex_mode`) goes to the engine as it is, a BRE through
+/// [`crate::bre::bre_to_ere`].
 fn parse_character_class(
 	lines: &ScriptLineProvider,
 	line: &mut ScriptCharProvider,
+	regex_mode: RegexMode,
 ) -> SedResult<String> {
 	let mut result = String::new();
 
@@ -4261,10 +4282,16 @@ fn parse_character_class(
 			}
 			// `\u` and `\U` name no character in a bracket either: the
 			// backslash and the letter are members, as GNU sed reads them.
-			let decoded = if matches!(line.current(), 'u' | 'U') { None } else { parse_char_escape(line) };
+			// The engine reads `\u` and `\U` in a list as escapes, so in an
+			// ERE the backslash is written escaped.
+			let letter = matches!(line.current(), 'u' | 'U');
+			let decoded = if letter { None } else { parse_char_escape(line) };
 			if let Some(decoded) = decoded {
 				result.push(decoded);
 			} else {
+				if letter && matches!(regex_mode, RegexMode::Extended) {
+					result.push('\\');
+				}
 				result.push('\\');
 				result.push(line.current());
 				line.advance();
@@ -4293,6 +4320,14 @@ fn scan_delimiter(lines: &ScriptLineProvider, line: &mut ScriptCharProvider) -> 
 	line.advance(); // skip the opening delimiter
 	Ok(delimiter)
 }
+
+/// What [`parse_regex`] writes for `\u` in a regex outside a bracket. GNU sed
+/// reads it as the letter `u`, and under `I` as matching nothing (measured:
+/// `sed 's/\u0061/X/I'` leaves `u0061` and `U0061`, and `s/x\u*/Y/I` makes
+/// `xu` `Yu`). The flags come after the pattern, so the compiler writes it
+/// once it knows them. A private-use character, beside those the byte
+/// escapes name (see [`byte_marker`]).
+pub const ESCAPED_U: char = '\u{10FF75}';
 
 /// A delimited regular expression as parsed from the script.
 #[derive(Debug)]
@@ -4324,7 +4359,7 @@ pub fn parse_regex(
 	while !line.eol() {
 		match line.current() {
 			'[' if delimiter != '[' => {
-				let cc = parse_character_class(lines, line)?;
+				let cc = parse_character_class(lines, line, regex_mode)?;
 				result.push_str(&cc);
 				continue;
 			},
@@ -4390,8 +4425,11 @@ pub fn parse_regex(
 				}
 				// GNU sed reads `\u` and `\U` in a regex as the letters: they
 				// convert case in a replacement, and name no character here.
+				// `\U` is its letter; `\u` is `ESCAPED_U`, as under `I` it
+				// matches nothing, and `build_regex` writes it once it knows
+				// the flags.
 				if matches!(line.current(), 'u' | 'U') {
-					result.push(line.current());
+					result.push(if line.current() == 'u' { ESCAPED_U } else { 'U' });
 					line.advance();
 					continue;
 				}
@@ -4919,7 +4957,7 @@ mod tests {
 	fn test_basic_character_class() {
 		let mut line = char_provider_from("[qr]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
 		assert_eq!(result, "[qr]");
 	}
 
@@ -4927,7 +4965,7 @@ mod tests {
 	fn test_negated_class() {
 		let mut line = char_provider_from("[^abc]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
 		assert_eq!(result, "[^abc]");
 	}
 
@@ -4935,7 +4973,7 @@ mod tests {
 	fn test_leading_close_bracket() {
 		let mut line = char_provider_from("[]abc]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
 		assert_eq!(result, "[]abc]");
 	}
 
@@ -4943,7 +4981,7 @@ mod tests {
 	fn test_leading_negated_close_bracket() {
 		let mut line = char_provider_from("[^]abc]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
 		assert_eq!(result, "[^]abc]");
 	}
 
@@ -4951,7 +4989,7 @@ mod tests {
 	fn test_escaped_character_begin() {
 		let mut line = char_provider_from("[\\nabc]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
 		assert_eq!(result, "[\nabc]");
 	}
 
@@ -4959,7 +4997,7 @@ mod tests {
 	fn test_escaped_character_middle() {
 		let mut line = char_provider_from("[a\\nbc]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
 		assert_eq!(result, "[a\nbc]");
 	}
 
@@ -4967,7 +5005,7 @@ mod tests {
 	fn test_escaped_character_end() {
 		let mut line = char_provider_from("[abc\\n]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
 		assert_eq!(result, "[abc\n]");
 	}
 
@@ -4975,7 +5013,7 @@ mod tests {
 	fn test_escaped_delimiter() {
 		let mut line = char_provider_from("[a\\]bc]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
 		assert_eq!(result, "[a\\]bc]");
 	}
 
@@ -4983,7 +5021,7 @@ mod tests {
 	fn test_posix_class() {
 		let mut line = char_provider_from("[[:digit:]]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
 		assert_eq!(result, "[[:digit:]]");
 	}
 
@@ -4991,7 +5029,7 @@ mod tests {
 	fn test_equivalence_class() {
 		let mut line = char_provider_from("[[=a=]]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
 		assert_eq!(result, "[[=a=]]");
 	}
 
@@ -4999,7 +5037,7 @@ mod tests {
 	fn test_collating_symbol() {
 		let mut line = char_provider_from("[[.ch.]]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
 		assert_eq!(result, "[[.ch.]]");
 	}
 
@@ -5007,7 +5045,7 @@ mod tests {
 	fn test_unterminated_class_error() {
 		let mut line = char_provider_from("[abc"); // missing closing ]
 		let lines = test_lines();
-		let err = parse_character_class(&lines, &mut line);
+		let err = parse_character_class(&lines, &mut line, RegexMode::Basic);
 		assert!(err.is_err());
 	}
 
@@ -5015,7 +5053,7 @@ mod tests {
 	fn test_unterminated_posix_class_error() {
 		let mut line = char_provider_from("[[:digit:]");
 		let lines = test_lines();
-		let err = parse_character_class(&lines, &mut line);
+		let err = parse_character_class(&lines, &mut line, RegexMode::Basic);
 		assert!(err.is_err());
 	}
 
@@ -5023,7 +5061,7 @@ mod tests {
 	fn test_unterminated_escape_error() {
 		let mut line = char_provider_from("[abc\\"); // missing closing ]
 		let lines = test_lines();
-		let err = parse_character_class(&lines, &mut line);
+		let err = parse_character_class(&lines, &mut line, RegexMode::Basic);
 		assert!(err.is_err());
 	}
 
@@ -5031,7 +5069,7 @@ mod tests {
 	fn test_malformed_posix_like_pattern_treated_as_literal() {
 		let mut line = char_provider_from("[[x]yz]");
 		let lines = test_lines();
-		let result = parse_character_class(&lines, &mut line).unwrap();
+		let result = parse_character_class(&lines, &mut line, RegexMode::Basic).unwrap();
 		assert_eq!(result, "[[x]");
 	}
 
@@ -11951,6 +11989,14 @@ mod tests {
 			(&[r"s/[\u003a]/X/"][..], "u\n:\n\\\n", "X\n:\nX\n"),
 			(&[r"s/[\U0000003a]/X/"][..], "U\n", "X\n"),
 			(&[r"s/[\u003aa\u003a]/X/"][..], "b\n", "b\n"),
+			// So they are in an ERE, which goes to the engine as it is.
+			(&["-E", r"s/[\u003a]/X/"][..], "u\n:\n\\\n", "X\n:\nX\n"),
+			(&["-E", r"s/[\U-_]/X/"][..], "U\n_\n\\\nu\nT\n", "X\nX\nX\nu\nT\n"),
+			(&["-E", r"s/[\U-_]/X/I"][..], "a\nu\nU\n_\n\\\n`\n", "a\nX\nX\nX\nX\n`\n"),
+			// Under `I` an escaped `u` matches nothing, while `U` matches either
+			// case.
+			(&["-n", r"/\u0061/Ip"][..], "u0061\nU0061\na\nA\n", ""),
+			(&[r"s/x\u*/Y/I"][..], "xu\nxU\n", "Yu\nYU\n"),
 		] {
 			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
 			assert_eq!((code, capture.out().as_str()), (0, out), "{args:?}: {}", capture.err());
@@ -11960,5 +12006,27 @@ mod tests {
 			(code, capture.out().as_str(), capture.err()),
 			(1, "", "sed: -e expression #1, char 13: Unmatched ) or \\)\n".to_owned())
 		);
+		// Under `I` GNU reads a bracket's ranges with their ends in upper case,
+		// and in C as written too: there a range holds what both readings
+		// hold, and a negated bracket leaves out what either holds.
+		for (locale, args, stdin, out) in [
+			("C", &[r"s/[a-\u]/X/I"][..], "a\nu\nU\n!\n", "a\nX\nX\n!\n"),
+			("C.UTF-8", &[r"s/[a-\u]/X/I"][..], "a\nu\nU\n!\n", "X\nX\nX\n!\n"),
+			("C", &[r"s/[\u0061-z]/X/I"][..], "_\n[\n", "_\n[\n"),
+			("C", &[r"s/[1-z]/X/I"][..], "_\na\nZ\n", "_\nX\nX\n"),
+			("C", &["-E", r"s/[^\U-u]/X/I"][..], "a\nu\nU\n1\n:\n", "a\nu\nU\nX\nX\n"),
+			("C.UTF-8", &["-E", r"s/[^\U-u]/X/I"][..], "a\nu\nU\n1\n:\n", "X\nu\nU\nX\nX\n"),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin, std::path::Path::new("/"));
+			host.set_test_var("LC_ALL", locale);
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			let err = capture.err();
+			assert_eq!((status, capture.out().as_str()), (0, out), "{locale} {args:?}: {err}");
+		}
+		// A range whose ends run backwards in upper case is refused.
+		let (mut host, capture) = Host::for_test("sed", "a\n", std::path::Path::new("/"));
+		host.set_test_var("LC_ALL", "C");
+		let status = Sed { matches: test_matches(&[r"s/[Z-a]/X/I"]) }.run(&mut host);
+		assert_eq!((status, capture.out().as_str()), (1, ""), "{}", capture.err());
 	}
 }
