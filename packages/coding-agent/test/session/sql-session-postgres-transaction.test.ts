@@ -37,11 +37,7 @@ import type { SessionStorageBackend } from "@oh-my-pi/pi-coding-agent/session/in
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import {
-	PG_CONDITIONAL_PARAMETERS,
-	PG_REPAIR_RETRIES,
-	pgOpening,
-} from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
+import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
@@ -98,6 +94,14 @@ const READ_ONLY_REFUSAL = "keeps a read-only default";
 const START_UP_LOCK = "SELECT pg_advisory_xact_lock(8029197265931694963)";
 const CONNECTION_CLOSED = "ERR_POSTGRES_CONNECTION_CLOSED";
 const REPAIR_WARNING = "SqlSessionStorage closed a PostgreSQL connection it cannot repair";
+/**
+ * The store's retry rule, stated here and not read from the store: an
+ * operation that meets connections it cannot repair runs again on at most
+ * three more of them, four attempts in all. Cases 12 and 13 count from this
+ * literal, not from `PG_REPAIR_RETRIES`: a count taken from the constant
+ * passes whatever value the constant takes.
+ */
+const REPAIRLESS_RETRIES = 3;
 const NO_RESERVE =
 	"SqlSessionStorage: a PostgreSQL client must provide reserve(), which Bun.SQL does: the store runs each transaction on one reserved connection";
 
@@ -126,6 +130,16 @@ const RELEASE = /^DELETE FROM "public"\.omp_session_leases WHERE session_id = \$
 /** The heartbeat's own bounds, after the opening and the read-only check, in one message. */
 const HEARTBEAT_BOUNDS = "SET LOCAL lock_timeout = 500; SET LOCAL idle_in_transaction_session_timeout = 500";
 const HEARTBEAT = /^UPDATE "public"\.omp_session_leases SET heartbeat_at = .* RETURNING session_id$/;
+const GROW_ROW =
+	/^INSERT INTO "public"\.omp_session_files \(path, content, mtime_ms, byte_len\) VALUES .* RETURNING byte_len$/;
+const INSERT_PART = /^INSERT INTO "public"\.omp_session_files_parts \(path, start_offset, content\) VALUES /;
+const DELETE_STAGING = /^DELETE FROM "public"\.omp_session_files_parts WHERE path >= \$1 AND path < \$2 AND /;
+const STAGED_BYTES =
+	/^SELECT octet_length\(content\) AS len FROM "public"\.omp_session_files_parts WHERE path = \$1 FOR UPDATE$/;
+const RENAME_PARTS = /^UPDATE "public"\.omp_session_files_parts SET path = /;
+const CHUNKS_START = /^SELECT byte_len, octet_length\(content\) AS content_len, /;
+const CHUNKS_PAGE =
+	/^SELECT start_offset, content FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
 
 /** The statements that make the store's tables, exactly as buildQueries gives them. */
 const SCHEMA = [
@@ -228,6 +242,12 @@ interface FakeServer {
 	blobs: Map<string, { content: Uint8Array; byteLen: number }>;
 	/** Reference rows. */
 	refs: Array<{ path: string; sha256: string }>;
+	/**
+	 * The UTF-8 bytes of the parts a part insert put under each path (a streamed full write's staging parts, an
+	 * append batch's), moved by a parts rename: what a streamed full write's swap reads back. A session's own
+	 * bytes are its `byte_len` in {@link sessions}, which a chunked read answers as one part of that many bytes.
+	 */
+	partBytes: Map<string, number>;
 	/** Statements every connection refuses with a server error of the SQLSTATE. */
 	refuse: Array<{ match: RegExp; sqlstate: string }>;
 	/** Statements at which the server ends the connection (a FATAL), each once, on whichever connection runs it first. */
@@ -394,6 +414,49 @@ function answer(
 		const size = server.sessions.get(first);
 		return reply(size === undefined ? [] : [{ byte_len: size }]);
 	}
+	if (GROW_ROW.test(sql)) {
+		// An append batch's row: values path, mtime, the lines' byte length.
+		const size = (server.sessions.get(first) ?? 0) + Number(bound[2]);
+		server.sessions.set(first, size);
+		return reply([{ byte_len: size }]);
+	}
+	if (CHUNKS_START.test(sql)) {
+		// A chunked read's first query: the session's bytes are one part at offset 0, none in the row.
+		if (session === undefined) return reply([]);
+		const size = server.sessions.get(session) ?? 0;
+		return reply([
+			{
+				byte_len: size,
+				content_len: 0,
+				head: new Uint8Array(),
+				first_part: size > 0 ? 0 : -1,
+				first_id: size > 0 ? "1" : null,
+			},
+		]);
+	}
+	if (CHUNKS_PAGE.test(sql)) {
+		// A page from `next` (the second value): the session's one part when the page starts at it.
+		const size = server.sessions.get(first) ?? 0;
+		return reply(size > 0 && Number(bound[1]) === 0 ? [{ start_offset: 0, content: "x".repeat(size) }] : []);
+	}
+	if (INSERT_PART.test(sql)) {
+		// Values path, offset, content.
+		server.partBytes.set(first, (server.partBytes.get(first) ?? 0) + Buffer.byteLength(String(bound[2])));
+		return reply([]);
+	}
+	if (STAGED_BYTES.test(sql)) {
+		const staged = server.partBytes.get(first);
+		return reply(staged === undefined ? [] : [{ len: staged }]);
+	}
+	if (RENAME_PARTS.test(sql)) {
+		// Values destination, source.
+		const moved = server.partBytes.get(String(bound[1]));
+		if (moved !== undefined) {
+			server.partBytes.delete(String(bound[1]));
+			server.partBytes.set(first, moved);
+		}
+		return reply([]);
+	}
 	if (sql.startsWith(`INSERT INTO ${SESSIONS} (path, content, `)) {
 		// A full write's row: values path, mtime, title, title source, title time, byte_len.
 		const onlyIfMissing = sql.endsWith(" RETURNING path");
@@ -553,6 +616,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		heartbeatFinds: true,
 		blobs: new Map(),
 		refs: [],
+		partBytes: new Map(),
 		refuse: [],
 		ends: [],
 		...server,
@@ -910,10 +974,10 @@ describe("the transaction runner's state table", () => {
 		expect(ends(failed)).toEqual({ releases: 0, closes: 1 });
 	});
 
-	it(`12. any repairless, all ${PG_REPAIR_RETRIES + 1} attempts (PG_REPAIR_RETRIES + 1): a close() and a warning for each attempt, the last attempt's error thrown`, async () => {
+	it(`12. any repairless, all ${REPAIRLESS_RETRIES + 1} attempts (REPAIRLESS_RETRIES + 1): a close() and a warning for each attempt, the last attempt's error thrown`, async () => {
 		const repairs = watchRepairs();
 		const { fake, storage, from } = await openOnFake();
-		const attempts = PG_REPAIR_RETRIES + 1;
+		const attempts = REPAIRLESS_RETRIES + 1;
 		fake.script(
 			...Array.from({ length: attempts }, () => ({ statement: { match: TITLE_UPDATE, sqlstate: "42501" } })),
 		);
@@ -933,10 +997,10 @@ describe("the transaction runner's state table", () => {
 		expect(error).toMatchObject({ errno: "42501", message: serverMessage("42501", tried.at(-1)?.number ?? 0) });
 	});
 
-	it("12, for a blob land: on repairless connections alone, each land reserves and closes PG_REPAIR_RETRIES + 1 connections, no more; a store() and the reference after it are two lands, and the reference rejects with an Error whose cause is the last attempt's error; the image stays queued, and lands once the connections are clean", async () => {
+	it("12, for a blob land: on repairless connections alone, each land reserves and closes REPAIRLESS_RETRIES + 1 connections, no more; a store() and the reference after it are two lands, and the reference rejects with an Error whose cause is the last attempt's error; the image stays queued, and lands once the connections are clean", async () => {
 		const repairs = watchRepairs();
 		const { fake, storage, from } = await openOnFake();
-		const attempts = PG_REPAIR_RETRIES + 1;
+		const attempts = REPAIRLESS_RETRIES + 1;
 		// From now on every opening is refused, as on connections left with `cloudsql_session_read_only = locked`.
 		fake.server.refuse.push({ match: /^BEGIN /, sqlstate: "25006" });
 		// The land `store()` starts, then the land the reference waits for.
@@ -968,10 +1032,10 @@ describe("the transaction runner's state table", () => {
 		expect(repairs()).toHaveLength(2 * attempts);
 	});
 
-	it("12, for a write naming two new images: each land stops at its first blob write whose repairs are spent, so the append meets three lands and closes at most 3 × (PG_REPAIR_RETRIES + 1) connections, a drain one land more; both images stay queued, and land once the connections are clean", async () => {
+	it("12, for a write naming two new images: each land stops at its first blob write whose repairs are spent, so the append meets three lands and closes at most 3 × (REPAIRLESS_RETRIES + 1) connections, a drain one land more; both images stay queued, and land once the connections are clean", async () => {
 		const repairs = watchRepairs();
 		const { fake, storage, from } = await openOnFake();
-		const attempts = PG_REPAIR_RETRIES + 1;
+		const attempts = REPAIRLESS_RETRIES + 1;
 		const tried = () => fake.connections.slice(from);
 		const closes = () => tried().reduce((sum, connection) => sum + connection.closes, 0);
 		fake.server.refuse.push({ match: /^BEGIN /, sqlstate: "25006" });
@@ -1018,10 +1082,10 @@ describe("the transaction runner's state table", () => {
 		expect(repairs()).toHaveLength(4 * attempts);
 	});
 
-	it("12, for a session open that writes two images back: the open meets three lands (one per image it queues, and its reference's), so it closes 3 × (PG_REPAIR_RETRIES + 1) connections, each with a warning, and still opens with this machine's images", async () => {
+	it("12, for a session open that writes two images back: the open meets three lands (one per image it queues, and its reference's), so it closes 3 × (REPAIRLESS_RETRIES + 1) connections, each with a warning, and still opens with this machine's images", async () => {
 		const repairs = watchRepairs();
 		const { fake, storage, from } = await openOnFake();
-		const attempts = PG_REPAIR_RETRIES + 1;
+		const attempts = REPAIRLESS_RETRIES + 1;
 		using dir = TempDir.createSync("@sql-session-open-blobs-");
 		// This machine's blob store holds both images; the table holds neither.
 		const blobs = new BlobStore(dir.path(), storage.blobTier);
@@ -1069,7 +1133,7 @@ describe("the transaction runner's state table", () => {
 		expect(new Set(fake.server.blobs.keys())).toEqual(new Set([IMAGE_HASH, ICON_HASH]));
 	});
 
-	it(`13. any repairless, ${PG_REPAIR_RETRIES} repairless attempts (PG_REPAIR_RETRIES) then a clean one: ${PG_REPAIR_RETRIES} close() calls, the operation resolves on reservation ${PG_REPAIR_RETRIES + 1}`, async () => {
+	it(`13. any repairless, ${REPAIRLESS_RETRIES} repairless attempts (REPAIRLESS_RETRIES) then a clean one: ${REPAIRLESS_RETRIES} close() calls, the operation resolves on reservation ${REPAIRLESS_RETRIES + 1}`, async () => {
 		const repairs = watchRepairs();
 		const { fake, storage, from } = await openOnFake();
 		const repairless: ConnectionScript[] = [
@@ -1078,17 +1142,17 @@ describe("the transaction runner's state table", () => {
 			{ statement: { match: TITLE_UPDATE, sqlstate: "25006" } },
 		];
 		fake.script(
-			...Array.from({ length: PG_REPAIR_RETRIES }, (_, index) => repairless[index % repairless.length] ?? {}),
+			...Array.from({ length: REPAIRLESS_RETRIES }, (_, index) => repairless[index % repairless.length] ?? {}),
 		);
 		await storage.updateSessionTitle(FILE, TITLE);
 		const tried = fake.connections.slice(from);
 		expect(tried.map(ends)).toEqual([
-			...Array.from({ length: PG_REPAIR_RETRIES }, () => ({ releases: 0, closes: 1 })),
+			...Array.from({ length: REPAIRLESS_RETRIES }, () => ({ releases: 0, closes: 1 })),
 			{ releases: 1, closes: 0 },
 		]);
 		expect(sqls(tried.at(-1))).toEqual(TITLE_TRANSACTION);
 		expect(repairs()).toEqual(
-			Array.from({ length: PG_REPAIR_RETRIES }, (_, index) =>
+			Array.from({ length: REPAIRLESS_RETRIES }, (_, index) =>
 				expect.objectContaining({ operation: "updateSessionTitle", attempt: index + 1 }),
 			),
 		);
@@ -1475,7 +1539,7 @@ const OPERATIONS = {
 			[/^INSERT INTO "public"\.omp_session_files \(path, content, .* DO NOTHING RETURNING path$/, "write"],
 			[LOCK_SIZE, "write"],
 			[DELETE_PARTS, "write"],
-			[/^INSERT INTO "public"\.omp_session_files_parts \(path, start_offset, content\) VALUES /, "write"],
+			[INSERT_PART, "write"],
 			[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /, "write"],
 			[LOCK_BLOBS_SHARED, "write"],
 			[INSERT_REF, "write"],
@@ -1501,6 +1565,64 @@ const OPERATIONS = {
 		sites: [
 			[APPEND, "write"],
 			[LOCK_SIZE, "write"],
+			[LOCK_BLOBS_SHARED, "write"],
+			[INSERT_REF, "write"],
+		],
+	},
+	appendBatch: {
+		async drive(fake) {
+			const storage = await claiming(fake);
+			const release = await storage.acquireSessionClaim?.(ID, FILE);
+			storage.blobTier.store(IMAGE_HASH, IMAGE, "image/png");
+			const writer = storage.openWriter(FILE);
+			// Lines queued together go to the database together: one size check, one row growth, their parts.
+			await Promise.all([writer.append(HEADER), writer.append(IMAGE_LINE)]);
+			await writer.close();
+			release?.();
+			await storage.drain();
+			expect(fake.server.sessions.get(FILE)).toBe(Buffer.byteLength(`${HEADER}${IMAGE_LINE}`));
+		},
+		sites: [
+			[LOCK_SIZE, "write"],
+			[GROW_ROW, "write"],
+			[INSERT_PART, "write"],
+			[LOCK_BLOBS_SHARED, "write"],
+			[INSERT_REF, "write"],
+		],
+	},
+	readChunks: {
+		async drive(fake) {
+			// A session of two bytes: the first query reads its size and where its parts start, a page reads them.
+			fake.server.sessions.set(FILE, 2);
+			const storage = await claiming(fake);
+			const chunks: Uint8Array[] = [];
+			for await (const chunk of storage.readChunks(FILE)) chunks.push(chunk);
+			expect(Buffer.concat(chunks).toString()).toBe("xx");
+		},
+		sites: [
+			[CHUNKS_START, "read"],
+			[CHUNKS_PAGE, "read"],
+		],
+	},
+	writeFullStream: {
+		async drive(fake) {
+			const storage = await claiming(fake);
+			const release = await storage.acquireSessionClaim?.(ID, FILE);
+			storage.blobTier.store(IMAGE_HASH, IMAGE, "image/png");
+			// A rewrite from lines publishes through the spool: its staged parts first, then the swap.
+			await storage.writeLinesAtomic(FILE, [HEADER, IMAGE_LINE], { expectedSize: 0 });
+			release?.();
+			await storage.drain();
+			expect(fake.server.sessions.get(FILE)).toBe(Buffer.byteLength(`${HEADER}${IMAGE_LINE}`));
+		},
+		sites: [
+			[INSERT_PART, "write"],
+			[LOCK_SIZE, "write"],
+			[UPSERT, "write"],
+			[DELETE_STAGING, "write"],
+			[STAGED_BYTES, "write"],
+			[DELETE_PARTS, "write"],
+			[RENAME_PARTS, "write"],
 			[LOCK_BLOBS_SHARED, "write"],
 			[INSERT_REF, "write"],
 		],
@@ -1533,7 +1655,7 @@ const OPERATIONS = {
 		},
 		sites: [
 			[/^SELECT path FROM "public"\.omp_session_files WHERE path IN \(\$1\) ORDER BY path FOR UPDATE$/, "write"],
-			[/^SELECT path FROM "public"\.omp_session_files WHERE .* OR substr\(path, 1, /, "write"],
+			[/^SELECT path FROM "public"\.omp_session_files WHERE .* OR \(substr\(path, 1, /, "write"],
 			[/^DELETE FROM "public"\.omp_session_files WHERE path = \$1$/, "write"],
 			[/^WITH gone AS \(DELETE FROM "public"\.omp_session_files /, "write"],
 			[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE substr\(/, "write"],
@@ -1557,7 +1679,7 @@ const OPERATIONS = {
 				/^UPDATE "public"\.omp_session_files SET path = \$1, mtime_ms = \$2 WHERE path = \$3 RETURNING path$/,
 				"write",
 			],
-			[/^UPDATE "public"\.omp_session_files_parts SET path = /, "write"],
+			[RENAME_PARTS, "write"],
 			[/^DELETE FROM "public"\.omp_session_files WHERE path = \$1$/, "write"],
 			[LOCK_BLOBS_SHARED, "write"],
 			[/^DELETE FROM "public"\.omp_session_files_refs WHERE path = \$1 AND sha256 = \$2$/, "write"],

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
-import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
+import type { CatalogPolicyInputs, ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { renderDemotedThinking } from "../dialect/demotion";
 import type {
 	Api,
@@ -14,13 +14,7 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "../types";
-import {
-	isDemotedThinking,
-	kCarriedReasoning,
-	kDemotedThinking,
-	kSyntheticUser,
-	type SyntheticUserCarrier,
-} from "../utils/block-symbols";
+import { kCarriedReasoning, kDemotedThinking, kSyntheticUser, type SyntheticUserCarrier } from "../utils/block-symbols";
 
 const enum ToolCallStatus {
 	/** A tool result has already been emitted for this tool call; later duplicates must be skipped. */
@@ -526,6 +520,49 @@ export function isSurvivingAssistant(msg: AssistantMessage, model?: Model): bool
 	);
 }
 
+/**
+ * Whether `model`'s replay keeps `source`'s native Anthropic server-tool
+ * blocks (`anthropicServerTool`): Anthropic requires server-tool calls and
+ * results to be replayed unchanged, and they are meaningful only to the
+ * provider that produced them, so only an Anthropic Messages turn replayed to
+ * the same provider's Anthropic Messages model keeps them; every other target
+ * drops them. Without a target, they are kept.
+ */
+export function replaysAnthropicServerTools(source: AssistantMessage, model?: Model): boolean {
+	return (
+		model === undefined ||
+		(isAnthropicMessagesModel(model) && source.api === "anthropic-messages" && source.provider === model.provider)
+	);
+}
+
+/**
+ * `msg` without the blocks {@link transformMessages} drops whatever their
+ * position when it replays `msg` to `model`: the tool calls whose id or name
+ * {@link sanitizeMalformedToolCalls} cannot replay, and the native server-tool
+ * blocks the target does not read ({@link replaysAnthropicServerTools}); `msg`
+ * itself when it has neither. Pass the target `model` to apply its limits;
+ * without one, any provider-declarable tool name and every server-tool block
+ * survive.
+ */
+export function withoutUnreplayedBlocks(msg: AssistantMessage, model?: Model): AssistantMessage {
+	const { allowedName, maxLength } = toolCallNameLimits(model);
+	const keepsServerTools = replaysAnthropicServerTools(msg, model);
+	let content: AssistantMessage["content"] | undefined;
+	for (let index = 0; index < msg.content.length; index++) {
+		const block = msg.content[index];
+		const dropped =
+			block.type === "toolCall"
+				? isMalformedToolCall(block, allowedName, maxLength)
+				: block.type === "anthropicServerTool" && !keepsServerTools;
+		if (dropped) {
+			content ??= msg.content.slice(0, index);
+		} else {
+			content?.push(block);
+		}
+	}
+	return content ? { ...msg, content } : msg;
+}
+
 /** Whether `msg` carries mid-conversation Anthropic request controls (`clearAt`, `effort`, `toolChanges`). */
 export function hasAnthropicMessageControls(msg: Message): boolean {
 	if (msg.role !== "developer" || msg.providerPayload?.type !== "anthropicMessage") return false;
@@ -605,6 +642,32 @@ export function dropsForeignReasoningPayload(
 	if ((DIRECT_REPLAY_APIS as Partial<Record<Api, boolean>>)[model.api] !== true) return false;
 	if (model.api === "anthropic-messages" && turn.api === "anthropic-messages") return false;
 	return !isSameModelTurn(turn, model);
+}
+
+/**
+ * Whether {@link transformMessages} drops a thinking block of `turn` on its
+ * way to `model` because `model`'s input classifier refuses reasoning quoted
+ * back to it as text (the `classifier-cot-extraction` catalog axis, set for
+ * Claude): Claude refuses a request whose earlier turns carry another model's
+ * reasoning as plain assistant prose (`reasoning_extraction`). Such a target
+ * keeps only its own thinking: every other model's thinking drops, signed or
+ * not, redacted or not, other Claude models included. That model's answers and
+ * tool calls stay. Devin writes this transform's demoted text into the turn's
+ * prompt, so its wire counts here too. A model router (`compat.modelRouter`:
+ * Devin's `adaptive`) names no model, and the model it picks may be Claude, so
+ * it counts as one. Context estimates count a turn's thinking by this same
+ * answer.
+ */
+export function dropsForeignThinking(
+	turn: Pick<AssistantMessage, "provider" | "api" | "model">,
+	model: CatalogPolicyInputs & { compat?: Model["compat"] },
+): boolean {
+	if (model.api !== "devin-agent" && (DIRECT_REPLAY_APIS as Partial<Record<Api, boolean>>)[model.api] !== true) {
+		return false;
+	}
+	if (isSameModelTurn(turn, model)) return false;
+	const routes = model.compat !== undefined && "modelRouter" in model.compat && model.compat.modelRouter === true;
+	return routes || resolveCatalogPolicy(model).classifierCotExtraction === true;
 }
 
 /**
@@ -1121,6 +1184,13 @@ export function transformMessages<TApi extends Api>(
 
 			const transformedContent = assistantMsg.content.flatMap((block, blockIndex) => {
 				if (foreignCredential && (block.type === "thinking" || block.type === "redactedThinking")) return [];
+				// Another model's thinking, which a classifier target must not get.
+				if (
+					(block.type === "thinking" || block.type === "redactedThinking") &&
+					dropsForeignThinking(assistantMsg, model)
+				) {
+					return [];
+				}
 				if (
 					invalidBoundThinkingAssistantIndexes.has(index) &&
 					(block.type === "thinking" || block.type === "redactedThinking")
@@ -1220,14 +1290,13 @@ export function transformMessages<TApi extends Api>(
 					// Mark the demoted block (symbol-keyed, never serialized) instead of
 					// baking a separator into its text: the openai-completions flatten —
 					// the one consumer that joins adjacent text blocks into a single
-					// string — inserts a paragraph break after marked blocks, so the
-					// bare Anthropic-dialect output (or any dialect's wrapped output
-					// whose closing tag isn't a natural word boundary) can't glue onto
-					// the following visible-text block, while ordinary adjacent text
-					// blocks stitched from streaming / bridges / imported transcripts
-					// stay byte-identical. A separator baked into the block text would
-					// leak to non-flattening targets: Anthropic/Bedrock reject a
-					// terminal assistant message whose text ends with whitespace.
+					// string — inserts a paragraph break after marked blocks, so a
+					// dialect's wrapped output whose closing tag isn't a natural word
+					// boundary can't glue onto the following visible-text block, while
+					// ordinary adjacent text blocks stitched from streaming / bridges /
+					// imported transcripts stay byte-identical. A separator baked into
+					// the block text would leak to non-flattening targets: Anthropic/Bedrock
+					// reject a terminal assistant message whose text ends with whitespace.
 					return {
 						type: "text" as const,
 						text: renderDemotedThinking(model.id, sanitized.thinking),
@@ -1261,11 +1330,7 @@ export function transformMessages<TApi extends Api>(
 				}
 
 				if (block.type === "anthropicServerTool") {
-					// Anthropic requires native server-tool calls and results to be
-					// replayed unchanged. They are meaningful only to the provider
-					// that produced them; every cross-provider target drops them.
-					if (isAnthropicReplay && assistantMsg.provider === model.provider) return block;
-					return [];
+					return replaysAnthropicServerTools(assistantMsg, model) ? block : [];
 				}
 
 				if (block.type === "fallback") {
@@ -1342,18 +1407,6 @@ export function transformMessages<TApi extends Api>(
 
 				return block;
 			});
-
-			// A demoted-thinking block that survived as the message's final block can
-			// still end with the thinking text's own trailing whitespace (bare
-			// Anthropic-dialect demotion copies it verbatim), and Anthropic rejects a
-			// terminal assistant message whose text ends with trailing whitespace
-			// ("final assistant content cannot end with trailing whitespace").
-			// trimEnd() is safe: demoted text is synthesized context, never
-			// byte-exact replay material.
-			const finalBlock = transformedContent[transformedContent.length - 1];
-			if (finalBlock?.type === "text" && isDemotedThinking(finalBlock)) {
-				transformedContent[transformedContent.length - 1] = { ...finalBlock, text: finalBlock.text.trimEnd() };
-			}
 
 			// Record this turn's tool-call ids into the origin scope. Origin scope
 			// must be complete before dedup reads it: filled here off the SAME
@@ -1581,7 +1634,7 @@ export function transformMessages<TApi extends Api>(
 				// placeholder carries no tool output: no `tool.execute()` ran, and its
 				// text is a fixed sentence (historically the provider's own error text,
 				// which is how a refused turn got every later turn of the session
-				// refused — INFRA-1191). Replaying it as a `<stale-tool-result>` user
+				// refused). Replaying it as a `<stale-tool-result>` user
 				// note re-sends that text on every request and tells the model nothing.
 				// Drop it. This is the one place that catches a live in-memory orphan
 				// too: a long-lived process that never reloads never rebuilds its

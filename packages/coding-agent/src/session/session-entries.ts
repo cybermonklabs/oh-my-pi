@@ -279,6 +279,17 @@ export interface CredentialPinEntry extends SessionEntryBase {
 	hash: string;
 }
 
+/**
+ * The base prompt a session that parks holding a settings change withholds the change from, with each setting the
+ * change holds at the value that base was built with ({@link SessionInitEntry.heldChangeBase}).
+ */
+export interface HeldChangeBase {
+	/** The base prompt's blocks: what the session's requests sent while it held the change. */
+	systemPrompt: string[];
+	/** Each setting the change holds, by id, with the value the base was built with; `value` is absent when unset. */
+	settings: { id: string; value?: unknown }[];
+}
+
 /** Session init entry - captures initial context for subagent sessions (debugging/replay). */
 export interface SessionInitEntry extends SessionEntryBase {
 	type: "session_init";
@@ -332,6 +343,13 @@ export interface SessionInitEntry extends SessionEntryBase {
 	 * subagent it relaunches. Absent on older files and on spawns no call made.
 	 */
 	spawnCallId?: string;
+	/**
+	 * Written as the session parks holding a settings change, whose `systemPrompt` is then the build that goes out
+	 * with the change: the base the change was withheld from. A cold revive sends that base instead when each setting
+	 * the change holds has the value the base was built with again (a sync set the change back while the session was
+	 * parked), so its prompt lists the tools and agents its settings give. Absent otherwise.
+	 */
+	heldChangeBase?: HeldChangeBase;
 }
 
 /** Mode change entry - tracks agent mode transitions (e.g. plan mode). */
@@ -440,6 +458,65 @@ export function activeBranch(
 	const byId = new Map(entries.map(entry => [entry.id, entry]));
 	const leaf = byId.get(leafId);
 	return leaf ? branchPath(leaf, byId) : [];
+}
+
+/**
+ * The phases a successful `todo` tool result records, or undefined: the
+ * snapshot the to-do list restores from. A `view` changes nothing and
+ * records none.
+ */
+function todoResultPhases(entry: SessionEntry): unknown[] | undefined {
+	if (entry.type !== "message") return undefined;
+	const message = entry.message;
+	if (message.role !== "toolResult" || message.toolName !== "todo" || message.isError) return undefined;
+	const details: unknown = message.details;
+	if (typeof details !== "object" || details === null) return undefined;
+	if ("op" in details && details.op === "view") return undefined;
+	return "phases" in details && Array.isArray(details.phases) ? details.phases : undefined;
+}
+
+/** `custom` type of the entry a user's edit of the to-do list appends: its `data.phases` is the whole list. */
+export const USER_TODO_EDIT_CUSTOM_TYPE = "user_todo_edit";
+
+/**
+ * `custom` type of the entry that records whether the to-do HUD is dismissed
+ * or revealed for one canonical snapshot ({@link todoSnapshotPhases}), named
+ * by its entry id and the JSON text of its list.
+ */
+export const TODO_HUD_STATE_CUSTOM_TYPE = "todo_hud_state";
+
+/**
+ * `custom` type of the entry a completed goal appends after its `mode_change`
+ * to `none`: its `data` holds the goal's objective, its token budget and the
+ * tokens and time it used (`objective`, `tokenBudget`, `tokensUsed`, `timeUsedSeconds`).
+ */
+export const GOAL_COMPLETED_CUSTOM_TYPE = "goal-completed";
+
+/**
+ * The phases a canonical to-do snapshot records, or undefined: a user's edit
+ * of the list ({@link USER_TODO_EDIT_CUSTOM_TYPE}) or a successful `todo`
+ * result ({@link todoResultPhases}). The to-do list restores from the newest
+ * one on the branch.
+ */
+export function todoSnapshotPhases(entry: SessionEntry): unknown[] | undefined {
+	if (entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE) {
+		const data: unknown = entry.data;
+		const phases = typeof data === "object" && data !== null && "phases" in data ? data.phases : undefined;
+		return Array.isArray(phases) ? phases : undefined;
+	}
+	return todoResultPhases(entry);
+}
+
+/**
+ * The entries of `branch` after its latest `/clear` boundary ({@link ResetBoundaryEntry}), or `branch`
+ * itself when it has none: the history the model still sees, since the prompt starts after that boundary
+ * (`buildSessionContext`). A compaction or other entry before it shapes nothing in this tail.
+ */
+export function entriesAfterLatestReset(branch: SessionEntry[]): SessionEntry[];
+export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readonly SessionEntry[];
+export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readonly SessionEntry[] {
+	const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+	return start === 0 ? branch : branch.slice(start);
 }
 
 /** Raw logical file entry after loaders strip any fixed-width title slot. */

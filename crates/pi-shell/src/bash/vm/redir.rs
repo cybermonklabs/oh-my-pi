@@ -28,8 +28,8 @@ use super::{
 	expand::arith_value,
 	probe::{absolute, dev_fd},
 	proc::{
-		AssignValue, BangStage, DeferPhase, Deferral, FrameKind, Probe, ProbeResult, Saved, Slot,
-		Stage, VarFd, Vproc,
+		AssignValue, BangStage, DeferPhase, Deferral, FrameKind, Probe, ProbeResult, Saved, Scratch,
+		Slot, Stage, VarFd, Vproc,
 	},
 	state::{self, Level},
 };
@@ -40,9 +40,10 @@ use crate::bash::{
 	fs::{File, FileKind, FsOp, FsPoll, Mark, OpenFlags, SeekFrom, StatKind},
 	host::{ChildRedir, OsHandle},
 	ids::Dialect,
+	image::{Image, ImageDiff},
 	ir::{RedirFdIr, RedirIr, RedirTargetIr, SpawnKind, Unit},
 	mem::MemBuf,
-	store::{OptId, VarValue},
+	store::{KeyBuf, OptId, Record, VarValue},
 	zshopt::ZshOpt,
 };
 
@@ -88,6 +89,236 @@ pub enum Owner {
 		/// the shell keeps none of their `{var}`s ([`forgets_vars`]).
 		fork: bool,
 	},
+}
+
+/// [`apply`] for redirections bash applies in a child after its fork: a
+/// subshell's own, and those of a simple command bash forks for first (an
+/// external, a name not found, `command X`, a null command that
+/// [`null_forks`]). Their words expand in that child ([`enter_child`]): its
+/// assignments, arithmetic side effects, `$BASHPID` and `$RANDOM` (drawn
+/// from the child's generator, a fork's copy: [`Kernel::fork_clock`]) are
+/// the child's, a later word sees what an earlier one wrote, and a lookup
+/// of `RANDOM` or `SECONDS` leaves the shell's value cell alone
+/// ([`Kernel::redirs_in_child`]). A `${ }` or `${| }` the words hold runs
+/// in the shell, reading what the child wrote before it ([`child_vars`]); it
+/// starts, as do the fd install, the `{var}` the shell keeps, the subshell's
+/// own-var save and the pending-break accounting that follow each word,
+/// with the shell's own state ([`Vproc::vpid`], the deferral and bang paths
+/// too). The shell's state is back before it returns, parked or not. zsh
+/// code: [`apply`].
+pub fn apply_in_child(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	unit: &Arc<Unit>,
+	list: u32,
+	line: u32,
+	owner: Owner,
+) -> Result<(), Halt> {
+	if unit.mode.dialect() != Dialect::Bash {
+		return apply(k, vp, cx, unit, list, line, owner);
+	}
+	let shell_redirs_in_child = std::mem::replace(&mut k.redirs_in_child, true);
+	let res = apply(k, vp, cx, unit, list, line, owner);
+	k.redirs_in_child = shell_redirs_in_child;
+	res
+}
+
+/// The child bash forks for a command's redirections, as one command's
+/// words and their expansion passes share it ([`ScratchIo::child`]): what
+/// the child wrote, laid over the shell's state as it is at each pass, and
+/// the child's generator and clock. Over the shell's current state, not a
+/// copy kept from the first pass: what the shell's own side wrote between
+/// passes (a `{var}` the install assigned, a `${ }` body) still shows.
+///
+/// [`ScratchIo::child`]: super::proc::ScratchIo::child
+pub struct ChildState {
+	writes: ChildWrites,
+	/// The child's `$RANDOM` generator and `$SECONDS` clock.
+	clock:  super::proc::Clock,
+}
+
+/// What a command's child wrote, where its vproc keeps its state.
+enum ChildWrites {
+	/// The root vproc's: each store record (`None`: removed), as
+	/// [`state::Root::end_child`] returns them.
+	Root(Vec<(KeyBuf, Option<Record>)>),
+	/// A forked vproc's: its image's changes, the locals it set (scope
+	/// index, name, value), and whether it assigned a locale variable
+	/// ([`Vproc::locale_gen`] `None`).
+	Forked {
+		image:      ImageDiff,
+		locals:     Vec<(usize, BString, Option<state::Var>)>,
+		locale_set: bool,
+	},
+}
+
+impl Default for ChildWrites {
+	fn default() -> Self {
+		Self::Root(Vec::new())
+	}
+}
+
+/// The shell's own state, set aside while an expansion pass of a word of
+/// redirections bash makes in a child runs on the child's state
+/// ([`enter_child`]); [`leave_child`] puts it back and keeps what the pass
+/// wrote.
+pub struct ShellState {
+	clock:  Option<super::proc::Clock>,
+	pid:    Option<crate::bash::ids::Vpid>,
+	/// A forked vproc's image, locale count and scope maps as they were
+	/// (the root vproc's records are put back by [`state::Root::end_child`]).
+	forked: Option<(Image, Option<u64>, Vec<state::ScopeVars>)>,
+	/// The command's [`ChildState`], its box kept for [`leave_child`].
+	child:  Option<Box<ChildState>>,
+}
+
+/// Start an expansion pass of a word of redirections bash makes in a child
+/// ([`Kernel::redirs_in_child`]) on that child's state: the shell's state
+/// with the child's earlier writes ([`ChildState`], kept in `sc`, the
+/// scratch of the command's op) laid over it, the child's clock, and a
+/// reserved pid for `$BASHPID`. It copies nothing the pass does not write:
+/// the root vproc's pass runs on the store, every record it writes put back
+/// at [`leave_child`] ([`state::Root::begin_child`]); a forked vproc's
+/// image and scope maps are shared with the pass, which copies one only to
+/// write it.
+#[cold]
+#[inline(never)]
+pub fn enter_child(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	sc: &mut Scratch,
+) -> ShellState {
+	let mut child = sc.io.as_mut().and_then(|io| io.child.take());
+	let clock = child
+		.as_deref()
+		.map_or_else(|| k.fork_clock(vp), |c| c.clock);
+	let writes = child.as_deref_mut().map(|c| std::mem::take(&mut c.writes));
+	let forked = if vp.image.is_none() {
+		let writes = match writes {
+			Some(ChildWrites::Root(writes)) => writes,
+			_ => Vec::new(),
+		};
+		k.root.begin_child(cx.store, writes);
+		None
+	} else {
+		let base = vp.image.clone().unwrap_or_default();
+		let vars: Vec<state::ScopeVars> = vp.scopes.iter().map(|s| s.vars.clone()).collect();
+		let locale = vp.locale_gen;
+		if let Some(ChildWrites::Forked { image, locals, locale_set }) = writes {
+			vp.image = Some(Image::patched(base.clone(), image));
+			for (i, name, var) in locals {
+				if let Some(scope) = vp.scopes.get_mut(i) {
+					scope.vars.insert(name, var);
+				}
+			}
+			if locale_set {
+				vp.locale_gen = None;
+			}
+		}
+		Some((base, locale, vars))
+	};
+	// The vpid bash's fork would take, peeked without consuming one: a word
+	// that reads `$BASHPID` needs a value distinct from the shell, and a
+	// command with no vpid left still fails to fork as bash's does. Peeked
+	// again at each pass: a `$( )` an earlier pass started took the one
+	// peeked then.
+	let child_vpid = crate::bash::ids::Vpid(k.next_vpid);
+	ShellState {
+		clock: vp.clock.replace(clock),
+		pid: k.redirs_child_pid.replace(child_vpid),
+		forked,
+		child,
+	}
+}
+
+/// End the pass [`enter_child`] started: the shell's state is back, and
+/// what the pass's child wrote is kept in `sc` for the command's next word
+/// or pass (dropped with the op's scratch).
+#[cold]
+#[inline(never)]
+pub fn leave_child(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	sc: &mut Scratch,
+	shell: ShellState,
+) {
+	let ShellState { clock, pid, forked, child } = shell;
+	k.redirs_child_pid = pid;
+	let child_clock = std::mem::replace(&mut vp.clock, clock);
+	let writes = match forked {
+		None => ChildWrites::Root(k.root.end_child(cx.store)),
+		Some((base, locale, vars)) => {
+			let image = vp.image.as_ref().map_or_default(|image| image.diff(&base));
+			vp.image = Some(base);
+			let mut locals = Vec::new();
+			for (i, shell_vars) in vars.into_iter().enumerate() {
+				let Some(scope) = vp.scopes.get_mut(i) else {
+					continue;
+				};
+				if scope.vars.same(&shell_vars) {
+					continue;
+				}
+				for (name, var) in &scope.vars {
+					if shell_vars.get(name) != Some(var) {
+						locals.push((i, name.clone(), var.clone()));
+					}
+				}
+				scope.vars = shell_vars;
+			}
+			let locale_set = vp.locale_gen.is_none();
+			vp.locale_gen = locale;
+			ChildWrites::Forked { image, locals, locale_set }
+		},
+	};
+	let Some(child_clock) = child_clock else {
+		return;
+	};
+	let mut child = child.unwrap_or_else(|| {
+		Box::new(ChildState { writes: ChildWrites::default(), clock: child_clock })
+	});
+	child.writes = writes;
+	child.clock = child_clock;
+	sc.io().child = Some(child);
+}
+
+/// The variables the child of the command whose op scratch is `sc` wrote
+/// in its words so far, with their values (`None`: unset), into `out`: a
+/// `${ }` or `${| }` there, which bash runs in that child, reads them
+/// ([`super::exec::start_sub`]). A local the child wrote hides a global of
+/// its name.
+pub fn child_vars(sc: &Scratch, out: &mut state::VarMap) {
+	let Some(child) = sc.io.as_ref().and_then(|io| io.child.as_deref()) else {
+		return;
+	};
+	let var = |rec: Option<&Record>| match rec {
+		Some(Record::Var(v)) => Some(v.clone()),
+		_ => None,
+	};
+	match &child.writes {
+		ChildWrites::Root(writes) => {
+			for (key, rec) in writes {
+				if let KeyBuf::Var(name) = key {
+					out.insert(name.clone(), var(rec.as_ref()));
+				}
+			}
+			for (key, rec) in writes {
+				if let KeyBuf::Local { name, .. } = key {
+					out.insert(name.clone(), var(rec.as_ref()));
+				}
+			}
+		},
+		ChildWrites::Forked { image, locals, .. } => {
+			for (name, rec) in image.vars() {
+				out.insert(name.clone(), var(rec));
+			}
+			for (_, name, value) in locals {
+				out.insert(name.clone(), value.clone());
+			}
+		},
+	}
 }
 
 /// Apply redirection list `list` of `unit` for `owner`.
@@ -471,14 +702,15 @@ fn target_fd(
 	closing: bool,
 	record: bool,
 	line: u32,
-) -> Result<i32, Diag> {
+) -> Result<i32, Halt> {
 	match &r.fd {
 		RedirFdIr::Default => Ok(default_fd(r.op)),
 		RedirFdIr::Num(n) => Ok(*n as i32),
 		RedirFdIr::Var(name) => {
 			if closing {
-				return var_fd(k, vp, cx, name)
-					.ok_or_else(|| Diag::AmbiguousRedirect { word: name.clone() });
+				return var_fd(k, vp, cx, name).ok_or_else(|| {
+					fail(k, vp, cx, line, Diag::AmbiguousRedirect { word: name.clone() })
+				});
 			}
 			let fd = super::jobctl::lowest_free_fd(k, vp, 10);
 			assign_fd_var(k, vp, cx, name, fd, record, line)?;
@@ -500,7 +732,7 @@ fn assign_fd_var(
 	fd: i32,
 	record: bool,
 	line: u32,
-) -> Result<(), Diag> {
+) -> Result<(), Halt> {
 	let before = if record {
 		var_before(k, vp, cx, name)
 	} else {
@@ -510,6 +742,21 @@ fn assign_fd_var(
 	let lhs = Lhs { name: base, index, append: false };
 	let value = AssignValue::Scalar(BString::from(fd.to_string()));
 	if let Err(d) = builtins::set_value(k, cx, vp, lhs, value, Level::Dynamic) {
+		// An arithmetic subscript error is bash's `array_expand_index`:
+		// `top_level_cleanup`, then `jump_to_top_level (DISCARD)`, before
+		// the redirection reports anything of its own. Where bash makes the
+		// redirection in a fork of its own (`record`: an external's, a
+		// `( … )`'s), that DISCARD ends only the fork, with status 1: the
+		// command fails and the line goes on.
+		if super::exec::cleanup_jump(vp, &d) {
+			k.diag(cx, vp, line, d);
+			if record {
+				return Err(Halt::Failed);
+			}
+			let flow = Flow::DiscardTop(1);
+			super::exec::jump_out(k, cx, vp, true, &flow);
+			return Err(Halt::Flow(flow));
+		}
 		// bash: the assignment's error, then this one. `sh_invalidid` is a
 		// builtin error, named by the simple command's word if it has one
 		// (`exec: `10': not a valid identifier`).
@@ -524,7 +771,7 @@ fn assign_fd_var(
 		};
 		k.diag(cx, vp, line, d);
 		let msg = format!("{}: cannot assign fd to variable", name.as_bstr()).into();
-		return Err(Diag::Usage { msg });
+		return Err(fail(k, vp, cx, line, Diag::Usage { msg }));
 	}
 	if let Some(var) = before {
 		let var = VarFd { fd, ..var };
@@ -638,8 +885,7 @@ fn install(
 	let record = matches!(r.fd, RedirFdIr::Var(_)) && forgets_vars(k, cx, vp, owner);
 	match r.op {
 		RedirKind::HereDoc | RedirKind::HereString => {
-			let fd =
-				target_fd(k, vp, cx, r, false, record, line).map_err(|d| fail(k, vp, cx, line, d))?;
+			let fd = target_fd(k, vp, cx, r, false, record, line)?;
 			let h = FdRef::mem(MemBuf::new(target.to_vec()));
 			set_fd(vp, fd, Some(h));
 			Ok(())
@@ -647,8 +893,7 @@ fn install(
 		RedirKind::DupIn | RedirKind::DupOut => {
 			let closing = target.as_slice() == b"-";
 			if closing {
-				let fd =
-					target_fd(k, vp, cx, r, true, false, line).map_err(|d| fail(k, vp, cx, line, d))?;
+				let fd = target_fd(k, vp, cx, r, true, false, line)?;
 				set_fd(vp, fd, None);
 				super::exec::coproc_fd_closed(k, vp, cx, fd);
 				return Ok(());
@@ -680,8 +925,7 @@ fn install(
 					let err = std::io::Error::other(crate::bash::fd::BadFd);
 					return Err(fail(k, vp, cx, line, Diag::Io { path, err }));
 				};
-				let fd = target_fd(k, vp, cx, r, false, record, line)
-					.map_err(|d| fail(k, vp, cx, line, d))?;
+				let fd = target_fd(k, vp, cx, r, false, record, line)?;
 				set_fd(vp, fd, Some(h));
 				if moving && src != fd {
 					set_fd(vp, src, None);
@@ -706,8 +950,7 @@ fn install(
 			Err(fail(k, vp, cx, line, Diag::AmbiguousRedirect { word: target.clone() }))
 		},
 		RedirKind::Close => {
-			let fd =
-				target_fd(k, vp, cx, r, true, false, line).map_err(|d| fail(k, vp, cx, line, d))?;
+			let fd = target_fd(k, vp, cx, r, true, false, line)?;
 			set_fd(vp, fd, None);
 			super::exec::coproc_fd_closed(k, vp, cx, fd);
 			Ok(())
@@ -727,14 +970,12 @@ fn install(
 			// its slot free, so the fd is the same on resume.
 			let fd = match &r.fd {
 				RedirFdIr::Var(_) => super::jobctl::lowest_free_fd(k, vp, 10),
-				_ => {
-					target_fd(k, vp, cx, r, false, false, line).map_err(|d| fail(k, vp, cx, line, d))?
-				},
+				_ => target_fd(k, vp, cx, r, false, false, line)?,
 			};
 			// bash moves a `{var}` fd to 10 or above with `F_DUPFD`, which
 			// fails past `ulimit -n`.
 			let limit = vp
-				.rlimits
+				.rlimits()
 				.iter()
 				.find(|(res, ..)| *res == crate::bash::host::Rlimit::Nofile)
 				.and_then(|&(_, soft, _)| soft);
@@ -750,10 +991,10 @@ fn install(
 			}
 			open_into(k, vp, cx, &[fd], target, flags, line)?;
 			if let RedirFdIr::Var(name) = &r.fd
-				&& let Err(d) = assign_fd_var(k, vp, cx, name, fd, record, line)
+				&& let Err(halt) = assign_fd_var(k, vp, cx, name, fd, record, line)
 			{
 				set_fd(vp, fd, None);
-				return Err(fail(k, vp, cx, line, d));
+				return Err(halt);
 			}
 			Ok(())
 		},
@@ -951,7 +1192,7 @@ fn collecting(k: &Kernel, vp: &Vproc) -> bool {
 /// ([`fail_in_child`]): `false`, and the stage ends ([`end_collect`]).
 fn collect(
 	k: &mut Kernel,
-	vp: &mut Vproc,
+	vp: &Vproc,
 	cx: &mut Cx<'_>,
 	unit: &Unit,
 	r: &RedirIr,
@@ -976,7 +1217,7 @@ fn collect(
 /// or what makes it bad.
 fn child_steps(
 	k: &mut Kernel,
-	vp: &mut Vproc,
+	vp: &Vproc,
 	cx: &mut Cx<'_>,
 	unit: &Unit,
 	r: &RedirIr,
@@ -986,10 +1227,10 @@ fn child_steps(
 	let mut add = Vec::with_capacity(2);
 	match r.op {
 		RedirKind::Close => {
-			add.push(ChildRedir::Close { fd: target_fd(k, vp, cx, r, true, false, line)? });
+			add.push(ChildRedir::Close { fd: child_fd(r) });
 		},
 		RedirKind::DupIn | RedirKind::DupOut if target.as_slice() == b"-" => {
-			add.push(ChildRedir::Close { fd: target_fd(k, vp, cx, r, true, false, line)? });
+			add.push(ChildRedir::Close { fd: child_fd(r) });
 		},
 		RedirKind::DupIn | RedirKind::DupOut => {
 			let (digits, moving) = match target.strip_suffix(b"-") {
@@ -1005,7 +1246,7 @@ fn child_steps(
 					let err = std::io::Error::other(crate::bash::fd::BadFd);
 					return Err(Diag::Io { path: dup_name(unit, r, src, target), err });
 				}
-				let fd = target_fd(k, vp, cx, r, false, false, line)?;
+				let fd = child_fd(r);
 				let diag = diag_prefix(k, cx, vp, line, &dup_name(unit, r, src, target));
 				add.push(ChildRedir::Dup { fd, src, diag });
 				if moving && src != fd {
@@ -1028,7 +1269,7 @@ fn child_steps(
 		| RedirKind::Append
 		| RedirKind::Clobber
 		| RedirKind::ReadWrite => {
-			let fd = target_fd(k, vp, cx, r, false, false, line)?;
+			let fd = child_fd(r);
 			let flags = open_flags(k, vp, cx, r.op, target);
 			add.push(child_open(k, vp, cx, vec![fd], target, flags, line)?);
 		},
@@ -1037,6 +1278,17 @@ fn child_steps(
 		},
 	}
 	Ok(add)
+}
+
+/// The fd redirection `r` of the process targets ([`child_steps`]): its
+/// number or the operator's default. Never a `{var}` fd ([`childable`]):
+/// the shell assigns those, so the line discard an arithmetic subscript
+/// error makes there ([`assign_fd_var`]) never reaches the process's steps.
+const fn child_fd(r: &RedirIr) -> i32 {
+	match r.fd {
+		RedirFdIr::Num(n) => n as i32,
+		_ => default_fd(r.op),
+	}
 }
 
 /// A redirection the engine finds bad (`d`) while it collects them for the
@@ -1383,8 +1635,7 @@ fn zsh_install(
 			let h = FdRef::mem(MemBuf::new(target.to_vec()));
 			if let RedirFdIr::Var(name) = &r.fd {
 				set_fd(vp, fd, Some(h));
-				return assign_fd_var(k, vp, cx, name, fd, false, line)
-					.map_err(|d| fail(k, vp, cx, line, d));
+				return assign_fd_var(k, vp, cx, name, fd, false, line);
 			}
 			place_on(k, vp, cx, fd, h, false)
 		},
@@ -1396,7 +1647,7 @@ fn zsh_install(
 			let output = r.op == RedirKind::DupOut;
 			let src = if target.as_slice() == b"p" {
 				// The coprocess: `>&p` writes its input, `<&p` reads its output.
-				let Some(co) = vp.coprocs.last() else {
+				let Some(co) = vp.coprocs().last() else {
 					return Err(fail(k, vp, cx, line, zsh_msg("no coprocess".into())));
 				};
 				Some(if output { co.write } else { co.read })
@@ -1425,8 +1676,7 @@ fn zsh_install(
 			let fd = zsh_target_fd(k, vp, cx, r).map_err(|d| fail(k, vp, cx, line, d))?;
 			if let RedirFdIr::Var(name) = &r.fd {
 				set_fd(vp, fd, Some(h));
-				return assign_fd_var(k, vp, cx, name, fd, false, line)
-					.map_err(|d| fail(k, vp, cx, line, d));
+				return assign_fd_var(k, vp, cx, name, fd, false, line);
 			}
 			place_on(k, vp, cx, fd, h, output)
 		},
@@ -1450,8 +1700,7 @@ fn zsh_install(
 			let h = zsh_open(k, vp, cx, target, flags, line)?;
 			if let RedirFdIr::Var(name) = &r.fd {
 				set_fd(vp, fd, Some(h));
-				return assign_fd_var(k, vp, cx, name, fd, false, line)
-					.map_err(|d| fail(k, vp, cx, line, d));
+				return assign_fd_var(k, vp, cx, name, fd, false, line);
 			}
 			// `<>` is both: never part of a multio.
 			if r.op == RedirKind::ReadWrite {

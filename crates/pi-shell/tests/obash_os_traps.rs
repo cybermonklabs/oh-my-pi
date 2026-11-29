@@ -19,12 +19,17 @@ fn external_signal_runs_trap_in_a_busy_function() {
 	assert_eq!(out.stdout, b"trapped\nstatus=23\n");
 }
 
+/// A signal that comes while a foreground command runs is trapped after the
+/// command ends. The foreground command sends the signal to the shell
+/// itself (`$$` is the shell's pid, expanded before the command starts)
+/// and goes on: the signal is pending while the command still runs, with
+/// nothing to wait for, so a loaded machine cannot send it before the
+/// command starts or after the shell has exited.
 #[test]
 fn trapped_signal_waits_for_foreground_command() {
 	let out = output(obash().args([
 		"-c",
-		"trap 'echo trapped' USR1; (/bin/sleep .05; /bin/kill -USR1 $$) & /bin/sh -c '/bin/sleep \
-		 .2; echo child'; echo done",
+		"trap 'echo trapped' USR1; /bin/sh -c \"/bin/kill -USR1 $$; echo child\"; echo done",
 	]));
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	assert_eq!(out.stdout, b"child\ntrapped\ndone\n");
@@ -81,4 +86,24 @@ fn ignored_traps_are_inherited_by_external_programs() {
 		output(obash().args(["-c", "trap '' USR1; /bin/sh -c 'kill -USR1 $$; echo inherited'"]));
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	assert_eq!(out.stdout, b"inherited\n");
+}
+
+/// A signal trapped while the shell waits for a foreground command is held
+/// until that command ends, also when a background job sends it and the
+/// shell reaps that job while it waits. The job sends the signal only once
+/// the foreground command has made its mark (so the shell already waits for
+/// it), and the foreground command ends only once the job is gone (`kill -0`
+/// fails once the shell has reaped it), so both the signal and the reap come
+/// inside the wait on any machine.
+#[test]
+fn trapped_signal_waits_for_foreground_command_across_a_background_reap() {
+	let out = output(obash().args([
+		"-c",
+		"trap 'echo trapped' USR1; m=${TMPDIR:-/tmp}/obash-trap-mark.$$; /bin/sh -c 'until [ -e \
+		 \"$1\" ]; do sleep 0.01; done; kill -USR1 \"$2\"' _ \"$m\" $$ & p=$!; /bin/sh -c ': > \
+		 \"$1\"; while kill -0 \"$2\" 2>/dev/null; do sleep 0.01; done; echo child' _ \"$m\" \
+		 \"$p\"; rm -f \"$m\"; echo done",
+	]));
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert_eq!(out.stdout, b"child\ntrapped\ndone\n");
 }

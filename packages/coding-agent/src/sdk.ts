@@ -72,6 +72,7 @@ import {
 	enabledProviderModels,
 	formatModelString,
 	formatModelStringWithRouting,
+	formatUnauthenticatedNamedModelsError,
 	getModelMatchPreferences,
 	type ModelMatchPreferences,
 	modelNotFoundMessage,
@@ -224,18 +225,13 @@ import {
 	loadEffectiveAuthAccountPolicyConfig,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
-import { providerContextCut } from "./session/context-cut";
 import { CostCapError, type CostGateApi, guardStreamFn } from "./session/cost-gate";
 import type { CyberPolicyClosureApi } from "./session/cyber-policy-closure";
 import {
 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
 	formatCredentialDisabledNotice,
 } from "./session/credential-disabled-notice";
-import {
-	createSessionDateCwdReminderJournal,
-	type DateCwdReminderJournal,
-	DateCwdReminderInjector,
-} from "./session/date-cwd-reminder";
+import { createSessionDateCwdReminderJournal, DateCwdReminderInjector } from "./session/date-cwd-reminder";
 import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
 import { recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
 import {
@@ -261,8 +257,10 @@ import {
 	resolveRetryFallbackChainKey,
 	resolveUnavailableModelReplacement,
 } from "./session/retry-fallback-chains";
+import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
+import { kRequestImagePlaceholder } from "./session/session-stats";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { SessionManager } from "./session/session-manager";
 import { memoryRecallScope } from "./session/session-memory";
@@ -437,6 +435,7 @@ import {
 import { cfgTtsr } from "./export/ttsr-settings";
 import { cfgDisabledProviders, cfgEnabledModels, cfgEnabledProviders, cfgModelRoles } from "./config/model-settings";
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
+import { getEditStore } from "./edit/store";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
 	cfgImagesBlockImages,
@@ -726,6 +725,15 @@ export interface CreateAgentSessionOptions {
 	 * the model session_init recorded.
 	 */
 	modelPatternChainFallback?: boolean;
+	/**
+	 * The one `retry.fallbackChains` key this session's own model walks: no model-selector, wildcard,
+	 * other role or `default` chain applies to it, and context promotion is off. A hinted role (the
+	 * advisor's) keeps its own chain. A deferred pattern without working credentials is replaced by
+	 * neither a configured chain nor `modelPatternAuthFallback`, only by a later pattern; when none
+	 * has them, session creation fails naming them. A subagent whose model a selector named sets its
+	 * `subagent:<id>` role while `task.namedModelFallback` is off.
+	 */
+	exclusiveRetryFallbackRole?: string;
 	/** Thinking selector. Default: from settings, else unset */
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); retry-fallback recovery re-clamps to it. */
@@ -892,7 +900,7 @@ export interface CreateAgentSessionOptions {
 	subagentEventBus?: EventBus;
 
 	/** Skills. Default: discovered from multiple locations */
-	skills?: Skill[];
+	skills?: readonly Skill[];
 	/**
 	 * Forwarded by a parent session when spawning a subagent so the child
 	 * skips full skill discovery (perf only — not an opt-out request). When
@@ -1122,10 +1130,23 @@ export interface CreateAgentSessionOptions {
 
 /** Saved models were exhausted without permission to substitute another model. */
 export class SessionModelRestoreError extends Error {
-	constructor(modelSelector: string) {
-		super(`Could not restore model ${modelSelector}`);
+	/**
+	 * `removedProvider` names the `retry.fallbackChains` remedy, which only
+	 * applies when the saved selector's provider is gone; a present provider
+	 * whose model is missing has no key to walk, so it is left out.
+	 */
+	constructor(modelSelector: string, removedProvider = false) {
+		super(sessionModelRestoreMessage(modelSelector, removedProvider));
 		this.name = "SessionModelRestoreError";
 	}
+}
+
+/** The refusal text, with the `--model` remedy and, for a removed provider, the key remedy. */
+export function sessionModelRestoreMessage(modelSelector: string, removedProvider: boolean): string {
+	const base = `Could not restore model ${modelSelector}. Use --model to choose a model`;
+	return removedProvider
+		? `${base}, or add a retry.fallbackChains key that maps the old selector to the new one.`
+		: `${base}.`;
 }
 
 /** Result from createAgentSession */
@@ -2534,7 +2555,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		);
 	};
 
-	let skills: Skill[];
+	let skills: readonly Skill[];
 	let skillWarnings: SkillWarning[];
 	if (options.skills !== undefined) {
 		skills = options.skills;
@@ -3300,38 +3321,69 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// honors the last active role in either case.
 		const sessionRetryLimit = restoredSessionModelIndex >= 0 ? restoredSessionModelIndex : sessionModelStrings.length;
 		if (!hasExplicitModel && sessionRetryLimit > 0) {
+			const retryCandidates = sessionModelStrings.slice(0, sessionRetryLimit);
+			const adoptRestoredSessionModel = (
+				restored: { model: Model; thinkingLevel?: ConfiguredThinkingLevel },
+				index: number,
+			): void => {
+				const restoredModel = restored.model;
+				model = restoredModel;
+				modelFallbackMessage = undefined;
+				restoredSessionModelIndex = index;
+				restoredSessionThinkingLevel = restored.thinkingLevel;
+				// Recompute thinking-level from scratch against the reclaimed
+				// model: any value derived from the earlier fallback model's
+				// `thinking.defaultLevel` must not become sticky.
+				adoptThinkingForModel(restoredModel);
+				prewarmUnlessPaused(restoredModel);
+			};
 			const restoreSessionModel = (): boolean => {
-				for (let i = 0; i < sessionRetryLimit; i++) {
-					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i]);
+				for (let i = 0; i < retryCandidates.length; i++) {
+					const restored = resolveSessionModelSelector(modelRegistry, retryCandidates[i]);
 					if (restored) {
-						const restoredModel = restored.model;
-						model = restoredModel;
-						modelFallbackMessage = undefined;
-						restoredSessionModelIndex = i;
-						restoredSessionThinkingLevel = restored.thinkingLevel;
-						// Recompute thinking-level from scratch against the reclaimed
-						// model: any value derived from the earlier fallback model's
-						// `thinking.defaultLevel` must not become sticky.
-						adoptThinkingForModel(restoredModel);
-						prewarmUnlessPaused(restoredModel);
+						adoptRestoredSessionModel(restored, i);
 						return true;
+					}
+					// A later saved model cannot bypass a retired preferred selector:
+					// discovery and its exact migration key decide that selector first.
+					if (resolveRetiredSessionModel(modelRegistry, settings, retryCandidates[i]).kind !== "present") {
+						return false;
 					}
 				}
 				return false;
+			};
+			// A retired candidate that neither migrated nor could be skipped refuses
+			// the resume outright, even when a lower-priority candidate restored.
+			const restoreRetiredSessionModel = (): void => {
+				for (let i = 0; i < retryCandidates.length; i++) {
+					const resolution = resolveRetiredSessionModel(modelRegistry, settings, retryCandidates[i]);
+					if (resolution.kind === "present") continue;
+					if (resolution.kind === "refused") throw new SessionModelRestoreError(retryCandidates[i], true);
+					adoptRestoredSessionModel(resolution, i);
+					return;
+				}
 			};
 			if (!restoreSessionModel()) {
 				// The saved candidates weren't in the static+cached catalog. If any
 				// belongs to a discovery-backed provider that hasn't been fetched
 				// yet (models.yml `discovery:` or extension `fetchDynamicModels`),
-				// trigger a cache-aware, provider-scoped discovery pass and retry
-				// before resume silently downgrades to the default role. The
-				// registry coalesces this with any matching request already running
-				// in the SDK's startup background refresh.
+				// trigger a cache-aware, provider-scoped discovery pass and retry.
+				// Only then may a candidate whose provider is gone migrate through
+				// its own `retry.fallbackChains` key; nothing else downgrades to
+				// the default role silently. The registry coalesces this with any
+				// matching request already running in the SDK's startup
+				// background refresh.
 				const candidateProviders = sessionModelDiscoveryProviders(
 					modelRegistry,
-					sessionModelStrings.slice(0, sessionRetryLimit),
+					retryCandidates,
 					disabledProviderIds(settings),
 				);
+				for (const selector of retryCandidates) {
+					for (const provider of retiredSessionModelMigrationProviders(modelRegistry, settings, selector)) {
+						candidateProviders.add(provider);
+					}
+				}
+				let discovered = false;
 				if (candidateProviders.size > 0) {
 					// This skips the static reload and all-other-runtime restore
 					// performed by `refreshProvider`, so unrelated runtime providers
@@ -3339,8 +3391,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					await logger.time("restoreSessionModelDiscoveryFallback", () =>
 						modelRegistry.refreshDiscoverableProviders(candidateProviders, "online-if-uncached"),
 					);
-					restoreSessionModel();
+					discovered = restoreSessionModel();
 				}
+				if (!discovered) restoreRetiredSessionModel();
 			}
 		}
 		// Exhaust persisted candidates (including configured and extension discovery)
@@ -3489,12 +3542,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// empty or exhausted chain refuses the spawn instead of letting another
 			// model answer as the one requested.
 			const chainFallback = options.modelPatternChainFallback === true;
+			// A subagent held to its named models (`exclusiveRetryFallbackRole`) takes no configured chain and
+			// no parent model here: only a later entry of its own list replaces one without working
+			// credentials, and when none can, the session is refused naming them.
+			const heldToNamedModels = options.exclusiveRetryFallbackRole !== undefined;
+			const unauthenticatedNamedModels: string[] = [];
 			const replaceUnavailableSubagentModel = async (
 				requestedSelector: string,
 				requestedModel: Model | undefined,
 				cause: string,
 			) => {
-				if (!cfgRetryModelFallback.get(settings)) return undefined;
+				if (!cfgRetryModelFallback.get(settings) || heldToNamedModels) return undefined;
 				const replacement = await resolveUnavailableModelReplacement(
 					{
 						chains: cfgRetryFallbackChains.get(settings),
@@ -3669,7 +3727,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// (#5325): a false "no credentials" here now walks or refuses the chain.
 				// A pool-restricted session rejects instead of resolving nothing, and
 				// that is this model's unavailability, not a startup failure.
-				if (options.modelPatternAuthFallback || chainFallback) {
+				if (options.modelPatternAuthFallback || chainFallback || heldToNamedModels) {
 					const primaryKey = await probeModelApiKey(modelRegistry, primary.model, providerSessionId);
 					if (primaryKey !== kNoAuth && !isAuthenticated(primaryKey)) {
 						const cause = "has no working credentials";
@@ -3682,6 +3740,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							selectedExplicitThinkingLevel = replacement.thinkingLevel !== undefined;
 							authFallbackUsed = true;
 							startupReplacement = describeStartupReplacement(pattern, replacement.chainKey, cause);
+						} else if (heldToNamedModels) {
+							const named = formatModelStringWithRouting(primary.model);
+							if (!unauthenticatedNamedModels.includes(named)) unauthenticatedNamedModels.push(named);
+							continue;
 						} else if (options.modelPatternAuthFallback) {
 							const fallback = parseModelPattern(
 								options.modelPatternAuthFallback,
@@ -3775,6 +3837,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				settleDeferredModel(selectedModel, startupReplacement ?? usageFallbackReason);
 				break;
+			}
+			if (!model && unauthenticatedNamedModels.length > 0) {
+				throw new Error(formatUnauthenticatedNamedModelsError(unauthenticatedNamedModels));
 			}
 			if (!model && chainFallback) {
 				const requestedSelector = expandedModelPatterns[0]?.pattern ?? deferredModelPatterns[0];
@@ -5090,20 +5155,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// a provider that 400s on them (#5400) — and routes that strip images,
 		// whose blocks would otherwise be normalized and published for nothing.
 		// Read both dynamically so a `/model` switch or setting change takes
-		// effect on the next turn.
+		// effect on the next turn. The agent's tokenizer reads the same policy,
+		// so the context figure counts each image as the request sends it.
+		const imagePlaceholder = (activeModel: Model | undefined): string | undefined => {
+			if (cfgImagesBlockImages.get(settings)) return "Image reading is disabled.";
+			if (activeModel && !sendsImageInputOnWire(activeModel)) {
+				return "[image omitted: the active model does not support image input]";
+			}
+			return undefined;
+		};
 		const convertToLlmWithBlockImages = (messages: AgentMessage[]): Message[] => {
 			const converted = convertToLlm(messages);
-			if (cfgImagesBlockImages.get(settings)) {
-				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
-			}
-			const activeModel = agent?.state.model ?? model;
-			if (activeModel && !sendsImageInputOnWire(activeModel)) {
-				return replaceLlmImagesWithText(
-					converted,
-					"[image omitted: the active model does not support image input]",
-				);
-			}
-			return converted;
+			const placeholder = imagePlaceholder(agent?.state.model ?? model);
+			return placeholder === undefined ? converted : replaceLlmImagesWithText(converted, placeholder);
 		};
 
 		// Final convertToLlm: live provider replay drops API-level refusal errors,
@@ -5156,15 +5220,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// One transform per conversation: the date/cwd reminder remembers what each
 		// conversation was sent, and the image clamp what each request dropped, so
 		// the main loop and every advisor get their own. Only the main loop
-		// journals its reminders in the session and asks the session's cut rule
-		// about its forced image drops: an advisor's history is not the session's.
-		// A side request (`buildSideRequestContext`) is no part of the history
-		// either: it reads the conversation's image drops and changes none.
+		// journals its reminders in the session, and only its injector hears of the
+		// session's compactions: an advisor's history is not the session's. A side
+		// request (`buildSideRequestContext`) is no part of the history either: it
+		// reads the conversation's image drops and changes none.
 		const createTransformProviderContext = (
-			journal?: DateCwdReminderJournal,
+			injector = new DateCwdReminderInjector(),
 			imageClamp = new ProviderImageClamp(),
 		) => {
-			const dateCwdReminder = new DateCwdReminderInjector(journal);
 			const sideImageClamp = imageClamp.sideRequestClamp();
 			return async (context: Context, transformModel: Model, request?: ProviderContextRequest): Promise<Context> => {
 				const clamp = request?.sideRequest ? sideImageClamp : imageClamp;
@@ -5184,23 +5247,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
 				// their tool-schema prefix cache (#7404).
-				return dateCwdReminder.transform(
+				return injector.transform(
 					transformed,
 					formatLocalCalendarDate(),
 					normalizePromptPath(sessionManager.getCwd()),
 				);
 			};
 		};
-		// A request past the image budget cannot be served without the drop, so the rule admits it
-		// as forced; asking it logs the decision. Each forced drop is kept in the session, so a resumed
-		// process drops the same images.
-		const mainImageClamp = new ProviderImageClamp(site => {
-			if (session) session.admitsProviderContextCut(providerContextCut(site));
-		}, sessionImageDropRecord(sessionManager));
-		const transformProviderContext = createTransformProviderContext(
-			createSessionDateCwdReminderJournal(sessionManager),
-			mainImageClamp,
-		);
+		const dateCwdReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
+		// Each forced drop is kept in the session, so a resumed process drops the same images.
+		const mainImageClamp = new ProviderImageClamp(undefined, sessionImageDropRecord(sessionManager));
+		const transformProviderContext = createTransformProviderContext(dateCwdReminder, mainImageClamp);
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
 		};
@@ -5319,6 +5376,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
 		/** The main request in flight: the provider it went to, and the model it went out as (the prompt cache's key). */
 		let mainRequest: { provider: string; cacheModelKey: string } | undefined;
+		// The image policy of the main loop's latest conversion, and of the request in flight: the
+		// setting can change before that request's reply is saved, so the reply carries its own.
+		let convertedImagePlaceholder: string | null = null;
+		let mainRequestImagePlaceholder: string | null = null;
 
 		agent = new Agent({
 			initialState: {
@@ -5337,7 +5398,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// The Kimi Code format the requests go out in, read per call as `primaryStreamFn` adds it: the strict
 			// hash, the fallback lookup and the declared tools read the model the request goes out as in it.
 			kimiApiFormatResolver: () => resolveKimiApiFormat(settings),
-			convertToLlm: convertToLlmFinal,
+			convertToLlm: messages => {
+				// Read in the same synchronous step as the conversion, so it is the policy this request applies.
+				convertedImagePlaceholder = imagePlaceholder(agent?.state.model ?? model) ?? null;
+				return convertToLlmFinal(messages);
+			},
+			imagePlaceholder,
 			onPayload,
 			onResponse,
 			sessionId: providerSessionId,
@@ -5392,6 +5458,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					provider: streamModel.provider,
 					cacheModelKey: promptCacheModelKey(streamModel, merged.kimiApiFormat),
 				};
+				mainRequestImagePlaceholder = convertedImagePlaceholder;
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
@@ -5464,9 +5531,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// the key its own requests go out under.
 		agent.subscribe(event => {
 			if (event.type === "message_end" && event.message.role === "assistant" && mainRequest !== undefined) {
-				(event.message as typeof event.message & { [kUsageLimitRequestProvider]?: string })[
-					kUsageLimitRequestProvider
-				] = mainRequest.provider;
+				const issued = event.message as typeof event.message & {
+					[kUsageLimitRequestProvider]?: string;
+					[kRequestImagePlaceholder]?: string | null;
+				};
+				issued[kUsageLimitRequestProvider] = mainRequest.provider;
+				issued[kRequestImagePlaceholder] = mainRequestImagePlaceholder;
 				event.message.promptCacheModelKey = mainRequest.cacheModelKey;
 			} else if (event.type === "turn_end" || event.type === "agent_end") {
 				mainRequest = undefined;
@@ -5646,6 +5716,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			disableModelFallback: options.disableModelFallback,
+			exclusiveRetryFallbackRole: options.exclusiveRetryFallbackRole,
 			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 			prewalk,
@@ -5712,6 +5783,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			transformContext,
 			transformProviderContext,
 			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
+			dateCwdReminder,
 			onPayload,
 			onResponse,
 			sideStreamFn: settingsAwareStreamFn,
@@ -5787,6 +5859,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// after a reset (#13370). The tools snapshot into THIS store, not the
 		// AgentSession's own lazy field.
 		session.registerSessionChangeCallback(() => toolSession.editStore?.clear());
+		// Dispose closes the tool session's edit store and the advisors', or a parked
+		// subagent's keeps their native snapshots until a collection their small JS
+		// wrappers never trigger. Through the getter, so a store no call created yet
+		// is created closed and a late call records nothing. Every advisor runtime,
+		// rebuilt or not, runs its tools against the one advisor tool session above,
+		// for as long as this session lives, so its store closes here and not when
+		// an advisor runtime stops.
+		session.addRetainedMemoryRelease(() => {
+			getEditStore(toolSession).close();
+			getEditStore(advisorToolSession).close();
+		});
 		if (ownedSkillDescriptionStore) {
 			// Let in-flight compressions land before releasing the file.
 			session.addDisposer(
@@ -6171,11 +6254,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						// The teardown stops the workers' turns and their own jobs: a vibe turn the
 						// parent's teardown interrupts is not resumed (`docs/vibe-mode.md`).
 						try {
-							await vibeRegistry.suspendScope(
-								vibeRegistry.ownerScope(vibeParentSession),
-								scopedAsyncJobManager,
-								"stop",
-							);
+							await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
 						} catch (error) {
 							logger.warn("Session dispose: suspending vibe workers failed", { error: String(error) });
 						}
@@ -6392,9 +6471,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformContext: async messages => wrapSteeringForModel(messages),
 					// The primary's chain, reminder placements and count-clamp image drops, so the capture matches its
 					// cached prompt; a drop of its own (a forced count drop, its byte-clamp drops) stays its own, out of
-					// the session's record, and never asks the session's cut rule.
+					// the session's record.
 					transformProviderContext: createTransformProviderContext(
-						{ ...createSessionDateCwdReminderJournal(sessionManager), record: () => {} },
+						new DateCwdReminderInjector({
+							...createSessionDateCwdReminderJournal(sessionManager),
+							record: () => {},
+						}),
 						mainImageClamp.sideRequestClamp(),
 					),
 					temperature: agent.temperature,

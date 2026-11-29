@@ -27,13 +27,13 @@ use std::{
 	task::{Context, Poll, Waker},
 };
 
-use bstr::{BStr, BString};
+use bstr::BString;
 
 use super::{
 	Cx, Kernel, Shell,
 	exec::{self, Flow},
 	proc::{Frame, FrameKind, JobState, PendingWrite, Saved, Saves, Scratch, ScriptKind, Vproc},
-	state,
+	state, untrapped as rule,
 };
 use crate::bash::{
 	ControlHandle,
@@ -41,16 +41,11 @@ use crate::bash::{
 	host::{ExtProc, OsHandle, PgroupSpec, ProcEvent},
 	ids::{Dialect, JobId, Platform, Vpid},
 	ir::{Opcode, Unit},
-	signal::{SigSet, SigTarget, Signal},
-	store::{KeyBuf, OptId, TrapKey},
+	signal::{SigTarget, Signal},
+	store::{KeyBuf, MiscKey, OptId, TrapKey},
 	term::{SetWhen, TermFlag, Termios},
 	zshopt::ZshOpt,
 };
-
-/// The action text handed to [`crate::bash::Host::set_signal_trap`] for a
-/// signal the interactive shell catches itself (any non-empty action
-/// catches; the text is not run).
-const CATCH: &[u8] = b"interactive";
 
 /// The interactive shell's process groups (zsh `mypgrp`, `origpgrp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,8 +78,8 @@ pub struct JobCtl {
 	/// `(vproc, job key)` for vprocs outside the shell's foreground job
 	/// ([`leader_of`]): a background job and what it runs, a command
 	/// substitution (`None`: no job, the shell's own group). Kept here
-	/// rather than in the vproc (idle vproc ≤ 2 KiB); only while the
-	/// shell does job control.
+	/// rather than in the vproc (idle vproc ≤ 2,048 B back to back); only while
+	/// the shell does job control.
 	leaders:     Vec<(Vpid, Option<Vpid>)>,
 	/// Terminal modes of stopped jobs, put back by `fg` (zsh `jn->ty`).
 	job_modes:   Vec<(Vpid, Termios)>,
@@ -154,9 +149,13 @@ impl JobCtl {
 	}
 }
 
-/// zsh `sigmsg`: how a signal is named in job notices.
-pub const fn sigmsg(sig: Signal) -> &'static str {
+/// zsh `sigmsg`: how a signal is named in job notices on `platform`. The
+/// text is that of the name zsh's build gave the signal's number
+/// ([`Signal::zsh_name`]): on Linux 29 is `POLL` (`pollable event
+/// occurred`), and 6 is `ABRT` (`abort`), as in zsh after 5.9.
+pub const fn sigmsg(sig: Signal, platform: Platform) -> &'static str {
 	match sig {
+		Signal::Io if matches!(platform, Platform::Linux) => "pollable event occurred",
 		Signal::Hup => "hangup",
 		Signal::Int => "interrupt",
 		Signal::Quit => "quit",
@@ -226,10 +225,10 @@ pub fn format_job(vp: &Vproc, number: u32, how: JobLine, platform: Platform) -> 
 	let word: String = match job.state {
 		JobState::Running if how.conted => "continued".into(),
 		JobState::Running => "running".into(),
-		JobState::Stopped(sig) => sigmsg(sig).into(),
+		JobState::Stopped(sig) => sigmsg(sig, platform).into(),
 		JobState::Done(0) => "done".into(),
 		JobState::Done(status) => match death_signal(status, platform) {
-			Some(sig) => sigmsg(sig).into(),
+			Some(sig) => sigmsg(sig, platform).into(),
 			None => format!("exit {status:<4}"),
 		},
 	};
@@ -387,7 +386,8 @@ pub fn init_io(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	k.jobctl.fg = Some(vp.vpid);
 	// zsh `init_signals`: an interactive zsh starts every signal at its
 	// default, so what was ignored on entry is not passed on to its
-	// commands (except `QUIT`, which it records as ignored).
+	// commands (except `QUIT`, which it records as ignored), and its own
+	// handlers decide what an untrapped signal does ([`untrapped`]).
 	if vp.mode.dialect() == Dialect::Zsh {
 		for sig in cx.host.ignored_signals().iter() {
 			if sig != Signal::Quit {
@@ -395,6 +395,8 @@ pub fn init_io(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 					.set_record(cx.store, KeyBuf::Trap(TrapKey::Signal(sig)), None);
 			}
 		}
+		k.root
+			.set_record(cx.store, KeyBuf::Misc(MiscKey::HeldIgnored), None);
 	}
 	open_shtty(k, cx);
 	let monitor = state::option(&mut k.root, cx.store, vp, OptId::Monitor).unwrap_or(false);
@@ -404,11 +406,11 @@ pub fn init_io(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	{
 		k.fail(err);
 	}
-	for sig in [Signal::Int, Signal::Winch, Signal::Alrm] {
-		let _ = cx.host.set_signal_trap(sig, Some(BStr::new(CATCH)));
-	}
-	for sig in held_ignored(k).iter() {
-		let _ = cx.host.set_signal_trap(sig, Some(BStr::new(b"")));
+	// Its own catches and ignores ([`catches`], [`ignores`]), asked for
+	// through the one rule ([`rule::reinstall_these`]).
+	let own = CAUGHT.into_iter().chain(IGNORED).chain(STOPS);
+	if let Err(err) = rule::reinstall_these(k, cx, vp, own) {
+		k.fail(err);
 	}
 }
 
@@ -428,15 +430,27 @@ fn open_shtty(k: &mut Kernel, cx: &mut Cx<'_>) {
 	}
 }
 
-/// The signals the interactive shell ignores itself (zsh `init_signals`):
-/// `QUIT` and `TERM`, and the terminal stop signals while it does job
-/// control.
-const fn held_ignored(k: &Kernel) -> SigSet {
-	let mut set = SigSet::EMPTY.with(Signal::Quit).with(Signal::Term);
-	if k.jobctl.pgrp.is_some() {
-		set = set.with(Signal::Tstp).with(Signal::Ttin).with(Signal::Ttou);
-	}
-	set
+/// The signals the interactive root catches for its own handlers.
+const CAUGHT: [Signal; 3] = [Signal::Int, Signal::Winch, Signal::Alrm];
+
+/// The signals the interactive root ignores.
+const IGNORED: [Signal; 2] = [Signal::Quit, Signal::Term];
+
+/// The terminal stop signals a shell doing job control ignores.
+const STOPS: [Signal; 3] = [Signal::Tstp, Signal::Ttin, Signal::Ttou];
+
+/// Whether the root catches `sig` for its interactive handler
+/// ([`untrapped`]): [`CAUGHT`], interactive only.
+pub fn catches(k: &Kernel, sig: Signal) -> bool {
+	k.jobctl.interactive && CAUGHT.contains(&sig)
+}
+
+/// Whether the root ignores `sig` itself (zsh `init_signals`,
+/// `acquire_pgrp`): [`IGNORED`] when interactive, and [`STOPS`] while it
+/// does job control.
+pub fn ignores(k: &Kernel, sig: Signal) -> bool {
+	(k.jobctl.interactive && IGNORED.contains(&sig))
+		|| (k.jobctl.pgrp.is_some() && STOPS.contains(&sig))
 }
 
 /// zsh `acquire_pgrp`: wait until the shell's group owns the terminal (a
@@ -516,26 +530,13 @@ pub fn enable_monitor(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 		k.jobctl.root = Some(vp.vpid);
 		k.jobctl.fg = Some(vp.vpid);
 	}
-	if k.jobctl.pgrp.is_none() && acquire(k, cx) {
-		for sig in [Signal::Tstp, Signal::Ttin, Signal::Ttou] {
-			let _ = cx.host.set_signal_trap(sig, Some(BStr::new(b"")));
-		}
+	if k.jobctl.pgrp.is_none()
+		&& acquire(k, cx)
+		&& let Err(err) = rule::reinstall_these(k, cx, vp, STOPS.into_iter())
+	{
+		k.fail(err);
 	}
 	true
-}
-
-/// The OS disposition the root shell asks for when its trap for `sig`
-/// changes to `action` (`None`: removed): an interactive shell keeps its
-/// own (`INT`, `WINCH`, `ALRM` caught; `QUIT`, `TERM` and, with job
-/// control, `TSTP`/`TTIN`/`TTOU` ignored) instead of the entry disposition.
-pub fn trap_disposition<'a>(k: &Kernel, sig: Signal, action: Option<&'a BStr>) -> Option<&'a BStr> {
-	if action.is_some() || !k.jobctl.interactive {
-		return action;
-	}
-	if matches!(sig, Signal::Int | Signal::Winch | Signal::Alrm) {
-		return Some(BStr::new(CATCH));
-	}
-	held_ignored(k).contains(sig).then(|| BStr::new(b""))
 }
 
 /// The interactive root got `sig` with no trap set: what zsh's handler
@@ -1009,13 +1010,14 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	k.spawned.push(Box::new(job));
 	reclaim(k, cx, Some(jvpid), false);
 	// zsh `printjob`: a newline first after a `^Z` of the job itself
-	// (`doputnl`), not after a construct's.
+	// (`doputnl`), not after a construct's; bash's line has its own
+	// ([`notice_line`]).
 	let mut line = Vec::new();
-	if sig == Signal::Tstp && !construct {
+	if sig == Signal::Tstp && !construct && vp.mode.dialect() == Dialect::Zsh {
 		line.push(b'\n');
 	}
 	let how = JobLine { thisfmt: true, pid: long_list(k, cx, vp), ..JobLine::default() };
-	if let Some(text) = format_job(vp, number, how, platform) {
+	if let Some(text) = notice_line(k, cx, vp, number, how, platform) {
 		line.extend_from_slice(&text);
 	}
 	notice(k, vp, &line);
@@ -1105,15 +1107,22 @@ pub fn give_terminal(k: &mut Kernel, cx: &mut Cx<'_>, leader: Vpid) {
 
 /// The root's foreground command (a lone external or a pipeline) is over:
 /// its group is done with, the terminal comes back. One killed by a signal
-/// other than `INT` or `PIPE` is reported (`zsh: terminated  cmd`); `INT`
-/// moves to a new line (zsh `printjob`'s `doputnl`). A pipeline's last
-/// stage running here ends only with the pipeline.
+/// other than `INT` or `PIPE` is reported: bash prints `shown` (how its
+/// last process ended; `None` for the signal's description) padded and its
+/// command `text` (`notify_of_job_status` for a foreground job:
+/// `print_pipeline` with `JLIST_STANDARD`, [`super::killed::short_notice`]),
+/// zsh `zsh: terminated  cmd`; `INT` moves to a new line (bash `wait_for`,
+/// zsh `printjob`'s `doputnl`). bash writes `(core dumped) ` before the
+/// command when the process dumped a core, which obash does not learn: a
+/// program's end reaches it as the signal alone (`ExitStatus::Signaled`).
+/// A pipeline's last stage running here ends only with the pipeline.
 pub fn fg_done(
 	k: &mut Kernel,
 	cx: &mut Cx<'_>,
 	vp: &mut Vproc,
 	killed: Option<Signal>,
 	text: &[u8],
+	shown: Option<&str>,
 ) {
 	if vp.parent.is_some() || k.jobctl.pgrp.is_none() {
 		return;
@@ -1126,8 +1135,16 @@ pub fn fg_done(
 	match killed {
 		Some(Signal::Int) => notice(k, vp, b"\n"),
 		Some(Signal::Pipe) | None => {},
+		Some(sig) if vp.mode.dialect() == Dialect::Bash => {
+			let platform = k.engine.config().platform;
+			let status: std::borrow::Cow<'_, str> =
+				shown.map_or_else(|| sig.description(platform).into(), Into::into);
+			let line = super::killed::short_notice(&status, text);
+			notice(k, vp, &line);
+		},
 		Some(sig) => {
-			let line = format!("zsh: {:<w$}", sigmsg(sig), w = sigmsg(sig).len().max(9) + 2);
+			let msg = sigmsg(sig, k.engine.config().platform);
+			let line = format!("zsh: {msg:<w$}", w = msg.len().max(9) + 2);
 			let mut line = line.into_bytes();
 			line.extend_from_slice(text);
 			line.push(b'\n');
@@ -1159,16 +1176,28 @@ pub fn job_done(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, vpid: Vpid) {
 	};
 	if k.jobctl.fg == Some(vpid) {
 		reclaim(k, cx, None, super::zle::active(vp));
-		let killed = match vp.jobs.get(number).map(|j| j.state) {
-			Some(JobState::Done(status)) => death_signal(status, platform),
-			_ => None,
-		};
+		// bash: a job a signal killed (`Job::signal`, set as it ends), not one
+		// that exited with 128 + a signal's number (an exit with 130 prints
+		// no newline). zsh mode still reads the status.
+		let killed = vp
+			.jobs
+			.get(number)
+			.and_then(|j| match (vp.mode.dialect(), j.state) {
+				(Dialect::Zsh, JobState::Done(status)) => death_signal(status, platform),
+				(Dialect::Zsh, _) => None,
+				_ => j.signal,
+			});
 		if let Some(job) = vp.jobs.get_mut(number) {
 			job.notified = true;
 		}
 		match killed {
 			Some(Signal::Int) => notice(k, vp, b"\n"),
 			Some(Signal::Pipe) | None => {},
+			Some(_) if vp.mode.dialect() == Dialect::Bash => {
+				if let Some(line) = super::killed::fg_job_line(k, cx, vp, number) {
+					notice(k, vp, &line);
+				}
+			},
 			Some(_) => {
 				let how = JobLine { thisfmt: true, pid: long_list(k, cx, vp), ..JobLine::default() };
 				if let Some(line) = format_job(vp, number, how, platform) {
@@ -1184,17 +1213,17 @@ pub fn job_done(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, vpid: Vpid) {
 }
 
 /// [`report`] at any time under `notify` (zsh `update_job` from the
-/// `SIGCHLD` handler): while the line editor waits for a key the notice
-/// goes above the line it redraws.
+/// `SIGCHLD` handler; bash `set -b`): while the line editor waits for a key
+/// the notice goes above the line it redraws.
 fn report_async(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, number: u32, platform: Platform) {
 	let how = JobLine { pid: long_list(k, cx, vp), ..JobLine::default() };
-	if let Some(line) = format_job(vp, number, how, platform)
+	if let Some(line) = notice_line(k, cx, vp, number, how, platform)
 		&& super::zle::display::print_above(k, cx, vp, &line)
 	{
 		settle_report(vp, number);
 		return;
 	}
-	report(k, vp, number, platform, how);
+	report(k, cx, vp, number, platform, how);
 }
 
 /// zsh `LONG_LIST_JOBS`: job notices show the pid (`printjob`'s `lng`).
@@ -1203,10 +1232,59 @@ fn long_list(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 		&& state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Longlistjobs).unwrap_or(false)
 }
 
+/// Job `number`'s notice in `vp`'s dialect, for a job that stopped, or
+/// ended while not in the foreground. zsh: `printjob` ([`format_job`] with
+/// `how`). bash: `notify_of_job_status` with job control, the line `jobs`
+/// prints for the job (bash `pretty_print_job` with `JLIST_STANDARD`,
+/// [`super::builtins::jobs::job_line`]: how the job ended, from its signal
+/// and its processes, never from its status alone, so an exit with 137 is
+/// `Exit 137` and only a signal seen to end it is named), after a newline
+/// for a stop, then `(wd now: DIR)` when the shell's directory is not the
+/// one the job started in. `None` when there is no such job.
+pub fn notice_line(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	number: u32,
+	how: JobLine,
+	platform: Platform,
+) -> Option<Vec<u8>> {
+	if vp.mode.dialect() == Dialect::Zsh {
+		return format_job(vp, number, how, platform);
+	}
+	let posix = state::option(&mut k.root, cx.store, vp, OptId::Posix).unwrap_or(false);
+	let home = state::lookup(&k.root, cx.store, vp, b"HOME")
+		.ok()
+		.flatten()
+		.and_then(|v| v.as_scalar().map(BString::from));
+	let home = home.as_ref().map(|h| h.as_slice());
+	let show = super::builtins::jobs::Show { posix, home, platform };
+	let job = vp.jobs.get(number)?;
+	let mut line = Vec::new();
+	if matches!(job.state, JobState::Stopped(_)) {
+		line.push(b'\n');
+	}
+	line.extend_from_slice(&super::builtins::jobs::job_line(vp, number, false, &show)?);
+	if job.wd != vp.cwd {
+		line.extend_from_slice(b"(wd now: ");
+		line.extend_from_slice(&super::builtins::dirstack::polite(home, &vp.cwd, false));
+		line.extend_from_slice(b")\n");
+	}
+	Some(line)
+}
+
 /// Print job `number`'s changed state (zsh `printjob` from `scanjobs` or
-/// `update_job`) and forget it when it is done (`deletejob`).
-fn report(k: &mut Kernel, vp: &mut Vproc, number: u32, platform: Platform, how: JobLine) {
-	if let Some(line) = format_job(vp, number, how, platform) {
+/// `update_job`; bash `notify_of_job_status`: [`notice_line`]) and forget
+/// it when it is done (`deletejob`).
+fn report(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	number: u32,
+	platform: Platform,
+	how: JobLine,
+) {
+	if let Some(line) = notice_line(k, cx, vp, number, how, platform) {
 		notice(k, vp, &line);
 	}
 	settle_report(vp, number);
@@ -1227,10 +1305,17 @@ fn settle_report(vp: &mut Vproc, number: u32) {
 
 /// zsh `deletejob` after a report: the current job falls back to the
 /// previous one (`curjob = prevjob; prevjob = job`, then `setprevjob`);
-/// bash `cleanup_dead_jobs`.
+/// bash `cleanup_dead_jobs`, which deletes none while no job may be deleted
+/// (the job stays, reported: [`Vproc::jobs_kept`]).
 fn forget(vp: &mut Vproc, number: u32) {
 	if vp.mode.dialect() != Dialect::Zsh {
-		vp.jobs.remove(number);
+		if vp.jobs_kept() {
+			if let Some(job) = vp.jobs.get_mut(number) {
+				job.notified = true;
+			}
+		} else {
+			vp.jobs.remove(number);
+		}
 		return;
 	}
 	let Some(i) = vp.jobs.list.iter().position(|j| j.number == number) else {
@@ -1280,8 +1365,22 @@ pub fn notices_before_prompt(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 		.map(|j| j.number)
 		.collect();
 	let how = JobLine { pid: long_list(k, cx, vp), ..JobLine::default() };
+	if vp.mode.dialect() == Dialect::Zsh {
+		for number in changed {
+			report(k, cx, vp, number, platform, how);
+		}
+		return;
+	}
+	// bash reports every changed job (`notify_of_job_status`), then deletes
+	// the finished ones (`cleanup_dead_jobs`): each notice carries the marks
+	// the jobs had before any of them went.
+	for &number in &changed {
+		if let Some(line) = notice_line(k, cx, vp, number, how, platform) {
+			notice(k, vp, &line);
+		}
+	}
 	for number in changed {
-		report(k, vp, number, platform, how);
+		settle_report(vp, number);
 	}
 }
 
@@ -1404,14 +1503,17 @@ pub fn check_before_exit(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> boo
 /// zsh `bin_suspend` in a shell doing job control: stop ignoring the
 /// terminal stop signals, give the terminal back to the group the shell
 /// came from (`release_pgrp`), stop with `SIGTSTP` to that group, and when
-/// continued take the terminal over again (`acquire_pgrp`). `false` without
-/// job control (the caller stops the shell as a plain process).
-pub fn suspend_shell(k: &mut Kernel, cx: &mut Cx<'_>) -> bool {
+/// continued take the terminal over again (`acquire_pgrp`), the stop
+/// signals asked for again through the one rule ([`rule::reinstall_these`]).
+/// `false` without job control (the caller stops the shell as a plain
+/// process).
+pub fn suspend_shell(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 	let Some(pgrp) = k.jobctl.pgrp else {
 		return false;
 	};
-	let stops = [Signal::Ttin, Signal::Tstp, Signal::Ttou];
-	for sig in stops {
+	// zsh `signal_default` of each, trapped or not, so that the stop below
+	// stops the shell: the rule's disposition does not apply here.
+	for sig in STOPS {
 		let _ = cx.host.set_signal_trap(sig, None);
 	}
 	if pgrp.orig != pgrp.mine
@@ -1424,10 +1526,10 @@ pub fn suspend_shell(k: &mut Kernel, cx: &mut Cx<'_>) -> bool {
 	}
 	let _ = cx.host.signal_process(-pgrp.orig, Some(Signal::Tstp));
 	k.jobctl.pgrp = None;
-	if acquire(k, cx) {
-		for sig in stops {
-			let _ = cx.host.set_signal_trap(sig, Some(BStr::new(b"")));
-		}
+	if acquire(k, cx)
+		&& let Err(err) = rule::reinstall_these(k, cx, vp, STOPS.into_iter())
+	{
+		k.fail(err);
 	}
 	true
 }
@@ -1555,20 +1657,36 @@ impl Shell {
 					self.k.ctl.notify();
 				},
 				ProcEvent::Stopped(sig) => {
-					// Every process of a stopped job reports; the job stops once.
-					let already = self.procs.iter().any(|p| {
-						p.jobs
-							.by_vpid(leader)
-							.is_some_and(|j| !j.inherited && matches!(j.state, JobState::Stopped(_)))
-					});
-					if already {
-						continue;
+					// A process of a pipeline job (bash's `waitchld` records it):
+					// the job stops once none of its processes runs
+					// ([`super::proc::Job::process_changed`]). A stop the terminal
+					// sends (`TSTP`, `TTIN`, `TTOU`) reaches the job's process
+					// group: each of its processes, those obash runs itself too.
+					if let Some(process) = self.job_process_of(leader, vpid) {
+						let was = self.job_stopped(leader);
+						let terminal = matches!(sig, Signal::Tstp | Signal::Ttin | Signal::Ttou);
+						let reached = if terminal {
+							self.job_vpids(leader)
+						} else {
+							vec![process]
+						};
+						for p in reached {
+							self.job_changed(cx, p, Some(sig));
+						}
+						if was || !self.job_stopped(leader) {
+							continue;
+						}
+					} else {
+						// Every process of a stopped job reports; the job stops once.
+						if self.job_stopped(leader) {
+							continue;
+						}
+						self.job_changed(cx, leader, Some(sig));
 					}
 					let fg = self.k.jobctl.fg == Some(leader);
 					if let Some(p) = self.procs.iter_mut().find(|p| p.vpid == leader) {
 						p.stopped = true;
 					}
-					self.job_changed(cx, leader, Some(sig));
 					let Some(owner) = self
 						.procs
 						.iter()
@@ -1583,12 +1701,14 @@ impl Shell {
 					if fg {
 						reclaim(&mut self.k, cx, Some(leader), false);
 						let mut line = Vec::new();
-						if sig == Signal::Tstp {
+						let zsh = self.procs[owner].mode.dialect() == Dialect::Zsh;
+						if sig == Signal::Tstp && zsh {
 							line.push(b'\n');
 						}
 						let pid = long_list(&mut self.k, cx, &self.procs[owner]);
 						let how = JobLine { thisfmt: true, pid, ..JobLine::default() };
-						if let Some(text) = format_job(&self.procs[owner], number, how, platform) {
+						let ovp = &self.procs[owner];
+						if let Some(text) = notice_line(&mut self.k, cx, ovp, number, how, platform) {
 							line.extend_from_slice(&text);
 						}
 						notice(&mut self.k, &mut self.procs[owner], &line);
@@ -1610,10 +1730,59 @@ impl Shell {
 					self.procs[owner].blocked = None;
 					self.k.ctl.notify();
 				},
-				ProcEvent::Continued => self.job_changed(cx, leader, None),
+				ProcEvent::Continued => {
+					let process = self.job_process_of(leader, vpid).unwrap_or(leader);
+					self.job_changed(cx, process, None);
+				},
 				ProcEvent::Exited(_) => {},
 			}
 		}
+	}
+
+	/// Whether the owner of job `leader` lists it stopped.
+	fn job_stopped(&self, leader: Vpid) -> bool {
+		self.procs.iter().any(|p| {
+			p.jobs
+				.by_vpid(leader)
+				.is_some_and(|j| !j.inherited && matches!(j.state, JobState::Stopped(_)))
+		})
+	}
+
+	/// The processes of pipeline job `leader` ([`super::proc::Job::procs`]):
+	/// `None` for a job of one process, which stops as a whole.
+	fn job_procs(&self, leader: Vpid) -> Option<&super::proc::JobProcs> {
+		self
+			.procs
+			.iter()
+			.find_map(|p| p.jobs.by_vpid(leader).filter(|j| !j.inherited))
+			.and_then(|j| j.procs.as_deref())
+	}
+
+	/// The vpids of the processes of pipeline job `leader`
+	/// ([`Self::job_procs`]).
+	fn job_vpids(&self, leader: Vpid) -> Vec<Vpid> {
+		self
+			.job_procs(leader)
+			.map_or_else(Vec::new, |procs| procs.list.iter().map(|q| q.vpid).collect())
+	}
+
+	/// The process of pipeline job `leader` ([`Self::job_procs`]) that the
+	/// program vproc `vpid` waits for is part of: the stage `vpid` is, or the
+	/// one it runs below.
+	fn job_process_of(&self, leader: Vpid, vpid: Vpid) -> Option<Vpid> {
+		let procs = self.job_procs(leader)?;
+		let mut at = Some(vpid);
+		while let Some(v) = at {
+			if procs.list.iter().any(|q| q.vpid == v) {
+				return Some(v);
+			}
+			at = self
+				.procs
+				.iter()
+				.find(|p| p.vpid == v)
+				.and_then(|p| p.parent);
+		}
+		None
 	}
 
 	/// Whether the program vproc `vpid` waits for is stopped now (`true`
@@ -1678,8 +1847,9 @@ impl Shell {
 		// A continue queued behind those notices (zsh `bg` as the shell's
 		// last command) was requested on the control word, which no step
 		// applies any more: it reaches its job here.
-		for (target, sig) in self.k.ctl.take_signals() {
-			self.deliver(cx, target, sig);
+		let (signals, first) = self.k.ctl.take_signals();
+		for (n, (target, sig)) in (first..).zip(signals) {
+			self.deliver(cx, target, sig, n);
 		}
 		let Some(pgrp) = self.k.jobctl.pgrp else {
 			return;
@@ -2739,5 +2909,23 @@ mod tests {
 				assert_eq!(read_terminal(&mut master, want.len()), want);
 			},
 		);
+	}
+}
+
+#[cfg(test)]
+mod signal_messages {
+	use super::{Platform, Signal, sigmsg};
+
+	/// zsh's `sig_msg` texts, which follow its build's name for the number
+	/// (`Src/signames2.awk`): on Linux 29 is `POLL`, and 6 `ABRT` as in zsh
+	/// after 5.9 (zsh 5.9 against glibc 2.32 or later says `IOT
+	/// instruction`).
+	#[test]
+	fn job_messages_follow_zshs_names_on_each_platform() {
+		assert_eq!(sigmsg(Signal::Abrt, Platform::Linux), "abort");
+		assert_eq!(sigmsg(Signal::Io, Platform::Linux), "pollable event occurred");
+		assert_eq!(sigmsg(Signal::Abrt, Platform::MacOs), "abort");
+		assert_eq!(sigmsg(Signal::Io, Platform::MacOs), "i/o ready");
+		assert_eq!(sigmsg(Signal::Kill, Platform::Linux), "killed");
 	}
 }

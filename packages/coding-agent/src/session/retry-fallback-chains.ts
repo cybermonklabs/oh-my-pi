@@ -226,6 +226,11 @@ export interface RetryFallbackRole {
 	primary: string;
 	/** Fallback selectors walked after the primary; empty explicitly disables fallbacks. */
 	chain: string[];
+	/**
+	 * The session's own model walks this chain and no other (`exclusiveRetryFallbackRole`). Settings
+	 * cannot hold it, so installing the role ignores it; `session_init` stores it for cold revival.
+	 */
+	exclusive?: true;
 }
 
 /** Reads the primary and chain installed for `role`, including an explicitly empty chain. */
@@ -310,6 +315,14 @@ export function validateRetryFallbackChains(
 	for (const key in configuredChains) {
 		const chain = configuredChains[key];
 		const keyKind = isRetryFallbackModelKey(key) ? "model" : "role";
+		const resolvesMigrationTarget =
+			Array.isArray(chain) &&
+			chain.length > 0 &&
+			chain.every(selectorStr => {
+				if (typeof selectorStr !== "string") return false;
+				const parsed = parseRetryFallbackSelector(selectorStr, modelRegistry);
+				return parsed !== undefined && modelRegistry.find(parsed.provider, parsed.id) !== undefined;
+			});
 		if (keyKind === "model") {
 			if (isRetryFallbackWildcardKey(key)) {
 				const { provider } = parseRetryFallbackWildcard(key, candidate =>
@@ -324,7 +337,8 @@ export function validateRetryFallbackChains(
 					report(`Invalid model selector key in retry.fallbackChains: ${key}`);
 				} else if (
 					!modelRegistry.find(parsedKey.provider, parsedKey.id) &&
-					!isDiscoveryPending(parsedKey.provider)
+					!isDiscoveryPending(parsedKey.provider) &&
+					!(resolvesMigrationTarget && !modelRegistry.hasProvider(parsedKey.provider))
 				) {
 					report(`retry.fallbackChains key references unknown model: ${key}`);
 				}

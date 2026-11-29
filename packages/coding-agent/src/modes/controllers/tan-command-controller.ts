@@ -14,8 +14,9 @@ import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE } from "../../session/messages";
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
-import { createSubagentSettings, followMCPTools } from "../../task/executor";
-import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
+import { followMCPTools, recordMCPToolGrants } from "../../task/executor";
+import { createSubagentSettings } from "../../task/subagent-settings";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../session/session-entries";
 import type { InteractiveModeContext } from "../types";
 
 import { cfgTaskEnableLsp } from "../../task/settings";
@@ -200,8 +201,13 @@ export class TanCommandController {
 					// Mint proxies at clone time (not dispatch time) and subscribe first,
 					// so the clone follows MCP reloads for its whole run. A fork of the owner
 					// starts from the owner's view, so it renders the owner's exact tools.
+					// The clone's dispose closes its view and keeps the view's grants on the
+					// clone's record, where a revive of the parked clone reads them back.
 					const mcpFollower = mcpManager
-						? followMCPTools(mcpManager, { scope: cloneManager.getSessionId() })
+						? followMCPTools(mcpManager, {
+								scope: cloneManager.getSessionId(),
+								onClose: recordMCPToolGrants(cloneId),
+							})
 						: undefined;
 					try {
 						try {

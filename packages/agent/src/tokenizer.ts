@@ -1,4 +1,4 @@
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
 import { isFactoryDroidGeminiWire, keepsFactoryGeminiReasoning } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { ollamaChatDropsOwnThinking } from "@oh-my-pi/pi-ai/providers/ollama";
@@ -9,19 +9,30 @@ import {
 	replaysNativeResponsesTurn,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import {
+	dropsForeignThinking,
 	dropsForeignReasoningPayload,
 	isSameModelTurn,
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { isImageBlock } from "@oh-my-pi/pi-ai/types";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
-import { materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, materializeString, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
+import { wrapFileMention } from "./compaction/messages";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
 import type { AgentMessage } from "./types";
+
+/**
+ * Each count writes a message's tool-call arguments (and replayed server-tool blocks), which are any
+ * JSON, as deep as a transcript line holds: one nested past `JSON.stringify`'s recursion skips the
+ * attempt that would run out of stack (1.5 s or more each time) and goes to the deep writer. A bigint
+ * is written as its decimal string.
+ */
+const COUNTED_JSON = { bigintAsString: true, probeDepth: true } as const;
 
 const testEnv = Bun.env.NODE_ENV === "test";
 
@@ -49,6 +60,7 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		thinking?: Model["thinking"];
 		reasoning?: boolean;
 		requestModelId?: string;
+		providerType?: string;
 	};
 
 /** The model an assistant turn's native reasoning (signed thinking, Responses history) is replayed to. */
@@ -81,6 +93,16 @@ export interface TokenizerOptions {
 	 * reasoning or its signature. Default: true.
 	 */
 	nativeHistoryReplay?: boolean;
+	/**
+	 * Text the counted input carries in place of each image block, snapcompact
+	 * frames included: a request that sends no images (the coding-agent's
+	 * `images.blockImages` notice, or its notice for a model that cannot read
+	 * them) or the plain-text transcript a summarizer reads. Each image then
+	 * counts this text, not its pixels; a request that collapses a run of
+	 * adjacent images into one notice is overcounted by the rest. Unset, each
+	 * image is charged at its pixel size.
+	 */
+	imagePlaceholder?: string;
 }
 
 /**
@@ -209,10 +231,10 @@ interface MessageEstimate {
  * is fixed at construction, so a cached count can never straddle two
  * encodings. An `Agent` owns one for its active model (swapping the instance
  * when the model's encoding, image or thinking-replay pricing, replay
- * identity or native-history replay state changes); one-shot flows construct
- * their own for the model that will be billed. Known tokenizer families use
- * exact native counts; other models are counted in o200k_base, which bills
- * unknown readers closer than a bytes/4 guess.
+ * identity, native-history replay state or image placeholder changes);
+ * one-shot flows construct their own for the model that will be billed.
+ * Known tokenizer families use exact native counts; other models are counted
+ * in o200k_base, which bills unknown readers closer than a bytes/4 guess.
  */
 export class Tokenizer {
 	readonly #encoding: natives.Encoding | null;
@@ -225,11 +247,15 @@ export class Tokenizer {
 	readonly #readsDeploymentSignatures: boolean;
 	/** Factory's Gemini generate wire, whose replay pass keeps only Google-origin reasoning. */
 	readonly #factoryGeminiWire: boolean;
+	/** The reader {@link dropsForeignThinking} judges another model's thinking for. */
+	readonly #thinkingReader: Parameters<typeof dropsForeignThinking>[1] | undefined;
 	readonly reasoningReplayKey: string;
 	/** How the reader bills replayed signed thinking (catalog `thinking-replay-tokens`). */
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
 	/** Whether the counted request replays native Responses history; see {@link TokenizerOptions}. */
 	readonly nativeHistoryReplay: boolean;
+	/** What the counted input carries in place of each image; see {@link TokenizerOptions}. */
+	readonly imagePlaceholder: string | undefined;
 
 	/** Exact counts only; byte fallbacks remain mode-dependent and uncached. */
 	readonly #nativeCounts = new LRUCache<string, number>({
@@ -271,9 +297,23 @@ export class Tokenizer {
 			model?.api === "factory-droid-agent" &&
 			model.id !== undefined &&
 			isFactoryDroidGeminiWire({ id: model.id, requestModelId: model.requestModelId });
+		this.#thinkingReader =
+			model?.api && model.provider && model.id
+				? {
+						api: model.api,
+						provider: model.provider,
+						id: model.id,
+						reasoning: model.reasoning === true,
+						requestModelId: model.requestModelId,
+						thinking: model.thinking,
+						providerType: model.providerType,
+						compat: model.compat,
+					}
+				: undefined;
 		this.reasoningReplayKey = reasoningReplayKey(model);
 		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
+		this.imagePlaceholder = options?.imagePlaceholder;
 	}
 
 	get encoding(): natives.Encoding | null {
@@ -310,7 +350,8 @@ export class Tokenizer {
 	 * (prune/shake/strip-images) calls `invalidateMessageCache`; streaming
 	 * assistants bypass the memo entirely (see the message-cache settle-gate
 	 * invariant). Image blocks charge {@link imageTokens}, the same estimate
-	 * the native remote-compaction probe applies.
+	 * the native remote-compaction probe applies, or the text of the
+	 * {@link imagePlaceholder} the counted input carries in their place.
 	 */
 	countMessage(message: AgentMessage, options?: MessageCountOptions): number {
 		const floored = options?.excludeEncryptedReasoning === true;
@@ -327,6 +368,16 @@ export class Tokenizer {
 		if (floored) entry.floored = result;
 		else entry.default = result;
 		return result;
+	}
+
+	/**
+	 * Drop the memoized estimates of `message`. A message a history drops can
+	 * outlive it: a session keeps the message of each entry before a compaction's
+	 * cut as its transcript, with the body moved to a store, and a memo keyed by
+	 * its identity would keep its counts for the session's life.
+	 */
+	forget(message: AgentMessage): void {
+		this.#estimates.delete(message);
 	}
 
 	/**
@@ -355,6 +406,12 @@ export class Tokenizer {
 	 */
 	imageTokens(size: ImageSize | null | undefined, detail?: ImageDetail): number {
 		return estimateImageTokens(size, detail, this.#frameBilling.rule);
+	}
+
+	/** What an image block costs the counted input: its {@link imagePlaceholder} text, else {@link imageTokens}. */
+	#imageBlockTokens(image: Pick<ImageContent, "data" | "detail">): number {
+		if (this.imagePlaceholder !== undefined) return this.countTokens(this.imagePlaceholder);
+		return this.imageTokens(base64ImageSize(image.data), image.detail);
 	}
 
 	/**
@@ -409,25 +466,21 @@ export class Tokenizer {
 	}
 
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
+		const appTokens = this.#measureAppMessage(message);
+		if (appTokens !== undefined) return appTokens;
 		const fragments: string[] = [];
 		let extra = 0;
-		// Declaration-merged app roles (the coding-agent's bashExecution) are
-		// invisible to this package's union, so the discriminant is read as data.
-		const role: string = message.role;
-		if (role === "bashExecution") {
-			if ("command" in message && typeof message.command === "string") fragments.push(message.command);
-			if ("output" in message && typeof message.output === "string") fragments.push(message.output);
-			return fragments.length === 0 ? 0 : this.countTokens(fragments);
-		}
 
 		switch (message.role) {
 			case "user":
-			case "developer": {
-				// Both roles carry `string | (TextContent | ImageContent)[]` and both are
+			case "developer":
+			case "custom":
+			case "hookMessage": {
+				// All four roles carry `string | (TextContent | ImageContent)[]` and all are
 				// sent to the provider -- convertMessageToLlm handles developer alongside
-				// user -- so they are counted alike. Without the developer case the switch
-				// fell through to `default: return 0`, and the old annotation narrowed the
-				// blocks to text-only, hiding the image charge the toolResult arm applies.
+				// user -- so they are counted alike. Content that is neither (a malformed
+				// persisted custom message) is in no request: the coding-agent's
+				// `convertToLlm` drops it, and it counts 0.
 				const content = message.content;
 				if (typeof content === "string") {
 					fragments.push(content);
@@ -436,7 +489,7 @@ export class Tokenizer {
 						if (block.type === "text" && block.text) {
 							fragments.push(block.text);
 						} else if (block.type === "image") {
-							extra += this.imageTokens(base64ImageSize(block.data), block.detail);
+							extra += this.#imageBlockTokens(block);
 						}
 					}
 				}
@@ -456,6 +509,7 @@ export class Tokenizer {
 					completionsReader !== undefined && isSameModelTurn(message, completionsReader);
 				if (typeof replayedReasoning === "number") extra += replayedReasoning;
 				const signaturesPriced = this.thinkingReplayTokens === "signature";
+				const thinkingReader = this.#thinkingReader;
 				// The replay's signature rule (`transformMessages`): an aborted or
 				// errored turn's final block can hold a partial signature, and a turn
 				// whose tool calls ended without a tool-use stop is abandoned, so all
@@ -480,6 +534,9 @@ export class Tokenizer {
 					if (block.type === "text") {
 						fragments.push(block.text);
 					} else if (block.type === "thinking") {
+						// The request carries none of another model's thinking that this
+						// reader drops (`dropsForeignThinking`, the rule `transformMessages` applies).
+						if (thinkingReader && dropsForeignThinking(message, thinkingReader)) continue;
 						// `transformMessages` drops another model's empty thinking and demotes the
 						// rest to visible text; only the reader's own thinking stays native.
 						if (ollamaReader && !ownOllamaTurn) {
@@ -509,8 +566,9 @@ export class Tokenizer {
 						if (block.thinkingSignature && !abandonedToolUse && index !== untrustedIndex) signedReasoning = true;
 					} else if (block.type === "toolCall") {
 						fragments.push(block.name);
-						fragments.push(stringifyJson(block.arguments) ?? "null");
+						fragments.push(stringifyDeepJson(block.arguments, COUNTED_JSON) ?? "null");
 					} else if (block.type === "redactedThinking") {
+						if (thinkingReader && dropsForeignThinking(message, thinkingReader)) continue;
 						// Encrypted reasoning blob the provider still bills for wherever it
 						// survives replay, as above; excluded from the compaction floor for
 						// the same reason.
@@ -524,7 +582,9 @@ export class Tokenizer {
 						// still bills for it on same-provider replay; excluded from the
 						// compaction floor like other encrypted reasoning because its local
 						// byte size diverges from provider billing.
-						if (!excludeEncryptedReasoning) fragments.push(stringifyJson(block.block) ?? "null");
+						if (!excludeEncryptedReasoning) {
+							fragments.push(stringifyDeepJson(block.block, COUNTED_JSON) ?? "null");
+						}
 					}
 				}
 				// The visible text undercounts a native replay: the provider rebuilds
@@ -542,8 +602,6 @@ export class Tokenizer {
 				}
 				break;
 			}
-			case "custom":
-			case "hookMessage":
 			case "toolResult": {
 				if (typeof message.content === "string") {
 					fragments.push(message.content);
@@ -552,7 +610,7 @@ export class Tokenizer {
 						if (block.type === "text" && block.text) {
 							fragments.push(block.text);
 						} else if (block.type === "image") {
-							extra += this.imageTokens(base64ImageSize(block.data), block.detail);
+							extra += this.#imageBlockTokens(block);
 						}
 					}
 				}
@@ -581,6 +639,57 @@ export class Tokenizer {
 
 		if (fragments.length === 0) return extra;
 		return extra + this.countTokens(fragments);
+	}
+
+	/**
+	 * Tokens the coding-agent's `convertToLlm` sends for one of its app roles,
+	 * or `undefined` for a role this package's union names. Declaration
+	 * merging keeps those roles out of that union, so the discriminant and
+	 * every field are read as data.
+	 *
+	 * - `bashExecution` and `pythonExecution` (`!` and `$`): one user message
+	 *   rendering the command or code and its output, beside a bash run's
+	 *   terminal images. A run excluded from context (`!!` and `$$`) is in no
+	 *   request and costs nothing.
+	 * - `fileMention` (`@file`): each file's path and content in its `<file>`
+	 *   wrapper ({@link wrapFileMention}), and each attached image at the rate
+	 *   the user arm charges it.
+	 *
+	 * An execution's fixed framing (the `Ran` lead-in, code fences, exit and
+	 * truncation notices) and the newline joining one mentioned file to the next
+	 * add a few tokens per message that this leaves out.
+	 */
+	#measureAppMessage(message: AgentMessage): number | undefined {
+		const role: string = message.role;
+		const execution = role === "bashExecution" || role === "pythonExecution";
+		if (!execution && role !== "fileMention") return undefined;
+		if (execution && "excludeFromContext" in message && message.excludeFromContext) return 0;
+		const fragments: string[] = [];
+		let extra = 0;
+		if (execution) {
+			if ("command" in message && typeof message.command === "string") fragments.push(message.command);
+			if ("code" in message && typeof message.code === "string") fragments.push(message.code);
+			if ("output" in message && typeof message.output === "string") fragments.push(message.output);
+			if (role === "bashExecution" && "images" in message && Array.isArray(message.images)) {
+				const images: readonly unknown[] = message.images;
+				for (const image of images) {
+					if (isImageBlock(image)) extra += this.#imageBlockTokens(image);
+				}
+			}
+		} else if ("files" in message && Array.isArray(message.files)) {
+			const files: readonly unknown[] = message.files;
+			for (const file of files) {
+				if (!isRecord(file)) continue;
+				fragments.push(
+					wrapFileMention(
+						typeof file.path === "string" ? file.path : "",
+						typeof file.content === "string" ? file.content : "",
+					),
+				);
+				if (isImageBlock(file.image)) extra += this.#imageBlockTokens(file.image);
+			}
+		}
+		return fragments.length === 0 ? extra : extra + this.countTokens(fragments);
 	}
 
 	/**
@@ -620,12 +729,18 @@ export class Tokenizer {
 			resolveThinkingReplayTokens(model ?? {}) === this.thinkingReplayTokens &&
 			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
 			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
-			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay
+			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay &&
+			options?.imagePlaceholder === this.imagePlaceholder
 		);
 	}
 
-	/** One snapcompact frame at the active model's price for its pixel size; unreadable frames cost the ceiling. */
+	/**
+	 * One snapcompact frame at the active model's price for its pixel size;
+	 * unreadable frames cost the ceiling, and a frame the counted input carries
+	 * as text its {@link imagePlaceholder}.
+	 */
 	#frameTokens(data: string): number {
+		if (this.imagePlaceholder !== undefined) return this.countTokens(this.imagePlaceholder);
 		const size = base64ImageSize(data);
 		return size ? snapcompact.frameTokens(this.#frameBilling, size) : snapcompact.FRAME_TOKEN_ESTIMATE;
 	}

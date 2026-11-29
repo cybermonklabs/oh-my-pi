@@ -927,7 +927,7 @@ pub(crate) mod held {
 	/// unpark between. A shell that waits for that output to be out sleeps
 	/// there until the output is out; a shell that does not wait has by then
 	/// run what comes next. `Err` names what was seen last once 10 s pass.
-	pub(crate) fn once_the_shell_waits<T>(
+	fn once_the_shell_waits<T>(
 		runtime: &tokio::runtime::Handle,
 		before: &HashSet<u32>,
 		mut look: impl FnMut() -> T,
@@ -952,6 +952,29 @@ pub(crate) mod held {
 			}
 			std::thread::sleep(Duration::from_millis(1));
 		}
+	}
+
+	/// How long the shell must still be waiting once it is first seen
+	/// waiting. The held output stays held all that time, so a shell that
+	/// waits for it sleeps through it; a wait that gives up after a shorter
+	/// bound, or a park on something other than the held output, has run
+	/// what comes next by then. 2 s is the hold these tests had before they
+	/// waited for the event: their input, not a value the shell computes.
+	pub(crate) const STILL_WAITING: Duration = Duration::from_secs(2);
+
+	/// `look`'s result once the shell is first seen waiting on output a
+	/// writer thread holds ([`once_the_shell_waits`]), and again
+	/// [`STILL_WAITING`] later, with that output still held: `[first,
+	/// later]`. `Err` names what was seen last if the shell is never seen
+	/// waiting within 10 s.
+	pub(crate) fn while_the_shell_waits<T>(
+		runtime: &tokio::runtime::Handle,
+		before: &HashSet<u32>,
+		mut look: impl FnMut() -> T,
+	) -> Result<[T; 2], String> {
+		let first = once_the_shell_waits(runtime, before, &mut look)?;
+		std::thread::sleep(STILL_WAITING);
+		Ok([first, look()])
 	}
 }
 
@@ -1019,6 +1042,14 @@ mod tests {
 
 	async fn sh(session: &mut Session, command: &str) -> Captured {
 		capture(session, RunOptions::new(command)).await
+	}
+
+	/// A shell loop that ends once `go` exists, looking every 10 ms. The
+	/// interval stays: the `sleep` runs in the engine, not as a process, and
+	/// in `background_output_is_captured_when_waited_in_starting_run` the job
+	/// parked in it is the Blocked event the test waits for.
+	fn until_exists(go: &std::path::Path) -> String {
+		format!("while [ ! -e '{}' ]; do sleep 0.01; done", go.display())
 	}
 
 	/// Exercise tracing through the real engine, native tools, spawner and
@@ -1611,10 +1642,18 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_old_background_tool_runs_cannot_claim_the_next_root() {
 		let mut session = session();
-		let (_, old) =
-			trace_capture(&mut session, "{ /bin/sleep 0.05; timeout 1 /usr/bin/printf old; } &").await;
+		let dir = tempfile::tempdir().unwrap();
+		let go = dir.path().join("go");
+		// The old job's tool call comes once the next run has started (it
+		// makes `go`), and that run waits for the job to end.
+		let job = format!("{{ {}; timeout 1 /usr/bin/printf old; }} &", until_exists(&go));
+		let (_, old) = trace_capture(&mut session, &job).await;
 		let old_version = old.version();
-		let (captured, next) = trace_capture(&mut session, "/bin/sleep 0.15; echo next").await;
+		let next_run = format!(": > '{}'; wait; echo next", go.display());
+		let (captured, next) =
+			tokio::time::timeout(Duration::from_secs(20), trace_capture(&mut session, &next_run))
+				.await
+				.expect("the next run's `wait` for the old job never ended");
 		assert_eq!(captured.stdout, "next\n");
 		assert_eq!(trace_output(&next.snapshot()), captured.stdout);
 		assert_eq!(old.version(), old_version);
@@ -1705,9 +1744,18 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_old_background_work_never_enters_a_successive_run() {
 		let mut session = session();
-		let (_, first) = trace_capture(&mut session, "(/bin/sleep 0.1; /usr/bin/printf old) &").await;
+		let dir = tempfile::tempdir().unwrap();
+		let go = dir.path().join("go");
+		// The old job writes once the next run has started (it makes `go`),
+		// and that run waits for the job to end.
+		let job = format!("({}; /usr/bin/printf old) &", until_exists(&go));
+		let (_, first) = trace_capture(&mut session, &job).await;
 		let first_version = first.version();
-		let (captured, second) = trace_capture(&mut session, "/bin/sleep 0.2; echo new").await;
+		let next_run = format!(": > '{}'; wait; echo new", go.display());
+		let (captured, second) =
+			tokio::time::timeout(Duration::from_secs(20), trace_capture(&mut session, &next_run))
+				.await
+				.expect("the next run's `wait` for the old job never ended");
 		assert_eq!(captured.stdout, "new\n");
 		assert_eq!(trace_output(&second.snapshot()), "new\n");
 		assert_eq!(first.version(), first_version, "closed run streams stop observing late output");
@@ -1762,25 +1810,73 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn background_output_stays_with_starting_run() {
-		for command in [
-			"(sleep 0.3; echo late) &",
-			"(sleep 0.3; /bin/echo late) &",
-			"{ sleep 0.3; echo late >&2; } &",
-		] {
+		let dir = tempfile::tempdir().unwrap();
+		for (i, job) in ["(GO; echo late) &", "(GO; /bin/echo late) &", "{ GO; echo late >&2; } &"]
+			.into_iter()
+			.enumerate()
+		{
+			// The job writes once the next run has started (it makes `go`),
+			// and that run waits for the job to end.
+			let go = dir.path().join(i.to_string());
+			let command = job.replace("GO", &until_exists(&go));
 			let mut s = session();
-			s.run(command, RunStdio::default(), CancellationToken::new())
+			s.run(&command, RunStdio::default(), CancellationToken::new())
 				.await
 				.unwrap();
-			let next = sh(&mut s, "sleep 1; echo second").await;
-			assert_eq!(next.stdout, "second\n", "{command}");
-			assert_eq!(next.stderr, "", "{command}");
+			let next_run = format!(": > '{}'; wait; echo second", go.display());
+			let next = tokio::time::timeout(Duration::from_secs(20), sh(&mut s, &next_run))
+				.await
+				.expect("the next run's `wait` for the job never ended");
+			assert_eq!(next.stdout, "second\n", "{job}");
+			assert_eq!(next.stderr, "", "{job}");
 		}
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn background_output_is_captured_when_waited_in_starting_run() {
+		/// Rings once the run's `wait` parks on the job and the job then
+		/// parks in its loop's `sleep 0.01`: with nothing left to run, the
+		/// shell parks too. Limit: a wake that reaches `Shell::step` before
+		/// its next turn (the driver stalled 10 ms or more right after the
+		/// job's park) lets the job see `go` with no park in between.
+		#[derive(Default)]
+		struct Parked {
+			waiting: AtomicBool,
+			rang:    tokio::sync::Notify,
+		}
+		impl EventSink for Parked {
+			fn mask(&self) -> EventMask {
+				EventMask::of(crate::bash::EventKind::Blocked)
+			}
+
+			fn event(&self, ev: &crate::bash::Event<'_>) {
+				use crate::bash::{EventData::Blocked, WaitKey};
+				match ev.data {
+					Blocked { key: WaitKey::Proc(_) } => self.waiting.store(true, Ordering::Release),
+					Blocked { key: WaitKey::Task(_) } if self.waiting.load(Ordering::Acquire) => {
+						self.rang.notify_one();
+					},
+					_ => {},
+				}
+			}
+		}
+
 		let mut s = session();
-		let c = sh(&mut s, "(sleep 0.1; echo job; echo error >&2) & wait").await;
+		let dir = tempfile::tempdir().unwrap();
+		let go = dir.path().join("go");
+		// The job writes once the run waits for it and the shell has parked.
+		let command = format!("({}; echo job; echo error >&2) & wait", until_exists(&go));
+		let parked = Arc::new(Parked::default());
+		let options = RunOptions { events: Some(parked.clone()), ..RunOptions::new(command) };
+		let release = async {
+			tokio::time::timeout(Duration::from_secs(20), parked.rang.notified())
+				.await
+				.expect("the run never parked waiting for its job");
+			std::fs::write(&go, "").unwrap();
+		};
+		let run = tokio::time::timeout(Duration::from_secs(20), capture(&mut s, options));
+		let (c, ()) = tokio::join!(run, release);
+		let c = c.expect("the run's `wait` for its job never ended");
 		assert_eq!((c.outcome.status, c.stdout.as_str(), c.stderr.as_str()), (0, "job\n", "error\n"));
 	}
 
@@ -2305,9 +2401,10 @@ mod tests {
 	/// Runs `script` with fd 2 a full pipe, on the writer-thread route (the
 	/// test's child process), and fd 1 a regular file, which holds a
 	/// command's line as soon as the command wrote it. Nothing reads the pipe
-	/// until the shell is seen waiting ([`held::once_the_shell_waits`]), so
-	/// what a command hands to its writer thread stays there: a later
-	/// command's line on fd 1 by then shows that the later command ran before
+	/// until the shell is first seen waiting and again 2 s later
+	/// ([`held::while_the_shell_waits`]), so what a command hands to its
+	/// writer thread stays there: a later command's line on fd 1 at either
+	/// look shows that the later command ran before
 	/// the earlier command's output was out. Then the pipe is drained, and the
 	/// later command must run. With `traced`, the run has a trace. Returns
 	/// fd 1 while the pipe was held, fd 1 at the end, and what the drained
@@ -2331,9 +2428,10 @@ mod tests {
 		let out_w = std::fs::File::create(&out).unwrap();
 		let (driver, writers, seen) = (runtime.handle().clone(), held::writer_threads(), out.clone());
 		let held_thread = std::thread::spawn(move || {
-			let while_held = held::once_the_shell_waits(&driver, &writers, || {
+			let while_held = held::while_the_shell_waits(&driver, &writers, || {
 				std::fs::read_to_string(&seen).unwrap()
-			});
+			})
+			.map(|looks| looks.concat());
 			let mut all = Vec::new();
 			held_r.read_to_end(&mut all).unwrap();
 			(while_held, all)
@@ -2362,8 +2460,9 @@ mod tests {
 	}
 
 	/// One held-stderr case in the test's own child process: `after` is
-	/// absent while fd 2 is held, and present once it drains, and the held
-	/// text `held` reached fd 2.
+	/// absent while fd 2 is held, when the shell is first seen waiting and
+	/// still 2 s later, and present once it drains, and the held text `held`
+	/// reached fd 2.
 	#[cfg(target_os = "linux")]
 	fn next_command_waits_for_held_stderr(test: &str, script: &str, held: &str) {
 		next_command_waits_for_held_stderr_traced(test, script, held, false);

@@ -10,6 +10,7 @@ import {
 	parseStreamingJson,
 	parseStreamingJsonThrottled,
 	type ServerSentEvent,
+	stringifyDeepJson,
 } from "@oh-my-pi/pi-utils";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
@@ -462,10 +463,17 @@ function normalizeStreamingContentText(content: unknown): string {
 	return "";
 }
 
+/**
+ * Each request replays every earlier tool call's arguments, which are any JSON: arguments nested past
+ * `JSON.stringify`'s recursion skip the attempt that would run out of stack (1.5 s or more each time)
+ * and go to the deep writer.
+ */
+const TOOL_ARGUMENTS_JSON = { probeDepth: true } as const;
+
 function serializeToolArguments(value: unknown): string {
 	if (value && typeof value === "object" && !Array.isArray(value)) {
 		try {
-			return JSON.stringify(value);
+			return stringifyDeepJson(value, TOOL_ARGUMENTS_JSON) ?? "{}";
 		} catch {
 			return "{}";
 		}
@@ -477,7 +485,7 @@ function serializeToolArguments(value: unknown): string {
 		try {
 			const parsed = JSON.parse(trimmed);
 			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-				return JSON.stringify(parsed);
+				return stringifyDeepJson(parsed, TOOL_ARGUMENTS_JSON) ?? "{}";
 			}
 		} catch {}
 		return "{}";
@@ -2591,11 +2599,11 @@ export function convertMessages(
 				// Join ordinary adjacent text blocks with no separator so bridge
 				// stitching, imported transcripts, and streaming chunks keep their
 				// original byte sequence. Demoted-thinking blocks (kDemotedThinking,
-				// synthesized by transformMessages) are the one exception: bare
-				// Anthropic-dialect reasoning would otherwise glue onto the first word
-				// of the visible answer. Insert a paragraph break after them — only
-				// when another block actually follows, so a trailing demoted block
-				// never ships trailing whitespace.
+				// synthesized by transformMessages) are the one exception: a closing
+				// tag would otherwise glue onto the first word of the visible answer.
+				// Insert a paragraph break after them — only when another block
+				// actually follows, so a trailing demoted block never ships trailing
+				// whitespace.
 				assistantMsg.content = nonEmptyTextBlocks
 					.map((b, i) => {
 						const text = b.text.toWellFormed();

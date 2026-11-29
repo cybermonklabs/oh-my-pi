@@ -1,12 +1,14 @@
+import { messageEstimateVersion } from "@oh-my-pi/pi-agent-core/compaction";
 import { logger, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
 import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { findPersistedRecall, persistRecall } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
+import type { SessionEntry } from "../session/session-entries";
 import type { BasePromptRebuildOptions } from "../session/session-tools";
 import { type BankScope, ensureBankExists, type HindsightBankSet, hindsightRecallScope } from "./bank";
-import type { HindsightClientApi } from "./client";
+import { type HindsightClientApi, hindsightRecordedServer } from "./client";
 import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
@@ -23,7 +25,8 @@ import {
 	tryLoadMentalModelsBlock,
 } from "./mental-models";
 import { RecallFailureWait, type RecallWait, recallSkippedNotice } from "./recall-wait";
-import { countUserTurns, extractMessages } from "./transcript";
+import { nextRetainWindow, persistRetainedThrough } from "./retain-entry";
+import { countUserTurns, extractMessages, extractMessagesFrom, type ReadonlySessionManagerLike } from "./transcript";
 import { type DrainResult, HindsightOutbox, type RetainInput } from "./outbox";
 
 /** `notice` source of Hindsight recall/retain failures; print mode writes these to stderr. */
@@ -259,6 +262,39 @@ export interface HindsightConversationTracking {
 	readonly lastRetainedPrefixKey: string;
 	readonly mentalModelsSnippet: string | undefined;
 	readonly mentalModelsLoadedAt: number | undefined;
+	/** The entries the full-session transcript cache covers; undefined when it covers none. */
+	readonly retainedEntries: RetainedEntries | undefined;
+}
+
+/**
+ * The session entries the full-session transcript cache covers,
+ * `getEntries()[0, lastIndex]`. A retain extends the cache while they are the
+ * same objects and none of their user or assistant messages was rewritten in
+ * place: every in-place rewrite bumps its message's estimate version.
+ */
+export interface RetainedEntries {
+	first: SessionEntry;
+	last: SessionEntry;
+	lastIndex: number;
+	versions: number;
+}
+
+/** Sum of the estimate versions of the user and assistant messages in `entries[from, through]`; reads no body. */
+function retainedMessageVersions(entries: readonly SessionEntry[], from: number, through: number): number {
+	let versions = 0;
+	for (let index = from; index <= through; index++) {
+		const entry = entries[index]!;
+		if (entry.type !== "message") continue;
+		const role = entry.message.role;
+		if (role === "user" || role === "assistant") versions += messageEstimateVersion(entry.message);
+	}
+	return versions;
+}
+
+/** A retain an `agent_end` owes, and how many messages it read for it. */
+interface PendingRetain {
+	retain(): Promise<void>;
+	messages: number;
 }
 
 /** Per-session Hindsight runtime state owned by its AgentSession. */
@@ -287,6 +323,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	// or silently retaining nothing forever. Hashing is orders of magnitude
 	// cheaper than the re-formatting this cache avoids.
 	#lastRetainedPrefixKey: string = "";
+	/** The entries `#cachedTranscript` was built from by an auto-retain; unset after a retain of given messages. */
+	#retainedEntries: RetainedEntries | undefined;
+	/** In-flight transcript retain run; see {@link #requestRetain}. */
+	#retainRun?: Promise<void>;
+	/** Retain requested while {@link #retainRun} is in flight. */
+	#pendingRetain?: "auto" | "forced";
 	hasRecalledForFirstTurn: boolean;
 	lastRecallSnippet?: string;
 	#recallGeneration = 0;
@@ -333,9 +375,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	setSessionId(sessionId: string): void {
 		if (this.sessionId !== sessionId) this.#recallGeneration++;
 		this.sessionId = sessionId;
-		this.#lastRetainedMessageIndex = 0;
-		this.#cachedTranscript = "";
-		this.#lastRetainedPrefixKey = "";
+		this.#resetRetentionCache();
 	}
 
 	resetConversationTracking(): void {
@@ -343,9 +383,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.lastRetainedTurn = 0;
 		this.hasRecalledForFirstTurn = false;
 		this.lastRecallSnippet = undefined;
+		this.#resetRetentionCache();
+	}
+
+	#resetRetentionCache(): void {
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
+		this.#retainedEntries = undefined;
 	}
 
 	/** What {@link resetConversationTracking} and a transcript's mental-model reload change, for {@link restoreConversationTracking}. */
@@ -359,6 +404,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			lastRetainedPrefixKey: this.#lastRetainedPrefixKey,
 			mentalModelsSnippet: this.mentalModelsSnippet,
 			mentalModelsLoadedAt: this.mentalModelsLoadedAt,
+			retainedEntries: this.#retainedEntries,
 		};
 	}
 
@@ -378,6 +424,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#lastRetainedPrefixKey = tracking.lastRetainedPrefixKey;
 		this.mentalModelsSnippet = tracking.mentalModelsSnippet;
 		this.mentalModelsLoadedAt = tracking.mentalModelsLoadedAt;
+		this.#retainedEntries = tracking.retainedEntries;
 	}
 
 	/**
@@ -488,6 +535,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	async retainSession(messages: HindsightMessage[]): Promise<void> {
+		// The cache now follows `messages`, not the session's entries.
+		this.#retainedEntries = undefined;
 		const retainedAt = new Date();
 		const sourceTimestamp = this.#sessionSourceTimestamp() ?? retainedAt;
 		const retainFullWindow = this.config.retainMode === "full-session";
@@ -502,9 +551,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			const boundary = this.#lastRetainedMessageIndex;
 			if (boundary <= messages.length) prefixKey = extendRetentionPrefixKey("", messages, 0, boundary);
 			if (boundary > messages.length || prefixKey !== this.#lastRetainedPrefixKey) {
-				this.#lastRetainedMessageIndex = 0;
-				this.#cachedTranscript = "";
-				this.#lastRetainedPrefixKey = "";
+				this.#resetRetentionCache();
 				prefixKey = "";
 			}
 			hashedThrough = this.#lastRetainedMessageIndex;
@@ -517,14 +564,22 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			const windowTurns = this.config.retainEveryNTurns + this.config.retainOverlapTurns;
 			const target = sliceLastTurnsByUserBoundary(messages, windowTurns);
 			documentId = `${this.sessionId}-${retainedAt.getTime()}`;
-			this.#lastRetainedMessageIndex = 0;
-			this.#cachedTranscript = "";
-			this.#lastRetainedPrefixKey = "";
+			this.#resetRetentionCache();
 			const { transcript: windowTranscript } = prepareRetentionTranscript(target, true, { includeTimestamps: true });
 			if (!windowTranscript) return;
 			transcript = windowTranscript;
 		}
 
+		await this.#sendRetain(documentId, transcript, sourceTimestamp);
+		if (nextCachedTranscript !== undefined) {
+			this.#cachedTranscript = nextCachedTranscript;
+			// prefixKey hashes [0, hashedThrough) of this same snapshot; extend it instead of rehashing from 0.
+			this.#lastRetainedPrefixKey = extendRetentionPrefixKey(prefixKey, messages, hashedThrough, messages.length);
+			this.#lastRetainedMessageIndex = messages.length;
+		}
+	}
+
+	async #sendRetain(documentId: string, transcript: string, sourceTimestamp: Date): Promise<void> {
 		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
 		await this.client.retain(this.bankId, transcript, {
 			documentId,
@@ -534,31 +589,108 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			timestamp: sourceTimestamp,
 			async: true,
 		});
-		if (nextCachedTranscript !== undefined) {
-			this.#cachedTranscript = nextCachedTranscript;
-			// prefixKey hashes [0, hashedThrough) of this same snapshot; extend it instead of rehashing from 0.
-			this.#lastRetainedPrefixKey = extendRetentionPrefixKey(prefixKey, messages, hashedThrough, messages.length);
-			this.#lastRetainedMessageIndex = messages.length;
+	}
+
+	/**
+	 * The `full-session` retain an `agent_end` owes, reading only the messages it sends: the
+	 * messages after the entries the transcript cache covers (all of them again once those
+	 * entries changed). Undefined when the session holds no message. A `last-turn` retain
+	 * reads its window in {@link #retainSinceMarker}.
+	 */
+	#fullSessionRetain(sessionManager: ReadonlySessionManagerLike): PendingRetain | undefined {
+		const entries = sessionManager.getEntries();
+		const covered = this.#retainedEntries;
+		let from = 0;
+		let coveredVersions = 0;
+		if (
+			covered &&
+			entries[0] === covered.first &&
+			entries[covered.lastIndex] === covered.last &&
+			retainedMessageVersions(entries, 0, covered.lastIndex) === covered.versions
+		) {
+			from = covered.lastIndex + 1;
+			coveredVersions = covered.versions;
+		} else {
+			this.#resetRetentionCache();
+		}
+		const messages = extractMessagesFrom(entries, from);
+		if (from === 0 && messages.length === 0) return undefined;
+		const lastIndex = entries.length - 1;
+		const covers: RetainedEntries = {
+			first: entries[0]!,
+			last: entries[lastIndex]!,
+			lastIndex,
+			versions: coveredVersions + retainedMessageVersions(entries, from, lastIndex),
+		};
+		return { retain: () => this.#retainEntryMessages(covers, messages), messages: messages.length };
+	}
+
+	/**
+	 * Full-session retain of the cached transcript followed by `messages`, those
+	 * of the entries after the ones the cache covers; the cache then covers
+	 * `covers`.
+	 */
+	async #retainEntryMessages(covers: RetainedEntries, messages: HindsightMessage[]): Promise<void> {
+		const sourceTimestamp = this.#sessionSourceTimestamp() ?? new Date();
+		const { transcript: newPart } = prepareRetentionTranscript(messages, true, { includeTimestamps: true });
+		if (!newPart) return;
+		const transcript = this.#cachedTranscript ? `${this.#cachedTranscript}\n\n${newPart}` : newPart;
+		await this.#sendRetain(this.sessionId, transcript, sourceTimestamp);
+		this.#cachedTranscript = transcript;
+		this.#lastRetainedPrefixKey = extendRetentionPrefixKey(this.#lastRetainedPrefixKey, messages, 0, messages.length);
+		this.#lastRetainedMessageIndex += messages.length;
+		this.#retainedEntries = covers;
+	}
+
+	/**
+	 * Single-flight entry for transcript retains. At most one retain runs per session;
+	 * requests arriving meanwhile coalesce into one follow-up that re-reads the session
+	 * when it starts, so it carries the latest turns. A forced request wins over a
+	 * pending auto one. Resolves once the queue drains.
+	 */
+	#requestRetain(forced: boolean): Promise<void> {
+		this.#pendingRetain = forced || this.#pendingRetain === "forced" ? "forced" : "auto";
+		// #drainRetains always awaits before returning, so its `finally` cannot clear
+		// #retainRun before this assignment lands.
+		this.#retainRun ??= this.#drainRetains();
+		return this.#retainRun;
+	}
+
+	async #drainRetains(): Promise<void> {
+		try {
+			while (this.#pendingRetain) {
+				const kind = this.#pendingRetain;
+				this.#pendingRetain = undefined;
+				if (kind === "forced") await this.#forceRetain();
+				else await this.#retainIfDue();
+			}
+		} finally {
+			this.#retainRun = undefined;
 		}
 	}
 
-	async maybeRetainOnAgentEnd(): Promise<void> {
+	async #retainIfDue(): Promise<void> {
 		if (!this.config.autoRetain) return;
-		// Cheap gate first: most agent_end events are not retain turns, so skip text extraction.
-		const userTurns = countUserTurns(this.session.sessionManager);
+		const sessionManager = this.session.sessionManager;
+		// Cheap gate first: most turn ends are not retain turns, so skip text extraction.
+		const userTurns = countUserTurns(sessionManager);
 		if (userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return;
-		const messages = extractMessages(this.session.sessionManager);
-		if (messages.length === 0) return;
+		if (this.config.retainMode === "last-turn") {
+			await this.#retainSinceMarker(false, userTurns);
+			return;
+		}
+		const pending = this.#fullSessionRetain(sessionManager);
+		if (!pending) return;
 
 		try {
-			await this.retainSession(messages);
+			await pending.retain();
 			this.lastRetainedTurn = userTurns;
 			if (this.config.debug) {
 				logger.debug("Hindsight: auto-retain succeeded", {
 					providerSessionId: this.sessionId,
 					bankId: this.bankId,
 					userTurns,
-					messages: messages.length,
+					messages: pending.messages,
 				});
 			}
 		} catch (err) {
@@ -570,7 +702,27 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		}
 	}
 
-	async forceRetainCurrentSession(): Promise<void> {
+	/**
+	 * The retain a turn's end (`agent_end`) asks for: it runs once `retainEveryNTurns` user
+	 * turns have passed since the last one, after any in-flight retain settles.
+	 */
+	maybeRetainOnAgentEnd(): Promise<void> {
+		return this.#requestRetain(false);
+	}
+
+	/**
+	 * `/memory enqueue`: retain now, after any in-flight retain settles: the whole transcript in
+	 * `full-session` mode; in `last-turn` mode the last turns again plus anything no retain sent.
+	 */
+	forceRetainCurrentSession(): Promise<void> {
+		return this.#requestRetain(true);
+	}
+
+	async #forceRetain(): Promise<void> {
+		if (this.config.retainMode === "last-turn") {
+			await this.#retainSinceMarker(true, countUserTurns(this.session.sessionManager));
+			return;
+		}
 		const messages = extractMessages(this.session.sessionManager);
 		if (messages.length === 0) return;
 		// Forced retains are user-initiated rebuilds (`/memory enqueue`): drop the
@@ -578,9 +730,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		// when no new messages arrived since the last auto-retain — otherwise a
 		// rebuild could never recover an upstream document that was deleted or a
 		// previous async retain that never materialized.
-		this.#lastRetainedMessageIndex = 0;
-		this.#cachedTranscript = "";
-		this.#lastRetainedPrefixKey = "";
+		this.#resetRetentionCache();
 		try {
 			await this.retainSession(messages);
 			this.lastRetainedTurn = messages.filter(m => m.role === "user").length;
@@ -591,6 +741,69 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				error: String(err),
 			});
 		}
+	}
+
+	/**
+	 * A `last-turn` retain: sends what no earlier retain to this scope sent, as one new
+	 * document, then appends a marker naming the last entry it sent ({@link nextRetainWindow}).
+	 * `forced` (`/memory enqueue`) also sends the last turns again. Runs inside
+	 * {@link #drainRetains}, so two turn ends never read the same marker.
+	 */
+	async #retainSinceMarker(forced: boolean, userTurns: number): Promise<void> {
+		const sessionManager = this.session.sessionManager;
+		const scope = this.#retainScope();
+		const window = nextRetainWindow(sessionManager.getEntries(), scope, {
+			everyNTurns: this.config.retainEveryNTurns,
+			overlapTurns: this.config.retainOverlapTurns,
+			forced,
+		});
+		this.#resetRetentionCache();
+		const transcript = window
+			? prepareRetentionTranscript(window.messages, true, { includeTimestamps: true }).transcript
+			: null;
+		try {
+			if (window && transcript) {
+				const retainedAt = new Date();
+				await this.#sendRetain(
+					`${this.sessionId}-${retainedAt.getTime()}`,
+					transcript,
+					this.#sessionSourceTimestamp() ?? retainedAt,
+				);
+				// A session switch while the retain ran points the session manager at another
+				// file; the marker names an entry of the file the window came from, so only a
+				// file that holds that entry (this one, or a fork of it) records it.
+				if (sessionManager.getEntry(window.lastEntryId)) {
+					persistRetainedThrough(sessionManager, scope, window.lastEntryId);
+				}
+			}
+			this.lastRetainedTurn = userTurns;
+			if (this.config.debug) {
+				logger.debug(forced ? "Hindsight: forced retain succeeded" : "Hindsight: auto-retain succeeded", {
+					providerSessionId: this.sessionId,
+					bankId: this.bankId,
+					userTurns,
+					messages: transcript && window ? window.messages.length : 0,
+				});
+			}
+		} catch (err) {
+			logger.warn(forced ? "Hindsight: forced retain failed" : "Hindsight: auto-retain failed", {
+				providerSessionId: this.sessionId,
+				bankId: this.bankId,
+				error: String(err),
+			});
+		}
+	}
+
+	/**
+	 * Identifies the server, bank and tags a transcript retain writes to, so a retain marker
+	 * only counts for the same ones and a change of bank starts that bank's position afresh.
+	 * The server is named as a recorded recall names it, without a key the URL's userinfo or
+	 * query can carry ({@link hindsightRecordedServer}). Nothing in it derives from a
+	 * credential: the marker is written into the session, which is stored, copied and read
+	 * wherever the transcript is.
+	 */
+	#retainScope(): string {
+		return JSON.stringify(["hindsight", hindsightRecordedServer(this.config), this.bankId, this.retainTags ?? []]);
 	}
 
 	async beforeAgentStartPrompt(

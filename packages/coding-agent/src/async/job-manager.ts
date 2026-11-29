@@ -345,6 +345,8 @@ export interface AsyncJobManagerApi {
 	readonly atCapacity: boolean;
 	/** Calls `listener` whenever a job settles; returns the unsubscribe. */
 	onJobSettled(listener: () => void): () => void;
+	/** Calls `listener` after an owned delivery attempt leaves the pending-delivery bookkeeping. */
+	onDeliverySettled(listener: () => void): () => void;
 	/** Start tracking `run` as a job; returns its id. */
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string;
 	/** Deliver an already-completed result without consuming a running-job slot. */
@@ -433,6 +435,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #consumedJobResults = new Set<string>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #releasedForegroundJobs = new Set<string>();
+	/** Who hears that a released foreground job's row was discarded; dropped with the row or its promotion. */
+	readonly #discardListeners = new WeakMap<AsyncJob, () => void>();
 	#nextAutoId = 1;
 	readonly #deliverySinks = new Map<string, AsyncJobDeliverySink>();
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
@@ -447,6 +451,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/** Live widgets of this root's jobs; set by the root session when widgets are available. */
 	widgets: JobWidgetRegistry | undefined;
 	readonly #settleListeners = new Set<() => void>();
+	readonly #deliverySettleListeners = new Set<() => void>();
 
 	/**
 	 * Calls `listener` whenever a job settles (completed, failed or cancelled), so
@@ -457,6 +462,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#settleListeners.add(listener);
 		return () => {
 			this.#settleListeners.delete(listener);
+		};
+	}
+
+	onDeliverySettled(listener: () => void): () => void {
+		this.#deliverySettleListeners.add(listener);
+		return () => {
+			this.#deliverySettleListeners.delete(listener);
 		};
 	}
 
@@ -663,6 +675,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
+	 * Once no job of agent `agentId` is left here, the IRC bus forgets the
+	 * agent (see {@link IrcBus.forgetAgent}); a job of it still registered
+	 * keeps its marks, since that job still carries the agent's outcome.
+	 */
+	#forgetAgentWithoutJobs(agentId: string): void {
+		for (const job of this.#jobs.values()) {
+			if (job.agentId === agentId) return;
+		}
+		IrcBus.forgetAgent(agentId);
+	}
+
+	/**
 	 * Cancel a single job by id, aborting it with `reason` (the platform's own
 	 * abort reason without one). When a filter is given and its owner does not
 	 * match the job's owner, the call is treated as not-found (returns false)
@@ -710,6 +734,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (!job) return false;
 		if (!job.foreground) return true;
 		job.foreground = undefined;
+		// A release that came first no longer discards the row once its run settles.
+		this.#releasedForegroundJobs.delete(jobId);
+		this.#discardListeners.delete(job);
 		this.#suppressedDeliveries.delete(jobId);
 		if (job.status === "completed" || job.status === "failed") {
 			this.#enqueueDelivery(jobId, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
@@ -720,13 +747,22 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/**
 	 * Drop a foreground-backed job whose result the foreground call already
 	 * returned (or whose call aborted). The row is discarded as soon as its run
-	 * settles and never surfaces as a background job.
+	 * settles and never surfaces as a background job, unless
+	 * {@link backgroundJob} promotes it first.
 	 */
 	releaseForegroundJob(jobId: string): void {
 		const job = this.#jobs.get(jobId);
 		if (!job?.foreground) return;
 		if (job.endTime !== undefined) this.#discardForegroundJob(jobId);
 		else this.#releasedForegroundJobs.add(jobId);
+	}
+
+	/**
+	 * Call `listener` once the row of `job`, a foreground job, is discarded after
+	 * {@link releaseForegroundJob}. A promotion or any other end of the row drops it unheard.
+	 */
+	onForegroundDiscard(job: AsyncJob, listener: () => void): void {
+		if (job.foreground && this.#jobs.get(job.id) === job) this.#discardListeners.set(job, listener);
 	}
 
 	getDeliveryState(filter?: AsyncJobFilter): AsyncJobDeliveryState {
@@ -1019,13 +1055,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const jobsSettled = await this.#waitForAllUntil(deadline);
 		const drained = await this.drainDeliveries({ timeoutMs: Math.max(deadline - Date.now(), 0) });
 		this.#clearEvictionTimers();
+		const agentIds = new Set<string>();
 		// Bypass the grace-period sleep: dispose has already drained/cancelled
 		// deliveries above, so there is nothing left for the model to read via
 		// `agent://<id>` — sleeping the retention window here would only leak
 		// temp dirs for up to `retainedArtifactsCleanupGraceMs` (or past
 		// process exit, since dispose does not await these cleanups).
-		for (const job of this.#jobs.values()) this.#runRetainedArtifactsCleanup(job, { bypassGrace: true });
+		for (const job of this.#jobs.values()) {
+			this.#runRetainedArtifactsCleanup(job, { bypassGrace: true });
+			if (job.agentId !== undefined) agentIds.add(job.agentId);
+		}
 		this.#jobs.clear();
+		for (const agentId of agentIds) IrcBus.forgetAgent(agentId);
 		this.#deliveries.length = 0;
 		this.#notifyDeliveryQueueChanged();
 		this.#inFlightDeliveries.length = 0;
@@ -1072,9 +1113,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * next background job reuses it without gaps or ambiguity.
 	 */
 	#discardForegroundJob(jobId: string): void {
+		const job = this.#jobs.get(jobId);
+		const listener = job ? this.#discardListeners.get(job) : undefined;
 		this.#releasedForegroundJobs.delete(jobId);
 		this.#evictJob(jobId);
 		if (jobId === `bg_${this.#nextAutoId - 1}`) this.#nextAutoId -= 1;
+		try {
+			listener?.();
+		} catch (error) {
+			logger.warn("Async job discard listener failed", {
+				jobId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 
 	#claimJobId(preferredId?: string): string {
@@ -1211,9 +1262,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#watchedJobs.delete(jobId);
 		this.#consumedJobResults.delete(jobId);
 		const job = this.#jobs.get(jobId);
-		if (job) this.#runRetainedArtifactsCleanup(job);
+		if (job) {
+			this.#runRetainedArtifactsCleanup(job);
+			this.#discardListeners.delete(job);
+		}
 		this.widgets?.forget(jobId);
-		return this.#jobs.delete(jobId);
+		const evicted = this.#jobs.delete(jobId);
+		if (job?.agentId !== undefined) this.#forgetAgentWithoutJobs(job.agentId);
+		return evicted;
 	}
 
 	/**
@@ -1435,6 +1491,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				ownerId: delivery.ownerId,
 			});
 			delivery.promise = Promise.resolve();
+			this.#notifyDeliverySettled(delivery);
 			return delivery.promise;
 		}
 		const promise = (async () => {
@@ -1476,9 +1533,24 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (delivered && !this.#consumedJobResults.has(delivery.jobId)) {
 				this.#consumeJobResult(delivery.jobId);
 			}
+			this.#notifyDeliverySettled(delivery);
 		})();
 		delivery.promise = promise;
 		return promise;
+	}
+
+	#notifyDeliverySettled(delivery: AsyncJobDelivery): void {
+		if (delivery.ownerId === undefined) return;
+		for (const listener of this.#deliverySettleListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("Async job delivery settle listener failed", {
+					jobId: delivery.jobId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 
 	/**
