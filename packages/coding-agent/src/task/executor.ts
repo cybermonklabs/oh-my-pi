@@ -1730,14 +1730,16 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// a UI label (e.g. the eval bridge's `label`), compress the assignment into a
 	// tiny-model one-sentence label off the spawn's critical path. Best-effort —
 	// a late label still lands via the finalize-time reads of `progress.description`;
-	// failures just leave the label unset.
+	// failures just leave the label unset. A label that resolves before the session
+	// is live (its agent registered) sends no frame of its own: the run's next frame
+	// carries it.
 	const labelSource = assignment?.trim();
 	if (!args.description && args.modelRegistry && args.settings && labelSource) {
 		generateTaskLabel(labelSource, args.modelRegistry, args.settings, id, abortSignal)
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
 				progress.description = label;
-				if (!resolved) scheduleProgress();
+				if (!resolved && activeSession) scheduleProgress();
 			})
 			.catch(err => {
 				logger.debug("Subagent label generation failed", {

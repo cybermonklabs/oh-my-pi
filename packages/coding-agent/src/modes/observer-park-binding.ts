@@ -9,22 +9,20 @@ import type { AgentRef, AgentRegistryApi } from "../registry/agent-registry";
  *
  * A frame can reach the observer after that (a late end frame, or the last frames of a `keepAlive: false` run, which
  * `agentRegistry` already let go). A frame other than `started` loses the row it made or changed when the agent has
- * ended, and the row it made when `agentRegistry` does not hold the agent: a collaboration guest's registry learns of
- * a host agent after that agent's frames, so a row that already exists stays. A `started` frame always keeps its row,
- * as a revive's turn starts with one.
+ * ended, and the row it made when `agentRegistry` does not hold the agent. A `started` frame always keeps its row, as
+ * a revive's turn starts with one.
  *
- * `hasSessionFile` says whether an agent has a session file (a guest's refs carry none of the host's). `beforeRemove`
- * runs first, while the row is still there, for work its run's end scheduled on the row. Returns the unsubscribe
- * function.
+ * `beforeRemove` runs first, while the row is still there, for work its run's end scheduled on the row. Returns the
+ * unsubscribe function.
  */
 export function bindObserverRowsToParks(
 	agentRegistry: Pick<AgentRegistryApi, "onChange" | "get">,
 	observers: Pick<SessionObserverRegistry, "getSession" | "removeSession" | "onFrame">,
-	hasSessionFile: (ref: AgentRef) => boolean,
 	beforeRemove: () => void,
 ): () => void {
+	// A session file as `isResumable` reads it: an agent killed with one can still resume.
 	const ended = (ref: AgentRef): boolean =>
-		ref.status === "parked" || (ref.status === "aborted" && !hasSessionFile(ref));
+		ref.status === "parked" || (ref.status === "aborted" && ref.sessionFile === null);
 	const remove = (id: string): void => {
 		if (observers.getSession(id) === undefined) return;
 		beforeRemove();

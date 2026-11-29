@@ -272,6 +272,7 @@ import type { AgentDefinition } from "./task/types";
 import { AgentOutputManager } from "./task/output-manager";
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
+import { spawnRootSessionId } from "./task/run-record";
 import { isScoutSpawnable } from "./task/spawn-policy";
 import { isMainThread } from "./thread/identity";
 import type { StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
@@ -969,8 +970,8 @@ export interface CreateAgentSessionOptions {
 	 */
 	parentAgentId?: string;
 	/**
-	 * Id of the main session whose subagent tree this subagent session joins, which its own spawns join too
-	 * (`ToolSession.getRootSessionId`). Undefined for the main session, and for a subagent spawned under none.
+	 * Id of the main session whose subagent tree this session joins, which its own spawns join too
+	 * (`ToolSession.getRootSessionId`). Undefined for a main session, and for a subagent spawned under none.
 	 */
 	rootSessionId?: string;
 
@@ -5360,6 +5361,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const id = sessionManager.getSessionId?.();
 				return id ? `${id}-advisor` : null;
 			},
+			// Its spawns join the subagent tree of the session it advises, not one named by its own session id.
+			getRootSessionId: () => spawnRootSessionId(toolSession),
 			queueLaunchCompletion: notification =>
 				session?.queueLaunchCompletion(notification) ??
 				Promise.reject(new Error("Session unavailable for launch completion delivery")),

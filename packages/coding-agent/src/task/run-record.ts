@@ -7,13 +7,15 @@ import type { ToolSession } from "../tools";
 const OUTCOME_MAX = 200;
 
 /**
- * The main session whose subagent tree a spawn from `session` joins (`ExecutorOptions.rootSessionId`): the main
- * session passes its own id; a subagent session passes the root it was spawned under, or none when it holds none.
+ * The main session whose subagent tree a spawn from `session` joins (`ExecutorOptions.rootSessionId`): the root the
+ * session holds (a subagent's, a revived agent's, a `/tan` clone's or the main session's advisor's), else a main
+ * session's own id. A subagent session that holds none passes none on.
  */
 export function spawnRootSessionId(
 	session: Pick<ToolSession, "taskDepth" | "getSessionId" | "getRootSessionId">,
 ): string | undefined {
-	if ((session.taskDepth ?? 0) > 0) return session.getRootSessionId?.();
+	const root = session.getRootSessionId?.();
+	if (root !== undefined || (session.taskDepth ?? 0) > 0) return root;
 	return session.getSessionId?.() ?? undefined;
 }
 

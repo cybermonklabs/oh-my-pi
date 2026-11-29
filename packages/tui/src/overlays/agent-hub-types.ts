@@ -50,8 +50,6 @@ export interface AgentRecordLike {
 	history?: {
 		/** The spawn's description, one line, as the last run left it; the task text of a row no longer observed. */
 		description?: string;
-		/** Id of the main session whose subagent tree the agent belongs to, recorded at spawn or restore. */
-		rootSessionId?: string;
 		agent?: string;
 		modelRole?: string;
 		resolvedModel?: string;
