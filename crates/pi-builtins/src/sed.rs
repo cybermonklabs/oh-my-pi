@@ -73,8 +73,6 @@ pub struct ProcessingContext {
 	pub line_number:          usize,
 	/// True if the line read is the last line
 	pub last_line:            bool,
-	/// True if the file is the last file of the ones specified
-	pub last_file:            bool,
 	/// Stop processing further input.
 	pub stop_processing:      bool,
 	/// Previously compiled RE, saved for reuse when specifying an empty RE.
@@ -9429,10 +9427,13 @@ macro_rules! extract_variant {
 	};
 }
 
-/// Return true if the passed address matches the current I/O context.
+/// Return true if the passed address matches the current I/O context; `$`
+/// looks into the `later` operands (see [`is_last_line`]).
 fn match_address(
 	addr: &Address,
 	reader: &mut LineReader,
+	later: &mut Inputs,
+	host: &mut Host,
 	pattern: &mut IOChunk,
 	context: &mut ProcessingContext,
 	location: &ScriptLocation,
@@ -9453,13 +9454,7 @@ fn match_address(
 			Ok(linenum >= *first && (linenum - first).is_multiple_of(*step))
 		},
 
-		// Recognize "$" as the last line of last file. This is consistent
-		// with the original 7th Research Edition implementation:
-		// https://github.com/dspinellis/unix-history-repo/blob/Research-V7/usr/src/cmd/sed/sed1.c#L665
-		// The FreeBSD version checked for subsequent empty files, but this
-		// can lead to destructive reads (e.g. from named pipes),
-		// and is probably an overkill.
-		Address::Last => Ok(reader.last_line()? && (context.last_file || context.separate)),
+		Address::Last => is_last_line(reader, later, host, context),
 
 		Address::RelLine(_) | Address::StepEnd(_) => panic!("a range end used as an address"),
 	}
@@ -9492,6 +9487,8 @@ enum Selection {
 fn applies(
 	command: &mut Command,
 	reader: &mut LineReader,
+	later: &mut Inputs,
+	host: &mut Host,
 	pattern: &mut IOChunk,
 	context: &mut ProcessingContext,
 ) -> SedResult<Selection> {
@@ -9500,7 +9497,7 @@ fn applies(
 	let selection = match (addr1.as_ref(), addr2.as_ref()) {
 		(None, _) => Selection::Yes,
 		(Some(addr1), None) => {
-			if match_address(addr1, reader, pattern, context, location)? {
+			if match_address(addr1, reader, later, host, pattern, context, location)? {
 				Selection::Yes
 			} else {
 				Selection::No
@@ -9512,7 +9509,7 @@ fn applies(
 				let (selected, ends) = match end {
 					Some(end) if line > end && matches!(addr2, Address::Line(_)) => (false, true),
 					Some(end) => (true, line >= end),
-					None => (true, match_address(addr2, reader, pattern, context, location)?),
+					None => (true, match_address(addr2, reader, later, host, pattern, context, location)?),
 				};
 				if ends {
 					*range = range_done(addr1);
@@ -9528,7 +9525,7 @@ fn applies(
 					Address::Line(n) => {
 						line == *n || (line > *n && !matches!(addr2, Address::Line(end) if *end < line))
 					},
-					_ => match_address(addr1, reader, pattern, context, location)?,
+					_ => match_address(addr1, reader, later, host, pattern, context, location)?,
 				};
 				if starts {
 					// Line numbers wrap as GNU's do.
@@ -9542,7 +9539,7 @@ fn applies(
 						Address::Line(_) | Address::RelLine(_) | Address::StepEnd(_) => end.is_none(),
 						Address::Re(_) => false,
 						Address::Last | Address::Step(..) => {
-							match_address(addr2, reader, pattern, context, location)?
+							match_address(addr2, reader, later, host, pattern, context, location)?
 						},
 					};
 					if ends_here {
@@ -9942,10 +9939,12 @@ fn process_address_0(
 }
 
 #[allow(clippy::cognitive_complexity)]
-/// Process a single input file
+/// Process a single input file; `$`, `n` and `N` look past its last line into
+/// the `later` operands.
 fn process_file(
 	commands: Option<Rc<RefCell<Command>>>,
 	reader: &mut LineReader,
+	later: &mut Inputs,
 	output: &mut OutputBuffer,
 	context: &mut ProcessingContext,
 	host: &mut Host,
@@ -9983,7 +9982,7 @@ fn process_file(
 		while let Some(command_rc) = current.take() {
 			let mut command = command_rc.borrow_mut();
 
-			let selection = applies(&mut command, reader, &mut pattern, context)?;
+			let selection = applies(&mut command, reader, later, host, &mut pattern, context)?;
 			if selection == Selection::No {
 				// Advance to next command
 				current.clone_from(&command.next);
@@ -10092,7 +10091,7 @@ fn process_file(
 					}
 					// With no next line, end the script without printing the
 					// pattern space again.
-					if reader.last_line()? && (context.last_file || context.separate) {
+					if is_last_line(reader, later, host, context)? {
 						pattern.clear();
 						break;
 					}
@@ -10107,7 +10106,7 @@ fn process_file(
 					// With no next line GNU sed ends the script: the pattern
 					// space is printed as it is, then the text `a` or `r`
 					// queued.
-					if reader.last_line()? && (context.last_file || context.separate) {
+					if is_last_line(reader, later, host, context)? {
 						break;
 					}
 					flush_appends(output, context)?;
@@ -10242,6 +10241,85 @@ fn reset_latched_address_ranges(range_commands: &mut [Rc<RefCell<Command>>]) {
 	}
 }
 
+/// Whether the line just read is the last one. As in GNU sed, that is the
+/// last line of the last input in which a read finds a line, so an empty
+/// file, `/dev/null`, an empty pipe or a directory after it hides nothing
+/// (`$`, `n` and `N` look past them); under -s each input is on its own.
+fn is_last_line(
+	reader: &mut LineReader,
+	later: &mut Inputs,
+	host: &mut Host,
+	context: &ProcessingContext,
+) -> SedResult<bool> {
+	Ok(reader.last_line()? && (context.separate || !later.holds_line(host, context)?))
+}
+
+/// The input operands after the one being read, opened one at a time.
+struct Inputs<'p> {
+	paths: std::slice::Iter<'p, PathBuf>,
+	/// The operands that `$`, `n` or `N` looked into, in order: each opened,
+	/// its bytes read so far buffered for its own reading, or one that failed
+	/// to open, left for [`Inputs::take_next`] to report.
+	ahead: std::collections::VecDeque<(&'p PathBuf, Option<LineReader<'static>>)>,
+}
+
+impl<'p> Inputs<'p> {
+	/// The next operand to read, opened. One that cannot be opened ends the
+	/// run, as before.
+	fn take_next(
+		&mut self,
+		host: &mut Host,
+		context: &ProcessingContext,
+	) -> SedResult<Option<(&'p PathBuf, LineReader<'static>)>> {
+		let (path, reader) = match self.ahead.pop_front() {
+			Some(next) => next,
+			None => match self.paths.next() {
+				Some(path) => (path, None),
+				None => return Ok(None),
+			},
+		};
+		let reader = match reader {
+			Some(reader) => reader,
+			None => LineReader::open_with_host(path, host, context.separator())
+				.map_err_context(|| format!("error opening input file {}", path.quote()))?,
+		};
+		Ok(Some((path, reader)))
+	}
+
+	/// Return true if a later operand holds a line. Each one is read until a
+	/// read finds a byte; an operand where it finds none, or a directory, is
+	/// passed as empty, and so is one that cannot be opened, as in GNU sed,
+	/// whose error comes when it is reached. One that cannot be read is taken
+	/// to hold a line.
+	fn holds_line(&mut self, host: &mut Host, context: &ProcessingContext) -> SedResult<bool> {
+		let mut at = 0;
+		loop {
+			if at == self.ahead.len() {
+				let Some(path) = self.paths.next() else {
+					return Ok(false);
+				};
+				self.ahead.push_back((path, None));
+			}
+			let (path, reader) = &mut self.ahead[at];
+			if reader.is_none() {
+				match LineReader::open_with_host(*path, host, context.separator()) {
+					Ok(opened) => *reader = Some(opened),
+					Err(_) => {
+						at += 1;
+						continue;
+					},
+				}
+			}
+			match reader.as_mut().expect("a reader opened above").last_line() {
+				Ok(false) => return Ok(true),
+				Ok(true) => drop(self.ahead.remove(at)),
+				Err(e) if e.kind() == io::ErrorKind::IsADirectory => drop(self.ahead.remove(at)),
+				Err(_) => return Ok(true),
+			}
+		}
+	}
+}
+
 /// Process all input files
 pub fn process_all_files(
 	commands: Option<Rc<RefCell<Command>>>,
@@ -10255,16 +10333,15 @@ pub fn process_all_files(
 
 	let mut in_place =
 		InPlace::new_with_stdout(context.clone(), host.stdout_clone(), host.stdout_is_regular_file());
-	let last_file_index = files.len() - 1;
+	let mut later = Inputs { paths: files.iter(), ahead: std::collections::VecDeque::new() };
+	let mut first = true;
 
-	for (index, path) in files.iter().enumerate() {
-		context.last_file = index == last_file_index;
-		let mut reader = LineReader::open_with_host(path, host, context.separator())
-			.map_err_context(|| format!("error opening input file {}", path.quote()))?;
+	while let Some((path, mut reader)) = later.take_next(host, context)? {
 		let resolved_path = host.resolve(path);
 		let output = in_place.begin(&resolved_path)?;
 
-		if context.separate || index == 0 {
+		if context.separate || first {
+			first = false;
 			context.line_number = 0;
 			reset_latched_address_ranges(&mut context.range_commands);
 
@@ -10274,12 +10351,14 @@ pub fn process_all_files(
 		}
 
 		context.input_name = path.quote().to_string();
-		process_file(commands.clone(), &mut reader, output, context, host)?;
+		process_file(commands.clone(), &mut reader, &mut later, output, context, host)?;
 
-		// Handle any N command remains; `n` printed its pattern space already.
-		if context.last_file
-			&& !context.separate
+		// Handle any N command remains where no later operand holds a line;
+		// `n` printed its pattern space already.
+		if !context.separate
 			&& !context.quiet
+			&& context.input_action.is_some()
+			&& !later.holds_line(host, context)?
 			&& let Some(action) = context.input_action.take()
 			&& let Some(mut pending) = action.prepend
 		{
@@ -11089,7 +11168,6 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths, utf8: bool) -> Proces
 		input_name:           "<stdin>".to_string(),
 		line_number:          0,
 		last_line:            false,
-		last_file:            false,
 		stop_processing:      false,
 		saved_regex:          None,
 		saved_addr_regex:     None,
@@ -12299,6 +12377,8 @@ mod tests {
 			(&["-n", "3d;2,+1p"], SEQ10, "2\n4\n"),
 			(&["-n", "4d;2,~4p"], SEQ10, "2\n3\n5\n"),
 			(&["-n", "$!N;3,5p"], SEQ10, "3\n4\n"),
+			(&["-n", "$!N;3,4p"], SEQ10, "3\n4\n"),
+			(&["-n", "$!N;3,+1p"], SEQ10, "3\n4\n5\n6\n"),
 			(&["-n", "$!N;3,~4p"], SEQ10, "3\n4\n5\n6\n7\n8\n"),
 			(&[r"$!N;3,5c\X"], SEQ10, "1\n2\n5\n6\n7\n8\n9\n10\n"),
 			(&["-n", "2d;2,3p"], SEQ10, "3\n"),
@@ -12306,6 +12386,59 @@ mod tests {
 			let (code, capture) = crate::host::run_util::<Sed>(args, input, "/");
 			let out = capture.out();
 			assert_eq!((code, out.as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+		// `$` is the last line of the input that holds one: where the files
+		// after it are empty, `/dev/null` or a directory, a range to `$` ends
+		// there and `c` writes its text, and `$`, `n` and `N` read past them
+		// (the line of standard input before `/dev/null` is the last).
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("g"), "p\nq\n").unwrap();
+		std::fs::write(dir.path().join("e"), "").unwrap();
+		std::fs::write(dir.path().join("f1"), "a\nb\nc\n").unwrap();
+		std::fs::create_dir(dir.path().join("d")).unwrap();
+		for (args, stdin, expected) in [
+			(&["-n", "$p", "-", "/dev/null"][..], "1\n2\n", "2\n"),
+			(&["2,$c\\\nCH", "g", "e"], "", "p\nCH\n"),
+			(&["1,$c\\\nCH", "g", "e"], "", "CH\n"),
+			(&["/p/,$c\\\nCH", "g", "e"], "", "CH\n"),
+			(&["/q/,$c\\\nCH", "g", "e"], "", "p\nCH\n"),
+			(&[r"2,$c\X", "f1", "/dev/null"], "", "a\nX\n"),
+			(&["-n", "$p", "f1", "e", "d"], "", "c\n"),
+			(&["$!N;s/\\n/+/", "f1", "e", "d"], "", "a+b\nc\n"),
+			(&["n;d", "f1", "e", "d"], "", "a\nc\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+		// GNU sed passes an operand it cannot open as empty, so the line before
+		// it is the last; it reports the operand, and exits 2.
+		let args = ["2,$c\\\nCH", "f1", "nofile"];
+		let (code, capture) = crate::host::run_util::<Sed>(&args, "", dir.path());
+		assert_eq!((code, capture.out().as_str()), (2, "a\nCH\n"), "{args:?}: {}", capture.err());
+		// A file under /proc reports a size of 0, but a read finds its line.
+		#[cfg(target_os = "linux")]
+		{
+			let args = ["-n", "$=", "f1", "/proc/sys/kernel/ostype"];
+			let (code, capture) = crate::host::run_util::<Sed>(&args, "", dir.path());
+			assert_eq!((code, capture.out().as_str()), (0, "4\n"), "{args:?}: {}", capture.err());
+		}
+		// Under -i, which implies -s, each file is an input of its own: a
+		// range to `$` ends at each file's last line, where `c` writes its
+		// text, and one that the file ends inside writes none.
+		for (script, other, edited) in [
+			("2,$c\\\nCH", "e", ["a\nCH\n", ""]),
+			("2,$c\\\nCH", "f4", ["a\nCH\n", "p\nCH\n"]),
+			("2,3c\\\nCH", "f4", ["a\nCH\n", "p\n"]),
+		] {
+			std::fs::write(dir.path().join("f1"), "a\nb\nc\n").unwrap();
+			std::fs::write(dir.path().join("f4"), "p\nq").unwrap();
+			let args = ["-i", script, "f1", other];
+			let (code, capture) = crate::host::run_util::<Sed>(&args, "", dir.path());
+			assert_eq!(code, 0, "{args:?}: {}", capture.err());
+			let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap_or_default();
+			let files = [read("f1"), read(other)];
+			assert_eq!(files, edited.map(|text| text.as_bytes().to_vec()), "{args:?}");
 		}
 	}
 
