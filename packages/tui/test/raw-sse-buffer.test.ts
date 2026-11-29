@@ -6,6 +6,7 @@ import {
 	rawSseRecordLines,
 	resolveRawSseDebugBuffer,
 } from "@oh-my-pi/pi-tui/apps/debug/raw-sse-buffer";
+import { becomesCollectible, collectGarbage } from "./gc";
 
 const model: Model<"anthropic-messages"> = buildModel({
 	id: "claude-test",
@@ -19,6 +20,16 @@ const model: Model<"anthropic-messages"> = buildModel({
 	contextWindow: 200_000,
 	maxTokens: 8_192,
 });
+
+/** Records events 1..`count`, each with a `raw` array of its own; returns a weak reference to the first one's. */
+function recordEventsWithOwnRaw(buffer: RawSseDebugBuffer, count: number): WeakRef<string[]> {
+	const first = ["data: 1"];
+	buffer.recordEvent({ event: null, data: "{}", raw: first }, model);
+	for (let i = 2; i <= count; i++) {
+		buffer.recordEvent({ event: null, data: "{}", raw: [`data: ${i}`] }, model);
+	}
+	return new WeakRef(first);
+}
 
 describe("RawSseDebugBuffer", () => {
 	it("records response metadata and raw SSE frame lines for diagnostics", () => {
@@ -147,6 +158,29 @@ describe("RawSseDebugBuffer", () => {
 		expect(liveChars).toBe(8 * PER_RECORD_CHARS);
 		expect(liveChars).toBeLessThanOrEqual(512_000);
 	});
+
+	it("frees an evicted record at once", async () => {
+		// If this regresses, the buffer keeps up to 1,000 evicted records, each up to 64,000 characters, past its
+		// bounds of 1,000 events and 512,000 characters, until the 1,000th eviction.
+		const buffer = new RawSseDebugBuffer();
+		// `recordEvent` keeps an event's `raw` by reference, so only the buffer holds the first one's.
+		const first = recordEventsWithOwnRaw(buffer, 1_000);
+		await collectGarbage();
+		// Control: the WeakRef follows the buffer's hold. A live record's `raw` is not collected.
+		expect(first.deref() !== undefined).toBe(true);
+
+		// One past MAX_RAW_SSE_EVENTS (1000): one eviction, far from the amortized slice at 1,000.
+		buffer.recordEvent({ event: null, data: "{}", raw: ["data: 1001"] }, model);
+		expect({ evictedRawCollected: await becomesCollectible(first) }).toEqual({ evictedRawCollected: true });
+
+		const snapshot = buffer.snapshot();
+		expect(snapshot.droppedRecords).toBe(1);
+		expect(snapshot.totalEvents).toBe(1_001);
+		expect(snapshot.records).toHaveLength(1_000);
+		expect(snapshot.records.every((record, idx) => record.sequence === 2 + idx)).toBe(true);
+		expect(rawSseRecordLines(snapshot.records[0])[0]).toBe("data: 2");
+		expect(rawSseRecordLines(snapshot.records[snapshot.records.length - 1])[0]).toBe("data: 1001");
+	}, 15_000);
 
 	it("emits the dropped header and oldest-first body in toRawText after eviction", () => {
 		const buffer = new RawSseDebugBuffer();
