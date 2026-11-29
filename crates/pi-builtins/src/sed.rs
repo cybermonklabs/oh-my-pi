@@ -1375,9 +1375,6 @@ fn translate_regex(
 		crate::bre::check_ere_groups(pattern)?;
 		return Ok(None);
 	}
-	if numeric_escape {
-		return crate::bre_base::bre_to_ere(pattern, crate::bre::Backrefs::Supported).map(Some);
-	}
 	crate::bre::bre_to_ere(
 		pattern,
 		crate::bre::Backrefs::Supported,
@@ -1558,7 +1555,6 @@ fn build_regex(
 
 		// Compile into engine.
 		let compiled = Regex::new(&pattern).map_err(|e| format!("invalid regex '{pattern}': {e}"))?;
-		let compiled = if numeric_escape { compiled.without_longest() } else { compiled };
 		Ok(if nul_lines { Regex::Lines(Box::new(compiled)) } else { compiled })
 	};
 	let matcher = compile(pattern)?;
