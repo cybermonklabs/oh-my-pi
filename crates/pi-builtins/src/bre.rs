@@ -311,11 +311,10 @@ pub(crate) fn bre_to_ere(
 ) -> Result<String, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
-	// Whether this is grep's list with a back-reference, and whether this
-	// pattern holds one: its build cannot fall back to the search of the
-	// pattern's own text, as that of any other pattern does.
+	// Whether this is grep's list with a back-reference, where a pattern's
+	// build cannot fall back to the search of its own text, as that of any
+	// other caller can.
 	let reference_list = matches!(escape_interval, EscapeInterval::BackReference { .. });
-	let back_reference = reference_list && holds_back_reference(pattern);
 
 	// Whether something repeatable precedes the current position. False at the
 	// start of the pattern and directly after `\(` or `\|`, which are exactly
@@ -471,11 +470,12 @@ pub(crate) fn bre_to_ere(
 						group_from(&mut result, atom_start);
 					}
 					// The engines refuse an interval without a least count,
-					// `{,2}`, which glibc reads as `{0,2}`. A pattern with a
-					// back-reference that held one failed to build and grep exited
-					// 2, where one without was searched as its own text, so there
-					// it is written with the count.
-					let least = back_reference && opens_interval_without_least(chars.clone(), true);
+					// `{,2}`, which glibc reads as `{0,2}`. In grep's list with a
+					// back-reference a pattern that held one failed to build and
+					// grep exited 2, or was searched as its own text where it
+					// holds no back-reference itself, so there it is written with
+					// the count.
+					let least = reference_list && opens_interval_without_least(chars.clone(), true);
 					result.push_str(if least { "{0" } else { "{" }); // Brace quantifier start
 					// With no `\}` to close it, the rest of the pattern reads as
 					// it does anywhere else.
@@ -767,20 +767,6 @@ fn repeats_atom(c: char, rest: &std::iter::Peekable<std::str::Chars<'_>>) -> boo
 fn group_from(result: &mut String, start: usize) {
 	result.insert_str(start, "(?:");
 	result.push(')');
-}
-
-/// Whether the BRE `pattern` holds a back-reference, `\1` to `\9`, outside a
-/// bracket expression.
-fn holds_back_reference(pattern: &str) -> bool {
-	let mut chars = pattern.chars().peekable();
-	while let Some(c) = chars.next() {
-		match c {
-			'\\' if matches!(chars.next(), Some('1'..='9')) => return true,
-			'[' if take_bracket_expression(&mut chars, false).is_err() => return false,
-			_ => {},
-		}
-	}
-	false
 }
 
 /// Whether a `\}` follows, which closes the interval a `\{` opens.
@@ -1079,10 +1065,10 @@ fn readings_conflict(
 		},
 		EscapeInterval::BackReference { words_anywhere, .. } => {
 			let anchored = anchored || (word && !words_anywhere);
+			// A `^` or `$` after the escape is text in a BRE, so it is none of
+			// the anchors of the run: the operators that follow repeat it.
 			let mut rest = chars.clone();
-			let run = rest.next().is_some_and(|c| starts_anchor(c, &rest));
-			let mut rest = chars.clone();
-			skip_anchors(&mut rest);
+			let run = skip_run(&mut rest, true);
 			bre_operators(&mut rest).is_some_and(|at_least_once| {
 				let text_needs_chars = at_line_start && !operators_may_match_nothing(chars);
 				run || anchored || at_least_once || text_needs_chars
@@ -2764,6 +2750,21 @@ mod tests {
 			(&[br"-n", br"-e", br"foo\|\'\b\{1\}", br"-e", br"\(a\)\1"], b"y\naay\nfoo\n", (0, b"2:aay\n3:foo\n"), BOTH),
 			(&[br"-n", br"-e", br"^\`\B\?y", br"-e", br"\(a\)\1"], b"y\naay\n?y\n", (0, b"2:aay\n3:?y\n"), BOTH),
 			(&[br"-c", br"-e", br"\b\`\b*", br"-e", br"\(a\)\1"], b"y\naay\n", (0, b"1\n"), BOTH),
+			// A `^` or `$` after the escape is text in a BRE, so it ends no run of
+			// anchors: `x*\`$*` matches the empty text at the start of every line,
+			// as `$*` repeats a `$` no time, and `x*\`$\{,2\}y` reads `\{,2\}` as
+			// `{0,2}` there, so that a branch after it still reads as written. The
+			// row with `[^q]q` is a guard: it passes without the fix that added it.
+			(&[br"-c", br"-e", br"x*\`$*", br"-e", br"\(a\)\1"], b"y\n`y\n", (0, b"2\n"), BOTH),
+			(&[br"-n", br"-e", br"x*\`^*y", br"-e", br"\(a\)\1"], b"y\n*y\nxy\n", (0, b"1:y\n"), BOTH),
+			(&[br"-c", br"-e", br".\'$*", br"-e", br"\(a\)\1"], b"ab\n\n", (0, b"1\n"), BOTH),
+			(&[br"-c", br"-e", br"\(x*\)\`^\?", br"-e", br"\(a\)\1"], b"y\n", (0, b"1\n"), BOTH),
+			(&[br"-n", br"-e", br".\'$\{,2\}y\|[^q]q", br"-e", br"\(a\)\1"], b"y\naay\n|q\n", (0, b"2:aay\n3:|q\n"), BOTH),
+			(&[br"-n", br"-e", br"x*\`$\{,2\}y\|foo", br"-e", br"\(a\)\1"], b"y\nxy\naay\nfoo\n", (0, b"1:y\n3:aay\n4:foo\n"), BOTH),
+			// Under `-x` `\'` ends the line, so that an operator after it that
+			// reads as text that can be empty, `*\{,2\}`, matches with it:
+			// `x\'*\{,2\}` selects the line x, once `\{,2\}` is `{0,2}`.
+			(&[br"-nx", br"-e", br"x\'*\{,2\}", br"-e", br"\(a\)\1"], b"y\nx\nxy\n", (0, b"2:x\n"), BOTH),
 		];
 		assert_rows("grep", rows).await;
 	}
