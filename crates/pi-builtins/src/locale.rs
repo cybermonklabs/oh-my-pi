@@ -288,6 +288,148 @@ pub(crate) fn turkic_byte_upper_cases(_host: &Host) -> Option<Box<[u8; 256]>> {
 	None
 }
 
+/// A byte locale (not C or POSIX, and not UTF-8) as its C library reads the
+/// 256 bytes: the loaded locale, from which `grep` takes what GNU grep takes
+/// from it, built once per search.
+///
+/// - the **word characters**, for `-w` and the word assertions: `isalnum_l`
+///   and `_`;
+/// - the **case pairs** under `-i`: bytes with one `toupper_l`, so `i` and
+///   `0xDD` in tr_TR.ISO-8859-9, `é` and `É` in de_DE.ISO-8859-1;
+/// - the bytes of a **bracket expression**, which [`Self::list_bytes`] asks the
+///   C library's own regex for, one byte at a time, as GNU grep does for a
+///   range (there the dfa gives the question to the system's regex): its
+///   classes by `isalpha_l` and the like, and a range by the collation
+///   sequence of the locale, which `strcoll_l` does not give (`[a-z]` holds no
+///   `A` there, and `i` in tr_TR.ISO-8859-9 lies before `a`).
+///
+/// Only where this process's libc can be asked for the locale as a command the
+/// shell starts would find it ([`shares_locale_context`]), on glibc, the C
+/// library GNU grep is measured against.
+pub(crate) struct ByteLocale {
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	handle:         libc::locale_t,
+	/// The upper case of each byte.
+	pub(crate) upper: [u8; 256],
+	/// Whether each byte is a word character.
+	pub(crate) word:  [bool; 256],
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl ByteLocale {
+	/// The locale that the shell's `LC_CTYPE` and `LC_COLLATE` name, where it
+	/// is no C or POSIX locale and can be asked; `None` otherwise.
+	pub(crate) fn ask(host: &Host) -> Option<Self> {
+		unsafe extern "C" {
+			// The libc crate binds none of these.
+			fn toupper_l(c: libc::c_int, locale: libc::locale_t) -> libc::c_int;
+			fn isalnum_l(c: libc::c_int, locale: libc::locale_t) -> libc::c_int;
+		}
+		let ctype = shell_locale(host, "LC_CTYPE")?;
+		let collate = shell_locale(host, "LC_COLLATE").unwrap_or("C");
+		if matches!(ctype, "C" | "POSIX") || reads_as_a_composite(ctype) || reads_as_a_composite(collate) {
+			return None;
+		}
+		let shell: LocaleEnv = LOCALE_ENV_VARS
+			.map(|var| host.var(var).filter(|value| !value.is_empty()).map(std::ffi::OsString::from));
+		let child = host.child_env();
+		if !shares_locale_context(&shell, child.native_cwd().ok()) {
+			return None;
+		}
+		let ctype = std::ffi::CString::new(ctype).ok()?;
+		let collate = std::ffi::CString::new(collate).ok()?;
+		// SAFETY: both names are valid NUL-terminated strings; a non-null
+		// result is a fresh locale object, owned by the value made here and
+		// freed by its `Drop`. A failed `newlocale` leaves its `base` as it was.
+		unsafe {
+			let base = libc::newlocale(libc::LC_CTYPE_MASK, ctype.as_ptr(), std::ptr::null_mut());
+			if base.is_null() {
+				return None;
+			}
+			let handle = libc::newlocale(libc::LC_COLLATE_MASK, collate.as_ptr(), base);
+			if handle.is_null() {
+				libc::freelocale(base);
+				return None;
+			}
+			let mut locale = Self { handle, upper: [0; 256], word: [false; 256] };
+			for byte in 0..=255u8 {
+				let c = libc::c_int::from(byte);
+				locale.upper[usize::from(byte)] = toupper_l(c, handle) as u8;
+				locale.word[usize::from(byte)] = byte == b'_' || isalnum_l(c, handle) != 0;
+			}
+			Some(locale)
+		}
+	}
+
+	/// The bytes that the bracket expression `list` (its `[` and `]` included,
+	/// in POSIX's syntax) holds, as the C library's regex reads it in this
+	/// locale, under `-i` (`ignore_case`) as `REG_ICASE` reads it: each byte
+	/// but the newline is tried as a line of its own.
+	pub(crate) fn list_bytes(&self, list: &[u8], ignore_case: bool) -> ListedBytes {
+		unsafe extern "C" {
+			fn uselocale(locale: libc::locale_t) -> libc::locale_t;
+		}
+		let Ok(list) = std::ffi::CString::new(list) else {
+			return ListedBytes::Unread;
+		};
+		let flags = libc::REG_NOSUB | if ignore_case { libc::REG_ICASE } else { 0 };
+		// SAFETY: `regex` is made by `regcomp` before any other use and freed
+		// after the last; `uselocale` sets this thread's locale alone, and the
+		// previous one is put back before returning.
+		unsafe {
+			let previous = uselocale(self.handle);
+			let mut regex: libc::regex_t = std::mem::zeroed();
+			let compiled = libc::regcomp(&mut regex, list.as_ptr(), flags);
+			let listed = if compiled == 0 {
+				let mut bytes = [false; 256];
+				for byte in (1..=255u8).filter(|&byte| byte != b'\n') {
+					let line = [byte as libc::c_char, 0];
+					let hit = libc::regexec(&regex, line.as_ptr(), 0, std::ptr::null_mut(), 0) == 0;
+					bytes[usize::from(byte)] = hit;
+				}
+				libc::regfree(&mut regex);
+				ListedBytes::Bytes(bytes)
+			} else if compiled == libc::REG_ERANGE {
+				ListedBytes::InvalidRange
+			} else {
+				ListedBytes::Unread
+			};
+			uselocale(previous);
+			listed
+		}
+	}
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for ByteLocale {
+	fn drop(&mut self) {
+		// SAFETY: `handle` is the locale object that `ask` made, freed once.
+		unsafe { libc::freelocale(self.handle) };
+	}
+}
+
+/// Elsewhere GNU grep's C library is not the one asked: no byte locale.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+impl ByteLocale {
+	pub(crate) fn ask(_host: &Host) -> Option<Self> {
+		None
+	}
+
+	pub(crate) fn list_bytes(&self, _list: &[u8], _ignore_case: bool) -> ListedBytes {
+		ListedBytes::Unread
+	}
+}
+
+/// What [`ByteLocale::list_bytes`] found.
+pub(crate) enum ListedBytes {
+	/// The bytes the expression holds.
+	Bytes([bool; 256]),
+	/// The C library refused a range: `Invalid range end`.
+	InvalidRange,
+	/// The expression is not one it could be asked.
+	Unread,
+}
+
 /// Whether the shell's `LC_COLLATE` orders characters by code point: the C and
 /// POSIX locales, and C.UTF-8, which has the C locale's order. Every other
 /// locale orders them by a collation table, which decides where a range of a
