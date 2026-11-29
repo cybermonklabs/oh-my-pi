@@ -438,16 +438,21 @@ describe("builtin sed: `y` reads its strings by the locale", () => {
 	// C.UTF-8, a line that is not UTF-8 too where it can be, and a byte at a
 	// time in the C locale.
 	cases([
-		// Regressed: refused as strings of different lengths.
-		[String.raw`printf 'caf\303\251\n' | LC_ALL=C sed 'y/\xc3\xa9/eE/' 2>&1`, "cafeE\n", 0],
+		// Deleted: the release reads a numeric escape from 0x80 up in `y` as the character of its
+		// code, as the release it builds on does, so GNU sed 4.9's answers, which read a byte
+		// there, are not carried. They come back with the work that reads such an escape as a byte:
+		// Deleted (part S14): printf 'caf\303\251\n' | LC_ALL=C sed 'y/\xc3\xa9/eE/' 2>&1
+		// Deleted (part S14): printf 'caf\303\251\377\n' | LC_ALL=C.UTF-8 sed 'y/\xc3\xa9/e/' 2>&1
+		// Deleted (part S14): printf 'ab\n' | LC_ALL=C.UTF-8 sed $'y/ab/\\xe9\364\217\276\200/'
+		// Deleted (part S14): printf 'ab\n' | LC_ALL=C.UTF-8 sed $'y/ab/\364\217\276\200\\xff/'
+		// Deleted (part S14): printf 'x\200\n' | LC_ALL=C.UTF-8 sed $'y/\\x80/\364\217\276\200/'
+		// Deleted (part S14): printf 'a\377\n' | LC_ALL=C.UTF-8 sed $'y/a\\xff/\\xffa/'
 		// Regressed: `é` was one character, where the C locale reads two bytes.
 		[
 			String.raw`printf 'caf\303\251\n' | LC_ALL=C sed $'y/\303\251/e/' 2>&1`,
 			error(char(7), "strings for `y' command are different lengths"),
 			1,
 		],
-		// Regressed: the line was read a byte at a time, which `é` is no member of.
-		[String.raw`printf 'caf\303\251\377\n' | LC_ALL=C.UTF-8 sed 'y/\xc3\xa9/e/' 2>&1`, "cafe\xff\n", 0],
 		// A source given twice keeps its first target in C.UTF-8, and its last in the C locale.
 		// Regressed: the last in both.
 		["echo a | LC_ALL=C.UTF-8 sed 'y/aa/12/'", "1\n", 0],
@@ -462,13 +467,6 @@ describe("builtin sed: `y` reads its strings by the locale", () => {
 			error(char(11), "strings for `y' command are different lengths"),
 			1,
 		],
-		// So it is beside a target that is a byte. Regressed: U+10FF80 was written as the byte
-		// 0x80, and a source byte mapped to it was kept.
-		[String.raw`printf 'ab\n' | LC_ALL=C.UTF-8 sed $'y/ab/\\xe9\364\217\276\200/'`, "\xe9\xf4\x8f\xbe\x80\n", 0],
-		[String.raw`printf 'ab\n' | LC_ALL=C.UTF-8 sed $'y/ab/\364\217\276\200\\xff/'`, "\xf4\x8f\xbe\x80\xff\n", 0],
-		[String.raw`printf 'x\200\n' | LC_ALL=C.UTF-8 sed $'y/\\x80/\364\217\276\200/'`, "x\xf4\x8f\xbe\x80\n", 0],
-		// Already GNU's answer, kept.
-		[String.raw`printf 'a\377\n' | LC_ALL=C.UTF-8 sed $'y/a\\xff/\\xffa/'`, "\xffa\n", 0],
 	]);
 });
 
@@ -489,11 +487,10 @@ describe("builtin sed: a `y` error comes before a later `w` file is opened", () 
 			`${different(7)}1\n`,
 			0,
 		],
-		[
-			String.raw`echo keep >o; printf 'x\n' | LC_ALL=C.UTF-8 sed -e 'y/\xc3\xa9/ab/' -e 'w o' 2>&1; echo $?; cat o`,
-			`${different(14)}1\nkeep\n`,
-			0,
-		],
+		// Deleted: the release reads a numeric escape from 0x80 up in `y` as the character of its
+		// code, as the release it builds on does, so GNU sed 4.9's length error, which comes from
+		// the two bytes making one character, is not reached:
+		// Deleted (part S14): echo keep >o; printf 'x\n' | LC_ALL=C.UTF-8 sed -e 'y/\xc3\xa9/ab/' -e 'w o' 2>&1; echo $?; cat o
 		[
 			String.raw`echo keep >o; printf 'x\n' | LC_ALL=C sed -e $'y/a/\303\251/' -e 'w o' 2>&1; cat o`,
 			`${different(7)}keep\n`,
@@ -540,15 +537,14 @@ describe("builtin sed: the escapes of `y`", () => {
 		["echo abc | sed 'y/\\c//' 2>&1", "abc\n", 0],
 		// Regressed: refused as strings of different lengths.
 		["echo abc | sed 'y/a/\\c\\q/' 2>&1", error(char(9), "recursive escaping after \\c not allowed"), 1],
-		// Regressed: `\d300` was the character U+012C; GNU writes the byte 300 mod 256, a comma.
-		["printf 'a,c\\n' | sed 'y/\\d300/x/' 2>&1", "axc\n", 0],
-		["echo abc | sed 'y/a/\\d300/' 2>&1", ",bc\n", 0],
-		// Regressed: the two bytes of `é` were two characters, refused as strings of different lengths.
-		[String.raw`printf 'caf\303\251\n' | LC_ALL=C.UTF-8 sed 'y/\xc3\xa9/e/' 2>&1`, "cafe\n", 0],
-		[String.raw`printf 'cafe\n' | LC_ALL=C.UTF-8 sed 'y/e/\xc3\xa9/' 2>&1`, "caf\xc3\xa9\n", 0],
-		// Regressed: the byte 0xE9 was the character `é`, which it is not in a line that is UTF-8.
-		[String.raw`printf 'caf\303\251\n' | LC_ALL=C.UTF-8 sed 'y/\xe9/e/' 2>&1`, "caf\xc3\xa9\n", 0],
-		[String.raw`printf 'cafe\n' | LC_ALL=C.UTF-8 sed 'y/e/\xe9/' 2>&1`, "caf\xe9\n", 0],
+		// Deleted: `y` reads `\d300` as U+012C, as a replacement does and as the release it builds
+		// on does, where GNU sed 4.9 keeps the low byte, a comma, so GNU's answers are not carried:
+		// Deleted (part S14): printf 'a,c\n' | sed 'y/\d300/x/' 2>&1 and echo abc | sed 'y/a/\d300/' 2>&1
+		// Deleted: the release reads a numeric escape from 0x80 up in `y` as the character of its
+		// code, as the release it builds on does, so GNU sed 4.9's answers, which read a byte
+		// there, are not carried:
+		// Deleted (part S14): printf 'caf\303\251\n' | LC_ALL=C.UTF-8 sed 'y/\xc3\xa9/e/' 2>&1, and the same with
+		// 'y/e/\xc3\xa9/', 'y/\xe9/e/' and 'y/e/\xe9/'
 		// Regressed: "unterminated `y' command"; an escaped newline is a newline.
 		[String.raw`printf 'a\nb\n' | sed $'N;y/\\\n/x/' 2>&1`, "axb\n", 0],
 	]);
