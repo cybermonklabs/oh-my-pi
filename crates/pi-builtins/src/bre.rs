@@ -286,7 +286,8 @@ pub(crate) fn bre_to_ere(
 	// zero-width anchors and every line matched.
 	let mut anchored = false;
 	// Whether the last token was an anchor (see `starts_anchor`): an interval
-	// without a least count after `` \` `` or `\'` is then text.
+	// without a least count after `` \` `` or `\'` is then text. An anchor
+	// repeated by such an interval is none: the next escape repeats too.
 	let mut after_anchor = false;
 	// The groups opened so far, the number of each one open, and which of
 	// groups 1 to 9 are closed. As glibc, a back-reference names only a group
@@ -472,6 +473,7 @@ pub(crate) fn bre_to_ere(
 						result.push_str(anchor);
 						result.push('?');
 						skip_bre_interval(&mut chars);
+						after_anchor = false;
 					} else if escape_interval == EscapeInterval::BackReference {
 						result.push_str(anchor);
 						if has_atom && !in_run && repeats_at_least_once(&chars) {
@@ -2035,6 +2037,10 @@ mod tests {
 			(&["-c", r"x*\`\{,2\}y"], "{,2}y\nxy\n", (0, "2\n")),
 			(&["-nx", r"x\`\{,2\}y"], lines, (0, "1:xy\n")),
 			(&["-n", r"x\`\{,2\}*y"], lines, (0, "1:xy\n10:xy z\n")),
+			// A second escape right after the first's interval repeats too, as
+			// in an ERE: each is the anchor at most twice.
+			(&["-c", r"x\`\{,2\}\`\{,2\}"], "x\n", (0, "1\n")),
+			(&["-cE", r"x\`{,2}\`{,2}"], "x\n", (0, "1\n")),
 			(&["-cE", r"x\`{,2}y"], "xy\nzz\nx`y\n", (0, "1\n")),
 			(&["-nE", r"x\'{,}y"], lines, (0, "1:xy\n10:xy z\n")),
 			(&["-n", "-e", r"x\`\{,2\}y", "-e", r"\(a\)\1"], lines, (0, "8:aa\n")),
