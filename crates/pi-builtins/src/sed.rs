@@ -11459,7 +11459,7 @@ mod tests {
 	fn n_prints_and_reads_the_next_line() {
 		// As in GNU sed 4.9, `n` prints the pattern space, reads the next line
 		// in its place and goes on with the next command. With no next line it
-		// ends the script, and the pattern space is printed as at any end.
+		// ends the script, and the pattern space is not printed again.
 		let dir = tempfile::tempdir().unwrap();
 		std::fs::write(dir.path().join("in"), "1\n2\n3\n").unwrap();
 		for (args, stdin, expected) in [
@@ -11470,6 +11470,8 @@ mod tests {
 			// The text of `a` comes before the line `n` reads; a `}` ends the
 			// flags of `s`.
 			(&["-e", "1{a A", "-e", "n;s/^/Y/}", "-e", "s/^/X/"], "a\nb\nc\n", "a\nA\nXYb\nXc\n"),
+			// With no next line, `n` prints the pattern space once, then that text.
+			(&["-e", "a X", "-e", "n;s/^/Y/"], "a\n", "a\nX\n"),
 			// `n` reads on into the next file, but not under `-s`.
 			(&["n;n;n;s/^/X/", "in", "in"], "", "1\n2\n3\nX1\n2\n3\n"),
 			(&["-s", "n;n;n;s/^/X/", "in", "in"], "", "1\n2\n3\n1\n2\n3\n"),
@@ -11482,6 +11484,46 @@ mod tests {
 				capture.err()
 			);
 		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn n_prints_before_it_waits_for_the_next_line() {
+		// As in GNU sed 4.9, `n` prints the pattern space before it reads on, so
+		// under -u a writer that waits for that line before it sends the next
+		// one gets it instead of waiting forever.
+		use std::{
+			io::{BufRead as _, BufReader, Write as _},
+			sync::mpsc,
+			time::Duration,
+		};
+
+		use crate::openfile::OpenFile;
+
+		let (mut host, capture) = Host::for_test("sed", "", "/");
+		let (stdin, mut input) = std::io::pipe().unwrap();
+		let (output, stdout) = std::io::pipe().unwrap();
+		host.set_test_stdin(OpenFile::from(stdin));
+		host.set_test_stdout(OpenFile::from(stdout));
+		let (line_tx, lines) = mpsc::channel();
+		let reader = std::thread::spawn(move || {
+			for line in BufReader::new(output).lines() {
+				let _ = line_tx.send(line.unwrap());
+			}
+		});
+		let writer = std::thread::spawn(move || {
+			input.write_all(b"a\n").unwrap();
+			let first = lines.recv_timeout(Duration::from_secs(10));
+			input.write_all(b"b\nc\n").unwrap();
+			(first, lines)
+		});
+		let code = Sed { matches: test_matches(&["-u", "n;d"]) }.run(&mut host);
+		drop(host);
+		reader.join().unwrap();
+		let (first, lines) = writer.join().unwrap();
+		let rest: Vec<String> = lines.try_iter().collect();
+		assert_eq!(first, Ok("a".to_string()), "the first line came only after the next one was sent");
+		assert_eq!((code, rest), (0, vec!["c".to_string()]), "{}", capture.err());
 	}
 
 	#[test]
