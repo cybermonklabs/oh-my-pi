@@ -6294,11 +6294,9 @@ mod tests {
 	/// does. In the C locale each byte is a character. In a UTF-8 locale, GNU's
 	/// word edges hold beside a byte that is not UTF-8, and a pattern byte
 	/// matches the same byte of a line. A back-reference to no group exits 2.
-	/// A line whose search goes past the step bound is refused, exit 2, with
-	/// a message that names back-references; GNU counts it `0`. Failure mode:
-	/// a BRE with a back-reference was searched as its own text, so `\(a\)\1`
-	/// matched `x\(a\)\1y` and no `aa`, and an ERE with one was refused, exit
-	/// 2. Each other expectation is GNU grep 3.11's.
+	/// Failure mode: a BRE with a back-reference was searched as its own
+	/// text, so `\(a\)\1` matched `x\(a\)\1y` and no `aa`, and an ERE with one
+	/// was refused, exit 2. Each other expectation is GNU grep 3.11's.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_back_reference_runs_or_is_refused_never_searched_as_text() {
@@ -6380,14 +6378,46 @@ mod tests {
 				"LC_ALL={locale} grep {shown:?} on {line}: {err}"
 			);
 		}
+	}
 
-		// GNU counts `0` here; the search of the line goes past the step bound.
-		let line = format!("x{}c\n", "a".repeat(40));
-		let (code, out, err) = run_bytes(&[b"-cE", br"(a*)*\1b"], line.as_bytes(), "C.UTF-8").await;
-		assert_eq!((code, out.as_slice()), (2, &b""[..]), "{err}");
-		assert!(err.starts_with("grep: (standard input): "), "{err}");
-		assert!(err.contains("back-reference"), "{err}");
-		assert_eq!(err.lines().count(), 1, "{err}");
+	/// A search that holds a back-reference after a repetition of a group
+	/// that can match the empty text ends, however long the line. It once took
+	/// exponentially many steps on `\(a*\)*\1b` and was refused, exit 2, with
+	/// a message that names back-references, where GNU grep 3.11 selects the
+	/// line or not as the pattern says, in a BRE and in an ERE alike. Each
+	/// expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_after_a_nested_repetition_ends_as_gnu_does() {
+		let x = |run: usize, end: &str| format!("x{}{end}\n", "a".repeat(run));
+		let a = |run: usize, end: &str| format!("{}{end}\n", "a".repeat(run));
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &[&b"-c"[..], br"\(a*\)*\1b"][..], x(40, "c"), (1, "0\n".to_owned())),
+			("C", &[b"-c", br"\(a*\)*\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1b"], x(200, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1b"], x(40, "b"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)\+\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(\(a*\)*\)*\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\(a*\)*\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a\|aa\)*\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(.*\)*\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*b\1"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"^\(a*\)*\1b$"], a(25, ""), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\(b*\)*\1\2c"], x(40, "b"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1$"], x(40, "c"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-o", br"\(a*\)*\1"], a(40, "b"), (0, a(40, ""))),
+			("C.UTF-8", &[b"-o", br"\(a*\)*\1b"], x(40, "b"), (0, a(40, "b"))),
+			("C.UTF-8", &[b"-cE", br"(a*)*\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-cE", br"(a*)*\1b"], x(40, "b"), (0, "1\n".to_owned())),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), locale).await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!(
+				(code, out.as_slice()),
+				(expected.0, expected.1.as_bytes()),
+				"LC_ALL={locale} grep {shown:?} on {stdin:?}: {err}"
+			);
+		}
 	}
 
 	/// In a pattern list where some patterns hold a back-reference and some
