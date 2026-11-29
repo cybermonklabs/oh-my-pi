@@ -1071,7 +1071,8 @@ function getUsageTokens(usage: unknown): number {
  * `rebinding` returns the session's MCP tool rebind still to land, if any (see
  * {@link followMCPTools}): a call can grant its session tools, and its result
  * can name them (a lazy loader's), so a proxy returns only once its session's
- * tool set holds them and the model's next request offers them.
+ * tool set holds them and the model's next request offers them. The wait ends
+ * early, with the call's result, when the call aborts or the session is disposed.
  */
 export function createMCPProxyTools(
 	mcpManager: MCPManagerApi,
@@ -1114,8 +1115,9 @@ export function createMCPProxyTools(
 				try {
 					const result = await untilAborted(signal, source.execute(invocationId, params, onUpdate, ctx, signal));
 					// The call's grant notified the follower before the call returned, so its rebind is already pending.
+					// An abort ends only this wait: the call finished, so its result stands.
 					const rebind = rebinding?.();
-					if (rebind) await untilAborted(signal, rebind);
+					if (rebind) await untilAborted(signal, rebind).catch(() => {});
 					return result;
 				} catch (error) {
 					if (error instanceof ToolAbortError) {
@@ -1150,9 +1152,12 @@ export interface MCPToolFollower {
 	readonly scope: MCPToolScope;
 	/** Mint the child's proxy tools from its own view of the manager. */
 	proxyTools(): CustomTool[];
-	/** Attach the created session; replays any change seen since subscribing, then follows later ones. */
+	/**
+	 * Attach the created session; replays any change seen since subscribing, then follows later ones. The session's
+	 * dispose stops the follower, as {@link MCPToolFollower.dispose} does.
+	 */
 	bind(session: MCPToolFollowerSession): void;
-	/** Drop the subscription when the session was never created. */
+	/** Drop the subscription, and end every proxy's wait for a rebind; the session's dispose also does this. */
 	dispose(): void;
 }
 
@@ -1193,7 +1198,9 @@ export function followMCPTools(
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
 	let scheduled = false;
-	/** The latest rebind scheduled; settles once the session's tool set holds the proxies it minted. */
+	/** Settles when the follower stops (its session disposed, or the follower dropped): every wait on a rebind ends. */
+	const stopped = Promise.withResolvers<void>();
+	/** The latest rebind scheduled; settles once the session's tool set holds the proxies it minted, or at the stop. */
 	let rebind: Promise<void> | undefined;
 	const rebinding = (): Promise<void> | undefined => rebind;
 	const flush = async (): Promise<void> => {
@@ -1213,22 +1220,28 @@ export function followMCPTools(
 	const schedule = (): void => {
 		if (scheduled) return;
 		scheduled = true;
-		// The session's refreshes run in order, so the latest rebind settles after every earlier one.
-		rebind = Promise.resolve().then(flush);
+		// The session's refreshes run in order, so the latest rebind settles after every earlier one. A disposed
+		// session's queue may hold its refresh back for good: the stop ends the wait instead.
+		rebind = Promise.race([Promise.resolve().then(flush), stopped.promise]);
 	};
 	const unsubscribe = mcpManager.addToolsChangedListener(() => {
 		pending = true;
 		if (session) schedule();
 	});
+	const stop = (): void => {
+		unsubscribe();
+		session = undefined;
+		stopped.resolve();
+	};
 	return {
 		scope,
 		proxyTools: () => createMCPProxyTools(mcpManager, scope, rebinding),
 		bind(next) {
 			session = next;
-			next.addDisposer(unsubscribe);
+			next.addDisposer(stop);
 			if (pending) schedule();
 		},
-		dispose: unsubscribe,
+		dispose: stop,
 	};
 }
 
