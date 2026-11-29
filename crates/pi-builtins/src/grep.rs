@@ -816,20 +816,46 @@ fn exceeds_size_limit(error: &grep_regex::Error) -> bool {
 /// The most memory, in bytes, that each automaton the engine compiles from
 /// the patterns of one search (`-e` and `-f` together) may take while they
 /// read their letter classes as glibc's in a UTF-8 locale (see
-/// [`bre::utf8_letter_classes`]); the engine's own limit is 100 MiB. Such a
-/// class compiles to tens of KiB, where the ASCII one takes tens of bytes, and
-/// every copy a repeat makes counts in full, so a pattern that repeats it
-/// built slowly: `[[:alpha:]]\{1,2000\}` took 0.6 s, and `\{1,5000\}` passed
-/// the engine's limit after 1.9 s and was matched as its own text. The bound
-/// admits 42 copies of `[[:alpha:]]`, with `-i` or without, built within 10
-/// ms; a bigger build stops at the bound as soon, and every pattern of the
-/// search is built with the ASCII classes, as before.
-const UTF8_ALPHA_SIZE_LIMIT: usize = 2 << 20;
+/// [`bre::utf8_letter_classes`]); the engine's own limit is 100 MiB. Each
+/// such class compiles to tens of KiB, where an ASCII one takes tens of
+/// bytes, and every copy a repeat makes counts in full, so a pattern that
+/// repeats one built slowly: `[[:alpha:]]\{1,2000\}` took 0.6 s, and
+/// `\{1,5000\}` passed the engine's limit after 1.9 s and was matched as its
+/// own text. The bound admits 42 copies of `[[:alpha:]]` or `[[:alnum:]]`,
+/// 74 of `[[:lower:]]` and 77 of `[[:upper:]]` (42 of each under `-i`),
+/// built within 10 ms; a bigger build stops at the bound as soon, and every
+/// pattern of the search is built with the engine's ASCII classes, as before.
+const UTF8_CLASSES_SIZE_LIMIT: usize = 2 << 20;
 
-/// `builder`, refusing a program bigger than [`UTF8_ALPHA_SIZE_LIMIT`].
-fn utf8_alpha_builder(builder: &RegexMatcherBuilder) -> RegexMatcherBuilder {
+/// `patterns`, translations in the `regex` crate's syntax, as `reading` reads
+/// them with the letter classes of a UTF-8 locale ([`PatternReading::read`]),
+/// or `None` where that reads none of them otherwise than with the ASCII
+/// classes: none holds a class name that [`bre::utf8_letter_classes`] writes.
+fn utf8_letter_patterns<P: AsRef<str>>(
+	patterns: &[P],
+	reading: &PatternReading,
+) -> Option<Vec<String>> {
+	// A class name is what the letter classes change, and it holds `[:`.
+	if !patterns.iter().any(|pattern| pattern.as_ref().contains("[:")) {
+		return None;
+	}
+	let mut changed = false;
+	let written = patterns
+		.iter()
+		.map(|pattern| {
+			let pattern = pattern.as_ref();
+			let written = reading.read(pattern.into());
+			changed = changed || written != reading.read_ascii_classes(pattern.into());
+			written
+		})
+		.collect();
+	changed.then_some(written)
+}
+
+/// `builder`, refusing a program bigger than [`UTF8_CLASSES_SIZE_LIMIT`].
+fn utf8_classes_builder(builder: &RegexMatcherBuilder) -> RegexMatcherBuilder {
 	let mut bounded = builder.clone();
-	bounded.size_limit(UTF8_ALPHA_SIZE_LIMIT);
+	bounded.size_limit(UTF8_CLASSES_SIZE_LIMIT);
 	bounded
 }
 
@@ -968,7 +994,7 @@ impl PatternReading {
 
 	/// `translated` as [`Self::read`] reads it, with the `regex` crate's ASCII
 	/// letter classes in place of glibc's: what a pattern whose glibc classes
-	/// compile past [`UTF8_ALPHA_SIZE_LIMIT`] is built with.
+	/// compile past [`UTF8_CLASSES_SIZE_LIMIT`] is built with.
 	fn read_ascii_classes(&self, translated: std::borrow::Cow<'_, str>) -> String {
 		if !self.utf8 {
 			return self.finish(translated.into_owned());
@@ -2592,11 +2618,6 @@ fn build_matcher(
 			.map_err(|error| error.to_string());
 	}
 
-	// In a UTF-8 locale the letter classes are glibc's, where the patterns of
-	// the search (`-e` and `-f`) build with them together within
-	// `UTF8_ALPHA_SIZE_LIMIT`; elsewhere every pattern is built as before,
-	// with the ASCII classes.
-	let letters = utf8 && texts.iter().any(|text| text.contains("[:"));
 	// An operator after `` \` `` or `\'` reads as GNU grep reads it for the
 	// whole list. Where `-o` prints matches, GNU prints those it finds with an
 	// interval without a least count read as text after the anchor, in the
@@ -2644,18 +2665,24 @@ fn build_matcher(
 		if translated.is_empty() && backrefs.is_some() {
 			return Ok((rust_matcher(None, &translated, backrefs, cli, utf8), None));
 		}
-		if letters {
-			let with_letters: Vec<String> =
-				translated.iter().map(|ere| reading.read(ere.into())).collect();
-			let bounded = utf8_alpha_builder(&builder);
-			if let Ok((matcher, sanitized)) =
-				build_default_matcher(&bounded, &with_letters, &texts, &reading, TooBig::Refused)
-			{
-				let compiled = sanitized.as_deref().unwrap_or(&with_letters);
-				let longest = build_longest(prints_matches, compiled, cli, fold, utf8);
-				let matcher = rust_matcher(Some(matcher), compiled, backrefs, cli, utf8);
-				return Ok((matcher, longest));
-			}
+		// In a UTF-8 locale the letter classes are glibc's, where the patterns
+		// of the search (`-e` and `-f`) build with them together within
+		// `UTF8_CLASSES_SIZE_LIMIT`; elsewhere every pattern is built as before,
+		// with the engine's ASCII classes.
+		if utf8
+			&& let Some(with_letters) = utf8_letter_patterns(&translated, &reading)
+			&& let Ok((matcher, sanitized)) = build_default_matcher(
+				&utf8_classes_builder(&builder),
+				&with_letters,
+				&texts,
+				&reading,
+				TooBig::Refused,
+			)
+		{
+			let compiled = sanitized.as_deref().unwrap_or(&with_letters);
+			let longest = build_longest(prints_matches, compiled, cli, fold, utf8);
+			let matcher = rust_matcher(Some(matcher), compiled, backrefs, cli, utf8);
+			return Ok((matcher, longest));
 		}
 		let translated: Vec<String> =
 			translated.iter().map(|ere| reading.read_ascii_classes(ere.into())).collect();
@@ -2685,14 +2712,13 @@ fn build_matcher(
 	if translated.is_empty() && backrefs.is_some() {
 		return Ok((rust_matcher(None, &translated, backrefs, cli, utf8), None));
 	}
-	if letters {
-		let with_letters: Vec<String> =
-			translated.iter().map(|ere| reading.read((&**ere).into())).collect();
-		if let Ok(matcher) = utf8_alpha_builder(&builder).build_many(&with_letters) {
-			let longest = build_longest(prints_matches, &with_letters, cli, fold, utf8);
-			let matcher = rust_matcher(Some(matcher), &with_letters, backrefs, cli, utf8);
-			return Ok((matcher, longest));
-		}
+	if utf8
+		&& let Some(with_letters) = utf8_letter_patterns(&translated, &reading)
+		&& let Ok(matcher) = utf8_classes_builder(&builder).build_many(&with_letters)
+	{
+		let longest = build_longest(prints_matches, &with_letters, cli, fold, utf8);
+		let matcher = rust_matcher(Some(matcher), &with_letters, backrefs, cli, utf8);
+		return Ok((matcher, longest));
 	}
 	let patterns: Vec<String> =
 		translated.iter().map(|ere| reading.read_ascii_classes((&**ere).into())).collect();
@@ -4933,17 +4959,18 @@ mod tests {
 		}
 	}
 
-	/// In a UTF-8 locale `[[:alpha:]]` holds thousands of characters, and the
+	/// A letter class of a UTF-8 locale holds thousands of characters, and the
 	/// engine compiles each copy a repeat makes in full, so the patterns of a
-	/// search get the Unicode letters only while they fit in
-	/// `UTF8_ALPHA_SIZE_LIMIT` together, and past it the ASCII class, as
-	/// before. The bound admits 42 copies, with `-i` or without: on the line
+	/// search get those classes only while they fit in
+	/// `UTF8_CLASSES_SIZE_LIMIT` together, and past it the engine's ASCII
+	/// classes, as before. The bound admits 42 copies of `[[:alpha:]]`, and
+	/// 42 of `[[:upper:]]` under `-i`, where it is `[[:alpha:]]`: on the line
 	/// `é` GNU grep 3.11 counts 1 with 42 copies and with 43, and this grep
-	/// counts 1 with 42 and 0 with 43, as the ASCII class does. A search past
-	/// the engine's own limit matches `a`, as in GNU grep. Regressed: it
-	/// exited 2, or matched only its own text and counted 0 with no message.
+	/// counts 1 with 42 and 0 with 43, as before. A search past the engine's
+	/// own limit matches `a`, as in GNU grep. Regressed: it exited 2, or
+	/// matched only its own text and counted 0 with no message.
 	#[tokio::test(flavor = "multi_thread")]
-	async fn repeated_letters_past_the_size_bound_are_ascii() {
+	async fn repeated_letter_classes_past_the_size_bound_are_ascii() {
 		let tree = tempfile::tempdir().unwrap();
 		std::fs::write(tree.path().join("classes"), "[[:alpha:]]\\{1,40\\}\n".repeat(100)).unwrap();
 		let mut failed = Vec::new();
@@ -4951,8 +4978,8 @@ mod tests {
 			// Just inside the bound, and just past it.
 			(&["-c", r"[[:alpha:]]\{1,42\}"][..], "é\n", (0, "1\n")),
 			(&["-c", r"[[:alpha:]]\{1,43\}"], "é\n", (1, "0\n")),
-			(&["-ci", r"[[:alpha:]]\{1,42\}"], "é\n", (0, "1\n")),
-			(&["-ci", r"[[:alpha:]]\{1,43\}"], "é\n", (1, "0\n")),
+			(&["-ci", r"[[:upper:]]\{1,42\}"], "é\n", (0, "1\n")),
+			(&["-ci", r"[[:upper:]]\{1,43\}"], "é\n", (1, "0\n")),
 			// Past the engine's limit, a BRE: the bounded build refuses the
 			// whole list at once.
 			(&["-c", r"[[:alpha:]]\{1,5000\}"], "a\n", (0, "1\n")),
@@ -4966,6 +4993,10 @@ mod tests {
 		] {
 			let (mut host, capture) = Host::for_test_async("grep", stdin, tree.path());
 			host.set_test_var("LC_ALL", "C.UTF-8");
+			if !crate::locale::ctype_is_utf8(&host) {
+				eprintln!("skipping: the C.UTF-8 locale is not installed");
+				return;
+			}
 			let code = run_parsed(args, &mut host).await;
 			let (out, err) = (capture.out(), capture.err());
 			if (code, out.as_str()) != expected {
