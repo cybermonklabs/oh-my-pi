@@ -2625,43 +2625,80 @@ fn read_fifo_that_never_polls(fd: std::os::fd::BorrowedFd<'_>, buf: &mut [u8]) -
 	}
 }
 
-impl Read for Stdin {
-	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-		if self.cancel.fired() {
-			return Err(pi_vfs::cancelled());
+#[cfg(unix)]
+impl Stdin {
+	/// The part of a read of `fd` that needs the descriptor's flags, for a
+	/// read that finds nothing pending. `Some` is what the probe read, `None`
+	/// that the read goes on; an error is the cancel.
+	fn wait_for_input(&mut self, fd: std::os::fd::BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<Option<usize>> {
+		use nix::fcntl::{FcntlArg, fcntl};
+
+		// Another owner of the descriptor may have changed the flags since
+		// this reader was installed.
+		let flags = fcntl(fd, FcntlArg::F_GETFL).ok();
+		// A read of a write-only descriptor fails at once: there is nothing
+		// to wait for, and nothing to read through a reader of our own. A
+		// nonblocking one says by its own result whether it would block, and
+		// a FIFO that never had a writer says end of input where `poll`
+		// reports nothing.
+		let reads_alone = flags.is_some_and(|flags| {
+			flags & libc::O_NONBLOCK != 0 || flags & libc::O_ACCMODE == libc::O_WRONLY
+		});
+		if reads_alone {
+			return Ok(None);
 		}
-		#[cfg(unix)]
-		if let Some(fd) = self.fd {
-			// SAFETY: `fd` is owned by the live `OpenFile` held in this struct.
-			let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-			// A nonblocking FIFO can return EOF without reporting readability.
-			// Check the current flags: another owner of the descriptor may
-			// have changed them since we installed this reader.
-			use nix::fcntl::{FcntlArg, fcntl};
-			let flags = fcntl(fd, FcntlArg::F_GETFL).ok();
-			let nonblocking = flags.is_some_and(|flags| flags & libc::O_NONBLOCK != 0);
-			// A read of a write-only descriptor fails at once: there is
-			// nothing to wait for, and nothing to read through a reader of our
-			// own.
-			let write_only = flags.is_some_and(|flags| flags & libc::O_ACCMODE == libc::O_WRONLY);
-			let may_block = !nonblocking && !write_only;
-			if may_block && !matches!(pi_vfs::readable_within(fd, std::time::Duration::ZERO), Ok(true)) {
-				// Nothing is pending. A FIFO that never had a writer is in
-				// this state although a read returns EOF at once.
-				#[cfg(target_os = "linux")]
-				if self.probe_fifo {
-					match read_fifo_that_never_polls(fd, buf) {
-						FifoProbe::Read(read) => return read,
-						FifoProbe::Writer => self.probe_fifo = false,
-						FifoProbe::Unavailable => {},
-					}
-				}
-				pi_vfs::wait_readable(fd, || self.cancel.fired())?;
+		// A blocking FIFO that never had a writer is in this state although a
+		// read returns EOF at once.
+		#[cfg(target_os = "linux")]
+		if self.probe_fifo {
+			match read_fifo_that_never_polls(fd, buf) {
+				FifoProbe::Read(read) => return read.map(Some),
+				FifoProbe::Writer => self.probe_fifo = false,
+				FifoProbe::Unavailable => {},
 			}
 		}
-		match (&self.file, &self.cancel.token) {
-			(OpenFile::Vfs(file), Some(token)) => file.read_until_cancelled(buf, token),
-			_ => self.file.read(buf),
+		#[cfg(not(target_os = "linux"))]
+		let _ = buf;
+		pi_vfs::wait_readable(fd, || self.cancel.fired())?;
+		Ok(None)
+	}
+}
+
+impl Read for Stdin {
+	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+		loop {
+			if self.cancel.fired() {
+				return Err(pi_vfs::cancelled());
+			}
+			#[cfg(unix)]
+			if let Some(fd) = self.fd {
+				// SAFETY: `fd` is owned by the live `OpenFile` held in this struct.
+				let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+				// Input that is ready needs nothing else; only a read that
+				// finds nothing pending looks at the flags.
+				if !matches!(pi_vfs::readable_within(fd, std::time::Duration::ZERO), Ok(true))
+					&& let Some(read) = self.wait_for_input(fd, buf)?
+				{
+					return Ok(read);
+				}
+			}
+			let read = match (&self.file, &self.cancel.token) {
+				(OpenFile::Vfs(file), Some(token)) => file.read_until_cancelled(buf, token),
+				_ => self.file.read(buf),
+			};
+			// A nonblocking descriptor with nothing pending fails with
+			// `WouldBlock`: wait for it as for a blocking one, until the
+			// cancel, then read again.
+			#[cfg(unix)]
+			if let (Err(error), Some(fd)) = (&read, self.fd)
+				&& error.kind() == io::ErrorKind::WouldBlock
+			{
+				// SAFETY: as above.
+				let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+				pi_vfs::wait_readable(fd, || self.cancel.fired())?;
+				continue;
+			}
+			return read;
 		}
 	}
 }
@@ -4187,6 +4224,13 @@ mod testing {
 			self.env.insert(key.to_string(), value.to_string());
 		}
 
+		/// Replaces the filesystem of a test host. Like a host path it is not
+		/// bound to a cancellation token: a cancel reaches it only through
+		/// the host's cancel flag.
+		pub(crate) fn set_test_fs(&mut self, fs: &pi_vfs::Fs) {
+			self.paths = super::ShellPaths::new(self.paths.cwd().to_path_buf(), fs, None, std::iter::empty());
+		}
+
 		/// Requests cancellation on a test host.
 		pub(crate) fn cancel_for_test(&self) {
 			self.cancel.store(true, super::Ordering::Relaxed);
@@ -4209,6 +4253,33 @@ mod testing {
 		assert_eq!(super::pollable_fd(&null), None);
 		let (reader, _writer) = std::io::pipe().unwrap();
 		assert!(super::pollable_fd(&OpenFile::from(reader)).is_some());
+	}
+
+	/// A nonblocking pipe that is empty for now is not at its end: the read
+	/// waits for the producer, as the read of a blocking pipe does, where it
+	/// failed with `WouldBlock` at the first pause of the producer.
+	#[cfg(unix)]
+	#[test]
+	fn a_read_of_an_empty_nonblocking_pipe_waits_for_its_producer() {
+		use std::{
+			io::{Read as _, Write as _},
+			os::fd::AsFd as _,
+			time::Duration,
+		};
+
+		let (reader, mut writer) = std::io::pipe().unwrap();
+		nix::fcntl::fcntl(reader.as_fd(), nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK)).unwrap();
+		let (mut host, _capture) = Host::for_test("test", "", ".");
+		host.set_test_stdin(OpenFile::from(reader));
+		let producer = std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_millis(300));
+			writer.write_all(b"abc\n").unwrap();
+		});
+		let mut buf = [0; 16];
+		let read = host.stdin.read(&mut buf).expect("the read waits for the producer");
+		assert_eq!(&buf[..read], b"abc\n");
+		producer.join().unwrap();
+		assert_eq!(host.stdin.read(&mut buf).unwrap(), 0, "the producer is gone");
 	}
 
 	#[cfg(windows)]
