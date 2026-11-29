@@ -41,14 +41,31 @@ import type { SessionTitleUpdate } from "./session-title-slot";
 export type SqlSessionStorageAdapter = "postgres" | "mysql" | "sqlite";
 
 /**
- * SQL executor shared by the pooled client and its transaction-scoped handle.
- * Bun's SQL client exposes a tagged-template API too,
+ * SQL executor shared by the pooled client, its transaction-scoped handle and
+ * a reserved connection. Bun's SQL client exposes a tagged-template API too,
  * but this implementation intentionally uses `unsafe(query, values)` because
  * the table identifier is validated and then inlined while values remain bound
  * parameters.
  */
 export interface SqlSessionStorageTransaction {
 	unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult>;
+}
+
+/**
+ * One server connection that {@link SqlSessionStorageClient.reserve} gives the
+ * store alone, until the store calls `release()` (its transaction ended, and
+ * the pool may hand the connection to another caller) or `close()` (the
+ * store cannot end its transaction there, so nobody may use it again). On it
+ * the store runs a MySQL chunked read's snapshot transaction, which it opens
+ * and ends itself: `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`, `START
+ * TRANSACTION`, the read's statements, then `COMMIT`. So a wrapper's
+ * `reserve()` must hand back one real server connection that sends each of
+ * those statements to that connection, and nothing else: the level and the
+ * snapshot hold only on that connection.
+ */
+export interface SqlSessionStorageReservedConnection extends SqlSessionStorageTransaction {
+	release(): void | Promise<void>;
+	close(): Promise<void>;
 }
 
 /**
@@ -67,6 +84,15 @@ export interface SqlSessionStorageTransaction {
  */
 export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	transaction(callback: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void>;
+	/**
+	 * One server connection for the store alone (see
+	 * {@link SqlSessionStorageReservedConnection}); `Bun.SQL` provides it. On
+	 * MySQL a chunked read from inside the title slot runs its snapshot
+	 * transaction on one, at REPEATABLE READ whatever the server's default
+	 * level is; without `reserve()` that transaction runs in `transaction()`,
+	 * at the server's default level. PostgreSQL and SQLite never call it.
+	 */
+	reserve?(): Promise<SqlSessionStorageReservedConnection>;
 	/**
 	 * `Bun.SQL` exposes the parsed connection options here. We only consult
 	 * `adapter` to pick the dialect; the field is typed as
@@ -287,6 +313,11 @@ interface DialectQueries {
 	 * `affectedRows`, which counts 0 for a matched row the update left as it was).
 	 */
 	updateTitle: Statement;
+	/**
+	 * The session row's title columns and `mtime_ms`: on MySQL, whether a
+	 * title update that changed no row finds there every value it set.
+	 */
+	titleRow: Statement;
 	/**
 	 * The session row's content and title columns and every part, in one
 	 * statement so they come from one snapshot.
@@ -599,6 +630,11 @@ interface BusyTimeoutRow {
 interface ReadOnlySettingsRow {
 	setting: string;
 	reset_val: string;
+}
+
+/** `titleRow` row: the session row's title columns and time. */
+interface TitleRow extends TitleColumns {
+	mtime_ms: number | bigint | string;
 }
 
 /** `readFull` row: kind 0 is the session row's own content, with its title, kind 1 a part. */
@@ -1186,6 +1222,31 @@ function run(
 }
 
 /**
+ * The level of a MySQL chunked read's snapshot transaction (see
+ * `SqlSessionStorageBackend.#inReadSnapshot`), sent on its reserved connection
+ * right before `START TRANSACTION`. Without `SESSION` or `GLOBAL` it applies
+ * to the next transaction on that connection alone; MySQL and MariaDB refuse
+ * it inside a transaction, so no transaction `transaction()` opens can set it.
+ */
+const MYSQL_SNAPSHOT_LEVEL = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ";
+
+/**
+ * End a MySQL read's snapshot transaction on `connection` and give the
+ * connection back: `COMMIT` (the read wrote nothing), then `release()`. A
+ * connection whose `COMMIT` fails is closed instead, so no caller gets it
+ * with the transaction open, and the error thrown.
+ */
+async function endReadSnapshot(connection: SqlSessionStorageReservedConnection): Promise<void> {
+	try {
+		await connection.unsafe("COMMIT");
+	} catch (err) {
+		await connection.close();
+		throw err;
+	}
+	await connection.release();
+}
+
+/**
  * The first statement of every PostgreSQL transaction the store runs, and of
  * every read it sends on its own: every function, operator and type its
  * statements name is then found in `pg_catalog` alone (`pg_temp` is never
@@ -1751,6 +1812,7 @@ function buildQueries(
 			`UPDATE ${table} SET title = @title, title_source = @title_source, title_updated_at = @title_updated_at, ` +
 				`mtime_ms = @mtime WHERE path = @path${mysql ? "" : " RETURNING path"}`,
 		),
+		titleRow: sql(`SELECT title, title_source, title_updated_at, mtime_ms FROM ${table} WHERE path = @path`),
 		readFull: sql(
 			`SELECT 0 AS kind, 0 AS start_offset, content, title, title_source, title_updated_at FROM ${table} ` +
 				`WHERE path = @path UNION ALL SELECT 1, start_offset, content, NULL, NULL, NULL FROM ${parts} ` +
@@ -4350,8 +4412,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * check at its end also runs for one page alone, and a check pass must
 	 * find the same title. On MySQL, whose checks miss a rewrite that keeps
 	 * the part boundaries and the last part, such a read runs in one
-	 * transaction of its own ({@link #inReadSnapshot}), so every statement of
-	 * it reads the snapshot its first one fixed; it ends with the read.
+	 * transaction of its own at REPEATABLE READ, whatever the server's
+	 * default level ({@link #inReadSnapshot}), so every statement of it reads
+	 * the snapshot its first one fixed; it ends with the read.
 	 */
 	async *readChunks(path: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
 		if (this.#adapter === "mysql" && fromByte < SESSION_TITLE_SLOT_BYTES) {
@@ -4405,13 +4468,55 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * MySQL: what `read` yields, its statements run in one transaction, whose
-	 * first consistent read fixes the REPEATABLE READ snapshot (the server's
-	 * default, which the store's writes take too) that every later one reads.
-	 * The transaction ends when the read ends, fails, or its consumer closes
-	 * it, and holds no lock.
+	 * MySQL: what `read` yields, its statements run in one transaction at
+	 * REPEATABLE READ, whose first consistent read fixes the snapshot every
+	 * later one reads. The level is set for that transaction alone, on a
+	 * connection `reserve()` gives the read ({@link MYSQL_SNAPSHOT_LEVEL}, then
+	 * `START TRANSACTION`): a server or a session whose default is READ
+	 * COMMITTED would give each statement a snapshot of its own, and the
+	 * connection's own level stays as it was. The transaction ends with
+	 * `COMMIT` (it wrote nothing), and the connection goes back, when the read
+	 * ends, fails, or its consumer closes it; it holds no lock. A connection
+	 * on which the opening or the `COMMIT` fails is closed, so no caller gets
+	 * it with that level pending or the transaction open. A client without
+	 * `reserve()` runs the transaction in `transaction()`, at the server's
+	 * default level ({@link #inClientTransaction}).
 	 */
 	async *#inReadSnapshot(
+		read: (snapshot: SqlSessionStorageTransaction) => AsyncGenerator<SessionStorageChunk>,
+	): AsyncGenerator<SessionStorageChunk> {
+		const reserving = this.#client.reserve?.();
+		if (!reserving) {
+			yield* this.#inClientTransaction(read);
+			return;
+		}
+		const connection = await reserving;
+		try {
+			await connection.unsafe(MYSQL_SNAPSHOT_LEVEL);
+			await connection.unsafe("START TRANSACTION");
+		} catch (err) {
+			await connection.close();
+			throw err;
+		}
+		let failed = false;
+		try {
+			yield* read(connection);
+		} catch (err) {
+			failed = true;
+			// The read's own error is the one thrown, whatever the end of its transaction gives.
+			await endReadSnapshot(connection).catch(() => undefined);
+			throw err;
+		} finally {
+			if (!failed) await endReadSnapshot(connection);
+		}
+	}
+
+	/**
+	 * {@link #inReadSnapshot} on a client without `reserve()`: one
+	 * `transaction()`, open until the read ends, fails, or its consumer closes
+	 * it, at the server's default level.
+	 */
+	async *#inClientTransaction(
 		read: (snapshot: SqlSessionStorageTransaction) => AsyncGenerator<SessionStorageChunk>,
 	): AsyncGenerator<SessionStorageChunk> {
 		const opened = Promise.withResolvers<SqlSessionStorageTransaction>();
@@ -4804,27 +4909,44 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
-	/** Rejects with `ENOENT`, writing nothing, when the table holds no row at `path`. */
+	/**
+	 * Rejects with `ENOENT`, writing nothing, when the table holds no row at
+	 * `path` as the update runs; on MySQL also when the update changes no row
+	 * and the row read after it does not hold every value the update set.
+	 */
 	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
+		const values = {
+			path,
+			title: title.title ?? null,
+			title_source: title.source ?? null,
+			title_updated_at: title.updatedAt,
+			mtime: mtimeMs,
+		};
 		await this.#fencedTransaction(fences, async transaction => {
-			const result = await run(transaction, this.#q.updateTitle, {
-				path,
-				title: title.title ?? null,
-				title_source: title.source ?? null,
-				title_updated_at: title.updatedAt,
-				mtime: mtimeMs,
-			});
-			// MySQL counts only changed rows, so a matched row the update left as it was counts 0: look for it.
-			// The fences read with locks, so this look is the transaction's first consistent read, taken after
-			// the update locked the row it matched.
-			const updated =
-				this.#adapter === "mysql"
-					? result.affectedRows === 1 || (await run(transaction, this.#q.exists, { path })).length > 0
-					: result.length === 1;
+			const result = await run(transaction, this.#q.updateTitle, values);
+			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
+			// MySQL reports `affectedRows: 0` both for no row and for a matched row the update left as it was (the
+			// same title, source, time and `mtime_ms`), so only a read tells them apart. A row the read finds may be
+			// one another client created after the update matched none (no gap lock holds that insert back at READ
+			// COMMITTED): only a row that holds every value the update set counts as stored. The fences read with
+			// locks, so at REPEATABLE READ this read is the transaction's first consistent read, taken after the
+			// update: it sees the row the update matched as committed, and the check holds at either level.
+			if (this.#adapter === "mysql") {
+				const [row] = (await run(transaction, this.#q.titleRow, { path })) as TitleRow[];
+				if (
+					row &&
+					row.title === values.title &&
+					row.title_source === values.title_source &&
+					row.title_updated_at === values.title_updated_at &&
+					rowNumber(row.mtime_ms) === mtimeMs
+				) {
+					return;
+				}
+			}
 			// The throw rolls the transaction back.
-			if (!updated) throw enoent(path);
+			throw enoent(path);
 		});
 	}
 
