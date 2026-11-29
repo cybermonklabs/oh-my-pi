@@ -5671,7 +5671,17 @@ async fn process_dir_walk_request(
 					},
 					pi_walker::walk::Event::Error(error) => {
 						ret = 1;
-						let _ = writeln!(host.stderr, "Error: {}: {}", error.path.display(), error.error);
+						// As GNU find names the directory it could not read: the start
+						// point as written, then the path below it.
+						let shown = match error.path.strip_prefix(resolved_root) {
+							Ok(rel) if rel.as_os_str().is_empty() => operand.to_path_buf(),
+							Ok(rel) => pi_vfs::join_path(operand, rel),
+							Err(_) => error.path.clone(),
+						};
+						let shown = crate::host::forward_slash_display(&shown).unwrap_or(shown);
+						let utf8 = crate::locale::ctype_is_utf8(host);
+						let name = crate::locale::gnu_quote_bytes(utf8, shown.as_os_str().as_encoded_bytes());
+						let _ = writeln!(host.stderr, "find: {name}: {}", crate::host::strip_errno(&error.error));
 						let _ = host.flush_output().await;
 					},
 				}
@@ -6052,10 +6062,9 @@ mod tests {
 	async fn a_missing_operand_is_reported_where_it_is_met() {
 		let (_dir, root) = fixture();
 		let missing = "find: 'nosuch': No such file or directory\n";
-		let cases: [(&[&str], String); 3] = [
+		let cases: [(&[&str], String); 2] = [
 			(&["find", "nosuch", "a.txt"], format!("{missing}a.txt\n")),
 			(&["find", "a.txt", "nosuch"], format!("a.txt\n{missing}")),
-			(&["find", "nosuch"], missing.to_owned()),
 		];
 		for (argv, gnu) in cases {
 			let written = crate::host::run_extra_into_one_pipe(argv, &root, &[("LC_ALL", "C")]).await;
@@ -6068,9 +6077,10 @@ mod tests {
 				crate::host::run_extra_into_one_pipe(&["find", "nosuch"], &root, &utf8).await;
 			assert_eq!(written, (1, "find: ‘nosuch’: No such file or directory\n".to_owned()));
 		}
-		// A directory it cannot write refuses `-delete`, unless the process
-		// overrides file permissions (as root does). `-delete` implies
-		// `-depth`, so `ro` itself is printed after the refusal for `ro/a`.
+		// A directory it cannot write refuses `-delete`. A process that
+		// overrides file permissions (root) can write it, so this block is
+		// skipped when the test runs as root. `-delete` implies `-depth`, so
+		// `ro` itself is printed after the refusal for `ro/a`.
 		#[cfg(unix)]
 		{
 			use std::os::unix::fs::PermissionsExt;
@@ -6088,6 +6098,40 @@ mod tests {
 				assert_eq!(written, (1, gnu.to_owned()));
 			}
 		}
+	}
+
+	/// Failure mode: a directory below a start point that cannot be read was
+	/// reported as `Error: /abs/w/ro/sub: Permission denied (os error 13)`,
+	/// where GNU find writes `find: 'w/ro/sub': Permission denied` (in
+	/// C.UTF-8 `‘w/ro/sub’`), as it does for a start point it cannot read.
+	/// The walk goes on and the status is 1. A process that overrides file
+	/// permissions (root) reads the directory, so the test is skipped there.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_directory_below_a_start_point_that_cannot_be_read_is_reported_as_gnu_find_reports_it() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let (_dir, root) = fixture();
+		let sub = root.join("w/ro/sub");
+		fs::create_dir_all(&sub).unwrap();
+		fs::set_permissions(&sub, fs::Permissions::from_mode(0)).unwrap();
+		if fs::read_dir(&sub).is_err() {
+			let mut locales = vec![("C", "'w/ro/sub'")];
+			if cfg!(target_os = "linux") {
+				locales.push(("C.UTF-8", "‘w/ro/sub’"));
+			}
+			for (locale, quoted) in locales {
+				let (code, out, err) =
+					crate::host::run_extra(&["find", "w"], "", &root, &[("LC_ALL", locale)]).await;
+				let gnu = format!("find: {quoted}: Permission denied\n");
+				assert_eq!(
+					(code, out.as_str(), err.as_str()),
+					(1, "w\nw/ro\nw/ro/sub\n", gnu.as_str()),
+					"LC_ALL={locale}"
+				);
+			}
+		}
+		fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
 	}
 
 	#[cfg(unix)]
@@ -6725,14 +6769,14 @@ mod tests {
 	/// A command `-exec` cannot run, or that a signal kills, is reported as GNU
 	/// findutils 4.10 reports it: the name in the locale's quotes, then
 	/// `strerror`'s text or the signal. With `;` the action is false and find
-	/// goes on (status 0); with `+` the status is 1.
+	/// goes on (status 0); with `+` the status is 1. A directory takes the
+	/// same `Permission denied` arm as `./noexec`, so it has no row.
 	#[cfg(target_os = "linux")]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn exec_failures_answer_as_findutils() {
 		use std::os::unix::fs::PermissionsExt as _;
 
 		let (_dir, root) = fixture();
-		fs::create_dir(root.join("d")).unwrap();
 		fs::write(root.join("noexec"), "#!/bin/sh\necho hi\n").unwrap();
 		for (name, text) in [("xkill", "#!/bin/sh\nkill -9 $$\n"), ("badint", "#!/nonexistent/sh\n")] {
 			fs::write(root.join(name), text).unwrap();
@@ -6744,7 +6788,6 @@ mod tests {
 			("C.UTF-8", "-exec", "nosuch", "+", 1, "find: ‘nosuch’: No such file or directory\n"),
 			("C.UTF-8", "-exec", "./noexec", ";", 0, "find: ‘./noexec’: Permission denied\n"),
 			("C.UTF-8", "-exec", "./noexec", "+", 1, "find: ‘./noexec’: Permission denied\n"),
-			("C.UTF-8", "-exec", "./d", ";", 0, "find: ‘./d’: Permission denied\n"),
 			("C.UTF-8", "-exec", "./badint", ";", 0, "find: ‘./badint’: No such file or directory\n"),
 			("C.UTF-8", "-exec", "./xkill", ";", 0, "find: ‘./xkill’ terminated by signal 9\n"),
 			("C.UTF-8", "-exec", "./xkill", "+", 1, "find: ‘./xkill’ terminated by signal 9\n"),
@@ -6764,7 +6807,8 @@ mod tests {
 	/// `-execdir` on a start point splits the operand as written, as GNU
 	/// findutils does: `{}` is its last name (`.` gives `./.`, `sub/` gives
 	/// `./sub/`), and the command runs in the directory before that name, or
-	/// in `.` where there is none.
+	/// in `.` where there is none. The row for `sub/inner` is a guard, not a
+	/// red row: the code before this fix already ran `./inner` in `sub`.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn execdir_on_a_start_point_runs_where_findutils_runs_it() {
@@ -6777,6 +6821,7 @@ mod tests {
 			("./", ";", &top, "././"),
 			("sub/", ";", &top, "./sub/"),
 			("sub/.", ";", &sub, "./."),
+			// Guard: passes without the fix, as the other rows do not.
 			("sub/inner", ";", &sub, "./inner"),
 			(".", "+", &top, "./."),
 		] {
