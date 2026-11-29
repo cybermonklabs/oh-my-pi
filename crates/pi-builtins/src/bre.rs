@@ -2561,6 +2561,11 @@ mod tests {
 			(&[b"-n", br"x*\`\B\{,2\}y"], b"y\n{,2}y\nxy\n", (1, b""), &["C.UTF-8"]),
 			(&[b"-nE", br"x*\`\B{,2}y"], b"y\n{,2}y\nxy\n", (0, b"1:y\n"), &["C"]),
 			(&[b"-nE", br"x*\`\B{,2}y"], b"y\n{,2}y\nxy\n", (1, b""), &["C.UTF-8"]),
+			// In a list with a back-reference an interval without a least count
+			// is read as glibc reads it, `{0,2}`: the second `\{,2\}` repeats
+			// the `}` the first one leaves as text, and grep no longer exits 2.
+			(&[b"-c", br"\(x*\)\1\'*\{,2\}y"], b"y\n", NONE, BOTH),
+			(&[b"-n", br"\(x*\)\1\`\{,2\}\{,2\}y"], b"y\n{,2}y\n{,2}{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
 		];
 		let mut differ = Vec::new();
 		for &(args, stdin, (code, out), locales) in rows {
