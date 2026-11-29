@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Anthropic rate limits sent inside a streaming response now follow that response's `retry-after-ms`, `x-should-retry` and slow-mode headers, like a rate limit returned as an HTTP response, and are retried when they arrive after a content block that showed no output, where the turn used to fail empty ([#20885](https://github.com/can1357/oh-my-pi/pull/20885) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
