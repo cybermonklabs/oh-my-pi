@@ -7364,6 +7364,34 @@ mod tests {
 		}
 	}
 
+	/// Under `-z` the `.` of a pattern with a back-reference matches a
+	/// newline in the record, as in GNU grep 3.11. Failure mode: it did not,
+	/// so `\(a.b\)\1` counted `0` on `a`, a newline, `ba`, a newline and `b`.
+	/// Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn under_z_the_dot_of_a_back_reference_pattern_matches_a_newline() {
+		for (args, stdin, expected) in [
+			(&[&b"-zc"[..], br"\(a.b\)\1"][..], &b"a\nba\nb\x00"[..], (0, &b"1\n"[..])),
+			(&[b"-zc", br"\(a.b\)\1"], b"axbaxb\x00", (0, b"1\n")),
+			(&[b"-zc", br"\(a.b\)\1"], b"a\nbaxb\x00", (1, b"0\n")),
+			(&[b"-zc", br"\(.\)\1"], b"\n\n\x00", (0, b"1\n")),
+			(&[b"-zc", br"a\(.\)\1b"], b"a\n\nb\x00", (0, b"1\n")),
+			(&[b"-zc", br"a\(.\)\1b"], b"a\n\x00\nb\x00", (1, b"0\n")),
+			(&[b"-zcE", br"(a.b)\1"], b"a\nba\nb\x00", (0, b"1\n")),
+			(&[b"-zc", br"^\(.*\)\1$"], b"a\na\n\x00", (0, b"1\n")),
+			(&[b"-zc", br"\(a.*b\)\1"], b"a\nba\nb\x00", (0, b"1\n")),
+			(&[b"-zc", br"\(a[^x]b\)\1"], b"a\nba\nb\x00", (0, b"1\n")),
+			// Without `-z` a line holds no newline.
+			(&[b"-c", br"\(a.b\)\1"], b"axbaxb\n", (0, b"1\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin, "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			let line = stdin.escape_ascii();
+			assert_eq!((code, out.as_slice()), expected, "grep {shown:?} on {line}: {err}");
+		}
+	}
+
 	/// In a pattern list where some patterns hold a back-reference and some
 	/// do not, `-o` prints at each place the match that starts first, of
 	/// either kind, and the longer one where both start at the same place,
