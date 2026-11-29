@@ -299,9 +299,10 @@ class PeerIntegrationState {
 	readonly subscriptions = new Set<() => void>();
 	readonly #toolScopes = new Map<MCPToolScope, WorkerToolScope>();
 
+	/** Open `scope` for the worker; a scope it opened is recorded, so its exit closes that view and no other. */
 	openToolScope(manager: MCPManager, scope: MCPToolScope, seed: MCPToolScope | null | undefined): boolean {
 		const opened = manager.openToolScope(scope, seed);
-		if (!this.#toolScopes.has(scope)) this.#toolScopes.set(scope, { manager });
+		if (opened) this.#toolScopes.set(scope, { manager });
 		return opened;
 	}
 
