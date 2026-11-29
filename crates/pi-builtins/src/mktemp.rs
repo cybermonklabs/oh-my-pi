@@ -47,19 +47,22 @@ const TMPDIR_ENV_VARS: &[&str] = &["TMPDIR", "TMP", "TEMP"];
 
 const FALLBACK_TMPDIR: &str = "/tmp";
 
+/// A refusal. The four that name a template or suffix, which may hold bytes
+/// that are not UTF-8, carry it already quoted as GNU quotes it in the
+/// shell's locale (see [`Params::from`]): the error's `Display` has no host.
 #[derive(Error, Debug)]
 enum MkTempError {
-	#[error("with --suffix, template {} must end in X", .0.quote())]
-	MustEndInX(OsString),
+	#[error("with --suffix, template {0} must end in X")]
+	MustEndInX(String),
 
-	#[error("too few X's in template {}", .0.quote())]
-	TooFewXs(OsString),
+	#[error("too few X's in template {0}")]
+	TooFewXs(String),
 
-	#[error("invalid template, {}, contains directory separator", .0.quote())]
-	PrefixContainsDirSeparator(OsString),
+	#[error("invalid template, {0}, contains directory separator")]
+	PrefixContainsDirSeparator(String),
 
-	#[error("invalid suffix {}, contains directory separator", .0.quote())]
-	SuffixContainsDirSeparator(OsString),
+	#[error("invalid suffix {0}, contains directory separator")]
+	SuffixContainsDirSeparator(String),
 
 	#[error("invalid template, {}; with --tmpdir, it may not be absolute", .0.quote())]
 	InvalidTemplate(OsString),
@@ -177,12 +180,17 @@ fn has_separator(part: &OsStr) -> bool {
 }
 
 impl Params {
-	fn from(options: Options) -> Result<Self, MkTempError> {
+	/// The parts of `options`' template, or the refusal that names a template
+	/// or suffix, quoted as GNU quotes a name in `host`'s locale.
+	fn from(options: Options, host: &Host) -> Result<Self, MkTempError> {
+		let quoted = |name: &OsStr| {
+			crate::locale::gnu_quote_bytes(crate::locale::ctype_is_utf8(host), name.as_encoded_bytes())
+		};
 		// The template's bytes, which need not be UTF-8: as GNU's,
 		// `mktemp $'\xff'XXX` creates a name that starts with that byte.
 		let mut template = options.template;
 		if options.suffix.is_some() && template.as_encoded_bytes().last() != Some(&b'X') {
-			return Err(MkTempError::MustEndInX(template));
+			return Err(MkTempError::MustEndInX(quoted(&template)));
 		}
 
 		let (i, j) = match find_last_contiguous_block_of_xs(template.as_encoded_bytes()) {
@@ -193,7 +201,7 @@ impl Params {
 				let j = template.len();
 				(j - 10, j)
 			},
-			None => return Err(MkTempError::TooFewXs(template)),
+			None => return Err(MkTempError::TooFewXs(quoted(&template))),
 		};
 
 		// Split the template prefix into its directory part (through the last
@@ -204,7 +212,7 @@ impl Params {
 		let tmpdir = options.tmpdir;
 		let prefix_from_template = template_part(&template, 0..i);
 		if options.treat_as_template && has_separator(prefix_from_template) {
-			return Err(MkTempError::PrefixContainsDirSeparator(template));
+			return Err(MkTempError::PrefixContainsDirSeparator(quoted(&template)));
 		}
 		if tmpdir.is_some() && Path::new(prefix_from_template).is_absolute() {
 			return Err(MkTempError::InvalidTemplate(template));
@@ -228,7 +236,7 @@ impl Params {
 			suffix.push(suffix_from_option);
 		}
 		if has_separator(&suffix) {
-			return Err(MkTempError::SuffixContainsDirSeparator(suffix));
+			return Err(MkTempError::SuffixContainsDirSeparator(quoted(&suffix)));
 		}
 
 		Ok(Self { directory, prefix, num_rand_chars: j - i, suffix })
@@ -305,7 +313,7 @@ impl Utility for Mktemp {
 		let dry_run = options.dry_run;
 		let quiet = options.quiet;
 		let make_dir = options.directory;
-		let Params { directory, prefix, num_rand_chars, suffix } = match Params::from(options) {
+		let Params { directory, prefix, num_rand_chars, suffix } = match Params::from(options, host) {
 			Ok(params) => params,
 			Err(err) => {
 				host.error(err, 1);
@@ -816,6 +824,42 @@ mod tests {
 			let created = root.join(OsStr::from_bytes(name));
 			let made = if args[0] == b"-d" { created.is_dir() } else { created.is_file() };
 			assert!(made, "{argv:?}: {out:?}");
+		}
+	}
+
+	/// Failure mode: a template or suffix with a byte that is not UTF-8 reached
+	/// a refusal, which quoted it as `os_display` does, with no locale: `$'\xFF'`
+	/// where GNU writes `'\377'` in C and `‘\377’` in C.UTF-8. Each of the
+	/// four refusals names the template or suffix as GNU does, with exit 1.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_refused_template_or_suffix_is_quoted_as_gnu_quotes_it() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		// The arguments, then the message with the quoted name between its
+		// head and its tail.
+		let cases: [(&[&[u8]], &str, &str, &str); 4] = [
+			(&[b"\xff"], "too few X's in template ", "\\377", ""),
+			(&[b"--suffix=s", b"\xffY"], "with --suffix, template ", "\\377Y", " must end in X"),
+			(&[b"-t", b"a\xff/bXXX"], "invalid template, ", "a\\377/bXXX", ", contains directory separator"),
+			(&[b"--suffix=/\xff", b"aXXX"], "invalid suffix ", "/\\377", ", contains directory separator"),
+		];
+		for (args, head, shown, tail) in cases {
+			for (locale, open, close) in [("C", '\'', '\''), ("C.UTF-8", '\u{2018}', '\u{2019}')] {
+				let (_dir, root) = canonical_tempdir();
+				let argv: Vec<&OsStr> = std::iter::once(OsStr::new("mktemp"))
+					.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+					.collect();
+				let vars = [("LC_ALL", locale)];
+				let (code, out, err) = crate::host::run_extra_bytes(&argv, b"", &root, &vars).await;
+				let want = format!("mktemp: {head}{open}{shown}{close}{tail}\n");
+				let err = String::from_utf8_lossy(&err);
+				assert_eq!(
+					(code, out.as_slice(), err.as_ref()),
+					(1, &b""[..], want.as_str()),
+					"{locale} {argv:?}"
+				);
+			}
 		}
 	}
 }
