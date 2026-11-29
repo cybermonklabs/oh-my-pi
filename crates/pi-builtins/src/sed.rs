@@ -12193,6 +12193,8 @@ mod tests {
 			(&["-n", "3d;2,+1p"], SEQ10, "2\n4\n"),
 			(&["-n", "4d;2,~4p"], SEQ10, "2\n3\n5\n"),
 			(&["-n", "$!N;3,5p"], SEQ10, "3\n4\n"),
+			(&["-n", "$!N;3,4p"], SEQ10, "3\n4\n"),
+			(&["-n", "$!N;3,+1p"], SEQ10, "3\n4\n5\n6\n"),
 			(&["-n", "$!N;3,~4p"], SEQ10, "3\n4\n5\n6\n7\n8\n"),
 			(&[r"$!N;3,5c\X"], SEQ10, "1\n2\n5\n6\n7\n8\n9\n10\n"),
 			(&["-n", "2d;2,3p"], SEQ10, "3\n"),
@@ -12200,6 +12202,59 @@ mod tests {
 			let (code, capture) = crate::host::run_util::<Sed>(args, input, "/");
 			let out = capture.out();
 			assert_eq!((code, out.as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+		// `$` is the last line of the input that holds one: where the files
+		// after it are empty, `/dev/null` or a directory, a range to `$` ends
+		// there and `c` writes its text, and `$`, `n` and `N` read past them
+		// (the line of standard input before `/dev/null` is the last).
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("g"), "p\nq\n").unwrap();
+		std::fs::write(dir.path().join("e"), "").unwrap();
+		std::fs::write(dir.path().join("f1"), "a\nb\nc\n").unwrap();
+		std::fs::create_dir(dir.path().join("d")).unwrap();
+		for (args, stdin, expected) in [
+			(&["-n", "$p", "-", "/dev/null"][..], "1\n2\n", "2\n"),
+			(&["2,$c\\\nCH", "g", "e"], "", "p\nCH\n"),
+			(&["1,$c\\\nCH", "g", "e"], "", "CH\n"),
+			(&["/p/,$c\\\nCH", "g", "e"], "", "CH\n"),
+			(&["/q/,$c\\\nCH", "g", "e"], "", "p\nCH\n"),
+			(&[r"2,$c\X", "f1", "/dev/null"], "", "a\nX\n"),
+			(&["-n", "$p", "f1", "e", "d"], "", "c\n"),
+			(&["$!N;s/\\n/+/", "f1", "e", "d"], "", "a+b\nc\n"),
+			(&["n;d", "f1", "e", "d"], "", "a\nc\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+		// GNU sed passes an operand it cannot open as empty, so the line before
+		// it is the last; it reports the operand, and exits 2.
+		let args = ["2,$c\\\nCH", "f1", "nofile"];
+		let (code, capture) = crate::host::run_util::<Sed>(&args, "", dir.path());
+		assert_eq!((code, capture.out().as_str()), (2, "a\nCH\n"), "{args:?}: {}", capture.err());
+		// A file under /proc reports a size of 0, but a read finds its line.
+		#[cfg(target_os = "linux")]
+		{
+			let args = ["-n", "$=", "f1", "/proc/sys/kernel/ostype"];
+			let (code, capture) = crate::host::run_util::<Sed>(&args, "", dir.path());
+			assert_eq!((code, capture.out().as_str()), (0, "4\n"), "{args:?}: {}", capture.err());
+		}
+		// Under -i, which implies -s, each file is an input of its own: a
+		// range to `$` ends at each file's last line, where `c` writes its
+		// text, and one that the file ends inside writes none.
+		for (script, other, edited) in [
+			("2,$c\\\nCH", "e", ["a\nCH\n", ""]),
+			("2,$c\\\nCH", "f4", ["a\nCH\n", "p\nCH\n"]),
+			("2,3c\\\nCH", "f4", ["a\nCH\n", "p\n"]),
+		] {
+			std::fs::write(dir.path().join("f1"), "a\nb\nc\n").unwrap();
+			std::fs::write(dir.path().join("f4"), "p\nq").unwrap();
+			let args = ["-i", script, "f1", other];
+			let (code, capture) = crate::host::run_util::<Sed>(&args, "", dir.path());
+			assert_eq!(code, 0, "{args:?}: {}", capture.err());
+			let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap_or_default();
+			let files = [read("f1"), read(other)];
+			assert_eq!(files, edited.map(|text| text.as_bytes().to_vec()), "{args:?}");
 		}
 	}
 
