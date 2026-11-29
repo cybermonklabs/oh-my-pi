@@ -21,6 +21,59 @@ pub(crate) enum Backrefs {
 	Unsupported,
 }
 
+/// Which of groups 1 to 9 a back-reference may name where it stands. As
+/// glibc, it names only a group closed before it in its own alternative:
+/// `\(a\)\|\(b\)\1` is refused.
+struct ClosedGroups {
+	/// The groups opened so far.
+	opened:       u32,
+	/// The number of each group open.
+	open:         Vec<u32>,
+	/// Which of groups 1 to 9 are closed.
+	closed:       u16,
+	/// For the pattern and each open group: the groups closed before it, and
+	/// those its finished alternatives closed.
+	alternatives: Vec<(u16, u16)>,
+}
+
+impl ClosedGroups {
+	fn new() -> Self {
+		Self { opened: 0, open: Vec::new(), closed: 0, alternatives: vec![(0, 0)] }
+	}
+
+	/// A group opens.
+	fn open(&mut self) {
+		self.opened += 1;
+		self.open.push(self.opened);
+		self.alternatives.push((self.closed, 0));
+	}
+
+	/// The group last opened closes.
+	fn close(&mut self) {
+		if let Some(group) = self.open.pop() {
+			if let Some((_, finished)) = self.alternatives.pop() {
+				self.closed |= finished;
+			}
+			if group <= 9 {
+				self.closed |= 1 << group;
+			}
+		}
+	}
+
+	/// An alternative of the group last opened (or of the pattern) ends.
+	fn alternate(&mut self) {
+		if let Some((before, finished)) = self.alternatives.last_mut() {
+			*finished |= self.closed;
+			self.closed = *before;
+		}
+	}
+
+	/// Whether the group `digit` (`1` to `9`) names is closed.
+	fn names_closed(&self, digit: char) -> bool {
+		self.closed & (1 << digit.to_digit(10).expect("a digit")) != 0
+	}
+}
+
 /// What a BRE `\{` with nothing to repeat is, which the GNU tools read apart.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(dead_code, reason = "each variant is used by a different utility feature")]
@@ -326,15 +379,9 @@ pub(crate) fn bre_to_ere(
 	let mut branch_anchored = false;
 	let mut branch_word = false;
 	let mut group_anchored = Vec::new();
-	// The groups opened so far, the number of each one open, and which of
-	// groups 1 to 9 are closed. As glibc, a back-reference names only a group
-	// closed before it in its own alternative: `\(a\)\|\(b\)\1` is refused.
-	let mut groups = 0u32;
-	let mut open_groups = Vec::new();
-	let mut closed_groups = 0u16;
-	// For the pattern and each open group: the groups closed before it, and
-	// those its finished alternatives closed.
-	let mut alternatives = vec![(0u16, 0u16)];
+	// Which of groups 1 to 9 are closed: a back-reference names only a group
+	// closed before it in its own alternative.
+	let mut groups = ClosedGroups::new();
 	while let Some(c) = chars.next() {
 		let in_run = std::mem::replace(&mut after_anchor, starts_anchor(c, &chars));
 		if !in_run {
@@ -345,9 +392,7 @@ pub(crate) fn bre_to_ere(
 				Some('(') => {
 					chars.next();
 					result.push('('); // Group start
-					groups += 1;
-					open_groups.push(groups);
-					alternatives.push((closed_groups, 0));
+					groups.open();
 					group_anchored.push((branch_anchored, branch_word));
 					has_atom = false;
 					anchored = false;
@@ -355,14 +400,7 @@ pub(crate) fn bre_to_ere(
 				Some(')') => {
 					chars.next();
 					result.push(')'); // Group end
-					if let Some(group) = open_groups.pop() {
-						if let Some((_, finished)) = alternatives.pop() {
-							closed_groups |= finished;
-						}
-						if group <= 9 {
-							closed_groups |= 1 << group;
-						}
-					}
+					groups.close();
 					group_anchored.pop();
 					has_atom = true;
 				},
@@ -387,10 +425,7 @@ pub(crate) fn bre_to_ere(
 				Some('|') => {
 					chars.next();
 					result.push('|'); // Alternation operator
-					if let Some((before, finished)) = alternatives.last_mut() {
-						*finished |= closed_groups;
-						closed_groups = *before;
-					}
+					groups.alternate();
 					(branch_anchored, branch_word) =
 						group_anchored.last().copied().unwrap_or((false, false));
 					has_atom = false;
@@ -464,9 +499,7 @@ pub(crate) fn bre_to_ere(
 					// by '1', not group 11.
 					let v = *v;
 					chars.next();
-					if backrefs == Backrefs::Supported
-						&& closed_groups & (1 << v.to_digit(10).expect("a digit")) == 0
-					{
+					if !groups.names_closed(v) {
 						return Err(BreError::InvalidBackReference);
 					}
 					match backrefs {
@@ -1540,6 +1573,9 @@ pub(crate) fn ere_to_rust(
 	// Whether the last token was an operator skipped for having nothing to
 	// repeat.
 	let mut skipped = false;
+	// Which of groups 1 to 9 are closed: a back-reference names only a group
+	// closed before it in its own alternative.
+	let mut groups = ClosedGroups::new();
 	while let Some(c) = chars.next() {
 		let after_skip = std::mem::replace(&mut skipped, false);
 		match c {
@@ -1628,6 +1664,11 @@ pub(crate) fn ere_to_rust(
 					operand = Operand::Atom;
 				},
 				next => {
+					if let Some(digit @ '1'..='9') = next
+						&& !groups.names_closed(digit)
+					{
+						return Err(BreError::InvalidBackReference);
+					}
 					result.push(c);
 					result.extend(next);
 					operand = if matches!(next, Some('b' | 'B' | '<' | '>')) {
@@ -1687,6 +1728,7 @@ pub(crate) fn ere_to_rust(
 				}
 			},
 			'(' => {
+				groups.open();
 				result.push(c);
 				operand = Operand::None;
 			},
@@ -1695,10 +1737,12 @@ pub(crate) fn ere_to_rust(
 					result.push_str(r"\)");
 				} else {
 					result.push(c);
+					groups.close();
 				}
 				operand = Operand::Atom;
 			},
 			'|' => {
+				groups.alternate();
 				result.push(c);
 				operand = Operand::None;
 			},
