@@ -360,6 +360,9 @@ mod unix {
 	/// Make `pgid` the foreground process group of terminal `fd`
 	/// (`tcsetpgrp`) with `SIGTTOU` blocked on this thread, so a caller in
 	/// a background group is not stopped by it.
+	///
+	/// The mask goes back through `crate::sys::restore_mask`, which keeps a
+	/// block of glibc's signals 32 and 33.
 	pub fn set_foreground(fd: RawFd, pgid: i32) -> io::Result<()> {
 		// SAFETY: the sets are initialized by sigemptyset before use; the
 		// mask is restored before returning.
@@ -371,7 +374,7 @@ mod unix {
 			libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), old.as_mut_ptr());
 			let rc = libc::tcsetpgrp(fd, pgid);
 			let err = io::Error::last_os_error();
-			libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), ptr::null_mut());
+			crate::sys::restore_mask(old.assume_init_ref());
 			if rc == -1 { Err(err) } else { Ok(()) }
 		}
 	}

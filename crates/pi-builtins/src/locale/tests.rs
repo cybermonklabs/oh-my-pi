@@ -811,23 +811,49 @@ fn a_closed_standard_descriptor_never_becomes_the_answer() {
 	unsafe { std::env::remove_var("LOCPATH") };
 }
 
-/// A query leaves the caller's signal mask as it found it, and leaves an
-/// ignored disposition ignored.
+/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
+#[cfg(target_os = "linux")]
+const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
+
+/// Change the calling thread's mask by `how` with `set` through the system
+/// call, which takes glibc's signals 32 and 33 too (`pthread_sigmask` leaves
+/// them out); the mask it had, as the kernel holds it. `SIG_BLOCK` with an
+/// empty set only reads it.
+#[cfg(target_os = "linux")]
+fn raw_mask(how: libc::c_int, set: u64) -> u64 {
+	let mut old = 0u64;
+	// SAFETY: the kernel's 64-signal sets, valid for the call.
+	let rc = unsafe {
+		libc::syscall(libc::SYS_rt_sigprocmask, how, &raw const set, &raw mut old, size_of::<u64>())
+	};
+	assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+	old
+}
+
+/// A query leaves the caller's signal mask as it found it, glibc's own
+/// signals 32 and 33 included, and leaves an ignored disposition ignored.
 ///
 /// Blocking every signal across the clone is this code's business and not
 /// the caller's: a mask call whose failure went unchecked used to "restore"
-/// an empty set and hand back a thread with nothing blocked. And resetting
-/// *ignored* dispositions is not `posix_spawn`'s contract — with `SIGPIPE`
-/// ignored in the caller, a utility that raises it and then answers
-/// succeeds under `posix_spawn` and died on signal 13 when this reset it.
+/// an empty set and hand back a thread with nothing blocked, and a restore
+/// through `pthread_sigmask` leaves 32 and 33 out of the set it puts on, so
+/// a caller that had blocked them with the system call got them unblocked.
+/// And resetting *ignored* dispositions is not `posix_spawn`'s contract —
+/// with `SIGPIPE` ignored in the caller, a utility that raises it and then
+/// answers succeeds under `posix_spawn` and died on signal 13 when this
+/// reset it.
+///
+/// The mask checks need only a query that starts the utility, which a
+/// search path holding no locale data starts as well, so they run where
+/// `localedef` cannot build the locale; the answer is checked where it can.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_query_leaves_the_callers_signal_settings_alone() {
 	use std::os::unix::fs::PermissionsExt as _;
 
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
-	let shell_path = locales.to_str().unwrap().to_owned();
+	let built = shell_only_locale(dir.path()).is_some();
+	let shell_path = dir.path().join("locales").to_str().unwrap().to_owned();
 	let env = move |key: &str| (key == "LOCPATH").then(|| shell_path.clone());
 	let blocked = |signal| {
 		let mask = nix::sys::signal::SigSet::thread_get_mask();
@@ -836,12 +862,15 @@ fn a_query_leaves_the_callers_signal_settings_alone() {
 	let mut usr1 = nix::sys::signal::SigSet::empty();
 	usr1.add(nix::sys::signal::SIGUSR1);
 	usr1.thread_block().unwrap();
+	raw_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
 	// SAFETY: nextest gives this test its own process; the disposition is
 	// put back below.
 	let kept = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
 	let before = blocked(nix::sys::signal::SIGUSR1);
+	let glibc_before = raw_mask(libc::SIG_BLOCK, 0) & GLIBC_SIGNALS;
 	let answer = crate::locale::loaded_codeset(SHELL_ONLY_LOCALE, &env, None);
 	let after = blocked(nix::sys::signal::SIGUSR1);
+	let glibc_after = raw_mask(libc::SIG_BLOCK, 0) & GLIBC_SIGNALS;
 	// A utility that raises the signal the caller ignores, then answers.
 	let program = dir.path().join("locale");
 	fs::write(&program, "#!/bin/sh\nkill -PIPE $$\nprintf 'UTF-8\\n'\n").unwrap();
@@ -849,9 +878,17 @@ fn a_query_leaves_the_callers_signal_settings_alone() {
 	let ignored = crate::locale::codeset_from_utility_for_test(&program, "C.UTF-8", &|_| None);
 	// SAFETY: as above.
 	unsafe { libc::signal(libc::SIGPIPE, kept) };
+	raw_mask(libc::SIG_UNBLOCK, GLIBC_SIGNALS);
 	usr1.thread_unblock().unwrap();
-	assert!(matches!(&answer, crate::locale::Codeset::Loaded(found) if found == "ISO-8859-1"), "{answer:?}");
+	if built {
+		assert!(matches!(&answer, crate::locale::Codeset::Loaded(found) if found == "ISO-8859-1"), "{answer:?}");
+	}
 	assert!(before && after, "the caller's mask is its own: before {before}, after {after}");
+	assert_eq!(glibc_before, GLIBC_SIGNALS, "the raw block took");
+	assert_eq!(
+		glibc_after, GLIBC_SIGNALS,
+		"the caller's block on signals 32 and 33 is its own: {glibc_after:#x} of them after the query ({answer:?})"
+	);
 	assert!(
 		matches!(&ignored, crate::locale::Codeset::Loaded(found) if found == "UTF-8"),
 		"an ignored disposition stays ignored: {ignored:?}"
@@ -1546,7 +1583,11 @@ fn the_utility_and_its_child_get_the_tool_oom_score() {
 	use std::os::unix::fs::PermissionsExt as _;
 
 	let score = "/proc/self/oom_score_adj";
-	let before = crate::host::below_tool_score();
+	let Some(before) =
+		crate::host::below_tool_score(module_path!(), "the_utility_and_its_child_get_the_tool_oom_score")
+	else {
+		return;
+	};
 	let dir = tempfile::tempdir().unwrap();
 	let program = dir.path().join("score-locale");
 	fs::write(
