@@ -4138,8 +4138,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Registers a release of memory held for this session, run after dispose's terminal flush and again once a
-	 * run that outlived the dispose drain settles (it may refill what the first pass freed), so it must be repeatable.
+	 * Registers a release of memory held for this session outside its transcript, run on every dispose path after the
+	 * terminal flush (also when a failed close keeps the transcript) and again once a run that outlived the dispose
+	 * drain settles (it may refill what the first pass freed), so it must be repeatable.
 	 */
 	addRetainedMemoryRelease(release: () => void): void {
 		this.#retainedMemoryReleases.push(release);
@@ -8549,6 +8550,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// manager's also after a held send ends (the keepEntries seal above).
 		const keepAll = closeError !== undefined && options.keepTranscriptAfterFailedClose === true;
 		if (!keepAll) this.#releaseRetainedSessionMemory({ keepTranscript: this.sessionManager.holdsTranscript() });
+		// The edit snapshots go whatever happens to the transcript: `/export` and `/dump` read the transcript, never them.
+		this.#releaseEditSnapshots();
 		// A run past the deadline may still resolve keys, so the account pools
 		// are lifted only once the run has settled: here when it drained,
 		// otherwise in the deferred pass below. Each lease lifts only the
@@ -8572,6 +8575,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!keepAll) {
 					this.#releaseRetainedSessionMemory({ keepTranscript: this.sessionManager.holdsTranscript() });
 				}
+				this.#releaseEditSnapshots();
 				this.#accountPoolScope?.release();
 			})().catch(error => logger.warn("Deferred dispose finalization failed", { error: String(error) }));
 		}
@@ -8579,8 +8583,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Drop the in-memory conversation state and edit snapshots after the terminal dispose flush. With
-	 * `keepTranscript`, the session manager keeps its entries: a close the store refused holds them for a later send.
+	 * Drop the in-memory conversation state after the terminal dispose flush. With `keepTranscript`, the
+	 * session manager keeps its entries: a close the store refused holds them for a later send.
 	 */
 	#releaseRetainedSessionMemory(options: { keepTranscript?: boolean } = {}): void {
 		this.#releaseQueuedTtsrReservations();
@@ -8592,6 +8596,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#maintenance.clearPrefixToolCalls();
 		// The newest request's arm holds a copy of the messages; the warmer let go of its own at dispose's cancel.
 		this.#lastRequestArm = undefined;
+	}
+
+	/** Close this session's edit stores after the terminal dispose flush, on every dispose path. */
+	#releaseEditSnapshots(): void {
 		// Native snapshots (up to 64 MiB per store) behind a small JS wrapper that
 		// never pressures a collection into freeing them; nothing reads them after dispose.
 		// Closed, and created closed when no call made one yet, so a call still in

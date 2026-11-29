@@ -1067,8 +1067,17 @@ function getUsageTokens(usage: unknown): number {
  * always honored. The source transport owns the configured MCP deadline,
  * including timeout=0; a second Task deadline would silently cap longer calls.
  * The proxy only races caller cancellation around source execution.
+ *
+ * `rebinding` returns the session's MCP tool rebind still to land, if any (see
+ * {@link followMCPTools}): a call can grant its session tools, and its result
+ * can name them (a lazy loader's), so a proxy returns only once its session's
+ * tool set holds them and the model's next request offers them.
  */
-export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolScope): CustomTool[] {
+export function createMCPProxyTools(
+	mcpManager: MCPManagerApi,
+	scope: MCPToolScope,
+	rebinding?: () => Promise<void> | undefined,
+): CustomTool[] {
 	return mcpManager.getTools(scope).map(tool => {
 		const serverName = tool.mcpServerName ?? "";
 		const mcpToolName = tool.mcpToolName ?? "";
@@ -1103,7 +1112,11 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 				const invocationId = `${toolCallId}:${crypto.randomUUID()}`;
 				const release = mcpManager.trackToolCall(scope, invocationId);
 				try {
-					return await untilAborted(signal, source.execute(invocationId, params, onUpdate, ctx, signal));
+					const result = await untilAborted(signal, source.execute(invocationId, params, onUpdate, ctx, signal));
+					// The call's grant notified the follower before the call returned, so its rebind is already pending.
+					const rebind = rebinding?.();
+					if (rebind) await untilAborted(signal, rebind);
+					return result;
 				} catch (error) {
 					if (error instanceof ToolAbortError) {
 						throw error;
@@ -1210,22 +1223,28 @@ export function followMCPTools(
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
 	let scheduled = false;
-	const flush = (): void => {
+	/** The latest rebind scheduled; settles once the session's tool set holds the proxies it minted. */
+	let rebind: Promise<void> | undefined;
+	const rebinding = (): Promise<void> | undefined => rebind;
+	const flush = async (): Promise<void> => {
 		scheduled = false;
 		if (!session || !pending) return;
 		pending = false;
-		const proxies = createMCPProxyTools(mcpManager, scope);
+		const proxies = createMCPProxyTools(mcpManager, scope, rebinding);
 		const tools = reservedNames?.size ? proxies.filter(tool => !reservedNames.has(tool.name)) : proxies;
-		session.refreshMCPTools(tools).catch(error => {
+		try {
+			await session.refreshMCPTools(tools);
+		} catch (error) {
 			logger.warn("Subagent MCP tool refresh failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
-		});
+		}
 	};
 	const schedule = (): void => {
 		if (scheduled) return;
 		scheduled = true;
-		queueMicrotask(flush);
+		// The session's refreshes run in order, so the latest rebind settles after every earlier one.
+		rebind = Promise.resolve().then(flush);
 	};
 	const unsubscribe = mcpManager.addToolsChangedListener(() => {
 		pending = true;
@@ -1233,7 +1252,7 @@ export function followMCPTools(
 	});
 	return {
 		scope,
-		proxyTools: () => createMCPProxyTools(mcpManager, scope),
+		proxyTools: () => createMCPProxyTools(mcpManager, scope, rebinding),
 		bind(next) {
 			session = next;
 			next.addDisposer(() => {

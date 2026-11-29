@@ -659,9 +659,10 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Set a callback to fire when any server's tools change.
 	 *
-	 * May return a Promise; if so, {@link refreshServerTools} awaits it so that
-	 * downstream consumers (e.g. `mcp_notification` listeners for
-	 * `notifications/tools/list_changed`) observe not just the manager's
+	 * May return a Promise; if so, {@link refreshServerTools} and a tool call
+	 * that grants the owner tools await it so that downstream consumers (e.g.
+	 * `mcp_notification` listeners for `notifications/tools/list_changed`, or
+	 * the model's next request after the call) observe not just the manager's
 	 * refreshed tool set but also any session-level rebind driven by the
 	 * handler (`session.refreshMCPTools`). Other callsites (initial connect,
 	 * disconnect, reconnect) do not await it — their downstream chains don't
@@ -1327,7 +1328,8 @@ export class MCPManager implements MCPManagerApi {
 
 	/**
 	 * Observer for `name`'s tools. A call completes only after the tool refresh
-	 * it provoked lands, then its session sees every tool the server now serves.
+	 * it provoked lands, then its session sees every tool the server now serves;
+	 * see `#grantServerTools` for when the session's own tool set holds them.
 	 */
 	#observeToolCall(name: string): MCPToolCallObserver {
 		return toolCallId => {
@@ -1339,7 +1341,7 @@ export class MCPManager implements MCPManagerApi {
 				else this.#inFlightToolCalls.delete(name);
 				// A `list_changed` sent during the call already started this refresh.
 				await this.#toolRefreshes.get(name)?.promise.catch(() => {});
-				this.#grantServerTools(name, scope);
+				await this.#grantServerTools(name, scope);
 			};
 		};
 	}
@@ -1349,8 +1351,13 @@ export class MCPManager implements MCPManagerApi {
 		return scope === OWNER_TOOL_SCOPE || this.#toolScopes.has(scope);
 	}
 
-	/** Let `scope` see every tool `name` serves; notify it when that changed its view. A closed view gets nothing. */
-	#grantServerTools(name: string, scope: MCPToolScope): void {
+	/**
+	 * Let `scope` see every tool `name` serves; notify it when that changed its view. A closed view gets nothing.
+	 * A call's result can name the tools it made the server add (a lazy loader's), so the owner's grant settles
+	 * only once the owner's session holds them: the model's next request offers them. Another view's follower is
+	 * notified at once, and its proxy waits for its own session in the same way (`followMCPTools`).
+	 */
+	async #grantServerTools(name: string, scope: MCPToolScope): Promise<void> {
 		const scoped = this.#scopedTools.get(name);
 		if (!scoped || !this.#isOpenToolScope(scope)) return;
 		let granted = false;
@@ -1362,7 +1369,9 @@ export class MCPManager implements MCPManagerApi {
 		if (!granted) return;
 		this.#toolViewsRevision++;
 		if (scope === OWNER_TOOL_SCOPE) {
-			this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
+			await this.#notifyOwnerToolsChanged().catch(error =>
+				logger.debug("MCP tools-changed handler failed", { error }),
+			);
 		} else {
 			this.#emitToolsChanged();
 		}

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -18,6 +18,8 @@ const ADVISOR_MODEL = "anthropic/claude-sonnet-4-5";
 describe("sdk edit-store session reset", () => {
 	/** Releases of what the running test acquired, each recorded the moment it is acquired. */
 	let releases: Array<() => void | Promise<void>> = [];
+	/** Transcript close failures a test injects: the dispose release takes them as the expected outcome. */
+	const injectedCloseFailures = new WeakSet<object>();
 
 	afterEach(async () => {
 		// Newest first, each on its own: one that throws skips none of the rest.
@@ -80,7 +82,11 @@ describe("sdk edit-store session reset", () => {
 			enableMCP: false,
 			enableLsp: false,
 		});
-		releases.push(() => session.dispose());
+		releases.push(() =>
+			session.dispose().catch(error => {
+				if (!injectedCloseFailures.has(error)) throw error;
+			}),
+		);
 		return { session, dir };
 	}
 
@@ -192,6 +198,55 @@ describe("sdk edit-store session reset", () => {
 			"tool session's store, not made before dispose": closed,
 			"advisor tool session's store, not made before dispose": closed,
 			"session's own store, not made before dispose": closed,
+		});
+	}, 60_000);
+
+	it("dispose closes a session's edit stores when its transcript close fails", async () => {
+		// A close that fails still ends the session. A caller that stays open after it (the
+		// interactive mode, whose user may still `/export` or `/dump` the session) keeps the
+		// transcript; the edit snapshots are no part of it, so they go on that path too.
+		const late = "recorded by a late call\n";
+		const seen: Record<string, Record<string, string | null>> = {};
+		for (const keepTranscriptAfterFailedClose of [false, true]) {
+			const { session, dir } = await createSession();
+			const file = path.join(dir, "a.rs");
+			const toolSession: ToolSession = Reflect.get(session.getToolByName("read") ?? {}, "session");
+			const advisorTools = startAdvisor(session);
+			const stores: Array<[string, () => EditStore]> = [
+				["tool session's store", () => getEditStore(toolSession)],
+				["advisor tool session's store", () => getEditStore(advisorTools)],
+				["session's own store", () => (session.editStore ??= new EditStore())],
+			];
+			for (const [, store] of stores) store().recordSnapshot(file, "recorded before dispose\n", undefined);
+			const failure = new Error("injected transcript close failure");
+			injectedCloseFailures.add(failure);
+			const close = vi.spyOn(session.sessionManager, "close").mockRejectedValue(failure);
+			try {
+				await expect(session.dispose({ keepTranscriptAfterFailedClose })).rejects.toBe(failure);
+			} finally {
+				close.mockRestore();
+			}
+			expect(session.isDisposed).toBe(true);
+
+			for (const [name, store] of stores) {
+				const released = store();
+				const keptAtDispose = released.headText(file);
+				released.recordSnapshot(file, late, undefined);
+				seen[`${name}, transcript ${keepTranscriptAfterFailedClose ? "kept" : "dropped"}`] = {
+					keptAtDispose,
+					keptLate: released.headText(file),
+				};
+			}
+		}
+		// One assertion, so a failure shows every row.
+		const closed = { keptAtDispose: null, keptLate: null };
+		expect(seen).toEqual({
+			"tool session's store, transcript dropped": closed,
+			"advisor tool session's store, transcript dropped": closed,
+			"session's own store, transcript dropped": closed,
+			"tool session's store, transcript kept": closed,
+			"advisor tool session's store, transcript kept": closed,
+			"session's own store, transcript kept": closed,
 		});
 	}, 60_000);
 });
