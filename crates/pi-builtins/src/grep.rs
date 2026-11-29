@@ -6432,6 +6432,38 @@ mod tests {
 		}
 	}
 
+	/// Under `-i` a back-reference matches the text of its group in either
+	/// case, but a character whose upper case is longer in UTF-8 than it is
+	/// (U+019B, U+023F, U+0250 and 17 more, with an upper case of three bytes
+	/// where they take two) does not match itself, as GNU grep 3.11 does not
+	/// match it, and it still matches its upper case. A character whose upper
+	/// case is no longer than it is matches itself. Failure mode: `\(ƛ\)\1`
+	/// selected `ƛƛ`. Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_ignored_case_back_reference_does_not_match_a_character_with_a_longer_upper_case_with_itself() {
+		for (args, stdin, expected) in [
+			(&[&b"-ic"[..], "\\(\u{19b}\\)\\1".as_bytes()][..], "\u{19b}\u{19b}\n", (1, &b"0\n"[..])),
+			(&[b"-ic", "\\(a\u{19b}\\)\\1".as_bytes()], "a\u{19b}a\u{19b}\n", (1, b"0\n")),
+			// The character still matches its upper case.
+			(&[b"-ic", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{a7dc}\n", (0, b"1\n")),
+			// A character whose upper case is shorter (`ſ`, U+017F, whose upper
+			// case `S` takes one byte where it takes two) or as long (`µ`,
+			// U+00B5, whose upper case U+039C takes two bytes as it does) matches
+			// itself. These rows pass before this change and guard its length test.
+			(&[b"-ic", "\\(\u{17f}\\)\\1".as_bytes()], "\u{17f}\u{17f}\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{b5}\\)\\1".as_bytes()], "\u{b5}\u{b5}\n", (0, b"1\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
+			assert_eq!(
+				(code, out.as_slice()),
+				expected,
+				"grep {:?} on {stdin:?}: {err}",
+				args.iter().map(|arg| String::from_utf8_lossy(arg)).collect::<Vec<_>>()
+			);
+		}
+	}
+
 	/// In a pattern list where some patterns hold a back-reference and some
 	/// do not, `-o` prints at each place the match that starts first, of
 	/// either kind, and the longer one where both start at the same place,
