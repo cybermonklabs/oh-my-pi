@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Long compacted sessions spend less time in prune and shake between turns ([#20714](https://github.com/can1357/oh-my-pi/pull/20714) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
