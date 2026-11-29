@@ -11261,4 +11261,31 @@ mod tests {
 			assert_eq!(file, written, "{second}");
 		}
 	}
+
+	/// GNU sed 4.9 cannot open `w /dev/stdout/` or another descriptor's name
+	/// followed by `/` or `/.`, which asks for its file as a directory, and
+	/// stops before any output; such a name never writes to the descriptor.
+	/// Input `a b`; GNU's status and message. Unix only: there `/.` reaches the
+	/// open descriptor's file, which is no directory, and `/dev/tty/.` reaches
+	/// the device `/dev/tty`, though the stdin here is no terminal.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn w_cannot_open_a_descriptor_named_as_a_directory() {
+		let dir = tempfile::tempdir().unwrap();
+		for (script, error) in [
+			(&["-e", "w /dev/stdout/"][..], "/dev/stdout/: Is a directory"),
+			(&["-e", "w /dev/stderr", "-e", "w /dev/stderr/"], "/dev/stderr/: Is a directory"),
+			(&["-e", "s/a/X/w /dev/stdout/"], "/dev/stdout/: Is a directory"),
+			(&["-e", "w /dev/fd/7/"], "/dev/fd/7/: Is a directory"),
+			(&["-e", "w /dev/stdout/."], "/dev/stdout/.: Not a directory"),
+			(&["-e", "w /dev/stdout/./"], "/dev/stdout/./: Not a directory"),
+			(&["-e", "w /dev/fd/7/."], "/dev/fd/7/.: No such file or directory"),
+			(&["-e", "w /dev/tty/."], "/dev/tty/.: Not a directory"),
+		] {
+			let argv = [&["sed", "-n"][..], script].concat();
+			let (code, out, err) = crate::host::run_extra(&argv, "a\nb\n", dir.path(), &[]).await;
+			let expected = format!("sed: couldn't open file {error}\n");
+			assert_eq!((code, out.as_str(), err.as_str()), (4, "", expected.as_str()), "{script:?}");
+		}
+	}
 }
