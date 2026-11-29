@@ -7193,9 +7193,16 @@ mod tests {
 		}
 	}
 
-	/// Runs `args` (after `sort`) with the shell variable `var=locale`.
+	/// Runs `args` (after `sort`) with the shell variable `var=locale`. The
+	/// shell has the locale search path this process has, so a locale this
+	/// process finds ([`locale_installed`]) is one the shell finds too.
 	fn sort_in_locale(var: &str, locale: &str, args: &[&str], input: &str) -> (i32, String, String) {
 		let (mut host, capture) = Host::for_test("sort", input, "/");
+		for name in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+			if let Ok(value) = std::env::var(name) {
+				host.set_test_var(name, &value);
+			}
+		}
 		host.set_test_var(var, locale);
 		let parsed = <Sort as clap::Parser>::try_parse_from(std::iter::once("sort").chain(args.iter().copied()))
 			.expect("parse");

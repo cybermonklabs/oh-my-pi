@@ -885,10 +885,10 @@ struct Bracket {
 	/// which GNU grep reads as a misspelled `[[:alpha:]]`.
 	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
 	misspelled_class: bool,
-	/// A range whose ends run backwards once upper-cased, as glibc compares
-	/// them under `-i`: `[Z-a]`, where `a` folds to `A`.
+	/// The ends of each range whose ends run backwards once upper-cased, as
+	/// glibc compares them under `-i`: `[Z-a]`, where `a` folds to `A`.
 	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
-	folds_backwards:  bool,
+	folded_backwards: Vec<(char, char)>,
 	/// A range whose end sorts before its start: `[z-a]`.
 	#[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed refuses it"))]
 	backwards:        bool,
@@ -936,7 +936,8 @@ fn take_bracket_expression(
 	// element or range has been read.
 	let colon_first = !leading_close && probe.peek() == Some(&':');
 	let (mut colon_last, mut other, mut structured) = (false, false, false);
-	let (mut folds_backwards, mut backwards, mut range) = (false, false, false);
+	let (mut backwards, mut range) = (false, false);
+	let mut folded_backwards = Vec::new();
 	// The character the last member stands for, where it may start a range,
 	// and the start of a range whose `-` has been read.
 	let mut endpoint = leading_close.then_some(']');
@@ -948,7 +949,7 @@ fn take_bracket_expression(
 				*chars = probe;
 				body.push(c);
 				let misspelled_class = colon_first && colon_last && other && !structured;
-				return Ok(Bracket { body, misspelled_class, folds_backwards, backwards, range });
+				return Ok(Bracket { body, misspelled_class, folded_backwards, backwards, range });
 			},
 			'-' if range_start.is_none()
 				&& endpoint.is_some()
@@ -1003,7 +1004,9 @@ fn take_bracket_expression(
 		colon_last = c == ':';
 		other |= c != ':';
 		if let Some(start) = range_start.take() {
-			folds_backwards |= member.is_some_and(|end| simple_upper(start) > simple_upper(end));
+			if let Some(end) = member.filter(|&end| simple_upper(start) > simple_upper(end)) {
+				folded_backwards.push((start, end));
+			}
 			backwards |= member.is_some_and(|end| start > end);
 			endpoint = None;
 		} else {
@@ -1028,10 +1031,15 @@ fn simple_upper(c: char) -> char {
 /// outer brackets (`[:alpha:]`, "character class syntax is [[:space:]], not
 /// [:space:]"), which GNU grep checks, and under `-i` (`ignore_case`) a
 /// range whose ends run backwards once upper-cased (`[Z-a]`, "Invalid range
-/// end"). `nl` compiles with glibc's regex alone, which takes `[:alpha:]` as
-/// a list, so the translation does not refuse it.
+/// end"), unless an end is one `as_written` says the engine reads as written.
+/// `nl` compiles with glibc's regex alone, which takes `[:alpha:]` as a list,
+/// so the translation does not refuse it.
 #[cfg(feature = "util.grep")]
-pub(crate) fn check_brackets(pattern: &str, ignore_case: bool) -> Result<(), BreError> {
+pub(crate) fn check_brackets(
+	pattern: &str,
+	ignore_case: bool,
+	as_written: impl Fn(char) -> bool,
+) -> Result<(), BreError> {
 	let mut chars = pattern.chars().peekable();
 	while let Some(c) = chars.next() {
 		match c {
@@ -1043,7 +1051,11 @@ pub(crate) fn check_brackets(pattern: &str, ignore_case: bool) -> Result<(), Bre
 				if bracket.misspelled_class {
 					return Err(BreError::MisspelledClass);
 				}
-				if ignore_case && bracket.folds_backwards {
+				let refused = bracket
+					.folded_backwards
+					.iter()
+					.any(|&(from, to)| !(as_written(from) || as_written(to)));
+				if ignore_case && refused {
 					return Err(BreError::InvalidRangeEnd);
 				}
 			},

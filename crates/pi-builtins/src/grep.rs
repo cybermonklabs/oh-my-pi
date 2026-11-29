@@ -2626,6 +2626,61 @@ fn split_back_references<'t, P: AsRef<str>>(
 	Ok((plain, plain_texts, backrefs))
 }
 
+/// Whether a bracket expression of one of `patterns` holds a range with an end
+/// that is a byte outside ASCII. In a byte locale that byte is a character of
+/// its own, which GNU grep orders by the locale's collation.
+fn holds_range_with_byte_end(patterns: &[Vec<u8>]) -> bool {
+	patterns.iter().any(|pattern| {
+		let mut bytes = pattern.iter().copied().peekable();
+		while let Some(byte) = bytes.next() {
+			match byte {
+				b'\\' => {
+					bytes.next();
+				},
+				b'[' if bracket_has_range_with_byte_end(&mut bytes) => return true,
+				_ => {},
+			}
+		}
+		false
+	})
+}
+
+/// Reads one bracket expression after its `[` and tells whether it holds a
+/// range with an end that is a byte outside ASCII: the `-` after a member and
+/// before another, in the order POSIX gives, with `\` an ordinary member and a
+/// class or collating element ending no range.
+fn bracket_has_range_with_byte_end(
+	bytes: &mut std::iter::Peekable<impl Iterator<Item = u8>>,
+) -> bool {
+	bytes.next_if_eq(&b'^');
+	let mut member = bytes.next_if_eq(&b']');
+	while let Some(byte) = bytes.next() {
+		match byte {
+			b']' => return false,
+			b'[' if matches!(bytes.peek(), Some(b':' | b'.' | b'=')) => {
+				let kind = bytes.next().unwrap_or(b':');
+				let mut previous = 0;
+				for next in bytes.by_ref() {
+					if previous == kind && next == b']' {
+						break;
+					}
+					previous = next;
+				}
+				member = None;
+			},
+			b'-' if member.is_some() && bytes.peek().is_some_and(|&next| next != b']') => {
+				let end = bytes.next().unwrap_or(b']');
+				if end >= 0x80 || member.is_some_and(|start| start >= 0x80) {
+					return true;
+				}
+				member = None;
+			},
+			other => member = Some(other),
+		}
+	}
+	false
+}
+
 /// Compile all patterns using the last-selected matcher mode, and the regex
 /// that extends the matches `-o` prints; see [`build_longest`].
 fn build_matcher(
@@ -2665,15 +2720,29 @@ fn build_matcher(
 			.map_err(|error| error.to_string());
 	}
 
-	// Turkish case rules take `ı` as a case of `I` alone; the locale is asked
-	// for them only where `-i` folds case in a UTF-8 locale.
-	let turkic = utf8 && ignore_case && crate::locale::ctype_is_turkic(host);
+	// In a byte locale that GNU grep orders by a collation table (not C or
+	// POSIX) a range with an end that is a byte reads as S reads it: the
+	// pattern is text, each byte that is not UTF-8 is U+FFFD, and the engine
+	// reads the range as written and folds case; GNU orders such an end by
+	// the locale's collation. Turkish case rules are asked for only where `-i`
+	// folds case in a UTF-8 locale, `ı` being a case of `I` alone there.
 	let codepoint = crate::locale::collation_is_codepoint(host);
+	let byte_locale = !utf8;
+	let utf8 =
+		utf8 || (mode != MatchMode::Fixed && !codepoint && holds_range_with_byte_end(patterns));
+	let turkic = utf8 && ignore_case && crate::locale::ctype_is_turkic(host);
 	// The translators read text: outside a UTF-8 locale (the C locale) each
 	// byte is a character, as GNU grep reads it, and in a UTF-8 one a byte that
 	// is not UTF-8 stands in as a character no pattern holds.
-	let reading = PatternReading::new(patterns, utf8, ignore_case, turkic, codepoint);
+	let mut reading = PatternReading::new(patterns, utf8, ignore_case, turkic, codepoint);
+	if byte_locale && utf8 {
+		reading.stand_ins = None;
+	}
 	let texts: Vec<String> = patterns.iter().map(|pattern| reading.text(pattern)).collect();
+	// Under `-i` a range with an end outside ASCII is left to the engine, as S
+	// reads it, where GNU orders by a collation table; a byte outside UTF-8 in
+	// a UTF-8 locale is still refused, as GNU refuses it.
+	let as_written = |c: char| !codepoint && !c.is_ascii() && reading.byte(c).is_none();
 
 	// Under `-v` or `-L` an empty pattern list (`-f` of an empty file) is still
 	// searched, and must match nothing. `grep-regex` folds case by parsing the
@@ -2737,7 +2806,7 @@ fn build_matcher(
 		let translated: Vec<String> = texts
 			.iter()
 			.map(|text| {
-				bre::check_brackets(text, ignore_case)?;
+				bre::check_brackets(text, ignore_case, as_written)?;
 				bre::bre_to_ere(
 					text,
 					bre::Backrefs::Unsupported,
@@ -2784,7 +2853,7 @@ fn build_matcher(
 	let translated = texts
 		.iter()
 		.map(|text| {
-			bre::check_brackets(text, ignore_case)?;
+			bre::check_brackets(text, ignore_case, as_written)?;
 			bre::ere_to_rust(text, escape_interval)
 		})
 		.collect::<Result<Vec<_>, _>>()
@@ -6404,6 +6473,96 @@ mod tests {
 				(1, &b"0\n"[..]),
 				"LC_ALL={locale} grep -ic '[a-\\xff]' on \"_\""
 			);
+		}
+	}
+
+	/// GNU grep 3.11 reads a range in de_DE.ISO-8859-1 by the locale's
+	/// collation, and so does S, over characters, where an end is a byte
+	/// outside ASCII: none of these nine commands finds a match, and none is an
+	/// error (two have no `-i`). The release read such a range by the values
+	/// of its bytes, so four counted 1 where a byte lay between the ends, and
+	/// five refused a range whose ends it took backwards. Each runs where the
+	/// system loads the locale, and a test host takes the process's `LOCPATH`.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_range_with_a_byte_end_in_a_collated_byte_locale_answers_as_gnu() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let mut vars = vec![("LC_ALL", "de_DE.ISO-8859-1")];
+		let locpath = std::env::var("LOCPATH").ok();
+		if let Some(locpath) = &locpath {
+			vars.push(("LOCPATH", locpath.as_str()));
+		}
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		for (key, value) in &vars {
+			probe.set_test_var(key, value);
+		}
+		if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set)
+		{
+			eprintln!("skipping: the de_DE.ISO-8859-1 locale is not installed");
+			return;
+		}
+		let mut differ = Vec::new();
+		for (flags, pattern, stdin) in [
+			(&b"-c"[..], &b"[a-\xff]"[..], &b"\xc3\n"[..]),
+			(b"-ic", b"[\xff-z]", b"_\n"),
+			(b"-ic", b"[\xc3-z]", b"a\n"),
+			(b"-ic", b"[\xc3-z]", b"_\n"),
+			(b"-ic", b"[\xc3-z]", b"\xff\n"),
+			(b"-ic", b"[\xc3-z]", b"\xc4\xb1\n"),
+			(b"-ic", b"[\x80-\xff]", b"\xe9\n"),
+			(b"-c", b"[\x80-\xff]", b"\xc3\n"),
+			(b"-ic", b"[\x80-\xff]", b"\xc3\n"),
+		] {
+			let argv = [OsStr::new("grep"), OsStr::from_bytes(flags), OsStr::from_bytes(pattern)];
+			let (code, out, _) = crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+			if (code, out.as_slice()) != (1, &b"0\n"[..]) {
+				differ.push(format!(
+					"grep {} {} on {}: ({code}, {})",
+					flags.escape_ascii(),
+					pattern.escape_ascii(),
+					stdin.escape_ascii(),
+					out.escape_ascii()
+				));
+			}
+		}
+		assert!(differ.is_empty(), "LC_ALL=de_DE.ISO-8859-1, {} of 9 differ:\n{}", differ.len(), differ.join("\n"));
+	}
+
+	/// GNU grep 3.11 reads a range by the values of its bytes in the C and
+	/// POSIX locales: `\xc3` is in `[a-\xff]`, and one line counts. The release
+	/// read it so, and still does where a range with a byte end reads otherwise
+	/// in a collated byte locale.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_range_with_a_byte_end_in_the_c_and_posix_locales_reads_by_byte_value() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		for locale in ["C", "POSIX"] {
+			let argv = [OsStr::new("grep"), OsStr::new("-c"), OsStr::from_bytes(b"[a-\xff]")];
+			let vars = [("LC_ALL", locale)];
+			let (code, out, _) = crate::host::run_extra_bytes(&argv, b"\xc3\n", Path::new("/"), &vars).await;
+			assert_eq!((code, out.as_slice()), (0, &b"1\n"[..]), "LC_ALL={locale}");
+		}
+	}
+
+	#[test]
+	fn a_bracket_range_with_a_byte_end_is_found() {
+		for (pattern, found) in [
+			(&b"[a-\xff]"[..], true),
+			(b"[\xff-z]", true),
+			(b"[^a-\xff]", true),
+			(b"x[]-\xff]y", true),
+			(b"[a-z][\x80-\xff]", true),
+			(b"[a-z\xff]", false),
+			(b"[\xff]", false),
+			(b"[a-]", false),
+			(b"[a\xff-]", false),
+			(b"[[:alpha:]-\xff]", false),
+			(b"\\[a-\xff]", false),
+			(b"a-\xff", false),
+		] {
+			assert_eq!(holds_range_with_byte_end(&[pattern.to_vec()]), found, "{}", pattern.escape_ascii());
 		}
 	}
 
