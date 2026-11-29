@@ -599,6 +599,7 @@ describe("tray items", () => {
 					recentTools: [last],
 					streaming: writing,
 				}),
+				undefined,
 				60_000,
 			).tail,
 		).toEqual([

@@ -17,6 +17,7 @@ import { stopAgentRun } from "../async/job-control";
 import { IrcBus } from "../irc/bus";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { collectTrayInput, runsInlineAgent, TrayFeed, TrayMainActivity } from "./tray";
+import { bindObserverRowsToParks } from "./observer-park-binding";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { type TrackSegment } from "./view-model/chrome/segment-track";
 import { actionKey } from "../ui/keys/hints";
@@ -4025,11 +4026,19 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#agentRegistrySubscriptionTarget !== registry) {
 			this.#agentRegistryUnsubscribe?.();
 			this.#agentRegistrySubscriptionTarget = registry;
-			this.#agentRegistryUnsubscribe = registry.onChange(() => {
+			const unsubscribe = registry.onChange(() => {
 				// Restoring a roster emits one event per agent. Rebuild the badge and
 				// lists once per burst through the observer scheduler.
 				this.#scheduleObserverUiSync();
 			});
+			// A parked or removed agent's observer row leaves, after the UI sync its run's end scheduled has read it.
+			const unbindParks = bindObserverRowsToParks(registry, this.#observerRegistry, () =>
+				this.#flushPendingObserverUiSync(),
+			);
+			this.#agentRegistryUnsubscribe = () => {
+				unsubscribe();
+				unbindParks();
+			};
 		}
 		const agentIds = getRunningSubagentBadgeAgentIds(registry);
 		if (this.#runningSubagentCount !== agentIds.length) {
@@ -4257,6 +4266,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#flushObserverUiSync();
 		}, SUBAGENT_OBSERVER_UI_COALESCE_MS);
 		this.#observerUiSyncTimer.unref?.();
+	}
+
+	/** Run a scheduled observer UI sync now, so it reads the rows (the tray records how a run ended) before one leaves. */
+	#flushPendingObserverUiSync(): void {
+		if (!this.#observerUiSyncTimer) return;
+		this.#cancelObserverUiSyncTimer();
+		this.#flushObserverUiSync();
 	}
 
 	#flushObserverUiSync(): void {

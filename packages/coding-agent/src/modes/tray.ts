@@ -29,7 +29,7 @@ import {
 } from "../ui/dock";
 import { formatCost } from "./view-model/overlays/agent-hub-renderer";
 import { type AgentRecordLike, MAIN_AGENT_ID } from "../registry/agent-hub-types";
-import { stripInlineMarkdown } from "../plan-mode/plan-toc";
+import { plainTextLine } from "../task/run-record";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { previewLine, shortenEmbeddedPaths, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { replaceTabs } from "../utils/text-width";
@@ -214,36 +214,18 @@ function firstLine(value: string): string {
 	return value.split("\n").find(part => part.trim().length > 0) ?? "";
 }
 
-/** A code fence's opening or closing line. */
-const FENCE_LINE = /^\s{0,3}(`{3,}|~{3,})/;
-/** A thematic break (`---`, `***`, `___`). */
-const RULE_LINE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
-
-/**
- * The first line of model-written markdown that says something, as plain
- * text: fences and rules skipped, quote, heading and list markers dropped,
- * inline markup stripped. Empty when no line has text.
- */
+/** {@link plainTextLine} of model-written markdown, sanitised for a card. */
 function plainLine(lines: readonly string[]): string {
-	for (const raw of lines) {
-		if (FENCE_LINE.test(raw) || RULE_LINE.test(raw)) continue;
-		const text = raw
-			.trim()
-			.replace(/^(>\s?)+/, "")
-			.replace(/^#{1,6}(\s+|$)/, "")
-			.replace(/^([-*+]|\d+[.)])(\s+|$)/, "")
-			.replace(/^\[[ xX]\](\s+|$)/, "");
-		const plain = stripInlineMarkdown(text, { keepIntrawordUnderscores: true });
-		if (plain) return line(plain);
-	}
-	return "";
+	const plain = plainTextLine(lines);
+	return plain ? line(plain) : "";
 }
 
 /**
  * What a finished agent last said: its newest output line (the observer keeps
- * them newest first), else, for one restored from disk, its saved summary
- * (while an agent runs the registry's `activity` is its latest gist, not a
- * summary), else what it was asked to do.
+ * them newest first), else, with no observer row, its saved summary (one
+ * restored from disk; while an agent runs the registry's `activity` is its
+ * latest gist, not a summary) or its record's last output line (one whose row
+ * left at park), else what it was asked to do.
  */
 function outcomeLine(session: ObservableSession | undefined, ref: AgentRecordLike | undefined): string {
 	const progress = session?.progress;
@@ -251,9 +233,9 @@ function outcomeLine(session: ObservableSession | undefined, ref: AgentRecordLik
 		? plainLine(progress.recentOutput)
 		: session
 			? ""
-			: plainLine(ref?.activity?.split("\n") ?? []);
+			: plainLine(ref?.activity?.split("\n") ?? []) || plainLine([ref?.history?.outcome ?? ""]);
 	if (said) return said;
-	const asked = session?.description ?? progress?.description ?? progress?.assignment;
+	const asked = session?.description ?? progress?.description ?? progress?.assignment ?? ref?.history?.description;
 	return asked ? plainLine(asked.split("\n")) : "";
 }
 
@@ -516,7 +498,7 @@ function agentItem(
 		start: remembered.start,
 		duration: remembered.duration,
 		openable: ref !== undefined && input.canOpen(ref),
-		look: agentHasLook(session, doing.text),
+		look: agentHasLook(session, ref, doing.text),
 	};
 }
 
@@ -524,8 +506,8 @@ function agentItem(
  * Whether an agent's closer look adds to its card: a task line other than
  * what the card says, or operations to list.
  */
-function agentHasLook(session: ObservableSession | undefined, text: string): boolean {
-	const detail = trayAgentDetail(session, 0);
+function agentHasLook(session: ObservableSession | undefined, ref: AgentRecordLike | undefined, text: string): boolean {
+	const detail = trayAgentDetail(session, ref, 0);
 	return detail.tail.length > 0 || (detail.task !== "" && detail.task !== text);
 }
 
@@ -605,7 +587,7 @@ function finishedAgentItem(
 		start: acted - (duration ?? 0),
 		duration,
 		openable: ref !== undefined && input.canOpen(ref),
-		look: agentHasLook(session, text),
+		look: agentHasLook(session, ref, text),
 	};
 }
 
@@ -849,11 +831,25 @@ function isLive(status: TspTrayStatus): boolean {
 	return status === "queued" || status === "running";
 }
 
-/** An agent's task and last operations, from its observer session. */
-export function trayAgentDetail(session: ObservableSession | undefined, now: number): TrayAgentDetail {
+/**
+ * An agent's task and last operations, from its observer session; with no session, the task its record keeps (its
+ * last run's description once its row has left at park) and no operations, as for an agent restored from disk.
+ */
+export function trayAgentDetail(
+	session: ObservableSession | undefined,
+	ref: AgentRecordLike | undefined,
+	now: number,
+): TrayAgentDetail {
 	const progress = session?.progress;
 	const task = plainLine(
-		(session?.description ?? progress?.description ?? progress?.assignment ?? progress?.task ?? "").split("\n"),
+		(
+			session?.description ??
+			progress?.description ??
+			progress?.assignment ??
+			progress?.task ??
+			ref?.history?.description ??
+			""
+		).split("\n"),
 	);
 	if (!progress) return { task, tail: [] };
 	const active = session?.status === "active";
@@ -1100,6 +1096,7 @@ export class TrayFeed {
 			peeked?.item === "agent"
 				? trayAgentDetail(
 						input.sessions.find(session => session.id === peeked.ref),
+						input.refs.find(candidate => candidate.id === peeked.ref),
 						input.now,
 					)
 				: undefined;
