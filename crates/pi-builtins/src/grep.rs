@@ -6546,6 +6546,44 @@ mod tests {
 		}
 	}
 
+	/// In tr_TR.ISO-8859-9, a byte locale with Turkish case rules, a pattern
+	/// with a range that has a byte as an end reads its case as a byte locale
+	/// does and only the range as S does: `printf 'Ia\n' | grep -ic
+	/// 'i[a-\xff]'` counts 1, as S does. GNU grep refuses such a range there,
+	/// with exit 2. Regressed: the locale was asked for Turkish case rules once
+	/// the range had turned the reading into a UTF-8 one, and `i` then took `İ`
+	/// for its upper case and did not match `I`. The row runs where the system
+	/// loads the locale with those rules, and a test host takes the process's
+	/// `LOCPATH`.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_byte_locale_with_turkish_case_rules_reads_case_as_a_byte_locale_does() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let locale = "tr_TR.ISO-8859-9";
+		let mut vars = vec![("LC_ALL", locale)];
+		let locpath = std::env::var("LOCPATH").ok();
+		if let Some(locpath) = &locpath {
+			vars.push(("LOCPATH", locpath.as_str()));
+		}
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		for (key, value) in &vars {
+			probe.set_test_var(key, value);
+		}
+		let set = matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set);
+		if !set || !crate::locale::ctype_is_turkic(&probe) {
+			eprintln!("skipping: the {locale} locale is not installed, or has no Turkish case rules here");
+			return;
+		}
+		let argv = [OsStr::new("grep"), OsStr::new("-ic"), OsStr::from_bytes(b"i[a-\xff]")];
+		let (code, out, _) = crate::host::run_extra_bytes(&argv, b"Ia\n", Path::new("/"), &vars).await;
+		assert_eq!(
+			(code, out.as_slice()),
+			(0, &b"1\n"[..]),
+			"LC_ALL={locale} grep -ic 'i[a-\\xff]' on \"Ia\""
+		);
+	}
+
 	#[test]
 	fn a_bracket_range_with_a_byte_end_is_found() {
 		for (pattern, found) in [
