@@ -946,7 +946,10 @@ struct Bracket {
 ///
 /// Without it the body is copied verbatim, which is what an already-extended
 /// pattern needs: the caller is only locating the expression so it can skip
-/// over it, and must not change how it matches.
+/// over it, and must not change how it matches. A `\` before a digit from 1
+/// to 9 is doubled all the same: the `regex` crate reads `[\1]` as a
+/// back-reference and refuses it, and GNU grep reads a backslash and a digit,
+/// and `grep` would take it for a back-reference to run.
 fn take_bracket_expression(
 	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
 	normalize: bool,
@@ -995,7 +998,8 @@ fn take_bracket_expression(
 			},
 			// `\` is an ordinary character here; keep it one.
 			'\\' => {
-				body.push_str(if normalize { r"\\" } else { "\\" });
+				let digit = probe.peek().is_some_and(|next| matches!(next, '1'..='9'));
+				body.push_str(if normalize || digit { r"\\" } else { "\\" });
 				Some(c)
 			},
 			// `[:alpha:]`, `[.x.]` and `[=x=]` carry their own terminators, so
