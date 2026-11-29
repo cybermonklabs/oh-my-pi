@@ -2655,6 +2655,79 @@ mod tests {
 			// the `}` the first one leaves as text, and grep no longer exits 2.
 			(&[b"-c", br"\(x*\)\1\'*\{,2\}y"], b"y\n", NONE, BOTH),
 			(&[b"-n", br"\(x*\)\1\`\{,2\}\{,2\}y"], b"y\n{,2}y\n{,2}{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			// Under `-x` GNU grep runs the pattern between `^` and `$`, so the
+			// escape and its interval come after an anchor; where it checks the
+			// text reading too (C.UTF-8, for `[^q]` and `\B`) no line matches both
+			// readings. In C it reads the anchor repeated alone, which the whole
+			// line must match. The C rows are guards: they pass without the fix
+			// that added them.
+			(&[br"-nx", br"x*\`\{,2\}y\|[^q]q"], b"y\n{,2}y\nxy\n|q\n", (0, b"1:y\n3:xy\n4:|q\n"), &["C"]),
+			(&[br"-nx", br"x*\`\{,2\}y\|[^q]q"], b"y\n{,2}y\nxy\n|q\n", (0, b"4:|q\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"x*\`\B\{,2\}"], b"{,2}\n\ny\n", (0, b"2:\n"), &["C"]),
+			(&[br"-nx", br"x*\`\B\{,2\}"], b"{,2}\n\ny\n", (1, b""), &["C.UTF-8"]),
+			// The same in grep's list with a back-reference: `` \` `` after an
+			// atom is an anchor before the pattern's operators, whatever the
+			// branch, so that where they read as text that cannot be empty no
+			// line matches both readings, and where it can be, `*\{,2\}`, only
+			// the lines the anchor alone matches do: the line y, and not *y. A
+			// back-reference before the escape makes GNU grep read it as if no
+			// anchor came before, and `\'` ends the line that anchor comes
+			// before. The `\'` row and the `\1` row are guards: they pass
+			// without the fix that added them.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"foo\|x*\`\{,2\}y", br"-e", br"\(a\)\1"], b"foo\ny\n{,2}y\nxy\n", (0, b"1:foo\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}y\|[^q]q", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n|q\n", (0, b"4:|q\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\nxy\n", (0, b"1:y\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*\{,2\}", br"-e", br"\(a\)\1"], b"y\n\n*\n", (0, b"2:\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\'\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (1, b""), BOTH),
+			(&[br"-nx", br"\(x*\)\1\`\{,2\}y"], b"y\n{,2}y\nxy\n", (0, b"2:{,2}y\n"), BOTH),
+			// Where something in the branch can match the text the operators
+			// leave, `.`, `.*` or a bracket expression, both readings match the
+			// line that text is on, and GNU grep selects it: these are the
+			// head's answers, which that rule leaves alone. A bracket expression
+			// in another branch does not count, as in the row above. All six
+			// are guards.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}.*", br"-e", br"\(a\)\1"], b"y\n{,2}y\n{,2}\nxy\n", (0, b"2:{,2}y\n3:{,2}\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*.*", br"-e", br"\(a\)\1"], b"y\n*y\n*\nxy\n", (0, b"2:*y\n3:*\n"), BOTH),
+			(&[br"-nx", br"-e", br"[^q]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br".*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br".*\`*y", br"-e", br"\(a\)\1"], b"y\n*y\nxy\n", (0, b"2:*y\n"), BOTH),
+			(&[br"-nx", br"-e", br".*\`\{,2\}", br"-e", br"\(a\)\1"], b"{,2}\n\ny\n", (0, b"1:{,2}\n"), BOTH),
+			// A bracket expression or a class escape counts only for the
+			// characters it can match: `[{,2]*` cannot match the `}` of the
+			// text `{,2}`, so there the readings are those of a branch that
+			// holds nothing, and GNU grep selects none of the lines that text
+			// is on. In a UTF-8 locale GNU grep leaves a bracket expression
+			// that is negated or holds a range or a class but `[:digit:]`, and
+			// a class escape, to its regex engine, which reads it as matching
+			// any text: the C.UTF-8 rows differ from the C ones there.
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}", br"-e", br"\(a\)\1"], b"{,2}\n\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,0\}y", br"-e", br"\(a\)\1"], b"y\n{,0}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,0\}y\|[^q]q", br"-e", br"\(a\)\1"], b"{,0}y\n|q\ny\n", (0, b"2:|q\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}\{,2\}y", br"-e", br"\(a\)\1"], b"{,2}y\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}\{,2\}", br"-e", br"\(a\)\1"], b"{,2}\n\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`*\{,2\}", br"-e", br"\(a\)\1"], b"*\n\n{,2}\n", (0, b"2:\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\n{,2}y\n", (0, b"1:y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2}]*\`\{,3\}y", br"-e", br"\(a\)\1"], b"y\n{,3}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2}]*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\n{,2}y\n", (0, b"1:y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[x]*\`\{,2\}", br"-e", br"\(a\)\1"], b"\ny\n{,2}\nx\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[x]*\`*", br"-e", br"\(a\)\1"], b"*\n\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"\w*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"\w*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"-e", br"[[:punct:]]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"[[:punct:]]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"-e", br"[^{]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"[^{]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"-e", br"[a-z]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"[a-z]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			// Where it can match all of that text, the head's answers stay: the
+			// last five rows are guards.
+			(&[br"-nx", br"-e", br"[{,2}]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{-}2,]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[[:punct:][:digit:]]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"\S*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[^a]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
 		];
 		assert_rows("grep", rows).await;
 	}
