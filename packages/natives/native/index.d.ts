@@ -226,7 +226,7 @@ export declare class EditStore {
   recordSnapshot(absolutePath: string, text: string, seenLines?: Array<number> | undefined | null): string
   /**
    * Read `absolutePath` from disk and record it; null when the file is
-   * unreadable or larger than 4 MiB.
+   * unreadable or larger than 4 MiB, or the store is closed.
    */
   recordSnapshotFile(absolutePath: string, seenLines?: Array<number> | undefined | null): string | null
   /** Merge displayed lines into the snapshot tagged `tag`. */
@@ -250,6 +250,8 @@ export declare class EditStore {
   invalidate(absolutePath: string): void
   relocate(from: string, to: string): void
   clear(): void
+  /** Empty the store and drop every later write: its owner released it. */
+  close(): void
 }
 
 /**
