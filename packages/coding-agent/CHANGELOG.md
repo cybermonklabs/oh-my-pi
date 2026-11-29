@@ -12,6 +12,7 @@
 - `o2ctl services` now shows service status and recent logs, restarts services with saved launch commands, and unregisters adopted services without stopping their processes.
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
 - `OMP_JITDUMP=1` starts the dev launcher with a JavaScriptCore jitdump in `~/.omp/jitdump`, so native profilers such as `sample` can name JIT frames. Processes omp spawns do not dump, and dumps of exited processes are deleted at startup.
+- **SDK:** The SDK exports `applyEntryPatches`, which applies a session's `entry_patch` records to the entries the raw session loaders return; RPC `get_entries`, `get_tree` and `get_subagent_messages` return entries with those fields already applied ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 
@@ -22,6 +23,7 @@
 - Subagents no longer spawn their own subagents by default: `task.maxRecursionDepth` now defaults to `1`. Set it to `2` or higher (or `-1` for unlimited) to restore nesting.
 - `timeout` in the bash tool now also kills what its command leaves running once the command ends, such as a server a test started and never stopped. Programs started with `nohup`, daemons that detach themselves, and everything under `timeout --foreground` keep running.
 - In Tern, what you type after `@` stays in your message. The `@` list reads upward from the scope bar, best match at the bottom, ↑ moves up through it, and the bar completes what you typed with the highlighted match.
+- **Sessions:** Recovered retries, compaction stamps and elide passes append a small record instead of rewriting the whole session file, so they stay fast on long sessions; when an entry they change has a line of 4 MiB or more, the file is still rewritten, so a collab guest can fetch that entry. The session picker's preview can still show a prompt's original text when the record lies between the file's head and tail windows ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
@@ -65,6 +67,8 @@
 - Fixed startup failures when multiple `omp` processes initialize the same database or another process is writing to an up-to-date database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
 - The TUI no longer freezes and ignores input while `read`, `grep`, file mentions, pasted paths, or image loading wait on an unresponsive filesystem such as a dead network mount.
 - The TUI no longer freezes for minutes while an agent streams a large edit and a time-traveling stream rule (TTSR) applies to the edit tool.
+- **Agent Activity:** A response that follows one whose text an `entry_patch` record removed is no longer dropped ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+- **Collab:** A guest keeps the host's whole model context after an `entry_patch` record, live and at join ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 

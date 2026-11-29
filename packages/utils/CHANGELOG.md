@@ -12,6 +12,8 @@
 - Added `sep` for separators between rendered loop items, `??` for missing-value fallbacks that preserve `0`, `false` and `""`, and `{% slot name %}` for empty prompt anchors.
 
 - Added `initializeSqliteSchema(db, apply)` for repeatable SQLite schema initialization. It acquires a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- Added `@oh-my-pi/pi-utils/entry-patches`, which applies a session transcript's `entry_patch` records for any reader of the file, whether it reads the whole file or reads it in windows, and skips a damaged record whole. It uses no Node API, so a browser bundle can use it; `cloneJsonTree` and `structuredCloneJSON` moved to `@oh-my-pi/pi-utils/json-clone` for the same reason and are still exported from the package root ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+- Added `readFileRange(handle, start, end)`, which reads a byte range of an open file by position, so every read sees the file the handle opened ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

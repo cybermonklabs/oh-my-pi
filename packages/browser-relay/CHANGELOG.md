@@ -10,6 +10,7 @@
 
 - New chat no longer shows “omp is working in another tab” for the chat you just left; the new chat takes the tab over. A tab another chat has now offers “New chat here” as well as “Open chat”.
 - The side panel no longer repeats a running step’s label in the working row below it.
+- The side panel shows a tool output an elide pass shortened as its placeholder while the session stays open, instead of the original text ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.2.0] - 2026-11-25
 

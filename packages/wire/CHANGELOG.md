@@ -6,6 +6,10 @@
 
 - Added the TSP picker’s `flow: "up"` for a `bar` search, which lists the entries upward from the bar with the first item as the bottom row, and `completion`, the text accepting the selected item adds after the query, which the bar shows dimmed after it.
 
+### Changed
+
+- The `entry` host frame's type admits `EntryPatchEntry`, the `entry_patch` record a host now sends live; guests apply it to the entries they hold and never show it ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

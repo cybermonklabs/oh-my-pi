@@ -236,6 +236,119 @@ describe("collab host compaction → guest sync (#9781)", () => {
 	});
 });
 
+describe("collab host entry_patch records → guest", () => {
+	/** The text of each message the guest's model context holds, or its role. */
+	const contents = (session: AgentSession) =>
+		session.messages.map(m => ("content" in m && typeof m.content === "string" ? m.content : m.role));
+
+	// An elide pass on the host appends a record that sets an entry's content: a
+	// joined guest must set it on its replica, or its context and `/dump` keep
+	// the heavy content until it rejoins. The record is written by hand, as a
+	// file holds it, so the case fails for the live path on a tree without it.
+	it("sends a record in a live entry frame, and the guest applies it to the entry it holds", async () => {
+		const hostManager = SessionManager.inMemory();
+		const firstId = hostManager.appendMessage({ role: "user", content: "heavy first", timestamp: Date.now() });
+		hostManager.appendMessage(createAssistantMessage("reply"));
+		const host = new CollabHost(makeHostContext(hostManager));
+		cleanups.push(() => host.stop("test done"));
+		await host.start("ws://localhost:8788");
+		const harness = makeGuestHarness(model, modelRegistry);
+		cleanups.push(harness.dispose);
+		await harness.guest.join(host.link);
+		await settleFrames(() => harness.session.messages.length === 2);
+
+		const recordId = hostManager.appendCustomEntry("entry_patch", {
+			patches: [{ entryId: firstId, message: { content: "[elided]" } }],
+		});
+		// A live entry after the record: once it lands, the record (sent before it) has too.
+		hostManager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
+		await settleFrames(() => harness.session.messages.length === 3);
+
+		expect({
+			messages: contents(harness.session),
+			replicaHoldsRecord: harness.session.sessionManager.getEntry(recordId)?.type,
+		}).toEqual({ messages: ["[elided]", "assistant", "after"], replicaHoldsRecord: "custom" });
+	});
+
+	// A record past the frame ceiling cannot be shrunk without setting a
+	// truncated value: it goes as a record that sets nothing, which keeps the
+	// guest's parent chain, and the guest keeps the entry as it was.
+	it("sends a record too large for one frame as one that sets nothing", async () => {
+		const hostManager = SessionManager.inMemory();
+		const firstId = hostManager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+		const host = new CollabHost(makeHostContext(hostManager));
+		cleanups.push(() => host.stop("test done"));
+		await host.start("ws://localhost:8788");
+		const harness = makeGuestHarness(model, modelRegistry);
+		cleanups.push(harness.dispose);
+		await harness.guest.join(host.link);
+		await settleFrames(() => harness.session.messages.length === 1);
+
+		const recordId = hostManager.appendCustomEntry("entry_patch", {
+			patches: [{ entryId: firstId, message: { content: "x".repeat(1_100_000) } }],
+		});
+		hostManager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
+		await settleFrames(() => harness.session.messages.length === 2);
+
+		const replicated = harness.session.sessionManager.getEntry(recordId);
+		expect({
+			messages: contents(harness.session),
+			record: replicated?.type === "custom" ? replicated.data : undefined,
+		}).toEqual({ messages: ["first", "after"], record: { patches: [] } });
+	});
+
+	// The host sends each entry with the parent its session gives it, and a tool
+	// result's parent is the `tool_execution_start` record the host never sends.
+	// A record makes the guest build its context by walking the replica's parent
+	// links: a link to an entry the replica lacks would end the walk there and
+	// drop the history above it.
+	it("keeps the whole context when a record follows a tool result whose parent the host never sends", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+		const host = new CollabHost(makeHostContext(hostManager));
+		cleanups.push(() => host.stop("test done"));
+		await host.start("ws://localhost:8788");
+		const harness = makeGuestHarness(model, modelRegistry);
+		cleanups.push(harness.dispose);
+		await harness.guest.join(host.link);
+		await settleFrames(() => harness.session.messages.length === 1);
+
+		const toolId = appendToolTurn(hostManager);
+		await hostManager.patchEntries([{ entryId: toolId, message: { content: [{ type: "text", text: "[elided]" }] } }]);
+		const lastId = hostManager.appendMessage({ role: "user", content: "after", timestamp: 9 });
+		await expectHostContext(harness, hostManager, lastId);
+	});
+
+	// A record is a `custom` entry, so the welcome snapshot leaves it out (the
+	// entries it holds already carry the fields the record set), and the entry
+	// the host appends after a record names the record as its parent. The
+	// replica the guest resumes walks those links: a link to the record would
+	// end the walk there and drop the history above it.
+	it("gives a joining guest the whole context of a session whose entry after a record names the record as its parent", async () => {
+		const hostManager = SessionManager.inMemory();
+		const firstId = hostManager.appendMessage({ role: "user", content: "heavy first", timestamp: 0 });
+		hostManager.appendMessage(createAssistantMessage("reply"));
+		await hostManager.patchEntries([{ entryId: firstId, message: { content: "[elided]" } }]);
+		const lastId = hostManager.appendMessage({ role: "user", content: "after", timestamp: 9 });
+		const host = new CollabHost(makeHostContext(hostManager));
+		cleanups.push(() => host.stop("test done"));
+		await host.start("ws://localhost:8788");
+		const harness = makeGuestHarness(model, modelRegistry);
+		cleanups.push(harness.dispose);
+		await harness.guest.join(host.link);
+		await settleFrames(() => harness.session.sessionManager.getEntry(lastId) !== undefined);
+
+		const hostContext = contextView(hostManager.buildSessionContext().messages);
+		expect(hostContext.map(message => ("content" in message ? message.content : message.role))).toEqual([
+			"[elided]",
+			[{ type: "text", text: "reply" }],
+			"after",
+		]);
+		expect(contextView(harness.session.messages)).toEqual(hostContext);
+		expect(contextView(harness.session.buildDisplaySessionContext().messages)).toEqual(hostContext);
+	});
+});
+
 describe("collab guest replica identity", () => {
 	it("gives the replica its own session id, kept across a resync, so a guest never contends for the host's lease", async () => {
 		const hostManager = SessionManager.inMemory();
