@@ -27,6 +27,7 @@ import {
 	COMPACTION_RECOVERY_BAND,
 	compact,
 	compactionContextTokens,
+	compactionKeptStart,
 	countResponsesHistoryTokens,
 	createCompactionSummaryMessage,
 	DEFAULT_SHAKE_CONFIG,
@@ -289,6 +290,38 @@ function findUsageAnchorIndex(branchEntries: readonly SessionEntry[], compaction
 		return index;
 	}
 	return -1;
+}
+
+/** The entries the prune and shake passes read, and their compaction boundary (`keepBoundaryId`). */
+interface PassHistory<Entries extends readonly SessionEntry[]> {
+	entries: Entries;
+	keepBoundaryId: string | undefined;
+}
+
+/**
+ * The entries of `branch` the prune and shake passes read, and their compaction boundary. The
+ * prompt starts after the latest `/clear` ({@link entriesAfterLatestReset}), and the passes start
+ * there too. A compaction after that `/clear` changes this by where its kept context starts on
+ * the whole branch (`compactionKeptStart`), as in `buildSessionContext`:
+ * - after the `/clear`: the passes keep the entries after the `/clear`, bounded at that start;
+ * - before the `/clear` (a compaction that ran across it): the prompt sends every entry from that
+ *   start on, so the passes read them all, with no boundary.
+ * The entries after the `/clear` alone cannot show which case holds: they can lack the entry that
+ * `firstKeptEntryId` or `providerReplayThroughEntryId` names.
+ */
+function historyAfterLatestReset(branch: SessionEntry[]): PassHistory<SessionEntry[]>;
+function historyAfterLatestReset(branch: readonly SessionEntry[]): PassHistory<readonly SessionEntry[]>;
+function historyAfterLatestReset(branch: readonly SessionEntry[]): PassHistory<readonly SessionEntry[]> {
+	const entries = entriesAfterLatestReset(branch);
+	const start = branch.length - entries.length;
+	for (let index = branch.length - 1; index >= start; index--) {
+		const entry = branch[index];
+		if (entry.type !== "compaction") continue;
+		const keptStart = compactionKeptStart(branch, entry, index);
+		if (keptStart > start) return { entries, keepBoundaryId: entry.firstKeptEntryId };
+		return { entries: keptStart < start ? branch.slice(keptStart) : entries, keepBoundaryId: undefined };
+	}
+	return { entries, keepBoundaryId: undefined };
 }
 
 /**
@@ -884,8 +917,9 @@ export class SessionMaintenance {
 	}
 
 	#pruneToolOutputs(): { prunedCount: number; tokensSaved: number } | undefined {
-		const branchEntries = entriesAfterLatestReset(this.#host.sessionManager.getBranchView());
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const { entries: branchEntries, keepBoundaryId } = historyAfterLatestReset(
+			this.#host.sessionManager.getBranchView(),
+		);
 		const model = this.#host.model();
 		const result = pruneToolOutputs(
 			branchEntries,
@@ -926,8 +960,9 @@ export class SessionMaintenance {
 	#pruneStaleToolResults(): { prunedCount: number; tokensSaved: number } | undefined {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
-		const branchEntries = entriesAfterLatestReset(this.#host.sessionManager.getBranchView());
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const { entries: branchEntries, keepBoundaryId } = historyAfterLatestReset(
+			this.#host.sessionManager.getBranchView(),
+		);
 		const model = this.#host.model();
 		const result = pruneSupersededToolResults(
 			branchEntries,
@@ -1173,18 +1208,18 @@ export class SessionMaintenance {
 		assertCurrent();
 		const branchEntries = this.#host.sessionManager.getBranch();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		// Only the entries after the latest `/clear` reach the prompt; a compaction before it bounds nothing.
-		const sentEntries = entriesAfterLatestReset(branchEntries);
+		// Only the entries the prompt sends (see `historyAfterLatestReset`); a compaction before `/clear` bounds nothing.
+		const sent = historyAfterLatestReset(branchEntries);
 		const config = this.#withPlanProtection({
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
 			// Skip entries summarized away by the latest compaction — shaking them
 			// only churns persisted history with no prompt/cache effect. The cut is
 			// unconditional on the wire (see `buildSessionContext`), so a compaction
 			// the active model cannot replay still hides its prefix from the prompt.
-			keepBoundaryId: getLatestCompactionEntry(sentEntries)?.firstKeptEntryId,
+			keepBoundaryId: sent.keepBoundaryId,
 			prefixToolCalls: this.#prefixToolCalls,
 		});
-		let regions = collectShakeRegions(sentEntries, this.#tokenizer, config);
+		let regions = collectShakeRegions(sent.entries, this.#tokenizer, config);
 		if (opts.toolResultsOnly) regions = regions.filter(region => region.kind === "toolResult");
 		if (regions.length === 0) {
 			return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
@@ -4581,9 +4616,6 @@ export class SessionMaintenance {
 		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
 			? this.#tokenizer
 			: new Tokenizer(model, tokenizerOptions);
-		const storedExcludedTokens = activeExcludedMessage
-			? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
-			: 0;
 		const branch = this.#host.sessionManager.getBranch();
 		if (
 			this.#model &&
@@ -4592,8 +4624,10 @@ export class SessionMaintenance {
 			// `model` stands on another compaction boundary than the active model
 			// (it cannot replay a provider-native compaction, or can replay one the
 			// active model cannot), so neither the provider usage nor the live
-			// messages describe what it would be sent: count its own context. Only
-			// counted: the session stays on its model, so the cut stays on it too.
+			// messages describe what it would be sent: count its own context, the
+			// native content it replays included, as for any candidate no usage
+			// describes. Only counted: the session stays on its model, so the cut
+			// stays on it too.
 			const readerMessages = this.#host.buildDisplaySessionContext(model, { measureOnly: true }).messages;
 			// The rebuild can return copies (secret deobfuscation), so the failed turn also matches by what
 			// it holds, compared on its own stack (a tool call's arguments are any JSON); at most one message
@@ -4611,43 +4645,53 @@ export class SessionMaintenance {
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
 			const readerTokens =
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(sentMessages, { excludeEncryptedReasoning: true });
+				tokenizer.countMessages(sentMessages);
 			return readerTokens <= fitBudget;
 		}
 		// The status count is the active model's figure: its tokenizer counts
 		// everything after the provider usage it anchors on, or all of it when
 		// nothing anchors. It describes what `model` is sent only when `model` is
-		// the active model and produced that usage; every other candidate is
-		// judged by its local floor alone. The figure adds the anchor turn's
-		// answer as the active model's next request replays it
-		// (`getContextUsage`); `model`'s request leaves that answer out when it is
-		// the failed turn, so the answer is swapped for `model`'s count of it. The
-		// failed turn otherwise comes off the figure at the active model's count,
-		// as the status count added it.
+		// the active model and produced that usage.
 		const anchor = findTranscriptUsageAnchor(messages);
 		const usageDescribesModel =
 			this.#model?.api === model.api &&
 			modelsAreEqual(this.#model, model) &&
 			(!anchor || isSameModelTurn(anchor.message, model));
-		let usageTokens = 0;
-		if (usageDescribesModel) {
-			const answer = this.#host.getContextAnswer({ tokenizer, model, excludedMessage: activeExcludedMessage });
-			const providerExcludedTokens =
-				activeExcludedMessage && activeExcludedMessage !== answer?.message
-					? this.#tokenizer.countMessage(activeExcludedMessage)
-					: 0;
-			usageTokens =
-				(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
-				providerExcludedTokens +
-				(answer ? answer.readerTokens - answer.tokens : 0);
+		const readerMessages = this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model);
+		if (!usageDescribesModel) {
+			// No usage describes the request, so count all of it. The local floor leaves to usage the
+			// native content a turn replays (signed or redacted reasoning, Anthropic server-tool blocks),
+			// and `model` can replay it too: the turn's own model keeps the reasoning, and so does a sibling
+			// model on the same deployment unless `model` is a Claude model, which is sent no other model's
+			// thinking (`dropsForeignThinking`); an Anthropic model on the same provider keeps the
+			// server-tool blocks. Its tokenizer charges only what `model`'s request carries.
+			const readerTokens =
+				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
+				tokenizer.countMessages(readerMessages) -
+				(activeExcludedMessage ? tokenizer.countMessage(activeExcludedMessage) : 0);
+			return readerTokens <= fitBudget;
 		}
+		// The figure adds the anchor turn's answer as the active model's next
+		// request replays it (`getContextUsage`); `model`'s request leaves that
+		// answer out when it is the failed turn, so the answer is swapped for
+		// `model`'s count of it. The failed turn otherwise comes off the figure at
+		// the active model's count, as the status count added it, and off the
+		// floor at `model`'s.
+		const answer = this.#host.getContextAnswer({ tokenizer, model, excludedMessage: activeExcludedMessage });
+		const providerExcludedTokens =
+			activeExcludedMessage && activeExcludedMessage !== answer?.message
+				? this.#tokenizer.countMessage(activeExcludedMessage)
+				: 0;
+		const usageTokens =
+			(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
+			providerExcludedTokens +
+			(answer ? answer.readerTokens - answer.tokens : 0);
 		const residualTokens = compactionContextTokens(
 			usageTokens,
-			this.#estimateStoredContextTokens(
-				[],
-				tokenizer,
-				this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model),
-			) - storedExcludedTokens,
+			this.#estimateStoredContextTokens([], tokenizer, readerMessages) -
+				(activeExcludedMessage
+					? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
+					: 0),
 		);
 		return residualTokens <= fitBudget;
 	}

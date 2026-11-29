@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, Context, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -840,6 +840,104 @@ describe("AgentSession per-turn prune persistence", () => {
 				expect(keptMsg).toMatchObject({ content: [{ type: "text", text: fileBody }] });
 				expect(keptMsg && "prunedAt" in keptMsg ? keptMsg.prunedAt : undefined).toBeUndefined();
 			}, 20_000);
+		});
+
+		describe("after a native compaction that ran across /clear", () => {
+			/**
+			 * Appends `/clear`, a read of src/a.ts, then a native compaction that began before `/clear`: it kept no
+			 * entry and summarized the history through `snapshotId`, an entry before `/clear`, so the prompt still
+			 * sends every entry after that one, the read between `/clear` and the compaction included. Adopts the
+			 * new context and returns that read's result.
+			 */
+			function compactAcrossClear(snapshotId: string): string {
+				sessionManager.appendResetBoundary();
+				sessionManager.appendMessage(readCall("call-live", "src/a.ts"));
+				const liveId = sessionManager.appendMessage(readResult("call-live"));
+				sessionManager.appendCompaction("Investigated the project.", undefined, "", 10_000, {
+					providerReplayThroughEntryId: snapshotId,
+					preserveData: {
+						anthropicCompaction: {
+							provider: "anthropic",
+							content: "Investigated the project.",
+							signature: "sig",
+						},
+					},
+				});
+				session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+				if (!liveToolResultSent("call-live"))
+					throw new Error("Expected the prompt to send the read made after /clear");
+				return liveId;
+			}
+
+			/** The last entry before `/clear`: the compaction then keeps nothing from before it. */
+			function lastSeededEntryId(): string {
+				const leafId = sessionManager.getLeafId();
+				if (!leafId) throw new Error("Expected the seeded history before /clear");
+				return leafId;
+			}
+
+			function liveToolResultSent(toolCallId: string): boolean {
+				return session.agent.state.messages.some(
+					message => message.role === "toolResult" && message.toolCallId === toolCallId,
+				);
+			}
+
+			function toolResult(id: string): ToolResultMessage {
+				const entry = sessionManager.getEntry(id);
+				if (entry?.type !== "message" || entry.message.role !== "toolResult") {
+					throw new Error(`Expected tool result entry ${id}`);
+				}
+				return entry.message;
+			}
+
+			// One turn, bounded by SETTLE_TIMEOUT_MS (5 s): 10 s covers it.
+			it("prunes the read made after /clear once a newer read supersedes it", async () => {
+				const liveId = compactAcrossClear(lastSeededEntryId());
+
+				await commitTurn([
+					readCall("call-newer", "src/a.ts"),
+					readResult("call-newer"),
+					assistant([{ type: "text", text: "Read it again." }]),
+				]);
+
+				// The prompt sends that read, and the newer one supersedes it.
+				expect(toolResult(liveId).prunedAt).toBeDefined();
+			}, 10_000);
+
+			// One shake, bounded by SETTLE_TIMEOUT_MS (5 s): 10 s covers it.
+			it("lets shake elide the read made after /clear", async () => {
+				const liveId = compactAcrossClear(lastSeededEntryId());
+
+				const result = await withTimeout(
+					session.shake("elide", { config: RESCUE_SHAKE_CONFIG }),
+					SETTLE_TIMEOUT_MS,
+					"Timed out on shake",
+				);
+
+				expect(result.toolResultsDropped).toBe(1);
+				expect(toolResult(liveId).content).not.toEqual([{ type: "text", text: fileBody }]);
+			}, 10_000);
+
+			// One turn, bounded by SETTLE_TIMEOUT_MS (5 s): 10 s covers it.
+			it("prunes the useless result the compaction kept from before /clear", async () => {
+				// The snapshot is the seeded prompt, so the seeded grep call and its useless result are kept.
+				const branch = sessionManager.getBranch();
+				const prompt = branch.find(entry => entry.type === "message" && entry.message.role === "user");
+				const grep = branch.find(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "toolResult" &&
+						entry.message.toolCallId === BIG_CALL_ID,
+				);
+				if (!prompt || !grep) throw new Error("Expected the seeded prompt and grep result");
+				compactAcrossClear(prompt.id);
+				if (!liveToolResultSent(BIG_CALL_ID)) throw new Error("Expected the prompt to send the kept grep result");
+
+				await commitTurn([assistant([{ type: "text", text: "Moving on." }])]);
+
+				expect(toolResult(grep.id).prunedAt).toBeDefined();
+				expect(toolResult(grep.id).content).toEqual([{ type: "text", text: USELESS_NOTICE }]);
+			}, 10_000);
 		});
 	});
 });

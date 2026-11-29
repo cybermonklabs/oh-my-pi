@@ -420,6 +420,7 @@ async function syncAllSessionsLocked(
 			result.stats.length +
 			result.userStats.length +
 			result.userLinks.length +
+			result.messageErrors.length +
 			result.toolCalls.length +
 			result.toolResults.length +
 			spotlightRowCount(result.spotlight);

@@ -286,6 +286,35 @@ describe("AgentSession waits for its storage's append admission", () => {
 	);
 
 	it(
+		"hands each tool result back at once, with nothing to await, on a storage that never makes turns wait",
+		async () => {
+			// If this regresses, every tool result on file or in-memory session storage, which never makes turns
+			// wait on queued appends, takes extra promise hops before the agent loop appends it.
+			const plain = startSession(new MemorySessionStorage());
+			const afterToolCall = plain.session.agent.afterToolCall;
+			const returned: unknown[] = [];
+			plain.session.agent.afterToolCall = (ctx, signal) => {
+				const result = afterToolCall?.(ctx, signal);
+				returned.push(result);
+				return result;
+			};
+			await plain.session.prompt("read the fixture");
+			await plain.session.waitForIdle();
+
+			expect({
+				afterToolCalls: returned.length,
+				promises: returned.filter(result => result instanceof Promise).length,
+				saved: savedToolResults(plain.sessionManager),
+			}).toEqual({
+				afterToolCalls: 1,
+				promises: 0,
+				saved: [{ content: TOOL_OUTPUT, isError: false }],
+			});
+		},
+		CASE_TIMEOUT_MS,
+	);
+
+	it(
 		"ends the admission wait when the turn is aborted",
 		async () => {
 			// If this regresses, pressing Esc while the SQL store is behind leaves the turn stuck until the

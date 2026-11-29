@@ -90,8 +90,11 @@ function toolResult(id: string, parentId: string): object {
 	};
 }
 
-/** The marker coding-agent's `discardEntryDurably()` appends under a failed turn's parent; the turn stays in the file. */
-function discard(id: string, parentId: string, discardedEntryId: string): object {
+/**
+ * The marker coding-agent's `discardEntryDurably()` appends under a failed turn's parent; the turn stays in the file.
+ * `errorMessage` is the final error a retry cap set on the discarded turn after the session wrote it.
+ */
+function discard(id: string, parentId: string, discardedEntryId: string, errorMessage?: string): object {
 	return {
 		type: "branch_summary",
 		id,
@@ -99,7 +102,11 @@ function discard(id: string, parentId: string, discardedEntryId: string): object
 		timestamp,
 		fromId: parentId,
 		summary: "",
-		details: { kind: "discarded-entry-branch", discardedEntryId },
+		details: {
+			kind: "discarded-entry-branch",
+			discardedEntryId,
+			...(errorMessage === undefined ? {} : { errorMessage }),
+		},
 	};
 }
 
@@ -142,6 +149,14 @@ function credits(): Record<string, { model: string | null; provider: string | nu
 		"SELECT entry_id, model, provider FROM user_messages ORDER BY entry_id",
 	);
 	return Object.fromEntries(rows.map(row => [row.entry_id, { model: row.model, provider: row.provider }]));
+}
+
+/** The stored error of each request row. */
+function errors(): Record<string, string | null> {
+	const rows = selectRows<{ entry_id: string; error_message: string | null }>(
+		"SELECT entry_id, error_message FROM messages ORDER BY entry_id",
+	);
+	return Object.fromEntries(rows.map(row => [row.entry_id, row.error_message]));
 }
 
 /**
@@ -397,5 +412,37 @@ describe("user message reply links", () => {
 		await syncAllSessions({ workers: 1 });
 		expect(credits()).toEqual({ u1: retry });
 		expect(models("messages")).toEqual({ a1: failed.model, a2: retry.model });
+	}, 30_000);
+});
+
+describe("discarded turn errors", () => {
+	// If this regresses, `omp stats` shows a reply that hit the empty-stop retry cap as a successful request: the session
+	// wrote the reply before the cap set its error, and only the discard marker records that error.
+	it("stores the final error that a discard marker records on the request row of the discarded reply", async () => {
+		const capped = "Assistant returned empty stop after retry cap";
+		// One sync reads each reply and its marker. The first discard is an ordinary retry and records no error.
+		await writeSession("whole", [
+			user("u1", null),
+			assistant("a1", "u1"),
+			discard("m1", "u1", "a1"),
+			assistant("a2", "m1"),
+			discard("m2", "m1", "a2", capped),
+		]);
+		// A later tail sync reads the marker of a reply whose row an earlier sync stored.
+		const tail = await writeSession("tail", [user("u3", null), assistant("a3", "u3")]);
+		const earlier = await writeSession("earlier", [
+			user("u4", null),
+			assistant("a4", "u4"),
+			discard("m4", "u4", "a4", capped),
+		]);
+		await syncAllSessions({ workers: 1 });
+
+		// A stats reader before reply versions synced past this marker and ignored it.
+		(await initDb()).run("UPDATE messages SET error_message = NULL WHERE entry_id = 'a4'");
+		writeEarlierCursor(earlier, {});
+		await fs.appendFile(tail, lines([discard("m3", "u3", "a3", capped)]));
+		await syncAllSessions({ workers: 1 });
+
+		expect(errors()).toEqual({ a1: null, a2: capped, a3: capped, a4: capped });
 	}, 30_000);
 });

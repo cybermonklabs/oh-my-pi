@@ -130,7 +130,6 @@
 - Persisting an entry that the write rebuilds (one holding `jsonlEvents`) reads each field once, so a getter is called once and the line holds its first answer, not a second one
 - Resuming a session written before entry ids keeps each compaction's first kept entry, so the full transcript view shows every compaction instead of hiding one behind the next
 - Resuming a transcript of 8 MiB or more that another process replaced mid-open adopts the replacement's working directory, falling back to the launch directory when that directory is gone
-- Resuming a session whose entries record an image under `image_url` gives the image back instead of its stored reference
 - The session picker shows one body's title and first prompt for a session another process rewrites while it is listed, and keeps a first prompt found before a read error instead of listing the session as empty
 - A fork reports its history as rewritten when the fork stripped stale provider replay data, so a reader following the session sees the fork's entries rather than the source's
 - RPC mode: an event frame over 1 MiB that is shrunk to fit now keeps a tool call argument named `__proto__` instead of dropping it
@@ -353,7 +352,6 @@
 - Rebuilding the context after a compaction, a branch move or a model change no longer fails when an older message's image cannot be written to a full disk as the message leaves memory; that message still leaves memory, its image kept with its body
 - A session holding an entry nested more than about 25,000 levels deep (a tool's `details`, say) resumes again instead of failing with `Maximum call stack size exceeded`, and such an entry leaves memory once it is older than the latest compaction, as other entries do
 - A session holding an entry nested more than about 25,000 levels deep (with `secrets.maskSessionStore` on too) is written and rewritten instead of every write failing with `Maximum call stack size exceeded`
-- A session whose entries carry a `runtime` nested more than about 25,000 levels deep resumes instead of failing with `Maximum call stack size exceeded`
 - An entry nested more than 10,000 levels deep that holds a bigint (an extension hook can put one in an entry) is written with the bigint as its decimal string, as a shallower entry is, instead of every write of the session failing with `JSON.stringify cannot serialize BigInt`
 - An entry nested more than about 18,000 levels deep that holds an image keeps the image in the blob store when it leaves memory, as a shallower entry does, instead of inline in the body omp keeps for it, the same entry no longer stored one way on the main thread and the other on a worker
 - Writing and resuming a session with entries nested more than 1,000 levels deep is much faster

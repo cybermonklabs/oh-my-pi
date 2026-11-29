@@ -27,6 +27,7 @@ import type {
 	AgentType,
 	DailyActivityPoint,
 	FrustrationCounts,
+	MessageErrorUpdate,
 	MessageStats,
 	MessageStatsInput,
 	ToolCallStats,
@@ -1097,6 +1098,7 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 		// Remove replaced rows before choosing new fork owners, then write each table once per batch.
 		changes +=
 			insertMessageStats(parsedRows(writes, result => result.stats)) +
+			updateMessageErrors(parsedRows(writes, result => result.messageErrors)) +
 			insertUserMessageStats(parsedRows(writes, result => result.userStats)) +
 			updateUserMessageLinks(parsedRows(writes, result => result.userLinks)) +
 			insertToolCalls(parsedRows(writes, result => result.toolCalls)) +
@@ -1238,6 +1240,32 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 		}
 		return writer.finish();
 	});
+}
+
+/**
+ * Write the final error that a discard marker records to the request row of
+ * the discarded message. The session wrote that message before a retry cap set
+ * the error, so the row stored from the message's own entry does not carry it.
+ *
+ * Returns the number of rows actually updated.
+ */
+export function updateMessageErrors(updates: Iterable<MessageErrorUpdate>): number {
+	if (!db) return 0;
+
+	const stmt = db.query(`
+		UPDATE messages
+		   SET error_message = ?
+		 WHERE session_file = ? AND entry_id = ? AND error_message IS NOT ?
+	`);
+
+	let updated = 0;
+	atomically(db, () => {
+		for (const row of updates) {
+			const result = stmt.run(row.errorMessage, row.sessionFile, row.entryId, row.errorMessage);
+			if (result.changes > 0) updated++;
+		}
+	});
+	return updated;
 }
 
 /**

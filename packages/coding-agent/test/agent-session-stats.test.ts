@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, ToolResultMessage, Usage, UserMessage } from "@oh-my-pi/pi-ai";
+import { redactSensitiveCredentials, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -44,7 +45,11 @@ describe("AgentSession session stats", () => {
 			},
 			{ sessionId: manager.getSessionId(), parentId: manager.getLeafId() },
 		);
-	const createStatsSession = (manager: SessionManager, target: Model): AgentSession =>
+	const createStatsSession = (
+		manager: SessionManager,
+		target: Model,
+		options: { settings?: Settings; registry?: ModelRegistry } = {},
+	): AgentSession =>
 		new AgentSession({
 			agent: new Agent({
 				initialState: {
@@ -55,8 +60,8 @@ describe("AgentSession session stats", () => {
 				},
 			}),
 			sessionManager: manager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
+			settings: options.settings ?? Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry: options.registry ?? modelRegistry,
 		});
 
 	// Opening the SQLite credential store and loading the model catalog have no bound of their own; a loaded runner
@@ -350,13 +355,23 @@ describe("AgentSession session stats", () => {
 			timestamp,
 		});
 		// A stored anchor is on the session branch; a live one is only in the agent's messages.
-		const anchoredSession = (target: Model, messages: Message[], anchor: "stored" | "live"): AgentSession => {
+		const anchoredSession = (
+			target: Model,
+			messages: Message[],
+			anchor: "stored" | "live",
+			options?: Parameters<typeof createStatsSession>[2],
+		): AgentSession => {
 			const manager = SessionManager.inMemory();
 			if (anchor === "stored") for (const message of messages) manager.appendMessage(message);
-			const created = createStatsSession(manager, target);
+			const created = createStatsSession(manager, target, options);
 			if (anchor === "live") created.agent.replaceMessages(messages);
 			return created;
 		};
+		// The answer of `anchor` without its thinking, as a request that unbinds its reasoning sends it.
+		const withoutThinking = (anchor: AssistantMessage): AssistantMessage => ({
+			...anchor,
+			content: anchor.content.filter(block => block.type !== "thinking"),
+		});
 
 		type Row = [
 			name: string,
@@ -429,53 +444,66 @@ describe("AgentSession session stats", () => {
 			);
 		});
 
-		// The request sanitizer drops a tool call whose id the target cannot replay (an empty one here) and keeps the
-		// rest of the turn, so that call's arguments reach no request, whatever their size. Each meter disposes its own
-		// session before the next creates one, so the test allows three disposals (3 × `SESSION_DISPOSE_TIMEOUT_MS`).
-		it("charges nothing for a malformed tool call that the replay drops from the answer", async () => {
-			// The meter for an answer of short text, and a call with an empty id and `rejectedArguments` when given.
-			const meter = async (rejectedArguments?: string): Promise<number | undefined> => {
-				const content: AssistantMessage["content"] = [{ type: "text", text: "Writing the plan." }];
-				if (rejectedArguments !== undefined) {
-					content.push({
-						type: "toolCall",
-						id: "",
-						name: "write",
-						arguments: { path: "plan.md", content: rejectedArguments },
-					});
-				}
-				const created = anchoredSession(claudeApi, [ask, turn(claudeApi, content, "toolUse")], "stored");
-				try {
-					return created.getContextUsage()?.tokens;
-				} finally {
-					await created.dispose();
-				}
-			};
+		// The transcript can hold a copy of the branch entry (a rebuild can return copies), which the anchor then
+		// matches by timestamp. The next request sends the transcript's copy, so the answer is counted from it.
+		it("counts the transcript's copy of an anchor that the branch entry matches by timestamp", () => {
+			const stored = turn(
+				claudeApi,
+				[{ type: "text", text: "Move the table, then backfill its rows in batches. ".repeat(100) }],
+				"stop",
+			);
+			const transcribed: AssistantMessage = { ...stored, content: [{ type: "text", text: "Move the table." }] };
+			session = anchoredSession(claudeApi, [ask, stored], "stored");
+			session.agent.replaceMessages([ask, transcribed]);
 
-			const smallCall = await meter("x");
-			// About 2,000 tokens of arguments, under the turn's 3,000-token output, so the output cap cannot hide them.
-			expect(await meter("x".repeat(8_000))).toBe(smallCall);
-			// The call itself charges nothing either: the turn meters as its text alone.
-			expect(smallCall).toBe(await meter());
-		}, 60_000);
+			expect(session.getContextUsage()?.tokens).toBe(10_000 + session.agent.tokenizer.countMessage(transcribed));
+		});
+
+		// The request sanitizer drops a tool call whose id the target cannot replay (an empty one here) and keeps the
+		// rest of the turn, so that call's arguments reach no request, whatever their size: the turn meters as its text
+		// alone. About 2,000 tokens of arguments stay under the turn's 3,000-token output, so the cap cannot hide them.
+		it("charges nothing for a malformed tool call that the replay drops from the answer", () => {
+			const text = { type: "text", text: "Writing the plan." } as const;
+			const call = {
+				type: "toolCall",
+				id: "",
+				name: "write",
+				arguments: { path: "plan.md", content: "x".repeat(8_000) },
+			} as const;
+			session = anchoredSession(claudeApi, [ask, turn(claudeApi, [text, call], "toolUse")], "stored");
+
+			expect(session.getContextUsage()?.tokens).toBe(
+				10_000 + session.agent.tokenizer.countMessage(turn(claudeApi, [text], "toolUse")),
+			);
+		});
 
 		// Anthropic requires a native server tool's call and result replayed unchanged, and no other provider reads
-		// them, so a session that moved from the Claude API to Bedrock is sent a Claude API answer's text alone.
-		it.each<[name: string, target: Model, answerTokens: (searchTokens: number, visibleTokens: number) => number]>([
+		// them, so a session that moved from the Claude API to Bedrock is sent a Claude API answer's text alone. The
+		// turn's `usage.output` counts only what the model wrote, not the result the server inserted, so the output
+		// cap leaves the result out: the Claude API answer reports 300 output tokens, less than the result's size.
+		it.each<
+			[
+				name: string,
+				target: Model,
+				output: number,
+				answerTokens: (searchTokens: number, visibleTokens: number) => number,
+			]
+		>([
 			[
 				"counts a native web search in a Claude API answer that the Claude API replays",
 				claudeApi,
+				300,
 				(searchTokens, visibleTokens) => searchTokens + visibleTokens,
 			],
 			[
 				"counts no native web search in a Claude API answer that Bedrock replays",
 				bedrock,
+				3_000,
 				(_searchTokens, visibleTokens) => visibleTokens,
 			],
-		])("%s", (_name, target, answerTokens) => {
-			// The search's call and its ~2,500-token result, under the turn's 3,000-token output, so the output cap
-			// cannot hide them.
-			const answer = turn(
+		])("%s", (_name, target, output, answerTokens) => {
+			// The search's call and its ~2,500-token result.
+			const searchTurn = turn(
 				claudeApi,
 				[
 					{
@@ -506,14 +534,123 @@ describe("AgentSession session stats", () => {
 				],
 				"stop",
 			);
+			const answer = { ...searchTurn, usage: { ...searchTurn.usage, output, totalTokens: 10_000 + output } };
 			session = anchoredSession(target, [ask, answer], "stored");
 
 			const tokenizer = session.agent.tokenizer;
-			// The floor count leaves the server-tool blocks out, so it is the answer's text alone.
+			// The floor count leaves the server-tool blocks out, so it is the answer's text alone; measure the
+			// search blocks under the producing model's tokenizer (Bedrock's drops foreign server-tool blocks).
 			const visibleTokens = tokenizer.countMessage(answer, { excludeEncryptedReasoning: true });
-			const searchTokens = tokenizer.countMessage(answer) - visibleTokens;
+			const searchTokens = new Tokenizer(claudeApi).countMessage(answer) - visibleTokens;
 			expect(searchTokens).toBeGreaterThan(2_000);
 			expect(session.getContextUsage()?.tokens).toBe(10_000 + answerTokens(searchTokens, visibleTokens));
+		});
+
+		// On a prefix-bound target (Claude Opus 5.5 on the Claude API), a turn's thinking is bound to the history before
+		// it. A later rewrite of that history (a pruned tool result here) unbinds it, and the next request drops it; a
+		// rewrite before the turn was written leaves it bound.
+		it.each<[name: string, prunedAt: number, keepsThinking: boolean]>([
+			["counts no thinking that a later rewrite of the history before its turn unbinds", 10, false],
+			["counts the reasoning of a turn written after the history before it was rewritten", 3, true],
+		])("%s", (_name, prunedAt, keepsThinking) => {
+			expect(claudeApi.thinking?.prefixBinding).toBe(true);
+			const earlier = turn(
+				claudeApi,
+				[{ type: "toolCall", id: "call-0", name: "read", arguments: { path: "b.ts" } }],
+				"toolUse",
+			);
+			const pruned: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: "call-0",
+				toolName: "read",
+				content: [{ type: "text", text: "[pruned]" }],
+				isError: false,
+				prunedAt,
+				timestamp: 3,
+			};
+			const anchor = turn(claudeApi, toolCallTurn, "stop", 4);
+			const result: ToolResultMessage = { ...readResult, timestamp: 5 };
+			session = anchoredSession(claudeApi, [ask, earlier, pruned, anchor, result], "stored");
+
+			const tokenizer = session.agent.tokenizer;
+			const answerTokens = keepsThinking ? 3_000 : tokenizer.countMessage(withoutThinking(anchor));
+			expect(session.getContextUsage()?.tokens).toBe(10_000 + answerTokens + tokenizer.countMessage(result));
+		});
+
+		// A signing Anthropic target binds a turn's thinking to the credential that wrote it: when the session moves to
+		// another account (an explicit pin here), the next request drops that thinking.
+		it.each<[name: string, account: "writer" | "other", keepsThinking: boolean]>([
+			["counts no thinking that another account than the session's wrote", "other", false],
+			["counts the reasoning of a turn that the session's account wrote", "writer", true],
+		])("%s", async (_name, account, keepsThinking) => {
+			const storage = await AuthStorage.create(":memory:");
+			// An environment key makes `suppressesOAuth` hold, and `oauth.accounts` then lists no account, so the
+			// figure would read no credential: run without one.
+			const envKeys = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
+			const savedEnv = envKeys.map(key => [key, process.env[key]] as const);
+			for (const key of envKeys) delete process.env[key];
+			try {
+				for (const name of ["writer", "other"]) {
+					await storage.credentials.upsert("anthropic", {
+						type: "oauth",
+						access: `access-${name}`,
+						refresh: `refresh-${name}`,
+						expires: Date.now() + 60_000,
+						accountId: `account-${name}`,
+						email: `${name}@example.com`,
+					});
+				}
+				const accounts = storage.oauth.accounts("anthropic");
+				const credentialId = (name: string): number => {
+					const found = accounts.find(candidate => candidate.accountId === `account-${name}`);
+					if (!found) throw new Error(`Expected the ${name} account`);
+					return found.credentialId;
+				};
+				const anchor: AssistantMessage = {
+					...turn(claudeApi, toolCallTurn, "stop"),
+					credentialId: credentialId("writer"),
+				};
+				session = anchoredSession(claudeApi, [ask, anchor, readResult], "stored", {
+					registry: new ModelRegistry(storage),
+				});
+				// The session's requests resolve their credential under its provider session id.
+				const sessionId = session.agent.sessionId;
+				if (!sessionId) throw new Error("Expected a provider session id");
+				expect(storage.sessions.pin("anthropic", sessionId, credentialId(account))).toBe(true);
+
+				const tokenizer = session.agent.tokenizer;
+				const answerTokens = keepsThinking ? 3_000 : tokenizer.countMessage(withoutThinking(anchor));
+				expect(session.getContextUsage()?.tokens).toBe(10_000 + answerTokens + tokenizer.countMessage(readResult));
+			} finally {
+				for (const [key, value] of savedEnv) {
+					if (value === undefined) delete process.env[key];
+					else process.env[key] = value;
+				}
+				// The session reads this store, so it is disposed before the store closes.
+				await session?.dispose();
+				session = undefined;
+				storage.close();
+			}
+		});
+
+		// With `secrets.enabled`, the session's requests redact credential-shaped tokens, so the next request sends the
+		// answer with each such token replaced by a short marker.
+		it.each<[name: string, secrets: boolean]>([
+			["counts an answer with the credential-shaped tokens that the session's requests redact", true],
+			["counts an answer as written when the session's requests redact nothing", false],
+		])("%s", (_name, secrets) => {
+			const token = `ghp_${"Ab1".repeat(12)}`;
+			const text = `Export GITHUB_TOKEN=${token}, then rerun the release. `.repeat(20);
+			const answer = turn(claudeApi, [{ type: "text", text }], "stop");
+			session = anchoredSession(claudeApi, [ask, answer], "stored", {
+				settings: Settings.isolated({ "compaction.enabled": false, "secrets.enabled": secrets }),
+			});
+
+			const sent = secrets ? withCredentialRedaction(true, () => redactSensitiveCredentials(text)) : text;
+			expect(sent !== text).toBe(secrets);
+			expect(session.getContextUsage()?.tokens).toBe(
+				10_000 + session.agent.tokenizer.countMessage({ ...answer, content: [{ type: "text", text: sent }] }),
+			);
 		});
 	});
 

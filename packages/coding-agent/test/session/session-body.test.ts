@@ -167,6 +167,9 @@ function holdCompression(): Held {
 /** A rewrite's body of five chunks: four full ones, then the newline. */
 const FIVE_CHUNKS = [`${"x".repeat(4 * LINE_STREAM_CHUNK)}\n`];
 
+/** A rewrite's body of two chunks: a full one, then the newline. */
+const TWO_CHUNKS = [`${"x".repeat(LINE_STREAM_CHUNK)}\n`];
+
 /**
  * Make `backend`'s streamed write take each chunk as it comes, with no I/O
  * between them, until `vi.restoreAllMocks()`: the chunks it has taken, and
@@ -457,6 +460,83 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 				stored: "previous body\n",
 				size: Buffer.byteLength("previous body\n"),
 			});
+		},
+	);
+
+	/**
+	 * An atomic rewrite of {@link TWO_CHUNKS} over a body the store holds, whose
+	 * commit guard fails once the backend has taken the first chunk of its
+	 * stream, as a seal or a superseding rewrite fails it: how the rewrite
+	 * settles, and what the store then holds.
+	 */
+	async function rewriteGuardFailsMidStream() {
+		const target = "/sessions/superseded.jsonl";
+		const previous = "previous body\n";
+		const backend = new StreamingMemoryBackend();
+		let allowed = true;
+		const writeFullStream = backend.writeFullStream.bind(backend);
+		vi.spyOn(backend, "writeFullStream").mockImplementation(async (file, chunks, byteLength) => {
+			async function* guardFailsAfterFirstChunk(): AsyncGenerator<Uint8Array> {
+				for await (const chunk of chunks) {
+					yield chunk;
+					// Another writer takes the session over while the backend reads the stream.
+					allowed = false;
+				}
+			}
+			await writeFullStream(file, guardFailsAfterFirstChunk(), byteLength);
+		});
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		await storage.writeText(target, previous);
+		const outcome = await storage.writeLinesAtomic(target, TWO_CHUNKS, { commitGuard: () => allowed }).then(
+			() => "resolved",
+			(err: unknown) => `rejected: ${String(err)}`,
+		);
+		return {
+			outcome,
+			guardFailed: !allowed,
+			// Compared whole here, so a failure does not print a megabyte.
+			storedIsPrevious: backend.sessions.get(target) === previous,
+			streamed: backend.streamedBytes,
+			size: storage.statSync(target).size,
+		};
+	}
+
+	const previousKept = {
+		outcome: "resolved",
+		guardFailed: true,
+		storedIsPrevious: true,
+		streamed: [],
+		size: Buffer.byteLength("previous body\n"),
+	};
+
+	// If this regresses, a session sealed or taken over while a large rewrite streams to an SDK store gets the
+	// rewrite's stale body anyway, and keeps it when no later write replaces it.
+	it.skipIf(process.getuid === undefined)(
+		"stores nothing when an atomic rewrite's commit guard fails while the backend reads its spooled body",
+		async () => {
+			await useTmpDir("omp-spool-guard-mid-stream-");
+			expect(await rewriteGuardFailsMidStream()).toEqual(previousKept);
+		},
+	);
+
+	it("stores nothing when an atomic rewrite's commit guard fails while the backend reads its body kept in memory without an account id", async () => {
+		withoutAccountId();
+		expect(await rewriteGuardFailsMidStream()).toEqual(previousKept);
+	});
+
+	it.skipIf(process.getuid === undefined)(
+		"stores nothing when an atomic rewrite's commit guard fails while the backend reads lines streamed past a failed spool, and logs no error",
+		async () => {
+			const tmp = await useTmpDir("omp-spool-full-guard-mid-stream-");
+			vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const error = vi.spyOn(logger, "error").mockImplementation(() => {});
+			const disk = fillDiskUnder(tmp);
+			expect({
+				...(await rewriteGuardFailsMidStream()),
+				refused: disk.refused(),
+				errors: error.mock.calls,
+			}).toEqual({ ...previousKept, refused: 1, errors: [] });
 		},
 	);
 

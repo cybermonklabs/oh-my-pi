@@ -40,8 +40,7 @@ export interface ColdKind {
 	/**
 	 * A `custom` type of the core that goes cold with every value but the tree
 	 * fields, `customType` and a small `runtime` read back from the store
-	 * however small. The `runtime` is one object per build (the load's
-	 * interner), so keeping it costs nothing, and `/session` reads it of every
+	 * however small. The `runtime` stays because `/session` reads it of every
 	 * entry.
 	 */
 	readonly coreCustom: boolean;

@@ -67,9 +67,12 @@ export interface SessionStorageBackend {
 	/**
 	 * {@link writeFull} of the UTF-8 bytes `chunks` yields, `byteLength` in all,
 	 * without holding them whole; the same size check, and the content replaced
-	 * all at once. A stream that fails, or ends short, replaces nothing.
-	 * Optional: without it the storage passes one string to {@link writeFull}
-	 * and keeps no spool for a rewrite.
+	 * all at once. Read the stream until it reports done before committing,
+	 * also once `byteLength` bytes have come: the storage checks a guarded
+	 * rewrite's commit guard again at that end, and fails the stream when the
+	 * guard no longer passes. A stream that fails or yields a different byte
+	 * count replaces nothing. Optional: without it the storage passes one
+	 * string to {@link writeFull} and keeps no spool for a rewrite.
 	 */
 	writeFullStream?(
 		path: string,
@@ -896,22 +899,25 @@ export class IndexedSessionStorage implements SessionStorage {
 			const mtimeMs = this.#allocMtimeMs();
 			this.#setIndex(path, ready.byteLength, mtimeMs, ready.title ?? null);
 			this.#pushFrame(path, { mtimeMs, previous });
+			// Set when the commit guard refuses the publish, which then writes nothing.
+			let refused = false;
+			const mayPublish =
+				commitGuard &&
+				(() => {
+					if (commitGuard()) return true;
+					// Do not restore over a newer optimistic entry.
+					const current = this.#index.get(path);
+					if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
+					this.#abandonFrame(path, mtimeMs);
+					refused = true;
+					return false;
+				});
 			try {
 				await this.#enqueuePath(
 					path,
 					async () => {
-						// Final guard immediately before the backend actually publishes.
-						// If a concurrent writer has advanced the index past our
-						// optimistic entry, leave that newer state alone; otherwise
-						// restore the pre-write snapshot so readers do not observe a
-						// body we never wrote.
-						if (commitGuard && !commitGuard()) {
-							const current = this.#index.get(path);
-							if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
-							this.#abandonFrame(path, mtimeMs);
-							return false;
-						}
-						await ready.publish(mtimeMs, options?.expectedSize);
+						await ready.publish(mtimeMs, options?.expectedSize, mayPublish);
+						if (refused) return false;
 					},
 					{ trackDrain: false },
 				);

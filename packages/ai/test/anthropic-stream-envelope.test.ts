@@ -134,6 +134,29 @@ function createRawSseRequest(frames: string[]): { asResponse(): Promise<Response
 	};
 }
 
+/** A 200 SSE response that streams `frames`, with extra response `headers`. */
+function sseResponse(frames: string[], headers: Record<string, string> = {}): Response {
+	return new Response(frames.join(""), {
+		status: 200,
+		headers: { "content-type": "text/event-stream", "request-id": "req_scripted", ...headers },
+	});
+}
+
+/**
+ * A `fetch` for the provider's client that answers request n with
+ * `responses[n]` (the last one repeats) and counts the requests.
+ */
+function scriptedSseFetch(responses: ReadonlyArray<() => Response>): {
+	fetch: () => Promise<Response>;
+	requests: () => number;
+} {
+	let requests = 0;
+	return {
+		fetch: async () => responses[Math.min(requests++, responses.length - 1)](),
+		requests: () => requests,
+	};
+}
+
 function createNeverClosingRawSseRequest(frames: string[]): { asResponse(): Promise<Response> } {
 	return {
 		async asResponse() {
@@ -1904,6 +1927,184 @@ describe("anthropic stream envelope handling", () => {
 		expect(result.errorMessage).toBe("Anthropic stream error (api_error): invalid response");
 		expect(AIError.isStreamEnvelopeErrorText(result.errorMessage ?? "")).toBe(false);
 		expect(AIError.retriable(AIError.classifyMessage(result))).toBe(false);
+	});
+
+	it("does not resend a request whose gateway web search already ran", async () => {
+		// The Umans gateway runs `web_search` itself and streams the call and its
+		// result as blocks the turn leaves out. They show the caller nothing, but the
+		// search ran: a resend after a cut stream or an overload runs and bills it
+		// again, up to the provider retry budget.
+		const searched = [
+			sseFrame("message_start", createTextSuccessEvents("unused")[0]),
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 0,
+				content_block: { type: "server_tool_use", id: "srv_1", name: "web_search", input: { query: "5+54" } },
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 0 }),
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 1,
+				content_block: { type: "web_search_tool_result", tool_use_id: "srv_1", content: [] },
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 1 }),
+		];
+		for (const ending of [
+			[sseFrame("error", { type: "error", error: { type: "overloaded_error", message: "Overloaded" } })],
+			// The stream ends before `message_stop`.
+			[],
+		]) {
+			const scripted = scriptedSseFetch([
+				() => sseResponse([...searched, ...ending]),
+				() => sseResponse(createTextSuccessSseFrames("recovered")),
+			]);
+
+			const result = await streamAnthropic(umansModel, context, {
+				apiKey: "sk-ant-test",
+				headers: { "X-Umans-Websearch-Provider": "exa" },
+				fetch: scripted.fetch,
+				providerRetryWait: async () => {},
+			}).result();
+
+			expect(scripted.requests()).toBe(1);
+			expect(result.stopReason).toBe("error");
+		}
+	});
+
+	it("does not resend a request whose server tool ran, even when the turn cannot keep its blocks", async () => {
+		// The turn keeps only web-search and tool-search server-tool blocks. A code
+		// execution's or MCP server tool's call and result stay out of it and show
+		// the caller nothing, but the command ran: a resend after an overload or a
+		// cut stream runs it again, up to the provider retry budget.
+		const opened = sseFrame("message_start", createTextSuccessEvents("unused")[0]);
+		const codeCall = [
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 0,
+				content_block: { type: "server_tool_use", id: "srvtoolu_code", name: "bash_code_execution", input: {} },
+			}),
+			sseFrame("content_block_delta", {
+				type: "content_block_delta",
+				index: 0,
+				delta: { type: "input_json_delta", partial_json: '{"command":"printf ok"}' },
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 0 }),
+		];
+		const codeResult = [
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 1,
+				content_block: {
+					type: "bash_code_execution_tool_result",
+					tool_use_id: "srvtoolu_code",
+					content: { type: "bash_code_execution_result", stdout: "ok", stderr: "", return_code: 0, content: [] },
+				},
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 1 }),
+		];
+		const mcpCall = [
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 0,
+				content_block: { type: "mcp_tool_use", id: "mcptoolu_1", name: "search", server_name: "docs", input: {} },
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 0 }),
+		];
+		const overload = sseFrame("error", { type: "error", error: { type: "overloaded_error", message: "Overloaded" } });
+		for (const frames of [
+			[opened, ...codeCall, overload],
+			[opened, ...mcpCall, overload],
+			// The stream ends before `message_stop`.
+			[opened, ...codeCall, ...codeResult],
+		]) {
+			const scripted = scriptedSseFetch([
+				() => sseResponse(frames),
+				() => sseResponse(createTextSuccessSseFrames("recovered")),
+			]);
+
+			const result = await streamAnthropic(model, context, {
+				apiKey: "sk-ant-test",
+				fetch: scripted.fetch,
+				providerRetryWait: async () => {},
+			}).result();
+
+			expect(scripted.requests()).toBe(1);
+			expect(result.stopReason).toBe("error");
+		}
+	});
+
+	it("keeps the 529 and its retry headers for an overload inside the message before any output", async () => {
+		// An overload frame after `message_start` ends a message that showed the
+		// caller nothing, so it is the same refusal as an HTTP 529: the resend waits
+		// the 200 response's `retry-after-ms`, and a wait over the cap surfaces the
+		// 529 at once. As a stream cut without the headers, it waited the generic
+		// backoff and was resent past the cap.
+		const opened = sseFrame("message_start", createTextSuccessEvents("unused")[0]);
+		const ignoredBlock = sseFrame("content_block_start", {
+			type: "content_block_start",
+			index: 0,
+			content_block: { type: "future_block" },
+		});
+		const overloadFrame = sseFrame("error", {
+			type: "error",
+			error: { type: "overloaded_error", message: "Overloaded" },
+		});
+		for (const preamble of [[opened], [opened, ignoredBlock]]) {
+			const scripted = scriptedSseFetch([
+				() => sseResponse([...preamble, overloadFrame], { "retry-after-ms": "4321" }),
+				() => sseResponse(createTextSuccessSseFrames("recovered")),
+			]);
+			const waits: number[] = [];
+			const result = await streamAnthropic(model, context, {
+				apiKey: "sk-ant-test",
+				fetch: scripted.fetch,
+				providerRetryWait: async delayMs => {
+					waits.push(delayMs);
+				},
+			}).result();
+
+			expect(result.stopReason).toBe("stop");
+			expect(scripted.requests()).toBe(2);
+			expect(waits).toEqual([4321]);
+		}
+
+		const overCap = scriptedSseFetch([() => sseResponse([opened, overloadFrame], { "retry-after-ms": "4321" })]);
+		const refused = await streamAnthropic(model, context, {
+			apiKey: "sk-ant-test",
+			fetch: overCap.fetch,
+			maxRetryDelayMs: 1_000,
+			providerRetryWait: async () => {},
+		}).result();
+
+		expect(overCap.requests()).toBe(1);
+		expect(refused.stopReason).toBe("error");
+		expect(refused.errorStatus).toBe(529);
+		expect(refused.errorRetryAfterMs).toBe(4321);
+		expect(refused.errorMessage).toBe("Anthropic stream error (overloaded_error): Overloaded");
+	});
+
+	it("reports an overload after committed text as a stream truncation, even when marked `x-should-retry: false`", async () => {
+		// Turn recovery continues a stream truncation from the text the caller
+		// already shows; a 529 ends the turn. `x-should-retry: false` refuses a
+		// resend of the request, which never happens after committed text, so it
+		// must not turn the cut stream into a 529.
+		const frames = createOpenMessageSseFrames("Here is the first half");
+		frames.push(sseFrame("error", { type: "error", error: { type: "overloaded_error", message: "Overloaded" } }));
+		const scripted = scriptedSseFetch([() => sseResponse(frames, { "x-should-retry": "false" })]);
+
+		const result = await streamAnthropic(model, context, {
+			apiKey: "sk-ant-test",
+			fetch: scripted.fetch,
+			providerRetryWait: async () => {},
+		}).result();
+
+		expect(scripted.requests()).toBe(1);
+		expect(result.stopReason).toBe("error");
+		const errorMessage = result.errorMessage ?? "";
+		expect(errorMessage).toContain("error frame received before message_stop (type=overloaded_error): Overloaded");
+		expect(AIError.isStreamEnvelopeTruncationText(errorMessage)).toBe(true);
+		expect(AIError.retriable(AIError.classifyMessage(result))).toBe(true);
+		expect(JSON.parse(JSON.stringify(result.content))).toEqual([{ type: "text", text: "Here is the first half" }]);
 	});
 
 	it("retries a stream cut before any stop_reason when no content streamed", async () => {

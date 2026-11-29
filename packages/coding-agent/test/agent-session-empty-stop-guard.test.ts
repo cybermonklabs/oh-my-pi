@@ -407,10 +407,11 @@ describe("AgentSession empty stop guard", () => {
 			.map(entry => entry.message as AgentMessage);
 		expect(emptyAssistantStops(journalMessages)).toHaveLength(4);
 		const lastJournalEntry = session.sessionManager.getEntries().at(-1);
+		// The cap sets its error on the last stop after the session recorded that stop, so the marker records the error.
 		expect(lastJournalEntry).toMatchObject({
 			type: "branch_summary",
 			summary: "",
-			details: { kind: "discarded-entry-branch" },
+			details: { kind: "discarded-entry-branch", errorMessage: expect.stringContaining("after retry cap") },
 		});
 	}, 15_000);
 

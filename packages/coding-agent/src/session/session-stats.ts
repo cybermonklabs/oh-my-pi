@@ -7,12 +7,18 @@ import {
 	type TranscriptUsageAnchor,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ProviderResponseMetadata, Usage } from "@oh-my-pi/pi-ai";
-import { isSurvivingAssistant, withoutUnreplayedBlocks } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	isSurvivingAssistant,
+	latestHistoryRewriteAt,
+	withCredentialRedaction,
+	withoutUnreplayedBlocks,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { type } from "@oh-my-pi/omptype";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 
 import type { ContextUsage } from "../extensibility/extensions/types";
+import { cfgSecretsEnabled } from "../secrets/settings";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
@@ -65,8 +71,9 @@ export interface ContextAnswerReader {
 	/** Counts what the request sends. */
 	tokenizer: Tokenizer;
 	/**
-	 * The request's model: its tool-name limits and API decide which tool calls,
-	 * native server-tool blocks and turns its replay keeps.
+	 * The request's model: its tool-name limits, API and thinking binding decide
+	 * which tool calls, native server-tool blocks, reasoning and turns its
+	 * replay keeps.
 	 */
 	model: Model | undefined;
 	/** A transcript message the request leaves out. */
@@ -99,14 +106,55 @@ function correctedPromptTokens(assistant: AssistantMessage): number {
 export const kRequestImagePlaceholder = Symbol("request-image-placeholder");
 
 /**
- * Whether the provider prompt `assistant` reports charged each image as `tokenizer` counts it: as the same
- * text in its place, or as pixels. Its usage cannot anchor a count under another image policy, such as after a
- * switch to a model that cannot read images or a change to `images.blockImages`. A snapshot written before the
- * policy was recorded is trusted.
+ * Whether `message` holds an image: in its content, a `!` run's terminal output, an `@file` mention or a
+ * snapcompact archive.
  */
-function sentImagesAsCounted(assistant: AssistantMessage, tokenizer: Tokenizer): boolean {
+function holdsImage(message: AgentMessage): boolean {
+	switch (message.role) {
+		case "user":
+		case "developer":
+		case "custom":
+		case "hookMessage":
+		case "toolResult":
+			return typeof message.content !== "string" && message.content.some(block => block.type === "image");
+		case "bashExecution":
+			return (message.images?.length ?? 0) > 0;
+		case "fileMention":
+			return message.files.some(file => file.image !== undefined);
+		case "compactionSummary":
+			return message.blocks
+				? message.blocks.some(block => block.type === "image")
+				: (message.images?.length ?? 0) > 0;
+		default:
+			return false;
+	}
+}
+
+/**
+ * Whether the provider prompt `assistant` reports, its reply to `messages` before `anchorIndex`, charged each
+ * image as `tokenizer` counts it: as the same text in its place, or as pixels. Its usage cannot anchor a count
+ * under another image policy, such as after a switch to a model that cannot read images or a change to
+ * `images.blockImages`. A snapshot saved before the policy was recorded may have charged pixels, so it anchors
+ * no count that puts text in place of an image that prompt carried.
+ */
+function sentImagesAsCounted(
+	assistant: AssistantMessage,
+	messages: readonly AgentMessage[],
+	anchorIndex: number,
+	tokenizer: Tokenizer,
+): boolean {
 	const recorded = assistant.contextSnapshot?.imagePlaceholder;
-	return recorded === undefined || (recorded ?? undefined) === tokenizer.imagePlaceholder;
+	if (recorded !== undefined) return (recorded ?? undefined) === tokenizer.imagePlaceholder;
+	if (tokenizer.imagePlaceholder === undefined) return true;
+	for (let index = 0; index < anchorIndex; index++) {
+		if (holdsImage(messages[index])) return false;
+	}
+	return true;
+}
+
+/** A native server tool's result: the server inserted it, so its turn's `usage.output` does not count it. */
+function isServerToolResult(block: AssistantMessage["content"][number]): boolean {
+	return block.type === "anthropicServerTool" && block.block.type !== "server_tool_use";
 }
 
 function isUsageWindowBoundary(entry: SessionEntry): boolean {
@@ -173,25 +221,67 @@ export class SessionStatsTracker {
 	 * request leaves the turn out (`reader.excludedMessage`) or its replay drops
 	 * the turn (`isSurvivingAssistant`: a turn cut off with neither text nor a
 	 * valid tool call), else the blocks the replay keeps
-	 * (`withoutUnreplayedBlocks`: no malformed tool call, and native server-tool
-	 * blocks only for the producing provider's Anthropic Messages model),
-	 * counted with `countLatestTurn` when no later assistant turn survives (an
-	 * Anthropic Messages replay keeps that turn's signatures) and with
-	 * `countMessage` otherwise. The count is capped at `usage.output` when the
-	 * provider reported an output, since an opaque reasoning payload is billed
-	 * at the reasoning's size, not its byte size.
+	 * ({@link #replayedAnswer}), counted with `countLatestTurn` when no later
+	 * assistant turn survives (an Anthropic Messages replay keeps that turn's
+	 * signatures) and with `countMessage` otherwise. The count of what the model
+	 * generated is capped at `usage.output` when the provider reported an
+	 * output; a native server tool's result is the server's, which
+	 * `usage.output` does not count, so it is counted in full.
 	 */
 	#answerTokens(anchor: UsageAnchor, messages: readonly AgentMessage[], reader: ContextAnswerReader): number {
 		const { tokenizer, model, excludedMessage } = reader;
-		if (messages[anchor.index] === excludedMessage || !isSurvivingAssistant(anchor.message, model)) return 0;
+		// The next request sends the transcript's turn, which the branch entry may match only by timestamp.
+		const message = messages[anchor.index];
+		if (message === excludedMessage || message.role !== "assistant" || !isSurvivingAssistant(message, model)) {
+			return 0;
+		}
 		const latestTurnIndex = messages.findLastIndex(
-			message => message !== excludedMessage && message.role === "assistant" && isSurvivingAssistant(message, model),
+			candidate =>
+				candidate !== excludedMessage && candidate.role === "assistant" && isSurvivingAssistant(candidate, model),
 		);
-		const replayed = withoutUnreplayedBlocks(anchor.message, model);
-		const answerTokens =
-			latestTurnIndex === anchor.index ? tokenizer.countLatestTurn(replayed) : tokenizer.countMessage(replayed);
-		const output = anchor.message.usage.output;
-		return output > 0 ? Math.min(output, answerTokens) : answerTokens;
+		const count = (turn: AssistantMessage): number =>
+			latestTurnIndex === anchor.index ? tokenizer.countLatestTurn(turn) : tokenizer.countMessage(turn);
+		const output = message.usage.output;
+		const capped = (tokens: number): number => (output > 0 ? Math.min(output, tokens) : tokens);
+		const replayed = this.#replayedAnswer(message, anchor.index, messages, model);
+		if (!replayed.content.some(isServerToolResult)) return capped(count(replayed));
+		const generated = replayed.content.filter(block => !isServerToolResult(block));
+		const results = replayed.content.filter(isServerToolResult);
+		return capped(count({ ...replayed, content: generated })) + count({ ...replayed, content: results });
+	}
+
+	/**
+	 * Assistant turn `message`, at `index` in the transcript `messages`, as
+	 * `model`'s request replays it (`withoutUnreplayedBlocks`): redacted when
+	 * the session's `secrets.enabled` redacts its requests, and with the
+	 * session's active OAuth credential for `model`'s provider (when any) and
+	 * the newest history rewrite before the turn. Because the credential comes
+	 * from `oauth.accounts` and the rewrite from the transcript, the count
+	 * keeps reasoning the request drops when the session has not used or pinned
+	 * an OAuth account for the provider, when the active credential is a stored
+	 * API key or environment key, when the request rotates credentials at send
+	 * time, or when a rewrite is stamped only on the request's copy of a
+	 * message.
+	 */
+	#replayedAnswer(
+		message: AssistantMessage,
+		index: number,
+		messages: readonly AgentMessage[],
+		model: Model | undefined,
+	): AssistantMessage {
+		const credentialId =
+			model && message.credentialId !== undefined
+				? this.#host.modelRegistry.authStorage.oauth
+						.accounts(model.provider, this.#host.agent.sessionId)
+						.find(account => account.active)?.credentialId
+				: undefined;
+		const request = {
+			credentialId,
+			historyRewrittenAt: latestHistoryRewriteAt(messages, index),
+		};
+		const replay = () => withoutUnreplayedBlocks(message, model, request);
+		const settings = this.#host.session.settings;
+		return settings ? withCredentialRedaction(cfgSecretsEnabled.get(settings), replay) : replay();
 	}
 
 	/**
@@ -212,7 +302,7 @@ export class SessionStatsTracker {
 		if (branchEntries.length === 0) {
 			if (pending) return undefined;
 			const live = findTranscriptUsageAnchor(activeMessages);
-			return live && sentImagesAsCounted(live.message, tokenizer) ? live : undefined;
+			return live && sentImagesAsCounted(live.message, activeMessages, live.index, tokenizer) ? live : undefined;
 		}
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
 		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
@@ -228,7 +318,7 @@ export class SessionStatsTracker {
 			}
 			const epoch = message.contextSnapshot?.compactionEpoch ?? 0;
 			const outranksPending = !pending || (index >= pending.cutoffCount && epoch >= pending.epoch);
-			return index !== -1 && outranksPending && sentImagesAsCounted(message, tokenizer)
+			return index !== -1 && outranksPending && sentImagesAsCounted(message, activeMessages, index, tokenizer)
 				? { message, index }
 				: undefined;
 		}
