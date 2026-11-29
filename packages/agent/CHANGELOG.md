@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the next compaction dropping turns the model still saw when an earlier compaction kept turns from before `/clear`
+
 ## [19.3.0] - 2026-11-28
 
 ### Added
