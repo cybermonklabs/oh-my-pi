@@ -1077,7 +1077,9 @@ describe("a worker that exits leaves only its subagents' records on main", () =>
 				afterExit: {
 					record: {
 						status: "parked",
-						mcpToolGrants: [{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number) }],
+						mcpToolGrants: [
+							{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number), issuer: expect.any(String) },
+						],
 					},
 					row: false,
 					view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] },
@@ -1153,7 +1155,9 @@ describe("a worker that exits leaves only its subagents' records on main", () =>
 				afterExit: {
 					record: {
 						status: "parked",
-						mcpToolGrants: [{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number) }],
+						mcpToolGrants: [
+							{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number), issuer: expect.any(String) },
+						],
 					},
 					view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] },
 				},

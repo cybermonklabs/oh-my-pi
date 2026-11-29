@@ -391,7 +391,9 @@ describe("per-session MCP tool views", () => {
 
 		expect({ afterClose, revived, afterLateCalls, stillCreditedToL, ownerAfterUntrackedCalls }).toEqual({
 			afterClose: {
-				handedOver: [[{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number) }]],
+				handedOver: [
+					[{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number), issuer: expect.any(String) }],
+				],
 				owner: [BETA_LOADED],
 				sibling: [],
 				S: { fromEmptySeed: [], fromOwner: [BETA_LOADED] },
@@ -449,6 +451,42 @@ describe("per-session MCP tool views", () => {
 		follow({ scope: "S", grants: closes[0] });
 		expect(loadedTools(manager.getTools("S"))).not.toContain(ALPHA_LOADED);
 		expect(loadedTools(manager.getTools("sibling"))).toContain(ALPHA_LOADED);
+	}, 30_000);
+
+	it("a manager takes back no grant another manager issued, though it names an entry of the same number", async () => {
+		// If this regresses, a session revived on a manager other than the one that closed its view sees a tool that
+		// only another session of that manager loaded.
+		// On manager A, S's call loads the tool into S's view alone; S's view then closes, and S's grant is kept.
+		await connect();
+		const issuing = manager;
+		const issuingDir = workDir;
+		cleanups.add(() => runEach([() => issuing.disconnectAll(), () => removeSyncWithRetries(issuingDir)]));
+		issuing.openToolScope("S");
+		await callAs(issuing, "S", LOADER_TOOL, "s-load");
+		const grants = issuing.closeToolScope("S");
+		expect(grants).toMatchObject([{ server: "alpha", tool: LOADED_TOOL }]);
+
+		// Manager B, made since, serves a server of the same name, and a sibling's call loads the tool of that name
+		// into the sibling's view alone: B's first scoped entry, as the one S was granted was A's.
+		await connect();
+		manager.openToolScope("sibling");
+		await callAs(manager, "sibling", LOADER_TOOL, "sibling-load");
+
+		// S's revive on B, given A's grant, sees none of it: the tool B serves is the sibling's alone.
+		manager.openToolScope("S", null);
+		manager.grantToolScope("S", grants);
+		expect(loadedTools(manager.getTools("S"))).not.toContain(ALPHA_LOADED);
+		expect(loadedTools(manager.getTools("sibling"))).toContain(ALPHA_LOADED);
+
+		// B ignored the grant for its issuer alone: B's own grant of that tool names the same server, tool, and entry,
+		// and B takes it back.
+		manager.openToolScope("probe", "sibling");
+		const [own] = manager.closeToolScope("probe");
+		const [foreign] = grants;
+		expect(own).toEqual({ ...foreign, issuer: expect.any(String) });
+		expect(own.issuer).not.toBe(foreign.issuer);
+		manager.grantToolScope("S", [own]);
+		expect(loadedTools(manager.getTools("S"))).toContain(ALPHA_LOADED);
 	}, 30_000);
 
 	it("a tools change queued at dispose fetches no tools for the closed view", async () => {
@@ -791,7 +829,9 @@ describe("an MCP tool scope's grants across a park", () => {
 			const inline = await parkAndRevive("Inline", "main", { sessionStorage: new MemorySessionStorage() });
 			const onWorker = await parkAndRevive("OnWorker", "worker");
 			const ownView = {
-				recordedGrants: [{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number) }],
+				recordedGrants: [
+					{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number), issuer: expect.any(String) },
+				],
 				revivedMcpTools: [
 					`mcp__alpha_${LOADED_TOOL}`,
 					`mcp__alpha_${LOADER_TOOL}`,
