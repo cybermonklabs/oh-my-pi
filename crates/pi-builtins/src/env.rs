@@ -1774,6 +1774,17 @@ mod tests {
 		assert_eq!((code, out.as_slice(), err.as_slice()), (0, &b"2\n"[..], &b""[..]));
 	}
 
+	/// Guard, not a red row: `env -i A=1 A=2 printenv A` prints `2` in GNU
+	/// env, and the builtin already does, since reading its arguments it
+	/// replaces an earlier assignment of a name with the later one.
+	#[cfg(all(unix, feature = "util.printenv"))]
+	#[tokio::test]
+	async fn the_later_of_two_assignments_of_one_name_counts() {
+		let (code, out, err) =
+			run_extra(&["env", "-i", "A=1", "A=2", "printenv", "A"], "", &std::env::temp_dir(), &[]).await;
+		assert_eq!((code, out.as_str(), err.as_str()), (0, "2\n", ""));
+	}
+
 	#[tokio::test]
 	async fn command_status_and_stdin_pass_through() {
 		#[cfg(unix)]
