@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the next compaction dropping turns the model still saw when an earlier compaction kept turns from before `/clear` ([#20993](https://github.com/can1357/oh-my-pi/pull/20993) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added
