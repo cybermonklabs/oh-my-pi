@@ -30,9 +30,9 @@
 
 ### Fixed
 
-- A subagent revived from its stored session after a restart now starts on the model, thinking level, settings, tools, prompt and wake limits of its spawn, as one revived in memory does.
-- A revived subagent whose stored model is gone, has no credential or cannot run under `task.maxEffort` now resumes on the live parent's model with a warning that names the cause and both models (at that model's lowest effort, with a visible notice, where it cannot run under `task.maxEffort` either), a per-call worker too when its grants and `task.maxEffort` allow that model.
-- An effort set on a live subagent with `agent://<id>/effort` now survives its revive.
+- A subagent revived from its stored session after a restart now starts on the model, thinking level, settings, tools, prompt and wake limits of its spawn, as one revived in memory does ([#20764](https://github.com/can1357/oh-my-pi/pull/20764) by [@sjawhar](https://github.com/sjawhar))
+- A revived subagent whose stored model is gone, has no credential or cannot run under `task.maxEffort` now resumes on the live parent's model with a warning that names the cause and both models (at that model's lowest effort, with a visible notice, where it cannot run under `task.maxEffort` either), a per-call worker too when its grants and `task.maxEffort` allow that model ([#20764](https://github.com/can1357/oh-my-pi/pull/20764) by [@sjawhar](https://github.com/sjawhar))
+- An effort set on a live subagent with `agent://<id>/effort` now survives its revive ([#20764](https://github.com/can1357/oh-my-pi/pull/20764) by [@sjawhar](https://github.com/sjawhar))
 - Models hub thinking-level chips now use the configured symbol preset (NerdFont, ascii) instead of always drawing unicode glyphs ([#21016](https://github.com/can1357/oh-my-pi/issues/21016))
 - Extensions loaded by the compiled binary can import `@oh-my-pi/pi-coding-agent/autolearn/settings` ([#16454](https://github.com/can1357/oh-my-pi/issues/16454))
 - The todo reminder no longer auto-continues a turn that ends a question round with a recommendation (`➡️ Recommended: …`, `I recommend …`) ([#17253](https://github.com/can1357/oh-my-pi/issues/17253))
