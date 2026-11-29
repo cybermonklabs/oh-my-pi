@@ -3091,11 +3091,19 @@ fn build_matcher(
 	// An operator after `` \` `` or `\'` reads as GNU grep reads it for the
 	// whole list. Where `-o` prints matches, GNU prints those it finds with an
 	// interval without a least count read as text after the anchor, in the
-	// lines it selects with the anchor repeated. The builtin finds them so
-	// too; where no line holds one it exits 1, and GNU 0 if it selected one.
+	// lines it selects with the anchor repeated; in C.UTF-8, where a pattern
+	// holds a byte that is not UTF-8, it selects a line only where both
+	// readings match it. The builtin finds the matches so (see
+	// `EscapeInterval::Both`); where no line holds one it exits 1, and GNU 0
+	// if it selected one.
 	let escape_interval =
 		match bre::grep_escape_interval(&texts, utf8, cli.word && !cli.line_regexp) {
-			bre::EscapeInterval::Repeated if prints_matches => bre::EscapeInterval::Text,
+			bre::EscapeInterval::Repeated
+				if prints_matches
+					|| (utf8 && raw.iter().any(|pattern| std::str::from_utf8(pattern).is_err())) =>
+			{
+				bre::EscapeInterval::Both { words_anywhere: utf8 }
+			},
 			reading => reading,
 		};
 	if mode == MatchMode::Default {
