@@ -1829,11 +1829,14 @@ pub(crate) fn check_ere_groups(pattern: &str) -> Result<(), BreError> {
 /// `\(ab\)\{2\}*`. A `\?` or `\+` may follow one (`a*\?`), a group may be
 /// repeated again (`\(a*\)*`), and a `*` with nothing to repeat is text
 /// (`^**`, `\(*\)`). An anchor repeats nothing, so what follows it starts
-/// anew. GNU grep and nl read a BRE without that refusal, so only sed calls
-/// this. A bracket expression with no closing `]` is left to the
+/// anew. Under `posix` (`--posix`) `\+`, `\?`, `\|` and the word escapes
+/// (`\<`, `\>`, `\b`, `\B`, `` \` `` and `\'`) are the characters after the
+/// backslash, as GNU sed reads them there, so each is something a `*` or
+/// `\{` may repeat. GNU grep and nl read a BRE without that refusal, so only
+/// sed calls this. A bracket expression with no closing `]` is left to the
 /// translation.
 #[cfg(feature = "util.sed")]
-pub(crate) fn check_repeated_operators(pattern: &str) -> Result<(), BreError> {
+pub(crate) fn check_repeated_operators(pattern: &str, posix: bool) -> Result<(), BreError> {
 	let mut chars = pattern.chars().peekable();
 	// Whether an atom, perhaps with operators after it, ends what was read.
 	let mut has_atom = false;
@@ -1847,6 +1850,7 @@ pub(crate) fn check_repeated_operators(pattern: &str) -> Result<(), BreError> {
 		let after_repetition = std::mem::replace(&mut after_operator, false);
 		match c {
 			'\\' => match chars.next() {
+				Some('|' | '?' | '+' | '`' | '\'' | '<' | '>' | 'b' | 'B') if posix => has_atom = true,
 				Some('(' | '|') => {
 					has_atom = false;
 					branch_start = true;
