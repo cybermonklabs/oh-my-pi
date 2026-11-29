@@ -1388,13 +1388,14 @@ fn push_class_range(written: &mut String, low: char, high: char) {
 }
 
 /// Appends the ASCII `c` to a list in the `regex` crate's syntax: escaped
-/// where it is punctuation, and as its `\x` escape where it is a control.
+/// where it is one of that syntax's meta characters, as it refuses an
+/// escaped `<` or `>`, and as its `\x` escape where it is a control.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 fn push_class_char(written: &mut String, c: char) {
 	if c.is_ascii_control() {
 		let _ = write!(written, r"\x{:02X}", u32::from(c));
 	} else {
-		if c.is_ascii_punctuation() {
+		if regex_syntax::is_meta_character(c) {
 			written.push('\\');
 		}
 		written.push(c);
