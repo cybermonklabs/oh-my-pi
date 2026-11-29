@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `SessionStorageBackend` reads (the backend an `IndexedSessionStorage` wraps) now return a session's title metadata with its bytes: `readFull` returns `{ text, title }` (or `null`) and `readSlices` returns `[prefix, suffix, title]`, with `title` `undefined` when the session has none; `loadIndex` rows (`SessionStorageIndexEntry`) carry only `path`, `size` and `mtimeMs` ([#20883](https://github.com/can1357/oh-my-pi/pull/20883) by [@sjawhar](https://github.com/sjawhar))
+- Redis session storage's account now also needs `HGET` on the `title` and `meta` hashes under its prefix: reads take a session's title with its bytes, and a full write, title update, move or removal reads the hashes it writes before its first write, so it fails with nothing changed when one holds another type ([#20883](https://github.com/can1357/oh-my-pi/pull/20883) by [@sjawhar](https://github.com/sjawhar)).
+
 ### Added
 
 - Python `eval` kernels watch their memory: above 2GB and unused for five turns they clear the caches of functions defined in cells and collect garbage; at 4GB the agent is asked to reset the kernel. On macOS, kernels now return freed memory to the system (`MallocLargeCache=0`, unless set in the environment).
@@ -37,6 +42,7 @@
 - A resumed or refocused chat shows the real output of tool calls that ran before a Cursor turn was cut short, instead of the turn's error ([#20356](https://github.com/can1357/oh-my-pi/pull/20356) by [@morali](https://github.com/morali))
 - A `bash` call that sources a large shell library no longer keeps megabytes of execution trace per call in memory and in the session file: the trace keeps about the first 250 lines (at most 64 KiB) of scripts read at runtime (`.`/`source`, `eval`, a nested shell's file), and the rest of such a script is not drawn in the visualization ([#20882](https://github.com/can1357/oh-my-pi/issues/20882))
 - Git hooks run by selective commits receive `PI_SESSION_ID`, `PI_SESSION_FILE`, and `PI_TOOL_CALL_ID`, like commands run by `bash` ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
+- SQL and Redis session storage show a title another process renamed, cleared or rewrote at once, with the transcript it belongs to ([#20883](https://github.com/can1357/oh-my-pi/pull/20883) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.3.0] - 2026-11-28
 
