@@ -12028,6 +12028,9 @@ mod tests {
 			// flags of `s`.
 			(&["-e", "1{a A", "-e", "n;s/^/Y/}", "-e", "s/^/X/"], "a\nb\nc\n", "a\nA\nXYb\nXc\n"),
 			// With no next line, `n` prints the pattern space once, then that text.
+			// A guard row: where `n` ended the cycle without printing first, the
+			// same bytes came out, so this row holds before and after; the pipe test
+			// below, `n_prints_before_it_waits_for_the_next_line`, tells them apart.
 			(&["-e", "a X", "-e", "n;s/^/Y/"], "a\n", "a\nX\n"),
 			// `n` reads on into the next file, but not under `-s`.
 			(&["n;n;n;s/^/X/", "in", "in"], "", "1\n2\n3\nX1\n2\n3\n"),
@@ -12147,9 +12150,11 @@ mod tests {
 		// GNU's output in the locale given: a back-reference steps a whole
 		// character; a `|` in a bracket expression, or BRE's `|`, is a pipe, not
 		// an alternation; a byte a numeric escape names is a byte, searched a
-		// byte at a time; and a character outside ASCII steps a whole character
-		// (in the C locale GNU reads `é` as two bytes, so `é\{0\}` matches
-		// `\303` alone).
+		// byte at a time (the `\xa9` row is a guard row: a pattern of ASCII and
+		// byte markers kept the byte step before the rule for a character
+		// outside ASCII, and holds it after); and a character outside ASCII
+		// steps a whole character (in the C locale GNU reads `é` as two bytes,
+		// so `é\{0\}` matches `\303` alone).
 		for (locale, args, stdin, expected) in [
 			("C.UTF-8", &["-E", r"s/a?(a*)\1/-/3"][..], "aaé\n", "aaé-\n".as_bytes()),
 			("C.UTF-8", &["s/[|]*/-/g"], "é\n", b"-\xc3-\xa9-\n"),
@@ -12734,6 +12739,9 @@ mod tests {
 			(&["-n", "3d;2,+1p"], SEQ10, "2\n4\n"),
 			(&["-n", "4d;2,~4p"], SEQ10, "2\n3\n5\n"),
 			(&["-n", "$!N;3,5p"], SEQ10, "3\n4\n"),
+			// The next two are guard rows: with one operand, `$` is the last line
+			// before and after the look-ahead past empty operands, so a `$!N` with
+			// these ranges answers the same without it.
 			(&["-n", "$!N;3,4p"], SEQ10, "3\n4\n"),
 			(&["-n", "$!N;3,+1p"], SEQ10, "3\n4\n5\n6\n"),
 			(&["-n", "$!N;3,~4p"], SEQ10, "3\n4\n5\n6\n7\n8\n"),
