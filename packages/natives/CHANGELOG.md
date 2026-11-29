@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the `sed` builtin's `r` and `R` reading a descriptor named with `/` or `/.` after it, such as `R /dev/stdin/`, which read standard input again from its start: such a name now reads nothing, as GNU sed 4.9 does
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

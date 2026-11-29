@@ -44,6 +44,7 @@ use crate::{
 
 use crate::sed::{
 	error_handling::{ScriptLocation, read_error},
+	fast_io::names_descriptor_as_directory,
 	fast_regex::{Captures, Match, Regex},
 	named_writer::NamedWriter,
 	script_char_provider::ScriptCharProvider,
@@ -162,9 +163,14 @@ impl LineSource {
 			self.reader = if self.stdin {
 				LineSourceState::Open(Box::new(BufReader::new(host.stdin.file().clone())))
 			} else {
-				match host.fs().open(host.resolve(&self.path)) {
-					Ok(file) => LineSourceState::Open(Box::new(BufReader::new(file))),
-					Err(_) => LineSourceState::Closed,
+				let target = host.resolve(&self.path);
+				if names_descriptor_as_directory(host.fs(), &self.path, &target) {
+					LineSourceState::Closed
+				} else {
+					match host.fs().open(target) {
+						Ok(file) => LineSourceState::Open(Box::new(BufReader::new(file))),
+						Err(_) => LineSourceState::Closed,
+					}
 				}
 			};
 		}
@@ -5930,6 +5936,9 @@ impl OutputBuffer {
 			self.flush_slice(WriteRange::Complete)?;
 		}
 
+		if names_descriptor_as_directory(fs, name, path) {
+			return Ok(());
+		}
 		let mut file = match fs.open(path) {
 			Ok(file) if file.metadata().is_ok_and(|meta| meta.is_dir()) => {
 				return Err(read_error(name, &io::Error::new(io::ErrorKind::IsADirectory, "Is a directory")));
@@ -5993,6 +6002,25 @@ impl OutputBuffer {
 			self.out.flush()?;
 		}
 		Ok(())
+	}
+}
+
+/// Whether `name` ends in `/` or `/.` (`d/`, `d/./`) that resolving it to
+/// `path` dropped, which for a local Unix path happens only for one of the
+/// shell's descriptors (`/dev/stdin/`, `/dev/fd/0/.`), and the descriptor's
+/// file is no directory. Such a name asks for that file as a directory, so
+/// GNU sed 4.9 cannot open it, and `r` and `R` read nothing from it; `path`
+/// would open the descriptor's file, from its start where it is a file.
+pub fn names_descriptor_as_directory(fs: &BlockingFs, name: &Path, path: &Path) -> bool {
+	names_directory(name) && !names_directory(path) && !fs.metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// Whether `path` ends in a separator, or in `.` after one (`d/`, `d/.`).
+fn names_directory(path: &Path) -> bool {
+	match path.as_os_str().as_encoded_bytes() {
+		[.., last] if std::path::is_separator(char::from(*last)) => true,
+		[.., separator, b'.'] => std::path::is_separator(char::from(*separator)),
+		_ => false,
 	}
 }
 
@@ -11158,6 +11186,32 @@ mod tests {
 				(0, expected, ""),
 				"{second}"
 			);
+		}
+	}
+
+	/// GNU sed 4.9 reads nothing from `R /dev/stdin/`, `r /dev/stdin/` or
+	/// another descriptor's name followed by `/` or `/.`, which asks for its
+	/// file as a directory; such a name never reads standard input again from
+	/// its start. Input file `x` holding `1 2`, standard input a file holding
+	/// `A`; GNU's output.
+	#[tokio::test]
+	async fn r_reads_nothing_from_a_descriptor_named_as_a_directory() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("x"), "1\n2\n").unwrap();
+		for (script, expected) in [
+			(&["-e", "1R /dev/stdin", "-e", "2R /dev/stdin/"][..], "1\nA\n2\n"),
+			(&["-e", "1R /dev/stdin", "-e", "2R /dev/stdin/."], "1\nA\n2\n"),
+			(&["-e", "1R /dev/stdin", "-e", "2R /dev/stdin/./"], "1\nA\n2\n"),
+			(&["-e", "1R /dev/stdin/", "-e", "2R /dev/stdin"], "1\n2\nA\n"),
+			(&["-e", "2R /dev/fd/0/"], "1\n2\n"),
+			(&["-e", "2R /proc/self/fd/0/"], "1\n2\n"),
+			(&["-e", "1r /dev/stdin/"], "1\n2\n"),
+			(&["-e", "1r /dev/fd/0/."], "1\n2\n"),
+			(&["-e", "0r /dev/stdin/"], "1\n2\n"),
+		] {
+			let argv = [&["sed"][..], script, &["x"]].concat();
+			let (code, out, err) = crate::host::run_extra(&argv, "A\n", dir.path(), &[]).await;
+			assert_eq!((code, out.as_str(), err.as_str()), (0, expected, ""), "{script:?}");
 		}
 	}
 
