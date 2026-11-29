@@ -12019,6 +12019,40 @@ mod tests {
 		assert!(failed.is_empty(), "{failed:#?}");
 	}
 
+	/// GNU sed 4.9 reports the fault furthest left: `s/a\1**/X/g` is an
+	/// `Invalid back reference` because `\1` names no group, and the pair of
+	/// stars after it is never read; `s/a**\1/X/g` is `Invalid preceding
+	/// regular expression` because the pair comes first. At the commit before,
+	/// the first six rows reported the pair, whichever came first.
+	#[test]
+	fn the_fault_furthest_left_is_the_one_reported() {
+		let rows: [SedRow; 18] = [
+			// A back-reference with no group first.
+			(&[r"s/a\1**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid back reference\n"),
+			(&[r"s/a\1*\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid back reference\n"),
+			(&[r"s/\(a\)\2**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid back reference\n"),
+			(&[r"s/a\2**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid back reference\n"),
+			(&[r"s/\1**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 10: Invalid back reference\n"),
+			(&[r"s/\(a\)\|\2**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 17: Invalid back reference\n"),
+			// The pair first. These pass at the commit before.
+			(&[r"s/a**\1/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid preceding regular expression\n"),
+			(&[r"s/a*\{2\}\1/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+			(&[r"s/\(a\)\1**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+			(&[r"s/\(a\)**\2/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+			(&[r"s/a**\(b\)\2/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 16: Invalid preceding regular expression\n"),
+			(&[r"s/\(a\|b\)\1**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 18: Invalid preceding regular expression\n"),
+			(&[r"s/a\{2\}*\1/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+			(&[r"s/\(a\)\1\{2\}*/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 19: Invalid preceding regular expression\n"),
+			// No pair: the back-reference alone. These pass at the commit before.
+			(&[r"s/a\1/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 9: Invalid back reference\n"),
+			(&[r"s/\1\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid back reference\n"),
+			(&[r"s/a\{2\}\1*/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid back reference\n"),
+			(&[r"s/a\1\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 14: Invalid back reference\n"),
+		];
+		let failed = sed_rows(&rows);
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
 	#[test]
 	fn builtin_edits_relative_path_in_place() {
 		let dir = tempfile::tempdir().unwrap();
