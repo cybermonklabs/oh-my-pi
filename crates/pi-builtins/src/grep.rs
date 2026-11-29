@@ -5632,6 +5632,48 @@ mod tests {
 		);
 	}
 
+	/// Failure: under `-z` a `-c` count and an `-l` or `-L` file name ended
+	/// with NUL, the record terminator of the lines. GNU grep 3.11 ends them
+	/// with a newline, also under a context option, and only `-Z` ends a name
+	/// with NUL. Each answer is GNU grep 3.11's, measured in the C and C.UTF-8
+	/// locales.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn under_z_a_count_or_a_file_name_ends_with_a_newline() {
+		let tree = tempfile::tempdir().unwrap();
+		for (name, text) in [
+			("zabc", "a\0b\0c\0"),
+			("zt", "x\0"),
+			("ztwog", "b\0x\0y\0z\0b\0"),
+			("dz/1", "a\0b\0c\0"),
+			("dz/2", "a\0b\0c\0"),
+		] {
+			let path = tree.path().join(name);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, text).unwrap();
+		}
+		let dirs = &"dz/1\ndz/2\n".replace('/', std::path::MAIN_SEPARATOR_STR);
+		// Standard input holds the records of `zabc`. Each row writes nothing
+		// to stderr.
+		for (args, code, want) in [
+			(&["-z", "-cH", "b", "zabc", "zt"][..], 0, "zabc:1\nzt:0\n"),
+			(&["-z", "-ch", "b", "zabc", "zt"], 0, "1\n0\n"),
+			(&["-z", "-cv", "b", "zabc", "zt"], 0, "zabc:2\nzt:1\n"),
+			(&["-z", "-cZ", "b", "zabc", "zt"], 0, "zabc\x001\nzt\x000\n"),
+			(&["-z", "-c", "-A1", "b", "zabc", "zabc"], 0, "zabc:1\nzabc:1\n"),
+			(&["-z", "-c", "-A1", "b", "ztwog"], 0, "2\n"),
+			(&["-z", "-l", "b", "zabc", "zt"], 0, "zabc\n"),
+			(&["-z", "-l", "b", "-"], 0, "(standard input)\n"),
+			(&["-z", "-l", "b", "-r", "dz"], 0, dirs),
+			(&["-z", "-L", "b", "zabc", "zt"], 0, "zt\n"),
+			(&["-z", "-L", "b", "zt", "zt"], 1, "zt\nzt\n"),
+			(&["-z", "-lZ", "b", "zabc", "zt"], 0, "zabc\0"),
+			(&["-z", "-LZ", "b", "zt", "zt"], 1, "zt\0zt\0"),
+		] {
+			let (got, capture) = run_async_util::<Grep>(args, "a\0b\0c\0", tree.path()).await;
+			assert_eq!((got, capture.out().as_str(), capture.err().as_str()), (code, want, ""), "{args:?}");
+		}
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn recursive_rules_filter_walk_and_preserve_relative_names() {
 		let tree = tempfile::tempdir().unwrap();
