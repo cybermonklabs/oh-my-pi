@@ -301,6 +301,11 @@ pub(crate) fn bre_to_ere(
 ) -> Result<String, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
+	// Whether this pattern holds a back-reference in grep's list with one: its
+	// build cannot fall back to the search of the pattern's own text, as that
+	// of any other pattern does.
+	let back_reference = matches!(escape_interval, EscapeInterval::BackReference { .. })
+		&& holds_back_reference(pattern);
 
 	// Whether something repeatable precedes the current position. False at the
 	// start of the pattern and directly after `\(` or `\|`, which are exactly
@@ -416,7 +421,13 @@ pub(crate) fn bre_to_ere(
 						has_atom = true;
 						continue;
 					}
-					result.push('{'); // Brace quantifier start
+					// The engines refuse an interval without a least count,
+					// `{,2}`, which glibc reads as `{0,2}`. A pattern with a
+					// back-reference that held one failed to build and grep exited
+					// 2, where one without was searched as its own text, so there
+					// it is written with the count.
+					let least = back_reference && opens_interval_without_least(chars.clone(), true);
+					result.push_str(if least { "{0" } else { "{" }); // Brace quantifier start
 					// With no `\}` to close it, the rest of the pattern reads as
 					// it does anywhere else.
 					if !closes_interval(&chars) {
@@ -649,6 +660,20 @@ pub(crate) fn bre_to_ere(
 	}
 
 	Ok(result)
+}
+
+/// Whether the BRE `pattern` holds a back-reference, `\1` to `\9`, outside a
+/// bracket expression.
+fn holds_back_reference(pattern: &str) -> bool {
+	let mut chars = pattern.chars().peekable();
+	while let Some(c) = chars.next() {
+		match c {
+			'\\' if matches!(chars.next(), Some('1'..='9')) => return true,
+			'[' if take_bracket_expression(&mut chars, false).is_err() => return false,
+			_ => {},
+		}
+	}
+	false
 }
 
 /// Whether a `\}` follows, which closes the interval a `\{` opens.
@@ -2561,6 +2586,11 @@ mod tests {
 			(&[b"-n", br"x*\`\B\{,2\}y"], b"y\n{,2}y\nxy\n", (1, b""), &["C.UTF-8"]),
 			(&[b"-nE", br"x*\`\B{,2}y"], b"y\n{,2}y\nxy\n", (0, b"1:y\n"), &["C"]),
 			(&[b"-nE", br"x*\`\B{,2}y"], b"y\n{,2}y\nxy\n", (1, b""), &["C.UTF-8"]),
+			// In a list with a back-reference an interval without a least count
+			// is read as glibc reads it, `{0,2}`: the second `\{,2\}` repeats
+			// the `}` the first one leaves as text, and grep no longer exits 2.
+			(&[b"-c", br"\(x*\)\1\'*\{,2\}y"], b"y\n", NONE, BOTH),
+			(&[b"-n", br"\(x*\)\1\`\{,2\}\{,2\}y"], b"y\n{,2}y\n{,2}{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
 		];
 		let mut differ = Vec::new();
 		for &(args, stdin, (code, out), locales) in rows {
