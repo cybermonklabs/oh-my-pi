@@ -7023,6 +7023,105 @@ mod tests {
 		}
 	}
 
+	/// Under `-z` a pattern with `^` or `$` is matched against each record on
+	/// its own, so the anchors hold at the ends of a record, as in GNU grep
+	/// 3.11: `a$` selects the record `a` in `a`, NUL, `b`, NUL, and `$` selects
+	/// every record. It holds for the plain search and the one with a
+	/// back-reference, for a record that has no NUL after it, and under `-c`,
+	/// `-o`, `-v`, `-x` and `-w`. An anchor does not match beside a newline
+	/// inside a record, and `-x` takes the whole record, newlines in it too:
+	/// `b$` selects no record in `a`, newline, `b`, NUL. Failure mode: the
+	/// searcher ran such a pattern over a buffer of many records, where `$`
+	/// matches only at the end of the buffer, so no record was selected; and
+	/// `-x` read a newline in a record as the end of a line. Each expectation
+	/// is GNU grep 3.11's, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn under_null_data_an_anchor_holds_at_the_ends_of_each_record() {
+		for (args, stdin, expected) in [
+			(&[&b"-zc"[..], br"a$"][..], &b"a\x00b\x00"[..], (0, &b"1\n"[..])),
+			(&[b"-zc", br"$"], b"a\x00b\x00", (0, b"2\n")),
+			(&[b"-zc", br".$"], b"ab\x00", (0, b"1\n")),
+			(&[b"-zc", br"^.$"], b"a\x00b\x00", (0, b"2\n")),
+			(&[b"-zc", br"b$"], b"a\x00b\x00", (0, b"1\n")),
+			(&[b"-zcE", br"a$"], b"a\x00b\x00", (0, b"1\n")),
+			(&[b"-zc", br"a\|b$"], b"a\x00b\x00", (0, b"2\n")),
+			(&[b"-zcE", br"a|b$"], b"a\x00b\x00", (0, b"2\n")),
+			(&[b"-zc", br"^a$"], b"a\x00ab\x00", (0, b"1\n")),
+			(&[b"-zc", br"a$"], b"a\x00", (0, b"1\n")),
+			// A record with no NUL after it.
+			(&[b"-zc", br"a$"], b"b\x00a", (0, b"1\n")),
+			(&[b"-zo", br"[0-9]$"], b"a1\x00b2", (0, b"1\x002\x00")),
+			// An anchor does not match beside a newline inside a record.
+			(&[b"-zc", br"^b"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zc", br"a$"], b"a\nb\x00", (1, b"0\n")),
+			// Printing the record, and `-o` with the offsets and numbers it gives.
+			(&[b"-z", br"[0-9]$"], b"a1\x00b2\x00", (0, b"a1\x00b2\x00")),
+			(&[b"-zo", br"[0-9]$"], b"a1\x00b2\x00", (0, b"1\x002\x00")),
+			(&[b"-zno", br"[0-9]$"], b"a1\x00b2\x00", (0, b"1:1\x002:2\x00")),
+			(&[b"-zbo", br"[0-9]$"], b"a1\x00b2\x00", (0, b"1:1\x004:2\x00")),
+			// `-v`, `-x` and `-w`.
+			(&[b"-zxo", br"a1"], b"a1\x00", (0, b"a1\x00")),
+			(&[b"-zv", br"a$"], b"a\x00b\x00", (0, b"b\x00")),
+			(&[b"-zcv", br"a$"], b"a\x00b\x00", (0, b"1\n")),
+			(&[b"-zx", br"a$"], b"a\x00ba\x00", (0, b"a\x00")),
+			(&[b"-zcx", br"a$"], b"a\x00ba\x00", (0, b"1\n")),
+			(&[b"-zw", br"a$"], b"a\x00ba\x00", (0, b"a\x00")),
+			(&[b"-zcw", br"a$"], b"a\x00ba\x00", (0, b"1\n")),
+			// `-x` takes the whole record, and an anchor or a pattern does not match a
+			// part of it beside a newline inside it.
+			(&[b"-zx", br"b$"], b"a\nb\x00", (1, b"")),
+			(&[b"-zcx", br"b$"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcx", br".$"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcx", br"a.b"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zx", br"a.b"], b"a\nb\x00", (0, b"a\nb\x00")),
+			(&[b"-zcx", br"b"], b"b\nb\x00", (1, b"0\n")),
+			(&[b"-zcxE", br"b|b.b"], b"b\nb\x00", (0, b"1\n")),
+			(&[b"-zcxE", br"b.b|b"], b"b\nb\x00", (0, b"1\n")),
+			(&[b"-zcx", br"a.*"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zcx", br".*"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zcx", br"^a"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcx", br"a\|b"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcx", br"a"], b"a\x00b\x00", (0, b"1\n")),
+			(&[b"-zcvx", br"b$"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zox", br"a.b"], b"a\nb\x00", (0, b"a\nb\x00")),
+			(&[b"-zcx", br"\(a\)"], b"a\na\x00", (1, b"0\n")),
+			(&[b"-zcx", br"\(a\)\n\1"], b"a\na\x00", (1, b"0\n")),
+			(&[b"-zcw", br"b"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zcw", br"a$"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcxi", br"B$"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcxF", br"b"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcxF", br"a"], b"a\x00", (0, b"1\n")),
+			(&[b"-zcx", b"b$\n\\(a\\).\\1"], b"a\nb\x00", (1, b"0\n")),
+			// `.` matches a newline inside a record where the pattern has an anchor too.
+			(&[b"-zc", br"^a.b$"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zcE", br"^a.b$"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zo", br"^a.b$"], b"a\nb\x00", (0, b"a\nb\x00")),
+			// A pattern with a back-reference, alone and beside one without.
+			(&[b"-zc", br"\(a\)\1$"], b"aa\x00aab\x00", (0, b"1\n")),
+			(&[b"-zc", br"^\(a\)\1"], b"aa\x00baa\x00", (0, b"1\n")),
+			(&[b"-zo", br"\(a\)\1$"], b"aa\x00", (0, b"aa\x00")),
+			(&[b"-zcE", br"(a)\1$"], b"aa\x00", (0, b"1\n")),
+			(&[b"-zc", b"b$\n\\(a\\)\\1"], b"aa\x00b\x00c\x00", (0, b"2\n")),
+			(&[b"-zcv", br"\(a\)\1$"], b"aa\x00ab\x00", (0, b"1\n")),
+			(&[b"-zcx", br"\(a\)\1"], b"aa\x00aab\x00", (0, b"1\n")),
+			(&[b"-zcw", br"\(a\)\1$"], b"aa\x00baa\x00", (0, b"1\n")),
+			(&[b"-zc", br"\(a\)\1$"], b"baa", (0, b"1\n")),
+			(&[b"-zo", br"\(a\)\1$"], b"aa\x00baa", (0, b"aa\x00aa\x00")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
+		}
+	}
+
 	/// A back-reference to a group under an interval of two copies or more
 	/// matches as it does in GNU grep 3.11: nothing where the group's text can
 	/// be empty or vary in length (`\(a*\)\{2\}\1`, `\(\(a*\)\)\{2\}\2` and
