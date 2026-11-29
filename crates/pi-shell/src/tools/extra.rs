@@ -6,15 +6,15 @@
 //! As in pi, a command is looked up before it runs, so the utility reports
 //! a missing or unexecutable command in its own words (`xargs: nope: No such
 //! file or directory`, status 127), and the lookup refuses what `execve`
-//! refuses: a directory, a file without an execute bit, and a script whose
-//! `#!` interpreter is missing or cannot be executed. A builtin (an engine
-//! intrinsic, a tool or an extra) runs through `command`, so shell functions
-//! never run, as in pi's earlier shell; any other name is searched on the
-//! command's own `PATH` (with environment changes applied; the C library's
-//! default path without one) and runs by absolute path through `builtin
-//! exec -a`, so the program sees the name it was asked for and no function
-//! named `exec` runs instead. `command PROG` and `exec PROG` run PROG the
-//! same way: those builtins run nothing before they `exec` it. Environment
+//! refuses: a directory, a file without an execute bit, and, on Linux, a
+//! script whose `#!` interpreter is missing or cannot be executed. A
+//! builtin (an engine intrinsic, a tool or an extra) runs through `command`,
+//! so shell functions never run, as in pi's earlier shell; any other name is
+//! searched on the command's own `PATH` (with environment changes applied; the
+//! C library's default path without one) and runs by absolute path through
+//! `builtin exec -a`, so the program sees the name it was asked for and no
+//! function named `exec` runs instead. `command PROG` and `exec PROG` run PROG
+//! the same way: those builtins run nothing before they `exec` it. Environment
 //! changes (`env -i`, `-u`, `NAME=VALUE`) apply in the subshell before the
 //! command, in order. The subshell starts with none of the caller's shell
 //! functions, aliases or DEBUG, ERR and RETURN traps, with `xtrace` off and
@@ -592,23 +592,52 @@ fn has_separator(name: &OsStr) -> bool {
 }
 
 /// What `path` names as a command, as `execve` would take it: `Some(true)`
-/// for a program; `Some(false)` for a directory, a file without an execute
-/// bit, or a script whose `#!` interpreter cannot be executed (`EACCES`);
-/// `None` for nothing, or for a script whose `#!` interpreter is missing
-/// (`ENOENT`). A relative interpreter, a `#!` line the kernel takes as cut
-/// (`ENOEXEC`: `execvp` runs the file with `/bin/sh`), and any other failure
-/// are left to the run.
+/// for a program; `Some(false)` for a directory or a file without an execute
+/// bit (`EACCES`); `None` for nothing. Only on Linux is a script also refused
+/// for its `#!` interpreter ([`interpreted`]); elsewhere the run reports it.
 #[cfg(unix)]
 fn executable(path: &Path) -> Option<bool> {
-	use std::os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _};
-	let runs = |meta: &std::fs::Metadata| meta.is_file() && meta.permissions().mode() & 0o111 != 0;
 	if !runs(&std::fs::metadata(path).ok()?) {
 		return Some(false);
 	}
-	let Ok(Some(shebang)) = crate::sys::shebang::read(path) else {
+	if cfg!(target_os = "linux") {
+		interpreted(path)
+	} else {
+		Some(true)
+	}
+}
+
+/// Whether `meta` is a file with an execute bit.
+#[cfg(unix)]
+fn runs(meta: &std::fs::Metadata) -> bool {
+	use std::os::unix::fs::PermissionsExt as _;
+	meta.is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
+/// The executable file `path` as Linux's `execve` takes its `#!`
+/// interpreter: `None` where the interpreter is missing (`ENOENT`),
+/// `Some(false)` where it cannot be executed (`EACCES`). The interpreter is
+/// read as the kernel reads it, with a carriage return that ends the `#!`
+/// line ([`crate::sys::shebang::exec_interpreter`]). A relative interpreter,
+/// one the kernel takes as cut short (the kernel refuses it with `ENOEXEC`,
+/// and `execvp` runs it with `/bin/sh`), and any other failure are left to
+/// the run.
+#[cfg(unix)]
+fn interpreted(path: &Path) -> Option<bool> {
+	use std::os::unix::ffi::OsStrExt as _;
+
+	use crate::sys::shebang;
+	let mut head = [0; shebang::HEAD_LEN];
+	let Ok(len) = shebang::read_head(path, &mut head) else {
 		return Some(true);
 	};
-	let interpreter = Path::new(OsStr::from_bytes(&shebang.interpreter));
+	let head = &head[..len];
+	let Some(interpreter) =
+		shebang::exec_interpreter(head).filter(|_| !shebang::interpreter_cut(head))
+	else {
+		return Some(true);
+	};
+	let interpreter = Path::new(OsStr::from_bytes(interpreter));
 	if !interpreter.is_absolute() {
 		return Some(true);
 	}
@@ -646,9 +675,10 @@ mod tests {
 
 	/// The lookup refuses a command as `execve` refuses it, so `xargs` and
 	/// `find -exec` report what GNU's report: a directory or a file without an
-	/// execute bit cannot be executed, and a script cannot run when its `#!`
-	/// interpreter is missing or cannot be executed itself. A `#!` line the
-	/// kernel takes as cut (`ENOEXEC`) runs, as `execvp` runs it with `/bin/sh`.
+	/// execute bit cannot be executed, and, on Linux, a script cannot run when
+	/// its `#!` interpreter is missing or cannot be executed itself. A `#!` line
+	/// the kernel takes as cut (`ENOEXEC`) runs, as `execvp` runs it with
+	/// `/bin/sh`.
 	#[cfg(unix)]
 	#[test]
 	fn a_command_lookup_fails_as_execve_fails() {
@@ -663,8 +693,18 @@ mod tests {
 			("badint", "#!/nonexistent/sh\n".to_owned()),
 			("badint2", format!("#!{}\n", root.join("noexec").display())),
 			("dirint", format!("#!{}\n", root.join("d").display())),
-			// No blank in the kernel's 256 bytes: the interpreter may go on.
-			("long", format!("#!/{}\necho hi\n", "0".repeat(300))),
+			// An interpreter path longer than the head the kernel reads: the
+			// kernel takes the path as cut short and refuses the file with
+			// `ENOEXEC`, and `execvp` runs it with `/bin/sh`.
+			("long", format!("#!/{}\necho ran \"$@\"\n", "0".repeat(300))),
+			// The kernel splits the `#!` line on blanks only, so a carriage
+			// return that ends it is part of the interpreter's name: `crlf`
+			// names `/bin/sh\r`, which is missing, and `crlfi` names `i\r`,
+			// which runs. After a blank, the carriage return is the argument.
+			("crlf", "#!/bin/sh\r\necho hi\n".to_owned()),
+			("i\r", "#!/bin/sh\necho hi\n".to_owned()),
+			("crlfi", format!("#!{}\r\necho hi\n", root.join("i").display())),
+			("crlfsp", "#!/bin/sh \r\necho hi\n".to_owned()),
 		] {
 			let path = root.join(name);
 			std::fs::write(&path, text).unwrap();
@@ -675,18 +715,27 @@ mod tests {
 			cwd:    root.to_path_buf(),
 			config: ToolConfig::default(),
 		};
-		for (name, expected) in [
+		let mut rows = vec![
 			("./runs", Ok(())),
 			("./d", Err(ErrorKind::PermissionDenied)),
 			("./noexec", Err(ErrorKind::PermissionDenied)),
-			("./badint", Err(ErrorKind::NotFound)),
-			("./badint2", Err(ErrorKind::PermissionDenied)),
-			("./dirint", Err(ErrorKind::PermissionDenied)),
-			("./long", Ok(())),
 			// Searched on `PATH` as `execvp` searches it.
 			("d", Err(ErrorKind::PermissionDenied)),
-			("badint", Err(ErrorKind::NotFound)),
-		] {
+		];
+		// Only on Linux does the lookup read a script's `#!` interpreter.
+		if cfg!(target_os = "linux") {
+			rows.extend([
+				("./badint", Err(ErrorKind::NotFound)),
+				("./badint2", Err(ErrorKind::PermissionDenied)),
+				("./dirint", Err(ErrorKind::PermissionDenied)),
+				("./long", Ok(())),
+				("./crlf", Err(ErrorKind::NotFound)),
+				("./crlfi", Ok(())),
+				("./crlfsp", Ok(())),
+				("badint", Err(ErrorKind::NotFound)),
+			]);
+		}
+		for (name, expected) in rows {
 			let outcome = lookup
 				.program(&ShellCommand::new(vec![name.into()]))
 				.map(drop)
