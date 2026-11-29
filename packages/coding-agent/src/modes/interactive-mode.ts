@@ -17,6 +17,7 @@ import { stopAgentRun } from "../async/job-control";
 import { IrcBus } from "../irc/bus";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { collectTrayInput, runsInlineAgent, TrayFeed, TrayMainActivity } from "./tray";
+import { bindObserverRowsToParks } from "./observer-park-binding";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { type TrackSegment } from "./view-model/chrome/segment-track";
 import { actionKey } from "../ui/keys/hints";
@@ -1415,6 +1416,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** The fullscreen extension link browser while it is shown. */
 	#linkBrowser: { replies: Signal<readonly LinkReply[]>; handle: OverlayHandle } | undefined;
 	#observerUiSyncTimer?: NodeJS.Timeout;
+	/** An observer change happened since the last observer UI sync; see #flushPendingObserverUiSync. */
+	#observerChangePending = false;
 	/** Feeds the dock tray; idle unless a native host advertises `tray`. */
 	readonly #tray: TrayFeed;
 	/** Agents being opened for viewing; see `TrayInput.reviving`. */
@@ -2175,6 +2178,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#observerRegistry.setMainSession(this.sessionManager.getSessionFile() ?? undefined);
 		this.syncRunningSubagentBadge();
 		this.#observerRegistry.onChange(() => {
+			this.#observerChangePending = true;
 			this.#scheduleObserverUiSync();
 		});
 		// `/pause` stops the live-preview tick (the fullscreen pause screen covers
@@ -4025,11 +4029,23 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#agentRegistrySubscriptionTarget !== registry) {
 			this.#agentRegistryUnsubscribe?.();
 			this.#agentRegistrySubscriptionTarget = registry;
-			this.#agentRegistryUnsubscribe = registry.onChange(() => {
+			// A parked or removed agent's observer row leaves. A UI sync an observer change scheduled runs first, so
+			// it reads the row (the tray records how its run ended); a sync only registry changes scheduled, as a
+			// park's own cost write does, waits for its timer. Bound to this process's own registry, only while this
+			// session is not a collaboration guest: a guest's rows stay. Bound before the listener below, so it hears
+			// each change first.
+			const unbindParks = this.collabGuest
+				? undefined
+				: bindObserverRowsToParks(registry, this.#observerRegistry, () => this.#flushPendingObserverUiSync());
+			const unsubscribe = registry.onChange(() => {
 				// Restoring a roster emits one event per agent. Rebuild the badge and
 				// lists once per burst through the observer scheduler.
 				this.#scheduleObserverUiSync();
 			});
+			this.#agentRegistryUnsubscribe = () => {
+				unbindParks?.();
+				unsubscribe();
+			};
 		}
 		const agentIds = getRunningSubagentBadgeAgentIds(registry);
 		if (this.#runningSubagentCount !== agentIds.length) {
@@ -4259,7 +4275,19 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#observerUiSyncTimer.unref?.();
 	}
 
+	/**
+	 * Run a scheduled observer UI sync now, when an observer change scheduled it, so it reads the rows (the tray
+	 * records how a run ended) before one leaves. A sync only registry changes scheduled waits for its timer: the
+	 * tray needs a row's last state, which only observer changes alter.
+	 */
+	#flushPendingObserverUiSync(): void {
+		if (!this.#observerUiSyncTimer || !this.#observerChangePending) return;
+		this.#cancelObserverUiSyncTimer();
+		this.#flushObserverUiSync();
+	}
+
 	#flushObserverUiSync(): void {
+		this.#observerChangePending = false;
 		this.syncRunningSubagentBadge();
 		// Observer changes never touch the todo phases or their persisted
 		// visibility: a finished subagent's description is not a `todo done`, so
