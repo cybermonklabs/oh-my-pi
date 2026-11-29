@@ -10,6 +10,7 @@
 ### Added
 
 - **SDK:** The SDK exports `applyEntryPatches`, which applies a session's `entry_patch` records to the entries the raw session loaders return; RPC `get_entries`, `get_tree` and `get_subagent_messages` return entries with those fields already applied ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+- Storage backends can implement `readChunks` to supply transcript bytes in chunks. On storage that supplies chunks, transcripts of 8 MiB or more resume without first reading one transcript-sized text string. ([#20742](https://github.com/can1357/oh-my-pi/pull/20742) by [@sjawhar](https://github.com/sjawhar))
 - `omp debug profile|report|memory <pid>` runs a debug action on a running omp session from another terminal, without the TUI: `profile` captures the main thread and every subagent worker over the same window (`--seconds`, default 10) into one folder with a `.cpuprofile`, folded stacks, and a `summary.md`; `report` and `memory` write the same bundles as `/debug`. Results land in `~/.omp/reports`. The target answers only once its main event loop runs again.
 - `o2ctl services` now shows service status and recent logs, restarts services with saved launch commands, and unregisters adopted services without stopping their processes.
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
