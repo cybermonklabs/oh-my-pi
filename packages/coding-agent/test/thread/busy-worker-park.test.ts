@@ -28,7 +28,13 @@ import type { AuthStorage } from "../../src/session/auth-storage";
 import { CostGate } from "../../src/session/cost-gate";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
-import { type ExecutorOptions, followMCPTools, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
+import {
+	createMCPProxyTools,
+	type ExecutorOptions,
+	followMCPTools,
+	runSubagentFollowUpTurn,
+	runSubprocess,
+} from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import type { AgentDefinition } from "../../src/task/types";
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
@@ -44,6 +50,7 @@ import type { SubagentUnpublishedScope } from "../fixtures/subagent-unpublished-
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { Cleanups, runEach } from "../helpers/cleanup";
 import { COLLECT_DEADLINE_MS } from "../helpers/gc";
+import { createSessionDefaults } from "../helpers/session-defaults";
 import {
 	collectGarbage,
 	HeapGraph,
@@ -1397,6 +1404,83 @@ describe("a worker that exits leaves only its subagents' records on main", () =>
 				ran: { answer: answerOf("Revived"), view: [ALPHA_LOADED] },
 				warm: { answer: "remembered Revived", view: [ALPHA_LOADED] },
 				cold: { answer: "remembered Revived", movedOff: true, view: [ALPHA_LOADED] },
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"(f) a worker that ran a launch refused for a live agent's id exits and leaves that agent's MCP view open with every tool it saw",
+		async () => {
+			// If this regresses, a launch refused because a live agent on main owns its id, run on a worker, closes that
+			// agent's MCP tool view, as it is refused or as its worker exits: the agent's later calls load tools its view
+			// never sees, and its dispose hands no grants to its record.
+			settings = mcpSettings();
+			const manager = await connectLazyLoaders();
+			const ownerId = "LiveOwner";
+			/** The owner's session id, in its transcript's header: the scope of its MCP view. */
+			const scope = "live-owner-session";
+			const artifactsDir = path.join(root, "artifacts");
+			await fs.mkdir(artifactsDir, { recursive: true });
+			// The owner's transcript, where a launch of its id looks for its session.
+			const sessionFile = path.join(artifactsDir, `${ownerId}.jsonl`);
+			const header = { type: "session", version: 3, id: scope, timestamp: "2026-01-01T00:00:00.000Z", cwd };
+			await Bun.write(sessionFile, `${JSON.stringify(header)}\n`);
+			// (1) The owner is live on main, its view open with the tool its own call loaded.
+			AgentRegistry.global().register({
+				id: ownerId,
+				displayName: "task",
+				kind: "sub",
+				session: { ...createSessionDefaults() } as unknown as AgentSession,
+				sessionFile,
+				status: "running",
+			});
+			const ownerView = followMCPTools(manager, { scope });
+			cleanups.add(() => ownerView.dispose());
+			/** Call `server`'s loader as the owner, through the proxies its view gives it. */
+			const callAsOwner = async (server: string): Promise<void> => {
+				const loader = createMCPProxyTools(manager, scope).find(
+					tool => tool.mcpServerName === server && tool.mcpToolName === LOADER_TOOL,
+				);
+				if (!loader) throw new Error(`expected ${server}/${LOADER_TOOL} in the owner's view`);
+				await loader.execute(`${scope}-load-${server}`, {}, undefined, OWNER_CONTEXT);
+			};
+			await callAsOwner("alpha");
+			const before = { view: loadedTools(manager.getTools(scope)), record: recordFacts(ownerId) };
+			// (2) A launch of the owner's id runs on the pool's one worker and is refused.
+			const launched = await runSubprocess(runOptions(ownerId, { enableMCP: true, mcpManager: manager }));
+			const [worker] = pool.workers();
+			if (!worker) throw new Error("the worker of the refused launch is not in the pool");
+			const afterLaunch = loadedTools(manager.getTools(scope));
+			// (3) That worker exits, as a crash ends it.
+			worker.terminate("worker crashed: boom");
+			await worker.ended;
+			// (4) The owner's view, then once the owner's next call loaded beta's tool, which only a view still open
+			// takes, and the grants the owner's dispose hands on as it closes the view.
+			const afterExit = { view: loadedTools(manager.getTools(scope)), record: recordFacts(ownerId) };
+			await callAsOwner("beta");
+			const afterNextCall = loadedTools(manager.getTools(scope));
+			const grants = manager.closeToolScope(scope).map(({ server, tool }) => ({ server, tool }));
+			expect({
+				launched: {
+					exitCode: launched.exitCode,
+					refused: launched.error?.includes(`Agent "${ownerId}" is already owned by another session generation.`),
+				},
+				before,
+				afterLaunch,
+				afterExit,
+				afterNextCall,
+				grants,
+			}).toEqual({
+				launched: { exitCode: 1, refused: true },
+				before: { view: [ALPHA_LOADED], record: { status: "running", mcpToolGrants: undefined } },
+				afterLaunch: [ALPHA_LOADED],
+				afterExit: { view: [ALPHA_LOADED], record: { status: "running", mcpToolGrants: undefined } },
+				afterNextCall: [ALPHA_LOADED, BETA_LOADED],
+				grants: [
+					{ server: "alpha", tool: LOADED_TOOL },
+					{ server: "beta", tool: LOADED_TOOL },
+				],
 			});
 		},
 		TEST_TIMEOUT_MS,
