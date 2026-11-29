@@ -11795,14 +11795,64 @@ mod tests {
 			// group; `\U` and `\L` run on, up to `\E`.
 			(r"s/.*/\L\u&/", "hello world\n", "Hello world\n"),
 			(r"s/a/\Ufoo\lBAR/", "ab\n", "FOObARb\n"),
+			(r"s/a/\Ufoo\Ebar/", "ab\n", "FOObarb\n"),
 			(r"s/\(\)\(H\)/\l\1\2/", "HELLO\n", "hELLO\n"),
+			(r"s/\(\)\(\)\(a\)/\u\1\2\3/", "ab\n", "ab\n"),
 			(r"s/\(a\)\(b\)/\U\1\E\2/", "ab\n", "Ab\n"),
-			// An escaped delimiter is the delimiter.
+			// An escaped delimiter is the delimiter, and --posix has no case
+			// conversion. `\c\\` is one escape, the control character of `\`,
+			// so the `U` after it is plain text.
 			(r"sUaU\UU", "aU\n", "UU\n"),
+			(r"s/a/\c\\Ux/", "a\n", "\u{1c}Ux\n"),
+			// An unknown escape gives its character, which a conversion
+			// converts. GNU sed copies an escaped non-ASCII character as it
+			// is: it drops a `\u` or `\l` and leaves `\U` and `\L` on.
+			(r"s/a/\qabc/", "a\n", "qabc\n"),
+			(r"s/a/\u\qabc/", "a\n", "Qabc\n"),
+			(r"s/a/\u\éx/", "a\n", "éx\n"),
+			(r"s/a/\U\éx/", "a\n", "éX\n"),
+			// In a replacement GNU sed reads `\b` as such an unknown escape,
+			// not as a backspace.
+			(r"s/a/\bx/", "a\n", "bx\n"),
+			(r"s/a/\u\bx/", "a\n", "Bx\n"),
+			(r"s/a/\U\bx/", "a\n", "BX\n"),
 		] {
 			let (code, capture) = crate::host::run_util::<Sed>(&[script], input, "/");
 			let out = capture.out();
 			assert_eq!((code, out.as_str()), (0, expected), "{script}: {}", capture.err());
+		}
+		let (code, capture) = crate::host::run_util::<Sed>(&["--posix", r"s/a/\Ux/"], "ab\n", "/");
+		assert_eq!((code, capture.out().as_str()), (0, "Uxb\n"), "{}", capture.err());
+		// A NUL ends the conversion of its piece of the replacement, which
+		// ends at the next escape: `\&`, `\\` and an unknown escape start
+		// another, converted, and so does a numeric escape that gives `&` or
+		// `\`, which GNU reads as `\&` or `\\`. Any other character it gives
+		// is plain text.
+		for (script, expected) in [
+			(r"s/a/\Ua\x00bc\&de/", &b"A\0bc&DE\n"[..]),
+			(r"s/a/\Ua\x00bc\\de/", &b"A\0bc\\DE\n"[..]),
+			(r"s/a/\Ua\x00bc\x26de/", &b"A\0bc&DE\n"[..]),
+			(r"s/a/\Ua\x00bc\x5cde/", &b"A\0bc\\DE\n"[..]),
+			(r"s/a/\Ua\x00bc\qde/", &b"A\0bcqDE\n"[..]),
+			(r"s/a/\Ua\x00bc\éde/", "A\0bcéDE\n".as_bytes()),
+			(r"s/a/\Ua\x00bc\d038de/", &b"A\0bc&DE\n"[..]),
+			(r"s/a/\Ua\x00bc\o134de/", &b"A\0bc\\DE\n"[..]),
+			(r"s/a/\Ua\x00bc\x41de/", &b"A\0bcAde\n"[..]),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
+			let stdout = capture.stdout();
+			assert_eq!((code, stdout.as_slice()), (0, expected), "{script}: {}", capture.err());
+		}
+		// A byte that is no UTF-8 character is copied as it is: `\U` goes on
+		// past it, and a `\u` before it changes nothing.
+		for (script, expected) in [
+			(r"s/\(\xff\)c/\U\1x/", &b"ab\xffXd\n"[..]),
+			(r"s/\(\xff\)c/\u\1x/", &b"ab\xffxd\n"[..]),
+		] {
+			let (mut host, capture) = Host::for_test("sed", &b"ab\xffcd\n"[..], "/");
+			let code = Sed { matches: test_matches(&[script]) }.run(&mut host);
+			let stdout = capture.stdout();
+			assert_eq!((code, stdout.as_slice()), (0, expected), "{script}: {}", capture.err());
 		}
 	}
 
