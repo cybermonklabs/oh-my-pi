@@ -3,7 +3,7 @@
  * subagent, and how its adoption lives on across that worker's life. Real child `AgentSession`s homed on one pooled
  * worker (the direct-module entry, wrapped by a test fixture), watched from main as a focused view watches them,
  * against a scripted OpenAI-compatible server. Also what main keeps of the subagents of a worker that exits, as a
- * crash ends it.
+ * crash ends it, and the MCP tools a subagent revived across such a crash comes back with.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -831,8 +831,11 @@ async function followUp(name: string): Promise<string> {
 	return result.error ?? result.output;
 }
 
-/** Cold revives go through the persisted factory a real main-thread root session hands main's lifecycle. */
-function installColdReviver(): void {
+/**
+ * Cold revives go through the persisted factory a real main-thread root session hands main's lifecycle; given
+ * `mcpManager`, the revived agents use that manager, as a host that keeps MCP per session hands it over.
+ */
+function installColdReviver(mcpManager?: MCPManager): void {
 	const model = modelRegistry.find("fake", "fake-model");
 	if (!model) throw new Error("fake model missing from the main registry");
 	const agent = new Agent({ initialState: { model, systemPrompt: ["root"], tools: [] }, convertToLlm });
@@ -852,6 +855,7 @@ function installColdReviver(): void {
 			settings,
 			enableLsp: false,
 			eventBus,
+			...(mcpManager ? { mcpManager: () => mcpManager } : {}),
 		}),
 		() => 0,
 	);
@@ -947,6 +951,14 @@ function reopenedFrom(manager: MCPManager, scope: string, seed?: string): string
 	} finally {
 		probe.dispose();
 	}
+}
+
+/**
+ * The scoped tools the MCP view of `id`'s live, worker-homed session sees in `manager`. That session's MCP tools are
+ * the proxies its worker minted from this view, and each call resolves through it.
+ */
+function liveViewOf(manager: MCPManager, id: string): string[] {
+	return loadedTools(manager.getTools(mirrorOf(id).sessionManager.getSessionId()));
 }
 
 /**
@@ -1342,6 +1354,49 @@ describe("a worker that exits leaves only its subagents' records on main", () =>
 					},
 					view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] },
 				},
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"(e) a subagent parked, revived warm, crashed and revived cold keeps the MCP tool its own view loaded, and no tool only the owner loaded",
+		async () => {
+			// If this regresses, a subagent revived from its transcript after its worker died, once revived warm on
+			// that worker, comes back without the MCP tool its own call loaded, or with one only another session
+			// loaded, so it holds other tools than those it ran with.
+			//
+			// Not proved here, nor by any case: this design leaves a window between the close of a worker session's
+			// view on main and the write of that view's grants onto its agent's record, which reaches main as a
+			// separate call. A crash inside it leaves no view open and a record with the grants of an earlier close,
+			// or none, and a cold revive reopens the view from those. Nor does this sequence isolate the exit hook's
+			// write of the grants: at the crash the record still holds the same grants from the park. Cases (a) and
+			// (d) prove that write.
+			settings = mcpSettings();
+			const manager = await connectLazyLoaders();
+			server.callsFirst("Revived", `mcp__alpha_${LOADER_TOOL}`);
+			const result = await runSubprocess(runOptions("Revived", { enableMCP: true, mcpManager: manager }));
+			const worker = pool.forThread(mirrorOf("Revived").home);
+			if (!worker) throw new Error("the worker of Revived is not in the pool");
+			const ran = { answer: result.error ?? result.output, view: liveViewOf(manager, "Revived") };
+			await AgentLifecycleManager.global().park("Revived");
+			// While the subagent is parked, the owner loads beta's tool: the subagent's view never saw it.
+			await loadAsOwner(manager, "beta");
+			// No cold reviver yet: only the adoption on its worker can revive the subagent.
+			const warm = { answer: await followUp("Revived"), view: liveViewOf(manager, "Revived") };
+			installColdReviver(manager);
+			// The worker ends with the revived session open on it, as a crash ends it.
+			worker.terminate("worker crashed: boom");
+			await worker.ended;
+			const cold = {
+				answer: await followUp("Revived"),
+				movedOff: mirrorOf("Revived").home !== worker.threadId,
+				view: liveViewOf(manager, "Revived"),
+			};
+			expect({ ran, warm, cold }).toEqual({
+				ran: { answer: answerOf("Revived"), view: [ALPHA_LOADED] },
+				warm: { answer: "remembered Revived", view: [ALPHA_LOADED] },
+				cold: { answer: "remembered Revived", movedOff: true, view: [ALPHA_LOADED] },
 			});
 		},
 		TEST_TIMEOUT_MS,

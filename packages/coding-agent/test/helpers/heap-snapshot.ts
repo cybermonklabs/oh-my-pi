@@ -134,50 +134,6 @@ export function countHeapStringsMatching(snapshot: V8HeapSnapshot, predicate: (t
 	return count;
 }
 
-/**
- * Count heap nodes in `snapshot` that have at least one own `"property"` edge
- * named `propertyName`.
- */
-export function countHeapObjectsWithProperty(snapshot: V8HeapSnapshot, propertyName: string): number {
-	const targetNameIndex = snapshot.strings.indexOf(propertyName);
-	if (targetNameIndex < 0) return 0;
-
-	const { node_fields: nodeFields, edge_fields: edgeFields, edge_types: edgeTypes } = snapshot.snapshot.meta;
-	const edgeCountOffset = nodeFields.indexOf("edge_count");
-	const edgeTypeOffset = edgeFields.indexOf("type");
-	const edgeNameOffset = edgeFields.indexOf("name_or_index");
-	const edgeTypeNames = edgeTypes[edgeTypeOffset];
-	if (edgeCountOffset < 0 || edgeTypeOffset < 0 || edgeNameOffset < 0 || !Array.isArray(edgeTypeNames)) {
-		throw new Error("Unexpected V8 heap snapshot edge schema");
-	}
-	const propertyEdgeType = edgeTypeNames.indexOf("property");
-	if (propertyEdgeType < 0) {
-		throw new Error("V8 heap snapshot edge types missing 'property'");
-	}
-
-	const nodeStride = nodeFields.length;
-	const edgeStride = edgeFields.length;
-	let count = 0;
-	let edgeCursor = 0;
-	for (let nodeOffset = 0; nodeOffset < snapshot.nodes.length; nodeOffset += nodeStride) {
-		const edgeCount = snapshot.nodes[nodeOffset + edgeCountOffset]!;
-		let matched = false;
-		for (let edge = 0; edge < edgeCount; edge++) {
-			const edgeOffset = (edgeCursor + edge) * edgeStride;
-			if (
-				snapshot.edges[edgeOffset + edgeTypeOffset] === propertyEdgeType &&
-				snapshot.edges[edgeOffset + edgeNameOffset] === targetNameIndex
-			) {
-				matched = true;
-				break;
-			}
-		}
-		if (matched) count++;
-		edgeCursor += edgeCount;
-	}
-	return count;
-}
-
 /** An edge of a {@link HeapGraph}: its kind, its name (a property, a variable, or an index) and its target. */
 export interface HeapEdge {
 	readonly type: string;

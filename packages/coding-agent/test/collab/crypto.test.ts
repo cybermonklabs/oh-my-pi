@@ -59,9 +59,9 @@ describe("collab crypto", () => {
 			);
 		const raw = (reqId: string, fromByte: string): Promise<Uint8Array> =>
 			sealSerialized(key, `{"t":"fetch-transcript","reqId":${reqId},"agentId":"a","fromByte":${fromByte}}`);
-		// NaN and Infinity serialize as `null`.
+		// NaN serializes as `null`, as either infinity does.
 		const refused: unknown[] = [];
-		for (const fromByte of [1.5, -1.75, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+		for (const fromByte of [1.5, -1.75, Number.NaN, 2 ** 53]) {
 			refused.push(await refusal(await seal(key, fetch(fromByte))));
 		}
 		refused.push(await refusal(await raw("7", `"${"x".repeat(1024)}"`)));
@@ -72,7 +72,7 @@ describe("collab crypto", () => {
 		expect(
 			refused.map(error => (error instanceof CollabFrameRefusedError ? [error.reqId, error.message] : error)),
 		).toEqual([
-			...Array.from({ length: 6 }, () => [7, FETCH_TRANSCRIPT_FROM_BYTE_REFUSAL]),
+			...Array.from({ length: 5 }, () => [7, FETCH_TRANSCRIPT_FROM_BYTE_REFUSAL]),
 			...Array.from({ length: 5 }, () => [undefined, FETCH_TRANSCRIPT_FROM_BYTE_REFUSAL]),
 		]);
 		expect(FETCH_TRANSCRIPT_FROM_BYTE_REFUSAL).toBe("fetch-transcript fromByte must be a safe integer");
