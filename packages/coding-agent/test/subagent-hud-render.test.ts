@@ -22,6 +22,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { type ObservableSession, SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -935,6 +936,23 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		await initTheme();
 	});
 
+	/**
+	 * Registers each of `ids` running in the registry InteractiveMode binds to, as a spawn does before the agent's
+	 * first frame; the TUI drops the row of a frame for an agent no registry holds.
+	 */
+	function spawnAgents(...ids: string[]): void {
+		for (const id of ids) {
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				session: null,
+				status: "running",
+			});
+		}
+	}
+
 	beforeEach(async () => {
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("@pi-subagent-observer-");
@@ -974,9 +992,11 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		setSystemTime();
 		vi.restoreAllMocks();
 		resetSettingsForTest();
+		AgentRegistry.resetGlobalForTests();
 	});
 
 	it("coalesces a burst of progress observer changes into one HUD rebuild and render request", async () => {
+		spawnAgents(...Array.from({ length: 6 }, (_, index) => `BurstAgent${index}`));
 		await mode.init({ suppressWelcomeIntro: true });
 		const requestRender = vi.spyOn(mode.ui, "requestRender").mockImplementation(() => {});
 		const mountHud = vi.spyOn(mode.subagentContainer, "addChild");
@@ -1004,6 +1024,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	});
 
 	it("does not repaint unchanged background progress after the HUD settles", async () => {
+		spawnAgents("Background");
 		await mode.init({ suppressWelcomeIntro: true });
 		const requestRender = vi.spyOn(mode.ui, "requestRender").mockImplementation(() => {});
 		const updateHud = vi.spyOn(SubagentHudComponent.prototype, "update");
@@ -1036,6 +1057,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 
 	it("repaints native checklist changes outside the terminal TODO window", async () => {
 		cfgDisplayPinnedAgents.override(Settings.instance, "off");
+		spawnAgents("Reviewer");
 		await mode.init({ suppressWelcomeIntro: true });
 		const cx: DescribeContext = {
 			cols: 120,
@@ -1083,6 +1105,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	it("repaints the transcript todo card after the sticky HUD auto-clears", async () => {
 		cfgDisplayPinnedAgents.override(Settings.instance, "off");
 		cfgTasksTodoClearDelay.override(session.settings, 0);
+		spawnAgents("Reviewer");
 		await mode.init({ suppressWelcomeIntro: true });
 		vi.useFakeTimers();
 		const target = "Verify transcript repaint";
@@ -1159,6 +1182,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 
 	it("advances a quiet call's elapsed marker by repainting the same HUD in place", async () => {
 		cfgDisplaySubagentLivePreview.override(Settings.instance, true);
+		spawnAgents("Sleeper");
 		await mode.init({ suppressWelcomeIntro: true });
 		vi.spyOn(mode.ui, "requestRender").mockImplementation(() => {});
 		vi.useFakeTimers();
@@ -1184,6 +1208,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 
 	it("repaints an identical new call after the elapsed timer painted the previous call", async () => {
 		cfgDisplaySubagentLivePreview.override(Settings.instance, true);
+		spawnAgents("Builder");
 		await mode.init({ suppressWelcomeIntro: true });
 		let painted = "";
 		vi.spyOn(mode.ui, "requestRender").mockImplementation(() => {

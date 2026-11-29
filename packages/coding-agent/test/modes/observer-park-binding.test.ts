@@ -1,15 +1,11 @@
 /**
- * A finished subagent's observer row leaves the TUI when the agent parks; what the row showed stays on the agent's
- * registry record, written when its run ends, and the status line's subagent cost total finds the agent by the main
- * session its record names.
+ * A finished subagent's observer row leaves the TUI once the agent has ended, and a frame that arrives after that
+ * brings no row back; what the row showed stays on the agent's registry record, written when its run ends.
  */
 import { describe, expect, it } from "bun:test";
-import * as os from "node:os";
 import * as path from "node:path";
-import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { bindObserverRowsToParks } from "@oh-my-pi/pi-coding-agent/modes/observer-park-binding";
-import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { recordRunSummary } from "@oh-my-pi/pi-coding-agent/task/run-record";
 import { hubModelRole, hubTaskText } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
 import { modelChip } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
@@ -24,8 +20,6 @@ import {
 } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 
-const ROOT_SESSION_ID = "root-session";
-const root = path.resolve("sessions", "root.jsonl");
 const artifacts = path.resolve("sessions", "root");
 
 /** Observers subscribed to one bus, and the emitter the task executor's frames go through. */
@@ -72,31 +66,35 @@ function progressOf(id: string, overrides: Partial<AgentProgress> = {}): AgentPr
 	};
 }
 
-/** A turn of `progress.id` starting, then its progress frame, as the task executor sends them; returns its start. */
-function startTurn(
-	emit: (channel: string, data: unknown) => void,
-	progress: AgentProgress,
+/** A lifecycle frame of `id`, as the task executor sends it. */
+function lifecycleOf(
+	id: string,
+	status: SubagentLifecyclePayload["status"],
 	parentToolCallId?: string,
 ): SubagentLifecyclePayload {
-	const started: SubagentLifecyclePayload = {
-		id: progress.id,
-		agent: "task",
-		agentSource: "bundled",
-		description: progress.description,
-		status: "started",
-		index: 0,
-		parentToolCallId,
-	};
-	emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, started);
-	emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
+	return { id, agent: "task", agentSource: "bundled", description: `Run ${id}`, status, index: 0, parentToolCallId };
+}
+
+/** A progress frame of `progress.id`, as the task executor sends it. */
+function progressFrame(progress: AgentProgress, parentToolCallId?: string): SubagentProgressPayload {
+	return {
 		index: 0,
 		agent: "task",
 		agentSource: "bundled",
 		task: progress.task,
 		parentToolCallId,
 		progress: { ...progress },
-	} satisfies SubagentProgressPayload);
-	return started;
+	};
+}
+
+/** A turn of `progress.id` starting, then its progress frame, as the task executor sends them. */
+function startTurn(
+	emit: (channel: string, data: unknown) => void,
+	progress: AgentProgress,
+	parentToolCallId?: string,
+): void {
+	emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycleOf(progress.id, "started", parentToolCallId));
+	emit(TASK_SUBAGENT_PROGRESS_CHANNEL, progressFrame(progress, parentToolCallId));
 }
 
 /** One run of `progress.id` to its end, as the task executor sends its frames and writes the record. */
@@ -106,39 +104,26 @@ function finishRun(
 	progress: AgentProgress,
 	parentToolCallId?: string,
 ): void {
-	const started = startTurn(emit, progress, parentToolCallId);
+	startTurn(emit, progress, parentToolCallId);
 	recordRunSummary(registry, progress.id, progress);
-	emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { ...started, status: "completed" } satisfies SubagentLifecyclePayload);
+	emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycleOf(progress.id, "completed", parentToolCallId));
 }
 
-/**
- * Registers the subagent `id` as the task executor spawns it: the session registers it, then the executor records
- * the main session it was spawned under.
- */
-function spawn(registry: AgentRegistry, id: string, sessionFile: string | null, rootSessionId = ROOT_SESSION_ID): void {
+/** Registers the subagent `id` as the task executor's session does when it spawns it. */
+function spawn(registry: AgentRegistry, id: string, sessionFile: string | null): void {
 	registry.register({ id, displayName: "task", kind: "sub", parentId: MAIN_AGENT_ID, session: null, sessionFile });
-	registry.setHistory(id, { rootSessionId });
 }
 
-function treeCost(
-	registry: AgentRegistry,
-	observers: SessionObserverRegistry,
-	rootSessionFile: string | undefined = root,
-): number {
-	return sumSubagentTreeCost({
-		refs: registry.list(),
-		observers,
-		rootSessionFile,
-		rootSessionId: ROOT_SESSION_ID,
-		sessionCosts: new WeakMap(),
-	});
+/** A host's reading of whether an agent has a session file, as `InteractiveMode` gives the binding. */
+function hostHasSessionFile(ref: AgentRef): boolean {
+	return ref.sessionFile !== null;
 }
 
 function rowIds(observers: SessionObserverRegistry): string[] {
 	return observers.getSessions().map(row => row.id);
 }
 
-describe("observer rows of parked agents", () => {
+describe("observer rows of ended agents", () => {
 	it("leave when the agent parks or leaves the registry, after the pending reconcile, with their list places", () => {
 		// Regression: every finished subagent's row stays in the TUI for the whole session; or a row leaves before
 		// the todo reconcile its run's end scheduled has read it, so the matching todo stays open; or a revived
@@ -146,7 +131,7 @@ describe("observer rows of parked agents", () => {
 		const registry = new AgentRegistry();
 		const { observers, emit } = observe();
 		const rowsBeforeRemove: string[][] = [];
-		const unbind = bindObserverRowsToParks(registry, observers, () => {
+		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {
 			rowsBeforeRemove.push(rowIds(observers));
 		});
 		try {
@@ -169,6 +154,7 @@ describe("observer rows of parked agents", () => {
 			registry.setStatus("Sibling", "parked");
 			expect(rowIds(observers)).toEqual(["Helper"]);
 			// The call's last row is gone: a revived run's row takes a fresh place, after the rows that stayed.
+			registry.setStatus("Worker", "running");
 			finishRun(registry, emit, progressOf("Worker"), "call-1");
 			expect(rowIds(observers)).toEqual(["Helper", "Worker"]);
 
@@ -181,47 +167,170 @@ describe("observer rows of parked agents", () => {
 		}
 	}, 15_000);
 
-	it("keep a parked agent's cost in its own session's tree total, and no other session's", () => {
-		// Regression: once a parked agent's row leaves, the status line's subagent cost drops its spend (one that ran
-		// in memory has no transcript to place it by), or counts an agent of another main session that this
-		// session's observer happened to see.
+	it("leave when an agent with no session file is set aborted, as its worker's exit ends it", () => {
+		// Regression: an agent with no session file ends `aborted` when its worker exits, where a normal park sets
+		// `parked`, so its row stays in the TUI for the whole session.
 		const registry = new AgentRegistry();
 		const { observers, emit } = observe();
-		const unbind = bindObserverRowsToParks(registry, observers, () => {});
+		const rowsBeforeRemove: string[][] = [];
+		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {
+			rowsBeforeRemove.push(rowIds(observers));
+		});
+		try {
+			spawn(registry, "InMemory", null);
+			spawn(registry, "Helper", path.join(artifacts, "Helper.jsonl"));
+			finishRun(registry, emit, progressOf("InMemory"), "call-1");
+			finishRun(registry, emit, progressOf("Helper"), "call-2");
+			expect(rowIds(observers)).toEqual(["InMemory", "Helper"]);
+
+			registry.setStatus("InMemory", "aborted");
+			expect(rowsBeforeRemove).toEqual([["InMemory", "Helper"]]);
+			expect(rowIds(observers)).toEqual(["Helper"]);
+		} finally {
+			unbind();
+			observers.dispose();
+		}
+	}, 15_000);
+
+	it("stay for an agent killed with a session file, which can still resume, as the host or its guest says", () => {
+		// Regression: a kill sets `aborted` too, but an agent killed with a session file can still resume, so
+		// dropping its row loses it from the hub and HUD; a collaboration guest's mirror holds the host's agents with
+		// no session file, so reading the ref's own file there drops the row of every killed agent.
+		const registry = new AgentRegistry();
+		const { observers, emit } = observe();
+		const rowsBeforeRemove: string[][] = [];
+		// Whether each agent has a session file, as the host's snapshots tell a guest.
+		const hostSnapshot: Record<string, boolean> = { Killed: true, Mirrored: true };
+		const unbind = bindObserverRowsToParks(
+			registry,
+			observers,
+			ref => hostSnapshot[ref.id] === true,
+			() => {
+				rowsBeforeRemove.push(rowIds(observers));
+			},
+		);
+		try {
+			spawn(registry, "Killed", path.join(artifacts, "Killed.jsonl"));
+			// A guest's mirror of a host agent that has a transcript.
+			spawn(registry, "Mirrored", null);
+			finishRun(registry, emit, progressOf("Killed"), "call-1");
+			finishRun(registry, emit, progressOf("Mirrored"), "call-2");
+
+			registry.setStatus("Killed", "aborted", registry.get("Killed"));
+			registry.setStatus("Mirrored", "aborted", registry.get("Mirrored"));
+			expect([registry.get("Killed")?.status, registry.get("Mirrored")?.status]).toEqual(["aborted", "aborted"]);
+			expect(rowsBeforeRemove).toEqual([]);
+			expect(rowIds(observers)).toEqual(["Killed", "Mirrored"]);
+		} finally {
+			unbind();
+			observers.dispose();
+		}
+	}, 15_000);
+});
+
+describe("observer frames after an agent has ended", () => {
+	it("bring no row back with a failed frame after the agent parked, which the pending reconcile reads first", () => {
+		// Regression: a `failed` frame that reaches the observer after the agent parked (a worker's lost run result)
+		// makes the row again, for the rest of the session; or the row leaves before the todo reconcile has read the
+		// failure.
+		const registry = new AgentRegistry();
+		const { observers, emit } = observe();
+		const statusesBeforeRemove: (string | undefined)[] = [];
+		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {
+			statusesBeforeRemove.push(observers.getSession("Worker")?.status);
+		});
 		try {
 			spawn(registry, "Worker", path.join(artifacts, "Worker.jsonl"));
-			spawn(registry, "InMemory", null);
-			// A subagent of an earlier main session's tree, which this session's observer saw run.
-			spawn(registry, "Elsewhere", null, "previous-session");
-			// Records restored from transcripts written before records named their session: their files decide.
-			registry.register({
-				id: "Restored",
-				displayName: "task",
-				kind: "sub",
-				parentId: MAIN_AGENT_ID,
-				session: null,
-				sessionFile: path.join(artifacts, "Restored.jsonl"),
-				status: "parked",
-				history: { metrics: { tokens: 1, requests: 1, tools: 0, cost: 0.125, durationMs: 0 } },
-			});
-			registry.register({
-				id: "Stray",
-				displayName: "task",
-				kind: "sub",
-				parentId: MAIN_AGENT_ID,
-				session: null,
-				sessionFile: path.resolve("sessions", "old", "Stray.jsonl"),
-				status: "parked",
-				history: { metrics: { tokens: 1, requests: 1, tools: 0, cost: 8, durationMs: 0 } },
-			});
-			finishRun(registry, emit, progressOf("Worker", { cost: 0.25 }));
-			finishRun(registry, emit, progressOf("InMemory", { cost: 0.5 }));
-			finishRun(registry, emit, progressOf("Elsewhere", { cost: 4 }));
-			expect(treeCost(registry, observers)).toBeCloseTo(0.875, 10);
-
-			for (const id of ["Worker", "InMemory", "Elsewhere"]) registry.setStatus(id, "parked");
+			finishRun(registry, emit, progressOf("Worker"));
+			registry.setStatus("Worker", "parked");
 			expect(rowIds(observers)).toEqual([]);
-			expect(treeCost(registry, observers)).toBeCloseTo(0.875, 10);
+
+			emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycleOf("Worker", "failed"));
+			expect(statusesBeforeRemove).toEqual(["completed", "failed"]);
+			expect(rowIds(observers)).toEqual([]);
+		} finally {
+			unbind();
+			observers.dispose();
+		}
+	}, 15_000);
+
+	it("bring no row back with the last frames of a keepAlive: false run, after the observer's notice of each", () => {
+		// Regression: a `keepAlive: false` run unregisters its agent, then sends its last progress frame and its end
+		// frame; each makes the row again (the progress one with the run's whole yield data) for the rest of the
+		// session; or the row leaves before the observer's listeners hear the end frame, so the todo reconcile never
+		// sees it.
+		const registry = new AgentRegistry();
+		const { observers, emit } = observe();
+		const heard: string[] = [];
+		observers.onChange(kind => {
+			heard.push(kind);
+		});
+		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {
+			heard.push(`beforeRemove:${observers.getSession("Helper")?.status}`);
+		});
+		try {
+			spawn(registry, "Helper", null);
+			startTurn(emit, progressOf("Helper", { status: "running" }));
+			registry.unregister("Helper");
+			expect(rowIds(observers)).toEqual([]);
+
+			heard.length = 0;
+			emit(
+				TASK_SUBAGENT_PROGRESS_CHANNEL,
+				progressFrame(progressOf("Helper", { extractedToolData: { yield: [{ large: true }] } })),
+			);
+			expect(rowIds(observers)).toEqual([]);
+			emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycleOf("Helper", "completed"));
+			expect(rowIds(observers)).toEqual([]);
+			// Each frame's notice, then the row's removal: the reconcile reads the run's end before the row goes.
+			expect(heard).toEqual([
+				"progress",
+				"beforeRemove:active",
+				"lifecycle",
+				"lifecycle",
+				"beforeRemove:completed",
+				"lifecycle",
+			]);
+		} finally {
+			unbind();
+			observers.dispose();
+		}
+	}, 15_000);
+
+	it("keep the row a revive's started frame makes after the agent parked, before or after its status changes", () => {
+		// Regression: a revived agent's next turn shows no row in the hub or HUD because its agent was parked when
+		// the turn's first frames arrived.
+		const registry = new AgentRegistry();
+		const { observers, emit } = observe();
+		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {});
+		try {
+			spawn(registry, "Worker", path.join(artifacts, "Worker.jsonl"));
+			finishRun(registry, emit, progressOf("Worker"));
+			registry.setStatus("Worker", "parked");
+			expect(rowIds(observers)).toEqual([]);
+
+			// The revived turn's start reaches the observer while the registry still says `parked`.
+			emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycleOf("Worker", "started"));
+			expect(rowIds(observers)).toEqual(["Worker"]);
+			registry.setStatus("Worker", "running");
+			emit(TASK_SUBAGENT_PROGRESS_CHANNEL, progressFrame(progressOf("Worker", { status: "running" })));
+			expect(observers.getSession("Worker")?.status).toBe("active");
+		} finally {
+			unbind();
+			observers.dispose();
+		}
+	}, 15_000);
+
+	it("keep a row its started frame made for an agent the registry does not hold yet, as a collaboration guest's", () => {
+		// Regression: a collaboration guest's registry learns of a host agent from snapshots sent up to 100 ms after
+		// that agent's frames, so a live subagent's row would leave on its next progress frame.
+		const registry = new AgentRegistry();
+		const { observers, emit } = observe();
+		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {});
+		try {
+			startTurn(emit, progressOf("HostWorker", { status: "running" }));
+			emit(TASK_SUBAGENT_PROGRESS_CHANNEL, progressFrame(progressOf("HostWorker", { status: "running" })));
+			expect(observers.getSession("HostWorker")?.status).toBe("active");
 		} finally {
 			unbind();
 			observers.dispose();
@@ -230,10 +339,10 @@ describe("observer rows of parked agents", () => {
 });
 
 describe("an agent's registry record", () => {
-	it("keeps its run's one-line description, model and metrics at run end, and its main session through a rebind", () => {
+	it("keeps its run's one-line description, model and metrics at run end, the description one bounded line", () => {
 		// Regression: a parked agent's record names no task, model, role or usage once its row leaves; or it keeps
-		// the task text; or a later run's write drops the park's cumulative bill; or a session re-attached on a new
-		// transcript loses the main session the record names, so the status line no longer places the agent.
+		// the task text, or a description too long for a hub row; or a later run's write drops the park's cumulative
+		// bill.
 		const registry = new AgentRegistry();
 		spawn(registry, "Worker", path.join(artifacts, "Worker.jsonl"));
 		spawn(registry, "Worker.Child", null);
@@ -256,7 +365,6 @@ describe("an agent's registry record", () => {
 			}),
 		);
 		expect(registry.get("Worker")?.history).toMatchObject({
-			rootSessionId: ROOT_SESSION_ID,
 			description: "Index the repository",
 			modelRole: "smol",
 			resolvedModel: "openai/gpt-5-mini",
@@ -272,23 +380,15 @@ describe("an agent's registry record", () => {
 			},
 		});
 
-		// The park's cumulative bill, then a second run.
+		// The park's cumulative bill, then a second run whose description is longer than a hub row shows.
 		registry.setHistory("Worker", { directCost: 0.4 }, path.join(artifacts, "Worker.jsonl"));
-		recordRunSummary(registry, "Worker", progressOf("Worker", { description: "Index it again", toolCount: 9 }));
-		expect(registry.get("Worker")?.history).toMatchObject({
-			description: "Index it again",
-			directCost: 0.4,
-			metrics: { tools: 9 },
-		});
-
-		// A session re-attached on a new transcript starts a new bill, and the agent stays in its main session's tree.
-		const replacement = path.join(artifacts, "Worker-replacement.jsonl");
-		expect(registry.attachSession("Worker", {} as AgentSessionHandle, replacement)).toBe(true);
-		expect(registry.get("Worker")?.history?.directCost).toBeUndefined();
-		expect(registry.get("Worker")?.history).toMatchObject({
-			rootSessionId: ROOT_SESSION_ID,
-			description: "Index it again",
-		});
+		const label = `Index ${"one more package, ".repeat(40)}`;
+		recordRunSummary(registry, "Worker", progressOf("Worker", { description: `${label}\nthen stop`, toolCount: 9 }));
+		const history = registry.get("Worker")?.history;
+		expect(history).toMatchObject({ directCost: 0.4, metrics: { tools: 9 } });
+		const kept = history?.description ?? "";
+		expect([...kept]).toHaveLength(200);
+		expect(label.startsWith(kept.slice(0, -1))).toBe(true);
 
 		// A run with no description leaves the record none: it never takes the task text.
 		recordRunSummary(registry, "Worker.Child", progressOf("Worker.Child", { description: undefined }));
@@ -303,7 +403,7 @@ describe("a parked agent with no observer row", () => {
 		// parked record instead of the turn.
 		const registry = new AgentRegistry();
 		const { observers, emit } = observe();
-		const unbind = bindObserverRowsToParks(registry, observers, () => {});
+		const unbind = bindObserverRowsToParks(registry, observers, hostHasSessionFile, () => {});
 		try {
 			spawn(registry, "Worker", path.join(artifacts, "Worker.jsonl"));
 			finishRun(
@@ -344,6 +444,7 @@ describe("a parked agent with no observer row", () => {
 				cost: 0.01,
 				durationMs: 500,
 			});
+			registry.setStatus("Worker", "running");
 			startTurn(emit, turn);
 			const observed = observers.getSession("Worker");
 			expect(hubTaskText(ref, observed)).toBe("Index the repository again");
@@ -354,18 +455,5 @@ describe("a parked agent with no observer row", () => {
 			unbind();
 			observers.dispose();
 		}
-	}, 15_000);
-});
-
-describe("the subagent tree cost of a run with no session", () => {
-	it("counts a subagent on a leased temporary transcript that names the current main session", () => {
-		// Regression: with no session file (`--no-session`), the status line's subagent cost leaves out every
-		// subagent, whose transcripts sit in a temporary lease outside any session tree.
-		const registry = new AgentRegistry();
-		spawn(registry, "Leased", path.join(os.tmpdir(), "omp-task-0", "Leased.jsonl"));
-		recordRunSummary(registry, "Leased", progressOf("Leased", { cost: 0.25 }));
-		registry.setStatus("Leased", "parked");
-
-		expect(treeCost(registry, new SessionObserverRegistry(), undefined)).toBeCloseTo(0.25, 10);
 	}, 15_000);
 });

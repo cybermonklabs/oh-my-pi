@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, Usage } from "@oh-my-pi/pi-ai";
@@ -71,6 +72,40 @@ function ref(id: string, overrides: Partial<AgentRef> & { cost?: number } = {}):
 	};
 }
 
+const ROOT_SESSION_ID = "root-session";
+
+/** {@link ref} whose record names `rootSessionId` as its main session, as the executor writes it at spawn. */
+function rooted(id: string, rootSessionId: string, overrides: Partial<AgentRef> & { cost?: number } = {}): AgentRef {
+	const base = ref(id, overrides);
+	return { ...base, history: { ...base.history, rootSessionId } };
+}
+
+/** Observers that saw one progress frame of each `[id, cost]` run, as this session's TUI observer does. */
+function observing(runs: readonly (readonly [string, number])[]): SessionObserverRegistry {
+	const observers = new SessionObserverRegistry();
+	const listeners: ((data: unknown) => void)[] = [];
+	observers.subscribeToEventBus(
+		{
+			on: (channel, listener) => {
+				if (channel === "task:subagent:progress") listeners.push(listener);
+				return () => {};
+			},
+		},
+		{ on: () => () => {} },
+	);
+	for (const [id, cost] of runs) {
+		const frame = {
+			index: 0,
+			agent: "task",
+			agentSource: "bundled",
+			task: "t",
+			progress: { id, tokens: 1, requests: 1, toolCount: 0, cost, durationMs: 0 },
+		};
+		for (const listener of listeners) listener(frame);
+	}
+	return observers;
+}
+
 describe("sumSubagentTreeCost", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -139,6 +174,52 @@ describe("sumSubagentTreeCost", () => {
 			sessionCosts: new WeakMap(),
 		});
 		expect(cost).toBeCloseTo(0.25);
+	});
+
+	it("counts a parked subagent by the main session its record names, with no observer row and no transcript", () => {
+		// Regression: a subagent that ran without a transcript leaves the status line's subagent cost once its
+		// observer row has left at park; or an agent of another main session counts because this session's observer
+		// saw it run.
+		const cost = sumSubagentTreeCost({
+			refs: [
+				// The record names this main session: it counts, with no transcript and no observer row.
+				rooted("InMemory", ROOT_SESSION_ID, { sessionFile: null, cost: 0.5 }),
+				// The record names another main session: it stays out, though this session's observer saw it.
+				rooted("Elsewhere", "previous-session", { sessionFile: null, cost: 4 }),
+				// Records with no main session (restored from transcripts written before records named one): the
+				// transcript decides, inside the root's tree or not.
+				ref("Restored", { cost: 0.1 }),
+				ref("Stray", { sessionFile: path.resolve("sessions", "old", "Stray.jsonl"), cost: 8 }),
+				// No main session and no transcript: it counts while this session's observer tracks it.
+				ref("Unnamed", { sessionFile: null }),
+			],
+			observers: observing([
+				["Elsewhere", 4],
+				["Unnamed", 0.025],
+			]),
+			rootSessionFile: root,
+			rootSessionId: ROOT_SESSION_ID,
+			sessionCosts: new WeakMap(),
+		});
+		expect(cost).toBeCloseTo(0.625, 10);
+	});
+
+	it("counts a subagent on a leased temporary transcript in a run with no session file", () => {
+		// Regression: in a run with no session file (`--no-session`), the status line's subagent cost leaves out
+		// every subagent, whose transcripts sit in a temporary lease outside any session tree.
+		const cost = sumSubagentTreeCost({
+			refs: [
+				rooted("Leased", ROOT_SESSION_ID, {
+					sessionFile: path.join(os.tmpdir(), "omp-task-0", "Leased.jsonl"),
+					cost: 0.25,
+				}),
+			],
+			observers: new SessionObserverRegistry(),
+			rootSessionFile: undefined,
+			rootSessionId: ROOT_SESSION_ID,
+			sessionCosts: new WeakMap(),
+		});
+		expect(cost).toBeCloseTo(0.25, 10);
 	});
 
 	it("keeps cumulative direct billing across changing tails and compaction without scanning session statistics", async () => {

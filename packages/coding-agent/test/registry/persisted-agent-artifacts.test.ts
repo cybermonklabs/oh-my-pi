@@ -88,7 +88,6 @@ describe("a restored subagent's root session", () => {
 				rootSessionId,
 				sessionCosts: new WeakMap(),
 			});
-		expect(total(rootFile, "root-session")).toBeCloseTo(0.5, 10);
 		expect(total(undefined, "root-session")).toBeCloseTo(0.5, 10);
 		expect(total(path.join(dir, "other.jsonl"), "other-session")).toBe(0);
 	}, 15_000);

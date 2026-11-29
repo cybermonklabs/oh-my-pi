@@ -71,6 +71,16 @@ export interface ObservableSession {
 /** Coarse source of an observer change; callers use it to separate lifecycle work from high-frequency progress. */
 export type SessionObserverChangeKind = "main" | "reset" | "lifecycle" | "progress";
 
+/**
+ * One frame the registry applied: the row it touched, whether it was a lifecycle `started` frame, and whether it made
+ * the row.
+ */
+export interface ObservedFrame {
+	readonly id: string;
+	readonly started: boolean;
+	readonly made: boolean;
+}
+
 const STATUS_MAP: Record<string, ObservableSession["status"]> = {
 	started: "active",
 	completed: "completed",
@@ -90,6 +100,7 @@ function endedProgress(progress: AgentProgress): AgentProgress {
 export class SessionObserverRegistry {
 	#sessions = new Map<string, ObservableSession>();
 	#listeners = new Set<(kind: SessionObserverChangeKind) => void>();
+	#frameListeners = new Set<(frame: ObservedFrame) => void>();
 	#eventBusUnsubscribers: Array<() => void> = [];
 	#sortOrderById = new Map<string, number>();
 	#parentSortOrderById = new Map<string, number>();
@@ -103,6 +114,19 @@ export class SessionObserverRegistry {
 
 	#notifyListeners(kind: SessionObserverChangeKind): void {
 		for (const cb of this.#listeners) cb(kind);
+	}
+
+	/**
+	 * Add a listener for each frame the registry applies, called after the {@link onChange} listeners have heard that
+	 * frame's change. Returns unsubscribe function.
+	 */
+	onFrame(cb: (frame: ObservedFrame) => void): () => void {
+		this.#frameListeners.add(cb);
+		return () => this.#frameListeners.delete(cb);
+	}
+
+	#notifyFrame(frame: ObservedFrame): void {
+		for (const cb of this.#frameListeners) cb(frame);
 	}
 
 	#ensureSortOrder(id: string): number {
@@ -216,6 +240,7 @@ export class SessionObserverRegistry {
 		this.#parentSortOrderById.clear();
 		this.#nextSortOrder = 0;
 		this.#listeners.clear();
+		this.#frameListeners.clear();
 	}
 
 	subscribeToEventBus(eventBus: EventBusLike, subagentEventBus: EventBusLike): void {
@@ -280,6 +305,7 @@ export class SessionObserverRegistry {
 							});
 						}
 						this.#notifyListeners("lifecycle");
+						this.#notifyFrame({ id: payload.id, started: payload.status === "started", made: !existing });
 					}),
 				),
 			);
@@ -323,6 +349,7 @@ export class SessionObserverRegistry {
 							});
 						}
 						this.#notifyListeners("progress");
+						this.#notifyFrame({ id, started: false, made: !existing });
 					}),
 				),
 			);

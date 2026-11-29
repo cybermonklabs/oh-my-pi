@@ -4913,18 +4913,25 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#agentRegistrySubscriptionTarget !== registry) {
 			this.#agentRegistryUnsubscribe?.();
 			this.#agentRegistrySubscriptionTarget = registry;
+			// A parked or removed agent's observer row leaves, after the todo reconcile its run's end scheduled. Bound
+			// before the listener below, so a park runs the pending observer UI sync only when something else
+			// scheduled it.
+			const guest = this.collabGuest;
+			const unbindParks = bindObserverRowsToParks(
+				registry,
+				this.#observerRegistry,
+				// A guest's mirror holds the host's agents with no session file: the host's snapshots say which have one.
+				guest ? ref => guest.hasSessionFile(ref.id) : ref => ref.sessionFile !== null,
+				() => this.#flushPendingObserverUiSync(),
+			);
 			const unsubscribe = registry.onChange(() => {
 				// Restoring a roster emits one event per agent. Rebuild the badge and
 				// lists once per burst through the observer scheduler.
 				this.#scheduleObserverUiSync("progress");
 			});
-			// A parked or removed agent's observer row leaves, after the todo reconcile its run's end scheduled.
-			const unbindParks = bindObserverRowsToParks(registry, this.#observerRegistry, () =>
-				this.#flushPendingObserverUiSync(),
-			);
 			this.#agentRegistryUnsubscribe = () => {
-				unsubscribe();
 				unbindParks();
+				unsubscribe();
 			};
 		}
 		const agentIds = getRunningSubagentBadgeAgentIds(registry);
