@@ -26,7 +26,7 @@ import {
 import { buildSessionContext } from "./session-context";
 import type { FileEntry, RawFileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
-import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
+import { isExternalizableImagePosition, isImageUrlPosition, isPersistenceTruncatedString } from "./session-persistence";
 import { FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix } from "./session-header-id";
@@ -586,14 +586,11 @@ export async function visitEntriesFromFile(
 	}
 }
 
-function hasImageUrl(value: unknown): value is { image_url: string } {
-	return typeof value === "object" && value !== null && "image_url" in value && typeof value.image_url === "string";
-}
-
-/** A persisted blob reference and the field that holds it. */
+/** A persisted blob reference and the place that holds it. */
 interface BlobRefSite {
-	holder: Record<string, unknown>;
-	key: string;
+	/** The object whose field `key` holds the reference, or the array whose element `key` holds it. */
+	holder: Record<string, unknown> | unknown[];
+	key: string | number;
 	ref: string;
 	/** Provider image URLs persist the whole data URL; image payloads persist bare base64. */
 	asDataUrl: boolean;
@@ -601,6 +598,10 @@ interface BlobRefSite {
 
 /**
  * Collect the blob references in session image blocks and provider image URLs.
+ * An array's elements, a string one too, sit under the array's key, as they do
+ * where persistence externalizes an image, so a provider image URL
+ * ({@link isImageUrlPosition}) is a field `image_url` or a string listed under
+ * it, through any depth of arrays.
  * Snapcompact frames stay as references until context rebuilding selects them.
  * The walk keeps its own stack ({@link runNested}), so it reads a value as deep
  * as `JSON.parse` reads (over a hundred times what a recursive walk's stack allows).
@@ -626,8 +627,12 @@ function* blobRefSitesIn(
 
 	if (Array.isArray(node)) {
 		open.add(node);
-		for (const item of node) {
+		for (let index = 0; index < node.length; index++) {
+			const item: unknown = node[index];
 			if (typeof item === "object" && item !== null) yield blobRefSitesIn(item, key, sites, open);
+			else if (isImageUrlPosition(item, key) && isBlobRef(item)) {
+				sites.push({ holder: node, key: index, ref: item, asDataUrl: true });
+			}
 		}
 		open.delete(node);
 		return;
@@ -638,14 +643,13 @@ function* blobRefSitesIn(
 		sites.push({ holder, key: "result", ref: holder.result, asDataUrl: false });
 	}
 
-	if (hasImageUrl(node) && isBlobRef(node.image_url)) {
-		sites.push({ holder, key: "image_url", ref: node.image_url, asDataUrl: true });
-	}
-
 	open.add(holder);
 	for (const childKey in holder) {
 		const child = holder[childKey];
 		if (typeof child === "object" && child !== null) yield blobRefSitesIn(child, childKey, sites, open);
+		else if (isImageUrlPosition(child, childKey) && isBlobRef(child)) {
+			sites.push({ holder, key: childKey, ref: child, asDataUrl: true });
+		}
 	}
 	open.delete(holder);
 }
@@ -714,6 +718,17 @@ function blobSiteKey(site: BlobRefSite): string {
 	return `${site.asDataUrl ? "url" : "base64"}:${site.ref}`;
 }
 
+/**
+ * Put `data` in place of the reference at `site`, throwing where the site does
+ * not take it (a read-only field or a frozen holder), as a strict assignment
+ * throws, so a reference never stays unresolved without an error.
+ */
+function setBlobRefSite(site: BlobRefSite, data: string): void {
+	if (!Reflect.set(site.holder, site.key, data)) {
+		throw new TypeError(`Cannot assign the resolved blob to read-only property '${String(site.key)}'`);
+	}
+}
+
 async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore): Promise<void> {
 	const semaphore = new Semaphore(BLOB_READ_CONCURRENCY);
 	const resolved = new Map<string, Promise<string>>();
@@ -734,7 +749,7 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore)
 				})();
 				resolved.set(key, data);
 			}
-			site.holder[site.key] = await data;
+			setBlobRefSite(site, await data);
 		}),
 	);
 }
@@ -763,7 +778,7 @@ export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: Bl
 				: resolveImageDataSync(blobStore, site.ref);
 			resolved.set(key, data);
 		}
-		site.holder[site.key] = data;
+		setBlobRefSite(site, data);
 	}
 }
 
