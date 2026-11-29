@@ -894,3 +894,23 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 	}
 }
+
+/** A fresh spawn's id is held by another agent generation, so the spawn may not take it. */
+export class AgentIdOwnedError extends Error {
+	constructor(agentId: string) {
+		super(`Agent "${agentId}" is already owned by another session generation.`);
+	}
+}
+
+/**
+ * Whether a fresh spawn may register `id` in `registry`: no agent holds it, or the one that does is a provably-dead
+ * parked corpse — no live session, no reviver — which this reclaims (#8490). Reclaiming leaves the corpse's transcript
+ * readable at `history://`. The isolation runner asks before it opens the workspace, and `createAgentSession` before
+ * it writes the transcript it was handed, so a refused spawn changes nothing another agent owns.
+ */
+export async function freeAgentIdForSpawn(registry: AgentRegistryApi, id: string): Promise<boolean> {
+	const current = registry.get(id);
+	if (!current) return true;
+	const lifecycle = AgentLifecycleManager.global();
+	return lifecycle.manages(registry) && (await lifecycle.reclaimDeadCorpse(id, current));
+}

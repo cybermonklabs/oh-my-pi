@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { __resetDirsFromEnvForTests, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -371,11 +371,14 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 		await temp.remove();
 	}, 30_000);
 
-	/** Models whose `mock/mock-model` answers every request with one line, and whose task labels resolve at once. */
-	function stubModels(authStorage: AuthStorage): ModelRegistry {
+	/** Models whose `mock/mock-model` answers every request with one line by default, and whose task labels resolve at once. */
+	function stubModels(
+		authStorage: AuthStorage,
+		handler: MockHandler = () => ({ content: ["The launch's reply."] }),
+	): ModelRegistry {
 		authStorage.keys.setRuntime("mock", "test-key");
 		const modelRegistry = new ModelRegistry(authStorage);
-		const mock = createMockModel({ handler: () => ({ content: ["The launch's reply."] }) });
+		const mock = createMockModel({ handler });
 		const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
 		// The label resolves at once, so a label frame sent before a refusal is among the frames recorded.
@@ -383,8 +386,9 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 		return modelRegistry;
 	}
 
-	/** An isolated launch of `OWNER_ID` in `repoRoot` on the stub models, through the isolation runner. */
+	/** An isolated launch of `agentId` (default `OWNER_ID`) in `repoRoot` on the stub models, through the isolation runner. */
 	function launchIsolated(args: {
+		agentId?: string;
 		repoRoot: string;
 		artifactsDir: string;
 		mergeMode: "patch" | "branch";
@@ -393,7 +397,9 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 		eventBus?: EventBus;
 		subagentEventBus?: EventBus;
 		keepAlive?: boolean;
+		signal?: AbortSignal;
 	}): Promise<SingleResult> {
+		const id = args.agentId ?? OWNER_ID;
 		return runIsolatedSubprocess({
 			baseOptions: {
 				cwd: args.repoRoot,
@@ -408,7 +414,7 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 				task: "The launch's task",
 				assignment: "The launch's assignment",
 				index: 1,
-				id: OWNER_ID,
+				id,
 				parentToolCallId: "launch-call",
 				modelOverride: "mock/mock-model",
 				authStorage: args.authStorage,
@@ -426,15 +432,16 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 				enableMCP: false,
 				enableIrc: false,
 				keepAlive: args.keepAlive,
+				signal: args.signal,
 				eventBus: args.eventBus,
 				subagentEventBus: args.subagentEventBus,
 			},
 			context: { repoRoot: args.repoRoot },
 			openWorkspace: nativeWorkspace(undefined),
-			agentId: OWNER_ID,
+			agentId: id,
 			mergeMode: args.mergeMode,
 			artifactsDir: args.artifactsDir,
-			buildFailureResult: error => ({ ...result(OWNER_ID), exitCode: 1, error: String(error) }),
+			buildFailureResult: error => ({ ...result(id), exitCode: 1, error: String(error) }),
 		});
 	}
 
@@ -600,4 +607,133 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 			authStorage.close();
 		}
 	}, 60_000);
+
+	const releasePaths: ReadonlyArray<{
+		name: string;
+		agentId: string;
+		makeHandler?: () => MockHandler;
+		throwBeforeRegister?: boolean;
+		firstSignal?: () => AbortSignal;
+		expectFirst: (first: SingleResult, registered: string[]) => void;
+	}> = [
+		{
+			name: "success",
+			agentId: "IsolatedReleaseSuccess",
+			expectFirst: (first, registered) => {
+				expect({
+					exitCode: first.exitCode,
+					aborted: Boolean(first.aborted),
+					error: first.error,
+					registered,
+				}).toEqual({
+					exitCode: 0,
+					aborted: false,
+					error: undefined,
+					registered: ["IsolatedReleaseSuccess"],
+				});
+			},
+		},
+		{
+			name: "failure after registration",
+			agentId: "IsolatedReleaseFailure",
+			makeHandler: () => {
+				let modelCalls = 0;
+				return () =>
+					modelCalls++ === 0
+						? { throw: "provider error after registration" }
+						: { content: ["The launch's reply."] };
+			},
+			expectFirst: (first, registered) => {
+				expect(first.exitCode).toBe(1);
+				expect(Boolean(first.aborted)).toBe(false);
+				expect(first.error).toContain("provider error after registration");
+				expect(registered).toEqual(["IsolatedReleaseFailure"]);
+			},
+		},
+		{
+			name: "abort",
+			agentId: "IsolatedReleaseAbort",
+			firstSignal: () => AbortSignal.abort("caller cancelled"),
+			expectFirst: (first, registered) => {
+				expect({
+					exitCode: first.exitCode,
+					aborted: Boolean(first.aborted),
+					registered,
+				}).toEqual({
+					exitCode: 1,
+					aborted: true,
+					registered: [],
+				});
+			},
+		},
+		{
+			name: "a throw before registration",
+			agentId: "IsolatedReleaseThrow",
+			throwBeforeRegister: true,
+			expectFirst: (first, registered) => {
+				expect(first.exitCode).toBe(1);
+				expect(Boolean(first.aborted)).toBe(false);
+				expect(first.error).toContain("session startup failed before registration");
+				expect(registered).toEqual([]);
+			},
+		},
+	];
+
+	for (const row of releasePaths) {
+		it(`releases its id reservation after ${row.name}`, async () => {
+			const { cwd: repoRoot } = await initWorktreeFixture(temp, []);
+			const artifactsDir = temp.join("artifacts");
+			await fs.mkdir(artifactsDir, { recursive: true });
+			const authStorage = createInMemoryAuthStorage();
+			const registry = AgentRegistry.global();
+			let registered: string[] = [];
+			let stopRegistryEvents: (() => void) | undefined;
+			try {
+				const modelRegistry = stubModels(authStorage, row.makeHandler?.());
+				if (row.throwBeforeRegister) {
+					const createAgentSession = sdkModule.createAgentSession;
+					let sessionCalls = 0;
+					vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+						if (sessionCalls++ === 0) throw new Error("session startup failed before registration");
+						return createAgentSession(options);
+					});
+				}
+				stopRegistryEvents = registry.onChange(event => {
+					if (event.type === "registered" && event.ref.id === row.agentId) registered.push(event.ref.id);
+				});
+				const launch = (signal?: AbortSignal) =>
+					launchIsolated({
+						agentId: row.agentId,
+						repoRoot,
+						artifactsDir,
+						mergeMode: "patch",
+						authStorage,
+						modelRegistry,
+						keepAlive: false,
+						signal,
+					});
+
+				const first = await launch(row.firstSignal?.());
+				row.expectFirst(first, registered);
+				expect(registry.get(row.agentId)).toBeUndefined();
+
+				registered = [];
+				const second = await launch();
+				expect({
+					exitCode: second.exitCode,
+					error: second.error,
+					output: second.output.trim(),
+					registered,
+				}).toEqual({
+					exitCode: 0,
+					error: undefined,
+					output: "The launch's reply.",
+					registered: [row.agentId],
+				});
+			} finally {
+				stopRegistryEvents?.();
+				authStorage.close();
+			}
+		}, 60_000);
+	}
 });

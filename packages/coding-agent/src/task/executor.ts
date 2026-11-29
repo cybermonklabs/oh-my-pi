@@ -70,7 +70,7 @@ import { initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
-import { AgentLifecycleManager, type AgentReviver } from "../registry/agent-lifecycle";
+import { AgentIdOwnedError, AgentLifecycleManager, type AgentReviver } from "../registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
 import {
@@ -1193,6 +1193,9 @@ export function recordMCPToolGrants(id: string): (grants: readonly MCPToolGrant[
  *
  * The view lives as long as the session: its dispose closes it, so the manager
  * keeps nothing of a parked subagent, and its grants go to the record its revive reads.
+ * Only the follower that opened the view closes it: a second holder of the scope
+ * (a launch refused for the id whose session that is) leaves the view of the
+ * session using it.
  */
 export function followMCPTools(
 	mcpManager: MCPManagerApi,
@@ -1200,11 +1203,12 @@ export function followMCPTools(
 	reservedNames?: ReadonlySet<string>,
 ): MCPToolFollower {
 	const { scope, grants, onClose } = view;
+	let opened: boolean;
 	if (grants) {
-		mcpManager.openToolScope(scope, null);
+		opened = mcpManager.openToolScope(scope, null);
 		mcpManager.grantToolScope(scope, grants);
 	} else {
-		mcpManager.openToolScope(scope, view.seed);
+		opened = mcpManager.openToolScope(scope, view.seed);
 	}
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
@@ -1237,6 +1241,7 @@ export function followMCPTools(
 			session = next;
 			next.addDisposer(() => {
 				unsubscribe();
+				if (!opened) return;
 				const closed = mcpManager.closeToolScope(scope);
 				onClose?.(closed);
 			});
@@ -1244,7 +1249,7 @@ export function followMCPTools(
 		},
 		dispose() {
 			unsubscribe();
-			mcpManager.closeToolScope(scope);
+			if (opened) mcpManager.closeToolScope(scope);
 		},
 	};
 }
@@ -1963,7 +1968,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// a UI label (e.g. the eval bridge's `label`), compress the assignment into a
 	// tiny-model one-sentence label off the spawn's critical path. Best-effort —
 	// a late label still lands via the finalize-time reads of `progress.description`;
-	// failures just leave the label unset.
+	// failures just leave the label unset. A label that resolves before the session
+	// is live (its agent registered) sends no frame: it rides the first frame after
+	// `started`.
 	const labelSource = assignment?.trim();
 	if (!args.description && args.modelRegistry && args.settings && labelSource) {
 		generateTaskLabel(
@@ -1979,7 +1986,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
 				progress.description = label;
-				if (!resolved) scheduleProgress();
+				if (!resolved && activeSession) scheduleProgress();
 			})
 			.catch(err => {
 				logger.debug("Subagent label generation failed", {
@@ -3233,7 +3240,18 @@ async function driveSessionToResult(
 
 interface FinalizeRunArgs {
 	monitor: SubagentRunMonitor;
-	done: { exitCode: number; error?: string; aborted?: boolean; abortReason?: string; durationMs: number };
+	/**
+	 * The run's outcome. `refused`: the session refused the id because another agent holds it, so this launch never
+	 * held the id and changes nothing keyed by it.
+	 */
+	done: {
+		exitCode: number;
+		error?: string;
+		aborted?: boolean;
+		abortReason?: string;
+		durationMs: number;
+		refused?: boolean;
+	};
 	index: number;
 	id: string;
 	agent: AgentDefinition;
@@ -3341,7 +3359,8 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		!signal?.aborted &&
 		!monitor.runtimeLimitExceeded() &&
 		rawOutput.trim().length > 0;
-	if (args.artifactsDir && (!args.followUpTurn || hasYield || hasMessageResult)) {
+	// A launch that never held its id writes no `<id>.md` or `<id>.json`: they are the owner's.
+	if (args.artifactsDir && !done.refused && (!args.followUpTurn || hasYield || hasMessageResult)) {
 		const candidatePath = path.join(args.artifactsDir, `${id}.md`);
 		try {
 			await writeArtifact(candidatePath, rawOutput);
@@ -3427,21 +3446,25 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 						: monitor.resolveAbortReasonText()
 		: undefined;
 	progress.status = wasAborted ? "aborted" : exitCode === 0 ? "completed" : "failed";
-	monitor.scheduleProgress(true);
+	// A launch that never held its id sends no frame under it: the observers' row for the id is
+	// the owner's. The refused call's caller gets the refusal through the result.
+	if (!done.refused) {
+		monitor.scheduleProgress(true);
 
-	// Emit lifecycle end event after finalization so yield status is reflected
-	const settledPayload = {
-		id,
-		agent: agent.name,
-		parentToolCallId: args.parentToolCallId,
-		detached: args.detached,
-		agentSource: agent.source,
-		description: progress.description,
-		status: progress.status as "completed" | "failed" | "aborted",
-		sessionFile: args.sessionFile,
-		index,
-	};
-	emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
+		// Emit lifecycle end event after finalization so yield status is reflected
+		const settledPayload = {
+			id,
+			agent: agent.name,
+			parentToolCallId: args.parentToolCallId,
+			detached: args.detached,
+			agentSource: agent.source,
+			description: progress.description,
+			status: progress.status as "completed" | "failed" | "aborted",
+			sessionFile: args.sessionFile,
+			index,
+		};
+		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
+	}
 
 	return {
 		index,
@@ -5016,19 +5039,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		artifactsDir: options.artifactsDir,
 	};
 
-	const runSubagent = async (): Promise<{
-		exitCode: number;
-		error?: string;
-		aborted?: boolean;
-		abortReason?: string;
-		durationMs: number;
-	}> => {
+	const runSubagent = async (): Promise<FinalizeRunArgs["done"]> => {
 		const sessionAbortController = new AbortController();
 		const abortSignal = monitor.abortSignal;
 		let exitCode = 0;
 		let error: string | undefined;
 		let aborted = false;
 		let abortReasonText: string | undefined;
+		let refused = false;
 		const checkAbort = () => {
 			if (abortSignal.aborted) {
 				throw new ToolAbortError();
@@ -5724,6 +5742,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			abortReasonText = outcome.abortReasonText;
 		} catch (err) {
 			exitCode = 1;
+			// Another agent holds the id: the session refused it before writing anything keyed by it.
+			refused = err instanceof AgentIdOwnedError;
 			if (!abortSignal.aborted) {
 				error = err instanceof Error ? err.stack || err.message : String(err);
 			}
@@ -5786,7 +5806,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				}
 				unsubscribe = null;
 			}
-			const jobManager = options.asyncJobManager;
+			// The jobs owned by the id are its holder's when the launch was refused: a
+			// refused launch started none, so it reaps none.
+			const jobManager = refused ? undefined : options.asyncJobManager;
 			if (jobManager) {
 				const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
 				if (!reap.settled) {
@@ -5881,6 +5903,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			aborted,
 			abortReason: aborted ? abortReasonText : undefined,
 			durationMs: Date.now() - startTime,
+			refused,
 		};
 	};
 
@@ -5910,7 +5933,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			sessionFile: subtaskSessionFile,
 			startTime,
 		});
-		AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+		// A launch that never held its id records nothing on the agent that holds it.
+		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		return result;
 	} finally {
 		// The result is published: messages held during the run get their own
