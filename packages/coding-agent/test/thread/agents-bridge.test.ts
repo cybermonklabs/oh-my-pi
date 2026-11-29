@@ -457,6 +457,12 @@ describe("agent bridging across subagent workers", () => {
 
 		expect(await probe.cas("W1", "running")).toEqual({ grabbed: false, fresh: true, canonical: true });
 		expect(registry.get("W1")?.status).toBe("running");
+		// A run summary a worker writes for the generation it acquired never lands on the generation that replaced it.
+		expect(await probe.casHistory("W1", { description: "Stale run" }, { description: "Live run" })).toEqual({
+			grabbed: false,
+			fresh: true,
+		});
+		expect(registry.get("W1")?.history?.description).toBe("Live run");
 		expect(await probe.manages()).toBe(true);
 	}, 60_000);
 

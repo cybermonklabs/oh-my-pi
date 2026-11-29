@@ -1261,3 +1261,86 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 		}, 60_000);
 	});
 });
+
+describe("runSubprocess run summary", () => {
+	/** The launches' artifacts directory: a run with one writes its output to `<dir>/<id>.md`. */
+	let artifactsDir: string;
+
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		artifactsDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-subagent-run-summary-"));
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+		AgentRegistry.resetGlobalForTests();
+		removeSyncWithRetries(artifactsDir);
+	});
+
+	it("writes a run's summary and output path only onto the generation its launch acquired", async () => {
+		// Regression: a launch the SDK refuses, because another generation already owns its id, still writes its
+		// description, model role, usage and output path onto that generation's record as the run ends, so the Agent
+		// Hub shows the refused launch's task, model and output as the owner's once the owner's row has left.
+		const id = "same-id";
+		const registry = AgentRegistry.global();
+		// An idle generation is no dead corpse: the SDK reclaims nothing and refuses the launch.
+		const owner = registry.register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			status: "idle",
+			history: {
+				description: "Index the repository",
+				modelRole: "smol",
+				resolvedModel: "openai/gpt-5-mini",
+				resolvedModelIsFallback: false,
+				metrics: { tokens: 12_000, requests: 3, tools: 7, cost: 0.25, durationMs: 4_000 },
+				outputPath: path.join(artifactsDir, "owner", `${id}.md`),
+			},
+		});
+		const before = structuredClone(owner.history);
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async (options = {}) => {
+			// The SDK claims the id before it builds the session: a fresh spawn (`expectedAgentRef: null`) takes only
+			// an id no generation holds, and the SDK throws when the claim fails.
+			const input = {
+				id: options.agentId ?? "",
+				displayName: "task",
+				kind: "sub" as const,
+				session: null,
+				status: "running" as const,
+			};
+			const claimed =
+				options.expectedAgentRef === undefined
+					? registry.register(input)
+					: registry.registerIfAvailable(input, options.expectedAgentRef);
+			if (!claimed) throw new Error(`Agent "${input.id}" is already owned by another session generation.`);
+			return createSessionResult(yieldEmittingSession());
+		});
+		const launch = () =>
+			runSubprocess({
+				...baseOptions,
+				id,
+				description: "Rewrite the parser",
+				modelRole: "slow",
+				artifactsDir,
+				settings: Settings.isolated({ "advisor.enabled": false }),
+			});
+
+		const refused = await launch();
+		expect(refused.exitCode).toBe(1);
+		expect(refused.error).toContain("already owned by another session generation");
+		expect(registry.get(id)).toBe(owner);
+		expect(owner.history).toEqual(before);
+
+		// Once the owner has left, a launch takes the id and records its own summary and output path.
+		registry.unregister(id, owner);
+		const acquired = await launch();
+		expect(acquired.exitCode).toBe(0);
+		expect(registry.get(id)?.history).toMatchObject({
+			description: "Rewrite the parser",
+			modelRole: "slow",
+			metrics: { requests: 0, tools: 0 },
+			outputPath: path.join(artifactsDir, `${id}.md`),
+		});
+	}, 15_000);
+});
