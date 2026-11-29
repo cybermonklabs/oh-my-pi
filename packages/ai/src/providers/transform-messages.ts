@@ -608,6 +608,8 @@ function unbindsThinking(
  * the reasoning `request` unbinds ({@link unbindsThinking}); with
  * credential-shaped tokens redacted when the active policy redacts them
  * ({@link withCredentialRedaction}). `msg` itself when none of these applies.
+ * The reasoning `dropsForeignThinking` drops for a classifier target is not
+ * removed here; the tokenizer applies that rule when counting.
  * Pass the target `model` to apply its limits; without one, any
  * provider-declarable tool name, every server-tool block and all reasoning
  * survive.
