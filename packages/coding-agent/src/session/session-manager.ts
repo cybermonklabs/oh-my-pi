@@ -51,6 +51,7 @@ import {
 	stripInternalDetailsFields,
 } from "./messages";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { SubagentSpawnSpec } from "../task/spawn-spec";
 import { createInterruptedToolResults, sessionExitFollowsLastMessage } from "./exit-diagnostics";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
@@ -1085,6 +1086,7 @@ export type SessionInitInput = {
 	compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
 	isolated?: boolean;
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	spawnSpec?: SubagentSpawnSpec;
 };
 
 /**
@@ -4853,13 +4855,15 @@ export class SessionManager {
 		init: PersistedSessionInit | null;
 	} | null> {
 		let header: SessionHeader | undefined;
-		const initEntries: FileEntry[] = [];
+		let initEntry: FileEntry | undefined;
 		const visit = (entry: FileEntry): void => {
 			if (entry.type === "session") {
 				header ??= entry;
 				return;
 			}
-			if (entry.type === "session_init") initEntries.push(entry);
+			// A later session_init carries the same spawn spec plus the prompt
+			// state of a later model call; retain only that contract while peeking.
+			if (entry.type === "session_init") initEntry = entry;
 		};
 
 		try {
@@ -4871,7 +4875,7 @@ export class SessionManager {
 		if (!header) return null;
 		return {
 			cwd: header.cwd ?? getProjectDir(),
-			init: extractSessionInit(initEntries),
+			init: extractSessionInit(initEntry ? [initEntry] : []),
 		};
 	}
 	/**
@@ -5127,6 +5131,8 @@ export interface PersistedSessionInit {
 	compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
 	isolated?: boolean;
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/** The inputs the subagent was spawned with; absent on older files and a `/tan` clone. */
+	spawnSpec?: SubagentSpawnSpec;
 }
 
 /**
@@ -5159,6 +5165,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			isolated: entry.isolated,
 			...(entry.compactionThreshold !== undefined ? { compactionThreshold: entry.compactionThreshold } : undefined),
 			...(entry.workPoolYieldItems !== undefined ? { workPoolYieldItems: entry.workPoolYieldItems } : undefined),
+			...(entry.spawnSpec !== undefined ? { spawnSpec: entry.spawnSpec } : undefined),
 		};
 	}
 	return init;
