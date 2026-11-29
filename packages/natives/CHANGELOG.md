@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the `sed` builtin's `y` reading its strings otherwise than GNU sed: it now reads bytes in the C locale and characters in a UTF-8 locale, where a byte that starts no character is one of its own and the first mapping of a character holds, reads `\xHH`, `\dNNN` and `\oNNN` as bytes and `\c` and other escapes as GNU sed does, and refuses strings of different lengths before a later `w` file is opened.
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

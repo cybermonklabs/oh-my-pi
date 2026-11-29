@@ -76,7 +76,8 @@ pub struct ProcessingContext {
 
 	// Other context
 	/// Whether `LC_CTYPE` is a UTF-8 locale, which decides how `I` reads a
-	/// bracket range and the dotless `ı`.
+	/// bracket range and the dotless `ı`, and whether `y` reads its strings
+	/// and the pattern space by characters or by bytes.
 	pub utf8:                 bool,
 	/// Where GNU locates script errors found at run time: the end of the script.
 	pub script_end:           String,
@@ -422,56 +423,115 @@ pub struct Substitution {
 	pub write_file:  Option<Rc<RefCell<NamedWriter>>>, // Writer to file if 'w' flag is used
 }
 
-/// The block of the first and most common Unicode characters:
-/// ASCII, Latin Extended, Greek, Curillic, Coptic, Arabic, etc.
-/// It comprises all UCS-2 characters.  We use a fast lookup array for these.
-const COMMON_UNICODE: usize = 2048;
+/// A character of `y`'s strings and of the pattern space as the locale reads
+/// it: in a UTF-8 locale a character, of up to six bytes, or a byte that
+/// starts none; in the C locale a byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Unit {
+	bytes: [u8; 6],
+	len:   u8,
+}
+
+impl Unit {
+	fn new(bytes: &[u8]) -> Self {
+		let mut unit = Self { bytes: [0; 6], len: bytes.len() as u8 };
+		unit.bytes[..bytes.len()].copy_from_slice(bytes);
+		unit
+	}
+
+	pub fn as_bytes(&self) -> &[u8] {
+		&self.bytes[..usize::from(self.len)]
+	}
+}
+
+/// The units of `bytes`, as a UTF-8 locale (`utf8`) or the C locale reads
+/// them.
+pub fn units(bytes: &[u8], utf8: bool) -> impl Iterator<Item = Unit> + '_ {
+	let mut rest = bytes;
+	std::iter::from_fn(move || {
+		let (&lead, after) = rest.split_first()?;
+		let len = if utf8 { utf8_width(lead, after) } else { 1 };
+		let (unit, tail) = rest.split_at(len);
+		rest = tail;
+		Some(Unit::new(unit))
+	})
+}
+
+/// The length of the character that `lead` starts before the bytes `after`,
+/// as GNU sed reads UTF-8: a character of up to six bytes and a value of up
+/// to 0x7FFFFFFF, written in its shortest form and not a surrogate, or 1
+/// where none starts.
+fn utf8_width(lead: u8, after: &[u8]) -> usize {
+	let (width, least) = match lead {
+		0xc2..=0xdf => (2, 0x80),
+		0xe0..=0xef => (3, 0x800),
+		0xf0..=0xf7 => (4, 0x1_0000),
+		0xf8..=0xfb => (5, 0x20_0000),
+		0xfc..=0xfd => (6, 0x400_0000),
+		_ => return 1,
+	};
+	let Some(tail) = after.get(..width - 1) else {
+		return 1;
+	};
+	let mut value = u32::from(lead & (0x7f >> width));
+	for &byte in tail {
+		if byte & 0xc0 != 0x80 {
+			return 1;
+		}
+		value = (value << 6) | u32::from(byte & 0x3f);
+	}
+	if value < least || (0xd800..=0xdfff).contains(&value) {
+		1
+	} else {
+		width
+	}
+}
 
 #[derive(Debug)]
 /// Transliteration command (y)
 pub struct Transliteration {
-	fast: [char; COMMON_UNICODE],
-	slow: HashMap<char, char>,
-}
-
-impl Default for Transliteration {
-	/// Create a new Transliteration with identity mapping for the fast-path.
-	fn default() -> Self {
-		let mut fast = ['\0'; COMMON_UNICODE];
-		for (i, slot) in fast.iter_mut().enumerate() {
-			*slot = char::from_u32(i as u32).unwrap_or('\0');
-		}
-		Self { fast, slow: HashMap::new() }
-	}
+	/// The target of each unit of one byte.
+	bytes: [Unit; 256],
+	/// The targets of characters of more than one byte.
+	chars: HashMap<Unit, Unit>,
 }
 
 impl Transliteration {
-	/// Create through character mappings from `source` to `target`.
-	pub fn from_strings(source: &str, target: &str) -> Self {
-		let mut result = Self::default();
-		for (from, to) in source.chars().zip(target.chars()) {
-			result.insert(from, to);
+	/// Maps the units of `source` to those of `target`, as the locale reads
+	/// them (`utf8`), or `None` where their numbers differ. GNU sed keeps the
+	/// last target of a byte in the C locale and the first target of a
+	/// character in a UTF-8 locale.
+	pub fn new(source: &[u8], target: &[u8], utf8: bool) -> Option<Self> {
+		let source: Vec<Unit> = units(source, utf8).collect();
+		let target: Vec<Unit> = units(target, utf8).collect();
+		if source.len() != target.len() {
+			return None;
 		}
-		result
+		let mut result = Self {
+			bytes: std::array::from_fn(|byte| Unit::new(&[byte as u8])),
+			chars: HashMap::new(),
+		};
+		// The last mapping of a unit written holds.
+		let mut pairs: Vec<(Unit, Unit)> = source.into_iter().zip(target).collect();
+		if utf8 {
+			pairs.reverse();
+		}
+		for (from, to) in pairs {
+			match from.as_bytes() {
+				&[byte] => result.bytes[usize::from(byte)] = to,
+				_ => {
+					result.chars.insert(from, to);
+				},
+			}
+		}
+		Some(result)
 	}
 
-	/// Set a transliteration mapping from one character to another.
-	fn insert(&mut self, from: char, to: char) {
-		let cp = from as usize;
-		if cp < COMMON_UNICODE {
-			self.fast[cp] = to;
-		} else {
-			self.slow.insert(from, to);
-		}
-	}
-
-	/// Look up a character transliteration.
-	pub fn lookup(&self, ch: char) -> char {
-		let cp = ch as usize;
-		if cp < COMMON_UNICODE {
-			self.fast[cp]
-		} else {
-			self.slow.get(&ch).copied().unwrap_or(ch)
+	/// The target of `unit`.
+	pub fn lookup(&self, unit: Unit) -> Unit {
+		match unit.as_bytes() {
+			&[byte] => self.bytes[usize::from(byte)],
+			_ => self.chars.get(&unit).copied().unwrap_or(unit),
 		}
 	}
 }
@@ -698,90 +758,32 @@ mod tests {
 	}
 
 	// Transliteration
-	// Creation and internal functions
-	#[test]
-	fn test_identity_lookup_fast_path() {
-		let t = Transliteration::default();
-		assert_eq!(t.lookup('A'), 'A');
-		assert_eq!(t.lookup('z'), 'z');
-		assert_eq!(t.lookup('\u{07FF}'), '\u{07FF}'); // highest 2-byte UTF-8 char
+	/// `text`'s units in a UTF-8 locale.
+	fn utf8_units(text: &[u8]) -> Vec<Unit> {
+		units(text, true).collect()
 	}
 
 	#[test]
-	fn test_identity_lookup_slow_path() {
-		let t = Transliteration::default();
-		assert_eq!(t.lookup('\u{0800}'), '\u{0800}'); // just outside fast path
-		assert_eq!(t.lookup('\u{1F600}'), '\u{1F600}'); // 😀
+	fn test_units_by_locale() {
+		assert_eq!(units(b"a\xc3\xa9", false).count(), 3);
+		let found = utf8_units("aé漢🦀".as_bytes());
+		let found: Vec<&[u8]> = found.iter().map(Unit::as_bytes).collect();
+		let expected = ["a".as_bytes(), "é".as_bytes(), "漢".as_bytes(), "🦀".as_bytes()];
+		assert_eq!(found, expected);
+		// A byte that starts no character is a unit of its own.
+		let found = utf8_units(b"\xc3(\xff\xf4\x8f");
+		let found: Vec<&[u8]> = found.iter().map(Unit::as_bytes).collect();
+		assert_eq!(found, [b"\xc3", b"(", b"\xff", b"\xf4", b"\x8f"]);
 	}
 
-	#[test]
-	fn test_insert_and_lookup_fast_path() {
-		let mut t = Transliteration::default();
-		t.insert('a', 'α');
-		t.insert('b', 'β');
-		assert_eq!(t.lookup('a'), 'α');
-		assert_eq!(t.lookup('b'), 'β');
-		assert_eq!(t.lookup('c'), 'c'); // unchanged
-	}
-
-	#[test]
-	fn test_insert_and_lookup_slow_path() {
-		let mut t = Transliteration::default();
-		t.insert('🦀', 'c'); // U+1F980 Crab emoji -> 'c'
-		assert_eq!(t.lookup('🦀'), 'c');
-		assert_eq!(t.lookup('🦁'), '🦁'); // unchanged
-	}
-
-	#[test]
-	fn test_overwrite_mapping() {
-		let mut t = Transliteration::default();
-		t.insert('x', '1');
-		assert_eq!(t.lookup('x'), '1');
-		t.insert('x', '2');
-		assert_eq!(t.lookup('x'), '2');
-	}
-
-	#[test]
-	fn test_all_fast_path_mapped_to_space() {
-		let mut t = Transliteration::default();
-		for cp in 0..COMMON_UNICODE {
-			if let Some(ch) = char::from_u32(cp as u32) {
-				t.insert(ch, ' ');
-			}
-		}
-		assert_eq!(t.lookup('A'), ' ');
-		assert_eq!(t.lookup('\u{07FF}'), ' ');
-	}
-
-	// from_strings
 	#[test]
 	fn test_basic_transliteration() {
-		let t = Transliteration::from_strings("abcδ", "1234");
-
-		assert_eq!(t.lookup('a'), '1');
-		assert_eq!(t.lookup('b'), '2');
-		assert_eq!(t.lookup('c'), '3');
-		assert_eq!(t.lookup('δ'), '4');
-		assert_eq!(t.lookup('e'), 'e'); // not mapped, fallback
-	}
-
-	#[test]
-	fn test_unicode_slow_path() {
-		let source = "é漢🦀";
-		let target = "e文c";
-		let t = Transliteration::from_strings(source, target);
-
-		assert_eq!(t.lookup('é'), 'e');
-		assert_eq!(t.lookup('漢'), '文');
-		assert_eq!(t.lookup('🦀'), 'c');
-		assert_eq!(t.lookup('x'), 'x'); // fast fallback
-		assert_eq!(t.lookup('文'), '文'); // slow fallback
-	}
-
-	#[test]
-	fn test_overwrite_fast_path() {
-		let t = Transliteration::from_strings("aa", "12");
-		assert_eq!(t.lookup('a'), '2'); // last mapping wins
+		let t = Transliteration::new("abcδ🦀".as_bytes(), "1234c".as_bytes(), true).unwrap();
+		let mapped: Vec<u8> = utf8_units("abcδ🦀e".as_bytes())
+			.into_iter()
+			.flat_map(|unit| t.lookup(unit).as_bytes().to_vec())
+			.collect();
+		assert_eq!(mapped, b"1234ce");
 	}
 }
 }
@@ -1655,7 +1657,7 @@ fn compile_trans_command(
 	lines: &mut ScriptLineProvider,
 	line: &mut ScriptCharProvider,
 	cmd: &mut Command,
-	_context: &mut ProcessingContext,
+	context: &mut ProcessingContext,
 ) -> SedResult<CommandHandling> {
 	line.advance(); // move past 'y'
 	if line.eol() {
@@ -1664,12 +1666,10 @@ fn compile_trans_command(
 
 	let source = parse_transliteration(lines, line)?;
 	let target = parse_transliteration(lines, line)?;
-	if source.chars().count() != target.chars().count() {
+	let Some(transliteration) = Transliteration::new(&source, &target, context.utf8) else {
 		return compilation_error(lines, line, "strings for `y' command are different lengths");
-	}
-
-	let transliteration = Box::new(Transliteration::from_strings(&source, &target));
-	cmd.data = CommandData::Transliteration(transliteration);
+	};
+	cmd.data = CommandData::Transliteration(Box::new(transliteration));
 
 	line.advance(); // move past last delimiter
 	parse_command_ending(lines, line)?;
@@ -3862,7 +3862,7 @@ use crate::sed::error_handling::SedResult;
 
 use crate::sed::{
 	command::{RE_DUP_MAX, RegexMode},
-	error_handling::compilation_error,
+	error_handling::{compilation_error, compilation_error_through_newline},
 	script_char_provider::ScriptCharProvider,
 	script_line_provider::ScriptLineProvider,
 };
@@ -4413,46 +4413,135 @@ fn validate_quantifier_numbers(line: &mut ScriptCharProvider) -> Result<String, 
 	Ok(result)
 }
 
-/// Parse the transliteration string delimited by the current line
-/// character and return it as a string.
-/// On return the line is on the closing delimiter.
+/// Parse the string of a `y` command, delimited by the current line
+/// character, as GNU sed reads it, into bytes: after a backslash the
+/// delimiter, even a letter of an escape, a backslash and a newline are
+/// themselves, `\a`, `\f`, `\n`, `\r`, `\t` and `\v` are control characters,
+/// `\cX` is the control character of X, `\dNNN`, `\oNNN` and `\xHH` are
+/// bytes, whose digits stop at the delimiter and take a digit from an escaped
+/// delimiter, and any other character is itself. The string ends with its
+/// `-e` or file. On return the line is on the closing delimiter.
 pub fn parse_transliteration(
-	lines: &ScriptLineProvider,
+	lines: &mut ScriptLineProvider,
 	line: &mut ScriptCharProvider,
-) -> SedResult<String> {
+) -> SedResult<Vec<u8>> {
 	let delimiter = scan_delimiter(lines, line, ERR_UNTERMINATED_Y)?;
-	let mut result = String::new();
-
-	while !line.eol() {
-		match line.current() {
-			// A backslash delimiter ends the string wherever it appears (GNU).
-			c if c == delimiter => return Ok(result),
-			'\\' => {
-				line.advance();
-				if line.eol() {
-					return compilation_error(lines, line, ERR_UNTERMINATED_Y);
-				}
-				if line.current() == delimiter || line.current() == '\\' {
-					// Push only the escaped character
-					result.push(line.current());
-					line.advance();
-					continue;
-				}
-				if let Some(decoded) = parse_char_escape(line) {
-					result.push(decoded);
-				} else {
-					// Pass through \<any> to tr for literal use
-					result.push('\\');
-					result.push(line.current());
-					line.advance();
-				}
-				continue;
-			},
-			c => result.push(c),
+	let mut result = Vec::new();
+	// GNU reads the escapes once the string is read, so an error in one is
+	// placed at its end.
+	let mut error = None;
+	loop {
+		if line.eol() {
+			return compilation_error(lines, line, ERR_UNTERMINATED_Y);
+		}
+		// A backslash delimiter ends the string wherever it appears (GNU).
+		let c = line.current();
+		if c == delimiter {
+			return match error {
+				Some(message) => compilation_error(lines, line, message),
+				None => Ok(result),
+			};
 		}
 		line.advance();
+		if c != '\\' {
+			push_char(&mut result, c);
+			continue;
+		}
+		if line.eol() {
+			// A backslash at the end of a line escapes its newline.
+			let Some(next) = lines.next_line_in_source()? else {
+				return compilation_error_through_newline(lines, line, ERR_UNTERMINATED_Y);
+			};
+			*line = ScriptCharProvider::new(&next);
+			result.push(b'\n');
+			continue;
+		}
+		let escaped = line.current();
+		line.advance();
+		if escaped == delimiter {
+			push_char(&mut result, escaped);
+			continue;
+		}
+		match escaped {
+			'a' => result.push(0x07),
+			'f' => result.push(0x0c),
+			'n' => result.push(b'\n'),
+			'r' => result.push(b'\r'),
+			't' => result.push(b'\t'),
+			'v' => result.push(0x0b),
+			'd' => push_number(&mut result, line, delimiter, 10, 3, b'd'),
+			'o' => push_number(&mut result, line, delimiter, 8, 3, b'o'),
+			'x' => push_number(&mut result, line, delimiter, 16, 2, b'x'),
+			'c' => {
+				// `\c` takes the next character, a backslash or the delimiter
+				// escaped; before the delimiter itself it is nothing.
+				if line.eol() || line.current() == delimiter {
+					continue;
+				}
+				let mut target = line.current();
+				line.advance();
+				if target == '\\' {
+					// Where `&` is the delimiter, GNU sed reads `\c\&` as a
+					// recursive escape.
+					if delimiter == '&' && !line.eol() && line.current() == '&' {
+						line.advance();
+						error.get_or_insert(r"recursive escaping after \c not allowed");
+						continue;
+					}
+					if line.eol() || !(line.current() == '\\' || line.current() == delimiter) {
+						error.get_or_insert(r"recursive escaping after \c not allowed");
+						continue;
+					}
+					target = line.current();
+					line.advance();
+				}
+				let mut bytes = [0; 4];
+				let bytes = target.encode_utf8(&mut bytes).as_bytes();
+				result.push(bytes[0].to_ascii_uppercase() ^ 0x40);
+				result.extend_from_slice(&bytes[1..]);
+			},
+			c => push_char(&mut result, c),
+		}
 	}
-	compilation_error(lines, line, ERR_UNTERMINATED_Y)
+}
+
+fn push_char(result: &mut Vec<u8>, c: char) {
+	result.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+}
+
+/// Pushes the byte of the number of at most `digits` digits in `radix` after
+/// an escape's `letter`, up to the `delimiter` and taking a digit from an
+/// escaped delimiter, or the letter where no digit follows: GNU sed keeps the
+/// number's low byte (`\d300` is `,`).
+fn push_number(
+	result: &mut Vec<u8>,
+	line: &mut ScriptCharProvider,
+	delimiter: char,
+	radix: u32,
+	digits: usize,
+	letter: u8,
+) {
+	let (mut value, mut read) = (0u32, 0);
+	while read < digits && !line.eol() && line.current() != delimiter {
+		let start = line.get_pos();
+		let mut c = line.current();
+		if c == '\\' {
+			line.advance();
+			if line.eol() || line.current() != delimiter {
+				line.set_position(start);
+				break;
+			}
+			c = delimiter;
+		}
+		let Some(digit) = c.to_digit(radix) else {
+			line.set_position(start);
+			break;
+		};
+		value = value * radix + digit;
+		read += 1;
+		line.advance();
+	}
+	result.push(if read == 0 { letter } else { value as u8 });
 }
 
 #[cfg(test)]
@@ -5142,40 +5231,40 @@ mod tests {
 	// parse_transliteration
 	#[test]
 	fn test_simple_transliteration() {
-		let (lines, mut line) = make_providers("/abc/");
-		let parsed = parse_transliteration(&lines, &mut line).unwrap();
-		assert_eq!(parsed, "abc");
+		let (mut lines, mut line) = make_providers("/abc/");
+		let parsed = parse_transliteration(&mut lines, &mut line).unwrap();
+		assert_eq!(parsed, b"abc");
 		assert_eq!(line.current(), '/');
 	}
 
 	#[test]
 	fn test_transliteration_with_escaped_delimiter() {
-		let (lines, mut line) = make_providers("/ab\\/c/");
-		let parsed = parse_transliteration(&lines, &mut line).unwrap();
-		assert_eq!(parsed, "ab/c");
+		let (mut lines, mut line) = make_providers("/ab\\/c/");
+		let parsed = parse_transliteration(&mut lines, &mut line).unwrap();
+		assert_eq!(parsed, b"ab/c");
 		assert_eq!(line.current(), '/');
 	}
 
 	#[test]
 	fn test_transliteration_with_escaped_backslash() {
-		let (lines, mut line) = make_providers("/ab\\\\c/");
-		let parsed = parse_transliteration(&lines, &mut line).unwrap();
-		assert_eq!(parsed, "ab\\c");
+		let (mut lines, mut line) = make_providers("/ab\\\\c/");
+		let parsed = parse_transliteration(&mut lines, &mut line).unwrap();
+		assert_eq!(parsed, b"ab\\c");
 		assert_eq!(line.current(), '/');
 	}
 
 	#[test]
 	fn test_transliteration_with_escape_sequence() {
-		let (lines, mut line) = make_providers("/ab\\n/");
-		let parsed = parse_transliteration(&lines, &mut line).unwrap();
-		assert_eq!(parsed, "ab\n");
+		let (mut lines, mut line) = make_providers("/ab\\n/");
+		let parsed = parse_transliteration(&mut lines, &mut line).unwrap();
+		assert_eq!(parsed, b"ab\n");
 		assert_eq!(line.current(), '/');
 	}
 
 	#[test]
 	fn errors_on_unterminated_transliteration() {
-		let (lines, mut line) = make_providers("/unterminated");
-		let err = parse_transliteration(&lines, &mut line).unwrap_err();
+		let (mut lines, mut line) = make_providers("/unterminated");
+		let err = parse_transliteration(&mut lines, &mut line).unwrap_err();
 		assert!(
 			err.to_string()
 				.contains(ERR_UNTERMINATED_Y)
@@ -5184,8 +5273,8 @@ mod tests {
 
 	#[test]
 	fn errors_on_esc_at_tr_eol() {
-		let (lines, mut line) = make_providers("/foo\\");
-		let err = parse_transliteration(&lines, &mut line).unwrap_err();
+		let (mut lines, mut line) = make_providers("/foo\\");
+		let err = parse_transliteration(&mut lines, &mut line).unwrap_err();
 		assert!(
 			err.to_string()
 				.contains(ERR_UNTERMINATED_Y)
@@ -8137,6 +8226,7 @@ use crate::host::{Host, ShellPaths, strip_errno};
 use crate::sed::{
 	command::{
 		Address, AppendElement, Command, CommandData, InputAction, ProcessingContext, Transliteration,
+		units,
 	},
 	error_handling::{SedError, SedResult, invalid_reference, read_error, script_runtime_error},
 	fast_io::{IOChunk, LineReader, OutputBuffer},
@@ -8454,26 +8544,25 @@ fn substitute(
 	Ok(())
 }
 
-/// Apply the specified transliteration in the provided pattern space.
-fn transliterate(pattern: &mut IOChunk, trans: &Transliteration) {
+/// Apply the specified transliteration in the provided pattern space, read
+/// by the units of a UTF-8 locale (`utf8`) or the C locale.
+fn transliterate(pattern: &mut IOChunk, trans: &Transliteration, utf8: bool) {
 	let bytes = pattern.as_bytes();
 	let mut result = Vec::new();
-	let mut chunk_start = 0;
+	let mut start = 0;
 	let mut last_end = 0;
-	for chunk in bytes.utf8_chunks() {
-		for (offset, ch) in chunk.valid().char_indices() {
-			let mapped = trans.lookup(ch);
-			if mapped != ch {
-				if last_end == 0 {
-					result.reserve(bytes.len());
-				}
-				let start = chunk_start + offset;
-				result.extend_from_slice(&bytes[last_end..start]);
-				result.extend_from_slice(mapped.encode_utf8(&mut [0; 4]).as_bytes());
-				last_end = start + ch.len_utf8();
+	for unit in units(bytes, utf8) {
+		let end = start + unit.as_bytes().len();
+		let mapped = trans.lookup(unit);
+		if mapped != unit {
+			if last_end == 0 {
+				result.reserve(bytes.len());
 			}
+			result.extend_from_slice(&bytes[last_end..start]);
+			result.extend_from_slice(mapped.as_bytes());
+			last_end = end;
 		}
-		chunk_start += chunk.valid().len() + chunk.invalid().len();
+		start = end;
 	}
 	if last_end != 0 {
 		result.extend_from_slice(&bytes[last_end..]);
@@ -8858,7 +8947,7 @@ fn process_file(
 				},
 				'y' => {
 					let trans = extract_variant!(command, Transliteration);
-					transliterate(&mut pattern, trans);
+					transliterate(&mut pattern, trans, context.utf8);
 				},
 				'z' => {
 					// Clear the pattern contents, but preserve termination state
@@ -11238,6 +11327,101 @@ mod tests {
 				"LC_ALL={locale} sed {args:?}: {}",
 				capture.err()
 			);
+		}
+	}
+
+	#[test]
+	fn y_reads_its_strings_and_escapes_as_gnu() {
+		/// Runs `sed args` in `dir` on `stdin` under `LC_ALL=locale`.
+		fn run(locale: &str, args: &[&str], stdin: &[u8], dir: &std::path::Path) -> (i32, Vec<u8>, String) {
+			let (mut host, capture) = Host::for_test("sed", stdin.to_vec(), dir);
+			host.set_test_var("LC_ALL", locale);
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			(status, capture.stdout(), capture.err())
+		}
+
+		// GNU sed 4.9's stdout. In a UTF-8 locale `y` reads characters, of up
+		// to six bytes, and a byte that starts none as one, and the first target
+		// of a character holds; in the C locale it reads bytes, and the last
+		// target holds. An escaped delimiter is the delimiter, even a letter of
+		// an escape. `\xHH`, `\dNNN` and `\oNNN` are bytes, whose digits stop at
+		// the delimiter and take a digit from an escaped delimiter, a backslash
+		// before a character of no escape is that character, and `\c` takes the
+		// next one, escaped or not.
+		let cases: [(&str, &str, &[u8], &[u8]); 37] = [
+			("C.UTF-8", "y/aa/12/", b"a\n", b"1\n"),
+			("C", "y/aa/12/", b"a\n", b"2\n"),
+			("C.UTF-8", "y/aba/123/", b"ab\n", b"12\n"),
+			("C.UTF-8", "y/\u{e9}\u{e9}/12/", b"caf\xc3\xa9\n", b"caf1\n"),
+			("C.UTF-8", r"y/a\xff/\xffa/", b"a\xff\n", b"\xffa\n"),
+			("C.UTF-8", "y/ab/\u{10ff80}\\xff/", b"ab\n", b"\xf4\x8f\xbe\x80\xff\n"),
+			("C.UTF-8", "y/ab/\\xe9\u{10ff80}/", b"ab\n", b"\xe9\xf4\x8f\xbe\x80\n"),
+			("C.UTF-8", "y/\\x80/\u{10ff80}/", b"x\x80\n", b"x\xf4\x8f\xbe\x80\n"),
+			("C.UTF-8", r"y/\xe9/e/", b"caf\xe9 foo\n", b"cafe foo\n"),
+			("C.UTF-8", r"y/\xe9/e/", b"caf\xc3\xa9\n", b"caf\xc3\xa9\n"),
+			("C.UTF-8", r"y/\xc3\xa9/e/", b"caf\xc3\xa9\xff\n", b"cafe\xff\n"),
+			("C.UTF-8", r"y/e/\xe9/", b"cafe\n", b"caf\xe9\n"),
+			("C.UTF-8", r"y/e/\xc3\xa9/", b"cafe\n", b"caf\xc3\xa9\n"),
+			("C.UTF-8", r"y/\x80/x/", b"\xf4\x90\x80\x80\n", b"\xf4\x90\x80\x80\n"),
+			("C.UTF-8", r"y/\xf5/x/", b"\xf5\x80\x80\x80\n", b"\xf5\x80\x80\x80\n"),
+			("C.UTF-8", r"y/\x88/x/", b"\xf8\x88\x80\x80\x80\n", b"\xf8\x88\x80\x80\x80\n"),
+			("C.UTF-8", r"y/\x84/x/", b"\xfc\x84\x80\x80\x80\x80\n", b"\xfc\x84\x80\x80\x80\x80\n"),
+			("C.UTF-8", r"y/\x80/x/", b"\xf8\x80\x80\x80\x80\n", b"\xf8xxxx\n"),
+			("C.UTF-8", r"y/x/\xf4\x90\x80\x80/", b"x\n", b"\xf4\x90\x80\x80\n"),
+			("C", r"y/\xc3\xa9/eE/", b"caf\xc3\xa9\n", b"cafeE\n"),
+			("C", r"y/\&/x/", b"a&c\n", b"axc\n"),
+			("C", r"y/\q/x/", b"aqc\n", b"axc\n"),
+			("C", r"y/a\bc/xyz/", b"abc\n", b"xyz\n"),
+			("C", r"y/a/\d300/", b"abc\n", b",bc\n"),
+			("C", r"y/\d300/x/", b"a,c\n", b"axc\n"),
+			("C", r"y/\c//", b"abc\n", b"abc\n"),
+			("C", r"y/\c\//x/", b"abo\n", b"abx\n"),
+			("C", r"y/\c\\/x/", b"a\x1cc\n", b"axc\n"),
+			("C", "N;y/\\\n/x/", b"a\nb\n", b"axb\n"),
+			("C", r"yn\nnxn", b"n\n", b"x\n"),
+			("C.UTF-8", r"ya\aaxa", b"a\n", b"x\n"),
+			("C", r"yc\ccxc", b"c\n", b"x\n"),
+			("C.UTF-8", r"yd\d1dxyd", b"d1\n", b"xy\n"),
+			("C", r"yo\o1oxyo", b"o1\n", b"xy\n"),
+			("C", r"ya\xaya", b"x\n", b"y\n"),
+			("C", r"y1\x4\11x1", b"A\n", b"x\n"),
+			("C.UTF-8", "yc\\x\\cc\u{e9}c", b"\x0c\n", b"\xc3\xa9\n"),
+		];
+		let dir = tempfile::tempdir().unwrap();
+		for (locale, script, stdin, out) in cases {
+			let ran = run(locale, &[script], stdin, dir.path());
+			assert_eq!(ran, (0, out.to_vec(), String::new()), "{locale} {script:?}");
+		}
+
+		// GNU sed 4.9's errors, exit 1. A `y` string ends with its `-e`, even
+		// after a backslash, and `\c` before an escaped `&` that is the
+		// delimiter is a recursive escape.
+		let errors: [(&str, &[&str], &str); 12] = [
+			("C", &["y/\u{e9}/e/"], "char 7: strings for `y' command are different lengths"),
+			("C", &["y/ab/\u{10ff80}c/"], "char 11: strings for `y' command are different lengths"),
+			("C", &[r"y/\u0061/x/"], "char 11: strings for `y' command are different lengths"),
+			("C", &[r"y/a/\u0078/"], "char 11: strings for `y' command are different lengths"),
+			("C", &[r"y/a/\c\q/"], r"char 9: recursive escaping after \c not allowed"),
+			("C", &[r"yxa\x41xBCx"], "char 11: strings for `y' command are different lengths"),
+			("C", &["-e", r"y/a\", "-e", "/xy/"], "char 4: unterminated `y' command"),
+			("C.UTF-8", &["-e", r"y/a\", "-e", "/x/"], "char 4: unterminated `y' command"),
+			("C", &["-e", "y/a\\\n"], "char 5: unterminated `y' command"),
+			("C", &["yc\\x\\cc\u{e9}c"], "char 10: strings for `y' command are different lengths"),
+			("C", &[r"yb\&\x\bbxyzb"], "char 13: strings for `y' command are different lengths"),
+			("C.UTF-8", &[r"y&\c\&&x&"], r"char 7: recursive escaping after \c not allowed"),
+		];
+		for (locale, args, message) in errors {
+			let ran = run(locale, args, b"abc\n", dir.path());
+			let err = format!("sed: -e expression #1, {message}\n");
+			assert_eq!(ran, (1, Vec::new(), err), "{locale} {args:?}");
+		}
+
+		// A `y` error comes before a later `w` file is opened.
+		for (locale, script) in [("C", "y/\u{e9}/e/"), ("C.UTF-8", r"y/\xc3\xa9/ab/")] {
+			std::fs::write(dir.path().join("o"), "keep\n").unwrap();
+			let (status, ..) = run(locale, &["-e", script, "-e", "w o"], b"x\n", dir.path());
+			assert_eq!(status, 1, "{locale} {script:?}");
+			assert_eq!(std::fs::read_to_string(dir.path().join("o")).unwrap(), "keep\n");
 		}
 	}
 }
