@@ -141,14 +141,18 @@ function branchMessages(session: AgentSession): AgentMessage[] {
 	return session.sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 }
 
-/** No blank turn survives in live state, the active branch, or the physical journal (reload rebuilds from its last entry). */
+/** No blank turn survives in live state or on the active branch. */
 function expectNoBlankTurns(session: AgentSession): void {
-	const journal = session.sessionManager
-		.getEntries()
-		.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
-	for (const messages of [session.agent.state.messages, branchMessages(session), journal]) {
+	for (const messages of [session.agent.state.messages, branchMessages(session)]) {
 		expect(blankTurns(messages)).toEqual([]);
 	}
+}
+
+/** Blank turns in the physical journal, whose last entry reload rebuilds the leaf from. */
+function journalBlankTurns(session: AgentSession): AgentMessage[] {
+	return blankTurns(
+		session.sessionManager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : [])),
+	);
 }
 
 const discardMarker = { type: "branch_summary", summary: "", details: { kind: "discarded-entry-branch" } };
@@ -168,6 +172,31 @@ describe("AgentSession empty stop guard", () => {
 		expect(assistantTexts(h.messages())).toEqual(["finished after retry"]);
 		expect(h.reminderCount()).toBe(1);
 		expectNoBlankTurns(h.session);
+		// A discarded blank turn stays in the journal off the active branch, and a
+		// branch marker appended after it selects its parent: the loader rebuilds
+		// the leaf from the last physical entry, so the turn cannot resurface as the
+		// active leaf on reload even if the process is killed before the recovery
+		// turn lands.
+		expect(journalBlankTurns(h.session)).toHaveLength(1);
+		const journal = h.session.sessionManager.getEntries();
+		const stopIndex = journal.findIndex(
+			entry => entry.type === "message" && blankTurns([entry.message]).length === 1,
+		);
+		expect(stopIndex).toBeGreaterThanOrEqual(0);
+		const stop = journal[stopIndex];
+		// The marker also records an error the discarded turn carries, as a provider-empty response does.
+		const errorMessage =
+			stop?.type === "message" && stop.message.role === "assistant" ? stop.message.errorMessage : undefined;
+		expect(journal.slice(stopIndex + 1)).toContainEqual(
+			expect.objectContaining({
+				type: "branch_summary",
+				details: {
+					kind: "discarded-entry-branch",
+					discardedEntryId: stop?.id,
+					...(errorMessage === undefined ? {} : { errorMessage }),
+				},
+			}),
+		);
 	});
 
 	it.each([
@@ -189,8 +218,16 @@ describe("AgentSession empty stop guard", () => {
 		expect(h.mock.calls).toHaveLength(5);
 		expect(h.reminderCount()).toBe(3);
 		expectNoBlankTurns(h.session);
-		// The marker durably selects the discarded turn's parent, so reload cannot reactivate it.
-		expect(h.session.sessionManager.getEntries().at(-1)).toMatchObject(discardMarker);
+		// The loader reconstructs the active branch from the last physical journal
+		// entry. Each blank turn stays in the journal off the branch, and a marker
+		// appended after it durably selects its parent, so reload cannot reactivate
+		// a discarded turn.
+		expect(journalBlankTurns(h.session)).toHaveLength(4);
+		// The cap sets its error on the last turn after the session recorded that turn, so the marker records the error.
+		expect(h.session.sessionManager.getEntries().at(-1)).toMatchObject({
+			...discardMarker,
+			details: { ...discardMarker.details, errorMessage: expect.stringContaining("after retry cap") },
+		});
 		expect(h.session.getContextUsage()?.tokens).toBeLessThan(10_000);
 		expect(h.retryStarts).toEqual([]);
 		expect(h.retryEnds).toEqual([expect.objectContaining({ success: false, attempt: 3 })]);
