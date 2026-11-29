@@ -6728,6 +6728,132 @@ mod tests {
 		}
 	}
 
+	/// A search that holds a back-reference keeps what it explored within a
+	/// bound of memory, and a line that would take more ends the search, exit
+	/// 2, with a message that names back-references: `\(a*\)*\1[^a]` on 4,000
+	/// `a` would take gigabytes, as `\(a*\)*\1b` on `x`, 4,000 `a` and `c` did
+	/// before a line without a `b` was left out of the search. Nothing is
+	/// required of a match where its only text is a class of nearly every
+	/// character, where the repetition of the text may not turn (`b\?`), or
+	/// where an alternative holds none. A line within the bound is searched,
+	/// and so is a file of many such lines, each from an empty memo, and a
+	/// line of 400,000 starts that each enter a union and find nothing, whose
+	/// memo is dropped from one start to the next. Failure mode: the memory
+	/// grew with the line until a pod that ran other work gave out.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_search_that_would_outgrow_its_memory_ends_with_an_error() {
+		let x = |run: usize, end: &str| format!("x{}{end}\n", "a".repeat(run));
+		let a = |run: usize| format!("{}\n", "a".repeat(run));
+		for (args, stdin) in [
+			(&[&b"-c"[..], br"\(a*\)*\1[^a]"][..], a(4000)),
+			(&[b"-o", br"\(a*\)*\1[^a]"], a(4000)),
+			(&[b"-c", br"\(a*\)*\1\(b\|[^a]\)"], a(4000)),
+			(&[b"-c", br"\(a*\)*\1b\?[^a]"], a(4000)),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!((code, out.as_slice()), (2, &b""[..]), "grep {shown:?}: {err}");
+			assert!(err.starts_with("grep: (standard input): "), "{err}");
+			assert!(err.contains("back-reference"), "{err}");
+			assert_eq!(err.lines().count(), 1, "{err}");
+		}
+		for (args, stdin) in [
+			(&[&b"-c"[..], br"\(a*\)*\1b"][..], x(120, "c")),
+			(&[b"-c", br"\(a*\)*\1b"], x(120, "c").repeat(300)),
+			(&[b"-c", br"\(a*\)*\(a*\)*\1\2b"], x(20, "c").repeat(300)),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!((code, out.as_slice()), (1, &b"0\n"[..]), "grep {shown:?}: {err}");
+		}
+		// A line of 400,000 starts that each enter a union and find nothing: the
+		// memo of a start is dropped, so the line holds no more than one start
+		// does.
+		let long = |first: &str, last: &str| format!("{first}{}{last}\n", "ab".repeat(400_000));
+		for (args, stdin, expected) in [
+			(&[&b"-c"[..], br"\(ab\?\)\1y"][..], long("y", ""), (1, "0\n")),
+			(&[b"-c", br"\(a\|ab\)\1y"], long("y", ""), (1, "0\n")),
+			(&[b"-c", br"\(ab\?\)\1y"], long("", "y"), (0, "1\n")),
+			(&[b"-o", br"\(ab\?\)\1y"], long("", "y"), (0, "ababy\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!(
+				(code, out.as_slice()),
+				(expected.0, expected.1.as_bytes()),
+				"grep {shown:?} on a line of {} bytes: {err}",
+				stdin.len()
+			);
+		}
+	}
+
+	/// A line that lacks a text every match of a back-reference pattern holds
+	/// is not searched, as GNU grep 3.11 does not search it: `\(a*\)*\1b` on
+	/// `x`, 4,000 `a` and `c` counts `0` at once, and with `-v` selects the
+	/// line, and so for `-x`, `-w`, `-i` (the text `B` is `b` or `B`) and `-o`.
+	/// A text is required only where every match holds it: a line that holds
+	/// it is searched, and not one is left out for a text that an alternative,
+	/// an optional part or a repetition that may not turn does not hold. A text
+	/// is read as the locale reads it (a character or the bytes of one). Each
+	/// expectation is GNU grep 3.11's. Failure mode: the search ran on such a
+	/// line until its memory was gone, and was refused.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_search_leaves_out_a_line_that_lacks_a_text_every_match_holds() {
+		let x = |run: usize, end: &[u8]| [&b"x"[..], "a".repeat(run).as_bytes(), end, &b"\n"[..]].concat();
+		let a = |run: usize, end: &[u8]| ["a".repeat(run).as_bytes(), end, &b"\n"[..]].concat();
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &[&b"-c"[..], br"\(a*\)*\1b"][..], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\(a*\)*\1\2b"], x(400, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(.*\)*\1b"], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C", &[b"-c", br"\(a*\)*\1b"], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-cE", br"(a*)*\1b"], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-vc", br"\(a*\)*\1b"], x(4000, b"c"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-xc", br"\(a*\)*\1b"], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-wc", br"\(a*\)*\1b"], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-ic", br"\(a*\)*\1B"], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1\(b\|c\)"], x(4000, b"d"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1b\{2\}"], x(4000, b"b"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1bc"], x(4000, b"b"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-o", br"\(a*\)*\1b"], x(4000, b"c"), (1, "".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1b"], x(400, b"b"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-o", br"\(a*\)*\1b"], x(40, b"b"), (0, format!("{}b\n", "a".repeat(40)))),
+			("C.UTF-8", &[b"-c", br"\(a\)\1b"], a(0, b"abab"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a\)\1b"], a(0, b"aab"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-ic", br"\(a*\)*\1B"], x(40, b"b"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1\(b\|c\)"], x(40, b"c"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1\(b\|[^a]\)"], a(40, b""), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1\(b\|[^a]\)"], a(40, b"x"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a\)\1b\{0,1\}c"], a(0, b"aac"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a\)\1b*c"], a(0, b"aac"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a\)\1\(b\)*c"], a(0, b"aac"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a\)\1b\?c"], a(0, b"aac"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-cE", br"(a)\1c|d"], a(0, b"d"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-cE", br"(a)\1c|d"], a(0, b"aac"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-cE", br"(a)\1c|d"], a(0, b"x"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", b"-e", br"\(a*\)*\1b", b"-e", b"c"], x(4000, b"c"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-ic", "\\(a*\\)*\\1\u{19b}".as_bytes()], x(40, "\u{a7dc}".as_bytes()), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-ic", "\\(a*\\)*\\1\u{19b}".as_bytes()], x(40, "\u{19b}".as_bytes()), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-ic", "\\(a*\\)*\\1\u{19b}".as_bytes()], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C", &[b"-c", "\\(a*\\)*\\1\u{e9}".as_bytes()], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", "\\(a*\\)*\\1\u{e9}".as_bytes()], x(40, "\u{e9}".as_bytes()), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", "\\(a*\\)*\\1\u{e9}".as_bytes()], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C", &[b"-c", "\\(a*\\)*\\1\u{e9}".as_bytes()], x(40, "\u{e9}".as_bytes()), (0, "1\n".to_owned())),
+			("C", &[b"-c", "\\(a*\\)*\\1\u{e9}".as_bytes()], x(4000, b"\xc3"), (1, "0\n".to_owned())),
+		] {
+			let (code, out, err) = run_bytes(args, &stdin, locale).await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			let end = stdin[stdin.len().saturating_sub(12)..].escape_ascii();
+			assert_eq!(
+				(code, out.as_slice()),
+				(expected.0, expected.1.as_bytes()),
+				"LC_ALL={locale} grep {shown:?} on {} bytes ending {end}: {err}",
+				stdin.len()
+			);
+		}
+	}
+
 	/// Under `-i` a back-reference matches the text of its group in either
 	/// case, but a character whose upper case is longer in UTF-8 than it is
 	/// (U+019B, U+023F, U+0250 and 17 more, with an upper case of three bytes
