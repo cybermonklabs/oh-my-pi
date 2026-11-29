@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Anthropic rate limits and overloads sent inside a streaming response now follow that response's `retry-after-ms`, `x-should-retry` and slow-mode headers, like the same error returned as an HTTP response. An overload inside a started message reports `529` until output is shown, and a rate limit after a content block that showed no output is retried, where the turn used to fail empty ([#20885](https://github.com/can1357/oh-my-pi/pull/20885) by [@sjawhar](https://github.com/sjawhar))
+- Slow mode no longer waits for spare capacity and resends a request that the Anthropic API refused with `x-should-retry: false` ([#20885](https://github.com/can1357/oh-my-pi/pull/20885) by [@sjawhar](https://github.com/sjawhar))
+- When an Anthropic stream fails after an Umans gateway web search, the automatic provider retry no longer resends the request, which ran and billed the search again ([#20885](https://github.com/can1357/oh-my-pi/pull/20885) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

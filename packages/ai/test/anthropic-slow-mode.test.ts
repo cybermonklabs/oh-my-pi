@@ -64,6 +64,23 @@ function errorResponse(status: number, type: string, headers: Record<string, str
 	});
 }
 
+/**
+ * A 200 stream that sends the `preamble` events, then an in-band `error`
+ * refusal of `type`.
+ */
+function streamedErrorResponse(
+	type: string,
+	headers: Record<string, string>,
+	preamble: ReadonlyArray<{ type: string }> = [],
+): Response {
+	const frame = { type: "error", error: { type, message: `${type} test` } };
+	const events = [...preamble, frame].map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+	return new Response(events.join(""), {
+		status: 200,
+		headers: { "content-type": "text/event-stream", ...headers },
+	});
+}
+
 type RecordingHooks = AnthropicSlowModeHooks & {
 	observed: AnthropicSlowModeSignal[];
 	failures: AnthropicSlowModeFailure[];
@@ -236,6 +253,152 @@ describe("Anthropic provider slow mode", () => {
 			waitedMs: 0,
 		});
 		expect(hooks.observed.map(signal => signal.status)).toEqual(["active"]);
+	});
+
+	it("waits the hook-chosen delay on a slot_busy rate limit streamed inside a 200 response", async () => {
+		// The slow-lane headers ride on the 200 response, and only the failure hook
+		// acts on `slot_busy`: without them on the streamed 429 the request falls
+		// back to generic backoff instead of the server-paced capacity wait.
+		const waits: number[] = [];
+		const scripted = scriptedFetch([
+			() =>
+				streamedErrorResponse("rate_limit_error", {
+					"anthropic-ratelimit-unified-slow-status": "slot_busy",
+					"anthropic-ratelimit-unified-slow-retry-after": "20",
+				}),
+			() => successResponse({ "anthropic-ratelimit-unified-slow-status": "active" }),
+		]);
+		const hooks = recordingHooks(
+			() => true,
+			failure => (failure.signal?.status === "slot_busy" ? { delayMs: 12_345, capacityWait: true } : undefined),
+		);
+		const result = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "sk-ant-oat-test",
+			fetch: scripted.fetch,
+			anthropicSlowMode: hooks,
+			providerRetryWait: async delayMs => {
+				waits.push(delayMs);
+			},
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(waits).toEqual([12_345]);
+		expect(hooks.failures).toHaveLength(1);
+		expect(hooks.failures[0]).toMatchObject({
+			httpStatus: 429,
+			signal: { status: "slot_busy", retryAfterMs: 20_000 },
+		});
+	});
+
+	it("hands the hook the 529 and slow-lane headers of an overload streamed inside the opened message", async () => {
+		// An overload frame after `message_start` but before any content block ends
+		// nothing the caller saw, so it is the same refusal as an HTTP 529. Without
+		// its status and the 200 response's slow-lane headers, the hook cannot see a
+		// capacity overload and the request falls back to generic backoff.
+		const waits: number[] = [];
+		const scripted = scriptedFetch([
+			() =>
+				streamedErrorResponse(
+					"overloaded_error",
+					{
+						"anthropic-ratelimit-unified-slow-status": "active",
+						"anthropic-ratelimit-unified-slow-retry-after": "20",
+					},
+					[SUCCESS_EVENTS[0]],
+				),
+			() => successResponse({ "anthropic-ratelimit-unified-slow-status": "active" }),
+		]);
+		const hooks = recordingHooks(
+			() => true,
+			failure =>
+				failure.httpStatus === 529 && failure.signal?.status === "active"
+					? { delayMs: 12_345, capacityWait: true }
+					: undefined,
+		);
+		const result = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "sk-ant-oat-test",
+			fetch: scripted.fetch,
+			anthropicSlowMode: hooks,
+			providerRetryWait: async delayMs => {
+				waits.push(delayMs);
+			},
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(waits).toEqual([12_345]);
+		expect(hooks.failures).toHaveLength(1);
+		expect(hooks.failures[0]).toMatchObject({
+			httpStatus: 529,
+			overloaded: true,
+			signal: { status: "active", retryAfterMs: 20_000 },
+		});
+	});
+
+	it("takes no capacity wait on a refusal marked `x-should-retry: false`, but still enters the slow lane", async () => {
+		// `x-should-retry: false` is the server refusing a resend of the request. A
+		// capacity wait sends the same request again on the same lane, so the veto
+		// stops it, for an HTTP 429 and for one streamed in a 200 response alike.
+		const vetoed = {
+			"anthropic-ratelimit-unified-slow-status": "slot_busy",
+			"anthropic-ratelimit-unified-slow-retry-after": "20",
+			"x-should-retry": "false",
+		};
+		for (const refusal of [
+			() => errorResponse(429, "rate_limit_error", vetoed),
+			() => streamedErrorResponse("rate_limit_error", vetoed),
+		]) {
+			const waits: number[] = [];
+			const scripted = scriptedFetch([
+				refusal,
+				() => successResponse({ "anthropic-ratelimit-unified-slow-status": "active" }),
+			]);
+			const result = await streamAnthropic(MODEL, CONTEXT, {
+				apiKey: "sk-ant-oat-test",
+				fetch: scripted.fetch,
+				anthropicSlowMode: recordingHooks(
+					() => true,
+					failure =>
+						failure.signal?.status === "slot_busy" ? { delayMs: 12_345, capacityWait: true } : undefined,
+				),
+				providerRetryWait: async delayMs => {
+					waits.push(delayMs);
+				},
+			}).result();
+
+			expect(result.stopReason).toBe("error");
+			expect(result.errorStatus).toBe(429);
+			expect(scripted.usageLimitHeaders).toEqual(["slow"]);
+			expect(waits).toEqual([]);
+		}
+
+		// Accepting a session-limit offer sends a different request, with the slow
+		// header, so the veto does not stop it.
+		let accepted = false;
+		const offer = scriptedFetch([
+			() =>
+				errorResponse(429, "rate_limit_error", {
+					"anthropic-ratelimit-unified-slow-offer": "treatment",
+					"anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3_600),
+					"anthropic-ratelimit-unified-representative-claim": "five_hour",
+					"x-should-retry": "false",
+				}),
+			() => successResponse({ "anthropic-ratelimit-unified-slow-status": "active" }),
+		]);
+		const result = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "sk-ant-oat-test",
+			fetch: offer.fetch,
+			anthropicSlowMode: recordingHooks(
+				() => accepted,
+				failure => {
+					if (failure.sentSlow || failure.signal?.offer !== "treatment") return undefined;
+					accepted = true;
+					return { delayMs: 0, capacityWait: false };
+				},
+			),
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(offer.usageLimitHeaders).toEqual([null, "slow"]);
 	});
 
 	it("resends immediately with the slow header when the hook accepts a session-limit offer", async () => {

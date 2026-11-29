@@ -126,6 +126,29 @@ function createRawSseRequest(frames: string[]): { asResponse(): Promise<Response
 	};
 }
 
+/** A 200 SSE response that streams `frames`, with extra response `headers`. */
+function sseResponse(frames: string[], headers: Record<string, string> = {}): Response {
+	return new Response(frames.join(""), {
+		status: 200,
+		headers: { "content-type": "text/event-stream", "request-id": "req_scripted", ...headers },
+	});
+}
+
+/**
+ * A `fetch` for the provider's client that answers request n with
+ * `responses[n]` (the last one repeats) and counts the requests.
+ */
+function scriptedSseFetch(responses: ReadonlyArray<() => Response>): {
+	fetch: () => Promise<Response>;
+	requests: () => number;
+} {
+	let requests = 0;
+	return {
+		fetch: async () => responses[Math.min(requests++, responses.length - 1)](),
+		requests: () => requests,
+	};
+}
+
 function createNeverClosingRawSseRequest(frames: string[]): { asResponse(): Promise<Response> } {
 	return {
 		async asResponse() {
@@ -1887,6 +1910,179 @@ describe("anthropic stream envelope handling", () => {
 		expect(AIError.isStreamEnvelopeTruncationText(result.errorMessage ?? "")).toBe(false);
 		expect(AIError.retriable(AIError.classifyMessage(result))).toBe(true);
 		expect(JSON.parse(JSON.stringify(result.content))).toEqual([{ type: "text", text: "Here is the first half" }]);
+	});
+
+	it("resends an in-band rate limit that follows a content block showing nothing", async () => {
+		// Any content block start, an ignored one included, marks the first token,
+		// which ends the resend of an HTTP refusal. An ignored block shows the caller
+		// nothing, so a rate limit after it is as safe to resend as one before any
+		// block; without the resend the caller gets an empty failed turn.
+		const message = "Number of request tokens has exceeded your per-minute rate limit";
+		const scripted = scriptedSseFetch([
+			() =>
+				sseResponse([
+					sseFrame("message_start", createTextSuccessEvents("unused")[0]),
+					sseFrame("content_block_start", {
+						type: "content_block_start",
+						index: 0,
+						content_block: { type: "future_block" },
+					}),
+					sseFrame("error", { type: "error", error: { type: "rate_limit_error", message } }),
+				]),
+			() => sseResponse(createTextSuccessSseFrames("recovered")),
+		]);
+
+		const stream = streamAnthropic(model, context, {
+			apiKey: "sk-ant-test",
+			fetch: scripted.fetch,
+			providerRetryWait: async () => {},
+		});
+		const events: AssistantMessageEvent[] = [];
+		for await (const event of stream) {
+			events.push(event);
+		}
+		const result = await stream.result();
+
+		expect(scripted.requests()).toBe(2);
+		expect(countEvents(events, "error")).toBe(0);
+		expect(countEvents(events, "done")).toBe(1);
+		expect(result.stopReason).toBe("stop");
+		expect(JSON.parse(JSON.stringify(result.content))).toEqual([{ type: "text", text: "recovered" }]);
+	});
+
+	it("does not resend a request whose gateway web search already ran", async () => {
+		// The Umans gateway runs `web_search` itself and streams the call and its
+		// result as blocks the turn leaves out. They show the caller nothing, but the
+		// search ran: a resend after a rate limit, an overload or a cut stream runs
+		// and bills it again, up to the provider retry budget.
+		const searched = [
+			sseFrame("message_start", createTextSuccessEvents("unused")[0]),
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 0,
+				content_block: { type: "server_tool_use", id: "srv_1", name: "web_search", input: { query: "5+54" } },
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 0 }),
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 1,
+				content_block: { type: "web_search_tool_result", tool_use_id: "srv_1", content: [] },
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 1 }),
+		];
+		for (const ending of [
+			[sseFrame("error", { type: "error", error: { type: "rate_limit_error", message: "Rate limited" } })],
+			[sseFrame("error", { type: "error", error: { type: "overloaded_error", message: "Overloaded" } })],
+			// The stream ends before `message_stop`.
+			[],
+		]) {
+			const scripted = scriptedSseFetch([
+				() => sseResponse([...searched, ...ending]),
+				() => sseResponse(createTextSuccessSseFrames("recovered")),
+			]);
+
+			const result = await streamAnthropic(umansModel, context, {
+				apiKey: "sk-ant-test",
+				headers: { "X-Umans-Websearch-Provider": "exa" },
+				fetch: scripted.fetch,
+				providerRetryWait: async () => {},
+			}).result();
+
+			expect(scripted.requests()).toBe(1);
+			expect(result.stopReason).toBe("error");
+		}
+	});
+
+	it("reads the retry headers of the 200 response that streamed a rate limit", async () => {
+		// An in-band rate limit arrives in a 200 response whose headers carry the
+		// server's wait (`retry-after-ms`) and retry verdict (`x-should-retry`), as an
+		// HTTP 429's do. Dropped, the resend fires before the window clears, and a
+		// refusal the server marked final is sent again ten times.
+		const message = "Number of request tokens has exceeded your per-minute rate limit";
+		const rateLimitFrame = sseFrame("error", { type: "error", error: { type: "rate_limit_error", message } });
+
+		// The stated wait paces the resend.
+		const paced = scriptedSseFetch([
+			() => sseResponse([rateLimitFrame], { "retry-after-ms": "4321" }),
+			() => sseResponse(createTextSuccessSseFrames("recovered")),
+		]);
+		const waits: number[] = [];
+		const recovered = await streamAnthropic(model, context, {
+			apiKey: "sk-ant-test",
+			fetch: paced.fetch,
+			providerRetryWait: async delayMs => {
+				waits.push(delayMs);
+			},
+		}).result();
+
+		expect(recovered.stopReason).toBe("stop");
+		expect(paced.requests()).toBe(2);
+		expect(waits).toEqual([4321]);
+
+		// `x-should-retry: false` surfaces the 429 at once, carrying the stated wait
+		// for the caller's own retry.
+		const vetoed = scriptedSseFetch([
+			() => sseResponse([rateLimitFrame], { "retry-after-ms": "4321", "x-should-retry": "false" }),
+		]);
+		const refused = await streamAnthropic(model, context, {
+			apiKey: "sk-ant-test",
+			fetch: vetoed.fetch,
+			providerRetryWait: async () => {},
+		}).result();
+
+		expect(vetoed.requests()).toBe(1);
+		expect(refused.stopReason).toBe("error");
+		expect(refused.errorStatus).toBe(429);
+		expect(refused.errorMessage).toBe(`Anthropic stream error (rate_limit_error): ${message} retry-after-ms=4321`);
+	});
+
+	it("keeps the 529 and its retry headers for an overload inside the message before any output", async () => {
+		// An overload frame after `message_start` ends a message that showed the
+		// caller nothing, so it is the same refusal as an HTTP 529: the resend waits
+		// the 200 response's `retry-after-ms`, and a wait over the cap surfaces the
+		// 529 at once. As a stream cut without the headers, it waited the generic
+		// backoff and was resent past the cap.
+		const opened = sseFrame("message_start", createTextSuccessEvents("unused")[0]);
+		const ignoredBlock = sseFrame("content_block_start", {
+			type: "content_block_start",
+			index: 0,
+			content_block: { type: "future_block" },
+		});
+		const overloadFrame = sseFrame("error", {
+			type: "error",
+			error: { type: "overloaded_error", message: "Overloaded" },
+		});
+		for (const preamble of [[opened], [opened, ignoredBlock]]) {
+			const scripted = scriptedSseFetch([
+				() => sseResponse([...preamble, overloadFrame], { "retry-after-ms": "4321" }),
+				() => sseResponse(createTextSuccessSseFrames("recovered")),
+			]);
+			const waits: number[] = [];
+			const result = await streamAnthropic(model, context, {
+				apiKey: "sk-ant-test",
+				fetch: scripted.fetch,
+				providerRetryWait: async delayMs => {
+					waits.push(delayMs);
+				},
+			}).result();
+
+			expect(result.stopReason).toBe("stop");
+			expect(scripted.requests()).toBe(2);
+			expect(waits).toEqual([4321]);
+		}
+
+		const overCap = scriptedSseFetch([() => sseResponse([opened, overloadFrame], { "retry-after-ms": "4321" })]);
+		const refused = await streamAnthropic(model, context, {
+			apiKey: "sk-ant-test",
+			fetch: overCap.fetch,
+			maxRetryDelayMs: 1_000,
+			providerRetryWait: async () => {},
+		}).result();
+
+		expect(overCap.requests()).toBe(1);
+		expect(refused.stopReason).toBe("error");
+		expect(refused.errorStatus).toBe(529);
+		expect(refused.errorMessage).toBe("Anthropic stream error (overloaded_error): Overloaded retry-after-ms=4321");
 	});
 
 	it("retries a stream cut before any stop_reason when no content streamed", async () => {
