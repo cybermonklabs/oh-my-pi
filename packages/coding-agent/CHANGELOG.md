@@ -5,6 +5,7 @@
 ### Added
 
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
+- Storage backends can implement `readChunks` to supply transcript bytes in chunks. On storage that supplies chunks, transcripts of 8 MiB or more resume without first reading one transcript-sized text string. ([#20742](https://github.com/can1357/oh-my-pi/pull/20742) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
