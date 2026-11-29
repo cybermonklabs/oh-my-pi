@@ -5,7 +5,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { bindObserverRowsToParks } from "@oh-my-pi/pi-coding-agent/modes/observer-park-binding";
-import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { recordRunSummary } from "@oh-my-pi/pi-coding-agent/task/run-record";
 import { hubModelRole, hubTaskText } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
 import { modelChip } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
@@ -105,13 +105,20 @@ function finishRun(
 	parentToolCallId?: string,
 ): void {
 	startTurn(emit, progress, parentToolCallId);
-	recordRunSummary(registry, progress.id, progress);
+	recordRunSummary(registry, registry.get(progress.id)!, progress);
 	emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycleOf(progress.id, "completed", parentToolCallId));
 }
 
 /** Registers the subagent `id` as the task executor's session does when it spawns it. */
-function spawn(registry: AgentRegistry, id: string, sessionFile: string | null): void {
-	registry.register({ id, displayName: "task", kind: "sub", parentId: MAIN_AGENT_ID, session: null, sessionFile });
+function spawn(registry: AgentRegistry, id: string, sessionFile: string | null): AgentRef {
+	return registry.register({
+		id,
+		displayName: "task",
+		kind: "sub",
+		parentId: MAIN_AGENT_ID,
+		session: null,
+		sessionFile,
+	});
 }
 
 function rowIds(observers: SessionObserverRegistry): string[] {
@@ -313,12 +320,12 @@ describe("an agent's registry record", () => {
 		// the task text, or a description too long for a hub row; or a later run's write drops the park's cumulative
 		// bill.
 		const registry = new AgentRegistry();
-		spawn(registry, "Worker", path.join(artifacts, "Worker.jsonl"));
-		spawn(registry, "Worker.Child", null);
+		const worker = spawn(registry, "Worker", path.join(artifacts, "Worker.jsonl"));
+		const child = spawn(registry, "Worker.Child", null);
 
 		recordRunSummary(
 			registry,
-			"Worker",
+			worker,
 			progressOf("Worker", {
 				description: "Index the repository\nthen report each exported symbol",
 				modelRole: "smol",
@@ -352,7 +359,7 @@ describe("an agent's registry record", () => {
 		// The park's cumulative bill, then a second run whose description is longer than a hub row shows.
 		registry.setHistory("Worker", { directCost: 0.4 }, path.join(artifacts, "Worker.jsonl"));
 		const label = `Index ${"one more package, ".repeat(40)}`;
-		recordRunSummary(registry, "Worker", progressOf("Worker", { description: `${label}\nthen stop`, toolCount: 9 }));
+		recordRunSummary(registry, worker, progressOf("Worker", { description: `${label}\nthen stop`, toolCount: 9 }));
 		const history = registry.get("Worker")?.history;
 		expect(history).toMatchObject({ directCost: 0.4, metrics: { tools: 9 } });
 		const kept = history?.description ?? "";
@@ -360,7 +367,7 @@ describe("an agent's registry record", () => {
 		expect(label.startsWith(kept.slice(0, -1))).toBe(true);
 
 		// A run with no description leaves the record none: it never takes the task text.
-		recordRunSummary(registry, "Worker.Child", progressOf("Worker.Child", { description: undefined }));
+		recordRunSummary(registry, child, progressOf("Worker.Child", { description: undefined }));
 		expect(registry.get("Worker.Child")?.history?.description).toBeUndefined();
 	}, 15_000);
 });

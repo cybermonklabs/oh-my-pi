@@ -330,8 +330,16 @@ export interface AgentRegistryApi {
 	registerIfAvailable(input: RegisterInput, expected: AgentRef | null): AgentRef | undefined;
 	/** Start a fresh `parked` generation for the killed ref `expected`. */
 	reopen(id: string, expected: AgentRef): AgentRef | undefined;
-	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
-	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean;
+	/**
+	 * Attach transcript-derived identity and telemetry without changing lifecycle state, when `id` still matches
+	 * `expected` and its transcript is `expectedSessionFile`, each when given.
+	 */
+	setHistory(
+		id: string,
+		history: AgentHistorySummary,
+		expectedSessionFile?: string,
+		expected?: AgentRefExpectation,
+	): boolean;
 	/** Transition `id` to `status` when it still matches `expected`. */
 	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean;
 	/** Record that the current run handed over its final result. */
@@ -496,10 +504,24 @@ export class AgentRegistry implements AgentRegistryApi {
 		);
 	}
 
-	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
-	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean {
+	/**
+	 * Attach transcript-derived identity and telemetry without changing lifecycle state, when `id` still matches
+	 * `expected` and its transcript is `expectedSessionFile`, each when given.
+	 */
+	setHistory(
+		id: string,
+		history: AgentHistorySummary,
+		expectedSessionFile?: string,
+		expected?: AgentRefExpectation,
+	): boolean {
 		const ref = this.#refs.get(id);
-		if (!ref || (expectedSessionFile !== undefined && ref.sessionFile !== expectedSessionFile)) return false;
+		if (
+			!ref ||
+			(expectedSessionFile !== undefined && ref.sessionFile !== expectedSessionFile) ||
+			!this.#matchesExpected(ref, expected)
+		) {
+			return false;
+		}
 		const definedHistory = Object.fromEntries(
 			Object.entries(history).filter(([, value]) => value !== undefined),
 		) as AgentHistorySummary;

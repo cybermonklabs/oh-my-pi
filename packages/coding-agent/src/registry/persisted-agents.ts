@@ -874,6 +874,13 @@ export async function ensurePersistedRoster(
  * misattribute another session's children to `MAIN_AGENT_ID` in a process with
  * several concurrent top-level sessions. Nested grandchildren are unaffected —
  * they already inherit their direct parent's id from the recursive scan.
+ *
+ * Each agent a scan restores records the main session whose tree it joins
+ * (`history.rootSessionId`): the one `sessionFile`'s header names, when that
+ * is a main session's transcript. A scan scoped to a subagent's own transcript
+ * (`rootParentId` names a subagent or advisor) takes the main session that
+ * agent's record names instead, or records none: that header names the
+ * subagent's own session, which is no main session's.
  */
 export async function registerPersistedSubagents(
 	registry: AgentRegistryApi,
@@ -911,8 +918,13 @@ export async function registerPersistedSubagents(
 	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
 	const root = sessionFile.slice(0, -6);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
+	const scanner = options.rootParentId === undefined ? undefined : registry.get(options.rootParentId);
 	let rootSessionId: Promise<string | undefined> | undefined;
-	const readRootSessionId = () => (rootSessionId ??= readSessionHeaderId(sessionFile, storage));
+	const readRootSessionId = () =>
+		(rootSessionId ??=
+			scanner !== undefined && scanner.kind !== "main"
+				? Promise.resolve(scanner.history?.rootSessionId)
+				: readSessionHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
 		registry,
