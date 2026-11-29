@@ -284,6 +284,37 @@ class EntryPatchToolIOTest(unittest.TestCase):
                 )
                 self.assertEqual(invocations, {"c1": ({"path": "a.log"}, "reasoning one", OUTPUT_ELIDED)})
 
+    # `continued` marks an assistant turn a later turn continued from. The TypeScript readers skip a patch that
+    # sets it on another role (a misfit, skipped alone) and a record that sets it to anything but `true`
+    # (malformed, skipped whole); a reader that applied either would report content those readers never show.
+    def test_continued_fits_only_an_assistant_message_and_only_as_true(self) -> None:
+        def continued(entry_id: str, value: object, content: object) -> dict:
+            return {"entryId": entry_id, "message": {"continued": value, "content": content}}
+
+        invocations = self._invocations(
+            [
+                _call("a1", "c1", "a.log", "reasoning one"),
+                _result("r1", "c1", "output one"),
+                _call("a2", "c2", "b.log", "reasoning two"),
+                _result("r2", "c2", "output two"),
+                _record(
+                    "p1",
+                    [
+                        continued("r1", True, _text("[p1 on a tool result]")),
+                        continued("a2", True, _assistant_content("c2", "[elided path]", "[elided reasoning]")),
+                    ],
+                ),
+                _record("p2", [_content("r2", _text("[p2]")), continued("a1", False, _text("[p2 on a call]"))]),
+            ]
+        )
+        self.assertEqual(
+            invocations,
+            {
+                "c1": ({"path": "a.log"}, "reasoning one", "output one"),
+                "c2": ({"path": "[elided path]"}, "[elided reasoning]", "output two"),
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
