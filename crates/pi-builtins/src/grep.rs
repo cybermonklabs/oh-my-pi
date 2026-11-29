@@ -5913,9 +5913,10 @@ mod tests {
 
 	/// GNU grep 3.11's answers. In a UTF-8 locale the letter classes are
 	/// glibc's: `[:alpha:]` holds every letter and the digits that are not
-	/// ASCII, `[:upper:]` and `[:lower:]` the title-case letters too. `-i`
-	/// compares a range with the upper case of its ends, so `[a-Z]` runs from
-	/// `A` to `Z`, `[A-z]` holds no `_` and `[Z-a]` is refused; it reads
+	/// ASCII, `[:upper:]` and `[:lower:]` the title-case letters too. Under
+	/// `-i` a range holds the characters whose upper case is in the range of
+	/// its ends' upper case, so `[a-Z]` runs from `A` to `Z`, `[A-z]` holds no
+	/// `_`, `[u-~]` holds `_` and not `a`, and `[Z-a]` is refused; it reads
 	/// `[:lower:]` and `[:upper:]` as `[:alpha:]`, so `中` is a case of
 	/// `[[:lower:]]`; and `ı`, whose upper case is `I` there, is a case of `I`,
 	/// also in a class that holds `I`. In the C locale a range reads as written
@@ -5923,8 +5924,9 @@ mod tests {
 	/// leaves the others as they are, and `ı` stays a case of `I` on a line
 	/// that is not UTF-8, beside a pattern byte that is not UTF-8 too.
 	/// Regressed: `I` and `[[:upper:]]` did not match `ı`, `[a-Z]` was searched
-	/// as its own text (`-E` exited 2), `[A-z]` counted `_`, and `[[:lower:]]`
-	/// and `[[:upper:]]` held ASCII letters alone, `[[:alpha:]]` no digit.
+	/// as its own text (`-E` exited 2), `[A-z]` counted `_`, `[u-~]` matched
+	/// `a`, and `[[:lower:]]` and `[[:upper:]]` held ASCII letters alone,
+	/// `[[:alpha:]]` no digit.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_back_reference_leaves_the_other_patterns_classes_as_they_are() {
 		for (locale, args, stdin, expected) in [
@@ -5941,6 +5943,11 @@ mod tests {
 			("C.UTF-8", &["-ic", "[a-Z]"], "b\n", (0, "1\n")),
 			("C.UTF-8", &["-iEc", "[a-Z]"], "b\n", (0, "1\n")),
 			("C.UTF-8", &["-ic", "[A-z]"], "_\n", (1, "0\n")),
+			("C.UTF-8", &["-io", "[u-~]"], "au\n", (0, "u\n")),
+			("C.UTF-8", &["-ioE", "[u-~]+"], "au\n", (0, "u\n")),
+			("C.UTF-8", &["-ic", "[u-~]"], "a\n_\nZ\nA\n{\n", (0, "3\n")),
+			("C.UTF-8", &["-ic", "[^u-~]"], "a\n", (0, "1\n")),
+			("C.UTF-8", &["-i", "[z-~]"], "a\n_\n", (0, "_\n")),
 			("C", &["-ic", "[a-Z]"], "a\nB\n", (1, "0\n")),
 			("C", &["-ic", "[A-z]"], "_\n", (0, "1\n")),
 			("C.UTF-8", &["-ci", "^[[:lower:]]$"], "\u{4e2d}\n", (0, "1\n")),
