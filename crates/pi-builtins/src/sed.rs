@@ -11979,6 +11979,46 @@ mod tests {
 		assert!(failed.is_empty(), "{failed:#?}");
 	}
 
+	/// Under `--posix` GNU sed 4.9 reads `\+`, `\?` and `\|` and the word
+	/// escapes `\<`, `\>`, `\b`, `\B`, `` \` `` and `\'` as the characters
+	/// after the backslash, so a `*` or `\{` after one repeats that character
+	/// and nothing is refused: `s/a\+*/X/g` exits 0. A pair of operators that
+	/// are operators there (`a**`, `a*\{2\}`, `a\{2\}*`, `a\+*\{2\}`) is
+	/// refused as without it, and a back-reference after such a literal is
+	/// the first fault. The builtin still reads `\+` and `\?` as operators
+	/// under `--posix`, so what it writes for the first rows can differ from
+	/// GNU sed's (`Xbc` for `s/a\+*/X/g`); those rows assert that nothing is
+	/// refused. At the commit before, the first eight rows were refused and
+	/// the next five were answered otherwise.
+	#[test]
+	fn nothing_after_a_character_that_posix_reads_as_text_is_refused() {
+		let rows: [SedRow; 17] = [
+			// Nothing is refused.
+			(&["--posix", r"s/a\+*/X/g"], "abc\n", 0, None, ""),
+			(&["--posix", r"s/a\?*/X/g"], "abc\n", 0, None, ""),
+			(&["--posix", r"s/a\+\{2\}/X/g"], "abc\n", 0, None, ""),
+			(&["--posix", r"s/a\?\{2\}/X/g"], "abc\n", 0, None, ""),
+			(&["--posix", r"s/\(a\)\+*/X/g"], "abc\n", 0, None, ""),
+			(&["--posix", r"s/[a]\+*/X/g"], "abc\n", 0, None, ""),
+			(&["--posix", r"s/a\{1\}\+*/X/g"], "abc\n", 0, None, ""),
+			(&["--posix", r"s/a\?\?*/X/g"], "abc\n", 0, None, ""),
+			// The first operator after a character of text is the `*`.
+			(&["--posix", r"s/\<**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 10: Invalid preceding regular expression\n"),
+			(&["--posix", r"s/a\|**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid preceding regular expression\n"),
+			(&["--posix", r"s/a\<*\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+			(&["--posix", r"s/\b*\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 14: Invalid preceding regular expression\n"),
+			// The back-reference is the first fault.
+			(&["--posix", r"s/a\+*\1/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 12: Invalid back reference\n"),
+			// Guards: operators under `--posix` too, refused at the commit before.
+			(&["--posix", "s/a**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 9: Invalid preceding regular expression\n"),
+			(&["--posix", r"s/a*\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&["--posix", r"s/a\{2\}*/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
+			(&["--posix", r"s/a\+*\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+		];
+		let failed = sed_rows(&rows);
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
 	#[test]
 	fn builtin_edits_relative_path_in_place() {
 		let dir = tempfile::tempdir().unwrap();
