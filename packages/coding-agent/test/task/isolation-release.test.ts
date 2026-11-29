@@ -39,6 +39,7 @@ import {
 	mockModels,
 	onWorkerPool,
 	openStorageLeg,
+	parkRevivableOwner,
 	recordClaims,
 	recordFrames,
 	recordOf,
@@ -1194,6 +1195,165 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 						registryEvents: [],
 						frames: [],
 						released: { claims: [], ...(held ? { held: false } : {}) },
+					});
+				},
+				90_000,
+			);
+		}
+	}
+
+	for (const mergeMode of ["patch", "branch"] as const) {
+		for (const backend of LAUNCH_STORAGES) {
+			it.skipIf(!backend.url)(
+				`when the owner is parked with no session and revivable, and leaves it revivable, in ${mergeMode} mode (${backend.name} storage)`,
+				async () => {
+					// If this regresses, an isolated launch of an id whose owner its idle TTL parked (no session, its
+					// reviver and workspace kept) opens the id's workspace slot over the owner's checkout, so the owner's
+					// uncommitted work is lost and a revived owner runs in a rebuilt workspace, or keeps the id reserved,
+					// so every later launch of it is refused.
+					const repoRoot = temp.join("main");
+					await fs.mkdir(repoRoot, { recursive: true });
+					const base = await initRepository(repoRoot);
+					const repo = vcs.requireGit(repoRoot);
+					const taskBranch = `omp/task/${OWNER_ID}`;
+					await repo.createBranch(taskBranch, base, false);
+					// The owner's workspace, left open at its slot while it is parked, holds work it has not committed.
+					const ownerWorkspace = await worktreeModule.ensureIsolation(repoRoot, OWNER_ID);
+					// Torn down with whatever a launch left in its place.
+					cleanups.add(() => worktreeModule.cleanupIsolation(ownerWorkspace));
+					await Bun.write(path.join(ownerWorkspace.mergedDir, "lesson.txt"), "after\n");
+					await Bun.write(
+						path.join(ownerWorkspace.mergedDir, "owner-work.txt"),
+						"The owner's uncommitted work.\n",
+					);
+					const workspaceDir = worktreeModule.taskIsolationBaseDir(repoRoot, OWNER_ID);
+					const leg = await openStorageLeg(backend, ownersDir, OWNER_SESSION_ID);
+					cleanups.add(() => leg.close());
+					const heldClaims = recordClaims(leg.storage, temp.path());
+					// Beside it: the owner's transcript, in the storage the launch shares; its output, sidecar, root
+					// patch and one nested patch on disk, each with known bytes.
+					const artifactsDir = temp.join("artifacts");
+					await fs.mkdir(artifactsDir, { recursive: true });
+					const artifact = (suffix: string) => path.join(artifactsDir, `${OWNER_ID}.${suffix}`);
+					const header = {
+						type: "session",
+						version: 3,
+						id: OWNER_SESSION_ID,
+						timestamp: "2026-01-01T00:00:00.000Z",
+						cwd: ownerWorkspace.mergedDir,
+					};
+					await leg.storage.writeText(artifact("jsonl"), `${JSON.stringify(header)}\n`);
+					await leg.storage.drain();
+					await Bun.write(artifact("md"), "The owner's report.\n");
+					await Bun.write(artifact("json"), '{\n  "owner": true\n}\n');
+					await Bun.write(artifact("patch"), "diff --git a/lesson.txt b/lesson.txt\n-before\n+after\n");
+					await Bun.write(artifact("nested-0-vendor_lib.patch"), "diff --git a/lib.txt b/lib.txt\n-old\n+new\n");
+					const { owner, reviver } = await parkRevivableOwner(
+						cleanups,
+						{
+							id: OWNER_ID,
+							displayName: "task",
+							kind: "sub",
+							sessionFile: artifact("jsonl"),
+							history: {
+								agent: "task",
+								outputPath: artifact("md"),
+								patchPath: artifact("patch"),
+								branchName: taskBranch,
+								nestedPatchPaths: [artifact("nested-0-vendor_lib.patch")],
+							},
+						},
+						{ isolated: true },
+					);
+					const registry = AgentRegistry.global();
+					const lifecycle = AgentLifecycleManager.global();
+					const tokenOf = recordReservations(registry);
+					const authStorage = createInMemoryAuthStorage();
+					cleanups.add(() => authStorage.close());
+					const modelRegistry = mockModels(authStorage);
+					/** Each resource keyed by the owner's id or its session's, and what keeps the owner revivable. */
+					const resources = async () => ({
+						workspace: await treeEntries(workspaceDir),
+						// The marker's bytes do not tell a rewrite with the same owner from the marker the owner wrote.
+						marker: await fileIdentity(path.join(workspaceDir, ISOLATION_OWNER_FILE)),
+						// The owner's files alone are in the artifacts directory before the launch.
+						artifacts: await treeEntries(artifactsDir),
+						stored: await storedEntries(leg.storage, artifactsDir),
+						taskBranch: await repo.resolveRef(`refs/heads/${taskBranch}`),
+						record: recordOf(registry.get(OWNER_ID)),
+						lease: await leg.lease(),
+						claims: heldClaims(),
+						adopted: lifecycle.has(OWNER_ID, owner),
+						reviver: { revived: reviver.revived.length, dropped: reviver.dropped },
+					});
+
+					const eventBus = new EventBus();
+					const subagentEventBus = new EventBus();
+					const before = await resources();
+					const registryEvents: string[] = [];
+					cleanups.add(
+						registry.onChange(event => {
+							if (event.ref.id === OWNER_ID) registryEvents.push(event.type);
+						}),
+					);
+					const framesUnder = recordFrames({ event: eventBus, subagent: subagentEventBus });
+					const opened: string[] = [];
+					const native = nativeWorkspace(undefined);
+
+					const launched = await launchIsolated({
+						repoRoot,
+						artifactsDir,
+						mergeMode,
+						authStorage,
+						modelRegistry,
+						sessionStorage: leg.storage,
+						eventBus,
+						subagentEventBus,
+						openWorkspace: (root, agentId) => {
+							opened.push(agentId);
+							return native(root, agentId);
+						},
+					});
+
+					const after = await resources();
+					const eventsAfter = [...registryEvents];
+					const frames = framesUnder(OWNER_ID);
+					const reservation = {
+						// The launch held the id's reservation when it was refused.
+						reserved: tokenOf(OWNER_ID) !== undefined,
+						heldAfterRun: holdsReservation(registry, OWNER_ID, tokenOf(OWNER_ID)),
+					};
+					const again = registry.reserveLaunch(OWNER_ID);
+					if (again !== undefined) registry.releaseLaunch(OWNER_ID, again);
+					// Asked for, the owner revives through the reviver it kept.
+					const revived = await lifecycle.ensureLive(OWNER_ID);
+					// Each resource keyed by the id, after the refused launch, against the same resource before it.
+					expect({
+						exitCode: launched.exitCode,
+						error: launched.error,
+						outputPath: launched.outputPath,
+						opened,
+						...after,
+						registryEvents: eventsAfter,
+						frames,
+						reservation: { ...reservation, reservable: again !== undefined },
+						revive: {
+							session: revived === reviver.session,
+							asked: reviver.revived.map(ref => ref === owner),
+							attached: owner.session === reviver.session,
+							status: owner.status,
+						},
+					}).toEqual({
+						exitCode: 1,
+						error: `Error: Agent "${OWNER_ID}" is already owned by another session generation.`,
+						outputPath: undefined,
+						// Refused before it opened a workspace.
+						opened: [],
+						...before,
+						registryEvents: [],
+						frames: [],
+						reservation: { reserved: true, heldAfterRun: false, reservable: true },
+						revive: { session: true, asked: [true], attached: true, status: "idle" },
 					});
 				},
 				90_000,

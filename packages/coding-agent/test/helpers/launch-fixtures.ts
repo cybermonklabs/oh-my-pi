@@ -1,8 +1,9 @@
 /**
  * Fixtures of the same-id launch tests (`task/executor-pass-through.test.ts`, `task/isolation-release.test.ts`): reads
  * of what a launch leaves under an id (files, stored transcripts, leases, claims, the registry record, frames, the
- * owner's MCP view), the session storages a launch runs on, mock and served models, and the threads a launch runs
- * on (a worker-homed parent's worker, a pool that places runs on a worker).
+ * owner's MCP view), an owner parked and revivable as an idle subagent is, the session storages a launch runs on, mock
+ * and served models, and the threads a launch runs on (a worker-homed parent's worker, a pool that places runs on a
+ * worker).
  */
 import { vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -12,7 +13,9 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
-import type { AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { type AgentReviveState, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { type AgentRef, AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	FileSessionStorage,
@@ -20,7 +23,11 @@ import {
 	type SessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { createMCPProxyTools, type ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
+import {
+	createMCPProxyTools,
+	type ExecutorOptions,
+	finalizeSubagentLifecycle,
+} from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as labelModule from "@oh-my-pi/pi-coding-agent/task/label";
 import type { ThreadService } from "@oh-my-pi/pi-coding-agent/thread/services";
 import { agentsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
@@ -37,6 +44,7 @@ import { LEASE_BACKENDS, openLeaseDb, STILL } from "../session/sql-session-lease
 import { createInMemoryAuthStorage } from "./agent-session-setup";
 import type { Cleanups } from "./cleanup";
 import { FakeChatServer } from "./fake-chat-server";
+import { createSessionDefaults } from "./session-defaults";
 
 /**
  * One entry of a directory tree: a file as its text when its bytes are UTF-8 text, else as their length and SHA-256;
@@ -279,6 +287,68 @@ export function recordOf(ref: AgentRef | undefined) {
 	if (!ref) return undefined;
 	const { session, ...fields } = ref;
 	return { session, fields: structuredClone({ ...fields, sessionFile: ref.sessionFile }) };
+}
+
+/** What the reviver of an owner {@link parkRevivableOwner} parked was asked, and the session it hands back. */
+export interface OwnerReviver {
+	/** The parked refs it revived, in the order it was asked. */
+	readonly revived: AgentRef[];
+	/** How many times the owner's adoption let go of it: released, replaced, removed or forgotten. */
+	dropped: number;
+	readonly session: AgentSession;
+}
+
+/** A session of an owner {@link parkRevivableOwner} parks or revives; a park reads its usage, as of a real session. */
+function ownerSession(): AgentSession {
+	return {
+		...createSessionDefaults(),
+		sessionManager: { getUsageStatistics: () => ({ cost: 0, subagentCost: 0 }) },
+	} as unknown as AgentSession;
+}
+
+/** Revives a parked owner with its reviver's session. Module-level, as an adoption's plain-data reviver is. */
+function reviveOwner(expected: AgentRef, reviver: OwnerReviver): Promise<AgentSession> {
+	reviver.revived.push(expected);
+	return Promise.resolve(reviver.session);
+}
+
+/** Counts each time an adoption lets go of the owner's reviver. Module-level, as {@link reviveOwner} is. */
+function dropOwnerReviver(reviver: OwnerReviver): void {
+	reviver.dropped++;
+}
+
+/**
+ * Registers `input` as a subagent whose run goes on, ends that run as a kept-alive run ends (`finalizeSubagentLifecycle`
+ * marks it idle, and the lifecycle adopts it with a warm reviver), then parks it as its idle TTL does: it is `parked`,
+ * holds no session, and stays adopted with its reviver, so a spawn of its id reclaims nothing and a request to it
+ * revives it. `cleanups` releases it. Returns its ref and what its reviver was asked.
+ */
+export async function parkRevivableOwner(
+	cleanups: Cleanups,
+	input: Omit<RegisterInput, "session" | "status">,
+	run: { isolated: boolean },
+): Promise<{ owner: AgentRef; reviver: OwnerReviver }> {
+	const session = ownerSession();
+	const owner = AgentRegistry.global().register({ ...input, session, status: "running" });
+	cleanups.add(() => AgentLifecycleManager.global().release(input.id, owner));
+	const reviver: OwnerReviver = { revived: [], dropped: 0, session: ownerSession() };
+	const revive: AgentReviveState<OwnerReviver> = { reviver: reviveOwner, dropped: dropOwnerReviver, state: reviver };
+	await finalizeSubagentLifecycle({
+		id: input.id,
+		session,
+		aborted: false,
+		keepAlive: true,
+		isolated: run.isolated,
+		// No idle timer: the park below is the one it fires.
+		agentIdleTtlMs: 0,
+		reviveSession: revive,
+	});
+	const lifecycle = AgentLifecycleManager.global();
+	await lifecycle.park(input.id);
+	if (owner.status !== "parked" || owner.session || !lifecycle.has(input.id, owner)) {
+		throw new Error(`The owner "${input.id}" is not parked and adopted.`);
+	}
+	return { owner, reviver };
 }
 
 /** A frame a bus sent under an agent id. */

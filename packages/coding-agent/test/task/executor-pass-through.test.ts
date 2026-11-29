@@ -64,6 +64,7 @@ import {
 	mockModels,
 	onWorkerPool,
 	openStorageLeg,
+	parkRevivableOwner,
 	recordClaims,
 	recordFrames,
 	recordOf,
@@ -1368,6 +1369,58 @@ describe("runSubprocess run summary", () => {
 			outputPath: path.join(artifactsDir, `${id}.md`),
 		});
 	}, 15_000);
+
+	it("writes no output keyed by an id another agent takes while the launch creates its session", async () => {
+		// Regression: a launch whose id was free when it reserved it, but which session creation then refuses because
+		// another agent took the id meanwhile (a revive or a `register`, which do not read the launch reservations),
+		// writes `<id>.md` into its artifacts directory and reports that path, as if it had held the id: the owner's
+		// `agent://<id>` then serves the refused launch's output.
+		const id = "taken-id";
+		const registry = AgentRegistry.global();
+		const ownerHistory = { description: "Index the repository", modelRole: "smol" };
+		let owner: AgentRef | undefined;
+		let sessionCreations = 0;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			sessionCreations++;
+			// Another agent takes the id first; the SDK's claim of it for this fresh spawn then fails.
+			owner = registry.register({
+				id: options?.agentId ?? "",
+				displayName: "task",
+				kind: "sub",
+				session: null,
+				status: "idle",
+				history: structuredClone(ownerHistory),
+			});
+			throw new AgentIdOwnedError(owner.id);
+		});
+
+		const refused = await runSubprocess({
+			...baseOptions,
+			id,
+			description: "Rewrite the parser",
+			modelRole: "slow",
+			artifactsDir,
+			settings: Settings.isolated({ "advisor.enabled": false }),
+		});
+
+		expect({
+			sessionCreations,
+			exitCode: refused.exitCode,
+			error: refused.error,
+			outputPath: refused.outputPath,
+			written: [`${id}.md`, `${id}.json`].filter(name => fs.existsSync(path.join(artifactsDir, name))),
+			ownerHoldsId: owner !== undefined && registry.get(id) === owner,
+			ownerHistory: owner?.history,
+		}).toEqual({
+			sessionCreations: 1,
+			exitCode: 1,
+			error: expect.stringContaining(`Agent "${id}" is already owned by another session generation`),
+			outputPath: undefined,
+			written: [],
+			ownerHoldsId: true,
+			ownerHistory,
+		});
+	}, 15_000);
 });
 
 /**
@@ -1758,6 +1811,145 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 					frames: [],
 					ownerJobDelivered: [ownerJob],
 					released: { claims: [], ...(held ? { held: false } : {}) },
+				});
+			},
+			90_000,
+		);
+	}
+
+	for (const backend of LAUNCH_STORAGES) {
+		it.skipIf(!backend.url)(
+			`a launch that reserved the id of a parked agent its lifecycle can revive is refused, and leaves that agent parked, revivable and as it was (${backend.name} storage)`,
+			async () => {
+				// If this regresses, a launch of an id whose owner its idle TTL parked (no session, its reviver kept)
+				// goes on as a second agent under the id: it writes a transcript under the id in its own directory, which
+				// a later launch of the id from there resumes as its own, takes the owner's row or drops its reviver, so a
+				// message to the owner revives nothing, or keeps the id reserved, so every later launch of it is refused.
+				const cwd = path.join(scratch, "home", "work");
+				const artifactsDir = path.join(scratch, "artifacts");
+				await fs.promises.mkdir(cwd, { recursive: true });
+				await fs.promises.mkdir(artifactsDir, { recursive: true });
+				const leg = await openStorageLeg(backend, ownersDir, OWNER_SESSION_ID);
+				cleanups.add(() => leg.close());
+				const heldClaims = recordClaims(leg.storage, scratch);
+				// The owner ran under another parent, whose directory holds its transcript, in the storage the launch
+				// shares, and its output and structured sidecar, on disk.
+				const ownerDir = path.join(scratch, "other-parent");
+				const sessionFile = path.join(ownerDir, `${OWNER_ID}.jsonl`);
+				const header = {
+					type: "session",
+					version: CURRENT_SESSION_VERSION,
+					id: OWNER_SESSION_ID,
+					timestamp: "2026-01-01T00:00:00.000Z",
+					cwd,
+				};
+				await leg.storage.writeText(sessionFile, `${JSON.stringify(header)}\n`);
+				await leg.storage.drain();
+				await Bun.write(path.join(ownerDir, `${OWNER_ID}.md`), "The owner's report.\n");
+				await Bun.write(path.join(ownerDir, `${OWNER_ID}.json`), '{\n  "owner": true\n}\n');
+				const { owner, reviver } = await parkRevivableOwner(
+					cleanups,
+					{
+						id: OWNER_ID,
+						displayName: "task",
+						kind: "sub",
+						sessionFile,
+						history: { agent: "task", outputPath: path.join(ownerDir, `${OWNER_ID}.md`) },
+					},
+					{ isolated: false },
+				);
+				const registry = AgentRegistry.global();
+				const lifecycle = AgentLifecycleManager.global();
+				const tokenOf = recordReservations(registry);
+				const eventBus = new EventBus();
+				const subagentEventBus = new EventBus();
+				const { authStorage, modelRegistry } = launchModels();
+
+				/** Each resource keyed by the owner's id or its session's, and what keeps the owner revivable. */
+				const resources = async () => ({
+					// Nothing is under the id in the launch's own directory before the launch; the owner's holds its files.
+					launchFiles: await treeEntries(artifactsDir),
+					ownerFiles: await treeEntries(ownerDir),
+					launchStored: await storedEntries(leg.storage, artifactsDir),
+					ownerStored: await storedEntries(leg.storage, ownerDir),
+					record: recordOf(registry.get(OWNER_ID)),
+					lease: await leg.lease(),
+					claims: heldClaims(),
+					adopted: lifecycle.has(OWNER_ID, owner),
+					reviver: { revived: reviver.revived.length, dropped: reviver.dropped },
+				});
+				const before = await resources();
+				const registryEvents: string[] = [];
+				cleanups.add(
+					registry.onChange(event => {
+						if (event.ref.id === OWNER_ID) registryEvents.push(event.type);
+					}),
+				);
+				const framesUnder = recordFrames({ event: eventBus, subagent: subagentEventBus });
+				// In the launch's directory and the owner's.
+				const transcriptWrites = recordTranscriptWrites(leg.storage, scratch);
+
+				const result = await runSubprocess({
+					cwd,
+					artifactsDir,
+					agent: { ...baseAgent, tools: ["read"] },
+					task: "The refused launch's task",
+					assignment: "The refused launch's assignment",
+					index: 1,
+					id: OWNER_ID,
+					parentToolCallId: "refused-call",
+					modelOverride: "mock/mock-model",
+					authStorage,
+					modelRegistry,
+					settings: launchSettings(),
+					sessionStorage: leg.storage,
+					enableLsp: false,
+					enableMCP: false,
+					enableIrc: false,
+					eventBus,
+					subagentEventBus,
+				});
+
+				const after = await resources();
+				const eventsAfter = [...registryEvents];
+				const frames = framesUnder(OWNER_ID);
+				const writes = transcriptWrites();
+				const reservation = {
+					// The launch held the id's reservation when it was refused.
+					reserved: tokenOf(OWNER_ID) !== undefined,
+					heldAfterRun: holdsReservation(registry, OWNER_ID, tokenOf(OWNER_ID)),
+				};
+				const again = registry.reserveLaunch(OWNER_ID);
+				if (again !== undefined) registry.releaseLaunch(OWNER_ID, again);
+				// Asked for, the owner revives through the reviver it kept.
+				const revived = await lifecycle.ensureLive(OWNER_ID);
+				// Each resource keyed by the id, after the refused launch, against the same resource before it.
+				expect({
+					exitCode: result.exitCode,
+					// The first line of the error: the stack below it names source lines.
+					error: result.error?.split("\n", 1)[0],
+					outputPath: result.outputPath,
+					...after,
+					registryEvents: eventsAfter,
+					frames,
+					transcriptWrites: writes,
+					reservation: { ...reservation, reservable: again !== undefined },
+					revive: {
+						session: revived === reviver.session,
+						asked: reviver.revived.map(ref => ref === owner),
+						attached: owner.session === reviver.session,
+						status: owner.status,
+					},
+				}).toEqual({
+					exitCode: 1,
+					error: `Error: Agent "${OWNER_ID}" is already owned by another session generation.`,
+					outputPath: undefined,
+					...before,
+					registryEvents: [],
+					frames: [],
+					transcriptWrites: [],
+					reservation: { reserved: true, heldAfterRun: false, reservable: true },
+					revive: { session: true, asked: [true], attached: true, status: "idle" },
 				});
 			},
 			90_000,
