@@ -11139,6 +11139,37 @@ mod tests {
 		}
 	}
 
+	/// GNU sed 4.9 reads the bytes of numeric escapes together, so in a case
+	/// conversion escapes that spell a character in UTF-8, one byte each,
+	/// give that character's case. Where the conversion leaves the character
+	/// as it is, each escape still gives the character of its value, as
+	/// without a conversion: a regex, an address and `y` read the same
+	/// escapes that way, so they match what the replacement wrote, as GNU's
+	/// do. GNU's output in C.UTF-8.
+	#[test]
+	fn case_conversion_reads_the_character_that_numeric_escapes_spell() {
+		for (script, expected) in [
+			(r"s/a/\U\xc3\xa9/", "É\n"),
+			(r"s/a/\u\xc3\xa9x/", "Éx\n"),
+			(r"s/\(x*\)a/\u\1\xc3\xa9/", "É\n"),
+			(r"s/a/\U\o303\o251\d195\d169/", "ÉÉ\n"),
+			(r"s/a/\L\xc3\x89/", "é\n"),
+			(r"s/a/\L\xe2\x84\xa6/", "ω\n"),
+			(r"s/a/\U\xf0\x90\x90\xa8/", "𐐀\n"),
+			(r"s/a/\u\xc3\xa9\xc3\xa9/;s/\xc3\xa9/Y/", "ÉY\n"),
+			(r"s/a/\xe9/;s/\xe9/Y/", "Y\n"),
+			(r"s/a/\xc3\xa9/;s/\xc3\xa9/Y/", "Y\n"),
+			(r"s/a/\U\xc3\x89/;s/\xc3\x89/Y/", "Y\n"),
+			(r"s/a/\U\xc3\x89/;/\xc3\x89/d", ""),
+			(r"s/a/\L\xe9/;s/\xe9/Y/", "Y\n"),
+			(r"s/a/\xe9\Ux/;s/\xe9/Y/", "YX\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{script}: {}", capture.err());
+		}
+	}
+
 	/// GNU sed 4.9 shares one `R` file only between commands that spell its
 	/// name the same way: `R d/o` and `R d/./o` (or `R d//o`) each read `d/o`
 	/// from its start. Input `1 2`, `d/o` holding `a b`; GNU's output.
