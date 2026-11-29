@@ -1488,9 +1488,11 @@ fn translate_bre(
 /// a UTF-8 locale (`utf8`) a letter class holds the letters that are not
 /// ASCII. Under `I` in a byte locale a pattern whose ranges hold other
 /// characters as written than with their ends in upper case is compiled both
-/// ways, as a [`Regex::Gated`]. Under `M` a negated bracket expression holds
-/// no newline. `escaped_u` stands for `\u` in the pattern, and the markers
-/// for bytes start at `byte_markers`. The caller places an error in the script.
+/// ways, as a [`Regex::Gated`]; under `M` the ranges as written alone decide
+/// an address whose pattern holds no back-reference. Under `M` a negated
+/// bracket expression holds no newline. `escaped_u` stands for `\u` in the
+/// pattern, and the markers for bytes start at `byte_markers`. The caller
+/// places an error in the script.
 fn build_regex(
 	pattern: &str,
 	icase: bool,
@@ -1543,7 +1545,10 @@ fn build_regex(
 	};
 	let matcher = compile(pattern)?;
 	Ok(match gate {
-		Some(gate) => Regex::Gated(Box::new(compile(gate.into())?), Box::new(matcher)),
+		Some(gate) => {
+			let gate_decides = multiline && !matcher.may_hold_backrefs();
+			Regex::Gated(Box::new(compile(gate.into())?), Box::new(matcher), gate_decides)
+		},
 		None => matcher,
 	})
 }
@@ -7980,10 +7985,14 @@ pub enum Regex {
 	/// the pattern space on its own, so that no match holds a NUL.
 	Lines(Box<Regex>),
 	/// A gate and a matcher: the matches of the matcher, in a pattern space
-	/// the gate matches. Under `I` in a byte locale GNU sed reads a range both
-	/// as written (the gate) and with its ends in upper case (the matcher;
-	/// see `crate::bre::case_as_glibc_bytes`).
-	Gated(Box<Regex>, Box<Regex>),
+	/// the gate matches, and whether the gate alone decides a match with no
+	/// position (`is_match`, an address). Under `I` in a byte locale GNU sed
+	/// reads a range both as written (the gate) and with its ends in upper
+	/// case (the matcher; see `crate::bre::case_as_glibc_bytes`). With `M`,
+	/// where it needs no position and the pattern holds no back-reference,
+	/// it reads only the gate (measured: `/[1-z]/MI` selects `_`, while
+	/// `/[1-z]/I` and `s/[1-z]/X/MI` leave it).
+	Gated(Box<Regex>, Box<Regex>, bool),
 }
 
 /// GNU reports the leftmost-longest match, the `regex` crate the
@@ -8155,7 +8164,7 @@ impl Regex {
 	pub fn may_hold_backrefs(&self) -> bool {
 		match self {
 			Self::Fancy(..) => true,
-			Self::Gated(_, matcher) => matcher.may_hold_backrefs(),
+			Self::Lines(regex) | Self::Gated(_, regex, _) => regex.may_hold_backrefs(),
 			_ => false,
 		}
 	}
@@ -8166,7 +8175,7 @@ impl Regex {
 			Regex::Literal(_) | Regex::Byte(..) => None,
 			Regex::Fancy(..) => Some(chunk.as_str()?),
 			Regex::Lines(re) => return re.haystack(chunk),
-			Regex::Gated(gate, matcher) => matcher.haystack(chunk)?.text.or(gate.haystack(chunk)?.text),
+			Regex::Gated(gate, matcher, _) => matcher.haystack(chunk)?.text.or(gate.haystack(chunk)?.text),
 		};
 		Ok(Haystack { bytes: chunk.as_bytes(), text })
 	}
@@ -8190,7 +8199,8 @@ impl Regex {
 				}
 				Ok(false)
 			},
-			Regex::Gated(gate, matcher) => Ok(gate.is_match_in(hay)? && matcher.is_match_in(hay)?),
+			Regex::Gated(gate, _, true) => gate.is_match_in(hay),
+			Regex::Gated(gate, matcher, false) => Ok(gate.is_match_in(hay)? && matcher.is_match_in(hay)?),
 		}
 	}
 
@@ -8227,7 +8237,7 @@ impl Regex {
 				hay.lines().flat_map(move |(start, line)| re.captures_iter_in(line, offset + start)),
 			)),
 
-			Regex::Gated(gate, matcher) => match gate.is_match_in(hay) {
+			Regex::Gated(gate, matcher, _) => match gate.is_match_in(hay) {
 				Ok(true) => matcher.captures_iter_in(hay, offset),
 				Ok(false) => CaptureMatches::Gated(None),
 				Err(e) => CaptureMatches::Gated(Some(e)),
@@ -8241,7 +8251,7 @@ impl Regex {
 			Regex::Literal(_) => 1, // Only group 0
 			Regex::Byte(re, ..) => re.captures_len(),
 			Regex::Fancy(re) => re.captures_len(),
-			Regex::Lines(re) | Regex::Gated(_, re) => re.captures_len(),
+			Regex::Lines(re) | Regex::Gated(_, re, _) => re.captures_len(),
 		}
 	}
 
@@ -8275,7 +8285,7 @@ impl Regex {
 				None
 			},
 
-			Regex::Gated(gate, matcher) => {
+			Regex::Gated(gate, matcher, _) => {
 				return if gate.is_match_in(hay)? { matcher.captures_in(hay, offset) } else { Ok(None) };
 			},
 		};
@@ -8317,7 +8327,7 @@ impl Regex {
 				Ok(None)
 			},
 
-			Regex::Gated(gate, matcher) => {
+			Regex::Gated(gate, matcher, _) => {
 				if gate.is_match_in(hay)? { matcher.find_in(hay) } else { Ok(None) }
 			},
 		}
@@ -12899,6 +12909,23 @@ mod tests {
 			("C", &[r"s/[u-~]/X/Ig"][..], "aZ:1\n", "aX:1\n"),
 			("C", &["-n", r"/[a-\u][1-z]/Ip"][..], "u_a1\nu_\n", "u_a1\n"),
 			("C", &["-n", r"/[1-z]/Ip"][..], "_\n", ""),
+			// With `M` an address whose pattern holds no back-reference is decided
+			// by the ranges as written alone: `/[1-z]/MI` selects `_`, which
+			// `/[1-z]/I` and `s/[1-z]/X/MI` leave, and `/[u-~]/MI` leaves it as
+			// `/[u-~]/I` does. A back-reference keeps both readings, also under -z;
+			// a group alone does not. A `//` address that reuses the regex of an
+			// `s` with `M` is decided as an address is, and the `s//` that reuses
+			// an address's regex is not.
+			("C", &["-n", r"/[1-z]/MIp"][..], "_\n", "_\n"),
+			("C", &[r"/[1-z]/MId"][..], "_\n", ""),
+			("C", &["-z", "-n", r"/[1-z]/MIp"][..], "_\0", "_\0"),
+			("C", &["-n", r"/\([1-z]\)\1/MIp"][..], "__\n", ""),
+			("C", &["-z", "-n", r"/\([1-z]\)\1/MIp"][..], "__\0", ""),
+			("C", &["-n", r"/[u-~]/MIp"][..], "_\n", ""),
+			("C", &[r"s/[1-z]/X/MI"][..], "_\n", "_\n"),
+			("C", &["-n", r"/\([1-z]\)x/MIp"][..], "_x\n", "_x\n"),
+			("C", &["-n", r"s/[1-z]/X/MI;//p"][..], "_\n", "_\n"),
+			("C", &["-n", r"/[1-z]/MI{s//X/;p}"][..], "_\n", "_\n"),
 			("C", &["-n", r"/[a-\u]/I{s//X/;p}"][..], "a\nu\nau\n", "X\nXu\n"),
 			("C", &[r"s/[a-\u]/X/I;ta;s/$/ no/;:a"][..], "au\na\n", "Xu\na no\n"),
 			("C", &[r"N;s/^[a-\u]$/X/MIg"][..], "u\na\n", "X\nX\n"),
