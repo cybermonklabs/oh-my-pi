@@ -640,7 +640,7 @@ describe("ExtensionAPI agents", () => {
 		MCPManager.setInstance({
 			getTools: () => [],
 			addToolsChangedListener: () => () => {},
-			openToolScope: () => {},
+			openToolScope: () => true,
 			closeToolScope: () => [],
 			grantToolScope: () => {},
 		} as unknown as MCPManager);
@@ -849,7 +849,7 @@ describe("ExtensionAPI agents", () => {
 		MCPManager.setInstance({
 			getTools: () => [],
 			addToolsChangedListener: () => () => {},
-			openToolScope: () => {},
+			openToolScope: () => true,
 			closeToolScope: () => [],
 			grantToolScope: () => {},
 		} as unknown as MCPManager);

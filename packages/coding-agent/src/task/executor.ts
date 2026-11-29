@@ -71,7 +71,12 @@ import { initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import taskBudgetNoticeTemplate from "../prompts/tools/task-budget-notice.md" with { type: "text" };
-import { type AdoptedReviver, AgentLifecycleManager, type AgentReviveState } from "../registry/agent-lifecycle";
+import {
+	type AdoptedReviver,
+	AgentIdOwnedError,
+	AgentLifecycleManager,
+	type AgentReviveState,
+} from "../registry/agent-lifecycle";
 import {
 	type AgentRef,
 	AgentRegistry,
@@ -1115,11 +1120,14 @@ export interface MCPToolFollower {
 	proxyTools(): CustomTool[];
 	/**
 	 * Attach the created session; replays any change seen since subscribing, then follows later ones.
-	 * The session's dispose drops a rebind still queued, closes the view, and hands its grants to
-	 * {@link MCPToolView.onClose}.
+	 * The session's dispose drops a rebind still queued and, when this follower opened the view, closes
+	 * it and hands its grants to {@link MCPToolView.onClose}.
 	 */
 	bind(session: MCPToolFollowerSession): void;
-	/** Drop the subscription and close the view when the session was never created; no grants are handed over. */
+	/**
+	 * Drop the subscription and, when this follower opened the view, close it: the session was never
+	 * created. No grants are handed over.
+	 */
 	dispose(): void;
 }
 
@@ -1170,6 +1178,9 @@ export function recordMCPToolGrants(id: string): (grants: MCPToolGrant[]) => voi
  *
  * The view lives as long as the session: its dispose closes it, so the manager
  * keeps nothing of a parked subagent, and its grants go to {@link MCPToolView.onClose}.
+ * Only the follower that opened the view closes it: a second holder of the scope
+ * (a launch refused for the id whose session that is) leaves the view of the
+ * session using it.
  */
 export function followMCPTools(
 	mcpManager: MCPManagerApi,
@@ -1177,11 +1188,12 @@ export function followMCPTools(
 	reservedNames?: ReadonlySet<string>,
 ): MCPToolFollower {
 	const { scope, grants, onClose } = view;
+	let opened: boolean;
 	if (grants) {
-		mcpManager.openToolScope(scope, null);
+		opened = mcpManager.openToolScope(scope, null);
 		mcpManager.grantToolScope(scope, grants);
 	} else {
-		mcpManager.openToolScope(scope, view.seed);
+		opened = mcpManager.openToolScope(scope, view.seed);
 	}
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
@@ -1217,6 +1229,7 @@ export function followMCPTools(
 				session = undefined;
 				pending = false;
 				unsubscribe();
+				if (!opened) return;
 				const closed = mcpManager.closeToolScope(scope);
 				onClose?.(closed);
 			});
@@ -1224,7 +1237,7 @@ export function followMCPTools(
 		},
 		dispose() {
 			unsubscribe();
-			mcpManager.closeToolScope(scope);
+			if (opened) mcpManager.closeToolScope(scope);
 		},
 	};
 }
@@ -2913,7 +2926,18 @@ function truncateResultOutput(
 
 interface FinalizeRunArgs {
 	monitor: SubagentRunMonitor;
-	done: { exitCode: number; error?: string; aborted?: boolean; abortReason?: string; durationMs: number };
+	/**
+	 * The run's outcome. `refused`: the session refused the id because another agent holds it, so this launch never
+	 * held the id and changes nothing keyed by it.
+	 */
+	done: {
+		exitCode: number;
+		error?: string;
+		aborted?: boolean;
+		abortReason?: string;
+		durationMs: number;
+		refused?: boolean;
+	};
 	index: number;
 	id: string;
 	agent: AgentDefinition;
@@ -3044,7 +3068,8 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		!signal?.aborted &&
 		!monitor.runtimeLimitExceeded() &&
 		rawOutput.trim().length > 0;
-	if (args.artifactsDir && (!args.followUpTurn || hasYield || hasMessageResult)) {
+	// A launch that never held its id writes no `<id>.md` or `<id>.json`: they are the owner's.
+	if (args.artifactsDir && !done.refused && (!args.followUpTurn || hasYield || hasMessageResult)) {
 		const candidatePath = path.join(args.artifactsDir, `${id}${OUTPUT_FILE_EXTENSION}`);
 		// `agent://<id>` serves these files: they hold markers, the returned result keeps the values. A
 		// mask that cannot be built fails this write, and so the sidecar's, and nothing else.
@@ -3135,24 +3160,28 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 						: monitor.resolveAbortReasonText()
 		: undefined;
 	progress.status = wasAborted ? "aborted" : exitCode === 0 ? "completed" : "failed";
-	monitor.scheduleProgress(true);
+	// A launch that never held its id sends no frame under it: the observers' row for the id is the owner's. The
+	// refused call's caller gets the refusal through the result.
+	if (!done.refused) monitor.scheduleProgress(true);
 	// The row this run's frames fed leaves when the agent parks: its record keeps what the row showed. A run that
 	// never acquired a generation writes no record: the id's record, if any, is another generation's.
 	if (args.agentRef) recordRunSummary(AgentRegistry.global(), args.agentRef, progress);
 
-	// Emit lifecycle end event after finalization so yield status is reflected
-	const settledPayload = {
-		id,
-		agent: agent.name,
-		parentToolCallId: args.parentToolCallId,
-		detached: args.detached,
-		agentSource: agent.source,
-		description: progress.description,
-		status: progress.status as "completed" | "failed" | "aborted",
-		sessionFile: args.sessionFile,
-		index,
-	};
-	emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
+	if (!done.refused) {
+		// Emit lifecycle end event after finalization so yield status is reflected
+		const settledPayload = {
+			id,
+			agent: agent.name,
+			parentToolCallId: args.parentToolCallId,
+			detached: args.detached,
+			agentSource: agent.source,
+			description: progress.description,
+			status: progress.status as "completed" | "failed" | "aborted",
+			sessionFile: args.sessionFile,
+			index,
+		};
+		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
+	}
 
 	// A run that crossed its soft request budget — the wrap-up notice was
 	// delivered, or the run was force-stopped into a forced final yield — may
@@ -4435,19 +4464,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		storeMaskCwd,
 	});
 
-	const runSubagent = async (): Promise<{
-		exitCode: number;
-		error?: string;
-		aborted?: boolean;
-		abortReason?: string;
-		durationMs: number;
-	}> => {
+	const runSubagent = async (): Promise<FinalizeRunArgs["done"]> => {
 		const sessionAbortController = new AbortController();
 		const abortSignal = monitor.abortSignal;
 		let exitCode = 0;
 		let error: string | undefined;
 		let aborted = false;
 		let abortReasonText: string | undefined;
+		let refused = false;
 		const checkAbort = () => {
 			if (abortSignal.aborted) {
 				throw new ToolAbortError();
@@ -5169,6 +5193,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			abortReasonText = outcome.abortReasonText;
 		} catch (err) {
 			exitCode = 1;
+			// Another agent holds the id: the session refused it before writing anything keyed by it.
+			refused = err instanceof AgentIdOwnedError;
 			if (!abortSignal.aborted) {
 				error = err instanceof Error ? err.stack || err.message : String(err);
 			}
@@ -5231,7 +5257,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				}
 				unsubscribe = null;
 			}
-			const jobManager = options.asyncJobManager;
+			// The jobs owned by the id are its holder's when the launch was refused: a refused launch started none, so
+			// it reaps none.
+			const jobManager = refused ? undefined : options.asyncJobManager;
 			if (jobManager) {
 				const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt, monitor.ownedJobsAbortReason());
 				if (!reap.settled) {
@@ -5393,6 +5421,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			aborted,
 			abortReason: aborted ? abortReasonText : undefined,
 			durationMs: Date.now() - startTime,
+			refused,
 		};
 	};
 
