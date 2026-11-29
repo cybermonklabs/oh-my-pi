@@ -13,6 +13,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { type EntryPatchRecord, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type {
 	BusChannel,
 	CollabUiRequest,
@@ -25,6 +26,7 @@ import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
+import { withoutEntryPatches } from "../session/entry-patches";
 import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
@@ -48,6 +50,7 @@ import {
 	formatCollabWebLink,
 	generateRoomId,
 	parseCollabLink,
+	TRANSCRIPT_READ_CAP,
 } from "./protocol";
 import {
 	type CollabAccess,
@@ -127,6 +130,39 @@ function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEn
 }
 
 /**
+ * The nearest of entry `id` and its ancestors that guests receive ({@link isWireSessionEntry}), or null when
+ * none is; `id` itself when the host holds no such entry.
+ */
+function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessionEntry | undefined): string | null {
+	let current = id;
+	while (current !== null) {
+		const entry = getEntry(current);
+		if (!entry || isWireSessionEntry(entry)) return current;
+		current = entry.parentId;
+	}
+	return null;
+}
+
+/**
+ * `entry` as guests receive it: its `parentId`, and its `activeLeafId` when that names an entry, is the nearest
+ * ancestor guests receive. Guests receive no other entry (the `tool_execution_start` record before each tool
+ * result, model usage, a mode change), so a link to one would name an entry no guest holds, and each walk of a
+ * guest's parent links (the replica a guest resumes, the context it builds again after a compaction) would stop
+ * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move.
+ * Returns a copy when a link changes, else `entry` itself; never changes `entry`.
+ */
+function linkToWireAncestors<E extends StoredSessionEntry>(
+	entry: E,
+	getEntry: (id: string) => StoredSessionEntry | undefined,
+): E {
+	const parentId = wireAncestorId(entry.parentId, getEntry);
+	if (typeof entry.activeLeafId !== "string") return parentId === entry.parentId ? entry : { ...entry, parentId };
+	const activeLeafId = wireAncestorId(entry.activeLeafId, getEntry);
+	if (parentId === entry.parentId && activeLeafId === entry.activeLeafId) return entry;
+	return { ...entry, parentId, activeLeafId };
+}
+
+/**
  * The queue key one subagent's progress frames share: its agent id, which is unique where index and parent tool
  * call are not (eval `agent()` and workpool spawns all report index 0 with no parent call). Undefined for an
  * unkeyable payload, which then goes out unsuperseded.
@@ -136,8 +172,6 @@ function progressKey(data: unknown): string | undefined {
 	return `bus-progress:${data.progress.id}`;
 }
 const CONNECT_TIMEOUT_MS = 15_000;
-/** Max bytes served per fetch-transcript reply (guest re-requests from `newSize`). */
-export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
 const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fetch cap (${TRANSCRIPT_READ_CAP} bytes)`;
 /**
  * Soft byte cap per `snapshot-chunk` frame. The first MB of a snapshot takes
@@ -578,7 +612,9 @@ export class CollabHost {
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
 		this.#ctx.sessionManager.onEntryAppended = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
-				const bounded = serializeReplicatedEntry(entry);
+				const bounded = serializeReplicatedEntry(
+					linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
+				);
 				const shrunk = bounded.value;
 				if (shrunk.type === "custom_message" && shrunk.customType === COLLAB_ENTRY_OMITTED_CUSTOM_TYPE) {
 					// The live path also emits a guest-visible notice: guests only
@@ -588,6 +624,8 @@ export class CollabHost {
 					this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
 				}
 				this.#socket?.send(encodeEntryFrame(bounded.json));
+			} else if (isEntryPatchRecord(entry) && this.#broadcastAllowed()) {
+				this.#broadcastEntryPatchRecord(entry);
 			}
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
@@ -825,6 +863,26 @@ export class CollabHost {
 		else socket?.send(frame);
 	}
 
+	/**
+	 * Send an `entry_patch` record live, so each guest sets its fields on the
+	 * entries it holds. The welcome snapshot never carries a record: its
+	 * entries already hold their fields. A record goes whole or not at all,
+	 * since a shrunk one would set a truncated value; one past the frame
+	 * ceiling goes as a record that sets nothing, which keeps the guests'
+	 * parent chain, with a notice. The guests get the fields at their next
+	 * resync.
+	 */
+	#broadcastEntryPatchRecord(record: StoredSessionEntry & EntryPatchRecord): void {
+		// Linked as every entry guests receive is, so the record names no entry guests lack.
+		const linked = linkToWireAncestors(record, id => this.#ctx.sessionManager.getEntry(id));
+		let json = JSON.stringify(linked);
+		if (Buffer.byteLength(json, "utf-8") > MAX_REPLICATED_PAYLOAD_BYTES) {
+			this.#send({ t: "event", event: oversizedEntryNotice(record.customType) });
+			json = JSON.stringify(withoutEntryPatches(linked));
+		}
+		this.#socket?.send(encodeEntryFrame(json));
+	}
+
 	#handleFrame(frame: CollabFrame, fromPeer: number): void {
 		// Controls are dispatched synchronously while frames finish decrypting, so
 		// a hello can land after its sender's `peer-left`. The socket settled the
@@ -935,7 +993,13 @@ export class CollabHost {
 		// copy. Chunk frames are assembled from these strings only as the
 		// transport drains.
 		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
-		const snapshotEntries = this.#serializeSnapshotEntries(snapshot.entries.filter(isWireSessionEntry));
+		const snapshotById = new Map<string, StoredSessionEntry>();
+		for (const entry of snapshot.entries) snapshotById.set(entry.id, entry);
+		const snapshotEntries = this.#serializeSnapshotEntries(
+			snapshot.entries
+				.filter(isWireSessionEntry)
+				.map(entry => linkToWireAncestors(entry, id => snapshotById.get(id))),
+		);
 		const state = this.#buildState();
 		const welcome = encodeFrame({
 			t: "welcome",
