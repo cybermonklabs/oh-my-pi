@@ -106,7 +106,7 @@ This keeps session JSONL compact while preserving recoverability.
 
 When opening a session (`setSessionFile`), after migrations, `SessionManager` runs `resolveBlobRefsInEntries()`.
 
-For persisted image blocks/image payloads, generated-image results, and provider `image_url` fields with `blob:sha256:<hash>`:
+For persisted image blocks/image payloads, generated-image results, and provider `image_url` fields and list elements with `blob:sha256:<hash>`:
 
 - reads blob bytes from blob store,
 - converts image-block bytes back to base64,

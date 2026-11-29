@@ -90,6 +90,16 @@ export function isExternalizableImagePosition(
 	return (key === TEXT_CONTENT_KEY && isImageBlock(value)) || key === "images" || key === SNAPCOMPACT_FRAMES_KEY;
 }
 
+/**
+ * True for a string under `image_url` of its holder (an array element under its
+ * array's key, at any depth): where a provider image's URL sits, whose data URL
+ * a persisted line stores whole as one blob. The eager load path resolves a
+ * blob reference at the same position.
+ */
+export function isImageUrlPosition(value: unknown, key: string | undefined): value is string {
+	return typeof value === "string" && key === IMAGE_URL_KEY;
+}
+
 /** Whether `image`, base64, is no blob reference yet and long enough to externalize (a smaller image stays inline). */
 function isExternalizableBase64(image: string): boolean {
 	return !isBlobRef(image) && image.length >= BLOB_EXTERNALIZE_THRESHOLD;
@@ -98,19 +108,21 @@ function isExternalizableBase64(image: string): boolean {
 /**
  * Where a node of a session entry holds an image a persisted line externalizes:
  * `data` or `result`, the field of an object node that holds the image's base64,
- * or `url`, a string node that is itself a data URL under `image_url`, stored whole.
+ * or `url`, a string node that is itself a data URL at an image URL position
+ * ({@link isImageUrlPosition}), stored whole.
  */
 type ImageSite = "data" | "result" | "url";
 
 /**
  * The {@link ImageSite} of `value`, a node under `key` of its holder (an array
  * element under its array's key, at any depth), whose image a persisted line
- * externalizes: a data URL under `image_url`, the `result` of a generated image
- * (`type: "image_generation_call"`), or the `data` of an image payload at an
- * image position ({@link isExternalizableImagePosition}).
+ * externalizes: a data URL at an image URL position ({@link isImageUrlPosition}),
+ * the `result` of a generated image (`type: "image_generation_call"`), or the
+ * `data` of an image payload at an image position
+ * ({@link isExternalizableImagePosition}).
  */
 function externalizedImageSite(value: unknown, key: string | undefined): ImageSite | undefined {
-	if (typeof value === "string") return key === IMAGE_URL_KEY && isImageDataUrl(value) ? "url" : undefined;
+	if (isImageUrlPosition(value, key)) return isImageDataUrl(value) ? "url" : undefined;
 	if (typeof value !== "object" || value === null) return undefined;
 	if (
 		"type" in value &&
