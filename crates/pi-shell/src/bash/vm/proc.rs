@@ -2452,17 +2452,29 @@ pub struct PendingWrite {
 	/// fails.
 	#[serde(default)]
 	pub cont:   Option<JobId>,
+	/// A job (its leader) to give the terminal before that continue: bash
+	/// `fg` prints the job, then gives it the terminal and continues it
+	/// ([`Self::then_foreground`]). Not in an image: a restored shell runs
+	/// without job control.
+	#[serde(skip)]
+	pub fg:     Option<Vpid>,
 }
 
 impl PendingWrite {
 	/// `bytes` for fd `fd`, nothing written yet.
 	pub fn new(fd: i32, bytes: BString) -> Self {
-		Self { fd, bytes, off: 0, handed: HandedOff::default(), cont: None }
+		Self { fd, bytes, off: 0, handed: HandedOff::default(), cont: None, fg: None }
 	}
 
 	/// Continue job `id` once what is queued before this entry is out.
 	pub fn then_continue(id: JobId) -> Self {
 		Self { cont: Some(id), ..Self::new(1, BString::default()) }
+	}
+
+	/// Give job `leader` the terminal, then continue job `cont` (one that
+	/// was stopped), once what is queued before this entry is out.
+	pub fn then_foreground(leader: Vpid, cont: Option<JobId>) -> Self {
+		Self { fg: Some(leader), cont, ..Self::new(1, BString::default()) }
 	}
 }
 
