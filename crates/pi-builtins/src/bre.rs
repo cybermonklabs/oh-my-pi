@@ -3040,6 +3040,16 @@ mod tests {
 			// `*` that `*\{,2\}` leaves as text, though not the `}` after it,
 			// so the head's answers stay, with the interval written `{0,2}`.
 			(&[br"-nx", br"-e", br"[{,2*]*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\n{,2}y\n", (0, b"1:y\n2:*y\n"), BOTH),
+			// Under `-w` GNU grep tries, once the longest match at a start fails
+			// its word test, only shorter matches that are not empty: the line
+			// `*y` holds no match of `\(x*\)\1\*\{0,2\}`, where `{,2}y` and `**b`
+			// do. The last two rows are guards: they pass without the fix that
+			// added them.
+			(&[br"-nw", br"\(x*\)\1\`*\{,2\}"], b"*y\n{,2}y\n**\n", (0, b"2:{,2}y\n3:**\n"), BOTH),
+			(&[br"-nw", br"^\(x*\)\1\`*\{,2\}"], b"*y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nw", br"\(x*\)\1\*\{0,2\}"], b"*y\n{,2}y\n**b\n*\n", (0, b"2:{,2}y\n3:**b\n4:*\n"), BOTH),
+			(&[br"-nw", br"\(a*\)\1b*"], b"b\naab\nab\n+b\n", (0, b"1:b\n2:aab\n4:+b\n"), BOTH),
+			(&[br"-nw", br"\(x*\)\1\`*"], b"*y\n*\n**y\n", (0, b"2:*\n3:**y\n"), BOTH),
 		];
 		assert_rows("grep", rows).await;
 	}
