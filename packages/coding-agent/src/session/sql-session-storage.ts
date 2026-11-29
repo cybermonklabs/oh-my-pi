@@ -58,10 +58,11 @@ export interface SqlSessionStorageTransaction {
  * store cannot end its transaction there, so nobody may use it again). On it
  * the store runs a MySQL chunked read's snapshot transaction, which it opens
  * and ends itself: `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`, `START
- * TRANSACTION`, the read's statements, then `COMMIT`. So a wrapper's
- * `reserve()` must hand back one real server connection that sends each of
- * those statements to that connection, and nothing else: the level and the
- * snapshot hold only on that connection.
+ * TRANSACTION`, the statements that read the title and the bytes, then
+ * `COMMIT`; the check at the read's end runs after that, on the client. So a
+ * wrapper's `reserve()` must hand back one real server connection that sends
+ * each of those statements to that connection, and nothing else: the level
+ * and the snapshot hold only on that connection.
  */
 export interface SqlSessionStorageReservedConnection extends SqlSessionStorageTransaction {
 	release(): void | Promise<void>;
@@ -719,10 +720,11 @@ interface ChunksPass {
 	 */
 	mark?: string;
 	/**
-	 * MySQL, a read from inside the title slot (see `SqlSessionStorageBackend.readChunks`): the
-	 * transaction whose snapshot every statement of the read reads.
+	 * MySQL, a read from inside the title slot (see `SqlSessionStorageBackend.readChunks`), while its
+	 * snapshot transaction is open: that transaction, whose snapshot every statement of the pass reads.
+	 * The check at the read's end runs after it ended, on the client.
 	 */
-	readonly snapshot?: SqlSessionStorageTransaction;
+	snapshot?: SqlSessionStorageTransaction;
 	/** The title metadata the first query read with the size: what the read's start record gives. */
 	title?: SessionTitleUpdate;
 	/**
@@ -4414,28 +4416,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * the part boundaries and the last part, such a read runs in one
 	 * transaction of its own at REPEATABLE READ, whatever the server's
 	 * default level ({@link #inReadSnapshot}), so every statement of it reads
-	 * the snapshot its first one fixed; it ends with the read.
+	 * the snapshot its first one fixed; it ends with the read, and the digest
+	 * check at the read's end runs after it, outside the snapshot, so a
+	 * rewrite made during the read still fails the read.
 	 */
 	async *readChunks(path: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
-		if (this.#adapter === "mysql" && fromByte < SESSION_TITLE_SLOT_BYTES) {
-			yield* this.#inReadSnapshot(snapshot => this.#readChunksIn(path, fromByte, snapshot));
-			return;
-		}
-		yield* this.#readChunksIn(path, fromByte, undefined);
-	}
-
-	/** {@link readChunks}, its statements in `snapshot` when it has one (MySQL). */
-	async *#readChunksIn(
-		path: string,
-		fromByte: number,
-		snapshot: SqlSessionStorageTransaction | undefined,
-	): AsyncGenerator<SessionStorageChunk> {
 		const digestQuery = this.#q.readChunksDigest;
 		const pass: ChunksPass = {
 			digest: digestQuery ? Buffer.alloc(CHUNKS_DIGEST_BYTES) : undefined,
 			// SQLite: with it the pass takes the mark the check at the read's end compares (see above).
 			hash: this.#sqliteWrites ? new Bun.CryptoHasher("sha256") : undefined,
-			snapshot,
 			yielded: 0,
 			first: 0,
 			next: 0,
@@ -4443,17 +4433,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		};
 		let failed = false;
 		try {
-			const start = await this.#startPass(path, fromByte, pass);
-			yield { title: pass.title };
-			yield* this.#passBytes(path, fromByte, pass, start);
+			if (this.#adapter === "mysql" && fromByte < SESSION_TITLE_SLOT_BYTES) {
+				yield* this.#inReadSnapshot(snapshot => this.#readChunksIn(path, fromByte, pass, snapshot));
+			} else {
+				yield* this.#readChunksIn(path, fromByte, pass, undefined);
+			}
 		} catch (err) {
 			failed = true;
 			throw err;
 		} finally {
-			// At the read's end, or where its consumer closed it, unless it is failing already.
+			// At the read's end, or where its consumer closed it, unless it is failing already; after the read's
+			// snapshot transaction ended, when it has one (MySQL), so the check reads what the database holds now.
 			if (!failed && pass.sources > 1) {
 				if (digestQuery && pass.digest) {
-					await this.#confirmChunksDigest(path, pass, digestQuery, {
+					await this.#confirmChunksDigest(path, pass.digest, digestQuery, {
 						path,
 						offset: fromByte,
 						row_from: Math.min(fromByte, MAX_PIECE_BYTES - 1) + 1,
@@ -4464,6 +4457,27 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await this.#confirmChunks(path, fromByte, pass);
 				}
 			}
+		}
+	}
+
+	/**
+	 * The start record and the bytes of {@link readChunks}, recorded in `pass`;
+	 * its statements in `snapshot` while it has one (MySQL).
+	 */
+	async *#readChunksIn(
+		path: string,
+		fromByte: number,
+		pass: ChunksPass,
+		snapshot: SqlSessionStorageTransaction | undefined,
+	): AsyncGenerator<SessionStorageChunk> {
+		pass.snapshot = snapshot;
+		try {
+			const start = await this.#startPass(path, fromByte, pass);
+			yield { title: pass.title };
+			yield* this.#passBytes(path, fromByte, pass, start);
+		} finally {
+			// The snapshot transaction ends right after this; nothing at the read's end runs in it.
+			pass.snapshot = undefined;
 		}
 	}
 
@@ -4481,6 +4495,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * it with that level pending or the transaction open. A client without
 	 * `reserve()` runs the transaction in `transaction()`, at the server's
 	 * default level ({@link #inClientTransaction}).
+	 *
+	 * The snapshot gives the read its title and its bytes from one version of
+	 * the session, but a read inside it sees no rewrite that another store
+	 * commits meanwhile: its page checks read the snapshot too. So
+	 * {@link readChunks} runs the digest check at the read's end after this
+	 * transaction ended and the connection went back, on the client: it
+	 * compares what the read yielded with what the database holds then, and a
+	 * rewrite made during the read fails the read with
+	 * {@link SessionReadConflictError}, as it fails a read outside a snapshot.
+	 * The check runs for the same reads as outside one: those whose bytes come
+	 * from more than one query. A read whose bytes come from one query skips
+	 * it there because one query reads one version; in the snapshot every
+	 * query reads one version, the title's too, so such a read skips it here
+	 * as well. The title check stays as it is: a SQLite check pass still
+	 * compares its title with the read's ({@link #confirmChunks}), and here the
+	 * title comes with the size from the snapshot's first statement while the
+	 * end check compares bytes alone. Run on a second connection while this
+	 * one is still held, the check would make a read hold two connections at
+	 * once; with the CLI's pool of two, two reads could each hold one and wait
+	 * for ever for the other's.
 	 */
 	async *#inReadSnapshot(
 		read: (snapshot: SqlSessionStorageTransaction) => AsyncGenerator<SessionStorageChunk>,
@@ -4706,17 +4740,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * MySQL: fail with {@link SessionReadConflictError} unless the database
-	 * computes `pass.digest`, the digest of what a chunked read yielded, over
-	 * what it holds now (`query`, `DialectQueries.readChunksDigest`).
+	 * computes `digest`, the digest of what a chunked read yielded, over what
+	 * it holds now (`query`, `DialectQueries.readChunksDigest`). It reads on
+	 * the client, never in a read's snapshot transaction (see
+	 * {@link #inReadSnapshot}).
 	 */
-	async #confirmChunksDigest(
-		path: string,
-		pass: ChunksPass,
-		query: Statement,
-		values: StatementValues,
-	): Promise<void> {
-		const [stored] = (await this.#exclusive(() => this.#readChunksOne(pass, query, values))) as ChunksDigestRow[];
-		if (stored?.digest !== pass.digest?.toString("hex").toUpperCase()) throw new SessionReadConflictError(path);
+	async #confirmChunksDigest(path: string, digest: Buffer, query: Statement, values: StatementValues): Promise<void> {
+		const [stored] = (await this.#exclusive(() => this.#readOne(query, values))) as ChunksDigestRow[];
+		if (stored?.digest !== digest.toString("hex").toUpperCase()) throw new SessionReadConflictError(path);
 	}
 
 	#unmeasured(path: string): Error {
