@@ -6969,14 +6969,134 @@ mod tests {
 			(&[b"-c", br"\(\(a\|b\)\?\)\{2\}\1"], b"xabb\n", (1, b"0\n")),
 			(&[b"-c", br"\(a\|\)\{0,2\}\1"], b"xaaa\n", (1, b"0\n")),
 			(&[b"-c", br"\(a\|\)\{2\}\1\|zz"], b"xaaa\n", (1, b"0\n")),
-			// Not at the first start only: a text that cannot be empty, an assertion at its
-			// end, a `?` around a group a back-reference names, and a letter before it.
+			// Not at the first start only: where the first candidate is later, a `?` around a
+			// group a back-reference names, and a letter before the interval.
 			(&[b"-c", br"\(a\|\)\{2\}\1b"], b"xaaab\n", (0, b"1\n")),
 			(&[b"-c", br"\(a\|\)\{2\}\1$"], b"xaaa\n", (0, b"1\n")),
 			(&[b"-c", br"\(\(a\)\?\)\{2\}\1\2"], b"xaaaa\n", (0, b"1\n")),
 			(&[b"-c", br"x\(a\|\)\{2\}\1"], b"xaaa\n", (0, b"1\n")),
 			(&[b"-c", br"x\(a\|\)\{2\}\1"], b"axaaa\n", (0, b"1\n")),
 			(&[b"-c", br"\(a\|\)\{2\}\1\>"], b"xaaa\n", (0, b"1\n")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
+		}
+	}
+
+	/// GNU grep 3.11 tries a pattern where its first candidate starts: the first
+	/// start where the pattern, each back-reference matching any text, matches.
+	/// Where the interval over a group with an empty alternative starts the
+	/// pattern, that holds when the pattern cannot be empty too: `\(a\|\)\{2\}\1x`
+	/// counts `0` on `xaaax`, where `x` is the first candidate, and `1` on
+	/// `caaax`, where `c` is not one; `\(a\|\)\{2\}\1\>` counts `0` on `a aaa`. Failure
+	/// mode: the search went on past the first candidate and matched `aaax`.
+	/// Each expectation is GNU grep 3.11's, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_pattern_is_tried_where_its_first_candidate_starts() {
+		for (args, stdin, expected) in [
+			// An interval over a group with an empty alternative that starts the pattern: GNU grep
+			// tries it where its first candidate starts, the first start where it matches with each
+			// back-reference matching any text, and only there.
+			(&[&b"-c"[..], br"\(a\|\)\{2\}\1x"][..], &b"xaaax\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(a\|\)\{2\}\1x"], b"caaax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x"], b"aaax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x"], b"axaaax\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1."], b"caaax\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1."], b"xaaax\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1."], b"aaax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1."], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1."], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\>"], b"a aaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\>"], b"abaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\>"], b"xaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\b"], b"xaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\b"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1$"], b"a aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1$"], b"xaaa\n", (0, b"1\n")),
+			(&[b"-c", br"x*\(a\|\)\{2\}\1\>"], b"a aaa\n", (1, b"0\n")),
+			(&[b"-c", br"x*\(a\|\)\{2\}\1\>"], b"xaaa\n", (0, b"1\n")),
+			// With the start of a word before the interval, the first candidate is where a word starts.
+			(&[b"-c", br"\<\(a\|\)\{2\}\1\>"], b"a aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\<\(a\|\)\{2\}\1\b"], b"a aaa\n", (1, b"0\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1x"], b"aaaxxaaax\n", (0, b"aaax\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1x"], b"aaaxaaax\n", (0, b"aaax\naaax\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1."], b"aaaaaaax\n", (0, b"aaaa\naaax\n")),
+			(&[b"-cE", br"(a|){2}\1x"], b"xaaax\n", (1, b"0\n")),
+			(&[b"-cE", br"(a|){2}\1x"], b"caaax\n", (0, b"1\n")),
+			(&[b"-cx", br"\(a\|\)\{2\}\1x"], b"aaax\n", (0, b"1\n")),
+			(&[b"-cw", br"\(a\|\)\{2\}\1x"], b"aaax\n", (0, b"1\n")),
+			(&[b"-cw", br"\(a\|\)\{2\}\1x"], b"a aaax\n", (0, b"1\n")),
+			(&[b"-ci", br"\(a\|\)\{2\}\1x"], b"XaaaX\n", (1, b"0\n")),
+			(&[b"-ci", br"\(a\|\)\{2\}\1x"], b"CaaaX\n", (0, b"1\n")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
+		}
+	}
+
+	/// Where a repetition with no most (`.*`, `a*`, `.\+`, `x.*`) stands just before
+	/// an interval of two copies or more over a group a back-reference reads (with
+	/// no more than other such repetitions between them, or the start of a group),
+	/// and the repetition can match what the group starts with, GNU grep 3.11 gives
+	/// back none of the text the repetition took: `.*\(a\)\{2\}\1` counts `0` on `aaa`,
+	/// as `.*\(a\|\)\{2\}\1` and `.*b*\(a\)\{2\}\1` do. Failure mode: the search gave
+	/// text back and matched `aaa`. Each expectation is GNU grep 3.11's, in C and
+	/// in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_repetition_before_an_interval_that_a_back_reference_reads_gives_back_no_text() {
+		for (args, stdin, expected) in [
+			// A repetition with no most before an interval over a group a back-reference reads:
+			// GNU grep finds no match, whatever the line holds.
+			(&[&b"-c"[..], br".*\(a\|\)\{2\}\1"][..], &b"aaa\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br".*\(a\|\)\{2\}\1"], b"xaaa\n", (1, b"0\n")),
+			(&[b"-c", br".*\(a\|\)\{2\}\1"], b"a aaa\n", (1, b"0\n")),
+			(&[b"-c", br".*\(a\)\{2\}\1"], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br".*\(a\)\{2\}\1"], b"xaaa\n", (1, b"0\n")),
+			(&[b"-c", br".*\(a\)\{3\}\1"], b"aaaa\n", (1, b"0\n")),
+			(&[b"-c", br".\+\(a\)\{2\}\1"], b"baaa\n", (1, b"0\n")),
+			(&[b"-c", br".\+\(a\)\{2\}\1"], b"aaaa\n", (1, b"0\n")),
+			(&[b"-c", br"a*\(a\|b\)\{2\}\1"], b"abb\n", (1, b"0\n")),
+			(&[b"-c", br"a*\(a\|b\)\{2\}\1"], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br"x.*\(a\)\{2\}\1"], b"xaaa\n", (1, b"0\n")),
+			(&[b"-c", br"x.*\(a\)\{2,\}\1"], b"xaaa\n", (1, b"0\n")),
+			(&[b"-cE", br".*(a){2}\1"], b"aaa\n", (1, b"0\n")),
+			(&[b"-cE", br".*(a|){2}\1"], b"aaa\n", (1, b"0\n")),
+			(&[b"-o", br".*\(a\)\{2\}\1"], b"aaa\n", (1, b"")),
+			(&[b"-c", br".*b*\(a\)\{2\}\1"], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br".*b*\(a\)\{2\}\1"], b"baaa\n", (1, b"0\n")),
+			(&[b"-c", br".*\(\(a\)\{2\}\2\)"], b"aaa\n", (1, b"0\n")),
+			// Passing before this change, and guarding it: a repetition none of whose bytes the
+			// group starts with, a single character before the group, an interval of one copy, a
+			// repetition after the interval, and no interval.
+			(&[b"-c", br"x*\(a\)\{2\}\1"], b"xaaa\n", (0, b"1\n")),
+			(&[b"-c", br".\(a\)\{2\}\1"], b"baaa\n", (0, b"1\n")),
+			(&[b"-c", br".*\(a\)\1"], b"baa\n", (0, b"1\n")),
+			(&[b"-c", br".*\(a\)\{1,2\}\1"], b"baa\n", (0, b"1\n")),
+			(&[b"-c", br".*\(a\)*\1"], b"baa\n", (0, b"1\n")),
+			(&[b"-c", br"a\(a\)\{2\}\1.*"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{2\}\1.*"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br".*x\(a\)\{2\}\1"], b"xaaa\n", (0, b"1\n")),
+			(&[b"-c", br"a*\(a\|b\)\{2\}\1"], b"baa\n", (0, b"1\n")),
+			(&[b"-c", br"a*\(a\|b\)\{2\}\1"], b"abaa\n", (0, b"1\n")),
 		] {
 			for locale in ["C", "C.UTF-8"] {
 				let (code, out, err) = run_bytes(args, stdin, locale).await;
