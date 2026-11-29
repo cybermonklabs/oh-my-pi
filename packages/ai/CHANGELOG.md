@@ -17,6 +17,8 @@
 - Anthropic sessions now avoid rebuilding the entire prompt cache when a tool-heavy turn follows a pause of more than about 4.5 minutes ([#20606](https://github.com/can1357/oh-my-pi/pull/20606) by [@Phantasma98](https://github.com/Phantasma98)).
 - Z.AI account ranking now handles usage reports with multiple quota meters or missing absolute credit values ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Opening the credential store at startup no longer fails with `database is locked` when another process is writing to the agent database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- Anthropic rate limits and overloads sent inside a streaming response now honor that response's retry and slow-mode headers, and a rate limit after a block that showed no output is retried instead of failing the turn ([#20885](https://github.com/can1357/oh-my-pi/pull/20885) by [@sjawhar](https://github.com/sjawhar))
+- When an Anthropic stream fails after a server tool ran, such as an Umans gateway web search or a code execution, the automatic provider retry no longer resends the request, which ran and billed the tool again ([#20885](https://github.com/can1357/oh-my-pi/pull/20885) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
