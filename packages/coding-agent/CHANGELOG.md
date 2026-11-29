@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The status line and `/context` count each image as the notice the request sends in its place when `images.blockImages` is on or the model cannot read images, not at its pixel size, also in a session resumed from an earlier version ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+- Retry fallback judges each candidate model by the request that model would be sent: it no longer skips a model that fits because of images or reasoning that only the active model's request carried, and it counts the reasoning and web-search results that a Claude model on the same provider replays ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
