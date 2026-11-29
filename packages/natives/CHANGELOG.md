@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the `sed` builtin writing `w d/o` and `w d/./o` (or `w d//o`) through one stream: two `w` commands now open a file once only when they spell its name the same way, as GNU sed 4.9 does; `d/./o` and `d//o` open `d/o` again.
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
