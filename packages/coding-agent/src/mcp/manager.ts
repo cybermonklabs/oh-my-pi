@@ -120,9 +120,20 @@ type TrackedPromise<T> = {
 /**
  * One session's view over a shared {@link MCPManager}, keyed by the session's
  * id; see {@link MCPManagerApi.getTools}. Opened with
- * {@link MCPManagerApi.openToolScope}; the owning session's view needs none.
+ * {@link MCPManagerApi.openToolScope} and closed with
+ * {@link MCPManagerApi.closeToolScope}; the owning session's view needs neither.
  */
 export type MCPToolScope = string;
+
+/**
+ * One tool a view sees that not every view sees: a tool its server added while
+ * a call to it ran (see {@link MCPManagerApi.getTools}). Plain data, so a parked
+ * session's registry record can keep its view's grants until its revive.
+ */
+export interface MCPToolGrant {
+	server: string;
+	tool: string;
+}
 
 /** Scope of the session that owns the manager. */
 const OWNER_TOOL_SCOPE: MCPToolScope = "owner";
@@ -297,11 +308,24 @@ export interface MCPManagerApi {
 	getTools(scope?: MCPToolScope): CustomTool<TSchema, MCPToolDetails>[];
 	/**
 	 * Open the view of the session `scope` names. A view opened for the first
-	 * time starts from `seed`'s (default: the owner's), so a child sees what its
-	 * spawner saw; reopening a view (a revived session) keeps what it was granted,
-	 * so the revived session renders the tools its earlier requests were cached against.
+	 * time starts from `seed`'s (default: the owner's; `null`: none), so a child
+	 * sees what its spawner saw; reopening a view still open keeps what it was granted.
 	 */
-	openToolScope(scope: MCPToolScope, seed?: MCPToolScope): void;
+	openToolScope(scope: MCPToolScope, seed?: MCPToolScope | null): void;
+	/**
+	 * Close the view `scope` names, when its session is disposed, and return its
+	 * grants: the tools it saw that not every view sees, usually none. Its revive
+	 * opens the view with no seed and {@link grantToolScope}s them back, so the
+	 * revived session renders the tools its earlier requests were cached against.
+	 * A call of the closed view still running grants it nothing.
+	 */
+	closeToolScope(scope: MCPToolScope): MCPToolGrant[];
+	/**
+	 * Let the open view `scope` see `tools`, grants {@link closeToolScope} returned
+	 * for it. A tool gone since, or no longer scoped (every view sees it), is
+	 * skipped. Announces no change: the revived session mints its tools afterwards.
+	 */
+	grantToolScope(scope: MCPToolScope, tools: readonly MCPToolGrant[]): void;
 	/**
 	 * Attribute one tool call, by tool-call id, to `scope` until the returned
 	 * callback runs. Calls not attributed belong to the owning session.
@@ -462,9 +486,13 @@ export class MCPManager implements MCPManagerApi {
 	 * attempt is pending.
 	 */
 	#lostRemoteServers = new Map<string, { timer: NodeJS.Timeout | undefined; delayMs: number }>();
-	/** Views opened so far; never forgotten, so a revived session reopens its own. */
+	/** Views open now; each leaves at {@link closeToolScope}, when its session is disposed. */
 	#toolScopes = new Set<MCPToolScope>();
-	/** Scope of each attributed tool call still running, by tool-call id. */
+	/**
+	 * Scope of each attributed tool call still running, by tool-call id. A closed
+	 * view's entries stay until their calls release them, so a late call is still
+	 * that view's (and grants nothing), never the owner's.
+	 */
 	#toolCallScopes = new Map<string, MCPToolScope>();
 	/** Tool calls running per server. */
 	#inFlightToolCalls = new Map<string, number>();
@@ -472,7 +500,8 @@ export class MCPManager implements MCPManagerApi {
 	#callProvokedToolRefreshes = new Set<string>();
 	/**
 	 * Per server, tool name → scopes that see it, for tools a server added while
-	 * a call to it ran. Tools absent here are visible to every scope.
+	 * a call to it ran. Tools absent here are visible to every scope; an empty set
+	 * (a tool no view saw, or whose views all closed) is visible to none.
 	 */
 	#scopedTools = new Map<string, Map<string, Set<MCPToolScope>>>();
 	/** Bumped whenever any session's view of the tools may have changed; starts above a worker's empty cache (0). */
@@ -630,9 +659,10 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Set a callback to fire when any server's tools change.
 	 *
-	 * May return a Promise; if so, {@link refreshServerTools} awaits it so that
-	 * downstream consumers (e.g. `mcp_notification` listeners for
-	 * `notifications/tools/list_changed`) observe not just the manager's
+	 * May return a Promise; if so, {@link refreshServerTools} and a tool call
+	 * that grants the owner tools await it so that downstream consumers (e.g.
+	 * `mcp_notification` listeners for `notifications/tools/list_changed`, or
+	 * the model's next request after the call) observe not just the manager's
 	 * refreshed tool set but also any session-level rebind driven by the
 	 * handler (`session.refreshMCPTools`). Other callsites (initial connect,
 	 * disconnect, reconnect) do not await it — their downstream chains don't
@@ -1298,27 +1328,44 @@ export class MCPManager implements MCPManagerApi {
 
 	/**
 	 * Observer for `name`'s tools. A call completes only after the tool refresh
-	 * it provoked lands, then its session sees every tool the server now serves.
+	 * it provoked lands, then its session sees every tool the server now serves;
+	 * see `#grantServerTools` for when the session's own tool set holds them. A
+	 * call aborted meanwhile stops waiting at once; the refresh and the grant
+	 * still land, so the session keeps the tools its call loaded.
 	 */
 	#observeToolCall(name: string): MCPToolCallObserver {
 		return toolCallId => {
 			const scope = this.#toolCallScopes.get(toolCallId) ?? OWNER_TOOL_SCOPE;
 			this.#inFlightToolCalls.set(name, (this.#inFlightToolCalls.get(name) ?? 0) + 1);
-			return async () => {
+			return signal => {
 				const remaining = (this.#inFlightToolCalls.get(name) ?? 1) - 1;
 				if (remaining > 0) this.#inFlightToolCalls.set(name, remaining);
 				else this.#inFlightToolCalls.delete(name);
-				// A `list_changed` sent during the call already started this refresh.
-				await this.#toolRefreshes.get(name)?.promise.catch(() => {});
-				this.#grantServerTools(name, scope);
+				const granted = (async () => {
+					// A `list_changed` sent during the call already started this refresh.
+					await this.#toolRefreshes.get(name)?.promise.catch(() => {});
+					await this.#grantServerTools(name, scope);
+				})();
+				// Neither step rejects; the abort ends only the wait, and never throws into the call's own abort path.
+				return untilAborted(signal, granted).catch(() => {});
 			};
 		};
 	}
 
-	/** Let `scope` see every tool `name` serves; notify it when that changed its view. */
-	#grantServerTools(name: string, scope: MCPToolScope): void {
+	/** Whether `scope` is the owner's view or one still open: only those take grants. */
+	#isOpenToolScope(scope: MCPToolScope): boolean {
+		return scope === OWNER_TOOL_SCOPE || this.#toolScopes.has(scope);
+	}
+
+	/**
+	 * Let `scope` see every tool `name` serves; notify it when that changed its view. A closed view gets nothing.
+	 * A call's result can name the tools it made the server add (a lazy loader's), so the owner's grant settles
+	 * only once the owner's session holds them: the model's next request offers them. Another view's follower is
+	 * notified at once, and its proxy waits for its own session in the same way (`followMCPTools`).
+	 */
+	async #grantServerTools(name: string, scope: MCPToolScope): Promise<void> {
 		const scoped = this.#scopedTools.get(name);
-		if (!scoped) return;
+		if (!scoped || !this.#isOpenToolScope(scope)) return;
 		let granted = false;
 		for (const scopes of scoped.values()) {
 			if (scopes.has(scope)) continue;
@@ -1328,20 +1375,48 @@ export class MCPManager implements MCPManagerApi {
 		if (!granted) return;
 		this.#toolViewsRevision++;
 		if (scope === OWNER_TOOL_SCOPE) {
-			this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
+			await this.#notifyOwnerToolsChanged().catch(error =>
+				logger.debug("MCP tools-changed handler failed", { error }),
+			);
 		} else {
 			this.#emitToolsChanged();
 		}
 	}
 
-	openToolScope(scope: MCPToolScope, seed: MCPToolScope = OWNER_TOOL_SCOPE): void {
+	openToolScope(scope: MCPToolScope, seed: MCPToolScope | null = OWNER_TOOL_SCOPE): void {
 		if (this.#toolScopes.has(scope)) return;
 		this.#toolScopes.add(scope);
+		if (seed === null) return;
 		for (const scoped of this.#scopedTools.values()) {
 			for (const scopes of scoped.values()) {
 				if (scopes.has(seed)) scopes.add(scope);
 			}
 		}
+	}
+
+	closeToolScope(scope: MCPToolScope): MCPToolGrant[] {
+		this.#toolScopes.delete(scope);
+		const grants: MCPToolGrant[] = [];
+		for (const [server, scoped] of this.#scopedTools) {
+			// A set left empty stays: the tool is then seen by no view, where an absent one is seen by all.
+			for (const [tool, scopes] of scoped) {
+				if (scopes.delete(scope)) grants.push({ server, tool });
+			}
+		}
+		if (grants.length > 0) this.#toolViewsRevision++;
+		return grants;
+	}
+
+	grantToolScope(scope: MCPToolScope, tools: readonly MCPToolGrant[]): void {
+		if (!this.#isOpenToolScope(scope)) return;
+		let granted = false;
+		for (const { server, tool } of tools) {
+			const scopes = this.#scopedTools.get(server)?.get(tool);
+			if (!scopes || scopes.has(scope)) continue;
+			scopes.add(scope);
+			granted = true;
+		}
+		if (granted) this.#toolViewsRevision++;
 	}
 
 	trackToolCall(scope: MCPToolScope, toolCallId: string): () => void {

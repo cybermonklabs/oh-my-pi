@@ -840,7 +840,7 @@ export function subagentLiveInputs(session: ToolSession): SubagentSpawnerLiveInp
 		mcpManager: session.mcpManager,
 		contextFiles: session.contextFiles,
 		noContextFiles: session.noContextFiles,
-		// A kept-alive subagent keeps this list while it can be revived: none of its own when the parent has none.
+		// A kept-alive subagent keeps this list while it can be revived: the one copy its siblings on this thread share.
 		skills: spawnedSubagentSkills(session.skills),
 		workspaceTree: session.workspaceTree,
 		promptTemplates: session.promptTemplates,

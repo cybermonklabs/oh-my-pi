@@ -435,6 +435,7 @@ import {
 import { cfgTtsr } from "./export/ttsr-settings";
 import { cfgDisabledProviders, cfgEnabledModels, cfgEnabledProviders, cfgModelRoles } from "./config/model-settings";
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
+import { getEditStore } from "./edit/store";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
 	cfgImagesBlockImages,
@@ -899,7 +900,7 @@ export interface CreateAgentSessionOptions {
 	subagentEventBus?: EventBus;
 
 	/** Skills. Default: discovered from multiple locations */
-	skills?: Skill[];
+	skills?: readonly Skill[];
 	/**
 	 * Forwarded by a parent session when spawning a subagent so the child
 	 * skips full skill discovery (perf only — not an opt-out request). When
@@ -2554,7 +2555,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		);
 	};
 
-	let skills: Skill[];
+	let skills: readonly Skill[];
 	let skillWarnings: SkillWarning[];
 	if (options.skills !== undefined) {
 		skills = options.skills;
@@ -5858,6 +5859,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// after a reset (#13370). The tools snapshot into THIS store, not the
 		// AgentSession's own lazy field.
 		session.registerSessionChangeCallback(() => toolSession.editStore?.clear());
+		// Dispose closes the tool session's edit store and the advisors', or a parked
+		// subagent's keeps their native snapshots until a collection their small JS
+		// wrappers never trigger. Through the getter, so a store no call created yet
+		// is created closed and a late call records nothing. Every advisor runtime,
+		// rebuilt or not, runs its tools against the one advisor tool session above,
+		// for as long as this session lives, so its store closes here and not when
+		// an advisor runtime stops.
+		session.addRetainedMemoryRelease(() => {
+			getEditStore(toolSession).close();
+			getEditStore(advisorToolSession).close();
+		});
 		if (ownedSkillDescriptionStore) {
 			// Let in-flight compressions land before releasing the file.
 			session.addDisposer(
