@@ -3352,6 +3352,49 @@ mod tests {
 		}
 	}
 
+	#[tokio::test(flavor = "multi_thread")]
+	async fn converted_escapes_keep_the_earlier_utf8_word_reading() {
+		for (args, stdin, expected) in [
+			(&["-c", r"\`\<"][..], "\u{301}\n", (1, "0\n")),
+			(&["-ox", r"\`\<."], "\u{301}\n", (1, "")),
+			(&["-ow", r"\`\<."], "\u{301}\n", (1, "")),
+			(&["-c", "-e", r"\`\<", "-e", r"\d\>"], "\u{301}\n", (1, "0\n")),
+			(&["-cE", r"\`\w"], "\u{301}\n", (1, "0\n")),
+			(&["-c", r"\W\'"], "!\n", (1, "0\n")),
+		] {
+			let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+			host.set_test_var("LC_ALL", "C.UTF-8");
+			if !crate::locale::ctype_is_utf8(&host) {
+				eprintln!("skipping: the C.UTF-8 locale is not installed");
+				return;
+			}
+			let code = run_parsed(args, &mut host).await;
+			assert_eq!((code, capture.out().as_str()), expected, "grep {args:?}: {}", capture.err());
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn converted_escapes_keep_the_earlier_class_word_and_case_reading() {
+		for (args, stdin, expected) in [
+			(&["-c", r"\`\s"][..], "\u{a0}\n", (1, "0\n")),
+			(&["-c", r"\`x\s"], "x\u{2007}y\n", (1, "0\n")),
+			(&["-cw", r"\`\."], ".\u{301} `.\n", (0, "1\n")),
+			// A search that ignores case keeps the earlier reading too.
+			(&["-ic", r"\d[[:alpha:]]"], "d\u{e9}\n", (1, "0\n")),
+			// With -x, -w does not supply a word boundary.
+			(&["-cwx", r"\`\."], ".\n", (0, "1\n")),
+		] {
+			let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+			host.set_test_var("LC_ALL", "C.UTF-8");
+			if !crate::locale::ctype_is_utf8(&host) {
+				eprintln!("skipping: the C.UTF-8 locale is not installed");
+				return;
+			}
+			let code = run_parsed(args, &mut host).await;
+			assert_eq!((code, capture.out().as_str()), expected, "grep {args:?}: {}", capture.err());
+		}
+	}
+
 	/// A letter class of a UTF-8 locale holds thousands of characters, and the
 	/// engine compiles each copy a repeat makes in full, so the patterns of a
 	/// search get those classes only while they fit in

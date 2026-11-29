@@ -1644,13 +1644,45 @@ mod tests {
 			(&["-cE", r"\`^a"], "ab\n^ab\n", (0, "1\n")),
 			// The same after `\<`, which was already GNU's answer.
 			(&["-n", r"\<^a"], "a\n^a\n", (1, "")),
-			// Right before a repetition operator either keeps its earlier
-			// reading, a backtick or a quote, which the operator repeats. GNU's
-			// answer there depends on which of its matchers decides: its dfa
-			// repeats the anchor after an atom, glibc's regex reads the
-			// operator as text, and the dfa leaves `-w` and some other
-			// patterns to glibc in a UTF-8 locale. GNU's answer in the C
-			// locale, which these rows run in, is in each row's comment.
+			// A converted piece combined with another branch, a group, or
+			// repetition keeps its earlier reading, even when grep only counts.
+			(&["-n", r"\`\`\+"], "`a\n``a\n+a\n", (0, "2:``a\n")), // GNU: `3:+a`
+			(&["-c", r"\'\>\+"], "a\n", (1, "0\n")), // GNU: 0
+			(&["-c", r"\`\<\+"], "a\n", (1, "0\n")), // GNU: 0
+			(&["-cE", r"\`^\'+a"], "'a\n", (1, "0\n")), // GNU: 0
+			(&["-cE", r"\`\B\'{2}a"], "''a\n", (1, "0\n")), // GNU: 0
+			(&["-cE", r"\'\>{1}"], "a\n", (1, "0\n")), // GNU: 1 in C, 0 in C.UTF-8
+			(&["-c", r"$\'\<*"], "a$\n", (1, "0\n")), // GNU: 1 in C, 0 in C.UTF-8
+			(&["-o", r"x\|\`^\`*"], "^a\nx\n", (0, "x\n")),
+			(&["-c", r"\'\(\B\{,2\}\)"], "a\n", (1, "0\n")),
+			(&["-o", r"\`\|x"], "x\n", (0, "x\n")),
+			(&["-o", r"\(\`x\)\|xyz"], "xyz\n", (0, "xyz\n")),
+			(&["-oE", r"(\`^|x)?"], "x\n", (0, "x\n")),
+			(&["-o", "-e", r"\`", "-e", "foo"], "foo bar\n", (0, "foo\n")),
+			(&["-o", r"\(\`x\)\?\(xy\)*"], "xy\n", (0, "xy\n")),
+			(&["-o", r"\d\|d5"], "d5\n", (0, "d5\n")),
+			(&["-o", r"\d\?\(dab\)*"], "dab\n", (0, "dab\n")),
+			(&["-o", r"\(a\|a5\)\d*"], "a5\n", (0, "a5\n")),
+			(&["-oE", r".?(\d.?)*"], "d1\n", (0, "d1\n")),
+			(&["-o", r".\?\(\d.\?\)*"], "d1\n", (0, "d1\n")),
+			(&["-oE", r"(.?\d.?)+"], "1dd1\n", (0, "1dd1\n")),
+			(&["-c", r"x\`*\d"], "x`d\n", (1, "0\n")),
+			(&["-c", r"\`\|zzz"], "foo bar\n", (1, "0\n")), // GNU: 1
+			(&["-c", "-e", r"\`a", "-e", "zzz"], "ab\nb\n", (1, "0\n")), // GNU: 1
+			(&["-c", r"\`\{,2\}\|x"], "{,2}\n", (0, "1\n")),
+			(&["-c", r"\`\d\|x"], "`d\n", (1, "0\n")),
+			(&["-c", r"\(\`a\|b\)\'"], "x`a\n", (1, "0\n")),
+			(&["-cE", r"\`{2,1}|x"], "{2,1}\nx\n", (2, "")), // GNU: 2 matches
+			(&["-n", r"\`\(^*a\)"], "*a\n`*a\n", (1, "")), // GNU: `1:*a`
+			(&["-oE", r"x|\`^{a"], "x\n{a\n", (0, "x\n")),
+			// A group alone, with no alternation, keeps the earlier reading.
+			(&["-nE", r"\`({a)"], "{a\n`{a\n", (0, "2:`{a\n")), // GNU: `1:{a`
+			// One ordinary escape with one quantifier is still converted.
+			(&["-o", r"\d\+"], "dd1\n", (0, "dd\n")),
+			(&["-o", r"\d\{1,2\}"], "dd1\n", (0, "dd\n")),
+			// GNU's fast matcher repeats a buffer anchor after an atom. Its
+			// regex matcher reads the operator as text. These rows keep the
+			// earlier reading. The comments give GNU's count in C.
 			(&["-c", r"\`\{1\}"], "{1}\na{1}\n", (1, "0\n")), // GNU: 1
 			(&["-c", r"\`*"], "*a\na*\n", (0, "2\n")), // GNU: 1
 			(&["-c", r"x\`*"], "xa\nb\n", (0, "1\n")), // GNU: 1
@@ -1669,6 +1701,15 @@ mod tests {
 			// an ERE one does, and repeats the earlier reading.
 			(&["-n", r"\`\{,2\}"], "{,2}\n`{,2}\n", (0, "1:{,2}\n")),
 			(&["-nE", r"\`{,2}"], "{,2}\n`{,2}\n", (0, "1:{,2}\n2:`{,2}\n")), // GNU: the same
+			// An escaped comma is no separator: the brace is text there, and
+			// the pattern is not one escape with one interval.
+			(&["-n", r"\`\{1\,2\}"], "{1,2}\n`{1,2}\n", (0, "1:{1,2}\n")),
+			// A class or word escape, or an option that reads the text
+			// differently (-w, -z), keeps the earlier reading. GNU's answer is in
+			// each row's comment.
+			(&["-o", r"\`\w"], "ab\n", (1, "")), // GNU: `a`
+			(&["-ow", r"\`."], "a.\n", (1, "")), // GNU: `a`
+			(&["-zc", r".\d"], "x\nd\na1\n", (0, "1\n")),
 			// After an atom GNU reads a BRE `\{` as an interval, and refuses
 			// this one.
 			(&["-c", r"x\`\{a"], "x{a\nx\n", (2, "")),
@@ -1676,6 +1717,9 @@ mod tests {
 			let (code, capture) = run_async_util::<Grep>(args, stdin, "/").await;
 			assert_eq!((code, capture.out().as_str()), expected, "grep {args:?}: {}", capture.err());
 		}
+		let (code, capture) = run_async_util::<Grep>(&["-E", r"\`{40000,33000}"], "x\n", "/").await;
+		assert_eq!(code, 2);
+		assert!(capture.err().contains("Regular expression too big"), "{}", capture.err());
 
 		// nl and sed read the anchors the same way, and keep the earlier
 		// reading right before a repetition operator, as grep does.
@@ -1701,6 +1745,19 @@ mod tests {
 			(&["-n", r"/x\`*/Mp"], "xa\nb\n", (0, "xa\n")), // GNU: `xa\n`
 			(&[r"s/a*\`\+b/X/"], "+b\n", (0, "+b\n")), // GNU: `+b\n`
 			(&["-n", r"s/x\`*/Y/M2;//p"], "xa\n", (0, "xa\n")), // GNU: `xa\n`
+			(&["-n", r"/x\`*\A/p"], "xA\n", (0, "")),
+			(&[r"s/\z\|z5/<&>/"], "z5\n", (0, "<z5>\n")),
+			(&["-E", r"s/.?(.?\z.?)*/<&>/"], "za\n", (0, "<za>\n")),
+			// A class or word escape keeps the earlier reading in every locale,
+			// as sed's matcher reads it as Unicode even in the C locale.
+			(&[r"s/\A[|]\s/<&>/"], "A|\u{a0}\n", (0, "A|\u{a0}\n")),
+			(&["-E", r"s/\A[|]\s/<&>/"], "A|\u{a0}\n", (0, "A|\u{a0}\n")),
+			(&["-n", r"s/\z\w/X/p"], "z\u{301}\n", (0, "")),
+			// The same with the I flag, on a substitution and on an address, and
+			// with NUL-ended records.
+			(&["-n", "s/\\z\u{e9}/<&>/Ip"], "z\u{e9}\n", (0, "")),
+			(&["-n", "/\\z\u{e9}/Ip"], "z\u{e9}\n", (0, "")),
+			(&["-zn", r"s/\zx/X/p"], "zx\n", (0, "")), // GNU: `X`
 		] {
 			let (code, capture) = run_util::<Sed>(args, stdin, "/");
 			assert_eq!((code, capture.out().as_str()), expected, "sed {args:?}: {}", capture.err());
