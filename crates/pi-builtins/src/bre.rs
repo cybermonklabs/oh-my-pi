@@ -340,10 +340,30 @@ pub(crate) fn bre_to_ere(
 	// For the pattern and each open group: the groups closed before it, and
 	// those its finished alternatives closed.
 	let mut alternatives = vec![(0u16, 0u16)];
+	// Where the atom that an operator coming next repeats starts in `result`,
+	// where each group still open started, whether an operator already
+	// repeats the atom, and whether another one may nest it. glibc reads an
+	// operator after another one as repeating that repetition, and GNU nl
+	// takes it so, where `fancy-regex` reads it in part (`x{2}{2}` holds text,
+	// and `x{2}*` is refused): nl's patterns group the atom first. GNU sed
+	// refuses such a pattern, and grep's engine reads it as glibc does.
+	let mut nests = backrefs == Backrefs::Supported && lone_brace == LoneBrace::Literal;
+	let mut atom_start = 0;
+	let mut group_starts = Vec::new();
+	let mut repeated = false;
+	let mut nestable = true;
 	while let Some(c) = chars.next() {
 		let in_run = std::mem::replace(&mut after_anchor, starts_anchor(c, &chars));
 		if !in_run {
 			run_after_atom = has_atom;
+		}
+		let token_start = result.len();
+		let repeats = has_atom && repeats_atom(c, &chars);
+		let stacked = repeats && std::mem::replace(&mut repeated, true) && nests && nestable;
+		if !repeats {
+			atom_start = token_start;
+			repeated = false;
+			nestable = true;
 		}
 		if c == '\\' {
 			match chars.peek() {
@@ -354,6 +374,7 @@ pub(crate) fn bre_to_ere(
 					open_groups.push(groups);
 					alternatives.push((closed_groups, 0));
 					group_anchored.push((branch_anchored, branch_word));
+					group_starts.push(token_start);
 					has_atom = false;
 					anchored = false;
 				},
@@ -369,11 +390,17 @@ pub(crate) fn bre_to_ere(
 						}
 					}
 					group_anchored.pop();
+					if let Some(start) = group_starts.pop() {
+						atom_start = start;
+					}
 					has_atom = true;
 				},
 				Some('?') => {
 					chars.next();
 					if has_atom {
+						if stacked {
+							group_from(&mut result, atom_start);
+						}
 						result.push('?'); // Quantifier 0 or 1
 					} else {
 						result.push_str(r"\?"); // Nothing to repeat: literal
@@ -383,6 +410,9 @@ pub(crate) fn bre_to_ere(
 				Some('+') => {
 					chars.next();
 					if has_atom {
+						if stacked {
+							group_from(&mut result, atom_start);
+						}
 						result.push('+'); // Quantifier 1 or more
 					} else {
 						result.push_str(r"\+"); // Nothing to repeat: literal
@@ -420,6 +450,9 @@ pub(crate) fn bre_to_ere(
 						result.push_str(r"\{");
 						has_atom = true;
 						continue;
+					}
+					if stacked {
+						group_from(&mut result, atom_start);
 					}
 					// The engines refuse an interval without a least count,
 					// `{,2}`, which glibc reads as `{0,2}`. A pattern with a
@@ -510,6 +543,8 @@ pub(crate) fn bre_to_ere(
 					has_atom = repetition_follows(&chars);
 					anchored = true;
 					branch_word = true;
+					// The operators repeat the assertion, which they do not nest.
+					nestable = false;
 				},
 				// glibc's start and end of the text: a line to grep and nl, the
 				// pattern space to sed. A caret after either is text, as a caret
@@ -562,6 +597,9 @@ pub(crate) fn bre_to_ere(
 						result.push('\\');
 						result.push(next);
 						has_atom = true;
+						// The operators repeat the escaped character, and the rest of
+						// the pattern keeps that reading: they nest nothing.
+						nests = false;
 					} else {
 						result.push_str(anchor);
 						has_atom = false;
@@ -610,6 +648,9 @@ pub(crate) fn bre_to_ere(
 				},
 				'*' => {
 					if has_atom {
+						if stacked {
+							group_from(&mut result, atom_start);
+						}
 						result.push('*'); // Quantifier 0 or more
 					} else {
 						result.push_str(r"\*"); // Nothing to repeat: literal
@@ -660,6 +701,30 @@ pub(crate) fn bre_to_ere(
 	}
 
 	Ok(result)
+}
+
+/// Whether `c`, with `rest` the text after it, is a BRE repetition operator:
+/// `*`, `\?`, `\+`, or `\{` with the `\}` that closes its interval.
+fn repeats_atom(c: char, rest: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+	match c {
+		'*' => true,
+		'\\' => {
+			let mut after = rest.clone();
+			match after.next() {
+				Some('?' | '+') => true,
+				Some('{') => closes_interval(&after),
+				_ => false,
+			}
+		},
+		_ => false,
+	}
+}
+
+/// Groups the text of `result` from `start`, so that an operator written next
+/// repeats all of it.
+fn group_from(result: &mut String, start: usize) {
+	result.insert_str(start, "(?:");
+	result.push(')');
 }
 
 /// Whether the BRE `pattern` holds a back-reference, `\1` to `\9`, outside a
@@ -2536,8 +2601,6 @@ mod tests {
 	#[cfg(all(unix, feature = "util.grep"))]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn an_escape_anchor_selects_only_where_both_readings_can_match() {
-		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
-
 		const BOTH: &[&str] = &["C", "C.UTF-8"];
 		const NONE: (i32, &[u8]) = (1, b"0\n");
 		let rows: &[(&[&[u8]], &[u8], (i32, &[u8]), &[&str])] = &[
@@ -2594,9 +2657,23 @@ mod tests {
 			(&[b"-c", br"\(x*\)\1\'*\{,2\}y"], b"y\n", NONE, BOTH),
 			(&[b"-n", br"\(x*\)\1\`\{,2\}\{,2\}y"], b"y\n{,2}y\n{,2}{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
 		];
+		assert_rows("grep", rows).await;
+	}
+
+	/// A row of the tests below: the arguments, the standard input, the status
+	/// and the standard output GNU gives, and the locales GNU was measured in.
+	#[cfg(all(unix, any(feature = "util.grep", feature = "util.nl")))]
+	type Row<'a> = (&'a [&'a [u8]], &'a [u8], (i32, &'a [u8]), &'a [&'a str]);
+
+	/// Runs each row with `program` in each locale it names, and fails with
+	/// every row whose answer is not GNU's.
+	#[cfg(all(unix, any(feature = "util.grep", feature = "util.nl")))]
+	async fn assert_rows(program: &str, rows: &[Row<'_>]) {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
 		let mut differ = Vec::new();
 		for &(args, stdin, (code, out), locales) in rows {
-			let argv: Vec<&OsStr> = std::iter::once(OsStr::new("grep"))
+			let argv: Vec<&OsStr> = std::iter::once(OsStr::new(program))
 				.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
 				.collect();
 			for &locale in locales {
@@ -2611,7 +2688,7 @@ mod tests {
 					let shown: Vec<String> =
 						args.iter().map(|arg| format!("'{}'", arg.escape_ascii())).collect();
 					differ.push(format!(
-						"LC_ALL={locale} grep {} on \"{}\": ({got}, \"{}\"), GNU ({code}, \"{}\")",
+						"LC_ALL={locale} {program} {} on \"{}\": ({got}, \"{}\"), GNU ({code}, \"{}\")",
 						shown.join(" "),
 						stdin.escape_ascii(),
 						got_out.escape_ascii(),
@@ -2621,5 +2698,25 @@ mod tests {
 			}
 		}
 		assert!(differ.is_empty(), "{} rows differ:\n{}", differ.len(), differ.join("\n"));
+	}
+
+	/// GNU nl reads an operator after another one as repeating the repetition,
+	/// as glibc nests them: after `` \` `` and the `^` that is text there,
+	/// `\{,2\}\{,2\}` numbers the lines `y` and `^y` and not `{,2}y`.
+	/// GNU nl 9.7's answers, measured as uid 1000 in each locale a row names.
+	/// Regressed: the engine nl compiles with read a brace after a repetition
+	/// as text, and refused a `*` there.
+	#[cfg(all(unix, feature = "util.nl"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_operator_after_another_repeats_the_repetition() {
+		const BOTH: &[&str] = &["C", "C.UTF-8"];
+		let rows: &[Row] = &[
+			(&[br"-bp\`^\{,2\}\{,2\}y"], b"y\n{,2}y\n^y\n", (0, b"     1\ty\n       {,2}y\n     2\t^y\n"), BOTH),
+			(&[br"-bp\`$\{,2\}\{,2\}y"], b"y\n{,2}y\n$y\n", (0, b"     1\ty\n       {,2}y\n     2\t$y\n"), BOTH),
+			(&[br"-bpx*\`^\{,2\}\{,2\}y\|[^q]q"], b"y\n{,2}y\naq\n", (0, b"     1\ty\n       {,2}y\n     2\taq\n"), BOTH),
+			(&[br"-bpx\{2\}\{2\}y"], b"xxy\nxxxxy\n", (0, b"       xxy\n     1\txxxxy\n"), BOTH),
+			(&[br"-bpx\{2\}*y"], b"y\nxxxy\n", (0, b"     1\ty\n     2\txxxy\n"), BOTH),
+		];
+		assert_rows("nl", rows).await;
 	}
 }
