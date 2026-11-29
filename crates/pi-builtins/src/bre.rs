@@ -523,11 +523,18 @@ pub(crate) fn bre_to_ere(
 					let after_atom = if in_run { run_after_atom } else { has_atom };
 					if escape_interval == EscapeInterval::Repeated
 						&& after_atom
-						&& interval_without_least_follows(&chars)
+						&& interval_without_least_after_anchors(&chars, true).is_some()
 					{
-						result.push_str(anchor);
-						result.push('?');
-						skip_bre_interval(&mut chars);
+						// The interval repeats the last anchor of the run the escape
+						// begins, which is optional then; the anchors before it hold.
+						let mut last = anchor;
+						while let Some(anchor) = take_anchor(&mut chars, true, haystack) {
+							result.push_str(last);
+							branch_anchored = true;
+							last = anchor;
+						}
+						push_optional(&mut result, last);
+						bre_operators(&mut chars);
 						has_atom = true;
 						after_anchor = false;
 					} else if after_atom
@@ -725,6 +732,47 @@ fn skip_anchors(rest: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 	}
 }
 
+/// Steps `chars` over the anchor that comes next, if one does, and returns it
+/// as the engines read it: `^` and `$` where they anchor, in an ERE, and a
+/// backslash with `` ` ``, `'`, `<`, `>`, `b` or `B`. In a BRE a `^` or `$`
+/// there is text.
+fn take_anchor(
+	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+	bre: bool,
+	haystack: Haystack,
+) -> Option<&'static str> {
+	let mut rest = chars.clone();
+	let anchor = match rest.next()? {
+		'^' if !bre => "^",
+		'$' if !bre => "$",
+		'\\' => match rest.next()? {
+			'`' => haystack.text_anchor(false),
+			'\'' => haystack.text_anchor(true),
+			'b' => r"\b",
+			'B' => r"\B",
+			'<' => r"\<",
+			'>' => r"\>",
+			_ => return None,
+		},
+		_ => return None,
+	};
+	*chars = rest;
+	Some(anchor)
+}
+
+/// Appends `anchor`, as [`take_anchor`] returns it, made optional: `^?`, or
+/// for a longer one, which the engines take with no repetition, in a group.
+fn push_optional(result: &mut String, anchor: &str) {
+	if anchor.len() == 1 {
+		result.push_str(anchor);
+		result.push('?');
+	} else {
+		result.push_str("(?:");
+		result.push_str(anchor);
+		result.push_str(")?");
+	}
+}
+
 /// Whether an interval follows a `{` (`\{` in a BRE): `{m}`, `{m,}` or
 /// `{m,n}` with m <= n (see [`interval_counts`]). Any other brace after
 /// `` \` `` or `\'` is text, but where [`EscapeInterval::Repeated`] reads one
@@ -780,6 +828,34 @@ fn interval_counts(
 fn interval_without_least_follows(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
 	let mut rest = chars.clone();
 	rest.next() == Some('\\') && rest.next() == Some('{') && opens_interval_without_least(rest, true)
+}
+
+/// Where `\{` (`{` in an ERE) and an interval without a least count come next,
+/// once a run of anchors is skipped (see [`skip_anchors`]), whether there was
+/// a run: `Some(true)` for one, `Some(false)` for the interval right there,
+/// `None` for no interval.
+fn interval_without_least_after_anchors(
+	chars: &std::iter::Peekable<std::str::Chars<'_>>,
+	bre: bool,
+) -> Option<bool> {
+	let mut rest = chars.clone();
+	let skipped = skip_run(&mut rest, bre);
+	let follows = if bre {
+		interval_without_least_follows(&rest)
+	} else {
+		rest.next() == Some('{') && opens_interval_without_least(rest, false)
+	};
+	follows.then_some(skipped)
+}
+
+/// Steps `chars` over the run of anchors that comes next (see
+/// [`take_anchor`]). Returns whether there was one.
+fn skip_run(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, bre: bool) -> bool {
+	let mut skipped = false;
+	while take_anchor(chars, bre, Haystack::Lines).is_some() {
+		skipped = true;
+	}
+	skipped
 }
 
 /// Steps `chars` over the BRE interval that starts there, from its `\{` to
@@ -849,7 +925,20 @@ fn readings_conflict(
 ) -> bool {
 	match escape_interval {
 		EscapeInterval::Both { words_anywhere } => {
-			(anchored || (word && !words_anywhere)) && interval_without_least_follows(chars)
+			let mut rest = chars.clone();
+			let run = skip_run(&mut rest, true);
+			if !interval_without_least_follows(&rest) {
+				return false;
+			}
+			if !run {
+				return anchored || (word && !words_anywhere);
+			}
+			// An anchor between the escape and the interval is the one the
+			// interval repeats, so the escape is an anchor before it: the
+			// readings cannot both match a line where something must follow
+			// the operators.
+			bre_operators(&mut rest);
+			!ends_branch(&rest)
 		},
 		EscapeInterval::BackReference { words_anywhere } => {
 			let anchored = anchored || (word && !words_anywhere);
@@ -1548,31 +1637,30 @@ pub(crate) fn ere_to_rust(
 				// or nothing, as GNU grep reads an ERE.
 				Some(next @ ('`' | '\''))
 					if escape_interval == EscapeInterval::Repeated
-						&& chars.peek() == Some(&'{')
-						&& {
-							let mut rest = chars.clone();
-							rest.next();
-							opens_interval_without_least(rest, false)
-						} =>
+						&& interval_without_least_after_anchors(&chars, false).is_some() =>
 				{
-					result.push(if next == '`' { '^' } else { '$' });
-					result.push('?');
+					// The interval repeats the last anchor of the run the escape
+					// begins, which is optional then: `x*\B\`{,2}y` reads
+					// `x*\B^?y`, and `x*\`\B{,2}y` reads `x*^(?:\B)?y`.
+					let mut last = if next == '`' { "^" } else { "$" };
+					while let Some(anchor) = take_anchor(&mut chars, false, Haystack::Lines) {
+						result.push_str(last);
+						last = anchor;
+					}
+					push_optional(&mut result, last);
 					skip_ere_operators(&mut chars);
 					operand = Operand::Atom;
 				},
 				// Where GNU grep checks the text reading, `{,n}` or `{,}` after
-				// either matches nothing (see `EscapeInterval::Both`).
+				// either, or after anchors that follow it, matches nothing (see
+				// `EscapeInterval::Both`).
 				Some(next @ ('`' | '\''))
 					if matches!(escape_interval, EscapeInterval::Text | EscapeInterval::Both { .. })
-						&& chars.peek() == Some(&'{')
-						&& {
-							let mut rest = chars.clone();
-							rest.next();
-							opens_interval_without_least(rest, false)
-						} =>
+						&& interval_without_least_after_anchors(&chars, false).is_some() =>
 				{
 					result.push(if next == '`' { '^' } else { '$' });
 					result.push_str(NO_MATCH);
+					skip_run(&mut chars, false);
 					skip_ere_operators(&mut chars);
 					operand = Operand::Atom;
 				},
@@ -2463,6 +2551,17 @@ mod tests {
 			// line to start with y, GNU grep selects no line `{,2}y`.
 			(&[b"-cE", br"\B\`\`{,2}{,2}y"], b"{,2}y\n", NONE, &["C"]),
 			(&[b"-nE", br"\`{,2}{,2}y"], b"y\nxy\n{,2}y\n", (0, b"1:y\n2:xy\n3:{,2}y\n"), BOTH),
+			// An anchor between the escape and the interval is the one the
+			// interval repeats. Where GNU grep reads the anchor repeated alone,
+			// the escape is an anchor before it and y must start the line;
+			// where it checks the text reading too, as in C.UTF-8 for `\B`, no
+			// line matches both.
+			(&[b"-cE", br"\`\B{,2}y"], b"{,2}y\n", NONE, BOTH),
+			(&[b"-c", br"x*\`\B\{,2\}y"], b"{,2}y\n", NONE, BOTH),
+			(&[b"-n", br"x*\`\B\{,2\}y"], b"y\n{,2}y\nxy\n", (0, b"1:y\n"), &["C"]),
+			(&[b"-n", br"x*\`\B\{,2\}y"], b"y\n{,2}y\nxy\n", (1, b""), &["C.UTF-8"]),
+			(&[b"-nE", br"x*\`\B{,2}y"], b"y\n{,2}y\nxy\n", (0, b"1:y\n"), &["C"]),
+			(&[b"-nE", br"x*\`\B{,2}y"], b"y\n{,2}y\nxy\n", (1, b""), &["C.UTF-8"]),
 		];
 		let mut differ = Vec::new();
 		for &(args, stdin, (code, out), locales) in rows {
