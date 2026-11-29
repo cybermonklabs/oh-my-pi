@@ -2049,7 +2049,7 @@ export function byteOffset(offset: number): number {
 export type NegativeByteOffset =
 	/** From the end of the text, as `Uint8Array.subarray` counts it: a read of the whole text (memory storage, a full read). */
 	| "from-end"
-	/** At byte 0, a window that ends at or before byte 0 holding nothing: a read of a titled session from a stored position (SQL storage), and every read from one on Redis storage. */
+	/** At byte 0, a window that ends at or before byte 0 holding nothing: a titled session's read from a stored position, on SQL storage and on Redis storage. */
 	| "from-start"
 	/** As a window that holds nothing: file storage, whose file slice reads nothing from a negative start. */
 	| "empty";

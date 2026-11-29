@@ -72,6 +72,22 @@ function backToStart(bytes: Buffer, at: number, floor: number): number {
 }
 
 /**
+ * Whether a title hash value is title metadata, as `OMP_READ_FROM` decides it to pick its window: a value that
+ * decodes as JSON to an object whose `updatedAt` is a string that is not empty.
+ */
+function isTitleMeta(value: string | null): boolean {
+	if (value === null) return false;
+	try {
+		const decoded = JSON.parse(value) as unknown;
+		if (typeof decoded !== "object" || decoded === null) return false;
+		const updatedAt = (decoded as Record<string, unknown>).updatedAt;
+		return typeof updatedAt === "string" && updatedAt.length > 0;
+	} catch {
+		return false;
+	}
+}
+
+/**
  * A fake server over two maps. It answers each script the storage sends by the marker on the script's first line,
  * doing in TypeScript what that script does on a server.
  */
@@ -281,7 +297,7 @@ export function createFakeRedis(): FakeRedis {
 			const title = fieldOf(titleKey, path);
 			let from = 0;
 			let stop = 0;
-			if (title) {
+			if (isTitleMeta(title)) {
 				// The titled window: from its start, at most its count of bytes.
 				from = Number(titledStart);
 				stop = titledMost === "" ? bytes.length : Math.min(from + Number(titledMost), bytes.length);

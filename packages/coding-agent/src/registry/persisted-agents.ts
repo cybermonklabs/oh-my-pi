@@ -880,7 +880,9 @@ export async function ensurePersistedRoster(
  * is a main session's transcript. A scan scoped to a subagent's own transcript
  * (`rootParentId` names a subagent or advisor) takes the main session that
  * agent's record names instead, or records none: that header names the
- * subagent's own session, which is no main session's.
+ * subagent's own session, which is no main session's. A scan scoped to an
+ * agent the registry does not hold records none too, since it cannot tell
+ * which kind of transcript it reads.
  */
 export async function registerPersistedSubagents(
 	registry: AgentRegistryApi,
@@ -922,8 +924,8 @@ export async function registerPersistedSubagents(
 	let rootSessionId: Promise<string | undefined> | undefined;
 	const readRootSessionId = () =>
 		(rootSessionId ??=
-			scanner !== undefined && scanner.kind !== "main"
-				? Promise.resolve(scanner.history?.rootSessionId)
+			options.rootParentId !== undefined && scanner?.kind !== "main"
+				? Promise.resolve(scanner?.history?.rootSessionId)
 				: readSessionHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(

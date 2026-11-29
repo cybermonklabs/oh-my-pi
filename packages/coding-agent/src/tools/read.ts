@@ -1200,14 +1200,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 		const execution = { discarded: false };
 		this.#speculativeReadExecutions.set(context.toolCall.id, execution);
-		const target = await resolveSpeculativeReadTarget(this.session.cwd, context.effect.resources[0].path);
-		if (!target.ok) {
-			throw new Error("Speculative read target is unavailable");
-		}
-		const absolutePath = target.resolved;
 		let snapshotDigest: string | undefined;
 		let store: EditStore | undefined;
 		try {
+			const target = await resolveSpeculativeReadTarget(this.session.cwd, context.effect.resources[0].path);
+			if (!target.ok) {
+				throw new Error("Speculative read target is unavailable");
+			}
+			const absolutePath = target.resolved;
 			const speculativeSession = Object.create(this.session) as ToolSession;
 			Object.defineProperty(speculativeSession, "editStore", {
 				value: undefined,

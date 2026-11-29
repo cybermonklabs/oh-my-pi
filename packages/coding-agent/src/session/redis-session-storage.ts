@@ -259,20 +259,21 @@ end`;
 // One script, so the size, the title metadata and the bytes of the window
 // that title picks come from one read: no client's write lands between them.
 // KEYS[2] is the title hash and ARGV[5] the session's path in it. A session
-// the title hash holds a value for (one the storage reads as no title
-// metadata, malformed or without a time, included) takes the titled window:
-// from byte ARGV[3], at most ARGV[4] bytes ("" for the rest). One without
-// takes the bytes GETRANGE gives from byte ARGV[1] through its last byte, as
-// Redis storage's reads from an offset always took them: ARGV[2] is the most
-// bytes to read ("" for the rest, through byte -1; "0" for none), each end
-// counted from the end when negative, then clamped to the value. The bytes it
-// returns start and end between characters, so they decode to a string and
-// encode back to the same bytes: from the byte that begins the character the
-// window's first byte is in, through the continuation bytes that end the
-// character its last byte is in (at most three each way, and none where the
-// bytes are not UTF-8). Returns {size, those bytes, the title metadata or
-// nil, the bytes they start before the window, the window's byte length};
-// nil when the key is missing.
+// whose value there is title metadata by the rule `decodeTitleMeta` reads it
+// with (a JSON object whose `updatedAt` is a string that is not empty) takes
+// the titled window: from byte ARGV[3], at most ARGV[4] bytes ("" for the
+// rest). One without (no value, or one that rule reads as none: malformed or
+// without a time) takes the bytes GETRANGE gives from byte ARGV[1] through
+// its last byte, as Redis storage's reads from an offset always took them:
+// ARGV[2] is the most bytes to read ("" for the rest, through byte -1; "0"
+// for none), each end counted from the end when negative, then clamped to
+// the value. The bytes it returns start and end between characters, so they
+// decode to a string and encode back to the same bytes: from the byte that
+// begins the character the window's first byte is in, through the
+// continuation bytes that end the character its last byte is in (at most
+// three each way, and none where the bytes are not UTF-8). Returns {size,
+// those bytes, the title metadata or nil, the bytes they start before the
+// window, the window's byte length}; nil when the key is missing.
 const READ_FROM_SCRIPT = `-- OMP_READ_FROM
 ${BACK_TO_START}
 if redis.call("EXISTS", KEYS[1]) == 0 then
@@ -280,9 +281,14 @@ if redis.call("EXISTS", KEYS[1]) == 0 then
 end
 local size = redis.call("STRLEN", KEYS[1])
 local title = redis.call("HGET", KEYS[2], ARGV[5])
+local titled = false
+if title then
+	local decoded, meta = pcall(cjson.decode, title)
+	titled = decoded and type(meta) == "table" and type(meta.updatedAt) == "string" and #meta.updatedAt > 0
+end
 local first = 0
 local stop = 0
-if title and title ~= "" then
+if titled then
 	first = tonumber(ARGV[3])
 	stop = size
 	if ARGV[4] ~= "" then
@@ -506,6 +512,7 @@ function encodeTitleMeta(title: SessionTitleUpdate): string {
 /**
  * The title metadata a value of the title hash holds, as a script returns it (nil as null): none when malformed or
  * without a time, as a SQL store's row without a title time has none. An empty title with a time is a clear.
+ * `READ_FROM_SCRIPT` picks its window by the same rule.
  */
 function decodeTitleMeta(raw: unknown): SessionTitleUpdate | undefined {
 	if (typeof raw !== "string" || !raw) return undefined;
