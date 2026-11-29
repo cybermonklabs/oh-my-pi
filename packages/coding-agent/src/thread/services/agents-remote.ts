@@ -10,8 +10,8 @@
  * unsubscribes; events arrive asynchronously after the main-side change.
  *
  * A subagent this thread parks keeps its revive state here, in this thread's
- * one revive table, keyed by agent id: main's adoption of it names its entry
- * as plain data, and main revives it and drops the entry through two
+ * one revive table, keyed by adoption token: main's adoption of it names its
+ * entry as plain data, and main revives it and drops the entry through two
  * module-level functions (see `RemoteAgentLifecycle.adopt`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
@@ -206,40 +206,45 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 /** Plain data naming one entry of this thread's revive table: the parked agent, and which adoption of it. */
 export interface ParkedReviveEntry {
 	readonly agentId: string;
-	/** Tells this adoption's entry from a later re-adopt's, which replaced it under the same agent id. */
+	/** The adoption's key in the table: each adopt of an agent id takes a new one. */
 	readonly token: number;
 }
 
-/** A table entry: the revive state an adopt handed this thread. */
+/** A table entry: the agent an adopt handed this thread the revive state of, and that revive state. */
 interface ParkedRevive {
-	readonly token: number;
+	readonly agentId: string;
 	readonly revive: AdoptedReviver;
 }
 
-/** This thread's revive table, by agent id: one entry while main's adoption of the agent holds it. */
-const parkedRevives = new Map<string, ParkedRevive>();
+/**
+ * This thread's revive table, by adoption token: an entry stays until main drops that adoption's token, so main
+ * refusing a later adopt of the same agent id leaves the entry of the adoption it holds.
+ */
+const parkedRevives = new Map<number, ParkedRevive>();
 let nextParkedToken = 0;
 
-/** How many entries this thread's revive table holds for `id` (0 or 1); test seam. */
+/** How many entries this thread's revive table holds for the agent `id`; test seam. */
 export function reviveTableEntriesForTests(id: string): number {
-	return parkedRevives.has(id) ? 1 : 0;
+	let entries = 0;
+	for (const parked of parkedRevives.values()) if (parked.agentId === id) entries++;
+	return entries;
 }
 
 /**
  * Revive `expected` from the table entry `entry` names. Main calls it for every adoption of this thread's agents.
- * An entry that is gone (or another adoption's) leaves nothing to revive warm: main's lifecycle then revives cold.
+ * An entry that is gone leaves nothing to revive warm: main's lifecycle then revives cold.
  */
 async function reviveParked(expected: AgentRef, entry: ParkedReviveEntry): Promise<AgentSessionHandle> {
-	const parked = parkedRevives.get(entry.agentId);
-	if (parked?.token !== entry.token) {
+	const parked = parkedRevives.get(entry.token);
+	if (parked?.agentId !== entry.agentId) {
 		throw new WarmReviveInputsMissingError(`This worker keeps no revive state of ${entry.agentId}'s adoption`);
 	}
 	return runReviver(parked.revive, expected);
 }
 
-/** Drop the table entry `entry` names, once main's adoption let go of it; a later adopt's entry stays. */
+/** Drop the table entry `entry` names, once main's adoption let go of it; every other adoption's entry stays. */
 function dropParked(entry: ParkedReviveEntry): void {
-	if (parkedRevives.get(entry.agentId)?.token === entry.token) parkedRevives.delete(entry.agentId);
+	if (parkedRevives.get(entry.token)?.agentId === entry.agentId) parkedRevives.delete(entry.token);
 }
 
 /** Worker proxy of main's {@link AgentLifecycleApi}; the reviver factory and the process exit's teardown are main-only. */
@@ -264,7 +269,7 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 			return;
 		}
 		const token = nextParkedToken++;
-		parkedRevives.set(id, { token, revive: opts.revive });
+		parkedRevives.set(token, { agentId: id, revive: opts.revive });
 		const revive: AgentReviveState<ParkedReviveEntry> = {
 			reviver: reviveParked,
 			dropped: dropParked,
