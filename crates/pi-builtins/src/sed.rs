@@ -780,7 +780,7 @@ use crate::sed::{
 		ReplacementPart, ReplacementTemplate, Substitution, Transliteration,
 	},
 	delimited_parser::{
-		ESCAPED_U, RegexSource, parse_byte_escape, parse_char_escape, parse_regex,
+		RegexSource, parse_byte_escape, parse_char_escape, parse_regex,
 		parse_transliteration,
 	},
 	error_handling::{ScriptLocation, compilation_error, compilation_error_before, semantic_error},
@@ -1233,7 +1233,7 @@ fn compile_address(
 			if let Some(msg) = regex_error(&re, context, icase) {
 				return compilation_error_before(lines, line, msg);
 			}
-			let regex = compile_regex(&re.pattern, context, icase, multiline)
+			let regex = compile_regex(&re.pattern, context, icase, multiline, re.escaped_u)
 				.or_else(|msg| compilation_error_before(lines, line, msg))?;
 			Ok(Address::Re(regex.map(Rc::new)))
 		},
@@ -1361,12 +1361,15 @@ fn translate_regex(
 
 /// Compile the provided regular expression string into a corresponding engine.
 /// An empty pattern results in None, which means that the last RE employed
-/// at runtime will be used. The caller places an error in the script.
+/// at runtime will be used. `escaped_u` is the character that stands for `\u`
+/// in the pattern (see `RegexSource::escaped_u`). The caller places an error
+/// in the script.
 fn compile_regex(
 	pattern: &str,
 	context: &ProcessingContext,
 	icase: bool,
 	multiline: bool,
+	escaped_u: Option<char>,
 ) -> Result<Option<Regex>, String> {
 	if pattern.is_empty() {
 		return Ok(None);
@@ -1380,7 +1383,7 @@ fn compile_regex(
 		_ => format!("invalid regex '{pattern}': {}", e.message()),
 	})?;
 	let pattern = translated.as_deref().unwrap_or(pattern);
-	build_regex(pattern, icase, multiline, context.utf8, context.null_data).map(Some)
+	build_regex(pattern, icase, multiline, context.utf8, context.null_data, escaped_u).map(Some)
 }
 
 /// The pattern of an `s` command with `M` as a `//` address that reuses it
@@ -1407,6 +1410,7 @@ fn compile_addr_regex(
 	context: &ProcessingContext,
 	icase: bool,
 	regex: &Regex,
+	escaped_u: Option<char>,
 ) -> SedResult<Option<Regex>> {
 	if context.regex_extended
 		|| context.null_data
@@ -1416,7 +1420,7 @@ fn compile_addr_regex(
 		return Ok(None);
 	}
 	let translated = translate_bre(lines, line, pattern, crate::bre::Haystack::Lines)?;
-	build_regex(&translated, icase, true, context.utf8, false)
+	build_regex(&translated, icase, true, context.utf8, false, escaped_u)
 		.map(Some)
 		.or_else(|msg| compilation_error(lines, line, msg))
 }
@@ -1461,15 +1465,17 @@ fn translate_bre(
 /// ASCII. Under `I` in a byte locale a pattern whose ranges hold other
 /// characters as written than with their ends in upper case is compiled both
 /// ways, as a [`Regex::Gated`]. Under `M` a negated bracket expression holds
-/// no newline. The caller places an error in the script.
+/// no newline. `escaped_u` is the character that stands for `\u` in the
+/// pattern. The caller places an error in the script.
 fn build_regex(
 	pattern: &str,
 	icase: bool,
 	multiline: bool,
 	utf8: bool,
 	null_data: bool,
+	escaped_u: Option<char>,
 ) -> Result<Regex, String> {
-	let pattern = write_escaped_u(pattern, icase);
+	let pattern = write_escaped_u(pattern, escaped_u, icase);
 	// Under `I` glibc reads a bracket's ranges with their ends in upper case
 	// in a UTF-8 locale, and as written too in a byte locale.
 	let (pattern, gate) = if icase && !utf8 {
@@ -1516,14 +1522,17 @@ fn build_regex(
 	})
 }
 
-/// `pattern` with each [`ESCAPED_U`] written as GNU sed reads `\u` in a
+/// `pattern` with each `escaped_u`, the character that stands for `\u` in
+/// it (see `RegexSource::escaped_u`), written as GNU sed reads `\u` in a
 /// regex: the letter `u`, and under `I` (`icase`) a match of nothing, which
 /// a repetition repeats as one, so that `x\u*` matches `x`.
-fn write_escaped_u(pattern: &str, icase: bool) -> std::borrow::Cow<'_, str> {
-	if !pattern.contains(ESCAPED_U) {
-		return std::borrow::Cow::Borrowed(pattern);
+fn write_escaped_u(pattern: &str, escaped_u: Option<char>, icase: bool) -> std::borrow::Cow<'_, str> {
+	match escaped_u {
+		Some(marker) if pattern.contains(marker) => {
+			std::borrow::Cow::Owned(pattern.replace(marker, if icase { r"(?:\b\B)" } else { "u" }))
+		},
+		_ => std::borrow::Cow::Borrowed(pattern),
 	}
-	std::borrow::Cow::Owned(pattern.replace(ESCAPED_U, if icase { r"(?:\b\B)" } else { "u" }))
 }
 
 /// Return `pattern`, in the engine's syntax, with each negated bracket
@@ -1722,15 +1731,28 @@ fn compile_subst_command(
 	if let Some(msg) = regex_error(&parsed, context, subst.ignore_case) {
 		return compilation_error(lines, line, msg);
 	}
-	subst.regex = compile_regex(&parsed.pattern, context, subst.ignore_case, subst.multiline)
-		.or_else(|msg| compilation_error(lines, line, msg))?
-		.map(Rc::new);
+	subst.regex = compile_regex(
+		&parsed.pattern,
+		context,
+		subst.ignore_case,
+		subst.multiline,
+		parsed.escaped_u,
+	)
+	.or_else(|msg| compilation_error(lines, line, msg))?
+	.map(Rc::new);
 	if subst.multiline
 		&& let Some(regex) = &subst.regex
 	{
-		subst.addr_regex =
-			compile_addr_regex(lines, line, &parsed.pattern, context, subst.ignore_case, regex)?
-				.map(Rc::new);
+		subst.addr_regex = compile_addr_regex(
+			lines,
+			line,
+			&parsed.pattern,
+			context,
+			subst.ignore_case,
+			regex,
+			parsed.escaped_u,
+		)?
+		.map(Rc::new);
 		subst.addr_utf8 = subst.addr_regex.is_some() && utf8_reads_as_s(&parsed.pattern);
 	}
 
@@ -2473,7 +2495,7 @@ mod tests {
 	// compile_re
 	#[test]
 	fn test_compile_re_basic() {
-		let regex = compile_regex("abc", &ctx(), false, false)
+		let regex = compile_regex("abc", &ctx(), false, false, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("abc")).unwrap());
@@ -2484,7 +2506,7 @@ mod tests {
 	fn test_compile_re_extended() {
 		let mut ctx = ctx();
 		ctx.regex_extended = true;
-		let regex = compile_regex("cc{0,}", &ctx, false, false)
+		let regex = compile_regex("cc{0,}", &ctx, false, false, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -2499,7 +2521,7 @@ mod tests {
 		// REGRESSION: `s/^\+/X/` used to substitute at the start of EVERY
 		// line, because `\+` became `+` unconditionally and `^+` compiles as
 		// `(?:^)+`. Real sed changes only lines that begin with a plus.
-		let regex = compile_regex(r"^\+", &ctx(), false, false)
+		let regex = compile_regex(r"^\+", &ctx(), false, false, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("+added")).unwrap());
@@ -2513,7 +2535,7 @@ mod tests {
 		// operator would give `{1,3}` or, after an anchor, `^{1,3}` - which
 		// fancy-regex accepts and matches at every line start.
 		for pattern in [r"\{1,3\}", r"^\{1,3\}"] {
-			let err = compile_regex(pattern, &ctx(), false, false)
+			let err = compile_regex(pattern, &ctx(), false, false, None)
 				.expect_err("a brace quantifier with no operand must not compile");
 			assert!(err.contains("repetition-operator operand invalid"), "{pattern}: {err}");
 		}
@@ -2522,7 +2544,7 @@ mod tests {
 	#[test]
 	fn test_compile_re_basic_caret_is_an_anchor_inside_a_group() {
 		// `\(^a\)` anchors in a BRE; escaping the caret matched nothing.
-		let regex = compile_regex(r"\(^alpha\)", &ctx(), false, false)
+		let regex = compile_regex(r"\(^alpha\)", &ctx(), false, false, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("alpha")).unwrap());
@@ -2531,7 +2553,7 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_case_insensitive() {
-		let regex = compile_regex("abc", &ctx(), true, false)
+		let regex = compile_regex("abc", &ctx(), true, false, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("abc")).unwrap());
@@ -2541,13 +2563,13 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_invalid() {
-		let result = compile_regex("a[d", &ctx(), false, false);
+		let result = compile_regex("a[d", &ctx(), false, false, None);
 		assert!(result.is_err()); // Should fail due to open bracketed expression
 	}
 
 	#[test]
 	fn test_compile_re_multiline_start() {
-		let regex = compile_regex("^bar", &ctx(), false, true)
+		let regex = compile_regex("^bar", &ctx(), false, true, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -2559,7 +2581,7 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_multiline_end() {
-		let regex = compile_regex("foo$", &ctx(), false, true)
+		let regex = compile_regex("foo$", &ctx(), false, true, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -4331,25 +4353,61 @@ fn scan_delimiter(lines: &ScriptLineProvider, line: &mut ScriptCharProvider) -> 
 	Ok(delimiter)
 }
 
-/// What [`parse_regex`] writes for `\u` in a regex outside a bracket. GNU sed
-/// reads it as the letter `u`, and under `I` as matching nothing (measured:
-/// `sed 's/\u0061/X/I'` leaves `u0061` and `U0061`, and `s/x\u*/Y/I` makes
-/// `xu` `Yu`). The flags come after the pattern, so the compiler writes it
-/// once it knows them. A private-use character, beside those the byte
-/// escapes name (see [`byte_marker`]).
-pub const ESCAPED_U: char = '\u{10FF75}';
+/// What [`parse_regex`] writes first for each `\u` in a regex outside a
+/// bracket, before it knows which characters the pattern holds (see
+/// [`RegexSource::escaped_u`]): a noncharacter, which a script rarely holds.
+const ESCAPED_U: char = '\u{FDD0}';
 
 /// A delimited regular expression as parsed from the script.
 #[derive(Debug)]
 pub struct RegexSource {
 	/// The pattern, with sed's character escapes decoded.
-	pub pattern:  String,
+	pub pattern:   String,
 	/// An invalid interval; GNU reports it only once the whole command is
 	/// read.
-	pub error:    Option<&'static str>,
+	pub error:     Option<&'static str>,
 	/// The bytes of `pattern` before `error`, where an earlier error of the
 	/// pattern would come first (see `compiler::regex_error`).
-	pub error_at: usize,
+	pub error_at:  usize,
+	/// The character `pattern` holds for each `\u` outside a bracket, one it
+	/// holds nowhere else, or `None` where it holds no such `\u`. GNU sed
+	/// reads it as the letter `u`, and under `I` as matching nothing
+	/// (measured: `sed 's/\u0061/X/I'` leaves `u0061` and `U0061`, and
+	/// `s/x\u*/Y/I` makes `xu` `Yu`). The flags come after the pattern, so
+	/// the compiler writes it once it knows them.
+	pub escaped_u: Option<char>,
+}
+
+/// Writes each `\u` of `pattern`, the [`ESCAPED_U`] at each of the byte
+/// offsets `at`, as a character the pattern holds nowhere else, and returns
+/// that character, or `None` where `at` is empty; `error_at`, an offset into
+/// `pattern`, moves with the text before it. The noncharacters U+FDD0 to
+/// U+FDEF come first, then each character outside ASCII, so that each
+/// character the script holds is that character (measured: GNU sed's
+/// `s/<U+10FF75>/X/` changes it). A pattern that holds every one of them
+/// keeps [`ESCAPED_U`].
+fn mark_escaped_u(pattern: &mut String, at: &[usize], error_at: &mut usize) -> Option<char> {
+	if at.is_empty() {
+		return None;
+	}
+	let mut held: Vec<char> =
+		pattern.char_indices().filter(|(i, _)| at.binary_search(i).is_err()).map(|(_, c)| c).collect();
+	held.sort_unstable();
+	held.dedup();
+	let marker = (0xFDD0..=0xFDEF)
+		.chain(0x80..=0x10_FFFF)
+		.filter_map(char::from_u32)
+		.find(|c| held.binary_search(c).is_err())
+		.unwrap_or(ESCAPED_U);
+	if marker != ESCAPED_U {
+		let before = at.partition_point(|&i| i < *error_at);
+		*error_at = *error_at - before * ESCAPED_U.len_utf8() + before * marker.len_utf8();
+		*pattern = pattern
+			.char_indices()
+			.map(|(i, c)| if at.binary_search(&i).is_ok() { marker } else { c })
+			.collect();
+	}
+	Some(marker)
 }
 
 /// Parse the regular expression delimited by the current line
@@ -4366,6 +4424,8 @@ pub fn parse_regex(
 	let mut result = String::new();
 	let mut error = None;
 	let mut error_at = 0;
+	// Where `result` holds an `ESCAPED_U` for a `\u`.
+	let mut escaped_u_at = Vec::new();
 	while !line.eol() {
 		match line.current() {
 			'[' if delimiter != '[' => {
@@ -4439,7 +4499,12 @@ pub fn parse_regex(
 				// matches nothing, and `build_regex` writes it once it knows
 				// the flags.
 				if matches!(line.current(), 'u' | 'U') {
-					result.push(if line.current() == 'u' { ESCAPED_U } else { 'U' });
+					if line.current() == 'u' {
+						escaped_u_at.push(result.len());
+						result.push(ESCAPED_U);
+					} else {
+						result.push('U');
+					}
 					line.advance();
 					continue;
 				}
@@ -4475,7 +4540,10 @@ pub fn parse_regex(
 				continue;
 			},
 
-			c if c == delimiter => return Ok(RegexSource { pattern: result, error, error_at }),
+			c if c == delimiter => {
+				let escaped_u = mark_escaped_u(&mut result, &escaped_u_at, &mut error_at);
+				return Ok(RegexSource { pattern: result, error, error_at, escaped_u });
+			},
 			c => result.push(c),
 		}
 		line.advance();
@@ -12141,5 +12209,30 @@ mod tests {
 		host.set_test_var("LC_ALL", "C");
 		let status = Sed { matches: test_matches(&[r"s/[Z-a]/X/I"]) }.run(&mut host);
 		assert_eq!((status, capture.out().as_str()), (1, ""), "{}", capture.err());
+		// A character the script holds is that character, the one `\u` once
+		// stood for (U+10FF75) and the first that now stands for it (U+FDD0)
+		// too. Failure mode: U+10FF75 was read as `\u`.
+		for locale in ["C", "C.UTF-8"] {
+			for (args, stdin, out) in [
+				(&["s/\u{10ff75}/X/"][..], "\u{10ff75}\n", "X\n"),
+				(&["s/\\u\u{10ff75}/X/"][..], "u\u{10ff75}\n", "X\n"),
+				(&["s/x\\u*\u{10ff75}/Y/I"][..], "x\u{10ff75}\nxu\u{10ff75}\n", "Y\nxu\u{10ff75}\n"),
+				(&["-n", "/\u{10ff75}/p"][..], "\u{10ff75}\nu\n", "\u{10ff75}\n"),
+				(&["-E", "s/\u{10ff75}|\\u/X/"][..], "u\n\u{10ff75}\n", "X\nX\n"),
+				(&["-E", "s/\u{10ff75}|\\u/X/I"][..], "u\n\u{10ff75}\n", "u\nX\n"),
+				(&["s/\\u\u{fdd0}/X/"][..], "u\u{fdd0}\n", "X\n"),
+				(&["s/\\u\u{fdd0}/X/I"][..], "u\u{fdd0}\n", "u\u{fdd0}\n"),
+			] {
+				let (mut host, capture) = Host::for_test("sed", stdin, std::path::Path::new("/"));
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(args) }.run(&mut host);
+				let err = capture.err();
+				assert_eq!((status, capture.out().as_str()), (0, out), "{locale} {args:?}: {err}");
+			}
+		}
+		let (mut host, capture) = Host::for_test("sed", "u\n\u{10ff75}\n", std::path::Path::new("/"));
+		host.set_test_var("LC_ALL", "C.UTF-8");
+		let status = Sed { matches: test_matches(&["s/[\u{10ff75}]/X/"]) }.run(&mut host);
+		assert_eq!((status, capture.out().as_str()), (0, "u\nX\n"), "{}", capture.err());
 	}
 }
