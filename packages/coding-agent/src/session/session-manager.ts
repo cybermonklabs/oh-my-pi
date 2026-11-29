@@ -114,6 +114,7 @@ import {
 	type UsageStatistics,
 } from "./session-entries";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
+import { SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix } from "./session-header-id";
 import {
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
@@ -153,7 +154,9 @@ import { forgetExternalizedImages, prepareEntryForPersistence } from "./session-
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	FileSessionStorage,
+	LINE_STREAM_CHUNK,
 	MemorySessionStorage,
+	type SessionFileReader,
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
@@ -177,6 +180,37 @@ const DISCARDED_TURN_USAGE_PURPOSE = "discarded-turn";
  * inside every read-to-publish window exhausts them.
  */
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
+
+/**
+ * Whether `record`, a line read back from a session file, is shaped as a
+ * session entry: not a header, with an id and a parent id or `null`.
+ */
+function isAppendedEntry(record: unknown): record is SessionEntry {
+	return (
+		isRecord(record) &&
+		typeof record.type === "string" &&
+		record.type !== "session" &&
+		typeof record.id === "string" &&
+		(record.parentId === null || typeof record.parentId === "string")
+	);
+}
+
+/** A writer that lands a line only where its caller expects (see `SessionStorageWriter.appendExpectedSync`). */
+type ExpectingWriter = SessionStorageWriter &
+	Required<Pick<SessionStorageWriter, "appendExpectedSync" | "openReaderSync">>;
+
+function landsWhereExpected(writer: SessionStorageWriter): writer is ExpectingWriter {
+	return writer.appendExpectedSync !== undefined && writer.openReaderSync !== undefined;
+}
+
+/**
+ * Entries another writer appended to the session file, and the ids of those
+ * whose line holds `TRANSCRIPT_READ_CAP` bytes or more, newline aside.
+ */
+interface AppendedEntries {
+	entries: SessionEntry[];
+	oversized: string[];
+}
 
 /** A fresh session id. */
 export function mintSessionId(): string {
@@ -1493,29 +1527,43 @@ export class SessionManager {
 		return sessionFile;
 	}
 
-	/** The entries `content` holds that this manager does not, or `undefined` when it is not this session's journal. */
-	#foreignEntriesIn(content: string): SessionEntry[] | undefined {
+	/**
+	 * The entries `content` holds that this manager does not (`foreign`), and
+	 * the id of its last entry that this manager holds too (`lastShared`,
+	 * undefined when none); `undefined` when it is not this session's journal.
+	 */
+	#foreignEntriesIn(content: string): { foreign: SessionEntry[]; lastShared: string | undefined } | undefined {
 		const { entries, invalidHeader } = parseSessionContent(content);
 		const header = entries[0];
 		if (invalidHeader || header?.type !== "session" || header.id !== this.#sessionId) return undefined;
 		const foreign: SessionEntry[] = [];
+		let lastShared: string | undefined;
 		for (let i = 1; i < entries.length; i++) {
 			const entry = entries[i] as SessionEntry;
-			if (!this.#index.has(entry.id)) foreign.push(entry);
+			if (this.#index.has(entry.id)) lastShared = entry.id;
+			else foreign.push(entry);
 		}
-		return foreign;
+		return { foreign, lastShared };
 	}
 
 	/**
 	 * Keep the entries another writer added to `#sessionFile`, whose bytes now
 	 * measure `diskSize`. They join this session's tree as a side branch (their
 	 * parents are entries both writers loaded), the active leaf stays this
-	 * session's, and the retried rewrite republishes them with the rest. An
+	 * session's, and a full rewrite republishes them with the rest. An
 	 * `entry_patch` record among them sets its fields on the entries this
-	 * session holds, which the rewrite then writes inline.
+	 * session holds, which a full rewrite then writes inline. They go into
+	 * `#entries` at `at`, past the last entry of this manager the file holds;
+	 * the entries from `at` on, which this manager has not written yet, follow
+	 * them as the file will. Placed after those, they would end the rewritten
+	 * file, and a load takes the last entry of the file as the leaf
+	 * (`resolveSessionLeafId`): the next resume would leave this session's
+	 * branch for the other writer's, such as the exit marker a session's
+	 * previous process appends after this manager loaded the file.
 	 */
-	#adoptForeignEntries(foreign: readonly SessionEntry[], diskSize: number): void {
+	#adoptForeignEntries(foreign: readonly SessionEntry[], diskSize: number, at: number): void {
 		const leaf = this.#index.leafId();
+		const unwritten = this.#entries.splice(at);
 		const kept: SessionEntry[] = [];
 		for (const entry of foreign) {
 			// A recovery that raced this one may already have kept it.
@@ -1524,6 +1572,7 @@ export class SessionManager {
 			this.#index.insert(entry);
 			kept.push(entry);
 		}
+		for (const entry of unwritten) this.#entries.push(entry);
 		this.#index.setLeaf(leaf);
 		this.#expectedDiskSize = diskSize;
 		if (applyEntryPatches(kept, this.#index)) this.#bodyRevision++;
@@ -1533,6 +1582,145 @@ export class SessionManager {
 				sessionFile: this.#sessionFile,
 				adopted: kept.length,
 			});
+	}
+
+	/**
+	 * Append `text`, the stored form of `unwritten` (the run of entries this
+	 * manager has not written, normally at the end of `#entries`), through
+	 * `writer` only at `frontier`, where this manager's last write to the
+	 * session file ended. When the file grew past it, first keep the
+	 * entries another writer appended there, but only on proof that they are
+	 * exactly that: another process appends a patch record between two of
+	 * this manager's appends, and the live session shows the patched fields
+	 * from then on, through every later full rewrite. Returns whether `text`
+	 * landed; `false`, with nothing written, means the caller republishes, and
+	 * that publish's conflict recovery keeps the other writer's entries or
+	 * moves the session off a file that holds another one (for a file of the
+	 * expected size, which that publish's size check cannot tell apart, the
+	 * recovery runs here first: {@link #keepEntriesOfReplacedFile}).
+	 *
+	 * The proof: `writer`'s last line ends at `frontier` in the file one
+	 * descriptor opens from the session path, so every byte past it came later
+	 * from another writer; that descriptor reads those bytes as entries (see
+	 * {@link #entriesAppendedPast}); and `text` lands in that same file, still
+	 * named by the path, while it is the size read and still holds `writer`'s
+	 * last line before the frontier, checked under the append's lock. A file
+	 * that shrank, one the path names in place of the one `writer` last wrote,
+	 * one that no longer holds `writer`'s last line before the frontier, one
+	 * `writer` has not written since this manager loaded or rewrote it, and
+	 * one whose size changed after the read all fail it.
+	 */
+	#appendAtFrontier(
+		writer: ExpectingWriter,
+		frontier: number,
+		unwritten: readonly SessionEntry[],
+		text: string,
+	): boolean {
+		try {
+			writer.appendExpectedSync(text, { size: frontier });
+			return true;
+		} catch (error) {
+			if (!(error instanceof SessionWriteConflictError)) throw error;
+			this.#keepEntriesOfReplacedFile(error);
+			// Only bytes past the frontier can be another writer's entries.
+			if (error.actualSize === null || error.actualSize <= frontier) return false;
+		}
+		let reader: SessionFileReader;
+		try {
+			reader = writer.openReaderSync();
+		} catch {
+			return false;
+		}
+		let foreign: AppendedEntries | undefined;
+		try {
+			foreign = reader.writtenEnd === frontier ? this.#entriesAppendedPast(reader, frontier) : undefined;
+			if (foreign) writer.appendExpectedSync(text, { size: reader.size, file: reader });
+		} catch (error) {
+			if (!(error instanceof SessionWriteConflictError)) throw error;
+			foreign = undefined;
+		} finally {
+			reader.close();
+		}
+		if (!foreign) return false;
+		// Measured by their lines as read: no full rewrite follows to measure them.
+		for (const id of foreign.oversized) this.#oversizedLines.add(id);
+		resolveBlobRefsInEntriesSync(foreign.entries, this.#blobs);
+		// The other writer's entries precede `unwritten` in the file, and in `#entries` too.
+		const tail = this.#entries.length - unwritten.length;
+		const unwrittenIsTail = tail >= 0 && unwritten.every((entry, i) => this.#entries[tail + i] === entry);
+		this.#adoptForeignEntries(foreign.entries, reader.size, unwrittenIsTail ? tail : this.#entries.length);
+		return true;
+	}
+
+	/**
+	 * An append was `refused` although the file holds as many bytes as this
+	 * manager expects: another writer renamed a file of that size over the
+	 * session path, or rewrote the file in place to that size. The full rewrite
+	 * that follows checks the size alone and would overwrite that file, so read
+	 * it back now, as that check's conflict recovery would, and keep the
+	 * entries it holds that this manager lacks.
+	 */
+	#keepEntriesOfReplacedFile(refused: unknown): void {
+		if (refused instanceof SessionWriteConflictError && refused.actualSize === refused.expectedSize) {
+			this.#recoverFromWriteConflictSync(refused, 0);
+		}
+	}
+
+	/**
+	 * The entries `reader`'s file holds from `frontier` to its size, with the
+	 * ids of those whose line holds {@link TRANSCRIPT_READ_CAP} bytes or more,
+	 * newline aside; `undefined` unless the header in the file's first
+	 * {@link SESSION_HEADER_READ_LIMIT} bytes names this session and those
+	 * bytes are whole lines, each blank or one new entry whose parent this
+	 * session holds, an earlier one of them is, or none is. It reads windows
+	 * of about {@link LINE_STREAM_CHUNK} bytes that each start on a line and
+	 * parses each line alone, so a record that runs past its line is refused
+	 * and the transcript is never read whole.
+	 */
+	#entriesAppendedPast(reader: SessionFileReader, frontier: number): AppendedEntries | undefined {
+		const storedSize = reader.size;
+		if (storedSize <= frontier) return undefined;
+		const entries: SessionEntry[] = [];
+		const ids = new Set<string>();
+		const oversized: string[] = [];
+		try {
+			const head = reader.readRangeSync(0, Math.min(frontier, SESSION_HEADER_READ_LIMIT));
+			if (sessionHeaderIdFromPrefix(head) !== this.#sessionId) return undefined;
+			let position = frontier;
+			let window = LINE_STREAM_CHUNK;
+			while (position < storedSize) {
+				const end = Math.min(position + window, storedSize);
+				const bytes = reader.readRangeSync(position, end);
+				const last = bytes.lastIndexOf(0x0a);
+				if (last === -1) {
+					// A record longer than the window, or one the other writer has not finished.
+					if (end === storedSize) return undefined;
+					window *= 2;
+					continue;
+				}
+				for (let start = 0; start <= last;) {
+					const newline = bytes.indexOf(0x0a, start);
+					const { values, error, done } = Bun.JSONL.parseChunk(bytes, start, newline);
+					const lineBytes = newline - start;
+					start = newline + 1;
+					// A malformed line, or a record that does not end on its own line.
+					if (error || !done || values.length > 1) return undefined;
+					if (values.length === 0) continue;
+					const record = values[0];
+					if (!isAppendedEntry(record) || this.#index.has(record.id) || ids.has(record.id)) return undefined;
+					const { parentId } = record;
+					if (parentId !== null && !this.#index.has(parentId) && !ids.has(parentId)) return undefined;
+					entries.push(record);
+					ids.add(record.id);
+					if (lineBytes >= TRANSCRIPT_READ_CAP) oversized.push(record.id);
+				}
+				position += last + 1;
+				window = LINE_STREAM_CHUNK;
+			}
+			return { entries, oversized };
+		} catch {
+			return undefined;
+		}
 	}
 
 	/**
@@ -1563,10 +1751,11 @@ export class SessionManager {
 			this.#expectedDiskSize = null;
 			return contested;
 		}
-		const foreign = this.#foreignEntriesIn(content);
-		if (!foreign) return this.#moveOffSessionFile("replaced");
-		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
-		this.#adoptForeignEntries(foreign, Buffer.byteLength(content, "utf8"));
+		const found = this.#foreignEntriesIn(content);
+		if (!found) return this.#moveOffSessionFile("replaced");
+		resolveBlobRefsInEntriesSync(found.foreign, this.#blobs);
+		const at = this.#entries.findLastIndex(entry => entry.id === found.lastShared) + 1;
+		this.#adoptForeignEntries(found.foreign, Buffer.byteLength(content, "utf8"), at);
 		return contested;
 	}
 
@@ -1587,11 +1776,12 @@ export class SessionManager {
 			return contested;
 		}
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-		const foreign = this.#foreignEntriesIn(content);
-		if (!foreign) return this.#moveOffSessionFile("replaced");
-		await resolveBlobRefsInEntries(foreign, this.#blobs);
+		const found = this.#foreignEntriesIn(content);
+		if (!found) return this.#moveOffSessionFile("replaced");
+		await resolveBlobRefsInEntries(found.foreign, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-		this.#adoptForeignEntries(foreign, Buffer.byteLength(content, "utf8"));
+		const at = this.#entries.findLastIndex(entry => entry.id === found.lastShared) + 1;
+		this.#adoptForeignEntries(found.foreign, Buffer.byteLength(content, "utf8"), at);
 		return contested;
 	}
 
@@ -2348,8 +2538,17 @@ export class SessionManager {
 				text += line;
 			}
 			if (writer.appendSync && !this.#storage.defersSyncPublish) {
-				writer.appendSync(text);
-				this.#recordDurableAppend(text);
+				const frontier = this.#expectedDiskSize;
+				if (frontier === null || !landsWhereExpected(writer)) {
+					writer.appendSync(text);
+					this.#recordDurableAppend(text);
+				} else if (this.#appendAtFrontier(writer, frontier, entries, text)) {
+					this.#recordDurableAppend(text);
+				} else {
+					// Bytes past this manager's last write that it cannot prove are only another
+					// writer's entries: republish every entry instead.
+					this.#rewriteSynchronously();
+				}
 			} else {
 				// A backend that only queues the publish (indexed) has no synchronous
 				// durability, so the durable size may advance only once it confirms
@@ -2436,12 +2635,20 @@ export class SessionManager {
 					// the entry: its loop writes the whole transcript again when the
 					// title changed while its body published.
 					if (!this.#landedRewriteHolds(sessionFile, entry)) {
-						await this.#appendWriter().append(line);
+						const writer = this.#appendWriter();
+						const frontier = this.#expectedDiskSize;
+						// Only at the frontier, as the hot path appends: past another writer's line, the size this manager
+						// records would leave that line out, and the next full rewrite's recovery would place it after this
+						// entry, where a load takes it as the leaf. A refusal writes nothing and republishes below.
+						if (frontier !== null && landsWhereExpected(writer))
+							writer.appendExpectedSync(line, { size: frontier });
+						else await writer.append(line);
 						this.#recordDurableAppend(line);
 					}
 					await this.#storage.updateSessionTitle(sessionFile, update);
 					if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
-				} catch {
+				} catch (error) {
+					this.#keepEntriesOfReplacedFile(error);
 					if (!(await this.#runFencedAtomicRewrite(epoch))) return;
 					this.#clearDiskError();
 					this.#fileIsCurrent = true;
