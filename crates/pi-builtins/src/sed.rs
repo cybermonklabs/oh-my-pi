@@ -1008,7 +1008,7 @@ fn compile_sequence(
 	let mut open_blocks = Vec::new();
 
 	loop {
-		line.eat_spaces();
+		line.eat_ascii_spaces();
 
 		// According to POSIX: "If the first two characters in the script are
 		// "#n", the default output shall be suppressed".
@@ -1044,7 +1044,7 @@ fn compile_sequence(
 
 		let mut cmd = Rc::new(RefCell::new(Command::at_position(lines, line)));
 		let n_addr = compile_address_range(lines, line, &mut cmd, context)?;
-		line.eat_spaces();
+		line.eat_blanks();
 		let mut cmd_spec = get_verified_cmd_spec(lines, line, n_addr, context.posix)?;
 		// Compile the command according to its specification.
 		let mut cmd_mut = cmd.borrow_mut();
@@ -1109,7 +1109,7 @@ fn compile_address_range(
 
 	let mut is_line0 = false;
 
-	line.eat_spaces();
+	line.eat_blanks();
 	if !line.eol() && is_address_char(line.current()) {
 		let addr1 = compile_address(lines, line, context)?;
 		is_line0 = matches!(addr1, Address::Line(0));
@@ -1121,15 +1121,15 @@ fn compile_address_range(
 		n_addr += 1;
 	}
 
-	line.eat_spaces();
+	line.eat_blanks();
 	if n_addr == 1 && !line.eol() && line.current() == ',' {
 		line.advance();
-		line.eat_spaces();
+		line.eat_blanks();
 		let addr2 = if !context.posix && !line.eol() && line.current() == '~' {
 			// E.g. /foo/,~10: from foo to the next line whose number is a
 			// multiple of 10. GNU reads a missing N as 0.
 			line.advance();
-			line.eat_spaces();
+			line.eat_blanks();
 			Address::StepEnd(parse_number(lines, line, false)?.unwrap_or(0))
 		} else if !line.eol() && (is_address_char(line.current()) || line.current() == '+') {
 			compile_address(lines, line, context)?
@@ -1139,7 +1139,7 @@ fn compile_address_range(
 
 		// GNU refuses it once it has read the command's character.
 		if is_line0 && !matches!(addr2, Address::Re(_)) {
-			line.eat_spaces();
+			line.eat_blanks();
 			return compilation_error(lines, line, ERR_ADDRESS_0_USAGE);
 		}
 		cmd.addr2 = Some(addr2);
@@ -1212,7 +1212,7 @@ fn compile_address(
 			// The flags `I` and `M`, in any order, each as often as given,
 			// with blanks before and between them, as GNU sed reads them;
 			// under --posix there are none, and the letter is a command.
-			line.eat_spaces();
+			line.eat_blanks();
 			while !context.posix && !line.eol() && matches!(line.current(), 'I' | 'M') {
 				match line.current() {
 					'I' => icase = true,
@@ -1220,7 +1220,7 @@ fn compile_address(
 				}
 				line.advance();
 				let after = line.get_pos();
-				line.eat_spaces();
+				line.eat_blanks();
 				if line.eol() || !matches!(line.current(), 'I' | 'M') {
 					line.set_position(after);
 				}
@@ -1252,10 +1252,10 @@ fn compile_address(
 			// `first~step` (GNU extension) is the line `first` and each
 			// `step`th line after it; no digits, or 0, leave the line `first`
 			// alone. After any other address the `~` is a command.
-			line.eat_spaces();
+			line.eat_blanks();
 			if !context.posix && !line.eol() && line.current() == '~' {
 				line.advance();
-				line.eat_spaces();
+				line.eat_blanks();
 				if let Some(step) = parse_number(lines, line, false)?.filter(|&step| step > 0) {
 					return Ok(Address::Step(number, step));
 				}
@@ -1296,18 +1296,20 @@ fn parse_number(
 }
 
 /// Parse the end of a command, failing with an error on extra characters.
-/// As in GNU sed, a `}` ends a command too: it is left to close the block, so
-/// `{{p}}` needs no `;`.
+/// As in GNU sed, only blanks may come before the end (`p\v#c` is junk), and
+/// a `}` or a `#` ends a command too: it is left to close the block, so
+/// `{{p}}` needs no `;`, or to start a comment (`p #c`).
 fn parse_command_ending(
 	lines: &ScriptLineProvider,
 	line: &mut ScriptCharProvider,
 	cmd: &mut Command,
 ) -> SedResult<()> {
+	line.eat_blanks();
 	if !line.eol() && line.current() == ';' {
 		line.advance();
 		return Ok(());
 	}
-	if !line.eol() && line.current() == '}' {
+	if !line.eol() && matches!(line.current(), '}' | '#') {
 		return Ok(());
 	}
 
@@ -1838,7 +1840,7 @@ pub fn compile_subst_flags(
 	subst.write_file = None;
 
 	loop {
-		line.eat_spaces();
+		line.eat_blanks();
 		if line.eol() {
 			break;
 		}
@@ -1930,6 +1932,15 @@ pub fn compile_subst_flags(
 
 			';' | '\n' | '}' => break,
 
+			// As in GNU sed, a CR right before the newline ends the flags (a CRLF
+			// script); followed by anything else, or by no newline, it is junk.
+			'\r' => {
+				line.advance();
+				if !(line.eol() && lines.line_terminated()) {
+					return compilation_error(lines, line, "invalid substitute flag: '\r'");
+				}
+			},
+
 			other => {
 				return compilation_error(lines, line, format!("invalid substitute flag: '{other}'"));
 			},
@@ -1951,7 +1962,6 @@ fn compile_end_group_command(
 	}
 	context.parsed_block_nesting -= 1;
 	line.advance();
-	line.eat_spaces();
 	parse_command_ending(lines, line, cmd)?;
 	Ok(CommandHandling::Return)
 }
@@ -1964,7 +1974,7 @@ fn compile_negation_command(
 	_context: &mut ProcessingContext,
 ) -> SedResult<CommandHandling> {
 	line.advance();
-	line.eat_spaces();
+	line.eat_blanks();
 	if cmd.non_select {
 		return compilation_error(lines, line, "negation already applied");
 	}
@@ -1981,8 +1991,6 @@ fn compile_empty_command(
 	_context: &mut ProcessingContext,
 ) -> SedResult<CommandHandling> {
 	line.advance(); // Skip the command character
-	line.eat_spaces(); // Skip any trailing whitespace
-
 	parse_command_ending(lines, line, cmd)?;
 	Ok(CommandHandling::Continue)
 }
@@ -2039,18 +2047,22 @@ fn compile_label_command(
 	_context: &mut ProcessingContext,
 ) -> SedResult<CommandHandling> {
 	/// Return true if `c` ends a label. As in GNU sed, a label holds any other
-	/// character: `:a+b` names `a+b`.
+	/// character: `:a+b` names `a+b`, `:a\vb` names `a\vb`, and `:a#c` names `a`.
 	fn ends_label(c: char) -> bool {
-		c.is_whitespace() || matches!(c, ';' | '}' | '#')
+		matches!(c, ' ' | '\t' | ';' | '}' | '#')
 	}
 
 	line.advance(); // Skip the command character
-	line.eat_spaces(); // Skip any leading whitespace
+	line.eat_blanks(); // Skip any leading blanks
 
 	let mut label = String::new();
 	while !line.eol() && !ends_label(line.current()) {
 		label.push(line.current());
 		line.advance();
+	}
+	// GNU sed keeps a label only up to a NUL in it: `b x\0tail` jumps to `x`.
+	if let Some(nul) = label.find('\0') {
+		label.truncate(nul);
 	}
 
 	if label.is_empty() {
@@ -2063,8 +2075,8 @@ fn compile_label_command(
 		cmd.data = CommandData::Label(Some(label));
 	}
 
-	line.eat_spaces(); // Skip any trailing whitespace
-	parse_command_ending(lines, line, cmd)?;
+	// GNU sed reads the next command right after the label (`tx p`), so
+	// compile_sequence takes what ends it.
 	Ok(CommandHandling::Continue)
 }
 
@@ -2084,7 +2096,7 @@ fn compile_number_command(
 	_context: &mut ProcessingContext,
 ) -> SedResult<CommandHandling> {
 	line.advance(); // Skip the command character
-	line.eat_spaces(); // Skip any leading whitespace
+	line.eat_blanks(); // Skip any leading blanks
 
 	match parse_number(lines, line, false)? {
 		Some(n) => {
@@ -2101,7 +2113,6 @@ fn compile_number_command(
 		},
 	}
 
-	line.eat_spaces(); // Skip any trailing whitespace
 	parse_command_ending(lines, line, cmd)?;
 	Ok(CommandHandling::Continue)
 }
@@ -10297,6 +10308,25 @@ impl ScriptCharProvider {
 		}
 	}
 
+	/// Advances the position past any blanks: spaces and tabs, the only
+	/// characters GNU sed skips inside a command (`p #c`, `s/a/b/ g`, `b
+	/// label`).
+	pub fn eat_blanks(&mut self) {
+		while self.pos < self.line.len() && matches!(self.line[self.pos], ' ' | '\t') {
+			self.pos += 1;
+		}
+	}
+
+	/// Advances past ASCII whitespace, which GNU sed skips between commands;
+	/// it reads any other character, such as a no-break space, as a command.
+	pub fn eat_ascii_spaces(&mut self) {
+		while self.pos < self.line.len()
+			&& matches!(self.line[self.pos], ' ' | '\t' | '\x0b' | '\x0c' | '\r')
+		{
+			self.pos += 1;
+		}
+	}
+
 	/// Return current position
 	pub fn get_pos(&self) -> usize {
 		self.pos
@@ -10438,6 +10468,8 @@ pub struct ScriptLineProvider {
 	line_start:  usize,
 	/// Bytes of the current line, including its newline.
 	line_len:    usize,
+	/// Whether the current line ended with a newline.
+	line_terminated: bool,
 }
 
 /// Encapsulation of the script line provider's state
@@ -10474,12 +10506,18 @@ impl ScriptLineProvider {
 			origin: ScriptOrigin::default(),
 			line_start: 0,
 			line_len: 0,
+			line_terminated: false,
 		}
 	}
 
 	/// Returns GNU's origin of the current script line.
 	pub fn origin(&self) -> &ScriptOrigin {
 		&self.origin
+	}
+
+	/// Returns whether the current line ended with a newline.
+	pub fn line_terminated(&self) -> bool {
+		self.line_terminated
 	}
 
 	/// Returns GNU's `char` count at `line`: the expression bytes read,
@@ -10524,7 +10562,8 @@ impl ScriptLineProvider {
 							*file_line = *line_number;
 						}
 						// Remove trailing newline
-						if line.ends_with('\n') {
+						self.line_terminated = line.ends_with('\n');
+						if self.line_terminated {
 							line.pop();
 						}
 						return Ok(Some(line));
@@ -10550,6 +10589,7 @@ impl ScriptLineProvider {
 
 		self.line_start = 0;
 		self.line_len = 0;
+		self.line_terminated = false;
 		match &self.sources[next_index] {
 			ScriptValue::StringVal(s) => {
 				self.expressions += 1;
@@ -11476,6 +11516,75 @@ mod tests {
 				capture.err()
 			);
 		}
+	}
+
+	#[test]
+	fn labels_and_blanks_answer_as_gnu() {
+		// GNU sed 4.9 ends a label at a blank (space or tab), `;`, `}` or `#`,
+		// keeps any other character in it, and reads the next command after it.
+		// Only a blank may come before the `#` of a comment after a command, an
+		// `s` flag or a number: a vertical tab there is junk. A CR right before
+		// the newline still ends an `s` command's flags (a CRLF script).
+		for (args, stdin, expected) in [
+			(&["-n", "-e", ":a+b", "-e", "s/a/X/;ta+b;p"][..], "a\nb\n", "X\nb\n"),
+			(&["-n", "bL\x0bR; :L\x0bR; p"], "a\n", "a\n"),
+			(&["-n", "tx p;:x"], "a\n", "a\n"),
+			// After a label, as between any commands, a vertical tab is skipped.
+			(&["ba \x0bp;:a"], "a\n", "a\n"),
+			(&["-n", "p\t#c"], "a\n", "a\n"),
+			(&["s/a/X/g\r\np"], "a\nb\n", "X\nX\nb\nb\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
+			assert_eq!((code, capture.out().as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+		// GNU sed 4.9 refuses each of these, exit 1: a vertical tab after a
+		// command, an `s` flag, a number or an address, and a CR that no newline
+		// follows after the flags. Between commands GNU skips only ASCII
+		// whitespace, and after an address, after `!` and before the flags of an
+		// address only a blank, so a no-break space or a vertical tab there is an
+		// unknown command, also after a label.
+		for script in [
+			"p\x0b#c",
+			"s/a/X/p\x0b#c",
+			"l\x0b1",
+			"1\x0bp",
+			"s/a/X/\r",
+			"s/a/X/\r;p",
+			"ba \u{a0}p;:a",
+			"ba 1\x0bp;:a",
+			"ba !\x0bp;:a",
+			"ba /x/\x0bIp;:a",
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&["-n", script], "a\n", "/");
+			assert_eq!((code, capture.out().as_str()), (1, ""), "{script:?}: {}", capture.err());
+		}
+	}
+
+	#[test]
+	fn a_label_ends_at_its_first_nul() {
+		// GNU sed 4.9 reads a label in a script file up to its usual end, but
+		// keeps only what comes before a NUL in it: `b x\0tail` jumps to `:x`,
+		// and `:x\0tail` defines `x`.
+		let dir = tempfile::tempdir().unwrap();
+		let script = dir.path().join("s.sed");
+		for (args, text, expected) in [
+			(&["-f", "s.sed"][..], &b"b x\0tail\n:x\np\n"[..], "a\na\n"),
+			(&["-f", "s.sed"], b"b x\n:x\0tail\np\n", "a\na\n"),
+			// The label still ends at `;`, so `p` is the next command.
+			(&["-n", "-f", "s.sed"], b"t x\0y;p\n:x\np\n", "a\na\n"),
+			// A label that starts with a NUL is empty: `b` jumps to the end.
+			(&["-n", "-f", "s.sed"], b"b \0x\np\n", ""),
+		] {
+			std::fs::write(&script, text).unwrap();
+			let (code, capture) = crate::host::run_util::<Sed>(args, "a\n", dir.path());
+			let text = String::from_utf8_lossy(text);
+			assert_eq!((code, capture.out().as_str()), (0, expected), "{text:?}: {}", capture.err());
+		}
+		// So is the label of a `:` that starts with a NUL, which GNU refuses.
+		std::fs::write(&script, b":\0x\np\n").unwrap();
+		let (code, capture) = crate::host::run_util::<Sed>(&["-n", "-f", "s.sed"], "a\n", dir.path());
+		assert_eq!((code, capture.out().as_str()), (1, ""), "{}", capture.err());
+		assert!(capture.err().contains("\":\" lacks a label"), "{}", capture.err());
 	}
 
 	#[test]
