@@ -5,7 +5,7 @@
 //! implements BRE syntax. This module converts a BRE into the ERE-compatible
 //! form those engines accept, so the dialect is defined in exactly one place.
 
-#[cfg(feature = "util.grep")]
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
 use std::fmt::Write as _;
 
 /// Whether the target engine supports back-references.
