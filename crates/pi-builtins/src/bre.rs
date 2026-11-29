@@ -2463,6 +2463,16 @@ mod tests {
 			// line to start with y, GNU grep selects no line `{,2}y`.
 			(&[b"-cE", br"\B\`\`{,2}{,2}y"], b"{,2}y\n", NONE, &["C"]),
 			(&[b"-nE", br"\`{,2}{,2}y"], b"y\nxy\n{,2}y\n", (0, b"1:y\n2:xy\n3:{,2}y\n"), BOTH),
+			// An anchor between the escape and the interval is the one the
+			// interval repeats. Where GNU grep reads the anchor repeated alone,
+			// the escape is an anchor before it and y must start the line;
+			// where it checks the text reading too, as in C.UTF-8 for `\B`, no
+			// line matches both.
+			(&[b"-cE", br"\`\B{,2}y"], b"{,2}y\n", NONE, BOTH),
+			(&[b"-n", br"x*\`\B\{,2\}y"], b"y\n{,2}y\nxy\n", (0, b"1:y\n"), &["C"]),
+			(&[b"-n", br"x*\`\B\{,2\}y"], b"y\n{,2}y\nxy\n", (1, b""), &["C.UTF-8"]),
+			(&[b"-nE", br"x*\`\B{,2}y"], b"y\n{,2}y\nxy\n", (0, b"1:y\n"), &["C"]),
+			(&[b"-nE", br"x*\`\B{,2}y"], b"y\n{,2}y\nxy\n", (1, b""), &["C.UTF-8"]),
 		];
 		let mut differ = Vec::new();
 		for &(args, stdin, (code, out), locales) in rows {
