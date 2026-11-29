@@ -935,12 +935,7 @@ fn name_back_references(pattern: &str) -> Named {
 			None => written.push(c),
 		}
 	}
-	// Only an interval can hold such a group.
-	if written.contains('{') {
-		IntervalReading::apply(written, named)
-	} else {
-		Named { pattern: written, first: None, loops: Vec::new() }
-	}
+	IntervalReading::apply(written, named)
 }
 
 /// How GNU grep 3.11 reads a back-reference to a group under an interval
@@ -962,6 +957,12 @@ fn name_back_references(pattern: &str) -> Named {
 /// - Where the operand can be empty or vary in length otherwise (`a*`, `a+`,
 ///   `a*b`, an empty group), a back-reference to a group in it matches
 ///   nothing, and is written as an expression that matches nothing.
+/// - Where a loop (a repetition with no most of an operand that can be empty,
+///   as `\(a*\)*` or `\(a\?\)*`) sits inside a group or another repetition,
+///   GNU grep matches only text the loop's turns do not leave empty, which
+///   a search cannot tell: a back-reference to any group of the outermost one
+///   is written as an expression that matches nothing (`\(\(a*\)*\)*\1b`
+///   matches nothing on `b`). A loop that is not inside one reads plain.
 struct IntervalReading {
 	/// The groups a back-reference names: bit `n` for group `n`.
 	named: u16,
@@ -997,6 +998,11 @@ struct IntervalReading {
 	possessive: Vec<(ast::Span, String)>,
 	/// Each interval an empty alternative or a `?` was cut from.
 	cores: Vec<Core>,
+	/// How many groups and repetitions enclose the part being read.
+	depth: usize,
+	/// Whether a loop inside a group or repetition was met since the outermost
+	/// of them began.
+	nested_loop: bool,
 }
 
 /// An interval that [`IntervalReading`] cut an empty alternative or a `?` from.
@@ -1032,6 +1038,8 @@ impl IntervalReading {
 			before: Vec::new(),
 			possessive: Vec::new(),
 			cores: Vec::new(),
+			depth: 0,
+			nested_loop: false,
 		};
 		reading.walk(&tree);
 		let first = reading.first(&tree);
@@ -1201,23 +1209,48 @@ impl IntervalReading {
 			Some(self.groups)
 		};
 		self.before = before;
+		let outermost = self.depth == 0;
+		self.depth += 1;
 		let mut named = self.walk(&group.ast);
+		self.depth -= 1;
 		if let Some(number) = number.filter(|&number| number <= 9 && self.named & (1 << number) != 0)
 		{
 			named |= 1 << number;
 			self.named_groups.push(group.span);
 		}
+		self.end_nesting(outermost, named);
 		named
 	}
 
 	fn repetition(&mut self, repetition: &ast::Repetition, before: &[ast::Span]) -> u16 {
 		let groups = self.groups;
+		let outermost = self.depth == 0;
+		let nested_loop = self.depth > 0 && is_loop(&repetition.ast, &repetition.op.kind);
+		self.depth += 1;
 		let named = self.walk(&repetition.ast);
+		self.depth -= 1;
 		if named != 0 && is_optional(&repetition.op.kind) {
 			self.enclosing.push(repetition.span);
 		}
+		self.nested_loop |= nested_loop;
+		self.interval(repetition, named, before, groups);
+		self.end_nesting(outermost, named);
+		named
+	}
+
+	/// Where the group or repetition that ends is the outermost one and held a
+	/// loop inside another, its groups' back-references match nothing.
+	fn end_nesting(&mut self, outermost: bool, named: u16) {
+		if outermost && std::mem::take(&mut self.nested_loop) {
+			self.silent |= named;
+		}
+	}
+
+	/// Reads `repetition`, whose operand holds the groups `named`, as an
+	/// interval.
+	fn interval(&mut self, repetition: &ast::Repetition, named: u16, before: &[ast::Span], groups: usize) {
 		let ast::RepetitionKind::Range(_) = repetition.op.kind else {
-			return named;
+			return;
 		};
 		let (least, most) = repetition_counts(&repetition.op.kind);
 		if named != 0
@@ -1231,7 +1264,7 @@ impl IntervalReading {
 		}
 		let copies = if least > 0 { least } else { most.unwrap_or(1) };
 		if named == 0 || copies < 2 {
-			return named;
+			return;
 		}
 		// Where a repetition with no most stands just before the interval, and can
 		// match what the interval's group starts with, GNU grep does not give back
@@ -1266,16 +1299,15 @@ impl IntervalReading {
 				},
 				Cut::Silent => {
 					self.silent |= named;
-					return named;
+					return;
 				},
 				// The interval is left unread.
-				Cut::Plain => return named,
+				Cut::Plain => return,
 			}
 		}
 		if least == 0 {
 			self.rewrites.push((repetition.op.span, copies));
 		}
-		named
 	}
 }
 
@@ -1383,6 +1415,13 @@ fn leading_bytes(text: &str, syntax: syntax::Config) -> Option<[bool; 256]> {
 /// wrote it.
 fn is_back_reference(group: &ast::Group) -> bool {
 	matches!(&group.kind, ast::GroupKind::CaptureName { name, .. } if name.name.starts_with(BACKREF_GROUP))
+}
+
+/// Whether a repetition of `operand` by `kind` is a loop: it has no most, and
+/// its operand can be empty and is not always empty.
+fn is_loop(operand: &Ast, kind: &ast::RepetitionKind) -> bool {
+	let (narrowest, widest) = width(operand);
+	repetition_counts(kind).1.is_none() && narrowest == 0 && widest != Some(0)
 }
 
 /// The least and the most (`None` for no most) times a repetition repeats.
@@ -7911,6 +7950,49 @@ mod tests {
 			(&[b"-zc", br"\(a[^x]b\)\1"], b"a\nba\nb\x00", (0, b"1\n")),
 			// Without `-z` a line holds no newline.
 			(&[b"-c", br"\(a.b\)\1"], b"axbaxb\n", (0, b"1\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin, "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			let line = stdin.escape_ascii();
+			assert_eq!((code, out.as_slice()), expected, "grep {shown:?} on {line}: {err}");
+		}
+	}
+
+	/// A loop that can match the empty text (`\(a*\)*`, `\(a\?\)*`, `\(a\|\)*`)
+	/// inside a group or another repetition matches only text its turns do not
+	/// leave empty in GNU grep 3.11, so `\(\(a*\)*\)*\1b` counts `0` on `b`
+	/// and on `bb`, and the back-references to the groups of the outermost
+	/// group or repetition match nothing here. A single loop, one whose
+	/// operand cannot be empty, or one under a count (`\{2\}`, `\?`) reads the
+	/// plain way. Failure mode: the back-reference matched the empty text of
+	/// the group, so `b` matched. Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_into_nested_loops_matches_nothing_as_gnu_does() {
+		for (args, stdin, expected) in [
+			(&[&b"-c"[..], br"\(\(a*\)*\)*\1b"][..], &b"b\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(\(a*\)*\)*\1b"], b"bb\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)*\)*\1b"], b"ba\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)*\)*\1b"], b"xb\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)*\)\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)*\)\1b"], b"ab\n", (1, b"0\n")),
+			(&[b"-cE", br"((a*)*)*\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\?\)*\)*\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\?\)*\)\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\|\)*\)*\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)\+\)*\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)\{1,\}\)*\1b"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*b*\)*\)*\1c"], b"c\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)*\)*\2b"], b"b\n", (1, b"0\n")),
+			// One loop, an operand that cannot be empty, or a count: plain.
+			(&[b"-c", br"\(a*\)*\1b"], b"b\n", (0, b"1\n")),
+			(&[b"-c", br"\(a*\)*\1b"], b"ab\n", (0, b"1\n")),
+			(&[b"-cE", br"(a*)*\1b"], b"b\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)*\)*\1b"], b"b\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\+\)*\)*\1b"], b"b\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a*\)\)*\1b"], b"b\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a*\)\{2\}\)*\1b"], b"b\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a*\)\?\)*\1b"], b"b\n", (0, b"1\n")),
 		] {
 			let (code, out, err) = run_bytes(args, stdin, "C.UTF-8").await;
 			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
