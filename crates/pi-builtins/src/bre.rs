@@ -1122,14 +1122,16 @@ pub(crate) fn grep_escape_interval(patterns: &[String], utf8: bool, word: bool) 
 /// Rewrites `pattern`, in the `regex` crate's syntax (a translation of this
 /// module, an ERE, or an escaped `-F` string), so that the engines' folding
 /// of case (`grep -i`, sed's `I`) reads it as glibc's does in a UTF-8 locale,
-/// where `fold` says the pattern folds case in one. glibc compares a range
-/// with the upper case of its ends there: `[a-Z]` runs from `A` to `Z`, and
-/// `[A-z]` holds no `_`. The upper case of `ı` is `I` there, so `ı` is a
-/// case of `I` and `i`, which Unicode's simple case folding keeps apart: a
-/// list that holds one of them, as a member, in a range or in a class, holds
-/// all three. A pattern with a bracket expression this reading does not
-/// follow (one no `]` closes, or one holding a nested set, a collating
-/// element, a set operation or an escape such as `\d`) is left as it is.
+/// where `fold` says the pattern folds case in one. There a range holds the
+/// characters whose upper case is in the range of its ends' upper case (see
+/// [`upper_range_holds`]): `[a-Z]` runs from `A` to `Z`, `[A-z]` holds no
+/// `_`, and `[u-~]` holds `_` and not `a`. The upper case of `ı` is `I`
+/// there, so `ı` is a case of `I` and `i`, which Unicode's simple case
+/// folding keeps apart: a list that holds one of them, as a member, in a
+/// range or in a class, holds all three. A pattern with a bracket expression
+/// this reading does not follow (one no `]` closes, or one holding a nested
+/// set, a collating element, a set operation or an escape such as `\d`) is
+/// left as it is.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 pub(crate) fn case_as_glibc(
 	pattern: std::borrow::Cow<'_, str>,
@@ -1239,8 +1241,9 @@ const CASES_OF_I: &str = "Ii\u{131}";
 #[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed reads a byte locale's ranges"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ranges {
-	/// With its ends in upper case, and a list that holds a case of `I`
-	/// holding them all, as [`case_as_glibc`] reads it.
+	/// With its ends in upper case (see [`upper_range_holds`]), and a list
+	/// that holds a case of `I` holding them all, as [`case_as_glibc`] reads
+	/// it.
 	Utf8,
 	/// With its ends in upper case, as [`case_as_glibc_bytes`] finds matches.
 	Upper,
@@ -1334,9 +1337,10 @@ fn push_bracket_as_glibc(
 		} else {
 			(low, high)
 		};
-		if ranges != Ranges::Utf8 && ascii && upper_low.0 <= upper_high.0 {
+		if ascii && upper_low.0 <= upper_high.0 {
 			differs |= ranges == Ranges::Upper && holds_otherwise_as_written(low.0, high.0);
-			if ranges == Ranges::Upper {
+			holds_i |= (upper_low.0..=upper_high.0).contains(&'I');
+			if ranges != Ranges::AsWritten {
 				push_upper_range(written, low.0, high.0);
 			} else if low.0 <= high.0 {
 				push_class_range(written, low.0, high.0);
