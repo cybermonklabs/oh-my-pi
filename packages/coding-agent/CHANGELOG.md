@@ -20,11 +20,14 @@
 - `ask` can put rapid-fire yes/no questions as a `<booldeck>` deck of `<card>`s with pictures, SVG or Mermaid diagrams: swipe right for yes, left for no, up to skip, with undo. Tern lets you throw cards with the pointer; the terminal draws them as 3D ASCII cards that tilt, fly off and settle, decided with ←/→/↑. Answers arrive as `true`/`false` per card.
 - `ask` forms draw `<pre class="mermaid">` diagrams, and the terminal now draws `<img>` pictures instead of naming them.
 - `tui.codeFrame` (Appearance → Display → Frame Code Blocks, off by default) draws code blocks between dashed hairlines, the top one carrying the language, instead of ``` rows; terminal only ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
+- Indexed session storage backends can implement `writeFullStream` to receive session rewrites as a stream instead of one transcript-sized string ([#20735](https://github.com/can1357/oh-my-pi/pull/20735) by [@sjawhar](https://github.com/sjawhar))
+- Indexed session storage backends can implement `appendBatch` to store queued transcript lines in one write ([#20735](https://github.com/can1357/oh-my-pi/pull/20735) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 
 - **Sessions:** Recovered retries, compaction stamps and elide passes append a small record instead of rewriting the whole session file, so they stay fast on long sessions; when an entry they change has a line of 4 MiB or more, the file is still rewritten, so a collab guest can fetch that entry. The session picker's preview can still show a prompt's original text when the record lies between the file's head and tail windows ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 - Long compacted sessions spend less time in prune and shake between turns ([#20714](https://github.com/can1357/oh-my-pi/pull/20714) by [@sjawhar](https://github.com/sjawhar))
+- On SQL, Redis and SDK indexed session storage, a turn pauses before its next model request or tool result while its store has more than 64 MiB of transcript appends queued; custom session storages can opt in with `waitForAppendAdmission` ([#20735](https://github.com/can1357/oh-my-pi/pull/20735) by [@sjawhar](https://github.com/sjawhar))
 - The agent no longer declines work beyond the literal ask as speculative or out of scope, and removes old aliases and shims only when replacing or renaming existing code; it still avoids defensive code for states that cannot occur.
 - `/resume` shows compact results with size, age, and highlighted matching passages. Tab keeps your search and groups sessions under their folders from the first results.
 - Before finishing a change, the agent now runs each edge case the request names, and may add tests for them, instead of stopping at a single cheapest check.
