@@ -7124,18 +7124,18 @@ mod tests {
 		}
 	}
 
-	/// A search that holds a back-reference keeps what it explored within a
-	/// bound of memory, and a line that would take more ends the search, exit
-	/// 2, with a message that names back-references: `\(a*\)*\1[^a]` on 4,000
-	/// `a` would take gigabytes, as `\(a*\)*\1b` on `x`, 4,000 `a` and `c` did
-	/// before a line without a `b` was left out of the search. Nothing is
-	/// required of a match where its only text is a class of nearly every
+	/// A search that holds a back-reference keeps what one start explores within
+	/// a bound of memory, and a start that would take more ends the search,
+	/// exit 2, with a message that names back-references: `\(a*\)*\1[^a]` on
+	/// 4,000 `a` would take gigabytes, as `\(a*\)*\1b` on `x`, 4,000 `a` and
+	/// `c` did before a line without a `b` was left out of the search. Nothing
+	/// is required of a match where its only text is a class of nearly every
 	/// character, where the repetition of the text may not turn (`b\?`), or
 	/// where an alternative holds none. A line within the bound is searched,
-	/// and so is a file of many such lines, each from an empty memo, and a
-	/// line of 400,000 starts that each enter a union and find nothing, whose
-	/// memo is dropped from one start to the next. Failure mode: the memory
-	/// grew with the line until a pod that ran other work gave out.
+	/// and so is a file of many such lines, each from an empty memo, and a line
+	/// of 400,000 starts that each enter a union and find nothing, whose memo
+	/// is dropped from one start to the next. Failure mode: the memory grew
+	/// with the line until a pod that ran other work gave out.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_back_reference_search_that_would_outgrow_its_memory_ends_with_an_error() {
@@ -7182,6 +7182,38 @@ mod tests {
 				stdin.len()
 			);
 		}
+	}
+
+	/// The starts of one line do not add up to the bound of memory: a line of
+	/// 400 starts that each find nothing after 5,000 unions, 2 MB in all
+	/// (`\(a\)x*\1[^ax]` on 400 of `a` and 5,000 `x`), is counted `0` as GNU
+	/// grep 3.11 counts it, and with `-v` selected, alone and in a file of
+	/// three such lines of 250 starts. A file of 300 lines of 100 `a` for
+	/// `\(a*\)*\1[^a]`, each of which leaves a memo that no other line meets
+	/// and none of which holds a match, is counted `0` (GNU grep takes 0.3 s
+	/// a line).
+	/// Failure mode: the memo was kept from one start to the next once a start
+	/// left 4,096 configurations, so that the starts of a line added up to the
+	/// bound and the line ended with the error, exit 2.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_starts_of_a_back_reference_search_do_not_add_up_to_its_bound() {
+		let line = |count: usize| format!("{}\n", format!("a{}", "x".repeat(5000)).repeat(count));
+		let mut failed = Vec::new();
+		for (args, stdin, expected) in [
+			(&[&b"-c"[..], br"\(a\)x*\1[^ax]"][..], line(400), (1, "0\n")),
+			(&[b"-vc", br"\(a\)x*\1[^ax]"], line(400), (0, "1\n")),
+			(&[b"-c", br"\(a\)x*\1[^ax]"], line(250).repeat(3), (1, "0\n")),
+			(&[b"-c", br"\(a*\)*\1[^a]"], format!("{}\n", "a".repeat(100)).repeat(300), (1, "0\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
+			if (code, out.as_slice()) != (expected.0, expected.1.as_bytes()) {
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let out = String::from_utf8_lossy(&out);
+				failed.push(format!("grep {shown:?} on {} bytes: exit {code} {out:?}: {err}", stdin.len()));
+			}
+		}
+		assert!(failed.is_empty(), "{}", failed.join("\n"));
 	}
 
 	/// A line that lacks a text every match of a back-reference pattern holds
@@ -7252,11 +7284,11 @@ mod tests {
 
 	/// The texts a back-reference search requires of a line are texts every
 	/// match holds: for each pattern below, in a UTF-8 locale, with `-i` in the
-	/// C locale and with `-x`, every line of up to five characters of a small
-	/// alphabet (with an upper case letter, for `-i`) gives the same match
-	/// whether the search leaves out the lines that lack a required text or
-	/// searches them all. Failure mode: a required text that some match does
-	/// not hold left out a line that has one.
+	/// C locale, with `-x`, and with `-i` in a UTF-8 locale, every line of up to
+	/// five characters of a small alphabet (with an upper case letter, for
+	/// `-i`) gives the same match whether the search leaves out the lines that
+	/// lack a required text or searches them all. Failure mode: a required text
+	/// that some match does not hold left out a line that has one.
 	#[test]
 	fn the_texts_a_back_reference_search_requires_never_leave_out_a_line_with_a_match() {
 		let mut lines: Vec<Vec<u8>> = vec![Vec::new()];
@@ -7296,8 +7328,15 @@ mod tests {
 			r"^(a)\1b$",
 			r"(a)\1\bb",
 			r"((a)|b)c\1",
+			r"(a)\1(?:bc*c|cb*b)",
+			r"(a)\1[ab][ab][ab][ab][ab]c",
 		] {
-			for (ignore_case, line_regexp, utf8) in [(false, false, true), (true, false, false), (false, true, true)] {
+			for (ignore_case, line_regexp, utf8) in [
+				(false, false, true),
+				(true, false, false),
+				(false, true, true),
+				(true, false, true),
+			] {
 				let written = name_back_references(pattern);
 				let with = Backrefs::new(&[written], false, line_regexp, ignore_case, utf8, false)
 					.expect("a pattern with back-references to groups it holds");
