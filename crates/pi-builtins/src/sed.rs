@@ -11823,6 +11823,38 @@ mod tests {
 		assert!(failed.is_empty(), "{failed:#?}");
 	}
 
+	/// GNU sed 4.9 ends the first line of the pattern space, for `P` and `D`,
+	/// at the record separator: under -z the first NUL, so a newline inside a
+	/// record ends nothing. `$!N;P;D` is a loop over the records two at a time.
+	/// The rows without -z, and `P` of records without a newline, were right
+	/// and stay so. Regressed: both ended the line at the first newline.
+	#[test]
+	fn p_and_d_end_a_line_at_the_nul_under_z() {
+		let mut failed = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			for (args, stdin, expected) in [
+				(&["-nz", "P"][..], &b"a\nb\0c\nd\0"[..], &b"a\nb\0c\nd\0"[..]),
+				(&["-nz", "P"], b"a\nb\0c", b"a\nb\0c"),
+				(&["-nz", "N;P"], b"a\0b\0c\0", b"a\0"),
+				(&["-z", "$!N;P;D"], b"a\nb\0c\nd\0", b"a\nb\0c\nd\0"),
+				(&["-z", "$!N;P;D"], b"a\nb\0c", b"a\nb\0c"),
+				// Guards: right at the commit before the fix.
+				(&["-nz", "P"], b"a\0b\0", b"a\0b\0"),
+				(&["-n", "N;P"], b"a\nb\n", b"a\n"),
+				(&["$!N;P;D"], b"a\nb\nc\n", b"a\nb\nc\n"),
+			] {
+				let (mut host, capture) = Host::for_test("sed", stdin.to_vec(), "/");
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(args) }.run(&mut host);
+				let out = capture.stdout();
+				if status != 0 || out != expected {
+					failed.push(format!("{locale} {args:?} on {stdin:?}: {status}, {out:?} for {expected:?}"));
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
 	#[test]
 	fn builtin_edits_relative_path_in_place() {
 		let dir = tempfile::tempdir().unwrap();
