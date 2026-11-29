@@ -144,6 +144,16 @@ export interface AgentOptions {
 	convertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 
 	/**
+	 * The text a request to `model` carries in place of each image block, or
+	 * `undefined` when it carries the images. Give it the image policy
+	 * {@link convertToLlm} applies, so {@link Agent.tokenizer} counts each
+	 * image as the request sends it; read on every `tokenizer` access, so a
+	 * model switch or a setting change applies at once. Default: images are
+	 * charged at their pixel size.
+	 */
+	imagePlaceholder?: (model: Model) => string | undefined;
+
+	/**
 	 * Optional transform applied to context before convertToLlm.
 	 * Use for context pruning, injecting external context, etc.
 	 */
@@ -520,8 +530,12 @@ export class Agent {
 		next: number;
 		additional: readonly AgentMessage[];
 	}>();
-	/** Messages {@link withdrawUndeliveredQueuedMessages} took back, keyed to the run that must not record them. */
-	#withdrawnMessages = new WeakMap<AgentMessage, AbortController>();
+	/**
+	 * Per run, the messages {@link withdrawUndeliveredQueuedMessages} took back that it must not record. Keyed
+	 * by the run, not the message: a withdrawn message an interrupt records later can live on as a session
+	 * entry, behind a compaction's cut too, and must not keep the aborted run's controller with it.
+	 */
+	#withdrawnMessages = new WeakMap<AbortController, WeakSet<AgentMessage>>();
 	#steeringWaiters = new Set<() => void>();
 	#queuedMessageGrouping?: (previous: AgentMessage, next: AgentMessage) => boolean;
 
@@ -544,6 +558,7 @@ export class Agent {
 	#repetitionPenalty?: number;
 	#serviceTier?: ServiceTier;
 	#serviceTierResolver?: (model: Model) => ServiceTier | undefined;
+	#imagePlaceholder?: (model: Model) => string | undefined;
 	#hideThinkingSummary?: boolean;
 	#maxRetryDelayMs?: number;
 	#getToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
@@ -646,6 +661,7 @@ export class Agent {
 		if (opts.initialState?.messages) this.#state.messages = opts.initialState.messages.slice();
 		if (opts.initialState?.pendingToolCalls)
 			this.#state.pendingToolCalls = new Set(opts.initialState.pendingToolCalls);
+		this.#imagePlaceholder = opts.imagePlaceholder;
 		this.#syncTokenizer(this.#state.model);
 		this.#convertToLlm = opts.convertToLlm || defaultConvertToLlm;
 		this.#transformContext = opts.transformContext;
@@ -1135,16 +1151,20 @@ export class Agent {
 	/**
 	 * Tokenizer for the active model. The instance is replaced whenever the
 	 * active model's encoding, image or thinking-replay pricing, or
-	 * replayed-reasoning reader changes (see {@link setModel}), or its Responses
-	 * session turns cold or warm, so callers must not cache it across model
-	 * switches or requests.
+	 * replayed-reasoning reader changes (see {@link setModel}), its Responses
+	 * session turns cold or warm, or the text its requests carry for images
+	 * ({@link imagePlaceholderFor}) changes, so callers must not cache it
+	 * across model switches or requests.
 	 */
 	get tokenizer(): Tokenizer {
-		// The provider warms or closes a session inside a request, so the replay
-		// state is read here rather than only on model switches.
+		// The provider warms or closes a session inside a request, and the image
+		// placeholder follows host settings, so both are read here rather than
+		// only on model switches.
 		const model = this.#state.model;
 		if (
-			openAIResponsesReplaysNativeHistory(model, this.#providerSessionState) !== this.#tokenizer.nativeHistoryReplay
+			openAIResponsesReplaysNativeHistory(model, this.#providerSessionState) !==
+				this.#tokenizer.nativeHistoryReplay ||
+			(model ? this.imagePlaceholderFor(model) : undefined) !== this.#tokenizer.imagePlaceholder
 		) {
 			this.#syncTokenizer(model);
 		}
@@ -1152,13 +1172,25 @@ export class Agent {
 	}
 
 	/**
+	 * The text this agent's requests to `model` carry in place of each image
+	 * block, or `undefined` when they carry the images
+	 * ({@link AgentOptions.imagePlaceholder}).
+	 */
+	imagePlaceholderFor(model: Model): string | undefined {
+		return this.#imagePlaceholder?.(model);
+	}
+
+	/**
 	 * Swap the tokenizer only when the encoding, image or thinking-replay
-	 * pricing, replayed-reasoning reader or native-history replay state
-	 * actually changes, so the warm
-	 * per-message memo survives same-pricing model switches.
+	 * pricing, replayed-reasoning reader, native-history replay state or image
+	 * placeholder actually changes, so the warm per-message memo survives
+	 * same-pricing model switches.
 	 */
 	#syncTokenizer(model: Model | null | undefined): void {
-		const options = { nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#providerSessionState) };
+		const options = {
+			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#providerSessionState),
+			imagePlaceholder: model ? this.imagePlaceholderFor(model) : undefined,
+		};
 		if (!this.#tokenizer.countsAlike(model, options)) this.#tokenizer = new Tokenizer(model, options);
 	}
 
@@ -1419,7 +1451,13 @@ export class Agent {
 	withdrawUndeliveredQueuedMessages(): { steering: AgentMessage[]; followUp: AgentMessage[] } {
 		const withdrawn: Record<QueuedMessageQueue, AgentMessage[]> = { steering: [], followUp: [] };
 		const suppress = (message: AgentMessage, controller: AbortController | undefined) => {
-			if (controller) this.#withdrawnMessages.set(message, controller);
+			if (!controller) return;
+			let withdrawnFromRun = this.#withdrawnMessages.get(controller);
+			if (!withdrawnFromRun) {
+				withdrawnFromRun = new WeakSet();
+				this.#withdrawnMessages.set(controller, withdrawnFromRun);
+			}
+			withdrawnFromRun.add(message);
 		};
 		for (const { message, controller, additional } of this.#liveSteered) {
 			withdrawn.steering.push(message);
@@ -1601,9 +1639,25 @@ export class Agent {
 	}
 
 	replaceMessages(ms: AgentMessage[]) {
+		const previous = this.#state.messages;
 		// New array assignment is intentional: caller-owned `ms` may be mutated
 		// after handoff; snapshot it so external mutations cannot leak in.
-		this.#state.messages = ms.slice();
+		const next = ms.slice();
+		this.#state.messages = next;
+		// A message the new history drops (a compaction's summarized turns) can
+		// outlive it as a session entry whose body moved to a store; the
+		// tokenizer's memo must not keep its count for the session's life.
+		// The old messages the new history starts with are kept; when they are
+		// all of the old history (an append), nothing was dropped.
+		const shared = Math.min(previous.length, next.length);
+		let prefix = 0;
+		while (prefix < shared && previous[prefix] === next[prefix]) prefix++;
+		if (prefix === previous.length) return;
+		const kept = new Set(next);
+		for (let index = prefix; index < previous.length; index++) {
+			const message = previous[index];
+			if (!kept.has(message)) this.#tokenizer.forget(message);
+		}
 	}
 
 	/** Signal after a queue transition has settled its pending, claim, and
@@ -2408,15 +2462,14 @@ export class Agent {
 			for await (let event of stream) {
 				if (this.#abortController !== loopAbortController) return;
 				// Withdrawn input the loop already holds for this run never reaches the transcript.
-				if (
-					(event.type === "message_start" || event.type === "message_end") &&
-					this.#withdrawnMessages.get(event.message) === loopAbortController
-				) {
-					continue;
-				}
-				if (event.type === "agent_end") {
-					const messages = event.messages.filter(m => this.#withdrawnMessages.get(m) !== loopAbortController);
-					if (messages.length < event.messages.length) event = { ...event, messages };
+				if (event.type === "message_start" || event.type === "message_end") {
+					if (this.#withdrawnMessages.get(loopAbortController)?.has(event.message)) continue;
+				} else if (event.type === "agent_end") {
+					const withdrawn = this.#withdrawnMessages.get(loopAbortController);
+					if (withdrawn) {
+						const messages = event.messages.filter(m => !withdrawn.has(m));
+						if (messages.length < event.messages.length) event = { ...event, messages };
+					}
 				}
 				if (event.type === "turn_start") turnOpen = true;
 				if (event.type === "turn_end") turnOpen = false;

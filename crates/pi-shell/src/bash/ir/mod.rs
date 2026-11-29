@@ -55,7 +55,7 @@
 //! | `Arith` | `ariths` index | [`Op::LITERAL`] or 0 | expand and evaluate arithmetic text; `$?` = 0 when non-zero (an empty text is true) |
 //! | `CondTest` | `conds` index | – | one `[[ ]]` primary (staged: file probes are pollable) |
 //! | `FuncDef` | `funcs` index | – | define a function |
-//! | `TimeStart` | – | – | push the `time` start |
+//! | `TimeStart` | – | – | push the `time` start (bash mode: a `time ( … )`'s pair sits inside the subshell's spawn, around its body, or the body's own lone `( … )`'s) |
 //! | `TimeEnd` | – | `1` for `time -p` | pop the start, print the timing to stderr |
 //! | `Warn` | `strs` index | line | print a parser warning (flag [`Op::SYNTAX`]: a syntax-error detail line; with [`Op::CONTEXT`] then `strs[a+1]`, the offending line: a syntax error bash recovers from) |
 //! | `Abort` | `strs` index | status | print the diagnostic(s) and abandon the script; `node` holds the line; flag [`Op::SYNTAX`]: a syntax error (else `strs[a]` names an unsupported construct), [`Op::CONTEXT`]: `strs[a+1]` is the offending source line |
@@ -95,8 +95,9 @@ use crate::bash::{
 	ids::{AstNodeId, ModeId, UnitId},
 };
 
-/// IR version; part of the frames header.
-pub const IR_VERSION: u32 = 19;
+/// IR version; part of the frames header. Raised with every change to a
+/// serialized IR type.
+pub const IR_VERSION: u32 = 22;
 
 /// Opcodes.
 #[derive(
@@ -297,6 +298,18 @@ pub struct Unit {
 	pub conds:               Vec<CondIr>,
 	/// Function definitions.
 	pub funcs:               Vec<FuncIr>,
+	/// The syntax node ids, sorted, of the commands the real shell may run
+	/// with `exec` and no fork. bash: when this complete command is the last
+	/// of its `-c` string, its one simple command with no redirection
+	/// (`lower::bash_tails`); and the simple command with no redirection that
+	/// ends a `( … )`'s `;`, `&&` or `||` list, which bash runs so in the
+	/// subshell's process while no trap counts (`optimize_subshell_command`,
+	/// `vm::killed::subshell_exec`). zsh's, with `last1` (`lower::zsh_tails`):
+	/// simple commands it runs with `exec` and no fork, and `( … )` subshells
+	/// it runs in place, one in a `for` body only on the loop's last word,
+	/// which the run decides.
+	#[serde(default)]
+	pub tails:               Vec<u32>,
 }
 
 impl Unit {
@@ -371,6 +384,7 @@ impl Unit {
 			ariths: Vec::new(),
 			conds: Vec::new(),
 			funcs: Vec::new(),
+			tails: Vec::new(),
 		}
 	}
 
@@ -633,8 +647,11 @@ pub enum Part {
 		kind:   ComsubForm,
 		/// Inside double quotes.
 		quoted: bool,
-		/// `$( )`: `strs` index of the body's source text, re-parsed with
-		/// the aliases in effect when it runs (outside posix mode).
+		/// `$( )`, `${ ;}`, `${| ;}`: `strs` index of the body's source text,
+		/// re-parsed with the aliases in effect when it runs (outside posix
+		/// mode); bash re-parses it through its reader as it expands it, which
+		/// reports finished jobs (`vm::killed::expanded`). `None` for a
+		/// backquote.
 		text:   Option<u32>,
 	},
 	/// `$((…))`: arithmetic text, expanded then evaluated.
@@ -653,9 +670,13 @@ pub enum Part {
 	},
 	/// `(…)` of a declaration-builtin argument (`declare -a a=(1 2)`).
 	Compound(Vec<ElemIr>),
-	/// A `${…}` bash accepts at parse time and rejects when expanding:
-	/// the whole text, for the `bad substitution` message.
-	BadSubst(BString),
+	/// A `${…}` bash accepts at parse time and rejects when expanding: the
+	/// text its `bad substitution` message names (the word, the inside of
+	/// `"…"`, the operator word or the run-time text being expanded). In a
+	/// keyed array element (`\[key\]=value`), the offset where the value
+	/// starts: an associative array's element names only the value, which
+	/// bash expands as a string of its own.
+	BadSubst(BString, Option<u32>),
 	/// A `$(` bash parses only when it expands the word, and that fails:
 	/// ``command substitution: line N: MSG`` with N the expansion line plus
 	/// `line`.
@@ -718,7 +739,8 @@ impl ParamIr {
 			| OpIr::Trim { .. }
 			| OpIr::Replace { .. }
 			| OpIr::Case { .. }
-			| OpIr::Transform(_) => {
+			| OpIr::Transform(_)
+			| OpIr::BadTransform(..) => {
 				matches!((&self.param, &self.index), (ParamRef::At, None) | (_, Some(SubIr::At)))
 			},
 			OpIr::Length
@@ -766,6 +788,12 @@ pub enum SubIr {
 }
 
 /// `${…}` operator; words are `words` indexes.
+///
+/// `BadTransform(text, value, attrs)` is `${x@…}` with no valid operator
+/// (bash's `parameter_brace_transform`): `text` and `value` say what its
+/// message names (as [`Part::BadSubst`]), `attrs` whether the operator
+/// starts with `a` or `A`. An unset value expands to nothing (bash reads
+/// `a`/`A` even then), a set one is the error.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(missing_docs, reason = "mirrors crate::bash::syntax::ParamOp")]
 pub enum OpIr {
@@ -782,6 +810,7 @@ pub enum OpIr {
 	Replace { mode: ReplaceIr, pat: u32, rep: Option<u32> },
 	Case { mode: CaseIr, all: bool, pat: Option<u32> },
 	Transform(u8),
+	BadTransform(BString, Option<u32>, bool),
 }
 
 /// `${x/…}` selector.
@@ -927,6 +956,15 @@ pub struct StageIr {
 	pub entry:       u32,
 	/// `|&`: stderr joins the pipe to the next stage.
 	pub pipe_stderr: bool,
+	/// A fork of this stage runs the forked child's own EXIT trap when it
+	/// ends (bash's `subshell_exit`); without it the child ends with no
+	/// trap, however its body ends (bash's `sh_exit`). bash runs it for a
+	/// `( … )` subshell (`execute_in_subshell`, `execute_cmd.c:1841`), a
+	/// coprocess, a simple command's own fork, and a `{ …; }` group that is
+	/// either async with no pipe or in a pipe and not async
+	/// (`execute_cmd.c:719-729`); every other forked compound runs no trap.
+	/// Always set in a zsh unit, which runs the trap in every fork.
+	pub exit_trap:   bool,
 }
 
 /// One `[[ ]]` primary.

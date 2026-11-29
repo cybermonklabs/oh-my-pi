@@ -237,7 +237,9 @@ export class SessionHandoff {
 			throw error;
 		} finally {
 			sourceSignal?.removeEventListener("abort", onSourceAbort);
-			this.#handoffAbortController = undefined;
+			if (this.#handoffAbortController === handoffAbortController) {
+				this.#handoffAbortController = undefined;
+			}
 		}
 	}
 }

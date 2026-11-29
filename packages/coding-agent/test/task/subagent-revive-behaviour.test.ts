@@ -395,7 +395,9 @@ describe("a spawn's own limit of 3000 ms through runStructuredSubagent, the sett
 			parentToolCallId: "call-own-limit",
 			keepAlive: true,
 		});
-		if (execution.result.exitCode !== 0) throw new Error(`Spawn of ${id} failed: ${execution.result.error}`);
+		if (execution.result.exitCode !== 0) {
+			throw new Error(`Spawn of ${id} failed: ${execution.result.error ?? execution.result.abortReason}`);
+		}
 		await env.park(id);
 		env.dropWarmReviver(id);
 	}, 60_000);
@@ -815,6 +817,13 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 	const id = "WorkerHomed";
 	const marker = `omp-test-worker-homed-${Bun.randomUUIDv7("hex")}`;
 	const envKeys = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+	/**
+	 * The spawn's runtime limit, which its spec stores and the wake turn after the cold revive ends at. The spawn's own
+	 * run, which builds the session in a fresh worker before its one request, runs under it too: about 1.0-1.6 s on an
+	 * idle machine and over 2 s with the test held to three quarters of one CPU, so 2 s failed under load. It stays
+	 * under the 10 s that {@link expectEndedAtLimit} allows the wake turn.
+	 */
+	const spawnLimitMs = 5_000;
 	const agent: AgentDefinition = {
 		name: "task",
 		description: "worker-homed fixture agent",
@@ -902,7 +911,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		const settings = Settings.isolated({
 			"task.agentIdleTtlMs": 0,
 			"task.completionProbe": false,
-			"task.maxRuntimeMs": 2_000,
+			"task.maxRuntimeMs": spawnLimitMs,
 			"compaction.enabled": false,
 			"retry.enabled": false,
 			"todo.enabled": false,
@@ -943,7 +952,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 			enableMCP: false,
 			taskDepth: 0,
 		});
-		if (result.exitCode !== 0) throw new Error(`Spawn of ${id} failed: ${result.error}`);
+		if (result.exitCode !== 0) throw new Error(`Spawn of ${id} failed: ${result.error ?? result.abortReason}`);
 		const mirror = AgentRegistry.global().get(id)?.session;
 		if (!(mirror instanceof RemoteAgentSession)) throw new Error(`${id} is not homed in a worker`);
 		const homeThread = mirror.home;
@@ -1019,7 +1028,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		expect(turn.started.agentSource).toBe("bundled");
 		expect(turn.started.description).toBe("worker-homed row");
 		expect(turn.started.parentToolCallId).toBe("call-worker-homed");
-		expectEndedAtLimit(turn, 2_000);
+		expectEndedAtLimit(turn, spawnLimitMs);
 	}, 30_000);
 });
 
@@ -1130,6 +1139,76 @@ describe("a chain whose every model is gone after discovery", () => {
 		expect(moveLogged(warn, id, LEAVING_MODEL, SPAWN_MODEL)).toBe(true);
 	}, 30_000);
 });
+
+describe("a named model held to its own list whose model is gone", () => {
+	const id = "HeldModelGone";
+	let env: ReviveEnv | undefined;
+	let failure: unknown;
+
+	beforeAll(async () => {
+		const opened = await openTestProcess({
+			"task.namedModelFallback": false,
+			"retry.fallbackChains": { [LEAVING_MODEL]: [CHAIN_MODEL], default: [CHAIN_MODEL] },
+		});
+		env = opened.env;
+		env.scriptDiscovery();
+		env.addModel("mock-leaving");
+		env.addModel("mock-chain");
+		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: LEAVING_MODEL }));
+		env.removeModel(LEAVING_MODEL);
+		try {
+			await reviveCold(env, id);
+		} catch (error) {
+			failure = error;
+		}
+	}, 60_000);
+
+	afterAll(async () => {
+		await env?.close();
+	}, 30_000);
+
+	it("refuses the cold revive instead of starting on the live parent's model", () => {
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain(`its named model ${LEAVING_MODEL} is no longer available`);
+	}, 30_000);
+});
+
+// The spawn names its model (`SPAWN_MODEL`, no role alias): with task.namedModelFallback off its spawn spec holds
+// it to the `subagent:<id>` role, and a warm and a cold revive of the record build on that role as the spawn did.
+for (const held of [true, false]) {
+	const setting = held ? "with task.namedModelFallback off" : "at the default task.namedModelFallback";
+	const expectedRole = held ? "the subagent's exclusive role" : "no exclusive role";
+	describe(`a named model spawned ${setting}, revived warm and cold`, () => {
+		const warmId = held ? "HeldWarm" : "UnheldWarm";
+		const coldId = held ? "HeldCold" : "UnheldCold";
+		let env: ReviveEnv | undefined;
+		let warm: RevivedSubagent | undefined;
+		let cold: RevivedSubagent | undefined;
+
+		beforeAll(async () => {
+			const opened = await openTestProcess(held ? { "task.namedModelFallback": false } : {});
+			env = opened.env;
+			for (const id of [warmId, coldId]) {
+				await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id));
+			}
+			warm = await env.revive(warmId);
+			cold = await reviveCold(env, coldId);
+		}, 60_000);
+
+		afterAll(async () => {
+			await env?.close();
+		}, 30_000);
+
+		it(`the spawn, the warm revive and the cold revive each build on ${expectedRole}`, () => {
+			if (!env || !warm || !cold) throw new Error("The test process did not start");
+			const role = (id: string) => (held ? `subagent:${id}` : undefined);
+			expect(spawnBuildOptions(env, warmId).exclusiveRetryFallbackRole).toBe(role(warmId));
+			expect(spawnBuildOptions(env, coldId).exclusiveRetryFallbackRole).toBe(role(coldId));
+			expect(warm.build.options.exclusiveRetryFallbackRole).toBe(role(warmId));
+			expect(cold.build.options.exclusiveRetryFallbackRole).toBe(role(coldId));
+		}, 30_000);
+	});
+}
 
 describe("a warm revive whose model left the registry", () => {
 	const id = "WarmModelGone";

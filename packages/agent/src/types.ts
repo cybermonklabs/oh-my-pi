@@ -652,6 +652,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * `tool.execute` all see the revised arguments. Mutating `context.args` in
 	 * place also survives into execution, but a returned `args` object wins.
 	 *
+	 * Return `{ deadlineMs }` to bound the call's execution time; see
+	 * {@link BeforeToolCallResult}.
+	 *
 	 * The hook receives the run's request abort signal and is responsible for
 	 * honoring it. Throwing surfaces as a tool-error result and does not abort the
 	 * rest of the batch.
@@ -755,6 +758,13 @@ export interface ToolCallContext {
 	 * next provider request. Blank values are ignored.
 	 */
 	addAdditionalContext?: (context: string) => void;
+	/**
+	 * Present when the call runs under a deadline (`BeforeToolCallResult.deadlineMs`).
+	 * Stops the deadline's clock while the tool waits on something that is no
+	 * part of its execution, such as a person deciding an approval; the returned
+	 * function starts it again with the time that was left.
+	 */
+	holdDeadline?: () => () => void;
 }
 
 /** A single tool-call content block emitted by an assistant message. */
@@ -982,12 +992,22 @@ export interface SpeculativeToolExecutionConfig {
  * dropped when the call is blocked or skipped, or when its final result is an
  * error (including an approval denial raised by the tool's own gate). Within a
  * call it follows any context the tool reported during execution.
+ *
+ * Set `deadlineMs` (a positive, finite number of milliseconds; any other value is
+ * ignored) to bound the call's execution. The clock starts when the tool starts
+ * executing, not when the call is scheduled, and stops while the tool holds it
+ * ({@link ToolCallContext.holdDeadline}). When it runs out, the loop aborts the
+ * call's signal, stops waiting for the tool even if the tool ignores the signal,
+ * reports one error result for the call, drops whatever the tool returns,
+ * streams or reports as passive context after that (what it reported before
+ * stays), and goes on to the next model request.
  */
 export interface BeforeToolCallResult {
 	block?: boolean;
 	reason?: string;
 	args?: Record<string, unknown>;
 	additionalContext?: string;
+	deadlineMs?: number;
 }
 
 /**

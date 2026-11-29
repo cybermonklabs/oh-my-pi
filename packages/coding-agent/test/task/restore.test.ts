@@ -35,6 +35,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as subSessionsModule from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { TASK_LAUNCH_DISCARDED_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
@@ -497,6 +498,49 @@ describe("restoreSession (omp --restore)", () => {
 		await manager.getJob("Cut")!.promise;
 		await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
 		expect(delivered).toEqual(["Cut"]);
+	});
+
+	it("keeps no subagent transcript it read while a subagent it relaunched still runs", async () => {
+		// If this regresses, every transcript `--restore` read stays in memory for as long as any relaunched
+		// subagent runs: on a session with hundreds of subagents, gigabytes for hours.
+		const { main, mainFile, cwd } = openParent();
+		await main.close();
+		await writeSubagent(mainFile, cwd, "Cut", cutOff);
+		await writeSubagent(mainFile, cwd, "Done", finished);
+		manager = new AsyncJobManager({});
+		manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
+		const { promise: turnEnds, resolve: endTurn } = Promise.withResolvers<SingleResult>();
+		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(() => turnEnds);
+		const collect = subSessionsModule.collectSubSessions;
+		let collected: WeakRef<object> | undefined;
+		const collector = vi.spyOn(subSessionsModule, "collectSubSessions").mockImplementation(async (file, options) => {
+			const subSessions = await collect(file, options);
+			collected = new WeakRef(subSessions);
+			return subSessions;
+		});
+
+		const outcome = await restoreSession({
+			sessionManager: { getSessionFile: () => mainFile, getEntries: () => [], getLeafId: () => null },
+			asyncJobManager: manager,
+			settings: Settings.isolated(),
+			restoreInterruptedTurn: async () => false,
+		} as unknown as AgentSession);
+		expect(outcome.subagents).toEqual(["Cut"]);
+		expect(manager.getJob("Cut")?.status).toBe("running");
+		// The spy's own record of the call's result would hold the transcripts.
+		collector.mockClear();
+		for (let round = 0; round < 5 && collected?.deref() !== undefined; round++) {
+			// A WeakRef keeps its target until the current task ends: let one end, with no timer, before collecting.
+			const { promise: taskEnded, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			await taskEnded;
+			Bun.gc(true);
+		}
+		expect(collected).toBeDefined();
+		expect(collected?.deref()).toBeUndefined();
+
+		endTurn(subagentResult("Cut"));
+		await manager.getJob("Cut")!.promise;
 	});
 
 	it("row 8: relaunches a subagent whose turn ended because its key could not be resolved, even after a normal exit", async () => {

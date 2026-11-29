@@ -2,7 +2,7 @@
  * On a model that keeps its tool declaration across a conversation, a tool taken off the roster stays declared while
  * another tool is on the roster. A request with no tool on the roster declares none at all: the provider re-declares a
  * withdrawn tool only beside an active one. The non-message figure (the status line's anchor, the pre-prompt
- * compaction check, the cut rule's prefix) must then count no withdrawn tool: counted, it starts compaction on tools the
+ * compaction check) must then count no withdrawn tool: counted, it starts compaction on tools the
  * request does not send, and leaves the status line below the usage the provider reported for that request.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
@@ -174,9 +174,13 @@ describe("non-message figure on a session whose roster was emptied on a model th
 			// Precondition: the request declared no tool, and its reply is the newest message.
 			expect(requests.at(-1)?.tools ?? []).toEqual([]);
 			expect(session.messages.at(-1)?.role).toBe("assistant");
+			const reply = session.messages.at(-1);
+			if (!reply) throw new Error("Expected the reply");
 
-			// Nothing was added after the reply, so the context is the 5000 input tokens the provider reported.
-			expect(session.getContextBreakdown({ contextWindow: CONTEXT_WINDOW })?.usedTokens).toBe(5000);
+			// Nothing was added after the reply, so the context is the 5000 input tokens the provider reported and the reply the next request carries on top of them.
+			expect(session.getContextBreakdown({ contextWindow: CONTEXT_WINDOW })?.usedTokens).toBe(
+				5000 + session.agent.tokenizer.countMessage(reply),
+			);
 		});
 	}, 60_000);
 });

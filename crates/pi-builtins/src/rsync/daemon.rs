@@ -615,7 +615,7 @@ mod tests {
 	use super::*;
 	use crate::rsync::{
 		log::LogConfig,
-		transport::{Connection, local_pair},
+		transport::{Connection, local_pair, wait},
 	};
 
 	const PASSWORD: &[u8] = b"s3cr3t pw";
@@ -920,13 +920,48 @@ mod tests {
 		assert_eq!(err.code, RERR_CONTIMEOUT);
 		assert_eq!(err.message.as_deref(), Some("[Receiver] connection timed out -- exiting"));
 		assert_eq!(err.site, Some(("io.c", 173)));
-		// The limit is gone once the handshake returned.
+		// The limit is gone once the handshake returned: the read blocks instead of
+		// failing at its first check of the expired deadline.
+		let (tx, rx) = std::sync::mpsc::channel();
 		let probe = std::thread::spawn(move || {
+			tx.send(wait::Sleeper::current()).unwrap();
 			let mut buf = [0u8; 1];
 			let _ = conn.reader.read(&mut buf);
 		});
-		std::thread::sleep(Duration::from_millis(300));
+		let reader = rx.recv().unwrap();
+		reader.wait_asleep("the read after the handshake to block", Duration::from_millis(300));
 		assert!(!probe.is_finished());
+		drop(server);
+		probe.join().unwrap();
+	}
+
+	/// The connect deadline is cleared when the handshake returns: a read
+	/// after it stays blocked through a window of three times the deadline
+	/// (300 ms, the window this test's predecessor held), measured from the
+	/// moment the read is seen asleep. A limit that lingers and expires
+	/// inside the window ends the read.
+	#[test]
+	fn connect_deadline_is_gone_once_the_handshake_returned() {
+		let fs = pi_vfs::BlockingFs::native();
+		let args = [OsString::from("mod")];
+		let (mut conn, server) = local_pair(Arc::new(AtomicBool::new(false)));
+		let cfg = DaemonConfig {
+			connect_deadline: Some(Instant::now() + Duration::from_millis(100)),
+			..base_cfg(&args, &fs)
+		};
+		let (logger, ..) = test_logger();
+		let err = daemon_handshake(&mut conn, &cfg, &logger).unwrap_err();
+		assert_eq!(err.code, RERR_CONTIMEOUT);
+		let (tx, rx) = std::sync::mpsc::channel();
+		let probe = std::thread::spawn(move || {
+			tx.send(wait::Sleeper::current()).unwrap();
+			let mut buf = [0u8; 1];
+			let _ = conn.reader.read(&mut buf);
+		});
+		let reader = rx.recv().unwrap();
+		reader.wait_asleep("the read after the handshake to block", Duration::from_millis(300));
+		std::thread::sleep(Duration::from_millis(300));
+		assert!(!probe.is_finished(), "the read after the handshake ended: a limit outlived it");
 		drop(server);
 		probe.join().unwrap();
 	}
@@ -1102,19 +1137,43 @@ mod tests {
 		assert_eq!(err.code, 5);
 	}
 
+	/// A cancel while the client waits for the daemon's greeting ends the
+	/// handshake with the signal exit, and promptly: the server half never
+	/// writes, so only the cancel ends the wait.
 	#[test]
 	fn cancellation_during_greeting_maps_to_signal() {
 		let cancel = Arc::new(AtomicBool::new(false));
-		let (mut conn, _server) = local_pair(Arc::clone(&cancel));
+		let (mut conn, mut server) = local_pair(Arc::clone(&cancel));
 		let fs = pi_vfs::BlockingFs::native();
 		let args = [OsString::from("mod")];
 		let flag = Arc::clone(&cancel);
-		std::thread::spawn(move || {
-			std::thread::sleep(Duration::from_millis(100));
+		let handshake = wait::Sleeper::current();
+		let canceller = std::thread::spawn(move || {
+			// Cancel once the greeting is out and the handshake sleeps waiting for
+			// the daemon's.
+			line(&mut BufReader::new(&mut server.reader));
+			handshake.wait_asleep("the handshake to block on the reply", Duration::from_millis(100));
+			let cancelled_at = Instant::now();
 			flag.store(true, Ordering::Relaxed);
+			(cancelled_at, server)
 		});
 		let (logger, ..) = test_logger();
 		let err = daemon_handshake(&mut conn, &base_cfg(&args, &fs), &logger).unwrap_err();
+		let ended = Instant::now();
+		// A client that sent no greeting ends the canceller's read here.
+		drop(conn);
+		let (cancelled_at, _server) = canceller.join().unwrap();
 		assert_eq!(err.code, crate::rsync::exit::RERR_SIGNAL);
+		// Within 10 s of the cancel: the test runner's per-test bound fails a
+		// wait that never ends, not one that ends a minute late. Measured from
+		// the cancel to the handshake's return, idle and beside 64 busy loops,
+		// on gVisor and runc, as root and as uid 1000, each test alone (30
+		// runs per case) and in the whole test binary: at most 3.4 s. 10 s is
+		// more than twice that.
+		let took = ended.saturating_duration_since(cancelled_at);
+		assert!(
+			took < Duration::from_secs(10),
+			"the greeting's wait ended {took:?} after the cancel, past 10 s"
+		);
 	}
 }

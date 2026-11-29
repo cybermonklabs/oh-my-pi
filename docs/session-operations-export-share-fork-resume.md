@@ -384,10 +384,10 @@ The original bare `/fork` uses `AgentSession.fork()`:
 - `entryId` must be a `message` entry (user, assistant, or any other message role); anything else throws `Invalid entry ID for forking`.
 - It throws `SessionBusyError` while `AgentSession.isBusyForSnapshot` is true (a response is streaming, or user bash/eval, compaction, handoff, or retry work is running). The check runs before `session_before_branch`, again after it, and once more after pending bash output and session writes flush. That last check comes before anything of the old session is discarded (pending next-turn messages, async jobs, the auto-learn capture), so a refused fork leaves the session as it was. A prompt admitted during the remaining drain awaits is dropped by the prompt-generation bump at the cut, as for `branch()`. `/btw` branches use the same predicate.
 - When `entryId` sits inside an assistant tool-call batch (the assistant message, or a tool result answering it), the cut extends through the batch's recorded tool results, following the tree from `entryId` and stepping over lone non-message entries between results. A fork therefore never ends on tool calls whose results exist in the source session; calls that never got a result stay as they are.
-- When the resolved message is the newest message of its branch, the cut goes on through the records written after it, each the only child of the entry before it, up to the branch's end: custom entries (the cut rule's wait and refusal, held-change and image-drop records), `model_usage` entries (cache-warm refreshes), labels, title changes and credential pins. A model, thinking-level, service-tier or mode change, a compaction, a hidden message or a split in the tree after the message leaves the cut at the message. The copy then holds what the source records after its newest reply, so it reads the same cache entry with the same figures, whether or not this process had taken those records in.
+- When the resolved message is the newest message of its branch, the cut goes on through the records written after it, each the only child of the entry before it, up to the branch's end: custom entries (held-change and image-drop records), `model_usage` entries (cache-warm refreshes), labels, title changes and credential pins. A model, thinking-level, service-tier or mode change, a compaction, a hidden message or a split in the tree after the message leaves the cut at the message. The copy then holds what the source records after its newest reply, so it reads the same cache entry with the same figures, whether or not this process had taken those records in.
 - The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `session_before_branch` with reason `"fork"` (cancellable; `entryId` is the last entry kept under its own id, not a dropped one as for `branch()`: a label at the cut is re-created under a new id, so `entryId` names the newest entry before it), `SessionManager.createBranchedSession(leafId, { copyArtifacts: true })`, rebuilt agent messages, then `session_branch` with reason `"fork"`.
 - The new file keeps the root-to-entry path including the resolved entry, carries labels for kept entries (re-created after the last kept entry under new ids; an entry written after a label, such as a title, an extension record or a warm refresh's usage, hangs from the label's parent, so the conversation stays whole in this process and in one that resumes the file), keeps the title, and sets `parentSession` to the previous session file. The whole artifact directory is copied in the background (including artifacts only cited by dropped entries), and the new session's artifact manager waits for the copy before allocating ids or resolving `artifact://`, so kept `artifact://N` references still resolve and new artifacts get fresh ids. Unlike the whole-session fork, the provider prompt-cache key is not inherited (same as `branch()`).
-- After the cut, the session follows the copy as on every copy path (`/btw` and the whole-session fork included): a change the prompt withholds records itself there (and a hold this process ended is ended there), the cut rule's wait and refusal this process holds are written into it where the copy lacks them, and each image drop the source recorded on any branch for a conversation the copy holds is written into it.
+- After the cut, the session follows the copy as on every copy path (`/btw` and the whole-session fork included): a change the prompt withholds records itself there (and a hold this process ended is ended there), and each image drop the source recorded on any branch for a conversation the copy holds is written into it.
 - Works in non-persistent mode (in-memory replacement), unlike the whole-session fork.
 - `AgentSession.fork(undefined, { requireIdle: true })` applies the same idle rule to the whole-session fork (before `session_before_switch` and again after the flushes). RPC `fork` passes it for both variants, so both reject with `code: "session_busy"`. Interactive `/fork` does not, so it can still carry a running bash command into the new session.
 
@@ -455,7 +455,7 @@ With an argument:
 2. Else `resolveResumableSession(...)` searches:
    - current scope (`SessionManager.list(cwd, sessionDir)`)
    - global sessions (`SessionManager.listAll()`) only when no explicit `sessionDir` was provided
-3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`. In each scope a session whose id is exactly the value wins over one whose id or file name only starts with it. A value that is a full session id (a lowercase UUID) matches only exactly, in every scope, so it never opens another session whose id extends it.
+3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`. In each scope a session whose id is exactly the value wins over one whose id or file name only starts with it.
 4. When nothing matches, the resolver (`resolveResumeTarget`) looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session (the listing skips it), and takes the copy that continues it (see below). Otherwise resolution fails with `Session "<value>" not found.`
 
 Both forms then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 4. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced.
@@ -480,40 +480,66 @@ replaced under a session that went on in a sibling (see above).
 
 ## CLI `--session-id`
 
-`--session-id <uuid>` starts a new session whose header and file name carry that
-id instead of a generated one, for a launcher that records the id before the
-session starts. The value must be a lowercase UUID (`8-4-4-4-12` hex digits).
+`--session-id <uuid>` resumes the session that holds that id, or starts a new
+session whose header and file name carry it instead of a generated id. A
+launcher records the id before the first launch and runs the same command for
+every later one. The value must be a lowercase UUID (`8-4-4-4-12` hex digits).
 Any other value, or the flag with no value, is a usage error raised while the
 arguments are parsed, so no other session flag acts first.
 
-`createSessionManager()` calls `SessionManager.createWithSessionId()`. It creates
-the session object without touching the terminal's last-session record, claims the
-id's ownership lease for this process, and then asks whether a stored session
-already holds the id, the way `--resume <id>` would find it (`resolveResumeTarget`
-with `exactId`: the same scopes and storage, matched by the exact id rather than a
-prefix, the unlisted-file probe and the `gc --archive` archive included). If another
-live process owns the id, or a stored session holds it, startup fails with
-`Session "<id>" already exists; resume it with --resume <id>.` and exit status 1,
-before any model call. A refused launch writes nothing: no session file, and no
-change to the terminal's record that `--continue` reads. Otherwise the session's
-header is written at once, rather than with its first entry, so a later launch
-under the same id finds it taken, and only then is the terminal's record updated.
+`createSessionManager()` first looks for a stored session that holds the id, as
+`--resume <id>` opens a whole id: exactly that session (`resolveResumableSession`
+with `exactId`, the session storage's scopes, no continuation followed), else a
+file named for the id that no longer reads as a session, through the copy that
+continues it (`resolveResumeTarget` with `exactId`). It opens that session as
+`--resume <id>` does, the moved-directory prompt included, and claims it as an
+explicit resume does (`claimOpenedSession`). Without `OMP_SESSION_EXCLUSIVE=1`, a
+session that was packed and moved to another machine (`omp session pack`) forks
+to a copy under a new id each time it opens, as with `--resume <id>`: every
+launch under the id starts another copy, and the id no longer names the
+conversation that goes on. Under `OMP_SESSION_EXCLUSIVE=1` it opens in place.
+
+When no stored session holds the id, `SessionManager.createWithSessionId()`
+creates the session object without touching the terminal's last-session record,
+claims the id's ownership lease for this process (on SQL storage, the claim the
+database confirms), and asks again whether a stored session holds the id. If one
+does now, the launch resumes it. Otherwise the session's header is written at
+once, rather than with its first entry, so a later launch under the same id finds
+it, and only then is the terminal's record updated.
 
 The header is first published on the condition that its file does not exist yet,
 so a launch that drew the same file name (the same id at the same millisecond)
-fails there with the same message. A store with no ownership lease
-(`session.storage: sql`) still cannot make the held check atomic for two different
-file names: there each launch reads the store again once its own header is
-durable, and withdraws, deleting the header it wrote and failing with the same
-message, when another session is named for the id. At most one of them goes on;
-two that each see the other both fail.
+loses there. A store with no ownership lease (a SQL store built without `claims`)
+still cannot make the held check atomic for two different file names: there each
+launch reads the store again once its own header is durable, and withdraws,
+deleting the header it wrote, when another session is named for the id. At most
+one of them goes on; two that each see the other both lose. A launch that loses
+either way is refused as below: the other launch is creating the session now.
 
-`--session-id` starts a new session, so it is refused beside every other session
-selector: `--resume`/`-r`/`--session`, `--restore`, `--continue`/`-c`, `--fork`,
-`--no-session`, `--from-claude` and `--from-codex`. It is also refused in ACP mode
-(`--mode acp`, `omp acp`), which starts a session for each client request. A
-launcher starts a session with `--session-id <id>` and later resumes it with
-`--resume <id>`.
+Either way the session must be this process's. Before it opens a stored session,
+the launch claims it. While another live omp process owns it (holds its ownership
+lease), a resume would write this process's turns to a new sibling session under
+another id, or, under `OMP_SESSION_EXCLUSIVE=1`, stop at its first write. So the
+launch first waits for a holder that is ending, as an explicit resume does (on
+PostgreSQL and MySQL up to 35 s for its lease row to expire, saying so on stderr;
+on a SQLite file briefly, since its OS lock drops when the holder exits; on file
+storage only under `OMP_SESSION_EXCLUSIVE=1`), and then is refused, before any
+model call, with exit status 1 and
+`Session "<id>" is open in another running omp process. Stop that process, then run this command again to resume it.`
+A refused launch writes nothing: no session file, no change to the other
+process's session, and no change to the terminal's record that `--continue` reads.
+
+On file storage and SQLite files the ownership lease is an OS lock local to one
+machine and one lease directory (`~/.omp/run/session-owners`), so only omp
+processes that share it exclude each other: one user's processes on one machine.
+Processes with separate homes, or in separate containers, that share a session
+directory or a SQLite file each take their own lease, and both write; they need
+PostgreSQL or MySQL, whose lease is a row in the database.
+
+`--session-id` selects its session itself, so it is refused beside every other
+session selector: `--resume`/`-r`/`--session`, `--restore`, `--continue`/`-c`,
+`--fork`, `--no-session`, `--from-claude` and `--from-codex`. It is also refused in
+ACP mode (`--mode acp`, `omp acp`), which starts a session for each client request.
 
 ## CLI `--restore`
 

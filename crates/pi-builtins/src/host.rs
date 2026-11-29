@@ -762,11 +762,20 @@ mod msys {
 
 /// Read the calling process's file-creation mask without changing it.
 ///
-/// Linux and Android use `/proc/self/status` when available. Other Unix
-/// systems (and an unavailable `/proc`) require a forked probe: the fork has
-/// a cost in a large multithreaded host, but only the child changes its mask.
-/// Returns `None` if the probe cannot be created or read. The result is not
-/// cached, since another host component may change the process mask.
+/// Linux and Android use `/proc/self/status` when it has the mask. Where it
+/// has not (gVisor's has no `Umask` line, or `/proc` is not mounted), they
+/// read it with a short-lived child that shares this process's memory and
+/// descriptor table but has a file-creation mask of its own
+/// (`umask_without_fork`): its `umask(2)` changes only that copy, nothing of
+/// the address space or the descriptor table is copied, and `CLONE_VFORK`
+/// suspends this thread until the child has exited, so no other thread sees a
+/// changed mask and no descriptor is held in a child a concurrent spawn could
+/// leak. Other Unix systems, and a Linux that refuses that clone (as a seccomp
+/// filter can), fork a probe instead: the fork copies the address space and
+/// every descriptor of a large multithreaded host into a child that holds them
+/// until it exits, but only the child changes its mask. Returns `None` if no
+/// probe can be made or read. The result is not cached, since another host
+/// component may change the process mask.
 #[cfg(unix)]
 pub fn read_process_umask() -> Option<u32> {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
@@ -781,7 +790,137 @@ pub fn read_process_umask() -> Option<u32> {
 	{
 		return Some(mask);
 	}
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	if let Some(mask) = umask_without_fork() {
+		return Some(mask);
+	}
 	probe_process_umask()
+}
+
+/// The entry the clone child runs: it reads the inherited mask (`umask(0)`
+/// returns the previous value and leaves the child's mask at 0, which dies
+/// with the child) and stores it through the shared pointer, then exits
+/// without returning up the shared stack. Async-signal-safe throughout.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+extern "C" fn clone_read_umask(arg: *mut libc::c_void) -> libc::c_int {
+	// SAFETY: arg is the `&mut u32` the parent passed; the child shares the
+	// parent's address space (CLONE_VM), so the write reaches it. umask is
+	// async-signal-safe and changes only this child's own mask.
+	unsafe {
+		*(arg as *mut u32) = u32::from(libc::umask(0)) & 0o7777;
+		libc::syscall(libc::SYS_exit, 0);
+	}
+	0
+}
+
+/// Read the caller's mask with a child that shares this process's memory and
+/// descriptor table (`CLONE_VM | CLONE_FILES`) but has a file-creation mask of
+/// its own, and that this thread waits out (`CLONE_VFORK`). The child copies
+/// neither the address space nor the descriptor table, so it holds no copy of
+/// any descriptor and leaves no window a concurrent spawn could catch. `None`
+/// when the stack cannot be mapped or the clone is refused (a seccomp filter).
+///
+/// Every signal, glibc's internal 32 and 33 included, is blocked for the
+/// calling thread across the clone and the wait, and the thread's mask is put
+/// back exactly afterwards. The child shares this process's handlers and,
+/// under `CLONE_VM`, its memory: a signal that reached the child would run a
+/// handler of this process on the child's small stack, against the calling
+/// thread's thread-local state. glibc's `spawni.c` and musl's
+/// `posix_spawn.c` block every signal across the same clone for the same
+/// reason. The child inherits the blocked mask and never unblocks it, so
+/// nothing is delivered to it; a signal sent meanwhile stays pending for this
+/// thread and arrives once the mask is back.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn umask_without_fork() -> Option<u32> {
+	const STACK: usize = 64 << 10;
+	// SAFETY: a fresh anonymous mapping for the child's stack; its size and
+	// flags are constants and the result is checked against MAP_FAILED.
+	let stack = unsafe {
+		libc::mmap(
+			std::ptr::null_mut(),
+			STACK,
+			libc::PROT_READ | libc::PROT_WRITE,
+			libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_STACK,
+			-1,
+			0,
+		)
+	};
+	if stack == libc::MAP_FAILED {
+		return None;
+	}
+	let mut mask = u32::MAX;
+	let flags = libc::CLONE_VM | libc::CLONE_FILES | libc::CLONE_VFORK | libc::SIGCHLD;
+	let blocked = block_every_signal();
+	// SAFETY: the child runs clone_read_umask on the top of the mapping above,
+	// reads the mask through &mut mask (shared by CLONE_VM) and exits without
+	// returning; CLONE_VFORK suspends this thread until it has, so mask is set
+	// and the stack is unused before either is touched again.
+	let pid = unsafe {
+		libc::clone(
+			clone_read_umask,
+			(stack as *mut u8).add(STACK).cast(),
+			flags,
+			(&raw mut mask).cast(),
+		)
+	};
+	if pid > 0 {
+		loop {
+			// SAFETY: pid is this thread's child; a null status discards it.
+			if unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } >= 0 {
+				break;
+			}
+			if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+				break;
+			}
+		}
+	}
+	restore_signal_mask(blocked);
+	// SAFETY: the mapping is this function's, and the child no longer runs.
+	unsafe { libc::munmap(stack, STACK) };
+	(pid > 0 && mask != u32::MAX).then_some(mask)
+}
+
+/// Blocks every signal for the calling thread, glibc's internal 32 and 33
+/// included, and returns the mask it had, for [`restore_signal_mask`]: with
+/// the system call on the kernel's 64-signal set, as glibc's `sigprocmask`
+/// and `pthread_sigmask` leave those two out of a set they set. `None` when
+/// the mask could not be set, in which case nothing was changed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn block_every_signal() -> Option<u64> {
+	let full = u64::MAX;
+	let mut before = 0u64;
+	// SAFETY: both sets are the kernel's 64-signal sets, locals that live
+	// until the call returns; the kernel only reads `full` and writes `before`.
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_rt_sigprocmask,
+			libc::SIG_SETMASK,
+			&raw const full,
+			&raw mut before,
+			size_of::<u64>(),
+		)
+	};
+	(rc == 0).then_some(before)
+}
+
+/// Puts back exactly the mask [`block_every_signal`] returned, glibc's
+/// internal signals included; does nothing when it changed none. Any signal
+/// that arrived meanwhile is delivered here.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn restore_signal_mask(before: Option<u64>) {
+	if let Some(before) = before {
+		// SAFETY: `before` is the kernel's 64-signal set the block above read
+		// from this thread; the kernel only reads it, and no old set is wanted.
+		unsafe {
+			libc::syscall(
+				libc::SYS_rt_sigprocmask,
+				libc::SIG_SETMASK,
+				&raw const before,
+				std::ptr::null_mut::<u64>(),
+				size_of::<u64>(),
+			)
+		};
+	}
 }
 
 /// Fork a short-lived child that can inspect its inherited mask without
@@ -829,6 +968,245 @@ fn probe_process_umask() -> Option<u32> {
 #[cfg(unix)]
 pub(crate) fn process_umask() -> u32 {
 	read_process_umask().unwrap_or(0o022)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod umask_tests {
+	use std::cell::Cell;
+
+	thread_local! {
+		/// The processes this thread forked while [`forks_while`] watched it.
+		static FORKS: Cell<Option<usize>> = const { Cell::new(None) };
+	}
+
+	/// `pthread_atfork` prepare handler, run by `fork(3)` in the forking
+	/// thread: counts a fork of a watched thread.
+	unsafe extern "C" fn count_fork() {
+		FORKS.with(|forks| {
+			if let Some(n) = forks.get() {
+				forks.set(Some(n + 1));
+			}
+		});
+	}
+
+	/// Runs `f` and counts the processes the current thread forks meanwhile.
+	/// Forks of other threads, other tests' among them, are not counted.
+	fn forks_while<T>(f: impl FnOnce() -> T) -> (T, usize) {
+		static REGISTERED: std::sync::Once = std::sync::Once::new();
+		REGISTERED.call_once(|| {
+			// SAFETY: the handler only reads and writes a thread-local.
+			assert_eq!(unsafe { libc::pthread_atfork(Some(count_fork), None, None) }, 0);
+		});
+		FORKS.with(|forks| forks.set(Some(0)));
+		let out = f();
+		(out, FORKS.with(Cell::take).unwrap_or(0))
+	}
+
+	/// The mask read without a fork is the one the caller has right then, and
+	/// the read makes no fork and leaves the mask as it was. The mask is set in
+	/// an isolated re-exec of this test binary (as the spawner's own umask
+	/// tests do), so no concurrent test sees the change: the child sets `umask
+	/// 027` before `exec` and runs only this test, which then reads it back.
+	#[test]
+	fn the_mask_is_read_right_after_umask_027_without_a_fork() {
+		use std::os::unix::process::CommandExt as _;
+
+		const MARKER: &str = "PI_UMASK_CLONE_ISOLATED";
+		if std::env::var_os(MARKER).is_none() {
+			let exe = std::env::current_exe().expect("test binary path");
+			let mut cmd = std::process::Command::new(exe);
+			cmd.args([
+				"--exact",
+				"host::umask_tests::the_mask_is_read_right_after_umask_027_without_a_fork",
+				"--nocapture",
+				"--test-threads=1",
+			])
+			.env(MARKER, "1");
+			// SAFETY: runs after fork, before exec, and changes only the
+			// isolated child process's own mask.
+			unsafe {
+				cmd.pre_exec(|| {
+					libc::umask(0o027);
+					Ok(())
+				});
+			}
+			let out = cmd.output().expect("run the isolated umask test");
+			assert!(
+				out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+				"isolated umask test: {}{}",
+				String::from_utf8_lossy(&out.stdout),
+				String::from_utf8_lossy(&out.stderr),
+			);
+			return;
+		}
+		let (mask, forks) = forks_while(super::umask_without_fork);
+		// SAFETY: umask cannot fail; this isolated process's mask is its own.
+		let after = unsafe { libc::umask(0o027) };
+		assert_eq!(mask, Some(0o027), "the mask read");
+		assert_eq!(forks, 0, "the read forked a process");
+		assert_eq!(after, 0o027, "the read changed the mask");
+	}
+
+	/// Reading the process's mask makes no fork: it comes from
+	/// `/proc/self/status` where that has it, else (gVisor) from a child that
+	/// copies nothing (`umask_without_fork`), never the address-space-copying
+	/// fork. `forks_while` counts `fork(3)` through a `pthread_atfork` handler,
+	/// which the clone route does not trigger and the fork fallback does.
+	#[test]
+	fn reading_the_process_mask_forks_no_process() {
+		let (mask, forks) = forks_while(super::read_process_umask);
+		assert_eq!(forks, 0, "the read forked a process");
+		assert!(mask.is_some(), "no mask read");
+		assert_eq!(mask, super::umask_without_fork(), "the read and the clone route disagree");
+	}
+
+	/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
+	const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
+
+	/// Change the calling thread's mask by `how` with `set` through the system
+	/// call, which takes glibc's signals 32 and 33 too (`pthread_sigmask`
+	/// leaves them out); the mask it had, as the kernel holds it. `SIG_BLOCK`
+	/// with an empty set only reads it.
+	fn raw_mask(how: libc::c_int, set: u64) -> u64 {
+		let mut old = 0u64;
+		// SAFETY: the kernel's 64-signal sets, valid for the call.
+		let rc = unsafe {
+			libc::syscall(libc::SYS_rt_sigprocmask, how, &raw const set, &raw mut old, size_of::<u64>())
+		};
+		assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+		old
+	}
+
+	/// Failure mode: the clone read of the mask puts the thread's signal mask
+	/// back through glibc's `pthread_sigmask`, which leaves glibc's own
+	/// signals 32 and 33 out of a set it sets: a thread that blocked them with
+	/// the system call has them unblocked after the read. The test calls the
+	/// clone route itself, so it runs where `/proc/self/status` has a `Umask:`
+	/// line and `read_process_umask` would never clone.
+	#[test]
+	fn the_clone_read_keeps_the_threads_block_on_signals_32_and_33() {
+		let (held, read, after) = std::thread::spawn(|| {
+			raw_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
+			let held = raw_mask(libc::SIG_BLOCK, 0);
+			let read = super::umask_without_fork();
+			(held, read, raw_mask(libc::SIG_BLOCK, 0))
+		})
+		.join()
+		.unwrap();
+		assert_eq!(held & GLIBC_SIGNALS, GLIBC_SIGNALS, "the raw block took");
+		assert!(read.is_some(), "the clone route read no mask, so it put no mask back");
+		assert_eq!(after, held, "the thread's mask {held:#x} became {after:#x}");
+	}
+
+	use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+	/// This process's pid, for [`count_if_in_child`] to tell the clone child
+	/// (its own pid) from the parent.
+	static MAIN_PID: AtomicI32 = AtomicI32::new(0);
+	/// How many times a SIGUSR1 handler ran in the clone child.
+	static HANDLER_IN_CHILD: AtomicUsize = AtomicUsize::new(0);
+
+	/// SIGUSR1 handler: counts a run whose pid is not the main process's, i.e.
+	/// a run in the clone child (which shares this process's handlers but has a
+	/// pid of its own). Async-signal-safe: `getpid` and an atomic add.
+	extern "C" fn count_if_in_child(_sig: libc::c_int) {
+		// SAFETY: getpid has no preconditions and is async-signal-safe.
+		if unsafe { libc::getpid() } != MAIN_PID.load(Ordering::Relaxed) {
+			HANDLER_IN_CHILD.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+
+	/// A signal arriving while the clone child lives must not run this
+	/// process's handler in the child: under `CLONE_VM` it would run on the
+	/// child's small stack against the calling thread's thread-local state.
+	/// SIGUSR1 is sent to the process group without pause (the clone child
+	/// shares the group) while the mask is read many times; the handler never
+	/// runs in the child, because the read blocks every signal across the
+	/// clone. Without that block it runs there often.
+	///
+	/// Run in an isolated re-exec of the test binary, so the only processes in
+	/// the group the signal reaches are this one and its clone children, not
+	/// another test's.
+	#[test]
+	fn a_signal_does_not_run_a_handler_in_the_clone_child() {
+		use std::sync::{
+			Arc,
+			atomic::AtomicBool,
+		};
+
+		const MARKER: &str = "PI_UMASK_SIGNAL_ISOLATED";
+		if std::env::var_os(MARKER).is_none() {
+			let exe = std::env::current_exe().expect("test binary path");
+			let out = std::process::Command::new(exe)
+				.args([
+					"--exact",
+					"host::umask_tests::a_signal_does_not_run_a_handler_in_the_clone_child",
+					"--nocapture",
+					"--test-threads=1",
+				])
+				.env(MARKER, "1")
+				.output()
+				.expect("run the isolated signal test");
+			assert!(
+				out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+				"isolated signal test ({}): {}{}",
+				out.status,
+				String::from_utf8_lossy(&out.stdout),
+				String::from_utf8_lossy(&out.stderr),
+			);
+			return;
+		}
+
+		// SAFETY: getpid has no preconditions.
+		MAIN_PID.store(unsafe { libc::getpid() }, Ordering::Relaxed);
+		HANDLER_IN_CHILD.store(0, Ordering::Relaxed);
+		// A group of this process's own, so the group signal below reaches
+		// only it and its clone children.
+		// SAFETY: setpgid(0, 0) makes this process its group's leader, or
+		// fails harmlessly when it already is one.
+		unsafe { libc::setpgid(0, 0) };
+		// SAFETY: sigaction installs a handler that only reads a pid and adds
+		// to an atomic; sa_mask is empty and flags are 0, both set here.
+		unsafe {
+			let mut action = std::mem::MaybeUninit::<libc::sigaction>::zeroed().assume_init();
+			let handler: extern "C" fn(libc::c_int) = count_if_in_child;
+			action.sa_sigaction = handler as libc::sighandler_t;
+			libc::sigemptyset(&raw mut action.sa_mask);
+			assert_eq!(libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut()), 0);
+		}
+		let stop = Arc::new(AtomicBool::new(false));
+		let sending = Arc::clone(&stop);
+		let sender = std::thread::spawn(move || {
+			while !sending.load(Ordering::Relaxed) {
+				// SAFETY: sends SIGUSR1 to every process in this group, the
+				// clone child among them; all have the handler. The clone child
+				// lives only microseconds, so this sends without pause to land
+				// one while a child is alive.
+				unsafe { libc::kill(0, libc::SIGUSR1) };
+			}
+		});
+		for _ in 0..20_000 {
+			super::umask_without_fork();
+		}
+		stop.store(true, Ordering::Relaxed);
+		sender.join().unwrap();
+		// SIGUSR1 is ignored from here, rather than put back to SIG_DFL: the
+		// sender's last SIGUSR1 can still be queued for the process, waiting
+		// for a thread that can take it to run, and the default action would
+		// then end this process at that moment, before libtest reports the
+		// result. Setting SIG_IGN discards a pending SIGUSR1 as well, which
+		// putting the default back does not (Linux `do_sigaction` flushes a
+		// pending signal only for an ignoring action, and gVisor's
+		// `SetSigAction` the same). Nothing later sees the disposition: this
+		// isolated process runs only this test.
+		// SAFETY: changes only this isolated process's own disposition.
+		unsafe { libc::signal(libc::SIGUSR1, libc::SIG_IGN) };
+		assert_eq!(
+			HANDLER_IN_CHILD.load(Ordering::Relaxed),
+			0,
+			"a SIGUSR1 handler ran in the clone child: the read did not block signals across the clone",
+		);
+	}
 }
 
 impl Host {
@@ -2159,10 +2537,314 @@ fn native_working_dir<'a>(filesystem: &BlockingFs, cwd: &'a Path) -> io::Result<
 	}
 }
 
+/// Where the environment of a tool program comes from ([`tool_process`]).
+#[derive(Clone, Copy)]
+pub(crate) enum ToolEnv {
+	/// The command's own variables alone: `env_clear` was called.
+	Cleared,
+	/// This process's environment with the command's changes.
+	Inherited,
+}
+
+/// Gives the program `command` spawns the OOM adjustment of tool processes
+/// on Linux: 1000, the kernel's maximum, so the kernel kills it, and what it
+/// starts, before the host when it picks one process to kill for lack of
+/// memory; a cgroup killed as a whole (`memory.oom.group=1`) takes the host
+/// too. Elsewhere `command` is left as it is.
+///
+/// Call it once the program, its arguments, its `argv[0]` (`arg0`, else the
+/// program) and its environment (`env`) are final: the child execs exactly
+/// these. After the fork the child writes its own value, then execs the
+/// program itself (a `pre_exec` hook): the path it names, else each match in
+/// the `PATH` of its environment (this process's where that sets none), as
+/// `posix_spawnp` does. So the host's value does not change, the program
+/// gets its environment byte for byte and keeps its pid and `argv[0]`, and
+/// the spawn fails with the exec's own error, `ENOEXEC` included, which no
+/// shell turns into a script run or an exit status. The hook makes std fork
+/// instead of using `posix_spawn`, which copies the host's page tables. A
+/// command whose strings hold a NUL byte is left as it is: its spawn fails
+/// as it does without the hook.
+pub(crate) fn tool_process<'a>(
+	command: &'a mut std::process::Command,
+	arg0: Option<&std::ffi::OsStr>,
+	env: ToolEnv,
+) -> &'a mut std::process::Command {
+	#[cfg(target_os = "linux")]
+	if let Some(exec) = ToolExec::new(command, arg0, env) {
+		use std::os::unix::process::CommandExt as _;
+
+		// SAFETY: the hook runs in the forked child, before its exec.
+		let hook = move || Err(unsafe { exec.run() });
+		// SAFETY: the hook makes only system calls on data prepared here,
+		// which a forked child of a multithreaded process may make.
+		unsafe { command.pre_exec(hook) };
+	}
+	#[cfg(not(target_os = "linux"))]
+	let _ = (arg0, env);
+	command
+}
+
+/// What the child of a tool process execs ([`tool_process`]), prepared
+/// before the fork so that the child only makes system calls.
+#[cfg(target_os = "linux")]
+struct ToolExec {
+	/// The files to exec, in order: the program's path, or its matches in
+	/// `PATH`.
+	files:    Vec<std::ffi::CString>,
+	/// The strings `argv` and `envp` point into.
+	_strings: Vec<std::ffi::CString>,
+	argv:     Vec<*const libc::c_char>,
+	envp:     Vec<*const libc::c_char>,
+}
+
+// SAFETY: `argv` and `envp` point into the heap buffers of `_strings`, which
+// live and stay unchanged as long as the struct; the hook only reads them.
+#[cfg(target_os = "linux")]
+unsafe impl Send for ToolExec {}
+// SAFETY: as above.
+#[cfg(target_os = "linux")]
+unsafe impl Sync for ToolExec {}
+
+#[cfg(target_os = "linux")]
+impl ToolExec {
+	/// `command`'s exec, `None` where one of its strings holds a NUL byte.
+	fn new(command: &std::process::Command, arg0: Option<&std::ffi::OsStr>, env: ToolEnv) -> Option<Self> {
+		use std::{
+			ffi::{CString, OsString},
+			os::unix::ffi::OsStrExt as _,
+		};
+
+		let c_string = |bytes: &[u8]| CString::new(bytes).ok();
+		let program = command.get_program();
+		let mut vars: Vec<(OsString, OsString)> = match env {
+			ToolEnv::Cleared => Vec::new(),
+			ToolEnv::Inherited => std::env::vars_os().collect(),
+		};
+		for (key, value) in command.get_envs() {
+			vars.retain(|(name, _)| name != key);
+			if let Some(value) = value {
+				vars.push((key.to_owned(), value.to_owned()));
+			}
+		}
+		let files = if program.as_bytes().contains(&b'/') {
+			vec![c_string(program.as_bytes())?]
+		} else if program.is_empty() {
+			Vec::new()
+		} else {
+			let path = match vars.iter().find(|(name, _)| name == "PATH") {
+				Some((_, path)) => Some(path.clone()),
+				None => std::env::var_os("PATH"),
+			};
+			let path = path.unwrap_or_else(|| OsString::from("/bin:/usr/bin"));
+			let mut files = Vec::new();
+			// An empty entry is the working directory, as `execvp` reads it.
+			for dir in path.as_bytes().split(|&byte| byte == b':') {
+				let mut file = dir.to_vec();
+				if !dir.is_empty() {
+					file.push(b'/');
+				}
+				file.extend_from_slice(program.as_bytes());
+				files.push(c_string(file.as_slice())?);
+			}
+			files
+		};
+		let mut strings = vec![c_string(arg0.unwrap_or(program).as_bytes())?];
+		for arg in command.get_args() {
+			strings.push(c_string(arg.as_bytes())?);
+		}
+		let argc = strings.len();
+		for (name, value) in &vars {
+			let mut var = name.as_bytes().to_vec();
+			var.push(b'=');
+			var.extend_from_slice(value.as_bytes());
+			strings.push(c_string(var.as_slice())?);
+		}
+		let pointers = |strings: &[CString]| {
+			let mut pointers: Vec<*const libc::c_char> = strings.iter().map(|s| s.as_ptr()).collect();
+			pointers.push(std::ptr::null());
+			pointers
+		};
+		let argv = pointers(&strings[..argc]);
+		let envp = pointers(&strings[argc..]);
+		Some(Self { files, _strings: strings, argv, envp })
+	}
+
+	/// Sets the OOM adjustment, then execs each file in turn; returns the
+	/// error of the exec as `execvp` reports it: the first that is not a
+	/// miss, else `EACCES` if a file was refused, else the last miss.
+	///
+	/// # Safety
+	///
+	/// Only in a forked child before it execs ([`prefer_oom_kill`]).
+	unsafe fn run(&self) -> io::Error {
+		// SAFETY: the caller's contract.
+		unsafe { prefer_oom_kill() };
+		let mut refused = false;
+		let mut last = libc::ENOENT;
+		for file in &self.files {
+			// SAFETY: NUL-terminated strings and NULL-terminated arrays that
+			// `self` owns; `execve` returns only on failure.
+			unsafe { libc::execve(file.as_ptr(), self.argv.as_ptr(), self.envp.as_ptr()) };
+			let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOENT);
+			match errno {
+				libc::EACCES => refused = true,
+				libc::ENOENT | libc::ESTALE | libc::ENOTDIR | libc::ENODEV | libc::ETIMEDOUT => {},
+				_ => return io::Error::from_raw_os_error(errno),
+			}
+			last = errno;
+		}
+		io::Error::from_raw_os_error(if refused { libc::EACCES } else { last })
+	}
+}
+
+/// Set `/proc/self/oom_score_adj` to 1000, the kernel's maximum, so the
+/// kernel prefers to kill this process over the host when it picks one
+/// process to kill for lack of memory. Best effort: a refused write leaves
+/// the value as it was. Makes only raw system calls: no allocation, no
+/// lock, no cancellation point, so a vfork child sharing the host's memory
+/// may call it too.
+///
+/// # Safety
+///
+/// Only in a child before it execs that is a vfork child (the kernel then
+/// changes its value alone) or has memory of its own (a fork child): a
+/// process sharing the host's memory otherwise sets the host's value too.
+#[cfg(target_os = "linux")]
+pub unsafe fn prefer_oom_kill() {
+	const VALUE: &[u8] = b"1000";
+	// SAFETY: a static C path and buffer; the fd is checked and closed.
+	unsafe {
+		let fd = libc::syscall(
+			libc::SYS_openat,
+			libc::AT_FDCWD,
+			c"/proc/self/oom_score_adj".as_ptr(),
+			libc::O_WRONLY | libc::O_CLOEXEC,
+		);
+		if fd >= 0 {
+			libc::syscall(libc::SYS_write, fd, VALUE.as_ptr(), VALUE.len());
+			libc::syscall(libc::SYS_close, fd);
+		}
+	}
+}
+
+/// Set in the process [`alone`] starts.
+#[cfg(all(test, target_os = "linux"))]
+const ALONE: &str = "OMP_BUILTINS_TEST_ALONE";
+
+/// How long a test run alone ([`alone`]) may take before it is killed.
+#[cfg(all(test, target_os = "linux"))]
+const ALONE_FOR: Duration = Duration::from_secs(120);
+
+/// Run test `name` of module `module` (its `module_path!()`) again, alone,
+/// in a process of its own whose environment adds `env`, and fail where it
+/// fails there; true in that process, where the caller runs the test's
+/// body. A change of the process's state there (its OOM adjustment, its
+/// `PATH`) reaches no other test: under libtest (`cargo test`, Bazel) the
+/// tests share their process. The process is killed and reaped where it
+/// outlasts [`ALONE_FOR`], and ends with this one.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
+	use std::{
+		os::unix::process::CommandExt as _,
+		process::{Command, Stdio},
+		sync::mpsc,
+	};
+
+	if std::env::var_os(ALONE).is_some() {
+		return true;
+	}
+	// The test's path below the crate.
+	let module = module.split_once("::").map_or("", |(_, below)| below);
+	let mut command = Command::new(std::env::current_exe().unwrap());
+	command
+		.arg("--exact")
+		.arg(format!("{module}::{name}"))
+		.env(ALONE, "1")
+		.envs(env.iter().copied())
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped());
+	// SAFETY: prctl is async-signal-safe and takes no pointers.
+	unsafe {
+		command.pre_exec(|| {
+			libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+			Ok(())
+		});
+	}
+	let mut child = command.spawn().unwrap();
+	// Drained as the process writes, so a full pipe cannot stall it.
+	let (sent, output) = mpsc::channel();
+	let pipes: [Option<Box<dyn io::Read + Send>>; 2] = [
+		child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn io::Read + Send>),
+		child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn io::Read + Send>),
+	];
+	for mut pipe in pipes.into_iter().flatten() {
+		let sent = sent.clone();
+		std::thread::spawn(move || {
+			let mut bytes = Vec::new();
+			let _ = pipe.read_to_end(&mut bytes);
+			let _ = sent.send(String::from_utf8_lossy(&bytes).into_owned());
+		});
+	}
+	let deadline = Instant::now() + ALONE_FOR;
+	let status = loop {
+		if let Some(status) = child.try_wait().unwrap() {
+			break Some(status);
+		}
+		if Instant::now() >= deadline {
+			// SIGKILL to the unreaped child, then its reap.
+			let _ = child.kill();
+			child.wait().unwrap();
+			break None;
+		}
+		std::thread::sleep(Duration::from_millis(10));
+	};
+	// A program it started may hold its pipes still: wait for them a while.
+	let mut said = String::new();
+	for _ in 0..2 {
+		match output.recv_timeout(Duration::from_secs(10)) {
+			Ok(text) => said.push_str(&text),
+			Err(_) => said.push_str("<a pipe of the test's process stayed open>"),
+		}
+	}
+	let status = status.unwrap_or_else(|| panic!("the test alone ran past {ALONE_FOR:?}: {said}"));
+	assert!(status.success(), "the test alone failed: {said}");
+	assert!(said.contains("1 passed"), "the process ran no test: {said}");
+	false
+}
+
+/// For test `name` of module `module` (its `module_path!()`): its OOM
+/// adjustment in a process of its own ([`alone`]), lowered there below 1000
+/// where it was 1000; `None` in the process that ran it there, and where
+/// the kernel keeps it at 1000 (a privileged writer set that as the
+/// minimum), so a test that reads 1000 in a child cannot tell whether the
+/// child's spawn set it. A test that a tool process of this build runs (a
+/// bash tool command) starts at 1000; the value of the test runner itself
+/// never changes.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn below_tool_score(module: &str, name: &str) -> Option<String> {
+	if !alone(module, name, &[]) {
+		return None;
+	}
+	let score = "/proc/self/oom_score_adj";
+	if std::fs::read_to_string(score).ok()?.trim() == "1000" {
+		let _ = std::fs::write(score, "999");
+	}
+	let baseline = std::fs::read_to_string(score).ok()?;
+	if baseline.trim() == "1000" {
+		eprintln!("skipping: this process's OOM adjustment cannot go below 1000");
+		return None;
+	}
+	Some(baseline)
+}
+
 impl ChildEnv {
 	/// Builds a `Command` for `program` with the shell's working directory and
 	/// environment, stderr piped, and (unix) in a new session with no
 	/// controlling terminal, so a `/dev/tty` open fails instead of prompting.
+	/// Spawn it through [`tool_process`] (`ToolEnv::Cleared`) once its
+	/// arguments and environment are final, so the program gets the OOM
+	/// adjustment of tool processes on Linux.
 	///
 	/// Stdin and stdout are left untouched for the caller to wire; they default
 	/// to inherited, so a caller that leaves them alone MUST redirect them.
@@ -3411,6 +4093,184 @@ mod testing {
 	#[cfg(all(target_os = "linux", feature = "util.cat"))]
 	use super::run_utility;
 
+	/// `command`, a [`super::ChildEnv::command`] whose arguments are final,
+	/// spawned as its callers spawn it and run to the end.
+	#[cfg(target_os = "linux")]
+	fn tool_output(command: &mut std::process::Command) -> io::Result<std::process::Output> {
+		super::tool_process(command, None, super::ToolEnv::Cleared).output()
+	}
+
+	/// An executable file `name` in `dir` holding `body`.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn executable(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let file = dir.join(name);
+		std::fs::write(&file, body).unwrap();
+		std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+		file
+	}
+
+	/// Failure mode: a program a builtin starts, its child included, keeps
+	/// Oh My Pi's OOM adjustment, so the kernel, picking one process to kill
+	/// for lack of memory, may kill Oh My Pi in its place; or the spawn
+	/// changes Oh My Pi's own value.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn child_env_sets_oom_score_without_changing_the_host() {
+		let score = "/proc/self/oom_score_adj";
+		let Some(before) =
+			super::below_tool_score(module_path!(), "child_env_sets_oom_score_without_changing_the_host")
+		else {
+			return;
+		};
+		let (host, _) = Host::for_test("oom-score", "", "/");
+		let mut command = host.child_env().command("/bin/sh").unwrap();
+		command.args([
+			"-c",
+			"read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; \
+			 /bin/cat /proc/self/oom_score_adj; :",
+		]);
+		let output = tool_output(&mut command).unwrap();
+		assert_eq!(std::fs::read_to_string(score).unwrap(), before);
+		assert!(output.status.success(), "{output:?}");
+		assert_eq!(output.stdout, b"1000\n1000\n");
+	}
+
+	/// Failure mode: a tool program that cannot start (a script whose `#!`
+	/// interpreter is missing, a file without `#!` that the kernel cannot
+	/// load) is reported as a program that ran and exited 127, or the file
+	/// runs as shell code, where its spawn failed with the OS error before:
+	/// `rsync` reports a remote shell that exited instead of "Failed to
+	/// exec", `sort` keeps a compressor that cannot run.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_program_that_cannot_exec_fails_its_spawn_as_it_does_unwrapped() {
+		let dir = tempfile::tempdir().unwrap();
+		let (host, _) = Host::for_test("oom-score", "", dir.path());
+		let errno = |spawned: io::Result<std::process::Output>| spawned.err().and_then(|err| err.raw_os_error());
+		for (name, body, expected) in [
+			("no-interpreter", "#!/nonexistent/interpreter\n", libc::ENOENT),
+			("no-shebang", "echo ran as shell code\n", libc::ENOEXEC),
+		] {
+			let script = executable(dir.path(), name, body);
+			let wrapped = errno(tool_output(&mut host.child_env().command(&script).unwrap()));
+			let unwrapped = errno(std::process::Command::new(&script).output());
+			assert_eq!((wrapped, unwrapped), (Some(expected), Some(expected)), "{name}");
+		}
+	}
+
+	/// Failure mode: the program gets the environment a shell imports
+	/// instead of the shell's own: `dash` drops names that are not shell
+	/// identifiers (an exported Bash function) and resets `IFS` and
+	/// `OPTIND`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_program_gets_its_environment_unchanged() {
+		let vars =
+			[("BASH_FUNC_f%%", "() { echo f; }"), ("a.b", "1"), ("IFS", ":"), ("OPTIND", "5")];
+		let (mut host, _) = Host::for_test("oom-score", "", "/");
+		for (name, value) in vars {
+			host.set_test_var(name, value);
+		}
+		let output = tool_output(&mut host.child_env().command("/usr/bin/env").unwrap()).unwrap();
+		let printed = String::from_utf8_lossy(&output.stdout);
+		let mut lines: Vec<&str> = printed.lines().collect();
+		lines.sort_unstable();
+		let mut expected: Vec<String> = vars.iter().map(|(name, value)| format!("{name}={value}")).collect();
+		expected.sort_unstable();
+		assert_eq!(lines, expected, "{output:?}");
+	}
+
+	/// Failure mode: a tool program whose OOM adjustment the kernel refuses
+	/// to raise does not start. A process that is not dumpable owns none of
+	/// its `/proc` files, so its forked child cannot write its value, and
+	/// the exec makes the program dumpable again.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_program_whose_score_write_is_refused_still_starts() {
+		let score = "/proc/self/oom_score_adj";
+		let Some(before) =
+			super::below_tool_score(module_path!(), "a_tool_program_whose_score_write_is_refused_still_starts")
+		else {
+			return;
+		};
+		// SAFETY: prctl with scalar arguments.
+		unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) };
+		let refused = std::fs::write(score, before.trim()).is_err();
+		let mut command = std::process::Command::new("/bin/cat");
+		command.arg(score);
+		let output = super::tool_process(&mut command, None, super::ToolEnv::Inherited).output();
+		// SAFETY: as above.
+		unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1 as libc::c_ulong) };
+		if !refused {
+			eprintln!("skipping: a process that is not dumpable still writes its own OOM adjustment here");
+			return;
+		}
+		let output = output.unwrap();
+		assert!(output.status.success(), "{output:?}");
+		assert_eq!(String::from_utf8_lossy(&output.stdout), before);
+	}
+
+	/// Failure mode: a missing or non-executable tool program spawns and
+	/// fails later, or a program found by its bare name runs with another
+	/// `argv[0]`, or without the OOM adjustment, with and without `PATH`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn tool_programs_keep_their_spawn_errors_and_argv0() {
+		use std::{ffi::OsStr, os::unix::fs::PermissionsExt as _, process::Command};
+
+		if super::below_tool_score(module_path!(), "tool_programs_keep_their_spawn_errors_and_argv0").is_none() {
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let plain = dir.path().join("plain");
+		std::fs::write(&plain, "exit 0\n").unwrap();
+		std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+		let spawn = |command: &mut Command| {
+			super::tool_process(command, None, super::ToolEnv::Inherited).output()
+		};
+		for (program, kind) in [
+			(OsStr::new("/nonexistent/program"), io::ErrorKind::NotFound),
+			(OsStr::new("no-such-program"), io::ErrorKind::NotFound),
+			(plain.as_os_str(), io::ErrorKind::PermissionDenied),
+		] {
+			let spawned = spawn(Command::new(program).env("PATH", "/usr/bin:/bin"));
+			assert_eq!(spawned.map_err(|err| err.kind()).err(), Some(kind), "{program:?}");
+		}
+		let script = ["-c", "printf '%s ' \"$0\"; /bin/cat /proc/self/oom_score_adj"];
+		let output = spawn(Command::new("sh").args(script).env("PATH", "/usr/bin:/bin")).unwrap();
+		assert_eq!(String::from_utf8_lossy(&output.stdout), "sh 1000\n", "{output:?}");
+		// Without `PATH` the child searches this process's.
+		let output = spawn(Command::new("sh").args(script).env_remove("PATH")).unwrap();
+		assert_eq!(String::from_utf8_lossy(&output.stdout), "sh 1000\n", "{output:?}");
+	}
+
+	/// Failure mode: a program named relative to the child's working
+	/// directory, by a path or through an empty `PATH` entry, which
+	/// `execvp` searches as the working directory, is looked up in this
+	/// process's working directory, or runs without the OOM adjustment
+	/// (sed's `s///e` runs `sh` that way).
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_program_relative_to_the_working_directory_runs_there() {
+		use std::process::Command;
+
+		if super::below_tool_score(module_path!(), "a_program_relative_to_the_working_directory_runs_there")
+			.is_none()
+		{
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		executable(dir.path(), "tool", "#!/bin/sh\nprintf '%s ' \"$0\"; /bin/cat /proc/self/oom_score_adj\n");
+		for (program, path) in [("tool", ""), ("tool", "/nonexistent::/bin"), ("./tool", "/bin")] {
+			let mut command = Command::new(program);
+			command.current_dir(dir.path()).env("PATH", path);
+			let output = super::tool_process(&mut command, None, super::ToolEnv::Inherited).output().unwrap();
+			assert_eq!(String::from_utf8_lossy(&output.stdout), format!("{program} 1000\n"), "{path:?}");
+		}
+	}
+
 	/// Captured in-memory output from [`Host::for_test`].
 	pub(crate) struct Capture {
 		stdout: Arc<Mutex<Vec<u8>>>,
@@ -3654,16 +4514,33 @@ mod testing {
 	#[cfg(unix)]
 	#[test]
 	fn a_widowed_pipe_waits_for_a_child_that_holds_its_read_end() {
+		/// The child holding the read end, killed and reaped however the test
+		/// ends: a step that failed before the kill below left a `sleep 600`
+		/// running for ten minutes.
+		struct Holder(std::process::Child);
+		impl Drop for Holder {
+			fn drop(&mut self) {
+				let _ = self.0.kill();
+				let _ = self.0.wait();
+			}
+		}
+
 		let (reader, writer) = std::io::pipe().unwrap();
-		let mut holder = std::process::Command::new("sleep").arg("600").stdin(reader).spawn().unwrap();
+		let mut holder = Holder(
+			std::process::Command::new("sleep")
+				.arg("600")
+				.stdin(reader)
+				.spawn()
+				.unwrap(),
+		);
 		let mut writer = OpenFile::from(writer);
 		writer.write_all(b"x").expect("the child's copy of the read end keeps the pipe read");
 		let mut waits = 0;
 		let mut writer = widow(writer, || {
 			waits += 1;
 			if waits == 1 {
-				holder.kill().unwrap();
-				holder.wait().unwrap();
+				holder.0.kill().unwrap();
+				holder.0.wait().unwrap();
 			}
 		});
 		assert!(waits >= 1, "widow returned while the child held the read end");
@@ -4003,6 +4880,33 @@ mod testing {
 		/// Whether the swap ran.
 		pub(crate) fn swapped(&self) -> bool {
 			self.swapped.load(std::sync::atomic::Ordering::SeqCst)
+		}
+	}
+
+	/// The pauses between the checks of a wait only polling can see: 1 ms
+	/// at first, twice as long after each failed check, and at most 20 ms, so
+	/// a long wait costs almost no CPU.
+	#[cfg(any(
+		all(feature = "util.rsync", any(unix, windows)),
+		all(feature = "util.cat", target_os = "linux")
+	))]
+	pub(crate) struct Backoff(std::time::Duration);
+
+	#[cfg(any(
+		all(feature = "util.rsync", any(unix, windows)),
+		all(feature = "util.cat", target_os = "linux")
+	))]
+	impl Backoff {
+		pub(crate) const fn new() -> Self {
+			Self(std::time::Duration::from_millis(1))
+		}
+
+		/// The pause before the next check; it doubles the one after, up to
+		/// 20 ms.
+		pub(crate) fn pause(&mut self) -> std::time::Duration {
+			let pause = self.0;
+			self.0 = (pause * 2).min(std::time::Duration::from_millis(20));
+			pause
 		}
 	}
 
@@ -5127,10 +6031,52 @@ mod testing {
 		}
 	}
 
+	/// Ready once this runtime has answered `pings` pings, sent 25 ms apart
+	/// from a thread of its own. A write that waits in the kernel on the
+	/// runtime's only thread answers none from then on, however long it
+	/// first waited on a timer: this never becomes ready, and the caller's
+	/// 5 s deadline ([`sent_within_5s`]) names the run.
+	#[cfg(all(
+		target_os = "linux",
+		any(feature = "util.cat", feature = "util.rg", feature = "util.find")
+	))]
+	async fn while_the_runtime_answers(pings: usize) {
+		let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel::<std::sync::mpsc::Sender<()>>();
+		let (all, answered_all) = tokio::sync::oneshot::channel::<()>();
+		std::thread::spawn(move || {
+			for _ in 0..pings {
+				std::thread::sleep(std::time::Duration::from_millis(25));
+				let (answer, answered) = std::sync::mpsc::channel();
+				if ask.send(answer).is_err() || answered.recv().is_err() {
+					return;
+				}
+			}
+			let _ = all.send(());
+		});
+		// Answers until the thread hangs up, and then waits for ever: the
+		// thread says it is done through `answered_all`, sent before it hangs up.
+		let answering = async {
+			while let Some(answer) = asked.recv().await {
+				let _ = answer.send(());
+			}
+			std::future::pending::<()>().await;
+		};
+		tokio::select! {
+			done = answered_all => done.expect("the pinging thread ended before its last ping was answered"),
+			() = answering => unreachable!("answering never ends"),
+		}
+	}
+
 	/// Reads the `capacity` bytes the fill left in the full pipe `reader`
 	/// reads, once the write into that pipe is seen waiting for room
-	/// ([`once_the_write_waits`]). Read before that, the write would find
-	/// room, and a write that waits in the kernel would pass too.
+	/// ([`once_the_write_waits`]) and has gone on waiting for half a second
+	/// with this runtime free: the runtime answers a thread that pings it
+	/// every 25 ms ([`while_the_runtime_answers`]), and the pipe still holds
+	/// all it held. Read before the write waits, the write would find room,
+	/// and a write that waits in the kernel would pass too. Read as soon as
+	/// it waits, a write that waits on a timer for a while and only then in
+	/// the kernel would pass; half a second is past the 100 ms this drain
+	/// once slept, which caught that.
 	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
 	pub(crate) async fn drain_once_the_write_waits(
 		mut reader: std::fs::File,
@@ -5138,6 +6084,8 @@ mod testing {
 		pool: &str,
 	) -> std::fs::File {
 		once_the_write_waits(&reader, capacity, pool).await;
+		while_the_runtime_answers(20).await;
+		assert_eq!(queued(&reader).unwrap(), capacity, "something read the full pipe");
 		reader.read_exact(&mut vec![0; capacity]).unwrap();
 		reader
 	}
@@ -5217,7 +6165,12 @@ mod testing {
 
 	/// Usage text to a pipe nothing drains ends once the run is cancelled
 	/// (its timeout): the report must not keep the run. The cancel comes
-	/// once the report is seen waiting for room ([`once_the_write_waits`]).
+	/// once the report is seen waiting for room ([`once_the_write_waits`])
+	/// and has gone on waiting for half a second, past the 200 ms the cancel
+	/// once came at, the runtime answering pings all that while
+	/// ([`while_the_runtime_answers`]). A report that waited on a timer and
+	/// then in the kernel holds the thread from the moment it gave up the
+	/// timer, and the cancel never runs.
 	#[cfg(all(target_os = "linux", feature = "util.cat"))]
 	#[test]
 	fn help_to_a_pipe_nothing_drains_ends_when_the_run_is_cancelled() {
@@ -5234,6 +6187,7 @@ mod testing {
 			let status = runtime.block_on(async {
 				let cancel = async {
 					once_the_write_waits(&observed, capacity, &pool).await;
+					while_the_runtime_answers(20).await;
 					token.cancel();
 				};
 				let (status, ()) = tokio::join!(run_utility::<crate::cat::Cat>(invocation), cancel);
@@ -5378,9 +6332,14 @@ pub(crate) use testing::run_extra_with;
 pub(crate) use testing::{Refused, Refusing, on_path, widowed_pipe};
 #[cfg(all(test, target_os = "linux"))]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
-pub(crate) use testing::{SHOW_ARGS, exec_limits, exec_refusal, lines_run};
+pub(crate) use testing::{SHOW_ARGS, exec_limits, exec_refusal, executable, lines_run};
 #[cfg(all(test, target_os = "linux", feature = "util.rg"))]
 pub(crate) use testing::{drain_once_the_write_waits, drain_runtime};
 #[cfg(all(test, target_os = "linux", any(feature = "util.rg", feature = "util.find")))]
 pub(crate) use testing::sent_within_5s;
+#[cfg(all(
+	test,
+	any(all(feature = "util.rsync", any(unix, windows)), all(feature = "util.cat", target_os = "linux"))
+))]
+pub(crate) use testing::Backoff;
 

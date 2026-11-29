@@ -2,16 +2,20 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import { type EntryPatchContent, entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-recorder";
 import { resolveExplicitModelRole } from "../config/model-resolver";
+import { assistantTurnContent } from "../session/entry-patches";
 import { assistantTurnProducedOutput } from "../session/messages";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE } from "../session/session-entries";
 import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
 import {
 	defaultSessionStorage,
 	isSameJournalFile,
+	retryRacedRead,
 	type SessionJournalLiveness,
 	sessionJournalLiveness,
+	SessionReadConflictError,
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
@@ -196,6 +200,8 @@ interface AssistantMetrics {
 	cost: number;
 	contextTokens?: number;
 	resolvedModel?: string;
+	/** The turn's stop reason, which with its content decides {@link served}. */
+	stopReason: unknown;
 	/**
 	 * True when this turn produced output, making its model the run's. Uses the
 	 * same predicate as the live session, so replaying a transcript reaches the
@@ -207,20 +213,32 @@ interface AssistantMetrics {
 function assistantMetrics(message: Record<string, unknown>): AssistantMetrics {
 	const usage = recordOf(message.usage) ?? {};
 	const cost = recordOf(usage.cost);
-	const content = Array.isArray(message.content) ? message.content : [];
 	const provider = typeof message.provider === "string" ? message.provider : undefined;
 	const model = typeof message.model === "string" ? message.model : undefined;
-	return {
+	const metrics: AssistantMetrics = {
 		tokens: usageTokens(usage),
-		tools: content.filter(part => recordOf(part)?.type === "toolCall").length,
+		tools: 0,
 		cost: finiteNumber(cost?.total),
 		contextTokens: finiteNumber(usage.totalTokens) || undefined,
 		resolvedModel: provider && model ? `${provider}/${model}` : undefined,
-		served: assistantTurnProducedOutput({
-			stopReason: message.stopReason,
-			content,
-		} as Pick<AssistantMessage, "stopReason" | "content">),
+		stopReason: message.stopReason,
+		served: false,
 	};
+	setAssistantContent(metrics, message.content);
+	return metrics;
+}
+
+/**
+ * Set the tool count and the output verdict of `metrics` from `content`: the
+ * turn's content as its line holds it, or as an `entry_patch` record set it.
+ */
+function setAssistantContent(metrics: AssistantMetrics, content: unknown): void {
+	const blocks = Array.isArray(content) ? content : [];
+	metrics.tools = blocks.filter(part => recordOf(part)?.type === "toolCall").length;
+	metrics.served = assistantTurnProducedOutput({
+		stopReason: metrics.stopReason,
+		content: blocks,
+	} as Pick<AssistantMessage, "stopReason" | "content">);
 }
 
 /**
@@ -238,6 +256,17 @@ function isFilesystemError(error: unknown): boolean {
 	return typeof code === "string" && code !== "ENOENT";
 }
 
+/**
+ * A transcript read failure the roster must not swallow: a storage fault
+ * ({@link isFilesystemError}), or a read full rewrites raced on every pass
+ * {@link retryRacedRead} made. The roster scan's metadata reads throw it, so
+ * the roster latch drops and the next scan reads again; the history
+ * hydration logs a raced read and goes on with the other subagents.
+ */
+function isReadFailure(error: unknown): boolean {
+	return isFilesystemError(error) || error instanceof SessionReadConflictError;
+}
+
 async function readPersistedAgentHistory(
 	transcript: PersistedTranscript,
 	shouldContinue: () => boolean,
@@ -246,6 +275,8 @@ async function readPersistedAgentHistory(
 	const parents = new Map<string, string | undefined>();
 	const assistantById = new Map<string, AssistantMetrics>();
 	const modelChangeById = new Map<string, { model: string; role?: string; resolvedModelIsFallback: boolean }>();
+	// The content an `entry_patch` record set on a turn read after it, by the turn's id; the later record wins.
+	const contentBeforeTurn = new Map<string, EntryPatchContent>();
 	// Raw-record copy of `sessionEntryLeafId`/`resolveSessionLeafId` (session-entries.ts); keep them in sync.
 	let leafId: string | undefined;
 	let selfSelectedLeafId: string | undefined;
@@ -253,69 +284,97 @@ async function readPersistedAgentHistory(
 	let directCost = 0;
 	// Direct cost mirrors lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
 	try {
-		await visitEntriesFromFileStream(
-			transcript.sessionFile,
-			entry => {
-				const record = recordOf(entry);
-				if (!record) return;
-				const id = typeof record.id === "string" ? record.id : undefined;
-				if (!id) return;
-				const parentId = typeof record.parentId === "string" ? record.parentId : undefined;
-				parents.set(id, parentId);
-				// Same replay rule as `sessionEntryLeafId`: an entry written off the active
-				// branch (late usage, a routed bash result) restores the leaf it captured
-				// instead of becoming the leaf itself.
-				if (typeof record.activeLeafId === "string") {
-					leafId = record.activeLeafId;
-				} else if (record.activeLeafId === null) {
-					leafId = undefined;
-				} else {
-					leafId = id;
-					selfSelectedLeafId = id;
-				}
-				const parsedTimestamp = timestampOf(record.timestamp);
-				if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
-				if (record.type === "model_usage") {
-					const usage = recordOf(record.usage);
-					const cost = recordOf(usage?.cost);
-					directCost += finiteNumber(cost?.total);
-					return;
-				}
-				if (record.type === "model_change" && typeof record.model === "string") {
-					modelChangeById.set(id, {
-						model: record.model,
-						role: typeof record.role === "string" ? record.role : undefined,
-						resolvedModelIsFallback: record.resolvedModelIsFallback === true,
-					});
-					return;
-				}
-				if (record.type !== "message") return;
-				const message = recordOf(record.message);
-				if (message?.role === "assistant") {
-					const assistant = assistantMetrics(message);
-					assistantById.set(id, assistant);
-					directCost += assistant.cost;
-				}
-			},
-			// Advisor transcripts are the one file that can grow pathologically large
-			// (issue #9553); cap their scan so one bad transcript can't stall the Hub
-			// on the render thread. Healthy advisor files sit far below this bound,
-			// so their metrics stay exact; a capped legacy file reports approximate
-			// (lower-bound) cost/tokens rather than freezing `hub list`.
-			{
-				shouldContinue,
-				storage,
-				maxRecords: isAdvisorTranscriptName(path.basename(transcript.sessionFile))
-					? MAX_ADVISOR_HISTORY_LINES
-					: undefined,
-			},
-		);
+		// A full rewrite between two chunks fails the read: read it again from its start.
+		await retryRacedRead(() => {
+			parents.clear();
+			assistantById.clear();
+			modelChangeById.clear();
+			contentBeforeTurn.clear();
+			leafId = undefined;
+			selfSelectedLeafId = undefined;
+			leafTimestamp = undefined;
+			directCost = 0;
+			return visitEntriesFromFileStream(
+				transcript.sessionFile,
+				entry => {
+					const record = recordOf(entry);
+					if (!record) return;
+					const id = typeof record.id === "string" ? record.id : undefined;
+					if (!id) return;
+					const parentId = typeof record.parentId === "string" ? record.parentId : undefined;
+					parents.set(id, parentId);
+					// Same replay rule as `sessionEntryLeafId`: an entry written off the active
+					// branch (late usage, a routed bash result) restores the leaf it captured
+					// instead of becoming the leaf itself.
+					if (typeof record.activeLeafId === "string") {
+						leafId = record.activeLeafId;
+					} else if (record.activeLeafId === null) {
+						leafId = undefined;
+					} else {
+						leafId = id;
+						selfSelectedLeafId = id;
+					}
+					const parsedTimestamp = timestampOf(record.timestamp);
+					if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
+					if (record.type === "model_usage") {
+						const usage = recordOf(record.usage);
+						const cost = recordOf(usage?.cost);
+						directCost += finiteNumber(cost?.total);
+						return;
+					}
+					if (record.type === "model_change" && typeof record.model === "string") {
+						modelChangeById.set(id, {
+							model: record.model,
+							role: typeof record.role === "string" ? record.role : undefined,
+							resolvedModelIsFallback: record.resolvedModelIsFallback === true,
+						});
+						return;
+					}
+					if (isEntryPatchRecord(record)) {
+						// A record that sets a turn's content sets its tool calls, and whether it produced output.
+						for (const patch of entryPatchesOf(record) ?? []) {
+							const content = assistantTurnContent(patch);
+							if (content === undefined) continue;
+							const assistant = assistantById.get(patch.entryId);
+							if (assistant) setAssistantContent(assistant, content);
+							// A record may come before the turn it names.
+							else if (!parents.has(patch.entryId)) contentBeforeTurn.set(patch.entryId, content);
+						}
+						return;
+					}
+					if (record.type !== "message") return;
+					const message = recordOf(record.message);
+					if (message?.role === "assistant") {
+						const assistant = assistantMetrics(message);
+						const patched = contentBeforeTurn.get(id);
+						if (patched !== undefined) {
+							contentBeforeTurn.delete(id);
+							setAssistantContent(assistant, patched);
+						}
+						assistantById.set(id, assistant);
+						directCost += assistant.cost;
+					}
+				},
+				// Advisor transcripts are the one file that can grow pathologically large
+				// (issue #9553); cap their scan so one bad transcript can't stall the Hub
+				// on the render thread. Healthy advisor files sit far below this bound,
+				// so their metrics stay exact; a capped legacy file reports approximate
+				// (lower-bound) cost/tokens rather than freezing `hub list`.
+				{
+					shouldContinue,
+					storage,
+					maxRecords: isAdvisorTranscriptName(path.basename(transcript.sessionFile))
+						? MAX_ADVISOR_HISTORY_LINES
+						: undefined,
+				},
+			);
+		});
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band; a vanished file
 		// (ENOENT) degrades to empty history. Any other filesystem fault is
 		// transient and surfaces to the caller instead of masquerading as a
-		// transcript with no history.
-		if (isFilesystemError(error)) throw error;
+		// transcript with no history, as does a read raced past its retries.
+		if (isReadFailure(error)) throw error;
 		return {};
 	}
 
@@ -454,62 +513,74 @@ async function readPersistedAgentMetadata(
 	let hasSessionInit = false;
 	let hasConversation = false;
 	try {
-		await visitEntriesFromFileStream(
-			sessionFile,
-			entry => {
-				const record = recordOf(entry);
-				if (!record) return;
-				if (record.type === "session") {
+		// A full rewrite between two chunks fails the read: read it again from its start.
+		await retryRacedRead(() => {
+			createdAt = undefined;
+			activity = undefined;
+			history = {};
+			hasSessionInit = false;
+			hasConversation = false;
+			return visitEntriesFromFileStream(
+				sessionFile,
+				entry => {
+					const record = recordOf(entry);
+					if (!record) return;
+					if (record.type === "session") {
+						createdAt ??= timestampOf(record.timestamp);
+						return;
+					}
+					if (record.type === "model_change") {
+						if (typeof record.model === "string") history.resolvedModel = record.model;
+						if (
+							typeof record.role === "string" &&
+							record.role !== EPHEMERAL_MODEL_CHANGE_ROLE &&
+							record.role !== PREWALK_MODEL_CHANGE_ROLE
+						) {
+							history.modelRole = record.role;
+						}
+						if (typeof record.resolvedModelIsFallback === "boolean") {
+							history.resolvedModelIsFallback = record.resolvedModelIsFallback;
+						}
+						return;
+					}
+					if (record.type === "message" || record.type === "custom_message") {
+						hasConversation = true;
+						return;
+					}
+					if (record.type !== "session_init") return;
+					hasSessionInit = true;
 					createdAt ??= timestampOf(record.timestamp);
-					return;
-				}
-				if (record.type === "model_change") {
-					if (typeof record.model === "string") history.resolvedModel = record.model;
-					if (
-						typeof record.role === "string" &&
-						record.role !== EPHEMERAL_MODEL_CHANGE_ROLE &&
-						record.role !== PREWALK_MODEL_CHANGE_ROLE
-					) {
-						history.modelRole = record.role;
-					}
-					if (typeof record.resolvedModelIsFallback === "boolean") {
-						history.resolvedModelIsFallback = record.resolvedModelIsFallback;
-					}
-					return;
-				}
-				if (record.type === "message" || record.type === "custom_message") {
-					hasConversation = true;
-					return;
-				}
-				if (record.type !== "session_init") return;
-				hasSessionInit = true;
-				createdAt ??= timestampOf(record.timestamp);
-				if (typeof record.task === "string") activity = summarizePersistedTask(record.task);
-				const systemPrompt = Array.isArray(record.systemPrompt)
-					? record.systemPrompt.join("\n\n")
-					: record.systemPrompt;
-				const inferred = typeof systemPrompt === "string" ? inferBundledAgent(systemPrompt) : {};
-				history = {
-					...history,
-					...inferred,
-					agent: typeof record.agent === "string" ? record.agent : inferred.agent,
-					modelRole:
-						typeof record.modelRole === "string" ? record.modelRole : (history.modelRole ?? inferred.modelRole),
-					resolvedModel: typeof record.resolvedModel === "string" ? record.resolvedModel : history.resolvedModel,
-					readOnly: typeof record.readOnly === "boolean" ? record.readOnly : inferred.readOnly,
-				};
-				return false;
-			},
-			{ maxRecords: MAX_METADATA_LINES, storage },
-		);
+					if (typeof record.task === "string") activity = summarizePersistedTask(record.task);
+					const systemPrompt = Array.isArray(record.systemPrompt)
+						? record.systemPrompt.join("\n\n")
+						: record.systemPrompt;
+					const inferred = typeof systemPrompt === "string" ? inferBundledAgent(systemPrompt) : {};
+					history = {
+						...history,
+						...inferred,
+						agent: typeof record.agent === "string" ? record.agent : inferred.agent,
+						modelRole:
+							typeof record.modelRole === "string"
+								? record.modelRole
+								: (history.modelRole ?? inferred.modelRole),
+						resolvedModel:
+							typeof record.resolvedModel === "string" ? record.resolvedModel : history.resolvedModel,
+						readOnly: typeof record.readOnly === "boolean" ? record.readOnly : inferred.readOnly,
+					};
+					return false;
+				},
+				{ maxRecords: MAX_METADATA_LINES, storage },
+			);
+		});
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band by the stream
-		// visitor, so the only errors reaching this catch are storage faults.
-		// ENOENT races degrade to an incomplete record; transient faults
-		// (EACCES/EMFILE/EIO) surface so the roster latch drops and the next
-		// call retries. A readable transcript with a malformed metadata prefix
-		// still yields what it can.
-		if (isFilesystemError(error)) throw error;
+		// visitor, so the only errors reaching this catch are storage faults
+		// and reads raced past their retries. ENOENT races degrade to an
+		// incomplete record; transient faults (EACCES/EMFILE/EIO) and raced
+		// reads surface so the roster latch drops and the next call retries.
+		// A readable transcript with a malformed metadata prefix still yields
+		// what it can.
+		if (isReadFailure(error)) throw error;
 	}
 	const [hasOutput, hasPatch] = await artifactFiles;
 	return {
@@ -535,16 +606,20 @@ async function readPersistedVibeChildIds(
 ): Promise<Set<string>> {
 	const ids = new Set<string>();
 	try {
-		await visitEntriesFromFileStream(
-			sessionFile,
-			entry => {
-				for (const id of persistedVibeChildIds([entry])) ids.add(id);
-			},
-			{ shouldContinue, storage },
-		);
+		// A full rewrite between two chunks fails the read: read it again from its start.
+		await retryRacedRead(() => {
+			ids.clear();
+			return visitEntriesFromFileStream(
+				sessionFile,
+				entry => {
+					for (const id of persistedVibeChildIds([entry])) ids.add(id);
+				},
+				{ shouldContinue, storage },
+			);
+		});
 		return ids;
 	} catch (error) {
-		if (isFilesystemError(error)) throw error;
+		if (isReadFailure(error)) throw error;
 		return new Set();
 	}
 }
@@ -862,7 +937,19 @@ export async function registerPersistedSubagents(
 			if (!ref || ref.sessionFile !== transcript.sessionFile) continue;
 			const stamp = transcriptStamp(transcript.sessionFile, storage);
 			if (stamp !== undefined && historyStamps.get(ref) === stamp) continue;
-			const history = await readPersistedAgentHistory(transcript, shouldContinue, storage);
+			let history: AgentHistorySummary;
+			try {
+				history = await readPersistedAgentHistory(transcript, shouldContinue, storage);
+			} catch (error) {
+				if (!(error instanceof SessionReadConflictError)) throw error;
+				// Raced on every pass: the other subagents' metrics still load, and with no stamp
+				// recorded for this one, the next hydration of the roster reads it again.
+				logger.warn("Persisted subagent history read raced by rewrites", {
+					sessionFile: transcript.sessionFile,
+					error: error.message,
+				});
+				continue;
+			}
 			if (!shouldContinue()) return;
 			if (registry.setHistory(transcript.id, history, transcript.sessionFile) && stamp !== undefined) {
 				historyStamps.set(ref, stamp);
