@@ -155,6 +155,7 @@ pub enum ReplacementPart {
 	WholeMatch,           // &
 	Group(u32),           // \1 to \9
 	Case(CaseConversion), // \U, \L, \E, \u, \l (GNU extension)
+	Unconverted(char),    // \ before a non-ASCII character: copied as it is
 }
 
 /// A case conversion of the text that follows it in a replacement
@@ -268,6 +269,13 @@ impl CaseState {
 		}
 		result.extend_from_slice(&text[converted..]);
 	}
+
+	/// Append an escaped non-ASCII character. GNU sed copies it as it is,
+	/// and drops a `\u` or `\l` not yet used, while `\U` and `\L` go on.
+	fn append_unconverted(&mut self, ch: char, result: &mut Vec<u8>) {
+		self.next = None;
+		result.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+	}
 }
 
 // The maximum value allowed in regex quantifier
@@ -351,6 +359,8 @@ impl ReplacementTemplate {
 				},
 
 				ReplacementPart::Case(conversion) => case.set(*conversion),
+
+				ReplacementPart::Unconverted(ch) => case.append_unconverted(*ch, &mut result),
 			}
 		}
 
@@ -375,6 +385,8 @@ impl ReplacementTemplate {
 				},
 
 				ReplacementPart::Case(conversion) => case.set(*conversion),
+
+				ReplacementPart::Unconverted(ch) => case.append_unconverted(*ch, &mut result),
 			}
 		}
 		result
@@ -1620,9 +1632,12 @@ pub fn compile_replacement(
 							line.advance();
 						},
 
-						// Literal \ and &
+						// Literal \ and &. As in GNU sed, the escape ends a piece
+						// of the replacement, where a case conversion that a NUL
+						// ended starts again.
 						'\\' | '&' => {
 							literal.push(line.current());
+							parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
 							line.advance();
 						},
 
@@ -1647,19 +1662,45 @@ pub fn compile_replacement(
 							line.advance();
 						},
 
-						// other escape sequences
+						// other escape sequences; in a replacement GNU reads `\b` as
+						// an unknown escape, not as a backspace
 						_ => {
+							let numeric = matches!(line.current(), 'd' | 'o' | 'x');
+							let control = line.current() == 'c';
 							// A numeric escape from 0x80 up is a byte, as in GNU sed.
 							if let Some(byte) = parse_byte_escape(line) {
 								if !literal.is_empty() {
 									parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
 								}
 								parts.push(ReplacementPart::Byte(byte));
-							} else if let Some(decoded) = parse_char_escape(line) {
+							} else if let Some(decoded) =
+								if line.current() == 'b' { None } else { parse_char_escape(line) }
+							{
 								literal.push(decoded);
+								// GNU reads `\c\\` as one escape, the control character
+								// of `\`, so what follows it is plain text.
+								if control && decoded == '\x1c' && !line.eol() && line.current() == '\\' {
+									line.advance();
+								}
+								// GNU reads a numeric escape that gives `&` or `\` as
+								// `\&` or `\\`, which end a piece.
+								if numeric && matches!(decoded, '&' | '\\') {
+									parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+								}
 							} else {
-								literal.push('\\');
-								literal.push(line.current());
+								// GNU drops the backslash of an unknown escape, which
+								// ends a piece of the replacement after its character.
+								// It copies an escaped non-ASCII character as it is.
+								let c = line.current();
+								if c.is_ascii() {
+									literal.push(c);
+									parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+								} else {
+									if !literal.is_empty() {
+										parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+									}
+									parts.push(ReplacementPart::Unconverted(c));
+								}
 								line.advance();
 							}
 						},
@@ -3075,10 +3116,16 @@ mod tests {
 		let (mut lines, mut chars) = make_providers("/Simon \\& Garfunkel/");
 		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
-		assert_eq!(template.parts.len(), 1);
-		assert!(
-			matches!(&template.parts[0], ReplacementPart::Literal(s) if s == "Simon & Garfunkel")
-		);
+		// As in GNU sed, the escaped `&` ends a piece of the replacement.
+		let text: String = template
+			.parts
+			.iter()
+			.map(|part| match part {
+				ReplacementPart::Literal(s) => s.as_str(),
+				other => panic!("unexpected part {other:?}"),
+			})
+			.collect();
+		assert_eq!(text, "Simon & Garfunkel");
 	}
 
 	#[test]
@@ -11901,14 +11948,64 @@ mod tests {
 			// group; `\U` and `\L` run on, up to `\E`.
 			(r"s/.*/\L\u&/", "hello world\n", "Hello world\n"),
 			(r"s/a/\Ufoo\lBAR/", "ab\n", "FOObARb\n"),
+			(r"s/a/\Ufoo\Ebar/", "ab\n", "FOObarb\n"),
 			(r"s/\(\)\(H\)/\l\1\2/", "HELLO\n", "hELLO\n"),
+			(r"s/\(\)\(\)\(a\)/\u\1\2\3/", "ab\n", "ab\n"),
 			(r"s/\(a\)\(b\)/\U\1\E\2/", "ab\n", "Ab\n"),
-			// An escaped delimiter is the delimiter.
+			// An escaped delimiter is the delimiter, and --posix has no case
+			// conversion. `\c\\` is one escape, the control character of `\`,
+			// so the `U` after it is plain text.
 			(r"sUaU\UU", "aU\n", "UU\n"),
+			(r"s/a/\c\\Ux/", "a\n", "\u{1c}Ux\n"),
+			// An unknown escape gives its character, which a conversion
+			// converts. GNU sed copies an escaped non-ASCII character as it
+			// is: it drops a `\u` or `\l` and leaves `\U` and `\L` on.
+			(r"s/a/\qabc/", "a\n", "qabc\n"),
+			(r"s/a/\u\qabc/", "a\n", "Qabc\n"),
+			(r"s/a/\u\éx/", "a\n", "éx\n"),
+			(r"s/a/\U\éx/", "a\n", "éX\n"),
+			// In a replacement GNU sed reads `\b` as such an unknown escape,
+			// not as a backspace.
+			(r"s/a/\bx/", "a\n", "bx\n"),
+			(r"s/a/\u\bx/", "a\n", "Bx\n"),
+			(r"s/a/\U\bx/", "a\n", "BX\n"),
 		] {
 			let (code, capture) = crate::host::run_util::<Sed>(&[script], input, "/");
 			let out = capture.out();
 			assert_eq!((code, out.as_str()), (0, expected), "{script}: {}", capture.err());
+		}
+		let (code, capture) = crate::host::run_util::<Sed>(&["--posix", r"s/a/\Ux/"], "ab\n", "/");
+		assert_eq!((code, capture.out().as_str()), (0, "Uxb\n"), "{}", capture.err());
+		// A NUL ends the conversion of its piece of the replacement, which
+		// ends at the next escape: `\&`, `\\` and an unknown escape start
+		// another, converted, and so does a numeric escape that gives `&` or
+		// `\`, which GNU reads as `\&` or `\\`. Any other character it gives
+		// is plain text.
+		for (script, expected) in [
+			(r"s/a/\Ua\x00bc\&de/", &b"A\0bc&DE\n"[..]),
+			(r"s/a/\Ua\x00bc\\de/", &b"A\0bc\\DE\n"[..]),
+			(r"s/a/\Ua\x00bc\x26de/", &b"A\0bc&DE\n"[..]),
+			(r"s/a/\Ua\x00bc\x5cde/", &b"A\0bc\\DE\n"[..]),
+			(r"s/a/\Ua\x00bc\qde/", &b"A\0bcqDE\n"[..]),
+			(r"s/a/\Ua\x00bc\éde/", "A\0bcéDE\n".as_bytes()),
+			(r"s/a/\Ua\x00bc\d038de/", &b"A\0bc&DE\n"[..]),
+			(r"s/a/\Ua\x00bc\o134de/", &b"A\0bc\\DE\n"[..]),
+			(r"s/a/\Ua\x00bc\x41de/", &b"A\0bcAde\n"[..]),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
+			let stdout = capture.stdout();
+			assert_eq!((code, stdout.as_slice()), (0, expected), "{script}: {}", capture.err());
+		}
+		// A byte that is no UTF-8 character is copied as it is: `\U` goes on
+		// past it, and a `\u` before it changes nothing.
+		for (script, expected) in [
+			(r"s/\(\xff\)c/\U\1x/", &b"ab\xffXd\n"[..]),
+			(r"s/\(\xff\)c/\u\1x/", &b"ab\xffxd\n"[..]),
+		] {
+			let (mut host, capture) = Host::for_test("sed", &b"ab\xffcd\n"[..], "/");
+			let code = Sed { matches: test_matches(&[script]) }.run(&mut host);
+			let stdout = capture.stdout();
+			assert_eq!((code, stdout.as_slice()), (0, expected), "{script}: {}", capture.err());
 		}
 	}
 
