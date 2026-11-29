@@ -11638,9 +11638,6 @@ mod tests {
 			(&["s/x*/-/g"][..], "café\n", &b"-c-a-f-\xc3-\xa9-\n"[..]),
 			(&["s/ */_/g"], "café au\n", b"_c_a_f_\xc3_\xa9_a_u_\n"),
 			(&[r"s/\(x*\)/<\1>/g"], "café\n", b"<>c<>a<>f<>\xc3<>\xa9<>\n"),
-			// Beside a back-reference: the fifth match is the one inside the `é`.
-			(&[r"s/\(x*\)\1/-/g"], "café\n", b"-c-a-f-\xc3-\xa9-\n"),
-			(&[r"s/\(x*\)\1/-/5"], "café\n", b"caf\xc3-\xa9\n"),
 			// The fourth match follows the `a`; the line is UTF-8 again for `.`.
 			(&["s/x*/-/4;s/./X/g"], "éa\n", b"XXX\n"),
 			// A list of ASCII characters is searched a byte at a time, and so is a
@@ -11654,9 +11651,10 @@ mod tests {
 			(&["s/[a-z]*/-/g"], "éa\n", "-é-\n".as_bytes()),
 			(&["s/x*/-/Ig"], "éa\n", "-é-a-\n".as_bytes()),
 			(&[r"s/^\(x\)*\1*/-/g"], "é\n", "-é\n".as_bytes()),
-			// An alternation or a repeated group steps a whole character: there the
-			// engines' first match can differ from GNU's longest, and a step of one
-			// byte would count a match GNU never reaches.
+			// An alternation, a repeated group or a back-reference steps a whole
+			// character: there the engines' first match can differ from GNU's
+			// longest, and a step of one byte would count a match GNU never
+			// reaches.
 			(&[r"s/x*\|a/-/4;t;s/^/no:/"], "éa\n", "no:éa\n".as_bytes()),
 			(&["-E", "s/a*|b/-/4"], "éb\n", "éb\n".as_bytes()),
 			(&[r"s/ab\|abc\|x*/-/4;t;s/^/no:/"], "éabc\n", "no:éabc\n".as_bytes()),
@@ -11667,6 +11665,25 @@ mod tests {
 			assert_eq!(code, 0, "{args:?}: {}", capture.err());
 			assert_eq!(capture.stdout(), expected, "{args:?}");
 			assert_eq!(capture.err(), "", "{args:?}");
+		}
+		// GNU's output in the locale given: a back-reference steps a whole
+		// character; a `|` in a bracket expression, or BRE's `|`, is a pipe, not
+		// an alternation; a byte a numeric escape names is a byte, searched a
+		// byte at a time; and a character outside ASCII steps a whole character
+		// (in the C locale GNU reads `é` as two bytes, so `é\{0\}` matches
+		// `\303` alone).
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &["-E", r"s/a?(a*)\1/-/3"][..], "aaé\n", "aaé-\n".as_bytes()),
+			("C.UTF-8", &["s/[|]*/-/g"], "é\n", b"-\xc3-\xa9-\n"),
+			("C.UTF-8", &["s/|*/-/g"], "é\n", b"-\xc3-\xa9-\n"),
+			("C.UTF-8", &[r"s/\xa9*/-/g"], "caféa\n", b"-c-a-f-\xc3-a-\n"),
+			("C", &[r"s/é\{0\}/-/4"], "éa\n", "éa\n".as_bytes()),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			assert_eq!(status, 0, "{locale} {args:?}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected, "{locale} {args:?}");
 		}
 	}
 
