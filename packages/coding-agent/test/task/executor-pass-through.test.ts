@@ -9,11 +9,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { resolveThresholdTokens, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import type { Context, Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
@@ -25,12 +28,23 @@ import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import * as sessionAdvisors from "@oh-my-pi/pi-coding-agent/session/session-advisors";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
+import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createSessionDefaults } from "../helpers/session-defaults";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { localSession } from "../helpers/local-session";
 import { manyToolName } from "../fixtures/many-tools-mcp";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
 import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
 
@@ -913,4 +927,340 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 		expect(spy.mock.calls[0]?.[0]?.customTools).toEqual([kernelTool]);
 		expect(child.refreshed.at(-1)).not.toContain(toolOf("alpha"));
 	}, 20_000);
+});
+
+describe("runSubprocess names the main session of its subagent tree", () => {
+	const ROOT_SESSION_ID = "root-session";
+
+	/** The subagent tree cost of main session `rootSessionId`, which has no session file. */
+	function treeCost(rootSessionId: string): number {
+		return sumSubagentTreeCost({
+			refs: AgentRegistry.global().list(),
+			observers: new SessionObserverRegistry(),
+			rootSessionFile: undefined,
+			rootSessionId,
+			sessionCosts: new WeakMap(),
+		}).cost;
+	}
+
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	it("records on a spawn the root its spawning session passes on: a main session's own id, else none", async () => {
+		// Regression: a subagent's record names no main session, or a subagent session spawned under none passes its own
+		// session id on, so the subagent tree's cost leaves the agent out once nothing observes it (and in a run with no
+		// session file), or places it in a main session that does not exist.
+		const passedOn = [
+			// The main session's task tool passes the main session's own id.
+			spawnRootSessionId({ taskDepth: 0, getSessionId: () => ROOT_SESSION_ID }),
+			// A subagent session spawned under none passes none on.
+			spawnRootSessionId({ taskDepth: 1, getSessionId: () => "orphan-session", getRootSessionId: () => undefined }),
+		];
+		expect(passedOn).toEqual([ROOT_SESSION_ID, undefined]);
+
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async (options = {}) => {
+			// The SDK registers the session's agent before the executor records anything on it.
+			AgentRegistry.global().register({
+				id: options.agentId!,
+				displayName: "task",
+				kind: "sub",
+				parentId: options.parentAgentId,
+				session: null,
+				sessionFile: null,
+			});
+			return createSessionResult(yieldEmittingSession());
+		});
+		const unrooted = await runSubprocess({ ...baseOptions, id: "Unrooted", rootSessionId: passedOn[1] });
+		expect(unrooted.exitCode).toBe(0);
+		expect(AgentRegistry.global().get("Unrooted")?.history?.rootSessionId).toBeUndefined();
+	}, 30_000);
+
+	describe("through a real task tool", () => {
+		const MOCK_API_SOURCE = "test/executor-pass-through-root-session";
+		const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+		/** The grandchild's assignment: no other prompt holds it, so it marks the grandchild's own requests. */
+		const GRANDCHILD_TASK = `omp-test-grandchild-${Bun.randomUUIDv7("hex")}`;
+		let savedEnv: Record<string, string | undefined> = {};
+		let scratch: string;
+
+		function restoreEnvValue(key: string, value: string | undefined): void {
+			if (value === undefined) {
+				delete process.env[key];
+				delete Bun.env[key];
+				return;
+			}
+			process.env[key] = value;
+			Bun.env[key] = value;
+		}
+
+		beforeEach(async () => {
+			savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+			scratch = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-root-session-revive-"));
+			const home = path.join(scratch, "home");
+			await fs.promises.mkdir(home, { recursive: true });
+			restoreEnvValue("HOME", home);
+			vi.spyOn(os, "homedir").mockReturnValue(home);
+			setAgentDir(path.join(home, ".omp", "agent"));
+			AgentLifecycleManager.resetGlobalForTests();
+			registerMockApi(MOCK_API_SOURCE);
+		}, 15_000);
+
+		afterEach(async () => {
+			await AgentLifecycleManager.global().dispose();
+			AgentLifecycleManager.resetGlobalForTests();
+			unregisterCustomApis(MOCK_API_SOURCE);
+			for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
+			__resetDirsFromEnvForTests();
+			AgentStorage.close();
+			closeModelCache();
+			await removeWithRetries(scratch);
+		}, 15_000);
+
+		/** The text of every user message `context` sends. */
+		function userText(context: Context): string {
+			return context.messages
+				.map(message => {
+					if (message.role !== "user") return "";
+					if (typeof message.content === "string") return message.content;
+					return message.content.map(part => (part.type === "text" ? part.text : "")).join("");
+				})
+				.join("\n");
+		}
+
+		/**
+		 * Runs `Child` under main session `rootSessionId` on a mock model to a finished keep-alive state, then parks it.
+		 * Woken by a message, the child's model calls `task` once, so its real task tool spawns a grandchild, whose
+		 * one request costs 0.5.
+		 */
+		async function spawnAndPark(rootSessionId: string) {
+			const cwd = path.join(scratch, "home", "work");
+			const artifactsDir = path.join(scratch, "artifacts");
+			await fs.promises.mkdir(cwd, { recursive: true });
+			await fs.promises.mkdir(artifactsDir, { recursive: true });
+			const authStorage = createInMemoryAuthStorage();
+			authStorage.keys.setRuntime("mock", "test-key");
+			const modelRegistry = new ModelRegistry(authStorage);
+			let woken = false;
+			let spawned = false;
+			const wakeRequested = Promise.withResolvers<void>();
+			const mock = createMockModel({
+				handler: context => {
+					// Side requests (a spawn's tiny-model label) carry no tools.
+					if (!context.tools?.length) return { content: ["Label"] };
+					if (userText(context).includes(GRANDCHILD_TASK)) {
+						return { content: ["Reported."], usage: { cost: { total: 0.5 } } };
+					}
+					// The bundled task agent reports in a message: no output schema, so no `yield`.
+					if (!woken) return { content: ["done"] };
+					wakeRequested.resolve();
+					if (spawned) return { content: ["ack"] };
+					spawned = true;
+					return {
+						content: [
+							{
+								type: "toolCall",
+								name: "task",
+								arguments: { agent: "task", name: "Grand", task: GRANDCHILD_TASK, solutionSpace: "One line." },
+							},
+						],
+					};
+				},
+			});
+			const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+			const settings = Settings.isolated({
+				// No TTL timer: the test parks explicitly through the same path the timer takes.
+				"task.agentIdleTtlMs": 0,
+				"async.enabled": false,
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"todo.enabled": false,
+				"todo.reminders": false,
+				"advisor.enabled": false,
+				modelRoles: { default: "mock/mock-model" },
+			});
+			try {
+				const child = await runSubprocess({
+					cwd,
+					artifactsDir,
+					// It may spawn, so its task tool can start the grandchild.
+					agent: { ...baseAgent, spawns: "*" },
+					task: "report done",
+					index: 0,
+					id: "Child",
+					modelOverride: "mock/mock-model",
+					authStorage,
+					modelRegistry,
+					settings,
+					enableLsp: false,
+					enableMCP: false,
+					enableIrc: false,
+					parentAgentId: MAIN_AGENT_ID,
+					rootSessionId,
+				});
+				expect(child.exitCode).toBe(0);
+				await AgentLifecycleManager.global().park("Child");
+			} catch (error) {
+				authStorage.close();
+				throw error;
+			}
+			return {
+				cwd,
+				authStorage,
+				modelRegistry,
+				settings,
+				/** Wakes the revived child with a message, as a peer would, and waits out the turn it runs. */
+				async wake(session: AgentSession): Promise<void> {
+					woken = true;
+					await session.deliverIrcMessage({
+						id: "irc-wake",
+						from: MAIN_AGENT_ID,
+						to: "Child",
+						body: "Spawn one subagent.",
+						ts: 1,
+					});
+					await wakeRequested.promise;
+					await session.agent.waitForIdle();
+				},
+				close: () => authStorage.close(),
+			};
+		}
+
+		/** The subagent the child's task tool spawned. */
+		function grandchild(): AgentRef | undefined {
+			return AgentRegistry.global()
+				.list()
+				.find(ref => ref.parentId === "Child");
+		}
+
+		it("hands a warm-revived child its spawn's root, so the grandchild its task tool spawns joins that tree", async () => {
+			// Regression: a parked subagent revived warm passes on no root, so a subagent it spawns names no main session
+			// and leaves that session's subagent tree cost.
+			const run = await spawnAndPark(ROOT_SESSION_ID);
+			try {
+				await run.wake(localSession(await AgentLifecycleManager.global().ensureLive("Child")));
+
+				expect(grandchild()?.history?.rootSessionId).toBe(ROOT_SESSION_ID);
+				expect(treeCost(ROOT_SESSION_ID)).toBeCloseTo(0.5, 10);
+			} finally {
+				run.close();
+			}
+		}, 60_000);
+
+		it("hands a cold-revived child the root its record names, not the live one, so its grandchild joins that tree", async () => {
+			// Regression: a subagent revived from its transcript passes on no root, or the live main session's after a
+			// `/new`, so a subagent it spawns leaves the subagent tree cost of the session it belongs to.
+			const run = await spawnAndPark(ROOT_SESSION_ID);
+			let revived: AgentSession | undefined;
+			try {
+				const ref = AgentRegistry.global().get("Child");
+				if (!ref) throw new Error("Child is not registered");
+				// The reviver a restarted process builds; its live main session is another one, as after a `/new`.
+				const owner = {
+					sessionManager: {
+						getCwd: () => run.cwd,
+						getArtifactManager: () => undefined,
+						getSessionId: () => "live-session",
+					},
+					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+				} as unknown as AgentSession;
+				const reviver = await createPersistedSubagentReviverFactory({
+					session: owner,
+					authStorage: run.authStorage,
+					modelRegistry: run.modelRegistry,
+					settings: run.settings,
+					enableLsp: false,
+				})(ref);
+				if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
+				revived = localSession(await reviver(ref));
+				await run.wake(revived);
+
+				expect(grandchild()?.history?.rootSessionId).toBe(ROOT_SESSION_ID);
+			} finally {
+				await revived?.dispose();
+				run.close();
+			}
+		}, 60_000);
+
+		it("records the main session's id on a spawn its advisor's task tool makes, so the spawn joins that tree", async () => {
+			// Regression: an advisor's tool session copies the main one's depth and names its own `-advisor` session id,
+			// so a subagent its `task` grant spawns records that id as its root and leaves the main session's subagent
+			// tree cost.
+			const cwd = path.join(scratch, "home", "work");
+			await fs.promises.mkdir(cwd, { recursive: true });
+			const authStorage = createInMemoryAuthStorage();
+			authStorage.keys.setRuntime("mock", "test-key");
+			const modelRegistry = new ModelRegistry(authStorage);
+			const mock = createMockModel({
+				// Side requests (the spawn's tiny-model label) carry no tools; the subagent's one request costs 0.5.
+				handler: context =>
+					context.tools?.length
+						? { content: ["Reported."], usage: { cost: { total: 0.5 } } }
+						: { content: ["Label"] },
+			});
+			const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+			// The SDK hands each main session's advisors this factory, which builds their tools on an advisor tool session.
+			const RealSessionAdvisors = sessionAdvisors.SessionAdvisors;
+			let advisorTools: sessionAdvisors.AdvisorToolFactory | undefined;
+			const advisorsSpy = vi.spyOn(sessionAdvisors, "SessionAdvisors").mockImplementation(function (
+				host: sessionAdvisors.SessionAdvisorsHost,
+				options: sessionAdvisors.SessionAdvisorsOptions,
+			) {
+				advisorTools = options.tools;
+				return new RealSessionAdvisors(host, options);
+			} as never);
+			let main: AgentSession | undefined;
+			try {
+				({ session: main } = await sdkModule.createAgentSession({
+					cwd,
+					authStorage,
+					modelRegistry,
+					model: mock,
+					settings: Settings.isolated({
+						"async.enabled": false,
+						"advisor.enabled": false,
+						"retry.enabled": false,
+						modelRoles: { default: "mock/mock-model" },
+					}),
+					sessionManager: SessionManager.create(cwd, path.join(scratch, "sessions")),
+					disableExtensionDiscovery: true,
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMCP: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					rules: [],
+					preloadedCustomToolPaths: [],
+					toolNames: ["read"],
+				}));
+				// The spawned subagent's session builds advisors of its own.
+				advisorsSpy.mockRestore();
+				const task = advisorTools?.create(new Set(["task"])).tools.find(tool => tool.name === "task");
+				if (!task) throw new Error("Expected the advisor's task tool");
+				await task.execute("advisor-task", {
+					agent: "task",
+					name: "Advised",
+					task: "Report.",
+					solutionSpace: "One line.",
+				});
+
+				const advised = AgentRegistry.global()
+					.list()
+					.find(ref => ref.parentId === "advisor");
+				expect(advised?.history?.rootSessionId).toBe(main.sessionManager.getSessionId());
+				expect(main.getSubagentTreeSpend().cost).toBeCloseTo(0.5, 10);
+			} finally {
+				await main?.dispose();
+				authStorage.close();
+			}
+		}, 60_000);
+	});
 });
