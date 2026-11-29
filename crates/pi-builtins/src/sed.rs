@@ -11622,6 +11622,29 @@ mod tests {
 	}
 
 	#[test]
+	fn a_character_of_the_byte_marker_block_is_that_character() {
+		// GNU sed 4.9 reads U+10FF80 to U+10FFFF written in a script as those
+		// characters, beside the bytes that numeric escapes name in the same
+		// pattern, in a pattern, a bracket expression and an address.
+		let lines = |line: &str| format!("{line}\n").into_bytes();
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &["s/\u{10ffe9}/X/"][..], lines("\u{10ffe9}"), &b"X\n"[..]),
+			("C", &["s/\u{10ffe9}/X/"], lines("\u{10ffe9}"), b"X\n"),
+			("C.UTF-8", &["s/\u{10ff80}/X/"], lines("\u{10ff80}"), b"X\n"),
+			("C.UTF-8", &["-n", "/\u{10ffe9}/p"], lines("\u{10ffe9}"), "\u{10ffe9}\n".as_bytes()),
+			("C.UTF-8", &["s/[\u{10ffe9}]/X/"], lines("a\u{10ffe9}b"), b"aXb\n"),
+			("C.UTF-8", &["s/\u{10ffe9}\\xe9/X/"], b"\xf4\x8f\xbf\xa9\xe9\n".to_vec(), b"X\n"),
+			("C", &["s/\\xff\u{10ffff}/X/"], b"x\xff\xf4\x8f\xbf\xbf\n".to_vec(), b"xX\n"),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			assert_eq!(status, 0, "{locale} {args:?}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected, "{locale} {args:?}");
+		}
+	}
+
+	#[test]
 	fn case_conversion_maps_one_character_to_one() {
 		// GNU sed 4.9's `\U`, `\L`, `\u` and `\l` map each character to one in
 		// a UTF-8 locale, by Unicode's simple case mappings: `ß` and `ﬁ` have
