@@ -208,10 +208,11 @@ fn fetch_count(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (Count, 
 /// A repetition character with **no preceding atom** is emitted as a literal,
 /// per POSIX: "an asterisk that is the first character of an RE ... shall lose
 /// its special meaning". The same applies directly after `^`, `\(` or `\|`,
-/// or a word assertion. This matters because the target engines accept `^+`
-/// and compile it as `(?:^)+`, which matches the empty string at every line
-/// start - so a pattern meant to find a few lines silently matches all of
-/// them. A `\{` there is text or an error as `lone_brace` says.
+/// or a word assertion that no repetition operator follows. This matters
+/// because the target engines accept `^+` and compile it as `(?:^)+`, which
+/// matches the empty string at every line start - so a pattern meant to find
+/// a few lines silently matches all of them. A `\{` there is text or an error
+/// as `lone_brace` says.
 ///
 /// An interval after an atom goes to the engine as written, which reads its
 /// counts or refuses them.
@@ -361,14 +362,20 @@ pub(crate) fn bre_to_ere(
 					}
 					has_atom = true;
 				},
-				// A word assertion is no atom: a repetition after it is text,
-				// as at the start of a branch. A caret after it is text too, as
-				// a caret anchors only at a branch start.
+				// A word assertion is no atom: a caret after it is text, as a
+				// caret anchors only at a branch start. Right before a
+				// repetition operator it is one, so the operator repeats it, as
+				// the release before G6 read it: GNU's answer there depends on
+				// which of its matchers decides (grep -n repeats it in C and
+				// reads the operator as text in C.UTF-8; see
+				// `repetition_follows`). An interval without a least count
+				// opens none there, as at the start of a branch, so it stays
+				// text, as it was.
 				Some(&next @ ('b' | 'B' | '<' | '>')) => {
 					chars.next();
 					result.push('\\');
 					result.push(next);
-					has_atom = false;
+					has_atom = repetition_follows(&chars, false);
 					anchored = true;
 				},
 				// glibc's start and end of the text: a line to grep and nl, the
@@ -1223,7 +1230,10 @@ mod tests {
 	#[cfg(feature = "util.grep")]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn repetition_operators_and_intervals_read_as_glibc_reads_them() {
-		use crate::{grep::Grep, host::run_async_util};
+		use crate::{
+			grep::Grep,
+			host::{run_async_util, run_extra},
+		};
 
 		for (args, stdin, expected) in [
 			// An ERE operator with nothing to repeat is skipped.
@@ -1252,6 +1262,18 @@ mod tests {
 		] {
 			let (code, capture) = run_async_util::<Grep>(args, stdin, "/").await;
 			assert_eq!((code, capture.out().as_str()), expected, "grep {args:?}: {}", capture.err());
+		}
+		// Right before a repetition operator a word assertion is repeated, as
+		// before G6. GNU counts 1 on these in C, where its fast matcher decides
+		// (0 in C.UTF-8).
+		for (args, stdin) in [
+			(&["grep", "-c", r"a\<*"][..], "a\n"),
+			(&["grep", "-c", r"a\>\{1\}"], "a\n"),
+			(&["grep", "-c", r"a\<\?b"], "ab\n"),
+		] {
+			let (code, out, err) =
+				run_extra(args, stdin, std::path::Path::new("/"), &[("LC_ALL", "C")]).await;
+			assert_eq!((code, out.as_str()), (0, "1\n"), "LC_ALL=C {args:?}: {err}");
 		}
 	}
 
