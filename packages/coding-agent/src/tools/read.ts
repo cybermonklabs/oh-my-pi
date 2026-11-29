@@ -1169,7 +1169,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			discard: (context: ToolSpeculationDiscardContext) => {
 				const execution = this.#speculativeReadExecutions.get(context.toolCall.id);
 				if (execution) execution.discarded = true;
-				this.#speculativeReads.delete(context.toolCall.id);
+				this.#endSpeculativeRead(context.toolCall.id);
 			},
 		},
 	};
@@ -1206,6 +1206,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 		const absolutePath = target.resolved;
 		let snapshotDigest: string | undefined;
+		let store: EditStore | undefined;
 		try {
 			const speculativeSession = Object.create(this.session) as ToolSession;
 			Object.defineProperty(speculativeSession, "editStore", {
@@ -1222,7 +1223,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				value: () => undefined,
 				configurable: true,
 			});
-			const store = getEditStore(speculativeSession);
+			store = getEditStore(speculativeSession);
 			const speculativeTool = new ReadTool(speculativeSession);
 			// Open the authorized resolved target: between validation above and
 			// the open below the lexical symlink could be retargeted (including
@@ -1266,6 +1267,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				} satisfies LocalReadSpeculationEvidence,
 			};
 		} finally {
+			// A store no commit or discard reaches (the read was discarded or aborted while it ran, took no snapshot,
+			// or failed before it was staged) closes here, so its native snapshot does not wait for a collection.
+			if (store && this.#speculativeReads.get(context.toolCall.id)?.store !== store) store.close();
 			if (this.#speculativeReadExecutions.get(context.toolCall.id) === execution) {
 				this.#speculativeReadExecutions.delete(context.toolCall.id);
 			}
@@ -1290,8 +1294,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			appendRepeatReadHint(this.session, staged?.path ?? (context.args as ReadParams).path, result);
 			return await postProcessToolResult(result, this.name, this.session as unknown as AgentToolContext);
 		} finally {
-			this.#speculativeReads.delete(context.toolCall.id);
+			this.#endSpeculativeRead(context.toolCall.id);
 		}
+	}
+
+	/**
+	 * Ends the speculative read staged for `toolCallId`: drops it and closes its store, so the native snapshot that
+	 * store took does not wait for a garbage collection its small wrapper never triggers.
+	 */
+	#endSpeculativeRead(toolCallId: string): void {
+		this.#speculativeReads.get(toolCallId)?.store.close();
+		this.#speculativeReads.delete(toolCallId);
 	}
 
 	/**
