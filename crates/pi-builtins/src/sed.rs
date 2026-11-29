@@ -12186,6 +12186,65 @@ mod tests {
 		}
 	}
 
+	/// In the C locale GNU sed 4.9 counts a pattern space by bytes, so the two
+	/// bytes `\xc3\xa9` are two characters to a `.`. A numeric escape from
+	/// 0x80 up is the character of its code here, so the run is two
+	/// characters too (`Ã` and `©`); each answer is GNU's and the answer of
+	/// the release this one builds on.
+	#[test]
+	fn a_run_of_numeric_escapes_counts_as_characters_in_the_c_locale() {
+		for (script, expected) in [
+			(r"s/a/\xc3\xa9/;s/./X/g", "XX\n"),
+			(r"s/a/\xc3\xa9/;s/^..$/Y/", "Y\n"),
+			(r"s/a/\xc3/;s/$/\xa9/;s/^..$/Y/", "Y\n"),
+			(r"s/a/\xe9\xc3\xa9/;s/^...$/Y/", "Y\n"),
+		] {
+			let (mut host, capture) = Host::for_test("sed", "a\n", "/");
+			host.set_test_var("LC_ALL", "C");
+			let status = Sed { matches: test_matches(&[script]) }.run(&mut host);
+			assert_eq!(status, 0, "{script}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected.as_bytes(), "{script}");
+		}
+	}
+
+	/// A back-reference repeats the character a numeric escape names, in a
+	/// pattern and in what `s` and `y` write, whatever the pattern space holds
+	/// besides: U+10FFE9 twice is not `é` twice. Each answer is GNU's.
+	#[test]
+	fn a_back_reference_repeats_the_character_a_numeric_escape_names() {
+		for locale in ["C", "C.UTF-8"] {
+			for (script, stdin, expected) in [
+				// U+10FFE9 twice: not the character `é` twice.
+				(r"s/\(\xe9\)\1/X/", &b"\xf4\x8f\xbf\xa9\xf4\x8f\xbf\xa9\n"[..], &b"\xf4\x8f\xbf\xa9\xf4\x8f\xbf\xa9\n"[..]),
+				(r"s/a/\xe9\xe9/;s/\(\xe9\)\1/X/", b"a\n", b"X\n"),
+				(r"y/a/\xe9/;s/\(\xe9\)\1/X/", b"aa\n", b"X\n"),
+			] {
+				let (mut host, capture) = Host::for_test("sed", stdin, "/");
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(&[script]) }.run(&mut host);
+				assert_eq!(status, 0, "{locale} {script}: {}", capture.err());
+				assert_eq!(capture.stdout(), expected, "{locale} {script}");
+			}
+		}
+	}
+
+	/// `N`, `G`, `h` and the other commands that hold the pattern space as
+	/// text meet text after a numeric escape wrote it, not a byte that is no
+	/// character. Each answer is GNU's.
+	#[test]
+	fn a_numeric_escape_leaves_a_pattern_space_of_text() {
+		for (script, stdin, expected) in [
+			(r"s/a/\xe9/;N;s/\xe9\nb/X/", "a\nb\n", "X\n"),
+			(r"s/a/\xe9/;h;s/.*/Z/;G;s/Z\n\xe9/X/", "a\n", "X\n"),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", "C");
+			let status = Sed { matches: test_matches(&[script]) }.run(&mut host);
+			assert_eq!(status, 0, "{script}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected.as_bytes(), "{script}");
+		}
+	}
+
 	#[test]
 	fn a_character_of_the_byte_marker_block_is_that_character() {
 		// GNU sed 4.9 reads U+10FF80 to U+10FFFF written in a script as those
