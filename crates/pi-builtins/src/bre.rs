@@ -2192,4 +2192,86 @@ mod tests {
 			assert_eq!((code, out.as_str()), (0, expected), "LC_ALL={locale} sed -n {script:?}: {err}");
 		}
 	}
+
+	/// Where GNU grep checks the lines it selects with `` \` `` or `\'` before
+	/// an operator against the reading of the operator as text after the
+	/// anchor (its pattern list holds a back-reference, `-o` prints matches,
+	/// or a construct of the list makes it check: see
+	/// [`grep_escape_interval`]), it selects a line only where that reading
+	/// and the anchor repeated both match it. Where the two cannot both match,
+	/// it selects none: after an anchor earlier in the branch, in a run of
+	/// anchors, and before operators that repeat the anchor at least once.
+	/// Where it reads the anchor repeated alone, a run of anchors right after
+	/// an atom repeats its last escape, as a single escape does. GNU grep
+	/// 3.11's answers, measured as uid 1000 in each locale a row names; every
+	/// row that differs is reported.
+	#[cfg(all(unix, feature = "util.grep"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_escape_anchor_selects_only_where_both_readings_can_match() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		const BOTH: &[&str] = &["C", "C.UTF-8"];
+		const NONE: (i32, &[u8]) = (1, b"0\n");
+		let rows: &[(&[&[u8]], &[u8], (i32, &[u8]), &[&str])] = &[
+			(&[b"-c", br"\(x*\)\1\`\`\+y"], b"+y\n", NONE, BOTH),
+			(&[b"-c", br"\(x*\)\1\`\b*y"], b"y\n", NONE, BOTH),
+			(&[b"-c", b"-e", br"x*\`\`*y", b"-e", br"\(a\)\1"], b"*y\n", NONE, BOTH),
+			(&[b"-o", br"^x*\`\{,2\}y"], b"{,2}y\n", (1, b""), BOTH),
+			(&[b"-c", b"-e", br"^x*\`*y", b"-e", br"\(a\)\1"], b"*y\n", NONE, BOTH),
+			(&[b"-c", br"\(x*\)\1\`\{1\}\?z"], b"z\n", NONE, BOTH),
+			(&[b"-c", br"^x*\`\{,2\}y\|[^q]q"], b"{,2}y\n", NONE, BOTH),
+			(&[b"-cw", br"^x*\`\{,2\}y"], b"{,2}y\n", NONE, BOTH),
+			(&[b"-c", br"x*\`\`\{,2\}y"], b"{,2}y\n", NONE, BOTH),
+			(&[b"-cE", br"x*\`\`{,2}y"], b"{,2}y\n", NONE, BOTH),
+			(&[b"-cE", br"^\`{,2}y"], b"{,2}y\n", NONE, BOTH),
+			(&[b"-c", br"x*\B\`\{,2\}y"], b"{,2}y\n", NONE, &["C"]),
+			(&[b"-cE", br"\`{,2}y|[^q]q"], b"{,2}y\n", NONE, &["C.UTF-8"]),
+			(&[b"-c", b"x\\`\\{,2\\}y\\|\xff"], b"xy\n", NONE, &["C.UTF-8"]),
+			// Where the operators may repeat the anchor no time, the line that
+			// holds them as text after it is selected.
+			(&[b"-c", br"\(x*\)\1\`\{1\}\?z"], b"{1}z\n", (0, b"1\n"), BOTH),
+			(&[b"-c", br"\(x*\)\1\`\+*y"], b"+y\ny\n", (0, b"2\n"), BOTH),
+			(&[b"-o", b"-e", br"x*\`\{,2\}y", b"-e", b"[^q]q"], b"{,2}y\n", (0, b"{,2}y\n"), BOTH),
+			// After a back-reference no anchor earlier in the branch counts.
+			(&[b"-n", br"^\(x*\)\1\`*y"], b"*y\n*yay\n", (0, b"1:*y\n2:*yay\n"), BOTH),
+			// The anchor repeated alone.
+			(&[b"-n", br"x*\`\`\{,2\}y"], b"y\n{,2}y\nxy\n", (0, b"1:y\n"), BOTH),
+			(&[b"-nE", br"x*\`\`{,2}y"], b"y\n{,2}y\nxy\n", (0, b"1:y\n"), BOTH),
+			(&[b"-nE", br"^\`{,2}y"], b"y\n{,2}y\n", (0, b"1:y\n"), BOTH),
+			(&[b"-n", br"x*\B\`\{,2\}y"], b"ay\n{,2}y\n", (0, b"1:ay\n"), &["C"]),
+			// In C.UTF-8, where the pattern holds `\B`, GNU grep selects the
+			// line the text reading matches; in C a word assertion before the
+			// escape takes part, so that under `-w` it selects no line.
+			(&[b"-n", br"x*\B\`\{,2\}y"], b"ay\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			(&[b"-nw", br"\(x*\)\1\B\`*y"], b"*y\n*yay\n", (0, b"1:*y\n"), &["C.UTF-8"]),
+			(&[b"-nw", br"\(x*\)\1\B\`*y"], b"*y\n*yay\n", (1, b""), &["C"]),
+		];
+		let mut differ = Vec::new();
+		for &(args, stdin, (code, out), locales) in rows {
+			let argv: Vec<&OsStr> = std::iter::once(OsStr::new("grep"))
+				.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+				.collect();
+			for &locale in locales {
+				let (got, got_out, _) = crate::host::run_extra_bytes(
+					&argv,
+					stdin,
+					std::path::Path::new("/"),
+					&[("LC_ALL", locale)],
+				)
+				.await;
+				if (got, got_out.as_slice()) != (code, out) {
+					let shown: Vec<String> =
+						args.iter().map(|arg| format!("'{}'", arg.escape_ascii())).collect();
+					differ.push(format!(
+						"LC_ALL={locale} grep {} on \"{}\": ({got}, \"{}\"), GNU ({code}, \"{}\")",
+						shown.join(" "),
+						stdin.escape_ascii(),
+						got_out.escape_ascii(),
+						out.escape_ascii(),
+					));
+				}
+			}
+		}
+		assert!(differ.is_empty(), "{} rows differ:\n{}", differ.len(), differ.join("\n"));
+	}
 }
