@@ -1075,7 +1075,10 @@ describe("a worker that exits leaves only its subagents' records on main", () =>
 			expect({ beforeExit, afterExit, main: main.holders }, walkReport([main])).toEqual({
 				beforeExit: { view: [ALPHA_LOADED], row: true, lost: true },
 				afterExit: {
-					record: { status: "parked", mcpToolGrants: [{ server: "alpha", tool: LOADED_TOOL }] },
+					record: {
+						status: "parked",
+						mcpToolGrants: [{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number) }],
+					},
 					row: false,
 					view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] },
 				},
@@ -1148,7 +1151,10 @@ describe("a worker that exits leaves only its subagents' records on main", () =>
 			}).toEqual({
 				beforePark: { view: [ALPHA_LOADED] },
 				afterExit: {
-					record: { status: "parked", mcpToolGrants: [{ server: "alpha", tool: LOADED_TOOL }] },
+					record: {
+						status: "parked",
+						mcpToolGrants: [{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number) }],
+					},
 					view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] },
 				},
 			});

@@ -7,14 +7,19 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool, CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
-import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { MCPManager, type MCPToolGrant, type MCPToolScope } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	createMCPProxyTools,
@@ -26,16 +31,21 @@ import {
 	runSubagentFollowUpTurn,
 	runSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
+import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import { type McpManagerProtocol, RemoteMCPManager } from "@oh-my-pi/pi-coding-agent/thread/services/mcp-remote";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries } from "@oh-my-pi/pi-utils";
-import { LATE_LOADER_TOOL, LIST_DELAY_ENV, LOADED_TOOL, LOADER_TOOL } from "./fixtures/lazy-loader-mcp";
+import { LATE_LOADER_TOOL, LIST_DELAY_ENV, LOADED_TOOL, LOADER_TOOL, UNLOADER_TOOL } from "./fixtures/lazy-loader-mcp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { Cleanups, runEach } from "./helpers/cleanup";
+import { localSession } from "./helpers/local-session";
 
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "lazy-loader-mcp.ts");
+const TOOLS_LIST_CHANGED = "notifications/tools/list_changed";
 const ctx = {} as CustomToolContext;
 
 function mcpToolNames(tools: readonly { mcpToolName?: string }[]): string[] {
@@ -93,20 +103,6 @@ const BETA_LOADED = `beta/${LOADED_TOOL}`;
 /** A scope no session opened: a view opened from it starts with no grants. */
 const EMPTY_SEED = "never-opened";
 
-/** One granted tool of one server, as a closed scope hands it over and its record keeps it. */
-interface ToolGrant {
-	server: string;
-	tool: string;
-}
-
-/** A follower's view of a scope that its session's dispose closes and a revive opens again from recorded grants. */
-interface ClosableToolView extends MCPToolView {
-	/** The grants the scope's last close handed over; given, the view opens with these alone. */
-	grants?: readonly ToolGrant[];
-	/** Takes the scope's grants when its session's dispose closes it. */
-	onClose?: (grants: ToolGrant[]) => void;
-}
-
 /** A child session as its follower sees it: `dispose` runs each registered disposer once, as `AgentSession`'s does. */
 class FollowedSession implements MCPToolFollowerSession {
 	readonly #disposers: Array<() => void> = [];
@@ -119,6 +115,66 @@ class FollowedSession implements MCPToolFollowerSession {
 
 	dispose(): void {
 		for (const dispose of this.#disposers.splice(0)) dispose();
+	}
+}
+/**
+ * A worker's link to main's manager inside one thread: each call runs on `target` at once, as a
+ * synchronous call does. It keeps the scope of every `tools` fetch, and can deliver a change of
+ * main's tools to the listeners the worker subscribed.
+ */
+class InThreadManagerLink implements RemoteObject<McpManagerProtocol> {
+	readonly id = 1;
+	/** The scope each `tools` fetch named, in order. */
+	readonly toolsFetches: Array<MCPToolScope | undefined> = [];
+	readonly #listeners = new Set<() => void>();
+	readonly #serve: {
+		[K in keyof McpManagerProtocol]?: (...args: McpManagerProtocol[K]["args"]) => McpManagerProtocol[K]["result"];
+	};
+
+	constructor(target: MCPManager) {
+		this.#serve = {
+			tools: (knownVersion, scope) => {
+				this.toolsFetches.push(scope);
+				const version = target.toolViewsRevision;
+				return version === knownVersion ? { version } : { version, tools: target.getTools(scope) };
+			},
+			openToolScope: (scope, seed) => target.openToolScope(scope, seed),
+			closeToolScope: scope => target.closeToolScope(scope),
+			grantToolScope: (scope, tools) => target.grantToolScope(scope, tools),
+			onToolsChanged: listener => {
+				this.#listeners.add(listener);
+				const unsubscribe = target.addToolsChangedListener(listener);
+				return () => {
+					this.#listeners.delete(listener);
+					unsubscribe();
+				};
+			},
+		};
+	}
+
+	/** Deliver a change of main's tools to every listener still subscribed. */
+	fireToolsChanged(): void {
+		for (const listener of this.#listeners) listener();
+	}
+
+	callSync<K extends keyof McpManagerProtocol & string>(
+		method: K,
+		...args: McpManagerProtocol[K]["args"]
+	): McpManagerProtocol[K]["result"] {
+		const serve = this.#serve[method];
+		if (!serve) throw new Error(`the in-thread link serves no ${method}`);
+		return serve(...args);
+	}
+
+	async call<K extends keyof McpManagerProtocol & string>(
+		method: K,
+		...args: McpManagerProtocol[K]["args"]
+	): Promise<McpManagerProtocol[K]["result"]> {
+		return this.callSync(method, ...args);
+	}
+
+	notify<K extends keyof McpManagerProtocol & string>(method: K, ...args: McpManagerProtocol[K]["args"]): void {
+		this.callSync(method, ...args);
 	}
 }
 
@@ -152,7 +208,7 @@ describe("per-session MCP tool views", () => {
 	);
 
 	/** Follow `view` into a session of its own; teardown disposes the session unless the case did. */
-	function follow(view: ClosableToolView): { follower: MCPToolFollower; session: FollowedSession } {
+	function follow(view: MCPToolView): { follower: MCPToolFollower; session: FollowedSession } {
 		const follower = followMCPTools(manager, view);
 		const session = new FollowedSession();
 		let bound = false;
@@ -278,7 +334,7 @@ describe("per-session MCP tool views", () => {
 		const tracked = vi.spyOn(manager, "trackToolCall");
 		cleanups.add(() => tracked.mockRestore());
 		manager.openToolScope("sibling");
-		const handedOver: ToolGrant[][] = [];
+		const handedOver: MCPToolGrant[][] = [];
 		const s = follow({ scope: "S", onClose: grants => handedOver.push(grants) });
 		await callOn(manager, "S", "alpha", LOADER_TOOL, "s-load");
 		await findServerTool(manager.getTools(), "beta", LOADER_TOOL).execute!("owner-load", {}, undefined, ctx);
@@ -335,7 +391,7 @@ describe("per-session MCP tool views", () => {
 
 		expect({ afterClose, revived, afterLateCalls, stillCreditedToL, ownerAfterUntrackedCalls }).toEqual({
 			afterClose: {
-				handedOver: [[{ server: "alpha", tool: LOADED_TOOL }]],
+				handedOver: [[{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number) }]],
 				owner: [BETA_LOADED],
 				sibling: [],
 				S: { fromEmptySeed: [], fromOwner: [BETA_LOADED] },
@@ -346,6 +402,76 @@ describe("per-session MCP tool views", () => {
 			ownerAfterUntrackedCalls: [ALPHA_LOADED, BETA_LOADED],
 		});
 	}, 60_000);
+	it("a call of a view that closes and reopens while it runs grants the reopened view nothing", async () => {
+		await connect();
+		// The view opens with no seed, so it holds no grant before its call.
+		manager.openToolScope("reopened", null);
+		const alpha = manager.getConnection("alpha")?.transport;
+		const deliver = alpha?.onNotification;
+		if (!alpha || !deliver) throw new Error("expected alpha's transport onNotification to be wired");
+		const reopenedMidCall: Array<readonly MCPToolGrant[]> = [];
+		const notices = vi.spyOn(alpha, "onNotification").mockImplementation((method, params) => {
+			// The load announces its tool while its call runs: before the manager hears of it, the view's
+			// session is disposed and a revive opens the view again under the same id.
+			if (method === TOOLS_LIST_CHANGED) {
+				reopenedMidCall.push(manager.closeToolScope("reopened"));
+				manager.openToolScope("reopened", null);
+			}
+			deliver.call(alpha, method, params);
+		});
+		cleanups.add(() => notices.mockRestore());
+		await callAs(manager, "reopened", LOADER_TOOL, "reopened-load");
+		expect(reopenedMidCall).toEqual([[]]);
+		// The call belongs to the view that closed: the reopened view sees only what its revive gave it.
+		expect(loadedTools(manager.getTools("reopened"))).not.toContain(ALPHA_LOADED);
+		expect(loadedTools(manager.getTools())).not.toContain(ALPHA_LOADED);
+	}, 30_000);
+
+	it("a revived view takes back no grant for a tool its server dropped and another session's call added again", async () => {
+		await connect();
+		const closes: Array<readonly MCPToolGrant[]> = [];
+		const s = follow({ scope: "S", onClose: grants => closes.push(grants) });
+		manager.openToolScope("sibling");
+
+		// S's call loads the tool into S's view alone; S's session is then disposed, and S's grant is kept.
+		await callAs(manager, "S", LOADER_TOOL, "s-load");
+		expect(loadedTools(manager.getTools("S"))).toContain(ALPHA_LOADED);
+		expect(loadedTools(manager.getTools("sibling"))).not.toContain(ALPHA_LOADED);
+		s.session.dispose();
+		expect(closes).toMatchObject([[{ server: "alpha", tool: LOADED_TOOL }]]);
+
+		// While S is parked, the server drops the tool, and the sibling's call makes it add one of that name again.
+		await findTool(manager.getTools(), UNLOADER_TOOL).execute!("owner-unload", {}, undefined, ctx);
+		await callAs(manager, "sibling", LOADER_TOOL, "sibling-load");
+		expect(loadedTools(manager.getTools("sibling"))).toContain(ALPHA_LOADED);
+
+		// S's revive gets back none of it: the tool S was granted is gone, and the one served now is the sibling's.
+		follow({ scope: "S", grants: closes[0] });
+		expect(loadedTools(manager.getTools("S"))).not.toContain(ALPHA_LOADED);
+		expect(loadedTools(manager.getTools("sibling"))).toContain(ALPHA_LOADED);
+	}, 30_000);
+
+	it("a tools change queued at dispose fetches no tools for the closed view", async () => {
+		await connect();
+		// The follower runs in a worker: its manager reaches main's over the link.
+		const link = new InThreadManagerLink(manager);
+		const session = new FollowedSession();
+		const follower = followMCPTools(new RemoteMCPManager(link), { scope: "S" });
+		cleanups.add(() => follower.dispose());
+		// The spawn mints the session's tools from its view, then binds the session.
+		follower.proxyTools();
+		follower.bind(session);
+		expect(link.toolsFetches).toEqual(["S"]);
+
+		// A change reaches the worker, and the session is disposed before the rebind it queued runs.
+		link.fireToolsChanged();
+		session.dispose();
+		// The rebind is a queued microtask, and no signal says it ran: each zero-delay turn drains the queue.
+		for (let turn = 0; turn < 3; turn++) await Bun.sleep(0);
+
+		// The queued rebind found no session: nothing fetched the closed view's tools into the worker again.
+		expect(link.toolsFetches).toEqual(["S"]);
+	}, 30_000);
 });
 
 const GRANTS_MODEL = "fake/fake-model";
@@ -665,15 +791,114 @@ describe("an MCP tool scope's grants across a park", () => {
 			const inline = await parkAndRevive("Inline", "main", { sessionStorage: new MemorySessionStorage() });
 			const onWorker = await parkAndRevive("OnWorker", "worker");
 			const ownView = {
-				recordedGrants: [{ server: "alpha", tool: LOADED_TOOL }],
+				recordedGrants: [{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number) }],
 				revivedMcpTools: [
 					`mcp__alpha_${LOADED_TOOL}`,
 					`mcp__alpha_${LOADER_TOOL}`,
 					`mcp__alpha_${LATE_LOADER_TOOL}`,
+					`mcp__alpha_${UNLOADER_TOOL}`,
 				].sort(),
 			};
 			expect({ inline, onWorker }).toEqual({ inline: ownView, onWorker: ownView });
 		},
 		GRANTS_TEST_TIMEOUT_MS,
 	);
+	it("a parked /tan revives with the tools its own view had, not the owner's", async () => {
+		await manager.connectServers({ beta: lazyLoaderConfig() }, {}, undefined, 0);
+		setSubagentWorkerPoolForTests(undefined);
+		const model = modelRegistry.find("fake", "fake-model");
+		if (!model) throw new Error(`expected ${GRANTS_MODEL} in the model registry`);
+		const tanSettings = Settings.isolated({
+			"async.enabled": true,
+			"task.agentIdleTtlMs": 0,
+			"task.enableLsp": false,
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"todo.enabled": false,
+			"todo.reminders": false,
+			"advisor.enabled": false,
+			"tools.xdev": false,
+			modelRoles: { default: GRANTS_MODEL },
+		});
+		// The interactive session `/tan` runs in: it owns the manager and offers the owner's MCP tools.
+		const { session: owner } = await createAgentSession({
+			cwd,
+			authStorage,
+			modelRegistry,
+			model,
+			settings: tanSettings,
+			sessionManager: SessionManager.create(cwd, path.join(root, "sessions")),
+			systemPrompt: [GRANTS_AGENT.systemPrompt],
+			toolNames: ["read"],
+			mcpManager: manager,
+			mcpTools: manager.getTools(),
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			rules: [],
+			enableLsp: false,
+			hasUI: false,
+		});
+		teardown.add(() => owner.dispose());
+		teardown.add(() => MCPManager.resetForTests());
+		const jobs = owner.asyncJobManager;
+		if (!jobs) throw new Error("expected the owner's async job manager");
+		let runJob: (() => Promise<unknown>) | undefined;
+		let tanId: string | undefined;
+		const register = vi.spyOn(jobs, "register").mockImplementation((_type, _label, run, options) => {
+			tanId = options?.agentId;
+			runJob = () =>
+				run({
+					jobId: "tan-job",
+					signal: new AbortController().signal,
+					reportProgress: async () => {},
+					markRunning: () => {},
+				});
+			return "tan-job";
+		});
+		teardown.add(() => register.mockRestore());
+		// Cold revive is how a parked /tan comes back: from its transcript, bound to the owner.
+		AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
+			createPersistedSubagentReviverFactory({
+				session: owner,
+				authStorage,
+				modelRegistry,
+				settings: tanSettings,
+				enableLsp: false,
+				mcpManager: () => manager,
+			}),
+			() => 0,
+		);
+		const context = {
+			session: owner,
+			sessionManager: owner.sessionManager,
+			settings: tanSettings,
+			mcpManager: manager,
+			showError: (message: string) => {
+				throw new Error(message);
+			},
+			showWarning: () => {},
+			showStatus: () => {},
+			showHookConfirm: async () => true,
+			rebuildChatFromMessages: () => {},
+		} as unknown as InteractiveModeContext;
+
+		// The tan's call loads alpha's extra tool into its own view; the tan then finishes and parks.
+		expect(await new TanCommandController(context).start(taskOf("Tan"))).toBe(true);
+		if (!runJob || !tanId) throw new Error("expected /tan to register its job");
+		expect(await runJob()).toBe(answerOf("Tan"));
+		expect(AgentRegistry.global().get(tanId)?.status).toBe("parked");
+
+		// While it is parked, the owner loads a tool only the owner sees.
+		await findServerTool(manager.getTools(), "beta", LOADER_TOOL).execute!("owner-load", {}, undefined, ctx);
+		expect(loadedTools(manager.getTools())).toContain(BETA_LOADED);
+
+		// Woken, it holds the MCP tools its own view had at the park: its tool, not the owner's. This reads the
+		// session's tools, not its request list: a cold revive presents only the tools its transcript's
+		// `session_init` names, written before any call loaded one, so neither extra tool reaches a request.
+		const revived = localSession(await AgentLifecycleManager.global().ensureLive(tanId));
+		expect(revived.getToolByName(createMCPToolName("alpha", LOADED_TOOL))).toBeDefined();
+		expect(revived.getToolByName(createMCPToolName("beta", LOADED_TOOL))).toBeUndefined();
+	}, 120_000);
 });
