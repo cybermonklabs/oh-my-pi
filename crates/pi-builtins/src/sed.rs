@@ -577,7 +577,7 @@ mod tests {
 
 	// Return the captures for the RE applied to the specified string
 	fn caps_for<'a>(re: &str, chunk: &'a mut IOChunk) -> Captures<'a> {
-		Regex::new(re)
+		Regex::new(re, None)
 			.unwrap()
 			.captures(chunk)
 			.unwrap()
@@ -1233,8 +1233,9 @@ fn compile_address(
 			if let Some(msg) = regex_error(&re, context, icase) {
 				return compilation_error_before(lines, line, msg);
 			}
-			let regex = compile_regex(&re.pattern, context, icase, multiline, re.escaped_u)
-				.or_else(|msg| compilation_error_before(lines, line, msg))?;
+			let regex =
+				compile_regex(&re.pattern, context, icase, multiline, re.escaped_u, re.byte_markers)
+					.or_else(|msg| compilation_error_before(lines, line, msg))?;
 			Ok(Address::Re(regex.map(Rc::new)))
 		},
 		'$' => {
@@ -1361,15 +1362,16 @@ fn translate_regex(
 
 /// Compile the provided regular expression string into a corresponding engine.
 /// An empty pattern results in None, which means that the last RE employed
-/// at runtime will be used. `escaped_u` is the character that stands for `\u`
-/// in the pattern (see `RegexSource::escaped_u`). The caller places an error
-/// in the script.
+/// at runtime will be used. `escaped_u` stands for `\u` in the pattern;
+/// `byte_markers` is the pattern's [`RegexSource::byte_markers`].
+/// The caller places an error in the script.
 fn compile_regex(
 	pattern: &str,
 	context: &ProcessingContext,
 	icase: bool,
 	multiline: bool,
 	escaped_u: Option<char>,
+	byte_markers: Option<u32>,
 ) -> Result<Option<Regex>, String> {
 	if pattern.is_empty() {
 		return Ok(None);
@@ -1383,7 +1385,16 @@ fn compile_regex(
 		_ => format!("invalid regex '{pattern}': {}", e.message()),
 	})?;
 	let pattern = translated.as_deref().unwrap_or(pattern);
-	build_regex(pattern, icase, multiline, context.utf8, context.null_data, escaped_u).map(Some)
+	build_regex(
+		pattern,
+		icase,
+		multiline,
+		context.utf8,
+		context.null_data,
+		escaped_u,
+		byte_markers,
+	)
+	.map(Some)
 }
 
 /// The pattern of an `s` command with `M` as a `//` address that reuses it
@@ -1411,6 +1422,7 @@ fn compile_addr_regex(
 	icase: bool,
 	regex: &Regex,
 	escaped_u: Option<char>,
+	byte_markers: Option<u32>,
 ) -> SedResult<Option<Regex>> {
 	if context.regex_extended
 		|| context.null_data
@@ -1420,7 +1432,7 @@ fn compile_addr_regex(
 		return Ok(None);
 	}
 	let translated = translate_bre(lines, line, pattern, crate::bre::Haystack::Lines)?;
-	build_regex(&translated, icase, true, context.utf8, false, escaped_u)
+	build_regex(&translated, icase, true, context.utf8, false, escaped_u, byte_markers)
 		.map(Some)
 		.or_else(|msg| compilation_error(lines, line, msg))
 }
@@ -1465,8 +1477,8 @@ fn translate_bre(
 /// ASCII. Under `I` in a byte locale a pattern whose ranges hold other
 /// characters as written than with their ends in upper case is compiled both
 /// ways, as a [`Regex::Gated`]. Under `M` a negated bracket expression holds
-/// no newline. `escaped_u` is the character that stands for `\u` in the
-/// pattern. The caller places an error in the script.
+/// no newline. `escaped_u` stands for `\u` in the pattern, and the markers
+/// for bytes start at `byte_markers`. The caller places an error in the script.
 fn build_regex(
 	pattern: &str,
 	icase: bool,
@@ -1474,6 +1486,7 @@ fn build_regex(
 	utf8: bool,
 	null_data: bool,
 	escaped_u: Option<char>,
+	byte_markers: Option<u32>,
 ) -> Result<Regex, String> {
 	let pattern = write_escaped_u(pattern, escaped_u, icase);
 	// Under `I` glibc reads a bracket's ranges with their ends in upper case
@@ -1512,7 +1525,8 @@ fn build_regex(
 		};
 
 		// Compile into engine.
-		let compiled = Regex::new(&pattern).map_err(|e| format!("invalid regex '{pattern}': {e}"))?;
+		let compiled =
+			Regex::new(&pattern, byte_markers).map_err(|e| format!("invalid regex '{pattern}': {e}"))?;
 		Ok(if nul_lines { Regex::Lines(Box::new(compiled)) } else { compiled })
 	};
 	let matcher = compile(pattern)?;
@@ -1737,6 +1751,7 @@ fn compile_subst_command(
 		subst.ignore_case,
 		subst.multiline,
 		parsed.escaped_u,
+		parsed.byte_markers,
 	)
 	.or_else(|msg| compilation_error(lines, line, msg))?
 	.map(Rc::new);
@@ -1751,6 +1766,7 @@ fn compile_subst_command(
 			subst.ignore_case,
 			regex,
 			parsed.escaped_u,
+			parsed.byte_markers,
 		)?
 		.map(Rc::new);
 		subst.addr_utf8 = subst.addr_regex.is_some() && utf8_reads_as_s(&parsed.pattern);
@@ -2495,7 +2511,7 @@ mod tests {
 	// compile_re
 	#[test]
 	fn test_compile_re_basic() {
-		let regex = compile_regex("abc", &ctx(), false, false, None)
+		let regex = compile_regex("abc", &ctx(), false, false, None, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("abc")).unwrap());
@@ -2506,7 +2522,7 @@ mod tests {
 	fn test_compile_re_extended() {
 		let mut ctx = ctx();
 		ctx.regex_extended = true;
-		let regex = compile_regex("cc{0,}", &ctx, false, false, None)
+		let regex = compile_regex("cc{0,}", &ctx, false, false, None, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -2521,7 +2537,7 @@ mod tests {
 		// REGRESSION: `s/^\+/X/` used to substitute at the start of EVERY
 		// line, because `\+` became `+` unconditionally and `^+` compiles as
 		// `(?:^)+`. Real sed changes only lines that begin with a plus.
-		let regex = compile_regex(r"^\+", &ctx(), false, false, None)
+		let regex = compile_regex(r"^\+", &ctx(), false, false, None, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("+added")).unwrap());
@@ -2535,7 +2551,7 @@ mod tests {
 		// operator would give `{1,3}` or, after an anchor, `^{1,3}` - which
 		// fancy-regex accepts and matches at every line start.
 		for pattern in [r"\{1,3\}", r"^\{1,3\}"] {
-			let err = compile_regex(pattern, &ctx(), false, false, None)
+			let err = compile_regex(pattern, &ctx(), false, false, None, None)
 				.expect_err("a brace quantifier with no operand must not compile");
 			assert!(err.contains("repetition-operator operand invalid"), "{pattern}: {err}");
 		}
@@ -2544,7 +2560,7 @@ mod tests {
 	#[test]
 	fn test_compile_re_basic_caret_is_an_anchor_inside_a_group() {
 		// `\(^a\)` anchors in a BRE; escaping the caret matched nothing.
-		let regex = compile_regex(r"\(^alpha\)", &ctx(), false, false, None)
+		let regex = compile_regex(r"\(^alpha\)", &ctx(), false, false, None, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("alpha")).unwrap());
@@ -2553,7 +2569,7 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_case_insensitive() {
-		let regex = compile_regex("abc", &ctx(), true, false, None)
+		let regex = compile_regex("abc", &ctx(), true, false, None, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&mut IOChunk::new_from_str("abc")).unwrap());
@@ -2563,13 +2579,13 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_invalid() {
-		let result = compile_regex("a[d", &ctx(), false, false, None);
+		let result = compile_regex("a[d", &ctx(), false, false, None, None);
 		assert!(result.is_err()); // Should fail due to open bracketed expression
 	}
 
 	#[test]
 	fn test_compile_re_multiline_start() {
-		let regex = compile_regex("^bar", &ctx(), false, true, None)
+		let regex = compile_regex("^bar", &ctx(), false, true, None, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -2581,7 +2597,7 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_multiline_end() {
-		let regex = compile_regex("foo$", &ctx(), false, true, None)
+		let regex = compile_regex("foo$", &ctx(), false, true, None, None)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -4012,7 +4028,7 @@ use crate::sed::error_handling::SedResult;
 use crate::sed::{
 	command::{RE_DUP_MAX, RegexMode},
 	error_handling::compilation_error,
-	fast_regex::byte_marker,
+	fast_regex::{TOP_BYTE_MARKERS, byte_marker},
 	script_char_provider::ScriptCharProvider,
 	script_line_provider::ScriptLineProvider,
 };
@@ -4204,13 +4220,49 @@ pub fn parse_byte_escape(line: &mut ScriptCharProvider) -> Option<u8> {
 }
 
 /// Append to a pattern the bytes numeric escapes name: where they are UTF-8
-/// the characters they encode, and each other byte as its marker (see
-/// [`byte_marker`]), which the engines read as that byte.
-fn push_pattern_bytes(pattern: &mut String, bytes: &[u8]) {
+/// the characters they encode, and each other byte as its marker in the top
+/// block (see [`byte_marker`]), which the engines read as that byte; `markers`
+/// notes where each marker starts, for [`place_byte_markers`].
+fn push_pattern_bytes(pattern: &mut String, bytes: &[u8], markers: &mut Vec<usize>) {
 	for chunk in bytes.utf8_chunks() {
 		pattern.push_str(chunk.valid());
-		pattern.extend(chunk.invalid().iter().copied().map(byte_marker));
+		for &byte in chunk.invalid() {
+			markers.push(pattern.len());
+			pattern.push(byte_marker(TOP_BYTE_MARKERS, byte));
+		}
 	}
+}
+
+/// Moves the byte markers [`push_pattern_bytes`] wrote at `markers` in
+/// `pattern` to the first block of 128 private-use characters, from the top
+/// of planes 15 and 16 down, that no other character of `pattern` falls in,
+/// as grep picks its stand-ins: a character the script writes in the top
+/// block is then that character, not a byte. Returns the block's first
+/// character, or `None` where the pattern names no byte that is not UTF-8.
+/// Where the pattern holds a character of every block, the markers stay in
+/// the top one.
+fn place_byte_markers(pattern: &mut String, markers: &[usize]) -> Option<u32> {
+	if markers.is_empty() {
+		return None;
+	}
+	let held = |base: u32| {
+		let mut next = markers.iter().peekable();
+		pattern.char_indices().any(|(at, c)| {
+			next.next_if_eq(&&at).is_none() && (base..base + 0x80).contains(&u32::from(c))
+		})
+	};
+	let base = (0..0x400)
+		.map(|block| TOP_BYTE_MARKERS - 0x80 * block)
+		.find(|&base| !held(base))
+		.unwrap_or(TOP_BYTE_MARKERS);
+	if base != TOP_BYTE_MARKERS {
+		for &at in markers {
+			let marker = pattern[at..].chars().next().expect("a marker starts here");
+			let moved = char::from_u32(u32::from(marker) - TOP_BYTE_MARKERS + base).expect("a scalar value");
+			pattern.replace_range(at..at + marker.len_utf8(), moved.encode_utf8(&mut [0; 4]));
+		}
+	}
+	Some(base)
 }
 
 /// Parse a POSIX RE character class returning it as a string.
@@ -4362,20 +4414,24 @@ const ESCAPED_U: char = '\u{FDD0}';
 #[derive(Debug)]
 pub struct RegexSource {
 	/// The pattern, with sed's character escapes decoded.
-	pub pattern:   String,
+	pub pattern:      String,
 	/// An invalid interval; GNU reports it only once the whole command is
 	/// read.
-	pub error:     Option<&'static str>,
+	pub error:        Option<&'static str>,
 	/// The bytes of `pattern` before `error`, where an earlier error of the
 	/// pattern would come first (see `compiler::regex_error`).
-	pub error_at:  usize,
+	pub error_at:     usize,
 	/// The character `pattern` holds for each `\u` outside a bracket, one it
 	/// holds nowhere else, or `None` where it holds no such `\u`. GNU sed
 	/// reads it as the letter `u`, and under `I` as matching nothing
 	/// (measured: `sed 's/\u0061/X/I'` leaves `u0061` and `U0061`, and
 	/// `s/x\u*/Y/I` makes `xu` `Yu`). The flags come after the pattern, so
 	/// the compiler writes it once it knows them.
-	pub escaped_u: Option<char>,
+	pub escaped_u:    Option<char>,
+	/// The first of the 128 characters that stand in `pattern` for the bytes
+	/// 0x80 to 0xFF its numeric escapes name, where it names one that is not
+	/// UTF-8 (see [`place_byte_markers`]).
+	pub byte_markers: Option<u32>,
 }
 
 /// Writes each `\u` of `pattern`, the [`ESCAPED_U`] at each of the byte
@@ -4426,6 +4482,7 @@ pub fn parse_regex(
 	let mut error_at = 0;
 	// Where `result` holds an `ESCAPED_U` for a `\u`.
 	let mut escaped_u_at = Vec::new();
+	let mut markers = Vec::new();
 	while !line.eol() {
 		match line.current() {
 			'[' if delimiter != '[' => {
@@ -4490,7 +4547,7 @@ pub fn parse_regex(
 						};
 						bytes.push(byte);
 					}
-					push_pattern_bytes(&mut result, &bytes);
+					push_pattern_bytes(&mut result, &bytes, &mut markers);
 					continue;
 				}
 				// GNU sed reads `\u` and `\U` in a regex as the letters: they
@@ -4541,8 +4598,11 @@ pub fn parse_regex(
 			},
 
 			c if c == delimiter => {
+				// Moving byte markers preserves their width. Mark `\u` second
+				// because it can change the offsets in `markers`.
+				let byte_markers = place_byte_markers(&mut result, &markers);
 				let escaped_u = mark_escaped_u(&mut result, &escaped_u_at, &mut error_at);
-				return Ok(RegexSource { pattern: result, error, error_at, escaped_u });
+				return Ok(RegexSource { pattern: result, error, error_at, escaped_u, byte_markers });
 			},
 			c => result.push(c),
 		}
@@ -7535,7 +7595,6 @@ static NEEDS_RE: LazyLock<RustRegex> = LazyLock::new(|| {
              | \\[WwDdSsPp]      # Unicode classes
              | \\[AzBb<>]        # Empty matches
              | \\[0-9]           # Back-references
-             | [\x{10FF80}-\x{10FFFF}] # Bytes numeric escapes name
            )
         ",
 	)
@@ -7654,25 +7713,36 @@ impl LiteralMatcher {
 	}
 }
 
-/// The character that stands, in a pattern, for a byte from 0x80 up that a
-/// numeric escape names and that is no character (`\xe9`): a private-use
-/// character of the last plane, which no step of the BRE translation reads
-/// as syntax. The byte engine reads it back as that byte ([`spell_bytes`]).
-pub fn byte_marker(byte: u8) -> char {
-	char::from_u32(0x10_FF00 + u32::from(byte)).expect("a scalar value")
+/// The first of the top block of 128 private-use characters in plane 16,
+/// where a pattern's byte markers go unless the pattern holds one of them
+/// (see `compiler::place_byte_markers`).
+pub const TOP_BYTE_MARKERS: u32 = 0x10_FF80;
+
+/// The character that stands, in a pattern whose markers start at `markers`,
+/// for a byte from 0x80 up that a numeric escape names and that is no
+/// character (`\xe9`): a private-use character of planes 15 and 16, which no
+/// step of the BRE translation reads as syntax. The byte engine reads it back
+/// as that byte ([`spell_bytes`]).
+pub fn byte_marker(markers: u32, byte: u8) -> char {
+	char::from_u32(markers + u32::from(byte - 0x80)).expect("a scalar value")
 }
 
-/// Spell for `regex::bytes` each byte marker (see [`byte_marker`]) of
-/// `pattern`: in Unicode mode `\xHH` names a character, `(?-u:\xHH)` the byte.
-fn spell_bytes(pattern: &str) -> std::borrow::Cow<'_, str> {
-	let is_marker = |c: char| ('\u{10FF80}'..='\u{10FFFF}').contains(&c);
-	if !pattern.contains(is_marker) {
+/// Spell for `regex::bytes` each byte marker of `pattern`, the 128 characters
+/// from `markers` (see [`byte_marker`]): in Unicode mode `\xHH` names a
+/// character, `(?-u:\xHH)` the byte. A pattern that names no byte (`None`)
+/// has no marker, so each of its characters is that character.
+fn spell_bytes(pattern: &str, markers: Option<u32>) -> std::borrow::Cow<'_, str> {
+	let Some(markers) = markers else {
+		return std::borrow::Cow::Borrowed(pattern);
+	};
+	let byte = |c: char| u32::from(c).checked_sub(markers).filter(|&offset| offset < 0x80);
+	if !pattern.chars().any(|c| byte(c).is_some()) {
 		return std::borrow::Cow::Borrowed(pattern);
 	}
 	let mut result = String::with_capacity(pattern.len() + 8);
 	for c in pattern.chars() {
-		if is_marker(c) {
-			let _ = write!(result, r"(?-u:\x{:02X})", u32::from(c) - 0x10_FF00);
+		if let Some(offset) = byte(c) {
+			let _ = write!(result, r"(?-u:\x{:02X})", 0x80 + offset);
 		} else {
 			result.push(c);
 		}
@@ -8000,13 +8070,15 @@ fn compile_nested<T: Send>(pattern: &str, compile: impl FnOnce() -> T + Send) ->
 }
 
 impl Regex {
-	/// Construct the most efficient RE-like matching engine possible.
-	pub fn new(pattern: &str) -> Result<Self, Box<dyn Error>> {
+	/// Construct the most efficient RE-like matching engine possible for
+	/// `pattern`, whose byte markers, where it names a byte, start at
+	/// `byte_markers` (see [`byte_marker`]).
+	pub fn new(pattern: &str, byte_markers: Option<u32>) -> Result<Self, Box<dyn Error>> {
 		if NEEDS_FANCY_RE.is_match(pattern) {
 			let inside_chars = searched_by_byte(pattern).then(OnceCell::new);
 			Ok(Self::Fancy(FancyRegex::new(&ensure_dotall(pattern))?, inside_chars))
-		} else if NEEDS_RE.is_match(pattern) {
-			let spelled = spell_bytes(&ensure_dotall(pattern)).into_owned();
+		} else if byte_markers.is_some() || NEEDS_RE.is_match(pattern) {
+			let spelled = spell_bytes(&ensure_dotall(pattern), byte_markers).into_owned();
 			let (regex, longest) = compile_nested(&spelled, || {
 				let regex = ByteRegexBuilder::new(&spelled).nest_limit(NEST_LIMIT).build();
 				(regex, Longest::new(&spelled))
@@ -8501,25 +8573,25 @@ mod tests {
 	// Regex::new
 	#[test]
 	fn assert_byte_selection() {
-		let re = Regex::new(r"x*").unwrap();
+		let re = Regex::new(r"x*", None).unwrap();
 		assert!(matches!(re, Regex::Byte(..)));
 	}
 
 	#[test]
 	fn assert_fancy() {
-		let re = Regex::new(r"(.)\1").unwrap();
+		let re = Regex::new(r"(.)\1", None).unwrap();
 		assert!(matches!(re, Regex::Fancy(..)));
 	}
 
 	#[test]
 	fn assert_literal() {
-		let re = Regex::new(r"x\.").unwrap();
+		let re = Regex::new(r"x\.", None).unwrap();
 		assert!(matches!(re, Regex::Literal(_)));
 	}
 
 	#[test]
 	fn handles_invalid_regex_gracefully() {
-		let err = Regex::new("(").unwrap_err().to_string();
+		let err = Regex::new("(", None).unwrap_err().to_string();
 		assert!(
 			err.contains("unclosed group") || err.contains("error parsing"),
 			"Unexpected error: {err:?}"
@@ -11727,6 +11799,29 @@ mod tests {
 			let status = Sed { matches: test_matches(&[script, "in"]) }.run(&mut host);
 			assert_eq!(status, 0, "{locale} {script}: {}", capture.err());
 			assert_eq!(capture.stdout(), expected, "{locale} {script}");
+		}
+	}
+
+	#[test]
+	fn a_character_of_the_byte_marker_block_is_that_character() {
+		// GNU sed 4.9 reads U+10FF80 to U+10FFFF written in a script as those
+		// characters, beside the bytes that numeric escapes name in the same
+		// pattern, in a pattern, a bracket expression and an address.
+		let lines = |line: &str| format!("{line}\n").into_bytes();
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &["s/\u{10ffe9}/X/"][..], lines("\u{10ffe9}"), &b"X\n"[..]),
+			("C", &["s/\u{10ffe9}/X/"], lines("\u{10ffe9}"), b"X\n"),
+			("C.UTF-8", &["s/\u{10ff80}/X/"], lines("\u{10ff80}"), b"X\n"),
+			("C.UTF-8", &["-n", "/\u{10ffe9}/p"], lines("\u{10ffe9}"), "\u{10ffe9}\n".as_bytes()),
+			("C.UTF-8", &["s/[\u{10ffe9}]/X/"], lines("a\u{10ffe9}b"), b"aXb\n"),
+			("C.UTF-8", &["s/\u{10ffe9}\\xe9/X/"], b"\xf4\x8f\xbf\xa9\xe9\n".to_vec(), b"X\n"),
+			("C", &["s/\\xff\u{10ffff}/X/"], b"x\xff\xf4\x8f\xbf\xbf\n".to_vec(), b"xX\n"),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			assert_eq!(status, 0, "{locale} {args:?}: {}", capture.err());
+			assert_eq!(capture.stdout(), expected, "{locale} {args:?}");
 		}
 	}
 
