@@ -298,7 +298,7 @@ pub(crate) fn turkic_byte_upper_cases(_host: &Host) -> Option<Box<[u8; 256]>> {
 ///   `0xDD` in tr_TR.ISO-8859-9, `é` and `É` in de_DE.ISO-8859-1;
 /// - the bytes of a **bracket expression**, which [`Self::list_bytes`] asks the
 ///   C library's own regex for, one byte at a time, as GNU grep does for a
-///   range (there the dfa gives the question to the system's regex): its
+///   range (it gives the range to the system's regex): its
 ///   classes by `isalpha_l` and the like, and a range by the collation
 ///   sequence of the locale, which `strcoll_l` does not give (`[a-z]` holds no
 ///   `A` there, and `i` in tr_TR.ISO-8859-9 lies before `a`).
@@ -313,6 +313,10 @@ pub(crate) struct ByteLocale {
 	pub(crate) upper: [u8; 256],
 	/// Whether each byte is a word character.
 	pub(crate) word:  [bool; 256],
+	/// What the C library said of each text asked, by the text, the `regcomp`
+	/// flags and the terminator ([`ByteLocale::list_bytes`]).
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	asked:            std::cell::RefCell<HashMap<(Vec<u8>, libc::c_int, Option<u8>), ListedBytes>>,
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -351,7 +355,12 @@ impl ByteLocale {
 				libc::freelocale(base);
 				return None;
 			}
-			let mut locale = Self { handle, upper: [0; 256], word: [false; 256] };
+			let mut locale = Self {
+				handle,
+				upper: [0; 256],
+				word: [false; 256],
+				asked: std::cell::RefCell::default(),
+			};
 			for byte in 0..=255u8 {
 				let c = libc::c_int::from(byte);
 				locale.upper[usize::from(byte)] = toupper_l(c, handle) as u8;
@@ -364,28 +373,81 @@ impl ByteLocale {
 	/// The bytes that the bracket expression `list` (its `[` and `]` included,
 	/// in POSIX's syntax) holds, as the C library's regex reads it in this
 	/// locale, under `-i` (`ignore_case`) as `REG_ICASE` reads it: each byte
-	/// but the newline is tried as a line of its own.
-	pub(crate) fn list_bytes(&self, list: &[u8], ignore_case: bool) -> ListedBytes {
+	/// but the line's `terminator` is tried as a line of its own, the NUL
+	/// included. A list of patterns asks the same list again and again, so the
+	/// answer is kept by the list's text.
+	pub(crate) fn list_bytes(
+		&self,
+		list: &[u8],
+		ignore_case: bool,
+		terminator: u8,
+	) -> ListedBytes {
+		self.ask_regex(list, Self::flags(false, ignore_case), Some(terminator))
+	}
+
+	/// Whether the C library's regex accepts the bracket expression `list`,
+	/// where only its refusal matters (`ListedBytes::InvalidRange`): it asks
+	/// for no byte, so a list it accepts holds none here.
+	pub(crate) fn list_compiles(&self, list: &[u8], ignore_case: bool) -> ListedBytes {
+		self.ask_regex(list, Self::flags(false, ignore_case), None)
+	}
+
+	/// Whether the C library's regex refuses `pattern`, a BRE (an ERE where
+	/// `extended`), for a range that ends before it starts ("Invalid range
+	/// end"), under `-i` as `REG_ICASE` reads it. Any other error is none here.
+	pub(crate) fn refuses_range(&self, pattern: &[u8], extended: bool, ignore_case: bool) -> bool {
+		matches!(
+			self.ask_regex(pattern, Self::flags(extended, ignore_case), None),
+			ListedBytes::InvalidRange
+		)
+	}
+
+	/// The flags `regcomp` is given: nothing is asked of a match's place.
+	fn flags(extended: bool, ignore_case: bool) -> libc::c_int {
+		libc::REG_NOSUB
+			| if extended { libc::REG_EXTENDED } else { 0 }
+			| if ignore_case { libc::REG_ICASE } else { 0 }
+	}
+
+	/// What the C library says of `text`, kept by its text, the flags and the
+	/// terminator (none where no byte is asked).
+	fn ask_regex(&self, text: &[u8], flags: libc::c_int, terminator: Option<u8>) -> ListedBytes {
+		let key = (text.to_vec(), flags, terminator);
+		if let Some(listed) = self.asked.borrow().get(&key) {
+			return listed.clone();
+		}
+		let listed = self.read_regex(text, flags, terminator);
+		self.asked.borrow_mut().insert(key, listed.clone());
+		listed
+	}
+
+	fn read_regex(&self, text: &[u8], flags: libc::c_int, terminator: Option<u8>) -> ListedBytes {
 		unsafe extern "C" {
 			fn uselocale(locale: libc::locale_t) -> libc::locale_t;
 		}
-		let Ok(list) = std::ffi::CString::new(list) else {
+		/// The `REG_STARTEND` flag of `regexec`, a glibc extension: it reads
+		/// the bytes `pmatch[0]` bounds and not a string up to its NUL, so
+		/// that the NUL can be asked about.
+		const REG_STARTEND: libc::c_int = 4;
+		let Ok(text) = std::ffi::CString::new(text) else {
 			return ListedBytes::Unread;
 		};
-		let flags = libc::REG_NOSUB | if ignore_case { libc::REG_ICASE } else { 0 };
 		// SAFETY: `regex` is made by `regcomp` before any other use and freed
 		// after the last; `uselocale` sets this thread's locale alone, and the
 		// previous one is put back before returning.
 		unsafe {
 			let previous = uselocale(self.handle);
 			let mut regex: libc::regex_t = std::mem::zeroed();
-			let compiled = libc::regcomp(&mut regex, list.as_ptr(), flags);
+			let compiled = libc::regcomp(&mut regex, text.as_ptr(), flags);
 			let listed = if compiled == 0 {
 				let mut bytes = [false; 256];
-				for byte in (1..=255u8).filter(|&byte| byte != b'\n') {
-					let line = [byte as libc::c_char, 0];
-					let hit = libc::regexec(&regex, line.as_ptr(), 0, std::ptr::null_mut(), 0) == 0;
-					bytes[usize::from(byte)] = hit;
+				if let Some(terminator) = terminator {
+					for byte in (0..=255u8).filter(|&byte| byte != terminator) {
+						let line = [byte as libc::c_char];
+						let mut found = libc::regmatch_t { rm_so: 0, rm_eo: 1 };
+						let hit = libc::regexec(&regex, line.as_ptr(), 1, &mut found, REG_STARTEND);
+						bytes[usize::from(byte)] = hit == 0;
+					}
 				}
 				libc::regfree(&mut regex);
 				ListedBytes::Bytes(bytes)
@@ -415,12 +477,26 @@ impl ByteLocale {
 		None
 	}
 
-	pub(crate) fn list_bytes(&self, _list: &[u8], _ignore_case: bool) -> ListedBytes {
+	pub(crate) fn list_bytes(
+		&self,
+		_list: &[u8],
+		_ignore_case: bool,
+		_terminator: u8,
+	) -> ListedBytes {
 		ListedBytes::Unread
+	}
+
+	pub(crate) fn list_compiles(&self, _list: &[u8], _ignore_case: bool) -> ListedBytes {
+		ListedBytes::Unread
+	}
+
+	pub(crate) fn refuses_range(&self, _pattern: &[u8], _extended: bool, _ignore_case: bool) -> bool {
+		false
 	}
 }
 
 /// What [`ByteLocale::list_bytes`] found.
+#[derive(Clone)]
 pub(crate) enum ListedBytes {
 	/// The bytes the expression holds.
 	Bytes([bool; 256]),
