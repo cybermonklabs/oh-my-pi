@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the `sed` builtin's case conversions in a replacement reading a character that numeric escapes spell one byte each as one character for each escape: `s/a/\U\xc3\xa9/` now writes `É` as GNU sed 4.9 does, where it wrote `Ã©`
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

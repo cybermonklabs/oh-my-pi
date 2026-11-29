@@ -212,6 +212,18 @@ pub enum ReplacementPart {
 	Group(u32),           // \1 to \9
 	Case(CaseConversion), // \U, \L, \E, \u, \l (GNU extension)
 	Unconverted(char),    // \ before a non-ASCII character: copied as it is
+	/// Normal text in which numeric escapes spell characters byte by byte
+	Spelled { text: String, chars: Vec<SpelledChar> },
+}
+
+/// A character outside ASCII that numeric escapes spell in UTF-8, one byte
+/// each, such as `é` for `\xc3\xa9`. The text holds the character of each
+/// escape's value at `start..end`, as a regex, an address and `y` read them.
+#[derive(Debug)]
+pub struct SpelledChar {
+	pub start: usize,
+	pub end:   usize,
+	pub ch:    char,
 }
 
 /// A case conversion of the text that follows it in a replacement
@@ -291,8 +303,14 @@ impl CaseState {
 	/// Append one piece of the replacement, converted as GNU sed does: a
 	/// byte that is no character is copied, and drops a `\u` or `\l` not
 	/// yet used, while `\U` and `\L` go on past it; a NUL ends the
-	/// conversion of the piece, whose rest is copied as it is.
-	fn append(&mut self, text: &[u8], result: &mut Vec<u8>) {
+	/// conversion of the piece, whose rest is copied as it is. Where numeric
+	/// escapes spell a character (`spelled`) that the conversion changes,
+	/// they give the changed character, as GNU sed reads their bytes
+	/// together. Where the conversion leaves that character as it is, the
+	/// character of each escape's value is converted on its own: a regex,
+	/// an address and `y` read the same escapes as those characters, so
+	/// they still match what the replacement wrote.
+	fn append(&mut self, text: &[u8], spelled: &[SpelledChar], result: &mut Vec<u8>) {
 		if self.run.is_none() && self.next.is_none() {
 			// No conversion is pending: copy the piece without reading it.
 			result.extend_from_slice(text);
@@ -309,15 +327,27 @@ impl CaseState {
 			return;
 		}
 		let mut next = self.next.take();
+		let mut spelled = spelled.iter().peekable();
 		let mut copied = 0;
 		'chunks: for chunk in text.utf8_chunks() {
-			for ch in chunk.valid().chars() {
+			let mut chars = chunk.valid().chars();
+			while let Some(ch) = chars.next() {
 				// Past a `\u` or `\l` alone, the rest is copied as it is.
 				let Some(case) = next.take().or(self.run) else {
 					break 'chunks;
 				};
 				if ch == '\0' {
 					break 'chunks;
+				}
+				if let Some(s) = spelled.next_if(|s| s.start == copied) {
+					let mapped = case.map(s.ch);
+					if mapped != s.ch {
+						result.extend_from_slice(mapped.encode_utf8(&mut [0; 4]).as_bytes());
+						// Go on after the characters of the escapes.
+						chars = chars.as_str()[s.end - copied - ch.len_utf8()..].chars();
+						copied = s.end;
+						continue;
+					}
 				}
 				result.extend_from_slice(case.map(ch).encode_utf8(&mut [0; 4]).as_bytes());
 				copied += ch.len_utf8();
@@ -382,10 +412,13 @@ impl ReplacementTemplate {
 		let mut case = CaseState::default();
 		for part in &self.parts {
 			match part {
-				ReplacementPart::Literal(s) => case.append(s.as_bytes(), result),
-				ReplacementPart::WholeMatch => case.append(caps.get(0).unwrap().as_bytes(), result),
+				ReplacementPart::Literal(s) => case.append(s.as_bytes(), &[], result),
+				ReplacementPart::Spelled { text, chars } => case.append(text.as_bytes(), chars, result),
+				ReplacementPart::WholeMatch => {
+					case.append(caps.get(0).unwrap().as_bytes(), &[], result);
+				},
 				ReplacementPart::Group(n) => {
-					case.append(caps.get(*n as usize).map_or(&[][..], |m| m.as_bytes()), result);
+					case.append(caps.get(*n as usize).map_or(&[][..], |m| m.as_bytes()), &[], result);
 				},
 				ReplacementPart::Case(conversion) => case.set(*conversion),
 				ReplacementPart::Unconverted(ch) => case.append_unconverted(*ch, result),
@@ -398,8 +431,9 @@ impl ReplacementTemplate {
 		let mut case = CaseState::default();
 		for part in &self.parts {
 			match part {
-				ReplacementPart::Literal(s) => case.append(s.as_bytes(), result),
-				ReplacementPart::WholeMatch => case.append(m.as_bytes(), result),
+				ReplacementPart::Literal(s) => case.append(s.as_bytes(), &[], result),
+				ReplacementPart::Spelled { text, chars } => case.append(text.as_bytes(), chars, result),
+				ReplacementPart::WholeMatch => case.append(m.as_bytes(), &[], result),
 				ReplacementPart::Group(_) => panic!("unexpected Regex group replacement"),
 				ReplacementPart::Case(conversion) => case.set(*conversion),
 				ReplacementPart::Unconverted(ch) => case.append_unconverted(*ch, result),
@@ -805,7 +839,7 @@ use crate::host::ShellPaths;
 use crate::sed::{
 	command::{
 		Address, CaseConversion, Command, CommandData, LineSource, ProcessingContext, RegexMode,
-		ReplacementPart, ReplacementTemplate, Substitution, Transliteration,
+		ReplacementPart, ReplacementTemplate, SpelledChar, Substitution, Transliteration,
 	},
 	delimited_parser::{ERR_UNTERMINATED_Y, parse_char_escape, parse_regex, parse_transliteration},
 	error_handling::{
@@ -1450,6 +1484,75 @@ fn exclude_newline_from_negated_classes(pattern: &str) -> String {
 	result
 }
 
+/// The text of a literal part of a replacement while it is compiled, with
+/// each numeric escape in it whose byte (its value modulo 256, as GNU sed
+/// reads it) is from 0x80 up: where the character of its value is in the
+/// text, and the byte.
+#[derive(Default)]
+struct LiteralText {
+	text:    String,
+	escapes: Vec<(usize, usize, u8)>,
+}
+
+impl LiteralText {
+	const fn is_empty(&self) -> bool {
+		self.text.is_empty()
+	}
+
+	fn push(&mut self, c: char) {
+		self.text.push(c);
+	}
+
+	/// Push the character of a numeric escape's value.
+	fn push_escape(&mut self, value: char) {
+		let start = self.text.len();
+		self.text.push(value);
+		let byte = value as u32 as u8;
+		if byte >= 0x80 {
+			self.escapes.push((start, self.text.len(), byte));
+		}
+	}
+
+	/// Take the text as a part. Escapes next to each other whose bytes make
+	/// a character in UTF-8 spell that character.
+	fn take(&mut self) -> ReplacementPart {
+		let text = std::mem::take(&mut self.text);
+		let mut chars = Vec::new();
+		let mut i = 0;
+		while i < self.escapes.len() {
+			let width = match self.escapes[i].2 {
+				0xc2..=0xdf => 2,
+				0xe0..=0xef => 3,
+				0xf0..=0xf4 => 4,
+				_ => 1,
+			};
+			if width > 1
+				&& let Some(run) = self.escapes.get(i..i + width)
+				&& run.windows(2).all(|pair| pair[0].1 == pair[1].0)
+			{
+				let mut bytes = [0; 4];
+				for (byte, escape) in bytes.iter_mut().zip(run) {
+					*byte = escape.2;
+				}
+				if let Ok(spelled) = std::str::from_utf8(&bytes[..width])
+					&& let Some(ch) = spelled.chars().next()
+				{
+					chars.push(SpelledChar { start: run[0].0, end: run[width - 1].1, ch });
+					i += width;
+					continue;
+				}
+			}
+			i += 1;
+		}
+		self.escapes.clear();
+		if chars.is_empty() {
+			ReplacementPart::Literal(text)
+		} else {
+			ReplacementPart::Spelled { text, chars }
+		}
+	}
+}
+
 /// Compile a regular expression replacement string. Outside `posix` mode
 /// `\U`, `\L`, `\E`, `\u` and `\l` convert case, as in GNU sed.
 pub fn compile_replacement(
@@ -1458,7 +1561,7 @@ pub fn compile_replacement(
 	posix: bool,
 ) -> SedResult<ReplacementTemplate> {
 	let mut parts = Vec::new();
-	let mut literal = String::new();
+	let mut literal = LiteralText::default();
 
 	let delimiter = line.current();
 	line.advance();
@@ -1468,7 +1571,7 @@ pub fn compile_replacement(
 			c if c == delimiter => {
 				line.advance(); // skip closing delimiter
 				if !literal.is_empty() {
-					parts.push(ReplacementPart::Literal(literal));
+					parts.push(literal.take());
 				}
 				return Ok(ReplacementTemplate::new(parts));
 			},
@@ -1492,7 +1595,7 @@ pub fn compile_replacement(
 						let ref_num = c.to_digit(10).unwrap();
 
 						if !literal.is_empty() {
-							parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+							parts.push(literal.take());
 						}
 						if ref_num == 0 {
 							parts.push(ReplacementPart::WholeMatch);
@@ -1507,7 +1610,7 @@ pub fn compile_replacement(
 					// ended starts again.
 					'\\' | '&' => {
 						literal.push(line.current());
-						parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+						parts.push(literal.take());
 						line.advance();
 					},
 
@@ -1520,7 +1623,7 @@ pub fn compile_replacement(
 					// Case conversion
 					c @ ('U' | 'L' | 'E' | 'u' | 'l') if !posix => {
 						if !literal.is_empty() {
-							parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+							parts.push(literal.take());
 						}
 						parts.push(ReplacementPart::Case(match c {
 							'U' => CaseConversion::Upper,
@@ -1543,7 +1646,11 @@ pub fn compile_replacement(
 							parse_char_escape(line)
 						};
 						if let Some(decoded) = decoded {
-							literal.push(decoded);
+							if numeric {
+								literal.push_escape(decoded);
+							} else {
+								literal.push(decoded);
+							}
 							// GNU reads `\c\\` as one escape, the control character
 							// of `\`, so what follows it is plain text.
 							if control && decoded == '\x1c' && !line.eol() && line.current() == '\\' {
@@ -1552,7 +1659,7 @@ pub fn compile_replacement(
 							// GNU reads a numeric escape that gives `&` or `\` as
 							// `\&` or `\\`, which end a piece.
 							if numeric && matches!(decoded, '&' | '\\') {
-								parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+								parts.push(literal.take());
 							}
 						} else {
 							// GNU drops the backslash of an unknown escape, which
@@ -1561,10 +1668,10 @@ pub fn compile_replacement(
 							let c = line.current();
 							if c.is_ascii() {
 								literal.push(c);
-								parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+								parts.push(literal.take());
 							} else {
 								if !literal.is_empty() {
-									parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+									parts.push(literal.take());
 								}
 								parts.push(ReplacementPart::Unconverted(c));
 							}
@@ -1576,7 +1683,7 @@ pub fn compile_replacement(
 
 			'&' => {
 				if !literal.is_empty() {
-					parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+					parts.push(literal.take());
 				}
 				parts.push(ReplacementPart::WholeMatch);
 				line.advance();
@@ -11136,6 +11243,37 @@ mod tests {
 			let (code, capture) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
 			let stdout = capture.stdout();
 			assert_eq!((code, stdout.as_slice()), (0, expected), "{script}: {}", capture.err());
+		}
+	}
+
+	/// GNU sed 4.9 reads the bytes of numeric escapes together, so in a case
+	/// conversion escapes that spell a character in UTF-8, one byte each,
+	/// give that character's case. Where the conversion leaves the character
+	/// as it is, each escape still gives the character of its value, as
+	/// without a conversion: a regex, an address and `y` read the same
+	/// escapes that way, so they match what the replacement wrote, as GNU's
+	/// do. GNU's output in C.UTF-8.
+	#[test]
+	fn case_conversion_reads_the_character_that_numeric_escapes_spell() {
+		for (script, expected) in [
+			(r"s/a/\U\xc3\xa9/", "É\n"),
+			(r"s/a/\u\xc3\xa9x/", "Éx\n"),
+			(r"s/\(x*\)a/\u\1\xc3\xa9/", "É\n"),
+			(r"s/a/\U\o303\o251\d195\d169/", "ÉÉ\n"),
+			(r"s/a/\L\xc3\x89/", "é\n"),
+			(r"s/a/\L\xe2\x84\xa6/", "ω\n"),
+			(r"s/a/\U\xf0\x90\x90\xa8/", "𐐀\n"),
+			(r"s/a/\u\xc3\xa9\xc3\xa9/;s/\xc3\xa9/Y/", "ÉY\n"),
+			(r"s/a/\xe9/;s/\xe9/Y/", "Y\n"),
+			(r"s/a/\xc3\xa9/;s/\xc3\xa9/Y/", "Y\n"),
+			(r"s/a/\U\xc3\x89/;s/\xc3\x89/Y/", "Y\n"),
+			(r"s/a/\U\xc3\x89/;/\xc3\x89/d", ""),
+			(r"s/a/\L\xe9/;s/\xe9/Y/", "Y\n"),
+			(r"s/a/\xe9\Ux/;s/\xe9/Y/", "YX\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{script}: {}", capture.err());
 		}
 	}
 
