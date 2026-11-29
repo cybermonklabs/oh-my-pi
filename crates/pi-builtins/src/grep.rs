@@ -6499,7 +6499,7 @@ mod tests {
 		}
 
 		// An ERE skips it, as GNU grep does with a warning, and after an
-		// anchor it repeats the anchor, as GNU's dfa reads it: `a^+` can
+		// anchor it repeats the anchor, as GNU grep reads it: `a^+` can
 		// never match, and `a$*` is `a` anywhere.
 		for (pattern, expected) in [("^+", (0, "5\n")), ("a^+", (1, "0\n")), ("a$*", (0, "3\n"))] {
 			let (code, out, err) = run(&["-Ec", pattern], input).await;

@@ -39,7 +39,7 @@ pub(crate) enum LoneBrace {
 pub(crate) enum Haystack {
 	/// One line at a time (`nl`), `grep`'s buffer, where `^` and `$` mark
 	/// each record, or `sed`'s pattern space for a `//` address that reuses
-	/// an `s` pattern with `M`, which GNU's dfa reads line by line: the
+	/// an `s` pattern with `M`, which GNU sed reads line by line: the
 	/// anchors are `^` and `$`.
 	Lines,
 	/// `sed`'s pattern space, where the `M` flag makes `^` and `$` match at
@@ -882,7 +882,7 @@ struct Bracket {
 	body:                     String,
 	/// A list whose first and last members are `:`, with a member between
 	/// that is not and no class, collating element or range: `[:alpha:]`,
-	/// which GNU's dfa reads as a misspelled `[[:alpha:]]`.
+	/// which GNU grep reads as a misspelled `[[:alpha:]]`.
 	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
 	misspelled_class:         bool,
 	/// A range whose ends run backwards once upper-cased, as glibc compares
@@ -1053,7 +1053,7 @@ fn simple_upper(c: char) -> char {
 /// Refuses what GNU grep refuses in a bracket expression of `pattern`, a BRE
 /// or an ERE: what the translation refuses, and a class name without its
 /// outer brackets (`[:alpha:]`, "character class syntax is [[:space:]], not
-/// [:space:]"), which GNU's dfa checks, and under `-i` (`ignore_case`) a
+/// [:space:]"), which GNU grep checks, and under `-i` (`ignore_case`) a
 /// range whose ends run backwards once upper-cased (`[Z-a]`, "Invalid range
 /// end"), with only the ASCII letters upper-cased where each byte is a
 /// character (`bytes`). `nl` compiles with glibc's regex alone, which takes
@@ -1534,8 +1534,8 @@ enum Operand {
 ///
 /// - An operator with nothing to repeat is skipped (`*x` is `x`), and a `)`
 ///   right after one is text, so `(*)` holds an unclosed group.
-/// - After an anchor an operator repeats it, as GNU's dfa, which decides
-///   which lines match, reads `a$*` and `^{2}`.
+/// - After an anchor an operator repeats it, as GNU grep reads `a$*` and
+///   `^{2}` when it decides which lines match.
 /// - After an atom a `{` that glibc refuses as an interval is refused
 ///   (`a{1,2,3}`, `a{2,1}`), and one a digit follows goes to the engine as
 ///   written, up to its `}`, which reads its counts or refuses them. Any other
@@ -1543,7 +1543,7 @@ enum Operand {
 ///   `a{1\0}`, `^{1,2,3}`).
 /// - At the start of a branch glibc skips a `{` that opens an interval and
 ///   reads the rest as text, which GNU prints for `-o`: `{1}y` is `1}y`.
-/// - Where glibc parses no interval, GNU's dfa still reads one and refuses a
+/// - Where glibc parses no interval, GNU grep still reads one and refuses a
 ///   count above 32767.
 /// - A backslash before an ordinary character is that character, and `` \` ``
 ///   and `\'` are `^` and `$`, as in a BRE, unless a repetition operator or
@@ -1695,7 +1695,7 @@ pub(crate) fn ere_to_rust(
 							}
 						}
 					},
-					// Where glibc parses no interval, GNU's dfa still reads one
+					// Where glibc parses no interval, GNU grep still reads one
 					// and refuses a most above 32767.
 					(_, Interval::Counts(_, Some(most))) if most > RE_DUP_MAX => {
 						return Err(BreError::TooBig);
@@ -2054,7 +2054,7 @@ mod tests {
 			// stays open and the engine refuses it, as GNU does.
 			("(+)", r"(\)"),
 			("(|+)", r"(|\)"),
-			// After an anchor the operator repeats the anchor, as GNU's dfa
+			// After an anchor the operator repeats the anchor, as GNU grep
 			// reads it.
 			("^+", "^+"),
 			("^{2}", "^{2}"),
@@ -2171,7 +2171,7 @@ mod tests {
 			(&["-Eo", "{1}"], "{1}\n", (0, "1}\n")),
 			(&["-Eow", "{1}"], "{1}\n", (0, "1}\n")),
 			(&["-Eo", "{1}y"], "x{1}y\n", (0, "1}y\n")),
-			// After an anchor GNU's dfa finds a count above 32767 too big;
+			// After an anchor GNU grep finds a count above 32767 too big;
 			// 32767 is the most.
 			(&["-cE", "^{32768}"], "a\n", (2, "")),
 			(&["-c", r"a\{32767\}"], "a\n", (1, "0\n")),
@@ -2225,7 +2225,7 @@ mod tests {
 			(&["-n", r"\<^a"], "a\n^a\n", (1, "")),
 			// A repetition operator after `` \` `` or `\'` repeats the escaped
 			// character, as before G7: GNU's answer on this shape depends on
-			// which of its matchers decides (its dfa repeats the anchor, glibc
+			// which of its matchers decides (GNU grep repeats the anchor, glibc
 			// reads the operator as text), so the builtin keeps its own.
 			(&["-c", r"x\`*"], "xa\nb\n", (0, "1\n")),
 			(&["-c", r"x\`\{0,1\}"], "xa\nb\n", (0, "1\n")),
@@ -2401,14 +2401,14 @@ mod tests {
 			(&[r"N;s/\`a/X/M"], "X\nb\n"),
 			(&[r"N;s/\'/X/Mg"], "a\nbX\n"),
 			// A `//` address that reuses such a pattern reads them as the
-			// start and the end of a line, as GNU's dfa does.
+			// start and the end of a line, as GNU sed does.
 			(&["-n", r"N;s/a\'/Y/M2;//p"], "a\nb\n"),
 			(&["-n", r"N;s/\`b/Y/M2;//p"], "a\nb\n"),
 		] {
 			let (code, capture) = run_util::<Sed>(args, "a\nb\n", "/");
 			assert_eq!((code, capture.out().as_str()), (0, expected), "sed {args:?}: {}", capture.err());
 		}
-		// Under `-z` GNU's dfa reads them as the start and the end of a line
+		// Under `-z` GNU sed reads them as the start and the end of a line
 		// that a NUL ends, so there the address reads them as `s` does.
 		for script in [r"s/x/\n/;s/a\'/Y/M;//d", r"s/x/\n/;s/\`b/Y/M;//d"] {
 			let (code, capture) = run_util::<Sed>(&["-z", script], "axb", "/");
@@ -2416,7 +2416,7 @@ mod tests {
 		}
 		// The same in sed, for `s` (GNU's glibc reads the operator as text
 		// and changes nothing) and for a `//` address under `M` that reuses
-		// the pattern (GNU's dfa repeats the anchor).
+		// the pattern (GNU sed repeats the anchor).
 		for (args, expected) in [
 			(&[r"s/x\`*/Y/"][..], "Ya\nb\n"),
 			(&["-n", r"N;s/x\`*/Y/M2;//p"], "xa\nb\n"),
