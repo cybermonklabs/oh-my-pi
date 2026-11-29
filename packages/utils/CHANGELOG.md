@@ -5,6 +5,12 @@
 ### Added
 
 - Added `initializeSqliteSchema(db, apply)` for repeatable SQLite schema initialization. It acquires a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- Added `writeTarArchive` to write a plain tar one member at a time, streaming `Blob` members such as `Bun.file` instead of building the archive in memory ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+- Added `ArchiveReader.readFileChunks` to read an archive member in chunks, at most 1 MiB at a time from a plain tar ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+- Added `readByteSourceChunks` to read a byte range of a `ByteSource` as reads of at most 1 MiB ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+- Added the optional `MemberSource.chunks` so a format can serve a member in bounded chunks ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+- Added `writeChunksToFile` to write an async iterable of byte chunks to a file one awaited write at a time; it truncates an existing file and creates missing parent directories ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+- Added `heldFileSource(handle)` to read archive byte ranges from an open file handle even if the path now points to a different file; the caller closes the handle ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
