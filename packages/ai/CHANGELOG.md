@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `isImageBlock` in `types`: whether an unchecked value (persisted content, an app message field) is shaped as an image block, with an `image` type and string `data` ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Text that quotes `<think>` or `</think>` in inline code or a code block no longer splits at the quote: a reply no longer turns into a thinking block after an earlier unmatched backtick, and leaked reasoning no longer ends early and spills into the reply.

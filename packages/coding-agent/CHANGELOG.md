@@ -29,6 +29,8 @@
 
 ### Fixed
 
+- The status line and `/context` count each image as the notice the request sends in its place when `images.blockImages` is on or the model cannot read images, not at its pixel size, also in a session resumed from an earlier version ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+- Retry fallback judges each candidate model by the request that model would be sent: it no longer skips a model that fits because of images or reasoning that only the active model's request carried, and it counts the reasoning and web-search results that a Claude model on the same provider replays ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
 - LiteLLM providers in `models.yml` now offer exactly the reasoning levels their deployments declare in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
 - In Tern, Copy message on a sent prompt copies its images too: pasted into another omp composer, they attach again instead of leaving `[Image #1, …]` markers.
 - Service logs (`o2ctl services logs`, `read proc://<name>`, `omp ps logs`), `notify` lines and `ready.log` matches now read a line the service redrew in place (progress bars, spinners) once, in its last state, instead of piling every redraw and escape sequence onto one line.
