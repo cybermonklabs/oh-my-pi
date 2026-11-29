@@ -4069,6 +4069,26 @@ mod testing {
 			self.stdout = SigpipeGuard::wrap(file, GuardedStream::Stdout, &self.sigpipe, &command_cancel);
 		}
 
+		/// Replaces stderr on a test host, buffered and guarded like the
+		/// stream [`build_host`](super::build_host) installs: a regular file
+		/// is block-buffered, and the write end of a pipe whose read end is
+		/// already dropped models a departed reader.
+		pub(crate) fn set_test_stderr(&mut self, file: OpenFile) {
+			let regular_file = super::Destination::of(&file).regular_file;
+			let command_cancel = self.stdin.cancel.clone();
+			self.stderr = match &mut self.async_out {
+				Some(streams) => {
+					streams.stderr =
+						async_out_for(file, GuardedStream::Stderr, regular_file, &self.sigpipe, &command_cancel);
+					StreamWriter::Async(streams.stderr.clone())
+				},
+				None => StreamWriter::new(
+					SigpipeGuard::wrap(file, GuardedStream::Stderr, &self.sigpipe, &command_cancel),
+					regular_file,
+				),
+			};
+		}
+
 		/// Replaces stdin on a test host with a native descriptor, classified
 		/// like the one [`build_host`](super::build_host) installs.
 		pub(crate) fn set_test_stdin(&mut self, file: OpenFile) {
