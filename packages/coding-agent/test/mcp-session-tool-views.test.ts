@@ -1,12 +1,39 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool, CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
-import { createMCPProxyTools } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	createMCPProxyTools,
+	type ExecutorOptions,
+	followMCPTools,
+	type MCPToolFollower,
+	type MCPToolFollowerSession,
+	type MCPToolView,
+	runSubagentFollowUpTurn,
+	runSubprocess,
+} from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
+import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { LATE_LOADER_TOOL, LIST_DELAY_ENV, LOADED_TOOL, LOADER_TOOL } from "./fixtures/lazy-loader-mcp";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { Cleanups, runEach } from "./helpers/cleanup";
 
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "lazy-loader-mcp.ts");
 const ctx = {} as CustomToolContext;
@@ -26,12 +53,81 @@ async function callAs(manager: MCPManager, scope: string, mcpToolName: string, t
 	await findTool(createMCPProxyTools(manager, scope), mcpToolName).execute!(toolCallId, {}, undefined, ctx);
 }
 
+function lazyLoaderConfig(env: Record<string, string> = {}): MCPStdioServerConfig {
+	return { type: "stdio", command: process.execPath, args: [FIXTURE_PATH], env };
+}
+
+/** `server/tool` of the tools in `tools` that a server added while a call ran (the fixture's {@link LOADED_TOOL}). */
+function loadedTools(tools: readonly { mcpServerName?: string; mcpToolName?: string }[]): string[] {
+	return tools
+		.filter(tool => tool.mcpToolName === LOADED_TOOL)
+		.map(tool => `${tool.mcpServerName}/${tool.mcpToolName}`)
+		.sort();
+}
+
+/** `server`'s `mcpToolName` among `tools`. */
+function findServerTool(tools: readonly CustomTool[], server: string, mcpToolName: string): CustomTool {
+	const tool = tools.find(candidate => candidate.mcpServerName === server && candidate.mcpToolName === mcpToolName);
+	if (!tool?.execute) throw new Error(`expected ${server}/${mcpToolName}`);
+	return tool;
+}
+
+/** Call `server`'s `mcpToolName` as the session whose view is `scope` would. */
+async function callOn(
+	manager: MCPManager,
+	scope: string,
+	server: string,
+	mcpToolName: string,
+	toolCallId: string,
+): Promise<void> {
+	await findServerTool(createMCPProxyTools(manager, scope), server, mcpToolName).execute!(
+		toolCallId,
+		{},
+		undefined,
+		ctx,
+	);
+}
+
+const ALPHA_LOADED = `alpha/${LOADED_TOOL}`;
+const BETA_LOADED = `beta/${LOADED_TOOL}`;
+/** A scope no session opened: a view opened from it starts with no grants. */
+const EMPTY_SEED = "never-opened";
+
+/** One granted tool of one server, as a closed scope hands it over and its record keeps it. */
+interface ToolGrant {
+	server: string;
+	tool: string;
+}
+
+/** A follower's view of a scope that its session's dispose closes and a revive opens again from recorded grants. */
+interface ClosableToolView extends MCPToolView {
+	/** The grants the scope's last close handed over; given, the view opens with these alone. */
+	grants?: readonly ToolGrant[];
+	/** Takes the scope's grants when its session's dispose closes it. */
+	onClose?: (grants: ToolGrant[]) => void;
+}
+
+/** A child session as its follower sees it: `dispose` runs each registered disposer once, as `AgentSession`'s does. */
+class FollowedSession implements MCPToolFollowerSession {
+	readonly #disposers: Array<() => void> = [];
+
+	async refreshMCPTools(): Promise<void> {}
+
+	addDisposer(dispose: () => void): void {
+		this.#disposers.push(dispose);
+	}
+
+	dispose(): void {
+		for (const dispose of this.#disposers.splice(0)) dispose();
+	}
+}
+
 describe("per-session MCP tool views", () => {
 	let workDir: string;
 	let manager: MCPManager;
 	let ownerSnapshots: string[][];
 
-	async function connect(env: Record<string, string> = {}): Promise<void> {
+	async function connect(env: Record<string, string> = {}, servers: readonly string[] = ["alpha"]): Promise<void> {
 		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-mcp-scope-"));
 		manager = new MCPManager(workDir);
 		ownerSnapshots = [];
@@ -40,17 +136,65 @@ describe("per-session MCP tool views", () => {
 		});
 		// No startup deadline: the slow-list case must not fall back to cached tools.
 		await manager.connectServers(
-			{ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH], env } },
+			Object.fromEntries(servers.map(server => [server, lazyLoaderConfig(env)])),
 			{},
 			undefined,
 			0,
 		);
 	}
 
-	afterEach(async () => {
-		await manager.disconnectAll();
-		removeSyncWithRetries(workDir);
-	});
+	/** Releases of the followers and spies a case took, each run on its own before the manager disconnects. */
+	const cleanups = new Cleanups();
+
+	afterEach(
+		() => runEach([() => cleanups.run(), () => manager.disconnectAll(), () => removeSyncWithRetries(workDir)]),
+		30_000,
+	);
+
+	/** Follow `view` into a session of its own; teardown disposes the session unless the case did. */
+	function follow(view: ClosableToolView): { follower: MCPToolFollower; session: FollowedSession } {
+		const follower = followMCPTools(manager, view);
+		const session = new FollowedSession();
+		let bound = false;
+		cleanups.add(() => (bound ? session.dispose() : follower.dispose()));
+		follower.bind(session);
+		bound = true;
+		return { follower, session };
+	}
+
+	/** The scoped tools `scope` sees once a follower reopens it from `seed` (omitted: the owner's), then closes it. */
+	function reopenedFrom(scope: string, seed?: string): string[] {
+		const probe = follow({ scope, seed });
+		try {
+			return loadedTools(probe.follower.proxyTools());
+		} finally {
+			probe.session.dispose();
+		}
+	}
+
+	/**
+	 * Where a closed `scope` is, read through reopening it: a scope in neither map opens anew, so from an empty seed
+	 * it sees no scoped tool and from the owner's exactly the owner's. A scope still in `#toolScopes` ignores the
+	 * seed, and one still in a set of `#scopedTools` keeps that tool.
+	 */
+	function whereClosed(scope: string): { fromEmptySeed: string[]; fromOwner: string[] } {
+		return { fromEmptySeed: reopenedFrom(scope, EMPTY_SEED), fromOwner: reopenedFrom(scope) };
+	}
+
+	/**
+	 * The scoped tools `scope`, reopened from an empty seed, sees after an untracked call to alpha's loader with
+	 * `toolCallId`. The manager credits a call to the scope its `#toolCallScopes` entry names, else to the owner, so
+	 * `scope` gains alpha's tool only while an entry for `toolCallId` is left.
+	 */
+	async function seenAfterUntrackedCall(scope: string, toolCallId: string): Promise<string[]> {
+		const probe = follow({ scope, seed: EMPTY_SEED });
+		try {
+			await findServerTool(manager.getTools(), "alpha", LOADER_TOOL).execute!(toolCallId, {}, undefined, ctx);
+			return loadedTools(manager.getTools(scope));
+		} finally {
+			probe.session.dispose();
+		}
+	}
 
 	it("shows tools a session's call loads to that session alone until another session calls the server", async () => {
 		await connect();
@@ -125,4 +269,411 @@ describe("per-session MCP tool views", () => {
 		expect(mcpToolNames(manager.getTools("later"))).toContain(LOADED_TOOL);
 		expect(ownerSnapshots.at(-1)).toContain(LOADED_TOOL);
 	});
+
+	it("a disposed session's view leaves the manager, and its revive sees exactly its own tools", async () => {
+		// If this regresses, the manager keeps the view of every finished subagent for the life of the process, a
+		// revived subagent sees tools other than those its earlier requests were cached against, or a disposed
+		// session's late call grants its tools to the owner or leaves its attribution behind.
+		await connect({}, ["alpha", "beta"]);
+		const tracked = vi.spyOn(manager, "trackToolCall");
+		cleanups.add(() => tracked.mockRestore());
+		manager.openToolScope("sibling");
+		const handedOver: ToolGrant[][] = [];
+		const s = follow({ scope: "S", onClose: grants => handedOver.push(grants) });
+		await callOn(manager, "S", "alpha", LOADER_TOOL, "s-load");
+		await findServerTool(manager.getTools(), "beta", LOADER_TOOL).execute!("owner-load", {}, undefined, ctx);
+		// S alone sees the tool its call loaded; the owner alone sees the tool the owner's call loaded.
+		expect({
+			S: loadedTools(manager.getTools("S")),
+			owner: loadedTools(manager.getTools()),
+			sibling: loadedTools(manager.getTools("sibling")),
+		}).toEqual({ S: [ALPHA_LOADED], owner: [BETA_LOADED], sibling: [] });
+
+		// S's session is disposed: its one grant goes to the callback, and S leaves both maps. Alpha's tool, which S
+		// alone saw, stays hidden from the owner and the sibling: its set stays in the map, empty.
+		s.session.dispose();
+		const afterClose = {
+			handedOver: handedOver.map(grants => [...grants]),
+			owner: loadedTools(manager.getTools()),
+			sibling: loadedTools(manager.getTools("sibling")),
+			S: whereClosed("S"),
+		};
+		// Revived from that grant: S sees its own tool and not the owner's.
+		const revived = loadedTools(follow({ scope: "S", grants: handedOver[0] }).follower.proxyTools());
+
+		// L's session is disposed while its calls are in flight: one ends after the close, one is aborted after it,
+		// one is tracked before the close and starts after it, and one is tracked and never starts.
+		const l = follow({ scope: "L" });
+		const lLoad = findServerTool(createMCPProxyTools(manager, "L"), "alpha", LOADER_TOOL);
+		const endsAfterClose = lLoad.execute!("ends-after-close", {}, undefined, ctx);
+		const abort = new AbortController();
+		const abortedAfterClose = lLoad.execute!("aborted-after-close", {}, undefined, ctx, abort.signal).then(
+			() => "settled",
+			() => "aborted",
+		);
+		const releaseStartsAfterClose = manager.trackToolCall("L", "starts-after-close");
+		cleanups.add(releaseStartsAfterClose);
+		const releaseNeverStarts = manager.trackToolCall("L", "never-starts");
+		cleanups.add(releaseNeverStarts);
+		l.session.dispose();
+		abort.abort();
+		expect(await abortedAfterClose).toBe("aborted");
+		await endsAfterClose;
+		await findServerTool(manager.getTools(), "alpha", LOADER_TOOL).execute!("starts-after-close", {}, undefined, ctx);
+		releaseStartsAfterClose();
+		releaseNeverStarts();
+		// L's calls leave L in neither map and grant the owner nothing.
+		const afterLateCalls = { owner: loadedTools(manager.getTools()), L: whereClosed("L") };
+		// Once they settled, no call of L's keeps an entry: an untracked call with its id is the owner's.
+		const lCallIds = tracked.mock.calls.filter(([scope]) => scope === "L").map(([, toolCallId]) => toolCallId);
+		expect(lCallIds).toHaveLength(4);
+		const stillCreditedToL: string[] = [];
+		for (const toolCallId of lCallIds) {
+			if ((await seenAfterUntrackedCall("L", toolCallId)).length > 0) stillCreditedToL.push(toolCallId);
+		}
+		const ownerAfterUntrackedCalls = loadedTools(manager.getTools());
+
+		expect({ afterClose, revived, afterLateCalls, stillCreditedToL, ownerAfterUntrackedCalls }).toEqual({
+			afterClose: {
+				handedOver: [[{ server: "alpha", tool: LOADED_TOOL }]],
+				owner: [BETA_LOADED],
+				sibling: [],
+				S: { fromEmptySeed: [], fromOwner: [BETA_LOADED] },
+			},
+			revived: [ALPHA_LOADED],
+			afterLateCalls: { owner: [BETA_LOADED], L: { fromEmptySeed: [], fromOwner: [BETA_LOADED] } },
+			stillCreditedToL: [],
+			ownerAfterUntrackedCalls: [ALPHA_LOADED, BETA_LOADED],
+		});
+	}, 60_000);
+});
+
+const GRANTS_MODEL = "fake/fake-model";
+const GRANTS_ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+const SCRIPT_ID = Bun.randomUUIDv7("hex");
+/** In the subagent's system prompt only, so a request without it is never the subagent's own turn. */
+const AGENT_MARKER = `omp-test-agent-${SCRIPT_ID}`;
+/** A subagent's turn, by the text its last user message carries: its task, or its follow-up. */
+const TURN_PATTERN = new RegExp(`omp-test-(task|follow-up)-(\\w+)-${SCRIPT_ID}`);
+const GRANTS_HOOK_TIMEOUT_MS = 60_000;
+const GRANTS_TEST_TIMEOUT_MS = 240_000;
+
+function taskOf(name: string): string {
+	return `omp-test-task-${name}-${SCRIPT_ID}`;
+}
+
+function answerOf(name: string): string {
+	return `omp-test-answer-${name}-${SCRIPT_ID}`;
+}
+
+function followUpOf(name: string): string {
+	return `omp-test-follow-up-${name}-${SCRIPT_ID}`;
+}
+
+function followedUp(name: string): string {
+	return `omp-test-followed-up-${name}-${SCRIPT_ID}`;
+}
+
+interface ChatMessage {
+	role: string;
+	content?: unknown;
+}
+
+function messageText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map(part => (typeof part === "object" && part !== null && "text" in part ? String(part.text) : ""))
+		.join("");
+}
+
+function isChatMessage(value: unknown): value is ChatMessage {
+	return typeof value === "object" && value !== null && typeof Reflect.get(value, "role") === "string";
+}
+
+/** The function names a chat-completions request body offers the model. */
+function offeredToolNames(body: unknown): string[] {
+	const tools: unknown = typeof body === "object" && body !== null ? Reflect.get(body, "tools") : undefined;
+	if (!Array.isArray(tools)) return [];
+	return tools.flatMap(tool => {
+		const fn: unknown = typeof tool === "object" && tool !== null ? Reflect.get(tool, "function") : undefined;
+		const name: unknown = typeof fn === "object" && fn !== null ? Reflect.get(fn, "name") : undefined;
+		return typeof name === "string" ? [name] : [];
+	});
+}
+
+type ScriptedReply = { text: string } | { tool: string };
+
+function sseChunks(reply: ScriptedReply): string {
+	const base = { id: "chatcmpl-fake", object: "chat.completion.chunk", created: 0, model: "fake-model" };
+	const delta =
+		"text" in reply
+			? { role: "assistant", content: reply.text }
+			: {
+					role: "assistant",
+					tool_calls: [
+						{
+							index: 0,
+							id: `call_${reply.tool}`,
+							type: "function",
+							function: { name: reply.tool, arguments: "{}" },
+						},
+					],
+				};
+	const frames = [
+		{ ...base, choices: [{ index: 0, delta, finish_reason: null }] },
+		{ ...base, choices: [{ index: 0, delta: {}, finish_reason: "text" in reply ? "stop" : "tool_calls" }] },
+		{ ...base, choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } },
+	];
+	return `${frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("")}data: [DONE]\n\n`;
+}
+
+/**
+ * Scripted OpenAI-compatible model. A subagent's own turn (its system prompt carries {@link AGENT_MARKER}) is read
+ * from its last messages: its task → a call to alpha's loader; that call's result → {@link answerOf} when the
+ * fixture answered `ok`, else `tool failed: <result>`; its follow-up → {@link followedUp}, recording the tools the
+ * request offered. Everything else → `pong`.
+ */
+class GrantsModelServer {
+	readonly #server: Bun.Server<undefined>;
+	readonly #followUpTools = new Map<string, string[]>();
+
+	constructor() {
+		this.#server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => this.#fetch(request) });
+	}
+
+	async writeModelsYml(agentDir: string): Promise<string> {
+		const file = path.join(agentDir, "models.yml");
+		await Bun.write(
+			file,
+			[
+				"providers:",
+				"  fake:",
+				`    baseUrl: http://127.0.0.1:${this.#server.port}/v1`,
+				"    auth: none",
+				"    api: openai-completions",
+				"    models:",
+				"      - id: fake-model",
+				"        name: Fake Model",
+				"        reasoning: false",
+				"        cost: { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0 }",
+				"",
+			].join("\n"),
+		);
+		return file;
+	}
+
+	/** The MCP tools `name`'s follow-up request offered the model, sorted; none before that request. */
+	followUpMcpTools(name: string): string[] {
+		return (this.#followUpTools.get(name) ?? []).filter(tool => tool.startsWith("mcp__")).sort();
+	}
+
+	stop(): void {
+		this.#server.stop(true);
+	}
+
+	async #fetch(request: Request): Promise<Response> {
+		const url = new URL(request.url);
+		if (url.pathname.endsWith("/models")) {
+			return Response.json({ object: "list", data: [{ id: "fake-model", object: "model", owned_by: "fake" }] });
+		}
+		if (!url.pathname.endsWith("/chat/completions")) return new Response("not found", { status: 404 });
+		const body: unknown = await request.json();
+		const rawMessages: unknown =
+			typeof body === "object" && body !== null ? Reflect.get(body, "messages") : undefined;
+		const messages = Array.isArray(rawMessages) ? rawMessages.filter(isChatMessage) : [];
+		const systemText = messages
+			.filter(message => message.role === "system" || message.role === "developer")
+			.map(message => messageText(message.content))
+			.join("\n");
+		const lastUser = messageText(messages.findLast(message => message.role === "user")?.content);
+		const turn = systemText.includes(AGENT_MARKER) ? TURN_PATTERN.exec(lastUser) : null;
+		let reply: ScriptedReply = { text: "pong" };
+		if (turn?.[1] === "follow-up") {
+			this.#followUpTools.set(turn[2]!, offeredToolNames(body));
+			reply = { text: followedUp(turn[2]!) };
+		} else if (turn && messages.at(-1)?.role === "tool") {
+			const result = messageText(messages.at(-1)?.content).trim();
+			reply = { text: result === "ok" ? answerOf(turn[2]!) : `tool failed: ${result}` };
+		} else if (turn) {
+			reply = { tool: `mcp__alpha_${LOADER_TOOL}` };
+		}
+		return new Response(sseChunks(reply), { headers: { "content-type": "text/event-stream" } });
+	}
+}
+
+const GRANTS_AGENT: AgentDefinition = {
+	name: "task",
+	description: "MCP grants test agent",
+	systemPrompt: `You are a test agent (${AGENT_MARKER}).`,
+	source: "bundled",
+	tools: ["read"],
+};
+
+function setEnv(key: string, value: string | undefined): void {
+	if (value === undefined) {
+		delete process.env[key];
+		delete Bun.env[key];
+	} else {
+		process.env[key] = value;
+		Bun.env[key] = value;
+	}
+}
+
+/** `history.mcpToolGrants` of `id`'s registry record. */
+function recordedGrants(id: string): unknown {
+	const history = AgentRegistry.global().get(id)?.history;
+	return history !== undefined && "mcpToolGrants" in history ? history.mcpToolGrants : undefined;
+}
+
+describe("an MCP tool scope's grants across a park", () => {
+	let root: string;
+	let cwd: string;
+	let server: GrantsModelServer;
+	let authStorage: AuthStorage;
+	let modelRegistry: ModelRegistry;
+	let settings: Settings;
+	let manager: MCPManager;
+	/** Each resource `beforeEach` takes, released newest first, each on its own. */
+	const teardown = new Cleanups();
+
+	beforeEach(async () => {
+		const savedEnv = Object.fromEntries(GRANTS_ENV_KEYS.map(key => [key, process.env[key]]));
+		teardown.add(() => {
+			for (const key of GRANTS_ENV_KEYS) setEnv(key, savedEnv[key]);
+			__resetDirsFromEnvForTests();
+		});
+		root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-mcp-scope-grants-"));
+		teardown.add(() => removeWithRetries(root));
+		const home = path.join(root, "home");
+		const agentDir = path.join(home, ".omp", "agent");
+		cwd = path.join(root, "work");
+		await fs.promises.mkdir(agentDir, { recursive: true });
+		await fs.promises.mkdir(cwd, { recursive: true });
+		// Workers read these at start-up, so set them before the pool spawns one.
+		setEnv("HOME", home);
+		setEnv("PI_CODING_AGENT_DIR", agentDir);
+		setEnv("OMP_PROFILE", undefined);
+		setEnv("PI_PROFILE", undefined);
+		__resetDirsFromEnvForTests();
+		AgentRegistry.resetGlobalForTests();
+		teardown.add(() => AgentRegistry.resetGlobalForTests());
+		AgentLifecycleManager.resetGlobalForTests();
+		teardown.add(() => AgentLifecycleManager.resetGlobalForTests());
+		IrcBus.resetGlobalForTests();
+		teardown.add(() => IrcBus.resetGlobalForTests());
+		teardown.add(() => AgentStorage.close());
+		teardown.add(() => closeModelCache());
+
+		server = new GrantsModelServer();
+		teardown.add(() => server.stop());
+		const modelsPath = await server.writeModelsYml(agentDir);
+		authStorage = createInMemoryAuthStorage();
+		teardown.add(() => authStorage.close());
+		modelRegistry = new ModelRegistry(authStorage, modelsPath);
+		await modelRegistry.refresh();
+		settings = Settings.isolated({
+			"task.agentIdleTtlMs": 0,
+			"task.completionProbe": false,
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"todo.enabled": false,
+			"todo.reminders": false,
+			"advisor.enabled": false,
+			// MCP tools top-level, as functions the scripted model calls, rather than `xd://` devices.
+			"tools.xdev": false,
+			"async.enabled": false,
+			modelRoles: { default: GRANTS_MODEL },
+		});
+		// Every run whose storage crosses the worker boundary goes to the pool's one worker.
+		const pool = new SubagentWorkerPool({
+			maxWorkers: () => 1,
+			idleMs: 600_000,
+			hostsOnMain: false,
+			worker: { initTimeoutMs: 60_000 },
+		});
+		teardown.add(() => pool.dispose());
+		setSubagentWorkerPoolForTests(pool);
+		teardown.add(() => setSubagentWorkerPoolForTests(undefined));
+		manager = new MCPManager(cwd);
+		teardown.add(() => manager.disconnectAll());
+		await manager.connectServers({ alpha: lazyLoaderConfig() }, {}, undefined, 0);
+		teardown.add(() => AgentLifecycleManager.global().dispose());
+	}, GRANTS_HOOK_TIMEOUT_MS);
+
+	afterEach(() => teardown.run(), GRANTS_HOOK_TIMEOUT_MS);
+
+	function runOptions(name: string, extra: Partial<ExecutorOptions>): ExecutorOptions {
+		return {
+			cwd,
+			agent: GRANTS_AGENT,
+			task: taskOf(name),
+			index: 0,
+			id: name,
+			description: `MCP grants ${name}`,
+			modelOverride: GRANTS_MODEL,
+			structured: false,
+			settings,
+			authStorage,
+			modelRegistry,
+			costGate: new CostGate(settings, 0, () => {}),
+			eventBus: new EventBus(),
+			artifactsDir: path.join(root, "artifacts"),
+			enableLsp: false,
+			enableMCP: true,
+			mcpManager: manager,
+			taskDepth: 0,
+			...extra,
+		};
+	}
+
+	/**
+	 * Run `name`, whose one MCP call loads alpha's tool into its view, on `home`; park it; then revive it with a
+	 * follow-up. Returns the grants its record holds after the park and the MCP tools its revived turn offered.
+	 */
+	async function parkAndRevive(
+		name: string,
+		home: "main" | "worker",
+		extra: Partial<ExecutorOptions> = {},
+	): Promise<{ recordedGrants: unknown; revivedMcpTools: string[] }> {
+		const result = await runSubprocess(runOptions(name, extra));
+		expect(result.error ?? result.output).toBe(answerOf(name));
+		const live = AgentRegistry.global().get(name)?.session;
+		expect({
+			home: live instanceof RemoteAgentSession ? "worker" : live instanceof AgentSession ? "main" : "none",
+		}).toEqual({
+			home,
+		});
+		await AgentLifecycleManager.global().park(name);
+		const recorded = recordedGrants(name);
+		const followUp = await runSubagentFollowUpTurn({
+			id: name,
+			agent: GRANTS_AGENT,
+			message: followUpOf(name),
+			structured: false,
+			storeMaskCwd: cwd,
+		});
+		expect(followUp.error ?? followUp.output).toBe(followedUp(name));
+		return { recordedGrants: recorded, revivedMcpTools: server.followUpMcpTools(name) };
+	}
+
+	it(
+		"a spawn's record keeps its grants and a revive takes them",
+		async () => {
+			// If this regresses, a parked subagent's revive loses the MCP tools its own calls loaded (once its view
+			// leaves the manager at park), so its next request offers other tools than its cached prefix holds.
+			const inline = await parkAndRevive("Inline", "main", { sessionStorage: new MemorySessionStorage() });
+			const onWorker = await parkAndRevive("OnWorker", "worker");
+			const ownView = {
+				recordedGrants: [{ server: "alpha", tool: LOADED_TOOL }],
+				revivedMcpTools: [
+					`mcp__alpha_${LOADED_TOOL}`,
+					`mcp__alpha_${LOADER_TOOL}`,
+					`mcp__alpha_${LATE_LOADER_TOOL}`,
+				].sort(),
+			};
+			expect({ inline, onWorker }).toEqual({ inline: ownView, onWorker: ownView });
+		},
+		GRANTS_TEST_TIMEOUT_MS,
+	);
 });
