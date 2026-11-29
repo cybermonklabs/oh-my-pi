@@ -19,8 +19,8 @@ use crate::bash::{
 	vm::{
 		exec::push_script,
 		expand::Stop,
-		jobctl,
-		proc::{Job, JobLookup, JobState, LastBg, ScriptKind},
+		killed,
+		proc::{Job, JobLookup, JobProc, JobState, LastBg, ProcState, ScriptKind, Vproc},
 		quote, state,
 	},
 };
@@ -100,28 +100,37 @@ pub fn no_such_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) {
 	ctx.usage(format!("{}: no such job", word.as_bstr()));
 }
 
-/// The signal that killed a job whose status is `status` (128 + n).
-pub fn signaled(status: i32, platform: Platform) -> Option<Signal> {
-	status
-		.checked_sub(128)
-		.and_then(|n| u8::try_from(n).ok())
-		.and_then(|n| Signal::from_number(n, platform))
-}
-
-/// bash `printable_job_status`; `long` is `jobs -l`, where a stopped job
-/// shows the stop signal's description.
+/// bash `printable_job_status` of a job in `jobs`' one line; `long` is
+/// `jobs -l`, where a stopped job shows the stop signal's description. A
+/// finished job shows how its last process ended (`print_pipeline`'s
+/// `last`: [`Job::procs`]' last, under `pipefail` too, where the job's
+/// status is another's), else how the job did (killed by its
+/// [`Job::signal`], else exited with its status): an exit with 137 is
+/// `Exit 137`, a `KILL` is `Killed`.
 fn status_text(job: &Job, long: bool, posix: bool, platform: Platform) -> String {
 	match job.state {
 		JobState::Running => String::from("Running"),
 		JobState::Stopped(sig) if long => sig.description(platform),
 		JobState::Stopped(sig) if posix => format!("Stopped(SIG{sig})"),
 		JobState::Stopped(_) => String::from("Stopped"),
-		JobState::Done(0) => String::from("Done"),
-		JobState::Done(status) => match signaled(status, platform) {
-			Some(sig) => sig.description(platform),
-			None if posix => format!("Done({status})"),
-			None => format!("Exit {status}"),
+		JobState::Done(status) => {
+			let last = job.procs.as_deref().and_then(|procs| procs.list.last());
+			let end = last.map_or_else(|| ProcState::ended(status, job.signal), |p| p.state);
+			killed::ended_text(end, posix, platform)
 		},
+	}
+}
+
+/// How process `p` of a job in state `job` shows in `jobs -l` (bash
+/// `printable_job_status` with `JLIST_LONG`): `Running` for each one of a
+/// running job (one stopped too), else how it is: the description of the
+/// signal that stopped it ([`ProcState::Stopped`]; the job's for one the
+/// record holds as running) or how it ended.
+fn process_text(job: JobState, p: ProcState, posix: bool, platform: Platform) -> String {
+	match (job, p) {
+		(JobState::Running, _) => String::from("Running"),
+		(JobState::Stopped(sig), ProcState::Running) => sig.description(platform),
+		(_, state) => killed::ended_text(state, posix, platform),
 	}
 }
 
@@ -138,78 +147,117 @@ enum Form {
 }
 
 /// What `jobs` prints a line for besides its text.
-struct Show<'h> {
-	posix:    bool,
-	home:     Option<&'h [u8]>,
-	platform: Platform,
+pub struct Show<'h> {
+	/// `set -o posix` (`Done(N)`, `Stopped(SIGTSTP)`).
+	pub posix:    bool,
+	/// `$HOME`, for the `(wd: …)` note.
+	pub home:     Option<&'h [u8]>,
+	/// The signal numbers and descriptions.
+	pub platform: Platform,
 }
 
-/// One `jobs` line for job `number` (bash `pretty_print_job`), marking the
-/// job reported (`-p` does not).
+/// One `jobs` entry for job `number` (bash `pretty_print_job`), marking the
+/// job reported (`-p` does not): one line, or with `-l` one line for each
+/// of its processes ([`Job::procs`], bash `print_pipeline` with
+/// `JLIST_LONG`), ` &` and the `(wd: …)` note after the last command. `-p`
+/// prints the pid of the job's first process (bash's `pipe->pid`, the
+/// process group's leader), not `$!`'s, which names the last one. While the
+/// job list is frozen a foreground job ([`Job::foreground`]) gets no entry
+/// unless bash's `should_notify` says so ([`Job::listed_while_frozen`]),
+/// `-p` neither, and stays as it was.
 fn print_job(ctx: &mut Ctx<'_, '_>, number: u32, form: Form, show: &Show<'_>) {
 	let Some(job) = ctx.vp.jobs.get(number) else {
 		return;
 	};
+	if !job.listed_while_frozen() && ctx.vp.jobs_kept() {
+		return;
+	}
 	if form == Form::Pids {
-		let line = format!("{}\n", job.pid());
+		let first = job.procs.as_deref().and_then(|procs| procs.list.first());
+		let line = format!("{}\n", first.map_or_else(|| job.pid(), JobProc::pid));
 		ctx.out(line.as_bytes());
 		return;
 	}
 	if form == Form::Changed && job.notified {
 		return;
 	}
-	let long = form == Form::Long;
-	let mark = if ctx.vp.jobs.current == Some(number) {
-		'+'
-	} else if ctx.vp.jobs.previous == Some(number) {
-		'-'
-	} else {
-		' '
-	};
-	let status = status_text(job, long, show.posix, show.platform);
-	let mut line = Vec::with_capacity(64);
-	let _ = write!(line, "[{number}]{mark} ");
-	if long {
-		let _ = write!(line, "{:5} ", job.pid());
-	} else {
-		line.push(b' ');
+	if let Some(line) = job_line(ctx.vp, number, form == Form::Long, show) {
+		ctx.out(&line);
 	}
-	line.extend_from_slice(status.as_bytes());
-	// C's `%*s` with a negative width pads to its absolute value.
-	let pad = (27 - i64::try_from(status.len()).unwrap_or(27)).unsigned_abs();
-	line.resize(line.len() + usize::try_from(pad).unwrap_or(0), b' ');
-	line.extend_from_slice(&job.text);
-	if job.state == JobState::Running {
-		line.extend_from_slice(b" &");
-	}
-	if job.wd != ctx.vp.cwd {
-		line.extend_from_slice(b"  (wd: ");
-		line.extend_from_slice(&dirstack::polite(show.home, &job.wd, false));
-		line.push(b')');
-	}
-	line.push(b'\n');
-	ctx.out(&line);
 	if let Some(job) = ctx.vp.jobs.get_mut(number) {
 		job.notified = true;
 	}
 }
 
-/// Forget finished jobs whose state was reported (bash
-/// `cleanup_dead_jobs`); bash keeps each one's status for `wait PID`
-/// (`delete_job`'s `bgp_add`).
+/// Job `number`'s `jobs` line (bash `pretty_print_job` with
+/// `JLIST_STANDARD`, or with `long` `JLIST_LONG`, one line for each of its
+/// processes): `[n]+  `, how it is ([`status_text`], from how the job and
+/// its processes ended, never from its status alone) padded to bash's
+/// column, then its command. Also the line of bash's notice of a job that
+/// stopped or ended in the background
+/// ([`jobctl::notice_line`](crate::bash::vm::jobctl::notice_line)). `None`
+/// when there is no such job.
+pub fn job_line(vp: &Vproc, number: u32, long: bool, show: &Show<'_>) -> Option<Vec<u8>> {
+	let job = vp.jobs.get(number)?;
+	let mark = if vp.jobs.current == Some(number) {
+		'+'
+	} else if vp.jobs.previous == Some(number) {
+		'-'
+	} else {
+		' '
+	};
+	let mut tail = Vec::new();
+	if job.state == JobState::Running {
+		tail.extend_from_slice(b" &");
+	}
+	if job.wd != vp.cwd {
+		tail.extend_from_slice(b"  (wd: ");
+		tail.extend_from_slice(&dirstack::polite(show.home, &job.wd, false));
+		tail.push(b')');
+	}
+	let (posix, platform) = (show.posix, show.platform);
+	let shown = |p| process_text(job.state, p, posix, platform);
+	let each = match job.procs.as_deref() {
+		Some(procs) if long => killed::process_lines(&procs.list, shown, &tail),
+		_ => None,
+	};
+	let (pid, status, text) = each.unwrap_or_else(|| {
+		(job.pid(), status_text(job, long, posix, platform), [job.text.as_slice(), &tail].concat())
+	});
+	let mut line = Vec::with_capacity(64 + text.len());
+	let _ = write!(line, "[{number}]{mark} ");
+	if long {
+		let _ = write!(line, "{pid:5} ");
+	} else {
+		line.push(b' ');
+	}
+	line.extend_from_slice(status.as_bytes());
+	line.resize(line.len() + killed::padding(&status), b' ');
+	line.extend_from_slice(&text);
+	line.push(b'\n');
+	Some(line)
+}
+
+/// Forget finished jobs whose state was reported, and the foreground ones
+/// no signal bash reports killed (bash `cleanup_dead_jobs`, which deletes
+/// none while the job list is frozen: `killed::deletable`); bash keeps each
+/// background one's status for `wait PID` (`delete_job`'s `bgp_add`).
 fn cleanup(ctx: &mut Ctx<'_, '_>) {
-	let dead = |j: &Job| j.notified && matches!(j.state, JobState::Done(_));
+	if ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Bash && ctx.vp.jobs_kept() {
+		return;
+	}
+	let dead = super::super::killed::deletable;
 	let kept: Vec<(Vpid, u32, i32, bool)> = ctx
 		.vp
 		.jobs
 		.iter()
-		.filter(|j| dead(j))
+		.filter(|j| dead(j) && !j.foreground)
 		.filter_map(|j| match j.state {
 			JobState::Done(status) => Some((j.vpid, j.pid(), status, j.inherited)),
 			_ => None,
 		})
 		.collect();
-	if kept.is_empty() {
+	if !ctx.vp.jobs.iter().any(dead) {
 		return;
 	}
 	ctx.vp.jobs.remove_where(dead);
@@ -231,6 +279,16 @@ fn keep_status(ctx: &mut Ctx<'_, '_>, vpid: Vpid, pid: u32, status: i32, inherit
 		// A child still running keeps its record (`proc_collect` takes only
 		// an ended one's).
 		let _ = ctx.k.proc_collect(ctx.cx.store, vpid);
+	}
+}
+
+/// bash's `notify_and_cleanup (-1)` as `jobs` ends: the background jobs a
+/// signal killed that it did not list are reported through its own
+/// standard error, and go (`killed::jobs_ended`).
+fn ended(ctx: &mut Ctx<'_, '_>) {
+	let line = ctx.line;
+	if let Some(bytes) = super::super::killed::jobs_ended(ctx.k, ctx.cx, ctx.vp, line) {
+		ctx.out_fd(2, &bytes);
 	}
 }
 
@@ -266,6 +324,20 @@ pub fn jobs(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		return execute_with_pids(ctx, o.rest);
 	}
 	take_in_exits(ctx)?;
+	// A job `jobs` finds done is one bash's `jobs` shows done only once it
+	// reaped it ([`crate::bash::store::Job::unreaped`]).
+	let finished: Vec<u32> = ctx
+		.vp
+		.jobs
+		.iter()
+		.filter(|j| j.unreaped && matches!(j.state, JobState::Done(_)))
+		.map(|j| j.number)
+		.collect();
+	for n in finished {
+		if let Some(job) = ctx.vp.jobs.get_mut(n) {
+			job.unreaped = false;
+		}
+	}
 	let home = ctx.scalar(b"HOME")?;
 	let show = Show {
 		posix:    ctx.option(OptId::Posix)?,
@@ -291,8 +363,10 @@ pub fn jobs(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		for number in picked {
 			print_job(ctx, number, form, &show);
 		}
+		// bash's `-r` and `-s` listings return without `notify_and_cleanup`.
 		if state.is_none() {
 			cleanup(ctx);
+			ended(ctx);
 		}
 		return done(0);
 	}
@@ -324,6 +398,7 @@ pub fn jobs(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		}
 	}
 	cleanup(ctx);
+	ended(ctx);
 	done(status)
 }
 
@@ -376,6 +451,9 @@ fn execute_with_pids(ctx: &mut Ctx<'_, '_>, words: &[BString]) -> R {
 	}
 	ctx.vp.status = 0;
 	push_script(ctx.vp, &src, ctx.line, ScriptKind::Eval);
+	// bash runs it with `execute_command`, reading no input line: it reports
+	// no job ([`crate::bash::vm::killed::line_read`]).
+	crate::bash::vm::exec::script_reads_no_line(ctx.vp);
 	ctx.k.emit_op(ctx.cx, ctx.vp, 0, EventData::EvalEnter);
 	Ok(Outcome { status: 0, control: Control::Frame })
 }
@@ -464,7 +542,7 @@ fn set_running(ctx: &mut Ctx<'_, '_>, number: u32) -> Option<JobId> {
 	if !matches!(job.state, JobState::Stopped(_)) {
 		return None;
 	}
-	job.state = JobState::Running;
+	job.set_running();
 	Some(job.id)
 }
 
@@ -482,7 +560,13 @@ fn wd_note(ctx: &mut Ctx<'_, '_>, job_wd: &[u8], sep: &[u8]) -> Result<Vec<u8>, 
 }
 
 /// `fg`: bash `start_job (job, 1)`, then wait for the job like a
-/// foreground command (a stop ends the wait).
+/// foreground command (a stop ends the wait). bash writes the job's line
+/// (`printf` to its line-buffered stdout) before it gives the job the
+/// terminal ([`jobctl::give_terminal`](crate::bash::vm::jobctl::give_terminal))
+/// and continues it, so both wait behind the line in the output
+/// ([`Wait::fg`]). Done here, the job could run before the line was out,
+/// and a `^Z` typed then put its echo, and the stop notice, ahead of the
+/// line.
 fn foreground(ctx: &mut Ctx<'_, '_>, word: Option<&BString>) -> R {
 	let number = match movable(ctx, word) {
 		Ok(n) => n,
@@ -495,10 +579,7 @@ fn foreground(ctx: &mut Ctx<'_, '_>, word: Option<&BString>) -> R {
 	line.extend_from_slice(&wd_note(ctx, &wd, b"\t")?);
 	line.push(b'\n');
 	ctx.out(&line);
-	jobctl::give_terminal(ctx.k, ctx.cx, vpid);
-	if let Some(id) = set_running(ctx, number) {
-		ControlHandle(ctx.k.ctl.clone()).signal(SigTarget::Job(id), Signal::Cont);
-	}
+	let cont = set_running(ctx, number);
 	if let Some(job) = ctx.vp.jobs.get_mut(number) {
 		job.notified = true;
 	}
@@ -508,6 +589,7 @@ fn foreground(ctx: &mut Ctx<'_, '_>, word: Option<&BString>) -> R {
 		any:      false,
 		into:     None,
 		force:    false,
+		fg:       Some((vpid, cont)),
 	};
 	Ok(Outcome { status: 0, control: Control::Wait(wait) })
 }
@@ -577,9 +659,11 @@ pub fn disown(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			.map(|j| j.number)
 			.collect();
 		// bash `delete_all_jobs`: no status is kept for them, and `-a` forgets
-		// those kept before.
+		// those kept before; `-a` frees the whole list even while no job may
+		// be deleted (`delete_job` returns at once there, so it warns of no
+		// stopped job), `-r` deletes none then.
 		for number in picked {
-			drop_job(ctx, number, nohup, false);
+			drop_job(ctx, number, nohup, false, !running_only);
 		}
 		if !nohup && !running_only {
 			state::clear_statuses(&mut ctx.k.root, ctx.cx.store, ctx.vp);
@@ -609,7 +693,7 @@ pub fn disown(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				.ok_or(Bad::Missing),
 		};
 		if let Ok(number) = found {
-			drop_job(ctx, number, nohup, true);
+			drop_job(ctx, number, nohup, true, false);
 		} else {
 			no_such_job(ctx, word.map_or(&b"current"[..], |w| w.as_slice()));
 			status = 1;
@@ -622,17 +706,28 @@ pub fn disown(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 /// (bash warns when that drops a stopped job) and is no child of this shell
 /// any more: `wait` neither waits for it nor finds it, except by the status
 /// `keep` keeps (bash `delete_job`'s `bgp_add`, the status it had then: 0
-/// while it runs).
-fn drop_job(ctx: &mut Ctx<'_, '_>, number: u32, nohup: bool, keep: bool) {
+/// while it runs; none for a foreground job, [`Job::foreground`], whose
+/// processes the shell already took in); but not while no job may be
+/// deleted (bash `delete_job` returns at once, `jobs.c:1492`), unless
+/// `always` (`disown -a`, whose `delete_all_jobs` frees the list then too,
+/// warning of nothing).
+fn drop_job(ctx: &mut Ctx<'_, '_>, number: u32, nohup: bool, keep: bool, always: bool) {
 	if nohup {
 		if let Some(job) = ctx.vp.jobs.get_mut(number) {
 			job.nohup = true;
 		}
 		return;
 	}
+	let kept = ctx.vp.jobs_kept();
+	if kept && !always {
+		return;
+	}
 	let Some(job) = ctx.vp.jobs.remove(number) else {
 		return;
 	};
+	if job.foreground {
+		return;
+	}
 	if !job.inherited {
 		ctx.k.disown(ctx.cx.store, job.vpid);
 	}
@@ -646,7 +741,7 @@ fn drop_job(ctx: &mut Ctx<'_, '_>, number: u32, nohup: bool, keep: bool) {
 		// No status is kept: an ended job's record goes too.
 		let _ = ctx.k.proc_collect(ctx.cx.store, job.vpid);
 	}
-	if matches!(job.state, JobState::Stopped(_)) && !ctx.vp.jobs.subshell {
+	if matches!(job.state, JobState::Stopped(_)) && !ctx.vp.jobs.subshell && !kept {
 		ctx.diag(Diag::Warning {
 			msg: format!("warning: deleting stopped job {number} with process group {}", job.pid())
 				.into(),
@@ -666,7 +761,7 @@ pub fn suspend(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if !o.rest.is_empty() {
 		// bash `no_args`: the rest of the line is abandoned.
 		ctx.usage("too many arguments");
-		return Ok(Outcome { status: 2, control: Control::DiscardAll });
+		return super::flow::too_many(ctx);
 	}
 	if !o.has(b'f') {
 		if !active(ctx)? {
@@ -730,8 +825,14 @@ mod tests {
 		(k, host, store, vp, peer)
 	}
 
-	/// Runs bash `bg %1` in `vp`: the builtin's output.
-	fn bg(k: &mut Kernel, cx: &mut crate::bash::vm::Cx<'_>, vp: &mut Vproc) -> Vec<Chunk> {
+	/// Runs bash `NAME %1` (`bg` or `fg`) in `vp`: the builtin's outcome and
+	/// its output.
+	fn on_job_1(
+		k: &mut Kernel,
+		cx: &mut crate::bash::vm::Cx<'_>,
+		vp: &mut Vproc,
+		name: &'static str,
+	) -> (Outcome, Vec<Chunk>) {
 		let mut ctx = Ctx {
 			k,
 			cx,
@@ -740,16 +841,25 @@ mod tests {
 			probe_at: std::cell::Cell::new(0),
 			chunks: Vec::new(),
 			line: 0,
-			name: "bg",
+			name,
 			compound: Vec::new(),
 			usage_error: false,
 			log: Vec::new(),
 			log_cursor: 0,
 			arrayref: Vec::new(),
 			resumed: 0,
+			arith_at: None,
+			discard: false,
 		};
-		assert_eq!(background(&mut ctx, Some(&BString::from("%1"))), 0);
-		std::mem::take(&mut ctx.chunks)
+		let job = BString::from("%1");
+		let outcome = match name {
+			"fg" => foreground(&mut ctx, Some(&job)),
+			_ => done(background(&mut ctx, Some(&job))),
+		};
+		let Ok(outcome) = outcome else {
+			panic!("{name} %1 did not complete");
+		};
+		(outcome, std::mem::take(&mut ctx.chunks))
 	}
 
 	/// bash `bg` prints the job, then continues it: the builtin requests no
@@ -764,9 +874,31 @@ mod tests {
 				let (mut k, mut host, mut store, mut vp, _peer) = shell_with_a_stopped_job();
 				let mut cx = crate::bash::vm::Cx { host: &mut host, store: &mut store };
 				let _held = crate::sys::hold_writers();
-				let _ = bg(&mut k, &mut cx, &mut vp);
+				let _ = on_job_1(&mut k, &mut cx, &mut vp, "bg");
 				assert_eq!(k.ctl.word(), 0, "bg continued the job before its line was written");
 			},
+		);
+	}
+
+	/// bash `fg` prints the job, then gives it the terminal and continues
+	/// it: the builtin continues nothing itself, and its wait carries the
+	/// job to hand the terminal to and continue once its line is out
+	/// ([`Wait::fg`]). Continued inside the builtin, the job ran while the
+	/// line could still be in the writer thread, and a `^Z` typed then
+	/// stopped it and its stop notice went out before the line.
+	#[test]
+	fn bash_fg_continues_nothing_before_its_job_line_is_out() {
+		let (mut k, mut host, mut store, mut vp, _peer) = shell_with_a_stopped_job();
+		let mut cx = crate::bash::vm::Cx { host: &mut host, store: &mut store };
+		let (outcome, chunks) = on_job_1(&mut k, &mut cx, &mut vp, "fg");
+		assert_eq!(k.ctl.word(), 0, "fg continued the job before its line was out");
+		let Control::Wait(wait) = outcome.control else {
+			panic!("fg does not wait for its job");
+		};
+		assert_eq!(wait.fg, Some((Vpid(2), Some(JobId(7)))), "fg hands over no job behind its line");
+		assert!(
+			matches!(&chunks[..], [Chunk::Out(1, line)] if line.as_slice() == b"sleep 100\n"),
+			"fg's output is not its job's line alone"
 		);
 	}
 
@@ -787,7 +919,7 @@ mod tests {
 				let (mut k, mut host, mut store, mut vp, mut peer) = shell_with_a_stopped_job();
 				let mut cx = crate::bash::vm::Cx { host: &mut host, store: &mut store };
 				let held = crate::sys::hold_writers();
-				for chunk in bg(&mut k, &mut cx, &mut vp) {
+				for chunk in on_job_1(&mut k, &mut cx, &mut vp, "bg").1 {
 					match chunk {
 						Chunk::Out(fd, bytes) => vp.out.push_back(PendingWrite::new(fd, bytes.into())),
 						Chunk::Cont(id) => vp.out.push_back(PendingWrite::then_continue(id)),

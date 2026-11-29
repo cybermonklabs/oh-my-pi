@@ -14,15 +14,10 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import type { EvalToolDescriptor } from "../eval/types";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../sdk";
 import type { PersistedSessionInit } from "../session/session-manager";
-import type {
-	IrcWakeTurnMonitorOptions,
-	RootCompactionThresholds,
-	SubagentLiveInputs,
-	SubagentPromptInputs,
-	SubagentSettingsSnapshot,
-	WarmReviveCache,
-	WarmReviveCapture,
-} from "./executor";
+import type { IrcWakeTurnMonitorOptions } from "./executor";
+import type { WarmReviveCache, WarmReviveState } from "./subagent-revive";
+import type { SubagentLiveInputs, SubagentPromptInputs } from "./subagent-session-options";
+import type { RootCompactionThresholds, SubagentSettingsSnapshot } from "./subagent-settings";
 import type { AgentDefinition } from "./types";
 
 /** Version of the stored spec; a record whose `v` differs reads as having none. */
@@ -92,7 +87,7 @@ export type SpawnSpecIdentity = Pick<
 >;
 
 /** Prompt inputs that only the live process holds; the spec does not store them. */
-type ProcessLocalPromptKeys = "ircRoot" | "ircRenders";
+type ProcessLocalPromptKeys = "ircRoot" | "ircRenders" | "ircRecorded";
 
 /** The inputs of the subagent's own prompt block. */
 export interface SpawnSpecPrompt extends Omit<SubagentPromptInputs, ProcessLocalPromptKeys | "outputSchema"> {
@@ -167,6 +162,11 @@ export interface SubagentSpawnSpec {
 	thinkingLevelCeiling?: Effort;
 	/** The model came from a per-call `model`. */
 	perCallModel: boolean;
+	/**
+	 * The `subagent:<id>` role a model a selector named is held to (`task.namedModelFallback` off): the session's
+	 * own model walks that chain and no other, with server-side fallback and context promotion off. Absent otherwise.
+	 */
+	exclusiveRetryFallbackRole?: string;
 	/** Absent when the spawn armed no prewalk. */
 	prewalk?: SpawnSpecPrewalk;
 	/**
@@ -260,7 +260,9 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	// The per-call approval closure: the spawn's at a warm revive, one over the live grants at a cold revive.
 	assertDispatchModel: "L",
 	disableModelFallback: "D",
+	// Derived from `perCallModel` and from `exclusiveRetryFallbackRole`.
 	disableServerSideFallback: "D",
+	exclusiveRetryFallbackRole: "S",
 	thinkingLevel: "S",
 	thinkingLevelCeiling: "S",
 	openAIServiceTier: "N",
@@ -376,26 +378,31 @@ const subagentPromptInputClasses: InputClasses<SubagentPromptInputs> = {
 	ircEnabled: "S",
 	// Resolved again at each build (`refreshSubagentIrcRoot`).
 	ircRoot: "D",
-	ircRenders: "P",
+	// Made by each build; a warm revive's read again from the roster records its transcript holds
+	// (`IRC_ROSTER_ENTRY`, subagent-session-options.ts), so a parked subagent keeps none.
+	ircRenders: "D",
+	ircRecorded: "D",
 };
 
-const warmReviveCaptureClasses: InputClasses<WarmReviveCapture> = {
-	sessionFile: "L",
+const warmReviveStateClasses: InputClasses<WarmReviveState> = {
 	// The session store the transcript lives in: never stored in the spec, never sent to a worker.
 	storage: "L",
-	// The spawn spec itself, the same object the spawn wrote to session_init.
-	spec: "S",
 	live: "L",
+	// A per-call worker's approval is built again at each revive over these.
+	perCallGrants: "L",
 	cache: "nested",
+	// Of the spec the transcript stores, which a warm revive reads back: a spec it does not match revives cold.
+	specDigest: "P",
 };
 
 const warmReviveCacheClasses: InputClasses<WarmReviveCache> = {
-	// The models the spec's identities name, which a warm revive holds rather than resolves.
+	// The models the spec's identities name, which a warm revive holds rather than resolves while the model
+	// registry holds no equal one.
 	model: "S",
 	prewalkTarget: "S",
-	settings: "S+P",
+	// The runs' writes beyond the layers the spec stores.
+	settingsWrites: "S+P",
 	pendingCacheCandidate: "P",
-	ircRenders: "P",
 };
 
 const startupModelFallbackClasses: InputClasses<SpawnSpecStartupFallback> = {
@@ -433,7 +440,7 @@ const ircWakeTurnMonitorOptionClasses: InputClasses<IrcWakeTurnMonitorOptions> =
 export const SPAWN_INPUT_CLASSES = {
 	createAgentSessionOptions: createAgentSessionOptionClasses,
 	subagentPromptInputs: subagentPromptInputClasses,
-	warmReviveCapture: warmReviveCaptureClasses,
+	warmReviveState: warmReviveStateClasses,
 	warmReviveCache: warmReviveCacheClasses,
 	ircWakeTurnMonitorOptions: ircWakeTurnMonitorOptionClasses,
 	startupModelFallback: startupModelFallbackClasses,
@@ -466,6 +473,8 @@ export interface SpawnSpecInputs {
 	/** The prewalk hand-off the spawn armed, its target as an identity. */
 	prewalk: SpawnSpecPrewalk | undefined;
 	perCallModel: boolean;
+	/** The role the spawn held its named model to; undefined where it held none. */
+	exclusiveRetryFallbackRole: string | undefined;
 	keepTodo: boolean;
 	/** The overlay's own writes and root thresholds, as the warm capture takes them. */
 	settings: SubagentSettingsSnapshot;
@@ -527,6 +536,7 @@ export function spawnSpecFromSpawn(spawn: SpawnSpecInputs): SubagentSpawnSpec {
 		thinkingLevel: options.thinkingLevel ?? null,
 		thinkingLevelCeiling: options.thinkingLevelCeiling,
 		perCallModel: spawn.perCallModel,
+		exclusiveRetryFallbackRole: spawn.exclusiveRetryFallbackRole,
 		prewalk: prewalk ? definedMembers({ ...prewalk }) : undefined,
 		settings: spawnSpecSettings(spawn.settings),
 		tools: definedMembers({
@@ -617,7 +627,7 @@ export interface SpawnSpecWakeOptions extends Omit<SpawnSpecWake, "agent"> {
 export interface SpawnSpecParts {
 	/** The record holds a spec of {@link SPAWN_SPEC_VERSION}; a spec of another version reads as none. */
 	stored: boolean;
-	model?: { model: string | null; perCallModel: boolean };
+	model?: { model: string | null; perCallModel: boolean; exclusiveRetryFallbackRole?: string };
 	thinking?: { thinkingLevel: ConfiguredThinkingLevel | null; thinkingLevelCeiling?: Effort };
 	/** Absent where the spawn armed no prewalk, as where the part is malformed. */
 	prewalk?: SpawnSpecPrewalk;
@@ -842,11 +852,26 @@ function isLiveInputName(name: string): name is SpawnLiveInputName {
 export function readSpawnSpec(init: PersistedSessionInit): SpawnSpecParts {
 	const spec: unknown = init.spawnSpec;
 	if (!isRecord(spec) || spec.v !== SPAWN_SPEC_VERSION) return { stored: false };
-	const { model, perCallModel, thinkingLevel, thinkingLevelCeiling, prewalk, prompt, wake, liveInputs } = spec;
+	const {
+		model,
+		perCallModel,
+		exclusiveRetryFallbackRole,
+		thinkingLevel,
+		thinkingLevelCeiling,
+		prewalk,
+		prompt,
+		wake,
+		liveInputs,
+	} = spec;
 	const agentSystemPrompt = isRecord(prompt) ? prompt.agentSystemPrompt : undefined;
 	return {
 		stored: true,
-		model: (model === null || isString(model)) && isBoolean(perCallModel) ? { model, perCallModel } : undefined,
+		model:
+			(model === null || isString(model)) &&
+			isBoolean(perCallModel) &&
+			(exclusiveRetryFallbackRole === undefined || isString(exclusiveRetryFallbackRole))
+				? definedMembers({ model, perCallModel, exclusiveRetryFallbackRole })
+				: undefined,
 		thinking:
 			(thinkingLevel === null || isThinkingLevel(thinkingLevel)) &&
 			(thinkingLevelCeiling === undefined || isEffort(thinkingLevelCeiling))

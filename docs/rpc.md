@@ -968,7 +968,9 @@ Each command replaces the whole filter state: omitting `messageUpdates` resets i
 `isTerminal: false` means a continuation or possible async delivery remains.
 `awaitingAsyncWork: true` identifies a non-terminal end whose only possible
 resume is a background-job result; cancelled or suppressed delivery may mean
-no follow-up run occurs. The optional fields keep older frames terminal-compatible
+no follow-up run occurs. If a scheduled continuation is dropped or an async
+wait ends without a wake, the session can publish a second, terminal `agent_end`
+for the same loop. The optional fields keep older frames terminal-compatible
 when `isTerminal` is absent. Use `yielded` for a prompt's yield and
 `session_settled` for quiescence, rather than assuming every non-terminal end
 guarantees another turn.
@@ -1081,7 +1083,28 @@ and returns `{ entries, leafId }`. Without `since` it returns all entries in
 append order; with `since` it returns entries strictly after the matching
 durable entry id. An unknown `since` fails explicitly with
 `code: "unknown_since"`. `get_tree` returns the raw session tree as
-`{ tree, leafId }` straight from `SessionManager`, not a UI projection.
+`{ tree, leafId }` straight from `SessionManager`, not a UI projection. Each
+node lists its child nodes in `children`, two JSON levels under it, so the
+answer for a long session nests tens of thousands of levels deep: a chain of
+50,000 entries nests about 100,000 levels. Many JSON readers stop at a depth
+limit (Rust's `serde_json` at 128 levels, Go's `encoding/json` at 10,000,
+Python's `json` at its recursion limit), and a reader, walk or free that
+recurses once per level can overflow its stack, so a host must read, walk and
+free this answer without recursion. The Python, Go and Rust SDKs read it at
+any depth.
+
+Both answers come from the live `SessionManager`, so they list the session's
+`entry_patch` records (see [session format](./session.md)) among their entries
+and tree nodes, and the entries already carry each record's fields. The
+TypeScript `RpcClient` (`getEntries`, `getTree`) and the Python, Go and Rust
+SDK clients (`get_entries`/`GetEntries`, `get_tree`/`GetTree`) list no record:
+an entry whose parent is a record, and a `leafId` that names one, take the
+record's parent (none for a record line with no `parentId`; also for a record
+an earlier `since` read returned), and a record node's children take its place
+in the tree. They never apply a record again: a record the server holds keeps
+fields a later rewrite-only pass replaced in its entry, so applying it would
+bring the replaced values back.
+Rust `Client::call` and Go `Commands` return the answer as the server sent it.
 
 `get_available_thinking_levels` returns `{ levels }`: the selectable levels
 for the live model with `"off"` first (it is accepted by
@@ -1111,8 +1134,28 @@ non-negative integer. Non-finite values fail. The result contains `sessionFile`,
 `fromByte`, `nextByte`, `reset`, raw transcript `entries`, and `messages` from
 message entries. Only complete newline-terminated records are consumed; reuse
 `nextByte` on the next request. A missing transcript returns empty arrays.
-If `fromByte` exceeds the current file size, reading restarts at byte zero and
-reports `reset: true`.
+If `fromByte` exceeds the current file size, or no record ends right before it
+(the transcript was rewritten since the last read), reading restarts at byte
+zero and reports `reset: true`; drop what the earlier reads returned.
+The server applies the `entry_patch` records among the entries it read to
+those entries (see [session format](./session.md)), and lists the records in
+`entries` as written; a record that names an entry before `fromByte` changes
+nothing in this response. The clients (`RpcClient.getSubagentMessages` in
+TypeScript, `get_subagent_messages`/`GetSubagentMessages` in the SDKs) apply
+the response's records to its entries and list no record, and return each
+patch whose target the response lacks, in file order, as `entryPatches`
+(`entry_patches` in Python and Rust, `EntryPatches` in Go). An entry whose
+parent is a record takes the record's parent (none for a record line with no
+`parentId`), also for a record an earlier response of the same session file
+returned since the last response from byte zero or with `reset: true`: for
+that a client keeps the id and parent of each record it hid, per session file,
+and no entry. A caller that holds the entries of earlier responses applies
+each patch, in order, to the entry with its `entryId` when `entryAcceptsPatch`
+holds, with `setPatchedFields` (from `@oh-my-pi/pi-utils/entry-patches`, or
+the SDK's port of them).
+One response returns at most 8 MiB of the transcript (more only when a single
+record is longer than 4 MiB), so a client reading a long transcript repeats
+the request from `nextByte` until `nextByte` stops advancing.
 
 ### Cancelling subagents
 
@@ -1133,42 +1176,89 @@ When `set_subagent_subscription` is `"progress"` or `"events"`, a
 
 `cancelled` is `false` when the id is not a running subagent of this session:
 unknown, another session's same-name agent, finished (including a subagent
-whose result the parent already accepted, even before its terminal lifecycle
-frame), or already cancelled, so hosts can treat it as idempotent. If the
+whose result the parent already accepted, or whose run failed or stopped and
+is only being cleaned up, even before its terminal lifecycle frame), or
+already cancelled, so hosts can treat it as idempotent. If the
 `aborted` tombstone cannot be persisted, the subagent is still aborted and
 disposed, and the command returns an error response with the write failure.
 
 ### Steering subagents
 
-`steer_subagent` sends a message to a running subagent as its user, the same
-way Agent Hub chat does: a mid-turn subagent is steered at its next step
-boundary, and one between turns starts its next turn. The message is recorded
-in the subagent's own transcript; it is not attributed to the parent agent,
-and the parent sees only the subagent's eventual result. Isolated (worktree)
-subagents run in-process and are steered the same way.
+`steer_subagent` sends a message to a subagent `get_subagents` lists as running,
+as its user. A mid-turn subagent is steered the same way Agent Hub chat does,
+at its next step boundary; a message that lands after the running turn's last
+steering poll, as that turn ends, is not taken by that turn and may start one
+turn of its own once the turn ends. A subagent between turns (for example a
+synchronous subagent waiting for its own eval `agent()` job) does not start a
+turn for the message: it is queued as a next-run steer, which waits on the
+subagent's queue and reaches its next turn, which its task executor starts (a
+yield reminder) or
+a finished job's result starts, before that turn's first model call. The
+subagent's own session decides which of the two applies, when the message
+reaches it; the parent's view of the subagent, which can lag behind a subagent
+running on a worker thread, does not decide. The
+message is recorded in the subagent's own transcript; it is not attributed to
+the parent agent, and the parent sees only the subagent's eventual result.
+Isolated (worktree) subagents run in-process and are steered the same way.
 
 ```json
 { "id": "req_1", "type": "steer_subagent", "subagentId": "OmpWorker", "message": "Drop the glob, keep the direct path." }
 { "id": "req_1", "type": "response", "command": "steer_subagent", "success": true }
 ```
 
-The response arrives once the message is accepted: queued into the running
-turn, or the subagent's new turn started. It does not wait for the turn to
-finish. Like `prompt`, the command starts in queue order but waits for
-acceptance in the background, so later commands (including `abort`) are not
-held behind it. As in Agent Hub chat (not RPC `steer`), the message goes
-through the subagent's `prompt()`: extension, custom and file slash commands
-run and prompt templates expand.
+The response arrives once the message is accepted: for a mid-turn subagent,
+once it is queued into the running turn; for a subagent between
+turns, once its next turn has taken the message into its context. A client
+must allow for that wait, which lasts until the subagent's next run. The
+TypeScript `RpcClient.steerSubagent` sets no deadline unless its `timeoutMs`
+option asks for one. The Python, Go and Rust SDKs time a request out after
+30 s by default, and each has one way to give this command longer:
+
+- Python: the `RpcClient` constructor's `request_timeout`, which applies to
+  every command that sets no timeout of its own; `steer_subagent()` takes none.
+- Go: `Client.Call(ctx, "steer_subagent", omprpc.SteerSubagentCommand{…}, timeout)`;
+  the generated `SteerSubagent` always waits `DefaultTimeout` (30 s).
+- Rust: the client's default deadline, `ClientOptions::default_timeout` at
+  spawn or `Client::set_default_timeout`, which applies to every command that
+  declares no timeout of its own; `Client::call` takes none.
+
+A client timeout only stops the wait: the message stays on the subagent's
+queue, and its next turn still takes it unless the subagent stops first (see
+the failure responses below); the response then arrives with no call waiting
+for it. Do not send the message again after a timeout: the subagent would get
+it twice. Each
+`steer_subagent` answers for its own message: two sent with the same text are
+two messages, and a turn that takes one answers only that one. It does
+not wait for the turn to finish, except for an extension command that itself
+waits for one, since a mid-turn message answers once the subagent's `prompt()`
+has handled it. Like `prompt`, the command starts in queue
+order but waits for acceptance in the background, so later commands
+(including `abort`) are not held behind it. For a mid-turn subagent, as in
+Agent Hub chat (not RPC `steer`), the message goes through the subagent's
+`prompt()`: extension, custom and file slash commands run and prompt
+templates expand. For a subagent between turns it is queued like RPC `steer`:
+prompt templates expand and extension commands are refused.
 
 Failure responses:
 
 - missing/empty `subagentId` or blank `message` → validation error
 - `subagentId` not currently listed as running by `get_subagents` (unknown,
   finished, already cancelled, another session's agent, or one whose result
-  the parent already accepted) → `error: "Subagent not running: <id>"`
+  the parent already accepted or whose run already ended, even before its
+  terminal lifecycle frame) → `error: "Subagent not running: <id>"`
 - the subagent drops or rejects the message before accepting it (for example
   an abort or a usage-limit preflight denial lands first) →
   `error: "Subagent refused the message: <reason>"`
+- a subagent between turns stops before another turn takes the message (its
+  result is accepted, it is cancelled or aborted, or its run ends), or the RPC
+  session shuts down first (stdin closes, or an extension calls
+  `pi.shutdown()`) → the next-run steer is taken back off the subagent's queue,
+  so no later turn delivers it, and
+  `error: "Subagent's run ended before the message reached it: <id>"`
+- the RPC session's shutdown has already begun when the command runs, whatever the subagent's state (mid-turn or between turns) → nothing is sent, and `error: "Subagent's run ended before the message reached it: <id>"`
+- the subagent stops, and the message is no longer on its queue although no
+  turn took it (someone else removed it, or the subagent's session is gone) →
+  `error: "The message was not delivered to subagent: <id>"`
 
 ### Side questions (`/btw`)
 

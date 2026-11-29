@@ -8,7 +8,10 @@
 #     them out, with a test binary beside each log that lists its tests.
 #   - fetch-verified.sh, with a stub in place of curl.
 #   - rust-test-parity.sh, against stubs of cargo and bazelisk query.
-#   - rust-test-tmpdir.sh.
+#   - rust-test-early-listings.sh, against stubs of cargo metadata and
+#     bazelisk query, build and info, and test binaries that list their tests
+#     (cases E*); rust-test-listings-drift.sh (cases D*).
+#   - rust-test-tmpdir.sh, and libtest-bound.py (its own selftest) under it.
 #   - release-candidate.sh, publish's checks, by release-candidate-harness.sh
 #     with a stub in place of gh (cases RC-*).
 #   - sami-build.yml and .github/actions/bun-install: only release_binary
@@ -18,6 +21,13 @@
 #     tests: none of them may use the cache or hold either permission.
 #   - the candidate branch: every file that names the branch a candidate is
 #     pushed to names the same one (candidate_lint, cases C*).
+#   - the build seed: gate-seed.sh, against stubs of bazelisk and gh (its
+#     writer, cases G14 to G16; its reader's every path, cases G1 to G13, with
+#     the planted sha256 mismatch G2), and rust-test-results-compare.sh, which
+#     holds a seeded run's per-test results against a cold one's (cases Z*).
+#   - the seed is the gate's and it is no cache: no job of sami-build.yml names
+#     it, no job of sami-checks.yml holds a cache token, and no two calls of
+#     sami-rust-test.yml share an artifact name (seed_lint, cases Y*).
 # Each case checks an exit code and a message. RUST_TEST_SH runs the cases
 # against another copy of the test step, and LEGACY=1 drops the argument
 # checks that copy predates (to show which cases an older step fails).
@@ -45,6 +55,20 @@ trap 'rm -rf -- "$scratch"' EXIT
 pass=0
 fail=0
 skip=0
+
+# findings_out <file>: what a script wrote to its findings file (SAMI_FINDINGS,
+# .github/sami/findings.sh), for a case's message check: one `findings: ` line
+# per record, then `findings complete` when its end line is there (the script
+# looked at everything) or `findings cut short` when it is not. A script that
+# wrote no file at all prints `findings: none`, which is the summary's UNKNOWN.
+findings_out() {
+	if [ ! -f "$1" ]; then
+		printf 'findings: none\n'
+		return 0
+	fi
+	sed 's/^/findings: /' "$1"
+	awk -F'\t' '$1 == "end" { end = 1 } END { print (end ? "findings complete" : "findings cut short") }' "$1"
+}
 
 # --- log writers; FMT is json or text ----------------------------------------
 # lt_pass <names...>: a libtest run whose tests all pass; FILTERED sets its
@@ -127,11 +151,23 @@ cfg() { jq -cn --arg l "$1" --arg k "$2" '{id:{targetConfigured:{label:$l}},conf
 # unbuilt <label>: the event Bazel writes for a target that did not build,
 # which then has no test summary at all.
 unbuilt() { jq -cn --arg l "$1" '{id: {targetCompleted: {label: $l}}, completed: {success: false}}'; }
-summary() { # label status [failed logs] [passed logs], each list split on spaces
-	jq -cn --arg l "$1" --arg s "$2" --arg f "${3:-}" --arg p "${4:-}" 'def logs($x): $x | split(" ") | map(select(. != "") | {name:"test.log",uri:("file://" + .)});
+summary() { # label status [failed logs] [passed logs], each list split on spaces; RUN_S: its totalRunDuration
+	jq -cn --arg l "$1" --arg s "$2" --arg f "${3:-}" --arg p "${4:-}" --arg d "${RUN_S:-}" 'def logs($x): $x | split(" ") | map(select(. != "") | {name:"test.log",uri:("file://" + .)});
 		{id:{testSummary:{label:$l,configuration:{id:"c"}}},testSummary:({overallStatus:$s,totalRunCount:1}
+		+ (if $d != "" then {totalRunDuration:($d + "s")} else {} end)
 		+ (if $p != "" then {passed:logs($p)} else {} end)
 		+ (if $f != "" then {failed:logs($f)} else {} end))}'
+}
+# metrics <milliseconds>: the event that gives the invocation's wall time.
+metrics() { jq -cn --arg w "$1" '{id: {buildMetrics: {}}, buildMetrics: {timingMetrics: {wallTimeInMs: $w}}}'; }
+# attempt <label> <status> <attempt> <seconds>: the testResult event of one
+# test attempt, its run time as testAttemptDuration (MILLIS=1: as the older
+# testAttemptDurationMillis, <seconds> then in milliseconds; CACHED=1: a
+# result Bazel reused from an earlier run; SHARD: its shard, 1 by default).
+attempt() {
+	jq -cn --arg l "$1" --arg s "$2" --argjson a "$3" --arg d "$4" --arg m "${MILLIS:-}" --arg c "${CACHED:-}" --argjson sh "${SHARD:-1}" '{id:{testResult:{label:$l,run:1,shard:$sh,attempt:$a,configuration:{id:"c"}}},testResult:({status:$s}
+		+ (if $m != "" then {testAttemptDurationMillis:$d} else {testAttemptDuration:($d + "s")} end)
+		+ (if $c != "" then {cachedLocally:true} else {} end))}'
 }
 # tpath / bpath <label>: a target's test.log and test binary, as Bazel lays
 # them out under bazel-out.
@@ -221,8 +257,10 @@ own_default() {
 # --- the test step's cases -------------------------------------------------------
 # run <name> <want: 0 or 1> <message regex or ''> <known failures> <stub body>
 # Environment of a case: KNOWN_SKIPS, KNOWN_OUTPUT, SANCTIONED, OWN, ROOT_ALONE,
-# IGNORED_RUN, IGNORED_ROOT, CHILD_ENTRIES, MACOS, ONLY (lines of `<target>
-# <name>`; ONLY sets RUST_TEST_ONLY, with CANARY as RUST_TEST_CANARY), ROOTS
+# IGNORED_RUN, IGNORED_ROOT, MACOS, ONLY (lines of `<target> <name>`; ONLY sets
+# RUST_TEST_ONLY, with CANARY as RUST_TEST_CANARY), CHILD_ENTRIES (lines of
+# `<target> <name> <why>`, the why written as it is: `<parent>[ and
+# <parent>...]: <reason>`), ROOTS
 # and ROOT_COUNT, ROOT_BODY, OWN_BODY, IGN_BODY, IGN_ROOT_BODY, STICKY_BODY
 # and STICKY_ROOT_BODY (the stub's answer to those invocations), OWN_TESTS and
 # OWN_PRINTS (for own_default), MAIN_MUST_SKIP, CARGO_MODE, CARGO_WS,
@@ -232,7 +270,12 @@ own_default() {
 # SANCTIONED_LINE (a line written as it is after SANCTIONED's), NOT_MSG (a
 # regex the output must not match), FLAKY (known-failure lines whose reason
 # is `flaky: a race`), MAIN_MUST_FLAKY (targets the main invocation must
-# give --flaky_test_attempts=^<target>$@3).
+# give --flaky_test_attempts=^<target>$@3), IGNORED_OPT (rust-test-ignored.txt
+# lines whose reason is `opt: a sweep`), IGN_OPT_BODY (the stub's answer to
+# such a test's -c opt bazel test, which must come after a -c opt bazel build
+# of its target), OPT_BUILD_BODY (its answer to that build: by default an
+# event log with a wall time of 98765 ms, and exit 0) and NO_KERNEL (`1`: the
+# step runs with no PI_VFS_TEST_KERNEL, which every other case sets to linux).
 run() {
 	local name="$1" want="$2" msg="$3" entries="$4" body="$5"
 	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
@@ -253,8 +296,9 @@ run() {
 	list rust-test-own-process.txt "${OWN:-}" "why"
 	list rust-test-root-alone.txt "${ROOT_ALONE:-}" "why"
 	list rust-test-ignored.txt "${IGNORED_RUN:-}" "why"
+	if [ -n "${IGNORED_OPT:-}" ]; then printf '%s\n' "$IGNORED_OPT" | while read -r a b; do printf '%s %s  opt: a sweep\n' "$a" "$b"; done >>"$w/repo/.github/sami/rust-test-ignored.txt"; fi
 	list rust-test-ignored-root.txt "${IGNORED_ROOT:-}" "why"
-	list rust-test-child-entries.txt "${CHILD_ENTRIES:-}" "the parent test"
+	{ echo '# header'; echo; [ -n "${CHILD_ENTRIES:-}" ] && printf '%s\n' "$CHILD_ENTRIES" | while read -r a b c; do [ -n "$a" ] && printf '%s %s  %s\n' "$a" "$b" "$c"; done; } >"$w/repo/.github/sami/rust-test-child-entries.txt"
 	list rust-test-macos.txt "${MACOS:-}" "macOS only"
 	if [ -n "${RAW_LIST:-}" ]; then
 		cp -- "$RAW_LIST" "$w/repo/.github/sami/rust-test-known-raw-output.txt"
@@ -266,10 +310,17 @@ run() {
 		list only.txt "$ONLY" "macOS only"
 		only_env=(RUST_TEST_ONLY=.github/sami/only.txt RUST_TEST_CANARY="${CANARY:-}")
 	fi
+	if [ "${NO_KERNEL:-}" = 1 ]; then only_env=(-u PI_VFS_TEST_KERNEL ${only_env[@]+"${only_env[@]}"}); fi
 	printf '[toolchain]\nchannel = "nightly-2026-11-08"\n' >"$w/repo/rust-toolchain.toml"
 	printf '# list\n%s\n' "${CARGO_WS:-sdk/rust/demo/Cargo.toml  standalone}" >"$w/repo/.github/sami/rust-test-cargo-workspaces.txt"
 	# DOCQ: the doctest targets bazel query names (the macOS job asks it).
 	if [ -n "${DOCQ:-}" ]; then printf '%s\n' "$DOCQ" >"$w/docquery.txt"; fi
+	local opt_build_body="${OPT_BUILD_BODY:-metrics 98765 >\"\$bep\"; exit 0}"
+	# The source of $DOC's crate, which the Linux job's doctest reader reads:
+	# one plain doctest, its fence at line 3 (doc_pass's name). DOC_SRC
+	# replaces it; DOC_SRC=none leaves the crate with no .rs file.
+	mkdir -p "$w/repo/crates/pi-diff/src"
+	[ "${DOC_SRC:-}" = none ] || printf '%s\n' "${DOC_SRC:-$doc_src_plain}" >"$w/repo/crates/pi-diff/src/lib.rs"
 	cat >"$w/bin/bazelisk" <<EOF
 #!/usr/bin/env bash
 set -u
@@ -277,7 +328,7 @@ W="$w"
 logs="$w/logs"
 OWN_TESTS="${OWN_TESTS:-}"
 OWN_PRINTS="${OWN_PRINTS:-}"
-$(declare -f lt_pass lt_fail lt_out lt_ignored lt_partial lt_child_summary doc_pass doc_fail cfg summary unbuilt tpath bpath fakebin record_names target rt dt nt listed sanct query_names own_default)
+$(declare -f lt_pass lt_fail lt_out lt_ignored lt_partial lt_child_summary doc_pass doc_fail cfg summary metrics attempt unbuilt tpath bpath fakebin record_names target rt dt nt listed sanct query_names own_default)
 args=("\$@")
 if [ "\${args[0]#--bazelrc=}" != "\${args[0]}" ]; then args=("\${args[@]:1}"); fi
 if [ "\${args[0]}" = query ]; then
@@ -303,7 +354,7 @@ if [ "\${args[0]}" = query ]; then
 	fi
 	exit "\$rc"
 fi
-[ "\${args[0]}" = test ] || { echo "stub: bazelisk \${args[*]}" >&2; exit 2; }
+case "\${args[0]}" in test | build) ;; *) echo "stub: bazelisk \${args[*]}" >&2; exit 2 ;; esac
 bep="" under="" names=() targets=() ignored=0 fifo=""
 for ((i = 0; i < \${#args[@]}; i++)); do
 	case "\${args[i]}" in
@@ -319,7 +370,7 @@ for ((i = 0; i < \${#args[@]}; i++)); do
 		--) targets=("\${args[@]:i + 1}"); break ;;
 	esac
 done
-printf '%s\n' "\$bep" >>"\$W/bep.paths"
+[ "\${args[0]}" = build ] || printf '%s\n' "\$bep" >>"\$W/bep.paths"
 inv=main
 case "\$under" in sudo*) inv=root ;; esac
 if [ "\${#names[@]}" -gt 0 ]; then
@@ -333,7 +384,23 @@ if [ "\${#names[@]}" -gt 0 ]; then
 		inv=own
 	fi
 fi
-has() { case " \${args[*]} " in *" \$1 "*) return 0 ;; esac; echo "stub: bazel test (\$inv) lacks \$1" >&2; exit 2; }
+# A -c opt build is only an #[ignore]d test's, before its -c opt bazel test;
+# no other invocation changes the compilation mode, and none comes after the
+# -c opt ones (Bazel would analyze again in fastbuild).
+opt=0
+case " \${args[*]} " in *" --compilation_mode=opt "*) opt=1 ;; esac
+if [ "\${args[0]}" = build ]; then
+	[ "\$opt" = 1 ] && [ "\$inv" = ignored ] || { echo "stub: bazel build is only an #[ignore]d test's -c opt build: \${args[*]}" >&2; exit 2; }
+	inv=opt-build
+elif [ "\$opt" = 1 ]; then
+	[ "\$inv" = ignored ] || { echo "stub: bazel test (\$inv) has --compilation_mode=opt" >&2; exit 2; }
+	inv=ignored-opt
+	: >"\$W/opt-ran"
+elif [ -e "\$W/opt-ran" ]; then
+	echo "stub: bazel test (\$inv) after a -c opt one" >&2
+	exit 2
+fi
+has() { case " \${args[*]} " in *" \$1 "*) return 0 ;; esac; echo "stub: bazel \${args[0]} (\$inv) lacks \$1" >&2; exit 2; }
 has --keep_going
 has "--test_arg=-Zunstable-options --test_arg=--format=json --test_arg=--show-output"
 if [ "${LEGACY:-0}" != 1 ]; then
@@ -341,6 +408,7 @@ if [ "${LEGACY:-0}" != 1 ]; then
 	has --test_env=RSYNC_REFERENCE_REQUIRED=1
 	has --test_env=PI_TEST_REAL_BASH=\$PI_TEST_REAL_BASH
 	has --test_env=PI_AST_REPO_CORPUS=\$PI_AST_REPO_CORPUS
+	has --test_env=PI_VFS_TEST_KERNEL=\$PI_VFS_TEST_KERNEL
 	has --sandbox_writable_path=\$RUST_TEST_TMPDIR
 	want_under="/bin/sh $w/repo/.github/sami/rust-test-tmpdir.sh \$RUST_TEST_TMPDIR"
 	[ "\$inv" = root ] || [ "\$inv" = ignored-root ] || [ "\$inv" = sticky-root ] && want_under="sudo -E env PATH=\$RUST_TEST_PATH \$want_under"
@@ -349,13 +417,17 @@ if [ "${LEGACY:-0}" != 1 ]; then
 	[ "\$inv" != sticky-user ] || [ "\$fifo" = "\$RUST_TEST_STICKY_FIFO" ] || { echo "stub: bazel test (\$inv) gives PI_TEST_STICKY_FIFO=[\$fifo], not [\$RUST_TEST_STICKY_FIFO]" >&2; exit 2; }
 	[ "\$inv" = sticky-user ] || [ -z "\$fifo" ] || { echo "stub: bazel test (\$inv) gives PI_TEST_STICKY_FIFO" >&2; exit 2; }
 fi
-case "\$inv" in ignored | ignored-root) has --test_timeout=1200 ;; esac
-case "\$inv" in ignored-root | sticky-user | sticky-root) has --strategy=TestRunner=local ;; esac
+case "\$inv" in ignored | ignored-root | ignored-opt | opt-build) has --test_timeout=1200 ;; esac
+case "\$inv" in ignored-root | sticky-user | sticky-root | ignored-opt | opt-build) has --strategy=TestRunner=local ;; esac
 if [ "\$inv" = main ]; then
 	[ "\${targets[0]:-}" = //crates/... ] || { echo "stub: main run's targets are [\${targets[*]}]" >&2; exit 2; }
 	for r in ${ROOTS:-}; do has "-\$r"; done
 	for s in ${MAIN_MUST_SKIP:-}; do has "--test_arg=--skip --test_arg=\$s"; done
 	for t in ${MAIN_MUST_FLAKY:-}; do has "--flaky_test_attempts=^\${t}\\\$@3"; done
+elif [ "\$inv" = opt-build ]; then
+	[ "\${#targets[@]}" = 1 ] || { echo "stub: \$inv run's targets are [\${targets[*]}]" >&2; exit 2; }
+	printf '%s\n' "\${targets[0]}" >>"\$W/opt-built.txt"
+	$(printf '%s' "$opt_build_body")
 elif [ "\$inv" = root ]; then
 	$(printf '%s' "${ROOT_BODY:-exit 9}")
 else
@@ -364,6 +436,10 @@ else
 	case "\$inv" in
 		own) $(printf '%s' "${OWN_BODY:-own_default}") ;;
 		ignored) $(printf '%s' "${IGN_BODY:-own_default}") ;;
+		ignored-opt)
+			grep -qxF -- "\$OWN_TARGET" "\$W/opt-built.txt" 2>/dev/null || { echo "stub: bazel test (ignored-opt) of \$OWN_TARGET, with no -c opt bazel build of it before" >&2; exit 2; }
+			$(printf '%s' "${IGN_OPT_BODY:-own_default}")
+			;;
 		ignored-root) $(printf '%s' "${IGN_ROOT_BODY:-own_default}") ;;
 		sticky-user) $(printf '%s' "${STICKY_BODY:-own_default}") ;;
 		sticky-root) $(printf '%s' "${STICKY_ROOT_BODY:-own_default}") ;;
@@ -378,7 +454,10 @@ EOF
 	# metadata and test from CARGO_MODE (pass, fail-lib, partial-test,
 	# meta-fail, empty, stderr-skip, stderr-skip-named, filtered, ignored,
 	# ignored-fails, doc-ignored, doc-skip). With --ignored it runs the
-	# #[ignore]d test a::slow alone.
+	# #[ignore]d test a::slow alone. Its build ends as cargo's does: with
+	# --timings, a report that names the run's arguments, unless
+	# CARGO_NO_REPORT=1; then the Finished line, whose time CARGO_FINISHED
+	# gives (empty: no such line, as after a failed build).
 	cat >"$w/bin/rustup" <<EOF
 #!/usr/bin/env bash
 set -u
@@ -395,11 +474,29 @@ fi
 sel="" ign=0 threads=""
 for a in "\$@"; do case "\$a" in --lib|--doc|--test) sel="\$a" ;; --ignored) ign=1 ;; --test-threads=1) threads=1 ;; esac; done
 echo "   Compiling demo v0.1.0" >&2
+if [ "${CARGO_NO_REPORT:-0}" != 1 ]; then
+	case " \$* " in *" --timings "*)
+		report="\$PWD/target/cargo-timings/cargo-timing-\$\$.html"
+		mkdir -p "\${report%/*}"
+		printf '<html>timing report of %s</html>\n' "\$*" >"\$report"
+		echo "      Timing report saved to \$report" >&2
+		;;
+	esac
+fi
+finished='${CARGO_FINISHED-0.00s}'
+[ -z "\$finished" ] || echo '    Finished \`test\` profile [unoptimized + debuginfo] target(s) in '"\$finished" >&2
 # cargo names each test binary it runs; what follows on stderr is the binary's.
 [ "\$sel" = --doc ] || echo "     Running tests/wire.rs (target/debug/deps/wire-0)" >&2
 if [ "\$sel" = --doc ]; then
 	case " \${RUSTDOCFLAGS:-} " in *" -Zunstable-options --no-capture "*) ;; *) echo "stub: cargo test --doc without RUSTDOCFLAGS --no-capture (\${RUSTDOCFLAGS:-})" >&2; exit 2 ;; esac
 	[ "\$threads" = 1 ] || { echo "stub: cargo test --doc without --test-threads=1" >&2; exit 2; }
+	# A crate's doctests under //crates run under cargo only in the macOS job
+	# (RUST_TEST_ONLY), and build their dependencies with the features of the
+	# whole workspace, so every crate's run reuses them.
+	case " \$* " in *" --manifest-path crates/"*)
+		[ -n "\${RUST_TEST_ONLY:-}" ] || { echo "stub: cargo test --doc of a crate under crates/ in the Linux job, where Bazel's doctest targets run the doctests" >&2; exit 2; }
+		case " \$* " in *' -Zfeature-unification --config resolver.feature-unification="workspace" '*) ;; *) echo "stub: cargo test --doc of a crate under crates/ without workspace feature unification (\$*)" >&2; exit 2 ;; esac ;;
+	esac
 fi
 if [ "\$ign" = 1 ]; then
 	# An #[ignore]d test's run goes --offline, under RUST_TEST_OFFLINE_UNDER.
@@ -446,11 +543,32 @@ EOF
 		printf '#!/bin/sh\n"%s" "$@"; rc=$?\ncase "$*" in *"$(cat "%s")"*) exit 5 ;; esac\nexit $rc\n' "$real_jq" "$w/jq-fail" >"$w/bin/jq"
 		chmod +x "$w/bin/jq"
 	fi
+	# SUMMARY_UNWRITABLE=1: the step summary's path is a directory.
+	[ "${SUMMARY_UNWRITABLE:-}" != 1 ] || mkdir "$w/summary.md"
 	out="$(cd "$w/repo" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" RUNNER_TEMP="$w/tmp" OMP_BAZEL_RC=/dev/null \
+		PI_VFS_TEST_KERNEL=linux \
 		RUST_TEST_PATH=/stub/rsync-ref/bin:/usr/bin:/bin RUST_TEST_TMPDIR="$w/reflink" PI_TEST_REAL_BASH=/stub/bash-ref/bin/bash PI_AST_REPO_CORPUS="$w/repo" RUST_TEST_OFFLINE_UNDER="$w/bin/offline" \
-		RUST_TEST_STICKY_FIFO="$fifo" \
+		RUST_TEST_STICKY_FIFO="$fifo" GITHUB_STEP_SUMMARY="$w/summary.md" SAMI_FINDINGS="${FINDINGS_FILE:-$w/findings.tsv}" \
 		env ${only_env[@]+"${only_env[@]}"} bash --noprofile --norc -eo pipefail "$step" 2>&1)"
 	rc=$?
+	# What the step leaves for the job beside its log: the step summary, and
+	# the cargo timing reports it copied for upload, each on lines of its own.
+	if [ -f "$w/summary.md" ]; then
+		out+=$'\n'"$(sed 's/^/summary: /' "$w/summary.md")"$'\n'"summary rows: $(grep -c '^| `' "$w/summary.md")"
+	fi
+	local report
+	for report in "$w"/tmp/rust-test/cargo-timings/*; do
+		[ -f "$report" ] && out+=$'\n'"artifact: ${report##*/}: $(cat -- "$report")"
+	done
+	# The per-test results the compare job reads, one `results: ` line each.
+	if [ -f "$w/tmp/rust-test/results/results.tsv" ]; then
+		out+=$'\n'"$(sed 's/^/results: /' "$w/tmp/rust-test/results/results.tsv")"
+	fi
+	# Each error annotation, as the summary's first-seen comparison reads it
+	# (SAMI_FINDINGS): one `findings: ` line a record, and whether the step
+	# reached its end. FINDINGS_FILE=none-of-it names a path in no directory, so
+	# the writer cannot write and the case sees what the step does then.
+	out+=$'\n'"$(findings_out "${FINDINGS_FILE:-$w/findings.tsv}")"
 	verdict "$name" "$want" "$rc" "$msg" "$out"
 }
 
@@ -475,6 +593,8 @@ B=//crates/pi-builtins:pi-builtins_test
 D=//crates/pi-diff:pi-diff_test
 V=//crates/pi-vcs:pi-vcs_test
 DOC=//crates/pi-diff:pi-diff_doc_test
+# $DOC's crate source by default: one plain doctest, its fence at line 3.
+doc_src_plain=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\npub fn f() {}'
 RT=//crates/pi-builtins:rsync_root_test
 # A passing test with output the known-output list names: the skip scan's
 # liveness check sees output in every case that expects a pass.
@@ -517,7 +637,7 @@ run J27-planned-more-than-reported 1 'planned 3 tests and reported 1' '' "{ $P; 
 run J28-real-libtest-exit-zero 1 'pi-diff_test is PASSED' '' "{ $P; rt $D PASSED cat $fixtures/early.json; } >\"\$bep\"; exit 0"
 run J29-real-libtest-pass 0 '' '' "{ $P; rt $D PASSED cat $fixtures/fine.json; } >\"\$bep\"; exit 0"
 # fail.json holds an #[ignore]d test, t::c_ignored: named a child entry here.
-CHILD_ENTRIES="$D t::c_ignored" run J30-real-libtest-fail-listed 0 'Known failure, failed as expected: //crates/pi-diff:pi-diff_test t::b_fails' "$D t::b_fails" "{ $P; rt $D FAILED cat $fixtures/fail.json; } >\"\$bep\"; exit 3"
+CHILD_ENTRIES="$D t::c_ignored t::a_passes: the parent test" run J30-real-libtest-fail-listed 0 'Known failure, failed as expected: //crates/pi-diff:pi-diff_test t::b_fails' "$D t::b_fails" "{ $P; rt $D FAILED cat $fixtures/fail.json; } >\"\$bep\"; exit 3"
 run J31-real-libtest-fail-unlisted 1 't::b_fails failed and is not in' '' "{ $P; rt $D FAILED cat $fixtures/fail.json; } >\"\$bep\"; exit 3"
 
 # A test target the query names but bazel test left without a result.
@@ -543,6 +663,20 @@ CARGO_WS='# none' run J46-cargo-list-empty 1 'names no workspace with a test tar
 CARGO_MODE=stderr-skip run J47-cargo-stderr-unnamed-skip 1 "sdk/rust/demo:test:wire printed a skip line outside libtest's record that names no test: skipped: no bun" '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 CARGO_MODE=stderr-skip-named run J47b-cargo-stderr-named-skip 1 'sdk/rust/demo:test:wire a::two skipped itself and is not in' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 CARGO_MODE=filtered run J47c-cargo-filtered 1 'sdk/rust/demo:test:wire filtered out 1 tests, though cargo test is given no filter' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+# Each cargo test's timings: a line in the job log and a row in the step
+# summary (build: cargo's own Finished time; test: the rest of the run), and
+# its --timings report copied for the job's artifact. They change no verdict.
+run J159-cargo-timing-line 0 '^Cargo test timing: sdk/rust/demo:lib:demo \(cargo\): build 0\.0 s, test [0-9]+\.[0-9] s, total [0-9]+\.[0-9] s, exit 0, report cargo-timing-1-sdk-rust-demo-lib-demo\.html$' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+run J160-cargo-timing-row-per-run 0 '^summary rows: 3$' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+run J161-cargo-timing-report-is-the-runs-own 0 '^artifact: cargo-timing-3-sdk-rust-demo-test-wire\.html: <html>timing report of cargo test --locked --timings --manifest-path sdk/rust/demo/Cargo.toml --test wire -- ' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+CARGO_FINISHED='1m 05s' run J162-cargo-timing-minutes 0 '^Cargo test timing: sdk/rust/demo:lib:demo \(cargo\): build 65\.0 s, test -?[0-9]+\.[0-9] s' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+CARGO_FINISHED='' run J163-cargo-timing-no-finished-line 0 '^summary: \| `sdk/rust/demo:lib:demo` \| cargo \| UNKNOWN \| UNKNOWN \| [0-9]+\.[0-9] \| 0 \| cargo-timing-1-sdk-rust-demo-lib-demo\.html \|$' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+CARGO_NO_REPORT=1 NOT_MSG='::error|^artifact: ' run J164-cargo-timing-no-report-warns 0 '^::warning title=Cargo timings::sdk/rust/demo:lib:demo \(cargo\): cargo named no timing report' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+CARGO_MODE=fail-lib run J165-cargo-timing-of-a-failed-run 1 '^summary: \| `sdk/rust/demo:lib:demo` \| cargo \| 0\.0 \| [0-9]+\.[0-9] \| [0-9]+\.[0-9] \| 101 \| cargo-timing-1-' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+CARGO_MODE=ignored IGNORED_RUN="sdk/rust/demo:test:wire a::slow" NOT_MSG='::warning' run J166-cargo-timing-of-doctest-and-ignored-runs 0 '^summary rows: 4$' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+CARGO_MODE=ignored IGNORED_RUN="sdk/rust/demo:test:wire a::slow" run J167-cargo-timing-of-an-ignored-run 0 '^summary: \| `sdk/rust/demo:test:wire` \| ignored-cargo-0 \| 0\.0 \| [0-9]+\.[0-9] \| [0-9]+\.[0-9] \| 0 \| cargo-timing-[0-9]+-sdk-rust-demo-test-wire\.html \|$' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+NOT_MSG='::warning' run J168-cargo-timing-of-a-doctest-run 0 '^summary: \| `sdk/rust/demo:doc:demo` \| cargo \| 0\.0 \| [0-9]+\.[0-9] \| [0-9]+\.[0-9] \| 0 \| cargo-timing-2-sdk-rust-demo-doc-demo\.html \|$' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+SUMMARY_UNWRITABLE=1 NOT_MSG='::error' run J169-cargo-timing-summary-unwritable-warns 0 '^::warning title=Cargo timings::could not write the step summary$' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 
 # The root-only targets: run in a second invocation under sudo.
 ROOTS=$RT ROOT_BODY="FMT=json; rt $RT PASSED cat $fixtures/root-root.json >\"\$bep\"; exit 0" run J48-root-target-runs-as-root 0 '' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
@@ -570,6 +704,16 @@ KNOWN_SKIPS="$D z::other" run J62-listed-skip-ran 1 "$D z::other is in .github/s
 run J63-raw-named-skip 1 "$D wt_carry skipped itself and is not in" '' "{ $P; rt $D PASSED cat $fixtures/skip-raw-named.txt; } >\"\$bep\"; exit 0"
 run J64-raw-unnamed-skip 1 "printed a skip line outside libtest's record that names no test" '' "{ $P; rt $D PASSED cat $fixtures/skip-raw-unnamed.txt; } >\"\$bep\"; exit 0"
 run J65-real-skip-binary 1 "t::foreign_owner_refused skipped itself and is not in" '' "{ $P; rt $D PASSED cat $fixtures/root-stderr-nonroot.json; } >\"\$bep\"; exit 0"
+# `UNKNOWN:` is what a test prints when it checked nothing (pi-vfs's and
+# pi-shell's FIFO read-open tests, with no PI_VFS_TEST_KERNEL): a skip, which
+# rust-test-known-output.txt cannot let through (J173), and which outside the
+# record must name its test (J174). A step with no PI_VFS_TEST_KERNEL does not
+# start (J175).
+UNKREC="printf '{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 2 }\n{ \"type\": \"test\", \"name\": \"f::probe\", \"event\": \"ok\", \"stdout\": \"UNKNOWN: PI_VFS_TEST_KERNEL is not set; nothing was checked\\\\n\" }\n{ \"type\": \"test\", \"name\": \"f::other\", \"event\": \"ok\" }\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 2, \"failed\": 0, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'"
+KNOWN_OUTPUT="$D f::probe" run J173-unknown-is-a-skip-though-listed-as-output 1 "$D f::probe skipped itself and is not in .github/sami/rust-test-known-skips.txt" '' "{ $P; rt $D PASSED $UNKREC; } >\"\$bep\"; exit 0"
+UNKRAW="printf '{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 1 }\nUNKNOWN: no /proc/self/fd reaches the pin; nothing was checked\n{ \"type\": \"test\", \"name\": \"f::other\", \"event\": \"ok\" }\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'"
+run J174-raw-unknown-names-no-test 1 "printed a skip line outside libtest's record that names no test: UNKNOWN: no /proc/self/fd" '' "{ $P; rt $D PASSED $UNKRAW; } >\"\$bep\"; exit 0"
+NO_KERNEL=1 NOT_MSG='stub:' run J175-no-kernel-name-does-not-start 1 '::error title=Rust tests::PI_VFS_TEST_KERNEL is not set' '' "rt $D PASSED lt_pass a::one >\"\$bep\"; exit 0"
 
 # Sanctioned skips (the fork owner's ruling on one rsync test).
 SANCTIONED="$B s::x::byte_totals" MAIN_MUST_SKIP=s::x::byte_totals run J66-sanctioned-took-out-one 0 "Sanctioned skip, taken out of the main invocation: $B s::x::byte_totals" '' "{ $P; sanct a::one s::x::byte_totals -- a::one; } >\"\$bep\"; exit 0"
@@ -624,6 +768,18 @@ run J89-list-line-without-name 1 'rust-test-known-failures.txt:[0-9]+: no second
 run J90-positional-filter-drops-tests 1 "$D d::two ran in no invocation" '' "{ $P; listed $D d::one d::two -- d::one; } >\"\$bep\"; exit 0"
 run J91-filtered-out-disagrees-with-listing 1 "$D \\(main\\) reported 1 tests and filtered out 0, but its binary lists 2" '' "{ $P; fakebin $D d::one d::two; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 0"
 run J92-unlistable-binary 1 "binary .* cannot list its tests" '' "{ $P; f=\"\$(tpath $D)\"; mkdir -p \"\$(dirname \"\$f\")\"; FMT=json lt_pass d::one >\"\$f\"; cfg $D 'rust_test rule'; summary $D PASSED '' \"\$f\"; } >\"\$bep\"; exit 0"
+# A native_test's own bin/<package>/<target> is no test binary (Bazel names
+# its executable by its `out`), so the accounting lists its src's binary, also
+# when the native_test's result comes first in the event log (run
+# 45842279451, pi_natives_scanner_test): no fake binary at its own path here.
+NTF="f=\"\$(tpath //crates/pi-diff:slow_test)\"; mkdir -p \"\$(dirname \"\$f\")\"; FILTERED=1 FMT=json lt_pass d::slow >\"\$f\"; printf '%s\t%s\n' //crates/pi-diff:slow_test $D >>\"\$W/native.tsv\"; cfg //crates/pi-diff:slow_test 'native_test rule'; summary //crates/pi-diff:slow_test PASSED '' \"\$f\""
+NOT_MSG='cannot list its tests|ran in no invocation|but its binary lists' run J173-native-test-first-lists-its-src-binary 0 '' '' "{ $P; $NTF; listed $D d::one d::slow -- d::one; } >\"\$bep\"; exit 0"
+# A native_test of a binary in another repository: its own path is listed
+# when its `out` is its name (J174: nt writes a binary there); otherwise
+# nothing here knows where the binary is, and the accounting names it (J175).
+NTX="f=\"\$(tpath //crates/pi-diff:ext_test)\"; mkdir -p \"\$(dirname \"\$f\")\"; FMT=json lt_pass e::one >\"\$f\"; printf '%s\t%s\n' //crates/pi-diff:ext_test @dep//pkg:tests >>\"\$W/native.tsv\"; cfg //crates/pi-diff:ext_test 'native_test rule'; summary //crates/pi-diff:ext_test PASSED '' \"\$f\""
+NOT_MSG='cannot list its tests|ran in no invocation|but its binary lists' run J174-external-native-test-at-its-own-path 0 '' '' "{ $P; nt //crates/pi-diff:ext_test @dep//pkg:tests PASSED lt_pass e::one; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 0"
+run J175-external-native-test-elsewhere 1 "//crates/pi-diff:ext_test's binary .*/bin/crates/pi-diff/ext_test cannot list its tests" '' "{ $P; $NTX; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 0"
 # A log that ended early (a timeout) is named once; the accounting leaves its
 # binary out rather than blame a filter.
 NOT_MSG='ran in no invocation|but its binary lists' run J94-timeout-named-once 1 "$D is TIMEOUT, but libtest planned 2 tests and reported 0" '' "{ $P; fakebin $D d::one d::two d::three; rt $D TIMEOUT lt_partial; } >\"\$bep\"; exit 3"
@@ -632,14 +788,68 @@ NOT_MSG='ran in no invocation|but its binary lists' run J94-timeout-named-once 1
 # or is a child entry point, or runs in the macOS job; any other fails.
 IGN="rt $D PASSED lt_ignored d::one d::needs_network"
 run J93-ignored-test-runs-nowhere 1 "$D d::needs_network is #\\[ignore\\]d and runs in no invocation" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
-CHILD_ENTRIES="$D d::needs_network" run J95-ignored-child-entry 0 "a child process's entry point another test starts: $D d::needs_network" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
+CHILD_ENTRIES="$D d::needs_network d::one: the parent test" run J95-ignored-child-entry 0 "a child process's entry point another test starts: $D d::needs_network" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
 MACOS="$D d::needs_network" run J96-ignored-runs-on-macos 0 "run by the macOS job: $D d::needs_network" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
-CHILD_ENTRIES="$D d::needs_network
-$D d::one" run J97-child-entry-that-ran 1 "$D d::one is in .github/sami/rust-test-child-entries.txt but is no #\\[ignore\\]d test" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
+CHILD_ENTRIES="$D d::needs_network d::one: the parent test
+$D d::one d::needs_network: the parent test" run J97-child-entry-that-ran 1 "$D d::one is in .github/sami/rust-test-child-entries.txt but is no #\\[ignore\\]d test" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
 IGNORED_RUN="$D d::needs_network" OWN_TESTS="d::one d::needs_network" run J98-ignored-test-run-alone 0 "Ignored test ran alone: $D d::needs_network \\(ok\\)" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
 IGNORED_RUN="$D d::renamed" OWN_TESTS="d::one d::needs_network" run J99-ignored-run-matches-nothing 1 "own invocation for d::renamed reported \\[\\]" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
 IGNORED_ROOT="$B r::cycle" OWN_TESTS="a::one r::cycle" run J100-ignored-root-run-alone 0 "Ignored root test ran alone: $B r::cycle \\(ok\\)" '' "{ $P; rt $B PASSED lt_ignored a::one r::cycle; } >\"\$bep\"; exit 0"
 IGNORED_ROOT="$B r::cycle" IGN_ROOT_BODY="FMT=json; rt $B FAILED printf '{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 1 }\n{ \"type\": \"test\", \"name\": \"r::cycle\", \"event\": \"failed\", \"stdout\": \"mount --bind failed\" }\n{ \"type\": \"suite\", \"event\": \"failed\", \"passed\": 0, \"failed\": 1, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 1, \"exec_time\": 0.0 }\n' >\"\$bep\"; exit 3" run J101-ignored-root-failing-body 1 "$B r::cycle failed and is not in" '' "{ $P; rt $B PASSED lt_ignored a::one r::cycle; } >\"\$bep\"; exit 0"
+
+# The #[ignore]d test whose reason starts `opt: ` (pi-ast's whole-repository
+# sweep) runs alone in a -c opt build of its target: a -c opt bazel build,
+# then its -c opt bazel test, after every other invocation. Its log is read as
+# any ignored test's: a failure fails (O3), a crash is a binary that ended
+# before its tests did and no pass (O4), a run that did not report it (O5) or
+# left it ignored (O6) fails; a build failure fails (O7), and a build that
+# Bazel itself failed stops the step (O8). The job log names the compilation
+# mode and gives the build and test seconds (O1). Each O case fails against
+# Cut11's step (66f6b470), which runs the sweep in the fastbuild ignored pass:
+# there the stub's fastbuild run of it passes.
+A=//crates/pi-ast:pi-ast_test
+SW=block::tests::pruned_walk_matches_unpruned_on_full_repo_corpus
+OMAIN="{ $P; rt $A PASSED lt_ignored a::one $SW; } >\"\$bep\"; exit 0"
+OKNOWN="$PR p::summary
+$A $SW"
+OPASS="FMT=json; { RUN_S=212.3 FILTERED=1 rt $A PASSED lt_out $SW 'full corpus: 8661 files, 69288 comparisons\\n'; metrics 214500; } >\"\$bep\"; exit 0"
+OSTART="printf '{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 1 }\n"
+OEND="{ \"type\": \"suite\", \"event\": \"failed\", \"passed\": 0, \"failed\": 1, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 1, \"exec_time\": 0.0 }\n'"
+OFAIL="FMT=json; rt $A FAILED $OSTART{ \"type\": \"test\", \"name\": \"$SW\", \"event\": \"failed\", \"stdout\": \"assertion left == right failed: x.ts ranges=[(1, 40)]\" }\n$OEND >\"\$bep\"; exit 3"
+OCRASH="FMT=json; rt $A FAILED $OSTART{ \"type\": \"test\", \"event\": \"started\", \"name\": \"$SW\" }\n' >\"\$bep\"; exit 3"
+OMISS="FMT=json; FILTERED=2 rt $A PASSED lt_out >\"\$bep\"; exit 0"
+OSTILL="FMT=json; rt $A PASSED $OSTART{ \"type\": \"test\", \"name\": \"$SW\", \"event\": \"ignored\" }\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 0, \"failed\": 0, \"ignored\": 1, \"measured\": 0, \"filtered_out\": 1, \"exec_time\": 0.0 }\n' >\"\$bep\"; exit 0"
+o_run() { KNOWN_OUTPUT="$OKNOWN" IGNORED_OPT="$A $SW" OWN_TESTS="a::one $SW" OWN_PRINTS="$SW" run "$@"; }
+IGN_OPT_BODY="$OPASS" NOT_MSG='::error' o_run O1-opt-sweep-names-its-mode-and-seconds 0 "^Ignored test in a -c opt build: $A $SW: compilation mode opt; build 98\\.8 s \\(bazel build, exit 0\\), test 214\\.5 s \\(bazel test; the test binary's run 212\\.3 s\\)\$" '' "$OMAIN"
+IGN_OPT_BODY="$OPASS" NOT_MSG='::error' o_run O2-opt-sweep-reads-ok 0 "^Ignored test in a -c opt build ran alone: $A $SW \\(ok\\)\$" '' "$OMAIN"
+IGN_OPT_BODY="$OFAIL" o_run O3-opt-sweep-failure-fails 1 "$A $SW failed and is not in" '' "$OMAIN"
+IGN_OPT_BODY="$OCRASH" NOT_MSG="ran alone: $A" o_run O4-opt-sweep-crash-is-no-pass 1 "$A is FAILED, but libtest planned 1 tests and reported 0, suite end none: the test binary ended before its tests did" '' "$OMAIN"
+IGN_OPT_BODY="$OMISS" NOT_MSG="ran alone: $A" o_run O5-opt-run-without-the-sweep-fails 1 "::error title=Ignored test in a -c opt build::$A's own invocation for $SW reported \\[\\], not exactly that one test" '' "$OMAIN"
+IGN_OPT_BODY="$OSTILL" NOT_MSG="ran alone: $A" o_run O6-opt-run-leaving-it-ignored-fails 1 "::error title=Ignored test in a -c opt build::$A $SW is #\\[ignore\\]d, so its own invocation ran nothing" '' "$OMAIN"
+OPT_BUILD_BODY="metrics 30000 >\"\$bep\"; exit 1" IGN_OPT_BODY="FMT=json; { unbuilt $A; metrics 1000; } >\"\$bep\"; exit 1" o_run O7-opt-build-failure-fails 1 "compilation mode opt; build 30\\.0 s \\(bazel build, exit 1\\)" '' "$OMAIN"
+OPT_BUILD_BODY="exit 37" o_run O8-opt-build-tool-error-stops 1 'bazel build exited 37 \(ignored-opt-0\)' '' "$OMAIN"
+CARGO_MODE=ignored IGNORED_OPT="sdk/rust/demo:test:wire a::slow" run O9-opt-on-a-cargo-target-stops 1 "sdk/rust/demo:test:wire a::slow is a cargo target, and .opt: . \\(a -c opt build\\) is for a Bazel one" '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+# After every other invocation: an #[ignore]d root test of the same target
+# runs before it (the stub fails any invocation after a -c opt one).
+OMAIN3="{ $P; rt $A PASSED printf '{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 3 }\n{ \"type\": \"test\", \"name\": \"a::one\", \"event\": \"ok\" }\n{ \"type\": \"test\", \"name\": \"$SW\", \"event\": \"ignored\" }\n{ \"type\": \"test\", \"name\": \"a::cycle\", \"event\": \"ignored\" }\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 2, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'; } >\"\$bep\"; exit 0"
+IGNORED_ROOT="$A a::cycle" NOT_MSG='stub:|::error' KNOWN_OUTPUT="$OKNOWN" IGNORED_OPT="$A $SW" OWN_TESTS="a::one $SW a::cycle" OWN_PRINTS="$SW" run O10-opt-run-comes-last 0 "^Ignored test in a -c opt build ran alone: $A $SW \\(ok\\)\$" '' "$OMAIN3"
+# From the cross-family review of 2df3883c: a timing that is no finite number
+# of 0 or more (jq 1.6 reads "NaN" as a number) reads UNKNOWN, not 0.0, and
+# the verdict stays the test's.
+OPT_BUILD_BODY="metrics NaN >\"\$bep\"; exit 0" IGN_OPT_BODY="FMT=json; { RUN_S=-1 FILTERED=1 rt $A PASSED lt_out $SW 'full corpus: 8661 files, 69288 comparisons\\n'; metrics 1e999; } >\"\$bep\"; exit 0" NOT_MSG='::error' o_run O11-opt-malformed-timings-read-unknown 0 "compilation mode opt; build UNKNOWN s \\(bazel build, exit 0\\), test UNKNOWN s \\(bazel test; the test binary's run UNKNOWN s\\)\$" '' "$OMAIN"
+
+# TT: each test attempt's run time, from the build event log's testResult
+# events (Bazel's own summary names only the targets that did not pass): the
+# measure a target's timeout is set from. It changes no verdict.
+NOT_MSG='::error' run TT1-each-attempt-prints-its-run-time 0 "^Test time \\(main\\): $D attempt 1: PASSED in 412\\.3 s\$" '' "{ $P; rt $D PASSED lt_pass a::one; attempt $D PASSED 1 412.345; } >\"\$bep\"; exit 0"
+TT2="{ $P; rt $D PASSED lt_pass a::one; attempt $D FAILED 1 61.5; attempt $D PASSED 2 50.9; } >\"\$bep\"; exit 0"
+NOT_MSG='::error' run TT2a-a-retried-target-prints-its-first-attempt 0 "^Test time \\(main\\): $D attempt 1: FAILED in 61\\.5 s\$" '' "$TT2"
+NOT_MSG='::error' run TT2b-a-retried-target-prints-its-second-attempt 0 "^Test time \\(main\\): $D attempt 2: PASSED in 50\\.9 s\$" '' "$TT2"
+NOT_MSG='::error' run TT3-the-older-millisecond-field-is-read 0 "^Test time \\(main\\): $D attempt 1: PASSED in 212\\.3 s\$" '' "{ $P; rt $D PASSED lt_pass a::one; MILLIS=1 attempt $D PASSED 1 212345; } >\"\$bep\"; exit 0"
+NOT_MSG='::error|in 0\.0 s' run TT4-a-time-that-is-no-finite-number-is-unknown 0 "^Test time \\(main\\): $D attempt 1: PASSED in UNKNOWN s\$" '' "{ $P; rt $D PASSED lt_pass a::one; attempt $D PASSED 1 NaN; } >\"\$bep\"; exit 0"
+NOT_MSG='::error' run TT5-a-reused-result-says-so 0 "^Test time \\(main\\): $D attempt 1: PASSED in 3\\.0 s \\(cached: an earlier run's result\\)\$" '' "{ $P; rt $D PASSED lt_pass a::one; CACHED=1 attempt $D PASSED 1 3; } >\"\$bep\"; exit 0"
+NOT_MSG='::error|^Test time ' run TT6-a-log-without-attempts-says-so 0 "^Test times \\(main\\): the build event log names no test attempt\$" '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+NOT_MSG='::error' run TT7-a-shard-is-named 0 "^Test time \\(main\\): $D attempt 1, shard 2: TIMEOUT in 300\\.0 s\$" '' "{ $P; rt $D PASSED lt_pass a::one; SHARD=2 attempt $D TIMEOUT 1 300; } >\"\$bep\"; exit 0"
 
 # B1: an #[ignore]d cargo test runs alone (rust-test-ignored.txt), or fails
 # the job.
@@ -655,20 +865,73 @@ NOT_MSG='::error' run J105-bazel-ignore-doc-block-is-no-test 0 '```ignore doc bl
 CARGO_MODE=doc-ignored NOT_MSG='::error' run J106-cargo-ignore-doc-block-is-no-test 0 'sdk/rust/demo src/lib.rs - g \(line 9\) \(cargo.s log\)' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 run J109-no-ignore-doc-blocks 0 '```ignore doc blocks, not tests, marked ignore by upstream: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
 CARGO_MODE=ignored-and-doc-ignored NOT_MSG='ignore doctest|src/lib.rs - g.*(fail|runs in no invocation)' run J112-ignore-doc-block-passes-ignored-cargo-test-fails 1 "sdk/rust/demo:test:wire a::slow is #\\[ignore\\]d and runs in no invocation" '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
-# B3: a doctest's output is read: the crate's doctests run again under cargo,
-# with rustdoc's --no-capture and one thread, and the lines printed between a
-# doctest's start and its result are its output (stdout and stderr).
-CARGO_MODE=doc-skip run J107-crate-doctest-skips-itself 1 "crates/pi-diff:doc src/lib.rs - f \\(line 3\\) skipped itself and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
-CARGO_MODE=doc-raw-skip run J110-doctest-raw-skip-line 1 "crates/pi-diff:doc src/lib.rs - f \\(line 3\\) skipped itself and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
-CARGO_MODE=doc-raw-print run J111-doctest-raw-output 1 "crates/pi-diff:doc src/lib.rs - f \\(line 3\\) printed and is not in .github/sami/rust-test-known-output.txt" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
-run J107b-crate-doctests-run-under-cargo 0 '' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
-# B4: the listings the macOS job's inventory reads.
-run J108-listings-for-macos 0 'Listings for the macOS inventory: 2 binaries' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
-# R3: cargo's readable doctest run must have run the same doctests as Bazel's
-# doctest target of the crate, both ways.
-CARGO_MODE=doc-empty run J113b-bazel-doctest-without-cargo-counterpart 1 "crates/pi-diff src/lib.rs - f \\(line 3\\) ran in Bazel's doctest target and not in cargo's doctest run" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
-CARGO_MODE=doc-extra run J114-cargo-doctest-without-bazel-counterpart 1 "crates/pi-diff src/lib.rs - h \\(line 20\\) ran in cargo's doctest run and not in Bazel's doctest target" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
-run J115-doctests-match 0 "Doctests that ran in Bazel and in cargo's readable re-run: 1" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# B3: on Linux the crates' doctests run only in Bazel: the stub refuses a
+# cargo test --doc of a crate under crates/ there (D1 shows none ran), and
+# the job reads the doctests from the source instead (D1-D34 below).
+# D1-D34: on Linux each crate with a Bazel doctest target has its doctests
+# read from its source (.github/sami/rust-test-doctest-forms.awk, no build):
+# a line of a doctest rustdoc runs that prints or holds a skip word fails the
+# job, named by file and line; a doc attribute the reader does not read
+# fails as UNKNOWN; and every doctest Bazel ran must be one the reader found
+# at its file and line, or the job fails as UNKNOWN. D1 is the plain
+# doctest, D2 the planted one that prints.
+NOT_MSG='stub:|::error' run D1-plain-doctest-passes 0 'Doctests read from the source of 1 crates: 1; Bazel ran 1; lines that print or skip: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! println!("planted");\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D2-doctest-that-prints-fails 1 '::error title=Rust test printed::crates/pi-diff/src/lib.rs:4: a doctest rustdoc runs prints \(println!\("planted"\);\)' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! let why = "skipped: no reference rsync";\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D3-doctest-with-a-skip-word-fails 1 '::error title=Rust test skips::crates/pi-diff/src/lib.rs:4: a doctest rustdoc runs holds a skip word' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! eprintln!("x");\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D4-doctest-eprintln-fails 1 'crates/pi-diff/src/lib.rs:4: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! dbg!(1);\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D5-doctest-dbg-fails 1 'crates/pi-diff/src/lib.rs:4: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! use std::io::Write; writeln!(std::io::stdout(), "x").unwrap();\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D6-doctest-stdout-write-fails 1 'crates/pi-diff/src/lib.rs:4: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! # println!("hidden");\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D7-hidden-line-that-prints-fails 1 'crates/pi-diff/src/lib.rs:4: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n//!\n//! ```ignore\n//! println!("never run");\n//! ```\n//!\n//! ```text\n//! skipped: words, not code\n//! ```\npub fn f() {}' NOT_MSG='stub:|::error' run D8-ignore-and-text-blocks-pass 0 'Doctests read from the source of 1 crates: 1; Bazel ran 1; lines that print or skip: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n//!\n//! Example:\n//!\n//!     println!("indented");\npub fn f() {}' NOT_MSG='stub:' run D9-indented-doctest-that-prints-fails 1 'crates/pi-diff/src/lib.rs:9: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n/**\n * ```\n * let _ = 1;\n * println!("x");\n * ```\n */\npub fn f() {}' NOT_MSG='stub:' run D10-block-doc-doctest-that-prints-fails 1 'crates/pi-diff/src/lib.rs:9: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n//!\n//! - an item:\n//!   ```\n//!   println!("x");\n//!   ```\npub fn f() {}' NOT_MSG='stub:' run D11-doctest-in-a-list-item-that-prints-fails 1 'crates/pi-diff/src/lib.rs:9: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = "```\\nprintln!(\\"x\\");\\n```"]\npub fn f() {}' NOT_MSG='stub:' run D12-literal-doc-attribute-doctest-that-prints-fails 1 'crates/pi-diff/src/lib.rs:6: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#![doc = include_str!("../README.md")]\npub fn f() {}' NOT_MSG='stub:' run D13-include-str-doc-attribute-is-unread 1 'UNKNOWN: crates/pi-diff/src/lib.rs:6: a doc attribute whose value is not a one-line string literal' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! Words.\n//!\n//! ```\n//! assert!(true);\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D14-bazel-doctest-the-reader-did-not-find-fails 1 'UNKNOWN: crates/pi-diff src/lib.rs - f \(line 3\) ran in Bazel.s doctest target, and the doctest reader found no doctest at crates/pi-diff/src/lib.rs line 3' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=none NOT_MSG='stub:' run D15-crate-without-source-fails 1 'UNKNOWN: crates/pi-diff src/lib.rs - f \(line 3\) ran in Bazel.s doctest target, and the doctest reader found no doctest' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! let s = "UNCOMPARED: x";\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D16-skip-words-are-the-scans 1 'crates/pi-diff/src/lib.rs:4: a doctest rustdoc runs holds a skip word' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! let s = "UNKNOWN: x";\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D16b-unknown-is-a-skip-word 1 'crates/pi-diff/src/lib.rs:4: a doctest rustdoc runs holds a skip word' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# D17-D21, from the GPT-6.1 Sol review of 4379925a: a doctest's text across a
+# blank source line, a nested comment in a block doc, a doc attribute escape,
+# a print split from its `!`, and a doctest still open at its text's end.
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n\n//! println!("missed");\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D17-doctest-body-after-a-blank-source-line-fails 1 'crates/pi-diff/src/lib.rs:6: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n/**\n * ```\n * /* a nested comment */\n * println!("missed");\n * ```\n */\npub fn f() {}' NOT_MSG='stub:' run D18-nested-comment-in-a-block-doc-doctest-fails 1 'crates/pi-diff/src/lib.rs:9: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = "```\\nprint\\x6cn!(\\"x\\");\\n```"]\npub fn f() {}' NOT_MSG='stub:' run D19-doc-attribute-escape-is-unread 1 'UNKNOWN: crates/pi-diff/src/lib.rs:6: a doc attribute whose value is not a one-line string literal' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! println\n//! !("missed");\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D20-println-split-from-its-bang-fails 1 'crates/pi-diff/src/lib.rs:4: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n/// ```\n/// let _ = 1;\npub fn f() {}' NOT_MSG='stub:' run D21-doctest-open-at-the-end-of-its-text-is-unread 1 'UNKNOWN: crates/pi-diff/src/lib.rs:6: a doctest still open where the doc text the reader joined ends' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# D22, D23, from the second round of that review: a no_run block whose info
+# string rustdoc reads otherwise is read, and a quoted fence-like line inside
+# a doctest does not end it.
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n//! ```rust (reason no_run here)\n//! println!("missed");\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D22-no-run-block-that-prints-fails 1 'crates/pi-diff/src/lib.rs:7: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! let _ = r#"\n//! > ```\n//! > ```text\n//! "#;\n//! println!("missed");\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D23-quoted-fence-inside-a-doctest-fails 1 'crates/pi-diff/src/lib.rs:8: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# D24, D25, from its third round: a fence-like line 4 spaces in, or after a
+# list marker, inside a doctest does not end it either.
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! let _ = r#"\n//!     ```\n//!     ```text\n//! "#;\n//! println!("missed");\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D24-indented-fence-like-lines-inside-a-doctest-fail 1 'crates/pi-diff/src/lib.rs:8: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! let _ = r#"\n//! - ```\n//! - ```text\n//! "#;\n//! println!("missed");\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D25-list-marked-fence-like-lines-inside-a-doctest-fail 1 'crates/pi-diff/src/lib.rs:8: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# D26, from its fourth round: two doc attributes on one line.
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = "```\\nprintln!(\\"missed\\");\\n```"] #[doc = "<!--\\n```\\nassert!(true);\\n```\\n-->"]\npub fn f() {}' NOT_MSG='stub:' run D26-two-doc-attributes-on-a-line-are-unread 1 'UNKNOWN: crates/pi-diff/src/lib.rs:6: a doc attribute this reader does not read' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# D27-D29, from its fifth and sixth rounds: a comment between doc and its
+# `=`, alone or beside another attribute, and comment markers in a string;
+# a doc attribute line with /* or */ on it is unread.
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc /* gap */ = "```\\nprintln!(\\"missed\\");\\n```"] #[doc = "<!--\\n```\\nassert!(true);\\n```\\n-->"]\npub fn f() {}' NOT_MSG='stub:' run D27-doc-attribute-with-a-comment-before-its-equals-is-read 1 'UNKNOWN: crates/pi-diff/src/lib.rs:6: a doc attribute this reader does not read' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc /* gap */ = "```\\nprintln!(\\"x\\");\\n```"]\npub fn f() {}' NOT_MSG='stub:' run D28-doc-attribute-with-a-comment-is-unread 1 'UNKNOWN: crates/pi-diff/src/lib.rs:6: a doc attribute this reader does not read' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = "```\\nlet _ = \\"/*\\"; println!(\\"missed\\"); let _ = \\"*/\\";\\n```"]\npub fn f() {}' NOT_MSG='stub:' run D29-comment-markers-in-a-doc-attribute-string-are-unread 1 'UNKNOWN: crates/pi-diff/src/lib.rs:6: a doc attribute this reader does not read' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# D30, from its seventh round: an attribute split over lines beside another.
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = "```"] #[doc\n= "println!(\\"missed\\");"] #[doc = "```"]\npub fn f() {}' NOT_MSG='stub:' run D30-split-doc-attribute-beside-another-is-unread 1 'UNKNOWN: crates/pi-diff/src/lib.rs:6: a doc attribute over more than one line' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# D31, from its eighth round: a raw identifier, r#doc.
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n/// ```\n#[r#doc = "println!(\\"missed\\");"]\n/// ```\npub fn f() {}' NOT_MSG='stub:' run D31-raw-identifier-doc-attribute-is-unread 1 'UNKNOWN: crates/pi-diff/src/lib.rs:7: a doc attribute this reader does not read' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# D32, from its ninth round: a doc attribute over lines (its `#[` alone on a
+# line) is unread; D33: an attribute over lines whose doc is doc(cfg(...))
+# carries no doc text, and passes.
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n/// Example:\n///\n///     assert!(true);\n#[\ndoc = "     println!(\\"missed\\");"\n]\npub fn f() {}' NOT_MSG='stub:' run D32-doc-attribute-over-lines-is-unread 1 'UNKNOWN: crates/pi-diff/src/lib.rs:9: a doc attribute over more than one line' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[cfg_attr(\n    docsrs,\n    doc(cfg(feature = \"x\"))\n)]\npub fn f() {}' NOT_MSG='stub:|::error' run D33-attribute-over-lines-with-doc-cfg-passes 0 'Doctests read from the source of 1 crates: 1; Bazel ran 1; lines that print or skip: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# D34, from the fork peer's review of 353156e9 (its case X1): a doctest the
+# reader finds that Bazel's doctest target did not run is UNKNOWN, as the
+# cargo re-run's comparison was, both ways.
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n//!\n//! ```\n//! assert_eq!(1, 1);\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D34-doctest-bazel-did-not-run-is-unknown 1 'UNKNOWN: crates/pi-diff/src/lib.rs:7: the doctest reader found a doctest here that no Bazel doctest target ran' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# B4: the listings the drift check compares with the early ones.
+run J108-listings-for-the-drift-check 0 'Listings for the drift check: 2 binaries' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 # R3-1: a line a test binary writes outside libtest's record (a child's or a
 # thread's write to the inherited stream) is a skip if it has a skip word,
 # and must match rust-test-known-raw-output.txt otherwise, or the job fails.
@@ -711,7 +974,6 @@ cl4_raw() { printf '{ "type": "suite", "event": "started", "test_count": 1 }\n{ 
 CL4RAW="$(declare -f cl4_raw)"
 run J127-brace-raw-line-fails 1 "$D wrote 1 lines outside libtest's record .*: \\{ no free port: nothing to test \\}" '' "$CL4RAW; { $P; rt $D PASSED cl4_raw '{ no free port: nothing to test }'; } >\"\$bep\"; exit 0"
 run J128-json-raw-line-fails 1 "$D wrote 1 lines outside libtest's record .*status" '' "$CL4RAW; { $P; rt $D PASSED cl4_raw '{\"status\": \"no free port: nothing to test\"}'; } >\"\$bep\"; exit 0"
-CARGO_MODE=doc-raw-nonl NOT_MSG='ended before' run J129-doctest-output-without-newline-fails 1 "crates/pi-diff:doc src/lib.rs - f \\(line 3\\) printed and is not in .github/sami/rust-test-known-output.txt" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
 cl4_two_children() { printf '{ "type": "suite", "event": "started", "test_count": 1 }\n\nrunning 1 test\ntest a::x ... \nrunning 1 test\nok\n{ "type": "test", "name": "wt::carry", "event": "ok" }\n{ "type": "suite", "event": "ok", "passed": 1, "failed": 0, "ignored": 0, "measured": 0, "filtered_out": 0, "exec_time": 0.1 }\n'; }
 cl4_two_whole() { printf '{ "type": "suite", "event": "started", "test_count": 1 }\n\nrunning 1 test\n\nrunning 1 test\ntest a::x ... ok\n{ "type": "test", "name": "wt::carry", "event": "ok" }\n{ "type": "suite", "event": "ok", "passed": 1, "failed": 0, "ignored": 0, "measured": 0, "filtered_out": 0, "exec_time": 0.1 }\n'; }
 CL4TWO="$(declare -f cl4_two_children cl4_two_whole)"
@@ -727,12 +989,9 @@ $D $SN" OWN_TESTS="d::one $SN" STICKY_BODY="FMT=json; FILTERED=1 rt $D PASSED lt
 x_tail() { printf '{ "type": "suite", "event": "started", "test_count": 1 }\n{ "type": "test", "event": "started", "name": "wt::carry" }\nno free port: nothing to test{ "type": "test", "name": "wt::carry", "event": "ok" }\n{ "type": "suite", "event": "ok", "passed": 1, "failed": 0, "ignored": 0, "measured": 0, "filtered_out": 0, "exec_time": 0.1 }\n'; }
 XTAIL="$(declare -f x_tail)"
 NOT_MSG='ended before' run J134-piece-before-the-last-event-is-read 1 "$D wrote 1 lines outside libtest's record .*: no free port: nothing to test" '' "$XTAIL; { $P; rt $D PASSED x_tail; } >\"\$bep\"; exit 0"
-# From the Claude-family review of 6b0eca04: doc_attribute uses the same event
-# test, so a doctest that prints an object that only names its type printed;
-# a bench-typed object with no result's fields, an array and a number are
-# output too.
-CARGO_MODE=doc-typed run J135-doctest-prints-typed-test-object 1 "crates/pi-diff:doc src/lib.rs - f \\(line 3\\) printed and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
-CARGO_MODE=doc-typed-suite run J136-doctest-prints-typed-suite-object 1 "crates/pi-diff:doc src/lib.rs - f \\(line 3\\) printed and is not in" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# From the Claude-family review of 6b0eca04: a bench-typed object with no
+# result's fields, an array and a number are output (a doctest's typed
+# objects: K15, K16).
 run J137-bench-typed-object-is-output 1 "$D wrote 1 lines outside libtest's record" '' "$CL4RAW; { $P; rt $D PASSED cl4_raw '{\"type\": \"bench\", \"name\": \"x\", \"note\": \"no free port: nothing to test\"}'; } >\"\$bep\"; exit 0"
 run J138-array-line-is-output 1 "$D wrote 1 lines outside libtest's record .*: \\[\"no free port: nothing to test\"\\]" '' "$CL4RAW; { $P; rt $D PASSED cl4_raw '[\"no free port: nothing to test\"]'; } >\"\$bep\"; exit 0"
 run J139-number-line-is-output 1 "$D wrote 1 lines outside libtest's record .*: 42" '' "$CL4RAW; { $P; rt $D PASSED cl4_raw '42'; } >\"\$bep\"; exit 0"
@@ -763,10 +1022,10 @@ SANCTIONED_LINE="$D a::two ruling" run J147-list-line-without-its-why-stops 1 "r
 # child-entries line (J148), a sanctioned skip (J149), an #[ignore]d root test
 # run alone (J150); and a summary that says FAILED_TO_BUILD (J151).
 UB="unbuilt $B"
-NOT_MSG='rust-test-child-entries.txt but is no' CHILD_ENTRIES="$B b::child" run J148-child-entry-of-a-target-that-did-not-build 1 "UNKNOWN: $B did not build, so whether b::child" '' "{ $P; cfg $B 'rust_test rule'; $UB; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 1"
+NOT_MSG='rust-test-child-entries.txt but is no|is no test of' CHILD_ENTRIES="$B b::child b::parent: the parent test" run J148-child-entry-of-a-target-that-did-not-build 1 "UNKNOWN: $B did not build, so whether b::child" '' "{ $P; cfg $B 'rust_test rule'; $UB; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 1"
 NOT_MSG='takes out 0 tests' SANCTIONED="$B s::x::byte_totals" run J149-sanctioned-skip-of-a-target-that-did-not-build 1 "UNKNOWN: $B did not build, so what its skip s::x::byte_totals" '' "{ $P; cfg $B 'rust_test rule'; $UB; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 1"
 NOT_MSG='has no one test log' IGNORED_ROOT="$B r::cycle" IGN_ROOT_BODY="{ cfg $B 'rust_test rule'; $UB; } >\"\$bep\"; exit 1" run J150-ignored-root-test-of-a-target-that-did-not-build 1 "UNKNOWN: $B did not build, so its own invocation for r::cycle" '' "{ $P; cfg $B 'rust_test rule'; $UB; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 1"
-NOT_MSG='rust-test-child-entries.txt but is no' CHILD_ENTRIES="$B b::child" run J151-child-entry-of-a-target-summarized-failed-to-build 1 "UNKNOWN: $B did not build, so whether b::child" '' "{ $P; cfg $B 'rust_test rule'; summary $B FAILED_TO_BUILD; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 1"
+NOT_MSG='rust-test-child-entries.txt but is no|is no test of' CHILD_ENTRIES="$B b::child b::parent: the parent test" run J151-child-entry-of-a-target-summarized-failed-to-build 1 "UNKNOWN: $B did not build, so whether b::child" '' "{ $P; cfg $B 'rust_test rule'; summary $B FAILED_TO_BUILD; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 1"
 # A test of rust-test-root-alone.txt is taken out of the main invocation and
 # runs alone as root (J152); one that prints UNKNOWN: there checked nothing
 # (J153); one the main invocation still runs fails (J154).
@@ -784,6 +1043,19 @@ NOT_MSG='bazel test exited|reported \[' IGNORED_RUN="//crates/pi-vcs:gone_test x
 FLAKY="$B x::f" MAIN_MUST_FLAKY="$B" run J156-flaky-listed-failed-then-passed 0 "Known flaky test, failed on 1 of 2 attempts and passed on another: $B x::f" '' "f=\"\$(tpath $B)\"; a=\"\$(dirname \"\$f\")/test_attempts/attempt_1.log\"; mkdir -p \"\$(dirname \"\$a\")\"; lt_fail x::f >\"\$a\"; lt_pass x::passes x::f >\"\$f\"; fakebin $B x::passes x::f; { $P; cfg $B 'rust_test rule'; summary $B FLAKY \"\$a\" \"\$f\"; } >\"\$bep\"; exit 0"
 NOT_MSG='Known flaky test, failed on' FLAKY="$B x::f" run J157-flaky-listed-failed-every-attempt 1 "$B x::f is listed flaky in .github/sami/rust-test-known-failures.txt, but failed on every attempt \\(2 of 2\\): NEW" '' "f=\"\$(tpath $B)\"; a=\"\$(dirname \"\$f\")/test_attempts/attempt_1.log\"; mkdir -p \"\$(dirname \"\$a\")\"; lt_fail x::f >\"\$a\"; lt_fail x::f >\"\$f\"; fakebin $B x::passes x::f; { $P; cfg $B 'rust_test rule'; summary $B FAILED \"\$a \$f\"; } >\"\$bep\"; exit 3"
 NOT_MSG='Known failure did not happen|failed and is not in' FLAKY="$B x::f" run J158-flaky-listed-passed-first 0 "$B x::f is listed flaky in .github/sami/rust-test-known-failures.txt and did not fail" '' "f=\"\$(tpath $B)\"; mkdir -p \"\$(dirname \"\$f\")\"; lt_pass x::passes x::f >\"\$f\"; fakebin $B x::passes x::f; { $P; cfg $B 'rust_test rule'; summary $B PASSED '' \"\$f\"; } >\"\$bep\"; exit 0"
+
+# A child entry names the tests that start it (`<parent>[ and <parent>...]:
+# <reason>`), and each must be a test of the binary: a valid pair passes
+# (J159); a parent renamed since the line was written (d::starts_the_child,
+# now d::starts_the_child_now) fails (J160), also as the second of two
+# (J161); a line with no `<parent>: <reason>` stops the job (J162), and so
+# does a parent in prose, which is no test name (J163).
+IGN_RENAMED="rt $D PASSED lt_ignored d::starts_the_child_now d::needs_network"
+NOT_MSG='is no test of' CHILD_ENTRIES="$D d::needs_network d::one: the parent test" run J159-child-entry-parent-is-a-test 0 "Child entry's parent is a test of its binary: $D d::one starts d::needs_network" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
+CHILD_ENTRIES="$D d::needs_network d::starts_the_child: the parent test" run J160-child-entry-parent-renamed 1 "d::starts_the_child, which .github/sami/rust-test-child-entries.txt names as the test that starts $D d::needs_network, is no test of $D \\(renamed or deleted\\)" '' "{ $P; $IGN_RENAMED; } >\"\$bep\"; exit 0"
+CHILD_ENTRIES="$D d::needs_network d::needs_network and d::starts_the_child: the parent tests" run J161-child-entry-second-parent-renamed 1 "d::starts_the_child, which .github/sami/rust-test-child-entries.txt names as the test that starts $D d::needs_network, is no test of $D" '' "{ $P; $IGN_RENAMED; } >\"\$bep\"; exit 0"
+CHILD_ENTRIES="$D d::needs_network d::one" run J162-child-entry-without-a-reason 1 "rust-test-child-entries.txt:3: no \"<parent test>: <reason>\"" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
+CHILD_ENTRIES="$D d::needs_network the parent test: it starts the binary again" run J163-child-entry-parent-in-prose 1 "rust-test-child-entries.txt:3: \"the parent test\" is no full libtest test name" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
 
 # RUST_TEST_ONLY (the macOS job): only the listed tests and the canary run,
 # and each listed test must run.
@@ -806,6 +1078,17 @@ ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strfti
 # says nothing (sami-checks run 45351216411: the macOS job read each
 # Linux-only flaky line as a target with no result).
 FLAKY="$B x::f" ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" NOT_MSG='listed flaky' run K10-only-flaky-line-of-a-test-not-run-here 0 "Ran here, as .github/sami/only.txt names: $D m::strftime" '' 'exit 9'
+# K12-K17: the macOS job (RUST_TEST_ONLY) still runs the crates' doctests
+# under cargo and reads their output (doc_attribute, one thread), as the
+# Linux job did until its doctests ran only in Bazel: a doctest that skips
+# itself, prints, prints with no newline, or prints an object that only
+# names its type fails; the run builds with workspace feature unification.
+ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" CARGO_MODE=doc-skip run K12-only-crate-doctest-skips-itself 1 "crates/pi-diff:doc src/lib.rs - f \\(line 3\\) skipped itself and is not in" '' 'exit 9'
+ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" CARGO_MODE=doc-raw-print run K13-only-doctest-raw-output 1 "crates/pi-diff:doc src/lib.rs - f \\(line 3\\) printed and is not in .github/sami/rust-test-known-output.txt" '' 'exit 9'
+ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" CARGO_MODE=doc-raw-nonl NOT_MSG='ended before' run K14-only-doctest-output-without-newline-fails 1 "crates/pi-diff:doc src/lib.rs - f \\(line 3\\) printed and is not in .github/sami/rust-test-known-output.txt" '' 'exit 9'
+ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" CARGO_MODE=doc-typed run K15-only-doctest-prints-typed-test-object 1 "crates/pi-diff:doc src/lib.rs - f \\(line 3\\) printed and is not in" '' 'exit 9'
+ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" CARGO_MODE=doc-typed-suite run K16-only-doctest-prints-typed-suite-object 1 "crates/pi-diff:doc src/lib.rs - f \\(line 3\\) printed and is not in" '' 'exit 9'
+ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" CARGO_MODE=doc-ignored NOT_MSG='stub:|::error' run K17-only-crate-doctests-unify-features-over-the-workspace 0 'crates/pi-diff src/lib.rs - g \(line 9\) \(cargo.s log\)' '' 'exit 9'
 # X1-X3 (CiReview2 at 32e3af7a): a flaky test the RUST_TEST_ONLY run does run.
 # X1 failed, then passed: KNOWN, and the stub refuses an only-* invocation
 # without the retry flag. X2 failed on every attempt: NEW, exit 1. X3
@@ -815,6 +1098,9 @@ XPRE="if [ \"\$OWN_TARGET\" = $D ]; then has \"--flaky_test_attempts=^$D\\\$@3\"
 FLAKY="$D m::langinfo" ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" NOT_MSG='no result|Known failure, failed as expected' OWN_BODY="$XPRE FILTERED=1 FMT=json lt_out m::langinfo '' m::strftime '' >\"\$f\"; { cfg $D 'rust_test rule'; summary $D FLAKY \"\$a\" \"\$f\"; } >\"\$bep\"; exit 0; fi; own_default" run X1-only-flaky-ran-here-failed-then-passed 0 "Known flaky test, failed on 1 of 2 attempts and passed on another: $D m::langinfo" '' 'exit 9'
 FLAKY="$D m::langinfo" ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" NOT_MSG='no result|Known failure, failed as expected|Known flaky test, failed on' OWN_BODY="$XPRE printf '$FJ' >\"\$f\"; { cfg $D 'rust_test rule'; summary $D FAILED \"\$a \$f\"; } >\"\$bep\"; exit 3; fi; own_default" run X2-only-flaky-ran-here-failed-every-attempt 1 "$D m::langinfo is listed flaky in .github/sami/rust-test-known-failures.txt, but failed on every attempt \\(2 of 2\\): NEW" '' 'exit 9'
 FLAKY="$D m::langinfo" ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" NOT_MSG='no result|::error' run X3-only-flaky-ran-here-passed 0 "$D m::langinfo is listed flaky in .github/sami/rust-test-known-failures.txt and did not fail" '' 'exit 9'
+# K11: with RUST_TEST_ONLY too, each cargo run (the cargo workspace's targets
+# and the doctests) has its row in the step summary.
+ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" NOT_MSG='::error|::warning' run K11-only-cargo-timing-rows 0 '^summary rows: 4$' '' 'exit 9'
 
 # --- rust-test-macos-inventory.sh ------------------------------------------------
 # irun <name> <want> <message regex> <targets> <mac binaries> <linux listings>
@@ -948,6 +1234,32 @@ if [ -z "$only" ] || [[ T1-each-action-its-own-tmpdir =~ $only ]]; then
 	rc=0
 	{ [ "$a" != "$b" ] && [ -d "$a" ] && [ -d "$b" ] && [ "$(dirname "$a")" = "$t" ] && [ "$(dirname "$b")" = "$t" ]; } || rc=1
 	verdict T1-each-action-its-own-tmpdir 0 "$rc" '' "$a $b"
+fi
+
+# T2: a test binary that asks for libtest's JSON runs under libtest-bound.py
+# (shown by its --list, which this one fails); T3: a doctest target does not.
+for c in T2-a-libtest-binary-runs-under-the-bound T3-a-doctest-target-runs-as-it-is; do
+	if [ -n "$only" ] && ! [[ $c =~ $only ]]; then continue; fi
+	t="$(mktemp -d "$scratch/tmpdir.XXXXXX")"
+	target=//crates/demo:demo_test
+	[ "$c" = T3-a-doctest-target-runs-as-it-is ] && target=//crates/demo:demo_doc_test
+	out="$(TEST_TARGET=$target sh "$repo/.github/sami/rust-test-tmpdir.sh" "$t" sh -c 'case "$1" in --list) exit 3 ;; esac; echo ran' _ -Zunstable-options --format=json 2>&1)"
+	rc=$?
+	if [ "$c" = T2-a-libtest-binary-runs-under-the-bound ]; then
+		verdict "$c" 0 "$rc" 'libtest-bound: .* runs without a bound per test: its --list failed' "$out"
+	else
+		NOT_MSG='libtest-bound' verdict "$c" 0 "$rc" '^ran$' "$out"
+	fi
+done
+
+# --- libtest-bound.py ------------------------------------------------------------
+# Its own controls (tests/libtest-bound-selftest.py, against tests/fake-libtest.py),
+# with the tree's .config/nextest.toml for its config reader.
+if [ -z "$only" ] || [[ L1-libtest-bound-selftest =~ $only ]]; then
+	out="$(python3 "$here/libtest-bound-selftest.py" --config "$repo/.config/nextest.toml" 2>&1)"
+	rc=$?
+	verdict L1-libtest-bound-selftest 0 "$rc" '^SELFTEST [0-9]+ of [0-9]+ cases as expected$' "$out"
+	printf '%s\n' "$out" | grep -E '^FAIL ' | sed 's/^/    | /'
 fi
 
 # --- release-candidate.sh ------------------------------------------------------
@@ -1451,9 +1763,9 @@ wlint W67-attest-artifact-ids-quoted-hash-folded 1 "attest's artifact-ids line h
 # is pushed to names one branch. The places: sami-build.yml's push trigger
 # (beside sami), each github.ref test in its jobs and steps (beside sami:
 # release_binary's cache bound and save steps, attest, release_cache_prune),
-# publish's CANDIDATE_BRANCH, sami-checks.yml's push trigger (beside
-# feat/sami-checks) and its run name's github.ref test, sc.py plan's push
-# ref, and release-candidate-harness.sh's CANDIDATE_BRANCH. release-candidate.sh
+# publish's CANDIDATE_BRANCH, sami-checks.yml's push trigger and its run
+# name's github.ref test, sc.py plan's push ref, and
+# release-candidate-harness.sh's CANDIDATE_BRANCH. release-candidate.sh
 # names the branch only as $CANDIDATE_BRANCH: once in its run search, once in
 # its signer and once in its --source-ref, and no refs/heads/<name> literally.
 # A place that names no branch, or a file it cannot read, is UNKNOWN, and
@@ -1492,7 +1804,7 @@ candidate_lint() {
 		push_branches "$build" | grep -vx sami | sed 's/^/sami-build.yml push trigger	/'
 		refs_in "$build" "github[.]ref == ${q}refs/heads/" "$q" | grep -vx sami | sed 's/^/sami-build.yml github.ref tests	/'
 		awk '/^[[:space:]]*#/ { next } /^[[:space:]]+CANDIDATE_BRANCH:[[:space:]]/ { v = $2; gsub(/["'\'']/, "", v); print v }' "$build" | sed 's/^/sami-build.yml CANDIDATE_BRANCH	/'
-		push_branches "$checks" | grep -vx feat/sami-checks | sed 's/^/sami-checks.yml push trigger	/'
+		push_branches "$checks" | sed 's/^/sami-checks.yml push trigger	/'
 		refs_in "$checks" "github[.]ref == ${q}refs/heads/" "$q" | sed 's/^/sami-checks.yml github.ref tests	/'
 		refs_in "$d/.github/sami-checks/sc.py" 'ref == "refs/heads/' '"' | sed 's/^/sc.py plan push ref	/'
 		refs_in "$d/.github/sami/tests/release-candidate-harness.sh" 'CANDIDATE_BRANCH=' ' ' | sed 's/^/release-candidate-harness.sh CANDIDATE_BRANCH	/'
@@ -1601,6 +1913,8 @@ prun() {
 		printf '[package]\nname = "demo"\n' >crates/demo/Cargo.toml
 		printf '[package]\nname = "x"\n' >sdk/rust/x/Cargo.toml
 		printf '# list\n%s\n' "${PARITY_WS:-sdk/rust/x/Cargo.toml  standalone}" >.github/sami/rust-test-cargo-workspaces.txt
+		printf '# list\n%s\n' "${PARITY_UNTESTED:-# none}" >.github/sami/rust-test-untested-manifests.txt
+		if [ -n "${PARITY_FIXTURE:-}" ]; then mkdir -p "$(dirname "$PARITY_FIXTURE")" && printf '[package]\nname = "fixture"\n\n[workspace]\n' >"$PARITY_FIXTURE"; fi
 		{ echo '# sanctioned'; [ -n "${PARITY_SANCTIONED:-}" ] && printf '%s  ruling\n' "$PARITY_SANCTIONED"; [ -n "${PARITY_SANCTIONED_LINE:-}" ] && printf '%s\n' "$PARITY_SANCTIONED_LINE"; } >.github/sami/rust-test-sanctioned-skips.txt
 		git init -q . && git add -A && git -c user.email=h@example.invalid -c user.name=harness commit -qm fixture
 	) || { verdict "$name" "$want" 97 "$msg" "could not make the fixture repository"; return 0; }
@@ -1640,7 +1954,16 @@ $DOCT
 $(rule rust_test //crates/demo:other_test "$(strs srcs //crates/demo:tests/other.rs)")"
 prun P3-doctest-missing 1 "demo's doctest target demo \\(crates/demo/src/lib.rs\\) has no Bazel rust_doc_test" "$LIB
 $(rule rust_test //crates/demo:demo_test "$(str crate //crates/demo:demo)")"
-PARITY_WS='# none' prun P4-cargo-toml-unlisted 1 'sdk/rust/x/Cargo.toml is outside the root workspace and not in' "$(covered)"
+PARITY_WS='# none' prun P4-cargo-toml-unlisted 1 'sdk/rust/x/Cargo.toml is outside the root workspace and in neither' "$(covered)"
+# A manifest outside the root workspace whose tests no job runs, on purpose,
+# is in rust-test-untested-manifests.txt (P14; without its line it fails as
+# P4 does, P15); a line naming no tracked Cargo.toml (P16), one naming the
+# root workspace's (P17), and a manifest in both lists (P18) fail.
+PARITY_FIXTURE=.github/platform-checks/fixture/Cargo.toml PARITY_UNTESTED='.github/platform-checks/fixture/Cargo.toml  the tool fixture' NOT_MSG='and in neither' prun P14-untested-manifest-listed 0 'Cargo manifests: 4 tracked, 0 outside the root workspace and unlisted' "$(covered)"
+PARITY_FIXTURE=.github/platform-checks/fixture/Cargo.toml prun P15-untested-manifest-unlisted 1 '.github/platform-checks/fixture/Cargo.toml is outside the root workspace and in neither' "$(covered)"
+PARITY_UNTESTED='.github/platform-checks/fixture/Cargo.toml  the tool fixture' prun P16-untested-line-names-no-manifest 1 '.github/platform-checks/fixture/Cargo.toml is in .github/sami/rust-test-untested-manifests.txt, but the tree under test tracks no such Cargo.toml' "$(covered)"
+PARITY_UNTESTED='crates/demo/Cargo.toml  a root member' prun P17-untested-line-names-a-root-member 1 'crates/demo/Cargo.toml is in .github/sami/rust-test-untested-manifests.txt, but it is the root workspace.s' "$(covered)"
+PARITY_UNTESTED='sdk/rust/x/Cargo.toml  both' prun P18-manifest-in-both-lists 1 'sdk/rust/x/Cargo.toml is in both' "$(covered)"
 prun P5-skip-covered-by-another-target 0 "Skips in test targets' args: 1, 0 run nowhere" "$(covered "$(strs args --skip ::slow::)")
 $(rule native_test //crates/demo:slow_test "$(str src //crates/demo:demo_test)" "$(strs args ::slow::)")"
 prun P6-skip-uncovered 1 "//crates/demo:demo_test's args skip ::slow::, and no other test target of that binary runs it" "$(covered "$(strs args --skip ::slow::)")"
@@ -1652,7 +1975,633 @@ PARITY_SANCTIONED='//crates/demo:demo_test x::a b' prun P12-sanctioned-name-with
 PARITY_SANCTIONED_LINE='//crates/demo:demo_test x::flaky ruling' prun P13-sanctioned-line-without-its-why 1 'rust-test-sanctioned-skips.txt:2: no two spaces before its why: //crates/demo:demo_test x::flaky ruling' "$(covered "$(strs args --skip x::flaky)")"
 prun P10-filter-of-another-binary-does-not-cover 1 "//crates/demo:demo_test's args skip ::slow::" "$(covered "$(strs args --skip ::slow::)")
 $(rule native_test //crates/demo:slow_test "$(str src //crates/other:other_test)" "$(strs args ::slow::)")"
+# --skip matches test names by substring, --exact by whole name: a skip is
+# covered by a filter of a target whose args have no --exact (P19), and not by
+# the same filter in a target whose args hold --exact (P20), where a test whose
+# name extends the skip would run nowhere. A skip in a target whose own args
+# hold --exact drops that one test, which an --exact filter runs (P21). An
+# empty skip (`--skip=`, every test) stays empty, and a filter that is the
+# word for a mode covers nothing (P22).
+prun P19-skips-covered-by-substring-filters 0 "Skips in test targets' args: 2, 0 run nowhere" "$(covered "$(strs args --skip x::a::slow --skip x::b::slow)")
+$(rule native_test //crates/demo:slow_test "$(str src //crates/demo:demo_test)" "$(strs args x::a::slow x::b::slow)")"
+prun P20-exact-filter-does-not-cover-a-substring-skip 1 "//crates/demo:demo_test's args skip x::a::slow, and each test target of that binary with it as a filter has --exact in its args; an --exact filter does not cover a substring skip" "$(covered "$(strs args --skip x::a::slow --skip x::b::slow)")
+$(rule native_test //crates/demo:slow_test "$(str src //crates/demo:demo_test)" "$(strs args --exact x::a::slow x::b::slow)")"
+prun P21-exact-skip-covered-by-an-exact-filter 0 "Skips in test targets' args: 1, 0 run nowhere" "$(covered "$(strs args --exact --skip x::a::slow)")
+$(rule native_test //crates/demo:slow_test "$(str src //crates/demo:demo_test)" "$(strs args --exact x::a::slow)")"
+prun P22-empty-skip-is-not-a-mode-word 1 "//crates/demo:demo_test's args skip , and no other test target of that binary runs it" "$(covered "$(strs args --skip=)")
+$(rule native_test //crates/demo:slow_test "$(str src //crates/demo:demo_test)" "$(strs args substring)")"
 prun P11-query-names-no-rust-test 1 'bazel query names no crate root of any rust_test' "$LIB"
+
+# --- rust-test-early-listings.sh -------------------------------------------------
+# erun <name> <want> <message regex> <rules: JSON lines> <binaries>: the early
+# listings in a repository with two packages, demo (a library, and the test
+# target tests/wire.rs) and vendored (a library test:rs leaves out), against
+# stubs of cargo metadata and bazelisk query, build and info. <binaries>:
+# lines of `<binary-id> <package> <kind> <name> <tests...>`, each a test
+# binary of the archive, recorded under another target directory, whose
+# --list names those tests. BAZEL_BIN: lines of `<label> <tests...>`, the
+# binaries a bazel build leaves in bazel-bin; BUILD_RC, that build's exit;
+# BUILD_FAILS, labels whose build fails (exit 1) when it names any of them. The
+# output then names each index.tsv line with its listing (`<label>: <tests>`).
+# EARLY_MODE: both (one call, the default), halves (the Bazel half, then the
+# archive half, as the build job runs them) or unfinished (the archive half
+# beside a Bazel half that has not ended). WIRE_TEST: false makes cargo
+# metadata say cargo does not test tests/wire.rs. RUST_TEST_EARLY_SH runs
+# another copy of the script.
+early_sh="${RUST_TEST_EARLY_SH:-$repo/.github/sami/rust-test-early-listings.sh}"
+erun() {
+	local name="$1" want="$2" msg="$3" rules="$4" bins="$5" w out rc id package kind bname tests t label file
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(cd "$(mktemp -d "$scratch/early.XXXXXX")" && pwd -P)"
+	mkdir -p "$w/bin" "$w/repo/scripts" "$w/target/debug/deps" "$w/binroot"
+	printf 'const VENDORED_FORK_EXCLUDES = [\n\t"--exclude",\n\t"vendored",\n];\n' >"$w/repo/scripts/run-rs-task.ts"
+	printf '%s\n' "$rules" >"$w/rules.json"
+	# fake <path> <tests...>: a test binary that lists these tests, as libtest does.
+	fake() {
+		local f="$1"
+		shift
+		mkdir -p "$(dirname "$f")"
+		{ printf '#!/bin/sh\n[ "$1" = --list ] || exit 2\n'; for t in "$@"; do printf "echo '%s: test'\n" "$t"; done; printf "echo; echo '%s tests, 0 benchmarks'\n" "$#"; } >"$f"
+		chmod +x "$f"
+	}
+	: >"$w/bins.jsonl"
+	while read -r id package kind bname tests; do
+		[ -n "$id" ] || continue
+		# shellcheck disable=SC2086 # one test name a word
+		fake "$w/target/debug/deps/$bname-${id//[^a-z]/x}" $tests
+		jq -cn --arg id "$id" --arg p "path+file://$w/repo/crates/$package#0.1.0" --arg k "$kind" --arg n "$bname" --arg path "/home/runner/target/debug/deps/$bname-${id//[^a-z]/x}" \
+			'{key: $id, value: {"binary-id": $id, "binary-name": $n, "package-id": $p, kind: $k, "binary-path": $path, "build-platform": "target"}}' >>"$w/bins.jsonl"
+	done <<<"$bins"
+	jq -s '{"rust-build-meta": {"target-directory": "/home/runner/target"}, "rust-binaries": from_entries}' "$w/bins.jsonl" >"$w/binaries-metadata.json"
+	while read -r label tests; do
+		[ -n "$label" ] || continue
+		t="${label#//}"
+		# shellcheck disable=SC2086 # one test name a word
+		fake "$w/binroot/${t%%:*}/${t#*:}" $tests
+	done <<<"${BAZEL_BIN-//crates/demo:relay_test r::one tests::two}"
+	cat >"$w/bin/cargo" <<EOF
+#!/bin/sh
+[ "\$1" = metadata ] || exit 2
+r="$w/repo"
+printf '{"packages":[{"id":"path+file://%s/crates/demo#0.1.0","name":"demo","targets":[{"name":"demo","kind":["lib"],"src_path":"%s/crates/demo/src/lib.rs","test":true},{"name":"wire","kind":["test"],"src_path":"%s/crates/demo/tests/wire.rs","test":${WIRE_TEST:-true}}]},{"id":"path+file://%s/crates/vendored#0.1.0","name":"vendored","targets":[{"name":"vendored","kind":["lib"],"src_path":"%s/crates/vendored/src/lib.rs","test":true}]}]}\n' "\$r" "\$r" "\$r" "\$r" "\$r"
+EOF
+	cat >"$w/bin/bazelisk" <<EOF
+#!/bin/sh
+case "\$1" in
+	query) cat "$w/rules.json" ;;
+	build) for a in "\$@"; do case " \${BUILD_FAILS:-} " in *" \$a "*) exit 1 ;; esac; done; exit "\${BUILD_RC:-0}" ;;
+	info) echo "$w/binroot" ;;
+	*) echo "stub: bazelisk \$*" >&2; exit 2 ;;
+esac
+EOF
+	chmod +x "$w/bin/cargo" "$w/bin/bazelisk"
+	case "${EARLY_MODE:-both}" in
+	both)
+		out="$(cd "$w/repo" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" bash "$early_sh" "$w/binaries-metadata.json" "$w/target" "$w/out" 2>&1)"
+		rc=$?
+		;;
+	halves)
+		out="$(cd "$w/repo" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" bash "$early_sh" bazel "$w/state" 2>&1; echo "--- bazel half: exit $?, bazel.rc [$(cat "$w/state/bazel.rc" 2>/dev/null)]")"
+		out+=$'\n'"$(cd "$w/repo" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" bash "$early_sh" archive "$w/state" "$w/binaries-metadata.json" "$w/target" "$w/out" 2>&1)"
+		rc=$?
+		;;
+	unfinished)
+		mkdir -p "$w/state/bazel"
+		out="$(cd "$w/repo" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" bash "$early_sh" archive "$w/state" "$w/binaries-metadata.json" "$w/target" "$w/out" 2>&1)"
+		rc=$?
+		;;
+	esac
+	if [ -f "$w/out/index.tsv" ]; then
+		out+=$'\n'"--- index"
+		while IFS=$'\t' read -r label file; do out+=$'\n'"$label: $(tr '\n' ' ' <"$w/out/$file" | sed 's/ $//')"; done <"$w/out/index.tsv"
+	fi
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+ELIB="$(rule rust_library //crates/demo:demo "$(strs srcs //crates/demo:src/lib.rs)")"
+EDEMO="$(rule rust_test //crates/demo:demo_test "$(str crate //crates/demo:demo)")"
+EWIRE="$(rule rust_test //crates/demo:wire_test "$(strs srcs //crates/demo:tests/wire.rs)")"
+# The Bazel-only target, as //crates/pi-natives:oauth_callback_relay_test:
+# cargo builds its crate root through build.rs, as no test target.
+ERELAY="$(rule rust_test //crates/demo:relay_test "$(str crate_root //crates/demo:src/relay.rs)" "$(strs srcs //crates/demo:src/relay.rs //crates/demo:src/publication.rs)")"
+# A second Bazel-only target, whose source the tree lacks (as
+# zle_vi_pty_test at Cut18 95097f22): its build fails (BUILD_FAILS).
+EGONE="$(rule rust_test //crates/demo:gone_test "$(str crate_root //crates/demo:tests/gone.rs)" "$(strs srcs //crates/demo:tests/gone.rs)")"
+ERULES="$ELIB
+$EDEMO
+$EWIRE
+$ERELAY"
+EBINS="demo demo lib demo a::one a::two
+demo::wire demo test wire w::one
+vendored vendored lib vendored v::one"
+# A clean tree: each binary is the one rust_test whose crate root is its
+# source, the Bazel-only target is built and listed, and vendored's binary,
+# which no rust_test is, is left out by name (E1); each listing is the
+# binary's test names, the summary line dropped (E2). A native_test that runs
+# a rust_test's binary (the pi_natives_test scanner split) needs no listing of
+# its own (E3).
+NOT_MSG='::error' erun E1-early-listings-clean 0 "Early listings: 3 of 3 rust_test targets, 2 from the archive's 3 test binaries, 1 Bazel-only built by Bazel \\(//crates/demo:relay_test\\); 1 binaries of packages test:rs leaves out not listed \\(vendored\\)" "$ERULES" "$EBINS"
+erun E2-early-listing-is-the-binarys-names 0 '^//crates/demo:demo_test: a::one a::two$' "$ERULES" "$EBINS"
+NOT_MSG='::error' erun E3-native-test-of-a-listed-binary 0 'Early listings: 3 of 3 rust_test targets' "$ERULES
+$(rule native_test //crates/demo:demo_slow_test "$(str src //crates/demo:demo_test)" "$(strs args --exact a::two)")" "$EBINS"
+# A binary whose source is no rust_test's crate root fails by name (E4),
+# and so does one whose source is two rust_tests' (E5).
+erun E4-binary-maps-to-no-label 1 'test binary demo::wire \(crates/demo/tests/wire.rs\) maps to no Bazel rust_test' "$ELIB
+$EDEMO
+$ERELAY" "$EBINS"
+erun E5-binary-maps-to-two-labels 1 'test binary demo \(crates/demo/src/lib.rs\) maps to 2 Bazel rust_tests, which all have crates/demo/src/lib.rs as their crate root: //crates/demo:demo_again_test //crates/demo:demo_test' "$ERULES
+$(rule rust_test //crates/demo:demo_again_test "$(str crate //crates/demo:demo)")" "$EBINS"
+# A binary that is no cargo target fails (E6). A Bazel-only target whose
+# Linux build fails (E7), or that leaves no binary (E8), fails by its label.
+# When one Bazel-only target of two does not build, only it fails, and the
+# other, built alone, is still listed (E7b, E7c; run 46036206702 named both).
+erun E6-binary-of-no-cargo-target 1 'test binary demo::ghost \(test ghost of .*\) is 0 cargo targets in cargo metadata' "$ERULES" "$EBINS
+demo::ghost demo test ghost g::one"
+BUILD_RC=1 erun E7-bazel-only-build-fails 1 '//crates/demo:relay_test: Bazel-only \(no test binary of the archive is it\), and the bazel build of it alone for Linux exited 1' "$ERULES" "$EBINS"
+EARLY_MODE=halves BUILD_FAILS=//crates/demo:gone_test NOT_MSG='relay_test: (Bazel-only|a rust_test bazel query names)' erun E7b-a-bazel-only-build-failure-names-only-its-target 1 '//crates/demo:gone_test: Bazel-only \(no test binary of the archive is it\), and the bazel build of it alone for Linux exited 1' "$ERULES
+$EGONE" "$EBINS"
+EARLY_MODE=halves BUILD_FAILS=//crates/demo:gone_test erun E7c-the-bazel-only-target-that-built-is-listed 1 '^//crates/demo:relay_test: r::one tests::two$' "$ERULES
+$EGONE" "$EBINS"
+BAZEL_BIN='' erun E8-bazel-only-without-a-binary 1 '//crates/demo:relay_test: its binary .* cannot list its tests' "$ERULES" "$EBINS"
+# Nothing to list is UNKNOWN, never a pass: no rust_test (E9), no binary (E10).
+erun E9-query-names-no-rust-test 1 'UNKNOWN: bazel query names no rust_test under //crates' "$ELIB" "$EBINS"
+erun E10-archive-names-no-binary 1 'UNKNOWN: .*binaries-metadata.json names no test binary' "$ERULES" ''
+# The two halves the build job runs, the Bazel one in the background, give
+# the same listings (E11, E11b). The archive half beside a Bazel half that has
+# not ended is UNKNOWN (E12). A cargo test target with no binary in the
+# archive leaves its rust_test without a listing (E13); a binary of a target
+# cargo metadata says it does not test is the Bazel half's Bazel-only target
+# too, and is listed twice (E14).
+EARLY_MODE=halves NOT_MSG='::error' erun E11-early-listings-in-two-halves 0 "Early listings: 3 of 3 rust_test targets, 2 from the archive's 3 test binaries, 1 Bazel-only built by Bazel \\(//crates/demo:relay_test\\)" "$ERULES" "$EBINS"
+EARLY_MODE=halves erun E11b-two-halves-list-the-bazel-only-target 0 '^//crates/demo:relay_test: r::one tests::two$' "$ERULES" "$EBINS"
+EARLY_MODE=unfinished erun E12-archive-half-before-the-bazel-half-ends 1 'UNKNOWN: the Bazel half has not finished' "$ERULES" "$EBINS"
+erun E13-cargo-test-target-without-a-binary 1 '//crates/demo:wire_test: a rust_test bazel query names, with no listing' "$ERULES" "demo demo lib demo a::one a::two
+vendored vendored lib vendored v::one"
+WIRE_TEST=false BAZEL_BIN='//crates/demo:relay_test r::one
+//crates/demo:wire_test w::one' erun E14-binary-of-a-target-bazel-built-too 1 '//crates/demo:wire_test is listed twice: test binary demo::wire of the archive is it, and the Bazel half built it as Bazel-only' "$ERULES" "$EBINS"
+
+# --- rust-test-listings-drift.sh -------------------------------------------------
+# drun <name> <want> <message regex> <early> <Bazel's>: the drift check of two
+# listings directories, each given as lines of `<label> <tests...>`.
+# EARLY_INDEX=none leaves the early index out. RUST_TEST_DRIFT_SH runs
+# another copy of the script.
+drift_sh="${RUST_TEST_DRIFT_SH:-$repo/.github/sami/rust-test-listings-drift.sh}"
+drun() {
+	local name="$1" want="$2" msg="$3" w out rc side label tests i=0
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/drift.XXXXXX")"
+	for side in early bazel; do
+		mkdir -p "$w/$side"
+		[ "$side" = early ] && [ "${EARLY_INDEX:-}" = none ] && continue
+		: >"$w/$side/index.tsv"
+		while read -r label tests; do
+			[ -n "$label" ] || continue
+			i=$((i + 1))
+			# shellcheck disable=SC2086 # one test name a word
+			if [ -n "$tests" ]; then printf '%s\n' $tests | LC_ALL=C sort -u >"$w/$side/$i.txt"; else : >"$w/$side/$i.txt"; fi
+			printf '%s\t%s.txt\n' "$label" "$i" >>"$w/$side/index.tsv"
+		done <<<"$([ "$side" = early ] && printf '%s' "$4" || printf '%s' "$5")"
+	done
+	out="$(PATH="${TOOLBIN:+$TOOLBIN:}$PATH" bash "$drift_sh" "$w/early" "$w/bazel" 2>&1)"
+	rc=$?
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+DT1=//crates/pi-shell:pi-shell_test
+DT2=//crates/pi-natives:oauth_callback_relay_test
+DT3=//crates/vendor/tree-sitter-go:tree-sitter-go_test
+# The same listings pass, a target with no tests included (D1). A renamed
+# test fails, named on each side (D2, D3); a target on one side only fails
+# (D4, D5); the plant a dispatch makes, one renamed test and one missing
+# target, fails with each named (D6). No early listings is UNKNOWN (D7).
+NOT_MSG='::error' drun D1-drift-clean-pair 0 'Listing drift: 0 differences in 3 targets' "$DT1 a::one a::two
+$DT2 p::one
+$DT3" "$DT1 a::one a::two
+$DT2 p::one
+$DT3"
+drun D2-drift-renamed-test-in-rust-tests 1 "$DT1 a::two: in rust_test's listing, not in the early one the macOS inventory read" "$DT1 a::one a::two_renamed" "$DT1 a::one a::two"
+drun D3-drift-renamed-test-in-early 1 "$DT1 a::two_renamed: in the early listing the macOS inventory read, not in rust_test's" "$DT1 a::one a::two_renamed" "$DT1 a::one a::two"
+drun D4-drift-target-missing-from-early 1 "$DT2 has a listing of rust_test's \\(1 tests\\) and no early listing" "$DT1 a::one" "$DT1 a::one
+$DT2 p::one"
+drun D5-drift-target-only-in-early 1 "$DT2 has an early listing \\(1 tests\\) and no listing of rust_test's" "$DT1 a::one
+$DT2 p::one" "$DT1 a::one"
+drun D6-drift-plant-rename-and-missing-target 1 'Listing drift: 3 differences in 2 targets \(early 1, rust_test.s 2\)' "$DT1 a::one a::two_renamed" "$DT1 a::one a::two
+$DT2 p::one"
+EARLY_INDEX=none drun D7-drift-no-early-listings 1 'UNKNOWN: .*/early/index.tsv \(early\) is missing or empty' '' "$DT1 a::one"
+
+# The per-test results the seed's control reads (results.tsv, written whatever
+# the verdict): the final status of each test and what each invocation said,
+# with a flaky target's attempts kept apart, in the Linux job and in the macOS
+# one (RUST_TEST_ONLY), and for a doctest, whose log is libtest's text.
+NOT_MSG='::error' run J170-per-test-results 0 '^results: //crates/pi-diff:pi-diff_test.a::one.ok.main=ok$' '' "{ $P; rt $D PASSED lt_pass a::one a::two; } >\"\$bep\"; exit 0"
+NOT_MSG='::error' run J170b-per-test-results-of-a-cargo-test 0 '^results: sdk/rust/demo:lib:demo.a::one.ok.cargo=ok$' '' "{ $P; rt $D PASSED lt_pass a::one a::two; rt $V PASSED lt_pass v::one; } >\"\$bep\"; exit 0"
+run J170c-per-test-results-of-a-failed-test 0 '^results: //crates/pi-builtins:pi-builtins_test.x::k1.failed.main=failed$' "$B x::k1" "{ $P; rt $B FAILED lt_fail x::k1; } >\"\$bep\"; exit 3"
+run J170d-per-test-results-of-an-ignored-test 1 '^results: //crates/pi-diff:pi-diff_test.d::needs_network.ignored.main=ignored$' '' "{ $P; rt $D PASSED lt_ignored d::one d::needs_network; } >\"\$bep\"; exit 0"
+NOT_MSG='::error' run J170e-per-test-results-of-a-doctest 0 '^results: //crates/pi-diff:pi-diff_doc_test.src/lib.rs - f \(line 3\).ok.main=ok$' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# A flaky target's test that failed on one attempt and passed on another is `ok`
+# with both attempts named, so the control compares it by that final status.
+FLAKY="$B x::f" MAIN_MUST_FLAKY="$B" run J171-per-test-results-of-a-flaky-test 0 '^results: //crates/pi-builtins:pi-builtins_test.x::f.ok.main=failed,main=ok$' "$B x::f" "f=\"\$(tpath $B)\"; mkdir -p \"\$(dirname \"\$f\")/test_attempts\"; lt_fail x::f >\"\$(dirname \"\$f\")/test_attempts/attempt_1.log\"; lt_pass x::passes x::f >\"\$f\"; fakebin $B x::passes x::f; { $P; cfg $B 'rust_test rule'; summary $B FLAKY \"\$(dirname \"\$f\")/test_attempts/attempt_1.log\" \"\$f\"; } >\"\$bep\"; exit 0"
+ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" NOT_MSG='::error' run J172-per-test-results-in-the-macos-job 0 '^results: //crates/pi-diff:pi-diff_test.m::strftime.ok.only-[0-9]+=ok$' '' 'exit 9'
+
+# The findings file (SAMI_FINDINGS, .github/sami/findings.sh), which
+# sami-checks.yml's summary reads so that each finding of this row is compared
+# with the previous cut's and not only the row's verdict: one record a line, an
+# end line counting them, and nothing of what the step did not reach. A step
+# that found nothing writes the end line alone (F1), a failing one a record per
+# error (F2, F3), a step that stops writes that record and no end line, so its
+# unit reads UNKNOWN (F4), and a file the step cannot write is a warning that
+# changes no verdict (F5).
+NOT_MSG='^findings: finding' run F1-findings-of-a-clean-run 0 '^findings: end	0$' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+run F2-findings-of-a-failed-test 1 "^findings: finding	Rust test failed	$B x::k1 failed and is not in \\.github/sami/rust-test-known-failures\\.txt\$" '' "{ $P; rt $B FAILED lt_fail x::k1; } >\"\$bep\"; exit 3"
+run F3-findings-end-counts-them 1 '^findings: end	2$' '' "{ $P; rt $B FAILED lt_fail x::k1 x::k2; } >\"\$bep\"; exit 3"
+run F3b-findings-complete-after-a-failed-run 1 '^findings complete$' '' "{ $P; rt $B FAILED lt_fail x::k1 x::k2; } >\"\$bep\"; exit 3"
+run F4-a-step-that-stops-writes-no-end-line 1 '^findings cut short$' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 8"
+run F4b-a-step-that-stops-records-where-it-stopped 1 "^findings: stop	Rust tests	bazel test exited 8 \\(main\\), which is neither a test nor a build failure\$" '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 8"
+FINDINGS_FILE=/sc-findings-in-no-directory/findings.tsv run F5-a-findings-file-that-cannot-be-written-changes-no-verdict 1 '^findings: none$' '' "{ $P; rt $B FAILED lt_fail x::k1; } >\"\$bep\"; exit 3"
+FINDINGS_FILE=/sc-findings-in-no-directory/findings.tsv run F5b-and-says-so 1 '::warning title=Findings::/sc-findings-in-no-directory/findings\.tsv could not be written' '' "{ $P; rt $B FAILED lt_fail x::k1; } >\"\$bep\"; exit 3"
+
+# --- the build seed: .github/sami/gate-seed.sh ------------------------------------
+# srun <name> <want> <message regex> <body>: the gate's two seed steps, as
+# sami-rust-test.yml runs them, in a workspace of its own. The body runs first,
+# with $w (the workspace), $archive (where the download lands), $gh (the
+# directory the gh stub answers from) and $dir (the seed's cache directory)
+# set; it writes the case's archive and the API's answers. Then the case runs
+# `gate-seed.sh pick`, hands its outputs to `gate-seed.sh use` as the workflow
+# does, and runs that. A case's output holds both steps' lines, the pick's
+# outputs, the bazelrc fragment the build would use (`rc: `) and the files the
+# seed left. Its environment: SEED_MODE, SEED_SHA256 (`archive` for the
+# archive's own, as the seed job's output would give it), CASE_RUN_ID (the run
+# the case runs in, 100 by default; the harness runs inside a run of its own,
+# whose GITHUB_RUN_ID must reach no case), SEED_NAME, SEED_JOB and
+# GH_STUB_FAIL.
+seed_sh="${GATE_SEED_SH:-$repo/.github/sami/gate-seed.sh}"
+sha_of() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | cut -d ' ' -f 1
+	else
+		shasum -a 256 "$1" | cut -d ' ' -f 1
+	fi
+}
+# seed_archive <path>: a seed as the seed job packs it (a disk and a repository cache).
+seed_archive() {
+	local d
+	d="$(mktemp -d "$scratch/seed-src.XXXXXX")"
+	mkdir -p "$d/disk/ac" "$d/repo"
+	echo "an action's output" >"$d/disk/ac/1"
+	echo "a repository rule's download" >"$d/repo/2"
+	mkdir -p "$(dirname "$1")"
+	tar -cf - -C "$d" disk repo | zstd -T0 -3 -q -o "$1"
+	rm -rf -- "$d"
+}
+srun() {
+	local name="$1" want="$2" msg="$3" body="$4" w out rc pick_rc run sum reason given
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/seed.XXXXXX")"
+	mkdir -p "$w/bin" "$w/gh" "$w/temp" "$w/download"
+	local rcf="$w/bazel.rc" archive="$w/download/sc-seed.tar.zst" gh="$w/gh" dir="$w/cache"
+	: >"$rcf"
+	cat >"$w/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+# The harness's gh: it answers `gh api` from this case's files, with the -q
+# filter applied by jq, as gh does.
+set -u
+if [ "${GH_STUB_FAIL:-0}" = 1 ]; then
+	echo "gh: HTTP 403: this token cannot read the repository's runs" >&2
+	exit 1
+fi
+path="" q=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	api) ;;
+	-X | -f | -F) shift ;;
+	-q)
+		q="$2"
+		shift
+		;;
+	*) [ -n "$path" ] || path="$1" ;;
+	esac
+	shift
+done
+id="${path%/*}"
+id="${id##*/}"
+case "$path" in
+*/runs) file="$GH_STUB/runs.json" ;;
+*/jobs) file="$GH_STUB/jobs-$id.json" ;;
+*/artifacts) file="$GH_STUB/artifacts-$id.json" ;;
+*/logs)
+	cat "$GH_STUB/log-$id.txt" 2>/dev/null
+	exit 0
+	;;
+*)
+	echo "gh stub: no answer for [$path]" >&2
+	exit 4
+	;;
+esac
+[ -f "$file" ] || { echo "gh stub: this case wrote no ${file##*/}" >&2; exit 4; }
+if [ -n "$q" ]; then jq -r "$q" "$file"; else cat "$file"; fi
+EOF
+	chmod +x "$w/bin/gh"
+	eval "$body"
+	given="${SEED_SHA256:-}"
+	[ "$given" != archive ] || given="$(sha_of "$archive")"
+	out="$(cd "$w" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" \
+		GH_STUB="$gh" GH_STUB_FAIL="${GH_STUB_FAIL:-0}" GITHUB_OUTPUT="$w/pick.out" \
+		GITHUB_REPOSITORY=cybermonklabs/oh-my-pi GITHUB_RUN_ID="${CASE_RUN_ID:-100}" \
+		RUNNER_TEMP="$w/temp" SEED_DIR="$dir" SEED_ARCHIVE="$archive" \
+		SEED_MODE="${SEED_MODE:-off}" SEED_SHA256="$given" \
+		SEED_NAME="${SEED_NAME:-sc-seed-linux}" SEED_JOB="${SEED_JOB:-build seed (Linux)}" \
+		bash --noprofile --norc "$seed_sh" pick 2>&1)"
+	pick_rc=$?
+	run="$(awk -F= '$1 == "run-id" { print $2 }' "$w/pick.out" 2>/dev/null)"
+	sum="$(awk -F= '$1 == "sha256" { print $2 }' "$w/pick.out" 2>/dev/null)"
+	reason="$(awk -F= '$1 == "reason" { print $2 }' "$w/pick.out" 2>/dev/null)"
+	out+=$'\n'"pick exit=$pick_rc outputs: run-id=[$run] sha256=[$sum] reason=[$reason]"
+	# The workflow downloads only when the pick names a run to download from.
+	[ -n "$run" ] || rm -f -- "$archive"
+	out+=$'\n'"$(cd "$w" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" \
+		RUNNER_TEMP="$w/temp" SEED_DIR="$dir" SEED_ARCHIVE="$archive" RC="$rcf" \
+		SEED_SHA256="$sum" SEED_REASON="$reason" SEED_RUN_ID="$run" \
+		bash --noprofile --norc "$seed_sh" use 2>&1)"
+	rc=$?
+	out+=$'\n'"$(sed 's/^/rc: /' "$rcf")"
+	out+=$'\n'"seed files: $( (cd "$dir" 2>/dev/null && find . -type f | LC_ALL=C sort | tr '\n' ' ') || echo none)"
+	[ "$pick_rc" = 0 ] || out+=$'\n'"the pick step failed with $pick_rc"
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+# The gh stub's answers for the auto search: `cut_runs <run>...` the runs of the
+# candidate branch, newest first; `cut_job <run> <job id> <conclusion> [name]`
+# that run's seed job; `cut_control <run> <seed job id> <conclusion>` that run
+# beside its cold control's job; `cut_log <job id> <sha256>` what the seed job
+# printed; `cut_artifact <run> <expired> [name]` its seed artifact.
+cut_runs() { printf '{"workflow_runs":[%s]}\n' "$(for r in "$@"; do printf '{"id":%s},' "$r"; done | sed 's/,$//')" >"$gh/runs.json"; }
+cut_job() { printf '{"jobs":[{"id":%s,"name":"%s","conclusion":"%s"}]}\n' "$2" "${4:-build seed (Linux)}" "$3" >"$gh/jobs-$1.json"; }
+cut_control() { printf '{"jobs":[{"id":%s,"name":"build seed (Linux)","conclusion":"success"},{"id":99,"name":"rust test results, seeded against cold","conclusion":"%s"}]}\n' "$2" "$3" >"$gh/jobs-$1.json"; }
+cut_log() { printf '2026-11-26T09:00:00.0000000Z GATESEED seed build exit=0 in 900 s\n2026-11-26T09:20:00.0000000Z GATESEED seed sha256=%s bytes=42 packed in 60 s, disk 10 KiB, repository 2 KiB\n' "$2" >"$gh/log-$1.txt"; }
+cut_artifact() { printf '{"artifacts":[{"id":9,"name":"%s","expired":%s}]}\n' "${3:-sc-seed-linux}" "$2" >"$gh/artifacts-$1.json"; }
+# G1, G2: the seed this run's own seed job built, taken and refused. G2 is the
+# planted mismatch: the bytes are not what the seed job published, so the job
+# builds cold, says so, and passes.
+SEED_MODE=build SEED_SHA256=archive NOT_MSG='::error|::warning' srun G1-build-seeded 0 '^GATESEED path=seeded reason=this-run-100 run=100 disk=[0-9]+ KiB' 'seed_archive "$archive"'
+SEED_MODE=build SEED_SHA256=archive NOT_MSG='::error' srun G1b-build-seeded-points-bazel-at-it 0 '^rc: common --disk_cache=.*/cache/disk$' 'seed_archive "$archive"'
+SEED_MODE=build SEED_SHA256=archive NOT_MSG='::error' srun G1c-build-seeded-unpacks-it 0 '^seed files: \./disk/ac/1 \./repo/2 $' 'seed_archive "$archive"'
+SEED_MODE=build SEED_SHA256=archive NOT_MSG='::error' srun G1d-build-scripts-outside-the-sandbox 0 '^rc: build --strategy=CargoBuildScriptRun=local$' 'seed_archive "$archive"'
+SEED_MODE=build SEED_SHA256=0000000000000000000000000000000000000000000000000000000000000000 NOT_MSG='::error|disk_cache' srun G2-build-sha256-mismatch-is-cold 0 '^GATESEED path=cold reason=sha256-mismatch' 'seed_archive "$archive"'
+SEED_MODE=build SEED_SHA256=0000000000000000000000000000000000000000000000000000000000000000 NOT_MSG='::error' srun G2b-mismatch-says-both-sums 0 '::warning title=Gate seed::the seed of run 100 has sha256 [0-9a-f]{64}, and its seed job gives 0{64}' 'seed_archive "$archive"'
+# Every path still runs every test.
+SEED_MODE=build SEED_SHA256=archive NOT_MSG='::error' srun G3-seeded-runs-every-test 0 '^rc: test --cache_test_results=no$' 'seed_archive "$archive"'
+NOT_MSG='::error|disk_cache' srun G4-off-is-cold 0 '^GATESEED path=cold reason=off run=none' ':'
+NOT_MSG='::error' srun G4b-cold-runs-every-test 0 '^rc: test --cache_test_results=no$' ':'
+# The cold path runs build scripts where the seed ran them, so that a cold run
+# and a seeded run of one commit differ in the cache and in nothing else.
+NOT_MSG='::error' srun G4c-cold-runs-build-scripts-where-the-seed-did 0 '^rc: build --strategy=CargoBuildScriptRun=local$' ':'
+# A seed job that gave no sha256 (it failed before packing), and a download
+# that did not land: cold, by name.
+SEED_MODE=build NOT_MSG='::error|disk_cache' srun G5-build-without-a-sha256-is-cold 0 '^GATESEED path=cold reason=no-seed-sha256' 'seed_archive "$archive"'
+SEED_MODE=build SEED_SHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef NOT_MSG='::error|disk_cache' srun G6-no-archive-is-cold 0 '^GATESEED path=cold reason=no-archive' ':'
+# The auto search: the newest cut run whose seed job passed, printed a sha256
+# and still has its artifact. G7's newest run has no seed job, so the one
+# before it is taken.
+SEED_MODE=auto SEED_SHA256='' NOT_MSG='::error|::warning' srun G7-auto-takes-the-newest-cut-seed 0 '^GATESEED path=seeded reason=cut-run-200 run=200' 'seed_archive "$archive"; cut_runs 300 200; cut_job 300 7 failure; cut_job 200 8 success; cut_log 8 "$(sha_of "$archive")"; cut_artifact 200 false; cut_artifact 300 false'
+SEED_MODE=auto NOT_MSG='::error' srun G7b-auto-says-which-run-it-skipped 0 '^GATESEED auto run 300: no \[build seed \(Linux\)\] job that passed$' 'seed_archive "$archive"; cut_runs 300 200; cut_job 300 7 failure; cut_job 200 8 success; cut_log 8 "$(sha_of "$archive")"; cut_artifact 200 false'
+SEED_MODE=auto NOT_MSG='::error|disk_cache' srun G8-auto-skips-an-expired-artifact 0 '^GATESEED path=cold reason=no-cut-seed' 'seed_archive "$archive"; cut_runs 200; cut_job 200 8 success; cut_log 8 "$(sha_of "$archive")"; cut_artifact 200 true'
+SEED_MODE=auto NOT_MSG='::error|disk_cache' srun G9-auto-skips-a-job-that-printed-no-sha256 0 'GATESEED auto run 200: job 8 printed no seed sha256' 'cut_runs 200; cut_job 200 8 success; : >"$gh/log-8.txt"; cut_artifact 200 false'
+# A seed whose bytes are what its job published, and that is not an archive:
+# the job builds cold rather than build on what it could not read.
+SEED_MODE=build SEED_SHA256=archive NOT_MSG='::error|disk_cache' srun G9b-an-archive-that-does-not-unpack-is-cold 0 '^GATESEED path=cold reason=unpack-failed' 'mkdir -p "$(dirname "$archive")"; printf "not an archive\n" >"$archive"'
+# A cut whose own cold control failed is a cut whose seed says nothing.
+SEED_MODE=auto NOT_MSG='::error|disk_cache' srun G9c-auto-skips-a-cut-whose-control-failed 0 'GATESEED auto run 200: its \[rust test results, seeded against cold\] job failed, so its seed is not read' 'seed_archive "$archive"; cut_runs 200; cut_job 200 8 success; cut_control 200 8 failure; cut_log 8 "$(sha_of "$archive")"; cut_artifact 200 false'
+SEED_MODE=auto NOT_MSG='::error|::warning' srun G9d-auto-takes-a-cut-whose-control-passed 0 '^GATESEED path=seeded reason=cut-run-200 run=200' 'seed_archive "$archive"; cut_runs 200; cut_job 200 8 success; cut_control 200 8 success; cut_log 8 "$(sha_of "$archive")"; cut_artifact 200 false'
+SEED_MODE=auto NOT_MSG='::error|disk_cache' srun G10-auto-with-no-cut-run-is-cold 0 '^GATESEED path=cold reason=no-cut-run' 'printf "{\"workflow_runs\":[]}\n" >"$gh/runs.json"'
+SEED_MODE=auto GH_STUB_FAIL=1 NOT_MSG='::error|disk_cache' srun G11-auto-search-failure-is-cold 0 '^GATESEED path=cold reason=run-search-failed' ':'
+SEED_MODE=auto GH_STUB_FAIL=1 NOT_MSG='::error|disk_cache' srun G11b-auto-search-failure-says-what-gh-said 0 '^GATESEED auto gh: gh: HTTP 403' ':'
+# A seed job of another operating system is not this job's seed.
+SEED_MODE=auto SEED_NAME=sc-seed-macos SEED_JOB='build seed (macOS)' NOT_MSG='::error|disk_cache' srun G12-auto-wants-its-own-seed-job 0 'GATESEED auto run 200: no \[build seed \(macOS\)\] job that passed' 'seed_archive "$archive"; cut_runs 200; cut_job 200 8 success "build seed (Linux)"; cut_log 8 "$(sha_of "$archive")"; cut_artifact 200 false sc-seed-linux'
+SEED_MODE=warm NOT_MSG='::error|disk_cache' srun G13-a-mode-that-is-no-mode-is-cold 0 '^GATESEED path=cold reason=unknown-mode' ':'
+
+# --- the seeded run against the cold one: rust-test-results-compare.sh ------------
+# zrun <name> <want> <message regex> <cold results> <seeded results> [<flaky targets>]:
+# the compare job's script on two results files, each line written as
+# `<target>|<test>|<final>|<per invocation>`; `none` writes no file and `empty`
+# an empty one. The flaky targets are written as `flaky: ` lines of a
+# known-failure list.
+compare_sh="${RUST_TEST_COMPARE_SH:-$repo/.github/sami/rust-test-results-compare.sh}"
+zrun() {
+	local name="$1" want="$2" msg="$3" w out rc side body
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/compare.XXXXXX")"
+	mkdir -p "$w/cold" "$w/seeded"
+	for side in cold seeded; do
+		body="$4"
+		[ "$side" = cold ] || body="$5"
+		case "$body" in
+		none) ;;
+		empty) : >"$w/$side/results.tsv" ;;
+		*) printf '%s\n' "$body" | tr '|' '\t' >"$w/$side/results.tsv" ;;
+		esac
+	done
+	{
+		echo '# known failures'
+		echo
+		[ -z "${6:-}" ] || printf '%s\n' "$6" | while read -r t n; do printf '%s %s  flaky: a race\n' "$t" "$n"; done
+	} >"$w/known-failures.txt"
+	out="$(bash --noprofile --norc "$compare_sh" "$w/cold" "$w/seeded" "$w/known-failures.txt" 2>&1)"
+	rc=$?
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+ZA="//crates/pi-diff:pi-diff_test|a::one|ok|main=ok
+//crates/pi-diff:pi-diff_test|a::two|ignored|main=ignored
+//crates/pi-builtins:pi-builtins_test|x::k1|failed|main=failed"
+NOT_MSG='::error' zrun Z1-the-same-results-pass 0 '^The seeded run.s results are the cold run.s, test by test\.$' "$ZA" "$ZA"
+NOT_MSG='::error' zrun Z1b-the-counts-are-named 0 '^Per-test results: 3 tests cold, 3 seeded, 3 in both; targets listed flaky: 0$' "$ZA" "$ZA"
+zrun Z2-a-status-that-differs-fails 1 'pi-diff_test a::one is ok in the cold run and failed in the seeded run' "$ZA" "//crates/pi-diff:pi-diff_test|a::one|failed|main=failed
+//crates/pi-diff:pi-diff_test|a::two|ignored|main=ignored
+//crates/pi-builtins:pi-builtins_test|x::k1|failed|main=failed"
+zrun Z3-a-test-only-the-seeded-run-ran-fails 1 'pi-diff_test a::three ran in the seeded run and in no invocation of the cold run' "$ZA" "$ZA
+//crates/pi-diff:pi-diff_test|a::three|ok|main=ok"
+zrun Z4-a-test-only-the-cold-run-ran-fails 1 'pi-diff_test a::three ran in the cold run and in no invocation of the seeded run' "$ZA
+//crates/pi-diff:pi-diff_test|a::three|ok|main=ok" "$ZA"
+# The attempts of a test whose target is listed flaky may differ; any other
+# test's may not.
+NOT_MSG='::error' zrun Z5-a-flaky-target-is-compared-by-its-final-status 0 'The seeded run.s results are the cold run.s' "//crates/pi-diff:pi-diff_test|a::one|ok|main=failed,main=ok" "//crates/pi-diff:pi-diff_test|a::one|ok|main=ok" "//crates/pi-diff:pi-diff_test a::one"
+zrun Z6-attempts-that-differ-elsewhere-fail 1 'pi-diff_test a::one is ok in both runs, and ran \[main=failed,main=ok\] cold and \[main=ok\] seeded' "//crates/pi-diff:pi-diff_test|a::one|ok|main=failed,main=ok" "//crates/pi-diff:pi-diff_test|a::one|ok|main=ok"
+zrun Z7-no-results-file-is-unknown 1 'UNKNOWN: .*/seeded/results.tsv is not there' "$ZA" none
+zrun Z8-an-empty-results-file-is-unknown 1 'UNKNOWN: .*/cold/results.tsv is empty' empty "$ZA"
+zrun Z9-a-line-that-is-no-result-is-unknown 1 'UNKNOWN: .*cold/results.tsv has a line that is not' "//crates/pi-diff:pi-diff_test|a::one|ok" "$ZA"
+zrun Z10-a-final-status-that-is-no-status-is-unknown 1 'UNKNOWN: .*cold/results.tsv has a line that is not' "//crates/pi-diff:pi-diff_test|a::one|flaky|main=ok" "$ZA"
+zrun Z11-a-test-named-twice-is-unknown 1 'UNKNOWN: .*seeded/results.tsv names a test twice' "$ZA" "$ZA
+//crates/pi-diff:pi-diff_test|a::one|ok|main=ok"
+zrun Z12-two-files-with-no-test-in-common-are-unknown 1 'UNKNOWN: no test of the cold run is a test of the seeded run' "//crates/pi-diff:pi-diff_test|a::one|ok|main=ok" "//crates/pi-diff:pi-diff_test|b::one|ok|main=ok"
+
+# --- the build seed's writer: gate-seed.sh build ----------------------------------
+# brun <name> <want> <message regex> <bazel exit code> [<body>]: the seed job's
+# step, with a bazelisk stub that checks what the seed must pass it, writes one
+# action into the disk cache and exits with that code. A case's output holds the
+# step's lines, what it wrote to the step's outputs, and the archive it left.
+brun() {
+	local name="$1" want="$2" msg="$3" code="$4" body="${5:-}" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/seedbuild.XXXXXX")"
+	mkdir -p "$w/bin" "$w/temp"
+	local rcf="$w/bazel.rc" archive="$w/out/sc-seed.tar.zst" dir="$w/cache"
+	: >"$rcf"
+	cat >"$w/bin/bazelisk" <<EOF
+#!/usr/bin/env bash
+# The harness's bazelisk for the seed's writer.
+set -u
+args=("\$@")
+[ "\${args[0]#--bazelrc=}" != "\${args[0]}" ] || { echo "stub: bazelisk without --bazelrc" >&2; exit 2; }
+[ "\${args[1]}" = build ] || { echo "stub: bazelisk \${args[1]}, not build" >&2; exit 2; }
+case " \${args[*]} " in *" --keep_going "*) ;; *) echo "stub: the seed's build lacks --keep_going" >&2; exit 2 ;; esac
+case " \${args[*]} " in *" //crates/... "*) ;; *) echo "stub: the seed's build takes no pattern (\${args[*]})" >&2; exit 2 ;; esac
+rcf="\${args[0]#--bazelrc=}"
+grep -qF -- "--disk_cache=$dir/disk" "\$rcf" || { echo "stub: the fragment points at no disk cache" >&2; exit 2; }
+grep -qF -- "--repository_cache=$dir/repo" "\$rcf" || { echo "stub: the fragment points at no repository cache" >&2; exit 2; }
+grep -qF -- "--strategy=CargoBuildScriptRun=local" "\$rcf" || { echo "stub: the seed runs build scripts in the sandbox" >&2; exit 2; }
+mkdir -p "$dir/disk/ac" "$dir/repo"
+echo "an action's output" >"$dir/disk/ac/1"
+exit $code
+EOF
+	chmod +x "$w/bin/bazelisk"
+	[ -z "$body" ] || eval "$body"
+	out="$(cd "$w" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" GITHUB_OUTPUT="$w/build.out" RUNNER_TEMP="$w/temp" \
+		SEED_DIR="$dir" SEED_ARCHIVE="$archive" OMP_BAZEL_RC="$rcf" \
+		bash --noprofile --norc "$seed_sh" build //crates/... 2>&1)"
+	rc=$?
+	out+=$'\n'"step outputs: $(tr '\n' ' ' <"$w/build.out" 2>/dev/null)"
+	if [ -f "$archive" ]; then
+		# The number the step published must be the archive's own, in its log and
+		# in its output, not a number of the right shape: every reader checks the
+		# bytes it downloads against it.
+		local real said logged
+		real="$(sha_of "$archive")"
+		said="$(awk -F= '$1 == "sha256" { print $2 }' "$w/build.out" 2>/dev/null)"
+		logged="$(printf '%s\n' "$out" | sed -n 's/.*GATESEED seed sha256=\([0-9a-f]*\) .*/\1/p' | tail -n 1)"
+		if [ "$real" = "$said" ] && [ "$real" = "$logged" ]; then
+			out+=$'\n'"published-matches: yes (sha256 $real)"
+		else
+			out+=$'\n'"published-matches: no (the archive is $real, the step published [$said] and logged [$logged])"
+		fi
+		out+=$'\n'"archive: unpacks [$(zstd -d -q -c "$archive" | tar -tf - | LC_ALL=C sort | tr '\n' ' ')]"
+	else
+		out+=$'\n'"archive: none"
+		out+=$'\n'"published-matches: no archive"
+	fi
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+# The writer packs what the build left and publishes that archive's own sha256,
+# which every reader checks the bytes it downloads against.
+NOT_MSG='::error|::warning' brun G14-the-writer-publishes-the-archives-sha256 0 '^GATESEED seed sha256=([0-9a-f]{64}) bytes=[0-9]+ packed in [0-9]+ s, disk [0-9]+ KiB, repository [0-9]+ KiB$' 0
+NOT_MSG='::error|::warning' brun G14b-the-sha256-it-publishes-is-the-archives 0 '^published-matches: yes \(sha256 [0-9a-f]{64}\)$' 0
+NOT_MSG='::error|::warning' brun G14c-the-writer-packs-both-caches 0 '^archive: unpacks \[disk/ disk/ac/ disk/ac/1 repo/ \]$' 0
+# A target that did not build leaves a seed of what did, with a warning; bazel
+# itself failing leaves no seed at all.
+brun G15-a-target-that-did-not-build-still-seeds 0 '::warning title=Gate seed::a target did not build \(bazel exited 1\)' 1
+brun G16-bazel-failing-publishes-no-seed 37 '::error title=Gate seed::bazel build exited 37' 37
+NOT_MSG='sha256=' brun G16b-no-archive-when-bazel-failed 37 '^archive: none$' 37
+
+# --- the build seed is the gate's, and it is no cache -----------------------------
+# seed_lint <sami-build.yml> <sami-checks.yml>: the seed belongs to the gate's
+# jobs, and it is an artifact, never a GitHub Actions cache entry.
+#   - No job of sami-build.yml names it: release_binary, attest, publish and
+#     release_cache_prune build and publish the release, and none of them may
+#     read bytes a gate run produced. A comment may say the word; a line that
+#     is not a comment may not.
+#   - sami-checks.yml keeps the workflow-level cache-mode: none, no job of it
+#     sets another and no job has an actions/cache step, so neither a seed job
+#     nor a gate job holds a cache token; and each call of sami-rust-test.yml
+#     passes cache-mode: none on, since a called workflow takes the caller's.
+#   - Each seed artifact is kept 3 days: a seed that outlived its cut is bytes
+#     nobody would check against a live seed job's log.
+seed_lint() {
+	local build="$1" checks="$2" rc=0 names jobs bad job modes steps seeds n calls="" dup
+	names="$(awk '!/^[[:space:]]*#/ && (/sc-seed/ || /gate-seed/ || /GATESEED/ || /seed-sha256/ || /SEED_/) { print FNR ": " $0 }' "$build")"
+	if [ -n "$names" ]; then
+		echo "sami-build.yml names the gate's build seed, which no job that builds or publishes the release may read: $(printf '%s\n' "$names" | awk '{ printf "%s[%s]", (NR > 1 ? " " : ""), $0 }')"
+		rc=1
+	else
+		echo "sami-build.yml: no line outside a comment names the gate's build seed"
+	fi
+	if ! grep -qxE 'cache-mode: *none' "$checks"; then
+		echo "$checks has no workflow-level cache-mode: none"
+		rc=1
+	fi
+	jobs="$(awk '/^jobs:$/ { on = 1; next } on && /^[^ #]/ { exit } on && /^  [A-Za-z_][A-Za-z0-9_-]*:$/ { sub(/^  /, ""); sub(/:$/, ""); print }' "$checks")"
+	bad="$(awk '/^jobs:$/ { on = 1; next } on && /^[^ #]/ { exit } on && /^  [^ #]/ && !/^  [A-Za-z_][A-Za-z0-9_-]*:$/' "$checks")"
+	if [ -n "$bad" ]; then
+		echo "UNKNOWN: $checks has a job line this lint cannot read: $bad"
+		return 1
+	fi
+	for job in seed-linux seed-macos rust-test rust-test-macos rust-test-cold; do
+		printf '%s\n' "$jobs" | grep -qxF "$job" || { echo "UNKNOWN: $checks has no $job job"; return 1; }
+	done
+	for job in $jobs; do
+		awk -v j="  $job:" '$0 == j { on = 1; next } on && (/^  [A-Za-z_][A-Za-z0-9_-]*:$/ || /^[^ #]/) { exit } on' "$checks" >"$scratch/seed-job.yml"
+		modes="$(grep -vE '^ *#' "$scratch/seed-job.yml" | grep -F 'cache-mode' | grep -vxF '    cache-mode: none' || true)"
+		if [ -n "$modes" ]; then
+			echo "$job has a cache-mode line other than [    cache-mode: none]: $(printf '%s\n' "$modes" | awk '{ printf "%s[%s]", (NR > 1 ? " " : ""), $0 }')"
+			rc=1
+		fi
+		if grep -vE '^ *#' "$scratch/seed-job.yml" | grep -qE 'uses: *actions/cache'; then
+			echo "$job has an actions/cache step"
+			rc=1
+		fi
+		if grep -qF 'uses: ./.github/workflows/sami-rust-test.yml' "$scratch/seed-job.yml"; then
+			if ! grep -qxF '    cache-mode: none' "$scratch/seed-job.yml"; then
+				echo "$job calls the Rust gate's workflow without cache-mode: none, so its jobs would take this run's mode"
+				rc=1
+			fi
+			calls="$calls$(awk '/^      job: / { j = $2 } /^      control: / { c = $2 }
+				END { printf "%s/control=%s", (j == "" ? "none" : j), (c == "" ? "false" : c) }' "$scratch/seed-job.yml")"$'\n'
+		fi
+	done
+	steps="$(awk '/^      - / { if (s != "") print s; s = "" } { s = s $0 "\\n" } END { if (s != "") print s }' "$checks")"
+	seeds="$(printf '%s\n' "$steps" | grep -F 'name: sc-seed-' || true)"
+	n="$(printf '%s' "$seeds" | grep -c . || true)"
+	if [ "$n" != 2 ]; then
+		echo "UNKNOWN: $checks has $n steps naming a sc-seed- artifact, not the two seed uploads"
+		return 1
+	fi
+	# Each step is one line with its own lines joined by a literal \n, so the
+	# day count ends at that separator: `retention-days: 30` is not 3.
+	if printf '%s\n' "$seeds" | grep -vE 'retention-days: 3\\n' | grep -q .; then
+		echo "a seed artifact is not kept 3 days: $(printf '%s\n' "$seeds" | grep -vE 'retention-days: 3\\n' | sed 's/\\n/ /g' | awk '{ printf "%s[%s]", (NR > 1 ? " " : ""), $0 }')"
+		rc=1
+	fi
+	# Two calls of the Rust gate's workflow in one run upload the artifacts of the job they ask
+	# for, so each call's (job, control) pair must be its own: two calls with one pair make one
+	# upload fail, and leave the drift check reading whichever listing landed first.
+	dup="$(printf '%s' "$calls" | grep -v '^$' | LC_ALL=C sort | LC_ALL=C uniq -d || true)"
+	if [ -n "$dup" ]; then
+		echo "two jobs call the Rust gate's workflow with one job and control: $(printf '%s\n' "$dup" | tr '\n' ' '); their artifacts would share a name"
+		rc=1
+	fi
+	if [ "$rc" = 0 ]; then
+		echo "sami-checks.yml: cache-mode none, and no job sets another or has an actions/cache step; each call of the Rust gate passes none on; both seed artifacts are kept 3 days; its calls of the Rust gate are $(printf '%s' "$calls" | grep -v '^$' | tr '\n' ' ')"
+	fi
+	return "$rc"
+}
+# ylint <name> <want> <message regex> <sed for sami-build.yml> <sed for sami-checks.yml>
+ylint() {
+	local name="$1" want="$2" msg="$3" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/ylint.XXXXXX")"
+	sed -e "${4:-p;d}" "$repo/.github/workflows/sami-build.yml" >"$w/sami-build.yml"
+	sed -e "${5:-p;d}" "$repo/.github/workflows/sami-checks.yml" >"$w/sami-checks.yml"
+	out="$(seed_lint "$w/sami-build.yml" "$w/sami-checks.yml" 2>&1)"
+	rc=$?
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+NOT_MSG='UNKNOWN' ylint Y1-the-release-reads-no-seed 0 'sami-build.yml: no line outside a comment names the gate.s build seed'
+ylint Y2-release-binary-downloads-a-seed 1 'sami-build.yml names the gate.s build seed.*name: sc-seed-linux' 's|^      - name: Restore the release build cache$|      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093\n        with:\n          name: sc-seed-linux\n&|'
+ylint Y3-publish-downloads-a-seed 1 'sami-build.yml names the gate.s build seed.*pattern: sc-seed' 's|^          pattern: mise-\*$|          pattern: sc-seed-*|'
+NOT_MSG='UNKNOWN' ylint Y4-the-checks-run-holds-no-cache-token 0 'sami-checks.yml: cache-mode none, and no job sets another'
+ylint Y5-a-seed-job-with-a-cache-mode 1 'seed-linux has a cache-mode line other than \[    cache-mode: none\]: \[    cache-mode: read\]' '' 's/^  seed-linux:$/&\n    cache-mode: read/'
+ylint Y6-a-gate-call-without-cache-mode 1 'rust-test calls the Rust gate.s workflow without cache-mode: none' '' '/^  rust-test:$/,/^  rust-test-macos:$/{/^    cache-mode: none$/d;}'
+ylint Y7-the-checks-workflow-cache-mode 1 'has no workflow-level cache-mode: none' '' 's/^cache-mode: none$/cache-mode: read/'
+ylint Y8-a-seed-job-with-a-cache-step 1 'seed-macos has an actions/cache step' '' 's|^  seed-macos:$|&\n    steps:\n      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830|'
+ylint Y9-a-seed-artifact-kept-longer 1 'a seed artifact is not kept 3 days' '' '/^  seed-linux:$/,/^  seed-macos:$/s/^          retention-days: 3$/          retention-days: 30/'
+ylint Y10-a-seed-upload-renamed 1 'UNKNOWN: .*has 1 steps naming a sc-seed- artifact, not the two seed uploads' '' 's/^          name: sc-seed-macos$/          name: seed-macos/'
+# The harness runs on macOS too, whose sed reads `d}` as one word: the ; is for it.
+ylint Y11-two-gate-calls-with-one-job-and-control 1 'two jobs call the Rust gate.s workflow with one job and control: linux/control=false' '' '/^  rust-test-cold:$/,/^  rust-test-compare:$/{/^      control: true$/d;}'
+NOT_MSG='UNKNOWN' ylint Y12-the-calls-are-named 0 'its calls of the Rust gate are linux/control=false macos/control=false linux/control=true'
 
 echo "rust_test job scripts: $pass passed, $fail failed, $skip skipped"
 [ "$fail" = 0 ] && [ "$pass" -gt 0 ]

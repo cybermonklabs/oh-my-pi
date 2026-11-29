@@ -7,6 +7,7 @@
 
 mod pty_support;
 mod real_bash;
+mod zsh_oracle;
 
 use std::{
 	io::{BufRead, BufReader, Write},
@@ -436,13 +437,16 @@ fn deferred_redirections_read_the_descriptors_bash_gives_them() {
 }
 
 /// A redirection the child fails after its FIFO open (`> fifo` comes
-/// first): a dup of a closed fd (`3<&900`, `/dev/fd/900`, `3<&- 4<&3`) or a
-/// target that is no single word. bash's child opens the FIFO and then
-/// fails, so the FIFO's reader (`cat`, or the shell's own `exec 5<`) gets
-/// end of file, and the job's status is 1; it stops there, so no word of a
-/// redirection after it is expanded. The engine knows these are bad before
-/// the child exists; refused in the shell, the FIFO's open never happens,
-/// and its reader waits for ever. The message after `line N: ` is bash's
+/// first): a dup of a closed fd (`3<&900`, `/dev/fd/900`, `3<&- 4<&3`), a
+/// dup of no number (`3<&$y`) or a target that is no single word. bash's
+/// child opens the FIFO and then fails, so the FIFO's reader (`cat`, or the
+/// shell's own `exec 5<`) gets end of file, and the job's status is 1; it
+/// stops there, so no word of a redirection after it is expanded. The
+/// engine knows these are bad before the child exists; refused in the
+/// shell, the FIFO's open never happens, and its reader waits for ever; and
+/// refused in the shell with the child spawned anyway, the program runs
+/// without the failed redirection (status 0). A builtin's same redirections
+/// are the shell's own (controls). The message after `line N: ` is bash's
 /// (bash 3.2, macOS's `/bin/bash`, names no line, so `$0: ` goes too),
 /// but for `/dev/fd/900`: bash opens the path (`No such file or
 /// directory`), and the engine reads it as a dup of fd 900 (`Bad file
@@ -474,6 +478,26 @@ const FAILS: &[(&str, &str, &str)] = &[
 		"status 1\n$two: ambiguous redirect\n",
 	),
 	(
+		"3<&$y, a dup of no number",
+		r#"y=nofd; /bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3<&$y & cat "$D/fifo"; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		"status 1\nnofd: ambiguous redirect\n",
+	),
+	(
+		"a builtin's 3<&900 (a control)",
+		r#"echo ran > "$D/fifo" 2> "$D/err" 3<&900 & cat "$D/fifo"; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		"status 1\n900: Bad file descriptor\n",
+	),
+	(
+		"a builtin's 3<&$y (a control)",
+		r#"y=nofd; echo ran > "$D/fifo" 2> "$D/err" 3<&$y & cat "$D/fifo"; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		"status 1\nnofd: ambiguous redirect\n",
+	),
+	(
+		"a builtin's /dev/fd/900 (a control)",
+		r#"echo ran > "$D/fifo" 2> "$D/err" 3< /dev/fd/900 & cat "$D/fifo"; wait $!; echo "status $?"; [ -s "$D/err" ] && echo said"#,
+		"status 1\nsaid\n",
+	),
+	(
 		"a word after it, not expanded",
 		r#"unset x; /bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3<&900 4> "$D/${x:?a later word was expanded}" & cat "$D/fifo"; wait $!; echo "status $?""#,
 		"status 1\n",
@@ -502,6 +526,36 @@ fn a_redirection_the_child_fails_after_its_fifo_open_lets_the_reader_end() {
 			if let Err(e) = run_row_as(name, &shell, script, want) {
 				wrong.push(format!("{name} {row}: {e}"));
 			}
+		}
+	}
+	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// obash's own message for a redirection its deferred child fails is bash
+/// 5's, `$0: line N: ` and the reason, checked whole and for obash alone:
+/// [`FAILS`] drops a leading `$0: ` for bash 3.2 (macOS's `/bin/bash` names
+/// no line), so there a message without its line passes, and its `sed` takes
+/// away whatever comes before `line N: `, a wrong line number too.
+#[test]
+fn obash_names_the_shell_and_the_line_of_a_failed_deferred_redirection() {
+	let obash = pty_support::obash().to_owned();
+	let tail = r#" & cat "$D/fifo"; wait $!; sed -e "s#$D/##" "$D/err""#;
+	let mut wrong = Vec::new();
+	for (row, redirection, message) in [
+		("3<&900", "3<&900", "900: Bad file descriptor"),
+		("3<&- 4<&3", "3<&- 4<&3", "3: Bad file descriptor"),
+		("a target of two words", "3> $two", "$two: ambiguous redirect"),
+		("a missing file", r#"3< "$D/missing""#, "missing: No such file or directory"),
+	] {
+		let script =
+			format!(r#"two='a b'; /bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" {redirection}{tail}"#);
+		let want = format!("{obash}: line 1: {message}\n");
+		match run(&obash, &script) {
+			Ok(out) if String::from_utf8_lossy(&out.stdout) == want => {},
+			Ok(out) => {
+				wrong.push(format!("{row}: {:?}, want {want:?}", String::from_utf8_lossy(&out.stdout)));
+			},
+			Err(e) => wrong.push(format!("{row}: {e}")),
 		}
 	}
 	assert!(wrong.is_empty(), "{}", wrong.join("\n"));

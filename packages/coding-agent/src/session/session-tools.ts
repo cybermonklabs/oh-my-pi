@@ -118,7 +118,7 @@ import { plainTurnAbortReason } from "./exit-diagnostics";
 
 import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
-import type { SessionEntry } from "./session-entries";
+import type { HeldChangeBase, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
@@ -336,7 +336,7 @@ interface SessionToolsOptions {
 	 * compares its parent's (`AgentSession`'s `tanParent`).
 	 */
 	storedPromptOperatorDigest?: string;
-	skills?: Skill[];
+	skills?: readonly Skill[];
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
 	skillsReloadable?: boolean;
@@ -582,7 +582,7 @@ interface WithheldChange {
 	 * time the clock has not reached (a clock set back since, a record a clock running fast wrote) to the clock's.
 	 */
 	since: number;
-	/** A cut that rewrites every message, or a move to another transcript, ended the reason to withhold it. */
+	/** A move to another transcript ended the reason to withhold it, or a rebuild that failed is tried again. */
 	due: boolean;
 	/**
 	 * The branch view last found to record the change at {@link since} ({@link SYSTEM_PROMPT_HOLD_CUSTOM_TYPE}) and
@@ -1401,7 +1401,7 @@ export interface SessionToolsSnapshot {
 	readonly restoredPrompt: WithheldChangeState<RestoredPrompt> | undefined;
 	readonly standIn: BaseStandIn | undefined;
 	readonly heldSettingsRebuild: WithheldChangeState<HeldSettingsRebuild> | undefined;
-	readonly promptSkills: Skill[];
+	readonly promptSkills: readonly Skill[];
 	readonly spentHold: WithheldChangeState<WithheldChange> | undefined;
 	readonly sentDeclarations: SentDeclarations | undefined;
 	/**
@@ -1602,8 +1602,8 @@ export class SessionTools {
 	readonly #deviceOnlyWriteTransportAvailable: boolean;
 	#ensureGoalRegistered: SessionToolsOptions["ensureGoalRegistered"];
 	#reconcileSettingsGatedTools: SessionToolsOptions["reconcileSettingsGatedTools"];
-	#skills: Skill[];
-	#promptSkills: Skill[];
+	#skills: readonly Skill[];
+	#promptSkills: readonly Skill[];
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
 	#skillsReloadable: boolean;
@@ -1820,12 +1820,12 @@ export class SessionTools {
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
-	get skills(): Skill[] {
+	get skills(): readonly Skill[] {
 		return this.#skills;
 	}
 
 	/** Skills the system prompt renders; behind {@link skills} after {@link reloadSkills}. */
-	get promptSkills(): Skill[] {
+	get promptSkills(): readonly Skill[] {
 		return this.#promptSkills;
 	}
 
@@ -2488,6 +2488,9 @@ export class SessionTools {
 					}
 					// Preserve the exact arguments authorized by a selected or
 					// persisted ACP grant; inner handlers may mutate `args` in place.
+					// Copied as `structuredClone` copies (an in-process caller's `Date` stays one, so the copy
+					// still equals the call), as deep as a transcript line holds; a member it refuses (a
+					// function) is left out, as the comparison's own JSON reading of the call leaves it out.
 					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs: structuredCloneJSON(args) } : ctx) as never;
 					const command =
 						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)
@@ -3768,6 +3771,27 @@ export class SessionTools {
 	}
 
 	/**
+	 * While the base withholds a change of settings from the build that goes out with it ({@link withheldPromptBuild}
+	 * differs from the base), the base with each setting the change holds at the value the base was built with: a held
+	 * settings rebuild's, else a kept restored transcript prompt's. A session that parks stores it beside that build,
+	 * and a cold revive sends the base instead once each of those settings has that value again (a sync set the change
+	 * back while the session was parked). Undefined otherwise, and for a change of a credential, whose value is never
+	 * recorded. A copy.
+	 */
+	get withheldSettingsBase(): HeldChangeBase | undefined {
+		const build = this.withheldPromptBuild;
+		if (!build || sameItems(build, this.#baseSystemPrompt)) return undefined;
+		const held = this.#heldSettingsRebuild ?? this.#keptRestoredPrompt();
+		if (!held || held.before.size === 0) return undefined;
+		const settings: HeldChangeBase["settings"] = [];
+		for (const [setting, value] of held.before) {
+			if (setting.isCredential) return undefined;
+			settings.push(heldSettingRecord(setting, value));
+		}
+		return { systemPrompt: [...this.#baseSystemPrompt], settings };
+	}
+
+	/**
 	 * The tools the session has once the change its base withholds goes out: under a held settings rebuild that
 	 * reapplies the enabled set, the ones that rebuild enables, each at the top level (`active`) or under `xd://`
 	 * (`mounted`) as its apply places it ({@link #basePromptListed}); otherwise the session's own. `enabled` holds
@@ -3812,9 +3836,9 @@ export class SessionTools {
 
 	/**
 	 * Replaces the kept restored transcript prompt with this process's own build once keeping it buys nothing or the
-	 * change it withholds has waited long enough: `lapsed` (the prompt cache entry the cut rule reads has lapsed or
-	 * cannot be read, so no cached prefix is left to keep), a cut the cut rule admitted that rewrites every message
-	 * ({@link noteRewritingCutAdmitted}), a move to another transcript ({@link leaveRestoredTranscript}), or
+	 * change it withholds has waited long enough: `lapsed` (the prompt cache entry the next request reads has lapsed
+	 * or cannot be read, a compaction's included, so no cached prefix is left to keep), a move to another transcript
+	 * ({@link leaveRestoredTranscript}), or
 	 * {@link WITHHELD_CHANGE_MAX_AGE_MS} after the change. The rebuild renders the live settings, so a held settings
 	 * rebuild runs with it. A restored prompt whose held settings were all set back ({@link #restoredSettingsSetBack})
 	 * is its own build: the release keeps it as the base, and the change it withheld ends.
@@ -5197,8 +5221,8 @@ export class SessionTools {
 	 * settings that started a tool-set or skill-list step that moves what a request carries. The system prompt keeps
 	 * its bytes and each tool keeps the declaration the last request before the change sent ({@link #declaredAs}),
 	 * {@link takeSettingsNotice} tells the model what changed and when it goes out, and
-	 * {@link absorbHeldSettingsRebuild} runs the rebuild once it is due: at a cut the cut rule admits, once the prompt
-	 * cache entry lapses, or five minutes after the change, whichever comes first. A new hold is recorded on the branch
+	 * {@link absorbHeldSettingsRebuild} runs the rebuild once it is due: once the prompt cache entry lapses or cannot
+	 * be read (a compaction leaves it unreadable), or five minutes after the change, whichever comes first. A new hold is recorded on the branch
 	 * with its start, as on each branch a reply under it goes to ({@link recordReplyPrompt}), and so is each setting
 	 * it holds, so a resumed process that restores the bound prompt keeps the change waiting no longer and tells the
 	 * model of it ({@link #restoreTranscriptPrompt}). A hold on a restored transcript prompt holds the settings the
@@ -5675,17 +5699,6 @@ export class SessionTools {
 		if (this.#heldSettingsRebuild === held) this.#holdMoreSettings(held, movers);
 	}
 
-	/**
-	 * Records that the cut rule admitted a cut that rewrites every message after the system prompt and tools anyway:
-	 * the held settings rebuild and the kept restored transcript prompt, if any, are due, and stay due if a failed
-	 * rebuild restores them.
-	 */
-	noteRewritingCutAdmitted(): void {
-		if (this.#heldSettingsRebuild) this.#heldSettingsRebuild.due = true;
-		const restored = this.#keptRestoredPrompt();
-		if (restored) restored.due = true;
-	}
-
 	/** Whether the held settings rebuild runs now ({@link absorbHeldSettingsRebuild}). */
 	#heldSettingsRebuildDue(lapsed: boolean): boolean {
 		const held = this.#heldSettingsRebuild;
@@ -5693,9 +5706,9 @@ export class SessionTools {
 	}
 
 	/**
-	 * Runs the held settings rebuild once it is due ({@link withheldChangeDue}): the prompt cache entry the cut rule
-	 * reads has `lapsed` or the next request cannot read it, the cut rule admitted a cut under the hold that rewrites
-	 * every message, or the change is five minutes old, however warm the entry stayed. Runs it too when the prompt
+	 * Runs the held settings rebuild once it is due ({@link withheldChangeDue}): the prompt cache entry the next
+	 * request reads has `lapsed` or cannot be read (a compaction under the hold leaves it unreadable), or the change
+	 * is five minutes old, however warm the entry stayed. Runs it too when the prompt
 	 * is no longer bound ({@link #holdSettingsRebuild}).
 	 */
 	absorbHeldSettingsRebuild(lapsed: boolean): Promise<void> {

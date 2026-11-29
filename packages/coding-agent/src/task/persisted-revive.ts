@@ -13,6 +13,7 @@ import {
 	resolveAgentAdvisorRolePattern,
 } from "../config/model-resolver";
 import { formatModelRoleAlias } from "../config/model-roles";
+import { lookup as lookupSetting, settingValuesEqual } from "../config/registry";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { KeptOverlayLayers, Settings } from "../config/settings";
 import type { EvalToolDescriptor } from "../eval/types";
@@ -46,30 +47,7 @@ import type { EventBus } from "../utils/event-bus";
 import { isCompletionProbeEnabled } from "./completion-probe";
 import { discoverAgents, getAgent } from "./discovery";
 import { definedEvalCustomTools, unavailableEvalCustomTool } from "./eval-tools";
-import {
-	buildSubagentSession,
-	captureSubagentSettings,
-	compactionThresholdSettings,
-	createSubagentSettings,
-	type ExplicitBuildModel,
-	type LegacyBuildModel,
-	liveEffortCeiling,
-	perCallModelAssertion,
-	RevivedModels,
-	reopenParkedSubagent,
-	restoreSubagentSettings,
-	SUBAGENT_OVERLAY_SETTINGS,
-	type SubagentBuildInput,
-	type SubagentLegacyRevive,
-	type SubagentLiveInputs,
-	type SubagentLivePolicy,
-	type SubagentOverlayOverrides,
-	type SubagentSpawnerLiveInputs,
-	softRequestBudgetFor,
-	spawnerLiveInputs,
-	subagentRetryFallbackRole,
-	switchedOrHeldModel,
-} from "./executor";
+import { softRequestBudgetFor, subagentRetryFallbackRole } from "./executor";
 import {
 	assertPerCallModelApproved,
 	PerCallModelError,
@@ -92,6 +70,27 @@ import {
 	spawnSpecSettings,
 } from "./spawn-spec";
 import { subagentLiveInputs, subagentSpawnerPolicy } from "./structured-subagent";
+import { RevivedModels, reopenParkedSubagent, type SubagentLegacyRevive, switchedOrHeldModel } from "./subagent-revive";
+import {
+	buildSubagentSession,
+	type ExplicitBuildModel,
+	type LegacyBuildModel,
+	liveEffortCeiling,
+	perCallModelAssertion,
+	type SubagentBuildInput,
+	type SubagentLiveInputs,
+	type SubagentLivePolicy,
+	type SubagentSpawnerLiveInputs,
+	spawnerLiveInputs,
+} from "./subagent-session-options";
+import {
+	captureSubagentSettings,
+	compactionThresholdSettings,
+	createSubagentSettings,
+	restoreSubagentSettings,
+	SUBAGENT_OVERLAY_SETTINGS,
+	type SubagentOverlayOverrides,
+} from "./subagent-settings";
 import type { AgentDefinition } from "./types";
 
 /** Custom type of the message that names a revived subagent's unavailable custom tools to its model. */
@@ -313,10 +312,29 @@ export function persistedAgentDefinition(displayName: string, init: PersistedSes
 }
 
 /**
+ * The prompt a cold revive sends as its fixed prompt: the newest `session_init` prompt, or, when the session parked
+ * holding a settings change that a sync has set back since, the base that change was withheld from
+ * ({@link PersistedSessionInit.heldChangeBase}). Each setting the change held then reads, under `settings`, the value
+ * that base was built with, so the stored build would list tools and agents the revived session's settings no
+ * longer give, on every request it makes. A setting this process does not know, or a credential, keeps the build.
+ */
+export function revivedSystemPrompt(init: PersistedSessionInit, settings: Settings): string[] {
+	const held = init.heldChangeBase;
+	if (!held || held.settings.length === 0) return init.systemPrompt;
+	for (const record of held.settings) {
+		const setting = lookupSetting(record.id);
+		if (!setting || setting.isCredential || !settingValuesEqual(record.value, setting.get(settings))) {
+			return init.systemPrompt;
+		}
+	}
+	return held.systemPrompt;
+}
+
+/**
  * Build the factory the {@link AgentLifecycleManager} uses to cold-revive a
  * `parked` subagent ref restored from disk (Agent Hub scan, collab mirror, or a
  * resumed process). Such a ref carries a sessionFile but no in-memory adoption —
- * the executor's live reviver closure died with the process/turn that spawned
+ * the executor's warm revive state died with the process/turn that spawned
  * it — so `ensureLive` (IRC sends, hub focus) would otherwise refuse it.
  *
  * Each revive builds the subagent through {@link buildSubagentSession} from the spawn spec
@@ -503,6 +521,7 @@ export async function prepareColdRevive(
 			ceiling: liveEffortCeiling(parts.thinking?.thinkingLevelCeiling, settingsParent),
 			// The model of the parent's live session; the root's where the parent ref holds no session.
 			fallback: parentSession?.model ?? root.model,
+			held: parts.model.exclusiveRetryFallbackRole !== undefined,
 		});
 	}
 	let prewalkTarget: Model | undefined;
@@ -900,7 +919,8 @@ function retryFallbackChain(
  * it, after its discovery ran; else the first model of the subagent's retry-fallback chain that the live
  * retry walk would switch to (its provider enabled and credentialed, within the effort ceiling); else
  * `fallback`, the live parent's (or the root's) model. Each move is logged with the spawn's own message for
- * a model the registry does not know.
+ * a model the registry does not know. A named model held to its own list (`held`) takes no `fallback`: the
+ * revive is refused where neither it nor a model of its chain can serve.
  */
 async function chooseColdReviveModel(args: {
 	id: string;
@@ -912,6 +932,8 @@ async function chooseColdReviveModel(args: {
 	modelRegistry: ModelRegistry;
 	ceiling: Effort | undefined;
 	fallback: Model | undefined;
+	/** The spawn held its named model to its own list (`task.namedModelFallback` off). */
+	held: boolean;
 }): Promise<ExplicitBuildModel> {
 	const { id, identity, level, modelRegistry, ceiling } = args;
 	// A spawn that started on no model left it to the session, as the warm revive does.
@@ -930,6 +952,11 @@ async function chooseColdReviveModel(args: {
 		moved(model);
 		const thinkingLevel = retryFallbackThinkingLevel(model, candidate.thinkingLevel ?? level, ceiling);
 		return { kind: "model", model, thinkingLevel };
+	}
+	if (args.held) {
+		throw new Error(
+			`Cannot revive subagent "${id}": its named model ${identity} is no longer available, nor is any later model of its list, and its spawn held it to that list (task.namedModelFallback: false). The agent was not revived.`,
+		);
 	}
 	moved(args.fallback);
 	return { kind: "model", model: args.fallback, thinkingLevel: level };
@@ -1111,6 +1138,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		prewalkTarget: prepared.prewalkTarget,
 		revive: {
 			heldInit: init,
+			// Chosen under the settings the build gives the revived subagent.
+			heldSystemPrompt: settings => revivedSystemPrompt(init, settings),
 			expectedAgentRef: expectedRef,
 			legacy,
 			agentActionsScope: { reviverFactory: spec.reviverFactory, idleTtlMs: spec.agentIdleTtlMs },
@@ -1272,6 +1301,13 @@ function coldReviveSpawnSpec(
 				? cfgTaskMaxEffort.get(settingsParent)
 				: undefined,
 		perCallModel: perCall,
+		// A named model held to its own list at spawn stays held: the spec's role, else the `subagent:<id>` role
+		// where the record's `retryFallback` is marked `exclusive`.
+		exclusiveRetryFallbackRole: parts.model
+			? parts.model.exclusiveRetryFallbackRole
+			: init.retryFallback?.exclusive
+				? subagentRetryFallbackRole(id)
+				: undefined,
 		prewalk: parts.prewalk,
 		// The constructor records it for the revived session; a record with no spec holds none.
 		startupFallback: parts.startupFallback,

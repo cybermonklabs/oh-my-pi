@@ -5,11 +5,13 @@ import binascii
 import json
 import os
 import queue
+import re
 import signal
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from json.decoder import WHITESPACE, scanstring
 from pathlib import Path
 from typing import Any, Callable, Generic, Mapping, Sequence, TypeVar, cast
 
@@ -27,8 +29,11 @@ from ._wire import (
     ReadyEvent,
     RpcAgentEvent,
     RpcNotification,
+    SessionEntries,
     SessionSettledEvent,
+    SessionTree,
     StreamingBehavior,
+    SubagentMessages,
     ThinkingLevel,
     TodoItem,
     TodoPhase,
@@ -43,9 +48,19 @@ from ._wire_runtime import (
     JsonValue,
     UnknownNotification,
     array,
+    decode_json_object,
     decode_str,
     expect_object,
     required,
+)
+from .entry_patches import (
+    RecordParents,
+    apply_entry_patches,
+    entries_past_records,
+    entry_patches_of,
+    is_entry_patch_record,
+    past_records,
+    tree_past_records,
 )
 from .host_tools import HostTool, HostToolContext
 from .host_uris import HostUri, HostUriContext, normalize_read_result
@@ -154,12 +169,122 @@ class _RpcFrameDecoder:
         self._pending = None
         try:
             decoded = b"".join(pending.chunks).decode("utf-8")
-            frame = json.loads(decoded)
+            frame = _loads_frame(decoded)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise RpcError("Failed to decode reassembled RPC frame") from exc
         if not isinstance(frame, dict):
             raise RpcError("RPC frame must be a JSON object")
         return cast(JsonObject, frame)
+
+
+_JSON_NUMBER = re.compile(r"(-?(?:0|[1-9][0-9]*))(\.[0-9]+)?([eE][-+]?[0-9]+)?")
+_JSON_CONSTANTS: tuple[tuple[str, object], ...] = (
+    ("true", True),
+    ("false", False),
+    ("null", None),
+    ("NaN", float("nan")),
+    ("Infinity", float("inf")),
+    ("-Infinity", float("-inf")),
+)
+
+
+def _loads_frame(text: str) -> object:
+    """`json.loads(text)`, also for a frame nested deeper than `json.loads` recurses.
+
+    `get_tree` nests each session entry two levels under its parent, so the
+    tree of a session longer than a few thousand entries runs `json.loads` out
+    of recursion; such a frame is parsed again by `_loads_deep`.
+    """
+    try:
+        return json.loads(text)
+    except RecursionError:
+        return _loads_deep(text)
+
+
+def _loads_deep(text: str) -> object:
+    """`json.loads(text)` with a stack of its own instead of recursion, for any depth."""
+    containers: list[list[object] | dict[str, object]] = []
+    # The key the next member of each open object takes, innermost last.
+    keys: list[str] = []
+    pos = _json_space(text, 0)
+    while True:
+        # A value starts at `pos`: open a container, or read a scalar whole.
+        value: object
+        char = text[pos : pos + 1]
+        if char == "{" or char == "[":
+            pos = _json_space(text, pos + 1)
+            if text[pos : pos + 1] == ("}" if char == "{" else "]"):
+                value = {} if char == "{" else []
+                pos += 1
+            elif char == "{":
+                containers.append({})
+                key, pos = _json_key(text, pos)
+                keys.append(key)
+                continue
+            else:
+                containers.append([])
+                continue
+        elif char == '"':
+            value, pos = scanstring(text, pos + 1, True)
+        else:
+            value, pos = _json_scalar(text, pos)
+        # `value` is whole: add it to the innermost container, closing each container it completes.
+        while containers:
+            container = containers[-1]
+            if isinstance(container, list):
+                container.append(value)
+            else:
+                container[keys[-1]] = value
+            pos = _json_space(text, pos)
+            char = text[pos : pos + 1]
+            if char == ",":
+                pos = _json_space(text, pos + 1)
+                if isinstance(container, dict):
+                    keys[-1], pos = _json_key(text, pos)
+                break
+            if char != ("]" if isinstance(container, list) else "}"):
+                raise json.JSONDecodeError("Expecting ',' delimiter", text, pos)
+            pos += 1
+            value = containers.pop()
+            if isinstance(value, dict):
+                keys.pop()
+        else:
+            pos = _json_space(text, pos)
+            if pos != len(text):
+                raise json.JSONDecodeError("Extra data", text, pos)
+            return value
+
+
+def _json_space(text: str, pos: int) -> int:
+    # `[ \t\n\r]*` always matches, as `json.decoder` relies on.
+    return WHITESPACE.match(text, pos).end()  # type: ignore[union-attr]
+
+
+def _json_key(text: str, pos: int) -> tuple[str, int]:
+    """The member name at `pos` and the position of its value, past the colon."""
+    if text[pos : pos + 1] != '"':
+        raise json.JSONDecodeError(
+            "Expecting property name enclosed in double quotes", text, pos
+        )
+    key, pos = scanstring(text, pos + 1, True)
+    pos = _json_space(text, pos)
+    if text[pos : pos + 1] != ":":
+        raise json.JSONDecodeError("Expecting ':' delimiter", text, pos)
+    return key, _json_space(text, pos + 1)
+
+
+def _json_scalar(text: str, pos: int) -> tuple[object, int]:
+    """The number or literal at `pos`, as `json.loads` reads it, and the position after it."""
+    match = _JSON_NUMBER.match(text, pos)
+    if match is not None:
+        integer, fraction, exponent = match.groups()
+        if fraction or exponent:
+            return float(integer + (fraction or "") + (exponent or "")), match.end()
+        return int(integer), match.end()
+    for literal, value in _JSON_CONSTANTS:
+        if text.startswith(literal, pos):
+            return value, pos + len(literal)
+    raise json.JSONDecodeError("Expecting value", text, pos)
 
 
 def _process_group_id(process: subprocess.Popen[Any]) -> int | None:
@@ -265,25 +390,13 @@ def _terminate_process_group(process: subprocess.Popen[Any], pgid: int | None) -
     return True
 
 
-def _clone_json_value(value: object) -> JsonValue:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return cast(JsonValue, value)
-    if isinstance(value, list):
-        return [_clone_json_value(item) for item in value]
-    if isinstance(value, dict):
-        cloned: JsonObject = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise RpcError("RPC payload objects must use string keys")
-            cloned[key] = _clone_json_value(item)
-        return cloned
-    raise RpcError("RPC payload must be JSON-serializable")
-
-
 def _clone_json_object(value: object) -> JsonObject:
     if not isinstance(value, dict):
         raise RpcError("RPC response payload must be an object")
-    return cast(JsonObject, _clone_json_value(value))
+    try:
+        return decode_json_object(value, "RPC payload")
+    except ValueError as exc:
+        raise RpcError(str(exc)) from exc
 
 
 class RpcError(RuntimeError):
@@ -452,6 +565,30 @@ class _PromptLifecycleCoordinator:
                 self.active_operation = None
 
 
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SubagentTranscriptRead(SubagentMessages):
+    """A `get_subagent_messages` reply as `RpcClient.get_subagent_messages` returns it.
+
+    Its `entry_patch` records are applied within the reply and not listed; an
+    entry whose parent is a record takes the record's parent, and `messages`
+    are the `message` objects of `entries`.
+    """
+
+    entry_patches: tuple[JsonObject, ...] = ()
+    """The patches of this reply's records that name an entry not in this reply
+    (one an earlier call returned), in file order, as `entry_patches_of` gives
+    them: `{"entryId", "entry"?, "message"?}`."""
+
+
+def _messages_of(entries: Sequence[JsonObject]) -> tuple[AgentMessage, ...]:
+    """The `message` objects of the `message` entries among `entries`."""
+    return tuple(
+        cast(AgentMessage, entry["message"])
+        for entry in entries
+        if entry.get("type") == "message" and isinstance(entry.get("message"), dict)
+    )
+
+
 class RpcClient(WireClient):
     """Process-backed RPC client.
 
@@ -578,6 +715,14 @@ class RpcClient(WireClient):
         self._protocol_error_listeners: list[ProtocolErrorListener] = []
         self._listener_error_listeners: list[ListenerErrorListener] = []
         self._host_tool_completed_listeners: list[HostToolCompletedListener] = []
+        # The `entry_patch` records `get_entries` read since its last read of
+        # the whole history, for the entries of later `since` reads; and, by
+        # session file, the records `get_subagent_messages` hid since its last
+        # read of that transcript from the start, for the entries of later
+        # reads.
+        self._entry_patch_lock = threading.Lock()
+        self._entry_record_parents: RecordParents = {}
+        self._subagent_record_parents: dict[str, RecordParents] = {}
 
     def __enter__(self) -> RpcClient:
         return self.start()
@@ -1039,6 +1184,110 @@ class RpcClient(WireClient):
             "messages",
             array(parse_agent_message),
             "get_messages",
+        )
+
+    def get_entries(self, since: str | None = None) -> SessionEntries:
+        """Read the append-history; with `since`, only entries strictly after that durable entry id.
+
+        The session's `entry_patch` records are not listed: an entry whose
+        parent is a record, and a `leaf_id` that names one, take the record's
+        parent, also for a record an earlier `since` read returned. The client
+        does not apply the records, and must not: the server serves its live
+        entries (`selectRpcEntries` in
+        `packages/coding-agent/src/modes/rpc/rpc-compat.ts` slices
+        `SessionManager.getEntries`), which already carry each record's
+        fields. `SessionManager.patchEntries` sets them before it appends the
+        record, and a load applies the records it reads (`SessionManager`'s
+        load calls `applyEntryPatches`). A record the server holds keeps its
+        fields after a later rewrite-only pass replaced them in the entry, for
+        example images a later pass dropped from an elided result: only the
+        line a full rewrite writes loses them (`withoutEntryPatches` in
+        `packages/coding-agent/src/session/entry-patches.ts`). Applying such a
+        record again would bring the replaced values back.
+        """
+        read = super().get_entries(since)
+        with self._entry_patch_lock:
+            parents = self._entry_record_parents
+            if since is None:
+                parents.clear()
+            entries = entries_past_records(read.entries, parents)
+            return SessionEntries(
+                entries=tuple(entries), leaf_id=past_records(read.leaf_id, parents)
+            )
+
+    def get_tree(self) -> SessionTree:
+        """Read the session tree.
+
+        The session's `entry_patch` records are not listed: the children of a
+        record node take its place among its parent's children, with the
+        record's parent as their entries' parent, and a `leaf_id` that names a
+        record names that parent. The client does not apply the records, and
+        must not, for the reason `get_entries` gives: the tree's entries are the
+        server's live entries (`SessionManager.getTree`), which already carry
+        each record's fields.
+        """
+        read = super().get_tree()
+        parents: RecordParents = {}
+        roots = tree_past_records(read.tree, parents)
+        return SessionTree(
+            tree=tuple(cast(JsonObject, root) for root in roots),
+            leaf_id=past_records(read.leaf_id, parents),
+        )
+
+    def get_subagent_messages(
+        self,
+        *,
+        subagent_id: str | None = None,
+        session_file: str | None = None,
+        from_byte: int | None = None,
+    ) -> SubagentTranscriptRead:
+        """Read a subagent transcript by id or registered session file (`subagent_id` wins).
+
+        Pass the last reply's `next_byte` as `from_byte` to read on. The server
+        reads the transcript file in windows. The `entry_patch` records of this
+        reply apply to its entries, as the server applies them, and are not
+        listed; an entry whose parent is a record takes the record's parent,
+        also for a record an earlier call returned from the same session file
+        since its last read from the start (`from_byte` 0, or `reset`). For
+        that the client keeps the id and parent of each record it hid, per
+        session file, and no entry. A patch that names an entry not in this
+        reply, one an earlier call returned, is listed in `entry_patches`, in
+        file order: a caller that holds the entries of earlier calls applies
+        each patch, in order, to the entry with its `entryId` when
+        `omp_rpc.entry_patches.entry_accepts_patch(entry, patch)` holds, with
+        `omp_rpc.entry_patches.set_patched_fields(entry, patch)`. That changes
+        the entry in place, and its `message`, the object earlier calls
+        returned in `messages`, with it.
+        """
+        read = super().get_subagent_messages(
+            subagent_id=subagent_id, session_file=session_file, from_byte=from_byte
+        )
+        ids = {
+            entry["id"]
+            for entry in read.entries
+            if entry.get("type") != "session" and isinstance(entry.get("id"), str)
+        }
+        patches = tuple(
+            patch
+            for entry in read.entries
+            if is_entry_patch_record(entry)
+            for patch in entry_patches_of(entry) or ()
+            if patch["entryId"] not in ids
+        )
+        apply_entry_patches(read.entries)
+        with self._entry_patch_lock:
+            if read.from_byte == 0 or read.reset:
+                self._subagent_record_parents.pop(read.session_file, None)
+            parents = self._subagent_record_parents.setdefault(read.session_file, {})
+            entries = tuple(entries_past_records(read.entries, parents))
+        return SubagentTranscriptRead(
+            session_file=read.session_file,
+            from_byte=read.from_byte,
+            next_byte=read.next_byte,
+            reset=read.reset,
+            entries=entries,
+            messages=_messages_of(entries),
+            entry_patches=patches,
         )
 
     def set_custom_tools(self, tools: Sequence[HostTool[Any, Any]]) -> tuple[str, ...]:
@@ -1943,7 +2192,7 @@ class RpcClient(WireClient):
                     continue
 
                 try:
-                    raw_payload = json.loads(stripped)
+                    raw_payload = _loads_frame(stripped)
                 except json.JSONDecodeError as exc:
                     snippet = stripped
                     if len(snippet) > 240:

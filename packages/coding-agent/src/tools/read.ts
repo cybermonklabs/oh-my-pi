@@ -1172,7 +1172,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			discard: (context: ToolSpeculationDiscardContext) => {
 				const execution = this.#speculativeReadExecutions.get(context.toolCall.id);
 				if (execution) execution.discarded = true;
-				this.#speculativeReads.delete(context.toolCall.id);
+				this.#releaseSpeculativeRead(context.toolCall.id);
 			},
 		},
 	};
@@ -1183,6 +1183,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 	>();
 
 	#speculativeReadExecutions = new Map<string, { discarded: boolean }>();
+
+	/**
+	 * Drop a staged speculative read and close its private store: its native snapshot (up to 4 MiB) sits behind a
+	 * small JS wrapper that never pressures a collection into freeing it.
+	 */
+	#releaseSpeculativeRead(toolCallId: string): void {
+		const staged = this.#speculativeReads.get(toolCallId);
+		this.#speculativeReads.delete(toolCallId);
+		staged?.store.close();
+	}
 
 	constructor(
 		private readonly session: ToolSession,
@@ -1209,6 +1219,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 		const absolutePath = target.resolved;
 		let snapshotDigest: string | undefined;
+		let store: EditStore | undefined;
+		// Set once a commit or a discard owns the private store; until then this execution closes it.
+		let staged = false;
 		try {
 			const speculativeSession = Object.create(this.session) as ToolSession;
 			Object.defineProperty(speculativeSession, "editStore", {
@@ -1225,7 +1238,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				value: () => undefined,
 				configurable: true,
 			});
-			const store = getEditStore(speculativeSession);
+			store = getEditStore(speculativeSession);
 			const speculativeTool = new ReadTool(speculativeSession);
 			// Open the authorized resolved target: between validation above and
 			// the open below the lexical symlink could be retargeted (including
@@ -1249,15 +1262,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				path.resolve(this.session.cwd, requestedPath),
 			);
 			const snapshotHash = store.headHash(absolutePath);
+			if (!snapshotDigest) throw new Error("Speculative read did not consume one stable buffered snapshot");
 			if (!signal.aborted && !execution.discarded && snapshotHash) {
+				this.#releaseSpeculativeRead(context.toolCall.id);
 				this.#speculativeReads.set(context.toolCall.id, {
 					store,
 					snapshotHash,
 					absolutePath,
 					path: (context.args as ReadParams).path,
 				});
+				staged = true;
 			}
-			if (!snapshotDigest) throw new Error("Speculative read did not consume one stable buffered snapshot");
 			return {
 				kind: "result",
 				result,
@@ -1269,6 +1284,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				} satisfies LocalReadSpeculationEvidence,
 			};
 		} finally {
+			// Failed, aborted, discarded while running, or nothing to stage: no commit or discard will close it.
+			if (!staged) store?.close();
 			if (this.#speculativeReadExecutions.get(context.toolCall.id) === execution) {
 				this.#speculativeReadExecutions.delete(context.toolCall.id);
 			}
@@ -1293,7 +1310,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			appendRepeatReadHint(this.session, staged?.path ?? (context.args as ReadParams).path, result);
 			return await postProcessToolResult(result, this.name, this.session as unknown as AgentToolContext);
 		} finally {
-			this.#speculativeReads.delete(context.toolCall.id);
+			// The snapshot was copied into the session's store above: the private copy is dead weight.
+			this.#releaseSpeculativeRead(context.toolCall.id);
 		}
 	}
 
