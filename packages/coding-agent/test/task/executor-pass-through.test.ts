@@ -26,6 +26,14 @@ import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import * as labelModule from "@oh-my-pi/pi-coding-agent/task/label";
+import {
+	type SubagentLifecyclePayload,
+	type SubagentProgressPayload,
+	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+	TASK_SUBAGENT_PROGRESS_CHANNEL,
+} from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createSessionDefaults } from "../helpers/session-defaults";
@@ -915,4 +923,191 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 		expect(spy.mock.calls[0]?.[0]?.customTools).toEqual([kernelTool]);
 		expect(child.refreshed.at(-1)).not.toContain(toolOf("alpha"));
 	}, 20_000);
+});
+
+describe("runSubprocess spawn label", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	it("holds a label that resolves before the agent registers for the first progress frame after started", async () => {
+		// Regression: a label that resolves before the session registers the agent sends a progress frame ahead of
+		// the registration and `started`, for an agent no registry holds yet, so the TUI makes the agent's row and
+		// drops it at once.
+		const id = "label-before-session";
+		const label = vi.spyOn(labelModule, "generateTaskLabel").mockResolvedValue("Trace the stale cursor");
+		// The agent's registration and its frames, in the order each happened.
+		const sequence: string[] = [];
+		const registry = AgentRegistry.global();
+		const unsubscribe = registry.onChange(event => {
+			if (event.type === "registered" && event.ref.id === id) sequence.push("registered");
+		});
+		const eventBus = new EventBus();
+		eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
+			sequence.push(`lifecycle:${(data as SubagentLifecyclePayload).status}`);
+		});
+		eventBus.on(TASK_SUBAGENT_PROGRESS_CHANNEL, data => {
+			sequence.push(`progress:${(data as SubagentProgressPayload).progress.description ?? ""}`);
+		});
+		const session = yieldEmittingSession();
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			// The label resolves first; then the session registers the agent, as `createAgentSession` does.
+			await label.mock.results[0]?.value;
+			registry.register({ id, displayName: "task", kind: "sub", session: null, status: "running" });
+			return createSessionResult(session);
+		});
+
+		try {
+			const result = await runSubprocess({
+				...baseOptions,
+				id,
+				assignment: "Trace the stale cursor in the sync engine, then fix it.",
+				settings: Settings.isolated({ "advisor.enabled": false }),
+				eventBus,
+			});
+			expect(result.exitCode).toBe(0);
+		} finally {
+			unsubscribe();
+		}
+
+		expect(label).toHaveBeenCalledTimes(1);
+		// Nothing reaches the TUI before the agent registers, and no progress frame before `started`.
+		expect(sequence.slice(0, sequence.indexOf("registered") + 1)).toEqual(["registered"]);
+		const started = sequence.indexOf("lifecycle:started");
+		expect(started).toBeGreaterThan(0);
+		expect(sequence.slice(0, started).filter(entry => entry.startsWith("progress:"))).toEqual([]);
+		// The label rides the first progress frame after `started`.
+		expect(sequence.slice(started).find(entry => entry.startsWith("progress:"))).toBe(
+			"progress:Trace the stale cursor",
+		);
+	}, 15_000);
+});
+
+describe("runSubprocess run summary", () => {
+	/** The launches' artifacts directory: a run with one writes its output to `<dir>/<id>.md`. */
+	let artifactsDir: string;
+
+	beforeEach(() => {
+		artifactsDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-subagent-run-summary-"));
+	}, 10_000);
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		AgentRegistry.resetGlobalForTests();
+		removeSyncWithRetries(artifactsDir);
+	}, 10_000);
+
+	/**
+	 * A `createAgentSession` that claims the agent's id in the global registry as the SDK does before it builds the
+	 * session (a fresh spawn's `expectedAgentRef: null` takes only an id no generation holds), throwing the SDK's error
+	 * when the claim fails, then returns `session` without attaching it to the claimed ref.
+	 */
+	function claimingCreateAgentSession(
+		session: AgentSession,
+	): (options?: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult> {
+		return async (options = {}) => {
+			const registry = AgentRegistry.global();
+			const id = options.agentId ?? "";
+			const input = { id, displayName: "task", kind: "sub" as const, session: null, status: "running" as const };
+			const claimed =
+				options.expectedAgentRef === undefined
+					? registry.register(input)
+					: registry.registerIfAvailable(input, options.expectedAgentRef);
+			if (!claimed) throw new Error(`Agent "${id}" is already owned by another session generation.`);
+			return createSessionResult(session);
+		};
+	}
+
+	it("leaves the history of the generation that owns the id unchanged when the SDK refuses a same-id launch", async () => {
+		// Regression: a launch the SDK refuses, because another generation already owns its id, still writes its
+		// description, model role and usage onto that generation's record as the run ends.
+		const id = "same-id-owner";
+		const registry = AgentRegistry.global();
+		// An idle generation is no dead corpse: the SDK reclaims nothing and refuses the launch.
+		const owner = registry.register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			status: "idle",
+			history: {
+				description: "Index the repository",
+				outcome: "Indexed 412 symbols",
+				modelRole: "smol",
+				resolvedModel: "openai/gpt-5-mini",
+				resolvedModelIsFallback: false,
+				metrics: { tokens: 12_000, requests: 3, tools: 7, cost: 0.25, durationMs: 4_000 },
+			},
+		});
+		const before = structuredClone(owner.history);
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(claimingCreateAgentSession(yieldEmittingSession()));
+
+		const result = await runSubprocess({
+			...baseOptions,
+			id,
+			description: "Rewrite the parser",
+			modelRole: "slow",
+			settings: Settings.isolated({ "advisor.enabled": false }),
+		});
+
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain("already owned by another session generation");
+		expect(registry.get(id)).toBe(owner);
+		expect(owner.history).toEqual(before);
+	}, 15_000);
+
+	it("leaves the output path of the generation that owns the id unchanged when the SDK refuses a same-id launch", async () => {
+		// Regression: a launch the SDK refuses, because another generation already owns its id, still records the
+		// output file it wrote as that generation's `outputPath`, which the Agent Hub then shows as the owner's output.
+		const id = "same-id-output";
+		const registry = AgentRegistry.global();
+		const owner = registry.register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			status: "idle",
+			history: { description: "Index the repository", outputPath: path.join(os.tmpdir(), "owner", `${id}.md`) },
+		});
+		const before = structuredClone(owner.history);
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(claimingCreateAgentSession(yieldEmittingSession()));
+
+		const result = await runSubprocess({
+			...baseOptions,
+			id,
+			artifactsDir,
+			settings: Settings.isolated({ "advisor.enabled": false }),
+		});
+
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain("already owned by another session generation");
+		// The refused launch wrote an output file of its own, which the owner's record must not name.
+		expect(result.outputPath).toBe(path.join(artifactsDir, `${id}.md`));
+		expect(registry.get(id)).toBe(owner);
+		expect(owner.history).toEqual(before);
+	}, 15_000);
+
+	it("writes the run's summary and output path onto the generation its launch acquired", async () => {
+		// Regression: a launch that took its id leaves its own record no description, model role, usage or output path.
+		const id = "fresh-launch";
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(claimingCreateAgentSession(yieldEmittingSession()));
+
+		const result = await runSubprocess({
+			...baseOptions,
+			id,
+			description: "Rewrite the parser",
+			modelRole: "slow",
+			artifactsDir,
+			settings: Settings.isolated({ "advisor.enabled": false }),
+		});
+
+		expect(result.exitCode).toBe(0);
+		expect(AgentRegistry.global().get(id)?.history).toMatchObject({
+			description: "Rewrite the parser",
+			modelRole: "slow",
+			metrics: { requests: 0, tools: 0 },
+			outputPath: path.join(artifactsDir, `${id}.md`),
+		});
+	}, 15_000);
 });

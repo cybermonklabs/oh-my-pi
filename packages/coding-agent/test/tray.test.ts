@@ -299,6 +299,72 @@ describe("tray items", () => {
 		]);
 	});
 
+	it("keeps a finished background agent's card, from its record, after its row leaves at park until its result is delivered", () => {
+		// Regression: once a finished agent's observer row leaves at park, its card folds into the done card, which
+		// calls it delivered, before its job's result has reached its parent; a failed agent's card goes, and the tray
+		// turns quiet and hides the failure; or the tray keeps memory of the agent after its result is delivered.
+		const f = fixture();
+		const memory = new TrayMemory();
+		f.sessions.push(observed("Busy", "active"), observed("Scan", "completed"), observed("Lint", "failed"));
+		f.refs.push(ref("Busy", "running", 1), ref("Scan", "idle", 2), ref("Lint", "idle", 3));
+		f.agentJobs.set("Scan", job("Scan", { type: "task", agentId: "Scan", status: "completed" }));
+		f.agentJobs.set(
+			"Lint",
+			job("Lint", { type: "task", agentId: "Lint", status: "failed", errorText: "Lint crashed\nat lint.ts:1" }),
+		);
+		expect(cards(f, memory)).toEqual(["agent:Busy:running", "agent:Scan:done", "agent:Lint:failed"]);
+
+		// Both park: their rows leave, and their records keep what the rows showed.
+		const metrics = { tokens: 1_000, requests: 1, tools: 3, cost: 0.25, durationMs: 4_000 };
+		f.sessions.splice(1);
+		f.refs[1] = {
+			...ref("Scan", "parked", 2),
+			history: { description: "Scan the configs", outcome: "- 1. Done", metrics },
+		};
+		f.refs[2] = { ...ref("Lint", "parked", 3), history: { description: "Lint the sources", metrics } };
+		const parked = buildTrayItems(input(f), memory).items;
+		expect(parked.map(item => `${item.item}:${item.ref}:${item.status}`)).toEqual([
+			"agent:Busy:running",
+			"agent:Scan:done",
+			"agent:Lint:failed",
+		]);
+		// The record's last output line as it was stored, already plain text; its usage.
+		expect(parked[1]).toMatchObject({ text: "- 1. Done", tools: 3, duration: 4_000 });
+		expect(parked[2]).toMatchObject({ text: "Lint crashed", tools: 3, duration: 4_000 });
+
+		// Nothing else runs: the failed card keeps the tray in sight, and the done card names only what was delivered.
+		f.sessions.splice(0);
+		f.refs[0] = ref("Busy", "idle", 1);
+		expect(buildTrayItems(input(f), memory).quiet).toBe(false);
+		expect(cards(f, memory)).toEqual(["agent:Scan:done", "agent:Lint:failed", "done:done:done"]);
+
+		// Their results reach the parent: the cards go, and the tray remembers none of the agents' runs.
+		f.consumed.add("Scan");
+		f.consumed.add("Lint");
+		expect(buildTrayItems(input(f), memory).quiet).toBe(true);
+		expect([...memory.agents.keys()]).toEqual([]);
+	});
+
+	it("keeps a stopped background agent's card stopped after its row leaves at park, though its job failed", () => {
+		// Regression: a run its budget or runtime limit stopped ends `aborted`, so its card says stopped, while its
+		// job is `failed` (an aborted run fails its job); once its row leaves at park, the card reads the job and
+		// turns failed.
+		const f = fixture();
+		const memory = new TrayMemory();
+		f.sessions.push(observed("Busy", "active"), observed("Capped", "aborted"));
+		f.refs.push(ref("Busy", "running", 1), ref("Capped", "idle", 2));
+		f.agentJobs.set(
+			"Capped",
+			job("Capped", { type: "task", agentId: "Capped", status: "failed", errorText: "Request budget exceeded" }),
+		);
+		expect(cards(f, memory)).toEqual(["agent:Busy:running", "agent:Capped:stopped"]);
+
+		// It parks: its row leaves, and its record keeps what the row showed.
+		f.sessions.splice(1);
+		f.refs[1] = { ...ref("Capped", "parked", 2), history: { description: "Lint the sources" } };
+		expect(cards(f, memory)).toEqual(["agent:Busy:running", "agent:Capped:stopped"]);
+	});
+
 	it("reads an agent being revived to be viewed as still finished, and its dot as it ended", () => {
 		const f = fixture();
 		const memory = new TrayMemory();
@@ -599,6 +665,7 @@ describe("tray items", () => {
 					recentTools: [last],
 					streaming: writing,
 				}),
+				undefined,
 				60_000,
 			).tail,
 		).toEqual([
