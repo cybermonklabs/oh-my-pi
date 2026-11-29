@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `isImageBlock` in `types`: whether an unchecked value (persisted content, an app message field) is shaped as an image block, with an `image` type and string `data` ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Requests now switch to another account or a fallback model when a provider rejects them for insufficient credit ([#20403](https://github.com/can1357/oh-my-pi/pull/20403) by [@JamieJ5926](https://github.com/JamieJ5926)).

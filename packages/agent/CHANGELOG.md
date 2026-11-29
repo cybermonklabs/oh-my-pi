@@ -2,10 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `AgentOptions.imagePlaceholder` (read with `Agent.imagePlaceholderFor(model)`) and `TokenizerOptions.imagePlaceholder`: the text a request carries in place of each image, which the tokenizer then counts instead of the image's pixels ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+- Added `wrapFileMention(path, content)`, the `<file>` wrapper an `@file` mention sends for one file, so a host's converter and the tokenizer count the same text ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+- `prepareBranchEntries` takes the summary request's transcript (`BranchTranscript`) and keeps the newest entries whose transcript fits the budget ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Fixed OpenAI remote compaction failures when reusing conversation history containing images (V1 and V2 streaming) or results from an earlier compaction (V2 on OpenAI and Azure) ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria), [#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed Cursor counting tool results twice when sizing the next request, which could reduce the model’s output budget to its minimum ([#20510](https://github.com/can1357/oh-my-pi/issues/20510)).
+- Fixed branch summaries overrunning the summarizer's input on branches of many short turns, described images or saved call notices, and leaving out an answer whose unfinished reasoning the summary request drops ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the tokenizer charging a model for Anthropic server-tool calls and results (web search, tool search) that only Anthropic models on the producing provider are sent ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
