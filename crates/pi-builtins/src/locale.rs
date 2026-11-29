@@ -215,6 +215,17 @@ pub(crate) fn ctype_is_turkic(_host: &Host) -> bool {
 	false
 }
 
+/// Whether the shell's `LC_COLLATE` orders characters by code point: the C and
+/// POSIX locales, and C.UTF-8, which has the C locale's order. Every other
+/// locale orders them by a collation table, which decides where a range of a
+/// bracket expression runs.
+pub(crate) fn collation_is_codepoint(host: &Host) -> bool {
+	shell_locale(host, "LC_COLLATE").is_none_or(|name| {
+		let language = name.split(['.', '@']).next().unwrap_or(name);
+		language == "C" || language == "POSIX"
+	})
+}
+
 /// Whether a codeset libc named is UTF-8, in either of its spellings.
 #[cfg(unix)]
 fn is_utf8_charset(codeset: &str) -> bool {

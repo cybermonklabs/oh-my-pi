@@ -906,10 +906,20 @@ struct PatternReading {
 	/// asked only where `-i` runs in a UTF-8 locale: there the dotless `ı` is a
 	/// case of `I` alone, and `i` of `İ`.
 	turkic:      bool,
+	/// Whether the locale orders characters by code point (the C locale and
+	/// C.UTF-8) rather than by a collation table, which decides how a range
+	/// under `-i` reads.
+	codepoint:   bool,
 }
 
 impl PatternReading {
-	fn new(patterns: &[Vec<u8>], utf8: bool, ignore_case: bool, turkic: bool) -> Self {
+	fn new(
+		patterns: &[Vec<u8>],
+		utf8: bool,
+		ignore_case: bool,
+		turkic: bool,
+		codepoint: bool,
+	) -> Self {
 		let held = |base: u32| {
 			patterns.iter().any(|pattern| {
 				pattern.utf8_chunks().any(|chunk| {
@@ -923,7 +933,7 @@ impl PatternReading {
 		} else {
 			None
 		};
-		Self { utf8, stand_ins, ignore_case, turkic }
+		Self { utf8, stand_ins, ignore_case, turkic, codepoint }
 	}
 
 	/// `pattern` as the translators read it: outside a UTF-8 locale each byte
@@ -971,7 +981,7 @@ impl PatternReading {
 		if !self.utf8 {
 			return translated;
 		}
-		let folded = bre::case_as_glibc(translated, self.dotless_i(), false);
+		let folded = bre::case_as_glibc(translated, self.dotless_i(), false, self.codepoint);
 		bre::utf8_letter_classes(folded, self.ignore_case)
 	}
 
@@ -982,7 +992,9 @@ impl PatternReading {
 		if !self.utf8 {
 			return self.finish(translated.into_owned());
 		}
-		self.finish(bre::case_as_glibc(translated, self.dotless_i(), false).into_owned())
+		self.finish(
+			bre::case_as_glibc(translated, self.dotless_i(), false, self.codepoint).into_owned(),
+		)
 	}
 
 	/// `pattern`, in the `regex` crate's syntax, as the matcher of this locale
@@ -1119,7 +1131,11 @@ impl PatternReading {
 				if start.is_none() && end.is_none() {
 					if self.ignore_case {
 						let (span, chars) = (range.span, range.start.c..=range.end.c);
-						*item = with_counterparts(span, item.clone(), chars, self.turkic, true);
+						*item = if self.codepoint {
+							with_counterparts(span, item.clone(), chars, self.turkic, true)
+						} else {
+							with_folds(span, item.clone(), chars)
+						};
 					}
 					return;
 				}
@@ -1292,6 +1308,32 @@ fn with_counterparts(
 	let others: Vec<char> = chars
 		.clone()
 		.flat_map(|c| member_counterparts(c, turkic, range))
+		.filter(|c| !chars.contains(c))
+		.collect();
+	if others.is_empty() {
+		return item;
+	}
+	let mut items = vec![item];
+	items.extend(class_items(span, others));
+	ast::ClassSetItem::Union(ast::ClassSetUnion { span, items })
+}
+
+/// `item`, a range of a bracket expression that holds the characters `chars`,
+/// with their Unicode simple case folding beside it, as the `regex` crate
+/// folds a range: where the locale does not order characters by code point,
+/// GNU grep reads a range by its collation order, and this is the reading
+/// kept.
+fn with_folds(
+	span: ast::Span,
+	item: ast::ClassSetItem,
+	chars: RangeInclusive<char>,
+) -> ast::ClassSetItem {
+	let mut folded =
+		hir::ClassUnicode::new([hir::ClassUnicodeRange::new(*chars.start(), *chars.end())]);
+	folded.case_fold_simple();
+	let others: Vec<char> = folded
+		.iter()
+		.flat_map(|range| range.start()..=range.end())
 		.filter(|c| !chars.contains(c))
 		.collect();
 	if others.is_empty() {
@@ -2616,10 +2658,11 @@ fn build_matcher(
 	// Turkish case rules take `ı` as a case of `I` alone; the locale is asked
 	// for them only where `-i` folds case in a UTF-8 locale.
 	let turkic = utf8 && ignore_case && crate::locale::ctype_is_turkic(host);
+	let codepoint = crate::locale::collation_is_codepoint(host);
 	// The translators read text: outside a UTF-8 locale (the C locale) each
 	// byte is a character, as GNU grep reads it, and in a UTF-8 one a byte that
 	// is not UTF-8 stands in as a character no pattern holds.
-	let reading = PatternReading::new(patterns, utf8, ignore_case, turkic);
+	let reading = PatternReading::new(patterns, utf8, ignore_case, turkic, codepoint);
 	let texts: Vec<String> = patterns.iter().map(|pattern| reading.text(pattern)).collect();
 
 	// Under `-v` or `-L` an empty pattern list (`-f` of an empty file) is still
@@ -6205,7 +6248,7 @@ mod tests {
 				(&["-iEc", "i|x"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
 				(&["-ic", "[i]"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
 				(&["-ic", "[^i]"], "\u{131}\n", (0, "1\n"), Some((1, "0\n"))),
-				(&["-Eic", "[h-j]"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-Eic", "[h-j]"], "\u{131}\n", (1, "0\n"), None),
 				(&["-ic", "\u{131}"], "i\n", (1, "0\n"), Some((0, "1\n"))),
 				(&["-iwc", "\u{131}"], "i\n", (1, "0\n"), Some((0, "1\n"))),
 				(&["-ic", "[\u{131}]"], "i\n", (1, "0\n"), Some((0, "1\n"))),
@@ -6213,7 +6256,7 @@ mod tests {
 				(&["-ic", r"\(i\)\1"], "ii\n", (1, "0\n"), Some((0, "1\n"))),
 				(&["-ic", r"\(i\)\1"], "iix\n", (0, "1\n"), Some((0, "1\n"))),
 				(&["-ic", r"\([a-z]\)\1"], "ii\n", (1, "0\n"), Some((0, "1\n"))),
-				(&["-ic", "[I-Z]"], "\u{131}\n", (0, "1\n"), Some((0, "1\n"))),
+				(&["-ic", "[I-Z]"], "\u{131}\n", (0, "1\n"), None),
 				// Outside Turkish case rules, C.UTF-8's rows pin these.
 				(&["-ic", "I"], "\u{131}\n", (0, "1\n"), None),
 				(&["-ic", "\u{131}"], "I\n", (0, "1\n"), None),
@@ -6224,6 +6267,50 @@ mod tests {
 					continue;
 				};
 				let (mut host, capture) = host_in(locale, stdin);
+				let code = run_parsed(args, &mut host).await;
+				assert_eq!(
+					(code, capture.stdout()),
+					(expected.0, expected.1.as_bytes().to_vec()),
+					"LC_ALL={locale} grep {args:?} on {stdin:?}: {}",
+					capture.err()
+				);
+			}
+		}
+	}
+
+	/// GNU grep 3.11's answers, measured in locales made with `localedef`.
+	/// Outside C and C.UTF-8 GNU reads a range under `-i` by the locale's
+	/// collation order, where in them it reads it by the code points of its ends
+	/// in upper case: `ı` is no member of `[!-~]` in az_IR.UTF-8, de_DE.UTF-8 and
+	/// en_US.UTF-8, and a `[^!-~]` holds it. The release reads such a range as
+	/// the engine does, which gives these answers. Each runs where the system
+	/// loads the locale, and a test host takes the process's `LOCPATH`.
+	/// Regressed: a range was read by the code points of its ends in upper case
+	/// in every UTF-8 locale.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_range_under_i_is_read_as_the_engine_reads_it_outside_code_point_order() {
+		let locpath = std::env::var("LOCPATH").ok();
+		for locale in ["az_IR.UTF-8", "de_DE.UTF-8", "en_US.UTF-8"] {
+			let host_in = |stdin: &str| {
+				let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+				host.set_test_var("LC_ALL", locale);
+				if let Some(locpath) = &locpath {
+					host.set_test_var("LOCPATH", locpath);
+				}
+				(host, capture)
+			};
+			let (probe, _) = host_in("");
+			if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set)
+			{
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (args, stdin, expected) in [
+				(&["-ic", "[!-~]"][..], "\u{131}\n", (1, "0\n")),
+				(&["-ic", "[^!-~]"], "\u{131}\n", (0, "1\n")),
+			] {
+				let (mut host, capture) = host_in(stdin);
 				let code = run_parsed(args, &mut host).await;
 				assert_eq!(
 					(code, capture.stdout()),

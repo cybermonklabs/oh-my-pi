@@ -68,6 +68,10 @@ pub struct ProcessingContext {
 	/// Whether `LC_CTYPE` is a UTF-8 locale with Turkish case rules, which take
 	/// `i` to `İ` and keep the dotless `ı` apart from `i` under `I`.
 	pub turkic:           bool,
+	/// Whether `LC_COLLATE` orders characters by a collation table rather than
+	/// by code point (as the C and POSIX locales and C.UTF-8 do), which decides
+	/// where a range under `I` runs.
+	pub collated:         bool,
 
 	// Other context
 	/// Currently processed input file name (not script) in quoted form
@@ -793,7 +797,7 @@ use crate::sed::{
 		ReplacementPart, ReplacementTemplate, Substitution, Transliteration,
 	},
 	delimited_parser::{
-		RegexSource, parse_byte_escape, parse_char_escape, parse_regex,
+		RegexSource, parse_byte_escape, parse_char_escape, parse_regex_in,
 		parse_transliteration,
 	},
 	error_handling::{ScriptLocation, compilation_error, compilation_error_before, semantic_error},
@@ -1218,7 +1222,7 @@ fn compile_address(
 			} else {
 				RegexMode::Basic
 			};
-			let re = parse_regex(lines, line, regex_mode)?;
+			let re = parse_regex_in(lines, line, regex_mode, context.collated)?;
 			// Skip over delimiter
 			line.advance();
 
@@ -1406,6 +1410,7 @@ fn compile_regex(
 		multiline,
 		context.utf8,
 		context.turkic,
+		!context.collated,
 		context.null_data,
 		escaped_u,
 		byte_markers,
@@ -1454,6 +1459,7 @@ fn compile_addr_regex(
 		true,
 		context.utf8,
 		context.turkic,
+		!context.collated,
 		false,
 		escaped_u,
 		byte_markers,
@@ -1511,21 +1517,25 @@ fn build_regex(
 	multiline: bool,
 	utf8: bool,
 	turkic: bool,
+	codepoint: bool,
 	null_data: bool,
 	escaped_u: Option<char>,
 	byte_markers: Option<u32>,
 ) -> Result<Regex, String> {
 	let pattern = write_escaped_u(pattern, escaped_u, icase);
 	// Under `I` glibc reads a bracket's ranges with their ends in upper case
-	// in a UTF-8 locale, and as written too in a byte locale.
+	// in a UTF-8 locale, and as written too in a byte locale; where the locale
+	// does not order characters by code point (`codepoint`) it reads them by
+	// its collation, and the engine reads them here.
 	let (pattern, gate) = if icase && !utf8 {
-		crate::bre::case_as_glibc_bytes(pattern)
+		if codepoint { crate::bre::case_as_glibc_bytes(pattern) } else { (pattern, None) }
 	} else {
 		(
 			crate::bre::case_as_glibc(
 				pattern,
 				crate::bre::DotlessI::new(icase && utf8, turkic),
 				true,
+				codepoint,
 			),
 			None,
 		)
@@ -1790,7 +1800,7 @@ fn compile_subst_command(
 	} else {
 		RegexMode::Basic
 	};
-	let parsed = parse_regex(lines, line, regex_mode)?;
+	let parsed = parse_regex_in(lines, line, regex_mode, context.collated)?;
 	let mut subst = Box::new(Substitution::default());
 
 	subst.replacement = compile_replacement(lines, line, context.posix)?;
@@ -4349,10 +4359,23 @@ fn place_byte_markers(pattern: &mut String, markers: &[usize]) -> Option<u32> {
 /// While at it, handle escaped characters for the sake of consistency.
 /// An ERE (`regex_mode`) goes to the engine as it is, a BRE through
 /// [`crate::bre::bre_to_ere`].
+#[cfg(test)]
 fn parse_character_class(
 	lines: &ScriptLineProvider,
 	line: &mut ScriptCharProvider,
 	regex_mode: RegexMode,
+) -> SedResult<String> {
+	parse_character_class_in(lines, line, regex_mode, false)
+}
+
+/// [`parse_character_class`] where the locale orders characters by a collation
+/// table (`collated`) rather than by code point: there a range end written as
+/// a numeric escape is the character it names (see [`parse_numeric_range_end`]).
+fn parse_character_class_in(
+	lines: &ScriptLineProvider,
+	line: &mut ScriptCharProvider,
+	regex_mode: RegexMode,
+	collated: bool,
 ) -> SedResult<String> {
 	let mut result = String::new();
 
@@ -4442,6 +4465,31 @@ fn parse_character_class(
 			if line.eol() {
 				break;
 			}
+			// Where the locale does not order characters by code point, a range
+			// end written as `\uHHHH`, `\UHHHHHHHH`, or `\U` alone is read as the
+			// character or letter it names, so that the range is checked by its
+			// ends as the engine reads them. A `\u` alone stays the backslash
+			// and the letter, as GNU reads them.
+			if collated && matches!(line.current(), 'u' | 'U') {
+				let high_end = result.len() > 2 && result.ends_with('-');
+				let at = line.get_pos();
+				if let Some((named, numeric)) = parse_numeric_range_end(line) {
+					let after = line.get_pos();
+					let low_end = !line.eol() && line.current() == '-' && {
+						line.advance();
+						!line.eol() && line.current() != ']'
+					};
+					line.set_position(after);
+					if (numeric || named == 'U') && (high_end || low_end) {
+						if matches!(named, '\\' | ']' | '^' | '-' | '[') {
+							result.push('\\');
+						}
+						result.push(named);
+						continue;
+					}
+				}
+				line.set_position(at);
+			}
 			// `\u` and `\U` name no character in a bracket either: the
 			// backslash and the letter are members, as GNU sed reads them.
 			// The engine reads `\u` and `\U` in a list as escapes, so in an
@@ -4465,6 +4513,35 @@ fn parse_character_class(
 	}
 
 	compilation_error(lines, line, "Unterminated bracket expression")
+}
+
+/// `\u` or `\U` at `line`, as a range end of a bracket expression: the
+/// character `\uHHHH` or `\UHHHHHHHH` names, with `true`, or the letter itself,
+/// with `false`, where fewer than 4 or 8 hexadecimal digits follow. On return
+/// `line` is after it; `None` where the digits name no character, with `line`
+/// unmoved.
+fn parse_numeric_range_end(line: &mut ScriptCharProvider) -> Option<(char, bool)> {
+	let at = line.get_pos();
+	let letter = line.current();
+	let digits = if letter == 'u' { 4 } else { 8 };
+	line.advance();
+	let mut value: u32 = 0;
+	let mut seen = 0;
+	while seen < digits && !line.eol() {
+		let Some(digit) = line.current().to_digit(16) else { break };
+		value = value * 16 + digit;
+		line.advance();
+		seen += 1;
+	}
+	if seen < digits {
+		line.set_position(at + 1);
+		return Some((letter, false));
+	}
+	let named = char::from_u32(value);
+	if named.is_none() {
+		line.set_position(at);
+	}
+	named.map(|named| (named, true))
 }
 
 /// Scan and return the opening delimiter of a delimited string
@@ -4549,10 +4626,22 @@ fn mark_escaped_u(pattern: &mut String, at: &[usize], error_at: &mut usize) -> O
 /// On return, the line is on the closing delimiter.
 /// In Basic mode, quantifiers like {m,n} must be escaped (\{m,n\}).
 /// In Extended mode, quantifiers like {m,n} don't require escaping.
+#[cfg(test)]
 pub fn parse_regex(
 	lines: &ScriptLineProvider,
 	line: &mut ScriptCharProvider,
 	regex_mode: RegexMode,
+) -> SedResult<RegexSource> {
+	parse_regex_in(lines, line, regex_mode, false)
+}
+
+/// [`parse_regex`] where the locale orders characters by a collation table
+/// (`collated`): see [`parse_character_class_in`].
+pub fn parse_regex_in(
+	lines: &ScriptLineProvider,
+	line: &mut ScriptCharProvider,
+	regex_mode: RegexMode,
+	collated: bool,
 ) -> SedResult<RegexSource> {
 	let delimiter = scan_delimiter(lines, line)?;
 	let mut result = String::new();
@@ -4564,7 +4653,7 @@ pub fn parse_regex(
 	while !line.eol() {
 		match line.current() {
 			'[' if delimiter != '[' => {
-				let cc = parse_character_class(lines, line, regex_mode)?;
+				let cc = parse_character_class_in(lines, line, regex_mode, collated)?;
 				result.push_str(&cc);
 				continue;
 			},
@@ -11163,6 +11252,7 @@ fn sed_main(matches: &ArgMatches, host: &mut Host) -> SedResult<()> {
 	let utf8 = crate::locale::ctype_is_utf8(host);
 	let mut context = build_context(matches, host.paths(), utf8);
 	context.turkic = utf8 && crate::locale::ctype_is_turkic(host);
+	context.collated = !crate::locale::collation_is_codepoint(host);
 
 	let executable = compiler::compile_with_stdin(scripts, &mut context, host.stdin.file().clone())?;
 	process_all_files(executable, files, &mut context, host)?;
@@ -11384,6 +11474,7 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths, utf8: bool) -> Proces
 		paths:            paths.clone(),
 		utf8,
 		turkic: false,
+		collated: false,
 
 		// Other context
 		input_name:           "<stdin>".to_string(),
@@ -11901,11 +11992,11 @@ mod tests {
 				(&["-E", "s/i|x/y/I"], dotless, dotless, Some("y\n")),
 				(&["s/[i]/x/I"], dotless, dotless, Some("x\n")),
 				(&["s/[^i]/x/I"], dotless, "x\n", Some(dotless)),
-				(&["-E", "s/[h-j]/x/I"], dotless, dotless, Some("x\n")),
+				(&["-E", "s/[h-j]/x/I"], dotless, dotless, None),
 				(&["s/\u{131}/x/I"], dotted, dotted, Some("x\n")),
 				(&["s/[\u{131}]/x/I"], dotted, dotted, Some("x\n")),
 				(&["s/[^\u{131}]/x/I"], dotted, "x\n", Some(dotted)),
-				(&["s/[I-Z]/x/I"], dotless, "x\n", Some("x\n")),
+				(&["s/[I-Z]/x/I"], dotless, "x\n", None),
 				// Outside Turkish case rules, a `C.UTF-8` row pins this.
 				(&["s/I/x/I"], dotless, "x\n", None),
 			] {
@@ -11922,6 +12013,70 @@ mod tests {
 				assert_eq!(
 					(code, capture.out().as_str()),
 					(0, expected),
+					"LC_ALL={locale} sed {args:?} on {stdin:?}: {}",
+					capture.err()
+				);
+			}
+		}
+	}
+
+	/// GNU sed 4.9's answers, measured in locales made with `localedef`. Outside
+	/// C and C.UTF-8 GNU reads a range under `I` by the locale's collation
+	/// order, where in them it reads it by the code points of its ends in upper
+	/// case: `s/[a-_]/X/I` is refused as an invalid range end in az_IR.UTF-8,
+	/// de_DE.UTF-8, en_US.UTF-8 and de_DE.ISO-8859-1, and in the UTF-8 ones `ı`
+	/// is no member of `[!-~]`. The release reads such a range as the engine
+	/// does, which gives these answers; it differs where the collation accepts
+	/// a range the engine refuses (`[a-A]`). Each runs where the system loads
+	/// the locale, and a test host takes the process's `LOCPATH`. Regressed: a
+	/// range was read by the code points of its ends in upper case in every
+	/// locale.
+	#[cfg(unix)]
+	#[test]
+	fn a_range_under_the_i_flag_is_read_as_the_engine_reads_it_outside_code_point_order() {
+		let locpath = std::env::var("LOCPATH").ok();
+		for (locale, utf8) in [
+			("az_IR.UTF-8", true),
+			("de_DE.UTF-8", true),
+			("en_US.UTF-8", true),
+			("de_DE.ISO-8859-1", false),
+		] {
+			let host_in = |stdin: &str| {
+				let (mut host, capture) = Host::for_test("sed", stdin.as_bytes().to_vec(), "/");
+				host.set_test_var("LC_ALL", locale);
+				if let Some(locpath) = &locpath {
+					host.set_test_var("LOCPATH", locpath);
+				}
+				(host, capture)
+			};
+			let (probe, _) = host_in("");
+			if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set)
+			{
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (args, stdin, expected) in [
+				(&["s/[a-_]/X/I"][..], "a\n", (1, "")),
+				(&["-E", "s/[^a-_]/X/I"], "a\n", (1, "")),
+				(&["s/[c-_]/X/I"], "d\n", (1, "")),
+				(&["-n", r"/[a-\u]/I{s//X/;p}"], "a\nu\nau\n", (1, "")),
+				(&["s/[\\u0061-_]/X/I"], "a\n", (1, "")),
+				(&["-E", "s/[Z-\\U]/X/I"], "a\n", (1, "")),
+				(&["s/[\\u0061-z]/X/I"], "_\n[\n", (0, "_\n[\n")),
+				(&["s/[!-~]/x/I"], "\u{131}\n", (0, "\u{131}\n")),
+			] {
+				if !utf8 && stdin == "\u{131}\n" {
+					continue;
+				}
+				let (mut host, capture) = host_in(stdin);
+				let mut argv = vec!["sed".into()];
+				argv.extend(args.iter().map(|arg| (*arg).into()));
+				let argv = Sed::rewrite_argv(argv).unwrap();
+				let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+				let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+				assert_eq!(
+					(code, capture.out().as_str()),
+					expected,
 					"LC_ALL={locale} sed {args:?} on {stdin:?}: {}",
 					capture.err()
 				);
