@@ -1129,11 +1129,13 @@ impl Run<'_> {
 }
 
 /// The environment changes taking the shell's exported `initial` variables
-/// to `env`. Entries without `=` cannot be variables and are dropped; of
-/// several with one name the first counts, as `getenv` finds it. Of names
-/// that only a lossy copy makes equal (`A\xff`, `A\u{FFFD}`), which the
-/// command's text environment cannot hold apart, the later counts, as when
-/// `env` got both lossily and the second assignment replaced the first.
+/// to `env`. Entries without `=` cannot be variables and are dropped. Of
+/// several assignments of one name the later counts, as in GNU's `env A=1
+/// A=2 printenv A`: `set_entry` has already replaced the earlier one by the
+/// time `env` is here, so no name comes twice. Of names that only a lossy
+/// copy makes equal (`A\xff`, `A\u{FFFD}`), which the command's text
+/// environment cannot hold apart, the later counts too, as when `env` got
+/// both lossily and the second assignment replaced the first.
 fn environment_changes(
 	mut command: ShellCommand,
 	initial: &[(String, String)],
