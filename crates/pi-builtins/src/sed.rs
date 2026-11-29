@@ -12386,6 +12386,12 @@ mod tests {
 			("C", &["-z", r"N;s/^[a-\u]$/X/MIg"][..], "a\0u\0", "X\0X\0"),
 			// As written `a-B` holds nothing, so negated it holds any character.
 			("C", &[r"s/[^a-B]1\|[a-\u]2/X/I"][..], "a1b2\n", "a1X\n"),
+			// A range with an end `<` or `>`, which the engine refused escaped.
+			("C", &[r"s/[<-z]/X/I"][..], "<\n", "X\n"),
+			("C", &[r"s/[!->]/X/I"][..], "!\n>\n-\n.\n", "X\nX\nX\nX\n"),
+			("C", &[r"s/[^<-z]/X/I"][..], "<\n;\n", "<\nX\n"),
+			("C", &["-E", r"s/[0->]/X/I"][..], "0\n>\n?\n", "X\nX\n?\n"),
+			("C", &[r"s/[>-a]/X/Ig"][..], ">a\n", "XX\n"),
 		] {
 			let (mut host, capture) = Host::for_test("sed", stdin, std::path::Path::new("/"));
 			host.set_test_var("LC_ALL", locale);
