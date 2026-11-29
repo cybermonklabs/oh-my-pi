@@ -1071,7 +1071,8 @@ function getUsageTokens(usage: unknown): number {
  * `rebinding` returns the session's MCP tool rebind still to land, if any (see
  * {@link followMCPTools}): a call can grant its session tools, and its result
  * can name them (a lazy loader's), so a proxy returns only once its session's
- * tool set holds them and the model's next request offers them.
+ * tool set holds them and the model's next request offers them. The wait ends
+ * early, with the call's result, when the call aborts or the session is disposed.
  */
 export function createMCPProxyTools(
 	mcpManager: MCPManagerApi,
@@ -1114,8 +1115,9 @@ export function createMCPProxyTools(
 				try {
 					const result = await untilAborted(signal, source.execute(invocationId, params, onUpdate, ctx, signal));
 					// The call's grant notified the follower before the call returned, so its rebind is already pending.
+					// An abort ends only this wait: the call finished, so its result stands.
 					const rebind = rebinding?.();
-					if (rebind) await untilAborted(signal, rebind);
+					if (rebind) await untilAborted(signal, rebind).catch(() => {});
 					return result;
 				} catch (error) {
 					if (error instanceof ToolAbortError) {
@@ -1152,10 +1154,10 @@ export interface MCPToolFollower {
 	proxyTools(): CustomTool[];
 	/**
 	 * Attach the created session; replays any change seen since subscribing, then follows later ones.
-	 * The session's dispose closes the view and hands its grants to {@link MCPToolView.onClose}.
+	 * The session's dispose ends pending rebind waits, closes the view, and hands its grants to {@link MCPToolView.onClose}.
 	 */
 	bind(session: MCPToolFollowerSession): void;
-	/** Drop the subscription and close the view when the session was never created; no grants are handed over. */
+	/** Drop the subscription, release rebind waiters, and close an unbound view without handing over grants. */
 	dispose(): void;
 }
 
@@ -1223,7 +1225,8 @@ export function followMCPTools(
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
 	let scheduled = false;
-	/** The latest rebind scheduled; settles once the session's tool set holds the proxies it minted. */
+	const stopped = new AbortController();
+	/** The latest rebind scheduled; settles once the session's tool set holds the proxies it minted, or at the stop. */
 	let rebind: Promise<void> | undefined;
 	const rebinding = (): Promise<void> | undefined => rebind;
 	const flush = async (): Promise<void> => {
@@ -1232,38 +1235,44 @@ export function followMCPTools(
 		pending = false;
 		const proxies = createMCPProxyTools(mcpManager, scope, rebinding);
 		const tools = reservedNames?.size ? proxies.filter(tool => !reservedNames.has(tool.name)) : proxies;
-		try {
-			await session.refreshMCPTools(tools);
-		} catch (error) {
-			logger.warn("Subagent MCP tool refresh failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
+		await session.refreshMCPTools(tools);
 	};
 	const schedule = (): void => {
 		if (scheduled) return;
 		scheduled = true;
-		// The session's refreshes run in order, so the latest rebind settles after every earlier one.
-		rebind = Promise.resolve().then(flush);
+		// Refreshes run in order. Use a removable abort listener so disposal can wake pending calls
+		// without retaining every refresh that already finished.
+		rebind = untilAborted(stopped.signal, Promise.resolve().then(flush)).catch(error => {
+			if (!stopped.signal.aborted) {
+				logger.warn("Subagent MCP tool refresh failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		});
 	};
 	const unsubscribe = mcpManager.addToolsChangedListener(() => {
 		pending = true;
 		if (session) schedule();
 	});
+	const stop = (): void => {
+		unsubscribe();
+		session = undefined;
+		stopped.abort();
+	};
 	return {
 		scope,
 		proxyTools: () => createMCPProxyTools(mcpManager, scope, rebinding),
 		bind(next) {
 			session = next;
 			next.addDisposer(() => {
-				unsubscribe();
+				stop();
 				const closed = mcpManager.closeToolScope(scope);
 				onClose?.(closed);
 			});
 			if (pending) schedule();
 		},
 		dispose() {
-			unsubscribe();
+			stop();
 			mcpManager.closeToolScope(scope);
 		},
 	};

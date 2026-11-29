@@ -1329,19 +1329,25 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Observer for `name`'s tools. A call completes only after the tool refresh
 	 * it provoked lands, then its session sees every tool the server now serves;
-	 * see `#grantServerTools` for when the session's own tool set holds them.
+	 * see `#grantServerTools` for when the session's own tool set holds them. A
+	 * call aborted meanwhile stops waiting at once; the refresh and the grant
+	 * still land, so the session keeps the tools its call loaded.
 	 */
 	#observeToolCall(name: string): MCPToolCallObserver {
 		return toolCallId => {
 			const scope = this.#toolCallScopes.get(toolCallId) ?? OWNER_TOOL_SCOPE;
 			this.#inFlightToolCalls.set(name, (this.#inFlightToolCalls.get(name) ?? 0) + 1);
-			return async () => {
+			return signal => {
 				const remaining = (this.#inFlightToolCalls.get(name) ?? 1) - 1;
 				if (remaining > 0) this.#inFlightToolCalls.set(name, remaining);
 				else this.#inFlightToolCalls.delete(name);
-				// A `list_changed` sent during the call already started this refresh.
-				await this.#toolRefreshes.get(name)?.promise.catch(() => {});
-				await this.#grantServerTools(name, scope);
+				const granted = (async () => {
+					// A `list_changed` sent during the call already started this refresh.
+					await this.#toolRefreshes.get(name)?.promise.catch(() => {});
+					await this.#grantServerTools(name, scope);
+				})();
+				// Neither step rejects; the abort ends only the wait, and never throws into the call's own abort path.
+				return untilAborted(signal, granted).catch(() => {});
 			};
 		};
 	}

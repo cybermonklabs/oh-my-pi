@@ -3,23 +3,27 @@
  * model the tool is there. The model's next request must then offer that tool: one without it makes the model
  * call a tool its request does not declare, or retry the load.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { followMCPTools, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
@@ -240,7 +244,8 @@ describe("the request after a lazy MCP loader's call", () => {
 		expect(server.afterLoadTools[0]).toContain(LOADED_WIRE_NAME);
 	}
 
-	it("offers the loaded tool to the session that owns the MCP servers", async () => {
+	/** A session that discovers alpha from the project's `.mcp.json`, so it owns the manager. */
+	async function ownerSession(): Promise<AgentSession> {
 		await Bun.write(
 			path.join(cwd, ".mcp.json"),
 			JSON.stringify({ mcpServers: { alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } } }),
@@ -263,6 +268,11 @@ describe("the request after a lazy MCP loader's call", () => {
 			await session.dispose();
 			MCPManager.setInstance(undefined);
 		});
+		return session;
+	}
+
+	it("offers the loaded tool to the session that owns the MCP servers", async () => {
+		const session = await ownerSession();
 		expect(session.getActiveToolNames()).not.toContain(LOADED_WIRE_NAME);
 
 		await session.prompt(LOAD_TASK);
@@ -270,6 +280,74 @@ describe("the request after a lazy MCP loader's call", () => {
 
 		expectLoadedToolOffered();
 	}, 60_000);
+
+	it("ends the owning session's loader call at its abort while the session's tool refresh is held", async () => {
+		const session = await ownerSession();
+		const refresh = session.refreshMCPTools.bind(session);
+		const reached = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		const gate = vi.spyOn(session, "refreshMCPTools").mockImplementation(async tools => {
+			if (tools.some(tool => tool.name === LOADED_WIRE_NAME)) {
+				reached.resolve();
+				await held.promise;
+			}
+			return refresh(tools);
+		});
+		releases.push(() => {
+			held.resolve();
+			gate.mockRestore();
+		});
+		const prompting = session.prompt(LOAD_TASK);
+		await reached.promise;
+
+		// A call that waits out the held refresh holds the abort with it, until the test times out.
+		await session.abort();
+		await prompting;
+		expect(server.afterLoadTools).toEqual([]);
+	}, 30_000);
+
+	it("ends a subagent's loader call with no signal when its session is disposed while its tool refresh is held", async () => {
+		const manager = await connectedManager();
+		const model = modelRegistry.find("fake", "fake-model");
+		if (!model) throw new Error("fake model missing from the registry");
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: [AGENT.systemPrompt], tools: [] }, convertToLlm }),
+			sessionManager: SessionManager.inMemory(cwd),
+			settings: runSettings(),
+			modelRegistry,
+		});
+		releases.push(() => session.dispose());
+		const follower = followMCPTools(manager, { scope: "disposed-subagent" });
+		follower.bind(session);
+		// The session's tool-registry queue is held, so the follower's refresh cannot land before the dispose.
+		const locked = Promise.withResolvers<void>();
+		const unlock = Promise.withResolvers<void>();
+		const holding = session.runToolRegistryMutation(async () => {
+			locked.resolve();
+			await unlock.promise;
+		});
+		releases.push(async () => {
+			unlock.resolve();
+			await holding;
+		});
+		await locked.promise;
+		const refresh = session.refreshMCPTools.bind(session);
+		const queued = Promise.withResolvers<void>();
+		const spy = vi.spyOn(session, "refreshMCPTools").mockImplementation(tools => {
+			queued.resolve();
+			return refresh(tools);
+		});
+		releases.push(() => spy.mockRestore());
+		const loader = follower.proxyTools().find(tool => tool.mcpToolName === LOADER_TOOL);
+		if (!loader?.execute) throw new Error("expected alpha's loader proxy");
+
+		// No call signal: only the dispose can end the wait, or the call waits until the test times out.
+		const call = loader.execute("disposed-load", {}, undefined, {} as CustomToolContext);
+		await queued.promise;
+		await session.dispose();
+
+		expect((await call).content).toEqual([{ type: "text", text: "ok" }]);
+	}, 30_000);
 
 	it.each(["the main thread", "a worker"] as const)(
 		"offers the loaded tool to a subagent on %s",
