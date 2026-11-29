@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `SessionStorageBackend` reads (the backend an `IndexedSessionStorage` wraps) now return a session's title metadata with its bytes: `readFull` returns `{ text, title }` (or `null`) and `readSlices` returns `[prefix, suffix, title]`, with `title` `undefined` when the session has none; `loadIndex` rows (`SessionStorageIndexEntry`) carry only `path`, `size` and `mtimeMs` ([#20883](https://github.com/can1357/oh-my-pi/pull/20883) by [@sjawhar](https://github.com/sjawhar))
+- Redis session storage's account now also needs `HGET` on the `title` and `meta` hashes under its prefix: reads take a session's title with its bytes, and a full write, title update, move or removal reads the hashes it writes before its first write, so it fails with nothing changed when one holds another type ([#20883](https://github.com/can1357/oh-my-pi/pull/20883) by [@sjawhar](https://github.com/sjawhar)).
+
+### Fixed
+
+- SQL and Redis session storage show a title another process renamed, cleared or rewrote at once, with the transcript it belongs to ([#20883](https://github.com/can1357/oh-my-pi/pull/20883) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
