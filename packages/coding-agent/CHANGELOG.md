@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `SessionStorageBackend` reads (the backend an `IndexedSessionStorage` wraps) now return a session's title metadata with its bytes: `readFull` returns `{ text, title }` (or `null`) and `readSlices` returns `[prefix, suffix, title]`, with `title` `undefined` when the session has none; `loadIndex` rows (`SessionStorageIndexEntry`) carry only `path`, `size` and `mtimeMs` ([#20883](https://github.com/can1357/oh-my-pi/pull/20883) by [@sjawhar](https://github.com/sjawhar))
+- Redis session storage's account now also needs `HGET` on the `title` and `meta` hashes under its prefix: reads take a session's title with its bytes, and a full write, title update, move or removal reads the hashes it writes before its first write, so it fails with nothing changed when one holds another type ([#20883](https://github.com/can1357/oh-my-pi/pull/20883) by [@sjawhar](https://github.com/sjawhar)).
+
 ### Added
 
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
@@ -31,6 +36,7 @@
 - `omp --help` now works without loading the native addon ([#20733](https://github.com/can1357/oh-my-pi/pull/20733) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
 - `/usage` now displays percentage-only Z.AI quotas as percentages rather than labeling them as credits used ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Fixed startup failures when multiple `omp` processes initialize the same database or another process is writing to an up-to-date database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- SQL and Redis session storage show a title another process renamed, cleared or rewrote at once, with the transcript it belongs to ([#20883](https://github.com/can1357/oh-my-pi/pull/20883) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.3.0] - 2026-11-28
 
