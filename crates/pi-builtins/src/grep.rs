@@ -7545,29 +7545,35 @@ mod tests {
 	/// The texts a back-reference search requires of a line are texts every
 	/// match holds, and the matcher of the patterns without their
 	/// back-references rejects no line that holds a match: for each pattern
-	/// below, in a UTF-8 locale, with `-i` in the C locale, with `-x`, and with
-	/// `-i` in a UTF-8 locale (each pattern read as the shell reads it, with
-	/// the case counterparts), every line of up to five characters of a small
-	/// alphabet (with an upper case letter, for `-i`) gives the same match
-	/// whether the search leaves out the lines that lack a required text or
-	/// that the relaxed matcher rejects, or searches them all. Failure mode: a
-	/// line that holds a match left out.
+	/// below, and for a list of two, in a UTF-8 locale, with `-i` in the C
+	/// locale, with `-x`, with `-i` in a UTF-8 locale (each pattern read as the
+	/// shell reads it, with the case counterparts), with `-w` and with `-z` in a
+	/// UTF-8 locale, every line of up to five characters of a small alphabet
+	/// (with an upper case letter, for `-i`, and a newline, for `-z`, where `.`
+	/// matches it) gives the same match whether the search leaves out the lines
+	/// that lack a required text or that the relaxed matcher rejects, or
+	/// searches them all. Failure mode: a line that holds a match left out.
 	#[test]
 	fn the_texts_a_back_reference_search_requires_never_leave_out_a_line_with_a_match() {
-		let mut lines: Vec<Vec<u8>> = vec![Vec::new()];
-		let mut from = 0;
-		for _ in 0..5 {
-			let to = lines.len();
-			for index in from..to {
-				for letter in *b"abcB" {
-					let mut line = lines[index].clone();
-					line.push(letter);
-					lines.push(line);
+		let lines_of = |alphabet: &[u8]| {
+			let mut lines: Vec<Vec<u8>> = vec![Vec::new()];
+			let mut from = 0;
+			for _ in 0..5 {
+				let to = lines.len();
+				for index in from..to {
+					for &letter in alphabet {
+						let mut line = lines[index].clone();
+						line.push(letter);
+						lines.push(line);
+					}
 				}
+				from = to;
 			}
-			from = to;
-		}
-		for pattern in [
+			lines
+		};
+		let lines = lines_of(b"abcB");
+		let lines_with_newline = lines_of(b"abcB\n");
+		let singles = [
 			r"(a)\1b",
 			r"(a*)*\1b",
 			r"(a|b)\1c",
@@ -7593,21 +7599,40 @@ mod tests {
 			r"((a)|b)c\1",
 			r"(a)\1(?:bc*c|cb*b)",
 			r"(a)\1[ab][ab][ab][ab][ab]c",
-		] {
-			for (ignore_case, line_regexp, utf8) in [
-				(false, false, true),
-				(true, false, false),
-				(false, true, true),
-				(true, false, true),
+			r"(a).\1b",
+		];
+		let lists: Vec<Vec<&str>> = singles
+			.iter()
+			.map(|pattern| vec![*pattern])
+			// Both patterns number their groups from 1.
+			.chain([vec![r"(a)\1b", r"b(a*)\1c"]])
+			.collect();
+		for patterns in lists {
+			for (ignore_case, line_regexp, utf8, word, null_data) in [
+				(false, false, true, false, false),
+				(true, false, false, false, false),
+				(false, true, true, false, false),
+				(true, false, true, false, false),
+				(false, false, true, true, false),
+				(false, false, true, false, true),
 			] {
-				let reading = PatternReading::new(&[pattern.as_bytes().to_vec()], utf8, ignore_case);
-				let written = reading.finish(name_back_references(&reading.classes(pattern.into())));
-				let with = Backrefs::new(&[written], false, line_regexp, ignore_case, utf8, false)
-					.expect("a pattern with back-references to groups it holds");
+				let bytes: Vec<Vec<u8>> = patterns
+					.iter()
+					.map(|pattern| pattern.as_bytes().to_vec())
+					.collect();
+				let reading = PatternReading::new(&bytes, utf8, ignore_case);
+				let written: Vec<String> = patterns
+					.iter()
+					.map(|&pattern| {
+						reading.finish(name_back_references(&reading.classes(pattern.into())))
+					})
+					.collect();
+				let with = Backrefs::new(&written, word, line_regexp, ignore_case, utf8, null_data)
+					.expect("patterns with back-references to groups they hold");
 				let mut without = with.clone();
 				without.required = vec![Vec::new()].into();
 				without.relaxed = None;
-				for line in &lines {
+				for line in if null_data { &lines_with_newline } else { &lines } {
 					let ends = |searches: &Backrefs| {
 						searches
 							.find_at(line, 0, line.len(), true)
@@ -7617,12 +7642,30 @@ mod tests {
 					assert_eq!(
 						ends(&with),
 						ends(&without),
-						"{pattern} (-i {ignore_case}, -x {line_regexp}) on {}",
+						"{patterns:?} (-i {ignore_case}, -x {line_regexp}, -w {word}, -z {null_data}) \
+						 on {}",
 						line.escape_ascii()
 					);
 				}
 			}
 		}
+	}
+
+	/// The matcher of the lines that can hold a match ([`relaxed_matcher`])
+	/// builds wherever the search's automaton does, within the same size limit
+	/// ([`BACKREF_NFA_SIZE`]): for 1,000 times 1,000 `a` with a back-reference
+	/// the automaton of the search takes 24 MB, over the 10 MiB that the
+	/// `regex-automata` crate allows a matcher unless it is told otherwise and
+	/// under the 100 MiB of the search. Failure mode: such a pattern had no
+	/// such matcher, and the lines that it would have left out ended the
+	/// search with the error.
+	#[test]
+	fn the_matcher_of_the_lines_that_can_match_builds_as_large_as_the_search_automaton() {
+		let written = name_back_references(r"((?:a{1000}){1000})\1");
+		let backrefs = Backrefs::new(&[written], false, false, false, false, false)
+			.expect("a pattern with a back-reference to a group it holds");
+		assert!(backrefs.nfa.memory_usage() > 10 << 20);
+		assert!(backrefs.relaxed.is_some());
 	}
 
 	/// Under `-i` a back-reference matches the text of its group in either
