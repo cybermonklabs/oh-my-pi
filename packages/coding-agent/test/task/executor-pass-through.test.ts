@@ -25,7 +25,12 @@ import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { createMCPProxyTools, followMCPTools, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import {
+	createMCPProxyTools,
+	type ExecutorOptions,
+	followMCPTools,
+	runSubprocess,
+} from "@oh-my-pi/pi-coding-agent/task/executor";
 import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import {
@@ -37,6 +42,10 @@ import {
 } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import type { ThreadService } from "@oh-my-pi/pi-coding-agent/thread/services";
+import { agentsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
+import { identityThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/identity";
+import { SubagentWorker } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { manyToolName } from "../fixtures/many-tools-mcp";
 import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -53,6 +62,7 @@ import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/sessi
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
+import type { HomedLaunchProbe, HomedLaunchProbeGlobals } from "../fixtures/homed-launch-worker";
 import { LEASE_BACKENDS, openLeaseDb, STILL } from "../session/sql-session-lease-fixture";
 import { Cleanups, runEach } from "../helpers/cleanup";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -1518,8 +1528,11 @@ function recordTranscriptWrites(storage: SessionStorage, root: string): () => st
 /** The session storage a launch runs on, and how that storage records the owner's lease. */
 interface StorageLeg {
 	readonly storage: SessionStorage;
-	/** The owner's lease as the storage records it, apart from the claims {@link recordClaims} reads. */
-	lease(): Promise<unknown>;
+	/**
+	 * Session `sessionId`'s lease (the owner's by default) as the storage records it, apart from the claims
+	 * {@link recordClaims} reads.
+	 */
+	lease(sessionId?: string): Promise<unknown>;
 	/** Whether the storage records the owner's lease as held, where it keeps one beyond the store's own claims. */
 	readonly held?: () => Promise<boolean | null>;
 	close(): PromiseLike<void>;
@@ -1532,9 +1545,9 @@ const LAUNCH_STORAGES: ReadonlyArray<{ name: string; adapter?: SqlSessionStorage
 ];
 
 /**
- * The storage `backend` names, with its reads of session `sessionId`'s lease: on file storage the OS lock under
- * `ownersDir`; on SQL storage whether the store found its claim lost and, on a server, the lease rows. A SQLite claim
- * is an OS lock the store keeps in this process, with no lease row: only its claim calls show it.
+ * The storage `backend` names, with its reads of a session's lease (session `sessionId`'s by default): on file storage
+ * the OS lock under `ownersDir`; on SQL storage whether the store found its claim lost and, on a server, the lease
+ * rows. A SQLite claim is an OS lock the store keeps in this process, with no lease row: only its claim calls show it.
  */
 async function openStorageLeg(
 	backend: { adapter?: SqlSessionStorageAdapter; url: string | undefined },
@@ -1545,7 +1558,7 @@ async function openStorageLeg(
 	if (!adapter) {
 		return {
 			storage: new FileSessionStorage(),
-			lease: () => leaseOf(ownersDir, sessionId),
+			lease: (id = sessionId) => leaseOf(ownersDir, id),
 			held: async () => isSessionLeaseHeld(sessionId),
 			close: async () => {},
 		};
@@ -1557,15 +1570,15 @@ async function openStorageLeg(
 		if (adapter === "sqlite") {
 			return {
 				storage,
-				lease: async () => ({ lost: storage.sessionClaimLost?.(sessionId) ?? false }),
+				lease: async (id = sessionId) => ({ lost: storage.sessionClaimLost?.(id) ?? false }),
 				close: () => db[Symbol.asyncDispose](),
 			};
 		}
-		const rows = async () => (await db.leases(sessionId)).map(({ holder, host, pid }) => ({ holder, host, pid }));
+		const rows = async (id: string) => (await db.leases(id)).map(({ holder, host, pid }) => ({ holder, host, pid }));
 		return {
 			storage,
-			lease: async () => ({ rows: await rows(), lost: storage.sessionClaimLost?.(sessionId) ?? false }),
-			held: async () => (await rows()).length > 0,
+			lease: async (id = sessionId) => ({ rows: await rows(id), lost: storage.sessionClaimLost?.(id) ?? false }),
+			held: async () => (await rows(sessionId)).length > 0,
 			close: () => db[Symbol.asyncDispose](),
 		};
 	} catch (error) {
@@ -1653,6 +1666,38 @@ function recordFrames(buses: Record<string, EventBus>): (id: string) => FrameUnd
 				];
 			}),
 		);
+}
+
+/**
+ * Starts a subagent worker whose agent registry and lifecycle are main's, the thread of a parent homed there, and
+ * returns the launches that parent makes; `cleanups` stops the worker and waits until its thread has ended.
+ */
+async function startHomedParentWorker(cleanups: Cleanups): Promise<HomedLaunchProbe> {
+	const homedParent = Promise.withResolvers<HomedLaunchProbe>();
+	const probeService: ThreadService = {
+		name: "homed-launch-probe",
+		globals: (): HomedLaunchProbeGlobals => ({ ready: probe => homedParent.resolve(probe) }),
+	};
+	const worker = new SubagentWorker({
+		entry: new URL("../fixtures/homed-launch-worker.ts", import.meta.url),
+		services: [identityThreadService, agentsThreadService, probeService],
+		initTimeoutMs: 60_000,
+	});
+	cleanups.add(async () => {
+		worker.terminate("test end");
+		await worker.ended;
+	});
+	await worker.ready;
+	return homedParent.promise;
+}
+
+/** `entries` without session `<id>.jsonl` and its artifacts directory `<id>/`: what deleting that session removes. */
+function withoutSession<T>(entries: Record<string, T>, id: string): Record<string, T> {
+	return Object.fromEntries(
+		Object.entries(entries).filter(
+			([file]) => file !== `${id}.jsonl` && file !== id && !file.startsWith(`${id}${path.sep}`),
+		),
+	);
 }
 
 describe("runSubprocess refused for an id a live agent owns", () => {
@@ -1761,6 +1806,67 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 			history: { agent: "task", outputPath },
 		});
 		return registry;
+	}
+
+	/**
+	 * The main-thread parent's session in `storage`, the session the consults below read, and its artifacts directory,
+	 * where the agents it spawns keep their files.
+	 */
+	async function writeHostSession(storage: SessionStorage, cwd: string) {
+		const timestamp = "2026-01-01T00:00:00.000Z";
+		const sourceFile = path.join(scratch, "sessions", "host.jsonl");
+		const artifactsDir = sourceFile.slice(0, -".jsonl".length);
+		await fs.promises.mkdir(artifactsDir, { recursive: true });
+		const entries = [
+			{ type: "session", version: CURRENT_SESSION_VERSION, id: "host-session", timestamp, cwd },
+			{
+				type: "message",
+				id: "host-message",
+				parentId: null,
+				timestamp,
+				message: { role: "user", content: "The host's request", timestamp: 1 },
+			},
+		];
+		await storage.writeText(sourceFile, entries.map(entry => `${JSON.stringify(entry)}\n`).join(""));
+		await storage.drain();
+		return { sourceFile, artifactsDir };
+	}
+
+	/**
+	 * The options of the `which` seance consult of `sourceFile` as `id`, launched by a parent whose agents keep their
+	 * files in `artifactsDir`.
+	 */
+	function consult(
+		which: string,
+		args: {
+			id: string;
+			cwd: string;
+			artifactsDir: string;
+			sourceFile: string;
+			sessionStorage: SessionStorage;
+			models: Pick<ExecutorOptions, "authStorage" | "modelRegistry">;
+		},
+	): ExecutorOptions {
+		const seance = getBundledAgent("seance");
+		if (!seance) throw new Error("The bundled seance agent is missing.");
+		return {
+			cwd: args.cwd,
+			artifactsDir: args.artifactsDir,
+			agent: seance,
+			task: `The ${which} consult's task`,
+			assignment: `The ${which} consult's assignment`,
+			index: 1,
+			id: args.id,
+			parentToolCallId: `${which}-consult-call`,
+			modelOverride: "mock/mock-model",
+			...args.models,
+			settings: launchSettings(),
+			preparedSession: { fork: { sourceFile: args.sourceFile }, promptSuffix: () => "Consulting the host session." },
+			sessionStorage: args.sessionStorage,
+			enableLsp: false,
+			enableMCP: false,
+			enableIrc: false,
+		};
 	}
 
 	for (const backend of LAUNCH_STORAGES) {
@@ -2096,4 +2202,242 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 		expect(result.error).toContain(`Agent "${OWNER_ID}" is already owned by another session generation.`);
 		expect(await files()).toEqual(before);
 	}, 60_000);
+
+	/** Where a seance consult comes from while a launch of its id is on its way to registering it. */
+	const SECOND_LAUNCH_PARENTS: ReadonlyArray<{
+		name: string;
+		id: string;
+		homed: boolean;
+		storages: typeof LAUNCH_STORAGES;
+	}> = [
+		{ name: "the same main-thread parent", id: OWNER_ID, homed: false, storages: LAUNCH_STORAGES },
+		{
+			// The main-thread parent named its child `HomedParent.Child`, the id the worker-homed parent `HomedParent`
+			// gives its child `Child`.
+			name: "a worker-homed parent",
+			id: "HomedParent.Child",
+			homed: true,
+			// SQL storage never homes a subagent on a worker (`subagentWorkerPool` keeps its runs on main): files only.
+			storages: LAUNCH_STORAGES.filter(backend => backend.adapter === undefined),
+		},
+	];
+
+	for (const parent of SECOND_LAUNCH_PARENTS) {
+		for (const backend of parent.storages) {
+			it.skipIf(!backend.url)(
+				`a seance consult from ${parent.name} while a launch of its id is on its way to registering it is refused and writes nothing under the id (${backend.name} storage)`,
+				async () => {
+					// If this regresses, a consult of an id that a first launch has checked but not yet registered passes
+					// the id check, as the registry does not hold the id yet: it forks a transcript under the id, beside
+					// or over the first launch's, and runs as a second agent under the id.
+					const id = parent.id;
+					// Under the scratch home: project discovery walks up from cwd and stops at os.homedir().
+					const cwd = path.join(scratch, "home", "work");
+					await fs.promises.mkdir(cwd, { recursive: true });
+					const leg = await openStorageLeg(backend, ownersDir, OWNER_SESSION_ID);
+					cleanups.add(() => leg.close());
+					const { sourceFile, artifactsDir } = await writeHostSession(leg.storage, cwd);
+					// The worker-homed parent's children keep their files in that parent's own artifacts directory.
+					const homedParentArtifactsDir = path.join(artifactsDir, "HomedParent");
+					const homedParent = parent.homed ? await startHomedParentWorker(cleanups) : undefined;
+					if (homedParent) await fs.promises.mkdir(homedParentArtifactsDir, { recursive: true });
+					const registry = AgentRegistry.global();
+					const models = launchModels();
+					const firstAtRegistration = Promise.withResolvers<string>();
+					const releaseFirst = Promise.withResolvers<void>();
+					// The first launch stops inside session creation, past every check of its own and before its session
+					// registers the id; every later session is created as usual.
+					const createAgentSession = sdkModule.createAgentSession;
+					let sessions = 0;
+					vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+						if (sessions++ === 0) {
+							const sessionId = options?.sessionManager?.getSessionId();
+							if (sessionId) firstAtRegistration.resolve(sessionId);
+							else
+								firstAtRegistration.reject(
+									new Error("The first launch reached session creation without a session."),
+								);
+							await releaseFirst.promise;
+						}
+						return createAgentSession(options);
+					});
+					const first = runSubprocess({
+						cwd,
+						artifactsDir,
+						agent: { ...baseAgent, tools: ["read"] },
+						task: "The first launch's task",
+						assignment: "The first launch's assignment",
+						index: 0,
+						id,
+						parentToolCallId: "first-call",
+						modelOverride: "mock/mock-model",
+						...models,
+						settings: launchSettings(),
+						sessionStorage: leg.storage,
+						enableLsp: false,
+						enableMCP: false,
+						enableIrc: false,
+						keepAlive: false,
+					});
+					cleanups.add(async () => {
+						releaseFirst.resolve();
+						await first;
+					});
+					const firstSessionId = await firstAtRegistration.promise;
+					// What the first launch has made so far under the id: its transcript, and its session's lease.
+					const firstLaunchLeft = async () => ({
+						artifacts: await treeEntries(artifactsDir),
+						stored: await storedEntries(leg.storage, artifactsDir),
+						// The bytes do not tell a transcript written again with the same bytes from the first launch's.
+						transcript: await fileIdentity(path.join(artifactsDir, `${id}.jsonl`)),
+						lease: await leg.lease(firstSessionId),
+						// Nothing holds the id yet: the fields of its record show who took it.
+						record: recordOf(registry.get(id))?.fields,
+					});
+					const before = await firstLaunchLeft();
+					const transcriptWrites = recordTranscriptWrites(leg.storage, artifactsDir);
+					const claims = recordClaims(leg.storage, scratch);
+
+					let second: { exitCode: number; error?: string };
+					let workerTranscriptWrites: string[] = [];
+					if (homedParent) {
+						const outcome = await homedParent.launchSeance({
+							agentId: id,
+							cwd,
+							artifactsDir: homedParentArtifactsDir,
+							sourceFile,
+							recordRoot: artifactsDir,
+						});
+						second = outcome;
+						workerTranscriptWrites = outcome.transcriptWrites;
+					} else {
+						second = await runSubprocess(
+							consult("second", { id, cwd, artifactsDir, sourceFile, sessionStorage: leg.storage, models }),
+						);
+					}
+
+					expect({
+						second: {
+							exitCode: second.exitCode,
+							// The first line of the error: the stack below it names source lines.
+							error: second.error?.split("\n", 1)[0],
+						},
+						transcriptWrites: [...transcriptWrites(), ...workerTranscriptWrites],
+						claims: claims(),
+						...(await firstLaunchLeft()),
+					}).toEqual({
+						second: {
+							exitCode: 1,
+							error: `Error: Agent "${id}" is already owned by another session generation.`,
+						},
+						transcriptWrites: [],
+						claims: [],
+						...before,
+					});
+				},
+				120_000,
+			);
+		}
+	}
+
+	for (const backend of LAUNCH_STORAGES) {
+		it.skipIf(!backend.url)(
+			`a seance consult while an earlier consult of its id that failed in setup still removes its fork is refused, and that removal leaves no transcript under the id (${backend.name} storage)`,
+			async () => {
+				// If this regresses, a consult of an id whose earlier consult failed before it was ready, let the id go in
+				// the registry, and has not yet removed its fork, forks onto that same transcript; the earlier consult's
+				// late removal then deletes the new consult's transcript.
+				const id = OWNER_ID;
+				const cwd = path.join(scratch, "home", "work");
+				await fs.promises.mkdir(cwd, { recursive: true });
+				const leg = await openStorageLeg(backend, ownersDir, OWNER_SESSION_ID);
+				cleanups.add(() => leg.close());
+				const { sourceFile, artifactsDir } = await writeHostSession(leg.storage, cwd);
+				const registry = AgentRegistry.global();
+				const models = launchModels();
+				const setupFailure = "The first consult's setup failed before it was ready.";
+				// The first consult fails in its setup, after its session registered the id, as it records its revival
+				// contract; every later session is created as usual.
+				const createAgentSession = sdkModule.createAgentSession;
+				let sessions = 0;
+				vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+					const created = await createAgentSession(options);
+					if (sessions++ === 0) {
+						vi.spyOn(created.session.sessionManager, "appendSessionInit").mockImplementationOnce(() => {
+							throw new Error(setupFailure);
+						});
+					}
+					return created;
+				});
+				// The first consult's removal of its fork stops at the delete, past its cleanup grace, so the run hands
+				// the removal on as deferred cleanup and returns.
+				const firstFork = path.join(artifactsDir, `${id}.jsonl`);
+				const forkRemovalAtDelete = Promise.withResolvers<void>();
+				const releaseForkRemoval = Promise.withResolvers<void>();
+				const deleteSessionWithArtifacts = leg.storage.deleteSessionWithArtifacts.bind(leg.storage);
+				let forkRemovals = 0;
+				vi.spyOn(leg.storage, "deleteSessionWithArtifacts").mockImplementation(async file => {
+					if (path.resolve(file) === firstFork && forkRemovals++ === 0) {
+						forkRemovalAtDelete.resolve();
+						await releaseForkRemoval.promise;
+					}
+					return deleteSessionWithArtifacts(file);
+				});
+				let firstCleanup: Promise<void> | undefined;
+				cleanups.add(async () => {
+					releaseForkRemoval.resolve();
+					await firstCleanup;
+				});
+
+				const first = await runSubprocess({
+					...consult("first", { id, cwd, artifactsDir, sourceFile, sessionStorage: leg.storage, models }),
+					cleanupGraceMs: 500,
+					onCleanupDeferred: completion => {
+						firstCleanup = completion;
+					},
+				});
+				if (!firstCleanup) throw new Error("The first consult's fork removal ended within its cleanup grace.");
+				const removalEnded = firstCleanup.then(() => {
+					throw new Error("The first consult's cleanup ended without deleting its fork.");
+				});
+				await Promise.race([forkRemovalAtDelete.promise, removalEnded]);
+				// What is under the id while the first consult's removal waits at the delete: its fork and its report.
+				const underId = async () => ({
+					artifacts: await treeEntries(artifactsDir),
+					stored: await storedEntries(leg.storage, artifactsDir),
+					// The first consult let the id go: the fields of its record show who took it.
+					record: recordOf(registry.get(id))?.fields,
+				});
+				const before = await underId();
+				const transcriptWrites = recordTranscriptWrites(leg.storage, artifactsDir);
+
+				const second = await runSubprocess(
+					consult("second", { id, cwd, artifactsDir, sourceFile, sessionStorage: leg.storage, models }),
+				);
+				const secondWrites = transcriptWrites();
+				releaseForkRemoval.resolve();
+				await firstCleanup;
+
+				expect({
+					first: { exitCode: first.exitCode, failedInSetup: first.error?.includes(setupFailure) },
+					second: {
+						exitCode: second.exitCode,
+						// The first line of the error: the stack below it names source lines.
+						error: second.error?.split("\n", 1)[0],
+					},
+					transcriptWrites: secondWrites,
+					...(await underId()),
+				}).toEqual({
+					first: { exitCode: 1, failedInSetup: true },
+					second: { exitCode: 1, error: `Error: Agent "${id}" is already owned by another session generation.` },
+					transcriptWrites: [],
+					// The first consult's removal took its fork and nothing else.
+					artifacts: withoutSession(before.artifacts, id),
+					stored: before.stored && withoutSession(before.stored, id),
+					record: before.record,
+				});
+			},
+			90_000,
+		);
+	}
 });

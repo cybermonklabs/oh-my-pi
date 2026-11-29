@@ -29,10 +29,15 @@ import { nativeWorkspace, runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agen
 import * as labelModule from "@oh-my-pi/pi-coding-agent/task/label";
 import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import type { ThreadService } from "@oh-my-pi/pi-coding-agent/thread/services";
+import { agentsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
+import { identityThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/identity";
+import { SubagentWorker } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
+import type { HomedLaunchProbe, HomedLaunchProbeGlobals } from "../fixtures/homed-launch-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { Cleanups, runEach } from "../helpers/cleanup";
 import { letRefusedReleaseRun } from "../helpers/release-race";
@@ -1172,6 +1177,29 @@ async function initRepository(dir: string): Promise<string> {
 	return repo.commitCreate("initial", { author: { name: "Test", email: "test@example.com" } });
 }
 
+/**
+ * Starts a subagent worker whose agent registry and lifecycle are main's, the thread of a parent homed there, and
+ * returns the launches that parent makes; `cleanups` stops the worker and waits until its thread has ended.
+ */
+async function startHomedParentWorker(cleanups: Cleanups): Promise<HomedLaunchProbe> {
+	const homedParent = Promise.withResolvers<HomedLaunchProbe>();
+	const probeService: ThreadService = {
+		name: "homed-launch-probe",
+		globals: (): HomedLaunchProbeGlobals => ({ ready: probe => homedParent.resolve(probe) }),
+	};
+	const worker = new SubagentWorker({
+		entry: new URL("../fixtures/homed-launch-worker.ts", import.meta.url),
+		services: [identityThreadService, agentsThreadService, probeService],
+		initTimeoutMs: 60_000,
+	});
+	cleanups.add(async () => {
+		worker.terminate("test end");
+		await worker.ended;
+	});
+	await worker.ready;
+	return homedParent.promise;
+}
+
 describe("a refused same-id launch in an isolated run leaves the owner's workspace, patches, task branch and record as they were", () => {
 	// If this regresses, a launch refused because a live agent already owns its id deletes and rebuilds that agent's
 	// isolated workspace (its uncommitted work is lost), writes over its output files, patches or task branch, marks
@@ -1530,6 +1558,72 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 			...(await firstLaunchLeft()),
 		}).toEqual({ second: { exitCode: 1, refused: true }, ...before });
 	}, 90_000);
+
+	it("while an isolated launch of the same id on another thread is still on its way to registering it", async () => {
+		// A main-thread parent's task call may name its child `HomedParent.Child`, the id the parent `HomedParent`,
+		// homed on a worker, gives its child `Child`: the two launches share the id's workspace slot.
+		const id = "HomedParent.Child";
+		const repoRoot = temp.join("main");
+		await fs.mkdir(repoRoot, { recursive: true });
+		await initRepository(repoRoot);
+		const artifactsDir = temp.join("artifacts");
+		// The worker-homed parent's children keep their files in that parent's own artifacts directory.
+		const homedParentArtifactsDir = path.join(artifactsDir, "HomedParent");
+		await fs.mkdir(homedParentArtifactsDir, { recursive: true });
+		const workspaceDir = worktreeModule.taskIsolationBaseDir(repoRoot, id);
+		const registry = AgentRegistry.global();
+		const homedParent = await startHomedParentWorker(cleanups);
+		expect(await homedParent.slotOf(repoRoot, id)).toBe(workspaceDir);
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.add(() => authStorage.close());
+		const modelRegistry = stubModels(authStorage);
+		const firstAtRegistration = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		// The main-thread launch stops where its session would register the id, past its id check, its workspace and
+		// its transcript; every later session is created as usual.
+		const createAgentSession = sdkModule.createAgentSession;
+		let sessions = 0;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			if (sessions++ === 0) {
+				firstAtRegistration.resolve();
+				await releaseFirst.promise;
+			}
+			return createAgentSession(options);
+		});
+		const first = launchIsolated({
+			agentId: id,
+			repoRoot,
+			artifactsDir,
+			mergeMode: "patch",
+			authStorage,
+			modelRegistry,
+			keepAlive: false,
+		});
+		cleanups.add(async () => {
+			releaseFirst.resolve();
+			await first;
+		});
+		await firstAtRegistration.promise;
+		// What the main-thread launch has made so far: its workspace with its owner marker, and its transcript.
+		const firstLaunchLeft = async () => ({
+			workspace: await treeEntries(workspaceDir),
+			marker: await fileIdentity(path.join(workspaceDir, ISOLATION_OWNER_FILE)),
+			artifacts: await treeEntries(artifactsDir),
+			record: recordOf(registry.get(id)),
+		});
+		const before = await firstLaunchLeft();
+
+		const second = await homedParent.launchIsolated({ agentId: id, repoRoot, artifactsDir: homedParentArtifactsDir });
+
+		expect({
+			second: {
+				exitCode: second.exitCode,
+				refused: second.error?.includes(`Agent "${id}" is already owned by another session generation.`),
+				openedWorkspace: second.openedWorkspace,
+			},
+			...(await firstLaunchLeft()),
+		}).toEqual({ second: { exitCode: 1, refused: true, openedWorkspace: false }, ...before });
+	}, 120_000);
 
 	/** Each way an isolated launch of a free id ends, and what its result and registrations show. */
 	const releasePaths: ReadonlyArray<{
