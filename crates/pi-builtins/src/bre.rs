@@ -2018,6 +2018,10 @@ mod tests {
 			(&["-c", r"x*\`\{,2\}y"], "{,2}y\nxy\n", (0, "2\n")),
 			(&["-nx", r"x\`\{,2\}y"], lines, (0, "1:xy\n")),
 			(&["-n", r"x\`\{,2\}*y"], lines, (0, "1:xy\n10:xy z\n")),
+			// A second escape right after the first's interval repeats too, as
+			// in an ERE: each is the anchor at most twice.
+			(&["-c", r"x\`\{,2\}\`\{,2\}"], "x\n", (0, "1\n")),
+			(&["-cE", r"x\`{,2}\`{,2}"], "x\n", (0, "1\n")),
 			(&["-cE", r"x\`{,2}y"], "xy\nzz\nx`y\n", (0, "1\n")),
 			(&["-nE", r"x\'{,}y"], lines, (0, "1:xy\n10:xy z\n")),
 			(&["-n", "-e", r"x\`\{,2\}y", "-e", r"\(a\)\1"], lines, (0, "8:aa\n")),
