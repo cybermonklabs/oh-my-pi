@@ -6587,6 +6587,83 @@ mod tests {
 		);
 	}
 
+	/// In tr_TR.ISO-8859-9, a byte locale with Turkish case rules, a negated
+	/// bracket expression under `-i` leaves out the bytes outside ASCII that
+	/// the locale's table pairs with its members, as GNU grep 3.11 reads it:
+	/// `0xDD` (`İ`) is a case of `i`, and `0xFD` (`ı`) of `I`. Regressed: the
+	/// matcher folded ASCII alone, so `[^i]` held `0xDD`, and `printf
+	/// '\xdd\n' | grep -ic '[^i]'` counted 1 where GNU grep and S count 0. The
+	/// rest of the pattern keeps the matcher's folding (`[h-j]` does not hold
+	/// `0xDD`, as in GNU grep). The row runs where the system loads the locale
+	/// with those rules, and a test host takes the process's `LOCPATH`.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_byte_locale_with_turkish_case_rules_takes_the_bytes_of_its_table_as_cases() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let locale = "tr_TR.ISO-8859-9";
+		let mut vars = vec![("LC_ALL", locale)];
+		let locpath = std::env::var("LOCPATH").ok();
+		if let Some(locpath) = &locpath {
+			vars.push(("LOCPATH", locpath.as_str()));
+		}
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		for (key, value) in &vars {
+			probe.set_test_var(key, value);
+		}
+		let set = matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set);
+		if !set || !crate::locale::ctype_is_turkic(&probe) {
+			eprintln!("skipping: the {locale} locale is not installed, or has no Turkish case rules here");
+			return;
+		}
+		// Each row is the count of GNU grep 3.11 in the locale.
+		let rows: [(&str, &[u8], &[u8], u8); 19] = [
+			// `0xDD` is a case of `i`, so no member of `[^i]`; S counts so too.
+			("-ic", b"[^i]", b"\xdd\n", 0),
+			("-Eic", b"[^i]", b"\xdd\n", 0),
+			("-ic", b"[^ia]", b"\xdd\n", 0),
+			("-ic", b"[^i]", b"i\xdd\n", 0),
+			// `0xFD` is a case of `I`; S counts so too.
+			("-ic", b"[^I]", b"\xfd\n", 0),
+			("-Eic", b"[^I]", b"\xfd\n", 0),
+			("-ic", b"[^Ia]", b"\xfd\n", 0),
+			// Kept: the release before this fix counts as GNU grep does.
+			("-ic", b"[^i]", b"a\n", 1),
+			("-ic", b"[^i]", b"i\n", 0),
+			("-ic", b"[^i]", b"\xe9\n", 1),
+			("-ic", b"[^i]", b"\xfd\n", 1),
+			("-ic", b"[^I]", b"\xdd\n", 1),
+			("-ic", b"[^\xdd]", b"I\n", 1),
+			("-ic", b"[h-j]", b"\xdd\n", 0),
+			("-ic", b"\xdd", b"I\n", 0),
+			("-ic", b"\xdd", b"\xfd\n", 0),
+			("-ic", b"\xdd", b"\xdd\n", 1),
+			("-ic", b"i", b"i\n", 1),
+			("-ic", b"I", b"I\n", 1),
+		];
+		let mut differ = Vec::new();
+		for (flags, pattern, line, count) in rows {
+			let argv = [OsStr::new("grep"), OsStr::new(flags), OsStr::from_bytes(pattern)];
+			let (code, out, _) = crate::host::run_extra_bytes(&argv, line, Path::new("/"), &vars).await;
+			let expected = (i32::from(count == 0), format!("{count}\n").into_bytes());
+			if (code, &out) != (expected.0, &expected.1) {
+				differ.push(format!(
+					"grep {flags} {} on {}: expected {count}, got {}",
+					pattern.escape_ascii(),
+					line.escape_ascii(),
+					out.escape_ascii()
+				));
+			}
+		}
+		assert!(
+			differ.is_empty(),
+			"LC_ALL={locale}: {} of {} differ:\n{}",
+			differ.len(),
+			rows.len(),
+			differ.join("\n")
+		);
+	}
+
 	#[test]
 	fn a_bracket_range_with_a_byte_end_is_found() {
 		for (pattern, found) in [
