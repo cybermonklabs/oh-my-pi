@@ -4187,6 +4187,13 @@ mod testing {
 			self.env.insert(key.to_string(), value.to_string());
 		}
 
+		/// Replaces the filesystem of a test host. Like a host path it is not
+		/// bound to a cancellation token: a cancel reaches it only through
+		/// the host's cancel flag.
+		pub(crate) fn set_test_fs(&mut self, fs: &pi_vfs::Fs) {
+			self.paths = super::ShellPaths::new(self.paths.cwd().to_path_buf(), fs, None, std::iter::empty());
+		}
+
 		/// Requests cancellation on a test host.
 		pub(crate) fn cancel_for_test(&self) {
 			self.cancel.store(true, super::Ordering::Relaxed);
@@ -4209,6 +4216,33 @@ mod testing {
 		assert_eq!(super::pollable_fd(&null), None);
 		let (reader, _writer) = std::io::pipe().unwrap();
 		assert!(super::pollable_fd(&OpenFile::from(reader)).is_some());
+	}
+
+	/// A nonblocking pipe that is empty for now is not at its end: the read
+	/// waits for the producer, as the read of a blocking pipe does, where it
+	/// failed with `WouldBlock` at the first pause of the producer.
+	#[cfg(unix)]
+	#[test]
+	fn a_read_of_an_empty_nonblocking_pipe_waits_for_its_producer() {
+		use std::{
+			io::{Read as _, Write as _},
+			os::fd::AsFd as _,
+			time::Duration,
+		};
+
+		let (reader, mut writer) = std::io::pipe().unwrap();
+		nix::fcntl::fcntl(reader.as_fd(), nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK)).unwrap();
+		let (mut host, _capture) = Host::for_test("test", "", ".");
+		host.set_test_stdin(OpenFile::from(reader));
+		let producer = std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_millis(300));
+			writer.write_all(b"abc\n").unwrap();
+		});
+		let mut buf = [0; 16];
+		let read = host.stdin.read(&mut buf).expect("the read waits for the producer");
+		assert_eq!(&buf[..read], b"abc\n");
+		producer.join().unwrap();
+		assert_eq!(host.stdin.read(&mut buf).unwrap(), 0, "the producer is gone");
 	}
 
 	#[cfg(windows)]

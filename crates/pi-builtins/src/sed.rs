@@ -13057,6 +13057,181 @@ mod tests {
 		assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE);
 	}
 
+	/// A nonblocking pipe that is empty for now is not at its end. `sed` on
+	/// one whose producer writes 300 ms after the first read attempt reads
+	/// the line and writes it, as it does on a blocking pipe; the read failed
+	/// with `WouldBlock` and ended `sed` with an error.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn sed_waits_on_a_nonblocking_pipe_for_a_producer_that_writes_later() {
+		use std::{io::Write as _, time::Duration};
+
+		let dir = tempfile::tempdir().unwrap();
+		let (reader, mut writer) = std::io::pipe().unwrap();
+		nix::fcntl::fcntl(&reader, nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK)).unwrap();
+		let mut invocation = crate::extras::Invocation::new(
+			["sed", "-n", "w out", "-"].map(String::from).to_vec(),
+			dir.path().to_path_buf(),
+			pi_vfs::Fs::native(),
+		);
+		invocation.stdio[0] = crate::extras::Fd::from(reader);
+		let producer = std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_millis(300));
+			let _ = writer.write_all(b"abc\n");
+		});
+		let code = tokio::time::timeout(Duration::from_secs(10), crate::extras::run(invocation))
+			.await
+			.expect("sed did not end");
+		producer.join().unwrap();
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "abc\n");
+		assert_eq!(code, 0);
+	}
+
+	/// The wait for a nonblocking pipe still ends at the cancel: with its
+	/// producer open and silent, `sed` neither fails nor ends before the
+	/// cancel, and ends with the status of the cancel after it.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn cancel_reaches_sed_reading_a_nonblocking_pipe_with_a_silent_producer() {
+		use std::time::Duration;
+
+		let dir = tempfile::tempdir().unwrap();
+		let (reader, writer) = std::io::pipe().unwrap();
+		nix::fcntl::fcntl(&reader, nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK)).unwrap();
+		let mut invocation = crate::extras::Invocation::new(
+			["sed", "-n", "w out", "-"].map(String::from).to_vec(),
+			dir.path().to_path_buf(),
+			pi_vfs::Fs::native(),
+		);
+		let cancel = tokio_util::sync::CancellationToken::new();
+		invocation.cancel = Some(cancel.clone());
+		invocation.stdio[0] = crate::extras::Fd::from(reader);
+		let run = crate::extras::run(invocation);
+		tokio::pin!(run);
+		if let Ok(code) = tokio::time::timeout(Duration::from_millis(300), &mut run).await {
+			panic!("sed ended with status {code} while the producer was open");
+		}
+		cancel.cancel();
+		let code = tokio::time::timeout(Duration::from_secs(5), &mut run).await.expect("sed ignored the cancel");
+		drop(writer);
+		assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE);
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+	}
+
+	/// Native files, except that every write to a file raises the cancel flag
+	/// once it is made.
+	#[derive(Debug)]
+	struct CancelOnWriteFs {
+		inner:  pi_vfs::Fs,
+		cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	}
+
+	#[derive(Debug)]
+	struct CancelOnFileWrite {
+		inner:  pi_vfs::File,
+		cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	}
+
+	#[async_trait::async_trait]
+	impl pi_vfs::FileHandle for CancelOnFileWrite {
+		async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+			self.inner.read_async(buf).await
+		}
+
+		async fn write(&self, buf: &[u8]) -> std::io::Result<usize> {
+			let written = self.inner.write_async(buf).await?;
+			self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+			Ok(written)
+		}
+
+		async fn seek(&self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+			self.inner.seek_async(pos).await
+		}
+
+		async fn metadata(&self) -> std::io::Result<pi_vfs::Metadata> {
+			self.inner.metadata_async().await
+		}
+
+		async fn flush(&self) -> std::io::Result<()> {
+			self.inner.flush_async().await
+		}
+	}
+
+	#[async_trait::async_trait]
+	impl pi_vfs::FileSystem for CancelOnWriteFs {
+		async fn open(
+			&self,
+			path: &std::path::Path,
+			options: &pi_vfs::OpenOptions,
+		) -> std::io::Result<pi_vfs::File> {
+			let inner = self.inner.open_with(path, options).await?;
+			Ok(pi_vfs::File::from_handle(CancelOnFileWrite { inner, cancel: self.cancel.clone() }))
+		}
+
+		async fn metadata(&self, path: &std::path::Path) -> std::io::Result<pi_vfs::Metadata> {
+			self.inner.metadata(path).await
+		}
+
+		async fn read_dir(&self, path: &std::path::Path) -> std::io::Result<pi_vfs::ReadDir> {
+			self.inner.read_dir(path).await
+		}
+
+		async fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+			self.inner.remove_file(path).await
+		}
+
+		async fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+			self.inner.rename(from, to).await
+		}
+
+		async fn set_permissions(
+			&self,
+			path: &std::path::Path,
+			permissions: pi_vfs::Permissions,
+		) -> std::io::Result<()> {
+			self.inner.set_permissions(path, permissions).await
+		}
+	}
+
+	/// A cancel that lands while `sed -i` writes the last of its edit leaves
+	/// the input as it was: the original is neither replaced nor renamed
+	/// after the cancel, and no temporary file stays. The check after the
+	/// operand loop comes too late for this; the rename is done by then. The
+	/// filesystem here is not bound to the cancel, as a host path is not:
+	/// only the cancel flag tells.
+	async fn assert_a_cancel_during_the_final_write_keeps_the_input(option: &'static str) {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f"), "a\n").unwrap();
+		let cwd = dir.path().to_path_buf();
+		let code = tokio::task::spawn_blocking(move || {
+			let (mut host, _capture) = crate::host::Host::for_test("sed", "", &cwd);
+			let fs = pi_vfs::Fs::new(std::sync::Arc::new(CancelOnWriteFs {
+				inner:  pi_vfs::Fs::native(),
+				cancel: host.cancel_flag(),
+			}));
+			host.set_test_fs(&fs);
+			let parsed = <Sed as clap::Parser>::try_parse_from(["sed", option, "s/a/b/", "f"]).unwrap();
+			crate::host::run_caught::<Sed>(parsed, &mut host)
+		})
+		.await
+		.unwrap();
+		assert_eq!(std::fs::read_to_string(dir.path().join("f")).unwrap(), "a\n");
+		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "a file was left or made");
+		assert_ne!(code, 0);
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn sed_i_leaves_its_file_when_a_cancel_lands_during_the_final_write() {
+		assert_a_cancel_during_the_final_write_keeps_the_input("-i").await;
+	}
+
+	/// With a backup suffix the first rename is the original's: it must not
+	/// happen either.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn sed_i_with_a_backup_leaves_its_file_when_a_cancel_lands_during_the_final_write() {
+		assert_a_cancel_during_the_final_write_keeps_the_input("--in-place=.bak").await;
+	}
+
 	#[test]
 	fn alternation_takes_the_longest_match() {
 		// GNU sed 4.9's status, stdout and stderr on `stdin` under `LC_ALL=locale`.
