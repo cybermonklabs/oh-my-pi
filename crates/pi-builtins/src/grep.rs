@@ -2593,6 +2593,16 @@ fn build_matcher(
 	// `UTF8_ALPHA_SIZE_LIMIT`; elsewhere every pattern is built as before,
 	// with the ASCII classes.
 	let letters = utf8 && texts.iter().any(|text| text.contains("[:"));
+	// An operator after `` \` `` or `\'` reads as GNU grep reads it for the
+	// whole list. Where `-o` prints matches, GNU prints those it finds with an
+	// interval without a least count read as text after the anchor, in the
+	// lines it selects with the anchor repeated. The builtin finds them so
+	// too; where no line holds one it exits 1, and GNU 0 if it selected one.
+	let escape_interval =
+		match bre::grep_escape_interval(&texts, utf8, cli.word && !cli.line_regexp) {
+			bre::EscapeInterval::Repeated if prints_matches => bre::EscapeInterval::Text,
+			reading => reading,
+		};
 	if mode == MatchMode::Default {
 		// BRE is a distinct dialect, not ERE with different escaping: `\+` is
 		// the operator and a bare `+` is a literal. Translating through the
@@ -2610,6 +2620,7 @@ fn build_matcher(
 					bre::Backrefs::Unsupported,
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
+					escape_interval,
 				)
 			})
 			.collect::<Result<_, _>>()
@@ -2651,7 +2662,7 @@ fn build_matcher(
 		.iter()
 		.map(|text| {
 			bre::check_brackets(text, ignore_case)?;
-			bre::ere_to_rust(text)
+			bre::ere_to_rust(text, escape_interval)
 		})
 		.collect::<Result<Vec<_>, _>>()
 		.map_err(|e: bre::BreError| e.message().to_owned())?;

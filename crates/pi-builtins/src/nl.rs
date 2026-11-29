@@ -219,6 +219,7 @@ impl Style {
 					bre::Backrefs::Supported,
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
+					bre::EscapeInterval::Text,
 				)
 				.map_err(|error| Invalid::Fatal(error.message().to_owned()))?;
 				Regex::new(&ere)
