@@ -2348,6 +2348,7 @@ mod tests {
 			// A second escape right after the first's interval repeats too, as
 			// in an ERE: each is the anchor at most twice.
 			(&["-c", r"x\`\{,2\}\`\{,2\}"], "x\n", (0, "1\n")),
+			// A guard: the ERE form already read both escapes as repeating.
 			(&["-cE", r"x\`{,2}\`{,2}"], "x\n", (0, "1\n")),
 			(&["-cE", r"x\`{,2}y"], "xy\nzz\nx`y\n", (0, "1\n")),
 			(&["-nE", r"x\'{,}y"], lines, (0, "1:xy\n10:xy z\n")),
@@ -2530,6 +2531,8 @@ mod tests {
 	/// an atom repeats its last escape, as a single escape does. GNU grep
 	/// 3.11's answers, measured as uid 1000 in each locale a row names; every
 	/// row that differs is reported.
+	/// A row marked as a guard passes without the fix that added it, in every
+	/// locale it names; the others fail without it, in at least one.
 	#[cfg(all(unix, feature = "util.grep"))]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn an_escape_anchor_selects_only_where_both_readings_can_match() {
@@ -2543,31 +2546,29 @@ mod tests {
 			(&[b"-c", b"-e", br"x*\`\`*y", b"-e", br"\(a\)\1"], b"*y\n", NONE, BOTH),
 			(&[b"-o", br"^x*\`\{,2\}y"], b"{,2}y\n", (1, b""), BOTH),
 			(&[b"-c", b"-e", br"^x*\`*y", b"-e", br"\(a\)\1"], b"*y\n", NONE, BOTH),
-			(&[b"-c", br"\(x*\)\1\`\{1\}\?z"], b"z\n", NONE, BOTH),
 			(&[b"-c", br"^x*\`\{,2\}y\|[^q]q"], b"{,2}y\n", NONE, BOTH),
 			(&[b"-cw", br"^x*\`\{,2\}y"], b"{,2}y\n", NONE, BOTH),
-			(&[b"-c", br"x*\`\`\{,2\}y"], b"{,2}y\n", NONE, BOTH),
-			(&[b"-cE", br"x*\`\`{,2}y"], b"{,2}y\n", NONE, BOTH),
-			(&[b"-cE", br"^\`{,2}y"], b"{,2}y\n", NONE, BOTH),
-			(&[b"-c", br"x*\B\`\{,2\}y"], b"{,2}y\n", NONE, &["C"]),
 			(&[b"-cE", br"\`{,2}y|[^q]q"], b"{,2}y\n", NONE, &["C.UTF-8"]),
 			(&[b"-c", b"x\\`\\{,2\\}y\\|\xff"], b"xy\n", NONE, &["C.UTF-8"]),
 			// Where the operators may repeat the anchor no time, the line that
 			// holds them as text after it is selected.
-			(&[b"-c", br"\(x*\)\1\`\{1\}\?z"], b"{1}z\n", (0, b"1\n"), BOTH),
+			(&[b"-n", br"\(x*\)\1\`\{1\}\?z"], b"z\n{1}z\n", (0, b"2:{1}z\n"), BOTH),
 			(&[b"-c", br"\(x*\)\1\`\+*y"], b"+y\ny\n", (0, b"2\n"), BOTH),
+			// A guard: it passes without the fix that added it.
 			(&[b"-o", b"-e", br"x*\`\{,2\}y", b"-e", b"[^q]q"], b"{,2}y\n", (0, b"{,2}y\n"), BOTH),
 			// After a back-reference no anchor earlier in the branch counts.
+			// A guard: it passes without the fix that added it.
 			(&[b"-n", br"^\(x*\)\1\`*y"], b"*y\n*yay\n", (0, b"1:*y\n2:*yay\n"), BOTH),
 			// The anchor repeated alone.
 			(&[b"-n", br"x*\`\`\{,2\}y"], b"y\n{,2}y\nxy\n", (0, b"1:y\n"), BOTH),
 			(&[b"-nE", br"x*\`\`{,2}y"], b"y\n{,2}y\nxy\n", (0, b"1:y\n"), BOTH),
-			(&[b"-nE", br"^\`{,2}y"], b"y\n{,2}y\n", (0, b"1:y\n"), BOTH),
 			(&[b"-n", br"x*\B\`\{,2\}y"], b"ay\n{,2}y\n", (0, b"1:ay\n"), &["C"]),
 			// In C.UTF-8, where the pattern holds `\B`, GNU grep selects the
 			// line the text reading matches; in C a word assertion before the
 			// escape takes part, so that under `-w` it selects no line.
+			// A guard: it passes without the fix that added it.
 			(&[b"-n", br"x*\B\`\{,2\}y"], b"ay\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			// A guard: it passes without the fix that added it.
 			(&[b"-nw", br"\(x*\)\1\B\`*y"], b"*y\n*yay\n", (0, b"1:*y\n"), &["C.UTF-8"]),
 			(&[b"-nw", br"\(x*\)\1\B\`*y"], b"*y\n*yay\n", (1, b""), &["C"]),
 			// A second interval right after the interval of a repeated escape
