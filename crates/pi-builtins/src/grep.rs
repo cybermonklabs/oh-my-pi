@@ -902,10 +902,14 @@ struct PatternReading {
 	stand_ins:   Option<u32>,
 	/// `-i`.
 	ignore_case: bool,
+	/// Whether the locale has Turkish case rules ([`crate::locale::ctype_is_turkic`]),
+	/// asked only where `-i` runs in a UTF-8 locale: there the dotless `ı` is a
+	/// case of `I` alone, and `i` of `İ`.
+	turkic:      bool,
 }
 
 impl PatternReading {
-	fn new(patterns: &[Vec<u8>], utf8: bool, ignore_case: bool) -> Self {
+	fn new(patterns: &[Vec<u8>], utf8: bool, ignore_case: bool, turkic: bool) -> Self {
 		let held = |base: u32| {
 			patterns.iter().any(|pattern| {
 				pattern.utf8_chunks().any(|chunk| {
@@ -919,7 +923,7 @@ impl PatternReading {
 		} else {
 			None
 		};
-		Self { utf8, stand_ins, ignore_case }
+		Self { utf8, stand_ins, ignore_case, turkic }
 	}
 
 	/// `pattern` as the translators read it: outside a UTF-8 locale each byte
@@ -954,6 +958,11 @@ impl PatternReading {
 		self.finish(self.classes(translated).into_owned())
 	}
 
+	/// The letters that `-i` takes as cases of the dotless `ı` in this locale.
+	fn dotless_i(&self) -> bre::DotlessI {
+		bre::DotlessI::new(self.ignore_case, self.turkic)
+	}
+
 	/// `translated` with its classes as GNU grep reads them in a UTF-8 locale:
 	/// its letter classes as glibc's ([`bre::utf8_letter_classes`]) and under
 	/// `-i` folding case as glibc does ([`bre::case_as_glibc`], which reads the
@@ -962,7 +971,7 @@ impl PatternReading {
 		if !self.utf8 {
 			return translated;
 		}
-		let folded = bre::case_as_glibc(translated, self.ignore_case);
+		let folded = bre::case_as_glibc(translated, self.dotless_i(), false);
 		bre::utf8_letter_classes(folded, self.ignore_case)
 	}
 
@@ -973,7 +982,7 @@ impl PatternReading {
 		if !self.utf8 {
 			return self.finish(translated.into_owned());
 		}
-		self.finish(bre::case_as_glibc(translated, self.ignore_case).into_owned())
+		self.finish(bre::case_as_glibc(translated, self.dotless_i(), false).into_owned())
 	}
 
 	/// `pattern`, in the `regex` crate's syntax, as the matcher of this locale
@@ -1037,7 +1046,7 @@ impl PatternReading {
 					*tree = byte_literal(span, byte);
 				} else if self.ignore_case {
 					let literal = ast::ClassSetItem::Literal(ast::Literal::clone(literal));
-					let item = with_counterparts(span, literal, c..=c);
+					let item = with_counterparts(span, literal, c..=c, self.turkic, false);
 					if matches!(item, ast::ClassSetItem::Union(_)) {
 						*tree = Ast::class_bracketed(ast::ClassBracketed {
 							span,
@@ -1102,7 +1111,7 @@ impl PatternReading {
 				if self.byte(c).is_some() {
 					*item = ast::ClassSetItem::Empty(span);
 				} else if self.ignore_case {
-					*item = with_counterparts(span, item.clone(), c..=c);
+					*item = with_counterparts(span, item.clone(), c..=c, self.turkic, false);
 				}
 			},
 			ast::ClassSetItem::Range(range) => {
@@ -1110,18 +1119,18 @@ impl PatternReading {
 				if start.is_none() && end.is_none() {
 					if self.ignore_case {
 						let (span, chars) = (range.span, range.start.c..=range.end.c);
-						*item = with_counterparts(span, item.clone(), chars);
+						*item = with_counterparts(span, item.clone(), chars, self.turkic, true);
 					}
 					return;
 				}
 				let first = start.map_or(range.start.c, char::from);
 				let last = end.map_or(range.end.c, char::from);
 				if self.ignore_case {
-					let low = if start.is_some() { first } else { upper(first) };
-					let high = if end.is_some() { last } else { upper(last) };
+					let low = if start.is_some() { first } else { upper(first, self.turkic) };
+					let high = if end.is_some() { last } else { upper(last, self.turkic) };
 					if low <= high {
 						let span = range.span;
-						*item = upper_case_range(span, low, high);
+						*item = upper_case_range(span, low, high, self.turkic);
 						return;
 					}
 				}
@@ -1129,7 +1138,7 @@ impl PatternReading {
 				range.end = char_literal(range.end.span, last);
 			},
 			ast::ClassSetItem::Ascii(ascii) if self.ignore_case && !ascii.negated => {
-				let (span, cases) = (ascii.span, ascii_letter_cases(&ascii.kind));
+				let (span, cases) = (ascii.span, ascii_letter_cases(&ascii.kind, self.turkic));
 				if !cases.is_empty() {
 					let mut items = vec![item.clone()];
 					items.extend(class_items(span, cases));
@@ -1184,17 +1193,19 @@ fn holds_nothing(set: &ast::ClassSet) -> bool {
 
 /// `c`'s upper case in a UTF-8 locale, as GNU grep 3.11 reads it on glibc
 /// 2.41: Unicode 16.0's simple upper-case mapping ([`UPPER_RUNS`]), or `c`
-/// where it has none. `char::to_uppercase` would not do: it follows the
-/// toolchain's newer Unicode, and its full mappings make `ß` two characters
-/// where the locale keeps it, and `ᾀ` two where the locale gives `ᾈ`.
-fn upper(c: char) -> char {
-	mapped(&UPPER_RUNS, c)
+/// where it has none, and in a locale with Turkish case rules (`turkic`) `İ`
+/// for `i`. `char::to_uppercase` would not do: it follows the toolchain's
+/// newer Unicode, and its full mappings make `ß` two characters where the
+/// locale keeps it, and `ᾀ` two where the locale gives `ᾈ`.
+fn upper(c: char, turkic: bool) -> char {
+	if turkic && c == 'i' { 'İ' } else { mapped(&UPPER_RUNS, c) }
 }
 
 /// `c`'s lower case in a UTF-8 locale, as [`upper`] gives its upper case:
-/// Unicode 16.0's simple lower-case mapping ([`LOWER_RUNS`]), or `c`.
-fn lower(c: char) -> char {
-	mapped(&LOWER_RUNS, c)
+/// Unicode 16.0's simple lower-case mapping ([`LOWER_RUNS`]), or `c`, and in a
+/// locale with Turkish case rules `ı` for `I`.
+fn lower(c: char, turkic: bool) -> char {
+	if turkic && c == 'I' { 'ı' } else { mapped(&LOWER_RUNS, c) }
 }
 
 /// The character that `runs` ([`UPPER_RUNS`] or [`LOWER_RUNS`]) map `c` to,
@@ -1214,7 +1225,7 @@ fn mapped(runs: &[(u32, u32, u32, i32)], c: char) -> char {
 
 /// The bracket-expression items that hold the characters whose upper case
 /// ([`upper`]) is from `low` to `high`.
-fn upper_case_range(span: ast::Span, low: char, high: char) -> ast::ClassSetItem {
+fn upper_case_range(span: ast::Span, low: char, high: char, turkic: bool) -> ast::ClassSetItem {
 	let range = u32::from(low)..=u32::from(high);
 	let holds = |c: char| range.contains(&u32::from(c));
 	// Such a character is in the range, or is the lower case of a character
@@ -1223,8 +1234,8 @@ fn upper_case_range(span: ast::Span, low: char, high: char) -> ast::ClassSetItem
 		.clone()
 		.filter_map(char::from_u32)
 		.flat_map(|c| {
-			let lowered = lower(c);
-			[holds(upper(c)).then_some(c), (lowered != c && upper(lowered) == c).then_some(lowered)]
+			let lowered = lower(c, turkic);
+			[holds(upper(c, turkic)).then_some(c), (lowered != c && upper(lowered, turkic) == c).then_some(lowered)]
 		})
 		.flatten()
 		.chain(UNPAIRED_LOWER.iter().filter(|&&(_, up)| holds(up)).map(|&(c, _)| c))
@@ -1238,25 +1249,51 @@ fn upper_case_range(span: ast::Span, low: char, high: char) -> ast::ClassSetItem
 /// [`UNPAIRED_LOWER`] letters of that upper case. So `s`, `S` and `ſ` match
 /// each other; the Kelvin sign, its own upper case, matches only itself, as
 /// its lower case `k` pairs with `K`; and `ᲀ` matches `В` and `в`, which do
-/// not match it.
-fn counterparts(c: char) -> impl Iterator<Item = char> {
-	let up = upper(c);
-	let low = lower(up);
-	let pair = (low != up && upper(low) == up).then_some(low);
+/// not match it. With Turkish case rules (`turkic`) `i` and `İ` match each
+/// other and `I` and `ı` do, and no other pair of them.
+fn counterparts(c: char, turkic: bool) -> impl Iterator<Item = char> {
+	let up = upper(c, turkic);
+	let low = lower(up, turkic);
+	let pair = (low != up && upper(low, turkic) == up).then_some(low);
 	let unpaired =
 		UNPAIRED_LOWER.iter().filter(move |&&(_, of)| of == up).map(|&(letter, _)| letter);
 	std::iter::once(up).chain(pair).chain(unpaired).filter(move |&other| other != c)
 }
 
+/// The characters that a member `c` of a bracket expression matches without
+/// case: its [`counterparts`], except that, for the end or an inner letter of
+/// a range (`range`) with Turkish case rules (`turkic`), the four letters of
+/// `i` keep to the pairing of Unicode's simple case folding, `i` with `I` and
+/// no `ı` or `İ`, as GNU grep reads a range there by its collation, which
+/// none of those cases follow.
+fn member_counterparts(c: char, turkic: bool, range: bool) -> impl Iterator<Item = char> {
+	let folded = match (turkic && range, c) {
+		(true, 'i') => Some(Some('I')),
+		(true, 'I') => Some(Some('i')),
+		(true, 'ı' | 'İ') => Some(None),
+		_ => None,
+	};
+	folded
+		.into_iter()
+		.flatten()
+		.chain(counterparts(c, turkic).filter(move |_| folded.is_none()))
+}
+
 /// `item`, a member of a bracket expression that holds the characters
-/// `chars`, with the [`counterparts`] of each beside it.
+/// `chars` (the ends of a range where `range` says so), with the
+/// [`counterparts`] of each beside it.
 fn with_counterparts(
 	span: ast::Span,
 	item: ast::ClassSetItem,
 	chars: RangeInclusive<char>,
+	turkic: bool,
+	range: bool,
 ) -> ast::ClassSetItem {
-	let others: Vec<char> =
-		chars.clone().flat_map(counterparts).filter(|c| !chars.contains(c)).collect();
+	let others: Vec<char> = chars
+		.clone()
+		.flat_map(|c| member_counterparts(c, turkic, range))
+		.filter(|c| !chars.contains(c))
+		.collect();
 	if others.is_empty() {
 		return item;
 	}
@@ -1270,7 +1307,7 @@ fn with_counterparts(
 /// Unicode's simple case folding of them (the Kelvin sign for `k`, `ſ` for
 /// `s`) and their [`counterparts`] (`ı` for `i`). Without case `[:upper:]`
 /// and `[:lower:]` hold every letter, as in GNU grep.
-fn ascii_letter_cases(kind: &ast::ClassAsciiKind) -> Vec<char> {
+fn ascii_letter_cases(kind: &ast::ClassAsciiKind, turkic: bool) -> Vec<char> {
 	use ast::ClassAsciiKind as Kind;
 
 	let holds: fn(&u8) -> bool = match kind {
@@ -1292,7 +1329,7 @@ fn ascii_letter_cases(kind: &ast::ClassAsciiKind) -> Vec<char> {
 	folded
 		.iter()
 		.flat_map(|range| range.start()..=range.end())
-		.chain(letters.iter().copied().flat_map(counterparts))
+		.chain(letters.iter().copied().flat_map(|c| counterparts(c, turkic)))
 		.filter(|c| !letters.contains(c))
 		.collect()
 }
@@ -1958,6 +1995,9 @@ struct Backrefs {
 	first_bytes: Option<ByteSet>,
 	ignore_case: bool,
 	utf8:        bool,
+	/// Whether the locale has Turkish case rules, which pair `i` with `İ` and
+	/// `I` with `ı` under `-i`.
+	turkic:      bool,
 	/// The buffers of finished searches, for the next ones.
 	caches:      Arc<parking_lot::Mutex<Vec<BackrefCache>>>,
 }
@@ -1996,6 +2036,7 @@ impl Backrefs {
 		line: bool,
 		ignore_case: bool,
 		utf8: bool,
+		turkic: bool,
 	) -> Result<Self, String> {
 		let wrapped: Vec<String> = patterns
 			.iter()
@@ -2060,6 +2101,7 @@ impl Backrefs {
 			first_bytes,
 			ignore_case,
 			utf8,
+			turkic,
 			caches: Arc::default(),
 		})
 	}
@@ -2194,7 +2236,9 @@ impl Backrefs {
 			let (ours, our_len) = self.unit(text, from)?;
 			let (theirs, their_len) = self.unit(haystack, to)?;
 			let same = match (ours, theirs) {
-				(Ok(ours), Ok(theirs)) => ours == theirs || upper(ours) == upper(theirs),
+				(Ok(ours), Ok(theirs)) => {
+					ours == theirs || upper(ours, self.turkic) == upper(theirs, self.turkic)
+				},
 				(Err(ours), Err(theirs)) => ours.eq_ignore_ascii_case(&theirs),
 				_ => false,
 			};
@@ -2280,6 +2324,17 @@ impl BackrefSearch<'_> {
 				let byte = haystack.get(at).copied();
 				let read = match nfa.state(state) {
 					State::Match { .. } => {
+						// Under `-i` with Turkish case rules GNU grep finds no match
+						// of a back-reference pattern that is a whole line of ASCII
+						// ending in `i` (measured: `\(i\)\1` selects `iix` and `iİ`
+						// and not `ii`).
+						if backrefs.turkic
+							&& start == 0 && at == haystack.len()
+							&& haystack.last() == Some(&b'i')
+							&& haystack.is_ascii()
+						{
+							break;
+						}
 						found = found.max(Some(at));
 						if !longest || at == haystack.len() {
 							return Ok(found);
@@ -2514,7 +2569,7 @@ fn split_back_references<'t, P: AsRef<str>>(
 	let backrefs = if written.is_empty() {
 		None
 	} else {
-		Some(Backrefs::new(&written, cli.word, cli.line_regexp, ignore_case, utf8)?)
+		Some(Backrefs::new(&written, cli.word, cli.line_regexp, ignore_case, utf8, reading.turkic)?)
 	};
 	Ok((plain, plain_texts, backrefs))
 }
@@ -2558,10 +2613,13 @@ fn build_matcher(
 			.map_err(|error| error.to_string());
 	}
 
+	// Turkish case rules take `ı` as a case of `I` alone; the locale is asked
+	// for them only where `-i` folds case in a UTF-8 locale.
+	let turkic = utf8 && ignore_case && crate::locale::ctype_is_turkic(host);
 	// The translators read text: outside a UTF-8 locale (the C locale) each
 	// byte is a character, as GNU grep reads it, and in a UTF-8 one a byte that
 	// is not UTF-8 stands in as a character no pattern holds.
-	let reading = PatternReading::new(patterns, utf8, ignore_case);
+	let reading = PatternReading::new(patterns, utf8, ignore_case, turkic);
 	let texts: Vec<String> = patterns.iter().map(|pattern| reading.text(pattern)).collect();
 
 	// Under `-v` or `-L` an empty pattern list (`-f` of an empty file) is still
@@ -6095,6 +6153,84 @@ mod tests {
 				let shown: Vec<String> =
 					args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
 				assert_eq!((code, out.as_slice()), (0, expected), "LC_ALL=C.UTF-8 grep {shown:?}");
+			}
+		}
+	}
+
+	/// GNU grep 3.11's answers, measured in locales made with `localedef`. In
+	/// one with Turkish case rules, which take `i` to `İ` (tr_TR.UTF-8,
+	/// az_AZ.UTF-8, crh_UA.UTF-8, ku_TR.UTF-8, tt_RU.UTF-8@iqtelif), `-i` takes
+	/// the dotless `ı` as a case of `I` alone, so `i` does not match it, as a
+	/// pattern letter, a word, through `-F` or `-E`, or as a member of a list,
+	/// and `[h-j]` does not hold it; `ı` does not match `i` either. az_IR.UTF-8,
+	/// an Azerbaijani locale without those rules, takes `ı` as a case of `i` too,
+	/// as other UTF-8 locales do. The test runs tr_TR.UTF-8 and crh_UA.UTF-8 for
+	/// those rules and az_IR.UTF-8 for an Azerbaijani locale without them, each
+	/// where the system loads it. glibc's data gives the first two Turkish case
+	/// rules, so there a probe that misses them fails the test; elsewhere such a
+	/// locale is skipped. A test host has no environment of its own, so each
+	/// takes the process's `LOCPATH`, which names where such locales are made.
+	/// Regressed: `-i` took `ı` as a case of `i` in every UTF-8 locale.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_dotless_i_is_no_case_of_i_under_turkish_case_rules() {
+		let locpath = std::env::var("LOCPATH").ok();
+		let host_in = |locale: &str, stdin: &str| {
+			let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			if let Some(locpath) = &locpath {
+				host.set_test_var("LOCPATH", locpath);
+			}
+			(host, capture)
+		};
+		for (locale, turkish) in
+			[("tr_TR.UTF-8", true), ("crh_UA.UTF-8", true), ("az_IR.UTF-8", false)]
+		{
+			let (probe, _) = host_in(locale, "");
+			if !crate::locale::ctype_is_utf8(&probe) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			if turkish && !crate::locale::ctype_is_turkic(&probe) {
+				assert!(
+					!cfg!(all(target_os = "linux", target_env = "gnu")),
+					"{locale} loads here without Turkish case rules"
+				);
+				eprintln!("skipping: the {locale} locale has no Turkish case rules here");
+				continue;
+			}
+			for (args, stdin, under_turkish_rules, otherwise) in [
+				(&["-ic", "i"][..], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-iwc", "i"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-iFc", "i"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-iEc", "i|x"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "[i]"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "[^i]"], "\u{131}\n", (0, "1\n"), Some((1, "0\n"))),
+				(&["-Eic", "[h-j]"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "\u{131}"], "i\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-iwc", "\u{131}"], "i\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "[\u{131}]"], "i\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "[^\u{131}]"], "i\n", (0, "1\n"), Some((1, "0\n"))),
+				(&["-ic", r"\(i\)\1"], "ii\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", r"\(i\)\1"], "iix\n", (0, "1\n"), Some((0, "1\n"))),
+				(&["-ic", r"\([a-z]\)\1"], "ii\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "[I-Z]"], "\u{131}\n", (0, "1\n"), Some((0, "1\n"))),
+				// Outside Turkish case rules, C.UTF-8's rows pin these.
+				(&["-ic", "I"], "\u{131}\n", (0, "1\n"), None),
+				(&["-ic", "\u{131}"], "I\n", (0, "1\n"), None),
+				(&["-ic", "[^I]"], "\u{131}\n", (1, "0\n"), None),
+			] {
+				let Some(expected) = (if turkish { Some(under_turkish_rules) } else { otherwise })
+				else {
+					continue;
+				};
+				let (mut host, capture) = host_in(locale, stdin);
+				let code = run_parsed(args, &mut host).await;
+				assert_eq!(
+					(code, capture.stdout()),
+					(expected.0, expected.1.as_bytes().to_vec()),
+					"LC_ALL={locale} grep {args:?} on {stdin:?}: {}",
+					capture.err()
+				);
 			}
 		}
 	}
