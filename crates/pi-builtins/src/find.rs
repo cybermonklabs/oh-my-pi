@@ -6576,10 +6576,14 @@ mod tests {
 
 	/// Parentheses are read without recursion: a nest 10,000 deep, which GNU
 	/// findutils 4.10 reads, is read, and one left unclosed is refused as GNU
-	/// refuses it. Evaluating an expression and dropping it recurse once for
-	/// each level it keeps, so one that keeps more than 1,000 is refused with
-	/// exit 1, where GNU takes minutes. Each runs on a 1 MiB stack, which
-	/// recursing for every parenthesis overflows.
+	/// refuses it. GNU reads `! \( ! \( … \) \)` nested 23,937 deep (24,000
+	/// overflows its own stack), so an expression is refused, with exit 1, only
+	/// where its tree is more than 30,000 matchers deep: a tree 30,000 deep
+	/// (29,999 pairs of `-true \(` over one matcher) is evaluated, notified
+	/// and dropped, with no overflow, on the 1 MiB stack each runs on here
+	/// (walking a tree by recursion overflowed it past 3,600 levels), and one
+	/// of 30,001 (30,000 pairs) is refused. An even count of `!` keeps the
+	/// match, so the `!` rows use one.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn parentheses_nested_deep_are_read_or_refused() {
 		let (_dir, root) = fixture();
@@ -6589,12 +6593,12 @@ mod tests {
 			.enable_all()
 			.build()
 			.unwrap();
-		let nest = |depth: usize, open: &[&str], closed: bool| {
+		let nest = |depth: usize, open: &[&str], leaf: &[&str], closed: bool| {
 			let mut args = vec![".".to_owned()];
 			for _ in 0..depth {
 				args.extend(open.iter().map(|arg| (*arg).to_owned()));
 			}
-			args.extend(["-name".to_owned(), "a.txt".to_owned()]);
+			args.extend(leaf.iter().map(|arg| (*arg).to_owned()));
 			if closed {
 				args.extend(std::iter::repeat_n(")".to_owned(), depth));
 			}
@@ -6606,15 +6610,27 @@ mod tests {
 			})
 		};
 		let unclosed = "find: invalid expression; I was expecting to find a ')' somewhere but did not see one.\n";
-		let too_deep = "find: the expression is nested more than 1000 levels deep\n";
-		for (depth, open, closed, expected) in [
-			(10_000, &["("][..], true, (0, "./a.txt\n", "")),
-			(10_000, &["("][..], false, (1, "", unclosed)),
-			(100_000, &["!", "("][..], true, (1, "", too_deep)),
-			(100_000, &["-true", "("][..], true, (1, "", too_deep)),
+		let too_deep = "find: the expression is nested more than 30000 levels deep\n";
+		let name = &["-name", "a.txt"][..];
+		let print = &["-name", "a.txt", "-print"][..];
+		for (depth, open, leaf, closed, expected) in [
+			(10_000, &["("][..], name, true, (0, "./a.txt\n", "")),
+			(10_000, &["("][..], name, false, (1, "", unclosed)),
+			(5_000, &["!", "("][..], name, true, (0, "./a.txt\n", "")),
+			(29_998, &["!", "("][..], name, true, (0, "./a.txt\n", "")),
+			(29_999, &["-true", "("][..], name, true, (0, "./a.txt\n", "")),
+			// A leaf with a side effect is evaluated by the second walk, not the
+			// first; this one is two matchers deep.
+			(29_998, &["!", "("][..], print, true, (0, "./a.txt\n", "")),
+			(30_000, &["!", "("][..], name, true, (1, "", too_deep)),
+			(30_000, &["-true", "("][..], name, true, (1, "", too_deep)),
 		] {
-			let (code, out, err) = nest(depth, open, closed).await.unwrap();
-			assert_eq!((code, out.as_str(), err.as_str()), expected, "{depth} x {open:?}, closed: {closed}");
+			let (code, out, err) = nest(depth, open, leaf, closed).await.unwrap();
+			assert_eq!(
+				(code, out.as_str(), err.as_str()),
+				expected,
+				"{depth} x {open:?} {leaf:?}, closed: {closed}"
+			);
 		}
 		runtime.shutdown_background();
 	}
