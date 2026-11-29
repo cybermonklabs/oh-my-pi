@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the raw SSE debug buffer keeping up to 1,000 evicted responses past its bounds
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
