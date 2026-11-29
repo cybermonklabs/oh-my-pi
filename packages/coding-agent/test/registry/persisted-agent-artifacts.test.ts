@@ -142,4 +142,39 @@ describe("a restored subagent's root session", () => {
 			expect(registry.get("Helper")?.history?.rootSessionId).toBe(subagentRoot);
 		}
 	}, 15_000);
+
+	it("names no main session on a grandchild a scan scoped to an agent the registry does not hold restores", async () => {
+		// Regression: a scan scoped to a subagent the registry does not hold (a worker whose mirror has not seen the
+		// subagent yet, a subagent unregistered while the scan ran) records the scanned transcript's own session, the
+		// subagent's, as the grandchild's main session; the main session's later scan keeps that record, so its
+		// subagent tree cost leaves the grandchild out.
+		using tempDir = TempDir.createSync("@omp-artifacts-unheld-scope-");
+		const dir = tempDir.path();
+		const rootFile = path.join(dir, "main.jsonl");
+		await Bun.write(
+			rootFile,
+			`${JSON.stringify({ type: "session", id: "root-session", timestamp: "2026-08-07T10:30:00.000Z" })}\n`,
+		);
+		// The subagent's transcript names its own session (`s0`) in its header.
+		const subagentFile = path.join(dir, "main", "Worker.jsonl");
+		await Bun.write(subagentFile, `${transcript()}\n`);
+		await Bun.write(path.join(dir, "main", "Worker", "Helper.jsonl"), `${transcript()}\n${SPENT}\n`);
+
+		const registry = new AgentRegistry();
+		await registerPersistedSubagents(registry, subagentFile, { rootParentId: "Worker" });
+		await registerPersistedSubagents(registry, rootFile);
+
+		const total = sumSubagentTreeCost({
+			refs: registry.list(),
+			observers: new SessionObserverRegistry(),
+			rootSessionFile: rootFile,
+			rootSessionId: "root-session",
+			sessionCosts: new WeakMap(),
+		});
+		// No main session on the grandchild: it counts by its transcript, under the main session's file.
+		expect({ rootSessionId: registry.get("Helper")?.history?.rootSessionId, total }).toEqual({
+			rootSessionId: undefined,
+			total: expect.closeTo(0.5, 10),
+		});
+	}, 15_000);
 });

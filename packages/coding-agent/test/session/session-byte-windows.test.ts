@@ -51,6 +51,8 @@ const RENAMED: SessionTitleUpdate = {
 	updatedAt: "2026-11-27T00:00:02.000Z",
 };
 const CLEARED: SessionTitleUpdate = { title: "", source: "user", updatedAt: "2026-11-27T00:00:03.000Z" };
+/** A title slot without a time, which a store's write keeps as title metadata every read takes for none. */
+const UNTIMED: SessionTitleUpdate = { title: "X", updatedAt: "" };
 /** A header and an entry: longer than the title slot, without one. */
 const LONG = `${JSON.stringify({ type: "session", version: 3, id: "s", timestamp: "t", cwd: "/p" })}\n${JSON.stringify({ type: "custom", data: "x".repeat(300) })}\n`;
 
@@ -62,6 +64,8 @@ interface Body {
 	readonly retitle?: SessionTitleUpdate;
 	/** The store drops the title metadata it keeps beside the bytes, as a store from before that metadata left it. */
 	readonly forgetTitle?: true;
+	/** The value the store then keeps as the session's title metadata, one its reads take for none. */
+	readonly titleValue?: string;
 }
 
 const BODIES: readonly Body[] = [
@@ -83,6 +87,18 @@ const BODIES: readonly Body[] = [
 	},
 	{ id: "bom", name: "an untitled body that starts with a UTF-8 byte-order mark", written: "\uFEFFabc" },
 	{ id: "multibyte", name: "untitled multi-byte text", written: "aé漢😀z" },
+	{
+		id: "untimed",
+		name: "a body whose title slot has no time, kept as title metadata read as none",
+		written: `${serializeTitleSlot(UNTIMED)}${LONG}`,
+	},
+	{
+		id: "malformed",
+		name: "an untitled body whose title metadata is malformed",
+		written: LONG,
+		// Cut short before its closing brace: no JSON, though its text holds a time.
+		titleValue: '{"title":"X","updatedAt":"2026-11-27T00:00:01.000Z"',
+	},
 ];
 
 /** The text `readText` gives: the stored bytes, with the slot of the title the session was given over their head. */
@@ -302,6 +318,11 @@ interface Store {
 	path(body: Body): string;
 	/** Drop the title metadata the store keeps for `path` beside its bytes (none where the title is the stored slot). */
 	forgetTitle(path: string): Promise<void>;
+	/**
+	 * Keep `value` as the title metadata for `path`, where the store keeps it as one value (the title hash of Redis
+	 * storage); a store that keeps none beside the bytes, or keeps it in columns of its own, is left as it is.
+	 */
+	holdTitleValue(path: string, value: string): Promise<void>;
 }
 
 function sessionPath(body: Body): string {
@@ -315,6 +336,7 @@ async function memoryStore(): Promise<Store> {
 		reopen: async () => storage,
 		path: sessionPath,
 		forgetTitle: async () => {},
+		holdTitleValue: async () => {},
 	};
 }
 
@@ -327,6 +349,7 @@ async function fileStore(cleanup: AsyncDisposableStack): Promise<Store> {
 		reopen: async () => new FileSessionStorage(),
 		path: body => dir.join(`${body.id}.jsonl`),
 		forgetTitle: async () => {},
+		holdTitleValue: async () => {},
 	};
 }
 
@@ -369,6 +392,7 @@ async function sqlStore(adapter: SqlSessionStorageAdapter, url: string, cleanup:
 				[path],
 			);
 		},
+		holdTitleValue: async () => {},
 	};
 }
 
@@ -405,6 +429,10 @@ async function redisStore(url: string | undefined, cleanup: AsyncDisposableStack
 		async forgetTitle(path) {
 			if (fake) await fake.hdel(`${prefix}title`, path);
 			else await first.send("HDEL", [`${prefix}title`, path]);
+		},
+		async holdTitleValue(path, value) {
+			if (fake) await fake.hset(`${prefix}title`, path, value);
+			else await first.send("HSET", [`${prefix}title`, path, value]);
 		},
 	};
 }
@@ -484,7 +512,11 @@ for (const backend of BACKENDS) {
 				if (body.retitle) await opened.writer.updateSessionTitle(path, body.retitle);
 			}
 			await opened.writer.drain();
-			for (const body of BODIES) if (body.forgetTitle) await opened.forgetTitle(opened.path(body));
+			for (const body of BODIES) {
+				const path = opened.path(body);
+				if (body.forgetTitle) await opened.forgetTitle(path);
+				if (body.titleValue !== undefined) await opened.holdTitleValue(path, body.titleValue);
+			}
 			reader = await opened.reopen();
 		}, 60_000);
 
