@@ -3,6 +3,7 @@
  * subagent, and how its adoption lives on across that worker's life (INFRA-5582 part 9, plan D1, check
  * c-busy-worker-park). Real child `AgentSession`s homed on one pooled worker (the direct-module entry, wrapped by
  * a test fixture), watched from main as a focused view watches them, against a scripted OpenAI-compatible server.
+ * Also what main keeps of the subagents of a worker that exits, as a crash ends it.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -10,11 +11,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { __resetDirsFromEnvForTests, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import type { CustomToolContext } from "../../src/extensibility/custom-tools/types";
 import { IrcBus } from "../../src/irc/bus";
+import { MCPManager } from "../../src/mcp/manager";
+import { bindObserverRowsToParks } from "../../src/modes/observer-park-binding";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
@@ -23,7 +28,7 @@ import type { AuthStorage } from "../../src/session/auth-storage";
 import { CostGate } from "../../src/session/cost-gate";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
-import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
+import { type ExecutorOptions, followMCPTools, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import type { AgentDefinition } from "../../src/task/types";
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
@@ -33,8 +38,11 @@ import {
 	setSubagentWorkerPoolForTests,
 } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
+import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
 import type { SubagentHeapRequest, SubagentHeapWritten } from "../fixtures/subagent-heap-hook";
+import type { SubagentUnpublishedScope } from "../fixtures/subagent-unpublished-hook";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { Cleanups, runEach } from "../helpers/cleanup";
 import {
 	collectGarbage,
 	HeapGraph,
@@ -62,6 +70,17 @@ const HELD_STALL_MS = 3_000;
 const HEAP_CHANNEL = "omp-test-subagent-heap";
 /** Named in `test/fixtures/subagent-stall-hook.ts`, which listens on it in each worker. */
 const STALL_CHANNEL = "omp-test-subagent-stall";
+/** Each hook's bound: above its longest wait (the lifecycle's dispose, MCP shutdown, the temp dir's removal). */
+const HOOK_TIMEOUT_MS = 60_000;
+/** A stdio MCP server whose loader tool adds {@link LOADED_TOOL} while a call to it runs. */
+const LAZY_LOADER_MCP = path.join(import.meta.dir, "..", "fixtures", "lazy-loader-mcp.ts");
+/** `server/tool` of the tool each lazy-loader server adds. */
+const ALPHA_LOADED = `alpha/${LOADED_TOOL}`;
+const BETA_LOADED = `beta/${LOADED_TOOL}`;
+/** A scope no session opened: a view opened from it starts with no scoped tool. */
+const EMPTY_SEED = "never-opened";
+/** The context of the owning session's own MCP calls here: the loader takes no arguments for it to resolve. */
+const OWNER_CONTEXT = {} as CustomToolContext;
 
 /** The task a subagent named `name` runs; the scripted model answers it with {@link answerOf}. */
 function taskOf(name: string): string {
@@ -94,11 +113,28 @@ function isChatMessage(value: unknown): value is ChatMessage {
 	return typeof value === "object" && value !== null && typeof Reflect.get(value, "role") === "string";
 }
 
-function chunks(text: string): string {
+/** One streamed model reply: text, or a call of the function `tool` with no arguments. */
+type ScriptedReply = { readonly text: string } | { readonly tool: string };
+
+function chunks(reply: ScriptedReply): string {
 	const base = { id: "chatcmpl-fake", object: "chat.completion.chunk", created: 0, model: "fake-model" };
+	const delta =
+		"text" in reply
+			? { role: "assistant", content: reply.text }
+			: {
+					role: "assistant",
+					tool_calls: [
+						{
+							index: 0,
+							id: `call_${reply.tool}`,
+							type: "function",
+							function: { name: reply.tool, arguments: "{}" },
+						},
+					],
+				};
 	const frames = [
-		{ ...base, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
-		{ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+		{ ...base, choices: [{ index: 0, delta, finish_reason: null }] },
+		{ ...base, choices: [{ index: 0, delta: {}, finish_reason: "text" in reply ? "stop" : "tool_calls" }] },
 		{ ...base, choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } },
 	];
 	return `${frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("")}data: [DONE]\n\n`;
@@ -111,23 +147,31 @@ interface TurnGate {
 
 /**
  * Scripted model. A subagent's own turn (its system prompt carries {@link AGENT_MARKER}) is read from its last
- * user message: {@link taskOf}`(name)` → {@link answerOf}`(name)`, held first while a {@link gate} for `name`
- * is set; {@link followUpOf}`(name)` → `remembered <name>` when the request also carries that task and its
- * answer, else `forgot <name>`. Everything else → `pong`.
+ * user message: {@link taskOf}`(name)` → first a call of the function {@link callsFirst} names for `name`, if any,
+ * then {@link answerOf}`(name)` once that call answered `ok` (else `tool failed: <result>`), the answering turn held
+ * first while a {@link gate} for `name` is set; {@link followUpOf}`(name)` → `remembered <name>` when the request
+ * also carries that task and its answer, else `forgot <name>`. Everything else → `pong`.
  */
 class ParkModelServer {
 	readonly #server: Bun.Server<undefined>;
 	readonly #gates = new Map<string, TurnGate>();
+	/** Per subagent name, the function its task turn calls before it answers. */
+	readonly #firstCalls = new Map<string, string>();
 
 	constructor() {
 		this.#server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => this.#fetch(request) });
 	}
 
-	/** Hold the next task turn of `name` until `open()`; `held` resolves once that turn waits. */
+	/** Hold the next turn that answers `name`'s task until `open()`; `held` resolves once that turn waits. */
 	gate(name: string): { held: Promise<void>; open: () => void } {
 		const gate: TurnGate = { held: Promise.withResolvers<void>(), open: Promise.withResolvers<void>() };
 		this.#gates.set(name, gate);
 		return { held: gate.held.promise, open: () => gate.open.resolve() };
+	}
+
+	/** Make the task of `name` call the function `tool` (no arguments) before the turn that answers it. */
+	callsFirst(name: string, tool: string): void {
+		this.#firstCalls.set(name, tool);
 	}
 
 	async writeModelsYml(agentDir: string): Promise<string> {
@@ -172,22 +216,33 @@ class ParkModelServer {
 			.join("\n");
 		const lastUser = messageText(messages.findLast(message => message.role === "user")?.content);
 		const turn = systemText.includes(AGENT_MARKER) ? TURN_PATTERN.exec(lastUser) : null;
-		let reply = "pong";
+		let reply: ScriptedReply = { text: "pong" };
 		if (turn?.[1] === "follow-up") {
 			const name = turn[2]!;
 			const said = (role: string, text: string) =>
 				messages.some(message => message.role === role && messageText(message.content).includes(text));
-			reply =
-				said("user", taskOf(name)) && said("assistant", answerOf(name)) ? `remembered ${name}` : `forgot ${name}`;
+			reply = {
+				text:
+					said("user", taskOf(name)) && said("assistant", answerOf(name))
+						? `remembered ${name}`
+						: `forgot ${name}`,
+			};
 		} else if (turn?.[1] === "task") {
 			const name = turn[2]!;
-			const gate = this.#gates.get(name);
-			if (gate) {
-				this.#gates.delete(name);
-				gate.held.resolve();
-				await gate.open.promise;
+			const firstCall = this.#firstCalls.get(name);
+			const last = messages.at(-1);
+			if (firstCall !== undefined && last?.role !== "tool") {
+				reply = { tool: firstCall };
+			} else {
+				const gate = this.#gates.get(name);
+				if (gate) {
+					this.#gates.delete(name);
+					gate.held.resolve();
+					await gate.open.promise;
+				}
+				const result = firstCall === undefined ? "ok" : messageText(last?.content).trim();
+				reply = { text: result === "ok" ? answerOf(name) : `tool failed: ${result}` };
 			}
-			reply = answerOf(name);
 		}
 		return new Response(chunks(reply), { headers: { "content-type": "text/event-stream" } });
 	}
@@ -492,7 +547,8 @@ let modelRegistry: ModelRegistry;
 let settings: Settings;
 let jobs: AsyncJobManager;
 let eventBus: EventBus;
-const cleanups: Array<() => unknown> = [];
+/** Each case's own resources, each added as it is taken; teardown releases them newest first, each on its own. */
+const cleanups = new Cleanups();
 
 function setEnv(key: string, value: string | undefined): void {
 	if (value === undefined) {
@@ -504,8 +560,8 @@ function setEnv(key: string, value: string | undefined): void {
 	}
 }
 
-/** Settings of the test's runs; `idleTtlMs` 0 parks only on the test's own `park`. */
-function isolatedSettings(idleTtlMs: number): Settings {
+/** Settings of the test's runs, with `overrides` on top; `idleTtlMs` 0 parks only on the test's own `park`. */
+function isolatedSettings(idleTtlMs: number, overrides: Readonly<Record<string, unknown>> = {}): Settings {
 	return Settings.isolated({
 		"task.agentIdleTtlMs": idleTtlMs,
 		"task.completionProbe": false,
@@ -516,6 +572,7 @@ function isolatedSettings(idleTtlMs: number): Settings {
 		"advisor.enabled": false,
 		"async.enabled": true,
 		modelRoles: { default: MODEL },
+		...overrides,
 	});
 }
 
@@ -564,25 +621,31 @@ beforeEach(async () => {
 	eventBus = new EventBus();
 	pool = workerPool("subagent-heap-worker.ts", 600_000);
 	setSubagentWorkerPoolForTests(pool);
-});
+}, HOOK_TIMEOUT_MS);
 
-afterEach(async () => {
-	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-	await AgentLifecycleManager.global().dispose();
-	setSubagentWorkerPoolForTests(undefined);
-	pool.dispose();
-	server.stop();
-	await jobs.dispose({ timeoutMs: 1_000 });
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
-	authStorage.close();
-	AgentStorage.close();
-	closeModelCache();
-	for (const key of ENV_KEYS) setEnv(key, savedEnv[key]);
-	__resetDirsFromEnvForTests();
-	await removeWithRetries(root);
-});
+afterEach(
+	() =>
+		runEach([
+			() => cleanups.run(),
+			() => AgentLifecycleManager.global().dispose(),
+			() => setSubagentWorkerPoolForTests(undefined),
+			() => pool.dispose(),
+			() => server.stop(),
+			() => jobs.dispose({ timeoutMs: 1_000 }),
+			() => AgentLifecycleManager.resetGlobalForTests(),
+			() => AgentRegistry.resetGlobalForTests(),
+			() => IrcBus.resetGlobalForTests(),
+			() => authStorage.close(),
+			() => AgentStorage.close(),
+			() => closeModelCache(),
+			() => {
+				for (const key of ENV_KEYS) setEnv(key, savedEnv[key]);
+				__resetDirsFromEnvForTests();
+			},
+			() => removeWithRetries(root),
+		]),
+	HOOK_TIMEOUT_MS,
+);
 
 function runOptions(name: string, extra: Partial<ExecutorOptions> = {}): ExecutorOptions {
 	return {
@@ -632,7 +695,7 @@ function installColdReviver(): void {
 		modelRegistry,
 		agentId: MAIN_AGENT_ID,
 	});
-	cleanups.push(() => session.dispose());
+	cleanups.add(() => session.dispose());
 	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
 		createPersistedSubagentReviverFactory({
 			session,
@@ -681,6 +744,177 @@ async function runWatchedAndPark(name: string): Promise<{ worker: SubagentWorker
 	// The park's dispose of the live session ends on the worker before the park settles.
 	await AgentLifecycleManager.global().park(name);
 	return { worker, events };
+}
+
+/** A main-thread MCP manager over two lazy-loader servers, `alpha` and `beta`; teardown disconnects it. */
+async function connectLazyLoaders(): Promise<MCPManager> {
+	const manager = new MCPManager(cwd);
+	cleanups.add(() => manager.disconnectAll());
+	// No startup deadline: a server still starting would leave its loader out of the run's tools.
+	await manager.connectServers(
+		{
+			alpha: { type: "stdio", command: process.execPath, args: [LAZY_LOADER_MCP] },
+			beta: { type: "stdio", command: process.execPath, args: [LAZY_LOADER_MCP] },
+		},
+		{},
+		undefined,
+		0,
+	);
+	return manager;
+}
+
+/** Observer rows of the runs on the test's event bus, as the TUI keeps them: each leaves when its agent parks. */
+function observeRows(): SessionObserverRegistry {
+	const observers = new SessionObserverRegistry();
+	cleanups.add(() => observers.dispose());
+	observers.subscribeToEventBus(eventBus, eventBus);
+	cleanups.add(bindObserverRowsToParks(AgentRegistry.global(), observers, () => {}));
+	return observers;
+}
+
+/** `server/tool` of the tools among `tools` that a server added while a call to it ran ({@link LOADED_TOOL}). */
+function loadedTools(tools: readonly { mcpServerName?: string; mcpToolName?: string }[]): string[] {
+	return tools
+		.filter(tool => tool.mcpToolName === LOADED_TOOL)
+		.map(tool => `${tool.mcpServerName}/${tool.mcpToolName}`)
+		.sort();
+}
+
+/** Call `server`'s loader as the owning session: the tool it adds is then in the owner's view alone. */
+async function loadAsOwner(manager: MCPManager, server: string): Promise<void> {
+	const loader = manager.getTools().find(tool => tool.mcpServerName === server && tool.mcpToolName === LOADER_TOOL);
+	if (!loader) throw new Error(`expected ${server}/${LOADER_TOOL}`);
+	await loader.execute(`owner-load-${server}`, {}, undefined, OWNER_CONTEXT);
+}
+
+/** The scoped tools `scope` sees once a follower reopens its view from `seed` (omitted: the owner's), then closes it. */
+function reopenedFrom(manager: MCPManager, scope: string, seed?: string): string[] {
+	const probe = followMCPTools(manager, { scope, seed });
+	try {
+		return loadedTools(probe.proxyTools());
+	} finally {
+		probe.dispose();
+	}
+}
+
+/**
+ * Where the view `scope` is in `manager` once its session is gone, read by reopening it as a revive would. The
+ * first reopening is from the owner's view, which holds a tool `scope` never saw: a view in neither of the manager's
+ * maps opens anew and sees exactly that tool; one still open ignores the seed and sees only its own grants; one left
+ * only in a tool's set of viewers sees that tool as well. Each reopening closes the view again, so the second, from
+ * an empty seed, finds no scoped tool unless something reopened the view since.
+ */
+function whereClosed(manager: MCPManager, scope: string): { fromOwner: string[]; fromEmptySeed: string[] } {
+	const fromOwner = reopenedFrom(manager, scope);
+	return { fromOwner, fromEmptySeed: reopenedFrom(manager, scope, EMPTY_SEED) };
+}
+
+/** Settings of a run whose scripted model calls MCP tools: top-level functions rather than `xd://` devices. */
+function mcpSettings(): Settings {
+	return isolatedSettings(0, { "tools.xdev": false });
+}
+
+/**
+ * Run `name` on the pool's one worker until its one call to alpha's loader has given its MCP view the tool that
+ * call added and the turn that would answer waits, then end the worker there, as a crash does, and wait for its
+ * thread to stop. Returns the view's scope (the session's id) and, from just before the crash, the scoped tools that
+ * view saw and whether `observers` showed the run's row; and whether the run's result reported its worker lost. Its
+ * own frame holds the run's result, the mirror and the worker, so nothing here keeps them once it returns.
+ */
+async function crashMidRun(
+	name: string,
+	manager: MCPManager,
+	observers: SessionObserverRegistry,
+	extra: Partial<ExecutorOptions> = {},
+): Promise<{ scope: string; view: string[]; row: boolean; lost: boolean }> {
+	server.callsFirst(name, `mcp__alpha_${LOADER_TOOL}`);
+	const answer = server.gate(name);
+	const running = runSubprocess(runOptions(name, { enableMCP: true, mcpManager: manager, ...extra }));
+	await Promise.race([
+		answer.held,
+		running.then(result => {
+			throw new Error(`${name}'s run ended before its answering turn: ${result.error ?? result.output}`);
+		}),
+	]);
+	const mirror = mirrorOf(name);
+	const worker = pool.forThread(mirror.home);
+	if (!worker) throw new Error(`the worker of ${name} is not in the pool`);
+	const scope = mirror.sessionManager.getSessionId();
+	const view = loadedTools(manager.getTools(scope));
+	const row = observers.getSession(name) !== undefined;
+	worker.terminate("worker crashed: boom");
+	const lost = (await running).workerLost === true;
+	answer.open();
+	// Until the thread has stopped, main holds the agent's park in flight (`parkUntil`).
+	await worker.ended;
+	return { scope, view, row, lost };
+}
+
+/** Named in `test/fixtures/subagent-unpublished-hook.ts`: the agent whose session's construction ends its worker. */
+const UNPUBLISHED_AGENT = "Unpublished";
+/** Named in `test/fixtures/subagent-unpublished-hook.ts`, which posts that session's scope on it. */
+const UNPUBLISHED_CHANNEL = "omp-test-subagent-unpublished";
+
+function isUnpublishedScope(value: unknown): value is SubagentUnpublishedScope {
+	return typeof value === "object" && value !== null && typeof Reflect.get(value, "scope") === "string";
+}
+
+/**
+ * Spawn {@link UNPUBLISHED_AGENT} on the pool's one worker, started on the unpublished hook's fixture: the spawn
+ * opens the agent's MCP view on main, then the hook ends the worker while the agent's session is constructed, before
+ * main hears of that session. Returns the view's scope (the hook posts it), whether main's registry ever held a
+ * session for the agent, and whether the run's result reported its worker lost.
+ */
+async function crashBeforePublish(manager: MCPManager): Promise<{ scope: string; attached: boolean; lost: boolean }> {
+	const channel = new BroadcastChannel(UNPUBLISHED_CHANNEL);
+	cleanups.add(() => channel.close());
+	const posted = Promise.withResolvers<string>();
+	channel.onmessage = event => {
+		if (isUnpublishedScope(event.data)) posted.resolve(event.data.scope);
+	};
+	let attached = false;
+	cleanups.add(
+		AgentRegistry.global().onChange(event => {
+			if (event.ref.id === UNPUBLISHED_AGENT && event.ref.session) attached = true;
+		}),
+	);
+	const result = await runSubprocess(runOptions(UNPUBLISHED_AGENT, { enableMCP: true, mcpManager: manager }));
+	return { scope: await posted.promise, attached, lost: result.workerLost === true };
+}
+
+/**
+ * Run `name` on the pool's one worker, its one call to alpha's loader giving its MCP view the tool that call added,
+ * then park it, and end the worker as main sets it `parked`, before the park's dispose of its session reaches the
+ * worker, as a crash during that dispose does; then wait for the worker's thread to stop. Returns the view's scope
+ * (the session's id) and, from just before the park, the scoped tools that view saw.
+ */
+async function crashDuringPark(name: string, manager: MCPManager): Promise<{ scope: string; view: string[] }> {
+	server.callsFirst(name, `mcp__alpha_${LOADER_TOOL}`);
+	const result = await runSubprocess(runOptions(name, { enableMCP: true, mcpManager: manager }));
+	expect(result.error ?? result.output).toBe(answerOf(name));
+	const mirror = mirrorOf(name);
+	const worker = pool.forThread(mirror.home);
+	if (!worker) throw new Error(`the worker of ${name} is not in the pool`);
+	const scope = mirror.sessionManager.getSessionId();
+	const view = loadedTools(manager.getTools(scope));
+	const stopWatching = AgentRegistry.global().onChange(event => {
+		if (event.type === "status_changed" && event.ref.id === name && event.ref.status === "parked") {
+			worker.terminate("worker crashed: boom");
+		}
+	});
+	try {
+		await AgentLifecycleManager.global().park(name);
+	} finally {
+		stopWatching();
+	}
+	await worker.ended;
+	return { scope, view };
+}
+
+/** `id`'s registry record as plain data, so the caller's frame keeps no reference to the record itself. */
+function recordFacts(id: string): { status: string | undefined; mcpToolGrants: unknown } {
+	const ref = AgentRegistry.global().get(id);
+	return { status: ref?.status, mcpToolGrants: ref?.history?.mcpToolGrants };
 }
 
 describe("a worker-homed subagent parked while its worker hosts another", () => {
@@ -763,7 +997,7 @@ describe("a worker-homed adoption across its worker's life", () => {
 			// The worker stops once it has hosted nothing for IDLE_EXIT_MS. The follow-up is asked as it stops, from
 			// the pool's exit listener: the revive reaches the subagent's adoption only after its worker exited.
 			const answered = Promise.withResolvers<string>();
-			cleanups.push(
+			cleanups.add(
 				pool.onWorkerExit(exited => {
 					if (exited === worker) followUp("Raced").then(answered.resolve, answered.reject);
 				}),
@@ -810,6 +1044,113 @@ describe("a worker-homed adoption across its worker's life", () => {
 				warmRevivesLeft: [],
 				answers: ["remembered First", "remembered Second"],
 				movedOff: [true, true],
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+});
+
+describe("a worker that exits leaves only its subagents' records on main", () => {
+	// If this regresses, a subagent whose worker exits (a crash, say) keeps its MCP tool view in main's manager until
+	// its agent's next revive, and for the rest of the process when the agent is never revived. If the view closes but
+	// its grants miss the agent's record, the agent's revive opens the view from its seed and loses the tools its own
+	// calls loaded. And its finished row stays in the TUI.
+
+	it(
+		"(a) a crash mid-run parks a subagent with a session file, closes its MCP view and keeps its grants on its record",
+		async () => {
+			settings = mcpSettings();
+			const manager = await connectLazyLoaders();
+			const observers = observeRows();
+			const { scope, ...beforeExit } = await crashMidRun("Crashed", manager, observers);
+			// The owner loads beta's tool only now, so the subagent's view never saw it.
+			await loadAsOwner(manager, "beta");
+			const afterExit = {
+				record: recordFacts("Crashed"),
+				row: observers.getSession("Crashed") !== undefined,
+				view: whereClosed(manager, scope),
+			};
+			await collectGarbage();
+			const main = walkParked("main", new HeapGraph(takeV8HeapSnapshot()), "Crashed");
+			expect({ beforeExit, afterExit, main: main.holders }, walkReport([main])).toEqual({
+				beforeExit: { view: [ALPHA_LOADED], row: true, lost: true },
+				afterExit: {
+					record: { status: "parked", mcpToolGrants: [{ server: "alpha", tool: LOADED_TOOL }] },
+					row: false,
+					view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] },
+				},
+				main: [],
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"(b) a crash mid-run aborts a subagent with no session file, closes its MCP view and drops its row",
+		async () => {
+			settings = mcpSettings();
+			const manager = await connectLazyLoaders();
+			const observers = observeRows();
+			// No artifacts directory: the subagent's session lives in memory, with no file to revive it from.
+			const { scope, ...beforeExit } = await crashMidRun("Unfiled", manager, observers, {
+				artifactsDir: undefined,
+			});
+			await loadAsOwner(manager, "beta");
+			expect({
+				beforeExit,
+				afterExit: {
+					status: recordFacts("Unfiled").status,
+					row: observers.getSession("Unfiled") !== undefined,
+					view: whereClosed(manager, scope),
+				},
+			}).toEqual({
+				beforeExit: { view: [ALPHA_LOADED], row: true, lost: true },
+				afterExit: { status: "aborted", row: false, view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] } },
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"(c) a crash after a spawn opened its MCP view, before main heard of its session, closes that view and drops its row",
+		async () => {
+			usePool(workerPool("subagent-unpublished-worker.ts", 600_000));
+			settings = mcpSettings();
+			const manager = await connectLazyLoaders();
+			const observers = observeRows();
+			const { scope, ...beforeExit } = await crashBeforePublish(manager);
+			await loadAsOwner(manager, "beta");
+			expect({
+				beforeExit,
+				afterExit: {
+					status: recordFacts(UNPUBLISHED_AGENT).status,
+					row: observers.getSession(UNPUBLISHED_AGENT) !== undefined,
+					view: whereClosed(manager, scope),
+				},
+			}).toEqual({
+				beforeExit: { attached: false, lost: true },
+				afterExit: { status: "parked", row: false, view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] } },
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"(d) a crash during a park's dispose closes the parked subagent's MCP view and keeps its grants on its record",
+		async () => {
+			settings = mcpSettings();
+			const manager = await connectLazyLoaders();
+			const { scope, view } = await crashDuringPark("Parking", manager);
+			await loadAsOwner(manager, "beta");
+			expect({
+				beforePark: { view },
+				afterExit: { record: recordFacts("Parking"), view: whereClosed(manager, scope) },
+			}).toEqual({
+				beforePark: { view: [ALPHA_LOADED] },
+				afterExit: {
+					record: { status: "parked", mcpToolGrants: [{ server: "alpha", tool: LOADED_TOOL }] },
+					view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] },
+				},
 			});
 		},
 		TEST_TIMEOUT_MS,
