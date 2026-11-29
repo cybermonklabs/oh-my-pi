@@ -14,6 +14,7 @@
 
 - **Agent Activity:** A response that follows one whose text an `entry_patch` record removed is no longer dropped ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 - **Collab:** A guest keeps the host's whole model context after an `entry_patch` record, live and at join ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+- **Sessions:** Entries another process appends to an open session's file, such as the previous process's exit marker, keep their place when the session rewrites the file, so the next resume stays on the session's branch, and a retry stamp appended that way shows in the live session from its next append. An append no longer lands in a session file another process replaced or rewrote in place, so a reload keeps both processes' entries
 
 ## [19.3.0] - 2026-11-28
 
