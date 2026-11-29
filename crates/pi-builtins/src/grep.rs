@@ -54,6 +54,7 @@ use regex_syntax::{
 	hir::{self, Hir, HirKind},
 	is_word_character,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use crate::bre;
 use crate::host::{AsyncUtility, Host, StdoutFile};
 use crate::stdio;
@@ -1441,7 +1442,7 @@ impl RustMatcher {
 		words: Option<&ByteWords>,
 		haystack: &[u8],
 		at: usize,
-	) -> Result<Option<grep_matcher::Match>, BackrefLimit> {
+	) -> Option<grep_matcher::Match> {
 		let found = match (words, &self.regex) {
 			(Some(words), _) => words.leftmost_longest(haystack, at),
 			// The `regex` crate's matcher never fails.
@@ -1454,7 +1455,7 @@ impl RustMatcher {
 				// Only a match that starts no later than the `regex` crate's
 				// can be the leftmost.
 				let last = found.map_or(haystack.len(), |found| found.start());
-				match (found, backrefs.find_at(haystack, at, last, true)?) {
+				match (found, backrefs.find_at(haystack, at, last, true)) {
 					(Some(found), Some(other)) if other.start() == found.start() => {
 						Some(if other.end() > found.end() { other } else { found })
 					},
@@ -1463,36 +1464,32 @@ impl RustMatcher {
 			},
 		};
 		let (Some(first), Some(longest), None) = (found, &self.longest, words) else {
-			return Ok(found);
+			return found;
 		};
 		let input =
 			regex_automata::Input::new(haystack).range(first.start()..).anchored(Anchored::Yes);
-		Ok(Some(match longest.search(&input) {
+		Some(match longest.search(&input) {
 			Some(last) if last.end() > first.end() => first.with_end(last.end()),
 			_ => first,
-		}))
+		})
 	}
 }
 
 impl Matcher for RustMatcher {
 	type Captures = NoCaptures;
-	type Error = BackrefLimit;
+	type Error = NoError;
 
-	fn find_at(
-		&self,
-		haystack: &[u8],
-		at: usize,
-	) -> Result<Option<grep_matcher::Match>, BackrefLimit> {
-		self.find_with(self.words_for(haystack), haystack, at)
+	fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<grep_matcher::Match>, NoError> {
+		Ok(self.find_with(self.words_for(haystack), haystack, at))
 	}
 
-	fn new_captures(&self) -> Result<NoCaptures, BackrefLimit> {
+	fn new_captures(&self) -> Result<NoCaptures, NoError> {
 		Ok(NoCaptures::new())
 	}
 
 	// Choosing a line needs only where some match ends: `ByteWords`' first
 	// pass.
-	fn shortest_match_at(&self, haystack: &[u8], at: usize) -> Result<Option<usize>, BackrefLimit> {
+	fn shortest_match_at(&self, haystack: &[u8], at: usize) -> Result<Option<usize>, NoError> {
 		let found = match (self.words_for(haystack), &self.regex) {
 			(Some(words), _) => words.match_end(haystack, at),
 			(None, Some(regex)) => regex.shortest_match_at(haystack, at)?,
@@ -1500,7 +1497,7 @@ impl Matcher for RustMatcher {
 		};
 		match &self.backrefs {
 			Some(backrefs) if found.is_none() => {
-				Ok(backrefs.find_at(haystack, at, haystack.len(), false)?.map(|found| found.end()))
+				Ok(backrefs.find_at(haystack, at, haystack.len(), false).map(|found| found.end()))
 			},
 			_ => Ok(found),
 		}
@@ -1512,7 +1509,7 @@ impl Matcher for RustMatcher {
 		haystack: &[u8],
 		at: usize,
 		mut matched: F,
-	) -> Result<Result<(), E>, BackrefLimit>
+	) -> Result<Result<(), E>, NoError>
 	where
 		F: FnMut(grep_matcher::Match) -> Result<bool, E>,
 	{
@@ -1525,7 +1522,7 @@ impl Matcher for RustMatcher {
 		// one byte, and no empty match right after a match.
 		let (mut at, mut last_end) = (at, None);
 		while at <= haystack.len() {
-			let Some(found) = self.find_with(words, haystack, at)? else {
+			let Some(found) = self.find_with(words, haystack, at) else {
 				break;
 			};
 			if found.is_empty() {
@@ -1570,7 +1567,7 @@ impl Matcher for RustMatcher {
 		(!self.regex.as_ref().is_some_and(reads_terminator)).then_some(terminator)
 	}
 
-	fn find_candidate_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, BackrefLimit> {
+	fn find_candidate_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, NoError> {
 		if let Some(regex) = self.regex_alone() {
 			return Ok(regex.find_candidate_line(haystack)?);
 		}
@@ -1579,7 +1576,7 @@ impl Matcher for RustMatcher {
 		};
 		let terminator = self.terminator;
 		let Some(regex) = &self.regex else {
-			let line = backrefs.first_line(haystack, 0, haystack.len(), terminator)?;
+			let line = backrefs.first_line(haystack, 0, haystack.len(), terminator);
 			return Ok(line.map(LineMatchKind::Confirmed));
 		};
 		// Both read the lines part by part, each part twice as long as the
@@ -1605,7 +1602,7 @@ impl Matcher for RustMatcher {
 				},
 				None => end,
 			};
-			if let Some(line) = backrefs.first_line(haystack, read, before, terminator)? {
+			if let Some(line) = backrefs.first_line(haystack, read, before, terminator) {
 				return Ok(Some(LineMatchKind::Confirmed(line)));
 			}
 			if found.is_some() || end == haystack.len() {
@@ -1943,9 +1940,10 @@ impl Threads {
 /// while its group has matched nothing. A line is read as the locale reads
 /// it: a byte to a character in the C locale, and in a UTF-8 locale with the
 /// word edges [`ByteWords`] reads beside a byte that is not UTF-8. A search
-/// tries a match only where the line's byte can start one, and is bounded in
-/// steps ([`BACKREF_STEPS`]); one that goes past its bound is refused
-/// ([`BackrefLimit`]).
+/// tries a match only where the line's byte can start one, and enters a union
+/// once for each position and each state of the groups a back-reference
+/// reads ([`BackrefCache::explored`]), so that a repetition does not turn
+/// again and again on turns that change nothing the rest of the search reads.
 #[derive(Clone)]
 struct Backrefs {
 	nfa:         thompson::NFA,
@@ -1953,6 +1951,10 @@ struct Backrefs {
 	/// For the slot that opens a back-reference's group, the slot that opens
 	/// the group it names.
 	targets:     Arc<[Option<usize>]>,
+	/// The slots a back-reference reads: those of the groups it names.
+	reads:       Arc<[usize]>,
+	/// Whether each slot is one of [`Self::reads`].
+	read:        Arc<[bool]>,
 	/// The bytes a match can start with, where none is empty
 	/// ([`Backrefs::first_bytes`]).
 	first_bytes: Option<ByteSet>,
@@ -1962,29 +1964,8 @@ struct Backrefs {
 	caches:      Arc<parking_lot::Mutex<Vec<BackrefCache>>>,
 }
 
-/// The steps one [`Backrefs`] search may take: this many, and
-/// [`BACKREF_STEPS_PER_BYTE`] more for each byte of the line.
-const BACKREF_STEPS: u64 = 1 << 24;
-const BACKREF_STEPS_PER_BYTE: u64 = 1 << 10;
-
 /// The size bound of a [`Backrefs`] automaton: `grep-regex`'s own.
 const BACKREF_NFA_SIZE: usize = 100 << 20;
-
-/// A line that a [`Backrefs`] search did not finish within its steps.
-#[derive(Debug)]
-struct BackrefLimit;
-
-impl fmt::Display for BackrefLimit {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.write_str("the search of a line with back-references took too many steps")
-	}
-}
-
-impl From<NoError> for BackrefLimit {
-	fn from(_: NoError) -> Self {
-		unreachable!("the regex crate's matcher never fails")
-	}
-}
 
 impl Backrefs {
 	/// The search of `patterns`, as [`name_back_references`] wrote them and
@@ -2053,10 +2034,20 @@ impl Backrefs {
 			}
 		}
 		let first_bytes = Self::first_bytes(&nfa, &targets);
+		let mut reads: Vec<usize> =
+			targets.iter().flatten().flat_map(|&target| [target, target + 1]).collect();
+		reads.sort_unstable();
+		reads.dedup();
+		let mut read = vec![false; targets.len()];
+		for &slot in &reads {
+			read[slot] = true;
+		}
 		Ok(Self {
 			nfa,
 			looks: LookMatcher::new(),
 			targets: targets.into(),
+			reads: reads.into(),
+			read: read.into(),
 			first_bytes,
 			ignore_case,
 			utf8,
@@ -2113,30 +2104,23 @@ impl Backrefs {
 		at: usize,
 		last: usize,
 		longest: bool,
-	) -> Result<Option<grep_matcher::Match>, BackrefLimit> {
+	) -> Option<grep_matcher::Match> {
 		let mut starts = (at..=last).filter(|&start| self.can_start(haystack, start)).peekable();
-		if starts.peek().is_none() {
-			return Ok(None);
-		}
+		starts.peek()?;
 		let mut cache = self.caches.lock().pop().unwrap_or_else(|| BackrefCache {
-			slots:   vec![None; self.targets.len()],
-			entered: vec![(usize::MAX, 0); self.nfa.states().len()],
-			stack:   Vec::new(),
+			slots:    vec![None; self.targets.len()],
+			explored: FxHashSet::default(),
+			readings: FxHashMap::default(),
+			values:   Vec::new(),
+			stack:    Vec::new(),
 		});
-		let steps = u64::try_from(haystack.len()).map_or(u64::MAX, |len| {
-			BACKREF_STEPS.saturating_add(len.saturating_mul(BACKREF_STEPS_PER_BYTE))
+		let mut search = BackrefSearch { backrefs: self, haystack, cache: &mut cache, reading: 0 };
+		search.reading = search.intern();
+		let found = starts.find_map(|start| {
+			search.run(start, longest).map(|end| grep_matcher::Match::new(start, end))
 		});
-		let mut search =
-			BackrefSearch { backrefs: self, haystack, cache: &mut cache, steps, writes: 0 };
-		let found = starts
-			.find_map(|start| {
-				search
-					.run(start, longest)
-					.transpose()
-					.map(|end| end.map(|end| grep_matcher::Match::new(start, end)))
-			})
-			.transpose();
 		search.unwind();
+		cache.forget();
 		self.caches.lock().push(cache);
 		found
 	}
@@ -2161,19 +2145,19 @@ impl Backrefs {
 		from: usize,
 		to: usize,
 		terminator: u8,
-	) -> Result<Option<usize>, BackrefLimit> {
+	) -> Option<usize> {
 		let mut at = from;
 		while let Some(start) = (at..to).find(|&start| self.can_start(haystack, start)) {
 			let line = line_start(haystack, start, terminator);
 			let end = line_end(haystack, start, terminator);
 			let text =
 				haystack[line..end].strip_suffix(&[terminator]).unwrap_or(&haystack[line..end]);
-			if self.find_at(text, 0, text.len(), false)?.is_some() {
-				return Ok(Some(line));
+			if self.find_at(text, 0, text.len(), false).is_some() {
+				return Some(line);
 			}
 			at = end;
 		}
-		Ok(None)
+		None
 	}
 
 	/// Where the text `group` of `haystack` matches again at `at`: the same
@@ -2219,27 +2203,53 @@ impl Backrefs {
 }
 
 /// The buffers of a [`Backrefs`] search, as each search leaves them: no slot
-/// set, no union entered, and no frame.
+/// set, nothing explored, and no frame.
 struct BackrefCache {
-	/// Where each group's last match starts and ends.
-	slots:   Vec<Option<usize>>,
-	/// Where the search last entered each union, and the slots it had set
-	/// then ([`BackrefSearch::writes`]): it enters one there again only once
-	/// a slot changed, so that a repetition does not turn again and again on
-	/// turns that read nothing.
-	entered: Vec<(usize, usize)>,
-	/// The ways still to try, and the slots and unions to give back on the
-	/// way back to them.
-	stack:   Vec<BackrefFrame>,
+	/// Where each group a back-reference reads last matched: the slots
+	/// [`Backrefs::reads`] lists, the others are never set.
+	slots:    Vec<Option<usize>>,
+	/// The configurations the search has entered a union in: the union, the
+	/// position, and the id of the text the groups a back-reference reads
+	/// hold ([`BackrefSearch::reading`]). What the rest of the search finds
+	/// depends on nothing else, so a configuration entered again ends where it
+	/// ended before and is not explored again. The set outlives the starts of
+	/// one search, as a start that found no match left no configuration that
+	/// would find one.
+	explored: FxHashSet<(StateID, usize, usize)>,
+	/// The id of each state of the slots a back-reference reads, by their
+	/// values ([`BackrefSearch::intern`]).
+	readings: FxHashMap<Box<[Option<usize>]>, usize>,
+	/// The values being looked up in `readings`.
+	values:   Vec<Option<usize>>,
+	/// The ways still to try, and the slots to give back on the way back to
+	/// them.
+	stack:    Vec<BackrefFrame>,
+}
+
+impl BackrefCache {
+	/// Forgets what a finished search explored, and keeps the memory of one
+	/// that explored little.
+	fn forget(&mut self) {
+		const KEPT: usize = 1 << 12;
+		if self.explored.capacity() > KEPT {
+			self.explored = FxHashSet::default();
+		} else {
+			self.explored.clear();
+		}
+		if self.readings.capacity() > KEPT {
+			self.readings = FxHashMap::default();
+		} else {
+			self.readings.clear();
+		}
+	}
 }
 
 enum BackrefFrame {
 	/// Goes on from a state at a position.
 	Try(StateID, usize),
-	/// Gives a slot back its value.
-	Slot(usize, Option<usize>),
-	/// Gives a union back where it was last entered.
-	Entered(StateID, (usize, usize)),
+	/// Gives a slot back its value, and the search the id of the slots'
+	/// values from before.
+	Slot(usize, Option<usize>, usize),
 }
 
 /// One [`Backrefs`] search of a line.
@@ -2247,17 +2257,16 @@ struct BackrefSearch<'a> {
 	backrefs: &'a Backrefs,
 	haystack: &'a [u8],
 	cache:    &'a mut BackrefCache,
-	/// The steps left.
-	steps:    u64,
-	/// The slots the way being tried has set, each counted where it changed.
-	writes:   usize,
+	/// The id ([`Self::intern`]) of the values the slots a back-reference
+	/// reads hold now.
+	reading:  usize,
 }
 
 impl BackrefSearch<'_> {
 	/// The end of the longest match that starts at `start` where `longest`,
 	/// else of the first one found. Once one is found, the frames are left
 	/// for [`Self::unwind`].
-	fn run(&mut self, start: usize, longest: bool) -> Result<Option<usize>, BackrefLimit> {
+	fn run(&mut self, start: usize, longest: bool) -> Option<usize> {
 		let (backrefs, haystack) = (self.backrefs, self.haystack);
 		let nfa = &backrefs.nfa;
 		let mut found = None;
@@ -2265,24 +2274,19 @@ impl BackrefSearch<'_> {
 		while let Some(frame) = self.cache.stack.pop() {
 			let (mut state, mut at) = match frame {
 				BackrefFrame::Try(state, at) => (state, at),
-				BackrefFrame::Slot(slot, old) => {
+				BackrefFrame::Slot(slot, old, reading) => {
 					self.cache.slots[slot] = old;
-					self.writes -= 1;
-					continue;
-				},
-				BackrefFrame::Entered(state, old) => {
-					self.cache.entered[state.as_usize()] = old;
+					self.reading = reading;
 					continue;
 				},
 			};
 			loop {
-				self.steps = self.steps.checked_sub(1).ok_or(BackrefLimit)?;
 				let byte = haystack.get(at).copied();
 				let read = match nfa.state(state) {
 					State::Match { .. } => {
 						found = found.max(Some(at));
 						if !longest || at == haystack.len() {
-							return Ok(found);
+							return found;
 						}
 						break;
 					},
@@ -2321,11 +2325,8 @@ impl BackrefSearch<'_> {
 					State::Capture { next, slot, .. } => {
 						let slot = slot.as_usize();
 						let Some(target) = backrefs.targets[slot] else {
-							if self.cache.slots[slot] != Some(at) {
-								let old = self.cache.slots[slot];
-								self.cache.stack.push(BackrefFrame::Slot(slot, old));
-								self.cache.slots[slot] = Some(at);
-								self.writes += 1;
+							if backrefs.read[slot] && self.cache.slots[slot] != Some(at) {
+								self.set(slot, at);
 							}
 							state = *next;
 							continue;
@@ -2357,34 +2358,45 @@ impl BackrefSearch<'_> {
 				}
 			}
 		}
-		Ok(found)
+		found
 	}
 
 	/// Enters the union `state` at `at`; false where the search entered it
-	/// there last with the same slots, as after a turn of a repetition that
-	/// read and set nothing.
+	/// there before with the same reading, whatever its other slots held: a
+	/// turn of a repetition that read and set nothing a back-reference reads
+	/// comes back to it.
 	fn enter(&mut self, state: StateID, at: usize) -> bool {
-		let mark = (at, self.writes);
-		let entered = &mut self.cache.entered[state.as_usize()];
-		if *entered == mark {
-			return false;
-		}
-		self.cache.stack.push(BackrefFrame::Entered(state, *entered));
-		*entered = mark;
-		true
+		self.cache.explored.insert((state, at, self.reading))
 	}
 
-	/// Gives back the slots and unions that the frames left on the stack
-	/// changed, and drops the frames.
+	/// Sets the slot `slot`, a slot a back-reference reads, to `at`.
+	fn set(&mut self, slot: usize, at: usize) {
+		let old = self.cache.slots[slot];
+		self.cache.stack.push(BackrefFrame::Slot(slot, old, self.reading));
+		self.cache.slots[slot] = Some(at);
+		self.reading = self.intern();
+	}
+
+	/// The id of the values the slots a back-reference reads hold now: equal
+	/// for equal values.
+	fn intern(&mut self) -> usize {
+		let cache = &mut *self.cache;
+		cache.values.clear();
+		cache.values.extend(self.backrefs.reads.iter().map(|&slot| cache.slots[slot]));
+		if let Some(&id) = cache.readings.get(cache.values.as_slice()) {
+			return id;
+		}
+		let id = cache.readings.len();
+		cache.readings.insert(cache.values.as_slice().into(), id);
+		id
+	}
+
+	/// Gives back the slots that the frames left on the stack changed, and
+	/// drops the frames.
 	fn unwind(&mut self) {
 		while let Some(frame) = self.cache.stack.pop() {
-			match frame {
-				BackrefFrame::Try(..) => {},
-				BackrefFrame::Slot(slot, old) => {
-					self.cache.slots[slot] = old;
-					self.writes -= 1;
-				},
-				BackrefFrame::Entered(state, old) => self.cache.entered[state.as_usize()] = old,
+			if let BackrefFrame::Slot(slot, old, _) = frame {
+				self.cache.slots[slot] = old;
 			}
 		}
 	}
@@ -6294,11 +6306,9 @@ mod tests {
 	/// does. In the C locale each byte is a character. In a UTF-8 locale, GNU's
 	/// word edges hold beside a byte that is not UTF-8, and a pattern byte
 	/// matches the same byte of a line. A back-reference to no group exits 2.
-	/// A line whose search goes past the step bound is refused, exit 2, with
-	/// a message that names back-references; GNU counts it `0`. Failure mode:
-	/// a BRE with a back-reference was searched as its own text, so `\(a\)\1`
-	/// matched `x\(a\)\1y` and no `aa`, and an ERE with one was refused, exit
-	/// 2. Each other expectation is GNU grep 3.11's.
+	/// Failure mode: a BRE with a back-reference was searched as its own
+	/// text, so `\(a\)\1` matched `x\(a\)\1y` and no `aa`, and an ERE with one
+	/// was refused, exit 2. Each other expectation is GNU grep 3.11's.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_back_reference_runs_or_is_refused_never_searched_as_text() {
@@ -6380,14 +6390,46 @@ mod tests {
 				"LC_ALL={locale} grep {shown:?} on {line}: {err}"
 			);
 		}
+	}
 
-		// GNU counts `0` here; the search of the line goes past the step bound.
-		let line = format!("x{}c\n", "a".repeat(40));
-		let (code, out, err) = run_bytes(&[b"-cE", br"(a*)*\1b"], line.as_bytes(), "C.UTF-8").await;
-		assert_eq!((code, out.as_slice()), (2, &b""[..]), "{err}");
-		assert!(err.starts_with("grep: (standard input): "), "{err}");
-		assert!(err.contains("back-reference"), "{err}");
-		assert_eq!(err.lines().count(), 1, "{err}");
+	/// A search that holds a back-reference after a repetition of a group
+	/// that can match the empty text ends, however long the line. It once took
+	/// exponentially many steps on `\(a*\)*\1b` and was refused, exit 2, with
+	/// a message that names back-references, where GNU grep 3.11 selects the
+	/// line or not as the pattern says, in a BRE and in an ERE alike. Each
+	/// expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_after_a_nested_repetition_ends_as_gnu_does() {
+		let x = |run: usize, end: &str| format!("x{}{end}\n", "a".repeat(run));
+		let a = |run: usize, end: &str| format!("{}{end}\n", "a".repeat(run));
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &[&b"-c"[..], br"\(a*\)*\1b"][..], x(40, "c"), (1, "0\n".to_owned())),
+			("C", &[b"-c", br"\(a*\)*\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1b"], x(200, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1b"], x(40, "b"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)\+\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(\(a*\)*\)*\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\(a*\)*\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a\|aa\)*\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(.*\)*\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*b\1"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"^\(a*\)*\1b$"], a(25, ""), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\(b*\)*\1\2c"], x(40, "b"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1$"], x(40, "c"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-o", br"\(a*\)*\1"], a(40, "b"), (0, a(40, ""))),
+			("C.UTF-8", &[b"-o", br"\(a*\)*\1b"], x(40, "b"), (0, a(40, "b"))),
+			("C.UTF-8", &[b"-cE", br"(a*)*\1b"], x(40, "c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-cE", br"(a*)*\1b"], x(40, "b"), (0, "1\n".to_owned())),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), locale).await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!(
+				(code, out.as_slice()),
+				(expected.0, expected.1.as_bytes()),
+				"LC_ALL={locale} grep {shown:?} on {stdin:?}: {err}"
+			);
+		}
 	}
 
 	/// In a pattern list where some patterns hold a back-reference and some
