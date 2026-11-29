@@ -25,6 +25,7 @@ import {
 	followMCPTools,
 	type IrcWakeTurnMonitorOptions,
 	type MCPToolFollower,
+	recordMCPToolGrants,
 	replayRevivedAgentStart,
 	subagentRetryFallbackRole,
 } from "./executor";
@@ -784,9 +785,18 @@ export async function reviveWarmSubagent(expectedAgentRef: AgentRef, state: Warm
 	try {
 		try {
 			await refreshSubagentIrcRoot(spec.prompt, reopened, sessionFile, storage);
-			// The revived session reopens its own view, keeping the tools its earlier requests rendered.
+			// The revived session reopens its own view from the grants its record kept, so it renders
+			// the tools its earlier requests rendered.
 			mcpFollower = mcpManager
-				? followMCPTools(mcpManager, { scope: reopened.getSessionId() }, explicitSubagentToolNames(spec))
+				? followMCPTools(
+						mcpManager,
+						{
+							scope: reopened.getSessionId(),
+							grants: expectedAgentRef.history?.mcpToolGrants,
+							onClose: recordMCPToolGrants(id),
+						},
+						explicitSubagentToolNames(spec),
+					)
 				: undefined;
 			// Account pools are owner policy: take the live exact-name entry, as
 			// dispatch and persisted revival do, never the spawn-time copy.

@@ -40,6 +40,7 @@ import type { EventBus } from "../utils/event-bus";
 import {
 	attachIrcWakeTurnMonitor,
 	followMCPTools,
+	recordMCPToolGrants,
 	replayRevivedAgentStart,
 	softRequestBudgetFor,
 	subagentRetryFallbackRole,
@@ -480,8 +481,15 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const structured = revivedToolNames.includes("yield");
 	const mcpManager = restrictToolNames ? undefined : spec.hostMcp ? spec.hostMcp.manager : MCPManager.instance();
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
-	// The revived session reopens its own view, keeping the tools its earlier requests rendered.
-	const mcpFollower = mcpManager ? followMCPTools(mcpManager, { scope: reopened.getSessionId() }) : undefined;
+	// The revived session reopens its own view from the grants its record kept. A record restored from
+	// its transcript has none, so that view opens from the owner's, as in a new process.
+	const mcpFollower = mcpManager
+		? followMCPTools(mcpManager, {
+				scope: reopened.getSessionId(),
+				grants: expectedRef.history?.mcpToolGrants,
+				onClose: recordMCPToolGrants(ref.id),
+			})
+		: undefined;
 	const mcpProxyTools = mcpFollower?.proxyTools() ?? [];
 
 	let session: AgentSession;

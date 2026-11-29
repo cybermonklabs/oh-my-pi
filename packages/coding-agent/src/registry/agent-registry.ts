@@ -11,6 +11,7 @@
 
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { MCPToolGrant } from "../mcp/manager";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
@@ -75,7 +76,15 @@ export interface AgentHistorySummary {
 	branchName?: string;
 	/** Captured nested-repo patches (`<id>.nested-<n>-<path>.patch`), one per nested repository the agent changed. */
 	nestedPatchPaths?: string[];
+	/**
+	 * The MCP tools the agent's view saw when its session last closed (see `MCPManagerApi.closeToolScope`);
+	 * its revive reopens exactly that view. A view with none shares {@link NO_MCP_TOOL_GRANTS}.
+	 */
+	mcpToolGrants?: readonly MCPToolGrant[];
 }
+
+/** The grants of every record whose MCP view had none: one frozen array, not one per record. */
+const NO_MCP_TOOL_GRANTS: readonly MCPToolGrant[] = Object.freeze([]);
 
 export interface AgentRef {
 	id: string;
@@ -510,6 +519,8 @@ export class AgentRegistry implements AgentRegistryApi {
 		) {
 			definedHistory.directCost = Math.max(previousDirectCost, incomingDirectCost);
 		}
+		// Every empty grant list, a worker's copy included, becomes the one shared array.
+		if (definedHistory.mcpToolGrants?.length === 0) definedHistory.mcpToolGrants = NO_MCP_TOOL_GRANTS;
 		ref.history = historyAsKept({ ...ref.history, ...definedHistory }, ref);
 		this.#emit({ type: "metadata_changed", ref });
 		return true;

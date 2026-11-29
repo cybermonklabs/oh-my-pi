@@ -65,7 +65,7 @@ import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
-import type { MCPManagerApi, MCPToolScope } from "../mcp/manager";
+import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
@@ -1108,9 +1108,12 @@ export interface MCPToolFollower {
 	readonly scope: MCPToolScope;
 	/** Mint the child's proxy tools from its own view of the manager. */
 	proxyTools(): CustomTool[];
-	/** Attach the created session; replays any change seen since subscribing, then follows later ones. */
+	/**
+	 * Attach the created session; replays any change seen since subscribing, then follows later ones.
+	 * The session's dispose closes the view and hands its grants to {@link MCPToolView.onClose}.
+	 */
 	bind(session: MCPToolFollowerSession): void;
-	/** Drop the subscription when the session was never created. */
+	/** Drop the subscription and close the view when the session was never created; no grants are handed over. */
 	dispose(): void;
 }
 
@@ -1120,6 +1123,24 @@ export interface MCPToolView {
 	scope: MCPToolScope;
 	/** View a newly opened one starts from: the spawning session's (default: the owner's). */
 	seed?: MCPToolScope;
+	/**
+	 * The view's grants when its session last closed, from the agent's registry record: a revive opens
+	 * the view with no seed and grants exactly these back, since they hold what the seed gave it too.
+	 * Absent, the view opens from {@link seed}.
+	 */
+	grants?: readonly MCPToolGrant[];
+	/** Takes the view's grants when the bound session's dispose closes the view. */
+	onClose?: (grants: MCPToolGrant[]) => void;
+}
+
+/**
+ * {@link MCPToolView.onClose} of a session with a registry record: keeps the closed view's grants on
+ * record `id` as `history.mcpToolGrants`, where its revive reads them back.
+ */
+export function recordMCPToolGrants(id: string): (grants: MCPToolGrant[]) => void {
+	return grants => {
+		AgentRegistry.global().setHistory(id, { mcpToolGrants: grants });
+	};
 }
 
 /**
@@ -1140,14 +1161,22 @@ export interface MCPToolView {
  * kernel-defined `mcp__…` tools): `createAgentSession` drops same-named proxies
  * so those tools win, and every rebind must keep dropping them, or the first
  * reload would replace the child's own tool with the MCP capability.
+ *
+ * The view lives as long as the session: its dispose closes it, so the manager
+ * keeps nothing of a parked subagent, and its grants go to {@link MCPToolView.onClose}.
  */
 export function followMCPTools(
 	mcpManager: MCPManagerApi,
 	view: MCPToolView,
 	reservedNames?: ReadonlySet<string>,
 ): MCPToolFollower {
-	const { scope } = view;
-	mcpManager.openToolScope(scope, view.seed);
+	const { scope, grants, onClose } = view;
+	if (grants) {
+		mcpManager.openToolScope(scope, null);
+		mcpManager.grantToolScope(scope, grants);
+	} else {
+		mcpManager.openToolScope(scope, view.seed);
+	}
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
 	let scheduled = false;
@@ -1177,10 +1206,17 @@ export function followMCPTools(
 		proxyTools: () => createMCPProxyTools(mcpManager, scope),
 		bind(next) {
 			session = next;
-			next.addDisposer(unsubscribe);
+			next.addDisposer(() => {
+				unsubscribe();
+				const closed = mcpManager.closeToolScope(scope);
+				onClose?.(closed);
+			});
 			if (pending) schedule();
 		},
-		dispose: unsubscribe,
+		dispose() {
+			unsubscribe();
+			mcpManager.closeToolScope(scope);
+		},
 	};
 }
 
@@ -4802,7 +4838,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const mcpFollower = mcpManager
 				? followMCPTools(
 						mcpManager,
-						{ scope: sessionManager.getSessionId(), seed: options.mcpToolScope },
+						{
+							scope: sessionManager.getSessionId(),
+							seed: options.mcpToolScope,
+							onClose: recordMCPToolGrants(id),
+						},
 						explicitSubagentToolNames(sessionSpec),
 					)
 				: undefined;

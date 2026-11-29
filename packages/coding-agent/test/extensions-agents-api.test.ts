@@ -641,6 +641,8 @@ describe("ExtensionAPI agents", () => {
 			getTools: () => [],
 			addToolsChangedListener: () => () => {},
 			openToolScope: () => {},
+			closeToolScope: () => [],
+			grantToolScope: () => {},
 		} as unknown as MCPManager);
 
 		// Real, on-disk parent + child transcripts — exactly what a live spawn
@@ -848,6 +850,8 @@ describe("ExtensionAPI agents", () => {
 			getTools: () => [],
 			addToolsChangedListener: () => () => {},
 			openToolScope: () => {},
+			closeToolScope: () => [],
+			grantToolScope: () => {},
 		} as unknown as MCPManager);
 
 		const assistantMessage = {
