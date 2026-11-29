@@ -128,8 +128,8 @@ export type MCPToolScope = string;
 /**
  * One tool a view sees that not every view sees: a tool its server added while
  * a call to it ran (see {@link MCPManagerApi.getTools}), tied to the scoped
- * entry it was granted on. Plain data, so a parked session's registry record
- * can keep its view's grants until its revive.
+ * entry it was granted on and to the manager that issued it. Plain data, so a
+ * parked session's registry record can keep its view's grants until its revive.
  */
 export interface MCPToolGrant {
 	server: string;
@@ -140,6 +140,12 @@ export interface MCPToolGrant {
 	 * server dropped and added again since is another entry, with another id.
 	 */
 	entry: number;
+	/**
+	 * Id of the manager that issued the grant. Each manager numbers its entries
+	 * from zero, so another manager's {@link MCPToolGrant.entry} may name an entry
+	 * of its own: a manager takes back only the grants it issued, and ignores the rest.
+	 */
+	issuer: string;
 }
 
 /** One tool a server added while a call to it ran: its id and the views that see it. */
@@ -337,9 +343,10 @@ export interface MCPManagerApi {
 	closeToolScope(scope: MCPToolScope): MCPToolGrant[];
 	/**
 	 * Let the open view `scope` see `tools`, grants {@link closeToolScope} returned
-	 * for it. A tool gone since, no longer scoped (every view sees it), or dropped
-	 * and added again since (another entry, see {@link MCPToolGrant.entry}) is
-	 * skipped. Announces no change: the revived session mints its tools afterwards.
+	 * for it. A grant another manager issued (see {@link MCPToolGrant.issuer}) is
+	 * skipped, as is a tool gone since, no longer scoped (every view sees it), or
+	 * dropped and added again since (another entry, see {@link MCPToolGrant.entry}).
+	 * Announces no change: the revived session mints its tools afterwards.
 	 */
 	grantToolScope(scope: MCPToolScope, tools: readonly MCPToolGrant[]): void;
 	/**
@@ -528,6 +535,8 @@ export class MCPManager implements MCPManagerApi {
 	#scopedTools = new Map<string, Map<string, ScopedToolEntry>>();
 	/** Id of the next scoped entry a call-provoked refresh creates: a manager-wide counter that only goes up. */
 	#nextScopedToolEntry = 0;
+	/** Id of this manager: the issuer of its tool grants (see {@link MCPToolGrant.issuer}). */
+	readonly #id = Bun.randomUUIDv7();
 	/** Bumped whenever any session's view of the tools may have changed; starts above a worker's empty cache (0). */
 	#toolViewsRevision = 1;
 
@@ -1411,7 +1420,7 @@ export class MCPManager implements MCPManagerApi {
 		for (const [server, scoped] of this.#scopedTools) {
 			// An entry left with no scope stays: the tool is then seen by no view, where an absent one is seen by all.
 			for (const [tool, { id, scopes }] of scoped) {
-				if (scopes.delete(scope)) grants.push({ server, tool, entry: id });
+				if (scopes.delete(scope)) grants.push({ server, tool, entry: id, issuer: this.#id });
 			}
 		}
 		if (grants.length > 0) this.#toolViewsRevision++;
@@ -1422,7 +1431,9 @@ export class MCPManager implements MCPManagerApi {
 		// Only the owner's view or one open now takes grants.
 		if (scope !== OWNER_TOOL_SCOPE && !this.#toolScopes.has(scope)) return;
 		let granted = false;
-		for (const { server, tool, entry } of tools) {
+		for (const { server, tool, entry, issuer } of tools) {
+			// Only a grant this manager issued: another manager numbers its entries from zero too.
+			if (issuer !== this.#id) continue;
 			// Only onto the entry the grant was made on: a tool of that name added again since is another's.
 			const mounted = this.#scopedTools.get(server)?.get(tool);
 			if (mounted?.id !== entry || mounted.scopes.has(scope)) continue;
