@@ -252,16 +252,18 @@ function metadataTransport(response: ProviderResponseMetadata): string | undefin
 
 /** Bounded, observable capture of raw provider responses and SSE frames. */
 export class RawSseDebugBuffer {
-	#records: RawSseDebugRecord[] = [];
+	// Evicted slots, `[0, #head)`, hold `undefined`; the live ones, `#records[#head ..]`, never do.
+	#records: (RawSseDebugRecord | undefined)[] = [];
 	// Parallel to `#records`: `#recordChars[i]` is the precomputed char count
 	// for `#records[i]`. Kept in lockstep by `#append` (push both) and
-	// `#enforceLimits` (advance `#head` to evict, then `slice` both together
-	// when compacting). See the comment above the class for why this is a
-	// sidecar array instead of a per-record property.
+	// `#enforceLimits` (clear the slot and advance `#head` to evict, then
+	// `slice` both together when compacting). See the comment above the class
+	// for why this is a sidecar array instead of a per-record property.
 	#recordChars: number[] = [];
 	// Head-index ring over `#records`/`#recordChars`: index of the oldest live
-	// record. Eviction advances `#head` (amortized O(1)) rather than an O(n)
-	// front `shift()`; the dead `[0, #head)` prefix is reclaimed lazily by
+	// record. Eviction clears the slot, so the record is freed at once, and
+	// advances `#head` (amortized O(1)) rather than an O(n) front `shift()`;
+	// the dead `[0, #head)` prefix of cleared slots is reclaimed lazily by
 	// `#enforceLimits`. Live count is `#records.length - #head`; the live
 	// records are `#records[#head ..]`.
 	#head = 0;
@@ -330,7 +332,8 @@ export class RawSseDebugBuffer {
 
 	snapshot(): RawSseDebugSnapshot {
 		return {
-			records: this.#records.slice(this.#head),
+			// Only evicted slots before `#head` are cleared.
+			records: this.#records.slice(this.#head) as RawSseDebugRecord[],
 			droppedRecords: this.#droppedRecords,
 			droppedChars: this.#droppedChars,
 			totalEvents: this.#totalEvents,
@@ -341,9 +344,10 @@ export class RawSseDebugBuffer {
 	toRawText(): string {
 		// Reads the live window directly: `rawRecordText` only computes a string
 		// from each record, so no caller-visible mutation is possible. With a
-		// non-empty dead prefix we map a slice past `#head`; `#head === 0` (the
-		// common case) maps `#records` in place with no extra copy.
-		const live = this.#head === 0 ? this.#records : this.#records.slice(this.#head);
+		// non-empty dead prefix we map a slice past `#head`, whose slots are never
+		// cleared; `#head === 0` (the common case) maps `#records` in place with no
+		// extra copy.
+		const live = (this.#head === 0 ? this.#records : this.#records.slice(this.#head)) as RawSseDebugRecord[];
 		const body = live.map(rawRecordText).join("\n");
 		if (this.#droppedRecords === 0) return body;
 		const dropped = `: omp-debug-dropped records=${this.#droppedRecords} chars=${this.#droppedChars}\n\n`;
@@ -383,6 +387,9 @@ export class RawSseDebugBuffer {
 		while (this.#records.length - this.#head > MAX_RAW_SSE_EVENTS || this.#totalChars > MAX_RAW_SSE_CHARS) {
 			if (this.#records.length - this.#head === 0) break;
 			const chars = this.#recordChars[this.#head] ?? 0;
+			// Free the evicted record now rather than at the next compaction, up to 1,000 evictions away.
+			this.#records[this.#head] = undefined;
+			this.#recordChars[this.#head] = 0;
 			this.#head += 1;
 			this.#totalChars = Math.max(0, this.#totalChars - chars);
 			this.#droppedRecords += 1;

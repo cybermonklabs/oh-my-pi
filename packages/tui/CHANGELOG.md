@@ -42,6 +42,7 @@
 - Fixed long Markdown files and skills being slow to appear in read previews: a collapsed preview now renders only the start of the document, so its footer gives the rows it hides as a minimum (`… 45+ more lines`) ([#13840](https://github.com/can1357/oh-my-pi/pull/13840) by [@sjawhar](https://github.com/sjawhar)).
 - The composer's own exit (Ctrl+C twice, Ctrl+D on an empty draft, before a host installs its handlers) and the debug socket's `quit` op run postmortem's cleanup before the process exits, still past the extension-load guard; they skipped it, or did not wait for it, before.
 - Fixed the TUI keeping every finished subagent's yields and task results for the whole session: a finished run's Agent Hub row keeps its progress without them, `SessionObserverRegistry.removeSession` drops a row, and the Agent Hub and transcript viewer show a row-less agent's task, role and stats from its record
+- Fixed the raw SSE debug capture keeping events it had already dropped in memory
 
 ## [18.18.6] - 2026-11-09
 
