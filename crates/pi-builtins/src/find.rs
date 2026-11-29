@@ -6134,6 +6134,48 @@ mod tests {
 		fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
 	}
 
+	/// Failure mode: with `-L`, a symlink to a directory the walk is in was
+	/// reported as `find: 'l/a/up': filesystem loop detected`, where GNU
+	/// findutils 4.10 writes `find: File system loop detected; 'l/a/up' is
+	/// part of the same file system loop as 'l'.` (in C.UTF-8 `‘…’`), names
+	/// the start point as it was written (`l/`, `./l`), does not list the
+	/// link, and exits 1. A link that leads to a directory above the start
+	/// point is not this case: GNU stops one level further down than the
+	/// walk does, which this row does not cover.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_symlink_loop_is_reported_as_gnu_find_reports_it() {
+		let (_dir, root) = fixture();
+		fs::create_dir_all(root.join("l/a")).unwrap();
+		std::os::unix::fs::symlink("..", root.join("l/a/up")).unwrap();
+		fs::create_dir(root.join("d")).unwrap();
+		std::os::unix::fs::symlink(".", root.join("d/self")).unwrap();
+		let mut locales = vec![("C", '\'', '\'')];
+		if cfg!(target_os = "linux") {
+			locales.push(("C.UTF-8", '\u{2018}', '\u{2019}'));
+		}
+		let mut wrong = Vec::new();
+		for (locale, open, close) in locales {
+			for (start, out, descendant, ancestor) in [
+				("l", "l\nl/a\n", "l/a/up", "l"),
+				("l/", "l/\nl/a\n", "l/a/up", "l/"),
+				("./l", "./l\n./l/a\n", "./l/a/up", "./l"),
+				("d", "d\n", "d/self", "d"),
+			] {
+				let (code, got, err) =
+					crate::host::run_extra(&["find", "-L", start], "", &root, &[("LC_ALL", locale)]).await;
+				let gnu = format!(
+					"find: File system loop detected; {open}{descendant}{close} is part of the same file \
+					 system loop as {open}{ancestor}{close}.\n"
+				);
+				if (code, got.as_str(), err.as_str()) != (1, out, gnu.as_str()) {
+					wrong.push(format!("LC_ALL={locale} find -L {start}: {:?}", (code, got, err)));
+				}
+			}
+		}
+		assert!(wrong.is_empty(), "{wrong:#?}");
+	}
+
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn exec_uses_shell_cwd_and_captures_child_stdout() {
