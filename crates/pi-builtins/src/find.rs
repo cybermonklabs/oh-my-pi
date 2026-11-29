@@ -1458,11 +1458,183 @@ pub mod matchers {
 		//! to "-foo -o ( -bar -baz )", not "( -foo -o -bar ) -baz").
 		use std::{error::Error, path::Path};
 
-		use super::{Matcher, MatcherIO, WalkEntry};
+		use smallvec::SmallVec;
+
+		use super::{Kind, Matcher, MatcherIO, Operator, WalkEntry};
 
 		/// The depth of a matcher over `submatchers` (see [`Matcher::depth`]).
 		fn depth_over(submatchers: &[Box<dyn Matcher>]) -> usize {
 			1 + submatchers.iter().map(|matcher| matcher.depth()).max().unwrap_or(0)
+		}
+
+		// A tree is walked, evaluated and dropped with a stack of its own, not
+		// by recursion: an expression nested tens of thousands of levels deep,
+		// which GNU find reads, would overflow the thread's stack otherwise.
+
+		/// A group on a walk's stack: the matchers it combines and the next of
+		/// them to answer for.
+		struct Frame<'a> {
+			operator: Operator,
+			children: &'a [Box<dyn Matcher>],
+			next:     usize,
+		}
+
+		type Stack<'a> = SmallVec<[Frame<'a>; 8]>;
+
+		/// What a walk does next.
+		enum Step<'a> {
+			/// Answer for this matcher.
+			Next(&'a dyn Matcher),
+			/// The answer of an empty group, or of the tree once no group is left.
+			Answer(bool),
+		}
+
+		impl Operator {
+			/// What a group of no matchers answers.
+			fn of_none(self) -> bool {
+				matches!(self, Self::And)
+			}
+
+			/// The group's answer once a matcher answered `result` (`last`: it was
+			/// the group's last; `quit`: find was told to stop), or `None` where it
+			/// goes on to the next.
+			fn after(self, result: bool, quit: bool, last: bool) -> Option<bool> {
+				let finished = quit || last;
+				match self {
+					Self::Not => Some(!result),
+					Self::And if !result => Some(false),
+					Self::And => finished.then_some(true),
+					Self::Or if result => Some(true),
+					Self::Or => finished.then_some(false),
+					Self::List => finished.then_some(result),
+				}
+			}
+		}
+
+		/// Starts a group on `stack`.
+		fn enter<'a>(
+			stack: &mut Stack<'a>,
+			operator: Operator,
+			children: &'a [Box<dyn Matcher>],
+		) -> Step<'a> {
+			match children.first() {
+				Some(first) => {
+					stack.push(Frame { operator, children, next: 1 });
+					Step::Next(&**first)
+				},
+				None => Step::Answer(operator.of_none()),
+			}
+		}
+
+		/// Passes `result` up through the groups it ends, to the next matcher
+		/// to answer for or, once none is left, as the tree's answer.
+		fn unwind<'a>(stack: &mut Stack<'a>, mut result: bool, quit: bool) -> Step<'a> {
+			while let Some(frame) = stack.last_mut() {
+				match frame
+					.operator
+					.after(result, quit, frame.next == frame.children.len())
+				{
+					Some(answer) => {
+						result = answer;
+						stack.pop();
+					},
+					None => {
+						let next = &*frame.children[frame.next];
+						frame.next += 1;
+						return Step::Next(next);
+					},
+				}
+			}
+			Step::Answer(result)
+		}
+
+		/// [`Matcher::eval_pure`] of the group `root`.
+		fn pure_answer(root: &dyn Matcher, entry: &WalkEntry, matcher_io: &mut MatcherIO) -> Option<bool> {
+			let mut stack = Stack::new();
+			let mut node = root;
+			loop {
+				let result = match node.kind() {
+					// A list calls every matcher, side effects included: never pure.
+					Kind::Group(Operator::List, _) => return None,
+					Kind::Group(operator, children) => match enter(&mut stack, operator, children) {
+						Step::Next(first) => {
+							node = first;
+							continue;
+						},
+						Step::Answer(answer) => answer,
+					},
+					Kind::Leaf => node.eval_pure(entry, matcher_io)?,
+				};
+				match unwind(&mut stack, result, matcher_io.should_quit()) {
+					Step::Next(next) => node = next,
+					Step::Answer(answer) => return Some(answer),
+				}
+			}
+		}
+
+		/// [`Matcher::matches`] of the group `root`.
+		async fn answer(root: &dyn Matcher, entry: &WalkEntry, matcher_io: &mut MatcherIO<'_>) -> bool {
+			let mut stack = Stack::new();
+			let mut node = root;
+			loop {
+				let result = match node.kind() {
+					Kind::Group(operator, children) => match enter(&mut stack, operator, children) {
+						Step::Next(first) => {
+							node = first;
+							continue;
+						},
+						Step::Answer(answer) => answer,
+					},
+					Kind::Leaf => node.eval(entry, matcher_io).await,
+				};
+				match unwind(&mut stack, result, matcher_io.should_quit()) {
+					Step::Next(next) => node = next,
+					Step::Answer(answer) => return answer,
+				}
+			}
+		}
+
+		/// The matchers under `root` that combine none, in the order they are
+		/// evaluated.
+		fn leaves(root: &dyn Matcher) -> Vec<&dyn Matcher> {
+			let mut found = Vec::new();
+			let mut pending = vec![root];
+			while let Some(node) = pending.pop() {
+				match node.kind() {
+					Kind::Leaf => found.push(node),
+					Kind::Group(_, children) => pending.extend(children.iter().rev().map(|child| &**child)),
+				}
+			}
+			found
+		}
+
+		/// [`Matcher::has_side_effects`] of the group `root`.
+		fn any_side_effects(root: &dyn Matcher) -> bool {
+			leaves(root).into_iter().any(|leaf| leaf.has_side_effects())
+		}
+
+		/// [`Matcher::finished_dir`] of the group `root`.
+		async fn notify_dir(root: &dyn Matcher, dir: &Path, matcher_io: &mut MatcherIO<'_>) {
+			for leaf in leaves(root) {
+				leaf.finished_dir(dir, matcher_io).await;
+			}
+		}
+
+		/// [`Matcher::finished`] of the group `root`.
+		async fn notify_finished(root: &dyn Matcher, matcher_io: &mut MatcherIO<'_>) {
+			for leaf in leaves(root) {
+				leaf.finished(matcher_io).await;
+			}
+		}
+
+		/// Takes the levels under `root` apart one at a time, so that dropping
+		/// it does not recurse once for each.
+		fn unlink(root: &mut dyn Matcher) {
+			let mut pending = Vec::new();
+			root.take_children(&mut pending);
+			while let Some(mut matcher) = pending.pop() {
+				matcher.take_children(&mut pending);
+			}
 		}
 
 		/// This matcher contains a collection of other matchers. A file only matches
@@ -1480,58 +1652,47 @@ pub mod matchers {
 			}
 		}
 
+		impl Drop for AndMatcher {
+			fn drop(&mut self) {
+				unlink(self);
+			}
+		}
+
 		#[async_trait::async_trait]
 		impl Matcher for AndMatcher {
 			/// Returns true if all sub-matchers return true. Short-circuiting does take
 			/// place. If the nth sub-matcher returns false, then we immediately return
 			/// and don't make any further calls.
 			fn eval_pure(&self, dir_entry: &WalkEntry, matcher_io: &mut MatcherIO) -> Option<bool> {
-				for matcher in &self.submatchers {
-					if !matcher.eval_pure(dir_entry, matcher_io)? {
-						return Some(false);
-					}
-					if matcher_io.should_quit() {
-						break;
-					}
-				}
-
-				Some(true)
+				pure_answer(self, dir_entry, matcher_io)
 			}
 
 			async fn matches(&self, dir_entry: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
-				for matcher in &self.submatchers {
-					if !matcher.eval(dir_entry, matcher_io).await {
-						return false;
-					}
-					if matcher_io.should_quit() {
-						break;
-					}
-				}
-
-				true
+				answer(self, dir_entry, matcher_io).await
 			}
 
 			fn has_side_effects(&self) -> bool {
-				self
-					.submatchers
-					.iter()
-					.any(super::Matcher::has_side_effects)
+				any_side_effects(self)
 			}
 
 			fn depth(&self) -> usize {
 				self.depth
 			}
 
+			fn kind(&self) -> Kind<'_> {
+				Kind::Group(Operator::And, &self.submatchers)
+			}
+
+			fn take_children(&mut self, into: &mut Vec<Box<dyn Matcher>>) {
+				into.append(&mut self.submatchers);
+			}
+
 			async fn finished_dir(&self, dir: &Path, matcher_io: &mut MatcherIO) {
-				for m in &self.submatchers {
-					m.finished_dir(dir, matcher_io).await;
-				}
+				notify_dir(self, dir, matcher_io).await;
 			}
 
 			async fn finished(&self, matcher_io: &mut MatcherIO) {
-				for m in &self.submatchers {
-					m.finished(matcher_io).await;
-				}
+				notify_finished(self, matcher_io).await;
 			}
 		}
 
@@ -1574,58 +1735,47 @@ pub mod matchers {
 			}
 		}
 
+		impl Drop for OrMatcher {
+			fn drop(&mut self) {
+				unlink(self);
+			}
+		}
+
 		#[async_trait::async_trait]
 		impl Matcher for OrMatcher {
 			/// Returns true if any sub-matcher returns true. Short-circuiting does take
 			/// place. If the nth sub-matcher returns true, then we immediately return
 			/// and don't make any further calls.
 			fn eval_pure(&self, dir_entry: &WalkEntry, matcher_io: &mut MatcherIO) -> Option<bool> {
-				for matcher in &self.submatchers {
-					if matcher.eval_pure(dir_entry, matcher_io)? {
-						return Some(true);
-					}
-					if matcher_io.should_quit() {
-						break;
-					}
-				}
-
-				Some(false)
+				pure_answer(self, dir_entry, matcher_io)
 			}
 
 			async fn matches(&self, dir_entry: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
-				for matcher in &self.submatchers {
-					if matcher.eval(dir_entry, matcher_io).await {
-						return true;
-					}
-					if matcher_io.should_quit() {
-						break;
-					}
-				}
-
-				false
+				answer(self, dir_entry, matcher_io).await
 			}
 
 			fn has_side_effects(&self) -> bool {
-				self
-					.submatchers
-					.iter()
-					.any(super::Matcher::has_side_effects)
+				any_side_effects(self)
 			}
 
 			fn depth(&self) -> usize {
 				self.depth
 			}
 
+			fn kind(&self) -> Kind<'_> {
+				Kind::Group(Operator::Or, &self.submatchers)
+			}
+
+			fn take_children(&mut self, into: &mut Vec<Box<dyn Matcher>>) {
+				into.append(&mut self.submatchers);
+			}
+
 			async fn finished_dir(&self, dir: &Path, matcher_io: &mut MatcherIO) {
-				for m in &self.submatchers {
-					m.finished_dir(dir, matcher_io).await;
-				}
+				notify_dir(self, dir, matcher_io).await;
 			}
 
 			async fn finished(&self, matcher_io: &mut MatcherIO) {
-				for m in &self.submatchers {
-					m.finished(matcher_io).await;
-				}
+				notify_finished(self, matcher_io).await;
 			}
 		}
 
@@ -1690,42 +1840,42 @@ pub mod matchers {
 			}
 		}
 
+		impl Drop for ListMatcher {
+			fn drop(&mut self) {
+				unlink(self);
+			}
+		}
+
 		#[async_trait::async_trait]
 		impl Matcher for ListMatcher {
 			/// Calls matches on all submatcher objects, with no short-circuiting.
 			/// Returns the result of the call to the final submatcher
 			async fn matches(&self, dir_entry: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
-				let mut rc = false;
-				for matcher in &self.submatchers {
-					rc = matcher.eval(dir_entry, matcher_io).await;
-					if matcher_io.should_quit() {
-						break;
-					}
-				}
-				rc
+				answer(self, dir_entry, matcher_io).await
 			}
 
 			fn has_side_effects(&self) -> bool {
-				self
-					.submatchers
-					.iter()
-					.any(super::Matcher::has_side_effects)
+				any_side_effects(self)
 			}
 
 			fn depth(&self) -> usize {
 				self.depth
 			}
 
+			fn kind(&self) -> Kind<'_> {
+				Kind::Group(Operator::List, &self.submatchers)
+			}
+
+			fn take_children(&mut self, into: &mut Vec<Box<dyn Matcher>>) {
+				into.append(&mut self.submatchers);
+			}
+
 			async fn finished_dir(&self, dir: &Path, matcher_io: &mut MatcherIO) {
-				for m in &self.submatchers {
-					m.finished_dir(dir, matcher_io).await;
-				}
+				notify_dir(self, dir, matcher_io).await;
 			}
 
 			async fn finished(&self, matcher_io: &mut MatcherIO) {
-				for m in &self.submatchers {
-					m.finished(matcher_io).await;
-				}
+				notify_finished(self, matcher_io).await;
 			}
 		}
 
@@ -1838,30 +1988,48 @@ pub mod matchers {
 			}
 		}
 
+		impl Drop for NotMatcher {
+			fn drop(&mut self) {
+				unlink(self);
+			}
+		}
+
 		#[async_trait::async_trait]
 		impl Matcher for NotMatcher {
 			fn eval_pure(&self, dir_entry: &WalkEntry, matcher_io: &mut MatcherIO) -> Option<bool> {
-				self.submatcher.eval_pure(dir_entry, matcher_io).map(|matched| !matched)
+				pure_answer(self, dir_entry, matcher_io)
 			}
 
 			async fn matches(&self, dir_entry: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
-				!self.submatcher.eval(dir_entry, matcher_io).await
+				answer(self, dir_entry, matcher_io).await
 			}
 
 			fn has_side_effects(&self) -> bool {
-				self.submatcher.has_side_effects()
+				any_side_effects(self)
 			}
 
 			fn depth(&self) -> usize {
 				self.depth
 			}
 
+			fn kind(&self) -> Kind<'_> {
+				Kind::Group(Operator::Not, std::slice::from_ref(&self.submatcher))
+			}
+
+			fn take_children(&mut self, into: &mut Vec<Box<dyn Matcher>>) {
+				// Only a group has levels to take apart; what stands in for it is
+				// a leaf.
+				if matches!(self.submatcher.kind(), Kind::Group(..)) {
+					into.push(std::mem::replace(&mut self.submatcher, TrueMatcher.into_box()));
+				}
+			}
+
 			async fn finished_dir(&self, dir: &Path, matcher_io: &mut MatcherIO) {
-				self.submatcher.finished_dir(dir, matcher_io).await;
+				notify_dir(self, dir, matcher_io).await;
 			}
 
 			async fn finished(&self, matcher_io: &mut MatcherIO) {
-				self.submatcher.finished(matcher_io).await;
+				notify_finished(self, matcher_io).await;
 			}
 		}
 	}
@@ -4222,6 +4390,21 @@ pub mod matchers {
 		}
 	}
 
+	/// How a matcher that combines others answers from their answers.
+	#[derive(Clone, Copy)]
+	pub enum Operator {
+		Not,
+		And,
+		Or,
+		List,
+	}
+
+	/// Whether a matcher combines others, and how.
+	pub enum Kind<'a> {
+		Leaf,
+		Group(Operator, &'a [Box<dyn Matcher>]),
+	}
+
 	/// A basic interface that can be used to determine whether a directory entry
 	/// is what's being searched for. To a first order approximation, find consists
 	/// of building a chain of Matcher objects, and then walking a directory tree,
@@ -4258,11 +4441,22 @@ pub mod matchers {
 		}
 
 		/// How many matchers deep the tree under this one is, this one
-		/// included. Evaluating a tree and dropping it recurse once a level, so
-		/// the parser refuses one deeper than [`MAX_DEPTH`].
+		/// included; the parser refuses one deeper than [`MAX_DEPTH`].
 		fn depth(&self) -> usize {
 			1
 		}
+
+		/// Whether this matcher combines others. The walks of a tree
+		/// (`logical_matchers`) read it and keep a stack of their own, so a tree
+		/// as deep as [`MAX_DEPTH`] costs no thread stack.
+		fn kind(&self) -> Kind<'_> {
+			Kind::Leaf
+		}
+
+		/// Moves the matchers this one combines into `into` and leaves it
+		/// combining none, so that dropping a deep tree takes one level at a
+		/// time.
+		fn take_children(&mut self, _into: &mut Vec<Box<dyn Matcher>>) {}
 
 		/// Notification that find is leaving a given directory.
 		async fn finished_dir(&self, _finished_directory: &Path, _matcher_io: &mut MatcherIO) {}
@@ -4303,6 +4497,14 @@ pub mod matchers {
 
 		fn depth(&self) -> usize {
 			(**self).depth()
+		}
+
+		fn kind(&self) -> Kind<'_> {
+			(**self).kind()
+		}
+
+		fn take_children(&mut self, into: &mut Vec<Box<dyn Matcher>>) {
+			(**self).take_children(into);
 		}
 
 		async fn finished_dir(&self, finished_directory: &Path, matcher_io: &mut MatcherIO) {
@@ -4559,11 +4761,19 @@ pub mod matchers {
 	}
 
 	/// The deepest a tree of matchers may be (see [`Matcher::depth`]).
-	/// Evaluating the tree and dropping it recurse once a level, so a deeper
-	/// one, such as `! \( ! \( … \) \)` nested 100,000 deep, would overflow the
-	/// stack; it is refused instead. A nest of parentheses alone keeps no
-	/// level, however deep: a group of one expression is that expression.
-	const MAX_DEPTH: usize = 1000;
+	/// Evaluating, notifying and dropping a tree keep a stack of their own (see
+	/// `logical_matchers`), so a level costs a small allocation and no thread
+	/// stack. GNU findutils 4.10 reads `! \( ! \( … \) \)` nested 23,937 deep
+	/// and dies of a stack overflow at 24,000 (measured on its 8 MiB stack),
+	/// so the limit lies above what GNU reads, and bounds what each entry
+	/// costs. A nest of parentheses alone keeps no level, however deep: a
+	/// group of one expression is that expression.
+	const MAX_DEPTH: usize = 30_000;
+
+	/// The refusal of a tree deeper than [`MAX_DEPTH`].
+	fn too_deep() -> Box<dyn Error> {
+		From::from(format!("the expression is nested more than {MAX_DEPTH} levels deep"))
+	}
 
 	/// The main "translate command-line args into a matcher" function.
 	///
@@ -5094,9 +5304,7 @@ pub mod matchers {
 					invert_next_matcher = false;
 				}
 				if submatcher.depth() > MAX_DEPTH {
-					return Err(From::from(format!(
-						"the expression is nested more than {MAX_DEPTH} levels deep"
-					)));
+					return Err(too_deep());
 				}
 				top_level_matcher.new_and_condition(submatcher);
 			}
@@ -5109,7 +5317,12 @@ pub mod matchers {
 		if config.files0_argument.is_some() {
 			parse_files0_args(config, host).await?;
 		}
-		Ok(top_level_matcher.build())
+		// Each condition is at most MAX_DEPTH deep; the tree they make is one more.
+		let tree = top_level_matcher.build();
+		if tree.depth() > MAX_DEPTH {
+			return Err(too_deep());
+		}
+		Ok(tree)
 	}
 
 	// https://www.gnu.org/software/findutils/manual/html_node/find_html/Starting-points.html
@@ -6576,10 +6789,14 @@ mod tests {
 
 	/// Parentheses are read without recursion: a nest 10,000 deep, which GNU
 	/// findutils 4.10 reads, is read, and one left unclosed is refused as GNU
-	/// refuses it. Evaluating an expression and dropping it recurse once for
-	/// each level it keeps, so one that keeps more than 1,000 is refused with
-	/// exit 1, where GNU takes minutes. Each runs on a 1 MiB stack, which
-	/// recursing for every parenthesis overflows.
+	/// refuses it. GNU reads `! \( ! \( … \) \)` nested 23,937 deep (24,000
+	/// overflows its own stack), so an expression is refused, with exit 1, only
+	/// where its tree is more than 30,000 matchers deep: a tree 30,000 deep
+	/// (29,999 pairs of `-true \(` over one matcher) is evaluated, notified
+	/// and dropped, with no overflow, on the 1 MiB stack each runs on here
+	/// (walking a tree by recursion overflowed it past 3,600 levels), and one
+	/// of 30,001 (30,000 pairs) is refused. An even count of `!` keeps the
+	/// match, so the `!` rows use one.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn parentheses_nested_deep_are_read_or_refused() {
 		let (_dir, root) = fixture();
@@ -6589,12 +6806,12 @@ mod tests {
 			.enable_all()
 			.build()
 			.unwrap();
-		let nest = |depth: usize, open: &[&str], closed: bool| {
+		let nest = |depth: usize, open: &[&str], leaf: &[&str], closed: bool| {
 			let mut args = vec![".".to_owned()];
 			for _ in 0..depth {
 				args.extend(open.iter().map(|arg| (*arg).to_owned()));
 			}
-			args.extend(["-name".to_owned(), "a.txt".to_owned()]);
+			args.extend(leaf.iter().map(|arg| (*arg).to_owned()));
 			if closed {
 				args.extend(std::iter::repeat_n(")".to_owned(), depth));
 			}
@@ -6606,15 +6823,27 @@ mod tests {
 			})
 		};
 		let unclosed = "find: invalid expression; I was expecting to find a ')' somewhere but did not see one.\n";
-		let too_deep = "find: the expression is nested more than 1000 levels deep\n";
-		for (depth, open, closed, expected) in [
-			(10_000, &["("][..], true, (0, "./a.txt\n", "")),
-			(10_000, &["("][..], false, (1, "", unclosed)),
-			(100_000, &["!", "("][..], true, (1, "", too_deep)),
-			(100_000, &["-true", "("][..], true, (1, "", too_deep)),
+		let too_deep = "find: the expression is nested more than 30000 levels deep\n";
+		let name = &["-name", "a.txt"][..];
+		let print = &["-name", "a.txt", "-print"][..];
+		for (depth, open, leaf, closed, expected) in [
+			(10_000, &["("][..], name, true, (0, "./a.txt\n", "")),
+			(10_000, &["("][..], name, false, (1, "", unclosed)),
+			(5_000, &["!", "("][..], name, true, (0, "./a.txt\n", "")),
+			(29_998, &["!", "("][..], name, true, (0, "./a.txt\n", "")),
+			(29_999, &["-true", "("][..], name, true, (0, "./a.txt\n", "")),
+			// A leaf with a side effect is evaluated by the second walk, not the
+			// first; this one is two matchers deep.
+			(29_998, &["!", "("][..], print, true, (0, "./a.txt\n", "")),
+			(30_000, &["!", "("][..], name, true, (1, "", too_deep)),
+			(30_000, &["-true", "("][..], name, true, (1, "", too_deep)),
 		] {
-			let (code, out, err) = nest(depth, open, closed).await.unwrap();
-			assert_eq!((code, out.as_str(), err.as_str()), expected, "{depth} x {open:?}, closed: {closed}");
+			let (code, out, err) = nest(depth, open, leaf, closed).await.unwrap();
+			assert_eq!(
+				(code, out.as_str(), err.as_str()),
+				expected,
+				"{depth} x {open:?} {leaf:?}, closed: {closed}"
+			);
 		}
 		runtime.shutdown_background();
 	}
