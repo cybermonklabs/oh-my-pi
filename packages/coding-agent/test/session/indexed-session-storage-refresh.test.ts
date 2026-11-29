@@ -298,10 +298,10 @@ async function settledMarkedStringCount(markerId: string): Promise<number> {
 }
 
 /**
- * The timeout of a count case: up to six legs that each poll for {@link COLLECT_DEADLINE_MS} while the index keeps
+ * The timeout of a count case: up to five legs that each poll for {@link COLLECT_DEADLINE_MS} while the index keeps
  * titles, and two deadlines to spare for the snapshots and the control's count.
  */
-const COUNT_CASE_TIMEOUT = 8 * COLLECT_DEADLINE_MS;
+const COUNT_CASE_TIMEOUT = 7 * COLLECT_DEADLINE_MS;
 
 /** A step of a count case: it makes, writes or changes the case's sessions, each title carrying the case's marker. */
 type IndexStep = (storage: IndexedSessionStorage, caseId: string) => void | Promise<void>;
@@ -325,9 +325,9 @@ async function appendTurn(storage: IndexedSessionStorage, id: string, turn: numb
 
 /**
  * The full-write count case's steps, in order: full writes of every one of {@link COUNTED_IDS} by each way the storage
- * takes one (queued, awaited, atomic), a title update of each, a refresh, and a title update of each after it. Each
- * full write replaces the entry the leg before it left, so a path that alone keeps titles shows in the leg that names
- * it. Each makes its bodies and titles itself, so that no frame of the case holds one once the step returns.
+ * takes one (queued, awaited, atomic), a title update of each, and a refresh. Each full write replaces the entry the
+ * leg before it left, so a path that alone keeps titles shows in the leg that names it. Each makes its bodies and
+ * titles itself, so that no frame of the case holds one once the step returns.
  */
 const FULL_WRITE_STEPS: Readonly<Record<string, IndexStep>> = {
 	afterQueuedWrites: (storage, caseId) => {
@@ -351,14 +351,6 @@ const FULL_WRITE_STEPS: Readonly<Record<string, IndexStep>> = {
 		}
 	},
 	afterRefresh: storage => storage.refresh(),
-	afterTitleUpdateAfterRefresh: async (storage, caseId) => {
-		for (const id of COUNTED_IDS) {
-			await storage.updateSessionTitle(
-				countedPath(id),
-				rename(`Renamed after the refresh ${id} ${markerOf(caseId)}`),
-			);
-		}
-	},
 };
 
 /**

@@ -275,11 +275,25 @@ export function createFakeRedis(): FakeRedis {
 			const tail = Number(suffix) > 0 ? byteRange(fileKey, -Number(suffix), -1) : "";
 			return [head, tail, fieldOf(titleKey, path)];
 		},
-		"-- OMP_READ_FROM": ([fileKey, titleKey], [first, most, path]) => {
+		"-- OMP_READ_FROM": ([fileKey, titleKey], [offset, most, titledStart, titledMost, path]) => {
 			const bytes = bytesOf(fileKey);
 			if (!bytes) return null;
-			const from = Number(first);
-			const stop = most === "" ? bytes.length : Math.min(from + Number(most), bytes.length);
+			const title = fieldOf(titleKey, path);
+			let from = 0;
+			let stop = 0;
+			if (title) {
+				// The titled window: from its start, at most its count of bytes.
+				from = Number(titledStart);
+				stop = titledMost === "" ? bytes.length : Math.min(from + Number(titledMost), bytes.length);
+			} else if (most !== "0") {
+				// The untitled window: what GETRANGE gives from the offset through the window's last byte.
+				const start = Number(offset);
+				const window = byteWindow(bytes, start, most === "" ? -1 : start + Number(most) - 1);
+				if (window.length > 0) {
+					from = window.byteOffset - bytes.byteOffset;
+					stop = from + window.length;
+				}
+			}
 			let text = "";
 			let before = 0;
 			if (from < stop) {
@@ -289,7 +303,7 @@ export function createFakeRedis(): FakeRedis {
 				while (after < rest.length && rest[after] >= 0x80 && rest[after] < 0xc0) after++;
 				text = byteWindow(bytes, from - before, stop + after - 1).toString("utf-8");
 			}
-			return [bytes.length, text, fieldOf(titleKey, path), before];
+			return [bytes.length, text, title, before, Math.max(0, stop - from)];
 		},
 		"-- OMP_READ_WINDOW": ([fileKey, metaKey, generationKey, titleKey], [first, most, until, path]) => {
 			const bytes = bytesOf(fileKey);

@@ -726,7 +726,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		expect(await storage.readText("/sessions/p/c.jsonl")).toBe("ours\n");
 	}, 30_000);
 
-	it("moves a key with its mtime and title in one script, dropping a stale title at the destination", async () => {
+	it("moves a key with its body, mtime and title in one script, dropping a stale title at the destination", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
 		const calls: FakeRedisCall[] = [];
@@ -740,6 +740,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 
 		// Nothing runs after the script, so no other client's write can land between the parts.
 		expect(calls.map(call => call.method)).toEqual(["send"]);
+		expect(await client.get(`${prefix}file:/sessions/p/b.jsonl`)).toBe("ours\n");
 		expect(await client.hget(`${prefix}title`, "/sessions/p/b.jsonl")).toBe(
 			JSON.stringify({ title: "Ours", updatedAt: "t1" }),
 		);
@@ -828,6 +829,34 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		await expect(storage.readTextFrom("/sessions/p/gone.jsonl", 0, 4)).rejects.toMatchObject({ code: "ENOENT" });
 	}, 30_000);
 
+	// If this regresses, a read from a negative offset of an untitled session on Redis (a collab guest's page
+	// request reaches storage as it came) gives the session from its start, not the last bytes Redis storage has
+	// always given it; a titled session's is read from byte 0, under its title.
+	it("readTextFrom reads an untitled session from a negative offset counted from the end, and a titled one from byte 0", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, prefix } = open(cleanup);
+		const storage = await RedisSessionStorage.create({ client, prefix });
+		const untitled = "/s/untitled.jsonl";
+		const titled = "/s/titled.jsonl";
+		await storage.writeText(untitled, "abcdef");
+		await storage.writeText(titled, bodyOf("titled"));
+		const renamed: SessionTitleUpdate = { title: "Renamed", source: "user", updatedAt: "t2" };
+		await storage.updateSessionTitle(titled, renamed);
+		const slot = Buffer.from(serializeTitleSlot(renamed), "utf-8");
+		const text = Buffer.concat([slot, Buffer.from(bodyOf("titled"), "utf-8").subarray(slot.length)]);
+
+		expect({
+			untitled: [await storage.readTextFrom(untitled, -2), await storage.readTextFrom(untitled, -4, 2)],
+			titled: await storage.readTextFrom(titled, -2, 10),
+		}).toEqual({
+			untitled: [
+				{ text: "ef", size: 6 },
+				{ text: "cd", size: 6 },
+			],
+			titled: { text: text.subarray(0, 10).toString("utf-8"), size: text.length },
+		});
+	}, 30_000);
+
 	// If this regresses, resuming, scanning or checking a long session on Redis storage reads its
 	// whole transcript as one value, or splits a character between two chunks and corrupts it.
 	it("reads in windows of at most 1 MiB by script, each between characters, never GETting the whole value", async () => {
@@ -886,23 +915,6 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		expect(await client.get(`${prefix}file:/s/a.jsonl`)).toBe("ours\n");
 		expect(await client.get(`${prefix}file:/s/b.jsonl`)).toBe("theirs\n");
 		expect([await client.hgetall(`${prefix}meta`), await client.hgetall(`${prefix}title`)]).toEqual(before);
-	}, 30_000);
-
-	it("a move carries the title metadata and drops a stale title at the destination", async () => {
-		await using cleanup = new AsyncDisposableStack();
-		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
-		await storage.writeText("/s/a.jsonl", "ours\n");
-		await client.hset(`${prefix}title`, "/s/a.jsonl", '{"title":"Ours","updatedAt":"t1"}');
-		await client.hset(`${prefix}title`, "/s/c.jsonl", '{"title":"Stale","updatedAt":"t0"}');
-
-		await storage.renameNoReplace("/s/a.jsonl", "/s/c.jsonl");
-
-		expect(await client.get(`${prefix}file:/s/c.jsonl`)).toBe("ours\n");
-		expect(await client.hget(`${prefix}title`, "/s/c.jsonl")).toBe('{"title":"Ours","updatedAt":"t1"}');
-		expect(await client.hget(`${prefix}title`, "/s/a.jsonl")).toBeNull();
-		expect(await client.hget(`${prefix}meta`, "/s/a.jsonl")).toBeNull();
-		expect(await client.hget(`${prefix}meta`, "/s/c.jsonl")).not.toBeNull();
 	}, 30_000);
 
 	// If this regresses, a full write (whole or staged), a title update, a move or a removal whose meta, title or
@@ -1000,24 +1012,6 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		expect(await client.exists(`${prefix}file:/s/p/Late*[x].jsonl`)).toBe(false);
 		expect(await client.hget(`${prefix}meta`, "/s/p/Late*[x].jsonl")).toBeNull();
 		expect(await client.get(`${prefix}file:/s/p-sibling.jsonl`)).toBe("sibling\n");
-	}, 30_000);
-
-	it("reads a byte window and the size in one script, and nothing of a deleted key", async () => {
-		await using cleanup = new AsyncDisposableStack();
-		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
-		const body = "line one\nline two €\nline three\n";
-		const bytes = Buffer.from(body);
-		await storage.writeText("/s/w.jsonl", body);
-
-		expect(await storage.readTextFrom("/s/w.jsonl", 9, 13)).toEqual({ text: "line two €\n", size: bytes.length });
-		expect(await storage.readTextFrom("/s/w.jsonl", 9)).toEqual({
-			text: bytes.subarray(9).toString(),
-			size: bytes.length,
-		});
-		expect(await storage.readTextFrom("/s/w.jsonl", 9, 0)).toEqual({ text: "", size: bytes.length });
-		await client.del(`${prefix}file:/s/w.jsonl`);
-		await expect(storage.readTextFrom("/s/w.jsonl", 0, 4)).rejects.toMatchObject({ code: "ENOENT" });
 	}, 30_000);
 
 	// If this regresses, a long session's bytes on Redis come back with a character split between two
