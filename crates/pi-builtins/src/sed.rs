@@ -12044,8 +12044,10 @@ mod tests {
 			(1, "", "sed: -e expression #1, char 13: Unmatched ) or \\)\n".to_owned())
 		);
 		// Under `I` GNU reads a bracket's ranges with their ends in upper case,
-		// and in C as written too: there a range holds what both readings
-		// hold, and a negated bracket leaves out what either holds.
+		// and in C as written too: there the pattern matches only in a pattern
+		// space where it matches with its ranges as written, and each match it
+		// finds is one with their ends in upper case. Failure mode: a range held
+		// only what both readings hold, so `au` became `aX`.
 		for (locale, args, stdin, out) in [
 			("C", &[r"s/[a-\u]/X/I"][..], "a\nu\nU\n!\n", "a\nX\nX\n!\n"),
 			("C.UTF-8", &[r"s/[a-\u]/X/I"][..], "a\nu\nU\n!\n", "X\nX\nX\n!\n"),
@@ -12053,6 +12055,33 @@ mod tests {
 			("C", &[r"s/[1-z]/X/I"][..], "_\na\nZ\n", "_\nX\nX\n"),
 			("C", &["-E", r"s/[^\U-u]/X/I"][..], "a\nu\nU\n1\n:\n", "a\nu\nU\nX\nX\n"),
 			("C.UTF-8", &["-E", r"s/[^\U-u]/X/I"][..], "a\nu\nU\n1\n:\n", "X\nu\nU\nX\nX\n"),
+			("C", &[r"s/[a-\u]/X/I"][..], "au\n", "Xu\n"),
+			("C", &[r"s/[a-\u]/X/Ig"][..], "ua\n", "XX\n"),
+			("C", &[r"s/[a-\u]*/X/I"][..], "au\n", "X\n"),
+			("C", &[r"s/[a-\u]/X/2I"][..], "aau\n", "aXu\n"),
+			("C", &[r"s/^[a-\u]/X/I"][..], "au\n", "au\n"),
+			("C", &["-E", r"s/[a-\u]+/X/I"][..], "ua\n", "X\n"),
+			("C", &[r"s/[a-\u]\|b/X/Ig"][..], "ab\na\n", "XX\na\n"),
+			// Where the ranges as written decide, a back-reference matches any
+			// text.
+			("C", &[r"s/\([a-\u]\)\1/X/I"][..], "aau\naauu\naa\n", "Xu\nXuu\naa\n"),
+			("C", &[r"s/\([a-\u]\)\1b/X/I"][..], "uxbaab\nubaab\n", "uxbX\nubX\n"),
+			("C", &[r"s/\([^1-z]\)\1*/X/I"][..], "_!\n", "X!\n"),
+			("C", &[r"s/[^\U-u]/X/I"][..], "a!\n", "X!\n"),
+			("C", &[r"s/[^1-z]/X/I"][..], "_!\na_\n", "X!\na_\n"),
+			// With its ends in upper case `[u-~]` holds what has its upper case
+			// from `U` to `~`: `_` and `Z`, not `a`.
+			("C", &[r"s/[^u-~]/X/I"][..], "a\n_\n[\n`\nU\nau\n", "X\n_\n[\n`\nU\nXu\n"),
+			("C", &[r"s/[u-~]/X/Ig"][..], "aZ:1\n", "aX:1\n"),
+			("C", &["-n", r"/[a-\u][1-z]/Ip"][..], "u_a1\nu_\n", "u_a1\n"),
+			("C", &["-n", r"/[1-z]/Ip"][..], "_\n", ""),
+			("C", &["-n", r"/[a-\u]/I{s//X/;p}"][..], "a\nu\nau\n", "X\nXu\n"),
+			("C", &[r"s/[a-\u]/X/I;ta;s/$/ no/;:a"][..], "au\na\n", "Xu\na no\n"),
+			("C", &[r"N;s/^[a-\u]$/X/MIg"][..], "u\na\n", "X\nX\n"),
+			("C", &["-z", r"N;s/[a-\u]/X/MIg"][..], "u\0a\0", "X\0X\0"),
+			("C", &["-z", r"N;s/^[a-\u]$/X/MIg"][..], "a\0u\0", "X\0X\0"),
+			// As written `a-B` holds nothing, so negated it holds any character.
+			("C", &[r"s/[^a-B]1\|[a-\u]2/X/I"][..], "a1b2\n", "a1X\n"),
 		] {
 			let (mut host, capture) = Host::for_test("sed", stdin, std::path::Path::new("/"));
 			host.set_test_var("LC_ALL", locale);
