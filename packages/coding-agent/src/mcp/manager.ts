@@ -127,12 +127,26 @@ export type MCPToolScope = string;
 
 /**
  * One tool a view sees that not every view sees: a tool its server added while
- * a call to it ran (see {@link MCPManagerApi.getTools}). Plain data, so a parked
- * session's registry record can keep its view's grants until its revive.
+ * a call to it ran (see {@link MCPManagerApi.getTools}), tied to the scoped
+ * entry it was granted on. Plain data, so a parked session's registry record
+ * can keep its view's grants until its revive.
  */
 export interface MCPToolGrant {
 	server: string;
 	tool: string;
+	/**
+	 * Id of the tool's scoped entry when the grant was made. A revive grants the
+	 * tool back only while that entry is mounted: a tool of the same name its
+	 * server dropped and added again since is another entry, with another id.
+	 */
+	entry: number;
+}
+
+/** One tool a server added while a call to it ran: its id and the views that see it. */
+interface ScopedToolEntry {
+	/** Taken from the manager-wide counter that only goes up, so no other entry of the manager has it. */
+	readonly id: number;
+	readonly scopes: Set<MCPToolScope>;
 }
 
 /** Scope of the session that owns the manager. */
@@ -317,12 +331,14 @@ export interface MCPManagerApi {
 	 * grants: the tools it saw that not every view sees, usually none. Its revive
 	 * opens the view with no seed and {@link grantToolScope}s them back, so the
 	 * revived session renders the tools its earlier requests were cached against.
-	 * A call of the closed view still running grants it nothing.
+	 * A call of the closed view still running grants it nothing, nor the view a
+	 * revive opens again under the same id: a call grants only the open it started in.
 	 */
 	closeToolScope(scope: MCPToolScope): MCPToolGrant[];
 	/**
 	 * Let the open view `scope` see `tools`, grants {@link closeToolScope} returned
-	 * for it. A tool gone since, or no longer scoped (every view sees it), is
+	 * for it. A tool gone since, no longer scoped (every view sees it), or dropped
+	 * and added again since (another entry, see {@link MCPToolGrant.entry}) is
 	 * skipped. Announces no change: the revived session mints its tools afterwards.
 	 */
 	grantToolScope(scope: MCPToolScope, tools: readonly MCPToolGrant[]): void;
@@ -486,8 +502,14 @@ export class MCPManager implements MCPManagerApi {
 	 * attempt is pending.
 	 */
 	#lostRemoteServers = new Map<string, { timer: NodeJS.Timeout | undefined; delayMs: number }>();
-	/** Views open now; each leaves at {@link closeToolScope}, when its session is disposed. */
-	#toolScopes = new Set<MCPToolScope>();
+	/**
+	 * Views open now, each with the number of its open; each leaves at {@link closeToolScope},
+	 * when its session is disposed. A call grants its view only while the open it started in
+	 * lasts, so a view closed and opened again under the same id takes nothing from it.
+	 */
+	#toolScopes = new Map<MCPToolScope, number>();
+	/** Number of the next {@link openToolScope} that opens a view: a manager-wide counter that only goes up. */
+	#nextToolScopeOpen = 0;
 	/**
 	 * Scope of each attributed tool call still running, by tool-call id. A closed
 	 * view's entries stay until their calls release them, so a late call is still
@@ -499,11 +521,13 @@ export class MCPManager implements MCPManagerApi {
 	/** Servers whose pending `tools/list` refresh answers a `list_changed` received during a call. */
 	#callProvokedToolRefreshes = new Set<string>();
 	/**
-	 * Per server, tool name → scopes that see it, for tools a server added while
-	 * a call to it ran. Tools absent here are visible to every scope; an empty set
-	 * (a tool no view saw, or whose views all closed) is visible to none.
+	 * Per server, tool name → its scoped entry, for tools a server added while
+	 * a call to it ran. Tools absent here are visible to every scope; an entry
+	 * with no scope (a tool no view saw, or whose views all closed) is visible to none.
 	 */
-	#scopedTools = new Map<string, Map<string, Set<MCPToolScope>>>();
+	#scopedTools = new Map<string, Map<string, ScopedToolEntry>>();
+	/** Id of the next scoped entry a call-provoked refresh creates: a manager-wide counter that only goes up. */
+	#nextScopedToolEntry = 0;
 	/** Bumped whenever any session's view of the tools may have changed; starts above a worker's empty cache (0). */
 	#toolViewsRevision = 1;
 
@@ -1327,11 +1351,13 @@ export class MCPManager implements MCPManagerApi {
 
 	/**
 	 * Observer for `name`'s tools. A call completes only after the tool refresh
-	 * it provoked lands, then its session sees every tool the server now serves.
+	 * it provoked lands, then its session sees every tool the server now serves,
+	 * if the open of its view the call started in still lasts.
 	 */
 	#observeToolCall(name: string): MCPToolCallObserver {
 		return toolCallId => {
 			const scope = this.#toolCallScopes.get(toolCallId) ?? OWNER_TOOL_SCOPE;
+			const open = this.#toolScopes.get(scope);
 			this.#inFlightToolCalls.set(name, (this.#inFlightToolCalls.get(name) ?? 0) + 1);
 			return async () => {
 				const remaining = (this.#inFlightToolCalls.get(name) ?? 1) - 1;
@@ -1339,20 +1365,22 @@ export class MCPManager implements MCPManagerApi {
 				else this.#inFlightToolCalls.delete(name);
 				// A `list_changed` sent during the call already started this refresh.
 				await this.#toolRefreshes.get(name)?.promise.catch(() => {});
-				this.#grantServerTools(name, scope);
+				this.#grantServerTools(name, scope, open);
 			};
 		};
 	}
 
 	/**
-	 * Let `scope` see every tool `name` serves; notify it when that changed its view. A closed view gets nothing:
-	 * only the owner's view and the open ones take grants.
+	 * Let `scope` see every tool `name` serves; notify it when that changed its view. A call
+	 * grants the owner's view, or its own view while `open`, the open the call started in, lasts:
+	 * a view closed since, even one opened again under the same id, gets nothing.
 	 */
-	#grantServerTools(name: string, scope: MCPToolScope): void {
+	#grantServerTools(name: string, scope: MCPToolScope, open: number | undefined): void {
 		const scoped = this.#scopedTools.get(name);
-		if (!scoped || (scope !== OWNER_TOOL_SCOPE && !this.#toolScopes.has(scope))) return;
+		if (!scoped) return;
+		if (scope !== OWNER_TOOL_SCOPE && (open === undefined || this.#toolScopes.get(scope) !== open)) return;
 		let granted = false;
-		for (const scopes of scoped.values()) {
+		for (const { scopes } of scoped.values()) {
 			if (scopes.has(scope)) continue;
 			scopes.add(scope);
 			granted = true;
@@ -1368,10 +1396,10 @@ export class MCPManager implements MCPManagerApi {
 
 	openToolScope(scope: MCPToolScope, seed: MCPToolScope | null = OWNER_TOOL_SCOPE): void {
 		if (this.#toolScopes.has(scope)) return;
-		this.#toolScopes.add(scope);
+		this.#toolScopes.set(scope, this.#nextToolScopeOpen++);
 		if (seed === null) return;
 		for (const scoped of this.#scopedTools.values()) {
-			for (const scopes of scoped.values()) {
+			for (const { scopes } of scoped.values()) {
 				if (scopes.has(seed)) scopes.add(scope);
 			}
 		}
@@ -1381,9 +1409,9 @@ export class MCPManager implements MCPManagerApi {
 		this.#toolScopes.delete(scope);
 		const grants: MCPToolGrant[] = [];
 		for (const [server, scoped] of this.#scopedTools) {
-			// A set left empty stays: the tool is then seen by no view, where an absent one is seen by all.
-			for (const [tool, scopes] of scoped) {
-				if (scopes.delete(scope)) grants.push({ server, tool });
+			// An entry left with no scope stays: the tool is then seen by no view, where an absent one is seen by all.
+			for (const [tool, { id, scopes }] of scoped) {
+				if (scopes.delete(scope)) grants.push({ server, tool, entry: id });
 			}
 		}
 		if (grants.length > 0) this.#toolViewsRevision++;
@@ -1391,12 +1419,14 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	grantToolScope(scope: MCPToolScope, tools: readonly MCPToolGrant[]): void {
-		if (!this.#toolScopes.has(scope)) return;
+		// Only the owner's view or one open now takes grants.
+		if (scope !== OWNER_TOOL_SCOPE && !this.#toolScopes.has(scope)) return;
 		let granted = false;
-		for (const { server, tool } of tools) {
-			const scopes = this.#scopedTools.get(server)?.get(tool);
-			if (!scopes || scopes.has(scope)) continue;
-			scopes.add(scope);
+		for (const { server, tool, entry } of tools) {
+			// Only onto the entry the grant was made on: a tool of that name added again since is another's.
+			const mounted = this.#scopedTools.get(server)?.get(tool);
+			if (mounted?.id !== entry || mounted.scopes.has(scope)) continue;
+			mounted.scopes.add(scope);
 			granted = true;
 		}
 		if (granted) this.#toolViewsRevision++;
@@ -1409,12 +1439,13 @@ export class MCPManager implements MCPManagerApi {
 		};
 	}
 
-	/** Tools in `tools` that `name` does not serve yet start visible to no scope. */
+	/** Tools in `tools` that `name` does not serve yet start visible to no scope, each a new entry with a new id. */
 	#scopeAddedTools(name: string, tools: readonly CustomTool<TSchema, MCPToolDetails>[]): void {
 		const previous = new Set(this.#tools.filter(tool => tool.mcpServerName === name).map(tool => tool.mcpToolName));
-		const scoped = this.#scopedTools.get(name) ?? new Map<string, Set<MCPToolScope>>();
+		const scoped = this.#scopedTools.get(name) ?? new Map<string, ScopedToolEntry>();
 		for (const tool of tools) {
-			if (tool.mcpToolName !== undefined && !previous.has(tool.mcpToolName)) scoped.set(tool.mcpToolName, new Set());
+			if (tool.mcpToolName === undefined || previous.has(tool.mcpToolName)) continue;
+			scoped.set(tool.mcpToolName, { id: this.#nextScopedToolEntry++, scopes: new Set() });
 		}
 		if (scoped.size > 0) this.#scopedTools.set(name, scoped);
 	}
@@ -1530,8 +1561,8 @@ export class MCPManager implements MCPManagerApi {
 	getTools(scope: MCPToolScope = OWNER_TOOL_SCOPE): CustomTool<TSchema, MCPToolDetails>[] {
 		if (this.#scopedTools.size === 0) return this.#tools;
 		return this.#tools.filter(tool => {
-			const scopes = this.#scopedTools.get(tool.mcpServerName ?? "")?.get(tool.mcpToolName ?? "");
-			return scopes === undefined || scopes.has(scope);
+			const entry = this.#scopedTools.get(tool.mcpServerName ?? "")?.get(tool.mcpToolName ?? "");
+			return entry === undefined || entry.scopes.has(scope);
 		});
 	}
 

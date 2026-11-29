@@ -29,6 +29,7 @@
 - Fixed the TUI keeping every finished subagent's yields and task results for the whole session: a subagent's Agent Hub row leaves when it parks and its record keeps the run's description, model and usage; the status line's subagent cost also counts the subagents of a run with no session file
 - Fixed finished subagents, `/new` and advisor restarts keeping file snapshots in native memory until garbage collection ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the MCP manager keeping the tool view of every finished subagent for the life of the process ([#20983](https://github.com/can1357/oh-my-pi/pull/20983) by [@sjawhar](https://github.com/sjawhar))
+- Fixed a revived subagent or `/tan` clone getting MCP tools that only another session's calls loaded, instead of the tools its own view had
 - Fixed subagents of a worker that exited keeping their MCP tool view on the main thread
 - Fixed the session's messages growing in memory at every provider request while an extension handles `context` ([#20921](https://github.com/can1357/oh-my-pi/pull/20921) by [@sjawhar](https://github.com/sjawhar))
 - Under `session.storage: sql`, a subagent session that closes while its parent session stays open no longer leaves its path in the store's lease records until the parent closes, and a move of such a closed path no longer puts it back under the parent's lease
