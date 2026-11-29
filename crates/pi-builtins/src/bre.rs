@@ -202,7 +202,8 @@ fn fetch_count(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (Count, 
 /// - Escapes ERE-only metacharacters: `+ ? { } | ( )`.
 /// - Reads a backslash before an ordinary character as that character, and
 ///   `` \` `` and `\'` as the start and the end of the text `haystack` names,
-///   unless a repetition operator follows (see [`repetition_follows`]).
+///   unless a repetition operator follows them or the run of anchors they
+///   are in (see [`repetition_follows`]).
 /// - Leaves all other characters as-is.
 ///
 /// A repetition character with **no preceding atom** is emitted as a literal,
@@ -242,8 +243,12 @@ pub(crate) fn bre_to_ere(
 	// without a least count is then written `{0,n}`, as the release before G7
 	// wrote it: the engines take no `{,n}`.
 	let mut escape_kept = false;
+	// Whether the last token was an anchor (see `starts_anchor`): an interval
+	// without a least count then opens none (see `repetition_follows`).
+	let mut after_anchor = false;
 	while let Some(c) = chars.next() {
 		let after_kept_escape = std::mem::take(&mut escape_kept);
+		let in_run = std::mem::replace(&mut after_anchor, starts_anchor(c, &chars));
 		if c == '\\' {
 			match chars.peek() {
 				Some('(') => {
@@ -364,13 +369,13 @@ pub(crate) fn bre_to_ere(
 				},
 				// A word assertion is no atom: a caret after it is text, as a
 				// caret anchors only at a branch start. Right before a
-				// repetition operator it is one, so the operator repeats it, as
-				// the release before G6 read it: GNU's answer there depends on
-				// which of its matchers decides (grep -n repeats it in C and
-				// reads the operator as text in C.UTF-8; see
-				// `repetition_follows`). An interval without a least count
-				// opens none there, as at the start of a branch, so it stays
-				// text, as it was.
+				// repetition operator, or a run of anchors before one, it is
+				// one, so the operator repeats it, as the release before G6
+				// read it: GNU's answer there depends on which of its matchers
+				// decides (grep -n repeats it in C and reads the operator as
+				// text in C.UTF-8; see `repetition_follows`). An interval
+				// without a least count opens none there, as at the start of a
+				// branch, so it stays text, as it was.
 				Some(&next @ ('b' | 'B' | '<' | '>')) => {
 					chars.next();
 					result.push('\\');
@@ -381,11 +386,12 @@ pub(crate) fn bre_to_ere(
 				// glibc's start and end of the text: a line to grep and nl, the
 				// pattern space to sed. A caret after either is text, as a caret
 				// anchors only at the start of a branch. Before a repetition
-				// operator either stays the escaped character, as it was before
-				// these escapes were read (see `repetition_follows`).
+				// operator, right before it or with more anchors between, either
+				// stays the escaped character, as it was before these escapes
+				// were read (see `repetition_follows`).
 				Some(&next @ ('`' | '\'')) => {
 					chars.next();
-					if repetition_follows(&chars, has_atom) {
+					if repetition_follows(&chars, has_atom && !in_run) {
 						result.push('\\');
 						result.push(next);
 						has_atom = true;
@@ -518,27 +524,62 @@ fn ends_branch(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
 	}
 }
 
-/// Whether a BRE repetition operator comes next: `*`, `\?`, `\+` or an
-/// interval `\{…\}` (see [`opens_interval`]). After an atom (`has_atom`)
-/// `\{,n\}` and `\{,\}` are intervals too, as GNU reads them.
+/// Whether a BRE repetition operator comes next, once the rest of a run of
+/// anchors is skipped (see [`skip_anchors`]): `*`, `\?`, `\+` or an interval
+/// `\{…\}` (see [`opens_interval`]). After an atom (`has_atom`) `\{,n\}` and
+/// `\{,\}` are intervals too, as GNU reads them, but not after more anchors:
+/// there GNU grep and nl, as the release before G7, select no line with
+/// `a\b$\`\{,2\}` in C.UTF-8, so the brace stays text.
 ///
 /// After `` \` `` or `\'` GNU's answer depends on which of its matchers
-/// decides: its dfa repeats the anchor, while glibc's regex reads the
-/// operator as text. For grep the locale, `-o` and other constructs in the
-/// pattern list choose the matcher, and for sed the command does. So such an
+/// decides: one repeats the anchor, while glibc's regex reads the operator
+/// as text. For grep the locale, `-o` and other constructs in the pattern
+/// list choose the matcher, and for sed the command does. So such an
 /// operator repeats the escaped character, as it did before these escapes
-/// were read as anchors, in every utility and for every caller.
+/// were read as anchors, in every utility and for every caller. A run of
+/// anchors right before the operator is one case: each `` \` `` and `\'` of
+/// it keeps its earlier reading, not only the last, so `` \`\`\+a `` is a
+/// backtick, one or more backticks and `a`, as the release before G7 read
+/// it, not `` ^\`+a ``.
 fn repetition_follows(chars: &std::iter::Peekable<std::str::Chars<'_>>, has_atom: bool) -> bool {
 	let mut rest = chars.clone();
+	let skipped = skip_anchors(&mut rest);
 	match rest.next() {
 		Some('*') => true,
 		Some('\\') => match rest.next() {
 			Some('?' | '+') => true,
-			Some('{') => opens_interval(rest, true, has_atom),
+			Some('{') => opens_interval(rest, true, has_atom && !skipped),
 			_ => false,
 		},
 		_ => false,
 	}
+}
+
+/// Whether `c`, with `rest` the text after it, starts an anchor: `^`, `$`,
+/// `` \` ``, `\'`, `\<`, `\>`, `\b` or `\B`, in a BRE or an ERE, whatever
+/// each reads as where it stands.
+fn starts_anchor(c: char, rest: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+	matches!(c, '^' | '$')
+		|| (c == '\\' && matches!(rest.clone().next(), Some('`' | '\'' | '<' | '>' | 'b' | 'B')))
+}
+
+/// Steps `rest` over a run of anchors (see [`starts_anchor`]); returns
+/// whether it stepped over any.
+fn skip_anchors(rest: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+	let mut skipped = false;
+	while let Some(c) = rest.peek().copied() {
+		let mut after = rest.clone();
+		after.next();
+		if !starts_anchor(c, &after) {
+			break;
+		}
+		*rest = after;
+		if c == '\\' {
+			rest.next();
+		}
+		skipped = true;
+	}
+	skipped
 }
 
 /// Whether an interval follows a `{` (`\{` in a BRE): `{m}`, `{m,}` or
@@ -785,8 +826,9 @@ enum Operand {
 ///   count above 32767.
 /// - A backslash before an ordinary character is that character, and `` \` ``
 ///   and `\'` are `^` and `$`, as in a BRE, unless a repetition operator or
-///   an interval follows: then each stays the escaped character (see
-///   [`repetition_follows`] and [`opens_interval`]).
+///   an interval follows them or the run of anchors they are in: then each
+///   stays the escaped character (see [`repetition_follows`] and
+///   [`opens_interval`]).
 ///
 /// A bracket expression is copied as it is.
 #[cfg(feature = "util.grep")]
@@ -802,14 +844,14 @@ pub(crate) fn ere_to_rust(pattern: &str) -> Result<std::borrow::Cow<'_, str>, Br
 		match c {
 			'\\' => match chars.next() {
 				Some(next @ ('`' | '\''))
-					if match chars.peek() {
-						Some('*' | '+' | '?') => true,
-						Some('{') => {
-							let mut rest = chars.clone();
-							rest.next();
-							opens_interval(rest, false, false)
-						},
-						_ => false,
+					if {
+						let mut rest = chars.clone();
+						skip_anchors(&mut rest);
+						match rest.next() {
+							Some('*' | '+' | '?') => true,
+							Some('{') => opens_interval(rest, false, false),
+							_ => false,
+						}
 					} =>
 				{
 					result.push(c);
@@ -1315,6 +1357,11 @@ mod tests {
 			(&["-c", r"x\`\{0,1\}"], "xa\nb\n", (0, "1\n")),
 			(&["-c", r"x\'*"], "xa\nb\n", (0, "1\n")),
 			(&["-cE", r"x\`*"], "xa\nb\n", (0, "1\n")),
+			// A run of anchors right before such an operator is one case: each
+			// `` \` `` and `\'` of it stays the escaped character, as before
+			// G7. GNU counts 0 on these, in C and in C.UTF-8.
+			(&["-c", r"\`\`\+a"], "`a\n", (1, "0\n")),
+			(&["-c", r"^\`\`\{1\}"], "`a\n", (1, "0\n")),
 			// A brace that opens no interval is text, and before it `` \` ``
 			// and `\'` stay anchors. At the start of a branch an interval needs
 			// its least count.
@@ -1336,6 +1383,17 @@ mod tests {
 			let (code, capture) = run_async_util::<Grep>(args, stdin, "/").await;
 			assert_eq!((code, capture.out().as_str()), expected, "grep {args:?}: {}", capture.err());
 		}
+		// The same in an ERE, where a word assertion in such a run is repeated
+		// too; and with anchors between an atom and a kept escape, `\{,n\}`
+		// opens no interval. GNU counts 0 on these in C.UTF-8.
+		for (args, stdin) in [
+			(&["grep", "-cE", r"a\'\<*"][..], "a\n"),
+			(&["grep", "-c", r"a\b$\`\{,2\}"], "a$\n"),
+		] {
+			let (code, out, err) =
+				run_extra(args, stdin, std::path::Path::new("/"), &[("LC_ALL", "C.UTF-8")]).await;
+			assert_eq!((code, out.as_str()), (1, "0\n"), "LC_ALL=C.UTF-8 {args:?}: {err}");
+		}
 
 		let (code, capture) = run_util::<Nl>(&[r"-bp\`^a"], "a\n^a\n", "/");
 		assert_eq!((code, capture.out().as_str()), (0, "       a\n     1\t^a\n"), "{}", capture.err());
@@ -1343,6 +1401,9 @@ mod tests {
 		// numbers no line.
 		let (code, capture) = run_util::<Nl>(&[r"-bpx\`*"], "xa\nb\n", "/");
 		assert_eq!((code, capture.out().as_str()), (0, "     1\txa\n       b\n"), "{}", capture.err());
+		// GNU numbers no line here, in C and in C.UTF-8.
+		let (code, capture) = run_util::<Nl>(&[r"-bp\`\`\{1\}"], "`a\n", "/");
+		assert_eq!((code, capture.out().as_str()), (0, "       `a\n"), "{}", capture.err());
 		// A brace that opens no interval is text in nl too.
 		for (args, stdin, expected) in [
 			(r"-bp\`\{a", "{a\n`{a\n", "     1\t{a\n       `{a\n"),
@@ -1403,6 +1464,9 @@ mod tests {
 			let (code, capture) = run_util::<Sed>(args, "xa\nb\n", "/");
 			assert_eq!((code, capture.out().as_str()), (0, expected), "sed {args:?}: {}", capture.err());
 		}
+		// GNU changes nothing here, in C and in C.UTF-8.
+		let (code, capture) = run_util::<Sed>(&[r"s/\`\'\+/X/"], "'a\n", "/");
+		assert_eq!((code, capture.out().as_str()), (0, "'a\n"), "{}", capture.err());
 		// In a UTF-8 locale GNU sed reads such an address as `s` reads the
 		// pattern when the pattern holds a word constraint, `\w`, `\s` (or
 		// their capitals) or a bracket expression: `\'` is then the end of
