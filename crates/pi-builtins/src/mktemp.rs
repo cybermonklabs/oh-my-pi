@@ -862,4 +862,43 @@ mod tests {
 			}
 		}
 	}
+
+	/// Failure mode: the two refusals that name a template and were left on
+	/// `os_display`'s quote, which takes no locale, wrote `'…'` in C.UTF-8
+	/// where GNU writes `‘…’`, and `$'/\xFFXXX'` where GNU writes `'/\377XXX'`
+	/// in C and `‘/\377XXX’` in C.UTF-8: `--tmpdir` with a template that is
+	/// absolute (`invalid template`) and a directory that does not exist
+	/// (`failed to create file via template`). The rows in C with a template
+	/// that is text are guards: they pass before the fix.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn the_other_refusals_that_name_a_template_are_quoted_as_gnu_quotes_it() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		let invalid = "invalid template, {}; with --tmpdir, it may not be absolute";
+		let missing = "failed to create file via template {}: No such file or directory";
+		let cases: [(&str, &[&[u8]], &str, &str); 6] = [
+			("C", &[b"--tmpdir", b"/abcXXX"], invalid, "'/abcXXX'"),
+			("C.UTF-8", &[b"--tmpdir", b"/abcXXX"], invalid, "\u{2018}/abcXXX\u{2019}"),
+			("C", &[b"--tmpdir", b"/\xffXXX"], invalid, "'/\\377XXX'"),
+			("C.UTF-8", &[b"--tmpdir", b"/\xffXXX"], invalid, "\u{2018}/\\377XXX\u{2019}"),
+			("C", &[b"-p", b"/nosuchdir", b"aXXX"], missing, "'/nosuchdir/aXXX'"),
+			("C.UTF-8", &[b"-p", b"/nosuchdir", b"aXXX"], missing, "\u{2018}/nosuchdir/aXXX\u{2019}"),
+		];
+		let mut wrong = Vec::new();
+		for (locale, args, message, quoted) in cases {
+			let (_dir, root) = canonical_tempdir();
+			let argv: Vec<&OsStr> = std::iter::once(OsStr::new("mktemp"))
+				.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
+				.collect();
+			let vars = [("LC_ALL", locale)];
+			let (code, out, err) = crate::host::run_extra_bytes(&argv, b"", &root, &vars).await;
+			let want = format!("mktemp: {}\n", message.replace("{}", quoted));
+			let err = String::from_utf8_lossy(&err).into_owned();
+			if (code, out.as_slice(), err.as_str()) != (1, &b""[..], want.as_str()) {
+				wrong.push(format!("{locale} {argv:?}: {err:?}, want {want:?}"));
+			}
+		}
+		assert!(wrong.is_empty(), "{wrong:#?}");
+	}
 }
