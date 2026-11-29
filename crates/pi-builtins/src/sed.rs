@@ -1363,15 +1363,27 @@ fn translate_regex(
 		crate::bre::check_ere_groups(pattern)?;
 		return Ok(None);
 	}
-	crate::bre::check_repeated_operators(pattern, context.posix)?;
-	crate::bre::bre_to_ere(
-		pattern,
-		crate::bre::Backrefs::Supported,
-		crate::bre::LoneBrace::Invalid,
-		crate::bre::Haystack::Text,
-		crate::bre::EscapeInterval::Text,
-	)
-	.map(Some)
+	let translate = |pattern: &str| {
+		crate::bre::bre_to_ere(
+			pattern,
+			crate::bre::Backrefs::Supported,
+			crate::bre::LoneBrace::Invalid,
+			crate::bre::Haystack::Text,
+			crate::bre::EscapeInterval::Text,
+		)
+	};
+	if let Err(at) = crate::bre::check_repeated_operators(pattern, context.posix) {
+		// GNU sed reports the fault furthest left. What comes before the
+		// operator holds one that the translation reports: a back-reference to
+		// a group not closed before it.
+		return Err(match translate(&pattern[..at]) {
+			Err(crate::bre::BreError::InvalidBackReference) => {
+				crate::bre::BreError::InvalidBackReference
+			},
+			_ => crate::bre::BreError::InvalidPreceding,
+		});
+	}
+	translate(pattern).map(Some)
 }
 
 /// Compile the provided regular expression string into a corresponding engine.
@@ -12014,6 +12026,40 @@ mod tests {
 			(&["--posix", r"s/a*\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
 			(&["--posix", r"s/a\{2\}*/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid preceding regular expression\n"),
 			(&["--posix", r"s/a\+*\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+		];
+		let failed = sed_rows(&rows);
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
+	/// GNU sed 4.9 reports the fault furthest left: `s/a\1**/X/g` is an
+	/// `Invalid back reference` because `\1` names no group, and the pair of
+	/// stars after it is never read; `s/a**\1/X/g` is `Invalid preceding
+	/// regular expression` because the pair comes first. At the commit before,
+	/// the first six rows reported the pair, whichever came first.
+	#[test]
+	fn the_fault_furthest_left_is_the_one_reported() {
+		let rows: [SedRow; 18] = [
+			// A back-reference with no group first.
+			(&[r"s/a\1**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid back reference\n"),
+			(&[r"s/a\1*\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid back reference\n"),
+			(&[r"s/\(a\)\2**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid back reference\n"),
+			(&[r"s/a\2**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid back reference\n"),
+			(&[r"s/\1**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 10: Invalid back reference\n"),
+			(&[r"s/\(a\)\|\2**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 17: Invalid back reference\n"),
+			// The pair first. These pass at the commit before.
+			(&[r"s/a**\1/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 11: Invalid preceding regular expression\n"),
+			(&[r"s/a*\{2\}\1/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+			(&[r"s/\(a\)\1**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+			(&[r"s/\(a\)**\2/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+			(&[r"s/a**\(b\)\2/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 16: Invalid preceding regular expression\n"),
+			(&[r"s/\(a\|b\)\1**/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 18: Invalid preceding regular expression\n"),
+			(&[r"s/a\{2\}*\1/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid preceding regular expression\n"),
+			(&[r"s/\(a\)\1\{2\}*/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 19: Invalid preceding regular expression\n"),
+			// No pair: the back-reference alone. These pass at the commit before.
+			(&[r"s/a\1/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 9: Invalid back reference\n"),
+			(&[r"s/\1\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 13: Invalid back reference\n"),
+			(&[r"s/a\{2\}\1*/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 15: Invalid back reference\n"),
+			(&[r"s/a\1\{2\}/X/g"], "abc\n", 1, Some(""), "sed: -e expression #1, char 14: Invalid back reference\n"),
 		];
 		let failed = sed_rows(&rows);
 		assert!(failed.is_empty(), "{failed:#?}");

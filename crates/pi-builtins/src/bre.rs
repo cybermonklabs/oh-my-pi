@@ -1834,9 +1834,10 @@ pub(crate) fn check_ere_groups(pattern: &str) -> Result<(), BreError> {
 /// backslash, as GNU sed reads them there, so each is something a `*` or
 /// `\{` may repeat. GNU grep and nl read a BRE without that refusal, so only
 /// sed calls this. A bracket expression with no closing `]` is left to the
-/// translation.
+/// translation. The error holds the byte offset in `pattern` of the operator
+/// it refuses, so that the caller can tell whether a fault comes before it.
 #[cfg(feature = "util.sed")]
-pub(crate) fn check_repeated_operators(pattern: &str, posix: bool) -> Result<(), BreError> {
+pub(crate) fn check_repeated_operators(pattern: &str, posix: bool) -> Result<(), usize> {
 	let mut chars = pattern.chars().peekable();
 	// Whether an atom, perhaps with operators after it, ends what was read.
 	let mut has_atom = false;
@@ -1857,7 +1858,7 @@ pub(crate) fn check_repeated_operators(pattern: &str, posix: bool) -> Result<(),
 				},
 				Some('{') if has_atom => {
 					if after_repetition {
-						return Err(BreError::InvalidPreceding);
+						return Err(offset_after(pattern, &chars, 2));
 					}
 					skip_bre_interval(&mut chars);
 					after_operator = true;
@@ -1874,7 +1875,7 @@ pub(crate) fn check_repeated_operators(pattern: &str, posix: bool) -> Result<(),
 			},
 			'*' if has_atom => {
 				if after_repetition {
-					return Err(BreError::InvalidPreceding);
+					return Err(offset_after(pattern, &chars, 1));
 				}
 				after_operator = true;
 			},
@@ -1884,6 +1885,17 @@ pub(crate) fn check_repeated_operators(pattern: &str, posix: bool) -> Result<(),
 		}
 	}
 	Ok(())
+}
+
+/// The byte offset in `pattern` of the token of `width` bytes that `chars`,
+/// which has just read it, follows.
+#[cfg(feature = "util.sed")]
+fn offset_after(
+	pattern: &str,
+	chars: &std::iter::Peekable<std::str::Chars<'_>>,
+	width: usize,
+) -> usize {
+	pattern.len() - chars.clone().map(char::len_utf8).sum::<usize>() - width
 }
 
 #[cfg(test)]
