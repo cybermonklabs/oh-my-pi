@@ -911,6 +911,12 @@ struct PatternReading {
 	/// C.UTF-8) rather than by a collation table, which decides how a range
 	/// under `-i` reads.
 	codepoint:   bool,
+	/// In a byte locale with Turkish case rules, under `-i`, the upper case of
+	/// each byte ([`crate::locale::turkic_byte_upper_cases`]): a negated
+	/// bracket expression then leaves out the bytes outside ASCII that the
+	/// table pairs with its members (`0xDD` for `i`), as GNU grep does, where
+	/// the matcher's own folding reaches ASCII alone. `None` elsewhere.
+	byte_upper:  Option<Box<[u8; 256]>>,
 }
 
 impl PatternReading {
@@ -923,6 +929,7 @@ impl PatternReading {
 		ignore_case: bool,
 		turkic: bool,
 		codepoint: bool,
+		byte_upper: Option<Box<[u8; 256]>>,
 	) -> Self {
 		let held = |base: u32| {
 			patterns.iter().any(|pattern| {
@@ -937,7 +944,7 @@ impl PatternReading {
 		} else {
 			None
 		};
-		Self { utf8, stand_ins, ignore_case, turkic, codepoint }
+		Self { utf8, stand_ins, ignore_case, turkic, codepoint, byte_upper }
 	}
 
 	/// `pattern` as the translators read it: outside a UTF-8 locale each byte
@@ -1021,6 +1028,11 @@ impl PatternReading {
 	/// ([`ascii_letter_cases`]): there the matchers fold no case of their own,
 	/// as Unicode's case folding matches more than GNU grep (`k` and the
 	/// Kelvin sign).
+	///
+	/// In a byte locale with Turkish case rules, under `-i`
+	/// ([`Self::byte_upper`]), each negated bracket expression also leaves out
+	/// the bytes outside ASCII that the locale pairs with its members
+	/// ([`byte_cases_of`]).
 	fn finish(&self, pattern: String) -> String {
 		use std::fmt::Write as _;
 
@@ -1036,6 +1048,20 @@ impl PatternReading {
 			let _ = ast::print::Printer::new().print(&tree, &mut written);
 			return written;
 		}
+		let pattern = match &self.byte_upper {
+			Some(upper) if self.ignore_case => {
+				match ast::parse::Parser::new().parse(&pattern) {
+					Ok(mut tree) => {
+						byte_cases_of(upper, &mut tree);
+						let mut written = String::with_capacity(pattern.len() * 2);
+						let _ = ast::print::Printer::new().print(&tree, &mut written);
+						written
+					},
+					Err(_) => pattern,
+				}
+			},
+			_ => pattern,
+		};
 		if pattern.is_ascii() {
 			return pattern;
 		}
@@ -1211,6 +1237,68 @@ fn holds_nothing(set: &ast::ClassSet) -> bool {
 		}
 	}
 	matches!(set, ast::ClassSet::Item(item) if item_holds_nothing(item))
+}
+
+/// The bytes outside ASCII with the upper case that `upper` gives `c`, as
+/// characters of their value: the cases GNU grep takes for `c` under `-i` in a
+/// single-byte locale that the matcher's own folding, which reaches ASCII
+/// alone, does not. None where `c` is no byte.
+fn byte_cases_outside_ascii(upper: &[u8; 256], c: char) -> Vec<char> {
+	let Ok(byte) = u8::try_from(u32::from(c)) else {
+		return Vec::new();
+	};
+	(0x80..=0xFFu8)
+		.filter(|&other| other != byte && upper[usize::from(other)] == upper[usize::from(byte)])
+		.map(char::from)
+		.collect()
+}
+
+/// Writes into each negated bracket expression of `tree` the bytes outside
+/// ASCII that `upper` pairs with its members ([`byte_cases_outside_ascii`]):
+/// in tr_TR.ISO-8859-9 `[^i]` also leaves out `0xDD` (`İ`), as in GNU grep.
+/// Only a negated expression holds fewer bytes by this; the rest of `tree` is
+/// left to the matcher's folding.
+fn byte_cases_of(upper: &[u8; 256], tree: &mut Ast) {
+	match tree {
+		Ast::ClassBracketed(class) if class.negated => byte_cases_of_set(upper, &mut class.kind),
+		Ast::Repetition(repetition) => byte_cases_of(upper, &mut repetition.ast),
+		Ast::Group(group) => byte_cases_of(upper, &mut group.ast),
+		Ast::Alternation(alternation) => {
+			alternation.asts.iter_mut().for_each(|ast| byte_cases_of(upper, ast));
+		},
+		Ast::Concat(concat) => concat.asts.iter_mut().for_each(|ast| byte_cases_of(upper, ast)),
+		_ => {},
+	}
+}
+
+fn byte_cases_of_set(upper: &[u8; 256], set: &mut ast::ClassSet) {
+	match set {
+		ast::ClassSet::Item(item) => byte_cases_of_item(upper, item),
+		ast::ClassSet::BinaryOp(op) => {
+			byte_cases_of_set(upper, &mut op.lhs);
+			byte_cases_of_set(upper, &mut op.rhs);
+		},
+	}
+}
+
+fn byte_cases_of_item(upper: &[u8; 256], item: &mut ast::ClassSetItem) {
+	match item {
+		ast::ClassSetItem::Literal(literal) if matches!(literal.kind, ast::LiteralKind::Verbatim) => {
+			let (span, others) = (literal.span, byte_cases_outside_ascii(upper, literal.c));
+			if !others.is_empty() {
+				let mut items = vec![item.clone()];
+				items.extend(others.into_iter().map(|c| {
+					ast::ClassSetItem::Literal(ast::Literal { span, kind: ast::LiteralKind::Verbatim, c })
+				}));
+				*item = ast::ClassSetItem::Union(ast::ClassSetUnion { span, items });
+			}
+		},
+		ast::ClassSetItem::Bracketed(class) => byte_cases_of_set(upper, &mut class.kind),
+		ast::ClassSetItem::Union(union) => {
+			union.items.iter_mut().for_each(|item| byte_cases_of_item(upper, item));
+		},
+		_ => {},
+	}
 }
 
 /// `c`'s upper case in a UTF-8 locale, as GNU grep 3.11 reads it on glibc
@@ -2730,7 +2818,8 @@ fn build_matcher(
 	// engine reads the range as written and folds case; GNU orders such an end
 	// by the locale's collation. Case is read as in the byte locale: Turkish
 	// case rules are asked for only where `-i` folds case in a UTF-8 locale,
-	// `ı` being a case of `I` alone there.
+	// `ı` being a case of `I` alone there, and, for a negated bracket
+	// expression, in a byte locale (`byte_upper`), `i` being a case of `0xDD`.
 	let codepoint = crate::locale::collation_is_codepoint(host);
 	let byte_locale = !utf8;
 	let utf8 =
@@ -2739,8 +2828,20 @@ fn build_matcher(
 	// The translators read text: outside a UTF-8 locale (the C locale) each
 	// byte is a character, as GNU grep reads it, and in a UTF-8 one a byte that
 	// is not UTF-8 stands in as a character no pattern holds.
-	let reading =
-		PatternReading::new(patterns, utf8, byte_locale && utf8, ignore_case, turkic, codepoint);
+	let byte_upper = if utf8 || !ignore_case {
+		None
+	} else {
+		crate::locale::turkic_byte_upper_cases(host)
+	};
+	let reading = PatternReading::new(
+		patterns,
+		utf8,
+		byte_locale && utf8,
+		ignore_case,
+		turkic,
+		codepoint,
+		byte_upper,
+	);
 	let texts: Vec<String> = patterns.iter().map(|pattern| reading.text(pattern)).collect();
 	// Under `-i` a range with an end outside ASCII is left to the engine, as S
 	// reads it, where GNU orders by a collation table; a byte outside UTF-8 in
@@ -6584,6 +6685,83 @@ mod tests {
 			(code, out.as_slice()),
 			(0, &b"1\n"[..]),
 			"LC_ALL={locale} grep -ic 'i[a-\\xff]' on \"Ia\""
+		);
+	}
+
+	/// In tr_TR.ISO-8859-9, a byte locale with Turkish case rules, a negated
+	/// bracket expression under `-i` leaves out the bytes outside ASCII that
+	/// the locale's table pairs with its members, as GNU grep 3.11 reads it:
+	/// `0xDD` (`İ`) is a case of `i`, and `0xFD` (`ı`) of `I`. Regressed: the
+	/// matcher folded ASCII alone, so `[^i]` held `0xDD`, and `printf
+	/// '\xdd\n' | grep -ic '[^i]'` counted 1 where GNU grep and S count 0. The
+	/// rest of the pattern keeps the matcher's folding (`[h-j]` does not hold
+	/// `0xDD`, as in GNU grep). The row runs where the system loads the locale
+	/// with those rules, and a test host takes the process's `LOCPATH`.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_byte_locale_with_turkish_case_rules_takes_the_bytes_of_its_table_as_cases() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let locale = "tr_TR.ISO-8859-9";
+		let mut vars = vec![("LC_ALL", locale)];
+		let locpath = std::env::var("LOCPATH").ok();
+		if let Some(locpath) = &locpath {
+			vars.push(("LOCPATH", locpath.as_str()));
+		}
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		for (key, value) in &vars {
+			probe.set_test_var(key, value);
+		}
+		let set = matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set);
+		if !set || !crate::locale::ctype_is_turkic(&probe) {
+			eprintln!("skipping: the {locale} locale is not installed, or has no Turkish case rules here");
+			return;
+		}
+		// Each row is the count of GNU grep 3.11 in the locale.
+		let rows: [(&str, &[u8], &[u8], u8); 19] = [
+			// `0xDD` is a case of `i`, so no member of `[^i]`; S counts so too.
+			("-ic", b"[^i]", b"\xdd\n", 0),
+			("-Eic", b"[^i]", b"\xdd\n", 0),
+			("-ic", b"[^ia]", b"\xdd\n", 0),
+			("-ic", b"[^i]", b"i\xdd\n", 0),
+			// `0xFD` is a case of `I`; S counts so too.
+			("-ic", b"[^I]", b"\xfd\n", 0),
+			("-Eic", b"[^I]", b"\xfd\n", 0),
+			("-ic", b"[^Ia]", b"\xfd\n", 0),
+			// Kept: the release before this fix counts as GNU grep does.
+			("-ic", b"[^i]", b"a\n", 1),
+			("-ic", b"[^i]", b"i\n", 0),
+			("-ic", b"[^i]", b"\xe9\n", 1),
+			("-ic", b"[^i]", b"\xfd\n", 1),
+			("-ic", b"[^I]", b"\xdd\n", 1),
+			("-ic", b"[^\xdd]", b"I\n", 1),
+			("-ic", b"[h-j]", b"\xdd\n", 0),
+			("-ic", b"\xdd", b"I\n", 0),
+			("-ic", b"\xdd", b"\xfd\n", 0),
+			("-ic", b"\xdd", b"\xdd\n", 1),
+			("-ic", b"i", b"i\n", 1),
+			("-ic", b"I", b"I\n", 1),
+		];
+		let mut differ = Vec::new();
+		for (flags, pattern, line, count) in rows {
+			let argv = [OsStr::new("grep"), OsStr::new(flags), OsStr::from_bytes(pattern)];
+			let (code, out, _) = crate::host::run_extra_bytes(&argv, line, Path::new("/"), &vars).await;
+			let expected = (i32::from(count == 0), format!("{count}\n").into_bytes());
+			if (code, &out) != (expected.0, &expected.1) {
+				differ.push(format!(
+					"grep {flags} {} on {}: expected {count}, got {}",
+					pattern.escape_ascii(),
+					line.escape_ascii(),
+					out.escape_ascii()
+				));
+			}
+		}
+		assert!(
+			differ.is_empty(),
+			"LC_ALL={locale}: {} of {} differ:\n{}",
+			differ.len(),
+			rows.len(),
+			differ.join("\n")
 		);
 	}
 

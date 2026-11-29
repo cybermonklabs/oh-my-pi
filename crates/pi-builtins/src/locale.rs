@@ -231,6 +231,63 @@ pub(crate) fn ctype_is_turkic(_host: &Host) -> bool {
 	false
 }
 
+/// The upper case that the shell's `LC_CTYPE` gives each byte (the table a
+/// single-byte locale has for `toupper`), where the locale has Turkish case
+/// rules, else `None`. GNU grep takes two bytes of such a locale as cases of
+/// each other under `-i` where they have one upper case: in tr_TR.ISO-8859-9
+/// `i` and `0xDD` (`İ`) are cases of each other, and so are `I` and `0xFD`
+/// (`ı`), where the matcher's own folding reaches ASCII alone and pairs `i`
+/// with `I`.
+///
+/// The loaded locale is asked, as [`ctype_is_turkic`] asks it. Where it
+/// cannot be, the name decides ([`names_turkish_case_rules`]) and the table
+/// has the ASCII letters' cases and these two pairs.
+#[cfg(unix)]
+pub(crate) fn turkic_byte_upper_cases(host: &Host) -> Option<Box<[u8; 256]>> {
+	unsafe extern "C" {
+		// The libc crate does not bind it.
+		fn toupper_l(c: libc::c_int, locale: libc::locale_t) -> libc::c_int;
+	}
+	let name = shell_locale(host, "LC_CTYPE")?;
+	if reads_as_a_composite(name) {
+		return None;
+	}
+	let shell: LocaleEnv = LOCALE_ENV_VARS
+		.map(|var| host.var(var).filter(|value| !value.is_empty()).map(std::ffi::OsString::from));
+	let child = host.child_env();
+	let mut upper = Box::new([0u8; 256]);
+	if shares_locale_context(&shell, child.native_cwd().ok()) {
+		let name = std::ffi::CString::new(name).ok()?;
+		// SAFETY: `name` is a valid NUL-terminated string; a non-null result is
+		// a fresh locale object owned here, read for the 256 bytes and freed.
+		unsafe {
+			let handle = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
+			if handle.is_null() {
+				return None;
+			}
+			for byte in 0..=255u8 {
+				upper[usize::from(byte)] = toupper_l(libc::c_int::from(byte), handle) as u8;
+			}
+			libc::freelocale(handle);
+		}
+	} else if names_turkish_case_rules(name) {
+		for byte in 0..=255u8 {
+			upper[usize::from(byte)] = byte.to_ascii_uppercase();
+		}
+		upper[usize::from(b'i')] = 0xDD;
+		upper[0xFD] = b'I';
+	} else {
+		return None;
+	}
+	(upper[usize::from(b'i')] != b'I').then_some(upper)
+}
+
+/// Windows has no system locale to load, so no Turkish case rules.
+#[cfg(not(unix))]
+pub(crate) fn turkic_byte_upper_cases(_host: &Host) -> Option<Box<[u8; 256]>> {
+	None
+}
+
 /// Whether the shell's `LC_COLLATE` orders characters by code point: the C and
 /// POSIX locales, and C.UTF-8, which has the C locale's order. Every other
 /// locale orders them by a collation table, which decides where a range of a
