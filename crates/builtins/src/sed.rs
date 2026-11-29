@@ -11240,4 +11240,99 @@ mod tests {
 			);
 		}
 	}
+
+	#[test]
+	fn y_reads_its_strings_and_escapes_as_gnu() {
+		/// Runs `sed args` in `dir` on `stdin` under `LC_ALL=locale`.
+		fn run(locale: &str, args: &[&str], stdin: &[u8], dir: &std::path::Path) -> (i32, Vec<u8>, String) {
+			let (mut host, capture) = Host::for_test("sed", stdin.to_vec(), dir);
+			host.set_test_var("LC_ALL", locale);
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			(status, capture.stdout(), capture.err())
+		}
+
+		// GNU sed 4.9's stdout. In a UTF-8 locale `y` reads characters, of up
+		// to six bytes, and a byte that starts none as one, and the first target
+		// of a character holds; in the C locale it reads bytes, and the last
+		// target holds. An escaped delimiter is the delimiter, even a letter of
+		// an escape. `\xHH`, `\dNNN` and `\oNNN` are bytes, whose digits stop at
+		// the delimiter and take a digit from an escaped delimiter, a backslash
+		// before a character of no escape is that character, and `\c` takes the
+		// next one, escaped or not.
+		let cases: [(&str, &str, &[u8], &[u8]); 37] = [
+			("C.UTF-8", "y/aa/12/", b"a\n", b"1\n"),
+			("C", "y/aa/12/", b"a\n", b"2\n"),
+			("C.UTF-8", "y/aba/123/", b"ab\n", b"12\n"),
+			("C.UTF-8", "y/\u{e9}\u{e9}/12/", b"caf\xc3\xa9\n", b"caf1\n"),
+			("C.UTF-8", r"y/a\xff/\xffa/", b"a\xff\n", b"\xffa\n"),
+			("C.UTF-8", "y/ab/\u{10ff80}\\xff/", b"ab\n", b"\xf4\x8f\xbe\x80\xff\n"),
+			("C.UTF-8", "y/ab/\\xe9\u{10ff80}/", b"ab\n", b"\xe9\xf4\x8f\xbe\x80\n"),
+			("C.UTF-8", "y/\\x80/\u{10ff80}/", b"x\x80\n", b"x\xf4\x8f\xbe\x80\n"),
+			("C.UTF-8", r"y/\xe9/e/", b"caf\xe9 foo\n", b"cafe foo\n"),
+			("C.UTF-8", r"y/\xe9/e/", b"caf\xc3\xa9\n", b"caf\xc3\xa9\n"),
+			("C.UTF-8", r"y/\xc3\xa9/e/", b"caf\xc3\xa9\xff\n", b"cafe\xff\n"),
+			("C.UTF-8", r"y/e/\xe9/", b"cafe\n", b"caf\xe9\n"),
+			("C.UTF-8", r"y/e/\xc3\xa9/", b"cafe\n", b"caf\xc3\xa9\n"),
+			("C.UTF-8", r"y/\x80/x/", b"\xf4\x90\x80\x80\n", b"\xf4\x90\x80\x80\n"),
+			("C.UTF-8", r"y/\xf5/x/", b"\xf5\x80\x80\x80\n", b"\xf5\x80\x80\x80\n"),
+			("C.UTF-8", r"y/\x88/x/", b"\xf8\x88\x80\x80\x80\n", b"\xf8\x88\x80\x80\x80\n"),
+			("C.UTF-8", r"y/\x84/x/", b"\xfc\x84\x80\x80\x80\x80\n", b"\xfc\x84\x80\x80\x80\x80\n"),
+			("C.UTF-8", r"y/\x80/x/", b"\xf8\x80\x80\x80\x80\n", b"\xf8xxxx\n"),
+			("C.UTF-8", r"y/x/\xf4\x90\x80\x80/", b"x\n", b"\xf4\x90\x80\x80\n"),
+			("C", r"y/\xc3\xa9/eE/", b"caf\xc3\xa9\n", b"cafeE\n"),
+			("C", r"y/\&/x/", b"a&c\n", b"axc\n"),
+			("C", r"y/\q/x/", b"aqc\n", b"axc\n"),
+			("C", r"y/a\bc/xyz/", b"abc\n", b"xyz\n"),
+			("C", r"y/a/\d300/", b"abc\n", b",bc\n"),
+			("C", r"y/\d300/x/", b"a,c\n", b"axc\n"),
+			("C", r"y/\c//", b"abc\n", b"abc\n"),
+			("C", r"y/\c\//x/", b"abo\n", b"abx\n"),
+			("C", r"y/\c\\/x/", b"a\x1cc\n", b"axc\n"),
+			("C", "N;y/\\\n/x/", b"a\nb\n", b"axb\n"),
+			("C", r"yn\nnxn", b"n\n", b"x\n"),
+			("C.UTF-8", r"ya\aaxa", b"a\n", b"x\n"),
+			("C", r"yc\ccxc", b"c\n", b"x\n"),
+			("C.UTF-8", r"yd\d1dxyd", b"d1\n", b"xy\n"),
+			("C", r"yo\o1oxyo", b"o1\n", b"xy\n"),
+			("C", r"ya\xaya", b"x\n", b"y\n"),
+			("C", r"y1\x4\11x1", b"A\n", b"x\n"),
+			("C.UTF-8", "yc\\x\\cc\u{e9}c", b"\x0c\n", b"\xc3\xa9\n"),
+		];
+		let dir = tempfile::tempdir().unwrap();
+		for (locale, script, stdin, out) in cases {
+			let ran = run(locale, &[script], stdin, dir.path());
+			assert_eq!(ran, (0, out.to_vec(), String::new()), "{locale} {script:?}");
+		}
+
+		// GNU sed 4.9's errors, exit 1. A `y` string ends with its `-e`, even
+		// after a backslash, and `\c` before an escaped `&` that is the
+		// delimiter is a recursive escape.
+		let errors: [(&str, &[&str], &str); 12] = [
+			("C", &["y/\u{e9}/e/"], "char 7: strings for `y' command are different lengths"),
+			("C", &["y/ab/\u{10ff80}c/"], "char 11: strings for `y' command are different lengths"),
+			("C", &[r"y/\u0061/x/"], "char 11: strings for `y' command are different lengths"),
+			("C", &[r"y/a/\u0078/"], "char 11: strings for `y' command are different lengths"),
+			("C", &[r"y/a/\c\q/"], r"char 9: recursive escaping after \c not allowed"),
+			("C", &[r"yxa\x41xBCx"], "char 11: strings for `y' command are different lengths"),
+			("C", &["-e", r"y/a\", "-e", "/xy/"], "char 4: unterminated `y' command"),
+			("C.UTF-8", &["-e", r"y/a\", "-e", "/x/"], "char 4: unterminated `y' command"),
+			("C", &["-e", "y/a\\\n"], "char 5: unterminated `y' command"),
+			("C", &["yc\\x\\cc\u{e9}c"], "char 10: strings for `y' command are different lengths"),
+			("C", &[r"yb\&\x\bbxyzb"], "char 13: strings for `y' command are different lengths"),
+			("C.UTF-8", &[r"y&\c\&&x&"], r"char 7: recursive escaping after \c not allowed"),
+		];
+		for (locale, args, message) in errors {
+			let ran = run(locale, args, b"abc\n", dir.path());
+			let err = format!("sed: -e expression #1, {message}\n");
+			assert_eq!(ran, (1, Vec::new(), err), "{locale} {args:?}");
+		}
+
+		// A `y` error comes before a later `w` file is opened.
+		for (locale, script) in [("C", "y/\u{e9}/e/"), ("C.UTF-8", r"y/\xc3\xa9/ab/")] {
+			std::fs::write(dir.path().join("o"), "keep\n").unwrap();
+			let (status, ..) = run(locale, &["-e", script, "-e", "w o"], b"x\n", dir.path());
+			assert_eq!(status, 1, "{locale} {script:?}");
+			assert_eq!(std::fs::read_to_string(dir.path().join("o")).unwrap(), "keep\n");
+		}
+	}
 }
