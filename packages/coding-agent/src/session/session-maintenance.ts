@@ -107,6 +107,7 @@ import type { EntryPatch } from "./entry-patches";
 import {
 	assistantTurnDelivered,
 	convertToLlm,
+	hasStrippableImages,
 	invalidateConvertToLlmArrayCache,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isUserAuthoredMessage,
@@ -134,7 +135,7 @@ import {
 	type SessionMessageEntry,
 } from "./session-entries";
 import type { HandoffGenerationOptions } from "./session-handoff";
-import type { SessionManager } from "./session-manager";
+import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
@@ -602,8 +603,11 @@ export interface SessionMaintenanceHost {
 	disconnectFromAgent(): void;
 	reconnectToAgent(): void;
 	drainStrandedQueuedMessages(): void;
-	/** The stored context as `model` reads it (the active model when omitted). */
-	buildDisplaySessionContext(model?: Model): SessionContext;
+	/**
+	 * The stored context as `model` reads it (the active model when omitted); `measureOnly` for a build
+	 * that only measures and does not become the agent's context.
+	 */
+	buildDisplaySessionContext(model?: Model, options?: Pick<SessionContextBuildOptions, "measureOnly">): SessionContext;
 	/** Adopt a {@link buildDisplaySessionContext} result as the live history, persisting any snapshot it appended. */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
 	/** Preserve the eval runtime snapshot at the history rewrite boundary for replay. */
@@ -634,6 +638,14 @@ export interface SessionMaintenanceHost {
 	/** Re-aligns advisors after an in-place prune their own contexts already cover (no re-prime). */
 	rebaseAdvisorPrefix(reason: string): void;
 	rebaseAfterCompaction(): void;
+	/**
+	 * After a compaction moved the cut, with the live history rebuilt: drop what the session keeps for the
+	 * messages before the cut. What mirrors the last request sent, the append-only log and the prompt-cache
+	 * warmer's armed request, holds them until the next request, which syncs the log from the compacted history
+	 * before it builds and arms the warmer again. The persisted-message key index and the date/cwd reminder's
+	 * turn state keep only the turns from the cut on.
+	 */
+	releaseBeforeCut(): void;
 	recordAnchoredHistoryRewrite(tokensRemoved: number): SessionMessageEntry | undefined;
 	getContextBreakdown(options?: {
 		contextWindow?: number;
@@ -1052,10 +1064,16 @@ export class SessionMaintenance {
 			// hides everything before its cutoff from the wire.
 			const anchored = index < anchorIndex && (!hasRemoteReplacementHistory || index > compactionIndex);
 			if (entry.type === "message") {
-				const before = this.#tokenizer.countMessage(entry.message, countOptions);
-				const dropped = stripImagesFromMessage(entry.message);
+				// A body read back from the cold store is frozen: only an entry that
+				// carries images is made whole and rewritten.
+				if (!hasStrippableImages(entry.message)) continue;
+				const { dropped, saved } = this.#host.sessionManager.updateEntryBody(entry.id, () => {
+					const before = this.#tokenizer.countMessage(entry.message, countOptions);
+					const strippedCount = stripImagesFromMessage(entry.message);
+					const after = this.#tokenizer.countMessage(entry.message, countOptions);
+					return { dropped: strippedCount, saved: Math.max(0, before - after) };
+				});
 				if (dropped === 0) continue;
-				const saved = Math.max(0, before - this.#tokenizer.countMessage(entry.message, countOptions));
 				removed += dropped;
 				tokensFreed += saved;
 				if (anchored) anchoredTokensRemoved += saved;
@@ -1080,7 +1098,9 @@ export class SessionMaintenance {
 			if (kept.length === 0) {
 				kept.push({ type: "text", text: "[image removed]" });
 			}
-			entry.content = kept;
+			this.#host.sessionManager.updateEntryBody(entry.id, () => {
+				entry.content = kept;
+			});
 			// A spread keeps the second count off the projected message's memoized identity.
 			const saved = Math.max(
 				0,
@@ -1346,7 +1366,11 @@ export class SessionMaintenance {
 			return { region, replacement, replacementTokens: replacementTokenCount };
 		});
 
-		applyShakeRegions(items);
+		// A body read back from the cold store is frozen: each entry is made whole
+		// for its rewrite and goes back to the store with it.
+		for (const [entry, entryItems] of Map.groupBy(items, item => item.region.entry)) {
+			this.#host.sessionManager.updateEntryBody(entry.id, () => applyShakeRegions(entryItems));
+		}
 		const anchor = this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
 		const patches = elidePatches(items);
 		if (anchor?.message.role === "assistant" && anchor.message.contextSnapshot) {
@@ -3086,6 +3110,7 @@ export class SessionMaintenance {
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAfterCompaction();
+		this.#host.releaseBeforeCut();
 		// Compaction discarded the conversation history that carried the approved
 		// plan reference. Clear the sent-flag so #buildPlanReferenceMessage re-reads
 		// the plan from disk and re-injects it on the next turn (issue #1246).
@@ -3966,6 +3991,9 @@ export class SessionMaintenance {
 		const supersedeResult = this.#usesExperimentalContextManagement()
 			? undefined
 			: await this.#pruneStaleToolResults();
+		// A pass that blanked a result before the cut made that entry whole; it
+		// goes back to the store holding the blanked value.
+		if (supersedeResult) this.#host.sessionManager.recoolEntries();
 
 		const compactionSettings = this.#compactionSettings;
 		if (
@@ -3978,6 +4006,7 @@ export class SessionMaintenance {
 		// Skip if this was an error (non-overflow errors don't have usage data)
 		if (assistantMessage.stopReason === "error") return COMPACTION_CHECK_NONE;
 		const pruneResult = this.#usesExperimentalContextManagement() ? undefined : await this.#pruneToolOutputs();
+		if (pruneResult) this.#host.sessionManager.recoolEntries();
 		const maintenanceTokensFreed = (supersedeResult?.tokensSaved ?? 0) + (pruneResult?.tokensSaved ?? 0);
 		// `errorIsFromBeforeCompaction` (computed above) is the general
 		// "this assistant message predates the latest compaction" predicate here,
@@ -4983,8 +5012,9 @@ export class SessionMaintenance {
 			// `model` stands on another compaction boundary than the active model
 			// (it cannot replay a provider-native compaction, or can replay one the
 			// active model cannot), so neither the provider usage nor the live
-			// messages describe what it would be sent: count its own context.
-			const readerMessages = this.#host.buildDisplaySessionContext(model).messages;
+			// messages describe what it would be sent: count its own context. Only
+			// counted: the session stays on its model, so the cut stays on it too.
+			const readerMessages = this.#host.buildDisplaySessionContext(model, { measureOnly: true }).messages;
 			// The rebuild can return copies (secret deobfuscation), so the failed turn also matches by what
 			// it holds; at most one message is dropped, newest first, so an earlier reply sharing its
 			// millisecond stays counted.
@@ -5204,9 +5234,10 @@ export class SessionMaintenance {
 	 * a maxFrames derived from the trigger threshold instead of the window:
 	 * `planArchive` truncates the oldest chars to fit, so the rebuilt entry
 	 * genuinely shrinks. The rebuilt entry keeps the stale entry's
-	 * `firstKeptEntryId`, so the kept tail is untouched, and persisting
-	 * through `appendCompaction()` lets the write-time superseded-compaction
-	 * elision drop the stale frame payload from the JSONL automatically.
+	 * `firstKeptEntryId`, so the kept tail is untouched. The stale entry stays
+	 * in the JSONL with its frames and archive text (nothing elides it on
+	 * write); in memory it goes to the cold store, since no context build
+	 * reads a compaction older than the one it starts from.
 	 */
 	async #rescueSnapcompactFrameOverflow(
 		branchEntries: SessionEntry[],
@@ -5295,6 +5326,7 @@ export class SessionMaintenance {
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAfterCompaction();
+		this.#host.releaseBeforeCut();
 		// Same post-rewrite bookkeeping as the regular compaction append: the
 		// rebuilt context no longer carries the transient plan reference (#1246),
 		// and advisor cursors / todo phases were derived from the replaced

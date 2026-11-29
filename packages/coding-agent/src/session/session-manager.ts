@@ -5,6 +5,7 @@ import type {
 	ImageContent,
 	Message,
 	MessageAttribution,
+	Model,
 	ServiceTierByFamily,
 	TextContent,
 	Usage,
@@ -43,6 +44,25 @@ import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundle
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
+import {
+	coldEntryForPersistence,
+	convertColdEntries,
+	convertToColdEntry,
+	copyColdEntry,
+	hydrateColdEntry,
+	hydrateKeptEntries,
+	isColdEntry,
+	wholeTargetsOf,
+} from "./cold-entries";
+import {
+	type ColdBoundary,
+	coldBoundary,
+	coldCutPathIndex,
+	coldKindOf,
+	readCompactions,
+	streamedKeptStart,
+} from "./cold-entry-policy";
+import { ColdEntryStore } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction-methods";
 import {
 	applyEntryPatches,
@@ -998,6 +1018,40 @@ interface SessionManagerStateSnapshot {
 	header: SessionHeader;
 	entries: SessionEntry[];
 	oversizedLines: ReadonlySet<string>;
+	/** The store the cold ones among `entries` were written to; shared with the manager that captured them. */
+	coldStore: ColdEntryStore | undefined;
+	/** The model the cut was last computed for, which the agent's context was built for. */
+	coldCutModel: Model | undefined;
+}
+
+/** {@link SessionManager.coldStoreStats}: how much of the session lives in its cold entry store. */
+export interface ColdStoreStats {
+	/** Entries whose large values are read from the store on access. */
+	coldEntries: number;
+	/** Bytes of records in the store. */
+	storeBytes: number;
+	/** Records read back to serve a field read. */
+	materializations: number;
+	/** Cold entries made whole again. */
+	hydrations: number;
+	/**
+	 * Whether the store keeps new records compressed in memory: no store file
+	 * could be made under `os.tmpdir()`, or a write to it failed.
+	 */
+	storeInMemory: boolean;
+	/** Bytes of the compressed blocks of records the store keeps in memory. */
+	compressedBytes: number;
+}
+
+/** Options of {@link SessionManager.buildSessionContext}. */
+export interface SessionContextBuildOptions extends BuildSessionContextOptions {
+	/**
+	 * The build only measures the context (`model`'s, for a fit check) and does
+	 * not become the agent's context: it adopts no model and moves no cut, so
+	 * every entry stays cold or whole as it is, and a cold one is read through
+	 * its accessors.
+	 */
+	measureOnly?: boolean;
 }
 
 interface DiskQueueOptions {
@@ -1084,19 +1138,15 @@ function jsonMayReach(value: unknown, bytes: number): boolean {
 }
 
 /**
- * Ids of `entries` whose line holds {@link TRANSCRIPT_READ_CAP} bytes or more.
- * Each entry is as read from its file, before a record or blob changes it, so
- * its JSON is its line when `JSON.stringify` wrote it; only an entry whose JSON
- * may reach that size is serialized to measure it.
+ * Whether the line of `entry` holds {@link TRANSCRIPT_READ_CAP} bytes or more.
+ * The entry is as read from its file, before a record or blob changes it, so
+ * its JSON is its line when `JSON.stringify` wrote it; only an entry whose
+ * JSON may reach that size is serialized to measure it.
  */
-function oversizedLineIdsOf(entries: readonly FileEntry[]): Set<string> {
-	const ids = new Set<string>();
-	for (const entry of entries) {
-		if (entry.type === "session" || !jsonMayReach(entry, TRANSCRIPT_READ_CAP)) continue;
-		const json = stringifyDeepJson(entry, { bigintAsString: true });
-		if (json !== undefined && Buffer.byteLength(json, "utf8") >= TRANSCRIPT_READ_CAP) ids.add(entry.id);
-	}
-	return ids;
+function isOversizedEntry(entry: FileEntry): boolean {
+	if (entry.type === "session" || !jsonMayReach(entry, TRANSCRIPT_READ_CAP)) return false;
+	const json = stringifyDeepJson(entry, { bigintAsString: true });
+	return json !== undefined && Buffer.byteLength(json, "utf8") >= TRANSCRIPT_READ_CAP;
 }
 
 /** Whether `text` is exactly the concatenation of `lines`, compared without building it. */
@@ -1185,12 +1235,13 @@ export type SessionInitInput = {
 	workPoolYieldItems?: WorkPoolYieldItem[];
 };
 
-/** A session file streamed into memory; see `SessionManager.#loadTranscript`. */
+/** A session file streamed into memory, its older entries cold; see `SessionManager.#loadTranscript`. */
 interface LoadedTranscript extends SessionFileVisit {
 	/** `undefined` when the file holds no entries (or is missing). */
 	header: SessionHeader | undefined;
 	entries: SessionEntry[];
 	index: SessionEntryIndex;
+	coldStore: ColdEntryStore | undefined;
 	/** Whether a migration changed the entries, so the file needs a rewrite. */
 	migrated: boolean;
 	/** Whether stale replay metadata was stripped from an assistant entry. */
@@ -1270,6 +1321,25 @@ export class SessionManager {
 	#hasTitleSlot = true;
 	#entries: SessionEntry[] = [];
 	#index = new SessionEntryIndex();
+	/**
+	 * Whether entries before the context cut move to a {@link ColdEntryStore}.
+	 * Every persisted manager does; an in-memory one, or one opened with
+	 * `coldStore: false`, holds every entry.
+	 */
+	readonly #coldStoreEnabled: boolean;
+	/** The store new cold entries go to; created when the first entry turns cold. */
+	#coldStore: ColdEntryStore | undefined;
+	/** The model the cut was last computed for (see `coldCutPathIndex`); unset until a context build names one. */
+	#coldCutModel: Model | undefined;
+	/**
+	 * The leaf, the entries, the newest compaction or the model changed since
+	 * the cut was last applied: set by {@link #setLeaf} when the leaf moves,
+	 * {@link #reindexEntries}, {@link #recordEntry} for a compaction,
+	 * {@link #staleColdBoundary} when it adopts a model, and
+	 * {@link #resetColdCut} when asked; cleared by {@link buildSessionContext}
+	 * once the build that applies the cut made its entries whole and returned.
+	 */
+	#coldCutStale = false;
 
 	/** File reflects all current entries; appends can go incrementally. */
 	#fileIsCurrent = false;
@@ -1406,13 +1476,20 @@ export class SessionManager {
 	 */
 	#pendingArtifactCopy: { sessionFile: string; done: Promise<void> } | undefined;
 
-	private constructor(cwd: string, sessionDir: string, persist: boolean, storage: SessionStorage) {
+	private constructor(
+		cwd: string,
+		sessionDir: string,
+		persist: boolean,
+		storage: SessionStorage,
+		coldStore: boolean = persist,
+	) {
 		this.#cwd = cwd;
 		// Absolute, so session files (and `PI_SESSION_FILE` in bash and eval) stay
 		// valid after a command changes directory: `--session-dir` may be relative.
 		this.#sessionDir = sessionDir ? path.resolve(sessionDir) : sessionDir;
 		this.#persist = persist;
 		this.#storage = storage;
+		this.#coldStoreEnabled = coldStore;
 		this.#blobs = new BlobStore(getBlobsDir());
 		this.#origin = parseSessionOrigin($env.PI_SESSION_ORIGIN);
 
@@ -1577,8 +1654,15 @@ export class SessionManager {
 		}
 		this.#index.setLeaf(leaf);
 		this.#expectedDiskSize = diskSize;
-		if (applyEntryPatches(kept, this.#index)) this.#bodyRevision++;
+		// A cold target is made whole without reading its images, and goes back to the store with the values
+		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
+		const hydrated: SessionEntry[] = [];
+		if (applyEntryPatches(kept, wholeTargetsOf(this.#index, hydrated))) this.#bodyRevision++;
 		clearEntryPatchPayloads(kept);
+		for (const target of hydrated) {
+			if (!convertToColdEntry(target, () => this.#openColdStore()))
+				resolveBlobRefsInEntriesSync([target], this.#blobs);
+		}
 		if (kept.length > 0)
 			logger.warn("Kept session entries another writer added", {
 				sessionFile: this.#sessionFile,
@@ -1921,9 +2005,15 @@ export class SessionManager {
 		return this.#writer;
 	}
 
-	/** The stored line of `entry`. */
-	#lineFor(entry: FileEntry): string {
-		return `${persistedEntryText(entry, this.#blobs)}\n`;
+	/**
+	 * The stored line of `entry`, without its patches when `withoutPatches`: a
+	 * cold entry's whole form read back from its record, so the store gets the
+	 * same bytes whether the entry is cold or whole.
+	 */
+	#lineFor(entry: FileEntry, withoutPatches = false): string {
+		const read = coldEntryForPersistence(entry) ?? entry;
+		const source = withoutPatches ? withoutEntryPatches(read) : read;
+		return `${persistedEntryText(source, this.#blobs)}\n`;
 	}
 	#recordDurableAppend(line: string): void {
 		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
@@ -1993,7 +2083,7 @@ export class SessionManager {
 		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
 		withLoopPhase("session.rewrite", () => {
 			for (const entry of entries) {
-				const line = this.#lineFor(withoutEntryPatches(entry));
+				const line = this.#lineFor(entry, true);
 				const lineBytes = Buffer.byteLength(line, "utf8");
 				bytes += lineBytes;
 				if (lineBytes > TRANSCRIPT_READ_CAP) oversizedLines.add(entry.id);
@@ -2556,6 +2646,7 @@ export class SessionManager {
 
 		this.#entries = [];
 		this.#index.clear();
+		this.#resetColdCut(undefined, false);
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
 		this.#loadedMalformedRecords = 0;
@@ -2588,9 +2679,10 @@ export class SessionManager {
 		this.#reindexEntries();
 	}
 
-	/** Index `#entries` again after they changed as a whole. */
+	/** Index `#entries` again after they changed as a whole; the cut is computed again at the next context build. */
 	#reindexEntries(): void {
 		this.#index.rebuild(this.#entries);
+		this.#coldCutStale = true;
 	}
 
 	/** Take the session's identity and title from a loaded `header`. */
@@ -2602,6 +2694,80 @@ export class SessionManager {
 		this.#titleUpdatedAt = header.timestamp;
 	}
 
+	/**
+	 * Start over with `store` as the cold store: the cut is computed again, for
+	 * no model yet, at the next context build when `stale`, else once a trigger
+	 * marks it stale.
+	 */
+	#resetColdCut(store: ColdEntryStore | undefined, stale: boolean): void {
+		this.#adoptColdStore(store);
+		this.#coldCutModel = undefined;
+		this.#coldCutStale = stale;
+	}
+
+	/** Make `store` the one new cold entries go to, holding it in place of the previous one. */
+	#adoptColdStore(store: ColdEntryStore | undefined): void {
+		if (store === this.#coldStore) return;
+		this.#coldStore?.release(false);
+		store?.retain();
+		this.#coldStore = store;
+	}
+
+	/**
+	 * The store new cold entries go to, created on first use: over a file, or
+	 * kept compressed in memory where none can be made.
+	 */
+	#openColdStore(): ColdEntryStore {
+		if (this.#coldStore) return this.#coldStore;
+		const store = ColdEntryStore.open(this.#blobs);
+		this.#adoptColdStore(store);
+		return store;
+	}
+
+	/**
+	 * Whether a convert pass can make an entry cold: false once the store
+	 * closed, when {@link convertToColdEntry} keeps every entry whole.
+	 */
+	#coldStoreTakesRecords(): boolean {
+		return this.#coldStore?.writable ?? true;
+	}
+
+	/**
+	 * Bring every entry in line with `boundary`: in the `hydrate` phase the
+	 * entries it keeps whole become whole again, in the `convert` phase the
+	 * others become cold.
+	 */
+	#applyColdBoundary(boundary: ColdBoundary, phase: "hydrate" | "convert"): void {
+		const entries = this.#entries;
+		if (phase === "convert") {
+			convertColdEntries(entries, boundary, () => this.#openColdStore());
+			return;
+		}
+		hydrateKeptEntries(entries, boundary);
+	}
+
+	/**
+	 * The boundary to apply before the next context build, or undefined when
+	 * the last one still holds. A trigger (load, compaction, branch move) marks
+	 * it stale. A build that names a model whose provider or API differs from
+	 * the model the cut was computed for adopts that model, whose readable
+	 * compaction can start the context earlier, and computes the cut again: the
+	 * first build for a model switched to reads no cold entry. A build that only
+	 * measures (`measureOnly`) changes neither. The cut stays stale until the
+	 * build applies it ({@link buildSessionContext}).
+	 */
+	#staleColdBoundary(options: SessionContextBuildOptions | undefined): ColdBoundary | undefined {
+		if (!this.#coldStoreEnabled || options?.measureOnly) return undefined;
+		const model = options?.transcript ? undefined : options?.model;
+		const current = this.#coldCutModel;
+		if (model && (current === undefined || model.provider !== current.provider || model.api !== current.api)) {
+			this.#coldCutModel = model;
+			this.#coldCutStale = true;
+		}
+		if (!this.#coldCutStale) return undefined;
+		return coldBoundary(this.#entries, this.#index.branchView(), this.#coldCutModel);
+	}
+
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
 		return {
 			id: generateId(this.#index),
@@ -2611,7 +2777,9 @@ export class SessionManager {
 		};
 	}
 
+	/** Move the leaf; when it moves, the cut is computed again at the next context build. */
 	#setLeaf(id: string | null): void {
+		if (this.#index.leafId() !== id) this.#coldCutStale = true;
 		this.#index.setLeaf(id);
 		const batch = this.#atomicEntryBatch;
 		if (batch && !batch.collecting) {
@@ -2629,7 +2797,14 @@ export class SessionManager {
 			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
 		}
 		this.#entries.push(entry);
+		const leafBefore = this.#index.leafId();
 		this.#index.insert(entry);
+		// An insert that selects an off-branch entry moves the leaf as `#setLeaf` does.
+		if (this.#index.leafId() !== leafBefore && entry.parentId !== leafBefore) this.#coldCutStale = true;
+		// A compaction moves the cut once the agent's context is rebuilt from it
+		// (the next context build). A model change moves it at the first build
+		// for the new model, which adopts that model.
+		if (entry.type === "compaction") this.#coldCutStale = true;
 		const batch = this.#atomicEntryBatch;
 		if (batch?.collecting) batch.entryIds.add(entry.id);
 		if (batch && !batch.collecting) {
@@ -2769,6 +2944,8 @@ export class SessionManager {
 			header: structuredClone(this.#header),
 			entries: [...this.#entries],
 			oversizedLines: new Set(this.#oversizedLines),
+			coldStore: this.#coldStore,
+			coldCutModel: this.#coldCutModel,
 		};
 	}
 
@@ -2780,7 +2957,7 @@ export class SessionManager {
 	 */
 	cloneCurrentSession(options?: { persist?: boolean }): SessionManager {
 		const persist = options?.persist ?? this.#persist;
-		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage);
+		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#coldStoreEnabled);
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.captureState());
 		if (!persist) {
@@ -2812,6 +2989,8 @@ export class SessionManager {
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
+		// The snapshot's cold entries live in its store: hold it while this manager holds them (a clone, a rollback).
+		this.#adoptColdStore(snapshot.coldStore);
 		this.#additionalDirectories = snapshot.header.additionalDirectories ?? [];
 		this.#sessionName = snapshot.sessionName;
 
@@ -2969,18 +3148,32 @@ export class SessionManager {
 		this.#adoptHeader(header);
 		this.#entries = loaded.entries;
 		this.#index = loaded.index;
+		this.#resetColdCut(loaded.coldStore, false);
 		warnRepairedUsage(loaded.repairedUsage);
 	}
 
 	/**
 	 * Stream the session at `filePath` into memory one entry at a time, so the
 	 * transcript is never held whole: each entry is migrated, its usage
-	 * completed, adapted for a fork and indexed. The `entry_patch` records then
-	 * set their fields on the entries they name, and their payloads are emptied.
+	 * completed, adapted for a fork and indexed. When the stream reaches a
+	 * compaction, the entries before its kept start that are not kept whole by
+	 * kind are written to a new cold store; the entries since stay whole until
+	 * a later compaction or the end of the stream decides, so a session with no
+	 * compaction and no other branch writes nothing. After the stream the cut
+	 * is computed for the leaf, the entries it keeps whole are made whole
+	 * again, the `entry_patch` records set their fields on the entries they
+	 * name and their payloads are emptied, stale replay metadata is stripped
+	 * (after any load-time pass, so from what the passes left), every other
+	 * entry still whole goes to the store (an entry off the leaf's path, or one
+	 * a pass or the stripping made whole), and the whole entries' blob
+	 * references are resolved.
 	 *
 	 * A full rewrite or delete that replaced the transcript mid-read
 	 * (`SessionReadConflictError`) makes the whole load run again from its
-	 * start, as often as {@link retryRacedRead} allows before the error surfaces.
+	 * start, as often as {@link retryRacedRead} allows before the error
+	 * surfaces: each pass builds its entries and its cold store afresh, and a
+	 * pass that throws closes the store it opened, so nothing of it reaches
+	 * the next one.
 	 */
 	#loadTranscript(filePath: string, options: TranscriptLoadOptions): Promise<LoadedTranscript> {
 		return retryRacedRead(async () => {
@@ -3037,72 +3230,129 @@ export class SessionManager {
 		let repairedUsage = 0;
 		const entries: SessionEntry[] = [];
 		const index = new SessionEntryIndex();
+		const oversizedLines = new Set<string>();
+		// The store this pass opens, if any; an object, since the store is opened from the visitor.
+		const cold: { store: ColdEntryStore | undefined } = { store: undefined };
+		/** Entries before this index were offered to the store by a compaction's kept start. */
+		let cooled = 0;
+		/** Entries carrying replay metadata a resume strips, sanitized once the load-time passes ran. */
+		const unsanitized: SessionEntry[] = [];
+		const openStore = () => {
+			cold.store ??= ColdEntryStore.open(this.#blobs);
+			return cold.store;
+		};
 		const startMigration = (current: SessionHeader): SessionEntryMigration => {
 			const started = new SessionEntryMigration(current, unindexed ?? false);
 			started.migrate(current);
 			return started;
 		};
-		const visited = await this.#visitTranscript(filePath, options, raw => {
-			if (!header) {
-				header = raw as SessionHeader;
-				return;
-			}
-			if (!migration) {
-				if (
-					unindexed === undefined &&
-					!((header.version ?? 1) < 2) &&
-					(raw.type === "session" || lacksEntryId(raw))
-				) {
-					needsIndexCheck = true;
-					return false;
+		try {
+			const visited = await this.#visitTranscript(filePath, options, raw => {
+				if (!header) {
+					header = raw as SessionHeader;
+					return;
 				}
-				migration = startMigration(header);
+				if (!migration) {
+					if (
+						unindexed === undefined &&
+						!((header.version ?? 1) < 2) &&
+						(raw.type === "session" || lacksEntryId(raw))
+					) {
+						needsIndexCheck = true;
+						return false;
+					}
+					migration = startMigration(header);
+				}
+				// An entry with an id already contradicts a body without ids.
+				if (count?.add(raw) && unindexed) throw new SessionReadConflictError(filePath);
+				migration.migrate(raw);
+				if (raw.type === "session" && fork) return;
+				const entry = raw as SessionEntry;
+				if (normalizeLoadedEntryUsage(entry)) repairedUsage++;
+				if (fork?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(entry);
+				if (
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message) !== entry.message
+				) {
+					unsanitized.push(entry);
+				}
+				entries.push(entry);
+				index.insert(entry);
+				if (this.#coldStoreEnabled && entry.type === "compaction") {
+					const keptStart = streamedKeptStart(entries, entry, cooled, id => index.has(id));
+					for (; cooled < keptStart; cooled++) {
+						const older = entries[cooled]!;
+						if (coldKindOf(older).wholeByKind) continue;
+						// Measured as read, before the entry goes cold: a line that size makes the file at least as large.
+						if (!fork && isOversizedEntry(older)) oversizedLines.add(older.id);
+						convertToColdEntry(older, openStore, { imagesExternalized: true, paced: true });
+					}
+				}
+			});
+			if (needsIndexCheck) {
+				cold.store?.close();
+				return undefined;
 			}
-			// An entry with an id already contradicts a body without ids.
-			if (count?.add(raw) && unindexed) throw new SessionReadConflictError(filePath);
-			migration.migrate(raw);
-			if (raw.type === "session" && fork) return;
-			const entry = raw as SessionEntry;
-			if (normalizeLoadedEntryUsage(entry)) repairedUsage++;
-			if (fork?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(entry);
-			entries.push(entry);
-			index.insert(entry);
-		});
-		if (needsIndexCheck) {
-			return undefined;
+			if (count && count.unindexed !== unindexed) {
+				throw new SessionReadConflictError(filePath);
+			}
+			if (header && !migration) migration = startMigration(header);
+			const migrated = migration?.needed ?? false;
+			migration = undefined;
+			index.settleLeaf(entries);
+			const boundary = this.#coldStoreEnabled ? coldBoundary(entries, index.branchView(), undefined) : undefined;
+			if (boundary) hydrateKeptEntries(entries, boundary, { resolveBlobs: false });
+			// The whole entries measured as read, before records and blobs change them (a migration changes no
+			// current-version entry, and a migrated file is rewritten whole): no line of a file under the cap
+			// reaches it. A fork is written whole, which measures its lines.
+			if (!fork && visited.sourceSize !== null && visited.sourceSize >= TRANSCRIPT_READ_CAP) {
+				for (const entry of entries) {
+					if (!isColdEntry(entry) && isOversizedEntry(entry)) oversizedLines.add(entry.id);
+				}
+			}
+			// Patch records apply after migration, so each patch finds its target in the current shape, to
+			// targets made whole without their images (wholeTargetsOf); convertColdEntries below returns
+			// those to the store.
+			applyEntryPatches(entries, wholeTargetsOf(index));
+			clearEntryPatchPayloads(entries);
+			// Sanitize after the load-time passes, as a load of the whole transcript
+			// does, since a pass can change what an entry replays: every whole entry,
+			// and each entry the stream found replay metadata on, made whole for it.
+			for (const entry of unsanitized) hydrateColdEntry(entry, { resolveBlobs: false });
+			for (const entry of entries) {
+				if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) sanitized = true;
+			}
+			// Put in the store every entry the boundary leaves cold that the load
+			// holds whole: one the stream kept whole after the newest compaction's
+			// kept start that the leaf's path leaves, and one a load-time pass
+			// (writing through an accessor) or the replay-metadata stripping made
+			// whole, which goes back with the values it now holds.
+			if (boundary) convertColdEntries(entries, boundary, openStore, { paced: true });
+			// Only the whole entries hold blob references to resolve; a cold entry's are resolved as it is read.
+			await resolveBlobRefsInEntries(
+				entries.filter(entry => !isColdEntry(entry)),
+				this.#blobs,
+			);
+			if (cold.store && !entries.some(isColdEntry)) {
+				cold.store.close();
+				cold.store = undefined;
+			}
+			return {
+				...visited,
+				header: visited.invalidHeader ? undefined : header,
+				entries,
+				index,
+				coldStore: cold.store,
+				migrated,
+				sanitized,
+				oversizedLines,
+				repairedUsage,
+			};
+		} catch (error) {
+			cold.store?.close();
+			throw error;
 		}
-		if (count && count.unindexed !== unindexed) {
-			throw new SessionReadConflictError(filePath);
-		}
-		if (header && !migration) migration = startMigration(header);
-		const migrated = migration?.needed ?? false;
-		migration = undefined;
-		// Measured before records and blobs change the entries. A migration changes
-		// no current-version entry (a migrated file is rewritten whole, which
-		// measures its lines), and a completed usage only adds fields, so no line
-		// under the cap is missed. A fork is written whole, which measures its lines.
-		const oversizedLines =
-			!fork && visited.sourceSize !== null && visited.sourceSize >= TRANSCRIPT_READ_CAP
-				? oversizedLineIdsOf(entries)
-				: new Set<string>();
-		index.settleLeaf(entries);
-		// Patch records apply after migration, so each patch finds its target in the current shape.
-		applyEntryPatches(entries, index);
-		clearEntryPatchPayloads(entries);
-		for (const entry of entries) {
-			if (SessionManager.#sanitizeLoadedEntry(entry)) sanitized = true;
-		}
-		await resolveBlobRefsInEntries(entries, this.#blobs);
-		return {
-			...visited,
-			header: visited.invalidHeader ? undefined : header,
-			entries,
-			index,
-			migrated,
-			sanitized,
-			oversizedLines,
-			repairedUsage,
-		};
 	}
 
 	/**
@@ -3416,7 +3666,10 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 	): Promise<SessionManager> {
 		const sessionDir = options?.sessionDir ?? SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
-		const manager = new SessionManager(this.#cwd, sessionDir, true, storage);
+		// A copy keeps the cold store setting of a persisted source. An in-memory source holds every entry,
+		// and the copy persists: its next context build moves the entries before the cut to a store.
+		const coldStore = this.#persist ? this.#coldStoreEnabled : true;
+		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, coldStore);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession({ taskPromptCacheKey: this.#header.taskPromptCacheKey });
 		manager.#sessionName = this.#sessionName;
@@ -3428,11 +3681,23 @@ export class SessionManager {
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
 		manager.#header.inheritedThroughEntryId = inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries);
-		// As `structuredClone` copies (a `Date` or `Map` in a custom entry stays one), as deep as a transcript line holds.
-		manager.#entries = structuredCloneDeep(this.#entries);
-		manager.#index.rebuild(manager.#entries);
+		// A whole entry is copied as `structuredClone` copies it (a `Date` or `Map` in a custom entry stays one),
+		// as deep as a transcript line holds; a cold one is copied as a new cold entry over the same record, in
+		// the store the copy holds with this one.
+		manager.#entries = this.#entries.map(entry =>
+			isColdEntry(entry) ? copyColdEntry(entry) : structuredCloneDeep(entry),
+		);
+		manager.#adoptColdStore(this.#coldStore);
+		manager.#reindexEntries();
 		manager.#forceFileCreation = true;
-		await manager.#rewriteAtomically();
+		try {
+			await manager.#rewriteAtomically();
+		} catch (error) {
+			// No caller gets the copy to close, so its hold on the store goes now, not at a collection; a
+			// store it shares with this manager stays open while this manager holds it.
+			manager.#releaseColdStore();
+			throw error;
+		}
 		return manager;
 	}
 
@@ -3625,62 +3890,78 @@ export class SessionManager {
 		}
 	}
 
-	/** Flush, then close the append writer. */
+	/** Flush, then close the append writer, and drop this manager's hold on its cold store. */
 	async close(): Promise<void> {
-		if (!this.#persist) return;
-		// Closing gives up this process's ownership claim; a later write reclaims it.
-		const claim = this.#sessionClaim;
-		claim?.release?.();
-		if (claim) claim.release = undefined;
-		// A prior `flushSync` can self-conflict with this manager's own
-		// unconfirmed deferred publish; drain despite the latch so that
-		// publish can still confirm before we give up on the transcript.
-		await this.#scheduleDiskWork(
-			async () => {
-				const hadWriter = this.#writer !== undefined;
-				await this.#closeWriterHandle();
-				if (hadWriter || (this.#sessionFile && this.#storage.existsSync(this.#sessionFile)))
-					this.#fileIsCurrent = true;
-			},
-			{ ignorePriorError: true },
-		);
-		await this.#pendingArtifactCopy?.done;
-		await this.#dropIfEmptyAndNoDraft();
-		// Wait for any queued backing writes (IndexedSessionStorage per-path
-		// tail) to become durable so a graceful shutdown does not exit while
-		// a fire-and-forget publish is still on the wire.
-		await this.#scheduleDiskWork(
-			async () => {
-				await this.#storage.drain();
-			},
-			{ ignorePriorError: true },
-		);
-		if (
-			(this.#diskFailure || this.#sealSupersededWaitingEntries) &&
-			this.#sessionFile &&
-			this.#storage.defersSyncPublish &&
-			!this.#entriesReleased &&
-			this.#shouldHaveSessionFile()
-		) {
-			// Deferred-publish only: a synchronous backend's drain() is a
-			// no-op, so any failure there is a genuine external conflict or a
-			// permanent write failure, not a self-race this retry can catch
-			// up on. seal() disabled the ordinary mid-life repair path, so
-			// close() issues the terminal write directly instead, also for
-			// entries that waited on a rewrite the seal superseded.
-			const operationError =
-				this.#diskFailure ?? new Error("Session entries recorded during a superseded rewrite were not saved.");
-			this.#sealSupersededWaitingEntries = false;
-			const sessionFile = this.#sessionFile;
+		if (!this.#persist) {
+			// Nothing to write: a clone made without persistence only shares its source's store.
+			this.#releaseColdStore();
+			return;
+		}
+		try {
+			// Closing gives up this process's ownership claim; a later write reclaims it.
+			const claim = this.#sessionClaim;
+			claim?.release?.();
+			if (claim) claim.release = undefined;
+			// A prior `flushSync` can self-conflict with this manager's own
+			// unconfirmed deferred publish; drain despite the latch so that
+			// publish can still confirm before we give up on the transcript.
 			await this.#scheduleDiskWork(
 				async () => {
-					await this.#publishAuthoritativeBody(sessionFile, operationError);
-					this.#clearDiskError();
+					const hadWriter = this.#writer !== undefined;
+					await this.#closeWriterHandle();
+					if (hadWriter || (this.#sessionFile && this.#storage.existsSync(this.#sessionFile)))
+						this.#fileIsCurrent = true;
 				},
 				{ ignorePriorError: true },
-			).catch(() => undefined);
+			);
+			await this.#pendingArtifactCopy?.done;
+			await this.#dropIfEmptyAndNoDraft();
+			// Wait for any queued backing writes (IndexedSessionStorage per-path
+			// tail) to become durable so a graceful shutdown does not exit while
+			// a fire-and-forget publish is still on the wire.
+			await this.#scheduleDiskWork(
+				async () => {
+					await this.#storage.drain();
+				},
+				{ ignorePriorError: true },
+			);
+			if (
+				(this.#diskFailure || this.#sealSupersededWaitingEntries) &&
+				this.#sessionFile &&
+				this.#storage.defersSyncPublish &&
+				!this.#entriesReleased &&
+				this.#shouldHaveSessionFile()
+			) {
+				// Deferred-publish only: a synchronous backend's drain() is a
+				// no-op, so any failure there is a genuine external conflict or a
+				// permanent write failure, not a self-race this retry can catch
+				// up on. seal() disabled the ordinary mid-life repair path, so
+				// close() issues the terminal write directly instead, also for
+				// entries that waited on a rewrite the seal superseded.
+				const operationError =
+					this.#diskFailure ?? new Error("Session entries recorded during a superseded rewrite were not saved.");
+				this.#sealSupersededWaitingEntries = false;
+				const sessionFile = this.#sessionFile;
+				await this.#scheduleDiskWork(
+					async () => {
+						await this.#publishAuthoritativeBody(sessionFile, operationError);
+						this.#clearDiskError();
+					},
+					{ ignorePriorError: true },
+				).catch(() => undefined);
+			}
+			if (this.#diskFailure) throw this.#diskFailure;
+		} finally {
+			// Last: the close's writes read older entries from the store. Nothing reads them after the close,
+			// also when it fails early (a draft-only marker unlink that throws).
+			this.#releaseColdStore();
 		}
-		if (this.#diskFailure) throw this.#diskFailure;
+	}
+
+	/** Drop this manager's hold on its cold store, closing the store when no other manager holds it. */
+	#releaseColdStore(): void {
+		this.#coldStore?.release(true);
+		this.#coldStore = undefined;
 	}
 
 	/**
@@ -4648,14 +4929,58 @@ export class SessionManager {
 	}
 
 	/**
+	 * The active-leaf branch from the cut on: the first entry the model context
+	 * keeps of the latest compaction (see `coldCutPathIndex`) to the leaf. Their
+	 * bodies stay in memory, except the records no turn reads there (patch
+	 * records, `session_exit` records, a user's to-do edit, a to-do HUD choice
+	 * or a mode change older than the newest of its kind, a compaction older
+	 * than the one the context starts from), so a reader of the recent turns
+	 * reads no older body.
+	 * The whole branch when the context uses no compaction.
+	 */
+	getBranchFromCut(): SessionEntry[] {
+		const branch = this.#index.branchView();
+		return branch.slice(coldCutPathIndex(branch, readCompactions(branch, this.#coldCutModel)));
+	}
+
+	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path.
 	 */
-	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
-		return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
+	buildSessionContext(options?: SessionContextBuildOptions): SessionContext {
+		// Entries the new cut keeps become whole before the build reads them;
+		// the ones it leaves behind go cold once the context no longer holds them.
+		const boundary = this.#staleColdBoundary(options);
+		if (boundary) this.#applyColdBoundary(boundary, "hydrate");
+		const context = buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
 			resolveFrameData: data => this.resolveFrameData(data),
 			...options,
 		});
+		if (boundary) {
+			// Applied: a hydration or a build that throws leaves the cut stale, so
+			// the next build applies it again instead of reading the entries it
+			// keeps through their accessors.
+			this.#coldCutStale = false;
+			if (this.#coldStoreTakesRecords()) this.#applyColdBoundary(boundary, "convert");
+		}
+		return context;
+	}
+
+	/**
+	 * The display transcript (`buildSessionContext({ transcript: true })`) of
+	 * the active branch from its newest compaction on. The full transcript ends
+	 * with these same messages, since that compaction renders as its summary
+	 * there too, so a reader of the last turns (the retry check of an idle
+	 * session) gets them without reading an entry before the compaction.
+	 */
+	buildTranscriptSinceCompaction(): SessionContext["messages"] {
+		const branch = this.#index.branchView();
+		const start = branch.findLastIndex(entry => entry.type === "compaction");
+		if (start < 0) return this.buildSessionContext({ transcript: true }).messages;
+		return buildSessionContext(branch.slice(start), this.#index.leafId(), undefined, {
+			transcript: true,
+			resolveFrameData: data => this.resolveFrameData(data),
+		}).messages;
 	}
 
 	/** Prompt blocks for a snapcompact archive, budgeted and resolved as {@link buildSessionContext} attaches them. */
@@ -4672,8 +4997,9 @@ export class SessionManager {
 	/** Strip stale OpenAI Responses replay metadata from loaded assistant entries. */
 	sanitizeLoadedOpenAIResponsesReplayMetadata(): boolean {
 		let changed = false;
+		// A cold entry was sanitized when it was loaded, before it went cold.
 		for (const entry of this.#entries) {
-			if (SessionManager.#sanitizeLoadedEntry(entry)) changed = true;
+			if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) changed = true;
 		}
 		if (changed) this.#bodyRevision++;
 		return changed;
@@ -4730,6 +5056,49 @@ export class SessionManager {
 	/** All session entries (excludes header). Returns a shallow copy. */
 	getEntries(): SessionEntry[] {
 		return [...this.#entries];
+	}
+
+	/** How much of the session lives in its cold entry store; for diagnostics and tests. */
+	coldStoreStats(): ColdStoreStats {
+		let coldEntries = 0;
+		for (const entry of this.#entries) if (isColdEntry(entry)) coldEntries++;
+		const store = this.#coldStore;
+		return {
+			coldEntries,
+			storeBytes: store?.bytes ?? 0,
+			materializations: store?.materializations ?? 0,
+			hydrations: store?.hydrations ?? 0,
+			storeInMemory: store?.inMemory ?? false,
+			compressedBytes: store?.compressedBytes ?? 0,
+		};
+	}
+
+	/**
+	 * Change nested values of the entry `id` in place: a cold entry's values
+	 * read back frozen, so it is made whole first, `update` runs on it, and it
+	 * goes back to the store with its new body. Persist with
+	 * {@link rewriteEntries} afterwards, as for any in-place update.
+	 */
+	updateEntryBody<T>(id: string, update: (entry: SessionEntry) => T): T {
+		const entry = this.#index.get(id);
+		if (!entry) throw new Error(`Entry ${id} not found`);
+		const wasCold = hydrateColdEntry(entry);
+		const result = update(entry);
+		if (wasCold) convertToColdEntry(entry, () => this.#openColdStore());
+		return result;
+	}
+
+	/**
+	 * Put back in the store, with the values they hold now, the entries before
+	 * the cut (or off the current path) that a write made whole. A write to a
+	 * field of a cold entry makes it whole: a prune pass blanking a result
+	 * before the cut, or a failed persist restoring the previous values; this
+	 * returns the entry to the store, to its former record when the values are
+	 * unchanged.
+	 */
+	recoolEntries(): void {
+		if (!this.#coldStoreEnabled || !this.#coldStoreTakesRecords()) return;
+		this.#applyColdBoundary(coldBoundary(this.#entries, this.#index.branchView(), this.#coldCutModel), "convert");
 	}
 
 	/** {@link conversationTip} of the session at its active leaf. */
@@ -4853,7 +5222,9 @@ export class SessionManager {
 		const entriesToKeep: SessionEntry[] = [];
 		for (const entry of branchPath) {
 			if (entry.type === "label") continue;
-			entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
+			if (entry.activeLeafId === undefined) entriesToKeep.push(entry);
+			else if (isColdEntry(entry)) entriesToKeep.push(copyColdEntry(entry, { activeLeafId: undefined }));
+			else entriesToKeep.push({ ...entry, activeLeafId: undefined });
 		}
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));
 		const labelsToCarry: Array<{ targetId: string; label: string }> = [];
@@ -4955,9 +5326,15 @@ export class SessionManager {
 	 * @param cwd Working directory (stored in the session header)
 	 * @param sessionDir Optional session directory; defaults to the cwd-derived dir.
 	 */
-	static create(cwd: string, sessionDir?: string, storage: SessionStorage = new FileSessionStorage()): SessionManager {
+	static create(
+		cwd: string,
+		sessionDir?: string,
+		storage: SessionStorage = new FileSessionStorage(),
+		options?: { suppressBreadcrumb?: boolean; coldStore?: boolean },
+	): SessionManager {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
-		const manager = new SessionManager(cwd, dir, true, storage);
+		const manager = new SessionManager(cwd, dir, true, storage, options?.coldStore);
+		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession();
 		return manager;
 	}
@@ -5004,10 +5381,12 @@ export class SessionManager {
 			sessionFile?: string;
 			resetInheritedCost?: boolean;
 			repairInterruptedTail?: boolean;
+			/** `@internal` `false` holds every entry in memory instead of moving older ones to a cold store. */
+			coldStore?: boolean;
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
-		const manager = new SessionManager(cwd, dir, true, storage);
+		const manager = new SessionManager(cwd, dir, true, storage, options?.coldStore);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 
 		// A missing source must fail instead of forking an empty parentless session:
@@ -5023,41 +5402,52 @@ export class SessionManager {
 			throw err;
 		}
 
-		const sourceHeader = loaded.header;
-		const history = loaded.entries;
-		manager.#resetToNewSession(
-			{
-				parentSession: sourceHeader?.id,
-				providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(sourceHeader),
-				taskPromptCacheKey: sourceHeader?.taskPromptCacheKey,
-			},
-			options?.sessionFile,
-		);
-		manager.#header.title = sourceHeader?.title;
-		manager.#header.titleSource = sourceHeader?.titleSource;
-		// A reset makes everything copied the parent's; a plain copy keeps the source's own inherited prefix.
-		manager.#header.inheritedThroughEntryId = options?.resetInheritedCost
-			? history.at(-1)?.id
-			: inheritedPrefixEnd(sourceHeader?.inheritedThroughEntryId, history);
-		manager.#additionalDirectories = (sourceHeader?.additionalDirectories ?? []).filter(d => d !== path.resolve(cwd));
-		manager.#header.additionalDirectories =
-			manager.#additionalDirectories.length > 0 ? manager.#additionalDirectories : undefined;
-		manager.#sessionName = manager.#header.title;
-		manager.#titleSource = manager.#header.titleSource;
-		manager.#titleUpdatedAt = nowIso();
-		manager.#hasTitleSlot = true;
-		manager.#entries = history;
-		manager.#index = loaded.index;
-		if (loaded.sanitized) manager.#bodyRevision++;
-		if (options?.repairInterruptedTail) {
-			const repairedFrom = history.length;
-			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
-			for (const entry of history.slice(repairedFrom)) manager.#index.insert(entry);
-		}
-		manager.#forceFileCreation = true;
-		await manager.#rewriteAtomically();
-		if (options?.copyArtifacts !== false) {
-			await copySessionArtifacts(sourcePath, manager.#sessionFile!);
+		try {
+			const sourceHeader = loaded.header;
+			const history = loaded.entries;
+			manager.#resetToNewSession(
+				{
+					parentSession: sourceHeader?.id,
+					providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(sourceHeader),
+					taskPromptCacheKey: sourceHeader?.taskPromptCacheKey,
+				},
+				options?.sessionFile,
+			);
+			manager.#header.title = sourceHeader?.title;
+			manager.#header.titleSource = sourceHeader?.titleSource;
+			// A reset makes everything copied the parent's; a plain copy keeps the source's own inherited prefix.
+			manager.#header.inheritedThroughEntryId = options?.resetInheritedCost
+				? history.at(-1)?.id
+				: inheritedPrefixEnd(sourceHeader?.inheritedThroughEntryId, history);
+			manager.#additionalDirectories = (sourceHeader?.additionalDirectories ?? []).filter(
+				d => d !== path.resolve(cwd),
+			);
+			manager.#header.additionalDirectories =
+				manager.#additionalDirectories.length > 0 ? manager.#additionalDirectories : undefined;
+			manager.#sessionName = manager.#header.title;
+			manager.#titleSource = manager.#header.titleSource;
+			manager.#titleUpdatedAt = nowIso();
+			manager.#hasTitleSlot = true;
+			manager.#entries = history;
+			manager.#index = loaded.index;
+			manager.#resetColdCut(loaded.coldStore, false);
+			if (loaded.sanitized) manager.#bodyRevision++;
+			if (options?.repairInterruptedTail) {
+				const repairedFrom = history.length;
+				SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
+				for (const entry of history.slice(repairedFrom)) manager.#index.insert(entry);
+			}
+			manager.#forceFileCreation = true;
+			await manager.#rewriteAtomically();
+			if (options?.copyArtifacts !== false) {
+				await copySessionArtifacts(sourcePath, manager.#sessionFile!);
+			}
+		} catch (error) {
+			// No caller gets the fork to close, so the store its load opened closes now, not at a collection:
+			// directly while only `loaded` holds it, through the fork's hold once the fork took it.
+			loaded.coldStore?.close();
+			manager.#releaseColdStore();
+			throw error;
 		}
 		return manager;
 	}
@@ -5123,12 +5513,19 @@ export class SessionManager {
 	 * @param options.initialCwd Cwd to use when the file is empty or missing.
 	 * @param options.throwIfMissing Propagate ENOENT instead of creating a new session at a missing path.
 	 * @param options.parentSession Parent session file recorded when the file is empty or missing.
+	 * @param options.coldStore `@internal` `false` holds every entry in memory instead of moving older ones to a cold store.
 	 */
 	static async open(
 		filePath: string,
 		sessionDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
-		options?: { initialCwd?: string; parentSession?: string; suppressBreadcrumb?: boolean; throwIfMissing?: boolean },
+		options?: {
+			initialCwd?: string;
+			parentSession?: string;
+			suppressBreadcrumb?: boolean;
+			throwIfMissing?: boolean;
+			coldStore?: boolean;
+		},
 	): Promise<SessionManager> {
 		// A streamed transcript yields only its header here; its entries stream in below.
 		const probed = await probeSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
@@ -5136,7 +5533,7 @@ export class SessionManager {
 		// retry it at adoption: permission may have returned in the meantime.
 		const probeCwd = probed.loaded ? probed.header?.cwd : undefined;
 		const enterableCwd = probeCwd && (await directoryIsEnterable(probeCwd)) ? probeCwd : undefined;
-		const manager = new SessionManager(options?.initialCwd ?? getProjectDir(), "", true, storage);
+		const manager = new SessionManager(options?.initialCwd ?? getProjectDir(), "", true, storage, options?.coldStore);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		// Fail-closed callers (revive) need a fresh read after the probe. Other
 		// callers can reuse the probe's whole-text read of a small transcript.

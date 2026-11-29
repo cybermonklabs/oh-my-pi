@@ -1,4 +1,10 @@
 import { vi } from "bun:test";
+import * as path from "node:path";
+
+/** This account's directory of older entry bodies under `tmp`: `omp-cold-<uid>`. */
+export function coldDirIn(tmp: string): string {
+	return path.join(tmp, `omp-cold-${process.getuid?.()}`);
+}
 
 /**
  * Make `process.getuid` give no account id until `vi.restoreAllMocks()`, as on
