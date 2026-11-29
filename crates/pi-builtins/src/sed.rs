@@ -11828,6 +11828,73 @@ mod tests {
 		}
 	}
 
+	/// GNU sed 4.9's answers, measured in locales made with `localedef`. In one
+	/// with Turkish case rules, which take `i` to `İ` (tr_TR.UTF-8, az_AZ.UTF-8,
+	/// crh_UA.UTF-8, ku_TR.UTF-8, tt_RU.UTF-8@iqtelif), `I` takes the dotless `ı`
+	/// as a case of `I` alone, so `i` does not match it, as a pattern letter, in
+	/// an ERE or as a member of a list, and `[h-j]` does not hold it; `ı` does
+	/// not match `i` either. az_IR.UTF-8, an Azerbaijani locale without those
+	/// rules, takes `ı` as a case of `i` too, as other UTF-8 locales do. The test
+	/// runs tr_TR.UTF-8 and crh_UA.UTF-8 for those rules and az_IR.UTF-8 for an
+	/// Azerbaijani locale without them, each where the system loads it;
+	/// elsewhere such a locale is skipped. A test host has no environment of
+	/// its own, so each takes the process's `LOCPATH`, which names where such
+	/// locales are made. Regressed: `I` took `ı` as a case of `i` in every
+	/// UTF-8 locale.
+	#[test]
+	fn the_i_flag_takes_the_dotless_i_as_no_case_of_i_under_turkish_case_rules() {
+		let locpath = std::env::var("LOCPATH").ok();
+		let host_in = |locale: &str, stdin: &str| {
+			let (mut host, capture) = Host::for_test("sed", stdin.as_bytes().to_vec(), "/");
+			host.set_test_var("LC_ALL", locale);
+			if let Some(locpath) = &locpath {
+				host.set_test_var("LOCPATH", locpath);
+			}
+			(host, capture)
+		};
+		for (locale, turkish) in
+			[("tr_TR.UTF-8", true), ("crh_UA.UTF-8", true), ("az_IR.UTF-8", false)]
+		{
+			let (probe, _) = host_in(locale, "");
+			if !crate::locale::ctype_is_utf8(&probe) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			let (dotless, dotted) = ("\u{131}\n", "i\n");
+			for (args, stdin, under_turkish_rules, otherwise) in [
+				(&["s/i/x/I"][..], dotless, dotless, Some("x\n")),
+				(&["-n", "/i/Ip"], dotless, "", Some(dotless)),
+				(&["-E", "s/i|x/y/I"], dotless, dotless, Some("y\n")),
+				(&["s/[i]/x/I"], dotless, dotless, Some("x\n")),
+				(&["s/[^i]/x/I"], dotless, "x\n", Some(dotless)),
+				(&["-E", "s/[h-j]/x/I"], dotless, dotless, Some("x\n")),
+				(&["s/\u{131}/x/I"], dotted, dotted, Some("x\n")),
+				(&["s/[\u{131}]/x/I"], dotted, dotted, Some("x\n")),
+				(&["s/[^\u{131}]/x/I"], dotted, "x\n", Some(dotted)),
+				(&["s/[I-Z]/x/I"], dotless, "x\n", Some("x\n")),
+				// Outside Turkish case rules, a `C.UTF-8` row pins this.
+				(&["s/I/x/I"], dotless, "x\n", None),
+			] {
+				let Some(expected) = (if turkish { Some(under_turkish_rules) } else { otherwise })
+				else {
+					continue;
+				};
+				let (mut host, capture) = host_in(locale, stdin);
+				let mut argv = vec!["sed".into()];
+				argv.extend(args.iter().map(|arg| (*arg).into()));
+				let argv = Sed::rewrite_argv(argv).unwrap();
+				let parsed = <Sed as clap::Parser>::try_parse_from(argv).expect("arguments parse");
+				let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+				assert_eq!(
+					(code, capture.out().as_str()),
+					(0, expected),
+					"LC_ALL={locale} sed {args:?} on {stdin:?}: {}",
+					capture.err()
+				);
+			}
+		}
+	}
+
 	#[test]
 	fn a_hash_after_a_command_starts_a_comment() {
 		// As in GNU sed 4.9, a `#` after a `;` starts a comment, and a label

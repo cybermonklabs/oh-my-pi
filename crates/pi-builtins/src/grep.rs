@@ -6099,6 +6099,75 @@ mod tests {
 		}
 	}
 
+	/// GNU grep 3.11's answers, measured in locales made with `localedef`. In
+	/// one with Turkish case rules, which take `i` to `İ` (tr_TR.UTF-8,
+	/// az_AZ.UTF-8, crh_UA.UTF-8, ku_TR.UTF-8, tt_RU.UTF-8@iqtelif), `-i` takes
+	/// the dotless `ı` as a case of `I` alone, so `i` does not match it, as a
+	/// pattern letter, a word, through `-F` or `-E`, or as a member of a list,
+	/// and `[h-j]` does not hold it; `ı` does not match `i` either. az_IR.UTF-8,
+	/// an Azerbaijani locale without those rules, takes `ı` as a case of `i` too,
+	/// as other UTF-8 locales do. The test runs tr_TR.UTF-8 and crh_UA.UTF-8 for
+	/// those rules and az_IR.UTF-8 for an Azerbaijani locale without them, each
+	/// where the system loads it; elsewhere such a locale is skipped. A test
+	/// host has no environment of its own, so each takes the process's
+	/// `LOCPATH`, which names where such locales are made. Regressed: `-i` took
+	/// `ı` as a case of `i` in every UTF-8 locale.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_dotless_i_is_no_case_of_i_under_turkish_case_rules() {
+		let locpath = std::env::var("LOCPATH").ok();
+		let host_in = |locale: &str, stdin: &str| {
+			let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			if let Some(locpath) = &locpath {
+				host.set_test_var("LOCPATH", locpath);
+			}
+			(host, capture)
+		};
+		for (locale, turkish) in
+			[("tr_TR.UTF-8", true), ("crh_UA.UTF-8", true), ("az_IR.UTF-8", false)]
+		{
+			let (probe, _) = host_in(locale, "");
+			if !crate::locale::ctype_is_utf8(&probe) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (args, stdin, under_turkish_rules, otherwise) in [
+				(&["-ic", "i"][..], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-iwc", "i"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-iFc", "i"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-iEc", "i|x"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "[i]"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "[^i]"], "\u{131}\n", (0, "1\n"), Some((1, "0\n"))),
+				(&["-Eic", "[h-j]"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "\u{131}"], "i\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-iwc", "\u{131}"], "i\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "[\u{131}]"], "i\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "[^\u{131}]"], "i\n", (0, "1\n"), Some((1, "0\n"))),
+				(&["-ic", r"\(i\)\1"], "ii\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", r"\(i\)\1"], "iix\n", (0, "1\n"), Some((0, "1\n"))),
+				(&["-ic", r"\([a-z]\)\1"], "ii\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "[I-Z]"], "\u{131}\n", (0, "1\n"), Some((0, "1\n"))),
+				// Outside Turkish case rules, C.UTF-8's rows pin these.
+				(&["-ic", "I"], "\u{131}\n", (0, "1\n"), None),
+				(&["-ic", "\u{131}"], "I\n", (0, "1\n"), None),
+				(&["-ic", "[^I]"], "\u{131}\n", (1, "0\n"), None),
+			] {
+				let Some(expected) = (if turkish { Some(under_turkish_rules) } else { otherwise })
+				else {
+					continue;
+				};
+				let (mut host, capture) = host_in(locale, stdin);
+				let code = run_parsed(args, &mut host).await;
+				assert_eq!(
+					(code, capture.stdout()),
+					(expected.0, expected.1.as_bytes().to_vec()),
+					"LC_ALL={locale} grep {args:?} on {stdin:?}: {}",
+					capture.err()
+				);
+			}
+		}
+	}
+
 	/// GNU grep 3.11 reads `-P`'s `\d` as the ASCII digits alone in a UTF-8
 	/// locale, whichever PCRE2 it is built with, while `\p{Nd}` still holds
 	/// every decimal digit, `é` is still one character of either case, and a
