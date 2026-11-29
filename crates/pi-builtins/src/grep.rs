@@ -78,10 +78,11 @@ pub(crate) struct RecordFormat {
 	/// Byte printed in place of each `/` in a path (`rg --path-separator`).
 	/// On Windows `\` is rewritten too, so displayed paths stay uniform.
 	pub path_separator: Option<u8>,
-	/// End a printed path with NUL instead of its separator or terminator
+	/// End a printed path with NUL instead of its separator or newline
 	/// (`grep -Z`, `rg -0`).
 	pub null_paths:     bool,
-	/// Ends each record: `\n`, or NUL under `grep -z`.
+	/// Ends each line record: `\n`, or NUL under `grep -z`. A file-name or a
+	/// count record ends with a newline either way, as GNU grep 3.11's do.
 	pub terminator:     u8,
 }
 
@@ -134,8 +135,8 @@ impl RecordFormat {
 	}
 
 	/// Writes a file-name record (`-l`, `-L`, `rg --files`): the path ended
-	/// by NUL under `null_paths`, else by the terminator. An unnamed input
-	/// prints only the terminator, and nothing under `null_paths`.
+	/// by NUL under `null_paths`, else by a newline. An unnamed input prints
+	/// only the newline, and nothing under `null_paths`.
 	pub fn write_path_record<W: Write + ?Sized>(
 		&self,
 		out: &mut W,
@@ -144,14 +145,15 @@ impl RecordFormat {
 		match path {
 			Some(path) => {
 				self.write_path(out, path)?;
-				out.write_all(&[if self.null_paths { b'\0' } else { self.terminator }])
+				out.write_all(if self.null_paths { b"\0" } else { b"\n" })
 			},
 			None if self.null_paths => Ok(()),
-			None => out.write_all(&[self.terminator]),
+			None => out.write_all(b"\n"),
 		}
 	}
 
-	/// Writes a `-c` record: the optional `PATH:` prefix, then `count`.
+	/// Writes a `-c` record: the optional `PATH:` prefix, then `count` and a
+	/// newline.
 	pub fn write_count_record<W: Write + ?Sized>(
 		&self,
 		out: &mut W,
@@ -160,7 +162,7 @@ impl RecordFormat {
 	) -> io::Result<()> {
 		self.write_prefix(out, path, None, None, None, b':')?;
 		out.write_all(count.format_into(&mut fmt::NumBuffer::new()).as_bytes())?;
-		out.write_all(&[self.terminator])
+		out.write_all(b"\n")
 	}
 }
 
@@ -5640,6 +5642,48 @@ mod tests {
 			(code, capture.out().as_str(), capture.err()),
 			(2, "(standard input):b\n--\nabc:b\n", limit("(standard input)"))
 		);
+	}
+
+	/// Failure: under `-z` a `-c` count and an `-l` or `-L` file name ended
+	/// with NUL, the record terminator of the lines. GNU grep 3.11 ends them
+	/// with a newline, also under a context option, and only `-Z` ends a name
+	/// with NUL. Each answer is GNU grep 3.11's, measured in the C and C.UTF-8
+	/// locales.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn under_z_a_count_or_a_file_name_ends_with_a_newline() {
+		let tree = tempfile::tempdir().unwrap();
+		for (name, text) in [
+			("zabc", "a\0b\0c\0"),
+			("zt", "x\0"),
+			("ztwog", "b\0x\0y\0z\0b\0"),
+			("dz/1", "a\0b\0c\0"),
+			("dz/2", "a\0b\0c\0"),
+		] {
+			let path = tree.path().join(name);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, text).unwrap();
+		}
+		let dirs = &"dz/1\ndz/2\n".replace('/', std::path::MAIN_SEPARATOR_STR);
+		// Standard input holds the records of `zabc`. Each row writes nothing
+		// to stderr.
+		for (args, code, want) in [
+			(&["-z", "-cH", "b", "zabc", "zt"][..], 0, "zabc:1\nzt:0\n"),
+			(&["-z", "-ch", "b", "zabc", "zt"], 0, "1\n0\n"),
+			(&["-z", "-cv", "b", "zabc", "zt"], 0, "zabc:2\nzt:1\n"),
+			(&["-z", "-cZ", "b", "zabc", "zt"], 0, "zabc\x001\nzt\x000\n"),
+			(&["-z", "-c", "-A1", "b", "zabc", "zabc"], 0, "zabc:1\nzabc:1\n"),
+			(&["-z", "-c", "-A1", "b", "ztwog"], 0, "2\n"),
+			(&["-z", "-l", "b", "zabc", "zt"], 0, "zabc\n"),
+			(&["-z", "-l", "b", "-"], 0, "(standard input)\n"),
+			(&["-z", "-l", "b", "-r", "dz"], 0, dirs),
+			(&["-z", "-L", "b", "zabc", "zt"], 0, "zt\n"),
+			(&["-z", "-L", "b", "zt", "zt"], 1, "zt\nzt\n"),
+			(&["-z", "-lZ", "b", "zabc", "zt"], 0, "zabc\0"),
+			(&["-z", "-LZ", "b", "zt", "zt"], 1, "zt\0zt\0"),
+		] {
+			let (got, capture) = run_async_util::<Grep>(args, "a\0b\0c\0", tree.path()).await;
+			assert_eq!((got, capture.out().as_str(), capture.err().as_str()), (code, want, ""), "{args:?}");
+		}
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
