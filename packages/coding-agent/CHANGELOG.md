@@ -31,6 +31,7 @@
 
 ### Fixed
 
+- Restoring a session now puts back an image stored in an `image_url` list instead of leaving its `blob:sha256:` reference in place.
 - With TTSR rules loaded (the built-in defaults load some), a tool call whose arguments nest more than about 40,000 levels deep no longer fails its turn with `Maximum call stack size exceeded` when the rules check its finished arguments or a judged rule asks about the call, and a rule still matches text anywhere in them ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
 - `--mode json` writes an event holding a tool call whose arguments nest more than about 40,000 levels deep instead of failing with `Maximum call stack size exceeded` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
 - In ACP mode, a tool call whose arguments nest tens of thousands of levels deep passes the permission gate and reaches the client, instead of failing with `Maximum call stack size exceeded` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))

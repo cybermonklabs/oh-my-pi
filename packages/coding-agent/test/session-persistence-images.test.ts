@@ -2,10 +2,18 @@ import { afterAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { BlobStore, isBlobRef, lazyImageDataSync, parseBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
-import type { CompactionEntry, SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import {
+	type CompactionEntry,
+	CURRENT_SESSION_VERSION,
+	type SessionMessageEntry,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	loadEntriesFromFile,
+	resolveBlobRefsInEntries,
+	resolveBlobRefsInEntriesSync,
+} from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
 	forgetExternalizedImages,
 	prepareEntryForPersistence,
@@ -136,6 +144,38 @@ describe("session image persistence", () => {
 		expect(mutatedRef).not.toBe(ref);
 		expect(first.getSync(parseBlobRef(mutatedRef) ?? "")?.toString("base64")).toBe(image.data);
 	});
+
+	// If this regresses, a resumed session holds a provider image listed under `image_url`
+	// (in a tool result's `details`, say) as its `blob:sha256:` reference instead of the
+	// image: persistence externalizes it, and the load leaves the reference in place.
+	it.each(["asynchronous", "synchronous"] as const)(
+		"gives back a data URL listed under image_url when a session file loads (%s resolver)",
+		async mode => {
+			const store = newStore();
+			const dataUrl = `data:image/png;base64,${b64(1500, 8)}`;
+			const original = toolResult([{ type: "text", text: "captured" }], { image_url: [dataUrl] });
+
+			const file = path.join(root.path(), `session-${mode}.jsonl`);
+			const header = {
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "s",
+				timestamp: new Date(0).toISOString(),
+				cwd: "/",
+			};
+			const persisted = prepareEntryForPersistence(original, store) as SessionMessageEntry;
+			await Bun.write(file, `${JSON.stringify(header)}\n${JSON.stringify(persisted)}\n`);
+			const written = (persisted.message as ToolResultMessage).details as { image_url: string[] };
+			expect(written.image_url).toHaveLength(1);
+			expect(isBlobRef(written.image_url[0] ?? "")).toBe(true);
+
+			const loaded = await loadEntriesFromFile(file);
+			if (mode === "asynchronous") await resolveBlobRefsInEntries(loaded, store);
+			else resolveBlobRefsInEntriesSync(loaded, store);
+			const resolved = loaded.find((entry): entry is SessionMessageEntry => entry.type === "message");
+			expect((resolved?.message as ToolResultMessage | undefined)?.details).toEqual({ image_url: [dataUrl] });
+		},
+	);
 });
 
 describe("snapcompact frame persistence", () => {
