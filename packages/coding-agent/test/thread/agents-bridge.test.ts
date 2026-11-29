@@ -1,22 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { UserMessage } from "@oh-my-pi/pi-ai";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import { InternalUrlRouter } from "../../src/internal-urls";
 import { IrcBus } from "../../src/irc/bus";
 import { handleRpcSteerSubagent } from "../../src/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry } from "../../src/modes/rpc/rpc-subagents";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
+import { deobfuscateAssistantContent } from "../../src/secrets/message-transform";
+import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../../src/session/agent-session-types";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
+import type { SessionEntry } from "../../src/session/session-entries";
 import { SessionManager } from "../../src/session/session-manager";
+import { sessionMessagePersistenceKey } from "../../src/session/turn-persistence";
 import { type SubagentLifecyclePayload, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import type { ThreadService } from "../../src/thread/services";
@@ -25,7 +30,13 @@ import { identityThreadService } from "../../src/thread/services/identity";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { runEach } from "../helpers/cleanup";
 
+/** The timeout of each case's teardown: far past what its cleanups take. */
+const TEARDOWN_TIMEOUT_MS = 30_000;
+
+/** What each case acquired, released newest first by `afterEach`, each on its own. */
 const cleanups: Array<() => unknown> = [];
 
 beforeEach(() => {
@@ -34,13 +45,18 @@ beforeEach(() => {
 	IrcBus.resetGlobalForTests();
 });
 
-afterEach(async () => {
-	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
-});
+afterEach(
+	() =>
+		runEach([
+			...cleanups.splice(0).reverse(),
+			() => AgentLifecycleManager.resetGlobalForTests(),
+			() => AgentRegistry.resetGlobalForTests(),
+			() => IrcBus.resetGlobalForTests(),
+		]),
+	TEARDOWN_TIMEOUT_MS,
+);
 
+/** A bridge worker, terminated by the case's cleanups; its 20 s start cap is below each worker case's 60 s timeout. */
 async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsProbe }> {
 	const probe = Promise.withResolvers<AgentsProbe>();
 	const probeService: ThreadService = {
@@ -50,7 +66,7 @@ async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsPro
 	const worker = new SubagentWorker({
 		entry: new URL("../fixtures/agents-bridge-worker.ts", import.meta.url),
 		services: [identityThreadService, agentsThreadService, probeService],
-		initTimeoutMs: 60_000,
+		initTimeoutMs: 20_000,
 	});
 	cleanups.push(() => worker.terminate("test end"));
 	await worker.ready;
@@ -81,6 +97,21 @@ function mirrorOf(session: AgentSessionHandle | null | undefined): RemoteAgentSe
 	return session;
 }
 
+/**
+ * Watch `remote` as a focused view does, until the returned stop or the case's end: the stop is registered with the
+ * case's cleanups as the watch starts. Stopping twice stops once.
+ */
+function watch(remote: RemoteAgentSession): () => void {
+	let unsubscribe: (() => void) | undefined = remote.subscribe(() => {});
+	const stop = (): void => {
+		const current = unsubscribe;
+		unsubscribe = undefined;
+		current?.();
+	};
+	cleanups.push(stop);
+	return stop;
+}
+
 async function mainSession(id: string): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("bundled model missing");
@@ -92,6 +123,8 @@ async function mainSession(id: string): Promise<AgentSession> {
 		streamFn: mock.stream,
 	});
 	const authStorage = await AuthStorage.create(":memory:");
+	// Cleanups run newest first: the session is disposed, then its auth store is closed, each on its own.
+	cleanups.push(() => authStorage.close());
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const session = new AgentSession({
 		agent,
@@ -100,11 +133,72 @@ async function mainSession(id: string): Promise<AgentSession> {
 		modelRegistry: new ModelRegistry(authStorage),
 		agentId: id,
 	});
-	cleanups.push(async () => {
-		await session.dispose();
-		authStorage.close();
-	});
+	cleanups.push(() => session.dispose());
 	return session;
+}
+
+/** What main receives of `value` in one note: every note is its own structured clone. */
+function note<T>(value: T): T {
+	return structuredClone(value);
+}
+
+function messageEntry(id: string, parentId: string | null, message: AgentMessage): SessionEntry {
+	return { type: "message", id, parentId, timestamp: new Date(message.timestamp).toISOString(), message };
+}
+
+function toolResult(toolCallId: string, text: string, timestamp: number): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId,
+		toolName: "bash",
+		content: [{ type: "text", text }],
+		details: { exitCode: 0 },
+		isError: false,
+		timestamp,
+	};
+}
+
+function textOf(message: AgentMessage | null | undefined): string {
+	if (!message || !("content" in message)) return "";
+	const content: unknown = message.content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content.map(part => (part.type === "text" ? part.text : "")).join("");
+}
+
+/**
+ * For each message of the mirror's list, in order: whether an entry holds an equal message (same
+ * persistence key, deep-equal; each entry taken once, in entry order) and, if so, whether the two
+ * are one object.
+ */
+function sharing(remote: RemoteAgentSession): Array<"shared" | "copy" | "no equal entry"> {
+	const held = remote.sessionManager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+	let from = 0;
+	return remote.messages.map(message => {
+		const key = sessionMessagePersistenceKey(message);
+		const at = held.findIndex(
+			(candidate, index) =>
+				index >= from &&
+				key !== undefined &&
+				sessionMessagePersistenceKey(candidate) === key &&
+				Bun.deepEquals(candidate, message, true),
+		);
+		if (at < 0) return "no equal entry";
+		from = at + 1;
+		return held[at] === message ? "shared" : "copy";
+	});
+}
+
+function messageEntryCount(remote: RemoteAgentSession): number {
+	return remote.sessionManager.getEntries().filter(entry => entry.type === "message").length;
+}
+
+/** The text the `agent://` and `history://` readers serve for `id`, as a tool reads them. */
+async function readerTexts(id: string): Promise<{ agent: string; history: string }> {
+	const router = InternalUrlRouter.instance();
+	// The fork's resolved content is always text.
+	const text = async (url: string): Promise<string> => (await router.resolve(url)).content;
+	return { agent: await text(`agent://${id}`), history: await text(`history://${id}`) };
 }
 
 /** This session's `get_subagents` roster, listing `id` running with its transcript at `sessionFile`. */
@@ -167,9 +261,9 @@ describe("agent bridging across subagent workers", () => {
 		expect(worker.load).toBe(1);
 
 		const runStates: string[] = [];
-		remote.subscribeRunState(state => runStates.push(state));
+		cleanups.push(remote.subscribeRunState(state => runStates.push(state)));
 		const events: string[] = [];
-		remote.subscribe(event => events.push(event.type));
+		cleanups.push(remote.subscribe(event => events.push(event.type)));
 
 		const prompting = remote.prompt("hello from main");
 		await waitFor(() => remote.isStreaming && ref.status === "running");
@@ -185,12 +279,14 @@ describe("agent bridging across subagent workers", () => {
 		expect(remote.getSessionStats().assistantMessages).toBeGreaterThan(0);
 		expect(runStates).toEqual(["running", "idle"]);
 		expect(events).toContain("agent_end");
-	});
+	}, 60_000);
 
 	it("republishes the message mirror after a history rewrite that keeps both endpoints", async () => {
 		const { probe } = await startWorker();
 		await probe.open("W1", {});
 		const remote = mirrorOf(liveRef("W1").session);
+		// Watched, so the entries reach main too.
+		watch(remote);
 		await probe.prompt("W1", "first");
 		await probe.prompt("W1", "second");
 		await waitFor(() => remote.messages.length >= 4);
@@ -202,7 +298,148 @@ describe("agent bridging across subagent workers", () => {
 		await waitFor(() => remote.messages.length >= 6);
 		const interior = remote.messages[1];
 		expect(interior?.role === "assistant" ? interior.content : undefined).toEqual([{ type: "text", text: "pruned" }]);
-	});
+		// The replace builds the sharing again: a message equal to its entry is that entry's object. The pruned
+		// one, which its entry no longer equals, has none.
+		await waitFor(() => messageEntryCount(remote) >= 6);
+		const shared = sharing(remote);
+		expect({
+			first: shared[0],
+			pruned: shared[1],
+			second: shared[2],
+			third: shared[4],
+			copies: shared.filter(state => state === "copy").length,
+		}).toEqual({ first: "shared", pruned: "no equal entry", second: "shared", third: "shared", copies: 0 });
+	}, 60_000);
+
+	it("shares one object between a mirrored toolResult entry's message and the mirror's message, and keeps a restored-secret message separate", async () => {
+		// If this regresses, main holds each message of a watched worker subagent twice, once in its message list
+		// and once in its entry list, though the two are equal; or it shows the restored secret in the message list.
+		const { probe } = await startWorker();
+		await probe.open("W1", {});
+		const remote = mirrorOf(liveRef("W1").session);
+		// Idle and unwatched: after a round trip to the worker, nothing but the notes below reaches the mirror.
+		await probe.threadId();
+		expect(remote.messages).toEqual([]);
+		const base = Date.now();
+
+		// The `messages` note first, then the `entries` note, as one publisher flush sends them.
+		const first = toolResult("call-1", "first output", base);
+		remote.applyMessages({ kind: "append", messages: [note(first)] });
+		remote.applyEntries({ kind: "append", entries: [messageEntry("e1", null, note(first))] });
+		// The `entries` note first: the entry was recorded before its message reached the published list.
+		const second = toolResult("call-2", "second output", base + 1);
+		remote.applyEntries({ kind: "append", entries: [messageEntry("e2", "e1", note(second))] });
+		remote.applyMessages({ kind: "append", messages: [note(second)] });
+		// The entry of an assistant message shows its secret restored for display; the message keeps the placeholder.
+		const secret = "sk-agents-bridge-secret-0042";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const masked: AssistantMessage = {
+			...createAssistantMessage(`the key is ${obfuscator.obfuscate(secret)}`),
+			timestamp: base + 2,
+		};
+		const shown: AssistantMessage = { ...masked, content: deobfuscateAssistantContent(obfuscator, masked.content) };
+		remote.applyMessages({ kind: "append", messages: [note(masked)] });
+		remote.applyEntries({ kind: "append", entries: [messageEntry("e3", "e2", note(shown))] });
+
+		const branch = remote.sessionManager
+			.getBranch("e3")
+			.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		const [firstMessage, secondMessage, maskedMessage] = remote.messages;
+		expect({
+			messagesNoteFirst: branch[0] === firstMessage,
+			entriesNoteFirst: branch[1] === secondMessage,
+			restoredSecretShared: branch[2] === maskedMessage,
+			entryShowsSecret: textOf(branch[2]).includes(secret),
+			messageShowsSecret: textOf(maskedMessage).includes(secret),
+		}).toEqual({
+			messagesNoteFirst: true,
+			entriesNoteFirst: true,
+			restoredSecretShared: false,
+			entryShowsSecret: true,
+			messageShowsSecret: false,
+		});
+		expect(remote.messages.map(textOf)).toEqual(["first output", "second output", textOf(masked)]);
+	}, 60_000);
+
+	it("gives the same agent:// and history:// text for a worker subagent's messages before and after its mirror shares entry and message objects", async () => {
+		// If this regresses, a watched worker subagent's mirror serves agent:// and history:// a message list its
+		// sharing changed, as an entry's text in place of the unequal message a pruned turn left.
+		const { probe } = await startWorker();
+		await probe.open("W1", {});
+		const remote = mirrorOf(liveRef("W1").session);
+		await probe.prompt("W1", "first");
+		await probe.prompt("W1", "second");
+		await probe.rewriteInterior("W1", "pruned");
+		await probe.prompt("W1", "third");
+		await waitFor(() => remote.messages.length >= 6);
+
+		// Unwatched: main has no entries, so nothing can be shared yet.
+		expect(messageEntryCount(remote)).toBe(0);
+		const unshared = await readerTexts("W1");
+		expect(unshared.history).toContain("pruned");
+		expect(unshared.agent).toContain("Done");
+
+		// A watch brings the entries, which the mirror may share with the equal messages it holds.
+		const unwatch = watch(remote);
+		await waitFor(() => messageEntryCount(remote) >= 6);
+		expect(await readerTexts("W1")).toEqual(unshared);
+
+		// A history replace while watched: the mirror builds its list again against the entries.
+		unwatch();
+		const before = remote.messages[1];
+		await probe.rewriteInterior("W1", "pruned");
+		watch(remote);
+		await waitFor(() => remote.messages[1] !== before);
+		expect(await readerTexts("W1")).toEqual(unshared);
+	}, 60_000);
+
+	it("shares a streamed message's object only once its final message arrives", async () => {
+		// If this regresses, a watched worker subagent's finished reply stays in main twice (its entry and its
+		// message), or its entry keeps the half-streamed text.
+		const { probe } = await startWorker();
+		await probe.open("W1", {});
+		const remote = mirrorOf(liveRef("W1").session);
+		// After a round trip to the worker, nothing but the notes and events below reaches the mirror.
+		await probe.threadId();
+		const final: AssistantMessage = {
+			...createAssistantMessage("Hello"),
+			responseId: "resp-1",
+			timestamp: Date.now(),
+		};
+		const partial: AssistantMessage = { ...final, content: [{ type: "text", text: "Hel" }] };
+
+		// While it streams, the reply is only the mirror's stream message (the forwarded events).
+		remote.applyEvent({ type: "message_start", message: note(partial) });
+		remote.applyEvent({
+			type: "message_update",
+			message: note(partial),
+			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Hel", partial: note(partial) },
+		});
+		const streamed = remote.agent.state.streamMessage;
+		expect(textOf(streamed)).toBe("Hel");
+		// Then its final message, as the publisher sends it: the `messages` note and the `entries` note, ahead of
+		// the forwarded `message_end`.
+		remote.applyMessages({ kind: "append", messages: [note(final)] });
+		remote.applyEntries({ kind: "append", entries: [messageEntry("e1", null, note(final))] });
+		const [entry] = remote.sessionManager.getBranch("e1");
+		const entryMessage = entry?.type === "message" ? entry.message : undefined;
+		const message = remote.messages.at(-1);
+		expect({
+			streamedInEntries: entryMessage === streamed,
+			streamedInMessages: message === streamed,
+			entryText: textOf(entryMessage),
+			messageText: textOf(message),
+			finalShared: entryMessage === message,
+		}).toEqual({
+			streamedInEntries: false,
+			streamedInMessages: false,
+			entryText: "Hello",
+			messageText: "Hello",
+			finalShared: true,
+		});
+		remote.applyEvent({ type: "message_end", message: note(final) });
+		expect(remote.agent.state.streamMessage).toBeNull();
+	}, 60_000);
 
 	it("fails a worker's registry CAS against a stale main ref generation", async () => {
 		const { probe } = await startWorker();
@@ -221,7 +458,7 @@ describe("agent bridging across subagent workers", () => {
 		expect(await probe.cas("W1", "running")).toEqual({ grabbed: false, fresh: true, canonical: true });
 		expect(registry.get("W1")?.status).toBe("running");
 		expect(await probe.manages()).toBe(true);
-	});
+	}, 60_000);
 
 	it("lets a worker read a main-homed session through one canonical peer handle", async () => {
 		const { probe } = await startWorker();
@@ -254,7 +491,7 @@ describe("agent bridging across subagent workers", () => {
 			return seen.events.includes("agent_end") && seen.runStates.includes("idle");
 		});
 		expect((await probe.peerSeen()).runStates).toEqual(["running", "idle"]);
-	});
+	}, 60_000);
 
 	it("delivers an IRC message from main into a worker-homed session", async () => {
 		const { probe } = await startWorker();
@@ -267,7 +504,7 @@ describe("agent bridging across subagent workers", () => {
 		await waitFor(() =>
 			remote.messages.some(message => message.role === "custom" && message.customType === "irc:incoming"),
 		);
-	});
+	}, 60_000);
 
 	it("tells IRC delivered on a worker a message from a descendant past an ended parent", async () => {
 		// If this regresses, a worker reads refs without their recorded ancestry: a keep-alive subagent under a
@@ -287,7 +524,7 @@ describe("agent bridging across subagent workers", () => {
 		registry.unregister("Child.Kid");
 
 		expect(await probe.inRunFrom("Child", "Child.Kid.Grand")).toBe(true);
-	});
+	}, 60_000);
 
 	it("lends a worker-homed agent its nearest main-thread ancestor's extensions past an ended parent", async () => {
 		// If this regresses, a worker-homed subagent under a subagent that has ended (unregistered) takes the `Main`
@@ -317,7 +554,7 @@ describe("agent bridging across subagent workers", () => {
 		registry.unregister("Helper-Child");
 
 		expect(remote.extensionRunner).toBe(helperRunner);
-	});
+	}, 60_000);
 
 	it("releases on main the agents under a helper session that ends on a worker", async () => {
 		// If this regresses, a worker's lifecycle proxy refuses the release that a helper session hosted there (a
@@ -366,7 +603,7 @@ describe("agent bridging across subagent workers", () => {
 		expect(registry.get("Host-Sub")).toBe(hostRef);
 		expect(hostSubDisposals).toBe(0);
 		expect(lifecycle.has("Host-Sub", hostRef)).toBe(true);
-	});
+	}, 60_000);
 
 	it("tells a worker that a release on main is in flight, and settles its wait only once that release is over", async () => {
 		// If this regresses, an isolated run that ends on a worker (an isolated task of a worker-homed subagent) reads
@@ -402,7 +639,7 @@ describe("agent bridging across subagent workers", () => {
 		expect(await release).toBe(true);
 		await waited;
 		expect(await probe.isReleasing("Releasing")).toBe(false);
-	});
+	}, 60_000);
 
 	it("detaches refs and rejects in-flight commands when the worker dies", async () => {
 		const { worker, probe } = await startWorker();
@@ -430,7 +667,7 @@ describe("agent bridging across subagent workers", () => {
 		await expect(lifecycle.ensureLive("Parked")).rejects.toThrow("no reviver registered");
 		await expect(remote.prompt("again")).rejects.toThrow(worker.threadId);
 		await remote.dispose();
-	});
+	}, 60_000);
 
 	it("parks a worker-homed session and warm-revives it through the worker's reviver", async () => {
 		const { worker, probe } = await startWorker();
@@ -453,7 +690,7 @@ describe("agent bridging across subagent workers", () => {
 		expect(liveRef("W1").session).toBe(revived);
 		expect(liveRef("W1").status).toBe("idle");
 		expect(worker.load).toBe(1);
-	});
+	}, 60_000);
 
 	it("queues a next-run steer on a worker-homed session, reports it on main, and takes it back", async () => {
 		const { probe } = await startWorker();
