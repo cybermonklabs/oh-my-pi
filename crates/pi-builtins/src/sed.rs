@@ -12141,5 +12141,30 @@ mod tests {
 		host.set_test_var("LC_ALL", "C");
 		let status = Sed { matches: test_matches(&[r"s/[Z-a]/X/I"]) }.run(&mut host);
 		assert_eq!((status, capture.out().as_str()), (1, ""), "{}", capture.err());
+		// A character the script holds is that character, the one `\u` once
+		// stood for (U+10FF75) and the first that now stands for it (U+FDD0)
+		// too. Failure mode: U+10FF75 was read as `\u`.
+		for locale in ["C", "C.UTF-8"] {
+			for (args, stdin, out) in [
+				(&["s/\u{10ff75}/X/"][..], "\u{10ff75}\n", "X\n"),
+				(&["s/\\u\u{10ff75}/X/"][..], "u\u{10ff75}\n", "X\n"),
+				(&["s/x\\u*\u{10ff75}/Y/I"][..], "x\u{10ff75}\nxu\u{10ff75}\n", "Y\nxu\u{10ff75}\n"),
+				(&["-n", "/\u{10ff75}/p"][..], "\u{10ff75}\nu\n", "\u{10ff75}\n"),
+				(&["-E", "s/\u{10ff75}|\\u/X/"][..], "u\n\u{10ff75}\n", "X\nX\n"),
+				(&["-E", "s/\u{10ff75}|\\u/X/I"][..], "u\n\u{10ff75}\n", "u\nX\n"),
+				(&["s/\\u\u{fdd0}/X/"][..], "u\u{fdd0}\n", "X\n"),
+				(&["s/\\u\u{fdd0}/X/I"][..], "u\u{fdd0}\n", "u\u{fdd0}\n"),
+			] {
+				let (mut host, capture) = Host::for_test("sed", stdin, std::path::Path::new("/"));
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(args) }.run(&mut host);
+				let err = capture.err();
+				assert_eq!((status, capture.out().as_str()), (0, out), "{locale} {args:?}: {err}");
+			}
+		}
+		let (mut host, capture) = Host::for_test("sed", "u\n\u{10ff75}\n", std::path::Path::new("/"));
+		host.set_test_var("LC_ALL", "C.UTF-8");
+		let status = Sed { matches: test_matches(&["s/[\u{10ff75}]/X/"]) }.run(&mut host);
+		assert_eq!((status, capture.out().as_str()), (0, "u\nX\n"), "{}", capture.err());
 	}
 }
