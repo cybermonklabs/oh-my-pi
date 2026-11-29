@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AssistantMessage.continued` marks a failed turn a later turn continued from instead of sending it again (a cut stream after visible text, a cut stream or a reasonless abort after complete tool calls, a malformed function call), set once the continuation succeeded
+
 ### Fixed
 
 - Anthropic inference now honors `HTTPS_PROXY`, `https_proxy`, and `ALL_PROXY` without requiring `PI_PROXY` ([#21006](https://github.com/can1357/oh-my-pi/issues/21006)).
