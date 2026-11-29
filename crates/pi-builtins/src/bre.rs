@@ -1824,12 +1824,14 @@ pub(crate) fn check_ere_groups(pattern: &str) -> Result<(), BreError> {
 }
 
 /// Refuses a BRE `pattern` where a `*` or `\{` comes right after a repetition
-/// operator, as glibc does in the syntax GNU sed reads a BRE with ("Invalid
-/// preceding regular expression"): `a**`, `a\?*`, `a*\{2\}` and
-/// `\(ab\)\{2\}*`. A `\?` or `\+` may follow one (`a*\?`), a group may be
+/// operator, or a `\{` has nothing to repeat, as glibc does in the syntax GNU
+/// sed reads a BRE with ("Invalid preceding regular expression"): `a**`,
+/// `a\?*`, `a*\{2\}`, `\(ab\)\{2\}*`, `\{2\}`, `\(\{2\}\)`, `^\{2\}` and
+/// `\<\{2\}`. A `\?` or `\+` may follow one (`a*\?`), a group may be
 /// repeated again (`\(a*\)*`), and a `*` with nothing to repeat is text
-/// (`^**`, `\(*\)`). An anchor repeats nothing, so what follows it starts
-/// anew. Under `posix` (`--posix`) `\+`, `\?`, `\|` and the word escapes
+/// (`^**`, `\(*\)`, `^*\{2\}`). An anchor repeats nothing, so what follows
+/// it starts anew.
+/// Under `posix` (`--posix`) `\+`, `\?`, `\|` and the word escapes
 /// (`\<`, `\>`, `\b`, `\B`, `` \` `` and `\'`) are the characters after the
 /// backslash, as GNU sed reads them there, so each is something a `*` or
 /// `\{` may repeat. GNU grep and nl read a BRE without that refusal, so only
@@ -1856,8 +1858,8 @@ pub(crate) fn check_repeated_operators(pattern: &str, posix: bool) -> Result<(),
 					has_atom = false;
 					branch_start = true;
 				},
-				Some('{') if has_atom => {
-					if after_repetition {
+				Some('{') => {
+					if after_repetition || !has_atom {
 						return Err(offset_after(pattern, &chars, 2));
 					}
 					skip_bre_interval(&mut chars);
