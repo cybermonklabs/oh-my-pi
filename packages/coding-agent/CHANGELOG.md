@@ -71,6 +71,7 @@
 - `retain`, the memory instructions and the Mnemopi fact extractor now ask for a memory as a record of what was said or done, by whom, when, why and where to find it, not as a bare rule or command, so a later session can weigh a recalled memory instead of obeying it. The extractor also treats its input as text to extract from, not as a request to answer
 - Resuming a session whose provider was removed now walks that model's exact `retry.fallbackChains` key to the same model under its new provider, or refuses with a message that names `--model` and the key to add; it no longer silently substitutes the default model
 - A classifier refusal (`stopDetails.type` `refusal` or `sensitive`, of any category) is now sent again, unchanged, to the model that refused it, up to two times for each model and inside `retry.maxRetries`, before turn recovery walks `retry.fallbackChains`; with no chain, the turn ends only after those retries. An advisor resends a refused batch to its model the same two times before it strips the primary's reasoning or switches models; an OpenAI `cyber_policy` refusal is still never sent again.
+- Shared inherited skill lists across in-thread subagents to reduce memory retained by kept-alive subagents ([#20857](https://github.com/can1357/oh-my-pi/pull/20857) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
