@@ -7,6 +7,8 @@ import {
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	isNonBlankContext,
+	isToolDeadlineMs,
+	ToolCallDeadline,
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
@@ -290,6 +292,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// matches the loop's rule for context prepared at arg-prep time.
 		let pendingAdditionalContext: string | undefined;
 		let effectiveParams = params;
+		// The execution deadline of a dispatch the loop never sees; a loop call's deadline is the
+		// loop's to enforce (`BeforeToolCallResult.deadlineMs`).
+		let deadline: ToolCallDeadline | undefined;
 		const cancelPreflight = (): void => {
 			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
 		};
@@ -322,6 +327,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				// (see toolEventArgs) rather than the real execution params.
 				if (callResult?.input !== undefined && context?.toolCall?.providerMetadata?.type !== "computer") {
 					effectiveParams = callResult.input as typeof params;
+				}
+				if (isToolDeadlineMs(callResult?.deadlineMs)) {
+					deadline = new ToolCallDeadline(callResult.deadlineMs);
 				}
 			} catch (err) {
 				if (err instanceof Error) {
@@ -398,6 +406,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		};
 
 		if (approvalCheck.required) {
+			// A person deciding is no part of the call's execution: the loop's deadline clock for
+			// this call stops until the gate is passed, whichever way it ends.
+			using approvalWait = new DisposableStack();
+			const resumeDeadline = context?.toolCall?.holdDeadline?.();
+			if (resumeDeadline) approvalWait.defer(resumeDeadline);
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
 			if (
 				scheduledCall?.id === toolCallId &&
@@ -498,23 +511,44 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
 		let executionError: Error | undefined;
+		// A deadline ends the wait and suppresses late updates and context, even if the tool ignores its signal.
+		const executeSignal = deadline ? AbortSignal.any(signal ? [signal, deadline.signal] : [deadline.signal]) : signal;
+		const executeUpdate: AgentToolUpdateCallback<TDetails, TParameters> | undefined =
+			deadline && onUpdate
+				? partialResult => {
+						if (!deadline.expired) onUpdate(partialResult);
+					}
+				: onUpdate;
+		const executeContext: AgentToolContext | undefined =
+			deadline && context?.addAdditionalContext
+				? {
+						...context,
+						addAdditionalContext: additional => {
+							if (!deadline.expired) context.addAdditionalContext?.(additional);
+						},
+					}
+				: context;
 
 		try {
+			deadline?.start();
 			// Name the owning session for process-wide file-mutation fallbacks and
 			// expose its settings to registered tools and any fallback handlers they
 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
 			// a runner exists.
-			result = await this.runner.runScoped(() =>
+			const running = this.runner.runScoped(() =>
 				withFileMutationSession(this.runner.sessionId, () =>
-					this.tool.execute(toolCallId, effectiveParams, signal, onUpdate, context),
+					this.tool.execute(toolCallId, effectiveParams, executeSignal, executeUpdate, executeContext),
 				),
 			);
+			result = await (deadline ? deadline.race(running) : running);
 		} catch (err) {
 			executionError = toError(err);
 			result = {
 				content: [{ type: "text", text: executionError.message }],
 				details: undefined as TDetails,
 			};
+		} finally {
+			deadline?.dispose();
 		}
 		if (!loopDispatchedToolCall) {
 			const postflight = await this.runner.runToolCallPreflightAfter?.(toolCallId, result, context);

@@ -593,7 +593,7 @@ and `/new`. Commands retain their explicit prefill and session-transition action
 
 ### Tool lifecycle
 
-- `tool_call` (pre-exec, may block, revise the tool's execution `input`, or return passive `additionalContext`; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by concurrency scheduling, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
+- `tool_call` (pre-exec, may block, revise the tool's execution `input`, return passive `additionalContext`, or set a `deadlineMs` for the tool's execution; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by concurrency scheduling, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
 - `tool_result` (post-exec, may patch content/details/isError or return passive `additionalContext`; result context is delivered outside the tool output even when `event.isError` is true, so a failure-specific handler can guide the next model step)
 - `tool_execution_start` / `tool_execution_update` / `tool_execution_end` (observability)
 - `tool_approval_requested` / `tool_approval_resolved` (observability; emitted by `wrapper.ts` only when a tool requires approval and an approval handler is registered)
@@ -714,6 +714,30 @@ returns an error. Within one call, the tool's own context (including tools reach
 `xd://` dispatch) comes before `tool_call` handler context.
 Calls Cursor executes on its exec channel deliver context after their buffered results, on the next
 provider request.
+
+### Bounding a tool call's execution time
+
+A `tool_call` handler can return `deadlineMs` to end a call that runs too long:
+
+```ts
+pi.on("tool_call", async () => ({ deadlineMs: 15 * 60_000 }));
+```
+
+`deadlineMs` is a positive, finite number of milliseconds; any other value is ignored. When several
+handlers set it, the smallest applies. When no handler sets it, a call runs as long as its tool takes.
+
+The clock starts when the tool starts executing: time the call waits behind other calls of its batch
+does not count, and the clock stops while the approval gate waits for a person. When the deadline
+passes, OMP aborts the call's signal and stops waiting for the tool, also when the tool ignores the
+signal. The call ends with one error result that names the deadline, and whatever the tool returns or
+streams after that is dropped. For a model-issued call the agent loop also drops the passive context
+the tool reports after the deadline, then makes the next model request. For a call the loop does not
+dispatch (a nested `xd://` device call, a Cursor exec-channel call), the tool wrapper enforces the
+deadline and the enclosing call receives the error.
+
+The tool may still be running when its deadline passes: the abort is a request, and a tool that
+ignores it keeps its side effects. A JavaScript timer also cannot interrupt synchronous code that
+blocks the event loop.
 
 ### Delegating to a native built-in (`ctx.invokeTool`)
 

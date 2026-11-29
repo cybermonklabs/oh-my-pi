@@ -82,10 +82,12 @@ import {
 	joinAdditionalContext,
 	abandonToolExecution,
 	createToolExecution,
+	expireToolExecution,
 	runToolExecution,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
 } from "./tool-context";
+import { isToolDeadlineMs, ToolCallDeadline } from "./tool-deadline";
 import dsmlToolCallLeakPrompt from "./prompts/dsml-tool-call-leak.md" with { type: "text" };
 import type {
 	AgentContext,
@@ -2860,6 +2862,8 @@ interface PreparedToolCall {
 	blocked?: boolean;
 	blockReason?: string;
 	prepareError?: unknown;
+	/** The call's execution deadline from `beforeToolCall`, already validated. */
+	deadlineMs?: number;
 }
 
 /** Committed assistant messages whose unhealed DSML tool-call markup was stripped; the loop answers them with a failure nudge. */
@@ -3156,6 +3160,9 @@ async function prepareToolCallDispatch(
 		if (isNonBlankContext(beforeResult?.additionalContext)) {
 			entry.additionalContext = beforeResult.additionalContext;
 		}
+		if (isToolDeadlineMs(beforeResult?.deadlineMs)) {
+			entry.deadlineMs = beforeResult.deadlineMs;
+		}
 		if (beforeResult?.args !== undefined) {
 			// Revalidate: a hook revision is untrusted input to the tool schema.
 			const revised = validate(beforeResult.args);
@@ -3336,13 +3343,17 @@ async function executeToolCalls(
 		} else {
 			interruptible = interruptibleMode === true;
 		}
+		const baseSignal = interruptible ? interruptibleSignal : nonInterruptibleSignal;
+		// A deadline aborts this call's signal alone; the clock starts with its execution.
+		const deadline = prepared.deadlineMs === undefined ? undefined : new ToolCallDeadline(prepared.deadlineMs);
 		return {
 			toolCall,
 			tool,
 			args,
 			interruptible,
 			handlesToolInterrupt: interruptible && tool?.handlesToolInterrupt === true,
-			signal: interruptible ? interruptibleSignal : nonInterruptibleSignal,
+			signal: deadline ? AbortSignal.any([baseSignal, deadline.signal]) : baseSignal,
+			deadline,
 			started: false,
 			result: undefined as AgentToolResult<any> | undefined,
 			isError: false,
@@ -3637,6 +3648,7 @@ async function executeToolCalls(
 					// host builds for it is bound to this run and not to a later one that
 					// reuses the id.
 					const execution = createToolExecution(config.owner, toolCall.id);
+					const { deadline } = record;
 					let streamSession: ToolSpeculationStreamSession | undefined;
 					let rawResult: unknown;
 					try {
@@ -3649,8 +3661,12 @@ async function executeToolCalls(
 							steeringSignal: steeringSoftController.signal,
 							providerMetadata: toolCall.providerMetadata,
 							addAdditionalContext: context => {
+								// A call past its deadline has its one result already; what it reports after
+								// that is no part of it.
+								if (deadline?.expired) return;
 								if (isNonBlankContext(context)) record.reportedContext.push(context);
 							},
+							holdDeadline: deadline ? () => deadline.hold() : undefined,
 						});
 						streamSession = speculationCoordinator?.takeStreamSession(toolCall.id);
 						if (streamSession && toolContext) {
@@ -3662,16 +3678,19 @@ async function executeToolCalls(
 						// nothing may await or call host code after this final check.
 						if (abortBeforeToolExecution()) return;
 						executionStarted = true;
+						deadline?.start();
 						// Bind this execution to the async context: work it starts (a dialog
 						// it raises) is attributable to this call, under this agent, while
 						// this run of it lasts. A loop with no owner binds nothing: there is
 						// no one to attribute the work to.
-						rawResult = await runToolExecution(execution, () =>
+						const running = runToolExecution(execution, () =>
 							tool.execute(
 								toolCall.id,
 								executionArgs,
 								record.signal,
 								partialResult => {
+									// A call past its deadline has its one result already; it streams nothing more.
+									if (deadline?.expired) return;
 									const event: Extract<AgentEvent, { type: "tool_execution_update" }> = {
 										type: "tool_execution_update",
 										toolCallId: toolCall.id,
@@ -3685,12 +3704,25 @@ async function executeToolCalls(
 								toolContext,
 							),
 						);
+						// Past the deadline the loop stops waiting, whether or not the tool honors its
+						// aborted signal; what the tool returns after that is dropped.
+						rawResult = await (deadline ? deadline.race(running) : running);
 					} finally {
-						// A preparation that threw or was cancelled never ran: the run it
-						// promised is over before it began, and a context that captured it
-						// must not keep answering for a later run of the same call.
-						abandonToolExecution(execution);
-						await streamSession?.discard("outer tool completed without committing stream speculation");
+						if (deadline?.expired) {
+							// The body may still run, but this run is over for everything that holds
+							// it, and nothing tied to the abandoned body may hold the batch.
+							expireToolExecution(execution);
+							const session = streamSession;
+							if (session) {
+								void (async () => session.discard("outer tool ran past its deadline"))().catch(() => undefined);
+							}
+						} else {
+							// A preparation that threw or was cancelled never ran: the run it
+							// promised is over before it began, and a context that captured it
+							// must not keep answering for a later run of the same call.
+							abandonToolExecution(execution);
+							await streamSession?.discard("outer tool completed without committing stream speculation");
+						}
 					}
 					completedToolExecution = true;
 					const coerced = coerceToolResult(rawResult);
@@ -3747,14 +3779,22 @@ async function executeToolCalls(
 				}
 			}
 		});
+		record.deadline?.dispose();
 
 		const interrupted = interruptState.triggered;
 		const perToolAborted = record.signal.aborted;
 		const abortedDuringExecution = perToolAborted && isError && !completedToolExecution;
-		if (record.interruptible && interrupted && abortedDuringExecution && !signal?.aborted) {
+		if (
+			record.interruptible &&
+			interrupted &&
+			abortedDuringExecution &&
+			!signal?.aborted &&
+			!record.deadline?.expired
+		) {
 			// Queued steering/asides abort only interruptible tools. An external
 			// user abort takes priority even if a queued interrupt fixed the
 			// combined signal's reason first; keep the actual cancellation error.
+			// So does a passed deadline: the loop stopped waiting for its own reason.
 			record.skipped = true;
 			emitToolResult(record, createSkippedToolResult(interruptState.source, executionStarted), true);
 		} else {

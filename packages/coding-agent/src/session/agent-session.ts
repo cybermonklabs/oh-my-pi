@@ -5846,7 +5846,8 @@ export class AgentSession implements SettingsScope {
 	 * and the wrapper's approval gate. A handler block becomes a blocked tool
 	 * result; a handler `input` revision becomes the arguments the loop
 	 * schedules, displays, persists, and executes, so approval resolves against
-	 * what actually runs. Marks the dispatch so `ExtensionToolWrapper` does not
+	 * what actually runs; a handler `deadlineMs` bounds the call's execution in
+	 * the loop. Marks the dispatch so `ExtensionToolWrapper` does not
 	 * emit a second event (nested xd:// device dispatches and direct non-loop
 	 * execution still emit there).
 	 */
@@ -5897,8 +5898,10 @@ export class AgentSession implements SettingsScope {
 		// view, not the execution params — a revision cannot map back onto them.
 		const args = callResult?.input !== undefined && !computer ? callResult.input : undefined;
 		const additionalContext = callResult?.additionalContext;
-		if (args === undefined && additionalContext === undefined) return undefined;
-		return { args, additionalContext };
+		// The loop enforces the execution deadline from the call's start, not from here.
+		const deadlineMs = callResult?.deadlineMs;
+		if (args === undefined && additionalContext === undefined && deadlineMs === undefined) return undefined;
+		return { args, additionalContext, deadlineMs };
 	}
 
 	/** Find the last assistant message in agent state (including aborted ones) */

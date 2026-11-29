@@ -4,6 +4,7 @@
 
 ### Added
 
+- A `tool_call` handler can return `deadlineMs` to bound the tool's execution time; the smallest of several applies, and the approval prompt does not count. At the deadline the call's signal aborts, OMP stops waiting for the tool even if the tool ignores the signal, and the call ends with one error result; for a model-issued call the session then asks the model again. Calls the agent loop does not dispatch (nested `xd://` device calls, Cursor exec-channel calls) are bounded by the tool wrapper
 - Pinned sessions show a pin beside their title in the status line and the band composer's title, and `/unpin [session id]` unpins a session ([#17848](https://github.com/can1357/oh-my-pi/pull/17848) by [@SuperUserA](https://github.com/SuperUserA))
 - Added a fullscreen extension link browser for picking links already in terminal scrollback: press Alt+O again (or Page Up) while link tags are shown, or Alt+O with no extension link on screen ([#16476](https://github.com/can1357/oh-my-pi/pull/16476) by [@materemias](https://github.com/materemias))
 - Added `retry.usageReserveConfirmTimeout` (default `0`, which waits forever): the optional deadline, in seconds, for an interactive "Coding-plan reserve reached" prompt. When it expires, the session keeps the current model rather than switching models; once the plan is truly depleted, the configured fallback applies without asking ([#17400](https://github.com/can1357/oh-my-pi/pull/17400) by [@sjawhar](https://github.com/sjawhar))

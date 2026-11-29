@@ -1200,6 +1200,9 @@ export class SessionTools {
 					} else {
 						arrivalSignal.addEventListener("abort", onArrival);
 					}
+					// A person deciding is no part of the call's execution: the loop's deadline clock for
+					// this call stops until the dialog ends, whichever way it ends.
+					const resumeDeadline = ctx?.toolCall?.holdDeadline?.();
 					let raced: PermissionRaceResult;
 					try {
 						raced = await this.#host.waitForUser(
@@ -1235,6 +1238,7 @@ export class SessionTools {
 							{ kind: "permission", toolCallId },
 						);
 					} finally {
+						resumeDeadline?.();
 						signal?.removeEventListener("abort", onAbort);
 						steeringSignal.removeEventListener("abort", onLoopSteer);
 						arrivalSignal.removeEventListener("abort", onArrival);

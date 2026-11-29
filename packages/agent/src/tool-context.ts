@@ -109,6 +109,16 @@ export function abandonToolExecution(execution: ToolExecution): void {
 }
 
 /**
+ * Retire a run whose executor stopped waiting for it: its deadline passed while its body still
+ * runs. The run is over for every holder now, so work it raised (a dialog) answers for no live
+ * call; the body's own entry stays counted in {@link isExecutingToolCall} until it returns, since
+ * it does run.
+ */
+export function expireToolExecution(execution: ToolExecution): void {
+	retireToolExecution(execution as MutableToolExecution);
+}
+
+/**
  * Mark a run over and tell its holders, whatever they do with the news. The state lands before
  * any listener runs and no listener can stop another — nor can reporting one: a failure while
  * describing an error must not cost the holders behind it, and this never throws at all, because

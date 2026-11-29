@@ -26,6 +26,8 @@ export * from "./telemetry";
 export * from "./thinking";
 // Tool-context augmentation
 export * from "./tool-context";
+// Per-call tool execution deadline
+export * from "./tool-deadline";
 // Tokenizer choice
 export * from "./tokenizer";
 // Lenient-aware tool argument validation
