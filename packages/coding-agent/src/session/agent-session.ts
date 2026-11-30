@@ -1803,7 +1803,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#abortInProgress = false;
 	/** Forced sends still unwinding, including while their pending agent_end is flushed. */
 	#forcedQueuedMessageDeliveryCount = 0;
-	/** In-flight {@link abort} calls (and {@link resume} interrupt handoffs); each settles after scheduling the turn that follows, which {@link waitForIdle} must observe. */
+	/** In-flight {@link abort} calls (and {@link resume} interrupt handoffs, and IRC wakes and agent-initiated messages until they dispatch their turn); each settles after scheduling the turn that follows, which {@link waitForIdle} must observe. */
 	#abortUnwinds = new Set<Promise<void>>();
 	/** Submissions accepted by prompt()/promptCustomMessage()/sendCustomMessage() that have not
 	 *  yet dispatched a turn, queued, or bailed. Preprocessing (manual-compaction wait, slash
@@ -2515,6 +2515,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionGeneration = this.#sessionGeneration;
 		const userInterruptCount = this.#userInterruptCount;
 		const inFlightEpoch = this.#beginInFlight();
+		// waitForIdle() reads a pending unwind as busy. Hold one until the turn is dispatched or the wake gives up on it,
+		// so a host that waits for idle after the delivery never mistakes the turn's preparation for the end of the wake.
+		const dispatch = Promise.withResolvers<void>();
+		this.#abortUnwinds.add(dispatch.promise);
+		const dispatched = (): void => {
+			if (this.#abortUnwinds.delete(dispatch.promise)) dispatch.resolve();
+		};
 		let turnError: unknown;
 		let prepared = false;
 		try {
@@ -2610,7 +2617,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// waits for. Hand the custody over before the prompt rather than holding it across the
 			// turn, where it would make that turn's end look as if it had a continuation of its own.
 			custody.handOff();
-			await this.agent.prompt(records);
+			const run = this.agent.prompt(records);
+			dispatched();
+			await run;
 		} catch (error) {
 			if (error instanceof AgentBusyError) {
 				// Lost the prompt race after passing the checks above: an
@@ -2628,6 +2637,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.warn("IRC wake turn failed", { error: String(error) });
 			}
 		} finally {
+			dispatched();
 			try {
 				await this.#waitForPostPromptRecovery(generation);
 			} catch (error) {
@@ -12869,6 +12879,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: { acceptTerminalEmptyStop?: boolean; callerKeepsMessage?: boolean },
 	): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
+		// The send that started this may go unawaited (an extension's `sendMessage`), so hold waitForIdle() as an IRC
+		// wake does, until the turn is dispatched or the message gets none.
+		const dispatch = Promise.withResolvers<void>();
+		this.#abortUnwinds.add(dispatch.promise);
+		const dispatched = (): void => {
+			if (this.#abortUnwinds.delete(dispatch.promise)) dispatch.resolve();
+		};
 		// The record is out of every queue for the whole of this call, so it is invisible to
 		// #ircContinuationWillFollow, and a resume that runs meanwhile would otherwise publish the
 		// end this turn is the continuation of. Hand the custody straight over: the turn below
@@ -12907,6 +12924,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
+			dispatched();
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
 			// prompt must keep parking through it — waking on this claim
@@ -12915,6 +12933,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#waitForPostPromptRecovery();
 			return true;
 		} finally {
+			dispatched();
 			// The per-turn before_agent_start override lives only for this turn; a run that started meanwhile owns it.
 			if (!runStartedMeanwhile) this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;

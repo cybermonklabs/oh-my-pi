@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -168,6 +169,40 @@ describe("AgentSession turn started by a triggered custom message or a backgroun
 			.filter(entry => entry.type === "custom_message" && entry.customType === "card");
 		expect(entries).toHaveLength(1);
 	});
+
+	it.each([
+		["a user-attributed", "user"],
+		["an agent-attributed", "agent"],
+	] as const)(
+		"does not read idle while %s message's turn is prepared, before it starts",
+		async (_kind, attribution) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session, systemPrompts } = createSession(async () => {
+				entered.resolve();
+				await release.promise;
+				return { systemPrompt: [OVERRIDE] };
+			});
+
+			// An extension's `sendMessage` does not await the send; the host then waits for the session to be idle.
+			const sent = session.sendCustomMessage(
+				{ customType: "card", content: "card text", display: true, attribution },
+				{ triggerTurn: true },
+			);
+			// A build that prepares no turn for the message sends it at once.
+			await Promise.race([entered.promise, sent]);
+			let requestsWhenIdle: number | undefined;
+			const idle = session.waitForIdle().then(() => {
+				requestsWhenIdle = systemPrompts.length;
+			});
+			// One macrotask turn runs every pending microtask, so a wait that read idle has settled by now.
+			await setImmediate();
+			release.resolve();
+			await Promise.all([sent, idle]);
+
+			expect(requestsWhenIdle).toBe(1);
+		},
+	);
 
 	it.each([
 		["a turn-triggering message", undefined],
