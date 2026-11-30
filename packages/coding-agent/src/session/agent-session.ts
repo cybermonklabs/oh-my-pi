@@ -1732,19 +1732,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#postPromptTasksResolve: (() => void) | undefined = undefined;
 	#postPromptTasksAbortController = new AbortController();
 	/**
-	 * Cancels the current turn's pre-dispatch setup (memory-backend auto-recall and
-	 * other awaited preparation in {@link #prepareAgentStart}) when {@link abort} runs.
-	 * Bumping {@link #promptGeneration} only makes the cooperative `isCurrent()` checks
-	 * return false; a blocking network recall cannot observe that until it resolves, so
-	 * Esc would otherwise stall for the full recall timeout (issue #12668).
+	 * Cancels each turn's pre-dispatch setup (memory-backend auto-recall and other awaited
+	 * preparation in {@link #prepareAgentStart}) when {@link abort} runs. Bumping
+	 * {@link #promptGeneration} only makes the cooperative `isCurrent()` checks return false; a
+	 * blocking network recall cannot observe that until it resolves, so Esc would otherwise stall
+	 * for the full recall timeout (issue #12668). Setups can overlap (a prompt, a hidden next-turn
+	 * message's or a compaction continuation's prompt, an IRC wake, a turn-triggering custom
+	 * message), so each keeps its own controller here while it runs.
 	 */
-	#promptSetupAbortController: AbortController | undefined;
-	/**
-	 * The same for each run a message starts (an IRC wake, a turn-triggering custom message) while it is set up. One can
-	 * run beside a prompt's setup, such as a hidden next-turn message's, so each keeps its own controller here rather than
-	 * in {@link #promptSetupAbortController}, where one would replace the other and {@link abort} would miss it.
-	 */
-	readonly #wakeSetupAbortControllers = new Set<AbortController>();
+	readonly #turnSetupAbortControllers = new Set<AbortController>();
 	/**
 	 * Deferred UI/RPC MCP discovery still in flight (see `sdk.ts`). A turn waits on it,
 	 * bounded, so its system prompt already carries the MCP routes and instructions;
@@ -2530,6 +2526,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		let turnError: unknown;
 		let prepared = false;
+		// An abort ends the wake's waits and hooks at once, as it ends a prompt's setup, from here until its preparation
+		// ends.
+		const setupAbort = new AbortController();
+		this.#turnSetupAbortControllers.add(setupAbort);
 		try {
 			// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
 			// in flight when the wake lands. Starting the turn on the stale prompt would
@@ -2537,10 +2537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the transition before building the turn from a consistent contract.
 			await this.whenWorkPoolYieldSettled();
 			// The turn applies the extensions' system prompt, as every run start does. Its preparation awaits, so it runs
-			// before the checks below, and it commits right before the dispatch. An abort ends its waits and hooks at once,
-			// as it ends a prompt's setup.
-			const setupAbort = new AbortController();
-			this.#wakeSetupAbortControllers.add(setupAbort);
+			// before the checks below, and it commits right before the dispatch.
 			let preparation: QueuedMessagePreparation;
 			try {
 				preparation = await this.#prepareAgentStart(
@@ -2557,7 +2554,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordWithoutTurn(records);
 				throw error;
 			} finally {
-				this.#wakeSetupAbortControllers.delete(setupAbort);
+				this.#turnSetupAbortControllers.delete(setupAbort);
 			}
 			// A session transition (/new, switchSession) can commit during the wait above: it
 			// clears the IRC queues and bumps #sessionGeneration so the outgoing transcript's
@@ -2648,6 +2645,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.warn("IRC wake turn failed", { error: String(error) });
 			}
 		} finally {
+			this.#turnSetupAbortControllers.delete(setupAbort);
 			dispatched();
 			try {
 				await this.#waitForPostPromptRecovery(generation);
@@ -11628,7 +11626,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const generation = this.#promptGeneration;
 		this.#promptSequence++;
 		const setupAbort = new AbortController();
-		this.#promptSetupAbortController = setupAbort;
+		this.#turnSetupAbortControllers.add(setupAbort);
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary();
@@ -11901,7 +11899,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// after this frame returns; its wake re-checks parked steers
 			// against zero.
 			this.#endInFlight(inFlightEpoch);
-			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
+			this.#turnSetupAbortControllers.delete(setupAbort);
 		}
 	}
 
@@ -12907,7 +12905,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		custody.handOff();
 		const sessionGeneration = this.#sessionGeneration;
 		const setupAbort = new AbortController();
-		this.#wakeSetupAbortControllers.add(setupAbort);
+		this.#turnSetupAbortControllers.add(setupAbort);
 		let runStartedMeanwhile = false;
 		try {
 			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
@@ -12953,7 +12951,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#endInFlight(inFlightEpoch);
 			custody.release();
-			this.#wakeSetupAbortControllers.delete(setupAbort);
+			this.#turnSetupAbortControllers.delete(setupAbort);
 		}
 	}
 
@@ -14670,8 +14668,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#promptGeneration++;
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
-			this.#promptSetupAbortController?.abort(options?.reason);
-			for (const controller of this.#wakeSetupAbortControllers) controller.abort(options?.reason);
+			for (const controller of this.#turnSetupAbortControllers) controller.abort(options?.reason);
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			// Abort the handoff first so generic compaction cancellation cannot replace
 			// the harness reason with an unreasoned "Handoff cancelled".

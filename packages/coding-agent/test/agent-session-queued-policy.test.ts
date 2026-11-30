@@ -1294,31 +1294,59 @@ describe("queued user delivery policy", () => {
 		expect(delivered.filter(message => message.role === "custom" && message.customType === "note")).toHaveLength(1);
 	});
 
-	it("ends an IRC wake's preparation at an abort without waiting on a held handler, and keeps the message", async () => {
-		const { events, delivered, pausePreparation } = setup();
-		const entered = Promise.withResolvers<void>();
-		const held = Promise.withResolvers<void>();
-		// Only the first preparation is held: the message may wake again after the abort.
-		pausePreparation(() => {
-			if (events.length > 1) return Promise.resolve();
-			entered.resolve();
-			return held.promise;
-		});
-		await session.deliverIrcMessage({ id: "irc-1", from: "Peer", to: MAIN_AGENT_ID, body: "ping", ts: Date.now() });
-		// A build that prepares no turn for the wake sends it at once.
-		await Promise.race([entered.promise, session.waitForIdle()]);
+	it.each(["in a held handler", "while it waits for a pooled yield transition"] as const)(
+		"ends an IRC wake's preparation at an abort %s, and keeps the message",
+		async where => {
+			let rebuildGate: Promise<void> | undefined;
+			const { events, delivered, pausePreparation } = setup(undefined, async () => {
+				await rebuildGate;
+				return { systemPrompt: [...BASE] };
+			});
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const transitionHeld = Promise.withResolvers<void>();
+			const discovery = Promise.withResolvers<void>();
+			if (where === "in a held handler") {
+				// Only the first preparation is held: the message may wake again after the abort.
+				pausePreparation(() => {
+					if (events.length > 1) return Promise.resolve();
+					entered.resolve();
+					return held.promise;
+				});
+			} else {
+				// The wake waits for the transition first; an MCP discovery still running would then hold its
+				// preparation up to the turn's discovery wait, unless the abort already ended that wait.
+				session.setPendingMCPDiscovery(discovery.promise);
+				rebuildGate = transitionHeld.promise;
+				void session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+			}
+			await session.deliverIrcMessage({
+				id: "irc-1",
+				from: "Peer",
+				to: MAIN_AGENT_ID,
+				body: "ping",
+				ts: Date.now(),
+			});
+			// A build that prepares no turn for the wake sends it at once.
+			if (where === "in a held handler") await Promise.race([entered.promise, session.waitForIdle()]);
 
-		await session.abort();
-		const idleSettled = await settlesWithin(session.waitForIdle());
-		held.resolve();
-		await session.waitForIdle();
+			await session.abort();
+			rebuildGate = undefined;
+			transitionHeld.resolve();
+			await session.whenWorkPoolYieldSettled();
+			const idleSettled = await settlesWithin(session.waitForIdle());
+			held.resolve();
+			discovery.resolve();
+			await session.setWorkPoolYieldItems([]);
+			await session.waitForIdle();
 
-		expect(idleSettled).toBe(true);
-		expect(events[0]?.reason).toBe("wake");
-		expect(
-			delivered.filter(message => message.role === "custom" && message.customType === "irc:incoming"),
-		).toHaveLength(1);
-	});
+			expect(idleSettled).toBe(true);
+			expect(events[0]?.reason).toBe("wake");
+			expect(
+				delivered.filter(message => message.role === "custom" && message.customType === "irc:incoming"),
+			).toHaveLength(1);
+		},
+	);
 
 	it("cancels both a prompt's setup and an IRC wake's preparation that run at once", async () => {
 		const { events, pausePreparation } = setup();
@@ -1347,6 +1375,91 @@ describe("queued user delivery policy", () => {
 		expect(events.slice(0, 2).map(event => event.reason)).toEqual(["wake", "prompt"]);
 		expect({ bothPreparing, abortSettled, idleSettled }).toEqual({
 			bothPreparing: true,
+			abortSettled: true,
+			idleSettled: true,
+		});
+	});
+
+	/** Holds the first `count` preparations until `release`; `entered(i)` settles when the i-th (from 0) starts. */
+	function holdPreparations(
+		events: BeforeAgentStartEvent[],
+		pausePreparation: (fn: () => Promise<void>) => void,
+		count: number,
+	) {
+		const starts = Array.from({ length: count }, () => Promise.withResolvers<void>());
+		const held = Promise.withResolvers<void>();
+		pausePreparation(() => {
+			starts[events.length - 1]?.resolve();
+			return events.length <= count ? held.promise : Promise.resolve();
+		});
+		const entered = (index: number): Promise<void> => {
+			const start = starts[index];
+			if (!start) throw new Error(`Only ${count} preparations are held`);
+			return start.promise;
+		};
+		return { entered, release: () => held.resolve() };
+	}
+
+	/** A hidden next-turn message that asks for a turn: sent while a run is being set up, it starts a prompt of its own. */
+	function sendHiddenNextTurn(content: string): Promise<boolean> {
+		return session.sendCustomMessage(
+			{ customType: "nudge", content, display: false, attribution: "agent" },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+	}
+
+	it("cancels both a turn-triggering message's preparation and a hidden next-turn prompt's setup that run at once", async () => {
+		const { events, pausePreparation } = setup();
+		const { entered, release } = holdPreparations(events, pausePreparation, 2);
+		const sent = session.sendCustomMessage(
+			{ customType: "card", content: "card text", display: true },
+			{ triggerTurn: true },
+		);
+		const messagePreparing = await settlesWithin(entered(0));
+		await sendHiddenNextTurn("carry on");
+		const promptPreparing = await settlesWithin(entered(1));
+
+		const abortSettled = await settlesWithin(session.abort());
+		const sendSettled = await settlesWithin(sent);
+		const idleSettled = await settlesWithin(session.waitForIdle());
+		release();
+		await sent;
+		await session.waitForIdle();
+
+		expect(events.slice(0, 2).map(event => event.reason)).toEqual(["wake", "prompt"]);
+		expect({ messagePreparing, promptPreparing, abortSettled, sendSettled, idleSettled }).toEqual({
+			messagePreparing: true,
+			promptPreparing: true,
+			abortSettled: true,
+			sendSettled: true,
+			idleSettled: true,
+		});
+	});
+
+	it("cancels two hidden next-turn prompts' setups that run at once", async () => {
+		const { events, pausePreparation } = setup();
+		const { entered, release } = holdPreparations(events, pausePreparation, 3);
+		// A turn-triggering message's preparation is the run being set up when the hidden messages arrive.
+		const sent = session.sendCustomMessage(
+			{ customType: "card", content: "card text", display: true },
+			{ triggerTurn: true },
+		);
+		await settlesWithin(entered(0));
+		await sendHiddenNextTurn("first nudge");
+		const firstPreparing = await settlesWithin(entered(1));
+		await sendHiddenNextTurn("second nudge");
+		const secondPreparing = await settlesWithin(entered(2));
+
+		const abortSettled = await settlesWithin(session.abort());
+		const idleSettled = await settlesWithin(session.waitForIdle());
+		release();
+		await sent;
+		await session.waitForIdle();
+
+		expect(events.slice(0, 3).map(event => event.reason)).toEqual(["wake", "prompt", "prompt"]);
+		expect({ firstPreparing, secondPreparing, abortSettled, idleSettled }).toEqual({
+			firstPreparing: true,
+			secondPreparing: true,
 			abortSettled: true,
 			idleSettled: true,
 		});

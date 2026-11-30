@@ -573,7 +573,10 @@ const noOpUIContext: ExtensionUIContext = {
 
 interface ToolRegistrationScope {
 	pending: Set<Promise<void>>;
+	/** The running handler's signal, which side turns it starts inherit. */
 	signal?: AbortSignal;
+	/** What a tool the handler registers is activated under, when that differs from {@link signal}. */
+	registrationSignal?: AbortSignal;
 	closed: boolean;
 }
 
@@ -1417,7 +1420,9 @@ export class ExtensionRunner {
 				try {
 					const scope = this.#toolRegistrationScope.getStore();
 					const registrationSignal =
-						scope && !scope.closed ? scope.signal : AbortSignal.timeout(extensionHandlerTimeoutMs);
+						scope && !scope.closed
+							? (scope.registrationSignal ?? scope.signal)
+							: AbortSignal.timeout(extensionHandlerTimeoutMs);
 					const pending = listener(tool, registrationSignal);
 					if (pending) trackRegistration(pending);
 				} catch (error) {
@@ -2004,6 +2009,11 @@ export class ExtensionRunner {
 				raceHandlerWithTimeout(
 					async (handlerSignal, budget) => {
 						registrationScope.signal = handlerSignal;
+						// A tool a turn's `before_agent_start` handler registers outlives that turn, so the turn's abort
+						// must not cancel its activation for good: the handler's timeout alone bounds it.
+						if (event.type === "before_agent_start") {
+							registrationScope.registrationSignal = AbortSignal.timeout(timeoutMs);
+						}
 						let result: R | undefined;
 						try {
 							const handlerContext = createHandlerContext(
