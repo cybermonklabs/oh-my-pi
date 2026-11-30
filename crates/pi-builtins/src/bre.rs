@@ -2655,6 +2655,161 @@ mod tests {
 			// the `}` the first one leaves as text, and grep no longer exits 2.
 			(&[b"-c", br"\(x*\)\1\'*\{,2\}y"], b"y\n", NONE, BOTH),
 			(&[b"-n", br"\(x*\)\1\`\{,2\}\{,2\}y"], b"y\n{,2}y\n{,2}{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			// Under `-x` GNU grep runs the pattern between `^` and `$`, so the
+			// escape and its interval come after an anchor; where it checks the
+			// text reading too (C.UTF-8, for `[^q]` and `\B`) no line matches both
+			// readings. In C it reads the anchor repeated alone, which the whole
+			// line must match. The C rows are guards: they pass without the fix
+			// that added them.
+			(&[br"-nx", br"x*\`\{,2\}y\|[^q]q"], b"y\n{,2}y\nxy\n|q\n", (0, b"1:y\n3:xy\n4:|q\n"), &["C"]),
+			(&[br"-nx", br"x*\`\{,2\}y\|[^q]q"], b"y\n{,2}y\nxy\n|q\n", (0, b"4:|q\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"x*\`\B\{,2\}"], b"{,2}\n\ny\n", (0, b"2:\n"), &["C"]),
+			(&[br"-nx", br"x*\`\B\{,2\}"], b"{,2}\n\ny\n", (1, b""), &["C.UTF-8"]),
+			// The same in grep's list with a back-reference: `` \` `` after an
+			// atom is an anchor before the pattern's operators, whatever the
+			// branch, so that where they read as text that cannot be empty no
+			// line matches both readings, and where it can be, `*\{,2\}`, only
+			// the lines the anchor alone matches do: the line y, and not *y. A
+			// back-reference before the escape makes GNU grep read it as if no
+			// anchor came before, and `\'` ends the line that anchor comes
+			// before. The `\'` row and the `\1` row are guards: they pass
+			// without the fix that added them.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"foo\|x*\`\{,2\}y", br"-e", br"\(a\)\1"], b"foo\ny\n{,2}y\nxy\n", (0, b"1:foo\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}y\|[^q]q", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n|q\n", (0, b"4:|q\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\nxy\n", (0, b"1:y\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*\{,2\}", br"-e", br"\(a\)\1"], b"y\n\n*\n", (0, b"2:\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\'\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (1, b""), BOTH),
+			(&[br"-nx", br"\(x*\)\1\`\{,2\}y"], b"y\n{,2}y\nxy\n", (0, b"2:{,2}y\n"), BOTH),
+			// Where something in the branch can match the text the operators
+			// leave, `.`, `.*` or a bracket expression, both readings match the
+			// line that text is on, and GNU grep selects it: these are the
+			// head's answers, which that rule leaves alone. A bracket expression
+			// in another branch does not count, as in the row above. All six
+			// are guards.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}.*", br"-e", br"\(a\)\1"], b"y\n{,2}y\n{,2}\nxy\n", (0, b"2:{,2}y\n3:{,2}\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*.*", br"-e", br"\(a\)\1"], b"y\n*y\n*\nxy\n", (0, b"2:*y\n3:*\n"), BOTH),
+			(&[br"-nx", br"-e", br"[^q]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br".*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br".*\`*y", br"-e", br"\(a\)\1"], b"y\n*y\nxy\n", (0, b"2:*y\n"), BOTH),
+			(&[br"-nx", br"-e", br".*\`\{,2\}", br"-e", br"\(a\)\1"], b"{,2}\n\ny\n", (0, b"1:{,2}\n"), BOTH),
+			// GNU grep selects a line only where both readings of the escape
+			// match it: its automaton's, with the operators gone, and the regex
+			// engine's, with the anchor and the operators as text. `[{,2]*` cannot
+			// take up the `}` of the text `{,2}`, so none of the lines it is on is
+			// selected. In a UTF-8 locale the automaton does not follow a class
+			// escape, nor a bracket expression that is negated or holds a range
+			// or a class but `[:digit:]`, and reads it as any text: the C.UTF-8
+			// rows differ from the C ones there.
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}", br"-e", br"\(a\)\1"], b"{,2}\n\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,0\}y", br"-e", br"\(a\)\1"], b"y\n{,0}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,0\}y\|[^q]q", br"-e", br"\(a\)\1"], b"{,0}y\n|q\ny\n", (0, b"2:|q\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}\{,2\}y", br"-e", br"\(a\)\1"], b"{,2}y\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}\{,2\}", br"-e", br"\(a\)\1"], b"{,2}\n\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`*\{,2\}", br"-e", br"\(a\)\1"], b"*\n\n{,2}\n", (0, b"2:\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\n{,2}y\n", (0, b"1:y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2}]*\`\{,3\}y", br"-e", br"\(a\)\1"], b"y\n{,3}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2}]*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\n{,2}y\n", (0, b"1:y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[x]*\`\{,2\}", br"-e", br"\(a\)\1"], b"\ny\n{,2}\nx\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[x]*\`*", br"-e", br"\(a\)\1"], b"*\n\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"\w*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"\w*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"-e", br"[[:punct:]]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"[[:punct:]]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"-e", br"[^{]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"[^{]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"-e", br"[a-z]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"[a-z]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			// Where they can take up all of that text, the readings agree and the
+			// lines it is on are selected.
+			(&[br"-nx", br"-e", br"[{,2}]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{-}2,]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[[:punct:][:digit:]]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"\S*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[^a]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			// A group around the escape, with a `\|` in it or not, leaves the branch's
+			// text as it is: what follows the group takes up the operators' text.
+			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\).*", br"-e", br"\(a\)\1"], b"y\n{,2}\n{,2}y\n", (0, b"2:{,2}\n3:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\)[{,2}]*", br"-e", br"\(a\)\1"], b"{,2}\n{,2}y\n", (0, b"1:{,2}\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\|foo\).*", br"-e", br"\(a\)\1"], b"{,2}\n{,2}y\nfoo\n", (0, b"1:{,2}\n2:{,2}y\n3:foo\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(\(x*\`\{,2\}\)\).*", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\)\{1\}.*", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\)*[{,2}]*", br"-e", br"\(a\)\1"], b"y\n{,2}\n,2}\n", (0, b"2:{,2}\n3:,2}\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(a\|x*\`\{,2\}\|foo\)[{,2}]*", br"-e", br"\(a\)\1"], b"foo\n{,2}\ny\n", (0, b"1:foo\n2:{,2}\n"), BOTH),
+			// Where the atoms before the escape take up the operators' text in order,
+			// GNU grep selects the lines that text is on: `[{,2]*}*` takes up `{,2}`,
+			// and so does `{*,*2*}*`. `}*[{,2]*`, `\{,2\}*` and `,2}*{*` do not, though
+			// they hold every character of it, in another order.
+			(&[br"-nx", br"-e", br"[{,2]*}*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\}*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"{*,*2*}*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"}*[{,2]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"\{,2\}*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br",2}*{*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), BOTH),
+			// Where the atoms after the operators cannot take up the text they leave,
+			// in order and whole, it selects none: `[{,2}]` takes one character, `[*]`
+			// and `[?]` one that is not the text, and `}*` and `2}` need a `}` and a `2}`
+			// the text does not leave. In `{0,2}` the `0` is a character `[{,2}]*` does
+			// not hold and `[{,02}]*` does.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]y", br"-e", br"\(a\)\1"], b"{,2}{y\n{,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*[*]y", br"-e", br"\(a\)\1"], b"*y\n**y\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\?[?]y", br"-e", br"\(a\)\1"], b"?y\n??y\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2}]*\`\{0,2\}y", br"-e", br"\(a\)\1"], b"y\n{0,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2}]*x\`\{,2\}y", br"-e", br"\(a\)\1"], b"{,2}y\nxy\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}}*", br"-e", br"\(a\)\1"], b"{,2}}\n,2}\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}2}", br"-e", br"\(a\)\1"], b"{,2}2}\n2}\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}{,2}", br"-e", br"\(a\)\1"], b"{,2}{,2}\n{,2}\n", (1, b""), BOTH),
+			// Where they can, whatever else the branch holds, it selects them.
+			(&[br"-nx", br"-e", br"[{,02}]*\`\{0,2\}y", br"-e", br"\(a\)\1"], b"y\n{0,2}y\n", (0, b"2:{0,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2}]\{2\}*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]*y", br"-e", br"\(a\)\1"], b"{,2}y\n{,2}{y\n", (0, b"1:{,2}y\n2:{,2}{y\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}\(.*\)", br"-e", br"\(a\)\1"], b"{,2}y\ny\n", (0, b"1:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}y\|.*", br"-e", br"\(a\)\1"], b"{,2}y\ny\n", (0, b"1:{,2}y\n2:y\n"), BOTH),
+			// A class escape, or a bracket expression that GNU grep's automaton does not
+			// follow in a UTF-8 locale, is any text there: `\s*` selects the line in
+			// C.UTF-8 and not in C, and a range that holds the characters, a collating
+			// symbol and an equivalence class select it in both. A bracket expression
+			// that holds `é` takes up the text when it holds the rest of it, and one
+			// that holds only `é` does not. `-i` reads as without it. The range up to
+			// `é` is a collating error to GNU grep in C.UTF-8, which this does not give.
+			(&[br"-nx", br"-e", br"\s*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"\s*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"-e", br"[+-~]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[[.a.]{,2}]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[[=a=]]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", b"[\xc3\xa9{,2}]*\\`\\{,2\\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", b"[\xc3\xa9]*\\`\\{,2\\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", b"[a-\xc3\xa9]*\\`\\{,2\\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nxi", br"-e", br"[{,2]*}*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nxi", br"-e", br"x*\`\{,2\}[{,2}]y", br"-e", br"\(a\)\1"], b"{,2}{y\n{,2}y\n", (1, b""), BOTH),
+			// Operators that can be several texts: `\{,2\}\{,2\}` is `{,2` and `}`
+			// no time, once or twice, and `*\{,2\}` is `*` no time, once or twice.
+			// The text reading takes up the lines of some of them, and GNU grep
+			// selects those: `[{,2]*` takes up `{,2` and not `{,2}`.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}\{,2\}", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}\{,2\}}*", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}\{,2\}[{,2]*", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (0, b"1:{,2\n"), BOTH),
+			(&[br"-nx", br"-e", br",*\`\{,2\}\{,2\}[{,2]*", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (0, b"1:{,2\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\{,2\}\)[{,2]*", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (0, b"1:{,2\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*\{,2\}[*]y", br"-e", br"\(a\)\1"], b"y\n*y\n**y\n***y\n", (0, b"2:*y\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\?\{,2\}[?]y", br"-e", br"\(a\)\1"], b"y\n?y\n??y\n", (0, b"2:?y\n"), BOTH),
+			// The searches of one pattern share a budget, and a pattern that spends
+			// it is read as S reads it, whole. Its first branch reads exactly,
+			// within the budget. The second needs 2.2 million transitions, more
+			// than all of it, so the pattern answers as S does: no line. GNU grep
+			// selects the lines 2, 5, 6, 7 and 8 of the input here, which is the
+			// known limit of the fallback.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]y\|[{,2}ab]*\`\{,2\}[ab]*a[ab]\{10\}\|\(x*\`\{,2\}\)[{,2}ab]*", br"-e", br"\(a\)\1"], b"y\n{,2}\n{,2}{y\n{,2}y\n{,2}aaaaaaaaaaa\n{,2}bbbbbbbbbbb\n{,2}abbbbbbbbbb\n{,2}ab\n", (1, b""), BOTH),
+			// The same pattern with a third branch of the shape of the first
+			// example: the second spends the budget, and the pattern answers as S
+			// and GNU grep do, no line. Read branch by branch, the third would
+			// select the line {,2}y.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]y\|[{,2}ab]*\`\{,2\}[ab]*a[ab]\{10\}\|x*\`\{,2\}y", br"-e", br"\(a\)\1"], b"{,2}y\ny\n{,2}{y\n{,2}\n", (1, b""), BOTH),
+			// An automaton that does not build spends the whole budget: here the
+			// one for `[ab]*a[ab]\{18\}y` has too many states, and the pattern is
+			// read as S reads it, which selects no line, as GNU grep does.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[ab]*a[ab]\{18\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n{,2}aaaaaaaaaaaaaaaaaaay\n{,2}baaaaaaaaaaaaaaaaaay\n", (1, b""), BOTH),
 		];
 		assert_rows("grep", rows).await;
 	}
