@@ -771,11 +771,12 @@ fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 	fallbacks: &[F],
 	reading: &PatternReading,
 	too_big: TooBig,
+	whole: bool,
 ) -> Result<(RegexMatcher, Option<Vec<String>>), String> {
 	debug_assert_eq!(patterns.len(), fallbacks.len());
 	let refused =
 		|error: &grep_regex::Error| too_big == TooBig::Refused && exceeds_size_limit(error);
-	let error = match builder.build_many(patterns) {
+	let error = match builder.build_many(&whole_records(patterns, whole)) {
 		Ok(matcher) => return Ok((matcher, None)),
 		Err(error) if refused(&error) => return Err(error.to_string()),
 		Err(error) => error,
@@ -785,7 +786,7 @@ fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 		.zip(fallbacks.iter())
 		.map(|(pattern, fallback)| {
 			let pattern = pattern.as_ref();
-			match builder.build(pattern) {
+			match builder.build(&whole_record(pattern, whole)) {
 				Ok(_) => Ok(pattern.to_owned()),
 				Err(error) if refused(&error) => Err(error.to_string()),
 				Err(_) => Ok(reading.finish(regex::escape(fallback.as_ref()))),
@@ -793,9 +794,22 @@ fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 		})
 		.collect::<Result<_, _>>()?;
 	builder
-		.build_many(&sanitized)
+		.build_many(&whole_records(&sanitized, whole))
 		.map(|matcher| (matcher, Some(sanitized)))
 		.map_err(|_| error.to_string())
+}
+
+/// `pattern`, in the `regex` crate's syntax, matched against the whole of a
+/// record: under `-z` and `-x` a record may hold newlines, which the matcher's
+/// own `-x` reads as ends of lines, so the pattern is written between anchors
+/// that hold at the ends of the record alone. `pattern` where `whole` is not set.
+fn whole_record(pattern: &str, whole: bool) -> String {
+	if whole { format!("^(?:{pattern})$") } else { pattern.to_owned() }
+}
+
+/// Each of `patterns` as [`whole_record`] writes it.
+fn whole_records<P: AsRef<str>>(patterns: &[P], whole: bool) -> Vec<String> {
+	patterns.iter().map(|pattern| whole_record(pattern.as_ref(), whole)).collect()
 }
 
 /// What [`build_default_matcher`] makes of a pattern the engine refuses as
@@ -3704,20 +3718,24 @@ fn build_matcher(
 	// UTF-8 locale the patterns hold GNU's case counterparts, which the
 	// matcher's own case folding would widen ([`PatternReading::finish`]).
 	let fold = ignore_case && !utf8;
+	// Under `-z` a record may hold newlines, and `-x` takes the whole record.
+	let whole = cli.line_regexp && cli.null_data;
 	let mut builder = RegexMatcherBuilder::new();
 	builder
 		.case_insensitive(fold && !patterns.is_empty())
 		.unicode(utf8)
 		.word(cli.word && !cli.line_regexp)
-		.whole_line(cli.line_regexp);
+		.whole_line(cli.line_regexp && !whole);
 	if cli.null_data {
-		builder.line_terminator(Some(b'\0'));
+		// `.` matches a newline inside a record, also in a pattern with an anchor
+		// (`^a.b$` on `a`, newline, `b`), which it did not without this.
+		builder.line_terminator(Some(b'\0')).dot_matches_new_line(true);
 	}
 	if mode == MatchMode::Fixed {
 		let escaped: Vec<String> =
 			texts.iter().map(|text| reading.read(regex::escape(text).into())).collect();
 		return builder
-			.build_many(&escaped)
+			.build_many(&whole_records(&escaped, whole))
 			.map(|matcher| {
 				let longest = build_longest(prints_matches, &escaped, cli, fold, utf8);
 				(rust_matcher(Some(matcher), &escaped, None, cli, utf8), longest)
@@ -3782,7 +3800,7 @@ fn build_matcher(
 				translated.iter().map(|ere| reading.read(ere.into())).collect();
 			let bounded = utf8_alpha_builder(&builder);
 			if let Ok((matcher, sanitized)) =
-				build_default_matcher(&bounded, &with_letters, &texts, &reading, TooBig::Refused)
+				build_default_matcher(&bounded, &with_letters, &texts, &reading, TooBig::Refused, whole)
 			{
 				let compiled = sanitized.as_deref().unwrap_or(&with_letters);
 				let longest = build_longest(prints_matches, compiled, cli, fold, utf8);
@@ -3793,7 +3811,7 @@ fn build_matcher(
 		let translated: Vec<String> =
 			translated.iter().map(|ere| reading.read_ascii_classes(ere.into())).collect();
 		let (matcher, sanitized) =
-			build_default_matcher(&builder, &translated, &texts, &reading, TooBig::Literal)?;
+			build_default_matcher(&builder, &translated, &texts, &reading, TooBig::Literal, whole)?;
 		let compiled = sanitized.as_deref().unwrap_or(&translated);
 		let longest = build_longest(prints_matches, compiled, cli, fold, utf8);
 		let matcher = rust_matcher(Some(matcher), compiled, backrefs, cli, utf8);
@@ -3821,7 +3839,7 @@ fn build_matcher(
 	if letters {
 		let with_letters: Vec<String> =
 			translated.iter().map(|ere| reading.read((&**ere).into())).collect();
-		if let Ok(matcher) = utf8_alpha_builder(&builder).build_many(&with_letters) {
+		if let Ok(matcher) = utf8_alpha_builder(&builder).build_many(&whole_records(&with_letters, whole)) {
 			let longest = build_longest(prints_matches, &with_letters, cli, fold, utf8);
 			let matcher = rust_matcher(Some(matcher), &with_letters, backrefs, cli, utf8);
 			return Ok((matcher, longest));
@@ -3831,7 +3849,7 @@ fn build_matcher(
 		translated.iter().map(|ere| reading.read_ascii_classes((&**ere).into())).collect();
 
 	builder
-		.build_many(&patterns)
+		.build_many(&whole_records(&patterns, whole))
 		.map(|matcher| {
 			let longest = build_longest(prints_matches, &patterns, cli, fold, utf8);
 			(rust_matcher(Some(matcher), &patterns, backrefs, cli, utf8), longest)
@@ -7954,6 +7972,105 @@ mod tests {
 				"grep {:?} on {stdin:?}: {err}",
 				args.iter().map(|arg| String::from_utf8_lossy(arg)).collect::<Vec<_>>()
 			);
+		}
+	}
+
+	/// Under `-z` a pattern with `^` or `$` is matched against each record on
+	/// its own, so the anchors hold at the ends of a record, as in GNU grep
+	/// 3.11: `a$` selects the record `a` in `a`, NUL, `b`, NUL, and `$` selects
+	/// every record. It holds for the plain search and the one with a
+	/// back-reference, for a record that has no NUL after it, and under `-c`,
+	/// `-o`, `-v`, `-x` and `-w`. An anchor does not match beside a newline
+	/// inside a record, and `-x` takes the whole record, newlines in it too:
+	/// `b$` selects no record in `a`, newline, `b`, NUL. Failure mode: the
+	/// searcher ran such a pattern over a buffer of many records, where `$`
+	/// matches only at the end of the buffer, so no record was selected; and
+	/// `-x` read a newline in a record as the end of a line. Each expectation
+	/// is GNU grep 3.11's, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn under_null_data_an_anchor_holds_at_the_ends_of_each_record() {
+		for (args, stdin, expected) in [
+			(&[&b"-zc"[..], br"a$"][..], &b"a\x00b\x00"[..], (0, &b"1\n"[..])),
+			(&[b"-zc", br"$"], b"a\x00b\x00", (0, b"2\n")),
+			(&[b"-zc", br".$"], b"ab\x00", (0, b"1\n")),
+			(&[b"-zc", br"^.$"], b"a\x00b\x00", (0, b"2\n")),
+			(&[b"-zc", br"b$"], b"a\x00b\x00", (0, b"1\n")),
+			(&[b"-zcE", br"a$"], b"a\x00b\x00", (0, b"1\n")),
+			(&[b"-zc", br"a\|b$"], b"a\x00b\x00", (0, b"2\n")),
+			(&[b"-zcE", br"a|b$"], b"a\x00b\x00", (0, b"2\n")),
+			(&[b"-zc", br"^a$"], b"a\x00ab\x00", (0, b"1\n")),
+			(&[b"-zc", br"a$"], b"a\x00", (0, b"1\n")),
+			// A record with no NUL after it.
+			(&[b"-zc", br"a$"], b"b\x00a", (0, b"1\n")),
+			(&[b"-zo", br"[0-9]$"], b"a1\x00b2", (0, b"1\x002\x00")),
+			// An anchor does not match beside a newline inside a record.
+			(&[b"-zc", br"^b"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zc", br"a$"], b"a\nb\x00", (1, b"0\n")),
+			// Printing the record, and `-o` with the offsets and numbers it gives.
+			(&[b"-z", br"[0-9]$"], b"a1\x00b2\x00", (0, b"a1\x00b2\x00")),
+			(&[b"-zo", br"[0-9]$"], b"a1\x00b2\x00", (0, b"1\x002\x00")),
+			(&[b"-zno", br"[0-9]$"], b"a1\x00b2\x00", (0, b"1:1\x002:2\x00")),
+			(&[b"-zbo", br"[0-9]$"], b"a1\x00b2\x00", (0, b"1:1\x004:2\x00")),
+			// `-v`, `-x` and `-w`.
+			(&[b"-zxo", br"a1"], b"a1\x00", (0, b"a1\x00")),
+			(&[b"-zv", br"a$"], b"a\x00b\x00", (0, b"b\x00")),
+			(&[b"-zcv", br"a$"], b"a\x00b\x00", (0, b"1\n")),
+			(&[b"-zx", br"a$"], b"a\x00ba\x00", (0, b"a\x00")),
+			(&[b"-zcx", br"a$"], b"a\x00ba\x00", (0, b"1\n")),
+			(&[b"-zw", br"a$"], b"a\x00ba\x00", (0, b"a\x00")),
+			(&[b"-zcw", br"a$"], b"a\x00ba\x00", (0, b"1\n")),
+			// `-x` takes the whole record, and an anchor or a pattern does not match a
+			// part of it beside a newline inside it.
+			(&[b"-zx", br"b$"], b"a\nb\x00", (1, b"")),
+			(&[b"-zcx", br"b$"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcx", br".$"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcx", br"a.b"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zx", br"a.b"], b"a\nb\x00", (0, b"a\nb\x00")),
+			(&[b"-zcx", br"b"], b"b\nb\x00", (1, b"0\n")),
+			(&[b"-zcxE", br"b|b.b"], b"b\nb\x00", (0, b"1\n")),
+			(&[b"-zcxE", br"b.b|b"], b"b\nb\x00", (0, b"1\n")),
+			(&[b"-zcx", br"a.*"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zcx", br".*"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zcx", br"^a"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcx", br"a\|b"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcx", br"a"], b"a\x00b\x00", (0, b"1\n")),
+			(&[b"-zcvx", br"b$"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zox", br"a.b"], b"a\nb\x00", (0, b"a\nb\x00")),
+			(&[b"-zcx", br"\(a\)"], b"a\na\x00", (1, b"0\n")),
+			(&[b"-zcx", br"\(a\)\n\1"], b"a\na\x00", (1, b"0\n")),
+			(&[b"-zcw", br"b"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zcw", br"a$"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcxi", br"B$"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcxF", br"b"], b"a\nb\x00", (1, b"0\n")),
+			(&[b"-zcxF", br"a"], b"a\x00", (0, b"1\n")),
+			(&[b"-zcx", b"b$\n\\(a\\).\\1"], b"a\nb\x00", (1, b"0\n")),
+			// `.` matches a newline inside a record where the pattern has an anchor too.
+			(&[b"-zc", br"^a.b$"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zcE", br"^a.b$"], b"a\nb\x00", (0, b"1\n")),
+			(&[b"-zo", br"^a.b$"], b"a\nb\x00", (0, b"a\nb\x00")),
+			// A pattern with a back-reference, alone and beside one without.
+			(&[b"-zc", br"\(a\)\1$"], b"aa\x00aab\x00", (0, b"1\n")),
+			(&[b"-zc", br"^\(a\)\1"], b"aa\x00baa\x00", (0, b"1\n")),
+			(&[b"-zo", br"\(a\)\1$"], b"aa\x00", (0, b"aa\x00")),
+			(&[b"-zcE", br"(a)\1$"], b"aa\x00", (0, b"1\n")),
+			(&[b"-zc", b"b$\n\\(a\\)\\1"], b"aa\x00b\x00c\x00", (0, b"2\n")),
+			(&[b"-zcv", br"\(a\)\1$"], b"aa\x00ab\x00", (0, b"1\n")),
+			(&[b"-zcx", br"\(a\)\1"], b"aa\x00aab\x00", (0, b"1\n")),
+			(&[b"-zcw", br"\(a\)\1$"], b"aa\x00baa\x00", (0, b"1\n")),
+			(&[b"-zc", br"\(a\)\1$"], b"baa", (0, b"1\n")),
+			(&[b"-zo", br"\(a\)\1$"], b"aa\x00baa", (0, b"aa\x00aa\x00")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
 		}
 	}
 
