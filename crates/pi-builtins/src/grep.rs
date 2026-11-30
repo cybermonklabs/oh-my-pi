@@ -3630,10 +3630,55 @@ fn build_matcher(
 	)
 	.with_terminator(if cli.null_data { b'\0' } else { b'\n' });
 	let texts: Vec<String> = patterns.iter().map(|pattern| reading.text(pattern)).collect();
+	// In a UTF-8 locale that collates (not C.UTF-8, whose order is by code
+	// point) GNU grep gives a bracket expression with a range to the C
+	// library's regex, which reads the range by the locale's collation
+	// sequence: `[]-A]` holds `]` and the letters before `A` in en_US.UTF-8
+	// though `]` follows `A` by code point, and `[A-a]` is refused there.
+	// Where the locale can be asked, each range of ASCII ends is written as
+	// the ASCII characters that the C library holds in it, or refused as it
+	// refuses it ([`bre::ranges_by_library`]); a range with another end is
+	// read as it was.
+	let collating_utf8 = !byte_locale
+		&& utf8
+		&& !codepoint
+		&& matches!(mode, MatchMode::Default | MatchMode::Extended)
+		&& texts.iter().any(|text| text.contains('[') && text.contains('-'));
+	let asked = if collating_utf8 { crate::locale::ByteLocale::ask(host) } else { None };
+	let ranged: Vec<std::borrow::Cow<'_, str>> = match &asked {
+		Some(locale) => {
+			use crate::locale::ListedBytes;
+			let mut ask = |bracket: &str| match locale.list_bytes(
+				bracket.as_bytes(),
+				ignore_case,
+				reading.terminator,
+			) {
+				ListedBytes::Bytes(held) => bre::RangeAnswer::Members(
+					(1..0x80u8).filter(|&byte| held[usize::from(byte)]).map(char::from).collect(),
+				),
+				ListedBytes::InvalidRange => bre::RangeAnswer::Refused,
+				ListedBytes::Unread => bre::RangeAnswer::Unread,
+			};
+			texts
+				.iter()
+				.map(|text| bre::ranges_by_library(text, ignore_case, turkic, &mut ask))
+				.collect::<Result<_, _>>()
+				.map_err(|e: bre::BreError| e.message().to_owned())?
+		},
+		None => texts.iter().map(|text| text.as_str().into()).collect(),
+	};
 	// Under `-i` a range with an end outside ASCII is left to the engine, as S
 	// reads it, where GNU orders by a collation table; a byte outside UTF-8 in
-	// a UTF-8 locale is still refused, as GNU refuses it.
-	let as_written = |c: char| !codepoint && !c.is_ascii() && reading.byte(c).is_none();
+	// a UTF-8 locale is still refused, as GNU refuses it. So is a range that
+	// starts at one of ``[ \ ] ^ _ ` `` and ends at a lower-case letter
+	// (`[\-a]`), which runs backwards once upper-cased by code point but not by
+	// a collation table, which sorts punctuation before letters: that is the
+	// reading where the C library cannot be asked, as a range of ASCII ends is
+	// otherwise written as its members above.
+	let as_written = |c: char| {
+		!codepoint
+			&& (matches!(c, '[' | '\\' | ']' | '^' | '_' | '`') || (!c.is_ascii() && reading.byte(c).is_none()))
+	};
 	// What GNU grep refuses in the brackets of a pattern (`-E` where `extended`).
 	// A byte locale read through its C library refuses a range where the
 	// library does, which orders it by the locale's collation and, under `-i`,
@@ -3647,7 +3692,12 @@ fn build_matcher(
 		_ => None,
 	};
 	let check_ranges = |text: &str, extended: bool| -> Result<(), bre::BreError> {
-		bre::check_brackets(text, ignore_case && library.is_none(), as_written)?;
+		bre::check_brackets(
+			text,
+			ignore_case && library.is_none(),
+			codepoint && library.is_none(),
+			as_written,
+		)?;
 		match library {
 			Some(locale) if has_backreference(text) => {
 				let bytes: Vec<u8> =
@@ -3713,9 +3763,22 @@ fn build_matcher(
 			},
 			reading => reading,
 		};
-	// Under `-i` an escaped lower-case letter with no meaning matches no text
-	// in any pattern of a list that holds a back-reference, as GNU reads it.
-	let stray = bre::grep_stray_letter(&texts, ignore_case);
+	// Under `-i` an escaped character with no meaning and a different upper
+	// case in the locale matches no text in any pattern of a list that holds a
+	// back-reference, as GNU reads it. In a byte locale that is a letter the
+	// C library upper-cases (`\d`, and a byte such as 0xE4 in de_DE.ISO-8859-1);
+	// in the C locale and a UTF-8 one it is an ASCII lower-case letter, and a
+	// non-ASCII one (`\é`) is itself, as GNU matches it.
+	let cased = |c: char| match &reading.bytes {
+		Some(ByteReading::Locale(locale)) => {
+			u8::try_from(u32::from(c)).is_ok_and(|byte| locale.upper[usize::from(byte)] != byte)
+		},
+		Some(ByteReading::Cases(table)) => {
+			u8::try_from(u32::from(c)).is_ok_and(|byte| table[usize::from(byte)] != byte)
+		},
+		None => c.is_ascii_lowercase(),
+	};
+	let stray = bre::grep_stray_letter(&texts, ignore_case, &cased);
 	if mode == MatchMode::Default {
 		// BRE is a distinct dialect, not ERE with different escaping: `\+` is
 		// the operator and a bare `+` is a literal. Translating through the
@@ -3724,7 +3787,7 @@ fn build_matcher(
 		//
 		// The ORIGINAL patterns are handed to the fallback: a literal match of
 		// a pattern the engine refuses has to be the user's own text.
-		let translated: Vec<String> = texts
+		let translated: Vec<String> = ranged
 			.iter()
 			.map(|text| {
 				check_ranges(text, false)?;
@@ -3777,15 +3840,17 @@ fn build_matcher(
 	// bracket expression GNU refuses is refused first. A backslash in a bracket
 	// expression is an ordinary member for GNU grep, as the translation of a
 	// BRE reads it. In a byte locale, whose C library gives the bytes of each
-	// range ([`ByteReader`]), the translation keeps it one; elsewhere the
-	// engine's escape stays, as the engine refuses a range such as `[i-\xdd]`
-	// that GNU folds under `-i` or orders by collation.
+	// range ([`ByteReader`]), the translation keeps it one. In the C locale and
+	// a UTF-8 one it does too, but for a bracket expression with a range that
+	// has a backslash for an end (`[i-\xdd]`): there the engine's escape stays,
+	// as the engine refuses a range that GNU folds under `-i` or orders by
+	// collation, where the doubled backslash would answer worse than it does.
 	let backslash = if matches!(reading.bytes, Some(ByteReading::Locale(_))) {
 		bre::BracketBackslash::Member
 	} else {
-		bre::BracketBackslash::Escape
+		bre::BracketBackslash::MemberUnlessRange
 	};
-	let translated = texts
+	let translated = ranged
 		.iter()
 		.map(|text| {
 			check_ranges(text, true)?;
@@ -7603,6 +7668,11 @@ mod tests {
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	const REFUSED: u8 = u8::MAX;
 
+	/// The output of a row of [`differing_outputs`] that GNU grep refuses, with
+	/// exit 2 and no output.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	const REFUSES: &[u8] = b"\0refused";
+
 	/// Runs `grep` with each row's flags and pattern on its line, in its locale
 	/// (`LC_ALL`, with the process's `LOCPATH`), and names the rows whose count
 	/// differs from the row's. A locale the system cannot load, or that has not
@@ -7659,15 +7729,23 @@ mod tests {
 		differ
 	}
 
-	/// [`differing_rows`] for the whole output of a row, in the C locale and
-	/// C.UTF-8 as well: names the rows whose output differs from the row's.
+	/// [`differing_rows`] for the whole output of a row, in the C locale,
+	/// C.UTF-8 and the UTF-8 locales that order by collation (en_US.UTF-8,
+	/// tr_TR.UTF-8) as well: names the rows whose output differs from the row's.
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	async fn differing_outputs(rows: &[(&str, &str, &[u8], &[u8], &[u8])]) -> Vec<String> {
 		use std::os::unix::ffi::OsStrExt as _;
 
 		let locpath = std::env::var("LOCPATH").ok();
 		let mut differ = Vec::new();
-		for locale in ["C", "C.UTF-8", "de_DE.ISO-8859-1", "tr_TR.ISO-8859-9"] {
+		for locale in [
+			"C",
+			"C.UTF-8",
+			"en_US.UTF-8",
+			"tr_TR.UTF-8",
+			"de_DE.ISO-8859-1",
+			"tr_TR.ISO-8859-9",
+		] {
 			let mut vars = vec![("LC_ALL", locale)];
 			if let Some(locpath) = &locpath {
 				vars.push(("LOCPATH", locpath.as_str()));
@@ -7686,7 +7764,12 @@ mod tests {
 			for (_, flags, pattern, input, expected) in rows.iter().filter(|row| row.0 == locale) {
 				let argv = [OsStr::new("grep"), OsStr::new(flags), OsStr::from_bytes(pattern)];
 				let (code, out, _) = crate::host::run_extra_bytes(&argv, input, Path::new("/"), &vars).await;
-				if (code, out.as_slice()) != (i32::from(expected.is_empty()), *expected) {
+				let want = if *expected == REFUSES {
+					(2, &b""[..])
+				} else {
+					(i32::from(expected.is_empty()), *expected)
+				};
+				if (code, out.as_slice()) != want {
 					differ.push(format!(
 						"LC_ALL={locale} grep {flags} {} on {}: expected {}, got {}",
 						pattern.escape_ascii(),
@@ -8222,6 +8305,412 @@ mod tests {
 			(DE, "-i", b"\\d\nx", b"d\n", b"d\n"),
 			(TR, "-s", b"\\d\n\\(a\\)\\1", b"d\n", b"d\n"),
 			(TR, "-i", b"\\d\nx", b"d\n", b"d\n"),
+		];
+		let differ = differing_outputs(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// In the C locale and a UTF-8 one, GNU grep 3.11 reads a backslash in an
+	/// ERE's bracket expression as a member, as it does in a BRE, unless a range
+	/// has a backslash for an end: `[\D]` holds `\` and `D`, so `printf 'A\n' |
+	/// grep -E '[\D]'` prints nothing, and `[\.a]` holds `\`, `.` and `a`, so
+	/// `printf '\\\n' | grep -E '[\.a]'` prints the line. Regressed: the engine
+	/// read `\D` as a class and `\.` as a dot, so the first printed `A` and the
+	/// second printed nothing. Each row is the output of GNU grep 3.11 in the
+	/// locale, which runs where the system loads it, and a test host takes the
+	/// process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_ere_bracket_reads_a_backslash_as_a_member_unless_a_range_ends_on_it() {
+		const C: &str = "C";
+		const C_UTF8: &str = "C.UTF-8";
+		const EN: &str = "en_US.UTF-8";
+		let rows: [(&str, &str, &[u8], &[u8], &[u8]); 29] = [
+			// Red before this commit: a backslash the engine read as an escape.
+			(C, "-Es", b"[\\D]", b"A\n", b""),
+			(C, "-Es", b"[\\D]", b".\n", b""),
+			(C, "-Es", b"[\\D]", b"\xe4\n", b""),
+			(C, "-Ei", b"[\\D]", b"A\n", b""),
+			(C, "-Ei", b"[\\D]", b".\n", b""),
+			(C, "-Ei", b"[\\D]", b"\xe4\n", b""),
+			(C, "-Es", b"[\\.a]", b"\\\n", b"\\\n"),
+			(C, "-Ei", b"[\\.a]", b"\\\n", b"\\\n"),
+			(C_UTF8, "-Es", b"[\\D]", b"A\n", b""),
+			(C_UTF8, "-Es", b"[\\D]", b".\n", b""),
+			(C_UTF8, "-Ei", b"[\\D]", b"A\n", b""),
+			(C_UTF8, "-Ei", b"[\\D]", b".\n", b""),
+			(C_UTF8, "-Es", b"[\\.a]", b"\\\n", b"\\\n"),
+			(C_UTF8, "-Ei", b"[\\.a]", b"\\\n", b"\\\n"),
+			(EN, "-Es", b"[\\D]", b"A\n", b""),
+			(EN, "-Es", b"[\\D]", b".\n", b""),
+			(EN, "-Ei", b"[\\D]", b"A\n", b""),
+			(EN, "-Ei", b"[\\D]", b".\n", b""),
+			(EN, "-Es", b"[\\.a]", b"\\\n", b"\\\n"),
+			(EN, "-Ei", b"[\\.a]", b"\\\n", b"\\\n"),
+			// Kept: the commit before this one counts these as GNU grep does.
+			(C, "-s", b"[\\.a]", b"$\n", b""),
+			(C, "-i", b"[\\.a]", b"0\n", b""),
+			(C, "-Es", b"[\\.a]", b"5\n", b""),
+			(C_UTF8, "-s", b"[\\.a]", b"'\n", b""),
+			(C_UTF8, "-i", b"[\\D]", b"-\n", b""),
+			(C_UTF8, "-Es", b"[\\.a]", b"d\n", b""),
+			(EN, "-s", b"[\\.a]", b"$\n", b""),
+			(EN, "-i", b"[\\.a]", b"j\n", b""),
+			(EN, "-Es", b"[\\.a]", b"*\n", b""),
+		];
+		let differ = differing_outputs(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// Under `-i`, GNU grep 3.11 answers a bracket expression with a range that
+	/// starts at `[`, `\`, `]`, `^`, `_` or a backquote in the UTF-8 locales
+	/// that order by collation (en_US.UTF-8, tr_TR.UTF-8): `printf 'A\n' |
+	/// grep -i '[_-z]'` prints the line and `printf '.\n' | grep -i '[_-z]'`
+	/// prints nothing. `[\-a]`, `[a\-z]`, `[]-A]`, `[\^-a]` and `[a^-z]` are
+	/// answered too, in a BRE and an ERE: `printf 'A\n' | grep -i '[]-A]'` and
+	/// `printf '^\n' | grep -i '[\^-a]'` print the line. Regressed: the range
+	/// ran backwards once upper-cased by code point, so each was refused with
+	/// "Invalid range end", exit 2 and no output. Each row is the output of
+	/// GNU grep 3.11 in the locale, which runs where the system loads it, and
+	/// a test host takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_range_from_punctuation_is_answered_under_i_in_a_collating_utf8_locale() {
+		const EN: &str = "en_US.UTF-8";
+		const TR_UTF8: &str = "tr_TR.UTF-8";
+		let rows: [(&str, &str, &[u8], &[u8], &[u8]); 52] = [
+			// Red before this commit: a range the engine refused.
+			(EN, "-i", b"[[-a]", b".\n", b""),
+			(EN, "-i", b"[\\-9]", b"A\n", b""),
+			(EN, "-Ei", b"[\\-9]", b"A\n", b""),
+			(EN, "-Ei", b"[\\-9]", b".\n", b""),
+			(TR_UTF8, "-i", b"[\\-9]", b"A\n", b""),
+			(EN, "-i", b"[\\-a]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[\\-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[\\-a]", b".\n", b""),
+			(TR_UTF8, "-Ei", b"[\\-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[\\-z]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[\\-z]", b".\n", b""),
+			(TR_UTF8, "-i", b"[\\-z]", b"A\n", b"A\n"),
+			(EN, "-i", b"[\\\\-a]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[\\\\-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[\\\\-a]", b".\n", b""),
+			(TR_UTF8, "-Ei", b"[\\\\-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[_-a]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[_-a]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[_-a]", b".\n", b""),
+			(TR_UTF8, "-i", b"[_-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[_-z]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[_-z]", b"A\n", b"A\n"),
+			(EN, "-i", b"[_-z]", b".\n", b""),
+			(TR_UTF8, "-Ei", b"[_-z]", b"A\n", b"A\n"),
+			(EN, "-i", b"[`-a]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[`-a]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[`-a]", b".\n", b""),
+			(TR_UTF8, "-i", b"[`-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[a\\-z]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[a\\-z]", b"A\n", b"A\n"),
+			(EN, "-i", b"[a\\-z]", b".\n", b""),
+			(TR_UTF8, "-Ei", b"[a\\-z]", b"A\n", b"A\n"),
+			(EN, "-i", b"[]-A]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[]-A]", b".\n", b""),
+			(TR_UTF8, "-i", b"[]-A]", b"A\n", b"A\n"),
+			(TR_UTF8, "-Ei", b"[]-A]", b".\n", b""),
+			(EN, "-i", b"[\\^-a]", b"^\n", b"^\n"),
+			(EN, "-Ei", b"[\\^-a]", b"A\n", b"A\n"),
+			(TR_UTF8, "-i", b"[\\^-a]", b"^\n", b"^\n"),
+			(TR_UTF8, "-Ei", b"[\\^-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[a^-z]", b"^\n", b"^\n"),
+			(EN, "-Ei", b"[a^-z]", b".\n", b""),
+			(TR_UTF8, "-i", b"[a^-z]", b"^\n", b"^\n"),
+			(TR_UTF8, "-Ei", b"[a^-z]", b".\n", b""),
+			// Kept: without `-i` the commit before this one answers as GNU grep does.
+			(EN, "-Es", b"[\\-z]", b"M\n", b""),
+			(EN, "-s", b"[\\\\-a]", b"k\n", b""),
+			(EN, "-s", b"[a\\-z]", b"R\n", b""),
+			(EN, "-Es", b"[_-z]", b"i\n", b"i\n"),
+			(TR_UTF8, "-Es", b"[\\-z]", b"%\n", b""),
+			(TR_UTF8, "-s", b"[\\-z]", b"/\n", b""),
+			(TR_UTF8, "-s", b"[_-a]", b"w\n", b""),
+			(TR_UTF8, "-Es", b"[`-a]", b"D\n", b""),
+		];
+		let differ = differing_outputs(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// In a UTF-8 locale that collates (en_US.UTF-8, tr_TR.UTF-8) GNU grep 3.11
+	/// gives a bracket expression with a range to the C library's regex, which
+	/// reads the range by the locale's collation sequence: `]-A` holds `]`, the
+	/// digits and the letters up to `A`, though `]` follows `A` by code point
+	/// (`printf '5\n' | grep -s '[]-A]'` prints the line); `a-A` is a range, and
+	/// `A-a` ends before it starts (`printf '5\n' | grep -s '[A-a]'` exits 2).
+	/// The same holds in an ERE, and under `-i` (`printf 'z\n' | grep -i
+	/// '[A-a]'` prints nothing). Regressed: the engine read a range by code
+	/// point (`]-A` is no range: the translation held nothing, or the engine
+	/// refused it), so each row answered as the engine did, and a bracket that
+	/// GNU grep refuses was not refused. Each row is the output of GNU grep 3.11
+	/// in the locale (`REFUSES` its refusal), which runs where the system loads
+	/// it, and a test host takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_ascii_range_is_read_by_the_c_librarys_collation_in_a_collating_utf8_locale() {
+		const EN: &str = "en_US.UTF-8";
+		const TR_UTF8: &str = "tr_TR.UTF-8";
+		let rows: [(&str, &str, &[u8], &[u8], &[u8]); 106] = [
+			// Red before this commit: a range the engine read by code point.
+			(EN, "-Es", b"[]-0]", b"0\n", b"0\n"),
+			(EN, "-Es", b"[]-9]", b"5\n", b"5\n"),
+			(EN, "-Es", b"[]-A]", b"5\n", b"5\n"),
+			(EN, "-Es", b"[]-M]", b"5\n", b"5\n"),
+			(EN, "-Es", b"[]-{]", b"a\n", b""),
+			(EN, "-Es", b"[:-0]", b"0\n", b"0\n"),
+			(EN, "-Es", b"[;-9]", b"5\n", b"5\n"),
+			(EN, "-Es", b"[{-A]", b"5\n", b"5\n"),
+			(EN, "-Es", b"[~-m]", b"5\n", b"5\n"),
+			(EN, "-Es", b"[|-a]", b"5\n", b"5\n"),
+			(EN, "-Es", b"[@-0]", b"0\n", b"0\n"),
+			(EN, "-Es", b"[<-9]", b"5\n", b"5\n"),
+			(EN, "-Es", b"[A-a]", b"5\n", REFUSES),
+			(EN, "-Es", b"[a-A]", b"A\n", b"A\n"),
+			(EN, "-Es", b"[m-a]", b"5\n", REFUSES),
+			(EN, "-Es", b"[0-a]", b"A\n", b""),
+			(EN, "-i", b"[]-0]", b"0\n", b"0\n"),
+			(EN, "-i", b"[]-9]", b"5\n", b"5\n"),
+			(EN, "-i", b"[]-A]", b"5\n", b"5\n"),
+			(EN, "-i", b"[]-M]", b"5\n", b"5\n"),
+			(EN, "-i", b"[]-{]", b"A\n", b""),
+			(EN, "-i", b"[:-0]", b"0\n", b"0\n"),
+			(EN, "-i", b"[;-9]", b"5\n", b"5\n"),
+			(EN, "-i", b"[{-A]", b"5\n", b"5\n"),
+			(EN, "-i", b"[~-m]", b"5\n", b"5\n"),
+			(EN, "-i", b"[|-a]", b"5\n", b"5\n"),
+			(EN, "-i", b"[@-0]", b"0\n", b"0\n"),
+			(EN, "-i", b"[<-9]", b"5\n", b"5\n"),
+			(EN, "-i", b"[A-a]", b"z\n", b""),
+			(EN, "-i", b"[a-A]", b"A\n", b"A\n"),
+			(EN, "-i", b"[0-a]", b"z\n", b""),
+			(EN, "-i", b"[a-Z]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[]-0]", b"0\n", b"0\n"),
+			(EN, "-Ei", b"[]-9]", b"5\n", b"5\n"),
+			(EN, "-Ei", b"[]-A]", b"5\n", b"5\n"),
+			(EN, "-Ei", b"[]-M]", b"5\n", b"5\n"),
+			(EN, "-Ei", b"[]-{]", b"A\n", b""),
+			(EN, "-Ei", b"[:-0]", b"0\n", b"0\n"),
+			(EN, "-Ei", b"[;-9]", b"5\n", b"5\n"),
+			(EN, "-Ei", b"[{-A]", b"5\n", b"5\n"),
+			(EN, "-Ei", b"[~-m]", b"5\n", b"5\n"),
+			(EN, "-Ei", b"[|-a]", b"5\n", b"5\n"),
+			(EN, "-Ei", b"[@-0]", b"0\n", b"0\n"),
+			(EN, "-Ei", b"[<-9]", b"5\n", b"5\n"),
+			(EN, "-Ei", b"[A-a]", b"z\n", b""),
+			(EN, "-Ei", b"[a-A]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[0-a]", b"z\n", b""),
+			(EN, "-Ei", b"[a-Z]", b"A\n", b"A\n"),
+			(EN, "-s", b"[]-0]", b"0\n", b"0\n"),
+			(EN, "-s", b"[]-9]", b"5\n", b"5\n"),
+			(EN, "-s", b"[]-A]", b"5\n", b"5\n"),
+			(EN, "-s", b"[]-M]", b"5\n", b"5\n"),
+			(EN, "-s", b"[]-{]", b"a\n", b""),
+			(EN, "-s", b"[:-0]", b"0\n", b"0\n"),
+			(EN, "-s", b"[;-9]", b"5\n", b"5\n"),
+			(EN, "-s", b"[{-A]", b"5\n", b"5\n"),
+			(EN, "-s", b"[~-m]", b"5\n", b"5\n"),
+			(EN, "-s", b"[|-a]", b"5\n", b"5\n"),
+			(EN, "-s", b"[@-0]", b"0\n", b"0\n"),
+			(EN, "-s", b"[<-9]", b"5\n", b"5\n"),
+			(EN, "-s", b"[A-a]", b"5\n", REFUSES),
+			(EN, "-s", b"[a-A]", b"A\n", b"A\n"),
+			(EN, "-s", b"[m-a]", b"5\n", REFUSES),
+			(EN, "-s", b"[0-a]", b"A\n", b""),
+			(TR_UTF8, "-Es", b"[]-0]", b"0\n", b"0\n"),
+			(TR_UTF8, "-Es", b"[]-9]", b"5\n", b"5\n"),
+			(TR_UTF8, "-Es", b"[]-A]", b"5\n", b"5\n"),
+			(TR_UTF8, "-Es", b"[A-a]", b"5\n", REFUSES),
+			(TR_UTF8, "-Es", b"[a-A]", b"A\n", b"A\n"),
+			(TR_UTF8, "-Es", b"[0-a]", b"A\n", b""),
+			(TR_UTF8, "-i", b"[]-0]", b"0\n", b"0\n"),
+			(TR_UTF8, "-i", b"[]-9]", b"5\n", b"5\n"),
+			(TR_UTF8, "-i", b"[]-A]", b"5\n", b"5\n"),
+			(TR_UTF8, "-i", b"[A-a]", b"z\n", b""),
+			(TR_UTF8, "-i", b"[a-A]", b"A\n", b"A\n"),
+			(TR_UTF8, "-i", b"[0-a]", b"z\n", b""),
+			(TR_UTF8, "-Ei", b"[]-0]", b"0\n", b"0\n"),
+			(TR_UTF8, "-Ei", b"[]-9]", b"5\n", b"5\n"),
+			(TR_UTF8, "-Ei", b"[]-A]", b"5\n", b"5\n"),
+			(TR_UTF8, "-Ei", b"[A-a]", b"z\n", b""),
+			(TR_UTF8, "-Ei", b"[a-A]", b"A\n", b"A\n"),
+			(TR_UTF8, "-Ei", b"[0-a]", b"z\n", b""),
+			(TR_UTF8, "-s", b"[]-0]", b"0\n", b"0\n"),
+			(TR_UTF8, "-s", b"[]-9]", b"5\n", b"5\n"),
+			(TR_UTF8, "-s", b"[]-A]", b"5\n", b"5\n"),
+			(TR_UTF8, "-s", b"[A-a]", b"5\n", REFUSES),
+			(TR_UTF8, "-s", b"[a-A]", b"A\n", b"A\n"),
+			(TR_UTF8, "-s", b"[0-a]", b"A\n", b""),
+			// Kept: a range both orders agree on, and a refusal that was already one.
+			(EN, "-Es", b"[a-z]", b"a\n", b"a\n"),
+			(EN, "-Es", b"[0-9]", b"0\n", b"0\n"),
+			(EN, "-i", b"[]-A]", b"z\n", b""),
+			(EN, "-i", b"[a-z]", b"A\n", b"A\n"),
+			(EN, "-i", b"[0-9]", b"0\n", b"0\n"),
+			(EN, "-i", b"[m-a]", b"5\n", REFUSES),
+			(EN, "-Ei", b"[a-z]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[0-9]", b"0\n", b"0\n"),
+			(EN, "-Ei", b"[m-a]", b"5\n", REFUSES),
+			(EN, "-s", b"[a-z]", b"a\n", b"a\n"),
+			(EN, "-s", b"[0-9]", b"0\n", b"0\n"),
+			(EN, "-s", b"[:-0]", b"5\n", b""),
+			(TR_UTF8, "-Es", b"[a-z]", b"a\n", b"a\n"),
+			(TR_UTF8, "-i", b"[a-z]", b"A\n", b"A\n"),
+			(TR_UTF8, "-i", b"[m-a]", b"5\n", REFUSES),
+			(TR_UTF8, "-Ei", b"[a-z]", b"A\n", b"A\n"),
+			(TR_UTF8, "-Ei", b"[m-a]", b"5\n", REFUSES),
+			(TR_UTF8, "-s", b"[a-z]", b"a\n", b"a\n"),
+		];
+		let differ = differing_outputs(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// In the C locale and in C.UTF-8, which order by code point, GNU grep 3.11
+	/// refuses a bracket expression with a range that ends before it starts
+	/// by code point, in a BRE and an ERE, with and without `-i`: `printf 'a\n'
+	/// | grep -s '[z-a]'` is an error (exit 2, "Invalid range end"), and so are
+	/// `[]-A]`, `[~-!]`, `[a-A]` and `[\-[]` (`\` follows `[`). Regressed: a
+	/// BRE with such a range was searched and matched nothing (exit 1), and an
+	/// ERE with it was refused only where the engine refused it, so `[\-[]`
+	/// held `-` and `[`. Each row is the output of GNU grep 3.11 in the locale
+	/// (`REFUSES` its refusal), which runs where the system loads it, and a
+	/// test host takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_range_backwards_by_code_point_is_refused_where_the_locale_orders_by_it() {
+		const C: &str = "C";
+		const C_UTF8: &str = "C.UTF-8";
+		let rows: [(&str, &str, &[u8], &[u8], &[u8]); 39] = [
+			// Red before this commit: the forms without `-i`, which the engine did
+			// not refuse (a BRE) or refused as it refuses; the `-i` forms were
+			// refused already.
+			(C, "-s", b"[z-a]", b"a\n", REFUSES),
+			(C, "-Es", b"[z-a]", b"a\n", REFUSES),
+			(C, "-i", b"[z-a]", b"a\n", REFUSES),
+			(C, "-Ei", b"[z-a]", b"a\n", REFUSES),
+			(C, "-s", b"[]-A]", b"a\n", REFUSES),
+			(C, "-Es", b"[]-A]", b"a\n", REFUSES),
+			(C, "-i", b"[]-A]", b"a\n", REFUSES),
+			(C, "-Ei", b"[]-A]", b"a\n", REFUSES),
+			(C, "-s", b"[~-!]", b"a\n", REFUSES),
+			(C, "-Es", b"[~-!]", b"a\n", REFUSES),
+			(C, "-i", b"[~-!]", b"a\n", REFUSES),
+			(C, "-Ei", b"[~-!]", b"a\n", REFUSES),
+			(C, "-s", b"[a-A]", b"a\n", REFUSES),
+			(C, "-Es", b"[a-A]", b"a\n", REFUSES),
+			(C, "-s", b"[\\-[]", b"[\n", REFUSES),
+			(C, "-Es", b"[\\-[]", b"[\n", REFUSES),
+			(C, "-i", b"[\\-[]", b"[\n", REFUSES),
+			(C, "-Ei", b"[\\-[]", b"[\n", REFUSES),
+			(C_UTF8, "-s", b"[z-a]", b"a\n", REFUSES),
+			(C_UTF8, "-Es", b"[z-a]", b"a\n", REFUSES),
+			(C_UTF8, "-i", b"[z-a]", b"a\n", REFUSES),
+			(C_UTF8, "-Ei", b"[z-a]", b"a\n", REFUSES),
+			(C_UTF8, "-s", b"[]-A]", b"a\n", REFUSES),
+			(C_UTF8, "-Es", b"[]-A]", b"a\n", REFUSES),
+			(C_UTF8, "-i", b"[]-A]", b"a\n", REFUSES),
+			(C_UTF8, "-Ei", b"[]-A]", b"a\n", REFUSES),
+			(C_UTF8, "-s", b"[\\-[]", b"[\n", REFUSES),
+			(C_UTF8, "-Es", b"[\\-[]", b"[\n", REFUSES),
+			(C_UTF8, "-i", b"[\\-[]", b"[\n", REFUSES),
+			(C_UTF8, "-Ei", b"[\\-[]", b"[\n", REFUSES),
+			// Kept: a range that runs forwards, and a lone end.
+			(C, "-s", b"[a-z]", b"m\n", b"m\n"),
+			(C, "-Es", b"[A-Z]", b"M\n", b"M\n"),
+			(C, "-i", b"[a-z]", b"M\n", b"M\n"),
+			(C, "-Ei", b"[0-9]", b"5\n", b"5\n"),
+			(C, "-s", b"[a-a]", b"a\n", b"a\n"),
+			(C_UTF8, "-s", b"[a-z]", b"m\n", b"m\n"),
+			(C_UTF8, "-Es", b"[A-Z]", b"M\n", b"M\n"),
+			(C_UTF8, "-i", b"[a-z]", b"M\n", b"M\n"),
+			(C_UTF8, "-Ei", b"[0-9]", b"5\n", b"5\n"),
+		];
+		let differ = differing_outputs(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// Under `-i`, in a list of patterns that holds a back-reference, GNU grep
+	/// 3.11 matches no text with an escaped byte that the byte locale's C library
+	/// upper-cases: `printf '\xe4\xe4\n' | grep -i '\(\xe4\)\1'` prints nothing
+	/// in de_DE.ISO-8859-1 and tr_TR.ISO-8859-9 (`ä`), and on `\xc4\xc4` too,
+	/// and so does `\xfd` (`ý`, and `ı` in Turkish). A byte that has no upper
+	/// case (`\xdf`, `\xff`) and an upper-case one (`\xc4`) are themselves, and
+	/// so is every byte without `-i`. In a UTF-8 locale a non-ASCII letter is
+	/// itself too: `printf 'éé\n' | grep -i '\(\é\)\1'` prints the line in
+	/// en_US.UTF-8, and on `ÉÉ`. Regressed: the escape read as the byte for
+	/// every byte above 0x7F, so the first printed `ää`. Each row is the output
+	/// of GNU grep 3.11 in the locale, which runs where the system loads it,
+	/// and a test host takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_upper_cased_byte_escape_matches_nothing_under_i_with_a_back_reference() {
+		const C_UTF8: &str = "C.UTF-8";
+		const EN: &str = "en_US.UTF-8";
+		const TR_UTF8: &str = "tr_TR.UTF-8";
+		const DE: &str = "de_DE.ISO-8859-1";
+		const TR: &str = "tr_TR.ISO-8859-9";
+		let rows: [(&str, &str, &[u8], &[u8], &[u8]); 54] = [
+			// Red before this commit: a byte the locale upper-cases, read as itself.
+			(DE, "-i", b"\\(\\\xe4\\)\\1", b"\xe4\xe4\n", b""),
+			(DE, "-Ei", b"(\\\xe4)\\1", b"\xe4\xe4\n", b""),
+			(DE, "-i", b"\\(\\\xe4\\)\\1", b"\xc4\xc4\n", b""),
+			(DE, "-i", b"\\(\\\xe9\\)\\1", b"\xe9\xe9\n", b""),
+			(DE, "-Ei", b"(\\\xe9)\\1", b"\xe9\xe9\n", b""),
+			(DE, "-i", b"\\(\\\xfc\\)\\1", b"\xfc\xfc\n", b""),
+			(DE, "-i", b"\\(\\\xfd\\)\\1", b"\xfd\xfd\n", b""),
+			(DE, "-Ei", b"(\\\xfd)\\1", b"\xfd\xfd\n", b""),
+			(TR, "-i", b"\\(\\\xe4\\)\\1", b"\xe4\xe4\n", b""),
+			(TR, "-Ei", b"(\\\xe4)\\1", b"\xe4\xe4\n", b""),
+			(TR, "-i", b"\\(\\\xe4\\)\\1", b"\xc4\xc4\n", b""),
+			(TR, "-i", b"\\(\\\xe9\\)\\1", b"\xe9\xe9\n", b""),
+			(TR, "-Ei", b"(\\\xe9)\\1", b"\xe9\xe9\n", b""),
+			(TR, "-i", b"\\(\\\xfc\\)\\1", b"\xfc\xfc\n", b""),
+			(TR, "-i", b"\\(\\\xfd\\)\\1", b"\xfd\xfd\n", b""),
+			(TR, "-Ei", b"(\\\xfd)\\1", b"\xfd\xfd\n", b""),
+			// Kept: the commit before this one answers these as GNU grep does.
+			(DE, "-i", b"\\(\\\xc4\\)\\1", b"\xc4\xc4\n", b"\xc4\xc4\n"),
+			(DE, "-i", b"\\(\\\xdf\\)\\1", b"\xdf\xdf\n", b"\xdf\xdf\n"),
+			(DE, "-i", b"\\(\\\xff\\)\\1", b"\xff\xff\n", b"\xff\xff\n"),
+			(DE, "-i", b"\\(\\\xaa\\)\\1", b"\xaa\xaa\n", b"\xaa\xaa\n"),
+			(DE, "-i", b"\\(\\\xdd\\)\\1", b"\xdd\xdd\n", b"\xdd\xdd\n"),
+			(DE, "-s", b"\\(\\\xe4\\)\\1", b"\xe4\xe4\n", b"\xe4\xe4\n"),
+			(DE, "-Es", b"(\\\xe4)\\1", b"\xe4\xe4\n", b"\xe4\xe4\n"),
+			(TR, "-i", b"\\(\\\xc4\\)\\1", b"\xc4\xc4\n", b"\xc4\xc4\n"),
+			(TR, "-i", b"\\(\\\xdf\\)\\1", b"\xdf\xdf\n", b"\xdf\xdf\n"),
+			(TR, "-i", b"\\(\\\xff\\)\\1", b"\xff\xff\n", b"\xff\xff\n"),
+			(TR, "-i", b"\\(\\\xaa\\)\\1", b"\xaa\xaa\n", b"\xaa\xaa\n"),
+			(TR, "-i", b"\\(\\\xdd\\)\\1", b"\xdd\xdd\n", b"\xdd\xdd\n"),
+			(TR, "-s", b"\\(\\\xe4\\)\\1", b"\xe4\xe4\n", b"\xe4\xe4\n"),
+			(TR, "-Es", b"(\\\xe4)\\1", b"\xe4\xe4\n", b"\xe4\xe4\n"),
+			(C_UTF8, "-i", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\xa9\xc3\xa9\n", b"\xc3\xa9\xc3\xa9\n"),
+			(C_UTF8, "-i", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\x89\xc3\x89\n", b"\xc3\x89\xc3\x89\n"),
+			(C_UTF8, "-s", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\xa9\xc3\xa9\n", b"\xc3\xa9\xc3\xa9\n"),
+			(C_UTF8, "-s", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\x89\xc3\x89\n", b""),
+			(C_UTF8, "-Ei", b"(\\\xc3\xa4)\\1", b"\xc3\xa4\xc3\xa4\n", b"\xc3\xa4\xc3\xa4\n"),
+			(C_UTF8, "-i", b"\\(\\\xc4\xb1\\)\\1", b"\xc4\xb1\xc4\xb1\n", b"\xc4\xb1\xc4\xb1\n"),
+			(C_UTF8, "-i", b"\\(\\\xc4\xb1\\)\\1", b"II\n", b"II\n"),
+			(C_UTF8, "-i", b"\\(\\\xd0\xb6\\)\\1", b"\xd0\x96\xd0\x96\n", b"\xd0\x96\xd0\x96\n"),
+			(EN, "-i", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\xa9\xc3\xa9\n", b"\xc3\xa9\xc3\xa9\n"),
+			(EN, "-i", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\x89\xc3\x89\n", b"\xc3\x89\xc3\x89\n"),
+			(EN, "-s", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\xa9\xc3\xa9\n", b"\xc3\xa9\xc3\xa9\n"),
+			(EN, "-s", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\x89\xc3\x89\n", b""),
+			(EN, "-Ei", b"(\\\xc3\xa4)\\1", b"\xc3\xa4\xc3\xa4\n", b"\xc3\xa4\xc3\xa4\n"),
+			(EN, "-i", b"\\(\\\xc4\xb1\\)\\1", b"\xc4\xb1\xc4\xb1\n", b"\xc4\xb1\xc4\xb1\n"),
+			(EN, "-i", b"\\(\\\xc4\xb1\\)\\1", b"II\n", b"II\n"),
+			(EN, "-i", b"\\(\\\xd0\xb6\\)\\1", b"\xd0\x96\xd0\x96\n", b"\xd0\x96\xd0\x96\n"),
+			(TR_UTF8, "-i", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\xa9\xc3\xa9\n", b"\xc3\xa9\xc3\xa9\n"),
+			(TR_UTF8, "-i", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\x89\xc3\x89\n", b"\xc3\x89\xc3\x89\n"),
+			(TR_UTF8, "-s", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\xa9\xc3\xa9\n", b"\xc3\xa9\xc3\xa9\n"),
+			(TR_UTF8, "-s", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\x89\xc3\x89\n", b""),
+			(TR_UTF8, "-Ei", b"(\\\xc3\xa4)\\1", b"\xc3\xa4\xc3\xa4\n", b"\xc3\xa4\xc3\xa4\n"),
+			(TR_UTF8, "-i", b"\\(\\\xc4\xb1\\)\\1", b"\xc4\xb1\xc4\xb1\n", b"\xc4\xb1\xc4\xb1\n"),
+			(TR_UTF8, "-i", b"\\(\\\xc4\xb1\\)\\1", b"II\n", b"II\n"),
+			(TR_UTF8, "-i", b"\\(\\\xd0\xb6\\)\\1", b"\xd0\x96\xd0\x96\n", b"\xd0\x96\xd0\x96\n"),
 		];
 		let differ = differing_outputs(&rows).await;
 		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
