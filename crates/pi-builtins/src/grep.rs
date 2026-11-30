@@ -8872,6 +8872,244 @@ mod tests {
 		}
 	}
 
+	/// Where an alternation holds an interval over an empty alternative in one branch,
+	/// and another branch can match the empty text (`z*`, `z\?`, `\(\)`, an empty
+	/// branch, `\(z\|\)`, `z\{0,2\}`), GNU grep 3.11 tries the interval's branch first at
+	/// the first candidate. Where that finds no match and its empty reading (the
+	/// interval and the back-references to it matching the empty text: `x` for
+	/// `\(a\|\)\{2\}\1\(x\)`) matches there, the search ends, and the other branch's
+	/// empty match selects nothing: `\(a\|\)\{2\}\1\(x\)\|z*` counts `0` on `x`, `xa`, `xz`
+	/// and `xzz`, and `1` on the empty line, `z`, `ax` and `aaax`. Failure mode: the
+	/// search took the other branch's empty match at the first start and counted `1`
+	/// on `x`. Each expectation is GNU grep 3.11's, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_alternation_with_a_branch_that_can_be_empty_is_searched_as_gnu_does() {
+		for (args, stdin, expected) in [
+			// Another branch that can be empty: the interval's branch is tried first at the first
+			// candidate, and its empty reading ends the search.
+			(&[&b"-c"[..], br"\(a\|\)\{2\}\1\(x\)\|z*"][..], &b"x\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"xa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"xz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"xaaax\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"xzz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\|\)"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\|\)"], b"xzz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\|\)"], b"xaaax\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|\(\)"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|\(\)"], b"xzz\n", (1, b"0\n")),
+			(&[b"-c", br"z\{0,2\}\|\(a\|\)\{2\}\1x"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"z\{0,2\}\|\(a\|\)\{2\}\1x"], b"xzz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z*\)\2"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z*\)\2"], b"xzz\n", (1, b"0\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"xzz\n", (1, b"")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"xxzz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"z\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"c\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"ax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"zx\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"aaax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"caaax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\|\)"], b"\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\|\)"], b"z\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\|\)"], b"ax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\|\)"], b"caaax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|\(\)"], b"\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|\(\)"], b"ax\n", (0, b"1\n")),
+			(&[b"-c", br"z\{0,2\}\|\(a\|\)\{2\}\1x"], b"\n", (0, b"1\n")),
+			(&[b"-c", br"z\{0,2\}\|\(a\|\)\{2\}\1x"], b"ax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z*\)\2"], b"\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z*\)\2"], b"zx\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z*\)\2"], b"ax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|z*"], b"\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|z*"], b"x\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|z*"], b"xaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|z*"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|z*"], b"zx\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(\)"], b"\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(\)"], b"x\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(\)"], b"xaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(\)"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(\)"], b"zx\n", (0, b"1\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"zxz\n", (0, b"z\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"aaax\n", (0, b"aaax\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"zz\n", (0, b"zz\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1\(x\)\|z*"], b"zzaaax\n", (0, b"zz\naaax\n")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
+		}
+	}
+
+	/// Where the other branch of such an alternation is `^`, GNU grep 3.11 does the
+	/// same: `\(a\|\)\{2\}\1\(x\)\|^` counts `0` on `x`, `xa`, `xz` and `xzz`, and `1` on
+	/// the empty line, `a`, `z` and `ax`; `-o` prints `aaax` for `zzaaax`. Failure
+	/// mode: the `^` matched at the first start and counted `1` on `x`. Each
+	/// expectation is GNU grep 3.11's, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_alternation_with_a_branch_that_starts_the_line_is_searched_as_gnu_does() {
+		for (args, stdin, expected) in [
+			// Another branch that is `^`.
+			(&[&b"-c"[..], br"\(a\|\)\{2\}\1\|^"][..], &b"\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|^"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|^"], b"xaaax\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|^"], b"caaax\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|^"], b"aax\n", (1, b"0\n")),
+			(&[b"-c", br"^\|\(a\|\)\{2\}\1"], b"\n", (1, b"0\n")),
+			(&[b"-c", br"^\|\(a\|\)\{2\}\1"], b"caaax\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|^"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|^"], b"xa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|^"], b"xz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|^"], b"xzz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|^"], b"xaaax\n", (1, b"0\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1\(x\)\|^"], b"x\n", (1, b"")),
+			(&[b"-o", br"\(a\|\)\{2\}\1\(x\)\|^"], b"xa\n", (1, b"")),
+			(&[b"-c", br"^\|\(a\|\)\{2\}\1\(x\)"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"^\|\(a\|\)\{2\}\1\(x\)"], b"xaaax\n", (1, b"0\n")),
+			(&[b"-o", br"^\|\(a\|\)\{2\}\1\(x\)"], b"x\n", (1, b"")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|^"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|^"], b"aaax\n", (0, b"1\n")),
+			(&[b"-c", br"^\|\(a\|\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|^"], b"\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|^"], b"a\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|^"], b"z\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|^"], b"ax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|^"], b"aaax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|^"], b"caaax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|^"], b"zx\n", (0, b"1\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1\(x\)\|^"], b"zzaaax\n", (0, b"aaax\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1\(x\)\|^"], b"caaax\n", (0, b"aaax\n")),
+			(&[b"-c", br"^\|\(a\|\)\{2\}\1\(x\)"], b"a\n", (0, b"1\n")),
+			(&[b"-c", br"^\|\(a\|\)\{2\}\1\(x\)"], b"zzaaax\n", (0, b"1\n")),
+			(&[b"-o", br"^\|\(a\|\)\{2\}\1\(x\)"], b"zzaaax\n", (0, b"aaax\n")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
+		}
+	}
+
+	/// Where the other branch holds a group and cannot be empty, the search ends the
+	/// same way, and the other branch is not tried at a later start:
+	/// `\(a\|\)\{2\}\1\(x\)\|\(z\)\3` counts `0` on `xzz`, where `x` is the first
+	/// candidate and the `zz` after it is not searched, and `1` on `zz` and `aaax`.
+	/// Failure mode: the search went on to the `zz` and counted `1` on `xzz`. Each
+	/// expectation is GNU grep 3.11's, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_alternation_with_a_branch_that_holds_a_group_is_searched_as_gnu_does() {
+		for (args, stdin, expected) in [
+			// Another branch that holds a group and cannot be empty.
+			(&[&b"-c"[..], br"\(a\|\)\{2\}\1\(x\)\|\(z\)\3"][..], &b"xzz\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|\(z\)\3"], b"xaaax\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|\(z\)\3"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\)\2"], b"xzz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\)\2"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\)\2"], b"z\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(z\)"], b"xz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(z\)"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|x*\(z\)\2"], b"azz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|x*\(z\)\2"], b"z\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(z\)\2\|y"], b"xzz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(z\)\2\|y"], b"z\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|\(z\)"], b"xz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|\(z\)\3"], b"zz\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|\(z\)\3"], b"aaax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|\(z\)\3"], b"caaax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\)\2"], b"zz\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\)\2"], b"aaax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|\(z\)\2"], b"caaax\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(z\)"], b"z\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(z\)"], b"za\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(z\)"], b"zx\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(z\)"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|x*\(z\)\2"], b"zz\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|x*\(z\)\2"], b"xzz\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(z\)\2\|y"], b"zz\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|\(z\)\2\|y"], b"yz\n", (0, b"1\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1\(x\)\|\(z\)"], b"zxz\n", (0, b"z\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|\(z\)"], b"zx\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\(x\)\|\(z\)"], b"z\n", (0, b"1\n")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
+		}
+	}
+
+	/// Where the interval's branch finds no match and its empty reading matches, another
+	/// branch counts if it matches more than that reading: `\(a\|\)\{2\}\1x\|x*\(z\)\2` counts
+	/// `1` on `xzz` (the reading is `x`, the other branch matches `xzz`), on `axzz`
+	/// and on `zzx`, and `0` on `xz`, `zx` and `xaaax`, where it matches nothing longer.
+	/// Failure mode: a search that ended wherever the empty reading matched counted
+	/// `0` on `xzz`. Each expectation is GNU grep 3.11's, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_alternation_takes_the_longer_match_of_its_other_branches_as_gnu_does() {
+		for (args, stdin, expected) in [
+			// The other branches count where they match more than the empty reading of the
+			// interval's.
+			(&[&b"-c"[..], br"\(a\|\)\{2\}\1x\|x*\(z\)\2"][..], &b"\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"z\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"xz\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"zx\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"xaaax\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"zxz\n", (1, b"0\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"xaaax\n", (1, b"")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|x"], b"xaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"xzz\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"axzz\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"xxzz\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"zxzz\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"zz\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"azz\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"zzx\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"aaax\n", (0, b"1\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"xzz\n", (0, b"xzz\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"axzz\n", (0, b"xzz\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"zz\n", (0, b"zz\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"zxzz\n", (0, b"xzz\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1x\|x*\(z\)\2"], b"zzaaax\n", (0, b"zz\naaax\n")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
+		}
+	}
+
 	/// Where a loop of one character (`.*`, `a*`, `.\+`, `x.*`, `.\{1,3\}`, `a\?`,
 	/// `\(a\)*`) stands just before an interval of two copies or more over a group a
 	/// back-reference reads (with no more than other such loops between them, or the
