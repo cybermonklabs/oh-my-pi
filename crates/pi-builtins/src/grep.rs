@@ -2606,12 +2606,12 @@ fn build_matcher(
 	// `EscapeInterval::Both`); where no line holds one it exits 1, and GNU 0
 	// if it selected one.
 	let escape_interval =
-		match bre::grep_escape_interval(&texts, utf8, cli.word && !cli.line_regexp) {
+		match bre::grep_escape_interval(&texts, utf8, cli.word && !cli.line_regexp, cli.line_regexp) {
 			bre::EscapeInterval::Repeated
 				if prints_matches
 					|| (utf8 && patterns.iter().any(|pattern| std::str::from_utf8(pattern).is_err())) =>
 			{
-				bre::EscapeInterval::Both { words_anywhere: utf8 }
+				bre::EscapeInterval::Both { words_anywhere: utf8, whole_line: cli.line_regexp }
 			},
 			reading => reading,
 		};
