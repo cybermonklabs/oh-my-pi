@@ -6552,6 +6552,289 @@ mod tests {
 		}
 	}
 
+	/// A back-reference to a group under an interval of two copies or more
+	/// matches as it does in GNU grep 3.11: nothing where the group's text can
+	/// be empty or vary in length (`\(a*\)\{2\}\1`, `\(\(a*\)\)\{2\}\2` and
+	/// `\(a\+\)\{2\}\1`), the text of the last copy where it has one width, with
+	/// `\{0,m\}` taking all `m` copies (`\(a\)\{0,2\}\1` needs three `a`), and
+	/// where empty alternatives are its only variation, as in `\(a\?\)\{2\}\1`,
+	/// `\(a\|\)\{2\}\1` and `\(a\|\|\)\{2\}\1`, copies of the width of the rest
+	/// (`aaa` matches and `aa` does not, however many alternatives are empty).
+	/// A `?` that encloses a group a back-reference names is not cut:
+	/// `\(\(a\)\?\)\{2\}\2` matches `aa`, unless a back-reference names a
+	/// group that holds the `?` too (`\(\(a\)\?\)\{2\}\1\2` needs four). A
+	/// back-reference after a `{1}`, a `{0,1}` or a star reads the plain way.
+	/// Failure mode: such a back-reference matched `aa` after `\(a*\)\{2\}`,
+	/// where GNU grep counts `0`, and `\(a\|\|\)\{2\}\1` matched every line.
+	/// Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_to_a_group_under_an_interval_matches_as_gnu_does() {
+		for (args, stdin, expected) in [
+			(&[&b"-c"[..], br"\(a*\)\{2\}\1"][..], &b"aa\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(a*\)\{2\}\1"], b"\n", (1, b"0\n")),
+			// A `?` around a group a back-reference names, in the operand, with no named group
+			// above it: the interval is read as it is written.
+			(&[b"-c", br"\(a\(b\)\?\)\{2\}\2"], b"abab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{2\}\2"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{2\}\2"], b"aabb\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{2\}\2"], b"\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{2\}\2"], b"a\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{2\}\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{3\}\2"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{3\}\2"], b"\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{3\}\2"], b"a\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{2,\}\2"], b"abab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{2,\}\2"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{2,\}\2"], b"aabb\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{2,\}\2"], b"a\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\?\)\?\)\{2\}\2"], b"\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\?\)\?\)\{2\}\2"], b"a\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\?\)\?\)\{2\}\2"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\?\)\?\)\{2\}\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(\(a\)\?\)\?\)\{3\}\2"], b"\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(\(a\)\?\)\?\)\{3\}\2"], b"a\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(\(a\)\?\)\?\)\{3\}\2"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(\(a\)\?\)\?\)\{3\}\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{2\}\3"], b"abab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{2\}\3"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{2\}\3"], b"bbb\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{2\}\3"], b"abb\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{2\}\3"], b"\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{2\}\3"], b"a\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{2\}\3"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(x\?\(a\)\?\)\{2\}\2"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(x\?\(a\)\?\)\{2\}\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(x\?\(a\)\?\)\{2\}\2"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(x\?\(a\)\?\)\{2\}\2"], b"aab\n", (0, b"1\n")),
+			(&[b"-c", br"\(x\?\(a\)\?\)\{2\}\2"], b"\n", (1, b"0\n")),
+			(&[b"-c", br"\(x\?\(a\)\?\)\{2\}\2"], b"a\n", (1, b"0\n")),
+			(&[b"-c", br"\(x\?\(a\)\?\)\{2\}\2"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\|b\)\{2\}\2"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\|b\)\{2\}\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\|b\)\{2\}\2"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\|b\)\{2\}\2"], b"abab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\|b\)\{2\}\2"], b"\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\|b\)\{2\}\2"], b"a\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\|b\)\{2\}\2"], b"b\n", (1, b"0\n")),
+			// Under `{0,m}` the operand that cannot be empty is not read as written.
+			(&[b"-c", br"\(a\(b\)\?\)\{0,2\}\2"], b"abb\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?b\)\{0,2\}\2"], b"abab\n", (1, b"0\n")),
+			(&[b"-c", br"\(\)\{2\}\1"], b"\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\)\{0,2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\{0,1\}\)\{2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a*\)\)\{2\}\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a*\)\{3\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-cx", br"^\(a*\)\{2\}\1$"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(x*\)\{2\}\1y"], b"xy\n", (1, b"0\n")),
+			(&[b"-cE", br"(a*){2}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-cE", br"(a){0,2}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\+\)\{2\}\1"], b"aaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\)\{0,3\}\1"], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{2\}\1"], b"aabaaab\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\?\)\{2\}\1"], b"aa\n", (1, b"0\n")),
+			// Where the interval cannot match the empty text, or has fewer
+			// than two copies, the back-reference reads the plain way.
+			(&[b"-c", br"\(a\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{1\}\1"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab\)\1\{2\}"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{0,2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{0,3\}\1"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{0,1\}\1"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a*\)\+\1"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a*\)\{2\}\)\1"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{2,\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-cE", br"(a){2}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\)\{1,2\}\1"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(x\)\(a*\)\{2\}\1"], b"xaax\n", (0, b"1\n")),
+			// An empty alternative leaves copies of the width of the rest.
+			(&[b"-c", br"\(a\?\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\|a\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\|a\)\{2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\{0,1\}\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\?\)\{0,2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\?\)\{0,2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\?\)\{3\}\1"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\?\)\{3\}\1"], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\?\)\)\{2\}\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\?\)\)\{2\}\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|b\|\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab\|\)\{2\}\1"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab\|\)\{2\}\1"], b"abab\n", (1, b"0\n")),
+			(&[b"-cE", br"(a?){2}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-cE", br"(a|){2}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\?\)\{2,\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\?\)\{2,3\}\1"], b"aaa\n", (0, b"1\n")),
+			// Two or more empty alternatives are cut one `|` each, wherever they
+			// stand; `aaa` still matches and nothing else does.
+			(&[b"-c", br"\(a\|\|\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\|\)\{2\}\1"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\|\)\{2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\|\)\{2\}\1"], b"a\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\|\)\{2\}\1"], b"b\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\|\)\{2\}\1"], b"\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|b\|\|\)\{2\}\1"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|b\|\|\)\{2\}\1"], b"ababab\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|b\|\|\)\{2\}\1"], b"abab\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\|\|\)\{2\}\1"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\|\|\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\|\|a\)\{2\}\1"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(\|\|a\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\|a\|\)\{2\}\1"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(\|a\|\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\|b\)\{2\}\1"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\|b\)\{2\}\1"], b"bbb\n", (0, b"1\n")),
+			(&[b"-cE", br"(a||){2}\1"], b"x\n", (1, b"0\n")),
+			(&[b"-cE", br"(a||){2}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\|\)\{2\}\1"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(\|\|\)\{2\}\1"], b"x\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\|\)\{0,2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\|\)\{0,2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\|\)\{2,\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\|\)\{2,\}\1"], b"x\n", (1, b"0\n")),
+			// A `?` or `{0,1}` that encloses a group the back-reference names is
+			// left as it is written.
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\2"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\2"], b"a\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\2"], b"\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\2"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\{0,1\}\)\{2\}\2"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\{0,1\}\)\{2\}\2"], b"a\n", (1, b"0\n")),
+			(&[b"-cE", br"((a)?){2}\2"], b"aa\n", (0, b"1\n")),
+			(&[b"-cE", br"((a)?){2}\2"], b"a\n", (1, b"0\n")),
+			// Where the `?` encloses a group the back-reference does not name, it
+			// is cut: the group needs three `a`.
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\1"], b"aa\n", (1, b"0\n")),
+			// A back-reference that names the group that holds the `?` too reads the
+			// text of each copy, and the `?` is cut: the pair needs four `a`.
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\1\2"], b"\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\1\2"], b"a\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\1\2"], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\1\2"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\1\2"], b"aaaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\2\1"], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\2\1"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-cE", br"((a)?){2}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-cE", br"((a)?){2}\1\2"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\{0,1\}\)\{2\}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\{0,1\}\)\{2\}\1\2"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{3\}\1\2"], b"aaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{3\}\1\2"], b"aaaaaa\n", (0, b"1\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin, "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			let line = stdin.escape_ascii();
+			assert_eq!((code, out.as_slice()), expected, "grep {shown:?} on {line}: {err}");
+		}
+	}
+
+	/// An interval over a group whose operand cannot be empty and varies in
+	/// width (`ab*`, `a*b`, `a\|bb`, `a\{1,2\}`, `a.\?`) is read as GNU grep
+	/// 3.11 reads it: every copy but the last takes each loop of one character
+	/// whole, giving none of it back, and the last copy is read as the plain
+	/// regex reads it; the back-reference matches the last copy's text.
+	/// `\(ab*\)\{2\}\1` counts `1` on `ababab`; `\(a\{1,2\}\)\{2\}\1` counts `1`
+	/// on `aaaa` and `0` on `aabaaab` (the first copy takes `aa` and the
+	/// second cannot begin at the `b`); `\(a\+\)\{2\}\1` counts `0` on
+	/// `aaaaaa`, where the first copy takes all of them. A loop of more than
+	/// one character (`\(aa\)*`, `\(ab\)*`) and an alternation are read as the
+	/// plain regex reads them. Failure mode: such a back-reference matched
+	/// nothing. Each expectation is GNU grep 3.11's, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_to_a_group_with_a_loop_under_an_interval_matches_as_gnu_does() {
+		for (args, stdin, expected) in [
+			// An operand that cannot be empty and varies in width: the copies before the last take each loop of one character whole.
+			(&[&b"-c"[..], br"\(ab*\)\{2\}\1"][..], &b"ababab\n"[..], (0, &b"1\n"[..])),
+			(&[b"-c", br"\(ab*\)\{2\}\1"], b"abbabbabb\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab*\)\{2\}\1"], b"abab\n", (1, b"0\n")),
+			(&[b"-c", br"\(a*b\)\{2\}\1"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a*b\)\{2\}\1"], b"aabaabaab\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab*c\)\{2\}\1"], b"abcabcabc\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab*c\)\{2\}\1"], b"abbcabbcabbc\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|bb\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|bb\)\{2\}\1"], b"bbbbbb\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|bb\)\{2\}\1"], b"abba\n", (1, b"0\n")),
+			(&[b"-c", br"\(ab\?\)\{2\}\1"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab\?\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab\?\)\{2\}\1"], b"abaab\n", (0, b"1\n")),
+			(&[b"-c", br"\([ab]*c\)\{2\}\1"], b"acacac\n", (0, b"1\n")),
+			(&[b"-c", br"\([ab]*c\)\{2\}\1"], b"abcabcabc\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)b*\)\{2\}\1"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)b*\)\{2\}\2"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{2\}\1"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{2\}\1"], b"aabaaab\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{2\}\1"], b"aaaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{2\}\1"], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{3\}\1"], b"aaaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{3\}\1"], b"aaaab\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\+\)\{2\}\1"], b"aaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\+\)\{2\}\1"], b"aaaaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\+\)\{2\}\1"], b"abab\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\+\)\{3\}\1"], b"aaaaaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a.\?\)\{2\}\1"], b"abaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a.\?\)\{2\}\1"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a.\?\)\{2\}\1"], b"abaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\|b\)b*\)\{2\}\1"], b"abab\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\|b\)b*\)\{2\}\1"], b"bbab\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\|b\)b*\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a.*d\)\{2\}\1"], b"abcdabcdabcd\n", (1, b"0\n")),
+			(&[b"-c", br"\(a.*d\)\{2\}\1"], b"adadad\n", (1, b"0\n")),
+			(&[b"-c", br"\(a.*d\)\{2\}\1"], b"aadadad\n", (1, b"0\n")),
+			(&[b"-c", br"\(ab*\)\{2,\}\1"], b"abababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab*\)\{2,\}\1"], b"abbabbabbabb\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{2,\}\1"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{2,3\}\1"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{2,3\}\1"], b"aaaaab\n", (0, b"1\n")),
+			(&[b"-c", br"\(ab*\)\{0,2\}\1"], b"abab\n", (1, b"0\n")),
+			(&[b"-c", br"\(ab*\)\{0,2\}\1"], b"ab\n", (1, b"0\n")),
+			(&[b"-c", br"\(ab*\)\{0,2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{0,2\}\1"], b"aaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\{1,2\}\)\{0,2\}\1"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-cE", br"(ab*){2}\1"], b"ababab\n", (0, b"1\n")),
+			(&[b"-cE", br"(a|bb){2}\1"], b"bbbbbb\n", (0, b"1\n")),
+			(&[b"-cE", br"(a{1,2}){2}\1"], b"aabaaab\n", (1, b"0\n")),
+			(&[b"-cE", br"(a+){2}\1"], b"aaaaaa\n", (1, b"0\n")),
+			(&[b"-o", br"\(ab*\)\{2\}\1"], b"xabababy\n", (0, b"ababab\n")),
+			(&[b"-o", br"\(a\{1,2\}\)\{2\}\1"], b"aaaa\n", (0, b"aaaa\n")),
+			(&[b"-o", br"\(a\+\)\{2\}\1"], b"aaaa aaaaaa\n", (1, b"")),
+			(&[b"-cx", br"\(ab*\)\{2\}\1"], b"ababab\n", (0, b"1\n")),
+			(&[b"-cx", br"\(ab*\)\{2\}\1"], b"abab\n", (1, b"0\n")),
+			(&[b"-cw", br"\(ab*\)\{2\}\1"], b"x ababab\n", (0, b"1\n")),
+			(&[b"-ci", br"\(Ab*\)\{2\}\1"], b"abABaB\n", (0, b"1\n")),
+			(&[b"-ci", br"\(Ab*\)\{2\}\1"], b"aBAbAb\n", (0, b"1\n")),
+			// A loop of more than one character, or an alternation or a count that is fixed, reads as the plain regex reads it.
+			(&[b"-c", br"\(\(aa\)*b\)\{2\}\1"], b"aabaabaab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(aa\)*b\)\{2\}\1"], b"bb\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(ab\)*c\)\{2\}\1"], b"ababcababcababc\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(ab\)*c\)\{2\}\1"], b"cc\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\(bc\)*\)\{2\}\1"], b"abcabcaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\(bc\)*\)\{2\}\1"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(ab\|a\)*c\)\{2\}\1"], b"aabcabcabc\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\|aa\)b\)\{2\}\1"], b"aabaabaab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\(b\|bb\)*c\)\{2\}\1"], b"abbcabbcabbc\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\(bb\)*b\)\{2\}\1"], b"abbbabbbabbb\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\{2\}\)\{2\}\1"], b"aaaaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|bb\)\{0,2\}\1"], b"bbbb\n", (1, b"0\n")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
+		}
+	}
+
 	/// In a pattern list where some patterns hold a back-reference and some
 	/// do not, `-o` prints at each place the match that starts first, of
 	/// either kind, and the longer one where both start at the same place,
