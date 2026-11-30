@@ -639,4 +639,149 @@ describe("system prompt of a resumed session", () => {
 		// No later request gives the changed texts as current again, nor repeats the reverted notices.
 		expect(instructionSectionNotices(fourth)).toEqual(notices);
 	}, 60_000);
+
+	// The same revert, where each process's tools register late (as a CLI process's extension tools do, with the
+	// startup rebuild after them): the last process's startup build lacks them, so it differs from the stored prompt
+	// and the process restores that prompt; the late tools' rebuild then renders the stored bytes, which become this
+	// process's own build before its first request. The notices that gave the changed texts are told reverted all the
+	// same.
+	it("R4: a reverted change is told reverted when a late tool makes the restored prompt this process's own build", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const original = {
+			agentsMd: "Build with make.",
+			appendSystemPrompt: roleAndRules("Run the parser tests before each commit."),
+		};
+		const lateTools = async (session: AgentSession) => {
+			await registerExtensionTools(session);
+			await session.refreshBaseSystemPrompt();
+		};
+		const live = await runProcess(tempDir, original, ["first"], undefined, registerExtensionTools);
+		const changed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: roleAndRules("Run the parser tests after each commit.") },
+			["second"],
+			live.sessionFile,
+			lateTools,
+		);
+		// What the last process withholds before its tools register, and after.
+		const withheld: Array<string[] | undefined> = [];
+		const reverted = await runProcess(tempDir, original, ["third", "fourth"], live.sessionFile, async session => {
+			withheld.push(session.withheldPromptBuild);
+			await lateTools(session);
+			withheld.push(session.withheldPromptBuild);
+		});
+
+		const told = changed.requests.at(-1);
+		const [third, fourth] = reverted.requests;
+		if (!told || !third || !fourth) throw new Error("Expected the three processes' requests");
+		// Preconditions: the changed process told both sections' new texts; the last process restored the stored prompt
+		// in place of its startup build, and the late tools' rebuild made the stored bytes its own build.
+		const changedNotices = instructionSectionNotices(told);
+		expect(changedNotices).toHaveLength(2);
+		expect(withheld[0]).toBeDefined();
+		expect(withheld[1]).toBeUndefined();
+		expect(withoutCacheControl(third.system)).toBe(withoutCacheControl(live.requests[0]?.system));
+		for (const [earlier, later] of [
+			[told, third],
+			[third, fourth],
+		] as const) {
+			expect({
+				continues: continuesCachedPrompt(earlier, later),
+				difference: firstPromptDifference(earlier, later),
+			}).toEqual({ continues: true, difference: undefined });
+		}
+		// After the two notices of the changed texts come one reverted notice per section, at the first request.
+		const notices = instructionSectionNotices(third);
+		expect(notices.slice(0, 2)).toEqual(changedNotices);
+		expect(notices).toHaveLength(4);
+		for (const notice of notices.slice(2)) {
+			expect(notice).toContain("applies as your system prompt gives it");
+			expect(notice).not.toContain("Build with ninja.");
+			expect(notice).not.toContain("after each commit");
+		}
+		expect(instructionSectionNotices(fourth)).toEqual(notices);
+	}, 60_000);
+
+	// A restored prompt that holds a setting gives a changed section by its notice. The setting is then set back, so
+	// the stored bytes are this process's own build but for the section that notice gives: when the held change is
+	// due, the release keeps them as the base. The notice still gives the live text, so it stays in each request, no
+	// section is told reverted, and the prefix holds.
+	it("R4: a restored prompt whose held setting was set back keeps its section notice through the release, with no reverted notice", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const builtUnder = `${OVERLAY}personality: default\n`;
+		await Bun.write(overlay, builtUnder);
+		setClock(0);
+		// A `personality` change is held on the bound prompt; the process exits.
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay },
+			[],
+			undefined,
+			async (session, _sessionManager, settings) => {
+				await session.prompt("first");
+				await reloadOverlay({ session, settings, overlay }, `${OVERLAY}personality: pragmatic\n`);
+				setClock(MINUTE_MS);
+				await session.prompt("after the change");
+			},
+		);
+		// The context file changed while no process ran. The resumed process restores the stored prompt, which holds
+		// `personality`; the configuration sets it back, and six minutes after the change the held change is due.
+		setClock(2 * MINUTE_MS);
+		// What the resumed process withholds after its first request, after the set back, and after the release.
+		const withheld: Array<string[] | undefined> = [];
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, overlay },
+			[],
+			live.sessionFile,
+			async (session, _sessionManager, settings) => {
+				await session.prompt("after the resume");
+				withheld.push(session.withheldPromptBuild);
+				await reloadOverlay({ session, settings, overlay }, builtUnder);
+				withheld.push(session.withheldPromptBuild);
+				setClock(3 * MINUTE_MS);
+				await session.prompt("after the set back");
+				setClock(6 * MINUTE_MS);
+				await session.prompt("after the held change is due");
+				withheld.push(session.withheldPromptBuild);
+				setClock(7 * MINUTE_MS);
+				await session.prompt("after the release");
+			},
+		);
+
+		const [stored] = live.requests;
+		const [restored, setBack, released, after] = resumed.requests;
+		if (!stored || !restored || !setBack || !released || !after) throw new Error("Expected both processes' requests");
+		// Preconditions: the resumed process restored the stored prompt, holding `personality` from its own build, and
+		// the notice gave the file's new text; the set back made the stored prompt the build that goes out with it, and
+		// the release ended the change it withheld.
+		const storedSystem = withoutCacheControl(stored.system);
+		expect(resumed.requests.map(request => withoutCacheControl(request.system))).toEqual(
+			Array<string>(4).fill(storedSystem),
+		);
+		expect(withheld[0]?.join("\n")).toContain("Build with ninja.");
+		expect(withheld[1]?.join("\n")).toContain("Build with make.");
+		expect(withheld[1]?.join("\n")).not.toContain("Build with ninja.");
+		expect(withheld[2]).toBeUndefined();
+		const notices = instructionSectionNotices(restored);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(tempDir.join("AGENTS.md"));
+		expect(notices[0]).toContain("Build with ninja.");
+		for (const [earlier, later] of [
+			[restored, setBack],
+			[setBack, released],
+			[released, after],
+		] as const) {
+			expect({
+				continues: continuesCachedPrompt(earlier, later),
+				difference: firstPromptDifference(earlier, later),
+			}).toEqual({ continues: true, difference: undefined });
+		}
+		// The notice stands in each request from the release on, and no notice tells the section reverted.
+		expect(instructionSectionNotices(released)).toEqual(notices);
+		expect(instructionSectionNotices(after)).toEqual(notices);
+	}, 60_000);
 });

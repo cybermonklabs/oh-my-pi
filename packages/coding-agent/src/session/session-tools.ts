@@ -1549,6 +1549,7 @@ export interface SessionToolsSnapshot {
 	readonly unreadChanges: ReadonlyMap<AnySetting, unknown>;
 	readonly restoredTranscript: RestoredTranscript | undefined;
 	readonly basePromptRestored: boolean;
+	readonly setBackRelease: string | undefined;
 	readonly restoredPrompt: WithheldChangeState<RestoredPrompt> | undefined;
 	readonly standIn: BaseStandIn | undefined;
 	readonly heldSettingsRebuild: WithheldChangeState<HeldSettingsRebuild> | undefined;
@@ -1618,6 +1619,13 @@ export class SessionTools {
 	 * counts as committed; false again once the session moves to another transcript ({@link leaveRestoredTranscript}).
 	 */
 	#basePromptRestored = false;
+	/**
+	 * Digest of the restored transcript prompt a release kept as the base because its held settings were all set back
+	 * ({@link replaceRestoredPromptIfDue}): the stored bytes became this process's own build, and the
+	 * instruction-section notices this process gave of them still tell the live texts, so they are not told reverted
+	 * ({@link #instructionSectionNotices}). Cleared once the session moves to another transcript.
+	 */
+	#setBackRelease: string | undefined;
 	/**
 	 * The restored transcript's stored prompt while it is kept in place of this process's own build; kept only while
 	 * its `base` is the base. See {@link replaceRestoredPromptIfDue}.
@@ -1894,6 +1902,7 @@ export class SessionTools {
 			unreadChanges: this.#promptUnreadChanges,
 			restoredTranscript: this.#restoredTranscript,
 			basePromptRestored: this.#basePromptRestored,
+			setBackRelease: this.#setBackRelease,
 			restoredPrompt: withheldChangeState(this.#restoredPrompt),
 			standIn: this.#baseStandIn,
 			heldSettingsRebuild: withheldChangeState(this.#heldSettingsRebuild),
@@ -1930,6 +1939,7 @@ export class SessionTools {
 		this.#promptUnreadChanges = state.unreadChanges;
 		this.#restoredTranscript = state.restoredTranscript;
 		this.#basePromptRestored = state.basePromptRestored;
+		this.#setBackRelease = state.setBackRelease;
 		this.#restoredPrompt = restoreWithheldChange(state.restoredPrompt);
 		this.#baseStandIn = state.standIn;
 		this.#heldSettingsRebuild = restoreWithheldChange(state.heldSettingsRebuild);
@@ -4088,7 +4098,11 @@ export class SessionTools {
 			try {
 				if (this.#heldSettingsRebuild) {
 					await this.#absorbHeldSettingsRebuild();
-				} else if (!setBack) {
+				} else if (setBack) {
+					// The stored bytes stay the base as this process's own build; the instruction-section notices this
+					// process gave of them tell the live texts.
+					this.#setBackRelease = restored.digest;
+				} else {
 					const prepared = await this.#prepareBaseSystemPrompt();
 					prepared?.commit?.();
 				}
@@ -4112,6 +4126,7 @@ export class SessionTools {
 	leaveRestoredTranscript(): void {
 		this.#restoredTranscript = undefined;
 		this.#basePromptRestored = false;
+		this.#setBackRelease = undefined;
 		// The left transcript's hold records stay as they are in its session file.
 		this.#spentHold = undefined;
 		this.#sentDeclarations = undefined;
@@ -4339,18 +4354,19 @@ export class SessionTools {
 	 * transcript prompt is kept: one for each instruction section this process's own build adds, changes or removes
 	 * ({@link #restoredSections}) that the newest notice of it in the context does not give so, and one for each
 	 * section such a notice names that the build leaves as the prompt has it (a later restart's build holds the
-	 * prompt's text again). With no restored prompt kept, and none restored by this process, the base is this
-	 * process's own build: where it is the prompt the notices name (a change reverted before this process started, so
-	 * its build has that prompt's bytes again), each section they told goes back to the prompt's text, by a reverted
-	 * notice after them, which keeps the prefix. A base of other bytes carries the current texts, and its requests
-	 * leave those notices out ({@link withoutReleasedSectionNotices}).
+	 * prompt's text again). With no restored prompt kept, the base is this process's own build: where it is the prompt
+	 * the notices name (a change reverted before this process started, so its build has that prompt's bytes again,
+	 * whether at startup or at a later rebuild such as the one after tools that register late), each section they told
+	 * goes back to the prompt's text, by a reverted notice after them, which keeps the prefix. The one exception is a
+	 * release that kept the stored bytes because the held settings were all set back ({@link #setBackRelease}): the
+	 * notices this process gave of them tell the live texts. A base of other bytes carries the current texts, and its
+	 * requests leave those notices out ({@link withoutReleasedSectionNotices}).
 	 */
 	#instructionSectionNotices(told: readonly AgentMessage[]): CustomMessage<InstructionSectionNoticeDetails>[] {
 		const restored = this.#keptRestoredPrompt();
-		// A prompt this process restored and released keeps the bytes its notices told of only when its held settings
-		// were set back ({@link replaceRestoredPromptIfDue}), and its notices still tell the instruction texts as they are.
-		if (!restored && (told.length === 0 || this.#basePromptRestored)) return [];
+		if (!restored && told.length === 0) return [];
 		const digest = restored?.digest ?? this.currentPromptDigest();
+		if (!restored && this.#setBackRelease === digest) return [];
 		const changes = restored ? this.#restoredSections(restored).changes : NO_SECTION_CHANGES;
 		const given = toldSections(told, digest);
 		const notices: CustomMessage<InstructionSectionNoticeDetails>[] = [];
