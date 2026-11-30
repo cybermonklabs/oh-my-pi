@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Built-in provider discovery now uses its configured endpoint, keeps proxy model lists within the provider's own model families, and isolates those cached lists from the vendor endpoint
+- Built-in provider discovery now uses its configured endpoint, keeps proxy model lists within the provider's own model families, and isolates those cached lists from the vendor endpoint; a model listed under the provider's own prefix (`anthropic/claude-opus-5-5`) appears under its bare id, sent under the listed id
 
 ## [18.18.6] - 2026-11-09
 

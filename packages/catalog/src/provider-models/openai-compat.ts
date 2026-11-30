@@ -23,6 +23,8 @@ import {
 	type OpenAICompatibleModelRecord,
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
+import { isListedUnderOwnPrefix } from "../discovery/listed-wire-id";
+import { ListingRoster } from "../discovery/own-prefix";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
@@ -1054,15 +1056,12 @@ async function fetchUmansModelsInfo(options: {
 	if (!isRecord(payload)) {
 		return null;
 	}
-	const models: ModelSpec<"anthropic-messages">[] = [];
-	for (const [modelId, value] of Object.entries(payload)) {
+	const roster = new ListingRoster<"anthropic-messages">("umans");
+	for (const [listedId, value] of Object.entries(payload)) {
 		if (!isRecord(value)) continue;
-		const mapped = mapUmansModelInfo(modelId, value, options.baseUrl, options.references.get(modelId));
-		if (mapped) {
-			models.push(mapped);
-		}
+		roster.add(listedId, id => mapUmansModelInfo(id, value, options.baseUrl, options.references.get(id)));
 	}
-	return models.sort((left, right) => left.id.localeCompare(right.id));
+	return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
 }
 
 export function umansModelManagerOptions(config?: UmansModelManagerConfig): ModelManagerOptions<"anthropic-messages"> {
@@ -1710,20 +1709,14 @@ async function fetchDeepinfraModels(options: {
 	if (!isRecord(payload) || !Array.isArray(payload.data)) {
 		return null;
 	}
-	const models: ModelSpec<"openai-completions">[] = [];
-	const seen = new Set<string>();
-	for (const entry of payload.data) {
-		if (!isRecord(entry)) {
-			continue;
-		}
-		const reference = typeof entry.id === "string" ? options.references.get(entry.id) : undefined;
-		const mapped = mapDeepinfraModel(entry as DeepinfraModelEntry, options.baseUrl, reference);
-		if (mapped && !seen.has(mapped.id)) {
-			seen.add(mapped.id);
-			models.push(mapped);
-		}
+	const roster = new ListingRoster<"openai-completions">("deepinfra", "first");
+	for (const listed of payload.data) {
+		if (!isRecord(listed) || typeof listed.id !== "string") continue;
+		roster.add(listed.id.trim(), id =>
+			mapDeepinfraModel(id === listed.id ? listed : { ...listed, id }, options.baseUrl, options.references.get(id)),
+		);
 	}
-	return models;
+	return roster.rows();
 }
 
 /**
@@ -2078,10 +2071,20 @@ function applyXAIOAuthCuration(dynamic: readonly ModelSpec<"openai-responses">[]
 	}
 
 	const template = filtered[0];
+	// An injected row is another model, so it sends neither the template's wire id nor its
+	// effort routes; when the template was listed under the provider's prefix, the injected
+	// id is sent the same way.
 	if (template) {
+		const templateListedUnderPrefix = isListedUnderOwnPrefix(template);
 		for (const curated of curatedModels) {
 			if (!byId.has(curated.id)) {
-				const base: ModelSpec<"openai-responses"> = { ...template, id: curated.id, name: curated.id };
+				const base: ModelSpec<"openai-responses"> = {
+					...template,
+					id: curated.id,
+					name: curated.id,
+					requestModelId: templateListedUnderPrefix ? `xai-oauth/${curated.id}` : undefined,
+					thinking: template.thinking && { ...template.thinking, effortRouting: undefined },
+				};
 				byId.set(curated.id, mergeCuratedIntoModel(base, curated));
 			}
 		}
@@ -2575,7 +2578,7 @@ async function fetchFireworksServerlessModels(options: {
 	const listUrl = toFireworksControlPlaneModelsUrl(options.baseUrl, FIREWORKS_CONTROL_PLANE_ACCOUNT);
 	if (!listUrl) return null;
 	const fetchImpl = discoveryFetch(options.fetch);
-	const collected = new Map<string, ModelSpec<"openai-completions">>();
+	const roster = new ListingRoster<"openai-completions">("fireworks");
 	let pageToken = "";
 	for (let page = 0; page < FIREWORKS_CONTROL_PLANE_MAX_PAGES; page++) {
 		const url = new URL(listUrl);
@@ -2607,10 +2610,9 @@ async function fetchFireworksServerlessModels(options: {
 			if (typeof record.state === "string" && record.state !== "READY") continue;
 			const wireName = typeof record.name === "string" ? record.name : "";
 			if (!wireName) continue;
-			const publicModelId = toFireworksPublicModelId(wireName);
-			if (!publicModelId) continue;
-			collected.set(
-				publicModelId,
+			const listedId = toFireworksPublicModelId(wireName);
+			if (!listedId) continue;
+			roster.add(listedId, publicModelId =>
 				mapFireworksControlPlaneModel(
 					record,
 					publicModelId,
@@ -2624,7 +2626,7 @@ async function fetchFireworksServerlessModels(options: {
 		if (!next) break;
 		pageToken = next;
 	}
-	return Array.from(collected.values());
+	return roster.rows();
 }
 
 function createModelsDevReferenceMap<TApi extends Api>(
@@ -6807,7 +6809,10 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 							discoverGitHubCopilotApiEndpoint(apiKey, fetchImpl, signal),
 						)) ?? baseUrl)
 					: baseUrl;
-				const longContextVariants: ModelSpec<Api>[] = [];
+				// Each listing's long-context sibling, by the id the endpoint listed: the sibling
+				// follows the listing discovery keeps, so a model listed both bare and under the
+				// provider's prefix keeps only the kept listing's sibling.
+				const longContextVariants = new Map<string, ModelSpec<Api>>();
 				const models = await fetchOpenAICompatibleModels<Api>({
 					api: "openai-completions",
 					provider: "github-copilot",
@@ -6817,7 +6822,7 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 					mapModel: (
 						entry: OpenAICompatibleModelRecord,
 						defaults: ModelSpec<Api>,
-						_context: OpenAICompatibleModelMapperContext<Api>,
+						context: OpenAICompatibleModelMapperContext<Api>,
 					): ModelSpec<Api> | null => {
 						if (!isCopilotChatModel(entry)) {
 							return null;
@@ -6973,10 +6978,12 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 							tokenPrices.longContext,
 						);
 						if (variant) {
-							longContextVariants.push(variant);
+							longContextVariants.set(context.listedId, variant);
 							// Overflowing the default tier promotes into the 1M sibling
 							// unless the reference already pins a target.
 							base.contextPromotionTarget ??= `github-copilot/${variant.id}`;
+						} else {
+							longContextVariants.delete(context.listedId);
 						}
 						return base;
 					},
@@ -6988,14 +6995,16 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 				// Append synthesized tiers; a real upstream id always wins over a
 				// local variant with the same id.
 				const takenIds = new Set(models.map(model => model.id));
-				for (const variant of longContextVariants) {
-					if (takenIds.has(variant.id)) {
-						continue;
-					}
+				const siblings: ModelSpec<Api>[] = [];
+				for (const model of models) {
+					const listedId = isListedUnderOwnPrefix(model) ? (model.requestModelId ?? model.id) : model.id;
+					const variant = longContextVariants.get(listedId);
+					if (!variant || takenIds.has(variant.id)) continue;
 					takenIds.add(variant.id);
-					models.push(variant);
+					// The sibling is sent under the id its base was listed under.
+					siblings.push({ ...variant, requestModelId: listedId });
 				}
-				return models.sort((left, right) => left.id.localeCompare(right.id));
+				return [...models, ...siblings].sort((left, right) => left.id.localeCompare(right.id));
 			},
 		}),
 	};
