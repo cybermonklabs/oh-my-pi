@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `withoutUnreplayedBlocks` and `latestHistoryRewriteAt` in `providers/transform-messages`: an assistant turn without the blocks `transformMessages` drops from it, its credential-shaped tokens redacted under the active policy, and the newest history rewrite before a turn, so callers outside `transformMessages` can count what a request sends ([#20888](https://github.com/can1357/oh-my-pi/pull/20888) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - A turn whose tool call has arguments nested more than about 22,000 levels deep no longer fails with `Maximum call stack size exceeded` when the repeated-tool-call guard records it, and the guard still reports such a call when it repeats ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))

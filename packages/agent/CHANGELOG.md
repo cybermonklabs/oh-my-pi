@@ -5,6 +5,7 @@
 ### Added
 
 - Added `PrefixToolCallCache`, passed to the prune and shake passes as `prefixToolCalls`, and `compactionKeptStart()` ([#20714](https://github.com/can1357/oh-my-pi/pull/20714) by [@sjawhar](https://github.com/sjawhar))
+- `promptTokensOmitOutput` in `compaction`: whether `calculatePromptTokens` reads a usage's prompt buckets, which leave out the turn's own output ([#20888](https://github.com/can1357/oh-my-pi/pull/20888) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

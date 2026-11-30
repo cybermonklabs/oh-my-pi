@@ -361,8 +361,11 @@ describe("AgentSession shake", () => {
 					);
 				}
 				syncAgent();
+				// The next request carries the anchor's answer too, counted at no more than
+				// the output the provider reported for it (here less than its text).
+				const anchorOutput = ANCHOR_USAGE.output;
 				const before = session.getContextUsage()?.tokens ?? 0;
-				if (!responseOnly) expect(before).toBe(20_000);
+				if (!responseOnly) expect(before).toBe(20_000 + anchorOutput);
 
 				const result = await session.shake("elide");
 
@@ -386,12 +389,14 @@ describe("AgentSession shake", () => {
 				assistant([{ type: "text", text: recentProtectedTail("post-compaction") }], { usage: ANCHOR_USAGE }),
 			);
 			syncAgent();
-			expect(session.getContextUsage()?.tokens).toBe(20_000);
+			// The anchor's answer counts at the output the provider reported for it, less than its text.
+			const anchorOutput = ANCHOR_USAGE.output;
+			expect(session.getContextUsage()?.tokens).toBe(20_000 + anchorOutput);
 
 			const result = await session.shake("elide");
 
 			expect(result.tokensFreed).toBeGreaterThan(0);
-			expect(session.getContextUsage()?.tokens).toBe(20_000);
+			expect(session.getContextUsage()?.tokens).toBe(20_000 + anchorOutput);
 			expect(branchAssistants().at(-1)?.contextSnapshot?.historyRewriteTokensRemoved).toBeUndefined();
 		});
 
@@ -438,7 +443,8 @@ describe("AgentSession shake", () => {
 					tokenizer.countMessage({ ...withImage, content: [{ type: "text", text: "look" }] });
 				expect(imageTokens).toBeGreaterThan(0);
 				const before = session.getContextUsage()?.tokens ?? 0;
-				if (imageFirst) expect(before).toBe(20_000);
+				// The next request carries the anchor's answer on top of its prompt.
+				if (imageFirst) expect(before).toBe(20_000 + tokenizer.countMessage(anchor));
 				else expect(before).toBeGreaterThan(20_000);
 
 				const result = await session.shake("images");
@@ -511,10 +517,12 @@ describe("AgentSession shake", () => {
 				noteId,
 			);
 			const keepId = sessionManager.appendCustomMessageEntry("project-fact", "keep this fact", false);
-			const anchorId = sessionManager.appendMessage(
-				assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE }, model),
-			);
+			const latest = assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE }, model);
+			const anchorId = sessionManager.appendMessage(latest);
 			syncAgent();
+			// The next request carries the anchor's answer on top of its prompt.
+			const anchorOutput = session.agent.tokenizer.countMessage(latest);
+			expect(session.getContextUsage()?.tokens).toBe(20_000 + anchorOutput);
 			expect(JSON.stringify(convertToLlm(session.agent.state.messages, model))).toContain(quote);
 			const rewrite = vi.spyOn(sessionManager, "rewriteEntries");
 
@@ -523,7 +531,7 @@ describe("AgentSession shake", () => {
 			expect(result.thinkingBlocksDropped).toBe(0);
 			expect(result.interruptedThinkingNotesDropped).toBe(1);
 			expect(result.tokensFreed).toBe(session.agent.tokenizer.countTokens(quote));
-			expect(session.getContextUsage()?.tokens).toBe(20_000 - result.tokensFreed);
+			expect(session.getContextUsage()?.tokens).toBe(20_000 + anchorOutput - result.tokensFreed);
 			expect(formatShakeSummary(result)).toContain("Dropped 1 interrupted-thinking note");
 			expect(JSON.stringify(session.agent.state.messages)).not.toContain(quote);
 			expect((await session.shake("thinking")).interruptedThinkingNotesDropped).toBe(0);
@@ -591,14 +599,17 @@ describe("AgentSession shake", () => {
 					{ timestamp: Date.now() - 1 },
 				),
 			);
-			sessionManager.appendMessage(assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE }));
+			const latest = assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE });
+			sessionManager.appendMessage(latest);
 			syncAgent();
-			expect(session.getContextUsage()?.tokens).toBe(20_000);
+			// The next request carries the anchor's answer on top of its prompt.
+			const anchorOutput = session.agent.tokenizer.countMessage(latest);
+			expect(session.getContextUsage()?.tokens).toBe(20_000 + anchorOutput);
 
 			const result = await session.shake("thinking");
 
 			expect(result.tokensFreed).toBeGreaterThan(0);
-			expect(session.getContextUsage()?.tokens).toBe(20_000 - result.tokensFreed);
+			expect(session.getContextUsage()?.tokens).toBe(20_000 + anchorOutput - result.tokensFreed);
 		});
 
 		it("does not credit thinking that the Responses request replays from native history", async () => {
@@ -615,16 +626,17 @@ describe("AgentSession shake", () => {
 				{ timestamp: Date.now() - 1 },
 			);
 			sessionManager.appendMessage(prior);
-			sessionManager.appendMessage(
-				assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE }, model),
-			);
+			const latest = assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE }, model);
+			sessionManager.appendMessage(latest);
 			syncAgent();
-			expect(session.getContextUsage()?.tokens).toBe(20_000);
+			// The next request carries the anchor's answer on top of its prompt.
+			const anchorOutput = session.agent.tokenizer.countMessage(latest);
+			expect(session.getContextUsage()?.tokens).toBe(20_000 + anchorOutput);
 
 			const result = await session.shake("thinking");
 
 			expect(result.tokensFreed).toBe(0);
-			expect(session.getContextUsage()?.tokens).toBe(20_000);
+			expect(session.getContextUsage()?.tokens).toBe(20_000 + anchorOutput);
 			expect(prior.content[0]?.type).toBe("thinking");
 			const wire = buildResponsesInput({
 				model,
@@ -665,11 +677,13 @@ describe("AgentSession shake", () => {
 				timestamp: Date.now() - 1,
 			});
 			sessionManager.appendMessage(replayed);
-			sessionManager.appendMessage(
-				assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE }, model),
-			);
+			const latest = assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE }, model);
+			sessionManager.appendMessage(latest);
 			syncAgent();
-			expect(session.getContextUsage()?.tokens).toBe(20_000);
+			// The next request carries the anchor's answer on top of its prompt, counted at no more than the
+			// output the provider reported for it.
+			const anchorOutput = Math.min(ANCHOR_USAGE.output, session.agent.tokenizer.countMessage(latest));
+			expect(session.getContextUsage()?.tokens).toBe(20_000 + anchorOutput);
 			const contentBefore = structuredClone(replayed.content);
 			const spies = [
 				vi.spyOn(sessionManager, "rewriteEntries"),
@@ -681,7 +695,7 @@ describe("AgentSession shake", () => {
 
 			expect(result).toMatchObject({ thinkingBlocksDropped: 0, thinkingBlocksKept: 1, tokensFreed: 0 });
 			expect(replayed.content).toEqual(contentBefore);
-			expect(session.getContextUsage()?.tokens).toBe(20_000);
+			expect(session.getContextUsage()?.tokens).toBe(20_000 + anchorOutput);
 			// No rewrite at all: the transcript is what the wire already sends.
 			for (const spy of spies) expect(spy).not.toHaveBeenCalled();
 			// The wording is not part of this contract: it must say blocks were kept and must not claim a drop.
@@ -953,7 +967,9 @@ describe("AgentSession shake", () => {
 				details: {},
 			}));
 			vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
-			expect(session.getContextUsage({ contextWindow: 200_000 })?.tokens).toBe(1_000);
+			// The meter adds the anchor's answer at the output the provider reported
+			// for it, so it stays far below the stored conversation the floor counts.
+			expect(session.getContextUsage({ contextWindow: 200_000 })?.tokens).toBe(1_000 + seedAssistant.usage.output);
 
 			await session.prompt("small pending prompt", { skipCompactionCheck: true });
 
@@ -995,10 +1011,14 @@ describe("AgentSession shake", () => {
 
 		const run = session.prompt("continue");
 		await toolEntered.promise;
-		expect(session.getContextUsage()?.tokens).toBe(50_000);
+		// The next request carries the tool call on top of its 50,000-token prompt.
+		const callTurn = session.agent.state.messages.findLast(message => message.role === "assistant");
+		if (!callTurn) throw new Error("Expected the tool-call turn");
+		const anchorOutput = session.agent.tokenizer.countMessage(callTurn);
+		expect(session.getContextUsage()?.tokens).toBe(50_000 + anchorOutput);
 		const result = await session.shake("elide");
 		expect(result.tokensFreed).toBeGreaterThan(0);
-		expect(session.getContextUsage()?.tokens).toBe(50_000 - result.tokensFreed);
+		expect(session.getContextUsage()?.tokens).toBe(50_000 + anchorOutput - result.tokensFreed);
 		releaseTool.resolve();
 		await run;
 
