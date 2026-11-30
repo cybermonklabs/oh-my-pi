@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Anthropic rate limits and overloads sent inside a streaming response now honor that response's retry and slow-mode headers, and a rate limit after a block that showed no output is retried instead of failing the turn ([#20885](https://github.com/can1357/oh-my-pi/pull/20885) by [@sjawhar](https://github.com/sjawhar)).
+- When an Anthropic stream fails after a server tool ran, such as an Umans gateway web search or a code execution, the automatic provider retry no longer resends the request, which ran and billed the tool again ([#20885](https://github.com/can1357/oh-my-pi/pull/20885) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
