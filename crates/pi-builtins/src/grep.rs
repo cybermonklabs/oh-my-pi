@@ -845,6 +845,11 @@ fn has_backreference(pattern: &str) -> bool {
 	false
 }
 
+/// The start of the name that [`IntervalReading`] gives the group that is the
+/// operand of an interval with optional turns (`\(a\)\{1,2\}`), for
+/// [`Backrefs`]; a number follows it, to keep each name apart.
+const OPTIONAL_TURNS: &str = "optional_turns";
+
 /// The name of the groups [`name_back_references`] writes: `backref1_0` for
 /// the first `\1`.
 const BACKREF_GROUP: &str = "backref";
@@ -866,6 +871,8 @@ struct Named {
 	/// For each [`POSSESSIVE`] group, by its number, the single characters its
 	/// loop takes, as an expression.
 	loops:   Vec<String>,
+	/// Whether the pattern is tried at the first start of a search only.
+	first_start: bool,
 }
 
 /// `pattern`, a translation in the `regex` crate's syntax, with each
@@ -906,7 +913,7 @@ fn name_back_references(pattern: &str) -> Named {
 	if written.contains('{') {
 		IntervalReading::apply(written, named)
 	} else {
-		Named { pattern: written, loops: Vec::new() }
+		Named { pattern: written, loops: Vec::new(), first_start: false }
 	}
 }
 
@@ -966,6 +973,11 @@ struct IntervalReading {
 	writes: Vec<(ast::Span, String)>,
 	/// Where each [`POSSESSIVE`] group stands, the characters its loop takes.
 	loops: Vec<String>,
+	/// The `(` of each group that is the operand of an interval with optional
+	/// turns.
+	optional_turns: Vec<ast::Span>,
+	/// Whether a `?` that encloses a named group was cut away.
+	around: bool,
 }
 
 impl IntervalReading {
@@ -973,7 +985,7 @@ impl IntervalReading {
 	/// its back-references to groups under an interval.
 	fn apply(mut pattern: String, named: u16) -> Named {
 		let Ok(tree) = ast::parse::Parser::new().parse(&pattern) else {
-			return Named { pattern, loops: Vec::new() };
+			return Named { pattern, loops: Vec::new(), first_start: false };
 		};
 		let mut reading = Self {
 			named,
@@ -987,8 +999,19 @@ impl IntervalReading {
 			source: pattern.clone(),
 			writes: Vec::new(),
 			loops: Vec::new(),
+			optional_turns: Vec::new(),
+			around: false,
 		};
 		reading.walk(&tree);
+		// GNU grep tries a pattern that can match the empty text (each back-reference
+		// matching any text) only where its first candidate starts, which is where the
+		// search starts for such a pattern. Where an empty alternative or a `?` is cut
+		// away from a pattern like that (not a `?` around a group a back-reference names),
+		// and no assertion at its end or at a word's, it is tried at the first start only.
+		let first_start = width(&tree).0 == 0
+			&& !reading.deletions.is_empty()
+			&& !reading.around
+			&& !holds_end_assertion(&tree);
 		let mut edits: Vec<(ast::Span, String)> = Vec::new();
 		for &(span, copies) in &reading.rewrites {
 			let text = &pattern[span.start.offset..span.end.offset];
@@ -998,6 +1021,11 @@ impl IntervalReading {
 		}
 		edits.extend(reading.deletions.iter().map(|&span| (span, String::new())));
 		edits.extend(reading.writes.iter().cloned());
+		for (index, &span) in reading.optional_turns.iter().enumerate() {
+			if pattern[span.start.offset..span.end.offset] == *"(" {
+				edits.push((span, format!("(?P<{OPTIONAL_TURNS}{index}>")));
+			}
+		}
 		for &(span, group) in &reading.references {
 			if reading.silent & (1 << group) != 0 {
 				edits.push((span, r"(?:\b\B)".to_owned()));
@@ -1012,7 +1040,7 @@ impl IntervalReading {
 		for (span, text) in edits {
 			pattern.replace_range(span.start.offset..span.end.offset, &text);
 		}
-		Named { pattern, loops: reading.loops }
+		Named { pattern, loops: reading.loops, first_start }
 	}
 
 	/// Reads the interval `repetition`, whose operand cannot be empty and varies
@@ -1093,6 +1121,15 @@ impl IntervalReading {
 			return named;
 		};
 		let (least, most) = repetition_counts(&repetition.op.kind);
+		if named != 0
+			&& most.is_some_and(|most| most > least)
+			&& let Ast::Group(group) = &*repetition.ast
+			&& matches!(group.kind, ast::GroupKind::CaptureIndex(_))
+		{
+			let start = group.span.start;
+			let end = ast::Position { offset: start.offset + 1, ..start };
+			self.optional_turns.push(ast::Span::new(start, end));
+		}
 		let copies = if least > 0 { least } else { most.unwrap_or(1) };
 		if named == 0 || copies < 2 {
 			return named;
@@ -1132,6 +1169,10 @@ impl IntervalReading {
 			);
 			match cut {
 				Cut::Away(deletions) => self.deletions.extend(deletions),
+				Cut::AwayAround(deletions) => {
+					self.deletions.extend(deletions);
+					self.around = true;
+				},
 				Cut::Silent => {
 					self.silent |= named;
 					return named;
@@ -1309,6 +1350,23 @@ fn single_chars(source: &str, tree: &Ast) -> Option<String> {
 	}
 }
 
+/// Whether `tree` holds an assertion other than at the start of a line or text.
+fn holds_end_assertion(tree: &Ast) -> bool {
+	match tree {
+		Ast::Assertion(assertion) => !matches!(
+			assertion.kind,
+			ast::AssertionKind::StartLine
+				| ast::AssertionKind::StartText
+				| ast::AssertionKind::WordBoundaryStartAngle
+		),
+		Ast::Group(group) => holds_end_assertion(&group.ast),
+		Ast::Repetition(repetition) => holds_end_assertion(&repetition.ast),
+		Ast::Concat(concat) => concat.asts.iter().any(holds_end_assertion),
+		Ast::Alternation(alternation) => alternation.asts.iter().any(holds_end_assertion),
+		_ => false,
+	}
+}
+
 /// Whether `group` stands for a back-reference, as [`name_back_references`]
 /// wrote it.
 fn is_back_reference(group: &ast::Group) -> bool {
@@ -1382,6 +1440,9 @@ fn is_optional(kind: &ast::RepetitionKind) -> bool {
 enum Cut {
 	/// Cut these places away, and the operand is of one fixed width.
 	Away(Vec<ast::Span>),
+	/// The same, where the `?` cut away encloses a group a back-reference names
+	/// and a back-reference names a group above it too.
+	AwayAround(Vec<ast::Span>),
 	/// No cut leaves one fixed width: a back-reference to a group of the
 	/// operand matches nothing.
 	Silent,
@@ -1421,10 +1482,12 @@ fn without_empty_alternative(
 				&& is_optional(&repetition.op.kind)
 				&& fixed(&repetition.ast) =>
 		{
-			if !under_named && enclosing.contains(&repetition.span) {
-				Cut::Plain
-			} else {
+			if !enclosing.contains(&repetition.span) {
 				Cut::Away(vec![repetition.op.span])
+			} else if under_named {
+				Cut::AwayAround(vec![repetition.op.span])
+			} else {
+				Cut::Plain
 			}
 		},
 		Ast::Alternation(alternation) if alternation.asts.len() >= 2 => {
@@ -2568,6 +2631,11 @@ struct Backrefs {
 	/// For the slot that opens a [`POSSESSIVE`] group, a matcher of the single
 	/// characters its loop takes.
 	possessive:  Arc<[Option<Arc<meta::Regex>>]>,
+	/// For each pattern, whether it is tried only at the first start of a search.
+	first_only:  Arc<[bool]>,
+	/// For the slot that opens a group a back-reference reads, whether the group
+	/// is the operand of an interval with optional turns ([`OPTIONAL_TURNS`]).
+	optional_turns: Arc<[bool]>,
 	/// The slots a back-reference reads: those of the groups it names.
 	reads:       Arc<[usize]>,
 	/// Whether each slot is one of [`Self::reads`].
@@ -2595,10 +2663,12 @@ impl Backrefs {
 	/// The search of `patterns`, as [`name_back_references`] wrote them and
 	/// the locale (`utf8`) reads them, under `-w` (`word`), `-x` (`line`) and
 	/// `-i`, with for each the characters taken by the loops before its
-	/// [`POSSESSIVE`] groups (`loops`).
+	/// [`POSSESSIVE`] groups (`loops`), and whether it is tried at the first
+	/// start only (`firsts`).
 	fn new(
 		patterns: &[String],
 		loops: &[Vec<String>],
+		firsts: &[bool],
 		word: bool,
 		line: bool,
 		ignore_case: bool,
@@ -2675,7 +2745,23 @@ impl Backrefs {
 				}
 			}
 		}
-		let first_bytes = Self::first_bytes(&nfa, &targets);
+		let first_only = firsts.to_vec();
+		let mut optional_turns = vec![false; targets.len()];
+		for pid in nfa.patterns() {
+			for (index, name) in info.pattern_names(pid).enumerate().skip(1) {
+				if name.is_some_and(|name| name.starts_with(OPTIONAL_TURNS))
+					&& let Some(slot) = info.slot(pid, index)
+				{
+					optional_turns[slot] = true;
+				}
+			}
+		}
+		// A pattern tried at the first start only could match the empty text before it was cut.
+		let first_bytes = if first_only.contains(&true) {
+			None
+		} else {
+			Self::first_bytes(&nfa, &targets)
+		};
 		let mut reads: Vec<usize> =
 			targets.iter().flatten().flat_map(|&target| [target, target + 1]).collect();
 		reads.sort_unstable();
@@ -2689,6 +2775,8 @@ impl Backrefs {
 			looks: LookMatcher::new(),
 			targets: targets.into(),
 			possessive: possessive.into(),
+			first_only: first_only.into(),
+			optional_turns: optional_turns.into(),
 			reads: reads.into(),
 			read: read.into(),
 			first_bytes,
@@ -2759,8 +2847,11 @@ impl Backrefs {
 		});
 		let mut search = BackrefSearch { backrefs: self, haystack, cache: &mut cache, reading: 0 };
 		search.reading = search.intern();
+		// A pattern that is tried at the first start only is left out past it.
+		let mut first = true;
 		let found = starts.find_map(|start| {
-			search.run(start, longest).map(|end| grep_matcher::Match::new(start, end))
+			let every = std::mem::replace(&mut first, false);
+			search.run(start, longest, every).map(|end| grep_matcher::Match::new(start, end))
 		});
 		search.unwind();
 		cache.forget();
@@ -2950,13 +3041,24 @@ struct BackrefSearch<'a> {
 
 impl BackrefSearch<'_> {
 	/// The end of the longest match that starts at `start` where `longest`,
-	/// else of the first one found. Once one is found, the frames are left
-	/// for [`Self::unwind`].
-	fn run(&mut self, start: usize, longest: bool) -> Option<usize> {
+	/// else of the first one found, of every pattern where `every` and else of
+	/// those tried at the first start only. Once one is found, the frames are
+	/// left for [`Self::unwind`].
+	fn run(&mut self, start: usize, longest: bool, every: bool) -> Option<usize> {
 		let (backrefs, haystack) = (self.backrefs, self.haystack);
 		let nfa = &backrefs.nfa;
 		let mut found = None;
-		self.cache.stack.push(BackrefFrame::Try(nfa.start_anchored(), start));
+		if every || !backrefs.first_only.contains(&true) {
+			self.cache.stack.push(BackrefFrame::Try(nfa.start_anchored(), start));
+		} else {
+			// Past the first start, the patterns tried there only are left out.
+			let kept: Vec<StateID> = nfa
+				.patterns()
+				.filter(|pid| !backrefs.first_only[pid.as_usize()])
+				.filter_map(|pid| nfa.start_pattern(pid))
+				.collect();
+			self.cache.stack.extend(kept.into_iter().rev().map(|state| BackrefFrame::Try(state, start)));
+		}
 		while let Some(frame) = self.cache.stack.pop() {
 			let (mut state, mut at) = match frame {
 				BackrefFrame::Try(state, at) => (state, at),
@@ -3019,6 +3121,17 @@ impl BackrefSearch<'_> {
 							break;
 						}
 						let Some(target) = backrefs.targets[slot] else {
+							// A turn of a group under an interval with optional turns that
+							// matched the empty text, after one that matched, is no turn: GNU
+							// grep does not take it, and the group keeps the text of the turn
+							// before.
+							if slot % 2 == 1
+								&& backrefs.optional_turns[slot - 1]
+								&& self.cache.slots[slot].is_some()
+								&& self.cache.slots[slot - 1] == Some(at)
+							{
+								break;
+							}
 							if backrefs.read[slot] && self.cache.slots[slot] != Some(at) {
 								self.set(slot, at);
 							}
@@ -3209,12 +3322,14 @@ fn split_back_references<'t, P: AsRef<str>>(
 	let mut plain_texts = Vec::with_capacity(translated.len());
 	let mut written = Vec::new();
 	let mut loops = Vec::new();
+	let mut firsts = Vec::new();
 	for (pattern, text) in translated.into_iter().zip(texts) {
 		if has_backreference(pattern.as_ref()) {
 			let classes = reading.classes(pattern.as_ref().into());
 			let named = name_back_references(&classes);
 			written.push(reading.finish(named.pattern));
 			loops.push(named.loops.into_iter().map(|chars| reading.finish(chars)).collect());
+			firsts.push(named.first_start);
 		} else {
 			plain.push(pattern);
 			plain_texts.push(text.as_str());
@@ -3223,7 +3338,7 @@ fn split_back_references<'t, P: AsRef<str>>(
 	let backrefs = if written.is_empty() {
 		None
 	} else {
-		Some(Backrefs::new(&written, &loops, cli.word, cli.line_regexp, ignore_case, utf8)?)
+		Some(Backrefs::new(&written, &loops, &firsts, cli.word, cli.line_regexp, ignore_case, utf8)?)
 	};
 	Ok((plain, plain_texts, backrefs))
 }
@@ -7126,6 +7241,122 @@ mod tests {
 				(expected.0, expected.1.as_bytes()),
 				"LC_ALL={locale} grep {shown:?} on {stdin:?}: {err}"
 			);
+		}
+	}
+
+	/// A turn of a group under an interval with optional turns (`\{1,2\}`) that
+	/// matches the empty text, after a turn that matched, is no turn, as in GNU
+	/// grep 3.11: the groups keep the text of the turn before, so
+	/// `\(\(a\)\?\)\{1,2\}\1\2` counts `0` on `aa` (it needs `aaa`), not `1`. A
+	/// turn under a loop (`\(a*\)*\1b` counts `1` on `ab`), or of a group no
+	/// back-reference reads, is taken as before. Failure mode: the search took the
+	/// empty turn and read the group as the empty text. Each expectation is GNU
+	/// grep 3.11's, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_empty_turn_after_a_turn_of_a_group_under_an_optional_interval_is_no_turn() {
+		for (args, stdin, expected) in [
+			// A turn that matches the empty text after one that matched is no turn: the
+			// groups keep the text of the turn before.
+			(&[&b"-c"[..], br"\(\(a\)\?\)\{1,2\}\1\2"][..], &b"\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(\(a\)\?\)\{1,2\}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{1,2\}\1\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{1,2\}\1\2"], b"aaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{1,2\}\1\2"], b"aab\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\{0,1\}\)\{1,2\}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\{0,1\}\)\{1,2\}\1\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(ab\)\?\)\{1,2\}\1\2"], b"abab\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(ab\)\?\)\{1,2\}\1\2"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\|b\)\?\)\{1,2\}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\|b\)\?\)\{1,2\}\1\2"], b"abb\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\|b\)\?\)\{1,2\}\1\2"], b"aabb\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{1,2\}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{1,2\}\1\2"], b"abab\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\|b\)\{1,2\}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\)\?\|b\)\{1,2\}\1\2"], b"aab\n", (1, b"0\n")),
+			(&[b"-cE", br"((a)?){1,2}\1\2"], b"aa\n", (1, b"0\n")),
+			(&[b"-cE", br"((a)?){1,2}\1\2"], b"aaa\n", (0, b"1\n")),
+			(&[b"-o", br"\(\(a\)\?\)\{1,2\}\1\2"], b"aa\n", (1, b"")),
+			(&[b"-o", br"\(\(a\)\?\)\{1,2\}\1\2"], b"aaa\n", (0, b"aaa\n")),
+			// A turn under a loop, or of a group no back-reference reads, or that matches
+			// text, is taken as before.
+			(&[b"-c", br"\(a\(b\)\?\)\{1,2\}\2"], b"abab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\(b\)\?\)\{1,2\}\2"], b"ababab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{1,2\}\3"], b"abab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\(b\)\?\)\{1,2\}\3"], b"xabab\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{1,2\}\2"], b"aa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a*\)*\1b"], b"ab\n", (0, b"1\n")),
+			(&[b"-o", br"\(a\|\)*\1"], b"ababab\n", (0, b"a\na\na\n")),
+			(&[b"-o", br"\(a*\)*\1b"], b"ab\n", (0, b"ab\n")),
+			(&[b"-x", br"\(a*\)*\1b"], b"ab\n", (0, b"ab\n")),
+			(&[b"-w", br"\(a*\)*\1b"], b"ab\n", (0, b"ab\n")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
+		}
+	}
+
+	/// GNU grep 3.11 tries a pattern that can match the empty text, each
+	/// back-reference matching any text, only where its first candidate starts:
+	/// at the start of the line, or where `-o` goes on. Where an empty
+	/// alternative or a `?` is cut away from such a pattern, so is the search:
+	/// `\(a\|\)\{2\}\1` counts `0` on `xaaa` and prints `aaa` twice for six `a`.
+	/// Failure mode: it matched `aaa` after the `x`. Each expectation is GNU grep
+	/// 3.11's, in C and in C.UTF-8.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_pattern_that_can_be_empty_is_tried_where_the_search_starts_only() {
+		for (args, stdin, expected) in [
+			// An interval over a group with an empty alternative or a `?`, which the search
+			// reads without the empty turn, is tried at the first start only.
+			(&[&b"-c"[..], br"\(a\|\)\{2\}\1"][..], &b"xaaa\n"[..], (1, &b"0\n"[..])),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"aaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"aaab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"baaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"xxaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1"], b"axaaa\n", (1, b"0\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1"], b"aaaaaa\n", (0, b"aaa\naaa\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1"], b"aaabaaa\n", (0, b"aaa\n")),
+			(&[b"-o", br"\(a\|\)\{2\}\1"], b"aaaaaaa\n", (0, b"aaa\naaa\n")),
+			(&[b"-c", br"\(a\|b\|\)\{2\}\1"], b"xabb\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|b\|\)\{2\}\1"], b"abb\n", (0, b"1\n")),
+			(&[b"-o", br"\(a\|b\|\)\{2\}\1"], b"aabaab\n", (1, b"")),
+			(&[b"-o", br"\(a\|b\|\)\{2\}\1"], b"abbabb\n", (0, b"abb\nabb\n")),
+			(&[b"-c", br"\(a\?\)\{2\}\1"], b"xaaa\n", (1, b"0\n")),
+			(&[b"-o", br"\(a\?\)\{2\}\1"], b"aaaaaaa\n", (0, b"aaa\naaa\n")),
+			(&[b"-cE", br"(a|){2}\1"], b"xaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\|b\)\?\)\{2\}\1"], b"aabb\n", (1, b"0\n")),
+			(&[b"-c", br"\(\(a\|b\)\?\)\{2\}\1"], b"abb\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\|b\)\?\)\{2\}\1"], b"xabb\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{0,2\}\1"], b"xaaa\n", (1, b"0\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\|zz"], b"xaaa\n", (1, b"0\n")),
+			// Not at the first start only: a text that cannot be empty, an assertion at its
+			// end, a `?` around a group a back-reference names, and a letter before it.
+			(&[b"-c", br"\(a\|\)\{2\}\1b"], b"xaaab\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1$"], b"xaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(\(a\)\?\)\{2\}\1\2"], b"xaaaa\n", (0, b"1\n")),
+			(&[b"-c", br"x\(a\|\)\{2\}\1"], b"xaaa\n", (0, b"1\n")),
+			(&[b"-c", br"x\(a\|\)\{2\}\1"], b"axaaa\n", (0, b"1\n")),
+			(&[b"-c", br"\(a\|\)\{2\}\1\>"], b"xaaa\n", (0, b"1\n")),
+		] {
+			for locale in ["C", "C.UTF-8"] {
+				let (code, out, err) = run_bytes(args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let line = stdin.escape_ascii();
+				assert_eq!(
+					(code, out.as_slice()),
+					expected,
+					"LC_ALL={locale} grep {shown:?} on {line}: {err}"
+				);
+			}
 		}
 	}
 
