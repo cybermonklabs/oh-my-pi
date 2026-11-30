@@ -1,10 +1,16 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { readRpcSubagentTranscript } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -12,6 +18,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
+/** Larger than any value a cold entry keeps in memory. */
+const BODY = "x".repeat(4096);
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 const SERVER_ERROR = "503 service unavailable: overloaded_error";
 /** What an elide pass leaves in place of a heavy tool result. */
@@ -110,6 +118,66 @@ async function writeSession(dir: string, entries: readonly object[]): Promise<st
 	};
 	await Bun.write(file, [header, ...entries].map(entry => `${JSON.stringify(entry)}\n`).join(""));
 	return file;
+}
+
+const OLD_TURNS = 50;
+
+/**
+ * A resumed long session: OLD_TURNS tool-call turns before the cut of `c1`,
+ * then a kept tail with a heavy tool result and a reply with a large fenced
+ * block, both of which an elide pass shortens, and a usage anchor after them.
+ */
+async function resumeLongSession(dir: string) {
+	const entries: object[] = [];
+	let parent: string | null = null;
+	const push = (id: string, message: object) => {
+		entries.push({ type: "message", id, parentId: parent, timestamp: TIMESTAMP, message });
+		parent = id;
+	};
+	for (let turn = 0; turn < OLD_TURNS; turn++) {
+		push(`a${turn}`, toolCall(`old_${turn}`, `echo ${BODY}`));
+		push(`t${turn}`, toolResult(`old_${turn}`, `old result ${turn} ${BODY}`));
+	}
+	push("keep", { role: "user", content: [{ type: "text", text: "do it" }], timestamp: 4 });
+	entries.push({
+		type: "compaction",
+		id: "c1",
+		parentId: "keep",
+		timestamp: TIMESTAMP,
+		summary: `c1 ${BODY}`,
+		firstKeptEntryId: "keep",
+		tokensBefore: 1000,
+	});
+	parent = "c1";
+	push("call", toolCall("call_heavy", "ls"));
+	push("heavy", toolResult("call_heavy", "X".repeat(20_000)));
+	const fence = `\`\`\`ts\n${"const value = compute(a, b, c, d, e);\n".repeat(200)}\`\`\``;
+	push("fenced", assistant(`Here it is:\n${fence}\nDone.`));
+	push("tail", { role: "user", content: [{ type: "text", text: `newer\n${"tail ".repeat(4_000)}` }], timestamp: 6 });
+	const anchorUsage = { ...assistant("").usage, input: 20_000, totalTokens: 20_008 };
+	push("anchor", assistant("Latest reply.", { usage: anchorUsage }));
+	const file = await writeSession(dir, entries);
+
+	const manager = await SessionManager.open(file, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+	const authStorage = await AuthStorage.create(":memory:");
+	authStorage.keys.setRuntime("anthropic", "test-key");
+	const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!bundled) throw new Error("Expected built-in anthropic model to exist");
+	// Pinned so catalog regeneration cannot move what an elide pass protects.
+	const model = { ...bundled, contextWindow: 200_000, maxTokens: 64_000 };
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [], messages: manager.buildSessionContext().messages },
+		convertToLlm,
+		streamFn: createMockModel({ responses: [] }).stream,
+	});
+	const session = new AgentSession({
+		agent,
+		sessionManager: manager,
+		settings: Settings.isolated({ "compaction.enabled": true, "compaction.autoContinue": false }),
+		modelRegistry: new ModelRegistry(authStorage),
+	});
+	return { session, manager, authStorage };
 }
 
 describe("entry patch records and the readers of a session", () => {
@@ -242,6 +310,30 @@ describe("entry patch records and the readers of a session", () => {
 				await resumed.close();
 			}
 		} finally {
+			await manager.close();
+		}
+	});
+
+	// A running session must not read the bodies of entries before the cut back
+	// from the store: the pass runs on its own after compactions, and on a long
+	// session each read of the whole history blocks the session.
+	it('reads no body of an entry before the cut in a shake("elide") pass that has nothing left to shorten', async () => {
+		using dir = TempDir.createSync("@omp-entry-patch-");
+		const { session, manager, authStorage } = await resumeLongSession(dir.path());
+		try {
+			expect(manager.coldStoreStats().coldEntries).toBeGreaterThan(0);
+			const first = await session.shake("elide");
+			expect(first.toolResultsDropped + first.blocksDropped).toBe(2);
+
+			const before = manager.coldStoreStats().materializations;
+			const second = await session.shake("elide");
+			expect({
+				shortened: second.toolResultsDropped + second.blocksDropped,
+				olderBodiesRead: manager.coldStoreStats().materializations - before,
+			}).toEqual({ shortened: 0, olderBodiesRead: 0 });
+		} finally {
+			await session.dispose();
+			authStorage.close();
 			await manager.close();
 		}
 	});
