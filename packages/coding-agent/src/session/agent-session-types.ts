@@ -422,9 +422,16 @@ export interface AgentSessionConfig {
 	baseSettingsRead?: ReadonlyMap<AnySetting, unknown>;
 	/**
 	 * Digest of the prompt inputs the operator gives explicitly, or undefined when they cannot be compared; a
-	 * resumed transcript's stored prompt is sent again only while it is unchanged.
+	 * resumed transcript's stored prompt is sent again only while it is unchanged, or while {@link operatorFrameDigest}
+	 * is.
 	 */
 	operatorPromptDigest?: string;
+	/**
+	 * Digest of the operator's prompt inputs but the appended text (the system prompt, the custom system prompt and
+	 * the template), or undefined when they cannot be compared: a resumed transcript's stored prompt is sent again
+	 * while it is unchanged, the appended text's changed sections told to the model at the request's tail.
+	 */
+	operatorFrameDigest?: string;
 	/**
 	 * The session a `/tan` clone forks while that session withholds a change (`TanCommandController`): the clone's
 	 * fixed system prompt is that session's build, so a prompt the copied transcript stores is restored under that

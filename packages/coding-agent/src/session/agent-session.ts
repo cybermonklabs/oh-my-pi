@@ -3605,6 +3605,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			baseSystemPrompt: this.agent.state.systemPrompt,
 			baseSettingsRead: config.baseSettingsRead,
 			operatorPromptDigest: config.operatorPromptDigest,
+			operatorFrameDigest: config.operatorFrameDigest,
 			// A `/tan` clone's fixed prompt is its parent's build: a prompt its copied transcript stores is restored
 			// under the parent's operator inputs, read from the parent itself.
 			storedPromptOperatorDigest: config.tanParent ? config.tanParent.#tools.operatorPromptDigest : undefined,
@@ -9895,6 +9896,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async convertMessagesToLlm(messages: AgentMessage[], signal?: AbortSignal, model = this.model): Promise<Message[]> {
 		const readable = model ? await this.#maintenance.messagesForModel(messages, model) : messages;
 		return await this.#providerBoundary.convertMessagesToLlm(readable, signal);
+	}
+
+	/**
+	 * `messages` as a request's context sends them, before the extensions' `context` hooks read it: without the
+	 * instruction-section notices of a restored transcript prompt the session released
+	 * ({@link SessionTools.withoutReleasedSectionNotices}).
+	 */
+	withoutReleasedSectionNotices(messages: AgentMessage[]): AgentMessage[] {
+		return this.#tools.withoutReleasedSectionNotices(messages);
 	}
 
 	/** Apply session-level stream hooks to a direct side request. */

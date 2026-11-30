@@ -72,6 +72,7 @@ import { resolveSpawnPolicy, spawnableAgents } from "../task/spawn-policy";
 import type { AgentDefinition } from "../task/types";
 import type { BlockedKind } from "../utils/run-status";
 import evalPreludeNoticePrompt from "../prompts/system/eval-prelude-notice.md" with { type: "text" };
+import instructionSectionNoticePrompt from "../prompts/system/instruction-section-notice.md" with { type: "text" };
 import perCallModelNoticePrompt from "../prompts/system/per-call-model-notice.md" with { type: "text" };
 import sessionAgentNoticePrompt from "../prompts/system/session-agent-notice.md" with { type: "text" };
 import heldToolRefusalPrompt from "../prompts/system/settings-held-tool-refusal.md" with { type: "text" };
@@ -117,6 +118,14 @@ import { cfgSystemPromptInputs, toolReadsSkillUris } from "../system-prompt";
 import { plainTurnAbortReason } from "./exit-diagnostics";
 
 import type { CustomMessage } from "./messages";
+import {
+	changedSections,
+	isPromptSectionKind,
+	type PromptSectionChange,
+	type PromptSectionRef,
+	promptSectionKey,
+	SKILLS_SECTION,
+} from "./prompt-sections";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { HeldChangeBase, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -327,13 +336,20 @@ interface SessionToolsOptions {
 	/**
 	 * Digest of the prompt inputs the operator gives explicitly (custom prompt, template, appended text), or
 	 * undefined when they cannot be compared. A resumed transcript's stored prompt is sent again only under the
-	 * digest it was stored with (see `SessionTools.#restoreTranscriptPrompt`).
+	 * digest it was stored with, or under the {@link operatorFrameDigest} it was stored with (see
+	 * `SessionTools.#restoreTranscriptPrompt`).
 	 */
 	operatorPromptDigest?: string;
 	/**
+	 * Digest of the operator's prompt inputs but the appended text, or undefined when they cannot be compared. A
+	 * resumed transcript's stored prompt built under the same one is sent again though the appended text changed:
+	 * the model is told of each changed section at the request's tail ({@link INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE}).
+	 */
+	operatorFrameDigest?: string;
+	/**
 	 * The operator digest a stored prompt of the transcript the session starts on must carry for it to be sent again;
 	 * {@link operatorPromptDigest} unless given. A `/tan` clone's fixed prompt is its parent's build, so the clone
-	 * compares its parent's (`AgentSession`'s `tanParent`).
+	 * compares its parent's (`AgentSession`'s `tanParent`), and no frame digest.
 	 */
 	storedPromptOperatorDigest?: string;
 	skills?: readonly Skill[];
@@ -445,6 +461,12 @@ const SKILL_NOTICE_MESSAGE_TYPE = "skill-notice";
 const TASK_AGENT_NOTICE_MESSAGE_TYPE = "task-agent-notice";
 const PER_CALL_MODEL_NOTICE_MESSAGE_TYPE = "per-call-model-notice";
 const SETTINGS_NOTICE_MESSAGE_TYPE = "settings-notice";
+/**
+ * Hidden notice of an instruction section (a section of the appended text, a context file, the skills list) this
+ * process's own build changed from the kept restored transcript prompt: one message per section, at the tail of the
+ * first request after the restore ({@link SessionTools.missingContextNotices}).
+ */
+const INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE = "instruction-section-notice";
 
 /** Custom entry holding the digest of the base prompt the branch's primary model calls are built from. */
 const SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE = "system-prompt-digest";
@@ -481,6 +503,11 @@ interface StoredSystemPrompt {
 	/** {@link SessionToolsOptions.operatorPromptDigest} of the process that stored them. */
 	operatorDigest: string;
 	/**
+	 * {@link SessionToolsOptions.operatorFrameDigest} of the process that stored them: a resumed process under the
+	 * same one sends them again though the appended text changed. Absent from records written before it was added.
+	 */
+	operatorFrameDigest?: string;
+	/**
 	 * Each setting the build of the blocks read, with the value it read ({@link heldSettingRecord}: a credential by id
 	 * only, an unset setting without a value): the values a resumed process that sends the blocks again names as the
 	 * ones they were built with. Absent from records written before it was added.
@@ -503,6 +530,11 @@ interface SystemPromptHold {
 	digest: string;
 	/** When the change was made (Unix milliseconds), by the clock of the process that recorded it. */
 	since: number;
+	/**
+	 * The change is told in full ({@link WithheldChange.toldInFull}): a resumed process that restores the prompt keeps
+	 * it past {@link WITHHELD_CHANGE_MAX_AGE_MS}. Absent otherwise.
+	 */
+	toldInFull?: true;
 }
 
 /**
@@ -552,7 +584,10 @@ interface SystemPromptHeldSettings {
 
 /** What the session records of a change the base prompt a digest names withholds, on any branch. */
 interface RecordedHold {
-	/** When the change was made: the earliest {@link SYSTEM_PROMPT_HOLD_CUSTOM_TYPE} record's time. */
+	/**
+	 * When the change was made: the earliest {@link SYSTEM_PROMPT_HOLD_CUSTOM_TYPE} record's time, of those not told
+	 * in full where there are any.
+	 */
 	since: number;
 	/** Each setting a {@link SYSTEM_PROMPT_HELD_SETTINGS_CUSTOM_TYPE} record names, by id: the earliest record of it. */
 	settings: ReadonlyMap<string, HeldSettingRecord>;
@@ -561,6 +596,8 @@ interface RecordedHold {
 	 * settings notices gave the time it goes out.
 	 */
 	holds: ReadonlySet<string>;
+	/** Every hold record carries {@link SystemPromptHold.toldInFull}, and none of the settings records names a setting. */
+	toldInFull: boolean;
 }
 
 /**
@@ -603,13 +640,21 @@ interface WithheldChange {
 	 * takes its place ({@link SessionTools.followTranscriptCopy}).
 	 */
 	sessionId: string;
+	/**
+	 * The model is told of the change in full while it is withheld: a kept restored transcript prompt that holds no
+	 * setting, whose changed instruction sections the instruction-section notices tell
+	 * ({@link INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE}). It waits past {@link WITHHELD_CHANGE_MAX_AGE_MS}, until a lapse
+	 * (a compaction's and a change of the model's included) or a move to another transcript sends it.
+	 */
+	readonly toldInFull: boolean;
 }
 
 /**
  * Whether `change` goes out at the next request: the prompt cache entry it keeps has `lapsed` (or the next request
  * cannot read it), the reason to withhold it ended ({@link WithheldChange.due}), or it is
- * {@link WITHHELD_CHANGE_MAX_AGE_MS} old, whatever requests kept the entry warm meanwhile. A change dated after the
- * clock is dated at the clock first, so it waits at most that long by this clock.
+ * {@link WITHHELD_CHANGE_MAX_AGE_MS} old, whatever requests kept the entry warm meanwhile, unless it is told in full
+ * ({@link WithheldChange.toldInFull}). A change dated after the clock is dated at the clock first, so it waits at most
+ * that long by this clock.
  */
 function withheldChangeDue(change: WithheldChange, lapsed: boolean): boolean {
 	const now = Date.now();
@@ -618,7 +663,7 @@ function withheldChangeDue(change: WithheldChange, lapsed: boolean): boolean {
 		// A record of the later time does not record this one.
 		change.recordedOn = undefined;
 	}
-	return lapsed || change.due || now - change.since >= WITHHELD_CHANGE_MAX_AGE_MS;
+	return lapsed || change.due || (!change.toldInFull && now - change.since >= WITHHELD_CHANGE_MAX_AGE_MS);
 }
 
 /** When `change` goes out at the latest, as the settings notice and the held-tool refusal give it (ISO 8601). */
@@ -820,16 +865,19 @@ function isListedSkills(value: unknown): value is StoredSystemPrompt["skills"] {
 /**
  * The prompt a branch entry stores, or `undefined` when it is no such record or a malformed one: one without the
  * devices and skills it lists cannot tell the `xd://` and skill notices what the model holds. A record whose
- * {@link StoredSystemPrompt.settingsRead} is missing or malformed is read without it.
+ * {@link StoredSystemPrompt.settingsRead} or {@link StoredSystemPrompt.operatorFrameDigest} is missing or malformed is
+ * read without it.
  */
 function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | undefined {
 	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE || !isRecord(entry.data)) {
 		return undefined;
 	}
-	const { digest, blocks, toolNames, xdevNames, skills, operatorDigest, settingsRead } = entry.data;
+	const { digest, blocks, toolNames, xdevNames, skills, operatorDigest, operatorFrameDigest, settingsRead } =
+		entry.data;
 	if (typeof digest !== "string" || typeof operatorDigest !== "string" || !isListedSkills(skills)) return undefined;
 	if (!isStringList(blocks) || !isStringList(toolNames) || !isStringList(xdevNames)) return undefined;
 	const stored: StoredSystemPrompt = { digest, blocks, toolNames, xdevNames, skills, operatorDigest };
+	if (typeof operatorFrameDigest === "string") stored.operatorFrameDigest = operatorFrameDigest;
 	if (isHeldSettingRecords(settingsRead)) stored.settingsRead = settingsRead;
 	return stored;
 }
@@ -839,8 +887,9 @@ function promptHoldOfEntry(entry: SessionEntry): SystemPromptHold | undefined {
 	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_HOLD_CUSTOM_TYPE || !isRecord(entry.data)) {
 		return undefined;
 	}
-	const { digest, since } = entry.data;
-	return typeof digest === "string" && typeof since === "number" ? { digest, since } : undefined;
+	const { digest, since, toldInFull } = entry.data;
+	if (typeof digest !== "string" || typeof since !== "number") return undefined;
+	return toldInFull === true ? { digest, since, toldInFull } : { digest, since };
 }
 
 /** The digest of the prompt whose holds a branch entry ends, or `undefined` when it is no such record. */
@@ -958,6 +1007,92 @@ interface EvalPreludeNoticeDetails {
 interface SkillNoticeDetails {
 	announced: Array<{ name: string; description: string }>;
 	removed: string[];
+}
+
+/**
+ * Data of an {@link INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE} message: the section of the kept restored transcript
+ * prompt it puts right, and what it tells of it.
+ */
+interface InstructionSectionNoticeDetails extends PromptSectionRef {
+	/** Digest of the restored prompt whose section the notice puts right, as {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} records it. */
+	digest: string;
+	/**
+	 * What the notice tells: the text this process's own build gives the section is new (`added`) or replaces the
+	 * prompt's (`changed`), the section no longer applies (`removed`), or the prompt's text applies again in place of
+	 * what an earlier notice gave (`reverted`: a later restart's build has the prompt's text once more).
+	 */
+	change: PromptSectionChange["change"] | "reverted";
+	/** The section's text the notice gives; absent for a removed or reverted section. */
+	text?: string;
+}
+
+/** An instruction-section notice's details, or undefined for a malformed one. */
+function instructionSectionNoticeDetails(message: CustomMessage): InstructionSectionNoticeDetails | undefined {
+	const { details } = message;
+	if (!isRecord(details)) return undefined;
+	const { digest, kind, name, ordinal, change, text } = details;
+	if (typeof digest !== "string" || !isPromptSectionKind(kind) || typeof name !== "string") return undefined;
+	if (typeof ordinal !== "number" || (text !== undefined && typeof text !== "string")) return undefined;
+	if (change !== "added" && change !== "changed" && change !== "removed" && change !== "reverted") return undefined;
+	return text === undefined ? { digest, kind, name, ordinal, change } : { digest, kind, name, ordinal, change, text };
+}
+
+/** An instruction-section notice in a context, with its details. */
+interface ToldSection {
+	readonly message: CustomMessage;
+	readonly details: InstructionSectionNoticeDetails;
+}
+
+/**
+ * The newest instruction-section notice of each section of the prompt `digest` names among `messages`, by
+ * {@link promptSectionKey}: what the model was last told of that section.
+ */
+function toldSections(messages: readonly AgentMessage[], digest: string): Map<string, ToldSection> {
+	const told = new Map<string, ToldSection>();
+	for (const message of messages) {
+		if (message.role !== "custom" || message.customType !== INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE) continue;
+		const details = instructionSectionNoticeDetails(message);
+		if (details?.digest === digest) told.set(promptSectionKey(details), { message, details });
+	}
+	return told;
+}
+
+/**
+ * Whether `told` tells the section as it is due: with `change`'s text, or, with no change, as the prompt gives it
+ * (a reverted notice).
+ */
+function tellsSectionAsDue(told: InstructionSectionNoticeDetails, change: PromptSectionChange | undefined): boolean {
+	return change ? told.change === change.change && told.text === change.text : told.change === "reverted";
+}
+
+/** The hidden notice telling `change` of `section` of the restored prompt `digest`, with the section's `text`. */
+function instructionSectionNotice(
+	digest: string,
+	section: PromptSectionRef,
+	change: InstructionSectionNoticeDetails["change"],
+	text: string | undefined,
+): CustomMessage<InstructionSectionNoticeDetails> {
+	const { kind, name, ordinal } = section;
+	const details: InstructionSectionNoticeDetails = { digest, kind, name, ordinal, change };
+	if (text !== undefined) details.text = text;
+	return {
+		role: "custom",
+		customType: INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE,
+		content: prompt.render(instructionSectionNoticePrompt, {
+			heading: kind === "heading" ? name : undefined,
+			ordinal: ordinal > 1 ? ordinal : undefined,
+			file: kind === "file" ? name : undefined,
+			skills: kind === "skills",
+			added: change === "added",
+			removed: change === "removed",
+			reverted: change === "reverted",
+			text,
+		}),
+		details,
+		attribution: "agent",
+		display: false,
+		timestamp: Date.now(),
+	};
 }
 
 /**
@@ -1122,6 +1257,19 @@ function noticedSettingStarts(
 interface RestoredPrompt extends WithheldChange, HeldSettings {
 	/** The stored blocks, restored as the base; {@link WithheldChange.digest} is theirs. */
 	readonly base: readonly string[];
+	/** What its instruction sections differ in from this process's own build, once read ({@link SessionTools.#restoredSections}). */
+	sections?: RestoredSections;
+}
+
+/**
+ * What a kept restored transcript prompt's instruction sections differ in from this process's own build, read at the
+ * first request after the restore and told by the instruction-section notices from then on.
+ */
+interface RestoredSections {
+	/** Each section the build adds, changes or removes ({@link changedSections}), by {@link promptSectionKey}. */
+	readonly changes: ReadonlyMap<string, PromptSectionChange>;
+	/** The skills the build lists, each with its description: what the `<skills>` section's notice tells. */
+	readonly skills: ReadonlyMap<string, string>;
 }
 
 /**
@@ -1454,6 +1602,14 @@ export class SessionTools {
 	readonly #operatorPromptDigest: string | undefined;
 	/** {@link SessionToolsOptions.storedPromptOperatorDigest}, else {@link #operatorPromptDigest}. */
 	readonly #storedPromptOperatorDigest: string | undefined;
+	/** {@link SessionToolsOptions.operatorFrameDigest}: what this process stores beside a prompt. */
+	readonly #operatorFrameDigest: string | undefined;
+	/**
+	 * The frame digest a stored prompt of the transcript the session starts on may carry instead of
+	 * {@link #storedPromptOperatorDigest} for it to be sent again: {@link #operatorFrameDigest}, but none for a `/tan`
+	 * clone, whose gate compares its parent's operator digest alone.
+	 */
+	readonly #storedPromptOperatorFrameDigest: string | undefined;
 	/**
 	 * The session started from the restored transcript's stored prompt ({@link #restoreTranscriptPrompt}), which
 	 * counts as committed; false again once the session moves to another transcript ({@link leaveRestoredTranscript}).
@@ -1671,6 +1827,9 @@ export class SessionTools {
 		this.#promptSettingsRead = options.baseSettingsRead ?? NO_SETTINGS;
 		this.#operatorPromptDigest = options.operatorPromptDigest;
 		this.#storedPromptOperatorDigest = options.storedPromptOperatorDigest ?? options.operatorPromptDigest;
+		this.#operatorFrameDigest = options.operatorFrameDigest;
+		this.#storedPromptOperatorFrameDigest =
+			options.storedPromptOperatorDigest === undefined ? options.operatorFrameDigest : undefined;
 		// The startup prompt was built from the construction slate, so it lists these tools and devices.
 		this.#startupListing = {
 			toolNames: host.agent.state.tools.map(tool => tool.name),
@@ -3399,7 +3558,8 @@ export class SessionTools {
 	/**
 	 * Stores the base prompt blocks `digest` names on the current branch, once
 	 * per digest, for a resumed process to send again (see
-	 * {@link #restoreTranscriptPrompt}), with the settings their build read
+	 * {@link #restoreTranscriptPrompt}), with the operator digests of the
+	 * inputs they were built from and the settings their build read
 	 * ({@link #promptSettingsRead}; a credential by id only). Only the current
 	 * base is at hand: a reply produced under an older one (a forced rebuild
 	 * committed while it streamed) leaves its digest without blocks. Nothing
@@ -3419,6 +3579,7 @@ export class SessionTools {
 			operatorDigest,
 			settingsRead: [...this.#promptSettingsRead].map(([setting, value]) => heldSettingRecord(setting, value)),
 		};
+		if (this.#operatorFrameDigest !== undefined) stored.operatorFrameDigest = this.#operatorFrameDigest;
 		this.#host.sessionManager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, stored);
 	}
 
@@ -3444,9 +3605,9 @@ export class SessionTools {
 	 * since it last recorded another prompt or ended a hold on this one, and the
 	 * settings it holds with the values that prompt was built with
 	 * ({@link SYSTEM_PROMPT_HELD_SETTINGS_CUSTOM_TYPE}), each the branch does not
-	 * name since then. A spent hold on the same prompt ({@link #spentHold}) is
-	 * ended first, so the records follow the end. Nothing reads them when the
-	 * operator inputs cannot be compared, so nothing is recorded then.
+	 * name since then. A change told in full ({@link WithheldChange.toldInFull}) carries that mark in its record. A
+	 * spent hold on the same prompt ({@link #spentHold}) is ended first, so the records follow the end. Nothing reads
+	 * them when the operator inputs cannot be compared, so nothing is recorded then.
 	 */
 	#recordWithheldChange(change: WithheldChange & HeldSettings): void {
 		if (!this.#writesHoldRecords(change)) return;
@@ -3464,7 +3625,13 @@ export class SessionTools {
 			const entry = branch[index];
 			if (promptHoldEndOfEntry(entry) === change.digest) break;
 			const withheld = promptHoldOfEntry(entry);
-			if (withheld?.digest === change.digest && withheld.since === change.since) dated = true;
+			if (
+				withheld?.digest === change.digest &&
+				withheld.since === change.since &&
+				(withheld.toldInFull === true) === change.toldInFull
+			) {
+				dated = true;
+			}
 			const named = heldSettingsOfEntry(entry);
 			if (named?.digest === change.digest && named.hold === change.id) {
 				for (const setting of unnamed.keys()) {
@@ -3475,7 +3642,9 @@ export class SessionTools {
 			if (dated && unnamed.size === 0) return;
 		}
 		if (!dated) {
-			const record: SystemPromptHold = { digest: change.digest, since: change.since };
+			const record: SystemPromptHold = change.toldInFull
+				? { digest: change.digest, since: change.since, toldInFull: true }
+				: { digest: change.digest, since: change.since };
 			this.#host.sessionManager.appendCustomEntry(SYSTEM_PROMPT_HOLD_CUSTOM_TYPE, record);
 		}
 		if (unnamed.size === 0) return;
@@ -3520,9 +3689,10 @@ export class SessionTools {
 
 	/**
 	 * A change the base prompt `digest` names has withheld from this session's transcript since `since`: not due, on
-	 * no branch view yet, and `recorded` when the session holds a hold record of it that no end record ended.
+	 * no branch view yet, `recorded` when the session holds a hold record of it that no end record ended, and
+	 * `toldInFull` ({@link WithheldChange.toldInFull}).
 	 */
-	#withheldChange(digest: string, since: number, recorded: boolean): WithheldChange {
+	#withheldChange(digest: string, since: number, recorded: boolean, toldInFull = false): WithheldChange {
 		return {
 			digest,
 			since,
@@ -3530,6 +3700,7 @@ export class SessionTools {
 			recordedOn: undefined,
 			recorded,
 			sessionId: this.#host.sessionManager.getSessionId(),
+			toldInFull,
 		};
 	}
 
@@ -3541,7 +3712,9 @@ export class SessionTools {
 	 * {@link SYSTEM_PROMPT_HOLD_END_CUSTOM_TYPE} record naming it, on any branch;
 	 * and the settings each {@link SYSTEM_PROMPT_HELD_SETTINGS_CUSTOM_TYPE} record
 	 * naming it in that span names, with the holds those records belong to.
-	 * Undefined when no hold record is there.
+	 * Undefined when no hold record is there. Records told in full
+	 * ({@link SystemPromptHold.toldInFull}) date the change only where no other
+	 * record does: what they withheld was told, so it bounds nothing.
 	 * The change was made to the process, not to a branch: `/tree` onto a branch
 	 * that holds no record of it, before a restart, leaves it no less old, and a
 	 * change that went out on another branch went out of the process.
@@ -3551,24 +3724,32 @@ export class SessionTools {
 		const other = otherPromptRecordIndex(branch, digest);
 		const entries = this.#host.sessionManager.getEntries();
 		let since: number | undefined;
+		// The earliest record not told in full, which bounds the change.
+		let boundSince: number | undefined;
 		let settings = new Map<string, HeldSettingRecord>();
 		let holds = new Set<string>();
 		for (let index = other < 0 ? 0 : entries.indexOf(branch[other]) + 1; index < entries.length; index++) {
 			const entry = entries[index];
 			if (promptHoldEndOfEntry(entry) === digest) {
 				since = undefined;
+				boundSince = undefined;
 				settings = new Map();
 				holds = new Set();
 				continue;
 			}
 			const withheld = promptHoldOfEntry(entry);
-			if (withheld?.digest === digest) since = Math.min(withheld.since, since ?? withheld.since);
+			if (withheld?.digest === digest) {
+				since = Math.min(withheld.since, since ?? withheld.since);
+				if (!withheld.toldInFull) boundSince = Math.min(withheld.since, boundSince ?? withheld.since);
+			}
 			const named = heldSettingsOfEntry(entry);
 			if (named?.digest !== digest) continue;
 			holds.add(named.hold);
 			for (const record of named.settings) if (!settings.has(record.id)) settings.set(record.id, record);
 		}
-		return since === undefined ? undefined : { since, settings, holds };
+		if (since === undefined) return undefined;
+		const toldInFull = boundSince === undefined && settings.size === 0;
+		return { since: boundSince ?? since, settings, holds, toldInFull };
 	}
 
 	/**
@@ -3588,7 +3769,9 @@ export class SessionTools {
 	/**
 	 * Starts a resumed transcript from the prompt its newest reply was sent
 	 * with, when the branch stores it, this process built another one from
-	 * the same operator inputs, and the next request reads the transcript's
+	 * the same operator inputs, or from the same ones but the appended text
+	 * (the frame digest, {@link #builtFromOperatorInputs}), and the next
+	 * request reads the transcript's
 	 * live cache entry. The rest of a startup build is raced against
 	 * deadlines or read from caches another process filled (skill descriptions,
 	 * context files, the workspace tree, tools that register late), and a changed
@@ -3610,6 +3793,15 @@ export class SessionTools {
 	 * whichever branch ({@link #recordedHold}), a record dated after the
 	 * clock counting from now; a restored prompt is released as soon as that or
 	 * any other reason to keep it ends ({@link replaceRestoredPromptIfDue}).
+	 * A stored prompt that holds no setting withholds only what its own build
+	 * changes, and each changed instruction section (of the appended text, a
+	 * context file, the skills list) reaches the model as an
+	 * instruction-section notice at the first request's tail
+	 * ({@link missingContextNotices}): the change is told in full
+	 * ({@link WithheldChange.toldInFull}), so no age releases it, and the
+	 * stored prompt is kept until a lapse, a compaction, a change of the model
+	 * or a move to another transcript, a later restart's included (its hold
+	 * record carries the mark).
 	 * The settings a held change the session records holds go into the
 	 * settings notice ({@link takeSettingsNotice}), each with the value the
 	 * stored prompt was built with, so the model learns of a change held
@@ -3650,8 +3842,11 @@ export class SessionTools {
 			if (this.#restoreStoredPrompt(promptDigest, operatorDigest)) return;
 			const stored = this.#storedPrompt(promptDigest);
 			const recorded =
-				stored && stored.operatorDigest !== operatorDigest ? this.#recordedHold(promptDigest) : undefined;
-			if (recorded && Date.now() < recorded.since + WITHHELD_CHANGE_MAX_AGE_MS) {
+				stored && !this.#builtFromOperatorInputs(stored, operatorDigest)
+					? this.#recordedHold(promptDigest)
+					: undefined;
+			// A change told in full held nothing back whose release the settings notice must tell.
+			if (recorded && !recorded.toldInFull && Date.now() < recorded.since + WITHHELD_CHANGE_MAX_AGE_MS) {
 				this.#restoredTranscript = { ...restored, unkeptHold: true };
 			}
 			return;
@@ -3663,13 +3858,28 @@ export class SessionTools {
 	}
 
 	/**
+	 * Whether `stored` was built from operator inputs a resumed process sends it again under: the ones
+	 * `operatorDigest` names, or the same ones but the appended text ({@link #storedPromptOperatorFrameDigest}), whose
+	 * changed sections the instruction-section notices tell. A record written before the frame digest was stored
+	 * matches on `operatorDigest` alone.
+	 */
+	#builtFromOperatorInputs(stored: StoredSystemPrompt, operatorDigest: string): boolean {
+		const frame = this.#storedPromptOperatorFrameDigest;
+		return stored.operatorDigest === operatorDigest || (frame !== undefined && stored.operatorFrameDigest === frame);
+	}
+
+	/**
 	 * Restores the prompt the branch stores for `promptDigest` as the base, in place of this process's own build, when
 	 * {@link #restoreTranscriptPrompt} keeps it, and returns whether it did. `recorded` is the session's record of the
 	 * change it withholds ({@link #recordedHold}), read here when not given.
 	 */
 	#restoreStoredPrompt(promptDigest: string, operatorDigest: string, recorded?: RecordedHold): boolean {
 		const stored = this.#storedPrompt(promptDigest);
-		if (stored?.operatorDigest !== operatorDigest || systemPromptDigest(stored.blocks) !== stored.digest) {
+		if (
+			!stored ||
+			!this.#builtFromOperatorInputs(stored, operatorDigest) ||
+			systemPromptDigest(stored.blocks) !== stored.digest
+		) {
 			return false;
 		}
 		if (!this.#host.transcriptPromptCacheLive(promptDigest)) return false;
@@ -3691,8 +3901,14 @@ export class SessionTools {
 		if (!before) return false;
 		const restoredPrompt: RestoredPrompt = {
 			base: stored.blocks,
-			// The earliest the session records, else the restore.
-			...this.#withheldChange(promptDigest, recorded?.since ?? Date.now(), recorded !== undefined),
+			// The earliest the session records, else the restore. With no setting held, what the prompt withholds is
+			// told in full, unless a record of a change that was not dates it.
+			...this.#withheldChange(
+				promptDigest,
+				recorded?.since ?? Date.now(),
+				recorded !== undefined,
+				before.size === 0 && (recorded?.toldInFull ?? true),
+			),
 			id: crypto.randomUUID(),
 			before,
 			notices: [],
@@ -4068,7 +4284,8 @@ export class SessionTools {
 	/**
 	 * The notices derived from the context that a request lacks, given its custom messages `byType`, its
 	 * `systemPrompt` and the enabled tool names: {@link #xdevMountNotice} (unless a prompt deferred it, see
-	 * {@link takeXdevMountNotice}), {@link takeToolRosterNotice} and the {@link historyNotices}, each built from the
+	 * {@link takeXdevMountNotice}), {@link takeToolRosterNotice}, the instruction-section notices of a kept restored
+	 * transcript prompt ({@link #instructionSectionNotices}) and the {@link historyNotices}, each built from the
 	 * messages of its own kind. The prompt carries them before its message; a request whose context lost one since (a
 	 * compaction between tool calls) or that a change since leaves untold gets it here.
 	 */
@@ -4082,8 +4299,100 @@ export class SessionTools {
 				? undefined
 				: this.#xdevMountNotice(customMessagesOf(byType, XDEV_MOUNT_NOTICE_MESSAGE_TYPE), systemPrompt),
 			this.takeToolRosterNotice(customMessagesOf(byType, TOOL_ROSTER_NOTICE_MESSAGE_TYPE), systemPrompt),
+			...this.#instructionSectionNotices(customMessagesOf(byType, INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE)),
 			...this.historyNotices(byType, enabledToolNames, systemPrompt),
 		].filter(notice => notice !== undefined);
+	}
+
+	/**
+	 * What the kept restored transcript prompt `restored` differs in from this process's own build in its instruction
+	 * sections ({@link changedSections}), with the skills that build lists: read at the first request after the
+	 * restore, and told by the instruction-section notices from then on. The instruction texts are read once, at
+	 * startup; a skill that changes later is told by the skill notice ({@link takeSkillNotice}).
+	 */
+	#restoredSections(restored: RestoredPrompt): RestoredSections {
+		if (restored.sections) return restored.sections;
+		const standIn = this.#baseStandIn;
+		const build = standIn?.base === restored.base ? standIn.build : restored.base;
+		restored.sections = {
+			changes: new Map(changedSections(restored.base, build).map(change => [promptSectionKey(change), change])),
+			skills: listedSkillDescriptions(this.#promptSkills),
+		};
+		return restored.sections;
+	}
+
+	/**
+	 * The instruction-section notices a request lacks, given those its context holds (`told`). While the restored
+	 * transcript prompt is kept: one for each instruction section this process's own build adds, changes or removes
+	 * ({@link #restoredSections}) that the newest notice of it in the context does not give so, and one for each
+	 * section such a notice names that the build leaves as the prompt has it (a later restart's build holds the
+	 * prompt's text again). None once the prompt is released: the system prompt then carries the current texts.
+	 */
+	#instructionSectionNotices(told: readonly AgentMessage[]): CustomMessage<InstructionSectionNoticeDetails>[] {
+		const restored = this.#keptRestoredPrompt();
+		if (!restored) return [];
+		const { changes } = this.#restoredSections(restored);
+		const given = toldSections(told, restored.digest);
+		const notices: CustomMessage<InstructionSectionNoticeDetails>[] = [];
+		for (const [key, change] of changes) {
+			const newest = given.get(key);
+			if (newest && tellsSectionAsDue(newest.details, change)) continue;
+			notices.push(instructionSectionNotice(restored.digest, change, change.change, change.text));
+		}
+		for (const [key, newest] of given) {
+			if (changes.has(key) || tellsSectionAsDue(newest.details, undefined)) continue;
+			notices.push(instructionSectionNotice(restored.digest, newest.details, "reverted", undefined));
+		}
+		return notices;
+	}
+
+	/**
+	 * While the restored transcript prompt is kept, the skills the instruction-section notice of its `<skills>`
+	 * section tells (this process's own build's list; none once the section is gone; the prompt's own once a notice
+	 * gave another and a later build has the prompt's again), and since when it tells them: the time of the newest such
+	 * notice among `messages` that tells the section as due, else after every message there (the notice is due at this
+	 * request, {@link #instructionSectionNotices}). Undefined when no notice of the section is or was due: the
+	 * prompt's own list stands.
+	 */
+	#toldSkillList(
+		messages: readonly AgentMessage[],
+	): { skills: ReadonlyMap<string, string>; since: number } | undefined {
+		const restored = this.#keptRestoredPrompt();
+		if (!restored) return undefined;
+		const key = promptSectionKey(SKILLS_SECTION);
+		const sections = this.#restoredSections(restored);
+		const change = sections.changes.get(key);
+		const newest = toldSections(messages, restored.digest).get(key);
+		if (!change && !newest) return undefined;
+		let skills: ReadonlyMap<string, string> = this.#basePromptSkills();
+		if (change) skills = change.change === "removed" ? new Map() : sections.skills;
+		const current = newest !== undefined && tellsSectionAsDue(newest.details, change);
+		return { skills, since: current ? newest.message.timestamp : Number.POSITIVE_INFINITY };
+	}
+
+	/**
+	 * `messages`, a request's context, without the instruction-section notices of a prompt that is not the base: the
+	 * restored transcript prompt they told the sections of was released (at a compaction, a lapse of the cache entry,
+	 * a change of the model, a move to another transcript), so the system prompt carries the current texts, and the
+	 * request writes the whole prompt anyway, so leaving them out costs no cache write. While that prompt is the base
+	 * (kept, or kept as its own build) they stay. The transcript keeps them; `messages` itself is not changed, and is
+	 * returned as it is when it holds no such notice.
+	 */
+	withoutReleasedSectionNotices(messages: AgentMessage[]): AgentMessage[] {
+		let digest: string | undefined;
+		let sent: AgentMessage[] | undefined;
+		for (let index = 0; index < messages.length; index++) {
+			const message = messages[index];
+			if (message.role === "custom" && message.customType === INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE) {
+				digest ??= this.currentPromptDigest();
+				if (instructionSectionNoticeDetails(message)?.digest !== digest) {
+					sent ??= messages.slice(0, index);
+					continue;
+				}
+			}
+			sent?.push(message);
+		}
+		return sent ?? messages;
 	}
 
 	/**
@@ -4104,7 +4413,11 @@ export class SessionTools {
 			this.takeSessionAgentNotice(customMessagesOf(byType, SESSION_AGENT_NOTICE_TYPE)),
 			this.takeTaskAgentNotice(customMessagesOf(byType, TASK_AGENT_NOTICE_MESSAGE_TYPE), enabledToolNames),
 			this.takePerCallModelNotice(customMessagesOf(byType, PER_CALL_MODEL_NOTICE_MESSAGE_TYPE), enabledToolNames),
-			this.takeSkillNotice(customMessagesOf(byType, SKILL_NOTICE_MESSAGE_TYPE), enabledToolNames),
+			this.takeSkillNotice(
+				customMessagesOf(byType, SKILL_NOTICE_MESSAGE_TYPE),
+				enabledToolNames,
+				customMessagesOf(byType, INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE),
+			),
 			this.takeSettingsNotice(
 				customMessagesOf(byType, SETTINGS_NOTICE_MESSAGE_TYPE),
 				customMessagesOf(byType, XDEV_MOUNT_NOTICE_MESSAGE_TYPE),
@@ -4317,18 +4630,24 @@ export class SessionTools {
 	/**
 	 * Builds the hidden notice of skills the live registry has gained, changed or lost since the system
 	 * prompt and the notices still in context listed them: the skills a prompt whose bytes the branch stores lists
-	 * ({@link PromptListing.skills}), else the ones this process's prompt renders. A changed description is
-	 * announced again because the model routes on it. Gated like the prompt's skill list: `skillful` on and an
+	 * ({@link PromptListing.skills}), else the ones this process's prompt renders. While a kept restored transcript
+	 * prompt's `<skills>` section is told by an instruction-section notice (`sectionNotices`, the agent's context
+	 * unless given; or due at this request), the list that notice tells stands in for the prompt's, and only the skill
+	 * notices after it count: the section notice tells that change, and this notice none of it. A changed description
+	 * is announced again because the model routes on it. Gated like the prompt's skill list: `skillful` on and an
 	 * enabled tool, top-level or `xd://`-mounted, that reads `skill://`.
 	 */
 	takeSkillNotice(
 		messages: readonly AgentMessage[] = this.#host.agent.state.messages,
 		enabledToolNames: readonly string[] = this.getEnabledToolNames(),
+		sectionNotices: readonly AgentMessage[] = messages,
 	): CustomMessage<SkillNoticeDetails> | undefined {
 		if (!this.#listsSkills(enabledToolNames)) return undefined;
-		const known = new Map(this.#basePromptSkills());
+		const told = this.#toldSkillList(sectionNotices);
+		const known = new Map(told?.skills ?? this.#basePromptSkills());
 		for (const message of messages) {
 			if (message.role !== "custom" || message.customType !== SKILL_NOTICE_MESSAGE_TYPE) continue;
+			if (told && message.timestamp < told.since) continue;
 			const details = message.details;
 			if (!isRecord(details) || !Array.isArray(details.announced) || !Array.isArray(details.removed)) continue;
 			for (const entry of details.announced) {
@@ -5232,7 +5551,9 @@ export class SessionTools {
 	 * model of it ({@link #restoreTranscriptPrompt}). A hold on a restored transcript prompt holds the settings the
 	 * session records as held from it too, with the values that prompt was built with, and goes on from the notices that
 	 * told the model of them; it goes out when that prompt does ({@link replaceRestoredPromptIfDue}), so it is dated
-	 * from the change that prompt withholds, and its notice and its refusals give that time. Returns the hold to extend,
+	 * from the change that prompt withholds, and its notice and its refusals give that time; a prompt whose change is
+	 * told in full ({@link WithheldChange.toldInFull}) bounds nothing, so the settings change dates the hold then.
+	 * Returns the hold to extend,
 	 * or undefined when the rebuild runs now: no settings change started it, or nothing is bound. Unlike
 	 * {@link #implicitRebuildBinding}, the prompt the session was created with binds as soon as a reply was produced
 	 * under it or a call sent with it, before any rebuild committed.
@@ -5245,8 +5566,13 @@ export class SessionTools {
 			const before = new Map(restored?.before);
 			held = {
 				id: restored?.id ?? crypto.randomUUID(),
-				// A kept restored prompt goes out with the change: it is as old as the change that prompt withholds.
-				...this.#withheldChange(this.currentPromptDigest(), restored?.since ?? Date.now(), false),
+				// A kept restored prompt goes out with the change: it is as old as the change that prompt withholds,
+				// unless that change is told in full, which bounds nothing: then the settings change dates the hold.
+				...this.#withheldChange(
+					this.currentPromptDigest(),
+					restored && !restored.toldInFull ? restored.since : Date.now(),
+					false,
+				),
 				before,
 				notices: restored?.notices ?? [],
 				disabledTools: new Map(),

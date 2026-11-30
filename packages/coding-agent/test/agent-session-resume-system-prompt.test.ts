@@ -11,10 +11,14 @@ import { reloadOverlay } from "./helpers/agent-session-setup";
 import {
 	answer,
 	continuesCachedPrompt,
+	copiesIn,
+	firstPromptDifference,
 	gatewayModelsYml,
 	gatewaySessionOptions,
+	instructionSectionNotices,
 	type MessagesRequest,
 	mockGatewayFetch,
+	mockHindsightGatewayFetch,
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
 
@@ -26,6 +30,14 @@ interface ProcessInputs {
 	agentsMd: string;
 	appendSystemPrompt: string;
 	overlay?: string;
+	/** The gateway model the process runs on; claude-opus-5-5 unless given. */
+	modelId?: string;
+	/** A prompt function in place of the process's own prompt: its operator inputs cannot be compared. */
+	systemPrompt?: (defaultPrompt: string[]) => string[];
+	/** What the Hindsight server answers each recall with; the overlay names the server and bank. */
+	recall?: string;
+	/** The entry lifetime the gateway's replies report their cache writes under; no split unless given. */
+	cacheWriteTtl?: "5m" | "1h";
 }
 
 interface ProcessRun {
@@ -33,6 +45,8 @@ interface ProcessRun {
 	sessionFile: string;
 	/** The `system-prompt-digest` records on the branch when the process exits. */
 	promptDigests: unknown[];
+	/** How many prompts the branch stores for a resumed process to send again (`system-prompt` records) at exit. */
+	storedPrompts: number;
 	/** The prompt-cache entry the transcript left, as the process judged it before its first request. */
 	cacheEntryAtStart: ObservedPromptCacheEntry | undefined;
 }
@@ -42,6 +56,47 @@ const ROLE = "You review the parser changes of this repository.";
 /** An overlay that asks for the one-hour cache entries every reply writes. */
 const OVERLAY = "providers:\n  cacheRetention: long\n";
 
+/**
+ * {@link OVERLAY}, and a `/compact` that asks the model for a summary and keeps the newest 2,000 tokens of history as
+ * they are, as the default keeps 20,000: {@link LONG_OPENING} is summarized, the turns after it are kept.
+ */
+const COMPACTING_OVERLAY = `${OVERLAY}compaction:\n  methodOrder: [soft]\n  keepRecentTokens: 2000\n`;
+
+/** A first prompt of several thousand tokens, which a compaction that keeps 2,000 summarizes. */
+const LONG_OPENING = `first: ${"Read the parser module and list each function it exports. ".repeat(500)}`;
+
+const HOUR_MS = 60 * 60_000;
+
+/** How many instruction-section notices the session's context holds (the transcript's, not what a request sends). */
+function contextSectionNotices(session: AgentSession): number {
+	return session.messages.filter(
+		message => message.role === "custom" && message.customType === "instruction-section-notice",
+	).length;
+}
+
+/** The Hindsight server a memory overlay names; the `fetch` spy answers it, so no request leaves the process. */
+const HINDSIGHT_URL = "http://127.0.0.1:1";
+
+/** An overlay on one-hour cache entries whose memory backend is Hindsight, reading `bank`. */
+function hindsightOverlay(bank: string): string {
+	return `${OVERLAY}memory:
+  backend: hindsight
+hindsight:
+  apiUrl: ${HINDSIGHT_URL}
+  bankId: ${bank}
+  scoping: per-project-tagged
+  recallTypes: [world, experience, observation]
+  recallMaxTokens: 2000
+  retainMode: last-turn
+  retainEveryNTurns: 1
+  retainOverlapTurns: 0
+  mentalModelsEnabled: false
+`;
+}
+
+/** The gateway's models: claude-opus-5-5, which binds its thinking to the prompt, and claude-sonnet-4-6, which does not. */
+const MODELS_WITH_UNBOUND_YML = `${gatewayModelsYml()}      - {id: claude-sonnet-4-6, name: Claude Sonnet 4.6, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}\n`;
+
 const MINUTE_MS = 60_000;
 
 /** The real clock, read before any test moves it. */
@@ -50,6 +105,13 @@ const realNow = Date.now.bind(Date);
 /** Moves the clock `offsetMs` ahead of real time from now on. */
 function setClock(offsetMs: number): void {
 	vi.spyOn(Date, "now").mockImplementation(() => realNow() + offsetMs);
+}
+
+/** The data of each `customType` record on the session's current branch, oldest first. */
+function branchRecords(sessionManager: SessionManager, customType: string): unknown[] {
+	return sessionManager
+		.getBranchView()
+		.flatMap(entry => (entry.type === "custom" && entry.customType === customType ? [entry.data] : []));
 }
 
 describe("system prompt of a resumed session", () => {
@@ -69,11 +131,15 @@ describe("system prompt of a resumed session", () => {
 		startup?: (session: AgentSession, sessionManager: SessionManager, settings: Settings) => Promise<void>,
 	): Promise<ProcessRun> {
 		// Each reply writes the prompt cache, so a reopened transcript says what its newest reply left there.
-		const { requests, restore: restoreFetch } = mockGatewayFetch(turn => answer(turn, { cacheWriteTokens: 100 }));
+		const { requests, restore: restoreFetch } =
+			inputs.recall === undefined
+				? mockGatewayFetch(turn => answer(turn, { cacheWriteTokens: 100, cacheWriteTtl: inputs.cacheWriteTtl }))
+				: mockHindsightGatewayFetch([{ id: "m1", text: inputs.recall, type: "world" }], { origin: HINDSIGHT_URL });
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
-		if (!model) throw new Error("Expected the gateway's claude-opus-5-5");
+		const modelId = inputs.modelId ?? "claude-opus-5-5";
+		const model = modelRegistry.find("anthropic", modelId);
+		if (!model) throw new Error(`Expected the gateway's ${modelId}`);
 		const sessionManager = sessionFile
 			? await SessionManager.open(sessionFile)
 			: SessionManager.create(tempDir.path(), tempDir.join("sessions"));
@@ -87,22 +153,21 @@ describe("system prompt of a resumed session", () => {
 			modelRegistry,
 			settings,
 			model,
+			systemPrompt: inputs.systemPrompt,
 			appendSystemPrompt: inputs.appendSystemPrompt,
 			contextFiles: [{ path: tempDir.join("AGENTS.md"), content: inputs.agentsMd }],
 			skills: [],
 		});
 		try {
+			if (inputs.recall !== undefined) await session.settleMemoryBackend();
 			await startup?.(session, sessionManager, settings);
 			const cacheEntryAtStart = session.observedPromptCacheEntry();
 			for (const text of prompts) await session.prompt(text);
 			const file = sessionManager.getSessionFile();
 			if (!file) throw new Error("Expected a persisted session");
-			const promptDigests = sessionManager
-				.getBranchView()
-				.flatMap(entry =>
-					entry.type === "custom" && entry.customType === "system-prompt-digest" ? [entry.data] : [],
-				);
-			return { requests, sessionFile: file, promptDigests, cacheEntryAtStart };
+			const promptDigests = branchRecords(sessionManager, "system-prompt-digest");
+			const storedPrompts = branchRecords(sessionManager, "system-prompt").length;
+			return { requests, sessionFile: file, promptDigests, storedPrompts, cacheEntryAtStart };
 		} finally {
 			await session.dispose();
 			authStorage.close();
@@ -201,47 +266,133 @@ describe("system prompt of a resumed session", () => {
 		expect(system).toContain("Build with ninja.");
 	}, 30_000);
 
-	it("builds the system prompt afresh when the operator's appended prompt changed", async () => {
+	// A relaunch whose operator text changed in one section (a role prompt or the deployment instructions) keeps the
+	// stored prompt for the transcript's live cache entry; the changed section reaches the model at the request's tail.
+	it("R4: a restart after one appended section changed sends the stored system prompt and one section notice", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
-		const live = await runProcess(tempDir, { agentsMd: "Build with make.", appendSystemPrompt: ROLE }, ["first"]);
-		const newRole = "You write the lexer of this repository.";
+		const appended = (rules: string) => `# Role\n${ROLE}\n\n# Rules\n${rules}`;
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: appended("Run the parser tests before each commit.") },
+			["first"],
+		);
 		const resumed = await runProcess(
 			tempDir,
-			{ agentsMd: "Build with make.", appendSystemPrompt: newRole },
+			{ agentsMd: "Build with make.", appendSystemPrompt: appended("Run the parser tests after each commit.") },
 			["second"],
 			live.sessionFile,
 		);
 
-		const system = withoutCacheControl(resumed.requests[0]?.system);
-		expect(system).toContain(newRole);
-		expect(system).not.toContain(ROLE);
+		const lastBefore = live.requests.at(-1);
+		const [first] = resumed.requests;
+		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+		expect({
+			continues: continuesCachedPrompt(lastBefore, first),
+			difference: firstPromptDifference(lastBefore, first),
+		}).toEqual({ continues: true, difference: undefined });
+		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(lastBefore.system));
+		// The restore ran: the resumed reply was produced under the digest the transcript recorded.
+		expect(resumed.promptDigests.at(-1)).toBe(live.promptDigests.at(-1));
+		const notices = instructionSectionNotices(first);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("`Rules`");
+		expect(notices[0]).toContain("Run the parser tests after each commit.");
+		// The unchanged section is told by the system prompt alone.
+		expect(notices[0]).not.toContain("`Role`");
+		expect(notices[0]).not.toContain(ROLE);
 	}, 30_000);
 
-	// The stored prompt is kept for the transcript's live cache entry, but what this process's own build would change
-	// (here a context file edited between the processes) waits at most five minutes, however often calls keep the
-	// entry warm; a further restart does not start the five minutes again.
-	it("sends this process's own build at the first request five minutes after the restore, a restart included", async () => {
+	// What the stored prompt withholds from a context file edited between the processes is told in full by the section
+	// notice, so the stored prompt is kept as long as the cache entry lives, past five minutes and a further restart,
+	// until the next compaction rewrites the conversation anyway. The compaction keeps the newest turns, the notice's
+	// among them, but the request after it carries the file's text in its system prompt and leaves the notice out.
+	it("R4: a restored prompt whose context file changed is kept past five minutes and released at the compaction", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		await Bun.write(overlay, COMPACTING_OVERLAY);
+		const live = await runProcess(tempDir, { agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay }, [
+			LONG_OPENING,
+		]);
+		const inputs = { agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, overlay };
+		// The newest `system-prompt-digest` record after each process's calls.
+		const digests: unknown[] = [];
+		// A call every minute keeps the one-hour entry warm.
+		const callEveryMinute =
+			(from: number, to: number) => async (session: AgentSession, sessionManager: SessionManager) => {
+				for (let minute = from; minute <= to; minute++) {
+					setClock(minute * MINUTE_MS);
+					await session.prompt(`a call at minute ${minute}`);
+				}
+				digests.push(branchRecords(sessionManager, "system-prompt-digest").at(-1));
+			};
+		const restored = await runProcess(tempDir, inputs, [], live.sessionFile, callEveryMinute(0, 2));
+		let keptNotices = 0;
+		const restarted = await runProcess(tempDir, inputs, [], live.sessionFile, async (session, sessionManager) => {
+			await callEveryMinute(3, 6)(session, sessionManager);
+			await session.compact();
+			await session.prompt("after the compaction");
+			keptNotices = contextSectionNotices(session);
+		});
+
+		const lastBefore = live.requests.at(-1);
+		const calls = [...restored.requests, ...restarted.requests.slice(0, 4)];
+		const lastCall = calls.at(-1);
+		const afterCompaction = restarted.requests.at(-1);
+		if (!lastBefore || !lastCall || !afterCompaction) throw new Error("Expected the requests around the restarts");
+		expect(calls.map(call => firstPromptDifference(lastBefore, call))).toEqual(Array<undefined>(7).fill(undefined));
+		// The restore ran in both processes.
+		expect(digests).toEqual([live.promptDigests.at(-1), live.promptDigests.at(-1)]);
+		const notices = instructionSectionNotices(lastCall);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(tempDir.join("AGENTS.md"));
+		expect(notices[0]).toContain("Build with ninja.");
+		// The compaction releases the stored prompt: the system prompt takes the file's text. It kept the turns after
+		// the opening, the notice among them, in the context; the request leaves the notice out.
+		expect(copiesIn(afterCompaction.messages, "a call at minute 0")).toBe(1);
+		expect(copiesIn(afterCompaction.messages, "Read the parser module")).toBe(0);
+		expect(keptNotices).toBe(1);
+		const system = withoutCacheControl(afterCompaction.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(afterCompaction)).toEqual([]);
+	}, 60_000);
+
+	// A lapse of the cache entry releases the stored prompt too: the request writes the whole prompt either way, so it
+	// takes the current texts, and the notice that told them while the prompt was kept stays in the transcript but is
+	// no longer sent.
+	it("R4: a restored prompt whose context file changed is released when its cache entry lapses, with no section notice left in the request", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const live = await runProcess(tempDir, { agentsMd: "Build with make.", appendSystemPrompt: ROLE }, ["first"]);
-		const inputs = { agentsMd: "Build with ninja.", appendSystemPrompt: ROLE };
-		// A call every minute keeps the one-hour entry warm.
-		const callEveryMinute = (from: number, to: number) => async (session: AgentSession) => {
-			for (let minute = from; minute <= to; minute++) {
-				setClock(minute * MINUTE_MS);
-				await session.prompt(`a call at minute ${minute}`);
-			}
-		};
-		const restored = await runProcess(tempDir, inputs, [], live.sessionFile, callEveryMinute(0, 2));
-		const restarted = await runProcess(tempDir, inputs, [], live.sessionFile, callEveryMinute(3, 5));
+		let keptNotices = 0;
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+			[],
+			live.sessionFile,
+			async session => {
+				await session.prompt("while the entry lives");
+				// Past the one-hour entry's life.
+				setClock(2 * HOUR_MS);
+				await session.prompt("after the entry lapsed");
+				keptNotices = contextSectionNotices(session);
+			},
+		);
 
-		const stored = withoutCacheControl(live.requests[0]?.system);
-		const sent = [...restored.requests, ...restarted.requests].map(request => withoutCacheControl(request.system));
-		expect(sent).toHaveLength(6);
-		expect(sent.slice(0, 5)).toEqual(Array<string>(5).fill(stored));
-		expect(sent[5]).toContain("Build with ninja.");
-		expect(sent[5]).not.toContain("Build with make.");
+		const [stored] = live.requests;
+		const [kept, lapsed] = resumed.requests;
+		if (!stored || !kept || !lapsed) throw new Error("Expected both processes' requests");
+		// Precondition: the restored prompt was kept, and its notice told the file's change.
+		expect(withoutCacheControl(kept.system)).toBe(withoutCacheControl(stored.system));
+		expect(instructionSectionNotices(kept)).toHaveLength(1);
+		const system = withoutCacheControl(lapsed.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(lapsed)).toEqual([]);
+		// The transcript keeps the notice.
+		expect(keptNotices).toBe(1);
 	}, 30_000);
 
 	// A settings change held on the bound prompt when the first process stopped is still withheld by the prompt the
@@ -273,5 +424,124 @@ describe("system prompt of a resumed session", () => {
 		const [beforeBound, atBound] = resumed.requests.map(request => withoutCacheControl(request.system));
 		expect(beforeBound).toBe(bound);
 		expect(atBound).toBe(withoutCacheControl(fresh.requests[0]?.system));
+	}, 60_000);
+
+	// R4's cases where Oh My Pi sends this process's own build after a restart, because a stored prompt saves nothing
+	// there or would break another rule. Each resumes within the transcript's cache entry with a context file edited
+	// between the processes, so the stored prompt and this process's own build differ.
+
+	it("R4 v4: a changed cache tier sends this process's own build after a restart", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const shortTier = tempDir.join("short.yml");
+		await Bun.write(shortTier, "providers:\n  cacheRetention: short\n");
+		// The first process's replies report one-hour entries, as the provider does; the resumed process asks for
+		// five-minute ones, which read none of them.
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, cacheWriteTtl: "1h" },
+			["first"],
+		);
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, overlay: shortTier, cacheWriteTtl: "5m" },
+			["second"],
+			live.sessionFile,
+		);
+
+		const [first] = resumed.requests;
+		if (!first) throw new Error("Expected the resumed process's request");
+		const system = withoutCacheControl(first.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(resumed.promptDigests.at(-1)).not.toBe(live.promptDigests.at(-1));
+		expect(instructionSectionNotices(first)).toEqual([]);
+	}, 30_000);
+
+	it("R4 v4: a model whose thinking does not bind to the prompt sends this process's own build after a restart", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), MODELS_WITH_UNBOUND_YML);
+		const modelId = "claude-sonnet-4-6";
+		const live = await runProcess(tempDir, { agentsMd: "Build with make.", appendSystemPrompt: ROLE, modelId }, [
+			"first",
+		]);
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, modelId },
+			["second"],
+			live.sessionFile,
+		);
+
+		const [first] = resumed.requests;
+		if (!first) throw new Error("Expected the resumed process's request");
+		const system = withoutCacheControl(first.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(first)).toEqual([]);
+	}, 30_000);
+
+	it("R4 v4: a stored prompt with no operator digest is not sent again", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		// A prompt function cannot be compared, so the first process stores no prompt with an operator digest.
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, systemPrompt: prompt => prompt },
+			["first"],
+		);
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+			["second"],
+			live.sessionFile,
+		);
+
+		const [first] = resumed.requests;
+		if (!first) throw new Error("Expected the resumed process's request");
+		expect(live.storedPrompts).toBe(0);
+		const system = withoutCacheControl(first.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(first)).toEqual([]);
+	}, 30_000);
+
+	// The memory recall a first request sends is the stored prompt's last block. Another bank's recall is not the
+	// conversation's, so the stored prompt that ends with it is not sent again even while its cache entry lives:
+	// `agent-session-resumed-recall-other-bank.test.ts` resumes after the entry lapsed, where the lapse decides first.
+	it("R4 v4: a stored prompt that ends with a recall the conversation does not carry is not sent again within the entry's life", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const fleetBank = tempDir.join("fleet-bank.yml");
+		await Bun.write(fleetBank, hindsightOverlay("fleet-bank"));
+		const otherBank = tempDir.join("other-bank.yml");
+		await Bun.write(otherBank, hindsightOverlay("other-bank"));
+		const oldRecall = "The deploy host is alpha-7.";
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay: fleetBank, recall: oldRecall },
+			["first"],
+		);
+		const resumed = await runProcess(
+			tempDir,
+			{
+				agentsMd: "Build with ninja.",
+				appendSystemPrompt: ROLE,
+				overlay: otherBank,
+				recall: "The staging host is beta-3.",
+			},
+			["second"],
+			live.sessionFile,
+		);
+
+		const [stored] = live.requests;
+		const [first] = resumed.requests;
+		if (!stored || !first) throw new Error("Expected both processes' requests");
+		// Precondition: the stored prompt ends with the old bank's recall.
+		expect(copiesIn(stored.system, oldRecall)).toBe(1);
+		expect(copiesIn(first, oldRecall)).toBe(0);
+		const system = withoutCacheControl(first.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(first)).toEqual([]);
 	}, 60_000);
 });
