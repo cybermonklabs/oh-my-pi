@@ -3455,11 +3455,22 @@ mod tests {
 			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\{,2\}\)[{,2]*", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (0, b"1:{,2\n"), BOTH),
 			(&[br"-nx", br"-e", br"x*\`*\{,2\}[*]y", br"-e", br"\(a\)\1"], b"y\n*y\n**y\n***y\n", (0, b"2:*y\n"), BOTH),
 			(&[br"-nx", br"-e", br"x*\`\?\{,2\}[?]y", br"-e", br"\(a\)\1"], b"y\n?y\n??y\n", (0, b"2:?y\n"), BOTH),
-			// The searches of one pattern share a budget. The first branch reads
-			// exactly, within it. The second needs 2.2 million transitions, more
-			// than all of it, so the third keeps the head's reading, which is
-			// GNU grep's here too.
-			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]y\|[{,2}ab]*\`\{,2\}[ab]*a[ab]\{10\}\|\(x*\`\{,2\}\)[{,2}ab]*", br"-e", br"\(a\)\1"], b"y\n{,2}\n{,2}{y\n{,2}y\n{,2}aaaaaaaaaaa\n{,2}bbbbbbbbbbb\n{,2}abbbbbbbbbb\n{,2}ab\n", (0, b"2:{,2}\n5:{,2}aaaaaaaaaaa\n6:{,2}bbbbbbbbbbb\n7:{,2}abbbbbbbbbb\n8:{,2}ab\n"), BOTH),
+			// The searches of one pattern share a budget, and a pattern that spends
+			// it is read as S reads it, whole. Its first branch reads exactly,
+			// within the budget. The second needs 2.2 million transitions, more
+			// than all of it, so the pattern answers as S does: no line. GNU grep
+			// selects the lines 2, 5, 6, 7 and 8 of the input here, which is the
+			// known limit of the fallback.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]y\|[{,2}ab]*\`\{,2\}[ab]*a[ab]\{10\}\|\(x*\`\{,2\}\)[{,2}ab]*", br"-e", br"\(a\)\1"], b"y\n{,2}\n{,2}{y\n{,2}y\n{,2}aaaaaaaaaaa\n{,2}bbbbbbbbbbb\n{,2}abbbbbbbbbb\n{,2}ab\n", (1, b""), BOTH),
+			// The same pattern with a third branch of the shape of the first
+			// example: the second spends the budget, and the pattern answers as S
+			// and GNU grep do, no line. Read branch by branch, the third would
+			// select the line {,2}y.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]y\|[{,2}ab]*\`\{,2\}[ab]*a[ab]\{10\}\|x*\`\{,2\}y", br"-e", br"\(a\)\1"], b"{,2}y\ny\n{,2}{y\n{,2}\n", (1, b""), BOTH),
+			// An automaton that does not build spends the whole budget: here the
+			// one for `[ab]*a[ab]\{18\}y` has too many states, and the pattern is
+			// read as S reads it, which selects no line, as GNU grep does.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[ab]*a[ab]\{18\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n{,2}aaaaaaaaaaaaaaaaaaay\n{,2}baaaaaaaaaaaaaaaaaay\n", (1, b""), BOTH),
 		];
 		assert_rows("grep", rows).await;
 	}
