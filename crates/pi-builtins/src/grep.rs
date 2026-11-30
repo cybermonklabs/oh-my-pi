@@ -8718,6 +8718,51 @@ mod tests {
 		}
 	}
 
+	/// In an ERE a backslash and a digit inside a bracket expression are two
+	/// characters of it, as in GNU grep 3.11, never a back-reference: `[\1]`
+	/// selects a line that holds a backslash or a `1`. Failure mode: the
+	/// digit was written as a back-reference inside the bracket expression,
+	/// which then held the characters of that name, so `[\1]` selected `a`
+	/// and not a backslash. Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_backslash_and_a_digit_in_an_ere_bracket_expression_are_no_back_reference() {
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &[&b"-cE"[..], br"[\1]"][..], &b"1\n"[..], (0, &b"1\n"[..])),
+			("C.UTF-8", &[b"-cE", br"[\1]"], b"\\\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"[\1]"], b"a\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-cE", br"[\1]"], b"aa\n", (1, b"0\n")),
+			("C", &[b"-cE", br"[\1]"], b"\\\n", (0, b"1\n")),
+			("C", &[b"-cE", br"[\1]"], b"a\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-cE", br"[^\1]"], b"1\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-cE", br"[^\1]"], b"\\\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-cE", br"[^\1]"], b"a\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"[a\1]"], b"\\\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"[a\1]"], b"a\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"[\1a]"], b"1\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"[[:alpha:]\1]"], b"\\\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"[[:alpha:]\1]"], b"1\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"([\1])\1"], b"11\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"([\1])\1"], b"aa\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-cE", br"([\1])\1"], b"\\\\\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"(a)[\1]\1"], b"aaa\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-cE", br"(a)[\1]\1"], b"a1a\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"(a)[\1]\1"], b"a\\a\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"(a)|[\1]"], b"\\\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"(a)|[\1]"], b"b\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-cE", br"[\9]"], b"9\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-cE", br"[\9]"], b"a\n", (1, b"0\n")),
+			// The BRE reads it so already.
+			("C.UTF-8", &[b"-c", br"[\1]"], b"\\\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-c", br"[\1]"], b"a\n", (1, b"0\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin, locale).await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			let line = stdin.escape_ascii();
+			assert_eq!((code, out.as_slice()), expected, "LC_ALL={locale} grep {shown:?} on {line}: {err}");
+		}
+	}
+
 	/// In a pattern list where some patterns hold a back-reference and some
 	/// do not, `-o` prints at each place the match that starts first, of
 	/// either kind, and the longer one where both start at the same place,
