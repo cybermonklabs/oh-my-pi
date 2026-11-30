@@ -905,9 +905,14 @@ type DeferredAgentEnd = {
 	stopAfterAsyncWork?: { route: StopRoute; continuation: StopContinuation };
 };
 
+type HiddenStopContinuationEnd = Pick<DeferredAgentEnd, "event" | "messages" | "generation" | "promptSequence"> & {
+	dropped?: true;
+};
+
 type AgentRunStopState = {
 	deferredEnd?: DeferredAgentEnd;
 	droppedContinuation?: StopContinuation;
+	hiddenContinuationEnd?: HiddenStopContinuationEnd;
 };
 
 /** How a settle describes what happens next; see {@link AgentSession} `#settleAgentEnd`. */
@@ -5768,6 +5773,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
 			this.#agentRunStopState.deferredEnd = undefined;
+			stopState.hiddenContinuationEnd = undefined;
 			this.#agentRunStopState = {};
 			this.#activeAgentPromptGeneration = eventPromptGeneration;
 			// A run resumed from an unpaired assistant tail (retry of a failed tool
@@ -6959,6 +6965,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#postPromptTasksAbortController.abort(reason);
 		this.#postPromptTasksAbortController = new AbortController();
 		this.#agentRunStopState.deferredEnd = undefined;
+		this.#agentRunStopState.hiddenContinuationEnd = undefined;
 		this.#agentRunStopState = {};
 		this.#ttsr.resolveResume();
 
@@ -7271,15 +7278,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 				return;
 			}
-			const { event, messages, lastAssistantMessage, generation, promptSequence } = end;
-			const willContinue = await this.#emitSessionStopEvent(messages, lastAssistantMessage, {
-				event,
-				generation,
-				promptSequence,
-				route,
-				continuation,
-			});
-			await this.#settleAgentEnd(event, messages, willContinue ? { willContinue: true } : undefined);
+			const willContinue = await this.#emitSessionStopEvent(stopState, end, route, continuation);
+			await this.#settleAgentEnd(end.event, end.messages, willContinue ? { willContinue: true } : undefined);
 		});
 	}
 
@@ -7308,9 +7308,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#maybeFinishDeferredAgentEnd(): void {
+		if (this.#isDisposed || this.#abortInProgress) return;
 		const stopState = this.#agentRunStopState;
+		const hiddenEnd = stopState.hiddenContinuationEnd;
+		if (hiddenEnd) {
+			if (hiddenEnd.generation !== this.#promptGeneration || hiddenEnd.promptSequence !== this.#promptSequence) {
+				stopState.hiddenContinuationEnd = undefined;
+			} else if (
+				hiddenEnd.dropped &&
+				this.#promptInFlightCount === 0 &&
+				this.#postPromptTasks.size === 0 &&
+				!this.#hasAgentEndWake()
+			) {
+				// The initial end has flushed and the stop hook already ran for it.
+				stopState.hiddenContinuationEnd = undefined;
+				this.#resetSessionStopContinuationState();
+				this.#trackPostPromptTask(this.#settleAgentEnd(hiddenEnd.event, hiddenEnd.messages));
+				return;
+			}
+		}
 		const end = stopState.deferredEnd;
-		if (!end || this.#isDisposed || this.#abortInProgress) return;
+		if (!end) return;
 		if (end.generation !== this.#promptGeneration || end.promptSequence !== this.#promptSequence) {
 			stopState.deferredEnd = undefined;
 			return;
@@ -7320,13 +7338,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!continuation || this.#postPromptTasks.size > 0 || this.#hasAgentEndWake()) return;
 		stopState.deferredEnd = undefined;
 		const task = async () => {
-			const willContinue = await this.#emitSessionStopEvent(end.messages, end.lastAssistantMessage, {
-				event: end.event,
-				generation: end.generation,
-				promptSequence: end.promptSequence,
-				route: asyncStop?.route === "normal" ? "async-wait-ended" : (asyncStop?.route ?? "continuation-dropped"),
+			const willContinue = await this.#emitSessionStopEvent(
+				stopState,
+				end,
+				asyncStop?.route === "normal" ? "async-wait-ended" : (asyncStop?.route ?? "continuation-dropped"),
 				continuation,
-			});
+			);
 			if (
 				stopState === this.#agentRunStopState &&
 				end.generation === this.#promptGeneration &&
@@ -7340,17 +7357,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** @returns true when a hidden session_stop continuation turn was scheduled. */
 	async #emitSessionStopEvent(
-		messages: AgentMessage[],
-		lastAssistantMessage: AssistantMessage | undefined,
-		options: {
-			event: AgentEndEvent;
-			generation: number;
-			promptSequence: number;
-			route: StopRoute | "async-wait-ended" | "continuation-dropped";
-			continuation: StopContinuation;
-		},
+		stopState: AgentRunStopState,
+		end: DeferredAgentEnd,
+		route: StopRoute | "async-wait-ended" | "continuation-dropped",
+		continuation: StopContinuation,
 	): Promise<boolean> {
-		const { event, generation, promptSequence, route, continuation } = options;
+		const { event, messages, lastAssistantMessage, generation, promptSequence } = end;
 		const refused = continuation === "refused";
 		if (
 			this.#abortInProgress ||
@@ -7410,6 +7422,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (result?.decision !== "block") this.#sessionStopContinuationCount++;
 		this.#sessionStopHookActive = true;
+		if (stopState === this.#agentRunStopState && promptSequence === this.#promptSequence) {
+			stopState.hiddenContinuationEnd = { event, messages: [...messages], generation, promptSequence };
+		}
 		this.#queueHiddenNextTurnMessage(
 			{
 				role: "custom",
@@ -12683,13 +12698,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#scheduledHiddenNextTurnGeneration === generation) {
 					this.#scheduledHiddenNextTurnGeneration = undefined;
 				}
-				if (this.#pendingNextTurnMessages.length === 0) {
-					return;
-				}
+				const stopState = this.#agentRunStopState;
+				const pendingEnd = stopState.hiddenContinuationEnd;
+				const end = pendingEnd?.promptSequence === this.#promptSequence ? pendingEnd : undefined;
+				const prompt = this.#promptQueuedHiddenNextTurnMessages();
+				// The attempt advances the sequence before awaiting setup. It owns that
+				// sequence, but a later prompt supersedes the end it would have continued.
+				if (end) end.promptSequence = this.#promptSequence;
+				let started = false;
 				try {
-					await this.#promptQueuedHiddenNextTurnMessages();
+					started = await prompt;
 				} catch {
-					// Leave the hidden next-turn messages queued for the next explicit prompt.
+					// The failed setup put the messages back; no run took the announced end.
+				}
+				if (end && stopState.hiddenContinuationEnd === end) {
+					if (started) stopState.hiddenContinuationEnd = undefined;
+					else end.dropped = true;
 				}
 			},
 			{
@@ -12703,26 +12727,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	async #promptQueuedHiddenNextTurnMessages(): Promise<void> {
-		if (this.#pendingNextTurnMessages.length === 0) {
-			return;
-		}
+	async #promptQueuedHiddenNextTurnMessages(): Promise<boolean> {
+		if (this.#pendingNextTurnMessages.length === 0) return false;
 
-		const queuedMessages = [...this.#pendingNextTurnMessages];
+		const queuedMessages = this.#pendingNextTurnMessages;
 		this.#pendingNextTurnMessages = [];
 		const message = queuedMessages[queuedMessages.length - 1];
-		if (!message) {
-			return;
-		}
+		if (!message) return false;
 
 		const prependMessages = queuedMessages.slice(0, -1);
 		const textContent = this.#getCustomMessageTextContent(message);
 		try {
-			await this.#promptWithMessage(message, textContent, {
+			return await this.#promptWithMessage(message, textContent, {
 				prependMessages,
 				skipPostPromptRecoveryWait: true,
 			});
 		} catch (error) {
+			// Leave the hidden next-turn messages queued for the next explicit prompt.
 			this.#pendingNextTurnMessages = [...queuedMessages, ...this.#pendingNextTurnMessages];
 			throw error;
 		}
