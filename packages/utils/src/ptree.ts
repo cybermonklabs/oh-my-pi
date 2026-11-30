@@ -809,6 +809,8 @@ function spawnInternal<In extends InMask = InMask>(
 		windowsHide: true,
 		detached: leadsGroup,
 		...rest,
+		// RED CONTROL ONLY: drop the identity change for a subreaper.
+		...(useSubreaper ? { uid: undefined, gid: undefined } : {}),
 		env: useSubreaper
 			? {
 					...commandEnv,
