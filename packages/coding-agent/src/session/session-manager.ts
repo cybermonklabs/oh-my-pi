@@ -2836,7 +2836,7 @@ export class SessionManager {
 		}
 		const restoredLeaf = retainedAncestor(batch.externalLeafChanged ? batch.externalLeafId : batch.preBatchLeafId);
 		this.#entries = retained;
-		this.#index.rebuild(retained);
+		this.#reindexEntries();
 		this.#index.setLeaf(restoredLeaf && this.#index.has(restoredLeaf) ? restoredLeaf : null);
 	}
 
@@ -5285,7 +5285,7 @@ export class SessionManager {
 		this.#titleSource = header.titleSource;
 		this.#titleUpdatedAt = timestamp;
 		this.#hasTitleSlot = true;
-		this.#index.rebuild(this.#entries);
+		this.#reindexEntries();
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
 		this.#forceFileCreation = this.#persist;

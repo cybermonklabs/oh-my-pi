@@ -25,7 +25,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 /** Larger than any value an entry before the cut keeps in memory. */
@@ -141,6 +141,27 @@ function entryOf(manager: SessionManager, id: string) {
 /** The cold messages a built context holds, each as its position and role. */
 function coldMessages(messages: readonly { role: string }[]): string[] {
 	return messages.flatMap((found, index) => (isColdMessage(found) ? [`${index}:${found.role}`] : []));
+}
+
+/** A file storage whose next full rewrite waits until it is let go, then fails. */
+class GatedRewriteStorage extends FileSessionStorage {
+	#gate: { error: Error; started: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
+
+	failNextRewrite(error: Error): { started: Promise<void>; release: () => void } {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		this.#gate = { error, started, release };
+		return { started: started.promise, release: release.resolve };
+	}
+
+	override async writeTextAtomic(fpath: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
+		const gate = this.#gate;
+		if (!gate) return super.writeTextAtomic(fpath, content, options);
+		this.#gate = undefined;
+		gate.started.resolve();
+		await gate.release.promise;
+		throw gate.error;
+	}
 }
 
 describe("what the cut leaves whole", () => {
@@ -307,6 +328,51 @@ describe("what the cut leaves whole", () => {
 		manager.recoolEntries();
 
 		expect(behindRemote.filter(id => isColdEntry(entryOf(manager, id)))).toEqual([]);
+		expect(coldMessages(manager.buildSessionContext({ model: claude }).messages)).toEqual([]);
+	});
+
+	// A session branched from an entry before the cut reads that older history;
+	// every request would read its messages back from the store.
+	it("keeps whole the entries a model's context holds in a session branched from before the cut", async () => {
+		using dir = TempDir.createSync("@omp-cold-boundary-");
+		const manager = await open(await writeSession(dir.path(), remoteCompactedSession()));
+		cleanups.push(() => manager.close());
+		manager.buildSessionContext({ model: claude });
+		expect(["u0", "a0"].filter(id => isColdEntry(entryOf(manager, id)))).toEqual(["u0", "a0"]);
+
+		manager.createBranchedSession("a0");
+		expect(coldMessages(manager.buildSessionContext({ model: claude }).messages)).toEqual([]);
+	});
+
+	// A context built while a batch holding a compaction was being written moved the cut to
+	// that compaction; once the failed batch takes it back out, every request would read the
+	// older messages back from the store.
+	it("keeps whole the entries a model's context holds after a batch holding a compaction rolls back", async () => {
+		using dir = TempDir.createSync("@omp-cold-boundary-");
+		const storage = new GatedRewriteStorage();
+		const turns = [
+			message("u0", null, user(`u0 ${BODY}`)),
+			message("a0", "u0", assistant(`a0 ${BODY}`)),
+			message("u1", "a0", user(`u1 ${BODY}`)),
+			message("a1", "u1", assistant(`a1 ${BODY}`)),
+		];
+		const manager = await SessionManager.open(await writeSession(dir.path(), turns), undefined, storage, {
+			suppressBreadcrumb: true,
+		});
+		cleanups.push(() => manager.close());
+		expect(coldMessages(manager.buildSessionContext({ model: claude }).messages)).toEqual([]);
+
+		const rewrite = storage.failNextRewrite(new Error("batch publish failed"));
+		const commit = manager.appendEntriesAtomically(() =>
+			manager.appendCompaction(`summary ${BODY}`, undefined, "u1", 1000),
+		);
+		await rewrite.started;
+		manager.buildSessionContext({ model: claude });
+		expect(["u0", "a0"].filter(id => isColdEntry(entryOf(manager, id)))).toEqual(["u0", "a0"]);
+		rewrite.release();
+
+		await expect(commit).rejects.toThrow("batch publish failed");
+		expect(manager.getEntries().some(entry => entry.type === "compaction")).toBe(false);
 		expect(coldMessages(manager.buildSessionContext({ model: claude }).messages)).toEqual([]);
 	});
 

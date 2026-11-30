@@ -5150,6 +5150,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "message_end" && event.message.role === "toolResult") {
 			this.#todo.onToolResult(event.message.toolName, event.message.isError);
 		}
+		// A run took a queued steer into its context. Taken, it is no longer queued, so the
+		// raw text that only matched it in the queue goes too: its session entry keeps the
+		// message object for the session's life, and the raw text would hold its body after
+		// the entry moved the body to the cold store, behind a compaction.
+		if (event.type === "message_end" && event.message.role === "user") {
+			this.#queuedMessageRawText.delete(event.message);
+		}
 		// Track the settled assistant turn synchronously as well: agent_end
 		// maintenance reads `#lastAssistantMessage`, and when a turn's events all
 		// land in one tick its handler can run before this handler's post-emit

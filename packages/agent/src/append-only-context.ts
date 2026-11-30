@@ -379,7 +379,7 @@ export class AppendOnlyContextManager {
 		if (this.#lastSyncCount > 0) {
 			const stableCount = Math.min(this.#longestStablePrefix(normalizedMessages), this.log.length);
 			if (stableCount < this.#lastSyncCount) {
-				this.log.truncate(stableCount);
+				this.#truncateLog(stableCount, normalizedMessages);
 				this.#lastSyncCount = stableCount;
 				this.#messageDigests.length = stableCount;
 			}
