@@ -19,6 +19,7 @@ import {
 	type StopContinuation,
 	type StopRoute,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -947,6 +948,90 @@ register({
 register(asyncWait);
 register(deliveredAsyncWait);
 for (const row of dropped) register(row);
+
+const FAIL_CLOSED_USAGE_SETTINGS = {
+	"retry.usageAwareFallback": true,
+	"retry.usageReservePolicy": "fail-closed",
+} as const;
+
+function mockHealthyUsage() {
+	return vi.spyOn(auth.health, "model").mockResolvedValue({ state: "healthy", accounts: [] });
+}
+
+it("publishes the terminal end when usage preflight refuses a hidden stop continuation", async () => {
+	const usage = mockHealthyUsage();
+	const f = await setup([reply(TARGET), reply(FOLLOW_UP)], "continue", {
+		settings: FAIL_CLOSED_USAGE_SETTINGS,
+		onStop: event => {
+			if (assistantText(event.last_assistant_message) !== TARGET) return;
+			usage.mockResolvedValueOnce({ state: "depleted", accounts: [] });
+		},
+	});
+
+	await prompt(f);
+
+	expect(f.mock.calls).toHaveLength(1);
+	expect(passCount(f)).toBe(1);
+	expect(f.events).toEqual([stop(TARGET), end(TARGET, true), end(TARGET)]);
+	expect(f.sessionEvents.filter(event => event.type === "agent_end").map(event => event.isTerminal)).toEqual([
+		false,
+		true,
+	]);
+});
+
+it("publishes the terminal end when the cost cap refuses a hidden stop continuation", async () => {
+	const f = await setup([reply(TARGET), reply(FOLLOW_UP)], "continue", {
+		settings: { "session.maxCost": 1 },
+		onStop: event => {
+			if (assistantText(event.last_assistant_message) === TARGET) f.session.costGate.record(1);
+		},
+	});
+
+	await prompt(f);
+
+	expect(f.sessionEvents).toContainEqual(
+		expect.objectContaining({ type: "notice", level: "error", source: COST_GATE_NOTICE_SOURCE }),
+	);
+	expect(f.mock.calls).toHaveLength(1);
+	expect(passCount(f)).toBe(1);
+	expect(f.events).toEqual([stop(TARGET), end(TARGET, true), end(TARGET)]);
+});
+
+it("publishes only the new run's terminal end when a user prompt overtakes the hidden continuation", async () => {
+	const inPreflight = Promise.withResolvers<void>();
+	const release = gate<void>(undefined);
+	const usage = mockHealthyUsage();
+	const f = await setup([reply(TARGET), reply(NEXT), reply(FOLLOW_UP)], "continue", {
+		settings: FAIL_CLOSED_USAGE_SETTINGS,
+		onStop: event => {
+			if (assistantText(event.last_assistant_message) !== TARGET) return;
+			usage.mockImplementationOnce(async () => {
+				inPreflight.resolve();
+				await release.promise;
+				return { state: "depleted", accounts: [] };
+			});
+		},
+	});
+
+	const first = f.session.prompt("Start the first request.");
+	try {
+		await reached(inPreflight.promise, "the hidden continuation's preflight");
+		await f.session.prompt("Answer the next user request.", { streamingBehavior: "followUp" });
+	} finally {
+		release.resolve();
+		await first;
+	}
+	await idle(f);
+
+	expect(f.mock.calls).toHaveLength(2);
+	expect(requestContains(f, 1, "Answer the next user request.")).toBe(true);
+	expect(passCount(f)).toBe(2);
+	expect(f.events).toEqual([stop(TARGET), end(TARGET, true), stop(NEXT), end(NEXT)]);
+	expect(f.sessionEvents.filter(event => event.type === "agent_end").map(event => event.isTerminal)).toEqual([
+		false,
+		true,
+	]);
+});
 
 it("user interrupt during the reply runs no stop handler", async () => {
 	const entered = Promise.withResolvers<void>();
