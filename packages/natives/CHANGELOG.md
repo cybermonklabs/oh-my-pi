@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The transcript scans read a session line that holds half a surrogate pair with U+FFFD in its place, instead of skipping the message or `entry_patch` record on that line ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Added

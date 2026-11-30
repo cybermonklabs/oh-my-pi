@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The `entry` host frame's type admits `EntryPatchEntry`, the `entry_patch` record a host now sends live; guests apply it to the entries they hold and never show it ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
