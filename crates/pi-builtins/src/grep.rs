@@ -2160,14 +2160,20 @@ impl Backrefs {
 		None
 	}
 
-	/// Where the text `group` of `haystack` matches again at `at`: the same
-	/// bytes, or under `-i` each character in either case by the locale's
-	/// rules, where a byte that is not UTF-8 matches itself alone.
+	/// Where the text `group` of `haystack` matches again at `at`, in a match
+	/// that starts at `start`: the same bytes, or under `-i` each character in
+	/// either case by the locale's rules, where a byte that is not UTF-8 matches
+	/// itself alone, and a character whose upper case is longer in UTF-8 than it
+	/// is, as the last of the text, does not match itself where the copy ends
+	/// the line and the match starts at the first byte of the line or holds
+	/// three such characters ([`Self::longer_upper_case_counts`]): it matches
+	/// its upper case.
 	fn same_text(
 		&self,
 		haystack: &[u8],
 		group: std::ops::Range<usize>,
 		at: usize,
+		start: usize,
 	) -> Option<usize> {
 		let text = &haystack[group];
 		if !self.ignore_case {
@@ -2178,7 +2184,18 @@ impl Backrefs {
 			let (ours, our_len) = self.unit(text, from)?;
 			let (theirs, their_len) = self.unit(haystack, to)?;
 			let same = match (ours, theirs) {
-				(Ok(ours), Ok(theirs)) => ours == theirs || upper(ours) == upper(theirs),
+				// GNU grep does not match the last character of the text with itself where
+				// its upper case is longer in UTF-8 than the character is (U+019B, whose
+				// upper case, U+A7DC, takes three bytes where it takes two), when the copy
+				// ends the line and the match starts at the first byte or holds three such
+				// characters; it still matches it with that upper case.
+				(Ok(ours), Ok(theirs)) if ours == theirs => {
+					let last = from + our_len == text.len() && to + their_len == haystack.len();
+					!(last
+						&& upper(ours).len_utf8() > ours.len_utf8()
+						&& self.longer_upper_case_counts(haystack, start))
+				},
+				(Ok(ours), Ok(theirs)) => upper(ours) == upper(theirs),
 				(Err(ours), Err(theirs)) => ours.eq_ignore_ascii_case(&theirs),
 				_ => false,
 			};
@@ -2189,6 +2206,32 @@ impl Backrefs {
 			to += their_len;
 		}
 		Some(to)
+	}
+
+	/// Whether the match of `haystack` that starts at `start` and ends the
+	/// line is one where GNU grep 3.11 holds a character with a longer upper
+	/// case against itself: where it starts at the first byte, or holds three
+	/// characters whose upper case is longer in UTF-8 (measured with `-i` on
+	/// runs of U+019B: `\(ƛ\)\1` counts `0` on `ƛƛ` and `1` on `aƛƛ`, `\(ƛ\)\1\1`
+	/// counts `0` on `aƛƛƛ`, `xƛƛƛ` and `ƛƛƛ`, and `\(ƛƛ\)\1` counts `0` on
+	/// `aƛƛƛƛ`).
+	fn longer_upper_case_counts(&self, haystack: &[u8], start: usize) -> bool {
+		if start == 0 {
+			return true;
+		}
+		let (mut longer, mut at) = (0, start);
+		while let Some((unit, len)) = self.unit(haystack, at) {
+			if let Ok(c) = unit
+				&& upper(c).len_utf8() > c.len_utf8()
+			{
+				longer += 1;
+				if longer == 3 {
+					return true;
+				}
+			}
+			at += len;
+		}
+		false
 	}
 
 	/// The character at `at` of `bytes`, and its length, as the locale reads
@@ -2339,7 +2382,7 @@ impl BackrefSearch<'_> {
 							break;
 						};
 						let (Some(end), State::ByteRange { trans }) =
-							(backrefs.same_text(haystack, from..to, at), nfa.state(*next))
+							(backrefs.same_text(haystack, from..to, at, start), nfa.state(*next))
 						else {
 							break;
 						};
@@ -6428,6 +6471,83 @@ mod tests {
 				(code, out.as_slice()),
 				(expected.0, expected.1.as_bytes()),
 				"LC_ALL={locale} grep {shown:?} on {stdin:?}: {err}"
+			);
+		}
+	}
+
+	/// Under `-i` a back-reference matches the text of its group in either
+	/// case, but GNU grep 3.11 does not match a character whose upper case is
+	/// longer in UTF-8 than it is (U+019B, U+023F, U+0250 and 17 more, with an
+	/// upper case of three bytes where they take two) with itself where it
+	/// ends the text and the copy ends the line, in a match that starts at the
+	/// first byte of the line or holds three such characters: `\(ƛ\)\1` counts
+	/// `0` on `ƛƛ`, and `1` on `aƛƛ`, `ƛƛƛ`, `ƛƛx` and `ƛƛ `, and `-o` prints
+	/// `ƛƛ` twice for `ƛƛƛƛ`; `\(ƛ\)\1\1` counts `0` on `aƛƛƛ`, `xƛƛƛ` and ` ƛƛƛ`
+	/// (three such characters), and `1` on `aƛƛƛƛ`. The character still matches
+	/// its upper case, and one whose upper case is no
+	/// longer than it is matches itself anywhere. Failure mode: the length test
+	/// held for every character of the text and every match, so `aƛƛ` counted
+	/// `0`. Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_ignored_case_back_reference_does_not_match_a_character_with_a_longer_upper_case_with_itself() {
+		for (args, stdin, expected) in [
+			(&[&b"-ic"[..], "\\(\u{19b}\\)\\1".as_bytes()][..], "\u{19b}\u{19b}\n", (1, &b"0\n"[..])),
+			(&[b"-ic", "\\(\u{19b}\\)\\1".as_bytes()], "a\u{19b}\u{19b}\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b}\u{19b}\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b}x\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1".as_bytes()], "x\u{19b}\u{19b}\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b} \n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b} \u{19b}\u{19b}\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{a7dc}\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b}\u{a7dc}\n", (0, b"1\n")),
+			(&[b"-io", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b}\u{19b}\u{19b}\n", (0, "\u{19b}\u{19b}\n\u{19b}\u{19b}\n".as_bytes())),
+			(&[b"-io", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b}x\n", (0, "\u{19b}\u{19b}\n".as_bytes())),
+			(&[b"-io", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b} \u{19b}\u{19b}\n", (0, "\u{19b}\u{19b}\n\u{19b}\u{19b}\n".as_bytes())),
+			(&[b"-io", "\\(\u{19b}\\)\\1".as_bytes()], "x\u{19b}\u{19b}\u{19b}\u{19b}x\n", (0, "\u{19b}\u{19b}\n\u{19b}\u{19b}\n".as_bytes())),
+			(&[b"-io", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b}\n", (1, b"")),
+			(&[b"-ic", "\\(\u{19b}a\\)\\1".as_bytes()], "\u{19b}a\u{19b}a\n", (0, b"1\n")),
+			(&[b"-ic", "\\(a\u{19b}\\)\\1".as_bytes()], "a\u{19b}a\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(a\u{19b}\\)\\1".as_bytes()], "xa\u{19b}a\u{19b}\n", (0, b"1\n")),
+			(&[b"-ic", "\\(a\u{19b}\\)\\1".as_bytes()], "a\u{19b}a\u{19b}x\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)x\\1".as_bytes()], "\u{19b}x\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(\u{19b}\\)x\\1".as_bytes()], "\u{19b}x\u{19b}x\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)x\\1".as_bytes()], "x\u{19b}x\u{19b}\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1\\1".as_bytes()], "\u{19b}\u{19b}\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1\\1".as_bytes()], "\u{19b}\u{19b}\u{19b}x\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1\\1".as_bytes()], "a\u{19b}\u{19b}\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1\\1".as_bytes()], "x\u{19b}\u{19b}\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1\\1".as_bytes()], " \u{19b}\u{19b}\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1\\1".as_bytes()], "a\u{19b}\u{19b}\u{19b}\u{19b}\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\(\u{19b}\\)\\2".as_bytes()], "a\u{19b}\u{19b}\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\(\u{19b}\\)\\2".as_bytes()], "\u{19b}\u{19b}\u{19b}x\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\u{19b}\\)\\1".as_bytes()], "a\u{19b}\u{19b}\u{19b}\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(\u{19b}\u{19b}\\)\\1".as_bytes()], "a\u{19b}\u{19b}\u{19b}\u{19b}x\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)x*\\1".as_bytes()], "\u{19b}\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(\u{19b}\\)x*\\1".as_bytes()], "\u{19b}xx\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(\u{19b}\\)x*\\1".as_bytes()], "\u{19b}xx\u{19b}x\n", (0, b"1\n")),
+			(&[b"-ic", ".\\(\u{19b}\\)\\1".as_bytes()], "x\u{19b}\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", ".\\(\u{19b}\\)\\1".as_bytes()], "x\u{19b}\u{19b}x\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b}\u{b5}\n", (0, b"1\n")),
+			(&[b"-icx", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b}\n", (1, b"0\n")),
+			(&[b"-icx", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b}\u{19b}\n", (1, b"0\n")),
+			(&[b"-icw", "\\(\u{19b}\\)\\1".as_bytes()], "\u{19b}\u{19b}\n", (1, b"0\n")),
+			(&[b"-icw", "\\(\u{19b}\\)\\1".as_bytes()], "a \u{19b}\u{19b}\n", (0, b"1\n")),
+			(&[b"-ic", "\\(.\\)\\1".as_bytes()], "\u{19b}\u{19b}\n", (1, b"0\n")),
+			(&[b"-ic", "\\(.\\)\\1".as_bytes()], "a\u{19b}\u{19b}\n", (0, b"1\n")),
+			// A character whose upper case is shorter (`ſ`, U+017F, whose upper
+			// case `S` takes one byte where it takes two) or as long (`µ`,
+			// U+00B5, whose upper case U+039C takes two bytes as it does) matches
+			// itself where the character with the longer upper case does not.
+			(&[b"-ic", "\\(\u{17f}\\)\\1".as_bytes()], "\u{17f}\u{17f}\n", (0, b"1\n")),
+			(&[b"-ic", "\\(\u{b5}\\)\\1".as_bytes()], "\u{b5}\u{b5}\n", (0, b"1\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
+			assert_eq!(
+				(code, out.as_slice()),
+				expected,
+				"grep {:?} on {stdin:?}: {err}",
+				args.iter().map(|arg| String::from_utf8_lossy(arg)).collect::<Vec<_>>()
 			);
 		}
 	}
