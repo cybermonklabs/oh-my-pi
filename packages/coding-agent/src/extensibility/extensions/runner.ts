@@ -332,9 +332,17 @@ function createHandlerContext(
  * after any subscribed `tool_call`/`tool_result` handler runs (issue #3948
  * review, `chatgpt-codex-connector[bot]`). `setTimeout` returns a handle we
  * can `clearTimeout` on the winning branch.
+ *
+ * `work` also gets `deadlineSignal`, which aborts only when the budget runs out. An abort of `signal`
+ * releases the caller but not the handler, so the budget keeps running until the work it left behind
+ * settles.
  */
 async function raceHandlerWithTimeout<T>(
-	work: (handlerSignal: AbortSignal, timeoutBudget: HandlerTimeoutBudget) => Promise<T> | T,
+	work: (
+		handlerSignal: AbortSignal,
+		timeoutBudget: HandlerTimeoutBudget,
+		deadlineSignal: AbortSignal,
+	) => Promise<T> | T,
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<T | typeof EXTENSION_HANDLER_TIMEOUT | typeof EXTENSION_HANDLER_ABORTED> {
@@ -390,9 +398,10 @@ async function raceHandlerWithTimeout<T>(
 		},
 	};
 	armTimer();
+	let release = settle;
 	try {
 		if (signal?.aborted) return EXTENSION_HANDLER_ABORTED;
-		const workPromise = Promise.resolve(work(handlerSignal, timeoutBudget));
+		const workPromise = Promise.resolve(work(handlerSignal, timeoutBudget, timeoutController.signal));
 		const result = await Promise.race([workPromise, interruptPromise]);
 		if (result === EXTENSION_HANDLER_TIMEOUT) {
 			await Promise.race([
@@ -402,10 +411,12 @@ async function raceHandlerWithTimeout<T>(
 				),
 				Bun.sleep(0),
 			]);
+		} else if (result === EXTENSION_HANDLER_ABORTED) {
+			release = () => void workPromise.then(settle, settle);
 		}
 		return result;
 	} finally {
-		settle();
+		release();
 		signal?.removeEventListener("abort", onAbort);
 	}
 }
@@ -573,9 +584,13 @@ const noOpUIContext: ExtensionUIContext = {
 
 interface ToolRegistrationScope {
 	pending: Set<Promise<void>>;
-	/** The running handler's signal, which side turns it starts inherit. */
+	/** Cancels the work the handler does for this event (its side turns): its deadline, and the event's own abort. */
 	signal?: AbortSignal;
-	/** What a tool the handler registers is activated under, when that differs from {@link signal}. */
+	/**
+	 * Bounds the activation of a tool the handler registers. The tool belongs to the session, not to the event, so only
+	 * the handler's deadline cancels it: an abort of the turn or call the event belongs to must not cost the session the
+	 * tool.
+	 */
 	registrationSignal?: AbortSignal;
 	closed: boolean;
 }
@@ -2007,13 +2022,9 @@ export class ExtensionRunner {
 		try {
 			handlerResult = await withActiveSettings(this.settings, () =>
 				raceHandlerWithTimeout(
-					async (handlerSignal, budget) => {
+					async (handlerSignal, budget, deadlineSignal) => {
 						registrationScope.signal = handlerSignal;
-						// A tool a turn's `before_agent_start` handler registers outlives that turn, so the turn's abort
-						// must not cancel its activation for good: the handler's timeout alone bounds it.
-						if (event.type === "before_agent_start") {
-							registrationScope.registrationSignal = AbortSignal.timeout(timeoutMs);
-						}
+						registrationScope.registrationSignal = deadlineSignal;
 						let result: R | undefined;
 						try {
 							const handlerContext = createHandlerContext(
