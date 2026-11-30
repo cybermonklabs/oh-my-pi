@@ -15,11 +15,14 @@ Used by:
 from __future__ import annotations
 
 import base64
+import errno
 import logging
 import os
 import platform
 import re
+import stat
 import subprocess
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -130,6 +133,29 @@ def _slot_subprocess_kwargs(slot_uid: int | None) -> dict[str, Any]:
     return {"user": slot_uid, "group": slot_uid, "extra_groups": [_SHARED_OMP_GID], "umask": 0o002}
 
 
+# Robomp runs its own git in pool clones as this user, never as root. Like the
+# slots it is in the `omp` group and runs git with umask 002. It owns only
+# what robomp hands it (a new pool directory, a new checkout directory, which
+# robomp then hands on to the slot) and the files its git creates. The
+# container entrypoint creates it as `omp-git`. A slot that puts a link in
+# place of a pool entry can then lead that git's writes only to what a slot
+# can write anyway.
+POOL_GIT_UID = 1999
+POOL_GIT_GID = 1999
+
+
+def pool_git_identity() -> dict[str, Any]:
+    """Return `subprocess` identity kwargs for robomp's own git in a pool clone.
+
+    Running as root on Linux, as robomp must to run slots, that git runs as
+    `POOL_GIT_UID` in groups `POOL_GIT_GID` and `omp`, with umask 002 so the
+    slots can write what it creates. Otherwise it runs as robomp itself.
+    """
+    if platform.system() != "Linux" or os.geteuid() != 0:
+        return {}
+    return {"user": POOL_GIT_UID, "group": POOL_GIT_GID, "extra_groups": [_SHARED_OMP_GID], "umask": 0o002}
+
+
 def _append_safe_directory(env: dict[str, str], repo_dir: Path) -> None:
     count = int(env.get("GIT_CONFIG_COUNT", "0"))
     env[f"GIT_CONFIG_KEY_{count}"] = "safe.directory"
@@ -212,6 +238,8 @@ def _run_git(
     umask: int | None = None,
     timeout: float | None = None,
     input: str | None = None,
+    pool: bool = False,
+    as_pool_user: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run `git <args>` with optional PAT injection via `--config-env`.
 
@@ -220,6 +248,11 @@ def _run_git(
     transport. That keeps a token-bearing invocation from handing the header
     to another host, following `url.*.insteadOf` to `ext::`/ssh/file helpers,
     or running workspace hooks with the token in the environment.
+
+    `pool=True` marks `cwd` as a shared pool clone: git then runs with
+    `robomp_git_env(cwd)`, so it reads no config, hooks or attributes a slot
+    can write, and as the pool-git user (`pool_git_identity`). `as_pool_user`
+    alone gives the identity without the env (a fresh `clone`).
 
     A returncode of 0 returns the populated `CompletedProcess`. Non-zero exit
     returns the same shape; callers either `_check` it or inspect manually
@@ -233,6 +266,12 @@ def _run_git(
         env.update(extra_env)
     if safe_directory is not None:
         _append_safe_directory(env, safe_directory)
+    if pool:
+        if cwd is None:
+            raise ValueError("pool=True needs cwd to be the pool clone")
+        env.update(robomp_git_env(cwd))
+    elif as_pool_user:
+        env.update(_NO_GLOBAL_GIT_CONFIG)
 
     cmd: list[str] = ["git", "-c", "protocol.ext.allow=never"]
     if token:
@@ -257,6 +296,8 @@ def _run_git(
         subprocess_kwargs["extra_groups"] = extra_groups
     if umask is not None:
         subprocess_kwargs["umask"] = umask
+    if pool or as_pool_user:
+        subprocess_kwargs.update(pool_git_identity())
     try:
         proc = subprocess.run(
             cmd,
@@ -309,6 +350,441 @@ def _git_dir(repo_dir: Path) -> Path | None:
     return None
 
 
+# ---------- robomp's own git config for pool clones and their checkouts ----------
+#
+# The slots share each pool clone's git metadata through the `omp` group: the
+# container entrypoint makes everything under `_pool` group-writable at boot,
+# and `sandbox._share_git_metadata_with_slots` keeps the pool's git dir and its
+# `config`, refs, reflogs and worktree registrations group-writable. A slot can
+# therefore write the pool's `config`, create files in its git dir (a
+# `commondir` there sends git to another directory), and replace its `hooks/`
+# and `info/`. Git reads a repository's config from `$GIT_COMMON_DIR/config`,
+# its hooks from `$GIT_COMMON_DIR/hooks` and its attributes from
+# `$GIT_COMMON_DIR/info/attributes`, in the pool and in every checkout of it. A
+# git that robomp runs with the pool's git dir as its common dir runs whatever
+# a slot set there: `core.fsmonitor`, `core.hooksPath`, a filter driver,
+# `core.sshCommand`.
+#
+# So robomp's own git in a pool clone, or in a checkout of one that it does
+# not run as the slot, gets `GIT_COMMON_DIR` set to a directory that only the
+# owner of robomp's root can write (`_ensure_robomp_git_dir`). That directory
+# holds a `config` robomp writes itself, and links to what robomp and the
+# slots share: the object store, refs, reflogs, worktree registrations, the
+# shallow list, and gc's lock and log files (`gc.pid`, `gc.log`, so robomp's
+# gc and the slots' gc exclude each other). It has no `hooks`, `info`,
+# `remotes`, `branches` or `modules`.
+# Git reads no config, hooks or attributes from the linked entries. (A worktree
+# registration's `config.worktree` is read only when the common config sets
+# `extensions.worktreeConfig`, and robomp's config does not.) With
+# `GIT_COMMON_DIR` set, git ignores a `commondir` file in `GIT_DIR`.
+#
+# A slot can still replace a linked entry, a file or directory inside one, or
+# a file in the pool's git dir (`FETCH_HEAD`, `index`) with a link, and git
+# writes through such links. That is why robomp's git there runs as the
+# pool-git user (`pool_git_identity`) and never writes robomp's own directory:
+# a link can lead its writes only to what a slot can write anyway. Robomp's own
+# writes in the pool (`_prune_missing_alternates`, `reset_shared_origin_url`,
+# `_make_shared_dirs`) open each path component from the pool clone down
+# without following a link, and rename files in place through those fds.
+
+_ROBOMP_GIT_ROOT = ".robomp-git"
+_SHARED_GIT_ENTRIES = ("objects", "refs", "packed-refs", "logs", "worktrees", "shallow", "gc.pid", "gc.log")
+
+# Robomp's own git reads no global config: `GIT_CONFIG_GLOBAL` covers
+# `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config`, and `XDG_CONFIG_HOME`
+# the global attributes and ignore files.
+_NO_GLOBAL_GIT_CONFIG = {"GIT_CONFIG_GLOBAL": os.devnull, "XDG_CONFIG_HOME": os.devnull}
+
+
+def robomp_git_dir(repo_dir: Path) -> Path:
+    """Return robomp's own git common dir for ``repo_dir``.
+
+    ``repo_dir`` is a pool clone (``<root>/_pool/<key>``) or a checkout
+    (``<root>/<workspace>/repo``). The directory is
+    ``<root>/.robomp-git/_pool/<key>`` or ``<root>/.robomp-git/<workspace>/repo``:
+    beside ``_pool`` and the workspaces, not under them.
+    """
+    return repo_dir.parent.parent / _ROBOMP_GIT_ROOT / repo_dir.parent.name / repo_dir.name
+
+
+def robomp_git_env(repo_dir: Path, *, origin_url: str | None = None) -> dict[str, str]:
+    """Env overlay for robomp's own git in ``repo_dir``, a pool clone or a checkout of one.
+
+    Sets ``GIT_DIR``, ``GIT_COMMON_DIR`` (:func:`robomp_git_dir`) and, unless
+    ``repo_dir`` is bare, ``GIT_WORK_TREE``; turns off the global config
+    (``_NO_GLOBAL_GIT_CONFIG``). Robomp writes its config there when it is
+    missing, with the credential-free ``remote.origin.url`` values of the
+    repository's own config. Given ``origin_url`` (a fresh clone, or
+    ``SandboxManager._reset_origin_url``), it rewrites the config with that
+    origin instead.
+    """
+    dot_git = repo_dir / ".git"
+    try:
+        dot_git_mode: int | None = os.lstat(dot_git).st_mode
+    except FileNotFoundError:
+        dot_git_mode = None
+    checkout = dot_git_mode is not None and stat.S_ISREG(dot_git_mode)
+    if checkout:
+        # A checkout's `.git` file and its registration's `commondir` are the
+        # slot's to write; they choose only `GIT_DIR` (the checkout's HEAD and
+        # index) and where the links point.
+        git_dir = _gitfile_target(repo_dir)
+        common_dir = _linked_common_dir(git_dir)
+    elif dot_git_mode is None and (repo_dir / "HEAD").exists():
+        git_dir = common_dir = repo_dir
+    else:
+        git_dir = common_dir = dot_git
+    own_dir = _ensure_robomp_git_dir(
+        repo_dir, common_dir, bare=git_dir == repo_dir, pool=not checkout, origin_url=origin_url
+    )
+    env = {"GIT_DIR": str(git_dir), "GIT_COMMON_DIR": str(own_dir), **_NO_GLOBAL_GIT_CONFIG}
+    if git_dir != repo_dir:
+        env["GIT_WORK_TREE"] = str(repo_dir)
+    return env
+
+
+def point_worktree_at_pool(pool_dir: Path, repo_dir: Path) -> None:
+    """Make the checkout ``git worktree add`` just created name the pool's git dir.
+
+    Run with :func:`robomp_git_env`, ``git worktree add`` writes the checkout's
+    ``.git`` file as ``gitdir: <robomp's own dir>/worktrees/<name>``. The
+    slot's git must use the pool's git dir instead, whose config the slot can
+    write. The registration itself is in the pool (``worktrees`` is a linked
+    entry), so the file is rewritten to name ``<pool>/.git/worktrees/<name>``.
+    ``repo_dir`` and its ``.git`` are opened without following a link.
+    """
+    own_dir = robomp_git_dir(pool_dir)
+    prefixes = {f"{own_dir}/worktrees/", f"{os.path.realpath(own_dir)}/worktrees/"}
+    try:
+        dir_fd = _open_dir_nofollow(repo_dir)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            fd = os.open(".git", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        with os.fdopen(fd, encoding="utf-8") as fh:
+            target = fh.read().strip().removeprefix("gitdir:").strip()
+        name = next((target[len(p) :] for p in prefixes if target.startswith(p)), None)
+        if not name or "/" in name:
+            return
+        tmp = f".git.{os.urandom(8).hex()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"gitdir: {pool_dir / '.git' / 'worktrees' / name}\n")
+        os.replace(tmp, ".git", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def reset_shared_origin_url(pool_dir: Path, url: str) -> None:
+    """Set ``remote.origin.url`` to ``url`` in the pool's own ``config``, the slots' copy.
+
+    Robomp reads the file through its git dir's fd (`_open_git_dir_nofollow`),
+    edits a copy in its own dir with ``git config --file`` (see
+    `_plain_config_env`) and renames the copy over ``config`` through the same
+    fd, so a link a slot puts in place of the pool, its ``.git`` or ``config``
+    is never followed. Skips a ``config`` that is not a regular file.
+    """
+    git_fd = _open_git_dir_nofollow(pool_dir)
+    if git_fd is None:
+        return
+    try:
+        try:
+            fd = os.open("config", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=git_fd)
+        except OSError:
+            return
+        with os.fdopen(fd, "rb") as fh:
+            shared_stat = os.fstat(fh.fileno())
+            if not stat.S_ISREG(shared_stat.st_mode):
+                return
+            content = fh.read()
+        own_dir = robomp_git_dir(pool_dir)
+        fd, tmp = tempfile.mkstemp(dir=own_dir, prefix="shared-config.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(content)
+            args = ["config", "--file", tmp, "--replace-all", "remote.origin.url", url]
+            proc = subprocess.run(
+                ["git", *args],
+                cwd=own_dir,
+                env=_plain_config_env(own_dir),
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=_DEFAULT_GIT_TIMEOUT_SECONDS,
+            )
+            _check(proc, ["git", *args])
+            os.chmod(tmp, stat.S_IMODE(shared_stat.st_mode))
+            if os.geteuid() == 0:
+                os.chown(tmp, shared_stat.st_uid, shared_stat.st_gid)
+            own_fd = _open_dir_nofollow(own_dir)
+            try:
+                os.replace(os.path.basename(tmp), "config", src_dir_fd=own_fd, dst_dir_fd=git_fd)
+            finally:
+                os.close(own_fd)
+        finally:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+    finally:
+        os.close(git_fd)
+
+
+def _open_dir_nofollow(name: str | Path, *, dir_fd: int | None = None) -> int:
+    """Open a directory without following a link in place of it; raise if it is not one.
+
+    Not with ``O_DIRECTORY``: with it, some kernels (gVisor) follow a link
+    despite ``O_NOFOLLOW``. ``O_NONBLOCK`` keeps a FIFO put there from
+    blocking the open.
+    """
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(name))
+    return fd
+
+
+def _open_git_dir_nofollow(repo_dir: Path) -> int | None:
+    """Open ``repo_dir``'s git dir without following a link; ``None`` if that fails.
+
+    The git dir is ``.git``, or ``repo_dir`` itself when bare. The directory
+    holding ``repo_dir`` (``_pool`` in robomp's root) is not the slots' to
+    replace; ``repo_dir`` and ``.git`` are, so each is opened with
+    ``O_NOFOLLOW``. The caller closes the returned fd.
+    """
+    try:
+        top = _open_dir_nofollow(repo_dir)
+    except OSError:
+        return None
+    try:
+        git_fd = _open_dir_nofollow(".git", dir_fd=top)
+    except FileNotFoundError:
+        try:
+            os.stat("HEAD", dir_fd=top, follow_symlinks=False)
+        except OSError:
+            os.close(top)
+            return None
+        return top
+    except OSError:
+        os.close(top)
+        return None
+    os.close(top)
+    return git_fd
+
+
+def _read_small_regular_file(path: Path) -> str | None:
+    """Read a short file a slot may control, without following a link or waiting on a FIFO."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return None
+        return fh.read(4096).decode("utf-8", errors="replace").strip()
+
+
+def _gitfile_target(repo_dir: Path) -> Path:
+    dot_git = repo_dir / ".git"
+    text = _read_small_regular_file(dot_git) or ""
+    prefix = "gitdir:"
+    if not text.startswith(prefix):
+        return dot_git
+    target = Path(text[len(prefix) :].strip())
+    return target if target.is_absolute() else (repo_dir / target).resolve()
+
+
+def _linked_common_dir(git_dir: Path) -> Path:
+    raw = _read_small_regular_file(git_dir / "commondir")
+    if not raw:
+        return git_dir
+    common = Path(raw)
+    return common if common.is_absolute() else (git_dir / common).resolve()
+
+
+def _ensure_robomp_git_dir(repo_dir: Path, common_dir: Path, *, bare: bool, pool: bool, origin_url: str | None) -> Path:
+    """Create or check robomp's own common dir for ``repo_dir`` and return it.
+
+    Robomp's root (``repo_dir.parent.parent``) is where trust starts: running
+    as root, robomp refuses a root that group or others can write. Below it,
+    ``.robomp-git``, its subdirectory and the common dir itself are made with
+    ``mkdir`` (which does not follow a link), opened with ``O_NOFOLLOW``, and
+    must be directories owned by the root's owner that group and others cannot
+    write; robomp adds read and search bits for all where they are missing,
+    so the pool-git user can read them. Only that owner and root can create,
+    replace or write anything in them.
+    """
+    root = repo_dir.parent.parent
+    root_stat = os.stat(root)
+    if os.geteuid() == 0 and root_stat.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise RuntimeError(f"robomp's root {root} must not be writable by group or others")
+    own_dir = robomp_git_dir(repo_dir)
+    for path in (own_dir.parent.parent, own_dir.parent, own_dir):
+        _ensure_owner_writable_dir(path, owner=root_stat.st_uid)
+    if pool:
+        _make_shared_dirs(repo_dir)
+    for name in _SHARED_GIT_ENTRIES:
+        _ensure_link(own_dir / name, common_dir / name)
+    if origin_url is not None:
+        _write_robomp_git_config(own_dir, bare=bare, origin_urls=[origin_url])
+        return own_dir
+    config = own_dir / "config"
+    try:
+        config_stat = os.lstat(config)
+    except FileNotFoundError:
+        urls = _config_origin_urls(common_dir / "config", cwd=own_dir)
+        _write_robomp_git_config(own_dir, bare=bare, origin_urls=urls)
+    else:
+        if not stat.S_ISREG(config_stat.st_mode):
+            raise RuntimeError(f"{config} is not a regular file")
+        if config_stat.st_mode & 0o044 != 0o044:
+            os.chmod(config, stat.S_IMODE(config_stat.st_mode) | 0o044)
+    return own_dir
+
+
+def _ensure_owner_writable_dir(path: Path, *, owner: int) -> None:
+    try:
+        os.mkdir(path, 0o755)
+    except FileExistsError:
+        pass
+    try:
+        fd = _open_dir_nofollow(path)
+    except OSError as exc:
+        raise RuntimeError(f"{path} must be a directory that only uid {owner} can write") from exc
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != owner or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise RuntimeError(f"{path} must be a directory that only uid {owner} can write")
+        if st.st_mode & 0o055 != 0o055:
+            os.fchmod(fd, stat.S_IMODE(st.st_mode) | 0o055)
+    finally:
+        os.close(fd)
+
+
+def _make_shared_dirs(repo_dir: Path) -> None:
+    """Create the pool's ``logs`` and ``worktrees``: git cannot create them through a link.
+
+    Each gets the owner, group and mode of the pool's git dir, so whoever can
+    write that (the pool-git user, the slots) can write in them.
+    """
+    git_fd = _open_git_dir_nofollow(repo_dir)
+    if git_fd is None:
+        return
+    try:
+        git_stat = os.fstat(git_fd)
+        for name in ("logs", "worktrees"):
+            try:
+                os.mkdir(name, 0o700, dir_fd=git_fd)
+            except FileExistsError:
+                continue
+            fd = _open_dir_nofollow(name, dir_fd=git_fd)
+            try:
+                if os.geteuid() == 0:
+                    os.fchown(fd, git_stat.st_uid, git_stat.st_gid)
+                os.fchmod(fd, stat.S_IMODE(git_stat.st_mode))
+            finally:
+                os.close(fd)
+    finally:
+        os.close(git_fd)
+
+
+def _ensure_link(link: Path, target: Path) -> None:
+    want = str(target)
+    try:
+        if os.readlink(link) == want:
+            return
+        os.unlink(link)
+    except FileNotFoundError:
+        pass
+    try:
+        os.symlink(want, link)
+    except FileExistsError:
+        if os.readlink(link) != want:
+            raise
+
+
+def _plain_config_env(cwd: Path) -> dict[str, str]:
+    """Env for ``git config --file`` on a file a slot may have written.
+
+    With ``--file`` git reads and writes only that file and skips its
+    includes; system and global config are off; and git looks for no
+    repository above ``cwd``, robomp's own dir, which is not one. Nothing in
+    the file can make that git run anything.
+    """
+    return {
+        **_git_subprocess_env(),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CEILING_DIRECTORIES": str(cwd.parent),
+    }
+
+
+def _config_origin_urls(config: Path, *, cwd: Path) -> list[str]:
+    """Return the ``remote.origin.url`` values in ``config`` that carry no credentials.
+
+    ``config`` is a slot's to replace with a link, so this git reads it as the
+    pool-git user.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "config", "--file", str(config), "--get-all", "remote.origin.url"],
+            cwd=cwd,
+            env=_plain_config_env(cwd),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_DEFAULT_GIT_TIMEOUT_SECONDS,
+            **pool_git_identity(),
+        )
+    except subprocess.TimeoutExpired:
+        return []
+    if proc.returncode != 0:
+        return []
+    urls = (line.strip() for line in proc.stdout.splitlines())
+    return [url for url in urls if url and "@" not in urlparse(url).netloc]
+
+
+def _quote_config_value(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _write_robomp_git_config(own_dir: Path, *, bare: bool, origin_urls: list[str]) -> None:
+    """Write robomp's config for a pool: the settings `clone` gives every pool clone.
+
+    The pool-git user cannot write this config, so nothing robomp's git does
+    may need to: branches it creates get no upstream, and no git it runs
+    collects garbage on its own; `fetch_prune` runs `git gc --auto` itself
+    (`_gc_pool`). The slots' own git gcs the pool too.
+    """
+    lines = [
+        "[core]",
+        "\trepositoryformatversion = 1",
+        "\tfilemode = true",
+        f"\tbare = {'true' if bare else 'false'}",
+        "\tlogallrefupdates = true",
+        '[remote "origin"]',
+        *(f"\turl = {_quote_config_value(url)}" for url in origin_urls),
+        "\ttagOpt = --no-tags",
+        "\tfetch = +refs/heads/*:refs/remotes/origin/*",
+        "\tpromisor = true",
+        "\tpartialclonefilter = blob:none",
+        "[branch]",
+        "\tautoSetupMerge = false",
+        "[gc]",
+        "\tauto = 0",
+        "[maintenance]",
+        "\tauto = false",
+    ]
+    fd, tmp = tempfile.mkstemp(dir=own_dir, prefix="config.", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        os.fchmod(fh.fileno(), 0o644)
+        fh.write("\n".join(lines) + "\n")
+    os.replace(tmp, own_dir / "config")
+
+
 def _resolve_alternate_path(objects_dir: Path, raw: str) -> Path:
     path = Path(raw)
     if path.is_absolute():
@@ -324,16 +800,47 @@ def _prune_missing_alternates(repo_dir: Path) -> bool:
     fetch emits warnings and refs whose objects lived only there become
     unreadable. Removing the dead alternate lets the repair path below delete
     those broken refs and recover the pool without recloning it.
+
+    The pool's git dir is the slots' to write, so robomp opens it, ``objects``,
+    ``info`` and ``alternates`` without following a link, and writes the new
+    file and renames it in place through the ``info`` directory's fd.
     """
     git_dir = _git_dir(repo_dir)
-    if git_dir is None:
+    git_fd = _open_git_dir_nofollow(repo_dir)
+    if git_fd is None:
         return False
-    objects_dir = git_dir / "objects"
-    alternates = objects_dir / "info" / "alternates"
     try:
-        lines = alternates.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
+        if git_dir is None:
+            return False
+        try:
+            objects_fd = _open_dir_nofollow("objects", dir_fd=git_fd)
+            try:
+                info_fd = _open_dir_nofollow("info", dir_fd=objects_fd)
+            finally:
+                os.close(objects_fd)
+        except OSError:
+            return False
+        try:
+            return _prune_alternates_in(info_fd, git_dir / "objects", repo_dir)
+        finally:
+            os.close(info_fd)
+    finally:
+        os.close(git_fd)
+
+
+def _prune_alternates_in(info_fd: int, objects_dir: Path, repo_dir: Path) -> bool:
+    try:
+        fd = os.open("alternates", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=info_fd)
+    except OSError:
         return False
+    with os.fdopen(fd, "rb") as fh:
+        mode = os.fstat(fh.fileno()).st_mode
+        if not stat.S_ISREG(mode):
+            return False
+        try:
+            lines = fh.read().decode("utf-8").splitlines()
+        except UnicodeDecodeError:
+            return False
 
     kept: list[str] = []
     changed = False
@@ -351,9 +858,14 @@ def _prune_missing_alternates(repo_dir: Path) -> bool:
         return False
     try:
         if kept:
-            alternates.write_text("\n".join(kept) + "\n", encoding="utf-8")
+            tmp = f"alternates.{os.urandom(8).hex()}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            fd = os.open(tmp, flags, stat.S_IMODE(mode), dir_fd=info_fd)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(kept) + "\n")
+            os.replace(tmp, "alternates", src_dir_fd=info_fd, dst_dir_fd=info_fd)
         else:
-            alternates.unlink()
+            os.unlink("alternates", dir_fd=info_fd)
     except OSError as exc:
         log.warning("failed to prune missing git alternates", extra={"repo_dir": str(repo_dir), "error": str(exc)})
         return False
@@ -393,7 +905,7 @@ def _worktrees_holding_refs(repo_dir: Path, refs: tuple[str, ...]) -> dict[str, 
     """
     if not refs:
         return {}
-    proc = _run_git(["worktree", "list", "--porcelain"], cwd=repo_dir, token=None)
+    proc = _run_git(["worktree", "list", "--porcelain"], cwd=repo_dir, token=None, pool=True)
     if proc.returncode != 0:
         return {}
     refs_set = set(refs)
@@ -420,7 +932,7 @@ def _worktrees_holding_refs(repo_dir: Path, refs: tuple[str, ...]) -> dict[str, 
 
 def _remove_worktrees(repo_dir: Path, paths: list[str]) -> None:
     for path in paths:
-        proc = _run_git(["worktree", "remove", "--force", path], cwd=repo_dir, token=None)
+        proc = _run_git(["worktree", "remove", "--force", path], cwd=repo_dir, token=None, pool=True)
         if proc.returncode != 0:
             log.warning(
                 "failed to remove worktree during fetch repair",
@@ -432,7 +944,7 @@ def _remove_worktrees(repo_dir: Path, paths: list[str]) -> None:
             extra={"repo_dir": str(repo_dir), "worktree": path},
         )
     if paths:
-        _run_git(["worktree", "prune"], cwd=repo_dir, token=None)
+        _run_git(["worktree", "prune"], cwd=repo_dir, token=None, pool=True)
 
 
 def _delete_bad_refs(repo_dir: Path, output: str) -> bool:
@@ -446,7 +958,7 @@ def _delete_bad_refs(repo_dir: Path, output: str) -> bool:
         if worktrees:
             _remove_worktrees(repo_dir, worktrees)
             changed = True
-        proc = _run_git(["update-ref", "-d", ref], cwd=repo_dir, token=None)
+        proc = _run_git(["update-ref", "-d", ref], cwd=repo_dir, token=None, pool=True)
         if proc.returncode == 0:
             changed = True
             log.warning(
@@ -497,7 +1009,11 @@ def clone(
     auth_url: str | None = None,
     safe_directory: Path | None = None,
 ) -> None:
-    """Fresh `git clone --filter=blob:none` into `target`."""
+    """Fresh `git clone --filter=blob:none` into `target`, plus robomp's own git dir for it.
+
+    The clone runs as the pool-git user (`pool_git_identity`). Robomp's
+    config for the pool (`robomp_git_env`) gets `clone_url` as its origin.
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
     args = [
         "clone",
@@ -508,7 +1024,29 @@ def clone(
         clone_url,
         str(target),
     ]
-    _check(_run_git(args, cwd=None, token=token, auth_url=auth_url, safe_directory=safe_directory), ["git", *args])
+    proc = _run_git(args, cwd=None, token=token, auth_url=auth_url, safe_directory=safe_directory, as_pool_user=True)
+    _check(proc, ["git", *args])
+    robomp_git_env(target, origin_url=clone_url)
+
+
+# Robomp's config sets `gc.auto=0` and `maintenance.auto=false`, so a fetch no
+# longer starts gc by itself. `_gc_pool` runs it instead, with git's default
+# `gc.auto` threshold; `repack.updateServerInfo=false` because that would write
+# `info/refs` in robomp's own dir.
+_POOL_GC_CONFIG: tuple[str, ...] = ("gc.auto=6700", "repack.updateServerInfo=false")
+
+
+def _gc_pool(repo_dir: Path) -> None:
+    """Run `git gc --auto` in the pool, as the pool-git user, where a fetch ran it before.
+
+    gc takes its lock and writes its log through robomp's links to the pool's
+    own `gc.pid` and `gc.log`, never in robomp's dir, and continues in the
+    background (`gc.autoDetach`). Best-effort: a failure is logged.
+    """
+    args = [arg for item in _POOL_GC_CONFIG for arg in ("-c", item)]
+    proc = _run_git([*args, "gc", "--auto", "--quiet"], cwd=repo_dir, token=None, pool=True)
+    if proc.returncode != 0:
+        log.warning("pool gc failed", extra={"repo_dir": str(repo_dir), "stderr": proc.stderr[:500]})
 
 
 def fetch_prune(
@@ -523,7 +1061,8 @@ def fetch_prune(
 
     When `remote_url` is supplied the fetch bypasses on-disk `origin` and uses
     an explicit branch refspec so checkout and push-lease logic still see
-    fresh `refs/remotes/origin/*`.
+    fresh `refs/remotes/origin/*`. After a successful fetch it runs the pool's
+    gc (`_gc_pool`).
     """
     _prune_missing_alternates(repo_dir)
     last_proc: subprocess.CompletedProcess[str] | None = None
@@ -548,8 +1087,10 @@ def fetch_prune(
             auth_url=auth_url,
             extra_env=extra_env,
             safe_directory=safe_directory,
+            pool=True,
         )
         if proc.returncode == 0:
+            _gc_pool(repo_dir)
             return
         last_proc = proc
         output = f"{proc.stderr}\n{proc.stdout}"
@@ -580,7 +1121,9 @@ def _backfill_tip_blobs(
     Raises ``GitCommandError`` if ``rev`` cannot be walked locally.
     """
     listing = ["rev-list", "--objects", "--missing=print", "--no-object-names", "-n1", rev]
-    walked = _check(_run_git(listing, cwd=repo_dir, token=None, safe_directory=safe_directory), ["git", *listing])
+    walked = _check(
+        _run_git(listing, cwd=repo_dir, token=None, safe_directory=safe_directory, pool=True), ["git", *listing]
+    )
     missing = [line[1:] for line in walked.stdout.splitlines() if line.startswith("?")]
     if not missing:
         return None
@@ -605,6 +1148,7 @@ def _backfill_tip_blobs(
         extra_env=extra_env,
         safe_directory=safe_directory,
         input="\n".join(missing) + "\n",
+        pool=True,
     )
 
 
@@ -642,6 +1186,7 @@ def fetch_ref(
         auth_url=auth_url,
         extra_env=extra_env,
         safe_directory=safe_directory,
+        pool=True,
     )
     if proc.returncode == 0:
         try:
@@ -723,6 +1268,7 @@ def fetch_pr_head(
                 auth_url=auth_url,
                 extra_env=extra_env,
                 safe_directory=safe_directory,
+                pool=True,
             ),
             ["git", *args],
         )
@@ -750,6 +1296,7 @@ def fetch_pr_head(
                     auth_url=auth_url,
                     extra_env=extra_env,
                     safe_directory=safe_directory,
+                    pool=True,
                 ),
                 ["git", *args],
             )
@@ -768,6 +1315,7 @@ def fetch_pr_head(
             auth_url=auth_url,
             extra_env=extra_env,
             safe_directory=safe_directory,
+            pool=True,
         )
         _check(probe, ["git", *probe_args])
         if probe.stdout.strip() != head_sha:
@@ -1096,6 +1644,8 @@ def push_release(
 
 __all__ = [
     "AUTH_ENV_VAR",
+    "POOL_GIT_GID",
+    "POOL_GIT_UID",
     "DirtyState",
     "GitCommandError",
     "HeadDriftError",
@@ -1105,8 +1655,13 @@ __all__ = [
     "fetch_prune",
     "fetch_ref",
     "inspect_dirty_state",
+    "point_worktree_at_pool",
+    "pool_git_identity",
     "push",
     "push_release",
     "redact_credentials",
+    "reset_shared_origin_url",
     "rev_parse_head",
+    "robomp_git_dir",
+    "robomp_git_env",
 ]

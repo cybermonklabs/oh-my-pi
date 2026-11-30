@@ -55,9 +55,16 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from robomp.git_ops import (
+    POOL_GIT_GID,
+    POOL_GIT_UID,
     GitCommandError,
     PushResult,
+    point_worktree_at_pool,
+    pool_git_identity,
     redact_credentials,
+    reset_shared_origin_url,
+    robomp_git_dir,
+    robomp_git_env,
 )
 from robomp.git_ops import (
     clone as git_clone,
@@ -136,6 +143,45 @@ def _git_env_for_repo(repo_dir: Path) -> dict[str, str]:
     env.update(_safe_directory_env(repo_dir))
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
+
+
+def _pool_git_kwargs(pool: Path) -> dict[str, Any]:
+    """Return `subprocess` kwargs for robomp's own git in the pool clone ``pool``.
+
+    See `robomp.git_ops.robomp_git_env` and `pool_git_identity`: git reads no
+    config, hooks or attributes that a slot can write, and runs as the
+    pool-git user, not as root.
+    """
+    return {"env": {**os.environ, **robomp_git_env(pool)}, **pool_git_identity()}
+
+
+def _make_checkout_dir_for_pool_git(repo_dir: Path) -> None:
+    """Create the empty ``repo_dir`` that the pool-git user's `git worktree add` fills.
+
+    The pool-git user cannot create entries in the workspace root, so robomp
+    makes the directory and gives it to that user, who owns the new checkout
+    until `_chown_workspace` hands the workspace to the slot. Until then a
+    workspace root that is robomp's (a new workspace) is open to that user
+    only (group `POOL_GIT_GID`, mode 0750), so no slot can reach a directory
+    that user can write, or lead its writes there with a link. A path already
+    there is left as it is: whatever it leads to, the pool-git user writes
+    there only what it could write anyway.
+    """
+    ws_fd = os.open(repo_dir.parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        ws_stat = os.fstat(ws_fd)
+        if not stat.S_ISDIR(ws_stat.st_mode):
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(repo_dir.parent))
+        if ws_stat.st_uid == os.geteuid():
+            os.fchown(ws_fd, -1, POOL_GIT_GID)
+            os.fchmod(ws_fd, 0o750)
+        try:
+            os.mkdir(repo_dir.name, 0o700, dir_fd=ws_fd)
+        except FileExistsError:
+            return
+        os.chown(repo_dir.name, POOL_GIT_UID, POOL_GIT_GID, dir_fd=ws_fd, follow_symlinks=False)
+    finally:
+        os.close(ws_fd)
 
 
 def make_branch(*, issue_number: int, title: str, seed: str | None = None) -> str:
@@ -396,6 +442,7 @@ def _run(
     *,
     cwd: Path | None = None,
     timeout: float | None = _DEFAULT_SANDBOX_SUBPROCESS_TIMEOUT,
+    **kwargs: Any,
 ) -> subprocess.CompletedProcess[str]:
     """Legacy raising helper (still used by a sandbox test). Forwards to subprocess.run."""
     try:
@@ -406,6 +453,7 @@ def _run(
             capture_output=True,
             text=True,
             timeout=timeout,
+            **kwargs,
         )
     except subprocess.TimeoutExpired as exc:
         raise GitCommandError(cmd, 124, "", f"git timed out after {timeout:.0f}s") from exc
@@ -426,16 +474,20 @@ def _worktree_add(add_cmd: list[str], *, pool: Path, repo_dir: Path) -> None:
     timeout), raise that instead — chained from the add error — since a
     dangling registration left behind is exactly what poisons the retry.
     """
+    pool_git = _pool_git_kwargs(pool)
+    if pool_git.get("user") is not None:
+        _make_checkout_dir_for_pool_git(repo_dir)
     try:
-        _run(add_cmd, cwd=pool)
+        _run(add_cmd, cwd=pool, **pool_git)
     except GitCommandError as add_err:
         shutil.rmtree(repo_dir, ignore_errors=True)
-        pruned = _safe_run(["git", "worktree", "prune"], cwd=pool)
+        pruned = _safe_run(["git", "worktree", "prune"], cwd=pool, **pool_git)
         if pruned.returncode != 0:
             raise GitCommandError(
                 ["git", "worktree", "prune"], pruned.returncode, pruned.stdout, pruned.stderr
             ) from add_err
         raise
+    point_worktree_at_pool(pool, repo_dir)
 
 
 _SHARED_OMP_GID = 2000
@@ -896,6 +948,10 @@ class SandboxManager:
                 self.transport.fetch_pool(repo=repo, pool_dir=target)
             return target
         target.mkdir(parents=True, exist_ok=True)
+        if pool_git_identity():
+            # The pool-git user clones into it (see `pool_git_identity`); group
+            # `omp`, so with `_pool`'s setgid bit the clone is the slots' to share.
+            os.chown(target, POOL_GIT_UID, _SHARED_OMP_GID, follow_symlinks=False)
         self.transport.clone_pool(
             repo=repo,
             clone_url=clone_url,
@@ -906,13 +962,18 @@ class SandboxManager:
 
     @staticmethod
     def _reset_origin_url(repo_dir: Path, clone_url: str) -> None:
-        """`git remote set-url origin <clone_url>` if origin exists and differs.
+        """Point robomp's own `origin` for the pool at `clone_url` if it differs.
 
-        Best-effort: silent no-op on a "no origin" failure (probe `get-url`
-        first so we don't spam logs on first-time clones). A timed-out probe
-        (124) is indeterminate and raises instead — see below.
+        Robomp's config for the pool (`robomp_git_env`) is only robomp's to
+        write, so the new origin is written by robomp itself, not by git. When
+        it changes, the slots' copy in the pool's `.git/config` is set to
+        `clone_url` as well, so a credential an older deploy left there does
+        not stay on disk.
+
+        Best-effort: a failed `get-url` probe is a silent no-op. A timed-out
+        probe (124) is indeterminate and raises instead — see below.
         """
-        probe = _safe_run(["git", "remote", "get-url", "origin"], cwd=repo_dir)
+        probe = _safe_run(["git", "remote", "get-url", "origin"], cwd=repo_dir, **_pool_git_kwargs(repo_dir))
         if probe.returncode == 124:
             # A timed-out probe is indeterminate: we cannot tell whether origin
             # embeds a legacy credential that must be rewritten before fetch.
@@ -923,7 +984,14 @@ class SandboxManager:
             return
         if probe.stdout.strip() == clone_url:
             return
-        _safe_run(["git", "remote", "set-url", "origin", clone_url], cwd=repo_dir)
+        robomp_git_env(repo_dir, origin_url=clone_url)
+        try:
+            reset_shared_origin_url(repo_dir, clone_url)
+        except (GitCommandError, OSError) as exc:
+            log.warning(
+                "failed to reset origin in the pool's shared config",
+                extra={"repo_dir": str(repo_dir), "err": redact_credentials(str(exc))},
+            )
 
     # ---- per-issue workspace ----
     def workspace_root(self, repo: str, number: int | str) -> Path:
@@ -1005,7 +1073,7 @@ class SandboxManager:
                     # lose the PR's current commits if the local pool branch is absent.
                     self.transport.fetch_base_ref(repo=repo, pool_dir=pool, ref=existing_branch or default_branch)
                     probe = ["git", "rev-parse", "--verify", f"refs/heads/{branch}"]
-                    check = _safe_run(probe, cwd=pool)
+                    check = _safe_run(probe, cwd=pool, **_pool_git_kwargs(pool))
                     if check.returncode == 124:
                         # A timed-out probe is indeterminate, not "branch absent".
                         # Falling through would create the worktree from the wrong
@@ -1021,7 +1089,7 @@ class SandboxManager:
                         start_point = f"origin/{default_branch}"
                         if existing_branch:
                             remote_probe = ["git", "rev-parse", "--verify", f"refs/remotes/origin/{existing_branch}"]
-                            remote = _safe_run(remote_probe, cwd=pool)
+                            remote = _safe_run(remote_probe, cwd=pool, **_pool_git_kwargs(pool))
                             if remote.returncode == 124:
                                 # Same: an indeterminate probe must not silently fall
                                 # back to origin/default and lose the PR's commits.
@@ -1111,7 +1179,7 @@ class SandboxManager:
                 path.mkdir(parents=True, exist_ok=True)
 
             detach = ["git", "checkout", "--detach"]
-            detached = _safe_run(detach, cwd=pool)
+            detached = _safe_run(detach, cwd=pool, **_pool_git_kwargs(pool))
             if detached.returncode != 0:
                 raise GitCommandError(detach, detached.returncode, detached.stdout, detached.stderr)
 
@@ -1215,7 +1283,9 @@ class SandboxManager:
             if (pool / ".git").exists() or (pool / "HEAD").exists():
                 needs_prune = False
                 if repo_dir.exists():
-                    removed = _safe_run(["git", "worktree", "remove", "--force", str(repo_dir)], cwd=pool)
+                    removed = _safe_run(
+                        ["git", "worktree", "remove", "--force", str(repo_dir)], cwd=pool, **_pool_git_kwargs(pool)
+                    )
                     if removed.returncode != 0:
                         shutil.rmtree(repo_dir, ignore_errors=True)
                         needs_prune = True
@@ -1226,7 +1296,7 @@ class SandboxManager:
                     # a plain repeat close prunes nothing.
                     needs_prune = True
                 if needs_prune:
-                    pruned = _safe_run(["git", "worktree", "prune"], cwd=pool)
+                    pruned = _safe_run(["git", "worktree", "prune"], cwd=pool, **_pool_git_kwargs(pool))
                     if pruned.returncode != 0:
                         # Prune is the step that clears the dangling registration.
                         # If it fails (incl. a 124 timeout), report it so the
@@ -1237,6 +1307,8 @@ class SandboxManager:
                         )
             if ws_root.exists():
                 shutil.rmtree(ws_root, ignore_errors=True)
+            # Robomp's own git dir for the checkout (`natives_cache.compute_key`).
+            shutil.rmtree(robomp_git_dir(repo_dir).parent, ignore_errors=True)
 
     def reclaim_workspace_caches(self, *, repo: str, number: int | str) -> bool:
         """Strip re-creatable dependency caches from an idle workspace.

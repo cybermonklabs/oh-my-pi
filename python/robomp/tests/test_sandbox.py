@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2507,3 +2508,637 @@ def test_reclaim_all_caches_sweeps_workspaces_not_pool(tmp_path: Path) -> None:
         assert not list(ws_root.glob(".trash-*"))
     assert pool_marker.exists(), "sweep must never touch the shared clone pool"
     assert mgr.reclaim_all_caches() == 0
+
+
+# ---------------------------------------------------------------------------
+# Robomp's own git never runs what a slot configured in the shared pool
+# ---------------------------------------------------------------------------
+
+_TOKEN_FETCH_URL = "https://127.0.0.1:9/octo/widget.git"
+
+
+def _pool_with_workspace(tmp_path: Path, clone_url: str) -> tuple[SandboxManager, Path, Workspace]:
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=1,
+        title="t",
+        clone_url=clone_url,
+        default_branch="main",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+    return mgr, mgr.pool_path("octo/widget"), ws
+
+
+def _plant_slot_programs(pool: Path, marks: Path) -> None:
+    """Set programs in the pool's shared config, as a slot can.
+
+    Each one that git runs leaves ``<dir git ran it in>-<name>`` in ``marks``.
+    """
+    marks.mkdir()
+    hooks = marks.parent / "slot-hooks"
+    hooks.mkdir()
+    for name in ("post-checkout", "reference-transaction"):
+        hook = hooks / name
+        hook.write_text(f'#!/bin/sh\ntouch "{marks}/$(basename "$(pwd)")-{name}"\n', encoding="utf-8")
+        hook.chmod(0o755)
+    config = pool / ".git" / "config"
+    _git(["config", "--file", str(config), "core.hooksPath", str(hooks)], cwd=pool)
+    fsmonitor = f'touch "{marks}/$(basename "$(pwd)")-fsmonitor"; false'
+    _git(["config", "--file", str(config), "core.fsmonitor", fsmonitor], cwd=pool)
+
+
+def _fetch_pool(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    mgr.transport.fetch_pool(repo="octo/widget", pool_dir=pool)
+
+
+def _fetch_prune_with_token(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    # The gh-proxy's PAT-bearing fetch: nothing listens on the URL, so the
+    # fetch fails, but only after git started.
+    with pytest.raises(GitCommandError):
+        git_fetch_prune(pool, token="ghp_test", remote_url=_TOKEN_FETCH_URL, auth_url=_TOKEN_FETCH_URL)
+
+
+def _fetch_base_ref(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    mgr.transport.fetch_base_ref(repo="octo/widget", pool_dir=pool, ref="main")
+
+
+def _fetch_pr_head(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    with pytest.raises(GitCommandError):
+        mgr.transport.fetch_pr_head(repo="octo/widget", pool_dir=pool, pr_number=7)
+
+
+def _repair_bad_ref(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    from robomp.git_ops import _delete_bad_refs
+
+    assert _delete_bad_refs(pool, f"fatal: bad object refs/heads/{ws.branch}\n")
+
+
+def _add_workspace(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    mgr.ensure_workspace(
+        repo="octo/widget",
+        number=2,
+        title="t",
+        clone_url=clone_url,
+        default_branch="main",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+
+
+def _add_release_workspace(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    mgr.ensure_release_workspace(
+        repo="octo/widget",
+        clone_url=clone_url,
+        default_branch="main",
+        tag="v1.0.0",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+
+
+# (robomp code path, whether only markers left in the pool count). The
+# release checkout's own `git checkout`/`reset` run as its slot, and in this
+# unprivileged test the slot is the same user, so for that row only what ran
+# in the pool clone is robomp's.
+_POOL_GIT_PATHS = {
+    "fetch_pool": (_fetch_pool, False),
+    "fetch_prune_with_token": (_fetch_prune_with_token, False),
+    "fetch_base_ref": (_fetch_base_ref, False),
+    "fetch_pr_head": (_fetch_pr_head, False),
+    "repair_bad_ref": (_repair_bad_ref, False),
+    "ensure_workspace": (_add_workspace, False),
+    "ensure_release_workspace": (_add_release_workspace, True),
+}
+
+
+@pytest.mark.parametrize("path", list(_POOL_GIT_PATHS))
+def test_pool_git_runs_nothing_a_slot_configured(tmp_path: Path, upstream_repo: Path, path: str) -> None:
+    mgr, pool, ws = _pool_with_workspace(tmp_path, str(upstream_repo))
+    marks = tmp_path / "marks"
+    _plant_slot_programs(pool, marks)
+    run, pool_only = _POOL_GIT_PATHS[path]
+
+    run(mgr, pool, ws, str(upstream_repo))
+
+    ran = sorted(p.name for p in marks.iterdir())
+    if pool_only:
+        ran = [name for name in ran if name.startswith(f"{pool.name}-")]
+    assert ran == []
+
+
+def test_natives_key_runs_nothing_a_slot_configured(tmp_path: Path) -> None:
+    """`compute_key` runs git as robomp in the slot's checkout; a blob missing
+    from the blob:none pool makes that git lazy-fetch."""
+    from robomp.natives_cache import compute_key
+
+    upstream = _partial_clone_upstream(tmp_path)
+    old = _commit_new_blob_upstream(upstream, tmp_path, path="Cargo.toml", content='[package]\nname = "a"\n')
+    _commit_new_blob_upstream(upstream, tmp_path, path="Cargo.toml", content='[package]\nname = "b"\n')
+    _, pool, ws = _pool_with_workspace(tmp_path, f"file://{upstream}")
+    assert _missing_object_oids(pool, old), "precondition: the older Cargo.toml blob is not in the pool"
+    # The slot points its checkout at the older commit.
+    _git(["-C", str(ws.repo_dir), "update-ref", "--no-deref", "HEAD", old], cwd=tmp_path)
+    marks = tmp_path / "marks"
+    _plant_slot_programs(pool, marks)
+    # The lazy fetch runs the upload-pack command the pool's config names.
+    uploadpack = f'touch "{marks}/uploadpack"; git-upload-pack'
+    _git(["config", "--file", str(pool / ".git" / "config"), "remote.origin.uploadpack", uploadpack], cwd=pool)
+
+    compute_key(ws.repo_dir)
+
+    assert sorted(p.name for p in marks.iterdir()) == []
+
+
+def test_proxy_reads_robomp_origin_not_the_slots(tmp_path: Path, upstream_repo: Path) -> None:
+    from robomp.proxy import server as proxy_server
+
+    _, pool, _ = _pool_with_workspace(tmp_path, str(upstream_repo))
+    elsewhere = tmp_path / "slot-elsewhere.git"
+    _git(["config", "--file", str(pool / ".git" / "config"), "remote.origin.url", str(elsewhere)], cwd=pool)
+
+    assert proxy_server._read_remote_urls(pool) == [str(upstream_repo)]
+
+
+def test_pool_git_ignores_pool_entries_a_slot_replaced_with_links(tmp_path: Path, upstream_repo: Path) -> None:
+    """The slot builds its own git dir, points the pool's git dir at it with a
+    `commondir` file, and swaps the pool's hooks, info and logs for links into
+    it. Robomp's git reads none of its config, hooks or attributes."""
+    mgr, pool, ws = _pool_with_workspace(tmp_path, str(upstream_repo))
+    git_dir = pool / ".git"
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    slot = tmp_path / "slot-git"
+    (slot / "hooks").mkdir(parents=True)
+    for name in ("post-checkout", "reference-transaction"):
+        hook = slot / "hooks" / name
+        hook.write_text(f'#!/bin/sh\ntouch "{marks}/{name}"\n', encoding="utf-8")
+        hook.chmod(0o755)
+    (slot / "info").mkdir()
+    (slot / "info" / "attributes").write_text("* filter=slot\n", encoding="utf-8")
+    shutil.copy(git_dir / "config", slot / "config")
+    for key, value in (
+        ("core.fsmonitor", f'touch "{marks}/fsmonitor"; false'),
+        ("filter.slot.smudge", f'touch "{marks}/smudge"; cat'),
+    ):
+        _git(["config", "--file", str(slot / "config"), key, value], cwd=tmp_path)
+    # The registration `git worktree add` makes names the pool's git dir in its
+    # `commondir`, so the slot defines the driver in the pool's config too.
+    _git(["config", "--file", str(git_dir / "config"), "filter.slot.smudge", f'touch "{marks}/smudge"; cat'], cwd=pool)
+    for name in ("objects", "refs", "packed-refs", "worktrees"):
+        (slot / name).symlink_to(git_dir / name)
+    shutil.copytree(git_dir / "logs", slot / "logs")
+    (git_dir / "commondir").write_text(f"{slot}\n", encoding="utf-8")
+    for name in ("hooks", "info", "logs"):
+        shutil.rmtree(git_dir / name, ignore_errors=True)
+        (git_dir / name).symlink_to(slot / name)
+
+    _add_workspace(mgr, pool, ws, str(upstream_repo))
+
+    assert sorted(p.name for p in marks.iterdir()) == []
+
+
+def test_new_checkout_names_the_pool_git_dir_not_robomps_own(tmp_path: Path, upstream_repo: Path) -> None:
+    """The slot's checkout must use the pool's git dir, which it can write, not robomp's own."""
+    from robomp.git_ops import robomp_git_dir
+
+    _, pool, ws = _pool_with_workspace(tmp_path, str(upstream_repo))
+
+    gitfile = (ws.repo_dir / ".git").read_text(encoding="utf-8")
+    assert gitfile == f"gitdir: {pool / '.git' / 'worktrees' / 'repo'}\n"
+    assert str(robomp_git_dir(pool)) not in gitfile
+
+
+# ---------------------------------------------------------------------------
+# Robomp's own pool git writes only what the slots could write anyway
+# ---------------------------------------------------------------------------
+
+# The identity robomp's pool git runs as when robomp runs as root.
+_POOL_GIT_UID = 1999
+_POOL_GIT_GID = 1999
+
+
+@pytest.fixture
+def pool_git_runs(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], object, dict[str, str], object]]:
+    """Record every git robomp runs, with the uid it asks for.
+
+    This test does not run as root, so robomp is told it does (only for the
+    identity it picks), each git then runs as the test user, and handing a
+    directory to the pool-git uid or gid (`os.chown`, `os.fchown`) is skipped.
+    """
+    identity = {"user": _POOL_GIT_UID, "group": _POOL_GIT_GID, "extra_groups": [2000], "umask": 0o002}
+    for module in ("robomp.git_ops", "robomp.sandbox", "robomp.natives_cache", "robomp.proxy.server"):
+        monkeypatch.setattr(f"{module}.pool_git_identity", lambda: dict(identity), raising=False)
+    runs: list[tuple[list[str], object, dict[str, str], object]] = []
+    real_run = subprocess.run
+
+    def run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "git":
+            env = kwargs.get("env")
+            runs.append((list(cmd), kwargs.get("cwd"), dict(env) if isinstance(env, dict) else {}, kwargs.get("user")))
+        for key in ("user", "group", "extra_groups", "umask"):
+            kwargs.pop(key, None)
+        return real_run(cmd, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(os, "chown", lambda *args, **kwargs: None)
+    monkeypatch.setattr(os, "fchown", lambda *args, **kwargs: None)
+    return runs
+
+
+def _pool_git_not_as_pool_user(
+    runs: list[tuple[list[str], object, dict[str, str], object]], pool: Path
+) -> list[list[str]]:
+    """Robomp's own git in the pool (cwd is the pool, or robomp's own git dir is set) not run as the pool-git uid."""
+    ours = [
+        (cmd, user)
+        for cmd, cwd, env, user in runs
+        if str(cwd) == str(pool) or "GIT_COMMON_DIR" in env or cmd[1:2] == ["clone"]
+    ]
+    return [cmd for cmd, user in ours if user != _POOL_GIT_UID]
+
+
+def _push_upstream(upstream: Path, tmp_path: Path, *, content: str) -> None:
+    seed = tmp_path / "seed"
+    (seed / "README.md").write_text(content, encoding="utf-8")
+    _git(["-C", str(seed), "add", "README.md"], cwd=tmp_path)
+    subprocess.run(
+        ["git", "-C", str(seed), "commit", "-m", content.strip()],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=os.environ
+        | {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"},
+    )
+    _git(["-C", str(seed), "push", "origin", "main"], cwd=tmp_path)
+
+
+def _link_refs(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    origin = pool / ".git" / "refs" / "remotes" / "origin"
+    shutil.rmtree(origin)
+    origin.symlink_to(out)
+    _push_upstream(upstream, tmp_path, content="two\n")
+    return lambda: (out / "main").is_file()
+
+
+def _link_logs(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    victim = out / "victim"
+    victim.write_text("victim\n", encoding="utf-8")
+    reflog = pool / ".git" / "logs" / "refs" / "remotes" / "origin" / "main"
+    reflog.parent.mkdir(parents=True, exist_ok=True)
+    reflog.unlink(missing_ok=True)
+    reflog.symlink_to(victim)
+    _push_upstream(upstream, tmp_path, content="two\n")
+    return lambda: victim.read_text(encoding="utf-8") != "victim\n"
+
+
+def _link_packed_refs(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    victim = out / "victim"
+    packed = pool / ".git" / "packed-refs"
+    shutil.copy(packed, victim)
+    inode = victim.stat().st_ino
+    packed.unlink()
+    packed.symlink_to(victim)
+    # Pruning a packed ref rewrites packed-refs.
+    _git(["--git-dir", str(upstream), "branch", "-D", "gone"], cwd=tmp_path)
+    return lambda: victim.stat().st_ino != inode
+
+
+def _link_worktrees(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    git_dir = pool / ".git"
+    fake = out / "fake"  # the slot's own git dir view, so git keeps what it writes there
+    fake.mkdir()
+    for name in ("objects", "refs"):
+        (fake / name).symlink_to(git_dir / name)
+    (fake / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    shutil.move(git_dir / "worktrees", fake / "worktrees")
+    (git_dir / "worktrees").symlink_to(fake / "worktrees")
+    return lambda: sorted(p.name for p in (fake / "worktrees").iterdir()) != ["repo"]
+
+
+def _link_objects(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    pack = pool / ".git" / "objects" / "pack"
+    shutil.move(pack, out / "pack")
+    pack.symlink_to(out / "pack")
+    before = set(os.listdir(out / "pack"))
+    _push_upstream(upstream, tmp_path, content="two\n")
+    return lambda: set(os.listdir(out / "pack")) != before
+
+
+def _link_fetch_head(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    victim = out / "victim"
+    victim.write_text("victim\n", encoding="utf-8")
+    fetch_head = pool / ".git" / "FETCH_HEAD"
+    fetch_head.unlink(missing_ok=True)
+    fetch_head.symlink_to(victim)
+    return lambda: victim.read_text(encoding="utf-8") != "victim\n"
+
+
+def _link_index(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    victim = out / "victim"
+    index = pool / ".git" / "index"
+    shutil.copy(index, victim)
+    inode = victim.stat().st_ino
+    index.unlink()
+    index.symlink_to(victim)
+    os.utime(pool / "README.md")  # a stale stat makes the checkout rewrite the index
+    return lambda: victim.stat().st_ino != inode
+
+
+# entry -> (plant the slot's link and return "did root write through it?", robomp path)
+_LINKED_POOL_ENTRIES = {
+    "refs-via-fetch_prune": (_link_refs, _fetch_pool),
+    "refs-via-fetch_ref": (_link_refs, _fetch_base_ref),
+    "logs": (_link_logs, _fetch_pool),
+    "packed-refs": (_link_packed_refs, _fetch_pool),
+    "worktrees": (_link_worktrees, _add_workspace),
+    "objects": (_link_objects, _fetch_pool),
+    "FETCH_HEAD": (_link_fetch_head, _fetch_pool),
+    "index": (_link_index, _add_release_workspace),
+}
+
+
+@pytest.mark.parametrize("entry", list(_LINKED_POOL_ENTRIES))
+def test_pool_git_follows_a_slot_link_only_as_the_pool_git_user(
+    tmp_path: Path, upstream_repo: Path, pool_git_runs: list, entry: str
+) -> None:
+    """A slot replaces a pool entry (or a directory in it) with a link to a
+    file or directory outside the pool. Robomp's pool git writes through it,
+    so that git must run as the pool-git uid, which can write only what the
+    slots can write anyway, never as root."""
+    _git(["-C", str(tmp_path / "seed"), "push", "origin", "main:gone"], cwd=tmp_path)
+    mgr, pool, ws = _pool_with_workspace(tmp_path, str(upstream_repo))
+    out = tmp_path / "outside"
+    out.mkdir()
+    plant, run = _LINKED_POOL_ENTRIES[entry]
+    wrote = plant(pool, out, upstream_repo, tmp_path)  # type: ignore[operator]
+    pool_git_runs.clear()
+
+    run(mgr, pool, ws, str(upstream_repo))
+
+    assert wrote(), "precondition: the pool git wrote through the slot's link"  # type: ignore[operator]
+    assert _pool_git_not_as_pool_user(pool_git_runs, pool) == []
+
+
+def test_new_checkout_is_fenced_from_slots_while_the_pool_git_user_owns_it(
+    tmp_path: Path, upstream_repo: Path, pool_git_runs: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pool-git user owns a new checkout until robomp hands the workspace
+    to its slot; no other slot may reach it meanwhile."""
+    chowns: list[tuple[object, ...]] = []
+    monkeypatch.setattr(os, "chown", lambda path, uid, gid, **kwargs: chowns.append((path, uid, gid)))
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: chowns.append(("<fd>", uid, gid)))
+    mgr, pool, ws = _pool_with_workspace(tmp_path, str(upstream_repo))
+    chowns.clear()
+
+    _add_workspace(mgr, pool, ws, str(upstream_repo))
+
+    ws_root = mgr.workspace_root("octo/widget", 2)
+    assert stat.S_IMODE(ws_root.stat().st_mode) == 0o750
+    assert ("<fd>", -1, _POOL_GIT_GID) in chowns
+    assert ("repo", _POOL_GIT_UID, _POOL_GIT_GID) in chowns
+
+
+def test_alternates_pruning_does_not_follow_a_slot_link(tmp_path: Path, upstream_repo: Path) -> None:
+    """Robomp itself rewrites `objects/info/alternates` when an entry is gone."""
+    _, pool, _ = _pool_with_workspace(tmp_path, str(upstream_repo))
+    victim = tmp_path / "victim"
+    victim.write_text(f"{tmp_path / 'missing-objects'}\n{pool / '.git' / 'objects'}\n", encoding="utf-8")
+    alternates = pool / ".git" / "objects" / "info" / "alternates"
+    alternates.parent.mkdir(exist_ok=True)
+    alternates.symlink_to(victim)
+
+    git_fetch_prune(pool, token=None)
+
+    assert victim.read_text(encoding="utf-8") == f"{tmp_path / 'missing-objects'}\n{pool / '.git' / 'objects'}\n"
+
+
+def test_pool_git_never_writes_robomps_own_git_dir(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The pool-git user cannot write robomp's own git dir, so no robomp path
+    (gc included) may make git write there. Here the test user owns that dir,
+    so it is made read-only to stand in for that user."""
+    from robomp.git_ops import robomp_git_dir
+
+    mgr, pool, ws = _pool_with_workspace(tmp_path, str(upstream_repo))
+    own = robomp_git_dir(pool)
+    monkeypatch.setattr("robomp.git_ops._POOL_GC_CONFIG", _LOW_GC_CONFIG, raising=False)
+    own.chmod(0o555)
+    (own / "config").chmod(0o444)
+    try:
+        for run in (_fetch_pool, _fetch_base_ref, _fetch_pr_head, _add_workspace, _add_release_workspace):
+            run(mgr, pool, ws, str(upstream_repo))
+        mgr.remove_workspace(repo="octo/widget", number=2)
+        _repair_bad_ref(mgr, pool, ws, str(upstream_repo))
+    finally:
+        own.chmod(0o755)
+    assert "pool gc failed" not in caplog.text
+    assert sorted(p.name for p in own.iterdir()) == [
+        "config",
+        "gc.log",
+        "gc.pid",
+        "logs",
+        "objects",
+        "packed-refs",
+        "refs",
+        "shallow",
+        "worktrees",
+    ]
+
+
+# Thresholds a test pool is past at once; `gc.autoDetach=false` so gc is done
+# when `fetch_prune` returns.
+_LOW_GC_CONFIG = ("gc.auto=1", "gc.autoPackLimit=1", "gc.autoDetach=false", "repack.updateServerInfo=false")
+
+
+def _packs(pool: Path) -> list[Path]:
+    return sorted((pool / ".git" / "objects" / "pack").glob("*.pack"))
+
+
+def _loose_objects(pool: Path) -> list[Path]:
+    return [p for p in (pool / ".git" / "objects").glob("??/*") if p.parent.name != "pack"]
+
+
+def _grow_packs(mgr: SandboxManager, pool: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int) -> None:
+    """Fetch ``count`` new upstream commits one by one, each into its own pack, with gc off."""
+    monkeypatch.setattr("robomp.git_ops._POOL_GC_CONFIG", ("gc.auto=0",), raising=False)
+    for i in range(count):
+        _push_upstream(tmp_path / "upstream.git", tmp_path, content=f"pack {i}\n")
+        _fetch_pool(mgr, pool, None, "")  # type: ignore[arg-type]
+
+
+def test_fetch_prune_collects_a_pool_past_the_auto_gc_threshold(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Robomp's own git no longer gcs on its own; `fetch_prune` runs `git gc --auto`."""
+    mgr, pool, _ = _pool_with_workspace(tmp_path, str(upstream_repo))
+    _grow_packs(mgr, pool, tmp_path, monkeypatch, 3)
+    before = _packs(pool)
+    assert len(before) > 1, "precondition: the pool has more packs than gc.autoPackLimit"
+    assert _loose_objects(pool), "precondition: the pool has loose objects"
+    monkeypatch.setattr("robomp.git_ops._POOL_GC_CONFIG", _LOW_GC_CONFIG, raising=False)
+
+    _push_upstream(upstream_repo, tmp_path, content="one more\n")
+    _fetch_pool(mgr, pool, None, "")  # type: ignore[arg-type]
+
+    # A full repack: every earlier pack and every loose object is gone.
+    after = _packs(pool)
+    assert after and not set(before) & set(after), (before, after)
+    assert _loose_objects(pool) == []
+
+
+# ---------------------------------------------------------------------------
+# As root: the pool-git user cannot write a root file through a slot's link
+# ---------------------------------------------------------------------------
+
+
+def _pool_git_user_works() -> bool:
+    """Whether this run is root on Linux and a child can switch to uid/gid 1999 in group 2000."""
+    if platform.system() != "Linux" or os.geteuid() != 0:
+        return False
+    try:
+        proc = subprocess.run(["true"], user=_POOL_GIT_UID, group=_POOL_GIT_GID, extra_groups=[2000], check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+_needs_pool_git_user = pytest.mark.skipif(
+    not _pool_git_user_works(),
+    reason="needs root on Linux and a child that can switch to uid/gid 1999 with group 2000",
+)
+
+
+@pytest.fixture
+def root_pool(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[SandboxManager, Path, Path]]:
+    """A pool robomp cloned as root, under a directory the pool-git user can
+    reach, and a victim file outside it: root's, mode 0644, in a directory
+    only root can write. Yields (manager, pool, victim)."""
+    base = Path(tempfile.mkdtemp(prefix="robomp-pool-git-", dir="/tmp"))
+    try:
+        base.chmod(0o755)
+        upstream, seed = base / "upstream.git", base / "seed"
+        _git(["init", "--initial-branch=main", "--bare", str(upstream)], cwd=base)
+        _git(["init", "--initial-branch=main", str(seed)], cwd=base)
+        _git(["-C", str(seed), "remote", "add", "origin", str(upstream)], cwd=base)
+        _push_upstream(upstream, base, content="hello\n")
+        for branch in ("gone", "victim"):
+            _git(["-C", str(seed), "push", "origin", f"main:{branch}"], cwd=base)
+        # The pool-git user reads root's upstream.
+        system_config = base / "git-system.conf"
+        _git(["config", "--file", str(system_config), "safe.directory", str(upstream)], cwd=base)
+        system_config.chmod(0o644)
+        monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(system_config))
+        # Reflog entries then need no passwd entry for uid 1999.
+        monkeypatch.setenv("GIT_COMMITTER_NAME", "robomp-test")
+        monkeypatch.setenv("GIT_COMMITTER_EMAIL", "robomp-test@example.invalid")
+        mgr, pool, _ = _pool_with_workspace(base, str(upstream))
+        victim_dir = base / "root-only"
+        victim_dir.mkdir(mode=0o755)
+        victim = victim_dir / "victim"
+        victim.write_text("victim\n", encoding="utf-8")
+        victim.chmod(0o644)
+        yield mgr, pool, victim
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def _root_link_refs(pool: Path, victim: Path) -> None:
+    # Upstream branch `victim` lands at `refs/remotes/origin/victim`, which the
+    # link puts on the victim file. The victim holds that ref's current value,
+    # so git takes it for the ref and replaces it with the new one.
+    origin = pool / ".git" / "refs" / "remotes" / "origin"
+    sha = subprocess.run(
+        ["git", "--git-dir", str(pool / ".git"), "rev-parse", "refs/remotes/origin/victim"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    victim.write_text(sha, encoding="utf-8")
+    shutil.rmtree(origin)
+    origin.symlink_to(victim.parent)
+    base = victim.parent.parent
+    _push_upstream(base / "upstream.git", base, content="two\n")
+    _git(["-C", str(base / "seed"), "push", "origin", "main:victim"], cwd=base)
+
+
+def _root_link_packed_refs(pool: Path, victim: Path) -> None:
+    packed = pool / ".git" / "packed-refs"
+    victim.write_bytes(packed.read_bytes())
+    packed.unlink()
+    packed.symlink_to(victim)
+    base = victim.parent.parent
+    _git(["--git-dir", str(base / "upstream.git"), "branch", "-D", "gone"], cwd=base)
+
+
+def _root_link_fetch_head(pool: Path, victim: Path) -> None:
+    fetch_head = pool / ".git" / "FETCH_HEAD"
+    fetch_head.unlink(missing_ok=True)
+    fetch_head.symlink_to(victim)
+
+
+def _root_link_logs(pool: Path, victim: Path) -> None:
+    reflog = pool / ".git" / "logs" / "refs" / "remotes" / "origin" / "main"
+    reflog.parent.mkdir(parents=True, exist_ok=True)
+    reflog.unlink(missing_ok=True)
+    reflog.symlink_to(victim)
+    base = victim.parent.parent
+    _push_upstream(base / "upstream.git", base, content="two\n")
+
+
+_ROOT_LINKS = {
+    "refs": _root_link_refs,
+    "packed-refs": _root_link_packed_refs,
+    "FETCH_HEAD": _root_link_fetch_head,
+    "logs": _root_link_logs,
+}
+
+
+@_needs_pool_git_user
+@pytest.mark.parametrize("as_pool_git_user", [True, False], ids=["pool-git-user", "root-control"])
+@pytest.mark.parametrize("entry", list(_ROOT_LINKS))
+def test_root_fetch_cannot_write_a_root_file_through_a_slot_link(
+    root_pool: tuple[SandboxManager, Path, Path], monkeypatch: pytest.MonkeyPatch, entry: str, as_pool_git_user: bool
+) -> None:
+    """Robomp, as root, refreshes the pool (`fetch_prune`, its pool git as uid
+    1999) after a slot put a link to a root file in place of a pool entry. The
+    root-control row runs the same fetch with robomp's pool git as root, as
+    `ec1c7ff5` did, and shows that the link does lead to the victim."""
+    mgr, pool, victim = root_pool
+    _ROOT_LINKS[entry](pool, victim)
+    before = (victim.read_bytes(), victim.stat().st_ino)
+    if not as_pool_git_user:
+        for module in ("robomp.git_ops", "robomp.sandbox", "robomp.natives_cache", "robomp.proxy.server"):
+            monkeypatch.setattr(f"{module}.pool_git_identity", dict)
+
+    try:
+        mgr.transport.fetch_pool(repo="octo/widget", pool_dir=pool)
+    except GitCommandError:
+        pass  # the pool-git user's fetch fails where the link leads it
+
+    after = (victim.read_bytes(), victim.stat().st_ino)
+    assert (after == before) is as_pool_git_user, (before, after)
+
+
+@_needs_pool_git_user
+def test_root_pool_gc_runs_as_the_pool_git_user(
+    root_pool: tuple[SandboxManager, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Robomp, as root, gcs the pool only as uid 1999. The precondition also
+    shows that uid 1999's fetches work: each one adds a pack."""
+    mgr, pool, victim = root_pool
+    base = victim.parent.parent
+    _grow_packs(mgr, pool, base, monkeypatch, 3)
+    before = _packs(pool)
+    assert len(before) > 1, "precondition: the pool has more packs than gc.autoPackLimit"
+    monkeypatch.setattr("robomp.git_ops._POOL_GC_CONFIG", _LOW_GC_CONFIG)
+
+    _push_upstream(base / "upstream.git", base, content="one more\n")
+    _fetch_pool(mgr, pool, None, "")  # type: ignore[arg-type]
+
+    after = _packs(pool)
+    assert after and not set(before) & set(after), (before, after)
+    assert [p.stat().st_uid for p in after] == [_POOL_GIT_UID] * len(after)
+    assert (pool / ".git" / "gc.pid").stat().st_uid == _POOL_GIT_UID
