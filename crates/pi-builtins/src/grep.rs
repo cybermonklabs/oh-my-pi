@@ -1960,6 +1960,13 @@ struct Backrefs {
 	utf8:        bool,
 	/// The buffers of finished searches, for the next ones.
 	caches:      Arc<parking_lot::Mutex<Vec<BackrefCache>>>,
+	/// Under `-w`, the search of each pattern alone, with no word edge, for
+	/// the patterns that can match the empty text: GNU grep, when the longest
+	/// match at a start fails its word test, tries only shorter matches that
+	/// are not empty, so an empty match is none where the pattern matches more
+	/// there ([`BackrefSearch::longer_than_empty`]). A pattern that cannot
+	/// match the empty text has none.
+	plain:       Option<Arc<[Option<Backrefs>]>>,
 }
 
 /// The steps one [`Backrefs`] search may take: this many, and
@@ -2052,7 +2059,28 @@ impl Backrefs {
 				}
 			}
 		}
-		let first_bytes = Self::first_bytes(&nfa, &targets);
+		let first_bytes = Self::first_bytes(&nfa, &targets, nfa.start_anchored());
+		// A pattern that can match the empty text is searched alone for the
+		// longer match, so that the word edges do not hide it.
+		let plain = if word && !line {
+			let alone = nfa
+				.patterns()
+				.map(|pid| {
+					let empty = nfa
+						.start_pattern(pid)
+						.is_some_and(|start| Self::first_bytes(&nfa, &targets, start).is_none());
+					empty
+						.then(|| {
+							let pattern = std::slice::from_ref(&patterns[pid.as_usize()]);
+							Self::new(pattern, false, false, ignore_case, utf8)
+						})
+						.transpose()
+				})
+				.collect::<Result<Vec<_>, _>>()?;
+			alone.iter().any(Option::is_some).then(|| alone.into())
+		} else {
+			None
+		};
 		Ok(Self {
 			nfa,
 			looks: LookMatcher::new(),
@@ -2061,17 +2089,22 @@ impl Backrefs {
 			ignore_case,
 			utf8,
 			caches: Arc::default(),
+			plain,
 		})
 	}
 
-	/// The bytes that a match of `nfa` can start with, or `None` where a
-	/// match can be empty. Each look is taken to hold, and a back-reference
-	/// reads nothing where a match starts: its group has matched nothing
-	/// there, or the empty text.
-	fn first_bytes(nfa: &thompson::NFA, targets: &[Option<usize>]) -> Option<ByteSet> {
+	/// The bytes that a match of `nfa` that starts at the state `start` can
+	/// start with, or `None` where a match can be empty. Each look is taken to
+	/// hold, and a back-reference reads nothing where a match starts: its
+	/// group has matched nothing there, or the empty text.
+	fn first_bytes(
+		nfa: &thompson::NFA,
+		targets: &[Option<usize>],
+		start: StateID,
+	) -> Option<ByteSet> {
 		let mut bytes = ByteSet::empty();
 		let mut seen = vec![false; nfa.states().len()];
-		let mut stack = vec![nfa.start_anchored()];
+		let mut stack = vec![start];
 		while let Some(state) = stack.pop() {
 			if std::mem::replace(&mut seen[state.as_usize()], true) {
 				continue;
@@ -2122,6 +2155,7 @@ impl Backrefs {
 			slots:   vec![None; self.targets.len()],
 			entered: vec![(usize::MAX, 0); self.nfa.states().len()],
 			stack:   Vec::new(),
+			longer:  Vec::new(),
 		});
 		let steps = u64::try_from(haystack.len()).map_or(u64::MAX, |len| {
 			BACKREF_STEPS.saturating_add(len.saturating_mul(BACKREF_STEPS_PER_BYTE))
@@ -2219,7 +2253,7 @@ impl Backrefs {
 }
 
 /// The buffers of a [`Backrefs`] search, as each search leaves them: no slot
-/// set, no union entered, and no frame.
+/// set, no union entered, no frame and no answer kept.
 struct BackrefCache {
 	/// Where each group's last match starts and ends.
 	slots:   Vec<Option<usize>>,
@@ -2231,6 +2265,10 @@ struct BackrefCache {
 	/// The ways still to try, and the slots and unions to give back on the
 	/// way back to them.
 	stack:   Vec<BackrefFrame>,
+	/// For each pattern, the start at which
+	/// [`BackrefSearch::longer_than_empty`] last answered for it, and its
+	/// answer.
+	longer:  Vec<Option<(usize, bool)>>,
 }
 
 enum BackrefFrame {
@@ -2279,7 +2317,10 @@ impl BackrefSearch<'_> {
 				self.steps = self.steps.checked_sub(1).ok_or(BackrefLimit)?;
 				let byte = haystack.get(at).copied();
 				let read = match nfa.state(state) {
-					State::Match { .. } => {
+					State::Match { pattern_id } => {
+						if at == start && self.longer_than_empty(start, pattern_id.as_usize())? {
+							break;
+						}
 						found = found.max(Some(at));
 						if !longest || at == haystack.len() {
 							return Ok(found);
@@ -2374,8 +2415,37 @@ impl BackrefSearch<'_> {
 		true
 	}
 
+	/// Whether, under `-w`, the pattern `pattern` matches more than the empty
+	/// text at `start`, with no word edge asked ([`Backrefs::plain`]). The
+	/// answer is kept for the start: a search reaches a match at its start by
+	/// as many ways as the pattern has to match the empty text there, and each
+	/// would run the same search again.
+	fn longer_than_empty(&mut self, start: usize, pattern: usize) -> Result<bool, BackrefLimit> {
+		let backrefs = self.backrefs;
+		let Some(alone) = backrefs
+			.plain
+			.as_deref()
+			.and_then(|plain| plain.get(pattern))
+			.and_then(Option::as_ref)
+		else {
+			return Ok(false);
+		};
+		match self.cache.longer.get(pattern) {
+			Some(&Some((at, longer))) if at == start => return Ok(longer),
+			_ => {},
+		}
+		let found = alone.find_at(self.haystack, start, start, true)?;
+		let longer = found.is_some_and(|found| found.end() > start);
+		if self.cache.longer.len() <= pattern {
+			self.cache.longer.resize(pattern + 1, None);
+		}
+		self.cache.longer[pattern] = Some((start, longer));
+		Ok(longer)
+	}
+
 	/// Gives back the slots and unions that the frames left on the stack
-	/// changed, and drops the frames.
+	/// changed, drops the frames, and forgets the answers of
+	/// [`Self::longer_than_empty`].
 	fn unwind(&mut self) {
 		while let Some(frame) = self.cache.stack.pop() {
 			match frame {
@@ -2387,6 +2457,7 @@ impl BackrefSearch<'_> {
 				BackrefFrame::Entered(state, old) => self.cache.entered[state.as_usize()] = old,
 			}
 		}
+		self.cache.longer.clear();
 	}
 }
 
