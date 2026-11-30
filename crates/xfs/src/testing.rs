@@ -294,6 +294,26 @@ pub fn settle() {
 	std::thread::sleep(Duration::from_millis(120));
 }
 
+/// Whether the listing cache keeps listings of the filesystem `dir` is on, by
+/// the check its store makes ([`crate::fs::Session::stable_stamps`]).
+/// Filesystems without fine timestamps (overlayfs, NFS, FUSE) are listed
+/// afresh every time, so a test checks that a listing was served from the
+/// cache only where this holds, and says so otherwise.
+#[cfg(unix)]
+pub async fn listings_cached(dir: &Path) -> bool {
+	let mut session = crate::fs::Fs::native().session();
+	let opened = session.open_dir(dir).await.expect("the directory opens");
+	let stamp = session.stat_dir(&opened).await.expect("the directory is stamped");
+	let cached = session.stable_stamps(&opened, &stamp);
+	if !cached {
+		eprintln!(
+			"UNKNOWN: the cache keeps no listing below {}; whether one was served was not checked",
+			dir.display()
+		);
+	}
+	cached
+}
+
 /// What the directory a [`SwapTree`] swap links to holds.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

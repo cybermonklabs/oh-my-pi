@@ -15,7 +15,7 @@ use crate::testing::MemFs;
 #[cfg(unix)]
 use crate::{
 	fs::seam::Open,
-	testing::{Outside, SwapTree, escaped},
+	testing::{Outside, SwapTree, escaped, listings_cached},
 };
 
 /// A unique, canonical temporary directory removed on drop.
@@ -1747,6 +1747,7 @@ async fn a_walk_below_a_cached_listing_refuses_a_swapped_directory() {
 	let cache = leaked_cache(1 << 20);
 	let opts = Options { hidden: true, ..Options::default() };
 	let filter = |_: &mut Worker<'_>, _: &mut Entry<'_>| Action::Continue;
+	let cached = listings_cached(&tree.root).await;
 	settle();
 	let filled = collect_in(&Fs::native(), &tree.root, &opts, true, filter, Some(cache))
 		.await
@@ -1759,7 +1760,10 @@ async fn a_walk_below_a_cached_listing_refuses_a_swapped_directory() {
 		.expect("cached");
 	let paths: Vec<String> = got.iter().map(|entry| lossy(&entry)).collect();
 	let swapped = tree.swapped();
-	assert!(swapped.is_some_and(|open| open != Open::At), "the root was not cached: {swapped:?}");
+	assert!(swapped.is_some(), "the swap did not run");
+	if cached {
+		assert_ne!(swapped, Some(Open::At), "the root was not cached");
+	}
 	assert!(
 		!paths.iter().any(|path| path.contains("secret")),
 		"descended into the swapped link: {paths:?}"
@@ -1841,12 +1845,15 @@ async fn listings_with_a_symlinked_gitignore_are_served_from_the_cache() {
 	symlink("rules", &tmp.path().join(".gitignore"));
 	symlink("rules", &tmp.path().join("sub/.gitignore"));
 	let plain = Options { hidden: true, gitignore: true, cache: true, ..Options::default() };
+	let kept = listings_cached(tmp.path()).await;
 	settle();
 	let (filled, _) = walk_counting_cached(tmp.path(), &plain).await;
 	let (served, cached) = walk_counting_cached(tmp.path(), &plain).await;
 	assert_eq!(served, filled);
 	assert!(served.contains(&"sub/b.log".to_owned()), "a symlinked .gitignore was read: {served:?}");
-	assert_eq!(cached, 2, "a listing with a symlinked .gitignore was listed again");
+	if kept {
+		assert_eq!(cached, 2, "a listing with a symlinked .gitignore was listed again");
+	}
 
 	let following = Options { follow_links: true, ..plain };
 	let (paths, cached) = walk_counting_cached(tmp.path(), &following).await;
@@ -1864,6 +1871,7 @@ async fn a_walk_that_does_not_follow_links_gets_no_cached_listing_through_a_syml
 	let tree = SwapTree::new("walk-cached-link", 0, Outside::OtherName);
 	let cache = leaked_cache(1 << 20);
 	let filter = |_: &mut Worker<'_>, _: &mut Entry<'_>| Action::Continue;
+	let cached = listings_cached(&tree.root).await;
 	tree.swap_dir();
 	settle();
 	let following = Options { hidden: true, follow_links: true, ..Options::default() };
@@ -1881,7 +1889,9 @@ async fn a_walk_that_does_not_follow_links_gets_no_cached_listing_through_a_syml
 		.await
 		.expect("walk");
 	let paths: Vec<String> = got.iter().map(|entry| lossy(&entry)).collect();
-	assert_eq!(tree.swapped(), Some(Open::Stat), "the swap ran at the cache lookup");
+	if cached {
+		assert_eq!(tree.swapped(), Some(Open::Stat), "the swap ran at the cache lookup");
+	}
 	assert!(
 		!paths.iter().any(|path| path.contains("secret")),
 		"served the link's cached listing: {paths:?}"

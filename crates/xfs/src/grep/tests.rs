@@ -19,7 +19,7 @@ use crate::{fs::Fs, walk};
 #[cfg(unix)]
 use crate::{
 	fs::seam::Open,
-	testing::{Outside, SwapTree, escaped, settle},
+	testing::{Outside, SwapTree, escaped, listings_cached, settle},
 };
 
 struct TempDir(PathBuf);
@@ -1321,13 +1321,17 @@ async fn unbounded_search_of_a_cached_listing_refuses_a_file_below_a_swapped_dir
 	let tree = SwapTree::new("grep-cached-b", 0, Outside::SameName);
 	let mut opts = options(&needle());
 	opts.walk.cache = true;
+	let cached = listings_cached(&tree.root).await;
 	settle();
 	let filled = run(&tree.root, &opts).await;
 	assert_eq!(texts(&filled), ["needle inside"]);
 	tree.swap_dir_before_open(&tree.decoy_name);
 	let result = run(&tree.root, &opts).await;
 	let swapped = tree.swapped();
-	assert!(swapped.is_some_and(|open| open != Open::At), "the listing was not cached: {swapped:?}");
+	assert!(swapped.is_some(), "the swap did not run");
+	if cached {
+		assert_ne!(swapped, Some(Open::At), "the listing was not cached");
+	}
 	assert!(!escaped(texts(&result)), "read through the swapped link: {:?}", texts(&result));
 }
 
@@ -1340,6 +1344,7 @@ async fn unbounded_search_below_a_cached_listing_refuses_a_swapped_directory() {
 	let tree = SwapTree::new("grep-cached-a", 0, Outside::OtherName);
 	let mut opts = options(&needle());
 	opts.walk.cache = true;
+	let cached = listings_cached(&tree.root).await;
 	settle();
 	let filled = run(&tree.root, &opts).await;
 	assert_eq!(texts(&filled), ["needle inside"]);
@@ -1347,6 +1352,9 @@ async fn unbounded_search_below_a_cached_listing_refuses_a_swapped_directory() {
 	tree.swap_dir_before_open(&tree.sub_name);
 	let result = run(&tree.root, &opts).await;
 	let swapped = tree.swapped();
-	assert!(swapped.is_some_and(|open| open != Open::At), "the root was not cached: {swapped:?}");
+	assert!(swapped.is_some(), "the swap did not run");
+	if cached {
+		assert_ne!(swapped, Some(Open::At), "the root was not cached");
+	}
 	assert!(!escaped(texts(&result)), "descended into the swapped link: {:?}", texts(&result));
 }
