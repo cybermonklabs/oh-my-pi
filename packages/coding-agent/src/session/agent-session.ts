@@ -327,12 +327,15 @@ import {
 import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
 import type { VibeModeState } from "../vibe/state";
+import { isTaskToolDetails, settledTaskDetails } from "../task/task-details";
+import { isSettledJobFrame } from "./transcript/tool-execution";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
 import {
 	type AgentModelChange,
 	type AgentModelSelectionState,
 	type AgentViewSession,
 	isLocalAgentSession,
+	type ToolExecutionUpdateEvent,
 } from "./agent-session-handle";
 import {
 	asyncJobSnapshot,
@@ -1108,6 +1111,18 @@ export function cutsTurnOff(reason: postmortem.Reason | undefined): boolean {
 		default:
 			return true;
 	}
+}
+
+/**
+ * The copy of a tool update that {@link AgentSession.activeToolExecutionUpdates}
+ * keeps. A returned background call keeps its settled frame for the session's
+ * life, so a settled `task` frame keeps only what its settled card draws
+ * ({@link settledTaskDetails}); every other update is kept as emitted.
+ */
+function keptToolExecutionUpdate(event: ToolExecutionUpdateEvent): ToolExecutionUpdateEvent {
+	const details: unknown = event.partialResult?.details;
+	if (event.toolName !== "task" || !isSettledJobFrame(details) || !isTaskToolDetails(details)) return event;
+	return { ...event, partialResult: { ...event.partialResult, details: settledTaskDetails(details) } };
 }
 
 export class AgentSession implements SettingsScope, AgentViewSession {
@@ -4480,7 +4495,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Returned background calls have no later tool result to persist their
 			// terminal frame. Keep the latest update for future focus rebuilds;
 			// logical session transitions clear the cache.
-			this.#activeToolExecutionUpdates.set(event.toolCallId, event);
+			this.#activeToolExecutionUpdates.set(event.toolCallId, keptToolExecutionUpdate(event));
 		} else if (event.type === "tool_execution_end") {
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
 		}
@@ -5167,6 +5182,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		// Spawning tool calls are streaming: boot a subagent worker they will need while their arguments stream.
+		// The loop emits a message's first `start` as `message_start`, not as an update: each assistant
+		// message's count starts from zero there.
+		if (event.type === "message_start" && event.message.role === "assistant") this.#spawnSignal?.reset();
 		const expectedSpawns =
 			event.type === "message_update" ? this.#spawnSignal?.observe(event.assistantMessageEvent) : undefined;
 		if (expectedSpawns) prewarmSubagentWorker(this.settings, this.#modelRegistry, expectedSpawns);
@@ -7615,8 +7633,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// revival path reopens the transcript from disk (AgentLifecycleManager
 		// reviver / persisted-revive / `history://`), so the in-memory copy is
 		// dead weight from here on. Dropping it lets a parked subagent's session
-		// graph shed its heavy payloads even while the lifecycle adoption record's
-		// reviver closure still references the session object. Fixes #8003.
+		// graph shed its heavy payloads even while something else still references
+		// the session object. Fixes #8003.
 		this.#releaseRetainedSessionMemory();
 		// A run past the deadline may still resolve keys, so the account pools
 		// are lifted only once the run has settled: here when it drained,

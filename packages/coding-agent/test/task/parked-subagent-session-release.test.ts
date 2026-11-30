@@ -1,42 +1,70 @@
 /**
  * A kept-alive subagent that parks must release its AgentSession while its
  * adoption (and therefore revivability) survives. The lifecycle manager holds
- * the run's reviver closure for as long as the agent stays adopted, so anything
- * that closure keeps reachable is retained for the life of the process; a
- * reviver that pins the disposed session leaks one full session graph per
- * spawned subagent.
+ * the agent's revive state for as long as the agent stays adopted, so anything
+ * that state keeps reachable is retained for the life of the process; a state
+ * that pins the disposed session, its settings overlay or its peer roster leaks
+ * them once per spawned subagent. A revive rebuilds what the state does not keep
+ * from the live parent and the transcript.
  */
 import { expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
+import {
+	type Api,
+	type AssistantMessage,
+	type Context,
+	type Model,
+	type ModelSpec,
+	registerCustomApi,
+} from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resetActiveSkillsForTests, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { artifactsDirsFromRegistry } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import {
+	cfgMnemopiEmbeddingApiKey,
+	cfgMnemopiLlmApiKey,
+	cfgMnemopiLlmBaseUrl,
+} from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 import { cfgContextPromotionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
-import { getAgentDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { getAgentDir, isRecord } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
 import { localSession } from "../helpers/local-session";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
 const AGENT_ID = "ParkedRelease";
+const TASK_AGENT: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 const MOCK_API_SOURCE = "test/parked-subagent-session-release";
+/**
+ * Set only in the process {@link checkRosterInItsOwnProcess} starts: which reference its probe row keeps to the
+ * recorded roster (`dropped`: none; `held`: one of its own, the control).
+ */
+const ROSTER_PROBE = process.env.OMP_TEST_PARKED_ROSTER_PROBE;
+/** The probe row's own reference to the recorded roster, with `held`. */
+const heldRosters: object[] = [];
+/** The environment keys this file's workspace replaces for each test, as the process had them before it did. */
+const WORKSPACE_ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+const envBeforeWorkspace = Object.fromEntries(WORKSPACE_ENV_KEYS.map(key => [key, process.env[key]]));
 
 const workspace = useMockWorkspace("@omp-parked-release-", MOCK_API_SOURCE);
 
@@ -47,6 +75,42 @@ function weakRefToLiveSession(id: string): WeakRef<AgentSession> {
 	return new WeakRef(localSession(session));
 }
 
+/**
+ * Runs this file's roster probe row in a process of its own with concurrent JIT compilation off, and checks that the
+ * row ran and passed. In a process whose earlier test files warmed the subagent code, an optimizing-JIT compile plan
+ * on a background thread can keep the parked subagent's roster reachable past any deadline the check sets, so a
+ * collection there says nothing about what the parked state holds: in a whole `bun test` run the check failed or
+ * passed with the set of test files before it, and it never failed with `BUN_JSC_useConcurrentJIT` off.
+ */
+async function checkRosterInItsOwnProcess(reference: "dropped" | "held"): Promise<void> {
+	const env: Record<string, string> = {};
+	for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
+	// The probe's own workspace makes its own home; it starts from the environment this file's workspace replaced.
+	for (const key of WORKSPACE_ENV_KEYS) {
+		const value = envBeforeWorkspace[key];
+		if (value === undefined) delete env[key];
+		else env[key] = value;
+	}
+	env.BUN_JSC_useConcurrentJIT = "0";
+	env.OMP_TEST_PARKED_ROSTER_PROBE = reference;
+	const child = Bun.spawn([process.execPath, "test", import.meta.path, "--test-name-pattern", "parked roster probe"], {
+		cwd: path.join(import.meta.dir, "../.."),
+		env,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	const output = `${stdout}\n${stderr}`;
+	expect(exitCode, output).toBe(0);
+	// Exactly the probe row ran, and passed: a pattern that matched no row would exit 0 too.
+	expect(output).toMatch(/^\s*1 pass$/m);
+	expect(output).toMatch(/^\s*0 fail$/m);
+}
+
 /** Makes a settings write in the live session's own overlay, then observes the overlay weakly (outside the test body). */
 function writeAndObserveLiveSettings(id: string): WeakRef<Settings> {
 	const session = localSession(AgentRegistry.global().get(id)?.session);
@@ -54,43 +118,140 @@ function writeAndObserveLiveSettings(id: string): WeakRef<Settings> {
 	return new WeakRef(session.settings);
 }
 
-/** Runs `AGENT_ID` to a finished keep-alive state; `release` drops the mock's session-bound recordings. */
-async function runKeptAliveSubagent(): Promise<{ release(): void; close(): void }> {
+/**
+ * Observes weakly the peer roster the live session's transcript recorded, and returns the key of the prompt block it
+ * records (outside the test body).
+ */
+function observeRecordedRoster(id: string): { roster: WeakRef<object>; block: string } {
+	const entries = localSession(AgentRegistry.global().get(id)?.session).sessionManager.getEntries();
+	for (const entry of entries) {
+		if (entry.type !== "custom" || entry.customType !== "subagent-irc-roster") continue;
+		const data: unknown = entry.data;
+		if (isRecord(data) && isRecord(data.roster) && typeof data.block === "string") {
+			return { roster: new WeakRef(data.roster), block: data.block };
+		}
+	}
+	throw new Error(`subagent ${id} recorded no peer roster`);
+}
+
+function registerPeer(id: string): void {
+	AgentRegistry.global().register({
+		id,
+		displayName: id,
+		kind: "sub",
+		session: null,
+		sessionFile: null,
+		status: "running",
+	});
+}
+
+/**
+ * The run's own model calls (those offering the agent's `read` tool; the task label call offers none), in order.
+ * A run without an output schema has no `yield` tool and answers with its last message.
+ */
+function runCalls(mock: MockModel): MockModel["calls"] {
+	return mock.calls.filter(call => (call.context.tools ?? []).some(tool => tool.name === "read"));
+}
+
+/** System prompts of the run's own model calls, in order. */
+function runPrompts(mock: MockModel): string[][] {
+	return runCalls(mock).map(call => [...(call.context.systemPrompt ?? [])]);
+}
+
+function userTexts(context: Context): string[] {
+	return context.messages.flatMap(message =>
+		message.role !== "user"
+			? []
+			: [
+					typeof message.content === "string"
+						? message.content
+						: message.content.map(part => (part.type === "text" ? part.text : "")).join(""),
+				],
+	);
+}
+
+/** Answers `done`, or, on a later turn whose context still holds the original task, what it recalls of it. */
+const recallingHandler: MockHandler = context => {
+	const tools = context.tools ?? [];
+	if (!tools.some(tool => tool.name === "read")) return { content: ["label"] };
+	const texts = userTexts(context);
+	const data = texts.length > 1 && texts.some(text => text.includes("report done")) ? "recalled report done" : "done";
+	if (!tools.some(tool => tool.name === "yield")) return { content: [data] };
+	return { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data } }] };
+};
+
+interface KeptAliveRun {
+	mock: MockModel;
+	modelRegistry: ModelRegistry;
+	/** Drops the mock's session-bound recordings. */
+	release(): void;
+	close(): void;
+}
+
+/**
+ * Runs `AGENT_ID` to a finished keep-alive state, with `options.context` as its task context, on `options.model`
+ * or the first model of `options.provider` when given (the mock still labels the task).
+ */
+async function runKeptAliveSubagent(
+	options: {
+		handler?: MockHandler;
+		tools?: string[];
+		enableIrc?: boolean;
+		context?: string;
+		/** Settings beside the test's own, by setting path. */
+		settings?: Readonly<Record<string, unknown>>;
+		/** A model the model registry does not hold, which the subagent runs on. */
+		model?: Model<Api>;
+		/** A provider the model registry registers (as an extension does), on whose first model the subagent runs. */
+		provider?: { name: string; config: ProviderConfigInput };
+	} = {},
+): Promise<KeptAliveRun> {
 	const cwd = workspace.join("home", "work");
 	const artifactsDir = workspace.join("artifacts");
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
+	if (options.model) authStorage.keys.setRuntime(options.model.provider, "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
+	if (options.provider) modelRegistry.registerProvider(options.provider.name, options.provider.config);
+	const modelOverride = options.model
+		? `${options.model.provider}/${options.model.id}`
+		: options.provider
+			? `${options.provider.name}/${options.provider.config.models?.[0]?.id}`
+			: "mock/mock-model";
 	const mock = createMockModel({
-		handler: context =>
-			(context.tools ?? []).some(tool => tool.name === "yield")
-				? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
-				: { content: ["label"] },
+		handler:
+			options.handler ??
+			(context =>
+				(context.tools ?? []).some(tool => tool.name === "yield")
+					? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
+					: { content: [(context.tools ?? []).some(tool => tool.name === "read") ? "done" : "label"] }),
 	});
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	const availableSpy = vi
 		.spyOn(modelRegistry, "getAvailable")
-		.mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+		.mockImplementation(kind => [...(options.model ? [options.model] : []), mock, ...catalogAvailable(kind)]);
 	try {
 		const result = await runSubprocess({
 			cwd,
 			artifactsDir,
-			agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
+			agent: { ...TASK_AGENT, tools: options.tools ?? ["read"] },
 			task: "report done",
+			context: options.context,
 			index: 0,
 			id: AGENT_ID,
-			modelOverride: "mock/mock-model",
+			modelOverride,
 			authStorage,
 			modelRegistry,
 			settings: quietWorkerSettings({
 				"async.enabled": false,
 				"todo.enabled": false,
 				modelRoles: { default: "mock/mock-model" },
+				...options.settings,
 			}),
 			enableLsp: false,
 			enableMCP: false,
-			enableIrc: false,
+			enableIrc: options.enableIrc ?? false,
 		});
 		expect(result.exitCode).toBe(0);
 	} catch (error) {
@@ -98,6 +259,8 @@ async function runKeptAliveSubagent(): Promise<{ release(): void; close(): void 
 		throw error;
 	}
 	return {
+		mock,
+		modelRegistry,
 		// Recorded mock calls carry stream options with closures bound to the session.
 		release: () => {
 			mock.reset();
@@ -731,3 +894,501 @@ it("counts one skill list for each parked vibe worker given a copy of its own", 
 		await parent.close();
 	}
 }, 120_000);
+
+// If this regresses, a parked subagent woken for a follow-up answers without the conversation it had, or under
+// settings other than the ones it wrote: its revival keeps no copy of either and must rebuild both.
+it("revives a parked subagent that answers a follow-up from its earlier messages, with the setting it wrote", async () => {
+	const run = await runKeptAliveSubagent({ handler: recallingHandler });
+	try {
+		writeAndObserveLiveSettings(AGENT_ID);
+		await AgentLifecycleManager.global().park(AGENT_ID);
+		run.release();
+
+		const revived = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
+		expect(cfgContextPromotionEnabled.get(revived)).toBe(true);
+		const followUp = await runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: TASK_AGENT,
+			message: "what did you report?",
+		});
+		expect(followUp.exitCode).toBe(0);
+		expect(followUp.output).toContain("recalled report done");
+	} finally {
+		run.close();
+	}
+}, 30_000);
+
+// If this regresses, a revived subagent sends a prompt other than the one it parked with and the provider writes its
+// whole conversation to the prompt cache again, or the roster its transcript recorded reaches the model as part of the
+// conversation.
+it("revives with the peer roster its transcript recorded", async () => {
+	registerPeer("EarlyPeer");
+	const run = await runKeptAliveSubagent({ tools: ["read", "write"], enableIrc: true });
+	try {
+		const parkedPrompt = runPrompts(run.mock).at(-1);
+		if (!parkedPrompt) throw new Error("Expected the run to call the model");
+		expect(parkedPrompt.join("\n")).toContain("EarlyPeer");
+		const recorded = observeRecordedRoster(AGENT_ID);
+		await AgentLifecycleManager.global().park(AGENT_ID);
+		run.release();
+
+		registerPeer("LatePeer");
+		const followUp = await runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: TASK_AGENT,
+			message: "anything else?",
+		});
+		expect(followUp.exitCode).toBe(0);
+		expect(runPrompts(run.mock)[0]).toEqual(parkedPrompt);
+		const revivedRequest = runCalls(run.mock)[0];
+		if (!revivedRequest) throw new Error("Expected the revived subagent to call the model");
+		// The roster lives in the system prompt; its transcript entry carries neither its rows nor its data into the
+		// messages, which do carry the conversation the transcript holds.
+		const revivedMessages = JSON.stringify(revivedRequest.context.messages);
+		expect(revivedMessages).toContain("report done");
+		expect(revivedMessages).not.toContain("EarlyPeer");
+		expect(revivedMessages).not.toContain(recorded.block);
+		expect(revivedMessages).not.toContain("subagent-irc-roster");
+	} finally {
+		run.close();
+	}
+}, 30_000);
+
+// If this regresses, every parked subagent keeps a copy of its peer roster for the rest of the process.
+it.skipIf(ROSTER_PROBE !== undefined)(
+	"keeps no copy of the peer roster its transcript recorded while parked",
+	async () => {
+		await checkRosterInItsOwnProcess("dropped");
+	},
+	60_000,
+);
+
+it.skipIf(ROSTER_PROBE !== undefined)(
+	"finds a recorded roster alive while something else still holds it (control)",
+	async () => {
+		await checkRosterInItsOwnProcess("held");
+	},
+	60_000,
+);
+
+// Runs only in the process checkRosterInItsOwnProcess starts. With `held`, the row keeps the roster itself and must
+// find it alive, so a check that cannot see a reference fails.
+it.skipIf(ROSTER_PROBE === undefined)(
+	"parked roster probe",
+	async () => {
+		registerPeer("EarlyPeer");
+		const run = await runKeptAliveSubagent({ tools: ["read", "write"], enableIrc: true });
+		try {
+			const recorded = observeRecordedRoster(AGENT_ID);
+			if (ROSTER_PROBE === "held") heldRosters.push(recorded.roster.deref() ?? {});
+			await AgentLifecycleManager.global().park(AGENT_ID);
+			run.release();
+			// A WeakRef target read in a job stays alive until that job ends: collect from fresh event-loop turns, then read.
+			for (let pass = 0; pass < 3; pass++) {
+				const turn = Promise.withResolvers<void>();
+				setImmediate(turn.resolve);
+				await turn.promise;
+				Bun.gc(true);
+			}
+			expect(recorded.roster.deref() === undefined).toBe(ROSTER_PROBE === "dropped");
+		} finally {
+			run.close();
+		}
+	},
+	30_000,
+);
+
+// If this regresses, an API key, token or password a subagent's run set in its settings is written in plain text to
+// its transcript file each time it parks, where whoever can read the session directory finds it; or the subagent
+// comes back without it and fails the calls that need it.
+it("keeps a credential setting a run wrote out of the transcript and revives with it", async () => {
+	const run = await runKeptAliveSubagent();
+	try {
+		const credential = fixtureSecret();
+		const overrideCredential = fixtureSecret();
+		const baseUrl = "https://llm.example.test/v1";
+		const live = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+		cfgMnemopiLlmApiKey.set(live, credential);
+		cfgMnemopiLlmBaseUrl.set(live, baseUrl);
+		cfgMnemopiEmbeddingApiKey.override(live, overrideCredential);
+		await AgentLifecycleManager.global().park(AGENT_ID);
+		run.release();
+
+		const sessionFile = AgentRegistry.global().get(AGENT_ID)?.sessionFile;
+		if (!sessionFile) throw new Error(`subagent ${AGENT_ID} names no session file`);
+		const stored = await Bun.file(sessionFile).text();
+		// The plain setting the run wrote beside the credential is there: the park recorded the run's writes.
+		expect(stored).toContain(baseUrl);
+		for (const value of [credential, overrideCredential]) {
+			for (let start = 0; start + 8 <= value.length; start++) {
+				expect(stored).not.toContain(value.slice(start, start + 8));
+			}
+		}
+
+		const revived = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
+		expect(cfgMnemopiLlmApiKey.get(revived)).toBe(credential);
+		expect(cfgMnemopiLlmBaseUrl.get(revived)).toBe(baseUrl);
+		expect(cfgMnemopiEmbeddingApiKey.get(revived)).toBe(overrideCredential);
+	} finally {
+		run.close();
+	}
+}, 30_000);
+
+/** Data of the newest custom entry of `customType` in the transcript text `stored`. */
+function storedCustomData(stored: string, customType: string): unknown {
+	const entry = Bun.JSONL.parse(stored).findLast(
+		entry => isRecord(entry) && entry.type === "custom" && entry.customType === customType,
+	);
+	return isRecord(entry) ? entry.data : undefined;
+}
+
+const SECRET_MODEL_API = "test-parked-release-secret-model";
+
+/** A plain model of {@link SECRET_MODEL_API}, as a models.yml provider's, which the model registry does not hold. */
+function providerModel(fields: { baseUrl: string; headers?: Record<string, string> }): Model<Api> {
+	const model = buildModel({
+		id: "secret-model",
+		name: "Secret model",
+		api: SECRET_MODEL_API,
+		provider: "secret-provider",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 4096,
+		...fields,
+	} as ModelSpec<Api>) as Model<Api>;
+	// Plain JSON data, as a models.yml model is: what the transcript can hold whole.
+	return JSON.parse(JSON.stringify(model));
+}
+
+/** Streams for {@link SECRET_MODEL_API}: yields when offered `yield`, else answers; records each call's model. */
+function answeringStream(models: Model<Api>[]): (model: Model<Api>, context: Context) => AssistantMessageEventStream {
+	return (model, context) => {
+		models.push(model);
+		const stream = new AssistantMessageEventStream();
+		queueMicrotask(() => {
+			if (!(context.tools ?? []).some(tool => tool.name === "yield")) {
+				stream.push({ type: "done", reason: "stop", message: createAssistantMessage("done") });
+				return;
+			}
+			const toolCall = {
+				type: "toolCall" as const,
+				id: `yield-${models.length}`,
+				name: "yield",
+				arguments: { type: "result", data: "done" },
+			};
+			const message: AssistantMessage = {
+				...createAssistantMessage(""),
+				content: [toolCall],
+				stopReason: "toolUse",
+			};
+			stream.push({ type: "start", partial: message });
+			stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
+			stream.push({ type: "done", reason: "toolUse", message });
+		});
+		return stream;
+	};
+}
+
+const FIXTURE_SECRET_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/** A fresh stand-in for a key, made at run time so that no key-shaped text sits in this file. */
+function fixtureSecret(): string {
+	const bytes = crypto.getRandomValues(new Uint8Array(20));
+	return Array.from(bytes, byte => FIXTURE_SECRET_ALPHABET[byte % FIXTURE_SECRET_ALPHABET.length]).join("");
+}
+
+const headerSecret = fixtureSecret();
+const querySecret = fixtureSecret();
+
+for (const { where, secret, fields } of [
+	{
+		where: "a request header",
+		secret: headerSecret,
+		fields: { baseUrl: "https://llm.example.test/v1", headers: { "x-fixture-header": headerSecret } },
+	},
+	{
+		where: "its base URL's query",
+		secret: querySecret,
+		fields: { baseUrl: `https://llm.example.test/v1?q=${querySecret}` },
+	},
+]) {
+	// If this regresses, the API key of a model a provider is configured with (in a request header or in its URL) is
+	// written in plain text to a parked subagent's transcript file each time it parks, where whoever can read the
+	// session directory finds it; or the subagent comes back on the model without it and its calls fail.
+	it(`keeps a model whose key is in ${where} out of the transcript and revives on it`, async () => {
+		const models: Model<Api>[] = [];
+		registerCustomApi(SECRET_MODEL_API, answeringStream(models), MOCK_API_SOURCE);
+		const run = await runKeptAliveSubagent({ model: providerModel(fields) });
+		try {
+			expect(models.length).toBeGreaterThan(0);
+			await AgentLifecycleManager.global().park(AGENT_ID);
+			run.release();
+
+			const sessionFile = AgentRegistry.global().get(AGENT_ID)?.sessionFile;
+			if (!sessionFile) throw new Error(`subagent ${AGENT_ID} names no session file`);
+			const stored = await Bun.file(sessionFile).text();
+			// The park recorded the run's revive inputs, without the model.
+			expect(isRecord(storedCustomData(stored, "subagent-revive-state"))).toBe(true);
+			for (let start = 0; start + 8 <= secret.length; start++) {
+				expect(stored).not.toContain(secret.slice(start, start + 8));
+			}
+
+			models.length = 0;
+			const followUp = await runSubagentFollowUpTurn({
+				id: AGENT_ID,
+				agent: TASK_AGENT,
+				message: "anything else?",
+			});
+			expect(followUp.exitCode).toBe(0);
+			expect(models.at(-1)).toMatchObject(fields);
+		} finally {
+			run.close();
+		}
+	}, 30_000);
+}
+
+/**
+ * Changes the newest revive inputs of the transcript at `sessionFile`, as a forged or damaged file would: `edit` changes
+ * them in place as JSON.parse reads them, and the file then holds them as JSON.stringify writes them. Returns their line
+ * as the park wrote it and as it is now.
+ */
+async function rewriteNewestReviveEntry(
+	sessionFile: string,
+	edit: (entry: unknown) => void,
+): Promise<{ recorded: string; forged: string }> {
+	const lines = (await Bun.file(sessionFile).text()).split("\n");
+	const index = lines.findLastIndex(line => line.includes('"customType":"subagent-revive-state"'));
+	if (index === -1) throw new Error("The park recorded no revive inputs");
+	const recorded = lines[index]!;
+	const entry: unknown = JSON.parse(recorded);
+	edit(entry);
+	const forged = JSON.stringify(entry);
+	lines[index] = forged;
+	await Bun.write(sessionFile, lines.join("\n"));
+	return { recorded, forged };
+}
+
+/** Sets `modelUndefinedFields` in the newest revive inputs of the transcript at `sessionFile`, as a forged file would. */
+async function forgeModelUndefinedFields(sessionFile: string, fieldPaths: string[][]): Promise<void> {
+	await rewriteNewestReviveEntry(sessionFile, entry => {
+		if (
+			!isRecord(entry) ||
+			!isRecord(entry.data) ||
+			!isRecord(entry.data.options) ||
+			!isRecord(entry.data.options.model)
+		) {
+			throw new Error("The park recorded no revive inputs holding the model");
+		}
+		entry.data.modelUndefinedFields = fieldPaths;
+	});
+}
+
+// If this regresses, a session file whose revive inputs name a model field through `__proto__` (forged or damaged)
+// adds that field to every object of the process when its subagent is woken for a follow-up, and settings then fail to
+// load with `Unknown setting`.
+it("revives from revive inputs naming a model field through `__proto__` without changing Object.prototype", async () => {
+	const models: Model<Api>[] = [];
+	registerCustomApi(SECRET_MODEL_API, answeringStream(models), MOCK_API_SOURCE);
+	const run = await runKeptAliveSubagent({ model: providerModel({ baseUrl: "https://llm.example.test/v1" }) });
+	try {
+		await AgentLifecycleManager.global().park(AGENT_ID);
+		run.release();
+		const sessionFile = AgentRegistry.global().get(AGENT_ID)?.sessionFile;
+		if (!sessionFile) throw new Error(`subagent ${AGENT_ID} names no session file`);
+		await forgeModelUndefinedFields(sessionFile, [["__proto__", "polluted"]]);
+
+		const followUp = await runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: TASK_AGENT,
+			message: "anything else?",
+		});
+		expect(followUp.exitCode).toBe(0);
+		expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
+	} finally {
+		Reflect.deleteProperty(Object.prototype, "polluted");
+		run.close();
+	}
+}, 30_000);
+
+/** A `__proto__` key's value, as a forged or damaged transcript holds it. */
+const FORGED_PROTO = { polluted: true };
+
+/** The field at `keys` (own fields, from the outermost in) within `value`; `undefined` when there is none. */
+function fieldAt(value: unknown, ...keys: string[]): unknown {
+	let field = value;
+	for (const key of keys) field = isRecord(field) && Object.hasOwn(field, key) ? field[key] : undefined;
+	return field;
+}
+
+/** What `holder` holds for a `__proto__` key: whether it is its own, its value, and whether its prototype is plain. */
+function protoKeyOf(holder: unknown): { own: boolean; value: unknown; plainPrototype: boolean } | undefined {
+	if (!isRecord(holder)) return undefined;
+	return {
+		own: Object.hasOwn(holder, "__proto__"),
+		value: Object.getOwnPropertyDescriptor(holder, "__proto__")?.value,
+		plainPrototype: Object.getPrototypeOf(holder) === Object.prototype,
+	};
+}
+
+/** Sets `__proto__` as an own field of `holder`, as JSON.parse does for a line that holds the key. */
+function defineProtoKey(holder: unknown, value: object): void {
+	if (!isRecord(holder)) throw new Error("The park recorded revive inputs without the record to forge");
+	Object.defineProperty(holder, "__proto__", { value, enumerable: true, writable: true, configurable: true });
+}
+
+/**
+ * Gives the newest revive inputs of the transcript at `sessionFile` an own `__proto__` key in their options, their wake
+ * inputs and each layer of their settings writes, as a forged or damaged file would. Returns the inputs as the park
+ * wrote them.
+ */
+async function forgeProtoKeys(
+	sessionFile: string,
+	values: { options: object; wake: object; global: object; overrides: object },
+): Promise<unknown> {
+	const { recorded, forged } = await rewriteNewestReviveEntry(sessionFile, entry => {
+		defineProtoKey(fieldAt(entry, "data", "options"), values.options);
+		defineProtoKey(fieldAt(entry, "data", "wake"), values.wake);
+		defineProtoKey(fieldAt(entry, "data", "settingsWrites", "global", "set"), values.global);
+		const settingsWrites = fieldAt(entry, "data", "settingsWrites");
+		const overrides = {};
+		defineProtoKey(overrides, values.overrides);
+		if (isRecord(settingsWrites)) settingsWrites.overrides = { set: overrides };
+	});
+	expect(forged.includes('"__proto__":{"polluted":true}')).toBe(true);
+	expect(forged.includes('"overrides":{"set":{"__proto__":{}}}')).toBe(true);
+	return fieldAt(JSON.parse(recorded), "data");
+}
+
+// If this regresses, a session file whose revive inputs hold a `__proto__` key (forged or damaged) gives the subagent
+// woken from it spawn options, wake inputs and settings layers whose prototype is the key's value: they read the fields
+// they lack from it, the settings it revives with lose the key, and its next park records those fields and not the key.
+it("revives from revive inputs holding a `__proto__` key and keeps the key as data through its next park", async () => {
+	const run = await runKeptAliveSubagent();
+	try {
+		writeAndObserveLiveSettings(AGENT_ID);
+		await AgentLifecycleManager.global().park(AGENT_ID);
+		run.release();
+		const sessionFile = AgentRegistry.global().get(AGENT_ID)?.sessionFile;
+		if (!sessionFile) throw new Error(`subagent ${AGENT_ID} names no session file`);
+		// The options' and wake inputs' keys name a field they lack. The empty one equals Object.prototype, which a layer
+		// without the key reads there.
+		const recorded = await forgeProtoKeys(sessionFile, {
+			options: { ...FORGED_PROTO, thinkingLevel: "high" },
+			wake: { ...FORGED_PROTO, description: "forged" },
+			global: FORGED_PROTO,
+			overrides: {},
+		});
+
+		const revived = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
+		const layers = revived.settings.overlayLayers();
+		const revivedWith = {
+			contextPromotion: cfgContextPromotionEnabled.get(revived),
+			global: protoKeyOf(layers.global),
+			overrides: protoKeyOf(layers.overrides),
+		};
+		// A write of the revived run, so that its park records its inputs again.
+		const baseUrl = "https://llm.example.test/v1";
+		cfgMnemopiLlmBaseUrl.set(revived, baseUrl);
+		await AgentLifecycleManager.global().park(AGENT_ID);
+		const parked = storedCustomData(await Bun.file(sessionFile).text(), "subagent-revive-state");
+
+		const kept = { own: true, value: FORGED_PROTO, plainPrototype: true };
+		expect({
+			revivedWith,
+			parked: {
+				options: fieldAt(parked, "options"),
+				wake: fieldAt(parked, "wake"),
+				global: protoKeyOf(fieldAt(parked, "settingsWrites", "global", "set")),
+				baseUrl: fieldAt(parked, "settingsWrites", "global", "set", ...cfgMnemopiLlmBaseUrl.segments),
+				overrides: protoKeyOf(fieldAt(parked, "settingsWrites", "overrides", "set")),
+			},
+		}).toEqual({
+			revivedWith: { contextPromotion: true, global: kept, overrides: { ...kept, value: {} } },
+			parked: {
+				options: fieldAt(recorded, "options"),
+				wake: fieldAt(recorded, "wake"),
+				global: kept,
+				baseUrl,
+				overrides: { ...kept, value: {} },
+			},
+		});
+		expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
+	} finally {
+		Reflect.deleteProperty(Object.prototype, "polluted");
+		run.close();
+	}
+}, 30_000);
+
+const REGISTRY_MODEL_API = "test-parked-release-registry-model";
+const REGISTRY_PROVIDER = "registry-provider";
+const REGISTRY_MODEL_ID = "registry-model";
+
+/** An extension's provider: its model is plain data with `undefined` fields, as a models.yml provider's is. */
+const registryProvider: ProviderConfigInput = {
+	api: REGISTRY_MODEL_API,
+	baseUrl: "https://llm.example.test/v1",
+	apiKey: fixtureSecret(),
+	models: [
+		{
+			id: REGISTRY_MODEL_ID,
+			name: "Registry model",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 4096,
+		},
+	],
+};
+
+/**
+ * Observes weakly the model registry's object of the provider's model, and copies its fields (outside the test body,
+ * so no strong local binding outlives the capture).
+ */
+function observeRegistryModel(modelRegistry: ModelRegistry): { model: WeakRef<Model<Api>>; fields: Model<Api> } {
+	const model = modelRegistry.find(REGISTRY_PROVIDER, REGISTRY_MODEL_ID);
+	if (!model) throw new Error(`The model registry holds no ${REGISTRY_PROVIDER}/${REGISTRY_MODEL_ID}`);
+	return { model: new WeakRef(model), fields: structuredClone(model) };
+}
+
+/** Whether the model registry now holds another object than `model` for the provider's model. */
+function registryReplaced(modelRegistry: ModelRegistry, model: WeakRef<Model<Api>>): boolean {
+	const current = modelRegistry.find(REGISTRY_PROVIDER, REGISTRY_MODEL_ID);
+	return current !== undefined && current !== model.deref();
+}
+
+// If this regresses, every subagent parked on a configured model (an extension's or a models.yml provider's) keeps its
+// own copy of that model for the rest of the process once the model registry rebuilds its catalog after the park, as
+// it does when its configuration or credentials change; or a revived subagent runs on a model other than the one it
+// parked with.
+it("keeps no model the registry replaced after the park, and revives on the registry's equal one", async () => {
+	const models: Model<Api>[] = [];
+	registerCustomApi(REGISTRY_MODEL_API, answeringStream(models), MOCK_API_SOURCE);
+	const run = await runKeptAliveSubagent({ provider: { name: REGISTRY_PROVIDER, config: registryProvider } });
+	try {
+		expect(models.length).toBeGreaterThan(0);
+		const parked = observeRegistryModel(run.modelRegistry);
+		await AgentLifecycleManager.global().park(AGENT_ID);
+		run.release();
+		models.length = 0;
+
+		// A catalog rebuild: the registry replaces its model objects with equal copies.
+		await run.modelRegistry.refresh("offline", { refreshCommandCredentials: true });
+		expect(registryReplaced(run.modelRegistry, parked.model)).toBe(true);
+		expect(await collected(parked.model, COLLECT_DEADLINE_MS)).toBe(true);
+
+		const followUp = await runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: TASK_AGENT,
+			message: "anything else?",
+		});
+		expect(followUp.exitCode).toBe(0);
+		const revivedModel = models.at(-1);
+		expect(revivedModel).toBe(run.modelRegistry.find(REGISTRY_PROVIDER, REGISTRY_MODEL_ID));
+		expect(Bun.deepEquals(revivedModel, parked.fields, true)).toBe(true);
+	} finally {
+		run.close();
+	}
+}, 30_000);
