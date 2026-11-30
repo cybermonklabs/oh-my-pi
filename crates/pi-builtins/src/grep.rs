@@ -7659,15 +7659,23 @@ mod tests {
 		differ
 	}
 
-	/// [`differing_rows`] for the whole output of a row, in the C locale and
-	/// C.UTF-8 as well: names the rows whose output differs from the row's.
+	/// [`differing_rows`] for the whole output of a row, in the C locale,
+	/// C.UTF-8 and the UTF-8 locales that order by collation (en_US.UTF-8,
+	/// tr_TR.UTF-8) as well: names the rows whose output differs from the row's.
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	async fn differing_outputs(rows: &[(&str, &str, &[u8], &[u8], &[u8])]) -> Vec<String> {
 		use std::os::unix::ffi::OsStrExt as _;
 
 		let locpath = std::env::var("LOCPATH").ok();
 		let mut differ = Vec::new();
-		for locale in ["C", "C.UTF-8", "de_DE.ISO-8859-1", "tr_TR.ISO-8859-9"] {
+		for locale in [
+			"C",
+			"C.UTF-8",
+			"en_US.UTF-8",
+			"tr_TR.UTF-8",
+			"de_DE.ISO-8859-1",
+			"tr_TR.ISO-8859-9",
+		] {
 			let mut vars = vec![("LC_ALL", locale)];
 			if let Some(locpath) = &locpath {
 				vars.push(("LOCPATH", locpath.as_str()));
@@ -8222,6 +8230,202 @@ mod tests {
 			(DE, "-i", b"\\d\nx", b"d\n", b"d\n"),
 			(TR, "-s", b"\\d\n\\(a\\)\\1", b"d\n", b"d\n"),
 			(TR, "-i", b"\\d\nx", b"d\n", b"d\n"),
+		];
+		let differ = differing_outputs(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// In the C locale and a UTF-8 one, GNU grep 3.11 reads a backslash in an
+	/// ERE's bracket expression as a member, as it does in a BRE, unless a range
+	/// has a backslash for an end: `[\D]` holds `\` and `D`, so `printf 'A\n' |
+	/// grep -E '[\D]'` prints nothing, and `[\.a]` holds `\`, `.` and `a`, so
+	/// `printf '\\\n' | grep -E '[\.a]'` prints the line. Regressed: the engine
+	/// read `\D` as a class and `\.` as a dot, so the first printed `A` and the
+	/// second printed nothing. Each row is the output of GNU grep 3.11 in the
+	/// locale, which runs where the system loads it, and a test host takes the
+	/// process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_ere_bracket_reads_a_backslash_as_a_member_unless_a_range_ends_on_it() {
+		const C: &str = "C";
+		const C_UTF8: &str = "C.UTF-8";
+		const EN: &str = "en_US.UTF-8";
+		let rows: [(&str, &str, &[u8], &[u8], &[u8]); 29] = [
+			// Red before this commit: a backslash the engine read as an escape.
+			(C, "-Es", b"[\\D]", b"A\n", b""),
+			(C, "-Es", b"[\\D]", b".\n", b""),
+			(C, "-Es", b"[\\D]", b"\xe4\n", b""),
+			(C, "-Ei", b"[\\D]", b"A\n", b""),
+			(C, "-Ei", b"[\\D]", b".\n", b""),
+			(C, "-Ei", b"[\\D]", b"\xe4\n", b""),
+			(C, "-Es", b"[\\.a]", b"\\\n", b"\\\n"),
+			(C, "-Ei", b"[\\.a]", b"\\\n", b"\\\n"),
+			(C_UTF8, "-Es", b"[\\D]", b"A\n", b""),
+			(C_UTF8, "-Es", b"[\\D]", b".\n", b""),
+			(C_UTF8, "-Ei", b"[\\D]", b"A\n", b""),
+			(C_UTF8, "-Ei", b"[\\D]", b".\n", b""),
+			(C_UTF8, "-Es", b"[\\.a]", b"\\\n", b"\\\n"),
+			(C_UTF8, "-Ei", b"[\\.a]", b"\\\n", b"\\\n"),
+			(EN, "-Es", b"[\\D]", b"A\n", b""),
+			(EN, "-Es", b"[\\D]", b".\n", b""),
+			(EN, "-Ei", b"[\\D]", b"A\n", b""),
+			(EN, "-Ei", b"[\\D]", b".\n", b""),
+			(EN, "-Es", b"[\\.a]", b"\\\n", b"\\\n"),
+			(EN, "-Ei", b"[\\.a]", b"\\\n", b"\\\n"),
+			// Kept: the commit before this one counts these as GNU grep does.
+			(C, "-s", b"[\\.a]", b"$\n", b""),
+			(C, "-i", b"[\\.a]", b"0\n", b""),
+			(C, "-Es", b"[\\.a]", b"5\n", b""),
+			(C_UTF8, "-s", b"[\\.a]", b"'\n", b""),
+			(C_UTF8, "-i", b"[\\D]", b"-\n", b""),
+			(C_UTF8, "-Es", b"[\\.a]", b"d\n", b""),
+			(EN, "-s", b"[\\.a]", b"$\n", b""),
+			(EN, "-i", b"[\\.a]", b"j\n", b""),
+			(EN, "-Es", b"[\\.a]", b"*\n", b""),
+		];
+		let differ = differing_outputs(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// Under `-i`, GNU grep 3.11 answers a bracket expression with a range that
+	/// starts at `[`, `\`, `_` or a backquote in the UTF-8 locales that order by
+	/// collation (en_US.UTF-8, tr_TR.UTF-8): `printf 'A\n' | grep -i '[_-z]'`
+	/// prints the line and `printf '.\n' | grep -i '[_-z]'` prints nothing.
+	/// `[\-a]` and `[a\-z]` are answered too, in a BRE and an ERE. Regressed:
+	/// the range ran backwards once upper-cased by code point, so each was
+	/// refused with "Invalid range end", exit 2 and no output. Each row is the
+	/// output of GNU grep 3.11 in the locale, which runs where the system loads
+	/// it, and a test host takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_range_from_punctuation_is_answered_under_i_in_a_collating_utf8_locale() {
+		const EN: &str = "en_US.UTF-8";
+		const TR_UTF8: &str = "tr_TR.UTF-8";
+		let rows: [(&str, &str, &[u8], &[u8], &[u8]); 40] = [
+			// Red before this commit: a range the engine refused.
+			(EN, "-i", b"[[-a]", b".\n", b""),
+			(EN, "-i", b"[\\-9]", b"A\n", b""),
+			(EN, "-Ei", b"[\\-9]", b"A\n", b""),
+			(EN, "-Ei", b"[\\-9]", b".\n", b""),
+			(TR_UTF8, "-i", b"[\\-9]", b"A\n", b""),
+			(EN, "-i", b"[\\-a]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[\\-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[\\-a]", b".\n", b""),
+			(TR_UTF8, "-Ei", b"[\\-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[\\-z]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[\\-z]", b".\n", b""),
+			(TR_UTF8, "-i", b"[\\-z]", b"A\n", b"A\n"),
+			(EN, "-i", b"[\\\\-a]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[\\\\-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[\\\\-a]", b".\n", b""),
+			(TR_UTF8, "-Ei", b"[\\\\-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[_-a]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[_-a]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[_-a]", b".\n", b""),
+			(TR_UTF8, "-i", b"[_-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[_-z]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[_-z]", b"A\n", b"A\n"),
+			(EN, "-i", b"[_-z]", b".\n", b""),
+			(TR_UTF8, "-Ei", b"[_-z]", b"A\n", b"A\n"),
+			(EN, "-i", b"[`-a]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[`-a]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[`-a]", b".\n", b""),
+			(TR_UTF8, "-i", b"[`-a]", b"A\n", b"A\n"),
+			(EN, "-i", b"[a\\-z]", b"A\n", b"A\n"),
+			(EN, "-Ei", b"[a\\-z]", b"A\n", b"A\n"),
+			(EN, "-i", b"[a\\-z]", b".\n", b""),
+			(TR_UTF8, "-Ei", b"[a\\-z]", b"A\n", b"A\n"),
+			// Kept: without `-i` the commit before this one answers as GNU grep does.
+			(EN, "-Es", b"[\\-z]", b"M\n", b""),
+			(EN, "-s", b"[\\\\-a]", b"k\n", b""),
+			(EN, "-s", b"[a\\-z]", b"R\n", b""),
+			(EN, "-Es", b"[_-z]", b"i\n", b"i\n"),
+			(TR_UTF8, "-Es", b"[\\-z]", b"%\n", b""),
+			(TR_UTF8, "-s", b"[\\-z]", b"/\n", b""),
+			(TR_UTF8, "-s", b"[_-a]", b"w\n", b""),
+			(TR_UTF8, "-Es", b"[`-a]", b"D\n", b""),
+		];
+		let differ = differing_outputs(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// Under `-i`, in a list of patterns that holds a back-reference, GNU grep
+	/// 3.11 matches no text with an escaped byte that the byte locale's C library
+	/// upper-cases: `printf '\xe4\xe4\n' | grep -i '\(\xe4\)\1'` prints nothing
+	/// in de_DE.ISO-8859-1 and tr_TR.ISO-8859-9 (`ä`), and on `\xc4\xc4` too,
+	/// and so does `\xfd` (`ý`, and `ı` in Turkish). A byte that has no upper
+	/// case (`\xdf`, `\xff`) and an upper-case one (`\xc4`) are themselves, and
+	/// so is every byte without `-i`. In a UTF-8 locale a non-ASCII letter is
+	/// itself too: `printf 'éé\n' | grep -i '\(\é\)\1'` prints the line in
+	/// en_US.UTF-8, and on `ÉÉ`. Regressed: the escape read as the byte for
+	/// every byte above 0x7F, so the first printed `ää`. Each row is the output
+	/// of GNU grep 3.11 in the locale, which runs where the system loads it,
+	/// and a test host takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_upper_cased_byte_escape_matches_nothing_under_i_with_a_back_reference() {
+		const C_UTF8: &str = "C.UTF-8";
+		const EN: &str = "en_US.UTF-8";
+		const TR_UTF8: &str = "tr_TR.UTF-8";
+		const DE: &str = "de_DE.ISO-8859-1";
+		const TR: &str = "tr_TR.ISO-8859-9";
+		let rows: [(&str, &str, &[u8], &[u8], &[u8]); 54] = [
+			// Red before this commit: a byte the locale upper-cases, read as itself.
+			(DE, "-i", b"\\(\\\xe4\\)\\1", b"\xe4\xe4\n", b""),
+			(DE, "-Ei", b"(\\\xe4)\\1", b"\xe4\xe4\n", b""),
+			(DE, "-i", b"\\(\\\xe4\\)\\1", b"\xc4\xc4\n", b""),
+			(DE, "-i", b"\\(\\\xe9\\)\\1", b"\xe9\xe9\n", b""),
+			(DE, "-Ei", b"(\\\xe9)\\1", b"\xe9\xe9\n", b""),
+			(DE, "-i", b"\\(\\\xfc\\)\\1", b"\xfc\xfc\n", b""),
+			(DE, "-i", b"\\(\\\xfd\\)\\1", b"\xfd\xfd\n", b""),
+			(DE, "-Ei", b"(\\\xfd)\\1", b"\xfd\xfd\n", b""),
+			(TR, "-i", b"\\(\\\xe4\\)\\1", b"\xe4\xe4\n", b""),
+			(TR, "-Ei", b"(\\\xe4)\\1", b"\xe4\xe4\n", b""),
+			(TR, "-i", b"\\(\\\xe4\\)\\1", b"\xc4\xc4\n", b""),
+			(TR, "-i", b"\\(\\\xe9\\)\\1", b"\xe9\xe9\n", b""),
+			(TR, "-Ei", b"(\\\xe9)\\1", b"\xe9\xe9\n", b""),
+			(TR, "-i", b"\\(\\\xfc\\)\\1", b"\xfc\xfc\n", b""),
+			(TR, "-i", b"\\(\\\xfd\\)\\1", b"\xfd\xfd\n", b""),
+			(TR, "-Ei", b"(\\\xfd)\\1", b"\xfd\xfd\n", b""),
+			// Kept: the commit before this one answers these as GNU grep does.
+			(DE, "-i", b"\\(\\\xc4\\)\\1", b"\xc4\xc4\n", b"\xc4\xc4\n"),
+			(DE, "-i", b"\\(\\\xdf\\)\\1", b"\xdf\xdf\n", b"\xdf\xdf\n"),
+			(DE, "-i", b"\\(\\\xff\\)\\1", b"\xff\xff\n", b"\xff\xff\n"),
+			(DE, "-i", b"\\(\\\xaa\\)\\1", b"\xaa\xaa\n", b"\xaa\xaa\n"),
+			(DE, "-i", b"\\(\\\xdd\\)\\1", b"\xdd\xdd\n", b"\xdd\xdd\n"),
+			(DE, "-s", b"\\(\\\xe4\\)\\1", b"\xe4\xe4\n", b"\xe4\xe4\n"),
+			(DE, "-Es", b"(\\\xe4)\\1", b"\xe4\xe4\n", b"\xe4\xe4\n"),
+			(TR, "-i", b"\\(\\\xc4\\)\\1", b"\xc4\xc4\n", b"\xc4\xc4\n"),
+			(TR, "-i", b"\\(\\\xdf\\)\\1", b"\xdf\xdf\n", b"\xdf\xdf\n"),
+			(TR, "-i", b"\\(\\\xff\\)\\1", b"\xff\xff\n", b"\xff\xff\n"),
+			(TR, "-i", b"\\(\\\xaa\\)\\1", b"\xaa\xaa\n", b"\xaa\xaa\n"),
+			(TR, "-i", b"\\(\\\xdd\\)\\1", b"\xdd\xdd\n", b"\xdd\xdd\n"),
+			(TR, "-s", b"\\(\\\xe4\\)\\1", b"\xe4\xe4\n", b"\xe4\xe4\n"),
+			(TR, "-Es", b"(\\\xe4)\\1", b"\xe4\xe4\n", b"\xe4\xe4\n"),
+			(C_UTF8, "-i", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\xa9\xc3\xa9\n", b"\xc3\xa9\xc3\xa9\n"),
+			(C_UTF8, "-i", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\x89\xc3\x89\n", b"\xc3\x89\xc3\x89\n"),
+			(C_UTF8, "-s", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\xa9\xc3\xa9\n", b"\xc3\xa9\xc3\xa9\n"),
+			(C_UTF8, "-s", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\x89\xc3\x89\n", b""),
+			(C_UTF8, "-Ei", b"(\\\xc3\xa4)\\1", b"\xc3\xa4\xc3\xa4\n", b"\xc3\xa4\xc3\xa4\n"),
+			(C_UTF8, "-i", b"\\(\\\xc4\xb1\\)\\1", b"\xc4\xb1\xc4\xb1\n", b"\xc4\xb1\xc4\xb1\n"),
+			(C_UTF8, "-i", b"\\(\\\xc4\xb1\\)\\1", b"II\n", b"II\n"),
+			(C_UTF8, "-i", b"\\(\\\xd0\xb6\\)\\1", b"\xd0\x96\xd0\x96\n", b"\xd0\x96\xd0\x96\n"),
+			(EN, "-i", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\xa9\xc3\xa9\n", b"\xc3\xa9\xc3\xa9\n"),
+			(EN, "-i", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\x89\xc3\x89\n", b"\xc3\x89\xc3\x89\n"),
+			(EN, "-s", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\xa9\xc3\xa9\n", b"\xc3\xa9\xc3\xa9\n"),
+			(EN, "-s", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\x89\xc3\x89\n", b""),
+			(EN, "-Ei", b"(\\\xc3\xa4)\\1", b"\xc3\xa4\xc3\xa4\n", b"\xc3\xa4\xc3\xa4\n"),
+			(EN, "-i", b"\\(\\\xc4\xb1\\)\\1", b"\xc4\xb1\xc4\xb1\n", b"\xc4\xb1\xc4\xb1\n"),
+			(EN, "-i", b"\\(\\\xc4\xb1\\)\\1", b"II\n", b"II\n"),
+			(EN, "-i", b"\\(\\\xd0\xb6\\)\\1", b"\xd0\x96\xd0\x96\n", b"\xd0\x96\xd0\x96\n"),
+			(TR_UTF8, "-i", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\xa9\xc3\xa9\n", b"\xc3\xa9\xc3\xa9\n"),
+			(TR_UTF8, "-i", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\x89\xc3\x89\n", b"\xc3\x89\xc3\x89\n"),
+			(TR_UTF8, "-s", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\xa9\xc3\xa9\n", b"\xc3\xa9\xc3\xa9\n"),
+			(TR_UTF8, "-s", b"\\(\\\xc3\xa9\\)\\1", b"\xc3\x89\xc3\x89\n", b""),
+			(TR_UTF8, "-Ei", b"(\\\xc3\xa4)\\1", b"\xc3\xa4\xc3\xa4\n", b"\xc3\xa4\xc3\xa4\n"),
+			(TR_UTF8, "-i", b"\\(\\\xc4\xb1\\)\\1", b"\xc4\xb1\xc4\xb1\n", b"\xc4\xb1\xc4\xb1\n"),
+			(TR_UTF8, "-i", b"\\(\\\xc4\xb1\\)\\1", b"II\n", b"II\n"),
+			(TR_UTF8, "-i", b"\\(\\\xd0\xb6\\)\\1", b"\xd0\x96\xd0\x96\n", b"\xd0\x96\xd0\x96\n"),
 		];
 		let differ = differing_outputs(&rows).await;
 		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
