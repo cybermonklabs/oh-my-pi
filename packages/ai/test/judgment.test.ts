@@ -2,7 +2,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { calculateUsageCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
-import { describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import {
 	type ApiKeyResolveContext,
 	chatTextBackend,
@@ -23,6 +23,27 @@ import type { ImageContent } from "@oh-my-pi/pi-ai/types";
 import { ConfigurationError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { withEnv } from "./helpers";
+
+// These tests assert vendor addresses; the variables that move them must not leak in from the environment.
+const VENDOR_ADDRESS_VARIABLES = [
+	"OPENAI_BASE_URL",
+	"ANTHROPIC_BASE_URL",
+	"CLAUDE_CODE_USE_FOUNDRY",
+	"FOUNDRY_BASE_URL",
+	"CLAUDE_CODE_CLIENT_CERT",
+	"CLAUDE_CODE_CLIENT_KEY",
+] as const;
+let savedVendorAddressVariables: Array<readonly [string, string | undefined]> = [];
+beforeEach(() => {
+	savedVendorAddressVariables = VENDOR_ADDRESS_VARIABLES.map(name => [name, Bun.env[name]] as const);
+	for (const name of VENDOR_ADDRESS_VARIABLES) delete Bun.env[name];
+});
+afterEach(() => {
+	for (const [name, value] of savedVendorAddressVariables) {
+		if (value === undefined) delete Bun.env[name];
+		else Bun.env[name] = value;
+	}
+});
 
 const LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 
