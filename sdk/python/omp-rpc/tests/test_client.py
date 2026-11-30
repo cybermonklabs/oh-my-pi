@@ -924,6 +924,54 @@ IDLESS_ERROR_SERVER = textwrap.dedent(
     """
 )
 
+LATE_STEER_FAILURE_SERVER = textwrap.dedent(
+    """
+    import json
+    import sys
+
+    print(json.dumps({"type": "ready"}), flush=True)
+
+    steers = []
+    for raw_line in sys.stdin:
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+
+        command = json.loads(raw_line)
+        request_id = command.get("id")
+        if command["type"] == "steer_subagent":
+            steers.append(request_id)
+            if len(steers) == 1:
+                # Held: the first steer's call gives up before its answer comes.
+                continue
+            # The first steer's late failure arrives just before the second steer's answer.
+            print(
+                json.dumps(
+                    {
+                        "id": steers[0],
+                        "type": "response",
+                        "command": "steer_subagent",
+                        "success": False,
+                        "error": "Subagent not running: OmpWorker",
+                    }
+                ),
+                flush=True,
+            )
+        print(
+            json.dumps(
+                {
+                    "id": request_id,
+                    "type": "response",
+                    "command": command["type"],
+                    "success": True,
+                    "data": {"toolNames": []} if command["type"] == "set_host_tools" else None,
+                }
+            ),
+            flush=True,
+        )
+    """
+)
+
 LATE_PROMPT_FAILURE_SERVER = textwrap.dedent(
     """
     import json
@@ -2114,6 +2162,19 @@ class RpcClientTests(unittest.TestCase):
 
         self.assertEqual(ctx.exception.command, "unknown")
         self.assertEqual(ctx.exception.error, "unsupported: unknown")
+
+    def test_late_failure_of_a_timed_out_call_reaches_no_other_call(self) -> None:
+        with self.make_client(
+            server=LATE_STEER_FAILURE_SERVER, request_timeout=0.3
+        ) as client:
+            with self.assertRaises(RpcTimeoutError):
+                client.steer_subagent("OmpWorker", "Drop the glob.")
+            # The second steer gets its own answer, not the first steer's late failure.
+            client.steer_subagent("OmpWorker", "Keep the direct path.")
+            protocol_errors = client.protocol_errors
+
+        self.assertEqual(len(protocol_errors), 1)
+        self.assertIn("Subagent not running: OmpWorker", str(protocol_errors[0]))
 
     def test_prompt_and_wait_raises_for_late_prompt_failure(self) -> None:
         protocol_errors: list[str] = []
