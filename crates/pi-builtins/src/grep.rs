@@ -6275,14 +6275,24 @@ mod tests {
 	/// bytes of its stdout and its stderr.
 	#[cfg(unix)]
 	async fn run_bytes(args: &[&[u8]], stdin: &[u8], locale: &str) -> (i32, Vec<u8>, String) {
+		run_bytes_in(Path::new("/"), args, stdin, locale).await
+	}
+
+	/// [`run_bytes`] with `dir` as the working directory.
+	#[cfg(unix)]
+	async fn run_bytes_in(
+		dir: &Path,
+		args: &[&[u8]],
+		stdin: &[u8],
+		locale: &str,
+	) -> (i32, Vec<u8>, String) {
 		use std::os::unix::ffi::OsStrExt as _;
 
 		let argv: Vec<&OsStr> = std::iter::once(OsStr::new("grep"))
 			.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
 			.collect();
 		let vars = [("LC_ALL", locale)];
-		let (code, out, err) =
-			crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+		let (code, out, err) = crate::host::run_extra_bytes(&argv, stdin, dir, &vars).await;
 		(code, out, String::from_utf8_lossy(&err).into_owned())
 	}
 
@@ -6524,6 +6534,119 @@ mod tests {
 				expected,
 				"LC_ALL={locale} grep {shown:?} on {line}: {err}"
 			);
+		}
+	}
+
+	/// In a UTF-8 locale a line that holds a byte sequence that is not UTF-8
+	/// is not printed as text, wherever a search selects it: by a pattern, by
+	/// `-w` (whose word edges read such a line), by `-v`, with `-n`, `-b`,
+	/// `-s`, `-m1` or a context option. Under `-o` each match is the unit: a
+	/// match that holds such a byte ends its line. GNU grep 3.11 then writes
+	/// `grep: NAME: binary file matches` to stderr once the input's output is
+	/// written, once for each input that left a line unprinted, naming
+	/// standard input `(standard input)` or its `--label`, and exits as for a
+	/// selected line. This holds with no binary control too, though the
+	/// builtin's default reads the NULs of an input as text. Nothing changes
+	/// under `-a` and `--binary-files=text`, nor under `-c`, `-l` and `-q`,
+	/// which print no line, nor for a line that is UTF-8, nor outside a UTF-8
+	/// locale, where every byte is a character; `-I` leaves such a line
+	/// unprinted and says nothing. A line left unprinted does not end the
+	/// group of lines before it, and the next line printed after a gap
+	/// follows a separator. Failure mode: such a line was printed as it
+	/// stood, and `-w` selected one where the release never had, so
+	/// `grep -zwn fox` on the NUL-ended records `\xe4fox`, `fox\xf7` and
+	/// `fox` wrote all three. Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_selected_line_that_is_not_utf8_is_not_printed_in_a_utf8_locale() {
+		let dir = tempfile::tempdir().unwrap();
+		let a = &b"\xe4fox\nfox\nfox\xf7\nbar\n"[..];
+		for (name, text) in
+			[("a", a), ("b", b"fox\n\xe4fox\n"), ("c", b"bar\nfox\n"), ("f", b"fox\n\xe4fox\nfox\n")]
+		{
+			std::fs::write(dir.path().join(name), text).unwrap();
+		}
+		let (stdin_name, a_matches) =
+			("grep: (standard input): binary file matches\n", "grep: a: binary file matches\n");
+		let rows: &[(&[&[u8]], &[u8], &[u8], &str)] = &[
+			(&[b"fox", b"a"], b"", b"fox\n", a_matches),
+			(&[b"-n", b"fox", b"a"], b"", b"2:fox\n", a_matches),
+			(&[b"-b", b"fox", b"a"], b"", b"5:fox\n", a_matches),
+			(&[b"-w", b"fox", b"a"], b"", b"fox\n", a_matches),
+			(&[b"-nw", b"fox", b"a"], b"", b"2:fox\n", a_matches),
+			(&[b"-x", b"fox", b"a"], b"", b"fox\n", ""),
+			(&[b"-v", b"bar", b"a"], b"", b"fox\n", a_matches),
+			(&[b"-s", b"fox", b"a"], b"", b"fox\n", a_matches),
+			(&[b"-m1", b"fox", b"a"], b"", b"", a_matches),
+			(&[b"-A0", b"fox", b"a"], b"", b"--\nfox\n", a_matches),
+			(&[b"-A0", b"fox", b"f"], b"", b"fox\n--\nfox\n", "grep: f: binary file matches\n"),
+			(&[b"-wA0", b"fox", b"f"], b"", b"fox\n--\nfox\n", "grep: f: binary file matches\n"),
+			(&[b"-o", b"fox", b"a"], b"", b"fox\nfox\nfox\n", ""),
+			(&[b"-o", b"\xe4", b"a"], b"", b"", a_matches),
+			(&[b"-o", b"-e", b"fox", b"-e", b"\xe4", b"a"], b"", b"fox\nfox\n", a_matches),
+			(&[b"-c", b"fox", b"a"], b"", b"3\n", ""),
+			(&[b"-l", b"fox", b"a", b"b", b"c"], b"", b"a\nb\nc\n", ""),
+			(&[b"-q", b"fox", b"a"], b"", b"", ""),
+			(
+				&[b"fox", b"a", b"b", b"c"],
+				b"",
+				b"a:fox\nb:fox\nc:fox\n",
+				"grep: a: binary file matches\ngrep: b: binary file matches\n",
+			),
+			(
+				&[b"-h", b"fox", b"a", b"a"],
+				b"",
+				b"fox\nfox\n",
+				"grep: a: binary file matches\ngrep: a: binary file matches\n",
+			),
+			(&[b"-a", b"fox", b"a"], b"", b"\xe4fox\nfox\nfox\xf7\n", ""),
+			(&[b"--binary-files=text", b"fox", b"a"], b"", b"\xe4fox\nfox\nfox\xf7\n", ""),
+			(&[b"-I", b"fox", b"a"], b"", b"fox\n", ""),
+			(&[b"--binary-files=binary", b"fox", b"a"], b"", b"fox\n", a_matches),
+			(&[b"fox"], a, b"fox\n", stdin_name),
+			(
+				&[b"--label=in", b"-H", b"fox"],
+				a,
+				b"in:fox\n",
+				"grep: in: binary file matches\n",
+			),
+			(&[b"-zwn", b"fox"], b"\xe4fox\0fox\xf7\0fox", b"3:fox\0", stdin_name),
+		];
+		for locale in ["C.UTF-8", "en_US.UTF-8", "de_DE.UTF-8"] {
+			if !crate::locale::locale_loadable(locale, nix::libc::LC_ALL_MASK) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (args, stdin, out, err) in rows {
+				let found = run_bytes_in(dir.path(), args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				assert_eq!(
+					(found.0, found.1.as_slice(), found.2.as_str()),
+					(0, *out, *err),
+					"LC_ALL={locale} grep {shown:?}"
+				);
+			}
+		}
+		// Outside a UTF-8 locale every byte is a character: nothing is left
+		// unprinted, and no line is reported.
+		for locale in ["C", "de_DE.ISO-8859-1"] {
+			if !crate::locale::locale_loadable(locale, nix::libc::LC_ALL_MASK) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (args, stdin, out) in [
+				(&[b"fox".as_slice(), b"a"][..], &b""[..], &b"\xe4fox\nfox\nfox\xf7\n"[..]),
+				(&[b"fox"], a, b"\xe4fox\nfox\nfox\xf7\n"),
+				(&[b"-o", b"\xe4", b"a"], b"", b"\xe4\n"),
+			] {
+				let found = run_bytes_in(dir.path(), args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				assert_eq!(
+					(found.0, found.1.as_slice(), found.2.as_str()),
+					(0, out, ""),
+					"LC_ALL={locale} grep {shown:?}"
+				);
+			}
 		}
 	}
 }
