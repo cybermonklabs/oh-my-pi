@@ -69,6 +69,7 @@ mod basename;
 /// and `nl`.
 #[cfg(feature = "util.bre")]
 mod bre;
+mod legacy;
 #[cfg(feature = "util.cat")]
 mod cat;
 /// The `cksum` builtin plus the shared checksum machinery behind `md5sum`,
