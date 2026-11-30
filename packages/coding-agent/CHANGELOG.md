@@ -7,6 +7,12 @@
 - Added `task.namedModelFallback`: set to `false`, a subagent whose model its agent definition, `task.agentModelOverrides` or an SDK `modelOverride` names runs only on the models listed there, in order, and its spawn fails when none of them can serve, instead of moving to the parent's model, a `retry.fallbackChains` entry, a context promotion model or a prewalk model; role aliases such as `@task` keep their role's chain ([#20573](https://github.com/can1357/oh-my-pi/pull/20573) by [@sjawhar](https://github.com/sjawhar))
 - Added `retry.fallbackNotice`: set to `true`, a session that a retry fallback moved to another model, or back to its primary, gets one hidden notice naming the model that now serves it and why ([#20573](https://github.com/can1357/oh-my-pi/pull/20573) by [@sjawhar](https://github.com/sjawhar))
 
+### Fixed
+
+- A subagent revived from its stored session after a restart now starts on the model, thinking level, settings, tools, prompt and wake limits of its spawn, as one revived in memory does ([#20764](https://github.com/can1357/oh-my-pi/pull/20764) by [@sjawhar](https://github.com/sjawhar))
+- A revived subagent whose stored model is gone, has no credential or cannot run under `task.maxEffort` now resumes on the live parent's model with a warning that names the cause and both models (at that model's lowest effort, with a visible notice, where it cannot run under `task.maxEffort` either), a per-call worker too when its grants and `task.maxEffort` allow that model ([#20764](https://github.com/can1357/oh-my-pi/pull/20764) by [@sjawhar](https://github.com/sjawhar))
+- An effort set on a live subagent with `agent://<id>/effort` now survives its revive ([#20764](https://github.com/can1357/oh-my-pi/pull/20764) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
