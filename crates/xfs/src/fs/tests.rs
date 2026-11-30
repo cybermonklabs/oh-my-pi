@@ -282,6 +282,43 @@ fn read_into_short_reads() {
 	assert_eq!(buf, b"abcdef");
 }
 
+/// A size the allocator refuses fails the read with `OutOfMemory`, as
+/// `std::fs::read` fails, instead of aborting the process; nothing is read.
+#[test]
+fn a_size_the_allocator_refuses_fails_with_out_of_memory() {
+	let mut buf = Vec::new();
+	let err =
+		fill(&mut buf, 1 << 62, u64::MAX, |_, _| panic!("read before the reservation")).unwrap_err();
+	assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err:?}");
+	assert!(buf.is_empty());
+}
+
+/// A 1 PiB sparse file, a size the allocator refuses (beyond the address
+/// space), fails `read_into` with `OutOfMemory`, and the session reads the
+/// next file as before.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_a_sparse_file_beyond_the_address_space_fails_with_out_of_memory() {
+	let tmp = TempDir::new("huge");
+	tmp.write("small", b"small");
+	let huge = std::fs::File::create(tmp.0.join("huge")).unwrap();
+	if let Err(err) = huge.set_len(1 << 50) {
+		eprintln!(
+			"UNKNOWN: no 1 PiB sparse file on this filesystem ({err}); the read was not checked"
+		);
+		return;
+	}
+	drop(huge);
+	let mut s = Fs::native().session();
+	let dir = s.open_dir(&tmp.0).await.unwrap();
+	let (mut file, info) = s.open_file_at(&dir, b"huge").await.unwrap();
+	assert_eq!(info.size, 1 << 50);
+	let mut buf = Vec::new();
+	let err = file.read_into(&mut buf, u64::MAX).await.unwrap_err();
+	assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err:?}");
+	assert_eq!(read_all(&mut s, &dir, "small", u64::MAX).await.0, b"small");
+}
+
 /// Pseudo files report size 0 yet have contents.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
