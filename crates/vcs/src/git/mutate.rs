@@ -3958,6 +3958,112 @@ mod tests {
 		git(temp.path(), &["worktree", "repair", linked.to_str().unwrap()]);
 	}
 
+	/// `worktree_prune` drops only an entry whose checkout is known to be
+	/// gone and that nobody locked. As `git worktree prune`, it keeps a
+	/// locked entry (a worktree on a disk that is not mounted here), reads a
+	/// relative `gitdir` from the entry's directory, and does not follow a
+	/// final symlink: a dangling `locked`, or a dangling `.git` where the
+	/// checkout's `.git` was, keeps the entry. Stricter than git, it also
+	/// keeps an entry it cannot judge: a `gitdir` it cannot read, a target
+	/// it cannot check, or a file in place of the entry's directory.
+	#[test]
+	fn worktree_prune_keeps_locked_and_unsure_entries() {
+		let (_temp, repo) = fixture();
+		let add = |name: &str| {
+			let dir = tempfile::tempdir().unwrap();
+			let linked = dir.path().join(name);
+			repo
+				.worktree_add(&linked, "main", WorktreeAddOptions {
+					detach:       true,
+					clone:        WorktreeClone::Off,
+					keep_changes: false,
+				})
+				.unwrap();
+			let admin = registered_admin(&linked.join(".git")).unwrap().unwrap();
+			// Set the lock state here, whatever an add-time wrapper did.
+			let _ = fs::remove_file(admin.join("locked"));
+			(dir, linked, admin)
+		};
+		let (_live_dir, _live, live) = add("live");
+		let (dead_dir, _dead, dead) = add("dead");
+		let (locked_dir, _locked, locked) = add("locked");
+		fs::write(locked.join("locked"), "on a disk that is not mounted\n").unwrap();
+		drop(dead_dir);
+		drop(locked_dir);
+		#[cfg(unix)]
+		let (dangling_lock, dangling_git, _dangling_git_dir) = {
+			let nowhere = tempfile::tempdir().unwrap().path().join("nowhere");
+			let (dangling_lock_dir, _, dangling_lock) = add("dangling-lock");
+			std::os::unix::fs::symlink(&nowhere, dangling_lock.join("locked")).unwrap();
+			drop(dangling_lock_dir);
+			let (dangling_git_dir, dangling_git_worktree, dangling_git) = add("dangling-git");
+			fs::remove_file(dangling_git_worktree.join(".git")).unwrap();
+			std::os::unix::fs::symlink(&nowhere, dangling_git_worktree.join(".git")).unwrap();
+			(dangling_lock, dangling_git, dangling_git_dir)
+		};
+		let worktrees = repo.info().common_dir.join("worktrees");
+		let relative = worktrees.join("relative");
+		fs::create_dir_all(&relative).unwrap();
+		fs::write(relative.join("gitdir"), "../../elsewhere/.git\n").unwrap();
+		// A relative `gitdir` that names, from the entry's directory, a
+		// checkout which is there.
+		let relative_live = worktrees.join("relative-live");
+		fs::create_dir_all(&relative_live).unwrap();
+		let relative_checkout = repo.info().common_dir.join("relative-checkout");
+		fs::create_dir_all(&relative_checkout).unwrap();
+		fs::write(relative_checkout.join(".git"), "gitdir: elsewhere\n").unwrap();
+		fs::write(relative_live.join("gitdir"), "../../relative-checkout/.git\n").unwrap();
+		let no_gitdir = worktrees.join("no-gitdir");
+		fs::create_dir_all(&no_gitdir).unwrap();
+		let empty_gitdir = worktrees.join("empty-gitdir");
+		fs::create_dir_all(&empty_gitdir).unwrap();
+		fs::write(empty_gitdir.join("gitdir"), "\n").unwrap();
+		// A directory in place of the `gitdir` file cannot be read as one.
+		let unreadable_gitdir = worktrees.join("unreadable-gitdir");
+		fs::create_dir_all(unreadable_gitdir.join("gitdir")).unwrap();
+		let not_a_directory = worktrees.join("not-a-directory");
+		fs::write(&not_a_directory, "").unwrap();
+		#[cfg(unix)]
+		let (unknowable, _loop_dir) = {
+			// A lookup through a link to itself fails with ELOOP, not "not found".
+			let loop_dir = tempfile::tempdir().unwrap();
+			let looped = loop_dir.path().join("loop");
+			std::os::unix::fs::symlink(&looped, &looped).unwrap();
+			let unknowable = worktrees.join("unknowable-target");
+			fs::create_dir_all(&unknowable).unwrap();
+			let target = looped.join("checkout/.git");
+			fs::write(unknowable.join("gitdir"), format!("{}\n", target.display())).unwrap();
+			(unknowable, loop_dir)
+		};
+
+		repo.worktree_prune().unwrap();
+
+		assert!(live.exists(), "a live worktree's entry was pruned");
+		assert!(!dead.exists(), "a dead worktree's entry was kept");
+		assert!(locked.exists(), "a locked dead worktree's entry was pruned");
+		assert!(!relative.exists(), "an entry whose relative gitdir names nothing was kept");
+		assert!(
+			relative_live.exists(),
+			"an entry whose relative gitdir names a checkout was pruned"
+		);
+		assert!(!no_gitdir.exists(), "an entry with no gitdir file was kept");
+		assert!(!empty_gitdir.exists(), "an entry with an empty gitdir was kept");
+		assert!(unreadable_gitdir.exists(), "an entry whose gitdir cannot be read was pruned");
+		assert!(not_a_directory.exists(), "a file in place of an entry was pruned");
+		#[cfg(unix)]
+		{
+			assert!(
+				dangling_lock.exists(),
+				"a dead worktree's entry whose `locked` is a dangling link was pruned"
+			);
+			assert!(
+				dangling_git.exists(),
+				"an entry whose checkout's `.git` is a dangling link was pruned"
+			);
+			assert!(unknowable.exists(), "an entry whose target cannot be checked was pruned");
+		}
+	}
+
 	#[test]
 	fn clone_first_worktree_reconciles_source_state_to_target_tree() {
 		let (temp, repo) = fixture();
