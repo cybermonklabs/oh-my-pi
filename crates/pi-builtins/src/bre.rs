@@ -2720,6 +2720,29 @@ mod tests {
 			.err()
 	}
 
+	/// A search that reaches the cap of pairs of states gives up and spends the
+	/// whole budget, as a build that fails does, so that the pattern is read as
+	/// S reads it. None of 1,328 searches (664 patterns, in both locales)
+	/// reached the real cap, 50,000 pairs, inside the budget: each pair costs
+	/// 255 transitions, and the most pairs one search kept was 6,515. So the
+	/// search is given a cap of two pairs here.
+	#[test]
+	fn a_search_that_reaches_the_cap_of_pairs_spends_the_budget() {
+		let anchors = [r"\{,2\}[a-y]*a[a-y]{4}z".to_owned()];
+		let text = r"[{,2}a-y]*a[a-y]{4}z";
+		let mut budget = ReadingBudget::new();
+		assert_eq!(automata_cover_within(&anchors, text, false, &mut budget, 2), None);
+		assert!(budget.is_spent());
+		// Under the real cap the same search decides, and the budget keeps
+		// what is left.
+		let mut budget = ReadingBudget::new();
+		assert_eq!(
+			automata_cover_within(&anchors, text, false, &mut budget, READING_PAIRS),
+			Some(vec![true])
+		);
+		assert!(!budget.is_spent());
+	}
+
 	// Relocated from `sed`, which owned this translation before `grep` shared it.
 
 	#[test]
