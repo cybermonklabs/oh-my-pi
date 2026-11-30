@@ -385,13 +385,6 @@ impl ByteLocale {
 		self.ask_regex(list, Self::flags(false, ignore_case), Some(terminator))
 	}
 
-	/// Whether the C library's regex accepts the bracket expression `list`,
-	/// where only its refusal matters (`ListedBytes::InvalidRange`): it asks
-	/// for no byte, so a list it accepts holds none here.
-	pub(crate) fn list_compiles(&self, list: &[u8], ignore_case: bool) -> ListedBytes {
-		self.ask_regex(list, Self::flags(false, ignore_case), None)
-	}
-
 	/// Whether the C library's regex refuses `pattern`, a BRE (an ERE where
 	/// `extended`), for a range that ends before it starts ("Invalid range
 	/// end"), under `-i` as `REG_ICASE` reads it. Any other error is none here.
@@ -483,10 +476,6 @@ impl ByteLocale {
 		_ignore_case: bool,
 		_terminator: u8,
 	) -> ListedBytes {
-		ListedBytes::Unread
-	}
-
-	pub(crate) fn list_compiles(&self, _list: &[u8], _ignore_case: bool) -> ListedBytes {
 		ListedBytes::Unread
 	}
 
