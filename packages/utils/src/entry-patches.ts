@@ -31,6 +31,7 @@
  * entry type a reader declares can be patched. The module uses no Node API, so
  * a browser client imports it as `@oh-my-pi/pi-utils/entry-patches`.
  */
+import { stringifyDeepJson } from "./json";
 import { cloneJsonTree } from "./json-clone";
 import { isRecord } from "./type-guards";
 
@@ -557,22 +558,21 @@ function fieldPlace(entry: object, field: PatchField): { holder: Record<string, 
 	return isRecord(entry.message) ? { holder: entry.message, key } : undefined;
 }
 
-/** The JSON of `held`'s entry as its line holds it: each field a record set, with the value it held before. */
+/**
+ * The JSON of `held`'s entry as its line holds it: each field a record set, with the value it held before.
+ * Written by `stringifyDeepJson` from shallow copies of the entry and its message holding those values, so
+ * an entry nested deeper than `JSON.stringify` recurses compares too.
+ */
 function lineOf<E extends object>(held: HeldTarget<E>): string {
-	const originals = new Map<object, Map<string, unknown>>();
+	const copy: Record<string, unknown> = { ...(held.entry as Record<string, unknown>) };
+	if (isRecord(copy.message)) copy.message = { ...copy.message };
 	for (const [field, value] of held.original) {
-		const place = fieldPlace(held.entry, field);
+		const place = fieldPlace(copy, field);
 		if (!place) continue;
-		const keys = originals.get(place.holder) ?? new Map<string, unknown>();
-		keys.set(place.key, value);
-		originals.set(place.holder, keys);
+		if (value === ABSENT) delete place.holder[place.key];
+		else place.holder[place.key] = value;
 	}
-	return JSON.stringify(held.entry, function (this: object, key: string, value: unknown) {
-		const keys = originals.get(this);
-		if (!keys?.has(key)) return value;
-		const original = keys.get(key);
-		return original === ABSENT ? undefined : original;
-	});
+	return stringifyDeepJson(copy) ?? "";
 }
 
 /**
@@ -695,7 +695,7 @@ export class EntryPatchReplay<E extends object> {
 		if (!held) return { entry, at, setBy: new Map(), original: new Map(), seen: new Set() };
 		// The same object read again keeps the values it held before any record.
 		if (held.entry === entry) return isLineAtOrAfter(at, held.at) ? { ...held, at, setBy: new Map() } : undefined;
-		const line = JSON.stringify(entry);
+		const line = stringifyDeepJson(entry) ?? "";
 		const heldLine = lineOf(held);
 		const reread = line === heldLine;
 		if (!reread) {

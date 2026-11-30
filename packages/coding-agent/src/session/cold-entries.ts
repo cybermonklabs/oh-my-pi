@@ -263,11 +263,19 @@ function coldFields(
 /**
  * Whether a value of a cold entry stays a data property. A value holding a
  * blob reference never does: only a read through the store resolves it.
+ * Neither does one whose JSON cannot be measured (a getter or `toJSON` that
+ * throws, as a library object in a tool's `details` can hold): its record
+ * cannot be written either, so {@link convertToColdEntry} keeps the entry
+ * whole.
  */
 function staysInMemory(value: unknown): boolean {
 	if (typeof value === "string") return value.length <= COLD_STRING_MAX_UNITS && !isBlobRef(value);
 	if (typeof value !== "object" || value === null) return true;
-	return jsonFits(value, COLD_JSON_MAX_BYTES);
+	try {
+		return jsonFits(value, COLD_JSON_MAX_BYTES);
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -290,6 +298,8 @@ function jsonFits(value: object, limit: number): boolean {
  * transcript line can nest millions of levels) raises no `RangeError`. Every node
  * adds at least one unit, so the walk reads at most `limit` nodes, a cycle
  * included; a value it accepts nests at most `limit` levels, so it serializes.
+ * Exported for the session manager's loaded-value interner, a separate change
+ * that bounds the values it shares with it.
  */
 export function jsonTextMayFit(value: object, limit: number, rejects?: (text: string) => boolean): boolean {
 	let lowerBound = 0;

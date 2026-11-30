@@ -233,6 +233,22 @@ describe("EntryPatchReplay", () => {
 		replay.add([reread]);
 		expect(contentOf(reread)).toBe("elided");
 	});
+
+	// A guest that reads an overlapping window again meets a deep entry a second time; comparing the two lines
+	// with `JSON.stringify` overflowed the stack, so the window's read failed.
+	it("reads again an entry nested deeper than JSON.stringify recurses, applying the records it applied before", () => {
+		const deep = (): unknown => {
+			let value: unknown = "leaf";
+			for (let level = 0; level < 200_000; level++) value = [value];
+			return value;
+		};
+		const replay = new EntryPatchReplay<Entry>();
+		replay.add([{ type: "message", id: "u1", message: { role: "user", content: deep() } }]);
+		replay.add([record("p1", "u1", "elided")]);
+		const reread: Entry = { type: "message", id: "u1", message: { role: "user", content: deep() } };
+		replay.add([reread]);
+		expect(contentOf(reread)).toBe("elided");
+	});
 });
 
 /**

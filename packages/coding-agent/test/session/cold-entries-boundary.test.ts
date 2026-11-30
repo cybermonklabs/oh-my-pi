@@ -291,6 +291,25 @@ describe("what the cut leaves whole", () => {
 		expect(behindRemote.filter(id => isColdEntry(entryOf(manager, id)))).toEqual([]);
 	});
 
+	// A switch resets the cut's model; one that fails rolls back to the snapshot, and the post-turn prune pass's
+	// recool that runs before the next rebuild would move the restored context's older messages to the store.
+	it("keeps whole the entries a model's context holds when a recool follows a rolled-back switch", async () => {
+		using dir = TempDir.createSync("@omp-cold-boundary-");
+		using other = TempDir.createSync("@omp-cold-boundary-other-");
+		const manager = await open(await writeSession(dir.path(), remoteCompactedSession()));
+		cleanups.push(() => manager.close());
+		const behindRemote = ["u1", "c1", "a1", "u2"];
+		expect(coldMessages(manager.buildSessionContext({ model: claude }).messages)).toEqual([]);
+		const snapshot = manager.captureState();
+
+		await manager.setSessionFile(await writeSession(other.path(), [message("v0", null, user("another session"))]));
+		manager.restoreState(snapshot);
+		manager.recoolEntries();
+
+		expect(behindRemote.filter(id => isColdEntry(entryOf(manager, id)))).toEqual([]);
+		expect(coldMessages(manager.buildSessionContext({ model: claude }).messages)).toEqual([]);
+	});
+
 	// After a switch to another provider whose first rebuild hit a transient read failure, every
 	// later request would read the older messages of the new model's context back from the store.
 	it("makes the new model's entries whole at the next build after a build that failed to read one", async () => {

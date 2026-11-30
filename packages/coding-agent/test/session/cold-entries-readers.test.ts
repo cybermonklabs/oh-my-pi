@@ -14,7 +14,7 @@ import {
 	SESSION_EXIT_CUSTOM_TYPE,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -310,6 +310,90 @@ describe("readers of the recent turns read no older body", () => {
 		await persisted.close();
 		if (!persistedA1) throw new Error("persisted a1 missing");
 		expect(text(persistedA1)).toBe(text(a1));
+	});
+
+	// If this regresses, one `shake("thinking")` makes every older entry it rewrites whole again, with its images
+	// read back, and nothing returns it to the store until the cut next moves.
+	it("strips thinking from an entry before the cut, and empties an interrupted-thinking note there, both back in the store", async () => {
+		using dir = TempDir.createSync("@omp-cold-readers-");
+		const file = await writeEntries(dir.path(), [
+			{
+				type: "message",
+				id: "u1",
+				parentId: null,
+				timestamp: TIMESTAMP,
+				message: { role: "user", content: `u1 ${BODY}`, timestamp: 1 },
+			},
+			{
+				type: "message",
+				id: "a1",
+				parentId: "u1",
+				timestamp: TIMESTAMP,
+				message: assistant(
+					[
+						{ type: "thinking", thinking: `reasoning ${BODY}` },
+						{ type: "text", text: `a1 ${BODY}` },
+					],
+					"stop",
+				),
+			},
+			{
+				type: "custom_message",
+				id: "n1",
+				parentId: "a1",
+				timestamp: TIMESTAMP,
+				customType: INTERRUPTED_THINKING_MESSAGE_TYPE,
+				content: `n1 ${BODY}`,
+				details: { reasoning: `n1 details ${BODY}` },
+				display: false,
+			},
+			{
+				type: "message",
+				id: "u2",
+				parentId: "n1",
+				timestamp: TIMESTAMP,
+				message: { role: "user", content: "kept", timestamp: 3 },
+			},
+			{
+				type: "compaction",
+				id: "c1",
+				parentId: "u2",
+				timestamp: TIMESTAMP,
+				summary: `c1 ${BODY}`,
+				firstKeptEntryId: "u2",
+				tokensBefore: 1000,
+			},
+		]);
+		const sessionManager = await open(file, true);
+		const a1 = sessionManager.getEntry("a1");
+		const n1 = sessionManager.getEntry("n1");
+		if (a1?.type !== "message" || n1?.type !== "custom_message") throw new Error("a1 or n1 missing");
+		expect([isColdEntry(a1), isColdEntry(n1)]).toEqual([true, true]);
+		const session = await startSession(sessionManager, dir.path());
+		// Built for the session's model before, as by the turns after a resume, so the cut is settled and the
+		// rebuild after the pass moves no entry.
+		session.buildDisplaySessionContext();
+		const coldBefore = sessionManager.coldStoreStats().coldEntries;
+
+		const result = await session.shake("thinking");
+
+		expect(result).toMatchObject({ thinkingBlocksDropped: 1, interruptedThinkingNotesDropped: 1 });
+		expect([isColdEntry(a1), isColdEntry(n1)]).toEqual([true, true]);
+		expect(sessionManager.coldStoreStats().coldEntries).toBe(coldBefore);
+		const blockTypes = (entry: typeof a1) =>
+			entry.message.role === "assistant" ? entry.message.content.map(block => block.type) : [];
+		expect(blockTypes(a1)).toEqual(["text"]);
+		expect([n1.content, n1.excludeFromContext]).toEqual(["", true]);
+		await sessionManager.flush();
+		const persisted = await open(file, false);
+		const persistedA1 = persisted.getEntry("a1");
+		const persistedN1 = persisted.getEntry("n1");
+		await persisted.close();
+		if (persistedA1?.type !== "message" || persistedN1?.type !== "custom_message") {
+			throw new Error("persisted a1 or n1 missing");
+		}
+		expect(blockTypes(persistedA1)).toEqual(["text"]);
+		expect(persistedN1.content).toBe("");
 	});
 
 	/**

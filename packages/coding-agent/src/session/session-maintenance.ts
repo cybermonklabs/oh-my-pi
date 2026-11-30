@@ -1208,11 +1208,14 @@ export class SessionMaintenance {
 						message.stopReason === "aborted"
 							? this.#tokenizer.countMessages(convertToLlm([message], model), countOptions)
 							: this.#tokenizer.countMessage(message, countOptions);
-					message.content = message.content.filter(
-						block => block.type !== "thinking" && block.type !== "redactedThinking",
-					);
-					invalidateMessageCache(message);
-					saved = Math.max(0, before - this.#tokenizer.countMessage(message, countOptions));
+					// A cold body is made whole for the write and goes back to the store with it.
+					saved = this.#host.sessionManager.updateEntryBody(entry.id, () => {
+						message.content = message.content.filter(
+							block => block.type !== "thinking" && block.type !== "redactedThinking",
+						);
+						invalidateMessageCache(message);
+						return Math.max(0, before - this.#tokenizer.countMessage(message, countOptions));
+					});
 					removed += dropped;
 				} else {
 					const note =
@@ -1227,9 +1230,11 @@ export class SessionMaintenance {
 					saved = projected ? this.#tokenizer.countMessages(convertToLlm([projected], model), countOptions) : 0;
 					// Keep the ID for forks and compaction cutoffs, and the marker
 					// for its aborted assistant; never emit the emptied note itself.
-					note.content = "";
-					note.excludeFromContext = true;
-					if ("role" in note) invalidateMessageCache(note);
+					this.#host.sessionManager.updateEntryBody(entry.id, () => {
+						note.content = "";
+						note.excludeFromContext = true;
+						if ("role" in note) invalidateMessageCache(note);
+					});
 					notesDropped++;
 				}
 				tokensFreed += saved;

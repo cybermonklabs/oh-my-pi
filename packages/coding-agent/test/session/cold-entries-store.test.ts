@@ -373,6 +373,38 @@ describe("cold entry store", () => {
 		expect(manager.coldStoreStats().coldEntries).toBe(4);
 	});
 
+	// If this regresses, a tool result whose details keep a library object with a throwing getter (such as
+	// a search client's result object) makes the context rebuild after a compaction throw.
+	it("keeps whole an entry whose value has a getter that throws, and moves the others to the store", async () => {
+		using dir = TempDir.createSync("@omp-cold-entries-");
+		const manager = await open(await writeSession(dir.path()));
+		const details = { query: "q", items: [`hit ${BODY}`] };
+		Object.defineProperty(details, "data", {
+			enumerable: true,
+			get() {
+				throw new Error("data is only available on the client");
+			},
+		});
+		const r3 = manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-search",
+			toolName: "search",
+			content: [{ type: "text", text: `r3 ${BODY}` }],
+			details,
+			isError: false,
+			timestamp: 4,
+		});
+		const a3 = manager.appendMessage(assistant(`a3 ${BODY}`));
+		manager.appendCompaction(`c2 ${BODY}`, undefined, a3, 2000);
+
+		expect(manager.buildSessionContext().messages.map(message => message.role)).toEqual([
+			"compactionSummary",
+			"assistant",
+		]);
+		expect(isColdEntry(entry(manager, r3))).toBe(false);
+		expect(manager.coldStoreStats().coldEntries).toBe(5);
+	});
+
 	it("returns frozen values from a cold body, so a nested write fails loudly", async () => {
 		using dir = TempDir.createSync("@omp-cold-entries-");
 		const manager = await open(await writeSession(dir.path()));

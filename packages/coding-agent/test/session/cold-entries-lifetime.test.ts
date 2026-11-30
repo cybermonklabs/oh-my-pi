@@ -467,6 +467,18 @@ describe("older bodies stay out of memory and the store is released", () => {
 		expect(manager.coldStoreStats().storeBytes).toBeLessThanOrEqual(2 * afterOne);
 	});
 
+	// A parked manager must pin nothing: one released without a completed close() would keep the store's
+	// descriptor, its blocks and its record cache for the life of the process.
+	it("lets go of the store when a manager releases its retained entries without a close", async () => {
+		using dir = TempDir.createSync("@omp-cold-lifetime-");
+		const manager = await open(await writeSession(dir.path(), compactedTwice()));
+		expect(manager.coldStoreStats().storeBytes).toBeGreaterThan(0);
+
+		manager.releaseRetainedEntries();
+
+		expect(manager.coldStoreStats()).toMatchObject({ coldEntries: 0, storeBytes: 0, compressedBytes: 0 });
+	});
+
 	// A session that never compacted has nothing before a cut; its resume needs no store.
 	it.skipIf(!HAS_PROC_FD)(
 		"writes nothing under os.tmpdir() when it resumes a session with no compaction",

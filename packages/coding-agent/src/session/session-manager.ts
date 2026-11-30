@@ -2991,6 +2991,11 @@ export class SessionManager {
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
 		// The snapshot's cold entries live in its store: hold it while this manager holds them (a clone, a rollback).
 		this.#adoptColdStore(snapshot.coldStore);
+		// A rollback leaves the agent's context the one built for this model (a
+		// switch restores it, a move keeps it), so the cut `#applyEntries` marked
+		// stale, recomputed at the next build or recool, keeps whole what that
+		// context holds.
+		this.#coldCutModel = snapshot.coldCutModel;
 		this.#additionalDirectories = snapshot.header.additionalDirectories ?? [];
 		this.#sessionName = snapshot.sessionName;
 
@@ -4004,6 +4009,8 @@ export class SessionManager {
 		this.seal();
 		this.#entries = [];
 		this.#index.clear();
+		// A clone or a snapshot taken for a rollback can still read the store; it closes once collected.
+		this.#resetColdCut(undefined, false);
 		this.#unsavedWaitingEntry = undefined;
 		this.#landedRewrite = undefined;
 		this.#closeWriterEventually();
