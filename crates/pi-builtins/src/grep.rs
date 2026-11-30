@@ -1074,10 +1074,12 @@ impl PatternReading {
 	}
 
 	/// [`Self::finish`] for a pattern that [`Backrefs`] runs, whose automaton
-	/// folds case itself and reads the classes and the bytes of a bracket
-	/// expression itself: a byte locale only takes the bytes outside ASCII
-	/// out of a negated bracket expression, and reads each bracket expression
-	/// that holds a range with a byte as an end ([`holds_byte_range`]).
+	/// reads the classes and the bytes of a bracket expression itself: a byte
+	/// locale only takes the bytes outside ASCII out of a negated bracket
+	/// expression, and reads each bracket expression that holds a range with a
+	/// byte as an end ([`holds_byte_range`]); under `-i` it reads every letter
+	/// and bracket expression, and the automaton folds no case there
+	/// ([`Backrefs::new`]).
 	fn finish_for_backrefs(&self, pattern: String) -> String {
 		self.write(pattern, false)
 	}
@@ -1116,14 +1118,15 @@ impl PatternReading {
 			let _ = ast::print::Printer::new().print(&tree, &mut written);
 			return written;
 		}
+		let capacity = pattern.len() * 2;
 		let through = |text: &str, read: &dyn Fn(&mut Ast)| match ast::parse::Parser::new().parse(text) {
 			Ok(mut tree) => {
 				read(&mut tree);
-				let mut written = String::with_capacity(pattern.len() * 2);
+				let mut written = String::with_capacity(capacity);
 				let _ = ast::print::Printer::new().print(&tree, &mut written);
-				written
+				Some(written)
 			},
-			Err(_) => pattern.clone(),
+			Err(_) => None,
 		};
 		let pattern = match &self.bytes {
 			Some(ByteReading::Locale(locale)) => {
@@ -1139,20 +1142,20 @@ impl PatternReading {
 						terminator: self.terminator,
 					};
 					let marked = mark_backward_ranges(&pattern);
-					let written = through(marked.as_deref().unwrap_or(&pattern), &|tree| {
-						reader.read(tree);
-						if !by_locale && self.ignore_case {
-							byte_cases_of(&locale.upper, tree);
-						}
-					});
-					// A range left unread stays as the `regex` crate refuses it.
-					if written.chars().any(is_backward_mark) { pattern } else { written }
+					match through(marked.as_deref().unwrap_or(&pattern), &|tree| reader.read(tree)) {
+						// A range left unread stays as the `regex` crate refuses it.
+						Some(written) if !written.chars().any(is_backward_mark) => written,
+						// A pattern the syntax tree cannot hold is left to the
+						// automaton, which folds case itself there.
+						None if !by_locale && self.ignore_case => format!("(?i:{pattern})"),
+						_ => pattern,
+					}
 				} else {
 					pattern
 				}
 			},
 			Some(ByteReading::Cases(upper)) if self.ignore_case => {
-				through(&pattern, &|tree| byte_cases_of(upper, tree))
+				through(&pattern, &|tree| byte_cases_of(upper, tree)).unwrap_or(pattern)
 			},
 			_ => pattern,
 		};
@@ -1469,8 +1472,8 @@ struct ByteReader<'l> {
 	refused:     &'l std::cell::Cell<bool>,
 	/// Whether to read only the bracket expressions that hold a range with a
 	/// byte as an end ([`holds_byte_range`]), as a pattern with a
-	/// back-reference is read: its automaton folds case and reads the other
-	/// classes itself.
+	/// back-reference is read: its automaton reads the other classes itself.
+	/// Under `-i` every letter and bracket expression is read as well.
 	ranges_only: bool,
 	/// The byte that ends a line, which a line does not hold: the newline, or
 	/// the NUL under `-z`.
@@ -1502,8 +1505,13 @@ impl ByteReader<'_> {
 	fn read(&self, tree: &mut Ast) {
 		let span = *tree.span();
 		let set = match tree {
-			Ast::Literal(literal) if self.ignore_case && !self.ranges_only => self.case_set(literal.c),
-			Ast::ClassBracketed(class) if !self.ranges_only || holds_byte_range(class) => {
+			// A back-reference's NUL stays one ([`name_back_references`]).
+			Ast::Literal(literal) if self.ignore_case && literal.c != '\0' => {
+				self.case_set(literal.c)
+			},
+			Ast::ClassBracketed(class)
+				if !self.ranges_only || self.ignore_case || holds_byte_range(class) =>
+			{
 				self.bracket_set(class)
 			},
 			Ast::ClassPerl(perl) if !self.ranges_only => self.perl_set(perl),
@@ -2032,18 +2040,80 @@ struct RustMatcher {
 struct Edges {
 	/// Whether each byte is a word character of the locale.
 	word: Box<[bool; 256]>,
-	/// The patterns with a byte that is no word character of the locale, or
-	/// the edge of a line, on either side: one search selects the lines with a
-	/// word of the locale, as many lines at a time as the `regex` crate's own
-	/// do. The match it finds is wider than the word, so it does not give
-	/// the spans.
-	line: RegexMatcher,
+	/// One search that selects the lines with a word of the locale, as many
+	/// lines at a time as the `regex` crate's own do.
+	line: EdgeLines,
+}
+
+/// The patterns with a byte that is no word character of the locale, or the
+/// edge of a line, on either side. The match it finds is wider than the word,
+/// so it does not give the spans.
+#[derive(Clone)]
+enum EdgeLines {
+	/// Lines that end in a newline: the `regex` crate's matcher.
+	Newline(RegexMatcher),
+	/// Records that end in NUL (`-z`), where the newline is an ordinary byte
+	/// and `^` and `$` are the ends of a record: an automaton built from the
+	/// syntax of the patterns, with the NUL for the terminator of `(?m:^)` and
+	/// `(?m:$)`.
+	Nul(meta::Regex),
 }
 
 impl Edges {
 	/// `None` where the regex does not build, where the search reads the
 	/// edges through [`ByteWords`].
-	fn new<P: AsRef<str>>(patterns: &[P], word: &[bool; 256]) -> Option<Self> {
+	fn new<P: AsRef<str>>(patterns: &[P], word: &[bool; 256], null_data: bool) -> Option<Self> {
+		let alternation = patterns
+			.iter()
+			.map(|pattern| format!("(?:{})", pattern.as_ref()))
+			.collect::<Vec<_>>()
+			.join("|");
+		let line = if null_data {
+			EdgeLines::nul(&alternation, word)?
+		} else {
+			EdgeLines::newline(&alternation, word)?
+		};
+		Some(Self { word: Box::new(*word), line })
+	}
+
+	fn find_candidate_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, BackrefLimit> {
+		Ok(match &self.line {
+			EdgeLines::Newline(regex) => regex.find_candidate_line(haystack)?,
+			EdgeLines::Nul(regex) => regex
+				.search_half(&regex_automata::Input::new(haystack))
+				.map(|found| LineMatchKind::Confirmed(found.offset())),
+		})
+	}
+
+	/// The end of a match in `haystack`, read from its start.
+	fn shortest_match(&self, haystack: &[u8]) -> Result<Option<usize>, BackrefLimit> {
+		Ok(match &self.line {
+			EdgeLines::Newline(regex) => regex.shortest_match_at(haystack, 0)?,
+			EdgeLines::Nul(regex) => {
+				regex.search_half(&regex_automata::Input::new(haystack)).map(|found| found.offset())
+			},
+		})
+	}
+
+	fn non_matching_bytes(&self) -> Option<&ByteSet> {
+		match &self.line {
+			EdgeLines::Newline(regex) => regex.non_matching_bytes(),
+			EdgeLines::Nul(_) => None,
+		}
+	}
+
+	fn line_terminator(&self) -> Option<LineTerminator> {
+		match &self.line {
+			EdgeLines::Newline(regex) => regex.line_terminator(),
+			EdgeLines::Nul(_) => Some(LineTerminator::byte(b'\0')),
+		}
+	}
+}
+
+impl EdgeLines {
+	/// The `alternation` of the patterns between a byte that is no word
+	/// character, or the edge of a line, on either side.
+	fn newline(alternation: &str, word: &[bool; 256]) -> Option<Self> {
 		use std::fmt::Write as _;
 
 		let mut class = String::from("[^");
@@ -2063,19 +2133,80 @@ impl Edges {
 			byte += 1;
 		}
 		class.push(']');
-		let alternation = patterns
-			.iter()
-			.map(|pattern| format!("(?:{})", pattern.as_ref()))
-			.collect::<Vec<_>>()
-			.join("|");
 		let line = RegexMatcherBuilder::new()
 			.unicode(false)
 			.multi_line(true)
 			.line_terminator(Some(b'\n'))
 			.build(&format!("(?:^|{class})(?:{alternation})(?:{class}|$)"))
 			.ok()?;
-		Some(Self { word: Box::new(*word), line })
+		Some(Self::Newline(line))
 	}
+
+	/// The same for records that end in NUL. The patterns are read as
+	/// `ByteWords` read them, with no NUL in any class so that no match
+	/// crosses a record; one that holds an anchor or a word assertion is left
+	/// to `ByteWords`, which reads `^` and `$` at the newlines of a record.
+	fn nul(alternation: &str, word: &[bool; 256]) -> Option<Self> {
+		let config = syntax::Config::new().utf8(false).unicode(false);
+		let patterns = syntax::parse_with(alternation, &config).ok()?;
+		if !patterns.properties().look_set().is_empty() {
+			return None;
+		}
+		let patterns = without_byte(&patterns, b'\0')?;
+		let neighbor = Hir::class(hir::Class::Bytes(hir::ClassBytes::new(
+			(1..=u8::MAX)
+				.filter(|&byte| !word[usize::from(byte)])
+				.map(|byte| hir::ClassBytesRange::new(byte, byte)),
+		)));
+		let hir = Hir::concat(vec![
+			Hir::alternation(vec![Hir::look(hir::Look::StartLF), neighbor.clone()]),
+			patterns,
+			Hir::alternation(vec![neighbor, Hir::look(hir::Look::EndLF)]),
+		]);
+		let regex = meta::Regex::builder()
+			.configure(
+				meta::Regex::config()
+					.utf8_empty(false)
+					.which_captures(thompson::WhichCaptures::Implicit)
+					.line_terminator(b'\0'),
+			)
+			.build_from_hir(&hir)
+			.ok()?;
+		Some(Self::Nul(regex))
+	}
+}
+
+/// `expr` with `byte` out of every class, so that no match of it holds the
+/// byte; `None` where a literal holds it.
+fn without_byte(expr: &Hir, byte: u8) -> Option<Hir> {
+	Some(match expr.kind() {
+		HirKind::Empty | HirKind::Look(_) => expr.clone(),
+		HirKind::Literal(literal) if literal.0.contains(&byte) => return None,
+		HirKind::Literal(_) => expr.clone(),
+		HirKind::Class(hir::Class::Bytes(class)) => {
+			let mut class = class.clone();
+			class.difference(&hir::ClassBytes::new([hir::ClassBytesRange::new(byte, byte)]));
+			Hir::class(hir::Class::Bytes(class))
+		},
+		HirKind::Class(hir::Class::Unicode(_)) => return None,
+		HirKind::Repetition(repetition) => Hir::repetition(hir::Repetition {
+			min:    repetition.min,
+			max:    repetition.max,
+			greedy: repetition.greedy,
+			sub:    Box::new(without_byte(&repetition.sub, byte)?),
+		}),
+		HirKind::Capture(capture) => Hir::capture(hir::Capture {
+			index: capture.index,
+			name:  capture.name.clone(),
+			sub:   Box::new(without_byte(&capture.sub, byte)?),
+		}),
+		HirKind::Concat(exprs) => Hir::concat(
+			exprs.iter().map(|expr| without_byte(expr, byte)).collect::<Option<Vec<_>>>()?,
+		),
+		HirKind::Alternation(exprs) => Hir::alternation(
+			exprs.iter().map(|expr| without_byte(expr, byte)).collect::<Option<Vec<_>>>()?,
+		),
+	})
 }
 
 impl RustMatcher {
@@ -2091,16 +2222,24 @@ impl RustMatcher {
 	/// [`Self::find_with`], and where the `regex` crate reads the word edges of
 	/// a byte locale (`edges`), the match it finds kept if the locale's word
 	/// characters make it a word as well, else the match [`ByteWords`] find,
-	/// which reads the locale's edges alone ([`Edges`]).
+	/// which reads the locale's edges alone ([`Edges`]). Once [`ByteWords`] has
+	/// read a match of a line (`by_words`) they read the rest of it, from the
+	/// end of that match, so that a line with many matches that only the
+	/// locale's table refuses is not searched twice for each.
 	fn find_checked(
 		&self,
 		words: Option<&ByteWords>,
 		haystack: &[u8],
 		at: usize,
+		by_words: &mut bool,
 	) -> Result<Option<grep_matcher::Match>, BackrefLimit> {
+		if *by_words {
+			return self.find_with(self.words.as_ref(), haystack, at);
+		}
 		let found = self.find_with(words, haystack, at)?;
 		match (found, &self.edges) {
 			(Some(found), Some(edges)) if !is_word_in(&edges.word, haystack, found) => {
+				*by_words = true;
 				self.find_with(self.words.as_ref(), haystack, at)
 			},
 			_ => Ok(found),
@@ -2108,16 +2247,11 @@ impl RustMatcher {
 	}
 
 	/// The `regex` crate's matcher where it reads every line, so that the
-	/// searcher may hand it many lines at a time: with a byte locale's word
-	/// edges, the one that reads them ([`Edges::line`]).
+	/// searcher may hand it many lines at a time.
 	fn regex_alone(&self) -> Option<&RegexMatcher> {
-		if self.backrefs.is_some() {
-			return None;
-		}
-		match &self.edges {
-			Some(edges) => Some(&edges.line),
-			None => self.regex.as_ref().filter(|_| self.words.is_none()),
-		}
+		self.regex
+			.as_ref()
+			.filter(|_| self.words.is_none() && self.edges.is_none() && self.backrefs.is_none())
 	}
 
 	/// The leftmost match at or after `at`: of the patterns that hold no
@@ -2172,7 +2306,7 @@ impl Matcher for RustMatcher {
 		haystack: &[u8],
 		at: usize,
 	) -> Result<Option<grep_matcher::Match>, BackrefLimit> {
-		self.find_checked(self.words_for(haystack), haystack, at)
+		self.find_checked(self.words_for(haystack), haystack, at, &mut false)
 	}
 
 	fn new_captures(&self) -> Result<NoCaptures, BackrefLimit> {
@@ -2187,7 +2321,7 @@ impl Matcher for RustMatcher {
 		// `find_at` finds.
 		if let Some(edges) = &self.edges {
 			return Ok(if at == 0 {
-				edges.line.shortest_match_at(haystack, 0)?
+				edges.shortest_match(haystack)?
 			} else {
 				self.find_at(haystack, at)?.map(|found| found.end())
 			});
@@ -2223,9 +2357,9 @@ impl Matcher for RustMatcher {
 		}
 		// The steps of `Matcher::try_find_iter_at`: past an empty match by
 		// one byte, and no empty match right after a match.
-		let (mut at, mut last_end) = (at, None);
+		let (mut at, mut last_end, mut by_words) = (at, None, false);
 		while at <= haystack.len() {
-			let Some(found) = self.find_checked(words, haystack, at)? else {
+			let Some(found) = self.find_checked(words, haystack, at, &mut by_words)? else {
 				break;
 			};
 			if found.is_empty() {
@@ -2252,7 +2386,10 @@ impl Matcher for RustMatcher {
 	// terminator, and `find_candidate_line` reads each line `Backrefs` may
 	// match on its own.
 	fn non_matching_bytes(&self) -> Option<&ByteSet> {
-		self.regex_alone().and_then(|regex| regex.non_matching_bytes())
+		match &self.edges {
+			Some(edges) => edges.non_matching_bytes(),
+			None => self.regex_alone().and_then(|regex| regex.non_matching_bytes()),
+		}
 	}
 
 	fn line_terminator(&self) -> Option<LineTerminator> {
@@ -2260,8 +2397,10 @@ impl Matcher for RustMatcher {
 			return None;
 		}
 		if self.backrefs.is_none() {
-			let regex = self.edges.as_ref().map(|edges| &edges.line).or(self.regex.as_ref());
-			return regex.and_then(|regex| regex.line_terminator());
+			if let Some(edges) = &self.edges {
+				return edges.line_terminator();
+			}
+			return self.regex.as_ref().and_then(|regex| regex.line_terminator());
 		}
 		let terminator = LineTerminator::byte(self.terminator);
 		let reads_terminator = |regex: &RegexMatcher| {
@@ -2272,6 +2411,9 @@ impl Matcher for RustMatcher {
 	}
 
 	fn find_candidate_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, BackrefLimit> {
+		if let Some(edges) = &self.edges {
+			return edges.find_candidate_line(haystack);
+		}
 		if let Some(regex) = self.regex_alone() {
 			return Ok(regex.find_candidate_line(haystack)?);
 		}
@@ -2783,10 +2925,14 @@ impl Backrefs {
 			.collect();
 		let nfa = thompson::Compiler::new()
 			// In a UTF-8 locale the patterns hold GNU's case counterparts,
-			// which the automaton's own case folding would widen.
+			// which the automaton's own case folding would widen, and so do
+			// those of a byte locale read through its C library.
 			.syntax(
 				syntax::Config::new()
-					.case_insensitive(ignore_case && !utf8)
+					.case_insensitive(
+						ignore_case
+							&& !utf8 && !matches!(reading.bytes, Some(ByteReading::Locale(_))),
+					)
 					.unicode(utf8)
 					.utf8(false),
 			)
@@ -3298,19 +3444,17 @@ fn rust_matcher<P: AsRef<str>>(
 	// With `-w` as the only word edge of a byte locale's patterns the `regex`
 	// crate's search finds the match, read for ASCII's word characters, which
 	// the locale's hold as well; the lines are chosen by [`Edges::line`], which
-	// reads the locale's own. Under `-z` a line ends in NUL, which the regex
-	// reads no anchor at, so there the edges are read through `ByteWords`.
+	// reads the locale's own.
 	let edges = match &reading.bytes {
 		Some(ByteReading::Locale(locale))
 			if words.is_some()
 				&& backrefs.is_none()
 				&& cli.word
 				&& !cli.line_regexp
-				&& !cli.null_data
 				&& !compiled.iter().any(|pattern| holds_word_assertion(pattern.as_ref()))
 				&& holds_ascii_words(&locale.word) =>
 		{
-			Edges::new(compiled, &locale.word)
+			Edges::new(compiled, &locale.word, cli.null_data)
 		},
 		_ => None,
 	};
@@ -3492,12 +3636,13 @@ fn build_matcher(
 	// a UTF-8 locale is still refused, as GNU refuses it.
 	let as_written = |c: char| !codepoint && !c.is_ascii() && reading.byte(c).is_none();
 	// What GNU grep refuses in the brackets of a pattern (`-E` where `extended`).
-	// A byte locale read through its C library refuses a range under `-i` where
-	// the library does, which folds the ends by the locale's own table (`i`
-	// folds to `0xDD` in tr_TR.ISO-8859-9, not to `I`): [`ByteReader`] asks it
-	// of each bracket expression it reads, and for a pattern with a
-	// back-reference, of which it reads only the brackets with a byte end, the
-	// check asks it of the whole pattern.
+	// A byte locale read through its C library refuses a range where the
+	// library does, which orders it by the locale's collation and, under `-i`,
+	// folds the ends by the locale's own table (`i` folds to `0xDD` in
+	// tr_TR.ISO-8859-9, not to `I`): [`ByteReader`] asks it of each bracket
+	// expression it reads, and for a pattern with a back-reference, of which
+	// it reads only the brackets with a byte end, the check asks it of the
+	// whole pattern.
 	let library = match &reading.bytes {
 		Some(ByteReading::Locale(locale)) => Some(locale),
 		_ => None,
@@ -3505,10 +3650,10 @@ fn build_matcher(
 	let check_ranges = |text: &str, extended: bool| -> Result<(), bre::BreError> {
 		bre::check_brackets(text, ignore_case && library.is_none(), as_written)?;
 		match library {
-			Some(locale) if ignore_case && has_backreference(text) => {
+			Some(locale) if has_backreference(text) => {
 				let bytes: Vec<u8> =
 					text.chars().filter_map(|c| u8::try_from(u32::from(c)).ok()).collect();
-				if locale.refuses_range(&bytes, extended, true) {
+				if locale.refuses_range(&bytes, extended, ignore_case) {
 					return Err(bre::BreError::InvalidRangeEnd);
 				}
 				Ok(())
@@ -7501,6 +7646,47 @@ mod tests {
 		differ
 	}
 
+	/// [`differing_rows`] for the whole output of a row, in the C locale as well:
+	/// names the rows whose output differs from the row's.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	async fn differing_outputs(rows: &[(&str, &str, &[u8], &[u8], &[u8])]) -> Vec<String> {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let locpath = std::env::var("LOCPATH").ok();
+		let mut differ = Vec::new();
+		for locale in ["C", "de_DE.ISO-8859-1", "tr_TR.ISO-8859-9"] {
+			let mut vars = vec![("LC_ALL", locale)];
+			if let Some(locpath) = &locpath {
+				vars.push(("LOCPATH", locpath.as_str()));
+			}
+			if locale != "C" {
+				let (mut probe, _) = Host::for_test_async("grep", "", "/");
+				for (key, value) in &vars {
+					probe.set_test_var(key, value);
+				}
+				let set = matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set);
+				if !set || (locale.starts_with("tr_") && !crate::locale::ctype_is_turkic(&probe)) {
+					eprintln!("skipping: the {locale} locale is not installed, or has no Turkish case rules here");
+					continue;
+				}
+			}
+			for (_, flags, pattern, input, expected) in rows.iter().filter(|row| row.0 == locale) {
+				let argv = [OsStr::new("grep"), OsStr::new(flags), OsStr::from_bytes(pattern)];
+				let (code, out, _) = crate::host::run_extra_bytes(&argv, input, Path::new("/"), &vars).await;
+				if (code, out.as_slice()) != (i32::from(expected.is_empty()), *expected) {
+					differ.push(format!(
+						"LC_ALL={locale} grep {flags} {} on {}: expected {}, got {}",
+						pattern.escape_ascii(),
+						input.escape_ascii(),
+						expected.escape_ascii(),
+						out.escape_ascii()
+					));
+				}
+			}
+		}
+		differ
+	}
+
 	/// In a byte locale the classes of a bracket expression are those the
 	/// locale's C library gives each byte (`isupper_l`, `isalpha_l`, …), as GNU
 	/// grep 3.11 reads them: in de_DE.ISO-8859-1 `0xC0` (`À`) is in
@@ -7685,6 +7871,133 @@ mod tests {
 			(TR, "-Eiwc", b"fox|foX", b"fox\nfox_\n fox\n", 2),
 		];
 		let differ = differing_rows(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// A search of NUL-ended records (`-z`) picks them by the word characters of
+	/// the locale beside each match, as for lines, the newline being an ordinary
+	/// byte of a record: in de_DE.ISO-8859-1 `0xE4` (`ä`) is a letter and `0xF7`
+	/// (`÷`) is not, so `printf '\xe4fox\0fox\xf7\0fox' | grep -zwc fox` counts 2.
+	/// Each row is the count of GNU grep 3.11 in the locale, which runs where the
+	/// system loads it, and a test host takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_byte_locale_picks_the_records_of_z_by_its_word_characters() {
+		const DE: &str = "de_DE.ISO-8859-1";
+		const TR: &str = "tr_TR.ISO-8859-9";
+		let rows: [(&str, &str, &[u8], &[u8], u8); 44] = [
+			// Kept: the release before this fix counts as GNU grep does.
+			(DE, "-zEiwc", b"fox|foX", b"fox\0fox\0", 2),
+			(DE, "-zEiwc", b"fox|foX", b"\xe4fox\0fox\xf7\0fox", 2),
+			(DE, "-zEwc", b"fox|fo", b"fox\0fox\0", 2),
+			(DE, "-zEwc", b"fox|fo", b"\xe4fox\0fox\xf7\0fox", 2),
+			(DE, "-ziwc", b"fox", b"fox\0fox\0", 2),
+			(DE, "-ziwc", b"fox", b"\xe4fox\0fox\xf7\0fox", 2),
+			(DE, "-zvwc", b"fox", b"\xe4fox\0fox\xf7\0fox", 1),
+			(DE, "-zvwc", b"fox", b"fox\0\0fox", 1),
+			(DE, "-zwc", b"[a-z]*", b"fox\0fox\0", 2),
+			(DE, "-zwc", b"[a-z]*", b"\xe4fox\0fox\xf7\0fox", 3),
+			(DE, "-zwc", b"^fox", b"fox\0fox\0", 2),
+			(DE, "-zwc", b"^fox", b"\xe4fox\0fox\xf7\0fox", 2),
+			(DE, "-zwc", b"f.x", b"fox\0fox\0", 2),
+			(DE, "-zwc", b"f.x", b"\xe4fox\0fox\xf7\0fox", 2),
+			(DE, "-zwc", b"fo*", b"fox\0fox\0", 0),
+			(DE, "-zwc", b"fo*", b"\xe4fox\0fox\xf7\0fox", 0),
+			(DE, "-zwc", b"fox", b"fox\0fox\0", 2),
+			(DE, "-zwc", b"fox", b"\xe4fox\0fox\xf7\0fox", 2),
+			(DE, "-zwc", b"fox$", b"fox\0fox\0", 2),
+			(DE, "-zwc", b"fox$", b"\xe4fox\0fox\xf7\0fox", 1),
+			(DE, "-zwc", b"fox\\|x", b"fox\0fox\0", 2),
+			(DE, "-zwc", b"fox\\|x", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-zEiwc", b"fox|foX", b"fox\0fox\0", 2),
+			(TR, "-zEiwc", b"fox|foX", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-zEwc", b"fox|fo", b"fox\0fox\0", 2),
+			(TR, "-zEwc", b"fox|fo", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-ziwc", b"fox", b"fox\0fox\0", 2),
+			(TR, "-ziwc", b"fox", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-zvwc", b"fox", b"\xe4fox\0fox\xf7\0fox", 1),
+			(TR, "-zvwc", b"fox", b"fox\0\0fox", 1),
+			(TR, "-zwc", b"[a-z]*", b"fox\0fox\0", 2),
+			(TR, "-zwc", b"[a-z]*", b"\xe4fox\0fox\xf7\0fox", 3),
+			(TR, "-zwc", b"^fox", b"fox\0fox\0", 2),
+			(TR, "-zwc", b"^fox", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-zwc", b"f.x", b"fox\0fox\0", 2),
+			(TR, "-zwc", b"f.x", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-zwc", b"fo*", b"fox\0fox\0", 0),
+			(TR, "-zwc", b"fo*", b"\xe4fox\0fox\xf7\0fox", 0),
+			(TR, "-zwc", b"fox", b"fox\0fox\0", 2),
+			(TR, "-zwc", b"fox", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-zwc", b"fox$", b"fox\0fox\0", 2),
+			(TR, "-zwc", b"fox$", b"\xe4fox\0fox\xf7\0fox", 1),
+			(TR, "-zwc", b"fox\\|x", b"fox\0fox\0", 2),
+			(TR, "-zwc", b"fox\\|x", b"\xe4fox\0fox\xf7\0fox", 2),
+		];
+		let differ = differing_rows(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// A search of NUL-ended records (`-z`) gives each match to its own record, as
+	/// GNU grep 3.11 does: `printf 'fox\0fox\0' | grep -zwn fox` prints records 1
+	/// and 2, and in de_DE.ISO-8859-1, where `0xE4` (`ä`) is a letter and `0xF7`
+	/// (`÷`) is not, `printf '\xe4fox\0fox\xf7\0fox' | grep -zwn fox` prints
+	/// records 2 and 3. Each row is the output of GNU grep 3.11 in the locale,
+	/// which runs where the system loads it, and a test host takes the process's
+	/// `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_z_search_gives_the_records_gnu_does_in_a_byte_locale() {
+		const C: &str = "C";
+		const DE: &str = "de_DE.ISO-8859-1";
+		const TR: &str = "tr_TR.ISO-8859-9";
+		let rows: [(&str, &str, &[u8], &[u8], &[u8]); 45] = [
+			// Kept: the release before this fix counts as GNU grep does.
+			(DE, "-zwn", b"fox", b"fox\0fox\0", b"1:fox\02:fox\0"),
+			(DE, "-zwn", b"fox", b"\xe4fox\0fox\xf7\0fox", b"2:fox\xf7\03:fox\0"),
+			(DE, "-zwn", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"1:fox\03:\xdd fox\0"),
+			(DE, "-zwn", b"fox", b"\xe4fox\0\xe4fox\0fox", b"3:fox\0"),
+			(DE, "-zwn", b"fox", b"fox", b"1:fox\0"),
+			(DE, "-zwnb", b"fox", b"fox\0fox\0", b"1:0:fox\02:4:fox\0"),
+			(DE, "-zwnb", b"fox", b"\xe4fox\0fox\xf7\0fox", b"2:5:fox\xf7\03:10:fox\0"),
+			(DE, "-zwnb", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"1:0:fox\03:9:\xdd fox\0"),
+			(DE, "-zwnb", b"fox", b"\xe4fox\0\xe4fox\0fox", b"3:10:fox\0"),
+			(DE, "-zwnb", b"fox", b"fox", b"1:0:fox\0"),
+			(DE, "-zvwn", b"fox", b"fox\0fox\0", b""),
+			(DE, "-zvwn", b"fox", b"\xe4fox\0fox\xf7\0fox", b"1:\xe4fox\0"),
+			(DE, "-zvwn", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"2:fox\xe4\0"),
+			(DE, "-zvwn", b"fox", b"\xe4fox\0\xe4fox\0fox", b"1:\xe4fox\02:\xe4fox\0"),
+			(DE, "-zvwn", b"fox", b"fox", b""),
+			(TR, "-zwn", b"fox", b"fox\0fox\0", b"1:fox\02:fox\0"),
+			(TR, "-zwn", b"fox", b"\xe4fox\0fox\xf7\0fox", b"2:fox\xf7\03:fox\0"),
+			(TR, "-zwn", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"1:fox\03:\xdd fox\0"),
+			(TR, "-zwn", b"fox", b"\xe4fox\0\xe4fox\0fox", b"3:fox\0"),
+			(TR, "-zwn", b"fox", b"fox", b"1:fox\0"),
+			(TR, "-zwnb", b"fox", b"fox\0fox\0", b"1:0:fox\02:4:fox\0"),
+			(TR, "-zwnb", b"fox", b"\xe4fox\0fox\xf7\0fox", b"2:5:fox\xf7\03:10:fox\0"),
+			(TR, "-zwnb", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"1:0:fox\03:9:\xdd fox\0"),
+			(TR, "-zwnb", b"fox", b"\xe4fox\0\xe4fox\0fox", b"3:10:fox\0"),
+			(TR, "-zwnb", b"fox", b"fox", b"1:0:fox\0"),
+			(TR, "-zvwn", b"fox", b"fox\0fox\0", b""),
+			(TR, "-zvwn", b"fox", b"\xe4fox\0fox\xf7\0fox", b"1:\xe4fox\0"),
+			(TR, "-zvwn", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"2:fox\xe4\0"),
+			(TR, "-zvwn", b"fox", b"\xe4fox\0\xe4fox\0fox", b"1:\xe4fox\02:\xe4fox\0"),
+			(TR, "-zvwn", b"fox", b"fox", b""),
+			(C, "-zwn", b"fox", b"fox\0fox\0", b"1:fox\02:fox\0"),
+			(C, "-zwn", b"fox", b"\xe4fox\0fox\xf7\0fox", b"1:\xe4fox\02:fox\xf7\03:fox\0"),
+			(C, "-zwn", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"1:fox\02:fox\xe4\03:\xdd fox\0"),
+			(C, "-zwn", b"fox", b"\xe4fox\0\xe4fox\0fox", b"1:\xe4fox\02:\xe4fox\03:fox\0"),
+			(C, "-zwn", b"fox", b"fox", b"1:fox\0"),
+			(C, "-zwnb", b"fox", b"fox\0fox\0", b"1:0:fox\02:4:fox\0"),
+			(C, "-zwnb", b"fox", b"\xe4fox\0fox\xf7\0fox", b"1:0:\xe4fox\02:5:fox\xf7\03:10:fox\0"),
+			(C, "-zwnb", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"1:0:fox\02:4:fox\xe4\03:9:\xdd fox\0"),
+			(C, "-zwnb", b"fox", b"\xe4fox\0\xe4fox\0fox", b"1:0:\xe4fox\02:5:\xe4fox\03:10:fox\0"),
+			(C, "-zwnb", b"fox", b"fox", b"1:0:fox\0"),
+			(C, "-zvwn", b"fox", b"fox\0fox\0", b""),
+			(C, "-zvwn", b"fox", b"\xe4fox\0fox\xf7\0fox", b""),
+			(C, "-zvwn", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b""),
+			(C, "-zvwn", b"fox", b"\xe4fox\0\xe4fox\0fox", b""),
+			(C, "-zvwn", b"fox", b"fox", b""),
+		];
+		let differ = differing_outputs(&rows).await;
 		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
 	}
 
@@ -7956,14 +8269,19 @@ mod tests {
 	/// one was read by the values of its bytes, and `i` and `I` matched each
 	/// other. Under `-z` such a bracket expression holds the newline: `printf
 	/// '\n\n\0' | grep -zc '\([^\xe4-z]\)\\1'` counts 1. Regressed: it counted
-	/// 0. Each row is the count of GNU grep 3.11 in the locale, which runs where
-	/// the system loads it, and a test host takes the process's `LOCPATH`.
+	/// 0. A range that is backwards in the locale's collation though forwards by
+	/// value is refused with the whole pattern, as the C library refuses it, with
+	/// or without `-i`: `printf 'ii\n' | grep -c '\([Z-a]\)\1'` exits 2 in
+	/// de_DE.ISO-8859-1 (`REFUSED`). Regressed: only `-i` asked the library, and
+	/// it counted 0 where GNU grep exits 2. Each row is the count of GNU grep
+	/// 3.11 in the locale, which runs where the system loads it, and a test host
+	/// takes the process's `LOCPATH`.
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_byte_locale_reads_a_range_in_a_back_reference_pattern_by_its_collation() {
 		const DE: &str = "de_DE.ISO-8859-1";
 		const TR: &str = "tr_TR.ISO-8859-9";
-		let rows: [(&str, &str, &[u8], &[u8], u8); 60] = [
+		let rows: [(&str, &str, &[u8], &[u8], u8); 93] = [
 			(DE, "-Ec", b"([\xb1-z])x\\1", b"a\xe4a\n", 0),
 			(DE, "-Eic", b"([\xb1-z])x\\1", b"a\xe4a\n", 0),
 			(DE, "-Ec", b"([\xe4-z])\\1", b"a\xe4a\n", 0),
@@ -8020,11 +8338,131 @@ mod tests {
 			(TR, "-zEc", b"([^\xe4-z])\\1", b"\n\n\0", 1),
 			(DE, "-ac", b"\\([^\xe4-z]\\)\\1", b"\0\0\n", 1),
 			(TR, "-ac", b"\\([^\xe4-z]\\)\\1", b"\0\0\n", 1),
+			(DE, "-c", b"\\([Z-a]\\)\\1", b"ii\n", REFUSED),
+			(DE, "-c", b"\\([Y-b]\\)\\1", b"ii\n", REFUSED),
+			(DE, "-c", b"\\([Z-a]\\)\\1", b"ZZ\n", REFUSED),
+			(DE, "-Ec", b"([A-a])\\1", b"aa\n", REFUSED),
+			(DE, "-Ec", b"([Y-b])\\1", b"aa\n", REFUSED),
+			(DE, "-c", b"\\([A-a]\\)\\1", b"aa\n", REFUSED),
+			(DE, "-Ec", b"([Z-z])\\1", b"ii\n", REFUSED),
+			(DE, "-c", b"\\([Z-z]\\)\\1", b"\xe4\xe4\n", REFUSED),
+			(DE, "-c", b"\\([B-a]\\)\\1", b"\xe4\xe4\n", REFUSED),
+			(DE, "-Ec", b"([B-a])\\1", b"ii\n", REFUSED),
+			(DE, "-Ec", b"([Z-a])\\1", b"ii\n", REFUSED),
+			(TR, "-c", b"\\([Z-a]\\)\\1", b"zz\n", REFUSED),
+			(TR, "-c", b"\\([B-a]\\)\\1", b"ZZ\n", REFUSED),
+			(TR, "-Ec", b"([Z-z])\\1", b"AA\n", REFUSED),
+			(TR, "-c", b"\\([Z-z]\\)\\1", b"AA\n", REFUSED),
+			(TR, "-c", b"\\([Y-b]\\)\\1", b"aa\n", REFUSED),
+			(TR, "-Ec", b"([A-a])\\1", b"AA\n", REFUSED),
+			(TR, "-c", b"\\([A-a]\\)\\1", b"AA\n", REFUSED),
+			(TR, "-Ec", b"([Y-b])\\1", b"aa\n", REFUSED),
+			(TR, "-Ec", b"([Z-a])\\1", b"\xe4\xe4\n", REFUSED),
+			(TR, "-Ec", b"([B-a])\\1", b"ii\n", REFUSED),
 			// Kept: the release before this fix counts as GNU grep does.
 			(DE, "-Ec", b"([a-\xe4])\\1", b"a\xe4a\n", 0),
 			(DE, "-c", b"\\([a-\xe4]\\)\\1", b"a\xe4a\n", 0),
 			(TR, "-Ec", b"([a-\xe4])\\1", b"a\xe4a\n", 0),
 			(TR, "-c", b"\\([a-\xe4]\\)\\1", b"a\xe4a\n", 0),
+			(DE, "-c", b"\\([a-_]\\)\\1", b"AA\n", REFUSED),
+			(DE, "-Eic", b"([a-z])\\1", b"zz\n", 1),
+			(DE, "-ic", b"\\([z-A]\\)\\1", b"\xe4\xe4\n", REFUSED),
+			(DE, "-ic", b"\\([h-j]\\)\\1", b"AA\n", 0),
+			(DE, "-Ec", b"([a-B])\\1", b"ii\n", 1),
+			(DE, "-ic", b"\\([_-a]\\)\\1", b"aa\n", 1),
+			(TR, "-Eic", b"([A-a])\\1", b"aa\n", 1),
+			(TR, "-ic", b"\\([a-z]\\)\\1", b"ZZ\n", 1),
+			(TR, "-ic", b"\\([0-A]\\)\\1", b"aa\n", 1),
+			(TR, "-Eic", b"([z-A])\\1", b"aa\n", REFUSED),
+			(TR, "-Ec", b"([z-A])\\1", b"AA\n", 1),
+			(TR, "-Ec", b"([a-Z])\\1", b"aa\n", 1),
+		];
+		let differ = differing_rows(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// Under `-i` a byte locale reads the letters and the bracket expressions of
+	/// a pattern with a back-reference as the C library does, as GNU grep 3.11
+	/// does: in tr_TR.ISO-8859-9 `i` is a case of `İ` (`0xDD`) and `I` of `ı`
+	/// (`0xFD`), and `i` and `I` are no cases of each other, so `printf 'IIx\n' |
+	/// grep -ic '\(i\)\1'` counts 0 and `printf '\xddix\n' | grep -ic '\(i\)\1'`
+	/// counts 1; in de_DE.ISO-8859-1 `printf 'ii\n' | grep -ic '\([A-a]\)\1'`
+	/// counts 0. Regressed: the automaton folded ASCII's case there, so the first
+	/// counted 1 where GNU grep and S count 0, the second 0 where GNU grep counts
+	/// 1, and the third 1 where both count 0. Each row is the count of GNU grep
+	/// 3.11 in the locale, which runs where the system loads it, and a test host
+	/// takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_byte_locale_reads_the_letters_of_a_back_reference_pattern_under_i_as_gnu_does() {
+		const DE: &str = "de_DE.ISO-8859-1";
+		const TR: &str = "tr_TR.ISO-8859-9";
+		let rows: [(&str, &str, &[u8], &[u8], u8); 64] = [
+			(TR, "-ic", b"\\(i\\)\\1", b"IIx\n", 0),
+			(TR, "-ic", b"\\(i\\)\\1", b"\xddix\n", 1),
+			(TR, "-ic", b"\\(I\\)\\1", b"\xfdIx\n", 1),
+			(TR, "-ic", b"\\(I\\)\\1", b"iix\n", 0),
+			(TR, "-Eic", b"(i)\\1", b"IIx\n", 0),
+			(TR, "-Eic", b"(i)\\1", b"\xddix\n", 1),
+			(TR, "-Eic", b"(I)\\1", b"\xfdIx\n", 1),
+			(TR, "-Eic", b"(I)\\1", b"iix\n", 0),
+			(DE, "-Eic", b"([A-a])\\1", b"ZZ\n", 0),
+			(DE, "-Eic", b"([Z-z])\\1", b"AA\n", 0),
+			(DE, "-Eic", b"([a-z])\\1", b"\xe4\xe4\n", 1),
+			(DE, "-ic", b"\\([a-z]\\)\\1", b"\xe4\xe4\n", 1),
+			(DE, "-ic", b"\\([Z-z]\\)\\1", b"ii\n", 0),
+			(DE, "-ic", b"\\([A-a]\\)\\1", b"ii\n", 0),
+			(DE, "-Eic", b"([A-Z])\\1", b"\xe4\xe4\n", 1),
+			(DE, "-ic", b"\\([A-Z]\\)\\1", b"\xe4\xe4\n", 1),
+			(TR, "-Eic", b"([A-a])\\1", b"zz\n", 0),
+			(TR, "-Eic", b"([Z-z])\\1", b"ii\n", 0),
+			(TR, "-ic", b"\\([A-Z]\\)\\1", b"\xe4\xe4\n", 1),
+			(TR, "-Eic", b"([a-z])\\1", b"ii\n", 0),
+			(TR, "-ic", b"\\([a-z]\\)\\1", b"ii\n", 0),
+			(TR, "-ic", b"\\([A-a]\\)\\1", b"zz\n", 0),
+			(TR, "-ic", b"\\([Z-z]\\)\\1", b"ii\n", 0),
+			(TR, "-Eic", b"([h-j])\\1", b"ii\n", 0),
+			// Kept: the release before this fix counts as GNU grep does.
+			(TR, "-ic", b"\\(i\\)\\1", b"\xfdIx\n", 0),
+			(TR, "-ic", b"\\(i\\)\\1", b"iix\n", 1),
+			(TR, "-ic", b"\\(i\\)\\1", b"iIx\n", 0),
+			(TR, "-ic", b"\\(I\\)\\1", b"IIx\n", 1),
+			(TR, "-ic", b"\\(I\\)\\1", b"\xddix\n", 0),
+			(TR, "-ic", b"\\(I\\)\\1", b"iIx\n", 0),
+			(TR, "-icx", b"\\(i\\)\\1", b"IIx\n", 0),
+			(TR, "-icx", b"\\(i\\)\\1", b"\xfdIx\n", 0),
+			(TR, "-icx", b"\\(i\\)\\1", b"\xddix\n", 0),
+			(TR, "-icx", b"\\(i\\)\\1", b"iix\n", 0),
+			(TR, "-icx", b"\\(i\\)\\1", b"iIx\n", 0),
+			(TR, "-icx", b"\\(I\\)\\1", b"IIx\n", 0),
+			(TR, "-icx", b"\\(I\\)\\1", b"\xfdIx\n", 0),
+			(TR, "-icx", b"\\(I\\)\\1", b"\xddix\n", 0),
+			(TR, "-icx", b"\\(I\\)\\1", b"iix\n", 0),
+			(TR, "-icx", b"\\(I\\)\\1", b"iIx\n", 0),
+			(TR, "-Eic", b"(i)\\1", b"\xfdIx\n", 0),
+			(TR, "-Eic", b"(i)\\1", b"iix\n", 1),
+			(TR, "-Eic", b"(i)\\1", b"iIx\n", 0),
+			(TR, "-Eic", b"(I)\\1", b"IIx\n", 1),
+			(TR, "-Eic", b"(I)\\1", b"\xddix\n", 0),
+			(TR, "-Eic", b"(I)\\1", b"iIx\n", 0),
+			(TR, "-Eicx", b"(i)\\1", b"IIx\n", 0),
+			(TR, "-Eicx", b"(i)\\1", b"\xfdIx\n", 0),
+			(TR, "-Eicx", b"(i)\\1", b"\xddix\n", 0),
+			(TR, "-Eicx", b"(i)\\1", b"iix\n", 0),
+			(TR, "-Eicx", b"(i)\\1", b"iIx\n", 0),
+			(TR, "-Eicx", b"(I)\\1", b"IIx\n", 0),
+			(TR, "-Eicx", b"(I)\\1", b"\xfdIx\n", 0),
+			(TR, "-Eicx", b"(I)\\1", b"\xddix\n", 0),
+			(TR, "-Eicx", b"(I)\\1", b"iix\n", 0),
+			(TR, "-Eicx", b"(I)\\1", b"iIx\n", 0),
+			(DE, "-ic", b"\\([_-a]\\)\\1", b"AA\n", 1),
+			(DE, "-ic", b"\\([Y-b]\\)\\1", b"AA\n", REFUSED),
+			(DE, "-Eic", b"([a-Z])\\1", b"zz\n", 1),
+			(DE, "-ic", b"\\([B-a]\\)\\1", b"ZZ\n", REFUSED),
+			(TR, "-Eic", b"([a-Z])\\1", b"\xe4\xe4\n", 1),
+			(TR, "-Eic", b"([a-B])\\1", b"zz\n", 0),
+			(TR, "-Eic", b"([z-A])\\1", b"\xe4\xe4\n", REFUSED),
+			(TR, "-Eic", b"([B-a])\\1", b"aa\n", REFUSED),
 		];
 		let differ = differing_rows(&rows).await;
 		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
@@ -8051,7 +8489,6 @@ mod tests {
 			(DE, "-ic", b"[z-Z]", b"z\n", 0),
 			(DE, "-Eic", b"[a-A]", b"a\n", 0),
 			(DE, "-ic", b"[\xfd-\xdd]", b"\xfd\n", 0),
-			(DE, "-c", b"[z-a]", b"a\n", REFUSED),
 			(DE, "-ic", b"[^a-A]", b"b\n", 1),
 			(DE, "-ic", b"i[a-A]", b"ia\n", 0),
 			(DE, "-ic", b"\\([a-A]\\)\\1", b"ii\n", 0),
@@ -8062,14 +8499,15 @@ mod tests {
 			(TR, "-Eic", b"[a-A]", b"a\n", 0),
 			(TR, "-ic", b"[\xfd-\xdd]", b"\xfd\n", 0),
 			(TR, "-ic", b"[\xdd-i]", b"i\n", 0),
-			(TR, "-ic", b"[h-j]", b"I\n", 0),
-			(TR, "-c", b"[z-a]", b"a\n", REFUSED),
 			(TR, "-ic", b"[^a-A]", b"b\n", 1),
 			(TR, "-ic", b"i[a-A]", b"ia\n", 0),
 			(TR, "-ic", b"\\([a-A]\\)\\1", b"ii\n", 0),
 			(TR, "-Eic", b"([a-A])\\1", b"ii\n", 0),
 			(TR, "-ic", b"\\([\xdd-i]\\)\\1", b"ii\n", 0),
 			// Kept: the release before this fix counts as GNU grep does.
+			(DE, "-c", b"[z-a]", b"a\n", REFUSED),
+			(TR, "-c", b"[z-a]", b"a\n", REFUSED),
+			(TR, "-ic", b"[h-j]", b"I\n", 0),
 			(DE, "-ic", b"[f-D]", b"f\n", REFUSED),
 			(DE, "-Eic", b"[f-D]", b"D\n", REFUSED),
 			(DE, "-ic", b"[\xdd-i]", b"i\n", REFUSED),
