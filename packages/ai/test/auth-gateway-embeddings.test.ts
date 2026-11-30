@@ -1,8 +1,29 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type Gateway, startGateway } from "./helpers/tai7";
+
+// These tests assert vendor addresses; the variables that move them must not leak in from the environment.
+const VENDOR_ADDRESS_VARIABLES = [
+	"OPENAI_BASE_URL",
+	"ANTHROPIC_BASE_URL",
+	"CLAUDE_CODE_USE_FOUNDRY",
+	"FOUNDRY_BASE_URL",
+	"CLAUDE_CODE_CLIENT_CERT",
+	"CLAUDE_CODE_CLIENT_KEY",
+] as const;
+let savedVendorAddressVariables: Array<readonly [string, string | undefined]> = [];
+beforeEach(() => {
+	savedVendorAddressVariables = VENDOR_ADDRESS_VARIABLES.map(name => [name, Bun.env[name]] as const);
+	for (const name of VENDOR_ADDRESS_VARIABLES) delete Bun.env[name];
+});
+afterEach(() => {
+	for (const [name, value] of savedVendorAddressVariables) {
+		if (value === undefined) delete Bun.env[name];
+		else Bun.env[name] = value;
+	}
+});
 
 const embeddingModel = (provider: string, id: string, api: Api = "openai-embeddings"): Model<Api> =>
 	buildModel({

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { COPILOT_API_HEADERS } from "@oh-my-pi/pi-catalog/wire/github-copilot";
@@ -7,6 +7,27 @@ import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/provider
 import { searchAnthropic } from "@oh-my-pi/pi-coding-agent/web/search/providers/anthropic";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 import { rejectionOf } from "../../helpers/rejection";
+
+// These tests assert vendor addresses; the variables that move them must not leak in from the environment.
+const VENDOR_ADDRESS_VARIABLES = [
+	"OPENAI_BASE_URL",
+	"ANTHROPIC_BASE_URL",
+	"CLAUDE_CODE_USE_FOUNDRY",
+	"FOUNDRY_BASE_URL",
+	"CLAUDE_CODE_CLIENT_CERT",
+	"CLAUDE_CODE_CLIENT_KEY",
+] as const;
+let savedVendorAddressVariables: Array<readonly [string, string | undefined]> = [];
+beforeEach(() => {
+	savedVendorAddressVariables = VENDOR_ADDRESS_VARIABLES.map(name => [name, Bun.env[name]] as const);
+	for (const name of VENDOR_ADDRESS_VARIABLES) delete Bun.env[name];
+});
+afterEach(() => {
+	for (const [name, value] of savedVendorAddressVariables) {
+		if (value === undefined) delete Bun.env[name];
+		else Bun.env[name] = value;
+	}
+});
 
 const SELECTED_BASE_URL = "https://anthropic-grounding.example.test/v1";
 const OFFICIAL_BASE_URL = "https://api.anthropic.com";

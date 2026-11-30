@@ -37,9 +37,10 @@ import {
 	isOfficialAnthropicApiUrl,
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import { resolveAnthropicVendorBaseUrl, withAnthropicVendorTls } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
-import { $env } from "@oh-my-pi/pi-utils";
+import { $env, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 // The model decides whether to search and answers from its weights when a query
 // reads as stable knowledge; a search backend must always search.
 import searchInstruction from "../../../prompts/system/web-search-anthropic.md" with { type: "text" };
@@ -186,7 +187,10 @@ function resolveSearchEndpoint(
 		};
 	}
 
-	const auth = buildAnthropicAuthConfig(key, model.baseUrl, { isOAuth: model.isOAuth });
+	// Search goes where chat goes: `ANTHROPIC_BASE_URL`, or Foundry's address with its client certificate.
+	const vendorBaseUrl = resolveAnthropicVendorBaseUrl(model.provider, model.baseUrl);
+	const vendorFetch = withAnthropicVendorTls(fetchImpl, model.provider, vendorBaseUrl);
+	const auth = buildAnthropicAuthConfig(key, vendorBaseUrl, { isOAuth: model.isOAuth });
 	// Only Anthropic's own endpoint runs the fallback chain, and only models with
 	// a refusal classifier have targets to fall back to (Haiku 5.5 has none).
 	const serverSideFallback = isOfficialAnthropicApiUrl(auth.baseUrl) && fallbackCreditTargets(model).length > 0;
@@ -213,7 +217,7 @@ function resolveSearchEndpoint(
 		serverSideFallback,
 		// OAuth requests inject the CC billing header (buildSystemBlocks); patch its
 		// cch attestation like the streaming path instead of shipping `cch=00000`.
-		fetch: auth.isOAuth ? wrapFetchForCch(fetchImpl) : fetchImpl,
+		fetch: auth.isOAuth ? wrapFetchForCch(vendorFetch) : vendorFetch,
 	};
 }
 
@@ -468,7 +472,7 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 				configuredHeaders,
 				plan.query,
 				params.sessionId,
-				params.fetch ?? fetch,
+				params.fetch ?? wrapFetchForExtraCa(fetch),
 			);
 			// Mirror the main Messages path: OAuth requests need a Claude-Code-shaped
 			// metadata.user_id (`{session_id, account_uuid?, device_id}`) so the

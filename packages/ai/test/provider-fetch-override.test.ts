@@ -1,10 +1,31 @@
-import { expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ResponsesWebSocketConnection } from "../src/providers/responses-websocket-connection";
 import { chatSse, recordingFetch, responsesSse } from "./helpers/tai12";
 import { userMessage } from "./helpers/uai7";
+
+// These tests assert vendor addresses; the variables that move them must not leak in from the environment.
+const VENDOR_ADDRESS_VARIABLES = [
+	"OPENAI_BASE_URL",
+	"ANTHROPIC_BASE_URL",
+	"CLAUDE_CODE_USE_FOUNDRY",
+	"FOUNDRY_BASE_URL",
+	"CLAUDE_CODE_CLIENT_CERT",
+	"CLAUDE_CODE_CLIENT_KEY",
+] as const;
+let savedVendorAddressVariables: Array<readonly [string, string | undefined]> = [];
+beforeEach(() => {
+	savedVendorAddressVariables = VENDOR_ADDRESS_VARIABLES.map(name => [name, Bun.env[name]] as const);
+	for (const name of VENDOR_ADDRESS_VARIABLES) delete Bun.env[name];
+});
+afterEach(() => {
+	for (const [name, value] of savedVendorAddressVariables) {
+		if (value === undefined) delete Bun.env[name];
+		else Bun.env[name] = value;
+	}
+});
 
 const context = { messages: [userMessage("Say hello")] };
 const apiKey = "test-key";
