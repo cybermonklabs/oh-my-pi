@@ -3413,6 +3413,35 @@ mod tests {
 			(&[br"-n", br"-e", br"foo\|\'\b\{1\}", br"-e", br"\(a\)\1"], b"y\naay\nfoo\n", (0, b"2:aay\n3:foo\n"), BOTH),
 			(&[br"-n", br"-e", br"^\`\B\?y", br"-e", br"\(a\)\1"], b"y\naay\n?y\n", (0, b"2:aay\n3:?y\n"), BOTH),
 			(&[br"-c", br"-e", br"\b\`\b*", br"-e", br"\(a\)\1"], b"y\naay\n", (0, b"1\n"), BOTH),
+			// A `^` or `$` after the escape is text in a BRE, so it ends no run of
+			// anchors: `x*\`$*` matches the empty text at the start of every line,
+			// as `$*` repeats a `$` no time, and `x*\`$\{,2\}y` reads `\{,2\}` as
+			// `{0,2}` there, so that a branch after it still reads as written. The
+			// row with `[^q]q` is a guard: it passes without the fix that added it.
+			(&[br"-c", br"-e", br"x*\`$*", br"-e", br"\(a\)\1"], b"y\n`y\n", (0, b"2\n"), BOTH),
+			(&[br"-n", br"-e", br"x*\`^*y", br"-e", br"\(a\)\1"], b"y\n*y\nxy\n", (0, b"1:y\n"), BOTH),
+			(&[br"-c", br"-e", br".\'$*", br"-e", br"\(a\)\1"], b"ab\n\n", (0, b"1\n"), BOTH),
+			(&[br"-c", br"-e", br"\(x*\)\`^\?", br"-e", br"\(a\)\1"], b"y\n", (0, b"1\n"), BOTH),
+			(&[br"-n", br"-e", br".\'$\{,2\}y\|[^q]q", br"-e", br"\(a\)\1"], b"y\naay\n|q\n", (0, b"2:aay\n3:|q\n"), BOTH),
+			(&[br"-n", br"-e", br"x*\`$\{,2\}y\|foo", br"-e", br"\(a\)\1"], b"y\nxy\naay\nfoo\n", (0, b"1:y\n3:aay\n4:foo\n"), BOTH),
+			// Under `-x` `\'` ends the line, so that an operator after it that
+			// reads as text that can be empty, `*\{,2\}`, matches with it:
+			// `x\'*\{,2\}` selects the line x, once `\{,2\}` is `{0,2}`.
+			(&[br"-nx", br"-e", br"x\'*\{,2\}", br"-e", br"\(a\)\1"], b"y\nx\nxy\n", (0, b"2:x\n"), BOTH),
+			// Where `.*` can match the text the operators leave, GNU grep
+			// selects the lines that text is on, once `\{,2\}` is `{0,2}`:
+			// `.*\`*\{,2\}y` the lines y, *y and **y.
+			(&[br"-nx", br"-e", br".*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\n**y\n", (0, b"1:y\n2:*y\n3:**y\n"), BOTH),
+			(&[br"-nx", br"-e", br".*\`\+\{,2\}y", br"-e", br"\(a\)\1"], b"y\n+y\n++y\n", (0, b"1:y\n2:+y\n3:++y\n"), BOTH),
+			// `[{,2*]*` takes up each text `*\{,2\}` can be, `*` no time, once or
+			// twice, so the head's answers stay, with the interval written `{0,2}`.
+			(&[br"-nx", br"-e", br"[{,2*]*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\n{,2}y\n", (0, b"1:y\n2:*y\n"), BOTH),
+			// Where the text reading takes up the lines of every text the
+			// operators `\{,2\}\{,2\}` can be, the escape is as it was: the
+			// interval after the first is written `{0,2}` too.
+			(&[br"-nx", br"-e", br"[{,2}]*\`\{,2\}\{,2\}", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (0, b"1:{,2\n2:{,2}\n3:{,2}}\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}\{,2\}}*", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\n{,2}}}\ny\n", (0, b"1:{,2\n2:{,2}\n3:{,2}}\n4:{,2}}}\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}\{,2\}\(.*\)", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\n{,2}}}\ny\n", (0, b"1:{,2\n2:{,2}\n3:{,2}}\n4:{,2}}}\n"), BOTH),
 		];
 		assert_rows("grep", rows).await;
 	}
