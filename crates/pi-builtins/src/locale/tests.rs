@@ -1611,3 +1611,154 @@ fn the_utility_and_its_child_get_the_tool_oom_score() {
 		"{answer:?}"
 	);
 }
+
+/// The character view reads every pair of bytes as the C library's `mbrtowc`
+/// does, in each of the five multibyte locales of glibc that are not UTF-8:
+/// its table of pairs against `mbrtowc` on all 65,536 sequences of two bytes
+/// (the holes of glibc's character structure among them: EUC-KR's `\xad\xa1`,
+/// Shift JIS's leads `\x85` to `\x87`, GB18030's pairs that begin a character
+/// of four bytes), and the line the view makes of each sequence, of each lead
+/// byte followed by the end of the line, and of each pair followed by a third
+/// and a fourth byte, against a reading of the line that asks `mbrtowc` at
+/// each character. A locale that is not installed is skipped.
+///
+/// This is a guard row that cannot be red: the commit before this one has no
+/// table of pairs for it to disagree with.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn the_character_view_reads_every_pair_of_bytes_as_mbrtowc_does() {
+	use std::ffi::CString;
+
+	use super::{CharacterView, Pair, Start, mbrtowc};
+
+	/// `(size_t) -2`: the bytes begin a character and end before its end.
+	const INCOMPLETE: libc::size_t = libc::size_t::MAX - 1;
+	let mut tested = 0;
+	for name in ["ja_JP.EUC-JP", "zh_CN.GB18030", "ko_KR.EUC-KR", "zh_TW.BIG5", "ja_JP.SJIS"] {
+		let cname = CString::new(name).unwrap();
+		// SAFETY: `newlocale` reads the name and makes a new locale object.
+		let handle =
+			unsafe { libc::newlocale(libc::LC_CTYPE_MASK, cname.as_ptr(), std::ptr::null_mut()) };
+		if handle.is_null() {
+			eprintln!("skipping: the {name} locale is not installed");
+			continue;
+		}
+		let Some(view) = CharacterView::read(handle) else {
+			// SAFETY: `read` left the handle to the caller.
+			unsafe { libc::freelocale(handle) };
+			panic!("{name}: the locale has no view");
+		};
+		// `mbrtowc` over the first sixteen bytes of `bytes`, in the locale.
+		let ask = |bytes: &[u8]| -> libc::size_t {
+			// SAFETY: `uselocale` points this thread at the locale and the previous
+			// one is put back; `mbrtowc` reads at most `bytes.len()` bytes from the
+			// all-zero `mbstate_t`.
+			unsafe {
+				let previous = libc::uselocale(handle);
+				let mut state: libc::mbstate_t = std::mem::zeroed();
+				let read =
+					mbrtowc(std::ptr::null_mut(), bytes.as_ptr().cast(), bytes.len().min(16), &mut state);
+				libc::uselocale(previous);
+				read
+			}
+		};
+		let longest = view.longest;
+		let mut differ = Vec::new();
+
+		// The table of pairs.
+		for lead in 0..=255u8 {
+			if view.start[usize::from(lead)] != Start::Lead {
+				continue;
+			}
+			for second in 0..=255u8 {
+				let expected = match ask(&[lead, second]) {
+					2 => Pair::Two,
+					INCOMPLETE if longest >= 3 => Pair::Longer,
+					_ => Pair::No,
+				};
+				let got = view.pair(lead, second);
+				if got != expected {
+					differ.push(format!("pair {lead:02x} {second:02x}: {got:?}, mbrtowc {expected:?}"));
+				}
+			}
+		}
+
+		// A line as the view writes it, against a walk that asks `mbrtowc` at each
+		// character.
+		let mut lines = 0u64;
+		let mut check = |line: &[u8]| {
+			let mut expected = line.to_vec();
+			let mut unfinished = false;
+			let mut at = 0;
+			while at < line.len() {
+				let first = ask(&line[at..at + 1]);
+				at += match ask(&line[at..]) {
+					0 | 1 => 1,
+					read @ 2..=4 if read <= longest => {
+						expected[at] = view.marks.lead[read - 2];
+						expected[at + 1..at + read].fill(view.marks.cont);
+						read
+					},
+					_ => {
+						expected[at] = view.marks.bad;
+						if first == INCOMPLETE
+							&& longest >= 3
+							&& line.get(at + 1).is_some()
+							&& ask(&line[at..at + 2]) == INCOMPLETE
+						{
+							unfinished = true;
+						}
+						1
+					},
+				};
+			}
+			let (got, got_unfinished) = view.canonical(line);
+			// The view grown from nothing in one step, and in two with a character
+			// of the line between them.
+			let mut grown = Vec::new();
+			view.extend(line, &mut grown, line.len());
+			let mut stepped = Vec::new();
+			view.extend(line, &mut stepped, line.len() / 2);
+			view.extend(line, &mut stepped, line.len());
+			lines += 1;
+			if got.as_ref() != &expected[..] || got_unfinished != unfinished || grown != expected {
+				differ.push(format!(
+					"line {}: {:?}/{got_unfinished}, grown {:?}, mbrtowc {:?}/{unfinished}",
+					line.escape_ascii(),
+					got.escape_ascii().to_string(),
+					grown.escape_ascii().to_string(),
+					expected.escape_ascii().to_string(),
+				));
+			}
+			// `stepped` ends the first step past the middle of the line, at the end of
+			// the character that holds it, so it is the same view as `grown`.
+			if stepped != expected {
+				differ.push(format!("line {}: stepped {:?}", line.escape_ascii(), stepped.escape_ascii().to_string()));
+			}
+		};
+		for lead in 0..=255u8 {
+			check(&[lead]);
+		}
+		for lead in 0..=255u8 {
+			for second in 0..=255u8 {
+				check(&[lead, second]);
+				// Eight bytes of ASCII on either side, for the loop that finds a run of
+				// ASCII a word at a time.
+				check(&[b"abcdefghi".as_slice(), &[lead, second], b"jklmnopqr"].concat());
+				for third in [0x30, 0x80, 0x81, 0xa1, 0xfe] {
+					check(&[lead, second, third]);
+					if view.start[usize::from(lead)] == Start::Lead
+						&& view.pair(lead, second) == Pair::Longer
+					{
+						for fourth in [0x30, 0x39, 0x3a, 0x80] {
+							check(&[lead, second, third, fourth]);
+						}
+					}
+				}
+			}
+		}
+		assert!(differ.is_empty(), "{name}: {} of {lines} lines differ:\n{}", differ.len(), differ[..differ.len().min(20)].join("\n"));
+		tested += 1;
+	}
+	eprintln!("{tested} locales compared");
+}
