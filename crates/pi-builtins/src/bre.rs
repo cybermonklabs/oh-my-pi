@@ -3399,6 +3399,11 @@ mod tests {
 			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\{,2\}\)[{,2]*", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (0, b"1:{,2\n"), BOTH),
 			(&[br"-nx", br"-e", br"x*\`*\{,2\}[*]y", br"-e", br"\(a\)\1"], b"y\n*y\n**y\n***y\n", (0, b"2:*y\n"), BOTH),
 			(&[br"-nx", br"-e", br"x*\`\?\{,2\}[?]y", br"-e", br"\(a\)\1"], b"y\n?y\n??y\n", (0, b"2:?y\n"), BOTH),
+			// The searches of one pattern share a budget. The first branch reads
+			// exactly, within it. The second needs 2.2 million transitions, more
+			// than all of it, so the third keeps the head's reading, which is
+			// GNU grep's here too.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]y\|[{,2}ab]*\`\{,2\}[ab]*a[ab]\{10\}\|\(x*\`\{,2\}\)[{,2}ab]*", br"-e", br"\(a\)\1"], b"y\n{,2}\n{,2}{y\n{,2}y\n{,2}aaaaaaaaaaa\n{,2}bbbbbbbbbbb\n{,2}abbbbbbbbbb\n{,2}ab\n", (0, b"2:{,2}\n5:{,2}aaaaaaaaaaa\n6:{,2}bbbbbbbbbbb\n7:{,2}abbbbbbbbbb\n8:{,2}ab\n"), BOTH),
 		];
 		assert_rows("grep", rows).await;
 	}
