@@ -32,18 +32,22 @@ pub(crate) enum LoneBrace {
 	Invalid,
 }
 
-/// What a backslash before a lower-case letter with no meaning of its own,
-/// such as `\d`, reads as.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// What a backslash before a character with no meaning of its own, such as
+/// `\d`, reads as.
+#[derive(Clone, Copy)]
 #[allow(dead_code, reason = "each variant is used by a different utility feature")]
-pub(crate) enum StrayLetter {
-	/// The letter, as glibc reads it: `\d` is `d`.
+pub(crate) enum StrayLetter<'a> {
+	/// The character, as glibc reads it: `\d` is `d`.
 	Itself,
-	/// Nothing, which no text matches. Under `-i`, in a list of patterns that
-	/// holds a back-reference, GNU grep 3.11 matches no text with such a letter
-	/// (in every locale measured), where the upper-case letter is itself:
-	/// `printf 'dd\n' | grep -ic '\(\d\)\1'` counts 0, and `\(\D\)\1` counts 1.
-	Nothing,
+	/// Nothing, which no text matches, for a character that `cased` says GNU
+	/// reads so. Under `-i`, in a list of patterns that holds a back-reference,
+	/// GNU grep 3.11 matches no text with an ASCII lower-case letter that has
+	/// no meaning (in every locale measured), and in a byte locale with a byte
+	/// the C library upper-cases; an upper-case letter is itself, and so is a
+	/// non-ASCII letter in a UTF-8 locale: `printf 'dd\n' | grep -ic
+	/// '\(\d\)\1'` counts 0, `\(\D\)\1` counts 1, and `printf 'éé\n' | grep -ic
+	/// '\(\é\)\1'` counts 1 in en_US.UTF-8.
+	Nothing(&'a dyn Fn(char) -> bool),
 }
 
 /// What a backslash in an ERE's bracket expression reads as.
@@ -56,15 +60,25 @@ pub(crate) enum BracketBackslash {
 	/// `[i-\xdd]` holds the range `i-\` and the letters `x` and `d`, and
 	/// `[\d]` a backslash and `d`.
 	Member,
+	/// An ordinary member, except in a bracket expression that has a range with
+	/// a backslash for an end (`[\-a]`, `[i-\xdd]`), which keeps the engine's
+	/// escape: there the engine's range by value answers as S does, where GNU
+	/// orders it by the locale's collation.
+	MemberUnlessRange,
 }
 
-/// What GNU grep reads a stray letter of `patterns` as: nothing where `-i` is
-/// set and a pattern of the list holds a back-reference, in every pattern of
-/// the list (`grep -ic -e '\d' -e '\(a\)\1'` counts no `d`), else the letter.
+/// What GNU grep reads a stray character of `patterns` as: nothing for a
+/// character `cased` says has a different upper case where `-i` is set and a
+/// pattern of the list holds a back-reference, in every pattern of the list
+/// (`grep -ic -e '\d' -e '\(a\)\1'` counts no `d`), else the character.
 #[cfg(feature = "util.grep")]
-pub(crate) fn grep_stray_letter(patterns: &[String], ignore_case: bool) -> StrayLetter {
+pub(crate) fn grep_stray_letter<'a>(
+	patterns: &[String],
+	ignore_case: bool,
+	cased: &'a dyn Fn(char) -> bool,
+) -> StrayLetter<'a> {
 	if ignore_case && patterns.iter().any(|pattern| holds_back_reference(pattern)) {
-		StrayLetter::Nothing
+		StrayLetter::Nothing(cased)
 	} else {
 		StrayLetter::Itself
 	}
@@ -358,7 +372,7 @@ pub(crate) fn bre_to_ere(
 	lone_brace: LoneBrace,
 	haystack: Haystack,
 	escape_interval: EscapeInterval,
-	stray: StrayLetter,
+	stray: StrayLetter<'_>,
 ) -> Result<String, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
@@ -938,9 +952,11 @@ fn is_ordinary_escape(c: char) -> bool {
 }
 
 /// Writes what `\c` reads as, for a `c` that [`is_ordinary_escape`]: `c`, or
-/// nothing for a lower-case letter where `stray` says so.
-fn push_ordinary_escape(result: &mut String, c: char, stray: StrayLetter) {
-	if stray == StrayLetter::Nothing && c.is_ascii_lowercase() {
+/// nothing for a character that `stray` says reads as nothing.
+fn push_ordinary_escape(result: &mut String, c: char, stray: StrayLetter<'_>) {
+	if let StrayLetter::Nothing(cased) = stray
+		&& cased(c)
+	{
 		result.push_str(NO_MATCH);
 	} else {
 		result.push(c);
@@ -966,6 +982,9 @@ struct Bracket {
 	/// Whether it holds a range, such as `a-z`.
 	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep reads it"))]
 	range:            bool,
+	/// Whether a range has a backslash for an end: `[\-a]`, `[i-\xdd]`.
+	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep reads it"))]
+	backslash_range:  bool,
 }
 
 /// Consume a bracket expression, returning its body without the outer `[]`.
@@ -1007,7 +1026,7 @@ fn take_bracket_expression(
 	// element or range has been read.
 	let colon_first = !leading_close && probe.peek() == Some(&':');
 	let (mut colon_last, mut other, mut structured) = (false, false, false);
-	let (mut backwards, mut range) = (false, false);
+	let (mut backwards, mut range, mut backslash_range) = (false, false, false);
 	let mut folded_backwards = Vec::new();
 	// The character the last member stands for, where it may start a range,
 	// and the start of a range whose `-` has been read.
@@ -1020,7 +1039,14 @@ fn take_bracket_expression(
 				*chars = probe;
 				body.push(c);
 				let misspelled_class = colon_first && colon_last && other && !structured;
-				return Ok(Bracket { body, misspelled_class, folded_backwards, backwards, range });
+				return Ok(Bracket {
+					body,
+					misspelled_class,
+					folded_backwards,
+					backwards,
+					range,
+					backslash_range,
+				});
 			},
 			'-' if range_start.is_none()
 				&& endpoint.is_some()
@@ -1067,8 +1093,16 @@ fn take_bracket_expression(
 					}
 				}
 			},
+			// A `[` that opens nothing and a `-` that makes no range are
+			// members, which the engine reads only escaped: `[` opens a nested
+			// class otherwise, and what is added after a `-` that ends the
+			// class would make it a range's start.
 			_ => {
-				body.push(c);
+				match c {
+					'[' => body.push_str(r"\["),
+					'-' => body.push_str(r"\-"),
+					_ => body.push(c),
+				}
 				Some(c)
 			},
 		};
@@ -1079,6 +1113,7 @@ fn take_bracket_expression(
 				folded_backwards.push((start, end));
 			}
 			backwards |= member.is_some_and(|end| start > end);
+			backslash_range |= start == '\\' || member == Some('\\');
 			endpoint = None;
 		} else {
 			endpoint = member;
@@ -1100,15 +1135,19 @@ fn simple_upper(c: char) -> char {
 /// Refuses what GNU grep refuses in a bracket expression of `pattern`, a BRE
 /// or an ERE: what the translation refuses, and a class name without its
 /// outer brackets (`[:alpha:]`, "character class syntax is [[:space:]], not
-/// [:space:]"), which GNU grep checks, and under `-i` (`ignore_case`) a
-/// range whose ends run backwards once upper-cased (`[Z-a]`, "Invalid range
-/// end"), unless an end is one `as_written` says the engine reads as written.
-/// `nl` compiles with glibc's regex alone, which takes `[:alpha:]` as a list,
-/// so the translation does not refuse it.
+/// [:space:]"), which GNU grep checks, without `-i` a range whose ends run
+/// backwards by code point where the locale orders by it (`by_code_point`: the
+/// C locale and C.UTF-8, `[z-a]` and `[\-[]`, "Invalid range end"), and under
+/// `-i` (`ignore_case`) a range whose ends run backwards once upper-cased
+/// (`[Z-a]`, where `[a-A]` is no such range),
+/// unless an end is one `as_written` says the engine reads as written. `nl`
+/// compiles with glibc's regex alone, which takes `[:alpha:]` as a list, so
+/// the translation does not refuse it.
 #[cfg(feature = "util.grep")]
 pub(crate) fn check_brackets(
 	pattern: &str,
 	ignore_case: bool,
+	by_code_point: bool,
 	as_written: impl Fn(char) -> bool,
 ) -> Result<(), BreError> {
 	let mut chars = pattern.chars().peekable();
@@ -1126,7 +1165,7 @@ pub(crate) fn check_brackets(
 					.folded_backwards
 					.iter()
 					.any(|&(from, to)| !(as_written(from) || as_written(to)));
-				if ignore_case && refused {
+				if (ignore_case && refused) || (by_code_point && !ignore_case && bracket.backwards) {
 					return Err(BreError::InvalidRangeEnd);
 				}
 			},
@@ -1134,6 +1173,261 @@ pub(crate) fn check_brackets(
 		}
 	}
 	Ok(())
+}
+
+/// What the C library's regex says of one bracket expression `[x-y]` whose
+/// ends are ASCII, in the locale searched.
+#[cfg(feature = "util.grep")]
+pub(crate) enum RangeAnswer {
+	/// "Invalid range end": the range ends before it starts in the locale's
+	/// collation.
+	Refused,
+	/// The ASCII characters (but the line's terminator) the range holds.
+	Members(Vec<char>),
+	/// The C library was not asked, or gave no answer.
+	Unread,
+}
+
+/// One item of a bracket expression, as [`read_bracket_items`] splits it.
+#[cfg(feature = "util.grep")]
+enum BracketItem {
+	Plain(char),
+	/// A range whose ends are both ASCII.
+	Range(char, char),
+	/// A class, an equivalence class, a collating symbol, or a range with an
+	/// end that is not ASCII, as typed.
+	Other(String),
+}
+
+/// Splits the bracket expression that starts at `chars[open]` (its `[`): its
+/// negation, its items, and the index after its `]`. `None` where it does not
+/// close, and where a class, an equivalence class or a collating symbol is an
+/// end of a range, which this reading leaves to the translation.
+#[cfg(feature = "util.grep")]
+fn read_bracket_items(chars: &[char], open: usize) -> Option<(bool, Vec<BracketItem>, usize)> {
+	let structured = |at: usize| matches!(chars.get(at + 1), Some(':' | '.' | '='));
+	let mut at = open + 1;
+	let negated = chars.get(at) == Some(&'^');
+	if negated {
+		at += 1;
+	}
+	let mut items = Vec::new();
+	let mut first = true;
+	loop {
+		let c = *chars.get(at)?;
+		if c == ']' && !first {
+			return Some((negated, items, at + 1));
+		}
+		first = false;
+		if c == '[' && structured(at) {
+			let kind = chars[at + 1];
+			let mut end = at + 2;
+			while !(chars.get(end)? == &kind && chars.get(end + 1) == Some(&']')) {
+				end += 1;
+			}
+			let text: String = chars[at..end + 2].iter().collect();
+			at = end + 2;
+			if chars.get(at) == Some(&'-') && chars.get(at + 1).is_some_and(|&next| next != ']') {
+				return None;
+			}
+			items.push(BracketItem::Other(text));
+			continue;
+		}
+		at += 1;
+		if chars.get(at) == Some(&'-') && chars.get(at + 1).is_some_and(|&end| end != ']') {
+			let end = chars[at + 1];
+			if end == '[' && structured(at + 1) {
+				return None;
+			}
+			at += 2;
+			items.push(if c.is_ascii() && end.is_ascii() {
+				BracketItem::Range(c, end)
+			} else {
+				BracketItem::Other(format!("{c}-{end}"))
+			});
+		} else {
+			items.push(BracketItem::Plain(c));
+		}
+	}
+}
+
+/// `pattern`, a BRE or an ERE, with each range of ASCII ends in its bracket
+/// expressions read as the C library reads it, where `ask` says what that is:
+/// in a UTF-8 locale that collates GNU grep gives such a bracket expression to
+/// the C library's regex, which reads a range by the locale's collation
+/// sequence, so `[]-A]` holds `]`, `^`, `_`, the digits and the letters before
+/// `A` in en_US.UTF-8 though `]` follows `A` by code point, and `[A-a]` ends
+/// before it starts there, where it does not by code point. A range that runs
+/// forwards by code point and holds, as `ask` says, every ASCII character it
+/// holds by code point (under `-i` with the case of each) stays as it is, with
+/// the others it holds as members; any other is replaced by the members `ask`
+/// says, written without a range (each lone, `]` first, `^`, `[` and `-`
+/// last). A range the C library refuses is refused ("Invalid range end"); a
+/// bracket expression it gave no answer for is left as it is. Under `-i` in a
+/// locale with Turkish case rules (`dotted_i_apart`) `i` and `I` are no
+/// ground to replace a range: the letters of that family are read as they
+/// were.
+#[cfg(feature = "util.grep")]
+pub(crate) fn ranges_by_library<'p>(
+	pattern: &'p str,
+	ignore_case: bool,
+	dotted_i_apart: bool,
+	ask: &mut dyn FnMut(&str) -> RangeAnswer,
+) -> Result<std::borrow::Cow<'p, str>, BreError> {
+	if !pattern.contains('-') || !pattern.contains('[') {
+		return Ok(pattern.into());
+	}
+	let apart = |c: &char| dotted_i_apart && matches!(c, 'i' | 'I');
+	let chars: Vec<char> = pattern.chars().collect();
+	let mut result = String::with_capacity(pattern.len());
+	let mut changed = false;
+	let mut at = 0;
+	while at < chars.len() {
+		let c = chars[at];
+		if c == '\\' {
+			result.push(c);
+			if let Some(&next) = chars.get(at + 1) {
+				result.push(next);
+			}
+			at += 2;
+			continue;
+		}
+		if c != '[' {
+			result.push(c);
+			at += 1;
+			continue;
+		}
+		let Some((negated, items, end)) = read_bracket_items(&chars, at) else {
+			result.extend(&chars[at..]);
+			break;
+		};
+		let typed: String = chars[at..end].iter().collect();
+		at = end;
+		if !items.iter().any(|item| matches!(item, BracketItem::Range(..))) {
+			result.push_str(&typed);
+			continue;
+		}
+		let mut members = std::collections::BTreeSet::new();
+		let mut kept = Vec::new();
+		let (mut unread, mut touched) = (false, false);
+		for item in items {
+			let BracketItem::Range(from, to) = item else {
+				kept.push(item);
+				continue;
+			};
+			// A `^` first would negate: the range's end, which it always holds,
+			// goes before it (`[a^-z]`, not `[^-z]`; `[-^--]` for `^` to `-`,
+			// which the library refuses where it collates). `^` to `^` is a
+			// lone `^`, left as typed.
+			let text = match (from, to) {
+				('^', '^') => {
+					unread = true;
+					continue;
+				},
+				('^', _) => format!("[{to}^-{to}]"),
+				_ => format!("[{from}-{to}]"),
+			};
+			match ask(&text) {
+				RangeAnswer::Refused => return Err(BreError::InvalidRangeEnd),
+				RangeAnswer::Unread => unread = true,
+				RangeAnswer::Members(held) => {
+					let held: std::collections::BTreeSet<char> = held.into_iter().collect();
+					// What the engine holds of ASCII by code point.
+					let mut by_code = std::collections::BTreeSet::new();
+					if from <= to {
+						for c in from..=to {
+							by_code.insert(c);
+							if ignore_case {
+								by_code.insert(c.to_ascii_lowercase());
+								by_code.insert(c.to_ascii_uppercase());
+							}
+						}
+					}
+					if from <= to && by_code.iter().filter(|c| !apart(c)).all(|c| held.contains(c)) {
+						let extra: Vec<char> =
+							held.iter().copied().filter(|c| !by_code.contains(c) && !apart(c)).collect();
+						touched |= !extra.is_empty();
+						members.extend(extra);
+						kept.push(BracketItem::Other(format!("{from}-{to}")));
+					} else {
+						touched = true;
+						members.extend(held);
+					}
+				},
+			}
+		}
+		let rewritten = if unread || !touched { None } else { write_members(negated, &kept, members) };
+		match rewritten {
+			Some(text) => {
+				changed = true;
+				result.push_str(&text);
+			},
+			None => result.push_str(&typed),
+		}
+	}
+	Ok(if changed { result.into() } else { pattern.into() })
+}
+
+/// The bracket expression of `items`, whose ranges are `members` instead, as
+/// [`ranges_by_library`] writes it; `None` where the members cannot be put
+/// in one (a bracket expression that would open with `^`). A range that
+/// starts at `-` (`--Z`) is read as one only at the start of the list, which
+/// a `]` member takes first: `]--Z` reads as the range `]` to `-`. So it is
+/// written as the lone `-` (last, as a member is) and the range that goes on
+/// from the next character (`.-Z`).
+#[cfg(feature = "util.grep")]
+fn write_members(
+	negated: bool,
+	items: &[BracketItem],
+	mut members: std::collections::BTreeSet<char>,
+) -> Option<String> {
+	if members.is_empty() {
+		return None;
+	}
+	let mut rest = String::new();
+	for item in items {
+		match item {
+			BracketItem::Plain(c @ (']' | '-' | '^' | '[')) => {
+				members.insert(*c);
+			},
+			BracketItem::Plain(c) => rest.push(*c),
+			BracketItem::Other(text) => match text.strip_prefix("--") {
+				Some(end) => {
+					members.insert('-');
+					if end != "-" {
+						rest.push_str(".-");
+						rest.push_str(end);
+					}
+				},
+				None => rest.push_str(text),
+			},
+			BracketItem::Range(..) => {},
+		}
+	}
+	let mut text = String::from("[");
+	if negated {
+		text.push('^');
+	}
+	if members.remove(&']') {
+		text.push(']');
+	}
+	let (caret, bracket, hyphen) = (members.remove(&'^'), members.remove(&'['), members.remove(&'-'));
+	text.push_str(&rest);
+	text.extend(members);
+	if caret {
+		text.push('^');
+	}
+	if bracket {
+		text.push('[');
+	}
+	if hyphen {
+		text.push('-');
+	}
+	if !negated && text.chars().nth(1) == Some('^') {
+		return None;
+	}
+	text.push(']');
+	Some(text)
 }
 
 /// How GNU grep reads an operator after `` \` `` or `\'` in a pattern of
@@ -1794,12 +2088,12 @@ enum Operand {
 /// is a member, so that the engine keeps it one. Any other bracket expression
 /// is copied as it is.
 #[cfg(feature = "util.grep")]
-pub(crate) fn ere_to_rust(
-	pattern: &str,
+pub(crate) fn ere_to_rust<'p>(
+	pattern: &'p str,
 	escape_interval: EscapeInterval,
-	stray: StrayLetter,
+	stray: StrayLetter<'_>,
 	backslash: BracketBackslash,
-) -> Result<std::borrow::Cow<'_, str>, BreError> {
+) -> Result<std::borrow::Cow<'p, str>, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
 	let mut operand = Operand::None;
@@ -1904,7 +2198,14 @@ pub(crate) fn ere_to_rust(
 				},
 			},
 			'[' => {
-				let bracket = take_bracket_expression(&mut chars, backslash == BracketBackslash::Member)?;
+				let doubled = match backslash {
+					BracketBackslash::Escape => false,
+					BracketBackslash::Member => true,
+					BracketBackslash::MemberUnlessRange => {
+						!take_bracket_expression(&mut chars.clone(), false)?.backslash_range
+					},
+				};
+				let bracket = take_bracket_expression(&mut chars, doubled)?;
 				result.push('[');
 				result.push_str(&bracket.body);
 				operand = Operand::Atom;
@@ -2380,35 +2681,77 @@ mod tests {
 		assert_eq!(ere(r"[i-\xdd]", BracketBackslash::Escape), Ok(r"[i-\xdd]".to_owned()));
 		// Outside a bracket expression a backslash is an escape either way.
 		assert_eq!(ere(r"\.[a]", BracketBackslash::Member), Ok(r"\.[a]".to_owned()));
+		// A member, unless a range has a backslash for an end.
+		let unless = BracketBackslash::MemberUnlessRange;
+		assert_eq!(ere(r"[\D]", unless), Ok(r"[\\D]".to_owned()));
+		assert_eq!(ere(r"[a\]]", unless), Ok(r"[a\\]]".to_owned()));
+		assert_eq!(ere(r"[\-a]", unless), Ok(r"[\-a]".to_owned()));
+		assert_eq!(ere(r"[a\-z]", unless), Ok(r"[a\-z]".to_owned()));
+		assert_eq!(ere(r"[i-\xdd]", unless), Ok(r"[i-\xdd]".to_owned()));
+		assert_eq!(ere(r"[\d]x[\w-]", unless), Ok(r"[\\d]x[\\w\-]".to_owned()));
 	}
 
 	#[cfg(feature = "util.grep")]
 	#[test]
-	fn a_stray_lower_case_letter_reads_as_nothing_under_i_with_a_back_reference() {
+	fn a_range_from_a_hyphen_goes_on_from_the_next_character_after_a_bracket_member() {
+		let ranged = |pattern, ignore_case, held: &[char]| {
+			let mut ask = |_: &str| RangeAnswer::Members(held.to_vec());
+			ranges_by_library(pattern, ignore_case, false, &mut ask).map(|text| text.into_owned())
+		};
+		// The library holds `]` besides `-` to `Z`: `]--Z` would read as the range
+		// `]` to `-`, so the list opens with `]` and the range goes on from `.`.
+		let held: Vec<char> = ('-'..='Z').chain([']']).collect();
+		assert_eq!(ranged("[--Z]", false, &held), Ok("[].-Z-]".to_owned()));
+		assert_eq!(ranged("[^--Z]", false, &held), Ok("[^].-Z-]".to_owned()));
+		// Without a `]` among the members the range stays as typed.
+		let held: Vec<char> = ('-'..='Z').collect();
+		assert_eq!(ranged("[--Z]", false, &held), Ok("[--Z]".to_owned()));
+		// A range from `^` to `-` is asked as `[-^--]`, and refused as the
+		// library refuses it.
+		let mut asked = Vec::new();
+		let mut refuse = |text: &str| {
+			asked.push(text.to_owned());
+			RangeAnswer::Refused
+		};
+		assert_eq!(
+			ranges_by_library("[%^--]", true, false, &mut refuse).map(|text| text.into_owned()),
+			Err(BreError::InvalidRangeEnd)
+		);
+		assert_eq!(asked, ["[-^--]"]);
+	}
+
+	#[cfg(feature = "util.grep")]
+	#[test]
+	fn a_stray_cased_letter_reads_as_nothing_under_i_with_a_back_reference() {
+		let lower = |c: char| c.is_lowercase();
+		let nothing = StrayLetter::Nothing(&lower);
 		let ere = |pattern, stray| {
 			bre_to_ere(pattern, Backrefs::Unsupported, LoneBrace::Literal, Haystack::Lines, EscapeInterval::Text, stray)
 		};
-		assert_eq!(ere(r"\(\d\)\1", StrayLetter::Nothing), Ok(r"((?:\b\B))\1".to_owned()));
+		assert_eq!(ere(r"\(\d\)\1", nothing), Ok(r"((?:\b\B))\1".to_owned()));
 		assert_eq!(ere(r"\(\d\)\1", StrayLetter::Itself), Ok(r"(d)\1".to_owned()));
+		// A letter with a lower case of its own, wherever the locale has one.
+		assert_eq!(ere("\\(\\\u{e4}\\)\\1", nothing), Ok(r"((?:\b\B))\1".to_owned()));
+		assert_eq!(ere("\\(\\\u{c4}\\)\\1", nothing), Ok("(\u{c4})\\1".to_owned()));
 		// An upper-case letter and GNU's own escapes keep their meaning.
-		assert_eq!(ere(r"\(\D\)\1", StrayLetter::Nothing), Ok(r"(D)\1".to_owned()));
-		assert_eq!(ere(r"\(\w\)\(\s\)\1", StrayLetter::Nothing), Ok(r"(\w)(\s)\1".to_owned()));
+		assert_eq!(ere(r"\(\D\)\1", nothing), Ok(r"(D)\1".to_owned()));
+		assert_eq!(ere(r"\(\w\)\(\s\)\1", nothing), Ok(r"(\w)(\s)\1".to_owned()));
 		assert_eq!(
-			ere_to_rust("(\\q)\\1", EscapeInterval::Repeated, StrayLetter::Nothing, BracketBackslash::Escape)
-				.as_deref(),
+			ere_to_rust("(\\q)\\1", EscapeInterval::Repeated, nothing, BracketBackslash::Escape).as_deref(),
 			Ok(r"((?:\b\B))\1")
 		);
 		// Only a list that holds a back-reference, under `-i`.
-		let list = |patterns: &[&str], ignore_case| {
-			grep_stray_letter(&patterns.iter().map(|pattern| (*pattern).to_owned()).collect::<Vec<_>>(), ignore_case)
+		let reads_nothing = |patterns: &[&str], ignore_case| {
+			let patterns: Vec<String> = patterns.iter().map(|pattern| (*pattern).to_owned()).collect();
+			matches!(grep_stray_letter(&patterns, ignore_case, &lower), StrayLetter::Nothing(_))
 		};
-		assert_eq!(list(&[r"\(\d\)\1"], true), StrayLetter::Nothing);
-		assert_eq!(list(&[r"\(\d\)\1"], false), StrayLetter::Itself);
-		assert_eq!(list(&[r"\d"], true), StrayLetter::Itself);
-		assert_eq!(list(&[r"[\1]\d"], true), StrayLetter::Itself);
+		assert!(reads_nothing(&[r"\(\d\)\1"], true));
+		assert!(!reads_nothing(&[r"\(\d\)\1"], false));
+		assert!(!reads_nothing(&[r"\d"], true));
+		assert!(!reads_nothing(&[r"[\1]\d"], true));
 		// A pattern of the list that holds a back-reference decides for them all.
-		assert_eq!(list(&[r"\d", r"\(a\)\1"], true), StrayLetter::Nothing);
-		assert_eq!(list(&[r"\d", r"\(a\)\1"], false), StrayLetter::Itself);
+		assert!(reads_nothing(&[r"\d", r"\(a\)\1"], true));
+		assert!(!reads_nothing(&[r"\d", r"\(a\)\1"], false));
 	}
 
 	/// GNU grep refuses each pattern below with exit 2 and prints no line.
