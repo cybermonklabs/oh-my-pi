@@ -225,6 +225,19 @@ describe("SessionAnonymizer", () => {
 		expect(JSON.stringify(edit("customer-acme"))).not.toContain("acme");
 	});
 
+	test("keeps a continued turn's marker, so a reload of the export keeps the turn", () => {
+		const result = msg({
+			role: "assistant",
+			content: [{ type: "text", text: "the first half of an answer about acme" }],
+			stopReason: "error",
+			continued: true,
+		});
+
+		expect(at(result, "message", "continued")).toBe(true);
+		expect(at(result, "message", "stopReason")).toBe("error");
+		expect(JSON.stringify(result)).not.toContain("acme");
+	});
+
 	test.each([null, "high"])(
 		"preserves session_init per-call revival metadata with %s thinking",
 		perCallThinkingLevel => {

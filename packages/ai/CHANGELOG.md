@@ -5,6 +5,7 @@
 ### Added
 
 - `withoutUnreplayedBlocks` and `latestHistoryRewriteAt` in `providers/transform-messages`: an assistant turn without the blocks `transformMessages` drops from it, its credential-shaped tokens redacted under the active policy, and the newest history rewrite before a turn, so callers outside `transformMessages` can count what a request sends ([#20888](https://github.com/can1357/oh-my-pi/pull/20888) by [@sjawhar](https://github.com/sjawhar))
+- `AssistantMessage.continued` marks a failed turn a later turn continued from instead of sending it again (a cut stream after visible text, a cut stream or a reasonless abort after complete tool calls, a malformed function call), set once the continuation succeeded
 
 ### Fixed
 

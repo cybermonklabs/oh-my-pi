@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -16,7 +16,7 @@ import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
 /** Larger than any value a cold entry keeps in memory. */
 const BODY = "x".repeat(4096);
@@ -181,6 +181,10 @@ async function resumeLongSession(dir: string) {
 }
 
 describe("entry patch records and the readers of a session", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
 	it("clears a replayed patch payload and keeps the patched field after a rewrite and reopen", async () => {
 		using dir = TempDir.createSync("@omp-entry-patch-");
 		const file = await writeSession(dir.path(), [
@@ -376,6 +380,81 @@ describe("entry patch records and the readers of a session", () => {
 				result: [{ type: "text", text: resultText }],
 				modelContext: "holds the result",
 			});
+		} finally {
+			await manager.close();
+		}
+	});
+
+	// A continuation marks the failed turn it continued from (`continued`) with a
+	// patch record. If the record loses the marker, a resumed session rebuilds
+	// its model context without that turn, and the continuation follows nothing.
+	it("keeps the continued marker a patch record sets on a failed turn through a resume and a full rewrite", async () => {
+		using dir = TempDir.createSync("@omp-entry-patch-");
+		const file = await writeSession(dir.path(), [
+			{ type: "message", id: "u1", parentId: null, timestamp: TIMESTAMP, message: user("go") },
+			{ type: "message", id: "a1", parentId: "u1", timestamp: TIMESTAMP, message: failedAttempt() },
+			{ type: "message", id: "a2", parentId: "a1", timestamp: TIMESTAMP, message: assistant(" and the rest.") },
+			{
+				type: "custom",
+				customType: "entry_patch",
+				id: "p1",
+				parentId: "a2",
+				timestamp: TIMESTAMP,
+				data: { patches: [{ entryId: "a1", message: { continued: true } }] },
+			},
+		]);
+		const continuedOf = (manager: SessionManager) =>
+			messagesOf(manager).map(message => (message.role === "assistant" ? message.continued : undefined));
+		const manager = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		let resumed: (true | undefined)[];
+		try {
+			resumed = continuedOf(manager);
+			await manager.rewriteEntries();
+			await manager.flush();
+		} finally {
+			await manager.close();
+		}
+		const rewritten = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			expect({ resumed, afterRewrite: continuedOf(rewritten) }).toEqual({
+				resumed: [undefined, true, undefined],
+				afterRewrite: [undefined, true, undefined],
+			});
+		} finally {
+			await rewritten.close();
+		}
+	});
+
+	// The marker belongs to an assistant turn; a record that sets it on another
+	// role is malformed, as one that sets an assistant field there is.
+	it("skips a patch record that sets the continued marker on a user message, with a warning", async () => {
+		using dir = TempDir.createSync("@omp-entry-patch-");
+		const file = await writeSession(dir.path(), [
+			{ type: "message", id: "u1", parentId: null, timestamp: TIMESTAMP, message: user("go") },
+			{ type: "message", id: "a1", parentId: "u1", timestamp: TIMESTAMP, message: assistant("done") },
+			{
+				type: "custom",
+				customType: "entry_patch",
+				id: "p1",
+				parentId: "a1",
+				timestamp: TIMESTAMP,
+				data: { patches: [{ entryId: "u1", message: { continued: true } }] },
+			},
+		]);
+		const warn = vi.spyOn(logger, "warn");
+		const manager = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			const first = messagesOf(manager)[0];
+			expect({
+				warned: warn.mock.calls.some(call => /entry patch/i.test(String(call[0]))),
+				userHasMarker: first !== undefined && "continued" in first,
+			}).toEqual({ warned: true, userHasMarker: false });
 		} finally {
 			await manager.close();
 		}

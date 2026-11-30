@@ -66,6 +66,7 @@ import {
 	type ServingModel,
 	validateRetryFallbackChains,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
+import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { scheduler } from "node:timers/promises";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -3199,6 +3200,13 @@ describe("AgentSession retry fallback", () => {
 				{ role: "developer" },
 			],
 			reminder: ["malformed"],
+			// The live context holds the reminder as a hidden custom message after the kept turn.
+			state: [
+				{ role: "user" },
+				{ role: "assistant" },
+				{ role: "custom", customType: CONTINUE_REMINDER_MESSAGE_TYPE, display: false },
+				{ role: "assistant" },
+			],
 		},
 		{
 			name: "injects a corrective developer reminder when retrying a content-less MALFORMED_RESPONSE on the same model",
@@ -3211,7 +3219,7 @@ describe("AgentSession retry fallback", () => {
 			request: [{ role: "user" }, { role: "developer" }],
 			reminder: ["malformed", "Attempt #1/1"],
 		},
-	])("$name", async ({ reply, retries, request, reminder }) => {
+	])("$name", async ({ reply, retries, request, reminder, state }) => {
 		const { session, contexts, events } = h.fallback({
 			model: GEMINI_1_5,
 			settings: { "retry.maxRetries": 1 },
@@ -3229,6 +3237,7 @@ describe("AgentSession retry fallback", () => {
 		const text = developerText(contexts[1].messages.at(-1));
 		for (const fragment of reminder) expect(text).toContain(fragment);
 		expect(lastAssistant(session).content).toEqual([{ type: "text", text: `ok:${GEMINI_1_5}` }]);
+		if (state) expect(session.agent.state.messages).toMatchObject(state);
 	});
 
 	it("retries a finish_reason error after partial text even when the failed tail was recreated mid-retry", async () => {
