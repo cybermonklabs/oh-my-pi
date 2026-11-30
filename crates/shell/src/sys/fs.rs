@@ -1382,6 +1382,46 @@ mod tests {
 		}
 	}
 
+	/// A temp name is this process's pid and a counter, so a node an earlier
+	/// process with the same pid left (one killed before its cleanup; pids
+	/// are reused within minutes on a busy machine) holds a name this
+	/// process would take: the next free name is taken instead of failing
+	/// with `EEXIST`. Both kinds: a file, and on Unix the FIFO of a process
+	/// substitution (Windows makes a named pipe there).
+	#[test]
+	fn a_temp_node_skips_names_another_process_left() {
+		let purposes: &[TempPurpose] = if cfg!(unix) {
+			&[TempPurpose::HereDoc, TempPurpose::ProcSub { output: false }]
+		} else {
+			&[TempPurpose::HereDoc]
+		};
+		for &purpose in purposes {
+			// Other tests of this process (Bazel runs them all in one) take
+			// names too, so one of this window can be held already: by them,
+			// or by a node an earlier process left. Either serves, and only
+			// the names this test made are its to remove.
+			let next = TEMP_SEQ.load(Ordering::Relaxed);
+			let mine: Vec<_> = (next..next + 4)
+				.filter_map(|seq| {
+					let path = std::env::temp_dir().join(format!("obash-{}-{seq}", std::process::id()));
+					match fs::File::create_new(&path) {
+						Ok(_) => Some(path),
+						Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+						Err(e) => panic!("{path:?}: {e}"),
+					}
+				})
+				.collect();
+			let node = temp(purpose);
+			for path in &mine {
+				fs::remove_file(path).unwrap();
+			}
+			let node = node.unwrap_or_else(|e| panic!("{purpose:?}: {e}"));
+			let path = host_path(node.path.as_ref()).unwrap().to_path_buf();
+			assert!(!mine.contains(&path), "{purpose:?} took a name already held: {path:?}");
+			fs::remove_file(&path).unwrap();
+		}
+	}
+
 	#[test]
 	fn stat_and_access_distinguish_files_dirs_and_missing_paths() {
 		let dir = std::env::temp_dir();
