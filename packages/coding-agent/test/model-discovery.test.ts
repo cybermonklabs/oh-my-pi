@@ -387,6 +387,33 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("anthropic", "anthropic/claude-opus-5-5")).toBeUndefined();
 	});
 
+	test("keeps a redirected provider's own catalog ids when they classify as no family", async () => {
+		// Inception's bundled ids (`mercury-2`, ...) classify as no family, so only
+		// catalog membership marks them as its own. Its roster is authoritative: the
+		// listed model stays, the unlisted catalog rows go, and the foreign row is dropped.
+		expect(getBundledModel("inception", "mercury-2")?.identity.class).toBe("unknown");
+		expect(getBundledModel("inception", "mercury-2.5")).toBeDefined();
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			inception: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({
+					data: ["mercury-2", "gpt-proxy-model"].map(id => ({ id, supported_endpoints: ["chat.completions"] })),
+				});
+			},
+		});
+
+		await registry.refreshProvider("inception", "online");
+		expect(registry.find("inception", "mercury-2")).toBeDefined();
+		expect(registry.find("inception", "mercury-2.5")).toBeUndefined();
+		expect(registry.find("inception", "gpt-proxy-model")).toBeUndefined();
+	});
+
 	test("a polluted bare-id cache does not load when the built-in provider is redirected", async () => {
 		// Seed the bare 'anthropic' cache with a foreign model that a gateway
 		// roster would have added before the endpoint-scoped fix.
