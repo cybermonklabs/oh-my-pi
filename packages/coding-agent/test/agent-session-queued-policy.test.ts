@@ -23,6 +23,7 @@ import {
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -55,6 +56,24 @@ function extension(name: string, handler: (event: BeforeAgentStartEvent) => Prom
 		flags: new Map(),
 		shortcuts: new Map(),
 	};
+}
+
+/**
+ * Whether `promise` settles within `turns` macrotask turns. Every session here is in memory, so work that waits on
+ * nothing the test holds settles within them; work that waits on a held handler does not settle at all.
+ */
+async function settlesWithin(promise: Promise<unknown>, turns = 200): Promise<boolean> {
+	let settled = false;
+	void promise.then(
+		() => {
+			settled = true;
+		},
+		() => {
+			settled = true;
+		},
+	);
+	for (let turn = 0; turn < turns && !settled; turn++) await setImmediate();
+	return settled;
 }
 
 describe("queued user delivery policy", () => {
@@ -1238,5 +1257,66 @@ describe("queued user delivery policy", () => {
 			expect.stringContaining("first task"),
 			expect.stringContaining("dequeued input"),
 		]);
+	});
+
+	it("ends a background delivery's preparation at an abort without waiting on a held handler, and keeps the delivery", async () => {
+		const { events, requests, delivered, pausePreparation } = setup();
+		const entered = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		pausePreparation(() => {
+			entered.resolve();
+			return held.promise;
+		});
+		// A delivery with no receipt, as an advisor note, an MCP notification or a late diagnostic is sent.
+		session.yieldQueue.register<string>("note", {
+			build: notes => ({
+				role: "custom",
+				customType: "note",
+				content: notes.join("\n"),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		session.yieldQueue.enqueue("note", "late diagnostic");
+		// A build that prepares no turn for the delivery sends it at once.
+		await Promise.race([entered.promise, session.waitForIdle()]);
+
+		const aborted = session.abort();
+		const abortSettled = await settlesWithin(aborted);
+		held.resolve();
+		await aborted;
+		await session.waitForIdle();
+
+		expect(abortSettled).toBe(true);
+		expect(events.map(event => event.reason)).toEqual(["wake"]);
+		expect(requests).toEqual([]);
+		expect(delivered.filter(message => message.role === "custom" && message.customType === "note")).toHaveLength(1);
+	});
+
+	it("ends an IRC wake's preparation at an abort without waiting on a held handler, and keeps the message", async () => {
+		const { events, delivered, pausePreparation } = setup();
+		const entered = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		// Only the first preparation is held: the message may wake again after the abort.
+		pausePreparation(() => {
+			if (events.length > 1) return Promise.resolve();
+			entered.resolve();
+			return held.promise;
+		});
+		await session.deliverIrcMessage({ id: "irc-1", from: "Peer", to: MAIN_AGENT_ID, body: "ping", ts: Date.now() });
+		// A build that prepares no turn for the wake sends it at once.
+		await Promise.race([entered.promise, session.waitForIdle()]);
+
+		await session.abort();
+		const idleSettled = await settlesWithin(session.waitForIdle());
+		held.resolve();
+		await session.waitForIdle();
+
+		expect(idleSettled).toBe(true);
+		expect(events[0]?.reason).toBe("wake");
+		expect(
+			delivered.filter(message => message.role === "custom" && message.customType === "irc:incoming"),
+		).toHaveLength(1);
 	});
 });

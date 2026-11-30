@@ -74,6 +74,7 @@
 - A classifier refusal (`stopDetails.type` `refusal` or `sensitive`, of any category) is now sent again, unchanged, to the model that refused it, up to two times for each model and inside `retry.maxRetries`, before turn recovery walks `retry.fallbackChains`; with no chain, the turn ends only after those retries. An advisor resends a refused batch to its model the same two times before it strips the primary's reasoning or switches models; an OpenAI `cyber_policy` refusal is still never sent again.
 - Shared inherited skill lists across in-thread subagents to reduce memory retained by kept-alive subagents ([#20857](https://github.com/can1357/oh-my-pi/pull/20857) by [@sjawhar](https://github.com/sjawhar))
 - `before_agent_start` also fires, with `reason: "wake"` and an empty `prompt`, before a run that a message starts rather than a prompt: an agent-attributed custom message sent with `triggerTurn`, an IRC wake, a background result such as an async job's, or a batch of agent messages that starts a run. Its `systemPrompt` applies to that run and its `message` is ignored, so an extension's system prompt is in every request from the first, in a resumed process too, and a run started by a message no longer makes the provider write the whole prompt to its cache again
+- An abort no longer waits for a `before_agent_start` handler that is still running, for a prompt or for a run a message starts: the turn's preparation ends at once, and the handler's dialogs and side turns are cancelled
 
 ### Fixed
 

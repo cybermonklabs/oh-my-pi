@@ -2531,7 +2531,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the transition before building the turn from a consistent contract.
 			await this.whenWorkPoolYieldSettled();
 			// The turn applies the extensions' system prompt, as every run start does. Its preparation awaits, so it runs
-			// before the checks below, and it commits right before the dispatch.
+			// before the checks below, and it commits right before the dispatch. An abort ends its waits and hooks at once,
+			// as it ends a prompt's setup.
+			const setupAbort = new AbortController();
+			this.#promptSetupAbortController = setupAbort;
 			let preparation: QueuedMessagePreparation;
 			try {
 				preparation = await this.#prepareAgentStart(
@@ -2539,7 +2542,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					"",
 					undefined,
 					generation,
-					undefined,
+					setupAbort.signal,
 					"direct",
 					"wake",
 				);
@@ -2547,6 +2550,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// The records keep their place in the transcript, without a turn.
 				this.#recordWithoutTurn(records);
 				throw error;
+			} finally {
+				if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
 			}
 			// A session transition (/new, switchSession) can commit during the wait above: it
 			// clears the IRC queues and bumps #sessionGeneration so the outgoing transcript's
@@ -3461,7 +3466,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A transition swaps the transcript under the agent: hold idle deliveries until it
 			// settles, so a result from the outgoing session cannot start a turn in the target.
 			isStreaming: () => this.isStreaming || this.isSessionTransitioning,
-			injectIdle: async messages => {
+			injectIdle: async (messages, signal) => {
 				const first = messages[0];
 				if (!first) return;
 				if (this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) {
@@ -3488,15 +3493,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				try {
 					// The turn applies the extensions' system prompt, as every run start does. A run that started during
 					// the preparation keeps its own and takes the deliveries as asides, as an IRC wake's records go to a
-					// running turn, so a delivery with no receipt is not lost; an abort during it folds the results into
-					// context as the interrupt above does, unless the transcript they were sent to was replaced.
+					// running turn, so a delivery with no receipt is not lost. An abort cancels the flush's `signal`, which
+					// ends the preparation's waits and hooks at once, since abort() waits for this flush; it folds the
+					// results into context as the interrupt above does, unless the transcript they were sent to was replaced.
 					const sessionGeneration = this.#sessionGeneration;
 					const preparation = await this.#prepareAgentStart(
 						first,
 						"",
 						undefined,
 						this.#promptGeneration,
-						undefined,
+						signal,
 						"direct",
 						"wake",
 					);
@@ -3540,7 +3546,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 								return;
 							}
 						}
-						await run();
+						await run(signal);
 					},
 					{
 						delayMs: 1,
@@ -11468,7 +11474,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Stage extension results; committing them must remain synchronous with delivery validation.
 	 *
-	 * `signal` cancels awaited setup (memory auto-recall) for both direct and queued turns.
+	 * `signal` cancels awaited setup (the MCP discovery wait, memory auto-recall and the handlers) for both direct and
+	 * queued turns.
 	 * `origin` decides the disposal contract: a direct prompt admitted before {@link beginDispose}
 	 * still runs to a settled turn, while a queued turn never starts on a disposed session.
 	 * `reason: "wake"` prepares a run that a message starts, not a prompt: it builds no memory recall, gives the
@@ -11514,7 +11521,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					: undefined;
 			if (!isCurrent()) return cancelled;
 			const base = basePreparation?.systemPrompt ?? sourceBase;
-			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, base, reason);
+			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, base, reason, signal);
 			if (!isCurrent()) return cancelled;
 			// Overrides are opaque replacements, not string patches. Re-run only policy preparation
 			// against the winning base; discard this attempt's returned context and staged memory.
