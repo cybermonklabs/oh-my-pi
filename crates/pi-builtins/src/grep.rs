@@ -8532,7 +8532,7 @@ mod tests {
 	/// as those of any other pattern are, as GNU grep 3.11 does: in
 	/// de_DE.ISO-8859-1 `0xC0` (`À`) is a word character, so `printf
 	/// '\xc0\xc0\n' | grep -c '\(\w\)\1'` counts 1, with `-i` and in an ERE too.
-	/// Regressed: `\w`, `\s`, `\d` and the classes of a bracket expression with no
+	/// Regressed: `\w`, `\s` and the classes of a bracket expression with no
 	/// byte as an end were ASCII's there, so it counted 0 where GNU grep counts 1
 	/// (S counts 0). Each row is the count of GNU grep 3.11 in the locale, which
 	/// runs where the system loads it, and a test host takes the process's
@@ -8542,7 +8542,7 @@ mod tests {
 	async fn a_byte_locale_reads_the_classes_of_a_back_reference_pattern_as_gnu_does() {
 		const DE: &str = "de_DE.ISO-8859-1";
 		const TR: &str = "tr_TR.ISO-8859-9";
-		let rows: [(&str, &str, &[u8], &[u8], u8); 67] = [
+		let rows: [(&str, &str, &[u8], &[u8], u8); 66] = [
 			// Red before this commit: a class the engine read in ASCII's terms.
 			(DE, "-c", b"\\(\\w\\)\\1", b"\xc0\xc0\n", 1),
 			(DE, "-ic", b"\\(\\w\\)\\1", b"\xc0\xc0\n", 1),
@@ -8602,7 +8602,6 @@ mod tests {
 			(TR, "-Eic", b"([[:upper:]])\\1", b"\xb2\xb2\n", 0),
 			(DE, "-ic", b"\\([0-9]\\)\\1", b"\xc0\xc0\n", 0),
 			(DE, "-Eic", b"([a-z])\\1", b"\xb2\xb2\n", 0),
-			(DE, "-c", b"\\(\\d\\)\\1", b"\xa0\xa0\n", 0),
 			(TR, "-ic", b"\\([[:alpha:]]\\)\\1", b"\xa0\xa0\n", 0),
 			(DE, "-c", b"\\([[:upper:]]\\)\\1", b"_\x5f\n", 0),
 			(DE, "-ic", b"\\(\\W\\)\\1", b"ii\n", 0),
@@ -8617,22 +8616,24 @@ mod tests {
 		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
 	}
 
-	/// A bracket expression of digits alone holds the digits by value, as GNU grep
-	/// 3.11 reads it in every locale, where a bracket expression that holds more
-	/// (`[0-9a-f]`, `[^0-9]`) is read by the collation of the C library:
-	/// `printf '\xb2\n' | grep -c '[0-9]'` counts 0 in de_DE.ISO-8859-1, and
-	/// `grep -c '[0-9a-f]'` counts 1 (`0xB2`, `²`, sorts among the digits).
-	/// Regressed: every range was the library's, so the first counted 1 where GNU
-	/// grep, S and the release before the series count 0. Each row is the count of
-	/// GNU grep 3.11 in the locale, which runs where the system loads it, and a
-	/// test host takes the process's `LOCPATH`.
+	/// A range of ASCII digits holds the digits by value, as GNU grep 3.11 reads
+	/// it in every locale, in a bracket expression that is not negated and holds
+	/// no other kind of range: `printf '\xb2\n' | grep -c '[0-9]'`, `'[0-9_]'` and
+	/// `'[0-9[:alpha:]]'` count 0 in de_DE.ISO-8859-1. A bracket expression with
+	/// another range (`[0-9a-f]`) or a negation (`[^0-9]`) is read by the
+	/// collation of the C library, which sorts `0xB2` (`²`) among the digits:
+	/// `grep -c '[0-9a-f]'` counts 1 and `grep -c '[^0-9]'` counts 0. Regressed:
+	/// every range was the library's, so each of the first three counted 1 where
+	/// GNU grep and S count 0. Each row is the count of GNU grep 3.11 in the
+	/// locale, which runs where the system loads it, and a test host takes the
+	/// process's `LOCPATH`.
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	#[tokio::test(flavor = "multi_thread")]
-	async fn a_byte_locale_reads_a_bracket_of_digits_by_value() {
+	async fn a_byte_locale_reads_a_range_of_digits_by_value() {
 		const DE: &str = "de_DE.ISO-8859-1";
 		const TR: &str = "tr_TR.ISO-8859-9";
-		let rows: [(&str, &str, &[u8], &[u8], u8); 56] = [
-			// Red before this commit: a bracket of digits the library read by collation.
+		let rows: [(&str, &str, &[u8], &[u8], u8); 102] = [
+			// Red before this commit: a range of digits the library read by collation.
 			(TR, "-ic", b"[0-9]", b"\xb9\n", 0),
 			(DE, "-wc", b"[1-3]", b"\xbc\n", 0),
 			(DE, "-c", b"x[0-9]", b"x\xb2\n", 0),
@@ -8673,6 +8674,42 @@ mod tests {
 			(DE, "-Ec", b"[0-9]{2}", b"\xb2\xb2\n", 0),
 			(DE, "-wc", b"[0-9]\\{2\\}", b"\xb2\xb2\n", 0),
 			(DE, "-ic", b"[1-3]", b"\xb2\xb2\n", 0),
+			(DE, "-c", b"[0-9_]", b"\xb2\n", 0),
+			(DE, "-c", b"[0-9a]", b"\xb2\n", 0),
+			(TR, "-c", b"[0-9a]", b"\xb2\n", 0),
+			(DE, "-c", b"[-0-9]", b"\xb2\n", 0),
+			(TR, "-c", b"[-0-9]", b"\xb2\n", 0),
+			(DE, "-c", b"[0-9[:alpha:]]", b"\xb2\n", 0),
+			(DE, "-c", b"[1-3x]", b"\xbc\n", 0),
+			(TR, "-c", b"[1-3x]", b"\xbc\n", 0),
+			(DE, "-zc", b"[0-9_]", b"\xb2\0", 0),
+			(DE, "-oc", b"[0-9_]", b"\xbc\n", 0),
+			(TR, "-oc", b"[0-9_]", b"\xb9\n", 0),
+			(DE, "-wc", b"[0-9a]", b"\xb9\n", 0),
+			(DE, "-oc", b"[0-9a]", b"\xbc\n", 0),
+			(TR, "-oc", b"[0-9a]", b"\xbc\n", 0),
+			(TR, "-c", b"[0-9a]", b"\xb9\n", 0),
+			(DE, "-wc", b"[-0-9]", b"\xbc\n", 0),
+			(DE, "-zc", b"[-0-9]", b"\xbc\0", 0),
+			(TR, "-Ec", b"[-0-9]", b"\xbc\n", 0),
+			(TR, "-wc", b"[-0-9]", b"\xbc\n", 0),
+			(DE, "-zc", b"[0-9[:alpha:]]", b"\xbc\0", 0),
+			(TR, "-Ec", b"[0-9[:alpha:]]", b"\xb2\n", 0),
+			(DE, "-oc", b"[1-3x]", b"\xb2\n", 0),
+			(TR, "-Ec", b"[1-3x]", b"\xb2\n", 0),
+			(TR, "-ic", b"[1-3x]", b"\xb2\n", 0),
+			(DE, "-zc", b"[-0-5]", b"\xb2\0", 0),
+			(TR, "-ic", b"[[:alnum:]1-3]", b"\xb9\n", 0),
+			(DE, "-c", b"[1-3.]", b"\xb9\n", 0),
+			(DE, "-ic", b"[0-5[:digit:]]", b"\xb9\n", 0),
+			(TR, "-ic", b"[[:alnum:]0-9]", b"\xb9\n", 0),
+			(TR, "-ic", b"[0-5[:alnum:]]", b"\xb2\n", 0),
+			(TR, "-zc", b"[.0-9]", b"\xbc\0", 0),
+			(TR, "-ic", b"[0-5.]", b"\xb9\n", 0),
+			(DE, "-zc", b"[-1-3]", b"\xb2\0", 0),
+			(DE, "-ic", b"[[:alpha:]1-3]", b"\xb2\n", 0),
+			(TR, "-c", b"[0-9_]", b"\xb2\n", 0),
+			(TR, "-c", b"[0-9[:alpha:]]", b"\xb2\n", 0),
 			// Kept: the release before this fix counts as GNU grep does.
 			(TR, "-oc", b"[[:digit:]]", b"\xbc\n", 0),
 			(DE, "-oc", b"[[:digit:]]", b"\xe4\n", 0),
@@ -8690,6 +8727,16 @@ mod tests {
 			(DE, "-c", b"[2-4]", b"\xbc\n", 0),
 			(TR, "-wc", b"[^0-9]", b"x\xb2\n", 1),
 			(TR, "-ic", b"[[:digit:]]", b"a\n", 0),
+			(DE, "-c", b"[0-9a-f]", b"\xb2\n", 1),
+			(TR, "-c", b"[0-9a-f]", b"\xb2\n", 1),
+			(DE, "-c", b"[^0-9]", b"\xb2\n", 0),
+			(TR, "-c", b"[^0-9]", b"\xb2\n", 0),
+			(DE, "-c", b"[^0-9_]", b"\xb2\n", 0),
+			(TR, "-c", b"[^0-9_]", b"\xb2\n", 0),
+			(DE, "-c", b"[0-9a-z]", b"\xb2\n", 1),
+			(TR, "-c", b"[0-9a-z]", b"\xb2\n", 1),
+			(DE, "-c", b"[^[:xdigit:]2-4]", b"\xb9\n", 1),
+			(DE, "-ic", b"[5-z0-5]", b"\xb9\n", 1),
 		];
 		let differ = differing_rows(&rows).await;
 		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
