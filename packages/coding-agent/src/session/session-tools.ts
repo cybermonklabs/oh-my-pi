@@ -1037,6 +1037,9 @@ function instructionSectionNoticeDetails(message: CustomMessage): InstructionSec
 	return text === undefined ? { digest, kind, name, ordinal, change } : { digest, kind, name, ordinal, change, text };
 }
 
+/** No instruction sections changed: what a base that is this process's own build differs in from itself. */
+const NO_SECTION_CHANGES: ReadonlyMap<string, PromptSectionChange> = new Map();
+
 /** An instruction-section notice in a context, with its details. */
 interface ToldSection {
 	readonly message: CustomMessage;
@@ -3793,15 +3796,17 @@ export class SessionTools {
 	 * whichever branch ({@link #recordedHold}), a record dated after the
 	 * clock counting from now; a restored prompt is released as soon as that or
 	 * any other reason to keep it ends ({@link replaceRestoredPromptIfDue}).
-	 * A stored prompt that holds no setting withholds only what its own build
-	 * changes, and each changed instruction section (of the appended text, a
-	 * context file, the skills list) reaches the model as an
-	 * instruction-section notice at the first request's tail
-	 * ({@link missingContextNotices}): the change is told in full
-	 * ({@link WithheldChange.toldInFull}), so no age releases it, and the
-	 * stored prompt is kept until a lapse, a compaction, a change of the model
-	 * or a move to another transcript, a later restart's included (its hold
-	 * record carries the mark).
+	 * A stored prompt for which no setting is held or changed since its build
+	 * (the record names the settings that build read, each at its live value)
+	 * withholds only what its own build changes in the instruction texts, and
+	 * each changed instruction section (of the appended text, a context file,
+	 * the skills list) reaches the model as an instruction-section notice at
+	 * the first request's tail ({@link missingContextNotices}): the change is
+	 * told in full ({@link WithheldChange.toldInFull}), so no age releases it,
+	 * and the stored prompt is kept until a lapse, a compaction, a change of
+	 * the model or a move to another transcript, a later restart's included
+	 * (its hold record carries the mark). A setting held, or changed while no
+	 * process ran, is told by nothing, so it keeps the five-minute bound.
 	 * The settings a held change the session records holds go into the
 	 * settings notice ({@link takeSettingsNotice}), each with the value the
 	 * stored prompt was built with, so the model learns of a change held
@@ -3899,15 +3904,24 @@ export class SessionTools {
 		const before = recorded ? this.#heldSettingValues(recorded.settings) : new Map<AnySetting, unknown>();
 		// The session records a held change of a setting the model cannot be told of: this process's own build goes out.
 		if (!before) return false;
+		// The values a change's notice and records name as the ones the prompt was built with are the stored build's.
+		const storedRead = stored.settingsRead && this.#storedSettingsRead(stored.settingsRead);
+		// What the stored prompt withholds is told in full when no setting is held or changed since its build: the
+		// instruction-section notices tell only the instruction texts. A record that does not name its build's reads
+		// cannot show that no setting changed.
+		const settingsUnchanged =
+			storedRead !== undefined &&
+			![...storedRead.keys()].some(setting => this.#readAtOtherValue(storedRead, setting));
+		const toldInFull = before.size === 0 && settingsUnchanged && (recorded?.toldInFull ?? true);
 		const restoredPrompt: RestoredPrompt = {
 			base: stored.blocks,
-			// The earliest the session records, else the restore. With no setting held, what the prompt withholds is
-			// told in full, unless a record of a change that was not dates it.
+			// The earliest the session records, else the restore. Records of a change told in full bound nothing, so a
+			// change that is not (a setting changed since) dates from the restore.
 			...this.#withheldChange(
 				promptDigest,
-				recorded?.since ?? Date.now(),
+				recorded && (toldInFull || !recorded.toldInFull) ? recorded.since : Date.now(),
 				recorded !== undefined,
-				before.size === 0 && (recorded?.toldInFull ?? true),
+				toldInFull,
 			),
 			id: crypto.randomUUID(),
 			before,
@@ -3921,8 +3935,7 @@ export class SessionTools {
 			settingsRead: this.#promptSettingsRead,
 		};
 		this.#baseSystemPrompt = stored.blocks;
-		// The values a change's notice and records name as the ones the prompt was built with are the stored build's.
-		if (stored.settingsRead) this.#promptSettingsRead = this.#storedSettingsRead(stored.settingsRead);
+		if (storedRead) this.#promptSettingsRead = storedRead;
 		this.#basePromptRestored = true;
 		this.#restoredPrompt = restoredPrompt;
 		this.#applyAgentSystemPrompt(stored.blocks);
@@ -4285,9 +4298,9 @@ export class SessionTools {
 	 * The notices derived from the context that a request lacks, given its custom messages `byType`, its
 	 * `systemPrompt` and the enabled tool names: {@link #xdevMountNotice} (unless a prompt deferred it, see
 	 * {@link takeXdevMountNotice}), {@link takeToolRosterNotice}, the instruction-section notices of a kept restored
-	 * transcript prompt ({@link #instructionSectionNotices}) and the {@link historyNotices}, each built from the
-	 * messages of its own kind. The prompt carries them before its message; a request whose context lost one since (a
-	 * compaction between tool calls) or that a change since leaves untold gets it here.
+	 * transcript prompt, or of a reverted change ({@link #instructionSectionNotices}), and the {@link historyNotices},
+	 * each built from the messages of its own kind. The prompt carries them before its message; a request whose context
+	 * lost one since (a compaction between tool calls) or that a change since leaves untold gets it here.
 	 */
 	missingContextNotices(
 		byType: CustomMessagesByType,
@@ -4326,22 +4339,29 @@ export class SessionTools {
 	 * transcript prompt is kept: one for each instruction section this process's own build adds, changes or removes
 	 * ({@link #restoredSections}) that the newest notice of it in the context does not give so, and one for each
 	 * section such a notice names that the build leaves as the prompt has it (a later restart's build holds the
-	 * prompt's text again). None once the prompt is released: the system prompt then carries the current texts.
+	 * prompt's text again). With no restored prompt kept, and none restored by this process, the base is this
+	 * process's own build: where it is the prompt the notices name (a change reverted before this process started, so
+	 * its build has that prompt's bytes again), each section they told goes back to the prompt's text, by a reverted
+	 * notice after them, which keeps the prefix. A base of other bytes carries the current texts, and its requests
+	 * leave those notices out ({@link withoutReleasedSectionNotices}).
 	 */
 	#instructionSectionNotices(told: readonly AgentMessage[]): CustomMessage<InstructionSectionNoticeDetails>[] {
 		const restored = this.#keptRestoredPrompt();
-		if (!restored) return [];
-		const { changes } = this.#restoredSections(restored);
-		const given = toldSections(told, restored.digest);
+		// A prompt this process restored and released keeps the bytes its notices told of only when its held settings
+		// were set back ({@link replaceRestoredPromptIfDue}), and its notices still tell the instruction texts as they are.
+		if (!restored && (told.length === 0 || this.#basePromptRestored)) return [];
+		const digest = restored?.digest ?? this.currentPromptDigest();
+		const changes = restored ? this.#restoredSections(restored).changes : NO_SECTION_CHANGES;
+		const given = toldSections(told, digest);
 		const notices: CustomMessage<InstructionSectionNoticeDetails>[] = [];
 		for (const [key, change] of changes) {
 			const newest = given.get(key);
 			if (newest && tellsSectionAsDue(newest.details, change)) continue;
-			notices.push(instructionSectionNotice(restored.digest, change, change.change, change.text));
+			notices.push(instructionSectionNotice(digest, change, change.change, change.text));
 		}
 		for (const [key, newest] of given) {
 			if (changes.has(key) || tellsSectionAsDue(newest.details, undefined)) continue;
-			notices.push(instructionSectionNotice(restored.digest, newest.details, "reverted", undefined));
+			notices.push(instructionSectionNotice(digest, newest.details, "reverted", undefined));
 		}
 		return notices;
 	}

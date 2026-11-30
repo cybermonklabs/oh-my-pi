@@ -47,6 +47,8 @@ interface ProcessRun {
 	promptDigests: unknown[];
 	/** How many prompts the branch stores for a resumed process to send again (`system-prompt` records) at exit. */
 	storedPrompts: number;
+	/** The `system-prompt-hold` records on the branch when the process exits. */
+	holds: unknown[];
 	/** The prompt-cache entry the transcript left, as the process judged it before its first request. */
 	cacheEntryAtStart: ObservedPromptCacheEntry | undefined;
 }
@@ -114,6 +116,11 @@ function branchRecords(sessionManager: SessionManager, customType: string): unkn
 		.flatMap(entry => (entry.type === "custom" && entry.customType === customType ? [entry.data] : []));
 }
 
+/** Appended operator text of two sections, `# Role` and `# Rules`, its rules section `rules`. */
+function roleAndRules(rules: string): string {
+	return `# Role\n${ROLE}\n\n# Rules\n${rules}`;
+}
+
 describe("system prompt of a resumed session", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -167,7 +174,8 @@ describe("system prompt of a resumed session", () => {
 			if (!file) throw new Error("Expected a persisted session");
 			const promptDigests = branchRecords(sessionManager, "system-prompt-digest");
 			const storedPrompts = branchRecords(sessionManager, "system-prompt").length;
-			return { requests, sessionFile: file, promptDigests, storedPrompts, cacheEntryAtStart };
+			const holds = branchRecords(sessionManager, "system-prompt-hold");
+			return { requests, sessionFile: file, promptDigests, storedPrompts, holds, cacheEntryAtStart };
 		} finally {
 			await session.dispose();
 			authStorage.close();
@@ -271,15 +279,14 @@ describe("system prompt of a resumed session", () => {
 	it("R4: a restart after one appended section changed sends the stored system prompt and one section notice", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
-		const appended = (rules: string) => `# Role\n${ROLE}\n\n# Rules\n${rules}`;
 		const live = await runProcess(
 			tempDir,
-			{ agentsMd: "Build with make.", appendSystemPrompt: appended("Run the parser tests before each commit.") },
+			{ agentsMd: "Build with make.", appendSystemPrompt: roleAndRules("Run the parser tests before each commit.") },
 			["first"],
 		);
 		const resumed = await runProcess(
 			tempDir,
-			{ agentsMd: "Build with make.", appendSystemPrompt: appended("Run the parser tests after each commit.") },
+			{ agentsMd: "Build with make.", appendSystemPrompt: roleAndRules("Run the parser tests after each commit.") },
 			["second"],
 			live.sessionFile,
 		);
@@ -543,5 +550,93 @@ describe("system prompt of a resumed session", () => {
 		expect(system).toContain("Build with ninja.");
 		expect(system).not.toContain("Build with make.");
 		expect(instructionSectionNotices(first)).toEqual([]);
+	}, 60_000);
+
+	// A setting changed in the configuration while no process ran is held by no record and told by no notice, and the
+	// instruction-section notices tell only the instruction texts: the restore is not told in full, so INFRA-4227's
+	// bound holds and the change goes out five minutes after the restore at the latest, however warm the entry stays.
+	it("R5: a setting changed in the config while no process ran goes out within five minutes of the restore", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		await Bun.write(overlay, OVERLAY);
+		const inputs = { agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay };
+		const live = await runProcess(tempDir, inputs, ["first"]);
+		await Bun.write(overlay, `${OVERLAY}personality: pragmatic\n`);
+		// What a process started on the changed settings sends.
+		const fresh = await runProcess(tempDir, inputs, ["a fresh session"]);
+		// A call every minute keeps the one-hour entry warm.
+		setClock(0);
+		const resumed = await runProcess(tempDir, inputs, [], live.sessionFile, async session => {
+			for (let minute = 0; minute <= 5; minute++) {
+				setClock(minute * MINUTE_MS);
+				await session.prompt(`a call at minute ${minute}`);
+			}
+		});
+
+		const stored = withoutCacheControl(live.requests[0]?.system);
+		const changed = withoutCacheControl(fresh.requests[0]?.system);
+		// Precondition: the changed setting moves the prompt.
+		expect(changed).not.toBe(stored);
+		const sent = resumed.requests.map(request => withoutCacheControl(request.system));
+		expect(sent.slice(0, 5)).toEqual(Array<string>(5).fill(stored));
+		expect(sent[5]).toBe(changed);
+		// The hold the restore recorded is bounded: it carries no told-in-full mark.
+		expect(resumed.holds).toEqual([{ digest: live.promptDigests.at(-1), since: expect.any(Number) }]);
+	}, 60_000);
+
+	// A change is told by its section notices while the stored prompt is kept; when it is reverted before a later
+	// restart, that process's own build is the stored prompt again, so nothing is restored, but the notices that gave
+	// the changed texts are still in the context. Each section they told is told reverted after them, which keeps the
+	// prefix, and the changed texts are never given as current again.
+	it("R4: a change reverted before a later restart gives one reverted notice per changed section, and keeps the prefix", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const original = {
+			agentsMd: "Build with make.",
+			appendSystemPrompt: roleAndRules("Run the parser tests before each commit."),
+		};
+		const live = await runProcess(tempDir, original, ["first"]);
+		const changed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: roleAndRules("Run the parser tests after each commit.") },
+			["second"],
+			live.sessionFile,
+		);
+		const reverted = await runProcess(tempDir, original, ["third", "fourth"], live.sessionFile);
+
+		const told = changed.requests.at(-1);
+		const [third, fourth] = reverted.requests;
+		if (!told || !third || !fourth) throw new Error("Expected the three processes' requests");
+		// Preconditions: the changed process restored the stored prompt and told both sections' new texts.
+		const changedNotices = instructionSectionNotices(told);
+		expect(changedNotices).toHaveLength(2);
+		expect(changedNotices[0]).toContain("Build with ninja.");
+		expect(changedNotices[1]).toContain("after each commit");
+		// The reverted process sends the stored prompt as its own build, and each request continues the one before.
+		expect(withoutCacheControl(third.system)).toBe(withoutCacheControl(live.requests[0]?.system));
+		for (const [earlier, later] of [
+			[told, third],
+			[third, fourth],
+		] as const) {
+			expect({
+				continues: continuesCachedPrompt(earlier, later),
+				difference: firstPromptDifference(earlier, later),
+			}).toEqual({ continues: true, difference: undefined });
+		}
+		// After the two notices of the changed texts come one reverted notice per section, at the first request.
+		const notices = instructionSectionNotices(third);
+		expect(notices.slice(0, 2)).toEqual(changedNotices);
+		expect(notices).toHaveLength(4);
+		const [file, rules] = notices.slice(2);
+		expect(file).toContain(tempDir.join("AGENTS.md"));
+		expect(rules).toContain("`Rules`");
+		for (const notice of [file, rules]) {
+			expect(notice).toContain("applies as your system prompt gives it");
+			expect(notice).not.toContain("Build with ninja.");
+			expect(notice).not.toContain("after each commit");
+		}
+		// No later request gives the changed texts as current again, nor repeats the reverted notices.
+		expect(instructionSectionNotices(fourth)).toEqual(notices);
 	}, 60_000);
 });
