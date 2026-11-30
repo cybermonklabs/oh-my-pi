@@ -37,6 +37,7 @@
 - Subagents no longer spawn their own subagents by default: `task.maxRecursionDepth` now defaults to `1`. Set it to `2` or higher (or `-1` for unlimited) to restore nesting.
 - `timeout` in the bash tool now also kills what its command leaves running once the command ends, such as a server a test started and never stopped. Programs started with `nohup`, daemons that detach themselves, and everything under `timeout --foreground` keep running.
 - In Tern, what you type after `@` stays in your message. The `@` list reads upward from the scope bar, best match at the bottom, ↑ moves up through it, and the bar completes what you typed with the highlighted match.
+- Shared inherited skill lists across in-thread subagents to reduce memory retained by kept-alive subagents ([#20857](https://github.com/can1357/oh-my-pi/pull/20857) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
