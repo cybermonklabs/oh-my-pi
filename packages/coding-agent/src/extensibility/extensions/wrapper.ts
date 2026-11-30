@@ -9,7 +9,7 @@ import {
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
+import { jsonDeepEquals, prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
@@ -375,11 +375,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// short-circuit above.
 		// Compare against `acpApprovedArgs` before `resolveApproval` runs: `EditTool.#inspect`
 		// caches a non-wire `Symbol(edit.inspection)` property on `resolvedArgs`, which
-		// makes `Bun.deepEquals` return `false` even when no extension rewrote the input.
+		// makes `jsonDeepEquals` return `false` even when no extension rewrote the input. Both sides are
+		// JSON data, as deep as a transcript line holds.
 		const acpBypass =
 			context !== undefined &&
 			Object.hasOwn(context, "acpApprovedArgs") &&
-			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
+			jsonDeepEquals(effectiveParams, context.acpApprovedArgs);
 		const resolvedArgs = approvalArgs(effectiveParams, context);
 		this.tool.bindApprovalTargets?.(resolvedArgs);
 		const resolved = resolveApproval(
