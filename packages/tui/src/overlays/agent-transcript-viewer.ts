@@ -28,11 +28,9 @@ import { formatKeyHint, formatKeyHints, type KeyId } from "../app-keybindings";
 import { editorKey } from "../chrome/keybinding-hints";
 import type { MessageRenderer } from "../chat/extension-types";
 import type { AgentLifecycleLike } from "./agent-hub-types";
-import type { AgentHubRegistry, AgentMetricsSummary, AgentRecordLike, AgentStatus } from "./agent-hub-types";
-import type { AgentProgress } from "../tools/task";
+import type { AgentHubRegistry, AgentStatus } from "./agent-hub-types";
 import type { SessionMessageEntryLike } from "../chat/transcript-entry";
-import type { SessionObserverRegistry } from "./session-observer-registry";
-import { progressMetrics } from "./agent-hub-projection";
+import type { ObservableSession, SessionObserverRegistry } from "./session-observer-registry";
 import { getEditorTheme, theme } from "../theme/theme";
 import { matchesSelectDown, matchesSelectUp } from "../keybinding-matchers";
 import type { AgentHubRemote } from "./agent-hub";
@@ -169,14 +167,6 @@ function statusBadge(status: AgentStatus): string {
 		case "aborted":
 			return theme.fg("error", "aborted");
 	}
-}
-
-/** Figures of the viewer's stats line: the observed run's progress, else the usage the agent's record keeps. */
-export function agentStats(
-	progress: AgentProgress | undefined,
-	history: AgentRecordLike["history"],
-): AgentMetricsSummary | undefined {
-	return progressMetrics(progress) ?? history?.metrics;
 }
 
 export class AgentTranscriptViewer implements Component {
@@ -629,9 +619,9 @@ export class AgentTranscriptViewer implements Component {
 		const ref = this.#deps.registry.get(this.#deps.agentId);
 		const notice = this.#notice ?? (this.#remoteError && !this.#builder.isEmpty ? this.#remoteError : undefined);
 		const placeholder = this.#builder.isEmpty ? this.#placeholder(NATIVE_LINE_WIDTH) : undefined;
-		const usage = agentStats(this.#deps.observers?.getSession(this.#deps.agentId)?.progress, ref?.history);
-		const stats = usage
-			? [usage.contextTokens, usage.contextWindow, usage.durationMs, usage.tools, usage.cost]
+		const progress = this.#deps.observers?.getSession(this.#deps.agentId)?.progress;
+		const stats = progress
+			? [progress.contextTokens, progress.contextWindow, progress.durationMs, progress.toolCount, progress.cost]
 			: undefined;
 		const signature = JSON.stringify([
 			ref?.status,
@@ -680,33 +670,42 @@ export class AgentTranscriptViewer implements Component {
 			);
 		}
 		if (this.#editor) children.push(this.#editor);
-		if (usage) {
+		if (progress) {
 			const statSpans: TspSpan[] = [];
 			const sep = (): void => {
 				if (statSpans.length > 0) statSpans.push(span(theme.sep.dot, "dim"));
 			};
-			if (usage.tools > 0) {
-				statSpans.push(span(`${formatNumber(usage.tools)} ${theme.icon.extensionTool}`, "dim"));
+			if (progress.toolCount > 0) {
+				statSpans.push(span(`${formatNumber(progress.toolCount)} ${theme.icon.extensionTool}`, "dim"));
 			}
-			if (usage.contextTokens && usage.contextTokens > 0 && !(usage.contextWindow && usage.contextWindow > 0)) {
+			if (
+				progress.contextTokens &&
+				progress.contextTokens > 0 &&
+				!(progress.contextWindow && progress.contextWindow > 0)
+			) {
 				sep();
-				statSpans.push(span(formatNumber(usage.contextTokens), "dim"));
+				statSpans.push(span(formatNumber(progress.contextTokens), "dim"));
 			}
-			if (usage.durationMs > 0) {
+			if (progress.durationMs > 0) {
 				sep();
-				statSpans.push(span(formatDuration(usage.durationMs), "dim"));
+				statSpans.push(span(formatDuration(progress.durationMs), "dim"));
 			}
-			if (usage.cost > 0) {
+			if (progress.cost > 0) {
 				sep();
-				statSpans.push(span(`$${usage.cost.toFixed(2)}`, "statusLineCost"));
+				statSpans.push(span(`$${progress.cost.toFixed(2)}`, "statusLineCost"));
 			}
 			const statsRow: NativeChild[] = [];
-			if (usage.contextTokens && usage.contextTokens > 0 && usage.contextWindow && usage.contextWindow > 0) {
-				const fraction = usage.contextTokens / usage.contextWindow;
+			if (
+				progress.contextTokens &&
+				progress.contextTokens > 0 &&
+				progress.contextWindow &&
+				progress.contextWindow > 0
+			) {
+				const fraction = progress.contextTokens / progress.contextWindow;
 				statsRow.push(
 					node("progress", {
 						value: Math.min(1, fraction),
-						label: formatContextUsage(fraction * 100, usage.contextWindow),
+						label: formatContextUsage(fraction * 100, progress.contextWindow),
 						max: { w: "24ch" },
 					}),
 				);
@@ -790,26 +789,25 @@ export class AgentTranscriptViewer implements Component {
 	}
 
 	#statsLine(): string {
-		const usage = agentStats(
-			this.#deps.observers?.getSession(this.#deps.agentId)?.progress,
-			this.#deps.registry.get(this.#deps.agentId)?.history,
-		);
-		if (!usage) return "";
+		const observed: ObservableSession | undefined = this.#deps.observers?.getSession(this.#deps.agentId);
+		const progress = observed?.progress;
+		if (!progress) return "";
 		const stats: string[] = [];
-		if (usage.contextTokens && usage.contextTokens > 0) {
+		if (progress.contextTokens && progress.contextTokens > 0) {
 			stats.push(
-				usage.contextWindow && usage.contextWindow > 0
-					? formatContextUsage((usage.contextTokens / usage.contextWindow) * 100, usage.contextWindow)
-					: formatNumber(usage.contextTokens),
+				progress.contextWindow && progress.contextWindow > 0
+					? formatContextUsage((progress.contextTokens / progress.contextWindow) * 100, progress.contextWindow)
+					: formatNumber(progress.contextTokens),
 			);
 		}
-		if (usage.durationMs > 0) stats.push(formatDuration(usage.durationMs));
+		if (progress.durationMs > 0) stats.push(formatDuration(progress.durationMs));
 		const parts: string[] = [];
-		if (stats.length > 0 || usage.tools > 0) {
-			const toolStat = usage.tools > 0 ? `${formatNumber(usage.tools)} ${theme.icon.extensionTool}` : "";
+		if (stats.length > 0 || progress.toolCount > 0) {
+			const toolStat =
+				progress.toolCount > 0 ? `${formatNumber(progress.toolCount)} ${theme.icon.extensionTool}` : "";
 			parts.push(theme.fg("dim", [toolStat, ...stats].filter(Boolean).join(theme.sep.dot)));
 		}
-		if (usage.cost > 0) parts.push(theme.fg("statusLineCost", `$${usage.cost.toFixed(2)}`));
+		if (progress.cost > 0) parts.push(theme.fg("statusLineCost", `$${progress.cost.toFixed(2)}`));
 		return parts.join(theme.sep.dot);
 	}
 

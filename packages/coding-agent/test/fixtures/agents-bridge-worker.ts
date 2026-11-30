@@ -11,7 +11,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
-import { type AgentHistorySummary, type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
+import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "../../src/session/irc-bridge";
 import type { QueuedMessageTarget } from "../../src/session/agent-session-types";
@@ -54,12 +54,6 @@ export interface AgentsProbe {
 	grab(id: string): Promise<number>;
 	/** CAS `setStatus` with the grabbed ref, then with a fresh one. */
 	cas(id: string, status: "idle" | "running"): Promise<{ grabbed: boolean; fresh: boolean; canonical: boolean }>;
-	/** CAS `setHistory` of `stale` with the grabbed ref, then of `fresh` with a fresh one. */
-	casHistory(
-		id: string,
-		stale: AgentHistorySummary,
-		fresh: AgentHistorySummary,
-	): Promise<{ grabbed: boolean; fresh: boolean }>;
 	/** Read a session homed elsewhere through its peer handle. */
 	peer(id: string): Promise<PeerReport>;
 	/** Subscribe to events and run state of the session of `id` through its peer handle. */
@@ -240,15 +234,6 @@ const probe: AgentsProbe = {
 		const fresh = registry.get(id);
 		const freshOk = fresh ? registry.setStatus(id, status, fresh) : false;
 		return { grabbed: grabbedOk, fresh: freshOk, canonical: fresh === registry.get(id) };
-	},
-	casHistory: async (id, stale, fresh) => {
-		const registry = AgentRegistry.global();
-		const old = grabbed.get(id);
-		if (!old) throw new Error(`nothing grabbed for ${id}`);
-		const grabbedOk = registry.setHistory(id, stale, undefined, old);
-		const current = registry.get(id);
-		const freshOk = current ? registry.setHistory(id, fresh, undefined, current) : false;
-		return { grabbed: grabbedOk, fresh: freshOk };
 	},
 	peer: async id => {
 		const registry = AgentRegistry.global();

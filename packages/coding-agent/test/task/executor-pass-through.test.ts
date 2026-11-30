@@ -48,7 +48,7 @@ import { AgentIdOwnedError, AgentLifecycleManager } from "@oh-my-pi/pi-coding-ag
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import * as labelModule from "@oh-my-pi/pi-coding-agent/task/label";
-import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/run-record";
+import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -945,8 +945,8 @@ describe("runSubprocess spawn label", () => {
 
 	it("holds a label that resolves before the agent registers for the first progress frame after started", async () => {
 		// Regression: a label that resolves before the session registers the agent sends a progress frame ahead of
-		// the registration and `started`, for an agent no registry holds yet, so the TUI makes the agent's row and
-		// drops it at once.
+		// the registration and `started`, for an agent no registry holds yet; when session creation then refuses the
+		// launch for an id another agent owns, that frame puts the refused call's label on the owner's row.
 		const id = "label-before-session";
 		const label = vi.spyOn(labelModule, "generateTaskLabel").mockResolvedValue("Trace the stale cursor");
 		// The agent's registration and its frames, in the order each happened.
@@ -1020,7 +1020,7 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 	it("records on a spawn the root its spawning session passes on: a main session's own id, a root its session holds, else none", async () => {
 		// Regression: a subagent's record names no main session, or a subagent session spawned under none passes its
 		// own session id on, or the main session's advisor passes its own `-advisor` session id on, so the status
-		// line's subagent cost leaves the agent out once its row has left at park (and in a run with no session
+		// line's subagent cost leaves the agent out once the observer drops its row (and in a run with no session
 		// file), or places it in a main session that does not exist.
 		const passedOn = [
 			// The main session's task tool passes the main session's own id.
@@ -1287,88 +1287,19 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 	});
 });
 
-describe("runSubprocess run summary", () => {
+describe("runSubprocess refused while it creates its session", () => {
 	/** The launches' artifacts directory: a run with one writes its output to `<dir>/<id>.md`. */
 	let artifactsDir: string;
 
 	beforeEach(() => {
 		AgentRegistry.resetGlobalForTests();
-		artifactsDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-subagent-run-summary-"));
+		artifactsDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-subagent-refused-output-"));
 	});
 	afterEach(() => {
 		vi.restoreAllMocks();
 		AgentRegistry.resetGlobalForTests();
 		removeSyncWithRetries(artifactsDir);
 	});
-
-	it("writes a run's summary and output path only onto the generation its launch acquired", async () => {
-		// Regression: a launch the SDK refuses, because another generation already owns its id, still writes its
-		// description, model role, usage and output path onto that generation's record as the run ends, so the Agent
-		// Hub shows the refused launch's task, model and output as the owner's once the owner's row has left.
-		const id = "same-id";
-		const registry = AgentRegistry.global();
-		// An idle generation is no dead corpse: nothing reclaims it, and the launch is refused.
-		const owner = registry.register({
-			id,
-			displayName: "task",
-			kind: "sub",
-			session: null,
-			status: "idle",
-			history: {
-				description: "Index the repository",
-				modelRole: "smol",
-				resolvedModel: "openai/gpt-5-mini",
-				resolvedModelIsFallback: false,
-				metrics: { tokens: 12_000, requests: 3, tools: 7, cost: 0.25, durationMs: 4_000 },
-				outputPath: path.join(artifactsDir, "owner", `${id}.md`),
-			},
-		});
-		const before = structuredClone(owner.history);
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async (options = {}) => {
-			// The SDK claims the id before it builds the session: a fresh spawn (`expectedAgentRef: null`) takes only
-			// an id no generation holds, and the SDK throws when the claim fails.
-			const input = {
-				id: options.agentId ?? "",
-				displayName: "task",
-				kind: "sub" as const,
-				session: null,
-				status: "running" as const,
-			};
-			const claimed =
-				options.expectedAgentRef === undefined
-					? registry.register(input)
-					: registry.registerIfAvailable(input, options.expectedAgentRef);
-			if (!claimed) throw new AgentIdOwnedError(input.id);
-			return createSessionResult(yieldEmittingSession());
-		});
-		const launch = () =>
-			runSubprocess({
-				...baseOptions,
-				id,
-				description: "Rewrite the parser",
-				modelRole: "slow",
-				artifactsDir,
-				settings: Settings.isolated({ "advisor.enabled": false }),
-			});
-
-		const refused = await launch();
-		expect(refused.exitCode).toBe(1);
-		expect(refused.error).toContain("already owned by another session generation");
-		expect(refused.outputPath).toBeUndefined();
-		expect(registry.get(id)).toBe(owner);
-		expect(owner.history).toEqual(before);
-
-		// Once the owner has left, a launch takes the id and records its own summary and output path.
-		registry.unregister(id, owner);
-		const acquired = await launch();
-		expect(acquired.exitCode).toBe(0);
-		expect(registry.get(id)?.history).toMatchObject({
-			description: "Rewrite the parser",
-			modelRole: "slow",
-			metrics: { requests: 0, tools: 0 },
-			outputPath: path.join(artifactsDir, `${id}.md`),
-		});
-	}, 15_000);
 
 	it("writes no output keyed by an id another agent takes while the launch creates its session", async () => {
 		// Regression: a launch whose id was free when it reserved it, but which session creation then refuses because
@@ -1377,7 +1308,7 @@ describe("runSubprocess run summary", () => {
 		// `agent://<id>` then serves the refused launch's output.
 		const id = "taken-id";
 		const registry = AgentRegistry.global();
-		const ownerHistory = { description: "Index the repository", modelRole: "smol" };
+		const ownerHistory = { modelRole: "smol" };
 		let owner: AgentRef | undefined;
 		let sessionCreations = 0;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {

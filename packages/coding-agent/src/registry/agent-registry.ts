@@ -52,8 +52,6 @@ export interface AgentRunLifecycle {
 
 /** Historical identity and telemetry that remain available after the live session is disposed. */
 export interface AgentHistorySummary {
-	/** The spawn's description, cut to one line (never the task text), as the agent's last run left it. */
-	description?: string;
 	/** Id of the main session whose subagent tree this agent belongs to, recorded at spawn or restore. */
 	rootSessionId?: string;
 	agent?: string;
@@ -340,16 +338,8 @@ export interface AgentRegistryApi {
 	reserveLaunch(id: string, token?: string): string | undefined;
 	/** Release the launch reservation of `id` when `token` holds it. */
 	releaseLaunch(id: string, token: string): void;
-	/**
-	 * Attach transcript-derived identity and telemetry without changing lifecycle state, when `id` still matches
-	 * `expected` and its transcript is `expectedSessionFile`, each when given.
-	 */
-	setHistory(
-		id: string,
-		history: AgentHistorySummary,
-		expectedSessionFile?: string,
-		expected?: AgentRefExpectation,
-	): boolean;
+	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
+	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean;
 	/** Transition `id` to `status` when it still matches `expected`. */
 	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean;
 	/** Record that the current run handed over its final result. */
@@ -531,24 +521,10 @@ export class AgentRegistry implements AgentRegistryApi {
 		);
 	}
 
-	/**
-	 * Attach transcript-derived identity and telemetry without changing lifecycle state, when `id` still matches
-	 * `expected` and its transcript is `expectedSessionFile`, each when given.
-	 */
-	setHistory(
-		id: string,
-		history: AgentHistorySummary,
-		expectedSessionFile?: string,
-		expected?: AgentRefExpectation,
-	): boolean {
+	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
+	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean {
 		const ref = this.#refs.get(id);
-		if (
-			!ref ||
-			(expectedSessionFile !== undefined && ref.sessionFile !== expectedSessionFile) ||
-			!this.#matchesExpected(ref, expected)
-		) {
-			return false;
-		}
+		if (!ref || (expectedSessionFile !== undefined && ref.sessionFile !== expectedSessionFile)) return false;
 		const definedHistory = Object.fromEntries(
 			Object.entries(history).filter(([, value]) => value !== undefined),
 		) as AgentHistorySummary;

@@ -1,4 +1,3 @@
-import type { AgentProgress } from "../tools/task";
 import type { AgentMetricsSummary, AgentRecordLike, AgentStatus } from "./agent-hub-types";
 import { MAIN_AGENT_ID } from "./agent-hub-types";
 import type { ObservableSession } from "./session-observer-registry";
@@ -90,8 +89,9 @@ function fallbackReadCurrent(entry: object, session: NonNullable<AgentRecordLike
 	);
 }
 
-/** Exact usage of a run from its executor progress (an observed row's, or the progress its run ended with). */
-export function progressMetrics(progress: AgentProgress | undefined): AgentMetrics | undefined {
+/** Exact observer usage for one roster entry. */
+export function progressMetrics(observed: ObservableSession | undefined): AgentMetrics | undefined {
+	const progress = observed?.progress;
 	if (!progress) return undefined;
 	const { tokens, requests, toolCount: tools, cost, durationMs } = progress;
 	if (
@@ -124,22 +124,6 @@ export function progressMetrics(progress: AgentProgress | undefined): AgentMetri
 				? progress.contextWindow
 				: undefined,
 	};
-}
-
-/**
- * Task text of a hub row: the observed row's description or task, else what the agent's record keeps (its last
- * run's description once the row has left at park, then its current activity).
- */
-export function hubTaskText(ref: AgentRecordLike, observed: ObservableSession | undefined): string | undefined {
-	return observed?.description ?? observed?.progress?.task ?? ref.history?.description ?? ref.activity;
-}
-
-/** Model role of a hub row: the observed run's, else the one the agent's record keeps. */
-export function hubModelRole(
-	ref: AgentRecordLike | undefined,
-	observed: ObservableSession | undefined,
-): string | undefined {
-	return observed?.progress?.modelRole ?? ref?.history?.modelRole;
 }
 
 /** Lifetime cost from the authoritative session index, excluding task-result child billing. */
@@ -239,7 +223,7 @@ function projectRowMetrics<TMetrics extends AgentCostSnapshot>(
 ): TMetrics | AgentMetrics | undefined {
 	const cost = live?.cost ?? ref.history?.directCost ?? retained?.cost;
 	const metrics = observed?.progress
-		? progressMetrics(observed.progress)
+		? progressMetrics(observed)
 		: (ref.history?.metrics ?? (!hasLiveSession ? retained : undefined) ?? live);
 	return metrics && cost !== undefined ? { ...metrics, cost } : metrics;
 }

@@ -79,7 +79,6 @@ import {
 	freeAgentIdForSpawn,
 } from "../registry/agent-lifecycle";
 import {
-	type AgentRef,
 	AgentRegistry,
 	type AgentRegistryApi,
 	OUTPUT_FILE_EXTENSION,
@@ -184,7 +183,6 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "./types";
 import { seanceIsolationOptions } from "./seance-policy";
-import { recordRunSummary } from "./run-record";
 import type { PreparedSeanceSession } from "./seance";
 import {
 	type AgentProgress,
@@ -2992,12 +2990,6 @@ interface FinalizeRunArgs {
 	storeMaskSettings: Settings;
 	/** The parent session's cwd, whose project secrets the mask holds. */
 	storeMaskCwd: string;
-	/**
-	 * The registry generation this run acquired, the only one its summary goes to (see {@link recordRunSummary});
-	 * undefined when startup never acquired one, as when the SDK refused a launch because another generation owns
-	 * its id.
-	 */
-	agentRef: AgentRef | undefined;
 }
 
 /**
@@ -3171,9 +3163,6 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	// A launch that never held its id sends no frame under it: the observers' row for the id is the owner's. The
 	// refused call's caller gets the refusal through the result.
 	if (!done.refused) monitor.scheduleProgress(true);
-	// The row this run's frames fed leaves when the agent parks: its record keeps what the row showed. A run that
-	// never acquired a generation writes no record: the id's record, if any, is another generation's.
-	if (args.agentRef) recordRunSummary(AgentRegistry.global(), args.agentRef, progress);
 
 	if (!done.refused) {
 		// Emit lifecycle end event after finalization so yield status is reflected
@@ -3484,15 +3473,13 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const turnStartTime = Date.now();
 		const relay = Promise.withResolvers<void>();
 		session.trackIrcReply(relay.promise);
-		// The generation whose live session runs this turn.
-		const turnRef = AgentRegistry.global().get(id);
-		const sessionFile = turnRef?.sessionFile ?? options.sessionFile ?? undefined;
+		const sessionFile = AgentRegistry.global().get(id)?.sessionFile ?? options.sessionFile ?? undefined;
 		// The parent receives this turn's outcome through an owner-routed job:
 		// ordinary async-result delivery, and what its `wait` blocks on. A
 		// parent wake owns the whole turn; a mid-turn parent request owns it only
 		// after its steer is consumed. Otherwise only an accepted yield registers
 		// a job, before the ref goes idle.
-		const ownerId = turnRef?.parentId;
+		const ownerId = AgentRegistry.global().get(id)?.parentId;
 		const ownerWoken = wakeSources(records, id).some(source => source.from === ownerId);
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
@@ -3690,7 +3677,6 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					// The live session's settings read through to the parent's.
 					storeMaskSettings: session.settings,
 					storeMaskCwd: options.storeMaskCwd,
-					agentRef: turnRef,
 				});
 			} catch (caught) {
 				finalizeError = caught;
@@ -4191,7 +4177,6 @@ async function driveFollowUpTurn(
 			// The live session's settings read through to the parent's.
 			storeMaskSettings: session.settings,
 			storeMaskCwd: options.storeMaskCwd,
-			agentRef: ref,
 		});
 	} finally {
 		releaseIrcWakes();
@@ -4441,8 +4426,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// turn instead of one this run's monitor would take as the result.
 	let releaseIrcWakes: (() => void) | undefined;
 	let registryAbortUnsubscribe: (() => void) | null = null;
-	/** The registry generation this launch acquired: the ref the SDK claimed for the id and attached the session to. */
-	let acquiredRef: AgentRef | undefined;
 	let reviveSession: AgentReviveState<WarmReviveState> | null = null;
 	let pendingSessionManager: Promise<SessionManager> | undefined;
 	let openedSessionManager: SessionManager | undefined;
@@ -4996,7 +4979,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			registry.syncSessionStatus(id, session);
 			if (options.rootSessionId !== undefined) registry.setHistory(id, { rootSessionId: options.rootSessionId });
 			const runRef = registry.get(id);
-			acquiredRef = runRef;
 			if (runRef) {
 				// Agent Hub kills bypass this run's caller signal: lifecycle.release()
 				// detaches the session and publishes an `aborted` tombstone directly.
@@ -5485,10 +5467,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			startTime,
 			storeMaskSettings: settings,
 			storeMaskCwd,
-			agentRef: acquiredRef,
 		});
-		// Like the run's summary, the output path goes only onto the generation this launch acquired.
-		if (acquiredRef) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath }, undefined, acquiredRef);
+		// A launch that never held its id records nothing on the agent that holds it.
+		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		return result;
 	} finally {
 		// The result is published: messages held during the run get their own

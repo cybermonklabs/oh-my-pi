@@ -347,8 +347,7 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 		reopen: (registry, id, expected) => registry.reopen(id, expected),
 		reserveLaunch: (registry, id, token) => bridge.reserveLaunch(registry, id, token),
 		releaseLaunch: (registry, id, token) => bridge.releaseLaunch(registry, id, token),
-		setHistory: (registry, id, history, expectedSessionFile, expected) =>
-			registry.setHistory(id, history, expectedSessionFile, expected),
+		setHistory: (registry, id, history, expectedSessionFile) => registry.setHistory(id, history, expectedSessionFile),
 		setStatus: (registry, id, status, expected) => registry.setStatus(id, status, expected),
 		markResultAccepted: (registry, id, expected, responseAt) => registry.markResultAccepted(id, expected, responseAt),
 		markRunEnded: (registry, id, expected) => registry.markRunEnded(id, expected),

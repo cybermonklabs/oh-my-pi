@@ -41,10 +41,7 @@ export type AgentRegistryProtocol = {
 	reopen: RpcMethod<[id: string, expected: AgentRef], AgentRef | undefined>;
 	reserveLaunch: RpcMethod<[id: string, token?: string], string | undefined>;
 	releaseLaunch: RpcMethod<[id: string, token: string], void>;
-	setHistory: RpcMethod<
-		[id: string, history: AgentHistorySummary, expectedSessionFile?: string, expected?: AgentRefExpectation],
-		boolean
-	>;
+	setHistory: RpcMethod<[id: string, history: AgentHistorySummary, expectedSessionFile?: string], boolean>;
 	setStatus: RpcMethod<[id: string, status: AgentStatus, expected?: AgentRefExpectation], boolean>;
 	markResultAccepted: RpcMethod<[id: string, expected?: AgentRefExpectation, responseAt?: number], boolean>;
 	markRunEnded: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;

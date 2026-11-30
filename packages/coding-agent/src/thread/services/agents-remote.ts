@@ -134,13 +134,8 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		this.#remote.callSync("releaseLaunch", id, token);
 	}
 
-	setHistory(
-		id: string,
-		history: AgentHistorySummary,
-		expectedSessionFile?: string,
-		expected?: AgentRefExpectation,
-	): boolean {
-		return this.#remote.callSync("setHistory", id, history, expectedSessionFile, expected);
+	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean {
+		return this.#remote.callSync("setHistory", id, history, expectedSessionFile);
 	}
 
 	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean {

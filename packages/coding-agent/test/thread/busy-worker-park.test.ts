@@ -11,7 +11,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { __resetDirsFromEnvForTests, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
@@ -19,7 +18,6 @@ import { Settings } from "../../src/config/settings";
 import type { CustomToolContext } from "../../src/extensibility/custom-tools/types";
 import { IrcBus } from "../../src/irc/bus";
 import { MCPManager } from "../../src/mcp/manager";
-import { bindObserverRowsToParks } from "../../src/modes/observer-park-binding";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
@@ -920,15 +918,6 @@ async function connectLazyLoaders(): Promise<MCPManager> {
 	return manager;
 }
 
-/** Observer rows of the runs on the test's event bus, as the TUI keeps them: each leaves when its agent parks. */
-function observeRows(): SessionObserverRegistry {
-	const observers = new SessionObserverRegistry();
-	cleanups.add(() => observers.dispose());
-	observers.subscribeToEventBus(eventBus, eventBus);
-	cleanups.add(bindObserverRowsToParks(AgentRegistry.global(), observers, () => {}));
-	return observers;
-}
-
 /** `server/tool` of the tools among `tools` that a server added while a call to it ran ({@link LOADED_TOOL}). */
 function loadedTools(tools: readonly { mcpServerName?: string; mcpToolName?: string }[]): string[] {
 	return tools
@@ -982,16 +971,15 @@ function mcpSettings(): Settings {
 /**
  * Run `name` on the pool's one worker until its one call to alpha's loader has given its MCP view the tool that
  * call added and the turn that would answer waits, then end the worker there, as a crash does, and wait for its
- * thread to stop. Returns the view's scope (the session's id) and, from just before the crash, the scoped tools that
- * view saw and whether `observers` showed the run's row; and whether the run's result reported its worker lost. Its
- * own frame holds the run's result, the mirror and the worker, so nothing here keeps them once it returns.
+ * thread to stop. Returns the view's scope (the session's id), the scoped tools that view saw just before the crash,
+ * and whether the run's result reported its worker lost. Its own frame holds the run's result, the mirror and the
+ * worker, so nothing here keeps them once it returns.
  */
 async function crashMidRun(
 	name: string,
 	manager: MCPManager,
-	observers: SessionObserverRegistry,
 	extra: Partial<ExecutorOptions> = {},
-): Promise<{ scope: string; view: string[]; row: boolean; lost: boolean }> {
+): Promise<{ scope: string; view: string[]; lost: boolean }> {
 	server.callsFirst(name, `mcp__alpha_${LOADER_TOOL}`);
 	const answer = server.gate(name);
 	const running = runSubprocess(runOptions(name, { enableMCP: true, mcpManager: manager, ...extra }));
@@ -1006,13 +994,12 @@ async function crashMidRun(
 	if (!worker) throw new Error(`the worker of ${name} is not in the pool`);
 	const scope = mirror.sessionManager.getSessionId();
 	const view = loadedTools(manager.getTools(scope));
-	const row = observers.getSession(name) !== undefined;
 	worker.terminate("worker crashed: boom");
 	const lost = (await running).workerLost === true;
 	answer.open();
 	// Until the thread has stopped, main holds the agent's park in flight (`parkUntil`).
 	await worker.ended;
-	return { scope, view, row, lost };
+	return { scope, view, lost };
 }
 
 /** Named in `test/fixtures/subagent-unpublished-hook.ts`: the agent whose session's construction ends its worker. */
@@ -1286,26 +1273,24 @@ describe("a worker that exits leaves only its subagents' records on main", () =>
 	// If this regresses, a subagent whose worker exits (a crash, say) keeps its MCP tool view in main's manager until
 	// its agent's next revive, and for the rest of the process when the agent is never revived. If the view closes but
 	// its grants miss the agent's record, the agent's revive opens the view from its seed and loses the tools its own
-	// calls loaded. And its finished row stays in the TUI.
+	// calls loaded.
 
 	it(
 		"(a) a crash mid-run parks a subagent with a session file, closes its MCP view and keeps its grants on its record",
 		async () => {
 			settings = mcpSettings();
 			const manager = await connectLazyLoaders();
-			const observers = observeRows();
-			const { scope, ...beforeExit } = await crashMidRun("Crashed", manager, observers);
+			const { scope, ...beforeExit } = await crashMidRun("Crashed", manager);
 			// The owner loads beta's tool only now, so the subagent's view never saw it.
 			await loadAsOwner(manager, "beta");
 			const afterExit = {
 				record: recordFacts("Crashed"),
-				row: observers.getSession("Crashed") !== undefined,
 				view: whereClosed(manager, scope),
 			};
 			await collectGarbage();
 			const main = walkParked("main", new HeapGraph(takeV8HeapSnapshot()), "Crashed");
 			expect({ beforeExit, afterExit, main: main.holders }, walkReport([main])).toEqual({
-				beforeExit: { view: [ALPHA_LOADED], row: true, lost: true },
+				beforeExit: { view: [ALPHA_LOADED], lost: true },
 				afterExit: {
 					record: {
 						status: "parked",
@@ -1313,7 +1298,6 @@ describe("a worker that exits leaves only its subagents' records on main", () =>
 							{ server: "alpha", tool: LOADED_TOOL, entry: expect.any(Number), issuer: expect.any(String) },
 						],
 					},
-					row: false,
 					view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] },
 				},
 				main: [],
@@ -1323,13 +1307,12 @@ describe("a worker that exits leaves only its subagents' records on main", () =>
 	);
 
 	it(
-		"(b) a crash mid-run aborts a subagent with no session file, closes its MCP view and drops its row",
+		"(b) a crash mid-run aborts a subagent with no session file and closes its MCP view",
 		async () => {
 			settings = mcpSettings();
 			const manager = await connectLazyLoaders();
-			const observers = observeRows();
 			// No artifacts directory: the subagent's session lives in memory, with no file to revive it from.
-			const { scope, ...beforeExit } = await crashMidRun("Unfiled", manager, observers, {
+			const { scope, ...beforeExit } = await crashMidRun("Unfiled", manager, {
 				artifactsDir: undefined,
 			});
 			await loadAsOwner(manager, "beta");
@@ -1337,36 +1320,33 @@ describe("a worker that exits leaves only its subagents' records on main", () =>
 				beforeExit,
 				afterExit: {
 					status: recordFacts("Unfiled").status,
-					row: observers.getSession("Unfiled") !== undefined,
 					view: whereClosed(manager, scope),
 				},
 			}).toEqual({
-				beforeExit: { view: [ALPHA_LOADED], row: true, lost: true },
-				afterExit: { status: "aborted", row: false, view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] } },
+				beforeExit: { view: [ALPHA_LOADED], lost: true },
+				afterExit: { status: "aborted", view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] } },
 			});
 		},
 		TEST_TIMEOUT_MS,
 	);
 
 	it(
-		"(c) a crash after a spawn opened its MCP view, before main heard of its session, closes that view and drops its row",
+		"(c) a crash after a spawn opened its MCP view, before main heard of its session, closes that view",
 		async () => {
 			usePool(workerPool("subagent-unpublished-worker.ts", 600_000));
 			settings = mcpSettings();
 			const manager = await connectLazyLoaders();
-			const observers = observeRows();
 			const { scope, ...beforeExit } = await crashBeforePublish(manager);
 			await loadAsOwner(manager, "beta");
 			expect({
 				beforeExit,
 				afterExit: {
 					status: recordFacts(UNPUBLISHED_AGENT).status,
-					row: observers.getSession(UNPUBLISHED_AGENT) !== undefined,
 					view: whereClosed(manager, scope),
 				},
 			}).toEqual({
 				beforeExit: { attached: false, lost: true },
-				afterExit: { status: "parked", row: false, view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] } },
+				afterExit: { status: "parked", view: { fromOwner: [BETA_LOADED], fromEmptySeed: [] } },
 			});
 		},
 		TEST_TIMEOUT_MS,

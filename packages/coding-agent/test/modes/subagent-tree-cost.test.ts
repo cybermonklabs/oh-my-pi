@@ -176,8 +176,8 @@ describe("sumSubagentTreeCost", () => {
 	});
 
 	it("counts a parked subagent by the main session its record names, with no observer row and no transcript", () => {
-		// Regression: a subagent that ran without a transcript leaves the status line's subagent cost once its
-		// observer row has left at park, as does every subagent of a run with no session file (`--no-session`),
+		// Regression: a subagent that ran without a transcript leaves the status line's subagent cost once this
+		// session's observer drops its row, as does every subagent of a run with no session file (`--no-session`),
 		// whose transcripts sit in a temporary lease outside any session tree; or an agent of another main session
 		// counts because this session's observer saw it run.
 		const cost = sumSubagentTreeCost({

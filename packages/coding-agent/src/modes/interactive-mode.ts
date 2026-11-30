@@ -148,7 +148,6 @@ import { AgentRegistry, agentAncestors, MAIN_AGENT_ID } from "../registry/agent-
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentCostSnapshot } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
 import { sumSubagentTreeCost } from "./agent-hub-runtime";
-import { bindObserverRowsToParks } from "./observer-park-binding";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
@@ -2080,8 +2079,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** A scrollback replay is rendering. */
 	#replaying = false;
 	#observerUiSyncTimer?: NodeJS.Timeout;
-	/** An observer change happened since the last observer UI sync; see #flushPendingObserverUiSync. */
-	#observerChangePending = false;
 	/** Repaints the subagent HUD so live-preview elapsed markers advance between progress events. */
 	#subagentPreviewTickTimer?: NodeJS.Timeout;
 	#observerUiSyncNeedsTodoReconcile = false;
@@ -2706,7 +2703,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#observerRegistry.setMainSession(this.sessionManager.getSessionFile() ?? undefined);
 		this.syncRunningSubagentBadge();
 		this.#observerRegistry.onChange(kind => {
-			this.#observerChangePending = true;
 			this.#scheduleObserverUiSync(kind);
 		});
 		// `/pause` stops the live-preview tick (the fullscreen pause screen covers
@@ -4912,29 +4908,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * a collab guest's registry mirrors host transcripts outside this root).
 	 */
 	syncRunningSubagentBadge(options: { requestRender?: boolean } = {}): boolean {
-		const localRegistry = AgentRegistry.global();
-		const registry = getRunningSubagentBadgeRegistry(this.collabGuest, localRegistry);
+		const registry = getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global());
 		if (this.#agentRegistrySubscriptionTarget !== registry) {
 			this.#agentRegistryUnsubscribe?.();
 			this.#agentRegistrySubscriptionTarget = registry;
-			// A parked or removed agent's observer row leaves. A pending UI sync runs first when an observer row has
-			// changed since the last sync, so the todo reconcile a run's end owes reads the row; a pending sync that
-			// only registry changes are behind, as a park's own cost write is, keeps to its timer. Bound to this
-			// process's own registry, and only while the session is not a collaboration guest: a guest runs no
-			// subagent of its own and keeps each row of its host's. Bound before the listener below, so a row leaves
-			// before that listener schedules the sync that shows the change.
-			const unbindParks = this.collabGuest
-				? undefined
-				: bindObserverRowsToParks(localRegistry, this.#observerRegistry, () => this.#flushPendingObserverUiSync());
-			const unsubscribe = registry.onChange(() => {
+			this.#agentRegistryUnsubscribe = registry.onChange(() => {
 				// Restoring a roster emits one event per agent. Rebuild the badge and
 				// lists once per burst through the observer scheduler.
 				this.#scheduleObserverUiSync("progress");
 			});
-			this.#agentRegistryUnsubscribe = () => {
-				unbindParks?.();
-				unsubscribe();
-			};
 		}
 		const agentIds = getRunningSubagentBadgeAgentIds(registry);
 		this.#runningSubagentCount = agentIds.length;
@@ -5373,20 +5355,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#observerUiSyncTimer.unref?.();
 	}
 
-	/**
-	 * Run a scheduled observer UI sync now, when an observer row has changed since the last sync, so the todo
-	 * reconcile it owes reads the rows before one leaves. A scheduled sync that only registry changes are behind
-	 * keeps to its timer: the reconcile reads a row's last state, which only observer changes alter.
-	 */
-	#flushPendingObserverUiSync(): void {
-		if (!this.#observerUiSyncTimer || !this.#observerChangePending) return;
-		clearTimeout(this.#observerUiSyncTimer);
-		this.#observerUiSyncTimer = undefined;
-		this.#flushObserverUiSync();
-	}
-
 	#flushObserverUiSync(): void {
-		this.#observerChangePending = false;
 		const badgeChanged = this.syncRunningSubagentBadge({ requestRender: false });
 		let todoChanged = false;
 		if (

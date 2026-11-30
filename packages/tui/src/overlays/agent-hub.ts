@@ -50,9 +50,7 @@ import {
 	type AggregateMetrics,
 	aggregateMetrics,
 	hubFallbackStatsSession,
-	hubModelRole,
 	hubRowMetrics,
-	hubTaskText,
 	projectAgentTree,
 	STATUS_ORDER,
 } from "./agent-hub-projection";
@@ -1021,9 +1019,9 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	#pickerAgentItem(ref: TRecord, index: number, clocks: PickerClock[]): TspPickerItem {
 		const observed = this.#observableFor(ref.id);
 		const metrics = this.#metricsFor(ref, observed);
-		const task = hubTaskText(ref, observed);
+		const task = observed?.description ?? observed?.progress?.task ?? ref.activity;
 		const badges: { text: string; tone?: "warning" | "muted"; title?: string }[] = [];
-		const modelRole = hubModelRole(ref, observed);
+		const modelRole = observed?.progress?.modelRole ?? ref.history?.modelRole;
 		if (modelRole && this.#getRoleInfo) {
 			const info = this.#getRoleInfo(modelRole);
 			badges.push({ text: sanitizeDisplaySingleLine(info.tag ?? info.name ?? modelRole), title: "Model role" });
@@ -1108,7 +1106,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			if (chip.fallback) model.push(span("fallback → ", "warning"));
 			model.push(span(chip.text, "mono"));
 			if (chip.level && chip.dot) model.push(span(theme.sep.dot, "dim"), span(chip.level, chip.dot));
-			const modelRole = hubModelRole(ref, observed);
+			const modelRole = observed?.progress?.modelRole ?? ref.history?.modelRole;
 			if (modelRole && this.#getRoleInfo) {
 				model.push(span(theme.sep.dot, "dim"), roleBadgeSpan(modelRole, this.#getRoleInfo(modelRole)));
 			}
@@ -1354,7 +1352,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 
 	#modelSpans(ref: TRecord, observed: ObservableSession | undefined): TspSpan[] | undefined {
 		const spans: TspSpan[] = [];
-		const modelRole = hubModelRole(ref, observed);
+		const modelRole = observed?.progress?.modelRole ?? ref.history?.modelRole;
 		if (modelRole && this.#getRoleInfo) spans.push(roleBadgeSpan(modelRole, this.#getRoleInfo(modelRole)));
 		const model = modelBadgeSpans(ref, observed);
 		if (model) {
@@ -1371,7 +1369,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const detail = [
 			span(metrics ? `${metricsText(metrics)}${theme.sep.dot}${age}` : `usage${theme.sep.dot}${age}`, "dim"),
 		];
-		const task = hubTaskText(ref, observed);
+		const task = observed?.description ?? observed?.progress?.task ?? ref.activity;
 		if (task) detail.push(span(theme.sep.dot, "dim"), span(sanitizeDisplaySingleLine(task), "muted"));
 		return node(
 			"item",
@@ -1389,7 +1387,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			const ref = this.#rows[index]!;
 			const observed = this.#observableFor(ref.id);
 			const label = this.#agentLabel(ref, index === this.#selectedRow, false);
-			const task = hubTaskText(ref, observed);
+			const task = observed?.description ?? observed?.progress?.task ?? ref.activity;
 			if (task) label.push(span(theme.sep.dot, "dim"), span(sanitizeDisplaySingleLine(task), "muted"));
 			const model = this.#modelSpans(ref, observed);
 			if (model) label.push(span(theme.sep.dot, "dim"), ...model);
@@ -1483,7 +1481,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const children = this.#childrenByParent.get(ref.id) ?? [];
 		const dot = theme.sep.dot;
 		const facts: Array<{ k: string; v: TspSpan[] | string }> = [];
-		const task = hubTaskText(ref, observed);
+		const task = observed?.description ?? progress?.task ?? ref.activity;
 		if (task) facts.push({ k: "Task", v: taskSummary(task) });
 		const current = progress?.currentTool
 			? `${progress.currentTool}${progress.currentToolArgs ? `${dot}${progress.currentToolArgs}` : ""}`
@@ -1537,7 +1535,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	#describeActivityItem(activity: AgentActivityRow): NativeNode {
 		const ref = this.#registry.get(activity.agentId);
 		const observed = this.#observedById.get(activity.agentId);
-		const role = hubModelRole(ref, observed);
+		const role = observed?.progress?.modelRole ?? ref?.history?.modelRole;
 		const label = [activityGlyphSpan(activity), span(" ")];
 		if (role && this.#getRoleInfo) label.push(roleBadgeSpan(role, this.#getRoleInfo(role)), span(" "));
 		const title = activity.kind === "tool" ? (activity.toolName ?? activity.title) : activity.title;
@@ -1883,7 +1881,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const cursor = selected ? theme.fg("accent", theme.nav.cursor) : " ";
 		const ref = this.#registry.get(activity.agentId);
 		const observed = this.#observedById.get(activity.agentId);
-		const role = hubModelRole(ref, observed);
+		const role = observed?.progress?.modelRole ?? ref?.history?.modelRole;
 		const roleBadge = role && this.#getRoleInfo ? `${formatRoleBadge(role, this.#getRoleInfo(role))} ` : "";
 		const agent = sanitizeLine(activity.agentId, Math.max(8, Math.min(18, Math.floor(width * 0.18))));
 		const title = sanitizeLine(
@@ -2180,13 +2178,13 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			`${statusText(ref.status, ref.status)}${theme.fg("dim", `${theme.sep.dot}${lifecycleDetails.join(theme.sep.dot)}`)}`,
 		);
 		const modelDetails: string[] = [];
-		const modelRole = hubModelRole(ref, observed);
+		const modelRole = progress?.modelRole ?? ref.history?.modelRole;
 		if (modelRole && this.#getRoleInfo) modelDetails.push(formatRoleBadge(modelRole, this.#getRoleInfo(modelRole)));
 		const badge = modelBadge(ref, observed);
 		if (badge) modelDetails.push(badge);
 		if (modelDetails.length > 0) add(modelDetails.join(theme.sep.dot));
 
-		const task = hubTaskText(ref, observed);
+		const task = observed?.description ?? progress?.task ?? ref.activity;
 		if (task) {
 			section("Task");
 			addWrapped(task);
@@ -2294,7 +2292,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		// can never mix with them.
 		const metrics = this.#metricsFor(ref, observed);
 		const meta: string[] = [];
-		const modelRole = hubModelRole(ref, observed);
+		const modelRole = observed?.progress?.modelRole ?? ref.history?.modelRole;
 		if (modelRole && this.#getRoleInfo) {
 			meta.push(formatRoleBadge(modelRole, this.#getRoleInfo(modelRole)));
 		}
@@ -2323,7 +2321,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 				? continuation + padding(metadataIndent - detailIndent)
 				: padding(metadataIndent);
 		const detailWidth = Math.max(1, max - detailIndent);
-		const task = hubTaskText(ref, observed);
+		const task = observed?.description ?? observed?.progress?.task ?? ref.activity;
 		if (task) {
 			entry.push(`${indent}${theme.fg("muted", truncateToWidth(sanitizeLine(task, detailWidth), detailWidth))}`);
 		}

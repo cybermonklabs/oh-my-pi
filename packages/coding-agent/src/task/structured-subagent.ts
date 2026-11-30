@@ -63,7 +63,7 @@ import { AgentOutputManager } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
 import { resolveSpawnPolicy } from "./spawn-policy";
 import { releaseAfterRunEnd } from "./run-end-release";
-import { spawnRootSessionId } from "./run-record";
+import { spawnRootSessionId } from "./root-session";
 import { isBundledSeance, prepareSeance, type PreparedSeanceSession } from "./seance";
 import { SEANCE_AGENT_NAME } from "./seance-policy";
 import { type AgentDefinition, canSpawnAtDepth } from "./types";
