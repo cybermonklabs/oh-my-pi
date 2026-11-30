@@ -1319,4 +1319,36 @@ describe("queued user delivery policy", () => {
 			delivered.filter(message => message.role === "custom" && message.customType === "irc:incoming"),
 		).toHaveLength(1);
 	});
+
+	it("cancels both a prompt's setup and an IRC wake's preparation that run at once", async () => {
+		const { events, pausePreparation } = setup();
+		const bothEntered = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		// The first two preparations are held; anything after the abort runs through.
+		pausePreparation(() => {
+			if (events.length > 2) return Promise.resolve();
+			if (events.length === 2) bothEntered.resolve();
+			return held.promise;
+		});
+		await session.deliverIrcMessage({ id: "irc-1", from: "Peer", to: MAIN_AGENT_ID, body: "ping", ts: Date.now() });
+		// While the wake is preparing, a hidden next-turn message starts a prompt of its own, whose setup runs as well.
+		await session.sendCustomMessage(
+			{ customType: "nudge", content: "carry on", display: false, attribution: "agent" },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+		// A build that prepares no turn for the wake has only the prompt's preparation to hold.
+		const bothPreparing = await settlesWithin(bothEntered.promise);
+
+		const abortSettled = await settlesWithin(session.abort());
+		const idleSettled = await settlesWithin(session.waitForIdle());
+		held.resolve();
+		await session.waitForIdle();
+
+		expect(events.slice(0, 2).map(event => event.reason)).toEqual(["wake", "prompt"]);
+		expect({ bothPreparing, abortSettled, idleSettled }).toEqual({
+			bothPreparing: true,
+			abortSettled: true,
+			idleSettled: true,
+		});
+	});
 });
