@@ -38,6 +38,7 @@
 - Models hub thinking-level chips now use the configured symbol preset (NerdFont, ascii) instead of always drawing unicode glyphs ([#21016](https://github.com/can1357/oh-my-pi/issues/21016))
 - Extensions loaded by the compiled binary can import `@oh-my-pi/pi-coding-agent/autolearn/settings` ([#16454](https://github.com/can1357/oh-my-pi/issues/16454))
 - The todo reminder no longer auto-continues a turn that ends a question round with a recommendation (`➡️ Recommended: …`, `I recommend …`) ([#17253](https://github.com/can1357/oh-my-pi/issues/17253))
+- Fixed the subagent cost total (status line, `/session`, RPC and ACP) leaving out the subagents of a `--no-session` run ([#21029](https://github.com/can1357/oh-my-pi/pull/21029) by [@sjawhar](https://github.com/sjawhar)).
 - On Windows, `task`/`agent()`/`workpool()` called from a running Python cell with Python kernel-defined `tools` now fail at once with an explanation instead of deadlocking eval ([#18644](https://github.com/can1357/oh-my-pi/issues/18644))
 - Browser tabs opened by name against `app.cdp_url` attach only the tabs the name matches, so one hung tab no longer makes every open fail after 10 s; the not-ready error now names the tab's URL ([#16621](https://github.com/can1357/oh-my-pi/issues/16621))
 - Hindsight auto-recall caps its query at the server's 500-token limit, so long or CJK prompts no longer fail with HTTP 400 "Query too long" ([#17787](https://github.com/can1357/oh-my-pi/issues/17787))
