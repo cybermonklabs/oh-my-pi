@@ -7802,6 +7802,257 @@ mod tests {
 		}
 	}
 
+	/// A search that holds a back-reference keeps what one start explores within
+	/// a bound of memory, and a start that would take more ends the search,
+	/// exit 2, with a message that names back-references: `\(a*\)*\1c` on
+	/// 4,000 `a`, `b` and `c` would take gigabytes (no `c` can follow what the
+	/// group and its back-reference match, and a line without a `c` is left
+	/// out of the search, as `\(a*\)*\1b` on `x`, 4,000 `a` and `c` was).
+	/// Nothing is required of a match where its only text is a class of nearly
+	/// every character, where the repetition of the text may not turn (`b\?`),
+	/// or where an alternative holds none. A line within the bound is
+	/// searched, and so is a file of many such lines, each from an empty memo,
+	/// and a line of 400,000 starts that each enter a union and find nothing,
+	/// whose memo is dropped from one start to the next. Failure mode: the
+	/// memory grew with the line until a pod that ran other work gave out.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_search_that_would_outgrow_its_memory_ends_with_an_error() {
+		let x = |run: usize, end: &str| format!("x{}{end}\n", "a".repeat(run));
+		let a = |run: usize| format!("{}bc\n", "a".repeat(run));
+		for (args, stdin) in [
+			(&[&b"-c"[..], br"\(a\+\)*\1c"][..], a(4000)),
+			(&[b"-o", br"\(a\+\)*\1c"], a(4000)),
+			(&[b"-c", br"\(a\+\)*\1\(c\|d\)"], a(4000)),
+			(&[b"-c", br"\(a\+\)*\1[^ab]"], a(4000)),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!((code, out.as_slice()), (2, &b""[..]), "grep {shown:?}: {err}");
+			assert!(err.starts_with("grep: (standard input): "), "{err}");
+			assert!(err.contains("back-reference"), "{err}");
+			assert_eq!(err.lines().count(), 1, "{err}");
+		}
+		for (args, stdin) in [
+			(&[&b"-c"[..], br"\(a*\)*\1b"][..], x(120, "c")),
+			(&[b"-c", br"\(a*\)*\1b"], x(120, "c").repeat(300)),
+			(&[b"-c", br"\(a*\)*\(a*\)*\1\2b"], x(20, "c").repeat(300)),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!((code, out.as_slice()), (1, &b"0\n"[..]), "grep {shown:?}: {err}");
+		}
+		// A line of 400,000 starts that each enter a union and find nothing: the
+		// memo of a start is dropped, so the line holds no more than one start
+		// does.
+		let long = |first: &str, last: &str| format!("{first}{}{last}\n", "ab".repeat(400_000));
+		for (args, stdin, expected) in [
+			(&[&b"-c"[..], br"\(ab\?\)\1y"][..], long("y", ""), (1, "0\n")),
+			(&[b"-c", br"\(a\|ab\)\1y"], long("y", ""), (1, "0\n")),
+			(&[b"-c", br"\(ab\?\)\1y"], long("", "y"), (0, "1\n")),
+			(&[b"-o", br"\(ab\?\)\1y"], long("", "y"), (0, "ababy\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!(
+				(code, out.as_slice()),
+				(expected.0, expected.1.as_bytes()),
+				"grep {shown:?} on a line of {} bytes: {err}",
+				stdin.len()
+			);
+		}
+	}
+
+	/// A match that a pattern tried where its first candidate starts found stays
+	/// when another pattern of the list reaches the bound of memory on the same
+	/// line: `-e '\(a\|\)\{2\}\1x' -e '\(a\+\)*\1c'` counts `1` on `aaax`, 4,000 `a`
+	/// and `bc`, as GNU grep 3.11 counts it, where the second pattern alone ends
+	/// the search with an error. Failure mode: the error took the match away.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_match_found_before_another_pattern_reaches_the_memory_bound_is_kept() {
+		let line = format!("aaax{}bc\n", "a".repeat(4000));
+		let (code, out, err) = run_bytes(
+			&[&b"-c"[..], b"-e", br"\(a\|\)\{2\}\1x", b"-e", br"\(a\+\)*\1c"],
+			line.as_bytes(),
+			"C.UTF-8",
+		)
+		.await;
+		assert_eq!((code, out.as_slice()), (0, &b"1\n"[..]), "{err}");
+		let (code, out, err) =
+			run_bytes(&[&b"-c"[..], br"\(a\+\)*\1c"], line.as_bytes(), "C.UTF-8").await;
+		assert_eq!((code, out.as_slice()), (2, &b""[..]), "{err}");
+		assert!(err.contains("back-reference"), "{err}");
+	}
+
+	/// The starts of one line do not add up to the bound of memory: a line of
+	/// 400 starts that each find nothing after 5,000 unions, 2 MB in all
+	/// (`\(a\)x*\1[^ax]` on 400 of `a` and 5,000 `x`, then a `b` that no start
+	/// reaches), is counted `0` as GNU grep 3.11 counts it, and with `-v`
+	/// selected, alone and in a file of three such lines of 250 starts. A file
+	/// of 300 lines of 100 `a`, `b` and `c` for `\(a\+\)*\1c`, each of which
+	/// leaves a memo that no other line meets and none of which holds a match,
+	/// is counted `0` (GNU grep does not answer the file in 10 s). Without the
+	/// `b` the relaxed matcher rejects the line. Failure mode: the memo was kept from
+	/// one start to the next once a start left 4,096 configurations, so that
+	/// the starts of a line added up to the bound and the line ended with the
+	/// error, exit 2.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_starts_of_a_back_reference_search_do_not_add_up_to_its_bound() {
+		let line = |count: usize, end: &str| {
+			format!("{}{end}\n", format!("a{}", "x".repeat(5000)).repeat(count))
+		};
+		let mut failed = Vec::new();
+		for (args, stdin, expected) in [
+			(&[&b"-c"[..], br"\(a\)x*\1[^ax]"][..], line(400, "b"), (1, "0\n")),
+			(&[b"-vc", br"\(a\)x*\1[^ax]"], line(400, "b"), (0, "1\n")),
+			(&[b"-c", br"\(a\)x*\1[^ax]"], line(250, "b").repeat(3), (1, "0\n")),
+			(&[b"-c", br"\(a\)x*\1[^ax]"], line(400, ""), (1, "0\n")),
+			(&[b"-vc", br"\(a\)x*\1[^ax]"], line(400, ""), (0, "1\n")),
+			(&[b"-c", br"\(a\+\)*\1c"], format!("{}bc\n", "a".repeat(100)).repeat(300), (1, "0\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin.as_bytes(), "C.UTF-8").await;
+			if (code, out.as_slice()) != (expected.0, expected.1.as_bytes()) {
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let out = String::from_utf8_lossy(&out);
+				failed.push(format!("grep {shown:?} on {} bytes: exit {code} {out:?}: {err}", stdin.len()));
+			}
+		}
+		assert!(failed.is_empty(), "{}", failed.join("\n"));
+	}
+
+	/// A line that the patterns read without their back-references do not
+	/// match is not searched, as GNU grep does not search it. `\(a*\)[ax]*\1[^ax]`
+	/// on 1,000 `a` and 2,000 `x`, which holds no byte outside `a` and `x` and
+	/// so no match, counts `0` in the C locale, as GNU grep 3.11 counts it,
+	/// where the one start of the search passed the bound of memory and the
+	/// search ended with the error; so for `-v` (the line is selected), `-w`,
+	/// `-x`, `-E`, 2,000 `a` and 4,000 `x`, and the patterns of 4,000 `a` that
+	/// need a byte other than `a` (GNU grep has no answer for the long lines
+	/// in `C.UTF-8`, where it runs out of memory or takes more than 10 s, so
+	/// those rows are what no match gives). A line that holds the byte is
+	/// searched and its match found
+	/// (`aaxxb`), also under `-x`, `-w` and `-o`, with a character outside
+	/// `a` and `x`, with a byte that is not UTF-8 in the C locale (a character
+	/// there), and under `-i` in a UTF-8 locale, where `[^ax]` leaves out `A`
+	/// and `X` as well; in a UTF-8 locale a byte that is not UTF-8 is not a
+	/// `[^ax]`, as in GNU grep (`0`). Failure mode: the search ran on such a
+	/// line and ended with the error, exit 2.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_search_leaves_out_a_line_that_its_patterns_without_back_references_reject()
+	 {
+		let line = |a: usize, x: usize, end: &str| {
+			format!("{}{}{end}\n", "a".repeat(a), "x".repeat(x)).into_bytes()
+		};
+		let mut failed = Vec::new();
+		for (locale, args, stdin, expected) in [
+			("C", &[&b"-c"[..], br"\(a*\)[ax]*\1[^ax]"][..], line(1000, 2000, ""), (1, "0\n")),
+			("C", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], line(2000, 4000, ""), (1, "0\n")),
+			("C", &[b"-vc", br"\(a*\)[ax]*\1[^ax]"], line(1000, 2000, ""), (0, "1\n")),
+			("C", &[b"-wc", br"\(a*\)[ax]*\1[^ax]"], line(1000, 2000, ""), (1, "0\n")),
+			("C", &[b"-xc", br"\(a*\)[ax]*\1[^ax]"], line(1000, 2000, ""), (1, "0\n")),
+			("C", &[b"-c", br"\(a*\)x*\1[^ax]"], line(1000, 2000, ""), (1, "0\n")),
+			("C", &[b"-cE", br"(a*)[ax]*\1[^ax]"], line(1000, 2000, ""), (1, "0\n")),
+			("C.UTF-8", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], line(1000, 2000, ""), (1, "0\n")),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1[^a]"], line(4000, 0, ""), (1, "0\n")),
+			("C.UTF-8", &[b"-o", br"\(a*\)*\1[^a]"], line(4000, 0, ""), (1, "")),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1\(b\|[^a]\)"], line(4000, 0, ""), (1, "0\n")),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1b\?[^a]"], line(4000, 0, ""), (1, "0\n")),
+			("C", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], line(2, 2, "b"), (0, "1\n")),
+			("C.UTF-8", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], line(2, 2, "b"), (0, "1\n")),
+			("C.UTF-8", &[b"-xc", br"\(a*\)[ax]*\1[^ax]"], line(2, 2, "b"), (0, "1\n")),
+			("C.UTF-8", &[b"-wc", br"\(a*\)[ax]*\1[^ax]"], line(2, 2, "b"), (0, "1\n")),
+			("C.UTF-8", &[b"-o", br"\(a*\)[ax]*\1[^ax]"], line(2, 2, "b"), (0, "aaxxb\n")),
+			("C", &[b"-c", br"\(a\+\)[ax]*\1c"], line(3, 2, "bc"), (1, "0\n")),
+			("C", &[b"-c", br"\(a\+\)[ax]*\1c"], line(2, 0, "c"), (0, "1\n")),
+			("C", &[b"-c", br"\(a\+\)*\1c"], line(3, 0, "bc"), (1, "0\n")),
+			("C.UTF-8", &[b"-ic", br"\(a*\)[ax]*\1[^ax]"], b"AAXX\n".to_vec(), (1, "0\n")),
+			("C.UTF-8", &[b"-ic", br"\(a*\)[ax]*\1[^ax]"], b"AAXXB\n".to_vec(), (0, "1\n")),
+			("C.UTF-8", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], b"aax\xc3\xa9\n".to_vec(), (0, "1\n")),
+			("C", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], b"aax\xe9\n".to_vec(), (0, "1\n")),
+			("C.UTF-8", &[b"-c", br"\(a*\)[ax]*\1[^ax]"], b"aax\xff\n".to_vec(), (1, "0\n")),
+		] {
+			let (code, out, err) = run_bytes(args, &stdin, locale).await;
+			if (code, out.as_slice()) != (expected.0, expected.1.as_bytes()) {
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				let out = String::from_utf8_lossy(&out);
+				failed.push(format!(
+					"LC_ALL={locale} grep {shown:?} on {} bytes: exit {code} {out:?}: {err}",
+					stdin.len()
+				));
+			}
+		}
+		assert!(failed.is_empty(), "{}", failed.join("\n"));
+	}
+
+	/// A line that lacks a text every match of a back-reference pattern holds
+	/// is not searched, as GNU grep 3.11 does not search it: `\(a*\)*\1b` on
+	/// `x`, 4,000 `a` and `c` counts `0` at once, and with `-v` selects the
+	/// line, and so for `-x`, `-w`, `-i` (the text `B` is `b` or `B`) and `-o`.
+	/// A text is required only where every match holds it: a line that holds
+	/// it is searched, and not one is left out for a text that an alternative,
+	/// an optional part or a repetition that may not turn does not hold. A text
+	/// is read as the locale reads it (a character or the bytes of one). Each
+	/// expectation is GNU grep 3.11's. Failure mode: the search ran on such a
+	/// line until its memory was gone, and was refused.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_search_leaves_out_a_line_that_lacks_a_text_every_match_holds() {
+		let x = |run: usize, end: &[u8]| [&b"x"[..], "a".repeat(run).as_bytes(), end, &b"\n"[..]].concat();
+		let a = |run: usize, end: &[u8]| ["a".repeat(run).as_bytes(), end, &b"\n"[..]].concat();
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &[&b"-c"[..], br"\(a*\)*\1b"][..], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\(a*\)*\1\2b"], x(400, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(.*\)*\1b"], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C", &[b"-c", br"\(a*\)*\1b"], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-cE", br"(a*)*\1b"], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-vc", br"\(a*\)*\1b"], x(4000, b"c"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-xc", br"\(a*\)*\1b"], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-wc", br"\(a*\)*\1b"], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-ic", br"\(a*\)*\1B"], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1\(b\|c\)"], x(4000, b"d"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1b\{2\}"], x(4000, b"b"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1bc"], x(4000, b"b"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-o", br"\(a*\)*\1b"], x(4000, b"c"), (1, "".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1b"], x(400, b"b"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-o", br"\(a*\)*\1b"], x(40, b"b"), (0, format!("{}b\n", "a".repeat(40)))),
+			("C.UTF-8", &[b"-c", br"\(a\)\1b"], a(0, b"abab"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a\)\1b"], a(0, b"aab"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-ic", br"\(a*\)*\1B"], x(40, b"b"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1\(b\|c\)"], x(40, b"c"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1\(b\|[^a]\)"], a(40, b""), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a*\)*\1\(b\|[^a]\)"], a(40, b"x"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a\)\1b\{0,1\}c"], a(0, b"aac"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a\)\1b*c"], a(0, b"aac"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a\)\1\(b\)*c"], a(0, b"aac"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", br"\(a\)\1b\?c"], a(0, b"aac"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-cE", br"(a)\1c|d"], a(0, b"d"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-cE", br"(a)\1c|d"], a(0, b"aac"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-cE", br"(a)\1c|d"], a(0, b"x"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", b"-e", br"\(a*\)*\1b", b"-e", b"c"], x(4000, b"c"), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-ic", "\\(a*\\)*\\1\u{19b}".as_bytes()], x(40, "\u{a7dc}".as_bytes()), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-ic", "\\(a*\\)*\\1\u{19b}".as_bytes()], x(40, "\u{19b}".as_bytes()), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-ic", "\\(a*\\)*\\1\u{19b}".as_bytes()], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C", &[b"-c", "\\(a*\\)*\\1\u{e9}".as_bytes()], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C.UTF-8", &[b"-c", "\\(a*\\)*\\1\u{e9}".as_bytes()], x(40, "\u{e9}".as_bytes()), (0, "1\n".to_owned())),
+			("C.UTF-8", &[b"-c", "\\(a*\\)*\\1\u{e9}".as_bytes()], x(4000, b"c"), (1, "0\n".to_owned())),
+			("C", &[b"-c", "\\(a*\\)*\\1\u{e9}".as_bytes()], x(40, "\u{e9}".as_bytes()), (0, "1\n".to_owned())),
+			("C", &[b"-c", "\\(a*\\)*\\1\u{e9}".as_bytes()], x(4000, b"\xc3"), (1, "0\n".to_owned())),
+		] {
+			let (code, out, err) = run_bytes(args, &stdin, locale).await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			let end = stdin[stdin.len().saturating_sub(12)..].escape_ascii();
+			assert_eq!(
+				(code, out.as_slice()),
+				(expected.0, expected.1.as_bytes()),
+				"LC_ALL={locale} grep {shown:?} on {} bytes ending {end}: {err}",
+				stdin.len()
+			);
+		}
+	}
+
 	/// GNU grep 3.11 tries a pattern that can match the empty text, each
 	/// back-reference matching any text, only where its first candidate starts:
 	/// at the start of the line, or where `-o` goes on. Where an empty
