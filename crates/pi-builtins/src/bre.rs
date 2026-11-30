@@ -8,6 +8,9 @@
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 use std::fmt::Write as _;
 
+#[path = "bre_legacy.rs"]
+mod legacy;
+
 /// Whether the target engine supports back-references.
 ///
 /// `sed` compiles with `fancy-regex`, which does; `grep` compiles with
@@ -92,6 +95,11 @@ pub(crate) enum EscapeInterval {
 		/// branch there: in C.UTF-8 `grep -n 'x*\B\`\{,2\}y'` selects `{,2}y`
 		/// and not `ay`, where in C it selects `ay` and not `{,2}y`.
 		words_anywhere: bool,
+		/// Under `-x` GNU grep runs the pattern between `^` and `$`: an anchor
+		/// comes before every escape and one after every branch, so that
+		/// `grep -nx 'x*\`\{,2\}y\|[^q]q'` in C.UTF-8 selects the line `|q` and
+		/// not `{,2}y`.
+		whole_line: bool,
 	},
 	/// As GNU grep reads a pattern list that holds a back-reference, where
 	/// the release before G7 had no reading to keep (it selected no line `aa`
@@ -111,6 +119,11 @@ pub(crate) enum EscapeInterval {
 	BackReference {
 		/// As for [`EscapeInterval::Both`].
 		words_anywhere: bool,
+		/// As for [`EscapeInterval::Both`]: under `-x` an anchor comes before
+		/// every `` \` ``, unless a back-reference precedes it, which makes GNU
+		/// grep read the escape as if no anchor came before. `\'` is at the end
+		/// of the line, which that anchor does not keep it from matching.
+		whole_line: bool,
 	},
 }
 
@@ -292,12 +305,63 @@ fn fetch_count(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (Count, 
 ///
 /// An interval after an atom goes to the engine as written, which reads its
 /// counts or refuses them.
+///
+/// Where the searches for the readings of the escapes of the pattern spend
+/// their budget (see [`escape_takes`]), the whole pattern is read as S reads
+/// it, by [`legacy::bre_to_ere`]. That is measured to be no worse than S on
+/// the sweeps of the series, not proved, and it can differ from GNU grep's
+/// reading, which the pattern would have had within the budget.
 pub(crate) fn bre_to_ere(
 	pattern: &str,
 	backrefs: Backrefs,
 	lone_brace: LoneBrace,
 	haystack: Haystack,
 	escape_interval: EscapeInterval,
+) -> Result<String, BreError> {
+	let mut spent = false;
+	let ere = translate_spending(
+		pattern,
+		backrefs,
+		lone_brace,
+		haystack,
+		escape_interval,
+		false,
+		&mut spent,
+	);
+	// The searches for the readings of an escape spent their budget: the whole
+	// pattern is read as S reads it, and answers as S does, which can differ
+	// from GNU grep's answer (see [`legacy`]). An error stays the error.
+	if spent && ere.is_ok() {
+		return legacy::bre_to_ere(pattern, backrefs);
+	}
+	ere
+}
+
+/// [`bre_to_ere`], where `counted` says that an interval without a least
+/// count is written with the count, as in a pattern with a back-reference
+/// in grep's list, in every pattern: the readings of an escape (see
+/// [`escape_takes`]) are written so, for the engine to build them.
+fn translate(
+	pattern: &str,
+	backrefs: Backrefs,
+	lone_brace: LoneBrace,
+	haystack: Haystack,
+	escape_interval: EscapeInterval,
+	counted: bool,
+) -> Result<String, BreError> {
+	translate_spending(pattern, backrefs, lone_brace, haystack, escape_interval, counted, &mut false)
+}
+
+/// [`translate`], where `spent` is set once the searches for the escapes of
+/// the pattern have spent their budget (see [`ReadingBudget`]).
+fn translate_spending(
+	pattern: &str,
+	backrefs: Backrefs,
+	lone_brace: LoneBrace,
+	haystack: Haystack,
+	escape_interval: EscapeInterval,
+	counted: bool,
+	spent: &mut bool,
 ) -> Result<String, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
@@ -306,6 +370,9 @@ pub(crate) fn bre_to_ere(
 	// of any other pattern does.
 	let back_reference = matches!(escape_interval, EscapeInterval::BackReference { .. })
 		&& holds_back_reference(pattern);
+	// What the searches for the readings of the escapes of this pattern may
+	// still spend, all of them together.
+	let mut budget = ReadingBudget::new();
 
 	// Whether something repeatable precedes the current position. False at the
 	// start of the pattern and directly after `\(` or `\|`, which are exactly
@@ -326,10 +393,21 @@ pub(crate) fn bre_to_ere(
 	let mut after_anchor = false;
 	let mut run_after_atom = false;
 	// Whether `^`, `` \` `` or `\'` anchors earlier in the current branch,
-	// whether a word assertion does, and both for each open group as they
-	// were where it opened.
+	// whether a word assertion does, whether the anchor GNU grep runs a
+	// pattern between under `-x` still comes before, and all three for each
+	// open group as they were where it opened. The anchor is there at the
+	// start of every branch of grep's list with a back-reference
+	// (`line_start`), until a back-reference comes.
+	let line_start =
+		matches!(escape_interval, EscapeInterval::BackReference { whole_line: true, .. });
+	let utf8 = matches!(
+		escape_interval,
+		EscapeInterval::Both { words_anywhere: true, .. }
+			| EscapeInterval::BackReference { words_anywhere: true, .. }
+	);
 	let mut branch_anchored = false;
 	let mut branch_word = false;
+	let mut line_anchored = line_start;
 	let mut group_anchored = Vec::new();
 	// The groups opened so far, the number of each one open, and which of
 	// groups 1 to 9 are closed. As glibc, a back-reference names only a group
@@ -373,7 +451,7 @@ pub(crate) fn bre_to_ere(
 					groups += 1;
 					open_groups.push(groups);
 					alternatives.push((closed_groups, 0));
-					group_anchored.push((branch_anchored, branch_word));
+					group_anchored.push((branch_anchored, branch_word, line_anchored));
 					group_starts.push(token_start);
 					has_atom = false;
 					anchored = false;
@@ -426,8 +504,8 @@ pub(crate) fn bre_to_ere(
 						*finished |= closed_groups;
 						closed_groups = *before;
 					}
-					(branch_anchored, branch_word) =
-						group_anchored.last().copied().unwrap_or((false, false));
+					(branch_anchored, branch_word, line_anchored) =
+						group_anchored.last().copied().unwrap_or((false, false, line_start));
 					has_atom = false;
 					anchored = false;
 				},
@@ -459,7 +537,8 @@ pub(crate) fn bre_to_ere(
 					// back-reference that held one failed to build and grep exited
 					// 2, where one without was searched as its own text, so there
 					// it is written with the count.
-					let least = back_reference && opens_interval_without_least(chars.clone(), true);
+					let least =
+						(back_reference || counted) && opens_interval_without_least(chars.clone(), true);
 					result.push_str(if least { "{0" } else { "{" }); // Brace quantifier start
 					// With no `\}` to close it, the rest of the pattern reads as
 					// it does anywhere else.
@@ -526,6 +605,7 @@ pub(crate) fn bre_to_ere(
 					// which `-e '^x*\`*y' -e '\(a\)\1'` does not.
 					branch_anchored = false;
 					branch_word = false;
+					line_anchored = false;
 				},
 				// A word assertion is no atom: a caret after it is text, as a
 				// caret anchors only at a branch start. Right before a
@@ -567,6 +647,22 @@ pub(crate) fn bre_to_ere(
 					chars.next();
 					let anchor = haystack.text_anchor(next == '\'');
 					let after_atom = if in_run { run_after_atom } else { has_atom };
+					// Under `-x` GNU grep selects a line only where both readings
+					// of a `` \` `` right after an atom match it, and the anchor
+					// comes before it where it begins the branch's text: where
+					// the text reading misses the lines of all the texts the
+					// operators can be, the readings conflict, and where it takes
+					// up some, those are the escape's.
+					let takes = if line_anchored && next == '`' && after_atom && !branch_anchored {
+						let escape = pattern.chars().count() - chars.clone().count() - 2;
+						escape_takes(pattern, escape, utf8, &mut budget).unwrap_or_else(|| {
+							*spent |= budget.is_spent();
+							Takes::Everything
+						})
+					} else {
+						Takes::Everything
+					};
+					let at_line_start = takes == Takes::Nothing;
 					if escape_interval == EscapeInterval::Repeated
 						&& after_atom
 						&& interval_without_least_after_anchors(&chars, true).is_some()
@@ -584,12 +680,42 @@ pub(crate) fn bre_to_ere(
 						has_atom = true;
 						after_anchor = false;
 					} else if after_atom
-						&& readings_conflict(&chars, escape_interval, branch_anchored, branch_word)
+						&& readings_conflict(
+							&chars,
+							escape_interval,
+							branch_anchored,
+							branch_word,
+							at_line_start,
+						)
 					{
 						result.push_str(NO_MATCH);
 						skip_anchors(&mut chars);
 						bre_operators(&mut chars);
 						has_atom = true;
+						after_anchor = false;
+					} else if let (true, Takes::Texts(texts)) = (after_atom, &takes) {
+						// Of the texts the operators read as, the text reading takes
+						// up the lines of some: the escape is the anchor and those
+						// texts, as `,*\`\{,2\}\{,2\}[{,2]*` selects the line {,2
+						// and not {,2} or {,2}}.
+						result.push_str(anchor);
+						push_texts(&mut result, texts);
+						bre_operators(&mut chars);
+						has_atom = texts.iter().any(|text| !text.is_empty());
+						anchored = true;
+						branch_anchored = true;
+						after_anchor = false;
+					} else if after_atom && at_line_start && operators_may_match_nothing(&chars) {
+						// Under `-x` GNU grep selects a line only where both
+						// readings match all of it. The operators read as text match
+						// it only where they repeat nothing, so the escape is the
+						// anchor alone and they are dropped: `x*\`*\{,2\}y` selects
+						// the line y and not the line *y.
+						result.push_str(anchor);
+						bre_operators(&mut chars);
+						has_atom = false;
+						anchored = true;
+						branch_anchored = true;
 						after_anchor = false;
 					} else if !matches!(escape_interval, EscapeInterval::BackReference { .. })
 						&& repetition_follows(&chars)
@@ -1006,40 +1132,648 @@ fn bre_operators(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option
 /// where the escape stays an anchor whatever the operator repeats, and
 /// before operators that repeat the anchor at least once. Elsewhere
 /// ([`EscapeInterval::Both`]) only an interval without a least count reads
-/// as text: another operator keeps the escaped character.
+/// as text: another operator keeps the escaped character. `at_line_start`
+/// says that `` \` `` comes after the anchor GNU grep runs a pattern
+/// between under `-x`, which in the list with a back-reference makes the
+/// readings conflict unless the operators, read as text, can match the empty
+/// text ([`operators_may_match_nothing`]).
 fn readings_conflict(
 	chars: &std::iter::Peekable<std::str::Chars<'_>>,
 	escape_interval: EscapeInterval,
 	anchored: bool,
 	word: bool,
+	at_line_start: bool,
 ) -> bool {
 	match escape_interval {
-		EscapeInterval::Both { words_anywhere } => {
+		EscapeInterval::Both { words_anywhere, whole_line } => {
 			let mut rest = chars.clone();
 			let run = skip_run(&mut rest, true);
 			if !interval_without_least_follows(&rest) {
 				return false;
 			}
 			if !run {
-				return anchored || (word && !words_anywhere);
+				return anchored || whole_line || (word && !words_anywhere);
 			}
 			// An anchor between the escape and the interval is the one the
 			// interval repeats, so the escape is an anchor before it: the
 			// readings cannot both match a line where something must follow
 			// the operators.
 			bre_operators(&mut rest);
-			!ends_branch(&rest)
+			whole_line || !ends_branch(&rest)
 		},
-		EscapeInterval::BackReference { words_anywhere } => {
+		EscapeInterval::BackReference { words_anywhere, .. } => {
 			let anchored = anchored || (word && !words_anywhere);
 			let mut rest = chars.clone();
 			let run = rest.next().is_some_and(|c| starts_anchor(c, &rest));
 			let mut rest = chars.clone();
 			skip_anchors(&mut rest);
-			bre_operators(&mut rest).is_some_and(|at_least_once| run || anchored || at_least_once)
+			bre_operators(&mut rest).is_some_and(|at_least_once| {
+				let text_needs_chars = at_line_start && !operators_may_match_nothing(chars);
+				run || anchored || at_least_once || text_needs_chars
+			})
 		},
 		EscapeInterval::Repeated | EscapeInterval::Text => false,
 	}
+}
+
+/// Whether the operators at `chars`, read as text after `` \` `` or `\'`
+/// in grep's list with a back-reference, can match the empty text: the first
+/// is the one character `*`, `\?` or `\+`, and an operator after it repeats
+/// it no time (`*`, `\?`, an interval with a least count of 0). An interval
+/// is the text `{,2}` or `{1}`, which an operator after it cannot repeat
+/// away: so `x*\`*\{,2\}y` matches the line y under `-x` as GNU grep reads
+/// it, and `x*\`*\+y` and `x*\`\{,2\}y` match none.
+fn operators_may_match_nothing(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+	let mut rest = chars.clone();
+	let one_character = match rest.next() {
+		Some('*') => true,
+		Some('\\') => matches!(rest.next(), Some('?' | '+')),
+		_ => false,
+	};
+	one_character && bre_operators(&mut rest).is_some_and(|at_least_once| !at_least_once)
+}
+
+/// What the text reading of the `` \` `` that follows an atom at `escape`
+/// (its backslash's index in `pattern`) takes up of the lines the anchor
+/// reading matches. Under `-x`, in a pattern list with a back-reference, GNU
+/// grep selects a line only where both match it: the anchor, with the
+/// operators after it as text, which starts the line, so that what comes
+/// before the escape must match the empty text; and the operators repeating
+/// the anchor, which leaves the line to what comes before and after. So
+/// `x*\`\{,2\}.*` selects the line {,2}y, `[{,2]*}*\`\{,2\}y` the line
+/// {,2}y too, and `x*\`\{,2\}y`, `[{,2]*\`\{,2\}` and `x*\`\{,2\}[{,2}]y`
+/// select none.
+///
+/// Each reading is written as the pattern it is, for the branch the escape
+/// is in, with the groups around it cut to the alternative that holds it,
+/// and the automata of the engine say whether some line the anchor reading
+/// matches is one the text reading does not. Where the operators can be
+/// several texts, `\{,2\}\{,2\}` the `{,2` and the `{,2}` and the `{,2}}`,
+/// each is asked alone. The result is `None` in two ways. Where nothing
+/// follows the escape to decide, or where its readings do not translate, the
+/// escape keeps the head's reading. Where the searches give up (an automaton
+/// does not build or is too large, the walk of pairs of states reaches
+/// [`READING_PAIRS`] or a state its automaton quits at) or have spent their
+/// `budget`, the pattern is read as S reads it (see [`legacy`]): a give-up
+/// spends all of the budget, and a failed build and the preparation of each
+/// escape are charged to it too.
+fn escape_takes(
+	pattern: &str,
+	escape: usize,
+	utf8: bool,
+	budget: &mut ReadingBudget,
+) -> Option<Takes> {
+	if budget.is_spent() {
+		return None;
+	}
+	// The preparation of each escape reads the whole pattern.
+	budget.spend(pattern.len())?;
+	let source: Vec<char> = pattern.chars().collect();
+	let parts = escape_parts(&source, escape, utf8)?;
+	let ere = |source: &str, reading: EscapeInterval| {
+		let ere =
+			translate(source, Backrefs::Unsupported, LoneBrace::Literal, Haystack::Text, reading, true)
+				.ok()?;
+		Some(if utf8 { ere } else { as_bytes(&ere) })
+	};
+	let text = ere(&format!("{}{}", parts.before.text, parts.after.text), EscapeInterval::Repeated)?;
+	let anchors = parts
+		.operators
+		.iter()
+		.map(|operators| {
+			let anchor = format!(r"{}\`{}{}", parts.before.anchor, operators.source, parts.after.anchor);
+			ere(&anchor, EscapeInterval::Text)
+		})
+		.collect::<Option<Vec<_>>>()?;
+	let covered = automata_cover(&anchors, &text, utf8, budget)?;
+	let taken = covered.iter().filter(|&&covered| covered).count();
+	Some(if taken == covered.len() {
+		Takes::Everything
+	} else if taken == 0 {
+		Takes::Nothing
+	} else {
+		Takes::Texts(
+			parts
+				.operators
+				.into_iter()
+				.zip(covered)
+				.filter_map(|(operators, covered)| covered.then_some(operators.plain))
+				.collect(),
+		)
+	})
+}
+
+/// What the text reading of an escape takes up of the lines the anchor
+/// reading matches (see [`escape_takes`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Takes {
+	/// All of them, or it is not known.
+	Everything,
+	/// The lines of some of the texts the operators can be: these.
+	Texts(Vec<String>),
+	/// None of them.
+	Nothing,
+}
+
+/// `texts` written as the alternatives they are, each character as itself.
+fn push_texts(result: &mut String, texts: &[String]) {
+	let escaped = |text: &str| {
+		text.chars().fold(String::new(), |mut out, c| {
+			if regex_syntax::is_meta_character(c) {
+				out.push('\\');
+			}
+			out.push(c);
+			out
+		})
+	};
+	match texts {
+		[text] => result.push_str(&escaped(text)),
+		_ => {
+			result.push_str("(?:");
+			result.push_str(&texts.iter().map(|text| escaped(text)).collect::<Vec<_>>().join("|"));
+			result.push(')');
+		},
+	}
+}
+
+/// `pattern` with each character that is not ASCII written as the bytes it
+/// is, in a locale of bytes, `\xNN` each: `[é]` holds two there.
+fn as_bytes(pattern: &str) -> String {
+	use std::fmt::Write;
+
+	let mut out = String::with_capacity(pattern.len());
+	for c in pattern.chars() {
+		if c.is_ascii() {
+			out.push(c);
+		} else {
+			for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+				write!(out, r"\x{byte:02X}").expect("a string takes it");
+			}
+		}
+	}
+	out
+}
+
+/// The most bytes an automaton of [`automata_cover`] takes, and the most
+/// pairs of states it searches; a search that reaches the cap gives up, and
+/// spends the whole budget.
+const READING_AUTOMATON_BYTES: usize = 4 << 20;
+const READING_PAIRS: usize = 50_000;
+
+/// The most transitions the searches for the escapes of one pattern spend
+/// in all: the entries of the tables of the automata they build and the
+/// steps of the product they walk, one for each byte of each pair of states.
+const READING_TRANSITIONS: usize = 1 << 20;
+
+/// The transitions the searches for the escapes of one pattern may still
+/// spend (see [`READING_TRANSITIONS`]). A pattern whose searches spend all of
+/// it is read as S reads it (see [`legacy`]).
+struct ReadingBudget(usize);
+
+impl ReadingBudget {
+	fn new() -> Self {
+		Self(READING_TRANSITIONS)
+	}
+
+	/// Spends `transitions`. Past the budget nothing more is spent, and no
+	/// search that follows starts.
+	fn spend(&mut self, transitions: usize) -> Option<()> {
+		match self.0.checked_sub(transitions) {
+			Some(left) => {
+				self.0 = left;
+				Some(())
+			},
+			None => {
+				self.0 = 0;
+				None
+			},
+		}
+	}
+
+	fn is_spent(&self) -> bool {
+		self.0 == 0
+	}
+}
+
+/// For each pattern of `anchors`, whether every line it matches, the whole
+/// line, is one the pattern `text` matches, searching the automata at once.
+/// An automaton that gives up at a byte that is not ASCII, as a Unicode
+/// word boundary makes it, is searched again over the ASCII lines. `None`
+/// past `budget`, and where a search gives up (see [`escape_takes`]).
+fn automata_cover(
+	anchors: &[String],
+	text: &str,
+	utf8: bool,
+	budget: &mut ReadingBudget,
+) -> Option<Vec<bool>> {
+	automata_cover_within(anchors, text, utf8, budget, READING_PAIRS)
+}
+
+/// [`automata_cover`], where a search keeps at most `pairs` pairs of states.
+fn automata_cover_within(
+	anchors: &[String],
+	text: &str,
+	utf8: bool,
+	budget: &mut ReadingBudget,
+	pairs: usize,
+) -> Option<Vec<bool>> {
+	use std::collections::HashSet;
+
+	use regex_automata::{
+		Anchored,
+		Input,
+		MatchKind,
+		dfa::{Automaton, StartKind, dense},
+		nfa::thompson,
+		util::syntax,
+	};
+
+	let build = |pattern: &str, budget: &mut ReadingBudget| {
+		let automaton = dense::Builder::new()
+			.configure(
+				dense::Config::new()
+					.match_kind(MatchKind::All)
+					.start_kind(StartKind::Anchored)
+					.unicode_word_boundary(true)
+					.dfa_size_limit(Some(READING_AUTOMATON_BYTES))
+					.determinize_size_limit(Some(READING_AUTOMATON_BYTES)),
+			)
+			.syntax(syntax::Config::new().unicode(utf8).utf8(false))
+			.thompson(thompson::Config::new().utf8(false))
+			.build(pattern);
+		let Ok(automaton) = automaton else {
+			// A build that fails has run to its size limit, which is the whole budget:
+			// the escapes after it do not pay it again, and the pattern is read as S reads it.
+			budget.spend(READING_AUTOMATON_BYTES / 4);
+			return None;
+		};
+		// A transition takes four bytes of the table.
+		budget.spend(automaton.memory_usage() / 4)?;
+		Some(automaton)
+	};
+	let text = build(text, budget)?;
+	let input = Input::new("").anchored(Anchored::Yes);
+	anchors
+		.iter()
+		.map(|anchor| {
+			let anchor = build(anchor, budget)?;
+			let start =
+				(anchor.start_state_forward(&input).ok()?, text.start_state_forward(&input).ok()?);
+			let mut search = |highest: u8| {
+				let mut seen = HashSet::from([start]);
+				let mut pending = vec![start];
+				while let Some((x, y)) = pending.pop() {
+					if anchor.is_quit_state(x) || text.is_quit_state(y) {
+						return None;
+					}
+					if anchor.is_dead_state(x) {
+						continue;
+					}
+					if anchor.is_match_state(anchor.next_eoi_state(x))
+						&& !text.is_match_state(text.next_eoi_state(y))
+					{
+						return Some(false);
+					}
+					budget.spend(usize::from(highest))?;
+					for byte in (0..=highest).filter(|&byte| byte != b'\n') {
+						let next = (anchor.next_state(x, byte), text.next_state(y, byte));
+						if seen.insert(next) {
+							pending.push(next);
+						}
+					}
+					if seen.len() > pairs {
+						return None;
+					}
+				}
+				Some(true)
+			};
+			let covered = search(u8::MAX).or_else(|| search(0x7F));
+			if covered.is_none() {
+				// The walk gave up, at the cap of pairs of states or at a state its
+				// automaton quits at: the pattern is read as S reads it, as for a
+				// build that fails.
+				budget.spend(READING_TRANSITIONS);
+			}
+			covered
+		})
+		.collect()
+}
+
+/// A part of a pattern written for both readings of an escape.
+#[derive(Default)]
+struct Readings {
+	text: String,
+	anchor: String,
+}
+
+impl Readings {
+	fn push_str(&mut self, part: &str) {
+		self.text.push_str(part);
+		self.anchor.push_str(part);
+	}
+
+	/// `part` of the pattern. GNU grep's automaton, which reads the text
+	/// reading, cannot follow a back-reference, and in a UTF-8 locale the
+	/// class escapes and the bracket expressions the regex engine reads (see
+	/// [`left_to_regex`]): it takes each as any text, and a word assertion
+	/// there as the empty text. The regex engine reads the anchor reading as
+	/// it is, a back-reference as any text.
+	fn push_source(&mut self, part: &[char], utf8: bool) {
+		let mut i = 0;
+		while i < part.len() {
+			match part[i] {
+				'\\' => {
+					match part.get(i + 1) {
+						Some('1'..='9') => self.push_str(r"\(.*\)"),
+						Some(&c @ ('w' | 'W' | 's' | 'S')) if utf8 => {
+							self.text.push_str(r"\(.*\)");
+							self.anchor.push('\\');
+							self.anchor.push(c);
+						},
+						Some(&c @ ('b' | 'B' | '<' | '>')) if utf8 => {
+							self.anchor.push('\\');
+							self.anchor.push(c);
+						},
+						Some(&c) => {
+							self.push_str("\\");
+							self.text.push(c);
+							self.anchor.push(c);
+						},
+						None => self.push_str("\\"),
+					}
+					i += 2;
+				},
+				'[' => match bracket_at(part, i) {
+					Some(bracket) => {
+						let end = i + 1 + bracket.body.chars().count();
+						let source: String = part[i..end].iter().collect();
+						self.anchor.push_str(&source);
+						if left_to_regex(&bracket, utf8) {
+							self.text.push_str(r"\(.*\)");
+						} else {
+							self.text.push_str(&source);
+						}
+						i = end;
+					},
+					None => {
+						self.push_str("[");
+						i += 1;
+					},
+				},
+				c => {
+					self.text.push(c);
+					self.anchor.push(c);
+					i += 1;
+				},
+			}
+		}
+	}
+}
+
+/// The parts of the pattern around the escape at `escape`, each written for
+/// both readings, and the texts the operators after it can be. Each part is
+/// of the branch the escape is in, the alternatives of the groups around it
+/// left out. None where no operator follows the escape.
+struct EscapeParts {
+	before:    Readings,
+	after:     Readings,
+	operators: Vec<OperatorText>,
+}
+
+fn escape_parts(pattern: &[char], escape: usize, utf8: bool) -> Option<EscapeParts> {
+	// The groups open at the escape, with where each opened and where its
+	// alternative began, and where the branch began.
+	let mut groups: Vec<(usize, usize)> = Vec::new();
+	let mut start = 0;
+	let mut i = 0;
+	while i < escape {
+		match pattern[i] {
+			'\\' => {
+				match pattern.get(i + 1) {
+					Some('(') => groups.push((i, i + 2)),
+					Some(')') => {
+						groups.pop();
+					},
+					Some('|') => match groups.last_mut() {
+						Some(group) => group.1 = i + 2,
+						None => start = i + 2,
+					},
+					_ => {},
+				}
+				i += 2;
+			},
+			'[' => i = skip_bracket(pattern, i),
+			_ => i += 1,
+		}
+	}
+	if i != escape {
+		return None;
+	}
+	let mut before = Readings::default();
+	for &(open, alternative) in &groups {
+		before.push_source(&pattern[start..open], utf8);
+		before.push_str(r"\(");
+		start = alternative;
+	}
+	before.push_source(&pattern[start..escape], utf8);
+
+	let tail: String = pattern[escape + 2..].iter().collect();
+	let mut rest = tail.chars().peekable();
+	bre_operators(&mut rest);
+	let operators_len = tail.chars().count() - rest.count();
+	let operators = &pattern[escape + 2..escape + 2 + operators_len];
+	let operators = match operator_texts(operators) {
+		Some(texts) => texts,
+		None => vec![OperatorText { plain: String::new(), source: operators_as_text(operators)? }],
+	};
+
+	// What follows the operators, up to the end of the branch, with the
+	// groups around the escape closed where the branch leaves them.
+	let mut after = Readings::default();
+	let mut open = groups.len();
+	let mut from = escape + 2 + operators_len;
+	let mut end = pattern.len();
+	let mut depth = 0u32;
+	let mut i = from;
+	while i < pattern.len() {
+		match pattern[i] {
+			'\\' => match pattern.get(i + 1) {
+				Some('(') => {
+					depth += 1;
+					i += 2;
+				},
+				Some(')') if depth > 0 => {
+					depth -= 1;
+					i += 2;
+				},
+				Some(')') if open > 0 => {
+					after.push_source(&pattern[from..i], utf8);
+					after.push_str(r"\)");
+					open -= 1;
+					i += 2;
+					from = i;
+				},
+				// The other alternatives of the group are no part of the branch.
+				Some('|') if depth == 0 && open > 0 => {
+					after.push_source(&pattern[from..i], utf8);
+					after.push_str(r"\)");
+					open -= 1;
+					i = close_of_group(pattern, i + 2)? + 2;
+					from = i;
+				},
+				Some(')' | '|') if depth == 0 => {
+					end = i;
+					break;
+				},
+				_ => i += 2,
+			},
+			'[' => i = skip_bracket(pattern, i),
+			_ => i += 1,
+		}
+	}
+	after.push_source(&pattern[from..end], utf8);
+	Some(EscapeParts { before, after, operators })
+}
+
+/// A text the operators after an escape can be: its characters, where it is
+/// one of finitely many, and the pattern that reads them as the characters
+/// they are.
+struct OperatorText {
+	plain:  String,
+	source: String,
+}
+
+/// The texts the operators at `operators` can be after `` \` `` when they are
+/// finitely many: the first one as the characters it is, and the ones after it
+/// repeating its last character as often as they say, so that `\{,2\}\{,2\}`
+/// is `{,2` and `}` no time, once or twice. None where there are more than
+/// can be told apart, or no end to them.
+fn operator_texts(operators: &[char]) -> Option<Vec<OperatorText>> {
+	const MOST: usize = 12;
+	let (first, mut rest): (Vec<char>, &[char]) = match operators {
+		['*', rest @ ..] => (vec!['*'], rest),
+		['\\', op @ ('?' | '+'), rest @ ..] => (vec![*op], rest),
+		['\\', '{', rest @ ..] => {
+			let close = rest.windows(2).position(|pair| pair == ['\\', '}'])?;
+			let mut first = vec!['{'];
+			first.extend(rest[..close].iter().filter(|&&c| c != '\\'));
+			first.push('}');
+			(first, &rest[close + 2..])
+		},
+		_ => return None,
+	};
+	let (last, head) = first.split_last()?;
+	// How many times the last character is written.
+	let mut counts = vec![1usize];
+	while !rest.is_empty() {
+		let (least, most, tail) = match rest {
+			['\\', '?', tail @ ..] => (0, 1, tail),
+			['\\', '{', tail @ ..] => {
+				let close = tail.windows(2).position(|pair| pair == ['\\', '}'])?;
+				let inner: String = tail[..close].iter().collect();
+				let (least, most) = match inner.split_once(',') {
+					Some((least, most)) => {
+						(if least.is_empty() { 0 } else { least.parse().ok()? }, most.parse().ok()?)
+					},
+					None => (inner.parse().ok()?, inner.parse().ok()?),
+				};
+				(least, most, &tail[close + 2..])
+			},
+			_ => return None,
+		};
+		let mut next = Vec::new();
+		let mut sums = vec![0usize];
+		for times in 0..=most {
+			if times >= least {
+				next.extend(&sums);
+			}
+			sums = sums.iter().flat_map(|sum| counts.iter().map(move |count| sum + count)).collect();
+			sums.sort_unstable();
+			sums.dedup();
+			if sums.len() > MOST {
+				return None;
+			}
+		}
+		next.sort_unstable();
+		next.dedup();
+		if next.len() > MOST || next.last().is_some_and(|&count| count > MOST) {
+			return None;
+		}
+		counts = next;
+		rest = tail;
+	}
+	Some(
+		counts
+			.into_iter()
+			.map(|count| {
+				let plain: String = head.iter().copied().chain(std::iter::repeat_n(*last, count)).collect();
+				let source = plain.chars().map(|c| format!("[{c}]")).collect();
+				OperatorText { plain, source }
+			})
+			.collect(),
+	)
+}
+
+/// The operators at `operators` as the text they are after `` \` ``: the
+/// first one as the characters it is, in brackets so that it repeats
+/// nothing, and the ones after it as written, repeating its last character.
+fn operators_as_text(operators: &[char]) -> Option<String> {
+	let (first, rest) = match operators {
+		['*', rest @ ..] => ("[*]".to_owned(), rest),
+		['\\', op @ ('?' | '+'), rest @ ..] => (format!("[{op}]"), rest),
+		['\\', '{', rest @ ..] => {
+			let close = rest.windows(2).position(|pair| pair == ['\\', '}'])?;
+			let counts: String = rest[..close].iter().collect();
+			(format!("[{{]{}[}}]", counts.replace(r"\,", ",")), &rest[close + 2..])
+		},
+		_ => return None,
+	};
+	Some(first + &rest.iter().collect::<String>())
+}
+
+/// The index after the bracket expression that opens at `at`, or after its
+/// `[` where it does not close.
+fn skip_bracket(pattern: &[char], at: usize) -> usize {
+	bracket_at(pattern, at).map_or(at + 1, |bracket| at + 1 + bracket.body.chars().count())
+}
+
+/// The bracket expression that opens at `at`.
+fn bracket_at(pattern: &[char], at: usize) -> Option<Bracket> {
+	let tail: String = pattern[at + 1..].iter().collect();
+	take_bracket_expression(&mut tail.chars().peekable(), false).ok()
+}
+
+/// Whether GNU grep's automaton cannot follow `bracket`, in a UTF-8 locale
+/// (`utf8`) or not, and leaves it to the regex engine: an equivalence class
+/// or a collating symbol, and in a UTF-8 locale a bracket expression that is
+/// negated or holds a range or a class other than `[:digit:]`.
+fn left_to_regex(bracket: &Bracket, utf8: bool) -> bool {
+	let body = bracket.body.as_str();
+	let other_class = body.split("[:").skip(1).any(|class| !class.starts_with("digit:]"));
+	body.contains("[=")
+		|| body.contains("[.")
+		|| (utf8 && (body.starts_with('^') || bracket.range || other_class))
+}
+
+/// The index of the `\)` that closes the group whose body starts at `from`.
+fn close_of_group(pattern: &[char], mut from: usize) -> Option<usize> {
+	let mut depth = 0u32;
+	while from < pattern.len() {
+		match pattern[from] {
+			'\\' => {
+				match pattern.get(from + 1) {
+					Some('(') => depth += 1,
+					Some(')') if depth == 0 => return Some(from),
+					Some(')') => depth -= 1,
+					_ => {},
+				}
+				from += 2;
+			},
+			'[' => from = skip_bracket(pattern, from),
+			_ => from += 1,
+		}
+	}
+	None
 }
 
 /// What the engines read as matching nothing: a word edge that is none.
@@ -1072,7 +1806,6 @@ struct Bracket {
 	#[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed refuses it"))]
 	backwards:        bool,
 	/// Whether it holds a range, such as `a-z`.
-	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep reads it"))]
 	range:            bool,
 }
 
@@ -1234,7 +1967,8 @@ pub(crate) fn check_brackets(pattern: &str, ignore_case: bool) -> Result<(), Bre
 
 /// How GNU grep reads an operator after `` \` `` or `\'` in a pattern of
 /// `patterns`, BREs or EREs (see [`EscapeInterval`]), in a UTF-8 locale
-/// (`utf8`) or not and under `-w` (`word`) or not. Measured on GNU grep 3.11
+/// (`utf8`) or not, under `-w` (`word`) or not and under `-x` (`whole_line`)
+/// or not. Measured on GNU grep 3.11
 /// as uid 1000: where a pattern of the list holds a back-reference, every
 /// operator after either escape reads as [`EscapeInterval::BackReference`]
 /// says. Elsewhere an interval without a least count right after an atom
@@ -1247,7 +1981,12 @@ pub(crate) fn check_brackets(pattern: &str, ignore_case: bool) -> Result<(), Bre
 /// `grep -c 'x\`\{,2\}y\|[^q]q'` counts no line `xy`, and with
 /// `[[:digit:]]`, `[q]`, `.`, `-i` or `-x` in its place it counts one.
 #[cfg(feature = "util.grep")]
-pub(crate) fn grep_escape_interval(patterns: &[String], utf8: bool, word: bool) -> EscapeInterval {
+pub(crate) fn grep_escape_interval(
+	patterns: &[String],
+	utf8: bool,
+	word: bool,
+	whole_line: bool,
+) -> EscapeInterval {
 	let (mut back_reference, mut text) = (false, utf8 && word);
 	for pattern in patterns {
 		let mut chars = pattern.chars().peekable();
@@ -1262,20 +2001,16 @@ pub(crate) fn grep_escape_interval(patterns: &[String], utf8: bool, word: bool) 
 					let Ok(bracket) = take_bracket_expression(&mut chars, false) else {
 						continue;
 					};
-					let body = bracket.body.as_str();
-					let other_class = body.split("[:").skip(1).any(|class| !class.starts_with("digit:]"));
-					text |= body.contains("[=")
-						|| body.contains("[.")
-						|| (utf8 && (body.starts_with('^') || bracket.range || other_class));
+					text |= left_to_regex(&bracket, utf8);
 				},
 				_ => {},
 			}
 		}
 	}
 	if back_reference {
-		EscapeInterval::BackReference { words_anywhere: utf8 }
+		EscapeInterval::BackReference { words_anywhere: utf8, whole_line }
 	} else if text {
-		EscapeInterval::Both { words_anywhere: utf8 }
+		EscapeInterval::Both { words_anywhere: utf8, whole_line }
 	} else {
 		EscapeInterval::Repeated
 	}
@@ -2008,6 +2743,29 @@ mod tests {
 			.err()
 	}
 
+	/// A search that reaches the cap of pairs of states gives up and spends the
+	/// whole budget, as a build that fails does, so that the pattern is read as
+	/// S reads it. None of 1,328 searches (664 patterns, in both locales)
+	/// reached the real cap, 50,000 pairs, inside the budget: each pair costs
+	/// 255 transitions, and the most pairs one search kept was 6,515. So the
+	/// search is given a cap of two pairs here.
+	#[test]
+	fn a_search_that_reaches_the_cap_of_pairs_spends_the_budget() {
+		let anchors = [r"\{,2\}[a-y]*a[a-y]{4}z".to_owned()];
+		let text = r"[{,2}a-y]*a[a-y]{4}z";
+		let mut budget = ReadingBudget::new();
+		assert_eq!(automata_cover_within(&anchors, text, false, &mut budget, 2), None);
+		assert!(budget.is_spent());
+		// Under the real cap the same search decides, and the budget keeps
+		// what is left.
+		let mut budget = ReadingBudget::new();
+		assert_eq!(
+			automata_cover_within(&anchors, text, false, &mut budget, READING_PAIRS),
+			Some(vec![true])
+		);
+		assert!(!budget.is_spent());
+	}
+
 	// Relocated from `sed`, which owned this translation before `grep` shared it.
 
 	#[test]
@@ -2655,6 +3413,161 @@ mod tests {
 			// the `}` the first one leaves as text, and grep no longer exits 2.
 			(&[b"-c", br"\(x*\)\1\'*\{,2\}y"], b"y\n", NONE, BOTH),
 			(&[b"-n", br"\(x*\)\1\`\{,2\}\{,2\}y"], b"y\n{,2}y\n{,2}{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			// Under `-x` GNU grep runs the pattern between `^` and `$`, so the
+			// escape and its interval come after an anchor; where it checks the
+			// text reading too (C.UTF-8, for `[^q]` and `\B`) no line matches both
+			// readings. In C it reads the anchor repeated alone, which the whole
+			// line must match. The C rows are guards: they pass without the fix
+			// that added them.
+			(&[br"-nx", br"x*\`\{,2\}y\|[^q]q"], b"y\n{,2}y\nxy\n|q\n", (0, b"1:y\n3:xy\n4:|q\n"), &["C"]),
+			(&[br"-nx", br"x*\`\{,2\}y\|[^q]q"], b"y\n{,2}y\nxy\n|q\n", (0, b"4:|q\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"x*\`\B\{,2\}"], b"{,2}\n\ny\n", (0, b"2:\n"), &["C"]),
+			(&[br"-nx", br"x*\`\B\{,2\}"], b"{,2}\n\ny\n", (1, b""), &["C.UTF-8"]),
+			// The same in grep's list with a back-reference: `` \` `` after an
+			// atom is an anchor before the pattern's operators, whatever the
+			// branch, so that where they read as text that cannot be empty no
+			// line matches both readings, and where it can be, `*\{,2\}`, only
+			// the lines the anchor alone matches do: the line y, and not *y. A
+			// back-reference before the escape makes GNU grep read it as if no
+			// anchor came before, and `\'` ends the line that anchor comes
+			// before. The `\'` row and the `\1` row are guards: they pass
+			// without the fix that added them.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"foo\|x*\`\{,2\}y", br"-e", br"\(a\)\1"], b"foo\ny\n{,2}y\nxy\n", (0, b"1:foo\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}y\|[^q]q", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n|q\n", (0, b"4:|q\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\nxy\n", (0, b"1:y\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*\{,2\}", br"-e", br"\(a\)\1"], b"y\n\n*\n", (0, b"2:\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\'\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (1, b""), BOTH),
+			(&[br"-nx", br"\(x*\)\1\`\{,2\}y"], b"y\n{,2}y\nxy\n", (0, b"2:{,2}y\n"), BOTH),
+			// Where something in the branch can match the text the operators
+			// leave, `.`, `.*` or a bracket expression, both readings match the
+			// line that text is on, and GNU grep selects it: these are the
+			// head's answers, which that rule leaves alone. A bracket expression
+			// in another branch does not count, as in the row above. All six
+			// are guards.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}.*", br"-e", br"\(a\)\1"], b"y\n{,2}y\n{,2}\nxy\n", (0, b"2:{,2}y\n3:{,2}\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*.*", br"-e", br"\(a\)\1"], b"y\n*y\n*\nxy\n", (0, b"2:*y\n3:*\n"), BOTH),
+			(&[br"-nx", br"-e", br"[^q]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br".*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\nxy\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br".*\`*y", br"-e", br"\(a\)\1"], b"y\n*y\nxy\n", (0, b"2:*y\n"), BOTH),
+			(&[br"-nx", br"-e", br".*\`\{,2\}", br"-e", br"\(a\)\1"], b"{,2}\n\ny\n", (0, b"1:{,2}\n"), BOTH),
+			// GNU grep selects a line only where both readings of the escape
+			// match it: its automaton's, with the operators gone, and the regex
+			// engine's, with the anchor and the operators as text. `[{,2]*` cannot
+			// take up the `}` of the text `{,2}`, so none of the lines it is on is
+			// selected. In a UTF-8 locale the automaton does not follow a class
+			// escape, nor a bracket expression that is negated or holds a range
+			// or a class but `[:digit:]`, and reads it as any text: the C.UTF-8
+			// rows differ from the C ones there.
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}", br"-e", br"\(a\)\1"], b"{,2}\n\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,0\}y", br"-e", br"\(a\)\1"], b"y\n{,0}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,0\}y\|[^q]q", br"-e", br"\(a\)\1"], b"{,0}y\n|q\ny\n", (0, b"2:|q\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}\{,2\}y", br"-e", br"\(a\)\1"], b"{,2}y\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`\{,2\}\{,2\}", br"-e", br"\(a\)\1"], b"{,2}\n\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`*\{,2\}", br"-e", br"\(a\)\1"], b"*\n\n{,2}\n", (0, b"2:\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\n{,2}y\n", (0, b"1:y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2}]*\`\{,3\}y", br"-e", br"\(a\)\1"], b"y\n{,3}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2}]*\`*\{,2\}y", br"-e", br"\(a\)\1"], b"y\n*y\n{,2}y\n", (0, b"1:y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[x]*\`\{,2\}", br"-e", br"\(a\)\1"], b"\ny\n{,2}\nx\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[x]*\`*", br"-e", br"\(a\)\1"], b"*\n\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"\w*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"\w*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"-e", br"[[:punct:]]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"[[:punct:]]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"-e", br"[^{]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"[^{]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"-e", br"[a-z]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"[a-z]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			// Where they can take up all of that text, the readings agree and the
+			// lines it is on are selected.
+			(&[br"-nx", br"-e", br"[{,2}]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{-}2,]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[[:punct:][:digit:]]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"\S*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[^a]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			// A group around the escape, with a `\|` in it or not, leaves the branch's
+			// text as it is: what follows the group takes up the operators' text.
+			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\).*", br"-e", br"\(a\)\1"], b"y\n{,2}\n{,2}y\n", (0, b"2:{,2}\n3:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\)[{,2}]*", br"-e", br"\(a\)\1"], b"{,2}\n{,2}y\n", (0, b"1:{,2}\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\|foo\).*", br"-e", br"\(a\)\1"], b"{,2}\n{,2}y\nfoo\n", (0, b"1:{,2}\n2:{,2}y\n3:foo\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(\(x*\`\{,2\}\)\).*", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\)\{1\}.*", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\)*[{,2}]*", br"-e", br"\(a\)\1"], b"y\n{,2}\n,2}\n", (0, b"2:{,2}\n3:,2}\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(a\|x*\`\{,2\}\|foo\)[{,2}]*", br"-e", br"\(a\)\1"], b"foo\n{,2}\ny\n", (0, b"1:foo\n2:{,2}\n"), BOTH),
+			// Where the atoms before the escape take up the operators' text in order,
+			// GNU grep selects the lines that text is on: `[{,2]*}*` takes up `{,2}`,
+			// and so does `{*,*2*}*`. `}*[{,2]*`, `\{,2\}*` and `,2}*{*` do not, though
+			// they hold every character of it, in another order.
+			(&[br"-nx", br"-e", br"[{,2]*}*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2]*\}*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"{*,*2*}*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"}*[{,2]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"\{,2\}*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br",2}*{*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), BOTH),
+			// Where the atoms after the operators cannot take up the text they leave,
+			// in order and whole, it selects none: `[{,2}]` takes one character, `[*]`
+			// and `[?]` one that is not the text, and `}*` and `2}` need a `}` and a `2}`
+			// the text does not leave. In `{0,2}` the `0` is a character `[{,2}]*` does
+			// not hold and `[{,02}]*` does.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]y", br"-e", br"\(a\)\1"], b"{,2}{y\n{,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*[*]y", br"-e", br"\(a\)\1"], b"*y\n**y\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\?[?]y", br"-e", br"\(a\)\1"], b"?y\n??y\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2}]*\`\{0,2\}y", br"-e", br"\(a\)\1"], b"y\n{0,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"[{,2}]*x\`\{,2\}y", br"-e", br"\(a\)\1"], b"{,2}y\nxy\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}}*", br"-e", br"\(a\)\1"], b"{,2}}\n,2}\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}2}", br"-e", br"\(a\)\1"], b"{,2}2}\n2}\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}{,2}", br"-e", br"\(a\)\1"], b"{,2}{,2}\n{,2}\n", (1, b""), BOTH),
+			// Where they can, whatever else the branch holds, it selects them.
+			(&[br"-nx", br"-e", br"[{,02}]*\`\{0,2\}y", br"-e", br"\(a\)\1"], b"y\n{0,2}y\n", (0, b"2:{0,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[{,2}]\{2\}*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]*y", br"-e", br"\(a\)\1"], b"{,2}y\n{,2}{y\n", (0, b"1:{,2}y\n2:{,2}{y\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}\(.*\)", br"-e", br"\(a\)\1"], b"{,2}y\ny\n", (0, b"1:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}y\|.*", br"-e", br"\(a\)\1"], b"{,2}y\ny\n", (0, b"1:{,2}y\n2:y\n"), BOTH),
+			// A class escape, or a bracket expression that GNU grep's automaton does not
+			// follow in a UTF-8 locale, is any text there: `\s*` selects the line in
+			// C.UTF-8 and not in C, and a range that holds the characters, a collating
+			// symbol and an equivalence class select it in both. A bracket expression
+			// that holds `é` takes up the text when it holds the rest of it, and one
+			// that holds only `é` does not. `-i` reads as without it. The range up to
+			// `é` is a collating error to GNU grep in C.UTF-8, which this does not give.
+			(&[br"-nx", br"-e", br"\s*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nx", br"-e", br"\s*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), &["C.UTF-8"]),
+			(&[br"-nx", br"-e", br"[+-~]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[[.a.]{,2}]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", br"[[=a=]]*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", b"[\xc3\xa9{,2}]*\\`\\{,2\\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nx", br"-e", b"[\xc3\xa9]*\\`\\{,2\\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", b"[a-\xc3\xa9]*\\`\\{,2\\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (1, b""), &["C"]),
+			(&[br"-nxi", br"-e", br"[{,2]*}*\`\{,2\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n", (0, b"2:{,2}y\n"), BOTH),
+			(&[br"-nxi", br"-e", br"x*\`\{,2\}[{,2}]y", br"-e", br"\(a\)\1"], b"{,2}{y\n{,2}y\n", (1, b""), BOTH),
+			// Operators that can be several texts: `\{,2\}\{,2\}` is `{,2` and `}`
+			// no time, once or twice, and `*\{,2\}` is `*` no time, once or twice.
+			// The text reading takes up the lines of some of them, and GNU grep
+			// selects those: `[{,2]*` takes up `{,2` and not `{,2}`.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}\{,2\}", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}\{,2\}}*", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (1, b""), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\{,2\}\{,2\}[{,2]*", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (0, b"1:{,2\n"), BOTH),
+			(&[br"-nx", br"-e", br",*\`\{,2\}\{,2\}[{,2]*", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (0, b"1:{,2\n"), BOTH),
+			(&[br"-nx", br"-e", br"\(x*\`\{,2\}\{,2\}\)[{,2]*", br"-e", br"\(a\)\1"], b"{,2\n{,2}\n{,2}}\ny\n", (0, b"1:{,2\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`*\{,2\}[*]y", br"-e", br"\(a\)\1"], b"y\n*y\n**y\n***y\n", (0, b"2:*y\n"), BOTH),
+			(&[br"-nx", br"-e", br"x*\`\?\{,2\}[?]y", br"-e", br"\(a\)\1"], b"y\n?y\n??y\n", (0, b"2:?y\n"), BOTH),
+			// The searches of one pattern share a budget, and a pattern that spends
+			// it is read as S reads it, whole. Its first branch reads exactly,
+			// within the budget. The second needs 2.2 million transitions, more
+			// than all of it, so the pattern answers as S does: no line. GNU grep
+			// selects the lines 2, 5, 6, 7 and 8 of the input here, which is the
+			// known limit of the fallback.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]y\|[{,2}ab]*\`\{,2\}[ab]*a[ab]\{10\}\|\(x*\`\{,2\}\)[{,2}ab]*", br"-e", br"\(a\)\1"], b"y\n{,2}\n{,2}{y\n{,2}y\n{,2}aaaaaaaaaaa\n{,2}bbbbbbbbbbb\n{,2}abbbbbbbbbb\n{,2}ab\n", (1, b""), BOTH),
+			// The same pattern with a third branch of the shape of the first
+			// example: the second spends the budget, and the pattern answers as S
+			// and GNU grep do, no line. Read branch by branch, the third would
+			// select the line {,2}y.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]y\|[{,2}ab]*\`\{,2\}[ab]*a[ab]\{10\}\|x*\`\{,2\}y", br"-e", br"\(a\)\1"], b"{,2}y\ny\n{,2}{y\n{,2}\n", (1, b""), BOTH),
+			// An automaton that does not build spends the whole budget: here the
+			// one for `[ab]*a[ab]\{18\}y` has too many states, and the pattern is
+			// read as S reads it, which selects no line, as GNU grep does.
+			(&[br"-nx", br"-e", br"x*\`\{,2\}[ab]*a[ab]\{18\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n{,2}aaaaaaaaaaaaaaaaaaay\n{,2}baaaaaaaaaaaaaaaaaay\n", (1, b""), BOTH),
 		];
 		assert_rows("grep", rows).await;
 	}
