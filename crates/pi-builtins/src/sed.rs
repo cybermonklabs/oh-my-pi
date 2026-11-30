@@ -1375,6 +1375,7 @@ fn translate_regex(
 		crate::bre::LoneBrace::Invalid,
 		crate::bre::Haystack::Text,
 		crate::bre::EscapeInterval::Text,
+		crate::bre::StrayLetter::Itself,
 	)
 	.map(Some)
 }
@@ -1495,6 +1496,7 @@ fn translate_bre(
 		crate::bre::LoneBrace::Invalid,
 		haystack,
 		crate::bre::EscapeInterval::Text,
+		crate::bre::StrayLetter::Itself,
 	)
 	.map_err(|e| {
 		compilation_error::<Regex>(lines, line, format!("invalid regex '{pattern}': {}", e.message()))

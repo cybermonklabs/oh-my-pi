@@ -3713,6 +3713,9 @@ fn build_matcher(
 			},
 			reading => reading,
 		};
+	// Under `-i` an escaped lower-case letter with no meaning matches no text
+	// in any pattern of a list that holds a back-reference, as GNU reads it.
+	let stray = bre::grep_stray_letter(&texts, ignore_case);
 	if mode == MatchMode::Default {
 		// BRE is a distinct dialect, not ERE with different escaping: `\+` is
 		// the operator and a bare `+` is a literal. Translating through the
@@ -3731,6 +3734,7 @@ fn build_matcher(
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
 					escape_interval,
+					stray,
 				)
 			})
 			.collect::<Result<_, _>>()
@@ -3770,12 +3774,22 @@ fn build_matcher(
 
 	// The `regex` crate reads an ERE's repetition otherwise than GNU grep: it
 	// refuses `{a}` and `*x`. The translation reads each as GNU does, and a
-	// bracket expression GNU refuses is refused first.
+	// bracket expression GNU refuses is refused first. A backslash in a bracket
+	// expression is an ordinary member for GNU grep, as the translation of a
+	// BRE reads it. In a byte locale, whose C library gives the bytes of each
+	// range ([`ByteReader`]), the translation keeps it one; elsewhere the
+	// engine's escape stays, as the engine refuses a range such as `[i-\xdd]`
+	// that GNU folds under `-i` or orders by collation.
+	let backslash = if matches!(reading.bytes, Some(ByteReading::Locale(_))) {
+		bre::BracketBackslash::Member
+	} else {
+		bre::BracketBackslash::Escape
+	};
 	let translated = texts
 		.iter()
 		.map(|text| {
 			check_ranges(text, true)?;
-			bre::ere_to_rust(text, escape_interval)
+			bre::ere_to_rust(text, escape_interval, stray, backslash)
 		})
 		.collect::<Result<Vec<_>, _>>()
 		.map_err(|e: bre::BreError| e.message().to_owned())?;
@@ -7645,15 +7659,15 @@ mod tests {
 		differ
 	}
 
-	/// [`differing_rows`] for the whole output of a row, in the C locale as well:
-	/// names the rows whose output differs from the row's.
+	/// [`differing_rows`] for the whole output of a row, in the C locale and
+	/// C.UTF-8 as well: names the rows whose output differs from the row's.
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	async fn differing_outputs(rows: &[(&str, &str, &[u8], &[u8], &[u8])]) -> Vec<String> {
 		use std::os::unix::ffi::OsStrExt as _;
 
 		let locpath = std::env::var("LOCPATH").ok();
 		let mut differ = Vec::new();
-		for locale in ["C", "de_DE.ISO-8859-1", "tr_TR.ISO-8859-9"] {
+		for locale in ["C", "C.UTF-8", "de_DE.ISO-8859-1", "tr_TR.ISO-8859-9"] {
 			let mut vars = vec![("LC_ALL", locale)];
 			if let Some(locpath) = &locpath {
 				vars.push(("LOCPATH", locpath.as_str()));
@@ -8015,6 +8029,199 @@ mod tests {
 			(DE, "-w", b"fox", b"\xe4fox\n", b""),
 			(DE, "-wn", b"fox", b"\xe4fox\n", b""),
 			(DE, "-zwn", b"fox", b"\xe4fox\0", b""),
+		];
+		let differ = differing_outputs(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// A backslash in an ERE's bracket expression is an ordinary member in a byte
+	/// locale, as GNU grep 3.11 reads it, and as a BRE's: `[i-\xdd]` holds the
+	/// range from `i` to `\` and the letters `x` and `d`, so `printf 'x\n' | grep
+	/// -Ec '[i-\xdd]'` counts 1 in tr_TR.ISO-8859-9, and `[\x41-z]` holds `\`,
+	/// `x`, `4` and the range `1-z`, so `printf 'x\n' | grep -Ec '[\x41-z]'`
+	/// counts 1 in de_DE.ISO-8859-1. Regressed: the engine read `\xdd` as a byte
+	/// and the C library was asked for the range from `i` to `0xDD`, which holds
+	/// no `x` there (the first counted 0), and `\x41` as `A`, a range the
+	/// library refuses (the second was an error, exit 2). Each row is the count
+	/// of GNU grep 3.11 in the locale, which runs where the system loads it, and
+	/// a test host takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_byte_locale_reads_a_backslash_in_an_ere_bracket_as_a_member() {
+		const DE: &str = "de_DE.ISO-8859-1";
+		const TR: &str = "tr_TR.ISO-8859-9";
+		let rows: [(&str, &str, &[u8], &[u8], u8); 50] = [
+			// Red before this commit: a backslash the engine read as an escape.
+			(TR, "-Ec", b"[i-\\xdd]", b"x\n", 1),
+			(TR, "-Eic", b"[i-\\xdd]", b"x\n", 1),
+			(DE, "-Ec", b"[\\x41-z]", b"x\n", 1),
+			(DE, "-Eic", b"[\\x41-z]", b"1\n", 1),
+			(DE, "-Ec", b"[A-\\x5a]", b"4\n", REFUSED),
+			(TR, "-Eic", b"[A-\\x5a]", b"8\n", REFUSED),
+			(DE, "-Ec", b"[\\-a]", b"\xaf\n", 1),
+			(TR, "-Ec", b"[\\-a]", b"\xbe\n", 1),
+			(DE, "-Eic", b"[\\.]", b"\\\n", 1),
+			(TR, "-Ec", b"[\\.]", b"\\\n", 1),
+			(DE, "-Eic", b"[\\a-z]", b"\xa2\n", 0),
+			(TR, "-Ec", b"[\\a-z]", b"\x9f\n", 0),
+			(DE, "-Eic", b"[\\d]", b"6\n", 0),
+			(TR, "-Ec", b"[\\d]", b"1\n", 0),
+			(DE, "-Eic", b"[\\n]", b"\\\n", 1),
+			(TR, "-Eic", b"[\\n]", b"\\\n", 1),
+			(DE, "-Ec", b"[\\w]", b"\xde\n", 0),
+			(TR, "-Ec", b"[\\w]", b"\xe2\n", 0),
+			(DE, "-Ec", b"[\\x-z]", b"\x14\n", 0),
+			(TR, "-Ec", b"[\\x-z]", b"\x87\n", 0),
+			(DE, "-Ec", b"[\\x41-z]", b"\xb8\n", 0),
+			(TR, "-Ec", b"[\\x41-z]", b"\x1e\n", 0),
+			(DE, "-Ec", b"[\\x61-\\x7a]", b"f\n", REFUSED),
+			(TR, "-Ec", b"[\\x61-\\x7a]", b"\x0c\n", REFUSED),
+			(DE, "-Ec", b"[\\xe4-z]", b"\xdd\n", 0),
+			(TR, "-Eic", b"[\\xe4-z]", b"&\n", 0),
+			(DE, "-Ec", b"[a-\\x7a]", b"\x84\n", REFUSED),
+			(TR, "-Ec", b"[a-\\x7a]", b"\x9f\n", REFUSED),
+			(DE, "-Eic", b"[i-\\xdd]", b"\xcf\n", REFUSED),
+			(TR, "-Eic", b"[i-\\xdd]", b"X\n", 1),
+			(TR, "-Ec", b"[a-\\x7a]", b"\x89\n", REFUSED),
+			(DE, "-Eic", b"[A-\\x5a]", b"\x07\n", REFUSED),
+			(DE, "-Eic", b"[i-\\xdd]", b"Y\n", REFUSED),
+			(TR, "-Eic", b"[\\x61-\\x7a]", b"@\n", REFUSED),
+			(DE, "-Eic", b"[\\w]", b"X\n", 0),
+			(TR, "-Eic", b"[\\x61-\\x7a]", b">\n", REFUSED),
+			(TR, "-Eic", b"[A-\\x5a]", b"j\n", REFUSED),
+			(DE, "-Eic", b"[i-\\xdd]", b"\xa8\n", REFUSED),
+			// Kept: the commit before this one counts as GNU grep does.
+			(DE, "-c", b"[\\x41-z]", b"\x09\n", 0),
+			(DE, "-c", b"[\\xe4-z]", b"\xea\n", 1),
+			(TR, "-c", b"[\\x41-z]", b"\x04\n", 0),
+			(TR, "-c", b"[\\xe4-z]", b"{\n", 0),
+			(DE, "-ic", b"[\\x41-z]", b"n\n", 1),
+			(DE, "-ic", b"[i-\\xdd]", b"\"\n", REFUSED),
+			(TR, "-ic", b"[\\d]", b"\xce\n", 0),
+			(TR, "-ic", b"[\\xe4-z]", b"\xde\n", 0),
+			(TR, "-Ec", b"[\\\\]", b"@\n", 0),
+			(TR, "-Ec", b"[\\-a]", b"\xd5\n", 0),
+			(TR, "-Ec", b"[\\d]", b">\n", 0),
+			(DE, "-Eic", b"[\\d]", b"\x85\n", 0),
+		];
+		let differ = differing_rows(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// Under `-i`, in a list of patterns that holds a back-reference, GNU grep
+	/// 3.11 matches no text with an escaped lower-case letter that has no
+	/// meaning (`\d`, `\q`, `\y`) in any pattern of the list, in every locale:
+	/// `printf 'dd\n' | grep -i '\(\d\)\1'` prints nothing, where `\D` is the
+	/// letter and `printf 'dd\n' | grep -i '\(\D\)\1'` prints the line, and
+	/// `printf 'd\n' | grep -i -e '\d' -e '\(a\)\1'` prints nothing. Without
+	/// `-i`, and in a list with no back-reference, it is the letter. Regressed:
+	/// `\d` was `d` under `-i`, so the first printed `dd`. An escaped upper-case
+	/// letter, a class (`\w`, `\s`, `\S`) and an escaped punctuation character
+	/// keep their meaning. Each row is the output of GNU grep 3.11 in the
+	/// locale, which runs where the system loads it, and a test host takes the
+	/// process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_undefined_escape_under_i_matches_nothing_in_a_back_reference_pattern() {
+		const C: &str = "C";
+		const C_UTF8: &str = "C.UTF-8";
+		const DE: &str = "de_DE.ISO-8859-1";
+		const TR: &str = "tr_TR.ISO-8859-9";
+		let rows: [(&str, &str, &[u8], &[u8], &[u8]); 92] = [
+			// Red before this commit: an escaped letter read as the letter.
+			(C, "-i", b"\\(\\d\\)\\1", b"dd\n", b""),
+			(C, "-Ei", b"(\\d)\\1", b"dd\n", b""),
+			(C, "-i", b"\\(\\q\\)\\1", b"qq\n", b""),
+			(C, "-Ei", b"(\\q)\\1", b"qq\n", b""),
+			(C, "-i", b"\\(\\y\\)\\1", b"yy\n", b""),
+			(C, "-Ei", b"(\\y)\\1", b"yy\n", b""),
+			(C, "-i", b"\\(\\x\\)\\1", b"xx\n", b""),
+			(C, "-Ei", b"(\\x)\\1", b"xx\n", b""),
+			(C, "-i", b"\\(a\\)\\1\\|\\d", b"dd\n", b""),
+			(C, "-i", b"\\d\\(a\\)\\1", b"ddaa\n", b""),
+			(C_UTF8, "-i", b"\\(\\d\\)\\1", b"dd\n", b""),
+			(C_UTF8, "-Ei", b"(\\d)\\1", b"dd\n", b""),
+			(C_UTF8, "-i", b"\\(\\q\\)\\1", b"qq\n", b""),
+			(C_UTF8, "-Ei", b"(\\q)\\1", b"qq\n", b""),
+			(C_UTF8, "-i", b"\\(\\y\\)\\1", b"yy\n", b""),
+			(C_UTF8, "-Ei", b"(\\y)\\1", b"yy\n", b""),
+			(C_UTF8, "-i", b"\\(\\x\\)\\1", b"xx\n", b""),
+			(C_UTF8, "-Ei", b"(\\x)\\1", b"xx\n", b""),
+			(C_UTF8, "-i", b"\\(a\\)\\1\\|\\d", b"dd\n", b""),
+			(C_UTF8, "-i", b"\\d\\(a\\)\\1", b"ddaa\n", b""),
+			(DE, "-i", b"\\(\\d\\)\\1", b"dd\n", b""),
+			(DE, "-Ei", b"(\\d)\\1", b"dd\n", b""),
+			(DE, "-i", b"\\(\\q\\)\\1", b"qq\n", b""),
+			(DE, "-Ei", b"(\\q)\\1", b"qq\n", b""),
+			(DE, "-i", b"\\(\\y\\)\\1", b"yy\n", b""),
+			(DE, "-Ei", b"(\\y)\\1", b"yy\n", b""),
+			(DE, "-i", b"\\(\\x\\)\\1", b"xx\n", b""),
+			(DE, "-Ei", b"(\\x)\\1", b"xx\n", b""),
+			(DE, "-i", b"\\(a\\)\\1\\|\\d", b"dd\n", b""),
+			(DE, "-i", b"\\d\\(a\\)\\1", b"ddaa\n", b""),
+			(TR, "-i", b"\\(\\d\\)\\1", b"dd\n", b""),
+			(TR, "-Ei", b"(\\d)\\1", b"dd\n", b""),
+			(TR, "-i", b"\\(\\q\\)\\1", b"qq\n", b""),
+			(TR, "-Ei", b"(\\q)\\1", b"qq\n", b""),
+			(TR, "-i", b"\\(\\y\\)\\1", b"yy\n", b""),
+			(TR, "-Ei", b"(\\y)\\1", b"yy\n", b""),
+			(TR, "-i", b"\\(\\x\\)\\1", b"xx\n", b""),
+			(TR, "-Ei", b"(\\x)\\1", b"xx\n", b""),
+			(TR, "-i", b"\\(a\\)\\1\\|\\d", b"dd\n", b""),
+			(TR, "-i", b"\\d\\(a\\)\\1", b"ddaa\n", b""),
+			(C, "-i", b"\\d\n\\(a\\)\\1", b"d\n", b""),
+			(C, "-Ei", b"(a)\\1\n\\d", b"dd\n", b""),
+			(C_UTF8, "-i", b"\\d\n\\(a\\)\\1", b"d\n", b""),
+			(C_UTF8, "-Ei", b"(a)\\1\n\\d", b"dd\n", b""),
+			(DE, "-i", b"\\d\n\\(a\\)\\1", b"d\n", b""),
+			(DE, "-Ei", b"(a)\\1\n\\d", b"dd\n", b""),
+			(TR, "-i", b"\\d\n\\(a\\)\\1", b"d\n", b""),
+			(TR, "-Ei", b"(a)\\1\n\\d", b"dd\n", b""),
+			// Kept: the commit before this one reads each as GNU grep does.
+			(C, "-i", b"\\(\\D\\)\\1", b"dd\n", b"dd\n"),
+			(C, "-Ei", b"(\\D)\\1", b"DD\n", b"DD\n"),
+			(C, "-i", b"\\(\\w\\)\\1", b"aa\n", b"aa\n"),
+			(C, "-i", b"\\(\\s\\)\\1", b"  \n", b"  \n"),
+			(C, "-i", b"\\(\\S\\)\\1", b"aa\n", b"aa\n"),
+			(C, "-i", b"\\(\\.\\)\\1", b"..\n", b"..\n"),
+			(C, "-i", b"\\(\\.\\)\\1", b"aa\n", b""),
+			(C, "-s", b"\\(\\d\\)\\1", b"dd\n", b"dd\n"),
+			(C, "-s", b"\\(\\d\\)\\1", b"55\n", b""),
+			(C_UTF8, "-i", b"\\(\\D\\)\\1", b"dd\n", b"dd\n"),
+			(C_UTF8, "-Ei", b"(\\D)\\1", b"DD\n", b"DD\n"),
+			(C_UTF8, "-i", b"\\(\\w\\)\\1", b"aa\n", b"aa\n"),
+			(C_UTF8, "-i", b"\\(\\s\\)\\1", b"  \n", b"  \n"),
+			(C_UTF8, "-i", b"\\(\\S\\)\\1", b"aa\n", b"aa\n"),
+			(C_UTF8, "-i", b"\\(\\.\\)\\1", b"..\n", b"..\n"),
+			(C_UTF8, "-i", b"\\(\\.\\)\\1", b"aa\n", b""),
+			(C_UTF8, "-s", b"\\(\\d\\)\\1", b"dd\n", b"dd\n"),
+			(C_UTF8, "-s", b"\\(\\d\\)\\1", b"55\n", b""),
+			(DE, "-i", b"\\(\\D\\)\\1", b"dd\n", b"dd\n"),
+			(DE, "-Ei", b"(\\D)\\1", b"DD\n", b"DD\n"),
+			(DE, "-i", b"\\(\\w\\)\\1", b"aa\n", b"aa\n"),
+			(DE, "-i", b"\\(\\s\\)\\1", b"  \n", b"  \n"),
+			(DE, "-i", b"\\(\\S\\)\\1", b"aa\n", b"aa\n"),
+			(DE, "-i", b"\\(\\.\\)\\1", b"..\n", b"..\n"),
+			(DE, "-i", b"\\(\\.\\)\\1", b"aa\n", b""),
+			(DE, "-s", b"\\(\\d\\)\\1", b"dd\n", b"dd\n"),
+			(DE, "-s", b"\\(\\d\\)\\1", b"55\n", b""),
+			(TR, "-i", b"\\(\\D\\)\\1", b"dd\n", b"dd\n"),
+			(TR, "-Ei", b"(\\D)\\1", b"DD\n", b"DD\n"),
+			(TR, "-i", b"\\(\\w\\)\\1", b"aa\n", b"aa\n"),
+			(TR, "-i", b"\\(\\s\\)\\1", b"  \n", b"  \n"),
+			(TR, "-i", b"\\(\\S\\)\\1", b"aa\n", b"aa\n"),
+			(TR, "-i", b"\\(\\.\\)\\1", b"..\n", b"..\n"),
+			(TR, "-i", b"\\(\\.\\)\\1", b"aa\n", b""),
+			(TR, "-s", b"\\(\\d\\)\\1", b"dd\n", b"dd\n"),
+			(TR, "-s", b"\\(\\d\\)\\1", b"55\n", b""),
+			(C, "-s", b"\\d\n\\(a\\)\\1", b"d\n", b"d\n"),
+			(C, "-i", b"\\d\nx", b"d\n", b"d\n"),
+			(C_UTF8, "-s", b"\\d\n\\(a\\)\\1", b"d\n", b"d\n"),
+			(C_UTF8, "-i", b"\\d\nx", b"d\n", b"d\n"),
+			(DE, "-s", b"\\d\n\\(a\\)\\1", b"d\n", b"d\n"),
+			(DE, "-i", b"\\d\nx", b"d\n", b"d\n"),
+			(TR, "-s", b"\\d\n\\(a\\)\\1", b"d\n", b"d\n"),
+			(TR, "-i", b"\\d\nx", b"d\n", b"d\n"),
 		];
 		let differ = differing_outputs(&rows).await;
 		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));

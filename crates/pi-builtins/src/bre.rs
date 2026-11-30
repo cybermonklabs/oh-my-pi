@@ -32,6 +32,65 @@ pub(crate) enum LoneBrace {
 	Invalid,
 }
 
+/// What a backslash before a lower-case letter with no meaning of its own,
+/// such as `\d`, reads as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code, reason = "each variant is used by a different utility feature")]
+pub(crate) enum StrayLetter {
+	/// The letter, as glibc reads it: `\d` is `d`.
+	Itself,
+	/// Nothing, which no text matches. Under `-i`, in a list of patterns that
+	/// holds a back-reference, GNU grep 3.11 matches no text with such a letter
+	/// (in every locale measured), where the upper-case letter is itself:
+	/// `printf 'dd\n' | grep -ic '\(\d\)\1'` counts 0, and `\(\D\)\1` counts 1.
+	Nothing,
+}
+
+/// What a backslash in an ERE's bracket expression reads as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code, reason = "each variant is used by a different utility feature")]
+pub(crate) enum BracketBackslash {
+	/// An escape, as the engine reads it: `\xdd` is a byte and `\d` a class.
+	Escape,
+	/// An ordinary member, as GNU grep reads it in an ERE as in a BRE:
+	/// `[i-\xdd]` holds the range `i-\` and the letters `x` and `d`, and
+	/// `[\d]` a backslash and `d`.
+	Member,
+}
+
+/// What GNU grep reads a stray letter of `patterns` as: nothing where `-i` is
+/// set and a pattern of the list holds a back-reference, in every pattern of
+/// the list (`grep -ic -e '\d' -e '\(a\)\1'` counts no `d`), else the letter.
+#[cfg(feature = "util.grep")]
+pub(crate) fn grep_stray_letter(patterns: &[String], ignore_case: bool) -> StrayLetter {
+	if ignore_case && patterns.iter().any(|pattern| holds_back_reference(pattern)) {
+		StrayLetter::Nothing
+	} else {
+		StrayLetter::Itself
+	}
+}
+
+/// Whether `pattern`, a BRE or an ERE, holds a back-reference, `\1` to `\9`
+/// outside a bracket expression.
+#[cfg(feature = "util.grep")]
+fn holds_back_reference(pattern: &str) -> bool {
+	let mut chars = pattern.chars().peekable();
+	while let Some(c) = chars.next() {
+		match c {
+			'\\' => {
+				if matches!(chars.next(), Some('1'..='9')) {
+					return true;
+				}
+			},
+			'[' => {
+				let _ = take_bracket_expression(&mut chars, false);
+			},
+			_ => {},
+		}
+	}
+	false
+}
+
 /// What the engine searches, which decides how glibc's start and end of the
 /// text, `` \` `` and `\'`, are written for it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -271,7 +330,8 @@ fn fetch_count(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (Count, 
 ///   `+`, `|`, `{` and `}`.
 /// - Puts single-digit back-references in non-capturing groups..
 /// - Escapes ERE-only metacharacters: `+ ? { } | ( )`.
-/// - Reads a backslash before an ordinary character as that character, and
+/// - Reads a backslash before an ordinary character as that character, or as
+///   nothing where `stray` says so (see [`StrayLetter`]), and
 ///   `` \` `` and `\'` as the start and the end of the text `haystack` names,
 ///   unless a repetition operator follows them or the run of anchors they
 ///   are in (see [`repetition_follows`]). Right after an atom, or in a run of
@@ -298,6 +358,7 @@ pub(crate) fn bre_to_ere(
 	lone_brace: LoneBrace,
 	haystack: Haystack,
 	escape_interval: EscapeInterval,
+	stray: StrayLetter,
 ) -> Result<String, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
@@ -553,7 +614,7 @@ pub(crate) fn bre_to_ere(
 				},
 				Some(&next) if is_ordinary_escape(next) => {
 					chars.next();
-					result.push(next);
+					push_ordinary_escape(&mut result, next, stray);
 					has_atom = true;
 				},
 				Some(&next) => {
@@ -874,6 +935,16 @@ const NO_MATCH: &str = r"(?:\b\B)";
 fn is_ordinary_escape(c: char) -> bool {
 	!c.is_ascii()
 		|| (c.is_ascii_alphanumeric() && !matches!(c, 'w' | 'W' | 's' | 'S' | 'b' | 'B' | '1'..='9'))
+}
+
+/// Writes what `\c` reads as, for a `c` that [`is_ordinary_escape`]: `c`, or
+/// nothing for a lower-case letter where `stray` says so.
+fn push_ordinary_escape(result: &mut String, c: char, stray: StrayLetter) {
+	if stray == StrayLetter::Nothing && c.is_ascii_lowercase() {
+		result.push_str(NO_MATCH);
+	} else {
+		result.push(c);
+	}
 }
 
 /// A bracket expression's body, without the outer `[]`, and what GNU grep
@@ -1719,11 +1790,15 @@ enum Operand {
 ///   [`EscapeInterval::BackReference`]). No operator after what matches
 ///   nothing makes it match the empty string.
 ///
-/// A bracket expression is copied as it is.
+/// A backslash in a bracket expression is doubled where `backslash` says it
+/// is a member, so that the engine keeps it one. Any other bracket expression
+/// is copied as it is.
 #[cfg(feature = "util.grep")]
 pub(crate) fn ere_to_rust(
 	pattern: &str,
 	escape_interval: EscapeInterval,
+	stray: StrayLetter,
+	backslash: BracketBackslash,
 ) -> Result<std::borrow::Cow<'_, str>, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
@@ -1815,7 +1890,7 @@ pub(crate) fn ere_to_rust(
 					operand = Operand::Anchor;
 				},
 				Some(next) if is_ordinary_escape(next) => {
-					result.push(next);
+					push_ordinary_escape(&mut result, next, stray);
 					operand = Operand::Atom;
 				},
 				next => {
@@ -1829,7 +1904,7 @@ pub(crate) fn ere_to_rust(
 				},
 			},
 			'[' => {
-				let bracket = take_bracket_expression(&mut chars, false)?;
+				let bracket = take_bracket_expression(&mut chars, backslash == BracketBackslash::Member)?;
 				result.push('[');
 				result.push_str(&bracket.body);
 				operand = Operand::Atom;
@@ -2016,13 +2091,27 @@ mod tests {
 	/// The BRE as GNU sed reads it, where a `\{` with nothing to repeat is an
 	/// error.
 	fn ere(pattern: &str) -> String {
-		bre_to_ere(pattern, Backrefs::Supported, LoneBrace::Invalid, Haystack::Text, EscapeInterval::Text)
-			.expect("translatable")
+		bre_to_ere(
+			pattern,
+			Backrefs::Supported,
+			LoneBrace::Invalid,
+			Haystack::Text,
+			EscapeInterval::Text,
+			StrayLetter::Itself,
+		)
+		.expect("translatable")
 	}
 
 	fn ere_err(pattern: &str) -> Option<BreError> {
-		bre_to_ere(pattern, Backrefs::Supported, LoneBrace::Invalid, Haystack::Text, EscapeInterval::Text)
-			.err()
+		bre_to_ere(
+			pattern,
+			Backrefs::Supported,
+			LoneBrace::Invalid,
+			Haystack::Text,
+			EscapeInterval::Text,
+			StrayLetter::Itself,
+		)
+		.err()
 	}
 
 	// Relocated from `sed`, which owned this translation before `grep` shared it.
@@ -2101,7 +2190,8 @@ mod tests {
 				Backrefs::Unsupported,
 				LoneBrace::Invalid,
 				Haystack::Lines,
-				EscapeInterval::Text
+				EscapeInterval::Text,
+				StrayLetter::Itself
 			)
 			.expect("translatable"),
 			r"(a)\1"
@@ -2148,7 +2238,14 @@ mod tests {
 		assert_eq!(ere_err(r"a\{2\}"), None);
 		// GNU grep and nl read the same brace as text.
 		let literal = |pattern| {
-			bre_to_ere(pattern, Backrefs::Supported, LoneBrace::Literal, Haystack::Lines, EscapeInterval::Text)
+			bre_to_ere(
+				pattern,
+				Backrefs::Supported,
+				LoneBrace::Literal,
+				Haystack::Lines,
+				EscapeInterval::Text,
+				StrayLetter::Itself,
+			)
 		};
 		assert_eq!(literal(r"^\{1,4\}"), Ok(r"^\{1,4\}".to_owned()));
 	}
@@ -2222,9 +2319,17 @@ mod tests {
 			("{3,}", "3,}"),
 			("(|{6})", "(|6})"),
 		] {
-			assert_eq!(ere_to_rust(pattern, EscapeInterval::Repeated).as_deref(), Ok(translated), "{pattern}");
+			assert_eq!(
+				ere_to_rust(pattern, EscapeInterval::Repeated, StrayLetter::Itself, BracketBackslash::Escape)
+					.as_deref(),
+				Ok(translated),
+				"{pattern}"
+			);
 		}
-		assert_eq!(ere_to_rust("^{32768}", EscapeInterval::Repeated), Err(BreError::TooBig));
+		assert_eq!(
+			ere_to_rust("^{32768}", EscapeInterval::Repeated, StrayLetter::Itself, BracketBackslash::Escape),
+			Err(BreError::TooBig)
+		);
 	}
 
 	#[cfg(feature = "util.grep")]
@@ -2256,8 +2361,54 @@ mod tests {
 			"^{}",
 			"{1a}",
 		] {
-			assert!(ere_to_rust(pattern, EscapeInterval::Repeated).is_ok(), "should accept {pattern}");
+			assert!(
+				ere_to_rust(pattern, EscapeInterval::Repeated, StrayLetter::Itself, BracketBackslash::Escape).is_ok(),
+				"should accept {pattern}"
+			);
 		}
+	}
+
+	#[cfg(feature = "util.grep")]
+	#[test]
+	fn ere_keeps_a_backslash_in_a_bracket_a_member_where_asked() {
+		let ere = |pattern, backslash| {
+			ere_to_rust(pattern, EscapeInterval::Repeated, StrayLetter::Itself, backslash).map(|ere| ere.into_owned())
+		};
+		assert_eq!(ere(r"[i-\xdd]", BracketBackslash::Member), Ok(r"[i-\\xdd]".to_owned()));
+		assert_eq!(ere(r"x[\d]+", BracketBackslash::Member), Ok(r"x[\\d]+".to_owned()));
+		assert_eq!(ere(r"[]\]", BracketBackslash::Member), Ok(r"[\]\\]".to_owned()));
+		assert_eq!(ere(r"[i-\xdd]", BracketBackslash::Escape), Ok(r"[i-\xdd]".to_owned()));
+		// Outside a bracket expression a backslash is an escape either way.
+		assert_eq!(ere(r"\.[a]", BracketBackslash::Member), Ok(r"\.[a]".to_owned()));
+	}
+
+	#[cfg(feature = "util.grep")]
+	#[test]
+	fn a_stray_lower_case_letter_reads_as_nothing_under_i_with_a_back_reference() {
+		let ere = |pattern, stray| {
+			bre_to_ere(pattern, Backrefs::Unsupported, LoneBrace::Literal, Haystack::Lines, EscapeInterval::Text, stray)
+		};
+		assert_eq!(ere(r"\(\d\)\1", StrayLetter::Nothing), Ok(r"((?:\b\B))\1".to_owned()));
+		assert_eq!(ere(r"\(\d\)\1", StrayLetter::Itself), Ok(r"(d)\1".to_owned()));
+		// An upper-case letter and GNU's own escapes keep their meaning.
+		assert_eq!(ere(r"\(\D\)\1", StrayLetter::Nothing), Ok(r"(D)\1".to_owned()));
+		assert_eq!(ere(r"\(\w\)\(\s\)\1", StrayLetter::Nothing), Ok(r"(\w)(\s)\1".to_owned()));
+		assert_eq!(
+			ere_to_rust("(\\q)\\1", EscapeInterval::Repeated, StrayLetter::Nothing, BracketBackslash::Escape)
+				.as_deref(),
+			Ok(r"((?:\b\B))\1")
+		);
+		// Only a list that holds a back-reference, under `-i`.
+		let list = |patterns: &[&str], ignore_case| {
+			grep_stray_letter(&patterns.iter().map(|pattern| (*pattern).to_owned()).collect::<Vec<_>>(), ignore_case)
+		};
+		assert_eq!(list(&[r"\(\d\)\1"], true), StrayLetter::Nothing);
+		assert_eq!(list(&[r"\(\d\)\1"], false), StrayLetter::Itself);
+		assert_eq!(list(&[r"\d"], true), StrayLetter::Itself);
+		assert_eq!(list(&[r"[\1]\d"], true), StrayLetter::Itself);
+		// A pattern of the list that holds a back-reference decides for them all.
+		assert_eq!(list(&[r"\d", r"\(a\)\1"], true), StrayLetter::Nothing);
+		assert_eq!(list(&[r"\d", r"\(a\)\1"], false), StrayLetter::Itself);
 	}
 
 	/// GNU grep refuses each pattern below with exit 2 and prints no line.

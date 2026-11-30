@@ -220,6 +220,7 @@ impl Style {
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
 					bre::EscapeInterval::Text,
+					bre::StrayLetter::Itself,
 				)
 				.map_err(|error| Invalid::Fatal(error.message().to_owned()))?;
 				Regex::new(&ere)
