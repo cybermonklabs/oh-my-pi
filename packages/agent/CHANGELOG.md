@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Remote compaction of a built-in `openai` model now sends to `OPENAI_BASE_URL` when it is set, instead of `api.openai.com`, and trusts `NODE_EXTRA_CA_CERTS` ([#21244](https://github.com/can1357/oh-my-pi/pull/21244) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Changed

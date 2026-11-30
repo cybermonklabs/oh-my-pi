@@ -25,6 +25,7 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -37,7 +38,15 @@ import {
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
-import { $env, isUnexpectedSocketCloseMessage, logger, ptree, stringifyJson, toError } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	ptree,
+	stringifyJson,
+	toError,
+	wrapFetchForExtraCa,
+} from "@oh-my-pi/pi-utils";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 
@@ -286,8 +295,8 @@ export async function requestCompactionV2Streaming(
 		codexAccessPrograms?: boolean;
 	},
 ): Promise<CompactionV2Response> {
-	model = await withResolvedHeaders(model, signal);
-	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
+	model = await withResolvedHeaders(withOpenAIVendorBaseUrl(model), signal);
+	let fetchImpl: FetchImpl = options?.fetch ?? wrapFetchForExtraCa(globalThis.fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({
 			model,

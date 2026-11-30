@@ -9,6 +9,7 @@
 ### Fixed
 
 - The auth-gateway now passes structured `response_format` (`json_schema`/`json_object`) through to Chat Completions upstreams. If an upstream can't honor it, the gateway returns a 400 error instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815)).
+- `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` now replace the vendor address of built-in `openai` and `anthropic` models on every request that sends the key: Responses (HTTP and WebSocket), Chat Completions, embeddings, transcription, hosted image generation and the judge. These requests also trust `NODE_EXTRA_CA_CERTS` when the caller passes no fetch ([#21244](https://github.com/can1357/oh-my-pi/pull/21244) by [@sjawhar](https://github.com/sjawhar))
 - When Claude retries after a `reasoning_extraction` refusal, it no longer resends `<think>…</think>` reasoning that another model placed at the start of its reply, as GPT sometimes does on the Codex endpoint ([#21112](https://github.com/can1357/oh-my-pi/pull/21112) by [@Mannan-Goyal](https://github.com/Mannan-Goyal)).
 
 ## [19.4.0] - 2026-11-30
