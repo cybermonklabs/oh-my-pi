@@ -42,6 +42,7 @@
 
 ### Fixed
 
+- A session no longer grows for each subagent that its worker parked while the worker still ran another: main's adoption of such a subagent is plain data naming the worker's revive-table entry, so neither thread keeps a closure of that subagent's run. Main drops the entry when it lets the adoption go, and drops the warm revive when the worker exits.
 - Parked task subagents keep only plain data for their revival, so a session that runs many subagents no longer grows with each one; a revived subagent reads the peer list its prompt showed back from its transcript and takes its settings from its parent as they are now, plus the settings it changed itself
 - A subagent whose worker thread dies is revived on its own transcript again: a revive asked for the moment that agent turns parked (an IRC message to it, a `task` follow-up) now waits for the dead thread to stop, instead of moving the revived agent to a new transcript
 - A finished background `task` call no longer keeps every subagent's recent output and tool calls in memory for the rest of the session
