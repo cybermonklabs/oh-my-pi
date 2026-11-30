@@ -11,8 +11,9 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { type ColdStoreStats, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	MemorySessionStorage,
 	RACED_READ_RETRIES,
@@ -89,6 +90,41 @@ function racedStorage(raced: (pass: number) => boolean, body = BODY) {
 	const wholeReads = [spyOn(storage, "readText"), spyOn(storage, "readTextSync")];
 	return { storage, wholeReads: () => wholeReads.reduce((total, spy) => total + spy.mock.calls.length, 0) };
 }
+
+/**
+ * A transcript past 8 MiB, as {@link BODY} is, with a compaction in its first
+ * 1 MiB that keeps from `u2`: a load that streams to it moves the older `u1`
+ * to a cold store before the stream reaches its second chunk.
+ */
+const COMPACTED_BODY = [
+	{ type: "session", version: 3, id: "compacted", timestamp: TIMESTAMP, cwd: "/tmp" },
+	{
+		type: "message",
+		id: "u1",
+		parentId: null,
+		timestamp: TIMESTAMP,
+		message: { role: "user", content: "older ".repeat(200), timestamp: 1 },
+	},
+	{
+		type: "message",
+		id: "u2",
+		parentId: "u1",
+		timestamp: TIMESTAMP,
+		message: { role: "user", content: "kept", timestamp: 2 },
+	},
+	{
+		type: "compaction",
+		id: "c1",
+		parentId: "u2",
+		timestamp: TIMESTAMP,
+		summary: "summary",
+		firstKeptEntryId: "u2",
+		tokensBefore: 1000,
+	},
+	{ type: "custom", id: "pad", parentId: "c1", timestamp: TIMESTAMP, customType: "pad", data: "x".repeat(9 * MiB) },
+]
+	.map(entry => `${JSON.stringify(entry)}\n`)
+	.join("");
 
 /** The first {@link RACED_READ_RETRIES} streams, which a reader that reads again gets past. */
 const firstRetries = (pass: number): boolean => pass <= RACED_READ_RETRIES;
@@ -201,6 +237,32 @@ describe("a session manager's load that a full rewrite races", () => {
 		expect({ passes: storage.passes, wholeReads: wholeReads() }).toEqual({
 			passes: RACED_READ_RETRIES + 1,
 			wholeReads: 0,
+		});
+	}, 30_000);
+
+	it("closes the cold store a raced load opened, keeping only the store of the load that finished", async () => {
+		const unraced = racedStorage(() => false, COMPACTED_BODY);
+		const whole = cleanup.adopt(
+			await SessionManager.open(FILE, path.dirname(FILE), unraced.storage, { suppressBreadcrumb: true }),
+			opened => opened.close(),
+		);
+		const closes = spyOn(ColdEntryStore.prototype, "close");
+		// The first stream is the header probe, the second the load's first.
+		const { storage } = racedStorage(pass => pass === 2, COMPACTED_BODY);
+
+		const manager = cleanup.adopt(
+			await SessionManager.open(FILE, path.dirname(FILE), storage, { suppressBreadcrumb: true }),
+			opened => opened.close(),
+		);
+
+		const stats = ({ coldEntries, storeBytes }: ColdStoreStats) => ({ coldEntries, storeBytes });
+		const closed = closes.mock.calls.length;
+		closes.mockRestore();
+		expect(stats(whole.coldStoreStats()).coldEntries).toBeGreaterThan(0);
+		expect({ closed, stats: stats(manager.coldStoreStats()), passes: storage.passes }).toEqual({
+			closed: 1,
+			stats: stats(whole.coldStoreStats()),
+			passes: 3,
 		});
 	}, 30_000);
 

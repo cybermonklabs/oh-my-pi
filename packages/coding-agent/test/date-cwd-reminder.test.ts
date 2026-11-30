@@ -1019,4 +1019,83 @@ describe("date-cwd reminder on the provider wire", () => {
 			{ type: "text", text: "second" },
 		]);
 	});
+
+	// If this regresses, the requests after a compaction resend the turns it kept with other reminders than they
+	// were first sent with, or without them, so a provider re-reads the kept turns instead of continuing from its
+	// cached copy of them; or they resend a cut turn's date.
+	it("resends the turns a compaction kept with the reminders they were sent with", async () => {
+		using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
+		await Bun.write(tempDir.join("notes.txt"), "notes");
+		// The second turn's tool continuation runs on the next day.
+		const { contexts, open, sent } = await wireHarness(tempDir, (request, stream) => {
+			if (request !== 2) return pushDone(stream);
+			setSystemTime(new Date(2026, 7, 16, 0, 1));
+			pushReadCall(stream, "read-1");
+		});
+		// The compaction keeps the second turn on: it carries a reminder of its own, and the next day's reminder
+		// follows its tool result.
+		const keepFromSecond: ExtensionFactory = pi => {
+			pi.on("session_before_compact", async event => {
+				const second = event.branchEntries.find(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "user" &&
+						JSON.stringify(entry.message.content).includes("second"),
+				);
+				if (!second) throw new Error("The second turn is not on the branch");
+				return {
+					compaction: {
+						summary: "The user said first.",
+						shortSummary: undefined,
+						firstKeptEntryId: second.id,
+						tokensBefore: event.preparation.tokensBefore,
+						details: {},
+					},
+				};
+			});
+		};
+		const session = await open({
+			settings: Settings.isolated({ "compaction.enabled": false, "compaction.keepRecentTokens": 1 }),
+			toolNames: ["read"],
+			extensions: [keepFromSecond],
+		});
+
+		const cwd = normalizePromptPath(tempDir.path());
+		setSystemTime(new Date(2026, 7, 14, 23, 59));
+		await session.sendUserMessage("first");
+		setSystemTime(new Date(2026, 7, 15, 0, 1));
+		await session.sendUserMessage("second");
+		await session.waitForIdle();
+		await session.compact();
+		await session.sendUserMessage("third");
+		await session.sendUserMessage("fourth");
+
+		expect(contexts).toHaveLength(5);
+		const requests = sent();
+		// The last request before the compaction ends with the second turn, its tool call and result, and the
+		// next day's reminder.
+		const kept = requests[2]!.slice(2);
+		expect(kept[0]).toBe(
+			JSON.stringify([
+				"user",
+				[
+					{ type: "text", text: renderDateCwdReminder(D15, cwd) },
+					{ type: "text", text: "second" },
+				],
+			]),
+		);
+		expect(kept.at(-1)).toBe(control(D16, cwd));
+		// After it: the summary with today's reminder, then the kept turns as they were sent.
+		const summary = contexts[3]!.messages[0]!;
+		if (summary.role !== "user") throw new Error(`The first turn after the compaction is a ${summary.role} turn`);
+		const summaryText =
+			typeof summary.content === "string"
+				? summary.content
+				: summary.content.map(part => (part.type === "text" ? part.text : "")).join("\n\n");
+		expect(summaryText).toStartWith(renderDateCwdReminder(D16, cwd));
+		expect(summaryText).toContain("The user said first.");
+		expect(requests[3]!.slice(1, 1 + kept.length)).toEqual(kept);
+		expect(JSON.stringify(contexts[3]!.messages)).not.toContain(D14);
+		expect(requests[4]!.slice(0, requests[3]!.length)).toEqual(requests[3]!);
+	});
 });
