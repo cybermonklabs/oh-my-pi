@@ -178,8 +178,9 @@ describe("SessionObserverRegistry rows of ended runs", () => {
 	});
 
 	it("drop the nested task snapshot of a run aborted inside a nested task call", () => {
-		// Regression: a run aborted inside its own `task` call never ends that call, so its ended row keeps the
-		// call's in-flight snapshot (the nested subagents' progress and results) for the rest of the session.
+		// Regression: when a nested `task` call's end never reaches the run monitor (an abort cleanup that outran its
+		// grace), the ended row keeps the call's in-flight snapshot (the nested subagents' progress and results) for
+		// the rest of the session.
 		const { observers, emit } = observe();
 		const kept = () => observers.getSession(ID)?.progress;
 		try {
