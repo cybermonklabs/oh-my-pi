@@ -3460,6 +3460,17 @@ mod tests {
 			// than all of it, so the third keeps the head's reading, which is
 			// GNU grep's here too.
 			(&[br"-nx", br"-e", br"x*\`\{,2\}[{,2}]y\|[{,2}ab]*\`\{,2\}[ab]*a[ab]\{10\}\|\(x*\`\{,2\}\)[{,2}ab]*", br"-e", br"\(a\)\1"], b"y\n{,2}\n{,2}{y\n{,2}y\n{,2}aaaaaaaaaaa\n{,2}bbbbbbbbbbb\n{,2}abbbbbbbbbb\n{,2}ab\n", (0, b"2:{,2}\n5:{,2}aaaaaaaaaaa\n6:{,2}bbbbbbbbbbb\n7:{,2}abbbbbbbbbb\n8:{,2}ab\n"), BOTH),
+			// In grep's list with a back-reference GNU grep reads an operator
+			// after a word assertion that nothing repeatable precedes as text, as
+			// it does after the escape: at the start of a branch `\`\b*y` matches
+			// no line `y`, and `\`\B*y` the line `*y`.
+			(&[br"-n", br"-e", br"\`\b*y", br"-e", br"\(a\)\1"], b"y\naay\n*y\nxy\n", (0, b"2:aay\n"), BOTH),
+			(&[br"-n", br"-e", br"\`\B*y", br"-e", br"\(a\)\1"], b"y\naay\n*y\nxy\n", (0, b"2:aay\n3:*y\n"), BOTH),
+			(&[br"-n", br"-e", br"\`\b\+y", br"-e", br"\(a\)\1"], b"y\naay\n+y\nxy\n", (0, b"2:aay\n"), BOTH),
+			(&[br"-n", br"-e", br"\`\B\+y", br"-e", br"\(a\)\1"], b"y\naay\n+y\nxy\n", (0, b"2:aay\n3:+y\n"), BOTH),
+			(&[br"-n", br"-e", br"foo\|\'\b\{1\}", br"-e", br"\(a\)\1"], b"y\naay\nfoo\n", (0, b"2:aay\n3:foo\n"), BOTH),
+			(&[br"-n", br"-e", br"^\`\B\?y", br"-e", br"\(a\)\1"], b"y\naay\n?y\n", (0, b"2:aay\n3:?y\n"), BOTH),
+			(&[br"-c", br"-e", br"\b\`\b*", br"-e", br"\(a\)\1"], b"y\naay\n", (0, b"1\n"), BOTH),
 		];
 		assert_rows("grep", rows).await;
 	}
