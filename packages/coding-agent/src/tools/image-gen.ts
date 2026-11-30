@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { type AgentToolResult, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
+	defaultImageFetch,
 	type GeneratedImage,
 	generateImage,
 	type ImageGenerationRequest,
@@ -343,8 +344,9 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						apiKey,
 						// A tool already running when `/pause` lands finishes, but its
 						// generation request waits for the resume, and reads the model-call
-						// guards again as it goes out.
-						fetch: pauseHeldFetch(ctx.fetch ?? fetch, resolvedModel),
+						// guards again as it goes out; with no fetch from the caller, the
+						// held fetch is the image client's own default.
+						fetch: pauseHeldFetch(ctx.fetch ?? defaultImageFetch(resolvedModel), resolvedModel),
 						signal: requestSignal,
 						carrier: resolvedCarrier,
 						sessionId,
