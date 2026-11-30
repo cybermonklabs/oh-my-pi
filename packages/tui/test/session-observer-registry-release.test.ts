@@ -58,6 +58,17 @@ const progress = (status: AgentProgress["status"], toolCount: number) => ({
 	},
 });
 
+/**
+ * {@link progress} of a run inside a nested `task` call: it carries that call's in-flight snapshot, which the run's
+ * `tool_execution_end` clears; a run aborted inside the call never gets one, so its last frames still carry it.
+ */
+const insideNestedTask = (status: AgentProgress["status"], toolCount: number) => {
+	const frame = progress(status, toolCount);
+	const nested = { ...progress("running", 0).progress, id: `${ID}.Child`, task: "Index one package" };
+	const inflightTaskDetails = { projectAgentsDir: null, results: [], totalDurationMs: 0, progress: [nested] };
+	return { ...frame, progress: { ...frame.progress, currentTool: "task", inflightTaskDetails } };
+};
+
 /** The prompt a run was sent, and the spawn's own assignment that the prompt holds again. */
 const TASK = "Index every exported symbol under src/";
 const ASSIGNMENT = "Index the exported symbols";
@@ -165,4 +176,26 @@ describe("SessionObserverRegistry rows of ended runs", () => {
 			observers.dispose();
 		}
 	});
+
+	it("drop the nested task snapshot of a run aborted inside a nested task call", () => {
+		// Regression: a run aborted inside its own `task` call never ends that call, so its ended row keeps the
+		// call's in-flight snapshot (the nested subagents' progress and results) for the rest of the session.
+		const { observers, emit } = observe();
+		const kept = () => observers.getSession(ID)?.progress;
+		try {
+			emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+			emit(TASK_SUBAGENT_PROGRESS_CHANNEL, insideNestedTask("running", 1));
+			expect(kept()?.inflightTaskDetails).toBeDefined();
+
+			// The abort's final frame while the row is still live, its end frame, then a late frame of the ended run.
+			emit(TASK_SUBAGENT_PROGRESS_CHANNEL, insideNestedTask("aborted", 1));
+			emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("aborted"));
+			expect(kept()).not.toHaveProperty("inflightTaskDetails");
+			emit(TASK_SUBAGENT_PROGRESS_CHANNEL, insideNestedTask("aborted", 2));
+			expect(kept()?.toolCount).toBe(2);
+			expect(kept()).not.toHaveProperty("inflightTaskDetails");
+		} finally {
+			observers.dispose();
+		}
+	}, 15_000);
 });
