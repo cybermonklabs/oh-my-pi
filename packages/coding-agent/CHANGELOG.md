@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Storage backends can implement `readChunks` to supply transcript bytes in chunks. On storage that supplies chunks, transcripts of 8 MiB or more resume without first reading one transcript-sized text string. ([#20742](https://github.com/can1357/oh-my-pi/pull/20742) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
