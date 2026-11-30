@@ -60,3 +60,23 @@ it("reflects the NEW branch after a rewind (stale cache would wrongly skip)", as
 	// A cache not invalidated on rewind would remember msg2 and skip it.
 	expect((await persist(msg2)).map(e => e.message.role)).toEqual(["assistant", "user"]);
 });
+
+// If this regresses, a message persisted before a compaction's cut that reaches persistence again after it is
+// appended a second time, so the transcript and every context rebuilt from it repeat the message.
+it("recognizes a message from before a compaction's cut as persisted", async () => {
+	const { sessionManager, persist } = setup();
+	const early = user("Before the cut", 3000);
+	await persist(early);
+	const keptId = (await persist(user("Kept", 3001))).at(-1)!.id;
+	sessionManager.appendCompaction("Earlier turns.", undefined, keptId, 100);
+
+	await persist(early);
+	// Stamped like the message before the cut, but another message: it is persisted.
+	const entries = await persist({ role: "developer", content: "Same millisecond, another turn", timestamp: 3000 });
+
+	expect(entries.map(entry => [entry.message.role, entry.message.timestamp])).toEqual([
+		["user", 3000],
+		["user", 3001],
+		["developer", 3000],
+	]);
+});

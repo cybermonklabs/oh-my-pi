@@ -25,6 +25,8 @@
 
 ### Changed
 
+- **Sessions:** A resumed session keeps whole in memory only the entries from its latest compaction's cut on. The bodies of older entries go to a private temporary file under the OS temp directory and are read back when something asks for them, so a long session takes far less memory. Where that file cannot be made (Windows, a read-only temp directory), they stay in memory compressed.
+- **Sessions:** Hindsight auto-retain, the pending-tool-call warning on resume, the exit record and the retry checks of an idle session read only the turns since the latest compaction instead of the whole history.
 - **Sessions:** Recovered retries, compaction stamps and elide passes append a small record instead of rewriting the whole session file, so they stay fast on long sessions; when an entry they change has a line of 4 MiB or more, the file is still rewritten, so a collab guest can fetch that entry. The session picker's preview can still show a prompt's original text when the record lies between the file's head and tail windows ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 - Long compacted sessions spend less time in prune and shake between turns ([#20714](https://github.com/can1357/oh-my-pi/pull/20714) by [@sjawhar](https://github.com/sjawhar))
 - On SQL, Redis and SDK indexed session storage, a turn pauses before its next model request or tool result while its store has more than 64 MiB of transcript appends queued; custom session storages can opt in with `waitForAppendAdmission` ([#20735](https://github.com/can1357/oh-my-pi/pull/20735) by [@sjawhar](https://github.com/sjawhar))

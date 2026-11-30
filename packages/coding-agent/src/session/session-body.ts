@@ -11,6 +11,7 @@ import { countNewlines, logger, toError } from "@oh-my-pi/pi-utils";
 import { getPrivateTempDir } from "@oh-my-pi/pi-utils/dirs";
 import { digestChunksSync, digestStream } from "../utils/file-hash";
 import { openPrivateTempFile, openPrivateTempFileSync, type PrivateTempFile } from "../utils/owner-private-dir";
+import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { SessionStorageBackend } from "./indexed-session-storage";
 import { sessionIdFromContent } from "./session-header-id";
 import {
@@ -31,9 +32,6 @@ const SPOOL_DIR_PREFIX = "omp-spool";
 
 /** What a refusal of the spool's directory names it. */
 const SPOOL_DIR_LABEL = "Session spool directory";
-
-/** zstd level of the blocks of a rewrite's body kept in memory where no spool file can be made ({@link BodySnapshot}). */
-const BLOCK_ZSTD_LEVEL = 3;
 
 /** One full write: its size and title slot, its backend publish, and the read-back after a failed publish. */
 export interface FullBody {
