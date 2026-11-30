@@ -42,6 +42,7 @@
 
 ### Fixed
 
+- RPC `cancel_subagent` and `steer_subagent` now reach every subagent `get_subagents` lists as running, also between two turns of its run: a follow-up before its first turn, or a structured run between its turn and the yield reminder. A steer that finds no run open waits on the subagent's queue for its next turn instead of starting one that the executor's next prompt would collide with, and `RpcClient.steerSubagent` sets no deadline unless `timeoutMs` asks for one. A subagent whose result the parent accepted, or whose run already ended, stays out of reach. The Python and Rust RPC SDKs no longer hand a late failure response, such as that of a steer whose deadline ended, to another pending call of the same command.
 - Fixed the TUI keeping every finished subagent's yields and task results in memory for the whole session ([#21030](https://github.com/can1357/oh-my-pi/pull/21030) by [@sjawhar](https://github.com/sjawhar)).
 - The status line's `time`/`time_spent` segments tick from startup under a saved built-in preset, and switching to a preset that shows `pr` fills the pull request segment right away instead of leaving it empty until the next git event ([#20911](https://github.com/can1357/oh-my-pi/issues/20911), [#21014](https://github.com/can1357/oh-my-pi/pull/21014) by [@hyeonggyu](https://github.com/hyeonggyu)).
 - The shell's `fd` no longer holds memory for every file it walks past while searching a large tree ([#21050](https://github.com/can1357/oh-my-pi/issues/21050))
