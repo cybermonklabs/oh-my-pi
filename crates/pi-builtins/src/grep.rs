@@ -7501,6 +7501,47 @@ mod tests {
 		differ
 	}
 
+	/// [`differing_rows`] for the whole output of a row, in the C locale as well:
+	/// names the rows whose output differs from the row's.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	async fn differing_outputs(rows: &[(&str, &str, &[u8], &[u8], &[u8])]) -> Vec<String> {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let locpath = std::env::var("LOCPATH").ok();
+		let mut differ = Vec::new();
+		for locale in ["C", "de_DE.ISO-8859-1", "tr_TR.ISO-8859-9"] {
+			let mut vars = vec![("LC_ALL", locale)];
+			if let Some(locpath) = &locpath {
+				vars.push(("LOCPATH", locpath.as_str()));
+			}
+			if locale != "C" {
+				let (mut probe, _) = Host::for_test_async("grep", "", "/");
+				for (key, value) in &vars {
+					probe.set_test_var(key, value);
+				}
+				let set = matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set);
+				if !set || (locale.starts_with("tr_") && !crate::locale::ctype_is_turkic(&probe)) {
+					eprintln!("skipping: the {locale} locale is not installed, or has no Turkish case rules here");
+					continue;
+				}
+			}
+			for (_, flags, pattern, input, expected) in rows.iter().filter(|row| row.0 == locale) {
+				let argv = [OsStr::new("grep"), OsStr::new(flags), OsStr::from_bytes(pattern)];
+				let (code, out, _) = crate::host::run_extra_bytes(&argv, input, Path::new("/"), &vars).await;
+				if (code, out.as_slice()) != (i32::from(expected.is_empty()), *expected) {
+					differ.push(format!(
+						"LC_ALL={locale} grep {flags} {} on {}: expected {}, got {}",
+						pattern.escape_ascii(),
+						input.escape_ascii(),
+						expected.escape_ascii(),
+						out.escape_ascii()
+					));
+				}
+			}
+		}
+		differ
+	}
+
 	/// In a byte locale the classes of a bracket expression are those the
 	/// locale's C library gives each byte (`isupper_l`, `isalpha_l`, …), as GNU
 	/// grep 3.11 reads them: in de_DE.ISO-8859-1 `0xC0` (`À`) is in
@@ -7685,6 +7726,133 @@ mod tests {
 			(TR, "-Eiwc", b"fox|foX", b"fox\nfox_\n fox\n", 2),
 		];
 		let differ = differing_rows(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// A search of NUL-ended records (`-z`) picks them by the word characters of
+	/// the locale beside each match, as for lines, the newline being an ordinary
+	/// byte of a record: in de_DE.ISO-8859-1 `0xE4` (`ä`) is a letter and `0xF7`
+	/// (`÷`) is not, so `printf '\xe4fox\0fox\xf7\0fox' | grep -zwc fox` counts 2.
+	/// Each row is the count of GNU grep 3.11 in the locale, which runs where the
+	/// system loads it, and a test host takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_byte_locale_picks_the_records_of_z_by_its_word_characters() {
+		const DE: &str = "de_DE.ISO-8859-1";
+		const TR: &str = "tr_TR.ISO-8859-9";
+		let rows: [(&str, &str, &[u8], &[u8], u8); 44] = [
+			// Kept: the release before this fix counts as GNU grep does.
+			(DE, "-zEiwc", b"fox|foX", b"fox\0fox\0", 2),
+			(DE, "-zEiwc", b"fox|foX", b"\xe4fox\0fox\xf7\0fox", 2),
+			(DE, "-zEwc", b"fox|fo", b"fox\0fox\0", 2),
+			(DE, "-zEwc", b"fox|fo", b"\xe4fox\0fox\xf7\0fox", 2),
+			(DE, "-ziwc", b"fox", b"fox\0fox\0", 2),
+			(DE, "-ziwc", b"fox", b"\xe4fox\0fox\xf7\0fox", 2),
+			(DE, "-zvwc", b"fox", b"\xe4fox\0fox\xf7\0fox", 1),
+			(DE, "-zvwc", b"fox", b"fox\0\0fox", 1),
+			(DE, "-zwc", b"[a-z]*", b"fox\0fox\0", 2),
+			(DE, "-zwc", b"[a-z]*", b"\xe4fox\0fox\xf7\0fox", 3),
+			(DE, "-zwc", b"^fox", b"fox\0fox\0", 2),
+			(DE, "-zwc", b"^fox", b"\xe4fox\0fox\xf7\0fox", 2),
+			(DE, "-zwc", b"f.x", b"fox\0fox\0", 2),
+			(DE, "-zwc", b"f.x", b"\xe4fox\0fox\xf7\0fox", 2),
+			(DE, "-zwc", b"fo*", b"fox\0fox\0", 0),
+			(DE, "-zwc", b"fo*", b"\xe4fox\0fox\xf7\0fox", 0),
+			(DE, "-zwc", b"fox", b"fox\0fox\0", 2),
+			(DE, "-zwc", b"fox", b"\xe4fox\0fox\xf7\0fox", 2),
+			(DE, "-zwc", b"fox$", b"fox\0fox\0", 2),
+			(DE, "-zwc", b"fox$", b"\xe4fox\0fox\xf7\0fox", 1),
+			(DE, "-zwc", b"fox\\|x", b"fox\0fox\0", 2),
+			(DE, "-zwc", b"fox\\|x", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-zEiwc", b"fox|foX", b"fox\0fox\0", 2),
+			(TR, "-zEiwc", b"fox|foX", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-zEwc", b"fox|fo", b"fox\0fox\0", 2),
+			(TR, "-zEwc", b"fox|fo", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-ziwc", b"fox", b"fox\0fox\0", 2),
+			(TR, "-ziwc", b"fox", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-zvwc", b"fox", b"\xe4fox\0fox\xf7\0fox", 1),
+			(TR, "-zvwc", b"fox", b"fox\0\0fox", 1),
+			(TR, "-zwc", b"[a-z]*", b"fox\0fox\0", 2),
+			(TR, "-zwc", b"[a-z]*", b"\xe4fox\0fox\xf7\0fox", 3),
+			(TR, "-zwc", b"^fox", b"fox\0fox\0", 2),
+			(TR, "-zwc", b"^fox", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-zwc", b"f.x", b"fox\0fox\0", 2),
+			(TR, "-zwc", b"f.x", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-zwc", b"fo*", b"fox\0fox\0", 0),
+			(TR, "-zwc", b"fo*", b"\xe4fox\0fox\xf7\0fox", 0),
+			(TR, "-zwc", b"fox", b"fox\0fox\0", 2),
+			(TR, "-zwc", b"fox", b"\xe4fox\0fox\xf7\0fox", 2),
+			(TR, "-zwc", b"fox$", b"fox\0fox\0", 2),
+			(TR, "-zwc", b"fox$", b"\xe4fox\0fox\xf7\0fox", 1),
+			(TR, "-zwc", b"fox\\|x", b"fox\0fox\0", 2),
+			(TR, "-zwc", b"fox\\|x", b"\xe4fox\0fox\xf7\0fox", 2),
+		];
+		let differ = differing_rows(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// A search of NUL-ended records (`-z`) gives each match to its own record, as
+	/// GNU grep 3.11 does: `printf 'fox\0fox\0' | grep -zwn fox` prints records 1
+	/// and 2, and in de_DE.ISO-8859-1, where `0xE4` (`ä`) is a letter and `0xF7`
+	/// (`÷`) is not, `printf '\xe4fox\0fox\xf7\0fox' | grep -zwn fox` prints
+	/// records 2 and 3. Each row is the output of GNU grep 3.11 in the locale,
+	/// which runs where the system loads it, and a test host takes the process's
+	/// `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_z_search_gives_the_records_gnu_does_in_a_byte_locale() {
+		const C: &str = "C";
+		const DE: &str = "de_DE.ISO-8859-1";
+		const TR: &str = "tr_TR.ISO-8859-9";
+		let rows: [(&str, &str, &[u8], &[u8], &[u8]); 45] = [
+			// Kept: the release before this fix counts as GNU grep does.
+			(DE, "-zwn", b"fox", b"fox\0fox\0", b"1:fox\02:fox\0"),
+			(DE, "-zwn", b"fox", b"\xe4fox\0fox\xf7\0fox", b"2:fox\xf7\03:fox\0"),
+			(DE, "-zwn", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"1:fox\03:\xdd fox\0"),
+			(DE, "-zwn", b"fox", b"\xe4fox\0\xe4fox\0fox", b"3:fox\0"),
+			(DE, "-zwn", b"fox", b"fox", b"1:fox\0"),
+			(DE, "-zwnb", b"fox", b"fox\0fox\0", b"1:0:fox\02:4:fox\0"),
+			(DE, "-zwnb", b"fox", b"\xe4fox\0fox\xf7\0fox", b"2:5:fox\xf7\03:10:fox\0"),
+			(DE, "-zwnb", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"1:0:fox\03:9:\xdd fox\0"),
+			(DE, "-zwnb", b"fox", b"\xe4fox\0\xe4fox\0fox", b"3:10:fox\0"),
+			(DE, "-zwnb", b"fox", b"fox", b"1:0:fox\0"),
+			(DE, "-zvwn", b"fox", b"fox\0fox\0", b""),
+			(DE, "-zvwn", b"fox", b"\xe4fox\0fox\xf7\0fox", b"1:\xe4fox\0"),
+			(DE, "-zvwn", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"2:fox\xe4\0"),
+			(DE, "-zvwn", b"fox", b"\xe4fox\0\xe4fox\0fox", b"1:\xe4fox\02:\xe4fox\0"),
+			(DE, "-zvwn", b"fox", b"fox", b""),
+			(TR, "-zwn", b"fox", b"fox\0fox\0", b"1:fox\02:fox\0"),
+			(TR, "-zwn", b"fox", b"\xe4fox\0fox\xf7\0fox", b"2:fox\xf7\03:fox\0"),
+			(TR, "-zwn", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"1:fox\03:\xdd fox\0"),
+			(TR, "-zwn", b"fox", b"\xe4fox\0\xe4fox\0fox", b"3:fox\0"),
+			(TR, "-zwn", b"fox", b"fox", b"1:fox\0"),
+			(TR, "-zwnb", b"fox", b"fox\0fox\0", b"1:0:fox\02:4:fox\0"),
+			(TR, "-zwnb", b"fox", b"\xe4fox\0fox\xf7\0fox", b"2:5:fox\xf7\03:10:fox\0"),
+			(TR, "-zwnb", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"1:0:fox\03:9:\xdd fox\0"),
+			(TR, "-zwnb", b"fox", b"\xe4fox\0\xe4fox\0fox", b"3:10:fox\0"),
+			(TR, "-zwnb", b"fox", b"fox", b"1:0:fox\0"),
+			(TR, "-zvwn", b"fox", b"fox\0fox\0", b""),
+			(TR, "-zvwn", b"fox", b"\xe4fox\0fox\xf7\0fox", b"1:\xe4fox\0"),
+			(TR, "-zvwn", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"2:fox\xe4\0"),
+			(TR, "-zvwn", b"fox", b"\xe4fox\0\xe4fox\0fox", b"1:\xe4fox\02:\xe4fox\0"),
+			(TR, "-zvwn", b"fox", b"fox", b""),
+			(C, "-zwn", b"fox", b"fox\0fox\0", b"1:fox\02:fox\0"),
+			(C, "-zwn", b"fox", b"\xe4fox\0fox\xf7\0fox", b"1:\xe4fox\02:fox\xf7\03:fox\0"),
+			(C, "-zwn", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"1:fox\02:fox\xe4\03:\xdd fox\0"),
+			(C, "-zwn", b"fox", b"\xe4fox\0\xe4fox\0fox", b"1:\xe4fox\02:\xe4fox\03:fox\0"),
+			(C, "-zwn", b"fox", b"fox", b"1:fox\0"),
+			(C, "-zwnb", b"fox", b"fox\0fox\0", b"1:0:fox\02:4:fox\0"),
+			(C, "-zwnb", b"fox", b"\xe4fox\0fox\xf7\0fox", b"1:0:\xe4fox\02:5:fox\xf7\03:10:fox\0"),
+			(C, "-zwnb", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b"1:0:fox\02:4:fox\xe4\03:9:\xdd fox\0"),
+			(C, "-zwnb", b"fox", b"\xe4fox\0\xe4fox\0fox", b"1:0:\xe4fox\02:5:\xe4fox\03:10:fox\0"),
+			(C, "-zwnb", b"fox", b"fox", b"1:0:fox\0"),
+			(C, "-zvwn", b"fox", b"fox\0fox\0", b""),
+			(C, "-zvwn", b"fox", b"\xe4fox\0fox\xf7\0fox", b""),
+			(C, "-zvwn", b"fox", b"fox\0fox\xe4\0\xdd fox\0", b""),
+			(C, "-zvwn", b"fox", b"\xe4fox\0\xe4fox\0fox", b""),
+			(C, "-zvwn", b"fox", b"fox", b""),
+		];
+		let differ = differing_outputs(&rows).await;
 		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
 	}
 
@@ -7956,14 +8124,19 @@ mod tests {
 	/// one was read by the values of its bytes, and `i` and `I` matched each
 	/// other. Under `-z` such a bracket expression holds the newline: `printf
 	/// '\n\n\0' | grep -zc '\([^\xe4-z]\)\\1'` counts 1. Regressed: it counted
-	/// 0. Each row is the count of GNU grep 3.11 in the locale, which runs where
-	/// the system loads it, and a test host takes the process's `LOCPATH`.
+	/// 0. A range that is backwards in the locale's collation though forwards by
+	/// value is refused with the whole pattern, as the C library refuses it, with
+	/// or without `-i`: `printf 'ii\n' | grep -c '\([Z-a]\)\1'` exits 2 in
+	/// de_DE.ISO-8859-1 (`REFUSED`). Regressed: only `-i` asked the library, and
+	/// it counted 0 where GNU grep exits 2. Each row is the count of GNU grep
+	/// 3.11 in the locale, which runs where the system loads it, and a test host
+	/// takes the process's `LOCPATH`.
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_byte_locale_reads_a_range_in_a_back_reference_pattern_by_its_collation() {
 		const DE: &str = "de_DE.ISO-8859-1";
 		const TR: &str = "tr_TR.ISO-8859-9";
-		let rows: [(&str, &str, &[u8], &[u8], u8); 60] = [
+		let rows: [(&str, &str, &[u8], &[u8], u8); 93] = [
 			(DE, "-Ec", b"([\xb1-z])x\\1", b"a\xe4a\n", 0),
 			(DE, "-Eic", b"([\xb1-z])x\\1", b"a\xe4a\n", 0),
 			(DE, "-Ec", b"([\xe4-z])\\1", b"a\xe4a\n", 0),
@@ -8020,11 +8193,131 @@ mod tests {
 			(TR, "-zEc", b"([^\xe4-z])\\1", b"\n\n\0", 1),
 			(DE, "-ac", b"\\([^\xe4-z]\\)\\1", b"\0\0\n", 1),
 			(TR, "-ac", b"\\([^\xe4-z]\\)\\1", b"\0\0\n", 1),
+			(DE, "-c", b"\\([Z-a]\\)\\1", b"ii\n", REFUSED),
+			(DE, "-c", b"\\([Y-b]\\)\\1", b"ii\n", REFUSED),
+			(DE, "-c", b"\\([Z-a]\\)\\1", b"ZZ\n", REFUSED),
+			(DE, "-Ec", b"([A-a])\\1", b"aa\n", REFUSED),
+			(DE, "-Ec", b"([Y-b])\\1", b"aa\n", REFUSED),
+			(DE, "-c", b"\\([A-a]\\)\\1", b"aa\n", REFUSED),
+			(DE, "-Ec", b"([Z-z])\\1", b"ii\n", REFUSED),
+			(DE, "-c", b"\\([Z-z]\\)\\1", b"\xe4\xe4\n", REFUSED),
+			(DE, "-c", b"\\([B-a]\\)\\1", b"\xe4\xe4\n", REFUSED),
+			(DE, "-Ec", b"([B-a])\\1", b"ii\n", REFUSED),
+			(DE, "-Ec", b"([Z-a])\\1", b"ii\n", REFUSED),
+			(TR, "-c", b"\\([Z-a]\\)\\1", b"zz\n", REFUSED),
+			(TR, "-c", b"\\([B-a]\\)\\1", b"ZZ\n", REFUSED),
+			(TR, "-Ec", b"([Z-z])\\1", b"AA\n", REFUSED),
+			(TR, "-c", b"\\([Z-z]\\)\\1", b"AA\n", REFUSED),
+			(TR, "-c", b"\\([Y-b]\\)\\1", b"aa\n", REFUSED),
+			(TR, "-Ec", b"([A-a])\\1", b"AA\n", REFUSED),
+			(TR, "-c", b"\\([A-a]\\)\\1", b"AA\n", REFUSED),
+			(TR, "-Ec", b"([Y-b])\\1", b"aa\n", REFUSED),
+			(TR, "-Ec", b"([Z-a])\\1", b"\xe4\xe4\n", REFUSED),
+			(TR, "-Ec", b"([B-a])\\1", b"ii\n", REFUSED),
 			// Kept: the release before this fix counts as GNU grep does.
 			(DE, "-Ec", b"([a-\xe4])\\1", b"a\xe4a\n", 0),
 			(DE, "-c", b"\\([a-\xe4]\\)\\1", b"a\xe4a\n", 0),
 			(TR, "-Ec", b"([a-\xe4])\\1", b"a\xe4a\n", 0),
 			(TR, "-c", b"\\([a-\xe4]\\)\\1", b"a\xe4a\n", 0),
+			(DE, "-c", b"\\([a-_]\\)\\1", b"AA\n", REFUSED),
+			(DE, "-Eic", b"([a-z])\\1", b"zz\n", 1),
+			(DE, "-ic", b"\\([z-A]\\)\\1", b"\xe4\xe4\n", REFUSED),
+			(DE, "-ic", b"\\([h-j]\\)\\1", b"AA\n", 0),
+			(DE, "-Ec", b"([a-B])\\1", b"ii\n", 1),
+			(DE, "-ic", b"\\([_-a]\\)\\1", b"aa\n", 1),
+			(TR, "-Eic", b"([A-a])\\1", b"aa\n", 1),
+			(TR, "-ic", b"\\([a-z]\\)\\1", b"ZZ\n", 1),
+			(TR, "-ic", b"\\([0-A]\\)\\1", b"aa\n", 1),
+			(TR, "-Eic", b"([z-A])\\1", b"aa\n", REFUSED),
+			(TR, "-Ec", b"([z-A])\\1", b"AA\n", 1),
+			(TR, "-Ec", b"([a-Z])\\1", b"aa\n", 1),
+		];
+		let differ = differing_rows(&rows).await;
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// Under `-i` a byte locale reads the letters and the bracket expressions of
+	/// a pattern with a back-reference as the C library does, as GNU grep 3.11
+	/// does: in tr_TR.ISO-8859-9 `i` is a case of `İ` (`0xDD`) and `I` of `ı`
+	/// (`0xFD`), and `i` and `I` are no cases of each other, so `printf 'IIx\n' |
+	/// grep -ic '\(i\)\1'` counts 0 and `printf '\xddix\n' | grep -ic '\(i\)\1'`
+	/// counts 1; in de_DE.ISO-8859-1 `printf 'ii\n' | grep -ic '\([A-a]\)\1'`
+	/// counts 0. Regressed: the automaton folded ASCII's case there, so the first
+	/// counted 1 where GNU grep and S count 0, the second 0 where GNU grep counts
+	/// 1, and the third 1 where both count 0. Each row is the count of GNU grep
+	/// 3.11 in the locale, which runs where the system loads it, and a test host
+	/// takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_byte_locale_reads_the_letters_of_a_back_reference_pattern_under_i_as_gnu_does() {
+		const DE: &str = "de_DE.ISO-8859-1";
+		const TR: &str = "tr_TR.ISO-8859-9";
+		let rows: [(&str, &str, &[u8], &[u8], u8); 64] = [
+			(TR, "-ic", b"\\(i\\)\\1", b"IIx\n", 0),
+			(TR, "-ic", b"\\(i\\)\\1", b"\xddix\n", 1),
+			(TR, "-ic", b"\\(I\\)\\1", b"\xfdIx\n", 1),
+			(TR, "-ic", b"\\(I\\)\\1", b"iix\n", 0),
+			(TR, "-Eic", b"(i)\\1", b"IIx\n", 0),
+			(TR, "-Eic", b"(i)\\1", b"\xddix\n", 1),
+			(TR, "-Eic", b"(I)\\1", b"\xfdIx\n", 1),
+			(TR, "-Eic", b"(I)\\1", b"iix\n", 0),
+			(DE, "-Eic", b"([A-a])\\1", b"ZZ\n", 0),
+			(DE, "-Eic", b"([Z-z])\\1", b"AA\n", 0),
+			(DE, "-Eic", b"([a-z])\\1", b"\xe4\xe4\n", 1),
+			(DE, "-ic", b"\\([a-z]\\)\\1", b"\xe4\xe4\n", 1),
+			(DE, "-ic", b"\\([Z-z]\\)\\1", b"ii\n", 0),
+			(DE, "-ic", b"\\([A-a]\\)\\1", b"ii\n", 0),
+			(DE, "-Eic", b"([A-Z])\\1", b"\xe4\xe4\n", 1),
+			(DE, "-ic", b"\\([A-Z]\\)\\1", b"\xe4\xe4\n", 1),
+			(TR, "-Eic", b"([A-a])\\1", b"zz\n", 0),
+			(TR, "-Eic", b"([Z-z])\\1", b"ii\n", 0),
+			(TR, "-ic", b"\\([A-Z]\\)\\1", b"\xe4\xe4\n", 1),
+			(TR, "-Eic", b"([a-z])\\1", b"ii\n", 0),
+			(TR, "-ic", b"\\([a-z]\\)\\1", b"ii\n", 0),
+			(TR, "-ic", b"\\([A-a]\\)\\1", b"zz\n", 0),
+			(TR, "-ic", b"\\([Z-z]\\)\\1", b"ii\n", 0),
+			(TR, "-Eic", b"([h-j])\\1", b"ii\n", 0),
+			// Kept: the release before this fix counts as GNU grep does.
+			(TR, "-ic", b"\\(i\\)\\1", b"\xfdIx\n", 0),
+			(TR, "-ic", b"\\(i\\)\\1", b"iix\n", 1),
+			(TR, "-ic", b"\\(i\\)\\1", b"iIx\n", 0),
+			(TR, "-ic", b"\\(I\\)\\1", b"IIx\n", 1),
+			(TR, "-ic", b"\\(I\\)\\1", b"\xddix\n", 0),
+			(TR, "-ic", b"\\(I\\)\\1", b"iIx\n", 0),
+			(TR, "-icx", b"\\(i\\)\\1", b"IIx\n", 0),
+			(TR, "-icx", b"\\(i\\)\\1", b"\xfdIx\n", 0),
+			(TR, "-icx", b"\\(i\\)\\1", b"\xddix\n", 0),
+			(TR, "-icx", b"\\(i\\)\\1", b"iix\n", 0),
+			(TR, "-icx", b"\\(i\\)\\1", b"iIx\n", 0),
+			(TR, "-icx", b"\\(I\\)\\1", b"IIx\n", 0),
+			(TR, "-icx", b"\\(I\\)\\1", b"\xfdIx\n", 0),
+			(TR, "-icx", b"\\(I\\)\\1", b"\xddix\n", 0),
+			(TR, "-icx", b"\\(I\\)\\1", b"iix\n", 0),
+			(TR, "-icx", b"\\(I\\)\\1", b"iIx\n", 0),
+			(TR, "-Eic", b"(i)\\1", b"\xfdIx\n", 0),
+			(TR, "-Eic", b"(i)\\1", b"iix\n", 1),
+			(TR, "-Eic", b"(i)\\1", b"iIx\n", 0),
+			(TR, "-Eic", b"(I)\\1", b"IIx\n", 1),
+			(TR, "-Eic", b"(I)\\1", b"\xddix\n", 0),
+			(TR, "-Eic", b"(I)\\1", b"iIx\n", 0),
+			(TR, "-Eicx", b"(i)\\1", b"IIx\n", 0),
+			(TR, "-Eicx", b"(i)\\1", b"\xfdIx\n", 0),
+			(TR, "-Eicx", b"(i)\\1", b"\xddix\n", 0),
+			(TR, "-Eicx", b"(i)\\1", b"iix\n", 0),
+			(TR, "-Eicx", b"(i)\\1", b"iIx\n", 0),
+			(TR, "-Eicx", b"(I)\\1", b"IIx\n", 0),
+			(TR, "-Eicx", b"(I)\\1", b"\xfdIx\n", 0),
+			(TR, "-Eicx", b"(I)\\1", b"\xddix\n", 0),
+			(TR, "-Eicx", b"(I)\\1", b"iix\n", 0),
+			(TR, "-Eicx", b"(I)\\1", b"iIx\n", 0),
+			(DE, "-ic", b"\\([_-a]\\)\\1", b"AA\n", 1),
+			(DE, "-ic", b"\\([Y-b]\\)\\1", b"AA\n", REFUSED),
+			(DE, "-Eic", b"([a-Z])\\1", b"zz\n", 1),
+			(DE, "-ic", b"\\([B-a]\\)\\1", b"ZZ\n", REFUSED),
+			(TR, "-Eic", b"([a-Z])\\1", b"\xe4\xe4\n", 1),
+			(TR, "-Eic", b"([a-B])\\1", b"zz\n", 0),
+			(TR, "-Eic", b"([z-A])\\1", b"\xe4\xe4\n", REFUSED),
+			(TR, "-Eic", b"([B-a])\\1", b"aa\n", REFUSED),
 		];
 		let differ = differing_rows(&rows).await;
 		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
@@ -8051,7 +8344,6 @@ mod tests {
 			(DE, "-ic", b"[z-Z]", b"z\n", 0),
 			(DE, "-Eic", b"[a-A]", b"a\n", 0),
 			(DE, "-ic", b"[\xfd-\xdd]", b"\xfd\n", 0),
-			(DE, "-c", b"[z-a]", b"a\n", REFUSED),
 			(DE, "-ic", b"[^a-A]", b"b\n", 1),
 			(DE, "-ic", b"i[a-A]", b"ia\n", 0),
 			(DE, "-ic", b"\\([a-A]\\)\\1", b"ii\n", 0),
@@ -8062,14 +8354,15 @@ mod tests {
 			(TR, "-Eic", b"[a-A]", b"a\n", 0),
 			(TR, "-ic", b"[\xfd-\xdd]", b"\xfd\n", 0),
 			(TR, "-ic", b"[\xdd-i]", b"i\n", 0),
-			(TR, "-ic", b"[h-j]", b"I\n", 0),
-			(TR, "-c", b"[z-a]", b"a\n", REFUSED),
 			(TR, "-ic", b"[^a-A]", b"b\n", 1),
 			(TR, "-ic", b"i[a-A]", b"ia\n", 0),
 			(TR, "-ic", b"\\([a-A]\\)\\1", b"ii\n", 0),
 			(TR, "-Eic", b"([a-A])\\1", b"ii\n", 0),
 			(TR, "-ic", b"\\([\xdd-i]\\)\\1", b"ii\n", 0),
 			// Kept: the release before this fix counts as GNU grep does.
+			(DE, "-c", b"[z-a]", b"a\n", REFUSED),
+			(TR, "-c", b"[z-a]", b"a\n", REFUSED),
+			(TR, "-ic", b"[h-j]", b"I\n", 0),
 			(DE, "-ic", b"[f-D]", b"f\n", REFUSED),
 			(DE, "-Eic", b"[f-D]", b"D\n", REFUSED),
 			(DE, "-ic", b"[\xdd-i]", b"i\n", REFUSED),
