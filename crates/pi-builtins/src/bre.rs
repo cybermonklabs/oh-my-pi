@@ -365,11 +365,11 @@ fn translate_spending(
 ) -> Result<String, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
-	// Whether this pattern holds a back-reference in grep's list with one: its
-	// build cannot fall back to the search of the pattern's own text, as that
-	// of any other pattern does.
-	let back_reference = matches!(escape_interval, EscapeInterval::BackReference { .. })
-		&& holds_back_reference(pattern);
+	// Whether this is grep's list with a back-reference, and whether this
+	// pattern holds one: its build cannot fall back to the search of the
+	// pattern's own text, as that of any other pattern does.
+	let reference_list = matches!(escape_interval, EscapeInterval::BackReference { .. });
+	let back_reference = reference_list && holds_back_reference(pattern);
 	// What the searches for the readings of the escapes of this pattern may
 	// still spend, all of them together.
 	let mut budget = ReadingBudget::new();
@@ -615,12 +615,15 @@ fn translate_spending(
 				// decides (grep -n repeats it in C and reads the operator as
 				// text in C.UTF-8; see `repetition_follows`). An interval
 				// without a least count opens none there, as at the start of a
-				// branch, so it stays text, as it was.
+				// branch, so it stays text, as it was. In grep's list with a
+				// back-reference GNU grep reads the operator as text after an
+				// assertion that nothing repeatable precedes too, as it does
+				// after `` \` ``: `\`\b*y` matches no line `y`.
 				Some(&next @ ('b' | 'B' | '<' | '>')) => {
 					chars.next();
 					result.push('\\');
 					result.push(next);
-					has_atom = repetition_follows(&chars);
+					has_atom = repetition_follows(&chars) && !(reference_list && !has_atom);
 					anchored = true;
 					branch_word = true;
 					// The operators repeat the assertion, which they do not nest.
@@ -3568,6 +3571,17 @@ mod tests {
 			// one for `[ab]*a[ab]\{18\}y` has too many states, and the pattern is
 			// read as S reads it, which selects no line, as GNU grep does.
 			(&[br"-nx", br"-e", br"x*\`\{,2\}[ab]*a[ab]\{18\}y", br"-e", br"\(a\)\1"], b"y\n{,2}y\n{,2}aaaaaaaaaaaaaaaaaaay\n{,2}baaaaaaaaaaaaaaaaaay\n", (1, b""), BOTH),
+			// In grep's list with a back-reference GNU grep reads an operator
+			// after a word assertion that nothing repeatable precedes as text, as
+			// it does after the escape: at the start of a branch `\`\b*y` matches
+			// no line `y`, and `\`\B*y` the line `*y`.
+			(&[br"-n", br"-e", br"\`\b*y", br"-e", br"\(a\)\1"], b"y\naay\n*y\nxy\n", (0, b"2:aay\n"), BOTH),
+			(&[br"-n", br"-e", br"\`\B*y", br"-e", br"\(a\)\1"], b"y\naay\n*y\nxy\n", (0, b"2:aay\n3:*y\n"), BOTH),
+			(&[br"-n", br"-e", br"\`\b\+y", br"-e", br"\(a\)\1"], b"y\naay\n+y\nxy\n", (0, b"2:aay\n"), BOTH),
+			(&[br"-n", br"-e", br"\`\B\+y", br"-e", br"\(a\)\1"], b"y\naay\n+y\nxy\n", (0, b"2:aay\n3:+y\n"), BOTH),
+			(&[br"-n", br"-e", br"foo\|\'\b\{1\}", br"-e", br"\(a\)\1"], b"y\naay\nfoo\n", (0, b"2:aay\n3:foo\n"), BOTH),
+			(&[br"-n", br"-e", br"^\`\B\?y", br"-e", br"\(a\)\1"], b"y\naay\n?y\n", (0, b"2:aay\n3:?y\n"), BOTH),
+			(&[br"-c", br"-e", br"\b\`\b*", br"-e", br"\(a\)\1"], b"y\naay\n", (0, b"1\n"), BOTH),
 		];
 		assert_rows("grep", rows).await;
 	}
