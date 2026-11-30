@@ -78,6 +78,21 @@ const STATUS_MAP: Record<string, ObservableSession["status"]> = {
 	aborted: "aborted",
 };
 
+/**
+ * The progress a row keeps once its run has ended: a copy without the executor's `extractedToolData` (every `yield`
+ * payload and nested `task` result of the run), `currentToolArgs` and `assignment` (the spawn's assignment, which
+ * `task` holds again), which no reader of an ended row shows: the Agent Hub and the activity line read `task`.
+ */
+function endedProgress(progress: AgentProgress): AgentProgress {
+	const {
+		extractedToolData: _extractedToolData,
+		currentToolArgs: _currentToolArgs,
+		assignment: _assignment,
+		...kept
+	} = progress;
+	return kept;
+}
+
 export class SessionObserverRegistry {
 	#sessions = new Map<string, ObservableSession>();
 	#listeners = new Set<(kind: SessionObserverChangeKind) => void>();
@@ -230,6 +245,8 @@ export class SessionObserverRegistry {
 							// A kept-alive or parked agent's next turn restarts its clock; the prior turn's
 							// snapshot must not be aged across the idle gap before the new turn's first frame.
 							if (payload.status === "started") existing.progressAt = undefined;
+							// An ended run lets go of its run data.
+							else if (existing.progress) existing.progress = endedProgress(existing.progress);
 						} else {
 							this.#sessions.set(payload.id, {
 								id: payload.id,
@@ -267,11 +284,12 @@ export class SessionObserverRegistry {
 							existing.index = payload.index;
 							existing.parentToolCallId = payload.parentToolCallId ?? existing.parentToolCallId;
 							existing.detached = payload.detached ?? existing.detached;
-							existing.progress = progress;
+							existing.progress = existing.status === "active" ? progress : endedProgress(progress);
 							existing.progressAt = now;
 							if (progress.description) existing.description = progress.description;
 							if (payload.sessionFile) existing.sessionFile = payload.sessionFile;
 						} else {
+							// A settled snapshot for an agent with no row yet (a late flush) is an ended run's.
 							this.#sessions.set(id, {
 								id,
 								kind: "subagent",
@@ -284,7 +302,10 @@ export class SessionObserverRegistry {
 								detached: payload.detached,
 								index: payload.index,
 								lastUpdate: now,
-								progress,
+								progress:
+									progress.status === "pending" || progress.status === "running"
+										? progress
+										: endedProgress(progress),
 								progressAt: now,
 							});
 						}
