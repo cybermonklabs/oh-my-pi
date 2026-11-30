@@ -1,15 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import {
+	CONTINUED_ANSWER,
+	MESSAGE_START_FRAME,
+	RATE_LIMIT_FRAME,
+	TEXT_FRAMES,
+	useKeptTurnSessions,
+} from "./helpers/kept-turn-session";
 import { runAnonymizeCommand } from "../src/cli/anonymize-cli";
 import { CliUsageError } from "../src/cli/usage-error";
 import { collectPendingToolCalls } from "../src/session/exit-diagnostics";
 import { convertToLlm } from "../src/session/messages";
+import { CONTINUE_REMINDER_MESSAGE_TYPE } from "../src/session/session-context";
+import type { SessionEntry } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
 
@@ -365,6 +375,69 @@ describe("omp anonymize output", () => {
 			});
 		} finally {
 			await exported.close();
+		}
+	});
+});
+
+/**
+ * The roles and block kinds of a model context, without the text, which the
+ * export redacts: `assistant[text call]`, `result`, `user`, and each custom
+ * message as `custom:` and its type, so a comparison holds the hidden continue
+ * reminder a kept turn's continuation sent.
+ */
+function messageShape(messages: readonly AgentMessage[]): string[] {
+	return messages.flatMap(message => {
+		if (message.role === "user") return ["user"];
+		if (message.role === "toolResult") return ["result"];
+		if (message.role === "custom") return [`custom:${message.customType}`];
+		if (message.role !== "assistant") return [];
+		const blocks = message.content.map(block =>
+			block.type === "text" ? "text" : block.type === "toolCall" ? "call" : block.type,
+		);
+		return [`assistant[${blocks.join(" ")}]`];
+	});
+}
+
+/** The first failed assistant message among `entries`. */
+function failedMessage(entries: readonly SessionEntry[]): AssistantMessage | undefined {
+	for (const entry of entries) {
+		if (entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "error") {
+			return entry.message;
+		}
+	}
+	return undefined;
+}
+
+describe("omp anonymize on a session whose answer a rate limit cut off", () => {
+	const sessions = useKeptTurnSessions();
+
+	// Regression: a user exports a session with `omp anonymize` in which a rate
+	// limit cut an answer off after its text and the session continued it; the
+	// export, reopened, has lost the first half of the answer, and the cut-off
+	// turn is drawn as a plain failure instead of a recovered one.
+	it("keeps a turn a rate limit cut off after its text, and its marks", async () => {
+		const result = await sessions.runAndReopen([
+			{ stream: MESSAGE_START_FRAME + TEXT_FRAMES + RATE_LIMIT_FRAME },
+			{ stream: CONTINUED_ANSWER },
+		]);
+		const sessionFile = result.session.sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected the session to persist a file");
+		const live = messageShape(result.session.agent.state.messages);
+		expect(live).toEqual(["user", "assistant[text]", `custom:${CONTINUE_REMINDER_MESSAGE_TYPE}`, "assistant[text]"]);
+
+		const out = path.join(sessions.tempDir.path(), "text-cut.anon");
+		await runAnonymizeCommand({ session: sessionFile, out });
+		const anonymized = await SessionManager.open(path.join(out, "session.jsonl"), out, undefined, {
+			suppressBreadcrumb: true,
+		});
+		try {
+			expect(failedMessage(anonymized.getEntries())).toMatchObject({
+				continued: true,
+				retryRecovery: { status: "recovered" },
+			});
+			expect(messageShape(anonymized.buildSessionContext().messages)).toEqual(live);
+		} finally {
+			await anonymized.close();
 		}
 	});
 });

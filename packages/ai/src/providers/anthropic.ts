@@ -706,17 +706,26 @@ const ANTHROPIC_STREAM_ERROR_STATUS: Readonly<Record<string, number>> = {
 
 /**
  * A `rate_limit_error` (429) or `overloaded_error` (529) frame inside an open
- * message: the same refusal as the {@link AIError.ProviderHttpError} the HTTP
- * response would be, with that response's headers. Its own class lets the
- * slow-mode hook and the provider retry resend it after a content block that
- * shows nothing (an ignored or fallback block): such a block counts as the first
- * token but leaves nothing to replay, so only replay-unsafe content before the
- * frame stops the resend.
+ * message, or a `rate_limit_error` frame before `message_start`: the same
+ * refusal as the {@link AIError.ProviderHttpError} the HTTP response would be,
+ * with that response's headers.
  *
- * `truncation` is the stream-envelope error that an overload becomes once
- * replay-unsafe content has streamed, whatever its `x-should-retry` says: the
- * committed text then ends on a cut stream, which turn recovery continues. A
- * rate limit has none: it stays the 429.
+ * - For a `rate_limit_error` (429), the provider loop below does not send it
+ *   again itself: turn recovery owns that wait (the wait the headers or the
+ *   message state, its backoff, `retry.maxRetries`, the fallback chain), so each
+ *   of its attempts is one request; the loop's own backoff would resend the
+ *   whole request up to {@link PROVIDER_MAX_RETRIES} times against the same
+ *   per-minute limit first. An HTTP 429 response is not this error and keeps
+ *   the loop's retry. The slow-mode hook still receives an in-message 429 after
+ *   a content block that showed nothing (an ignored or fallback block): such a
+ *   block counts as the first token but leaves nothing to replay, so only
+ *   replay-unsafe content before the frame stops the resend.
+ * - For an in-message `overloaded_error` (529), its own class lets both the
+ *   slow-mode hook and the provider retry resend it after a block that showed
+ *   nothing. `truncation` is the stream-envelope error that the overload
+ *   becomes once replay-unsafe content has streamed, whatever its
+ *   `x-should-retry` says: the committed text then ends on a cut stream, which
+ *   turn recovery continues. A rate limit has none: it stays the 429.
  */
 class AnthropicStreamRefusalError extends AIError.ProviderHttpError {
 	readonly truncation: AIError.AnthropicStreamEnvelopeError | undefined;
@@ -735,10 +744,10 @@ class AnthropicStreamRefusalError extends AIError.ProviderHttpError {
 /**
  * Turn an in-stream `error` frame into a structured error. A rate limit or an
  * overload keeps its HTTP status and the response `headers` (retry hints,
- * `x-should-retry`, slow-mode headers), as the HTTP refusal would. Inside an open
- * envelope (`midMessage`) it becomes an {@link AnthropicStreamRefusalError}, an
- * overload carrying its truncation; any other retryable error reads as an
- * envelope truncation.
+ * `x-should-retry`, slow-mode headers), as the HTTP refusal would. A rate limit
+ * is an {@link AnthropicStreamRefusalError} wherever it lands; inside an open
+ * envelope (`midMessage`) an overload is one too, carrying its truncation; any
+ * other retryable error reads as an envelope truncation.
  */
 function createAnthropicSseStreamError(data: string, midMessage: boolean, headers: Headers): Error {
 	let parsed: { error?: { type?: unknown; code?: unknown; message?: unknown } } | undefined;
@@ -763,7 +772,9 @@ function createAnthropicSseStreamError(data: string, midMessage: boolean, header
 	const rejection =
 		httpStatus === undefined
 			? new AIError.ProviderResponseError(text, { provider: "anthropic", kind: "output" })
-			: new AIError.ProviderHttpError(text, httpStatus, options);
+			: httpStatus === 429
+				? new AnthropicStreamRefusalError(text, httpStatus, options, undefined)
+				: new AIError.ProviderHttpError(text, httpStatus, options);
 	if (!midMessage) return rejection;
 	const truncates = httpStatus === undefined ? AIError.isProviderRetryableError(rejection) : httpStatus !== 429;
 	let truncation: AIError.AnthropicStreamEnvelopeError | undefined;
@@ -2783,6 +2794,7 @@ const streamAnthropicOnce = (
 						(!isLocalIdleTimeout &&
 							(beforeContent || streamFailure instanceof AnthropicStreamRefusalError) &&
 							!streamedReplayUnsafeContent &&
+							!(streamFailure instanceof AnthropicStreamRefusalError && streamFailure.status === 429) &&
 							AIError.isProviderRetryableError(streamFailure));
 					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= PROVIDER_MAX_RETRIES || !canRetry) {
 						throw streamFailure;

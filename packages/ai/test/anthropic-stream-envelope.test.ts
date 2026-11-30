@@ -715,8 +715,9 @@ describe("anthropic stream envelope handling", () => {
 			true,
 		],
 		["none", { type: "api_error", message: "invalid response" }, undefined, undefined, 1, false],
-		// Streamed rate limits/overloads carry the HTTP status of the same refusal.
-		["none", rateLimited, undefined, 429, 11, true],
+		// Streamed rate limits/overloads carry the HTTP status of the same refusal. The provider
+		// retries a streamed overload; a streamed rate limit goes to its caller after one request.
+		["none", rateLimited, undefined, 429, 1, true],
 		["none", overloaded, undefined, 529, 11, true],
 	])(
 		"classifies an in-band error frame after the %s prefix: %j",
@@ -740,30 +741,101 @@ describe("anthropic stream envelope handling", () => {
 		},
 	);
 
-	it("resends an in-band rate limit that follows a content block showing nothing", async () => {
-		// Any content block start, an ignored one included, marks the first token,
-		// which ends the resend of an HTTP refusal. An ignored block shows the caller
-		// nothing, so a rate limit after it is as safe to resend as one before any
-		// block; without the resend the caller gets an empty failed turn.
-		const bodies = stubCreate(attempt =>
-			rawSse(
-				attempt === 1
-					? [
-							sseFrame(startEvent),
-							sseFrame({ type: "content_block_start", index: 0, content_block: { type: "future_block" } }),
-							sseFrame({ type: "error", error: rateLimited }),
-						]
-					: textFrames("recovered"),
-			),
+	it("keeps a rate limit inside an open message a 429 refusal, not a stream truncation", async () => {
+		// A rate limit is the provider refusing the request rate, not a cut wire:
+		// read as a truncation, turn recovery would resend the whole context at
+		// once to continue the committed text instead of waiting out the limit.
+		// The `open` rate-limit row of the table above checks the same frame; this
+		// case is the change's own regression test and stays with it.
+		const bodies = stubCreate(() =>
+			rawSse([
+				...openMessageFrames("Here is the first half"),
+				sseFrame({
+					type: "error",
+					error: { type: "rate_limit_error", message: "This request would exceed your rate limit." },
+				}),
+			]),
+		);
+
+		const { result } = await run();
+
+		expect(bodies).toHaveLength(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+		const errorMessage = result.errorMessage ?? "";
+		expect(errorMessage).toContain("rate_limit_error");
+		expect(AIError.isStreamEnvelopeTruncationText(errorMessage)).toBe(false);
+		expect(contentOf(result)).toEqual([{ type: "text", text: "Here is the first half" }]);
+	});
+
+	it("hands a rate_limit_error frame before message_start on after one request, and still retries an HTTP 429 and an overload frame", async () => {
+		// Regression: a rate limit the API streams before the response begins is
+		// sent again by the provider up to ten times within a minute, the whole
+		// request each time, before turn recovery can wait out the limit; every
+		// resend is one more request against the same per-minute limit.
+		const rateLimitBody = {
+			type: "error",
+			error: { type: "rate_limit_error", message: "This request would exceed your rate limit." },
+		};
+		const bodies = stubCreate(() => rawSse([sseFrame(rateLimitBody)]));
+		const providerRetryWait = vi.fn(async () => {});
+
+		const { result } = await run({ providerRetryWait });
+
+		expect(bodies).toHaveLength(1);
+		expect(providerRetryWait).not.toHaveBeenCalled();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+		expect(result.errorMessage).toContain("rate_limit_error");
+		vi.restoreAllMocks();
+
+		// The provider still sends the request again for an HTTP 429 response and
+		// for an overload it streams before the response begins.
+		const refusals: MockReply[] = [
+			{
+				async asResponse() {
+					throw await AIError.AnthropicApiError.fromResponse(
+						new Response(JSON.stringify(rateLimitBody), {
+							status: 429,
+							headers: { "content-type": "application/json", "request-id": "req_http_429" },
+						}),
+					);
+				},
+			},
+			rawSse([sseFrame({ type: "error", error: overloaded })]),
+		];
+		for (const refusal of refusals) {
+			const attempts = stubCreate(attempt => (attempt === 1 ? refusal : rawSse(textFrames("after the retry"))));
+
+			const { result: retried } = await run({ providerRetryWait: async () => {} });
+
+			expect(attempts).toHaveLength(2);
+			expect(retried.stopReason).toBe("stop");
+			expect(contentOf(retried)).toEqual([{ type: "text", text: "after the retry" }]);
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("hands an in-band rate limit that follows a content block showing nothing on after one request", async () => {
+		// Any content block start, an ignored one included, marks the first token.
+		// An ignored block shows the caller nothing, so the failed turn holds no
+		// text and the session's same-model wait sends it again; a provider resend
+		// as well would be one more request against the same per-minute limit.
+		const bodies = stubCreate(() =>
+			rawSse([
+				sseFrame(startEvent),
+				sseFrame({ type: "content_block_start", index: 0, content_block: { type: "future_block" } }),
+				sseFrame({ type: "error", error: rateLimited }),
+			]),
 		);
 
 		const { result, count } = await run({ providerRetryWait: async () => {} });
 
-		expect(bodies).toHaveLength(2);
-		expect(count("error")).toBe(0);
-		expect(count("done")).toBe(1);
-		expect(result.stopReason).toBe("stop");
-		expect(contentOf(result)).toEqual([{ type: "text", text: "recovered" }]);
+		expect(bodies).toHaveLength(1);
+		expect(count("error")).toBe(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+		expect(contentOf(result)).toEqual([]);
 	});
 
 	it("does not resend a request whose gateway web search already ran", async () => {
@@ -831,37 +903,22 @@ describe("anthropic stream envelope handling", () => {
 		}
 	});
 
-	it("reads the retry headers of the 200 response that streamed a rate limit", async () => {
+	it("keeps the retry headers of the 200 response that streamed a rate limit on the 429 it hands on", async () => {
 		// An in-band rate limit arrives in a 200 response whose headers carry the
-		// server's wait (`retry-after-ms`) and retry verdict (`x-should-retry`), as an
-		// HTTP 429's do. Dropped, the resend fires before the window clears, and a
-		// refusal the server marked final is sent again ten times.
+		// server's wait (`retry-after-ms`), as an HTTP 429's do. The provider sends
+		// no request again; the 429 it hands on carries that wait, which the
+		// session's same-model wait reads.
 		const rateLimitFrame = sseFrame({ type: "error", error: rateLimited });
-
-		// The stated wait paces the resend.
-		const paced = stubCreate(attempt =>
-			attempt === 1
-				? rawSse([rateLimitFrame], false, { "retry-after-ms": "4321" })
-				: rawSse(textFrames("recovered")),
-		);
+		const bodies = stubCreate(() => rawSse([rateLimitFrame], false, { "retry-after-ms": "4321" }));
 		const waits: number[] = [];
-		const { result: recovered } = await run({ providerRetryWait: async delayMs => void waits.push(delayMs) });
 
-		expect(recovered.stopReason).toBe("stop");
-		expect(paced).toHaveLength(2);
-		expect(waits).toEqual([4321]);
+		const { result } = await run({ providerRetryWait: async delayMs => void waits.push(delayMs) });
 
-		// `x-should-retry: false` surfaces the 429 at once, carrying the stated wait
-		// for the caller's own retry.
-		const vetoed = stubCreate(() =>
-			rawSse([rateLimitFrame], false, { "retry-after-ms": "4321", "x-should-retry": "false" }),
-		);
-		const { result: refused } = await run({ providerRetryWait: async () => {} });
-
-		expect(vetoed).toHaveLength(1);
-		expect(refused.stopReason).toBe("error");
-		expect(refused.errorStatus).toBe(429);
-		expect(refused.errorMessage).toBe(
+		expect(bodies).toHaveLength(1);
+		expect(waits).toEqual([]);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+		expect(result.errorMessage).toBe(
 			`Anthropic stream error (rate_limit_error): ${rateLimitMessage} retry-after-ms=4321`,
 		);
 	});
