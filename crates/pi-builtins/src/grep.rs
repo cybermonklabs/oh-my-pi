@@ -838,7 +838,8 @@ fn exceeds_size_limit(error: &grep_regex::Error) -> bool {
 /// the engine's limit after 1.9 s and was matched as its own text. The bound
 /// admits 42 copies of `[[:alpha:]]`, with `-i` or without, built within 10
 /// ms; a bigger build stops at the bound as soon, and every pattern of the
-/// search is built with the ASCII classes, as before.
+/// search that holds no back-reference is built with the ASCII classes, as
+/// before; those that hold one keep glibc's ([`split_back_references`]).
 const UTF8_ALPHA_SIZE_LIMIT: usize = 2 << 20;
 
 /// `builder`, refusing a program bigger than [`UTF8_ALPHA_SIZE_LIMIT`].
@@ -2887,16 +2888,22 @@ const BACKREF_NFA_SIZE: usize = 100 << 20;
 
 /// How the automaton of [`Backrefs`], and each matcher it holds, reads its
 /// patterns. In a UTF-8 locale the patterns hold GNU's case counterparts,
-/// which the automaton's own case folding would widen.
-fn backref_syntax(ignore_case: bool, utf8: bool) -> syntax::Config {
-	syntax::Config::new().case_insensitive(ignore_case && !utf8).unicode(utf8).utf8(false)
+/// which the automaton's own case folding would widen. Under `-z` a line may
+/// hold a newline, which `.` matches.
+fn backref_syntax(ignore_case: bool, utf8: bool, null_data: bool) -> syntax::Config {
+	syntax::Config::new()
+		.case_insensitive(ignore_case && !utf8)
+		.unicode(utf8)
+		.utf8(false)
+		.dot_matches_new_line(null_data)
 }
 
 impl Backrefs {
 	/// The search of `patterns`, as [`name_back_references`] wrote them and
-	/// the locale (`utf8`) reads them, under `-w` (`word`), `-x` (`line`) and
-	/// `-i`, with for each the characters taken by the loops before its
-	/// [`POSSESSIVE`] groups (`loops`), and how its search starts (`firsts`).
+	/// the locale (`utf8`) reads them, under `-w` (`word`), `-x` (`line`),
+	/// `-i` and `-z` (`null_data`, where `.` matches a newline), with for each
+	/// the characters taken by the loops before its [`POSSESSIVE`] groups
+	/// (`loops`), and how its search starts (`firsts`).
 	fn new(
 		patterns: &[String],
 		loops: &[Vec<String>],
@@ -2905,6 +2912,7 @@ impl Backrefs {
 		line: bool,
 		ignore_case: bool,
 		utf8: bool,
+		null_data: bool,
 	) -> Result<Self, String> {
 		let twins = firsts.iter().flatten().filter_map(|first| match first {
 			FirstStart::Always => None,
@@ -2924,7 +2932,7 @@ impl Backrefs {
 			})
 			.collect();
 		let nfa = thompson::Compiler::new()
-			.syntax(backref_syntax(ignore_case, utf8))
+			.syntax(backref_syntax(ignore_case, utf8, null_data))
 			.configure(
 				thompson::Config::new()
 					.utf8(false)
@@ -2965,7 +2973,7 @@ impl Backrefs {
 						Some(matcher) => matcher.clone(),
 						None => {
 							let built = meta::Regex::builder()
-								.syntax(backref_syntax(ignore_case, utf8))
+								.syntax(backref_syntax(ignore_case, utf8, null_data))
 								.configure(meta::Config::new().nfa_size_limit(Some(BACKREF_NFA_SIZE)))
 								.build(chars)
 								.map_err(|error| error.to_string())?;
@@ -3661,7 +3669,16 @@ fn split_back_references<'t, P: AsRef<str>>(
 	let backrefs = if written.is_empty() {
 		None
 	} else {
-		Some(Backrefs::new(&written, &loops, &firsts, cli.word, cli.line_regexp, ignore_case, utf8)?)
+		Some(Backrefs::new(
+			&written,
+			&loops,
+			&firsts,
+			cli.word,
+			cli.line_regexp,
+			ignore_case,
+			utf8,
+			cli.null_data,
+		)?)
 	};
 	Ok((plain, plain_texts, backrefs))
 }
@@ -8444,6 +8461,34 @@ mod tests {
 			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
 			let line = stdin.escape_ascii();
 			assert_eq!((code, out.as_slice()), expected, "LC_ALL={locale} grep {shown:?} on {line}: {err}");
+		}
+	}
+
+	/// Under `-z` the `.` of a pattern with a back-reference matches a
+	/// newline in the record, as in GNU grep 3.11. Failure mode: it did not,
+	/// so `\(a.b\)\1` counted `0` on `a`, a newline, `ba`, a newline and `b`.
+	/// Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn under_z_the_dot_of_a_back_reference_pattern_matches_a_newline() {
+		for (args, stdin, expected) in [
+			(&[&b"-zc"[..], br"\(a.b\)\1"][..], &b"a\nba\nb\x00"[..], (0, &b"1\n"[..])),
+			(&[b"-zc", br"\(a.b\)\1"], b"axbaxb\x00", (0, b"1\n")),
+			(&[b"-zc", br"\(a.b\)\1"], b"a\nbaxb\x00", (1, b"0\n")),
+			(&[b"-zc", br"\(.\)\1"], b"\n\n\x00", (0, b"1\n")),
+			(&[b"-zc", br"a\(.\)\1b"], b"a\n\nb\x00", (0, b"1\n")),
+			(&[b"-zc", br"a\(.\)\1b"], b"a\n\x00\nb\x00", (1, b"0\n")),
+			(&[b"-zcE", br"(a.b)\1"], b"a\nba\nb\x00", (0, b"1\n")),
+			(&[b"-zc", br"^\(.*\)\1$"], b"a\na\n\x00", (0, b"1\n")),
+			(&[b"-zc", br"\(a.*b\)\1"], b"a\nba\nb\x00", (0, b"1\n")),
+			(&[b"-zc", br"\(a[^x]b\)\1"], b"a\nba\nb\x00", (0, b"1\n")),
+			// Without `-z` a line holds no newline.
+			(&[b"-c", br"\(a.b\)\1"], b"axbaxb\n", (0, b"1\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin, "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			let line = stdin.escape_ascii();
+			assert_eq!((code, out.as_slice()), expected, "grep {shown:?} on {line}: {err}");
 		}
 	}
 
