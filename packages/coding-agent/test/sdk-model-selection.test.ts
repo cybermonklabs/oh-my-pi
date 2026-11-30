@@ -48,6 +48,7 @@ import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/s
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { compactionThresholdSettings, createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-settings";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -1444,9 +1445,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			"compaction.modelThresholds": { "openai/gpt-5.6-terra": 400_000 },
 		});
 		const env = authed(["openai"], { settings: root });
-		const child = executorModule.createSubagentSettings(
+		const child = createSubagentSettings(
 			root,
-			executorModule.compactionThresholdSettings({ thresholdPercent: 80, thresholdTokens: -1 }),
+			compactionThresholdSettings({ thresholdPercent: 80, thresholdTokens: -1 }),
 		);
 		const open = async (settings: Settings) =>
 			(await start({ ...env, settings, modelPattern: "openai/gpt-5.6-terra" })).session;

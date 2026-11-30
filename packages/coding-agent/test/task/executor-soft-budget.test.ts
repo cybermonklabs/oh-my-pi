@@ -10,6 +10,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -58,6 +59,7 @@ interface Scout extends FakeSession {
 /** A scout session whose IRC deliveries wake it into a turn that yields "resumed findings". */
 function scoutSession(onPrompt: (fake: FakeSession, index: number) => unknown, onAbort?: () => unknown): Scout {
 	let observer: WakeObserver | undefined;
+	const disposers: Array<() => void> = [];
 	const fake = fakeSession({ onPrompt, onAbort, extra: { model: { api: "anthropic-messages" } } });
 	Object.assign(fake.session, {
 		setIrcWakeTurnObserver: (next: WakeObserver | undefined) => {
@@ -74,8 +76,35 @@ function scoutSession(onPrompt: (fake: FakeSession, index: number) => unknown, o
 			await finish?.();
 			return "woken";
 		},
+		// As AgentSession's do: teardowns registered here run when the session is disposed.
+		addDisposer: (dispose: () => void) => {
+			disposers.push(dispose);
+		},
+		dispose: async () => {
+			fake.disposes += 1;
+			for (const dispose of disposers.splice(0)) dispose();
+		},
 	});
 	return Object.assign(fake, { wakeObserver: () => observer });
+}
+
+/**
+ * `session` as createAgentSession leaves it for `options`: the session works on the session manager and settings it was
+ * given (its disposal writes the agent's revive inputs through them), and the agent's registry record takes the session,
+ * the file that manager opened (the file a warm revive of the parked agent reopens) and the running status.
+ */
+function createdSession(session: AgentSession, options: CreateAgentSessionOptions): AgentSession {
+	const sessionManager = options.sessionManager;
+	if (sessionManager) Object.assign(session, { sessionManager });
+	if (options.settings) Object.assign(session, { settings: options.settings });
+	const id = options.agentId;
+	if (id !== undefined && sessionManager) {
+		const registry = AgentRegistry.global();
+		if (registry.attachSession(id, session, sessionManager.getSessionFile() ?? null)) {
+			registry.setStatus(id, "running");
+		}
+	}
+	return session;
 }
 
 function ircRecord(from: string, body: string, id: string, timestamp = Date.now()): CustomMessage {
@@ -169,7 +198,7 @@ describe("runSubprocess soft request budget", () => {
 	) {
 		mockCreateAgentSession(options => {
 			spawned = options;
-			return fake.session;
+			return createdSession(fake.session, options);
 		});
 		AgentRegistry.global().register({
 			id,
@@ -387,7 +416,7 @@ describe("runSubprocess soft request budget", () => {
 		AgentRegistry.global().register({ id, displayName: id, kind: "sub", session: fake.session, status: "running" });
 		mockCreateAgentSession(options => {
 			inheritedBus = options.subagentEventBus;
-			return fake.session;
+			return createdSession(fake.session, options);
 		});
 
 		const terminal = rpc.nextTerminal();
