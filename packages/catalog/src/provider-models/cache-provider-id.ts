@@ -247,6 +247,14 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// v3: rows cached before discovery read `ModelInfo.maxTokens` hold a
 			// 200K window on every model.
 			return "devin:models-v3";
+		case "cloudflare-workers-ai":
+		case "liquid":
+		case "local":
+		case "nace":
+		case "web":
+			// Seed rows with no endpoint of their own (local inference, web search,
+			// judges): their managers write one namespace at any endpoint.
+			return providerId;
 		default: {
 			const baseUrl = options.baseUrl?.trim().replace(/\/+$/, "");
 			// Only a generated provider pointed away from its own catalog endpoint
