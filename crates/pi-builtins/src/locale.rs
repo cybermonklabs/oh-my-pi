@@ -313,6 +313,11 @@ pub(crate) struct ByteLocale {
 	pub(crate) upper: [u8; 256],
 	/// Whether each byte is a word character.
 	pub(crate) word:  [bool; 256],
+	/// Whether the locale's characters are not all one byte (`MB_CUR_MAX` is
+	/// above 1: EUC-JP, GB18030, EUC-KR, Big5, Shift JIS), so that a byte is
+	/// not a character and [`Self::word`] says nothing of a word beside one.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	multibyte:        bool,
 	/// What the C library said of each text asked, by the text, the `regcomp`
 	/// flags and the terminator ([`ByteLocale::list_bytes`]).
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -359,6 +364,7 @@ impl ByteLocale {
 				handle,
 				upper: [0; 256],
 				word: [false; 256],
+				multibyte: mb_cur_max(handle) > 1,
 				asked: std::cell::RefCell::default(),
 			};
 			for byte in 0..=255u8 {
@@ -368,6 +374,160 @@ impl ByteLocale {
 			}
 			Some(locale)
 		}
+	}
+
+	/// Whether the locale's characters are not all one byte.
+	pub(crate) fn is_multibyte(&self) -> bool {
+		self.multibyte
+	}
+
+	/// Whether one of the `patterns` holds a bracket expression, or a repetition
+	/// operator (`*`, `+`, `?` or an interval, with a backslash in a BRE) right
+	/// after a character of more than one byte. The byte regex reads those by
+	/// byte, where GNU grep reads characters, so the word edges keep the byte
+	/// reading there.
+	pub(crate) fn pattern_reads_by_byte(&self, patterns: &[Vec<u8>]) -> bool {
+		if !self.multibyte {
+			return false;
+		}
+		// SAFETY: as in [`Self::case_fold_lengthens`].
+		unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				return false;
+			}
+			let found = patterns.iter().any(|pattern| {
+				if pattern.contains(&b'[') {
+					return true;
+				}
+				let mut at = 0;
+				while at < pattern.len() {
+					let rest = &pattern[at..];
+					if rest[0] < 0x80 {
+						at += 1;
+						continue;
+					}
+					let mut state: libc::mbstate_t = std::mem::zeroed();
+					let read = mbrtowc(
+						std::ptr::null_mut(),
+						rest.as_ptr().cast(),
+						rest.len().min(MB_LEN_MAX),
+						&mut state,
+					);
+					if read == 0 || read >= usize::MAX - 1 {
+						at += 1;
+						continue;
+					}
+					at += read;
+					match pattern.get(at..) {
+						Some([b'*' | b'+' | b'?' | b'{', ..]) => return true,
+						Some([b'\\', b'+' | b'?' | b'{', ..]) => return true,
+						_ => {},
+					}
+				}
+				false
+			});
+			libc::uselocale(previous);
+			found
+		}
+	}
+
+	/// Whether the locale's case table has a letter whose upper case takes more
+	/// bytes than it does (one of the first 0x3000 characters).
+	pub(crate) fn case_table_lengthens(&self) -> bool {
+		if !self.multibyte {
+			return false;
+		}
+		// SAFETY: as in [`Self::case_fold_lengthens`].
+		unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				return false;
+			}
+			let found = (0x80..0x3000u32).any(|wc| upper_is_longer(self.handle, wc));
+			libc::uselocale(previous);
+			found
+		}
+	}
+
+	/// Whether one of the `patterns` holds a letter that matches, under `-i`, a
+	/// character whose upper case takes more bytes than it does (`à` of
+	/// GB18030 takes two bytes and `À` four), as the locale's case table and
+	/// encoding give them: `mbrtowc` reads the character, `towupper` and
+	/// `towlower` give its cases, `wcrtomb` their lengths. The C library's own
+	/// case fold of a text reads such a letter wrongly, so that GNU grep's
+	/// `-iw` finds no word where one is ([`MultibyteWords`]).
+	pub(crate) fn case_fold_lengthens(&self, patterns: &[Vec<u8>]) -> bool {
+		if !self.multibyte {
+			return false;
+		}
+		// SAFETY: `handle` is the live locale object `ask` made; `mbrtowc` reads
+		// the bytes of the slice from the all-zero `mbstate_t`, the initial
+		// conversion state, and `wcrtomb` writes at most `MB_LEN_MAX` bytes to
+		// `buf`; `uselocale` sets this thread's locale alone, and the previous
+		// one is put back before returning.
+		unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				return false;
+			}
+			let encoded = |wc: u32| -> Option<usize> {
+				let mut buf = [0 as libc::c_char; MB_LEN_MAX];
+				let mut state: libc::mbstate_t = std::mem::zeroed();
+				let length = wcrtomb(buf.as_mut_ptr(), wc as libc::wchar_t, &mut state);
+				(length != usize::MAX).then_some(length)
+			};
+			let longer = |wc: u32| {
+				let upper = towupper_l(wc, self.handle);
+				upper != wc
+					&& matches!((encoded(wc), encoded(upper)), (Some(own), Some(folded)) if folded > own)
+			};
+			let found = patterns.iter().any(|pattern| {
+				let mut at = 0;
+				while at < pattern.len() {
+					let rest = &pattern[at..];
+					if rest[0] < 0x80 {
+						at += 1;
+						continue;
+					}
+					let mut state: libc::mbstate_t = std::mem::zeroed();
+					let mut wc: libc::wchar_t = 0;
+					let read =
+						mbrtowc(&mut wc, rest.as_ptr().cast(), rest.len().min(MB_LEN_MAX), &mut state);
+					if read == 0 || read >= usize::MAX - 1 {
+						at += 1;
+						continue;
+					}
+					at += read;
+					let Ok(wc) = u32::try_from(wc) else { continue };
+					if [wc, towlower_l(wc, self.handle), towupper_l(wc, self.handle)]
+						.into_iter()
+						.any(longer)
+					{
+						return true;
+					}
+				}
+				false
+			});
+			libc::uselocale(previous);
+			found
+		}
+	}
+
+
+	/// The reading of a line's characters in a multibyte locale, a copy of
+	/// the locale for the matcher to keep; `None` where the locale is a byte
+	/// locale or the copy cannot be made.
+	pub(crate) fn multibyte_words(&self) -> Option<MultibyteWords> {
+		if !self.multibyte {
+			return None;
+		}
+		// SAFETY: `handle` is the live locale object `ask` made; a non-null
+		// result is a fresh copy, owned by the value made here.
+		let handle = unsafe { libc::duplocale(self.handle) };
+		// SAFETY: `handle` is the live copy just made.
+		(!handle.is_null())
+			.then(|| MultibyteWords { handle, sync: unsafe { small_bytes_are_characters(handle) } })
 	}
 
 	/// The bytes that the bracket expression `list` (its `[` and `]` included,
@@ -463,6 +623,319 @@ impl Drop for ByteLocale {
 	}
 }
 
+/// `MB_CUR_MAX` of the locale `handle`: the most bytes a character has.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe fn mb_cur_max(handle: libc::locale_t) -> usize {
+	unsafe extern "C" {
+		// The libc crate binds neither `MB_CUR_MAX` nor its function.
+		fn __ctype_get_mb_cur_max() -> libc::size_t;
+	}
+	// SAFETY: the caller's contract; `uselocale` sets this thread's locale
+	// alone, and the previous one is put back before returning.
+	unsafe {
+		let previous = libc::uselocale(handle);
+		if previous.is_null() {
+			return 1;
+		}
+		let max = __ctype_get_mb_cur_max();
+		libc::uselocale(previous);
+		max
+	}
+}
+
+/// Bit of a position in [`WordClasses`] where a word character starts.
+pub(crate) const WORD_AFTER: u8 = 1;
+/// Bit of a position where a word character ends.
+pub(crate) const WORD_BEFORE: u8 = 2;
+/// Bit of a position between two characters, or at an end of the line.
+const BOUNDARY: u8 = 4;
+/// How many bytes past the position a search has reached [`WordClasses::ensure`]
+/// reads, so that it need not be called for each byte.
+const READ_AHEAD: usize = 64;
+
+/// What [`MultibyteWords`] has read of a line, from `base` on: for each
+/// position, whether it lies between two characters ([`BOUNDARY`]), a word
+/// character starts there ([`WORD_AFTER`]) and one ends there
+/// ([`WORD_BEFORE`]). A search reads only as far as it goes, from a position
+/// that starts a character a little before it ([`MultibyteWords`]), so that a
+/// line with many matches is not read again from its start for each.
+#[derive(Default)]
+pub(crate) struct WordClasses {
+	/// The position that `bits[0]` is for.
+	base:   usize,
+	/// The position of the first character not read yet.
+	next:   usize,
+	bits:   Vec<u8>,
+	/// Whether `bits` holds a reading of the line searched: false before
+	/// [`Self::begin`], and where the thread cannot be pointed at the locale.
+	active: bool,
+}
+
+impl WordClasses {
+	/// Whether the table holds a reading of the line searched.
+	pub(crate) fn is_active(&self) -> bool {
+		self.active
+	}
+
+	/// Whether `position`, which [`Self::ensure`] covers, lies between two
+	/// characters of the reading, and not inside one.
+	pub(crate) fn is_boundary(&self, position: usize) -> bool {
+		self.bits[position - self.base] & BOUNDARY != 0
+	}
+
+	/// Whether a word character ends at `position` and whether one starts there,
+	/// for a `position` that [`Self::ensure`] covers.
+	pub(crate) fn word_edges(&self, position: usize) -> (bool, bool) {
+		let bits = self.bits[position - self.base];
+		(bits & WORD_BEFORE != 0, bits & WORD_AFTER != 0)
+	}
+
+	/// Starts the reading of `line` for a search from `from`.
+	pub(crate) fn begin(&mut self, words: &MultibyteWords, line: &[u8], from: usize) {
+		self.base = words.start_before(line, from);
+		self.next = self.base;
+		self.bits.clear();
+		self.bits.push(BOUNDARY);
+		self.active = true;
+	}
+
+	/// Reads, as far as the table is short of it, the characters that cover
+	/// `position` and the one after it.
+	pub(crate) fn ensure(&mut self, words: &MultibyteWords, line: &[u8], position: usize) {
+		if self.active && self.next <= position + 1 && self.next < line.len() {
+			words.read(self, line, position + 1 + READ_AHEAD);
+		}
+	}
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe extern "C" {
+	// The libc crate binds neither of these.
+	fn mbrtowc(
+		pwc: *mut libc::wchar_t,
+		s: *const libc::c_char,
+		n: libc::size_t,
+		ps: *mut libc::mbstate_t,
+	) -> libc::size_t;
+	fn iswalnum_l(wc: u32, locale: libc::locale_t) -> libc::c_int;
+	fn towupper_l(wc: u32, locale: libc::locale_t) -> u32;
+	fn towlower_l(wc: u32, locale: libc::locale_t) -> u32;
+	fn wcrtomb(s: *mut libc::c_char, wc: libc::wchar_t, ps: *mut libc::mbstate_t) -> libc::size_t;
+}
+
+/// A byte below this is a character of its own in every multibyte locale of
+/// glibc that is not UTF-8 (a trail byte is at least `0x30`: GB18030's second
+/// and fourth byte), which [`small_bytes_are_characters`] asks of the locale.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const SYNC_BELOW: u8 = 0x30;
+
+/// The longest a character is, in bytes, in a glibc locale.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MB_LEN_MAX: usize = 16;
+
+/// Whether, in the locale `handle`, a byte below [`SYNC_BELOW`] is a character
+/// of its own wherever it stands: one alone, and never the next byte of a
+/// longer character, so that the line can be read from the character after
+/// one.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe fn small_bytes_are_characters(handle: libc::locale_t) -> bool {
+	/// `(size_t) -2`: the bytes begin a character and end before its end.
+	const INCOMPLETE: libc::size_t = libc::size_t::MAX - 1;
+	/// `(size_t) -1`: the bytes are not a character.
+	const ERROR: libc::size_t = libc::size_t::MAX;
+	// SAFETY: the caller's contract; `mbrtowc` reads the bytes of the slice
+	// and starts from the all-zero `mbstate_t`, the initial conversion state;
+	// `uselocale` sets this thread's locale alone, and the previous one is put
+	// back before returning.
+	unsafe {
+		let previous = libc::uselocale(handle);
+		if previous.is_null() {
+			return false;
+		}
+		let read = |bytes: &[u8]| -> libc::size_t {
+			let mut state: libc::mbstate_t = std::mem::zeroed();
+			mbrtowc(std::ptr::null_mut(), bytes.as_ptr().cast(), bytes.len(), &mut state)
+		};
+		let holds = (0..SYNC_BELOW).all(|byte| read(&[byte]) <= 1)
+			&& (0x80..=0xFFu8).filter(|&lead| read(&[lead]) == INCOMPLETE).all(|lead| {
+				(0..SYNC_BELOW).all(|byte| read(&[lead, byte]) == ERROR)
+			});
+		libc::uselocale(previous);
+		holds
+	}
+}
+
+/// Whether the upper case of `wc` takes more bytes than `wc` in the locale
+/// `handle`, which the calling thread is pointed at.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe fn upper_is_longer(handle: libc::locale_t, wc: u32) -> bool {
+	// SAFETY: the caller's contract; `wcrtomb` writes at most `MB_LEN_MAX`
+	// bytes to `buf`, from the all-zero `mbstate_t`.
+	unsafe {
+		let upper = towupper_l(wc, handle);
+		if upper == wc {
+			return false;
+		}
+		let encoded = |wc: u32| -> Option<usize> {
+			let mut buf = [0 as libc::c_char; MB_LEN_MAX];
+			let mut state: libc::mbstate_t = std::mem::zeroed();
+			let length = wcrtomb(buf.as_mut_ptr(), wc as libc::wchar_t, &mut state);
+			(length != usize::MAX).then_some(length)
+		};
+		matches!((encoded(wc), encoded(upper)), (Some(own), Some(folded)) if folded > own)
+	}
+}
+
+/// The characters of a line in a multibyte locale that is not UTF-8, read as
+/// GNU grep reads them: from the start of the line a character at a time with
+/// `mbrtowc`, a word character being `_` or what `iswalnum` holds, and a byte
+/// that begins no character (an encoding error) a character of its own and no
+/// word character. The locale is a copy of the one [`ByteLocale`] asked.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) struct MultibyteWords {
+	handle: libc::locale_t,
+	/// Whether the line can be read from the character after a byte below
+	/// [`SYNC_BELOW`], as it is from its start ([`small_bytes_are_characters`]).
+	sync:   bool,
+}
+
+// SAFETY: a locale object is not written once made, and `uselocale` only
+// points the calling thread at it, so threads may share one.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe impl Send for MultibyteWords {}
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe impl Sync for MultibyteWords {}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl MultibyteWords {
+	/// The nearest position at or before `from` where a character starts
+	/// whatever the line holds before it: the character after a byte below
+	/// [`SYNC_BELOW`], else the start of the line.
+	fn start_before(&self, line: &[u8], from: usize) -> usize {
+		let mut at = from.min(line.len());
+		if self.sync {
+			while at > 0 && line[at - 1] >= SYNC_BELOW {
+				at -= 1;
+			}
+			at
+		} else {
+			0
+		}
+	}
+
+	/// Whether `line` holds a letter whose upper case takes more bytes than it
+	/// does (`case_fold_lengthens`, for a text).
+	pub(crate) fn holds_longer_letter(&self, line: &[u8]) -> bool {
+		if line.is_ascii() {
+			return false;
+		}
+		// SAFETY: `read` bytes at `rest` are readable; the all-zero `mbstate_t`
+		// is the initial conversion state; `uselocale` sets this thread's locale
+		// alone, and the previous one is put back before returning.
+		unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				return false;
+			}
+			let mut at = 0;
+			let mut found = false;
+			while at < line.len() {
+				let rest = &line[at..];
+				if rest[0] < 0x80 {
+					at += 1;
+					continue;
+				}
+				let mut state: libc::mbstate_t = std::mem::zeroed();
+				let mut wc: libc::wchar_t = 0;
+				let read = mbrtowc(&mut wc, rest.as_ptr().cast(), rest.len().min(MB_LEN_MAX), &mut state);
+				if read == 0 || read >= usize::MAX - 1 {
+					at += 1;
+					continue;
+				}
+				at += read;
+				if u32::try_from(wc).is_ok_and(|wc| upper_is_longer(self.handle, wc)) {
+					found = true;
+					break;
+				}
+			}
+			libc::uselocale(previous);
+			found
+		}
+	}
+
+	/// Reads into `classes` the characters of `line` that start before
+	/// `limit`, from where it stopped. `classes` is left inactive where the
+	/// thread cannot be pointed at the locale.
+	fn read(&self, classes: &mut WordClasses, line: &[u8], limit: usize) {
+		let limit = limit.min(line.len());
+		// SAFETY: `read` bytes at `rest` are readable; the all-zero
+		// `mbstate_t` is the initial conversion state; `uselocale` sets this
+		// thread's locale alone, and the previous one is put back before
+		// returning, with no await in between.
+		unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				classes.active = false;
+				return;
+			}
+			while classes.next < limit {
+				let at = classes.next;
+				let byte = line[at];
+				// A byte below 0x80 that starts a character is that ASCII
+				// character in every locale of this kind.
+				let (length, word) = if byte < 0x80 {
+					(1, byte == b'_' || byte.is_ascii_alphanumeric())
+				} else {
+					let rest = &line[at..];
+					let mut state: libc::mbstate_t = std::mem::zeroed();
+					let mut wc: libc::wchar_t = 0;
+					let read =
+						mbrtowc(&mut wc, rest.as_ptr().cast(), rest.len().min(MB_LEN_MAX), &mut state);
+					// 0 is the NUL character, which a byte above 0x7F is not; the
+					// largest two values are `(size_t) -1` (an encoding error)
+					// and `(size_t) -2` (a character the line ends in).
+					if read == 0 || read >= usize::MAX - 1 {
+						(1, false)
+					} else {
+						(read, u32::try_from(wc).is_ok_and(|wc| iswalnum_l(wc, self.handle) != 0))
+					}
+				};
+				let end = at + length;
+				if classes.bits.len() <= end - classes.base {
+					classes.bits.resize(end - classes.base + 1, 0);
+				}
+				classes.bits[at - classes.base] |= BOUNDARY | if word { WORD_AFTER } else { 0 };
+				classes.bits[end - classes.base] |= BOUNDARY | if word { WORD_BEFORE } else { 0 };
+				classes.next = end;
+			}
+			libc::uselocale(previous);
+		}
+	}
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for MultibyteWords {
+	fn drop(&mut self) {
+		// SAFETY: `handle` is the copy `multibyte_words` made, freed once.
+		unsafe { libc::freelocale(self.handle) };
+	}
+}
+
+/// Elsewhere GNU grep's C library is not the one asked: no characters read.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) struct MultibyteWords;
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+impl MultibyteWords {
+	fn start_before(&self, _line: &[u8], _from: usize) -> usize {
+		0
+	}
+
+	fn read(&self, classes: &mut WordClasses, _line: &[u8], _limit: usize) {
+		classes.active = false;
+	}
+}
+
 /// Elsewhere GNU grep's C library is not the one asked: no byte locale.
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 impl ByteLocale {
@@ -481,6 +954,26 @@ impl ByteLocale {
 
 	pub(crate) fn refuses_range(&self, _pattern: &[u8], _extended: bool, _ignore_case: bool) -> bool {
 		false
+	}
+
+	pub(crate) fn is_multibyte(&self) -> bool {
+		false
+	}
+
+	pub(crate) fn case_fold_lengthens(&self, _patterns: &[Vec<u8>]) -> bool {
+		false
+	}
+
+	pub(crate) fn case_table_lengthens(&self) -> bool {
+		false
+	}
+
+	pub(crate) fn pattern_reads_by_byte(&self, _patterns: &[Vec<u8>]) -> bool {
+		false
+	}
+
+	pub(crate) fn multibyte_words(&self) -> Option<MultibyteWords> {
+		None
 	}
 }
 
