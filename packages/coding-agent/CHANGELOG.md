@@ -25,6 +25,7 @@
 
 ### Changed
 
+- A parked task subagent writes the inputs it is revived from to its own transcript when it parks and reads them back when it is revived, so it keeps less in memory while parked; when its transcript holds none (a park that could not write them), it is revived the way a subagent restored from disk is
 - **Sessions:** A resumed session keeps whole in memory only the entries from its latest compaction's cut on. The bodies of older entries go to a private temporary file under the OS temp directory and are read back when something asks for them, so a long session takes far less memory. Where that file cannot be made (Windows, a read-only temp directory), they stay in memory compressed.
 - **Sessions:** Hindsight auto-retain, the pending-tool-call warning on resume, the exit record and the retry checks of an idle session read only the turns since the latest compaction instead of the whole history.
 - **Sessions:** Recovered retries, compaction stamps and elide passes append a small record instead of rewriting the whole session file, so they stay fast on long sessions; when an entry they change has a line of 4 MiB or more, the file is still rewritten, so a collab guest can fetch that entry. The session picker's preview can still show a prompt's original text when the record lies between the file's head and tail windows ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
@@ -41,6 +42,13 @@
 
 ### Fixed
 
+- Parked task subagents keep only plain data for their revival, so a session that runs many subagents no longer grows with each one; a revived subagent reads the peer list its prompt showed back from its transcript and takes its settings from its parent as they are now, plus the settings it changed itself
+- A subagent whose worker thread dies is revived on its own transcript again: a revive asked for the moment that agent turns parked (an IRC message to it, a `task` follow-up) now waits for the dead thread to stop, instead of moving the revived agent to a new transcript
+- A finished background `task` call no longer keeps every subagent's recent output and tool calls in memory for the rest of the session
+- A session that runs many subagents with IRC on no longer keeps IRC state in memory for each subagent once it is parked, killed or released
+- A subagent's pending `irc wait` ends once the subagent is parked, killed or released instead of waiting forever, and a message delivered to it while that happens is no longer kept buffered
+- Parked task subagents no longer keep settings listeners in memory, and the subagent worker booted ahead of a `task` call counts only the current answer's task calls
+- Memory no longer grows each time a subagent worker thread stops after parsing YAML, TOML, JSONC, JSON5 or XML, unless that worker had to parse on its own thread (for example a TOML date, or a main thread busy for over a second)
 - With TTSR rules loaded (the built-in defaults load some), a tool call whose arguments nest more than about 40,000 levels deep no longer fails its turn with `Maximum call stack size exceeded` when the rules check its finished arguments or a judged rule asks about the call, and a rule still matches text anywhere in them ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
 - `--mode json` writes an event holding a tool call whose arguments nest more than about 40,000 levels deep instead of failing with `Maximum call stack size exceeded` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
 - In ACP mode, a tool call whose arguments nest tens of thousands of levels deep passes the permission gate and reaches the client, instead of failing with `Maximum call stack size exceeded` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))

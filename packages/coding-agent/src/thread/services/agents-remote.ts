@@ -4,15 +4,27 @@
  *
  * The APIs are synchronous wherever the main classes are, so those calls are
  * `callSync` round trips; async APIs use `call`, and results nobody reads
- * (`setActivity`, `recordReply`, `adopt`) are ordered notifications. Change
- * listeners share one main-side forwarding subscription per proxy, which is
- * dropped once the last local listener unsubscribes; events arrive
- * asynchronously after the main-side change.
+ * (`setActivity`, `recordReply`, `forgetAgent`, `adopt`) are ordered
+ * notifications. Change listeners share one main-side forwarding
+ * subscription per proxy, which is dropped once the last local listener
+ * unsubscribes; events arrive asynchronously after the main-side change.
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentAwaitsApi } from "../../registry/agent-awaits";
-import type { AgentLifecycleApi, PersistedSubagentReviverFactory } from "../../registry/agent-lifecycle";
-import type { AgentRegistryApi, RegistryEvent, RegistryListener } from "../../registry/agent-registry";
+import {
+	type AdoptedReviver,
+	type AdoptOptions,
+	type AgentLifecycleApi,
+	type AgentReviver,
+	type PersistedSubagentReviverFactory,
+	runReviver,
+} from "../../registry/agent-lifecycle";
+import type {
+	AgentRefExpectation,
+	AgentRegistryApi,
+	RegistryEvent,
+	RegistryListener,
+} from "../../registry/agent-registry";
 import type { IrcBusApi } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { type RemoteObject, remoteClass } from "../rpc";
@@ -119,10 +131,19 @@ export class RemoteAgentRegistry
 	}
 }
 
+/**
+ * `revive` as a function main can call across the link: a plain-data reviver's state holds this
+ * thread's live objects, which cannot be copied, so the worker keeps it behind a function. Built
+ * here, handed nothing else: JSC keeps an enclosing function's `arguments` reachable from its arrow
+ * closures, so one built inside `adopt` would pin all of that call's arguments.
+ */
+function crossThreadReviver(revive: AdoptedReviver): AgentReviver {
+	return typeof revive === "function" ? revive : expected => runReviver(revive, expected);
+}
+
 /** Worker proxy of main's {@link AgentLifecycleApi}; the reviver factory and teardown are main-only. */
 export class RemoteAgentLifecycle
 	extends remoteClass<AgentLifecycleProtocol>()({
-		adopt: "notify",
 		has: "callSync",
 		reclaimDeadCorpse: "call",
 		isParking: "callSync",
@@ -141,6 +162,12 @@ export class RemoteAgentLifecycle
 
 	setPersistedSubagentReviverFactory(_factory: PersistedSubagentReviverFactory, _idleTtlMs: () => number): void {
 		throw new Error("The persisted subagent reviver factory is owned by the main thread");
+	}
+
+	/** A reviver stays on this thread with the session it rebuilds; main holds a proxy of it. */
+	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void {
+		const revive = opts.revive && crossThreadReviver(opts.revive);
+		this.#remote.notify("adopt", id, revive === opts.revive ? opts : { ...opts, revive }, expected);
 	}
 
 	/** Identity across the link: only main's registry (this worker's proxy of it) is managed. */
@@ -165,5 +192,7 @@ export class RemoteIrcBus
 		park: "callSync",
 		unreadCount: "callSync",
 		recordReply: "notify",
+		forgetAgent: "notify",
+		holdSentMarks: "callSync",
 	})
 	implements IrcBusApi {}
