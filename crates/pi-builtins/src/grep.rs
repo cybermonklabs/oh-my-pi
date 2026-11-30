@@ -56,6 +56,7 @@ use regex_syntax::{
 };
 use crate::bre;
 use crate::host::{AsyncUtility, Host, StdoutFile};
+use crate::locale::WordClasses;
 use crate::stdio;
 
 /// Exit status of a `grep` or `rg` run: 0 when a line was selected, 1 when
@@ -935,6 +936,14 @@ struct PatternReading {
 	refused:     std::cell::Cell<bool>,
 	/// The byte that ends a line: the newline, or the NUL under `-z`.
 	terminator:  u8,
+	/// Whether the word edges keep the byte reading of a multibyte locale
+	/// where `-i` reads a pattern's letter whose upper case takes more bytes
+	/// ([`crate::locale::ByteLocale::case_fold_lengthens`]).
+	byte_words:  bool,
+	/// Whether the word edges keep the byte reading of a multibyte locale
+	/// where a pattern holds a bracket expression or a repetition after a
+	/// multibyte character ([`crate::locale::ByteLocale::pattern_reads_by_byte`]).
+	byte_edges:  bool,
 }
 
 impl PatternReading {
@@ -962,6 +971,10 @@ impl PatternReading {
 		} else {
 			None
 		};
+		let byte_words = ignore_case
+			&& matches!(&bytes, Some(ByteReading::Locale(locale)) if locale.case_fold_lengthens(patterns));
+		let byte_edges =
+			matches!(&bytes, Some(ByteReading::Locale(locale)) if locale.pattern_reads_by_byte(patterns));
 		Self {
 			utf8,
 			stand_ins,
@@ -971,6 +984,8 @@ impl PatternReading {
 			bytes,
 			refused: false.into(),
 			terminator: b'\n',
+			byte_words,
+			byte_edges,
 		}
 	}
 
@@ -2028,6 +2043,16 @@ struct RustMatcher {
 	/// word edges the locale's C library gives, read by `regex` and by
 	/// `Edges::line` ([`Edges`]).
 	edges:      Option<Edges>,
+	/// Under `-i` with a word check in a multibyte locale: S's matcher, which
+	/// reads the lines that hold a letter whose upper case takes more bytes
+	/// than it does ([`crate::legacy`]).
+	legacy:     Option<Arc<LegacyLines>>,
+}
+
+/// S's matcher and the reading that tells which lines it reads.
+struct LegacyLines {
+	matcher: RegexMatcher,
+	letters: crate::locale::MultibyteWords,
 }
 
 /// The word edges of `-w` in a byte locale where the patterns hold no word
@@ -2248,9 +2273,21 @@ impl RustMatcher {
 	/// The `regex` crate's matcher where it reads every line, so that the
 	/// searcher may hand it many lines at a time.
 	fn regex_alone(&self) -> Option<&RegexMatcher> {
-		self.regex
+		self.regex.as_ref().filter(|_| {
+			self.words.is_none()
+				&& self.edges.is_none()
+				&& self.backrefs.is_none()
+				&& self.legacy.is_none()
+		})
+	}
+
+	/// S's matcher, where `haystack` is a line that holds a letter whose upper
+	/// case takes more bytes than it does.
+	fn legacy_for(&self, haystack: &[u8]) -> Option<&RegexMatcher> {
+		self.legacy
 			.as_ref()
-			.filter(|_| self.words.is_none() && self.edges.is_none() && self.backrefs.is_none())
+			.filter(|legacy| legacy.letters.holds_longer_letter(haystack))
+			.map(|legacy| &legacy.matcher)
 	}
 
 	/// The leftmost match at or after `at`: of the patterns that hold no
@@ -2305,6 +2342,9 @@ impl Matcher for RustMatcher {
 		haystack: &[u8],
 		at: usize,
 	) -> Result<Option<grep_matcher::Match>, BackrefLimit> {
+		if let Some(regex) = self.legacy_for(haystack) {
+			return Ok(regex.find_at(haystack, at).ok().flatten());
+		}
 		self.find_checked(self.words_for(haystack), haystack, at, &mut false)
 	}
 
@@ -2324,6 +2364,9 @@ impl Matcher for RustMatcher {
 			} else {
 				self.find_at(haystack, at)?.map(|found| found.end())
 			});
+		}
+		if let Some(regex) = self.legacy_for(haystack) {
+			return Ok(regex.shortest_match_at(haystack, at).ok().flatten());
 		}
 		let found = match (self.words_for(haystack), &self.regex) {
 			(Some(words), _) => words.match_end(haystack, at),
@@ -2348,6 +2391,9 @@ impl Matcher for RustMatcher {
 	where
 		F: FnMut(grep_matcher::Match) -> Result<bool, E>,
 	{
+		if let Some(regex) = self.legacy_for(haystack) {
+			return Ok(regex.try_find_iter_at(haystack, at, matched)?);
+		}
 		let words = self.words_for(haystack);
 		if let (None, Some(regex), None, None, None) =
 			(words, &self.regex, &self.backrefs, &self.longest, &self.edges)
@@ -2392,7 +2438,7 @@ impl Matcher for RustMatcher {
 	}
 
 	fn line_terminator(&self) -> Option<LineTerminator> {
-		if self.words.is_some() && self.edges.is_none() {
+		if (self.words.is_some() && self.edges.is_none()) || self.legacy.is_some() {
 			return None;
 		}
 		if self.backrefs.is_none() {
@@ -2500,6 +2546,9 @@ struct ByteWords {
 	prefilter:  Option<Prefilter>,
 	/// In a byte locale, whether each byte is a word character.
 	bytes:      Option<Box<[bool; 256]>>,
+	/// In a multibyte locale that is not UTF-8, the reading of a line's
+	/// characters, which the word edges are read by ([`crate::locale::MultibyteWords`]).
+	multibyte:  Option<Arc<crate::locale::MultibyteWords>>,
 	/// The thread lists and stack of a search, kept for the next one.
 	scratch:    Arc<Pool<Scratch, ScratchFn>>,
 }
@@ -2562,7 +2611,21 @@ impl ByteWords {
 			prefilter,
 			scratch: Arc::new(Pool::new(scratch)),
 			bytes: bytes.map(|bytes| Box::new(*bytes)),
+			multibyte: None,
 		})
+	}
+
+	/// The reading of a multibyte locale's characters, where `locale` is one
+	/// and the patterns hold an assertion that reads a word edge; no other
+	/// search asks for the characters.
+	fn with_multibyte(mut self, locale: &crate::locale::ByteLocale) -> Self {
+		let reads_edges = self
+			.nfa
+			.states()
+			.iter()
+			.any(|state| matches!(state, State::Look { look, .. } if is_word_look(*look)));
+		self.multibyte = reads_edges.then(|| locale.multibyte_words()).flatten().map(Arc::new);
+		self
 	}
 
 	/// The leftmost match at or after `at`, extended to the longest that
@@ -2599,7 +2662,12 @@ impl ByteWords {
 		{
 			return None;
 		}
-		let Scratch { current, next, stack } = scratch;
+		let Scratch { current, next, stack, classes } = scratch;
+		// A multibyte locale's characters, read as far as the search goes.
+		let multibyte = self.multibyte.as_deref();
+		if let Some(words) = multibyte {
+			classes.begin(words, haystack, at);
+		}
 		current.clear();
 		next.clear();
 		let mut found = None;
@@ -2621,10 +2689,13 @@ impl ByteWords {
 					None => break,
 				}
 			}
+			if let Some(words) = multibyte {
+				classes.ensure(words, haystack, position);
+			}
 			if position == at || (unanchored && found.is_none()) {
 				if self.bytes.is_some() || !splits_char(haystack, position) {
 					let start = self.nfa.start_anchored();
-					self.follow(current, stack, start, haystack, position, position);
+					self.follow(current, stack, start, haystack, position, position, classes);
 				}
 			} else if current.order.is_empty() {
 				break;
@@ -2649,7 +2720,7 @@ impl ByteWords {
 					_ => None,
 				};
 				if let Some(target) = target {
-					self.follow(next, stack, target, haystack, position + 1, start);
+					self.follow(next, stack, target, haystack, position + 1, start, classes);
 				}
 			}
 			std::mem::swap(current, next);
@@ -2661,7 +2732,9 @@ impl ByteWords {
 
 	/// Adds to `threads` the states that `from` reaches at `at` without
 	/// reading a byte, in priority order, for a match that started at `start`.
-	/// `stack` is empty before and after.
+	/// `stack` is empty before and after. `classes` is the reading of a
+	/// multibyte locale's characters, where the locale is one.
+	#[allow(clippy::too_many_arguments)]
 	fn follow(
 		&self,
 		threads: &mut Threads,
@@ -2670,6 +2743,7 @@ impl ByteWords {
 		haystack: &[u8],
 		at: usize,
 		start: usize,
+		classes: &WordClasses,
 	) {
 		stack.push(from);
 		while let Some(state) = stack.pop() {
@@ -2679,6 +2753,9 @@ impl ByteWords {
 			match self.nfa.state(state) {
 				State::Look { look, next } => {
 					let holds = match &self.bytes {
+						Some(_) if classes.is_active() && classes.is_boundary(at) => {
+							multibyte_look_holds(classes, &self.looks, *look, haystack, at)
+						},
 						Some(bytes) => byte_look_holds(bytes, &self.looks, *look, haystack, at),
 						None => gnu_look_holds(&self.looks, *look, haystack, at),
 					};
@@ -2746,6 +2823,52 @@ fn byte_look_holds(
 	}
 }
 
+/// Whether `look` reads a word edge.
+fn is_word_look(look: Look) -> bool {
+	matches!(
+		look,
+		Look::WordAscii
+			| Look::WordUnicode
+			| Look::WordAsciiNegate
+			| Look::WordUnicodeNegate
+			| Look::WordStartAscii
+			| Look::WordStartUnicode
+			| Look::WordEndAscii
+			| Look::WordEndUnicode
+			| Look::WordStartHalfAscii
+			| Look::WordStartHalfUnicode
+			| Look::WordEndHalfAscii
+			| Look::WordEndHalfUnicode
+	)
+}
+
+/// Whether `look` holds at `at`, a position between two characters of a
+/// multibyte locale that is not UTF-8, its word edges read with the
+/// characters (`classes`): GNU grep reads the character that ends at `at` and
+/// the one that starts there. `looks` reads the others. A position inside a
+/// character, which only a match of `.` or a bracket that takes a byte of one
+/// ends or starts at, is read by the locale's table of bytes, as before.
+fn multibyte_look_holds(
+	classes: &WordClasses,
+	looks: &LookMatcher,
+	look: Look,
+	haystack: &[u8],
+	at: usize,
+) -> bool {
+	if !is_word_look(look) {
+		return looks.matches(look, haystack, at);
+	}
+	let (before, after) = classes.word_edges(at);
+	match look {
+		Look::WordAscii | Look::WordUnicode => before != after,
+		Look::WordAsciiNegate | Look::WordUnicodeNegate => before == after,
+		Look::WordStartAscii | Look::WordStartUnicode => !before && after,
+		Look::WordEndAscii | Look::WordEndUnicode => before && !after,
+		Look::WordStartHalfAscii | Look::WordStartHalfUnicode => !before,
+		_ => !after,
+	}
+}
+
 /// Whether `found`, a match in `haystack`, has no word character of `word`
 /// beside it: the edges of `-w`.
 fn is_word_in(word: &[bool; 256], haystack: &[u8], found: grep_matcher::Match) -> bool {
@@ -2783,11 +2906,18 @@ struct Scratch {
 	current: Threads,
 	next:    Threads,
 	stack:   Vec<StateID>,
+	/// The characters of the line a multibyte locale's search reads.
+	classes: WordClasses,
 }
 
 impl Scratch {
 	fn new(states: usize) -> Self {
-		Self { current: Threads::new(states), next: Threads::new(states), stack: Vec::new() }
+		Self {
+			current: Threads::new(states),
+			next:    Threads::new(states),
+			stack:   Vec::new(),
+			classes: WordClasses::default(),
+		}
 	}
 }
 
@@ -3433,6 +3563,9 @@ fn rust_matcher<P: AsRef<str>>(
 	let words = match &reading.bytes {
 		Some(ByteReading::Locale(locale)) => {
 			ByteWords::new(compiled, cli.word, cli.line_regexp, Some(&locale.word))
+				.map(|words| {
+					if reading.byte_words || reading.byte_edges { words } else { words.with_multibyte(locale) }
+				})
 		},
 		_ => reading
 			.utf8
@@ -3451,13 +3584,14 @@ fn rust_matcher<P: AsRef<str>>(
 				&& cli.word
 				&& !cli.line_regexp
 				&& !compiled.iter().any(|pattern| holds_word_assertion(pattern.as_ref()))
+				&& !locale.is_multibyte()
 				&& holds_ascii_words(&locale.word) =>
 		{
 			Edges::new(compiled, &locale.word, cli.null_data)
 		},
 		_ => None,
 	};
-	GrepMatcher::Rust(RustMatcher { regex, words, backrefs, longest: None, terminator, edges })
+	GrepMatcher::Rust(RustMatcher { regex, words, backrefs, longest: None, terminator, edges, legacy: None })
 }
 
 /// The patterns of `translated`, in the `regex` crate's syntax, that hold no
@@ -3560,6 +3694,44 @@ fn build_matcher(
 	ignore_case: bool,
 	prints_matches: bool,
 ) -> Result<(GrepMatcher, Option<meta::Regex>), String> {
+	let (mut matcher, longest) = build_matcher_inner(host, patterns, cli, mode, ignore_case, prints_matches)?;
+	// Under `-i` with a word check in a locale whose case table has such a
+	// letter, a line that holds one is read by S's matcher, whatever the
+	// pattern holds; a pattern that holds one has every line read by it
+	// ([`crate::legacy`]).
+	if ignore_case
+		&& cli.word
+		&& !cli.line_regexp
+		&& matches!(mode, MatchMode::Extended | MatchMode::Fixed)
+		&& !crate::locale::ctype_is_utf8(host)
+		&& let GrepMatcher::Rust(rust) = &mut matcher
+		&& rust.words.is_some()
+		&& let Some(locale) = crate::locale::ByteLocale::ask(host)
+		&& locale.is_multibyte()
+		&& locale.case_table_lengthens()
+		&& let Some(letters) = locale.multibyte_words()
+	{
+		let matcher = crate::legacy::matcher(
+			patterns,
+			mode == MatchMode::Fixed,
+			ignore_case,
+			false,
+			true,
+			cli.null_data,
+		)?;
+		rust.legacy = Some(Arc::new(LegacyLines { matcher, letters }));
+	}
+	Ok((matcher, longest))
+}
+
+fn build_matcher_inner(
+	host: &Host,
+	patterns: &[Vec<u8>],
+	cli: &GrepArgs,
+	mode: MatchMode,
+	ignore_case: bool,
+	prints_matches: bool,
+) -> Result<(GrepMatcher, Option<meta::Regex>), String> {
 	let utf8 = crate::locale::ctype_is_utf8(host);
 	if mode == MatchMode::Perl {
 		// Without UTF PCRE2 reads each byte as a character; with UTF it
@@ -3629,6 +3801,37 @@ fn build_matcher(
 		bytes,
 	)
 	.with_terminator(if cli.null_data { b'\0' } else { b'\n' });
+	// Under `-i` with a word check, a pattern that holds a letter whose upper
+	// case takes more bytes than it does takes S's own matcher, which answers
+	// as S does ([`crate::legacy`]).
+	if reading.byte_words
+		&& ignore_case
+		&& cli.word
+		&& !cli.line_regexp
+		&& matches!(mode, MatchMode::Extended | MatchMode::Fixed)
+	{
+		let matcher = crate::legacy::matcher(
+			patterns,
+			mode == MatchMode::Fixed,
+			ignore_case,
+			cli.line_regexp,
+			cli.word,
+			cli.null_data,
+		)?;
+		let terminator = reading.terminator;
+		return Ok((
+			GrepMatcher::Rust(RustMatcher {
+				regex: Some(matcher),
+				words: None,
+				backrefs: None,
+				longest: None,
+				terminator,
+				edges: None,
+				legacy: None,
+			}),
+			None,
+		));
+	}
 	let texts: Vec<String> = patterns.iter().map(|pattern| reading.text(pattern)).collect();
 	// In a UTF-8 locale that collates (not C.UTF-8, whose order is by code
 	// point) GNU grep gives a bracket expression with a range to the C
@@ -10134,6 +10337,342 @@ mod tests {
 				"LC_ALL={locale} grep {shown:?} on {line}: {err}"
 			);
 		}
+	}
+
+	/// In a multibyte locale that is not UTF-8, `-w` reads the characters beside
+	/// a word through the C library, as GNU grep 3.11 does: a character that
+	/// holds `iswalnum` (a letter or digit of the locale, two or more bytes
+	/// long or the one byte of a half-width kana) is a word character, so
+	/// `printf '\xa4\xa2fox\n' | grep -w fox` in ja_JP.EUC-JP finds no word,
+	/// and a character that holds none (an ideographic space, a comma) leaves
+	/// the word. The characters are read from the start of the line, so a trail
+	/// byte in ASCII's range (the `@` of Big5's `\xa4\x40`, Shift JIS's
+	/// `\x83\x41`) ends no character early. Each of `-w`, `-ow`, `-iw` and `-zw`
+	/// is read that way. Regressed: the edges were read byte by byte, each byte
+	/// of a character taking the word class the locale gives a byte alone
+	/// (none, but for the half-width kana), so `grep -w fox` selected
+	/// `\xa4\xa2fox`, `-ow` printed its `fox`, and the same held beside every
+	/// letter of ko_KR.EUC-KR, zh_CN.GB18030, zh_TW.BIG5 and ja_JP.SJIS. Each
+	/// row is the answer of GNU grep 3.11 in the locale, which runs where the
+	/// system loads it, and a test host takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_multibyte_locale_reads_the_characters_beside_a_word_as_gnu_does() {
+		type Characters = &'static [&'static [u8]];
+		let locales: [(&str, Characters, Characters); 5] = [
+			(
+				"ja_JP.EUC-JP",
+				&[b"\xa4\xa2", b"\xb0\xa1", b"\xa3\xc1", b"\x8e\xb1", b"\x8f\xb0\xa1"],
+				&[b"\xa1\xa1", b"\xa1\xa2"],
+			),
+			(
+				"zh_CN.GB18030",
+				&[b"\xb0\xa1", b"\x81\x40", b"\xa8\xa6", b"\x81\x33\xea\x35", b"\x90\x30\x81\x30"],
+				&[b"\xa1\xa1", b"\xa1\xa2"],
+			),
+			("ko_KR.EUC-KR", &[b"\xb0\xa1", b"\xa3\xc1"], &[b"\xa1\xa1", b"\xa1\xa2"]),
+			("zh_TW.BIG5", &[b"\xa4\x40", b"\xb0\xda", b"\xa2\xcf"], &[b"\xa1\x40", b"\xa1\x42"]),
+			("ja_JP.SJIS", &[b"\x82\xa0", b"\xb1", b"\x83\x41", b"\x88\xea"], &[b"\x81\x40", b"\x81\x41"]),
+		];
+		// Each form, with the words `fox` that no letter beside them spoils when
+		// the character is a letter, and when it is not.
+		let forms: [(&[u8], usize, usize); 7] = [
+			(b"{c}fox", 0, 1),
+			(b"fox{c}", 0, 1),
+			(b"{c}fox{c}", 0, 1),
+			(b"a {c}fox{c} b", 0, 1),
+			(b"{c}fox fox", 1, 2),
+			(b"fox{c} fox{c}", 0, 2),
+			(b"{c}{c}{c}fox{c}{c}{c} fox", 1, 2),
+		];
+		let locpath = std::env::var("LOCPATH").ok();
+		let mut differ = Vec::new();
+		let mut rows = 0;
+		for (locale, letters, others) in locales {
+			let mut vars = vec![("LC_ALL", locale)];
+			if let Some(locpath) = &locpath {
+				vars.push(("LOCPATH", locpath.as_str()));
+			}
+			let (mut probe, _) = Host::for_test_async("grep", "", "/");
+			for (key, value) in &vars {
+				probe.set_test_var(key, value);
+			}
+			if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (characters, letter) in [(letters, true), (others, false)] {
+				for character in characters {
+					for (form, spoiled, free) in forms {
+						let mut text = Vec::new();
+						let mut rest = form;
+						while let Some(at) = rest.windows(3).position(|window| window == b"{c}") {
+							text.extend_from_slice(&rest[..at]);
+							text.extend_from_slice(character);
+							rest = &rest[at + 3..];
+						}
+						text.extend_from_slice(rest);
+						let words = if letter { spoiled } else { free };
+						for flags in ["-w", "-ow", "-iw", "-zw"] {
+							let terminator = if flags == "-zw" { b'\0' } else { b'\n' };
+							let stdin = [&text[..], &[terminator]].concat();
+							let expected = match (words, flags) {
+								(0, _) => (1, Vec::new()),
+								(_, "-ow") => (0, b"fox\n".repeat(words)),
+								_ => (0, stdin.clone()),
+							};
+							let argv = [OsStr::new("grep"), OsStr::new(flags), OsStr::new("fox")];
+							let (code, out, _) =
+								crate::host::run_extra_bytes(&argv, &stdin, Path::new("/"), &vars).await;
+							rows += 1;
+							if (code, &out) != (expected.0, &expected.1) {
+								differ.push(format!(
+									"{locale} grep {flags} fox on {}: expected {:?}, got {:?}",
+									stdin.escape_ascii(),
+									(expected.0, expected.1.escape_ascii().to_string()),
+									(code, out.escape_ascii().to_string()),
+								));
+							}
+						}
+					}
+				}
+			}
+		}
+		assert!(differ.is_empty(), "{} of {rows} differ:\n{}", differ.len(), differ.join("\n"));
+	}
+
+	/// Under `-i` with a word check, a pattern that holds a letter whose upper
+	/// case takes more bytes than it does, or a line that holds one, is read by
+	/// S's matcher ([`crate::legacy`]): GNU grep's answer there is glibc's own
+	/// case fold of the text, which no rule per character reproduces, so the
+	/// chain answers as S does. In zh_CN.GB18030 `à` takes two bytes and `À`
+	/// four. Each row is S's answer: `printf '\xa8\xa4\n' | grep -iwE "$(printf
+	/// '\xa8\xa4')"` finds no word where GNU grep 3.11 finds none either and the
+	/// byte reading finds one. Regressed: tip12's byte reading answered
+	/// differently on 616 word shapes of the 7,680 rows of the 32 letters
+	/// `\xa8\xa1` to `\xa8\xc0`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_word_check_under_i_answers_as_s_where_the_case_fold_lengthens() {
+		use std::os::unix::ffi::OsStrExt as _;
+		let locale = "zh_CN.GB18030";
+		let locpath = std::env::var("LOCPATH").ok();
+		let mut vars = vec![("LC_ALL", locale)];
+		if let Some(locpath) = &locpath {
+			vars.push(("LOCPATH", locpath.as_str()));
+		}
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		for (key, value) in &vars {
+			probe.set_test_var(key, value);
+		}
+		if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set) {
+			eprintln!("skipping: the {locale} locale is not installed");
+			return;
+		}
+		let rows: &[(&[u8], &[u8], i32, &[u8])] = &[
+			(b"\xa8\xa4", b"\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4", b"\x20\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4", b"\xa8\xa4\x20\x0a", 1, b""),
+			(b"\x78\xa8\xa4", b"\xa8\xa4\x0a", 1, b""),
+			(b"\x78\xa8\xa4", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x78", b"\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x78", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\xa8\xa4\xa8\xa4", b"\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\xa8\xa4", b"\xa8\xa4\xa8\xa4\x0a", 1, b""),
+			(b"\x2e", b"\xa8\xa4\x0a", 1, b""),
+			(b"\x2e", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\x2e", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\x2e", b"\x20\xa8\xa4\x20\x0a", 0, b"\x20\xa8\xa4\x20\x0a"),
+			(b"\x2e\xa8\xa4", b"\xa8\xa4\x0a", 1, b""),
+			(b"\x2e\xa8\xa4", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\x2e\xa8\xa4", b"\x20\xa8\xa4\x0a", 1, b""),
+			(b"\x2e\xa8\xa4", b"\x20\xa8\xa4\x20\x0a", 1, b""),
+			(b"\xa8\xa4\x2e", b"\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x2e", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\xa8\xa4\x2e", b"\xa8\xa4\x20\x0a", 1, b""),
+			(b"\xa8\xa4\x2e", b"\x20\xa8\xa4\x20\x0a", 1, b""),
+			(b"\x78", b"\xa8\xa4\x0a", 1, b""),
+			(b"\x78", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\x78", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\x5b\xa8\xa4\x5d", b"\xa8\xa4\x0a", 1, b""),
+			(b"\x5b\xa8\xa4\x5d", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\x5b\xa8\xa4\x5d", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\xa8\xa4\x7c\x78", b"\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x7c\x78", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x7c\x78", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\xa8\xa4\x7c\x78", b"\x78\x20\xa8\xa4\x20\x79\x0a", 0, b"\x78\x20\xa8\xa4\x20\x79\x0a"),
+			(b"\xa8\xa4\x2a", b"\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x2a", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x2a", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\xa8\xa4\x2a", b"\x20\xa8\xa4\x0a", 1, b""),
+			(b"\x78\xa8\xa4\x78", b"\xa8\xa4\x0a", 1, b""),
+			(b"\x78\xa8\xa6", b"\x78\xa8\xa6\x0a", 1, b""),
+			(b"\xa8\xa6\x78", b"\xa8\xa6\x78\x0a", 1, b""),
+			(b"\xa8\xa6\xa8\xa6", b"\xa8\xa6\xa8\xa6\x0a", 1, b""),
+			(b"\x78", b"\x78\xa8\xa6\x0a", 1, b""),
+		];
+		let mut differ = Vec::new();
+		for (pattern, stdin, code, out) in rows {
+			let argv = [OsStr::new("grep"), OsStr::new("-iwE"), OsStr::from_bytes(pattern)];
+			let (got_code, got_out, _) =
+				crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+			if (got_code, &got_out[..]) != (*code, *out) {
+				differ.push(format!(
+					"grep -iwE {} on {}: expected {:?}, got {:?}",
+					pattern.escape_ascii(),
+					stdin.escape_ascii(),
+					(code, out.escape_ascii().to_string()),
+					(got_code, got_out.escape_ascii().to_string()),
+				));
+			}
+		}
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// The case table says which letters take more bytes in their upper case:
+	/// `mbrtowc` reads each character of a locale, `towupper` gives its upper
+	/// case and `wcrtomb` the bytes it takes ([`crate::locale::ByteLocale::case_fold_lengthens`]).
+	/// Of every two-byte code of ja_JP.EUC-JP, zh_CN.GB18030, ko_KR.EUC-KR,
+	/// zh_TW.BIG5 and ja_JP.SJIS, and the three-byte codes of ja_JP.EUC-JP, the
+	/// property holds for letters of GB18030 alone, `\xa8\xa1` to `\xa8\xc0`,
+	/// and for none of the other four locales.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_case_table_gives_the_letters_whose_upper_case_takes_more_bytes() {
+		let locpath = std::env::var("LOCPATH").ok();
+		let mut found: Vec<(&str, Vec<Vec<u8>>)> = Vec::new();
+		for locale in ["ja_JP.EUC-JP", "zh_CN.GB18030", "ko_KR.EUC-KR", "zh_TW.BIG5", "ja_JP.SJIS"] {
+			let mut vars = vec![("LC_ALL", locale)];
+			if let Some(locpath) = &locpath {
+				vars.push(("LOCPATH", locpath.as_str()));
+			}
+			let (mut probe, _) = Host::for_test_async("grep", "", "/");
+			for (key, value) in &vars {
+				probe.set_test_var(key, value);
+			}
+			if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				return;
+			}
+			let Some(table) = crate::locale::ByteLocale::ask(&probe) else {
+				eprintln!("skipping: the {locale} locale cannot be asked");
+				return;
+			};
+			let mut letters = Vec::new();
+			for lead in 0x81..=0xFEu8 {
+				for trail in 0x30..=0xFEu8 {
+					let code = vec![lead, trail];
+					if table.case_fold_lengthens(&[code.clone()]) {
+						letters.push(code);
+					}
+				}
+				if locale == "ja_JP.EUC-JP" && lead == 0x8F {
+					for second in 0xA1..=0xFEu8 {
+						for third in 0xA1..=0xFEu8 {
+							let code = vec![lead, second, third];
+							if table.case_fold_lengthens(&[code.clone()]) {
+								letters.push(code);
+							}
+						}
+					}
+				}
+			}
+			found.push((locale, letters));
+		}
+		for (locale, letters) in &found {
+			if *locale == "zh_CN.GB18030" {
+				assert!(letters.contains(&vec![0xA8, 0xA4]), "{locale}: `\\xa8\\xa4` is not found");
+				assert!(
+					letters.iter().all(|code| code[0] == 0xA8 && (0xA1..=0xC0).contains(&code[1])),
+					"{locale}: {:?}",
+					letters
+				);
+			} else {
+				assert!(letters.is_empty(), "{locale}: {:?}", letters);
+			}
+		}
+	}
+
+	/// A pattern that holds a bracket expression, or a repetition operator right
+	/// after a character of more than one byte, is read by the byte regex: a
+	/// repetition of the character repeats its last byte, a bracket holds
+	/// bytes. GNU grep reads characters. The word edges of such a pattern keep
+	/// the byte reading of the commit before, which answers as GNU grep on
+	/// these rows (`printf '\xa3D\xa3D\n' | grep -wE "$(printf '\xa3D*')"` in
+	/// zh_TW.BIG5) where the characters' reading, with the byte regex, does
+	/// not. Each row is the answer of GNU grep 3.11, which the byte reading
+	/// gave.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_bracket_or_a_repetition_after_a_multibyte_character_keeps_the_byte_reading() {
+		use std::os::unix::ffi::OsStrExt as _;
+		let locpath = std::env::var("LOCPATH").ok();
+		let rows: &[(&str, &str, &[u8], &[u8], i32, &[u8])] = &[
+			("zh_CN.GB18030", "-wE", b"\xa8\xa4\x2b", b"\xa8\xa4\xa8\xa4\x0a", 0, b"\xa8\xa4\xa8\xa4\x0a"),
+			("zh_CN.GB18030", "-wE", b"\xa8\xa4\x7b\x31\x2c\x32\x7d", b"\xa8\xa4\xa8\xa4\x0a", 0, b"\xa8\xa4\xa8\xa4\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\xb0\xa1\x2b", b"\xb0\xa1\xb0\xa1\x0a", 0, b"\xb0\xa1\xb0\xa1\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\xb0\xa1\x7b\x31\x2c\x32\x7d", b"\xb0\xa1\xb0\xa1\x0a", 0, b"\xb0\xa1\xb0\xa1\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x81\x33\xea\x35\x2a", b"\x81\x33\xea\x35\x81\x33\xea\x35\x0a", 0, b"\x81\x33\xea\x35\x81\x33\xea\x35\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x81\x33\xea\x35\x2a", b"\x81\x33\xea\x35\x81\x33\xea\x35\x0a", 0, b"\x81\x33\xea\x35\x81\x33\xea\x35\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x81\x33\xea\x35\x2a\x81\x33\xea\x35\x2a", b"\x81\x33\xea\x35\x81\x33\xea\x35\x81\x33\xea\x35\x0a", 0, b"\x81\x33\xea\x35\x81\x33\xea\x35\x81\x33\xea\x35\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x81\x33\xea\x35\x2a\x81\x33\xea\x35\x2a", b"\x81\x33\xea\x35\x81\x33\xea\x35\x81\x33\xea\x35\x0a", 0, b"\x81\x33\xea\x35\x81\x33\xea\x35\x81\x33\xea\x35\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\xa4\xa2\x2b", b"\xa4\xa2\xa4\xa2\x0a", 0, b"\xa4\xa2\xa4\xa2\x0a"),
+			("ja_JP.EUC-JP", "-iwE", b"\xa4\xa2\x2b", b"\xa4\xa2\xa4\xa2\x0a", 0, b"\xa4\xa2\xa4\xa2\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\xa4\xa2\x7b\x31\x2c\x32\x7d", b"\xa4\xa2\xa4\xa2\x0a", 0, b"\xa4\xa2\xa4\xa2\x0a"),
+			("ja_JP.EUC-JP", "-iwE", b"\xa4\xa2\x7b\x31\x2c\x32\x7d", b"\xa4\xa2\xa4\xa2\x0a", 0, b"\xa4\xa2\xa4\xa2\x0a"),
+			("zh_TW.BIG5", "-wE", b"\xa3\x44\x2a", b"\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-iwE", b"\xa3\x44\x2a", b"\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-wE", b"\xa3\x44\x2b", b"\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-iwE", b"\xa3\x44\x2b", b"\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-wE", b"\xa3\x44\x7b\x31\x2c\x32\x7d", b"\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-iwE", b"\xa3\x44\x7b\x31\x2c\x32\x7d", b"\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-wE", b"\xa3\x44\x2a\xa3\x44\x2a", b"\xa3\x44\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-iwE", b"\xa3\x44\x2a\xa3\x44\x2a", b"\xa3\x44\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\xa3\x44\x0a"),
+			("ja_JP.SJIS", "-wE", b"\x83\x40\x2b", b"\x83\x40\x83\x40\x0a", 0, b"\x83\x40\x83\x40\x0a"),
+			("ja_JP.SJIS", "-iwE", b"\x83\x40\x2b", b"\x83\x40\x83\x40\x0a", 0, b"\x83\x40\x83\x40\x0a"),
+			("ja_JP.SJIS", "-wE", b"\x83\x40\x7b\x31\x2c\x32\x7d", b"\x83\x40\x83\x40\x0a", 0, b"\x83\x40\x83\x40\x0a"),
+			("ja_JP.SJIS", "-iwE", b"\x83\x40\x7b\x31\x2c\x32\x7d", b"\x83\x40\x83\x40\x0a", 0, b"\x83\x40\x83\x40\x0a"),
+			("ko_KR.EUC-KR", "-wE", b"\xb0\xa1\x2b", b"\xb0\xa1\xb0\xa1\x0a", 0, b"\xb0\xa1\xb0\xa1\x0a"),
+			("ko_KR.EUC-KR", "-iwE", b"\xb0\xa1\x2b", b"\xb0\xa1\xb0\xa1\x0a", 0, b"\xb0\xa1\xb0\xa1\x0a"),
+			("ko_KR.EUC-KR", "-wE", b"\xb0\xa1\x7b\x31\x2c\x32\x7d", b"\xb0\xa1\xb0\xa1\x0a", 0, b"\xb0\xa1\xb0\xa1\x0a"),
+			("ko_KR.EUC-KR", "-iwE", b"\xb0\xa1\x7b\x31\x2c\x32\x7d", b"\xb0\xa1\xb0\xa1\x0a", 0, b"\xb0\xa1\xb0\xa1\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78", 0, b"\xa3\xc1\x66\x6f\x78\x0a"),
+			("zh_CN.GB18030", "-icwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78", 0, b"\x31\x0a"),
+			("zh_CN.GB18030", "-ivwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78", 1, b""),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1", 0, b"\x66\x6f\x78\xa3\xc1\x0a"),
+			("zh_CN.GB18030", "-icwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1", 0, b"\x31\x0a"),
+			("zh_CN.GB18030", "-ivwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1", 1, b""),
+		];
+		let mut differ = Vec::new();
+		for (locale, flags, pattern, stdin, code, out) in rows {
+			let mut vars = vec![("LC_ALL", *locale)];
+			if let Some(locpath) = &locpath {
+				vars.push(("LOCPATH", locpath.as_str()));
+			}
+			let (mut probe, _) = Host::for_test_async("grep", "", "/");
+			for (key, value) in &vars {
+				probe.set_test_var(key, value);
+			}
+			if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			let argv =
+				[OsStr::new("grep"), OsStr::new(flags), OsStr::new("-e"), OsStr::from_bytes(pattern)];
+			let (got_code, got_out, _) =
+				crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+			if (got_code, &got_out[..]) != (*code, *out) {
+				differ.push(format!(
+					"{locale} grep {flags} {} on {}: expected {:?}, got {:?}",
+					pattern.escape_ascii(),
+					stdin.escape_ascii(),
+					(code, out.escape_ascii().to_string()),
+					(got_code, got_out.escape_ascii().to_string()),
+				));
+			}
+		}
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
 	}
 }
 
