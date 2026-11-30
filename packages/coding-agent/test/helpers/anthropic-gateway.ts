@@ -187,6 +187,42 @@ export function continuesCachedPrompt(earlier: MessagesRequest, later: MessagesR
 	);
 }
 
+/** The parts of a request in the order a prompt cache reads them. */
+const CACHE_ORDER = ["tools", "system", "messages"] as const;
+
+const utf8 = new TextEncoder();
+
+/**
+ * Where `later` stops sending `earlier`'s prompt in the order {@link continuesCachedPrompt} reads it, each tool, system
+ * block and message without its cache breakpoints, as `first difference at byte <n> in <part> block <i>`: the UTF-8
+ * offset into that serialization, and the item there (of the part that comes first where the two have items of different
+ * parts). Undefined when `later` sends all of it. A row that asserts {@link continuesCachedPrompt} prints it on failure.
+ */
+export function firstPromptDifference(earlier: MessagesRequest, later: MessagesRequest): string | undefined {
+	const items = (request: MessagesRequest) =>
+		CACHE_ORDER.flatMap(part => {
+			const value: unknown = request[part] ?? [];
+			return (Array.isArray(value) ? value : [value]).map((item: unknown, block) => ({
+				part,
+				block,
+				bytes: utf8.encode(withoutCacheControl(item)),
+			}));
+		});
+	const after = items(later);
+	let offset = 0;
+	for (const [index, was] of items(earlier).entries()) {
+		const now = after[index] ?? { part: was.part, block: was.block, bytes: new Uint8Array() };
+		let shared = 0;
+		while (shared < was.bytes.length && was.bytes[shared] === now.bytes[shared]) shared++;
+		if (now.part !== was.part || shared !== was.bytes.length || now.bytes.length !== was.bytes.length) {
+			const named = CACHE_ORDER.indexOf(now.part) < CACHE_ORDER.indexOf(was.part) ? now : was;
+			return `first difference at byte ${offset + shared} in ${named.part} block ${named.block}`;
+		}
+		offset += was.bytes.length;
+	}
+	return undefined;
+}
+
 /** The requests a {@link mockGatewayFetch} gateway received. */
 export interface GatewayFetch {
 	/** Each request body, oldest first. */

@@ -40,7 +40,7 @@ describe("AgentSession turn started by a triggered custom message", () => {
 	function createSession(beforeAgentStart: () => Promise<{ systemPrompt: string[] }>) {
 		const mock = createMockModel({ responses: [{ content: ["Done"] }] });
 		const systemPrompts: string[][] = [];
-		let hookCalls = 0;
+		const hookReasons: string[] = [];
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model: createModel(), systemPrompt: ["base"], tools: [], messages: [] },
@@ -56,15 +56,20 @@ describe("AgentSession turn started by a triggered custom message", () => {
 			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
 			modelRegistry: { getApiKey: async () => "test-key" } as never,
 			extensionRunner: {
-				emitBeforeAgentStart: async () => {
-					hookCalls++;
+				emitBeforeAgentStart: async (
+					_prompt: string,
+					_images: unknown,
+					_systemPrompt: string[],
+					reason: string,
+				) => {
+					hookReasons.push(reason);
 					return beforeAgentStart();
 				},
 				emit: async () => undefined,
 			} as unknown as ExtensionRunner,
 			rebuildSystemPrompt: async () => ({ systemPrompt: ["base"] }),
 		});
-		return { session, systemPrompts, hookCalls: () => hookCalls };
+		return { session, systemPrompts, hookReasons };
 	}
 
 	it("applies the before_agent_start system prompt to a user-attributed message, then drops it", async () => {
@@ -81,8 +86,8 @@ describe("AgentSession turn started by a triggered custom message", () => {
 		expect(session.systemPrompt).toEqual(["base"]);
 	});
 
-	it("leaves an agent-attributed wake unprepared", async () => {
-		const { session, systemPrompts, hookCalls } = createSession(async () => ({ systemPrompt: [OVERRIDE] }));
+	it("prepares an agent-attributed wake as a wake, so its system prompt reaches the provider", async () => {
+		const { session, systemPrompts, hookReasons } = createSession(async () => ({ systemPrompt: [OVERRIDE] }));
 
 		await session.sendCustomMessage(
 			{ customType: "wake", content: "job done", display: true },
@@ -90,8 +95,8 @@ describe("AgentSession turn started by a triggered custom message", () => {
 		);
 		await session.waitForIdle();
 
-		expect(hookCalls()).toBe(0);
-		expect(systemPrompts).toEqual([["base"]]);
+		expect(hookReasons).toEqual(["wake"]);
+		expect(systemPrompts).toEqual([[OVERRIDE]]);
 	});
 
 	it("keeps the message without a turn when abort cancels its preparation", async () => {
