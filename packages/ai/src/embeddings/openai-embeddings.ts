@@ -1,8 +1,10 @@
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
+import { wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type { EmbeddingRequest, EmbeddingResult } from "./types";
 
@@ -89,7 +91,8 @@ export async function embedOpenAI(
 	request: EmbeddingRequest,
 	options: EmbeddingOptions,
 ): Promise<EmbeddingResult> {
-	const fetchImpl = options.fetch ?? fetch;
+	model = withOpenAIVendorBaseUrl(model);
+	const fetchImpl = options.fetch ?? wrapFetchForExtraCa(fetch);
 	const body = {
 		model: model.id,
 		input: request.input,
