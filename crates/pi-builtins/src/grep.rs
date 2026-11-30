@@ -10135,5 +10135,277 @@ mod tests {
 			);
 		}
 	}
+
+	/// In a multibyte locale that is not UTF-8, `-w` reads the characters beside
+	/// a word through the C library, as GNU grep 3.11 does: a character that
+	/// holds `iswalnum` (a letter or digit of the locale, two or more bytes
+	/// long or the one byte of a half-width kana) is a word character, so
+	/// `printf '\xa4\xa2fox\n' | grep -w fox` in ja_JP.EUC-JP finds no word,
+	/// and a character that holds none (an ideographic space, a comma) leaves
+	/// the word. The characters are read from the start of the line, so a trail
+	/// byte in ASCII's range (the `@` of Big5's `\xa4\x40`, Shift JIS's
+	/// `\x83\x41`) ends no character early. Each of `-w`, `-ow`, `-iw` and `-zw`
+	/// is read that way. Regressed: the edges were read byte by byte, each byte
+	/// of a character taking the word class the locale gives a byte alone
+	/// (none, but for the half-width kana), so `grep -w fox` selected
+	/// `\xa4\xa2fox`, `-ow` printed its `fox`, and the same held beside every
+	/// letter of ko_KR.EUC-KR, zh_CN.GB18030, zh_TW.BIG5 and ja_JP.SJIS. Each
+	/// row is the answer of GNU grep 3.11 in the locale, which runs where the
+	/// system loads it, and a test host takes the process's `LOCPATH`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_multibyte_locale_reads_the_characters_beside_a_word_as_gnu_does() {
+		type Characters = &'static [&'static [u8]];
+		let locales: [(&str, Characters, Characters); 5] = [
+			(
+				"ja_JP.EUC-JP",
+				&[b"\xa4\xa2", b"\xb0\xa1", b"\xa3\xc1", b"\x8e\xb1", b"\x8f\xb0\xa1"],
+				&[b"\xa1\xa1", b"\xa1\xa2"],
+			),
+			(
+				"zh_CN.GB18030",
+				&[b"\xb0\xa1", b"\x81\x40", b"\xa8\xa6", b"\x81\x33\xea\x35", b"\x90\x30\x81\x30"],
+				&[b"\xa1\xa1", b"\xa1\xa2"],
+			),
+			("ko_KR.EUC-KR", &[b"\xb0\xa1", b"\xa3\xc1"], &[b"\xa1\xa1", b"\xa1\xa2"]),
+			("zh_TW.BIG5", &[b"\xa4\x40", b"\xb0\xda", b"\xa2\xcf"], &[b"\xa1\x40", b"\xa1\x42"]),
+			("ja_JP.SJIS", &[b"\x82\xa0", b"\xb1", b"\x83\x41", b"\x88\xea"], &[b"\x81\x40", b"\x81\x41"]),
+		];
+		// Each form, with the words `fox` that no letter beside them spoils when
+		// the character is a letter, and when it is not.
+		let forms: [(&[u8], usize, usize); 7] = [
+			(b"{c}fox", 0, 1),
+			(b"fox{c}", 0, 1),
+			(b"{c}fox{c}", 0, 1),
+			(b"a {c}fox{c} b", 0, 1),
+			(b"{c}fox fox", 1, 2),
+			(b"fox{c} fox{c}", 0, 2),
+			(b"{c}{c}{c}fox{c}{c}{c} fox", 1, 2),
+		];
+		let locpath = std::env::var("LOCPATH").ok();
+		let mut differ = Vec::new();
+		let mut rows = 0;
+		for (locale, letters, others) in locales {
+			let mut vars = vec![("LC_ALL", locale)];
+			if let Some(locpath) = &locpath {
+				vars.push(("LOCPATH", locpath.as_str()));
+			}
+			let (mut probe, _) = Host::for_test_async("grep", "", "/");
+			for (key, value) in &vars {
+				probe.set_test_var(key, value);
+			}
+			if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (characters, letter) in [(letters, true), (others, false)] {
+				for character in characters {
+					for (form, spoiled, free) in forms {
+						let mut text = Vec::new();
+						let mut rest = form;
+						while let Some(at) = rest.windows(3).position(|window| window == b"{c}") {
+							text.extend_from_slice(&rest[..at]);
+							text.extend_from_slice(character);
+							rest = &rest[at + 3..];
+						}
+						text.extend_from_slice(rest);
+						let words = if letter { spoiled } else { free };
+						for flags in ["-w", "-ow", "-iw", "-zw"] {
+							let terminator = if flags == "-zw" { b'\0' } else { b'\n' };
+							let stdin = [&text[..], &[terminator]].concat();
+							let expected = match (words, flags) {
+								(0, _) => (1, Vec::new()),
+								(_, "-ow") => (0, b"fox\n".repeat(words)),
+								_ => (0, stdin.clone()),
+							};
+							let argv = [OsStr::new("grep"), OsStr::new(flags), OsStr::new("fox")];
+							let (code, out, _) =
+								crate::host::run_extra_bytes(&argv, &stdin, Path::new("/"), &vars).await;
+							rows += 1;
+							if (code, &out) != (expected.0, &expected.1) {
+								differ.push(format!(
+									"{locale} grep {flags} fox on {}: expected {:?}, got {:?}",
+									stdin.escape_ascii(),
+									(expected.0, expected.1.escape_ascii().to_string()),
+									(code, out.escape_ascii().to_string()),
+								));
+							}
+						}
+					}
+				}
+			}
+		}
+		assert!(differ.is_empty(), "{} of {rows} differ:\n{}", differ.len(), differ.join("\n"));
+	}
+
+	/// Under `-i` with a word check, a pattern that holds a letter whose upper
+	/// case takes more bytes than it does, or a line that holds one, is read by
+	/// S's matcher ([`crate::legacy`]): GNU grep's answer there is glibc's own
+	/// case fold of the text, which no rule per character reproduces, so the
+	/// chain answers as S does. In zh_CN.GB18030 `à` takes two bytes and `À`
+	/// four. Each row is S's answer: `printf '\xa8\xa4\n' | grep -iwE "$(printf
+	/// '\xa8\xa4')"` finds no word where GNU grep 3.11 finds none either and the
+	/// byte reading finds one. Regressed: tip12's byte reading answered
+	/// differently on 616 word shapes of the 7,680 rows of the 32 letters
+	/// `\xa8\xa1` to `\xa8\xc0`.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_word_check_under_i_answers_as_s_where_the_case_fold_lengthens() {
+		use std::os::unix::ffi::OsStrExt as _;
+		let locale = "zh_CN.GB18030";
+		let locpath = std::env::var("LOCPATH").ok();
+		let mut vars = vec![("LC_ALL", locale)];
+		if let Some(locpath) = &locpath {
+			vars.push(("LOCPATH", locpath.as_str()));
+		}
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		for (key, value) in &vars {
+			probe.set_test_var(key, value);
+		}
+		if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set) {
+			eprintln!("skipping: the {locale} locale is not installed");
+			return;
+		}
+		let rows: &[(&[u8], &[u8], i32, &[u8])] = &[
+			(b"\xa8\xa4", b"\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4", b"\x20\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4", b"\xa8\xa4\x20\x0a", 1, b""),
+			(b"\x78\xa8\xa4", b"\xa8\xa4\x0a", 1, b""),
+			(b"\x78\xa8\xa4", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x78", b"\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x78", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\xa8\xa4\xa8\xa4", b"\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\xa8\xa4", b"\xa8\xa4\xa8\xa4\x0a", 1, b""),
+			(b"\x2e", b"\xa8\xa4\x0a", 1, b""),
+			(b"\x2e", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\x2e", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\x2e", b"\x20\xa8\xa4\x20\x0a", 0, b"\x20\xa8\xa4\x20\x0a"),
+			(b"\x2e\xa8\xa4", b"\xa8\xa4\x0a", 1, b""),
+			(b"\x2e\xa8\xa4", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\x2e\xa8\xa4", b"\x20\xa8\xa4\x0a", 1, b""),
+			(b"\x2e\xa8\xa4", b"\x20\xa8\xa4\x20\x0a", 1, b""),
+			(b"\xa8\xa4\x2e", b"\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x2e", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\xa8\xa4\x2e", b"\xa8\xa4\x20\x0a", 1, b""),
+			(b"\xa8\xa4\x2e", b"\x20\xa8\xa4\x20\x0a", 1, b""),
+			(b"\x78", b"\xa8\xa4\x0a", 1, b""),
+			(b"\x78", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\x78", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\x5b\xa8\xa4\x5d", b"\xa8\xa4\x0a", 1, b""),
+			(b"\x5b\xa8\xa4\x5d", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\x5b\xa8\xa4\x5d", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\xa8\xa4\x7c\x78", b"\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x7c\x78", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x7c\x78", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\xa8\xa4\x7c\x78", b"\x78\x20\xa8\xa4\x20\x79\x0a", 0, b"\x78\x20\xa8\xa4\x20\x79\x0a"),
+			(b"\xa8\xa4\x2a", b"\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x2a", b"\x78\xa8\xa4\x0a", 1, b""),
+			(b"\xa8\xa4\x2a", b"\xa8\xa4\x78\x0a", 1, b""),
+			(b"\xa8\xa4\x2a", b"\x20\xa8\xa4\x0a", 1, b""),
+			(b"\x78\xa8\xa4\x78", b"\xa8\xa4\x0a", 1, b""),
+			(b"\x78\xa8\xa6", b"\x78\xa8\xa6\x0a", 1, b""),
+			(b"\xa8\xa6\x78", b"\xa8\xa6\x78\x0a", 1, b""),
+			(b"\xa8\xa6\xa8\xa6", b"\xa8\xa6\xa8\xa6\x0a", 1, b""),
+			(b"\x78", b"\x78\xa8\xa6\x0a", 1, b""),
+		];
+		let mut differ = Vec::new();
+		for (pattern, stdin, code, out) in rows {
+			let argv = [OsStr::new("grep"), OsStr::new("-iwE"), OsStr::from_bytes(pattern)];
+			let (got_code, got_out, _) =
+				crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+			if (got_code, &got_out[..]) != (*code, *out) {
+				differ.push(format!(
+					"grep -iwE {} on {}: expected {:?}, got {:?}",
+					pattern.escape_ascii(),
+					stdin.escape_ascii(),
+					(code, out.escape_ascii().to_string()),
+					(got_code, got_out.escape_ascii().to_string()),
+				));
+			}
+		}
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
+
+	/// A pattern that holds a bracket expression, or a repetition operator right
+	/// after a character of more than one byte, is read by the byte regex: a
+	/// repetition of the character repeats its last byte, a bracket holds
+	/// bytes. GNU grep reads characters. The word edges of such a pattern keep
+	/// the byte reading of the commit before, which answers as GNU grep on
+	/// these rows (`printf '\xa3D\xa3D\n' | grep -wE "$(printf '\xa3D*')"` in
+	/// zh_TW.BIG5) where the characters' reading, with the byte regex, does
+	/// not. Each row is the answer of GNU grep 3.11, which the byte reading
+	/// gave.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_bracket_or_a_repetition_after_a_multibyte_character_keeps_the_byte_reading() {
+		use std::os::unix::ffi::OsStrExt as _;
+		let locpath = std::env::var("LOCPATH").ok();
+		let rows: &[(&str, &str, &[u8], &[u8], i32, &[u8])] = &[
+			("zh_CN.GB18030", "-wE", b"\xa8\xa4\x2b", b"\xa8\xa4\xa8\xa4\x0a", 0, b"\xa8\xa4\xa8\xa4\x0a"),
+			("zh_CN.GB18030", "-wE", b"\xa8\xa4\x7b\x31\x2c\x32\x7d", b"\xa8\xa4\xa8\xa4\x0a", 0, b"\xa8\xa4\xa8\xa4\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\xb0\xa1\x2b", b"\xb0\xa1\xb0\xa1\x0a", 0, b"\xb0\xa1\xb0\xa1\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\xb0\xa1\x7b\x31\x2c\x32\x7d", b"\xb0\xa1\xb0\xa1\x0a", 0, b"\xb0\xa1\xb0\xa1\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x81\x33\xea\x35\x2a", b"\x81\x33\xea\x35\x81\x33\xea\x35\x0a", 0, b"\x81\x33\xea\x35\x81\x33\xea\x35\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x81\x33\xea\x35\x2a", b"\x81\x33\xea\x35\x81\x33\xea\x35\x0a", 0, b"\x81\x33\xea\x35\x81\x33\xea\x35\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x81\x33\xea\x35\x2a\x81\x33\xea\x35\x2a", b"\x81\x33\xea\x35\x81\x33\xea\x35\x81\x33\xea\x35\x0a", 0, b"\x81\x33\xea\x35\x81\x33\xea\x35\x81\x33\xea\x35\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x81\x33\xea\x35\x2a\x81\x33\xea\x35\x2a", b"\x81\x33\xea\x35\x81\x33\xea\x35\x81\x33\xea\x35\x0a", 0, b"\x81\x33\xea\x35\x81\x33\xea\x35\x81\x33\xea\x35\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\xa4\xa2\x2b", b"\xa4\xa2\xa4\xa2\x0a", 0, b"\xa4\xa2\xa4\xa2\x0a"),
+			("ja_JP.EUC-JP", "-iwE", b"\xa4\xa2\x2b", b"\xa4\xa2\xa4\xa2\x0a", 0, b"\xa4\xa2\xa4\xa2\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\xa4\xa2\x7b\x31\x2c\x32\x7d", b"\xa4\xa2\xa4\xa2\x0a", 0, b"\xa4\xa2\xa4\xa2\x0a"),
+			("ja_JP.EUC-JP", "-iwE", b"\xa4\xa2\x7b\x31\x2c\x32\x7d", b"\xa4\xa2\xa4\xa2\x0a", 0, b"\xa4\xa2\xa4\xa2\x0a"),
+			("zh_TW.BIG5", "-wE", b"\xa3\x44\x2a", b"\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-iwE", b"\xa3\x44\x2a", b"\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-wE", b"\xa3\x44\x2b", b"\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-iwE", b"\xa3\x44\x2b", b"\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-wE", b"\xa3\x44\x7b\x31\x2c\x32\x7d", b"\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-iwE", b"\xa3\x44\x7b\x31\x2c\x32\x7d", b"\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-wE", b"\xa3\x44\x2a\xa3\x44\x2a", b"\xa3\x44\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\xa3\x44\x0a"),
+			("zh_TW.BIG5", "-iwE", b"\xa3\x44\x2a\xa3\x44\x2a", b"\xa3\x44\xa3\x44\xa3\x44\x0a", 0, b"\xa3\x44\xa3\x44\xa3\x44\x0a"),
+			("ja_JP.SJIS", "-wE", b"\x83\x40\x2b", b"\x83\x40\x83\x40\x0a", 0, b"\x83\x40\x83\x40\x0a"),
+			("ja_JP.SJIS", "-iwE", b"\x83\x40\x2b", b"\x83\x40\x83\x40\x0a", 0, b"\x83\x40\x83\x40\x0a"),
+			("ja_JP.SJIS", "-wE", b"\x83\x40\x7b\x31\x2c\x32\x7d", b"\x83\x40\x83\x40\x0a", 0, b"\x83\x40\x83\x40\x0a"),
+			("ja_JP.SJIS", "-iwE", b"\x83\x40\x7b\x31\x2c\x32\x7d", b"\x83\x40\x83\x40\x0a", 0, b"\x83\x40\x83\x40\x0a"),
+			("ko_KR.EUC-KR", "-wE", b"\xb0\xa1\x2b", b"\xb0\xa1\xb0\xa1\x0a", 0, b"\xb0\xa1\xb0\xa1\x0a"),
+			("ko_KR.EUC-KR", "-iwE", b"\xb0\xa1\x2b", b"\xb0\xa1\xb0\xa1\x0a", 0, b"\xb0\xa1\xb0\xa1\x0a"),
+			("ko_KR.EUC-KR", "-wE", b"\xb0\xa1\x7b\x31\x2c\x32\x7d", b"\xb0\xa1\xb0\xa1\x0a", 0, b"\xb0\xa1\xb0\xa1\x0a"),
+			("ko_KR.EUC-KR", "-iwE", b"\xb0\xa1\x7b\x31\x2c\x32\x7d", b"\xb0\xa1\xb0\xa1\x0a", 0, b"\xb0\xa1\xb0\xa1\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78", 0, b"\xa3\xc1\x66\x6f\x78\x0a"),
+			("zh_CN.GB18030", "-icwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78", 0, b"\x31\x0a"),
+			("zh_CN.GB18030", "-ivwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78", 1, b""),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1", 0, b"\x66\x6f\x78\xa3\xc1\x0a"),
+			("zh_CN.GB18030", "-icwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1", 0, b"\x31\x0a"),
+			("zh_CN.GB18030", "-ivwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1", 1, b""),
+		];
+		let mut differ = Vec::new();
+		for (locale, flags, pattern, stdin, code, out) in rows {
+			let mut vars = vec![("LC_ALL", *locale)];
+			if let Some(locpath) = &locpath {
+				vars.push(("LOCPATH", locpath.as_str()));
+			}
+			let (mut probe, _) = Host::for_test_async("grep", "", "/");
+			for (key, value) in &vars {
+				probe.set_test_var(key, value);
+			}
+			if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			let argv =
+				[OsStr::new("grep"), OsStr::new(flags), OsStr::new("-e"), OsStr::from_bytes(pattern)];
+			let (got_code, got_out, _) =
+				crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+			if (got_code, &got_out[..]) != (*code, *out) {
+				differ.push(format!(
+					"{locale} grep {flags} {} on {}: expected {:?}, got {:?}",
+					pattern.escape_ascii(),
+					stdin.escape_ascii(),
+					(code, out.escape_ascii().to_string()),
+					(got_code, got_out.escape_ascii().to_string()),
+				));
+			}
+		}
+		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
+	}
 }
 
