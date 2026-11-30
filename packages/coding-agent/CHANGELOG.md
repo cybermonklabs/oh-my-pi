@@ -56,6 +56,7 @@
 - `issue://` and `pr://` list URLs reject unsupported query parameters such as `page`/`offset` and say when a list was truncated at its limit ([#17536](https://github.com/can1357/oh-my-pi/issues/17536))
 - Sessions started in the Windows temp folder no longer split between `-tmp` and `-AppData-Local-Temp` folders when `%TEMP%` uses an 8.3 short name ([#18305](https://github.com/can1357/oh-my-pi/issues/18305), [#21127](https://github.com/can1357/oh-my-pi/pull/21127) by [@koeria](https://github.com/koeria))
 - `browser.open` no longer prints a URL's query, fragment or credentials in its summary or status line ([#17724](https://github.com/can1357/oh-my-pi/issues/17724))
+- Web search and the image tool now follow `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` for built-in models, Anthropic web search follows Foundry mode with its client certificate, and hosted image generation trusts `NODE_EXTRA_CA_CERTS` ([#21244](https://github.com/can1357/oh-my-pi/pull/21244) by [@sjawhar](https://github.com/sjawhar))
 - Table charts drawn as small multiples size each column to its figures, so wide values (`6,667 / 4,891`) no longer run under the next column's bars, and bold row names no longer run into the first bar
 - Chart row names and column headings that wrap start their second line at a parenthetical when it fits there whole (`knapcio v2.9.8` / `(SGLang + 24 overlays, DFlash2)`)
 - Wide tables in `ask` forms wrap each cell within its column instead of cutting rows off with `…` ([#21176](https://github.com/can1357/oh-my-pi/issues/21176))
