@@ -175,6 +175,19 @@ pub(crate) fn for_each_nonempty_match<M: Matcher>(
 	line_offset: u64,
 	mut visit: impl FnMut(grep_matcher::Match, u64) -> io::Result<()>,
 ) -> io::Result<()> {
+	for_each_nonempty_match_while(matcher, line, line_offset, |found, match_offset| {
+		visit(found, match_offset).map(|()| true)
+	})
+}
+
+/// As [`for_each_nonempty_match`], and the line's scan ends at the first match
+/// `visit` answers `false` for.
+fn for_each_nonempty_match_while<M: Matcher>(
+	matcher: &M,
+	line: &[u8],
+	line_offset: u64,
+	mut visit: impl FnMut(grep_matcher::Match, u64) -> io::Result<bool>,
+) -> io::Result<()> {
 	matcher
 		.try_find_iter_at(line, 0, |found| -> io::Result<bool> {
 			if found.is_empty() {
@@ -183,8 +196,7 @@ pub(crate) fn for_each_nonempty_match<M: Matcher>(
 			let match_offset = line_offset.saturating_add(
 				u64::try_from(found.start()).map_err(|error| io::Error::other(error.to_string()))?,
 			);
-			visit(found, match_offset)?;
-			Ok(true)
+			visit(found, match_offset)
 		})
 		.map_err(|error| io::Error::other(error.to_string()))?
 }
@@ -501,6 +513,21 @@ struct Options {
 	group_separator:     Option<Vec<u8>>,
 	line_buffered:       bool,
 	binary_files:        BinaryFiles,
+	/// Whether a selected line, or a match `-o` prints, that holds a byte
+	/// sequence the locale does not decode is left unprinted: in a UTF-8
+	/// locale, unless `-a` or `--binary-files=text` asks for text. This holds
+	/// without a binary control too, as under GNU grep's default, though the
+	/// default of [`Options::binary_files`] reads the NULs of an input as text.
+	skip_undecodable:    bool,
+	/// Whether an input that left such a line unprinted is reported on
+	/// stderr after its output: not under `-I`, and not where stdout is the
+	/// null device.
+	report_undecodable:  bool,
+	/// The C library's decoder of the locale's characters, which tells a
+	/// four-byte form past U+10FFFF, a character to the C library, from an
+	/// encoding error where `skip_undecodable` is set; `None` where it
+	/// cannot be had (see [`has_encoding_error`]).
+	decoder:             Option<Arc<crate::locale::CharDecoder>>,
 	/// The `-m` count: a line past it is trailing context.
 	max_count:           Option<u64>,
 	/// `-v` with a negative `-m`: GNU selects no line and reads the input to
@@ -685,20 +712,20 @@ fn resolve_follow_links(cli: &GrepArgs, matches: &ArgMatches) -> bool {
 	selected.1
 }
 
-fn resolve_binary_files(cli: &GrepArgs, matches: &ArgMatches) -> BinaryFiles {
-	// Preserve the builtin's historical byte-transparent default. Explicit
-	// GNU/BSD binary controls opt into detection.
-	let mut selected = (0, BinaryFiles::Text);
-	choose_latest(&mut selected, last_index(matches, "text"), BinaryFiles::Text);
+/// The binary control the command line gave last (`-a`, `-I`, `-U` or
+/// `--binary-files`), `None` for none.
+fn given_binary_files(cli: &GrepArgs, matches: &ArgMatches) -> Option<BinaryFiles> {
+	let mut selected = (0, None);
+	choose_latest(&mut selected, last_index(matches, "text"), Some(BinaryFiles::Text));
 	choose_latest(
 		&mut selected,
 		last_index(matches, "binary_without_match"),
-		BinaryFiles::WithoutMatch,
+		Some(BinaryFiles::WithoutMatch),
 	);
 	if let Some(mode) = cli.binary_files {
-		choose_latest(&mut selected, last_index(matches, "binary_files"), mode);
+		choose_latest(&mut selected, last_index(matches, "binary_files"), Some(mode));
 	}
-	choose_latest(&mut selected, last_index(matches, "binary_io"), BinaryFiles::Binary);
+	choose_latest(&mut selected, last_index(matches, "binary_io"), Some(BinaryFiles::Binary));
 	selected.1
 }
 
@@ -2801,7 +2828,9 @@ struct GrepSink<'a, M: Matcher, W: Write> {
 	match_count:  u64,
 	any_match:    bool,
 	binary:       bool,
-	/// Where the last line the search reported ends, to tell where a new
+	/// See [`Searched::undecodable`].
+	undecodable:  bool,
+	/// Where the last line the search printed ends, to tell where a new
 	/// group of lines starts.
 	last_end:     Option<u64>,
 	/// The lines of trailing context left once `-m`'s count is reached.
@@ -2856,30 +2885,52 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 		self.flush_record()
 	}
 
+	/// Whether `text` is left unprinted for holding a byte sequence the
+	/// locale does not decode ([`Options::skip_undecodable`]); a `true` is
+	/// kept for [`Searched::undecodable`].
+	fn holds_undecodable(&mut self, text: &[u8]) -> bool {
+		let held = self.opts.skip_undecodable
+			&& has_encoding_error(text, self.opts.decoder.as_deref());
+		self.undecodable |= held;
+		held
+	}
+
+	/// Prints each non-empty match of `line` for `-o`, and returns whether it
+	/// printed them all. The first match that holds a byte sequence the
+	/// locale does not decode ends the line: it and the matches after it are
+	/// left unprinted.
 	fn print_only_matching(
 		&mut self,
 		line: &[u8],
 		line_number: Option<u64>,
 		line_offset: u64,
-	) -> io::Result<()> {
+	) -> io::Result<bool> {
 		// Match the line without its terminator, as GNU grep does: no class
 		// holds it, and `$` anchors at the line's end.
 		let line = line.strip_suffix(&[self.opts.record.terminator]).unwrap_or(line);
 		let matcher = self.matcher;
-		for_each_nonempty_match(matcher, line, line_offset, |found, match_offset| {
+		let mut printed = true;
+		for_each_nonempty_match_while(matcher, line, line_offset, |found, match_offset| {
+			let text = &line[found.start()..found.end()];
+			if self.holds_undecodable(text) {
+				printed = false;
+				return Ok(false);
+			}
 			self.write_prefix(line_number, match_offset, b':')?;
-			self.write_record(&line[found.start()..found.end()])
-		})
+			self.write_record(text)?;
+			Ok(true)
+		})?;
+		Ok(printed)
 	}
 
 	/// Writes the group separator before the line at `offset` when it does
-	/// not follow the last line the search reported, or, for the first line
+	/// not follow the last line the search printed, or, for the first line
 	/// of the input, when an earlier input started a group of lines or
-	/// selected a line. GNU grep prints it wherever a context option was
-	/// given, with a count of 0 too, and under `-o`, which prints no context
-	/// line.
+	/// selected a line, or this input left a selected line unprinted. GNU
+	/// grep prints it wherever a context option was given, with a count of 0
+	/// too, and under `-o`, which prints no context line.
 	fn separate(&mut self, offset: u64, length: usize) -> io::Result<()> {
-		let gap = self.last_end.map_or(self.grouped, |end| end != offset);
+		let gap = self.last_end.map_or(self.grouped || self.undecodable, |end| end != offset);
 		self.last_end = Some(offset.saturating_add(length as u64));
 		self.opened_group = true;
 		if gap {
@@ -3065,12 +3116,22 @@ impl<M: Matcher, W: Write> Sink for GrepSink<'_, M, W> {
 		if self.opts.count {
 			return Ok(true);
 		}
-		self.separate(mat.absolute_byte_offset(), mat.bytes().len())?;
-		if self.opts.only_matching {
-			self.print_only_matching(mat.bytes(), mat.line_number(), mat.absolute_byte_offset())?;
+		let (offset, line) = (mat.absolute_byte_offset(), mat.bytes());
+		let kept = self.last_end;
+		self.separate(offset, line.len())?;
+		let printed = if self.opts.only_matching {
+			self.print_only_matching(line, mat.line_number(), offset)?
+		} else if self.holds_undecodable(line) {
+			false
 		} else {
-			self.write_prefix(mat.line_number(), mat.absolute_byte_offset(), b':')?;
-			self.write_record(mat.bytes())?;
+			self.write_prefix(mat.line_number(), offset, b':')?;
+			self.write_record(line)?;
+			true
+		};
+		if !printed {
+			// A line left unprinted does not end the last group of lines, so
+			// the next line printed after a gap follows a separator.
+			self.last_end = kept;
 		}
 		if self.count_reached() {
 			self.after_left = self.opts.after;
@@ -3220,6 +3281,10 @@ struct Searched {
 	/// earlier input had started one or selected a line gets the group
 	/// separator before its output when one had.
 	opened_group: bool,
+	/// Whether a selected line, or a match `-o` prints, was left unprinted
+	/// for holding a byte sequence the locale does not decode
+	/// ([`Options::skip_undecodable`]).
+	undecodable:  bool,
 }
 
 /// What one search worker reuses across files: its searcher, read buffer, output buffer, and the opener of a walked tree's files.
@@ -3350,6 +3415,9 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 				Ok(searched.matched)
 			},
 		};
+		if searched.undecodable && self.opts.report_undecodable {
+			let _ = write_binary_file_matches(&mut err, display_path.as_os_str().as_encoded_bytes());
+		}
 		FileSearch { out, err, had_error, matched, opened_group: searched.opened_group }
 	}
 
@@ -3372,7 +3440,7 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 				self.opts.record.write_path_record(out, Some(display))
 			}
 			.await;
-			return (Searched { matched: false, opened_group: false }, listed);
+			return (Searched { matched: false, opened_group: false, undecodable: false }, listed);
 		}
 		let terminator = bound_terminator(searcher, &self.matcher);
 		let mut sink = GrepSink {
@@ -3383,6 +3451,7 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 			match_count: 0,
 			any_match: false,
 			binary: false,
+			undecodable: false,
 			last_end: None,
 			after_left: 0,
 			unselected: self.opts.unselected_context.then(UnselectedContext::default),
@@ -3408,7 +3477,14 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 			search.finish()
 		}
 		.await;
-		(Searched { matched: sink.any_match, opened_group: sink.opened_group }, pushed)
+		(
+			Searched {
+				matched:      sink.any_match,
+				opened_group: sink.opened_group,
+				undecodable:  sink.undecodable,
+			},
+			pushed,
+		)
 	}
 
 	/// Opens `path`, the listed file at walk-relative `rel` (`None` for a file
@@ -3900,6 +3976,40 @@ fn build_searcher(cli: &GrepArgs, opts: &Options, max_count: Option<u64>) -> Sea
 	builder
 }
 
+/// Whether `text` holds a byte sequence that is an encoding error in a UTF-8
+/// locale, as GNU grep reads a line with `mbrlen`. `str::from_utf8` is the
+/// fast path; at each sequence it refuses, the C library's decoder
+/// (`decoder`) says whether the bytes there begin a character. Without one
+/// the rule is glibc's, as measured on its decoder
+/// ([`crate::locale::written_out_char_len`]): a four-byte form from
+/// `F4 90 80 80` to `F7 BF BF BF` (U+110000 to U+1FFFFF) is a character
+/// though `str::from_utf8` refuses it; an overlong form, a surrogate, a lead
+/// byte past `F7`, a lone continuation byte and a truncated form are errors
+/// to both.
+fn has_encoding_error(mut text: &[u8], decoder: Option<&crate::locale::CharDecoder>) -> bool {
+	while let Err(error) = std::str::from_utf8(text) {
+		let rest = &text[error.valid_up_to()..];
+		let step = match decoder {
+			Some(decoder) => decoder.char_len(rest),
+			None => crate::locale::written_out_char_len(rest),
+		};
+		match step {
+			Some(length) => text = &rest[length..],
+			None => return true,
+		}
+	}
+	false
+}
+
+/// Writes the line that reports an input, named `name`, which left a selected
+/// line unprinted for holding a byte sequence the locale does not decode. GNU
+/// grep writes it to stderr once the input's output is written.
+fn write_binary_file_matches(err: &mut impl Write, name: &[u8]) -> io::Result<()> {
+	err.write_all(b"grep: ")?;
+	err.write_all(name)?;
+	err.write_all(b": binary file matches\n")
+}
+
 /// Searches stdin chunk by chunk, flushing output after each chunk so matches
 /// are visible before end of input. `grouped` says an earlier input started a
 /// group of lines or selected a line. Returns what it selected and started,
@@ -3921,7 +4031,7 @@ async fn search_stdin<M: Matcher + Clone + Send + Sync + 'static>(
 			host.flush_output().await
 		}
 		.await;
-		return (Searched { matched: false, opened_group: false }, listed);
+		return (Searched { matched: false, opened_group: false, undecodable: false }, listed);
 	}
 	let mut searcher = builder.build();
 	let terminator = bound_terminator(&searcher, matcher);
@@ -3933,6 +4043,7 @@ async fn search_stdin<M: Matcher + Clone + Send + Sync + 'static>(
 		match_count: 0,
 		any_match: false,
 		binary: false,
+		undecodable: false,
 		last_end: None,
 		after_left: 0,
 		unselected: opts
@@ -3961,7 +4072,14 @@ async fn search_stdin<M: Matcher + Clone + Send + Sync + 'static>(
 		host.flush_output().await
 	}
 	.await;
-	(Searched { matched: sink.any_match, opened_group: sink.opened_group }, pushed)
+	(
+		Searched {
+			matched:      sink.any_match,
+			opened_group: sink.opened_group,
+			undecodable:  sink.undecodable,
+		},
+		pushed,
+	)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4031,6 +4149,9 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 						);
 					}
 				},
+			}
+			if searched.undecodable && opts.report_undecodable {
+				let _ = write_binary_file_matches(&mut host.stderr, display);
 			}
 			continue;
 		}
@@ -4268,6 +4389,9 @@ impl AsyncUtility for Grep {
 		&& cli.max_count.is_none_or(|count| count > 1)
 		&& !selects_no_record;
 	let select_none = cli.invert && cli.max_count.is_some_and(|count| count < 0);
+	let given_binary = given_binary_files(&cli, &matches);
+	let skip_undecodable =
+		given_binary != Some(BinaryFiles::Text) && crate::locale::ctype_is_utf8(host);
 	let opts = Options {
 		line_number: cli.line_number,
 		byte_offset: cli.byte_offset,
@@ -4288,7 +4412,16 @@ impl AsyncUtility for Grep {
 		},
 		group_separator: resolve_group_separator(&cli, &matches).filter(|_| context_given),
 		line_buffered: cli.line_buffered,
-		binary_files: resolve_binary_files(&cli, &matches),
+		// Preserve the builtin's historical byte-transparent default.
+		// Explicit GNU/BSD binary controls opt into detection.
+		binary_files: given_binary.unwrap_or(BinaryFiles::Text),
+		skip_undecodable,
+		report_undecodable: given_binary != Some(BinaryFiles::WithoutMatch)
+			&& !host.stdout_is_null_device(),
+		decoder: skip_undecodable
+			.then(|| crate::locale::CharDecoder::ask(host))
+			.flatten()
+			.map(Arc::new),
 		max_count,
 		select_none,
 		unselected_context: select_none && context_given,
@@ -6275,14 +6408,24 @@ mod tests {
 	/// bytes of its stdout and its stderr.
 	#[cfg(unix)]
 	async fn run_bytes(args: &[&[u8]], stdin: &[u8], locale: &str) -> (i32, Vec<u8>, String) {
+		run_bytes_in(Path::new("/"), args, stdin, locale).await
+	}
+
+	/// [`run_bytes`] with `dir` as the working directory.
+	#[cfg(unix)]
+	async fn run_bytes_in(
+		dir: &Path,
+		args: &[&[u8]],
+		stdin: &[u8],
+		locale: &str,
+	) -> (i32, Vec<u8>, String) {
 		use std::os::unix::ffi::OsStrExt as _;
 
 		let argv: Vec<&OsStr> = std::iter::once(OsStr::new("grep"))
 			.chain(args.iter().map(|arg| OsStr::from_bytes(arg)))
 			.collect();
 		let vars = [("LC_ALL", locale)];
-		let (code, out, err) =
-			crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+		let (code, out, err) = crate::host::run_extra_bytes(&argv, stdin, dir, &vars).await;
 		(code, out, String::from_utf8_lossy(&err).into_owned())
 	}
 
@@ -6524,6 +6667,237 @@ mod tests {
 				expected,
 				"LC_ALL={locale} grep {shown:?} on {line}: {err}"
 			);
+		}
+	}
+
+	/// In a UTF-8 locale a line that holds a byte sequence that is not UTF-8
+	/// is not printed as text, wherever a search selects it: by a pattern, by
+	/// `-w` (whose word edges read such a line), by `-v`, with `-n`, `-b`,
+	/// `-s`, `-m1` or a context option. Under `-o` each match is the unit: a
+	/// match that holds such a byte ends its line. GNU grep 3.11 then writes
+	/// `grep: NAME: binary file matches` to stderr once the input's output is
+	/// written, once for each input that left a line unprinted, naming
+	/// standard input `(standard input)` or its `--label`, and exits as for a
+	/// selected line. This holds with no binary control too, though the
+	/// builtin's default reads the NULs of an input as text. Nothing changes
+	/// under `-a` and `--binary-files=text`, nor under `-c`, `-l` and `-q`,
+	/// which print no line, nor for a line that is UTF-8, nor outside a UTF-8
+	/// locale; `-I` leaves such a line unprinted and says nothing. A line
+	/// left unprinted does not end the group of lines before it, and the next
+	/// line printed after a gap follows a separator. Failure mode: such a
+	/// line was printed as it stood, and `-w` selected one where the release
+	/// never had, so `grep -zwn fox` on the records `\xe4fox` and `fox\xf7`,
+	/// each ended by NUL, and `fox` wrote all three. Each expectation is GNU
+	/// grep 3.11's. Still different: in ja_JP.EUC-JP, a multibyte locale that
+	/// is not UTF-8, GNU grep leaves such a line out and reports the input
+	/// too, where the builtin prints it, as before; the rows for the C locale
+	/// and de_DE.ISO-8859-1 below hold, since GNU grep reads no line there as
+	/// an encoding error.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_selected_line_that_is_not_utf8_is_not_printed_in_a_utf8_locale() {
+		let dir = tempfile::tempdir().unwrap();
+		let a = &b"\xe4fox\nfox\nfox\xf7\nbar\n"[..];
+		for (name, text) in
+			[("a", a), ("b", b"fox\n\xe4fox\n"), ("c", b"bar\nfox\n"), ("f", b"fox\n\xe4fox\nfox\n")]
+		{
+			std::fs::write(dir.path().join(name), text).unwrap();
+		}
+		let (stdin_name, a_matches) =
+			("grep: (standard input): binary file matches\n", "grep: a: binary file matches\n");
+		let rows: &[(&[&[u8]], &[u8], &[u8], &str)] = &[
+			(&[b"fox", b"a"], b"", b"fox\n", a_matches),
+			(&[b"-n", b"fox", b"a"], b"", b"2:fox\n", a_matches),
+			(&[b"-b", b"fox", b"a"], b"", b"5:fox\n", a_matches),
+			(&[b"-w", b"fox", b"a"], b"", b"fox\n", a_matches),
+			(&[b"-nw", b"fox", b"a"], b"", b"2:fox\n", a_matches),
+			(&[b"-x", b"fox", b"a"], b"", b"fox\n", ""),
+			(&[b"-v", b"bar", b"a"], b"", b"fox\n", a_matches),
+			(&[b"-s", b"fox", b"a"], b"", b"fox\n", a_matches),
+			(&[b"-m1", b"fox", b"a"], b"", b"", a_matches),
+			(&[b"-A0", b"fox", b"a"], b"", b"--\nfox\n", a_matches),
+			(&[b"-A0", b"fox", b"f"], b"", b"fox\n--\nfox\n", "grep: f: binary file matches\n"),
+			(&[b"-wA0", b"fox", b"f"], b"", b"fox\n--\nfox\n", "grep: f: binary file matches\n"),
+			(&[b"-o", b"fox", b"a"], b"", b"fox\nfox\nfox\n", ""),
+			(&[b"-o", b"\xe4", b"a"], b"", b"", a_matches),
+			(&[b"-o", b"-e", b"fox", b"-e", b"\xe4", b"a"], b"", b"fox\nfox\n", a_matches),
+			(&[b"-c", b"fox", b"a"], b"", b"3\n", ""),
+			(&[b"-l", b"fox", b"a", b"b", b"c"], b"", b"a\nb\nc\n", ""),
+			(&[b"-q", b"fox", b"a"], b"", b"", ""),
+			(
+				&[b"fox", b"a", b"b", b"c"],
+				b"",
+				b"a:fox\nb:fox\nc:fox\n",
+				"grep: a: binary file matches\ngrep: b: binary file matches\n",
+			),
+			(
+				&[b"-h", b"fox", b"a", b"a"],
+				b"",
+				b"fox\nfox\n",
+				"grep: a: binary file matches\ngrep: a: binary file matches\n",
+			),
+			(&[b"-a", b"fox", b"a"], b"", b"\xe4fox\nfox\nfox\xf7\n", ""),
+			(&[b"--binary-files=text", b"fox", b"a"], b"", b"\xe4fox\nfox\nfox\xf7\n", ""),
+			(&[b"-I", b"fox", b"a"], b"", b"fox\n", ""),
+			(&[b"--binary-files=binary", b"fox", b"a"], b"", b"fox\n", a_matches),
+			(&[b"fox"], a, b"fox\n", stdin_name),
+			(
+				&[b"--label=in", b"-H", b"fox"],
+				a,
+				b"in:fox\n",
+				"grep: in: binary file matches\n",
+			),
+			(&[b"-zwn", b"fox"], b"\xe4fox\0fox\xf7\0fox", b"3:fox\0", stdin_name),
+		];
+		for locale in ["C.UTF-8", "en_US.UTF-8", "de_DE.UTF-8"] {
+			if !crate::locale::locale_loadable(locale, nix::libc::LC_ALL_MASK) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (args, stdin, out, err) in rows {
+				let found = run_bytes_in(dir.path(), args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				assert_eq!(
+					(found.0, found.1.as_slice(), found.2.as_str()),
+					(0, *out, *err),
+					"LC_ALL={locale} grep {shown:?}"
+				);
+			}
+		}
+		// The C locale and de_DE.ISO-8859-1 read no line as an encoding error:
+		// nothing is left unprinted, and no line is reported.
+		for locale in ["C", "de_DE.ISO-8859-1"] {
+			if !crate::locale::locale_loadable(locale, nix::libc::LC_ALL_MASK) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (args, stdin, out) in [
+				(&[b"fox".as_slice(), b"a"][..], &b""[..], &b"\xe4fox\nfox\nfox\xf7\n"[..]),
+				(&[b"fox"], a, b"\xe4fox\nfox\nfox\xf7\n"),
+				(&[b"-o", b"\xe4", b"a"], b"", b"\xe4\n"),
+			] {
+				let found = run_bytes_in(dir.path(), args, stdin, locale).await;
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				assert_eq!(
+					(found.0, found.1.as_slice(), found.2.as_str()),
+					(0, out, ""),
+					"LC_ALL={locale} grep {shown:?}"
+				);
+			}
+		}
+	}
+
+	/// The byte sequences that are characters to the C library in a UTF-8
+	/// locale: two- to four-byte forms at the edges of their ranges, and the
+	/// four-byte forms from `F4 90 80 80` to `F7 BF BF BF` (U+110000 to
+	/// U+1FFFFF), which `str::from_utf8` refuses.
+	const CHARACTER_SEQUENCES: &[&[u8]] = &[
+		b"\xc2\x80",
+		b"\xdf\xbf",
+		b"\xe0\xa0\x80",
+		b"\xed\x9f\xbf",
+		b"\xef\xbf\xbf",
+		b"\xf0\x90\x80\x80",
+		b"\xf3\xbf\xbf\xbf",
+		b"\xf4\x8f\xbf\xbf",
+		b"\xf4\x90\x80\x80",
+		b"\xf4\xbf\xbf\xbf",
+		b"\xf5\x80\x80\x80",
+		b"\xf7\xbf\xbf\xbf",
+	];
+
+	/// The byte sequences that are encoding errors to the C library in a
+	/// UTF-8 locale: overlong forms, surrogates, forms of five and six bytes,
+	/// a lead byte past `F7`, a lone continuation byte, and forms cut short.
+	const ERROR_SEQUENCES: &[&[u8]] = &[
+		b"\xc0\xaf",
+		b"\xc0\x80",
+		b"\xe0\x80\x9f",
+		b"\xf0\x80\x80\x80",
+		b"\xf0\x8f\xbf\xbf",
+		b"\xed\xa0\x80",
+		b"\xed\xbf\xbf",
+		b"\xf8\x88\x80\x80",
+		b"\xfc\x84\x80\x80\x80",
+		b"\xfe",
+		b"\xff",
+		b"\x80",
+		b"\xc2",
+		b"\xe1\x8a",
+		b"\xf4\x90\x80",
+		b"\xf4\x90\x80\x80\x80",
+	];
+
+	/// Whether a byte sequence is an encoding error is the C library's
+	/// reading, as GNU grep takes it with `mbrlen`, and not Rust's. In a UTF-8
+	/// locale a four-byte form from `F4 90 80 80` to `F7 BF BF BF` (U+110000
+	/// to U+1FFFFF) is a character, so a line that holds one is printed and
+	/// the input is not reported; an overlong form (`C0 AF`, `F0 80 80 80`),
+	/// a surrogate (`ED A0 80`), a lead byte past `F7`, a lone continuation
+	/// byte, and a form the line or a byte that is not a continuation cuts
+	/// short (`E1 8A`) are encoding errors: the line is left unprinted and the
+	/// input reported. Under `-o` a match that is such a character is
+	/// printed, and a match that holds an error ends its line. Failure mode:
+	/// the check was `str::from_utf8`, which refuses a four-byte form past
+	/// U+10FFFF, so `grep fox` on the lines `fox` and `fox\xf4\x90\x80\x80fox`
+	/// left the second out and reported the input. Each expectation is GNU
+	/// grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_c_library_decides_which_byte_sequences_are_encoding_errors() {
+		let report = "grep: (standard input): binary file matches\n";
+		for locale in ["C.UTF-8", "en_US.UTF-8", "de_DE.UTF-8"] {
+			if !crate::locale::locale_loadable(locale, nix::libc::LC_ALL_MASK) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (sequences, printed) in [(CHARACTER_SEQUENCES, true), (ERROR_SEQUENCES, false)] {
+				for sequence in sequences {
+					let stdin = [&b"fox\n"[..], b"fox", sequence, b"fox\n"].concat();
+					let want = match printed {
+						true => (0, stdin.clone(), String::new()),
+						false => (0, b"fox\n".to_vec(), report.to_owned()),
+					};
+					let found = run_bytes(&[b"fox"], &stdin, locale).await;
+					assert_eq!(found, want, "LC_ALL={locale} grep fox on {}", stdin.escape_ascii());
+				}
+			}
+			// A form the end of the line cuts short.
+			for end in [&b"\xe1\x8a"[..], b"\xf4\x90\x80"] {
+				let stdin = [&b"fox\nfox"[..], end, b"\n"].concat();
+				let want = (0, b"fox\n".to_vec(), report.to_owned());
+				let found = run_bytes(&[b"fox"], &stdin, locale).await;
+				assert_eq!(found, want, "LC_ALL={locale} grep fox on {}", stdin.escape_ascii());
+			}
+			// Under `-o` the match is the unit.
+			for (pattern, want) in [
+				(&b"\xf4\x90\x80\x80"[..], (0, b"fox\n\xf4\x90\x80\x80\nfox\n".to_vec(), String::new())),
+				(&b"\xf8\x88\x80\x80"[..], (0, b"fox\n".to_vec(), report.to_owned())),
+			] {
+				let stdin = [&b"fox"[..], pattern, b"fox\n"].concat();
+				let found = run_bytes(&[b"-o", b"-e", b"fox", b"-e", pattern], &stdin, locale).await;
+				assert_eq!(found, want, "LC_ALL={locale} grep -o on {}", stdin.escape_ascii());
+			}
+		}
+	}
+
+	/// Where the C library's decoder cannot be had (another C library, or a
+	/// locale name this process does not load as UTF-8), a rule written out
+	/// reads a byte sequence as glibc's decoder does: the sequences of
+	/// [`CHARACTER_SEQUENCES`] are characters and those of [`ERROR_SEQUENCES`]
+	/// are errors, also where one ends the line. Failure mode: the rule was
+	/// `str::from_utf8`'s, so a four-byte form past U+10FFFF was an error.
+	#[test]
+	fn the_rule_written_out_reads_byte_sequences_as_the_c_library_does() {
+		for (sequences, error) in [(CHARACTER_SEQUENCES, false), (ERROR_SEQUENCES, true)] {
+			for sequence in sequences {
+				let line = [&b"fox"[..], sequence, b"fox\n"].concat();
+				assert_eq!(has_encoding_error(&line, None), error, "{}", line.escape_ascii());
+			}
+		}
+		for end in [&b"\xe1\x8a"[..], b"\xf4\x90\x80"] {
+			let line = [&b"fox"[..], end].concat();
+			assert!(has_encoding_error(&line, None), "{}", line.escape_ascii());
 		}
 	}
 }

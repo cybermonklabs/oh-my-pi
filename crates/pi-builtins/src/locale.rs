@@ -740,6 +740,140 @@ unsafe fn codeset_of_locale(handle: libc::locale_t) -> *mut libc::c_char {
 	unsafe { nl_langinfo_l(libc::CODESET, handle) }
 }
 
+/// The C library's decoder of the characters of the shell's `LC_CTYPE`, where
+/// that is a UTF-8 locale, asked about the byte sequences of a line that
+/// `str::from_utf8` refuses.
+///
+/// GNU grep tells an encoding error with `mbrlen`, which on glibc reads a
+/// four-byte form from `F4 90 80 80` to `F7 BF BF BF` (U+110000 to U+1FFFFF)
+/// as a character, where `str::from_utf8` refuses it; both refuse an overlong
+/// form, a surrogate, a lead byte past `F7`, a lone continuation byte and a
+/// truncated form. So the question goes to the C library at each such
+/// sequence, and nothing is asked of a line that is UTF-8.
+///
+/// The locale is loaded in this process, under the name the shell's
+/// `LC_CTYPE` gives, and kept only where its codeset is UTF-8, as the
+/// shell's is ([`ctype_is_utf8`]): for a UTF-8 codeset the decoder is the C
+/// library's own whatever data the name was found in, so a name this
+/// process's locale environment finds differently from the shell's costs
+/// nothing. Where it cannot be had, the caller reads the sequences as glibc
+/// does by rule.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) struct CharDecoder {
+	handle: libc::locale_t,
+}
+
+// SAFETY: a locale object is not written once `newlocale` has made it, and
+// `uselocale` only points the calling thread at it, so threads may share one.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe impl Send for CharDecoder {}
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe impl Sync for CharDecoder {}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl CharDecoder {
+	/// The decoder of the shell's `LC_CTYPE`, where that name loads here with
+	/// a UTF-8 codeset.
+	pub(crate) fn ask(host: &Host) -> Option<Self> {
+		let name = shell_locale(host, "LC_CTYPE")?;
+		if reads_as_a_composite(name) {
+			return None;
+		}
+		let name = std::ffi::CString::new(name).ok()?;
+		// SAFETY: `name` is a valid NUL-terminated string; a non-null result is
+		// a fresh locale object, owned by the value made here and freed by its
+		// `Drop`, and its codeset string lives until then.
+		unsafe {
+			let handle = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
+			if handle.is_null() {
+				return None;
+			}
+			let decoder = Self { handle };
+			let codeset = std::ffi::CStr::from_ptr(codeset_of_locale(handle));
+			codeset.to_str().ok().filter(|codeset| is_utf8_charset(codeset)).map(|_| decoder)
+		}
+	}
+
+	/// The length of the character that `bytes` begins, or `None` where the C
+	/// library reads them as an encoding error: no character, or the start of
+	/// one that `bytes` ends before. Where the thread cannot be pointed at the
+	/// locale, [`written_out_char_len`] answers.
+	pub(crate) fn char_len(&self, bytes: &[u8]) -> Option<usize> {
+		unsafe extern "C" {
+			// The libc crate binds `mbrtowc` for no glibc target.
+			fn mbrtowc(
+				pwc: *mut libc::wchar_t,
+				s: *const libc::c_char,
+				n: libc::size_t,
+				ps: *mut libc::mbstate_t,
+			) -> libc::size_t;
+		}
+		/// The longest a character is, in bytes, in a glibc locale.
+		const MB_LEN_MAX: usize = 16;
+		let available = bytes.len().min(MB_LEN_MAX);
+		// SAFETY: `bytes` holds `available` readable bytes; the all-zero
+		// `mbstate_t` is the initial conversion state; `uselocale` sets this
+		// thread's locale alone, and the previous one is put back before
+		// returning, with no await in between.
+		let length = unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				// `uselocale` failed and left the thread's locale as it was, so
+				// `mbrtowc` would answer for that locale and read every byte as
+				// a character: the rule written out answers instead. glibc does
+				// not fail for a locale object `newlocale` made, so no test
+				// reaches this.
+				return written_out_char_len(bytes);
+			}
+			let mut state: libc::mbstate_t = std::mem::zeroed();
+			let length = mbrtowc(std::ptr::null_mut(), bytes.as_ptr().cast(), available, &mut state);
+			libc::uselocale(previous);
+			length
+		};
+		// 0 is the NUL character, which no sequence asked about is; the
+		// largest two values are `(size_t) -1` (invalid) and `(size_t) -2`
+		// (incomplete).
+		(length != 0 && length < usize::MAX - 1).then_some(length)
+	}
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for CharDecoder {
+	fn drop(&mut self) {
+		// SAFETY: `handle` is the locale object that `ask` made, freed once.
+		unsafe { libc::freelocale(self.handle) };
+	}
+}
+
+/// Elsewhere GNU grep's C library is not the one asked: no decoder.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) struct CharDecoder;
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+impl CharDecoder {
+	pub(crate) fn ask(_host: &Host) -> Option<Self> {
+		None
+	}
+
+	pub(crate) fn char_len(&self, _bytes: &[u8]) -> Option<usize> {
+		None
+	}
+}
+
+/// The length of the character that `bytes` begins, for the sequences that
+/// `str::from_utf8` refuses, as glibc's UTF-8 decoder reads them: a four-byte
+/// form from `F4 90 80 80` to `F7 BF BF BF` (U+110000 to U+1FFFFF) is a
+/// character, and every other sequence it refuses (an overlong form, a
+/// surrogate, a lead byte past `F7`, a lone continuation byte, a form cut
+/// short) is not. It stands in for [`CharDecoder`] where the C library cannot
+/// be asked.
+pub(crate) fn written_out_char_len(bytes: &[u8]) -> Option<usize> {
+	(bytes.len() >= 4
+		&& (0xF4..=0xF7).contains(&bytes[0])
+		&& bytes[1..4].iter().all(|byte| byte & 0xC0 == 0x80))
+	.then_some(4)
+}
+
 /// Whether an entry of `value` makes `name` resolve against the working
 /// directory of whichever process libc runs in.
 ///
