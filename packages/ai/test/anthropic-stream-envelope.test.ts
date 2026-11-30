@@ -712,8 +712,9 @@ describe("anthropic stream envelope handling", () => {
 			true,
 		],
 		["none", { type: "api_error", message: "invalid response" }, undefined, undefined, 1, false],
-		// Streamed rate limits/overloads carry the HTTP status of the same refusal.
-		["none", rateLimited, undefined, 429, 11, true],
+		// Streamed rate limits/overloads carry the HTTP status of the same refusal. The provider
+		// retries a streamed overload; a streamed rate limit goes to its caller after one request.
+		["none", rateLimited, undefined, 429, 1, true],
 		["none", overloaded, undefined, 529, 11, true],
 	])(
 		"classifies an in-band error frame after the %s prefix: %j",
@@ -736,6 +737,81 @@ describe("anthropic stream envelope handling", () => {
 			expect(contentOf(result)).toEqual(content);
 		},
 	);
+
+	it("keeps a rate limit inside an open message a 429 refusal, not a stream truncation", async () => {
+		// A rate limit is the provider refusing the request rate, not a cut wire:
+		// read as a truncation, turn recovery would resend the whole context at
+		// once to continue the committed text instead of waiting out the limit.
+		// The `open` rate-limit row of the table above checks the same frame; this
+		// case is the change's own regression test and stays with it.
+		const bodies = stubCreate(() =>
+			rawSse([
+				...openMessageFrames("Here is the first half"),
+				sseFrame({
+					type: "error",
+					error: { type: "rate_limit_error", message: "This request would exceed your rate limit." },
+				}),
+			]),
+		);
+
+		const { result } = await run();
+
+		expect(bodies).toHaveLength(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+		const errorMessage = result.errorMessage ?? "";
+		expect(errorMessage).toContain("rate_limit_error");
+		expect(AIError.isStreamEnvelopeTruncationText(errorMessage)).toBe(false);
+		expect(contentOf(result)).toEqual([{ type: "text", text: "Here is the first half" }]);
+	});
+
+	it("hands a rate_limit_error frame before message_start on after one request, and still retries an HTTP 429 and an overload frame", async () => {
+		// Regression: a rate limit the API streams before the response begins is
+		// sent again by the provider up to ten times within a minute, the whole
+		// request each time, before turn recovery can wait out the limit; every
+		// resend is one more request against the same per-minute limit.
+		const rateLimitBody = {
+			type: "error",
+			error: { type: "rate_limit_error", message: "This request would exceed your rate limit." },
+		};
+		const bodies = stubCreate(() => rawSse([sseFrame(rateLimitBody)]));
+		const providerRetryWait = vi.fn(async () => {});
+
+		const { result } = await run({ providerRetryWait });
+
+		expect(bodies).toHaveLength(1);
+		expect(providerRetryWait).not.toHaveBeenCalled();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+		expect(result.errorMessage).toContain("rate_limit_error");
+		vi.restoreAllMocks();
+
+		// The provider still sends the request again for an HTTP 429 response and
+		// for an overload it streams before the response begins.
+		const refusals: MockReply[] = [
+			{
+				async asResponse() {
+					throw await AIError.AnthropicApiError.fromResponse(
+						new Response(JSON.stringify(rateLimitBody), {
+							status: 429,
+							headers: { "content-type": "application/json", "request-id": "req_http_429" },
+						}),
+					);
+				},
+			},
+			rawSse([sseFrame({ type: "error", error: overloaded })]),
+		];
+		for (const refusal of refusals) {
+			const attempts = stubCreate(attempt => (attempt === 1 ? refusal : rawSse(textFrames("after the retry"))));
+
+			const { result: retried } = await run({ providerRetryWait: async () => {} });
+
+			expect(attempts).toHaveLength(2);
+			expect(retried.stopReason).toBe("stop");
+			expect(contentOf(retried)).toEqual([{ type: "text", text: "after the retry" }]);
+			vi.restoreAllMocks();
+		}
+	});
 
 	it("retries a stream cut before any stop_reason when no content streamed", async () => {
 		// Only message_start arrived. (Any content_block_start already marks the stream replay-unsafe.)
