@@ -3477,8 +3477,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const inFlightEpoch = this.#beginInFlight();
 				try {
 					// The turn applies the extensions' system prompt, as every run start does. A run that started during
-					// the preparation keeps its own, and refuses this delivery as busy; an abort during it folds the results
-					// into context as the interrupt above does, unless the transcript they were sent to was replaced.
+					// the preparation keeps its own and takes the deliveries as asides, as an IRC wake's records go to a
+					// running turn, so a delivery with no receipt is not lost; an abort during it folds the results into
+					// context as the interrupt above does, unless the transcript they were sent to was replaced.
 					const sessionGeneration = this.#sessionGeneration;
 					const preparation = await this.#prepareAgentStart(
 						first,
@@ -3489,7 +3490,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						"direct",
 						"wake",
 					);
-					if (this.agent.state.isStreaming) throw new AgentBusyError();
+					if (this.#sessionGeneration === sessionGeneration && this.agent.state.isStreaming) {
+						this.#irc.queueAside(messages);
+						return;
+					}
 					if (preparation.commit() === undefined) {
 						if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn(messages);
 						return;
@@ -12856,10 +12860,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** @returns true iff `agent.prompt` was actually invoked. An abort or session-generation
 	 *  change racing the usage-aware preflight can return before dispatch — callers that treat
 	 *  this as proof of agent work (e.g. suppressing a local prompt_result because agent events
-	 *  are expected) must not assume dispatch happened just because this was awaited. */
+	 *  are expected) must not assume dispatch happened just because this was awaited. A message
+	 *  whose preparation an abort cancels stays in the transcript without a turn, and one whose
+	 *  preparation a run outlasts goes to that run as an aside; with `callerKeepsMessage` the
+	 *  caller keeps it in both cases instead. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
-		options?: { acceptTerminalEmptyStop?: boolean },
+		options?: { acceptTerminalEmptyStop?: boolean; callerKeepsMessage?: boolean },
 	): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
 		// The record is out of every queue for the whole of this call, so it is invisible to
@@ -12871,6 +12878,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionGeneration = this.#sessionGeneration;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		let runStartedMeanwhile = false;
 		try {
 			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
@@ -12878,9 +12886,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
-			const prepared = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration);
-			if (!prepared) return false;
-			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
+			const preparation = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration);
+			// No await may separate these checks from the dispatch. A run that started during the preparation keeps
+			// its own system prompt: the message goes to it as an aside, as an IRC wake's records do, and has a turn of
+			// its own if that run ends before taking it.
+			if (this.#sessionGeneration === sessionGeneration && this.agent.state.isStreaming) {
+				runStartedMeanwhile = true;
+				if (!options?.callerKeepsMessage) {
+					this.#turnRequestingAsides.set(message, this.#userInterruptCount);
+					this.#irc.queueAside([message]);
+				}
+				return false;
+			}
+			const preparedMessages = preparation.commit();
+			if (!preparedMessages) {
+				// Kept in the transcript without a turn, dropped only when the session it belonged to is gone.
+				if (!options?.callerKeepsMessage && !(await this.#sessionGenerationChanged(sessionGeneration))) {
+					this.#recordWithoutTurn([message]);
+				}
+				return false;
+			}
+			const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
 			// prompt must keep parking through it — waking on this claim
@@ -12889,8 +12915,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#waitForPostPromptRecovery();
 			return true;
 		} finally {
-			// The per-turn before_agent_start override lives only for this turn.
-			this.#tools.clearTurnSystemPromptOverride();
+			// The per-turn before_agent_start override lives only for this turn; a run that started meanwhile owns it.
+			if (!runStartedMeanwhile) this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#endInFlight(inFlightEpoch);
@@ -12900,24 +12926,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * A user-authored message starts user work, so it gets the same before_agent_start preparation as a
-	 * prompt; an agent-attributed wake gets the wake preparation, which applies the handlers' system prompt
-	 * alone. Returns the messages to send, or undefined when preparation was cancelled: the message is then
-	 * kept in the transcript without a turn (dropped only when the session it belonged to is gone).
+	 * Prepares the turn a triggered message starts. A user-authored message starts user work, so it gets the same
+	 * before_agent_start preparation as a prompt; an agent-attributed wake gets the wake preparation, which applies the
+	 * handlers' system prompt alone. A preparation that fails keeps the message in the transcript without a turn
+	 * (dropped only when the session it belonged to is gone).
 	 */
 	async #prepareTriggeredTurn(
 		message: CustomMessage,
 		signal: AbortSignal,
 		sessionGeneration: number,
-	): Promise<AgentMessage[] | undefined> {
+	): Promise<QueuedMessagePreparation> {
 		const userAuthored = isUserAuthoredQueuedMessage(message);
 		const images =
 			!userAuthored || typeof message.content === "string"
 				? []
 				: message.content.filter((part): part is ImageContent => part.type === "image");
-		let preparedMessages: readonly AgentMessage[] | undefined;
 		try {
-			const preparation = await this.#prepareAgentStart(
+			return await this.#prepareAgentStart(
 				message,
 				userAuthored ? this.#getCustomMessageTextContent(message) : "",
 				images.length > 0 ? images : undefined,
@@ -12926,16 +12951,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				"direct",
 				userAuthored ? "prompt" : "wake",
 			);
-			preparedMessages = preparation.commit();
 		} catch (error) {
 			if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn([message]);
 			throw error;
 		}
-		if (!preparedMessages) {
-			if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn([message]);
-			return undefined;
-		}
-		return [message, ...preparedMessages];
 	}
 
 	/** Queue a custom message without starting a turn, matching steer/follow-up/aside delivery. */
@@ -13316,12 +13335,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
+					callerKeepsMessage: true,
 				});
 				// An interrupt during the usage-aware preflight (quota-health lookup, fallback
-				// confirmation) returns before any dispatch. The message asked for a turn and the user
-				// stopped it, which is the documented fold: keep it instead of dropping it. A session
-				// change takes it with the outgoing transcript, as above (a rolled-back switch restores
-				// the generation, so wait that out first).
+				// confirmation) or the turn's preparation returns before any dispatch. The message asked
+				// for a turn and the user stopped it, which is the documented fold: keep it, once, instead
+				// of dropping it. A session change takes it with the outgoing transcript, as above (a
+				// rolled-back switch restores the generation, so wait that out first).
 				if (!outcome.sessionClaimed && !(await this.#sessionGenerationChanged(sessionGeneration))) {
 					// A transition that has disconnected the agent but not yet cleared the queues takes
 					// this record the way the transition branch above hands one over: it clears the
@@ -13332,6 +13352,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							userInterruptCount,
 							sessionGeneration,
 						});
+					} else if (this.agent.state.isStreaming) {
+						// A run that started during the preparation takes it, as the streaming branch above does.
+						if (options.triggerTurn) this.#turnRequestingAsides.set(normalizedAppMessage, userInterruptCount);
+						this.#irc.queueAside([normalizedAppMessage]);
 					} else this.#recordWithoutTurn([normalizedAppMessage]);
 				}
 			} finally {

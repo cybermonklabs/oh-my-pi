@@ -149,10 +149,16 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expectContinues(prompted, continuation);
 	}, 60_000);
 
-	it("C1: an IRC wake and a job result's run carry the hook's block", async () => {
+	it("C1: a job result's run, the first of its process, and an IRC wake after a base rebuild carry the hook's block", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-wake-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 		const { requests } = await runProcess(dir, undefined, async (session, nextRequest) => {
+			const manager = session.asyncJobManager;
+			if (!manager) throw new Error("Expected the session's job manager");
+			manager.register("bash", "build", async () => "build passed", { id: "job-1", ownerId: MAIN_AGENT_ID });
+			await session.settleAsyncWork();
+			// The rebuilt base leaves the job run's override behind, so only the wake's own preparation adds the block.
+			await session.refreshBaseSystemPrompt();
 			const woken = nextRequest();
 			await session.deliverIrcMessage({
 				id: "irc-1",
@@ -163,17 +169,13 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			});
 			await woken;
 			await session.waitForIdle();
-			const manager = session.asyncJobManager;
-			if (!manager) throw new Error("Expected the session's job manager");
-			manager.register("bash", "build", async () => "build passed", { id: "job-1", ownerId: MAIN_AGENT_ID });
-			await session.settleAsyncWork();
 			await session.prompt("task");
 		});
 
-		const [wake, jobResult, prompted] = requests;
-		expectContinues(wake, jobResult);
-		expectContinues(jobResult, prompted);
-		expect(copiesIn(wake?.system, GUIDE)).toBe(1);
+		const [jobResult, wake, prompted] = requests;
+		expectContinues(jobResult, wake);
+		expectContinues(wake, prompted);
+		expect(copiesIn(jobResult?.system, GUIDE)).toBe(1);
 	}, 60_000);
 
 	it("C2: a restarted process's first card-started request continues the last request before the restart", async () => {
