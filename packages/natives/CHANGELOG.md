@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- The transcript scans read a session line that holds half a surrogate pair with U+FFFD in its place, instead of skipping the message or `entry_patch` record on that line ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 - SQLite lock protection now installs under PRoot instead of warning that the Bun build lacks it ([#18421](https://github.com/can1357/oh-my-pi/issues/18421)).
 - Fixed `PowerAssertion.start()` and desktop application listing and launching on Linux leaving one idle thread per CPU behind the first time they were used ([#20385](https://github.com/can1357/oh-my-pi/pull/20385) by [@iliaal](https://github.com/iliaal))
 - Leftover-process reaping no longer fails after every turn on Android/Termux, where `/proc/stat` is unreadable: the kernel boot time now comes from the system clock instead ([#20984](https://github.com/can1357/oh-my-pi/issues/20984), [#20991](https://github.com/can1357/oh-my-pi/pull/20991) by [@koeria](https://github.com/koeria)).
