@@ -978,16 +978,19 @@ async function sendOpenAiRemoteCompaction(
 	const isAzureOpenAiResponses = (model.remoteCompaction?.api ?? model.api) === "azure-openai-responses";
 	const isCodexResponses =
 		model.provider === "openai-codex" || (model.remoteCompaction?.api ?? model.api) === "openai-codex-responses";
+	const resolveHeaders = model.resolveHeaders;
+	const configuredHeaders = resolveHeaders ? await untilAborted(signal, () => resolveHeaders(signal)) : model.headers;
+	signal?.throwIfAborted();
 	const headers: Record<string, string> = isAzureOpenAiResponses
 		? {
 				"content-type": "application/json",
 				"api-key": apiKey,
-				...model.headers,
+				...configuredHeaders,
 			}
 		: {
 				"content-type": "application/json",
 				Authorization: `Bearer ${apiKey}`,
-				...model.headers,
+				...configuredHeaders,
 			};
 	// Same gate as the V2 request, against the request this compaction actually
 	// sends. Azure keeps its plain header shape (V2 skips the cascade there too).
