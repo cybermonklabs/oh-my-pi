@@ -756,6 +756,79 @@ describe("AgentSession aside delivery", () => {
 		// The job manager's dispose waits up to 3 s for the delivery while its receipt is pending.
 	}, 15_000);
 
+	it("discards a job result's receipt when the session is disposed while its turn's preparation waits for the deferred extensions and no other run streams", async () => {
+		const modelRegistry = new ModelRegistry(authStorage);
+		const mock = createMockModel({ provider: "openai", id: "gpt-test", responses: [{ content: ["done"] }] });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
+		settings.setModelRole("default", `${mock.model.provider}/${mock.model.id}`);
+		// The session uses the manager without owning it, so its dispose does not wait for the pending delivery.
+		const manager = new AsyncJobManager({});
+		const current = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings,
+			modelRegistry,
+			toolRegistry: new Map(),
+			agentId: "Main",
+			asyncJobManager: manager,
+		});
+		session = current;
+		const loadStarted = Promise.withResolvers<void>();
+		const releaseLoad = Promise.withResolvers<void>();
+		current.setDeferredExtensionLoader(async () => {
+			loadStarted.resolve();
+			await releaseLoad.promise;
+		});
+		const flushed = Promise.withResolvers<void>();
+		const flush = current.yieldQueue.flush.bind(current.yieldQueue);
+		spyOn(current.yieldQueue, "flush").mockImplementation(async (mode, signal) => {
+			try {
+				await flush(mode, signal);
+			} finally {
+				if (mode === "idle") flushed.resolve();
+			}
+		});
+		const enqueue = spyOn(current.yieldQueue, "enqueueWithReceipt");
+
+		// The result's turn waits in its preparation for the extensions the startup deferred, a wait no abort ends.
+		manager.register("bash", "build", async () => "BUILD_RESULT_TEXT", { id: "job-1", ownerId: "Main" });
+		await loadStarted.promise;
+		const receipt = enqueue.mock.results[0]?.value as Promise<void> | undefined;
+		if (!receipt) throw new Error("Expected the job result's delivery");
+		const delivery: { outcome?: "delivered" | "discarded"; discardReason?: string } = {};
+		const settled = receipt.then(
+			() => {
+				delivery.outcome = "delivered";
+			},
+			(error: unknown) => {
+				delivery.outcome = "discarded";
+				delivery.discardReason = error instanceof Error ? error.message : String(error);
+			},
+		);
+
+		// The dispose ends while the preparation still waits, with no run streaming. It waits up to 5 s for the
+		// delivery's flush, which the loader holds.
+		await current.dispose();
+		expect(current.agent.state.isStreaming).toBe(false);
+		expect(delivery.outcome).toBeUndefined();
+
+		// The preparation ends on a disposed session, where nothing takes the result.
+		releaseLoad.resolve();
+		await flushed.promise;
+		await settled;
+		expect(delivery.outcome).toBe("discarded");
+		expect(delivery.discardReason).toBe("Session disposed before the records reached it");
+		expect(JSON.stringify(current.agent.state.messages)).not.toContain("BUILD_RESULT_TEXT");
+		expect(mock.calls).toHaveLength(0);
+		await manager.dispose();
+	}, 15_000);
+
 	it("a stranded aside queued during an aborted turn does not leak into the target session (switchSession)", async () => {
 		const sessionDir = path.join(tempDir.path(), "sessions");
 		const modelRegistry = new ModelRegistry(authStorage);

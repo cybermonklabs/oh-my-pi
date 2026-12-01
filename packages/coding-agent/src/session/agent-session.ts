@@ -3544,7 +3544,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// transcript, or is discarded with it by a transition or a dispose that clears it first. An abort
 					// cancels the flush's `signal`, which ends the preparation's waits and hooks at once, since abort()
 					// waits for this flush; it folds the results into context as the interrupt above does, unless the
-					// transcript they were sent to was replaced.
+					// transcript they were sent to was replaced or the session was disposed.
 					const sessionGeneration = this.#sessionGeneration;
 					const preparation = await this.#prepareAgentStart(
 						first,
@@ -3555,19 +3555,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						"direct",
 						"wake",
 					);
+					// A dispose during the preparation leaves no turn to take them and no transcript to fold them into: a
+					// run streaming now is being ended, a deferred extension load the preparation waited for can outlast
+					// the dispose's drain, and the dispose's own discard of what its queues held may have run already.
+					if (this.#isDisposed) {
+						discardRecordReceipts(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+						return;
+					}
 					if (this.#sessionGeneration === sessionGeneration && this.agent.state.isStreaming) {
-						// A dispose during the preparation leaves no turn to take them: the run streaming now is being
-						// ended, and the dispose's own discard of what its queues held may have run already.
-						if (this.#isDisposed) {
-							discardRecordReceipts(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
-							return;
-						}
 						this.#irc.queueAside(messages);
 						return "deferred";
 					}
 					if (preparation.commit() === undefined) {
 						if (await this.#sessionGenerationChanged(sessionGeneration)) {
 							discardRecordReceipts(messages, new Error(RECORDS_LEFT_WITH_SESSION));
+						} else if (this.#isDisposed) {
+							// The generation wait above can span a dispose as well.
+							discardRecordReceipts(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 						} else {
 							this.#recordWithoutTurn(messages);
 						}
