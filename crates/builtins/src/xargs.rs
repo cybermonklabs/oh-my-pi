@@ -1278,6 +1278,363 @@ mod tests {
 		);
 	}
 
+	/// The command the size tests run: it prints how many input arguments
+	/// its line had.
+	#[cfg(target_os = "linux")]
+	const COUNT_ARGS: &str = "printf \"%s\\n\" \"$#\"";
+
+	/// The input arguments of the line `-t` traced in `trace`, all of them
+	/// `WORD`s of 255 bytes.
+	#[cfg(target_os = "linux")]
+	fn traced_words(trace: &str) -> usize {
+		trace.split(' ').filter(|word| word.len() == 255).count()
+	}
+
+	/// Asserts that `ran` holds every one of `words` once, in order.
+	#[cfg(target_os = "linux")]
+	fn assert_ran_once_in_order(ran: &[Vec<&str>], words: &[String]) {
+		let ran: Vec<&str> = ran.concat();
+		let misplaced = ran.iter().zip(words).position(|(ran, word)| *ran != word.as_str());
+		assert!(
+			ran.len() == words.len() && misplaced.is_none(),
+			"{} arguments ran of {}; the first out of place is at {misplaced:?}",
+			ran.len(),
+			words.len()
+		);
+	}
+
+	/// `sh` behind a symlink at a path of about 3500 bytes (the directory goes
+	/// with the guard). Linux's `execve` counts the program's path with the
+	/// command line, while xargs counts only the command line and the
+	/// environment against `sysconf(_SC_ARG_MAX)`, with 2048 bytes to spare:
+	/// Linux refuses a line xargs filled ([`crate::host::exec_refusal`] has
+	/// both kernels' rules).
+	#[cfg(target_os = "linux")]
+	fn sh_at_a_long_path() -> (tempfile::TempDir, String) {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let mut path = dir.path().to_path_buf();
+		while path.as_os_str().len() < 3300 {
+			path.push("d".repeat(250));
+		}
+		std::fs::create_dir_all(&path).expect("long directory");
+		path.push("sh");
+		std::os::unix::fs::symlink("/bin/sh", &path).expect("sh symlink");
+		let path = path.into_os_string().into_string().expect("utf-8 path");
+		assert!(path.len() < 4000, "{} bytes is too close to PATH_MAX", path.len());
+		(dir, path)
+	}
+
+	/// A full line the kernel refuses as too long runs again as two halves,
+	/// first half first, as GNU xargs retries it: every input argument still
+	/// runs once, in order. Lines that fit (a short last one) are left whole.
+	///
+	/// Whether the kernel refuses the line xargs filled is the kernel's rule
+	/// ([`crate::host::exec_refusal`]): Linux does here, for the long path of
+	/// `sh` it copies a second time; gVisor counts no pointers and not the
+	/// environment with the arguments, and runs it. So after the run the test
+	/// asks the kernel about that first, full line itself, with the same
+	/// program, environment and directory, and holds xargs to the answer:
+	/// halved when refused, run whole when not. It says on stderr which it
+	/// saw. The halving itself is proved on any kernel by
+	/// `a_refused_line_is_halved_in_order`.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_line_the_kernel_refuses_as_too_long_runs_as_halves() {
+		let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
+		// More input than one line holds, so the first line is a full one.
+		let words: Vec<String> = (0..arg_max / 256).map(|i| format!("{i:07}{}", "x".repeat(248))).collect();
+		let input = words.join("\n") + "\n";
+		let (_dir, sh) = sh_at_a_long_path();
+		let command = [sh.as_str(), "-c", crate::host::SHOW_ARGS, "sh"];
+		let cwd = std::env::temp_dir();
+		let argv: Vec<&str> = std::iter::once("-t").chain(command).collect();
+		let (code, stdout, stderr) = xargs_in(&cwd, &argv, &input).await;
+		// `-t` traces each line before it is tried.
+		let (traces, reported): (Vec<&str>, Vec<&str>) = stderr.lines().partition(|line| line.starts_with(&sh));
+		assert_eq!((code, reported), (0, vec![]), "every line runs, and nothing else is reported");
+		let ran = crate::host::lines_run(&stdout);
+		assert_ran_once_in_order(&ran, &words);
+		let tried: Vec<usize> = traces.iter().map(|trace| traced_words(trace)).collect();
+		let full = tried[0];
+		// The kernel's answer for that first, full line, asked as the test
+		// runner asked it (`run_extra`: this process's environment).
+		let line: Vec<&str> = command.into_iter().chain(words[..full].iter().map(String::as_str)).collect();
+		let strings: usize = line.iter().map(|word| word.len() + 1).sum();
+		let env: HashMap<String, String> = std::env::vars().collect();
+		let limits = crate::host::exec_limits();
+		// Past libtest's capture, so a passing run's log says which it saw.
+		let mut said = std::io::stderr().lock();
+		if crate::host::exec_refusal(&line, &env, &cwd).is_some() {
+			assert!(
+				ran[0].len() < full && tried.get(1) == Some(&(full / 2)),
+				"{limits}: the kernel refuses the first, full line of {full} arguments, which was not halved: {} ran \
+				 first, and the next line tried had {:?}",
+				ran[0].len(),
+				tried.get(1)
+			);
+			let mut pieces = 0;
+			assert!(
+				ran.iter().any(|line| {
+					pieces += line.len();
+					pieces == full
+				}),
+				"the first lines run are not the pieces of the refused one"
+			);
+			let _ = writeln!(
+				said,
+				"{limits}: the kernel refused the full line of {full} arguments ({strings} bytes of strings) with \
+				 E2BIG, and xargs ran it as halves"
+			);
+		} else {
+			assert_eq!(ran[0].len(), full, "{limits}: the kernel runs the full line, so xargs must run it whole");
+			let _ = writeln!(
+				said,
+				"{limits}: the kernel ran the full line of {full} arguments ({strings} bytes of strings) whole: it \
+				 counts less than xargs does (gVisor counts no pointers, and the environment apart), so nothing \
+				 was halved"
+			);
+		}
+	}
+
+	/// One input argument the kernel refuses even on its own is GNU's error,
+	/// status 1, reported once, and nothing runs.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn one_argument_too_long_on_its_own_is_an_error() {
+		let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
+		let (_dir, sh) = sh_at_a_long_path();
+		let command = [sh.as_str(), "-c", COUNT_ARGS, "sh"];
+		// The longest argument xargs fits after this command, as it counts:
+		// each word with its NUL and argv pointer, the environment likewise,
+		// and 2048 bytes to spare. Less a margin, the kernel still refuses it,
+		// for the program's path it copies besides, and on Linux for one string
+		// past MAX_ARG_STRLEN (128 KiB) at the usual stack sizes.
+		let word = |text: &str| text.len() + 1 + size_of::<*const u8>();
+		let env: usize = std::env::vars().map(|(name, value)| word(&name) + value.len() + 1).sum();
+		let room = arg_max - 2048 - env - command.iter().map(|text| word(text)).sum::<usize>();
+		let input = format!("{}\n", "x".repeat(room - word("") - 64));
+		let (code, stdout, stderr) = xargs_in(&std::env::temp_dir(), &command, &input).await;
+		assert_eq!((code, stdout.as_str()), (1, ""), "{stderr}");
+		assert_eq!(stderr, ARGUMENT_SIZE);
+	}
+
+	/// Runs `xargs ARGS true` over `input` against a system that refuses
+	/// lines of more than `most` input arguments with `errno`, answering none
+	/// of the first `held` lines before the last of them is asked for
+	/// ([`crate::host::Refusing`]): status, stderr, and what the system was
+	/// asked.
+	#[cfg(unix)]
+	async fn refusing(
+		args: &[&str],
+		input: &str,
+		most: usize,
+		errno: i32,
+		held: usize,
+	) -> (i32, String, crate::host::Refused) {
+		let (runner, seen) = crate::host::Refusing::new(1, most, errno);
+		let runner = Box::new(runner.holding_replies_until(held));
+		let argv: Vec<&str> = std::iter::once("xargs").chain(args.iter().copied()).chain(["true"]).collect();
+		let (code, _, stderr) =
+			crate::host::run_extra_with(&argv, input, &std::env::temp_dir(), &[], runner).await;
+		let seen = std::mem::take(&mut *seen.lock());
+		(code, stderr, seen)
+	}
+
+	/// [`refusing`]: status, stderr, the input argument counts of the lines
+	/// tried, and the arguments that ran.
+	#[cfg(unix)]
+	async fn refused_with(
+		args: &[&str],
+		input: &str,
+		most: usize,
+		errno: i32,
+		held: usize,
+	) -> (i32, String, Vec<usize>, Vec<String>) {
+		let (code, stderr, seen) = refusing(args, input, most, errno, held).await;
+		(code, stderr, seen.tried, seen.ran)
+	}
+
+	/// [`refused_with`] for the words `1` to `10`, one line at a time.
+	#[cfg(unix)]
+	async fn refused_above(most: usize, errno: i32) -> (i32, String, Vec<usize>, Vec<String>) {
+		refused_with(&[], "1 2 3 4 5 6 7 8 9 10\n", most, errno, 0).await
+	}
+
+	/// What xargs prints when a single argument is refused as too long.
+	#[cfg(unix)]
+	const ARGUMENT_SIZE: &str = "xargs: can't call exec() due to argument size restrictions\n";
+
+	/// A line refused down to one argument is the error: the retries stop
+	/// there, and the other half never starts. A `-I` line, which comes of
+	/// one input argument whole, is that error at once.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn retries_stop_at_a_single_argument_the_system_refuses() {
+		let (code, stderr, tried, ran) = refused_above(0, libc::E2BIG).await;
+		assert_eq!((code, stderr.as_str()), (1, ARGUMENT_SIZE));
+		assert_eq!(tried, [10, 5, 2, 1]);
+		assert!(ran.is_empty(), "{ran:?}");
+
+		let (runner, seen) = crate::host::Refusing::new(1, 0, libc::E2BIG);
+		let argv = ["xargs", "-I", "{}", "true", "<{}>"];
+		let (code, _, stderr) =
+			crate::host::run_extra_with(&argv, "1 2 3\n", &std::env::temp_dir(), &[], Box::new(runner)).await;
+		assert_eq!((code, stderr.as_str()), (1, ARGUMENT_SIZE));
+		let seen = seen.lock();
+		assert_eq!(seen.tried, [1]);
+		assert!(seen.ran.is_empty(), "{:?}", seen.ran);
+	}
+
+	/// The words `0` to `count - 1`, one per input line.
+	#[cfg(unix)]
+	fn numbered(count: usize) -> (Vec<String>, String) {
+		let words: Vec<String> = (0..count).map(|n| n.to_string()).collect();
+		let input = words.join("\n") + "\n";
+		(words, input)
+	}
+
+	/// Thousands of refused lines that end together (`-P 0`) are retried
+	/// from one loop. Starting each retry from the reaping that found its
+	/// refusal nested once per refusal ended meanwhile, and overflowed the
+	/// stack.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn thousands_of_refused_lines_ending_together_are_all_retried() {
+		let (words, input) = numbered(16_384);
+		let lines = words.len() / 2;
+		let (code, stderr, tried, mut ran) =
+			refused_with(&["-P0", "-n2"], &input, 1, libc::E2BIG, lines).await;
+		assert_eq!((code, stderr.as_str()), (0, ""));
+		// Each line of two is refused, and its two halves run.
+		assert_eq!(tried.len(), 3 * lines);
+		ran.sort_by_key(|word| word.parse::<usize>().unwrap());
+		assert_eq!(ran, words);
+	}
+
+	/// The same when every retry is refused too: the first single argument
+	/// refused ends xargs with its error. Whether nothing more starts once
+	/// xargs has read that refusal is not checked here: thousands of replies
+	/// are in flight, and xargs may rightly start a line before the refusal
+	/// reaches it (see
+	/// `a_lone_refusal_found_while_finishing_stops_what_is_left`).
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn thousands_of_lines_refused_down_to_one_argument_end_in_one_error() {
+		let (words, input) = numbered(16_384);
+		let lines = words.len() / 2;
+		let (code, stderr, _, ran) = refused_with(&["-P0", "-n2"], &input, 0, libc::E2BIG, lines).await;
+		assert_eq!((code, stderr.as_str()), (1, ARGUMENT_SIZE));
+		assert!(ran.is_empty(), "{} arguments ran", ran.len());
+	}
+
+	/// A single argument refused while xargs waits for its last commands
+	/// stops it too: a line refused after it is not split, and nothing more
+	/// starts. Both lines start together (`-P 0`) and are answered together
+	/// once the second is asked for, the lone `1` first.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_lone_refusal_found_while_finishing_stops_what_is_left() {
+		let (code, stderr, seen) = refusing(&["-P0", "-L1"], "1\n2 3 4 5\n", 0, libc::E2BIG, 2).await;
+		assert_eq!((code, stderr.as_str()), (1, ARGUMENT_SIZE));
+		let after = &seen.after_lone_refusal;
+		assert!(after.is_empty(), "lines of {after:?} arguments started after the lone refusal");
+		assert_eq!(seen.tried, [1, 4]);
+		assert!(seen.ran.is_empty(), "{:?}", seen.ran);
+	}
+
+	/// `E2BIG` splits a line in halves, first half first, until each half
+	/// runs, whatever the size of its words.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_refused_line_is_halved_in_order() {
+		let short: Vec<String> = (1..=10).map(|n| n.to_string()).collect();
+		let long: Vec<String> = (1..=10).map(|n| format!("{n:0>1000}")).collect();
+		for words in [&short, &long] {
+			let input = words.join(" ") + "\n";
+			let (code, stderr, tried, ran) = refused_with(&[], &input, 3, libc::E2BIG, 0).await;
+			assert_eq!((code, stderr.as_str()), (0, ""), "{} bytes", words[0].len());
+			assert_eq!(tried, [10, 5, 2, 3, 5, 2, 3], "{} bytes", words[0].len());
+			assert_eq!(&ran, words, "{} bytes", words[0].len());
+		}
+	}
+
+	/// `-t` traces each line xargs tries, the halves of a refused one
+	/// included, as GNU xargs does.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn each_line_tried_is_traced() {
+		let (code, stderr, tried, _) = refused_with(&["-t"], "1 2 3 4 5 6 7 8 9 10\n", 3, libc::E2BIG, 0).await;
+		assert_eq!(tried, [10, 5, 2, 3, 5, 2, 3]);
+		assert_eq!(
+			(code, stderr.as_str()),
+			(
+				0,
+				"true 1 2 3 4 5 6 7 8 9 10\ntrue 1 2 3 4 5\ntrue 1 2\ntrue 3 4 5\ntrue 6 7 8 9 10\ntrue 6 7\ntrue \
+				 8 9 10\n"
+			)
+		);
+	}
+
+	/// Any other refusal is the shell's diagnostic and status 126, as for a
+	/// command that failed: xargs goes on (status 123), and the line is not
+	/// split. So is `ENAMETOOLONG`, a path's error, which fewer arguments
+	/// cannot help.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn other_refusals_are_not_split() {
+		for errno in [libc::EACCES, libc::ENOEXEC, libc::ENOMEM, libc::ETXTBSY, libc::ENAMETOOLONG] {
+			let (code, stderr, tried, ran) = refused_above(0, errno).await;
+			assert_eq!((code, stderr.as_str()), (123, ""), "errno {errno}");
+			assert_eq!(tried, [10], "errno {errno}");
+			assert!(ran.is_empty(), "errno {errno}: {ran:?}");
+		}
+	}
+
+	/// A directory inside `root` whose path is longer than `PATH_MAX`, made
+	/// one level at a time through the descriptor of the one before: nothing
+	/// starts in it, since the system refuses its path with `ENAMETOOLONG`.
+	#[cfg(target_os = "linux")]
+	fn deeper_than_path_max(root: &std::path::Path) -> std::path::PathBuf {
+		use std::os::fd::{AsRawFd as _, FromRawFd as _};
+		let name = "d".repeat(200);
+		let levels = libc::PATH_MAX as usize / (name.len() + 1) + 1;
+		let c_name = std::ffi::CString::new(name.as_str()).expect("a name");
+		let mut dir = std::fs::File::open(root).expect("root");
+		for _ in 0..levels {
+			// SAFETY: `dir` is an open directory and `c_name` NUL-terminated.
+			let made = unsafe { libc::mkdirat(dir.as_raw_fd(), c_name.as_ptr(), 0o755) };
+			assert_eq!(made, 0, "mkdirat: {}", std::io::Error::last_os_error());
+			// SAFETY: as above; the new descriptor is owned by the `File`.
+			let fd = unsafe {
+				libc::openat(dir.as_raw_fd(), c_name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+			};
+			assert!(fd >= 0, "openat: {}", std::io::Error::last_os_error());
+			// SAFETY: `fd` is a descriptor just opened and owned by nothing else.
+			dir = unsafe { std::fs::File::from_raw_fd(fd) };
+		}
+		let mut path = root.to_path_buf();
+		for _ in 0..levels {
+			path.push(&name);
+		}
+		assert!(path.as_os_str().len() >= libc::PATH_MAX as usize);
+		path
+	}
+
+	/// `ENAMETOOLONG` from a working directory longer than `PATH_MAX` is not
+	/// a command line too long: the line fails once, as for any other
+	/// refusal, and is not split (fewer arguments cannot help).
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_working_directory_past_path_max_does_not_split_a_line() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let deep = deeper_than_path_max(dir.path());
+		let echo = crate::host::on_path("echo");
+		let (code, stdout, stderr) = xargs_in(&deep, &["-t", echo.as_str()], "1 2 3 4 5 6 7 8 9 10\n").await;
+		let tried = stderr.lines().filter(|line| line.starts_with(echo.as_str())).count();
+		assert_eq!((code, stdout.as_str(), tried), (126, "", 1), "{stderr}");
+		assert_eq!(stderr.matches("File name too long").count(), 1, "{stderr}");
+	}
+
 	#[test]
 	fn test_chars_limiter_asks_cursor() {
 		let mut rejects: [Box<dyn CommandSizeLimiter>; 1] = [Box::new(AlwaysRejectLimiter)];

@@ -5904,6 +5904,175 @@ mod tests {
 		}
 	}
 
+	/// Runs `find many -type f -exec /bin/sh -c SHOW_ARGS sh {} +` from
+	/// `root` with `env` added to the environment its commands get: status,
+	/// stderr, and the files of each line, in order
+	/// ([`crate::host::lines_run`]).
+	#[cfg(target_os = "linux")]
+	async fn files_run(root: &Path, env: &[(&str, &str)]) -> (i32, String, Vec<Vec<String>>) {
+		let argv = ["find", "many", "-type", "f", "-exec", "/bin/sh", "-c", crate::host::SHOW_ARGS, "sh", "{}", "+"];
+		let (code, out, err) = crate::host::run_extra(&argv, "", root, env).await;
+		let ran = crate::host::lines_run(&out)
+			.into_iter()
+			.map(|files| files.into_iter().map(str::to_owned).collect())
+			.collect();
+		(code, err, ran)
+	}
+
+	/// `-exec ... {} +` sizes its batches against the process's environment,
+	/// but its commands get the shell's: a large exported variable the
+	/// process lacks can make the kernel refuse a full batch, which then runs
+	/// again as two halves, as GNU xargs retries a line. Every file still
+	/// goes to a command once, in find's order; a line that fits (a short
+	/// last one) is left whole.
+	///
+	/// Whether the kernel refuses the full batch is the kernel's rule
+	/// ([`crate::host::exec_refusal`]): Linux counts the variable and a
+	/// pointer per word, and refuses; gVisor counts the environment apart
+	/// from the arguments and no pointers, and runs it. So after the run the
+	/// test asks the kernel about the full batch itself, with the same
+	/// program, environment and directory, and holds find to the answer:
+	/// split when refused, run whole when not. It says on stderr which it
+	/// saw. The halving itself is proved on any kernel by
+	/// `exec_plus_halves_a_refused_line`.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn exec_plus_runs_a_batch_the_kernel_refuses_as_halves() {
+		let (_dir, root) = fixture();
+		fs::create_dir(root.join("many")).unwrap();
+		// More file arguments, of about 260 bytes each, than one line holds.
+		let count = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize / 250;
+		for i in 0..count {
+			fs::write(root.join("many").join(format!("{i:06}{}", "f".repeat(240))), b"").unwrap();
+		}
+		// The lines find builds, from `echo`, which the test runner runs
+		// in-process: no exec limit refuses it.
+		let (code, out, err) =
+			crate::host::run_extra(&["find", "many", "-type", "f", "-exec", "echo", "{}", "+"], "", &root, &[])
+				.await;
+		assert_eq!((code, err.as_str()), (0, ""));
+		let echoed: Vec<Vec<&str>> = out.lines().map(|line| line.split(' ').collect()).collect();
+		// A full line for this command holds as many files, or one fewer: its
+		// words take less room than one more file.
+		let full = echoed[0].len();
+
+		let pad = "x".repeat(16 * 1024);
+		let (code, err, ran) = files_run(&root, &[("FIND_TEST_PAD", &pad)]).await;
+		assert_eq!((code, err.as_str()), (0, ""), "every line runs, and nothing is reported");
+		assert!(ran.concat() == echoed.concat(), "the files did not each run once, in find's order");
+		// The kernel's answer for the full batch, asked as the test runner
+		// asked it (`run_extra`: this process's environment and the pad).
+		let line: Vec<&str> = ["/bin/sh", "-c", crate::host::SHOW_ARGS, "sh"]
+			.into_iter()
+			.chain(echoed[0].iter().copied())
+			.collect();
+		let strings: usize = line.iter().map(|word| word.len() + 1).sum();
+		let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
+		env.insert("FIND_TEST_PAD".into(), pad.clone());
+		let limits = crate::host::exec_limits();
+		// Past libtest's capture, so a passing run's log says which it saw.
+		use std::io::Write as _;
+		let mut said = std::io::stderr().lock();
+		if crate::host::exec_refusal(&line, &env, &root).is_some() {
+			assert!(
+				ran[0].len() + 1 < full,
+				"{limits}: the kernel refuses the full line, which was not split: {} of about {full} files ran first",
+				ran[0].len()
+			);
+			let mut pieces = 0;
+			assert!(
+				ran.iter().any(|line| {
+					pieces += line.len();
+					pieces + 1 >= full && pieces <= full
+				}),
+				"the first lines run are not the pieces of the refused one"
+			);
+			let _ = writeln!(
+				said,
+				"{limits}: the kernel refused the full line of {full} files ({strings} bytes of strings, with a {}-byte \
+				 variable find does not count) with E2BIG, and find ran it as halves",
+				pad.len()
+			);
+		} else {
+			assert!(
+				ran[0].len() + 1 >= full,
+				"{limits}: the kernel runs the full line, so find must run it whole: {} of about {full} files ran first",
+				ran[0].len()
+			);
+			let _ = writeln!(
+				said,
+				"{limits}: the kernel ran the full line of {full} files ({strings} bytes of strings, with a {}-byte \
+				 variable find does not count) whole: it counts less than find does (gVisor counts the environment \
+				 apart and no pointers), so nothing was split",
+				pad.len()
+			);
+		}
+	}
+
+	/// A line of one file the kernel refuses is reported once, as GNU find
+	/// reports a command it cannot start, and find exits 1.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn exec_plus_reports_a_single_file_the_kernel_refuses() {
+		let (_dir, root) = fixture();
+		fs::create_dir(root.join("many")).unwrap();
+		fs::write(root.join("many/only"), b"").unwrap();
+		// An environment as large as the whole limit leaves no room for any line.
+		let pad = "x".repeat(unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize);
+		let (code, err, ran) = files_run(&root, &[("FIND_TEST_PAD", &pad)]).await;
+		assert_eq!((code, err.as_str(), ran.len()), (1, "find: ‘/bin/sh’: Argument list too long\n", 0));
+	}
+
+	/// Runs `find many -type f -exec true {} +` over the files `1` to `10`
+	/// against a system that refuses lines of more than `most` of them with
+	/// `errno` ([`crate::host::Refusing`]): status, stderr, the file counts of
+	/// the lines tried, and the files that ran, sorted.
+	#[cfg(unix)]
+	async fn refused_above(most: usize, errno: i32) -> (i32, String, Vec<usize>, Vec<String>) {
+		let (_dir, root) = fixture();
+		fs::create_dir(root.join("many")).unwrap();
+		for n in 1..=10 {
+			fs::write(root.join("many").join(n.to_string()), b"").unwrap();
+		}
+		let argv = ["find", "many", "-type", "f", "-exec", "true", "{}", "+"];
+		let (runner, seen) = crate::host::Refusing::new(1, most, errno);
+		let (code, _, err) = crate::host::run_extra_with(&argv, "", &root, &[], Box::new(runner)).await;
+		let mut seen = std::mem::take(&mut *seen.lock());
+		seen.ran.sort_by_key(|path| path["many/".len()..].parse::<u32>().unwrap());
+		(code, err, seen.tried, seen.ran)
+	}
+
+	/// `E2BIG` splits a `-exec ... {} +` line in halves until each half runs.
+	/// A file refused on its own is reported, as GNU find reports a command
+	/// it cannot start, and the other files still run: find exits 1.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn exec_plus_halves_a_refused_line() {
+		let files: Vec<String> = (1..=10).map(|n| format!("many/{n}")).collect();
+		let (code, err, tried, ran) = refused_above(3, libc::E2BIG).await;
+		assert_eq!((code, err.as_str()), (0, ""));
+		assert_eq!(tried, [10, 5, 2, 3, 5, 2, 3]);
+		assert_eq!(ran, files);
+		let (code, err, tried, ran) = refused_above(0, libc::E2BIG).await;
+		assert_eq!((code, err), (1, "find: ‘true’: Argument list too long\n".repeat(10)));
+		assert_eq!(tried.iter().filter(|&&files| files == 1).count(), 10, "{tried:?}");
+		assert!(ran.is_empty(), "{ran:?}");
+	}
+
+	/// Any other refusal of a `-exec ... {} +` line is the shell's
+	/// diagnostic and status 126: find writes nothing of its own, exits 1,
+	/// and does not split the line. So is `ENAMETOOLONG`, a path's error.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn exec_plus_does_not_split_other_refusals() {
+		for errno in [libc::EACCES, libc::ENOEXEC, libc::ENOMEM, libc::ETXTBSY, libc::ENAMETOOLONG] {
+			let (code, err, tried, ran) = refused_above(0, errno).await;
+			assert_eq!((code, err.as_str()), (1, ""), "errno {errno}");
+			assert_eq!(tried, [10], "errno {errno}");
+			assert!(ran.is_empty(), "errno {errno}: {ran:?}");
+		}
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn files0_from_stdin_resolves_roots_against_shell_cwd() {
 		let (_dir, root) = fixture();
