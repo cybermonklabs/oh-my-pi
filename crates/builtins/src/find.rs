@@ -6188,6 +6188,7 @@ mod tests {
 		let (_dir, root) = fixture();
 		let (mut host, capture) = crate::host::Host::for_test("find", "", &root);
 		let (reader, writer) = std::io::pipe().unwrap();
+		crate::red_seam::hold();
 		drop(reader);
 		host.set_test_stdout(OpenFile::from(writer));
 
@@ -6210,6 +6211,7 @@ mod tests {
 		let (_dir, root) = fixture();
 		let (mut host, _capture) = crate::host::Host::for_test("find", "", &root);
 		let (reader, writer) = std::io::pipe().unwrap();
+		crate::red_seam::hold();
 		drop(reader);
 		host.stderr = StreamWriter::line(OpenFile::from(writer));
 

@@ -4218,6 +4218,7 @@ mod testing {
 		async fn closed_reader_in_the_final_drain_yields_141_and_silences_stderr() {
 			let (mut host, capture) = Host::for_test_async("chatty", "", "/");
 			let (reader, writer) = std::io::pipe().unwrap();
+			crate::red_seam::hold();
 			drop(reader);
 			host.set_test_stdout(OpenFile::from(writer));
 
@@ -4414,6 +4415,7 @@ mod testing {
 		fn closed_pipe_host(args: &[&str]) -> (i32, super::Capture) {
 			let (mut host, capture) = Host::for_test("naive", "", "/");
 			let (reader, writer) = std::io::pipe().unwrap();
+			crate::red_seam::hold();
 			drop(reader);
 			host.set_test_stdout(OpenFile::from(writer));
 			let argv: Vec<OsString> =

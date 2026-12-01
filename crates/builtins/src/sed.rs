@@ -11527,6 +11527,7 @@ mod tests {
 		let input: String = (1..=2000).map(|n| format!("{n}\n")).collect();
 		let (mut host, capture) = crate::host::Host::for_test("sed", input, dir.path());
 		let (reader, writer) = std::io::pipe().unwrap();
+		crate::red_seam::hold();
 		drop(reader);
 		host.set_test_stdout(OpenFile::from(writer));
 		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-n", "-e", "1w out", "-e", "p"]).unwrap();

@@ -28,6 +28,9 @@ mod stack;
 #[cfg(any(feature = "util.awk", feature = "util.perl"))]
 mod deep;
 mod stdio;
+/// RED seam (not for merge).
+#[cfg(all(test, unix))]
+mod red_seam;
 /// The shell's locale categories, shared by the locale-aware utilities.
 #[cfg(any(
 	feature = "util.column",

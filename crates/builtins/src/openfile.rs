@@ -571,6 +571,7 @@ mod tests {
 	#[test]
 	fn native_pipe_reader_gone_once_the_reader_closes() {
 		let (reader, writer) = std::io::pipe().unwrap();
+		crate::red_seam::hold();
 		let writer = super::OpenFile::from(writer);
 		assert!(!writer.reader_gone());
 		drop(reader);

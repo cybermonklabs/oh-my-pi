@@ -452,6 +452,7 @@ mod tests {
 	fn nopipe_all_outputs_closed_succeeds() {
 		let (mut host, capture) = Host::for_test("tee", "contents", "/");
 		let (reader, writer) = std::io::pipe().unwrap();
+		crate::red_seam::hold();
 		drop(reader);
 		host.set_test_stdout(OpenFile::from(writer));
 		let parsed = <Tee as clap::Parser>::try_parse_from(["tee", "-p"]).unwrap();
@@ -474,6 +475,7 @@ mod tests {
 		fn run(args: &[&str], cwd: &std::path::Path) -> (i32, crate::host::Capture) {
 			let (mut host, capture) = Host::for_test("tee", "contents", cwd);
 			let (reader, writer) = std::io::pipe().unwrap();
+			crate::red_seam::hold();
 			drop(reader);
 			host.set_test_stdout(OpenFile::from(writer));
 			let argv = std::iter::once(OsString::from("tee"))
