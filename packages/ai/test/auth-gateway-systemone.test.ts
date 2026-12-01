@@ -10,6 +10,9 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { withOfficialVendorEndpoints } from "./helpers";
+
+withOfficialVendorEndpoints();
 
 const REQUEST = {
 	state: "Help! My payouts have been failing for 3 days.",
