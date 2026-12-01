@@ -251,7 +251,10 @@ export interface SessionStorage {
 	 * when it ends sooner. Optional: `SessionManager` reads the file back in
 	 * windows through it when a synchronous rewrite meets another writer's
 	 * entries, and through {@link readTextSync}'s whole text on backends
-	 * without it. File storage reads its file's windows itself.
+	 * without it. File storage reads its file's windows itself. A range may
+	 * end inside a multibyte character: decode those bytes leniently (as
+	 * U+FFFD) or return only the whole characters before it; never throw for
+	 * it.
 	 */
 	readTextRangeSync?(path: string, start: number, end: number): string;
 	/** Read the requested UTF-8 byte windows from the head and tail of the file. */

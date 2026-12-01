@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- A session that finds another writer's entries in its file while writing reads the contested file in pieces instead of whole, so a write conflict on a long session no longer holds the file in memory
+- When another program adds entries to a session file while omp saves it, omp now reads that file back in pieces instead of all at once, so saving a long session no longer loads its whole file into memory
 
 ## [19.4.0] - 2026-11-30
 
