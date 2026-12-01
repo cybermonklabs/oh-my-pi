@@ -1062,7 +1062,7 @@ describe("system prompt of a resumed session", () => {
 	// next request tells the file reverted after the notice of Z, keeps the prefix, and gives Z as current no more. The
 	// row holds that a rebuild which renders the stored bytes into the kept base moves the stand-in build with it, so the
 	// live sections are read again from that render rather than from the build read before it.
-	it("R4: a skill and command refresh after the context file went back tells the file reverted", async () => {
+	it("R4: a skill and command refresh that renders the stored bytes into the kept base, after the context file went back, tells the file reverted", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const overlay = tempDir.join("overlay.yml");
@@ -1114,6 +1114,136 @@ describe("system prompt of a resumed session", () => {
 		expect(notices[1]).toContain(tempDir.join("AGENTS.md"));
 		expect(notices[1]).toContain("applies as your system prompt gives it");
 		expect(notices[1]).not.toContain("Build with bazel.");
+	}, 60_000);
+
+	// The same file X → Z → X, where a tool taken off the roster (it stays declared, so the cache entry still reads)
+	// freezes the roster before the refresh: the refresh renders the base against the roster it was committed with,
+	// which has the stored bytes, so the base keeps them. That render is this process's own build, whether the stored
+	// prompt is still kept or a set-back release kept its bytes as the base. The next request tells the file reverted
+	// after the notice of Z, and keeps the prefix.
+	for (const released of [false, true]) {
+		const state = released ? "after the set-back release" : "while the stored prompt is kept";
+		it(`R4: a refresh under a held roster after the context file went back tells the file reverted, ${state}`, async () => {
+			using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+			await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+			const overlay = tempDir.join("overlay.yml");
+			const agentsMd = tempDir.join("AGENTS.md");
+			await Bun.write(agentsMd, "Build with make.\n");
+			const live = await holdPersonalityThenSetBack(tempDir, overlay, { inputs: { agentsMd: undefined } });
+			await Bun.write(agentsMd, "Build with bazel.\n");
+			// A new process reads the file afresh: this one's file cache goes, as the process's own would.
+			resetCapabilities();
+			// The process starts at minute 2 and tells the file's new text at minute 3, then takes a tool off the roster;
+			// after the set-back release at minute 6, or before it, the file goes back and the skills and commands are
+			// read again.
+			setClock(2 * MINUTE_MS);
+			const withheld: Array<string[] | undefined> = [];
+			const resumed = await runProcess(
+				tempDir,
+				{ appendSystemPrompt: ROLE, overlay },
+				[],
+				live.sessionFile,
+				async session => {
+					setClock(3 * MINUTE_MS);
+					await session.prompt("after the resume");
+					const active = session.getActiveToolNames();
+					await session.setActiveToolsByName(active.slice(0, -1));
+					if (released) {
+						setClock(6 * MINUTE_MS);
+						await session.prompt("after the held change is due");
+					}
+					withheld.push(session.withheldPromptBuild);
+					await Bun.write(agentsMd, "Build with make.\n");
+					await session.refreshSkillsAndCommands();
+					setClock((released ? 7 : 4) * MINUTE_MS);
+					await session.prompt("after the refresh");
+				},
+			);
+
+			const [restored] = resumed.requests;
+			const beforeRefresh = resumed.requests.at(-2);
+			const refreshed = resumed.requests.at(-1);
+			if (!restored || !beforeRefresh || !refreshed) throw new Error("Expected the resumed process's requests");
+			// Preconditions: the process restored the stored prompt and told the file's text Z; the stored prompt is still
+			// kept, or the release kept its bytes, and each request sends them.
+			const stored = withoutCacheControl(live.requests[0]?.system);
+			expect(resumed.requests.map(request => withoutCacheControl(request.system))).toEqual(
+				resumed.requests.map(() => stored),
+			);
+			const told = instructionSectionNotices(restored);
+			expect(told).toHaveLength(1);
+			expect(told[0]).toContain("Build with bazel.");
+			if (released) expect(withheld[0]).toBeUndefined();
+			else expect(withheld[0]).toBeDefined();
+			expect({
+				continues: continuesCachedPrompt(beforeRefresh, refreshed),
+				difference: firstPromptDifference(beforeRefresh, refreshed),
+			}).toEqual({ continues: true, difference: undefined });
+			// After the notice of Z comes a reverted notice of the file.
+			const notices = instructionSectionNotices(refreshed);
+			expect(notices).toHaveLength(2);
+			expect(notices[0]).toBe(told[0]);
+			expect(notices[1]).toContain(tempDir.join("AGENTS.md"));
+			expect(notices[1]).toContain("applies as your system prompt gives it");
+			expect(notices[1]).not.toContain("Build with bazel.");
+		}, 60_000);
+	}
+
+	// A set-back release that falls at the compaction itself: the process restores the stored prompt for a held setting,
+	// set back since, while the context file went X → Z, and compacts before the held change is due. Nothing of the
+	// cached prefix is left to keep, so the release takes this process's own build: the first request after the
+	// compaction carries Z in its system prompt and no section notice.
+	it("R4: a set-back release at the compaction itself puts the live texts in the system prompt, with no section notice", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const live = await holdPersonalityThenSetBack(tempDir, overlay, {
+			base: COMPACTING_OVERLAY,
+			opening: LONG_OPENING,
+		});
+		// The process starts at minute 1, tells the file's new text at minute 2 and compacts at minute 3, under five
+		// minutes after the change it holds.
+		setClock(MINUTE_MS);
+		const withheld: Array<string[] | undefined> = [];
+		let keptNotices = 0;
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with bazel.", appendSystemPrompt: ROLE, overlay },
+			[],
+			live.sessionFile,
+			async session => {
+				setClock(2 * MINUTE_MS);
+				await session.prompt("after the resume");
+				withheld.push(session.withheldPromptBuild);
+				setClock(3 * MINUTE_MS);
+				await session.compact();
+				withheld.push(session.withheldPromptBuild);
+				await session.prompt("after the compaction");
+				withheld.push(session.withheldPromptBuild);
+				keptNotices = contextSectionNotices(session);
+			},
+		);
+
+		const [restored] = resumed.requests;
+		const afterCompaction = resumed.requests.at(-1);
+		if (!restored || !afterCompaction) throw new Error("Expected the resumed process's requests");
+		// Preconditions: the stored prompt was restored for the held setting, set back, and its notice gave the file's
+		// new text; it was still kept at the compaction, and the compaction summarized the opening.
+		expect(withoutCacheControl(restored.system)).toBe(withoutCacheControl(live.requests[0]?.system));
+		expect(withheld[0]?.join("\n")).toContain("Build with make.");
+		expect(withheld[1]).toBeDefined();
+		expect(copiesIn(afterCompaction.messages, "Read the parser module")).toBe(0);
+		// The first request after the compaction carries the file's text in its system prompt, and no notice.
+		const system = withoutCacheControl(afterCompaction.system);
+		expect(system).toContain("Build with bazel.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(afterCompaction)).toEqual([]);
+		expect(withheld[2]).toBeUndefined();
+		// The notice that told Z before is still in the context; the request leaves it out.
+		const told = instructionSectionNotices(restored);
+		expect(told).toHaveLength(1);
+		expect(told[0]).toContain("Build with bazel.");
+		expect(keptNotices).toBe(1);
 	}, 60_000);
 
 	// A set-back release keeps the stored bytes, and its notice gives the context file's new text. The next compaction

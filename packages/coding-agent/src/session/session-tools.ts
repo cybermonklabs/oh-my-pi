@@ -4015,17 +4015,30 @@ export class SessionTools {
 	 * transcript prompt when `built` has its bytes while it holds settings. This process's own build then reproduces
 	 * the transcript's prompt, which withholds nothing from it any more, but the restored prompt stays kept until it is
 	 * released, so the settings notice still puts right what the notices of the change it holds told
-	 * ({@link #restoreTranscriptPrompt}); the build it stands in for is that render from then on, so the instruction
-	 * texts are told as the render gives them ({@link #liveBuild}).
+	 * ({@link #restoreTranscriptPrompt}); the render is this process's own build from then on
+	 * ({@link #recordOwnBuild}).
 	 */
 	#committedBase(built: string[], settingsRead: ReadonlyMap<AnySetting, unknown> | undefined): string[] {
 		const restored = this.#keptRestoredPrompt();
 		if (!restored || restored.before.size === 0 || !sameItems(built, restored.base)) return built;
+		this.#recordOwnBuild(built, settingsRead);
+		return this.#baseSystemPrompt;
+	}
+
+	/**
+	 * Records `build`, which read `settingsRead`, a render of this process's own build that leaves the base its bytes
+	 * (it has them, or a held roster keeps them), as the live build the base keeps its bytes in place of
+	 * ({@link #liveBuild}), so the instruction texts are told as the render gives them: the build the kept restored
+	 * transcript prompt stands in for ({@link #baseStandIn}), or, after a release that kept the stored bytes, the build
+	 * that release saved ({@link #releasedBuild}), which a render of the base's own bytes ends.
+	 */
+	#recordOwnBuild(build: string[], settingsRead: ReadonlyMap<AnySetting, unknown> | undefined): void {
 		const base = this.#baseSystemPrompt;
-		if (this.#baseStandIn?.base === base) {
-			this.#baseStandIn = { base, build: built, settingsRead: settingsRead ?? NO_SETTINGS };
+		if (this.#keptRestoredPrompt() && this.#baseStandIn?.base === base) {
+			this.#baseStandIn = { base, build, settingsRead: settingsRead ?? NO_SETTINGS };
+		} else if (this.#releasedBuild?.base === base) {
+			this.#releasedBuild = sameItems(build, base) ? undefined : { base, build };
 		}
-		return base;
 	}
 
 	/**
@@ -4134,10 +4147,10 @@ export class SessionTools {
 	 * {@link WITHHELD_CHANGE_MAX_AGE_MS} after the change. The rebuild renders the live settings, so a held settings
 	 * rebuild runs with it. A restored prompt whose held settings were all set back ({@link #restoredSettingsSetBack})
 	 * withholds no setting any more, only what this process's own build changed since it was stored (the instruction
-	 * texts, whose notices tell them): unless the entry lapsed, the release keeps its bytes as the base and the change
-	 * it withheld ends, and this process's own build stays beside them ({@link #releasedBuild}), which the
-	 * instruction-section notices tell the live texts of. At the first request after a lapse, such a base takes this
-	 * process's own build too.
+	 * texts, whose notices tell them): the release keeps its bytes as the base and the change it withheld ends, and
+	 * this process's own build stays beside them ({@link #releasedBuild}), which the instruction-section notices tell
+	 * the live texts of. At a lapse, whether the release falls at it or came before it, no cached prefix is left to
+	 * keep, so such a base takes this process's own build in the same call.
 	 */
 	replaceRestoredPromptIfDue(lapsed: boolean): Promise<void> {
 		// Nothing runs: no wait behind the registry mutations in flight.
@@ -4145,33 +4158,33 @@ export class SessionTools {
 		return this.runToolRegistryMutation(async () => {
 			if (this.#host.isDisposed()) return;
 			const restored = this.#restoredPrompt;
-			if (!restored || !this.#restoredPromptDue(lapsed)) {
-				if (!lapsed || !this.#keepsReleasedBuild()) return;
-				if ((await this.#prepareBaseSystemPrompt())?.commit?.()) this.#releasedBuild = undefined;
-				return;
-			}
-			const standIn = this.#baseStandIn?.base === restored.base ? this.#baseStandIn : undefined;
-			// The stored bytes are this process's own build but for what that build changed since they were stored.
-			const changed = standIn !== undefined && !sameItems(standIn.build, restored.base);
-			const keepsBytes = this.#restoredSettingsSetBack(restored) && !(lapsed && changed);
-			this.#restoredPrompt = undefined;
-			if (standIn) this.#baseStandIn = undefined;
-			try {
-				if (this.#heldSettingsRebuild) {
-					await this.#absorbHeldSettingsRebuild();
-				} else if (!keepsBytes) {
-					const prepared = await this.#prepareBaseSystemPrompt();
-					prepared?.commit?.();
-				} else if (standIn && changed) {
-					this.#releasedBuild = { base: restored.base, build: standIn.build };
+			if (restored && this.#restoredPromptDue(lapsed)) {
+				const standIn = this.#baseStandIn?.base === restored.base ? this.#baseStandIn : undefined;
+				const setBack = this.#restoredSettingsSetBack(restored);
+				this.#restoredPrompt = undefined;
+				if (standIn) this.#baseStandIn = undefined;
+				try {
+					if (this.#heldSettingsRebuild) {
+						await this.#absorbHeldSettingsRebuild();
+					} else if (!setBack) {
+						const prepared = await this.#prepareBaseSystemPrompt();
+						prepared?.commit?.();
+					} else if (standIn && !sameItems(standIn.build, restored.base)) {
+						// The stored bytes are this process's own build but for what that build changed since they were
+						// stored.
+						this.#releasedBuild = { base: restored.base, build: standIn.build };
+					}
+				} catch (error) {
+					// Still due: the next request tries again.
+					this.#restoredPrompt ??= { ...restored, due: true };
+					throw error;
 				}
-			} catch (error) {
-				// Still due: the next request tries again.
-				this.#restoredPrompt ??= { ...restored, due: true };
-				throw error;
+				// This process's own build came out with the stored bytes: they withhold nothing any more.
+				this.#endWithheldChangeIfBaseKept(restored);
 			}
-			// This process's own build came out with the stored bytes: they withhold nothing any more.
-			this.#endWithheldChangeIfBaseKept(restored);
+			if (lapsed && this.#keepsReleasedBuild() && (await this.#prepareBaseSystemPrompt())?.commit?.()) {
+				this.#releasedBuild = undefined;
+			}
 		});
 	}
 
@@ -4401,7 +4414,8 @@ export class SessionTools {
 	 * kept the stored bytes in place of ({@link #releasedBuild}); in a `/tan` clone whose base has the bytes of its
 	 * parent's, the parent's live build ({@link SessionToolsOptions.livePromptBuild}), since the clone's fixed prompt is a
 	 * copy of what the parent sends; while the restored transcript prompt is kept, the build it stands in for
-	 * ({@link #baseStandIn}, which follows each render of that build). Undefined where the base is this process's own
+	 * ({@link #baseStandIn}, which a rebuild that renders this process's own build moves to its render, and one that
+	 * renders the base's bytes again records, {@link #recordOwnBuild}). Undefined where the base is this process's own
 	 * build.
 	 */
 	#liveBuild(): readonly string[] | undefined {
@@ -6630,7 +6644,8 @@ export class SessionTools {
 	 * skill update, an unchanged memory refresh) keeps the held roster change
 	 * out of the bound prefix — eval description included — and leaves it to its
 	 * notices. Returns `undefined` when the rebuild changes the prompt anyway:
-	 * the prefix breaks regardless, so the caller absorbs the live roster.
+	 * the prefix breaks regardless, so the caller absorbs the live roster. The
+	 * render that keeps the base is this process's own build, as the commit records.
 	 */
 	async #prepareHeldRosterPrompt(
 		roster: PromptRoster,
@@ -6644,23 +6659,27 @@ export class SessionTools {
 		};
 		const built = await this.#renderBasePrompt(rebuildSystemPrompt, roster, candidate);
 		if (!sameItems(built.systemPrompt, previousBaseSystemPrompt)) return undefined;
-		return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent);
+		return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent, built);
 	}
 
 	/**
 	 * A rebuild that keeps `base`, the base prompt it was prepared against: the commit publishes `candidate`, the
-	 * surface the tool definitions render from, and what a commit records beside it, and leaves the base's bytes.
+	 * surface the tool definitions render from, and what a commit records beside it, and leaves the base's bytes. With
+	 * `render`, the render of this process's own build that has those bytes, the commit records it as that build
+	 * ({@link #recordOwnBuild}).
 	 */
 	#keptBasePreparation(
 		base: string[],
 		candidate: PromptSurface,
 		isCurrent: (() => boolean) | undefined,
+		render?: { systemPrompt: string[]; settingsRead?: ReadonlyMap<AnySetting, unknown> },
 	): SystemPromptPreparation {
 		return {
 			systemPrompt: base,
 			commit: () => {
 				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== base) return true;
+				if (render) this.#recordOwnBuild(render.systemPrompt, render.settingsRead);
 				this.#promptSurface = candidate;
 				this.#host.clearMemoryPromotionSnapshot();
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
