@@ -101,10 +101,15 @@ class "openai" {
 // On GPT-6.2 and later, inserting or editing input before a reasoning item
 // causes OpenAI to remove that item: https://developers.openai.com/api/docs/guides/reasoning#reasoning-item-removal-across-requests
 // As with image sizing below, `<10` excludes separator-collapsed revisions
-// (`openai-gpt-52-codex` parses as 52).
+// (`openai-gpt-52-codex` parses as 52). Scoped to the Responses APIs, which
+// replay reasoning items: the flag also drives Claude-only paths (Bedrock
+// Converse, Anthropic-wire gateways), which would send Anthropic's
+// thinking-binding controls for a GPT model.
 class "openai" {
-	revision ">=6.2 <10" {
-		thinking-prefix-binding #true
+	on-api "openai-responses" "openai-codex-responses" "azure-openai-responses" {
+		revision ">=6.2 <10" {
+			thinking-prefix-binding #true
+		}
 	}
 }
 
