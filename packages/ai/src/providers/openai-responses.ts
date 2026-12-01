@@ -1183,9 +1183,7 @@ const streamOpenAIResponsesOnce = (
 									shouldRetryWithoutStrictTools(error, capturedErrorResponse, {
 										model,
 										strictToolsApplied: activePrefix
-											? (chained.params.tools?.some(
-													tool => tool.type === "function" && tool.strict === true,
-												) ?? false)
+											? hasRejectedKeptStrictTool(error, chained.params.tools)
 											: activeStrictToolsApplied,
 										tools: activePrefix ? chained.params.tools : context.tools,
 									}));
@@ -2125,6 +2123,22 @@ function applyResponsesPrefixFields(
 	if (params.text?.format !== prefix.textFormat) {
 		params.text = { ...params.text, format: prefix.textFormat };
 	}
+}
+
+function hasRejectedKeptStrictTool(error: unknown, tools: OpenAITool[] | undefined): boolean {
+	if (!tools?.length) return false;
+	const message =
+		error instanceof OpenAIHttpError
+			? OpenAIHttpError.parseEnvelope(error.captured.bodyJson, error.captured.bodyText).detail
+			: error instanceof OpenAIResponsesRequestRejection
+				? error.message
+				: undefined;
+	const name = message?.match(
+		/\b(?:invalid schema for function|invalid tool parameters schema for(?: function)?)\s+(['"`])([^'"`\r\n]+)\1/i,
+	)?.[2];
+	return (
+		name !== undefined && tools.some(tool => tool.type === "function" && tool.strict === true && tool.name === name)
+	);
 }
 
 function withoutResponsesToolStrict(tool: OpenAITool): OpenAITool {

@@ -5472,9 +5472,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					cacheModelKey: promptCacheModelKey(streamModel, merged.kimiApiFormat),
 				};
 				mainRequestImagePlaceholder = convertedImagePlaceholder;
+				const openAIResponsesPrefix = session.openAIResponsesPrefix(streamModel, context);
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
-					openAIResponsesPrefix: session.openAIResponsesPrefix(streamModel, context),
+					openAIResponsesPrefix,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 					onPayload: (payload, payloadModel, signal) => {
 						session.markPromptCacheDispatched(context);
@@ -5492,7 +5493,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// loop (side-channel, advisor, and maintenance requests use
 				// dedicated wrappers), so it owns the warmer. The replay omits the
 				// one-shot fallback-credit redemption.
-				session.startCacheWarming(streamModel, context, merged);
+				session.startCacheWarming(
+					streamModel,
+					context,
+					openAIResponsesPrefix ? { ...merged, openAIResponsesPrefix } : merged,
+				);
 				return stream;
 			},
 			cursorExecHandlers,
