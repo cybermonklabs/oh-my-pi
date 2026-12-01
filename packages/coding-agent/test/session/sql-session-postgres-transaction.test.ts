@@ -382,6 +382,9 @@ function answer(
 		return reply((KEYS[table] ?? []).map(name => ({ name })));
 	}
 	if (sql.startsWith("SELECT pg_catalog.has_table_privilege(")) return reply([{ can: true }]);
+	// A title update answers the row it updated, the path it was bound (its last value); with no row the store throws
+	// `ENOENT`, which this file's transactions do not test.
+	if (TITLE_UPDATE.test(sql)) return reply([{ path: bound.at(-1) }]);
 
 	if (INDEX_LOAD.test(sql)) {
 		return reply([...server.sessions].map(([path, size]) => ({ path, mtime_ms: 1, byte_len: size })));
