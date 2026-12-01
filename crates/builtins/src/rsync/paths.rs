@@ -1107,7 +1107,7 @@ pub(crate) mod test_support {
 			symlink("probe", &probe).unwrap();
 			match lchown(&probe, Some(ANOTHER_USER), Some(ANOTHER_USER)) {
 				Ok(()) => return true,
-				Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EPERM)) => {
+				Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL)) => {
 					format!("root, but lchown fails: {error}")
 				},
 				Err(error) => panic!("lchown {}: {error}", probe.display()),
