@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as tls from "node:tls";
-import { __resetExtraCaCache, ExtraCaError, type FetchImpl, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils/tls-fetch";
+import { __resetExtraCaCache, type FetchImpl, PemPathError, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils/tls-fetch";
 
 const SAMPLE_PEM =
 	"-----BEGIN CERTIFICATE-----\nMIIBkTCCATegAwIBAgIUF/sample/extra/ca/for/tests/1234567=\n-----END CERTIFICATE-----\n";
@@ -126,12 +126,12 @@ describe("wrapFetchForExtraCa", () => {
 		expect(ca).not.toContain(SAMPLE_PEM);
 	});
 
-	it("throws ExtraCaError when the configured path does not exist", async () => {
+	it("throws PemPathError when the configured path does not exist", async () => {
 		Bun.env.NODE_EXTRA_CA_CERTS = path.join(tmpDir, "missing.pem");
 
 		const { fetchImpl } = makeRecordingFetch();
 		const wrapped = wrapFetchForExtraCa(fetchImpl);
-		await expect(wrapped("https://corp.example/v1")).rejects.toBeInstanceOf(ExtraCaError);
+		await expect(wrapped("https://corp.example/v1")).rejects.toBeInstanceOf(PemPathError);
 	});
 
 	it("is idempotent — wrapping a wrapped fetch returns the same reference", async () => {

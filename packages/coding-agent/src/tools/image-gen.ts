@@ -324,7 +324,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 				try {
 					const result = await generateImage(resolvedModel, request, {
 						apiKey,
-						fetch: ctx.fetch ?? fetch,
+						fetch: ctx.fetch,
 						signal: requestSignal,
 						carrier: resolvedCarrier,
 						sessionId,
