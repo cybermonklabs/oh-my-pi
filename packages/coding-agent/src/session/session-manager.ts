@@ -1061,10 +1061,12 @@ function transcriptByteChunksSync(filePath: string, storage: SessionStorage): It
 }
 
 /**
- * {@link textRangeWindows}, then the same windows read again and compared by
- * SHA-256 with what was yielded: a storage that reads by range holds nothing
- * open across windows, so another writer's full write between two of them
- * would hand back a mix of two bodies. A second read that differs throws
+ * {@link textRangeWindows}, then the bytes yielded read again and compared by
+ * SHA-256: a storage that reads by range holds nothing open across windows,
+ * so another writer's full write between two of them would hand back a mix
+ * of two bodies. The second read stops at the first read's length, so bytes
+ * appended after it are no conflict; the publish's size check meets them. A
+ * second read that is shorter or differs throws
  * {@link SessionReadConflictError} for `filePath` once the windows ran out.
  */
 function* checkedTextRangeWindows(
@@ -1072,13 +1074,21 @@ function* checkedTextRangeWindows(
 	readRange: (start: number, end: number) => string,
 ): Generator<Uint8Array> {
 	const yielded = new Bun.CryptoHasher("sha256");
+	let length = 0;
 	for (const window of textRangeWindows(readRange)) {
 		yielded.update(window);
+		length += window.byteLength;
 		yield window;
 	}
 	const again = new Bun.CryptoHasher("sha256");
-	for (const window of textRangeWindows(readRange)) again.update(window);
-	if (again.digest("hex") !== yielded.digest("hex")) throw new SessionReadConflictError(filePath);
+	let left = length;
+	for (const window of textRangeWindows(readRange)) {
+		const read = window.subarray(0, left);
+		again.update(read);
+		left -= read.byteLength;
+		if (left === 0) break;
+	}
+	if (left > 0 || again.digest("hex") !== yielded.digest("hex")) throw new SessionReadConflictError(filePath);
 }
 
 /**
@@ -1617,7 +1627,8 @@ export class SessionManager {
 			try {
 				visitEntriesFromChunksSync(chunks, scan.visit, scan.options);
 			} catch (readError) {
-				if (readError instanceof SessionReadConflictError) {
+				// ENOENT after some bytes is a read a delete cut short, as the loader's `throwIfReadCutShort` takes it.
+				if (readError instanceof SessionReadConflictError || (isEnoent(readError) && scan.bytes() > 0)) {
 					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
 					continue;
 				}
@@ -1661,7 +1672,7 @@ export class SessionManager {
 			} catch (readError) {
 				// A synchronous rewrite during the read already recovered; retry against its result.
 				if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-				if (readError instanceof SessionReadConflictError) {
+				if (readError instanceof SessionReadConflictError || (isEnoent(readError) && scan.bytes() > 0)) {
 					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
 					// One scan serves one read: what the cut-off read found says nothing about the next.
 					scan = this.#foreignEntryScan();
