@@ -4,13 +4,19 @@
  * messages, in a restarted process too. A run that sent the base prompt without an extension's block would make the
  * provider write the whole prompt to its cache again, and so would the next run that sends the block.
  */
+import { type } from "@oh-my-pi/omptype";
 import { afterEach, describe, expect, it } from "bun:test";
+import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
+import type { Message } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -23,6 +29,11 @@ import {
 	gatewaySessionOptions,
 	type MessagesRequest,
 	mockGatewayFetch,
+	streamedAnswer,
+	textOf,
+	toolCallAnswer,
+	toolResultOf,
+	wireToolTokens,
 } from "../helpers/anthropic-gateway";
 
 /** The guidelines block the extension below appends. */
@@ -192,3 +203,257 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expectContinues(live.requests.at(-1), resumed.requests[0]);
 	}, 60_000);
 });
+
+const PROBE = "probe_result";
+
+async function withMaintenanceSession(
+	settings: Record<string, unknown>,
+	toolText: string,
+	reply: (turn: number) => Response,
+	run: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>,
+	seedPrompt?: string,
+): Promise<void> {
+	using dir = TempDir.createSync("@pi-prefix-maintenance-");
+	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+	const authStorage = createInMemoryAuthStorage();
+	const { requests, restore } = mockGatewayFetch(reply);
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected the gateway's claude-opus-5-5");
+		const tool: NonNullable<CreateAgentSessionOptions["customTools"]>[number] = {
+			name: PROBE,
+			label: PROBE,
+			description: "Return the fixture's tool result",
+			parameters: type({}),
+			execute: async () => ({
+				content: [{ type: "text" as const, text: toolText }],
+				details: undefined,
+				useless: true,
+			}),
+		};
+		const openSession = (sessionManager: SessionManager) =>
+			createAgentSession({
+				...gatewaySessionOptions(dir),
+				sessionManager,
+				authStorage,
+				modelRegistry,
+				// A successful tail reply can trigger pruning only on a model without prefix-bound thinking.
+				model:
+					settings["compaction.dropUseless"] && model.thinking
+						? { ...model, thinking: { ...model.thinking, prefixBinding: false } }
+						: model,
+				settings: Settings.isolated({
+					"providers.cacheRetention": "long",
+					"retry.enabled": false,
+					"retry.usageAwareFallback": false,
+					"todo.enabled": false,
+					"compaction.dropUseless": false,
+					"compaction.supersedeReads": false,
+					...settings,
+				}),
+				toolNames: [PROBE],
+				customTools: [tool],
+				contextFiles: [],
+				skills: [],
+			});
+		let manager = SessionManager.create(dir.path(), dir.join("sessions"));
+		if (seedPrompt !== undefined) {
+			const { session } = await openSession(manager);
+			try {
+				await session.prompt(seedPrompt);
+				await session.waitForIdle();
+			} finally {
+				await session.dispose();
+			}
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted session to reopen");
+			manager = await SessionManager.open(sessionFile);
+		}
+		const { session } = await openSession(manager);
+		try {
+			await run(session, requests);
+		} finally {
+			await session.dispose();
+		}
+	} finally {
+		restore();
+		authStorage.close();
+	}
+}
+
+it("X10: after a mid-run handoff compaction, the run's next request carries the compacted context", async () => {
+	const old = "ARCHIVED HISTORY";
+	const kept = "CURRENT TASK";
+	const handoff = "## Goal\nFinish the current task from the probe result.";
+	await withMaintenanceSession(
+		{
+			"compaction.enabled": true,
+			"compaction.methodOrder": ["handoff"],
+			"compaction.asyncEnabled": false,
+			"compaction.midTurnEnabled": true,
+			"compaction.keepRecentTokens": 256,
+			"compaction.thresholdTokens": 20_000,
+			"contextPromotion.enabled": false,
+		},
+		"Probe result.",
+		turn => {
+			if (turn === 2) return toolCallAnswer(turn, PROBE, {}, { inputTokens: 24_000 });
+			if (turn === 3) {
+				return streamedAnswer(
+					turn,
+					{ type: "text", text: "" },
+					[{ type: "text_delta", text: handoff }],
+					"end_turn",
+				);
+			}
+			return answer(turn);
+		},
+		async (session, requests) => {
+			await sendCard(session, kept);
+
+			const branch = session.sessionManager.getBranch();
+			const cuts = branch.filter(entry => entry.type === "compaction");
+			expect(cuts).toHaveLength(1);
+			const cut = cuts[0]!;
+			expect(cut.tokensBefore).toBeGreaterThan(20_000);
+			expect(cut.method).toBe("handoff");
+			expect(cut.summary).toContain(handoff);
+			const firstKept = session.sessionManager.getEntry(cut.firstKeptEntryId);
+			if (firstKept?.type !== "message" || firstKept.message.role !== "assistant") {
+				throw new Error("Expected the kept region to start at the earlier answer");
+			}
+			const keptStartText = textOf(firstKept.message.content).trim();
+			expect(keptStartText).toBe("seen 1");
+
+			expect(requests).toHaveLength(4);
+			const [, before, side, next] = requests;
+			expect(textOf(before.messages.map(message => message.content))).toContain(old);
+			expect(toolResultOf(side, "toolu_2")).toBeDefined(); // Handoff happened after the tool ran.
+			const nextText = textOf(next.messages.map(message => message.content));
+			expect(nextText).toContain(handoff);
+			expect(nextText).toContain(kept);
+			expect(nextText).toContain(keptStartText);
+			expect(nextText).not.toContain(old);
+			expect(textOf(toolResultOf(next, "toolu_2"))).toContain("Probe result.");
+
+			const tokenizer = session.agent.tokenizer;
+			const wireTokens = (request: MessagesRequest) =>
+				tokenizer.countTokens(textOf(request.system)) +
+				(request.tools ?? []).reduce((sum, tool) => sum + wireToolTokens(tokenizer, tool), 0) +
+				tokenizer.countTokens(textOf(request.messages.map(message => message.content)));
+			// The projection counts message and tool framing differently from the wire estimate.
+			expect(Math.abs(wireTokens(next) - cut.tokensAfter!)).toBeLessThan(512);
+			expect(wireTokens(before) - wireTokens(next)).toBeGreaterThan(8000);
+		},
+		`${old}\n${"Earlier work and results.\n".repeat(2400)}`,
+	);
+}, 60_000);
+
+async function runPruneCase(
+	refusals: number,
+	toolText: string,
+	check: (before: Message[], after: Message[], requests: MessagesRequest[], session: AgentSession) => void,
+): Promise<void> {
+	await withMaintenanceSession(
+		{
+			"compaction.enabled": false,
+			"compaction.dropUseless": true,
+		},
+		toolText,
+		turn => (turn === 1 ? toolCallAnswer(turn, PROBE, {}) : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			const streamFn = session.agent.streamFn;
+			let refused = 0;
+			const providerContexts: Message[][] = [];
+			session.agent.streamFn = (model, context, options) => {
+				if (refused < refusals) {
+					refused++;
+					const stream = new AssistantMessageEventStream();
+					stream.push({
+						type: "error",
+						reason: "error",
+						error: {
+							role: "assistant",
+							content: [],
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							stopReason: "error",
+							errorStatus: 429,
+							errorMessage: "Rate limited",
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							timestamp: Date.now(),
+						},
+					});
+					stream.end();
+					return stream;
+				}
+				providerContexts.push(structuredClone(context.messages));
+				return streamFn(model, context, options);
+			};
+			for (let i = 0; i < refusals; i++) {
+				await session.prompt(`Refused prompt ${i + 1}`);
+				await session.waitForIdle();
+			}
+			await session.prompt("Run the probe");
+			await session.waitForIdle();
+			expect(
+				session.sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "custom" && entry.customType === "tool_result_prune"),
+			).toHaveLength(1);
+			await session.prompt("Continue after the prune");
+			await session.waitForIdle();
+			expect(requests).toHaveLength(3);
+			check(providerContexts[1]!, providerContexts[2]!, requests, session);
+		},
+	);
+}
+
+it("X10: a prune rebuild keeps the empty error turns the live context carried", async () => {
+	await runPruneCase(2, "A consumed result.\n".repeat(50), (before, after, requests) => {
+		const beforeResult = before.findIndex(message => message.role === "toolResult");
+		const afterResult = after.findIndex(message => message.role === "toolResult");
+		expect(beforeResult).toBeGreaterThan(0);
+		expect(afterResult).toBeGreaterThan(0);
+		const prefix = before.slice(0, beforeResult);
+		expect(
+			prefix.filter(
+				message => message.role === "assistant" && message.errorStatus === 429 && isEmptyErrorTurn(message),
+			),
+		).toHaveLength(2);
+		const requestContent = (messages: Message[]) => messages.map(({ role, content }) => ({ role, content }));
+		expect(requestContent(after.slice(0, afterResult))).toEqual(requestContent(prefix));
+		const prefixRequest = (request: MessagesRequest): MessagesRequest => {
+			const target = toolResultOf(request, "toolu_1");
+			const end = request.messages.findIndex(
+				message => Array.isArray(message.content) && message.content.includes(target),
+			);
+			expect(end).toBeGreaterThan(0);
+			return { ...request, messages: request.messages.slice(0, end) };
+		};
+		expectContinues(prefixRequest(requests[1]!), prefixRequest(requests[2]!));
+	});
+}, 60_000);
+
+it("X10: a prune that saves more than its write still replaces its results", async () => {
+	const large = "Large consumed probe result.\n".repeat(1000);
+	await runPruneCase(0, large, (_before, _after, requests, session) => {
+		const before = textOf(toolResultOf(requests[1], "toolu_1"));
+		const after = textOf(toolResultOf(requests[2], "toolu_1"));
+		const tokenizer = session.agent.tokenizer;
+		// The fixture's next request reports 100 cache-write tokens. Even at 20 reads per write
+		// (one-hour caching), one read of the saved result outweighs that write.
+		expect(tokenizer.countTokens(before) - tokenizer.countTokens(after)).toBeGreaterThan(2000);
+		expect(before.trimStart().startsWith("Large consumed probe result.")).toBe(true);
+		expect(after.trim()).toBe(USELESS_NOTICE);
+	});
+}, 60_000);

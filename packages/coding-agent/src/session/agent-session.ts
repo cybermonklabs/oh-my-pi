@@ -3172,13 +3172,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			kernelOwnerId: config.evalKernelOwnerId ?? `agent-session:${Snowflake.next()}`,
 		});
 		this.#evalToolSession = config.evalToolSession;
-		const initialEvalStateContext = this.#buildEvalStateContextMessage(this.agent.state.messages);
-		if (initialEvalStateContext) {
-			// Persist the startup snapshot at the slot this process sends it from, so
-			// the next resumed process rebuilds the same request prefix (#15736).
-			this.agent.appendMessage(initialEvalStateContext);
-			this.#appendEvalStateContextEntry(initialEvalStateContext);
-		}
+		this.#appendLiveEvalStateContext();
 		const ircHost: IrcBridgeHost = {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
@@ -4061,6 +4055,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
 			buildDisplaySessionContext: (model, options) => this.buildDisplaySessionContext(model, options),
 			replaceMessagesFromSessionContext: messages => this.replaceMessagesFromSessionContext(messages),
+			appendEvalStateContext: () => this.#appendLiveEvalStateContext(),
 			persistEvalStateContext: () => {
 				// The rewritten history carries no snapshot yet, so always build one.
 				const message = this.#buildEvalStateContextMessage([]);
@@ -9945,11 +9940,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Make a rebuilt display context the live history. A snapshot the rebuild
 	 * appended is persisted first, at the slot this process sends it from, so a
-	 * resumed process rebuilds the same request prefix. Without this, an idle
-	 * shake or prune sent a snapshot the session file never held, and the next
-	 * process's request diverged there. Revisiting a tree node finds the
-	 * snapshot an earlier visit persisted under it and moves onto that entry
-	 * instead, so browsing the tree adds no duplicates.
+	 * resumed process rebuilds the same request prefix. Revisiting a tree node
+	 * finds the snapshot an earlier visit persisted under it and moves onto
+	 * that entry instead, so browsing the tree adds no duplicates.
 	 */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void {
 		this.#persistRebuiltEvalStateContext(messages);
@@ -9973,6 +9966,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: undefined;
 		if (persisted) this.sessionManager.branch(persisted.id);
 		else this.#appendEvalStateContextEntry(tail);
+	}
+
+	/** Persist the snapshot at the tail where this process sends it, without rebuilding the prefix. */
+	#appendLiveEvalStateContext(): void {
+		const message = this.#buildEvalStateContextMessage(this.agent.state.messages);
+		if (!message) return;
+		this.#appendEvalStateContextEntry(message);
+		this.agent.appendMessage(message);
 	}
 
 	#appendEvalStateContextEntry(message: CustomMessage): void {
