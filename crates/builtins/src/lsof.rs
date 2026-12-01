@@ -2095,6 +2095,72 @@ mod tests {
 			assert_eq!((code, out), (0, format!("{}\n", own_pid())));
 		}
 
+		/// A regular file whose device differs from its directory's, as in a
+		/// container's overlayfs `/tmp`, is no mount point: another file open
+		/// in its directory is not listed.
+		#[tokio::test]
+		async fn file_operand_off_its_directorys_device_lists_only_its_holder() {
+			use std::os::unix::fs::MetadataExt;
+			let dir = tempfile::tempdir().expect("tempdir");
+			let path = dir.path().join("held.txt");
+			let held = std::fs::File::create(&path).expect("create");
+			let _other = std::fs::File::create(dir.path().join("other.txt")).expect("create");
+			let devices = (
+				std::fs::metadata(dir.path()).expect("stat dir").dev(),
+				held.metadata().expect("stat file").dev(),
+			);
+			let canonical = std::fs::canonicalize(&path).expect("canonical");
+			let (code, out, _) = lsof(&["-Fn", path.to_str().expect("utf-8 path")]).await;
+			let expected = format!("p{}\nf{}\nn{}\n", own_pid(), held.as_raw_fd(), canonical.display());
+			assert_eq!((code, out), (0, expected), "directory and file devices {devices:?}");
+		}
+
+		/// The mount root holding a temp dir lists a file held open in it. In a
+		/// container whose `/` is overlayfs, the file reports its layer's device
+		/// and `/` the overlay's, but the file is open through `/`'s mount.
+		#[cfg(target_os = "linux")]
+		#[tokio::test]
+		async fn mount_root_operand_lists_a_file_held_under_it() {
+			use std::path::Path;
+			let dir = tempfile::tempdir().expect("tempdir");
+			let path = dir.path().join("held.txt");
+			let held = std::fs::File::create(&path).expect("create");
+			let canonical = std::fs::canonicalize(&path).expect("canonical");
+			let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+			let root = mountinfo
+				.lines()
+				.filter_map(|line| line.split(' ').nth(4))
+				.map(Path::new)
+				.filter(|point| canonical.starts_with(point))
+				.max_by_key(|point| point.as_os_str().len())
+				.and_then(Path::to_str)
+				.expect("a mount point holds the temp dir");
+			let fd = held.as_raw_fd().to_string();
+			let (code, out, _) = lsof(&["-a", "-p", &own_pid(), "-d", &fd, "-Fn", root]).await;
+			let expected = format!("p{}\nf{fd}\nn{}\n", own_pid(), canonical.display());
+			assert_eq!((code, out), (0, expected), "mount root {root}");
+		}
+
+		/// The kernel, not a device pair, decides: a regular file given another
+		/// device than its directory's (overlayfs gives `dir dev 1048628 file
+		/// dev 1048662`) is no mount point, and `/proc` is one even given its
+		/// parent's device.
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn the_kernel_not_the_device_pair_decides_a_mount_point() {
+			use std::{os::unix::fs::MetadataExt, path::Path};
+
+			use crate::{host::ShellPaths, lsof::is_mount_point};
+			let paths = ShellPaths::default();
+			let dir = tempfile::tempdir().expect("tempdir");
+			let file = dir.path().join("file");
+			std::fs::File::create(&file).expect("create");
+			let dir_dev = std::fs::metadata(dir.path()).expect("stat dir").dev();
+			assert!(!is_mount_point(&paths, &file, dir_dev ^ 1));
+			let root_dev = std::fs::metadata("/").expect("stat /").dev();
+			assert!(is_mount_point(&paths, Path::new("/proc"), root_dev));
+		}
+
 		#[tokio::test]
 		async fn link_count_below_one_finds_deleted_open_file() {
 			let dir = tempfile::tempdir().expect("tempdir");
