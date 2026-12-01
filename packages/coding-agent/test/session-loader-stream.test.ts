@@ -257,6 +257,28 @@ describe("visitEntriesFromFileStream", () => {
 			bunFileSpy.mockRestore();
 		}
 	});
+
+	it("pulls no further chunk once the visitor stops, synchronously", () => {
+		// Three newline-terminated chunks of a transcript; `pulls` counts the chunks the visit asked for.
+		const encoder = new TextEncoder();
+		const lines = [HEADER_LINE, msg("m1", "s1", "one"), msg("m2", "m1", "two")].map(line =>
+			encoder.encode(`${line}\n`),
+		);
+		let pulls = 0;
+		const chunks = (function* () {
+			for (const line of lines) {
+				pulls++;
+				yield line;
+			}
+		})();
+		const visited: string[] = [];
+		sessionLoader.visitEntriesFromChunksSync(chunks, entry => {
+			visited.push(entry.type === "session" ? entry.id : entry.type);
+			return false;
+		});
+		expect(visited).toEqual(["s1"]);
+		expect(pulls).toBe(1);
+	});
 });
 
 describe("visitEntriesFromFile", () => {

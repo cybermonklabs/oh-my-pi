@@ -213,9 +213,10 @@ function hasPayload(bytes: Uint8Array, start: number, end: number): boolean {
 
 /**
  * The lenient JSONL parse of a transcript's bytes behind
- * {@link visitEntriesFromFileStream}. Bytes, not text: a multibyte UTF-8
- * sequence straddling a chunk boundary stays intact, and Bun.JSONL.parseChunk
- * takes typed arrays directly. Only the pending record and current chunk are buffered.
+ * {@link visitEntriesFromFileStream} and {@link visitEntriesFromChunksSync}.
+ * Bytes, not text: a multibyte UTF-8 sequence straddling a chunk boundary
+ * stays intact, and Bun.JSONL.parseChunk takes typed arrays directly. Only the
+ * pending record and current chunk are buffered.
  */
 class TranscriptRecordParser {
 	titleSlot: SessionTitleUpdate | undefined;
@@ -465,6 +466,41 @@ export async function visitEntriesFromFileStream(
 
 	return parser.titleSlot;
 }
+
+/**
+ * {@link visitEntriesFromFileStream} for a caller that cannot wait: visit the
+ * entries of the transcript bytes `chunks` yields, holding one chunk and the
+ * unfinished record at a time. Returns the title slot, if the first line is one.
+ */
+export function visitEntriesFromChunksSync(
+	chunks: Iterable<Uint8Array>,
+	visit: (entry: FileEntry) => void | boolean,
+	options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onBytesConsumed"> = {},
+): SessionTitleUpdate | undefined {
+	const parser = new TranscriptRecordParser(Number.POSITIVE_INFINITY, options.onMalformedRecord);
+	const visitParsed = (entries: Iterable<FileEntry>): void => {
+		for (const entry of entries) {
+			if (visit(entry) === false) {
+				parser.stopped = true;
+				return;
+			}
+			parser.recordsSeen++;
+		}
+	};
+	for (const chunk of chunks) {
+		options.onBytesConsumed?.(chunk.byteLength);
+		parser.append(chunk);
+		// Parsing before the chunk closes a line re-scans the unfinished record.
+		if (chunk.lastIndexOf(0x0a) === -1) continue;
+		parser.peelTitleSlot();
+		visitParsed(parser.drain());
+		// Stop before the loop pulls another chunk: a stopped visitor reads no further.
+		if (parser.stopped) break;
+	}
+	visitParsed(parser.finish());
+	return parser.titleSlot;
+}
+
 /**
  * The ≥8MiB streaming load (works on any size), of `filePath` or of `options.storage`.
  * ENOENT after bytes were read raises `SessionReadConflictError` (see

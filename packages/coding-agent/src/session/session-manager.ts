@@ -124,7 +124,10 @@ import {
 	resolveBlobRefsInEntriesSync,
 	type SessionFileVisit,
 	type SessionLoadResult,
+	visitEntriesFromChunksSync,
 	visitEntriesFromFile,
+	type VisitEntriesFromFileStreamOptions,
+	visitEntriesFromFileStream,
 	visitLoadedSession,
 	visitSessionFile,
 } from "./session-loader";
@@ -1036,6 +1039,97 @@ function textMatchesLines(text: string, lines: readonly string[]): boolean {
 	return offset === text.length;
 }
 
+/** Bytes of one synchronous read of a stored transcript; see {@link transcriptByteChunksSync}. */
+const SYNC_READ_WINDOW_BYTES = 1024 * 1024;
+
+/**
+ * The stored transcript at `filePath` as synchronous chunks of at most
+ * {@link SYNC_READ_WINDOW_BYTES}: windows of the file itself for file storage;
+ * windows through `readTextRangeSync` for another storage that has it, read
+ * twice (see {@link checkedTextRangeWindows}); otherwise its whole
+ * `readTextSync` text as one chunk; `undefined` when the storage reads nothing
+ * synchronously. A missing transcript throws ENOENT once iterated.
+ */
+function transcriptByteChunksSync(filePath: string, storage: SessionStorage): Iterable<Uint8Array> | undefined {
+	if (storage instanceof FileSessionStorage) return fileWindows(filePath);
+	const readRange = storage.readTextRangeSync;
+	if (readRange)
+		return checkedTextRangeWindows(filePath, (start, end) => readRange.call(storage, filePath, start, end));
+	const readText = storage.readTextSync;
+	if (readText) return wholeText(() => readText.call(storage, filePath));
+	return undefined;
+}
+
+/**
+ * {@link textRangeWindows}, then the bytes yielded read again and compared by
+ * SHA-256: a storage that reads by range holds nothing open across windows,
+ * so another writer's full write between two of them would hand back a mix
+ * of two bodies. The second read stops at the first read's length, so bytes
+ * appended after it are no conflict; the publish's size check meets them. A
+ * second read that is shorter or differs throws
+ * {@link SessionReadConflictError} for `filePath` once the windows ran out.
+ */
+function* checkedTextRangeWindows(
+	filePath: string,
+	readRange: (start: number, end: number) => string,
+): Generator<Uint8Array> {
+	const yielded = new Bun.CryptoHasher("sha256");
+	let length = 0;
+	for (const window of textRangeWindows(readRange)) {
+		yielded.update(window);
+		length += window.byteLength;
+		yield window;
+	}
+	const again = new Bun.CryptoHasher("sha256");
+	let left = length;
+	for (const window of textRangeWindows(readRange)) {
+		const read = window.subarray(0, left);
+		again.update(read);
+		left -= read.byteLength;
+		if (left === 0) break;
+	}
+	if (left > 0 || again.digest("hex") !== yielded.digest("hex")) throw new SessionReadConflictError(filePath);
+}
+
+/**
+ * Successive windows of a transcript `readRange` decodes. A window that ends
+ * inside a multibyte character decodes its first bytes as U+FFFD, so trailing
+ * U+FFFD characters are read again at the head of the next window.
+ */
+function* textRangeWindows(readRange: (start: number, end: number) => string): Generator<Uint8Array> {
+	let position = 0;
+	for (;;) {
+		const text = readRange(position, position + SYNC_READ_WINDOW_BYTES);
+		if (text.length === 0) return;
+		let end = text.length;
+		while (end > 0 && text.charCodeAt(end - 1) === 0xfffd) end--;
+		const window = Buffer.from(end > 0 ? text.slice(0, end) : text, "utf8");
+		position += window.byteLength;
+		yield window;
+	}
+}
+
+/** Successive windows of the file at `filePath`, each valid until the next is read. */
+function* fileWindows(filePath: string): Generator<Uint8Array> {
+	const fd = fs.openSync(filePath, "r");
+	try {
+		const window = Buffer.allocUnsafe(SYNC_READ_WINDOW_BYTES);
+		let position = 0;
+		for (;;) {
+			const read = fs.readSync(fd, window, 0, window.length, position);
+			if (read === 0) return;
+			position += read;
+			yield window.subarray(0, read);
+		}
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+function* wholeText(readText: () => string): Generator<Uint8Array> {
+	yield Buffer.from(readText(), "utf8");
+}
+
 /**
  * The storage may have published a write that rejected, and an authoritative
  * repair could not be proven durable. Callers must fail closed until recovery.
@@ -1437,17 +1531,42 @@ export class SessionManager {
 		return sessionFile;
 	}
 
-	/** The entries `content` holds that this manager does not, or `undefined` when it is not this session's journal. */
-	#foreignEntriesIn(content: string): SessionEntry[] | undefined {
-		const { entries, invalidHeader } = parseSessionContent(content);
-		const header = entries[0];
-		if (invalidHeader || header?.type !== "session" || header.id !== this.#sessionId) return undefined;
+	/**
+	 * A visitor of the stored transcript, entry by entry, that finds the
+	 * entries it holds that this manager does not, with the visit's `options`,
+	 * which count the bytes it read (`bytes()`: the stored size once it read
+	 * the whole transcript). `found()` is `undefined` when the transcript is
+	 * not this session's journal (its first entry is not this session's
+	 * header), and the visit stops there. One scan serves one read: a read
+	 * again starts a new scan.
+	 */
+	#foreignEntryScan(): {
+		visit: (entry: FileEntry) => boolean;
+		options: Pick<VisitEntriesFromFileStreamOptions, "onBytesConsumed">;
+		bytes: () => number;
+		found: () => SessionEntry[] | undefined;
+	} {
+		let ownJournal: boolean | undefined;
+		let bytes = 0;
 		const foreign: SessionEntry[] = [];
-		for (let i = 1; i < entries.length; i++) {
-			const entry = entries[i] as SessionEntry;
-			if (!this.#index.has(entry.id)) foreign.push(entry);
-		}
-		return foreign;
+		return {
+			visit: raw => {
+				if (ownJournal === undefined) {
+					ownJournal = raw.type === "session" && raw.id === this.#sessionId;
+					return ownJournal;
+				}
+				const entry = raw as SessionEntry;
+				if (!this.#index.has(entry.id)) foreign.push(entry);
+				return true;
+			},
+			options: {
+				onBytesConsumed: chunkBytes => {
+					bytes += chunkBytes;
+				},
+			},
+			bytes: () => bytes,
+			found: () => (ownJournal ? foreign : undefined),
+		};
 	}
 
 	/**
@@ -1478,8 +1597,18 @@ export class SessionManager {
 	 * an external tool) appending to the file this process owns. Overwriting
 	 * would erase those entries and retrying blindly can never succeed, so read
 	 * the file back, keep its new entries, and retry against the size just read.
-	 * A deleted file is recreated; a file that no longer reads as this session
-	 * is left untouched and the session moves to a sibling.
+	 * File storage, and a storage with `readTextRangeSync`, read the file in
+	 * bounded windows parsed as they arrive, so the transcript is not held
+	 * whole; a storage with only `readTextSync` gives its whole text at once
+	 * (see `transcriptByteChunksSync`). A deleted file is recreated; a file that
+	 * no longer reads as this session is left untouched and the session moves
+	 * to a sibling. A read that another writer's full write changed between
+	 * two windows (`SessionReadConflictError`, see {@link checkedTextRangeWindows})
+	 * is read again from the start, at most {@link MAX_WRITE_CONFLICT_RECOVERIES}
+	 * reads in all as {@link #recoverFromWriteConflict} does, then the session
+	 * moves to a sibling as `contested`: the rewrite is never retried without a
+	 * whole read of one body, since its size check could pass against the other
+	 * writer's body and overwrite it.
 	 *
 	 * After {@link MAX_WRITE_CONFLICT_RECOVERIES} passes (`recoveries`) the
 	 * other writer is still racing every read-to-publish window: leave the file
@@ -1491,44 +1620,75 @@ export class SessionManager {
 		const contested = this.#conflictedSessionFile(error);
 		if (!contested) return undefined;
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
-		if (!this.#storage.readTextSync) return undefined;
-		let content: string;
-		try {
-			content = this.#storage.readTextSync(contested);
-		} catch (readError) {
-			if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
-			this.#expectedDiskSize = null;
+		for (let reads = 1; ; reads++) {
+			const chunks = transcriptByteChunksSync(contested, this.#storage);
+			if (!chunks) return undefined;
+			const scan = this.#foreignEntryScan();
+			try {
+				visitEntriesFromChunksSync(chunks, scan.visit, scan.options);
+			} catch (readError) {
+				// ENOENT after some bytes is a read a delete cut short, as the loader's `throwIfReadCutShort` takes it.
+				if (readError instanceof SessionReadConflictError || (isEnoent(readError) && scan.bytes() > 0)) {
+					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
+					continue;
+				}
+				if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
+				this.#expectedDiskSize = null;
+				return contested;
+			}
+			const found = scan.found();
+			if (!found) return this.#moveOffSessionFile("replaced");
+			resolveBlobRefsInEntriesSync(found, this.#blobs);
+			this.#adoptForeignEntries(found, scan.bytes());
 			return contested;
 		}
-		const foreign = this.#foreignEntriesIn(content);
-		if (!foreign) return this.#moveOffSessionFile("replaced");
-		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
-		this.#adoptForeignEntries(foreign, Buffer.byteLength(content, "utf8"));
-		return contested;
 	}
 
-	/** Asynchronous {@link #recoverFromWriteConflictSync}. */
+	/**
+	 * Asynchronous {@link #recoverFromWriteConflictSync}, reading the storage's
+	 * chunk stream (see `visitEntriesFromFileStream`). A read that another
+	 * writer's full write or delete cut off (`SessionReadConflictError`) is
+	 * read again from the start, at most {@link MAX_WRITE_CONFLICT_RECOVERIES}
+	 * reads in all; past that the other writer is still rewriting the file,
+	 * and the session moves to a sibling as `contested`. The file still holds
+	 * this session, so it is never taken for a `replaced` one, and the publish
+	 * is never retried without a whole read: its size check could pass against
+	 * the other writer's body of the same size and overwrite it.
+	 */
 	async #recoverFromWriteConflict(error: unknown, recoveries: number): Promise<string | undefined> {
 		const contested = this.#conflictedSessionFile(error);
 		if (!contested) return undefined;
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
 		const epoch = this.#diskEpoch;
-		let content: string;
-		try {
-			content = await this.#storage.readText(contested);
-		} catch (readError) {
-			// A synchronous rewrite during the read already recovered; retry against its result.
-			if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-			if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
-			this.#expectedDiskSize = null;
-			return contested;
+		let scan = this.#foreignEntryScan();
+		for (let reads = 1; ; reads++) {
+			try {
+				await visitEntriesFromFileStream(contested, scan.visit, {
+					...scan.options,
+					storage: this.#storage,
+					throwIfMissing: true,
+				});
+				break;
+			} catch (readError) {
+				// A synchronous rewrite during the read already recovered; retry against its result.
+				if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
+				if (readError instanceof SessionReadConflictError || (isEnoent(readError) && scan.bytes() > 0)) {
+					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
+					// One scan serves one read: what the cut-off read found says nothing about the next.
+					scan = this.#foreignEntryScan();
+					continue;
+				}
+				if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
+				this.#expectedDiskSize = null;
+				return contested;
+			}
 		}
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-		const foreign = this.#foreignEntriesIn(content);
-		if (!foreign) return this.#moveOffSessionFile("replaced");
-		await resolveBlobRefsInEntries(foreign, this.#blobs);
+		const found = scan.found();
+		if (!found) return this.#moveOffSessionFile("replaced");
+		await resolveBlobRefsInEntries(found, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-		this.#adoptForeignEntries(foreign, Buffer.byteLength(content, "utf8"));
+		this.#adoptForeignEntries(found, scan.bytes());
 		return contested;
 	}
 

@@ -6,6 +6,10 @@
 
 - Custom session storages and indexed storage backends can implement `readChunks`, so their sessions of 8 MiB or more resume and fork without being read into one string, and a resume cut short by a rewrite or delete no longer opens with only the part read ([#20742](https://github.com/can1357/oh-my-pi/pull/20742) by [@sjawhar](https://github.com/sjawhar))
 
+### Fixed
+
+- When another program adds entries to a session file while omp saves it, omp now reads that file back in pieces instead of all at once, so saving a long session no longer loads its whole file into memory
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
