@@ -90,7 +90,9 @@ def _cmake_ninja_impl(rctx):
     # Keep bin/{cmake,ninja} and share/cmake-<minor> without its Help/ (the
     # reStructuredText docs, over half the tree); drop the GUI, ctest, cpack,
     # docs, man pages and desktop files.
-    share_name = "cmake-" + ".".join(cmake_version.split(".")[:2])
+    # RED WIP ONLY: a deliberately wrong minor, so share/<share_name> is missing.
+    major, minor = cmake_version.split(".")[:2]
+    share_name = "cmake-{}.{}".format(major, int(minor) + 1)
 
     # Stop before the prune when the module tree is not at share/<share_name>
     # (a release that renames it), rather than delete it and leave cmake
