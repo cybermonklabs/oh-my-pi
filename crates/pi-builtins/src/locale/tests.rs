@@ -1762,3 +1762,116 @@ fn the_character_view_reads_every_pair_of_bytes_as_mbrtowc_does() {
 	}
 	eprintln!("{tested} locales compared");
 }
+
+/// The word class of a character of two bytes is what the C library says of it
+/// whether the search reads it for the first time or meets its two bytes again
+/// ([`MultibyteWords`] keeps what it read of a pair of bytes): in each of the
+/// five multibyte locales of glibc that are not UTF-8, each of the 65,536
+/// sequences of two bytes is read as a line of its own, as the start of a line
+/// that holds the same two bytes again, and as the start of a line that holds
+/// two bytes more (a digit pair, which GB18030 reads as the rest of a character
+/// of four bytes, and a pair of one lead byte and one trail byte), twice over,
+/// and the line's boundaries, word characters that end and word characters that
+/// start are those of a walk that asks `mbrtowc` at each character and
+/// `iswalnum` (or `_`) of what it read. A locale that is not installed is
+/// skipped.
+///
+/// This is a guard row that cannot be red: the commit before this one has no
+/// table of pairs for it to disagree with, and reads every character with the
+/// C library.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_character_of_two_bytes_is_a_word_character_as_the_c_library_says_met_again_or_not() {
+	use super::{ByteLocale, ShellLocale, WordClasses, iswalnum_l, mbrtowc, shell_locale_initialises};
+
+	let locpath = std::env::var("LOCPATH").ok();
+	let mut tested = 0;
+	for name in ["ja_JP.EUC-JP", "zh_CN.GB18030", "ko_KR.EUC-KR", "zh_TW.BIG5", "ja_JP.SJIS"] {
+		let mut vars = vec![("LC_ALL", name)];
+		if let Some(locpath) = &locpath {
+			vars.push(("LOCPATH", locpath.as_str()));
+		}
+		let (mut host, _) = crate::host::Host::for_test("grep", "", Path::new("/"));
+		for (key, value) in &vars {
+			host.set_test_var(key, value);
+		}
+		if !matches!(shell_locale_initialises(&host), ShellLocale::Set) {
+			eprintln!("skipping: the {name} locale is not installed");
+			continue;
+		}
+		let locale = ByteLocale::ask(&host).unwrap_or_else(|| panic!("{name}: the locale cannot be asked"));
+		let words = locale.multibyte_words().unwrap_or_else(|| panic!("{name}: the locale is not a multibyte one"));
+		// The boundaries, the ends and the starts of word characters that a walk
+		// of `line` finds, asking `mbrtowc` at each character.
+		let walk = |line: &[u8]| {
+			let mut seen = vec![(false, false, false); line.len() + 1];
+			seen[0].0 = true;
+			// SAFETY: `uselocale` points this thread at the locale and the previous
+			// one is put back; `mbrtowc` reads at most `rest.len()` bytes, from the
+			// all-zero `mbstate_t`.
+			unsafe {
+				let previous = libc::uselocale(locale.handle);
+				let mut at = 0;
+				while at < line.len() {
+					let rest = &line[at..];
+					let mut state: libc::mbstate_t = std::mem::zeroed();
+					let mut wc: libc::wchar_t = 0;
+					let read = mbrtowc(&mut wc, rest.as_ptr().cast(), rest.len().min(16), &mut state);
+					let (length, word) = if read == 0 || read >= libc::size_t::MAX - 1 {
+						(1, false)
+					} else {
+						let word = wc == libc::wchar_t::from(b'_')
+							|| iswalnum_l(u32::try_from(wc).unwrap_or(0), locale.handle) != 0;
+						(read, word)
+					};
+					seen[at].0 = true;
+					seen[at + length].0 = true;
+					if word {
+						seen[at + length].1 = true;
+						seen[at].2 = true;
+					}
+					at += length;
+				}
+				libc::uselocale(previous);
+			}
+			seen
+		};
+		let mut differ = Vec::new();
+		let mut lines = 0u64;
+		let mut classes = WordClasses::default();
+		for pass in 0..2 {
+			for lead in 0..=255u8 {
+				for second in 0..=255u8 {
+					for line in [
+						vec![lead, second],
+						vec![lead, second, lead, second],
+						vec![lead, second, 0x30, 0x30],
+						vec![lead, second, 0xa1, 0xa1],
+					] {
+						let expected = walk(&line);
+						classes.begin(&words, &line, 0);
+						classes.ensure(&words, &line, line.len());
+						let got: Vec<(bool, bool, bool)> = (0..=line.len())
+							.map(|at| {
+								let (ends, starts) = classes.word_edges(at);
+								(classes.is_boundary(at), ends, starts)
+							})
+							.collect();
+						lines += 1;
+						if got != expected {
+							differ.push(format!("pass {pass}: line {}: {got:?}, mbrtowc {expected:?}", line.escape_ascii()));
+						}
+					}
+				}
+			}
+		}
+		assert!(
+			differ.is_empty(),
+			"{name}: {} of {lines} lines differ:\n{}",
+			differ.len(),
+			differ[..differ.len().min(20)].join("\n")
+		);
+		tested += 1;
+	}
+	eprintln!("{tested} locales compared");
+}

@@ -12552,16 +12552,17 @@ mod tests {
 	/// one that cannot end inside a character, which its regex reads whole. So
 	/// `printf ' fox\n' | grep -wE '[^a-z]*'` in ja_JP.EUC-JP finds nothing, the
 	/// empty match at the start having a word edge on each side, and `printf
-	/// '\xa1\xa1fox\n' | grep -wE '[^a-z]*'` finds nothing either: `\xa1\xa1` is
-	/// one character, a non-word one, and its first byte alone is no match. Each
-	/// row is the answer of GNU grep 3.11: the 30 rows of `[^a-z]*` before `fox`
-	/// and a non-word character of the five multibyte locales (the release before
-	/// this change answers them as GNU does, by refusing a match beside a byte that
-	/// is not UTF-8), and the 54 rows of the same shapes on ASCII lines in
-	/// ja_JP.EUC-JP and zh_CN.GB18030, which that release answers otherwise.
-	/// Regressed: the longest match that failed the edge
-	/// gave way to the empty match, or to its first byte, and `-w` found a word,
-	/// `-v` selected nothing, and `-c` counted 1 where GNU grep finds none.
+	/// '\xa1\xa1fox\n' | grep -wE '[^a-z]*'` finds nothing either: `\xa1\xa1` is one
+	/// character, a non-word one, and its first byte alone is no match. Each
+	/// row is the answer of GNU grep 3.11: the 60 rows of `[^a-z]*` and `[^a-z]?`
+	/// before `fox` and a non-word character of the five multibyte locales (the
+	/// release before this change answers them as GNU does, by refusing a match
+	/// beside a byte that is not UTF-8), and the 54 rows of the same shapes on
+	/// ASCII lines in ja_JP.EUC-JP and zh_CN.GB18030, which that release answers
+	/// otherwise. Regressed: the longest match
+	/// that failed the edge gave way to the empty match, or to its first byte,
+	/// and `-w` found a word, `-v` selected nothing, and `-c` counted 1 where GNU
+	/// grep finds none.
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_shortened_match_under_w_is_neither_empty_nor_inside_a_character() {
@@ -12578,26 +12579,56 @@ mod tests {
 			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
 			("zh_CN.GB18030", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 0, b"\x81\x30\x81\x30\x66\x6f\x78\x0a"),
 			("zh_CN.GB18030", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 0, b"\xa1\xa1\x66\x6f\x78\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 0, b"\x81\x30\x81\x30\x66\x6f\x78\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 1, b""),
 			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
 			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
 			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
 			("ja_JP.EUC-JP", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 0, b"\xa1\xa1\x66\x6f\x78\x0a"),
 			("ja_JP.EUC-JP", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 0, b"\xa1\xa1\x66\x6f\x78\x0a"),
+			("ja_JP.EUC-JP", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
 			("ko_KR.EUC-KR", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
 			("ko_KR.EUC-KR", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
 			("ko_KR.EUC-KR", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
 			("ko_KR.EUC-KR", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 0, b"\xa1\xa1\x66\x6f\x78\x0a"),
 			("ko_KR.EUC-KR", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ko_KR.EUC-KR", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 0, b"\xa1\xa1\x66\x6f\x78\x0a"),
+			("ko_KR.EUC-KR", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
 			("zh_TW.BIG5", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\x40\x66\x6f\x78\x0a", 1, b""),
 			("zh_TW.BIG5", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\x40\x66\x6f\x78\x0a", 1, b""),
 			("zh_TW.BIG5", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\x40\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
 			("zh_TW.BIG5", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\x40\x66\x6f\x78\x0a", 0, b"\xa1\x40\x66\x6f\x78\x0a"),
 			("zh_TW.BIG5", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\x40\x66\x6f\x78\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\x40\x66\x6f\x78\x0a", 1, b""),
+			("zh_TW.BIG5", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\x40\x66\x6f\x78\x0a", 1, b""),
+			("zh_TW.BIG5", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\x40\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_TW.BIG5", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\x40\x66\x6f\x78\x0a", 0, b"\xa1\x40\x66\x6f\x78\x0a"),
+			("zh_TW.BIG5", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\xa1\x40\x66\x6f\x78\x0a", 1, b""),
 			("ja_JP.SJIS", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x40\x66\x6f\x78\x0a", 1, b""),
 			("ja_JP.SJIS", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x40\x66\x6f\x78\x0a", 1, b""),
 			("ja_JP.SJIS", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x40\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
 			("ja_JP.SJIS", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x40\x66\x6f\x78\x0a", 0, b"\x81\x40\x66\x6f\x78\x0a"),
 			("ja_JP.SJIS", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x40\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x81\x40\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.SJIS", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x81\x40\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.SJIS", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x81\x40\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.SJIS", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x81\x40\x66\x6f\x78\x0a", 0, b"\x81\x40\x66\x6f\x78\x0a"),
+			("ja_JP.SJIS", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x81\x40\x66\x6f\x78\x0a", 1, b""),
 			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b""),
 			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b""),
 			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
@@ -12686,6 +12717,218 @@ mod tests {
 		assert!(differ.is_empty(), "{} of {ran} differ:\n{}", differ.len(), differ.join("\n"));
 	}
 
+	/// In a multibyte locale that is not UTF-8, a bracket expression of a pattern
+	/// under a word check is read by characters, as GNU grep reads it through the
+	/// C library's regex: it holds the characters of more than one byte that the
+	/// regex says, by collation (`[a-z]` holds GB18030's fullwidth `Ａ` under
+	/// `-i`, and no hanzi), a negated one holds the others (`[^a-z]` the hanzi),
+	/// and a step in the matcher asks the library, for each distinct character
+	/// it meets, whether the bracket holds it. So `printf 'fox\xb0\xa1\n' | grep
+	/// -iwE '[a-z]+'` finds no word, the hanzi being a letter, `printf
+	/// '\xb0\xa1fox\n' | grep -wE '[^a-z]+'` finds none either, and `printf
+	/// 'fox\xa3\xc1\n' | grep -iwE '[a-z]+'` finds the whole line. A line with no
+	/// byte outside ASCII is read by bytes, as before. The rows are the 8 of a
+	/// lone `[a-z]+` beside a hanzi, the 8 beside a fullwidth letter (6 of which
+	/// the commit before read right), and the 137 of `[^a-z]+` in the five
+	/// locales that the release before this change answers as GNU grep 3.11
+	/// does and the commit before did not. Regressed: the byte regex held
+	/// bytes, so a bracket read a hanzi's bytes as letters and not, and the
+	/// edges were read byte by byte, so those rows found a word where GNU grep
+	/// finds none (`-vwE` printed nothing where GNU grep prints the line, and
+	/// `-cwE` counted 1 for 0).
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_bracket_beside_a_word_is_read_by_its_characters_in_a_multibyte_locale() {
+		use std::os::unix::ffi::OsStrExt as _;
+		let locpath = std::env::var("LOCPATH").ok();
+		let rows: &[(&str, &str, &[u8], &[u8], i32, &[u8])] = &[
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 0, b"\xb0\xa1\x66\x6f\x78\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 0, b"\x66\x6f\x78\xb0\xa1\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 0, b"\xa3\xc1\x66\x6f\x78\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b""),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 0, b"\x66\x6f\x78\xa3\xc1\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x20\xa3\xc1\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xe1\xa3\xe1\x0a", 1, b""),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xe1\xa3\xe1\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xe1\xa3\xe1\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xe1\xa3\xe1\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xe1\xa3\xe1\x0a", 0, b"\xa3\xe1\xa3\xe1\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 0, b"\x66\x6f\x78\xa1\xa1\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 0, b"\xb0\xa1\x66\x6f\x78\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 0, b"\x66\x6f\x78\xb0\xa1\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 0, b"\xa3\xc1\x66\x6f\x78\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 0, b"\x66\x6f\x78\xa3\xc1\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 0, b"\x66\x6f\x78\xa1\xa1\x0a"),
+			("ko_KR.EUC-KR", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ko_KR.EUC-KR", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 0, b"\xb0\xa1\x66\x6f\x78\x0a"),
+			("ko_KR.EUC-KR", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b"\x30\x0a"),
+			("ko_KR.EUC-KR", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 0, b"\x66\x6f\x78\xb0\xa1\x0a"),
+			("ko_KR.EUC-KR", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ko_KR.EUC-KR", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 0, b"\xa3\xc1\x66\x6f\x78\x0a"),
+			("ko_KR.EUC-KR", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b"\x30\x0a"),
+			("ko_KR.EUC-KR", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 0, b"\x66\x6f\x78\xa3\xc1\x0a"),
+			("ko_KR.EUC-KR", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b"\x30\x0a"),
+			("ko_KR.EUC-KR", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 0, b"\x66\x6f\x78\xa1\xa1\x0a"),
+			("zh_TW.BIG5", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa4\x40\x66\x6f\x78\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa4\x40\x66\x6f\x78\x0a", 1, b""),
+			("zh_TW.BIG5", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa4\x40\x66\x6f\x78\x0a", 1, b""),
+			("zh_TW.BIG5", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa4\x40\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_TW.BIG5", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa4\x40\x66\x6f\x78\x0a", 0, b"\xa4\x40\x66\x6f\x78\x0a"),
+			("zh_TW.BIG5", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa4\x40\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa4\x40\x0a", 1, b""),
+			("zh_TW.BIG5", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa4\x40\x0a", 1, b""),
+			("zh_TW.BIG5", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa4\x40\x0a", 1, b"\x30\x0a"),
+			("zh_TW.BIG5", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa4\x40\x0a", 0, b"\x66\x6f\x78\xa4\x40\x0a"),
+			("zh_TW.BIG5", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa2\xcf\x66\x6f\x78\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa2\xcf\x66\x6f\x78\x0a", 1, b""),
+			("zh_TW.BIG5", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa2\xcf\x66\x6f\x78\x0a", 1, b""),
+			("zh_TW.BIG5", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa2\xcf\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_TW.BIG5", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa2\xcf\x66\x6f\x78\x0a", 0, b"\xa2\xcf\x66\x6f\x78\x0a"),
+			("zh_TW.BIG5", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa2\xcf\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa2\xcf\x0a", 1, b""),
+			("zh_TW.BIG5", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa2\xcf\x0a", 1, b""),
+			("zh_TW.BIG5", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa2\xcf\x0a", 1, b"\x30\x0a"),
+			("zh_TW.BIG5", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa2\xcf\x0a", 0, b"\x66\x6f\x78\xa2\xcf\x0a"),
+			("zh_TW.BIG5", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x20\xa2\xcf\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa2\xe9\xa2\xe9\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa2\xe9\xa2\xe9\x0a", 1, b""),
+			("zh_TW.BIG5", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa2\xe9\xa2\xe9\x0a", 1, b""),
+			("zh_TW.BIG5", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa2\xe9\xa2\xe9\x0a", 1, b"\x30\x0a"),
+			("zh_TW.BIG5", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\xa2\xe9\xa2\xe9\x0a", 0, b"\xa2\xe9\xa2\xe9\x0a"),
+			("zh_TW.BIG5", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b""),
+			("zh_TW.BIG5", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b""),
+			("zh_TW.BIG5", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 1, b"\x30\x0a"),
+			("zh_TW.BIG5", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa1\xa1\x0a", 0, b"\x66\x6f\x78\xa1\xa1\x0a"),
+			("ja_JP.SJIS", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x88\xea\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x88\xea\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.SJIS", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x88\xea\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.SJIS", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x88\xea\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.SJIS", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x88\xea\x66\x6f\x78\x0a", 0, b"\x88\xea\x66\x6f\x78\x0a"),
+			("ja_JP.SJIS", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x88\xea\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x88\xea\x0a", 1, b""),
+			("ja_JP.SJIS", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x88\xea\x0a", 1, b""),
+			("ja_JP.SJIS", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x88\xea\x0a", 1, b"\x30\x0a"),
+			("ja_JP.SJIS", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x88\xea\x0a", 0, b"\x66\x6f\x78\x88\xea\x0a"),
+			("ja_JP.SJIS", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x82\x60\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x82\x60\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.SJIS", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x82\x60\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.SJIS", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x82\x60\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.SJIS", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x82\x60\x66\x6f\x78\x0a", 0, b"\x82\x60\x66\x6f\x78\x0a"),
+			("ja_JP.SJIS", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x82\x60\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x82\x60\x0a", 1, b""),
+			("ja_JP.SJIS", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x82\x60\x0a", 1, b""),
+			("ja_JP.SJIS", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x82\x60\x0a", 1, b"\x30\x0a"),
+			("ja_JP.SJIS", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x82\x60\x0a", 0, b"\x66\x6f\x78\x82\x60\x0a"),
+			("ja_JP.SJIS", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x81\x40\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x81\x40\x0a", 1, b""),
+			("ja_JP.SJIS", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x81\x40\x0a", 1, b""),
+			("ja_JP.SJIS", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x81\x40\x0a", 1, b"\x30\x0a"),
+			("ja_JP.SJIS", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\x81\x40\x0a", 0, b"\x66\x6f\x78\x81\x40\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-iowE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-icwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-ivwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xb0\xa1\x0a", 0, b"\x66\x6f\x78\xb0\xa1\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-iowE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-icwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-ivwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xb0\xa1\x66\x6f\x78\x0a", 0, b"\xb0\xa1\x66\x6f\x78\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 0, b"\xa3\xc1\x66\x6f\x78\x0a"),
+			("zh_CN.GB18030", "-iowE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 0, b"\xa3\xc1\x66\x6f\x78\x0a"),
+			("zh_CN.GB18030", "-icwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 0, b"\x31\x0a"),
+			("zh_CN.GB18030", "-ivwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\xa3\xc1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 0, b"\x66\x6f\x78\xa3\xc1\x0a"),
+			("zh_CN.GB18030", "-iowE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 0, b"\x66\x6f\x78\xa3\xc1\x0a"),
+			("zh_CN.GB18030", "-icwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 0, b"\x31\x0a"),
+			("zh_CN.GB18030", "-ivwE", b"\x5b\x61\x2d\x7a\x5d\x2b", b"\x66\x6f\x78\xa3\xc1\x0a", 1, b""),
+		];
+		let mut differ = Vec::new();
+		let mut ran = 0;
+		for (locale, flags, pattern, stdin, code, out) in rows {
+			let mut vars = vec![("LC_ALL", *locale)];
+			if let Some(locpath) = &locpath {
+				vars.push(("LOCPATH", locpath.as_str()));
+			}
+			let (mut probe, _) = Host::for_test_async("grep", "", "/");
+			for (key, value) in &vars {
+				probe.set_test_var(key, value);
+			}
+			if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			ran += 1;
+			let argv =
+				[OsStr::new("grep"), OsStr::new(flags), OsStr::new("-e"), OsStr::from_bytes(pattern)];
+			let (got_code, got_out, _) =
+				crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+			if (got_code, &got_out[..]) != (*code, *out) {
+				differ.push(format!(
+					"{locale} grep {flags} {} on {}: expected {:?}, got {:?}",
+					pattern.escape_ascii(),
+					stdin.escape_ascii(),
+					(code, out.escape_ascii().to_string()),
+					(got_code, got_out.escape_ascii().to_string()),
+				));
+			}
+		}
+		assert!(differ.is_empty(), "{} of {ran} differ:\n{}", differ.len(), differ.join("\n"));
+	}
+
 	/// Runs each of `rows` (locale, flags, pattern, input, the exit status and
 	/// output of GNU grep 3.11) through the shell's grep under that locale, and
 	/// names the rows whose answer differs, with the count of rows run. A locale
@@ -12729,6 +12972,330 @@ mod tests {
 		(differ, ran)
 	}
 
+	/// In a multibyte locale that is not UTF-8, a bracket expression of a pattern
+	/// that holds a character of more than one byte is read by characters under
+	/// a word check, as GNU grep reads it through the C library's regex:
+	/// `[\xa8\xa1]` holds the one character `\xa8\xa1`, and no byte of it. The
+	/// member step asks the library about that character as it asks about a
+	/// range, so `printf 'x\xa8\xa1\n' | grep -wE '[\xa8\xa1]'` in zh_CN.GB18030
+	/// finds no word, the character having a letter before it, and `printf
+	/// '\xa8\xa1\n' | grep -owE '[\xa8\xa1]'` prints the whole character. The rows
+	/// are the 302 of the 22,560 family, in the five locales, that the commit
+	/// before answered otherwise than GNU grep 3.11 (the release before this
+	/// change answers 300 of them as GNU grep does). Regressed: the bracket held
+	/// the character's bytes one by one, so a match was the trail byte of a
+	/// character, and `-w` found a word where GNU grep finds none.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_bracket_of_non_ascii_members_is_read_by_its_characters_in_a_multibyte_locale() {
+		let rows: &[(&str, &str, &[u8], &[u8], i32, &[u8])] = &[
+			("ja_JP.EUC-JP", "-iwE", b"[\xa4\xa2]", b"xx\xa4\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\xa4\xa2]", b"x\xa4\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\xa4\xa2]", b"\xa4\xa2x\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\xa4\xa2]", b"\xa4\xa2xx\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\xa4\xa2]", b"\xa4\xa2\xa4\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\xa4\xa2]", b"xx\xa4\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\xa4\xa2]", b"x\xa4\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\xa4\xa2]", b"\xa4\xa2x\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\xa4\xa2]", b"\xa4\xa2xx\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\xa4\xa2]", b"\xa4\xa2\xa4\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\xa6\xc1]", b"xx\xa6\xc1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\xa6\xc1]", b"x\xa6\xc1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\xa6\xc1]", b"\xa6\xc1x\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\xa6\xc1]", b"\xa6\xc1xx\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\xa6\xc1]", b"\xa6\xc1\xa6\xc1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\xa6\xc1]", b"xx\xa6\xc1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\xa6\xc1]", b"x\xa6\xc1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\xa6\xc1]", b"\xa6\xc1x\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\xa6\xc1]", b"\xa6\xc1xx\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\xa6\xc1]", b"\xa6\xc1\xa6\xc1\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xa6\xf8]", b"xx\x8f\xa6\xf8\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xa6\xf8]", b"x\x8f\xa6\xf8\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xa6\xf8]", b"\x8f\xa6\xf8x\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xa6\xf8]", b"\x8f\xa6\xf8xx\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xa6\xf8]", b"\x8f\xa6\xf8\x8f\xa6\xf8\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xa6\xf8]", b"xx\x8f\xa6\xf8\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xa6\xf8]", b"x\x8f\xa6\xf8\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xa6\xf8]", b"\x8f\xa6\xf8x\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xa6\xf8]", b"\x8f\xa6\xf8xx\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xa6\xf8]", b"\x8f\xa6\xf8\x8f\xa6\xf8\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xa9\xc3]", b"xx\x8f\xa9\xc3\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xa9\xc3]", b"x\x8f\xa9\xc3\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xa9\xc3]", b"\x8f\xa9\xc3x\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xa9\xc3]", b"\x8f\xa9\xc3xx\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xa9\xc3]", b"\x8f\xa9\xc3\x8f\xa9\xc3\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xa9\xc3]", b"xx\x8f\xa9\xc3\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xa9\xc3]", b"x\x8f\xa9\xc3\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xa9\xc3]", b"\x8f\xa9\xc3x\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xa9\xc3]", b"\x8f\xa9\xc3xx\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xa9\xc3]", b"\x8f\xa9\xc3\x8f\xa9\xc3\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xaa\xa2]", b"xx\x8f\xaa\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xaa\xa2]", b"x\x8f\xaa\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xaa\xa2]", b"\x8f\xaa\xa2x\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xaa\xa2]", b"\x8f\xaa\xa2xx\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xaa\xa2]", b"\x8f\xaa\xa2\x8f\xaa\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xaa\xa2]", b"xx\x8f\xaa\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xaa\xa2]", b"x\x8f\xaa\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xaa\xa2]", b"\x8f\xaa\xa2x\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xaa\xa2]", b"\x8f\xaa\xa2xx\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xaa\xa2]", b"\x8f\xaa\xa2\x8f\xaa\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xaa\xc4]", b"xx\x8f\xaa\xc4\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xaa\xc4]", b"x\x8f\xaa\xc4\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xaa\xc4]", b"\x8f\xaa\xc4x\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xaa\xc4]", b"\x8f\xaa\xc4xx\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-iwE", b"[\x8f\xaa\xc4]", b"\x8f\xaa\xc4\x8f\xaa\xc4\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xaa\xc4]", b"xx\x8f\xaa\xc4\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xaa\xc4]", b"x\x8f\xaa\xc4\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xaa\xc4]", b"\x8f\xaa\xc4x\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xaa\xc4]", b"\x8f\xaa\xc4xx\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"[\x8f\xaa\xc4]", b"\x8f\xaa\xc4\x8f\xaa\xc4\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x83@]", b"xx\x83@\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x83@]", b"x\x83@\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x83@]", b"\x83@x\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x83@]", b"\x83@xx\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x83@]", b"\x83@\x83@\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x83@]", b"xx\x83@\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x83@]", b"x\x83@\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x83@]", b"\x83@x\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x83@]", b"\x83@xx\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x83@]", b"\x83@\x83@\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x82\xa0]", b"xx\x82\xa0\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x82\xa0]", b"x\x82\xa0\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x82\xa0]", b"\x82\xa0x\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x82\xa0]", b"\x82\xa0xx\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x82\xa0]", b"\x82\xa0\x82\xa0\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x82\xa0]", b"xx\x82\xa0\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x82\xa0]", b"x\x82\xa0\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x82\xa0]", b"\x82\xa0x\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x82\xa0]", b"\x82\xa0xx\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x82\xa0]", b"\x82\xa0\x82\xa0\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x83\x9f]", b"xx\x83\x9f\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x83\x9f]", b"x\x83\x9f\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x83\x9f]", b"\x83\x9fx\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x83\x9f]", b"\x83\x9fxx\x0a", 1, b""),
+			("ja_JP.SJIS", "-iwE", b"[\x83\x9f]", b"\x83\x9f\x83\x9f\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x83\x9f]", b"xx\x83\x9f\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x83\x9f]", b"x\x83\x9f\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x83\x9f]", b"\x83\x9fx\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x83\x9f]", b"\x83\x9fxx\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"[\x83\x9f]", b"\x83\x9f\x83\x9f\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xa5\xc1]", b"xx\xa5\xc1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xa5\xc1]", b"x\xa5\xc1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xa5\xc1]", b"\xa5\xc1x\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xa5\xc1]", b"\xa5\xc1xx\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xa5\xc1]", b"\xa5\xc1\xa5\xc1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xa5\xc1]", b"xx\xa5\xc1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xa5\xc1]", b"x\xa5\xc1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xa5\xc1]", b"\xa5\xc1x\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xa5\xc1]", b"\xa5\xc1xx\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xa5\xc1]", b"\xa5\xc1\xa5\xc1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xa8\xa1]", b"xx\xa8\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xa8\xa1]", b"x\xa8\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xa8\xa1]", b"\xa8\xa1x\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xa8\xa1]", b"\xa8\xa1xx\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xa8\xa1]", b"\xa8\xa1\xa8\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xa8\xa1]", b"xx\xa8\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xa8\xa1]", b"x\xa8\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xa8\xa1]", b"\xa8\xa1x\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xa8\xa1]", b"\xa8\xa1xx\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xa8\xa1]", b"\xa8\xa1\xa8\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xb0\xa1]", b"xx\xb0\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xb0\xa1]", b"x\xb0\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xb0\xa1]", b"\xb0\xa1x\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xb0\xa1]", b"\xb0\xa1xx\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-iwE", b"[\xb0\xa1]", b"\xb0\xa1\xb0\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xb0\xa1]", b"xx\xb0\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xb0\xa1]", b"x\xb0\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xb0\xa1]", b"\xb0\xa1x\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xb0\xa1]", b"\xb0\xa1xx\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"[\xb0\xa1]", b"\xb0\xa1\xb0\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa1]", b"xx\xa8\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa1]", b"x\xa8\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa1]", b"\xa8\xa1x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa1]", b"\xa8\xa1xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa1]", b"\xa8\xa1\xa8\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa2]", b"xx\xa8\xa2\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa2]", b"x\xa8\xa2\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa2]", b"\xa8\xa2x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa2]", b"\xa8\xa2xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa2]", b"\xa8\xa2\xa8\xa2\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa3]", b"xx\xa8\xa3\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa3]", b"x\xa8\xa3\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa3]", b"\xa8\xa3x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa3]", b"\xa8\xa3xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa3]", b"\xa8\xa3\xa8\xa3\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa4]", b"xx\xa8\xa4\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa4]", b"x\xa8\xa4\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa4]", b"\xa8\xa4x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa4]", b"\xa8\xa4xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa4]", b"\xa8\xa4\xa8\xa4\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa5]", b"xx\xa8\xa5\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa5]", b"x\xa8\xa5\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa5]", b"\xa8\xa5x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa5]", b"\xa8\xa5xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa5]", b"\xa8\xa5\xa8\xa5\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa6]", b"xx\xa8\xa6\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa6]", b"x\xa8\xa6\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa6]", b"\xa8\xa6x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa6]", b"\xa8\xa6xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa6]", b"\xa8\xa6\xa8\xa6\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa7]", b"xx\xa8\xa7\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa7]", b"x\xa8\xa7\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa7]", b"\xa8\xa7x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa7]", b"\xa8\xa7xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa7]", b"\xa8\xa7\xa8\xa7\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa8]", b"xx\xa8\xa8\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa8]", b"x\xa8\xa8\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa8]", b"\xa8\xa8x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa8]", b"\xa8\xa8xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa8]", b"\xa8\xa8\xa8\xa8\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa9]", b"xx\xa8\xa9\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa9]", b"x\xa8\xa9\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa9]", b"\xa8\xa9x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa9]", b"\xa8\xa9xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xa9]", b"\xa8\xa9\xa8\xa9\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xaa]", b"xx\xa8\xaa\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xaa]", b"x\xa8\xaa\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xaa]", b"\xa8\xaax\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xaa]", b"\xa8\xaaxx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xaa]", b"\xa8\xaa\xa8\xaa\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xab]", b"xx\xa8\xab\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xab]", b"x\xa8\xab\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xab]", b"\xa8\xabx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xab]", b"\xa8\xabxx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xab]", b"\xa8\xab\xa8\xab\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xac]", b"xx\xa8\xac\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xac]", b"x\xa8\xac\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xac]", b"\xa8\xacx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xac]", b"\xa8\xacxx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xac]", b"\xa8\xac\xa8\xac\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xad]", b"xx\xa8\xad\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xad]", b"x\xa8\xad\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xad]", b"\xa8\xadx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xad]", b"\xa8\xadxx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xad]", b"\xa8\xad\xa8\xad\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xae]", b"xx\xa8\xae\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xae]", b"x\xa8\xae\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xae]", b"\xa8\xaex\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xae]", b"\xa8\xaexx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xae]", b"\xa8\xae\xa8\xae\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xaf]", b"xx\xa8\xaf\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xaf]", b"x\xa8\xaf\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xaf]", b"\xa8\xafx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xaf]", b"\xa8\xafxx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xaf]", b"\xa8\xaf\xa8\xaf\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb0]", b"xx\xa8\xb0\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb0]", b"x\xa8\xb0\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb0]", b"\xa8\xb0x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb0]", b"\xa8\xb0xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb0]", b"\xa8\xb0\xa8\xb0\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb1]", b"xx\xa8\xb1\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb1]", b"x\xa8\xb1\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb1]", b"\xa8\xb1x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb1]", b"\xa8\xb1xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb1]", b"\xa8\xb1\xa8\xb1\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb2]", b"xx\xa8\xb2\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb2]", b"x\xa8\xb2\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb2]", b"\xa8\xb2x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb2]", b"\xa8\xb2xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb2]", b"\xa8\xb2\xa8\xb2\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb3]", b"xx\xa8\xb3\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb3]", b"x\xa8\xb3\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb3]", b"\xa8\xb3x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb3]", b"\xa8\xb3xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb3]", b"\xa8\xb3\xa8\xb3\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb4]", b"xx\xa8\xb4\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb4]", b"x\xa8\xb4\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb4]", b"\xa8\xb4x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb4]", b"\xa8\xb4xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb4]", b"\xa8\xb4\xa8\xb4\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb5]", b"xx\xa8\xb5\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb5]", b"x\xa8\xb5\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb5]", b"\xa8\xb5x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb5]", b"\xa8\xb5xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb5]", b"\xa8\xb5\xa8\xb5\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb6]", b"xx\xa8\xb6\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb6]", b"x\xa8\xb6\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb6]", b"\xa8\xb6x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb6]", b"\xa8\xb6xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb6]", b"\xa8\xb6\xa8\xb6\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb7]", b"xx\xa8\xb7\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb7]", b"x\xa8\xb7\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb7]", b"\xa8\xb7x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb7]", b"\xa8\xb7xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb7]", b"\xa8\xb7\xa8\xb7\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb8]", b"xx\xa8\xb8\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb8]", b"x\xa8\xb8\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb8]", b"\xa8\xb8x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb8]", b"\xa8\xb8xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb8]", b"\xa8\xb8\xa8\xb8\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb9]", b"xx\xa8\xb9\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb9]", b"x\xa8\xb9\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb9]", b"\xa8\xb9x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb9]", b"\xa8\xb9xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xb9]", b"\xa8\xb9\xa8\xb9\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xba]", b"xx\xa8\xba\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xba]", b"x\xa8\xba\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xba]", b"\xa8\xbax\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xba]", b"\xa8\xbaxx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xba]", b"\xa8\xba\xa8\xba\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbb]", b"xx\xa8\xbb\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbb]", b"x\xa8\xbb\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbb]", b"\xa8\xbbx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbb]", b"\xa8\xbbxx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbb]", b"\xa8\xbb\xa8\xbb\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbc]", b"xx\xa8\xbc\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbc]", b"x\xa8\xbc\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbc]", b"\xa8\xbcx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbc]", b"\xa8\xbcxx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbc]", b"\xa8\xbc\xa8\xbc\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbd]", b"xx\xa8\xbd\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbd]", b"x\xa8\xbd\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbd]", b"\xa8\xbdx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbd]", b"\xa8\xbdxx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbd]", b"\xa8\xbd\xa8\xbd\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbe]", b"xx\xa8\xbe\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbe]", b"x\xa8\xbe\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbe]", b"\xa8\xbex\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbe]", b"\xa8\xbexx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbe]", b"\xa8\xbe\xa8\xbe\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbf]", b"xx\xa8\xbf\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbf]", b"x\xa8\xbf\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbf]", b"\xa8\xbfx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbf]", b"\xa8\xbfxx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xbf]", b"\xa8\xbf\xa8\xbf\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xc0]", b"xx\xa8\xc0\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xc0]", b"x\xa8\xc0\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xc0]", b"\xa8\xc0x\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xc0]", b"\xa8\xc0xx\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"[\xa8\xc0]", b"\xa8\xc0\xa8\xc0\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"[\xa3D]", b"xx\xa3D\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"[\xa3D]", b"x\xa3D\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"[\xa3D]", b"\xa3D\xa3D\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"[\xa3D]", b"xx\xa3D\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"[\xa3D]", b"x\xa3D\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"[\xa3D]", b"\xa3D\xa3D\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"[\xc7\xb3]", b"xx\xc7\xb3\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"[\xc7\xb3]", b"x\xc7\xb3\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"[\xc7\xb3]", b"\xc7\xb3x\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"[\xc7\xb3]", b"\xc7\xb3xx\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"[\xc7\xb3]", b"xx\xc7\xb3\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"[\xc7\xb3]", b"x\xc7\xb3\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"[\xc7\xb3]", b"\xc7\xb3x\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"[\xc7\xb3]", b"\xc7\xb3xx\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"[\xc7\xc8]", b"xx\xc7\xc8\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"[\xc7\xc8]", b"x\xc7\xc8\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"[\xc7\xc8]", b"\xc7\xc8x\x0a", 1, b""),
+			("zh_TW.BIG5", "-iwE", b"[\xc7\xc8]", b"\xc7\xc8xx\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"[\xc7\xc8]", b"xx\xc7\xc8\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"[\xc7\xc8]", b"x\xc7\xc8\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"[\xc7\xc8]", b"\xc7\xc8x\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"[\xc7\xc8]", b"\xc7\xc8xx\x0a", 1, b""),
+		];
+		let (differ, ran) = differing_multibyte_rows(rows).await;
+		assert!(differ.is_empty(), "{} of {ran} differ:\n{}", differ.len(), differ.join("\n"));
+	}
+
 	/// Under `-w` in a multibyte locale that is not UTF-8, a match that was not
 	/// shortened chooses the line, though a longer match at the same start ends
 	/// inside a character, as GNU grep's regex, which reads characters whole,
@@ -12767,4 +13334,51 @@ mod tests {
 		let (differ, ran) = differing_multibyte_rows(rows).await;
 		assert!(differ.is_empty(), "{} of {ran} differ:\n{}", differ.len(), differ.join("\n"));
 	}
+
+	/// In a multibyte locale that is not UTF-8, a character of two bytes is read
+	/// by the C library the first time its two bytes are met in a search and from
+	/// a table of the pair after, so a line that holds one twice, a word character
+	/// or not, reads the same both times: `printf '\xa4\xa2\xa4\xa2fox\n' | grep
+	/// -wE fox` in ja_JP.EUC-JP finds nothing, `\xa4\xa2` being a letter, and
+	/// `printf '\xa1\xa1\xa1\xa1fox\n'` finds the line, `\xa1\xa1` being none. Each
+	/// row is the answer of GNU grep 3.11.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_character_of_two_bytes_met_again_is_a_word_or_not_as_the_first_time() {
+		let rows: &[(&str, &str, &[u8], &[u8], i32, &[u8])] = &[
+			("ja_JP.EUC-JP", "-wE", b"fox", b"\xa1\xa1\xa1\xa1fox\x0a", 0, b"\xa1\xa1\xa1\xa1fox\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"fox", b"\xa4\xa2\xa4\xa2fox\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"fox", b"fox\xa4\xa2\xa4\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"fox", b"fox\xa1\xa1\xa1\xa1\x0a", 0, b"fox\xa1\xa1\xa1\xa1\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"fox", b"\xa1\xa1\xa4\xa2fox\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"fox", b"\xa4\xa2\xa1\xa1fox\x0a", 0, b"\xa4\xa2\xa1\xa1fox\x0a"),
+			("zh_CN.GB18030", "-wE", b"fox", b"\xa1\xa1\xa1\xa1fox\x0a", 0, b"\xa1\xa1\xa1\xa1fox\x0a"),
+			("zh_CN.GB18030", "-wE", b"fox", b"\xb0\xa1\xb0\xa1fox\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"fox", b"fox\xb0\xa1\xb0\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"fox", b"fox\xa1\xa1\xa1\xa1\x0a", 0, b"fox\xa1\xa1\xa1\xa1\x0a"),
+			("zh_CN.GB18030", "-wE", b"fox", b"\xa1\xa1\xb0\xa1fox\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"fox", b"\xb0\xa1\xa1\xa1fox\x0a", 0, b"\xb0\xa1\xa1\xa1fox\x0a"),
+			("ko_KR.EUC-KR", "-wE", b"fox", b"\xa1\xa1\xa1\xa1fox\x0a", 0, b"\xa1\xa1\xa1\xa1fox\x0a"),
+			("ko_KR.EUC-KR", "-wE", b"fox", b"\xb0\xa1\xb0\xa1fox\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"fox", b"fox\xb0\xa1\xb0\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"fox", b"fox\xa1\xa1\xa1\xa1\x0a", 0, b"fox\xa1\xa1\xa1\xa1\x0a"),
+			("ko_KR.EUC-KR", "-wE", b"fox", b"\xa1\xa1\xb0\xa1fox\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"fox", b"\xb0\xa1\xa1\xa1fox\x0a", 0, b"\xb0\xa1\xa1\xa1fox\x0a"),
+			("zh_TW.BIG5", "-wE", b"fox", b"\xa1@\xa1@fox\x0a", 0, b"\xa1@\xa1@fox\x0a"),
+			("zh_TW.BIG5", "-wE", b"fox", b"\xa4@\xa4@fox\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"fox", b"fox\xa4@\xa4@\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"fox", b"fox\xa1@\xa1@\x0a", 0, b"fox\xa1@\xa1@\x0a"),
+			("zh_TW.BIG5", "-wE", b"fox", b"\xa1@\xa4@fox\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"fox", b"\xa4@\xa1@fox\x0a", 0, b"\xa4@\xa1@fox\x0a"),
+			("ja_JP.SJIS", "-wE", b"fox", b"\x81@\x81@fox\x0a", 0, b"\x81@\x81@fox\x0a"),
+			("ja_JP.SJIS", "-wE", b"fox", b"\x82\xa0\x82\xa0fox\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"fox", b"fox\x82\xa0\x82\xa0\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"fox", b"fox\x81@\x81@\x0a", 0, b"fox\x81@\x81@\x0a"),
+			("ja_JP.SJIS", "-wE", b"fox", b"\x81@\x82\xa0fox\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"fox", b"\x82\xa0\x81@fox\x0a", 0, b"\x82\xa0\x81@fox\x0a"),
+		];
+		let (differ, ran) = differing_multibyte_rows(rows).await;
+		assert!(differ.is_empty(), "{} of {ran} differ:\n{}", differ.len(), differ.join("\n"));
+	}
+
 }
