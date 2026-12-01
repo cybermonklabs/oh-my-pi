@@ -369,6 +369,17 @@ Current core-owned values include:
 
 A `before_agent_start` override that contains the old base more than once (for example, a hook that prepends a byte-identical copy of it) is ambiguous. Like an override that rewrites or drops base blocks, it goes out unchanged on the request that replaces the base; the next run prepares a new override. While a turn override still contains the restored base, roster and mount notices reconcile what that base advertised, not what the new process started with.
 
+An append-only model uses a different `system-prompt` record. It stores `{ modelKey, digest, blocks }` when the
+session first sends the leading developer items to that model. A restart or a switch back to that model uses those
+blocks even if the cache entry expired or the prompt settings changed. If the session store masked the blocks,
+the request uses the stored markers. If there is no usable record, the session sends and records its current build.
+
+On these models, the session does not hold prompt settings changes. The next request sends one hidden
+`system-prompt-change` message listing the new text of each changed section and naming any removed sections.
+The session compares the current build with the recorded blocks and all later changes for that model. It compares
+the text in the form the session store keeps. Compaction ends this record and the next request sends the current
+prompt as its leading items. Other models continue to use the restore and hold rules in the table.
+
 On resume, a valid latest `session_exit` after a non-terminal conversation tail causes `AgentSession`/SDK initialization to append a synthetic assistant message with `stopReason: "aborted"` and rebuild the display/agent context. A normal exit only triggers that transition when it recorded pending tool calls; abnormal exit kinds can trigger it without that list. This prevents the restored transcript from presenting an interrupted turn as still live.
 
 A tool result named by a `tool_result_prune` record keeps its original content in the file until a later full rewrite writes the blanked content inline (the record stays; replaying it again changes nothing). Readers that tail the file by byte offset — the Agent Hub transcript viewer, the collab agent drawer, and RPC subagent streaming — cannot apply a record to a line they already emitted and show the original content.

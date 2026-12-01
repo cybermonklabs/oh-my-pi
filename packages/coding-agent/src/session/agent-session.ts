@@ -91,7 +91,7 @@ import { AuthBrokerRemovalNotRecordedError } from "@oh-my-pi/pi-ai/auth-broker/r
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { sendsConfigurationUpdates } from "@oh-my-pi/pi-ai/providers/openai-configuration-update";
-import { filterAppendOnlyMessages } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { filterAppendOnlyMessages, isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { onProviderFallback } from "@oh-my-pi/pi-ai/providers/provider-fallbacks";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
@@ -7797,6 +7797,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptCacheDispatch.get(context)?.();
 	}
 
+	/** Keeps the first system prompt dispatched on each append-only model. */
+	recordDispatchedSystemPrompt(model: Model, context: Context): void {
+		if (isAppendOnlyModel(model)) this.#tools.appendOnlyPrompt.record(model, context.systemPrompt ?? []);
+	}
+
 	/**
 	 * What the next request would send differently from the one armed with
 	 * `arm` and `armMessages`; undefined while it would read the same prefix.
@@ -9748,6 +9753,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (vibeMode && this.#branchCarriesVibeModeNote()) missing.push(vibeMode);
 		}
 		missing.push(...this.#tools.missingContextNotices(byType, context.systemPrompt, enabledToolNames));
+		const model = this.model;
+		if (model && isAppendOnlyModel(model)) {
+			const { appendOnlyPrompt } = this.#tools;
+			const change = appendOnlyPrompt.change(model, context.systemPrompt, context.messages);
+			if (change) missing.push(change);
+			context.systemPrompt = appendOnlyPrompt.leading(model) ?? context.systemPrompt;
+		}
 		return missing;
 	}
 
@@ -11967,6 +11979,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// roster change landed during maintenance. Each later request gets the
 			// ones its context lacks from #missingContextMessages.
 			const hiddenNotices = [
+				this.model && isAppendOnlyModel(this.model)
+					? this.#tools.appendOnlyPrompt.change(this.model, this.agent.state.systemPrompt, this.messages)
+					: undefined,
 				this.#tools.takeXdevMountNotice(previewXdevMountNotice),
 				this.#tools.takeToolRosterNotice(),
 				// This condition only sets where the history notices go: before a user prompt. A continuation the agent

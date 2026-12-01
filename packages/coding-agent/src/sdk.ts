@@ -5477,6 +5477,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 					onPayload: (payload, payloadModel, signal) => {
 						session.markPromptCacheDispatched(context);
+						session.recordDispatchedSystemPrompt(streamModel, context);
 						return onPayload?.(payload, payloadModel, signal);
 					},
 				});

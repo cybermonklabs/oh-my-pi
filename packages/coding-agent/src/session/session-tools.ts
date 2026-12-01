@@ -7,6 +7,7 @@ import {
 	latestToolDeclaration,
 } from "@oh-my-pi/pi-agent-core";
 import type { Model, Tool } from "@oh-my-pi/pi-ai";
+import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import {
 	isRecord,
@@ -117,6 +118,12 @@ import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridg
 import { cfgSystemPromptInputs, toolReadsSkillUris } from "../system-prompt";
 import { plainTurnAbortReason } from "./exit-diagnostics";
 
+import {
+	AppendOnlySystemPrompt,
+	SYSTEM_PROMPT_CUSTOM_TYPE,
+	SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE,
+	systemPromptDigest,
+} from "./append-only-system-prompt";
 import type { CustomMessage } from "./messages";
 import {
 	changedSections,
@@ -475,9 +482,6 @@ const SETTINGS_NOTICE_MESSAGE_TYPE = "settings-notice";
  */
 const INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE = "instruction-section-notice";
 
-/** Custom entry holding the digest of the base prompt the branch's primary model calls are built from. */
-const SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE = "system-prompt-digest";
-
 /**
  * Custom entry holding the digest of the tool definitions the branch's primary model calls declare, as the wire
  * carries them: the part of the cached prefix that comes before the system prompt.
@@ -491,9 +495,6 @@ interface ModelCallDigests {
 	/** Digest of its tool definitions ({@link TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE}). */
 	readonly tools: string;
 }
-
-/** Custom entry holding the base prompt blocks a {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record names. */
-const SYSTEM_PROMPT_CUSTOM_TYPE = "system-prompt";
 
 /** Data of a {@link SYSTEM_PROMPT_CUSTOM_TYPE} entry: a prompt a resumed process may send again. */
 interface StoredSystemPrompt {
@@ -684,13 +685,6 @@ function withheldChangeDeadline(change: WithheldChange): string {
  * rather than one per read, while a skill installed after a miss is found once it has passed.
  */
 const UNKNOWN_SKILL_REDISCOVERY_INTERVAL_MS = 2_000;
-
-/** Equal digests mean equal prompt blocks. */
-function systemPromptDigest(blocks: readonly string[]): string {
-	let hash = BigInt(blocks.length);
-	for (const block of blocks) hash = Bun.hash.wyhash(block, hash);
-	return hash.toString(16);
-}
 
 /**
  * `blocks`, a system prompt's, with each instruction section's text ({@link promptSections}) replaced in place
@@ -923,6 +917,7 @@ function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | undefine
 	}
 	const { digest, blocks, toolNames, xdevNames, skills, operatorDigest, operatorFrameDigest, settingsRead } =
 		entry.data;
+	if (entry.data.modelKey !== undefined) return undefined;
 	if (typeof digest !== "string" || typeof operatorDigest !== "string" || !isListedSkills(skills)) return undefined;
 	if (!isStringList(blocks) || !isStringList(toolNames) || !isStringList(xdevNames)) return undefined;
 	const stored: StoredSystemPrompt = { digest, blocks, toolNames, xdevNames, skills, operatorDigest };
@@ -1874,7 +1869,10 @@ export class SessionTools {
 	#extensionSkillDirectories: string[] | undefined;
 	#acpPermissionDecisions = new Map<string, "allow_always" | "reject_always">();
 
+	readonly appendOnlyPrompt: AppendOnlySystemPrompt;
+
 	constructor(host: SessionToolsHost, options: SessionToolsOptions) {
+		this.appendOnlyPrompt = new AppendOnlySystemPrompt(host.sessionManager);
 		this.#host = host;
 		this.#autoApprove = options.autoApprove === true;
 		this.#toolRegistry = options.toolRegistry ?? new Map();
@@ -3486,6 +3484,10 @@ export class SessionTools {
 		return this.#host.model()?.thinking?.prefixBinding === true && !this.#promptUnanswered;
 	}
 
+	get #holdsSettings(): boolean {
+		return this.#promptBound && !isAppendOnlyModel(this.#host.model());
+	}
+
 	/**
 	 * Whether nothing binds the prompt yet, on any model: the transcript holds no reply, and no primary model call has
 	 * captured the prompt ({@link #rebuildUnboundPrompt}).
@@ -3695,7 +3697,8 @@ export class SessionTools {
 	 */
 	#storePromptBlocks(digest: string): void {
 		const operatorDigest = this.#operatorPromptDigest;
-		if (operatorDigest === undefined || this.#host.model()?.thinking?.prefixBinding !== true) return;
+		const model = this.#host.model();
+		if (operatorDigest === undefined || model?.thinking?.prefixBinding !== true || isAppendOnlyModel(model)) return;
 		if (this.#storedPrompt(digest) !== undefined || digest !== this.currentPromptDigest()) return;
 		const stored: StoredSystemPrompt = {
 			digest,
@@ -3956,6 +3959,8 @@ export class SessionTools {
 	 * as well.
 	 */
 	#restoreTranscriptPrompt(): void {
+		// Append-only requests read their leading items from the branch without replacing the live build.
+		if (isAppendOnlyModel(this.#host.model())) return;
 		const restored = this.#restoredTranscript;
 		const promptDigest = restored?.promptDigest;
 		// The operator inputs the stored prompt must have been built from: this process's own, or a `/tan` clone's
@@ -4167,6 +4172,7 @@ export class SessionTools {
 	 * from the live state ({@link replaceRestoredPromptIfDue}).
 	 */
 	get keepsStoredPromptBytes(): boolean {
+		if (isAppendOnlyModel(this.#host.model())) return false;
 		return this.withholdsPromptChange || this.#keepsReleasedBuild();
 	}
 
@@ -4369,6 +4375,7 @@ export class SessionTools {
 		this.#recordedDigestScan = undefined;
 		this.#recordedToolsDigestScan = undefined;
 		this.#storedPromptScan = undefined;
+		this.appendOnlyPrompt.clear();
 	}
 
 	/**
@@ -4390,7 +4397,8 @@ export class SessionTools {
 	 * or switched in later, stays frozen.
 	 */
 	#implicitRebuildBinding(): "free" | "frozen" | { promptDigest: string } {
-		if (this.#host.model()?.thinking?.prefixBinding !== true || this.#promptUnanswered) return "free";
+		const model = this.#host.model();
+		if (model?.thinking?.prefixBinding !== true || isAppendOnlyModel(model) || this.#promptUnanswered) return "free";
 		const latest = this.#latestReply();
 		const restored = this.#restoredTranscript;
 		// No reply yet: the call in flight binds the prompt it was sent with.
@@ -4527,7 +4535,9 @@ export class SessionTools {
 				? undefined
 				: this.#xdevMountNotice(customMessagesOf(byType, XDEV_MOUNT_NOTICE_MESSAGE_TYPE), systemPrompt),
 			this.takeToolRosterNotice(customMessagesOf(byType, TOOL_ROSTER_NOTICE_MESSAGE_TYPE), systemPrompt),
-			...this.#instructionSectionNotices(customMessagesOf(byType, INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE)),
+			...(isAppendOnlyModel(this.#host.model())
+				? []
+				: this.#instructionSectionNotices(customMessagesOf(byType, INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE))),
 			...this.historyNotices(byType, enabledToolNames, systemPrompt),
 		].filter(notice => notice !== undefined);
 	}
@@ -4645,6 +4655,8 @@ export class SessionTools {
 	 * returned as it is when it holds no such notice.
 	 */
 	withoutReleasedSectionNotices(messages: AgentMessage[]): AgentMessage[] {
+		const model = this.#host.model();
+		if (model && isAppendOnlyModel(model)) return this.appendOnlyPrompt.filter(messages, model);
 		let digest: string | undefined;
 		let sent: AgentMessage[] | undefined;
 		for (let index = 0; index < messages.length; index++) {
@@ -4910,6 +4922,7 @@ export class SessionTools {
 		enabledToolNames: readonly string[] = this.getEnabledToolNames(),
 		sectionNotices: readonly AgentMessage[] = messages,
 	): CustomMessage<SkillNoticeDetails> | undefined {
+		if (isAppendOnlyModel(this.#host.model())) return undefined;
 		if (!this.#listsSkills(enabledToolNames)) return undefined;
 		const told = this.#toldSkillList(sectionNotices);
 		const known = new Map(told?.skills ?? this.#basePromptSkills());
@@ -5297,7 +5310,7 @@ export class SessionTools {
 		settingsChange: readonly SettingChange[] | undefined,
 		listedBefore: ReadonlyMap<string, string>,
 	): Promise<void> {
-		if (settingsChange && this.#promptBound) {
+		if (settingsChange && this.#holdsSettings) {
 			const listed = this.#listsSkills(this.#enabledAfterHold(this.#heldSettingsRebuild));
 			if (!listed || !this.#skillListMoved()) {
 				this.#promptSkills = this.#skills;
@@ -5363,6 +5376,10 @@ export class SessionTools {
 	reloadSkills(): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			await this.#rediscoverSkills();
+			if (isAppendOnlyModel(this.#host.model()) && this.#skillListMoved()) {
+				this.#promptSkills = this.#skills;
+				await this.refreshBaseSystemPrompt();
+			}
 			this.#host.notifyCommandMetadataChanged();
 		});
 	}
@@ -5756,7 +5773,7 @@ export class SessionTools {
 				this.#xdev = delta.xdev;
 				if (delta.xdev) delta.xdev.decorateExecution = tool => this.#callableAsDeclared(tool);
 			}
-			if (!xdevChanged && settingsChange && this.#promptBound) {
+			if (!xdevChanged && settingsChange && this.#holdsSettings) {
 				if (this.#rosterMoves(wasEnabled, delta.removed, delta.added)) {
 					await this.#holdRosterChange(settingsChange, wasEnabled, delta.removed, delta.added, delta.gates);
 				} else {
@@ -5796,10 +5813,10 @@ export class SessionTools {
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			const settingsChange = options?.settingsChange;
-			if (settingsChange && this.#promptBound && !this.#heldSettingsRebuild && this.#keptRestoredPrompt()) {
+			if (settingsChange && this.#holdsSettings && !this.#heldSettingsRebuild && this.#keptRestoredPrompt()) {
 				if (this.#settleKeptRestoredPrompt(await this.#prepareBaseSystemPrompt(commitIf))) return;
 			}
-			if (settingsChange && this.#promptBound) {
+			if (settingsChange && this.#holdsSettings) {
 				await this.#holdMovingChanges(settingsChange, true);
 				return;
 			}
@@ -5841,7 +5858,7 @@ export class SessionTools {
 	 * under it or a call sent with it, before any rebuild committed.
 	 */
 	#holdSettingsRebuild(settingsChange: readonly SettingChange[] | undefined): HeldSettingsRebuild | undefined {
-		if (!settingsChange || !this.#promptBound) return undefined;
+		if (!settingsChange || !this.#holdsSettings) return undefined;
 		let held = this.#heldSettingsRebuild;
 		if (!held) {
 			const restored = this.#keptRestoredPrompt();
@@ -5919,7 +5936,7 @@ export class SessionTools {
 		this.#recordUnreadChanges(settingsChange);
 		if (this.#promptUnanswered) return this.#rebuildUnboundPrompt(settingsChange);
 		// Nothing to hold: no wait behind the registry mutations in flight.
-		if (!this.#promptBound) return Promise.resolve();
+		if (!this.#holdsSettings) return Promise.resolve();
 		// A change a call made reaches here in that call's settings frame; the declarations are the session's own.
 		return this.#toolCallSettingsScope.exit(() =>
 			this.runToolRegistryMutation(async () => {
@@ -6382,6 +6399,7 @@ export class SessionTools {
 		xdevNotices: readonly AgentMessage[] = messages,
 		systemPrompt: readonly string[] = this.#host.agent.state.systemPrompt,
 	): CustomMessage<SettingsNoticeDetails> | undefined {
+		if (isAppendOnlyModel(this.#host.model())) return undefined;
 		const rebuild = this.#heldSettingsRebuild;
 		const held = rebuild ?? this.#keptRestoredPrompt();
 		const earlier = this.#earlierNoticesTold(messages, held?.id);
