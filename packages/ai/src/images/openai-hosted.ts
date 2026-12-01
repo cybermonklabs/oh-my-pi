@@ -1,3 +1,4 @@
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { type Api, type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	applyCodexResidencyHeader,
@@ -7,11 +8,11 @@ import {
 	OPENAI_HEADERS,
 	URL_PATHS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
-import { prompt, readSseJson, USER_AGENT, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
+import { prompt, readSseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { applySessionHeader } from "../providers/inference-headers";
-import { withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import {
 	errorMessage,
 	ImageApiError,
@@ -200,7 +201,7 @@ export async function generateHostedImage(
 		store: false,
 		...(stream ? { instructions: IMAGE_SYSTEM_INSTRUCTION, stream: true } : {}),
 	};
-	const fetchImpl = options.fetch ?? wrapFetchForExtraCa(fetch);
+	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(carrier));
 	return withAuth(
 		options.apiKey,
 		async key => {
