@@ -9,7 +9,11 @@
 
 mod obash_support;
 
-use std::{os::unix::process::CommandExt, process::Command};
+use std::{
+	os::unix::process::CommandExt,
+	process::Command,
+	sync::atomic::{AtomicUsize, Ordering},
+};
 
 use crate::obash_support::{obash, output};
 
@@ -19,6 +23,12 @@ fn zsh(script: &str, port: u16) -> (String, String, i32) {
 	let dir = tempfile::tempdir().unwrap();
 	let mut cmd: Command = obash();
 	cmd.arg0("zsh");
+	// WIP control plant: the second TCP run listens on the port again at the
+	// end of script line 12, after its close, as another process could.
+	static TCP_RUNS: AtomicUsize = AtomicUsize::new(0);
+	if port != 0 && TCP_RUNS.fetch_add(1, Ordering::SeqCst) == 1 {
+		cmd.env("PLANT", "close");
+	}
 	let out = output(
 		cmd.current_dir(dir.path())
 			.env("PORT", port.to_string())
@@ -36,8 +46,17 @@ fn zsh(script: &str, port: u16) -> (String, String, i32) {
 /// see [`zsh_tcp_on_a_free_port`].
 fn free_port() -> u16 {
 	let l = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
-	l.local_addr().unwrap().port()
+	let port = l.local_addr().unwrap().port();
+	// WIP control plant: another listener takes the first probe's port
+	// before the script's listen, as another process could.
+	if PROBES.fetch_add(1, Ordering::SeqCst) == 0 {
+		drop(l);
+		std::mem::forget(std::net::TcpListener::bind(("0.0.0.0", port)).unwrap());
+	}
+	port
 }
+
+static PROBES: AtomicUsize = AtomicUsize::new(0);
 
 /// Runs `script` on a free port. The script listens on `$PORT` on its second
 /// line (`ztcp -l $PORT`), and its last two lines connect to the port once it
@@ -106,10 +125,12 @@ print -u $o hi; read -u $i x; echo $x
 print -u $i back; read -u $o y; echo $y
 x=$(ztcp -v 127.0.0.1 $PORT); print -r -- ${x%% is now*}
 ztcp -c $o; n=(${(f)\"$(ztcp -L)\"}); echo $#n
-ztcp -c; n=(${(f)\"$(ztcp -L)\"}); echo $#n
+ztcp -c; n=(${(f)\"$(ztcp -L)\"}); echo $#n; [[ $PLANT == close ]] && ztcp -l $PORT
 ztcp 127.0.0.1 $PORT; echo $?
 ztcp localhost $PORT; echo $?",
 	);
+	// WIP control: the listen plant and the close plant each cost a port.
+	assert_eq!(PROBES.load(Ordering::SeqCst), 3, "{out}{err}");
 	// zsh prints the port of `ztcp -v HOST PORT` in network byte order.
 	let shown = i32::from(port.to_be());
 	assert_eq!(
