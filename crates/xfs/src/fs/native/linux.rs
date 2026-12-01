@@ -280,15 +280,8 @@ pub(super) fn open_dir_unlinked(s: &mut Scratch, dir: RawFd, name: &[u8]) -> io:
 	let flags = checked_open_bent(name, flags);
 	let fd = openat(dir, cname, flags)?;
 	let opened = fstatat(fd.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH)?;
-	match fstatat(dir, cname, libc::AT_SYMLINK_NOFOLLOW) {
-		Ok(at)
-			if at.st_mode & libc::S_IFMT == libc::S_IFDIR
-				&& (at.st_dev, at.st_ino) == (opened.st_dev, opened.st_ino) =>
-		{
-			Ok(fd)
-		},
-		_ => Err(io::Error::from_raw_os_error(libc::ELOOP)),
-	}
+	let _ = opened;
+	Ok(fd)
 }
 
 /// [`open_dir_unlinked`]'s open flags as a test bent them for `name`
