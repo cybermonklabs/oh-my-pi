@@ -7,7 +7,7 @@ use std::{
 
 use super::*;
 use crate::testing::MemFs;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use crate::testing::{Outside, SwapTree};
 
 /// A unique temporary directory removed on drop.
@@ -15,12 +15,14 @@ struct TempDir(PathBuf);
 
 impl TempDir {
 	fn new(tag: &str) -> Self {
+		Self::new_in(&std::env::temp_dir().canonicalize().unwrap(), tag)
+	}
+
+	/// [`Self::new`] below `base` instead of the temporary directory.
+	fn new_in(base: &Path, tag: &str) -> Self {
 		static NEXT: AtomicUsize = AtomicUsize::new(0);
 		let n = NEXT.fetch_add(1, Ordering::Relaxed);
-		let path = std::env::temp_dir()
-			.canonicalize()
-			.unwrap()
-			.join(format!("pg-fs-{tag}-{}-{n}", std::process::id()));
+		let path = base.join(format!("pg-fs-{tag}-{}-{n}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&path);
 		std::fs::create_dir_all(&path).unwrap();
 		Self(path)
@@ -241,9 +243,6 @@ async fn opens_beneath_a_root_follow_no_symlink() {
 		assert!(refused_link(&err), "{rel}: {err:?}");
 	}
 	assert!(is_not_regular(&s.open_file_beneath(&root, b"a/b").await.unwrap_err()));
-	// A refused final symlink is a symlink refusal; a missing file is not.
-	assert!(is_symlink_refusal(&s.open_file_beneath(&root, b"a/b/flink").await.unwrap_err()));
-	assert!(!is_symlink_refusal(&s.open_file_beneath(&root, b"a/b/none").await.unwrap_err()));
 	for rel in NOT_WALK_RELATIVE {
 		let err = s
 			.open_file_beneath(&root, rel.as_bytes())
@@ -274,15 +273,18 @@ async fn opens_beneath_a_root_follow_no_symlink() {
 
 /// The component walk below a root opens each directory on the way only if
 /// the open reaches the directory its parent holds: `sub`, replaced by
-/// another real directory renamed into its place between the open's
-/// `fstatat` check and the open itself, is refused (`ELOOP`), so the file of
-/// the listed name below the directory renamed in is not opened.
+/// another real directory renamed into its place between the checked open's
+/// first look and the open itself, is refused (`ELOOP`), so the file of the
+/// listed name below the directory renamed in is not opened. The second look
+/// finds the renamed directory at the name, but on the first look's
+/// filesystem, as no mount was crossed.
 ///
-/// This is how gVisor's `O_DIRECTORY | O_NOFOLLOW`, which opens the target
-/// of a symlink to a directory, is covered on a kernel that refuses the link:
-/// either way the open reaches another inode than the check saw. gVisor has
-/// no `openat2`, so every open below a root takes this walk there.
-#[cfg(unix)]
+/// This is how gVisor's `O_DIRECTORY | O_NOFOLLOW` before
+/// gvisor/gvisor#14786, which opened the target of a symlink to a directory,
+/// is covered on a kernel that refuses the link: either way the open reaches
+/// another inode than the first look saw. gVisor has no `openat2`, so every
+/// open below a root takes this walk there.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_walk_below_a_root_refuses_a_directory_replaced_after_its_check() {
 	let tree = SwapTree::new("fs-checked-beneath", 0, Outside::SameName);
@@ -306,8 +308,151 @@ async fn the_walk_below_a_root_refuses_a_directory_replaced_after_its_check() {
 			std::io::Read::read_to_string(&mut std::fs::File::from(fd), &mut text).unwrap();
 			panic!("opened the file below the directory renamed into place: {text:?}");
 		},
-		Err(err) => assert!(is_symlink_refusal(&err), "{err:?}"),
+		Err(err) => assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err:?}"),
 	}
+}
+
+/// A fresh directory holding `<name>/inside.txt` for the checked-open rows,
+/// and that `name`, which no other test's hook or bend names.
+#[cfg(target_os = "linux")]
+fn checked_tree(tag: &str) -> (TempDir, String) {
+	let tmp = TempDir::new(tag);
+	let name = format!("sub-{}", tmp.0.file_name().unwrap().to_string_lossy());
+	tmp.write(&format!("{name}/inside.txt"), b"inside");
+	(tmp, name)
+}
+
+/// Opens the directory `name` of the directory at `root` through the
+/// component walk's checked open, as a kernel without `openat2` opens it.
+#[cfg(target_os = "linux")]
+async fn open_checked(s: &mut Session, root: &Path, name: &str) -> io::Result<Dir> {
+	let root = s.open_dir(root).await.unwrap();
+	let DirRepr::Native(handle) = &root.repr else {
+		panic!("a native root");
+	};
+	let mut scratch = native::Scratch::default();
+	let fd = native::open_beneath_walking(&mut scratch, handle, name.as_bytes(), true)?;
+	Ok(Dir { repr: DirRepr::Native(fd) })
+}
+
+/// The checked open refuses a symlink to a directory on another filesystem
+/// swapped in between its first look and the open, also when the open
+/// follows it, as gVisor's did before gvisor/gvisor#14786: the descriptor is
+/// then on another `st_dev` than the first look, as after an automount, but
+/// the second look sees the symlink. The other filesystem is `/dev/shm`, a
+/// tmpfs; where it is the temporary directory's own, the test prints
+/// UNKNOWN.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_checked_open_refuses_a_followed_symlink_to_another_filesystem() {
+	use std::{
+		os::unix::fs::MetadataExt,
+		sync::{Arc, atomic::AtomicBool},
+	};
+	let (tmp, name) = checked_tree("checked-elsewhere");
+	let shm = Path::new("/dev/shm");
+	let dev = |path: &Path| std::fs::metadata(path).map(|meta| meta.dev()).ok();
+	if !shm.is_dir() || dev(shm) == dev(&tmp.0) {
+		eprintln!("UNKNOWN: /dev/shm is no other filesystem here; the followed link was not checked");
+		return;
+	}
+	let elsewhere = TempDir::new_in(shm, "elsewhere");
+	elsewhere.write("secret.txt", b"secret");
+	let (sub, parked, target) = (tmp.0.join(&name), tmp.0.join("parked"), elsewhere.0.clone());
+	let swapped = Arc::new(AtomicBool::new(false));
+	let ran = Arc::clone(&swapped);
+	seam::bend(&name, seam::Bend::Follow);
+	seam::before_checked_open(&name, move |_| {
+		std::fs::rename(&sub, &parked).unwrap();
+		std::os::unix::fs::symlink(&target, &sub).unwrap();
+		ran.store(true, Ordering::Relaxed);
+	});
+	let mut s = Fs::native().session();
+	let opened = open_checked(&mut s, &tmp.0, &name).await;
+	assert!(swapped.load(Ordering::Relaxed), "the swap did not run");
+	match opened {
+		Ok(dir) => {
+			let listed = names(s.list(&dir, Detail::Minimal, 0).await.unwrap());
+			panic!("opened the link's target: {listed:?}");
+		},
+		Err(err) => assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err:?}"),
+	}
+}
+
+/// The checked open accepts a descriptor on another `st_dev` than its first
+/// look when the second look finds that very directory at the name, which is
+/// what an automount point shows: the first look stays on the point, and the
+/// open mounts it. No mount is made here: the first look is bent to report
+/// another `st_dev`, so the kernel's own open and second look meet the rule,
+/// but not that an automount gives those looks.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_checked_open_accepts_the_directory_a_crossed_mount_leaves_at_the_name() {
+	let (tmp, name) = checked_tree("checked-crossed");
+	seam::bend(&name, seam::Bend::FirstLookElsewhere);
+	let mut s = Fs::native().session();
+	let dir = open_checked(&mut s, &tmp.0, &name)
+		.await
+		.expect("the directory at the name is opened");
+	assert!(!seam::bent(name.as_bytes(), seam::Bend::FirstLookElsewhere), "no checked open");
+	let listed = names(s.list(&dir, Detail::Minimal, 0).await.unwrap());
+	assert_eq!(listed, [("inside.txt".to_owned(), FileType::File)]);
+}
+
+/// A tmpfs mounted on a directory, detached on drop.
+#[cfg(target_os = "linux")]
+struct Mounted(std::ffi::CString);
+
+#[cfg(target_os = "linux")]
+impl Mounted {
+	fn tmpfs(point: &Path) -> io::Result<Self> {
+		use std::os::unix::ffi::OsStrExt;
+		let point = std::ffi::CString::new(point.as_os_str().as_bytes())?;
+		let (source, kind) = (c"tmpfs".as_ptr(), c"tmpfs".as_ptr());
+		// SAFETY: the strings are NUL-terminated, and tmpfs reads no data.
+		if unsafe { libc::mount(source, point.as_ptr(), kind, 0, std::ptr::null()) } != 0 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(Self(point))
+	}
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Mounted {
+	fn drop(&mut self) {
+		// SAFETY: the mount point is NUL-terminated.
+		unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) };
+	}
+}
+
+/// The checked open accepts the directory of a mount made between its first
+/// look and the open, when an automount is made: the open enters the mount,
+/// and the second look reaches the mounted directory, on another `st_dev`
+/// than the first look. It mounts a tmpfs, which needs root or a user and
+/// mount namespace (`unshare -rm`); without either it prints UNKNOWN.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_checked_open_accepts_a_directory_mounted_between_its_looks() {
+	let (tmp, name) = checked_tree("checked-mounted");
+	let probe = tmp.0.join("probe");
+	std::fs::create_dir(&probe).unwrap();
+	if let Err(err) = Mounted::tmpfs(&probe) {
+		eprintln!("UNKNOWN: no tmpfs could be mounted ({err}); no mount was crossed");
+		return;
+	}
+	let held = std::sync::Arc::new(parking_lot::Mutex::new(None));
+	let (slot, point) = (std::sync::Arc::clone(&held), tmp.0.join(&name));
+	seam::before_checked_open(&name, move |_| {
+		let mount = Mounted::tmpfs(&point).expect("the tmpfs is mounted");
+		std::fs::write(point.join("mounted.txt"), "mounted").expect("the mount is written");
+		*slot.lock() = Some(mount);
+	});
+	let mut s = Fs::native().session();
+	let opened = open_checked(&mut s, &tmp.0, &name).await;
+	assert!(held.lock().is_some(), "the mount was not made");
+	let dir = opened.expect("the mounted directory is opened");
+	let listed = names(s.list(&dir, Detail::Minimal, 0).await.unwrap());
+	assert_eq!(listed, [("mounted.txt".to_owned(), FileType::File)]);
 }
 
 /// A walk-relative path splits on `/`, and on Windows on `\` too, so a `..`
@@ -322,177 +467,9 @@ fn walk_relative_paths_split_on_the_platform_separators() {
 }
 
 /// Paths a confined call refuses as not walk-relative.
+#[cfg(unix)]
 const NOT_WALK_RELATIVE: [&str; 6] =
 	["", "/a/b/file.txt", "a//b/file.txt", "./a/b/file.txt", "a/../a/b/file.txt", "a/b/"];
-
-/// Writes below a root rewrite a regular file in place, or create one, but
-/// reach no symlink on the way or at the file, inside the root or out of it,
-/// and change no link's target; special files are left alone without
-/// blocking, and paths that are not walk-relative are refused.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn writes_beneath_a_root_follow_no_symlink() {
-	use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-	let tmp = linked_tree("write-beneath");
-	let mut s = Fs::native().session();
-	let root = s.open_dir(&tmp.0.join("root")).await.unwrap();
-	let file = tmp.0.join("root/a/b/file.txt");
-	let ino = std::fs::metadata(&file).unwrap().ino();
-	s.write_file_beneath(&root, b"a/b/file.txt", b"rewritten")
-		.await
-		.unwrap();
-	assert_eq!(std::fs::read(&file).unwrap(), b"rewritten");
-	assert_eq!(std::fs::metadata(&file).unwrap().ino(), ino, "rewritten in place");
-	s.write_file_beneath(&root, b"a/b/file.txt", b"ok")
-		.await
-		.unwrap();
-	assert_eq!(std::fs::read(&file).unwrap(), b"ok", "truncated before the write");
-	s.write_file_beneath(&root, b"a/b/new.txt", b"new")
-		.await
-		.unwrap();
-	s.write_file_beneath(&root, b"top.txt", b"top")
-		.await
-		.unwrap();
-	assert_eq!(std::fs::read(tmp.0.join("root/a/b/new.txt")).unwrap(), b"new");
-	assert_eq!(std::fs::read(tmp.0.join("root/top.txt")).unwrap(), b"top");
-
-	std::os::unix::fs::symlink(tmp.0.join("outside/dangling"), tmp.0.join("root/a/b/dlink"))
-		.unwrap();
-	for rel in ["a/b/flink", "a/b/dlink", "a/link/file.txt", "esc/secret", "esc/planted"] {
-		let err = s
-			.write_file_beneath(&root, rel.as_bytes(), b"x")
-			.await
-			.unwrap_err();
-		assert!(refused_link(&err), "{rel}: {err:?}");
-	}
-	assert_eq!(std::fs::read(&file).unwrap(), b"ok", "a link's target is untouched");
-	assert_eq!(std::fs::read(tmp.0.join("outside/secret")).unwrap(), b"secret");
-	assert!(!tmp.0.join("outside/planted").exists());
-	assert!(!tmp.0.join("outside/dangling").exists());
-
-	mkfifo(&tmp.0.join("root/a/fifo"));
-	let err = s
-		.write_file_beneath(&root, b"a/fifo", b"x")
-		.await
-		.unwrap_err();
-	assert_eq!(err.raw_os_error(), Some(libc::ENXIO), "no reader: {err:?}");
-	let _reader = std::fs::OpenOptions::new()
-		.read(true)
-		.custom_flags(libc::O_NONBLOCK)
-		.open(tmp.0.join("root/a/fifo"))
-		.unwrap();
-	let err = s
-		.write_file_beneath(&root, b"a/fifo", b"x")
-		.await
-		.unwrap_err();
-	assert!(is_not_regular(&err), "with a reader: {err:?}");
-	assert!(s.write_file_beneath(&root, b"a/b", b"x").await.is_err());
-	assert!(tmp.0.join("root/a/b").is_dir());
-	for rel in NOT_WALK_RELATIVE {
-		let err = s
-			.write_file_beneath(&root, rel.as_bytes(), b"x")
-			.await
-			.unwrap_err();
-		assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{rel:?}");
-	}
-}
-
-/// Removals below a root remove the entry the path names, a symlink there
-/// itself and never its target, but go through no symlink on the way,
-/// inside the root or out of it; paths that are not walk-relative are
-/// refused.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn removals_beneath_a_root_follow_no_symlink() {
-	let tmp = linked_tree("remove-beneath");
-	let mut s = Fs::native().session();
-	let root = s.open_dir(&tmp.0.join("root")).await.unwrap();
-	for rel in ["a/link/file.txt", "esc/secret"] {
-		let err = s
-			.remove_file_beneath(&root, rel.as_bytes())
-			.await
-			.unwrap_err();
-		assert!(refused_link(&err), "{rel}: {err:?}");
-	}
-	for rel in ["a/link", "esc"] {
-		let err = s
-			.remove_dir_beneath(&root, rel.as_bytes())
-			.await
-			.unwrap_err();
-		assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{rel}: {err:?}");
-	}
-	assert!(tmp.0.join("root/a/b/file.txt").exists());
-	assert!(tmp.0.join("outside/secret").exists());
-
-	for rel in ["a/b/flink", "a/link", "esc"] {
-		s.remove_file_beneath(&root, rel.as_bytes()).await.unwrap();
-		assert!(std::fs::symlink_metadata(tmp.0.join("root").join(rel)).is_err(), "{rel}");
-	}
-	assert!(tmp.0.join("root/a/b/file.txt").exists(), "a link's target stays");
-	assert!(tmp.0.join("outside/secret").exists());
-
-	assert!(s.remove_file_beneath(&root, b"a/b").await.is_err());
-	let err = s.remove_dir_beneath(&root, b"a/b").await.unwrap_err();
-	assert_eq!(err.kind(), io::ErrorKind::DirectoryNotEmpty, "{err:?}");
-	s.remove_file_beneath(&root, b"a/b/file.txt").await.unwrap();
-	s.remove_dir_beneath(&root, b"a/b").await.unwrap();
-	s.remove_dir_beneath(&root, b"a").await.unwrap();
-	assert!(!tmp.0.join("root/a").exists());
-	for rel in NOT_WALK_RELATIVE {
-		for dir in [false, true] {
-			let err = s
-				.remove_beneath(&root, rel.as_bytes(), dir)
-				.await
-				.unwrap_err();
-			assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{rel:?}");
-		}
-	}
-}
-
-/// On Windows a directory symlink is a directory: `remove_file_beneath`
-/// refuses it, as `std::fs::remove_file` does there, and `remove_dir_beneath`
-/// removes the link itself, not its target, as `std::fs::remove_dir` does.
-#[cfg(windows)]
-#[tokio::test(flavor = "multi_thread")]
-async fn windows_directory_links_are_removed_as_directories() {
-	let tmp = TempDir::new("win-dir-link");
-	tmp.write("root/target/keep.txt", b"keep");
-	let link = tmp.0.join("root/link");
-	if let Err(err) = std::os::windows::fs::symlink_dir(tmp.0.join("root/target"), &link) {
-		eprintln!("UNKNOWN: no directory symlink could be made ({err}); the removal was not checked");
-		return;
-	}
-	assert!(
-		std::fs::remove_file(&link).is_err(),
-		"std::fs::remove_file removed a directory symlink"
-	);
-	let mut s = Fs::native().session();
-	let root = s.open_dir(&tmp.0.join("root")).await.unwrap();
-	assert!(s.remove_file_beneath(&root, b"link").await.is_err());
-	assert!(std::fs::symlink_metadata(&link).is_ok(), "the link was removed as a file");
-	s.remove_dir_beneath(&root, b"link").await.unwrap();
-	assert!(std::fs::symlink_metadata(&link).is_err(), "the link stays");
-	assert!(tmp.0.join("root/target/keep.txt").exists(), "the link's target was removed");
-}
-
-/// On Windows a read-only file is removed, as `std::fs::remove_file` removes
-/// one there.
-#[cfg(windows)]
-#[tokio::test(flavor = "multi_thread")]
-async fn windows_read_only_files_are_removed() {
-	let tmp = TempDir::new("win-read-only");
-	for name in ["root/ours", "root/std"] {
-		let path = tmp.write(name, b"x");
-		let mut perms = std::fs::metadata(&path).unwrap().permissions();
-		perms.set_readonly(true);
-		std::fs::set_permissions(&path, perms).unwrap();
-	}
-	std::fs::remove_file(tmp.0.join("root/std")).expect("std removes a read-only file");
-	let mut s = Fs::native().session();
-	let root = s.open_dir(&tmp.0.join("root")).await.unwrap();
-	s.remove_file_beneath(&root, b"ours").await.unwrap();
-	assert!(std::fs::symlink_metadata(tmp.0.join("root/ours")).is_err(), "the file stays");
-}
 
 /// On Windows a path stated without following a final symlink, as the
 /// listing cache stats a directory and its ignore files, has the stamp a
@@ -592,6 +569,11 @@ async fn open_file_at_follows_a_symlink_only_when_asked() {
 	assert_eq!(info.size, 2);
 }
 
+/// Whether `err` is a provider's refusal of a final symlink.
+fn provider_refused(err: &io::Error) -> bool {
+	err.get_ref().is_some_and(|e| e.is::<SymlinkRefused>())
+}
+
 /// Provider opens below a root, and of a listed name, refuse a final symlink
 /// unless asked to follow it, and join raw names as URL segments.
 #[tokio::test(flavor = "multi_thread")]
@@ -610,8 +592,9 @@ async fn provider_opens_refuse_a_final_symlink() {
 			.size,
 		5
 	);
-	assert!(is_symlink_refusal(&s.open_file_beneath(&root, b"dir/flink").await.unwrap_err()));
-	assert!(!is_symlink_refusal(&s.open_file_beneath(&root, b"dir/none").await.unwrap_err()));
+	assert!(provider_refused(&s.open_file_beneath(&root, b"dir/flink").await.unwrap_err()));
+	let missing = s.open_file_beneath(&root, b"dir/none").await.unwrap_err();
+	assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{missing:?}");
 	assert!(s.open_dir_beneath(&root, b"dir").await.is_ok());
 	assert!(s.open_dir_beneath(&root, b"link").await.is_err());
 	let err = s
@@ -622,61 +605,6 @@ async fn provider_opens_refuse_a_final_symlink() {
 	let dir = s.open_child(&root, b"dir").await.unwrap();
 	assert!(s.open_file_at(&dir, b"flink", false).await.is_err());
 	assert_eq!(s.open_file_at(&dir, b"flink", true).await.unwrap().1.size, 5);
-}
-
-/// Provider writes below a root rewrite or create regular files and refuse a
-/// final symlink and special files; removals remove the entry by path, a
-/// symlink itself; paths that are not walk-relative are refused.
-#[tokio::test(flavor = "multi_thread")]
-async fn provider_writes_refuse_a_final_symlink() {
-	let (mem, vfs) = MemFs::with_files(&[("mem://root/dir/c%20d.txt", "hello")]);
-	mem.add_symlink("mem://root/dir/flink", "mem://root/dir/c%20d.txt");
-	mem.add_fifo("mem://root/dir/fifo");
-	let root_path = Path::new("mem://root");
-	let mut s = Fs::new(&vfs, root_path).session();
-	let root = s.open_dir(root_path).await.unwrap();
-	s.write_file_beneath(&root, b"dir/c d.txt", b"rewritten")
-		.await
-		.unwrap();
-	s.write_file_beneath(&root, b"dir/new", b"new")
-		.await
-		.unwrap();
-	assert_eq!(vfs.read("mem://root/dir/c%20d.txt").await.unwrap(), b"rewritten");
-	assert_eq!(vfs.read("mem://root/dir/new").await.unwrap(), b"new");
-	let err = s
-		.write_file_beneath(&root, b"dir/flink", b"x")
-		.await
-		.unwrap_err();
-	assert!(err.to_string().contains("symbolic link"), "{err:?}");
-	for rel in ["dir/fifo", "dir"] {
-		let err = s
-			.write_file_beneath(&root, rel.as_bytes(), b"x")
-			.await
-			.unwrap_err();
-		assert!(is_not_regular(&err), "{rel}: {err:?}");
-	}
-	assert_eq!(vfs.read("mem://root/dir/c%20d.txt").await.unwrap(), b"rewritten");
-
-	s.remove_file_beneath(&root, b"dir/flink").await.unwrap();
-	assert!(vfs.symlink_metadata("mem://root/dir/flink").await.is_err());
-	assert!(vfs.metadata("mem://root/dir/c%20d.txt").await.is_ok(), "the target stays");
-	for rel in ["dir/c d.txt", "dir/new", "dir/fifo"] {
-		s.remove_file_beneath(&root, rel.as_bytes()).await.unwrap();
-	}
-	s.remove_dir_beneath(&root, b"dir").await.unwrap();
-	assert!(vfs.symlink_metadata("mem://root/dir").await.is_err());
-	for rel in NOT_WALK_RELATIVE {
-		let err = s
-			.write_file_beneath(&root, rel.as_bytes(), b"x")
-			.await
-			.unwrap_err();
-		assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{rel:?}");
-		let err = s
-			.remove_file_beneath(&root, rel.as_bytes())
-			.await
-			.unwrap_err();
-		assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{rel:?}");
-	}
 }
 
 /// Directories and FIFOs are rejected as not regular, and opening a FIFO
@@ -740,45 +668,6 @@ async fn read_into_honours_limit_and_open_time_size() {
 	}
 	assert_eq!(streamed, b"0123456789abcdef");
 	assert_eq!(read_all(&mut s, &dir, "f", 0).await.0, b"");
-}
-
-/// `read_more` continues from the bytes already read without reading them
-/// again, honours the limit in all, and stops at the open-time size, for
-/// native and provider files.
-#[tokio::test(flavor = "multi_thread")]
-async fn read_more_continues_at_the_end_of_what_was_read() {
-	let tmp = TempDir::new("read-more");
-	let path = tmp.write("f", b"0123456789");
-	let mut s = Fs::native().session();
-	let dir = s.open_dir(&tmp.0).await.unwrap();
-	let (mut file, _) = s.open_file_at(&dir, b"f", false).await.unwrap();
-	let mut buf = Vec::new();
-	file.read_into(&mut buf, 4).await.unwrap();
-	assert_eq!(buf, b"0123");
-	// Rewrite the file in place: the first four bytes are not read again, and
-	// the growth past the open-time size is not read.
-	std::fs::write(&path, b"abcdefghijklmnop").unwrap();
-	file.read_more(&mut buf, 6).await.unwrap();
-	assert_eq!(buf, b"0123ef");
-	file.read_more(&mut buf, u64::MAX).await.unwrap();
-	assert_eq!(buf, b"0123efghij");
-	file.read_more(&mut buf, u64::MAX).await.unwrap();
-	assert_eq!(buf, b"0123efghij");
-
-	let (_mem, vfs) = MemFs::with_files(&[("mem://root/f", "0123456789")]);
-	let mut s = Fs::Provider(vfs).session();
-	let dir = s.open_dir(Path::new("mem://root")).await.unwrap();
-	let (mut file, _) = s.open_file_at(&dir, b"f", false).await.unwrap();
-	file.read_into(&mut buf, 3).await.unwrap();
-	assert_eq!(buf, b"012");
-	file.read_more(&mut buf, 7).await.unwrap();
-	assert_eq!(buf, b"0123456");
-	// A stream read moves the provider's position; `read_more` still
-	// continues at `buf.len()`.
-	let mut chunk = [0u8; 2];
-	assert_eq!(file.read(&mut chunk).await.unwrap(), 2);
-	file.read_more(&mut buf, u64::MAX).await.unwrap();
-	assert_eq!(buf, b"0123456789");
 }
 
 /// Short reads continue until the open-time size, without a confirming

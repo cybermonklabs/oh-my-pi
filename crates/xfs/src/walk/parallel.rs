@@ -44,7 +44,7 @@ use tokio::{
 use super::{
 	Action, Batch, DirError, Entry, Options, Stop, WalkError, Worker, absolute_root,
 	arena::{Arena, Bytes},
-	cache::Cache,
+	cache::{Cache, Reach},
 	give_session, join_child_into, join_into, pruned, take_session,
 };
 use crate::{
@@ -705,11 +705,6 @@ impl<K: Sink> Started<K> {
 }
 
 impl<K: Sink> Started<K> {
-	/// The open root of a walk that does not follow symlinks.
-	pub(super) fn root_dir(&self) -> Option<Arc<Dir>> {
-		self.ctx.root_dir.clone()
-	}
-
 	/// Resolves once every worker has ended.
 	pub(super) async fn finished(&self) {
 		let _ = self.done.recv_async().await;
@@ -906,8 +901,17 @@ impl<K: Sink> Ctx<K> {
 		if let Some(cache) = self.cache {
 			join_into(&self.fs, &self.root, rel, &mut st.abs);
 			let (with_ignores, follow) = (self.ignorer.is_some(), self.opts.follow_links);
+			// The directory is stated as it opens below on a miss.
+			let reach = match (&opened, &parent, &self.root_dir) {
+				(Some(dir), ..) => Reach::Opened(dir),
+				(None, Some(parent), Some(_)) => {
+					Reach::Beneath(&parent.dir, &rel[rel.len() - name_len..])
+				},
+				(None, None, Some(root)) => Reach::Beneath(root, rel),
+				(None, _, None) => Reach::Path,
+			};
 			if let Some(cached) = cache
-				.lookup(&mut st.session, &st.abs, with_ignores, follow, rel.is_empty(), &mut st.probe)
+				.lookup(&mut st.session, &st.abs, with_ignores, follow, reach, &mut st.probe)
 				.await
 			{
 				drop(parent);

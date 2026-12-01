@@ -162,13 +162,6 @@ pub struct TreeEntry<'a> {
 	pub size:      Option<u64>,
 	/// Modification time in Unix nanoseconds, when known.
 	pub mtime:     Option<i64>,
-	/// The open root of a traversal that follows no symlink below it, for
-	/// opening, writing, or removing the entry at `path` with no symlink
-	/// followed on the way ([`Session::open_file_beneath`],
-	/// [`Session::remove_file_beneath`]); `None` under [`Follow::Always`],
-	/// whose entries are reached by path, and for the root reported before
-	/// it is listed.
-	pub root_dir:  Option<&'a Arc<Dir>>,
 }
 
 impl<'a> TreeEntry<'a> {
@@ -995,10 +988,6 @@ impl Cx {
 			depth:     post.depth,
 			size:      post.size,
 			mtime:     post.mtime,
-			root_dir:  self
-				.root_dir
-				.as_ref()
-				.filter(|_| self.opts.follow != Follow::Always),
 		}
 	}
 
