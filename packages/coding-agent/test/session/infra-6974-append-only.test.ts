@@ -916,6 +916,8 @@ for (const added of [true, false]) {
 			const tool = lookupTool(true);
 			const rejectedName = added ? tool.name : "unknown_record";
 			let recordsBefore: SessionEntry[];
+			// Read before the first fixture is disposed: a child restart verifies against that disposed fixture.
+			let recordsAfter: SessionEntry[];
 			return {
 				customPrefix: true,
 				reply(_request, turn) {
@@ -933,6 +935,7 @@ for (const added of [true, false]) {
 					await session.prompt("Request rejected for a tool outside the kept declarations.");
 					await session.prompt("First request after the rejection.");
 					await session.prompt("Second request after the rejection.");
+					recordsAfter = responsePrefixRecords(session);
 				},
 				restarts: added
 					? [
@@ -945,7 +948,7 @@ for (const added of [true, false]) {
 							},
 						]
 					: [{ child: { prompt: "After restarting.", secret: "" } }],
-				assert(requests, { session }) {
+				assert(requests) {
 					const [first, before, rejected, ...later] = logical(requests);
 					for (const [index, request] of later.entries()) {
 						expectUnchangedTools(rejected!, request, `request ${index + 1} after the 400`);
@@ -960,7 +963,7 @@ for (const added of [true, false]) {
 					);
 					if (added) expectAddedTool(first!, before!, rejectedName);
 					expect(recordsBefore, "the original prefix was recorded").toHaveLength(1);
-					expect(responsePrefixRecords(session), "the 400 must not add a prefix record").toEqual(recordsBefore);
+					expect(recordsAfter, "the 400 must not add a prefix record").toEqual(recordsBefore);
 				},
 			};
 		},
