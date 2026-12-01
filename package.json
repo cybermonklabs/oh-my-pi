@@ -64,6 +64,11 @@
 	},
 	"type": "module",
 	"scripts": {
+		"wip:xfs-fmt": "cargo fmt -p omp-xfs -- --check",
+		"wip:xfs-clippy": "cargo clippy -p omp-xfs --lib --tests --no-deps -- -D warnings",
+		"wip:xfs-clippy-main-lints": "cargo clippy -p omp-xfs --lib --tests --no-deps -- -D warnings -A clippy::redundant_clone -A clippy::used_underscore_binding",
+		"wip:xfs-windows": "apt-get -qq install -y --no-install-recommends gcc-mingw-w64-x86-64 >/dev/null && rustup target add x86_64-pc-windows-gnu && cargo check -p omp-xfs --tests --target x86_64-pc-windows-gnu",
+		"wip:xfs-freebsd": "rustup target add x86_64-unknown-freebsd && cargo check -p omp-xfs --tests --target x86_64-unknown-freebsd",
 		"setup": "bun scripts/setup.ts",
 		"dev": "bun --cwd=packages/coding-agent src/cli.ts",
 		"dev:timing": "PI_TIMING=x bun --cwd=packages/coding-agent src/cli.ts",
