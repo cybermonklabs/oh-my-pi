@@ -1022,6 +1022,17 @@ fn select_processes(
 		if matches != options.invert {
 			selected.push(process);
 		} else if guard && !host.blocks(process.pid()) && may_signal(&process) {
+			if cfg!(test) && spared < 8 {
+				eprintln!(
+					"DIAG spared pid {} ppid {:?} state {} uid {:?} name {:?} args {:?}",
+					process.pid(),
+					process.ppid(),
+					process.state(),
+					process.real_user_id(),
+					process.command_name(),
+					process.args()
+				);
+			}
 			spared += 1;
 		}
 	}

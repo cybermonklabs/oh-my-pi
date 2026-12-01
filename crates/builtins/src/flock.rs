@@ -1213,11 +1213,50 @@ mod tests {
 			Ok(free) => {
 				if free {
 					sys::try_lock(file, Operation::Unlock, Api::Flock).expect("unlock");
+				} else {
+					diag_holders(file);
 				}
 				free
 			},
 			Err(error) => panic!("probe: {error}"),
 		}
+	}
+
+	/// DIAG: every process with a descriptor of `file`'s inode open.
+	fn diag_holders(file: &File) {
+		use std::os::unix::fs::MetadataExt as _;
+		let meta = file.metadata().expect("metadata");
+		let (dev, ino) = (meta.dev(), meta.ino());
+		let me = std::process::id();
+		let mut lines = Vec::new();
+		for proc_entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+			let Some(pid) = proc_entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+			let Ok(fds) = std::fs::read_dir(proc_entry.path().join("fd")) else { continue };
+			for fd in fds.flatten() {
+				if let Ok(m) = std::fs::metadata(fd.path())
+					&& m.dev() == dev
+					&& m.ino() == ino
+				{
+					let stat = std::fs::read_to_string(proc_entry.path().join("stat")).unwrap_or_default();
+					let cmdline = std::fs::read(proc_entry.path().join("cmdline")).unwrap_or_default();
+					let fdinfo = std::fs::read_to_string(
+						proc_entry.path().join("fdinfo").join(fd.file_name()),
+					)
+					.unwrap_or_default();
+					lines.push(format!(
+						"pid {pid}{} fd {:?} stat {:?} cmdline {:?} fdinfo {:?}",
+						if pid == me { " (me)" } else { "" },
+						fd.file_name(),
+						stat.split(") ").nth(1).map(|s| s.chars().take(20).collect::<String>()),
+						String::from_utf8_lossy(&cmdline).replace('\0', " "),
+						fdinfo.replace('\n', "; ")
+					));
+				}
+			}
+		}
+		let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+		let locks: Vec<&str> = locks.lines().filter(|l| l.ends_with(&format!(":{ino} 0 EOF"))).collect();
+		eprintln!("DIAG lock busy (dev {dev} ino {ino}, me {me}): holders {lines:?} locks {locks:?}");
 	}
 
 	fn hold(file: &File, operation: Operation) {
