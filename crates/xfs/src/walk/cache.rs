@@ -1,14 +1,18 @@
 //! Process-wide directory-listing cache for [`super::Options::cache`] walks.
 //!
 //! A directory that has not changed costs one metadata call instead of open +
-//! list + close. Validity rests on the kernel's own change tracking: adding,
-//! removing, or renaming an entry moves the directory's mtime and ctime, and
-//! replacing it changes its inode. A cached listing is reused only while the
-//! directory's [`crate::fs::Stamp`] is unchanged, and its ignore files are
-//! revalidated the same way. To rule out a change landing in the same
-//! timestamp tick as the listing, a listing is cached only once its stamp is
-//! older than a racy window (git's "racily clean" rule); younger directories
-//! are listed again.
+//! list + close. In a walk that does not follow symlinks that call is made
+//! relative to a handle the walk holds, the parent's or the root's; a
+//! directory deeper than the root's children whose parent's listing came from
+//! the cache first opens that parent below the root, so it costs an open, the
+//! stat and a close. Validity rests on the kernel's own change tracking:
+//! adding, removing, or renaming an entry moves the directory's mtime and
+//! ctime, and replacing it changes its inode. A cached listing is reused only
+//! while the directory's [`crate::fs::Stamp`] is unchanged, and its ignore
+//! files are revalidated the same way. To rule out a change landing in the
+//! same timestamp tick as the listing, a listing is cached only once its
+//! stamp is older than a racy window (git's "racily clean" rule); younger
+//! directories are listed again.
 //!
 //! Only filesystems whose sessions report [`crate::fs::Session::stable_stamps`]
 //! take part; providers, network, FUSE, and overlay mounts are always listed.
@@ -70,6 +74,21 @@ pub(crate) struct CachedDir {
 	/// Set when the filling walk honoured ignore files.
 	pub(crate) ignores: Option<DirIgnores>,
 	size:               i64,
+}
+
+/// How [`Cache::lookup`] stats the directory it looks up: the way the walk
+/// opens that directory on a miss, so a hit serves the listing of the
+/// directory the walk would have listed.
+pub(crate) enum Reach<'a> {
+	/// Through the open directory itself (the walk root, opened by path).
+	Opened(&'a Dir),
+	/// By absolute path through symlinks, in a walk that follows them.
+	Path,
+	/// At the walk-relative `rel` below the open directory `from` (the
+	/// directory's parent, else the walk root), with no symlink followed on
+	/// the way or at the directory ([`Session::stat_beneath`]), in a walk
+	/// that does not follow them.
+	Beneath(&'a Dir, &'a [u8]),
 }
 
 type Shard = RwLock<HashMap<Box<[u8]>, Arc<CachedDir>>>;
@@ -136,20 +155,23 @@ impl Cache {
 
 	/// The cached listing of the directory at `abs` if it is still current,
 	/// revalidating its ignore sources when `with_ignores` is set. `follow`
-	/// is the walk's symlink policy. `abs` is stated through a final symlink
-	/// when `follow`, or when it is the walk's `root`, which is always
-	/// resolved through symlinks: a walk that does not follow symlinks gets
-	/// no listing for a directory below the root that is now a symlink. The
-	/// sources are stamped as [`DirIgnores::load`] reads them under `follow`
-	/// ([`source_stamp`]), the root's included. `scratch` is per-worker path
-	/// scratch.
+	/// is the walk's symlink policy, and the directory is stated as `reach`
+	/// says, the way the walk opens it on a miss. A walk that does not follow
+	/// symlinks stats it relative to a handle it holds (its parent's, else
+	/// the root's) with no symlink followed on the way: it gets no listing
+	/// for a directory below the root that is now a symlink, nor for the one
+	/// a symlink swapped in for an ancestor leads to. The sources are stamped
+	/// as [`DirIgnores::load`] reads them under `follow` ([`source_stamp`]),
+	/// the root's included, by path: through a swapped ancestor they reach
+	/// other files, whose stamps (inodes included) do not match. `scratch` is
+	/// per-worker path scratch.
 	pub(crate) async fn lookup(
 		&self,
 		session: &mut Session,
 		abs: &Path,
 		with_ignores: bool,
 		follow: bool,
-		root: bool,
+		reach: Reach<'_>,
 		scratch: &mut Vec<u8>,
 	) -> Option<Arc<CachedDir>> {
 		let key = abs.as_os_str().as_encoded_bytes();
@@ -161,8 +183,13 @@ impl Cache {
 		};
 		// A directory reached through a followed link is stored under the
 		// link's path with the target's stamp.
-		match session.stat(abs, follow || root).await {
-			Ok(info) if info.stamp == dir.stamp => {},
+		let stamp = match reach {
+			Reach::Opened(opened) => session.stat_dir(opened).await,
+			Reach::Path => session.stat(abs, true).await.map(|info| info.stamp),
+			Reach::Beneath(from, rel) => session.stat_beneath(from, rel).await.map(|info| info.stamp),
+		};
+		match stamp {
+			Ok(stamp) if stamp == dir.stamp => {},
 			_ => {
 				self.drop_key(key);
 				return None;
