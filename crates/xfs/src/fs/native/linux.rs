@@ -298,16 +298,7 @@ pub(super) fn open_dir_unlinked(s: &mut Scratch, dir: RawFd, name: &[u8]) -> io:
 	if names_fd(&first) {
 		return Ok(fd);
 	}
-	match fstatat(dir, cname, libc::AT_SYMLINK_NOFOLLOW) {
-		Ok(second)
-			if second.st_mode & libc::S_IFMT == libc::S_IFDIR
-				&& names_fd(&second)
-				&& second.st_dev != first.st_dev =>
-		{
-			Ok(fd)
-		},
-		_ => Err(refused()),
-	}
+	Err(refused())
 }
 
 /// [`open_dir_unlinked`]'s first look and open flags as a test bent them for
