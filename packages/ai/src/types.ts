@@ -1392,6 +1392,10 @@ export interface UserMessage {
 export interface DeveloperMessage {
 	role: "developer";
 	content: string | (TextContent | ImageContent)[];
+	/** Send this prompt update as developer input on prefix-bound OpenAI Responses models that use the developer system role. */
+	promptChange?: true;
+	/** Declare these tools at this message's position in OpenAI Responses input, not in the request's top-level tools. */
+	additionalTools?: Tool[];
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** True if the message was injected by the system (e.g., auto-continue) and initiates a fresh run rather than continuing the current one. */

@@ -51,6 +51,7 @@ import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { waitForRetry } from "../utils/retry-wait";
 import { findStrictToolSchemaViolation } from "../utils/schema";
+import { stripSchemaPatterns } from "../utils/schema/wire";
 import {
 	isForcedToolChoice,
 	mapToOpenAIResponsesToolChoice,
@@ -1815,11 +1816,29 @@ export function buildParams(
 	const canReconstructReasoningReplay =
 		!policy.reasoning.filterReasoningHistory || policy.reasoning.allowsSyntheticReasoningContentForToolCalls;
 	const toolNaming = responsesToolNaming(model);
+	const needsDeveloperRole = policy.messages.systemRole === "developer";
+	const namedFunctionTools: Tool[] | undefined = toolNaming ? [] : undefined;
 	const messages = buildResponsesInput({
 		model,
 		context,
 		strictResponsesPairing,
 		supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+		developerPromptChanges: needsDeveloperRole && model.thinking?.prefixBinding === true,
+		convertAdditionalTools: additionalTools => {
+			const emittedTools = namedFunctionTools ? [] : undefined;
+			const tools = convertTools(additionalTools, false, model, undefined, emittedTools);
+			if (emittedTools) {
+				namedFunctionTools?.push(...emittedTools.filter((_, index) => tools[index]?.type === "function"));
+			}
+			// The gateway only sanitizes top-level tools. Additional tool items
+			// must not send strict flags or patterns in their parameter schemas.
+			return tools.map(tool => {
+				if (tool.type !== "function") return tool;
+				const { strict: _strict, ...declaration } = tool;
+				if (declaration.parameters) declaration.parameters = stripSchemaPatterns(declaration.parameters);
+				return declaration as OpenAITool;
+			});
+		},
 		nativeHistory: {
 			replay: shouldReplayNativeHistory,
 			filterReasoning: policy.reasoning.filterReasoningHistory,
@@ -1840,10 +1859,9 @@ export function buildParams(
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
 	let systemInstructions: string | undefined;
 	if (systemPrompts.length > 0) {
-		const needsDeveloperRole = policy.messages.systemRole === "developer";
 		if (needsDeveloperRole) {
-			// Reasoning models on known OpenAI-compatible endpoints require the
-			// `developer` role. Send all system prompts inline in `input`.
+			// Prepend after building the transcript. A native history snapshot can
+			// replace previously built items, but must not replace these instructions.
 			messages.unshift(
 				...systemPrompts.map(systemPrompt => ({ role: "developer" as const, content: systemPrompt })),
 			);
@@ -1905,7 +1923,6 @@ export function buildParams(
 	// `StreamOptions.frequencyPenalty` is intentionally dropped for this provider.
 
 	let strictToolsApplied = false;
-	let wireToolNames: ReadonlyMap<string, string> | undefined;
 	if (context.tools) {
 		const disableStrictTools =
 			disableStrictToolsOverride || isStrictToolsDisabledForScope(providerSessionState, strictToolsScope);
@@ -1913,14 +1930,7 @@ export function buildParams(
 		const tools = convertTools(context.tools, !disableStrictTools, model, undefined, emittedTools);
 		params.tools = tools;
 		strictToolsApplied = tools.some(t => (t as { strict?: boolean }).strict === true);
-		if (toolNaming) {
-			// Built from what was declared, so returned calls map back to their tool
-			// and a quarantined tool cannot cause a false wire-name collision.
-			wireToolNames = toolNamesByWire(
-				emittedTools.filter((_, index) => tools[index]?.type === "function"),
-				name => encodeResponsesToolName(name, toolNaming),
-			);
-		}
+		namedFunctionTools?.push(...emittedTools.filter((_, index) => tools[index]?.type === "function"));
 		if (options?.toolChoice) {
 			// Map tool_choice against the tools that survived quarantine, not the
 			// original list: a forced choice for a dropped tool — or "required" when
@@ -1943,6 +1953,11 @@ export function buildParams(
 			}
 		}
 	}
+	// Include function names from both declaration sites, but never from quarantined tools.
+	const wireToolNames =
+		toolNaming && namedFunctionTools && (context.tools || namedFunctionTools.length > 0)
+			? toolNamesByWire(namedFunctionTools, name => encodeResponsesToolName(name, toolNaming))
+			: undefined;
 
 	if (shouldDropAutoToolChoiceForReasoning(model, model.compat, params.tool_choice, options)) {
 		delete params.tool_choice;

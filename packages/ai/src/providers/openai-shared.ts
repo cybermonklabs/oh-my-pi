@@ -2051,6 +2051,10 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
 	strictResponsesPairing: boolean;
 	supportsImageDetailOriginal: boolean;
 	systemRole?: "system" | "developer";
+	/** Send marked prompt changes as developer input, independent of where the caller inserts its system prompt. */
+	developerPromptChanges?: boolean;
+	/** Convert a transcript tool update using the provider's request tool converter. */
+	convertAdditionalTools?: (tools: Tool[]) => ResponseInputItem.AdditionalTools["tools"];
 	nativeHistory?: {
 		/**
 		 * Replay same-provider native history. `false` marks a cold provider
@@ -2331,6 +2335,12 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 	let msgIndex = 0;
 	for (const msg of transformedMessages) {
 		if (msg.role === "user" || msg.role === "developer") {
+			if (msg.role === "developer" && msg.additionalTools && options.convertAdditionalTools) {
+				const tools = options.convertAdditionalTools(msg.additionalTools);
+				if (tools.length > 0) messages.push({ type: "additional_tools", role: "developer", tools });
+				msgIndex++;
+				continue;
+			}
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = options.nativeHistory
 				? getOpenAIResponsesHistoryItems(providerPayload, options.model.provider)
@@ -2370,7 +2380,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					? msg.content.toWellFormed()
 					: undefined;
 			messages.push({
-				role: "user",
+				role: options.developerPromptChanges && msg.role === "developer" && msg.promptChange ? "developer" : "user",
 				content:
 					developerText !== undefined
 						? escapeControlTokens
