@@ -20,17 +20,16 @@ thread_local! {
 	pub(crate) static LINGERING: Cell<Option<libc::pid_t>> = const { Cell::new(None) };
 }
 
-/// Writes `text` to `path`, mode 0755, through a child `sh`.
+/// RED (not for merge): writes `text` to `path` from this process, as the
+/// tests did before, with [`linger`]'s fork in the middle of the write.
 pub(crate) fn write(path: &Path, text: &str) {
-	let mut writer = Command::new("/bin/sh")
-		.args(["-c", "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
-		.arg(path)
-		.arg(text)
-		.spawn()
-		.unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
+	use std::{io::Write as _, os::unix::fs::PermissionsExt as _};
+
+	let mut file = std::fs::File::create(path).unwrap();
 	linger();
-	let status = writer.wait().unwrap();
-	assert!(status.success(), "writing {}: {status}", path.display());
+	file.write_all(text.as_bytes()).unwrap();
+	drop(file);
+	std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// With [`LINGER`] set on this thread, forks the child it asks for.
