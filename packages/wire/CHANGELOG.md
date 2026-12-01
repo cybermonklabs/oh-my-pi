@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- The `entry` host frame can now carry an `EntryPatchEntry`, a record that sets fields on entries a guest already holds and that a guest never shows ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+
 ### Added
 
 - Added an `interrupted` flag on `omp.assistant` blocks. It is set when a reply stops early, such as when it is aborted. Hosts can use it to treat the reply as unanswered and keep the preceding work open. An Esc interrupt does not show a label.
