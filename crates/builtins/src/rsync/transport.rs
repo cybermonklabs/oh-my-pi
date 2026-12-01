@@ -1631,6 +1631,7 @@ mod tests {
 			let got = spawn_shell(&child_env(dir.path()), &base_cfg(&rsh, &logger), cancel)
 				.map(|conn| conn.finish().err().map(|e| e.code))
 				.map_err(|e| e.message);
+			assert!(got.is_err(), "forced failure (WIP, not for merge): the lingering child is alive here");
 			// SAFETY: signal 0 sends nothing.
 			let alive = unsafe { libc::kill(lingering, 0) } == 0;
 			assert!(alive, "the child forked during the write ran on while the script ran");
