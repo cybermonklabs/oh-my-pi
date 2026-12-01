@@ -883,17 +883,34 @@ fn compile_patterns(options: &ProcMatchOptions) -> std::result::Result<Vec<ProcP
 		.collect()
 }
 
+/// What `-f` matches: the command line, or where it is empty (a zombie, a
+/// kernel thread, a process between `exec`'s new image and its arguments) the
+/// name, as the system tools do. procps matches `[name]`, or `[name] <defunct>`
+/// for a zombie (libproc2's `fill_cmdline_cvt`); BSD's pkill matches the name.
+fn full_subject(args: &[String], name: impl FnOnce() -> String, zombie: bool) -> String {
+	if !args.is_empty() {
+		args.join(" ")
+	} else if cfg!(target_os = "macos") {
+		name()
+	} else if zombie {
+		format!("[{}] <defunct>", name())
+	} else {
+		format!("[{}]", name())
+	}
+}
+
 /// Most processes one `pkill` signals; a larger selection is refused ([`kill_refusal`]).
 const KILL_CAP: usize = 32;
 
 /// Why `pkill` refuses to signal its selection, if it does.
 ///
 /// `targets` counts the selected processes it may signal, `spared` the
-/// unselected ones; omp's own process chain counts as neither, since `pkill`
-/// never signals it. Refused: more than [`KILL_CAP`] targets, or more than one
-/// target and none spared. That selection is every process this shell may
-/// signal, which no criteria mean (`pkill -f 'a||b'` on glibc, `pkill -f .`,
-/// `pkill -u $USER`); the `kill` builtin refuses `kill -1` the same way.
+/// unselected ones. Neither counts omp's own process chain, which `pkill`
+/// never signals, or a zombie, which no signal reaches. Refused: more than
+/// [`KILL_CAP`] targets, or more than one target and none spared. That
+/// selection is every process this shell may signal, which no criteria mean
+/// (`pkill -f 'a||b'` on glibc, `pkill -f .`, `pkill -u $USER`); the `kill`
+/// builtin refuses `kill -1` the same way.
 fn kill_refusal(targets: usize, spared: usize) -> Option<String> {
 	if targets > KILL_CAP {
 		return Some(format!(
@@ -973,6 +990,11 @@ fn select_processes(
 	};
 	#[cfg(not(unix))]
 	let may_signal = |_: &proc_snapshot::ProcInfo| true;
+	// The processes a signal from `pkill` reaches, the only ones the guard
+	// counts ([`kill_refusal`]).
+	let reachable = |process: &proc_snapshot::ProcInfo| {
+		!process.is_zombie() && !host.blocks(process.pid()) && may_signal(process)
+	};
 	let guard = mode == ProcMatchMode::Kill && options.signal != 0;
 	let mut spared = 0;
 	let mut selected = Vec::new();
@@ -982,7 +1004,7 @@ fn select_processes(
 		}
 		let pattern_matches = patterns.is_empty() || {
 			let subject = if options.full {
-				process.args().join(" ")
+				full_subject(&process.args(), || process.match_name(), process.is_zombie())
 			} else {
 				process.match_name()
 			};
@@ -1021,7 +1043,7 @@ fn select_processes(
 		let matches = pattern_matches && selectors_match;
 		if matches != options.invert {
 			selected.push(process);
-		} else if guard && !host.blocks(process.pid()) && may_signal(&process) {
+		} else if guard && reachable(&process) {
 			spared += 1;
 		}
 	}
@@ -1032,10 +1054,7 @@ fn select_processes(
 		selected.truncate(1);
 	}
 	if guard {
-		let targets = selected
-			.iter()
-			.filter(|process| !host.blocks(process.pid()) && may_signal(process))
-			.count();
+		let targets = selected.iter().filter(|process| reachable(process)).count();
 		if let Some(refusal) = kill_refusal(targets, spared) {
 			return Err(refusal);
 		}
@@ -1099,6 +1118,24 @@ mod tests {
 		// A lone process is not "every process", even with none spared.
 		assert_eq!(kill_refusal(1, 0), None);
 		assert_eq!(kill_refusal(2, 1), None);
+	}
+
+	#[test]
+	fn full_matches_the_name_where_the_command_line_is_empty() {
+		let kernel_thread = full_subject(&[], || "kworker/0:1".to_owned(), false);
+		let zombie = full_subject(&[], || "sh".to_owned(), true);
+		let running =
+			full_subject(&["sleep".to_owned(), "5".to_owned()], || "python3".to_owned(), false);
+		if cfg!(target_os = "macos") {
+			assert_eq!((kernel_thread.as_str(), zombie.as_str()), ("kworker/0:1", "sh"));
+		} else {
+			assert_eq!((kernel_thread.as_str(), zombie.as_str()), ("[kworker/0:1]", "[sh] <defunct>"));
+		}
+		assert_eq!(running, "sleep 5");
+		let pattern = |text: &str| ProcPattern::new(text, false, false).expect("pattern");
+		assert!(pattern("kworker").is_match(&kernel_thread));
+		assert!(pattern("sh").is_match(&zombie));
+		assert!(!pattern("python").is_match(&running));
 	}
 
 	#[cfg(windows)]

@@ -75,8 +75,48 @@ mod tests {
 
 	#[cfg(unix)]
 	#[tokio::test]
+	async fn refuses_every_process_beside_a_zombie() {
+		// A zombie's command line is empty, and no signal reaches it: whether
+		// `-f .` matches it or not, the selection is still every process this
+		// shell may signal. The zombie stays unreaped until the call has
+		// returned, and the cap test's sleepers stay away, as the cap would
+		// refuse too.
+		let _cap = CAP_SLEEPERS.lock().await;
+		let mut zombie = zombie();
+		let children = [sleeper("31337.5"), sleeper("31337.5")];
+		let (code, stderr) = cont(&["-f", "."]).await;
+		let still_zombie = is_zombie(&zombie);
+		reap(children);
+		zombie.wait().expect("reap the zombie");
+		assert!(still_zombie, "pid {} was no zombie during the call", zombie.id());
+		assert_eq!(code, 2, "{stderr}");
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn full_matches_the_name_of_a_process_without_a_command_line() {
+		// A zombie's command line is empty, so `-f` matches its name as the
+		// system's pkill does: `[true] <defunct>` (procps), `true` (BSD). A
+		// process with a command line is not matched through its name.
+		let (zombie_name, sleeper_name) = if cfg!(target_os = "macos") {
+			("^true$", "^sleep$")
+		} else {
+			(r"^\[true\] <defunct>$", r"^\[sleep\]$")
+		};
+		let mut zombie = zombie();
+		let child = sleeper("31337.5");
+		let zombie_count = count(zombie.id(), zombie_name).await;
+		let sleeper_count = count(child.id(), sleeper_name).await;
+		reap([child]);
+		zombie.wait().expect("reap the zombie");
+		assert_eq!((zombie_count.as_str(), sleeper_count.as_str()), ("1\n", "0\n"));
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
 	async fn refuses_more_processes_than_the_cap() {
 		// One process of ours the pattern spares, so only the cap can refuse.
+		let _cap = CAP_SLEEPERS.lock().await;
 		let mut children = vec![sleeper("31337.75")];
 		children.extend(std::iter::repeat_with(|| sleeper("31337.25")).take(32));
 		let at_cap = cont(&["-f", "sleep 31337[.]25"]).await;
@@ -96,6 +136,12 @@ mod tests {
 		assert_eq!(run_proc::<PkillCommand>(&["pkill", "-0", "-v", NO_MATCH], None).await.0, 0);
 	}
 
+	/// Held while `refuses_more_processes_than_the_cap` runs its 34 sleepers,
+	/// which would carry another test's `-f .` past the cap, a refusal of its
+	/// own.
+	#[cfg(unix)]
+	static CAP_SLEEPERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 	/// `pkill -CONT ARGS`: the guards skip only `-0` probes, and a regressed
 	/// guard must not take the machine down.
 	#[cfg(unix)]
@@ -103,6 +149,14 @@ mod tests {
 		let argv: Vec<&str> = ["pkill", "-CONT"].into_iter().chain(args.iter().copied()).collect();
 		let (code, _, stderr) = run_proc::<PkillCommand>(&argv, None).await;
 		(code, stderr)
+	}
+
+	/// How many processes `pkill -0 -f PATTERN` selects among `pid`, as `-c`
+	/// prints it.
+	#[cfg(unix)]
+	async fn count(pid: u32, pattern: &str) -> String {
+		let pid = pid.to_string();
+		run_proc::<PkillCommand>(&["pkill", "-0", "-c", "-f", "-p", &pid, pattern], None).await.1
 	}
 
 	#[cfg(unix)]
@@ -116,6 +170,28 @@ mod tests {
 			child.kill().expect("kill sleep");
 			child.wait().expect("reap sleep");
 		}
+	}
+
+	/// A child that has exited and is not reaped yet.
+	#[cfg(unix)]
+	fn zombie() -> std::process::Child {
+		use std::time::{Duration, Instant};
+
+		let child = std::process::Command::new("true").spawn().expect("spawn true");
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while !is_zombie(&child) {
+			assert!(Instant::now() < deadline, "pid {} did not become a zombie", child.id());
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		child
+	}
+
+	#[cfg(unix)]
+	fn is_zombie(child: &std::process::Child) -> bool {
+		let pid = i32::try_from(child.id()).expect("pid fits i32");
+		crate::proc_snapshot::ProcInfo::all()
+			.iter()
+			.any(|process| process.pid() == pid && process.state() == 'Z')
 	}
 
 	#[test]
