@@ -260,22 +260,15 @@ enum Open<'a> {
 	/// The subdirectory `name` of an open parent, refusing a symlink that
 	/// replaced it.
 	Child(&'a Dir, &'a [u8]),
-	/// At a walk-relative path below the open root, following no symlink on
-	/// the way, also one swapped in since the listing.
-	Beneath(&'a Dir, &'a [u8]),
 	/// By absolute path, following symlinks.
 	Path(&'a Path),
 }
 
 /// An owned [`Open`], for a listing read ahead: the directory's native path,
 /// opened relative to its open parent when there is one (its name is the
-/// last `name_len` bytes of `path`), else below the open root at its
-/// walk-relative path when the traversal follows no symlink below the root.
+/// last `name_len` bytes of `path`).
 struct Target {
 	parent:   Option<Arc<Dir>>,
-	/// The open root and the walk-relative path, for a target without
-	/// `parent` that opens below the root.
-	beneath:  Option<(Arc<Dir>, Vec<u8>)>,
 	path:     PathBuf,
 	name_len: usize,
 }
@@ -296,13 +289,12 @@ fn child_path(parent: &[u8], name: &[u8]) -> PathBuf {
 impl Target {
 	/// How [`list`] reaches the directory.
 	fn open(&self) -> Open<'_> {
-		match (&self.parent, &self.beneath) {
-			(Some(parent), _) => {
+		match &self.parent {
+			Some(parent) => {
 				let path = self.path.as_os_str().as_encoded_bytes();
 				Open::Child(parent, &path[path.len() - self.name_len..])
 			},
-			(None, Some((root, rel))) => Open::Beneath(root, rel),
-			(None, None) => Open::Path(&self.path),
+			None => Open::Path(&self.path),
 		}
 	}
 }
@@ -318,8 +310,6 @@ struct ListSpec {
 	device:   Option<FileId>,
 	/// Identify the directory, for loop detection.
 	identify: bool,
-	/// Read an ignore file that is a symlink ([`Follow::Always`]).
-	follow:   bool,
 }
 
 /// Opens and lists one directory (at absolute `abs`) into `listing`
@@ -336,7 +326,6 @@ async fn list(
 	let dir = match open {
 		Open::Opened(dir) => dir,
 		Open::Child(parent, name) => session.open_child(parent, name).await?,
-		Open::Beneath(root, rel) => session.open_dir_beneath(root, rel).await?,
 		Open::Path(path) => session.open_dir(path).await?,
 	};
 	if let Some(device) = spec.device {
@@ -356,7 +345,7 @@ async fn list(
 			names.record(listing.name(record), record.file_type, sources.custom);
 		}
 		if !names.is_empty() {
-			ignores = DirIgnores::load(session, &dir, abs, names, sources, false, spec.follow).await;
+			ignores = DirIgnores::load(session, &dir, abs, names, sources, false).await;
 		}
 	}
 	let id = if spec.identify {
@@ -593,11 +582,10 @@ impl Drop for Stack {
 	}
 }
 
-/// Directory handles kept open down the stack for relative child opens, the
-/// root's included; deeper directories open below the root's handle, with no
-/// symlink followed on the way ([`Session::open_dir_beneath`]; by path under
-/// [`Follow::Always`]), so deep trees cannot exhaust descriptors.
-pub(crate) const MAX_OPEN_DIRS: usize = 64;
+/// Directory handles kept open down the stack for relative child opens;
+/// deeper directories open by path, so deep trees cannot exhaust
+/// descriptors.
+const MAX_OPEN_DIRS: usize = 64;
 
 /// Where a [`Tree`] is in its traversal.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -741,7 +729,6 @@ impl Tree {
 				root: abs_root,
 				ignorer: None,
 				root_dev: None,
-				root_dir: None,
 				ancestors: Vec::new(),
 				pool: Vec::new(),
 				ign: Vec::new(),
@@ -770,13 +757,6 @@ impl Tree {
 			Emit::Entry(post) => Event::Entry(self.cx.entry(post)),
 			Emit::Error => Event::Error(self.cx.error.as_ref().expect("an error was just recorded")),
 		})
-	}
-
-	/// The open root, once the traversal has listed it: a traversal that
-	/// follows no symlink below it opens entries with
-	/// [`Session::open_file_beneath`].
-	pub(crate) const fn root_dir(&self) -> Option<&Arc<Dir>> {
-		self.cx.root_dir.as_ref()
 	}
 
 	/// Reads ahead whatever listings cost.
@@ -925,9 +905,6 @@ struct Cx {
 	root:      PathBuf,
 	ignorer:   Option<Ignorer>,
 	root_dev:  Option<FileId>,
-	/// The open root, once listed, shared with consumers that open entries
-	/// below it.
-	root_dir:  Option<Arc<Dir>>,
 	/// Identities of the open directories under [`Follow::Always`].
 	ancestors: Vec<FileId>,
 	/// Recycled listings.
@@ -1035,9 +1012,7 @@ impl Cx {
 		let listed = list(&mut self.session, Open::Opened(dir), &self.root, &spec, listing)
 			.await?
 			.expect("a listing without a device check is never skipped");
-		let frame = self.frame(listed, 0, inherited.as_ref(), None, saved);
-		self.root_dir.clone_from(&frame.dir);
-		Ok(frame)
+		Ok(self.frame(listed, 0, inherited.as_ref(), None, saved))
 	}
 
 	/// Finishes a fully walked directory: its contents-first report, if any.
@@ -1139,11 +1114,9 @@ impl Cx {
 			})
 	}
 
-	/// Lists the subdirectory `name` at `depth` of `parent` on the read-ahead
-	/// [`Crew`]: relative to `parent` when it is open, else below the open
-	/// root at its walk-relative path (which [`Cx::descends`] left in
-	/// [`Cx::scratch`]) unless the traversal follows symlinks, else by path
-	/// from its absolute path (the first `own_abs` bytes of [`Cx::abs`]).
+	/// Lists the subdirectory `name` at `depth` of `parent` (open, else by
+	/// path from its absolute path, the first `own_abs` bytes of
+	/// [`Cx::abs`]) on the read-ahead [`Crew`].
 	fn list_ahead(
 		&mut self,
 		parent: Option<Arc<Dir>>,
@@ -1153,16 +1126,9 @@ impl Cx {
 		children: u32,
 	) -> oneshot::Receiver<Finished> {
 		let (done, listed) = oneshot::channel();
-		let beneath = match (&parent, &self.root_dir) {
-			(None, Some(root)) if self.opts.follow != Follow::Always => {
-				Some((Arc::clone(root), self.scratch.clone()))
-			},
-			_ => None,
-		};
 		let job = Job {
 			target: Target {
 				parent,
-				beneath,
 				path: child_path(&self.abs[..own_abs], name),
 				name_len: name.len(),
 			},
@@ -1189,7 +1155,6 @@ impl Cx {
 			ignores: self.ignorer.as_ref().map(Ignorer::sources),
 			device,
 			identify: self.opts.follow == Follow::Always,
-			follow: self.opts.follow == Follow::Always,
 		}
 	}
 
@@ -1327,11 +1292,9 @@ impl Cx {
 		}
 	}
 
-	/// Opens and lists the directory `name` of `parent`, or takes its
-	/// read-ahead: relative to `parent`'s handle, or past [`MAX_OPEN_DIRS`]
-	/// below the root's without following a symlink on the way, and by path
-	/// when `followed` (or deep under [`Follow::Always`]); `None` when it lies
-	/// on another filesystem than the root.
+	/// Opens and lists the directory `name` of `parent` (by path when
+	/// `followed`), or takes its read-ahead; `None` when it lies on another
+	/// filesystem than the root.
 	#[expect(clippy::too_many_arguments, reason = "everything one entry decided")]
 	async fn list_child(
 		&mut self,
@@ -1363,13 +1326,8 @@ impl Cx {
 			};
 			let spec = self.spec(depth, children, device);
 			let listing = self.pool.pop().unwrap_or_default();
-			let beneath = self
-				.root_dir
-				.as_deref()
-				.filter(|_| self.opts.follow != Follow::Always);
-			let open = match (&parent.dir, beneath, followed) {
-				(Some(dir), _, false) => Open::Child(dir, name),
-				(None, Some(root), false) => Open::Beneath(root, &self.rel),
+			let open = match (&parent.dir, followed) {
+				(Some(dir), false) => Open::Child(dir, name),
 				_ => Open::Path(as_path(&self.abs)),
 			};
 			list(&mut self.session, open, as_path(&self.abs), &spec, listing).await?

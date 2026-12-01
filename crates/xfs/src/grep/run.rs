@@ -10,7 +10,7 @@ use std::{
 	io,
 	path::{Path, PathBuf},
 	sync::{
-		Arc, OnceLock,
+		Arc,
 		atomic::{AtomicBool, Ordering},
 	},
 };
@@ -540,9 +540,6 @@ struct Shared {
 	halt:      Arc<AtomicBool>,
 	/// The [`walk::Stop::scope`] the search started under; read, never set.
 	scoped:    Option<walk::Stop>,
-	/// The budgeted pass's walk root, open once its traversal has listed it;
-	/// candidates open below it.
-	root_dir:  OnceLock<Arc<Dir>>,
 }
 
 /// A search worker's state, kept across the files it searches.
@@ -663,7 +660,6 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 		opts,
 		halt,
 		scoped: walk::Stop::scoped(),
-		root_dir: OnceLock::new(),
 	});
 	if file_type == Some(FileType::File) {
 		// Its own task: a streamed native file is searched by a synchronous
@@ -709,22 +705,13 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 	}
 }
 
-/// Opens the file at walk-relative `rel` for a budgeted pass: below the walk
-/// root's handle, following no symlink on the way, unless the search follows
-/// links, in which case by path.
+/// Opens the file at walk-relative `rel` for a budgeted pass, by path.
 async fn open_candidate(
 	shared: &Shared,
 	session: &mut Session,
 	rel: &[u8],
 ) -> io::Result<(File, FileInfo)> {
-	if shared.opts.walk.follow_links {
-		return session.open_file(&shared.fs.join(&shared.root, rel)).await;
-	}
-	let root = shared
-		.root_dir
-		.get()
-		.ok_or_else(|| io::Error::other("the walk root is not open"))?;
-	session.open_file_beneath(root, rel).await
+	session.open_file(&shared.fs.join(&shared.root, rel)).await
 }
 
 /// A file the unbounded walk found worth searching.
@@ -820,9 +807,8 @@ impl walk::Sink for SearchSink {
 }
 
 /// Searches one directory's candidates on the worker that listed it: opened
-/// relative to `dir` while the walk holds the listed directory, otherwise
-/// with [`Worker::open_file`]; a symlink is followed only when the search
-/// follows links.
+/// relative to `dir` while the walk holds the listed directory, otherwise by
+/// absolute path.
 async fn search_directory<M: Matcher + Sync>(
 	search: &Search<'_, M>,
 	shared: &Shared,
@@ -838,11 +824,8 @@ async fn search_directory<M: Matcher + Sync>(
 			break;
 		}
 		let opened = match dir {
-			Some(dir) => {
-				let follow = shared.opts.walk.follow_links;
-				session.open_file_at(dir, candidate.name(), follow).await
-			},
-			None => worker.open_file(session, &candidate.rel).await,
+			Some(dir) => session.open_file_at(dir, candidate.name()).await,
+			None => session.open_file(worker.abs_rel(&candidate.rel)).await,
 		};
 		let Ok((mut file, info)) = opened else {
 			continue;
@@ -1022,16 +1005,7 @@ fn candidates(
 				};
 				match step {
 					Step::Prune => tree.skip_dir(),
-					Step::Candidate(rel) => {
-						// Candidates exist only once the root is open; publish it
-						// for the workers before the first one leaves.
-						if shared.root_dir.get().is_none()
-							&& let Some(root) = tree.root_dir()
-						{
-							let _ = shared.root_dir.set(Arc::clone(root));
-						}
-						return Some((rel, (tree, shared, failure, abs_root)));
-					},
+					Step::Candidate(rel) => return Some((rel, (tree, shared, failure, abs_root))),
 					Step::Other => {},
 				}
 			}
