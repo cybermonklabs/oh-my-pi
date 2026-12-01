@@ -178,6 +178,7 @@
 - Fixed the Tape not reopening from `/hub` after the tray was hidden with the Tape open ([#21152](https://github.com/can1357/oh-my-pi/pull/21152) by [@sjawhar](https://github.com/sjawhar))
 - Mnemopi first-turn auto-recall no longer holds the first prompt while the embedder is busy (for example during an embedding rebuild); after 10 seconds it recalls by keyword instead ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
 - `timeout` in the bash tool now waits for a command that handles its signal instead of killing it 1 s later; `KILL` comes only with `-k`, as with GNU `timeout` ([#21166](https://github.com/can1357/oh-my-pi/issues/21166))
+- The status line and `/context` count each image as the notice sent in its place when `images.blockImages` is on or the model cannot read images, and retry fallback judges each candidate model by the request that model would be sent ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 
