@@ -4,6 +4,7 @@ export * from "@oh-my-pi/pi-catalog/types";
 import type { Type } from "@oh-my-pi/omptype";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
+import type { OpenAIResponsesPrefixStore } from "./providers/openai-responses-prefix";
 import type {
 	DeleteArgs,
 	DeleteResult,
@@ -931,6 +932,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 */
 	apiKey?: ApiKey;
 	reasoning?: Effort;
+	/** Session record for the main request on an append-only Responses model. */
+	openAIResponsesPrefix?: OpenAIResponsesPrefixStore;
 	/**
 	 * Force-disable reasoning for the request even when the model supports it.
 	 * Takes precedence over `reasoning`. Useful for fast utility calls
@@ -1254,9 +1257,9 @@ export interface AnthropicMessagePayload {
  */
 export interface AnthropicRequestControls {
 	/**
-	 * `context.messages.length` of the request that produced this response, i.e. the
-	 * response's own index. A record found at another index belongs to a history that was
-	 * rewritten before it (compaction, dropped messages) and is not replayed as controls.
+	 * The response's index, counted over the request's messages other than empty
+	 * error turns. Replay treats a record at a different counted index as rewritten
+	 * history and does not replay its control changes.
 	 */
 	messageIndex: number;
 	/** Present when the request kept a stable tool declaration (`supportsMidConversationToolChanges`). Source tool names, not wire names. */
@@ -1392,6 +1395,10 @@ export interface UserMessage {
 export interface DeveloperMessage {
 	role: "developer";
 	content: string | (TextContent | ImageContent)[];
+	/** Send this prompt update as developer input on prefix-bound OpenAI Responses models that use the developer system role. */
+	promptChange?: true;
+	/** Declare these tools at this message's position in OpenAI Responses input, not in the request's top-level tools. */
+	additionalTools?: Tool[];
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** True if the message was injected by the system (e.g., auto-continue) and initiates a fresh run rather than continuing the current one. */

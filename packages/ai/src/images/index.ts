@@ -1,3 +1,4 @@
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import {
 	type Api,
 	type FetchImpl,
@@ -5,11 +6,11 @@ import {
 	type ImageGenerationApi,
 	type Model,
 } from "@oh-my-pi/pi-catalog/types";
-import { wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { guardModelRequest } from "../model-call-guard";
 import { assertProviderEnabled } from "../registry/oauth";
 import { isFactoryDroidModel } from "../providers/factory-droid";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { generateFactoryDroidImage } from "./factory-droid";
 import { generateAntigravityImage } from "./google-antigravity";
 import { generateGoogleImage } from "./google-generative-ai";
@@ -49,12 +50,15 @@ export async function generateImage(
 
 /**
  * The fetch the image client that {@link generateImage} picks for `model` sends with when its caller passes
- * none: the hosted Responses client trusts `NODE_EXTRA_CA_CERTS`, every other client uses Bun's own `fetch`.
- * A caller that must wrap the fetch it passes (the image tool's `/pause` hold) starts from this one, so the
- * client sends the request it sends with no fetch.
+ * none. The hosted Responses client trusts `NODE_EXTRA_CA_CERTS` only when `OPENAI_BASE_URL` sends its
+ * carrier's request away from OpenAI's own address; every other client uses Bun's own `fetch`. A caller that
+ * must wrap the fetch it passes (the image tool's `/pause` hold) starts from this one, with the carrier it
+ * passes, so the client sends the request it sends with no fetch.
  */
-export function defaultImageFetch(model: Model<Api>): FetchImpl {
-	return sendsToHostedImage(model) ? wrapFetchForExtraCa(fetch) : fetch;
+export function defaultImageFetch(model: Model<Api>, carrier?: Model<Api>): FetchImpl {
+	if (!sendsToHostedImage(model)) return fetch;
+	const redirected = carrier !== undefined && isRedirectedOpenAIModel(withOpenAIVendorBaseUrl(carrier));
+	return vendorRequestFetch(undefined, redirected);
 }
 
 /** Whether {@link dispatchImage} sends `model` to {@link generateHostedImage}: Factory Droid claims its models first. */

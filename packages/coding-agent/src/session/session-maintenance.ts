@@ -51,6 +51,7 @@ import {
 	shouldUseProviderNativeCompaction,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
+	blankToolResult,
 	DEFAULT_PRUNE_CONFIG,
 	type PruneResult,
 	pruneSupersededToolResults,
@@ -133,6 +134,7 @@ import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
 import { TOOL_RESULT_PRUNE_CUSTOM_TYPE, toToolResultPruneData } from "./tool-result-prunes";
+import { sessionMessagePersistenceKey } from "./turn-persistence";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
@@ -554,6 +556,8 @@ export interface SessionMaintenanceHost {
 	buildDisplaySessionContext(model?: Model, options?: Pick<SessionContextBuildOptions, "measureOnly">): SessionContext;
 	/** Adopt a {@link buildDisplaySessionContext} result as the live history, persisting any snapshot it appended. */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
+	/** Append an eval runtime snapshot when needed, without rebuilding the live prefix. */
+	appendEvalStateContext(): void;
 	/** Preserve the eval runtime snapshot at the history rewrite boundary for replay. */
 	persistEvalStateContext(): void;
 	convertToLlmForSideRequest(messages: AgentMessage[]): Message[];
@@ -884,16 +888,30 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Commit a prune pass: append its `tool_result_prune` record, whose size
-	 * follows the pruned results rather than the transcript, then rebuild the
-	 * state derived from the pruned history. Resume and file-based forks
-	 * (`/fork`, `/tan`) replay the record, so they rebuild the live prefix and
-	 * keep the provider prompt cache warm.
+	 * Persist the prune and apply just its replacements to live history.
+	 * A transcript rebuild would also drop messages the live agent still holds,
+	 * such as empty error turns. Resume and file-based forks replay the record.
 	 */
 	#commitPrune(result: PruneResult, advisorRebaseReason: string): void {
 		this.#host.sessionManager.appendCustomEntry(TOOL_RESULT_PRUNE_CUSTOM_TYPE, toToolResultPruneData(result.pruned));
-		const sessionContext = this.#host.buildDisplaySessionContext();
-		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
+		// The pruning pass has already blanked the stored messages. Live copies
+		// (e.g. after deobfuscation) have the same persistence key, not necessarily
+		// the same object identity.
+		const replacements = new Map<string, PruneResult["pruned"][number]>();
+		for (const prune of result.pruned) {
+			const entry = this.#host.sessionManager.getEntry(prune.entryId);
+			if (entry?.type === "message" && entry.message.role === "toolResult") {
+				replacements.set(sessionMessagePersistenceKey(entry.message)!, prune);
+			}
+		}
+		for (const message of this.#host.agent.state.messages) {
+			if (message.role !== "toolResult") continue;
+			const prune = replacements.get(sessionMessagePersistenceKey(message)!);
+			if (prune && message.prunedAt === undefined) {
+				blankToolResult(message, prune.notice, prune.prunedAt);
+			}
+		}
+		this.#host.appendEvalStateContext();
 		this.#host.rebaseAdvisorPrefix(advisorRebaseReason);
 		this.#host.syncTodoPhasesFromBranch();
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
@@ -926,6 +944,7 @@ export class SessionMaintenance {
 			this.#tokenizer,
 			this.#withPlanProtection({
 				...DEFAULT_PRUNE_CONFIG,
+				model,
 				pruneUseless: this.#compactionSettings.dropUseless,
 				// Cache-stable boundary: never re-write the warm, already-sent prefix
 				// (deep stale/age victims) or summarized-away entries every turn.
@@ -968,6 +987,7 @@ export class SessionMaintenance {
 			branchEntries,
 			this.#tokenizer,
 			this.#withPlanProtection({
+				model,
 				supersedeKey: supersedeReads ? readToolSupersedeKey : undefined,
 				supersedeComplete: isCompleteReadResult,
 				pruneUseless: dropUseless,

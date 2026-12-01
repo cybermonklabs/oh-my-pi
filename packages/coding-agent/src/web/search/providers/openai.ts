@@ -1,8 +1,9 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
-import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
-import { asRecord, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
+import { asRecord } from "@oh-my-pi/pi-utils";
 import {
 	type SearchCitation,
 	SearchProviderError,
@@ -240,15 +241,13 @@ export async function searchOpenAIResponses(params: SearchParams): Promise<Searc
 				headers.set("Authorization", `Bearer ${apiKey}`);
 				headers.set("Content-Type", "application/json");
 				applySessionHeader(headers, params.model.compat, params.sessionId);
-				const response = await (params.fetch ?? wrapFetchForExtraCa(fetch))(
-					responsesEndpoint(params.model.baseUrl),
-					{
-						method: "POST",
-						headers,
-						body: JSON.stringify(body),
-						signal: withHardTimeout(params.signal, params.timeoutMs),
-					},
-				);
+				const fetchImpl = vendorRequestFetch(params.fetch, isRedirectedOpenAIModel(params.model));
+				const response = await fetchImpl(responsesEndpoint(params.model.baseUrl), {
+					method: "POST",
+					headers,
+					body: JSON.stringify(body),
+					signal: withHardTimeout(params.signal, params.timeoutMs),
+				});
 				if (!response.ok) throw httpError(response.status, await response.text().catch(() => ""));
 				let payload: unknown;
 				try {

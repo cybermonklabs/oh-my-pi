@@ -2137,8 +2137,7 @@ const streamAnthropicOnce = (
 			}
 			// Collected at most once, on first params build; a frozen redemption
 			// body never builds params.
-			let controlRecords: AnthropicControlRecord[] | undefined;
-			const getControlRecords = () => (controlRecords ??= collectAnthropicControlRecords(context.messages));
+			let controlHistory: AnthropicControlHistory | undefined;
 			let prefixMismatchBehavior = transport
 				? transport.prefixMismatchBehavior
 				: model.thinking?.prefixBinding && model.compat.supportsThinkingBindingControls
@@ -2392,7 +2391,7 @@ const streamAnthropicOnce = (
 					dropCacheControl,
 					dropCacheControlOptions,
 					droppedThinkingBlocks: providerSessionState?.prefixDroppedThinkingBlocks,
-					controlRecords: getControlRecords(),
+					controlHistory: (controlHistory ??= collectAnthropicControlRecords(context.messages)),
 					fallbacks,
 					effectiveBaseUrl: baseUrl,
 				});
@@ -4849,11 +4848,13 @@ type AnthropicControlSpec = { toolChanges: AnthropicToolChange[]; effort?: Anthr
 type AnthropicControlCarrier = object & { [ANTHROPIC_CONTROL]?: AnthropicControlSpec };
 
 /**
- * An assistant message in `context.messages` whose request declared controls.
- * `live` when it still sits at the index it was written at: the history before
- * it is the one its request sent.
+ * The controls an assistant message's request declared, even if it returned an empty error.
+ * `index` is the slot in the unfiltered history. `live` means the stored
+ * `messageIndex` equals the count of preceding messages other than empty error turns.
  */
 type AnthropicControlRecord = { index: number; live: boolean; controls: AnthropicRequestControls };
+
+type AnthropicControlHistory = { records: AnthropicControlRecord[]; nextIndex: number };
 
 /** A control to splice in before `context.messages[index]`. */
 type AnthropicControlInsert = { index: number; spec: AnthropicControlSpec };
@@ -4865,19 +4866,50 @@ function anthropicControlOf(message: Message): AnthropicControlSpec | undefined 
 	return message.role === "developer" ? carrier[ANTHROPIC_CONTROL] : undefined;
 }
 
-function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlRecord[] {
+// Keep this rule identical to coding-agent's session/messages.ts isEmptyErrorTurn.
+function isEmptyAnthropicErrorTurn(message: Pick<AssistantMessage, "stopReason" | "content">): boolean {
+	if (message.stopReason !== "error") return false;
+	return !message.content.some(block => {
+		switch (block.type) {
+			case "text":
+				return block.text.trim().length > 0;
+			case "thinking":
+				return block.thinking.trim().length > 0 || (block.thinkingSignature?.trim().length ?? 0) > 0;
+			case "redactedThinking":
+				return block.data.trim().length > 0;
+			case "toolCall":
+				return true;
+			case "fallback":
+				return false;
+			// Unknown/new block kinds count as content: never silently discard a turn.
+			default:
+				return true;
+		}
+	});
+}
+
+/**
+ * Read controls from every assistant message, including empty error turns.
+ * Session rebuild omits those turns, so do not advance the count for them.
+ */
+function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlHistory {
 	const records: AnthropicControlRecord[] = [];
+	let nextIndex = 0;
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
-		if (message?.role === "assistant" && message.requestControls) {
-			records.push({
-				index,
-				live: message.requestControls.messageIndex === index,
-				controls: message.requestControls,
-			});
+		if (message.role === "assistant") {
+			if (message.requestControls) {
+				records.push({
+					index,
+					live: message.requestControls.messageIndex === nextIndex,
+					controls: message.requestControls,
+				});
+			}
+			if (isEmptyAnthropicErrorTurn(message)) continue;
 		}
+		nextIndex++;
 	}
-	return records;
+	return { records, nextIndex };
 }
 
 /**
@@ -5062,7 +5094,7 @@ export function resolveAnthropicCompactionEffort(
 	requested: Effort | undefined,
 ): Effort | undefined {
 	if (model.compat.supportsPerMessageEffort !== true) return requested;
-	const records = collectAnthropicControlRecords(messages);
+	const { records } = collectAnthropicControlRecords(messages);
 	if (!records.some(record => record.controls.effort)) return requested;
 	const inForce = planAnthropicEffortControls(undefined, messages, records, true, undefined, false).record?.tail;
 	if (!inForce) return requested && (model.thinking?.efforts.at(-1) ?? requested);
@@ -5170,8 +5202,8 @@ type AnthropicParamBuildOptions = {
 	 */
 	dropCacheControlOptions?: boolean;
 	droppedThinkingBlocks?: ReadonlySet<string>;
-	/** Control records of `context.messages`, when the caller already collected them. */
-	controlRecords?: readonly AnthropicControlRecord[];
+	/** Control records and the next stored index, collected before inserting wire markers. */
+	controlHistory: AnthropicControlHistory;
 	/** Sanitized server-side fallback entries; defaults to `options?.fallbacks` when omitted. */
 	fallbacks?: AnthropicOptions["fallbacks"];
 	/**
@@ -5282,7 +5314,7 @@ function buildParams(
 		dropCacheControl = false,
 		dropCacheControlOptions = false,
 		droppedThinkingBlocks,
-		controlRecords,
+		controlHistory: { records, nextIndex },
 		fallbacks = options?.fallbacks,
 		compactionSupported = supportsAnthropicCompaction(model),
 		forceThinkingOff,
@@ -5319,7 +5351,6 @@ function buildParams(
 	const compactionRequest = compactionSupported ? options?.anthropicCompaction : undefined;
 	// Controls earlier requests recorded on their responses fix the declared
 	// tools, the top-level effort and every control message in between.
-	const records = controlRecords ?? collectAnthropicControlRecords(context.messages);
 	const toolPlan = planAnthropicToolControls(
 		context,
 		records,
@@ -5542,7 +5573,7 @@ function buildParams(
 	const requestControls: AnthropicRequestControls | undefined =
 		toolPlan.record || effortPlan.record
 			? {
-					messageIndex: context.messages.length,
+					messageIndex: nextIndex,
 					...(toolPlan.record && { tools: toolPlan.record }),
 					...(effortPlan.record && { effort: effortPlan.record }),
 				}

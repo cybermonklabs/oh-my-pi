@@ -4,10 +4,13 @@
  * `ANTHROPIC_BASE_URL` and Foundry mode. With a variable set, a path sends the
  * request it sends today when the provider file names the variable's URL as
  * `baseUrl`, and nothing reaches the vendor's host. Every row injects `fetch`,
- * except the `ca` rows: they call a path with no `fetch` of its own, with
+ * except the CA rows: they call a path with no `fetch` of its own, with
  * `NODE_EXTRA_CA_CERTS` naming a test CA, and spy on the global `fetch` to read
- * that each request carries the CA in `init.tls.ca`, as chat's requests do.
- * Only the O2 rows open a socket, a Responses WebSocket to a local fixture.
+ * `init.tls.ca`. A request a variable redirects carries the CA, as chat's
+ * requests do (`ca`); the same request to the vendor's own address (`ca-unset`),
+ * and a request of another provider on a shared path (the `X` rows), carry no
+ * CA of this change. Only the O2 rows open a socket, a Responses WebSocket to a
+ * local fixture.
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
@@ -71,8 +74,9 @@ const ANTHROPIC_FILE_URL = "http://127.0.0.1:41003";
 const FOUNDRY_URL = "http://127.0.0.1:41004";
 const OPENAI_VENDOR_URL = "https://api.openai.com/v1";
 const ANTHROPIC_VENDOR_URL = "https://api.anthropic.com";
-const TEST_CERT = "test-client-certificate";
-const TEST_KEY = "test-client-key";
+/** Inline PEM text: the reader takes a value with a PEM header as it is, and reads any other value as a file. */
+const TEST_CERT = "-----BEGIN CERTIFICATE-----\nVEVTVENFUlQ=\n-----END CERTIFICATE-----";
+const TEST_KEY = "-----BEGIN CERTIFICATE-----\nVEVTVEtFWQ==\n-----END CERTIFICATE-----";
 const TEST_CA = "-----BEGIN CERTIFICATE-----\nVEVTVENB\n-----END CERTIFICATE-----\n";
 const OPENAI_KEY = "sk-test-openai-key";
 const ANTHROPIC_KEY = "sk-ant-api03-test-key";
@@ -568,7 +572,8 @@ type State =
 	| "foundry-unset"
 	| "foundry-no-url"
 	| "foundry-file-other"
-	| "ca";
+	| "ca"
+	| "ca-unset";
 
 const ADDRESS_STATES: readonly State[] = ["set", "unset", "file-other", "file-vendor"];
 const FOUNDRY_STATES: readonly State[] = ["foundry-set", "foundry-unset"];
@@ -708,25 +713,19 @@ async function checkState(pathCase: PathCase, state: State): Promise<void> {
 			}).toEqual({ vendorRequests: [], requests: pathCase.route(ANTHROPIC_VARIABLE_URL) });
 			return;
 		}
-		case "ca": {
-			using dir = TempDir.createSync("@vendor-base-url-ca-");
-			const caPath = dir.join("test-ca.pem");
-			await Bun.write(caPath, TEST_CA);
-			const { sent, fetch } = recorder(pathCase.respond);
-			const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(fetch as typeof globalThis.fetch);
-			try {
-				await withEnv(exactly({ ...variableSet, NODE_EXTRA_CA_CERTS: caPath }), async () => {
-					await pathCase.send(undefined, NO_FETCH);
-				});
-			} finally {
-				fetchSpy.mockRestore();
-			}
-			const expected = pathCase.route(vendor.variableUrl);
-			expect({
-				vendorRequests: vendorRequests(sent),
-				requests: lines(sent),
-				testCa: sent.map(request => Array.isArray(request.ca) && request.ca.includes(TEST_CA)),
-			}).toEqual({ vendorRequests: [], requests: expected, testCa: expected.map(() => true) });
+		case "ca":
+		case "ca-unset": {
+			// `ca`: the variable sends the request away, so it trusts the CA. `ca-unset`: the request goes to the
+			// vendor's own address, which keeps the fetch it has without this change: no CA of `NODE_EXTRA_CA_CERTS`.
+			const redirected = state === "ca";
+			const sent = await captureWithCa(pathCase.respond, redirected ? variableSet : {}, () =>
+				pathCase.send(undefined, NO_FETCH),
+			);
+			const expected = pathCase.route(redirected ? vendor.variableUrl : vendor.vendorUrl);
+			expect({ requests: lines(sent), testCa: sent.map(carriesTestCa) }).toEqual({
+				requests: expected,
+				testCa: expected.map(() => redirected),
+			});
 			return;
 		}
 	}
@@ -784,7 +783,7 @@ const PATHS: readonly PathCase[] = [
 		id: "O5",
 		name: "web search",
 		vendor: "openai",
-		states: [...ADDRESS_STATES, "ca"],
+		states: [...ADDRESS_STATES, "ca", "ca-unset"],
 		respond: () =>
 			Response.json({
 				id: "resp-search-1",
@@ -829,7 +828,7 @@ const PATHS: readonly PathCase[] = [
 		id: "O6",
 		name: "remote compaction v1",
 		vendor: "openai",
-		states: [...ADDRESS_STATES, "ca"],
+		states: [...ADDRESS_STATES, "ca", "ca-unset"],
 		respond: (url, method) =>
 			method === "POST" && url.pathname.endsWith("/responses/compact")
 				? Response.json({ output: [{ type: "compaction", encrypted_content: "enc-v1" }] })
@@ -845,7 +844,7 @@ const PATHS: readonly PathCase[] = [
 		id: "O7",
 		name: "remote compaction v2",
 		vendor: "openai",
-		states: [...ADDRESS_STATES, "ca"],
+		states: [...ADDRESS_STATES, "ca", "ca-unset"],
 		respond: (url, method) =>
 			method === "POST" && url.pathname.endsWith("/responses")
 				? sse(
@@ -879,7 +878,7 @@ const PATHS: readonly PathCase[] = [
 		id: "O8",
 		name: "hosted image generation",
 		vendor: "openai",
-		states: [...ADDRESS_STATES, "ca"],
+		states: [...ADDRESS_STATES, "ca", "ca-unset"],
 		respond: hostedImageResponder,
 		send: async (address, fetch) => {
 			await generateImage(
@@ -895,7 +894,7 @@ const PATHS: readonly PathCase[] = [
 		id: "O8t",
 		name: "hosted image generation through the image tool",
 		vendor: "openai",
-		states: ["ca"],
+		states: ["ca", "ca-unset"],
 		respond: hostedImageResponder,
 		send: async (address, fetch) => {
 			using dir = TempDir.createSync("@vendor-base-url-image-tool-");
@@ -935,7 +934,7 @@ const PATHS: readonly PathCase[] = [
 		id: "O9",
 		name: "embeddings",
 		vendor: "openai",
-		states: [...ADDRESS_STATES, "empty", "ca"],
+		states: [...ADDRESS_STATES, "empty", "ca", "ca-unset"],
 		respond: () =>
 			Response.json({
 				object: "list",
@@ -957,7 +956,7 @@ const PATHS: readonly PathCase[] = [
 		id: "O10",
 		name: "transcription",
 		vendor: "openai",
-		states: [...ADDRESS_STATES, "ca"],
+		states: [...ADDRESS_STATES, "ca", "ca-unset"],
 		respond: () => Response.json({ text: "hello" }),
 		send: async (address, fetch) => {
 			await transcribeAudio(
@@ -987,7 +986,7 @@ const PATHS: readonly PathCase[] = [
 		id: "O12",
 		name: "decisions judge",
 		vendor: "openai",
-		states: [...ADDRESS_STATES, "ca"],
+		states: [...ADDRESS_STATES, "ca", "ca-unset"],
 		respond: () =>
 			Response.json({
 				model: "gpt-6-luna",
@@ -1112,7 +1111,7 @@ const PATHS: readonly PathCase[] = [
 		id: "A3",
 		name: "anthropic web search",
 		vendor: "anthropic",
-		states: [...ADDRESS_STATES, ...FOUNDRY_STATES, "ca"],
+		states: [...ADDRESS_STATES, ...FOUNDRY_STATES, "ca", "ca-unset"],
 		respond: () =>
 			Response.json({
 				id: "msg_search_1",
@@ -1385,6 +1384,134 @@ async function chatReturnsToVendorAfterUnset(): Promise<void> {
 	});
 }
 
+/** The requests `send` makes while `NODE_EXTRA_CA_CERTS` names a test CA, through a spy on the global `fetch`. */
+async function captureWithCa(
+	respond: Responder,
+	variables: Variables,
+	send: () => Promise<unknown>,
+): Promise<readonly SentRequest[]> {
+	using dir = TempDir.createSync("@vendor-base-url-ca-");
+	const caPath = dir.join("test-ca.pem");
+	await Bun.write(caPath, TEST_CA);
+	const { sent, fetch } = recorder(respond);
+	const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(fetch as typeof globalThis.fetch);
+	try {
+		await withEnv(exactly({ ...variables, NODE_EXTRA_CA_CERTS: caPath }), async () => {
+			await send();
+		});
+	} finally {
+		fetchSpy.mockRestore();
+	}
+	return sent;
+}
+
+const carriesTestCa = (request: SentRequest): boolean => Array.isArray(request.ca) && request.ca.includes(TEST_CA);
+
+/**
+ * A model of another provider on a path `openai` shares. With both variables set and the test CA named, its
+ * requests go to its own address and carry no CA of `NODE_EXTRA_CA_CERTS`: its fetch is the one it has without
+ * this change.
+ */
+interface OtherProviderCase {
+	readonly name: string;
+	readonly respond: Responder;
+	send(): Promise<unknown>;
+	readonly route: readonly string[];
+}
+
+const AZURE_URL = "https://example-resource.openai.azure.com/openai/v1";
+const OTHER_EMBEDDINGS_URL = "https://api.fireworks.ai/inference/v1";
+const CODEX_TEST_URL = "https://openai-codex.example/v1";
+const OTHER_PROVIDER_KEY = "test-other-provider-key";
+
+function codexModel(id: string, kind: "chat" | "image"): Model<Api> {
+	return buildModel({
+		id,
+		name: `openai-codex/${id}`,
+		api: "openai-codex-responses",
+		provider: "openai-codex",
+		baseUrl: CODEX_TEST_URL,
+		kind,
+		reasoning: false,
+		input: kind === "image" ? ["text", "image"] : ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 8_192,
+	});
+}
+
+const OTHER_PROVIDER_CASES: readonly OtherProviderCase[] = [
+	{
+		name: "X1 Azure remote compaction",
+		respond: (url, method) =>
+			method === "POST" && url.pathname.endsWith("/responses/compact")
+				? Response.json({ output: [{ type: "compaction", encrypted_content: "enc-azure" }] })
+				: notFound(),
+		send: () =>
+			compact(
+				compactionPreparation(false),
+				buildModel({
+					id: "gpt-5",
+					name: "GPT-5 Azure",
+					api: "azure-openai-responses",
+					provider: "azure-openai",
+					baseUrl: AZURE_URL,
+					reasoning: true,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 400_000,
+					maxTokens: 128_000,
+					remoteCompaction: { enabled: true, api: "azure-openai-responses" },
+				}),
+				"azure-key",
+				undefined,
+				undefined,
+				{ fetch: NO_FETCH },
+			),
+		route: [`POST ${AZURE_URL}/responses/compact?api-version=v1`],
+	},
+	{
+		name: "X2 embeddings of a non-openai model",
+		respond: () =>
+			Response.json({
+				object: "list",
+				data: [{ object: "embedding", index: 0, embedding: [0.125, -0.25] }],
+				model: "text-embedding-3-small",
+				usage: { prompt_tokens: 1, total_tokens: 1 },
+			}),
+		send: () =>
+			embed(
+				catalogModel("openai", "text-embedding-3-small", OTHER_EMBEDDINGS_URL, { provider: "fireworks" }),
+				{ input: "hello", encodingFormat: "float" },
+				{ apiKey: OTHER_PROVIDER_KEY },
+			),
+		route: [`POST ${OTHER_EMBEDDINGS_URL}/embeddings`],
+	},
+	{
+		name: "X3 hosted openai-codex image",
+		respond: () =>
+			sse([
+				{ type: "response.output_item.done", item: { type: "image_generation_call", result: "iVBORw0KGgo=" } },
+				{ type: "response.completed", response: { output: [], usage: { input_tokens: 1, output_tokens: 1 } } },
+			]),
+		send: () =>
+			generateImage(
+				codexModel("gpt-image-2", "image"),
+				{ prompt: "a red square" },
+				{ apiKey: OTHER_PROVIDER_KEY, carrier: codexModel("gpt-5.5", "chat") },
+			),
+		route: [`POST ${CODEX_TEST_URL}/codex/responses`],
+	},
+];
+
+async function otherProviderKeepsItsFetch(otherCase: OtherProviderCase): Promise<void> {
+	const sent = await captureWithCa(otherCase.respond, BOTH_VARIABLES, () => otherCase.send());
+	expect({ requests: lines(sent), testCa: sent.map(carriesTestCa) }).toEqual({
+		requests: [...otherCase.route],
+		testCa: otherCase.route.map(() => false),
+	});
+}
+
 const ROWS: Array<[string, () => Promise<void>]> = [
 	...PATHS.flatMap(pathCase =>
 		pathCase.states.map((state): [string, () => Promise<void>] => [
@@ -1397,6 +1524,10 @@ const ROWS: Array<[string, () => Promise<void>]> = [
 	["O16 generic fallback: set", () => genericFallback("set")],
 	["O16 generic fallback: unset", () => genericFallback("unset")],
 	["C1 cache: discovery with the variable set writes the built-in address", discoveryWritesBuiltInAddress],
+	...OTHER_PROVIDER_CASES.map((otherCase): [string, () => Promise<void>] => [
+		`${otherCase.name}: keeps its fetch, no test CA`,
+		() => otherProviderKeepsItsFetch(otherCase),
+	]),
 	["C2 cache: after the variable is deleted, chat goes to the vendor again", chatReturnsToVendorAfterUnset],
 ];
 
