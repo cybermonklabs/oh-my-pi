@@ -166,6 +166,8 @@ export class TanCommandController {
 		const sessionDir = parentFile.slice(0, -6);
 		const settings = createSubagentSettings(this.ctx.settings);
 		const enableLsp = cfgTaskEnableLsp.get(this.ctx.settings) !== false;
+		// Keep the clone's existing spawn policy explicit so a cold revive doesn't take the old-record fallback.
+		const spawns = "*";
 		const agentRegistry = AgentRegistry.global();
 		const cloneId = `Tan-${Snowflake.next()}`;
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
@@ -235,6 +237,7 @@ export class TanCommandController {
 								taskPromptCacheKey,
 								modelRegistry,
 								authStorage: modelRegistry.authStorage,
+								spawns,
 								settings,
 								hasUI: false,
 								enableMCP: false,
@@ -270,6 +273,7 @@ export class TanCommandController {
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
 							mountedTools: clone.getMountedXdevToolNames(),
+							spawns,
 						});
 						const abortClone = () => {
 							void clone?.abort();

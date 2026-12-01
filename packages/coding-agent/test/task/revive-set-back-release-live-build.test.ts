@@ -38,6 +38,7 @@ import {
 } from "../helpers/anthropic-gateway";
 import { localSession } from "../helpers/local-session";
 import { restoreEnvValue } from "../helpers/settings-test-state";
+import { editSessionRecords } from "./revive-harness";
 
 const MINUTE_MS = 60_000;
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
@@ -131,7 +132,10 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 	 * held change is due; then `/tan`, the clone parking when done, and the clone's cold revive a minute later. Gives
 	 * the requests and the clone's parked `session_init`.
 	 */
-	async function parkAndRevive(released: boolean, withStartTool = false) {
+	async function parkAndRevive(
+		released: boolean,
+		{ withStartTool = false, omitSpawns = false }: { withStartTool?: boolean; omitSpawns?: boolean } = {},
+	) {
 		const cwd = path.join(root, "home", "work");
 		const agentDir = path.join(root, "home", ".omp", "agent");
 		const overlay = path.join(root, "overlay.yml");
@@ -271,6 +275,15 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 		} as unknown as AgentSession;
 		const ref = AgentRegistry.global().get(cloneId);
 		if (!ref?.sessionFile) throw new Error(`${cloneId} is not registered with its session file`);
+		if (omitSpawns) {
+			// Emulate a transcript written before /tan recorded its spawn policy.
+			const edited = await editSessionRecords(ref.sessionFile, record => {
+				if (record.type !== "session_init" || !Object.hasOwn(record, "spawns")) return false;
+				delete record.spawns;
+				return true;
+			});
+			expect(edited).toBeGreaterThan(0);
+		}
 		const parked = (await SessionManager.peekSessionInit(ref.sessionFile))?.init;
 		const reviver = await createPersistedSubagentReviverFactory({
 			session: owner,
@@ -309,7 +322,9 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 	}
 
 	it("declares the stored eval tools in the /tan controller's first request while the parent holds its base", async () => {
-		const { opening, stored, parentRequest, cloneRequest, cloneRestoresParent } = await parkAndRevive(false, true);
+		const { opening, stored, parentRequest, cloneRequest, cloneRestoresParent } = await parkAndRevive(false, {
+			withStartTool: true,
+		});
 		expect(cloneRestoresParent).toBe(true);
 		expect(storedEval(opening).description).toContain(`\`${START_TOOL}\``);
 		expect(withoutCacheControl(parentRequest.system)).toBe(stored);
@@ -319,18 +334,34 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 	}, 60_000);
 
 	it("declares the parked eval tools in the first cold-revive request", async () => {
-		const { opening, stored, cloneRequest, woken, parked } = await parkAndRevive(false, true);
+		const { opening, stored, cloneRequest, woken, parked } = await parkAndRevive(false, { withStartTool: true });
+		expect(parked?.spawns).toBe("*");
 		expect(parked?.tools).toContain(START_TOOL);
 		const inventory = evalToolInventory(opening);
 		expect(inventory).toContain(`\`${START_TOOL}\``);
 		expect(withoutCacheControl(woken.system)).toBe(stored);
-		// Cold revival restores the roster, not the clone's permission to spawn its own subagents.
-		expect(storedEval(cloneRequest).description).toContain("Subagents have separate kernels.");
-		expect(storedEval(woken).description).not.toContain("Subagents have separate kernels.");
+		expect(storedEval(woken).description).toContain("Subagents have separate kernels.");
 		expect(evalToolInventory(woken)).toBe(evalToolInventory(cloneRequest));
 		expect(evalToolInventory(woken)).toBe(inventory);
 		expect(storedEval(woken).input_schema).toEqual(storedEval(cloneRequest).input_schema);
 		expect(instructionSectionNotices(woken)).toEqual(instructionSectionNotices(cloneRequest));
+	}, 60_000);
+
+	it("a cold-revived clone's eval description and first request's tools equal the parked clone's", async () => {
+		const { cloneRequest, woken, parked } = await parkAndRevive(false, { withStartTool: true });
+		const cloneEval = storedEval(cloneRequest).description;
+		expect(cloneEval).toContain("Subagents have separate kernels.");
+		expect(storedEval(woken).description).toBe(cloneEval);
+		expect(withoutCacheControl(woken.tools)).toBe(withoutCacheControl(cloneRequest.tools));
+		expect(parked?.spawns).toBe("*");
+	}, 60_000);
+
+	it("does not advertise spawning on a cold revive of a clone whose record has no spawns field", async () => {
+		const { cloneRequest, woken, parked } = await parkAndRevive(false, { withStartTool: true, omitSpawns: true });
+		expect(parked?.spawns).toBeUndefined();
+		expect(storedEval(cloneRequest).description).toContain("Subagents have separate kernels.");
+		expect(storedEval(woken).description).not.toContain("Subagents have separate kernels.");
+		expect(evalToolInventory(woken)).toBe(evalToolInventory(cloneRequest));
 	}, 60_000);
 
 	for (const released of [false, true]) {

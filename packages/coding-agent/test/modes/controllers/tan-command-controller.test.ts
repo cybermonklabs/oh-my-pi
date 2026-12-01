@@ -595,6 +595,7 @@ describe("TanCommandController", () => {
 			task: "park me",
 			tools: ["read", "bash"],
 			mountedTools: [],
+			spawns: "*",
 		});
 		// Parked (not unregistered) before dispose, then the disposed session is nulled
 		// out — the hub keeps the ref and reads its transcript from the session file.
