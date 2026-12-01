@@ -433,7 +433,7 @@ impl SwapTree {
 
 	/// Replaces `sub` with `outside/` itself, a real directory renamed into
 	/// its place (no symlink), in the first Linux checked directory open of an
-	/// entry named `name`, between that open's first look and the open.
+	/// entry named `name`, just before the open.
 	#[cfg(target_os = "linux")]
 	pub fn replace_dir_before_checked_open(&self, name: &str) {
 		let (sub, outside, parked) =
