@@ -24,6 +24,7 @@
 
 ### Added
 
+- Append-only Responses sessions keep their first tool declarations and reasoning across restarts until compaction. New tools are appended to the request history, and calls to removed tools return an error.
 - A `tool_call` handler can return `deadlineMs` to bound the tool's execution time; the smallest of several applies, and the approval prompt does not count. At the deadline the call's signal aborts, OMP stops waiting for the tool even if the tool ignores the signal, and the call ends with one error result; for a model-issued call the session then asks the model again. Calls the agent loop does not dispatch (nested `xd://` device calls, Cursor exec-channel calls) are bounded by the tool wrapper
 - `omp usage --json` now gives each account's `identityKey` (masked by `--redact`) ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
 - Sessions can now be stored in PostgreSQL, MySQL, or SQLite instead of JSONL files: set `session.storage: sql` and point `session.sql.dsnFile` at a file holding the connection string (or set `OMP_SESSION_STORAGE=sql` and `OMP_SESSION_SQL_DSN_FILE`); `--resume`, `--continue`, the session picker, and listing follow the same store, and joining a collab session needs file storage. ([#13416](https://github.com/can1357/oh-my-pi/pull/13416) by [@sjawhar](https://github.com/sjawhar))

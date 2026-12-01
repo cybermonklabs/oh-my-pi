@@ -380,6 +380,22 @@ The session compares the current build with the recorded blocks and all later ch
 the text in the form the session store keeps. Compaction ends this record and the next request sends the current
 prompt as its leading items. Other models continue to use the restore and hold rules in the table.
 
+An `openai-responses-prefix` custom entry records the first accepted `tools`, `reasoning` and `text.format`
+for an append-only Responses model. Its `modelKey` identifies the model and endpoint. Its `epoch` is empty
+until the first compaction or reset, and then holds the id of that entry. The record includes the tool names
+and which declared tools are no longer available. A strict-schema fallback replaces the recorded `tools` with
+the same declarations without `strict`.
+
+A hidden `additional-tools` custom message records new declarations at their position in the conversation.
+Its details hold the `modelKey`, `epoch` and `tools`. The session first sends a newly added tool in an
+`additional_tools` item. It keeps that item in place even when the tool is removed.
+
+The prefix record also stores the effective effort and each `configuration_update` item's position and effort.
+The session replays these items on restart, but does not send them to the compaction endpoint.
+Thinking Off selects the model's lowest supported effort. A model without `configuration_update` support
+uses the first request's effort until compaction. After compaction, or if no record exists, the session records
+new defaults from the current request.
+
 On resume, a valid latest `session_exit` after a non-terminal conversation tail causes `AgentSession`/SDK initialization to append a synthetic assistant message with `stopReason: "aborted"` and rebuild the display/agent context. A normal exit only triggers that transition when it recorded pending tool calls; abnormal exit kinds can trigger it without that list. This prevents the restored transcript from presenting an interrupted turn as still live.
 
 A tool result named by a `tool_result_prune` record keeps its original content in the file until a later full rewrite writes the blanked content inline (the record stays; replaying it again changes nothing). Readers that tail the file by byte offset — the Agent Hub transcript viewer, the collab agent drawer, and RPC subagent streaming — cannot apply a record to a line they already emitted and show the original content.

@@ -478,6 +478,8 @@ export const ADDITIONAL_TOOLS_MESSAGE_TYPE = "additional-tools";
 
 /** Persisted `additional-tools` custom message details. `tools` holds declarations in append order. */
 export interface AdditionalToolsDetails {
+	modelKey?: string;
+	epoch?: string;
 	tools: Tool[];
 }
 

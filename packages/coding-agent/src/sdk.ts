@@ -5474,6 +5474,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				mainRequestImagePlaceholder = convertedImagePlaceholder;
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
+					openAIResponsesPrefix: session.openAIResponsesPrefix(streamModel, context),
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 					onPayload: (payload, payloadModel, signal) => {
 						session.markPromptCacheDispatched(context);
@@ -5518,7 +5519,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Recovery only fires on turns without tool calls and appends a new one,
 			// so streamed calls (and their speculation sessions) are never rewritten.
 			transformAssistantMessagePreservesToolCalls: true,
-			resolveFallbackTool: resolveDeviceTool,
+			resolveFallbackTool: (name, advertised) => {
+				const refusal = session?.withdrawnResponsesToolRefusal(name);
+				return refusal === undefined ? resolveDeviceTool(name, advertised) : createHeldToolStandIn(name, refusal);
+			},
 			suggestFallbackToolNames: suggestDeviceToolNames,
 			intentTracing: cfgToolsIntentTracing.get(settings),
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,

@@ -91,6 +91,7 @@ import { AuthBrokerRemovalNotRecordedError } from "@oh-my-pi/pi-ai/auth-broker/r
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { sendsConfigurationUpdates } from "@oh-my-pi/pi-ai/providers/openai-configuration-update";
+import type { OpenAIResponsesPrefixStore } from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
 import { filterAppendOnlyMessages, isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { onProviderFallback } from "@oh-my-pi/pi-ai/providers/provider-fallbacks";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -366,6 +367,7 @@ import type {
 	SteerOptions,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
+import { AppendOnlyResponses } from "./append-only-responses";
 import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice } from "./attachment-source-notice";
@@ -1397,6 +1399,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #models: ModelControls;
 	readonly #tools: SessionTools;
+	readonly #appendOnlyResponses: AppendOnlyResponses;
 	readonly #prewalk: PrewalkCoordinator;
 
 	readonly #providerBoundary: SessionProviderBoundary;
@@ -3777,6 +3780,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			deliverRuleWarning: (content, ruleNames) => this.#deliverRuleWarning(content, ruleNames),
 			sessionGeneration: () => this.#sessionGeneration,
 		};
+		this.#appendOnlyResponses = new AppendOnlyResponses(
+			this.sessionManager,
+			() => this.#tools.appendOnlyPrompt.epoch,
+			(model, tools) => this.agent.normalizeNativeTools(model, tools),
+		);
 		this.#ttsr = new TtsrCoordinator(ttsrHost, config.ttsrManager);
 		this.#extensionRunner?.setToolCallPreflight?.({
 			before: (toolCallId, tool, args) => this.#ttsr.beforeBridgedToolCall(toolCallId, tool, args),
@@ -7802,6 +7810,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (isAppendOnlyModel(model)) this.#tools.appendOnlyPrompt.record(model, context.systemPrompt ?? []);
 	}
 
+	openAIResponsesPrefix(model: Model, context: Context): OpenAIResponsesPrefixStore | undefined {
+		return isAppendOnlyModel(model) ? this.#appendOnlyResponses.store(model, context) : undefined;
+	}
+
+	withdrawnResponsesToolRefusal(name: string): string | undefined {
+		const model = this.model;
+		return model && isAppendOnlyModel(model) ? this.#appendOnlyResponses.refusal(model, name) : undefined;
+	}
+
 	/**
 	 * What the next request would send differently from the one armed with
 	 * `arm` and `armMessages`; undefined while it would read the same prefix.
@@ -9758,6 +9775,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const { appendOnlyPrompt } = this.#tools;
 			const change = appendOnlyPrompt.change(model, context.systemPrompt, context.messages);
 			if (change) missing.push(change);
+			const addition = this.#appendOnlyResponses.addition(model, context.tools ?? [], context.messages);
+			if (addition) missing.push(addition);
 			context.systemPrompt = appendOnlyPrompt.leading(model) ?? context.systemPrompt;
 		}
 		return missing;
@@ -10112,7 +10131,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * ({@link SessionTools.withoutReleasedSectionNotices}).
 	 */
 	withoutReleasedSectionNotices(messages: AgentMessage[]): AgentMessage[] {
-		return this.#tools.withoutReleasedSectionNotices(messages);
+		const filtered = this.#tools.withoutReleasedSectionNotices(messages);
+		const model = this.model;
+		return model && isAppendOnlyModel(model) ? this.#appendOnlyResponses.filter(filtered, model) : filtered;
 	}
 
 	/** Apply session-level stream hooks to a direct side request. */
@@ -11981,6 +12002,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const hiddenNotices = [
 				this.model && isAppendOnlyModel(this.model)
 					? this.#tools.appendOnlyPrompt.change(this.model, this.agent.state.systemPrompt, this.messages)
+					: undefined,
+				this.model && isAppendOnlyModel(this.model)
+					? this.#appendOnlyResponses.addition(this.model, this.agent.state.tools, this.messages)
 					: undefined,
 				this.#tools.takeXdevMountNotice(previewXdevMountNotice),
 				this.#tools.takeToolRosterNotice(),

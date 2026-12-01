@@ -1442,7 +1442,7 @@ export function isCompiledGrammarTooLargeStrictError(
 interface StrictToolsRetryContext {
 	model: OpenAIModelIdentity;
 	strictToolsApplied: boolean;
-	tools: Tool[] | undefined;
+	tools: { readonly length: number } | undefined;
 }
 
 /**

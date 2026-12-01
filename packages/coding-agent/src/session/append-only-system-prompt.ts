@@ -113,6 +113,10 @@ export class AppendOnlySystemPrompt {
 		return scan;
 	}
 
+	get epoch(): string {
+		return this.#readBranch().epoch;
+	}
+
 	leading(model: Model): string[] | undefined {
 		return this.#readBranch().leading.get(promptCacheModelKey(model, undefined));
 	}

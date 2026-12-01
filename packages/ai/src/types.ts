@@ -4,6 +4,7 @@ export * from "@oh-my-pi/pi-catalog/types";
 import type { Type } from "@oh-my-pi/omptype";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
+import type { OpenAIResponsesPrefixStore } from "./providers/openai-responses-prefix";
 import type {
 	DeleteArgs,
 	DeleteResult,
@@ -931,6 +932,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 */
 	apiKey?: ApiKey;
 	reasoning?: Effort;
+	/** Session record for the main request on an append-only Responses model. */
+	openAIResponsesPrefix?: OpenAIResponsesPrefixStore;
 	/**
 	 * Force-disable reasoning for the request even when the model supports it.
 	 * Takes precedence over `reasoning`. Useful for fast utility calls
