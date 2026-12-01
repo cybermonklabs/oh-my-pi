@@ -244,86 +244,65 @@ pub(super) fn open_beneath(
 /// `O_DIRECTORY | O_NOFOLLOW` alone does not refuse a symlink to a directory
 /// everywhere this runs: gVisor, which has no `openat2`, opened the link's
 /// target with those flags until gvisor/gvisor#14786 (fixed on 2026-11-09,
-/// commit `f667de8e3274`), and a sandbox on an older release still does. So
-/// the open is checked against looks at the entry (`fstatat` without
-/// following):
+/// commit `f667de8e3274`), and a sandbox on an older release still does. So a
+/// look at the name after the open (`fstatat` without following) decides: the
+/// descriptor is accepted only when the name then holds a directory, not a
+/// symlink, with the descriptor's `st_dev` and `st_ino` (`fstat`); anything
+/// else is refused (`ELOOP`). `O_DIRECTORY` makes the open itself refuse
+/// anything that is not a directory (`ENOTDIR`) before opening it, on Linux
+/// and in gVisor, so no FIFO or device is opened.
 ///
-/// 1. Before the open, the first look must see a directory: a symlink is
-///    refused (`ELOOP`), and anything else (`ENOTDIR`), so no FIFO or device is
-///    opened.
-/// 2. After it, a descriptor whose `fstat` names the first look's `st_dev` and
-///    `st_ino` is accepted: the directory looked at was opened.
-/// 3. Otherwise a second look decides. The descriptor is accepted only when the
-///    name now holds a directory (no symlink) with the descriptor's `st_dev`
-///    and `st_ino`, on another `st_dev` than the first look's, which is what an
-///    automount point shows: the first look stays on the point (`fstatat` never
-///    triggers a mount), the open mounts it and opens the mounted directory,
-///    and the second look reaches that directory. Anything else is refused
-///    (`ELOOP`).
+/// The descriptor is held while the look runs, so its inode stays allocated
+/// and no other inode of its filesystem has its number then: a match means the
+/// directory opened is the one standing at the name. Swap by swap:
 ///
-/// Why no swap gets past step 3: accepting needs the second look, which
-/// follows no symlink, to find at the name the very directory the descriptor
-/// names, so the descriptor is always of a directory that stood at the name
-/// itself.
+/// - A symlink at the name when the look runs is refused, wherever it leads and
+///   whatever inode number its target took (a directory removed and a new one
+///   made outside the root with its number, the name then linked to it).
+/// - A symlink the open followed, then replaced by a real directory, is
+///   refused: the descriptor names the link's target, another inode. The target
+///   itself moved to the name (a rename, so on its own filesystem) is accepted,
+///   as the next case.
+/// - A real directory renamed into place is accepted: it stands at the name, so
+///   nothing opens through a symlink, and whoever can rename a directory into
+///   the tree can put it there before the walk.
+/// - A mount at the name (an automount point the open mounts, a tmpfs or bind
+///   mount made before the open) is accepted: the mount's root stands at the
+///   name, and a walk enters a mount on every kernel.
 ///
-/// - A symlink at the name is seen as a symlink.
-/// - A symlink the open followed and that was swapped out since leaves its
-///   target at the name only if that directory was moved there. A rename moves
-///   a directory only within its filesystem, which is the first look's (a mount
-///   point cannot be renamed away), so the `st_dev` rule refuses it. Only a
-///   mount puts a directory of another filesystem there, and a mount takes
-///   privilege (`CAP_SYS_ADMIN`) and is entered by a walk that does not follow
-///   symlinks anyway: it is no symlink.
-/// - Another real directory renamed into place is refused by the same `st_dev`
-///   rule. That is how a test on a kernel that refuses the link itself stands
-///   in for gVisor.
-///
-/// The check costs a `fstatat` and a `fstat` per open, and the second look
-/// on a mismatch.
+/// That is what [`open_beneath`]'s `RESOLVE_NO_SYMLINKS` gives: no symlink
+/// followed, and a real directory or a mount at the name entered. The check
+/// costs a `fstat` and a `fstatat` per open.
 pub(super) fn open_dir_unlinked(s: &mut Scratch, dir: RawFd, name: &[u8]) -> io::Result<OwnedFd> {
-	let refused = || io::Error::from_raw_os_error(libc::ELOOP);
 	let cname = s.cstr(name)?;
-	let first = fstatat(dir, cname, libc::AT_SYMLINK_NOFOLLOW)?;
-	match first.st_mode & libc::S_IFMT {
-		libc::S_IFDIR => {},
-		libc::S_IFLNK => return Err(refused()),
-		_ => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
-	}
 	let flags = DIR_FLAGS | libc::O_NOFOLLOW;
 	#[cfg(test)]
-	let (first, flags) = checked_open_bent(name, first, flags);
+	let flags = checked_open_bent(name, flags);
 	let fd = openat(dir, cname, flags)?;
 	let opened = fstatat(fd.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH)?;
-	let names_fd = |st: &libc::stat| (st.st_dev, st.st_ino) == (opened.st_dev, opened.st_ino);
-	if names_fd(&first) {
-		return Ok(fd);
-	}
 	match fstatat(dir, cname, libc::AT_SYMLINK_NOFOLLOW) {
-		Ok(second)
-			if second.st_mode & libc::S_IFMT == libc::S_IFDIR
-				&& names_fd(&second)
-				&& second.st_dev != first.st_dev =>
+		Ok(at)
+			if at.st_mode & libc::S_IFMT == libc::S_IFDIR
+				&& (at.st_dev, at.st_ino) == (opened.st_dev, opened.st_ino) =>
 		{
 			Ok(fd)
 		},
-		_ => Err(refused()),
+		_ => Err(io::Error::from_raw_os_error(libc::ELOOP)),
 	}
 }
 
-/// [`open_dir_unlinked`]'s first look and open flags as a test bent them for
-/// `name` ([`crate::fs::seam::Bend`]), once the test's hook for the open has
-/// run.
+/// [`open_dir_unlinked`]'s open flags as a test bent them for `name`
+/// ([`crate::fs::seam::Bend`]), once the test's hook for the open has run.
 #[cfg(test)]
-fn checked_open_bent(name: &[u8], mut first: libc::stat, mut flags: c_int) -> (libc::stat, c_int) {
+fn checked_open_bent(name: &[u8], flags: c_int) -> c_int {
 	use crate::fs::seam::{Bend, Open, bent, fire};
-	if bent(name, Bend::FirstLookElsewhere) {
-		first.st_dev = first.st_dev.wrapping_add(1);
-	}
-	if bent(name, Bend::Follow) {
-		flags &= !libc::O_NOFOLLOW;
-	}
+	let follow = bent(name, Bend::Follow);
 	fire(name, Open::Checked);
-	(first, flags)
+	if follow {
+		flags & !libc::O_NOFOLLOW
+	} else {
+		flags
+	}
 }
 
 /// Reads every entry of `dir` into `out`.

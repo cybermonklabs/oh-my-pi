@@ -930,10 +930,10 @@ async fn list_with(
 
 /// Test seam between a listing and the calls that follow it: a test registers
 /// a closure for an entry name, and the first open (or, registered for it,
-/// stat, or the open after a Linux checked directory open's first look) of an
-/// entry by that name runs it just before the call, so the test can swap the
-/// entry exactly there, without a racing writer. A test can also bend a
-/// Linux checked directory open ([`Bend`]).
+/// stat, or Linux checked directory open) of an entry by that name runs it
+/// just before the call, so the test can swap the entry exactly there, without
+/// a racing writer. A test can also bend a Linux checked directory open
+/// ([`Bend`]).
 #[cfg(test)]
 pub(crate) mod seam {
 	use std::path::Path;
@@ -952,8 +952,8 @@ pub(crate) mod seam {
 		/// A stat by path or below the walk root; only [`before_stat`] hooks
 		/// run here.
 		Stat,
-		/// A Linux directory open of the component walk below a root, between
-		/// its first look and the open itself; only [`before_checked_open`]
+		/// A Linux directory open of the component walk below a root, which a
+		/// look at the name after it checks; only [`before_checked_open`]
 		/// hooks run here.
 		#[cfg_attr(
 			not(target_os = "linux"),
@@ -970,9 +970,6 @@ pub(crate) mod seam {
 		/// The open follows a symlink there, as gVisor's `O_DIRECTORY |
 		/// O_NOFOLLOW` open did before gvisor/gvisor#14786.
 		Follow,
-		/// The first look reports another `st_dev`, as the look at an
-		/// automount point does before the open mounts it.
-		FirstLookElsewhere,
 	}
 
 	/// Bends by entry name.
@@ -1031,7 +1028,7 @@ pub(crate) mod seam {
 	}
 
 	/// Runs `hook` in the first Linux checked directory open of an entry
-	/// named `name`, after its first look and just before the open itself.
+	/// named `name`, just before the open itself.
 	#[cfg_attr(
 		not(target_os = "linux"),
 		expect(dead_code, reason = "only the Linux check tests register these hooks")
