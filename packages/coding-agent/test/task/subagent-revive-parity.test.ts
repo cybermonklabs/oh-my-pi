@@ -116,6 +116,9 @@ const OPTION_COMPARES = {
 	taskDepth: "data",
 	parentTaskPrefix: "data",
 	parentAgentId: "data",
+	// Stored in the agent's registry record, which both revives read; a cold revive of a record that names none takes
+	// the live root's session id.
+	rootSessionId: "data",
 	agentId: "data",
 	agentDisplayName: "data",
 	agentName: "data",
