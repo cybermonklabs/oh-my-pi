@@ -825,6 +825,7 @@ describe("system prompt of a resumed session", () => {
 			opening = "first",
 			inputs = {},
 		}: { base?: string; opening?: string; inputs?: Partial<ProcessInputs> } = {},
+		startup?: (session: AgentSession) => Promise<void>,
 	) {
 		const builtUnder = `${base}personality: default\n`;
 		await Bun.write(overlay, builtUnder);
@@ -835,6 +836,7 @@ describe("system prompt of a resumed session", () => {
 			[],
 			undefined,
 			async (session, _sessionManager, settings) => {
+				await startup?.(session);
 				await session.prompt(opening);
 				await reloadOverlay({ session, settings, overlay }, `${base}personality: pragmatic\n`);
 				setClock(MINUTE_MS);
@@ -1504,6 +1506,61 @@ describe("system prompt of a resumed session", () => {
 		expect(notices[0]).toContain("Build with ninja.");
 	}, 30_000);
 
+	for (const available of [true, false]) {
+		const outcome = available ? "with its tool available again" : "with its tool still unavailable";
+		it(`R4: a restart after an earlier withdrawal ${outcome}`, async () => {
+			using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+			await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+			const live = await runProcess(
+				tempDir,
+				{ agentsMd: "Build with make.", appendSystemPrompt: ROLE },
+				[],
+				undefined,
+				async session => {
+					await registerExtensionTools(session);
+					await session.prompt("first");
+					await session.setActiveToolsByName(["read", "eval"]);
+					await session.prompt("after withdrawing bash");
+				},
+			);
+			const resumed = await runProcess(
+				tempDir,
+				{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+				["after the restart"],
+				live.sessionFile,
+				async session => {
+					await session.setActiveToolsByName(available ? ["read", "bash", "eval"] : ["read", "eval"]);
+				},
+			);
+			const [opening, withdrawn] = live.requests;
+			const [first] = resumed.requests;
+			if (!opening || !withdrawn || !first) throw new Error("Expected both processes' requests");
+			const removal = "No longer available: bash.";
+			const addition = "Now available: bash.";
+			expect(copiesIn(opening.messages, removal)).toBe(0);
+			expect(copiesIn(withdrawn.messages, removal)).toBe(1);
+			expect(evalDescription(withdrawn)).toContain("`bash`");
+			if (available) {
+				expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(withdrawn.tools));
+				expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(withdrawn.system));
+				expect(copiesIn(first.messages, removal)).toBe(1);
+				expect(copiesIn(first.messages.slice(withdrawn.messages.length), removal)).toBe(0);
+				expect(copiesIn(first.messages.slice(withdrawn.messages.length), addition)).toBe(1);
+				expect(firstPromptDifference(withdrawn, first)).toBeUndefined();
+				expect(instructionSectionNotices(first)).toEqual([expect.stringContaining("Build with ninja.")]);
+			} else {
+				expect(textOf(first.system)).toContain("Build with ninja.");
+				expect(first.tools?.map(tool => tool.name)).toEqual(["read", "eval"]);
+				expect(evalDescription(first)).toBeDefined();
+				expect(evalDescription(first)).not.toContain("`bash`");
+				// The inherited withdrawal is history; nothing in the new request tail needs to repeat or undo it.
+				const tail = first.messages.slice(withdrawn.messages.length);
+				expect(copiesIn(tail, removal)).toBe(0);
+				expect(copiesIn(tail, addition)).toBe(0);
+			}
+		}, 30_000);
+	}
+
 	/** An extension whose tool is on from the start, like {@link envoyExtension}: a second device under `xd://`. */
 	const envoySendExtension: ExtensionFactory = pi => {
 		pi.registerTool({
@@ -1642,6 +1699,59 @@ describe("system prompt of a resumed session", () => {
 		pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, HOOK_BLOCK] }));
 	};
 
+	const duplicatingExtension: ExtensionFactory = pi => {
+		pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, ...event.systemPrompt] }));
+	};
+
+	for (const duplicate of [false, true]) {
+		const shape = duplicate ? "under a hook that prepends an exact copy of the base" : "under an append-only hook";
+		it(`R4: a lapse rebuild after a set-back release ${shape}`, async () => {
+			using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+			await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+			const overlay = tempDir.join("overlay.yml");
+			const extensions = [duplicate ? duplicatingExtension : appendingExtension];
+			const live = await holdPersonalityThenSetBack(tempDir, overlay, { inputs: { extensions } }, startExtensions);
+			setClock(2 * MINUTE_MS);
+			const resumed = await runProcess(
+				tempDir,
+				{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, overlay, extensions },
+				[],
+				live.sessionFile,
+				async session => {
+					await startExtensions(session);
+					setClock(3 * MINUTE_MS);
+					await session.prompt("before the due time");
+					expect(session.withheldPromptBuild).toBeDefined();
+					setClock(6 * MINUTE_MS);
+					await session.prompt("the set-back release");
+					expect(session.withheldPromptBuild).toBeUndefined();
+					expect(session.livePromptBuild?.build.join("\n")).toContain("Build with ninja.");
+					setClock(2 * HOUR_MS);
+					await session.prompt("after the entry lapsed");
+					expect(session.livePromptBuild).toBeUndefined();
+					if (duplicate) await session.prompt("a new turn on the rebuilt base");
+				},
+			);
+			const [kept, released, lapsed, next] = resumed.requests;
+			if (!kept || !released || !lapsed) throw new Error("Expected the resumed process's requests");
+			expect(withoutCacheControl(released.system)).toBe(withoutCacheControl(live.requests.at(-1)?.system));
+			expect(instructionSectionNotices(kept)).toEqual([expect.stringContaining("Build with ninja.")]);
+			expect(instructionSectionNotices(released)).toEqual(instructionSectionNotices(kept));
+			if (duplicate) {
+				expect(copiesIn(released.system, "Build with make.")).toBe(2);
+				expect(withoutCacheControl(lapsed.system)).toBe(withoutCacheControl(released.system));
+				expect(copiesIn(next?.system, "Build with ninja.")).toBe(2);
+				expect(copiesIn(next?.system, "Build with make.")).toBe(0);
+			} else {
+				expect(textOf(lapsed.system)).toContain("Build with ninja.");
+				expect(textOf(lapsed.system)).not.toContain("Build with make.");
+				expect(copiesIn(lapsed.system, HOOK_BLOCK)).toBe(1);
+				expect(textOf(lapsed.system).trimEnd().endsWith(HOOK_BLOCK)).toBe(true);
+				expect(instructionSectionNotices(lapsed)).toEqual([]);
+			}
+		}, 30_000);
+	}
+
 	// Each run's preparation builds the extension's prompt on the base, the kept stored prompt after the resume. The
 	// compaction releases that prompt at the run's first request, after the preparation: the extension's prompt is
 	// rebased onto this process's own build, so the request carries the context file's current text and the hook's
@@ -1738,6 +1848,62 @@ describe("system prompt of a resumed session", () => {
 		expect(textOf(afterCompaction.system).trimEnd().endsWith(HOOK_BLOCK)).toBe(true);
 	}, 60_000);
 
+	// The device restart above under the extension that appends a block to every run's system prompt, in both
+	// processes, its first run a prompt's (a card's run goes out unprepared, without the hook): the request carries the
+	// stored prompt with the hook's block after it, so its catalog and `eval`'s description list the device as the
+	// transcript's last request did. The extension's prompt holds the restored base, so it tells the model what the
+	// stored prompt lists, and the request's mount notice tells the model the device is gone.
+	it("R4: a restart without a device the stored prompt lists, under an extension's appended block, tells the model the device is gone", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const statusDevice: ExtensionFactory = pi => {
+			pi.registerTool({
+				name: "fixture_status",
+				label: "Fixture status",
+				description: "Reports the fixture status.",
+				parameters: type({}),
+				async execute() {
+					return { content: [{ type: "text", text: "ready" }] };
+				},
+			});
+		};
+		const live = await runProcess(
+			tempDir,
+			{
+				agentsMd: "Build with make.",
+				appendSystemPrompt: ROLE,
+				extensions: [statusDevice, appendingExtension],
+			},
+			["first"],
+			undefined,
+			startExtensions,
+		);
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, extensions: [appendingExtension] },
+			["second"],
+			live.sessionFile,
+			startExtensions,
+		);
+
+		const lastBefore = live.requests.at(-1);
+		const [first] = resumed.requests;
+		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+		// Preconditions: the transcript's last request offered the device in the catalog and to cells, under the hook's
+		// block; the first resumed request keeps the stored prompt, the block and the tool definitions.
+		expect(textOf(lastBefore.system)).toContain("xd://fixture_status");
+		expect(copiesIn(lastBefore.system, HOOK_BLOCK)).toBe(1);
+		expect(evalDescription(lastBefore)).toContain("`fixture_status`");
+		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(lastBefore.system));
+		expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(lastBefore.tools));
+		const gone = mountNotices(first);
+		expect(gone).toHaveLength(1);
+		expect(gone[0]).toContain("Unmounted; writes fail:\n- xd://fixture_status");
+		const notices = instructionSectionNotices(first);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("Build with ninja.");
+	}, 30_000);
+
 	/** A skill whose `SKILL.md` is written under `dir`, named after its directory. */
 	async function writeSkill(dir: string, name: string, description: string): Promise<Skill> {
 		const baseDir = `${dir}/${name}`;
@@ -1789,5 +1955,46 @@ describe("system prompt of a resumed session", () => {
 		expect(notices[0]).toContain("<skills>");
 		expect(notices[0]).toContain("- legion-phases: Reports Legion phases.");
 		expect(notices[0]).toContain("- envoy-cards: Answers Envoy cards.");
+	}, 30_000);
+
+	it("R4: a discovered skill and a changed preamble repeated in the template keep the stored prompt", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const extensionSkills = tempDir.join("extension-skills");
+		const skill = await writeSkill(tempDir.join("skills"), "parser-review", "Reviews parser changes.");
+		const skillsExtension: ExtensionFactory = pi => {
+			pi.on("resources_discover", () => ({ skillPaths: [extensionSkills] }));
+		};
+		// This sentence stays in the template below </skills>; only its copy in the appended preamble changes.
+		const repeated = "Most FS/bash tools resolve these; path selectors: `read` docs.";
+		const changed = "Use the fixture reference for path selectors.";
+		const inputs = { extensions: [skillsExtension], skills: [skill] };
+		const live = await runProcess(
+			tempDir,
+			{ ...inputs, appendSystemPrompt: repeated },
+			["first"],
+			undefined,
+			startExtensions,
+		);
+		await writeSkill(extensionSkills, "fixture-check", "Checks the fixture.");
+		const resumed = await runProcess(
+			tempDir,
+			{ ...inputs, appendSystemPrompt: changed },
+			["second"],
+			live.sessionFile,
+			startExtensions,
+		);
+		const [stored] = live.requests;
+		const [first] = resumed.requests;
+		if (!stored || !first) throw new Error("Expected both processes' requests");
+		expect(copiesIn(stored.system, repeated)).toBe(2);
+		expect(textOf(stored.system)).toContain("- parser-review: Reviews parser changes.");
+		expect(textOf(stored.system)).not.toContain("fixture-check");
+		expect(firstPromptDifference(stored, first)).toBeUndefined();
+		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(stored.system));
+		expect(instructionSectionNotices(first)).toEqual([
+			expect.stringContaining("- fixture-check: Checks the fixture."),
+			expect.stringContaining(changed),
+		]);
 	}, 30_000);
 });

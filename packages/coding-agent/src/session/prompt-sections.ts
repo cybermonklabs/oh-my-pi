@@ -39,6 +39,13 @@ export interface PromptSection extends PromptSectionRef {
 	readonly text: string;
 }
 
+/** The section's half-open text span, in UTF-16 offsets into its original block. */
+export interface PromptSectionSpan extends PromptSection {
+	readonly blockIndex: number;
+	readonly start: number;
+	readonly end: number;
+}
+
 /** A section one build of a prompt adds, changes or removes from another ({@link changedSections}). */
 export interface PromptSectionChange extends PromptSectionRef {
 	readonly change: "added" | "changed" | "removed";
@@ -82,15 +89,38 @@ export function promptSectionKey(section: PromptSectionRef): string {
 class SectionList {
 	readonly sections: PromptSection[] = [];
 	readonly #counts = new Map<string, number>();
+	#blockIndex = 0;
+	#lineStarts: number[] = [];
 
-	add(kind: PromptSectionKind, name: string, lines: readonly string[]): void {
+	constructor(private readonly withSpans: boolean) {}
+
+	enterBlock(blockIndex: number, lines: readonly string[]): void {
+		if (!this.withSpans) return;
+		this.#blockIndex = blockIndex;
+		let start = 0;
+		this.#lineStarts = lines.map(line => {
+			const at = start;
+			start += line.length + 1;
+			return at;
+		});
+	}
+
+	add(kind: PromptSectionKind, name: string, lines: readonly string[], startLine: number, endLine: number): void {
 		// The blank lines around a section part it from its neighbours; they are not its text.
-		const text = lines.join("\n").trimEnd().replace(LEADING_BLANK_LINES, "");
+		const trimmedEnd = lines.slice(startLine, endLine).join("\n").trimEnd();
+		const text = trimmedEnd.replace(LEADING_BLANK_LINES, "");
 		if (text.length === 0) return;
 		const counted = `${kind}\u0000${name}`;
 		const ordinal = (this.#counts.get(counted) ?? 0) + 1;
 		this.#counts.set(counted, ordinal);
-		this.sections.push({ kind, name, ordinal, text });
+		const section: PromptSection = { kind, name, ordinal, text };
+		if (this.withSpans) {
+			const end = this.#lineStarts[startLine] + trimmedEnd.length;
+			const span: PromptSectionSpan = { ...section, blockIndex: this.#blockIndex, start: end - text.length, end };
+			this.sections.push(span);
+		} else {
+			this.sections.push(section);
+		}
 	}
 }
 
@@ -129,7 +159,7 @@ function addContextFiles(list: SectionList, lines: readonly string[], end: numbe
 	for (let index = open + 1; index <= close; index++) {
 		const match = index < close ? FILE_OPEN.exec(lines[index]) : null;
 		if (index < close && !match) continue;
-		if (path !== undefined) list.add("file", path, lines.slice(start, index));
+		if (path !== undefined) list.add("file", path, lines, start, index);
 		if (match) {
 			path = match[1];
 			start = index;
@@ -138,16 +168,16 @@ function addContextFiles(list: SectionList, lines: readonly string[], end: numbe
 }
 
 /**
- * Adds the sections of the appended text `lines`: the text before its first heading, then one per Markdown heading
- * outside a code fence, each up to the next such heading of any level, named by its heading path.
+ * Adds the sections of the appended text from `appendedStart`: the text before its first heading, then one per
+ * Markdown heading outside a code fence, each up to the next such heading of any level, named by its heading path.
  */
-function addAppendedText(list: SectionList, lines: readonly string[]): void {
+function addAppendedText(list: SectionList, lines: readonly string[], appendedStart: number): void {
 	const path: Array<{ level: number; title: string }> = [];
 	let fence: { marker: string; length: number } | undefined;
 	let kind: PromptSectionKind = "preamble";
 	let name = "";
-	let start = 0;
-	for (let index = 0; index < lines.length; index++) {
+	let start = appendedStart;
+	for (let index = appendedStart; index < lines.length; index++) {
 		const line = lines[index];
 		const fenced = FENCE.exec(line);
 		if (fence) {
@@ -162,7 +192,7 @@ function addAppendedText(list: SectionList, lines: readonly string[]): void {
 		}
 		const heading = HEADING.exec(line);
 		if (!heading) continue;
-		list.add(kind, name, lines.slice(start, index));
+		list.add(kind, name, lines, start, index);
 		const level = heading[1].length;
 		while (path.length > 0 && path[path.length - 1].level >= level) path.pop();
 		path.push({ level, title: (heading[2] ?? "").replace(HEADING_CLOSE, "").trim() });
@@ -170,7 +200,7 @@ function addAppendedText(list: SectionList, lines: readonly string[]): void {
 		name = path.map(entry => entry.title).join(HEADING_PATH_SEPARATOR);
 		start = index;
 	}
-	list.add(kind, name, lines.slice(start));
+	list.add(kind, name, lines, start, lines.length);
 }
 
 /**
@@ -179,22 +209,29 @@ function addAppendedText(list: SectionList, lines: readonly string[]): void {
  * `<project-context>`), each context file under `<repo-rules>` and the sections of the appended text after the project
  * prompt's `<critical>` block. A prompt without those parts has none of their sections.
  */
-export function promptSections(blocks: readonly string[]): PromptSection[] {
-	const list = new SectionList();
+export function promptSections(blocks: readonly string[]): PromptSection[];
+/** Includes each section's location without changing the text or ordering. */
+export function promptSections(blocks: readonly string[], options: { withSpans: true }): PromptSectionSpan[];
+export function promptSections(blocks: readonly string[], options?: { withSpans: true }): PromptSection[] {
+	const list = new SectionList(options?.withSpans === true);
 	const template = blocks[0];
 	if (template !== undefined && !template.startsWith(PROJECT_BLOCK_START)) {
 		const lines = template.split("\n");
 		const open = lineIndex(lines, SKILLS_OPEN, 0);
 		const close = open < 0 ? -1 : lineIndex(lines, SKILLS_CLOSE, open + 1);
-		if (close >= 0) list.add("skills", SKILLS_OPEN, lines.slice(open, close + 1));
+		if (close >= 0) {
+			list.enterBlock(0, lines);
+			list.add("skills", SKILLS_OPEN, lines, open, close + 1);
+		}
 	}
-	const project = blocks.find(block => block.startsWith(PROJECT_BLOCK_START));
-	if (project !== undefined) {
-		const lines = project.split("\n");
+	const projectIndex = blocks.findIndex(block => block.startsWith(PROJECT_BLOCK_START));
+	if (projectIndex >= 0) {
+		const lines = blocks[projectIndex].split("\n");
 		const frame = projectPromptFrame(lines);
 		if (frame) {
+			list.enterBlock(projectIndex, lines);
 			addContextFiles(list, lines, frame.contextEnd);
-			addAppendedText(list, lines.slice(frame.criticalEnd + 1));
+			addAppendedText(list, lines, frame.criticalEnd + 1);
 		}
 	}
 	return list.sections;

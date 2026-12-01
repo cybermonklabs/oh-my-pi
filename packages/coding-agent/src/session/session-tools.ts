@@ -693,23 +693,19 @@ function systemPromptDigest(blocks: readonly string[]): string {
 }
 
 /**
- * `blocks`, a system prompt's, with each instruction section's text ({@link promptSections}) in place of a mark that
- * names the section; undefined where a section's text cannot be found in its place.
+ * `blocks`, a system prompt's, with each instruction section's text ({@link promptSections}) replaced in place
+ * by a mark that names the section.
  */
-function sectionFrame(blocks: readonly string[]): string[] | undefined {
+function sectionFrame(blocks: readonly string[]): string[] {
 	const frame = [...blocks];
-	let block = 0;
-	let from = 0;
-	for (const section of promptSections(blocks)) {
-		let at = -1;
-		for (; block < frame.length; block++, from = 0) {
-			at = frame[block].indexOf(section.text, from);
-			if (at >= 0) break;
-		}
-		if (at < 0) return undefined;
+	const sections = promptSections(blocks, { withSpans: true });
+	// Work backwards so that replacing a span does not move any span we have yet to replace.
+	for (let i = sections.length - 1; i >= 0; i--) {
+		const section = sections[i];
+		const { blockIndex, start, end } = section;
+		const block = frame[blockIndex];
 		const mark = `\u0000${promptSectionKey(section)}\u0000`;
-		frame[block] = frame[block].slice(0, at) + mark + frame[block].slice(at + section.text.length);
-		from = at + mark.length;
+		frame[blockIndex] = block.slice(0, start) + mark + block.slice(end);
 	}
 	return frame;
 }
@@ -724,15 +720,13 @@ function sectionFrame(blocks: readonly string[]): string[] | undefined {
  * refresh that renders it commits as without the section rule ({@link SessionTools.refreshBaseSystemPrompt}).
  */
 function differsInSectionsAlone(base: readonly string[], built: readonly string[]): boolean {
-	const baseFrame = sectionFrame(base);
-	const builtFrame = sectionFrame(built);
-	return baseFrame !== undefined && builtFrame !== undefined && sameItems(baseFrame, builtFrame);
+	return sameItems(sectionFrame(base), sectionFrame(built));
 }
 
-/** Where the blocks of `run` stand first in `blocks` as one contiguous run; -1 where they do not, or `run` is empty. */
-function blockRunIndex(blocks: readonly string[], run: readonly string[]): number {
+/** First contiguous occurrence of `run` in `blocks` at or after `from`; -1 when absent or `run` is empty. */
+function blockRunIndex(blocks: readonly string[], run: readonly string[], from = 0): number {
 	if (run.length === 0) return -1;
-	for (let start = 0; start + run.length <= blocks.length; start++) {
+	for (let start = from; start + run.length <= blocks.length; start++) {
 		let index = 0;
 		while (index < run.length && blocks[start + index] === run[index]) index++;
 		if (index === run.length) return start;
@@ -2070,10 +2064,10 @@ export class SessionTools {
 	 * ({@link replaceRestoredPromptIfDue}), or a held settings rebuild going out at a lapse or when due
 	 * ({@link absorbHeldSettingsRebuild}), puts this process's own build in its place at a request after the run's
 	 * preparation built the override, and that request must carry the new base. Where the override holds the blocks
-	 * of `replaced` as one contiguous run (a hook that adds blocks before or after the base), that run gives way to
-	 * the new base's blocks. Otherwise (a hook that rewrote or dropped a block of the base) the override goes out as
-	 * the extension returned it until the next run's preparation builds a new one on the new base: the handlers are
-	 * not run again here, which would change their contract.
+	 * of `replaced` as exactly one contiguous run (a hook that adds blocks before or after the base), that run gives
+	 * way to the new base's blocks. An override that rewrote, dropped, or duplicated the base goes out as the
+	 * extension returned it until the next run's preparation: the handlers are not run again here, which would
+	 * change their contract.
 	 */
 	#rebaseTurnOverride(replaced: readonly string[]): void {
 		const override = this.#turnSystemPromptOverride;
@@ -2083,7 +2077,7 @@ export class SessionTools {
 			return;
 		}
 		const start = blockRunIndex(override, replaced);
-		if (start < 0) return;
+		if (start < 0 || blockRunIndex(override, replaced, start + 1) >= 0) return;
 		this.setTurnSystemPromptOverride(
 			[...override.slice(0, start), ...base, ...override.slice(start + replaced.length)],
 			base,
@@ -4456,13 +4450,19 @@ export class SessionTools {
 
 	/**
 	 * What `systemPrompt`, a request's, tells the model of: the roster and `xd://` devices the base prompt lists
-	 * ({@link #basePromptListing}). A per-turn `before_agent_start` override replaces the base with the extension's
-	 * own text, so it is not credited with what a rebuilt base lists: it stands in for the session's startup prompt
-	 * ({@link #startupListing}), and each change since reaches the model as a notice (issue #7139).
+	 * ({@link #basePromptListing}). A turn override that still contains the restored base lists what that base
+	 * listed. A replacement override otherwise stands in for the session's startup prompt ({@link #startupListing}),
+	 * and each change since reaches the model as a notice (issue #7139).
 	 */
 	#promptListing(systemPrompt: readonly string[]): PromptListing {
-		if (systemPrompt !== this.#baseSystemPrompt && systemPrompt === this.#lastTurnSystemPromptOverride?.prompt) {
-			return this.#startupListing;
+		const override = this.#lastTurnSystemPromptOverride;
+		const base = this.#baseSystemPrompt;
+		if (systemPrompt !== base && systemPrompt === override?.prompt) {
+			const containsRestoredBase =
+				(this.#keptRestoredPrompt() !== undefined || this.#keepsReleasedBuild()) &&
+				sameItems(override.base, base) &&
+				blockRunIndex(systemPrompt, base) >= 0;
+			if (!containsRestoredBase) return this.#startupListing;
 		}
 		return this.#basePromptListing;
 	}
