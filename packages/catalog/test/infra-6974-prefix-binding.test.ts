@@ -156,6 +156,26 @@ describe("catalog prefix binding", () => {
 		}
 	}
 
+	// The rule binds the Responses APIs alone: on another API a GPT-6.2 keeps the value it had before the rule,
+	// since Bedrock Converse and Anthropic-wire paths read the flag as Claude's thinking-binding controls.
+	for (const api of ["bedrock-converse-stream", "anthropic-messages", "openai-completions"] as const) {
+		test(`(d) gpt-6.2-sol on ${api} stays unbound`, () => {
+			const { thinking } = resolveModelPolicy({
+				id: "gpt-6.2-sol",
+				name: "gpt-6.2-sol",
+				provider: api === "bedrock-converse-stream" ? "amazon-bedrock" : "openai",
+				api,
+				baseUrl: BASE_URLS[1],
+				reasoning: true,
+				input: ["text"],
+				contextWindow: 272_000,
+				maxTokens: 128_000,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+			expect(thinking?.prefixBinding, `gpt-6.2-sol on ${api}: ${JSON.stringify(thinking)}`).toBeUndefined();
+		});
+	}
+
 	test("(c) rules.json matches a fresh compile, as in compat-compile.test.ts", async () => {
 		expect(await compileCompatRules(path.join(import.meta.dir, "../src/compat/rules"))).toEqual(committedRules);
 	});
