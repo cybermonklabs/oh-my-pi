@@ -1904,6 +1904,93 @@ describe("system prompt of a resumed session", () => {
 		expect(notices[0]).toContain("Build with ninja.");
 	}, 30_000);
 
+	for (const lapsed of [false, true]) {
+		const base = lapsed ? "rebuilt after the cache entry lapses" : "kept while the cache entry lives";
+		it(`R4: removes a device announced in history exactly once with the restored prompt ${base}`, async () => {
+			using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+			await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+			const overlay = tempDir.join("overlay.yml");
+			await Bun.write(overlay, `${OVERLAY}compaction:\n  enabled: false\n`);
+			const device =
+				(name: string): ExtensionFactory =>
+				pi => {
+					pi.registerTool({
+						name,
+						label: name,
+						description: `Reads ${name} from a fixture.`,
+						parameters: type({}),
+						async execute() {
+							return { content: [{ type: "text", text: "ready" }] };
+						},
+					});
+				};
+			const catalog = device("catalog_device");
+			const later = device("later_device");
+			const inputs = { appendSystemPrompt: ROLE, overlay };
+			setClock(0);
+			const live = await runProcess(
+				tempDir,
+				{ ...inputs, agentsMd: "Build with make.", extensions: [catalog, appendingExtension] },
+				["first"],
+				undefined,
+				startExtensions,
+			);
+			setClock(MINUTE_MS);
+			const mounted = await runProcess(
+				tempDir,
+				{ ...inputs, agentsMd: "Build with ninja.", extensions: [catalog, later, appendingExtension] },
+				["tell the model about the later device"],
+				live.sessionFile,
+				startExtensions,
+			);
+			const [original] = live.requests;
+			const [announced] = mounted.requests;
+			if (!original || !announced) throw new Error("Expected both requests before the final resume");
+			expect(textOf(announced.system)).toContain("xd://catalog_device");
+			expect(textOf(announced.system)).not.toContain("xd://later_device");
+			expect(withoutCacheControl(announced.system)).toBe(withoutCacheControl(original.system));
+			expect(mountNotices(announced)).toEqual([expect.stringContaining("xd://later_device —")]);
+
+			setClock(2 * MINUTE_MS);
+			const resumed = await runProcess(
+				tempDir,
+				{ ...inputs, agentsMd: "Build with ninja.", extensions: [appendingExtension] },
+				[],
+				mounted.sessionFile,
+				async (session, manager) => {
+					await startExtensions(session);
+					expect(session.systemPrompt.join("\n")).toContain("xd://catalog_device");
+					expect(session.getMountedXdevToolNames()).not.toContain("catalog_device");
+					expect(session.getMountedXdevToolNames()).not.toContain("later_device");
+					if (lapsed) setClock(2 * HOUR_MS);
+					await session.prompt("first request without either device");
+					expect(manager.getBranchView().some(entry => entry.type === "compaction")).toBe(false);
+				},
+			);
+			const [first] = resumed.requests;
+			if (!first) throw new Error("Expected the first request after the final resume");
+			expect(resumed.requests).toHaveLength(1);
+			expect(copiesIn(first.system, HOOK_BLOCK)).toBe(1);
+			if (lapsed) {
+				expect(textOf(first.system)).toContain("Build with ninja.");
+				expect(textOf(first.system)).not.toContain("xd://catalog_device");
+			} else {
+				expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(announced.system));
+			}
+			const notices = mountNotices(first);
+			expect(notices).toHaveLength(2);
+			expect(notices[0]).toBe(mountNotices(announced)[0]);
+			const removed = lapsed ? ["later_device"] : ["catalog_device", "later_device"];
+			expect(notices[1]?.trim()).toBe(
+				[
+					"xd:// device inventory changed.",
+					"Unmounted; writes fail:",
+					...removed.map(name => `- xd://${name}`),
+				].join("\n"),
+			);
+		}, 30_000);
+	}
+
 	/** A skill whose `SKILL.md` is written under `dir`, named after its directory. */
 	async function writeSkill(dir: string, name: string, description: string): Promise<Skill> {
 		const baseDir = `${dir}/${name}`;

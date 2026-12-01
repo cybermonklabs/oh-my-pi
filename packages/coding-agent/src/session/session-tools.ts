@@ -4955,14 +4955,24 @@ export class SessionTools {
 	 * The mount notice a prompt's request carries once its pre-prompt maintenance ran with `preview` in its estimate.
 	 * A hidden base rebuild can leave it byte-identical: the exact content was budgeted, so it goes out. Maintenance
 	 * that replaced the history (a compaction) made room for what the context it left lacks, so the notice is derived
-	 * from that context. Any other change to its rendered content was not estimated: a mount or unmount during the
-	 * await, a same-named MCP tool reconnecting with other docs (mount membership and the applied-tool signature stay
-	 * the same), or a rebuilt base catalog. Then no request carries a mount notice until the next prompt budgets it.
+	 * from that context. If only removals remain and every one was previewed, the notice still fits the estimate:
+	 * a rebuilt catalog may no longer list a device, but a device announced in history still needs its removal.
+	 * Defer other changes, including new or changed device docs, until the next prompt budgets them.
 	 */
 	takeXdevMountNotice(preview: XdevMountNoticePreview): CustomMessage<XdevMountNoticeDetails> | undefined {
 		const history = this.#host.agent.state.messages;
 		const notice = this.#xdevMountNotice(history, this.#host.agent.state.systemPrompt);
 		if (history !== preview.history || this.#xdevNoticeContentKey(notice) === preview.contentKey) return notice;
+		const estimatedRemovals = preview.notice?.details?.removed;
+		const details = notice?.details;
+		if (
+			details &&
+			details.added.length === 0 &&
+			estimatedRemovals &&
+			details.removed.every(name => estimatedRemovals.includes(name))
+		) {
+			return notice;
+		}
 		this.#xdevMountNoticeDeferred = true;
 		return undefined;
 	}

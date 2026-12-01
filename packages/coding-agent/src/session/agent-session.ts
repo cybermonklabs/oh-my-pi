@@ -11773,9 +11773,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Each hidden notice is derived from the context after maintenance: a
 			// rebuild it ran (promotion, a summary) absorbs what the rebuilt prompt
 			// lists, so the request never carries both a rebuilt roster or catalog and
-			// a contradicting notice. The xd:// notice goes out as its preview
-			// budgeted it, or waits for the next prompt's estimate when it changed
-			// during the await. The roster notice always ships, keeping the model's
+			// contradicting notice. The xd:// notice goes out as its preview
+			// budgeted it, including when only a subset of previewed removals
+			// remains. Other changes wait for the next prompt's estimate. The
+			// roster notice always ships, keeping the model's
 			// stated availability in lockstep with the wire tool list even when a
 			// roster change landed during maintenance. Each later request gets the
 			// ones its context lacks from #missingContextMessages.
