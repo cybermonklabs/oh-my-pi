@@ -496,16 +496,14 @@ export interface PromptOptions {
 	 *  AgentSession.sendUserMessage's `deliverAs: "aside"`). */
 	streamingBehavior?: "steer" | "followUp" | "aside";
 	/**
-	 * With `streamingBehavior: "steer"`: a session that neither streams nor has a run open
-	 * where this prompt would start a turn (at its entry, or at a later re-check before
-	 * dispatch) starts none. It holds the message as a next-run steer, as
-	 * `steer(text, images, { holdUntilNextRun: true, queueId, onTaken })` queues it, calls
-	 * `onHeld`, and resolves. Held at entry, the message is handled as `steer` handles it
-	 * (prompt templates expand, an extension command is refused); held at a re-check, it keeps
-	 * what this prompt already did to it. A streaming session queues the message into its
-	 * running turn as without this option, and a paused run (one a job, child or peer message
-	 * resumes) starts its next loop with it; neither calls `onHeld`. Not for use with
-	 * {@link followUps}.
+	 * With `streamingBehavior: "steer"`: this prompt is a steer in every state of the session,
+	 * and its slash input is handled as `steer` handles it: an extension command is refused,
+	 * custom and file slash commands are sent as typed, and prompt templates expand. A streaming
+	 * session queues the message into its running turn, and a paused run (one a job, child or
+	 * peer message resumes) starts its next loop with it; neither calls `onHeld`. A session that
+	 * neither streams nor has a run open starts no turn: it holds the message as a next-run
+	 * steer, as `steer(text, images, { holdUntilNextRun: true, queueId, onTaken })` queues it,
+	 * calls `onHeld`, and resolves. Not for use with {@link followUps}.
 	 */
 	idleSteer?: IdleSteerOptions;
 	/** Optional tool choice override for the next LLM call. */
@@ -551,14 +549,17 @@ export interface PromptOptions {
 	followUps?: readonly string[];
 }
 
-/** {@link PromptOptions.idleSteer}: how a steer that finds its session idle waits for the next run. */
+/**
+ * {@link PromptOptions.idleSteer}: how a steer that finds its session idle waits for the next run.
+ * A sender on another thread answers its callbacks with a Promise the session does not await.
+ */
 export interface IdleSteerOptions {
 	/** {@link SteerOptions.queueId} of the held message. */
 	queueId: string;
 	/** {@link SteerOptions.onTaken} of the held message. */
-	onTaken: () => void;
+	onTaken: () => void | Promise<void>;
 	/** Called synchronously once the message is held on the steering queue for the next run. */
-	onHeld: () => void;
+	onHeld: () => void | Promise<void>;
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
@@ -614,9 +615,10 @@ export interface SteerOptions {
 	/**
 	 * Called once, when a run takes exactly this queued message into its context
 	 * (the session emits its `message_end`); never for another message with the
-	 * same text, and not at all if the message is taken back first.
+	 * same text, and not at all if the message is taken back first. A sender on
+	 * another thread answers with a Promise the session does not await.
 	 */
-	onTaken?: () => void;
+	onTaken?: () => void | Promise<void>;
 }
 
 /**

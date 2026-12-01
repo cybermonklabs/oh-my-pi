@@ -525,6 +525,26 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(mock.calls).toHaveLength(2);
 	});
 
+	it("keeps a blocked follow-up queued past an IRC wake turn that takes a next-run steer", async () => {
+		// Regression: a next-run steer (one held for a subagent's next run) beside a follow-up the
+		// user's interrupt holds let the IRC wake turn take that follow-up too, resuming the run the
+		// user stopped.
+		const parked = await startParked({ content: ["replying to peer"] });
+		const { session, mock } = parked;
+		await session.prompt("then add the test", { streamingBehavior: "followUp" });
+		await session.steer("also check the README", undefined, { holdUntilNextRun: true });
+		await ircPing(session, "m4");
+
+		await userInterrupt(parked);
+
+		expect(customMessages(session, "irc:incoming")).not.toHaveLength(0);
+		// The wake turn is the next run: it takes the next-run steer.
+		expect(userTexts(session.agent.state.messages)).toContain("also check the README");
+		expect(userTexts(session.agent.peekFollowUpQueue())).toContain("then add the test");
+		expect(userTexts(session.agent.state.messages)).not.toContain("then add the test");
+		expect(mock.calls).toHaveLength(2);
+	});
+
 	it("keeps a follow-up the editor took back while parked behind an IRC wake turn out of the queue", async () => {
 		const parked = await startParked({ content: ["replying to peer"] });
 		const { session } = parked;

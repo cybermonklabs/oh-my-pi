@@ -1814,6 +1814,10 @@ export interface SteerSubagentParams {
 	message: string;
 }
 
+export interface SteerSubagentResult {
+	held: boolean;
+}
+
 export interface LiveStartParams {
 	voice?: string;
 	instructions?: string;
@@ -2084,7 +2088,7 @@ export interface RpcWireCommands {
 	get_subagents: { params: undefined; result: GetSubagentsResult };
 	get_subagent_messages: { params: GetSubagentMessagesParams; result: SubagentMessages };
 	cancel_subagent: { params: CancelSubagentParams; result: CancelSubagentResult };
-	steer_subagent: { params: SteerSubagentParams; result: undefined };
+	steer_subagent: { params: SteerSubagentParams; result: SteerSubagentResult };
 	live_start: { params: LiveStartParams; result: LiveStartResult };
 	live_connect: { params: LiveConnectParams; result: LiveConnectResult };
 	live_stop: { params: undefined; result: undefined };

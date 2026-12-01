@@ -1,9 +1,10 @@
 /**
  * RPC runtime for the stdin-EOF test of subagent commands: `runRpcMode` over a
- * real SDK session, with one subagent (`Worker`) in the roster that is idle
- * between its turns. Its session double queues next-run steers and never runs
- * a turn; it appends `queued <text>`, `taken back <text>` and `prompt` lines to
- * `<cwd>/subagent-queue.log`. An extension holds `new_session` (a serial
+ * real SDK session, with two subagents in the roster. `Worker` is idle between
+ * its turns: its session double queues next-run steers and never runs a turn;
+ * it appends `queued <text>`, `taken back <text>` and `prompt` lines to
+ * `<cwd>/subagent-queue.log`. `Busy` is mid-turn: its session double queues a
+ * steer into the running turn. An extension holds `new_session` (a serial
  * command) on a confirm dialog only the client's disconnect ends, cancelling
  * the switch when the dialog fails.
  */
@@ -99,15 +100,37 @@ AgentRegistry.global().register({
 	session: worker as never,
 });
 
+const busyId = "Busy";
+const busySessionFile = path.join(cwd, `${busyId}.jsonl`);
+const busy = {
+	subscribe: () => () => {},
+	// As AgentSession mid-turn: the steer is queued into the running turn, and nothing is held.
+	prompt: async () => true,
+	abort: async () => {},
+	dispose: async () => {},
+};
+AgentRegistry.global().register({
+	id: busyId,
+	displayName: busyId,
+	kind: "sub",
+	sessionFile: busySessionFile,
+	status: "running",
+	session: busy as never,
+});
+
 const subagentEventBus = new EventBus();
-// runRpcMode builds its roster before its first await, so the started frame below reaches it.
+// runRpcMode builds its roster before its first await, so the started frames below reach it.
 const running = runRpcMode(session, { subagentEventBus });
-subagentEventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
-	id,
-	index: 0,
-	agent: "task",
-	agentSource: "bundled",
-	status: "started",
-	sessionFile,
-} satisfies SubagentLifecyclePayload);
+for (const [index, started] of [
+	{ id, sessionFile },
+	{ id: busyId, sessionFile: busySessionFile },
+].entries()) {
+	subagentEventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+		...started,
+		index,
+		agent: "task",
+		agentSource: "bundled",
+		status: "started",
+	} satisfies SubagentLifecyclePayload);
+}
 await running;

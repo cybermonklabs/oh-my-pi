@@ -758,9 +758,9 @@ export class SessionBusyError extends Error {
  * of {@link PromptOptions.idleSteer}). A sender on another thread answers with
  * a Promise nobody awaits; a failure is logged as `label`, never thrown into the run.
  */
-function callSteerSender(callback: () => void, label: string): void {
+function callSteerSender(callback: () => void | Promise<void>, label: string): void {
 	try {
-		const result = callback() as unknown;
+		const result = callback();
 		if (isPromise(result)) result.catch(err => logger.warn(`${label} rejected`, { error: String(err) }));
 	} catch (err) {
 		logger.warn(`${label} threw`, { error: String(err) });
@@ -1182,7 +1182,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** {@link SteerOptions.queueId} of a queued steer, for a take-back of exactly that message. */
 	readonly #queuedMessageIds = new WeakMap<AgentMessage, string>();
 	/** {@link SteerOptions.onTaken} of a queued steer, called when a run emits that message. */
-	readonly #queuedMessageTaken = new WeakMap<AgentMessage, () => void>();
+	readonly #queuedMessageTaken = new WeakMap<AgentMessage, () => void | Promise<void>>();
 
 	// Event subscription state
 	#unsubscribeAgent?: () => void;
@@ -2121,11 +2121,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const records = this.#parkHeldPeerWakes(wakeRecords);
 		if (records.length === 0) return false;
 		// Park only a *blocked* follow-up (one a user interrupt is intentionally holding); an
-		// already-resumable follow-up can ride the wake turn normally without reordering.
+		// already-resumable follow-up can ride the wake turn normally without reordering. A
+		// next-run steer does not resume it: the follow-up stays blocked beside one.
 		const parkedFollowUps =
-			this.agent.peekSteeringQueue().length === 0 &&
-			this.agent.peekFollowUpQueue().length > 0 &&
-			!this.#canAutoContinueForFollowUp()
+			!this.#hasDrainableSteer() && this.agent.peekFollowUpQueue().length > 0 && !this.#canAutoContinueForFollowUp()
 				? [...this.agent.peekFollowUpQueue()]
 				: [];
 		const parkedQueueDrainBlocked = parkedFollowUps.length > 0 && this.#queuedMessageDrainBlocked;
@@ -9576,26 +9575,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * aborted once no run started); pass `throwOnDrop: true` to reject with
 	 * {@link PromptDroppedError} instead.
 	 *
-	 * A steer with {@link PromptOptions.idleSteer} that finds no run open
-	 * starts no turn: it is held for the next run, as {@link steer} with
-	 * `holdUntilNextRun` holds it, and resolves `true`.
+	 * A steer with {@link PromptOptions.idleSteer} handles slash input as
+	 * {@link steer} does, and one that finds no run open starts no turn: it is
+	 * held for the next run, as {@link steer} with `holdUntilNextRun` holds it,
+	 * and resolves `true`.
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
-		const idleSteer = this.#idleSteerToHold(options);
-		if (idleSteer) {
-			await this.steer(text, options?.images, {
-				attribution: options?.attribution,
-				holdUntilNextRun: true,
-				queueId: idleSteer.queueId,
-				onTaken: idleSteer.onTaken,
-				onPromptQueued: queued => {
-					options?.onPromptQueued?.(queued);
-					options?.onPromptAdmitted?.();
-					callSteerSender(idleSteer.onHeld, "Held steer callback");
-				},
-			});
-			return true;
-		}
 		return this.#admitSubmission(() => this.#prompt(text, options));
 	}
 
@@ -9755,8 +9740,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					options?.onPromptAdmitted?.();
 				}
 			: options?.onPromptAdmitted;
-		// Handle extension commands first (execute immediately, even during streaming)
-		if (expandPromptTemplates && text.startsWith("/")) {
+		if (options?.idleSteer) {
+			// A steer whose sender cannot see the session's state takes `steer`'s rule for slash
+			// input in every state (mid-turn, in a paused run, or held for the next run): an
+			// extension command is refused, and custom and file slash commands are sent as typed.
+			if (text.startsWith("/")) this.#throwIfExtensionCommand(text);
+		} else if (expandPromptTemplates && text.startsWith("/")) {
+			// Handle extension commands first (execute immediately, even during streaming)
 			if (options?.runCommands !== false) {
 				const command = await this.#tryExecuteExtensionCommand(text, options?.onPromptAdmitted);
 				if (command) {
@@ -9802,6 +9792,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// does not make a prompt that asked for a turn of its own busy: it takes the next turn.
 		if (!options?.streamingBehavior) await this.#waitOutAgentStartedRuns();
 
+		// A session with no run open holds a steer for its next run when asked to (PromptOptions.idleSteer).
+		const heldSteer = this.#idleSteerToHold(options);
+
 		// A `^` mention in a non-synthetic prompt mints a new alias. The hidden
 		// session-agent notice (which tells the model about the alias) must ride
 		// with the message via prependMessages — not as a separate steer — so the
@@ -9809,7 +9802,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the aliases it references and nothing queued ahead of it announces.
 		const sessionAgentNotice = options?.synthetic
 			? undefined
-			: this.isStreaming
+			: this.isStreaming || heldSteer
 				? this.#takeQueuedSessionAgentNotice(expandedText, options?.streamingBehavior)
 				: this.#tools.takeSessionAgentNotice();
 		const prependNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
@@ -9819,9 +9812,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
 
-		// If streaming, queue via steer()/followUp()/aside based on option; a session with
-		// no run open holds a steer for its next run when asked to (PromptOptions.idleSteer).
-		const heldSteer = this.#idleSteerToHold(options);
+		// If streaming, queue via steer()/followUp()/aside based on option, or hold the steer.
 		if (this.isStreaming || heldSteer) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
@@ -9904,7 +9895,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// branch instead of racing #promptWithMessage into AgentBusyError. No
 		// await sits between this check and #beginInFlight, so the winner's
 		// in-flight increment is visible to every later re-check. (A steer with
-		// `idleSteer` never gets here: the early branch queued or held it.)
+		// `idleSteer` gets here only for a paused run, which stays open meanwhile:
+		// #checkRun does not end a run while a submission is admitted.)
 		if (this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
@@ -11221,7 +11213,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** {@link SteerOptions.queueId}: names the queued user message for a take-back. */
 			queueId?: string;
 			/** {@link SteerOptions.onTaken}: called when a run takes the queued user message. */
-			onTaken?: () => void;
+			onTaken?: SteerOptions["onTaken"];
 			/**
 			 * `#promptGeneration` captured when prompt() took this submission. abort() (or a
 			 * history rewrite) bumps it; if that lands while images are being prepared, the

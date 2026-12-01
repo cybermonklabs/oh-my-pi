@@ -688,8 +688,8 @@ export class RpcInputDispatcher {
  * settles (covering a shutdown requested mid-command with no follow-up client
  * frame), and drains every tracked task before invoking `performShutdown`.
  * `onShutdownRequested` runs once before that drain, so a task waiting on
- * work outside the client's control (a steer waiting for a subagent's next
- * turn) can end instead of holding the shutdown.
+ * work outside the client's control (a message `steer_subagent` holds for a
+ * subagent's next turn) can end instead of holding the shutdown.
  * The shutdown sequence is latched so concurrent triggers (input loop and
  * settling tasks) run it exactly once.
  */
@@ -873,19 +873,19 @@ export type RpcSteerSubagentRegistry = Pick<RpcSubagentRegistry, "getSubagents" 
  * main thread's view of the session never decides: for a subagent homed on a
  * worker it is a mirror the worker's reports update after the fact.
  *
- * A mid-turn subagent is steered the same way Agent Hub chat does: it takes
- * the message at its next step boundary, and extension, custom and file slash
- * commands run and prompt templates expand as in Agent Hub chat (unlike RPC
- * `steer`, which rejects extension commands). Resolves once its `prompt()`
- * resolves, with the message queued into the running turn. A paused run (a
- * synchronous subagent waiting for its own jobs) starts its next loop with the
- * message, and the steer resolves once that loop starts.
+ * In every state the message's slash input is handled as RPC `steer` handles
+ * it: an extension command is refused, custom and file slash commands are sent
+ * as typed, and prompt templates expand. A mid-turn subagent takes the message
+ * at its next step boundary, as in Agent Hub chat; the steer resolves once its
+ * `prompt()` resolves, with the message queued into the running turn. A paused
+ * run (a synchronous subagent waiting for its own jobs) starts its next loop
+ * with the message, and the steer resolves once that loop starts.
  *
  * A subagent with no run open whose executor prompts it next (before the first
  * prompt of a run or a follow-up, whose ref may read idle while
  * `get_subagents` lists it running, or between two yield reminders) holds the
- * message as a next-run steer instead, and the steer resolves once its next
- * run takes it; see {@link steerOwnedSubagent}.
+ * message as a next-run steer instead: `onHeld` is called once it is held, and
+ * the steer resolves once its next run takes it; see {@link steerOwnedSubagent}.
  *
  * An idle one whose result the parent already accepted, or whose run already
  * ended, is refused, as is an unknown, finished, cancelled or other session's
@@ -907,6 +907,7 @@ export async function handleRpcSteerSubagent(
 	subagentId: string,
 	message: string,
 	shutdown?: AbortSignal,
+	onHeld?: () => void,
 ): Promise<string | undefined> {
 	const notRunning = `Subagent not running: ${subagentId}`;
 	const owned = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
@@ -921,7 +922,7 @@ export async function handleRpcSteerSubagent(
 	// or the subagent may have finished in the meantime.
 	const current = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
 	if (current?.ref !== owned.ref || current.session !== session) return notRunning;
-	return steerOwnedSubagent(subagentRegistry, subagentId, current, message, shutdown);
+	return steerOwnedSubagent(subagentRegistry, subagentId, current, message, shutdown, onHeld);
 }
 
 /**
@@ -931,16 +932,15 @@ export async function handleRpcSteerSubagent(
  * next-run steer (`SteerOptions.holdUntilNextRun`): starting a turn there
  * would race the prompt its executor sends next (a yield reminder, a follow-up
  * prompt) into `AgentBusyError`. That prompt, or the turn a finished job's
- * result starts, carries a held message into its first model call. Like RPC
- * `steer`, a held message rejects extension commands and expands prompt
- * templates.
+ * result starts, carries a held message into its first model call. Its slash
+ * input is handled as RPC `steer` handles it, whatever the subagent's state.
  *
  * A message queued into the running turn answers success once queued, when
  * the prompt resolves; one that starts a loop of the paused run, once that
  * loop starts (`agent_start`), and later failures are logged. A held message
  * is named (`SteerOptions.queueId`) and followed by its own identity, never by
  * its text or timestamp: two steers of the same text sent in one millisecond
- * are two messages. It
+ * are two messages. `onHeld` is called once the session holds it, and it
  * answers success once a run takes exactly this message into its context
  * (`SteerOptions.onTaken`, reported by the subagent's session, wherever it is
  * homed). When the subagent stops being reachable first (its result
@@ -959,6 +959,7 @@ async function steerOwnedSubagent(
 	owned: RpcOwnedSubagent,
 	message: string,
 	shutdown: AbortSignal | undefined,
+	onHeld: (() => void) | undefined,
 ): Promise<string | undefined> {
 	const runEnded = `Subagent's run ended before the message reached it: ${subagentId}`;
 	// A shutdown already under way sends nothing.
@@ -1012,6 +1013,7 @@ async function steerOwnedSubagent(
 		}
 		// The session reports a hold before its prompt resolves, wherever it is homed.
 		if (!held) return undefined;
+		onHeld?.();
 		checkReachable();
 		if ((await outcome.promise) === "delivered") return undefined;
 		let withdrawn = false;
@@ -1844,7 +1846,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
-	/** Aborted when the RPC session shuts down: ends every `steer_subagent` waiting for a subagent's next turn. */
+	/** Aborted when the RPC session shuts down: takes back every message `steer_subagent` holds for a subagent's next turn. */
 	const betweenTurnSteers = new AbortController();
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
@@ -2912,13 +2914,27 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.message !== "string" || !command.message.trim()) {
 					return error(id, "steer_subagent", "`message` is required for steer_subagent.");
 				}
-				const failure = await handleRpcSteerSubagent(
+				const { subagentId } = command;
+				// A held message is answered once held. Its next run takes it later, or it is taken
+				// back if the subagent stops or the RPC session shuts down first.
+				const held = Promise.withResolvers<true>();
+				const delivery = handleRpcSteerSubagent(
 					subagentRegistry,
-					command.subagentId,
+					subagentId,
 					command.message,
 					betweenTurnSteers.signal,
+					() => held.resolve(true),
 				);
-				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
+				const answer = await Promise.race([delivery, held.promise]);
+				if (answer === true) {
+					shutdownCoordinator.track(
+						delivery.then(failure => {
+							if (failure) logger.debug("steer_subagent held message not delivered", { subagentId, failure });
+						}),
+					);
+					return success(id, "steer_subagent", { held: true });
+				}
+				return answer ? error(id, "steer_subagent", answer) : success(id, "steer_subagent", { held: false });
 			}
 
 			// =================================================================
@@ -3321,8 +3337,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// re-checks the request as each task settles.
 	const shutdownCoordinator = new RpcShutdownCoordinator({
 		isShutdownRequested: () => shutdownState.requested,
-		// A steer waiting for a subagent's next turn would hold the drain for as
-		// long as the subagent's job runs: end it, taking its message back.
+		// A message held for a subagent's next turn would hold the drain for as
+		// long as the subagent's job runs: take it back.
 		onShutdownRequested: () => betweenTurnSteers.abort(),
 		performShutdown: async () => {
 			// Route through the idempotent session.dispose() so the browser
@@ -3367,10 +3383,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	hostToolBridge.close("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
 	dictationBridge.dispose();
-	// Steers waiting for a subagent's next turn end now, taking their messages
-	// back, instead of holding the drains below for as long as a subagent's job
-	// runs. The roster stays live through the drains: commands the client sent
-	// before closing stdin still run against it.
+	// Messages held for a subagent's next turn are taken back now, instead of
+	// holding the drains below for as long as a subagent's job runs. The roster
+	// stays live through the drains: commands the client sent before closing
+	// stdin still run against it.
 	betweenTurnSteers.abort();
 	await liveBridge.stop();
 	await inputDispatcher.drain();
