@@ -561,6 +561,62 @@ it("Row B: a warm resume after empty 429s without a prune continues the provider
 	await runWarmResumeCase(false);
 }, 60_000);
 
+it("Row older record: a warm resume moves the legacy effort control once and then keeps it", async () => {
+	const lowControl = { role: "system", output_config: { effort: "low" } };
+	const expectLowBefore = (request: MessagesRequest, prompt: string) => {
+		expect(request.messages.filter(message => message.role === "system")).toEqual([
+			expect.objectContaining(lowControl),
+		]);
+		expect(request.messages.at(-2)).toMatchObject(lowControl);
+		expect(textOf(request.messages.at(-1)?.content)).toContain(prompt);
+	};
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Unused tool result",
+		turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("Refused prompt");
+			await session.prompt("Answer at high effort");
+			session.setThinkingLevel(ThinkingLevel.Low);
+			await session.prompt("Answer at low effort");
+			expect(requests).toHaveLength(3);
+			expectLowBefore(requests[2]!, "Answer at low effort");
+
+			// Write the index an older provider used, including the unpersisted error.
+			const stored = session.sessionManager.getBranch().findLast(entry => entry.type === "message");
+			if (stored?.message.role !== "assistant" || !stored.message.requestControls) {
+				throw new Error("Expected a stored assistant control record");
+			}
+			const messageIndex = session.agent.state.messages.length - 1;
+			expect(messageIndex).toBe(5);
+			stored.message.requestControls = { ...stored.message.requestControls, messageIndex };
+			await session.sessionManager.rewriteEntries();
+		},
+		{
+			resume: async (session, requests) => {
+				expect(session.getPromptCacheStatus()).toMatchObject({ state: "warm", inferred: true });
+				expect(session.agent.state.messages).toHaveLength(5);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					requestControls: { messageIndex: 5, effort: { topLevel: "high", tail: "low" } },
+				});
+				await session.prompt("Continue after the warm resume");
+				expect(requests).toHaveLength(4);
+				const resumed = requests[3]!;
+				expectLowBefore(resumed, "Continue after the warm resume");
+				expect(continuesCachedPrompt(requests[2]!, resumed)).toBe(false);
+
+				await session.prompt("Continue again");
+				expect(requests).toHaveLength(5);
+				expectContinues(resumed, requests[4]);
+				expect(requests[4]!.messages.filter(message => message.role === "system")).toEqual([
+					expect.objectContaining(lowControl),
+				]);
+			},
+		},
+	);
+}, 60_000);
+
 async function runSideEffortCase(side: "native compaction" | "handoff" | "/btw"): Promise<void> {
 	const nativeCompaction = side === "native compaction";
 	await withMaintenanceSession(

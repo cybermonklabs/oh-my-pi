@@ -2031,11 +2031,6 @@ const streamAnthropicOnce = (
 		};
 
 		try {
-			// The Bedrock Converse adapter reuses this encoder, but not the Messages API history rules.
-			if (!transport) {
-				const messages = withoutEmptyAnthropicErrorTurns(context.messages);
-				if (messages) context = { ...context, messages };
-			}
 			// Built inside the try so a copilot credential/header failure surfaces as
 			// an error event instead of an unhandled rejection that leaves the stream
 			// (and any consumer awaiting `result()`) hanging forever.
@@ -2142,8 +2137,7 @@ const streamAnthropicOnce = (
 			}
 			// Collected at most once, on first params build; a frozen redemption
 			// body never builds params.
-			let controlRecords: AnthropicControlRecord[] | undefined;
-			const getControlRecords = () => (controlRecords ??= collectAnthropicControlRecords(context.messages));
+			let controlHistory: AnthropicControlHistory | undefined;
 			let prefixMismatchBehavior = transport
 				? transport.prefixMismatchBehavior
 				: model.thinking?.prefixBinding && model.compat.supportsThinkingBindingControls
@@ -2397,7 +2391,7 @@ const streamAnthropicOnce = (
 					dropCacheControl,
 					dropCacheControlOptions,
 					droppedThinkingBlocks: providerSessionState?.prefixDroppedThinkingBlocks,
-					controlRecords: getControlRecords(),
+					controlHistory: (controlHistory ??= collectAnthropicControlRecords(context.messages)),
 					fallbacks,
 					effectiveBaseUrl: baseUrl,
 				});
@@ -4855,10 +4849,12 @@ type AnthropicControlCarrier = object & { [ANTHROPIC_CONTROL]?: AnthropicControl
 
 /**
  * An assistant message in `context.messages` whose request declared controls.
- * `live` when it still sits at the index it was written at: the history before
- * it is the one its request sent.
+ * `index` is the slot in the unfiltered history. `live` compares the stored
+ * index with the count of preceding messages other than empty error turns.
  */
 type AnthropicControlRecord = { index: number; live: boolean; controls: AnthropicRequestControls };
+
+type AnthropicControlHistory = { records: AnthropicControlRecord[]; nextIndex: number };
 
 /** A control to splice in before `context.messages[index]`. */
 type AnthropicControlInsert = { index: number; spec: AnthropicControlSpec };
@@ -4870,53 +4866,47 @@ function anthropicControlOf(message: Message): AnthropicControlSpec | undefined 
 	return message.role === "developer" ? carrier[ANTHROPIC_CONTROL] : undefined;
 }
 
-function isEmptyAnthropicErrorTurn(message: Message): boolean {
-	if (message.role !== "assistant" || message.stopReason !== "error") return false;
-	return message.content.every(block => {
+// Keep this rule identical to coding-agent's session/messages.ts isEmptyErrorTurn.
+function isEmptyAnthropicErrorTurn(message: Pick<AssistantMessage, "stopReason" | "content">): boolean {
+	if (message.stopReason !== "error") return false;
+	return !message.content.some(block => {
 		switch (block.type) {
 			case "text":
-				return block.text.trim().length === 0;
+				return block.text.trim().length > 0;
 			case "thinking":
-				return block.thinking.trim().length === 0 && !block.thinkingSignature?.trim();
+				return block.thinking.trim().length > 0 || (block.thinkingSignature?.trim().length ?? 0) > 0;
 			case "redactedThinking":
-				return block.data.trim().length === 0;
-			case "fallback":
+				return block.data.trim().length > 0;
+			case "toolCall":
 				return true;
-			default:
+			case "fallback":
 				return false;
+			// Unknown/new block kinds count as content: never silently discard a turn.
+			default:
+				return true;
 		}
 	});
 }
 
-/**
- * An empty terminal error can remain in live history for display, but the
- * session rebuild omits it and the wire converter sends no assistant turn.
- * Count the same messages for control recording, replay and compaction effort.
- * Returns a replacement only when a turn was removed. Never edits history.
- */
-function withoutEmptyAnthropicErrorTurns(messages: readonly Message[]): Message[] | undefined {
-	const first = messages.findIndex(isEmptyAnthropicErrorTurn);
-	if (first < 0) return undefined;
-	const kept = messages.slice(0, first);
-	for (let i = first + 1; i < messages.length; i++) {
-		if (!isEmptyAnthropicErrorTurn(messages[i])) kept.push(messages[i]);
-	}
-	return kept;
-}
-
-function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlRecord[] {
+/** Session rebuild omits empty errors. Exclude them from the count, not from the request history. */
+function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlHistory {
 	const records: AnthropicControlRecord[] = [];
+	let nextIndex = 0;
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
-		if (message?.role === "assistant" && message.requestControls) {
-			records.push({
-				index,
-				live: message.requestControls.messageIndex === index,
-				controls: message.requestControls,
-			});
+		if (message.role === "assistant") {
+			if (isEmptyAnthropicErrorTurn(message)) continue;
+			if (message.requestControls) {
+				records.push({
+					index,
+					live: message.requestControls.messageIndex === nextIndex,
+					controls: message.requestControls,
+				});
+			}
 		}
+		nextIndex++;
 	}
-	return records;
+	return { records, nextIndex };
 }
 
 /**
@@ -5101,8 +5091,7 @@ export function resolveAnthropicCompactionEffort(
 	requested: Effort | undefined,
 ): Effort | undefined {
 	if (model.compat.supportsPerMessageEffort !== true) return requested;
-	messages = withoutEmptyAnthropicErrorTurns(messages) ?? messages;
-	const records = collectAnthropicControlRecords(messages);
+	const { records } = collectAnthropicControlRecords(messages);
 	if (!records.some(record => record.controls.effort)) return requested;
 	const inForce = planAnthropicEffortControls(undefined, messages, records, true, undefined, false).record?.tail;
 	if (!inForce) return requested && (model.thinking?.efforts.at(-1) ?? requested);
@@ -5210,8 +5199,8 @@ type AnthropicParamBuildOptions = {
 	 */
 	dropCacheControlOptions?: boolean;
 	droppedThinkingBlocks?: ReadonlySet<string>;
-	/** Control records of `context.messages`, when the caller already collected them. */
-	controlRecords?: readonly AnthropicControlRecord[];
+	/** Control records and the next stored index, collected before inserting wire markers. */
+	controlHistory: AnthropicControlHistory;
 	/** Sanitized server-side fallback entries; defaults to `options?.fallbacks` when omitted. */
 	fallbacks?: AnthropicOptions["fallbacks"];
 	/**
@@ -5322,7 +5311,7 @@ function buildParams(
 		dropCacheControl = false,
 		dropCacheControlOptions = false,
 		droppedThinkingBlocks,
-		controlRecords,
+		controlHistory: { records, nextIndex },
 		fallbacks = options?.fallbacks,
 		compactionSupported = supportsAnthropicCompaction(model),
 		forceThinkingOff,
@@ -5359,7 +5348,6 @@ function buildParams(
 	const compactionRequest = compactionSupported ? options?.anthropicCompaction : undefined;
 	// Controls earlier requests recorded on their responses fix the declared
 	// tools, the top-level effort and every control message in between.
-	const records = controlRecords ?? collectAnthropicControlRecords(context.messages);
 	const toolPlan = planAnthropicToolControls(
 		context,
 		records,
@@ -5582,7 +5570,7 @@ function buildParams(
 	const requestControls: AnthropicRequestControls | undefined =
 		toolPlan.record || effortPlan.record
 			? {
-					messageIndex: context.messages.length,
+					messageIndex: nextIndex,
 					...(toolPlan.record && { tools: toolPlan.record }),
 					...(effortPlan.record && { effort: effortPlan.record }),
 				}
