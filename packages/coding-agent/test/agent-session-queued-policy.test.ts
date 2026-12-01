@@ -9,7 +9,12 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { BeforeAgentStartEvent, Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type {
+	BeforeAgentStartEvent,
+	Extension,
+	SessionBeforeCompactEvent,
+	SessionBeforeCompactResult,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
@@ -24,9 +29,10 @@ import {
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -97,8 +103,9 @@ describe("queued user delivery policy", () => {
 		const events: BeforeAgentStartEvent[] = [];
 		const delivered: AgentMessage[] = [];
 		const manager = SessionManager.inMemory();
-		// Only credential lookup is needed; requests use the local scripted provider.
-		const registry = { getApiKey: async () => "test-key" } as unknown as ModelRegistry;
+		// Only credential lookup is needed, and a model list for a manual compaction to read; requests use the local
+		// scripted provider.
+		const registry = { getApiKey: async () => "test-key", getAvailable: () => [] } as unknown as ModelRegistry;
 		let beforePrepare: (() => Promise<void>) | undefined;
 		const extensions = [
 			extension("policy", async event => {
@@ -1128,13 +1135,159 @@ describe("queued user delivery policy", () => {
 	});
 
 	it("does not add policy preparation to synthetic-only queue continuations", async () => {
-		const { requests, events } = setup();
-		await session.prompt("user task");
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { requests, events } = setup([
+			async () => {
+				started.resolve();
+				await release.promise;
+				return { content: ["first response"] };
+			},
+			{ content: ["continued"] },
+		]);
+		const prompt = session.prompt("user task");
+		await started.promise;
+		// Queued while the prepared run is going, so that run continues with it. A batch that starts a run of its own
+		// after the run ended is prepared for that run (see the next test).
 		await session.followUp("internal continuation", undefined, { synthetic: true });
+		release.resolve();
+		await prompt;
 		await session.waitForIdle();
 		expect(events.map(event => event.prompt)).toEqual(["user task"]);
 		expect(requests).toHaveLength(2);
 		expect(requests[1].systemPrompt).toEqual(requests[0].systemPrompt);
+	});
+
+	it("prepares a run that agent messages start with the handlers' current answer, after the run before it ended and after /new", async () => {
+		const live = Promise.withResolvers<void>();
+		const { requests, events, manager } = setup([
+			{ content: ["done"] },
+			{ content: ["done"] },
+			() => {
+				live.resolve();
+				return { content: ["working"], delayMs: 60_000 };
+			},
+			{ content: ["done"] },
+		]);
+		await session.prompt("original");
+		// The handler answers otherwise from here on.
+		manager.appendCustomEntry("policy-mode", { enabled: false });
+		await session.followUp("internal continuation", undefined, { synthetic: true });
+		await session.waitForIdle();
+		// A prepared run is still going when /new replaces the session.
+		const running = session.prompt("in flight");
+		await live.promise;
+		expect(await session.newSession()).toBe(true);
+		await running.catch(() => {});
+		// The new transcript is empty, so an agent's steer, not a follow-up, starts its first run.
+		await session.steer("carry on", undefined, { attribution: "agent" });
+		await session.waitForIdle();
+
+		expect(events.map(event => event.reason)).toEqual(["prompt", "wake", "prompt", "wake"]);
+		expect(requests.map(request => request.systemPrompt)).toEqual([
+			[...BASE, "policy:original", "independent policy"],
+			// The handler's answer when the batch started its run, not the override the run before committed.
+			[...BASE, "independent policy"],
+			[...BASE, "independent policy"],
+			// The new session's transcript holds no policy entry, so the handler applies its policy again.
+			[...BASE, "policy:", "independent policy"],
+		]);
+	});
+
+	it("prepares the batch a manual compaction drains with the handlers' current answer, not the answer of the run it aborted", async () => {
+		const live = Promise.withResolvers<void>();
+		const { requests, events, manager, extensions } = setup(
+			[
+				{ content: ["done"] },
+				() => {
+					live.resolve();
+					return { content: ["working"], delayMs: 60_000 };
+				},
+				{ content: ["done"] },
+			],
+			undefined,
+			{
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"compaction.autoContinue": false,
+					"compaction.keepRecentTokens": 1,
+					"todo.enabled": false,
+				}),
+			},
+		);
+		// The summary comes from the hook, so the compaction sends no request of its own.
+		extensions[0]!.handlers.set("session_before_compact", [
+			async (...args: unknown[]): Promise<SessionBeforeCompactResult> => {
+				const { preparation } = args[0] as SessionBeforeCompactEvent;
+				return {
+					compaction: {
+						summary: "compacted",
+						shortSummary: undefined,
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+					},
+				};
+			},
+		]);
+		await session.prompt("original");
+		// A prepared run is going, under the handler's override, when an agent steer is queued behind it.
+		const running = session.prompt("in flight");
+		await live.promise;
+		await session.steer("carry on", undefined, { attribution: "agent" });
+		// The handler answers otherwise from here on.
+		manager.appendCustomEntry("policy-mode", { enabled: false });
+		// /compact aborts the run while the session is disconnected from the agent, and drains the steer afterwards.
+		await session.compact();
+		await running.catch(() => {});
+		await session.waitForIdle();
+
+		expect(events.map(event => event.reason)).toEqual(["prompt", "prompt", "wake"]);
+		expect(requests.map(request => request.systemPrompt)).toEqual([
+			[...BASE, "policy:original", "independent policy"],
+			[...BASE, "policy:in flight", "independent policy"],
+			// The handler's answer when the steer started its run, not the override of the run /compact aborted.
+			[...BASE, "independent policy"],
+		]);
+	});
+
+	it("prepares the run agent messages start with the handlers' current answer after a prompt that committed its preparation and ended before its run went live", async () => {
+		const { requests, events, manager } = setup();
+		await session.prompt("original");
+		// The next prompt commits its preparation, then waits in pre-prompt maintenance before its run goes live.
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const maintain = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+		let calls = 0;
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementation(
+			async function (this: SessionMaintenance, messages) {
+				if (calls++ === 0) {
+					reached.resolve();
+					await release.promise;
+				}
+				return maintain.call(this, messages);
+			},
+		);
+		const dropped = session.prompt("dropped", { throwOnDrop: true });
+		await reached.promise;
+		// A /tree move to the first prompt invalidates the waiting prompt's setup with no abort: the prompt ends there.
+		const first = manager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user");
+		if (!first) throw new Error("Expected the first prompt's entry");
+		await session.navigateTree(first.id);
+		release.resolve();
+		await expect(dropped).rejects.toBeInstanceOf(PromptDroppedError);
+		// The handler answers otherwise from here on.
+		manager.appendCustomEntry("policy-mode", { enabled: false });
+		// The move left the transcript empty, so an agent's steer starts the next run.
+		await session.steer("carry on", undefined, { attribution: "agent" });
+		await session.waitForIdle();
+
+		expect(events.map(event => event.reason)).toEqual(["prompt", "prompt", "wake"]);
+		expect(requests.map(request => request.systemPrompt)).toEqual([
+			[...BASE, "policy:original", "independent policy"],
+			// The handler's answer when the steer started its run, not the override the dropped prompt committed.
+			[...BASE, "independent policy"],
+		]);
 	});
 
 	it.each(["steering", "followUp"] as const)(
