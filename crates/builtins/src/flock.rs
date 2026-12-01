@@ -1156,6 +1156,7 @@ mod tests {
 		fds: Vec<(i32, Fd)>,
 		cancel: Option<CancellationToken>,
 	) -> Outcome {
+		start_forker();
 		let output = tempfile::tempfile().expect("stdout file");
 		let error = tempfile::tempfile().expect("stderr file");
 		let env: HashMap<String, String> = std::env::vars().collect();
@@ -1188,6 +1189,41 @@ mod tests {
 			text
 		};
 		Outcome { code, out: read(output), err: read(error) }
+	}
+
+	/// RED seam (not for merge): a thread of this process forks a child every
+	/// 200 µs that holds a copy of every descriptor for `FLOCK_FORKER_MS` ms
+	/// (30 when unset; 0 turns the seam off) and exits without exec, as a child
+	/// being spawned holds them until its exec, only longer.
+	fn start_forker() {
+		static STARTED: std::sync::Once = std::sync::Once::new();
+		let ms = std::env::var("FLOCK_FORKER_MS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(30);
+		if ms == 0 {
+			return;
+		}
+		STARTED.call_once(|| {
+			std::thread::spawn(move || {
+				let mut pending: Vec<libc::pid_t> = Vec::new();
+				loop {
+					// SAFETY: the child calls only async-signal-safe functions, then _exit.
+					let pid = unsafe { libc::fork() };
+					if pid == 0 {
+						unsafe {
+							libc::usleep(ms * 1000);
+							libc::_exit(0);
+						}
+					}
+					if pid > 0 {
+						pending.push(pid);
+					}
+					std::thread::sleep(Duration::from_micros(200));
+					// Reap this thread's own children that ended, and no one else's.
+					pending.retain(|&child| unsafe {
+						libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) == 0
+					});
+				}
+			});
+		});
 	}
 
 	async fn flock(args: &[&str], cwd: &Path) -> Outcome {
