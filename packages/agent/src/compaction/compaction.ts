@@ -30,7 +30,13 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
-import { buildResponsesInput, resolveOpenAICompatPolicy } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { convertResponsesAdditionalTools } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import {
+	buildResponsesInput,
+	filterAppendOnlyMessages,
+	isAppendOnlyModel,
+	resolveOpenAICompatPolicy,
+} from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
@@ -1727,6 +1733,10 @@ function buildOpenAiResponsesCompactionInput(
 		context: { messages },
 		strictResponsesPairing: model.compat.strictResponsesPairing,
 		supportsImageDetailOriginal: openAiCompatSupportsImageDetailOriginal(model),
+		developerPromptChanges: isAppendOnlyModel(model),
+		convertAdditionalTools: isAppendOnlyModel(model)
+			? tools => convertResponsesAdditionalTools(tools, model)
+			: undefined,
 		nativeHistory: { replay: true, filterReasoning: false },
 		includeThinkingSignatures: true,
 		repairOrphanOutputs: true,
@@ -1831,6 +1841,7 @@ export async function compact(
 	} = preparation;
 
 	const reserveTokens = settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
+	const convert = options?.convertToLlm ?? defaultConvertToLlm;
 
 	const summaryOptions: SummaryOptions = {
 		promptOverride: options?.promptOverride,
@@ -1839,7 +1850,7 @@ export async function compact(
 		remoteSystemPrompt: options?.remoteSystemPrompt,
 		initiatorOverride: options?.initiatorOverride,
 		metadata: options?.metadata,
-		convertToLlm: options?.convertToLlm,
+		convertToLlm: messages => filterAppendOnlyMessages(convert(messages), model),
 		buildProviderContext: options?.buildProviderContext,
 		isUserAuthored: options?.isUserAuthored,
 		telemetry: options?.telemetry,

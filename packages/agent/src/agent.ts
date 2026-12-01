@@ -1218,6 +1218,18 @@ export class Agent {
 		return merged ?? this.#state.tools;
 	}
 
+	/** Native tool declarations after the main loop's intent and description transforms. */
+	normalizeNativeTools(model: Model, tools: AgentTool[] = this.#toolsForModel(model)): Tool[] {
+		if (this.#ownedDialect(model)) return [];
+		return (
+			normalizeTools(tools, {
+				injectIntent: this.#intentTracing,
+				intentDescription: this.#intentDescription,
+				pruneDescriptions: this.#pruneToolDescriptions,
+			}) ?? []
+		);
+	}
+
 	/**
 	 * Assemble the provider Context for a side-channel (no-loop) request, mirroring
 	 * the main loop's prefix (system + normalized tools) so it shares the prompt
@@ -1239,15 +1251,8 @@ export class Agent {
 	): Promise<Context> {
 		const model = this.#state.model;
 		if (!model) throw new Error("No active model on agent");
-		const ownedDialect = this.#ownedDialect(model);
+		const tools = this.normalizeNativeTools(model);
 		const messages = normalizeMessagesForProvider(llmMessages, model);
-		const tools = ownedDialect
-			? []
-			: (normalizeTools(this.#toolsForModel(model), {
-					injectIntent: this.#intentTracing,
-					intentDescription: this.#intentDescription,
-					pruneDescriptions: this.#pruneToolDescriptions,
-				}) ?? []);
 		let context: Context = { systemPrompt, messages, tools };
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.

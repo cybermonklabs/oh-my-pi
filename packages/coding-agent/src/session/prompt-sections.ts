@@ -14,7 +14,7 @@
  */
 
 /** What part of the instruction texts a {@link PromptSection} is. */
-export type PromptSectionKind = "heading" | "file" | "skills" | "preamble";
+export type PromptSectionKind = "heading" | "file" | "skills" | "preamble" | "tag";
 
 /** Whether `value` names a {@link PromptSectionKind}. */
 export function isPromptSectionKind(value: unknown): value is PromptSectionKind {
@@ -203,18 +203,71 @@ function addAppendedText(list: SectionList, lines: readonly string[], appendedSt
 	list.add(kind, name, lines, start, lines.length);
 }
 
+const TAG_OPEN = /^<([a-z][\w-]*)(?:\s+[^<>]*)?>/;
+
+/** Split the frame into top-level tags and Markdown sections, without interpreting text inside a tag. */
+function addFrame(list: SectionList, lines: readonly string[]): void {
+	let start = 0;
+	let fence: string | undefined;
+	for (let index = 0; index < lines.length; index++) {
+		const line = lines[index];
+		const fenced = FENCE.exec(line);
+		if (fenced) {
+			if (!fence) fence = fenced[1];
+			else if (fenced[1].startsWith(fence) && !fenced[2].trim()) fence = undefined;
+			continue;
+		}
+		const tag = !fence && TAG_OPEN.exec(line)?.[1];
+		if (!tag) continue;
+		const closing = `</${tag}>`;
+		const end = lines.findIndex((part, at) => at >= index && part.trimEnd().endsWith(closing));
+		if (end < 0) continue;
+		addAppendedText(list, lines.slice(start, index), 0);
+		list.add(tag === "skills" ? "skills" : "tag", `<${tag}>`, lines, index, end + 1);
+		start = end + 1;
+		index = end;
+	}
+	addAppendedText(list, lines.slice(start), 0);
+}
+
 /**
  * The sections of the instruction texts `blocks`, a system prompt's blocks, hold, in prompt order: the `<skills>` list
  * of the first block, the template's; then, in the project prompt's block (the first that opens with
  * `<project-context>`), each context file under `<repo-rules>` and the sections of the appended text after the project
  * prompt's `<critical>` block. A prompt without those parts has none of their sections.
  */
-export function promptSections(blocks: readonly string[]): PromptSection[];
+/** `options.includeFrame` also splits the text outside those sections into top-level tags and Markdown sections. */
+export function promptSections(blocks: readonly string[], options?: { includeFrame?: boolean }): PromptSection[];
 /** Includes each section's location without changing the text or ordering. */
 export function promptSections(blocks: readonly string[], options: { withSpans: true }): PromptSectionSpan[];
-export function promptSections(blocks: readonly string[], options?: { withSpans: true }): PromptSection[] {
+export function promptSections(
+	blocks: readonly string[],
+	options?: { withSpans?: true; includeFrame?: boolean },
+): PromptSection[] {
 	const list = new SectionList(options?.withSpans === true);
 	const template = blocks[0];
+	if (options?.includeFrame) {
+		for (const block of blocks) {
+			const lines = block.split("\n");
+			const frame = block.startsWith(PROJECT_BLOCK_START) ? projectPromptFrame(lines) : undefined;
+			if (!frame) {
+				addFrame(list, lines);
+				continue;
+			}
+			const rulesStart = lineIndex(lines, REPO_RULES_OPEN, 1, frame.contextEnd);
+			const rulesEnd = lines.lastIndexOf(REPO_RULES_CLOSE, frame.contextEnd - 1);
+			if (rulesStart >= 0 && rulesEnd > rulesStart) {
+				addFrame(list, lines.slice(1, rulesStart));
+				addContextFiles(list, lines, frame.contextEnd);
+				addFrame(list, lines.slice(rulesEnd + 1, frame.contextEnd));
+			} else {
+				addFrame(list, lines.slice(1, frame.contextEnd));
+			}
+			addFrame(list, lines.slice(frame.contextEnd + 1, frame.criticalEnd + 1));
+			addAppendedText(list, lines, frame.criticalEnd + 1);
+		}
+		return list.sections;
+	}
 	if (template !== undefined && !template.startsWith(PROJECT_BLOCK_START)) {
 		const lines = template.split("\n");
 		const open = lineIndex(lines, SKILLS_OPEN, 0);
@@ -243,9 +296,17 @@ export function promptSections(blocks: readonly string[], options?: { withSpans:
  * `stored` holds, in its order.
  */
 export function changedSections(stored: readonly string[], built: readonly string[]): PromptSectionChange[] {
-	const before = new Map(promptSections(stored).map(section => [promptSectionKey(section), section]));
+	return diffPromptSections(promptSections(stored), promptSections(built));
+}
+
+/** Compares parsed sections, including those reconstructed from prompt-change messages. */
+export function diffPromptSections(
+	stored: Iterable<PromptSection>,
+	built: readonly PromptSection[],
+): PromptSectionChange[] {
+	const before = new Map(Array.from(stored, section => [promptSectionKey(section), section]));
 	const changes: PromptSectionChange[] = [];
-	for (const section of promptSections(built)) {
+	for (const section of built) {
 		const key = promptSectionKey(section);
 		const was = before.get(key);
 		before.delete(key);

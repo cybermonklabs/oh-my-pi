@@ -31,6 +31,7 @@ import type { DiscoverAuthStorageOptions } from "@oh-my-pi/pi-ai/auth-broker/dis
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
+import { filterAppendOnlyMessages } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
@@ -5249,7 +5250,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const sideImageClamp = imageClamp.sideRequestClamp();
 			return async (context: Context, transformModel: Model, request?: ProviderContextRequest): Promise<Context> => {
 				const clamp = request?.sideRequest ? sideImageClamp : imageClamp;
-				let transformed = obfuscator ? obfuscateProviderContext(obfuscator, context) : context;
+				const messages = filterAppendOnlyMessages(context.messages, transformModel);
+				let transformed = messages === context.messages ? context : { ...context, messages };
+				if (obfuscator) transformed = obfuscateProviderContext(obfuscator, transformed);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel);
@@ -5477,11 +5480,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					cacheModelKey: promptCacheModelKey(streamModel, merged.kimiApiFormat),
 				};
 				mainRequestImagePlaceholder = convertedImagePlaceholder;
+				const openAIResponsesPrefix = session.openAIResponsesPrefix(streamModel, context);
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
+					openAIResponsesPrefix,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 					onPayload: (payload, payloadModel, signal) => {
 						session.markPromptCacheDispatched(context);
+						session.recordDispatchedSystemPrompt(streamModel, context);
 						return onPayload?.(payload, payloadModel, signal);
 					},
 				});
@@ -5495,7 +5501,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// loop (side-channel, advisor, and maintenance requests use
 				// dedicated wrappers), so it owns the warmer. The replay omits the
 				// one-shot fallback-credit redemption.
-				session.startCacheWarming(streamModel, context, merged);
+				session.startCacheWarming(
+					streamModel,
+					context,
+					openAIResponsesPrefix ? { ...merged, openAIResponsesPrefix } : merged,
+				);
 				return stream;
 			},
 			cursorExecHandlers,
@@ -5522,7 +5532,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Recovery only fires on turns without tool calls and appends a new one,
 			// so streamed calls (and their speculation sessions) are never rewritten.
 			transformAssistantMessagePreservesToolCalls: true,
-			resolveFallbackTool: resolveDeviceTool,
+			resolveFallbackTool: (name, advertised) => {
+				const refusal = session?.withdrawnResponsesToolRefusal(name);
+				return refusal === undefined ? resolveDeviceTool(name, advertised) : createHeldToolStandIn(name, refusal);
+			},
 			suggestFallbackToolNames: suggestDeviceToolNames,
 			intentTracing: cfgToolsIntentTracing.get(settings),
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,

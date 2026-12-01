@@ -18,6 +18,7 @@ import {
 	pemValueCacheKey,
 	readPemValue,
 	wrapFetchForClientCertificate,
+	wrapFetchForExtraCa,
 } from "@oh-my-pi/pi-utils";
 import { isOfficialAnthropicApiUrl } from "./anthropic";
 
@@ -99,6 +100,46 @@ export function resolveAnthropicVendorBaseUrl(provider: string, baseUrl: string 
 /** Whether a request for a model of `provider` at `baseUrl` reaches OpenAI's own API. */
 export function reachesOpenAIVendor(provider: string, baseUrl: string): boolean {
 	return provider === "openai" && isOpenAIVendorUrl(resolveOpenAIVendorBaseUrl(provider, baseUrl));
+}
+
+/**
+ * Whether `OPENAI_BASE_URL` sends a request for a model of `provider` at
+ * `baseUrl` away from OpenAI's own address: the model is `openai`, its address
+ * is OpenAI's own or none, and the variable names another host.
+ */
+export function isOpenAIVendorRedirect(provider: string, baseUrl: string | undefined): boolean {
+	if (provider !== "openai") return false;
+	const configured = baseUrl || OPENAI_VENDOR_BASE_URL;
+	const resolved = resolveOpenAIVendorBaseUrl(provider, configured);
+	return resolved !== configured && !isOpenAIVendorUrl(resolved);
+}
+
+/**
+ * Whether `ANTHROPIC_BASE_URL` or Foundry mode sends a request for a model of
+ * `provider` at `baseUrl` away from the address it has: the model is
+ * `anthropic`, and {@link resolveAnthropicVendorBaseUrl} answers another
+ * address, which is not Anthropic's own.
+ */
+export function isAnthropicVendorRedirect(provider: string, baseUrl: string | undefined): boolean {
+	if (provider !== "anthropic") return false;
+	const configured = baseUrl || ANTHROPIC_VENDOR_BASE_URL;
+	const resolved = resolveAnthropicVendorBaseUrl(provider, configured);
+	return resolved !== configured && !isOfficialAnthropicApiUrl(resolved);
+}
+
+/**
+ * The fetch a request that sends a vendor's key uses. The caller's fetch wins.
+ * Without one, a request a variable or Foundry mode `redirected` away from the
+ * vendor's own address trusts the `NODE_EXTRA_CA_CERTS` CA, as chat does; any
+ * other request keeps `fetchImpl` as it is.
+ */
+export function vendorRequestFetch(
+	callerFetch: FetchImpl | undefined,
+	redirected: boolean,
+	fetchImpl: FetchImpl = fetch,
+): FetchImpl {
+	if (callerFetch) return callerFetch;
+	return redirected ? wrapFetchForExtraCa(fetchImpl) : fetchImpl;
 }
 
 /** Only one of `CLAUDE_CODE_CLIENT_CERT` and `CLAUDE_CODE_CLIENT_KEY` is set. */

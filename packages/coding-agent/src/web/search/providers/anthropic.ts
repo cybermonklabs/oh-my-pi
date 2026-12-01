@@ -24,8 +24,13 @@ import {
 	anthropicApiVersionAcceptsSamplingParams,
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
-import { resolveAnthropicVendorBaseUrl, withAnthropicVendorTls } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
-import { $env, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
+import {
+	isAnthropicVendorRedirect,
+	resolveAnthropicVendorBaseUrl,
+	vendorRequestFetch,
+	withAnthropicVendorTls,
+} from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
+import { $env } from "@oh-my-pi/pi-utils";
 import type { AnthropicApiResponse, AnthropicCitation } from "../../../web/search/types";
 import type { SearchCitation, SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
@@ -336,7 +341,12 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 	const plan = planQuery(params.query, parsed);
 	// Search goes where chat goes: `ANTHROPIC_BASE_URL`, or Foundry's address with its client certificate.
 	const baseUrl = resolveAnthropicVendorBaseUrl(params.model.provider, params.model.baseUrl);
-	const fetchImpl = withAnthropicVendorTls(params.fetch ?? wrapFetchForExtraCa(fetch), params.model.provider, baseUrl);
+	const redirected = isAnthropicVendorRedirect(params.model.provider, params.model.baseUrl);
+	const fetchImpl = withAnthropicVendorTls(
+		vendorRequestFetch(params.fetch, redirected),
+		params.model.provider,
+		baseUrl,
+	);
 	const response = await withAuth(
 		keyOrResolver,
 		async key => {

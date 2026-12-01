@@ -14,6 +14,7 @@
 
 ### Added
 
+- The Responses provider can replay a session's first tool declarations, reasoning and text format, with effort changes carried in `configuration_update` items. On append-only models, the first request can retry without strict tools under the usual rules. Once a prefix is recorded, a strict-schema refusal retries only if it names a strict function in the kept tool list.
 - Added **Anthropic Console** to `/login`: sign in with a Claude Console account to use Claude models billed to your Console organization, without creating an API key. Console logins sit alongside Claude Pro/Max logins for the same organization.
 - `UserMessage` has an optional `tag`, a caller correlation id that stays with the message and is never sent to providers ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar))
 - Added `isCreditBalanceTooLow` and `calculateCreditBalanceBackoffMs` for Anthropic's empty-prepaid-balance rejection, and `parseHttpErrorBody` and `httpErrorReason` for reading a provider's `<status> <JSON body>` error ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
@@ -34,6 +35,8 @@
 - Added `bedrockSendsForcedToolChoice()` to `@oh-my-pi/pi-ai/providers/amazon-bedrock`, whether a forced tool choice goes out forced on a Bedrock model (not on a model that takes no forced tool use, nor on a prefix-bound line thinking on the request, which gets `auto`); `openAICompletionsSendsNonDefaultToolChoice()` to `@oh-my-pi/pi-ai/providers/openai-completions`, whether a chat completions request sends a `tool_choice` other than `auto` under the compat it resolves for the request (the `whenThinking` view with thinking on), and `openAICompletionsReasoningOptions()` to `@oh-my-pi/pi-ai`, the reasoning a request hands that provider; and `mapOpenAIResponsesToolChoiceForTools()` to `@oh-my-pi/pi-ai/providers/openai-responses`, the `tool_choice` a Responses request sends for the tools it offers; each provider decides its request's `tool_choice` by its own
 - Added `@oh-my-pi/pi-ai/providers/wire-model` with `wireModel()`, the model a request on a model goes out as, as `streamSimple` dispatches it: Factory Droid's route model for its wire (`factoryDroidRouteModel()`), GitLab Duo's upstream model (`gitLabDuoUpstreamModel()`), Kimi Code's and Synthetic's model for the selected API format (`kimiRequestModel()`, `syntheticRequestModel()`, from `openAIAnthropicShimModel()`), or the model a provider's `prepareModel` hook prepares (Cloudflare AI Gateway's reroutes); the model itself elsewhere
 - Added `promptCacheModelKey` to `AssistantMessage`: the model the request went out as, as the host's prompt cache keys it (provider, id, wire API and endpoint), which the coding agent stamps on a main reply so a resumed session tells a cache entry another server holds from its own; no provider puts it on an upstream request (the pi-native transport forwards it to its gateway with the rest of the message)
+- Added OpenAI Responses support for prompt changes and additional tools at their position in conversation history, without rewriting the initial instructions or tool list
+- Added `isAppendOnlyModel()` to identify prefix-bound OpenAI Responses models that use the developer system role.
 
 ### Changed
 

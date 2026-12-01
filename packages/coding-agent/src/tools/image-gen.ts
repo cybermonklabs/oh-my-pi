@@ -346,7 +346,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						// generation request waits for the resume, and reads the model-call
 						// guards again as it goes out; with no fetch from the caller, the
 						// held fetch is the image client's own default.
-						fetch: pauseHeldFetch(ctx.fetch ?? defaultImageFetch(resolvedModel), resolvedModel),
+						fetch: pauseHeldFetch(ctx.fetch ?? defaultImageFetch(resolvedModel, resolvedCarrier), resolvedModel),
 						signal: requestSignal,
 						carrier: resolvedCarrier,
 						sessionId,
