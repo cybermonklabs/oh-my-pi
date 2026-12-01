@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The status line and `/context` count each image as the notice sent in its place when `images.blockImages` is on or the model cannot read images, and retry fallback judges each candidate model by the request that model would be sent ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
