@@ -29,6 +29,8 @@ import {
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
 const utf8Decoder = new TextDecoder("utf-8");
+/** A read from an offset: a U+FEFF there is the text's own character, not a byte order mark. */
+const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** A listing of a directory that does not exist (or is a file): empty, not a fault. */
 function isMissingDirectory(err: unknown): boolean {
@@ -1603,7 +1605,7 @@ export class FileSessionStorage implements SessionStorage {
 		const { size } = await fsp.stat(path);
 		if (offset >= size) return { text: "", size };
 		const end = maxBytes === undefined ? undefined : offset + Math.max(0, maxBytes);
-		return { text: await Bun.file(path).slice(offset, end).text(), size };
+		return { text: utf8DecoderKeepingBom.decode(await Bun.file(path).slice(offset, end).bytes()), size };
 	}
 
 	readChunks(path: string, fromByte?: number): AsyncIterable<Uint8Array> {
@@ -1620,12 +1622,14 @@ export class FileSessionStorage implements SessionStorage {
 			const bytes = await inflateArchivedBytes(path);
 			const head = utf8Decoder.decode(bytes.subarray(0, prefixBytes));
 			const tail =
-				suffixBytes > 0 ? utf8Decoder.decode(bytes.subarray(Math.max(0, bytes.length - suffixBytes))) : "";
+				suffixBytes > 0
+					? utf8DecoderKeepingBom.decode(bytes.subarray(Math.max(0, bytes.length - suffixBytes)))
+					: "";
 			return [head, tail];
 		}
 		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
 			utf8Decoder.decode(head),
-			utf8Decoder.decode(tail),
+			utf8DecoderKeepingBom.decode(tail),
 		]);
 	}
 
@@ -2281,7 +2285,8 @@ function decodeChunkByteRange(chunk: string, startByte: number, endByte: number,
 	if (startByte === 0 && endByte === chunkSize) return chunk;
 	if (chunk.length === chunkSize) return chunk.slice(startByte, endByte);
 	const bytes = Buffer.from(chunk, "utf-8");
-	return utf8Decoder.decode(bytes.subarray(startByte, endByte));
+	// The chunk is stored text: a U+FEFF anywhere in it is a character, as readText returns it.
+	return utf8DecoderKeepingBom.decode(bytes.subarray(startByte, endByte));
 }
 
 function materializeMemoryEntry(entry: MemoryFileEntry): string {
