@@ -1898,6 +1898,69 @@ async fn a_walk_that_does_not_follow_links_gets_no_cached_listing_through_a_syml
 	);
 }
 
+/// A walk that follows links caches the listing of `outside/<b>` under the
+/// path `root/a/<b>` while `root/a` links to `outside`. A walk that does not
+/// follow links is not served that listing when `a` is a real directory
+/// again at its own listing and is swapped for the link once more just
+/// before the cache lookup of `a/<b>`: the lookup stats `<b>` relative to the
+/// handle of the `a` it listed, not by path through the link. Where the
+/// cache keeps no listings there is no lookup to swap at, and only what the
+/// walk lists is checked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_walk_that_does_not_follow_links_gets_no_cached_listing_through_a_swapped_ancestor() {
+	let tmp = TempDir::new("cached-ancestor");
+	let base = tmp.path().to_path_buf();
+	// A name no other test's stat hook names.
+	let b = format!("b-{}", base.file_name().expect("named").to_string_lossy());
+	for file in [format!("root/a/{b}/inside.txt"), format!("outside/{b}/secret.txt")] {
+		let path = base.join(file);
+		std::fs::create_dir_all(path.parent().expect("a parent")).expect("parent is created");
+		std::fs::write(&path, "").expect("file is written");
+	}
+	let root = base.join("root");
+	let cache = leaked_cache(1 << 20);
+	let filter = |_: &mut Worker<'_>, _: &mut Entry<'_>| Action::Continue;
+	let cached = listings_cached(&root).await;
+	settle();
+	swap_ancestor(&base);
+	let following = Options { hidden: true, follow_links: true, ..Options::default() };
+	let linked = collect_in(&Fs::native(), &root, &following, true, filter, Some(cache))
+		.await
+		.expect("walk through the link");
+	assert!(
+		linked.iter().any(|entry| lossy(&entry).contains("secret")),
+		"the link's target is listed"
+	);
+	std::fs::remove_file(base.join("root/a")).expect("the link is removed");
+	std::fs::rename(base.join("parked"), base.join("root/a")).expect("a is back");
+	let swapped = Arc::new(parking_lot::Mutex::new(None));
+	let (ran, hooked) = (Arc::clone(&swapped), base.clone());
+	crate::fs::seam::before_stat(&b, move |open| {
+		swap_ancestor(&hooked);
+		*ran.lock() = Some(open);
+	});
+	let plain = Options { hidden: true, ..Options::default() };
+	let got = collect_in(&Fs::native(), &root, &plain, true, filter, Some(cache))
+		.await
+		.expect("walk");
+	let paths: Vec<String> = got.iter().map(|entry| lossy(&entry)).collect();
+	if cached {
+		assert_eq!(*swapped.lock(), Some(Open::Stat), "the swap ran at the cache lookup");
+	}
+	assert!(
+		!paths.iter().any(|path| path.contains("secret")),
+		"served the listing cached through the swapped ancestor: {paths:?}"
+	);
+}
+
+/// Parks `root/a` below `base` and links `root/a` to `outside`.
+#[cfg(unix)]
+fn swap_ancestor(base: &Path) {
+	std::fs::rename(base.join("root/a"), base.join("parked")).expect("a is parked");
+	std::os::unix::fs::symlink(base.join("outside"), base.join("root/a")).expect("a is a link");
+}
+
 /// A batch served from the cache carries no directory; its consumer opens the
 /// files below the walk's root handle, which refuses a directory swapped for
 /// a symlink since the listing. Where the cache keeps no listings the batch
