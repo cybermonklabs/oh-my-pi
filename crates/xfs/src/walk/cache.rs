@@ -246,7 +246,7 @@ impl Cache {
 						// `.git/info/exclude` is read through a final symlink,
 						// as git reads it; the others through one only under
 						// `follow`.
-						source_stamp(session, scratch, start, follow || index == EXCLUDE).await
+						source_stamp(session, scratch, start, follow).await
 					},
 				};
 				if stamp != ignores.stamps[index] {

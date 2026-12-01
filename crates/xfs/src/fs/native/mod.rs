@@ -84,10 +84,10 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 /// function, so that its test runs on every platform.
 #[cfg(any(windows, test))]
 const fn attributes_type(attributes: u32) -> super::FileType {
-	if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		super::FileType::Symlink
-	} else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+	if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
 		super::FileType::Dir
+	} else if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		super::FileType::Symlink
 	} else {
 		super::FileType::File
 	}
