@@ -1059,7 +1059,9 @@ describe("system prompt of a resumed session", () => {
 
 	// The same restore, kept while the file goes back to X and a skill and command refresh reads it again: the rebuild
 	// renders the stored bytes, which stay the base, and that render is this process's own build from then on. The
-	// next request tells the file reverted after the notice of Z, keeps the prefix, and gives Z as current no more.
+	// next request tells the file reverted after the notice of Z, keeps the prefix, and gives Z as current no more. The
+	// row holds that a rebuild which renders the stored bytes into the kept base moves the stand-in build with it, so the
+	// live sections are read again from that render rather than from the build read before it.
 	it("R4: a skill and command refresh after the context file went back tells the file reverted", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());

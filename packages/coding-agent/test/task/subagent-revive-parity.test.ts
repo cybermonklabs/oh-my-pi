@@ -179,6 +179,8 @@ const OPTION_COMPARES = {
 	systemPromptTemplate: "data",
 	// Set only by `/tan` for its clone.
 	tanParent: "data",
+	// Held: the live build the session parked with (`session_init.livePromptBuild`), read at a revive from the newest
+	// parking record; `/tan` passes its parent's to a clone.
 	livePromptBuild: "data",
 	taskPromptCacheKey: "data",
 	titleSystemPrompt: "data",
