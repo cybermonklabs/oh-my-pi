@@ -577,6 +577,7 @@ where
 	let _stop_on_exit = stop.clone().on_drop();
 	let spawned = FS_RUNTIME.spawn(async move {
 		let _guard = profile_region(tag);
+		tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 		let _work = native_work();
 		let mut work = pin!(stop.scope(work(fs)));
 		let scoped = future::poll_fn(|cx| {
