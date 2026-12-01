@@ -6,6 +6,7 @@
 
 - Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude and get the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
 - Vercel AI Gateway model discovery now uses the default gateway URL when the configured base URL is empty or whitespace, instead of fetching nothing ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Model discovery for built-in `openai` and `anthropic` models now follows `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL`, and in Foundry mode follows `FOUNDRY_BASE_URL` with the client certificate. Discovered models keep the vendor's own address, so the model cache stays valid after the variable is unset ([#21244](https://github.com/can1357/oh-my-pi/pull/21244) by [@sjawhar](https://github.com/sjawhar))
 ### Added
 
 - `promptCacheSessionHeader` and `sessionHeader` (KDL `prompt-cache-session-header`, `session-header`) accept any header name
