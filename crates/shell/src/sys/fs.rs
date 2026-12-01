@@ -1530,9 +1530,7 @@ mod tests {
 		fn pending(p: FsPoll<Box<dyn File>>) -> Box<dyn crate::bash::FsPending<Box<dyn File>>> {
 			match p {
 				FsPoll::Pending(p) => p,
-				FsPoll::Ready(_) => {
-					panic!("a one-way FIFO open with no other end must not complete synchronously")
-				},
+				FsPoll::Ready(_) => panic!("a one-way FIFO open must not complete synchronously"),
 			}
 		}
 
@@ -1546,17 +1544,6 @@ mod tests {
 				}
 				assert!(Instant::now() < deadline, "open never completed");
 				thread::park_timeout(Duration::from_millis(100));
-			}
-		}
-
-		/// The file a write-only open of a FIFO whose reader's open is in
-		/// flight gives, now or once it completes. The reader counts once its
-		/// helper thread is inside `open(2)`; whether it got there first is up
-		/// to the scheduler, and either way the open does not wait.
-		fn opened(p: FsPoll<Box<dyn File>>) -> Box<dyn File> {
-			match p {
-				FsPoll::Ready(r) => r.unwrap(),
-				FsPoll::Pending(mut p) => finish(&mut p),
 			}
 		}
 
@@ -1609,14 +1596,46 @@ mod tests {
 			fs::remove_file(host_path(&path).unwrap()).unwrap();
 		}
 
+		/// A FIFO opened for writing only goes to the helper thread even when
+		/// a reader has it open, so no `O_NONBLOCK` writer open is tried on a
+		/// FIFO that exists when the open starts: under gVisor before
+		/// google/gvisor@d6786915 one that fails with `ENXIO` (no reader yet)
+		/// counts as a writer for a moment, and a reader then inside a blocking
+		/// open of the FIFO returns with no writer and reads end of file, while
+		/// the shell's real writer waits for a reader for ever.
+		#[test]
+		fn writing_a_fifo_is_left_to_the_helper_even_with_a_reader() {
+			let path = fifo();
+			let host = host_path(&path).unwrap().to_path_buf();
+			let mut reader = fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&host)
+				.unwrap();
+			let mut w = pending(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
+			let mut writer = finish(&mut w);
+			let waker = Waker::noop();
+			assert!(matches!(
+				writer.poll_write(&mut Context::from_waker(waker), b"x"),
+				Poll::Ready(Ok(1))
+			));
+			drop(writer);
+			let mut got = Vec::new();
+			reader.read_to_end(&mut got).unwrap();
+			assert_eq!(got, b"x");
+			fs::remove_file(&host).unwrap();
+		}
+
 		/// `mkfifo f; echo x > f & . f` in one engine thread: both ends live
 		/// on this thread, so neither read nor write may wait in the kernel.
+		/// Each open is pending, as every one-way FIFO open is.
 		#[test]
 		fn both_ends_of_a_fifo_on_one_thread_never_block() {
 			let path = fifo();
 			let mut r = pending(StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
-			let mut writer = opened(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
+			let mut w = pending(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
 			let mut reader = finish(&mut r);
+			let mut writer = finish(&mut w);
 			assert_eq!(reader.kind(), FileKind::Pipe);
 			let flag = Arc::new(Flag::default());
 			let waker = Waker::from(Arc::clone(&flag));
