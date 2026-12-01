@@ -829,6 +829,64 @@ describe("AgentSession aside delivery", () => {
 		await manager.dispose();
 	}, 15_000);
 
+	it("discards an idle delivery when disposal starts during the cancelled preparation's generation check", async () => {
+		const mock = createMockModel({ provider: "openai", id: "gpt-test", responses: [{ content: ["done"] }] });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
+		settings.setModelRole("default", `${mock.model.provider}/${mock.model.id}`);
+		const current = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings,
+			modelRegistry: new ModelRegistry(authStorage),
+			toolRegistry: new Map(),
+		});
+		session = current;
+		const record: CustomMessage = {
+			role: "custom",
+			customType: "test-result",
+			content: "CANCELLED_IDLE_RESULT",
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+		current.yieldQueue.register<CustomMessage>(record.customType, { build: ([message]) => message ?? null });
+		const receipt = current.yieldQueue.enqueueWithReceipt(record.customType, record);
+		const emit = spyOn(agent, "emitExternalEvent");
+		const state = agent.state;
+		const controller = new AbortController();
+		const flush = current.yieldQueue.flush("idle", controller.signal);
+		controller.abort();
+
+		// The idle flush reads agent.state after its first disposal check, before it tries to commit
+		// the cancelled preparation. Queue dispose at that read: it runs when the generation check
+		// yields, even though there was no session switch.
+		Object.defineProperty(agent, "state", {
+			configurable: true,
+			get() {
+				Reflect.deleteProperty(agent, "state");
+				queueMicrotask(() => {
+					void current.dispose();
+				});
+				return state;
+			},
+		});
+
+		await Promise.all([
+			flush,
+			expect(receipt).rejects.toThrow(new Error("Session disposed before the records reached it")),
+		]);
+		expect(current.isDisposed).toBe(true);
+		expect(emit).not.toHaveBeenCalledWith({ type: "message_end", message: record });
+		expect(agent.state.messages).not.toContain(record);
+		expect(mock.calls).toHaveLength(0);
+	});
+
 	it("a stranded aside queued during an aborted turn does not leak into the target session (switchSession)", async () => {
 		const sessionDir = path.join(tempDir.path(), "sessions");
 		const modelRegistry = new ModelRegistry(authStorage);
