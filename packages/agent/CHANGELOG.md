@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Native Responses compaction resolves configured request headers, including command-backed headers.
+
 ## [18.16.0] - 2026-11-02
 
 ### Changed
