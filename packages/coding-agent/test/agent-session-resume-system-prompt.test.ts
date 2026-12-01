@@ -3,6 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -48,6 +49,13 @@ interface ProcessInputs {
 	cacheWriteTtl?: "5m" | "1h";
 	/** The extensions the process loads, as the CLI loads them; none unless given. */
 	extensions?: ExtensionFactory[];
+	/**
+	 * The skills the process starts with, a fixed list the extensions' `resources_discover` directories add to at
+	 * startup, as a subagent's inherited list is; none unless given.
+	 */
+	skills?: Skill[];
+	/** The operator's custom system prompt, rendered through the custom prompt template; the bundled prompt unless given. */
+	customSystemPrompt?: string;
 }
 
 interface ProcessRun {
@@ -171,10 +179,12 @@ describe("system prompt of a resumed session", () => {
 			settings,
 			model,
 			systemPrompt: inputs.systemPrompt,
+			customSystemPrompt: inputs.customSystemPrompt,
 			appendSystemPrompt: inputs.appendSystemPrompt,
 			contextFiles:
 				inputs.agentsMd === undefined ? undefined : [{ path: tempDir.join("AGENTS.md"), content: inputs.agentsMd }],
-			skills: [],
+			skills: inputs.skills ?? [],
+			mergeDiscoveredSkillPaths: inputs.skills !== undefined,
 			extensions: inputs.extensions,
 		});
 		try {
@@ -1492,5 +1502,292 @@ describe("system prompt of a resumed session", () => {
 		const notices = instructionSectionNotices(first);
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toContain("Build with ninja.");
+	}, 30_000);
+
+	/** An extension whose tool is on from the start, like {@link envoyExtension}: a second device under `xd://`. */
+	const envoySendExtension: ExtensionFactory = pi => {
+		pi.registerTool({
+			name: "envoy_send",
+			label: "Envoy send",
+			description: "Sends an Envoy message to another session.",
+			parameters: type({}),
+			async execute() {
+				return { content: [{ type: "text", text: "sent" }] };
+			},
+		});
+	};
+
+	// A device the transcript's record does not list is mounted when this process starts: the live tool names a cell
+	// calls differ from the restored ones, while the system prompt keeps the stored bytes. A rebuild that renders the
+	// build the stored prompt stands in for again keeps those bytes and commits the tool definitions beside them; it
+	// keeps `eval`'s restored names, so the tool definitions stay as the transcript's last request declared them, and
+	// the mount notice tells the model of the device.
+	it("R4: a rebuild that renders the stand-in build again keeps the restored eval names while a device the record lacks is mounted", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, extensions: [envoyExtension] },
+			["first"],
+			undefined,
+			startExtensions,
+		);
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, extensions: [envoyExtension, envoySendExtension] },
+			[],
+			live.sessionFile,
+			async session => {
+				await startExtensions(session);
+				await session.refreshBaseSystemPrompt();
+				await deliverCard(session, "A phase card arrived.");
+			},
+		);
+
+		const lastBefore = live.requests.at(-1);
+		const [first] = resumed.requests;
+		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+		// Preconditions: the transcript's prompt has the `xd://` catalog section, which lists the one device, and so do
+		// the names a cell calls.
+		expect(textOf(lastBefore.system)).toContain("xd://envoy_inbox");
+		expect(textOf(lastBefore.system)).not.toContain("envoy_send");
+		expect(evalDescription(lastBefore)).toContain("`envoy_inbox`");
+		expect(evalDescription(lastBefore)).not.toContain("envoy_send");
+		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(lastBefore.system));
+		expect(evalDescription(first)).toBe(evalDescription(lastBefore));
+		expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(lastBefore.tools));
+		const mounted = mountNotices(first);
+		expect(mounted).toHaveLength(1);
+		expect(mounted[0]).toContain("xd://envoy_send");
+	}, 30_000);
+
+	/** The operator's custom system prompt: its render has no `xd://` catalog section, mounted devices or not. */
+	const CUSTOM_PROMPT = "You are the parser review agent of this repository.";
+
+	/** An extension whose device is registered but off until a tool-set apply mounts it. */
+	const inactiveDeviceExtension: ExtensionFactory = pi => {
+		pi.registerTool({
+			name: "envoy_send",
+			label: "Envoy send",
+			description: "Sends an Envoy message to another session.",
+			parameters: type({}),
+			defaultInactive: true,
+			async execute() {
+				return { content: [{ type: "text", text: "sent" }] };
+			},
+		});
+	};
+
+	// A custom system prompt, whose render lists no device, under a held `includeModelInPrompt` change that the
+	// configuration set back before the restart: the resumed process restores the stored prompt for the held setting,
+	// its own build having the stored bytes. After the restore, a forced tool-set apply mounts a device and rebuilds
+	// the prompt, which keeps the stored bytes, so the kept stored prompt stays the base while the live tool names a
+	// cell calls gain the device. The commit keeps `eval`'s restored names, so the tool definitions stay as the
+	// transcript's last request declared them.
+	it("R4: a tool-set apply that mounts a device under a custom prompt keeps the restored eval names", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const builtUnder = `${OVERLAY}includeModelInPrompt: true\n`;
+		await Bun.write(overlay, builtUnder);
+		const inputs = {
+			agentsMd: "Build with make.",
+			appendSystemPrompt: ROLE,
+			customSystemPrompt: CUSTOM_PROMPT,
+			overlay,
+			extensions: [inactiveDeviceExtension],
+		};
+		setClock(0);
+		const live = await runProcess(tempDir, inputs, [], undefined, async (session, _sessionManager, settings) => {
+			await session.prompt("first");
+			await reloadOverlay({ session, settings, overlay }, `${OVERLAY}includeModelInPrompt: false\n`);
+			setClock(MINUTE_MS);
+			await session.prompt("after the change");
+		});
+		await Bun.write(overlay, builtUnder);
+		setClock(2 * MINUTE_MS);
+		let withheld: string[] | undefined;
+		const resumed = await runProcess(tempDir, inputs, [], live.sessionFile, async session => {
+			await startExtensions(session);
+			await session.setActiveToolPresentation(
+				[...session.getEnabledToolNames(), "envoy_send"],
+				[...session.getMountedXdevToolNames(), "envoy_send"],
+				true,
+			);
+			withheld = session.withheldPromptBuild;
+			await deliverCard(session, "A phase card arrived.");
+		});
+
+		const [stored, held] = live.requests;
+		const [first] = resumed.requests;
+		if (!stored || !held || !first) throw new Error("Expected both processes' requests");
+		// Preconditions: the custom prompt has no `xd://` section and renders the model; the first process held the
+		// change on it; the device is not among the names a cell calls; the stored prompt is still kept after the apply.
+		expect(textOf(stored.system)).toContain(CUSTOM_PROMPT);
+		expect(textOf(stored.system)).toContain("- Model:");
+		expect(textOf(stored.system)).not.toContain("xd://");
+		expect(withoutCacheControl(held.system)).toBe(withoutCacheControl(stored.system));
+		expect(evalDescription(held)).not.toContain("envoy_send");
+		expect(withheld).toBeDefined();
+		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(held.system));
+		expect(evalDescription(first)).toBe(evalDescription(held));
+		expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(held.tools));
+	}, 30_000);
+
+	/** The block {@link appendingExtension} appends to the system prompt. */
+	const HOOK_BLOCK = "Ask the code graph before you read a file.";
+
+	/** An extension whose `before_agent_start` handler appends a block to the system prompt, as pi-codegraph's does. */
+	const appendingExtension: ExtensionFactory = pi => {
+		pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, HOOK_BLOCK] }));
+	};
+
+	// Each run's preparation builds the extension's prompt on the base, the kept stored prompt after the resume. The
+	// compaction releases that prompt at the run's first request, after the preparation: the extension's prompt is
+	// rebased onto this process's own build, so the request carries the context file's current text and the hook's
+	// block, and the notice that told the file while the stored prompt was kept is left out.
+	it("R4: the compaction under an extension's appended block sends the context file's current text with the block and no section notice", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		await Bun.write(overlay, COMPACTING_OVERLAY);
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay, extensions: [appendingExtension] },
+			[LONG_OPENING],
+			undefined,
+			startExtensions,
+		);
+		let keptNotices = 0;
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, overlay, extensions: [appendingExtension] },
+			[],
+			live.sessionFile,
+			async session => {
+				await startExtensions(session);
+				await session.prompt("after the resume");
+				await session.compact();
+				await session.prompt("after the compaction");
+				keptNotices = contextSectionNotices(session);
+			},
+		);
+
+		const lastBefore = live.requests.at(-1);
+		const [restored] = resumed.requests;
+		const afterCompaction = resumed.requests.at(-1);
+		if (!lastBefore || !restored || !afterCompaction) throw new Error("Expected both processes' requests");
+		// Preconditions: the stored prompt went out under the hook's block, and its notice told the file's new text; the
+		// compaction summarized the opening.
+		expect(withoutCacheControl(restored.system)).toBe(withoutCacheControl(lastBefore.system));
+		expect(copiesIn(restored.system, HOOK_BLOCK)).toBe(1);
+		const told = instructionSectionNotices(restored);
+		expect(told).toHaveLength(1);
+		expect(told[0]).toContain("Build with ninja.");
+		expect(copiesIn(afterCompaction.messages, "Read the parser module")).toBe(0);
+		// The request after the compaction carries the file's text and the hook's block, and no notice.
+		const system = withoutCacheControl(afterCompaction.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(copiesIn(afterCompaction.system, HOOK_BLOCK)).toBe(1);
+		expect(textOf(afterCompaction.system).trimEnd().endsWith(HOOK_BLOCK)).toBe(true);
+		expect(instructionSectionNotices(afterCompaction)).toEqual([]);
+		expect(keptNotices).toBe(1);
+	}, 60_000);
+
+	// A settings change held on the bound prompt under the same extension, in the process that holds it: each run's
+	// preparation builds the extension's prompt on the held base. The compaction leaves the cache entry unreadable, so
+	// the held rebuild goes out at the next run's first request, after that run's preparation: the extension's prompt
+	// is rebased onto the rebuilt base, and the request carries the change with the hook's block, as a process started
+	// on the changed settings sends it.
+	it("a held settings change that goes out at a compaction under an extension's appended block sends the rebuilt prompt with the block", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		await Bun.write(overlay, `${COMPACTING_OVERLAY}personality: default\n`);
+		const inputs = {
+			agentsMd: "Build with make.",
+			appendSystemPrompt: ROLE,
+			overlay,
+			extensions: [appendingExtension],
+		};
+		const live = await runProcess(tempDir, inputs, [], undefined, async (session, _sessionManager, settings) => {
+			await startExtensions(session);
+			await session.prompt(LONG_OPENING);
+			await reloadOverlay({ session, settings, overlay }, `${COMPACTING_OVERLAY}personality: pragmatic\n`);
+			await session.prompt("after the change");
+			await session.compact();
+			await session.prompt("after the compaction");
+		});
+		// What a process started on the changed settings sends.
+		const fresh = await runProcess(tempDir, inputs, ["a fresh session"], undefined, startExtensions);
+
+		const [opening, held] = live.requests;
+		const afterCompaction = live.requests.at(-1);
+		const changed = fresh.requests[0];
+		if (!opening || !held || !afterCompaction || !changed) throw new Error("Expected both processes' requests");
+		// Preconditions: the change was held on the bound prompt under the hook's block, and the compaction summarized
+		// the opening.
+		expect(withoutCacheControl(held.system)).toBe(withoutCacheControl(opening.system));
+		expect(copiesIn(opening.system, HOOK_BLOCK)).toBe(1);
+		expect(withoutCacheControl(changed.system)).not.toBe(withoutCacheControl(opening.system));
+		expect(copiesIn(afterCompaction.messages, "Read the parser module")).toBe(0);
+		// The request after the compaction carries the rebuilt prompt with the hook's block after it.
+		expect(withoutCacheControl(afterCompaction.system)).toBe(withoutCacheControl(changed.system));
+		expect(copiesIn(afterCompaction.system, HOOK_BLOCK)).toBe(1);
+		expect(textOf(afterCompaction.system).trimEnd().endsWith(HOOK_BLOCK)).toBe(true);
+	}, 60_000);
+
+	/** A skill whose `SKILL.md` is written under `dir`, named after its directory. */
+	async function writeSkill(dir: string, name: string, description: string): Promise<Skill> {
+		const baseDir = `${dir}/${name}`;
+		const filePath = `${baseDir}/SKILL.md`;
+		await Bun.write(filePath, `---\ndescription: ${description}\n---\n\n# ${name}\n`);
+		return { name, description, filePath, baseDir, source: "extension:user" };
+	}
+
+	// An extension adds its skill directory in `resources_discover`, whose startup refresh rebuilds the prompt with the
+	// skills it holds. The stored prompt lists the skills the directory held then; a skill added to it since makes the
+	// refresh's build differ from the stored prompt in the `<skills>` section alone. The stored prompt is kept, and the
+	// first request's section notice gives the list as it is now.
+	it("R4: a skill an extension adds at the startup refresh keeps the stored prompt and tells the skills list in its section notice", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const extensionSkills = tempDir.join("extension-skills");
+		const parser = await writeSkill(tempDir.join("skills"), "parser-review", "Reviews parser changes.");
+		await writeSkill(extensionSkills, "envoy-cards", "Answers Envoy cards.");
+		const skillsExtension: ExtensionFactory = pi => {
+			pi.on("resources_discover", () => ({ skillPaths: [extensionSkills] }));
+		};
+		const inputs = {
+			agentsMd: "Build with make.",
+			appendSystemPrompt: ROLE,
+			extensions: [skillsExtension],
+			skills: [parser],
+		};
+		const live = await runProcess(tempDir, inputs, ["first"], undefined, startExtensions);
+		// The extension's directory gains a skill while no process runs.
+		await writeSkill(extensionSkills, "legion-phases", "Reports Legion phases.");
+		const resumed = await runProcess(tempDir, inputs, [], live.sessionFile, async session => {
+			await startExtensions(session);
+			await session.prompt("second");
+		});
+
+		const lastBefore = live.requests.at(-1);
+		const [first] = resumed.requests;
+		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+		// Precondition: the stored prompt lists the skills the directory held then.
+		expect(textOf(lastBefore.system)).toContain("- envoy-cards: Answers Envoy cards.");
+		expect(textOf(lastBefore.system)).not.toContain("legion-phases");
+		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(lastBefore.system));
+		expect({
+			continues: continuesCachedPrompt(lastBefore, first),
+			difference: firstPromptDifference(lastBefore, first),
+		}).toEqual({ continues: true, difference: undefined });
+		const notices = instructionSectionNotices(first);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("<skills>");
+		expect(notices[0]).toContain("- legion-phases: Reports Legion phases.");
+		expect(notices[0]).toContain("- envoy-cards: Answers Envoy cards.");
 	}, 30_000);
 });
