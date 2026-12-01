@@ -70,6 +70,7 @@
 - Session titles are more reliable with small local models ([#17386](https://github.com/can1357/oh-my-pi/issues/17386))
 - The "Could not restore model" warning now explains how to log in again ([#12024](https://github.com/can1357/oh-my-pi/issues/12024))
 - The browser tool shows Authorization, Cookie, Set-Cookie and Proxy-Authorization header values as `[redacted]` in both `request(id)` and `requests()`, and its description says so ([#19582](https://github.com/can1357/oh-my-pi/issues/19582), [#20427](https://github.com/can1357/oh-my-pi/pull/20427) by [@JamieJ5926](https://github.com/JamieJ5926))
+- RPC `steer_subagent` handles slash input as RPC `steer` does in every subagent state: an extension command is refused, and custom and file slash commands are sent as typed instead of run ([#21197](https://github.com/can1357/oh-my-pi/pull/21197) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
@@ -178,7 +179,8 @@
 - Fixed the Tape not reopening from `/hub` after the tray was hidden with the Tape open ([#21152](https://github.com/can1357/oh-my-pi/pull/21152) by [@sjawhar](https://github.com/sjawhar))
 - Mnemopi first-turn auto-recall no longer holds the first prompt while the embedder is busy (for example during an embedding rebuild); after 10 seconds it recalls by keyword instead ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
 - `timeout` in the bash tool now waits for a command that handles its signal instead of killing it 1 s later; `KILL` comes only with `-k`, as with GNU `timeout` ([#21166](https://github.com/can1357/oh-my-pi/issues/21166))
-- RPC `cancel_subagent` and `steer_subagent` now reach a subagent between two turns of its run, a steer to a subagent with no open run waits for its next run, and the Python and Rust SDKs no longer give a late failure to another pending call ([#21197](https://github.com/can1357/oh-my-pi/pull/21197) by [@sjawhar](https://github.com/sjawhar))
+- RPC `cancel_subagent` and `steer_subagent` now reach a subagent between two turns of its run; a steer with no open run waits for the next one and answers `held: true` ([#21197](https://github.com/can1357/oh-my-pi/pull/21197) by [@sjawhar](https://github.com/sjawhar))
+- The Python and Rust RPC SDKs no longer hand a late failure response to another pending call of the same command ([#21197](https://github.com/can1357/oh-my-pi/pull/21197) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 

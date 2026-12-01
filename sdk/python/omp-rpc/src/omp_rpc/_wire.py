@@ -1809,6 +1809,11 @@ class ClearContextResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class SteerSubagentResult:
+    held: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class LiveConnectResult:
     voice: str
     sdp_answer: str
@@ -3424,6 +3429,13 @@ def parse_clear_context_result(value: object, path: str = "ClearContextResult") 
     )
 
 
+def parse_steer_subagent_result(value: object, path: str = "SteerSubagentResult") -> SteerSubagentResult:
+    payload = expect_object(value, path)
+    return SteerSubagentResult(
+        held=required(payload, "held", decode_bool, path),
+    )
+
+
 def parse_live_connect_result(value: object, path: str = "LiveConnectResult") -> LiveConnectResult:
     payload = expect_object(value, path)
     return LiveConnectResult(
@@ -4439,6 +4451,7 @@ __all__ = [
     "SlashCommandSource",
     "SlashSubcommand",
     "SlowModeScope",
+    "SteerSubagentResult",
     "StopReason",
     "StreamingBehavior",
     "SubagentEvent",
@@ -4627,6 +4640,7 @@ __all__ = [
     "parse_shell_fork_outcome",
     "parse_slash_command_input",
     "parse_slash_subcommand",
+    "parse_steer_subagent_result",
     "parse_subagent_event",
     "parse_subagent_event_payload",
     "parse_subagent_lifecycle_event",

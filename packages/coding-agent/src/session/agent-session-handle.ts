@@ -172,7 +172,7 @@ export interface AgentSessionHandle {
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void>;
 	/**
 	 * Take back the queued steer or follow-up the caller submitted as `target` (its
-	 * text, or the {@link SteerOptions.queueId} it named a steer with), with its
+	 * text, or the {@link IdleSteerOptions.queueId} it named a held steer with), with its
 	 * hidden companions; false when it is no longer queued (delivered or removed).
 	 * A named steer a run took off the queue but has not put into its context yet
 	 * answers once that run takes it (false) or puts it back (taken back then).
