@@ -7,6 +7,8 @@ use std::{
 
 use super::*;
 use crate::testing::MemFs;
+#[cfg(unix)]
+use crate::testing::{Outside, SwapTree};
 
 /// A unique temporary directory removed on drop.
 struct TempDir(PathBuf);
@@ -267,6 +269,44 @@ async fn opens_beneath_a_root_follow_no_symlink() {
 		let err =
 			native::open_beneath_walking(&mut scratch, handle, rel.as_bytes(), dir).unwrap_err();
 		assert!(refused_link(&err), "{rel}: {err:?}");
+	}
+}
+
+/// The component walk below a root opens each directory on the way only if
+/// the open reaches the directory its parent holds: `sub`, replaced by
+/// another real directory renamed into its place between the open's
+/// `fstatat` check and the open itself, is refused (`ELOOP`), so the file of
+/// the listed name below the directory renamed in is not opened.
+///
+/// This is how gVisor's `O_DIRECTORY | O_NOFOLLOW`, which opens the target
+/// of a symlink to a directory, is covered on a kernel that refuses the link:
+/// either way the open reaches another inode than the check saw. gVisor has
+/// no `openat2`, so every open below a root takes this walk there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_walk_below_a_root_refuses_a_directory_replaced_after_its_check() {
+	let tree = SwapTree::new("fs-checked-beneath", 0, Outside::SameName);
+	tree.replace_dir_before_checked_open(&tree.sub_name);
+	let mut s = Fs::native().session();
+	let root = s.open_dir(&tree.root).await.unwrap();
+	let DirRepr::Native(handle) = &root.repr else {
+		panic!("a native root");
+	};
+	let rel = format!("{}/{}", tree.sub_name, tree.decoy_name);
+	let mut scratch = native::Scratch::default();
+	let opened = native::open_beneath_walking(&mut scratch, handle, rel.as_bytes(), false);
+	assert_eq!(
+		tree.swapped(),
+		Some(seam::Open::Checked),
+		"the swap ran between the check and the open"
+	);
+	match opened {
+		Ok(fd) => {
+			let mut text = String::new();
+			std::io::Read::read_to_string(&mut std::fs::File::from(fd), &mut text).unwrap();
+			panic!("opened the file below the directory renamed into place: {text:?}");
+		},
+		Err(err) => assert!(is_symlink_refusal(&err), "{err:?}"),
 	}
 }
 

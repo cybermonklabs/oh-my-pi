@@ -1051,8 +1051,9 @@ async fn list_with(
 
 /// Test seam between a listing and the calls that follow it: a test registers
 /// a closure for an entry name, and the first open (or, registered for it,
-/// stat) of an entry by that name runs it just before the call, so the test
-/// can swap the entry for a symlink exactly there, without a racing writer.
+/// stat, or the open after a Unix directory open's `fstatat` check) of an
+/// entry by that name runs it just before the call, so the test can swap the
+/// entry exactly there, without a racing writer.
 #[cfg(test)]
 pub(crate) mod seam {
 	use std::path::Path;
@@ -1070,19 +1071,24 @@ pub(crate) mod seam {
 		Beneath,
 		/// A stat by path; only [`before_stat`] hooks run here.
 		Stat,
+		/// A Unix directory open between its `fstatat` check and the open
+		/// itself; only [`before_checked_open`] hooks run here.
+		#[cfg_attr(not(unix), allow(dead_code, reason = "only Unix opens check first"))]
+		Checked,
 	}
 
 	type Hook = Box<dyn FnOnce(Open) + Send>;
 
-	/// Hooks by entry name, and whether they wait for a stat.
-	static HOOKS: Mutex<Vec<(Vec<u8>, bool, Hook)>> = Mutex::new(Vec::new());
+	/// Hooks by entry name, and the call they wait for: an open (`None`), or
+	/// a stat or a checked open.
+	static HOOKS: Mutex<Vec<(Vec<u8>, Option<Open>, Hook)>> = Mutex::new(Vec::new());
 
 	/// Runs `hook` just before the first open of an entry named `name`.
 	#[cfg_attr(not(unix), expect(dead_code, reason = "only the Unix swap tests register hooks"))]
 	pub(crate) fn before_open(name: &str, hook: impl FnOnce(Open) + Send + 'static) {
 		HOOKS
 			.lock()
-			.push((name.as_bytes().to_vec(), false, Box::new(hook)));
+			.push((name.as_bytes().to_vec(), None, Box::new(hook)));
 	}
 
 	/// Runs `hook` just before the first stat of an entry named `name`.
@@ -1090,18 +1096,30 @@ pub(crate) mod seam {
 	pub(crate) fn before_stat(name: &str, hook: impl FnOnce(Open) + Send + 'static) {
 		HOOKS
 			.lock()
-			.push((name.as_bytes().to_vec(), true, Box::new(hook)));
+			.push((name.as_bytes().to_vec(), Some(Open::Stat), Box::new(hook)));
+	}
+
+	/// Runs `hook` in the first Unix directory open of an entry named
+	/// `name`, after its `fstatat` check and just before the open itself.
+	#[cfg_attr(not(unix), expect(dead_code, reason = "only the Unix swap tests register hooks"))]
+	pub(crate) fn before_checked_open(name: &str, hook: impl FnOnce(Open) + Send + 'static) {
+		HOOKS
+			.lock()
+			.push((name.as_bytes().to_vec(), Some(Open::Checked), Box::new(hook)));
 	}
 
 	/// Runs (once) the hook registered for `name` and this kind of call, if
 	/// any.
 	pub(crate) fn fire(name: &[u8], open: Open) {
-		let stat = open == Open::Stat;
+		let waits = match open {
+			Open::Stat | Open::Checked => Some(open),
+			Open::Path | Open::At | Open::Beneath => None,
+		};
 		let hook = {
 			let mut hooks = HOOKS.lock();
 			let found = hooks
 				.iter()
-				.position(|(hooked, on_stat, _)| hooked == name && *on_stat == stat);
+				.position(|(hooked, waited, _)| hooked == name && *waited == waits);
 			found.map(|index| hooks.swap_remove(index).2)
 		};
 		if let Some(hook) = hook {

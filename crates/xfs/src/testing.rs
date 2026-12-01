@@ -461,6 +461,20 @@ impl SwapTree {
 		});
 	}
 
+	/// Replaces `sub` with `outside/` itself, a real directory renamed into
+	/// its place (no symlink), in the first Unix directory open of an entry
+	/// named `name`, between that open's `fstatat` check and the open.
+	pub fn replace_dir_before_checked_open(&self, name: &str) {
+		let (sub, outside, parked) =
+			(self.sub.clone(), self.outside.clone(), self.base.join("parked"));
+		let opened = Arc::clone(&self.opened);
+		crate::fs::seam::before_checked_open(name, move |open| {
+			std::fs::rename(&sub, &parked).expect("sub is parked");
+			std::fs::rename(&outside, &sub).expect("outside takes sub's place");
+			*opened.lock() = Some(open);
+		});
+	}
+
 	/// How the call that ran the swap reached its entry; `None` while no
 	/// hooked swap ran.
 	pub fn swapped(&self) -> Option<crate::fs::seam::Open> {
