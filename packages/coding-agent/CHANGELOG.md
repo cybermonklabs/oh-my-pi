@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Rust RPC SDK: `SessionTree::tree` is now a `DeepJson<Vec<Map<String, Value>>>`, which derefs to the list of roots and drops a tree of any depth without overflowing the stack, and a list taken out with `into_inner()` is dropped with `drop_deep` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+
 ### Added
 
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
@@ -16,6 +20,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- Sessions holding tool calls or entries nested tens of thousands of levels deep no longer fail with `Maximum call stack size exceeded`, the Python, Go and Rust RPC SDKs read a `get_tree` answer of any depth, and a Go SDK call whose response does not decode fails at once instead of at its timeout ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 
