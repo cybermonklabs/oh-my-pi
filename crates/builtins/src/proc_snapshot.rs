@@ -421,6 +421,11 @@ mod proc_snapshot {
 			self.stat.state
 		}
 
+		/// Whether the process has exited and waits for its parent to reap it.
+		pub const fn is_zombie(&self) -> bool {
+			self.stat.state == 'Z'
+		}
+
 		pub const fn start_time(&self) -> u64 {
 			self.stat.start_time
 		}
@@ -1045,6 +1050,12 @@ mod proc_snapshot {
 				5 => 'Z',
 				_ => '?',
 			}
+		}
+
+		/// Whether the process has exited and waits for its parent to reap it
+		/// (`SZOMB`), read without the thread walk of [`Self::state`].
+		pub const fn is_zombie(&self) -> bool {
+			self.info.pbi_status == 5
 		}
 
 		pub const fn start_time(&self) -> u64 {
@@ -1924,6 +1935,11 @@ mod proc_snapshot {
 			} else {
 				'?'
 			}
+		}
+
+		/// Always false: [`Self::all`] leaves out each process that has exited.
+		pub const fn is_zombie(&self) -> bool {
+			false
 		}
 
 		pub fn start_time(&self) -> u64 {
