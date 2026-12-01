@@ -28,6 +28,9 @@ mod stack;
 #[cfg(any(feature = "util.awk", feature = "util.perl"))]
 mod deep;
 mod stdio;
+/// RED seam (not for merge).
+#[cfg(all(test, unix))]
+mod red_seam;
 /// Writes the programs a test runs from a child, so no fork holds them busy.
 #[cfg(all(test, unix, feature = "util.rsync"))]
 mod testprog;
