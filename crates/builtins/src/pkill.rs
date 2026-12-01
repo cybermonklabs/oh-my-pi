@@ -88,12 +88,22 @@ mod tests {
 		assert!(over_cap.1.contains("refusing to signal 33 processes"), "{}", over_cap.1);
 	}
 
+	/// macOS's pkill takes `-v`, which the builtin there refuses but for a
+	/// `-0` probe. procps's pkill knows no `-v`, and on every other system the
+	/// builtin's parser rejects it like procps, probe or not.
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn refuses_an_inverted_selection_but_still_probes() {
 		let (code, stderr) = cont(&["-v", NO_MATCH]).await;
-		assert_eq!(code, 2, "{stderr}");
-		assert_eq!(run_proc::<PkillCommand>(&["pkill", "-0", "-v", NO_MATCH], None).await.0, 0);
+		let (probe, _, probe_stderr) = run_proc::<PkillCommand>(&["pkill", "-0", "-v", NO_MATCH], None).await;
+		if cfg!(target_os = "macos") {
+			assert_eq!(code, 2, "{stderr}");
+			assert_eq!(probe, 0, "{probe_stderr}");
+		} else {
+			let unknown = (2, "pkill: unrecognized option '-v'\n");
+			assert_eq!((code, stderr.as_str()), unknown);
+			assert_eq!((probe, probe_stderr.as_str()), unknown);
+		}
 	}
 
 	/// `pkill -CONT ARGS`: the guards skip only `-0` probes, and a regressed
