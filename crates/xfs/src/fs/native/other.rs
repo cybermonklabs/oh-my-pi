@@ -35,9 +35,9 @@ pub(super) fn open_beneath(
 /// Opens the directory `name` (one component) of `dir` without following a
 /// symlink there, for [`walk_beneath`]: one `O_DIRECTORY | O_NOFOLLOW` open,
 /// which the BSDs refuse for a symlink as they refuse one without
-/// `O_DIRECTORY`. Linux checks this open against two looks at the entry for
-/// gVisor releases before the fix of gvisor/gvisor#14786 (2026-11-09), which
-/// opened a symlinked directory with these flags; gVisor runs only Linux
+/// `O_DIRECTORY`. Linux checks this open against a look at the entry after it
+/// for gVisor releases before the fix of gvisor/gvisor#14786 (2026-11-09),
+/// which opened a symlinked directory with these flags; gVisor runs only Linux
 /// programs, so these platforms pay no extra call.
 pub(super) fn open_dir_unlinked(s: &mut Scratch, dir: RawFd, name: &[u8]) -> io::Result<OwnedFd> {
 	let name = s.cstr(name)?;

@@ -1961,32 +1961,31 @@ fn swap_ancestor(base: &Path) {
 	std::os::unix::fs::symlink(base.join("outside"), base.join("root/a")).expect("a is a link");
 }
 
-/// The walk opens a child directory relative to its parent only if the open
-/// reaches the directory the parent holds: `sub`, replaced by another real
-/// directory renamed into its place between the checked open's first look
-/// and the open itself, is refused (`ELOOP`), and nothing below it is listed.
-/// The hook makes Linux open the child through the component walk, as a
-/// kernel without `openat2` does.
-///
-/// This is how gVisor's `O_DIRECTORY | O_NOFOLLOW` before
-/// gvisor/gvisor#14786, which opened the target of a symlink to a directory,
-/// is covered on a kernel that refuses the link: either way the open reaches
-/// another inode than the first look saw.
+/// The walk opens and lists a child directory that another real directory
+/// replaced, renamed into its place just before the checked open, also when
+/// the open follows symlinks as gVisor's did before gvisor/gvisor#14786: the
+/// renamed directory stands at the name, so the look after the open finds the
+/// descriptor's directory there, and nothing opens through a symlink. Whoever
+/// can rename a directory into the tree can put it there before the walk, and
+/// `openat2` with `RESOLVE_NO_SYMLINKS` opens it too. The hook and the bend
+/// make Linux open the child through the component walk, as a kernel without
+/// `openat2` does.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_child_directory_replaced_after_its_check_is_not_walked() {
+async fn a_child_directory_renamed_into_place_is_walked() {
 	let tree = SwapTree::new("walk-checked-child", 0, Outside::OtherName);
+	crate::fs::seam::bend(&tree.sub_name, crate::fs::seam::Bend::Follow);
 	tree.replace_dir_before_checked_open(&tree.sub_name);
 	let opts = Options { hidden: true, ..Options::default() };
 	let got = collect(&Fs::native(), &tree.root, &opts, true, |_, _| Action::Continue)
 		.await
 		.expect("walk");
 	let paths: Vec<String> = got.iter().map(|entry| lossy(&entry)).collect();
-	assert_eq!(tree.swapped(), Some(Open::Checked), "the swap ran between the check and the open");
+	assert_eq!(tree.swapped(), Some(Open::Checked), "the swap ran before the checked open");
 	assert!(
-		!paths.iter().any(|path| path.contains("secret")),
-		"listed the directory renamed into place: {paths:?}"
+		paths.iter().any(|path| path.contains("secret")),
+		"did not list the directory renamed into place: {paths:?}, {:?}",
+		got.errors()
 	);
-	let refused = |failed: &DirError| failed.error.raw_os_error() == Some(libc::ELOOP);
-	assert!(got.errors().iter().any(refused), "the open was not refused: {:?}", got.errors());
+	assert!(got.errors().is_empty(), "the open was refused: {:?}", got.errors());
 }
