@@ -64,6 +64,7 @@
 	},
 	"type": "module",
 	"scripts": {
+		"f7c-evidence": "bash scripts/f7c-evidence.sh",
 		"setup": "bun scripts/setup.ts",
 		"dev": "bun --cwd=packages/coding-agent src/cli.ts",
 		"dev:timing": "PI_TIMING=x bun --cwd=packages/coding-agent src/cli.ts",
