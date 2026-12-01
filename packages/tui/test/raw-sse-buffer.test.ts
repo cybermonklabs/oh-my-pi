@@ -6,7 +6,7 @@ import {
 	rawSseRecordLines,
 	resolveRawSseDebugBuffer,
 } from "@oh-my-pi/pi-tui/apps/debug/raw-sse-buffer";
-import { becomesCollectible } from "./gc";
+import { becomesCollectible, collectGarbage } from "./gc";
 
 const model: Model<"anthropic-messages"> = buildModel({
 	id: "claude-test",
@@ -241,6 +241,9 @@ describe("RawSseDebugBuffer", () => {
 	it("frees an evicted record at once", async () => {
 		const buffer = new RawSseDebugBuffer();
 		const tracked = recordTrackedEvents(buffer);
+		// Control: the WeakRefs follow the buffer's hold. A live record's `raw` is not collected.
+		await collectGarbage();
+		expect(tracked.every(ref => ref.deref() !== undefined)).toBe(true);
 		// Events 6..1005: five past the 1,000-event bound evict events 1..5. Five evictions are far fewer than
 		// the 1,000 that compact the arrays, and the evicted prefix stays shorter than the live window, so only a
 		// slot cleared at eviction lets those events go.

@@ -128,13 +128,18 @@ describe("sdk edit-store session reset", () => {
 		const file = path.join(dir, "a.rs");
 		await Bun.write(file, "read by the rebuilt advisor\n");
 		const oldToolSession = startAdvisor(session);
+		const oldAdvisor = session.getAdvisorAgent();
+		getEditStore(oldToolSession).recordSnapshot(file, "read before the rebuild\n", undefined);
 
-		session.applyAdvisorConfigs([{ name: "reviewer", model: ADVISOR_MODEL }], undefined);
+		expect(session.applyAdvisorConfigs([{ name: "reviewer", model: ADVISOR_MODEL }], undefined)).toBe(1);
 
 		// Every rebuilt advisor runtime runs its tools against the one advisor tool
 		// session the session built, so the rebuild must leave that session's store
-		// open: closing it when a runtime stops would drop every later advisor read.
+		// open, and keep what it holds: closing or clearing it when a runtime stops
+		// would drop the advisors' reads.
+		expect(session.getAdvisorAgent()).not.toBe(oldAdvisor);
 		expect(advisorToolSession(session)).toBe(oldToolSession);
+		expect(getEditStore(oldToolSession).headText(file)).toBe("read before the rebuild\n");
 		const read = session.getAdvisorAgent()?.state.tools.find(tool => tool.name === "read");
 		if (!read) throw new Error("Expected the rebuilt advisor holding read");
 		await read.execute("rebuilt-advisor-read", { path: file });
@@ -160,6 +165,7 @@ describe("sdk edit-store session reset", () => {
 			await Bun.write(file, "on disk\n");
 			const toolSession: ToolSession = Reflect.get(session.getToolByName("read") ?? {}, "session");
 			const advisorTools = startAdvisor(session);
+			expect(advisorTools).not.toBe(toolSession);
 			const stores: Array<[string, () => EditStore]> = [
 				["tool session's store", () => getEditStore(toolSession)],
 				["advisor tool session's store", () => getEditStore(advisorTools)],
@@ -212,6 +218,7 @@ describe("sdk edit-store session reset", () => {
 			const file = path.join(dir, "a.rs");
 			const toolSession: ToolSession = Reflect.get(session.getToolByName("read") ?? {}, "session");
 			const advisorTools = startAdvisor(session);
+			expect(advisorTools).not.toBe(toolSession);
 			const stores: Array<[string, () => EditStore]> = [
 				["tool session's store", () => getEditStore(toolSession)],
 				["advisor tool session's store", () => getEditStore(advisorTools)],
