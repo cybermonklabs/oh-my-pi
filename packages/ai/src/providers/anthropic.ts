@@ -4848,9 +4848,9 @@ type AnthropicControlSpec = { toolChanges: AnthropicToolChange[]; effort?: Anthr
 type AnthropicControlCarrier = object & { [ANTHROPIC_CONTROL]?: AnthropicControlSpec };
 
 /**
- * An assistant message in `context.messages` whose request declared controls.
- * `index` is the slot in the unfiltered history. `live` compares the stored
- * index with the count of preceding messages other than empty error turns.
+ * The controls an assistant message's request declared, even if it returned an empty error.
+ * `index` is the slot in the unfiltered history. `live` means the stored
+ * `messageIndex` equals the count of preceding messages other than empty error turns.
  */
 type AnthropicControlRecord = { index: number; live: boolean; controls: AnthropicRequestControls };
 
@@ -4888,14 +4888,16 @@ function isEmptyAnthropicErrorTurn(message: Pick<AssistantMessage, "stopReason" 
 	});
 }
 
-/** Session rebuild omits empty errors. Exclude them from the count, not from the request history. */
+/**
+ * Read controls from every assistant message, including empty error turns.
+ * Session rebuild omits those turns, so do not advance the count for them.
+ */
 function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlHistory {
 	const records: AnthropicControlRecord[] = [];
 	let nextIndex = 0;
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
 		if (message.role === "assistant") {
-			if (isEmptyAnthropicErrorTurn(message)) continue;
 			if (message.requestControls) {
 				records.push({
 					index,
@@ -4903,6 +4905,7 @@ function collectAnthropicControlRecords(messages: readonly Message[]): Anthropic
 					controls: message.requestControls,
 				});
 			}
+			if (isEmptyAnthropicErrorTurn(message)) continue;
 		}
 		nextIndex++;
 	}

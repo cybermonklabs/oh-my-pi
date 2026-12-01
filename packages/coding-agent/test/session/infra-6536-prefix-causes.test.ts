@@ -218,6 +218,7 @@ async function withMaintenanceSession(
 	options?: {
 		seedPrompt?: string;
 		nativeCompaction?: boolean;
+		toolNames?: string[];
 		resume?: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>;
 	},
 ): Promise<void> {
@@ -265,7 +266,7 @@ async function withMaintenanceSession(
 					"compaction.supersedeReads": false,
 					...settings,
 				}),
-				toolNames: [PROBE],
+				toolNames: options?.toolNames ?? [PROBE],
 				customTools: [tool],
 				contextFiles: [],
 				skills: [],
@@ -617,6 +618,16 @@ it("Row older record: a warm resume moves the legacy effort control once and the
 	);
 }, 60_000);
 
+async function promptWithEmptyRateLimit(session: AgentSession): Promise<void> {
+	await session.prompt("Refused prompt");
+	expect(session.agent.state.messages.at(-1)).toMatchObject({
+		role: "assistant",
+		content: [],
+		errorStatus: 429,
+		stopReason: "error",
+	});
+}
+
 async function runSideEffortCase(side: "native compaction" | "handoff" | "/btw"): Promise<void> {
 	const nativeCompaction = side === "native compaction";
 	await withMaintenanceSession(
@@ -635,10 +646,7 @@ async function runSideEffortCase(side: "native compaction" | "handoff" | "/btw")
 		},
 		async (session, requests) => {
 			session.setThinkingLevel(ThinkingLevel.High);
-			await session.prompt("Refused prompt");
-			expect(session.agent.state.messages).toContainEqual(
-				expect.objectContaining({ role: "assistant", content: [], errorStatus: 429, stopReason: "error" }),
-			);
+			await promptWithEmptyRateLimit(session);
 			await session.prompt("Answer at high effort");
 			session.setThinkingLevel(ThinkingLevel.Low);
 			await session.prompt("Answer at low effort");
@@ -697,4 +705,52 @@ it("Row D: handoff replays the effort change after an empty 429", async () => {
 // /btw must replay the low-effort control in the live prefix, not in the side question.
 it("Row E: /btw replays the effort change after an empty 429", async () => {
 	await runSideEffortCase("/btw");
+}, 60_000);
+
+it("Row F: an effort change after an empty 429 keeps the failed request's top-level effort", async () => {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 1 ? emptyRateLimit() : answer(turn)),
+		async (session, requests) => {
+			session.setThinkingLevel(ThinkingLevel.High);
+			await promptWithEmptyRateLimit(session);
+			session.setThinkingLevel(ThinkingLevel.Low);
+			await session.prompt("Answer at low effort");
+
+			expect(requests).toHaveLength(2);
+			const [failed, next] = requests;
+			expect(failed).toHaveProperty("output_config.effort", "high");
+			expect(next).toHaveProperty("output_config.effort", "high");
+			expect(next.messages.map(message => message.role)).toEqual(["user", "system", "user"]);
+			const lowControl = { role: "system", content: [], output_config: { effort: "low" } };
+			expect(next.messages[1]).toEqual(lowControl);
+			expect(textOf(next.messages[0].content)).toContain("Refused prompt");
+			expect(textOf(next.messages[2].content)).toContain("Answer at low effort");
+		},
+	);
+}, 60_000);
+
+it("Row G: a tool change after an empty 429 keeps the failed request's tool declaration", async () => {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 1 ? emptyRateLimit() : answer(turn)),
+		async (session, requests) => {
+			await promptWithEmptyRateLimit(session);
+			await session.setActiveToolsByName([PROBE]);
+			await session.prompt("Answer without read");
+
+			expect(requests).toHaveLength(2);
+			const [failed, next] = requests;
+			expect(failed.tools?.map(tool => tool.name).sort()).toEqual([PROBE, "read"]);
+			expect(next.tools).toEqual(failed.tools);
+			expect(next.messages.map(message => message.role)).toEqual(["user", "user", "user", "system"]);
+			expect(next.messages[3]).toEqual({
+				role: "system",
+				content: [{ type: "tool_removal", tool: { type: "tool_reference", name: "read" } }],
+			});
+		},
+		{ toolNames: [PROBE, "read"] },
+	);
 }, 60_000);
