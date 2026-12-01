@@ -65,6 +65,7 @@ async function runnerWith(factories: ExtensionFactory[], ui?: Pick<ExtensionUICo
 	return {
 		runner,
 		manager,
+		registry,
 		[Symbol.dispose]() {
 			authStorage.close();
 			authDir.removeSync();
@@ -270,7 +271,15 @@ describe("tool_call deadlineMs", () => {
 		};
 		using fixture = await runnerWith([pi => pi.on("tool_call", async () => ({ deadlineMs: 60 }))]);
 		const wrapper = new ExtensionToolWrapper(tool, fixture.runner);
-		const context = { addAdditionalContext: (value: unknown) => notes.push(value) } as AgentToolContext;
+		const context: AgentToolContext = {
+			sessionManager: fixture.manager,
+			modelRegistry: fixture.registry,
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+			addAdditionalContext: value => notes.push(value),
+		};
 
 		await expect(
 			wrapper.execute("call-direct", {}, undefined, partial => updates.push(textOf(partial)), context),

@@ -18,6 +18,11 @@ import { compareRevision, parseRevision, revisionAtLeast } from "../compat/revis
 import { providerEntries, seedModels } from "../compat/providers";
 import { billingVariantPlain, classifyModel, discoveryVocabulary } from "../compat/taxonomy";
 import {
+	resolveAnthropicVendorBaseUrl,
+	resolveOpenAIVendorBaseUrl,
+	withAnthropicVendorTls,
+} from "../compat/vendor-base-url";
+import {
 	DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS,
 	fetchOpenAICompatibleModels,
 	type OpenAICompatibleModelMapperContext,
@@ -1092,14 +1097,20 @@ export interface OpenAIModelManagerConfig {
 }
 
 export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): ModelManagerOptions<Api> {
+	// `OPENAI_BASE_URL` moves the request; the rows keep the provider's address.
+	const baseUrl = config?.baseUrl ?? OPENAI_API_BASE_URL;
+	const discoveryBaseUrl = resolveOpenAIVendorBaseUrl("openai", baseUrl);
 	const options = createOpenAICompatibleModelManagerOptions({
 		api: "openai-responses",
 		providerId: "openai",
 		defaultBaseUrl: OPENAI_API_BASE_URL,
-		config,
+		config: { ...config, baseUrl: discoveryBaseUrl },
 		requireApiKey: true,
 		filterModel: (_entry, model, references) => isLikelyOpenAIResponsesModelId(model.id, references),
-		mapModel: mapWithBundledReference,
+		mapModel:
+			discoveryBaseUrl === baseUrl
+				? mapWithBundledReference
+				: (entry, defaults, reference) => ({ ...mapWithBundledReference(entry, defaults, reference), baseUrl }),
 	});
 	const fetchDiscovered = options.fetchDynamicModels;
 	if (!fetchDiscovered) return options;
@@ -7023,8 +7034,10 @@ export function anthropicModelManagerOptions(
 	// bundled Anthropic rows use both `https://api.anthropic.com` and `.../v1`.
 	// Discovery must always hit `/v1/models`, so the `/v1` suffix is enforced on
 	// the discovery URL while model rows keep the provider base (#6563).
+	// `ANTHROPIC_BASE_URL`, or Foundry's address, moves the request as it moves chat's.
 	const baseUrl = normalizeAnthropicBaseUrl(config?.baseUrl, ANTHROPIC_BASE_URL);
-	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(baseUrl);
+	const requestBaseUrl = resolveAnthropicVendorBaseUrl("anthropic", baseUrl);
+	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(requestBaseUrl);
 	return {
 		providerId: "anthropic",
 		modelsDev: {
@@ -7066,7 +7079,7 @@ export function anthropicModelManagerOptions(
 								baseUrl,
 							};
 						},
-						fetch: config?.fetch,
+						fetch: withAnthropicVendorTls(discoveryFetch(config?.fetch), "anthropic", requestBaseUrl),
 					}) ?? null
 				);
 			},

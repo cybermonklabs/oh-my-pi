@@ -102,6 +102,7 @@ import {
 	type FileEntry,
 	type HeldChangeBase,
 	type LabelEntry,
+	type LivePromptBuild,
 	type ModeChangeEntry,
 	type ModelChangeEntry,
 	type ModelUsageEntry,
@@ -7625,6 +7626,7 @@ export class SessionManager {
 		spawnSpec?: SubagentSpawnSpec;
 		spawnCallId?: string;
 		heldChangeBase?: HeldChangeBase;
+		livePromptBuild?: LivePromptBuild;
 	}): string {
 		const entry: SessionInitEntry = { type: "session_init", ...this.#freshEntryFields(), ...init };
 		this.#recordEntry(entry);
@@ -9080,6 +9082,8 @@ export interface PersistedSessionInit {
 	spawnCallId?: string;
 	/** {@link SessionInitEntry.heldChangeBase}. */
 	heldChangeBase?: HeldChangeBase;
+	/** {@link SessionInitEntry.livePromptBuild}. */
+	livePromptBuild?: LivePromptBuild;
 }
 
 /**
@@ -9115,6 +9119,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			...(entry.spawnSpec !== undefined ? { spawnSpec: entry.spawnSpec } : undefined),
 			...(entry.spawnCallId !== undefined ? { spawnCallId: entry.spawnCallId } : undefined),
 			...(entry.heldChangeBase !== undefined ? { heldChangeBase: entry.heldChangeBase } : undefined),
+			...(entry.livePromptBuild !== undefined ? { livePromptBuild: entry.livePromptBuild } : undefined),
 		};
 	}
 	return init;

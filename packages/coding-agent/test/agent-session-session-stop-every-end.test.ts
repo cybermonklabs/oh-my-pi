@@ -979,6 +979,59 @@ it("publishes the terminal end when usage preflight refuses a hidden stop contin
 	]);
 });
 
+it.each([
+	{ name: "does not send a refused stop continuation on the next user prompt" },
+	{
+		name: "preserves unrelated next-turn context after refusing a stop continuation",
+		extensionContext: "Background context queued by an extension.",
+	},
+])("$name", async ({ extensionContext }) => {
+	const usage = mockHealthyUsage();
+	const f = await setup(
+		[
+			async () => {
+				if (extensionContext !== undefined) {
+					// Queue during the first run so it waits alongside the stop continuation.
+					await f.session.sendCustomMessage(
+						{ customType: "extension-context", content: extensionContext, display: false },
+						{ deliverAs: "nextTurn", triggerTurn: false },
+					);
+				}
+				return reply(TARGET);
+			},
+			reply(NEXT),
+		],
+		"continue",
+		{
+			settings: FAIL_CLOSED_USAGE_SETTINGS,
+			onStop: event => {
+				if (assistantText(event.last_assistant_message) === TARGET) {
+					usage.mockResolvedValueOnce({ state: "depleted", accounts: [] });
+				}
+			},
+		},
+	);
+
+	await prompt(f, "Start the first request.");
+	expect(f.mock.calls).toHaveLength(1);
+	expect(f.events).toEqual([stop(TARGET), end(TARGET, true), end(TARGET)]);
+	expect(f.sessionEvents.filter(event => event.type === "agent_end").map(event => event.isTerminal)).toEqual([
+		false,
+		true,
+	]);
+
+	const nextPrompt = "Answer the next user request.";
+	await prompt(f, nextPrompt);
+	expect(f.mock.calls).toHaveLength(2);
+	const request = JSON.stringify(f.mock.calls[1]?.context.messages);
+	expect(request).toContain(nextPrompt);
+	if (extensionContext !== undefined) expect(request).toContain(extensionContext);
+	expect(request).not.toContain(HIDDEN);
+	expect(f.session.messages).not.toContainEqual(
+		expect.objectContaining({ role: "custom", customType: "session-stop-continuation" }),
+	);
+});
+
 it("publishes the terminal end when the cost cap refuses a hidden stop continuation", async () => {
 	const f = await setup([reply(TARGET), reply(FOLLOW_UP)], "continue", {
 		settings: { "session.maxCost": 1 },

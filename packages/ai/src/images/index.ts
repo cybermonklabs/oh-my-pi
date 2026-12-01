@@ -1,4 +1,11 @@
-import { type Api, IMAGE_GENERATION_APIS, type ImageGenerationApi, type Model } from "@oh-my-pi/pi-catalog/types";
+import {
+	type Api,
+	type FetchImpl,
+	IMAGE_GENERATION_APIS,
+	type ImageGenerationApi,
+	type Model,
+} from "@oh-my-pi/pi-catalog/types";
+import { wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { guardModelRequest } from "../model-call-guard";
 import { assertProviderEnabled } from "../registry/oauth";
@@ -40,12 +47,28 @@ export async function generateImage(
 	return guardModelRequest(model, () => dispatchImage(model, request, options));
 }
 
+/**
+ * The fetch the image client that {@link generateImage} picks for `model` sends with when its caller passes
+ * none: the hosted Responses client trusts `NODE_EXTRA_CA_CERTS`, every other client uses Bun's own `fetch`.
+ * A caller that must wrap the fetch it passes (the image tool's `/pause` hold) starts from this one, so the
+ * client sends the request it sends with no fetch.
+ */
+export function defaultImageFetch(model: Model<Api>): FetchImpl {
+	return sendsToHostedImage(model) ? wrapFetchForExtraCa(fetch) : fetch;
+}
+
+/** Whether {@link dispatchImage} sends `model` to {@link generateHostedImage}: Factory Droid claims its models first. */
+function sendsToHostedImage(model: Model<Api>): boolean {
+	return !isFactoryDroidModel(model) && (model.api === "openai-responses" || model.api === "openai-codex-responses");
+}
+
 function dispatchImage(
 	model: Model<Api>,
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
 	if (isFactoryDroidModel(model)) return generateFactoryDroidImage(model, request, options);
+	if (sendsToHostedImage(model)) return generateHostedImage(model, request, options);
 	switch (model.api) {
 		case "openai-images":
 			return generateOpenAIImage(model, request, options);
@@ -55,9 +78,6 @@ function dispatchImage(
 			return generateGoogleImage(model, request, options);
 		case "google-gemini-cli":
 			return generateAntigravityImage(model, request, options);
-		case "openai-responses":
-		case "openai-codex-responses":
-			return generateHostedImage(model, request, options);
 		default:
 			throw new AIError.ValidationError(`Image generation does not support model API ${model.api}`);
 	}

@@ -15,7 +15,7 @@ import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { withEnv } from "./helpers";
+import { withEnv, withOfficialVendorEndpoints } from "./helpers";
 
 interface ResponsesCompatTestSpec {
 	id?: string;
@@ -322,6 +322,8 @@ async function captureSimpleOpenAIResponseBody(
 afterEach(() => {
 	vi.restoreAllMocks();
 });
+
+withOfficialVendorEndpoints();
 
 describe("OpenAI Responses explicit prompt cache policy", () => {
 	const historicalContext: Context = {

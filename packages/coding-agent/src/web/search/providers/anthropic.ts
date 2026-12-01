@@ -24,7 +24,8 @@ import {
 	anthropicApiVersionAcceptsSamplingParams,
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
-import { $env } from "@oh-my-pi/pi-utils";
+import { resolveAnthropicVendorBaseUrl, withAnthropicVendorTls } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
+import { $env, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import type { AnthropicApiResponse, AnthropicCitation } from "../../../web/search/types";
 import type { SearchCitation, SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
@@ -333,10 +334,13 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 	const accountId = params.authStorage.oauth.identity(params.model.provider, params.sessionId)?.accountId;
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	const plan = planQuery(params.query, parsed);
+	// Search goes where chat goes: `ANTHROPIC_BASE_URL`, or Foundry's address with its client certificate.
+	const baseUrl = resolveAnthropicVendorBaseUrl(params.model.provider, params.model.baseUrl);
+	const fetchImpl = withAnthropicVendorTls(params.fetch ?? wrapFetchForExtraCa(fetch), params.model.provider, baseUrl);
 	const response = await withAuth(
 		keyOrResolver,
 		async key => {
-			const auth = buildAnthropicAuthConfig(key, params.model.baseUrl, { isOAuth: params.model.isOAuth });
+			const auth = buildAnthropicAuthConfig(key, baseUrl, { isOAuth: params.model.isOAuth });
 			const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
 			// Mirror the main Messages path: OAuth requests need a Claude-Code-shaped
 			// metadata.user_id (`{session_id, account_uuid?, device_id}`) so the
@@ -360,7 +364,7 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 				params.maxOutputTokens,
 				params.temperature,
 				params.signal,
-				params.fetch,
+				fetchImpl,
 				params.timeoutMs,
 			);
 		},
