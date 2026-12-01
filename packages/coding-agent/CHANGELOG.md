@@ -75,6 +75,7 @@
 
 - Directory listings from `read` show the size, socket/FIFO type and age of entries modified in the last second, which previously appeared bare
 - Resuming a session that went on in another file opens that newer copy even when its last turn landed in the same millisecond as the original's
+- Moving the selection in `/extensions` is instant again instead of taking seconds per key with many extensions or a slow `~/.aws` filesystem ([#21289](https://github.com/can1357/oh-my-pi/issues/21289))
 - In VS Code's integrated terminal, the terminal title no longer animates while omp works, so clicking another terminal's close button closes it on the first click ([#21270](https://github.com/can1357/oh-my-pi/pull/21270) by [@yusufgngor](https://github.com/yusufgngor))
 - Esc in the composer cancels an extension's `formDialog`/`askDialog` opened while no turn runs (from a slash command or `agent_end` handler), instead of leaving it open until its Cancel is clicked ([#21272](https://github.com/can1357/oh-my-pi/issues/21272))
 - An image pasted after sending a message with the follow-up key no longer shows up next to the sent message's image under the same `#N` chip ([#21267](https://github.com/can1357/oh-my-pi/issues/21267))
@@ -100,6 +101,7 @@
 - Removed the documented `PI_TUI_TSP_RECORD` variable, which no longer did anything ([#21095](https://github.com/can1357/oh-my-pi/issues/21095))
 - `edit` is more robust: consecutive deletions, trailing blank-line changes, multi-file parse failures, empty Replace Block bodies and a stray last Find are handled correctly; more slightly malformed edits apply; errors are clearer
 - Bash `pgrep`/`pkill`/`pidwait` use POSIX extended regex, and `pkill` refuses overly broad signals
+- Bash `pkill -f .` is refused also while a zombie or a process with an empty command line is in view, instead of signalling every other process ([#21318](https://github.com/can1357/oh-my-pi/pull/21318) by [@sjawhar](https://github.com/sjawhar))
 - `--restore` and `/restart` no longer re-run interrupted tool calls, and only restart subagents from the last run ([#16868](https://github.com/can1357/oh-my-pi/issues/16868))
 - Claude `reasoning_extraction` refusals are retried for unrecognized Claude model ids, and the fix carries over to resumed sessions ([#21172](https://github.com/can1357/oh-my-pi/issues/21172), [#21113](https://github.com/can1357/oh-my-pi/pull/21113) by [@Mannan-Goyal](https://github.com/Mannan-Goyal))
 - Long advisor reviews stay within the advisor model's context window
