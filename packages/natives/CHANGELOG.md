@@ -20,6 +20,7 @@
 
 - Fixed `highlightCode` never returning on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
 - The built-in `mv` across file systems can now replace a destination directory nested deeper than the open-file limit. Removing it used to fail with "Too many open files".
+- The built-in `cp -r`, and `mv` of a directory to another file system, now copy a tree nested deeper than the open-file limit or than the thread's stack. They used to fail with "Too many open files", and a deep enough tree overflowed the stack and ended the process.
 
 ## [19.4.0] - 2026-11-30
 

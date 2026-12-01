@@ -3160,6 +3160,17 @@ fn copy_directory(
 	if walk.failed { Err(CpError::NotAllFilesCopied) } else { Ok(()) }
 }
 
+/// What runs before the walk takes up an entry below the operand, with the
+/// entry's source path: a test changes the tree there, as another process
+/// could.
+#[cfg(test)]
+type EntryHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+	static BEFORE_ENTRY: std::cell::RefCell<Option<EntryHook>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Copies one entry of a directory tree: a directory recursively (fixing its
 /// attributes once its contents are in place), anything else as a file.
 fn copy_entry(
@@ -3241,6 +3252,12 @@ fn copy_entry(
 					let name = entry.file_name();
 					let child_source = child_path(source, &name);
 					let child_dest = child_path(dest, &name);
+					#[cfg(test)]
+					BEFORE_ENTRY.with_borrow_mut(|hook| {
+						if let Some(hook) = hook {
+							hook(&child_source);
+						}
+					});
 					if let Err(error) = copy_entry(host, state, walk, &child_source, &child_dest, false) {
 						show_error_if_needed(host, &error);
 						if !matches!(error, CpError::Skipped(false)) {
@@ -3850,5 +3867,118 @@ mod tests {
 			assert_eq!(code, 0, "{}", capture.err());
 			assert_eq!(fs::metadata(path(dest)).unwrap().permissions().mode() & 0o7777, 0o644, "{flag}");
 		}
+	}
+
+	/// `cp -r` copies a tree deeper than the open-file limit, as GNU cp does:
+	/// the walk reads each directory whole before it goes below, so it holds
+	/// no descriptor per level (100 levels under a limit of 32, where cp's
+	/// walk failed with "Too many open files" while it still held a descriptor
+	/// per level). In a process of its own, since the limit belongs to the
+	/// whole process.
+	#[cfg(unix)]
+	#[test]
+	fn copies_a_tree_deeper_than_the_descriptor_limit() {
+		use crate::deep_tree::{RemoveTree, assert_file_chain, file_chain, limit_descriptors};
+
+		if !crate::own_process::own_process() {
+			return;
+		}
+		let fixture = crate::deep_tree::tempdir();
+		let _trees = [RemoveTree(fixture.path().join("src")), RemoveTree(fixture.path().join("dst"))];
+		file_chain(&fixture.path().join("src"), 100);
+		limit_descriptors(32);
+		let (code, capture) = run_util::<Cp>(&["-r", "src", "dst"], "", fixture.path());
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert_file_chain(&fixture.path().join("dst"), 100);
+	}
+
+	/// `cp -r` copies a chain of 200 levels on a thread with 256 KiB of
+	/// stack: the walk keeps its directories on a stack of its own, so depth
+	/// costs no thread stack. Before it did, the walk recursed per level and
+	/// overflowed that stack by 63 levels in a debug build; deeper chains
+	/// prove nothing more, and each level's lookups by path cost more. An
+	/// overflow ends the process, so the test runs in a process of its own.
+	#[cfg(unix)]
+	#[test]
+	fn copies_a_tree_deeper_than_the_stack() {
+		use crate::deep_tree::{RemoveTree, assert_file_chain, file_chain};
+
+		if !crate::own_process::own_process() {
+			return;
+		}
+		let fixture = crate::deep_tree::tempdir();
+		let _trees = [RemoveTree(fixture.path().join("src")), RemoveTree(fixture.path().join("dst"))];
+		file_chain(&fixture.path().join("src"), 200);
+		let cwd = fixture.path().to_path_buf();
+		let (code, err) = std::thread::Builder::new()
+			.stack_size(256 * 1024)
+			.spawn(move || {
+				let (code, capture) = run_util::<Cp>(&["-r", "src", "dst"], "", cwd);
+				(code, capture.err())
+			})
+			.unwrap()
+			.join()
+			.unwrap();
+		assert_eq!((code, err.as_str()), (0, ""));
+		assert_file_chain(&fixture.path().join("dst"), 200);
+	}
+
+	/// The walk follows a symbolic link deep in the tree only when asked: `-r`
+	/// and `-rH` copy it as a link, `-rL` copies the directory it names.
+	#[cfg(unix)]
+	#[test]
+	fn a_deep_link_is_copied_as_a_link_unless_dereferenced() {
+		let fixture = tempdir().unwrap();
+		let outside = fixture.path().join("outside");
+		fs::create_dir(&outside).unwrap();
+		fs::write(outside.join("kept"), b"k").unwrap();
+		crate::deep_tree::file_chain(&fixture.path().join("src"), 20);
+		let at_level_ten = |top: &str| (0..10).fold(fixture.path().join(top), |path, _| path.join("d")).join("link");
+		std::os::unix::fs::symlink(&outside, at_level_ten("src")).unwrap();
+		for (flag, dest) in [("-r", "plain"), ("-rH", "command-line")] {
+			let (code, capture) = run_util::<Cp>(&[flag, "src", dest], "", fixture.path());
+			assert_eq!((code, capture.err().as_str()), (0, ""), "{flag}");
+			assert_eq!(fs::read_link(at_level_ten(dest)).unwrap(), outside, "{flag}");
+		}
+		let (code, capture) = run_util::<Cp>(&["-rL", "src", "followed"], "", fixture.path());
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert!(fs::symlink_metadata(at_level_ten("followed")).unwrap().is_dir());
+		assert_eq!(fs::read(at_level_ten("followed").join("kept")).unwrap(), b"k");
+	}
+
+	/// An entry removed after its directory was read is reported, and the rest
+	/// is copied: `cannot stat`, exit 1. The same as before the walk read each
+	/// directory whole, when the listing's first batch already held the name,
+	/// and as GNU cp, whose fts reads a directory whole too.
+	#[test]
+	fn an_entry_removed_after_its_directory_was_read_is_reported() {
+		let fixture = tempdir().unwrap();
+		let src = fixture.path().join("src");
+		fs::create_dir(&src).unwrap();
+		for name in ["a", "b", "c"] {
+			fs::write(src.join(name), name).unwrap();
+		}
+		// Before the first entry, one of the others goes.
+		let removed = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+		let record = std::rc::Rc::clone(&removed);
+		super::BEFORE_ENTRY.set(Some(Box::new(move |entry: &std::path::Path| {
+			let mut removed = record.borrow_mut();
+			if removed.is_none() {
+				let victim = if entry.ends_with("b") { "c" } else { "b" };
+				fs::remove_file(src.join(victim)).unwrap();
+				*removed = Some(victim.to_string());
+			}
+		})));
+		let (code, capture) = run_util::<Cp>(&["-r", "src", "dst"], "", fixture.path());
+		super::BEFORE_ENTRY.set(None);
+		let victim = removed.borrow().clone().expect("the hook ran");
+		assert_eq!(
+			(code, capture.err()),
+			(1, format!("cp: cannot stat 'src/{victim}': No such file or directory\n"))
+		);
+		for name in ["a", "b", "c"].into_iter().filter(|name| *name != victim) {
+			assert_eq!(fs::read(fixture.path().join("dst").join(name)).unwrap(), name.as_bytes());
+		}
+		assert!(!fixture.path().join("dst").join(&victim).exists());
 	}
 }
