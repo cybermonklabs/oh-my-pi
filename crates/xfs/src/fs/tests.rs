@@ -7,18 +7,22 @@ use std::{
 
 use super::*;
 use crate::testing::MemFs;
+#[cfg(target_os = "linux")]
+use crate::testing::{Outside, SwapTree};
 
 /// A unique temporary directory removed on drop.
 struct TempDir(PathBuf);
 
 impl TempDir {
 	fn new(tag: &str) -> Self {
+		Self::new_in(&std::env::temp_dir().canonicalize().unwrap(), tag)
+	}
+
+	/// [`Self::new`] below `base` instead of the temporary directory.
+	fn new_in(base: &Path, tag: &str) -> Self {
 		static NEXT: AtomicUsize = AtomicUsize::new(0);
 		let n = NEXT.fetch_add(1, Ordering::Relaxed);
-		let path = std::env::temp_dir()
-			.canonicalize()
-			.unwrap()
-			.join(format!("pg-fs-{tag}-{}-{n}", std::process::id()));
+		let path = base.join(format!("pg-fs-{tag}-{}-{n}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&path);
 		std::fs::create_dir_all(&path).unwrap();
 		Self(path)
@@ -49,7 +53,10 @@ fn names(listing: &Listing) -> Vec<(String, FileType)> {
 }
 
 async fn read_all(session: &mut Session, dir: &Dir, name: &str, limit: u64) -> (Vec<u8>, FileInfo) {
-	let (mut file, info) = session.open_file_at(dir, name.as_bytes()).await.unwrap();
+	let (mut file, info) = session
+		.open_file_at(dir, name.as_bytes(), false)
+		.await
+		.unwrap();
 	let mut buf = Vec::new();
 	file.read_into(&mut buf, limit).await.unwrap();
 	(buf, info)
@@ -184,6 +191,422 @@ async fn open_child_refuses_symlink_that_replaced_dir() {
 	assert!(s.open_dir(&tmp.0.join("d")).await.is_ok());
 }
 
+/// A tree for the confined-open tests: `root/a/b/file.txt` (`ok`), and next
+/// to it a file link `root/a/b/flink` and a directory link `root/a/link`, both
+/// inside the root, and a directory link `root/esc` to `outside/` (`secret`).
+#[cfg(unix)]
+fn linked_tree(tag: &str) -> TempDir {
+	let tmp = TempDir::new(tag);
+	tmp.write("root/a/b/file.txt", b"ok");
+	tmp.write("outside/secret", b"secret");
+	std::os::unix::fs::symlink("file.txt", tmp.0.join("root/a/b/flink")).unwrap();
+	std::os::unix::fs::symlink("b", tmp.0.join("root/a/link")).unwrap();
+	std::os::unix::fs::symlink(tmp.0.join("outside"), tmp.0.join("root/esc")).unwrap();
+	tmp
+}
+
+/// Whether `err` refused a symlink on the way.
+#[cfg(unix)]
+fn refused_link(err: &io::Error) -> bool {
+	matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+}
+
+/// Opens below a root reach regular files and directories but no symlink on
+/// the way, inside the root or out of it, whether the kernel's confined open
+/// or the portable component walk serves them; paths that are not
+/// walk-relative are refused.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_beneath_a_root_follow_no_symlink() {
+	let tmp = linked_tree("beneath");
+	let mut s = Fs::native().session();
+	let root = s.open_dir(&tmp.0.join("root")).await.unwrap();
+	let (mut file, info) = s.open_file_beneath(&root, b"a/b/file.txt").await.unwrap();
+	assert_eq!(info.size, 2);
+	let mut buf = Vec::new();
+	file.read_into(&mut buf, 16).await.unwrap();
+	assert_eq!(buf, b"ok");
+	let dir = s.open_dir_beneath(&root, b"a/b").await.unwrap();
+	assert_eq!(names(s.list(&dir, Detail::Minimal, 0).await.unwrap()), [
+		("file.txt".to_owned(), FileType::File),
+		("flink".to_owned(), FileType::Symlink),
+	]);
+	for rel in ["a/b/flink", "a/link/file.txt", "esc/secret"] {
+		let err = s
+			.open_file_beneath(&root, rel.as_bytes())
+			.await
+			.unwrap_err();
+		assert!(refused_link(&err), "{rel}: {err:?}");
+	}
+	for rel in ["a/link", "esc"] {
+		let err = s.open_dir_beneath(&root, rel.as_bytes()).await.unwrap_err();
+		assert!(refused_link(&err), "{rel}: {err:?}");
+	}
+	assert!(is_not_regular(&s.open_file_beneath(&root, b"a/b").await.unwrap_err()));
+	for rel in NOT_WALK_RELATIVE {
+		let err = s
+			.open_file_beneath(&root, rel.as_bytes())
+			.await
+			.unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{rel:?}");
+	}
+
+	// The component walk, which kernels without `openat2` get.
+	let DirRepr::Native(handle) = &root.repr else {
+		panic!("a native root");
+	};
+	let mut scratch = native::Scratch::default();
+	assert!(native::open_beneath_walking(&mut scratch, handle, b"a/b/file.txt", false).is_ok());
+	assert!(native::open_beneath_walking(&mut scratch, handle, b"a/b", true).is_ok());
+	for (rel, dir) in [
+		("a/b/flink", false),
+		("a/link/file.txt", false),
+		("esc/secret", false),
+		("a/link", true),
+		("esc", true),
+	] {
+		let err =
+			native::open_beneath_walking(&mut scratch, handle, rel.as_bytes(), dir).unwrap_err();
+		assert!(refused_link(&err), "{rel}: {err:?}");
+	}
+}
+
+/// The component walk below a root opens each directory on the way only if
+/// the open reaches the directory its parent holds: `sub`, replaced by
+/// another real directory renamed into its place between the checked open's
+/// first look and the open itself, is refused (`ELOOP`), so the file of the
+/// listed name below the directory renamed in is not opened. The second look
+/// finds the renamed directory at the name, but on the first look's
+/// filesystem, as no mount was crossed.
+///
+/// This is how gVisor's `O_DIRECTORY | O_NOFOLLOW` before
+/// gvisor/gvisor#14786, which opened the target of a symlink to a directory,
+/// is covered on a kernel that refuses the link: either way the open reaches
+/// another inode than the first look saw. gVisor has no `openat2`, so every
+/// open below a root takes this walk there.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_walk_below_a_root_refuses_a_directory_replaced_after_its_check() {
+	let tree = SwapTree::new("fs-checked-beneath", 0, Outside::SameName);
+	tree.replace_dir_before_checked_open(&tree.sub_name);
+	let mut s = Fs::native().session();
+	let root = s.open_dir(&tree.root).await.unwrap();
+	let DirRepr::Native(handle) = &root.repr else {
+		panic!("a native root");
+	};
+	let rel = format!("{}/{}", tree.sub_name, tree.decoy_name);
+	let mut scratch = native::Scratch::default();
+	let opened = native::open_beneath_walking(&mut scratch, handle, rel.as_bytes(), false);
+	assert_eq!(
+		tree.swapped(),
+		Some(seam::Open::Checked),
+		"the swap ran between the check and the open"
+	);
+	match opened {
+		Ok(fd) => {
+			let mut text = String::new();
+			std::io::Read::read_to_string(&mut std::fs::File::from(fd), &mut text).unwrap();
+			panic!("opened the file below the directory renamed into place: {text:?}");
+		},
+		Err(err) => assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err:?}"),
+	}
+}
+
+/// A fresh directory holding `<name>/inside.txt` for the checked-open rows,
+/// and that `name`, which no other test's hook or bend names.
+#[cfg(target_os = "linux")]
+fn checked_tree(tag: &str) -> (TempDir, String) {
+	let tmp = TempDir::new(tag);
+	let name = format!("sub-{}", tmp.0.file_name().unwrap().to_string_lossy());
+	tmp.write(&format!("{name}/inside.txt"), b"inside");
+	(tmp, name)
+}
+
+/// Opens the directory `name` of the directory at `root` through the
+/// component walk's checked open, as a kernel without `openat2` opens it.
+#[cfg(target_os = "linux")]
+async fn open_checked(s: &mut Session, root: &Path, name: &str) -> io::Result<Dir> {
+	let root = s.open_dir(root).await.unwrap();
+	let DirRepr::Native(handle) = &root.repr else {
+		panic!("a native root");
+	};
+	let mut scratch = native::Scratch::default();
+	let fd = native::open_beneath_walking(&mut scratch, handle, name.as_bytes(), true)?;
+	Ok(Dir { repr: DirRepr::Native(fd) })
+}
+
+/// The checked open refuses a symlink to a directory on another filesystem
+/// swapped in between its first look and the open, also when the open
+/// follows it, as gVisor's did before gvisor/gvisor#14786: the descriptor is
+/// then on another `st_dev` than the first look, as after an automount, but
+/// the second look sees the symlink. The other filesystem is `/dev/shm`, a
+/// tmpfs; where it is the temporary directory's own, the test prints
+/// UNKNOWN.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_checked_open_refuses_a_followed_symlink_to_another_filesystem() {
+	use std::{
+		os::unix::fs::MetadataExt,
+		sync::{Arc, atomic::AtomicBool},
+	};
+	let (tmp, name) = checked_tree("checked-elsewhere");
+	let shm = Path::new("/dev/shm");
+	let dev = |path: &Path| std::fs::metadata(path).map(|meta| meta.dev()).ok();
+	if !shm.is_dir() || dev(shm) == dev(&tmp.0) {
+		eprintln!("UNKNOWN: /dev/shm is no other filesystem here; the followed link was not checked");
+		return;
+	}
+	let elsewhere = TempDir::new_in(shm, "elsewhere");
+	elsewhere.write("secret.txt", b"secret");
+	let (sub, parked, target) = (tmp.0.join(&name), tmp.0.join("parked"), elsewhere.0.clone());
+	let swapped = Arc::new(AtomicBool::new(false));
+	let ran = Arc::clone(&swapped);
+	seam::bend(&name, seam::Bend::Follow);
+	seam::before_checked_open(&name, move |_| {
+		std::fs::rename(&sub, &parked).unwrap();
+		std::os::unix::fs::symlink(&target, &sub).unwrap();
+		ran.store(true, Ordering::Relaxed);
+	});
+	let mut s = Fs::native().session();
+	let opened = open_checked(&mut s, &tmp.0, &name).await;
+	assert!(swapped.load(Ordering::Relaxed), "the swap did not run");
+	match opened {
+		Ok(dir) => {
+			let listed = names(s.list(&dir, Detail::Minimal, 0).await.unwrap());
+			panic!("opened the link's target: {listed:?}");
+		},
+		Err(err) => assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err:?}"),
+	}
+}
+
+/// The checked open accepts a descriptor on another `st_dev` than its first
+/// look when the second look finds that very directory at the name, which is
+/// what an automount point shows: the first look stays on the point, and the
+/// open mounts it. No mount is made here: the first look is bent to report
+/// another `st_dev`, so the kernel's own open and second look meet the rule,
+/// but not that an automount gives those looks.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_checked_open_accepts_the_directory_a_crossed_mount_leaves_at_the_name() {
+	let (tmp, name) = checked_tree("checked-crossed");
+	seam::bend(&name, seam::Bend::FirstLookElsewhere);
+	let mut s = Fs::native().session();
+	let dir = open_checked(&mut s, &tmp.0, &name)
+		.await
+		.expect("the directory at the name is opened");
+	assert!(!seam::bent(name.as_bytes(), seam::Bend::FirstLookElsewhere), "no checked open");
+	let listed = names(s.list(&dir, Detail::Minimal, 0).await.unwrap());
+	assert_eq!(listed, [("inside.txt".to_owned(), FileType::File)]);
+}
+
+/// A tmpfs mounted on a directory, detached on drop.
+#[cfg(target_os = "linux")]
+struct Mounted(std::ffi::CString);
+
+#[cfg(target_os = "linux")]
+impl Mounted {
+	fn tmpfs(point: &Path) -> io::Result<Self> {
+		use std::os::unix::ffi::OsStrExt;
+		let point = std::ffi::CString::new(point.as_os_str().as_bytes())?;
+		let (source, kind) = (c"tmpfs".as_ptr(), c"tmpfs".as_ptr());
+		// SAFETY: the strings are NUL-terminated, and tmpfs reads no data.
+		if unsafe { libc::mount(source, point.as_ptr(), kind, 0, std::ptr::null()) } != 0 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(Self(point))
+	}
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Mounted {
+	fn drop(&mut self) {
+		// SAFETY: the mount point is NUL-terminated.
+		unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) };
+	}
+}
+
+/// The checked open accepts the directory of a mount made between its first
+/// look and the open, when an automount is made: the open enters the mount,
+/// and the second look reaches the mounted directory, on another `st_dev`
+/// than the first look. It mounts a tmpfs, which needs root or a user and
+/// mount namespace (`unshare -rm`); without either it prints UNKNOWN.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_checked_open_accepts_a_directory_mounted_between_its_looks() {
+	let (tmp, name) = checked_tree("checked-mounted");
+	let probe = tmp.0.join("probe");
+	std::fs::create_dir(&probe).unwrap();
+	if let Err(err) = Mounted::tmpfs(&probe) {
+		eprintln!("UNKNOWN: no tmpfs could be mounted ({err}); no mount was crossed");
+		return;
+	}
+	let held = std::sync::Arc::new(parking_lot::Mutex::new(None));
+	let (slot, point) = (std::sync::Arc::clone(&held), tmp.0.join(&name));
+	seam::before_checked_open(&name, move |_| {
+		let mount = Mounted::tmpfs(&point).expect("the tmpfs is mounted");
+		std::fs::write(point.join("mounted.txt"), "mounted").expect("the mount is written");
+		*slot.lock() = Some(mount);
+	});
+	let mut s = Fs::native().session();
+	let opened = open_checked(&mut s, &tmp.0, &name).await;
+	assert!(held.lock().is_some(), "the mount was not made");
+	let dir = opened.expect("the mounted directory is opened");
+	let listed = names(s.list(&dir, Detail::Minimal, 0).await.unwrap());
+	assert_eq!(listed, [("mounted.txt".to_owned(), FileType::File)]);
+}
+
+/// A walk-relative path splits on `/`, and on Windows on `\` too, so a `..`
+/// hidden behind `\` is refused there; elsewhere `\` is part of a name.
+#[test]
+fn walk_relative_paths_split_on_the_platform_separators() {
+	assert!(check_relative(b"a/b").is_ok());
+	assert!(check_relative(b"a/../b").is_err());
+	for rel in [&b"a\\..\\b"[..], b"a\\.", b"a\\\\b", b"\\a"] {
+		assert_eq!(check_relative(rel).is_err(), cfg!(windows), "{:?}", String::from_utf8_lossy(rel));
+	}
+}
+
+/// Paths a confined call refuses as not walk-relative.
+#[cfg(unix)]
+const NOT_WALK_RELATIVE: [&str; 6] =
+	["", "/a/b/file.txt", "a//b/file.txt", "./a/b/file.txt", "a/../a/b/file.txt", "a/b/"];
+
+/// On Windows a path stated without following a final symlink, as the
+/// listing cache stats a directory and its ignore files, has the stamp a
+/// handle reports, `ChangeTime` included, also after an attribute change
+/// moved `ChangeTime` away from `LastWriteTime`.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_path_stamps_agree_with_handle_stamps() {
+	let set_readonly = |path: &Path, readonly: bool| {
+		let mut perms = std::fs::metadata(path).unwrap().permissions();
+		perms.set_readonly(readonly);
+		std::fs::set_permissions(path, perms).unwrap();
+	};
+	let tmp = TempDir::new("win-stamps");
+	let file = tmp.write("root/.gitignore", b"*.log\n");
+	let dir_path = tmp.0.join("root");
+	std::thread::sleep(std::time::Duration::from_millis(50));
+	// An attribute change moves `ChangeTime`, not `LastWriteTime`.
+	set_readonly(&file, true);
+	set_readonly(&dir_path, true);
+	let mut s = Fs::native().session();
+	let dir = s.open_dir(&dir_path).await.unwrap();
+	let (_, file_by_handle) = s.open_file_at(&dir, b".gitignore", false).await.unwrap();
+	let dir_by_handle = s.stat_dir(&dir).await.unwrap();
+	let file_by_path = s.stat(&file, false).await.unwrap();
+	let dir_by_path = s.stat(&dir_path, false).await.unwrap();
+	drop(dir);
+	set_readonly(&file, false);
+	set_readonly(&dir_path, false);
+	if file_by_handle.stamp.ctime == file_by_handle.stamp.mtime
+		|| dir_by_handle.ctime == dir_by_handle.mtime
+	{
+		eprintln!(
+			"UNKNOWN: ChangeTime did not move away from LastWriteTime on this file system; the \
+			 stamps were not compared"
+		);
+		return;
+	}
+	assert_eq!(file_by_path.stamp, file_by_handle.stamp, "the file's stamps differ");
+	assert_eq!(file_by_path.file_type, Some(FileType::File));
+	assert_eq!(dir_by_path.stamp, dir_by_handle, "the directory's stamps differ");
+	assert_eq!(dir_by_path.file_type, Some(FileType::Dir));
+}
+
+/// On Windows a stat that follows a symlink stamps its target as a handle
+/// does, `ChangeTime` included, also after an attribute change moved
+/// `ChangeTime` away from `LastWriteTime`; one that does not follow reports
+/// the link.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_following_stats_stamp_the_target_as_a_handle_does() {
+	let tmp = TempDir::new("win-link-stamps");
+	let target = tmp.write("root/target.txt", b"target");
+	let link = tmp.0.join("root/link.txt");
+	if let Err(err) = std::os::windows::fs::symlink_file(&target, &link) {
+		eprintln!("UNKNOWN: no file symlink could be made ({err}); the stamps were not compared");
+		return;
+	}
+	let set_readonly = |readonly: bool| {
+		let mut perms = std::fs::metadata(&target).unwrap().permissions();
+		perms.set_readonly(readonly);
+		std::fs::set_permissions(&target, perms).unwrap();
+	};
+	std::thread::sleep(std::time::Duration::from_millis(50));
+	// An attribute change moves `ChangeTime`, not `LastWriteTime`.
+	set_readonly(true);
+	let mut s = Fs::native().session();
+	let dir = s.open_dir(&tmp.0.join("root")).await.unwrap();
+	let (_, by_handle) = s.open_file_at(&dir, b"target.txt", false).await.unwrap();
+	let followed = s.stat(&link, true).await.unwrap();
+	let unfollowed = s.stat(&link, false).await.unwrap();
+	drop(dir);
+	set_readonly(false);
+	assert_eq!(unfollowed.file_type, Some(FileType::Symlink));
+	if by_handle.stamp.ctime == by_handle.stamp.mtime {
+		eprintln!(
+			"UNKNOWN: ChangeTime did not move away from LastWriteTime on this file system; the \
+			 stamps were not compared"
+		);
+		return;
+	}
+	assert_eq!(followed.file_type, Some(FileType::File));
+	assert_eq!(followed.size, 6);
+	assert_eq!(followed.stamp, by_handle.stamp, "the target's stamps differ");
+}
+
+/// A listed file's open follows a symlink there only when asked to.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_at_follows_a_symlink_only_when_asked() {
+	let tmp = linked_tree("file-at");
+	let mut s = Fs::native().session();
+	let dir = s.open_dir(&tmp.0.join("root/a/b")).await.unwrap();
+	let err = s.open_file_at(&dir, b"flink", false).await.unwrap_err();
+	assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err:?}");
+	let (_, info) = s.open_file_at(&dir, b"flink", true).await.unwrap();
+	assert_eq!(info.size, 2);
+}
+
+/// Whether `err` is a provider's refusal of a final symlink.
+fn provider_refused(err: &io::Error) -> bool {
+	err.get_ref().is_some_and(|e| e.is::<SymlinkRefused>())
+}
+
+/// Provider opens below a root, and of a listed name, refuse a final symlink
+/// unless asked to follow it, and join raw names as URL segments.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_opens_refuse_a_final_symlink() {
+	let (mem, vfs) = MemFs::with_files(&[("mem://root/dir/c%20d.txt", "hello")]);
+	mem.add_symlink("mem://root/dir/flink", "mem://root/dir/c%20d.txt");
+	mem.add_symlink("mem://root/link", "mem://root/dir");
+	let root_path = Path::new("mem://root");
+	let mut s = Fs::new(&vfs, root_path).session();
+	let root = s.open_dir(root_path).await.unwrap();
+	assert_eq!(
+		s.open_file_beneath(&root, b"dir/c d.txt")
+			.await
+			.unwrap()
+			.1
+			.size,
+		5
+	);
+	assert!(provider_refused(&s.open_file_beneath(&root, b"dir/flink").await.unwrap_err()));
+	let missing = s.open_file_beneath(&root, b"dir/none").await.unwrap_err();
+	assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{missing:?}");
+	assert!(s.open_dir_beneath(&root, b"dir").await.is_ok());
+	assert!(s.open_dir_beneath(&root, b"link").await.is_err());
+	let err = s
+		.open_file_beneath(&root, b"dir/../dir/c d.txt")
+		.await
+		.unwrap_err();
+	assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+	let dir = s.open_child(&root, b"dir").await.unwrap();
+	assert!(s.open_file_at(&dir, b"flink", false).await.is_err());
+	assert_eq!(s.open_file_at(&dir, b"flink", true).await.unwrap().1.size, 5);
+}
+
 /// Directories and FIFOs are rejected as not regular, and opening a FIFO
 /// does not wait for a writer.
 #[tokio::test(flavor = "multi_thread")]
@@ -193,16 +616,16 @@ async fn open_file_rejects_dirs_and_special_files() {
 	let fs = Fs::native();
 	let mut s = fs.session();
 	let dir = s.open_dir(&tmp.0).await.unwrap();
-	let err = s.open_file_at(&dir, b"dir").await.unwrap_err();
+	let err = s.open_file_at(&dir, b"dir", false).await.unwrap_err();
 	assert!(is_not_regular(&err), "{err:?}");
 	assert!(is_not_regular(&s.open_file(&tmp.0.join("dir")).await.unwrap_err()));
-	let missing = s.open_file_at(&dir, b"missing").await.unwrap_err();
+	let missing = s.open_file_at(&dir, b"missing", false).await.unwrap_err();
 	assert_eq!(missing.kind(), io::ErrorKind::NotFound);
 	assert!(!is_not_regular(&missing));
 	#[cfg(unix)]
 	{
 		mkfifo(&tmp.0.join("fifo"));
-		assert!(is_not_regular(&s.open_file_at(&dir, b"fifo").await.unwrap_err()));
+		assert!(is_not_regular(&s.open_file_at(&dir, b"fifo", false).await.unwrap_err()));
 		assert!(is_not_regular(&s.open_file(&tmp.0.join("fifo")).await.unwrap_err()));
 	}
 }
@@ -222,8 +645,8 @@ async fn read_into_honours_limit_and_open_time_size() {
 	assert_eq!((data.as_slice(), info.size), (&b"0123456789"[..], 10));
 
 	// Growth after open is not read; a file empty at open is read to EOF.
-	let (mut grown, _) = s.open_file_at(&dir, b"f").await.unwrap();
-	let (mut was_empty, info) = s.open_file_at(&dir, b"empty").await.unwrap();
+	let (mut grown, _) = s.open_file_at(&dir, b"f", false).await.unwrap();
+	let (mut was_empty, info) = s.open_file_at(&dir, b"empty", false).await.unwrap();
 	assert_eq!(info.size, 0);
 	std::fs::write(&path, b"0123456789abcdef").unwrap();
 	std::fs::write(tmp.0.join("empty"), b"late").unwrap();
@@ -280,6 +703,43 @@ fn read_into_short_reads() {
 	})
 	.unwrap();
 	assert_eq!(buf, b"abcdef");
+}
+
+/// A size the allocator refuses fails the read with `OutOfMemory`, as
+/// `std::fs::read` fails, instead of aborting the process; nothing is read.
+#[test]
+fn a_size_the_allocator_refuses_fails_with_out_of_memory() {
+	let mut buf = Vec::new();
+	let err =
+		fill(&mut buf, 1 << 62, u64::MAX, |_, _| panic!("read before the reservation")).unwrap_err();
+	assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err:?}");
+	assert!(buf.is_empty());
+}
+
+/// A 1 PiB sparse file, a size the allocator refuses (beyond the address
+/// space), fails `read_into` with `OutOfMemory`, and the session reads the
+/// next file as before.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_a_sparse_file_beyond_the_address_space_fails_with_out_of_memory() {
+	let tmp = TempDir::new("huge");
+	tmp.write("small", b"small");
+	let huge = std::fs::File::create(tmp.0.join("huge")).unwrap();
+	if let Err(err) = huge.set_len(1 << 50) {
+		eprintln!(
+			"UNKNOWN: no 1 PiB sparse file on this filesystem ({err}); the read was not checked"
+		);
+		return;
+	}
+	drop(huge);
+	let mut s = Fs::native().session();
+	let dir = s.open_dir(&tmp.0).await.unwrap();
+	let (mut file, info) = s.open_file_at(&dir, b"huge", false).await.unwrap();
+	assert_eq!(info.size, 1 << 50);
+	let mut buf = Vec::new();
+	let err = file.read_into(&mut buf, u64::MAX).await.unwrap_err();
+	assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err:?}");
+	assert_eq!(read_all(&mut s, &dir, "small", u64::MAX).await.0, b"small");
 }
 
 /// Pseudo files report size 0 yet have contents.
@@ -385,8 +845,8 @@ async fn provider_lists_and_reads_url_trees() {
 	assert_eq!(buf, b"hel");
 	assert_eq!(read_all(&mut s, &dir, "a b.txt", 2).await.0, b"he");
 
-	assert!(is_not_regular(&s.open_file_at(&dir, b"dir").await.unwrap_err()));
-	assert!(is_not_regular(&s.open_file_at(&dir, b"fifo").await.unwrap_err()));
+	assert!(is_not_regular(&s.open_file_at(&dir, b"dir", false).await.unwrap_err()));
+	assert!(is_not_regular(&s.open_file_at(&dir, b"fifo", false).await.unwrap_err()));
 	assert!(s.open_child(&dir, b"link").await.is_err());
 	let child = s.open_child(&dir, b"dir").await.unwrap();
 	let (data, _) = read_all(&mut s, &child, "c.txt", 4).await;
@@ -426,5 +886,5 @@ async fn sessions_refuse_foreign_dirs() {
 	let host_dir = native.open_dir(&tmp.0).await.unwrap();
 	let mem_dir = provider.open_dir(Path::new("mem://r")).await.unwrap();
 	assert!(native.list(&mem_dir, Detail::Minimal, 0).await.is_err());
-	assert!(provider.open_file_at(&host_dir, b"a").await.is_err());
+	assert!(provider.open_file_at(&host_dir, b"a", false).await.is_err());
 }
