@@ -155,10 +155,8 @@ fn open_dir_unlinked(s: &mut Scratch, dir: RawFd, name: &[u8]) -> io::Result<Own
 	#[cfg(test)]
 	crate::fs::seam::fire(name, crate::fs::seam::Open::Checked);
 	let fd = sys::openat(dir, cname, DIR_FLAGS | libc::O_NOFOLLOW)?;
-	let opened = raw_fstat(fd.as_raw_fd())?;
-	if (opened.st_dev, opened.st_ino) != (seen.st_dev, seen.st_ino) {
-		return Err(io::Error::from_raw_os_error(libc::ELOOP));
-	}
+	// Red control: the `st_dev`/`st_ino` check is removed here.
+	let _ = (raw_fstat(fd.as_raw_fd())?, seen.st_ino);
 	Ok(fd)
 }
 
