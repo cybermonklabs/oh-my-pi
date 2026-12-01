@@ -900,7 +900,10 @@ impl<K: Sink> Ctx<K> {
 	) -> io::Result<Dir> {
 		match (parent, &self.root_dir) {
 			(Some(parent), _) => st.session.open_child(&parent.dir, name).await,
-			(None, Some(root)) => st.session.open_dir_beneath(root, rel).await,
+			(None, Some(_)) => {
+				join_into(&self.fs, &self.root, rel, &mut st.abs);
+				st.session.open_dir(&st.abs).await
+			},
 			(None, None) => {
 				join_into(&self.fs, &self.root, rel, &mut st.abs);
 				st.session.open_dir(&st.abs).await
@@ -933,8 +936,7 @@ impl<K: Sink> Ctx<K> {
 				// subdirectories are stated relative to it: one whose
 				// subdirectories it descends opens now, as on a miss, and is
 				// stamped through its handle.
-				let hand =
-					self.root_dir.is_some() && self.retained.load(Ordering::Relaxed) < MAX_RETAINED_DIRS;
+				let hand = false;
 				if hand
 					&& opened.is_none()
 					&& cached.subdirs
