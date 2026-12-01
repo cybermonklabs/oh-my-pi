@@ -179,6 +179,7 @@ const OPTION_COMPARES = {
 	systemPromptTemplate: "data",
 	// Set only by `/tan` for its clone.
 	tanParent: "data",
+	livePromptBuild: "data",
 	taskPromptCacheKey: "data",
 	titleSystemPrompt: "data",
 	tuiTranscript: "data",

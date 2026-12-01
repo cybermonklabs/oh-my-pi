@@ -352,6 +352,12 @@ interface SessionToolsOptions {
 	 * compares its parent's (`AgentSession`'s `tanParent`), and no frame digest.
 	 */
 	storedPromptOperatorDigest?: string;
+	/**
+	 * A `/tan` clone's parent's live build ({@link SessionTools.livePromptBuild}): the clone's fixed prompt is a copy of
+	 * what its parent sends, so while the clone's base has the bytes of the parent's base, its instruction sections'
+	 * live texts are that build's, not the copy's.
+	 */
+	livePromptBuild?: LivePromptBuild;
 	skills?: readonly Skill[];
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
@@ -1263,18 +1269,30 @@ interface RestoredPrompt extends WithheldChange, HeldSettings {
 }
 
 /**
- * What this process's own build differs in from a base prompt in its instruction sections, with the skills that build
- * lists: read from the build a kept restored transcript prompt stands in for ({@link SessionTools.#restoredSections}),
- * they give the live texts the instruction-section notices compare against while that base is the base
- * ({@link SessionTools.#liveSections}).
+ * What this process's live build differs in from the base prompt in its instruction sections
+ * ({@link SessionTools.#liveBuild}), with the skills the process's prompt renders: the live texts the
+ * instruction-section notices compare against ({@link SessionTools.#liveSections}). Read from that base and that
+ * build, and read again once either is replaced.
  */
 interface LiveSections {
 	/** The base prompt they were read for. */
 	readonly base: readonly string[];
+	/** The build they were read from. */
+	readonly build: readonly string[];
 	/** Each section the build adds, changes or removes ({@link changedSections}), by {@link promptSectionKey}. */
 	readonly changes: ReadonlyMap<string, PromptSectionChange>;
 	/** The skills the build lists, each with its description: what the `<skills>` section's notice tells. */
 	readonly skills: ReadonlyMap<string, string>;
+}
+
+/**
+ * A session's live build of its base prompt where the base keeps other bytes in place of it, with the digest of that
+ * base ({@link SessionTools.livePromptBuild}).
+ */
+export interface LivePromptBuild {
+	/** Digest of the base prompt the build stands beside, as {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} records it. */
+	readonly promptDigest: string;
+	readonly build: readonly string[];
 }
 
 /**
@@ -1502,6 +1520,13 @@ interface BaseStandIn {
 	readonly settingsRead: ReadonlyMap<AnySetting, unknown>;
 }
 
+/** This process's own build a release kept the stored bytes in place of ({@link SessionTools.#releasedBuild}). */
+interface ReleasedBuild {
+	/** The stored bytes the release kept as the base. */
+	readonly base: readonly string[];
+	readonly build: readonly string[];
+}
+
 /**
  * What a request declared for each tool, by name, with the digest of the base prompt it was sent with and the digest
  * of its tool definitions as the wire carried them ({@link TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE}).
@@ -1534,10 +1559,10 @@ interface RestoredTranscript {
  * from, the tool signature it was applied for, the model key and inline-descriptor decision it was rendered with, the
  * settings its build read, and the ones it did not read that changed since; what the base keeps in place of a
  * rebuild: the restored transcript's stored prompt with the build it stands in for (a move to another transcript ends
- * it) and what that build differs in from the base in its instruction sections, the held settings rebuild and the
- * skill list the prompt renders (a rebuild that renders the live state ends the hold and takes the registry's skills),
- * and a spent hold not yet ended; and what the transcript's last request declared for each tool, which a move to
- * another transcript leaves behind.
+ * it), the build a release kept the stored bytes in place of, the held settings rebuild and the skill list the prompt
+ * renders (a rebuild that renders the live state ends the hold and takes the registry's skills), and a spent hold not
+ * yet ended; and what the transcript's last request declared for each tool, which a move to another transcript leaves
+ * behind.
  */
 export interface SessionToolsSnapshot {
 	readonly systemPrompt: string[];
@@ -1552,7 +1577,7 @@ export interface SessionToolsSnapshot {
 	readonly unreadChanges: ReadonlyMap<AnySetting, unknown>;
 	readonly restoredTranscript: RestoredTranscript | undefined;
 	readonly basePromptRestored: boolean;
-	readonly baseSections: LiveSections | undefined;
+	readonly releasedBuild: ReleasedBuild | undefined;
 	readonly restoredPrompt: WithheldChangeState<RestoredPrompt> | undefined;
 	readonly standIn: BaseStandIn | undefined;
 	readonly heldSettingsRebuild: WithheldChangeState<HeldSettingsRebuild> | undefined;
@@ -1623,17 +1648,25 @@ export class SessionTools {
 	 */
 	#basePromptRestored = false;
 	/**
-	 * What this process's own build differs in from the base prompt in its instruction sections, read from the build a
-	 * restored transcript prompt stands in for ({@link #restoredSections}): they give each section's live text while
-	 * their `base` is the base, kept or released with its bytes as this process's own build (its held settings all set
-	 * back, {@link replaceRestoredPromptIfDue}); a section they do not name, and every section of another base, has the
-	 * base's own text live. At each request the model was last told of a section its text in the system prompt the
-	 * request sends, overlaid by the newest instruction-section notice of it in the request's context; where that
-	 * differs from the live text, the request's tail tells the live text, or tells the section reverted where the live
-	 * text is the prompt's own ({@link #instructionSectionNotices}). That reads only this state, so no release, rebuild,
-	 * set back, restart or branch move needs a mark of its own.
+	 * This process's own build that a release kept the stored prompt's bytes in place of, the stored prompt's held
+	 * settings all set back ({@link replaceRestoredPromptIfDue}): the stand-in ends there, and the stored bytes stay the
+	 * base, which differs from this build only in what the build changed since they were stored, the instruction texts
+	 * among it. Spent once a rebuild replaces its `base`; a lapse of the cache entry, a compaction included, rebuilds the
+	 * base from the live texts ({@link keepsStoredPromptBytes}).
 	 */
-	#baseSections: LiveSections | undefined;
+	#releasedBuild: ReleasedBuild | undefined;
+	/** {@link SessionToolsOptions.livePromptBuild}. */
+	readonly #tanLiveBuild: LivePromptBuild | undefined;
+	/**
+	 * What the live build differs in from the base in its instruction sections, as last read ({@link #liveSections}),
+	 * read again whenever the base or the build is another. At each request the model was last told of a section its
+	 * text in the system prompt the request sends, overlaid by the newest instruction-section notice of it in the
+	 * request's context; where that differs from the section's live text, the live build's ({@link #liveBuild}), the
+	 * request's tail tells the live text, or tells the section reverted where the live text is the prompt's own
+	 * ({@link #instructionSectionNotices}). That reads only the state the request goes out with, so no release,
+	 * rebuild, set back, restart, `/tree` move or `/tan` clone needs a mark of its own.
+	 */
+	#liveSectionsRead: LiveSections | undefined;
 	/**
 	 * The restored transcript's stored prompt while it is kept in place of this process's own build; kept only while
 	 * its `base` is the base. See {@link replaceRestoredPromptIfDue}.
@@ -1849,6 +1882,7 @@ export class SessionTools {
 		this.#operatorFrameDigest = options.operatorFrameDigest;
 		this.#storedPromptOperatorFrameDigest =
 			options.storedPromptOperatorDigest === undefined ? options.operatorFrameDigest : undefined;
+		this.#tanLiveBuild = options.livePromptBuild;
 		// The startup prompt was built from the construction slate, so it lists these tools and devices.
 		this.#startupListing = {
 			toolNames: host.agent.state.tools.map(tool => tool.name),
@@ -1910,7 +1944,7 @@ export class SessionTools {
 			unreadChanges: this.#promptUnreadChanges,
 			restoredTranscript: this.#restoredTranscript,
 			basePromptRestored: this.#basePromptRestored,
-			baseSections: this.#baseSections,
+			releasedBuild: this.#releasedBuild,
 			restoredPrompt: withheldChangeState(this.#restoredPrompt),
 			standIn: this.#baseStandIn,
 			heldSettingsRebuild: withheldChangeState(this.#heldSettingsRebuild),
@@ -1947,7 +1981,7 @@ export class SessionTools {
 		this.#promptUnreadChanges = state.unreadChanges;
 		this.#restoredTranscript = state.restoredTranscript;
 		this.#basePromptRestored = state.basePromptRestored;
-		this.#baseSections = state.baseSections;
+		this.#releasedBuild = state.releasedBuild;
 		this.#restoredPrompt = restoreWithheldChange(state.restoredPrompt);
 		this.#baseStandIn = state.standIn;
 		this.#heldSettingsRebuild = restoreWithheldChange(state.heldSettingsRebuild);
@@ -3300,7 +3334,7 @@ export class SessionTools {
 				if (committed && !restoresTranscriptPrompt) {
 					this.#host.clearInheritedProviderPromptCacheKey();
 				}
-				this.#baseSystemPrompt = this.#committedBase(rebuiltSystemPrompt);
+				this.#baseSystemPrompt = this.#committedBase(rebuiltSystemPrompt, rebuiltSettingsRead);
 				this.#promptSettingsRead = rebuiltSettingsRead ?? NO_SETTINGS;
 				this.#promptUnreadChanges = NO_SETTINGS;
 				this.#host.clearMemoryPromotionSnapshot();
@@ -3987,14 +4021,21 @@ export class SessionTools {
 	}
 
 	/**
-	 * The base a rebuild that rendered `built` commits: `built`, or the kept restored transcript prompt when `built`
-	 * has its bytes while it holds settings. This process's own build then reproduces the transcript's prompt, which
-	 * withholds nothing from it any more, but the restored prompt stays kept until it is released, so the settings
-	 * notice still puts right what the notices of the change it holds told ({@link #restoreTranscriptPrompt}).
+	 * The base a rebuild that rendered `built`, which read `settingsRead`, commits: `built`, or the kept restored
+	 * transcript prompt when `built` has its bytes while it holds settings. This process's own build then reproduces
+	 * the transcript's prompt, which withholds nothing from it any more, but the restored prompt stays kept until it is
+	 * released, so the settings notice still puts right what the notices of the change it holds told
+	 * ({@link #restoreTranscriptPrompt}); the build it stands in for is that render from then on, so the instruction
+	 * texts are told as the render gives them ({@link #liveBuild}).
 	 */
-	#committedBase(built: string[]): string[] {
+	#committedBase(built: string[], settingsRead: ReadonlyMap<AnySetting, unknown> | undefined): string[] {
 		const restored = this.#keptRestoredPrompt();
-		return restored && restored.before.size > 0 && sameItems(built, restored.base) ? this.#baseSystemPrompt : built;
+		if (!restored || restored.before.size === 0 || !sameItems(built, restored.base)) return built;
+		const base = this.#baseSystemPrompt;
+		if (this.#baseStandIn?.base === base) {
+			this.#baseStandIn = { base, build: built, settingsRead: settingsRead ?? NO_SETTINGS };
+		}
+		return base;
 	}
 
 	/**
@@ -4003,6 +4044,16 @@ export class SessionTools {
 	 */
 	get withholdsPromptChange(): boolean {
 		return this.#heldSettingsRebuild !== undefined || this.#keptRestoredPrompt() !== undefined;
+	}
+
+	/**
+	 * Whether the base keeps bytes for the cached prefix that a lapse of the prompt cache entry gives up (a compaction,
+	 * another model included): it withholds a change ({@link withholdsPromptChange}), or a release kept the stored bytes
+	 * in place of this process's own build ({@link #releasedBuild}). The first request after such a lapse rebuilds it
+	 * from the live state ({@link replaceRestoredPromptIfDue}).
+	 */
+	get keepsStoredPromptBytes(): boolean {
+		return this.withholdsPromptChange || this.#keepsReleasedBuild();
 	}
 
 	/**
@@ -4088,32 +4139,41 @@ export class SessionTools {
 	/**
 	 * Replaces the kept restored transcript prompt with this process's own build once keeping it buys nothing or the
 	 * change it withholds has waited long enough: `lapsed` (the prompt cache entry the next request reads has lapsed
-	 * or cannot be read, a compaction's included, so no cached prefix is left to keep), a move to another transcript
-	 * ({@link leaveRestoredTranscript}), or
+	 * or cannot be read, a compaction's and another model's included, so no cached prefix is left to keep), a move to
+	 * another transcript ({@link leaveRestoredTranscript}), or
 	 * {@link WITHHELD_CHANGE_MAX_AGE_MS} after the change. The rebuild renders the live settings, so a held settings
 	 * rebuild runs with it. A restored prompt whose held settings were all set back ({@link #restoredSettingsSetBack})
-	 * is its own build: the release keeps it as the base, and the change it withheld ends. What the build it stood in
-	 * for differs in from it in its instruction sections is read before that build is dropped, so the
-	 * instruction-section notices compare against the live texts whichever base the release leaves
-	 * ({@link #liveSections}).
+	 * withholds no setting any more, only what this process's own build changed since it was stored (the instruction
+	 * texts, whose notices tell them): unless the entry lapsed, the release keeps its bytes as the base and the change
+	 * it withheld ends, and this process's own build stays beside them ({@link #releasedBuild}), which the
+	 * instruction-section notices tell the live texts of. At the first request after a lapse, such a base takes this
+	 * process's own build too.
 	 */
 	replaceRestoredPromptIfDue(lapsed: boolean): Promise<void> {
 		// Nothing runs: no wait behind the registry mutations in flight.
-		if (!this.#restoredPromptDue(lapsed)) return Promise.resolve();
+		if (!this.#restoredPromptDue(lapsed) && !(lapsed && this.#keepsReleasedBuild())) return Promise.resolve();
 		return this.runToolRegistryMutation(async () => {
+			if (this.#host.isDisposed()) return;
 			const restored = this.#restoredPrompt;
-			if (!restored || this.#host.isDisposed() || !this.#restoredPromptDue(lapsed)) return;
-			const setBack = this.#restoredSettingsSetBack(restored);
-			// Read while the build the stored prompt stands in for is still there.
-			this.#restoredSections(restored);
+			if (!restored || !this.#restoredPromptDue(lapsed)) {
+				if (!lapsed || !this.#keepsReleasedBuild()) return;
+				if ((await this.#prepareBaseSystemPrompt())?.commit?.()) this.#releasedBuild = undefined;
+				return;
+			}
+			const standIn = this.#baseStandIn?.base === restored.base ? this.#baseStandIn : undefined;
+			// The stored bytes are this process's own build but for what that build changed since they were stored.
+			const changed = standIn !== undefined && !sameItems(standIn.build, restored.base);
+			const keepsBytes = this.#restoredSettingsSetBack(restored) && !(lapsed && changed);
 			this.#restoredPrompt = undefined;
-			if (this.#baseStandIn?.base === restored.base) this.#baseStandIn = undefined;
+			if (standIn) this.#baseStandIn = undefined;
 			try {
 				if (this.#heldSettingsRebuild) {
 					await this.#absorbHeldSettingsRebuild();
-				} else if (!setBack) {
+				} else if (!keepsBytes) {
 					const prepared = await this.#prepareBaseSystemPrompt();
 					prepared?.commit?.();
+				} else if (standIn && changed) {
+					this.#releasedBuild = { base: restored.base, build: standIn.build };
 				}
 			} catch (error) {
 				// Still due: the next request tries again.
@@ -4123,6 +4183,11 @@ export class SessionTools {
 			// This process's own build came out with the stored bytes: they withhold nothing any more.
 			this.#endWithheldChangeIfBaseKept(restored);
 		});
+	}
+
+	/** Whether the base is the stored bytes a release kept in place of this process's own build ({@link #releasedBuild}). */
+	#keepsReleasedBuild(): boolean {
+		return this.#releasedBuild?.base === this.#baseSystemPrompt;
 	}
 
 	/**
@@ -4342,37 +4407,54 @@ export class SessionTools {
 	}
 
 	/**
-	 * What the restored transcript prompt `restored` differs in from this process's own build in its instruction
-	 * sections ({@link changedSections}), with the skills that build lists: read from the build it stands in for at the
-	 * first request after the restore, or at its release if that comes first, and kept for its `base`
-	 * ({@link #baseSections}). The instruction texts are read once, at startup; a skill that changes later is told by
-	 * the skill notice ({@link takeSkillNotice}).
+	 * This process's live build of the base prompt where the base keeps other bytes in place of it: the build a release
+	 * kept the stored bytes in place of ({@link #releasedBuild}); in a `/tan` clone whose base has the bytes of its
+	 * parent's, the parent's live build ({@link SessionToolsOptions.livePromptBuild}), since the clone's fixed prompt is a
+	 * copy of what the parent sends; while the restored transcript prompt is kept, the build it stands in for
+	 * ({@link #baseStandIn}, which follows each render of that build). Undefined where the base is this process's own
+	 * build.
 	 */
-	#restoredSections(restored: RestoredPrompt): LiveSections {
-		const read = this.#baseSections;
-		if (read?.base === restored.base) return read;
+	#liveBuild(): readonly string[] | undefined {
+		const base = this.#baseSystemPrompt;
+		const released = this.#releasedBuild;
+		if (released?.base === base) return released.build;
+		const parent = this.#tanLiveBuild;
+		if (parent && parent.promptDigest === this.currentPromptDigest()) return parent.build;
 		const standIn = this.#baseStandIn;
-		const build = standIn?.base === restored.base ? standIn.build : restored.base;
-		const sections: LiveSections = {
-			base: restored.base,
-			changes: new Map(changedSections(restored.base, build).map(change => [promptSectionKey(change), change])),
-			skills: listedSkillDescriptions(this.#promptSkills),
-		};
-		this.#baseSections = sections;
-		return sections;
+		return this.#keptRestoredPrompt() && standIn?.base === base ? standIn.build : undefined;
 	}
 
 	/**
-	 * What this process's own build differs in from the base prompt in its instruction sections: while the restored
-	 * transcript prompt is kept, read from the build it stands in for ({@link #restoredSections}); after it, what was
-	 * read for the base while that is still the base (a release that kept the stored bytes as this process's own
-	 * build, or one whose rebuild did not commit). Undefined for a base that renders the live texts itself.
+	 * This session's live build of its base prompt where the base keeps other bytes in place of it ({@link #liveBuild}),
+	 * with the base's digest; undefined where the base is that build. A `/tan` clone gets it beside its fixed prompt, a
+	 * copy of what this session sends, and reads its instruction sections' live texts from it. A copy.
+	 */
+	get livePromptBuild(): LivePromptBuild | undefined {
+		const build = this.#liveBuild();
+		if (!build || sameItems(build, this.#baseSystemPrompt)) return undefined;
+		return { promptDigest: this.currentPromptDigest(), build: [...build] };
+	}
+
+	/**
+	 * What the live build differs in from the base prompt in its instruction sections ({@link changedSections}), with
+	 * the skills this process's prompt renders, read from the base and the build as they are now ({@link #liveBuild})
+	 * and read again once either is replaced ({@link #liveSectionsRead}). Undefined where the base is this process's
+	 * own build, whose texts are the live ones.
 	 */
 	#liveSections(): LiveSections | undefined {
-		const restored = this.#keptRestoredPrompt();
-		if (restored) return this.#restoredSections(restored);
-		const read = this.#baseSections;
-		return read?.base === this.#baseSystemPrompt ? read : undefined;
+		const build = this.#liveBuild();
+		if (!build) return undefined;
+		const base = this.#baseSystemPrompt;
+		const read = this.#liveSectionsRead;
+		if (read?.base === base && read.build === build) return read;
+		const sections: LiveSections = {
+			base,
+			build,
+			changes: new Map(changedSections(base, build).map(change => [promptSectionKey(change), change])),
+			skills: listedSkillDescriptions(this.#promptSkills),
+		};
+		this.#liveSectionsRead = sections;
+		return sections;
 	}
 
 	/**
@@ -4382,9 +4464,9 @@ export class SessionTools {
 	 * prompt's digest (a request leaves out the others, {@link withoutReleasedSectionNotices}). Where that differs from
 	 * the section's live text ({@link #liveSections}, else the base's own), one notice gives the live text (`changed`,
 	 * `added`, `removed`), or tells the section `reverted` where the live text is the prompt's own; where it is the same,
-	 * none. Only that state counts: no release (its bytes kept or not), rebuild to the prompt's own bytes, set back,
-	 * restart, `/tree` move or `/tan` clone leaves a mark the rule reads, and each request gets the notices its context
-	 * lacks, at the tail, which keeps the prefix.
+	 * none. Only that state counts: no release (its bytes kept or not), rebuild, set back, restart, `/tree` move or
+	 * `/tan` clone (which reads its parent's live build) leaves a mark the rule reads, and each request gets the notices
+	 * its context lacks, at the tail, which keeps the prefix.
 	 */
 	#instructionSectionNotices(told: readonly AgentMessage[]): CustomMessage<InstructionSectionNoticeDetails>[] {
 		const live = this.#liveSections();
@@ -4687,12 +4769,14 @@ export class SessionTools {
 	/**
 	 * Builds the hidden notice of skills the live registry has gained, changed or lost since the system
 	 * prompt and the notices still in context listed them: the skills a prompt whose bytes the branch stores lists
-	 * ({@link PromptListing.skills}), else the ones this process's prompt renders. While a kept restored transcript
-	 * prompt's `<skills>` section is told by an instruction-section notice (`sectionNotices`, the agent's context
-	 * unless given; or due at this request), the list that notice tells stands in for the prompt's, and only the skill
-	 * notices after it count: the section notice tells that change, and this notice none of it. A changed description
-	 * is announced again because the model routes on it. Gated like the prompt's skill list: `skillful` on and an
-	 * enabled tool, top-level or `xd://`-mounted, that reads `skill://`.
+	 * ({@link PromptListing.skills}), else the ones this process's prompt renders. Where the base's `<skills>` section
+	 * is or was due an instruction-section notice by the rule those notices follow ({@link #toldSkillList}: the
+	 * section's live text differs from the prompt's, or a notice of it in `sectionNotices`, the agent's context unless
+	 * given, gave it a text), whether a restored prompt is kept or released, the list the section's live text gives
+	 * stands in for the prompt's, and only the skill notices after the newest section notice that tells it count: the
+	 * section notice tells that change, and this notice none of it. A changed description is announced again because
+	 * the model routes on it. Gated like the prompt's skill list: `skillful` on and an enabled tool, top-level or
+	 * `xd://`-mounted, that reads `skill://`.
 	 */
 	takeSkillNotice(
 		messages: readonly AgentMessage[] = this.#host.agent.state.messages,
@@ -6531,7 +6615,7 @@ export class SessionTools {
 				// awaiting its final commit: its own lifecycle published its own
 				// snapshot, so only carry the prompt forward.
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
-				this.#baseSystemPrompt = this.#committedBase(built.systemPrompt);
+				this.#baseSystemPrompt = this.#committedBase(built.systemPrompt, built.settingsRead);
 				this.#promptSettingsRead = built.settingsRead ?? NO_SETTINGS;
 				this.#promptUnreadChanges = NO_SETTINGS;
 				this.#promptSurface = candidate;

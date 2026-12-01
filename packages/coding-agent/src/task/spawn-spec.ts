@@ -336,6 +336,8 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	parentMnemopiSessionState: "L",
 	// Set only by `/tan` for its clone (the forked session that withholds a change); no subagent build passes it.
 	tanParent: "N",
+	// Set only by `/tan` for its clone, beside its fixed prompt; no subagent build passes it.
+	livePromptBuild: "N",
 	agentId: "S",
 	agentDisplayName: "S",
 	agentName: "S",

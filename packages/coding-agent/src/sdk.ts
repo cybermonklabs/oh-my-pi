@@ -270,6 +270,7 @@ import { type CalledToolShaper, shapeCalledTool } from "./spotlight";
 import { SPOTLIGHT_INTENT_DESCRIPTION, SPOTLIGHT_INTENT_GUIDANCE, startSpotlightExperiment } from "./spotlight/session";
 import {
 	collectMountedMCPToolRoutes,
+	type LivePromptBuild,
 	projectMountedMCPXdevGuidance,
 	type SettingsChangeOptions,
 	type SettingsGatedToolDelta,
@@ -994,6 +995,12 @@ export interface CreateAgentSessionOptions {
 	 * the change goes out. The digest it compares is read from the session itself.
 	 */
 	tanParent?: AgentSession;
+	/**
+	 * A `/tan` clone's parent's live build ({@link AgentSession.livePromptBuild}), given beside the clone's fixed
+	 * `systemPrompt`, a copy of what the parent sends: while the clone's base has the bytes of the parent's, the clone's
+	 * instruction-section notices tell the live texts of that build, not the copy's.
+	 */
+	livePromptBuild?: LivePromptBuild;
 	/** Pre-allocated agent identity for IRC routing. Default: "Main" for top-level, parentTaskPrefix-derived for sub. */
 	agentId?: string;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
@@ -5791,6 +5798,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			operatorPromptDigest,
 			operatorFrameDigest,
 			tanParent: options.tanParent,
+			livePromptBuild: options.livePromptBuild,
 			getXdevToolEntries: () => (toolSession.xdev ? xdevEntries(toolSession.xdev) : []),
 			xdev: toolSession.xdev,
 			presentationPinnedToolNames,

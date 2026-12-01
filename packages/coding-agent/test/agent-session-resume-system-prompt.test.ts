@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -27,7 +28,11 @@ import {
  * and the `--config` overlay its settings load (long cache retention without one).
  */
 interface ProcessInputs {
-	agentsMd: string;
+	/**
+	 * The context file's text, given to the process; absent, the process reads its context files from disk (`AGENTS.md`
+	 * in its working directory), as `/new` reads them again.
+	 */
+	agentsMd?: string;
 	appendSystemPrompt: string;
 	overlay?: string;
 	/** The gateway model the process runs on; claude-opus-5-5 unless given. */
@@ -162,7 +167,8 @@ describe("system prompt of a resumed session", () => {
 			model,
 			systemPrompt: inputs.systemPrompt,
 			appendSystemPrompt: inputs.appendSystemPrompt,
-			contextFiles: [{ path: tempDir.join("AGENTS.md"), content: inputs.agentsMd }],
+			contextFiles:
+				inputs.agentsMd === undefined ? undefined : [{ path: tempDir.join("AGENTS.md"), content: inputs.agentsMd }],
 			skills: [],
 		});
 		try {
@@ -789,22 +795,32 @@ describe("system prompt of a resumed session", () => {
 	}, 60_000);
 
 	/**
-	 * A first process that builds the stored prompt under `builtUnder`, then holds a `personality` change on it at
-	 * minute 0 and sends one more prompt at minute 1. The overlay is then set back to `builtUnder`, as a sync between
-	 * the processes would: a resumed process restores the stored prompt for the held setting, and the held change is
-	 * due five minutes after it was made.
+	 * A first process whose overlay is `base` with `personality: default`, which builds the stored prompt at its first
+	 * prompt `opening` with `inputs` (the context file `Build with make.` unless given), then holds a `personality`
+	 * change on it at minute 0 and sends one more prompt at minute 1. The overlay is then set back, as a sync between the
+	 * processes would: a resumed process restores the stored prompt for the held setting, and the held change is due
+	 * five minutes after it was made.
 	 */
-	async function holdPersonalityThenSetBack(tempDir: TempDir, overlay: string, builtUnder: string) {
+	async function holdPersonalityThenSetBack(
+		tempDir: TempDir,
+		overlay: string,
+		{
+			base = OVERLAY,
+			opening = "first",
+			inputs = {},
+		}: { base?: string; opening?: string; inputs?: Partial<ProcessInputs> } = {},
+	) {
+		const builtUnder = `${base}personality: default\n`;
 		await Bun.write(overlay, builtUnder);
 		setClock(0);
 		const live = await runProcess(
 			tempDir,
-			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay },
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay, ...inputs },
 			[],
 			undefined,
 			async (session, _sessionManager, settings) => {
-				await session.prompt("first");
-				await reloadOverlay({ session, settings, overlay }, `${OVERLAY}personality: pragmatic\n`);
+				await session.prompt(opening);
+				await reloadOverlay({ session, settings, overlay }, `${base}personality: pragmatic\n`);
 				setClock(MINUTE_MS);
 				await session.prompt("after the change");
 			},
@@ -892,7 +908,7 @@ describe("system prompt of a resumed session", () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const overlay = tempDir.join("overlay.yml");
-		const live = await holdPersonalityThenSetBack(tempDir, overlay, `${OVERLAY}personality: default\n`);
+		const live = await holdPersonalityThenSetBack(tempDir, overlay);
 		// The process starts at minute 2 and prompts at minute 6, when the held change is due. What it withholds before
 		// its first prompt, and after.
 		setClock(2 * MINUTE_MS);
@@ -941,7 +957,7 @@ describe("system prompt of a resumed session", () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const overlay = tempDir.join("overlay.yml");
-		const live = await holdPersonalityThenSetBack(tempDir, overlay, `${OVERLAY}personality: default\n`);
+		const live = await holdPersonalityThenSetBack(tempDir, overlay);
 		// The process starts at minute 2 and tells the file's new text; at minute 6 the held change is due, and the
 		// user then rewinds to edit the process's first prompt (`/tree` on it). What it withholds after the release.
 		setClock(2 * MINUTE_MS);
@@ -988,5 +1004,106 @@ describe("system prompt of a resumed session", () => {
 		expect(movedNotices).toHaveLength(1);
 		expect(movedNotices[0]).toContain(tempDir.join("AGENTS.md"));
 		expect(movedNotices[0]).toContain("Build with bazel.");
+	}, 60_000);
+
+	// A process restores the stored prompt for a held setting, which is set back, while the context file it reads from
+	// disk went X → Z, so its notice tells Z. The file then goes back to X, and `/new` while the stored prompt is kept
+	// reads it again: the rebuild renders the stored bytes, which stay the base, and the new conversation's first
+	// request, where the set-back release falls, carries X in its system prompt and no notice of Z.
+	it("R4: /new after the context file went back sends no notice of the text it no longer has", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const agentsMd = tempDir.join("AGENTS.md");
+		await Bun.write(agentsMd, "Build with make.\n");
+		const live = await holdPersonalityThenSetBack(tempDir, overlay, { inputs: { agentsMd: undefined } });
+		await Bun.write(agentsMd, "Build with bazel.\n");
+		// A new process reads the file afresh: this one's file cache goes, as the process's own would.
+		resetCapabilities();
+		// The process starts at minute 2 and tells the file's new text at minute 3; the file goes back, and `/new`.
+		setClock(2 * MINUTE_MS);
+		const withheld: Array<string[] | undefined> = [];
+		const resumed = await runProcess(
+			tempDir,
+			{ appendSystemPrompt: ROLE, overlay },
+			[],
+			live.sessionFile,
+			async session => {
+				setClock(3 * MINUTE_MS);
+				await session.prompt("after the resume");
+				await Bun.write(agentsMd, "Build with make.\n");
+				await session.newSession();
+				withheld.push(session.withheldPromptBuild);
+				await session.prompt("a new task");
+				withheld.push(session.withheldPromptBuild);
+			},
+		);
+
+		const [restored, fresh] = resumed.requests;
+		if (!restored || !fresh) throw new Error("Expected the resumed process's requests");
+		// Preconditions: the process restored the stored prompt and told the file's text Z; `/new` left the stored bytes
+		// the base, and the new conversation's first prompt released them.
+		const stored = withoutCacheControl(live.requests[0]?.system);
+		expect(withoutCacheControl(restored.system)).toBe(stored);
+		const told = instructionSectionNotices(restored);
+		expect(told).toHaveLength(1);
+		expect(told[0]).toContain("Build with bazel.");
+		expect(withheld[0]).toBeDefined();
+		expect(withheld[1]).toBeUndefined();
+		expect(copiesIn(fresh.messages, "after the resume")).toBe(0);
+		// The new conversation's request gives the file as it is on disk, and nothing of Z.
+		expect(withoutCacheControl(fresh.system)).toBe(stored);
+		expect(copiesIn(fresh, "Build with bazel.")).toBe(0);
+		expect(instructionSectionNotices(fresh)).toEqual([]);
+	}, 60_000);
+
+	// A set-back release keeps the stored bytes, and its notice gives the context file's new text. The next compaction
+	// rewrites the conversation anyway, so the system prompt takes the live texts there, and no notice is left to send.
+	it("R4: a compaction after a set-back release puts the live texts in the system prompt, with no section notice", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const live = await holdPersonalityThenSetBack(tempDir, overlay, {
+			base: COMPACTING_OVERLAY,
+			opening: LONG_OPENING,
+		});
+		// The process starts at minute 2; at minute 6 the held change is due, and at minute 7 the session compacts.
+		setClock(2 * MINUTE_MS);
+		let withheld: string[] | undefined;
+		let keptNotices = 0;
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with bazel.", appendSystemPrompt: ROLE, overlay },
+			[],
+			live.sessionFile,
+			async session => {
+				setClock(6 * MINUTE_MS);
+				await session.prompt("after the held change is due");
+				withheld = session.withheldPromptBuild;
+				setClock(7 * MINUTE_MS);
+				await session.compact();
+				await session.prompt("after the compaction");
+				keptNotices = contextSectionNotices(session);
+			},
+		);
+
+		const [released] = resumed.requests;
+		const afterCompaction = resumed.requests.at(-1);
+		if (!released || !afterCompaction) throw new Error("Expected the resumed process's requests");
+		// Preconditions: the release kept the stored bytes; the compaction summarized the opening.
+		expect(withoutCacheControl(released.system)).toBe(withoutCacheControl(live.requests[0]?.system));
+		expect(withheld).toBeUndefined();
+		expect(copiesIn(afterCompaction.messages, "Read the parser module")).toBe(0);
+		// The request after the compaction carries the file's text in its system prompt, and no notice.
+		const system = withoutCacheControl(afterCompaction.system);
+		expect(system).toContain("Build with bazel.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(afterCompaction)).toEqual([]);
+		// Until then the release's notice gave the file's new text; the compaction kept it in the context, among the
+		// turns after the opening, and the request leaves it out.
+		const notices = instructionSectionNotices(released);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("Build with bazel.");
+		expect(keptNotices).toBe(1);
 	}, 60_000);
 });

@@ -51,7 +51,7 @@ import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { ToolSession } from "../tools";
 import type { XdevState } from "../tools/xdev";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
-import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
+import type { LivePromptBuild, SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { CostGateApi } from "./cost-gate";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import type { SessionManager } from "./session-manager";
@@ -438,6 +438,12 @@ export interface AgentSessionConfig {
 	 * session's operator inputs, not the clone's.
 	 */
 	tanParent?: AgentSession;
+	/**
+	 * A `/tan` clone's parent's live build ({@link AgentSession.livePromptBuild}), beside the clone's fixed system
+	 * prompt: the live texts of the instruction sections the clone's notices tell while its base has the bytes of the
+	 * parent's.
+	 */
+	livePromptBuild?: LivePromptBuild;
 	/** Tools mounted under `xd://`, for `/tools` display. */
 	getXdevToolEntries?: () => Array<{ name: string; summary: string }>;
 	/** `xd://` presentation state backed by the canonical tool map. */

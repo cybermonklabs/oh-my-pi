@@ -565,6 +565,7 @@ import {
 	type BasePromptRebuildOptions,
 	customMessagesByType,
 	customMessagesOf,
+	type LivePromptBuild,
 	promptDigestOfEntry,
 	type RefreshSkillsOptions,
 	SessionTools,
@@ -3609,6 +3610,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A `/tan` clone's fixed prompt is its parent's build: a prompt its copied transcript stores is restored
 			// under the parent's operator inputs, read from the parent itself.
 			storedPromptOperatorDigest: config.tanParent ? config.tanParent.#tools.operatorPromptDigest : undefined,
+			livePromptBuild: config.livePromptBuild,
 			skills: config.skills,
 			skillWarnings: config.skillWarnings,
 			skillsSettings: config.skillsSettings,
@@ -4008,16 +4010,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#tools.settleModelSwitch()));
 		// A held settings rebuild, and a kept restored transcript prompt, give way to this process's live build at the
 		// first request after the prompt cache entry lapses or can no longer be read, or five minutes after the change
-		// they withhold, whichever comes first ({@link #releaseWithheldPromptChangesIfDue}). The lapse check carries
-		// the release at a compaction: the `compaction` entry it writes leaves the entry unreadable.
+		// they withhold, whichever comes first ({@link #releaseWithheldPromptChangesIfDue}); so does a stored prompt a
+		// release kept in place of that build, at the lapse. The lapse check carries the release at a compaction: the
+		// `compaction` entry it writes leaves the entry unreadable.
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook(() => {
 				if (this.#promptSentWithheldChanges) {
 					this.#promptSentWithheldChanges = false;
 					// What came due by its time since the prompt's notices were written waits a request, as they say;
 					// an entry that lapsed meanwhile (or that this request cannot read) is written whole anyway.
-					// Nothing withheld, nothing to release: the lapse check is skipped.
-					if (!this.#tools.withholdsPromptChange || !this.#maintenance.promptCacheLapsed()) return;
+					// Nothing kept for the cached prefix, nothing to release: the lapse check is skipped.
+					if (!this.#tools.keepsStoredPromptBytes || !this.#maintenance.promptCacheLapsed()) return;
 				}
 				return this.#releaseWithheldPromptChangesIfDue();
 			}),
@@ -7070,13 +7073,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * prompt: a kept restored transcript prompt ({@link SessionTools.replaceRestoredPromptIfDue}) and a held settings
 	 * rebuild ({@link SessionTools.absorbHeldSettingsRebuild}), each at the first request after the prompt cache entry
 	 * it reads has lapsed or can no longer be read (a compaction's `compaction` entry leaves it unreadable), or five
-	 * minutes after the change it withholds, whichever comes first, however warm requests kept the entry meanwhile. Called before a
+	 * minutes after the change it withholds, whichever comes first, however warm requests kept the entry meanwhile; and
+	 * a stored prompt a release kept in place of this process's own build, at that lapse. Called before a
 	 * user prompt takes its hidden notices, and before every main request; the first of the run that prompt starts
 	 * carries those notices, so it calls this only when the entry lapsed since they were written (the request writes
 	 * the whole prompt anyway), and what came due by its time goes out at the run's next request.
 	 */
 	async #releaseWithheldPromptChangesIfDue(): Promise<void> {
-		if (!this.#tools.withholdsPromptChange) return;
+		if (!this.#tools.keepsStoredPromptBytes) return;
 		const lapsed = this.#maintenance.promptCacheLapsed();
 		try {
 			await this.#tools.replaceRestoredPromptIfDue(lapsed);
@@ -9100,6 +9104,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	get withheldPromptBuild(): string[] | undefined {
 		return this.#tools.withheldPromptBuild;
+	}
+
+	/**
+	 * Where the base prompt keeps other bytes in place of this session's live build (a kept restored transcript prompt,
+	 * or one a release kept), that build with the base's digest; undefined otherwise. A copy
+	 * ({@link SessionTools.livePromptBuild}). A `/tan` clone gets it beside its fixed prompt.
+	 */
+	get livePromptBuild(): LivePromptBuild | undefined {
+		return this.#tools.livePromptBuild;
 	}
 
 	/**
