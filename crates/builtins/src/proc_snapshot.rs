@@ -609,7 +609,7 @@ mod proc_snapshot {
 		};
 		entries
 			.flatten()
-			.filter_map(|entry| parse_stat(&sys::read_lossy(entry.path().join("stat"))?))
+			.filter_map(|entry| parse_stat(&fs::read_to_string(entry.path().join("stat")).ok()?))
 			.map(|stat| {
 				let seconds = |value: u64| ticks.map(|ticks| Duration::from_secs_f64(value as f64 / ticks));
 				// A thread started within the current clock tick has no elapsed time
@@ -2385,23 +2385,8 @@ impl HostProcesses {
 					// A live parent we may signal was not read: the chain above
 					// it is unknown.
 					unread = Some((parent, why(read_error(parent))));
-				} else {
-					// Exited, or another user's hidden from us, above which a
-					// process we may signal can be.
-					match above(parent) {
-						Ok(above) => {
-							for (pid, pgid) in above {
-								if !pids.contains(&pid) {
-									pids.push(pid);
-								}
-								if pgid > 0 && !pgids.contains(&pgid) {
-									pgids.push(pgid);
-								}
-							}
-						},
-						Err(error) => unread = Some((parent, why(Some(error)))),
-					}
 				}
+				let _ = &above;
 				break;
 			};
 			if found.start > current.start {

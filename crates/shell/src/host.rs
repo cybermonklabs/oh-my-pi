@@ -973,18 +973,6 @@ fn protected_processes() -> (Vec<(i32, i32)>, Option<io::Error>) {
 			// Exited, or another user's: no signal of ours reaches it, but one
 			// may reach a process above another user's hidden from us.
 			Ok(None) => {
-				#[cfg(target_os = "linux")]
-				{
-					use omp_builtins::proc_sys::{above_hidden, children};
-					let table = || {
-						let ids = |p: proc::ProcInfo| (p.pid, p.ppid, p.pgid, p.start);
-						proc::list().map(|all| all.into_iter().map(ids).collect())
-					};
-					match above_hidden(ppid, table, children, proc::hidden) {
-						Ok(above) => chain.extend(above),
-						Err(error) => return (chain, Some(cannot_read(ppid, &error))),
-					}
-				}
 				break;
 			},
 			Err(error) => {
