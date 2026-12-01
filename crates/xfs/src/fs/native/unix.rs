@@ -6,6 +6,7 @@
 use std::{
 	ffi::{c_char, c_int},
 	io,
+	mem::MaybeUninit,
 	os::{
 		fd::{AsRawFd, OwnedFd, RawFd},
 		unix::ffi::OsStrExt,
@@ -126,9 +127,68 @@ pub(crate) fn open_dir(s: &mut Scratch, path: &Path) -> io::Result<Handle> {
 	sys::openat(libc::AT_FDCWD, path, DIR_FLAGS)
 }
 
+/// Opens the subdirectory `name` of `parent`, refusing anything but the
+/// directory `parent` holds there ([`open_dir_unlinked`]).
 pub(crate) fn open_child(s: &mut Scratch, parent: &Handle, name: &[u8]) -> io::Result<Handle> {
-	let name = s.cstr(name)?;
-	sys::openat(parent.as_raw_fd(), name, DIR_FLAGS | libc::O_NOFOLLOW)
+	open_dir_unlinked(s, parent.as_raw_fd(), name)
+}
+
+/// Opens the directory `name` (one component) of `dir` with `O_DIRECTORY |
+/// O_NOFOLLOW`, refusing anything but the directory `dir` holds there.
+///
+/// The open flags alone do not refuse a symlink everywhere: gVisor opens the
+/// target of a symlink to a directory when `O_DIRECTORY` is set with
+/// `O_NOFOLLOW`. So `fstatat` without following looks at the entry first and
+/// refuses a symlink (`ELOOP`) or anything that is not a directory
+/// (`ENOTDIR`, so no FIFO or device is opened), and `fstat` of the opened
+/// descriptor must then show that same entry (`st_dev`, `st_ino`), else the
+/// open is refused with `ELOOP`: a symlink followed there, or a directory
+/// renamed into place between the two calls, is another inode.
+fn open_dir_unlinked(s: &mut Scratch, dir: RawFd, name: &[u8]) -> io::Result<OwnedFd> {
+	let cname = s.cstr(name)?;
+	let seen = raw_lstat_at(dir, cname)?;
+	match seen.st_mode & libc::S_IFMT {
+		libc::S_IFDIR => {},
+		libc::S_IFLNK => return Err(io::Error::from_raw_os_error(libc::ELOOP)),
+		_ => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
+	}
+	#[cfg(test)]
+	crate::fs::seam::fire(name, crate::fs::seam::Open::Checked);
+	let fd = sys::openat(dir, cname, DIR_FLAGS | libc::O_NOFOLLOW)?;
+	let opened = raw_fstat(fd.as_raw_fd())?;
+	if (opened.st_dev, opened.st_ino) != (seen.st_dev, seen.st_ino) {
+		return Err(io::Error::from_raw_os_error(libc::ELOOP));
+	}
+	Ok(fd)
+}
+
+/// `fstatat` of `name` in `dir` without following a final symlink, retrying
+/// `EINTR`.
+fn raw_lstat_at(dir: RawFd, name: *const c_char) -> io::Result<libc::stat> {
+	let mut st = MaybeUninit::<libc::stat>::uninit();
+	loop {
+		// SAFETY: `name` is a NUL-terminated string the caller keeps alive, and
+		// `st` is a valid out-pointer.
+		if unsafe { libc::fstatat(dir, name, st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+			// SAFETY: `fstatat` succeeded and filled `st`.
+			return Ok(unsafe { st.assume_init() });
+		}
+		let err = io::Error::last_os_error();
+		if err.kind() != io::ErrorKind::Interrupted {
+			return Err(err);
+		}
+	}
+}
+
+/// `fstat` of `fd`.
+fn raw_fstat(fd: RawFd) -> io::Result<libc::stat> {
+	let mut st = MaybeUninit::<libc::stat>::uninit();
+	// SAFETY: `st` is a valid out-pointer.
+	if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: `fstat` succeeded and filled `st`.
+	Ok(unsafe { st.assume_init() })
 }
 
 pub(crate) fn list(
@@ -248,10 +308,11 @@ pub(crate) fn open_beneath_walking(
 }
 
 /// Opens `rel` (`/`-separated names, none empty, `.` or `..`) below `dir` one
-/// component at a time: each directory on the way with `O_DIRECTORY |
-/// O_NOFOLLOW` relative to the one before, then the last component with
-/// `flags`, which carry `O_NOFOLLOW`. A symlink anywhere fails the open
-/// (`ELOOP`, or `ENOTDIR` for a directory on the way). At most two
+/// component at a time: each directory on the way through
+/// [`open_dir_unlinked`] relative to the one before, then the last component
+/// with `flags`, which carry `O_NOFOLLOW` (through [`open_dir_unlinked`] too
+/// when they carry `O_DIRECTORY`). A symlink anywhere fails the open
+/// (`ELOOP`, or `ENOTDIR` for a non-directory on the way). At most two
 /// descriptors are open at once, the directory reached and the next one.
 pub(super) fn walk_beneath(
 	s: &mut Scratch,
@@ -262,13 +323,16 @@ pub(super) fn walk_beneath(
 	let mut reached: Option<OwnedFd> = None;
 	let mut rest = rel;
 	while let Some(slash) = memchr::memchr(b'/', rest) {
-		let name = s.cstr(&rest[..slash])?;
 		let at = reached.as_ref().map_or(dir, AsRawFd::as_raw_fd);
-		reached = Some(sys::openat(at, name, DIR_FLAGS | libc::O_NOFOLLOW)?);
+		reached = Some(open_dir_unlinked(s, at, &rest[..slash])?);
 		rest = &rest[slash + 1..];
 	}
+	let at = reached.as_ref().map_or(dir, AsRawFd::as_raw_fd);
+	if flags & libc::O_DIRECTORY != 0 {
+		return open_dir_unlinked(s, at, rest);
+	}
 	let name = s.cstr(rest)?;
-	sys::openat(reached.as_ref().map_or(dir, AsRawFd::as_raw_fd), name, flags)
+	sys::openat(at, name, flags)
 }
 
 /// `fd` and its metadata when it is a regular file.

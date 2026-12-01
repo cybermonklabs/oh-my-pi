@@ -1942,3 +1942,30 @@ async fn a_cached_batch_opens_its_files_below_the_walk_root() {
 	assert_eq!(tree.swapped(), Some(Open::Beneath));
 	assert!(!escaped(read.iter().map(String::as_str)), "read through the swapped link: {read:?}");
 }
+
+/// The walk opens a child directory relative to its parent only if the open
+/// reaches the directory the parent holds: `sub`, replaced by another real
+/// directory renamed into its place between the open's `fstatat` check and
+/// the open itself, is refused (`ELOOP`), and nothing below it is listed.
+///
+/// This is how gVisor's `O_DIRECTORY | O_NOFOLLOW`, which opens the target
+/// of a symlink to a directory, is covered on a kernel that refuses the link:
+/// either way the open reaches another inode than the check saw.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_directory_replaced_after_its_check_is_not_walked() {
+	let tree = SwapTree::new("walk-checked-child", 0, Outside::OtherName);
+	tree.replace_dir_before_checked_open(&tree.sub_name);
+	let opts = Options { hidden: true, ..Options::default() };
+	let got = collect(&Fs::native(), &tree.root, &opts, true, |_, _| Action::Continue)
+		.await
+		.expect("walk");
+	let paths: Vec<String> = got.iter().map(|entry| lossy(&entry)).collect();
+	assert_eq!(tree.swapped(), Some(Open::Checked), "the swap ran between the check and the open");
+	assert!(
+		!paths.iter().any(|path| path.contains("secret")),
+		"listed the directory renamed into place: {paths:?}"
+	);
+	let refused = |failed: &DirError| crate::fs::is_symlink_refusal(&failed.error);
+	assert!(got.errors().iter().any(refused), "the open was not refused: {:?}", got.errors());
+}
