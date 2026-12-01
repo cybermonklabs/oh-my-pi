@@ -530,6 +530,28 @@ impl ByteLocale {
 			.then(|| MultibyteWords { handle, sync: unsafe { small_bytes_are_characters(handle) } })
 	}
 
+	/// The characters of a line in this locale, for a regex that reads `.` and a
+	/// negated bracket expression by character ([`CharacterView`]); `None`
+	/// where the locale is a byte locale, a character has more than four bytes
+	/// or the copy cannot be made.
+	pub(crate) fn character_view(&self) -> Option<CharacterView> {
+		if !self.multibyte {
+			return None;
+		}
+		// SAFETY: `handle` is the live locale object `ask` made; a non-null
+		// result is a fresh copy, owned by the view or freed here.
+		let handle = unsafe { libc::duplocale(self.handle) };
+		if handle.is_null() {
+			return None;
+		}
+		let view = CharacterView::read(handle);
+		if view.is_none() {
+			// SAFETY: the copy just made, which no view holds.
+			unsafe { libc::freelocale(handle) };
+		}
+		view
+	}
+
 	/// The bytes that the bracket expression `list` (its `[` and `]` included,
 	/// in POSIX's syntax) holds, as the C library's regex reads it in this
 	/// locale, under `-i` (`ignore_case`) as `REG_ICASE` reads it: each byte
@@ -652,6 +674,21 @@ const BOUNDARY: u8 = 4;
 /// How many bytes past the position a search has reached [`WordClasses::ensure`]
 /// reads, so that it need not be called for each byte.
 const READ_AHEAD: usize = 64;
+
+/// How many bytes at the start of `bytes` are ASCII.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn ascii_run(bytes: &[u8]) -> usize {
+	let mut at = 0;
+	while let Some(chunk) = bytes.get(at..at + 8) {
+		let word = u64::from_le_bytes(chunk.try_into().unwrap_or_default());
+		let high = word & 0x8080_8080_8080_8080;
+		if high != 0 {
+			return at + (high.trailing_zeros() / 8) as usize;
+		}
+		at += 8;
+	}
+	at + bytes[at..].iter().position(|&byte| byte >= 0x80).unwrap_or(bytes.len() - at)
+}
 
 /// What [`MultibyteWords`] has read of a line, from `base` on: for each
 /// position, whether it lies between two characters ([`BOUNDARY`]), a word
@@ -921,6 +958,534 @@ impl Drop for MultibyteWords {
 	}
 }
 
+/// What a byte is where a character starts, in a multibyte locale
+/// ([`CharacterView`]).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+	/// A character of its own, which `mbrtowc` reads from the byte alone.
+	Single,
+	/// The first byte of a longer character, or of an encoding error.
+	Lead,
+	/// No character begins with it: an encoding error.
+	Bad,
+}
+
+/// What the bytes of a line at a place where a character starts make
+/// ([`CharacterView::read_at`]).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+enum Read {
+	/// A character of one byte.
+	Single,
+	/// A byte that begins no character.
+	Bad,
+	/// A lead byte whose bytes after it make no character.
+	BadLead,
+	/// A character of the length, two to four bytes.
+	Wide(usize),
+}
+
+/// What a second byte makes after a lead byte ([`CharacterView::pair`]).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pair {
+	/// No character.
+	No,
+	/// The first two bytes of a character of three or four.
+	Longer,
+	/// A character of two bytes.
+	Two,
+}
+
+/// The bytes that mark what [`CharacterView::canonical`] wrote in place of a
+/// character of more than one byte or an encoding error.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+struct Marks {
+	/// The first byte of a character of two, three and four bytes.
+	lead: [u8; 3],
+	/// Each byte of a character after the first.
+	cont: u8,
+	/// A byte that begins no character.
+	bad:  u8,
+}
+
+/// The characters of the patterns, with the mark of each in a view.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+struct Named {
+	chars: Vec<(Vec<u8>, u8)>,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Named {
+	/// The mark of the character `bytes`.
+	fn find(&self, bytes: &[u8]) -> Option<u8> {
+		self.chars.iter().find(|(character, _)| character == bytes).map(|(_, mark)| *mark)
+	}
+}
+
+/// A line of a multibyte locale that is not UTF-8, written so that a byte
+/// regex reads it by character as GNU grep does.
+///
+/// GNU grep reads a line from its start a character at a time with
+/// `mbrtowc`: `.` and a negated bracket expression are one such character,
+/// never a byte that begins none (an encoding error) and never a byte of a
+/// longer character, whatever its value (the `@` of Big5's `\xa4\x40` is no
+/// character). A byte regex has no such reading, and the characters are the C
+/// library's, with holes in their bytes that no range tells (EUC-KR's
+/// `\xad\xa1`, Shift JIS's leads `\x85` to `\x87`, GB18030's four-byte forms
+/// between its two blocks and past U+10FFFF).
+///
+/// [`Self::canonical`] gives a line the same length with each character of
+/// more than one byte written as a lead mark (by its length) and then
+/// continuation marks, and each byte that begins no character as an error
+/// mark. The marks are bytes that no character of one byte has in the
+/// locale, so [`Self::forms`], one character of the view, matches the
+/// characters the C library reads and only from where one starts, and a
+/// match found in the view is a match of the line at the same offsets. The
+/// view keeps every other byte, so the bytes of an ASCII pattern read it as
+/// they read the line. The C library is asked about a character when a line
+/// first holds it, and what it says of two bytes is kept.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) struct CharacterView {
+	handle:  libc::locale_t,
+	start:   [Start; 256],
+	/// For each lead byte, what each second byte makes after it, asked of the
+	/// C library the first time a line holds the lead.
+	pairs:   Box<[std::sync::OnceLock<Box<[Pair; 256]>>]>,
+	marks:   Marks,
+	/// The most bytes a character has: 2 to 4.
+	longest: usize,
+	/// The characters of the patterns that the view writes each by a mark of
+	/// its own ([`Self::name_characters`]).
+	named:   std::sync::OnceLock<Named>,
+}
+
+// SAFETY: a locale object is not written once made, and `uselocale` only
+// points the calling thread at it, so threads may share one.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe impl Send for CharacterView {}
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe impl Sync for CharacterView {}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl CharacterView {
+	/// The view of the locale `handle`, which it keeps and frees; `None` (and
+	/// the handle left to the caller) where a character has more than four
+	/// bytes or the bytes leave no five marks.
+	fn read(handle: libc::locale_t) -> Option<Self> {
+		/// `(size_t) -2`: the bytes begin a character and end before its end.
+		const INCOMPLETE: libc::size_t = libc::size_t::MAX - 1;
+		// SAFETY: the caller's contract; `mbrtowc` reads the one byte and starts
+		// from the all-zero `mbstate_t`, the initial conversion state;
+		// `uselocale` sets this thread's locale alone, and the previous one is
+		// put back before returning.
+		let (start, longest) = unsafe {
+			let longest = mb_cur_max(handle);
+			let previous = libc::uselocale(handle);
+			if previous.is_null() {
+				return None;
+			}
+			let mut start = [Start::Bad; 256];
+			for byte in 0..=255u8 {
+				let mut state: libc::mbstate_t = std::mem::zeroed();
+				start[usize::from(byte)] =
+					match mbrtowc(std::ptr::null_mut(), (&raw const byte).cast(), 1, &mut state) {
+						0 | 1 => Start::Single,
+						INCOMPLETE => Start::Lead,
+						_ => Start::Bad,
+					};
+			}
+			libc::uselocale(previous);
+			(start, longest)
+		};
+		if !(2..=4).contains(&longest) {
+			return None;
+		}
+		let mut free =
+			(0x80..=0xFFu8).rev().filter(|&byte| start[usize::from(byte)] != Start::Single);
+		let marks = Marks {
+			lead: [free.next()?, free.next()?, free.next()?],
+			cont: free.next()?,
+			bad:  free.next()?,
+		};
+		Some(Self {
+			handle,
+			start,
+			pairs: (0..256).map(|_| std::sync::OnceLock::new()).collect(),
+			named: std::sync::OnceLock::new(),
+			marks,
+			longest,
+		})
+	}
+
+	/// One character of the line itself, in the `regex` crate's syntax with
+	/// Unicode off: a run of one to the most bytes a character has, none of
+	/// them `end`, the byte that ends a line. It matches wherever
+	/// [`Self::forms`] matches the view of the line, and more.
+	pub(crate) fn raw_forms(&self, end: u8) -> String {
+		format!(r"(?:[^\x{end:02X}]{{1,{}}})", self.longest)
+	}
+
+	/// One character of a view, in the `regex` crate's syntax with Unicode off:
+	/// a byte that is no mark and none of `without`, or a lead mark of a length
+	/// the locale has and the continuation marks after it.
+	pub(crate) fn forms(&self, without: &[u8]) -> String {
+		use std::fmt::Write as _;
+
+		let named = self.named.get().map_or(&[][..], |named| &named.chars[..]);
+		let mut left_out = [false; 256];
+		let marks = [self.marks.cont, self.marks.bad].into_iter().chain(self.marks.lead);
+		let own = named.iter().map(|(_, mark)| *mark);
+		for byte in marks.chain(own).chain(without.iter().copied()) {
+			left_out[usize::from(byte)] = true;
+		}
+		let mut text = String::from("(?:[^");
+		let mut byte = 0;
+		while byte < left_out.len() {
+			if left_out[byte] {
+				let first = byte;
+				while byte + 1 < left_out.len() && left_out[byte + 1] {
+					byte += 1;
+				}
+				let _ = if first == byte {
+					write!(text, r"\x{first:02X}")
+				} else {
+					write!(text, r"\x{first:02X}-\x{byte:02X}")
+				};
+			}
+			byte += 1;
+		}
+		text.push(']');
+		for (length, lead) in (2..=self.longest).zip(self.marks.lead) {
+			let _ = write!(text, r"|[\x{lead:02X}");
+			for (character, mark) in named {
+				if character.len() == length {
+					let _ = write!(text, r"\x{mark:02X}");
+				}
+			}
+			text.push(']');
+			for _ in 1..length {
+				let _ = write!(text, r"\x{:02X}", self.marks.cont);
+			}
+		}
+		text.push(')');
+		text
+	}
+
+	/// Gives each of `chars`, characters of more than one byte that the
+	/// patterns hold as literals, a mark of its own in the view, in place of
+	/// the lead mark of its length: the view then keeps which character it
+	/// is, and `.` still takes it as one. `false` where a mark cannot be had
+	/// for each (the view has none to spare), or under `-i` for a character
+	/// that has another case, which the view does not fold.
+	pub(crate) fn name_characters(&self, chars: &[Vec<u8>], ignore_case: bool) -> bool {
+		let mut distinct: Vec<&Vec<u8>> = Vec::new();
+		for character in chars {
+			if !distinct.contains(&character) {
+				distinct.push(character);
+			}
+		}
+		if let Some(named) = self.named.get() {
+			return distinct.iter().all(|character| named.find(character).is_some());
+		}
+		if distinct.is_empty() {
+			return true;
+		}
+		if ignore_case && distinct.iter().any(|character| self.is_cased(character)) {
+			return false;
+		}
+		let taken = |byte: u8| {
+			byte == self.marks.cont || byte == self.marks.bad || self.marks.lead.contains(&byte)
+		};
+		let mut free = (0x80..=0xFFu8)
+			.rev()
+			.filter(|&byte| self.start[usize::from(byte)] != Start::Single && !taken(byte));
+		let mut named = Vec::new();
+		for character in distinct {
+			let Some(mark) = free.next() else {
+				return false;
+			};
+			named.push((character.clone(), mark));
+		}
+		self.named.set(Named { chars: named }).is_ok()
+	}
+
+	/// How many bytes the character at the start of `bytes` has, where `bytes`
+	/// start with a whole character of the locale: one byte for a character of
+	/// its own; `None` for an encoding error or a character that ends past
+	/// `bytes`.
+	pub(crate) fn character_len(&self, bytes: &[u8]) -> Option<usize> {
+		if bytes.is_empty() {
+			return None;
+		}
+		match self.read_at(bytes, 0) {
+			Read::Single => Some(1),
+			Read::Wide(length) => Some(length),
+			Read::Bad | Read::BadLead => None,
+		}
+	}
+
+	/// The character `bytes`, as the view writes it once named
+	/// ([`Self::name_characters`]), in the `regex` crate's syntax with Unicode
+	/// off.
+	pub(crate) fn named_form(&self, bytes: &[u8]) -> Option<String> {
+		use std::fmt::Write as _;
+
+		let mark = self.named.get()?.find(bytes)?;
+		let mut text = format!(r"(?:\x{mark:02X}");
+		for _ in 1..bytes.len() {
+			let _ = write!(text, r"\x{:02X}", self.marks.cont);
+		}
+		text.push(')');
+		Some(text)
+	}
+
+	/// Whether the character `bytes` has another case in the locale.
+	fn is_cased(&self, bytes: &[u8]) -> bool {
+		// SAFETY: `uselocale` sets this thread's locale alone, and the previous
+		// one is put back before returning, with no await in between; `mbrtowc`
+		// reads at most `bytes.len()` bytes, from the all-zero `mbstate_t`.
+		unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				return true;
+			}
+			let mut wide: libc::wchar_t = 0;
+			let mut state: libc::mbstate_t = std::mem::zeroed();
+			let read = mbrtowc(&mut wide, bytes.as_ptr().cast(), bytes.len().min(MB_LEN_MAX), &mut state);
+			libc::uselocale(previous);
+			if read == 0 || read >= libc::size_t::MAX - 1 {
+				return true;
+			}
+			let wide = u32::try_from(wide).unwrap_or(0);
+			towupper_l(wide, self.handle) != wide || towlower_l(wide, self.handle) != wide
+		}
+	}
+
+	/// The mark that the view writes for the character `bytes` of `length`
+	/// bytes: its own where the patterns hold it, else the lead mark of its
+	/// length.
+	fn lead_mark(&self, bytes: &[u8], length: usize) -> u8 {
+		self.named.get().and_then(|named| named.find(bytes)).unwrap_or(self.marks.lead[length - 2])
+	}
+
+	/// `line` as the view of it described above, and whether it holds an
+	/// unfinished form: two bytes that begin a character of more than two
+	/// bytes and do not make one (GB18030's lead and digit before a byte that
+	/// ends no four-byte character, the `\x8f` and a byte of EUC-JP's
+	/// three-byte forms). The line itself where it holds no byte past ASCII,
+	/// each of which is a character of its own wherever it stands in a locale
+	/// of this kind.
+	pub(crate) fn canonical<'l>(&self, line: &'l [u8]) -> (std::borrow::Cow<'l, [u8]>, bool) {
+		let Some(first) = line.iter().position(|&byte| byte >= 0x80) else {
+			return (std::borrow::Cow::Borrowed(line), false);
+		};
+		let mut unfinished = false;
+		let mut view = line.to_vec();
+		let mut at = first;
+		while at < line.len() {
+			at += match self.read_at(line, at) {
+				Read::Single => 1,
+				Read::Bad => {
+					view[at] = self.marks.bad;
+					1
+				},
+				Read::BadLead => {
+					view[at] = self.marks.bad;
+					unfinished |= line
+						.get(at + 1)
+						.is_some_and(|&second| self.pair(line[at], second) == Pair::Longer);
+					1
+				},
+				Read::Wide(length) => {
+					view[at] = self.lead_mark(&line[at..at + length], length);
+					view[at + 1..at + length].fill(self.marks.cont);
+					length
+				},
+			};
+		}
+		(std::borrow::Cow::Owned(view), unfinished)
+	}
+
+	/// Grows `view`, the view of the first `view.len()` bytes of `line` (which
+	/// end between two characters), to the view of a longer start of `line`:
+	/// through the character that holds the byte before `to`, or to the end of
+	/// the line. A character is read from the line itself, so one that ends
+	/// past `to` is read whole. A run of ASCII is copied, found eight bytes at a
+	/// time, and a character of two bytes, the common one, is written from the
+	/// table of pairs without the general reading.
+	pub(crate) fn extend(&self, line: &[u8], view: &mut Vec<u8>, to: usize) {
+		let to = to.min(line.len());
+		let mut at = view.len();
+		view.reserve(to.saturating_sub(at));
+		let named = self.named.get();
+		while at < to {
+			let byte = line[at];
+			if byte < 0x80 {
+				let run = 1 + ascii_run(&line[at + 1..to]);
+				view.extend_from_slice(&line[at..at + run]);
+				at += run;
+				continue;
+			}
+			if self.start[usize::from(byte)] == Start::Lead
+				&& let Some(&second) = line.get(at + 1)
+				&& self.pair(byte, second) == Pair::Two
+			{
+				let mark = match named {
+					Some(named) => named.find(&line[at..at + 2]).unwrap_or(self.marks.lead[0]),
+					None => self.marks.lead[0],
+				};
+				view.extend_from_slice(&[mark, self.marks.cont]);
+				at += 2;
+				continue;
+			}
+			match self.read_at(line, at) {
+				Read::Single => {
+					view.push(byte);
+					at += 1;
+				},
+				Read::Bad | Read::BadLead => {
+					view.push(self.marks.bad);
+					at += 1;
+				},
+				Read::Wide(length) => {
+					view.push(self.lead_mark(&line[at..at + length], length));
+					view.resize(view.len() + length - 1, self.marks.cont);
+					at += length;
+				},
+			}
+		}
+	}
+
+	/// What the bytes of `line` at `at`, where a character starts, make. A
+	/// character of two bytes is read from the table of pairs; only the first
+	/// two bytes of a longer one ask the C library.
+	fn read_at(&self, line: &[u8], at: usize) -> Read {
+		let byte = line[at];
+		match self.start[usize::from(byte)] {
+			Start::Single => Read::Single,
+			Start::Bad => Read::Bad,
+			Start::Lead => {
+				let length = match line.get(at + 1).map(|&second| self.pair(byte, second)) {
+					Some(Pair::Two) => 2,
+					Some(Pair::Longer) => self.longer(&line[at..]),
+					Some(Pair::No) | None => 0,
+				};
+				if length == 0 { Read::BadLead } else { Read::Wide(length) }
+			},
+		}
+	}
+
+	/// What `second` makes after `lead`, a byte that begins a character. The C
+	/// library is asked for every second byte of a lead the first time a line
+	/// holds it, and its answers are kept.
+	fn pair(&self, lead: u8, second: u8) -> Pair {
+		self.pairs[usize::from(lead)].get_or_init(|| self.ask_pairs(lead))[usize::from(second)]
+	}
+
+	/// What each second byte makes after `lead`, asked of the C library in the
+	/// locale.
+	fn ask_pairs(&self, lead: u8) -> Box<[Pair; 256]> {
+		/// `(size_t) -2`: the bytes begin a character and end before its end.
+		const INCOMPLETE: libc::size_t = libc::size_t::MAX - 1;
+		let mut seconds = Box::new([Pair::No; 256]);
+		// SAFETY: `uselocale` sets this thread's locale alone, and the previous
+		// one is put back before returning, with no await in between; `mbrtowc`
+		// reads the two bytes, from the all-zero `mbstate_t`.
+		unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				return seconds;
+			}
+			for second in 0..=255u8 {
+				let bytes = [lead, second];
+				let mut state: libc::mbstate_t = std::mem::zeroed();
+				let read = mbrtowc(std::ptr::null_mut(), bytes.as_ptr().cast(), 2, &mut state);
+				seconds[usize::from(second)] = if read == 2 {
+					Pair::Two
+				} else if read == INCOMPLETE && self.longest >= 3 {
+					Pair::Longer
+				} else {
+					Pair::No
+				};
+			}
+			libc::uselocale(previous);
+		}
+		seconds
+	}
+
+	/// The length of the character of three or four bytes that `rest` starts
+	/// with, or 0 where none does.
+	fn longer(&self, rest: &[u8]) -> usize {
+		if self.longest < 3 {
+			return 0;
+		}
+		// SAFETY: `uselocale` sets this thread's locale alone, and the previous
+		// one is put back before returning, with no await in between; `mbrtowc`
+		// reads at most as many bytes as `rest` holds, from the all-zero
+		// `mbstate_t`.
+		let read = unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				return 0;
+			}
+			let mut state: libc::mbstate_t = std::mem::zeroed();
+			let read = mbrtowc(
+				std::ptr::null_mut(),
+				rest.as_ptr().cast(),
+				rest.len().min(MB_LEN_MAX),
+				&mut state,
+			);
+			libc::uselocale(previous);
+			read
+		};
+		if (3..=self.longest).contains(&read) { read } else { 0 }
+	}
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for CharacterView {
+	fn drop(&mut self) {
+		// SAFETY: `handle` is the copy `character_view` made, freed once.
+		unsafe { libc::freelocale(self.handle) };
+	}
+}
+
+/// Elsewhere GNU grep's C library is not the one asked: no characters read.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) struct CharacterView;
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+impl CharacterView {
+	pub(crate) fn forms(&self, _without: &[u8]) -> String {
+		String::new()
+	}
+
+	pub(crate) fn raw_forms(&self, _end: u8) -> String {
+		String::new()
+	}
+
+	pub(crate) fn canonical<'l>(&self, line: &'l [u8]) -> (std::borrow::Cow<'l, [u8]>, bool) {
+		(std::borrow::Cow::Borrowed(line), false)
+	}
+
+	pub(crate) fn extend(&self, line: &[u8], view: &mut Vec<u8>, _to: usize) {
+		view.extend_from_slice(&line[view.len()..]);
+	}
+
+	pub(crate) fn name_characters(&self, _chars: &[Vec<u8>], _ignore_case: bool) -> bool {
+		false
+	}
+
+	pub(crate) fn character_len(&self, _bytes: &[u8]) -> Option<usize> {
+		None
+	}
+
+	pub(crate) fn named_form(&self, _bytes: &[u8]) -> Option<String> {
+		None
+	}
+}
+
 /// Elsewhere GNU grep's C library is not the one asked: no characters read.
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(crate) struct MultibyteWords;
@@ -973,6 +1538,10 @@ impl ByteLocale {
 	}
 
 	pub(crate) fn multibyte_words(&self) -> Option<MultibyteWords> {
+		None
+	}
+
+	pub(crate) fn character_view(&self) -> Option<CharacterView> {
 		None
 	}
 }
