@@ -2,12 +2,11 @@
 //! `read_dir`, and files are provider [`omp_vfs::File`]s. URL children are
 //! joined with [`omp_vfs::child_path`], which percent-encodes raw names.
 //!
-//! A provider resolves each path itself, so opens and writes that do not
-//! follow symlinks check the final component with `symlink_metadata` and
-//! then open or write by path: two calls, with intermediate directories
-//! resolved however the provider resolves them. They refuse a symlink that
-//! is there when checked, not one swapped in between the check and the open.
-//! Removals remove by path, which removes a final symlink itself.
+//! A provider resolves each path itself, so opens that do not follow
+//! symlinks check the final component with `symlink_metadata` and then open
+//! by path: two calls, with intermediate directories resolved however the
+//! provider resolves them. They refuse a symlink that is there when checked,
+//! not one swapped in between the check and the open.
 
 use std::{
 	ffi::OsStr,
@@ -184,29 +183,6 @@ pub(super) async fn open_file_unlinked(
 ) -> io::Result<(omp_vfs::File, FileInfo)> {
 	let info = unlinked_file_info(&fs.symlink_metadata(path).await?)?;
 	Ok((fs.open(path).await?, info))
-}
-
-/// Replaces the contents of the regular file at `path`, creating it when
-/// missing, refusing a final symlink or special file: the type is checked
-/// without following it before the write.
-pub(super) async fn write_file_unlinked(fs: &Fs, path: &Path, contents: &[u8]) -> io::Result<()> {
-	match fs.symlink_metadata(path).await {
-		Ok(meta) => {
-			unlinked_file_info(&meta)?;
-		},
-		Err(err) if err.kind() == io::ErrorKind::NotFound => {},
-		Err(err) => return Err(err),
-	}
-	fs.write(path, contents).await
-}
-
-/// Removes the entry at `path` (an empty directory when `dir`).
-pub(super) async fn remove(fs: &Fs, path: &Path, dir: bool) -> io::Result<()> {
-	if dir {
-		fs.remove_dir(path).await
-	} else {
-		fs.remove_file(path).await
-	}
 }
 
 pub(super) async fn stat(fs: &Fs, path: &Path, follow: bool) -> io::Result<FileInfo> {

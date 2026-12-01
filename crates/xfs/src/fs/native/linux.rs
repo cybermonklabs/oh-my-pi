@@ -5,10 +5,11 @@
 //!   `CAP_FOWNER`): an open refused with `EPERM` is retried once without it,
 //!   and only when that retry opens is it disabled for the rest of the process
 //!   ([`with_noatime`]).
-//! - Opens below a walk root ([`open_beneath`]) are one `openat2` with
-//!   `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, which refuses any symlink on the
-//!   way and any escape from the root; kernels and sandboxes without `openat2`
-//!   get the portable one-component-at-a-time walk.
+//! - Opens below a walk root and of a child directory ([`open_beneath`]) are
+//!   one `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, which refuses
+//!   any symlink on the way and any escape from the root; kernels and sandboxes
+//!   without `openat2` get the portable one-component-at-a-time walk, whose
+//!   directory opens are checked for gVisor ([`open_dir_unlinked`]).
 //! - Listings use raw `getdents64` into a large reusable buffer, parsed in
 //!   place; `d_type` supplies entry types without per-entry stat calls.
 //! - Full detail and `DT_UNKNOWN` entries use `statx` with only the needed
@@ -26,13 +27,13 @@ use std::{
 	ffi::{c_char, c_int, c_long, c_uint},
 	io,
 	mem::MaybeUninit,
-	os::fd::{FromRawFd, OwnedFd, RawFd},
+	os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
 	sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
 
 use super::{
 	aligned_buf, is_dot_or_dot_dot, le16, le64,
-	unix::{Scratch, nanos, type_of_dt, type_of_mode, walk_beneath},
+	unix::{DIR_FLAGS, Scratch, nanos, type_of_dt, type_of_mode, walk_beneath},
 };
 use crate::fs::{Detail, FileInfo, FileType, Listing, Stamp};
 
@@ -177,8 +178,9 @@ pub(super) fn openat(dir: RawFd, path: *const c_char, flags: c_int) -> io::Resul
 /// Opens the relative `rel` (`/`-separated names, none empty, `.` or `..`)
 /// below `dir` with `flags` (which carry `O_NOFOLLOW`), following no symlink
 /// on the way: one `openat2` that resolves only below `dir` and refuses every
-/// symlink (`ELOOP`), else [`walk_beneath`]. A rename racing the resolution
-/// (`EAGAIN`) is answered by the walk too.
+/// symlink (`ELOOP`), else [`walk_beneath`], whose directory opens
+/// [`open_dir_unlinked`] checks. A rename racing the resolution (`EAGAIN`) is
+/// answered by the walk too.
 pub(super) fn open_beneath(
 	s: &mut Scratch,
 	dir: RawFd,
@@ -186,6 +188,12 @@ pub(super) fn open_beneath(
 	flags: c_int,
 ) -> io::Result<OwnedFd> {
 	if NO_OPENAT2.load(Ordering::Relaxed) {
+		return walk_beneath(s, dir, rel, flags);
+	}
+	// A test that hooks or bends the checked open of a name on the way takes
+	// the walk, as a kernel without `openat2` does.
+	#[cfg(test)]
+	if crate::fs::seam::checks(rel) {
 		return walk_beneath(s, dir, rel, flags);
 	}
 	let path = s.cstr(rel)?;
@@ -227,6 +235,95 @@ pub(super) fn open_beneath(
 		},
 		_ => Err(err),
 	}
+}
+
+/// Opens the directory `name` (one component) of `dir` without following a
+/// symlink there: the step of [`walk_beneath`], which Linux takes only where
+/// [`open_beneath`]'s `openat2` is missing or refused.
+///
+/// `O_DIRECTORY | O_NOFOLLOW` alone does not refuse a symlink to a directory
+/// everywhere this runs: gVisor, which has no `openat2`, opened the link's
+/// target with those flags until gvisor/gvisor#14786 (fixed on 2026-11-09,
+/// commit `f667de8e3274`), and a sandbox on an older release still does. So
+/// the open is checked against looks at the entry (`fstatat` without
+/// following):
+///
+/// 1. Before the open, the first look must see a directory: a symlink is
+///    refused (`ELOOP`), and anything else (`ENOTDIR`), so no FIFO or device is
+///    opened.
+/// 2. After it, a descriptor whose `fstat` names the first look's `st_dev` and
+///    `st_ino` is accepted: the directory looked at was opened.
+/// 3. Otherwise a second look decides. The descriptor is accepted only when the
+///    name now holds a directory (no symlink) with the descriptor's `st_dev`
+///    and `st_ino`, on another `st_dev` than the first look's, which is what an
+///    automount point shows: the first look stays on the point (`fstatat` never
+///    triggers a mount), the open mounts it and opens the mounted directory,
+///    and the second look reaches that directory. Anything else is refused
+///    (`ELOOP`).
+///
+/// Why no swap gets past step 3: accepting needs the second look, which
+/// follows no symlink, to find at the name the very directory the descriptor
+/// names, so the descriptor is always of a directory that stood at the name
+/// itself.
+///
+/// - A symlink at the name is seen as a symlink.
+/// - A symlink the open followed and that was swapped out since leaves its
+///   target at the name only if that directory was moved there. A rename moves
+///   a directory only within its filesystem, which is the first look's (a mount
+///   point cannot be renamed away), so the `st_dev` rule refuses it. Only a
+///   mount puts a directory of another filesystem there, and a mount takes
+///   privilege (`CAP_SYS_ADMIN`) and is entered by a walk that does not follow
+///   symlinks anyway: it is no symlink.
+/// - Another real directory renamed into place is refused by the same `st_dev`
+///   rule. That is how a test on a kernel that refuses the link itself stands
+///   in for gVisor.
+///
+/// The check costs a `fstatat` and a `fstat` per open, and the second look
+/// on a mismatch.
+pub(super) fn open_dir_unlinked(s: &mut Scratch, dir: RawFd, name: &[u8]) -> io::Result<OwnedFd> {
+	let refused = || io::Error::from_raw_os_error(libc::ELOOP);
+	let cname = s.cstr(name)?;
+	let first = fstatat(dir, cname, libc::AT_SYMLINK_NOFOLLOW)?;
+	match first.st_mode & libc::S_IFMT {
+		libc::S_IFDIR => {},
+		libc::S_IFLNK => return Err(refused()),
+		_ => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
+	}
+	let flags = DIR_FLAGS | libc::O_NOFOLLOW;
+	#[cfg(test)]
+	let (first, flags) = checked_open_bent(name, first, flags);
+	let fd = openat(dir, cname, flags)?;
+	let opened = fstatat(fd.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH)?;
+	let names_fd = |st: &libc::stat| (st.st_dev, st.st_ino) == (opened.st_dev, opened.st_ino);
+	if names_fd(&first) {
+		return Ok(fd);
+	}
+	match fstatat(dir, cname, libc::AT_SYMLINK_NOFOLLOW) {
+		Ok(second)
+			if second.st_mode & libc::S_IFMT == libc::S_IFDIR
+				&& names_fd(&second)
+				&& second.st_dev != first.st_dev =>
+		{
+			Ok(fd)
+		},
+		_ => Err(refused()),
+	}
+}
+
+/// [`open_dir_unlinked`]'s first look and open flags as a test bent them for
+/// `name` ([`crate::fs::seam::Bend`]), once the test's hook for the open has
+/// run.
+#[cfg(test)]
+fn checked_open_bent(name: &[u8], mut first: libc::stat, mut flags: c_int) -> (libc::stat, c_int) {
+	use crate::fs::seam::{Bend, Open, bent, fire};
+	if bent(name, Bend::FirstLookElsewhere) {
+		first.st_dev = first.st_dev.wrapping_add(1);
+	}
+	if bent(name, Bend::Follow) {
+		flags &= !libc::O_NOFOLLOW;
+	}
+	fire(name, Open::Checked);
+	(first, flags)
 }
 
 /// Reads every entry of `dir` into `out`.
@@ -373,9 +470,11 @@ fn stat_entry(dir: RawFd, name: *const c_char) -> Option<(FileType, Option<u64>,
 	Some((file_type, size, nanos(st.st_mtime, st.st_mtime_nsec)))
 }
 
-pub(super) fn stat_path(path: *const c_char, follow: bool) -> io::Result<FileInfo> {
+/// Describes `path`, relative to `dir` unless absolute, following a final
+/// symlink only when `follow`.
+pub(super) fn stat_at(dir: RawFd, path: *const c_char, follow: bool) -> io::Result<FileInfo> {
 	let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-	stamp_at(libc::AT_FDCWD, path, flags)
+	stamp_at(dir, path, flags)
 }
 
 pub(super) fn stat_fd(fd: RawFd) -> io::Result<FileInfo> {

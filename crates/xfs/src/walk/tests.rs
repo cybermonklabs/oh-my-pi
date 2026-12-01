@@ -1898,60 +1898,81 @@ async fn a_walk_that_does_not_follow_links_gets_no_cached_listing_through_a_syml
 	);
 }
 
-/// A batch served from the cache carries no directory; its consumer opens the
-/// files below the walk's root handle, which refuses a directory swapped for
-/// a symlink since the listing. Where the cache keeps no listings the batch
-/// carries its directory, and the consumer opens below the root all the same.
+/// A walk that follows links caches the listing of `outside/<b>` under the
+/// path `root/a/<b>` while `root/a` links to `outside`. A walk that does not
+/// follow links is not served that listing when `a` is a real directory
+/// again at its own listing and is swapped for the link once more just
+/// before the cache lookup of `a/<b>`: the lookup stats `<b>` relative to the
+/// handle of the `a` it listed, not by path through the link. Where the
+/// cache keeps no listings there is no lookup to swap at, and only what the
+/// walk lists is checked.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cached_batch_opens_its_files_below_the_walk_root() {
-	let tree = SwapTree::new("walk-cached-batch", 0, Outside::SameName);
-	let opts = Options { hidden: true, cache: true, ..Options::default() };
-	let files = |_: &mut Worker<'_>, entry: &Entry<'_>, out: &mut Vec<Vec<u8>>| {
-		if entry.file_type == FileType::File {
-			out.push(entry.path.to_vec());
-		}
-		Action::Continue
-	};
-	let cached = listings_cached(&tree.root).await;
+async fn a_walk_that_does_not_follow_links_gets_no_cached_listing_through_a_swapped_ancestor() {
+	let tmp = TempDir::new("cached-ancestor");
+	let base = tmp.path().to_path_buf();
+	// A name no other test's stat hook names.
+	let b = format!("b-{}", base.file_name().expect("named").to_string_lossy());
+	for file in [format!("root/a/{b}/inside.txt"), format!("outside/{b}/secret.txt")] {
+		let path = base.join(file);
+		std::fs::create_dir_all(path.parent().expect("a parent")).expect("parent is created");
+		std::fs::write(&path, "").expect("file is written");
+	}
+	let root = base.join("root");
+	let cache = leaked_cache(1 << 20);
+	let filter = |_: &mut Worker<'_>, _: &mut Entry<'_>| Action::Continue;
+	let cached = listings_cached(&root).await;
 	settle();
-	drain(&Fs::native(), &tree.root, &opts, files)
+	swap_ancestor(&base);
+	let following = Options { hidden: true, follow_links: true, ..Options::default() };
+	let linked = collect_in(&Fs::native(), &root, &following, true, filter, Some(cache))
 		.await
-		.expect("fill");
-	tree.swap_dir_before_open(&tree.decoy_name);
-	let mut walked = walk(&Fs::native(), &tree.root, &opts, files)
+		.expect("walk through the link");
+	assert!(
+		linked.iter().any(|entry| lossy(&entry).contains("secret")),
+		"the link's target is listed"
+	);
+	std::fs::remove_file(base.join("root/a")).expect("the link is removed");
+	std::fs::rename(base.join("parked"), base.join("root/a")).expect("a is back");
+	let swapped = Arc::new(parking_lot::Mutex::new(None));
+	let (ran, hooked) = (Arc::clone(&swapped), base.clone());
+	crate::fs::seam::before_stat(&b, move |open| {
+		swap_ancestor(&hooked);
+		*ran.lock() = Some(open);
+	});
+	let plain = Options { hidden: true, ..Options::default() };
+	let got = collect_in(&Fs::native(), &root, &plain, true, filter, Some(cache))
 		.await
 		.expect("walk");
-	let mut session = Fs::native().session();
-	let mut read = Vec::new();
-	while let Some(batch) = walked.next().await {
-		if cached {
-			assert!(batch.dir.is_none(), "the listing was not cached");
-		}
-		let root = walked
-			.root_dir()
-			.expect("a walk that does not follow links keeps its root");
-		for rel in batch.items {
-			if let Ok((mut file, _)) = session.open_file_beneath(root, &rel).await {
-				let mut buf = Vec::new();
-				file.read_into(&mut buf, 1 << 20).await.expect("read");
-				read.push(String::from_utf8(buf).expect("utf-8"));
-			}
-		}
+	let paths: Vec<String> = got.iter().map(|entry| lossy(&entry)).collect();
+	if cached {
+		assert_eq!(*swapped.lock(), Some(Open::Stat), "the swap ran at the cache lookup");
 	}
-	assert_eq!(tree.swapped(), Some(Open::Beneath));
-	assert!(!escaped(read.iter().map(String::as_str)), "read through the swapped link: {read:?}");
+	assert!(
+		!paths.iter().any(|path| path.contains("secret")),
+		"served the listing cached through the swapped ancestor: {paths:?}"
+	);
+}
+
+/// Parks `root/a` below `base` and links `root/a` to `outside`.
+#[cfg(unix)]
+fn swap_ancestor(base: &Path) {
+	std::fs::rename(base.join("root/a"), base.join("parked")).expect("a is parked");
+	std::os::unix::fs::symlink(base.join("outside"), base.join("root/a")).expect("a is a link");
 }
 
 /// The walk opens a child directory relative to its parent only if the open
 /// reaches the directory the parent holds: `sub`, replaced by another real
-/// directory renamed into its place between the open's `fstatat` check and
-/// the open itself, is refused (`ELOOP`), and nothing below it is listed.
+/// directory renamed into its place between the checked open's first look
+/// and the open itself, is refused (`ELOOP`), and nothing below it is listed.
+/// The hook makes Linux open the child through the component walk, as a
+/// kernel without `openat2` does.
 ///
-/// This is how gVisor's `O_DIRECTORY | O_NOFOLLOW`, which opens the target
-/// of a symlink to a directory, is covered on a kernel that refuses the link:
-/// either way the open reaches another inode than the check saw.
-#[cfg(unix)]
+/// This is how gVisor's `O_DIRECTORY | O_NOFOLLOW` before
+/// gvisor/gvisor#14786, which opened the target of a symlink to a directory,
+/// is covered on a kernel that refuses the link: either way the open reaches
+/// another inode than the first look saw.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_child_directory_replaced_after_its_check_is_not_walked() {
 	let tree = SwapTree::new("walk-checked-child", 0, Outside::OtherName);
@@ -1966,6 +1987,6 @@ async fn a_child_directory_replaced_after_its_check_is_not_walked() {
 		!paths.iter().any(|path| path.contains("secret")),
 		"listed the directory renamed into place: {paths:?}"
 	);
-	let refused = |failed: &DirError| crate::fs::is_symlink_refusal(&failed.error);
+	let refused = |failed: &DirError| failed.error.raw_os_error() == Some(libc::ELOOP);
 	assert!(got.errors().iter().any(refused), "the open was not refused: {:?}", got.errors());
 }
