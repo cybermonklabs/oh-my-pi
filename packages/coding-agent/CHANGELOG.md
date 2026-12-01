@@ -6,6 +6,10 @@
 
 - Custom session storages and indexed storage backends can implement `readChunks`, so their sessions of 8 MiB or more resume and fork without being read into one string, and a resume cut short by a rewrite or delete no longer opens with only the part read ([#20742](https://github.com/can1357/oh-my-pi/pull/20742) by [@sjawhar](https://github.com/sjawhar))
 
+### Fixed
+
+- A session that finds another writer's entries in its file while writing reads the contested file in pieces instead of whole, so a write conflict on a long session no longer holds the file in memory
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
