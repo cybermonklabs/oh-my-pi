@@ -23,12 +23,13 @@ import { resolveJudgmentImageInput, type JudgmentImageInput } from "@oh-my-pi/pi
 import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { $env, isRecord, parseImageMetadata } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, parseImageMetadata, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { assertModelCallAllowed, guardModelRequest } from "../model-call-guard";
 import { validateImageInput } from "../images/shared";
 import { withInferenceUserAgent } from "../providers/inference-headers";
+import { withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
 import { dispatchWhenOpen } from "../utils/dispatch-hold";
@@ -351,7 +352,7 @@ export class NativeJudge implements Judge {
 		this.baseUrl = (options.baseUrl ?? typesafeBaseUrl()).replace(/\/+$/, "");
 		this.model = options.model ?? typesafeModel();
 		this.#headers = options.headers;
-		this.#fetch = options.fetch ?? fetch;
+		this.#fetch = options.fetch ?? wrapFetchForExtraCa(fetch);
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		if (options.maxQuestions !== undefined && !(Number.isInteger(options.maxQuestions) && options.maxQuestions > 0)) {
 			throw new RangeError(`NativeJudge maxQuestions must be a positive integer, got ${options.maxQuestions}`);
@@ -601,6 +602,7 @@ export class NativeJudge implements Judge {
  * @throws ConfigurationError when the model's API is not a judgment API.
  */
 export function createNativeJudge(model: Model, connection: NativeJudgeConnection): NativeJudge {
+	model = withOpenAIVendorBaseUrl(model);
 	if (!isJudgmentApi(model.api)) {
 		throw new AIError.ConfigurationError(`${model.provider}/${model.id} does not answer native judgments`);
 	}
