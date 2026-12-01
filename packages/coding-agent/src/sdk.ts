@@ -268,9 +268,9 @@ import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
 import { type CalledToolShaper, shapeCalledTool } from "./spotlight";
 import { SPOTLIGHT_INTENT_DESCRIPTION, SPOTLIGHT_INTENT_GUIDANCE, startSpotlightExperiment } from "./spotlight/session";
+import type { LivePromptBuild } from "./session/session-entries";
 import {
 	collectMountedMCPToolRoutes,
-	type LivePromptBuild,
 	projectMountedMCPXdevGuidance,
 	type SettingsChangeOptions,
 	type SettingsGatedToolDelta,

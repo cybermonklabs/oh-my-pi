@@ -127,7 +127,7 @@ import {
 	SKILLS_SECTION,
 } from "./prompt-sections";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
-import type { HeldChangeBase, SessionEntry } from "./session-entries";
+import type { HeldChangeBase, LivePromptBuild, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
@@ -1283,16 +1283,6 @@ interface LiveSections {
 	readonly changes: ReadonlyMap<string, PromptSectionChange>;
 	/** The skills the build lists, each with its description: what the `<skills>` section's notice tells. */
 	readonly skills: ReadonlyMap<string, string>;
-}
-
-/**
- * A session's live build of its base prompt where the base keeps other bytes in place of it, with the digest of that
- * base ({@link SessionTools.livePromptBuild}).
- */
-export interface LivePromptBuild {
-	/** Digest of the base prompt the build stands beside, as {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} records it. */
-	readonly promptDigest: string;
-	readonly build: readonly string[];
 }
 
 /**

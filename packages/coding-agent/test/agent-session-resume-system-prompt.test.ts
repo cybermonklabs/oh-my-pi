@@ -1057,6 +1057,63 @@ describe("system prompt of a resumed session", () => {
 		expect(instructionSectionNotices(fresh)).toEqual([]);
 	}, 60_000);
 
+	// The same restore, kept while the file goes back to X and a skill and command refresh reads it again: the rebuild
+	// renders the stored bytes, which stay the base, and that render is this process's own build from then on. The
+	// next request tells the file reverted after the notice of Z, keeps the prefix, and gives Z as current no more.
+	it("R4: a skill and command refresh after the context file went back tells the file reverted", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const agentsMd = tempDir.join("AGENTS.md");
+		await Bun.write(agentsMd, "Build with make.\n");
+		const live = await holdPersonalityThenSetBack(tempDir, overlay, { inputs: { agentsMd: undefined } });
+		await Bun.write(agentsMd, "Build with bazel.\n");
+		// A new process reads the file afresh: this one's file cache goes, as the process's own would.
+		resetCapabilities();
+		// The process starts at minute 2 and tells the file's new text at minute 3; the file goes back, and at minute 4,
+		// before the held change is due, the session's skills and commands are read again.
+		setClock(2 * MINUTE_MS);
+		const withheld: Array<string[] | undefined> = [];
+		const resumed = await runProcess(
+			tempDir,
+			{ appendSystemPrompt: ROLE, overlay },
+			[],
+			live.sessionFile,
+			async session => {
+				setClock(3 * MINUTE_MS);
+				await session.prompt("after the resume");
+				await Bun.write(agentsMd, "Build with make.\n");
+				setClock(4 * MINUTE_MS);
+				await session.refreshSkillsAndCommands();
+				withheld.push(session.withheldPromptBuild);
+				await session.prompt("after the refresh");
+			},
+		);
+
+		const [restored, refreshed] = resumed.requests;
+		if (!restored || !refreshed) throw new Error("Expected the resumed process's requests");
+		// Preconditions: the process restored the stored prompt and told the file's text Z; the refresh left the stored
+		// prompt kept, its build now the stored bytes.
+		const stored = withoutCacheControl(live.requests[0]?.system);
+		expect(withoutCacheControl(restored.system)).toBe(stored);
+		const told = instructionSectionNotices(restored);
+		expect(told).toHaveLength(1);
+		expect(told[0]).toContain("Build with bazel.");
+		expect(withheld[0]?.join("\n")).toContain("Build with make.");
+		expect(withheld[0]?.join("\n")).not.toContain("Build with bazel.");
+		expect({
+			continues: continuesCachedPrompt(restored, refreshed),
+			difference: firstPromptDifference(restored, refreshed),
+		}).toEqual({ continues: true, difference: undefined });
+		// After the notice of Z comes a reverted notice of the file.
+		const notices = instructionSectionNotices(refreshed);
+		expect(notices).toHaveLength(2);
+		expect(notices[0]).toBe(told[0]);
+		expect(notices[1]).toContain(tempDir.join("AGENTS.md"));
+		expect(notices[1]).toContain("applies as your system prompt gives it");
+		expect(notices[1]).not.toContain("Build with bazel.");
+	}, 60_000);
+
 	// A set-back release keeps the stored bytes, and its notice gives the context file's new text. The next compaction
 	// rewrites the conversation anyway, so the system prompt takes the live texts there, and no notice is left to send.
 	it("R4: a compaction after a set-back release puts the live texts in the system prompt, with no section notice", async () => {

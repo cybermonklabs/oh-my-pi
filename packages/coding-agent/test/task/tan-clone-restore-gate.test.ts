@@ -317,4 +317,84 @@ describe("a /tan clone of a session whose base is the stored prompt a set-back r
 		expect(parentNotices[0]).toBe(rulesNotice);
 		expect(parentNotices[1]).toBe(cloneNotices[1]);
 	}, 60_000);
+
+	// The parent restores the stored prompt for a setting held on it, set back since, while the context file went X → Z,
+	// and its first request, before the held change is due, gives Z by its notice. A `/tan` clone taken while that prompt
+	// is still kept sends it as its fixed prompt (its held settings set back, it is the build that goes out with the
+	// change) and restores it for the held setting under the parent's operator inputs. Its live texts are the parent's
+	// live build, given beside it, not the copy's: it keeps the parent's prefix and tells no section reverted.
+	it("compares a clone taken while the parent's set-back prompt is kept with the parent's live build", async () => {
+		using dir = TempDir.createSync("@omp-tan-clone-set-back-kept-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const overlay = dir.join("overlay.yml");
+		await Bun.write(overlay, personalityOverlay("default"));
+		const rules = "Run the parser tests before each commit.";
+		setClock(0);
+		const live = await runProcess(
+			dir,
+			{ agentsMd: "Build with make.", rules },
+			undefined,
+			async (session, settings) => {
+				await session.prompt("first");
+				await reloadOverlay({ session, settings, overlay }, personalityOverlay("pragmatic"), RELOAD_CALLS);
+				setClock(MINUTE_MS);
+				await session.prompt("after the change");
+			},
+		);
+		await Bun.write(overlay, personalityOverlay("default"));
+		// The parent starts at minute 2 and prompts at minute 3, before the held change is due; `/tan` follows.
+		setClock(2 * MINUTE_MS);
+		let withheld: string[] | undefined;
+		const parent = await runProcess(
+			dir,
+			{ agentsMd: "Build with bazel.", rules },
+			live.sessionFile,
+			async (session, _settings, shared) => {
+				setClock(3 * MINUTE_MS);
+				await session.prompt("after the resume");
+				withheld = session.withheldPromptBuild;
+				// `/tan`, as `TanCommandController` starts it on a session that withholds a change and whose tools the clone
+				// declares.
+				await session.sessionManager.ensureOnDisk();
+				await session.sessionManager.flush();
+				const parentFile = session.sessionManager.getSessionFile();
+				if (!parentFile || !withheld) throw new Error("Expected a persisted parent that withholds a change");
+				const sessionManager = await SessionManager.forkFrom(parentFile, dir.path(), dir.join("clone"), undefined, {
+					suppressBreadcrumb: true,
+				});
+				const { session: clone } = await createAgentSession({
+					...shared,
+					sessionManager,
+					systemPrompt: withheld,
+					tanParent: session,
+					livePromptBuild: session.livePromptBuild,
+				});
+				try {
+					await clone.prompt("in the clone");
+				} finally {
+					await clone.dispose();
+				}
+			},
+		);
+
+		const [parentRequest, cloneRequest] = parent.requests;
+		if (!parentRequest || !cloneRequest) throw new Error("Expected the parent's and the clone's requests");
+		// Preconditions: the parent kept the stored prompt, which is the build that goes out with its change, and its
+		// notice gave the file's new text.
+		const stored = withoutCacheControl(live.requests[0]?.system);
+		expect(withoutCacheControl(parentRequest.system)).toBe(stored);
+		expect(withheld?.join("\n")).toContain("Build with make.");
+		expect(withheld?.join("\n")).not.toContain("Build with bazel.");
+		const parentNotices = instructionSectionNotices(parentRequest);
+		expect(parentNotices).toHaveLength(1);
+		expect(parentNotices[0]).toContain("Build with bazel.");
+		// The clone keeps the parent's prefix, tells no section reverted, and adds no notice to the parent's.
+		expect({
+			continues: continuesCachedPrompt(parentRequest, cloneRequest),
+			difference: firstPromptDifference(parentRequest, cloneRequest),
+		}).toEqual({ continues: true, difference: undefined });
+		const cloneNotices = instructionSectionNotices(cloneRequest);
+		for (const notice of cloneNotices) expect(notice).not.toContain("applies as your system prompt gives it");
+		expect(cloneNotices).toEqual(parentNotices);
+	}, 60_000);
 });

@@ -538,7 +538,13 @@ import {
 	type SessionDumpLiveState,
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
-import type { BranchSummaryEntry, HeldChangeBase, NewSessionOptions, SessionEntry } from "./session-entries";
+import type {
+	BranchSummaryEntry,
+	HeldChangeBase,
+	LivePromptBuild,
+	NewSessionOptions,
+	SessionEntry,
+} from "./session-entries";
 import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
 import {
 	COMPACTION_CHECK_NONE,
@@ -565,7 +571,6 @@ import {
 	type BasePromptRebuildOptions,
 	customMessagesByType,
 	customMessagesOf,
-	type LivePromptBuild,
 	promptDigestOfEntry,
 	type RefreshSkillsOptions,
 	SessionTools,
@@ -8531,10 +8536,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A cold revive sends the newest `session_init` prompt as a fixed prompt and holds nothing, so a session that
 		// parks or ends while its base withholds a change stores the prompt that goes out with it: the revive sends
 		// what the change's notices said the requests would follow, not the held prompt for good. Beside it goes the
-		// base with the settings the change holds, which the revive sends instead should a sync set the change back.
+		// base with the settings the change holds, which the revive sends instead should a sync set the change back;
+		// and, where the base keeps other bytes in place of the session's live build (a kept restored transcript
+		// prompt, one a release kept, a `/tan` clone's copy of its parent's), that build, which the revive's
+		// instruction-section notices read the live texts from, as a `/tan` clone's do.
 		const withheldPromptBuild = this.#tools.withheldPromptBuild;
-		if (withheldPromptBuild) {
-			this.#recordModelCallSystemPrompt(withheldPromptBuild, this.#tools.withheldSettingsBase);
+		const livePromptBuild = this.#tools.livePromptBuild;
+		if (withheldPromptBuild || livePromptBuild) {
+			this.#recordModelCallSystemPrompt(withheldPromptBuild ?? this.#tools.baseSystemPrompt, {
+				heldChangeBase: this.#tools.withheldSettingsBase,
+				livePromptBuild,
+			});
 		}
 
 		// Event handlers can reopen the append writer while they persist their
@@ -9128,11 +9140,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Keeps a subagent transcript's latest `session_init` on the base prompt and work-pool yield items
 	 * its model calls are built from, appending a newer one when either changes: signed thinking is
 	 * bound to the system prompt and tools, so cold revival must replay them. A per-turn override is
-	 * stored as the base its hook was given, since the revived turn re-runs the hook. `heldChangeBase`
-	 * is given only as the session parks holding a settings change (the entry's `heldChangeBase`); a
-	 * newer entry a model call appends has none. Transcripts without a `session_init` are left alone.
+	 * stored as the base its hook was given, since the revived turn re-runs the hook. `parked` is given
+	 * only as the session parks: its `heldChangeBase` while it holds a settings change, its
+	 * `livePromptBuild` while its base keeps other bytes in place of its live build (the entry's fields
+	 * of those names); a newer entry a model call appends has neither. Transcripts without a
+	 * `session_init` are left alone.
 	 */
-	#recordModelCallSystemPrompt(prompt: string[], heldChangeBase?: HeldChangeBase): void {
+	#recordModelCallSystemPrompt(
+		prompt: string[],
+		parked?: { heldChangeBase?: HeldChangeBase; livePromptBuild?: LivePromptBuild },
+	): void {
 		const sessionFile = this.sessionManager.getSessionFile();
 		let cached = this.#sessionInit;
 		if (!cached || cached.sessionFile !== sessionFile) {
@@ -9144,6 +9161,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const base = this.#tools.baseOfSystemPrompt(prompt);
 		const items = this.#workPoolYieldItems;
 		const persistedItems = init.workPoolYieldItems ?? [];
+		const heldChangeBase = parked?.heldChangeBase;
+		const livePromptBuild = parked?.livePromptBuild;
 		if (
 			base.length === init.systemPrompt.length &&
 			base.every((block, index) => block === init.systemPrompt[index]) &&
@@ -9151,16 +9170,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			items.every(
 				(item, index) => item.id === persistedItems[index]?.id && item.index === persistedItems[index]?.index,
 			) &&
-			(heldChangeBase === undefined || Bun.deepEquals(heldChangeBase, init.heldChangeBase))
+			(heldChangeBase === undefined || Bun.deepEquals(heldChangeBase, init.heldChangeBase)) &&
+			(livePromptBuild === undefined || Bun.deepEquals(livePromptBuild, init.livePromptBuild))
 		) {
 			return;
 		}
-		const { heldChangeBase: _earlier, ...kept } = init;
+		const { heldChangeBase: _earlierBase, livePromptBuild: _earlierBuild, ...kept } = init;
 		cached.init = {
 			...kept,
 			systemPrompt: base,
 			workPoolYieldItems: items.length > 0 ? [...items] : undefined,
 			...(heldChangeBase ? { heldChangeBase } : undefined),
+			...(livePromptBuild ? { livePromptBuild } : undefined),
 		};
 		this.sessionManager.appendSessionInit(cached.init);
 	}

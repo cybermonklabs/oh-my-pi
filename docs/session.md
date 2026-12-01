@@ -489,8 +489,19 @@ goes `heldChangeBase`: the base prompt the change was withheld from (`systemProm
 setting the change holds with the value that base was built with (`settings`, `{ id, value }`).
 A cold revive whose settings give each of them that value again (a sync set the change back while
 the session was parked) sends that base instead, so its prompt lists the tools and agents its
-settings give; a setting the process does not know, or a credential, keeps the stored build. A
-newer `session_init` a model call appends carries no `heldChangeBase`.
+settings give; a setting the process does not know, or a credential, keeps the stored build.
+A session that parks or ends while its base prompt keeps other bytes in place of its live build (a
+kept restored transcript prompt, one a release kept as the base because its held settings were
+all set back, or a `/tan` clone's copy of its parent's prompt) appends one too, with
+`livePromptBuild` (`{ promptDigest: string, build: string[] }`): that live build and the
+`system-prompt-digest` value of the base it stands beside. A cold revive, and a warm one, gets it
+beside the prompt it sends, as a `/tan` clone gets its parent's: while the revived session's base
+has that digest, its hidden `instruction-section-notice` messages tell the live texts of that
+build, not the stored prompt's (see `system-prompt` in the custom entries). A build that predates
+the field ignores it, and its revive behaves as before. A newer `session_init` a model call
+appends carries neither `heldChangeBase` nor `livePromptBuild`. The session store mask masks
+`livePromptBuild` as it masks `systemPrompt`, and a `/share` export redacts its blocks as it
+redacts `systemPrompt`'s.
 Older files store one joined string, which revives as a single block.
 `spawnSpec` (absent from older files, a seance consult and a `/tan` clone) records, as plain data
 with a version `v`, the inputs the subagent was spawned with: the exact model it started on and the
