@@ -85,8 +85,9 @@ describe("AgentSession steer idle drain", () => {
 			});
 			let queued: readonly unknown[] = [];
 
-			await session.steer("Also check the README.", undefined, {
-				holdUntilNextRun: true,
+			await session.prompt("Also check the README.", {
+				streamingBehavior: "steer",
+				idleSteer: { queueId: "readme", onTaken: () => {}, onHeld: () => {} },
 				onPromptQueued: messages => {
 					queued = messages;
 				},
@@ -125,7 +126,10 @@ describe("AgentSession steer idle drain", () => {
 				session.agent.clearAllQueues();
 			});
 
-			await session.steer("Also check the README.", undefined, { holdUntilNextRun: true });
+			await session.prompt("Also check the README.", {
+				streamingBehavior: "steer",
+				idleSteer: { queueId: "readme", onTaken: () => {}, onHeld: () => {} },
+			});
 			await session.abort();
 			vi.advanceTimersByTime(200);
 			await session.waitForIdle();
