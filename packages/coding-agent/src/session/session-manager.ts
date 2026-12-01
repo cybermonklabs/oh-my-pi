@@ -124,6 +124,7 @@ import {
 	resolveBlobRefsInEntriesSync,
 	type SessionFileVisit,
 	type SessionLoadResult,
+	transcriptByteChunks,
 	visitEntriesFromFile,
 	visitLoadedSession,
 	visitSessionFile,
@@ -168,6 +169,9 @@ const DISCARDED_TURN_USAGE_PURPOSE = "discarded-turn";
  * inside every read-to-publish window exhausts them.
  */
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
+/** UTF-8 bytes of a body that {@link fileMatchesLines} encodes at a time to compare with the file. */
+const ACK_COMPARE_WINDOW_BYTES = 64 * 1024;
+const utf8Encoder = new TextEncoder();
 
 /** A fresh session id. */
 export function mintSessionId(): string {
@@ -1037,6 +1041,84 @@ function textMatchesLines(text: string, lines: readonly string[]): boolean {
 }
 
 /**
+ * Whether the file at `filePath` holds exactly the UTF-8 encoding of `lines`,
+ * compared window by window as the file streams, so neither is held whole.
+ * Nothing is decoded, so no decoder normalization (such as dropping a leading
+ * byte-order mark) can make different bytes match. A failed read rejects.
+ */
+async function fileMatchesLines(filePath: string, lines: Iterable<string>): Promise<boolean> {
+	const iterator = lines[Symbol.iterator]();
+	const expected = Buffer.allocUnsafe(ACK_COMPARE_WINDOW_BYTES);
+	let expectedLength = 0;
+	let expectedOffset = 0;
+	let line = "";
+	let lineRead = 0;
+
+	/** Encode the next window of the body into `expected`; false once the body is exhausted. */
+	const encodeNextWindow = (): boolean => {
+		while (lineRead === line.length) {
+			const next = iterator.next();
+			if (next.done) return false;
+			line = next.value;
+			lineRead = 0;
+		}
+		// `encodeInto` never splits a code point, and the window always fits one.
+		const { read, written } = utf8Encoder.encodeInto(line.slice(lineRead), expected);
+		lineRead += read;
+		expectedLength = written;
+		expectedOffset = 0;
+		return true;
+	};
+
+	for await (const chunk of Bun.file(filePath).stream()) {
+		let chunkOffset = 0;
+		while (chunkOffset < chunk.byteLength) {
+			if (expectedOffset === expectedLength && !encodeNextWindow()) return false;
+			const sharedLength = Math.min(expectedLength - expectedOffset, chunk.byteLength - chunkOffset);
+			const differs = expected.compare(
+				chunk,
+				chunkOffset,
+				chunkOffset + sharedLength,
+				expectedOffset,
+				expectedOffset + sharedLength,
+			);
+			if (differs !== 0) return false;
+			expectedOffset += sharedLength;
+			chunkOffset += sharedLength;
+		}
+	}
+	return expectedOffset === expectedLength && !encodeNextWindow();
+}
+
+/** A body's UTF-8 byte length and SHA-256, which {@link chunksMatchBody} compares stored chunks with. */
+interface SessionBodyDigest {
+	readonly bytes: number;
+	readonly sha256: string;
+}
+
+/** {@link SessionBodyDigest} of `body`, hashed while holding one line of it at a time. */
+function sessionBodyDigest(body: SessionFileBody): SessionBodyDigest {
+	const hasher = new Bun.CryptoHasher("sha256");
+	for (const line of body.lines) hasher.update(line);
+	return { bytes: body.bytes, sha256: hasher.digest("hex") };
+}
+
+/**
+ * Whether stored chunks are exactly the bytes `expected` describes, compared
+ * by byte length and SHA-256 while holding one stored chunk at a time.
+ */
+async function chunksMatchBody(chunks: AsyncIterable<Uint8Array>, expected: SessionBodyDigest): Promise<boolean> {
+	const stored = new Bun.CryptoHasher("sha256");
+	let storedBytes = 0;
+	for await (const chunk of chunks) {
+		storedBytes += chunk.byteLength;
+		if (storedBytes > expected.bytes) return false;
+		stored.update(chunk);
+	}
+	return storedBytes === expected.bytes && stored.digest("hex") === expected.sha256;
+}
+
+/**
  * The storage may have published a write that rejected, and an authoritative
  * repair could not be proven durable. Callers must fail closed until recovery.
  */
@@ -1780,19 +1862,37 @@ export class SessionManager {
 			} catch (drainFailure) {
 				recoveryErrors.push(toError(drainFailure));
 			}
-			let actual: string;
+			let landed: boolean;
 			try {
-				actual = await this.#storage.readText(target);
+				landed = await this.#bodyMatchesStorage(target, body);
 			} catch (readFailure) {
 				recoveryErrors.push(toError(readFailure));
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
-			if (!textMatchesLines(actual, body.lines)) {
+			if (!landed) {
 				recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
 		}
 		this.#recordFullRewrite(body.bytes);
+	}
+
+	/**
+	 * Whether `sessionFile` holds exactly `body`: the read-back of a publish
+	 * whose acknowledgement failed or that a newer write superseded. It reads
+	 * the stored transcript in pieces where the storage can serve them: file
+	 * storage compares the file's bytes window by window; a storage with
+	 * `readChunks` compares its chunks' byte length and SHA-256 with the body's,
+	 * hashed once, and reads again from the start after a full rewrite or delete
+	 * raced it (`SessionReadConflictError`, see {@link retryRacedRead}). A
+	 * storage without `readChunks` is read whole. A read that fails rejects.
+	 */
+	async #bodyMatchesStorage(sessionFile: string, body: SessionFileBody): Promise<boolean> {
+		const storage = this.#storage;
+		if (storage instanceof FileSessionStorage) return fileMatchesLines(sessionFile, body.lines);
+		if (!storage.readChunks) return textMatchesLines(await storage.readText(sessionFile), body.lines);
+		const expected = sessionBodyDigest(body);
+		return retryRacedRead(() => chunksMatchBody(transcriptByteChunks(sessionFile, storage), expected));
 	}
 
 	#appendWriter(): SessionStorageWriter {
@@ -2087,7 +2187,7 @@ export class SessionManager {
 						continue;
 					}
 					try {
-						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
+						if (await this.#bodyMatchesStorage(sessionFile, body)) {
 							this.#recordFullRewrite(body.bytes);
 						}
 					} catch {
@@ -2097,7 +2197,7 @@ export class SessionManager {
 				}
 				if (this.#diskEpoch !== epoch) {
 					try {
-						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
+						if (await this.#bodyMatchesStorage(sessionFile, body)) {
 							this.#recordFullRewrite(body.bytes);
 						}
 					} catch {

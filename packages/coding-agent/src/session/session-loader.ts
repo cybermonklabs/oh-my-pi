@@ -193,10 +193,9 @@ export async function readSessionHeaderId(filePath: string): Promise<string | un
 /**
  * The transcript's bytes, as chunks: the storage's own chunks where it has
  * `readChunks` (as file storage does), and otherwise its whole text as one
- * chunk. A missing transcript raises ENOENT from either source, which the
- * caller tolerates.
+ * chunk. A missing transcript raises ENOENT from either source.
  */
-async function* transcriptByteChunks(filePath: string, storage: SessionStorage): AsyncGenerator<Uint8Array> {
+export async function* transcriptByteChunks(filePath: string, storage: SessionStorage): AsyncGenerator<Uint8Array> {
 	if (storage.readChunks) {
 		yield* storage.readChunks(filePath);
 		return;
