@@ -33,6 +33,14 @@
 //! reaches that command's tree alone, as one to its process group would;
 //! `KILL` also goes to the externals the tree left running, as for `timeout`.
 //!
+//! A program the system refuses to `exec` because its command line is too
+//! long (`E2BIG`) is the shell's diagnostic and status 126, unless the
+//! command asked to hear of it ([`ShellCommand::too_long_as_error`]) and is a
+//! program this callout `exec`s itself: then the shell prints nothing and
+//! the utility gets the error, so `xargs` can run the line again with fewer
+//! arguments. A builtin's own `exec` (`xargs eval '…; exec prog'`) stays the
+//! shell's, since a retry would run what the builtin did before it again.
+//!
 //! A program the lookup found whose `exec` still fails (a `#!` interpreter
 //! past `NAME_MAX`, a file busy being written) is the shell's diagnostic,
 //! unless the command asked to hear of it
@@ -232,7 +240,8 @@ impl Extra {
 
 	/// `run` ended with `status`; `false` when it is not one of this call's
 	/// commands. `refusal` is the error of its program's `exec` that failed,
-	/// for a command that asked to hear of it
+	/// for a command that asked to hear of it: refused as too long
+	/// ([`ShellCommand::too_long_as_error`]), or any failure
 	/// ([`ShellCommand::refusal_as_error`]).
 	pub(super) fn on_done(
 		&mut self,
@@ -385,7 +394,9 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 	script.unexport_env = unexport_env;
 	script.source_snapshot = command.take_source_snapshot();
 	script.args = Some(args);
-	// Only the generated `exec` of a program: a builtin's failure is its own.
+	// Only the generated `exec` of a program: a builtin may have done work
+	// before an `exec` of its own, which a retry would repeat.
+	script.e2big_to_host = matches!(program, Program::Path(_)) && command.too_long_is_error();
 	script.refusal_to_host = matches!(program, Program::Path(_)) && command.refusal_is_error();
 	// The working directory is logical, as after `cd`: `-execdir` hands over
 	// `<root>/./sub`, and the command's `$PWD` is `<root>/sub`.

@@ -250,6 +250,15 @@ pub struct Script {
 	/// Immutable source input for a new subshell and its children only.
 	/// Host-owned, like its stdio files; not part of a restored image.
 	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
+	/// The host hears of an `exec` replacing the run's vproc that the system
+	/// refuses because the command line is too long
+	/// ([`command_line_too_long`](omp_builtins::extras::command_line_too_long):
+	/// `E2BIG`): the shell prints nothing for it, the run ends with status
+	/// 126, and [`Shell::exec_refusal`] has the error. A callout can then run
+	/// the line again with fewer arguments (`xargs`). Set it only for a
+	/// script that runs nothing before that `exec` (a callout's generated
+	/// `exec` of a program): a retry would run all of it again.
+	pub e2big_to_host:   bool,
 	/// On Unix, the host hears of an `exec` replacing the run's vproc that
 	/// fails: one the system refuses for any reason but `ENOEXEC` (the file
 	/// then runs as a script), or one that finds nothing to run (`ENOENT`;
@@ -283,6 +292,7 @@ impl Script {
 			foreign_env:     Vec::new(),
 			unexport_env:    Vec::new(),
 			source_snapshot: None,
+			e2big_to_host:   false,
 			refusal_to_host: false,
 			as_program:      false,
 		}
@@ -553,8 +563,9 @@ pub struct Kernel {
 	/// Signal death associated with the most recently reported run.
 	pub reported_signal:    Option<(RunId, i32)>,
 	/// Errors of `exec`s that failed, replacing a run submitted with
-	/// [`Script::refusal_to_host`], pending its completion report; not
-	/// imaged, as callouts do not survive frame restoration.
+	/// [`Script::e2big_to_host`] (refused as too long) or
+	/// [`Script::refusal_to_host`] (any failure), pending its completion
+	/// report; not imaged, as callouts do not survive frame restoration.
 	pub exec_refusals:      HashMap<RunId, i32>,
 	/// Refusal associated with the most recently reported run.
 	pub reported_refusal:   Option<(RunId, i32)>,
@@ -1873,6 +1884,7 @@ impl Shell {
 			env: Vec::new(),
 			started: false,
 			exit_trap_started: false,
+			e2big_to_host: script.e2big_to_host,
 			refusal_to_host: script.refusal_to_host,
 		};
 		let stdio = match script.vproc {
@@ -2762,8 +2774,9 @@ impl Shell {
 	}
 
 	/// The error of the `exec` replacing `run` that failed, if `run` was
-	/// submitted with [`Script::refusal_to_host`]: the shell printed nothing
-	/// for it, and the run's status is 127 for `ENOENT`, else 126. Ask
+	/// submitted with [`Script::e2big_to_host`] (`E2BIG`, refused as too
+	/// long; status 126) or [`Script::refusal_to_host`] (any failure; status
+	/// 127 for `ENOENT`, else 126): the shell printed nothing for it. Ask
 	/// immediately after its [`Step::Done`].
 	pub fn exec_refusal(&self, run: RunId) -> Option<i32> {
 		self
@@ -2772,7 +2785,6 @@ impl Shell {
 			.filter(|(id, _)| *id == run)
 			.map(|(_, errno)| errno)
 	}
-
 	/// Resource usage of the externals submitted subshell `run` waited for,
 	/// itself or through the subshells and pipeline stages it ran
 	/// ([`crate::bash::ProcUsage`]); `None` when it ran none, or for a root

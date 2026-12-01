@@ -911,8 +911,9 @@ impl Shell {
 					env:               r.env,
 					started:           r.started,
 					exit_trap_started: r.exit_trap_started,
-					// Only a callout's run asks for it, and callouts do not
+					// Only a callout's run asks for them, and callouts do not
 					// survive a restore.
+					e2big_to_host:     false,
 					refusal_to_host:   false,
 				});
 			}
