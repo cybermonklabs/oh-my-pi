@@ -1,4 +1,5 @@
 import { expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import * as fs from "node:fs/promises";
 import { type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -9,13 +10,16 @@ import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/e
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgDefaultThinkingLevel, cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { refreshAgentDiscovery } from "@oh-my-pi/pi-coding-agent/task";
 import { cfgComputerEnabled, cfgTodoEnabled, cfgToolsMaxTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import type { RestartInput, RestartResult } from "../fixtures/append-only-restart-process";
 import {
 	answer as messagesAnswer,
 	GATEWAY,
@@ -61,7 +65,7 @@ interface RecordedRequest {
 	compact: boolean;
 }
 
-type Reply = (request: WireRequest, turn: number, messages: boolean) => Response | undefined;
+type Reply = (request: WireRequest, turn: number, messages: boolean) => Response | Promise<Response> | undefined;
 
 /** Both routes are needed when a single session changes providers. Reconstruct deltas from emitted SSE output. */
 function captureRequests(reply?: Reply) {
@@ -93,7 +97,7 @@ function captureRequests(reply?: Reply) {
 				return Response.json({ output: [{ type: "compaction", encrypted_content: "fixture-compaction" }] });
 			const turn = requests.length;
 			const response =
-				reply?.(body, turn, messages) ??
+				(await reply?.(body, turn, messages)) ??
 				(messages
 					? messagesAnswer(turn, { cacheWriteTokens: 100, cacheWriteTtl: "1h" })
 					: responsesTextAnswer(turn, `seen ${turn}`));
@@ -148,11 +152,13 @@ async function withSession(
 	options: CreateAgentSessionOptions,
 	steps: (fixture: SessionFixture) => Promise<void>,
 	setClock: SessionFixture["setClock"],
+	bindPrompt = false,
 ): Promise<void> {
 	const authStorage = createInMemoryAuthStorage();
 	const registry = new ModelRegistry(authStorage, dir.join("models.yml"));
 	const settings = options.settings ?? Settings.isolated(defaultSettings);
 	try {
+		const model = findModel(registry, target.model);
 		const { session } = await createAgentSession({
 			...gatewaySessionOptions(dir),
 			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
@@ -163,7 +169,11 @@ async function withSession(
 			authStorage,
 			modelRegistry: registry,
 			settings,
-			model: findModel(registry, target.model),
+			// Catalog rows check classification. These rows need the prompt writer even before that rule exists.
+			model:
+				bindPrompt && target.model === GPT62 && model.thinking
+					? { ...model, thinking: { ...model.thinking, prefixBinding: true } }
+					: model,
 		});
 		try {
 			await steps({ session, settings, registry, dir, setClock });
@@ -184,6 +194,16 @@ const defaultSettings = {
 	"features.unexpectedStopDetection": "none",
 } as const;
 
+type RestartStep = {
+	before?(sessionFile: string, setClock: SessionFixture["setClock"]): Promise<void>;
+} & (
+	| {
+			options: CreateAgentSessionOptions | (() => Promise<CreateAgentSessionOptions>);
+			drive(fixture: SessionFixture): Promise<void>;
+	  }
+	| { child: Pick<RestartInput, "appendSystemPrompt" | "prompt" | "secret"> }
+);
+
 interface Row {
 	options?: CreateAgentSessionOptions;
 	drive(fixture: SessionFixture): Promise<void>;
@@ -192,6 +212,9 @@ interface Row {
 		drive(fixture: SessionFixture): Promise<void>;
 	};
 	reply?: Reply;
+	restarts?: RestartStep[];
+	secret?: string;
+	bindPrompt?: boolean;
 	assert?(requests: RecordedRequest[], fixture: SessionFixture): void;
 	/** Rows with an explicit boundary or retry compare their own request pairs. */
 	customPrefix?: boolean;
@@ -208,6 +231,8 @@ function inventory(name: string, scenario: (target: Target, dir: TempDir) => Row
 			const realNow = Date.now.bind(Date);
 			const clock = vi.spyOn(Date, "now");
 			const setClock = (minutes: number) => clock.mockImplementation(() => realNow() + minutes * MINUTE);
+			const previousSecret = process.env.INVENTORY_SERVICE_API_KEY;
+			if (row.secret) process.env.INVENTORY_SERVICE_API_KEY = row.secret;
 			try {
 				const verify = async (fixture: SessionFixture) => {
 					expect(capture.errors, "requests outside the scripted routes or missing chain anchors").toEqual([]);
@@ -237,13 +262,15 @@ function inventory(name: string, scenario: (target: Target, dir: TempDir) => Row
 					}
 				};
 				let sessionFile: string | undefined;
+				let firstSession: SessionFixture | undefined;
 				await withSession(
 					dir,
 					target,
 					row.options ?? {},
 					async fixture => {
+						firstSession = fixture;
 						await row.drive(fixture);
-						if (!row.reopen) {
+						if (!row.reopen && !row.restarts) {
 							await verify(fixture);
 							return;
 						}
@@ -251,6 +278,7 @@ function inventory(name: string, scenario: (target: Target, dir: TempDir) => Row
 						sessionFile = fixture.session.sessionManager.getSessionFile();
 					},
 					setClock,
+					row.bindPrompt,
 				);
 				if (row.reopen) {
 					if (!sessionFile) throw new Error("Expected a persisted session to reopen in this process");
@@ -267,12 +295,86 @@ function inventory(name: string, scenario: (target: Target, dir: TempDir) => Row
 						setClock,
 					);
 				}
+				if (row.restarts) {
+					if (!sessionFile || !firstSession) throw new Error("Expected a persisted session to restart");
+					let lastSession = firstSession;
+					for (const step of row.restarts) {
+						await step.before?.(sessionFile, setClock);
+						if ("child" in step) {
+							const run = await restartInChild(dir, target, sessionFile, capture.requests.length, step.child);
+							capture.requests.push(...run.requests.map(body => ({ body, logical: body, compact: false })));
+							continue;
+						}
+						const options = typeof step.options === "function" ? await step.options() : step.options;
+						const manager = await SessionManager.open(sessionFile, dir.join("sessions"));
+						await withSession(
+							dir,
+							target,
+							{ ...options, sessionManager: manager },
+							async fixture => {
+								lastSession = fixture;
+								await step.drive(fixture);
+								await manager.flush();
+							},
+							setClock,
+							row.bindPrompt,
+						);
+					}
+					await verify(lastSession);
+				}
 			} finally {
+				if (row.secret) {
+					if (previousSecret === undefined) delete process.env.INVENTORY_SERVICE_API_KEY;
+					else process.env.INVENTORY_SERVICE_API_KEY = previousSecret;
+				}
 				clock.mockRestore();
 				capture.restore();
 			}
 		}, 60_000);
 	}
+}
+
+async function restartInChild(
+	dir: TempDir,
+	target: Target,
+	sessionFile: string,
+	turnOffset: number,
+	step: Pick<RestartInput, "appendSystemPrompt" | "prompt" | "secret">,
+): Promise<RestartResult> {
+	const out = dir.join("restart-request.json");
+	const input: RestartInput = {
+		cwd: dir.path(),
+		model: target.model,
+		direct: target.direct,
+		sessionFile,
+		turnOffset,
+		out,
+		settings: { ...defaultSettings, "secrets.maskSessionStore": true },
+		...step,
+	};
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			path.join(import.meta.dir, "../fixtures/append-only-restart-process.ts"),
+			JSON.stringify(input),
+		],
+		{
+			cwd: dir.path(),
+			env: {
+				PATH: process.env.PATH,
+				HOME: process.env.HOME,
+				TMPDIR: process.env.TMPDIR,
+				TZ: "UTC",
+				PI_TEST_RUNTIME: "1",
+			},
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "pipe",
+		},
+	);
+	const [stderr, exitCode] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+	if (exitCode !== 0) throw new Error(`The restart process exited with ${exitCode}: ${stderr}`);
+	return (await Bun.file(out).json()) as RestartResult;
 }
 
 function normalizeBody(body: WireRequest, { dir, session }: SessionFixture): string {
@@ -726,45 +828,62 @@ function withoutStrict(request: WireRequest): WireRequest {
 	};
 }
 
-inventory("strict-fallback", target => ({
-	count: target.model === OPUS ? 4 : 5,
-	customPrefix: true,
-	reply(request, turn, messages) {
-		if (turn !== 3 || messages) return undefined;
-		const tool = request.tools?.find(tool => isRecord(tool) && tool.strict === true);
-		if (!isRecord(tool)) throw new Error("The rejected request did not have a strict tool");
-		return Response.json(
-			{ error: { message: `Invalid schema for function '${tool.name}': strict mode unsupported` } },
-			{ status: 400 },
-		);
-	},
-	async drive({ session }) {
-		await session.prompt("First request with strict tools.");
-		await session.refreshRpcHostTools([lookupTool(true)]);
-		await session.prompt("Request with the new tool.");
-		await session.prompt("Request rejected for its strict tools.");
-		await session.prompt("Request after the fallback.");
-	},
-	assert(requests) {
-		const [first, added, rejected, retry, later] = logical(requests);
-		expect(
-			first!.tools?.some(tool => isRecord(tool) && tool.strict === true),
-			"first request has no strict declaration",
-		).toBe(true);
-		expectSequence([first!, added!, rejected!]);
-		expectAddedTool(first!, added!, "lookup_record");
-		const loose = withoutStrict(first!);
-		expectPrefix({ ...rejected!, tools: loose.tools }, retry!);
-		expectPrefix(retry!, { ...rejected!, tools: loose.tools });
-		expectPrefix(retry!, later!);
-		const { input: _input, previous_response_id: _anchor, ...rejectedBody } = rejected!;
-		const { input: _retryInput, previous_response_id: _retryAnchor, ...retryBody } = retry!;
-		expect(retryBody, "retry changed request fields other than strict declarations").toEqual({
-			...rejectedBody,
-			tools: loose.tools,
-		});
-	},
-}));
+function strictFallbackRow(target: Target, restart: boolean): Row {
+	return {
+		count: (target.model === OPUS ? 4 : 5) + Number(restart),
+		customPrefix: true,
+		reply(request, turn, messages) {
+			if (turn !== 3 || messages) return undefined;
+			const tool = request.tools?.find(tool => isRecord(tool) && tool.strict === true);
+			if (!isRecord(tool)) throw new Error("The rejected request did not have a strict tool");
+			return Response.json(
+				{ error: { message: `Invalid schema for function '${tool.name}': strict mode unsupported` } },
+				{ status: 400 },
+			);
+		},
+		async drive({ session }) {
+			await session.prompt("First request with strict tools.");
+			await session.refreshRpcHostTools([lookupTool(true)]);
+			await session.prompt("Request with the new tool.");
+			await session.prompt("Request rejected for its strict tools.");
+			await session.prompt("Request after the fallback.");
+		},
+		restarts: restart
+			? [
+					{
+						options: {},
+						async drive({ session }) {
+							await session.refreshRpcHostTools([lookupTool(true)]);
+							await session.prompt("Request after restarting.");
+						},
+					},
+				]
+			: undefined,
+		assert(requests) {
+			const [first, added, rejected, retry, later, resumed] = logical(requests);
+			const loose = withoutStrict(first!);
+			if (resumed) expectPrefix({ ...later!, tools: loose.tools }, resumed);
+			expect(
+				first!.tools?.some(tool => isRecord(tool) && tool.strict === true),
+				"first request has no strict declaration",
+			).toBe(true);
+			expectSequence([first!, added!, rejected!]);
+			expectAddedTool(first!, added!, "lookup_record");
+			expectPrefix({ ...rejected!, tools: loose.tools }, retry!);
+			expectPrefix(retry!, { ...rejected!, tools: loose.tools });
+			expectPrefix(retry!, later!);
+			const { input: _input, previous_response_id: _anchor, ...rejectedBody } = rejected!;
+			const { input: _retryInput, previous_response_id: _retryAnchor, ...retryBody } = retry!;
+			expect(retryBody, "retry changed request fields other than strict declarations").toEqual({
+				...rejectedBody,
+				tools: loose.tools,
+			});
+		},
+	};
+}
+
+inventory("strict-fallback", target => strictFallbackRow(target, false));
+inventory("strict-fallback restart", target => strictFallbackRow(target, true));
 
 inventory("model-switch Opus and GPT-6.2", target => {
 	const alternate = target.model === OPUS ? GPT62 : OPUS;
@@ -1033,4 +1152,398 @@ for (const name of ["fx2-lapse-release", "fx2-released-notices", "fx2-one-messag
 			}
 		},
 	}));
+}
+
+function restartPrompt(prompt: string, options: Extract<RestartStep, { drive: unknown }>["options"] = {}): RestartStep {
+	return {
+		options,
+		async drive({ session }) {
+			await session.prompt(prompt);
+		},
+	};
+}
+
+const FIRST_APPEND = "# Rules\nRun the parser tests.\n\n# Review\nCheck output text.";
+const NEXT_APPEND = "# Rules\nRun the renderer tests.\n\n# Review\nCheck output text.";
+const PRAGMATIC = "Pragmatic, effective senior engineer";
+
+async function readOverlay(dir: TempDir): Promise<Settings> {
+	return Settings.loadReadOnly({
+		cwd: dir.path(),
+		agentDir: dir.path(),
+		configFiles: [dir.join("overlay.yml")],
+		overrides: defaultSettings,
+	});
+}
+
+/** A missing developer notice still has a first difference, even when the old prefix is intact. */
+function expectRestartNotice(
+	before: WireRequest,
+	after: WireRequest,
+	fixture: SessionFixture,
+	...parts: string[]
+): void {
+	const appended = tail(before, after);
+	const at = appended.findIndex(item => item.role === "developer" || parts.every(part => textOf(item).includes(part)));
+	const index =
+		before.input!.length +
+		(at < 0
+			? Math.max(
+					0,
+					appended.findLastIndex(item => item.role === "user"),
+				)
+			: at);
+	const item = after.input?.[index];
+	const expected = { ...after, input: [...(after.input ?? []).slice(0, index), { ...item, role: "developer" }] };
+	expect(firstResponsesDifference(expected, after), "role of the appended prompt-change item").toBeUndefined();
+	expectPromptChange(before, after, fixture.session, ...parts);
+}
+
+for (const kind of ["lapse", "appended-text", "setting", "held-due"] as const) {
+	inventory(`restart-${kind}`, (_target, dir) => {
+		const setting = kind === "setting" || kind === "held-due";
+		const held = kind === "held-due";
+		const contextFiles = [{ path: dir.join("AGENTS.md"), content: "Check the test report before editing." }];
+		return {
+			count: 2,
+			bindPrompt: true,
+			options: kind === "appended-text" ? { appendSystemPrompt: FIRST_APPEND } : {},
+			async drive(fixture) {
+				await fixture.session.prompt("Before restarting.");
+				if (held) await changePersonality(fixture);
+			},
+			restarts: [
+				{
+					async before(_file, setClock) {
+						setClock(kind === "lapse" ? 1500 : held ? 7 : 1);
+						if (setting) await Bun.write(dir.join("overlay.yml"), "personality: pragmatic\n");
+					},
+					async options() {
+						if (setting) return { settings: await readOverlay(dir) };
+						if (kind === "lapse") return { contextFiles };
+						return { appendSystemPrompt: NEXT_APPEND };
+					},
+					async drive({ session }) {
+						await session.prompt("After restarting.");
+					},
+				},
+			],
+			assert(requests, fixture) {
+				const [before, after] = logical(requests);
+				expectRestartNotice(
+					before!,
+					after!,
+					fixture,
+					...(kind === "lapse"
+						? ["AGENTS.md", contextFiles[0]!.content]
+						: setting
+							? [PRAGMATIC]
+							: ["Rules", "Run the renderer tests."]),
+				);
+			},
+		};
+	});
+}
+
+for (const kind of ["tool-added", "tool-removed", "declaration-changed"] as const) {
+	inventory(`restart-${kind}`, () => {
+		const original = lookupTool();
+		const added = { ...lookupTool(), name: "inspect_record", description: "Inspect a record's status." };
+		const active =
+			kind === "tool-added"
+				? [original]
+				: kind === "tool-removed"
+					? [added]
+					: [{ ...original, description: "Find a record by its new identifier." }, added];
+		return {
+			count: 3,
+			customPrefix: true,
+			async drive({ session }) {
+				if (kind !== "tool-added") await session.refreshRpcHostTools([original]);
+				await session.prompt("Before the tool change.");
+				await session.refreshRpcHostTools(active);
+				await session.prompt("After the tool change.");
+			},
+			restarts: [
+				{
+					options: {},
+					async drive({ session }) {
+						await session.refreshRpcHostTools(active);
+						await session.prompt("After restarting with the changed tools.");
+					},
+				},
+			],
+			assert(requests) {
+				const [first, before, after] = logical(requests);
+				expectPrefix({ ...before!, tools: first!.tools }, after!);
+				expectAddedTool(first!, before!, kind === "tool-added" ? original.name : added.name);
+				const additions = (body: WireRequest) => body.input?.filter(item => item.type === "additional_tools");
+				expect(additions(after!), "additional tool declarations at restart").toEqual(additions(before!));
+			},
+		};
+	});
+}
+
+async function keepLegacyMessages(sessionFile: string): Promise<void> {
+	const [header, ...entries] = parseSessionContent(await Bun.file(sessionFile).text()).entries;
+	if (header?.type !== "session") throw new Error("Expected the session writer's header");
+	// Keep the real turn from the session writer. Re-link only messages, dropping all prompt, tool and effort metadata.
+	let parentId: string | null = null;
+	const messages = entries
+		.filter(entry => entry.type === "message")
+		.map(entry => {
+			const linked = { ...entry, parentId };
+			parentId = entry.id;
+			return linked;
+		});
+	await Bun.write(sessionFile, [header, ...messages].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+}
+
+inventory("restart-no-record", (_target, dir) => {
+	const startup = async (appendSystemPrompt: string): Promise<CreateAgentSessionOptions> => {
+		const settings = await readOverlay(dir);
+		const thinkingLevel = cfgDefaultThinkingLevel.get(settings) as ThinkingLevel;
+		return { settings, thinkingLevel, appendSystemPrompt, toolNames: ["read", "edit"] };
+	};
+	return {
+		count: 4,
+		customPrefix: true,
+		options: {
+			appendSystemPrompt: "# Rules\nUse the old layout.",
+			thinkingLevel: ThinkingLevel.Medium,
+			toolNames: ["read"],
+		},
+		async drive({ session }) {
+			await session.prompt("Legacy turn.");
+		},
+		restarts: [
+			{
+				...restartPrompt("First start on the new release.", () => startup(FIRST_APPEND)),
+				async before(sessionFile) {
+					await keepLegacyMessages(sessionFile);
+					await Bun.write(dir.join("overlay.yml"), "defaultThinkingLevel: high\n");
+				},
+			},
+			restartPrompt("Second start with no changes.", () => startup(FIRST_APPEND)),
+			{
+				...restartPrompt("Third start with changes.", () => startup(NEXT_APPEND)),
+				async before() {
+					await Bun.write(dir.join("overlay.yml"), "defaultThinkingLevel: low\n");
+				},
+			},
+		],
+		assert(requests, fixture) {
+			const [legacy, first, second, third] = logical(requests);
+			expect(
+				textOf(first!.input?.filter(item => item.role === "developer")),
+				"first start builds the current system prompt",
+			).toContain("Run the parser tests.");
+			expect(first!.reasoning, "first start uses the current effort").toMatchObject({ effort: "high" });
+			expect(
+				first!.tools?.map(tool => isRecord(tool) && tool.name),
+				"first start declares the current tools",
+			).toEqual(["read", "edit"]);
+			expect(
+				legacy!.tools?.map(tool => isRecord(tool) && tool.name),
+				"legacy tool declaration",
+			).toEqual(["read"]);
+			expectPrefix(first!, second!);
+			expectPrefix(second!, third!);
+			expectRestartNotice(second!, third!, fixture, "Rules", "Run the renderer tests.");
+			expect(
+				tail(second!, third!).filter(item => item.type === "configuration_update"),
+				"effort update at third start",
+			).toEqual([{ type: "configuration_update", reasoning: { effort: "low" } }]);
+		},
+	};
+});
+
+for (const off of [false, true]) {
+	inventory(off ? "thinking-off restart" : "effort-restart", () => ({
+		count: 3,
+		customPrefix: true,
+		options: { thinkingLevel: ThinkingLevel.High },
+		async drive({ session }) {
+			await session.prompt("Before adjusting effort.");
+			session.setThinkingLevel(off ? ThinkingLevel.Off : ThinkingLevel.Low);
+			await session.prompt("After adjusting effort.");
+		},
+		restarts: [restartPrompt("After restarting.")],
+		assert(requests) {
+			const [first, before, after] = logical(requests);
+			expect(first!.reasoning, "initial reasoning").toMatchObject({ effort: "high" });
+			expect(
+				tail(first!, before!).filter(item => item.type === "configuration_update"),
+				"pre-restart effort update",
+			).toEqual([{ type: "configuration_update", reasoning: { effort: "low" } }]);
+			expectPrefix({ ...before!, reasoning: first!.reasoning }, after!);
+			expect(
+				after!.input?.filter(item => item.type === "configuration_update"),
+				"effort update must not repeat",
+			).toEqual([{ type: "configuration_update", reasoning: { effort: "low" } }]);
+			if (off)
+				expect(JSON.stringify(after), "Off sent a none effort or Juice item").not.toMatch(/"effort":"none"|Juice:/);
+		},
+	}));
+}
+
+const MASK_VALUE = "zq9-synthetic-restart-key-4821";
+const MASK_MARKER = "[REDACTED:env:INVENTORY_SERVICE_API_KEY]";
+const SAFE_REPLY = "The fixture answer is complete.";
+type MaskCase = "tool-result" | "text" | "arguments" | "reasoning-summary" | "prompt";
+
+async function maskedAssistantReply(
+	kind: "text" | "reasoning-summary",
+	turn: number,
+	messages: boolean,
+): Promise<Response> {
+	const secretText = `The fixture key is ${MASK_VALUE}.`;
+	const text = kind === "text" ? secretText : SAFE_REPLY;
+	const response = messages
+		? messagesAnswer(turn, { cacheWriteTokens: 100, cacheWriteTtl: "1h" })
+		: responsesTextAnswer(turn, text);
+	let stream = await response.text();
+	if (messages) stream = stream.replace(`seen ${turn}`, text);
+	if (kind === "reasoning-summary") {
+		if (messages) {
+			const thinking = [
+				{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+				{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: secretText } },
+				{
+					type: "content_block_delta",
+					index: 0,
+					delta: { type: "signature_delta", signature: "fixture-signature" },
+				},
+				{ type: "content_block_stop", index: 0 },
+			]
+				.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+				.join("");
+			stream = stream
+				.replaceAll('"index":0', '"index":1')
+				.replace("event: content_block_start", `${thinking}event: content_block_start`);
+		} else {
+			const item = { type: "reasoning", id: `rs_${turn}`, encrypted_content: "fixture-encrypted-reasoning" };
+			const thinking = [
+				{ type: "response.output_item.added", output_index: 0, item: { ...item, summary: [] } },
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { ...item, summary: [{ type: "summary_text", text: secretText }] },
+				},
+			]
+				.map(event => `data: ${JSON.stringify(event)}\n\n`)
+				.join("");
+			stream = thinking + stream.replaceAll('"output_index":0', '"output_index":1');
+		}
+	}
+	return new Response(stream, { headers: response.headers });
+}
+
+for (const kind of ["tool-result", "text", "arguments", "reasoning-summary", "prompt"] satisfies MaskCase[]) {
+	inventory(`restart-masked-secret ${kind}`, (_target, dir) => {
+		const tool = kind === "tool-result" || kind === "arguments";
+		const appendSystemPrompt =
+			kind === "prompt" ? `# Fixture credentials\nThe fixture key is ${MASK_VALUE}.` : undefined;
+		const beforeCount = kind === "prompt" ? 1 : 2;
+		let stored: SessionEntry[];
+		const child = { appendSystemPrompt, secret: MASK_VALUE };
+		return {
+			count: beforeCount + 2,
+			customPrefix: true,
+			secret: MASK_VALUE,
+			bindPrompt: kind === "prompt",
+			options: {
+				appendSystemPrompt,
+				settings: Settings.isolated({ ...defaultSettings, "secrets.maskSessionStore": true }),
+			},
+			reply(_request, turn, messages) {
+				if (turn !== 1) return undefined;
+				if (tool) {
+					return call(turn, messages, "read", {
+						path: "fixture.txt",
+						i: kind === "arguments" ? MASK_VALUE : "Read the fixture",
+					});
+				}
+				if (kind === "text" || kind === "reasoning-summary") return maskedAssistantReply(kind, turn, messages);
+				return undefined;
+			},
+			async drive({ session }) {
+				if (tool)
+					await Bun.write(dir.join("fixture.txt"), kind === "tool-result" ? MASK_VALUE : "Safe fixture contents.");
+				await session.prompt("First turn.");
+				if (!tool && kind !== "prompt") await session.prompt("Replay the first reply while still running.");
+			},
+			restarts: [
+				{
+					async before(file) {
+						const jsonl = await Bun.file(file).text();
+						stored = parseSessionContent(jsonl).entries.filter(entry => entry.type !== "session");
+						if (kind !== "prompt") {
+							expect(jsonl.includes(MASK_MARKER), "session record contains the marker").toBe(true);
+							expect(jsonl.includes(MASK_VALUE), "session record contains the live value").toBe(false);
+						}
+					},
+					child: { ...child, prompt: "After the first restart." },
+				},
+				{ child: { ...child, prompt: "After the second restart." } },
+			],
+			assert(requests) {
+				const [first, next] = logical(requests).slice(-2);
+				const [live] = logical(requests).slice(beforeCount - 1, beforeCount);
+				expect(JSON.stringify(live).includes(MASK_VALUE), "live request contained the fixture key").toBe(true);
+				if (kind === "prompt") {
+					const record = stored.find(entry => entry.type === "custom" && entry.customType === "system-prompt");
+					if (record?.type !== "custom" || !isRecord(record.data) || !Array.isArray(record.data.blocks)) {
+						throw new Error("Expected a stored system-prompt record");
+					}
+					const blocks = (record.data.blocks as string[]).filter(block => block.trim().length > 0);
+					expect(blocks.join("\n"), "masked section in the stored prompt").toContain(MASK_MARKER);
+					const expected = blocks.map(content => ({ role: "developer", content }));
+					expectPrefix({ ...live!, input: expected }, first!);
+				} else {
+					const messages = stored.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+					const assistant = messages.find(message => message.role === "assistant");
+					if (!assistant || assistant.role !== "assistant") throw new Error("Expected a stored assistant reply");
+					if (kind !== "tool-result")
+						expect(assistant.providerPayload, "native payload of the masked reply").toBeUndefined();
+					const input = first!.input ?? [];
+					if (kind === "tool-result") {
+						const result = messages.find(message => message.role === "toolResult");
+						const output = input.find(item => item.type === "function_call_output");
+						const text = result?.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+						expect(text).toContain(MASK_MARKER);
+						expect(isRecord(output) && output.output, "tool output from the stored result").toBe(text);
+					} else if (kind === "arguments") {
+						const block = assistant.content.find(block => block.type === "toolCall");
+						const wire = input.find(item => item.type === "function_call");
+						if (!block) throw new Error("Expected a tool call in the stored reply");
+						const args = JSON.stringify(block.arguments);
+						expect(args).toContain(MASK_MARKER);
+						expect(isRecord(wire) && wire.arguments, "arguments from the stored function call").toBe(args);
+						expect(wire, "the restored call must not reuse the native item id").not.toHaveProperty("id");
+					} else {
+						const block = assistant.content.find(block => block.type === "text");
+						const wire = input.find(item => item.type === "message" && item.role === "assistant");
+						expect(wire?.content, "assistant text from the stored reply").toEqual([
+							{ type: "output_text", text: block?.text, annotations: [] },
+						]);
+						if (kind === "text") {
+							expect(block?.text).toContain(MASK_MARKER);
+							expect(block?.textSignature).toBeUndefined();
+							expect(wire, "the restored reply must not reuse its text signature").not.toHaveProperty("id");
+						} else {
+							const thinking = assistant.content.find(block => block.type === "thinking");
+							expect(thinking?.thinking).toContain(MASK_MARKER);
+							expect(thinking?.thinkingSignature).toBeUndefined();
+							// Responses does not send an unsigned reasoning summary. The stored text block still replays.
+							expect(input.some(item => item.type === "reasoning")).toBe(false);
+						}
+					}
+				}
+				expect(JSON.stringify(first).includes(MASK_VALUE), "replay leaked the live value").toBe(false);
+				expect(wireNotices(live!, first!), "no developer notice for a store-masked section").toEqual([]);
+				expectPrefix(first!, next!);
+			},
+		};
+	});
 }
