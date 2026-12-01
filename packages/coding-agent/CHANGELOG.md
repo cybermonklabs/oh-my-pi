@@ -4,7 +4,7 @@
 
 ### Breaking Changes
 
-- A run that a message starts (`before_agent_start` with `reason: "wake"`) whose handlers return no `systemPrompt` now sends the base system prompt, where it kept the last prompt run's override; to keep an override on such runs, return it for `reason: "wake"` as well
+- A run that a message starts (`before_agent_start` with `reason: "wake"`) whose handlers return no `systemPrompt` now sends the base system prompt, where it kept the last prompt run's override; to keep an override on such runs, return it for `reason: "wake"` as well ([#21222](https://github.com/can1357/oh-my-pi/pull/21222) by [@sjawhar](https://github.com/sjawhar))
 
 ### Added
 
@@ -74,7 +74,7 @@
 - Session titles are more reliable with small local models ([#17386](https://github.com/can1357/oh-my-pi/issues/17386))
 - The "Could not restore model" warning now explains how to log in again ([#12024](https://github.com/can1357/oh-my-pi/issues/12024))
 - The browser tool shows Authorization, Cookie, Set-Cookie and Proxy-Authorization header values as `[redacted]` in both `request(id)` and `requests()`, and its description says so ([#19582](https://github.com/can1357/oh-my-pi/issues/19582), [#20427](https://github.com/can1357/oh-my-pi/pull/20427) by [@JamieJ5926](https://github.com/JamieJ5926))
-- `before_agent_start` also fires, with `reason: "wake"` and an empty `prompt`, before a run that a message starts rather than a prompt: an agent-attributed custom message sent with `triggerTurn`, an IRC wake, a background result such as an async job's, or agent messages that start a run. Its `systemPrompt` applies to that run and its `message` is ignored; an interrupt stops waiting for handlers still pending
+- `before_agent_start` also fires, with `reason: "wake"` and an empty `prompt`, before a run that a message starts rather than a prompt: an agent-attributed custom message sent with `triggerTurn`, an IRC wake, a background result such as an async job's, or a batch of agent messages that starts a run under a system prompt no preparation committed (none ran yet in the process, or the base prompt was rebuilt since). Its `systemPrompt` applies to that run and its `message` is ignored; an interrupt stops waiting for handlers still pending ([#21222](https://github.com/can1357/oh-my-pi/pull/21222) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
@@ -181,10 +181,10 @@
 - Fixed the Tape not reopening from `/hub` after the tray was hidden with the Tape open ([#21152](https://github.com/can1357/oh-my-pi/pull/21152) by [@sjawhar](https://github.com/sjawhar))
 - Mnemopi first-turn auto-recall no longer holds the first prompt while the embedder is busy (for example during an embedding rebuild); after 10 seconds it recalls by keyword instead ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
 - `timeout` in the bash tool now waits for a command that handles its signal instead of killing it 1 s later; `KILL` comes only with `-k`, as with GNU `timeout` ([#21166](https://github.com/can1357/oh-my-pi/issues/21166))
-- An extension's `before_agent_start` system prompt now reaches every run from its first request, including a run that an agent-attributed custom message, an IRC wake or a background result starts and the first run after a restart, so switching between run kinds no longer makes the provider write the whole prompt to its cache again
-- A turn-triggering custom message that arrives while another run starts is no longer lost with a busy error, and a user-attributed one no longer leaves its turn's system prompt on that run: it goes to that run as an aside
-- `waitForIdle()` no longer returns while a turn-triggering custom message's turn is still being prepared
-- A tool an extension registers from an event handler such as `before_agent_start`, `tool_call` or `context` is no longer cancelled for good when the turn or call is aborted during its activation; only the handler's deadline cancels it
+- An extension's `before_agent_start` system prompt now reaches every run from its first request, including a run that an agent-attributed custom message, an IRC wake or a background result starts and the first run after a restart, so switching between run kinds no longer makes the provider write the whole prompt to its cache again ([#21222](https://github.com/can1357/oh-my-pi/pull/21222) by [@sjawhar](https://github.com/sjawhar))
+- A turn-triggering custom message that arrives while another run starts is no longer lost with a busy error, and a user-attributed one no longer leaves its turn's system prompt on that run: it goes to that run as an aside ([#21222](https://github.com/can1357/oh-my-pi/pull/21222) by [@sjawhar](https://github.com/sjawhar))
+- `waitForIdle()` no longer returns while a turn-triggering custom message's turn is still being prepared ([#21222](https://github.com/can1357/oh-my-pi/pull/21222) by [@sjawhar](https://github.com/sjawhar))
+- A tool an extension registers from an event handler such as `before_agent_start`, `tool_call` or `context` is no longer cancelled for good when the turn or call is aborted during its activation; only the handler's deadline cancels it ([#21222](https://github.com/can1357/oh-my-pi/pull/21222) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 
