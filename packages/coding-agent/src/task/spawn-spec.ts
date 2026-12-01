@@ -395,6 +395,7 @@ const warmReviveStateClasses: InputClasses<WarmReviveState> = {
 	// The session store the transcript lives in: never stored in the spec, never sent to a worker.
 	storage: "L",
 	live: "L",
+	liveOwn: "L",
 	// A per-call worker's approval is built again at each revive over these.
 	perCallGrants: "L",
 	cache: "nested",
