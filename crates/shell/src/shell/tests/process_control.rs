@@ -155,18 +155,23 @@ async fn pgrep_requires_an_externally_locked_pidfile() {
 	let pidfile = files.path().join("service.pid");
 	let ready = files.path().join("locked");
 	let pid_arg = pid.to_string();
+	// The locker holds the lock until end of file on its stdin, whose write
+	// end only the test holds: closed after the locked `pgrep`, however long
+	// that takes, or by the kernel when the test process ends.
 	let mut locker = Command::new("python3")
 		.args([
 			"-c",
-			"import fcntl,pathlib,sys,time; f=open(sys.argv[1],'w'); f.write(sys.argv[2]+'\\n'); \
+			"import fcntl,pathlib,sys; f=open(sys.argv[1],'w'); f.write(sys.argv[2]+'\\n'); \
 			 f.flush(); fcntl.lockf(f,fcntl.LOCK_EX); pathlib.Path(sys.argv[3]).touch(); \
-			 time.sleep(30)",
+			 sys.stdin.buffer.read()",
 			pidfile.to_str().expect("utf8 pidfile"),
 			&pid_arg,
 			ready.to_str().expect("utf8 ready path"),
 		])
+		.stdin(std::process::Stdio::piped())
 		.spawn()
 		.expect("pidfile locker");
+	let gate = locker.stdin.take().expect("the locker's stdin");
 	let ready_result = time::timeout(Duration::from_secs(2), async {
 		while !ready.exists() {
 			time::sleep(Duration::from_millis(10)).await;
@@ -184,14 +189,15 @@ async fn pgrep_requires_an_externally_locked_pidfile() {
 	let command =
 		format!("pgrep -L -F {} -x {name}", quote_arg(pidfile.to_str().expect("utf8 pidfile")));
 	let (locked_result, locked_output) = execute_captured(command.clone()).await;
-	let _ = locker.start_kill();
-	let _ = locker.wait().await;
+	drop(gate);
+	let locker_status = locker.wait().await.expect("the locker's exit");
 	let (unlocked_result, unlocked_output) = execute_captured(command).await;
 	let _ = child.start_kill();
 	let _ = child.wait().await;
 
-	assert_eq!(locked_result.exit_code, Some(0));
+	assert_eq!(locked_result.exit_code, Some(0), "{locked_output:?}");
 	assert_eq!(locked_output, format!("{pid}\n"));
+	assert!(locker_status.success(), "the locker ends at its stdin's end: {locker_status:?}");
 	assert_eq!(unlocked_result.exit_code, Some(3));
 	assert!(unlocked_output.contains("is not locked"), "{unlocked_output:?}");
 }
@@ -212,6 +218,9 @@ async fn pkill_signals_every_matching_process() {
 	wait_for_process_name(second_pid, &name).await;
 
 	let (result, output) = execute_captured(format!("pkill -TERM -x {name}")).await;
+	// `wait` closes a child's stdin, and a sleeper ends at its stdin's end:
+	// the test holds both, so only pkill's TERM can end the children here.
+	let _stdins = (first.stdin.take(), second.stdin.take());
 	let statuses =
 		time::timeout(Duration::from_secs(2), async { tokio::join!(first.wait(), second.wait()) })
 			.await;
