@@ -32,6 +32,7 @@ import {
 	parseAzureDeploymentNameMap,
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import type {
 	AssistantMessage,
@@ -74,6 +75,7 @@ import {
 	stringifyJson,
 	structuredCloneJSON,
 	untilAborted,
+	wrapFetchForExtraCa,
 } from "@oh-my-pi/pi-utils";
 import { dataUrlImageSize } from "../image-tokens";
 import { Tokenizer } from "../tokenizer";
@@ -894,6 +896,7 @@ export function requestOpenAiRemoteCompaction(
 	signal?: AbortSignal,
 	opts?: OpenAiRemoteCompactionOptions,
 ): Promise<OpenAiRemoteCompactionResponse> {
+	model = withOpenAIVendorBaseUrl(model);
 	return guardModelRequest(model, () =>
 		sendOpenAiRemoteCompaction(model, apiKey, compactInput, instructions, signal, opts),
 	);
@@ -928,7 +931,7 @@ async function sendOpenAiRemoteCompaction(
 ): Promise<OpenAiRemoteCompactionResponse> {
 	// The model the guards judge: the caller's, before a Bedrock route swaps in its own.
 	const guardedModel = model;
-	let fetchImpl: FetchImpl = opts?.fetch ?? fetch;
+	let fetchImpl: FetchImpl = opts?.fetch ?? wrapFetchForExtraCa(fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		// Bedrock's fetch signs the request on its way to the wire, so the send
 		// below is not one synchronous call: the hold rides into the transport

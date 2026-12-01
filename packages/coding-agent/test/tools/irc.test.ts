@@ -1072,6 +1072,8 @@ describe("IRC", () => {
 				ts: Date.now(),
 			});
 			expect(outcome).toBe("woken");
+			// The wake prepares its turn before it dispatches; waitForIdle covers that window.
+			await session.waitForIdle();
 			expect(promptSpy).toHaveBeenCalledTimes(1);
 			// The idle wake routes through #wakeForIrc, which batches records into one prompt —
 			// even a lone incoming message is delivered as a one-element array.

@@ -13,6 +13,11 @@
  * Bun's `tls.ca` REPLACES the default trust store when set, so the wrapper
  * always seeds {@link tls.rootCertificates} when the caller has not already
  * curated their own CA list.
+ *
+ * The PEM readers below ({@link readPemValue}, {@link pemValueCacheKey}) read
+ * PEM material, inline or from a file, for TLS options, and
+ * {@link wrapFetchForClientCertificate} presents a client certificate and key
+ * for mutual TLS, merged into `RequestInit.tls`.
  */
 import * as fs from "node:fs";
 import * as tls from "node:tls";
@@ -161,4 +166,89 @@ export function wrapFetchForExtraCa(fetchImpl: FetchImpl): FetchImpl {
 		{ [EXTRA_CA_FETCH_MARKER]: true as const },
 	);
 	return wrapped;
+}
+
+/**
+ * A PEM-valued variable names a file that does not exist. This is a config
+ * error, not a transient transport fault — it is never retried.
+ */
+export class PemPathError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "PemPathError";
+	}
+}
+
+function looksLikeFilePath(value: string): boolean {
+	return value.includes("/") || value.includes("\\") || /\.(pem|crt|cer|key)$/i.test(value);
+}
+
+/**
+ * PEM text of the variable `name`, whose `value` is inline PEM (literal `\n`
+ * escapes expanded) or a path to a PEM file; `undefined` when unset or blank.
+ * A path that does not exist throws {@link PemPathError}; other I/O errors
+ * bubble.
+ */
+export function readPemValue(value: string | undefined, name: string): string | undefined {
+	const trimmed = value?.trim();
+	if (!trimmed) return undefined;
+
+	const inline = trimmed.replace(/\\n/g, "\n");
+	if (inline.includes("-----BEGIN")) {
+		return inline;
+	}
+
+	if (looksLikeFilePath(trimmed)) {
+		try {
+			return fs.readFileSync(trimmed, "utf8");
+		} catch (error) {
+			if (isEnoent(error)) {
+				throw new PemPathError(`${name} path does not exist: ${trimmed}`);
+			}
+			throw error;
+		}
+	}
+
+	return inline;
+}
+
+/**
+ * Cache key for a value {@link readPemValue} reads: the value itself, with the
+ * file's modification time folded in for a path, so a file rotated on disk
+ * (short-lived corporate mTLS certificates) misses the cache instead of
+ * pinning the first read forever. `undefined` when unset.
+ */
+export function pemValueCacheKey(value: string | undefined): string | undefined {
+	if (!value) return undefined;
+	const trimmed = value.trim();
+	if (trimmed && !trimmed.includes("-----BEGIN") && looksLikeFilePath(trimmed)) {
+		try {
+			return `${trimmed}@${fs.statSync(trimmed).mtimeMs}`;
+		} catch {
+			return trimmed;
+		}
+	}
+	return value;
+}
+
+/** A TLS client certificate and its private key, both PEM text. */
+export interface ClientCertificate {
+	cert: string;
+	key: string;
+}
+
+/**
+ * Wrap `fetchImpl` so every call presents `certificate` for mutual TLS: its
+ * `cert` and `key` merge into the call's `init.tls`, as
+ * {@link withExtraCaInit} merges `tls.ca`.
+ */
+export function wrapFetchForClientCertificate(fetchImpl: FetchImpl, certificate: ClientCertificate): FetchImpl {
+	return Object.assign(
+		(input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const existingTls = (init as BunTlsRequestInit | undefined)?.tls;
+			const tlsInit = { ...init, tls: { ...existingTls, cert: certificate.cert, key: certificate.key } };
+			return fetchImpl(input, tlsInit as RequestInit);
+		},
+		fetchImpl.preconnect ? { preconnect: fetchImpl.preconnect } : {},
+	);
 }

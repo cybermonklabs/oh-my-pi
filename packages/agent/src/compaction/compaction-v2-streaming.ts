@@ -29,6 +29,7 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
@@ -43,7 +44,14 @@ import {
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
-import { $env, isUnexpectedSocketCloseMessage, logger, stringifyJson, toError } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	stringifyJson,
+	toError,
+	wrapFetchForExtraCa,
+} from "@oh-my-pi/pi-utils";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 
@@ -295,6 +303,7 @@ export function requestCompactionV2Streaming(
 		beforeDispatch?: DispatchHold;
 	},
 ): Promise<CompactionV2Response> {
+	model = withOpenAIVendorBaseUrl(model);
 	return guardModelRequest(model, () => sendCompactionV2Streaming(model, apiKey, request, signal, options));
 }
 
@@ -307,7 +316,7 @@ async function sendCompactionV2Streaming(
 ): Promise<CompactionV2Response> {
 	// The model the guards judge: the caller's, before a Bedrock route swaps in its own.
 	const guardedModel = model;
-	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
+	let fetchImpl: FetchImpl = options?.fetch ?? wrapFetchForExtraCa(globalThis.fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		// Bedrock's fetch signs the request on its way to the wire, so an
 		// attempt's send is not one synchronous call: the hold rides into the

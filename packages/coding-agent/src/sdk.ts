@@ -268,6 +268,7 @@ import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
 import { type CalledToolShaper, shapeCalledTool } from "./spotlight";
 import { SPOTLIGHT_INTENT_DESCRIPTION, SPOTLIGHT_INTENT_GUIDANCE, startSpotlightExperiment } from "./spotlight/session";
+import type { LivePromptBuild } from "./session/session-entries";
 import {
 	collectMountedMCPToolRoutes,
 	projectMountedMCPXdevGuidance,
@@ -994,6 +995,12 @@ export interface CreateAgentSessionOptions {
 	 * the change goes out. The digest it compares is read from the session itself.
 	 */
 	tanParent?: AgentSession;
+	/**
+	 * A `/tan` clone's parent's live build ({@link AgentSession.livePromptBuild}), given beside the clone's fixed
+	 * `systemPrompt`, a copy of what the parent sends: while the clone's base has the bytes of the parent's, the clone's
+	 * instruction-section notices tell the live texts of that build, not the copy's.
+	 */
+	livePromptBuild?: LivePromptBuild;
 	/** Pre-allocated agent identity for IRC routing. Default: "Main" for top-level, parentTaskPrefix-derived for sub. */
 	agentId?: string;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
@@ -5179,7 +5186,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 
 		const transformContext = async (messages: AgentMessage[], signal?: AbortSignal) => {
-			const withContext = await extensionRunner.emitContext(messages, signal);
+			// Instruction-section notices of a restored prompt the session released go no further: the system prompt
+			// carries the current texts.
+			const sent = session?.withoutReleasedSectionNotices(messages) ?? messages;
+			const withContext = await extensionRunner.emitContext(sent, signal);
 			return wrapSteeringForModel(withContext);
 		};
 		// Per-request provider-context transforms. Obfuscate FIRST so secrets are
@@ -5680,21 +5690,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// against the user's standing project rules instead of advising blind.
 		const advisorContextPrompt = formatAdvisorContextPrompt(contextFiles);
 		// The prompt inputs the operator gives explicitly: a resumed transcript's stored prompt is sent again only
-		// while they are unchanged (`SessionTools`); a `/tan` clone compares its parent's instead (`tanParent`). A
-		// prompt function cannot be compared, so it never is.
-		const operatorPromptDigest =
-			typeof options.systemPrompt === "function"
-				? undefined
-				: Bun.hash
-						.wyhash(
-							JSON.stringify([
-								options.systemPrompt,
-								options.customSystemPrompt,
-								options.systemPromptTemplate,
-								options.appendSystemPrompt,
-							]),
-						)
-						.toString(16);
+		// while they are unchanged (`SessionTools`), or while all but the appended text are, whose changed sections
+		// the model is told of; a `/tan` clone compares its parent's instead (`tanParent`). A prompt function cannot
+		// be compared, so it never is.
+		const operatorFrame = [options.systemPrompt, options.customSystemPrompt, options.systemPromptTemplate];
+		const comparable = typeof options.systemPrompt !== "function";
+		const operatorPromptDigest = comparable
+			? Bun.hash.wyhash(JSON.stringify([...operatorFrame, options.appendSystemPrompt])).toString(16)
+			: undefined;
+		const operatorFrameDigest = comparable ? Bun.hash.wyhash(JSON.stringify(operatorFrame)).toString(16) : undefined;
 		// Owned only when this session created the manager; subagents receive a
 		// parent's manager via `options.mcpManager` and MUST NOT disconnect it.
 		// Advisor spend recorded before this resume is restored off the critical
@@ -5792,7 +5796,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			rebuildSystemPrompt,
 			baseSettingsRead,
 			operatorPromptDigest,
+			operatorFrameDigest,
 			tanParent: options.tanParent,
+			livePromptBuild: options.livePromptBuild,
 			getXdevToolEntries: () => (toolSession.xdev ? xdevEntries(toolSession.xdev) : []),
 			xdev: toolSession.xdev,
 			presentationPinnedToolNames,

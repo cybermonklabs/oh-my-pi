@@ -210,6 +210,7 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 				return;
 			case "session_init":
 				for (const block of [entry.systemPrompt].flat()) add(block);
+				for (const block of entry.livePromptBuild?.build ?? []) add(block);
 				add(entry.task);
 				return;
 			case "label":
@@ -336,6 +337,11 @@ function redactShareEntry(
 				workPoolYieldItems: undefined,
 				// Revival-only state; it repeats the task context, plan reference and agent prompt.
 				spawnSpec: undefined,
+				// The live build a revive reads its instruction texts from: prompt blocks, redacted as `systemPrompt` is.
+				livePromptBuild: entry.livePromptBuild && {
+					promptDigest: entry.livePromptBuild.promptDigest,
+					build: entry.livePromptBuild.build.map(block => o.obfuscate(block, sharedRegexSecretValues)),
+				},
 			};
 		case "label":
 			return {

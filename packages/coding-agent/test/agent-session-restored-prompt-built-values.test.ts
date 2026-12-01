@@ -2,7 +2,9 @@
  * The session file stores each prompt a prefix-bound model was sent with together with the settings its build read,
  * so a resumed process that sends it again names, for a change it holds, the value that prompt was built with, in the
  * hidden settings notice and in the session's records of the hold, not the value this process started with. A stored
- * prompt recorded without them behaves as before, and a credential is stored by its id alone.
+ * prompt recorded without them behaves as before, and a credential is stored by its id alone. It stores the digest of
+ * the operator's prompt inputs but the appended text too; a prompt recorded without it is sent again only under
+ * unchanged operator inputs.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -17,17 +19,21 @@ import {
 	personalityOverlay,
 	RELOAD_CALLS,
 	reloadOverlay,
+	setClock,
 } from "./helpers/agent-session-setup";
 import {
 	answer,
 	gatewayModelsYml,
 	gatewaySessionOptions,
+	instructionSectionNotices,
 	type MessagesRequest,
 	mockGatewayFetch,
 	mockHindsightGatewayFetch,
 	textOf,
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
+
+const MINUTE_MS = 60_000;
 
 /** The custom entries of `customType` a session file holds, by their data. */
 function customEntries(sessionFile: string, customType: string): Record<string, unknown>[] {
@@ -37,6 +43,25 @@ function customEntries(sessionFile: string, customType: string): Record<string, 
 	);
 }
 
+/**
+ * Rewrites the session file as a release before `field` was stored writes it: its stored prompts (`system-prompt`
+ * records) carry no `field`.
+ */
+function withoutStoredPromptField(sessionFile: string, field: string): void {
+	const lines = Bun.JSONL.parse(fs.readFileSync(sessionFile, "utf8")) as Record<string, unknown>[];
+	for (const entry of lines) {
+		if (entry.type === "custom" && entry.customType === "system-prompt") {
+			delete (entry.data as Record<string, unknown>)[field];
+		}
+	}
+	fs.writeFileSync(sessionFile, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
+}
+
+/** The value of `field` in each prompt the session file stores (`system-prompt` records). */
+function storedPromptField(sessionFile: string, field: string): unknown[] {
+	return customEntries(sessionFile, "system-prompt").map(data => data[field]);
+}
+
 describe("a resumed process that keeps the stored prompt and holds a change", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -44,14 +69,15 @@ describe("a resumed process that keeps the stored prompt and holds a change", ()
 
 	/**
 	 * One process on the session file (a new session without one), its settings loaded from an overlay with
-	 * `personality`: runs `steps`, then exits.
+	 * `personality`, and `appendSystemPrompt` as the operator's appended prompt: runs `steps`, then exits.
 	 */
 	async function runProcess(
 		dir: TempDir,
 		personality: string,
 		sessionFile: string | undefined,
 		steps: (session: AgentSession, settings: Settings, overlay: string) => Promise<void>,
-	): Promise<{ requests: MessagesRequest[]; sessionFile: string }> {
+		appendSystemPrompt?: string,
+	): Promise<{ requests: MessagesRequest[]; sessionFile: string; promptDigest: unknown }> {
 		const overlay = dir.join("overlay.yml");
 		await Bun.write(overlay, personalityOverlay(personality));
 		const settings = await Settings.loadIsolated({ cwd: dir.path(), agentDir: dir.path(), configFiles: [overlay] });
@@ -71,6 +97,7 @@ describe("a resumed process that keeps the stored prompt and holds a change", ()
 			settings,
 			model,
 			toolNames: ["read"],
+			appendSystemPrompt,
 			contextFiles: [],
 			skills: [],
 		});
@@ -78,7 +105,11 @@ describe("a resumed process that keeps the stored prompt and holds a change", ()
 			await steps(session, settings, overlay);
 			const file = sessionManager.getSessionFile();
 			if (!file) throw new Error("Expected a persisted session");
-			return { requests, sessionFile: file };
+			// The newest `system-prompt-digest` record: the prompt the process's last reply was produced under.
+			const newest = sessionManager
+				.getBranchView()
+				.findLast(entry => entry.type === "custom" && entry.customType === "system-prompt-digest");
+			return { requests, sessionFile: file, promptDigest: newest?.type === "custom" ? newest.data : undefined };
 		} finally {
 			await session.dispose();
 			authStorage.close();
@@ -124,18 +155,121 @@ describe("a resumed process that keeps the stored prompt and holds a change", ()
 	}, 60_000);
 
 	it("names the value this process started with when the stored prompt has no record of its reads", async () => {
-		const { told, held } = await setForward(sessionFile => {
-			const lines = Bun.JSONL.parse(fs.readFileSync(sessionFile, "utf8")) as Record<string, unknown>[];
-			for (const entry of lines) {
-				if (entry.type === "custom" && entry.customType === "system-prompt") {
-					delete (entry.data as Record<string, unknown>).settingsRead;
-				}
-			}
-			fs.writeFileSync(sessionFile, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
-		});
+		const { told, held } = await setForward(sessionFile => withoutStoredPromptField(sessionFile, "settingsRead"));
 		expect(told).toContain('`personality`: `"pragmatic"` → `"friendly"`');
 		expect(held).toContainEqual({ id: "personality", value: "pragmatic" });
 	}, 60_000);
+
+	// A stored prompt recorded without its build's reads cannot show that no setting changed since (here `personality`,
+	// which moved while no process ran): what it withholds is not told in full, so it goes out five minutes after the
+	// restore at the latest, however warm calls keep the entry.
+	it("sends this process's own build five minutes after the restore when the stored prompt has no record of its reads", async () => {
+		using dir = TempDir.createSync("@pi-restored-prompt-built-values-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(dir, "default", undefined, async session => {
+			await session.prompt("first");
+		});
+		withoutStoredPromptField(live.sessionFile, "settingsRead");
+		// Precondition: the session stores one prompt, recorded without its build's reads.
+		expect(storedPromptField(live.sessionFile, "settingsRead")).toEqual([undefined]);
+		// What a process started on the moved setting sends.
+		const fresh = await runProcess(dir, "pragmatic", undefined, async session => {
+			await session.prompt("a fresh session");
+		});
+		// A call every minute keeps the one-hour entry warm; no setting changes while the process runs.
+		setClock(0);
+		const resumed = await runProcess(dir, "pragmatic", live.sessionFile, async session => {
+			for (let minute = 0; minute <= 5; minute++) {
+				setClock(minute * MINUTE_MS);
+				await session.prompt(`a call at minute ${minute}`);
+			}
+		});
+
+		const stored = withoutCacheControl(live.requests[0]?.system);
+		const moved = withoutCacheControl(fresh.requests[0]?.system);
+		// Precondition: the moved setting moves the prompt.
+		expect(moved).not.toBe(stored);
+		const sent = resumed.requests.map(request => withoutCacheControl(request.system));
+		expect(sent.slice(0, 5)).toEqual(Array<string>(5).fill(stored));
+		expect(sent[5]).toBe(moved);
+		// The hold the restore recorded is bounded: it carries no told-in-full mark.
+		expect(customEntries(resumed.sessionFile, "system-prompt-hold")).toEqual([
+			{ digest: live.promptDigest, since: expect.any(Number) },
+		]);
+	}, 60_000);
+
+	// A `system-prompt` record written before the frame digest was stored names only the digest of every operator
+	// input: a resumed process can tell from it that none changed, but not that only the appended text did.
+	describe("a stored prompt recorded without its operator frame digest", () => {
+		const ROLE = "You review the parser changes of this repository.";
+
+		it("is not sent again when the appended text changed", async () => {
+			using dir = TempDir.createSync("@pi-restored-prompt-built-values-");
+			await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+			const live = await runProcess(
+				dir,
+				"default",
+				undefined,
+				async session => {
+					await session.prompt("first");
+				},
+				ROLE,
+			);
+			withoutStoredPromptField(live.sessionFile, "operatorFrameDigest");
+			// Precondition: the session stores one prompt, recorded without its frame digest.
+			expect(storedPromptField(live.sessionFile, "operatorFrameDigest")).toEqual([undefined]);
+			const newRole = "You write the lexer of this repository.";
+			const resumed = await runProcess(
+				dir,
+				"default",
+				live.sessionFile,
+				async session => {
+					await session.prompt("second");
+				},
+				newRole,
+			);
+
+			const [first] = resumed.requests;
+			if (!first) throw new Error("Expected the resumed process's request");
+			const system = withoutCacheControl(first.system);
+			expect(system).toContain(newRole);
+			expect(system).not.toContain(ROLE);
+			expect(resumed.promptDigest).not.toBe(live.promptDigest);
+			expect(instructionSectionNotices(first)).toEqual([]);
+		}, 60_000);
+
+		it("is sent again when the operator inputs are unchanged", async () => {
+			using dir = TempDir.createSync("@pi-restored-prompt-built-values-");
+			await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+			const live = await runProcess(
+				dir,
+				"default",
+				undefined,
+				async session => {
+					await session.prompt("first");
+				},
+				ROLE,
+			);
+			withoutStoredPromptField(live.sessionFile, "operatorFrameDigest");
+			expect(storedPromptField(live.sessionFile, "operatorFrameDigest")).toEqual([undefined]);
+			// The configuration moved `personality` while no process ran: this process's own build differs.
+			const resumed = await runProcess(
+				dir,
+				"pragmatic",
+				live.sessionFile,
+				async session => {
+					await session.prompt("second");
+				},
+				ROLE,
+			);
+
+			const [first] = resumed.requests;
+			if (!first) throw new Error("Expected the resumed process's request");
+			expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(live.requests[0]?.system));
+			// The restore ran: the resumed reply was produced under the digest the transcript recorded.
+			expect(resumed.promptDigest).toBe(live.promptDigest);
+		}, 60_000);
+	});
 });
 
 describe("the stored prompt's record of its build's reads", () => {

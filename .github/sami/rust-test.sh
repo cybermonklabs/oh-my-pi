@@ -35,7 +35,9 @@
 #   - a sticky-directory FIFO test (`refused_in_a_sticky_directory` in its
 #     name) does not run alone twice, as the runner's user given the FIFO
 #     RUST_TEST_STICKY_FIFO names and as root, or prints there (`UNKNOWN:`,
-#     it checked nothing).
+#     it checked nothing);
+#   - a crate's doctests fail when they are built as a `cargo test --doc` of
+#     that crate alone, with its own features (see doctest_own_features).
 # It leaves each test binary's listing in $RUNNER_TEMP/rust-test/listings
 # (index.tsv names the binary of each), which sami-checks.yml's
 # rust-test-drift job compares with the early listings the macOS job's
@@ -73,19 +75,29 @@
 # the logs can tell it from a test that ran. Every test that can skip prints
 # the marker; one that returns silently is a defect of that test, fixed in it.
 #
-# Doctests. On Linux they run only in Bazel's doctest targets, whose runner
-# shows no passing doctest's output, so the scan above cannot read it, and
-# their source is read instead, with no build
-# (.github/sami/rust-test-doctest-forms.awk): a line of a doctest rustdoc
-# runs that holds the word print, println, eprint, eprintln, dbg, stdout or
-# stderr, or one of the skip words, fails the job, named by file and line,
-# and so does doc text the reader does not read. Every doctest Bazel ran
-# must be one the reader found at its file and line, and every doctest the
-# reader found must be one Bazel ran, or the job fails as UNKNOWN. A
-# doctest that a macro of another crate generates is in
-# no source file the reader reads; Bazel runs it, and the job fails as
-# UNKNOWN for it. The macOS job runs the crates' doctests under cargo, whose
-# output the scan reads.
+# Doctests. On Linux they run only in Bazel's doctest targets. rules_rust's
+# runner drops a passing doctest's output, takes no test arguments and drops
+# the test's environment, so rust-test-tmpdir.sh (every target's --run_under)
+# runs it in that environment (the --test_env values below, and its TMPDIR),
+# with rustdoc's --no-capture, libtest's JSON record, one thread, and each
+# doctest's stderr joined to its stdout, its program's output between two
+# marks: a doctest's output is the lines its program printed between its
+# marks, which the step gives to that doctest (doc_marks; the macOS job's
+# cargo doctest run, which has no marks, gives a doctest every line of its
+# window, doc_attribute), and the scan above reads it as any test's.
+# rustdoc's own lines (its compile messages) are no doctest's
+# output: a notice shows them. A doctest log with no marks (a runner that did
+# not get those options) fails the job. Their source is read too, with no build
+# (.github/sami/rust-test-doctest-forms.awk), which also sees a line the run
+# did not reach: a line of a doctest rustdoc runs that holds the word print,
+# println, eprint, eprintln, dbg, stdout or stderr, or one of the skip words,
+# fails the job, named by file and line, whatever the lists say, and so does
+# doc text the reader does not read. Every doctest Bazel ran must be one the
+# reader found at its file and line, and every doctest the reader found must
+# be one Bazel ran, or the job fails as UNKNOWN. A doctest that a macro of
+# another crate generates is in no source file the reader reads; Bazel runs
+# it, and the job fails as UNKNOWN for it. The macOS job runs the crates'
+# doctests under cargo, whose output the scan reads.
 #
 # Usage: rust-test.sh, from the repository root, with these set:
 #   RUNNER_TEMP         a scratch directory for the event logs and log copies
@@ -378,8 +390,9 @@ root_under="sudo -E env PATH=$RUST_TEST_PATH $tmpdir_under"
 # libtest binary writes its own record to its log, the number of tests it
 # plans and then each one's result, so a binary that exits 0 before its tests
 # end shows, whatever a child process printed. rules_rust's doctest runner
-# passes the arguments on to the doctest binaries and writes libtest's text
-# summary itself. --show-output puts each passed test's output in its record.
+# takes no arguments: rust-test-tmpdir.sh gives rustdoc its own, for the same
+# record (see "Doctests" above). --show-output puts each passed test's output
+# in its record.
 json_flags=(--test_arg=-Zunstable-options --test_arg=--format=json --test_arg=--show-output)
 
 # Bazel's build event log names every test target with its rule, its status
@@ -426,8 +439,9 @@ nlog=0
 # two lines later, so the event read as raw output and the binary as ended
 # early. The pieces of the raw line are joined again at its next piece outside
 # an event. In a doctest run (`doc`: one thread, and a doctest's output is the
-# lines between its start and its result), the text before an event is
-# that doctest's own, so it goes on a line of its own just before the event.
+# lines between its start and its result: a Bazel doctest target's log, and a
+# cargo doctest run's), the text before an event is that doctest's own, so it
+# goes on a line of its own just before the event.
 # When an event moved, the job log shows each line as written, and the log as
 # written is kept as <log>.tangled.
 untangle() {
@@ -470,7 +484,8 @@ untangle() {
 
 # collect <invocation> <event log>: its rows, each log copied to a path of its
 # own at once, since a later bazel test of the same target writes its
-# test.log to the same path (run 44831606057).
+# test.log to the same path (run 44831606057). A doctest target's log is a
+# doctest run (rust-test-tmpdir.sh), untangled as one.
 collect() {
 	local inv="$1" bep="$2" label rule status kind log copy bin
 	if [ ! -f "$bep" ]; then
@@ -486,7 +501,7 @@ collect() {
 			nlog=$((nlog + 1))
 			copy="$tmp/logs/$nlog.log"
 			cp "$log" "$copy"
-			untangle "$label" "$copy"
+			if [ "$rule" = "rust_doc_test rule" ]; then untangle "$label" "$copy" doc; else untangle "$label" "$copy"; fi
 			# testlogs/<package>/<target>/test.log, or a retried attempt's
 			# log in test_attempts/ below it: the binary is bin/<package>/<target>.
 			bin="$(dirname "$log")"
@@ -801,14 +816,13 @@ fi
 # failed cargo metadata stops the step.
 # Then, in the macOS job (RUST_TEST_ONLY), the doctests of each crate with a
 # Bazel doctest target run under cargo, as `<directory>:doc`: that job runs
-# no Bazel doctest target, and rules_rust's doctest runner takes no test
-# arguments anyway, so its log shows neither a passing doctest's output nor
-# one in JSON. Even under cargo, rustdoc keeps a passing doctest's output out
-# of the record (`--show-output` reaches only libtest), so these run with
-# rustdoc's `--no-capture` and one thread, and doc_attribute gives each
-# doctest the lines printed between its start and its result (run
+# no Bazel doctest target. Even under cargo, rustdoc keeps a passing
+# doctest's output out of the record (`--show-output` reaches only libtest),
+# so these run with rustdoc's `--no-capture` and one thread, and doc_attribute
+# gives each doctest the lines printed between its start and its result (run
 # 44889772803: a planted doctest's `skipped:` line reached no record without
-# them). On Linux the doctests' source is read instead (the doctest reader).
+# them). On Linux, Bazel's doctest targets run them so (rust-test-tmpdir.sh),
+# and their source is read too (the doctest reader).
 # Then each #[ignore]d cargo test that .github/sami/rust-test-ignored.txt
 # names runs alone, with --ignored and --exact.
 channel=""
@@ -892,18 +906,23 @@ cargo_timing() {
 }
 # doc_attribute: a doctest record whose output rustdoc's --no-capture printed
 # raw (stdout and stderr, one thread) between each test's `started` event and
-# its result, as libtest's record with that output as the result's stdout. A
-# line outside every test stays as it is.
+# its result, as libtest's record with that output as the result's stdout. With
+# one thread libtest writes nothing between a test's start and its result but
+# its notice that the test has run past 60 s (a `timeout` event of that test),
+# so every other line there is the test's output, an object in libtest's own
+# shape too (a doctest's callee can print a suite's or another test's events,
+# which the record would otherwise count as its own). A line outside every
+# test stays as it is.
 doc_attribute() {
 	jq -R -r -n "$libtest_event"'
 		reduce inputs as $l ({cur: null, buf: "", out: []};
 			(try ($l | fromjson) catch null) as $o
-			| if ($o | libtest_event) then
-				if $o.type == "test" and $o.event == "started" then .cur = $o.name | .buf = "" | .out += [$l]
-				elif $o.type == "test" and $o.name == .cur then
+			| if .cur != null then
+				if ($o | libtest_event) and $o.type == "test" and $o.name == .cur and ($o.event == "ok" or $o.event == "failed" or $o.event == "ignored") then
 					. as $s | .out += [($o | .stdout = ((.stdout // "") + $s.buf) | tojson)] | .cur = null | .buf = ""
-				else .out += [$l] end
-			elif .cur != null then .buf += $l + "\n"
+				elif ($o | libtest_event) and $o.type == "test" and $o.name == .cur and $o.event == "timeout" then .out += [$l]
+				else .buf += $l + "\n" end
+			elif ($o | libtest_event) and $o.type == "test" and $o.event == "started" then .cur = $o.name | .buf = "" | .out += [$l]
 			else .out += [$l] end)
 		| .out[]'
 }
@@ -994,15 +1013,18 @@ run_cargo() {
 	# for the 13 runs). The crates under test keep their own features; on
 	# the tree this was measured on, the same doctests ran, by name, with
 	# and without it.
-	# On Linux the doctests run only in Bazel's doctest targets, and their
-	# source is read for what Bazel's runner does not show (the doctest
-	# reader, below). The macOS job runs no Bazel doctest target, so there
-	# they run here, and the skip scan reads their output.
+	# On Linux the doctests run only in Bazel's doctest targets, whose output
+	# the skip scan reads (rust-test-tmpdir.sh, collect), and their source is
+	# read too (the doctest reader, below). The macOS job runs no Bazel
+	# doctest target, so there they run here, and the skip scan reads their
+	# output.
 	if [ -n "$only" ]; then
 		while read -r dir; do
 			cargo_test "$dir:doc" "$dir/Cargo.toml" cargo --doc -Zfeature-unification --config 'resolver.feature-unification="workspace"' --
 		done <"$tmp/doc-dirs.txt"
 	fi
+	# On Linux, each crate's doctests with its own features, too (below).
+	[ -n "$only" ] || doctest_own_features
 	# The #[ignore]d cargo tests run alone on Linux, where the network can be
 	# taken away (rust-test-offline.sh).
 	[ -z "$only" ] || return 0
@@ -1018,6 +1040,49 @@ run_cargo() {
 			*) stop "$sami/rust-test-ignored.txt: $target is no cargo test target (<directory>:<lib|bin|test|example|bench>:<name>)" ;;
 		esac
 	done
+}
+
+# Each crate's doctests with the crate's own features (Linux). Bazel's
+# doctest targets build every crate against one feature set per dependency,
+# the union over the workspace (crate_universe's crate_features), and the
+# macOS job's cargo doctests unify features over the workspace (above), so a
+# crate whose doctest needs a dependency feature that only another workspace
+# crate enables passes both. Here every crate with a Bazel doctest target has
+# its doctests built and run as a `cargo test --doc` of that crate alone,
+# with cargo's feature unification pinned to "selected" (no cargo config can
+# make it the workspace's), on every run, and a crate whose doctests fail so
+# fails the job, named. Every crate on every run: a change list cannot choose
+# the crates soundly, since which files a crate's doctest build reads is not
+# fully known (rustdoc reads files for doctests, and proc macros read files,
+# that no dep-info lists; a file can be reached through a symlink). Cold, on
+# 4 CPUs, the builds take about 11 to 13 minutes, and the Linux job still
+# ends before the macOS job.
+doctest_check=(test --locked --doc -Zfeature-unification --config 'resolver.feature-unification="selected"')
+doctest_own_features() {
+	local dir code t0 t1 n=0 all
+	local -a failed=()
+	local say="Doctests with each crate's own features"
+	if [ ! -s "$tmp/doc-dirs.txt" ]; then
+		echo "$say: no crate has a Bazel doctest target in this run, so none is built"
+		return 0
+	fi
+	all="$(now)"
+	while read -r dir; do
+		n=$((n + 1))
+		t0="$(now)"
+		code=0
+		rustup run "$channel" cargo "${doctest_check[@]}" --manifest-path "$dir/Cargo.toml" -- --test-threads=1 </dev/null >"$tmp/logs/doctest-own-features-$n.log" 2>&1 || code=$?
+		t1="$(now)"
+		echo "$say: $dir: exit $code in $(LC_ALL=C awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", b - a }') s"
+		if [ "$code" != 0 ]; then
+			failed+=("$dir")
+			echo "::group::$dir: cargo test --doc with the crate's own features exited $code"
+			tail -n 50 "$tmp/logs/doctest-own-features-$n.log"
+			echo "::endgroup::"
+			error "Rust tests" "$dir: its doctests do not build or pass with the crate's own features (cargo ${doctest_check[*]} --manifest-path $dir/Cargo.toml, exit $code), though Bazel's doctest target and the macOS job build them with the workspace's: $(grep -m 1 -E '^error' "$tmp/logs/doctest-own-features-$n.log" || tail -n 1 "$tmp/logs/doctest-own-features-$n.log")"
+		fi
+	done <"$tmp/doc-dirs.txt"
+	echo "$say: built $n of $(count "$tmp/doc-dirs.txt") crates in $(LC_ALL=C awk -v a="$all" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }') s, ${#failed[@]} failed${failed[*]+ (${failed[*]})}"
 }
 
 # Bazel skips, without an error and without a result in the event log, a test
@@ -1045,9 +1110,10 @@ check_results_exist() {
 	done < <(LC_ALL=C comm -23 "$tmp/test-targets.txt" "$tmp/with-result.txt")
 }
 
-# The cargo workspaces run in both jobs; the crates' cargo doctests run only
-# in the macOS job (above): there, that is how a cargo test or a doctest
-# compiled only on macOS runs.
+# The cargo workspaces run in both jobs; the crates' cargo doctests run with
+# the workspace's features only in the macOS job (above): there, that is how a
+# cargo test or a doctest compiled only on macOS runs. On Linux each crate's
+# doctests run with the crate's own features (doctest_own_features).
 run_cargo
 if [ -z "$only" ]; then
 	for i in "${!ignored_cargo[@]}"; do
@@ -1262,58 +1328,94 @@ check_libtest() {
 	add_failed "$label" "$status" "$names" "$log" "$inv"
 }
 
-# check_doctest <target> <status> <kind> <log>: a rust_doc_test log is the
-# doctest runner's text. Its first `running N tests` header must equal its
-# last summary's passed + failed + ignored + measured, so a summary a child
-# process printed does not stand for the runner's; a passed log's last
-# summary must be `test result: ok.`. A failed one ends with `failures:`,
-# each failed doctest indented four spaces, a blank line and `test result:
-# FAILED.`. No doctest may be filtered out: no list names one. An ```ignore
-# block is no test: each `test <name> ... ignored` line is counted apart (an
-# ignored count whose names the log does not give fails). On Linux, each
-# doctest that ran must be one the doctest reader found in the source (below).
+# doc_marks <mark> <log> <own>: a Bazel doctest log, in place, as libtest's
+# record with each doctest's output in its result's stdout: the lines its
+# program wrote between its marks (rust-test-tmpdir.sh's runtool:
+# `<mark>-begins` and `<mark>-ends`), whatever their shape, an object that
+# looks like libtest's own too (its `timeout` notice included: libtest writes
+# that one outside the marks). A program's last piece with no newline ends on
+# its end mark's line. A marked line outside every doctest stays as a line
+# of the log (the raw-output list must name it). Every other line goes to
+# <own>: rustdoc's own (its compile messages and reports, which reach the
+# log through process_wrapper's pipe at no fixed place), Bazel's banner and
+# the marks' announcement.
+doc_marks() {
+	jq -R -r -n --arg b "$1-begins" --arg e "$1-ends" "$libtest_event"'
+		def flush: if .cur == null and .buf != "" then .out += [.buf | rtrimstr("\n") | split("\n")[] | "R\t" + .] | .buf = "" else . end;
+		reduce inputs as $l ({inrun: false, cur: null, buf: "", out: []};
+			if .inrun then
+				if ($l | endswith($e)) then
+					($l | .[0:(length - ($e | length))]) as $p
+					| (if $p != "" then .buf += ($p + "\n") else . end) | .inrun = false | flush
+				else .buf += ($l + "\n") end
+			elif $l == $b then .inrun = true
+			else
+				(try ($l | fromjson) catch null) as $o
+				| if ($o | libtest_event) then
+					if $o.type == "test" and $o.event == "started" then .cur = $o.name | .buf = "" | .out += ["R\t" + $l]
+					elif $o.type == "test" and $o.name == .cur and ($o.event == "ok" or $o.event == "failed" or $o.event == "ignored") then
+						. as $s | .out += ["R\t" + ($o | .stdout = ((.stdout // "") + $s.buf) | tojson)] | .cur = null | .buf = ""
+					else .out += ["R\t" + $l] end
+				else .out += ["O\t" + $l] end
+			end)
+		| .cur = null | flush
+		| .out[]' <"$2" >"$2.marked" || return 1
+	# The log is a copy of Bazel's test.log, read-only as Bazel leaves it (run
+	# 46163553278: a write into it failed), so the record goes to a new file
+	# that takes its place; any step that fails fails the function.
+	awk 'substr($0, 1, 2) == "O\t" { print substr($0, 3) }' "$2.marked" >"$3" || return 1
+	awk 'substr($0, 1, 2) == "R\t" { print substr($0, 3) }' "$2.marked" >"$2.record" || return 1
+	mv -f -- "$2.record" "$2" || return 1
+	rm -f -- "$2.marked"
+}
+
+# check_doctest <target> <status> <kind> <log> <invocation>: a rust_doc_test
+# log is rustdoc's libtest record, written with --no-capture and one thread
+# (rust-test-tmpdir.sh; collect untangled it as a doctest run), each
+# doctest's program's output between the marks its first line announces.
+# doc_marks gives each doctest those lines as its output and sets rustdoc's
+# own lines apart (shown in a notice: they are no doctest's output); the log
+# is then read as a rust_test log is (check_libtest: the record whole, the
+# failed doctests, and the skip scan of each passing doctest's output and of
+# a marked line outside every doctest, which rust-test-known-raw-output.txt
+# must name). A log with no marks (rustdoc not run by rust-test-tmpdir.sh, as
+# in the runner's own text) fails as UNKNOWN. No doctest may be filtered out:
+# no list names one. An ```ignore block is no test: its `ignored` event is
+# counted apart. On Linux, each doctest that ran must be one the doctest
+# reader found in the source (below).
 check_doctest() {
-	local label="$1" status="$2" kind="$3" log="$4" counts header summed verdict filtered ignored names name
-	counts="$(awk '
-		!head && /^running [0-9]+ tests?$/ { head = $2 }
-		/^test result: / {
-			last = $0; sum = 0
-			n = split($0, word, /[ ;]+/)
-			for (i = 2; i <= n; i++) if (word[i] ~ /^(passed|failed|ignored|measured)$/) sum += word[i - 1]
-		}
-		/^test result: / { ign = 0; for (i = 2; i <= n; i++) if (word[i] ~ /^ignored$/) ign = word[i - 1] }
-		END { printf "%s\t%s\t%s\t%s\t%s\n", (head == "" ? -1 : head), (last == "" ? -1 : sum), (last ~ /^test result: ok\./ ? "ok" : "not-ok"), (last ~ / [1-9][0-9]* filtered out/ ? "some" : "none"), ign + 0 }
-	' "$log")"
-	IFS=$'\t' read -r header summed verdict filtered ignored <<<"$counts"
-	if [ "$header" -lt 0 ] || [ "$summed" != "$header" ]; then
-		error "Rust tests" "$label is $status, but its log's header plans $header doctests and its last summary counts $summed"
+	local label="$1" status="$2" kind="$3" log="$4" inv="$5" name mark
+	mark="$(awk 'match($0, /^rust-test-tmpdir\.sh: each doctest.s own output is between the lines [0-9a-f]+-begins and [0-9a-f]+-ends$/) {
+		n = split($0, w, " "); m = w[10]; sub(/-begins$/, "", m)
+		if (w[12] == m "-ends") { print m; exit } }' "$log")"
+	if [ -z "$mark" ]; then
+		error "Rust test skips" "UNKNOWN: $label is $status and its log names no marks of its doctests' own output (rust-test-tmpdir.sh did not run its runner), so what its doctests printed is unknown"
+		printf '%s\n' "$log" >>"$incomplete"
 		return 0
 	fi
-	if [ "$filtered" != none ]; then
+	if ! doc_marks "$mark" "$log" "$log.rustdoc"; then
+		error "Rust tests" "$log could not be read to its end or rewritten (jq, awk or mv failed), so what its doctests printed is unknown"
+		printf '%s\n' "$log" >>"$incomplete"
+		return 0
+	fi
+	# Bazel's banner lines, as raw_lines leaves them out.
+	# shellcheck disable=SC2016 # the pattern names a literal $0 and ${PAGER...}
+	grep -avE '^[[:space:]]*$|^exec \$\{PAGER:-/usr/bin/less\} "\$0" \|\| exit 1$|^Executing tests from //[^ ]+$|^-{20,}$|^rust-test-tmpdir\.sh: each doctest.s own output is between the lines ' "$log.rustdoc" >"$log.rustdoc-lines" || true
+	if [ -s "$log.rustdoc-lines" ]; then
+		echo "::notice title=Rust doctests::$label: rustdoc wrote $(count "$log.rustdoc-lines") lines of its own (compile messages and reports, no doctest's output), the first: $(sed -n 1p "$log.rustdoc-lines")"
+		echo "::group::$label: rustdoc's own lines"
+		sed -n 1,40p "$log.rustdoc-lines"
+		echo "::endgroup::"
+	fi
+	check_libtest "$label" "$status" "$kind" "$log" "$inv"
+	if grep -qxF -- "$log" "$incomplete"; then return 0; fi
+	if [ "$(jq -R -s '[split("\n")[] | fromjson? | select(type == "object" and .type == "suite" and (.event == "ok" or .event == "failed")) | .filtered_out // 0] | add // 0' "$log")" != 0 ]; then
 		error "Rust test skips" "$label took a doctest out, which no list names"
 	fi
-	awk '/^test .* \.\.\. ignored$/ { sub(/^test /, ""); sub(/ \.\.\. ignored$/, ""); print }' "$log" >"$tmp/doctest-ignored.txt"
 	while IFS= read -r name; do
 		doc_ignored bazel "$label" "$name"
-	done <"$tmp/doctest-ignored.txt"
-	if [ "$ignored" != 0 ] && [ ! -s "$tmp/doctest-ignored.txt" ]; then
-		error "Rust test skips" "$label's summary counts $ignored ignored doctests, and its log names none"
-	fi
-	awk -v dir="$(doc_dir "$label")" '/^test .* \.\.\. (ok|FAILED)$/ { sub(/^test /, ""); sub(/ \.\.\. (ok|FAILED)$/, ""); if (index($0, dir "/") == 1) $0 = substr($0, length(dir) + 2); print dir "\t" $0 }' "$log" >>"$tmp/doc-names-bazel.tsv"
-	if [ "$kind" = passed ]; then
-		if [ "$verdict" != ok ]; then
-			error "Rust tests" "$label is $status, but its log's last summary is not 'test result: ok.'"
-		fi
-		return 0
-	fi
-	names="$(awk '
-		/^failures:$/ { inlist = 1; names = ""; next }
-		inlist && /^    [^ ]/ { names = names substr($0, 5) "\n"; next }
-		inlist && /^$/ { next }
-		/^test result: FAILED\./ { printf "%s", names }
-		{ inlist = 0; names = "" }
-	' "$log")"
-	add_failed "$label" "$status" "$names" "$log" "$inv"
+	done < <(jq -R -r 'fromjson? | select(type == "object" and .type == "test" and .event == "ignored") | .name' "$log")
+	jq -R -r --arg dir "$(doc_dir "$label")" 'fromjson? | select(type == "object" and .type == "test" and (.event == "ok" or .event == "failed")) | "\($dir)\t\(.name | ltrimstr($dir + "/"))"' "$log" >>"$tmp/doc-names-bazel.tsv"
 }
 
 while IFS=$'\t' read -r label rule status kind log _ inv; do
@@ -1323,7 +1425,7 @@ while IFS=$'\t' read -r label rule status kind log _ inv; do
 	fi
 	case "$rule" in
 		"rust_test rule" | "native_test rule" | "cargo test") check_libtest "$label" "$status" "$kind" "$log" "$inv" ;;
-		"rust_doc_test rule") check_doctest "$label" "$status" "$kind" "$log" ;;
+		"rust_doc_test rule") check_doctest "$label" "$status" "$kind" "$log" "$inv" ;;
 		*) error "Rust tests" "$label is a $rule, whose log this step cannot read" ;;
 	esac
 done <"$rows"
@@ -1342,27 +1444,12 @@ done <"$rows"
 results="$tmp/results"
 mkdir -p "$results"
 : >"$tmp/results-raw.tsv"
-while IFS=$'\t' read -r label rule _ _ log _ inv; do
+# Every log is a libtest record, a doctest target's too (rust-test-tmpdir.sh).
+while IFS=$'\t' read -r label _ _ _ log _ inv; do
 	[ -f "$log" ] || continue
-	case "$rule" in
-		"rust_doc_test rule")
-			# The doctest runner writes libtest's text, not its record.
-			awk -v t="$label" -v i="$inv" '
-				/^test .* \.\.\. (ok|FAILED|ignored)$/ {
-					s = $NF
-					line = $0
-					sub(/^test /, "", line)
-					sub(/ \.\.\. (ok|FAILED|ignored)$/, "", line)
-					if (s == "FAILED") { s = "failed" }
-					print t "\t" line "\t" i "\t" s
-				}' "$log"
-			;;
-		*)
-			jq -R -r --arg target "$label" --arg inv "$inv" 'fromjson?
-				| select(type == "object" and .type == "test" and (.event == "ok" or .event == "failed" or .event == "ignored"))
-				| [$target, .name, $inv, .event] | @tsv' "$log"
-			;;
-	esac >>"$tmp/results-raw.tsv"
+	jq -R -r --arg target "$label" --arg inv "$inv" 'fromjson?
+		| select(type == "object" and .type == "test" and (.event == "ok" or .event == "failed" or .event == "ignored"))
+		| [$target, .name, $inv, .event] | @tsv' "$log" >>"$tmp/results-raw.tsv"
 done <"$rows"
 LC_ALL=C sort -u -o "$tmp/results-raw.tsv" "$tmp/results-raw.tsv"
 awk -F'\t' '
@@ -1464,25 +1551,25 @@ while IFS=$'\t' read -r _ label re; do
 done < <(awk -F'\t' '$1 == "unused"' "$tmp/raw-verdict.tsv")
 echo "Lines outside libtest's record: $(cut -f1,2 "$raw_output" | LC_ALL=C sort -u | awk 'END { print NR }') distinct, $(awk -F'\t' '$1 == "unknown"' "$tmp/raw-verdict.tsv" | awk 'END { print NR }') named by no entry"
 
-# On Linux the doctests run only in Bazel's doctest targets, whose runner
-# (rules_rust's) takes no test arguments and shows no passing doctest's
-# output, so the skip scan above never reads what a doctest prints. In its
-# place, with no build, each crate with a Bazel doctest target has its
-# doctests read from its source ($doctest_forms): a line of a doctest
-# rustdoc runs that holds the word print, println, eprint, eprintln, dbg,
-# stdout or stderr (a word: a print split from its `!` counts), or one of the
-# skip scan's words, fails the job, named by file and line, and so does doc
-# text the reader does not read (a doc attribute it does not decode, a
-# doctest still open where the text it joined ends). The read and Bazel's
-# run must account for each other, both ways: each doctest Bazel's log names
-# (`<file> - <item> (line <n>)`) must be one the reader found at that file
-# and line, or the reader did not see it; and each doctest the reader found
-# must be one Bazel ran, or nothing on Linux runs it (a doctest the cargo
-# re-run used to run). Either fails the job as UNKNOWN. (Until 2026-11 the
-# doctests ran a second time under
-# cargo, about 576 s a job, to read their output: in the 57 gate jobs from
-# 2026-11-21 to 11-25 where that re-run's comparison with Bazel ran, it saw
-# no doctest, failure, skip or print that Bazel's run did not.)
+# On Linux the doctests run only in Bazel's doctest targets, and the skip
+# scan above reads what each one printed on the path its run took
+# (rust-test-tmpdir.sh, check_doctest). Their source is read too, with no
+# build, which also sees a line the run did not reach: each crate with a
+# Bazel doctest target has its doctests read from its source
+# ($doctest_forms): a line of a doctest rustdoc runs that holds the word
+# print, println, eprint, eprintln, dbg, stdout or stderr (a word: a print
+# split from its `!` counts), or one of the skip scan's words, fails the job,
+# named by file and line, whatever the lists say, and so does doc text the
+# reader does not read (a doc attribute it does not decode, a doctest still
+# open where the text it joined ends). The read and Bazel's run must account
+# for each other, both ways: each doctest Bazel's log names (`<file> - <item>
+# (line <n>)`) must be one the reader found at that file and line, or the
+# reader did not see it; and each doctest the reader found must be one Bazel
+# ran, or nothing on Linux runs it (a doctest the cargo re-run used to run).
+# Either fails the job as UNKNOWN. (Until 2026-11 the doctests ran a second
+# time under cargo, about 576 s a job, to read their output: in the 57 gate
+# jobs from 2026-11-21 to 11-25 where that re-run's comparison with Bazel
+# ran, it saw no doctest, failure, skip or print that Bazel's run did not.)
 if [ -z "$only" ]; then
 	: >"$tmp/doc-read.tsv"
 	while read -r dir; do
@@ -1509,8 +1596,8 @@ if [ -z "$only" ]; then
 	done < <(LC_ALL=C comm -23 "$tmp/doc-read-tests.txt" "$tmp/doc-bazel-at.txt")
 	while IFS=$'\t' read -r what file line text; do
 		case "$what" in
-			print) error "Rust test printed" "$file:$line: a doctest rustdoc runs prints ($text); no record the skip scan reads holds a doctest's output on Linux, so a doctest must not print" ;;
-			skip) error "Rust test skips" "$file:$line: a doctest rustdoc runs holds a skip word ($text); no record the skip scan reads holds a doctest's output on Linux, so a doctest must not skip" ;;
+			print) error "Rust test printed" "$file:$line: a doctest rustdoc runs prints ($text); a doctest must not print, and the source shows it on a line the run may not reach" ;;
+			skip) error "Rust test skips" "$file:$line: a doctest rustdoc runs holds a skip word ($text); a doctest must not skip, and the source shows it on a line the run may not reach" ;;
 			unread) error "Rust test skips" "UNKNOWN: $file:$line: $text, so the doctest reader did not read the doctests in it" ;;
 		esac
 	done <"$tmp/doc-read.tsv"
