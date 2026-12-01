@@ -3437,6 +3437,7 @@ mod testing {
 		let mut holder = std::process::Command::new("sleep").arg("600").stdin(reader).spawn().unwrap();
 		let mut writer = OpenFile::from(writer);
 		writer.write_all(b"x").expect("the child's copy of the read end keeps the pipe read");
+		assert!(writer.reader_gone(), "forced failure (WIP, not for merge): the holder is alive here");
 		let mut waits = 0;
 		let mut writer = widow(writer, || {
 			waits += 1;
