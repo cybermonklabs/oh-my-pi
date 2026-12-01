@@ -464,6 +464,121 @@ for (const { adapter, url } of BACKENDS) {
 				code: "ENOENT",
 			});
 		}, 60_000);
+
+		// If this regresses, a tail or a page of a renamed session that starts at, inside or past its title slot, or
+		// its head or tail slice, shows other bytes or another size than the session's own text, or the old title: on
+		// the store that renamed it, on one that opened it before the rename, or on one opened after.
+		it("shows the title the store holds in every window and slice of a renamed session, at, inside and past its title slot", async () => {
+			await using db = connect();
+			const storage = await db.open();
+			const path = "/sessions/p/titled.jsonl";
+			const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
+			const message = `${JSON.stringify({ type: "message", id: "m", text: "€😀 tail" })}\n`;
+			await storage.writeText(
+				path,
+				`${serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t1" })}${header}`,
+			);
+			const writer = storage.openWriter(path);
+			db.defer(() => writer.close());
+			await writer.append(message);
+			await writer.close();
+			const openedBefore = await db.open(db.connect());
+			const renamed = { title: "New", source: "user" as const, updatedAt: "t2" };
+			await storage.updateSessionTitle(path, renamed);
+			// The session's text: the slot of the title it has now, then the stored bytes after the slot.
+			const text = Buffer.from(`${serializeTitleSlot(renamed)}${header}${message}`);
+			const windows: ReadonlyArray<readonly [number, number | undefined]> = [
+				[0, undefined],
+				[0, 0],
+				[0, 40],
+				[20, 30],
+				[100, 0],
+				[200, 100],
+				[255, 1],
+				[255, 10],
+				[256, undefined],
+				[256, 0],
+				[256, 8],
+				[300, 5],
+				[text.byteLength, 4],
+				[text.byteLength + 9, undefined],
+			];
+
+			const views = { renamer: storage, openedBefore, openedAfter: await db.open() };
+			const seen: Record<string, unknown> = {};
+			const expected: Record<string, unknown> = {};
+			for (const [name, view] of Object.entries(views)) {
+				const reads: unknown[] = [];
+				for (const [offset, maxBytes] of windows) {
+					reads.push({ offset, maxBytes, read: await readSessionTextFrom(view, path, offset, maxBytes) });
+				}
+				seen[name] = {
+					windows: reads,
+					head: (await view.readTextSlices(path, 300, 0))[0],
+					tail: (await view.readTextSlices(path, 0, 20))[1],
+					whole: await view.readText(path),
+				};
+				expected[name] = {
+					windows: windows.map(([offset, maxBytes]) => ({
+						offset,
+						maxBytes,
+						read: {
+							text: text
+								.subarray(offset, maxBytes === undefined ? undefined : offset + maxBytes)
+								.toString("utf8"),
+							size: text.byteLength,
+						},
+					})),
+					head: text.subarray(0, 300).toString("utf8"),
+					tail: text.subarray(text.byteLength - 20).toString("utf8"),
+					whole: text.toString("utf8"),
+				};
+			}
+			expect(seen).toEqual(expected);
+		}, 60_000);
+
+		// If this regresses, a window of a session whose title has characters of several bytes, cut inside one of
+		// them where it starts or where it ends, or inside one of the stored body past the slot, shows other text than
+		// readText's bytes cut there: characters the cut does not hold, or the stored title's.
+		it("cuts a window that starts inside the title slot from the bytes of the title it shows, where a cut splits a character", async () => {
+			await using db = connect();
+			const storage = await db.open();
+			const path = "/sessions/p/split.jsonl";
+			const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
+			const body = `${header}${"€".repeat(100)}\n`;
+			await storage.writeText(
+				path,
+				`${serializeTitleSlot({ title: "Stored title", source: "auto", updatedAt: "t1" })}${body}`,
+			);
+			const renamed = { title: "Ünïcödé 😀 €€ title", source: "user" as const, updatedAt: "t2" };
+			await storage.updateSessionTitle(path, renamed);
+			const text = Buffer.from(`${serializeTitleSlot(renamed)}${body}`);
+			const emoji = text.indexOf(Buffer.from("😀"));
+			// One byte into the first "€" after the header.
+			const intoStoredChar = 256 + Buffer.byteLength(header) + 1;
+			const windows: ReadonlyArray<readonly [number, number | undefined]> = [
+				[emoji, 2],
+				[emoji + 1, 2],
+				[emoji + 1, undefined],
+				[emoji + 3, 300],
+				[200, intoStoredChar - 200],
+			];
+
+			const reads: unknown[] = [];
+			for (const [offset, maxBytes] of windows) {
+				reads.push({ offset, maxBytes, read: await readSessionTextFrom(storage, path, offset, maxBytes) });
+			}
+			expect(reads).toEqual(
+				windows.map(([offset, maxBytes]) => ({
+					offset,
+					maxBytes,
+					read: {
+						text: text.subarray(offset, maxBytes === undefined ? undefined : offset + maxBytes).toString("utf8"),
+						size: text.byteLength,
+					},
+				})),
+			);
+		}, 60_000);
 	});
 }
 

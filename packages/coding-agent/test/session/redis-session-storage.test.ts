@@ -1126,13 +1126,14 @@ describe("RedisSessionStorage", () => {
 		expect(redis.calls.some(call => call.method === "send" && call.args[0] === "EVAL")).toBe(true);
 	}, 30_000);
 
-	it("create() warms the metadata index with STRLEN and never GETs full content", async () => {
+	it("create() warms the metadata index with STRLEN and never reads full content", async () => {
 		redis.strings.set("omp:sessions:file:/sessions/p/huge.jsonl", "0123456789");
 		redis.hashes.set("omp:sessions:meta", new Map([["/sessions/p/huge.jsonl", String(Date.now())]]));
 
 		const storage = await RedisSessionStorage.create({ client: redis });
 		expect(storage.statSync("/sessions/p/huge.jsonl").size).toBe(10);
-		expect(redis.calls.some(call => call.method === "get")).toBe(false);
+		// Every content read is a script (`send`), as `get` was before.
+		expect(redis.calls.some(call => call.method === "get" || call.method === "send")).toBe(false);
 		expect(redis.calls.some(call => call.method === "strlen")).toBe(true);
 	}, 30_000);
 
@@ -1556,3 +1557,33 @@ describe.skipIf(!REDIS_URL)(
 		scriptCases(cleanup => serverRedis(REDIS_URL ?? "", cleanup));
 	},
 );
+
+describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Redis server)", () => {
+	const open = (cleanup: AsyncDisposableStack): CaseRedis => serverRedis(REDIS_URL ?? "", cleanup);
+
+	it("refuses a title update for a removed session and clears a title left at a path before an append starts a session there", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, prefix, connect } = open(cleanup);
+		const storage = await RedisSessionStorage.create({ client, prefix });
+		const stale = await RedisSessionStorage.create({ client: connect(), prefix });
+		const path = "/s/removed.jsonl";
+		await storage.writeText(path, SESSION_HEADER);
+		await stale.refresh();
+		await storage.unlink(path);
+
+		await expect(
+			stale.updateSessionTitle(path, { title: "Too late", source: "user", updatedAt: "t2" }),
+		).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await client.hget(`${prefix}title`, path)).toBeNull();
+
+		// A title another build left at the path with no body.
+		await client.hset(`${prefix}title`, path, JSON.stringify({ title: "Orphan", source: "user", updatedAt: "t2" }));
+		const writer = storage.openWriter(path);
+		cleanup.defer(() => writer.close());
+		await writer.append(SESSION_HEADER);
+		await writer.close();
+
+		expect(await client.hget(`${prefix}title`, path)).toBeNull();
+		expect((await storage.readText(path)).split("\n")[0]).toBe(SESSION_HEADER.slice(0, -1));
+	}, 30_000);
+});
