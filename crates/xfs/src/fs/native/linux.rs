@@ -274,20 +274,32 @@ pub(super) fn open_beneath(
 /// followed, and a real directory or a mount at the name entered. The check
 /// costs a `fstat` and a `fstatat` per open.
 pub(super) fn open_dir_unlinked(s: &mut Scratch, dir: RawFd, name: &[u8]) -> io::Result<OwnedFd> {
+	let refused = || io::Error::from_raw_os_error(libc::ELOOP);
 	let cname = s.cstr(name)?;
+	let first = fstatat(dir, cname, libc::AT_SYMLINK_NOFOLLOW)?;
+	match first.st_mode & libc::S_IFMT {
+		libc::S_IFDIR => {},
+		libc::S_IFLNK => return Err(refused()),
+		_ => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
+	}
 	let flags = DIR_FLAGS | libc::O_NOFOLLOW;
 	#[cfg(test)]
 	let flags = checked_open_bent(name, flags);
 	let fd = openat(dir, cname, flags)?;
 	let opened = fstatat(fd.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH)?;
+	let names_fd = |st: &libc::stat| (st.st_dev, st.st_ino) == (opened.st_dev, opened.st_ino);
+	if names_fd(&first) {
+		return Ok(fd);
+	}
 	match fstatat(dir, cname, libc::AT_SYMLINK_NOFOLLOW) {
-		Ok(at)
-			if at.st_mode & libc::S_IFMT == libc::S_IFDIR
-				&& (at.st_dev, at.st_ino) == (opened.st_dev, opened.st_ino) =>
+		Ok(second)
+			if second.st_mode & libc::S_IFMT == libc::S_IFDIR
+				&& names_fd(&second)
+				&& second.st_dev != first.st_dev =>
 		{
 			Ok(fd)
 		},
-		_ => Err(io::Error::from_raw_os_error(libc::ELOOP)),
+		_ => Err(refused()),
 	}
 }
 
