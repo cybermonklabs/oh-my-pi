@@ -227,7 +227,11 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 		setClock((promptedAt + 1) * MINUTE_MS);
 		const settings = await Settings.loadIsolated({ cwd, agentDir, configFiles: [overlay] });
 		const owner = {
-			sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+			sessionManager: {
+				getCwd: () => cwd,
+				getArtifactManager: () => undefined,
+				getSessionId: () => "root-session",
+			},
 			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 		} as unknown as AgentSession;
 		const ref = AgentRegistry.global().get(cloneId);

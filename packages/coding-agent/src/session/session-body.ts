@@ -473,7 +473,8 @@ export class FullBodies {
 				if (mayPublish?.() === false) return;
 				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize);
 			},
-			isStored: async () => (await this.#backend.readFull(path)) === content,
+			// The stored text as it is: the title metadata the read returns beside it is not the body's.
+			isStored: async () => (await this.#backend.readFull(path))?.text === content,
 		};
 	}
 

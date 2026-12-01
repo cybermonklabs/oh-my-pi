@@ -64,6 +64,7 @@ import { AgentOutputManager } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
 import { resolveSpawnPolicy } from "./spawn-policy";
 import { releaseAfterRunEnd } from "./run-end-release";
+import { spawnRootSessionId } from "./root-session";
 import { isBundledSeance, prepareSeance, type PreparedSeanceSession } from "./seance";
 import { SEANCE_AGENT_NAME } from "./seance-policy";
 import { type AgentDefinition, canSpawnAtDepth } from "./types";
@@ -960,6 +961,7 @@ function buildExecutorOptions(
 		preloadedCustomToolPaths: restrictToolNames ? [] : live.preloadedCustomToolPaths,
 		parentArtifactManager: preparedSession ? undefined : live.parentArtifactManager,
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
+		rootSessionId: spawnRootSessionId(session),
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
 	};

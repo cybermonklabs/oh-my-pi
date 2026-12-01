@@ -295,6 +295,23 @@ describe("read speculation assessment", () => {
 		expect(stores).toHaveLength(1);
 		expect(keptBy(stores[0], fs.realpathSync(conflictPath))).toEqual({ kept: null, keptLate: null });
 	});
+
+	// If this regresses, each speculative read whose target does not resolve keeps an entry for the life of the tool.
+	it("drops a speculative read's entry when its target does not resolve", async () => {
+		const tool = new ReadTool(createSession(testDir));
+		const policy = tool.speculation.finalized;
+		const args = { path: "missing.txt" };
+		const toolCall = { type: "toolCall" as const, id: "missing-read", name: "read", arguments: args };
+		const assessment = await policy.assess({ args });
+		if (!assessment.eligible) throw new Error("expected speculative read admission");
+		const context = { toolCall, args, effect: assessment.effect };
+
+		await expect(policy.execute(context, new AbortController().signal)).rejects.toThrow(
+			"Speculative read target is unavailable",
+		);
+		expect(tool.speculativeReadsInFlight).toBe(0);
+	}, 10_000);
+
 	it("renders speculative symlink reads under the requested lexical path", async () => {
 		const targetPath = path.join(testDir, "real.txt");
 		fs.writeFileSync(targetPath, "linked content");

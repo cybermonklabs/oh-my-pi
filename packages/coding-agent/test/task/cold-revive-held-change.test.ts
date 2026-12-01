@@ -178,7 +178,11 @@ describe("a parked subagent that held a settings change, revived cold", () => {
 	/** The parked subagent as a restarted process revives it from its session file. */
 	async function coldRevive(run: ParkedRun): Promise<AgentSession> {
 		const owner = {
-			sessionManager: { getCwd: () => run.cwd, getArtifactManager: () => undefined },
+			sessionManager: {
+				getCwd: () => run.cwd,
+				getArtifactManager: () => undefined,
+				getSessionId: () => "root-session",
+			},
 			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 		} as unknown as AgentSession;
 		const ref = AgentRegistry.global().get(AGENT_ID);

@@ -4941,6 +4941,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				refs: AgentRegistry.global().list(),
 				observers: this.#observerRegistry,
 				rootSessionFile,
+				rootSessionId: this.sessionManager.getSessionId(),
 				sessionCosts: this.#subagentSessionCosts,
 			});
 		}

@@ -399,12 +399,15 @@ export async function reviveWarmSubagent(expectedAgentRef: AgentRef, state: Warm
 	if (cache.pendingCacheCandidate !== undefined) {
 		reopened.setTaskSiblingCandidate(cache.pendingCacheCandidate);
 	}
+	// The revived agent's spawns join the main session's tree its record names.
+	const rootSessionId = expectedAgentRef.history?.rootSessionId;
 	const buildLive: SubagentLiveInputs = perCallGrants
 		? {
 				...live,
 				assertDispatchModel: perCallDispatchAssertion(perCallGrants, live.modelRegistry, spec.thinkingLevelCeiling),
+				rootSessionId,
 			}
-		: live;
+		: { ...live, rootSessionId };
 	const held: ExplicitBuildModel = { kind: "model", model, thinkingLevel: spec.thinkingLevel ?? undefined };
 	let buildModel: ExplicitBuildModel;
 	try {

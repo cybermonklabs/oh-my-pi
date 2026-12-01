@@ -167,7 +167,11 @@ it("sends no device inventory notice from a cold-revived subagent whose stored p
 			"---\nname: release-checklist\ndescription: Walks a release through its checklist.\n---\n\nCheck every box.\n",
 		);
 		const owner = {
-			sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+			sessionManager: {
+				getCwd: () => cwd,
+				getArtifactManager: () => undefined,
+				getSessionId: () => "root-session",
+			},
 			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 			preparedExtensions,
 		} as unknown as AgentSession;

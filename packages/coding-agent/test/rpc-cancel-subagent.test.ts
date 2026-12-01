@@ -310,20 +310,23 @@ describe("handleRpcCancelSubagent", () => {
 			},
 			addDisposer: () => {},
 		} as unknown as AgentSession;
-		AgentRegistry.global().register({
-			id,
-			displayName: id,
-			kind: "sub",
-			session,
-			sessionFile: path.join(sessionDir, `${id}.jsonl`),
-			status: "running",
+		// Session creation registers the id, as the SDK does: the run reserved it first.
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				session,
+				sessionFile: path.join(sessionDir, `${id}.jsonl`),
+				status: "running",
+			});
+			return {
+				session,
+				extensionsResult: {} as unknown as LoadExtensionsResult,
+				setToolUIContext: () => {},
+				eventBus: new EventBus(),
+			} as CreateAgentSessionResult;
 		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session,
-			extensionsResult: {} as unknown as LoadExtensionsResult,
-			setToolUIContext: () => {},
-			eventBus: new EventBus(),
-		} as CreateAgentSessionResult);
 		const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 		const teardown = new AbortController();
 		// Synchronous: the parent awaits the run directly.
@@ -547,20 +550,23 @@ describe("handleRpcCancelSubagent", () => {
 			subscribeRunState: () => () => {},
 			addDisposer: () => {},
 		} as unknown as AgentSession;
-		AgentRegistry.global().register({
-			id,
-			displayName: id,
-			kind: "sub",
-			session,
-			sessionFile: path.join(artifactsDir, `${id}.jsonl`),
-			status: "running",
+		// Session creation registers the id, as the SDK does: the run reserved it first.
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				session,
+				sessionFile: path.join(artifactsDir, `${id}.jsonl`),
+				status: "running",
+			});
+			return {
+				session,
+				extensionsResult: {} as unknown as LoadExtensionsResult,
+				setToolUIContext: () => {},
+				eventBus: new EventBus(),
+			} as CreateAgentSessionResult;
 		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session,
-			extensionsResult: {} as unknown as LoadExtensionsResult,
-			setToolUIContext: () => {},
-			eventBus: new EventBus(),
-		} as CreateAgentSessionResult);
 		registry.setSubscriptionLevel("progress");
 		const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 		const teardown = new AbortController();

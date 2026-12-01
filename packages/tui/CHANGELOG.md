@@ -47,6 +47,7 @@
 - Fixed long Markdown files and skills being slow to appear in read previews: a collapsed preview now renders only the start of the document, so its footer gives the rows it hides as a minimum (`… 45+ more lines`) ([#13840](https://github.com/can1357/oh-my-pi/pull/13840) by [@sjawhar](https://github.com/sjawhar)).
 - The composer's own exit (Ctrl+C twice, Ctrl+D on an empty draft, before a host installs its handlers) and the debug socket's `quit` op run postmortem's cleanup before the process exits, still past the extension-load guard; they skipped it, or did not wait for it, before.
 - `computeNonMessageTokens()` and `computeNonMessageBreakdown()` count a tool taken off the roster that the source's agent still declares, so the status line and the compaction figures built on them no longer count too low on a model that keeps its tool declaration
+- Fixed the TUI keeping every finished subagent's yields and task results in memory for the whole session: a finished run's Agent Hub row keeps its progress without them, including the live nested task snapshot that a run stopped inside a nested `task` call keeps when its cleanup ran past the abort grace period, and without the second copy of its assignment that its task already holds
 
 ## [18.18.6] - 2026-11-09
 

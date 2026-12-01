@@ -25,7 +25,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger, postmortem, prompt } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
-import { AgentLifecycleManager } from "../registry/agent-lifecycle";
+import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "../registry/agent-lifecycle";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { ToolSession } from "../tools";
 import { generateCommitMessage } from "../utils/commit-message-generator";
@@ -85,14 +85,15 @@ export function renderIsolationSummary(context: IsolationSummaryContext): string
 	return `\n\n${prompt.render(isolationSummaryTemplate, { ...context })}`;
 }
 
-/** Record artifact locations for `agent://` and mark the result as an isolated run. */
+/**
+ * Record artifact locations for `agent://` and mark the result as an isolated run. A result with none records
+ * nothing: a launch refused for an id another agent holds wrote none, and the record under the id is that agent's.
+ */
 function rememberAgentArtifacts(result: SingleResult): SingleResult {
-	AgentRegistry.global().setHistory(result.id, {
-		outputPath: result.outputPath,
-		patchPath: result.patchPath,
-		branchName: result.branchName,
-		nestedPatchPaths: result.nestedPatchPaths,
-	});
+	const { outputPath, patchPath, branchName, nestedPatchPaths } = result;
+	if ([outputPath, patchPath, branchName, nestedPatchPaths].some(location => location !== undefined)) {
+		AgentRegistry.global().setHistory(result.id, { outputPath, patchPath, branchName, nestedPatchPaths });
+	}
 	return { ...result, isolated: true };
 }
 
@@ -484,7 +485,9 @@ function renderIsolationError(context: IsolationErrorContext): string {
  *
  * Failure paths preserve the underlying `SingleResult` whenever possible so
  * the caller can still surface the subagent's output; only isolation setup
- * itself routes through {@link IsolatedRunOptions.buildFailureResult}.
+ * itself routes through {@link IsolatedRunOptions.buildFailureResult}, and so
+ * does a launch for an id another agent holds, refused before its workspace
+ * opens so the holder's workspace, patches, branch and record stay as they were.
  *
  * Kept-alive runs retain the isolation handle through idle/parked lifecycle
  * transitions, then capture final changes and clean up on release. A release
@@ -524,6 +527,12 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let runEndCleanup: Promise<void> | undefined;
 	/** The run's IRC wake hold, released only once the run-end capture is done. */
 	let releaseIrcWakes: (() => void) | undefined;
+	/** The launch reservation of the id this launch holds, from the registry on main. */
+	let reservation: string | undefined;
+	const refusal = (): SingleResult => ({
+		...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)),
+		isolated: true,
+	});
 	const releaseBase = (): Promise<void> => {
 		baseReleasePromise ??= opts.baseOptions.onRelease?.() ?? Promise.resolve();
 		return baseReleasePromise;
@@ -618,6 +627,15 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		},
 	);
 	try {
+		// The workspace slot is keyed by the id, and an agent holding the id owns the
+		// checkout there: the id must be free before the workspace opens. The launch
+		// reserves the id in main's registry, in one step with checking that no other
+		// launch on any thread holds it, then asks whether the id is free while it
+		// holds that reservation.
+		const registry = AgentRegistry.global();
+		reservation = registry.reserveLaunch(opts.agentId);
+		if (reservation === undefined) return refusal();
+		if (!(await freeAgentIdForSpawn(registry, opts.agentId))) return refusal();
 		workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
 		const isolationDir = workspace.dir;
 		const runChanges = await trackChanges(workspace, opts.context.repoRoot);
@@ -625,6 +643,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		const result = await runSubprocess({
 			...opts.baseOptions,
 			worktree: isolationDir,
+			launchReservation: reservation,
 			preloadedExtensionPaths: undefined,
 			preloadedPreparedExtensions: undefined,
 			preloadedCustomToolPaths: undefined,
@@ -775,73 +794,95 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	} catch (err) {
 		return rememberAgentArtifacts(opts.buildFailureResult(err));
 	} finally {
-		// The run-end capture is done with the worktree. A release asked for
-		// before now captures and cleans up from here, and owns the cleanup; the
-		// caller gets the result once that is over, unless the release waits for
-		// a deferred cleanup this run's end went on without (a failed run's):
-		// it then goes on as late cleanup, as the cleanup below does, and the
-		// caller's deferred cleanup (the removal of the artifacts directory the
-		// release writes to) waits for it. The caller keeps the last completion
-		// it is handed, and this one ends only after the earlier one, which the
-		// release waits for first.
-		const keptAlive = opts.baseOptions.keepAlive !== false;
-		const lifecycle = AgentLifecycleManager.global();
-		const released = isolationRelease.end();
-		if (released && deferredCleanup && !deferredCleanupAwaited) {
-			trackLateCleanup(released, { agentId: opts.agentId, resource: "isolation" });
-			opts.baseOptions.onCleanupDeferred?.(released.catch(() => undefined));
-		} else if (released) {
-			await released.catch(error => {
-				logger.warn("Isolated task release failed", {
-					agentId: opts.agentId,
-					error: error instanceof Error ? error.message : String(error),
+		/** The workspace cleanup this `finally` hands on to go on after the result. */
+		let handedOn: Promise<unknown> | undefined;
+		try {
+			// The run-end capture is done with the worktree. A release asked for
+			// before now captures and cleans up from here, and owns the cleanup; the
+			// caller gets the result once that is over, unless the release waits for
+			// a deferred cleanup this run's end went on without (a failed run's):
+			// it then goes on as late cleanup, as the cleanup below does, and the
+			// caller's deferred cleanup (the removal of the artifacts directory the
+			// release writes to) waits for it. The caller keeps the last completion
+			// it is handed, and this one ends only after the earlier one, which the
+			// release waits for first.
+			const keptAlive = opts.baseOptions.keepAlive !== false;
+			const lifecycle = AgentLifecycleManager.global();
+			const released = isolationRelease.end();
+			if (released && deferredCleanup && !deferredCleanupAwaited) {
+				trackLateCleanup(released, { agentId: opts.agentId, resource: "isolation" });
+				handedOn = released;
+				opts.baseOptions.onCleanupDeferred?.(released.catch(() => undefined));
+			} else if (released) {
+				await released.catch(error => {
+					logger.warn("Isolated task release failed", {
+						agentId: opts.agentId,
+						error: error instanceof Error ? error.message : String(error),
+					});
 				});
-			});
-		} else if (!workspace || retainWorkspace || (keptAlive && lifecycle.has(opts.agentId))) {
-			// Nothing is left to clean up here, or an adoption holds the agent:
-			// its release captures and cleans up. Read before `isReleasing` (on a
-			// worker each read is a synchronous round trip to the main thread,
-			// which goes on meanwhile): a release that dropped the adoption
-			// before this read marked the agent releasing in the same
-			// synchronous step, and cannot end before the second read, since it
-			// awaits the hook, which on a worker needs this thread. A release
-			// that starts between the reads finds no adoption, calls no hook and
-			// leaves the cleanup to this run's end.
-		} else if (keptAlive && lifecycle.isReleasing(opts.agentId)) {
-			// A release of the agent is in flight, and nothing called the hook
-			// yet. One that took the agent's adoption calls it once it has
-			// disposed the agent's session, and captures and cleans up then,
-			// after the cleanup this run deferred; one that took none calls no
-			// hook. On a worker, the `adopt` such a release refuses calls the
-			// hook from the main thread asynchronously; when this run's job
-			// manager lives on the main thread, that call reaches this thread
-			// before this `finally`, since the owner-job reap after the run's
-			// finalize is then a round trip on the same ordered link (the
-			// takeover below relies on that too). Once no release is left (on a
-			// worker, a hook call made before then reaches this thread first),
-			// the completion is the release the hook started, or, when nothing
-			// called the hook, the cleanup this run's end takes over then. It
-			// goes on after the result, and the caller's deferred cleanup (the
-			// removal of the artifacts directory the release writes to) waits
-			// for it; this completion ends after the earlier one, which the
-			// release or that cleanup waits for first.
-			const completion = lifecycle
-				.whenReleased(opts.agentId)
-				.then(() => isolationRelease.settled ?? takeCleanupOver());
-			trackLateCleanup(completion, { agentId: opts.agentId, resource: "isolation" });
-			opts.baseOptions.onCleanupDeferred?.(completion.catch(() => undefined));
-		} else {
-			// No release was asked for or is in flight, and no adoption holds
-			// the agent: this run's end takes the cleanup over, which a release
-			// called later only waits for.
-			const cleanup = takeCleanupOver();
-			if (deferredCleanup) trackLateCleanup(cleanup, { agentId: opts.agentId, resource: "isolation" });
-			else await cleanup;
+			} else if (!workspace || retainWorkspace || (keptAlive && lifecycle.has(opts.agentId))) {
+				// Nothing is left to clean up here, or an adoption holds the agent:
+				// its release captures and cleans up. Read before `isReleasing` (on a
+				// worker each read is a synchronous round trip to the main thread,
+				// which goes on meanwhile): a release that dropped the adoption
+				// before this read marked the agent releasing in the same
+				// synchronous step, and cannot end before the second read, since it
+				// awaits the hook, which on a worker needs this thread. A release
+				// that starts between the reads finds no adoption, calls no hook and
+				// leaves the cleanup to this run's end.
+			} else if (keptAlive && lifecycle.isReleasing(opts.agentId)) {
+				// A release of the agent is in flight, and nothing called the hook
+				// yet. One that took the agent's adoption calls it once it has
+				// disposed the agent's session, and captures and cleans up then,
+				// after the cleanup this run deferred; one that took none calls no
+				// hook. On a worker, the `adopt` such a release refuses calls the
+				// hook from the main thread asynchronously; when this run's job
+				// manager lives on the main thread, that call reaches this thread
+				// before this `finally`, since the owner-job reap after the run's
+				// finalize is then a round trip on the same ordered link (the
+				// takeover below relies on that too). Once no release is left (on a
+				// worker, a hook call made before then reaches this thread first),
+				// the completion is the release the hook started, or, when nothing
+				// called the hook, the cleanup this run's end takes over then. It
+				// goes on after the result, and the caller's deferred cleanup (the
+				// removal of the artifacts directory the release writes to) waits
+				// for it; this completion ends after the earlier one, which the
+				// release or that cleanup waits for first.
+				const completion = lifecycle
+					.whenReleased(opts.agentId)
+					.then(() => isolationRelease.settled ?? takeCleanupOver());
+				trackLateCleanup(completion, { agentId: opts.agentId, resource: "isolation" });
+				handedOn = completion;
+				opts.baseOptions.onCleanupDeferred?.(completion.catch(() => undefined));
+			} else {
+				// No release was asked for or is in flight, and no adoption holds
+				// the agent: this run's end takes the cleanup over, which a release
+				// called later only waits for.
+				const cleanup = takeCleanupOver();
+				if (deferredCleanup) {
+					trackLateCleanup(cleanup, { agentId: opts.agentId, resource: "isolation" });
+					handedOn = cleanup;
+				} else {
+					await cleanup;
+				}
+			}
+			// The run's end is done with the worktree: a held peer message may now wake a turn in it.
+			if (releaseIrcWakes && opts.baseOptions.deferIrcWakeRelease)
+				opts.baseOptions.deferIrcWakeRelease(releaseIrcWakes);
+			else releaseIrcWakes?.();
+		} finally {
+			// The id is this launch's until the workspace cleanup this `finally` hands on, and the cleanup the run
+			// deferred, have settled, whether they succeed or fail: until then a second launch of the id would open
+			// its workspace where that cleanup still deletes.
+			const held = reservation;
+			if (held !== undefined) {
+				const registry = AgentRegistry.global();
+				const release = () => registry.releaseLaunch(opts.agentId, held);
+				const pending = [handedOn, deferredCleanup].filter(cleanup => cleanup !== undefined);
+				if (pending.length > 0) void Promise.allSettled(pending).then(release);
+				else release();
+			}
 		}
-		// The run's end is done with the worktree: a held peer message may now wake a turn in it.
-		if (releaseIrcWakes && opts.baseOptions.deferIrcWakeRelease)
-			opts.baseOptions.deferIrcWakeRelease(releaseIrcWakes);
-		else releaseIrcWakes?.();
 	}
 }
 

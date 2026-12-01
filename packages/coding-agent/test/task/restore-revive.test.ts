@@ -184,6 +184,7 @@ async function restoreInterruptedChild(
 			getLeafId: () => null,
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
+			getSessionId: () => "root-session",
 		},
 		asyncJobManager: manager,
 		settings,

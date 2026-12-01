@@ -383,8 +383,11 @@ export async function until(
  * connection of `client` and hands the store that connection with its
  * `unsafe` wrapped by `wrap`, as the wrapper wraps a transaction's, so a
  * wrapper keeps what it records or injects on PostgreSQL, where the store
- * sends every statement on a reserved connection. `wrap` runs once per
- * reserved connection. Empty when `client` has no `reserve`.
+ * sends every statement on a reserved connection, and on MySQL, where a
+ * chunked read's snapshot transaction runs on one (see
+ * `SqlSessionStorageClient.reserve`). `wrap` runs once per reserved
+ * connection. Empty when `client` has no `reserve`; on MySQL the store then
+ * runs that transaction through the wrapper's `transaction()`.
  */
 export function reserveWrapped(
 	client: SqlSessionStorageClient,

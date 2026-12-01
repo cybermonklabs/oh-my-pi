@@ -66,6 +66,8 @@ import { createSessionDefaults } from "../helpers/session-defaults";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 
 const tempDirs: TempDir[] = [];
+/** Session id of the live root session the revives join. */
+const ROOT_SESSION_ID = "root-session";
 
 /** Matches `DEFAULT_SPAWN_AGENT` — the agent an unqualified `task` spawn resolves to. */
 const TASK_AGENT: AgentDefinition = {
@@ -86,7 +88,7 @@ function fakeMcpManager(getTools: () => Array<{ name: string; label: string }>):
 	return {
 		getTools,
 		addToolsChangedListener: () => () => {},
-		openToolScope: () => {},
+		openToolScope: () => true,
 		closeToolScope: () => [],
 		grantToolScope: () => {},
 	} as unknown as MCPManager;
@@ -259,6 +261,7 @@ function createFactory(cwd: string, eventBus?: EventBus, owner: ReviveOwnerOptio
 		sessionManager: {
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
+			getSessionId: () => ROOT_SESSION_ID,
 		},
 		get sessionFile() {
 			return path.join(cwd, "parent.jsonl");
@@ -1362,7 +1365,11 @@ describe("persisted subagent revival", () => {
 			const ref = { ...createRef(sessionFile), parentId: parent };
 			const factory = createPersistedSubagentReviverFactory({
 				session: {
-					sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+					sessionManager: {
+						getCwd: () => cwd,
+						getArtifactManager: () => undefined,
+						getSessionId: () => "root-session",
+					},
 					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 					getSessionAgents: () => [],
 					model: rootModel,

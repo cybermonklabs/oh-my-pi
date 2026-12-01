@@ -5238,7 +5238,16 @@ export class SessionTools {
 		resetCapabilities();
 		if (!this.#skillsReloadable) return;
 		const { discovered, skillsSettings } = await this.#discoverSkills();
-		this.#skills = discovered.skills;
+		// Discovery builds new skill objects on every pass. Keep the list when they equal its skills, in order:
+		// subagents spawned from it share the one frozen copy `spawnedSubagentSkills` keeps for this list, and a new
+		// list would give each later spawn, and each parked child it leaves, a copy of its own.
+		const skills = discovered.skills;
+		if (
+			skills.length !== this.#skills.length ||
+			!skills.every((skill, index) => Bun.deepEquals(skill, this.#skills[index], true))
+		) {
+			this.#skills = skills;
+		}
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
 		if (this.#host.agentKind() === "main") {
