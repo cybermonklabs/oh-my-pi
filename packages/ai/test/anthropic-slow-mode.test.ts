@@ -404,6 +404,100 @@ describe("Anthropic provider slow mode", () => {
 		expect(scripted.usageLimitHeaders).toEqual([null, "slow"]);
 	});
 
+	it("hands a slot_busy 429 to a caller that budgets its rate-limit waits once the hook has seen it, and still waits out a 529", async () => {
+		// `handRateLimitsToCaller` is what a session with retry.rateLimitMaxTotalDelayMs
+		// sets: the session waits out and counts each 429, so the slow lane's capacity
+		// wait must not sleep on one and resend first. An overload is no 429.
+		const capacityWait = (failure: AnthropicSlowModeFailure): AnthropicSlowModeRetry | undefined =>
+			failure.signal?.status === "slot_busy" || failure.overloaded
+				? { delayMs: 12_345, capacityWait: true }
+				: undefined;
+		const waits: number[] = [];
+		const providerRetryWait = async (delayMs: number) => {
+			waits.push(delayMs);
+		};
+
+		const busy = scriptedFetch([
+			() =>
+				errorResponse(429, "rate_limit_error", {
+					"anthropic-ratelimit-unified-slow-status": "slot_busy",
+					"anthropic-ratelimit-unified-slow-retry-after": "20",
+				}),
+			() => successResponse({ "anthropic-ratelimit-unified-slow-status": "active" }),
+		]);
+		const busyHooks = recordingHooks(() => true, capacityWait);
+		const handedOn = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "sk-ant-oat-test",
+			fetch: busy.fetch,
+			anthropicSlowMode: busyHooks,
+			handRateLimitsToCaller: true,
+			providerRetryWait,
+		}).result();
+
+		expect(handedOn.stopReason).toBe("error");
+		expect(handedOn.errorStatus).toBe(429);
+		expect(busy.usageLimitHeaders).toEqual(["slow"]);
+		expect(waits).toEqual([]);
+		expect(busyHooks.failures).toHaveLength(1);
+		expect(busyHooks.failures[0]).toMatchObject({ httpStatus: 429, signal: { status: "slot_busy" } });
+
+		const overload = scriptedFetch([
+			() =>
+				streamedErrorResponse(
+					"overloaded_error",
+					{
+						"anthropic-ratelimit-unified-slow-status": "active",
+						"anthropic-ratelimit-unified-slow-retry-after": "20",
+					},
+					[SUCCESS_EVENTS[0]],
+				),
+			() => successResponse({ "anthropic-ratelimit-unified-slow-status": "active" }),
+		]);
+		const overloaded = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "sk-ant-oat-test",
+			fetch: overload.fetch,
+			anthropicSlowMode: recordingHooks(() => true, capacityWait),
+			handRateLimitsToCaller: true,
+			providerRetryWait,
+		}).result();
+
+		expect(overloaded.stopReason).toBe("stop");
+		expect(overload.usageLimitHeaders).toEqual(["slow", "slow"]);
+		expect(waits).toEqual([12_345]);
+	});
+
+	it("still resends at once onto the slow lane after a session-limit offer for a caller that budgets its rate-limit waits", async () => {
+		// Entering the slow lane is a switch that waits for nothing, so the caller's
+		// budget has no wait to count: the transport keeps it.
+		let accepted = false;
+		const scripted = scriptedFetch([
+			() =>
+				errorResponse(429, "rate_limit_error", {
+					"anthropic-ratelimit-unified-slow-offer": "treatment",
+					"anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3_600),
+					"anthropic-ratelimit-unified-representative-claim": "five_hour",
+				}),
+			() => successResponse({ "anthropic-ratelimit-unified-slow-status": "active" }),
+		]);
+		const hooks = recordingHooks(
+			() => accepted,
+			failure => {
+				if (failure.sentSlow || failure.signal?.offer !== "treatment") return undefined;
+				accepted = true;
+				return { delayMs: 0, capacityWait: false };
+			},
+		);
+		const result = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "sk-ant-oat-test",
+			fetch: scripted.fetch,
+			anthropicSlowMode: hooks,
+			handRateLimitsToCaller: true,
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(scripted.usageLimitHeaders).toEqual([null, "slow"]);
+	});
+
 	it("surfaces the provider error when the hook declines", async () => {
 		const scripted = scriptedFetch([
 			() =>

@@ -1827,6 +1827,68 @@ describe("anthropic stream envelope handling", () => {
 		}
 	});
 
+	it("hands an HTTP 429 response on after one request when the caller budgets its rate-limit waits, and still retries an overload", async () => {
+		// `handRateLimitsToCaller` is what a session with retry.rateLimitMaxTotalDelayMs
+		// sets: the session waits out and counts each 429, so the provider must not
+		// sleep on one and send the request again first.
+		const httpRateLimit = async (): Promise<Response> => {
+			throw await AIError.AnthropicApiError.fromResponse(
+				new Response(
+					JSON.stringify({
+						type: "error",
+						error: { type: "rate_limit_error", message: "rate_limit_error: priority shed; retry after 2 s" },
+					}),
+					{
+						status: 429,
+						headers: { "content-type": "application/json", "retry-after": "2", "request-id": "req_http_429" },
+					},
+				),
+			);
+		};
+		let created = 0;
+		vi.spyOn(AnthropicMessages.prototype, "create").mockImplementation(() => {
+			created += 1;
+			return (
+				created === 1 ? { asResponse: httpRateLimit } : createRawSseRequest(createTextSuccessSseFrames("resent"))
+			) as never;
+		});
+		const providerRetryWait = vi.fn(async () => {});
+
+		const handedOn = await streamAnthropic(model, context, {
+			apiKey: "sk-ant-test",
+			providerRetryWait,
+			handRateLimitsToCaller: true,
+		}).result();
+
+		expect(created).toBe(1);
+		expect(providerRetryWait).not.toHaveBeenCalled();
+		expect(handedOn.stopReason).toBe("error");
+		expect(handedOn.errorStatus).toBe(429);
+		vi.restoreAllMocks();
+
+		let attempts = 0;
+		vi.spyOn(AnthropicMessages.prototype, "create").mockImplementation(() => {
+			attempts += 1;
+			return (
+				attempts === 1
+					? createRawSseRequest([
+							sseFrame("error", { type: "error", error: { type: "overloaded_error", message: "Overloaded" } }),
+						])
+					: createRawSseRequest(createTextSuccessSseFrames("after the retry"))
+			) as never;
+		});
+
+		const overloaded = await streamAnthropic(model, context, {
+			apiKey: "sk-ant-test",
+			providerRetryWait: async () => {},
+			handRateLimitsToCaller: true,
+		}).result();
+
+		expect(attempts).toBe(2);
+		expect(overloaded.stopReason).toBe("stop");
+		vi.restoreAllMocks();
+	});
+
 	it("keeps a deterministic in-band rejection terminal inside an open message", async () => {
 		// The envelope being open says the wire was cut, not that the provider
 		// accepted the request. With nothing streamed yet the provider retry gate is

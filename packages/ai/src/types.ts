@@ -673,6 +673,16 @@ export interface StreamOptions {
 	 */
 	maxRetryDelayMs?: number;
 	/**
+	 * Return each HTTP 429 rate limit to the caller instead of waiting it out: a transport that
+	 * honors this never sleeps on a 429 and sends the request again itself. For a caller that
+	 * budgets its own rate-limit waits (`retry.rateLimitMaxTotalDelayMs`), so each wait is one
+	 * it counts. Other retryable failures keep the transport's retry, and so does Anthropic slow
+	 * mode's switch onto its low-priority lane, which resends at once with no wait. The
+	 * `anthropic-messages`, `openai-completions` and `openai-responses` transports honor it.
+	 * Default: `false`.
+	 */
+	handRateLimitsToCaller?: boolean;
+	/**
 	 * Optional metadata to include in API requests.
 	 * Providers extract the fields they understand and ignore the rest.
 	 * For example, Anthropic uses `user_id` for abuse tracking and rate limiting.

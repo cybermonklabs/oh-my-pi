@@ -3768,7 +3768,15 @@ const streamAnthropicOnce = (
 							waitedMs: slowWaitSinceMs === undefined ? 0 : Date.now() - slowWaitSinceMs,
 							attempts: slowWaitAttempts,
 						});
-						if (slowRetry) {
+						// A caller that budgets its rate-limit waits (`handRateLimitsToCaller`) waits
+						// out each 429 itself, so a wait on one is handed over, after the hook has
+						// updated the lane; the switch onto the slow lane, which resends at once, is kept.
+						const handOver =
+							slowRetry !== undefined &&
+							options?.handRateLimitsToCaller === true &&
+							httpStatus === 429 &&
+							(slowRetry.capacityWait || slowRetry.delayMs > 0);
+						if (slowRetry && !handOver) {
 							if (slowRetry.capacityWait) {
 								slowWaitSinceMs ??= Date.now();
 								slowWaitAttempts++;
@@ -3836,6 +3844,8 @@ const streamAnthropicOnce = (
 							(streamFailure instanceof AnthropicStreamRefusalError && streamFailure.status !== 429)) &&
 						!streamedReplayUnsafeContent &&
 						!(streamFailure instanceof AnthropicStreamRefusalError && streamFailure.status === 429) &&
+						// A caller that budgets its rate-limit waits sends each 429 again itself.
+						!(options?.handRateLimitsToCaller === true && AIError.status(streamFailure) === 429) &&
 						AIError.isProviderRetryableError(streamFailure);
 					if (
 						activeAbortTracker.wasCallerAbort() ||

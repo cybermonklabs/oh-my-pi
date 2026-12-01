@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `retry.rateLimitMaxTotalDelayMs` (off by default) to cap the total time a turn waits after HTTP 429s, across all models in its fallback chain. A wait that would exceed the cap is not shortened: the turn tries the next eligible model or returns the provider error. With the cap enabled, Anthropic Messages and OpenAI Chat Completions/Responses report rate limits to the session, and a rejected request's cache warmer does not resend the prompt.
 - `omp usage --json` now gives each account's `identityKey` (masked by `--redact`) ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
 - Sessions can now be stored in PostgreSQL, MySQL, or SQLite instead of JSONL files: set `session.storage: sql` and point `session.sql.dsnFile` at a file holding the connection string (or set `OMP_SESSION_STORAGE=sql` and `OMP_SESSION_SQL_DSN_FILE`); `--resume`, `--continue`, the session picker, and listing follow the same store, and joining a collab session needs file storage. ([#13416](https://github.com/can1357/oh-my-pi/pull/13416) by [@sjawhar](https://github.com/sjawhar))
 - Session storages can implement an optional `readChunks(path, fromByte?)` that streams a transcript's bytes, and an `IndexedSessionStorage` backend (`SessionStorageBackend`, which SDK stores may implement) optional `readChunks` and `writeFullStream` methods, so long sessions resume and rewrite without holding the whole transcript in memory

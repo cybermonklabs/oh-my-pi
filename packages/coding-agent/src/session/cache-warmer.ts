@@ -549,7 +549,7 @@ export class CacheWarmer {
 	 * decision rather than a guess about the credential. A failed response, or
 	 * one that neither read nor wrote the cache, never publishes its entry.
 	 */
-	onResponse(message: AssistantMessage): void {
+	onResponse(message: AssistantMessage, stopOnRateLimit = false): void {
 		const observed = observedPromptCacheTier(message.usage);
 		const pending = this.#pendingEntry;
 		if (pending && answers(message, pending.model)) {
@@ -561,8 +561,13 @@ export class CacheWarmer {
 			}
 		}
 		const run = this.#run;
-		if (!run || run.timer === undefined) return;
-		if (!answers(message, run.model)) return;
+		if (!run || !answers(message, run.model)) return;
+		if (stopOnRateLimit && message.stopReason === "error" && message.errorStatus === 429) {
+			// Do not replay this prompt independently of the turn's retry wait.
+			this.#stop("provider rate limited");
+			return;
+		}
+		if (run.timer === undefined) return;
 		if (observed === undefined || observed === run.tier) return;
 		const delayMs = this.#delayFor(run.model, observed);
 		if (delayMs === undefined) {

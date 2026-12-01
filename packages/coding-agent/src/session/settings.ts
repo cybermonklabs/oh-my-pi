@@ -835,6 +835,19 @@ export const cfgRetryRateLimitFallbackMaxContextTokens = register({
 	},
 });
 
+export const cfgRetryRateLimitMaxTotalDelayMs = register({
+	id: "retry.rateLimitMaxTotalDelayMs",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Rate Limit Wait Budget",
+		description:
+			"Most a turn waits, in ms, on rate limits in all, across the models retry.fallbackChains moves it to. A stated wait is never cut short: when the next one does not fit in what is left, the rate-limited model gets no request before it ends, the chain is walked (each model once), and the turn ends with the provider's error when no model can take it. The Anthropic Messages and OpenAI Chat Completions/Responses transports then hand each 429 to the turn; a wait another transport makes inside one request is not counted. 0 (the default) sets no budget.",
+	},
+});
+
 export const cfgRetryUsageAwareFallback = register({
 	id: "retry.usageAwareFallback",
 	type: "boolean",
@@ -966,6 +979,7 @@ export const cfgRetry = combine({
 	fallbackOn: cfgRetryFallbackOn,
 	rateLimitWalksChain: cfgRetryRateLimitWalksChain,
 	rateLimitFallbackMaxContextTokens: cfgRetryRateLimitFallbackMaxContextTokens,
+	rateLimitMaxTotalDelayMs: cfgRetryRateLimitMaxTotalDelayMs,
 	usageAwareFallback: cfgRetryUsageAwareFallback,
 	usageReservePct: cfgRetryUsageReservePct,
 	usageReservePolicy: cfgRetryUsageReservePolicy,

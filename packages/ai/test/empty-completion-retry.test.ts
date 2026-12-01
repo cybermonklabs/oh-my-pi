@@ -372,6 +372,40 @@ describe("withReplaySafeStreamRetry", () => {
 		expect(result.content).toEqual([{ type: "text", text: "hello" }]);
 	});
 
+	it("hands a 429 to a caller that budgets its rate-limit waits, and retries it otherwise", async () => {
+		for (const [handRateLimitsToCaller, expectedAttempts] of [
+			[true, 1],
+			[false, 2],
+		] as const) {
+			let attempts = 0;
+			const stream = withReplaySafeStreamRetry(
+				{},
+				CTX,
+				{ providerRetryWait: async () => {}, handRateLimitsToCaller },
+				() => {
+					attempts++;
+					if (attempts > 1) return contentAttempt();
+					const message = assistant();
+					message.stopReason = "error";
+					message.errorStatus = 429;
+					message.errorMessage =
+						'429 {"error":{"message":"Rate limit reached for requests per minute","type":"rate_limit_error"}}';
+					return streamFromEvents([
+						{ type: "start", partial: message },
+						{ type: "error", reason: "error", error: message },
+					]);
+				},
+				{ retryProviderErrors: true, maxProviderErrorRetries: 1 },
+			);
+
+			await drain(stream);
+			const result = await stream.result();
+
+			expect(attempts).toBe(expectedAttempts);
+			expect(result.stopReason).toBe(handRateLimitsToCaller ? "error" : "stop");
+		}
+	});
+
 	it("does not retry a transient provider error after output commits", async () => {
 		let attempts = 0;
 		const message = assistant(["partial"]);

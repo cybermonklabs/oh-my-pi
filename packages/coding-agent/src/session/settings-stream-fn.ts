@@ -37,6 +37,7 @@ import {
 	cfgProvidersStreamFirstEventTimeoutSeconds,
 	cfgProvidersStreamIdleTimeoutSeconds,
 	cfgRetryMaxDelayMs,
+	cfgRetryRateLimitMaxTotalDelayMs,
 	cfgTextVerbosity,
 	validateProviderMaxInFlightRequests,
 } from "./settings";
@@ -223,6 +224,11 @@ export function createSettingsAwareStreamFn(
 			streamFirstEventTimeoutMs: streamOptions?.streamFirstEventTimeoutMs ?? streamFirstEventTimeoutMs,
 			streamIdleTimeoutMs: streamOptions?.streamIdleTimeoutMs ?? streamIdleTimeoutMs,
 			maxRetryDelayMs: streamOptions?.maxRetryDelayMs ?? cfgRetryMaxDelayMs.get(settings),
+			// A turn that budgets its rate-limit waits (retry.rateLimitMaxTotalDelayMs)
+			// waits out each 429 itself, so the transport hands every one over.
+			handRateLimitsToCaller:
+				streamOptions?.handRateLimitsToCaller ??
+				(cfgRetryRateLimitMaxTotalDelayMs.get(settings) > 0 ? true : undefined),
 			maxInFlightRequests,
 			loopGuard: {
 				enabled: cfgModelLoopGuardEnabled.get(settings),

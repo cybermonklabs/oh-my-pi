@@ -73,6 +73,8 @@ export interface OpenAIStreamRequestInit {
 	maxAttempts?: number;
 	/** Optional caller-specific gate composed with shared transport retry exclusions. */
 	shouldRetryResponse?: (response: Response, bodyText: string) => boolean | Promise<boolean>;
+	/** Return an HTTP 429 at once instead of waiting it out (`StreamOptions.handRateLimitsToCaller`). */
+	handRateLimitsToCaller?: boolean;
 	/**
 	 * Raw wire-frame observer (`onSseEvent` debug pipeline). Leave it unset
 	 * when no diagnostic listener exists: any observer turns on per-line raw
@@ -115,6 +117,7 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			// (issue #8854).
 			shouldRetryResponse: async (response, bodyText) =>
 				getShouldRetryFromHeaders(response.headers) !== false &&
+				!(init.handRateLimitsToCaller === true && response.status === 429) &&
 				!isConcurrencyAdmissionRejection(response, bodyText) &&
 				(init.shouldRetryResponse === undefined || (await init.shouldRetryResponse(response, bodyText))),
 			// Bun's native fetch enforces a hard ~300s pre-response timeout (issue #2422).

@@ -1068,6 +1068,7 @@ const streamOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: requestParams,
 						signal: guardedRequestSignal,
+						handRateLimitsToCaller: options?.handRateLimitsToCaller,
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",
@@ -1475,6 +1476,7 @@ const streamOpenAIResponsesOnce = (
 						!requestSignal.aborted &&
 						!abortTracker.wasCallerAbort() &&
 						transientStreamRetryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
+						!(options?.handRateLimitsToCaller === true && AIError.status(streamFailure) === 429) &&
 						isRetryableOpenAIResponsesStreamFailure(streamFailure);
 					if (!canRetry) {
 						forwardAttemptEvents();

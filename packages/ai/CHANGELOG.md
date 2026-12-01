@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added the `handRateLimitsToCaller` stream option: the `anthropic-messages`, `openai-completions` and `openai-responses` transports then return each HTTP 429 to the caller instead of waiting it out and resending the request, while other retryable failures keep their retry, and so does Anthropic slow mode's switch onto its low-priority lane, which resends at once with no wait
 - Added **Anthropic Console** to `/login`: sign in with a Claude Console account to use Claude models billed to your Console organization, without creating an API key. Console logins sit alongside Claude Pro/Max logins for the same organization.
 - `UserMessage` has an optional `tag`, a caller correlation id that stays with the message and is never sent to providers ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar))
 - Added `isCreditBalanceTooLow` and `calculateCreditBalanceBackoffMs` for Anthropic's empty-prepaid-balance rejection, and `parseHttpErrorBody` and `httpErrorReason` for reading a provider's `<status> <JSON body>` error ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))

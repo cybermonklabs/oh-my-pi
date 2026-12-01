@@ -207,6 +207,21 @@ describe("createSettingsAwareStreamFn", () => {
 		expect(calls[1]?.options?.maxRetryDelayMs).toBe(5_000);
 	});
 
+	it("hands rate limits to the session only when retry.rateLimitMaxTotalDelayMs is set", () => {
+		const { fn: base, calls } = captureBase();
+		createSettingsAwareStreamFn(Settings.isolated({}), base)(stubModel, stubContext, undefined);
+		const budgeted = createSettingsAwareStreamFn(
+			Settings.isolated({ "retry.rateLimitMaxTotalDelayMs": 310_000 }),
+			base,
+		);
+		budgeted(stubModel, stubContext, undefined);
+		budgeted(stubModel, stubContext, { handRateLimitsToCaller: false });
+
+		expect(calls[0]?.options?.handRateLimitsToCaller).toBeUndefined();
+		expect(calls[1]?.options?.handRateLimitsToCaller).toBe(true);
+		expect(calls[2]?.options?.handRateLimitsToCaller).toBe(false);
+	});
+
 	it("treats the default openrouterVariant as absent so the base call carries no variant", () => {
 		const settings = Settings.isolated({ "providers.openrouterVariant": "default" });
 		const { fn: base, calls } = captureBase();

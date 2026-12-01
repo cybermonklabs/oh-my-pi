@@ -679,6 +679,20 @@ export class TurnRecovery {
 	#walkExcludedProvider: string | undefined;
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
+	/**
+	 * Milliseconds this retry saga has slept, or is sleeping, on rate limits (an HTTP 429 that is
+	 * not a usage limit), counted against `retry.rateLimitMaxTotalDelayMs` when that is set. A
+	 * model or credential switch keeps it; the next saga starts it at 0.
+	 */
+	#rateLimitWaitSpentMs = 0;
+	/**
+	 * `provider/id` of each model whose next rate-limit wait did not fit in what was left of
+	 * `retry.rateLimitMaxTotalDelayMs` in this saga. Every later fallback search in the saga
+	 * (`#rateLimitWaitWalkedOff`) passes over them, so chains that name each other end once each
+	 * of their models has been tried, whether or not its cooldown is over. The next saga starts it
+	 * empty.
+	 */
+	readonly #rateLimitWaitWalkedModels = new Set<string>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
 	#retryPromise: Promise<void> | undefined;
 	#retryResolve: (() => void) | undefined;
@@ -1286,6 +1300,15 @@ export class TurnRecovery {
 		if (this.#refusedModels.has(`${model.provider}/${model.id}`)) return true;
 		if (this.#refusedIdentities.size === 0) return false;
 		return productIdentityKeys(model).some(key => this.#refusedIdentities.has(key));
+	}
+
+	/**
+	 * Whether the rate-limit wait budget moved the running retry saga off `model`
+	 * (`#rateLimitWaitWalkedModels`). Outside a saga (`#retryAttempt` is 0) the set is the last
+	 * saga's, so it moves nothing.
+	 */
+	#rateLimitWaitWalkedOff(model: Model): boolean {
+		return this.#retryAttempt > 0 && this.#rateLimitWaitWalkedModels.has(`${model.provider}/${model.id}`);
 	}
 
 	/** Records `model`, the model a classifier refusal came from, by every key `#refusedInTurn` reads. */
@@ -2742,11 +2765,12 @@ export class TurnRecovery {
 	 * not in cooldown by its own string or by that model
 	 * (`isRetryFallbackEntrySuppressed`, so another spelling of a model in
 	 * cooldown, such as an alias `pi/<role>`, is passed over), resolves to no
-	 * model that refused in the turn (`#refusedInTurn`) and to no model of
-	 * `excludeProvider`, fits the effort ceiling and the context without
-	 * `excludedMessage`, reads no usage `passOverUsage` passes over, and gives a
-	 * key, with that key and the model the entry resolves to. A key read that
-	 * throws passes over the entry.
+	 * model that refused in the turn (`#refusedInTurn`), to no model the
+	 * rate-limit wait budget moved the saga off (`#rateLimitWaitWalkedOff`) and
+	 * to no model of `excludeProvider`, fits the effort ceiling and the context
+	 * without `excludedMessage`, reads no usage `passOverUsage` passes over, and
+	 * gives a key, with that key and the model the entry resolves to. A key read
+	 * that throws passes over the entry.
 	 * Undefined when no entry passes, or once `stale()` is true.
 	 */
 	async #searchKeyedRetryFallback(
@@ -2764,6 +2788,7 @@ export class TurnRecovery {
 			if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
 			if (this.isRetryFallbackEntrySuppressed(candidate, candidateModel)) continue;
 			if (this.#refusedInTurn(candidateModel)) continue;
+			if (this.#rateLimitWaitWalkedOff(candidateModel)) continue;
 			if (excludeProvider === candidateModel.provider) continue;
 			if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;
 			// Skip a candidate whose window cannot hold the live context so we
@@ -3059,6 +3084,7 @@ export class TurnRecovery {
 				// refusal walk: each hop is a model the walk has already been refused
 				// on, and the budget no longer stops it.
 				if (this.#refusedInTurn(candidate)) continue;
+				if (this.#rateLimitWaitWalkedOff(candidate)) continue;
 				if (this.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and
@@ -3209,10 +3235,11 @@ export class TurnRecovery {
 	 * (`isUsageSpent`): one at the reserve or with unknown usage is taken, and
 	 * the check before its model call then applies `retry.usageReservePolicy`
 	 * to it, as after any switch. It passes over every model that refused in
-	 * the turn (`#refusedInTurn`), as every fallback search does. And unlike
-	 * that check, which picks nothing for a depleted model under
-	 * `retry.usageReservePolicy: "fail-closed"` (it throws), the walk switches to
-	 * what the search finds under every reserve policy.
+	 * the turn (`#refusedInTurn`) and every model the rate-limit wait budget
+	 * moved the saga off (`#rateLimitWaitWalkedOff`), as every fallback search
+	 * does. And unlike that check, which picks nothing for a depleted model
+	 * under `retry.usageReservePolicy: "fail-closed"` (it throws), the walk
+	 * switches to what the search finds under every reserve policy.
 	 * It also keeps two rules of the walk after a long usage limit, which that
 	 * check does not have: it passes over every model of the walk's excluded
 	 * provider (`excludeProvider`), and it wraps around each chain it reads to
@@ -3582,7 +3609,11 @@ export class TurnRecovery {
 		const classifierRefusal = this.isClassifierRefusal(message);
 
 		const generation = this.#host.promptGeneration();
-		if (this.#retryAttempt === 0) this.#genericAbortStreak = 0;
+		if (this.#retryAttempt === 0) {
+			this.#genericAbortStreak = 0;
+			this.#rateLimitWaitSpentMs = 0;
+			this.#rateLimitWaitWalkedModels.clear();
+		}
 		this.#retryAttempt++;
 		if (this.#retryAttempt === 1) this.#usageLimitFailedCredentialIds.clear();
 		this.#genericAbortStreak =
@@ -3644,8 +3675,9 @@ export class TurnRecovery {
 		// on this model, while a step down the chain sends the whole context to a
 		// model whose prompt cache holds none of it, and the step back sends it
 		// again. So the chain consult below waits on this model until its attempts
-		// are spent or the stated wait is past retry.maxDelayMs, and never walks
-		// for a context larger than retry.rateLimitFallbackMaxContextTokens.
+		// are spent or the stated wait is past retry.maxDelayMs (or past what is left
+		// of retry.rateLimitMaxTotalDelayMs), and never walks for a context larger
+		// than retry.rateLimitFallbackMaxContextTokens.
 		const rateLimited = this.#isRateLimit(message, id);
 		// retry.rateLimitWalksChain opts out of that wait: a rate limit is a cap the
 		// next attempt on this model re-hits, so it walks the chain at once and
@@ -3655,6 +3687,14 @@ export class TurnRecovery {
 		const sourceRateLimited =
 			retrySettings.rateLimitWalksChain &&
 			(message.errorStatus === 429 || rateLimitReason === "RATE_LIMIT_EXCEEDED");
+		// retry.rateLimitMaxTotalDelayMs bounds the sum of this saga's rate-limit waits, on
+		// whichever model the chain has moved it to. A wait that does not fit in what is left
+		// is never cut short: the same route gets no request, and the turn walks the chain or
+		// ends (see the fail-fast cap below).
+		const rateLimitWaitBudgetMs = rateLimited ? retrySettings.rateLimitMaxTotalDelayMs : 0;
+		const rateLimitWaitLeftMs = Math.max(0, rateLimitWaitBudgetMs - this.#rateLimitWaitSpentMs);
+		const exceedsRateLimitWaitBudget = (waitMs: number): boolean =>
+			rateLimitWaitBudgetMs > 0 && waitMs > rateLimitWaitLeftMs;
 		const staleOpenAIResponsesReplayError = AIError.is(id, AIError.Flag.StaleResponsesItem);
 		const accountPolicyDenial = AIError.is(id, AIError.Flag.AccountPolicy);
 		let recordedUsageLimitOutcome = await this.#usageLimitOutcomes.get(message);
@@ -3978,22 +4018,27 @@ export class TurnRecovery {
 			// succeed. Each term is a branch below that, with no switch, ends the turn
 			// instead: a spent budget, a refusal or account-policy denial, a
 			// hard-error or Fast-degrade consult the classifier would not retry, a
-			// wait past the fail-fast cap.
+			// wait past the fail-fast cap or past what is left of the rate-limit
+			// wait budget.
+			const sameModelWaitMs = Math.max(
+				usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
+					? parsedRetryAfterMs
+					: delayMs,
+				// The credit wait below never drops under its floor, so a cap
+				// below it ends the turn: defer no fallback for that retry.
+				creditBalanceRejection ? AIError.CREDIT_BALANCE_BACKOFF_MS : 0,
+			);
+			const rateLimitWaitDoesNotFit = exceedsRateLimitWaitBudget(sameModelWaitMs);
+			if (rateLimitWaitDoesNotFit && currentModel) {
+				this.#rateLimitWaitWalkedModels.add(`${currentModel.provider}/${currentModel.id}`);
+			}
 			const sameModelRetryAvailable =
 				!retryBudgetExhausted &&
 				!classifierRefusal &&
 				!accountPolicyDenial &&
 				!((options?.fireworksFastFallback || options?.hardErrorFallback) && !this.isRetryableError(message)) &&
-				!exceedsDelayCap(
-					Math.max(
-						usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
-							? parsedRetryAfterMs
-							: delayMs,
-						// The credit wait below never drops under its floor, so a cap
-						// below it ends the turn: defer no fallback for that retry.
-						creditBalanceRejection ? AIError.CREDIT_BALANCE_BACKOFF_MS : 0,
-					),
-				);
+				!exceedsDelayCap(sameModelWaitMs) &&
+				!rateLimitWaitDoesNotFit;
 			// Deferring a chain candidate only pays when another attempt on this
 			// model can succeed: not when `sameModelRetryAvailable` says the turn
 			// ends instead, and not under `retry.rateLimitWalksChain` for a rate
@@ -4162,8 +4207,10 @@ export class TurnRecovery {
 			return false;
 		}
 
-		// The fail-fast cap (`exceedsDelayCap`, defined above the chain consult).
-		if (exceedsDelayCap(delayMs) && !switchedCredential && !switchedModel) {
+		// The fail-fast cap (`exceedsDelayCap`, defined above the chain consult),
+		// and the rate-limit wait budget (`exceedsRateLimitWaitBudget`).
+		const waitPastCap = exceedsDelayCap(delayMs);
+		if ((waitPastCap || exceedsRateLimitWaitBudget(delayMs)) && !switchedCredential && !switchedModel) {
 			const attempt = this.#retryAttempt;
 			this.#retryAttempt = 0;
 			await this.#closeRetrySaga(
@@ -4174,7 +4221,9 @@ export class TurnRecovery {
 					// money — so the message the user acts on is the provider's own.
 					finalError: billingCap
 						? errorMessage
-						: `Provider requested ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms). Original error: ${errorMessage}`,
+						: waitPastCap
+							? `Provider requested ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms). Original error: ${errorMessage}`
+							: `Provider requested ${Math.ceil(delayMs)}ms wait, exceeds the ${rateLimitWaitLeftMs}ms left of retry.rateLimitMaxTotalDelayMs (${rateLimitWaitBudgetMs}ms) for this turn, and no fallback model could take it. Original error: ${errorMessage}`,
 					kind: retryFailureKind(id),
 					resetAtMs: providerStatedResetAtMs(parsedRetryAtMs, recordedUsageLimitOutcome),
 				},
@@ -4182,6 +4231,7 @@ export class TurnRecovery {
 			);
 			return false;
 		}
+		if (rateLimitWaitBudgetMs > 0 && !switchedCredential && !switchedModel) this.#rateLimitWaitSpentMs += delayMs;
 
 		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });
 		if (preserveFailedTurn) this.#keepTurn(message);
