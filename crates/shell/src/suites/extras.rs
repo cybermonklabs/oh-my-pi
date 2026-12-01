@@ -1039,3 +1039,43 @@ async fn watchexec_filter_programs_decide_which_events_run_the_command() {
 		assert!(line.ends_with(&format!(":{}", keep.display())), "{}", ran.stdout);
 	}
 }
+
+/// WIP evidence only: what pi (this tree) and GNU coreutils answer.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evidence_pi_and_gnu_answers() {
+	use std::os::unix::process::CommandExt as _;
+	let dir = cannot_run_dir();
+	for name in ["env", "timeout", "nohup"] {
+		let out = std::process::Command::new(format!("/usr/bin/{name}")).arg("--version").output();
+		let line = out.map(|o| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_owned());
+		eprintln!("EVIDENCE /usr/bin/{name} --version: {line:?}");
+	}
+	for locale in ["C", "C.UTF-8"] {
+		for wrapper in ["env", "timeout 5", "nohup"] {
+			for (program, _, _) in CANNOT_RUN {
+				let vars = [("LC_ALL", locale), ("P", program)];
+				let ran = run(&mut session_in(dir.path(), &vars), &format!("{wrapper} \"$P\"")).await;
+				let words: Vec<&str> = wrapper.split(' ').collect();
+				let gnu = std::process::Command::new(format!("/usr/bin/{}", words[0]))
+					.arg0(words[0])
+					.args(&words[1..])
+					.arg(program)
+					.current_dir(dir.path())
+					.env("LC_ALL", locale)
+					.stdin(std::process::Stdio::null())
+					.output()
+					.unwrap();
+				eprintln!(
+					"EVIDENCE LC_ALL={locale} {wrapper} {program}: pi {} {:?} | gnu {} {:?}",
+					ran.status,
+					ran.stderr,
+					gnu.status.code().unwrap_or(-1),
+					String::from_utf8_lossy(&gnu.stderr)
+				);
+			}
+		}
+	}
+	let ran = run(&mut session_in(dir.path(), &[]), "set -x; timeout 5 /bin/echo hi; nohup /bin/echo hi").await;
+	eprintln!("EVIDENCE set -x: pi {:?}", ran.stderr);
+}
