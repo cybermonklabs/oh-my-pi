@@ -271,23 +271,20 @@ async fn opens_beneath_a_root_follow_no_symlink() {
 	}
 }
 
-/// The component walk below a root opens each directory on the way only if
-/// the open reaches the directory its parent holds: `sub`, replaced by
-/// another real directory renamed into its place between the checked open's
-/// first look and the open itself, is refused (`ELOOP`), so the file of the
-/// listed name below the directory renamed in is not opened. The second look
-/// finds the renamed directory at the name, but on the first look's
-/// filesystem, as no mount was crossed.
-///
-/// This is how gVisor's `O_DIRECTORY | O_NOFOLLOW` before
-/// gvisor/gvisor#14786, which opened the target of a symlink to a directory,
-/// is covered on a kernel that refuses the link: either way the open reaches
-/// another inode than the first look saw. gVisor has no `openat2`, so every
-/// open below a root takes this walk there.
+/// The component walk below a root opens a directory that another real
+/// directory replaced, renamed into its place just before the checked open,
+/// also when the open follows symlinks as gVisor's did before
+/// gvisor/gvisor#14786: the renamed directory stands at the name, so the look
+/// after the open finds the descriptor's directory there, and nothing opens
+/// through a symlink. The file of the listed name is read from the directory
+/// renamed in. Whoever can rename a directory into the tree can put it there
+/// before the walk, and `openat2` with `RESOLVE_NO_SYMLINKS` opens it too.
+/// gVisor has no `openat2`, so every open below a root takes this walk there.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
-async fn the_walk_below_a_root_refuses_a_directory_replaced_after_its_check() {
+async fn the_walk_below_a_root_opens_a_directory_renamed_into_place() {
 	let tree = SwapTree::new("fs-checked-beneath", 0, Outside::SameName);
+	seam::bend(&tree.sub_name, seam::Bend::Follow);
 	tree.replace_dir_before_checked_open(&tree.sub_name);
 	let mut s = Fs::native().session();
 	let root = s.open_dir(&tree.root).await.unwrap();
@@ -297,19 +294,11 @@ async fn the_walk_below_a_root_refuses_a_directory_replaced_after_its_check() {
 	let rel = format!("{}/{}", tree.sub_name, tree.decoy_name);
 	let mut scratch = native::Scratch::default();
 	let opened = native::open_beneath_walking(&mut scratch, handle, rel.as_bytes(), false);
-	assert_eq!(
-		tree.swapped(),
-		Some(seam::Open::Checked),
-		"the swap ran between the check and the open"
-	);
-	match opened {
-		Ok(fd) => {
-			let mut text = String::new();
-			std::io::Read::read_to_string(&mut std::fs::File::from(fd), &mut text).unwrap();
-			panic!("opened the file below the directory renamed into place: {text:?}");
-		},
-		Err(err) => assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err:?}"),
-	}
+	assert_eq!(tree.swapped(), Some(seam::Open::Checked), "the swap ran before the checked open");
+	let fd = opened.expect("the file below the directory renamed into place opens");
+	let mut text = String::new();
+	std::io::Read::read_to_string(&mut std::fs::File::from(fd), &mut text).unwrap();
+	assert_eq!(text, "needle outside\n", "not read from the directory renamed into place");
 }
 
 /// A fresh directory holding `<name>/inside.txt` for the checked-open rows,
@@ -336,12 +325,10 @@ async fn open_checked(s: &mut Session, root: &Path, name: &str) -> io::Result<Di
 }
 
 /// The checked open refuses a symlink to a directory on another filesystem
-/// swapped in between its first look and the open, also when the open
-/// follows it, as gVisor's did before gvisor/gvisor#14786: the descriptor is
-/// then on another `st_dev` than the first look, as after an automount, but
-/// the second look sees the symlink. The other filesystem is `/dev/shm`, a
-/// tmpfs; where it is the temporary directory's own, the test prints
-/// UNKNOWN.
+/// swapped in just before the open, also when the open follows it, as
+/// gVisor's did before gvisor/gvisor#14786: the look after the open sees the
+/// symlink at the name. The other filesystem is `/dev/shm`, a tmpfs; where it
+/// is the temporary directory's own, the test prints UNKNOWN.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_checked_open_refuses_a_followed_symlink_to_another_filesystem() {
@@ -379,24 +366,85 @@ async fn the_checked_open_refuses_a_followed_symlink_to_another_filesystem() {
 	}
 }
 
-/// The checked open accepts a descriptor on another `st_dev` than its first
-/// look when the second look finds that very directory at the name, which is
-/// what an automount point shows: the first look stays on the point, and the
-/// open mounts it. No mount is made here: the first look is bent to report
-/// another `st_dev`, so the kernel's own open and second look meet the rule,
-/// but not that an automount gives those looks.
+/// The checked open refuses a symlink at the name, there before the walk, to
+/// a directory of the same filesystem outside the root, when the open follows
+/// it, as gVisor's did before gvisor/gvisor#14786: the look after the open
+/// sees the link (`ELOOP`; Linux's own refusal of the link is `ENOTDIR`).
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
-async fn the_checked_open_accepts_the_directory_a_crossed_mount_leaves_at_the_name() {
-	let (tmp, name) = checked_tree("checked-crossed");
-	seam::bend(&name, seam::Bend::FirstLookElsewhere);
+async fn the_checked_open_refuses_a_followed_symlink() {
+	let (tmp, name) = checked_tree("checked-link");
+	let elsewhere = TempDir::new("checked-link-target");
+	elsewhere.write("secret.txt", b"secret");
+	let sub = tmp.0.join(&name);
+	std::fs::remove_dir_all(&sub).unwrap();
+	std::os::unix::fs::symlink(&elsewhere.0, &sub).unwrap();
+	seam::bend(&name, seam::Bend::Follow);
 	let mut s = Fs::native().session();
-	let dir = open_checked(&mut s, &tmp.0, &name)
-		.await
-		.expect("the directory at the name is opened");
-	assert!(!seam::bent(name.as_bytes(), seam::Bend::FirstLookElsewhere), "no checked open");
-	let listed = names(s.list(&dir, Detail::Minimal, 0).await.unwrap());
-	assert_eq!(listed, [("inside.txt".to_owned(), FileType::File)]);
+	let opened = open_checked(&mut s, &tmp.0, &name).await;
+	match opened {
+		Ok(dir) => {
+			let listed = names(s.list(&dir, Detail::Minimal, 0).await.unwrap());
+			panic!("opened the link's target: {listed:?}");
+		},
+		Err(err) => assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err:?}"),
+	}
+}
+
+/// The checked open refuses a symlink to a directory that took the inode
+/// number of the directory it replaced, also when the open follows it, as
+/// gVisor's did before gvisor/gvisor#14786. Just before the open, `sub` is
+/// removed, directories are made outside the root until one takes `sub`'s
+/// number, and `sub` is linked to that one: the descriptor then names `sub`'s
+/// old `st_dev` and `st_ino`, but the look after the open sees the link at the
+/// name. Where no new directory takes the number (tmpfs never reuses one), the
+/// test prints UNKNOWN: the link is refused all the same, but no number was
+/// reused.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_checked_open_refuses_a_link_to_a_directory_that_took_the_old_inode_number() {
+	use std::{os::unix::fs::MetadataExt, sync::Arc};
+	/// Directories made outside the root in search of the freed number.
+	const TRIES: usize = 256;
+	let (tmp, name) = checked_tree("checked-reused");
+	let outside = TempDir::new("checked-reused-outside");
+	let sub = tmp.0.join(&name);
+	let old = std::fs::metadata(&sub).unwrap().ino();
+	let took = Arc::new(parking_lot::Mutex::new(None));
+	let (slot, made) = (Arc::clone(&took), outside.0.clone());
+	seam::bend(&name, seam::Bend::Follow);
+	seam::before_checked_open(&name, move |_| {
+		std::fs::remove_dir_all(&sub).unwrap();
+		let mut reused = None;
+		for i in 0..TRIES {
+			let dir = made.join(format!("d{i}"));
+			std::fs::create_dir(&dir).unwrap();
+			if std::fs::metadata(&dir).unwrap().ino() == old {
+				reused = Some(dir);
+				break;
+			}
+		}
+		let target = reused.clone().unwrap_or_else(|| made.join("d0"));
+		std::fs::write(target.join("secret.txt"), "secret").unwrap();
+		std::os::unix::fs::symlink(&target, &sub).unwrap();
+		*slot.lock() = Some(reused.is_some());
+	});
+	let mut s = Fs::native().session();
+	let opened = open_checked(&mut s, &tmp.0, &name).await;
+	let reused = (*took.lock()).expect("the swap did not run");
+	if !reused {
+		eprintln!(
+			"UNKNOWN: none of {TRIES} new directories took the inode number {old}; the link was \
+			 refused with no number reused"
+		);
+	}
+	match opened {
+		Ok(dir) => {
+			let listed = names(s.list(&dir, Detail::Minimal, 0).await.unwrap());
+			panic!("opened the link's target, which took the number {old}: {listed:?}");
+		},
+		Err(err) => assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err:?}"),
+	}
 }
 
 /// A tmpfs mounted on a directory, detached on drop.
@@ -425,14 +473,14 @@ impl Drop for Mounted {
 	}
 }
 
-/// The checked open accepts the directory of a mount made between its first
-/// look and the open, when an automount is made: the open enters the mount,
-/// and the second look reaches the mounted directory, on another `st_dev`
-/// than the first look. It mounts a tmpfs, which needs root or a user and
+/// The checked open accepts the root of a mount made at the name just before
+/// the open, as an automount that the open mounts gives: the open enters the
+/// mount, and the look after it finds the mount's root, the descriptor's
+/// directory, at the name. It mounts a tmpfs, which needs root or a user and
 /// mount namespace (`unshare -rm`); without either it prints UNKNOWN.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
-async fn the_checked_open_accepts_a_directory_mounted_between_its_looks() {
+async fn the_checked_open_accepts_a_directory_mounted_before_the_open() {
 	let (tmp, name) = checked_tree("checked-mounted");
 	let probe = tmp.0.join("probe");
 	std::fs::create_dir(&probe).unwrap();
