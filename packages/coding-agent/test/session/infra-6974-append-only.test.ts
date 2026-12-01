@@ -297,12 +297,14 @@ function inventory(name: string, scenario: (target: Target, dir: TempDir) => Row
 				}
 				if (row.restarts) {
 					if (!sessionFile || !firstSession) throw new Error("Expected a persisted session to restart");
-					let lastSession = firstSession;
-					for (const step of row.restarts) {
+					for (const [index, step] of row.restarts.entries()) {
+						const last = index === row.restarts.length - 1;
 						await step.before?.(sessionFile, setClock);
 						if ("child" in step) {
 							const run = await restartInChild(dir, target, sessionFile, capture.requests.length, step.child);
 							capture.requests.push(...run.requests.map(body => ({ body, logical: body, compact: false })));
+							// Child rows read the transcript from disk; the first fixture supplies their snapshot identity.
+							if (last) await verify(firstSession);
 							continue;
 						}
 						const options = typeof step.options === "function" ? await step.options() : step.options;
@@ -312,15 +314,14 @@ function inventory(name: string, scenario: (target: Target, dir: TempDir) => Row
 							target,
 							{ ...options, sessionManager: manager },
 							async fixture => {
-								lastSession = fixture;
 								await step.drive(fixture);
 								await manager.flush();
+								if (last) await verify(fixture);
 							},
 							setClock,
 							row.bindPrompt,
 						);
 					}
-					await verify(lastSession);
 				}
 			} finally {
 				if (row.secret) {
@@ -915,6 +916,7 @@ inventory("model-switch retry.fallbackChains", target => {
 	const alternate = target.model === GPT61 ? GPT62 : GPT61;
 	return {
 		count: 4,
+		customPrefix: true,
 		options: {
 			settings: Settings.isolated({
 				...defaultSettings,
@@ -929,8 +931,8 @@ inventory("model-switch retry.fallbackChains", target => {
 		reply(_request, turn) {
 			return turn === 2
 				? Response.json(
-						{ error: { code: "insufficient_quota", message: "You exceeded your current quota" } },
-						{ status: 429 },
+						{ error: { code: "overloaded_error", message: "Service unavailable: overloaded" } },
+						{ status: 503, headers: { "x-should-retry": "false" } },
 					)
 				: undefined;
 		},
@@ -948,6 +950,7 @@ inventory("model-switch retry.fallbackChains", target => {
 				requests.map(request => request.body.model),
 				"retry did not hop and return to the primary model",
 			).toEqual([target.model, target.model, alternate, target.model]);
+			expectSequence(logical(requests));
 		},
 	};
 });

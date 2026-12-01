@@ -2021,6 +2021,44 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.1-sol 1`] = `
 ]
 `;
 
+exports[`model-switch retry.fallbackChains / gpt-6.2-sol gateway 1`] = `
+[
+  {
+    "bytes": 15147,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "78dd474a5925bb6820d110602ff954f96ac79b5e07bfd6306f2196bcf12081ae",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`model-switch retry.fallbackChains / gpt-6.2-sol api.openai.com 1`] = `
+[
+  {
+    "bytes": 15273,
+    "input": [
+      "developer",
+      "developer",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "883a08dca52c3d01717d13b6f321a5724c2048cc2171beacf1b65396d93b2b9e",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
 exports[`model-switch retry.fallbackChains / claude-opus-5-5 1`] = `
 [
   {
@@ -2108,20 +2146,7 @@ exports[`model-switch retry.fallbackChains / gpt-6.1-sol 1`] = `
     ],
   },
   {
-    "bytes": 15109,
-    "input": [
-      "user",
-      "message/assistant",
-      "user",
-    ],
-    "sha256": "423efa6ff45543ab35813c7da9463016dcd747aae2372636f2605e0627f1b9ab",
-    "tools": [
-      "read",
-      "bash",
-    ],
-  },
-  {
-    "bytes": 15286,
+    "bytes": 15324,
     "input": [
       "user",
       "message/assistant",
@@ -2129,7 +2154,7 @@ exports[`model-switch retry.fallbackChains / gpt-6.1-sol 1`] = `
       "message/assistant",
       "user",
     ],
-    "sha256": "31189afe642bc765dc6c5c2e0cd176a05f1b444e827e48d5d84467fe06092de4",
+    "sha256": "55739b4bbf398a61572dd2cca1d714c5863fd58cf570a57f16719b04c456eb8f",
     "tools": [
       "read",
       "bash",
