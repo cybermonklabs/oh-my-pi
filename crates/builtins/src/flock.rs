@@ -1156,6 +1156,7 @@ mod tests {
 		fds: Vec<(i32, Fd)>,
 		cancel: Option<CancellationToken>,
 	) -> Outcome {
+		start_forker();
 		let output = tempfile::tempfile().expect("stdout file");
 		let error = tempfile::tempfile().expect("stderr file");
 		let env: HashMap<String, String> = std::env::vars().collect();
@@ -1213,11 +1214,68 @@ mod tests {
 			Ok(free) => {
 				if free {
 					sys::try_lock(file, Operation::Unlock, Api::Flock).expect("unlock");
+				} else {
+					diag_release_timing(file);
 				}
 				free
 			},
 			Err(error) => panic!("probe: {error}"),
 		}
+	}
+
+	/// DIAG: how long a busy lock takes to become free, and `/proc/locks`'s
+	/// lines for the file at the first busy probe.
+	fn diag_release_timing(file: &File) {
+		use std::os::unix::fs::MetadataExt as _;
+		let ino = file.metadata().expect("metadata").ino();
+		let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+		let locks: Vec<String> =
+			locks.lines().filter(|l| l.contains(&format!(":{ino} "))).map(str::to_owned).collect();
+		let started = Instant::now();
+		let freed = loop {
+			if sys::try_lock(file, Operation::Exclusive, Api::Flock).expect("probe") {
+				sys::try_lock(file, Operation::Unlock, Api::Flock).expect("unlock");
+				break Some(started.elapsed());
+			}
+			if started.elapsed() > Duration::from_secs(2) {
+				break None;
+			}
+			std::thread::sleep(Duration::from_micros(200));
+		};
+		eprintln!("DIAG busy ino {ino}: /proc/locks {locks:?}; free after {freed:?}");
+	}
+
+	/// DIAG seam: with `FLOCK_FORKER_MS=<n>`, a thread of this process forks a
+	/// child every millisecond that holds a copy of every descriptor for `n`
+	/// ms and exits without exec, as a spawn holds them until its exec.
+	fn start_forker() {
+		static STARTED: std::sync::Once = std::sync::Once::new();
+		let Some(ms) = std::env::var("FLOCK_FORKER_MS").ok().and_then(|v| v.parse::<u32>().ok()) else {
+			return;
+		};
+		STARTED.call_once(|| {
+			std::thread::spawn(move || {
+				let mut pending: Vec<libc::pid_t> = Vec::new();
+				loop {
+					// SAFETY: the child calls only async-signal-safe functions, then _exit.
+					let pid = unsafe { libc::fork() };
+					if pid == 0 {
+						unsafe {
+							libc::usleep(ms * 1000);
+							libc::_exit(0);
+						}
+					}
+					if pid > 0 {
+						pending.push(pid);
+					}
+					std::thread::sleep(Duration::from_millis(1));
+					// Reap this thread's own children that ended, and no one else's.
+					pending.retain(|&child| unsafe {
+						libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) == 0
+					});
+				}
+			});
+		});
 	}
 
 	fn hold(file: &File, operation: Operation) {
