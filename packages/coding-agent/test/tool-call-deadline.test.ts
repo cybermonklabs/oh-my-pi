@@ -270,7 +270,7 @@ describe("tool_call deadlineMs", () => {
 		};
 		using fixture = await runnerWith([pi => pi.on("tool_call", async () => ({ deadlineMs: 60 }))]);
 		const wrapper = new ExtensionToolWrapper(tool, fixture.runner);
-		const context = { addAdditionalContext: (value: unknown) => notes.push(value) } as AgentToolContext;
+		const context = { addAdditionalContext: (value: unknown) => notes.push(value) } as unknown as AgentToolContext;
 
 		await expect(
 			wrapper.execute("call-direct", {}, undefined, partial => updates.push(textOf(partial)), context),
