@@ -20,14 +20,30 @@ use crate::bash::{Platform, Signal};
 /// one process's read refused, simulated.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn fail_reads(fails: Vec<(Option<i32>, i32)>) -> impl Drop {
-	struct Restore;
-	impl Drop for Restore {
-		fn drop(&mut self) {
-			sys::FAIL_READS.with_borrow_mut(Vec::clear);
-		}
-	}
 	sys::FAIL_READS.set(fails);
 	Restore
+}
+
+/// Makes this thread see `pid` as another user's process under `hidepid`
+/// until the guard is dropped: its read fails with `ENOENT` and
+/// `kill(pid, 0)` with `EPERM`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn hide(pid: i32) -> impl Drop {
+	sys::FAIL_READS.set(vec![(Some(pid), libc::ENOENT)]);
+	sys::HIDDEN.set(Some(pid));
+	Restore
+}
+
+/// Ends [`fail_reads`] and [`hide`].
+#[cfg(all(test, target_os = "linux"))]
+struct Restore;
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for Restore {
+	fn drop(&mut self) {
+		sys::FAIL_READS.with_borrow_mut(Vec::clear);
+		sys::HIDDEN.set(None);
+	}
 }
 
 /// One process of the table.
@@ -100,9 +116,29 @@ pub fn read(pid: i32) -> io::Result<Option<ProcInfo>> {
 pub(crate) fn out_of_reach(pid: i32, error: &io::Error) -> bool {
 	match error.raw_os_error() {
 		Some(libc::ESRCH) => true,
-		// SAFETY: signal 0 sends nothing; it only checks the pid.
-		Some(libc::ENOENT | libc::EACCES | libc::EPERM) => (unsafe { libc::kill(pid, 0) }) != 0,
+		Some(libc::ENOENT | libc::EACCES | libc::EPERM) => signal_probe(pid).is_some(),
 		_ => false,
+	}
+}
+
+/// Whether `pid` is a process the caller cannot read: its read fails, though
+/// `kill(pid, 0)` finds it (the call succeeds, or fails with `EPERM`).
+#[cfg(target_os = "linux")]
+pub(crate) fn hidden(pid: i32) -> bool {
+	sys::read(pid).is_err() && signal_probe(pid) != Some(libc::ESRCH)
+}
+
+/// The `errno` of `kill(pid, 0)`, `None` when it succeeds.
+fn signal_probe(pid: i32) -> Option<i32> {
+	#[cfg(all(test, target_os = "linux"))]
+	if sys::HIDDEN.get() == Some(pid) {
+		return Some(libc::EPERM);
+	}
+	// SAFETY: signal 0 sends nothing; it only checks the pid.
+	if unsafe { libc::kill(pid, 0) } == 0 {
+		None
+	} else {
+		io::Error::last_os_error().raw_os_error()
 	}
 }
 
@@ -334,6 +370,9 @@ mod sys {
 		/// process's read refused, without the kernel's help.
 		pub(crate) static FAIL_READS: std::cell::RefCell<Vec<(Option<i32>, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
+		/// A pid `kill(pid, 0)` on this thread finds with `EPERM` (another
+		/// user's process), without the kernel's help.
+		pub(crate) static HIDDEN: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 	}
 
 	/// `/proc/<pid>/stat`, parsed; `InvalidData` for a line that does not
