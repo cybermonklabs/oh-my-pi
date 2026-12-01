@@ -7295,6 +7295,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// The initial end has flushed and the stop hook already ran for it.
 				stopState.hiddenContinuationEnd = undefined;
 				this.#resetSessionStopContinuationState();
+				this.#clearPendingSessionStopContinuations();
 				this.#trackPostPromptTask(this.#settleAgentEnd(hiddenEnd.event, hiddenEnd.messages));
 				return;
 			}
