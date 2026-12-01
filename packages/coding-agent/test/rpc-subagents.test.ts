@@ -10,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry, readRpcSubagentTranscript } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import type { RpcSubagentFrame, RpcSubagentSubscriptionLevel } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type SubagentEventPayload,
 	type SubagentLifecyclePayload,
@@ -21,6 +22,7 @@ import {
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { startFakeRpcServer } from "./helpers/ucodingagen23";
+import { makeAssistantMessage } from "./session-manager/helpers";
 
 const SESSION_FILE = "/tmp/subagent.jsonl";
 const tempPaths: string[] = [];
@@ -244,6 +246,58 @@ describe("readRpcSubagentTranscript", () => {
 		expect(result.reset).toBe(false);
 	});
 
+	test("reads on from the cursor without a reset while the transcript only grows", async () => {
+		const dir = tempDir();
+		const sessionFile = path.join(dir, "session.jsonl");
+		const timestamp = "2026-06-09T00:00:00.000Z";
+		const header = `${JSON.stringify({ type: "session", id: "s1", timestamp, cwd: dir })}\n`;
+		const message = `${JSON.stringify({
+			type: "message",
+			id: "m1",
+			parentId: null,
+			timestamp,
+			message: { role: "user", content: [{ type: "text", text: "hello" }] },
+		})}\n`;
+		await Bun.write(sessionFile, `${header}${message.slice(0, 20)}`);
+		const first = await readRpcSubagentTranscript(sessionFile);
+		const cursor = Buffer.byteLength(header, "utf8");
+		expect(first.nextByte).toBe(cursor);
+
+		// A record still being written is left for a later read.
+		expect(await readRpcSubagentTranscript(sessionFile, cursor)).toMatchObject({
+			fromByte: cursor,
+			nextByte: cursor,
+			reset: false,
+			entries: [],
+		});
+
+		fs.appendFileSync(sessionFile, message.slice(20));
+		const next = await readRpcSubagentTranscript(sessionFile, cursor);
+		const size = Buffer.byteLength(header + message, "utf8");
+		expect(next).toMatchObject({ fromByte: cursor, nextByte: size, reset: false });
+		expect(next.entries.map(entry => entry.id)).toEqual(["m1"]);
+
+		// A cursor at the end of the file reads nothing new.
+		expect(await readRpcSubagentTranscript(sessionFile, size)).toMatchObject({
+			fromByte: size,
+			nextByte: size,
+			reset: false,
+			entries: [],
+		});
+	});
+
+	test("reads again from the start with a reset when the cursor is past the end", async () => {
+		const dir = tempDir();
+		const sessionFile = path.join(dir, "session.jsonl");
+		const header = `${JSON.stringify({ type: "session", id: "s1", timestamp: "2026-06-09T00:00:00.000Z", cwd: dir })}\n`;
+		await Bun.write(sessionFile, header);
+		const size = Buffer.byteLength(header, "utf8");
+
+		const result = await readRpcSubagentTranscript(sessionFile, size + 10);
+		expect(result).toMatchObject({ fromByte: 0, nextByte: size, reset: true });
+		expect(result.entries.map(entry => entry.id)).toEqual(["s1"]);
+	});
+
 	test("returns empty cursor result for missing transcript files", async () => {
 		const sessionFile = path.join(tempDir(), "missing.jsonl");
 		expect(await readRpcSubagentTranscript(sessionFile, 42)).toEqual({
@@ -254,6 +308,50 @@ describe("readRpcSubagentTranscript", () => {
 			entries: [],
 			messages: [],
 		});
+	});
+
+	test("drops no record when a prune rewrites the transcript under a cursor below its new size", async () => {
+		const dir = tempDir();
+		const manager = SessionManager.create(dir, path.join(dir, "sessions"));
+		const toolResult = (toolCallId: string, text: string) => ({
+			role: "toolResult" as const,
+			toolCallId,
+			toolName: "bash",
+			content: [{ type: "text" as const, text }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		try {
+			manager.appendMessage({ role: "user", content: "list the files", timestamp: Date.now() });
+			manager.appendMessage(makeAssistantMessage());
+			manager.appendMessage(toolResult("call-1", "a".repeat(4000)));
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted session file path");
+			const first = await readRpcSubagentTranscript(sessionFile);
+
+			manager.appendMessage({ role: "user", content: "and the logs", timestamp: Date.now() });
+			manager.appendMessage(makeAssistantMessage());
+			manager.appendMessage(toolResult("call-2", "b".repeat(6000)));
+			manager.appendMessage(makeAssistantMessage());
+			// Blank the first output in place and rewrite the file, as pruning old tool outputs does.
+			const output = manager
+				.getBranchView()
+				.find(entry => entry.type === "message" && entry.message.role === "toolResult");
+			if (output?.type !== "message" || output.message.role !== "toolResult") {
+				throw new Error("Expected a tool result entry");
+			}
+			output.message.content = [{ type: "text", text: "[Output truncated - 1000 tokens]" }];
+			output.message.prunedAt = Date.now();
+			await manager.rewriteEntries();
+			expect(fs.statSync(sessionFile).size).toBeGreaterThan(first.nextByte);
+
+			const next = await readRpcSubagentTranscript(sessionFile, first.nextByte);
+			const held = next.reset ? next.entries : [...first.entries, ...next.entries];
+			const whole = await readRpcSubagentTranscript(sessionFile);
+			expect(held.map(entry => entry.id)).toEqual(whole.entries.map(entry => entry.id));
+		} finally {
+			await manager.close();
+		}
 	});
 });
 

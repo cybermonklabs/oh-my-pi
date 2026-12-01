@@ -3660,7 +3660,7 @@
 				},
 				"reset": {
 					"type": "boolean",
-					"description": "`fromByte` exceeded the file size and reading restarted at zero."
+					"description": "`fromByte` exceeded the file size, or was above zero with no record ending right before it (the transcript was rewritten since the last read), so reading restarted at zero; drop what the earlier reads returned."
 				},
 				"entries": {
 					"type": "array",

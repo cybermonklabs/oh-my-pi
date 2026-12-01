@@ -3455,7 +3455,7 @@ type SubagentMessages struct {
 	FromByte    int64  `json:"fromByte"`
 	// Pass as the next `fromByte` to read incrementally.
 	NextByte int64 `json:"nextByte"`
-	// `fromByte` exceeded the file size and reading restarted at zero.
+	// `fromByte` exceeded the file size, or was above zero with no record ending right before it (the transcript was rewritten since the last read), so reading restarted at zero; drop what the earlier reads returned.
 	Reset    bool                         `json:"reset"`
 	Entries  []map[string]json.RawMessage `json:"entries"`
 	Messages []AgentMessage               `json:"messages"`

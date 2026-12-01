@@ -67,6 +67,14 @@ function addPruned(set: Set<string>, value: string, maxSize: number): void {
 	}
 }
 
+/**
+ * The complete entries of `sessionFile` from byte `fromByte`; a caller reads
+ * on from `nextByte`. A cursor past the end, or one no record ends right
+ * before (the transcript was rewritten since the caller's last read), reads
+ * the transcript again from its start and reports `reset`, so the caller drops
+ * what it read before. A rewrite that still ends a record right before the
+ * cursor goes unseen: the read then goes on from the cursor in the new body.
+ */
 export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 0): Promise<RpcSubagentMessagesResult> {
 	let startByte = Number.isFinite(fromByte) ? Math.max(0, Math.trunc(fromByte)) : 0;
 	const file = Bun.file(sessionFile);
@@ -84,13 +92,17 @@ export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 
 			messages: [],
 		};
 	}
-	let reset = false;
-	if (startByte > size) {
-		startByte = 0;
-		reset = true;
+	let reset = startByte > size;
+	let text = "";
+	if (!reset && startByte > 0) {
+		// From the byte before the cursor: the newline that ends the record the caller read last.
+		text = await file.slice(startByte - 1).text();
+		if (text.startsWith("\n")) text = text.slice(1);
+		else reset = true;
 	}
+	if (reset) startByte = 0;
+	if (startByte === 0 && size > 0) text = await file.text();
 
-	const text = startByte >= size ? "" : await file.slice(startByte).text();
 	const lastNewline = text.lastIndexOf("\n");
 	const completeText = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : "";
 	const entries = completeText.length > 0 ? parseSessionEntries(completeText) : [];

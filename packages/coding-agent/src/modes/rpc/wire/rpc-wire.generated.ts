@@ -809,7 +809,7 @@ export interface SubagentMessages {
 	fromByte: number;
 	/** Pass as the next `fromByte` to read incrementally. */
 	nextByte: number;
-	/** `fromByte` exceeded the file size and reading restarted at zero. */
+	/** `fromByte` exceeded the file size, or was above zero with no record ending right before it (the transcript was rewritten since the last read), so reading restarted at zero; drop what the earlier reads returned. */
 	reset: boolean;
 	entries: Record<string, unknown>[];
 	messages: AgentMessage[];

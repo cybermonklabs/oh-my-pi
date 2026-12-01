@@ -3583,7 +3583,7 @@ pub struct SubagentMessages {
 	/// Pass as the next `fromByte` to read incrementally.
 	#[serde(rename = "nextByte")]
 	pub next_byte: i64,
-	/// `fromByte` exceeded the file size and reading restarted at zero.
+	/// `fromByte` exceeded the file size, or was above zero with no record ending right before it (the transcript was rewritten since the last read), so reading restarted at zero; drop what the earlier reads returned.
 	pub reset: bool,
 	pub entries: Vec<Map<String, Value>>,
 	pub messages: Vec<AgentMessage>,
