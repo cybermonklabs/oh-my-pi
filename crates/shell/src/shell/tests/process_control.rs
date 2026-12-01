@@ -180,6 +180,17 @@ async fn pgrep_requires_an_externally_locked_pidfile() {
 		let _ = child.wait().await;
 		panic!("pidfile locker did not become ready");
 	}
+	// Evidence only (WIP branch, never shipped): F7C_HOLD holds the test here
+	// with its locker and sleeper running; F7C_DELAY_MS waits that long before
+	// the locked pgrep.
+	if std::env::var_os("F7C_HOLD").is_some() {
+		eprintln!("F7C_HOLD: holding, locker pid {:?}, sleeper pid {pid}", locker.id());
+		std::future::pending::<()>().await;
+	}
+	if let Some(ms) = std::env::var("F7C_DELAY_MS").ok().and_then(|ms| ms.parse::<u64>().ok()) {
+		eprintln!("F7C_DELAY_MS: waiting {ms} ms before the locked pgrep");
+		time::sleep(Duration::from_millis(ms)).await;
+	}
 
 	let command =
 		format!("pgrep -L -F {} -x {name}", quote_arg(pidfile.to_str().expect("utf8 pidfile")));
