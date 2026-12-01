@@ -107,9 +107,9 @@ const BUNDLED_PREFIX_BOUND = [
 ];
 
 const BASE_URLS = ["https://api.openai.com/v1", "http://model-gateway.model-gateway.svc.cluster.local:4000/v1"];
+const GPT62_IDS = ["gpt-6.2-sol", "gpt-6.2-astra"];
 const CASES = [
-	{ id: "gpt-6.2-sol", prefixBinding: true },
-	{ id: "gpt-6.2-astra", prefixBinding: true },
+	...GPT62_IDS.map(id => ({ id, prefixBinding: true })),
 	{ id: "gpt-6.3", prefixBinding: true },
 	{ id: "gpt-7", prefixBinding: true },
 	{ id: "gpt-10", prefixBinding: undefined },
@@ -126,14 +126,20 @@ describe("catalog prefix binding", () => {
 		expect(bound.sort()).toEqual(BUNDLED_PREFIX_BOUND);
 	});
 
+	const otherResponsesApis = ["openai-codex-responses", "azure-openai-responses"] as const;
+	const responsesCases = [
+		...CASES.map(row => ({ ...row, api: "openai-responses" as const })),
+		...otherResponsesApis.flatMap(api => GPT62_IDS.map(id => ({ id, api, prefixBinding: true }))),
+	];
 	for (const baseUrl of BASE_URLS) {
-		for (const { id, prefixBinding } of CASES) {
-			test(`(b) ${id} at ${baseUrl} resolves prefixBinding=${prefixBinding}`, () => {
+		for (const { id, prefixBinding, api } of responsesCases) {
+			const address = api === "openai-responses" ? baseUrl : `${baseUrl} on ${api}`;
+			test(`(b) ${id} at ${address} resolves prefixBinding=${prefixBinding}`, () => {
 				const { thinking } = resolveModelPolicy({
 					id,
 					name: id,
 					provider: "openai",
-					api: "openai-responses",
+					api,
 					baseUrl,
 					reasoning: true,
 					input: ["text"],
@@ -150,7 +156,7 @@ describe("catalog prefix binding", () => {
 				let byte = 0;
 				while (byte < before.length && before[byte] === after[byte]) byte++;
 				throw new Error(
-					`${id} at ${baseUrl} resolved prefixBinding=${thinking?.prefixBinding}, expected ${prefixBinding}; first difference at byte ${byte} in thinking (expected ${expected}, resolved ${actual})`,
+					`${id} at ${address} resolved prefixBinding=${thinking?.prefixBinding}, expected ${prefixBinding}; first difference at byte ${byte} in thinking (expected ${expected}, resolved ${actual})`,
 				);
 			});
 		}

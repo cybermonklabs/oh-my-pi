@@ -13,11 +13,15 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgDefaultThinkingLevel, cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgDefaultThinkingLevel,
+	cfgPersonality,
+	cfgProvidersCacheWarming,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import { refreshAgentDiscovery } from "@oh-my-pi/pi-coding-agent/task";
 import { cfgComputerEnabled, cfgTodoEnabled, cfgToolsMaxTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { type } from "@oh-my-pi/omptype";
-import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import type { RestartInput, RestartResult } from "../fixtures/append-only-restart-process";
 import {
@@ -53,6 +57,7 @@ const TARGETS = [
 	{ name: GPT61, model: GPT61, direct: false },
 ] as const;
 type Target = (typeof TARGETS)[number];
+const APPEND_ONLY_TARGETS = TARGETS.filter(target => target.model === GPT62);
 
 interface WireRequest extends GatewayRequest {
 	model: string;
@@ -124,12 +129,12 @@ function captureRequests(reply?: Reply) {
 	return { requests, errors, restore: () => spy.mockRestore() };
 }
 
-async function writeModels(dir: TempDir, target: Target): Promise<void> {
+async function writeModels(dir: TempDir, target: Target, customize?: Row["modelsYml"]): Promise<void> {
 	// Leave the platform transport default in charge of chaining, rather than inheriting the gateway's opt-out.
 	const models = target.direct
 		? apiOpenAIModelsYml().replace("    compat:\n      statefulResponses: false\n", "")
 		: appendOnlyGatewayModelsYml();
-	await Bun.write(dir.join("models.yml"), models);
+	await Bun.write(dir.join("models.yml"), customize ? customize(models) : models);
 }
 
 function findModel(registry: ModelRegistry, id: string): Model {
@@ -205,6 +210,7 @@ type RestartStep = {
 );
 
 interface Row {
+	modelsYml?(models: string): string;
 	options?: CreateAgentSessionOptions;
 	drive(fixture: SessionFixture): Promise<void>;
 	reopen?: {
@@ -218,15 +224,20 @@ interface Row {
 	assert?(requests: RecordedRequest[], fixture: SessionFixture): void;
 	/** Rows with an explicit boundary or retry compare their own request pairs. */
 	customPrefix?: boolean;
-	count: number;
+	/** Omit when the row needs to check bytes before rejecting an extra request. */
+	count?: number;
 }
 
-function inventory(name: string, scenario: (target: Target, dir: TempDir) => Row): void {
-	for (const target of TARGETS) {
+function inventory(
+	name: string,
+	scenario: (target: Target, dir: TempDir) => Row,
+	targets: readonly Target[] = TARGETS,
+): void {
+	for (const target of targets) {
 		it(`${name} / ${target.name}`, async () => {
 			using dir = TempDir.createSync("@pi-append-only-");
-			await writeModels(dir, target);
 			const row = scenario(target, dir);
+			await writeModels(dir, target, row.modelsYml);
 			const capture = captureRequests(row.reply);
 			const realNow = Date.now.bind(Date);
 			const clock = vi.spyOn(Date, "now");
@@ -237,10 +248,12 @@ function inventory(name: string, scenario: (target: Target, dir: TempDir) => Row
 				const verify = async (fixture: SessionFixture) => {
 					expect(capture.errors, "requests outside the scripted routes or missing chain anchors").toEqual([]);
 					const { requests } = capture;
-					expect(
-						requests.map(request => request.body.model),
-						"request count or routing differs",
-					).toHaveLength(row.count);
+					if (row.count !== undefined) {
+						expect(
+							requests.map(request => request.body.model),
+							"request count or routing differs",
+						).toHaveLength(row.count);
+					}
 					const primary = requests.filter(request => !request.compact && request.body.model === GPT62);
 					const controls = requests.filter(request => request.body.model !== GPT62);
 					if (controls.length) {
@@ -419,6 +432,10 @@ async function expectControlSnapshot(controls: RecordedRequest[], fixture: Sessi
 			},
 		);
 	}
+}
+
+function expectUnchangedTools(earlier: WireRequest, later: WireRequest, label: string): void {
+	expect(firstResponsesDifference({ tools: earlier.tools }, { tools: later.tools }), label).toBeUndefined();
 }
 
 function expectPrefix(earlier: GatewayRequest, later: GatewayRequest): void {
@@ -886,6 +903,124 @@ function strictFallbackRow(target: Target, restart: boolean): Row {
 inventory("strict-fallback", target => strictFallbackRow(target, false));
 inventory("strict-fallback restart", target => strictFallbackRow(target, true));
 
+function responsePrefixRecords(session: AgentSession) {
+	return session.sessionManager
+		.getBranch()
+		.filter(entry => entry.type === "custom" && entry.customType === "openai-responses-prefix");
+}
+
+for (const added of [true, false]) {
+	inventory(
+		added ? "strict-fallback ignores an additional tool" : "strict-fallback ignores an unknown tool",
+		() => {
+			const tool = lookupTool(true);
+			const rejectedName = added ? tool.name : "unknown_record";
+			let recordsBefore: SessionEntry[];
+			return {
+				customPrefix: true,
+				reply(_request, turn) {
+					if (turn !== 3) return undefined;
+					return Response.json(
+						{ error: { message: `Invalid schema for function '${rejectedName}': strict mode unsupported` } },
+						{ status: 400 },
+					);
+				},
+				async drive({ session }) {
+					await session.prompt("First request with strict tools.");
+					if (added) await session.refreshRpcHostTools([tool]);
+					await session.prompt("Before the rejected request.");
+					recordsBefore = responsePrefixRecords(session);
+					await session.prompt("Request rejected for a tool outside the kept declarations.");
+					await session.prompt("First request after the rejection.");
+					await session.prompt("Second request after the rejection.");
+				},
+				restarts: added
+					? [
+							{
+								options: {},
+								async drive({ session }) {
+									await session.refreshRpcHostTools([tool]);
+									await session.prompt("After reopening with the additional tool.");
+								},
+							},
+						]
+					: [{ child: { prompt: "After restarting.", secret: "" } }],
+				assert(requests, { session }) {
+					const [first, before, rejected, ...later] = logical(requests);
+					for (const [index, request] of later.entries()) {
+						expectUnchangedTools(rejected!, request, `request ${index + 1} after the 400`);
+					}
+					expectUnchangedTools(first!, rejected!, "first request and rejected request");
+					expect(later, "two more turns and a restart, with no strict fallback retry").toHaveLength(3);
+					expect(rejected!.tools, "kept declarations must be strict").toContainEqual(
+						expect.objectContaining({ strict: true }),
+					);
+					expect(rejected!.tools, "the named tool is not among the kept strict declarations").not.toContainEqual(
+						expect.objectContaining({ name: rejectedName, strict: true }),
+					);
+					if (added) expectAddedTool(first!, before!, rejectedName);
+					expect(recordsBefore, "the original prefix was recorded").toHaveLength(1);
+					expect(responsePrefixRecords(session), "the 400 must not add a prefix record").toEqual(recordsBefore);
+				},
+			};
+		},
+		APPEND_ONLY_TARGETS,
+	);
+}
+
+inventory(
+	"cache warmer replays the kept prefix",
+	() => {
+		const replayed = Promise.withResolvers<void>();
+		const extension: ExtensionFactory = pi => {
+			pi.on("cache_warming_decision", () => ({ action: "warm" }));
+		};
+		return {
+			count: 3,
+			customPrefix: true,
+			bindPrompt: true,
+			modelsYml: models =>
+				models.replace(
+					"        name: GPT-6.2 Sol\n",
+					"        name: GPT-6.2 Sol\n        promptCache: {short: 11, long: 11}\n",
+				),
+			options: {
+				extensions: [extension],
+				settings: Settings.isolated({ ...defaultSettings, "providers.cacheWarming": "off" }),
+			},
+			reply(_request, turn) {
+				if (turn === 3) replayed.resolve();
+				return undefined;
+			},
+			async drive({ session, settings }) {
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Before adding a tool and changing effort.");
+				await session.refreshRpcHostTools([lookupTool()]);
+				session.setThinkingLevel(ThinkingLevel.Low);
+				cfgProvidersCacheWarming.override(settings, "idle");
+				// The live agent turn uses timers itself. Wait for the real replay's fetch, not a fixed sleep.
+				await session.prompt("After adding the tool and changing effort.");
+				try {
+					await withTimeout(replayed.promise, 8_000, "Warmer did not send a replay");
+				} catch (cause) {
+					throw new Error(`Warmer status: ${JSON.stringify(session.cacheWarmingStatus)}`, { cause });
+				}
+			},
+			assert(requests) {
+				const [first, main, replay] = logical(requests);
+				expectPrefix(main!, replay!);
+				expectPrefix(first!, main!);
+				expectAddedTool(first!, main!, "lookup_record");
+				expect(first!.reasoning, "initial effort").toMatchObject({ effort: "high" });
+				expect(tail(first!, main!).filter(item => item.type === "configuration_update")).toEqual([
+					{ type: "configuration_update", reasoning: { effort: "low" } },
+				]);
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS.filter(target => !target.direct),
+);
+
 inventory("model-switch Opus and GPT-6.2", target => {
 	const alternate = target.model === OPUS ? GPT62 : OPUS;
 	return {
@@ -1001,6 +1136,51 @@ inventory("compaction", target => ({
 		).toEqual([]);
 	},
 }));
+
+inventory(
+	"effort waits for compaction without configuration_update",
+	() => ({
+		count: 5,
+		customPrefix: true,
+		bindPrompt: true,
+		modelsYml: models =>
+			models.replace(
+				"compat: {supportsDeveloperRole: true}",
+				"compat: {supportsDeveloperRole: true, supportsConfigurationUpdate: false}",
+			),
+		options: {
+			settings: Settings.isolated({
+				...defaultSettings,
+				"compaction.keepRecentTokens": 1,
+				"compaction.methodOrder": ["remote"],
+				"compaction.remoteStreamingV2Enabled": false,
+			}),
+		},
+		async drive({ session }) {
+			expect(session.model?.compat).toMatchObject({ supportsConfigurationUpdate: false });
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("Before changing effort.");
+			session.setThinkingLevel(ThinkingLevel.Low);
+			await session.prompt("After changing effort.");
+			await session.prompt("One more turn before compaction.");
+			await session.compact();
+			await session.prompt("After compaction.");
+		},
+		assert(requests) {
+			const [first, changed, later, after] = logical(requests);
+			expect(first!.reasoning, "initial effort").toMatchObject({ effort: "high" });
+			expectPrefix({ reasoning: first!.reasoning }, { reasoning: changed!.reasoning });
+			expectPrefix(first!, changed!);
+			expectPrefix(changed!, later!);
+			expect(requests.at(-2)?.compact, "compaction must precede the new effort").toBe(true);
+			expect(after!.reasoning, "effort after compaction").toMatchObject({ effort: "low" });
+			for (const request of requests) {
+				expect(request.body.input?.some(item => item.type === "configuration_update") ?? false).toBe(false);
+			}
+		},
+	}),
+	APPEND_ONLY_TARGETS,
+);
 
 // missingContextNotices at the base: tool roster, xdev mount, instruction section,
 // eval prelude, session agent, task agent, per-call model, skill, and settings.
