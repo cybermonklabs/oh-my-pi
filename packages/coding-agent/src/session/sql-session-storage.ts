@@ -861,11 +861,15 @@ const PART_BYTES = 1024 * 1024;
 const SQLITE_MAX_ROWID = 2n ** 63n - 1n;
 /**
  * Bytes the first page of a `readChunks` read spans, from the byte it starts
- * at. A reader that stops within this window (the Agent Hub roster's
- * metadata read stops after a transcript's first records) fetches about this
- * much plus the part the window ends in, and the head of the part it starts
- * in; each next page spans twice the last, up to {@link PAGE_SPAN_BYTES}, so
- * a whole read takes only a few more queries.
+ * at. A reader that stops within this window fetches about this much plus the
+ * part the window ends in, and the head of the part it starts in; each next
+ * page spans twice the last, up to {@link PAGE_SPAN_BYTES}, so a whole read
+ * takes only a few more queries. Before its first page the read yields the
+ * session row's own content from that byte on, whole: a journal an older
+ * version stored in its row alone comes back entire from the first query.
+ * The Agent Hub roster's metadata read therefore asks for a bounded prefix
+ * (`readTextSlices`), and reads chunks only for a subagent transcript whose
+ * first MiB holds no `session_init`.
  */
 const FIRST_PAGE_SPAN_BYTES = 1024 * 1024;
 /**

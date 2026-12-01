@@ -11,6 +11,7 @@ import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE } from "../sessi
 import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
 import {
 	defaultSessionStorage,
+	FileSessionStorage,
 	isSameJournalFile,
 	retryRacedRead,
 	type SessionJournalLiveness,
@@ -32,9 +33,12 @@ import {
 	qualifyPersistedAgentId,
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
+import { metadataPrefixChunks } from "./persisted-agent-prefix";
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
+const METADATA_FIRST_READ_BYTES = 64 * 1024;
+const MAX_METADATA_PREFIX_BYTES = 1024 * 1024;
 /**
  * Upper bound on records scanned to compute an advisor transcript's Hub metrics.
  * Well above any healthy advisor file (post issue #9553 the file grows O(new
@@ -488,9 +492,10 @@ async function localDirEntries(dir: string): Promise<fs.Dirent[]> {
 }
 
 /**
- * Read only the small session prefix needed by the Hub. A subagent's first
- * `session_init` is written before its conversation, so this never walks a
- * multi-megabyte historical transcript just to populate one roster row.
+ * A subagent's first `session_init` normally precedes its conversation.
+ * Use a bounded storage query for that prefix on an indexed store: its first
+ * stream chunk can be the whole journal if the body is stored in one row.
+ * An advisor transcript has no `session_init`, so its read stops at the header.
  */
 async function readPersistedAgentMetadata(
 	sessionFile: string,
@@ -512,9 +517,12 @@ async function readPersistedAgentMetadata(
 	let history: AgentHistorySummary = {};
 	let hasSessionInit = false;
 	let hasConversation = false;
-	try {
-		// A full rewrite between two chunks fails the read: read it again from its start.
-		await retryRacedRead(() => {
+	// The advisor recorder writes a header and messages, never a `session_init`
+	// or a `model_change`, so an advisor row takes only the header's timestamp.
+	const advisor = isAdvisorTranscriptName(path.basename(sessionFile));
+	// A full rewrite between two chunks fails the read: read it again from its start.
+	const scan = (prefixBytes?: number) =>
+		retryRacedRead(() => {
 			createdAt = undefined;
 			activity = undefined;
 			history = {};
@@ -527,6 +535,7 @@ async function readPersistedAgentMetadata(
 					if (!record) return;
 					if (record.type === "session") {
 						createdAt ??= timestampOf(record.timestamp);
+						if (advisor) return false;
 						return;
 					}
 					if (record.type === "model_change") {
@@ -569,9 +578,25 @@ async function readPersistedAgentMetadata(
 					};
 					return false;
 				},
-				{ maxRecords: MAX_METADATA_LINES, storage },
+				{
+					maxRecords: MAX_METADATA_LINES,
+					storage,
+					chunks: prefixBytes === undefined ? undefined : metadataPrefixChunks(storage, sessionFile, prefixBytes),
+				},
 			);
 		});
+	try {
+		if (storage instanceof FileSessionStorage) {
+			await scan();
+		} else {
+			await scan(METADATA_FIRST_READ_BYTES);
+			if (!advisor && !hasSessionInit && (stat?.size ?? 0) > METADATA_FIRST_READ_BYTES) {
+				await scan(MAX_METADATA_PREFIX_BYTES);
+			}
+			// Older or oversized prefixes may not expose an init in the bounded
+			// read. Keep the existing replay for those journals.
+			if (!advisor && !hasSessionInit) await scan();
+		}
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band by the stream
 		// visitor, so the only errors reaching this catch are storage faults
