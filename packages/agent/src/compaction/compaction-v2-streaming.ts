@@ -402,6 +402,12 @@ async function sendCompactionV2Streaming(
 	throw lastError ?? new Error("V2 compaction failed after max retries");
 }
 
+/** Remote compaction does not accept the effort updates that normal turns replay. */
+export function withoutConfigurationUpdates<T>(input: T[]): T[] {
+	const isUpdate = (item: T) => isRecord(item) && item.type === "configuration_update";
+	return input.some(isUpdate) ? input.filter(item => !isUpdate(item)) : input;
+}
+
 async function attemptCompactionV2Streaming(
 	endpoint: string,
 	apiKey: string,
@@ -424,7 +430,7 @@ async function attemptCompactionV2Streaming(
 	// compaction must never persist a server-side response object.
 	const body: OpenAICodexCompactionBody = {
 		...request.body,
-		input: [...request.input, COMPACTION_TRIGGER_ITEM],
+		input: [...withoutConfigurationUpdates(request.input), COMPACTION_TRIGGER_ITEM],
 		store: false,
 		stream: true,
 	};

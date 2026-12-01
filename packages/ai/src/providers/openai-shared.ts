@@ -1016,6 +1016,21 @@ export function shouldDropAutoToolChoiceForReasoning(
 	);
 }
 
+/** Whether this model binds reasoning to an append-only Responses input with a developer system role. */
+export function isAppendOnlyModel(model: Model | undefined): boolean {
+	if (model?.api !== "openai-responses" || model.thinking?.prefixBinding !== true || !model.reasoning) return false;
+	const compat = model.compat;
+	return !!compat && "supportsDeveloperRole" in compat && compat.supportsDeveloperRole === true;
+}
+
+/** Keep prompt and tool appends in history, but send them only to a model that consumes them. */
+export function filterAppendOnlyMessages(messages: Message[], model: Model | undefined): Message[] {
+	if (isAppendOnlyModel(model)) return messages;
+	const isAppend = (message: Message) =>
+		message.role === "developer" && (message.promptChange === true || message.additionalTools !== undefined);
+	return messages.some(isAppend) ? messages.filter(message => !isAppend(message)) : messages;
+}
+
 export function resolveOpenAICompatPolicy<TApi extends Api>(
 	model: Model<TApi>,
 	options: ResolveOpenAICompatPolicyOptions,

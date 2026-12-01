@@ -31,6 +31,7 @@ import type { DiscoverAuthStorageOptions } from "@oh-my-pi/pi-ai/auth-broker/dis
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
+import { filterAppendOnlyMessages } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
@@ -5241,7 +5242,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const sideImageClamp = imageClamp.sideRequestClamp();
 			return async (context: Context, transformModel: Model, request?: ProviderContextRequest): Promise<Context> => {
 				const clamp = request?.sideRequest ? sideImageClamp : imageClamp;
-				let transformed = obfuscator ? obfuscateProviderContext(obfuscator, context) : context;
+				const messages = filterAppendOnlyMessages(context.messages, transformModel);
+				let transformed = messages === context.messages ? context : { ...context, messages };
+				if (obfuscator) transformed = obfuscateProviderContext(obfuscator, transformed);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel);

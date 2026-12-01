@@ -51,7 +51,7 @@ import {
 	registerMessageCacheInvalidator,
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm, wrapFileMention } from "@oh-my-pi/pi-agent-core/compaction/messages";
-import type { AssistantMessage, ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Message, TextContent, Tool, UserMessage } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
 	ContainerPath,
@@ -471,6 +471,14 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 		default:
 			return normalizeProviderReplayValue(message);
 	}
+}
+
+export const SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE = "system-prompt-change";
+export const ADDITIONAL_TOOLS_MESSAGE_TYPE = "additional-tools";
+
+/** Persisted `additional-tools` custom message details. `tools` holds declarations in append order. */
+export interface AdditionalToolsDetails {
+	tools: Tool[];
 }
 
 /** Custom message type for hidden interrupted-thinking continuity context. */
@@ -1230,6 +1238,30 @@ function convertOne(m: AgentMessage, interruptedNext: boolean): Message[] {
 		}
 		case "custom": {
 			if (!isCustomMessageContent(m.content)) return [];
+			if (m.customType === SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE) {
+				return [
+					{
+						role: "developer",
+						content: customMessageContentToLlmContent(m.content),
+						promptChange: true,
+						attribution: m.attribution,
+						timestamp: m.timestamp,
+					},
+				];
+			}
+			if (m.customType === ADDITIONAL_TOOLS_MESSAGE_TYPE) {
+				const details = m.details as AdditionalToolsDetails | undefined;
+				if (!Array.isArray(details?.tools)) return [];
+				return [
+					{
+						role: "developer",
+						content: customMessageContentToLlmContent(m.content),
+						additionalTools: details.tools,
+						attribution: m.attribution,
+						timestamp: m.timestamp,
+					},
+				];
+			}
 			if (isSteeringUserMessage(m)) {
 				const converted = convertMessageToLlm(wrapSteeringUserMessage(m));
 				return converted ? [converted] : [];

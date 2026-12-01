@@ -102,6 +102,7 @@ import {
 	normalizeOpenAIPromptCacheKey,
 	getOpenAIStrictToolsScope,
 	getOpenRouterResponsesSessionId,
+	isAppendOnlyModel,
 	isCompiledGrammarTooLargeStrictError,
 	isOpenAIResponsesStalePreviousResponseError,
 	isStrictToolsDisabledForScope,
@@ -1823,7 +1824,7 @@ export function buildParams(
 		context,
 		strictResponsesPairing,
 		supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
-		developerPromptChanges: needsDeveloperRole && model.thinking?.prefixBinding === true,
+		developerPromptChanges: isAppendOnlyModel(model),
 		convertAdditionalTools: additionalTools => {
 			const emittedTools = namedFunctionTools ? [] : undefined;
 			const tools = convertTools(additionalTools, false, model, undefined, emittedTools);

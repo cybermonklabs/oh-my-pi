@@ -35,6 +35,7 @@
 - Added `@oh-my-pi/pi-ai/providers/wire-model` with `wireModel()`, the model a request on a model goes out as, as `streamSimple` dispatches it: Factory Droid's route model for its wire (`factoryDroidRouteModel()`), GitLab Duo's upstream model (`gitLabDuoUpstreamModel()`), Kimi Code's and Synthetic's model for the selected API format (`kimiRequestModel()`, `syntheticRequestModel()`, from `openAIAnthropicShimModel()`), or the model a provider's `prepareModel` hook prepares (Cloudflare AI Gateway's reroutes); the model itself elsewhere
 - Added `promptCacheModelKey` to `AssistantMessage`: the model the request went out as, as the host's prompt cache keys it (provider, id, wire API and endpoint), which the coding agent stamps on a main reply so a resumed session tells a cache entry another server holds from its own; no provider puts it on an upstream request (the pi-native transport forwards it to its gateway with the rest of the message)
 - Added OpenAI Responses support for prompt changes and additional tools at their position in conversation history, without rewriting the initial instructions or tool list
+- Added `isAppendOnlyModel()` to identify prefix-bound OpenAI Responses models that use the developer system role.
 
 ### Changed
 

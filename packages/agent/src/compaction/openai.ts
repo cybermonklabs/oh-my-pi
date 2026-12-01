@@ -81,7 +81,11 @@ import { dataUrlImageSize } from "../image-tokens";
 import { Tokenizer } from "../tokenizer";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
-import { isOpenAiRemoteCompactionApi, remoteCompactionPolicyModel } from "./compaction-v2-streaming";
+import {
+	isOpenAiRemoteCompactionApi,
+	remoteCompactionPolicyModel,
+	withoutConfigurationUpdates,
+} from "./compaction-v2-streaming";
 import contextWindowTruncatedOutputPrompt from "./prompts/context-window-truncated-output.md" with { type: "text" };
 
 export * from "./compaction-v2-streaming";
@@ -284,6 +288,8 @@ export interface TrimRemoteCompactionOptions {
  * matching Codex's recovery path for oversized tool turns. A request whose text
  * fits but whose image estimate does not is still sendable: refusing it on an
  * image guess would skip native compaction the provider would have accepted.
+ * `configuration_update` is only accepted in normal turns. Exclude it before
+ * checking the budget for either version of OpenAI remote compaction.
  */
 export function trimRemoteCompactionInputToContextWindow(
 	input: Array<Record<string, unknown>>,
@@ -293,6 +299,8 @@ export function trimRemoteCompactionInputToContextWindow(
 	tools?: unknown[],
 	options?: TrimRemoteCompactionOptions,
 ): TrimRemoteCompactionInputResult {
+	input = withoutConfigurationUpdates(input);
+
 	const before = probeRemoteCompactionInputBudget(input, tokenizer, instructions, tools, contextWindow);
 	if (before.fits || options?.rewriteOutputs === false) {
 		return {
