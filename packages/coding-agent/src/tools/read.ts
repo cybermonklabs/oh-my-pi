@@ -1181,6 +1181,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 	#speculativeReadExecutions = new Map<string, { discarded: boolean }>();
 
+	/** The number of speculative reads still running. Tests read it; nothing in the product does. */
+	get speculativeReadsInFlight(): number {
+		return this.#speculativeReadExecutions.size;
+	}
+
 	constructor(
 		private readonly session: ToolSession,
 		private readonly completeImageRequest: typeof completeSimple = completeSimple,
