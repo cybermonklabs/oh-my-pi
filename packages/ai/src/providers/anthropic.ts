@@ -2031,6 +2031,11 @@ const streamAnthropicOnce = (
 		};
 
 		try {
+			// The Bedrock Converse adapter reuses this encoder, but not the Messages API history rules.
+			if (!transport) {
+				const messages = withoutEmptyAnthropicErrorTurns(context.messages);
+				if (messages) context = { ...context, messages };
+			}
 			// Built inside the try so a copilot credential/header failure surfaces as
 			// an error event instead of an unhandled rejection that leaves the stream
 			// (and any consumer awaiting `result()`) hanging forever.
@@ -4865,6 +4870,40 @@ function anthropicControlOf(message: Message): AnthropicControlSpec | undefined 
 	return message.role === "developer" ? carrier[ANTHROPIC_CONTROL] : undefined;
 }
 
+function isEmptyAnthropicErrorTurn(message: Message): boolean {
+	if (message.role !== "assistant" || message.stopReason !== "error") return false;
+	return message.content.every(block => {
+		switch (block.type) {
+			case "text":
+				return block.text.trim().length === 0;
+			case "thinking":
+				return block.thinking.trim().length === 0 && !block.thinkingSignature?.trim();
+			case "redactedThinking":
+				return block.data.trim().length === 0;
+			case "fallback":
+				return true;
+			default:
+				return false;
+		}
+	});
+}
+
+/**
+ * An empty terminal error can remain in live history for display, but the
+ * session rebuild omits it and the wire converter sends no assistant turn.
+ * Count the same messages for control recording, replay and compaction effort.
+ * Returns a replacement only when a turn was removed. Never edits history.
+ */
+function withoutEmptyAnthropicErrorTurns(messages: readonly Message[]): Message[] | undefined {
+	const first = messages.findIndex(isEmptyAnthropicErrorTurn);
+	if (first < 0) return undefined;
+	const kept = messages.slice(0, first);
+	for (let i = first + 1; i < messages.length; i++) {
+		if (!isEmptyAnthropicErrorTurn(messages[i])) kept.push(messages[i]);
+	}
+	return kept;
+}
+
 function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlRecord[] {
 	const records: AnthropicControlRecord[] = [];
 	for (let index = 0; index < messages.length; index++) {
@@ -5062,6 +5101,7 @@ export function resolveAnthropicCompactionEffort(
 	requested: Effort | undefined,
 ): Effort | undefined {
 	if (model.compat.supportsPerMessageEffort !== true) return requested;
+	messages = withoutEmptyAnthropicErrorTurns(messages) ?? messages;
 	const records = collectAnthropicControlRecords(messages);
 	if (!records.some(record => record.controls.effort)) return requested;
 	const inForce = planAnthropicEffortControls(undefined, messages, records, true, undefined, false).record?.tail;

@@ -3440,24 +3440,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#titleSystemPrompt = config.titleSystemPrompt;
 		this.#autoTitle = config.autoTitle === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
-		// A failed request can leave an empty assistant turn in live state for
-		// retry and display, but a rebuilt session omits it. Anthropic counts
-		// the messages it receives here when recording and replaying controls,
-		// before its wire converter skips empty turns. Exclude these turns from
-		// its live request too, so a prune or resume cannot move those controls.
-		const primaryStreamFn = this.agent.streamFn;
-		this.agent.streamFn = (model, context, options) => {
-			if (
-				model.api === "anthropic-messages" &&
-				context.messages.some(message => message.role === "assistant" && isEmptyErrorTurn(message))
-			) {
-				context = {
-					...context,
-					messages: context.messages.filter(message => message.role !== "assistant" || !isEmptyErrorTurn(message)),
-				};
-			}
-			return primaryStreamFn(model, context, options);
-		};
 		const sideStreamFn = config.sideStreamFn ?? streamSimple;
 		// Compaction summaries, handoff documents, branch summaries and side
 		// turns all reach a provider through this one function, outside any

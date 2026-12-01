@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { Message } from "@oh-my-pi/pi-ai";
+import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -17,6 +18,7 @@ import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -34,6 +36,7 @@ import {
 	textOf,
 	toolCallAnswer,
 	toolResultOf,
+	withoutCacheControl,
 	wireToolTokens,
 } from "../helpers/anthropic-gateway";
 
@@ -214,6 +217,7 @@ async function withMaintenanceSession(
 	run: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>,
 	options?: {
 		seedPrompt?: string;
+		nativeCompaction?: boolean;
 		resume?: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>;
 	},
 ): Promise<void> {
@@ -224,7 +228,12 @@ async function withMaintenanceSession(
 	try {
 		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
 		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
-		if (!model) throw new Error("Expected the gateway's claude-opus-5-5");
+		if (!model || !isAnthropicMessagesModel(model))
+			throw new Error("Expected the gateway's Anthropic claude-opus-5-5");
+		if (options?.nativeCompaction) {
+			// This test gateway serves the Bedrock Anthropic Messages route's on-demand compaction.
+			model.compat = { ...model.compat, bedrockMessagesApi: true };
+		}
 		const tool: NonNullable<CreateAgentSessionOptions["customTools"]>[number] = {
 			name: PROBE,
 			label: PROBE,
@@ -472,17 +481,19 @@ it("X10: a prune that saves more than its write still replaces its results", asy
 	});
 }, 60_000);
 
+function emptyRateLimit(): Response {
+	return Response.json(
+		{ type: "error", error: { type: "rate_limit_error", message: "Rate limited before sending output" } },
+		{ status: 429, headers: { "x-should-retry": "false" } },
+	);
+}
+
 async function runWarmResumeCase(prune: boolean): Promise<void> {
 	await withMaintenanceSession(
 		{ "compaction.enabled": false, "compaction.dropUseless": prune },
 		"Large consumed probe result.\n".repeat(1000),
 		turn => {
-			if (turn <= 2) {
-				return Response.json(
-					{ type: "error", error: { type: "rate_limit_error", message: "Rate limited before sending output" } },
-					{ status: 429, headers: { "x-should-retry": "false" } },
-				);
-			}
+			if (turn <= 2) return emptyRateLimit();
 			if (turn === 4) return toolCallAnswer(turn, PROBE, {});
 			return answer(turn, { cacheWriteTokens: 100 });
 		},
@@ -548,4 +559,86 @@ it("Row A: a warm resume after empty 429s and a prune continues the provider pre
 // A warm resume without a prune must also replay the effort change at its recorded index after two empty 429 turns.
 it("Row B: a warm resume after empty 429s without a prune continues the provider prefix", async () => {
 	await runWarmResumeCase(false);
+}, 60_000);
+
+async function runSideEffortCase(side: "native compaction" | "handoff" | "/btw"): Promise<void> {
+	const nativeCompaction = side === "native compaction";
+	await withMaintenanceSession(
+		{
+			"compaction.enabled": false,
+			"compaction.methodOrder": ["remote"],
+			"compaction.keepRecentTokens": 1,
+		},
+		"Probe result.",
+		turn => {
+			if (turn === 1) return emptyRateLimit();
+			if (nativeCompaction && turn === 5) {
+				return streamedAnswer(turn, { type: "compaction", content: "Summary", signature: "sig" }, [], "compaction");
+			}
+			return answer(turn, { cacheWriteTokens: 100 });
+		},
+		async (session, requests) => {
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("Refused prompt");
+			expect(session.agent.state.messages).toContainEqual(
+				expect.objectContaining({ role: "assistant", content: [], errorStatus: 429, stopReason: "error" }),
+			);
+			await session.prompt("Answer at high effort");
+			session.setThinkingLevel(ThinkingLevel.Low);
+			await session.prompt("Answer at low effort");
+			expect(session.agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				requestControls: { effort: { topLevel: "high", tail: "low" } },
+			});
+			await session.prompt("Continue in the same process");
+			expect(requests).toHaveLength(4);
+			const live = requests[3]!;
+			const lowControl = { role: "system", output_config: { effort: "low" } };
+			expect(live.messages[3]).toMatchObject(lowControl);
+
+			switch (side) {
+				case "native compaction":
+					await session.compact(undefined, { suppressContinuation: true });
+					break;
+				case "handoff":
+					await session.handoff();
+					break;
+				case "/btw":
+					await runBtwTurn(session, {
+						question: "What was the last answer?",
+						conversationKey: "btw:effort",
+						onTextDelta: () => {},
+						signal: new AbortController().signal,
+					});
+					break;
+			}
+			expect(requests).toHaveLength(5);
+			const request = requests[4]!;
+			if (nativeCompaction) {
+				expect(request).toMatchObject({ compaction: { type: "summarize" } });
+				expect(textOf(request.messages.map(message => message.content))).toContain("seen 3");
+			}
+
+			// 98757faa replays the same message sequence, including a single low control before its user turn.
+			expect(request.messages.filter(message => message.role === "system")).toEqual([live.messages[3]]);
+			const common = nativeCompaction ? live.messages.slice(0, -1) : live.messages;
+			expect(withoutCacheControl(request.messages.slice(0, common.length))).toBe(withoutCacheControl(common));
+		},
+		{ nativeCompaction },
+	);
+}
+
+// Native compaction must retain the low-effort control in the summarized prefix after a terminal 429.
+it("Row C: native compaction replays the effort change after an empty 429", async () => {
+	await runSideEffortCase("native compaction");
+}, 60_000);
+
+// The handoff must replay the low-effort control in the live prefix, not in its appended turn.
+it("Row D: handoff replays the effort change after an empty 429", async () => {
+	await runSideEffortCase("handoff");
+}, 60_000);
+
+// /btw must replay the low-effort control in the live prefix, not in the side question.
+it("Row E: /btw replays the effort change after an empty 429", async () => {
+	await runSideEffortCase("/btw");
 }, 60_000);
