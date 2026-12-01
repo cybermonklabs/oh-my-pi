@@ -316,3 +316,114 @@ it("reads each byte past a parked SQL transcript's first MiB once", async () => 
 		await client.end();
 	}
 });
+
+it("assembles an init that a window read cuts inside a character", async () => {
+	using dir = TempDir.createSync("@omp-roster-window-cut-");
+	const cwd = dir.path();
+	const root = path.join(cwd, "root.jsonl");
+	const child = path.join(root.slice(0, -".jsonl".length), "WindowCutWorker.jsonl");
+	const timestamp = "2026-11-25T00:00:00.000Z";
+	const header = (sessionId: string) =>
+		JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: sessionId, timestamp, cwd });
+	const task = `Review the change: ${"€".repeat(4_000)}`;
+	const init = JSON.stringify({
+		type: "session_init",
+		id: "init",
+		parentId: "pad",
+		timestamp,
+		systemPrompt: ["Review the change."],
+		task,
+		tools: ["read"],
+	});
+	const pad = (bytes: number) =>
+		JSON.stringify({
+			type: "custom",
+			customType: "pad",
+			id: "pad",
+			parentId: null,
+			timestamp,
+			data: "p".repeat(bytes),
+		});
+	const turn = JSON.stringify({
+		type: "message",
+		id: "m0",
+		parentId: "init",
+		timestamp,
+		message: { role: "user", content: "after-init-marker".repeat(64 * 1024), timestamp: 0 },
+	});
+	const head = `${header(crypto.randomUUID())}\n`;
+	// The bytes before the task's first "€" with an empty pad.
+	const fixed = Buffer.byteLength(`${head}${pad(0)}\n${init.slice(0, init.indexOf("€"))}`);
+	// The first 1 MiB window ends one byte into the task's 501st "€" (3 bytes): the init line and that character span two reads.
+	const journal = `${head}${pad(1024 * 1024 - 1_501 - fixed)}\n${init}\n${turn}\n`;
+	const client = new SQL("sqlite::memory:");
+	try {
+		const storage = await SqlSessionStorage.create({ client });
+		await storage.writeText(root, `${header(crypto.randomUUID())}\n`);
+		await storage.writeText(child, journal);
+		await client`UPDATE omp_session_files SET content = ${journal} WHERE path = ${child}`;
+		await client`DELETE FROM omp_session_files_parts WHERE path = ${child}`;
+		const registry = new AgentRegistry();
+		await registerPersistedSubagents(registry, root, { hydrateHistory: false, storage });
+		// A lost line start leaves no init; a character read twice or not at all puts U+FFFD in the task.
+		expect(registry.get("WindowCutWorker")?.activity).toBe(task.slice(0, 1_000));
+	} finally {
+		await client.end();
+	}
+});
+
+it("keeps a U+FEFF of the transcript that a window read starts at", async () => {
+	using dir = TempDir.createSync("@omp-roster-window-bom-");
+	const cwd = dir.path();
+	const root = path.join(cwd, "root.jsonl");
+	const child = path.join(root.slice(0, -".jsonl".length), "WindowBomWorker.jsonl");
+	const timestamp = "2026-11-25T00:00:00.000Z";
+	const header = (sessionId: string) =>
+		JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: sessionId, timestamp, cwd });
+	// A U+FEFF inside the text, as a file saved with a byte order mark leaves one in a tool output.
+	const task = `Review the change: ${"€".repeat(500)}\uFEFF${"€".repeat(500)}`;
+	const init = JSON.stringify({
+		type: "session_init",
+		id: "init",
+		parentId: "pad",
+		timestamp,
+		systemPrompt: ["Review the change."],
+		task,
+		tools: ["read"],
+	});
+	const pad = (bytes: number) =>
+		JSON.stringify({
+			type: "custom",
+			customType: "pad",
+			id: "pad",
+			parentId: null,
+			timestamp,
+			data: "p".repeat(bytes),
+		});
+	const turn = JSON.stringify({
+		type: "message",
+		id: "m0",
+		parentId: "init",
+		timestamp,
+		message: { role: "user", content: "after-init-marker".repeat(64 * 1024), timestamp: 0 },
+	});
+	const head = `${header(crypto.randomUUID())}\n`;
+	// The bytes before the task's U+FEFF with an empty pad.
+	const fixed = Buffer.byteLength(`${head}${pad(0)}\n${init.slice(0, init.indexOf("\uFEFF"))}`);
+	// The first 1 MiB window ends just before the U+FEFF, so the second one starts at it.
+	const journal = `${head}${pad(1024 * 1024 - fixed)}\n${init}\n${turn}\n`;
+	const client = new SQL("sqlite::memory:");
+	try {
+		const storage = await SqlSessionStorage.create({ client });
+		await storage.writeText(root, `${header(crypto.randomUUID())}\n`);
+		await storage.writeText(child, journal);
+		await client`UPDATE omp_session_files SET content = ${journal} WHERE path = ${child}`;
+		await client`DELETE FROM omp_session_files_parts WHERE path = ${child}`;
+		const registry = new AgentRegistry();
+		await registerPersistedSubagents(registry, root, { hydrateHistory: false, storage });
+		// The summary turns the U+FEFF, white space to it, into a space; a read that takes it for a byte order mark drops it.
+		expect(registry.get("WindowBomWorker")?.activity).toBe(task.replace("\uFEFF", " ").slice(0, 1_000));
+	} finally {
+		await client.end();
+	}
+});
