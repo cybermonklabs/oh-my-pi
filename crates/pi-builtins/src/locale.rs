@@ -412,12 +412,17 @@ impl ByteLocale {
 		self.multibyte
 	}
 
-	/// Whether one of the `patterns` holds a bracket expression, or a repetition
-	/// operator (`*`, `+`, `?` or an interval, with a backslash in a BRE) right
-	/// after a character of more than one byte. The byte regex reads those by
-	/// byte, where GNU grep reads characters, so the word edges keep the byte
-	/// reading there.
-	pub(crate) fn pattern_reads_by_byte(&self, patterns: &[Vec<u8>]) -> bool {
+	/// Whether one of the `patterns` holds a bracket expression.
+	pub(crate) fn pattern_holds_bracket(&self, patterns: &[Vec<u8>]) -> bool {
+		self.multibyte && patterns.iter().any(|pattern| pattern.contains(&b'['))
+	}
+
+	/// Whether one of the `patterns` holds a repetition operator (`*`, `+`, `?`
+	/// or an interval, with a backslash in a BRE) right after a character of
+	/// more than one byte. The byte regex repeats only the last byte of the
+	/// character, where GNU grep repeats the character, so the word edges keep
+	/// the byte reading there.
+	pub(crate) fn pattern_repeats_multibyte(&self, patterns: &[Vec<u8>]) -> bool {
 		if !self.multibyte {
 			return false;
 		}
@@ -428,9 +433,6 @@ impl ByteLocale {
 				return false;
 			}
 			let found = patterns.iter().any(|pattern| {
-				if pattern.contains(&b'[') {
-					return true;
-				}
 				let mut at = 0;
 				while at < pattern.len() {
 					let rest = &pattern[at..];
@@ -462,6 +464,63 @@ impl ByteLocale {
 			found
 		}
 	}
+
+	/// The length in bytes of the character `bytes` starts with: 1 where it is
+	/// ASCII, or is no complete character of the locale.
+	pub(crate) fn character_length(&self, bytes: &[u8]) -> usize {
+		if !self.multibyte || bytes.first().is_none_or(|&byte| byte < 0x80) {
+			return 1;
+		}
+		// SAFETY: as in [`Self::case_fold_lengthens`].
+		unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				return 1;
+			}
+			let mut state: libc::mbstate_t = std::mem::zeroed();
+			let read = mbrtowc(
+				std::ptr::null_mut(),
+				bytes.as_ptr().cast(),
+				bytes.len().min(MB_LEN_MAX),
+				&mut state,
+			);
+			libc::uselocale(previous);
+			if read == 0 || read >= usize::MAX - 1 { 1 } else { read }
+		}
+	}
+
+	/// Whether each byte is a character of its own: ASCII, and in a locale with
+	/// single-byte characters beyond it (the half-width kana of Shift JIS) those
+	/// bytes. A byte that begins a longer character, or ends one, is none.
+	pub(crate) fn lone_characters(&self) -> [bool; 256] {
+		let mut lone = [false; 256];
+		lone[..0x80].fill(true);
+		if !self.multibyte {
+			lone[0x80..].fill(true);
+			return lone;
+		}
+		// SAFETY: as in [`Self::case_fold_lengthens`].
+		unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				return lone;
+			}
+			for byte in 0x80..=0xFFu8 {
+				let mut state: libc::mbstate_t = std::mem::zeroed();
+				let read = mbrtowc(std::ptr::null_mut(), std::ptr::from_ref(&byte).cast(), 1, &mut state);
+				lone[usize::from(byte)] = read == 1;
+			}
+			libc::uselocale(previous);
+		}
+		lone
+	}
+
+	/// The most bytes a character of the locale has.
+	pub(crate) fn max_character_bytes(&self) -> usize {
+		// SAFETY: `handle` is the live locale object `ask` made.
+		unsafe { mb_cur_max(self.handle) }
+	}
+
 
 	/// Whether the locale's case table has a letter whose upper case takes more
 	/// bytes than it does (one of the first 0x3000 characters).
@@ -558,7 +617,11 @@ impl ByteLocale {
 		let handle = unsafe { libc::duplocale(self.handle) };
 		// SAFETY: `handle` is the live copy just made.
 		(!handle.is_null())
-			.then(|| MultibyteWords { handle, sync: unsafe { small_bytes_are_characters(handle) } })
+			.then(|| MultibyteWords {
+				handle,
+				sync: unsafe { small_bytes_are_characters(handle) },
+				pairs: std::sync::OnceLock::new(),
+			})
 	}
 
 	/// The characters of a line in this locale, for a regex that reads `.` and a
@@ -581,6 +644,29 @@ impl ByteLocale {
 			unsafe { libc::freelocale(handle) };
 		}
 		view
+	}
+
+	/// What the C library says of the characters of more than one byte that
+	/// `brackets` hold, a copy of the locale for the matcher to keep; `None`
+	/// where the locale is a byte locale or the copy cannot be made.
+	pub(crate) fn bracket_members(&self, brackets: &[Bracket]) -> Option<BracketMembers> {
+		if !self.multibyte {
+			return None;
+		}
+		// SAFETY: as in [`Self::multibyte_words`].
+		let handle = unsafe { libc::duplocale(self.handle) };
+		if handle.is_null() {
+			return None;
+		}
+		let brackets = brackets
+			.iter()
+			.map(|bracket| AskedBracket {
+				text:  std::ffi::CString::new(bracket.text.as_slice()).ok(),
+				flags: Self::flags(false, bracket.ignore_case),
+				regex: std::sync::OnceLock::new(),
+			})
+			.collect();
+		Some(BracketMembers { handle, brackets })
 	}
 
 	/// The bytes that the bracket expression `list` (its `[` and `]` included,
@@ -751,6 +837,14 @@ impl WordClasses {
 		self.bits[position - self.base] & BOUNDARY != 0
 	}
 
+	/// The length in bytes of the character that starts at `position`, which
+	/// [`Self::ensure`] covers: where the next position between two characters
+	/// lies. `None` where the reading shows none within the longest character.
+	pub(crate) fn character_length(&self, position: usize) -> Option<usize> {
+		let rest = self.bits.get(position - self.base + 1..)?;
+		rest.iter().take(MB_LEN_MAX).position(|bits| bits & BOUNDARY != 0).map(|end| end + 1)
+	}
+
 	/// Whether a word character ends at `position` and whether one starts there,
 	/// for a `position` that [`Self::ensure`] covers.
 	pub(crate) fn word_edges(&self, position: usize) -> (bool, bool) {
@@ -870,6 +964,11 @@ pub(crate) struct MultibyteWords {
 	/// Whether the line can be read from the character after a byte below
 	/// [`SYNC_BELOW`], as it is from its start ([`small_bytes_are_characters`]).
 	sync:   bool,
+	/// By the first two bytes of a character of two bytes, what `read` found
+	/// the first time it met them: 1 a character that is no word character, 2
+	/// a word character, 0 not met yet. The table is made on the first
+	/// character of two bytes.
+	pairs:  std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
 }
 
 // SAFETY: a locale object is not written once made, and `uselocale` only
@@ -940,17 +1039,16 @@ impl MultibyteWords {
 	/// `limit`, from where it stopped. `classes` is left inactive where the
 	/// thread cannot be pointed at the locale.
 	fn read(&self, classes: &mut WordClasses, line: &[u8], limit: usize) {
+		use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 		let limit = limit.min(line.len());
 		// SAFETY: `read` bytes at `rest` are readable; the all-zero
 		// `mbstate_t` is the initial conversion state; `uselocale` sets this
 		// thread's locale alone, and the previous one is put back before
 		// returning, with no await in between.
 		unsafe {
-			let previous = libc::uselocale(self.handle);
-			if previous.is_null() {
-				classes.active = false;
-				return;
-			}
+			// The thread is pointed at the locale when the first character that
+			// the table of pairs does not hold is read.
+			let mut previous: Option<libc::locale_t> = None;
 			while classes.next < limit {
 				let at = classes.next;
 				let byte = line[at];
@@ -960,17 +1058,43 @@ impl MultibyteWords {
 					(1, byte == b'_' || byte.is_ascii_alphanumeric())
 				} else {
 					let rest = &line[at..];
-					let mut state: libc::mbstate_t = std::mem::zeroed();
-					let mut wc: libc::wchar_t = 0;
-					let read =
-						mbrtowc(&mut wc, rest.as_ptr().cast(), rest.len().min(MB_LEN_MAX), &mut state);
-					// 0 is the NUL character, which a byte above 0x7F is not; the
-					// largest two values are `(size_t) -1` (an encoding error)
-					// and `(size_t) -2` (a character the line ends in).
-					if read == 0 || read >= usize::MAX - 1 {
-						(1, false)
+					let pair = rest.get(1).map(|&second| (usize::from(byte) << 8) | usize::from(second));
+					let seen = pair.map_or(0, |pair| {
+						let pairs = self.pairs.get_or_init(|| (0..65536).map(|_| AtomicU8::new(0)).collect());
+						pairs.get(pair).map_or(0, |seen| seen.load(Relaxed))
+					});
+					if seen != 0 {
+						(2, seen == 2)
 					} else {
-						(read, u32::try_from(wc).is_ok_and(|wc| iswalnum_l(wc, self.handle) != 0))
+						if previous.is_none() {
+							let switched = libc::uselocale(self.handle);
+							if switched.is_null() {
+								classes.active = false;
+								return;
+							}
+							previous = Some(switched);
+						}
+						let mut state: libc::mbstate_t = std::mem::zeroed();
+						let mut wc: libc::wchar_t = 0;
+						let read =
+							mbrtowc(&mut wc, rest.as_ptr().cast(), rest.len().min(MB_LEN_MAX), &mut state);
+						// 0 is the NUL character, which a byte above 0x7F is not; the
+						// largest two values are `(size_t) -1` (an encoding error)
+						// and `(size_t) -2` (a character the line ends in).
+						if read == 0 || read >= usize::MAX - 1 {
+							(1, false)
+						} else {
+							let word = u32::try_from(wc).is_ok_and(|wc| iswalnum_l(wc, self.handle) != 0);
+							// No character of two bytes begins a longer one in these
+							// locales, so the first two bytes tell it whatever follows.
+							if read == 2
+								&& let Some(pair) = pair
+								&& let Some(seen) = self.pairs.get().and_then(|pairs| pairs.get(pair))
+							{
+								seen.store(if word { 2 } else { 1 }, Relaxed);
+							}
+							(read, word)
+						}
 					}
 				};
 				let end = at + length;
@@ -981,7 +1105,9 @@ impl MultibyteWords {
 				classes.bits[end - classes.base] |= BOUNDARY | if word { WORD_BEFORE } else { 0 };
 				classes.next = end;
 			}
-			libc::uselocale(previous);
+			if let Some(previous) = previous {
+				libc::uselocale(previous);
+			}
 		}
 	}
 }
@@ -1487,6 +1613,160 @@ impl Drop for CharacterView {
 	}
 }
 
+/// A bracket expression of a pattern, in POSIX's syntax (its `[` and `]`
+/// included), and whether `-i` reads it.
+#[derive(Clone)]
+pub(crate) struct Bracket {
+	pub(crate) text:        Vec<u8>,
+	pub(crate) ignore_case: bool,
+}
+
+/// How many answers of [`BracketMembers`] one [`MemberCache`] keeps, and the
+/// bytes one of them takes (its key and answer in the table, and its key in
+/// the order of eviction), so that a full cache is [`MEMBER_CACHE_BYTES`].
+pub(crate) const MEMBER_CACHE_ENTRIES: usize = 8192;
+pub(crate) const MEMBER_ENTRY_BYTES: usize = 32;
+pub(crate) const MEMBER_CACHE_BYTES: usize = MEMBER_CACHE_ENTRIES * MEMBER_ENTRY_BYTES;
+
+/// What the C library said of the characters of one search, by bracket and
+/// character ([`member_key`]): a search asks once for each distinct character
+/// it reaches, and a character asked again is answered from here. The cache
+/// stops at [`MEMBER_CACHE_ENTRIES`] answers and [`MEMBER_CACHE_BYTES`] bytes
+/// and drops the oldest answer first; an answer dropped is asked again, and
+/// the library's cannot change, so a drop costs time alone.
+#[derive(Default)]
+pub(crate) struct MemberCache {
+	answers: rustc_hash::FxHashMap<u64, bool>,
+	order:   std::collections::VecDeque<u64>,
+}
+
+impl MemberCache {
+	pub(crate) fn get(&self, key: u64) -> Option<bool> {
+		self.answers.get(&key).copied()
+	}
+
+	/// Keeps `holds` for `key`, which `get` did not have.
+	pub(crate) fn insert(&mut self, key: u64, holds: bool) {
+		while self.order.len() >= MEMBER_CACHE_ENTRIES
+			|| (self.order.len() + 1) * MEMBER_ENTRY_BYTES > MEMBER_CACHE_BYTES
+		{
+			let Some(oldest) = self.order.pop_front() else { break };
+			self.answers.remove(&oldest);
+		}
+		self.answers.insert(key, holds);
+		self.order.push_back(key);
+	}
+
+	pub(crate) fn len(&self) -> usize {
+		self.order.len()
+	}
+
+	pub(crate) fn bytes(&self) -> usize {
+		self.order.len() * MEMBER_ENTRY_BYTES
+	}
+}
+
+/// The longest character, in bytes, that [`member_key`] keeps.
+pub(crate) const MEMBER_KEY_BYTES: usize = 4;
+
+/// The key of `character` (at most [`MEMBER_KEY_BYTES`] bytes) for the bracket
+/// of that number in a [`MemberCache`].
+pub(crate) fn member_key(bracket: usize, character: &[u8]) -> u64 {
+	let mut bytes = [0u8; MEMBER_KEY_BYTES];
+	bytes[..character.len()].copy_from_slice(character);
+	((bracket as u64) << 40) | ((character.len() as u64) << 32) | u64::from(u32::from_be_bytes(bytes))
+}
+
+/// What the C library's regex says of a character of more than one byte: whether
+/// each bracket expression of a pattern holds it, in the locale of a
+/// [`ByteLocale`]. GNU grep gives a bracket expression to that regex, which reads
+/// a range by the collation of the locale and a class by its tables: a
+/// bracket holds, in GB18030, the fullwidth `Ａ` under `-i` and not a hanzi, and
+/// a negated one the hanzi. Each bracket is compiled on the first character
+/// asked of it, and a character is asked as a line of its own.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) struct BracketMembers {
+	handle:   libc::locale_t,
+	brackets: Vec<AskedBracket>,
+}
+
+/// A bracket of [`BracketMembers`] and its regex, once compiled.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+struct AskedBracket {
+	text:  Option<std::ffi::CString>,
+	flags: libc::c_int,
+	regex: std::sync::OnceLock<Option<CompiledBracket>>,
+}
+
+/// A regex `regcomp` made, freed once.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+struct CompiledBracket(Box<libc::regex_t>);
+
+// SAFETY: a regex `regcomp` made is not written by `regexec`, which locks the
+// compiled program for the length of a match, so threads may share one.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe impl Send for CompiledBracket {}
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe impl Sync for CompiledBracket {}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for CompiledBracket {
+	fn drop(&mut self) {
+		// SAFETY: made by a `regcomp` that succeeded, freed once.
+		unsafe { libc::regfree(&mut *self.0) };
+	}
+}
+
+// SAFETY: as for [`MultibyteWords`]: a locale object is not written once made,
+// and `uselocale` only points the calling thread at it.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe impl Send for BracketMembers {}
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe impl Sync for BracketMembers {}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl BracketMembers {
+	/// Whether bracket number `bracket` holds `character`, the bytes of one
+	/// character of the locale.
+	pub(crate) fn holds(&self, bracket: usize, character: &[u8]) -> bool {
+		let Some(asked) = self.brackets.get(bracket) else { return false };
+		if character.len() > MB_LEN_MAX {
+			return false;
+		}
+		// SAFETY: `uselocale` sets this thread's locale alone, and the previous
+		// one is put back before returning; `regexec` reads the NUL-ended `line`
+		// and writes no match (`REG_NOSUB`).
+		unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				return false;
+			}
+			let regex = asked.regex.get_or_init(|| {
+				let text = asked.text.as_ref()?;
+				let mut regex = Box::new(std::mem::zeroed::<libc::regex_t>());
+				(libc::regcomp(&mut *regex, text.as_ptr(), asked.flags) == 0).then_some(CompiledBracket(regex))
+			});
+			let held = regex.as_ref().is_some_and(|regex| {
+				let mut line = [0 as libc::c_char; MB_LEN_MAX + 1];
+				for (slot, &byte) in line.iter_mut().zip(character) {
+					*slot = byte as libc::c_char;
+				}
+				libc::regexec(&*regex.0, line.as_ptr(), 0, std::ptr::null_mut(), 0) == 0
+			});
+			libc::uselocale(previous);
+			held
+		}
+	}
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for BracketMembers {
+	fn drop(&mut self) {
+		// SAFETY: `handle` is the copy `bracket_members` made, freed once.
+		unsafe { libc::freelocale(self.handle) };
+	}
+}
+
 /// Elsewhere GNU grep's C library is not the one asked: no characters read.
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(crate) struct CharacterView;
@@ -1519,6 +1799,17 @@ impl CharacterView {
 
 	pub(crate) fn named_form(&self, _bytes: &[u8]) -> Option<String> {
 		None
+	}
+}
+
+/// Elsewhere GNU grep's C library is not the one asked: no bracket holds a character.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) struct BracketMembers;
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+impl BracketMembers {
+	pub(crate) fn holds(&self, _bracket: usize, _character: &[u8]) -> bool {
+		false
 	}
 }
 
@@ -1573,8 +1864,28 @@ impl ByteLocale {
 		false
 	}
 
-	pub(crate) fn pattern_reads_by_byte(&self, _patterns: &[Vec<u8>]) -> bool {
+	pub(crate) fn pattern_holds_bracket(&self, _patterns: &[Vec<u8>]) -> bool {
 		false
+	}
+
+	pub(crate) fn pattern_repeats_multibyte(&self, _patterns: &[Vec<u8>]) -> bool {
+		false
+	}
+
+	pub(crate) fn character_length(&self, _bytes: &[u8]) -> usize {
+		1
+	}
+
+	pub(crate) fn lone_characters(&self) -> [bool; 256] {
+		[true; 256]
+	}
+
+	pub(crate) fn max_character_bytes(&self) -> usize {
+		1
+	}
+
+	pub(crate) fn bracket_members(&self, _brackets: &[Bracket]) -> Option<BracketMembers> {
+		None
 	}
 
 	pub(crate) fn multibyte_words(&self) -> Option<MultibyteWords> {
