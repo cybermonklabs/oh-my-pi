@@ -1217,6 +1217,8 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				cwd,
 				authStorage,
 				modelRegistry,
+				/** The scripted model, which a cold revive whose registry does not restore the transcript's falls back to. */
+				model: mock,
 				settings,
 				/** Wakes the revived child with a message, as a peer would, and waits out the turn it runs. */
 				async wake(session: AgentSession): Promise<void> {
@@ -1272,6 +1274,8 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 						getSessionId: () => "live-session",
 					},
 					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+					// The model a cold revive falls back to where the registry does not restore the transcript's.
+					model: run.model,
 				} as unknown as AgentSession;
 				const reviver = await createPersistedSubagentReviverFactory({
 					session: owner,
