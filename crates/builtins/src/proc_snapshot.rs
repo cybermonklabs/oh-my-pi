@@ -189,9 +189,33 @@ pub mod sys {
 			.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
 	}
 
+	#[cfg(test)]
+	thread_local! {
+		/// The errno this thread's [`open_pidfd`] calls fail with; 0 for none.
+		static PIDFD_OPEN_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+	}
+
+	/// Makes this thread's [`open_pidfd`] calls fail with `errno` until the
+	/// guard is dropped, as on a system that gives no pidfd.
+	#[cfg(test)]
+	pub(crate) fn fail_pidfd_opens(errno: i32) -> impl Drop {
+		struct Restore;
+		impl Drop for Restore {
+			fn drop(&mut self) {
+				PIDFD_OPEN_ERRNO.set(0);
+			}
+		}
+		PIDFD_OPEN_ERRNO.set(errno);
+		Restore
+	}
+
 	/// Opens a pidfd on whichever process holds `pid` now; callers pin identity
 	/// by re-checking [`start_time`] after the open.
 	pub fn open_pidfd(pid: i32) -> Option<OwnedFd> {
+		#[cfg(test)]
+		if PIDFD_OPEN_ERRNO.get() != 0 {
+			return None;
+		}
 		// SAFETY: pidfd_open takes scalar arguments and returns a new owned fd.
 		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
 		(fd >= 0).then(|| {
@@ -600,6 +624,41 @@ mod proc_snapshot {
 		u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
 			.ok()
 			.filter(|v| *v > 0)
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use std::{os::unix::process::ExitStatusExt as _, process::Command};
+
+		use super::{ProcInfo, sys};
+
+		/// Where the system gives no pidfd (`pidfd_open` fails with `ENOSYS`
+		/// before Linux 5.3, or with `EPERM` under a seccomp or LSM filter), a
+		/// listed process is still signalled: by its pid, once its start time
+		/// shows that the pid still names it. A listing whose start time the
+		/// pid no longer has (the pid was reused) is not signalled.
+		#[test]
+		fn without_a_pidfd_a_process_is_signalled_by_its_start_time() {
+			for errno in [libc::ENOSYS, libc::EPERM] {
+				let _no_pidfd = sys::fail_pidfd_opens(errno);
+				let mut child = Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+				let listed = ProcInfo::from_pid(child.id() as i32).expect("the sleep is listed");
+				let mut reused = listed.clone();
+				reused.stat.start_time += 1;
+				assert!(
+					!reused.signal(libc::SIGKILL, None),
+					"errno {errno}: a reused pid is not signalled"
+				);
+				assert!(child.try_wait().unwrap().is_none(), "errno {errno}: the sleep still runs");
+				let signalled = listed.signal(libc::SIGKILL, None);
+				if !signalled {
+					let _ = child.kill();
+				}
+				let status = child.wait().unwrap();
+				assert!(signalled, "errno {errno}: the listed process is signalled without a pidfd");
+				assert_eq!(status.signal(), Some(libc::SIGKILL), "errno {errno}: killed by the signal");
+			}
+		}
 	}
 }
 
