@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { ObservedPromptCacheEntry } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-status";
@@ -20,6 +22,7 @@ import {
 	type MessagesRequest,
 	mockGatewayFetch,
 	mockHindsightGatewayFetch,
+	textOf,
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
 
@@ -43,6 +46,8 @@ interface ProcessInputs {
 	recall?: string;
 	/** The entry lifetime the gateway's replies report their cache writes under; no split unless given. */
 	cacheWriteTtl?: "5m" | "1h";
+	/** The extensions the process loads, as the CLI loads them; none unless given. */
+	extensions?: ExtensionFactory[];
 }
 
 interface ProcessRun {
@@ -170,6 +175,7 @@ describe("system prompt of a resumed session", () => {
 			contextFiles:
 				inputs.agentsMd === undefined ? undefined : [{ path: tempDir.join("AGENTS.md"), content: inputs.agentsMd }],
 			skills: [],
+			extensions: inputs.extensions,
 		});
 		try {
 			if (inputs.recall !== undefined) await session.settleMemoryBackend();
@@ -1295,4 +1301,196 @@ describe("system prompt of a resumed session", () => {
 		expect(notices[0]).toContain("Build with bazel.");
 		expect(keptNotices).toBe(1);
 	}, 60_000);
+
+	/**
+	 * An extension that registers `legion` and turns it on in its `session_start` handler, as pi-legion does: the
+	 * session is built, and its stored prompt restored, before the tool is in the registry, and `eval`'s description
+	 * lists it from then on.
+	 */
+	const legionExtension: ExtensionFactory = pi => {
+		pi.on("session_start", async () => {
+			pi.registerTool({
+				name: "legion",
+				label: "Legion",
+				description: "Reports this session's phase to the Legion daemon.",
+				parameters: type({}),
+				defaultInactive: true,
+				async execute() {
+					return { content: [{ type: "text", text: "reported" }] };
+				},
+			});
+			await pi.setActiveTools([...pi.getActiveTools(), "legion"]);
+		});
+	};
+
+	/** An extension whose tool is on from the start: the session mounts it under `xd://`, as it does Envoy's devices. */
+	const envoyExtension: ExtensionFactory = pi => {
+		pi.registerTool({
+			name: "envoy_inbox",
+			label: "Envoy inbox",
+			description: "Lists this session's newest Envoy deliveries.",
+			parameters: type({}),
+			async execute() {
+				return { content: [{ type: "text", text: "no deliveries" }] };
+			},
+		});
+	};
+
+	/** The CLI's startup after the session is built: the extensions' `session_start` handlers run. */
+	const startExtensions = (session: AgentSession) =>
+		initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+
+	/** An Envoy card's arrival: a custom message that starts a run of its own, which the call waits out. */
+	async function deliverCard(session: AgentSession, text: string): Promise<void> {
+		await session.sendCustomMessage(
+			{ customType: "envoy-card", content: text, display: true },
+			{ triggerTurn: true },
+		);
+		await session.waitForIdle();
+	}
+
+	/** `eval`'s description in `request`'s tool definitions. */
+	function evalDescription(request: MessagesRequest | undefined): string | undefined {
+		return request?.tools?.find(tool => tool.name === "eval")?.description;
+	}
+
+	/** Each `xd://` mount notice the messages of `request` carry. */
+	function mountNotices(request: MessagesRequest): string[] {
+		return textOf(request.messages)
+			.split("<system-notice>")
+			.slice(1)
+			.filter(rest => rest.startsWith("\nxd:// device inventory changed."))
+			.map(rest => rest.slice(0, rest.indexOf("</system-notice>")));
+	}
+
+	// The Legion launch: pi-legion turns `legion` on at `session_start`, after the startup build, and the first run
+	// after a restart is an Envoy card's. The stored prompt is restored with the tool names its record lists, so
+	// `eval`'s description lists `legion` as the transcript's last request did, and the cache entry stays readable. A
+	// rebuild before the extensions start that renders this process's own build again (a memory backend refreshing
+	// the prompt) keeps those names too: only a rebuild that changes the prompt takes in this process's.
+	for (const [startup, rebuildFirst] of [
+		["", false],
+		[" after a startup rebuild", true],
+	] as const) {
+		it(`R4: a restart whose extension turns a tool on at session start keeps the stored prompt and the transcript's tool definitions for a card's run${startup}`, async () => {
+			using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+			await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+			const live = await runProcess(
+				tempDir,
+				{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, extensions: [legionExtension] },
+				["first"],
+				undefined,
+				startExtensions,
+			);
+			const resumed = await runProcess(
+				tempDir,
+				{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, extensions: [legionExtension] },
+				[],
+				live.sessionFile,
+				async session => {
+					if (rebuildFirst) await session.refreshBaseSystemPrompt();
+					await startExtensions(session);
+					await deliverCard(session, "A phase card arrived.");
+				},
+			);
+
+			const lastBefore = live.requests.at(-1);
+			const [first] = resumed.requests;
+			if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+			// Precondition: the transcript's last request listed `legion` among the tools a cell calls.
+			expect(evalDescription(lastBefore)).toContain("`legion`");
+			expect({
+				continues: continuesCachedPrompt(lastBefore, first),
+				difference: firstPromptDifference(lastBefore, first),
+			}).toEqual({ continues: true, difference: undefined });
+			expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(lastBefore.system));
+			expect(evalDescription(first)).toBe(evalDescription(lastBefore));
+			expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(lastBefore.tools));
+			const notices = instructionSectionNotices(first);
+			expect(notices).toHaveLength(1);
+			expect(notices[0]).toContain(tempDir.join("AGENTS.md"));
+			expect(notices[0]).toContain("Build with ninja.");
+			// Nothing changed in the tool set since the transcript's last request: no mount notice.
+			expect(mountNotices(first)).toEqual([]);
+		}, 30_000);
+	}
+
+	// A top-level tool the stored record names that this process never registers changes the tool list itself, which
+	// comes first in cache order: the entry cannot be read, so the stored prompt goes, and this process's own build
+	// lists the tool nowhere, `eval`'s description included, leaving no notice to take it back.
+	it("R4: a restart without a top-level tool the stored prompt lists sends this process's own build, which lists the tool nowhere", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, extensions: [legionExtension] },
+			["first"],
+			undefined,
+			startExtensions,
+		);
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+			[],
+			live.sessionFile,
+			async session => {
+				await startExtensions(session);
+				await deliverCard(session, "A phase card arrived.");
+			},
+		);
+
+		const lastBefore = live.requests.at(-1);
+		const [first] = resumed.requests;
+		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+		// Precondition: the transcript's last request declared `legion` at the top level and listed it to cells.
+		expect(lastBefore.tools?.map(tool => tool.name)).toContain("legion");
+		expect(evalDescription(lastBefore)).toContain("`legion`");
+		expect(first.tools?.map(tool => tool.name)).not.toContain("legion");
+		expect(evalDescription(first)).not.toContain("`legion`");
+		const system = withoutCacheControl(first.system);
+		expect(system).not.toContain("`legion`");
+		expect(system).toContain("Build with ninja.");
+		expect(instructionSectionNotices(first)).toEqual([]);
+		expect(textOf(first.messages)).not.toContain("Tool availability changed.");
+	}, 30_000);
+
+	// A device the stored record names that this process never registers (its extension is not loaded): the stored
+	// prompt's catalog and `eval`'s description list it as the transcript's last request did, so the cache entry stays
+	// readable, and the request's mount notice tells the model it is gone.
+	it("R4: a restart without a device the stored prompt lists keeps the stored prompt and tells the model the device is gone", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, extensions: [legionExtension, envoyExtension] },
+			["first"],
+			undefined,
+			startExtensions,
+		);
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, extensions: [legionExtension] },
+			[],
+			live.sessionFile,
+			async session => {
+				await startExtensions(session);
+				await deliverCard(session, "A phase card arrived.");
+			},
+		);
+
+		const lastBefore = live.requests.at(-1);
+		const [first] = resumed.requests;
+		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+		// Precondition: the transcript's last request offered the device in the catalog and to cells.
+		expect(textOf(lastBefore.system)).toContain("xd://envoy_inbox");
+		expect(evalDescription(lastBefore)).toContain("`envoy_inbox`");
+		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(lastBefore.system));
+		expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(lastBefore.tools));
+		const gone = mountNotices(first);
+		expect(gone).toHaveLength(1);
+		expect(gone[0]).toContain("Unmounted; writes fail:\n- xd://envoy_inbox");
+		const notices = instructionSectionNotices(first);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("Build with ninja.");
+	}, 30_000);
 });

@@ -1882,9 +1882,6 @@ export class SessionTools {
 		// A reply binds the startup prompt as it binds a rebuilt one ({@link #implicitRebuildBinding}): a roster change
 		// held out of it re-renders against the roster it was built from.
 		this.#recordPromptRoster(this.#startupListing.toolNames);
-		const restoredReply = this.#latestReply();
-		this.#restoredTranscript = restoredReply && { reply: restoredReply, promptDigest: this.recordedPromptDigest() };
-		this.#restoreTranscriptPrompt();
 		this.#skills = options.skills ?? [];
 		this.#promptSkills = this.#skills;
 		this.#skillWarnings = options.skillWarnings ?? [];
@@ -1900,6 +1897,10 @@ export class SessionTools {
 		for (const name of this.#xdev?.mountedNames ?? []) this.#enabledToolNames.add(name);
 		this.#mergeDiscoveredSkillPaths = options.mergeDiscoveredSkillPaths === true;
 		this.#promptSurface = this.#derivePromptSurface();
+		// After the surface: a restored transcript prompt puts the eval tool names its record lists in it.
+		const restoredReply = this.#latestReply();
+		this.#restoredTranscript = restoredReply && { reply: restoredReply, promptDigest: this.recordedPromptDigest() };
+		this.#restoreTranscriptPrompt();
 		this.#promptModelKey = this.#currentPromptModelKey();
 		this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 	}
@@ -2328,16 +2329,24 @@ export class SessionTools {
 
 	/** Canonical and unambiguous wire names accepted by the eval bridge. */
 	getEvalBridgeToolNames(): string[] {
-		const names = new Set<string>();
-		for (const name of this.getEnabledToolNames()) {
+		return this.#evalBridgeNames(this.getEnabledToolNames().filter(name => this.#toolRegistry.has(name)));
+	}
+
+	/**
+	 * `names` in the form the eval bridge accepts them ({@link getEvalBridgeToolNames}): each one a cell may call, in
+	 * order, with the wire name its registered tool answers to after it. A name the registry lacks stays as it is.
+	 */
+	#evalBridgeNames(names: Iterable<string>): string[] {
+		const bridged = new Set<string>();
+		for (const name of names) {
 			const tool = this.#toolRegistry.get(name);
-			if (!tool || !isEvalBridgeToolCallable(tool)) continue;
-			names.add(name);
-			if (tool.customWireName && this.#resolveToolWireName(tool.customWireName) === tool) {
-				names.add(tool.customWireName);
+			if (!isEvalBridgeToolCallable(tool ?? { name })) continue;
+			bridged.add(name);
+			if (tool?.customWireName && this.#resolveToolWireName(tool.customWireName) === tool) {
+				bridged.add(tool.customWireName);
 			}
 		}
-		return [...names];
+		return [...bridged];
 	}
 
 	/** Exact registry names shadow wire aliases, including when the exact tool is disabled. */
@@ -3336,7 +3345,7 @@ export class SessionTools {
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 				// Publish the exact surface the prompt rendered with — never
 				// re-derive from live settings, which could diverge mid-flight.
-				this.#promptSurface = candidateSurface ?? this.#promptSurface;
+				this.#promptSurface = this.#committedSurface(candidateSurface ?? this.#promptSurface);
 			} else if (frozenSignature) {
 				this.#lastAppliedToolSignature = frozenSignature;
 				this.#promptRosterHeld = true;
@@ -3984,6 +3993,14 @@ export class SessionTools {
 		// The transcript's requests carried the stored roster, devices and skills: a request's roster, mount and skill
 		// notices tell what differs now.
 		this.#basePromptListing = storedPromptListing(stored);
+		// So `eval`'s description lists the tools the record names, as those requests' did: tools that register or turn
+		// on later (an extension's `session_start`) leave the tool definitions as the transcript's last request declared
+		// them, and a listed one this process lacks is told gone by those notices. Without `xd://` state no device is
+		// enabled, and no mount notice could tell one gone.
+		this.#promptSurface = {
+			...this.#promptSurface,
+			evalToolNames: this.#evalBridgeNames([...stored.toolNames, ...(this.#xdev ? stored.xdevNames : [])]),
+		};
 		return true;
 	}
 
@@ -4023,6 +4040,17 @@ export class SessionTools {
 		if (!restored || restored.before.size === 0 || !sameItems(built, restored.base)) return built;
 		this.#recordOwnBuild(built, settingsRead);
 		return this.#baseSystemPrompt;
+	}
+
+	/**
+	 * The surface a commit that rendered `candidate` publishes: `candidate`, but while the kept restored transcript
+	 * prompt is still the base after the commit, with `eval`'s tool names as committed, the ones its record lists
+	 * ({@link #restoreStoredPrompt}). Only a commit of another base takes in this process's; until then a tool-set
+	 * change rides the roster and mount notices, as it does mid-session.
+	 */
+	#committedSurface(candidate: PromptSurface): PromptSurface {
+		if (!this.#keptRestoredPrompt()) return candidate;
+		return { ...candidate, evalToolNames: this.#promptSurface.evalToolNames };
 	}
 
 	/**
@@ -6583,7 +6611,8 @@ export class SessionTools {
 		const built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate);
 		// A rebuild that renders the build the base stands in for again changes nothing of its own: the base keeps
 		// its bytes. Under a held settings rebuild the tool definitions keep theirs too; otherwise they follow this
-		// process's state, as its own build's would.
+		// process's state, as its own build's would, but for `eval`'s tool names while the base is the kept restored
+		// transcript prompt ({@link #committedSurface}).
 		const standIn = this.#baseStandIn;
 		if (
 			standIn?.base === previousBaseSystemPrompt &&
@@ -6622,7 +6651,7 @@ export class SessionTools {
 				this.#baseSystemPrompt = this.#committedBase(built.systemPrompt, built.settingsRead);
 				this.#promptSettingsRead = built.settingsRead ?? NO_SETTINGS;
 				this.#promptUnreadChanges = NO_SETTINGS;
-				this.#promptSurface = candidate;
+				this.#promptSurface = this.#committedSurface(candidate);
 				this.#host.clearMemoryPromotionSnapshot();
 				if (!sameItems(previousBaseSystemPrompt, this.#baseSystemPrompt)) {
 					this.#host.clearInheritedProviderPromptCacheKey();
@@ -6680,7 +6709,7 @@ export class SessionTools {
 				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== base) return true;
 				if (render) this.#recordOwnBuild(render.systemPrompt, render.settingsRead);
-				this.#promptSurface = candidate;
+				this.#promptSurface = this.#committedSurface(candidate);
 				this.#host.clearMemoryPromotionSnapshot();
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
