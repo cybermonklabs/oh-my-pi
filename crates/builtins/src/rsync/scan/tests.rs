@@ -510,6 +510,8 @@ fn sender_flist_size_counts_only_bytes_written_out() {
 	// R2. Reference (`rsync -a --stats src/ dst/`): "File list size: 0". The list sits in
 	// the output buffer while it is built, so nothing reaches the fd before it is done.
 	let tmp = fixture();
+	// SEAM (evidence only): a directory the scan cannot open (as a non-root user).
+	std::fs::set_permissions(tmp.path().join("src/a/b"), std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
 	for inc in [false, true] {
 		let ctx = ctx_for(base_opts(), proto(33, inc), inc, true, tmp.path());
 		let (bytes, _) = scan(&ctx, &["src/"], None);

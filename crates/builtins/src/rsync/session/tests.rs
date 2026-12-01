@@ -565,6 +565,8 @@ fn checksum_mode_catches_same_size_and_time() {
 	let dir = tempfile::tempdir().unwrap();
 	let src = dir.path().join("src");
 	make_tree(&src);
+	// SEAM (evidence only): a source file the sender cannot open (as a non-root user).
+	fs::set_permissions(src.join("sub/b"), std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
 	let (code, _, err) = run(&["-a", "src/", "dst/"], dir.path());
 	assert_eq!((code, err.as_str()), (0, ""));
 	let target = dir.path().join("dst/a");
