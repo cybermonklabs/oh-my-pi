@@ -815,6 +815,8 @@ export class ReviveEnv {
 			},
 			// A root session's tool session gives its own session id as a spawn's credential source.
 			getCredentialSourceSessionId: () => sessionId,
+			// Its session id too, as a main session's tool session gives it: the root a spawn from it names.
+			getSessionId: () => sessionId,
 			contextFiles: this.fixtures.contextFiles,
 			skills: this.fixtures.skills,
 			rules: this.fixtures.rules,
