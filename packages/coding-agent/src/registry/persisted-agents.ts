@@ -33,7 +33,7 @@ import {
 	qualifyPersistedAgentId,
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
-import { metadataPrefixChunks } from "./persisted-agent-prefix";
+import { metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
@@ -517,20 +517,23 @@ async function readPersistedAgentMetadata(
 	let history: AgentHistorySummary = {};
 	let hasSessionInit = false;
 	let hasConversation = false;
+	let records = 0;
 	// The advisor recorder writes a header and messages, never a `session_init`
 	// or a `model_change`, so an advisor row takes only the header's timestamp.
 	const advisor = isAdvisorTranscriptName(path.basename(sessionFile));
 	// A full rewrite between two chunks fails the read: read it again from its start.
-	const scan = (prefixBytes?: number) =>
+	const scan = (chunks?: () => AsyncIterable<Uint8Array>) =>
 		retryRacedRead(() => {
 			createdAt = undefined;
 			activity = undefined;
 			history = {};
 			hasSessionInit = false;
 			hasConversation = false;
+			records = 0;
 			return visitEntriesFromFileStream(
 				sessionFile,
 				entry => {
+					records++;
 					const record = recordOf(entry);
 					if (!record) return;
 					if (record.type === "session") {
@@ -581,7 +584,7 @@ async function readPersistedAgentMetadata(
 				{
 					maxRecords: MAX_METADATA_LINES,
 					storage,
-					chunks: prefixBytes === undefined ? undefined : metadataPrefixChunks(storage, sessionFile, prefixBytes),
+					chunks: chunks?.(),
 				},
 			);
 		});
@@ -589,13 +592,21 @@ async function readPersistedAgentMetadata(
 		if (storage instanceof FileSessionStorage) {
 			await scan();
 		} else {
-			await scan(METADATA_FIRST_READ_BYTES);
+			await scan(() => metadataPrefixChunks(storage, sessionFile, METADATA_FIRST_READ_BYTES));
 			if (!advisor && !hasSessionInit && (stat?.size ?? 0) > METADATA_FIRST_READ_BYTES) {
-				await scan(MAX_METADATA_PREFIX_BYTES);
+				await scan(() => metadataPrefixChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES));
 			}
-			// Older or oversized prefixes may not expose an init in the bounded
-			// read. Keep the existing replay for those journals.
-			if (!advisor && !hasSessionInit) await scan();
+			// A record of more than a MiB can come before the init (a large tool
+			// output, a seance fork's copied conversation). Read on a window at a
+			// time: a chunked read yields a body stored in its row whole. A scan that
+			// already visited the record cap would only end where it did.
+			if (!advisor && !hasSessionInit && records < MAX_METADATA_LINES) {
+				await scan(
+					storage.readTextFrom
+						? () => metadataWindowChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES)
+						: undefined,
+				);
+			}
 		}
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band by the stream

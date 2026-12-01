@@ -14,7 +14,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
-import { line, MiB, raceAfterFirstChunk, TIMESTAMP } from "../session/chunked-read-race";
+import { line, MiB, type PartRace, partRace, raceAfterFirstChunk, TIMESTAMP } from "../session/chunked-read-race";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL } from "../session/sql-session-lease-fixture";
 
 const ID = "01a1f000-0000-7000-8000-0000000000a1";
@@ -74,7 +74,7 @@ const userTurn = line({
 });
 
 /** A session and its subagent `Worker`'s transcript, written by one store and read through another. */
-async function roster(db: LeaseDb, worker: string[]) {
+async function roster(db: LeaseDb, worker: string[], wrap?: PartRace["wrap"]) {
 	const sessionFile = path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
 	const workerFile = path.join(sessionFile.slice(0, -".jsonl".length), "Worker.jsonl");
 	const holder = await db.open({ lease: STILL });
@@ -84,7 +84,7 @@ async function roster(db: LeaseDb, worker: string[]) {
 	);
 	await holder.writeLinesAtomic(workerFile, worker);
 	await holder.drain();
-	const reader = await db.open({ lease: STILL });
+	const reader = await db.open({ lease: STILL, wrap });
 	const rewrite = async (next: string[]) => {
 		await holder.writeLinesAtomic(workerFile, next, { expectedSize: holder.statSync(workerFile).size });
 		await holder.drain();
@@ -116,13 +116,14 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				]).toContainEqual({ requests: metrics?.requests ?? 0, cost: metrics?.cost ?? 0 });
 			}, 120_000);
 
-			it("restores the subagent with one body's metadata when the metadata read is raced after its first chunk", async () => {
+			it("restores the subagent with one body's metadata when its 1 MiB readSlices statement is raced", async () => {
 				// If this regresses, a parked subagent whose SQL transcript another process rewrote while the hub
 				// loaded is missing from the Agent Hub: its contract line past the first chunk goes unread.
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const body = (agent: string, fill: string) => [header, pad(fill), sessionInit(agent), userTurn];
-				const { sessionFile, workerFile, reader, rewrite, registry } = await roster(db, body("scout", "a"));
-				const race = raceAfterFirstChunk(reader, workerFile, () => rewrite(body("reviewer", "b")));
+				const race = partRace();
+				const { sessionFile, reader, rewrite, registry } = await roster(db, body("scout", "a"), race.wrap);
+				race.arm(() => rewrite(body("reviewer", "b")));
 
 				await registerPersistedSubagents(registry, sessionFile, { hydrateHistory: false, storage: reader });
 

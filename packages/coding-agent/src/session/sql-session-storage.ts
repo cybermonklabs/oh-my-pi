@@ -868,8 +868,8 @@ const SQLITE_MAX_ROWID = 2n ** 63n - 1n;
  * session row's own content from that byte on, whole: a journal an older
  * version stored in its row alone comes back entire from the first query.
  * The Agent Hub roster's metadata read therefore asks for a bounded prefix
- * (`readTextSlices`), and reads chunks only for a subagent transcript whose
- * first MiB holds no `session_init`.
+ * (`readTextSlices`), and past a subagent transcript's first MiB reads on a
+ * window at a time (`readTextFrom`), never in chunks.
  */
 const FIRST_PAGE_SPAN_BYTES = 1024 * 1024;
 /**
