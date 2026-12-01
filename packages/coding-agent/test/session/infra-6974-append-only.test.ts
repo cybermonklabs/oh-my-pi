@@ -1,0 +1,1036 @@
+import { expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import { type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { refreshAgentDiscovery } from "@oh-my-pi/pi-coding-agent/task";
+import { cfgComputerEnabled, cfgTodoEnabled, cfgToolsMaxTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { type } from "@oh-my-pi/omptype";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import {
+	answer as messagesAnswer,
+	GATEWAY,
+	gatewaySessionOptions,
+	heldOpen,
+	textOf,
+	toolCallAnswer,
+} from "../helpers/anthropic-gateway";
+import { asGlobalFetch } from "../helpers/fetch-mock";
+import {
+	apiOpenAIModelsYml,
+	appendOnlyGatewayModelsYml,
+	continuesResponsesPrefix,
+	firstResponsesDifference,
+	type GatewayRequest,
+	OPENAI_BASE_URL,
+	RESPONSES_GATEWAY_BASE_URL,
+	type ResponsesInputItem,
+	responsesTextAnswer,
+	responsesToolCallAnswer,
+} from "../helpers/openai-gateway";
+
+const MINUTE = 60_000;
+const GPT62 = "gpt-6.2-sol";
+const GPT61 = "gpt-6.1-sol";
+const OPUS = "claude-opus-5-5";
+const TARGETS = [
+	{ name: "gpt-6.2-sol gateway", model: GPT62, direct: false },
+	{ name: "gpt-6.2-sol api.openai.com", model: GPT62, direct: true },
+	{ name: OPUS, model: OPUS, direct: false },
+	{ name: GPT61, model: GPT61, direct: false },
+] as const;
+type Target = (typeof TARGETS)[number];
+
+interface WireRequest extends GatewayRequest {
+	model: string;
+	previous_response_id?: string;
+}
+
+interface RecordedRequest {
+	body: WireRequest;
+	logical: WireRequest;
+	compact: boolean;
+}
+
+type Reply = (request: WireRequest, turn: number, messages: boolean) => Response | undefined;
+
+/** Both routes are needed when a single session changes providers. Reconstruct deltas from emitted SSE output. */
+function captureRequests(reply?: Reply) {
+	const requests: RecordedRequest[] = [];
+	const anchors = new Map<string, ResponsesInputItem[]>();
+	const errors: string[] = [];
+	const spy = vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (url, init) => {
+			const address = String(url);
+			if (address === new URL(OPENAI_BASE_URL).origin && init?.method === "HEAD") return new Response(null);
+			const messages = address === `${GATEWAY}/v1/messages`;
+			const responses = [OPENAI_BASE_URL, RESPONSES_GATEWAY_BASE_URL].some(base => address === `${base}/responses`);
+			const compact = [OPENAI_BASE_URL, RESPONSES_GATEWAY_BASE_URL].some(
+				base => address === `${base}/responses/compact`,
+			);
+			if (!messages && !responses && !compact) {
+				errors.push(address);
+				throw new Error(`Unexpected request to ${address}`);
+			}
+			const body = JSON.parse(requestBodyText(init) ?? "{}") as WireRequest;
+			const anchor = body.previous_response_id && anchors.get(body.previous_response_id);
+			if (body.previous_response_id && !anchor) {
+				errors.push(`Unknown response anchor ${body.previous_response_id}`);
+				throw new Error(errors.at(-1));
+			}
+			const logical = anchor ? { ...body, input: [...anchor, ...(body.input ?? [])] } : body;
+			requests.push({ body, logical, compact });
+			if (compact)
+				return Response.json({ output: [{ type: "compaction", encrypted_content: "fixture-compaction" }] });
+			const turn = requests.length;
+			const response =
+				reply?.(body, turn, messages) ??
+				(messages
+					? messagesAnswer(turn, { cacheWriteTokens: 100, cacheWriteTtl: "1h" })
+					: responsesTextAnswer(turn, `seen ${turn}`));
+			if (responses && address === `${OPENAI_BASE_URL}/responses` && response.ok) {
+				// A delta is anchored to the prior logical input and the native items that reply generated.
+				const stream = await response.clone().text();
+				const output: ResponsesInputItem[] = [];
+				for (const frame of stream.split("\n\n")) {
+					if (!frame.startsWith("data: {")) continue;
+					const event = JSON.parse(frame.slice(6));
+					if (event.type === "response.output_item.done") {
+						// Response IDs and lifecycle status cannot be replayed as these input types.
+						const { id: _id, status: _status, ...item } = event.item;
+						output.push(item);
+					}
+					if (event.type === "response.completed") {
+						anchors.set(event.response.id, [...(logical.input ?? []), ...output]);
+					}
+				}
+			}
+			return response;
+		}),
+	);
+	return { requests, errors, restore: () => spy.mockRestore() };
+}
+
+async function writeModels(dir: TempDir, target: Target): Promise<void> {
+	// Leave the platform transport default in charge of chaining, rather than inheriting the gateway's opt-out.
+	const models = target.direct
+		? apiOpenAIModelsYml().replace("    compat:\n      statefulResponses: false\n", "")
+		: appendOnlyGatewayModelsYml();
+	await Bun.write(dir.join("models.yml"), models);
+}
+
+function findModel(registry: ModelRegistry, id: string): Model {
+	const model = registry.find(id === OPUS ? "anthropic" : "openai", id);
+	if (!model) throw new Error(`Missing model ${id}`);
+	return model;
+}
+
+interface SessionFixture {
+	session: AgentSession;
+	settings: Settings;
+	registry: ModelRegistry;
+	dir: TempDir;
+	setClock(minutes: number): void;
+}
+
+async function withSession(
+	dir: TempDir,
+	target: Target,
+	options: CreateAgentSessionOptions,
+	steps: (fixture: SessionFixture) => Promise<void>,
+	setClock: SessionFixture["setClock"],
+): Promise<void> {
+	const authStorage = createInMemoryAuthStorage();
+	const registry = new ModelRegistry(authStorage, dir.join("models.yml"));
+	const settings = options.settings ?? Settings.isolated(defaultSettings);
+	try {
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			toolNames: ["read", "bash"],
+			contextFiles: [{ path: dir.join("AGENTS.md"), content: "Check the build output." }],
+			skills: [],
+			...options,
+			authStorage,
+			modelRegistry: registry,
+			settings,
+			model: findModel(registry, target.model),
+		});
+		try {
+			await steps({ session, settings, registry, dir, setClock });
+		} finally {
+			await session.dispose();
+		}
+	} finally {
+		authStorage.close();
+	}
+}
+
+const defaultSettings = {
+	"providers.cacheRetention": "long",
+	"compaction.enabled": false,
+	"compaction.supersedeReads": false,
+	"compaction.dropUseless": false,
+	"retry.enabled": false,
+	"features.unexpectedStopDetection": "none",
+} as const;
+
+interface Row {
+	options?: CreateAgentSessionOptions;
+	drive(fixture: SessionFixture): Promise<void>;
+	reopen?: {
+		options: CreateAgentSessionOptions;
+		drive(fixture: SessionFixture): Promise<void>;
+	};
+	reply?: Reply;
+	assert?(requests: RecordedRequest[], fixture: SessionFixture): void;
+	/** Rows with an explicit boundary or retry compare their own request pairs. */
+	customPrefix?: boolean;
+	count: number;
+}
+
+function inventory(name: string, scenario: (target: Target, dir: TempDir) => Row): void {
+	for (const target of TARGETS) {
+		it(`${name} / ${target.name}`, async () => {
+			using dir = TempDir.createSync("@pi-append-only-");
+			await writeModels(dir, target);
+			const row = scenario(target, dir);
+			const capture = captureRequests(row.reply);
+			const realNow = Date.now.bind(Date);
+			const clock = vi.spyOn(Date, "now");
+			const setClock = (minutes: number) => clock.mockImplementation(() => realNow() + minutes * MINUTE);
+			try {
+				const verify = async (fixture: SessionFixture) => {
+					expect(capture.errors, "requests outside the scripted routes or missing chain anchors").toEqual([]);
+					const { requests } = capture;
+					expect(
+						requests.map(request => request.body.model),
+						"request count or routing differs",
+					).toHaveLength(row.count);
+					const primary = requests.filter(request => !request.compact && request.body.model === GPT62);
+					const controls = requests.filter(request => request.body.model !== GPT62);
+					if (controls.length) {
+						for (const { body } of controls) {
+							expect(body.input?.some(item => item.type === "additional_tools") ?? false).toBe(false);
+						}
+						await expectControlSnapshot(controls, fixture);
+					}
+					if (target.model === GPT62) {
+						expect(primary.length, "no main request used GPT-6.2").toBeGreaterThan(0);
+						if (target.direct && name === "effort-change") {
+							expect(
+								primary.some(request => request.body.previous_response_id),
+								"platform requests did not chain",
+							).toBe(true);
+						}
+						if (!row.customPrefix) expectSequence(primary.map(request => request.logical));
+						row.assert?.(requests, fixture);
+					}
+				};
+				let sessionFile: string | undefined;
+				await withSession(
+					dir,
+					target,
+					row.options ?? {},
+					async fixture => {
+						await row.drive(fixture);
+						if (!row.reopen) {
+							await verify(fixture);
+							return;
+						}
+						await fixture.session.sessionManager.flush();
+						sessionFile = fixture.session.sessionManager.getSessionFile();
+					},
+					setClock,
+				);
+				if (row.reopen) {
+					if (!sessionFile) throw new Error("Expected a persisted session to reopen in this process");
+					const manager = await SessionManager.open(sessionFile, dir.join("sessions"));
+					const reopened = row.reopen;
+					await withSession(
+						dir,
+						target,
+						{ ...reopened.options, sessionManager: manager },
+						async fixture => {
+							await reopened.drive(fixture);
+							await verify(fixture);
+						},
+						setClock,
+					);
+				}
+			} finally {
+				clock.mockRestore();
+				capture.restore();
+			}
+		}, 60_000);
+	}
+}
+
+function normalizeBody(body: WireRequest, { dir, session }: SessionFixture): string {
+	// Only machine/run identities are replaced: workspace paths, session/cache keys, generated IDs, and dates.
+	return JSON.stringify(body, (key, value: unknown) => {
+		if (key === "prompt_cache_key" || key === "user" || key === "safety_identifier") return "<key>";
+		if (typeof value !== "string") return value;
+		return value
+			.replaceAll(dir.path(), "<workspace>")
+			.replaceAll(session.sessionManager.getSessionId(), "<session>")
+			.replace(/\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?\b/g, "<date>");
+	});
+}
+
+async function expectControlSnapshot(controls: RecordedRequest[], fixture: SessionFixture): Promise<void> {
+	const bodies = controls.map(request => normalizeBody(request.body, fixture));
+	const digests = controls.map(({ body }, index) => {
+		const json = bodies[index]!;
+		return {
+			sha256: new Bun.CryptoHasher("sha256").update(json).digest("hex"),
+			bytes: Buffer.byteLength(json),
+			tools: body.tools?.flatMap(tool => (isRecord(tool) && typeof tool.name === "string" ? [tool.name] : [])) ?? [],
+			...(body.messages
+				? {
+						systemBlocks: Array.isArray(body.system) ? body.system.length : Number(body.system !== undefined),
+						messages: body.messages.map(message => message.role),
+					}
+				: { input: body.input?.map(item => [item.type, item.role].filter(Boolean).join("/")) ?? [] }),
+		};
+	});
+	try {
+		expect(digests).toMatchSnapshot();
+	} catch (cause) {
+		// Keep the normalized JSON that produced the actual digest after fixture cleanup.
+		const diagnosticDir = await TempDir.create("@pi-append-only-snapshot-");
+		await Promise.all(bodies.map((body, index) => Bun.write(diagnosticDir.join(`request-${index + 1}.json`), body)));
+		throw new Error(
+			`Request snapshot differs. Normalized bodies in request order: ${diagnosticDir.path()}\n${cause}`,
+			{
+				cause,
+			},
+		);
+	}
+}
+
+function expectPrefix(earlier: GatewayRequest, later: GatewayRequest): void {
+	expect({
+		continues: continuesResponsesPrefix(earlier, later),
+		difference: firstResponsesDifference(earlier, later),
+	}).toEqual({ continues: true, difference: undefined });
+}
+
+function expectSequence(requests: GatewayRequest[]): void {
+	for (const [i, request] of requests.entries()) {
+		if (i > 0) expectPrefix(requests[i - 1]!, request);
+	}
+}
+
+function tail(before: GatewayRequest, after: GatewayRequest): ResponsesInputItem[] {
+	return (after.input ?? []).slice(before.input?.length ?? 0);
+}
+
+function wireNotices(before: GatewayRequest, after: GatewayRequest): ResponsesInputItem[] {
+	return tail(before, after).filter(item => item.role === "developer");
+}
+
+function customTypes(session: AgentSession): string[] {
+	return session.messages.flatMap(message => (message.role === "custom" ? [message.customType] : []));
+}
+
+function expectPromptChange(
+	before: GatewayRequest,
+	after: GatewayRequest,
+	session: AgentSession,
+	...parts: string[]
+): void {
+	const appended = tail(before, after);
+	const notices = appended.filter(item => item.role === "developer");
+	expect(notices.length, `number of appended developer items for ${parts.join(", ")}`).toBe(1);
+	for (const part of parts) expect(textOf(notices), "appended developer text").toContain(part);
+	expect(appended.indexOf(notices[0]!), "the prompt-change item must precede the new user turn").toBeLessThan(
+		appended.findLastIndex(item => item.role === "user"),
+	);
+	expect(
+		session.messages.filter(message => message.role === "custom" && message.customType === "system-prompt-change"),
+		"hidden prompt-change records",
+	).toMatchObject([{ display: false }]);
+}
+
+function logical(requests: RecordedRequest[]): WireRequest[] {
+	return requests.filter(request => !request.compact && request.body.model === GPT62).map(request => request.logical);
+}
+
+async function changePersonality({ session, settings }: SessionFixture): Promise<void> {
+	const previous = cfgPersonality.get(settings);
+	cfgPersonality.override(settings, "pragmatic");
+	await session.refreshBaseSystemPrompt(undefined, { settingsChange: [{ setting: cfgPersonality, previous }] });
+}
+
+inventory("settings-change", () => ({
+	count: 4,
+	async drive(fixture) {
+		const { session, setClock } = fixture;
+		await session.prompt("First turn.");
+		await changePersonality(fixture);
+		setClock(1);
+		await session.prompt("After the setting changes.");
+		setClock(7);
+		await session.prompt("After the hold deadline.");
+		setClock(70);
+		await session.prompt("After the cache expires.");
+	},
+	assert(requests, { session }) {
+		const [first, changed, due, lapsed] = logical(requests);
+		expectPromptChange(first!, changed!, session, "Pragmatic, effective senior engineer");
+		expect(wireNotices(changed!, due!), "extra developer item at hold deadline").toEqual([]);
+		expect(wireNotices(due!, lapsed!), "extra developer item after lapse").toEqual([]);
+		expect(customTypes(session)).not.toContain("settings-notice");
+	},
+}));
+
+inventory("forced-rebuild replaceSkills", (_target, dir) => ({
+	count: 3,
+	async drive({ session }) {
+		await session.prompt("First turn.");
+		const replace = session.skillRediscoveryHost().replaceSkills;
+		if (!replace) throw new Error("Expected fixed, replaceable skills");
+		await replace([
+			{
+				name: "release-guide",
+				description: "Check the release checklist.",
+				filePath: dir.join("SKILL.md"),
+				baseDir: dir.path(),
+				source: "project",
+			},
+		]);
+		await session.prompt("After replacing skills.");
+		await session.prompt("One more turn.");
+	},
+	assert(requests, { session }) {
+		const [first, changed] = logical(requests);
+		expectPromptChange(first!, changed!, session, "Check the release checklist.");
+	},
+}));
+
+inventory("forced-rebuild /add-dir", (_target, dir) => ({
+	count: 3,
+	async drive({ session }) {
+		await session.prompt("First turn.");
+		const added = dir.join("added-workspace");
+		await fs.mkdir(added);
+		await session.sessionManager.addWorkspaceDirectory(added);
+		await session.refreshBaseSystemPrompt();
+		await session.prompt("After adding a directory.");
+		await session.prompt("One more turn.");
+	},
+	assert(requests, { session }) {
+		const [first, changed] = logical(requests);
+		expectPromptChange(first!, changed!, session, "added-workspace");
+	},
+}));
+
+const GUIDE = "<guide>Check the parser before editing.</guide>";
+const CHANGED_GUIDE = "<guide>Check the renderer before editing.</guide>";
+for (const kind of ["a", "b", "b2", "c", "d"] as const) {
+	inventory(`extension-prompt (${kind})`, () => {
+		let guide: string | undefined = GUIDE;
+		let starts = 0;
+		const firstSent = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const extension: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				starts++;
+				if (guide !== undefined) return { systemPrompt: [...event.systemPrompt, guide] };
+			});
+		};
+		return {
+			count: kind === "b2" ? 3 : 2,
+			options: { extensions: [extension] },
+			reply(_request, turn, messages) {
+				if (kind !== "b" || turn !== 1) return undefined;
+				firstSent.resolve();
+				return heldOpen(
+					messages ? messagesAnswer(turn, { cacheWriteTokens: 100 }) : responsesTextAnswer(turn, "seen 1"),
+					releaseFirst.promise,
+				);
+			},
+			async drive({ session }) {
+				if (kind === "b") {
+					const run = session.prompt("First turn.");
+					try {
+						await firstSent.promise;
+						await session.followUp("Continue this run.", undefined, { synthetic: true });
+					} finally {
+						releaseFirst.resolve();
+						await run;
+					}
+					await session.waitForIdle();
+					return;
+				}
+				await session.prompt("First turn.");
+				if (kind === "a") guide = CHANGED_GUIDE;
+				if (kind === "c") guide = undefined;
+				if (kind === "b2") {
+					await session.refreshBaseSystemPrompt();
+					await session.deliverIrcMessage({
+						id: "wake-1",
+						from: "Peer",
+						to: MAIN_AGENT_ID,
+						body: "Check the run.",
+						ts: Date.now(),
+					});
+					await session.waitForIdle();
+					const jobs = session.asyncJobManager;
+					if (!jobs) throw new Error("Expected the session job manager");
+					await session.refreshBaseSystemPrompt();
+					jobs.register("bash", "build", async () => "build passed", { id: "job-1", ownerId: MAIN_AGENT_ID });
+					await session.settleAsyncWork();
+					return;
+				}
+				await session.prompt("Second turn.");
+			},
+			assert(requests, { session }) {
+				const [first, second, third] = logical(requests);
+				expect(textOf(first!.input), "the first request lacks the hook's guide").toContain(GUIDE);
+				expect(starts, "before_agent_start ran the wrong number of times").toBe(
+					kind === "b" ? 1 : kind === "b2" ? 3 : 2,
+				);
+				if (kind === "a") expectPromptChange(first!, second!, session, "Check the renderer before editing.");
+				else if (kind === "c") expectPromptChange(first!, second!, session, "guide", "removed");
+				else {
+					expect(wireNotices(first!, second!), "unexpected developer item for the same hook output").toEqual([]);
+					if (third) expect(wireNotices(second!, third), "background delivery added a developer item").toEqual([]);
+				}
+			},
+		};
+	});
+}
+
+function lookupTool(pattern = false): AgentTool {
+	return {
+		name: "lookup_record",
+		label: "Look up record",
+		description: "Find a record by its key.",
+		parameters: type({ i: "string", key: pattern ? /^[A-Z]+$/ : "string" }),
+		async execute() {
+			return { content: [{ type: "text", text: "lookup completed" }], details: undefined };
+		},
+	};
+}
+
+function expectAddedTool(before: GatewayRequest, after: GatewayRequest, name: string): void {
+	const added = tail(before, after).filter(item => item.type === "additional_tools");
+	expect(added, `appended declaration for ${name}`).toMatchObject([{ role: "developer", tools: [{ name }] }]);
+	expect(JSON.stringify(added), "additional tool must not request strict decoding or carry pattern").not.toMatch(
+		/"(?:strict|pattern)":/,
+	);
+}
+
+for (const pattern of [false, true]) {
+	inventory(pattern ? "tool-added-with-pattern" : "tool-added", () => ({
+		count: 3,
+		async drive({ session }) {
+			await session.prompt("First turn.");
+			await session.refreshRpcHostTools([lookupTool(pattern)]);
+			await session.prompt("After adding the tool.");
+			await session.prompt("One more turn.");
+		},
+		assert(requests) {
+			const [first, added, later] = logical(requests);
+			expectAddedTool(first!, added!, "lookup_record");
+			expect(
+				later!.input?.filter(item => item.type === "additional_tools"),
+				"added declaration repeated",
+			).toHaveLength(1);
+		},
+	}));
+}
+
+function call(turn: number, messages: boolean, name: string, args: { i: string; [key: string]: unknown }): Response {
+	return messages
+		? toolCallAnswer(turn, name, args, { cacheWriteTokens: 100 })
+		: responsesToolCallAnswer(turn, name, args);
+}
+
+inventory("tool-removed", () => ({
+	count: 3,
+	reply(_request, turn, messages) {
+		return turn === 2 ? call(turn, messages, "lookup_record", { i: "Look up a record", key: "A" }) : undefined;
+	},
+	async drive({ session }) {
+		await session.refreshRpcHostTools([lookupTool()]);
+		await session.prompt("First turn.");
+		await session.refreshRpcHostTools([]);
+		await session.prompt("Try the removed tool.");
+	},
+	assert(requests, { session }) {
+		const [first, removed, result] = logical(requests);
+		expect(first!.tools, "the removed tool was not initially declared").toContainEqual(
+			expect.objectContaining({ name: "lookup_record" }),
+		);
+		expect(removed!.tools, "the removed tool was no longer declared").toContainEqual(
+			expect.objectContaining({ name: "lookup_record" }),
+		);
+		expect(
+			session.messages.find(message => message.role === "toolResult" && message.toolName === "lookup_record"),
+			"the removed tool call was not refused",
+		).toMatchObject({ isError: true });
+		expect(
+			result!.input
+				?.filter(item => item.type === "function_call_output")
+				.map(item => JSON.stringify(item))
+				.join(""),
+			"refusal sent to the provider",
+		).not.toContain("lookup completed");
+	},
+}));
+
+inventory("tool-added-by-settings", () => ({
+	count: 3,
+	options: { toolNames: undefined, settings: Settings.isolated({ ...defaultSettings, "todo.enabled": false }) },
+	async drive({ session, settings, setClock }) {
+		await session.prompt("First turn.");
+		cfgTodoEnabled.override(settings, true);
+		await session.reconcileBuiltinTools({ settingsChange: [{ setting: cfgTodoEnabled, previous: false }] });
+		await session.prompt("After enabling the todo tool.");
+		setClock(7);
+		await session.prompt("After the hold deadline.");
+	},
+	assert(requests) {
+		const [first, early, due] = logical(requests);
+		const changed = [early!, due!].find(request => request.input?.some(item => item.type === "additional_tools"));
+		if (!changed) throw new Error("Enabling todo did not append an additional_tools declaration");
+		expectAddedTool(first!, changed, "todo");
+	},
+}));
+
+inventory("declaration-changed", () => ({
+	count: 3,
+	async drive({ session, settings, setClock }) {
+		await session.prompt("First turn.");
+		const previous = cfgToolsMaxTimeout.get(settings);
+		cfgToolsMaxTimeout.override(settings, 120);
+		await session.holdToolDeclarationChange([{ setting: cfgToolsMaxTimeout, previous }]);
+		await session.prompt("After changing the bash timeout.");
+		setClock(7);
+		await session.prompt("After the hold deadline.");
+	},
+	assert(requests) {
+		expect(
+			logical(requests)
+				.flatMap(request => request.input ?? [])
+				.filter(item => item.type === "additional_tools"),
+			"changed declaration was re-added as a new tool",
+		).toEqual([]);
+	},
+}));
+
+for (const idle of [false, true]) {
+	inventory(idle ? "idle-flush" : "per-turn-prune", () => {
+		let advanceDuringReply: (() => void) | undefined;
+		return {
+			count: idle ? 6 : 4,
+			options: { settings: Settings.isolated({ ...defaultSettings, "compaction.supersedeReads": true }) },
+			reply(_request, turn, messages) {
+				if (turn === 1 || turn === (idle ? 3 : 2))
+					return call(turn, messages, "read", { i: "Read the fixture", path: "note.txt" });
+				if (idle && turn === 5) advanceDuringReply?.();
+				return undefined;
+			},
+			async drive({ session, dir, setClock }) {
+				await Bun.write(dir.join("note.txt"), "The original read result.\n".repeat(8));
+				if (!idle) {
+					await session.prompt("Read the same file twice in this run.");
+					await session.prompt("Continue using both read results.");
+					return;
+				}
+				await session.prompt("Read the fixture.");
+				// Keep the stale result outside the 8,000-token warm prune window.
+				await session.prompt(
+					`Read the fixture again.\n${"Retain this separation from the first tool result. ".repeat(1100)}`,
+				);
+				// Maintenance measures from the newest message, so move time after turn five starts streaming.
+				advanceDuringReply = () => setClock(91);
+				await session.prompt("Check the retained results before maintenance.");
+				await session.prompt("Resume after the idle flush interval.");
+			},
+			assert(requests, { session }) {
+				const requests62 = logical(requests);
+				const firstResult = requests62[1];
+				const secondResult = requests62[idle ? 3 : 2];
+				const later = requests62.at(-1);
+				const outputs = (request: WireRequest) =>
+					request.input?.filter(item => item.type === "function_call_output");
+				expect(JSON.stringify(outputs(firstResult!)), "first read result was not delivered").toContain(
+					"The original read result.",
+				);
+				expect(outputs(secondResult!), "both read calls did not return outputs").toHaveLength(2);
+				expect(outputs(later!), "a read result was blanked").toEqual(outputs(secondResult!));
+				expect(
+					session.sessionManager
+						.getBranch()
+						.filter(
+							entry =>
+								entry.type === "message" &&
+								entry.message.role === "toolResult" &&
+								entry.message.prunedAt !== undefined,
+						),
+					"a prunedAt marker was persisted",
+				).toEqual([]);
+			},
+		};
+	});
+}
+
+for (const off of [false, true]) {
+	inventory(off ? "thinking-off" : "effort-change", () => ({
+		count: 3,
+		async drive({ session }) {
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("First turn at high effort.");
+			session.setThinkingLevel(off ? ThinkingLevel.Off : ThinkingLevel.Low);
+			await session.prompt("After adjusting effort.");
+			await session.prompt("One more turn.");
+		},
+		assert(requests) {
+			const [first, changed, later] = logical(requests);
+			expect(first!.reasoning, "baseline effort").toMatchObject({ effort: "high" });
+			expect(
+				tail(first!, changed!).filter(item => item.type === "configuration_update"),
+				"effort update at the tail",
+			).toEqual([{ type: "configuration_update", reasoning: { effort: "low" } }]);
+			expect(
+				later!.input?.filter(item => item.type === "configuration_update"),
+				"effort update was dropped or repeated",
+			).toHaveLength(1);
+			if (off)
+				expect(JSON.stringify(requests), "Off sent a none effort or Juice item").not.toMatch(
+					/"effort":"none"|Juice:/,
+				);
+		},
+	}));
+}
+
+function withoutStrict(request: WireRequest): WireRequest {
+	return {
+		...request,
+		tools: request.tools?.map(tool =>
+			isRecord(tool) ? Object.fromEntries(Object.entries(tool).filter(([key]) => key !== "strict")) : tool,
+		),
+	};
+}
+
+inventory("strict-fallback", target => ({
+	count: target.model === OPUS ? 4 : 5,
+	customPrefix: true,
+	reply(request, turn, messages) {
+		if (turn !== 3 || messages) return undefined;
+		const tool = request.tools?.find(tool => isRecord(tool) && tool.strict === true);
+		if (!isRecord(tool)) throw new Error("The rejected request did not have a strict tool");
+		return Response.json(
+			{ error: { message: `Invalid schema for function '${tool.name}': strict mode unsupported` } },
+			{ status: 400 },
+		);
+	},
+	async drive({ session }) {
+		await session.prompt("First request with strict tools.");
+		await session.refreshRpcHostTools([lookupTool(true)]);
+		await session.prompt("Request with the new tool.");
+		await session.prompt("Request rejected for its strict tools.");
+		await session.prompt("Request after the fallback.");
+	},
+	assert(requests) {
+		const [first, added, rejected, retry, later] = logical(requests);
+		expect(
+			first!.tools?.some(tool => isRecord(tool) && tool.strict === true),
+			"first request has no strict declaration",
+		).toBe(true);
+		expectSequence([first!, added!, rejected!]);
+		expectAddedTool(first!, added!, "lookup_record");
+		const loose = withoutStrict(first!);
+		expectPrefix({ ...rejected!, tools: loose.tools }, retry!);
+		expectPrefix(retry!, { ...rejected!, tools: loose.tools });
+		expectPrefix(retry!, later!);
+		const { input: _input, previous_response_id: _anchor, ...rejectedBody } = rejected!;
+		const { input: _retryInput, previous_response_id: _retryAnchor, ...retryBody } = retry!;
+		expect(retryBody, "retry changed request fields other than strict declarations").toEqual({
+			...rejectedBody,
+			tools: loose.tools,
+		});
+	},
+}));
+
+inventory("model-switch Opus and GPT-6.2", target => {
+	const alternate = target.model === OPUS ? GPT62 : OPUS;
+	return {
+		count: 4,
+		async drive(fixture) {
+			const { session, registry } = fixture;
+			await session.setModel(findModel(registry, alternate));
+			await session.prompt("First model stint.");
+			await session.setModel(findModel(registry, target.model));
+			await session.prompt("Second model stint.");
+			await session.setModel(findModel(registry, alternate));
+			await changePersonality(fixture);
+			fixture.setClock(7);
+			await session.prompt("Third model stint, with new instructions.");
+			await session.setModel(findModel(registry, target.model));
+			await session.prompt("Return to the other model.");
+		},
+		assert(requests) {
+			expect(
+				requests.map(request => request.body.model),
+				"model stints",
+			).toEqual([alternate, target.model, alternate, target.model]);
+		},
+	};
+});
+
+inventory("model-switch retry.fallbackChains", target => {
+	const alternate = target.model === GPT61 ? GPT62 : GPT61;
+	return {
+		count: 4,
+		options: {
+			settings: Settings.isolated({
+				...defaultSettings,
+				"retry.enabled": true,
+				"retry.modelFallback": true,
+				"retry.maxRetries": 1,
+				"retry.baseDelayMs": 1,
+				"retry.fallbackChains": { default: [`openai/${alternate}`] },
+				"retry.fallbackRevertPolicy": "cooldown-expiry",
+			}),
+		},
+		reply(_request, turn) {
+			return turn === 2
+				? Response.json(
+						{ error: { code: "insufficient_quota", message: "You exceeded your current quota" } },
+						{ status: 429 },
+					)
+				: undefined;
+		},
+		async drive(fixture) {
+			const { session } = fixture;
+			await session.prompt("First model stint.");
+			await changePersonality(fixture);
+			fixture.setClock(7);
+			await session.prompt("Trigger the configured fallback.");
+			fixture.setClock(70);
+			await session.prompt("Return to the primary model.");
+		},
+		assert(requests) {
+			expect(
+				requests.map(request => request.body.model),
+				"retry did not hop and return to the primary model",
+			).toEqual([target.model, target.model, alternate, target.model]);
+		},
+	};
+});
+
+inventory("compaction", target => ({
+	count: target.model === OPUS ? 6 : 4,
+	customPrefix: true,
+	options: {
+		settings: Settings.isolated({
+			...defaultSettings,
+			"compaction.keepRecentTokens": 1,
+			"compaction.methodOrder": [target.model === OPUS ? "soft" : "remote"],
+			"compaction.remoteStreamingV2Enabled": false,
+		}),
+	},
+	async drive(fixture) {
+		const { session } = fixture;
+		session.setThinkingLevel(ThinkingLevel.High);
+		await session.prompt("First turn before compaction.");
+		session.setThinkingLevel(ThinkingLevel.Low);
+		await session.prompt("Change effort before compaction.");
+		await changePersonality(fixture);
+		await session.refreshRpcHostTools([lookupTool()]);
+		await session.compact();
+		await session.prompt("First turn after compaction.");
+	},
+	assert(requests) {
+		const [first, effort, after] = logical(requests);
+		const compact = requests.find(request => request.compact)?.body;
+		if (!compact) throw new Error("No /responses/compact request was sent");
+		expectPrefix(first!, effort!);
+		expect(
+			compact.input?.filter(item => item.type === "configuration_update"),
+			"unsupported item sent to compact endpoint",
+		).toEqual([]);
+		expect(continuesResponsesPrefix(effort!, after!), "compaction did not start a new prefix").toBe(false);
+		expect(after!.reasoning, "current effort after compaction").toMatchObject({ effort: "low" });
+		expect(after!.tools, "current roster after compaction").toContainEqual(
+			expect.objectContaining({ name: "lookup_record" }),
+		);
+		expect(
+			textOf(after!.input?.filter(item => item.role === "developer")),
+			"current personality after compaction",
+		).toContain("Pragmatic, effective senior engineer");
+		expect(
+			after!.input?.filter(item => item.type === "configuration_update" || item.type === "additional_tools"),
+			"old append records after compaction",
+		).toEqual([]);
+	},
+}));
+
+// missingContextNotices at the base: tool roster, xdev mount, instruction section,
+// eval prelude, session agent, task agent, per-call model, skill, and settings.
+const noticeKinds = [
+	{ type: "tool-roster-notice", marker: "Now available: lookup_record", promptText: false },
+	{ type: "xdev-mount-notice", marker: "xd:// device inventory changed.", promptText: false },
+	{ type: "instruction-section-notice", marker: "Review the changed instructions.", promptText: true },
+	{ type: "eval-prelude-notice", marker: "xd://eval/computer", promptText: false },
+	{ type: "session-agent-notice", marker: "m1", promptText: false },
+	{ type: "task-agent-notice", marker: "Reviews test reports.", promptText: false },
+	{ type: "per-call-model-notice", marker: "approved-reader", promptText: false },
+	{ type: "skill-notice", marker: "Review the release checklist.", promptText: true },
+	{ type: "settings-notice", marker: "Pragmatic, effective senior engineer", promptText: true },
+] as const;
+
+for (const kind of noticeKinds) {
+	inventory(`notice-kinds ${kind.type}`, (_target, dir) => {
+		const staleListing = kind.type === "tool-roster-notice" || kind.type === "xdev-mount-notice";
+		const extension: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				if (staleListing) return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		const settings = Settings.isolated({
+			...defaultSettings,
+			"computer.enabled": false,
+			"browser.enabled": false,
+			"task.perCallModel": "on",
+		});
+		return {
+			count: 2,
+			options: {
+				settings,
+				skills: kind.type === "skill-notice" ? undefined : [],
+				toolNames: kind.type === "xdev-mount-notice" ? undefined : ["read", "task", "eval"],
+				extensions: [extension],
+				...(kind.type === "instruction-section-notice"
+					? { appendSystemPrompt: "# Review\nUse the original instructions." }
+					: {}),
+			},
+			...(kind.type === "instruction-section-notice"
+				? {
+						reopen: {
+							options: {
+								settings,
+								toolNames: ["read", "task", "eval"],
+								appendSystemPrompt: "# Review\nReview the changed instructions.",
+							},
+							async drive({ session }) {
+								await session.prompt("Turn after the instruction section changed.");
+							},
+						},
+					}
+				: {}),
+			async drive(fixture) {
+				const { session } = fixture;
+				// The override compares its tool listing with the startup listing.
+				// Set the live roster before the first send so this row tests notices, not declaration changes.
+				if (staleListing) {
+					await session.refreshRpcHostTools([lookupTool()]);
+					if (kind.type === "xdev-mount-notice") {
+						await session.setActiveToolPresentation(session.getEnabledToolNames(), ["lookup_record"]);
+					}
+				}
+				await session.prompt("First turn.");
+				switch (kind.type) {
+					case "tool-roster-notice":
+					case "xdev-mount-notice":
+						break;
+					case "eval-prelude-notice":
+						cfgComputerEnabled.override(settings, true);
+						await Promise.resolve();
+						await session.runToolRegistryMutation(async () => undefined);
+						break;
+					case "session-agent-notice":
+						break;
+					case "task-agent-notice":
+						await Bun.write(
+							dir.join(".omp", "agents", "reviewer.md"),
+							"---\nname: reviewer\ndescription: Reviews test reports.\n---\nReview the test report.\n",
+						);
+						await refreshAgentDiscovery(dir.path(), session.effectiveExtensionRoots);
+						break;
+					case "per-call-model-notice":
+						settings.setModelRole("per-call-approved-reader", "anthropic/claude-opus-5-5:low");
+						break;
+					case "skill-notice":
+						await Bun.write(
+							dir.join(".omp", "skills", "release", "SKILL.md"),
+							"---\nname: release\ndescription: Review the release checklist.\n---\nReview the release checklist.\n",
+						);
+						await session.reloadSkills();
+						break;
+					case "settings-notice":
+						await changePersonality(fixture);
+						break;
+					case "instruction-section-notice":
+						return;
+				}
+				await session.prompt(
+					kind.type === "session-agent-notice"
+						? "Use ^openai/gpt-6.1-sol for a review."
+						: "Turn after the notice source changed.",
+				);
+			},
+			assert(requests, { session }) {
+				const [first, changed] = logical(requests);
+				if (kind.promptText) {
+					expectPromptChange(first!, changed!, session, kind.marker);
+					expect(customTypes(session), "old prompt-text notice was not replaced").not.toContain(kind.type);
+				} else {
+					expect(customTypes(session), "non-prompt-text notice is missing from session").toContain(kind.type);
+					const items = staleListing ? (changed!.input ?? []) : tail(first!, changed!);
+					expect(
+						textOf(items.filter(item => item.role === "user")),
+						"non-prompt-text notice is missing on the wire",
+					).toContain(kind.marker);
+				}
+			},
+		};
+	});
+}
+
+// FX2 creates its restored prompt state at session construction. Reopen the same
+// transcript within this process to exercise it without launching a new process.
+for (const name of ["fx2-lapse-release", "fx2-released-notices", "fx2-one-message"] as const) {
+	const lapse = name !== "fx2-one-message";
+	inventory(name, () => ({
+		count: lapse ? 3 : 2,
+		options: { appendSystemPrompt: "# Rules\nRun the parser tests.\n\n# Review\nCheck output text." },
+		async drive({ session }) {
+			await session.prompt("Before changing sections.");
+		},
+		reopen: {
+			options: { appendSystemPrompt: "# Rules\nRun the renderer tests.\n\n# Review\nCheck output images." },
+			async drive({ session, setClock }) {
+				await session.prompt("After changing two sections.");
+				if (lapse) {
+					setClock(70);
+					await session.prompt("After the cache entry lapses.");
+				}
+			},
+		},
+		assert(requests, { session }) {
+			const [first, told, later] = logical(requests);
+			expectPromptChange(first!, told!, session, "Run the renderer tests.", "Check output images.");
+			expect(textOf(told!.input), "old instruction section notices duplicated the change").not.toContain(
+				'<system-notice id="instruction-section">',
+			);
+			if (later && name === "fx2-released-notices") {
+				expect(textOf(later.input), "the earlier changed section was dropped").toContain("Run the renderer tests.");
+			}
+		},
+	}));
+}
