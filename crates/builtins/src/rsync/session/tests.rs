@@ -418,6 +418,8 @@ fn cancel_mid_connection_exits_20_with_trailer() {
 	let cancel = host.cancel_flag_for_test();
 	let canceller = std::thread::spawn(move || {
 		std::thread::sleep(Duration::from_millis(300));
+		// SEAM (evidence only): the cancel lands 10.5 s late, as from a starved thread.
+		std::thread::sleep(Duration::from_millis(10_500));
 		let cancelled_at = Instant::now();
 		cancel.store(true, Ordering::Relaxed);
 		cancelled_at
@@ -470,6 +472,8 @@ fn cancel_local_copy_reports_like_upstream() {
 		while !under_way() && !run_ended.load(Ordering::Relaxed) && Instant::now() < deadline {
 			std::thread::sleep(Duration::from_millis(10));
 		}
+		// SEAM (evidence only): the cancel lands 10.5 s late, as from a starved thread.
+		std::thread::sleep(Duration::from_millis(10_500));
 		let cancelled_at = Instant::now();
 		cancel.store(true, Ordering::Relaxed);
 		cancelled_at

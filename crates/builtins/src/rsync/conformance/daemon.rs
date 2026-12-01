@@ -77,6 +77,16 @@ impl Daemon {
 			let _ = fs::remove_file(dir.join("pid"));
 			let _ = fs::remove_file(&log);
 			let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+			// SEAM (evidence only): on the first attempt another process takes the
+			// probed port; it accepts each connection and closes it.
+			if attempt == 1 {
+				let thief = TcpListener::bind(("127.0.0.1", port)).unwrap();
+				std::thread::spawn(move || {
+					for conn in thief.incoming() {
+						drop(conn);
+					}
+				});
+			}
 			let mut child = Command::new(reference)
 				.arg("--daemon")
 				.arg("--no-detach")

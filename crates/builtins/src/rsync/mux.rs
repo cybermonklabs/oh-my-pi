@@ -2916,7 +2916,9 @@ mod tests {
 		let timeout = Duration::from_secs(30);
 		let (mut r, _tx, cancel) = blocking_reader(Some(timeout));
 		let sink = Sink::default();
-		let w = writer(&sink, WriteConfig { timeout: Some(timeout), ..WriteConfig::default() });
+		// SEAM (evidence only): the connection takes the first keepalive 700 ms late.
+		let late = LateFirstWrite { sink: sink.clone(), late: Some(Duration::from_millis(700)), ended: Arc::new(Mutex::new(Vec::new())) };
+		let w = MuxWriter::new(Box::new(late), IoCounters::default(), WriteConfig { timeout: Some(timeout), ..WriteConfig::default() });
 		w.start_multiplex().unwrap();
 		r.set_role(Role::Sender);
 		r.link_writer(w);

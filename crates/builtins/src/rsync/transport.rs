@@ -1634,6 +1634,8 @@ mod tests {
 			let flag = Arc::clone(&cancel);
 			let canceller = std::thread::spawn(move || {
 				std::thread::sleep(Duration::from_millis(150));
+				// SEAM (evidence only): the cancel lands 10.5 s late, as from a starved thread.
+				std::thread::sleep(Duration::from_millis(10_500));
 				let cancelled_at = Instant::now();
 				flag.store(true, Ordering::Relaxed);
 				cancelled_at
