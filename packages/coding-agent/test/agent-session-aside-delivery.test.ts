@@ -5,7 +5,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async";
 import type { AssistantMessage, Context, ImageContent } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -573,6 +573,115 @@ describe("AgentSession aside delivery", () => {
 
 		expect(contexts).toHaveLength(1);
 		expect(JSON.stringify(contexts[0]!.messages)).not.toContain("LEAK_CANDIDATE_ASIDE");
+	});
+
+	/**
+	 * Delivers a job result while another run takes the agent during the preparation of the result's own turn, so the
+	 * result goes to that run as an aside. `firstResponse` answers that run's first request. Returns once the
+	 * delivery's flush has ended, with the outcome of the delivery's receipt so far.
+	 */
+	async function deliverJobResultDuringAnotherRun(firstResponse: MockHandler) {
+		const modelRegistry = new ModelRegistry(authStorage);
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const runtime = new ExtensionRuntime();
+		const mock = createMockModel({
+			provider: "openai",
+			id: "gpt-test",
+			responses: [firstResponse, { content: ["done"] }],
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("before_agent_start", async event => {
+					// Another run takes the agent while the result's turn is prepared, as a scheduled continue can.
+					if (event.reason === "wake") void agent.prompt("other work").catch(() => {});
+				});
+			},
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+			"run-starting-hook",
+		);
+		const extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
+		settings.setModelRole("default", `${mock.model.provider}/${mock.model.id}`);
+		const manager = new AsyncJobManager({});
+		AsyncJobManager.setInstance(manager);
+		const current = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry,
+			toolRegistry: new Map(),
+			extensionRunner,
+			agentId: "Main",
+			ownedAsyncJobManager: manager,
+		});
+		session = current;
+		const flushed = Promise.withResolvers<void>();
+		const flush = current.yieldQueue.flush.bind(current.yieldQueue);
+		spyOn(current.yieldQueue, "flush").mockImplementation(async (mode, signal) => {
+			try {
+				await flush(mode, signal);
+			} finally {
+				if (mode === "idle") flushed.resolve();
+			}
+		});
+		const enqueue = spyOn(current.yieldQueue, "enqueueWithReceipt");
+
+		manager.register("bash", "build", async () => "BUILD_RESULT_TEXT", { id: "job-1", ownerId: "Main" });
+		await flushed.promise;
+		const receipt = enqueue.mock.results[0]?.value as Promise<void> | undefined;
+		if (!receipt) throw new Error("Expected the job result's delivery");
+		let outcome: "delivered" | "discarded" | undefined;
+		const settled = receipt.then(
+			() => {
+				outcome = "delivered";
+			},
+			() => {
+				outcome = "discarded";
+			},
+		);
+		for (let turn = 0; turn < 50; turn++) await setImmediate();
+		return { current, mock, settled, outcome: () => outcome };
+	}
+
+	it("keeps a job result's receipt pending while its aside waits for the running turn, and discards it when newSession clears the aside first", async () => {
+		const { current, settled, outcome } = await deliverJobResultDuringAnotherRun({
+			content: ["working"],
+			delayMs: 60_000,
+		});
+		// The running turn has not written the aside yet, so its receipt still waits.
+		expect(outcome()).toBeUndefined();
+		expect(JSON.stringify(current.agent.state.messages)).not.toContain("BUILD_RESULT_TEXT");
+
+		// newSession() aborts that turn before it writes the aside, and clears it with the outgoing session.
+		expect(await current.newSession()).toBe(true);
+		await settled;
+		expect(outcome()).toBe("discarded");
+	});
+
+	it("settles a job result's receipt when the running turn writes its aside", async () => {
+		const release = Promise.withResolvers<void>();
+		const { current, mock, settled, outcome } = await deliverJobResultDuringAnotherRun(async () => {
+			await release.promise;
+			return { content: ["working"] };
+		});
+		expect(outcome()).toBeUndefined();
+
+		// The turn ends its first reply, takes the aside at that boundary and sends it in its next request.
+		release.resolve();
+		await settled;
+		await current.waitForIdle();
+		expect(outcome()).toBe("delivered");
+		expect(mock.calls).toHaveLength(2);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain("BUILD_RESULT_TEXT");
+		expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain("BUILD_RESULT_TEXT");
 	});
 
 	it("a stranded aside queued during an aborted turn does not leak into the target session (switchSession)", async () => {

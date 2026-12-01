@@ -1128,13 +1128,63 @@ describe("queued user delivery policy", () => {
 	});
 
 	it("does not add policy preparation to synthetic-only queue continuations", async () => {
-		const { requests, events } = setup();
-		await session.prompt("user task");
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { requests, events } = setup([
+			async () => {
+				started.resolve();
+				await release.promise;
+				return { content: ["first response"] };
+			},
+			{ content: ["continued"] },
+		]);
+		const prompt = session.prompt("user task");
+		await started.promise;
+		// Queued while the prepared run is going, so that run continues with it. A batch that starts a run of its own
+		// after the run ended is prepared for that run (see the next test).
 		await session.followUp("internal continuation", undefined, { synthetic: true });
+		release.resolve();
+		await prompt;
 		await session.waitForIdle();
 		expect(events.map(event => event.prompt)).toEqual(["user task"]);
 		expect(requests).toHaveLength(2);
 		expect(requests[1].systemPrompt).toEqual(requests[0].systemPrompt);
+	});
+
+	it("prepares a run that agent messages start with the handlers' current answer, after the run before it ended and after /new", async () => {
+		const live = Promise.withResolvers<void>();
+		const { requests, events, manager } = setup([
+			{ content: ["done"] },
+			{ content: ["done"] },
+			() => {
+				live.resolve();
+				return { content: ["working"], delayMs: 60_000 };
+			},
+			{ content: ["done"] },
+		]);
+		await session.prompt("original");
+		// The handler answers otherwise from here on.
+		manager.appendCustomEntry("policy-mode", { enabled: false });
+		await session.followUp("internal continuation", undefined, { synthetic: true });
+		await session.waitForIdle();
+		// A prepared run is still going when /new replaces the session.
+		const running = session.prompt("in flight");
+		await live.promise;
+		expect(await session.newSession()).toBe(true);
+		await running.catch(() => {});
+		// The new transcript is empty, so an agent's steer, not a follow-up, starts its first run.
+		await session.steer("carry on", undefined, { attribution: "agent" });
+		await session.waitForIdle();
+
+		expect(events.map(event => event.reason)).toEqual(["prompt", "wake", "prompt", "wake"]);
+		expect(requests.map(request => request.systemPrompt)).toEqual([
+			[...BASE, "policy:original", "independent policy"],
+			// The handler's answer when the batch started its run, not the override the run before committed.
+			[...BASE, "independent policy"],
+			[...BASE, "independent policy"],
+			// The new session's transcript holds no policy entry, so the handler applies its policy again.
+			[...BASE, "policy:", "independent policy"],
+		]);
 	});
 
 	it.each(["steering", "followUp"] as const)(

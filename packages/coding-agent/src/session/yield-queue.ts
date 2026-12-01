@@ -13,8 +13,12 @@ export interface YieldDispatcher<P> {
 export interface YieldQueueOptions {
 	isStreaming: () => boolean;
 	injectStreaming?(msg: AgentMessage): void;
-	/** `signal` is the scheduled flush's: it aborts when the host cancels the flush. */
-	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void>;
+	/**
+	 * Delivers `messages` while no run streams; `signal` is the scheduled flush's: it aborts when the host cancels the
+	 * flush. Their receipts settle when it returns, unless it returns `"deferred"`: it then handed them to a path that
+	 * writes them to the transcript later, and each one's commit or discard hook settles its receipt there.
+	 */
+	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void | "deferred">;
 	/** Runs `run` as host-scheduled work, passing the signal that cancels it. */
 	scheduleIdleFlush(run: (signal?: AbortSignal) => Promise<void>): void;
 }
@@ -162,12 +166,14 @@ export class YieldQueue {
 		if (mode === "idle" && idleMessages.length > 0) {
 			for (const item of idleMessages) this.#attachEntrySettlement(item);
 			try {
-				await this.#options.injectIdle(
+				const injection = await this.#options.injectIdle(
 					idleMessages.map(item => item.message),
 					signal,
 				);
-				for (const item of idleMessages) {
-					(item.message as AgentMessage & { [ASIDE_MESSAGE_COMMIT]?: () => void })[ASIDE_MESSAGE_COMMIT]?.();
+				if (injection !== "deferred") {
+					for (const item of idleMessages) {
+						(item.message as AgentMessage & { [ASIDE_MESSAGE_COMMIT]?: () => void })[ASIDE_MESSAGE_COMMIT]?.();
+					}
 				}
 			} catch (error) {
 				const dispatchError = toError(error);
