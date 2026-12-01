@@ -248,6 +248,53 @@ describe("runRootCommand — cross-project --resume", () => {
 		await fsp.rm(root, { recursive: true, force: true });
 	});
 
+	it.each(["same", "different"])(
+		"keeps the launch directory and session file on a %s-directory resume",
+		async kind => {
+			const { session } = buildGlobalMatch(resumedProject);
+			const launch = kind === "same" ? resumedProject : launchProject;
+			const settings = Settings.isolated({ "marketplace.autoUpdate": "off" });
+			const rawArgs = ["--cwd", launch, "--resume", session.path, "--resume-in-cwd", "--print"];
+			const parsed = parseArgs(rawArgs);
+			expect(parsed.resumeInCwd).toBe(true);
+			parsed.noExtensions = true;
+			parsed.noSkills = true;
+			parsed.noRules = true;
+			parsed.noTools = true;
+			parsed.noLsp = true;
+			const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+			const stopped = new Error("stop after session options");
+			let manager: SessionManager | undefined;
+			let selectedCwd: string | undefined;
+			try {
+				await expect(
+					runRootCommand(parsed, rawArgs, {
+						discoverAuthStorage: async () => authStorage,
+						settings,
+						createAgentSession: async options => {
+							manager = options?.sessionManager;
+							selectedCwd = options?.cwd;
+							throw stopped;
+						},
+					}),
+				).rejects.toBe(stopped);
+				expect(normalizePathForComparison(process.cwd())).toBe(normalizePathForComparison(launch));
+				expect(selectedCwd).toBe(launch);
+				expect(manager?.getCwd()).toBe(launch);
+				expect(manager?.getSessionId()).toBe(session.id);
+				expect(manager?.getSessionFile()).toBe(session.path);
+				if (kind === "same") {
+					await manager?.setAdditionalDirectories([launchProject]);
+					expect(manager?.getHeader()?.additionalDirectories).toEqual([launchProject]);
+				}
+			} finally {
+				authStorage.close();
+				await manager?.close();
+			}
+		},
+		15_000,
+	);
+
 	it("uses the destination cwd after access returns during resume", async () => {
 		const match = buildGlobalMatch(resumedProject);
 		vi.spyOn(sessionListingModule, "resolveResumableSession").mockResolvedValue(match);

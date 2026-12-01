@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `--resume-in-cwd` keeps the launch directory for a named resume without moving the session file.
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

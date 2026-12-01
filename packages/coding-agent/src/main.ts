@@ -1349,6 +1349,9 @@ export async function createSessionManager(
 		}
 		const { session, continuation } = target;
 		if (continuation) options.onSessionContinuation?.(continuation);
+		if (parsed.resumeInCwd) {
+			return await forkIfMovedAway(await SessionManager.open(session.path, parsed.sessionDir), parsed.sessionDir);
+		}
 		const moveResult = await moveMissingCwdSessionIfNeeded(
 			sessionArg,
 			session,
@@ -2219,7 +2222,18 @@ export async function runRootCommand(
 		// Only createSessionManager's implicit auto-resume promotes continue here.
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
 
-		if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
+		if (
+			parsedArgs.resumeInCwd &&
+			typeof parsedArgs.resume === "string" &&
+			!foreignSource &&
+			!parsedArgs.fork &&
+			sessionManager &&
+			!parsedArgs.noSession
+		) {
+			if (normalizePathForComparison(sessionManager.getCwd()) !== normalizePathForComparison(cwd)) {
+				sessionManager.setCwdWithoutRelocation(cwd);
+			}
+		} else if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
 			const previousCwd = cwd;
 			const recordedCwd = sessionManager.getRecordedCwd() ?? sessionManager.getCwd();
 			const resumedProject = await switchToResumedProject(
