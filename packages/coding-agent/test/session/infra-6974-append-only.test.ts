@@ -909,6 +909,46 @@ function responsePrefixRecords(session: AgentSession) {
 		.filter(entry => entry.type === "custom" && entry.customType === "openai-responses-prefix");
 }
 
+for (const { name, message, grammar } of [
+	{ name: "unnamed strict-schema error", message: "mixed values for 'strict'", grammar: false },
+	{ name: "compiled grammar overflow", message: "The compiled grammar is too large.", grammar: true },
+]) {
+	inventory(
+		`first request retries without strict after ${name}`,
+		() => ({
+			customPrefix: true,
+			modelsYml: grammar
+				? models =>
+						models.replace(
+							"compat: {supportsDeveloperRole: true}",
+							"compat: {supportsDeveloperRole: true, retryWithoutStrictOnGrammarError: true}",
+						)
+				: undefined,
+			reply(_request, turn) {
+				if (turn === 1) {
+					return Response.json({ error: { type: "invalid_request_error", message } }, { status: 400 });
+				}
+			},
+			async drive({ session }) {
+				expect(responsePrefixRecords(session)).toHaveLength(0);
+				await session.prompt("First request with strict tools.");
+			},
+			assert(requests, { session }) {
+				const [rejected, retry] = logical(requests);
+				expect(rejected!.tools).toContainEqual(expect.objectContaining({ strict: true }));
+				const expected = withoutStrict(rejected!);
+				expectPrefix(expected, retry ?? {});
+				expectPrefix(retry!, expected);
+				expect(requests, "one rejected request and one retry").toHaveLength(2);
+				const records = responsePrefixRecords(session);
+				expect(records).toHaveLength(1);
+				expect(records[0]).toMatchObject({ data: { tools: expected.tools } });
+			},
+		}),
+		APPEND_ONLY_TARGETS,
+	);
+}
+
 for (const added of [true, false]) {
 	inventory(
 		added ? "strict-fallback ignores an additional tool" : "strict-fallback ignores an unknown tool",
@@ -971,26 +1011,85 @@ for (const added of [true, false]) {
 	);
 }
 
+function cacheWarmingFixture(): Pick<Row, "bindPrompt" | "modelsYml" | "options"> {
+	const extension: ExtensionFactory = pi => {
+		pi.on("cache_warming_decision", () => ({ action: "warm" }));
+	};
+	return {
+		bindPrompt: true,
+		modelsYml: models =>
+			models.replace(
+				"        name: GPT-6.2 Sol\n",
+				"        name: GPT-6.2 Sol\n        promptCache: {short: 11, long: 11}\n",
+			),
+		options: {
+			extensions: [extension],
+			settings: Settings.isolated({ ...defaultSettings, "providers.cacheWarming": "off" }),
+		},
+	};
+}
+
+inventory(
+	"cache warmer replays the tools recorded by strict fallback",
+	() => {
+		let recordsAfterMain: SessionEntry[];
+		let replayRefusals = 0;
+		return {
+			...cacheWarmingFixture(),
+			customPrefix: true,
+			reply(request, turn) {
+				if (turn === 1 || turn === 3) return undefined;
+				const tool = request.tools?.find(tool => isRecord(tool) && tool.strict === true);
+				if (!isRecord(tool)) return undefined;
+				if (turn >= 4) replayRefusals++;
+				return Response.json(
+					{ error: { message: `Invalid schema for function '${tool.name}': strict mode unsupported` } },
+					{ status: 400 },
+				);
+			},
+			async drive({ session, settings }) {
+				await session.prompt("Record the initial strict declarations.");
+				const replay = Promise.withResolvers<void>();
+				const unsubscribe = session.subscribe(event => {
+					if (event.type === "cache_warming_end") replay.resolve();
+				});
+				try {
+					cfgProvidersCacheWarming.override(settings, "idle");
+					await session.prompt("Reject a kept strict declaration.");
+					recordsAfterMain = responsePrefixRecords(session);
+					await withTimeout(replay.promise, 8_000, "Warmer did not finish its replay");
+				} finally {
+					unsubscribe();
+				}
+			},
+			assert(requests, { session }) {
+				const [first, rejected, retry, replay] = logical(requests);
+				expect(first!.tools).toContainEqual(expect.objectContaining({ strict: true }));
+				expectPrefix(first!, rejected!);
+				const expected = withoutStrict(rejected!);
+				expectPrefix(expected, retry ?? {});
+				expectPrefix(retry!, expected);
+				expectPrefix(retry!, replay ?? {});
+				expectPrefix(replay!, retry!);
+				expect(replayRefusals, "no warmer attempt was refused").toBe(0);
+				expect(requests, "one main fallback and one replay, with no replay retry").toHaveLength(4);
+				expect(recordsAfterMain).toHaveLength(2);
+				expect(recordsAfterMain.at(-1)).toMatchObject({ data: { tools: expected.tools } });
+				expect(responsePrefixRecords(session), "warmer did not add a prefix record").toEqual(recordsAfterMain);
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
 inventory(
 	"cache warmer replays the kept prefix",
 	() => {
 		const replayed = Promise.withResolvers<void>();
-		const extension: ExtensionFactory = pi => {
-			pi.on("cache_warming_decision", () => ({ action: "warm" }));
-		};
 		return {
+			...cacheWarmingFixture(),
 			count: 3,
 			customPrefix: true,
-			bindPrompt: true,
-			modelsYml: models =>
-				models.replace(
-					"        name: GPT-6.2 Sol\n",
-					"        name: GPT-6.2 Sol\n        promptCache: {short: 11, long: 11}\n",
-				),
-			options: {
-				extensions: [extension],
-				settings: Settings.isolated({ ...defaultSettings, "providers.cacheWarming": "off" }),
-			},
 			reply(_request, turn) {
 				if (turn === 3) replayed.resolve();
 				return undefined;
@@ -1021,7 +1120,7 @@ inventory(
 			},
 		};
 	},
-	APPEND_ONLY_TARGETS.filter(target => !target.direct),
+	APPEND_ONLY_TARGETS,
 );
 
 inventory("model-switch Opus and GPT-6.2", target => {
