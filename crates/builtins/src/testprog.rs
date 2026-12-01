@@ -29,6 +29,7 @@ pub(crate) fn write(path: &Path, text: &str) {
 		.spawn()
 		.unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
 	linger();
+	crate::red_seam::hold();
 	let status = writer.wait().unwrap();
 	assert!(status.success(), "writing {}: {status}", path.display());
 }

@@ -3410,6 +3410,7 @@ mod testing {
 	#[cfg(unix)]
 	pub(crate) fn widowed_pipe() -> OpenFile {
 		let (reader, writer) = std::io::pipe().expect("pipe");
+		crate::red_seam::hold();
 		drop(reader);
 		widow(OpenFile::from(writer), || std::thread::sleep(std::time::Duration::from_millis(1)))
 	}
