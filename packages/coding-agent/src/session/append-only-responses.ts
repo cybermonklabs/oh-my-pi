@@ -80,7 +80,9 @@ export class AppendOnlyResponses {
 		const sessionId = this.session.getSessionId();
 		let previous = this.#recordFor(modelKey, epoch);
 		return {
-			previous,
+			get previous() {
+				return previous;
+			},
 			record: prefix => {
 				if (this.session.getSessionId() !== sessionId || this.currentEpoch() !== epoch) return;
 				const active = new Set(context.tools?.map(tool => tool.name));

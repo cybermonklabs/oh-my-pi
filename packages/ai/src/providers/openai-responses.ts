@@ -1175,17 +1175,17 @@ const streamOpenAIResponsesOnce = (
 							const canRetryWithoutStrictTools =
 								strictRetryAvailable &&
 								!requestSignal.aborted &&
-								(!activePrefix ||
+								(!heldPrefix ||
 									capturedErrorResponse?.status === 400 ||
 									(error instanceof OpenAIResponsesRequestRejection &&
 										(error.status === undefined || error.status === 400))) &&
-								((!activePrefix && compiledGrammarTooLarge) ||
+								((!heldPrefix && compiledGrammarTooLarge) ||
 									shouldRetryWithoutStrictTools(error, capturedErrorResponse, {
 										model,
-										strictToolsApplied: activePrefix
+										strictToolsApplied: heldPrefix
 											? hasRejectedKeptStrictTool(error, chained.params.tools)
 											: activeStrictToolsApplied,
-										tools: activePrefix ? chained.params.tools : context.tools,
+										tools: heldPrefix ? chained.params.tools : context.tools,
 									}));
 							if (canRetryWithoutStrictTools) {
 								strictRetryAvailable = false;
