@@ -29,6 +29,19 @@ pub(crate) fn write(path: &Path, text: &str) {
 		.spawn()
 		.unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
 	linger();
+	// WIP (not for merge): report each write, and panic inside the first write
+	// made with LINGER set after FORCE_PANIC was armed, as a failure there would.
+	eprintln!(
+		"wip: testprog::write {} on thread {:?} {:?}: LINGER={} LINGERING={:?}",
+		path.display(),
+		std::thread::current().id(),
+		std::thread::current().name(),
+		LINGER.get(),
+		LINGERING.get()
+	);
+	if LINGER.get() && FORCE_PANIC.swap(false, std::sync::atomic::Ordering::SeqCst) {
+		panic!("forced panic inside testprog::write (WIP, not for merge)");
+	}
 	let status = writer.wait().unwrap();
 	assert!(status.success(), "writing {}: {status}", path.display());
 }
@@ -50,6 +63,9 @@ fn linger() {
 	}
 	LINGERING.set(Some(pid));
 }
+
+/// WIP (not for merge): arms the forced panic in [`write`].
+pub(crate) static FORCE_PANIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Kills and reaps the child [`LINGER`] made.
 pub(crate) fn end_lingering() {

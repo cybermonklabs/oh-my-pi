@@ -1637,6 +1637,33 @@ mod tests {
 			assert_eq!(got, Ok(Some(3)));
 		}
 
+		/// WIP (not for merge): a panic inside a write made with `LINGER` set,
+		/// then a later write on the same thread.
+		#[test]
+		fn wip_a_write_after_a_panic_inside_a_lingering_write_forks_no_child() {
+			use crate::testprog::{FORCE_PANIC, LINGER, LINGERING, end_lingering};
+
+			struct End;
+			impl Drop for End {
+				fn drop(&mut self) {
+					LINGER.set(false);
+					end_lingering();
+				}
+			}
+			let _end = End;
+			FORCE_PANIC.store(true, std::sync::atomic::Ordering::SeqCst);
+			let first = std::panic::catch_unwind(a_child_forked_while_the_script_is_written_leaves_it_runnable);
+			assert!(first.is_err(), "the lingering write did not panic");
+			let linger = LINGER.get();
+			let dir = tempfile::tempdir().unwrap();
+			script(dir.path(), "later-rsh", "exit 0\n");
+			assert!(
+				LINGERING.get().is_none(),
+				"the later write forked a lingering child: LINGER was {linger} after the panic"
+			);
+			assert!(!linger, "LINGER was still set after the panic");
+		}
+
 		#[test]
 		fn missing_shell_fails_like_failed_exec() {
 			let dir = tempfile::tempdir().unwrap();
