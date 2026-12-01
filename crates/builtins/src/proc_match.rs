@@ -889,11 +889,12 @@ const KILL_CAP: usize = 32;
 /// Why `pkill` refuses to signal its selection, if it does.
 ///
 /// `targets` counts the selected processes it may signal, `spared` the
-/// unselected ones; omp's own process chain counts as neither, since `pkill`
-/// never signals it. Refused: more than [`KILL_CAP`] targets, or more than one
-/// target and none spared. That selection is every process this shell may
-/// signal, which no criteria mean (`pkill -f 'a||b'` on glibc, `pkill -f .`,
-/// `pkill -u $USER`); the `kill` builtin refuses `kill -1` the same way.
+/// unselected ones. Neither counts omp's own process chain, which `pkill`
+/// never signals, or a zombie, which no signal reaches. Refused: more than
+/// [`KILL_CAP`] targets, or more than one target and none spared. That
+/// selection is every process this shell may signal, which no criteria mean
+/// (`pkill -f 'a||b'` on glibc, `pkill -f .`, `pkill -u $USER`); the `kill`
+/// builtin refuses `kill -1` the same way.
 fn kill_refusal(targets: usize, spared: usize) -> Option<String> {
 	if targets > KILL_CAP {
 		return Some(format!(
@@ -973,6 +974,12 @@ fn select_processes(
 	};
 	#[cfg(not(unix))]
 	let may_signal = |_: &proc_snapshot::ProcInfo| true;
+	// The processes a signal from `pkill` reaches, the only ones the guard
+	// counts. A zombie has exited: `-f .` misses its empty command line, and
+	// counting it as spared would let `pkill -f .` signal every other process.
+	let reachable = |process: &proc_snapshot::ProcInfo| {
+		!process.is_zombie() && !host.blocks(process.pid()) && may_signal(process)
+	};
 	let guard = mode == ProcMatchMode::Kill && options.signal != 0;
 	let mut spared = 0;
 	let mut selected = Vec::new();
@@ -1021,7 +1028,7 @@ fn select_processes(
 		let matches = pattern_matches && selectors_match;
 		if matches != options.invert {
 			selected.push(process);
-		} else if guard && !host.blocks(process.pid()) && may_signal(&process) {
+		} else if guard && reachable(&process) {
 			spared += 1;
 		}
 	}
@@ -1032,10 +1039,7 @@ fn select_processes(
 		selected.truncate(1);
 	}
 	if guard {
-		let targets = selected
-			.iter()
-			.filter(|process| !host.blocks(process.pid()) && may_signal(process))
-			.count();
+		let targets = selected.iter().filter(|process| reachable(process)).count();
 		if let Some(refusal) = kill_refusal(targets, spared) {
 			return Err(refusal);
 		}
