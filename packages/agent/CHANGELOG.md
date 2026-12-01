@@ -9,7 +9,7 @@
 ### Fixed
 
 - Codex V2 remote compaction now replays message and tool-call statuses like a normal turn, so GPT-6.2 keeps earlier reasoning and the request keeps the turn's prompt cache ([#20995](https://github.com/can1357/oh-my-pi/issues/20995), [#21228](https://github.com/can1357/oh-my-pi/pull/21228) by [@alphastorm](https://github.com/alphastorm))
-- Branch summaries no longer overrun the summarizer's input on branches of many short turns, described images or saved call notices, and the tokenizer no longer charges a model for Anthropic server-tool blocks its request does not carry, and counts hidden custom messages and `@file` mentions as they are sent ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+- Branch summaries no longer overrun the summarizer's input on branches of many short turns, described images or saved call notices, and the tokenizer no longer charges a model for Anthropic server-tool blocks or another model's redacted thinking its request does not carry, and counts hidden custom messages and `@file` mentions as they are sent ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 
