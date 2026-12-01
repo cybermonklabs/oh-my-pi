@@ -1029,6 +1029,19 @@ fn select_processes(
 		if matches != options.invert {
 			selected.push(process);
 		} else if guard && reachable(&process) {
+			if process.args().is_empty() || options.patterns.iter().any(|pattern| pattern == ".") {
+				eprintln!(
+					"DIAG spared pid {} ppid {:?} state {} uid {:?} name {:?} args {:?} now {:?} {:?}",
+					process.pid(),
+					process.ppid(),
+					process.state(),
+					process.real_user_id(),
+					process.match_name(),
+					process.args(),
+					std::fs::read_to_string(format!("/proc/{}/stat", process.pid())).ok(),
+					std::fs::read(format!("/proc/{}/cmdline", process.pid())).ok(),
+				);
+			}
 			spared += 1;
 		}
 	}
