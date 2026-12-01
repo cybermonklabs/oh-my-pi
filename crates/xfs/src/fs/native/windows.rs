@@ -37,34 +37,30 @@ use windows_sys::{
 	Wdk::{
 		Foundation::OBJECT_ATTRIBUTES,
 		Storage::FileSystem::{
-			FILE_DIRECTORY_FILE, FILE_NETWORK_OPEN_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-			FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
-			FILE_SYNCHRONOUS_IO_NONALERT, FileDirectoryInformation, FileNetworkOpenInformation,
-			NtCreateFile, NtQueryDirectoryFile, NtQueryFullAttributesFile, NtQueryInformationFile,
+			FILE_DIRECTORY_FILE, FILE_NETWORK_OPEN_INFORMATION, FILE_OPEN,
+			FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+			FileDirectoryInformation, FileNetworkOpenInformation, NtCreateFile, NtQueryDirectoryFile,
+			NtQueryFullAttributesFile, NtQueryInformationFile,
 		},
 	},
 	Win32::{
 		Foundation::{
 			ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_HANDLE_EOF, ERROR_INVALID_DATA,
-			ERROR_INVALID_FUNCTION, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
-			ERROR_SHARING_VIOLATION, ERROR_STOPPED_ON_SYMLINK, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE,
-			RtlNtStatusToDosError, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, UNICODE_STRING,
+			ERROR_INVALID_NAME, ERROR_SHARING_VIOLATION, ERROR_STOPPED_ON_SYMLINK, HANDLE, NTSTATUS,
+			OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
+			UNICODE_STRING,
 		},
 		Storage::FileSystem::{
-			BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
-			FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
-			FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-			FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-			FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-			FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
-			FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle,
-			GetVolumeInformationByHandleW, ReadFile, SYNCHRONIZE, SetFileInformationByHandle,
+			BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+			FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+			FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+			GetVolumeInformationByHandleW, ReadFile, SYNCHRONIZE,
 		},
 		System::IO::{IO_STATUS_BLOCK, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0},
 	},
 };
 
-use super::{aligned_buf, le32, le64, rewrite};
+use super::{aligned_buf, le32, le64};
 use crate::fs::{
 	Detail, FileId, FileInfo, FileType, Listing, Stamp, not_regular,
 	wtf8::{push_wide, push_wtf8},
@@ -96,11 +92,6 @@ const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 /// Lists entries and reads attributes (for stamps).
 const DIR_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 const FILE_ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-/// Truncates and writes a file, and reads attributes to refuse a reparse
-/// point first.
-const WRITE_ACCESS: u32 = FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-/// Marks an entry for deletion.
-const DELETE_ACCESS: u32 = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
 /// Per-session syscall scratch.
 #[derive(Default)]
@@ -158,18 +149,6 @@ fn nt_open(
 	access: u32,
 	options: u32,
 ) -> io::Result<Handle> {
-	nt_create(s, parent, name, access, FILE_OPEN, options)
-}
-
-/// Opens (or, as `disposition` says, creates) `name` relative to `parent`.
-fn nt_create(
-	s: &mut Scratch,
-	parent: &Handle,
-	name: &[u8],
-	access: u32,
-	disposition: u32,
-	options: u32,
-) -> io::Result<Handle> {
 	s.wname.clear();
 	push_wide(&mut s.wname, name);
 	if s.wname.is_empty() || s.wname.len() > MAX_NAME_UNITS {
@@ -202,7 +181,7 @@ fn nt_create(
 			null(),
 			0,
 			SHARE_ALL,
-			disposition,
+			FILE_OPEN,
 			options | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
 			null(),
 			0,
@@ -253,19 +232,7 @@ fn nt_open_unlinked(
 	access: u32,
 	options: u32,
 ) -> io::Result<(Handle, FileInfo)> {
-	nt_create_unlinked(s, parent, name, access, FILE_OPEN, options)
-}
-
-/// [`nt_open_unlinked`] with a create `disposition`.
-fn nt_create_unlinked(
-	s: &mut Scratch,
-	parent: &Handle,
-	name: &[u8],
-	access: u32,
-	disposition: u32,
-	options: u32,
-) -> io::Result<(Handle, FileInfo)> {
-	let h = nt_create(s, parent, name, access, disposition, options | FILE_OPEN_REPARSE_POINT)?;
+	let h = nt_open(s, parent, name, access, options | FILE_OPEN_REPARSE_POINT)?;
 	let info = query_handle(&h)?;
 	if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return Err(win_error(ERROR_STOPPED_ON_SYMLINK));
@@ -449,104 +416,21 @@ pub(crate) fn open_dir_beneath(s: &mut Scratch, root: &Handle, rel: &[u8]) -> io
 	nt_open_unlinked(s, at, name, DIR_ACCESS, FILE_DIRECTORY_FILE).map(|(h, _)| h)
 }
 
-/// Rewrites the regular file at the walk-relative `rel` below `root` in place
-/// with `contents`, creating it when missing: every directory on the way and
-/// the file open without following a reparse point ([`parent_beneath`],
-/// [`nt_create_unlinked`]), and the file is truncated only once it is known
-/// to be no reparse point and no directory.
-pub(crate) fn write_file_beneath(
-	s: &mut Scratch,
-	root: &Handle,
-	rel: &[u8],
-	contents: &[u8],
-) -> io::Result<()> {
+/// Describes the entry at the walk-relative `rel` below `root`, following no
+/// reparse point on the way ([`parent_beneath`]) or at the entry: the entry
+/// opens itself with `FILE_OPEN_REPARSE_POINT` and is stated through that
+/// handle, as [`stat_dir`] stamps a handle, and a reparse point there is
+/// reported as a symlink.
+pub(crate) fn stat_beneath(s: &mut Scratch, root: &Handle, rel: &[u8]) -> io::Result<FileInfo> {
 	let (reached, name) = parent_beneath(s, root, rel)?;
 	let at = reached.as_ref().unwrap_or(root);
-	let (h, _) =
-		nt_create_unlinked(s, at, name, WRITE_ACCESS, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE)?;
-	rewrite(std::fs::File::from(h), contents)
-}
-
-/// Removes the entry at the walk-relative `rel` below `root`: every directory
-/// on the way opens without following a reparse point ([`parent_beneath`]),
-/// and the entry, opened itself with `FILE_OPEN_REPARSE_POINT`, is marked for
-/// deletion, which happens when its handle closes here. With `dir` the entry
-/// must be a directory, a directory symlink or junction included (removed
-/// itself, as `RemoveDirectoryW` and [`std::fs::remove_dir`] remove it);
-/// without, it must not be one, so a directory symlink or junction fails, as
-/// `DeleteFileW` and [`std::fs::remove_file`] fail on it.
-///
-/// The mark uses POSIX semantics and ignores the read-only attribute, as
-/// [`std::fs::remove_file`] does through its `posix_delete`, so a read-only
-/// file is removed and its name is freed at once. The same mark serves a
-/// directory, so an empty directory with the read-only attribute is removed
-/// too, as `rmdir` removes one on Unix, where [`std::fs::remove_dir`]
-/// (`RemoveDirectoryW`) refuses it. A file system that does not know that
-/// class (`ERROR_INVALID_PARAMETER`, `ERROR_NOT_SUPPORTED`,
-/// `ERROR_INVALID_FUNCTION`; FAT, for one) gets the classic mark, as `std`
-/// falls back, which refuses a read-only file or directory there as
-/// `DeleteFileW` and `RemoveDirectoryW` do.
-pub(crate) fn remove_beneath(
-	s: &mut Scratch,
-	root: &Handle,
-	rel: &[u8],
-	dir: bool,
-) -> io::Result<()> {
-	let (reached, name) = parent_beneath(s, root, rel)?;
-	let at = reached.as_ref().unwrap_or(root);
-	let kind = if dir {
-		FILE_DIRECTORY_FILE
+	let h = nt_open(s, at, name, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_OPEN_REPARSE_POINT)?;
+	let info = query_handle(&h)?;
+	if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+		Ok(info_of(&info))
 	} else {
-		FILE_NON_DIRECTORY_FILE
-	};
-	let h = nt_open(s, at, name, DELETE_ACCESS, kind | FILE_OPEN_REPARSE_POINT)?;
-	let posix = FILE_DISPOSITION_INFO_EX {
-		Flags: FILE_DISPOSITION_FLAG_DELETE
-			| FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
-			| FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-	};
-	// SAFETY: `FileDispositionInfoEx` takes a `FILE_DISPOSITION_INFO_EX`.
-	match unsafe { set_information(&h, FileDispositionInfoEx, &posix) } {
-		Err(err)
-			if err.raw_os_error().is_some_and(|code| {
-				matches!(
-					code as u32,
-					ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION
-				)
-			}) =>
-		{
-			let classic = FILE_DISPOSITION_INFO { DeleteFile: true };
-			// SAFETY: `FileDispositionInfo` takes a `FILE_DISPOSITION_INFO`.
-			unsafe { set_information(&h, FileDispositionInfo, &classic) }
-		},
-		result => result,
+		Ok(symlink_info(&info))
 	}
-}
-
-/// `SetFileInformationByHandle` of `info` in the class `class` on `h`.
-///
-/// # Safety
-///
-/// `T` must be the structure `class` takes.
-unsafe fn set_information<T>(
-	h: &Handle,
-	class: FILE_INFO_BY_HANDLE_CLASS,
-	info: &T,
-) -> io::Result<()> {
-	// SAFETY: `info` is a live `T` of the size passed, which the caller
-	// vouches is what `class` takes.
-	let ok = unsafe {
-		SetFileInformationByHandle(
-			h.as_raw_handle(),
-			class,
-			std::ptr::from_ref(info).cast(),
-			size_of::<T>() as u32,
-		)
-	};
-	if ok == 0 {
-		return Err(io::Error::last_os_error());
-	}
-	Ok(())
 }
 
 /// An opened handle and its information when it is a regular file.
