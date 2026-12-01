@@ -5,6 +5,15 @@ use super::*;
 #[cfg(unix)]
 use crate::sys::proc::{self, ProcInfo, ProcState};
 
+/// Evidence only (WIP branch, never shipped): with F7C_HOLD set, holds the
+/// test here for ever, with its fixtures running.
+async fn f7c_hold() {
+	if std::env::var_os("F7C_HOLD").is_some() {
+		eprintln!("F7C_HOLD: holding");
+		std::future::pending::<()>().await;
+	}
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn pgrep_matches_name_and_pkills_signal_probe() {
@@ -58,6 +67,7 @@ async fn pkill_accepts_platform_signal_names() {
 	.await
 	.expect("signal trap was not installed");
 
+	f7c_hold().await;
 	let (result, _) = execute_captured(format!("pkill -{signal} -p {pid}")).await;
 	let still_running = child.try_wait().expect("signal child status").is_none();
 	drop(gate);
@@ -189,6 +199,13 @@ async fn pgrep_requires_an_externally_locked_pidfile() {
 		let _ = locker.wait().await;
 		let _ = child.wait().await;
 		panic!("pidfile locker did not become ready");
+	}
+	f7c_hold().await;
+	// Evidence only (WIP branch, never shipped): F7C_DELAY_MS waits that long
+	// before the locked pgrep.
+	if let Some(ms) = std::env::var("F7C_DELAY_MS").ok().and_then(|ms| ms.parse::<u64>().ok()) {
+		eprintln!("F7C_DELAY_MS: waiting {ms} ms before the locked pgrep");
+		time::sleep(Duration::from_millis(ms)).await;
 	}
 
 	let command =
@@ -650,6 +667,7 @@ async fn kill_builtin_accepts_numeric_signal_for_multiple_processes() {
 	let _stdins = (first.stdin.take(), second.stdin.take());
 	let first_pid = first.id().expect("first pid");
 	let second_pid = second.id().expect("second pid");
+	f7c_hold().await;
 	let (mut session, stdio) = kill_test_context().await;
 
 	let result = session
@@ -715,6 +733,7 @@ async fn kill_builtin_defaults_to_sigterm() {
 		panic!("child did not install its SIGTERM trap");
 	}
 
+	f7c_hold().await;
 	let (mut session, stdio) = kill_test_context().await;
 	let result = session
 		.run_test(format!("kill {pid}"), &stdio)
@@ -781,6 +800,7 @@ async fn kill_builtin_preserves_negative_pid_process_group_operands() {
 		panic!("children did not install their SIGTERM traps");
 	}
 
+	f7c_hold().await;
 	let (mut session, stdio) = kill_test_context().await;
 	let result = session
 		.run_test(format!("kill -TERM -- -{group_pid} {plain_pid}"), &stdio)
@@ -850,6 +870,7 @@ async fn kill_builtin_signals_group_when_marker_precedes_negative_pid() {
 		panic!("group leaders did not install their SIGTERM traps");
 	}
 
+	f7c_hold().await;
 	let (mut session, stdio) = kill_test_context().await;
 	// Default signal (SIGTERM) after the marker.
 	let default_result = session
@@ -1358,6 +1379,7 @@ async fn kill_builtin_continues_after_target_failure() {
 	let stale_pid = stale.id().expect("stale pid");
 	stale.wait().await.expect("stale wait");
 
+	f7c_hold().await;
 	let (mut session, stdio) = kill_test_context().await;
 	let result = session
 		.run_test(format!("kill -KILL {first_pid} {stale_pid} {second_pid}"), &stdio)
