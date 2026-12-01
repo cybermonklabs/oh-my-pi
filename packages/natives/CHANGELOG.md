@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The built-in `mv` across file systems can now replace a destination directory nested deeper than the open-file limit. Removing it used to fail partway with "Too many open files".
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
