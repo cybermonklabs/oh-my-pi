@@ -1,5 +1,5 @@
-//! A test's deep directory trees: built and removed level by level through
-//! descriptors, never by path.
+//! A test's deep directory trees: built, checked and removed level by level
+//! through descriptors, never by path.
 //!
 //! `tempfile::TempDir`'s drop calls `std::fs::remove_dir_all`, which keeps one
 //! descriptor open per level. For the chains of about 2,000 levels that find's
@@ -9,10 +9,11 @@
 //! chain behind. The tests remove their chains through the host filesystem's
 //! `remove_dir_all`, which keeps at most three open (omp-vfs's `remove_tree`).
 //!
-//! Building a chain by path looks every component up again at every level, so
-//! the cost grows with the square of the depth, and gVisor (GKE Sandbox) makes
-//! each lookup slow: creating 2,000 levels took about 9 seconds there. A
-//! [`Level`] opens each level relative to the one above.
+//! Building or checking a chain by path looks every component up again at
+//! every level, so the cost grows with the square of the depth, and gVisor
+//! (GKE Sandbox) makes each lookup slow: creating 2,000 levels took about
+//! 9 seconds there, and checking 1,500 about 5. A [`Level`] opens each
+//! level relative to the one above.
 
 use std::path::PathBuf;
 
@@ -87,6 +88,17 @@ impl Level {
 		let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
 		std::fs::File::from(open_at(self.0.as_raw_fd(), name.as_bytes(), flags)).write_all(contents).unwrap();
 	}
+
+	/// The contents of the file `name`.
+	pub(crate) fn read(&self, name: &str) -> Vec<u8> {
+		use std::{io::Read as _, os::fd::AsRawFd as _};
+		let mut contents = Vec::new();
+		let flags = libc::O_RDONLY | libc::O_NOFOLLOW;
+		std::fs::File::from(open_at(self.0.as_raw_fd(), name.as_bytes(), flags))
+			.read_to_end(&mut contents)
+			.unwrap();
+		contents
+	}
 }
 
 /// `openat(at, name, flags)`, with a mode of 0644 for a created file.
@@ -113,6 +125,19 @@ pub(crate) fn file_chain(top: &std::path::Path, depth: usize) {
 		level.write("f", number.to_string().as_bytes());
 		level = level.make_dir("d");
 	}
+}
+
+/// Asserts that `copy` holds what [`file_chain`] made: each level's file,
+/// and nothing below the last level.
+#[cfg(unix)]
+pub(crate) fn assert_file_chain(copy: &std::path::Path, depth: usize) {
+	let mut level = Level::open(copy);
+	for number in 0..depth {
+		assert_eq!(level.read("f"), number.to_string().as_bytes(), "level {number}");
+		level = level.dir("d");
+	}
+	let last: PathBuf = (0..depth).fold(copy.to_path_buf(), |path, _| path.join("d"));
+	assert_eq!(std::fs::read_dir(last).unwrap().count(), 0, "the last level is empty");
 }
 
 /// Makes the directory `top` and a chain of `depth` directories `d` below
