@@ -20,6 +20,7 @@ mod platform {
 	use std::{
 		collections::HashSet,
 		fs,
+		io,
 		os::fd::{AsFd, AsRawFd, OwnedFd},
 		path::PathBuf,
 		sync::Arc,
@@ -60,8 +61,7 @@ mod platform {
 			// a worker thread appears under that thread's `tid`, not the tgid.
 			// Walk every task subdir and union the lists, then re-validate
 			// parentage.
-			let task_dir = format!("/proc/{}/task", self.pid);
-			let Ok(entries) = fs::read_dir(&task_dir) else {
+			let Ok(entries) = list_threads(self.pid) else {
 				return Vec::new();
 			};
 
@@ -76,8 +76,7 @@ mod platform {
 				if tid_str.parse::<i32>().is_err() {
 					continue;
 				}
-				let children_path = format!("/proc/{}/task/{}/children", self.pid, tid_str);
-				let Ok(content) = fs::read_to_string(&children_path) else {
+				let Ok(content) = read_children(self.pid, tid_str) else {
 					continue;
 				};
 				// The file is readable -> this kernel has CONFIG_PROC_CHILDREN.
@@ -245,6 +244,48 @@ mod platform {
 
 	fn executable_path(pid: i32) -> Option<PathBuf> {
 		fs::read_link(format!("/proc/{pid}/exe")).ok()
+	}
+
+	#[cfg(test)]
+	thread_local! {
+		/// Listing the threads of the paired pid on this thread fails with
+		/// the paired `errno` while the process is still there, as gVisor
+		/// answers `ENOENT` once the process's leader thread has exited,
+		/// which Linux does only once the process is reaped.
+		pub static FAIL_THREAD_LISTS: std::cell::RefCell<Vec<(i32, i32)>> =
+			const { std::cell::RefCell::new(Vec::new()) };
+
+		/// Reading the children of the paired thread id on this thread fails
+		/// with the paired `errno`, as when that thread exits between the
+		/// thread list and the read.
+		pub static FAIL_CHILDREN_READS: std::cell::RefCell<Vec<(i32, i32)>> =
+			const { std::cell::RefCell::new(Vec::new()) };
+	}
+
+	/// `Err` with the `errno` a test hook pairs with `id` in `fails`.
+	#[cfg(test)]
+	fn failed(
+		fails: &'static std::thread::LocalKey<std::cell::RefCell<Vec<(i32, i32)>>>,
+		id: i32,
+	) -> io::Result<()> {
+		fails.with_borrow(|fails| match fails.iter().find(|&&(at, _)| at == id) {
+			Some(&(_, errno)) => Err(io::Error::from_raw_os_error(errno)),
+			None => Ok(()),
+		})
+	}
+
+	/// The entries of `/proc/<pid>/task`.
+	fn list_threads(pid: i32) -> io::Result<fs::ReadDir> {
+		#[cfg(test)]
+		failed(&FAIL_THREAD_LISTS, pid)?;
+		fs::read_dir(format!("/proc/{pid}/task"))
+	}
+
+	/// `/proc/<pid>/task/<tid>/children`.
+	fn read_children(pid: i32, tid: &str) -> io::Result<String> {
+		#[cfg(test)]
+		failed(&FAIL_CHILDREN_READS, tid.parse().unwrap_or(0))?;
+		fs::read_to_string(format!("/proc/{pid}/task/{tid}/children"))
 	}
 
 	/// Find processes whose `/proc/{pid}/exe` symlink resolves to exactly
@@ -1531,5 +1572,137 @@ mod tests {
 			.expect("wait result");
 		assert!(exited, "exit resolves the wait");
 		let _ = child.wait();
+	}
+
+	/// Starts `sh`, which runs a `sleep 30` and waits for it, then `exec`s a
+	/// second `sleep 30`, so that its exit status says whether a signal
+	/// reached the `sh` itself, not only its sleep. Returns the `sh` and the
+	/// first sleep's pid.
+	#[cfg(target_os = "linux")]
+	fn sh_with_a_sleep() -> (std::process::Child, i32) {
+		use std::io::BufRead as _;
+
+		let mut root = std::process::Command::new("sh")
+			.args(["-c", "sleep 30 & echo $!; wait; exec sleep 30"])
+			.stdout(std::process::Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut line = String::new();
+		std::io::BufReader::new(root.stdout.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
+		(root, line.trim().parse().unwrap())
+	}
+
+	/// gVisor answers a listing of `/proc/<pid>/task` with `ENOENT` from the
+	/// moment the process's leader thread exits, while the process, and so
+	/// its pidfd, runs on until its last thread exits
+	/// (`fsimpl/proc/subtasks.go`, `kernel/pidfd.go`). The walk found none
+	/// of the process's children then, so a kill left them running. Here
+	/// the root's thread list gives that answer while the root runs: the
+	/// walk finds the root's child by its parent, so `kill_tree` kills both.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_thread_list_gone_from_proc_finds_the_children_by_their_parent() {
+		let (mut root, sleep_pid) = sh_with_a_sleep();
+		let root_pid = i32::try_from(root.id()).unwrap();
+		let pinned = Process::from_pid(root_pid).expect("pin the root");
+		let sleep = Process::from_pid(sleep_pid).expect("pin the sleep");
+		platform::FAIL_THREAD_LISTS.set(vec![(root_pid, libc::ENOENT)]);
+		let killed = pinned.kill_tree(Some(KILL_SIGNAL));
+		platform::FAIL_THREAD_LISTS.take();
+		if killed != 2 {
+			let _ = sleep.signal(KILL_SIGNAL);
+		}
+		let status = root.wait().unwrap();
+		assert_eq!(killed, 2, "the root and its sleep");
+		let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+		assert_eq!(signal, Some(KILL_SIGNAL), "the root was killed");
+		while sleep.status() == ProcessStatus::Running {
+			std::thread::sleep(Duration::from_millis(10));
+		}
+	}
+
+	/// The variable that lets [`a_thread_that_forked_a_sleep`] run.
+	#[cfg(target_os = "linux")]
+	const FORKING_THREAD: &str = "PI_SHELL_TEST_FORKING_THREAD";
+
+	/// A child is listed in the `children` file of the thread that forked
+	/// it. When that thread exits between the thread list and the read of
+	/// its file, the kernel gives its children to another thread of the
+	/// process, whose file the walk may have read already: the walk then
+	/// missed the child. Here the root is a test process whose second
+	/// thread forked a `sleep`, and the read of that thread's file fails as
+	/// when the thread has exited. The walk finds the sleep by its parent,
+	/// so `kill_tree` kills both.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_thread_that_left_before_its_children_were_read_loses_no_child() {
+		use std::io::BufRead as _;
+
+		let mut root = std::process::Command::new(std::env::current_exe().unwrap())
+			.args([
+				"--exact",
+				"proctree::tests::a_thread_that_forked_a_sleep",
+				"--ignored",
+				"--nocapture",
+				"--test-threads=1",
+			])
+			.env(FORKING_THREAD, "1")
+			.stdout(std::process::Stdio::piped())
+			.spawn()
+			.unwrap();
+		// The harness writes `test <name> ... ` before the test runs, so the
+		// helper's words follow it on the same line.
+		let forked = std::io::BufReader::new(root.stdout.take().unwrap())
+			.lines()
+			.map(Result::unwrap)
+			.find_map(|line| {
+				let (tid, sleep) = line.split_once("FORKED ")?.1.split_once(' ')?;
+				Some((tid.parse::<i32>().unwrap(), sleep.parse::<i32>().unwrap()))
+			});
+		let (tid, sleep_pid) = forked.expect("the root's thread forked a sleep");
+		let root_pid = i32::try_from(root.id()).unwrap();
+		let pinned = Process::from_pid(root_pid).expect("pin the root");
+		let sleep = Process::from_pid(sleep_pid).expect("pin the sleep");
+		platform::FAIL_CHILDREN_READS.set(vec![(tid, libc::ENOENT)]);
+		let killed = pinned.kill_tree(Some(KILL_SIGNAL));
+		platform::FAIL_CHILDREN_READS.take();
+		if killed != 2 {
+			let _ = sleep.signal(KILL_SIGNAL);
+		}
+		let status = root.wait().unwrap();
+		assert_eq!(killed, 2, "the root and its sleep");
+		let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+		assert_eq!(signal, Some(KILL_SIGNAL), "the root was killed");
+		while sleep.status() == ProcessStatus::Running {
+			std::thread::sleep(Duration::from_millis(10));
+		}
+	}
+
+	/// Run in a child process by
+	/// [`a_thread_that_left_before_its_children_were_read_loses_no_child`]:
+	/// a second thread forks a `sleep 30`, prints its own thread id and the
+	/// sleep's pid, and waits for the sleep; the first thread waits a
+	/// minute, unless the process is killed first.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "spawned by a_thread_that_left_before_its_children_were_read_loses_no_child"]
+	fn a_thread_that_forked_a_sleep() {
+		if std::env::var_os(FORKING_THREAD).is_none() {
+			return;
+		}
+		std::thread::spawn(|| {
+			let mut sleep = std::process::Command::new("sleep")
+				.arg("30")
+				.stdout(std::process::Stdio::null())
+				.spawn()
+				.unwrap();
+			// SAFETY: gettid takes no arguments.
+			let tid = unsafe { libc::gettid() };
+			println!("FORKED {tid} {}", sleep.id());
+			let _ = sleep.wait();
+		});
+		std::thread::sleep(Duration::from_secs(60));
 	}
 }
