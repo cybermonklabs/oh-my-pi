@@ -113,6 +113,10 @@ export class TanCommandController {
 		// change, as its fixed prompt. Otherwise the clone sends the parent's prompt as it stands.
 		const withheldPromptBuild = session.withheldPromptBuild;
 		const systemPrompt = withheldPromptBuild ?? [...session.systemPrompt];
+		// That prompt is a copy of what the parent sends. Where the parent's base keeps other bytes in place of its live
+		// build (a kept restored transcript prompt, or one a release kept), the clone reads its instruction sections'
+		// live texts from that build, given beside it.
+		const livePromptBuild = session.livePromptBuild;
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
 		// The clone's tools: the parent's, or while the parent withholds a change the ones it has once that change goes
@@ -162,6 +166,8 @@ export class TanCommandController {
 		const sessionDir = parentFile.slice(0, -6);
 		const settings = createSubagentSettings(this.ctx.settings);
 		const enableLsp = cfgTaskEnableLsp.get(this.ctx.settings) !== false;
+		// Keep the clone's existing spawn policy explicit so a cold revive doesn't take the old-record fallback.
+		const spawns = "*";
 		const agentRegistry = AgentRegistry.global();
 		const cloneId = `Tan-${Snowflake.next()}`;
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
@@ -222,6 +228,7 @@ export class TanCommandController {
 								thinkingLevel,
 								systemPrompt,
 								tanParent: restoresParentPrompt ? session : undefined,
+								livePromptBuild,
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
@@ -230,6 +237,7 @@ export class TanCommandController {
 								taskPromptCacheKey,
 								modelRegistry,
 								authStorage: modelRegistry.authStorage,
+								spawns,
 								settings,
 								hasUI: false,
 								enableMCP: false,
@@ -265,6 +273,7 @@ export class TanCommandController {
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
 							mountedTools: clone.getMountedXdevToolNames(),
+							spawns,
 						});
 						const abortClone = () => {
 							void clone?.abort();
