@@ -82,7 +82,7 @@ pub(crate) fn remove_dir_all(path: &Path) -> io::Result<()> {
 		return unlinkat(&parent, &name, 0);
 	};
 	empty(top)?;
-	remove_entry(&parent, &name, libc::AT_REMOVEDIR)
+	unlinkat(&parent, &name, libc::AT_REMOVEDIR)
 }
 
 /// What a test runs while a subdirectory is entered, with its name.
@@ -151,7 +151,7 @@ fn empty(top: OwnedFd) -> io::Result<()> {
 			));
 		}
 		drop(current);
-		remove_entry(&up, &level.name, libc::AT_REMOVEDIR)?;
+		unlinkat(&up, &level.name, libc::AT_REMOVEDIR)?;
 		current = up;
 		pending = level.parent_pending;
 	}
