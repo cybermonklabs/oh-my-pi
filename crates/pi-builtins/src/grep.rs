@@ -3085,6 +3085,17 @@ struct ByteWords {
 	/// In a multibyte locale that is not UTF-8, the reading of a line's
 	/// characters, which the word edges are read by ([`crate::locale::MultibyteWords`]).
 	multibyte:  Option<Arc<crate::locale::MultibyteWords>>,
+	/// Whether the patterns are read with a word check (`-w`, not `-x`), so that
+	/// a match is chosen as GNU grep's retry chooses it ([`Self::retried`]).
+	word:       bool,
+	/// In a multibyte locale that is not UTF-8, the reading of the characters
+	/// of a line that tells whether a match the word retry shortened ends
+	/// inside one ([`Self::ends_inside_character`]), the same as `multibyte`
+	/// where the edges are read by it.
+	characters: Option<Arc<crate::locale::MultibyteWords>>,
+	/// With `characters`, the lowest byte that ends a character of more than
+	/// one byte ([`crate::locale::ByteLocale::lowest_trail_byte`]).
+	trail_floor: u8,
 	/// The thread lists and stack of a search, kept for the next one.
 	scratch:    Arc<Pool<Scratch, ScratchFn>>,
 }
@@ -3148,6 +3159,9 @@ impl ByteWords {
 			scratch: Arc::new(Pool::new(scratch)),
 			bytes: bytes.map(|bytes| Box::new(*bytes)),
 			multibyte: None,
+			word,
+			characters: None,
+			trail_floor: 0,
 		})
 	}
 
@@ -3164,8 +3178,20 @@ impl ByteWords {
 		self
 	}
 
+	/// The reading of a multibyte locale's characters for the word retry, where
+	/// `locale` is one and the patterns are read with a word check.
+	fn with_characters(mut self, locale: &crate::locale::ByteLocale) -> Self {
+		if self.word {
+			self.characters =
+				self.multibyte.clone().or_else(|| locale.multibyte_words().map(Arc::new));
+			self.trail_floor = locale.lowest_trail_byte();
+		}
+		self
+	}
+
 	/// The leftmost match at or after `at`, extended to the longest that
-	/// starts there, as GNU grep takes it.
+	/// starts there, as GNU grep takes it; under a word check, as its retry
+	/// takes it ([`Self::retried`]).
 	fn leftmost_longest(
 		&self,
 		haystack: &[u8],
@@ -3173,14 +3199,125 @@ impl ByteWords {
 		at: usize,
 	) -> Option<grep_matcher::Match> {
 		let mut scratch = self.scratch.get();
-		let start = self.search(&mut scratch, haystack, raw, at, true)?.start();
-		self.search(&mut scratch, haystack, raw, start, false)
+		self.retried(&mut scratch, haystack, raw, at)
 	}
 
 	/// The end of a match at or after `at`, not always the longest: enough to
-	/// choose a line.
+	/// choose a line. A match that the word check shortened is read as
+	/// [`Self::retried`] reads it.
 	fn match_end(&self, haystack: &[u8], raw: &[u8], at: usize) -> Option<usize> {
-		self.search(&mut self.scratch.get(), haystack, raw, at, true).map(|found| found.end())
+		let mut scratch = self.scratch.get();
+		let found = self.search(&mut scratch, haystack, raw, at, true)?;
+		if !self.word {
+			return Some(found.end());
+		}
+		// A non-empty match is refused only where it was shortened and ends
+		// inside a character of the line, which `characters` reads. The search
+		// that found it says whether a longer match failed the word edge at its
+		// end: where none did, the line is chosen by this match; where one did, by
+		// this match unless it ends inside a character, and only then does the
+		// retry ([`Self::retried`]) look further. Without `characters` (the matcher
+		// of a UTF-8 locale, or of one whose characters are bytes) the retry could
+		// refuse an empty match alone, and a non-empty one it would find again: it
+		// is returned as it is, where the retry would repeat the two searches that
+		// found it for each line that a search selects.
+		if !found.is_empty() {
+			let shortened = scratch.failed_end.is_some_and(|end| end > found.end());
+			if self.characters.is_none()
+				|| !shortened
+				|| !self.ends_inside_found(&mut scratch, raw, found)
+			{
+				return Some(found.end());
+			}
+		}
+		self.retried(&mut scratch, haystack, raw, at).map(|found| found.end())
+	}
+
+	/// The match GNU grep's `-w` takes at or after `at`. It takes the longest
+	/// match at the first start where the patterns match; where the word edges
+	/// refuse that, it tries it shorter, and accepts a shorter match only if
+	/// it is not empty: `printf ' fox\n' | grep -wE '[^a-z]*'` finds nothing,
+	/// though the empty match at the start has a word edge on each side. In a
+	/// multibyte locale its regex reads characters whole, so a shorter match
+	/// does not end inside one. A start where the retry accepts nothing gives
+	/// way to the next. The automaton takes the longest match whose edges hold,
+	/// and [`Scratch::failed_end`] says whether a longer one failed the edge at
+	/// its end.
+	fn retried(
+		&self,
+		scratch: &mut Scratch,
+		haystack: &[u8],
+		raw: &[u8],
+		at: usize,
+	) -> Option<grep_matcher::Match> {
+		let mut at = at;
+		loop {
+			let start = self.search(scratch, haystack, raw, at, true)?.start();
+			let found = self.search(scratch, haystack, raw, start, false)?;
+			if !self.word {
+				return Some(found);
+			}
+			let shortened = scratch.failed_end.is_some_and(|end| end > found.end());
+			if !shortened
+				|| (!found.is_empty() && !self.ends_inside_character(scratch, raw, found))
+			{
+				return Some(found);
+			}
+			at = start + 1;
+			if at > haystack.len() {
+				return None;
+			}
+		}
+	}
+
+	/// Whether a byte outside ASCII lies within the longest character before
+	/// either end of `found`, where a character may start or end inside it.
+	fn beside_non_ascii(&self, haystack: &[u8], found: grep_matcher::Match) -> bool {
+		self.characters.is_some()
+			&& [found.start(), found.end()].into_iter().any(|at| {
+				haystack[at.saturating_sub(crate::locale::LONGEST_CHARACTER - 1)..at]
+					.iter()
+					.any(|&byte| byte >= 0x80)
+			})
+	}
+
+	/// Whether `found`, the match of the search that just ran, ends inside a
+	/// character of the line that a multibyte locale reads. That search read the
+	/// characters as far as it went, past the end of the match, so they are not
+	/// read again where it did.
+	fn ends_inside_found(&self, scratch: &mut Scratch, raw: &[u8], found: grep_matcher::Match) -> bool {
+		if !self.beside_non_ascii(raw, found) {
+			return false;
+		}
+		// A byte below the lowest trail byte (a space, a punctuation mark, the end
+		// of the line) ends no character, so the match ends between two.
+		if raw.get(found.end()).is_none_or(|&byte| byte < self.trail_floor) {
+			return false;
+		}
+		if self.multibyte.is_some() && scratch.classes.is_active() {
+			return !scratch.classes.is_boundary(found.end());
+		}
+		self.ends_inside_character(scratch, raw, found)
+	}
+
+	/// Whether `found` ends inside a character of the line that a multibyte
+	/// locale reads: the reading of the line has no boundary there.
+	fn ends_inside_character(
+		&self,
+		scratch: &mut Scratch,
+		haystack: &[u8],
+		found: grep_matcher::Match,
+	) -> bool {
+		let Some(words) = self.characters.as_deref() else {
+			return false;
+		};
+		if !self.beside_non_ascii(haystack, found) {
+			return false;
+		}
+		let classes = &mut scratch.classes;
+		classes.begin(words, haystack, found.start());
+		classes.ensure(words, haystack, found.end());
+		classes.is_active() && !classes.is_boundary(found.end())
 	}
 
 	/// Steps the automaton's threads together over `haystack` from `at`, each
@@ -3204,7 +3341,8 @@ impl ByteWords {
 		{
 			return None;
 		}
-		let Scratch { current, next, stack, classes } = scratch;
+		let Scratch { current, next, stack, classes, failed_end } = scratch;
+		*failed_end = None;
 		// A multibyte locale's characters, read as far as the search goes.
 		let multibyte = self.multibyte.as_deref();
 		if let Some(words) = multibyte {
@@ -3237,7 +3375,7 @@ impl ByteWords {
 			if position == at || (unanchored && found.is_none()) {
 				if self.bytes.is_some() || !splits_char(haystack, position) {
 					let start = self.nfa.start_anchored();
-					self.follow(current, stack, start, haystack, position, position, classes);
+					self.follow(current, stack, start, haystack, position, position, classes, failed_end);
 				}
 			} else if current.order.is_empty() {
 				break;
@@ -3262,7 +3400,7 @@ impl ByteWords {
 					_ => None,
 				};
 				if let Some(target) = target {
-					self.follow(next, stack, target, haystack, position + 1, start, classes);
+					self.follow(next, stack, target, haystack, position + 1, start, classes, failed_end);
 				}
 			}
 			std::mem::swap(current, next);
@@ -3275,7 +3413,9 @@ impl ByteWords {
 	/// Adds to `threads` the states that `from` reaches at `at` without
 	/// reading a byte, in priority order, for a match that started at `start`.
 	/// `stack` is empty before and after. `classes` is the reading of a
-	/// multibyte locale's characters, where the locale is one.
+	/// multibyte locale's characters, where the locale is one. `failed_end`
+	/// takes the furthest position where the edge that ends a word check
+	/// refused a match.
 	#[allow(clippy::too_many_arguments)]
 	fn follow(
 		&self,
@@ -3286,6 +3426,7 @@ impl ByteWords {
 		at: usize,
 		start: usize,
 		classes: &WordClasses,
+		failed_end: &mut Option<usize>,
 	) {
 		stack.push(from);
 		while let Some(state) = stack.pop() {
@@ -3301,6 +3442,9 @@ impl ByteWords {
 						Some(bytes) => byte_look_holds(bytes, &self.looks, *look, haystack, at),
 						None => gnu_look_holds(&self.looks, *look, haystack, at),
 					};
+					if !holds && matches!(look, Look::WordEndHalfAscii | Look::WordEndHalfUnicode) {
+						*failed_end = Some(failed_end.map_or(at, |end| end.max(at)));
+					}
 					if holds {
 						stack.push(*next);
 					}
@@ -3450,6 +3594,10 @@ struct Scratch {
 	stack:   Vec<StateID>,
 	/// The characters of the line a multibyte locale's search reads.
 	classes: WordClasses,
+	/// Of the last search, the furthest position where the end edge of a word
+	/// check refused a match: where a match longer than the one taken ended
+	/// ([`ByteWords::retried`]).
+	failed_end: Option<usize>,
 }
 
 impl Scratch {
@@ -3459,6 +3607,7 @@ impl Scratch {
 			next:    Threads::new(states),
 			stack:   Vec::new(),
 			classes: WordClasses::default(),
+			failed_end: None,
 		}
 	}
 }
@@ -4112,6 +4261,7 @@ fn rust_matcher<P: AsRef<str>>(
 						|| (reading.byte_edges && reading.canonical.get().is_none());
 					if by_byte { words } else { words.with_multibyte(locale) }
 				})
+				.map(|words| words.with_characters(locale))
 		},
 		_ => reading
 			.utf8
@@ -12395,5 +12545,226 @@ mod tests {
 		}
 		assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), rows.len(), differ.join("\n"));
 	}
-}
 
+	/// Under `-w`, GNU grep 3.11 takes the longest match at the first start where
+	/// the patterns match; where the word edges refuse it, it tries it shorter and
+	/// accepts a shorter match only if it is not empty, and in a multibyte locale
+	/// one that cannot end inside a character, which its regex reads whole. So
+	/// `printf ' fox\n' | grep -wE '[^a-z]*'` in ja_JP.EUC-JP finds nothing, the
+	/// empty match at the start having a word edge on each side, and `printf
+	/// '\xa1\xa1fox\n' | grep -wE '[^a-z]*'` finds nothing either: `\xa1\xa1` is
+	/// one character, a non-word one, and its first byte alone is no match. Each
+	/// row is the answer of GNU grep 3.11: the 30 rows of `[^a-z]*` before `fox`
+	/// and a non-word character of the five multibyte locales (the release before
+	/// this change answers them as GNU does, by refusing a match beside a byte that
+	/// is not UTF-8), and the 54 rows of the same shapes on ASCII lines in
+	/// ja_JP.EUC-JP and zh_CN.GB18030, which that release answers otherwise.
+	/// Regressed: the longest match that failed the edge
+	/// gave way to the empty match, or to its first byte, and `-w` found a word,
+	/// `-v` selected nothing, and `-c` counted 1 where GNU grep finds none.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_shortened_match_under_w_is_neither_empty_nor_inside_a_character() {
+		use std::os::unix::ffi::OsStrExt as _;
+		let locpath = std::env::var("LOCPATH").ok();
+		let rows: &[(&str, &str, &[u8], &[u8], i32, &[u8])] = &[
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 0, b"\xa1\xa1\x66\x6f\x78\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 0, b"\x81\x30\x81\x30\x66\x6f\x78\x0a"),
+			("zh_CN.GB18030", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x30\x81\x30\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 0, b"\xa1\xa1\x66\x6f\x78\x0a"),
+			("ja_JP.EUC-JP", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ko_KR.EUC-KR", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 0, b"\xa1\xa1\x66\x6f\x78\x0a"),
+			("ko_KR.EUC-KR", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\xa1\x66\x6f\x78\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\x40\x66\x6f\x78\x0a", 1, b""),
+			("zh_TW.BIG5", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\x40\x66\x6f\x78\x0a", 1, b""),
+			("zh_TW.BIG5", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\x40\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_TW.BIG5", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\x40\x66\x6f\x78\x0a", 0, b"\xa1\x40\x66\x6f\x78\x0a"),
+			("zh_TW.BIG5", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\xa1\x40\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x40\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.SJIS", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x40\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.SJIS", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x40\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.SJIS", "-vwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x40\x66\x6f\x78\x0a", 0, b"\x81\x40\x66\x6f\x78\x0a"),
+			("ja_JP.SJIS", "-iwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x81\x40\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x20\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x2c\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x7b\x30\x2c\x32\x7d", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x7b\x30\x2c\x32\x7d", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x7b\x30\x2c\x32\x7d", b"\x20\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x7b\x30\x2c\x32\x7d", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x7b\x30\x2c\x32\x7d", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x7b\x30\x2c\x32\x7d", b"\x2c\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x20\x2c\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x20\x2c\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x20\x2c\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x5b\x20\x2c\x5d\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x5b\x20\x2c\x5d\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x5b\x20\x2c\x5d\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("ja_JP.EUC-JP", "-wE", b"\x28\x2c\x7c\x78\x29\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-owE", b"\x28\x2c\x7c\x78\x29\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-cwE", b"\x28\x2c\x7c\x78\x29\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x20\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x3f", b"\x2c\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x7b\x30\x2c\x32\x7d", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x7b\x30\x2c\x32\x7d", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x7b\x30\x2c\x32\x7d", b"\x20\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x5b\x5e\x61\x2d\x7a\x5d\x7b\x30\x2c\x32\x7d", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x5e\x61\x2d\x7a\x5d\x7b\x30\x2c\x32\x7d", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x5e\x61\x2d\x7a\x5d\x7b\x30\x2c\x32\x7d", b"\x2c\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x5b\x20\x2c\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x20\x2c\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x20\x2c\x5d\x2a", b"\x20\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x5b\x20\x2c\x5d\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x5b\x20\x2c\x5d\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x5b\x20\x2c\x5d\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+			("zh_CN.GB18030", "-wE", b"\x28\x2c\x7c\x78\x29\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-owE", b"\x28\x2c\x7c\x78\x29\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b""),
+			("zh_CN.GB18030", "-cwE", b"\x28\x2c\x7c\x78\x29\x2a", b"\x2c\x66\x6f\x78\x0a", 1, b"\x30\x0a"),
+		];
+		let mut differ = Vec::new();
+		let mut ran = 0;
+		for (locale, flags, pattern, stdin, code, out) in rows {
+			let mut vars = vec![("LC_ALL", *locale)];
+			if let Some(locpath) = &locpath {
+				vars.push(("LOCPATH", locpath.as_str()));
+			}
+			let (mut probe, _) = Host::for_test_async("grep", "", "/");
+			for (key, value) in &vars {
+				probe.set_test_var(key, value);
+			}
+			if !matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			ran += 1;
+			let argv =
+				[OsStr::new("grep"), OsStr::new(flags), OsStr::new("-e"), OsStr::from_bytes(pattern)];
+			let (got_code, got_out, _) =
+				crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+			if (got_code, &got_out[..]) != (*code, *out) {
+				differ.push(format!(
+					"{locale} grep {flags} {} on {}: expected {:?}, got {:?}",
+					pattern.escape_ascii(),
+					stdin.escape_ascii(),
+					(code, out.escape_ascii().to_string()),
+					(got_code, got_out.escape_ascii().to_string()),
+				));
+			}
+		}
+		assert!(differ.is_empty(), "{} of {ran} differ:\n{}", differ.len(), differ.join("\n"));
+	}
+
+	/// Runs each of `rows` (locale, flags, pattern, input, the exit status and
+	/// output of GNU grep 3.11) through the shell's grep under that locale, and
+	/// names the rows whose answer differs, with the count of rows run. A locale
+	/// that is not installed here (`LOCPATH` names the ones built for the tests)
+	/// is skipped.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	async fn differing_multibyte_rows(rows: &[(&str, &str, &[u8], &[u8], i32, &[u8])]) -> (Vec<String>, usize) {
+		use std::os::unix::ffi::OsStrExt as _;
+		let locpath = std::env::var("LOCPATH").ok();
+		let mut installed: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+		let (mut differ, mut ran) = (Vec::new(), 0);
+		for (locale, flags, pattern, stdin, code, out) in rows {
+			let mut vars = vec![("LC_ALL", *locale)];
+			if let Some(locpath) = &locpath {
+				vars.push(("LOCPATH", locpath.as_str()));
+			}
+			let set = *installed.entry(locale).or_insert_with(|| {
+				let (mut probe, _) = Host::for_test_async("grep", "", "/");
+				for (key, value) in &vars {
+					probe.set_test_var(key, value);
+				}
+				matches!(crate::locale::shell_locale_initialises(&probe), crate::locale::ShellLocale::Set)
+			});
+			if !set {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			ran += 1;
+			let argv = [OsStr::new("grep"), OsStr::new(flags), OsStr::new("-e"), OsStr::from_bytes(pattern)];
+			let (got_code, got_out, _) = crate::host::run_extra_bytes(&argv, stdin, Path::new("/"), &vars).await;
+			if (got_code, got_out.as_slice()) != (*code, *out) {
+				differ.push(format!(
+					"{locale} grep {flags} {} on {}: expected {:?}, got {:?}",
+					pattern.escape_ascii(),
+					stdin.escape_ascii(),
+					(code, out.escape_ascii().to_string()),
+					(got_code, got_out.escape_ascii().to_string()),
+				));
+			}
+		}
+		(differ, ran)
+	}
+
+	/// Under `-w` in a multibyte locale that is not UTF-8, a match that was not
+	/// shortened chooses the line, though a longer match at the same start ends
+	/// inside a character, as GNU grep's regex, which reads characters whole,
+	/// has no such match: `printf '\xa1\xa1x\xa1\xa1\xa4\xa2\n' | grep -wE
+	/// 'x|x\xa1|x\xa1\xa1'` in ja_JP.EUC-JP finds the line by `x`, between the
+	/// ideographic space and `\xa1\xa1\xa4\xa2`'s start. The longer `x\xa1` ends
+	/// inside the space and `x\xa1\xa1` fails the edge before a letter, so the
+	/// retry took the longest match and refused it, and no line was chosen. The
+	/// rows are the 19 of the five locales that GNU grep 3.11 answers by the match
+	/// not shortened and the first form of the rule did not (`-o` prints what GNU
+	/// grep prints, which is nothing for the line).
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_match_that_is_not_shortened_chooses_the_line_though_a_longer_one_ends_inside_a_character() {
+		let rows: &[(&str, &str, &[u8], &[u8], i32, &[u8])] = &[
+			("ja_JP.EUC-JP", "-cwE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xa4\xa2\x0a", 0, b"1\x0a"),
+			("ja_JP.EUC-JP", "-obwE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xa4\xa2\x0a", 0, b""),
+			("ja_JP.EUC-JP", "-owE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xa4\xa2\x0a", 0, b""),
+			("ja_JP.EUC-JP", "-vwE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xa4\xa2\x0a", 1, b""),
+			("ja_JP.EUC-JP", "-wE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xa4\xa2\x0a", 0, b"\xa1\xa1x\xa1\xa1\xa4\xa2\x0a"),
+			("ja_JP.SJIS", "-cwE", b"x|x\x81|x\x81@", b"\x81@x\x81@\x82\xa0\x0a", 0, b"1\x0a"),
+			("ja_JP.SJIS", "-vwE", b"x|x\x81|x\x81@", b"\x81@x\x81@\x82\xa0\x0a", 1, b""),
+			("ja_JP.SJIS", "-wE", b"x|x\x81|x\x81@", b"\x81@x\x81@\x82\xa0\x0a", 0, b"\x81@x\x81@\x82\xa0\x0a"),
+			("ko_KR.EUC-KR", "-cwE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xb0\xa1\x0a", 0, b"1\x0a"),
+			("ko_KR.EUC-KR", "-obwE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xb0\xa1\x0a", 0, b""),
+			("ko_KR.EUC-KR", "-owE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xb0\xa1\x0a", 0, b""),
+			("ko_KR.EUC-KR", "-vwE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xb0\xa1\x0a", 1, b""),
+			("ko_KR.EUC-KR", "-wE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xb0\xa1\x0a", 0, b"\xa1\xa1x\xa1\xa1\xb0\xa1\x0a"),
+			("zh_CN.GB18030", "-cwE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xb0\xa1\x0a", 0, b"1\x0a"),
+			("zh_CN.GB18030", "-vwE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xb0\xa1\x0a", 1, b""),
+			("zh_CN.GB18030", "-wE", b"x|x\xa1|x\xa1\xa1", b"\xa1\xa1x\xa1\xa1\xb0\xa1\x0a", 0, b"\xa1\xa1x\xa1\xa1\xb0\xa1\x0a"),
+			("zh_TW.BIG5", "-cwE", b"x|x\xa1|x\xa1@", b"\xa1@x\xa1@\xa4@\x0a", 0, b"1\x0a"),
+			("zh_TW.BIG5", "-vwE", b"x|x\xa1|x\xa1@", b"\xa1@x\xa1@\xa4@\x0a", 1, b""),
+			("zh_TW.BIG5", "-wE", b"x|x\xa1|x\xa1@", b"\xa1@x\xa1@\xa4@\x0a", 0, b"\xa1@x\xa1@\xa4@\x0a"),
+		];
+		let (differ, ran) = differing_multibyte_rows(rows).await;
+		assert!(differ.is_empty(), "{} of {ran} differ:\n{}", differ.len(), differ.join("\n"));
+	}
+}

@@ -376,6 +376,37 @@ impl ByteLocale {
 		}
 	}
 
+	/// The lowest byte that a character of more than one byte of the locale holds
+	/// after its first: a byte below it ends no character, and so a position
+	/// before one is between two characters. `0x80` where no such byte is found.
+	pub(crate) fn lowest_trail_byte(&self) -> u8 {
+		if !self.multibyte {
+			return 0x80;
+		}
+		// SAFETY: as in [`Self::case_fold_lengthens`].
+		unsafe {
+			let previous = libc::uselocale(self.handle);
+			if previous.is_null() {
+				return 0;
+			}
+			let mut lowest = 0x80;
+			'bytes: for trail in 0..0x80u8 {
+				for lead in 0x80..=0xFFu8 {
+					let sequence = [lead, trail];
+					let mut state: libc::mbstate_t = std::mem::zeroed();
+					let read = mbrtowc(std::ptr::null_mut(), sequence.as_ptr().cast(), 2, &mut state);
+					// A character that takes the trail byte, or needs more bytes after it.
+					if read != 1 && read != usize::MAX {
+						lowest = trail;
+						break 'bytes;
+					}
+				}
+			}
+			libc::uselocale(previous);
+			lowest
+		}
+	}
+
 	/// Whether the locale's characters are not all one byte.
 	pub(crate) fn is_multibyte(&self) -> bool {
 		self.multibyte
@@ -769,6 +800,11 @@ const SYNC_BELOW: u8 = 0x30;
 /// The longest a character is, in bytes, in a glibc locale.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const MB_LEN_MAX: usize = 16;
+
+/// The longest a character is, in bytes, in the multibyte locales that are not
+/// UTF-8 that [`ByteLocale`] reads (GB18030's four bytes, EUC-JP's three):
+/// where a character starts or ends inside a stretch of that many bytes.
+pub(crate) const LONGEST_CHARACTER: usize = 4;
 
 /// Whether, in the locale `handle`, a byte below [`SYNC_BELOW`] is a character
 /// of its own wherever it stands: one alone, and never the next byte of a
@@ -1519,6 +1555,10 @@ impl ByteLocale {
 
 	pub(crate) fn refuses_range(&self, _pattern: &[u8], _extended: bool, _ignore_case: bool) -> bool {
 		false
+	}
+
+	pub(crate) fn lowest_trail_byte(&self) -> u8 {
+		0x80
 	}
 
 	pub(crate) fn is_multibyte(&self) -> bool {
