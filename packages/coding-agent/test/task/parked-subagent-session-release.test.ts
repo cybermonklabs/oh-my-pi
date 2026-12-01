@@ -1472,10 +1472,12 @@ it("keeps no copy of its parent's skill list for each parked task child", async 
 }, 120_000);
 
 // Control for the case above: if the census missed the copies parked children keep, both cases would pass.
-it("counts one skill list for each parked task child given a copy of its own", async () => {
+it("counts one skill list for each parked task child given a list of its own", async () => {
 	const fixture = markedSkills("fixture");
-	// A new array on each read, as when each spawn copies the list: each child keeps a copy of its own.
-	const parent = await skillParent(() => [...fixture.skills]);
+	// A new array on each read with one skill of its own: each child keeps a list of its own. A copy of the same skills
+	// would not do, since the parked children of one parent share a list of the same elements (part 10).
+	let lists = 0;
+	const parent = await skillParent(() => [...fixture.skills, skillNamed(`own-${++lists}`)]);
 	try {
 		const spawnChild = async (id: string) => {
 			await parent.spawn(id);
@@ -1507,10 +1509,12 @@ it("keeps no copy of its parent's skill list for each parked vibe worker", async
 }, 120_000);
 
 // Control for the case above: if the census missed the copies parked workers keep, both cases would pass.
-it("counts one skill list for each parked vibe worker given a copy of its own", async () => {
+it("counts one skill list for each parked vibe worker given a list of its own", async () => {
 	const fixture = markedSkills("fixture");
-	// A new array on each read, as when each spawn copies the list: each worker keeps a copy of its own.
-	const parent = await vibeParent(() => [...fixture.skills]);
+	// A new array on each read with one skill of its own: each worker keeps a list of its own. A copy of the same skills
+	// would not do, since the parked children of one parent share a list of the same elements (part 10).
+	let lists = 0;
+	const parent = await vibeParent(() => [...fixture.skills, skillNamed(`own-${++lists}`)]);
 	try {
 		const retention = await parkedChildRetention(fixture, parent.spawn, parent.releaseRecordings);
 		expect(retention.after.fixture - retention.before.fixture, JSON.stringify(retention)).toBeGreaterThan(
