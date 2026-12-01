@@ -6,6 +6,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import { afterEach, describe, expect, it } from "bun:test";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -211,7 +212,10 @@ async function withMaintenanceSession(
 	toolText: string,
 	reply: (turn: number) => Response,
 	run: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>,
-	seedPrompt?: string,
+	options?: {
+		seedPrompt?: string;
+		resume?: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>;
+	},
 ): Promise<void> {
 	using dir = TempDir.createSync("@pi-prefix-maintenance-");
 	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
@@ -258,10 +262,10 @@ async function withMaintenanceSession(
 				skills: [],
 			});
 		let manager = SessionManager.create(dir.path(), dir.join("sessions"));
-		if (seedPrompt !== undefined) {
+		if (options?.seedPrompt !== undefined) {
 			const { session } = await openSession(manager);
 			try {
-				await session.prompt(seedPrompt);
+				await session.prompt(options.seedPrompt);
 				await session.waitForIdle();
 			} finally {
 				await session.dispose();
@@ -275,6 +279,16 @@ async function withMaintenanceSession(
 			await run(session, requests);
 		} finally {
 			await session.dispose();
+		}
+		if (options?.resume) {
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted session to resume");
+			const { session: resumed } = await openSession(await SessionManager.open(sessionFile));
+			try {
+				await options.resume(resumed, requests);
+			} finally {
+				await resumed.dispose();
+			}
 		}
 	} finally {
 		restore();
@@ -346,7 +360,7 @@ it("X10: after a mid-run handoff compaction, the run's next request carries the 
 			expect(Math.abs(wireTokens(next) - cut.tokensAfter!)).toBeLessThan(512);
 			expect(wireTokens(before) - wireTokens(next)).toBeGreaterThan(8000);
 		},
-		`${old}\n${"Earlier work and results.\n".repeat(2400)}`,
+		{ seedPrompt: `${old}\n${"Earlier work and results.\n".repeat(2400)}` },
 	);
 }, 60_000);
 
@@ -456,4 +470,82 @@ it("X10: a prune that saves more than its write still replaces its results", asy
 		expect(before.trimStart().startsWith("Large consumed probe result.")).toBe(true);
 		expect(after.trim()).toBe(USELESS_NOTICE);
 	});
+}, 60_000);
+
+async function runWarmResumeCase(prune: boolean): Promise<void> {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false, "compaction.dropUseless": prune },
+		"Large consumed probe result.\n".repeat(1000),
+		turn => {
+			if (turn <= 2) {
+				return Response.json(
+					{ type: "error", error: { type: "rate_limit_error", message: "Rate limited before sending output" } },
+					{ status: 429, headers: { "x-should-retry": "false" } },
+				);
+			}
+			if (turn === 4) return toolCallAnswer(turn, PROBE, {});
+			return answer(turn, { cacheWriteTokens: 100 });
+		},
+		async (session, requests) => {
+			let empty429s = 0;
+			const unsubscribe = session.subscribe(event => {
+				if (
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					event.message.errorStatus === 429 &&
+					event.message.content.length === 0 &&
+					isEmptyErrorTurn(event.message)
+				) {
+					empty429s++;
+				}
+			});
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("Refused prompt one");
+			await session.prompt("Refused prompt two");
+			unsubscribe();
+			expect(empty429s).toBe(2);
+			await session.prompt("Answer at high effort");
+			session.setThinkingLevel(ThinkingLevel.Low);
+			await session.prompt("Run the probe at low effort");
+			await session.waitForIdle();
+			const branch = session.sessionManager.getBranch();
+			expect(
+				branch.filter(entry => entry.type === "custom" && entry.customType === "tool_result_prune"),
+			).toHaveLength(prune ? 1 : 0);
+			expect(branch.some(entry => entry.type === "compaction")).toBe(false);
+			await session.prompt("Continue in the same process");
+			expect(requests).toHaveLength(6);
+			const latest = requests[5]!;
+			expect(textOf(toolResultOf(latest, "toolu_4")).trim()).toBe(
+				prune ? USELESS_NOTICE : textOf(toolResultOf(requests[4], "toolu_4")).trim(),
+			);
+			expect(latest.messages).toContainEqual(
+				expect.objectContaining({ role: "system", output_config: { effort: "low" } }),
+			);
+			// The only assistant messages on the wire are two real replies and the tool call.
+			expect(latest.messages.filter(message => message.role === "assistant")).toHaveLength(3);
+		},
+		{
+			resume: async (session, requests) => {
+				expect(session.getPromptCacheStatus()).toMatchObject({ state: "warm", inferred: true });
+				const before = requests.at(-1)!;
+				await session.prompt("Continue in the resumed process");
+				expect(requests).toHaveLength(7);
+				const after = requests[6]!;
+				expectContinues(before, after);
+				// Compare all other captured wire fields exactly, not just the sections that the cache reads.
+				expect({ ...after, messages: [] }).toEqual({ ...before, messages: [] });
+			},
+		},
+	);
+}
+
+// A warm resume after a committed prune must replay the effort change at its recorded index after two empty 429 turns.
+it("Row A: a warm resume after empty 429s and a prune continues the provider prefix", async () => {
+	await runWarmResumeCase(true);
+}, 60_000);
+
+// A warm resume without a prune must also replay the effort change at its recorded index after two empty 429 turns.
+it("Row B: a warm resume after empty 429s without a prune continues the provider prefix", async () => {
+	await runWarmResumeCase(false);
 }, 60_000);

@@ -889,7 +889,7 @@ export class SessionMaintenance {
 
 	/**
 	 * Persist the prune and apply just its replacements to live history.
-	 * A transcript rebuild would also drop messages the live agent still sends,
+	 * A transcript rebuild would also drop messages the live agent still holds,
 	 * such as empty error turns. Resume and file-based forks replay the record.
 	 */
 	#commitPrune(result: PruneResult, advisorRebaseReason: string): void {
