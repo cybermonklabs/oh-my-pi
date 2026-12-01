@@ -75,6 +75,22 @@ mod tests {
 
 	#[cfg(unix)]
 	#[tokio::test]
+	async fn refuses_every_process_beside_a_zombie() {
+		// A zombie's command line is empty, so `-f .` misses it, yet no signal
+		// reaches it: the selection is still every process this shell may
+		// signal. The zombie stays unreaped until the call has returned.
+		let mut zombie = zombie();
+		let children = [sleeper("31337.5"), sleeper("31337.5")];
+		let (code, stderr) = cont(&["-f", "."]).await;
+		let still_zombie = is_zombie(&zombie);
+		reap(children);
+		zombie.wait().expect("reap the zombie");
+		assert!(still_zombie, "pid {} was no zombie during the call", zombie.id());
+		assert_eq!(code, 2, "{stderr}");
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
 	async fn refuses_more_processes_than_the_cap() {
 		// One process of ours the pattern spares, so only the cap can refuse.
 		let mut children = vec![sleeper("31337.75")];
@@ -116,6 +132,28 @@ mod tests {
 			child.kill().expect("kill sleep");
 			child.wait().expect("reap sleep");
 		}
+	}
+
+	/// A child that has exited and is not reaped yet.
+	#[cfg(unix)]
+	fn zombie() -> std::process::Child {
+		use std::time::{Duration, Instant};
+
+		let child = std::process::Command::new("true").spawn().expect("spawn true");
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while !is_zombie(&child) {
+			assert!(Instant::now() < deadline, "pid {} did not become a zombie", child.id());
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		child
+	}
+
+	#[cfg(unix)]
+	fn is_zombie(child: &std::process::Child) -> bool {
+		let pid = i32::try_from(child.id()).expect("pid fits i32");
+		crate::proc_snapshot::ProcInfo::all()
+			.iter()
+			.any(|process| process.pid() == pid && process.state() == 'Z')
 	}
 
 	#[test]
