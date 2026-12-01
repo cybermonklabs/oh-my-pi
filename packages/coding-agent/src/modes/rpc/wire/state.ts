@@ -381,7 +381,10 @@ export const stateDefs = {
 			sessionFile: "string",
 			fromByte: "number.integer",
 			nextByte: doc("number.integer", "Pass as the next `fromByte` to read incrementally."),
-			reset: doc("boolean", "`fromByte` exceeded the file size and reading restarted at zero."),
+			reset: doc(
+				"boolean",
+				"`fromByte` exceeded the file size, or no record ended right before it (the transcript was rewritten since the last read), so reading restarted at zero; drop what the earlier reads returned.",
+			),
 			entries: `${JSON_OBJECT}[]`,
 			messages: "AgentMessage[]",
 		},
