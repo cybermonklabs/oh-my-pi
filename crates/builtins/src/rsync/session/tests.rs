@@ -414,6 +414,8 @@ fn cancel_mid_connection_exits_20_with_trailer() {
 	let cancel = host.cancel_flag_for_test();
 	let canceller = std::thread::spawn(move || {
 		std::thread::sleep(Duration::from_millis(300));
+		// SEAM (evidence only): the cancel lands 10.5 s late, as from a starved thread.
+		std::thread::sleep(Duration::from_millis(10_500));
 		cancel.store(true, Ordering::Relaxed);
 	});
 	let rsh_arg = rsh.to_str().unwrap().to_string();
@@ -440,6 +442,8 @@ fn cancel_local_copy_reports_like_upstream() {
 	let cancel = host.cancel_flag_for_test();
 	let canceller = std::thread::spawn(move || {
 		std::thread::sleep(Duration::from_millis(500));
+		// SEAM (evidence only): the cancel lands 10.5 s late, as from a starved thread.
+		std::thread::sleep(Duration::from_millis(10_500));
 		cancel.store(true, Ordering::Relaxed);
 	});
 	// --bwlimit keeps the copy running well past the cancellation.

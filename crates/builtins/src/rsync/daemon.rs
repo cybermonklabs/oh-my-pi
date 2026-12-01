@@ -1047,6 +1047,14 @@ mod tests {
 			let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 			probe.local_addr().unwrap().port()
 		};
+		// SEAM (evidence only): another process takes the freed port; it accepts
+		// each connection and closes it.
+		let thief = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+		std::thread::spawn(move || {
+			for conn in thief.incoming() {
+				drop(conn);
+			}
+		});
 		let conf = format!(
 			"use chroot = no\naddress = 127.0.0.1\nmotd file = {r}/motd\npid file = {r}/pid\n\
 			 [pub]\n\tpath = {r}/data\n\tcomment = Public stuff\n\

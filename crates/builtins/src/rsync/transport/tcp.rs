@@ -837,6 +837,8 @@ mod tests {
 		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let port = i32::from(listener.local_addr().unwrap().port());
 		drop(listener);
+		// SEAM (evidence only): another process takes the freed port.
+		let _thief = std::net::TcpListener::bind(("127.0.0.1", u16::try_from(port).unwrap())).unwrap();
 		let env = |_: &str| -> Option<String> { None };
 		let cfg = TcpConfig {
 			host: "127.0.0.1",
