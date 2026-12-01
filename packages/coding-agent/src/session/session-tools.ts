@@ -462,9 +462,9 @@ const TASK_AGENT_NOTICE_MESSAGE_TYPE = "task-agent-notice";
 const PER_CALL_MODEL_NOTICE_MESSAGE_TYPE = "per-call-model-notice";
 const SETTINGS_NOTICE_MESSAGE_TYPE = "settings-notice";
 /**
- * Hidden notice of an instruction section (a section of the appended text, a context file, the skills list) this
- * process's own build changed from the kept restored transcript prompt: one message per section, at the tail of the
- * first request after the restore ({@link SessionTools.missingContextNotices}).
+ * Hidden notice of an instruction section (a section of the appended text, a context file, the skills list) whose live
+ * text differs from what the request's system prompt and the newest notice of that section in its context give: one
+ * message per section, at the request's tail ({@link SessionTools.missingContextNotices}).
  */
 const INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE = "instruction-section-notice";
 
@@ -1010,16 +1010,16 @@ interface SkillNoticeDetails {
 }
 
 /**
- * Data of an {@link INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE} message: the section of the kept restored transcript
- * prompt it puts right, and what it tells of it.
+ * Data of an {@link INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE} message: the section of the base prompt it puts right, and
+ * what it tells of it.
  */
 interface InstructionSectionNoticeDetails extends PromptSectionRef {
-	/** Digest of the restored prompt whose section the notice puts right, as {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} records it. */
+	/** Digest of the base prompt whose section the notice puts right, as {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} records it. */
 	digest: string;
 	/**
-	 * What the notice tells: the text this process's own build gives the section is new (`added`) or replaces the
-	 * prompt's (`changed`), the section no longer applies (`removed`), or the prompt's text applies again in place of
-	 * what an earlier notice gave (`reverted`: a later restart's build has the prompt's text once more).
+	 * What the notice tells: the section's live text is new (`added`) or replaces the prompt's (`changed`), the section
+	 * no longer applies (`removed`), or the prompt's text applies again in place of what an earlier notice gave
+	 * (`reverted`: the live text is the prompt's own once more).
 	 */
 	change: PromptSectionChange["change"] | "reverted";
 	/** The section's text the notice gives; absent for a removed or reverted section. */
@@ -1061,14 +1061,14 @@ function toldSections(messages: readonly AgentMessage[], digest: string): Map<st
 }
 
 /**
- * Whether `told` tells the section as it is due: with `change`'s text, or, with no change, as the prompt gives it
- * (a reverted notice).
+ * Whether `told`, the newest notice of a section, gives the model the section's live text: `change`'s, or, with no
+ * change (the live text is the prompt's own), the prompt's text (a reverted notice).
  */
 function tellsSectionAsDue(told: InstructionSectionNoticeDetails, change: PromptSectionChange | undefined): boolean {
 	return change ? told.change === change.change && told.text === change.text : told.change === "reverted";
 }
 
-/** The hidden notice telling `change` of `section` of the restored prompt `digest`, with the section's `text`. */
+/** The hidden notice telling `change` of `section` of the base prompt `digest`, with the section's `text`. */
 function instructionSectionNotice(
 	digest: string,
 	section: PromptSectionRef,
@@ -1260,15 +1260,17 @@ function noticedSettingStarts(
 interface RestoredPrompt extends WithheldChange, HeldSettings {
 	/** The stored blocks, restored as the base; {@link WithheldChange.digest} is theirs. */
 	readonly base: readonly string[];
-	/** What its instruction sections differ in from this process's own build, once read ({@link SessionTools.#restoredSections}). */
-	sections?: RestoredSections;
 }
 
 /**
- * What a kept restored transcript prompt's instruction sections differ in from this process's own build, read at the
- * first request after the restore and told by the instruction-section notices from then on.
+ * What this process's own build differs in from a base prompt in its instruction sections, with the skills that build
+ * lists: read from the build a kept restored transcript prompt stands in for ({@link SessionTools.#restoredSections}),
+ * they give the live texts the instruction-section notices compare against while that base is the base
+ * ({@link SessionTools.#liveSections}).
  */
-interface RestoredSections {
+interface LiveSections {
+	/** The base prompt they were read for. */
+	readonly base: readonly string[];
 	/** Each section the build adds, changes or removes ({@link changedSections}), by {@link promptSectionKey}. */
 	readonly changes: ReadonlyMap<string, PromptSectionChange>;
 	/** The skills the build lists, each with its description: what the `<skills>` section's notice tells. */
@@ -1532,9 +1534,10 @@ interface RestoredTranscript {
  * from, the tool signature it was applied for, the model key and inline-descriptor decision it was rendered with, the
  * settings its build read, and the ones it did not read that changed since; what the base keeps in place of a
  * rebuild: the restored transcript's stored prompt with the build it stands in for (a move to another transcript ends
- * it), the held settings rebuild and the skill list the prompt renders (a rebuild that renders the live state ends the
- * hold and takes the registry's skills), and a spent hold not yet ended; and what the transcript's last request
- * declared for each tool, which a move to another transcript leaves behind.
+ * it) and what that build differs in from the base in its instruction sections, the held settings rebuild and the
+ * skill list the prompt renders (a rebuild that renders the live state ends the hold and takes the registry's skills),
+ * and a spent hold not yet ended; and what the transcript's last request declared for each tool, which a move to
+ * another transcript leaves behind.
  */
 export interface SessionToolsSnapshot {
 	readonly systemPrompt: string[];
@@ -1549,7 +1552,7 @@ export interface SessionToolsSnapshot {
 	readonly unreadChanges: ReadonlyMap<AnySetting, unknown>;
 	readonly restoredTranscript: RestoredTranscript | undefined;
 	readonly basePromptRestored: boolean;
-	readonly setBackRelease: string | undefined;
+	readonly baseSections: LiveSections | undefined;
 	readonly restoredPrompt: WithheldChangeState<RestoredPrompt> | undefined;
 	readonly standIn: BaseStandIn | undefined;
 	readonly heldSettingsRebuild: WithheldChangeState<HeldSettingsRebuild> | undefined;
@@ -1620,12 +1623,17 @@ export class SessionTools {
 	 */
 	#basePromptRestored = false;
 	/**
-	 * Digest of the restored transcript prompt a release kept as the base because its held settings were all set back
-	 * ({@link replaceRestoredPromptIfDue}): the stored bytes became this process's own build, and the
-	 * instruction-section notices this process gave of them still tell the live texts, so they are not told reverted
-	 * ({@link #instructionSectionNotices}). Cleared once the session moves to another transcript.
+	 * What this process's own build differs in from the base prompt in its instruction sections, read from the build a
+	 * restored transcript prompt stands in for ({@link #restoredSections}): they give each section's live text while
+	 * their `base` is the base, kept or released with its bytes as this process's own build (its held settings all set
+	 * back, {@link replaceRestoredPromptIfDue}); a section they do not name, and every section of another base, has the
+	 * base's own text live. At each request the model was last told of a section its text in the system prompt the
+	 * request sends, overlaid by the newest instruction-section notice of it in the request's context; where that
+	 * differs from the live text, the request's tail tells the live text, or tells the section reverted where the live
+	 * text is the prompt's own ({@link #instructionSectionNotices}). That reads only this state, so no release, rebuild,
+	 * set back, restart or branch move needs a mark of its own.
 	 */
-	#setBackRelease: string | undefined;
+	#baseSections: LiveSections | undefined;
 	/**
 	 * The restored transcript's stored prompt while it is kept in place of this process's own build; kept only while
 	 * its `base` is the base. See {@link replaceRestoredPromptIfDue}.
@@ -1902,7 +1910,7 @@ export class SessionTools {
 			unreadChanges: this.#promptUnreadChanges,
 			restoredTranscript: this.#restoredTranscript,
 			basePromptRestored: this.#basePromptRestored,
-			setBackRelease: this.#setBackRelease,
+			baseSections: this.#baseSections,
 			restoredPrompt: withheldChangeState(this.#restoredPrompt),
 			standIn: this.#baseStandIn,
 			heldSettingsRebuild: withheldChangeState(this.#heldSettingsRebuild),
@@ -1939,7 +1947,7 @@ export class SessionTools {
 		this.#promptUnreadChanges = state.unreadChanges;
 		this.#restoredTranscript = state.restoredTranscript;
 		this.#basePromptRestored = state.basePromptRestored;
-		this.#setBackRelease = state.setBackRelease;
+		this.#baseSections = state.baseSections;
 		this.#restoredPrompt = restoreWithheldChange(state.restoredPrompt);
 		this.#baseStandIn = state.standIn;
 		this.#heldSettingsRebuild = restoreWithheldChange(state.heldSettingsRebuild);
@@ -4084,7 +4092,10 @@ export class SessionTools {
 	 * ({@link leaveRestoredTranscript}), or
 	 * {@link WITHHELD_CHANGE_MAX_AGE_MS} after the change. The rebuild renders the live settings, so a held settings
 	 * rebuild runs with it. A restored prompt whose held settings were all set back ({@link #restoredSettingsSetBack})
-	 * is its own build: the release keeps it as the base, and the change it withheld ends.
+	 * is its own build: the release keeps it as the base, and the change it withheld ends. What the build it stood in
+	 * for differs in from it in its instruction sections is read before that build is dropped, so the
+	 * instruction-section notices compare against the live texts whichever base the release leaves
+	 * ({@link #liveSections}).
 	 */
 	replaceRestoredPromptIfDue(lapsed: boolean): Promise<void> {
 		// Nothing runs: no wait behind the registry mutations in flight.
@@ -4093,16 +4104,14 @@ export class SessionTools {
 			const restored = this.#restoredPrompt;
 			if (!restored || this.#host.isDisposed() || !this.#restoredPromptDue(lapsed)) return;
 			const setBack = this.#restoredSettingsSetBack(restored);
+			// Read while the build the stored prompt stands in for is still there.
+			this.#restoredSections(restored);
 			this.#restoredPrompt = undefined;
 			if (this.#baseStandIn?.base === restored.base) this.#baseStandIn = undefined;
 			try {
 				if (this.#heldSettingsRebuild) {
 					await this.#absorbHeldSettingsRebuild();
-				} else if (setBack) {
-					// The stored bytes stay the base as this process's own build; the instruction-section notices this
-					// process gave of them tell the live texts.
-					this.#setBackRelease = restored.digest;
-				} else {
+				} else if (!setBack) {
 					const prepared = await this.#prepareBaseSystemPrompt();
 					prepared?.commit?.();
 				}
@@ -4126,7 +4135,6 @@ export class SessionTools {
 	leaveRestoredTranscript(): void {
 		this.#restoredTranscript = undefined;
 		this.#basePromptRestored = false;
-		this.#setBackRelease = undefined;
 		// The left transcript's hold records stay as they are in its session file.
 		this.#spentHold = undefined;
 		this.#sentDeclarations = undefined;
@@ -4312,10 +4320,11 @@ export class SessionTools {
 	/**
 	 * The notices derived from the context that a request lacks, given its custom messages `byType`, its
 	 * `systemPrompt` and the enabled tool names: {@link #xdevMountNotice} (unless a prompt deferred it, see
-	 * {@link takeXdevMountNotice}), {@link takeToolRosterNotice}, the instruction-section notices of a kept restored
-	 * transcript prompt, or of a reverted change ({@link #instructionSectionNotices}), and the {@link historyNotices},
-	 * each built from the messages of its own kind. The prompt carries them before its message; a request whose context
-	 * lost one since (a compaction between tool calls) or that a change since leaves untold gets it here.
+	 * {@link takeXdevMountNotice}), {@link takeToolRosterNotice}, the instruction-section notices of each section whose
+	 * live text the system prompt and the notices in the context do not give ({@link #instructionSectionNotices}), and
+	 * the {@link historyNotices}, each built from the messages of its own kind. The prompt carries them before its
+	 * message; a request whose context lost one since (a compaction between tool calls) or that a change since leaves
+	 * untold gets it here.
 	 */
 	missingContextNotices(
 		byType: CustomMessagesByType,
@@ -4333,41 +4342,55 @@ export class SessionTools {
 	}
 
 	/**
-	 * What the kept restored transcript prompt `restored` differs in from this process's own build in its instruction
-	 * sections ({@link changedSections}), with the skills that build lists: read at the first request after the
-	 * restore, and told by the instruction-section notices from then on. The instruction texts are read once, at
-	 * startup; a skill that changes later is told by the skill notice ({@link takeSkillNotice}).
+	 * What the restored transcript prompt `restored` differs in from this process's own build in its instruction
+	 * sections ({@link changedSections}), with the skills that build lists: read from the build it stands in for at the
+	 * first request after the restore, or at its release if that comes first, and kept for its `base`
+	 * ({@link #baseSections}). The instruction texts are read once, at startup; a skill that changes later is told by
+	 * the skill notice ({@link takeSkillNotice}).
 	 */
-	#restoredSections(restored: RestoredPrompt): RestoredSections {
-		if (restored.sections) return restored.sections;
+	#restoredSections(restored: RestoredPrompt): LiveSections {
+		const read = this.#baseSections;
+		if (read?.base === restored.base) return read;
 		const standIn = this.#baseStandIn;
 		const build = standIn?.base === restored.base ? standIn.build : restored.base;
-		restored.sections = {
+		const sections: LiveSections = {
+			base: restored.base,
 			changes: new Map(changedSections(restored.base, build).map(change => [promptSectionKey(change), change])),
 			skills: listedSkillDescriptions(this.#promptSkills),
 		};
-		return restored.sections;
+		this.#baseSections = sections;
+		return sections;
 	}
 
 	/**
-	 * The instruction-section notices a request lacks, given those its context holds (`told`). While the restored
-	 * transcript prompt is kept: one for each instruction section this process's own build adds, changes or removes
-	 * ({@link #restoredSections}) that the newest notice of it in the context does not give so, and one for each
-	 * section such a notice names that the build leaves as the prompt has it (a later restart's build holds the
-	 * prompt's text again). With no restored prompt kept, the base is this process's own build: where it is the prompt
-	 * the notices name (a change reverted before this process started, so its build has that prompt's bytes again,
-	 * whether at startup or at a later rebuild such as the one after tools that register late), each section they told
-	 * goes back to the prompt's text, by a reverted notice after them, which keeps the prefix. The one exception is a
-	 * release that kept the stored bytes because the held settings were all set back ({@link #setBackRelease}): the
-	 * notices this process gave of them tell the live texts. A base of other bytes carries the current texts, and its
-	 * requests leave those notices out ({@link withoutReleasedSectionNotices}).
+	 * What this process's own build differs in from the base prompt in its instruction sections: while the restored
+	 * transcript prompt is kept, read from the build it stands in for ({@link #restoredSections}); after it, what was
+	 * read for the base while that is still the base (a release that kept the stored bytes as this process's own
+	 * build, or one whose rebuild did not commit). Undefined for a base that renders the live texts itself.
+	 */
+	#liveSections(): LiveSections | undefined {
+		const restored = this.#keptRestoredPrompt();
+		if (restored) return this.#restoredSections(restored);
+		const read = this.#baseSections;
+		return read?.base === this.#baseSystemPrompt ? read : undefined;
+	}
+
+	/**
+	 * The instruction-section notices a request lacks, given those its context holds (`told`). For each instruction
+	 * section (a section of the appended text, a context file, the `<skills>` list), the model was last told its text in
+	 * the system prompt the request sends, overlaid by the newest notice of that section in the context, of that
+	 * prompt's digest (a request leaves out the others, {@link withoutReleasedSectionNotices}). Where that differs from
+	 * the section's live text ({@link #liveSections}, else the base's own), one notice gives the live text (`changed`,
+	 * `added`, `removed`), or tells the section `reverted` where the live text is the prompt's own; where it is the same,
+	 * none. Only that state counts: no release (its bytes kept or not), rebuild to the prompt's own bytes, set back,
+	 * restart, `/tree` move or `/tan` clone leaves a mark the rule reads, and each request gets the notices its context
+	 * lacks, at the tail, which keeps the prefix.
 	 */
 	#instructionSectionNotices(told: readonly AgentMessage[]): CustomMessage<InstructionSectionNoticeDetails>[] {
-		const restored = this.#keptRestoredPrompt();
-		if (!restored && told.length === 0) return [];
-		const digest = restored?.digest ?? this.currentPromptDigest();
-		if (!restored && this.#setBackRelease === digest) return [];
-		const changes = restored ? this.#restoredSections(restored).changes : NO_SECTION_CHANGES;
+		const live = this.#liveSections();
+		if (!live && told.length === 0) return [];
+		const digest = this.currentPromptDigest();
+		const changes = live?.changes ?? NO_SECTION_CHANGES;
 		const given = toldSections(told, digest);
 		const notices: CustomMessage<InstructionSectionNoticeDetails>[] = [];
 		for (const [key, change] of changes) {
@@ -4383,25 +4406,23 @@ export class SessionTools {
 	}
 
 	/**
-	 * While the restored transcript prompt is kept, the skills the instruction-section notice of its `<skills>`
-	 * section tells (this process's own build's list; none once the section is gone; the prompt's own once a notice
-	 * gave another and a later build has the prompt's again), and since when it tells them: the time of the newest such
-	 * notice among `messages` that tells the section as due, else after every message there (the notice is due at this
-	 * request, {@link #instructionSectionNotices}). Undefined when no notice of the section is or was due: the
+	 * The skills the model was told of by the base's `<skills>` section as {@link #instructionSectionNotices} reads it:
+	 * where a notice of that section is or was due, the list its live text gives (this process's own build's; none once
+	 * the section is gone; the prompt's own where the live text is the prompt's again), and since when the context
+	 * tells it: the time of the newest such notice among `messages` that tells the section as due, else after every
+	 * message there (the notice is due at this request). Undefined when no notice of the section is or was due: the
 	 * prompt's own list stands.
 	 */
 	#toldSkillList(
 		messages: readonly AgentMessage[],
 	): { skills: ReadonlyMap<string, string>; since: number } | undefined {
-		const restored = this.#keptRestoredPrompt();
-		if (!restored) return undefined;
+		const live = this.#liveSections();
 		const key = promptSectionKey(SKILLS_SECTION);
-		const sections = this.#restoredSections(restored);
-		const change = sections.changes.get(key);
-		const newest = toldSections(messages, restored.digest).get(key);
+		const change = live?.changes.get(key);
+		const newest = toldSections(messages, this.currentPromptDigest()).get(key);
 		if (!change && !newest) return undefined;
 		let skills: ReadonlyMap<string, string> = this.#basePromptSkills();
-		if (change) skills = change.change === "removed" ? new Map() : sections.skills;
+		if (live && change) skills = change.change === "removed" ? new Map() : live.skills;
 		const current = newest !== undefined && tellsSectionAsDue(newest.details, change);
 		return { skills, since: current ? newest.message.timestamp : Number.POSITIVE_INFINITY };
 	}
