@@ -64,6 +64,8 @@
 	},
 	"type": "module",
 	"scripts": {
+		"wip:f10dc-windows": "apt-get -qq install -y --no-install-recommends gcc-mingw-w64-x86-64 >/dev/null && rustup target add x86_64-pc-windows-gnu && cargo check -p omp-builtins --lib --tests --keep-going --message-format=short --target x86_64-pc-windows-gnu",
+		"wip:f10dc-clippy": "cargo clippy -p omp-builtins --lib --tests --keep-going --no-deps --message-format=short -- -D warnings",
 		"setup": "bun scripts/setup.ts",
 		"dev": "bun --cwd=packages/coding-agent src/cli.ts",
 		"dev:timing": "PI_TIMING=x bun --cwd=packages/coding-agent src/cli.ts",
