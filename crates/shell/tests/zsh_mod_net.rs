@@ -34,7 +34,14 @@ fn zsh(script: &str, port: u16) -> (String, String, i32) {
 /// A TCP port nothing listens on right now.
 fn free_port() -> u16 {
 	let l = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
-	l.local_addr().unwrap().port()
+	let port = l.local_addr().unwrap().port();
+	// WIP red plant: unless PLANT=close, another listener takes the freed
+	// port before the script's listen, as another process could.
+	if std::env::var_os("PLANT").is_none() {
+		drop(l);
+		std::mem::forget(std::net::TcpListener::bind(("0.0.0.0", port)).unwrap());
+	}
+	port
 }
 
 #[test]
@@ -76,7 +83,7 @@ print -u $o hi; read -u $i x; echo $x
 print -u $i back; read -u $o y; echo $y
 x=$(ztcp -v 127.0.0.1 $PORT); print -r -- ${x%% is now*}
 ztcp -c $o; n=(${(f)\"$(ztcp -L)\"}); echo $#n
-ztcp -c; n=(${(f)\"$(ztcp -L)\"}); echo $#n
+ztcp -c; n=(${(f)\"$(ztcp -L)\"}); echo $#n; [[ $PLANT == close ]] && ztcp -l $PORT
 ztcp 127.0.0.1 $PORT; echo $?
 ztcp localhost $PORT; echo $?",
 		port,

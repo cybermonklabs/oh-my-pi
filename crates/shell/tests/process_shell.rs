@@ -133,6 +133,10 @@ fn command_strings_and_exit_statuses_match_zsh() {
 /// a background job without `nohup` gets `TERM` and is gone shortly after.
 #[test]
 fn a_standalone_exit_ends_running_background_externals() {
+	// WIP red plant: this process adopts obash's orphans (it is their
+	// nearest subreaper) and never reaps them, as a PID 1 that does not reap.
+	// SAFETY: PR_SET_CHILD_SUBREAPER only sets a flag of this process.
+	assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) }, 0);
 	let out = Command::new(pty_support::obash())
 		.args(["-c", "/bin/sleep 31 >/dev/null 2>&1 </dev/null & echo $!"])
 		.output()
@@ -146,7 +150,12 @@ fn a_standalone_exit_ends_running_background_externals() {
 	let deadline = std::time::Instant::now() + TIMEOUT;
 	// SAFETY: signal 0 only checks that the process exists.
 	while unsafe { libc::kill(pid, 0) } == 0 {
-		assert!(std::time::Instant::now() < deadline, "sleep {pid} still runs after obash exited");
+		assert!(
+			std::time::Instant::now() < deadline,
+			"sleep {pid} still runs after obash exited: {:?} (test pid {})",
+			omp_shell::sys::proc::info(pid),
+			std::process::id()
+		);
 		std::thread::sleep(std::time::Duration::from_millis(20));
 	}
 }
