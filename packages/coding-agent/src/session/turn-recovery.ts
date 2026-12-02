@@ -1317,10 +1317,12 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * The turn-start step of {@link maybeRestoreRetryFallbackPrimary} after the primary's return. The
-	 * turn goes to the first model of its chains, in chain order from the start, that is not in its
-	 * cooldown: the model in use when none before it is free, else the first free one before or after
-	 * it. When every model is cooling it waits for the soonest cooldown to end and chooses again.
+	 * The turn-start step of {@link maybeRestoreRetryFallbackPrimary} after the primary's return. A
+	 * turn on a model in its cooldown goes to the first model of its chains, in chain order from the
+	 * start, that is not; a turn on a fallback (one a failure moved the session to) goes to the first
+	 * free model before it in its chain, as a step back toward its primary. When every model is
+	 * cooling it waits for the soonest cooldown to end and chooses again. A session on a free model
+	 * that no fallback put it on (the model it was started or set on) stays there.
 	 */
 	async #leaveCoolingModel(signal: AbortSignal | undefined): Promise<boolean> {
 		const retrySettings = cfgRetry.get(this.#host.settings);
@@ -1337,7 +1339,9 @@ export class TurnRecovery {
 			if (ordered.length === 0) return false;
 			const current = parseRetryFallbackSelector(currentSelector, this.#host.modelRegistry);
 			const currentCooling = current !== undefined && this.isRetryFallbackEntrySuppressed(current, currentModel);
-			// A free model in use yields only to a free model before it in its chain.
+			// A free model the session was started or set on is its own: it stays there.
+			if (!currentCooling && !this.#activeRetryFallback) return false;
+			// A free fallback yields only to a free model before it in its chain.
 			const after = currentCooling
 				? undefined
 				: new Set(

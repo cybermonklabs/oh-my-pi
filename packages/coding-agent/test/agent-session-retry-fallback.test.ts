@@ -471,6 +471,10 @@ describe("AgentSession retry fallback", () => {
 		const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
 
 		let primaryCredential = false;
+		// As every fallback's primary, the logged-out primary takes its cooldown, which only its time ends.
+		let clockOffsetMs = 0;
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
 		const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation((model, ...rest) =>
 			model.provider === primaryModel.provider && !primaryCredential
@@ -514,6 +518,7 @@ describe("AgentSession retry fallback", () => {
 		]);
 
 		primaryCredential = true;
+		clockOffsetMs += 10 * 60 * 1000;
 		await session.prompt("Work after the primary logs back in");
 		await session.waitForIdle();
 		expect(requestedModels).toEqual([fallbackSelector, primarySelector]);
@@ -628,6 +633,10 @@ describe("AgentSession retry fallback", () => {
 		const primarySelector = `${primaryModel.provider}/${primaryModel.id}`;
 		const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
 		let primaryCredential = false;
+		// The logged-out primary takes its cooldown, which only its time ends: the test moves the clock past it.
+		let clockOffsetMs = 0;
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
 		const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation((model, ...rest) =>
 			model.provider === primaryModel.provider && !primaryCredential
@@ -651,6 +660,7 @@ describe("AgentSession retry fallback", () => {
 		await session?.prompt("Work while the primary is logged out");
 		await session?.waitForIdle();
 		primaryCredential = true;
+		clockOffsetMs += 10 * 60 * 1000;
 		await session?.prompt("Work after the primary logs back in");
 		await session?.waitForIdle();
 		await session?.prompt("Third turn: which model are you?");
@@ -883,11 +893,19 @@ describe("AgentSession retry fallback", () => {
 		});
 		settings.setModelRole("default", primarySelector);
 		let refuse = true;
+		// Each failed model keeps its cooldown into the new session, which only its time ends. The
+		// fallback's is short (its provider's retry-after), the primary's long, so once the clock passes
+		// the fallback's the new session starts on it at once, with the primary still cooling.
+		let clockOffsetMs = 0;
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
 		recordRequests(
 			requestContexts,
 			model =>
 				refuse
-					? { throw: "overloaded_error: provider returned error 503" }
+					? model.provider === primaryModel.provider
+						? { throw: "overloaded_error: provider returned error 503" }
+						: { throw: "429 rate limit exceeded retry-after-ms=100" }
 					: { content: [`ok:${model.provider}/${model.id}`] },
 			primaryModel,
 			settings,
@@ -898,6 +916,7 @@ describe("AgentSession retry fallback", () => {
 		await session?.waitForIdle();
 		await session?.newSession();
 		refuse = false;
+		clockOffsetMs += 1_000;
 		await session?.prompt("First turn of the new session");
 		await session?.waitForIdle();
 		await session?.prompt("Second turn: which model are you?");
@@ -7786,12 +7805,13 @@ describe("AgentSession retry fallback", () => {
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
-			"retry.maxRetries": 1,
+			// No same-model retry: the only step after Fast's failure is the degrade, which must pass over Standard.
+			"retry.maxRetries": 0,
 		});
 		settings.setModelRole("default", `${fastModel.provider}/${fastModel.id}`);
 		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
-		// The Standard route failed a moment ago and is in the cooldown that left.
-		modelRegistry.suppressSelector(baseSelector, Date.now() + 60 * 60 * 1000);
+		// The Standard route failed a moment ago and is in the short cooldown that left.
+		modelRegistry.suppressSelector(baseSelector, Date.now() + 200);
 
 		await session.prompt("Fail on Fast");
 		await session.waitForIdle();
