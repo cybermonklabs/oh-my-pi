@@ -511,4 +511,29 @@ mod tests {
 			matches!(parsed("timeout --help"), Parsed::Print(text) if text.starts_with("Usage: timeout"))
 		);
 	}
+
+	/// A `-k` or `-s` value that is not UTF-8 is quoted as its bytes, as GNU
+	/// `timeout` quotes it (`\377` for the byte 0xff in the C locale), in each
+	/// way the value can be given. Failure mode: the bytes of U+FFFD
+	/// (`\357\277\275`), from a value read as text.
+	#[test]
+	fn values_that_are_not_utf8_are_quoted_as_their_bytes() {
+		let interval = "timeout: invalid time interval 'a\\377'\n";
+		let signal = "timeout: 'a\\377': invalid signal\n";
+		let cases: [(&[u8], &str); 6] = [
+			(b"timeout -k a\xff 1 cmd", interval),
+			(b"timeout -ka\xff 1 cmd", interval),
+			(b"timeout --kill-after=a\xff 1 cmd", interval),
+			(b"timeout -s a\xff 1 cmd", signal),
+			(b"timeout -vsa\xff 1 cmd", signal),
+			(b"timeout --signal=a\xff 1 cmd", signal),
+		];
+		for (line, said) in cases {
+			let argv: Vec<BString> = line.split_str(" ").map(BString::from).collect();
+			match parse(&argv, &EnvView::default()) {
+				Parsed::Fail(msg) => assert_eq!(msg, said, "{}", line.as_bstr()),
+				other => panic!("{}: {other:?}", line.as_bstr()),
+			}
+		}
+	}
 }
