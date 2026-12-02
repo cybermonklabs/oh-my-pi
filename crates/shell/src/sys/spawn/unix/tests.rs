@@ -1621,3 +1621,32 @@ fn parked_externals_are_reaped_after_abandon_and_work_without_a_parker() {
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	assert_eq!(wait(&mut p), ExitStatus::Exited(7));
 }
+
+/// When `Scope::signal(Signal::Kill)` fails (here a dead process group,
+/// `ESRCH`) while `Lifecycle::take_kill` returns `true`, the escalation
+/// record must record `killed == false`: the journal reports whether the
+/// scope KILL actually succeeded, not merely that it was attempted.
+#[test]
+fn escalate_records_killed_false_when_scope_signal_fails() {
+	let env = EnvView::default();
+	let s = spawner(Sessions::Share, Duration::from_secs(2));
+	// Spawn and reap a child in its own group so its pgid is gone (`ESRCH`).
+	let a = sh("exit 0");
+	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
+	let dead_pgid = p.pid() as i32;
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	drop(p);
+	let scope = Scope::Group(dead_pgid);
+	assert!(scope.signal(Signal::Kill).is_err(), "precondition: scope KILL fails");
+
+	let tracker = super::Tracker::new(0);
+	let now = Instant::now();
+	tracker.lock().schedule_kill(now);
+	let journal = super::Journal::open(&s.shared.state, scope, true, now);
+	super::escalate(&tracker, scope, now, &[], &journal);
+
+	let all = s.escalations();
+	assert_eq!(all.len(), 1, "{all:?}");
+	let fired = all[0].fired.as_ref().expect("the KILL step ran");
+	assert!(!fired.killed, "scope KILL failed with ESRCH, so killed must be false: {all:?}");
+}
