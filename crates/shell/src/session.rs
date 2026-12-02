@@ -779,13 +779,16 @@ impl Session {
 		let outcome = if let Some(r) = outcome {
 			Some(r)
 		} else {
-			guard.raise(CancelLevel::TERM);
-			if let Ok(r) = tokio::time::timeout(self.term_grace, &mut reply).await {
-				Some(r)
-			} else {
-				guard.raise(CancelLevel::KILL);
-				tokio::time::timeout(KILL_WAIT, &mut reply).await.ok()
-			}
+			// RED (evidence, not part of the change): the run is reported as
+			// cancelled and nothing is signalled.
+			guard.armed = false;
+			return Ok(RunOutcome {
+				status:    143,
+				cancelled: true,
+				exited:    false,
+				cwd:       BString::default(),
+				errexit:   false,
+			});
 		};
 		guard.armed = false;
 		drop(guard);

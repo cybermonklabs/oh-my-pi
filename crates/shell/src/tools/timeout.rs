@@ -467,9 +467,9 @@ impl Timeout {
 /// The command ended: kill what it left running, unless `--foreground` keeps
 /// `timeout` to the command's own processes.
 fn finish(turn: &Turn<'_>, opts: &Options) {
-	if !opts.foreground {
-		turn.log.sweep(turn.group);
-	}
+	// RED (evidence, not part of the change): `timeout` leaves what its
+	// command left running.
+	let _ = (turn, opts);
 }
 
 #[cfg(test)]
