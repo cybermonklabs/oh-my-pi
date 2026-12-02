@@ -2222,6 +2222,7 @@ export async function runRootCommand(
 		// Only createSessionManager's implicit auto-resume promotes continue here.
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
 
+		let resumedInLaunchCwd = false;
 		if (
 			parsedArgs.resumeInCwd &&
 			typeof parsedArgs.resume === "string" &&
@@ -2232,6 +2233,7 @@ export async function runRootCommand(
 		) {
 			if (normalizePathForComparison(sessionManager.getCwd()) !== normalizePathForComparison(cwd)) {
 				sessionManager.setCwdWithoutRelocation(cwd);
+				resumedInLaunchCwd = true;
 			}
 		} else if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
 			const previousCwd = cwd;
@@ -2709,6 +2711,7 @@ export async function runRootCommand(
 					modelRegistry,
 					settings: settingsInstance,
 					enableLsp: sessionOptions.enableLsp ?? true,
+					resumeInCwd: resumedInLaunchCwd,
 					eventBus,
 					subagentEventBus,
 				}),

@@ -4,7 +4,7 @@
 
 ### Added
 
-- `--resume-in-cwd` keeps the launch directory for a named resume without moving the session file.
+- `--resume-in-cwd` keeps the launch directory for a named resume and its restored subagents that shared the original project, without moving session files.
 
 ## [18.18.6] - 2026-11-09
 
