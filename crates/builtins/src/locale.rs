@@ -9,7 +9,8 @@
 //! Used by `sort` and `comm` (collation), `sort` (numerics), `uniq`, `date`,
 //! `du`, `df`, `env`, `fold`, `column` (tree art), `grep` (bytes or
 //! characters, case-insensitive matching and letter classes), and `sed`
-//! (case-insensitive matching).
+//! (case-insensitive matching); and by `rsync` for the charset of the
+//! messages it prints ([`ctype_codeset`]).
 
 #![allow(dead_code, reason = "each utility uses a subset")]
 
@@ -218,6 +219,40 @@ pub(crate) fn locale_loadable(locale: &str, mask: libc::c_int) -> bool {
 		libc::freelocale(handle);
 	}
 	true
+}
+
+/// The codeset `nl_langinfo(CODESET)` reports after `setlocale(LC_CTYPE,
+/// locale)` (`UTF-8`, `ISO-8859-1` for glibc's `en_US`, …), or `None` when
+/// the system cannot load `locale` as an `LC_CTYPE`, so a program that asked
+/// for it stays in the C locale. Read through `newlocale` and `uselocale`,
+/// which change the calling thread's locale only while the codeset is read.
+#[cfg(unix)]
+pub(crate) fn ctype_codeset(locale: &str) -> Option<String> {
+	// `newlocale` reads a name with `;` as `CATEGORY=name` pairs.
+	if locale.contains(';') {
+		return None;
+	}
+	let locale = std::ffi::CString::new(locale).ok()?;
+	// SAFETY: `locale` is a valid NUL-terminated string. A non-null `handle` is
+	// a fresh locale object owned here; it is this thread's locale only while
+	// `nl_langinfo` reads it, its answer is copied before the thread's previous
+	// locale is restored, and the object is freed after that.
+	unsafe {
+		let handle = libc::newlocale(libc::LC_CTYPE_MASK, locale.as_ptr(), std::ptr::null_mut());
+		if handle.is_null() {
+			return None;
+		}
+		let previous = libc::uselocale(handle);
+		let codeset = libc::nl_langinfo(libc::CODESET);
+		let codeset = if codeset.is_null() {
+			String::new()
+		} else {
+			std::ffi::CStr::from_ptr(codeset).to_string_lossy().into_owned()
+		};
+		libc::uselocale(previous);
+		libc::freelocale(handle);
+		Some(codeset)
+	}
 }
 
 /// Single-byte decimal point and thousands separator of a numeric locale.
