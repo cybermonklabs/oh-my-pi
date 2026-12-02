@@ -372,7 +372,11 @@ export type GuestFrame =
 	/** Empty Enter: interrupt a run that has queued input and continue it with that input. */
 	| { t: "deliver-queue" }
 	| { t: "agent-cmd"; cmd: "chat" | "kill" | "revive"; agentId: string; text?: string }
-	| { t: "fetch-transcript"; reqId: number; agentId: string; fromByte: number };
+	/**
+	 * `atRecordStart`: a whole record the guest read ends right before `fromByte`. When none ends
+	 * there any more (the transcript was rewritten), the host answers `text: ""`, `newSize: 0`.
+	 */
+	| { t: "fetch-transcript"; reqId: number; agentId: string; fromByte: number; atRecordStart?: true };
 
 /** EventBus channels mirrored to guests (task subagent traffic only). */
 export type BusChannel = "task:subagent:progress" | "task:subagent:lifecycle";

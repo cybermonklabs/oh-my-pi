@@ -16,13 +16,24 @@ function answer(id: string, at: number, content: string) {
 	return messageEntry(id, at, { role: "assistant", content });
 }
 
+/** A host-backed transcript: like the collab host, a flagged read that no longer starts a record answers `newSize: 0`. */
 function remoteTranscript(initial: string) {
 	let bytes = Buffer.from(initial);
 	const offsets: number[] = [];
+	const atRecordStart: boolean[] = [];
 	const activity = new AgentActivityIndex({
 		remote: {
-			readTranscript: async (_agentId, fromByte) => {
+			readTranscript: async (_agentId, fromByte, options) => {
 				offsets.push(fromByte);
+				atRecordStart.push(options?.atRecordStart === true);
+				if (
+					options?.atRecordStart &&
+					fromByte > 0 &&
+					fromByte <= bytes.byteLength &&
+					bytes[fromByte - 1] !== 0x0a
+				) {
+					return { text: "", newSize: 0 };
+				}
 				return { text: bytes.subarray(fromByte).toString("utf-8"), newSize: bytes.byteLength };
 			},
 		},
@@ -30,6 +41,7 @@ function remoteTranscript(initial: string) {
 	return {
 		activity,
 		offsets,
+		atRecordStart,
 		replace: (text: string) => {
 			bytes = Buffer.from(text);
 		},
@@ -160,6 +172,47 @@ describe("AgentActivityIndex", () => {
 		await activity.sync("Guest");
 		expect(activity.query()).toEqual([]);
 		expect(activity.recent("Guest")).toEqual([]);
+	});
+
+	it("flags a remote read only when its offset ends a whole record", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("recent", 2_000, "Recent remote result")}\n`;
+		const next = `${answer("next", 3_000, "Next remote result")}\n`;
+		const start = Buffer.byteLength(initial);
+		const { activity, offsets, atRecordStart, replace } = remoteTranscript(initial);
+		await activity.sync("Guest");
+		// The size probe and the first tail read, which starts inside a record.
+		expect(offsets).toEqual([Number.MAX_SAFE_INTEGER, start - 256 * 1024]);
+		expect(atRecordStart).toEqual([false, false]);
+
+		replace(initial + next.slice(0, 10));
+		await activity.sync("Guest");
+		replace(initial + next);
+		await activity.sync("Guest");
+		await activity.sync("Guest");
+		// At a record end, then inside the record half read, then at its end.
+		expect(offsets.slice(2)).toEqual([start, start + 10, start + Buffer.byteLength(next)]);
+		expect(atRecordStart.slice(2)).toEqual([true, false, true]);
+		expect(activity.query().map(row => row.summary)).toEqual(["Recent remote result", "Next remote result"]);
+	});
+
+	it("reads a rewritten remote transcript from a bounded tail, not from its start", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("old", 2_000, "Before the rewrite")}\n`;
+		const { activity, offsets, replace } = remoteTranscript(initial);
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["Before the rewrite"]);
+
+		// Rewritten longer than the offset, with no record ending right before it any more.
+		const rewritten = `${"y".repeat(400_000)}\n${answer("new", 3_000, "After the rewrite")}\n`;
+		replace(rewritten);
+		offsets.length = 0;
+		await activity.sync("Guest");
+		// The flagged read starts over; a size probe then picks the same 256 KiB tail as a first read.
+		expect(offsets).toEqual([
+			Buffer.byteLength(initial),
+			Number.MAX_SAFE_INTEGER,
+			Buffer.byteLength(rewritten) - 256 * 1024,
+		]);
+		expect(activity.query().map(row => row.summary)).toEqual(["After the rewrite"]);
 	});
 
 	it("swallows rejecting remote transcript reads without throwing", async () => {

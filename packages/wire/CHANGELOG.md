@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `fetch-transcript` takes an optional `atRecordStart`: the host answers `newSize: 0` when a rewrite left no record ending at `fromByte`
+
 ## [19.4.1] - 2026-12-01
 
 ### Added

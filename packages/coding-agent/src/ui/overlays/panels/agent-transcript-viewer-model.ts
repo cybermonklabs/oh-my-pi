@@ -437,8 +437,9 @@ export class AgentTranscriptViewerModel {
 		const from = this.#remoteBytes;
 		const token = ++this.#remoteToken;
 		this.#remoteInFlight = true;
+		// `from` is 0 or the end of a whole record parsed: the host starts the viewer over when a rewrite moved it.
 		remote
-			.readTranscript(this.deps.agentId, from)
+			.readTranscript(this.deps.agentId, from, { atRecordStart: true })
 			.then(result => {
 				if (token !== this.#remoteToken || this.#disposed) return;
 				this.#remoteInFlight = false;
@@ -458,7 +459,7 @@ export class AgentTranscriptViewerModel {
 					return;
 				}
 				if (result.newSize < from) {
-					// The host's transcript rotated: start over.
+					// The host's transcript rotated or was rewritten: start over.
 					this.#remoteBytes = 0;
 					this.remoteError = "";
 					this.hasRemoteData = false;

@@ -918,7 +918,13 @@ export class CollabHost {
 				this.#handleAgentCmd(frame.cmd, frame.agentId, frame.text, fromPeer);
 				break;
 			case "fetch-transcript":
-				void this.#handleFetchTranscript(frame.reqId, frame.agentId, frame.fromByte, fromPeer);
+				void this.#handleFetchTranscript(
+					frame.reqId,
+					frame.agentId,
+					frame.fromByte,
+					frame.atRecordStart === true,
+					fromPeer,
+				);
 				break;
 			default:
 				logger.debug("collab host ignoring unexpected frame", { type: frame.t, fromPeer });
@@ -1506,7 +1512,13 @@ export class CollabHost {
 	}
 
 	/** Incremental transcript read mirroring the hub's readFileIncremental contract. */
-	async #handleFetchTranscript(reqId: number, agentId: string, fromByte: number, fromPeer: number): Promise<void> {
+	async #handleFetchTranscript(
+		reqId: number,
+		agentId: string,
+		fromByte: number,
+		atRecordStart: boolean,
+		fromPeer: number,
+	): Promise<void> {
 		const reply = (text: string, newSize: number, error?: string) =>
 			this.#send({ t: "transcript", reqId, text, newSize, error }, fromPeer);
 		const ref = AgentRegistry.global().get(agentId);
@@ -1517,21 +1529,31 @@ export class CollabHost {
 		const file = ref.sessionFile;
 		try {
 			const stat = await fs.stat(file);
-			if (stat.size <= fromByte) {
+			// A guest at a record start gets the byte before `fromByte` read too, to check a record still ends there.
+			const lead = atRecordStart && fromByte > 0 && fromByte <= stat.size ? 1 : 0;
+			if (lead === 0 && stat.size <= fromByte) {
 				reply("", stat.size);
 				return;
 			}
-			const want = Math.min(stat.size - fromByte, TRANSCRIPT_READ_CAP);
+			const want = lead + Math.min(stat.size - fromByte, TRANSCRIPT_READ_CAP);
 			const handle = await fs.open(file, "r");
 			let bytesRead: number;
 			const buf = Buffer.allocUnsafe(want);
 			try {
-				({ bytesRead } = await handle.read(buf, 0, want, fromByte));
+				({ bytesRead } = await handle.read(buf, 0, want, fromByte - lead));
 			} finally {
 				await handle.close();
 			}
 			let slice = buf.subarray(0, bytesRead);
-			const reachedEof = fromByte + bytesRead >= stat.size;
+			if (lead > 0) {
+				// No record ends there now: the transcript was rewritten, so the guest starts over.
+				if (slice[0] !== 0x0a) {
+					reply("", 0);
+					return;
+				}
+				slice = slice.subarray(1);
+			}
+			const reachedEof = fromByte + slice.byteLength >= stat.size;
 			if (!reachedEof) {
 				// Trim to the last complete JSONL line so no line or UTF-8 char is split.
 				const lastNewline = slice.lastIndexOf(0x0a);

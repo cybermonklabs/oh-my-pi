@@ -17,7 +17,11 @@ export interface AgentActivityTranscript {
 }
 
 export interface AgentActivityRemote {
-	readTranscript(agentId: string, fromByte: number): Promise<AgentActivityTranscript | null>;
+	readTranscript(
+		agentId: string,
+		fromByte: number,
+		options?: { atRecordStart?: boolean },
+	): Promise<AgentActivityTranscript | null>;
 }
 
 interface TranscriptState {
@@ -335,27 +339,28 @@ export class AgentActivityIndex {
 		if (!state) {
 			state = { offset: 0, mtimeMs: 0, pending: "", rows: [], toolRows: new Map() };
 			this.#states.set(agentId, state);
-			// The host returns the actual EOF when asked beyond it. Probe once so
-			// historical sessions start at the same bounded tail as local files.
-			let probe: AgentActivityTranscript | null | undefined;
-			try {
-				probe = await this.#remote?.readTranscript(agentId, Number.MAX_SAFE_INTEGER);
-			} catch {
-				return;
-			}
-			if (!probe || probe.error) return;
-			state.offset = Math.max(0, probe.newSize - INITIAL_TAIL_BYTES);
+			// Probe once so historical sessions start at the same bounded tail as local files.
+			const size = await this.#remoteSize(agentId);
+			if (size === undefined) return;
+			state.offset = Math.max(0, size - INITIAL_TAIL_BYTES);
 			state.midLine = state.offset > 0;
 		}
+		// Only an offset that ends a whole record read asks the host to check a record still ends
+		// there; the first tail read starts inside a record on purpose.
+		const atRecordStart = state.offset > 0 && !state.midLine && state.pending === "";
 		let result: AgentActivityTranscript | null | undefined;
 		try {
-			result = await this.#remote?.readTranscript(agentId, state.offset);
+			result = await this.#remote?.readTranscript(agentId, state.offset, { atRecordStart });
 		} catch {
 			return;
 		}
 		if (!result || result.error) return;
 		if (result.newSize < state.offset) {
-			state.offset = Math.max(0, result.newSize - INITIAL_TAIL_BYTES);
+			// A flagged read answered with 0 found the transcript rewritten, not emptied: probe its size
+			// so the rewritten transcript is read from the same bounded tail, not from its first byte.
+			const size = atRecordStart && result.newSize === 0 ? await this.#remoteSize(agentId) : result.newSize;
+			if (size === undefined) return;
+			state.offset = Math.max(0, size - INITIAL_TAIL_BYTES);
 			state.midLine = state.offset > 0;
 			state.pending = "";
 			const hadRows = state.rows.length > 0;
@@ -373,6 +378,17 @@ export class AgentActivityIndex {
 		if (result.newSize === state.offset && !result.text) return;
 		this.#consume(agentId, state, result.text);
 		state.offset = result.newSize;
+	}
+
+	/** The size of `agentId`'s host transcript: the host answers a read past the end with the end. */
+	async #remoteSize(agentId: string): Promise<number | undefined> {
+		let probe: AgentActivityTranscript | null | undefined;
+		try {
+			probe = await this.#remote?.readTranscript(agentId, Number.MAX_SAFE_INTEGER);
+		} catch {
+			return undefined;
+		}
+		return probe && !probe.error ? probe.newSize : undefined;
 	}
 
 	#consume(agentId: string, state: TranscriptState, chunk: string): void {

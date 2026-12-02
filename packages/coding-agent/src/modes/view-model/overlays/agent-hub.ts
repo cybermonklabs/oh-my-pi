@@ -11,6 +11,13 @@ export interface AgentHubRemote {
 	chat(id: string, text: string): void;
 	kill(id: string): void;
 	revive(id: string): void;
-	/** Mirrors readFileIncremental: text from fromByte (complete JSONL lines), newSize = next fromByte base; null = temporarily unavailable. */
-	readTranscript(id: string, fromByte: number): Promise<AgentHubRemoteTranscript | null>;
+	/**
+	 * Mirrors readFileIncremental: text from fromByte (complete JSONL lines), newSize = next fromByte base; null = temporarily unavailable.
+	 * `atRecordStart`: a whole record the caller read ends at fromByte; the host answers newSize 0 when none ends there now.
+	 */
+	readTranscript(
+		id: string,
+		fromByte: number,
+		options?: { atRecordStart?: boolean },
+	): Promise<AgentHubRemoteTranscript | null>;
 }
