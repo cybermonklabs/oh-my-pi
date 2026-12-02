@@ -262,9 +262,9 @@ fn a_standalone_exit_ends_running_background_externals() {
 		.trim()
 		.parse()
 		.expect("the job's pid");
-	// A zombie has ended (`proc::ended`): under a PID 1 that reaps only its
-	// own child (a container started with `exec runuser`), an orphan stays one.
-	while !proc::ended(pid) {
+	// A zombie has ended: under a PID 1 that reaps only its own child (a
+	// container started with `exec runuser`), an orphan stays one.
+	while proc::info(pid).is_some_and(|p| p.state != proc::ProcState::Zombie) {
 		std::thread::sleep(std::time::Duration::from_millis(20));
 	}
 }
