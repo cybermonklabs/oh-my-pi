@@ -250,49 +250,6 @@ function markOwnChild(record: { snapshot: DaemonSnapshot; process?: ManagedProce
 	return true;
 }
 
-/**
- * `process.killTree(signal)` of a daemon's tree. A walk that could not read the whole tree (no
- * descriptor left) already signalled what it read and the process group the daemon leads: it is
- * logged, and the request it serves does not fail on it.
- */
-function signalDaemonTree(process: Process, signal: number, name: string): void {
-	try {
-		process.killTree(signal);
-	} catch (error) {
-		logger.warn("Daemon signalled, but part of its process tree could not be read", {
-			name,
-			error: error instanceof Error ? error.message : String(error),
-		});
-	}
-}
-
-/**
- * The words `Process.terminate` rejects with when its walk could not read the whole tree (pi-shell
- * `proctree::partly_signalled`): what it read and the process group the root leads were killed, but a
- * descendant it could not read may still run.
- */
-const PARTLY_SIGNALLED = "but one the walk could not read may not have been";
-
-/**
- * `process.terminate` of a daemon's tree. A refusal rejects, as at `9058ab9d`, so the stop it serves
- * fails with it. Only a walk that could not read the whole tree (no descriptor left), once the daemon
- * itself has stopped, is logged and goes on ({@link signalDaemonTree}).
- */
-async function terminateDaemonTree(
-	process: Process,
-	gracefulMs: number,
-	timeoutMs: number,
-	name: string,
-): Promise<void> {
-	try {
-		await process.terminate({ group: true, gracefulMs, timeoutMs });
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		if (!message.includes(PARTLY_SIGNALLED) || process.status() === "running") throw error;
-		logger.warn("Daemon stopped, but part of its process tree could not be read", { name, error: message });
-	}
-}
-
 function publishesCompletionOwners(request: DaemonWireRequest): boolean {
 	return request.completionEvents === true && (request.completionAcks?.length ?? 0) === 0;
 }
@@ -1394,7 +1351,7 @@ class DaemonBroker {
 		if (pin.kind === "unpinned") return current();
 		if (pin.kind === "pinned") {
 			try {
-				await terminateDaemonTree(pin.process, pending.gracefulMs, pending.timeoutMs, record.snapshot.name);
+				await pin.process.terminate({ group: true, gracefulMs: pending.gracefulMs, timeoutMs: pending.timeoutMs });
 			} catch (error) {
 				logger.warn("Daemon kill refused; it stays pending", {
 					name: record.snapshot.name,
@@ -1702,7 +1659,7 @@ class DaemonBroker {
 					throw new Error(`Daemon ${operation.name} runs, but cannot be pinned to signal it now`);
 				}
 				if (pin.kind === "gone") throw new Error(`Daemon ${operation.name} process is unavailable`);
-				signalDaemonTree(pin.process, SIGNAL_NUMBER[operation.signal], operation.name);
+				pin.process.killTree(SIGNAL_NUMBER[operation.signal]);
 			}
 		}
 		return { op: "send", daemon: record.snapshot };
@@ -1725,7 +1682,7 @@ class DaemonBroker {
 		this.#persist(record);
 		const pin = pinDaemon(record.snapshot);
 		if (pin.kind === "pinned") {
-			await terminateDaemonTree(pin.process, timeoutMs, timeoutMs + 1_000, record.snapshot.name);
+			await pin.process.terminate({ group: true, gracefulMs: timeoutMs, timeoutMs: timeoutMs + 1_000 });
 		} else if (record.pty) {
 			record.pty.kill();
 		} else if (
@@ -1925,7 +1882,7 @@ class DaemonBroker {
 					// exited; already-terminal records keep their real exit time so
 					// `list` ranks exited history by true recency (issue #6517).
 					if (live.kind === "pinned") {
-						await terminateDaemonTree(live.process, 500, 2_000, snapshot.name);
+						await live.process.terminate({ group: true, gracefulMs: 500, timeoutMs: 2_000 });
 					}
 					reapRecoveredSnapshot(snapshot, Date.now());
 				} else if (detached && snapshot.state === "restarting") {

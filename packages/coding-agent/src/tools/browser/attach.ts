@@ -3,7 +3,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
-import { getBrowserProfilesDir, isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { getBrowserProfilesDir, isRecord, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Socket } from "bun";
 import type { Browser, Page, Target } from "puppeteer-core";
 import { throwIfAborted } from "../tool-errors";
@@ -911,18 +911,11 @@ async function pickPageFromList(pages: Page[], options: PickTargetOptions): Prom
  * kill does: the wait lasts until the group is empty, so a child that one of
  * its processes forks while it is being ended, and that outlives its parent,
  * is ended too. A process in another's group (an app spawned into omp's own
- * group) is ended by its tree alone. A hard wave whose walk could not read the
- * whole tree (no descriptor left) still killed everything it read and the
- * process group: that is logged, and no caller's stop fails on it.
+ * group) is ended by its tree alone.
  */
 export async function gracefulKillTreeOnce(pid: number, gracePeriodMs = 2000): Promise<void> {
 	const process = Process.fromPid(pid);
 	if (!process) return;
 	const group = process.groupId() === pid;
-	await process.terminate({ gracefulMs: gracePeriodMs, timeoutMs: 500, group }).catch(error => {
-		logger.warn("Browser process tree stopped, but part of it could not be read", {
-			pid,
-			error: error instanceof Error ? error.message : String(error),
-		});
-	});
+	await process.terminate({ gracefulMs: gracePeriodMs, timeoutMs: 500, group });
 }
