@@ -17,8 +17,8 @@ function answer(id: string, at: number, content: string) {
 }
 
 /**
- * A host-backed transcript: like the collab host, a flagged read that no longer starts a record, or
- * that names another file than the current one, answers `newSize: 0`.
+ * A host-backed transcript: like the collab host, a read that names another file than the current one,
+ * or a flagged read that no longer starts a record, answers `newSize: 0`.
  */
 function remoteTranscript(initial: string) {
 	let bytes = Buffer.from(initial);
@@ -33,18 +33,17 @@ function remoteTranscript(initial: string) {
 				onRead?.(fromByte);
 				offsets.push(fromByte);
 				atRecordStart.push(options?.atRecordStart === true);
-				const stale =
-					options?.atRecordStart &&
-					fromByte > 0 &&
-					fromByte <= bytes.byteLength &&
-					((options.file && options.file.ino !== String(file)) || bytes[fromByte - 1] !== 0x0a);
-				const reply = stale
-					? { text: "", newSize: 0 }
-					: {
-							text: bytes.subarray(fromByte).toString("utf-8"),
-							newSize: bytes.byteLength,
-							file: { ino: String(file) },
-						};
+				const moved = options?.file !== undefined && options.file.ino !== String(file);
+				const unaligned =
+					options?.atRecordStart && fromByte > 0 && fromByte <= bytes.byteLength && bytes[fromByte - 1] !== 0x0a;
+				const reply =
+					moved || unaligned
+						? { text: "", newSize: 0 }
+						: {
+								text: bytes.subarray(fromByte).toString("utf-8"),
+								newSize: bytes.byteLength,
+								file: { ino: String(file) },
+							};
 				await delay?.(fromByte);
 				return reply;
 			},
@@ -352,6 +351,59 @@ describe("AgentActivityIndex", () => {
 		replace(shorter + appended);
 		await activity.sync("Guest");
 		expect(activity.query().map(row => row.summary)).toEqual(["After the second rewrite", "Appended later"]);
+	});
+
+	it("reads the tail again when another file replaces the one whose size picked it", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("old", 2_000, "Before the rewrite")}\n`;
+		const rewritten = `${"y".repeat(600_000)}\n${answer("new", 3_000, "After the rewrite")}\n`;
+		// Ends past the first rewrite's tail start, with an answer before that start inside its own last 256 KiB.
+		const early = answer("c1", 4_000, "Early in the replacement");
+		const late = answer("c2", 5_000, "Late in the replacement");
+		const replaced = `${"z".repeat(100_000)}\n${early}\n${"z".repeat(250_000)}\n${late}\n`;
+		const tail = Buffer.byteLength(rewritten) - 256 * 1024;
+		const { activity, offsets, rewrite, beforeRead } = remoteTranscript(initial);
+		await activity.sync("Guest");
+
+		// The size probe finds the first rewrite; another file replaces it before the tail is read.
+		rewrite(rewritten);
+		let replacing = true;
+		beforeRead(fromByte => {
+			if (!replacing || fromByte !== tail) return;
+			replacing = false;
+			rewrite(replaced);
+		});
+		offsets.length = 0;
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["Early in the replacement", "Late in the replacement"]);
+		// The tail read names the probed file, so it starts over and the tail is picked from the new file's end.
+		expect(offsets).toEqual([
+			Buffer.byteLength(initial),
+			Number.MAX_SAFE_INTEGER,
+			tail,
+			Number.MAX_SAFE_INTEGER,
+			Buffer.byteLength(replaced) - 256 * 1024,
+		]);
+	});
+
+	it("ends a sync while every read finds another file, and reads the latest one on the next", async () => {
+		const { activity, rewrite, beforeRead } = remoteTranscript(
+			`${"x".repeat(300_000)}\n${answer("old", 2_000, "Before the rewrites")}\n`,
+		);
+		await activity.sync("Guest");
+		let rewrites = 0;
+		let rewriting = true;
+		beforeRead(() => {
+			if (!rewriting) return;
+			rewrites++;
+			rewrite(`${"y".repeat(400_000)}\n${answer(`r${rewrites}`, 3_000 + rewrites, `Rewrite ${rewrites}`)}\n`);
+		});
+		await activity.sync("Guest");
+		// No file held still from its size probe to its tail read, so none of its rows were taken.
+		expect(activity.query()).toEqual([]);
+
+		rewriting = false;
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual([`Rewrite ${rewrites}`]);
 	});
 
 	it("starts over when another file of the same size is renamed over the transcript", async () => {
