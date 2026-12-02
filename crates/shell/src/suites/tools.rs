@@ -480,3 +480,122 @@ async fn kill_refuses_pi_and_its_ancestors() {
 	assert_eq!(r.stdout, "child=0\n", "{}", r.stderr);
 	assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
 }
+
+/// DEBUG (evidence, not part of the change): the `sh` and `sleep`
+/// processes there are, with state, ppid, pgrp and session.
+fn f7b_debug_procs() -> String {
+	let mut out = String::new();
+	for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+		let name = entry.file_name();
+		let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
+			continue;
+		};
+		let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+		let Some((head, rest)) = stat.rsplit_once(')') else {
+			continue;
+		};
+		let comm = head.split_once('(').map_or("", |(_, c)| c);
+		if !matches!(comm, "sh" | "sleep" | "dash") {
+			continue;
+		}
+		let fields: Vec<&str> = rest.split_whitespace().take(4).collect();
+		let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+		let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+		out.push_str(&format!(
+			"    pid {pid} ({comm}) state/ppid/pgrp/sid {fields:?} cmd {:.70}\n",
+			cmd
+		));
+	}
+	out
+}
+
+/// DEBUG (evidence, not part of the change): one `timeout` call on a shell
+/// whose TERM handler takes 1.5 s, and what there is 5 s after the limit.
+#[allow(clippy::too_many_arguments)]
+async fn f7b_debug_case(
+	name: &str,
+	gated: bool,
+	limit: &str,
+	secs: u64,
+	suffix: &str,
+	delay_ms: u64,
+	marker: bool,
+	warm: bool,
+) -> String {
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("gate");
+	let trapped = dir.path().join("trapped");
+	let file = dir.path().join("done");
+	let mut s = if gated { session_gating_timeouts(&gate) } else { session() };
+	if warm {
+		let _ = run(&mut s, "true").await;
+	}
+	let mark = if marker { format!(": > {}; ", trapped.display()) } else { String::new() };
+	let script = format!(
+		"trap \"sleep 1.5; echo done > {}; exit 0\" TERM; {mark}sleep {secs} & wait",
+		file.display()
+	);
+	let command = format!("timeout {limit} /bin/sh -c '{script}'{suffix}");
+	let (out, err) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
+	let stdio = RunStdio {
+		stdin:  Some(std::fs::File::open("/dev/null").unwrap()),
+		stdout: Some(out.try_clone().unwrap()),
+		stderr: Some(err.try_clone().unwrap()),
+	};
+	let started = Instant::now();
+	let probe = async {
+		let mut saw_trap = None;
+		if gated {
+			if marker {
+				while !trapped.exists() && started.elapsed() < Duration::from_secs(3) {
+					tokio::time::sleep(Duration::from_millis(5)).await;
+				}
+				saw_trap = Some(started.elapsed());
+			}
+			tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+			fire_timeouts(&gate);
+		}
+		let fired = started.elapsed();
+		tokio::time::sleep(Duration::from_secs(5)).await;
+		format!(
+			"  trap seen at {saw_trap:?}, limit at {fired:?}; 5 s later: trapped={} done={} \
+			 gate={}\n{}",
+			trapped.exists(),
+			file.exists(),
+			gate.exists(),
+			f7b_debug_procs()
+		)
+	};
+	let (ran, snapshot) = tokio::join!(
+		tokio::time::timeout(
+			Duration::from_secs(9),
+			s.run_with(RunOptions::new(command.as_str()), stdio, CancellationToken::new())
+		),
+		probe
+	);
+	let ran = match ran {
+		Ok(Ok(outcome)) => format!("ended with status {} after {:?}", outcome.status, started.elapsed()),
+		Ok(Err(error)) => format!("failed: {error}"),
+		Err(_) => "STILL RUNNING after 9 s".to_string(),
+	};
+	format!("{name}: {ran}; stderr {:?}\n  `{command}`\n{snapshot}", read_back(err))
+}
+
+/// DEBUG (evidence, not part of the change): why the background form of
+/// `timeout_waits_for_the_signal_handler` does not end. Always fails, to
+/// print its report.
+#[tokio::test(flavor = "multi_thread")]
+async fn f7b_debug_report() {
+	let mut report = String::new();
+	for (name, gated, limit, secs, suffix, delay_ms, marker, warm) in [
+		("1 fg gate 600", true, "100", 600, "", 0, true, false),
+		("2 bg gate 600", true, "100", 600, " & wait", 0, true, false),
+		("5 bg 0.2 600", false, "0.2", 600, " & wait", 0, true, false),
+	] {
+		eprintln!("F7BDBG case {name}");
+		report.push_str(
+			&f7b_debug_case(name, gated, limit, secs, suffix, delay_ms, marker, warm).await,
+		);
+	}
+	panic!("f7b debug report:\n{report}");
+}

@@ -299,6 +299,8 @@ impl Timeout {
 			.get(GATE_VAR.as_bytes())
 			.and_then(|path| path.to_str().ok())
 			.map(std::path::PathBuf::from);
+		#[cfg(test)]
+		eprintln!("F7BDBG new argv={} gate={gate:?}", call.argv.len());
 		Self {
 			child: Child::default(),
 			call,
@@ -364,6 +366,7 @@ impl Timeout {
 	/// Send `signal` to the command's tree and, for `KILL`, to the
 	/// externals it started.
 	fn send(&mut self, turn: &Turn<'_>, opts: &Options, signal: Signal) {
+		eprintln!("F7BDBG send {} group={:?}", <&'static str>::from(signal), turn.group);
 		if opts.verbose {
 			let name: &'static str = signal.into();
 			let command = opts.command[0].to_str_lossy();
@@ -390,6 +393,28 @@ impl Timeout {
 		turn: &mut Turn<'_>,
 	) -> Option<CallOutcome> {
 		let now = turn.now;
+		#[cfg(test)]
+		{
+			static F7B_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+			let n = F7B_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			let phase = match &self.phase {
+				Phase::Start(_) => "start",
+				Phase::Running { .. } => "running",
+				Phase::Signalled { .. } => "signalled",
+				Phase::Exit(_) => "exit",
+			};
+			if n.is_multiple_of(25) || phase == "start" {
+				eprintln!(
+					"F7BDBG advance#{n} phase={phase} status={:?} live={} group={:?} gate_exists={:?} \
+					 deadline={:?} now={now}",
+					self.child.status,
+					turn.live,
+					turn.group,
+					self.gate.as_ref().map(|g| g.exists()),
+					self.deadline(),
+				);
+			}
+		}
 		self.phase = match std::mem::replace(&mut self.phase, Phase::Exit(0)) {
 			Phase::Start(opts) => {
 				self
