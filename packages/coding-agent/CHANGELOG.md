@@ -32,6 +32,7 @@
 
 ### Fixed
 
+- SQL session storage on MariaDB 11.6.2 or later no longer fails a write that meets a row another transaction changed after it began (error 1020, `Record has changed since last read`, raised under MariaDB's default `innodb_snapshot_isolation`): MariaDB rolls such a transaction back as it does a deadlock victim, and the store now runs it again the same way, up to five attempts. A session write that waited for a delete of the image it names, for one, then lands the image again instead of failing.
 - SQL and Redis session storage no longer keep a copy of each session's title in memory: an open store shows the title another process renamed, cleared or rewrote at once, with the transcript it belongs to.
 - Under `session.storage: sql`, a subagent session that closes while its parent session stays open no longer leaves its path in the store's lease records until the parent closes, and a move of such a closed path no longer puts it back under the parent's lease
 - When the session database's server refuses the first connection, the start-up refusal now names the SQLSTATE it sent beside the driver's code, for example `(ERR_POSTGRES_SERVER_ERROR 57P03)` for a PostgreSQL server that is starting up and `(ERR_POSTGRES_SERVER_ERROR 28P01)` for a refused password, so a refusal that will pass can be told from one that will not; a MySQL server's refusal names its SQLSTATE the same way. A connection that reached no server reads as before, `(ERR_POSTGRES_CONNECTION_REFUSED)`.
