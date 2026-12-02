@@ -626,7 +626,8 @@ const CANCEL_RUN_GRACE: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const CANCEL_READER_GRACE: Duration = Duration::from_millis(2000);
 #[cfg(not(windows))]
-const CANCEL_READER_GRACE: Duration = Duration::from_millis(1250);
+// WIP evidence only: the old 500 ms default reader cutoff.
+const CANCEL_READER_GRACE: Duration = Duration::from_millis(500);
 
 /// What a run reports when it ends normally.
 struct CommandResult {
