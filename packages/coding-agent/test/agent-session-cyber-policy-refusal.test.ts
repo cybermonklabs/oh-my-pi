@@ -3,7 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { type AssistantMessage, type Model, streamSimple } from "@oh-my-pi/pi-ai";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import { type AssistantMessage, type Context, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -18,6 +19,7 @@ import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CyberPolicyClosureApi } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -94,7 +96,85 @@ const GATEWAY_MODELS_YML = `providers:
         name: sol-review
         contextWindow: 400000
         maxTokens: 128000
+  gw-small:
+    api: openai-responses
+    baseUrl: http://127.0.0.1:3/v1
+    auth: none
+    models:
+      - id: claude-sonnet-4-5
+        name: claude-sonnet-4-5
+        contextWindow: 64000
+        maxTokens: 8000
 `;
+
+/**
+ * A Claude model whose window cannot hold the history behind an OpenAI remote compaction of
+ * `REMOTE_TURNS` turns ({@link seedRemoteCompaction}), which it cannot read, but can hold a summary of it.
+ */
+const SMALL_CLAUDE = { provider: "gw-small", id: "claude-sonnet-4-5" } as const;
+const REMOTE_TURNS = 160;
+const FACT = "COMPACTED-FACT";
+const PLACEHOLDER = "Remote compaction preserved provider-native history for this session.";
+const NATIVE_STATE = "opaque-native-state";
+
+/**
+ * `turns` turns of `gpt` behind an OpenAI remote compaction, as LINUX-2224's session had (786,124
+ * tokens before it, 63,776 after), then one kept exchange. The last usage report is the small
+ * request after the compaction, so `gpt` fits the context and a model that cannot read the
+ * compaction is counted the whole history behind it.
+ */
+function seedRemoteCompaction(sessionManager: SessionManager, gpt: Model, turns = REMOTE_TURNS): void {
+	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
+	const reply = (text: string, input: number): AssistantMessage => ({
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: gpt.api,
+		provider: gpt.provider,
+		model: gpt.id,
+		stopReason: "stop",
+		usage: {
+			input,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: input,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		timestamp: Date.now(),
+	});
+	let lastId = "";
+	for (let i = 0; i < turns; i++) {
+		sessionManager.appendMessage({ role: "user", content: `${FACT} ${i}: ${filler}`, timestamp: Date.now() });
+		lastId = sessionManager.appendMessage(reply(`reply ${i}: ${filler}`, 1_000 + i * 400));
+	}
+	const compactionItem = { type: "compaction", encrypted_content: NATIVE_STATE };
+	sessionManager.appendCompaction(PLACEHOLDER, "Remote compaction", lastId, turns * 400, {
+		method: "remote",
+		preserveData: {
+			openaiRemoteCompaction: {
+				provider: gpt.provider,
+				replacementHistory: [
+					{ type: "message", role: "user", content: [{ type: "input_text", text: "retained request" }] },
+					compactionItem,
+				],
+				compactionItem,
+			},
+		},
+	});
+	sessionManager.appendMessage({ role: "user", content: "After compaction.", timestamp: Date.now() });
+	sessionManager.appendMessage(reply("Post-compaction reply.", 2_000));
+}
+
+function requestText(context: Context): string {
+	return JSON.stringify(context.messages);
+}
+
+function countFacts(text: string): number {
+	return text.match(new RegExp(`${FACT} \\d+`, "g"))?.length ?? 0;
+}
+
+/** A request that got past the model-call checkpoint: its route, the family of its model, its context and time. */
+type Request = { route: string; family: Model["identity"]["class"]; context: Context; at: number };
 
 const OUTSIDE = { origin: "outside" } as const;
 
@@ -106,6 +186,18 @@ function lastAssistant(session: AgentSession): AssistantMessage {
 	const message = session.messages.findLast(entry => entry.role === "assistant");
 	if (message?.role !== "assistant") throw new Error("Expected an assistant message");
 	return message;
+}
+
+/** Resolves once the session tree's cyber_policy hold has ended: its cooldown runs on the session's own clock. */
+function holdEnded(live: AgentSession): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	if (!live.cyberPolicyClosure.active) resolve();
+	const stop = live.cyberPolicyClosure.onChange(() => {
+		if (live.cyberPolicyClosure.active) return;
+		stop();
+		resolve();
+	});
+	return promise;
 }
 
 describe("AgentSession after a cyber_policy refusal", () => {
@@ -182,13 +274,14 @@ describe("AgentSession after a cyber_policy refusal", () => {
 
 	/**
 	 * A session whose requests go through `streamSimple` to a mock-API model per route answered by
-	 * `answer`; `requested` records each request that got past the model-call checkpoint.
+	 * `answer`; `requested` records each request that got past the model-call checkpoint, and
+	 * `requests` the same with its context and time.
 	 */
 	function startSession(options: {
 		primary: Model;
 		chains: Record<string, string[]>;
 		maxRetries?: number;
-		answer: (model: Model, routeAttempt: number) => MockResponse;
+		answer: (model: Model, routeAttempt: number, context: Context) => MockResponse;
 		tools?: AgentTool[];
 		/** The parent's closure, as a subagent session receives it. */
 		cyberPolicyClosure?: CyberPolicyClosureApi;
@@ -199,8 +292,19 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		/** The session's manager and extensions, when a test registers extension commands. */
 		sessionManager?: SessionManager;
 		extensionRunner?: ExtensionRunner;
-	}): { live: AgentSession; requested: string[]; fallbacks: string[]; nextRequest: () => Promise<void> } {
+		/** Settings over the harness's own. */
+		settings?: Record<string, unknown>;
+		/** Writes the history the session starts from, which the agent then reads. */
+		seed?: (sessionManager: SessionManager) => void;
+	}): {
+		live: AgentSession;
+		requested: string[];
+		requests: Request[];
+		fallbacks: string[];
+		nextRequest: () => Promise<void>;
+	} {
 		const requested: string[] = [];
+		const requests: Request[] = [];
 		const fallbacks: string[] = [];
 		let waiter: PromiseWithResolvers<void> | undefined;
 		const attempts = new Map<string, number>();
@@ -212,12 +316,13 @@ describe("AgentSession after a cyber_policy refusal", () => {
 				mock = createMockModel({
 					provider: model.provider,
 					id: model.id,
-					handler: () => {
+					handler: context => {
 						requested.push(route);
+						requests.push({ route, family: model.identity.class, context, at: Date.now() });
 						const attempt = (attempts.get(route) ?? 0) + 1;
 						attempts.set(route, attempt);
 						waiter?.resolve();
-						return options.answer(model, attempt);
+						return options.answer(model, attempt, context);
 					},
 				});
 				// The checkpoint reads the family of the model it is given: the mock's must be the route's.
@@ -226,9 +331,17 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			}
 			return mock;
 		};
+		const sessionManager = options.sessionManager ?? SessionManager.inMemory();
+		options.seed?.(sessionManager);
 		const agent = new Agent({
 			getApiKey: model => `${model.provider}-test-key`,
-			initialState: { model: options.primary, systemPrompt: ["Test"], tools: options.tools ?? [], messages: [] },
+			initialState: {
+				model: options.primary,
+				systemPrompt: ["Test"],
+				tools: options.tools ?? [],
+				messages: options.seed ? sessionManager.buildSessionContext().messages : [],
+			},
+			...(options.seed && { convertToLlm }),
 			streamFn: (model, context, streamOptions) => streamSimple(mockFor(model), context, streamOptions),
 		});
 		const settings = Settings.isolated({
@@ -237,11 +350,12 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			"retry.maxRetries": options.maxRetries ?? 3,
 			"retry.modelFallback": true,
 			"retry.fallbackChains": options.chains,
+			...options.settings,
 		});
 		settings.setModelRole("default", selector(options.primary));
 		const live = new AgentSession({
 			agent,
-			sessionManager: options.sessionManager ?? SessionManager.inMemory(),
+			sessionManager,
 			settings,
 			modelRegistry,
 			cyberPolicyClosure: options.cyberPolicyClosure,
@@ -259,7 +373,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			waiter = Promise.withResolvers<void>();
 			return waiter.promise;
 		};
-		return { live, requested, fallbacks, nextRequest };
+		return { live, requested, requests, fallbacks, nextRequest };
 	}
 
 	it("sends the refused request to no other OpenAI route and lets another family take the turn", async () => {
@@ -278,24 +392,28 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		expect(lastAssistant(live).stopReason).toBe("stop");
 	});
 
-	it("ends the turn on the refusal when every fallback is an OpenAI route", async () => {
+	// Real time: the hold's cooldown runs on the session's own clock (a few hundred ms here).
+	it("waits for the hold's cooldown when every fallback is an OpenAI route, then goes on on the next one", async () => {
 		const { gateway, gatewayAlias, codex } = models();
-		const { live, requested, fallbacks } = startSession({
+		const { live, requests, fallbacks } = startSession({
 			primary: gateway,
 			chains: { [selector(gateway)]: [selector(gatewayAlias), selector(codex)] },
-			answer: () => CYBER_POLICY,
+			settings: { "retry.cyberPolicyCooldownMs": 300 },
+			answer: model =>
+				model.provider === gateway.provider ? CYBER_POLICY : { content: ["answered after the cooldown"] },
 		});
 
 		await live.prompt("Review this change");
 		await live.waitForIdle();
 
-		expect(requested).toEqual([selector(gateway)]);
-		expect(fallbacks).toEqual([]);
-		expect(lastAssistant(live).errorMessage).toContain("cyber_policy");
-		expect(live.isRetrying).toBe(false);
+		expect(requests.map(request => request.route)).toEqual([selector(gateway), selector(gatewayAlias)]);
+		// The next route took the turn only once the hold's cooldown had ended.
+		expect(requests[1]!.at - requests[0]!.at).toBeGreaterThanOrEqual(290);
+		expect(fallbacks).toEqual([selector(gatewayAlias)]);
+		expect(lastAssistant(live).stopReason).toBe("stop");
 	});
 
-	it("keeps every OpenAI route out of the walk until input from outside the session", async () => {
+	it("keeps every OpenAI route out of the walk until the hold's cooldown ends", async () => {
 		const { codex, openai, sonnet, opus } = models();
 		const executed: string[] = [];
 		const noop: AgentTool = {
@@ -317,6 +435,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			},
 			maxRetries: 0,
 			tools: [noop],
+			settings: { "retry.cyberPolicyCooldownMs": 2_000 },
 			answer: (model, attempt) => {
 				if (model.identity.class === "openai") return CYBER_POLICY;
 				if (model.id === sonnet.id) {
@@ -334,11 +453,18 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		expect(fallbacks).toEqual([selector(sonnet), selector(opus)]);
 		expect(lastAssistant(live).stopReason).toBe("stop");
 
-		// A person's next prompt may walk to OpenAI again.
+		// A prompt from outside does not end the hold; its cooldown does, and then the walk may reach OpenAI again.
 		modelRegistry.clearSuppressedSelectors();
 		await live.setModel(sonnet);
 		requested.length = 0;
-		await live.prompt("A new request", OUTSIDE);
+		await live.prompt("A prompt while the hold stands", OUTSIDE);
+		await live.waitForIdle();
+		expect(requested).toEqual([selector(sonnet), selector(opus)]);
+		await holdEnded(live);
+		modelRegistry.clearSuppressedSelectors();
+		await live.setModel(sonnet);
+		requested.length = 0;
+		await live.prompt("A new request");
 		await live.waitForIdle();
 		expect(requested).toEqual([selector(sonnet), selector(openai), selector(opus)]);
 	});
@@ -433,11 +559,13 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		expect(lastAssistant(live).stopReason).toBe("stop");
 	});
 
-	it("sends nothing for an automatic turn while every route left is closed, and keeps its input", async () => {
-		const { gateway, gatewayAlias, codex } = models();
+	// These rows wait out a real cooldown of a few hundred ms: the closure's clock is the session's own.
+	it("sends nothing for an automatic turn while the hold stands, and keeps its input", async () => {
+		const { gateway } = models();
 		const { live, requested } = startSession({
 			primary: gateway,
-			chains: { [selector(gateway)]: [selector(gatewayAlias), selector(codex)] },
+			chains: {},
+			settings: { "retry.cyberPolicyCooldownMs": 1_000 },
 			answer: () => CYBER_POLICY,
 		});
 		await live.prompt("Review this change");
@@ -457,315 +585,87 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			true,
 		);
 
-		// A person's next prompt ends the closure: that prompt reaches the route again.
-		await live.prompt("Try another way", OUTSIDE);
+		// The hold's cooldown ends: the next turn reaches the route again.
+		await holdEnded(live);
+		await live.prompt("Try another way");
 		await live.waitForIdle();
 		expect(requested).toEqual([selector(gateway), selector(gateway)]);
 	});
 
-	it("keeps the closure through prompts the session makes itself, until input from outside", async () => {
-		const { codex, sonnet } = models();
-		const { live, requested, nextRequest } = startSession({
-			primary: codex,
-			chains: { [selector(codex)]: [selector(sonnet)] },
-			answer: model => (model.provider === codex.provider ? CYBER_POLICY : { content: ["answered by Claude"] }),
-		});
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(codex), selector(sonnet)]);
-
-		// The refusing route's cooldown runs out, then a hook continues the turn on its own.
-		modelRegistry.clearSuppressedSelectors();
-		const continued = nextRequest();
-		live.queueDeferredMessage({
-			role: "custom",
-			customType: "test-hook-continuation",
-			content: "Continue.",
-			display: false,
-			attribution: "agent",
-			timestamp: Date.now(),
-		});
-		await continued;
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(codex), selector(sonnet), selector(sonnet)]);
-
-		// A prompt with no origin (an SDK or test caller) keeps it too.
-		await live.prompt("Another request");
-		await live.waitForIdle();
-		expect(requested.at(-1)).toBe(selector(sonnet));
-
-		// A person's prompt ends the closure, and the primary comes back (it refuses again, and the
-		// walk then moves the turn to Claude once more).
-		const before = requested.length;
-		await live.prompt("Next request", OUTSIDE);
-		await live.waitForIdle();
-		expect(requested.slice(before)).toEqual([selector(codex), selector(sonnet)]);
-	});
-
-	// An extension relays deliveries: only one it tags as from outside (a person's turn) ends the closure;
-	// another session's message, or one whose sender it cannot read, carries no such tag and keeps it.
-	it("an extension's delivery ends the closure only when tagged as from outside", async () => {
-		const { gateway } = models();
-		const { live, requested } = startSession({
-			primary: gateway,
-			chains: {},
-			answer: () => CYBER_POLICY,
-		});
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-		expect(live.cyberPolicyClosure.active).toBe(true);
-
-		// Another agent session's message: no tag.
-		await live.sendCustomMessage(
-			{ customType: "relay-message", content: "from another session", display: true },
-			{ triggerTurn: true },
-		);
-		await live.waitForIdle();
-		// A sender the extension could not read: tagged as made inside.
-		await live.sendUserMessage("from an unknown sender", { origin: "inside" });
-		await live.waitForIdle();
-		// A value an omp does not know is no outside tag either.
-		await live.sendUserMessage("from a future sender kind", { origin: "elsewhere" as never });
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(gateway)]);
-		expect(live.cyberPolicyClosure.active).toBe(true);
-
-		// A person's turn relayed from a chat or ticket system.
-		await live.sendUserMessage("A person's reply", { origin: "outside" });
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(gateway), selector(gateway)]);
-	});
-
-	// A person's typed `/command` is input from outside: it ends the closure before its handler runs, so what
-	// the handler sends (untagged, as an extension's own send is) reaches the route. The same command with no
-	// origin, the session's own, keeps the closure and its handler's send is held.
-	it("a person's typed extension command ends the closure before its handler sends", async () => {
-		const { gateway } = models();
-		const sessionManager = SessionManager.inMemory();
-		const runtime = new ExtensionRuntime();
-		const extension = await loadExtensionFromFactory(
-			pi => {
-				pi.registerCommand("relay", {
-					handler: async () => {
-						pi.sendUserMessage("from the command");
-					},
-				});
-			},
-			process.cwd(),
-			new EventBus(),
-			runtime,
-			"relay-command",
-		);
-		const extensionRunner = new ExtensionRunner([extension], runtime, process.cwd(), sessionManager, modelRegistry);
-		const { live, requested } = startSession({
-			primary: gateway,
-			chains: {},
-			answer: () => CYBER_POLICY,
-			sessionManager,
-			extensionRunner,
-		});
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-		expect(live.cyberPolicyClosure.active).toBe(true);
-
-		// Bound as a mode binds it: the extension's own sends reach the session, untagged.
-		extensionRunner.initialize(
-			{
-				sendUserMessage: (content, sendOptions) => live.sendUserMessage(content, sendOptions),
-			} as Parameters<ExtensionRunner["initialize"]>[0],
-			// A command's context reads the model (its `model` getter runs when the context is built).
-			{ getModel: () => live.model } as Parameters<ExtensionRunner["initialize"]>[1],
-		);
-
-		// The handler's send is not awaited by the command, so each step waits for what the send produced, bounded
-		// only so a broken send fails instead of hanging: the held message in the transcript, then the request.
-		const until = async (done: () => boolean, what: string): Promise<void> => {
-			for (let tries = 0; tries < 500 && !done(); tries++) await Bun.sleep(10);
-			if (!done()) throw new Error(`never happened: ${what}`);
-		};
-		const sentByHandler = () =>
-			live.messages.filter(
-				message =>
-					message.role === "user" &&
-					(typeof message.content === "string"
-						? message.content
-						: message.content.map(part => (part.type === "text" ? part.text : "")).join("")
-					).includes("from the command"),
-			).length;
-
-		// The session's own command (no origin): the handler's send reaches the session and is held.
-		await live.prompt("/relay");
-		await until(() => sentByHandler() === 1, "the handler's first send reaching the session");
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(gateway)]);
-		expect(live.cyberPolicyClosure.active).toBe(true);
-
-		// A person's typed command: the closure ends first, so the handler's send reaches the route.
-		await live.prompt("/relay", { origin: "outside" });
-		await until(() => requested.length === 2, "the handler's second send reaching the route");
-		expect(requested).toEqual([selector(gateway), selector(gateway)]);
-	});
-
-	it("a custom message relaying a person's turn ends the closure", async () => {
+	// One rule for every fallback: the failed model's cooldown ends by its time and by nothing else. No
+	// input ends the hold, whoever sends it: a person, the harness, an RPC client or the daemon's prompt.
+	it.each<[string, (live: AgentSession) => Promise<unknown>]>([
+		["a prompt from outside", live => live.prompt("Next request", OUTSIDE)],
+		["a steer from outside", live => live.steer("a client's steer", undefined, OUTSIDE).catch(() => {})],
+		["a follow-up from outside", live => live.followUp("a client's follow-up", undefined, OUTSIDE).catch(() => {})],
+		["a relayed user message", live => live.sendUserMessage("A person's reply", OUTSIDE)],
+		[
+			"a relayed custom message",
+			live =>
+				live.sendCustomMessage(
+					{ customType: "relay-message", content: "a person's turn", display: true },
+					{ triggerTurn: true, origin: "outside" },
+				),
+		],
+		["sendUserInput from outside", live => sendSessionUserInput(live, "A person's Send", OUTSIDE)],
+		["a compact from outside", live => live.compact(undefined, OUTSIDE).catch(() => {})],
+		[
+			"a typed submission",
+			live =>
+				submitInteractiveInput(
+					{
+						markPendingSubmissionStarted: () => true,
+						finishPendingSubmission: () => {},
+						showError: () => {},
+						checkShutdownRequested: async () => {},
+						skillCommands: new Map(),
+						renderOptimisticSkillMessage: () => {},
+						clearOptimisticSkillMessage: () => {},
+						optimisticSkillMessagePending: false,
+						restoreDroppedPrompt: () => {},
+					} as never,
+					live,
+					{ text: "Try this", cancelled: false, started: true, origin: "outside" },
+				),
+		],
+	])("%s does not end the hold before its cooldown", async (_label, send) => {
 		const { gateway } = models();
 		const { live, requested } = startSession({ primary: gateway, chains: {}, answer: () => CYBER_POLICY });
 		await live.prompt("Review this change");
 		await live.waitForIdle();
+		expect(live.cyberPolicyClosure.active).toBe(true);
 
-		await live.sendCustomMessage(
-			{ customType: "relay-message", content: "a person's comment", display: true },
-			{ triggerTurn: true, origin: "outside" },
-		);
+		await send(live);
 		await live.waitForIdle();
 
-		expect(requested).toEqual([selector(gateway), selector(gateway)]);
+		expect(live.cyberPolicyClosure.active).toBe(true);
+		expect(requested).toEqual([selector(gateway)]);
 	});
 
-	// A bridge relays a person's typed Send through `pi.sendUserInput` with `origin: "outside"`: the prompt
-	// it submits, a skill, and the prompt a built-in submits (`/force:<tool> <prompt>`) each end the closure.
-	// The extension's own `sendUserInput`, with no origin, keeps it.
-	it.each([
-		["a prompt", "A person's Send"],
-		["a skill", "/skill:reviewer focus on risks"],
-		["a built-in's prompt", "/force:noop A person's forced Send"],
-	] as const)("sendUserInput of %s ends the closure only when tagged as from outside", async (_name, text) => {
+	it("the hold ends when its cooldown has passed, and tells its listeners", async () => {
 		const { gateway } = models();
-		const skillPath = path.join(tempDir.path(), "SKILL.md");
-		fs.writeFileSync(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n");
-		const noop: AgentTool = {
-			name: "noop",
-			label: "No-op",
-			description: "Does nothing",
-			parameters: type({}),
-			execute: async () => ({ content: [{ type: "text", text: "done" }] }),
-		};
-		const { live, requested } = startSession({
+		const { live } = startSession({
 			primary: gateway,
 			chains: {},
-			answer: () => CYBER_POLICY,
-			tools: [noop],
-			skills: [
-				{
-					name: "reviewer",
-					description: "Review code",
-					filePath: skillPath,
-					baseDir: tempDir.path(),
-					source: "project",
-				},
-			],
-		});
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-		expect(live.cyberPolicyClosure.active).toBe(true);
-
-		// The extension's own input: no origin.
-		await sendSessionUserInput(live, text);
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(gateway)]);
-		expect(live.cyberPolicyClosure.active).toBe(true);
-
-		// A person's typed Send, relayed.
-		await sendSessionUserInput(live, text, { origin: "outside" });
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(gateway), selector(gateway)]);
-	});
-
-	// A built-in the text names runs with the relayed origin too: a person's `/compact` sent through a bridge
-	// ends the closure, as typing it does; the extension's own keeps it.
-	it("sendUserInput of a built-in ends the closure only when tagged as from outside", async () => {
-		const { gateway } = models();
-		const { live } = startSession({ primary: gateway, chains: {}, answer: () => CYBER_POLICY });
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-		expect(live.cyberPolicyClosure.active).toBe(true);
-
-		// The compaction itself may fail on this fixture: only who sent the command decides the closure.
-		await sendSessionUserInput(live, "/compact").catch(() => {});
-		expect(live.cyberPolicyClosure.active).toBe(true);
-		await sendSessionUserInput(live, "/compact", { origin: "outside" }).catch(() => {});
-		expect(live.cyberPolicyClosure.active).toBe(false);
-	});
-
-	// `/compact`, `/handoff` and `/tree` from a person (TUI) or an RPC client are input from outside; the
-	// compactions the session runs by itself (idle, overflow, extensions) are not.
-	it.each([
-		["compact", (live: AgentSession, origin?: "outside") => live.compact(undefined, { origin })],
-		["handoff", (live: AgentSession, origin?: "outside") => live.handoff(undefined, { origin })],
-		[
-			"navigateTree",
-			(live: AgentSession, origin?: "outside") =>
-				live.navigateTree(live.sessionManager.getLeafId() ?? "", { summarize: false, origin }),
-		],
-	] as const)("a person's %s ends the closure; the session's own keeps it", async (_name, run) => {
-		const { gateway } = models();
-		const { live } = startSession({ primary: gateway, chains: {}, answer: () => CYBER_POLICY });
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-		expect(live.cyberPolicyClosure.active).toBe(true);
-
-		// The maintenance itself may fail on this fixture (no history worth compacting, a held model):
-		// only who asked for it decides the closure.
-		await Promise.resolve(run(live)).catch(() => {});
-		expect(live.cyberPolicyClosure.active).toBe(true);
-		await Promise.resolve(run(live, "outside")).catch(() => {});
-		expect(live.cyberPolicyClosure.active).toBe(false);
-	});
-
-	it("a loop iteration keeps the closure; a typed submission ends it", async () => {
-		const { gateway } = models();
-		const { live, requested } = startSession({
-			primary: gateway,
-			chains: {},
+			settings: { "retry.cyberPolicyCooldownMs": 200 },
 			answer: () => CYBER_POLICY,
 		});
+		const changes: boolean[] = [];
+		live.cyberPolicyClosure.onChange(() => changes.push(live.cyberPolicyClosure.active));
 		await live.prompt("Review this change");
 		await live.waitForIdle();
-		const mode = {
-			markPendingSubmissionStarted: () => true,
-			finishPendingSubmission: () => {},
-			showError: () => {},
-			checkShutdownRequested: async () => {},
-			skillCommands: new Map(),
-			renderOptimisticSkillMessage: () => {},
-			clearOptimisticSkillMessage: () => {},
-			optimisticSkillMessagePending: false,
-			restoreDroppedPrompt: () => {},
-		} as never;
+		expect(changes).toEqual([true]);
 
-		// `/loop` resubmits its body as a submission without an origin.
-		await submitInteractiveInput(mode, live, { text: "Keep going", cancelled: false, started: true });
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(gateway)]);
-		expect(live.cyberPolicyClosure.active).toBe(true);
-
-		await submitInteractiveInput(mode, live, {
-			text: "Try this",
-			cancelled: false,
-			started: true,
-			origin: "outside",
-		});
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(gateway), selector(gateway)]);
-	});
-
-	it("an RPC client's steer or follow-up ends the closure; the session's own does not", async () => {
-		const { gateway } = models();
-		const { live } = startSession({ primary: gateway, chains: {}, answer: () => CYBER_POLICY });
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-		expect(live.cyberPolicyClosure.active).toBe(true);
-
-		await live.followUp("queued by the session", undefined, { synthetic: true });
-		expect(live.cyberPolicyClosure.active).toBe(true);
-		await live.steer("a client's steer", undefined, { origin: "outside" }).catch(() => {});
+		await holdEnded(live);
 		expect(live.cyberPolicyClosure.active).toBe(false);
+		expect(changes).toEqual([true, false]);
 	});
 
 	it("sends no side-channel turn over the conversation to a closed route", async () => {
-		const { gateway, gatewayAlias, sonnet } = models();
+		const { gateway, sonnet } = models();
 		const { live, requested } = startSession({
 			primary: gateway,
-			chains: { [selector(gateway)]: [selector(gatewayAlias)] },
+			chains: {},
 			answer: () => CYBER_POLICY,
 		});
 		await live.prompt("Review this change");
@@ -1028,5 +928,427 @@ describe("AgentSession after a cyber_policy refusal", () => {
 
 		expect(requested).toEqual([selector(gateway)]);
 		expect(record).not.toHaveBeenCalled();
+	});
+
+	// One rule for every fallback: the turn goes on in the same session on the next model of the chain.
+	// A model in cooldown is passed over for the next one; when every one left is in cooldown, the turn
+	// waits for the soonest to end, however long; a model whose window cannot hold the context is
+	// compacted for. Each row's chain is LINUX's: an OpenAI model, then Claude.
+	describe("the walk to the next model of the chain", () => {
+		const COMPACTING = { "compaction.enabled": true, "compaction.methodOrder": ["soft"] };
+		const REFUSED_MARKER = "REFUSED-REPLY-MARKER";
+
+		function smallClaude(): Model {
+			const model = modelRegistry.find(SMALL_CLAUDE.provider, SMALL_CLAUDE.id);
+			if (!model) throw new Error("Expected the small Claude route from models.yml");
+			expect(model.identity.class).toBe("anthropic");
+			return model;
+		}
+
+		/** Every request after the first (the refused one) went to a route the hold leaves open. */
+		function expectNoOpenAIAfterTheRefusal(requests: Request[]): void {
+			expect(
+				requests.slice(1).filter(request => request.family === "openai" || request.family === "unknown"),
+			).toEqual([]);
+		}
+
+		function retryWaits(live: AgentSession): number[] {
+			const waits: number[] = [];
+			live.subscribe(event => {
+				if (event.type === "auto_retry_start" && event.delayMs > 0) waits.push(event.delayMs);
+			});
+			return waits;
+		}
+
+		/**
+		 * The compaction's summaries, which call the provider directly: each records the model it ran on.
+		 * `fail` fails each one as a too-long prompt does, which no retry or other model cures.
+		 */
+		function stubSummaries(fail = false): Model[] {
+			const summarizers: Model[] = [];
+			vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
+				summarizers.push(model);
+				if (fail) throw new Error("400 invalid_request_error: prompt is too long");
+				return {
+					summary: `SUMMARY by ${model.provider}`,
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+				};
+			});
+			return summarizers;
+		}
+
+		/** The summaries ran on a model the hold leaves open: none on OpenAI. */
+		function expectSummariesOffOpenAI(summarizers: Model[]): void {
+			expect(summarizers.length).toBeGreaterThan(0);
+			expect(summarizers.filter(model => model.identity.class !== "anthropic")).toEqual([]);
+		}
+
+		it("an empty refusal in a session OpenAI compacted remotely compacts for Claude and goes on there", async () => {
+			const { openai } = models();
+			const claude = smallClaude();
+			const summarizers = stubSummaries();
+			const { live, requests, fallbacks } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(claude)] },
+				settings: COMPACTING,
+				seed: manager => seedRemoteCompaction(manager, openai),
+				answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+			});
+
+			await live.prompt("Go on with the proof");
+			await live.waitForIdle();
+
+			expect(requests[0]?.route).toBe(selector(openai));
+			expectNoOpenAIAfterTheRefusal(requests);
+			expect(fallbacks).toEqual([selector(claude)]);
+			const turn = requests.at(-1);
+			expect(turn?.route).toBe(selector(claude));
+			const sent = requestText(turn!.context);
+			expect(sent).toContain("Go on with the proof");
+			expect(sent).not.toContain(NATIVE_STATE);
+			expect(sent).not.toContain(PLACEHOLDER);
+			expect(countFacts(sent)).toBeLessThan(REMOTE_TURNS / 2);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+			const compaction = live.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+			expect(compaction?.type === "compaction" && compaction.method).toBe("soft");
+			expect(compaction?.type === "compaction" && compaction.preserveData?.openaiRemoteCompaction).toBeFalsy();
+			expectSummariesOffOpenAI(summarizers);
+		});
+
+		it("a held call after a subagent's refusal compacts for Claude and goes on there", async () => {
+			const { openai, codex } = models();
+			const claude = smallClaude();
+			const summarizers = stubSummaries();
+			let child: { requested: string[] } | undefined;
+			const delegate: AgentTool = {
+				name: "delegate",
+				label: "Delegate",
+				description: "Runs a subagent",
+				parameters: type({}),
+				execute: async () => {
+					const subagent = startSession({
+						primary: codex,
+						chains: {},
+						answer: () => CYBER_POLICY,
+						cyberPolicyClosure: parent.live.cyberPolicyClosure,
+						keepOthers: true,
+					});
+					child = subagent;
+					await subagent.live.prompt("The delegated work");
+					await subagent.live.waitForIdle();
+					return { content: [{ type: "text", text: "the subagent stopped" }] };
+				},
+			};
+			const parent = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(claude)] },
+				settings: COMPACTING,
+				tools: [delegate],
+				seed: manager => seedRemoteCompaction(manager, openai),
+				answer: (model, attempt) =>
+					model.identity.class === "openai"
+						? attempt === 1
+							? { content: [{ type: "toolCall", name: "delegate", arguments: {} }] }
+							: { content: ["answered by GPT"] }
+						: { content: ["answered by Claude"] },
+			});
+
+			await parent.live.prompt("Review this change", OUTSIDE);
+			await parent.live.waitForIdle();
+
+			expect(child?.requested).toEqual([selector(codex)]);
+			expect(parent.requested[0]).toBe(selector(openai));
+			expectNoOpenAIAfterTheRefusal(parent.requests);
+			expect(parent.requested.at(-1)).toBe(selector(claude));
+			expect(lastAssistant(parent.live).stopReason).toBe("stop");
+			expectSummariesOffOpenAI(summarizers);
+		});
+
+		it("a compaction that cannot bring the context under Claude's window leaves the session on GPT and ends the turn on the refusal", async () => {
+			const { openai } = models();
+			const claude = smallClaude();
+			stubSummaries(true);
+			const { live, requests, fallbacks } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(claude)] },
+				settings: COMPACTING,
+				seed: manager => seedRemoteCompaction(manager, openai),
+				// Every summary call fails: no method can make the context fit.
+				answer: model =>
+					model.identity.class === "openai"
+						? CYBER_POLICY
+						: { stopReason: "error", errorMessage: "400 invalid_request_error: prompt is too long" },
+			});
+
+			await live.prompt("Go on with the proof");
+			await live.waitForIdle();
+
+			expectNoOpenAIAfterTheRefusal(requests);
+			expect(fallbacks).toEqual([]);
+			expect(live.model?.provider).toBe(openai.provider);
+			expect(lastAssistant(live).errorMessage).toContain("cyber_policy");
+			expect(live.isRetrying).toBe(false);
+		});
+
+		it("with compaction off, the fit still compacts for Claude and goes on there", async () => {
+			const { openai } = models();
+			const claude = smallClaude();
+			const summarizers = stubSummaries();
+			const { live, requests, fallbacks } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(claude)] },
+				settings: { "compaction.enabled": false, "compaction.methodOrder": ["soft"] },
+				seed: manager => seedRemoteCompaction(manager, openai),
+				answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+			});
+
+			await live.prompt("Go on with the proof");
+			await live.waitForIdle();
+
+			expectNoOpenAIAfterTheRefusal(requests);
+			expect(fallbacks).toEqual([selector(claude)]);
+			expect(countFacts(requestText(requests.at(-1)!.context))).toBeLessThan(REMOTE_TURNS / 2);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+			expectSummariesOffOpenAI(summarizers);
+		});
+
+		it("a refusal while Claude is in cooldown waits for the cooldown to end and then goes on on Claude", async () => {
+			const { openai, sonnet } = models();
+			const { live, requests, fallbacks } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(sonnet)] },
+				answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+			});
+			const waits = retryWaits(live);
+			// Another failure (a subagent's timed-out Claude call) put Claude in cooldown: shortened here.
+			const cooldownEnd = Date.now() + 300;
+			modelRegistry.suppressSelector(selector(sonnet), cooldownEnd);
+
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+
+			expect(requests.map(request => request.route)).toEqual([selector(openai), selector(sonnet)]);
+			expect(requests[1]!.at).toBeGreaterThanOrEqual(cooldownEnd - 5);
+			expect(waits.some(delay => delay <= 300)).toBe(true);
+			expect(fallbacks).toEqual([selector(sonnet)]);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+		});
+
+		it("a model in cooldown is passed over for the next model of the chain, with no wait", async () => {
+			const { openai, sonnet, opus } = models();
+			const { live, requests, fallbacks } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(sonnet), selector(opus)] },
+				answer: model =>
+					model.identity.class === "openai" ? CYBER_POLICY : { content: [`answered by ${model.id}`] },
+			});
+			const waits = retryWaits(live);
+			modelRegistry.suppressSelector(selector(sonnet), Date.now() + 6 * 60 * 60 * 1000);
+
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+
+			expect(requests.map(request => request.route)).toEqual([selector(openai), selector(opus)]);
+			expect(waits).toEqual([]);
+			expect(fallbacks).toEqual([selector(opus)]);
+		});
+
+		it("waits for a cooldown that ends after retry.maxDelayMs too: no cap ends the turn", async () => {
+			const { openai, sonnet } = models();
+			const { live, requests } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(sonnet)] },
+				settings: { "retry.maxDelayMs": 50 },
+				answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+			});
+			const cooldownEnd = Date.now() + 300;
+			modelRegistry.suppressSelector(selector(sonnet), cooldownEnd);
+
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+
+			expect(requests.map(request => request.route)).toEqual([selector(openai), selector(sonnet)]);
+			expect(requests[1]!.at).toBeGreaterThanOrEqual(cooldownEnd - 5);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+		});
+
+		it("a 503 whose only fallback is in cooldown waits for it too", async () => {
+			const { gateway, sonnet } = models();
+			const { live, requests } = startSession({
+				primary: gateway,
+				chains: { [selector(gateway)]: [selector(sonnet)] },
+				maxRetries: 0,
+				answer: model => (model.provider === gateway.provider ? OVERLOADED : { content: ["answered by Claude"] }),
+			});
+			const cooldownEnd = Date.now() + 300;
+			modelRegistry.suppressSelector(selector(sonnet), cooldownEnd);
+
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+
+			expect(requests.map(request => request.route)).toEqual([selector(gateway), selector(sonnet)]);
+			expect(requests[1]!.at).toBeGreaterThanOrEqual(cooldownEnd - 5);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+		});
+
+		it("an abort during the wait ends the turn and sends nothing", async () => {
+			const { openai, sonnet } = models();
+			const { live, requests } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(sonnet)] },
+				answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+			});
+			live.subscribe(event => {
+				if (event.type === "auto_retry_start" && event.delayMs > 0) live.abortRetry();
+			});
+			const cooldownEnd = Date.now() + 500;
+			modelRegistry.suppressSelector(selector(sonnet), cooldownEnd);
+
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+			// Real time: nothing is sent once the cooldown has ended either.
+			await Bun.sleep(Math.max(0, cooldownEnd - Date.now()) + 50);
+
+			expect(requests.map(request => request.route)).toEqual([selector(openai)]);
+			expect(live.isRetrying).toBe(false);
+		});
+
+		it("a candidate that is in cooldown and does not fit is waited for and then compacted for", async () => {
+			const { openai } = models();
+			const claude = smallClaude();
+			const summarizers = stubSummaries();
+			const { live, requests, fallbacks } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(claude)] },
+				settings: COMPACTING,
+				seed: manager => seedRemoteCompaction(manager, openai),
+				answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+			});
+			const cooldownEnd = Date.now() + 300;
+			modelRegistry.suppressSelector(selector(claude), cooldownEnd);
+
+			await live.prompt("Go on with the proof");
+			await live.waitForIdle();
+
+			expectNoOpenAIAfterTheRefusal(requests);
+			expect(requests[1]!.at).toBeGreaterThanOrEqual(cooldownEnd - 5);
+			expect(fallbacks).toEqual([selector(claude)]);
+			expectSummariesOffOpenAI(summarizers);
+			expect(countFacts(requestText(requests.at(-1)!.context))).toBeLessThan(REMOTE_TURNS / 2);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+		});
+
+		it.each([
+			["streams a tool call", [{ type: "toolCall", name: "probe", arguments: { marker: REFUSED_MARKER } }]],
+			["shows text", [`${REFUSED_MARKER} partial answer`]],
+		] as const)(
+			"a refused reply that %s goes on on Claude with the reply dropped, also after a resume",
+			async (_label, content) => {
+				const { openai, sonnet } = models();
+				const executed: string[] = [];
+				const probe: AgentTool = {
+					name: "probe",
+					label: "Probe",
+					description: "Records a call",
+					parameters: type({ "marker?": "string" }),
+					execute: async id => {
+						executed.push(id);
+						return { content: [{ type: "text", text: "probed" }] };
+					},
+				};
+				const dir = TempDir.createSync("@pi-cyber-policy-resume-");
+				try {
+					const sessionManager = SessionManager.create(dir.path(), dir.path());
+					const { live, requests, fallbacks } = startSession({
+						primary: openai,
+						chains: { [selector(openai)]: [selector(sonnet)] },
+						tools: [probe],
+						sessionManager,
+						answer: model =>
+							model.identity.class === "openai"
+								? { content: [...content], stopReason: "error", errorMessage: CYBER_POLICY.errorMessage }
+								: { content: ["answered by Claude"] },
+					});
+
+					await live.prompt("Review this change");
+					await live.waitForIdle();
+
+					expect(requests.map(request => request.route)).toEqual([selector(openai), selector(sonnet)]);
+					expect(fallbacks).toEqual([selector(sonnet)]);
+					expect(executed).toEqual([]);
+					const sent = requestText(requests[1]!.context);
+					expect(sent).not.toContain(REFUSED_MARKER);
+					expect(sent).not.toContain("before the tool could run");
+					expect(lastAssistant(live).stopReason).toBe("stop");
+
+					await sessionManager.flush();
+					const file = sessionManager.getSessionFile();
+					if (!file) throw new Error("Expected a session file");
+					const resumed = JSON.stringify((await SessionManager.open(file)).buildSessionContext().messages);
+					expect(resumed).not.toContain(REFUSED_MARKER);
+					expect(resumed).not.toContain("before the tool could run");
+					expect(resumed).toContain("answered by Claude");
+				} finally {
+					dir.removeSync();
+				}
+			},
+		);
+
+		it("an extension reads the hold: true for GPT until its cooldown ends, false for Claude throughout", async () => {
+			const { openai, sonnet } = models();
+			const seen: { gpt: boolean; claude: boolean }[] = [];
+			const sessionManager = SessionManager.inMemory();
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.registerCommand("probe", {
+						handler: async (_args, ctx) => {
+							seen.push({
+								gpt: ctx.models.heldByCyberPolicy(openai),
+								claude: ctx.models.heldByCyberPolicy(sonnet),
+							});
+						},
+					});
+				},
+				process.cwd(),
+				new EventBus(),
+				runtime,
+				"hold-probe",
+			);
+			const extensionRunner = new ExtensionRunner(
+				[extension],
+				runtime,
+				process.cwd(),
+				sessionManager,
+				modelRegistry,
+			);
+			const { live } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(sonnet)] },
+				settings: { "retry.cyberPolicyCooldownMs": 1_000 },
+				answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+				sessionManager,
+				extensionRunner,
+			});
+			extensionRunner.initialize(
+				{} as Parameters<ExtensionRunner["initialize"]>[0],
+				{ getModel: () => live.model } as Parameters<ExtensionRunner["initialize"]>[1],
+			);
+
+			await live.prompt("/probe");
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+			// Input from outside does not end the hold.
+			await live.prompt("/probe", OUTSIDE);
+			await holdEnded(live);
+			await live.prompt("/probe");
+
+			expect(seen).toEqual([
+				{ gpt: false, claude: false },
+				{ gpt: true, claude: false },
+				{ gpt: false, claude: false },
+			]);
+		});
 	});
 });

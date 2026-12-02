@@ -8,6 +8,7 @@ import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { CyberPolicyClosure, type CyberPolicyClosureApi } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	type RecoveryCompactionResult,
@@ -57,6 +58,8 @@ function createHost(
 		lastModelChangeRole?: string;
 		modelRoles?: Record<string, string>;
 		shakeSucceeds?: boolean;
+		/** The session tree's cyber_policy closure. */
+		cyberPolicyClosure?: CyberPolicyClosureApi;
 	} = {},
 ): TurnRecoveryHost {
 	const settings = Settings.isolated({
@@ -70,6 +73,7 @@ function createHost(
 		}
 	}
 	const agentState = { messages: options.messages ?? [] };
+	const closure = options.cyberPolicyClosure;
 	return {
 		agent: {
 			state: agentState,
@@ -88,6 +92,7 @@ function createHost(
 		modelRegistry,
 		configWarnings: [],
 		model: () => model,
+		cyberPolicyClosure: closure && (() => closure),
 		contextFitsModel: () => true,
 		getContextUsage: () => undefined,
 		textOutputCommitted: () => options.textOutputCommitted !== false,
@@ -693,6 +698,74 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		);
 		expect(recovery.isRetryableError(message)).toBe(false);
 		expect(recovery.isHardErrorFallbackEligible(message)).toBe(false);
+	});
+
+	// A cyber_policy refusal ends the reply before any tool call in it runs, so the hard-error walk takes
+	// it and drops the reply; every other hard error keeps the replay veto, the hold standing or not.
+	describe("a cyber_policy refusal while the hold closes the model", () => {
+		const CYBER = "cyber_policy: This content was flagged for possible cybersecurity risk.";
+		const gpt = getBundledModel("openai", "gpt-5.5");
+		if (!gpt) throw new Error("Expected bundled model gpt-5.5");
+		const fallbackChains = { [`${gpt.provider}/${gpt.id}`]: [`${model.provider}/${model.id}`] };
+		const toolCall = { type: "toolCall", id: "call-1", name: "bash", arguments: { command: "ls" } } as const;
+		function held(): CyberPolicyClosure {
+			const closure = new CyberPolicyClosure(() => 60_000);
+			closure.record();
+			return closure;
+		}
+		function failed(content: AssistantMessage["content"], errorMessage: string): AssistantMessage {
+			const message = { ...makeMessage(content, gpt), errorMessage };
+			message.errorId = AIError.classifyMessage(message);
+			return message;
+		}
+
+		it("is eligible for the hard-error walk with an emitted tool call", () => {
+			const recovery = new TurnRecovery(
+				createHost(gpt, modelRegistry, { fallbackChains, cyberPolicyClosure: held() }),
+			);
+			expect(recovery.isHardErrorFallbackEligible(failed([toolCall], CYBER))).toBe(true);
+		});
+
+		it("is eligible with committed text", () => {
+			const recovery = new TurnRecovery(
+				createHost(gpt, modelRegistry, { fallbackChains, cyberPolicyClosure: held() }),
+			);
+			expect(recovery.isHardErrorFallbackEligible(failed([{ type: "text", text: "Already shown" }], CYBER))).toBe(
+				true,
+			);
+		});
+
+		it("keeps the veto when no hold closes the model", () => {
+			const recovery = new TurnRecovery(
+				createHost(gpt, modelRegistry, {
+					fallbackChains,
+					cyberPolicyClosure: new CyberPolicyClosure(() => 60_000),
+				}),
+			);
+			expect(recovery.isHardErrorFallbackEligible(failed([toolCall], CYBER))).toBe(false);
+		});
+
+		it.each([
+			["a 500 server error", "500 Internal Server Error"],
+			["a 503 overload", "503 Service Unavailable: the server is overloaded"],
+			["a 429 with retry-after", "429 Too Many Requests: rate limit exceeded, retry-after-ms=1"],
+			["a usage limit", "You have hit your usage limit. Try again in 5 hours."],
+			["an auth failure", "401 Unauthorized: invalid api key"],
+		])("keeps the veto for %s with an emitted tool call while the hold stands", (_label, errorMessage) => {
+			const recovery = new TurnRecovery(
+				createHost(gpt, modelRegistry, { fallbackChains, cyberPolicyClosure: held() }),
+			);
+			expect(recovery.isHardErrorFallbackEligible(failed([toolCall], errorMessage))).toBe(false);
+		});
+
+		it("keeps the veto for a cyber_policy text from a model the hold leaves open", () => {
+			const claudeChains = { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] };
+			const recovery = new TurnRecovery(
+				createHost(model, modelRegistry, { fallbackChains: claudeChains, cyberPolicyClosure: held() }),
+			);
+			const message = { ...makeMessage([toolCall], model), errorMessage: CYBER };
+			expect(recovery.isHardErrorFallbackEligible(message)).toBe(false);
+		});
 	});
 
 	it("keeps side-effecting output replay-unsafe while text is uncommitted", () => {

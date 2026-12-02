@@ -11,8 +11,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 
 // A call the hold held ends with an error that names `cyber_policy` (so nothing retries it). Recording it
-// as a refusal would start the hold again after a person's input ended it, with no new refusal; only
-// OpenAI's own refusal is recorded. Synthetic errors only.
+// as a refusal would start the hold again after its cooldown ended, with no new refusal; only OpenAI's own
+// refusal is recorded. Synthetic errors only.
 describe("isRecordableCyberPolicyRefusal", () => {
 	const model = createMockModel({ provider: "model-gateway", id: "openai/gpt-6.1-sol", handler: { content: [] } });
 
@@ -37,6 +37,48 @@ describe("isRecordableCyberPolicyRefusal", () => {
 	});
 });
 
+// One rule for every fallback: the hold is a cooldown of fixed length that only its clock ends.
+describe("CyberPolicyClosure", () => {
+	it("holds OpenAI and unclassified routes for its cooldown, and ends by its clock alone", () => {
+		let now = 1_000;
+		const closure = new CyberPolicyClosure(
+			() => 60_000,
+			() => now,
+		);
+		const gpt = createMockModel({ provider: "openai", id: "gpt-5.5", handler: { content: [] } });
+		const claude = createMockModel({ provider: "anthropic", id: "claude-opus-5", handler: { content: [] } });
+		expect(closure.active).toBe(false);
+
+		closure.record();
+		expect(closure.isClosed(gpt.model)).toBe(true);
+		expect(closure.isClosed(claude.model)).toBe(false);
+		// A second refusal while it holds does not lengthen it.
+		now = 30_000;
+		closure.record();
+		now = 60_999;
+		expect(closure.active).toBe(true);
+		now = 61_000;
+		expect(closure.active).toBe(false);
+		expect(closure.isClosed(gpt.model)).toBe(false);
+	});
+
+	it("reads the cooldown's length at each refusal", () => {
+		let now = 0;
+		let cooldownMs = 1_000;
+		const closure = new CyberPolicyClosure(
+			() => cooldownMs,
+			() => now,
+		);
+		closure.record();
+		now = 1_000;
+		expect(closure.active).toBe(false);
+		cooldownMs = 5_000;
+		closure.record();
+		now = 5_999;
+		expect(closure.active).toBe(true);
+	});
+});
+
 // The guard records each call's final outcome. A call held at its send (the hold began while it waited for its
 // key) ends with the hold's own error: the guard reports it to the closure, which must not record it.
 describe("installCyberPolicyGuard", () => {
@@ -45,7 +87,7 @@ describe("installCyberPolicyGuard", () => {
 	afterAll(() => unregisterCustomApis(MOCK_API_SOURCE));
 
 	it("does not record the error of a call it held at its send", async () => {
-		const closure = new CyberPolicyClosure();
+		const closure = new CyberPolicyClosure(() => 60_000);
 		const removeGuard = installCyberPolicyGuard(closure);
 		const record = vi.spyOn(closure, "record");
 		try {
@@ -92,13 +134,15 @@ describe("which session trees a refusal holds", () => {
 			'const { model } = createMockModel({ provider: "openai", id: "gpt-5.5", handler: { content: [] } });',
 			// OpenAI's refusal, as a direct provider call (a web search, remote compaction) meets it.
 			'const refused = () => Promise.reject({ code: "cyber_policy" });',
-			"const mine = new CyberPolicyClosure();",
-			"const other = new CyberPolicyClosure();",
+			// A clock of the test's own: each hold ends when the clock passes its cooldown, and only then.
+			"let now = 0;",
+			"const mine = new CyberPolicyClosure(() => 1_000, () => now);",
+			"const other = new CyberPolicyClosure(() => 1_000, () => now);",
 			"installCyberPolicyGuard(mine);",
 			"installCyberPolicyGuard(other);",
 			"await runInModelCallScope(mine, () => guardModelRequest(model, refused)).catch(() => {});",
 			"const inside = { mine: mine.active, other: other.active };",
-			"mine.end();",
+			"now = 2_000;",
 			"await guardModelRequest(model, refused).catch(() => {});",
 			"const outside = { mine: mine.active, other: other.active };",
 			'const next = await guardModelRequest(model, async () => "sent").catch(error =>',
