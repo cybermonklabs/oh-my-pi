@@ -1887,6 +1887,7 @@ export class ExtensionRunner {
 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel, {
 				heldByCyberPolicy: model => this.#modelHolds.heldByCyberPolicy(model),
 				cooldownUntil: model => this.#modelHolds.cooldownUntil(model),
+				recordFallback: (from, options) => this.#modelHolds.recordFallback(from, options),
 			}),
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
