@@ -89,6 +89,10 @@
 - A cyber_policy walk that drops the refused reply keeps every other message written after it, such as one an extension sent while the walk waited for a cooldown, in the live context and on the stored branch
 - With `retry.usageAwareFallback` on, a walk that reaches a spent fallback with no route from it goes on to the next candidate of its own chains, so a later candidate that does not fit is still compacted for and one in cooldown is still waited for, instead of ending the turn
 - A `cyber_policy` hold longer than about 24.8 days (the longest one timer waits) tells a turn or an advisor waiting on it that it ended when it ends, not before
+- An extension that moves the session off a model after a host fallback, and records it with `ctx.models.recordFallback`, keeps the return to the session's own primary (not the fallback it left), never leaves the fallback saved as the session's default model, records a return between two upstream routes of one model, and never shortens a cooldown the model already has
+- The return to the primary at a turn's start reads the primary's key under the turn's abort signal, and leaves a model chosen while that read was pending
+- A Fireworks Fast failure while the Standard route is cooling waits for Standard's cooldown, as every all-cooling turn does, and goes on there
+- A switch that is tried and rolled back restores a message written before it once, even when the switch rebuilt the context's messages
 - A `/tan` clone revived from disk keeps the spawn policy it ran with before parking, so its first request retains the spawn guidance in `eval`'s description. Older records without a spawn policy still deny spawning.
 - When a resumed session rebuilds its prompt after the cache entry expires, its first request still tells the model about unmounted devices announced in the conversation, even if the rebuild removes other devices from the prompt itself.
 - Sessions send prompt and tool updates only to append-only models. Per-turn pruning and the idle flush leave those models' tool results unchanged.

@@ -784,6 +784,13 @@ export class TurnRecovery {
 	#retryPromise: Promise<void> | undefined;
 	#retryResolve: (() => void) | undefined;
 	#activeRetryFallback: ActiveRetryFallbackState | undefined;
+	/**
+	 * The fallback record an explicit model change last cleared (`clearActiveRetryFallback` with
+	 * `keepForRecord`), with the key (`formatModelStringWithRouting`) of the model it was serving then.
+	 * An extension that moves the session off that model and records the fallback
+	 * (`recordFallback`) gets it back, so its return still goes to the session's own primary.
+	 */
+	#clearedRetryFallback: { state: ActiveRetryFallbackState; servedKey: string } | undefined;
 	#activeFallbackCreditRedemption?: {
 		targetSelector: string;
 		handle: AnthropicFallbackCreditHandle;
@@ -1312,7 +1319,7 @@ export class TurnRecovery {
 	 * check against the new (possibly smaller) window before issuing the next request.
 	 */
 	async maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
-		if (await this.#maybeRestoreRetryFallbackPrimary()) return true;
+		if (await this.#maybeRestoreRetryFallbackPrimary(signal)) return true;
 		return this.#leaveCoolingModel(signal);
 	}
 
@@ -1377,7 +1384,7 @@ export class TurnRecovery {
 			const delayMs = endsAt - Date.now();
 			await sleepLong(delayMs > 0 ? delayMs : EXPIRED_COOLDOWN_RECHECK_MS, waitSignal).catch(() => {});
 			if (waitSignal.aborted) return false;
-			if (await this.#maybeRestoreRetryFallbackPrimary()) return true;
+			if (await this.#maybeRestoreRetryFallbackPrimary(waitSignal)) return true;
 		}
 	}
 
@@ -2722,9 +2729,16 @@ export class TurnRecovery {
 	/**
 	 * Clears fallback ownership after an explicit model change or a restore. A runtime move no turn
 	 * served yet goes with it: the model that serves next was not chosen by that fallback (`/model`,
-	 * a prewalk), and a restore notes its own move after clearing.
+	 * a prewalk), and a restore notes its own move after clearing. With `keepForRecord` (an explicit
+	 * model change) the record is kept aside, in case an extension made the change and records it as
+	 * a fallback (`recordFallback`).
 	 */
-	clearActiveRetryFallback(): void {
+	clearActiveRetryFallback(options?: { keepForRecord?: boolean }): void {
+		const served = this.#host.model();
+		this.#clearedRetryFallback =
+			options?.keepForRecord && this.#activeRetryFallback && served
+				? { state: this.#activeRetryFallback, servedKey: formatModelStringWithRouting(served) }
+				: undefined;
 		this.#activeRetryFallback = undefined;
 		this.#fallbackRoutedFor = undefined;
 		this.#servingChange = undefined;
@@ -2842,28 +2856,47 @@ export class TurnRecovery {
 	/**
 	 * Records a fallback an extension made: it moved the session off `from` (`pi.setModel`) because
 	 * `from` failed. As after every fallback, `from` takes its cooldown: until `untilMs`, else the
-	 * backoff `reason` (the error text) reads as. When the session is on another model now and no
-	 * fallback holds it already (whose primary stays), `from` is also the model the session returns
-	 * to at the first turn after that cooldown ends. With `from` the model in use, only the cooldown
-	 * is recorded: the turn-start step then leaves it, and that switch records the return.
-	 * `ctx.models.recordFallback` calls it.
+	 * backoff `reason` (the error text) reads as, and never shorter than a cooldown it already has.
+	 * When the session is on another model or route now, the return goes to the session's own
+	 * primary: the one a fallback that held the session before the extension's switch returns to,
+	 * else `from`. The session's stored default stays that primary, so a resume starts there, not on
+	 * the fallback. With `from` the model in use, only the cooldown is recorded: the turn-start step
+	 * then leaves it, and that switch records the return. `ctx.models.recordFallback` calls it.
 	 */
 	recordFallback(from: Model, options?: { untilMs?: number; reason?: string }): void {
-		this.#host.modelRegistry.suppressSelector(
-			formatModelStringWithRouting(from),
-			options?.untilMs ?? this.#fallbackCooldownUntil(undefined, options?.reason ?? ""),
-		);
+		const fromKey = formatModelStringWithRouting(from);
+		const registry = this.#host.modelRegistry;
+		const untilMs = options?.untilMs ?? this.#fallbackCooldownUntil(undefined, options?.reason ?? "");
+		registry.suppressSelector(fromKey, Math.max(untilMs, registry.selectorSuppressedUntil(fromKey) ?? 0));
+		const cleared = this.#clearedRetryFallback;
+		this.#clearedRetryFallback = undefined;
 		const current = this.#host.model();
-		if (!current || modelsAreEqual(current, from) || this.#activeRetryFallback) return;
-		const originalSelector = formatRetryFallbackSelector(from, this.#host.thinkingLevel());
-		const thinkingLevel = this.#host.configuredThinkingLevel();
-		this.#activeRetryFallback = {
-			role: this.resolveRetryFallbackRole(originalSelector, from) ?? "extension",
-			originalSelector,
-			originalThinkingLevel: thinkingLevel,
-			lastAppliedFallbackThinkingLevel: thinkingLevel,
-		};
-		this.#markFallbackRouted();
+		if (!current || formatModelStringWithRouting(current) === fromKey) return;
+		if (!this.#activeRetryFallback) {
+			if (cleared?.servedKey === fromKey) {
+				this.#activeRetryFallback = cleared.state;
+			} else {
+				const originalSelector = formatRetryFallbackSelector(from, this.#host.thinkingLevel());
+				const thinkingLevel = this.#host.configuredThinkingLevel();
+				this.#activeRetryFallback = {
+					role: this.resolveRetryFallbackRole(originalSelector, from) ?? "extension",
+					originalSelector,
+					originalThinkingLevel: thinkingLevel,
+					lastAppliedFallbackThinkingLevel: thinkingLevel,
+				};
+			}
+			this.#markFallbackRouted();
+		}
+		// The extension's switch stored its target as the session's default model; a fallback never is one.
+		const primary = parseRetryFallbackSelector(this.#activeRetryFallback.originalSelector, registry);
+		if (primary) {
+			this.#host.sessionManager.appendModelChange(`${primary.provider}/${primary.id}`, "default");
+			this.#host.sessionManager.appendModelChange(
+				formatModelStringWithRouting(current),
+				EPHEMERAL_MODEL_CHANGE_ROLE,
+				true,
+			);
+		}
 	}
 
 	/**
@@ -2970,7 +3003,11 @@ export class TurnRecovery {
 			if (keptEntries.length > 0) this.#host.sessionManager.appendEntryCopies(keptEntries);
 		}
 		const leafAfterDrop = this.#host.sessionManager.getLeafId();
-		const keptSet = new Set<AgentMessage>(kept);
+		// A model switch may rebuild the live messages as new objects, so a message is known by what it
+		// is (role, time, custom type), not by the object.
+		const messageKey = (candidate: AgentMessage): string =>
+			`${candidate.role}\n${"timestamp" in candidate ? candidate.timestamp : ""}\n${"customType" in candidate ? candidate.customType : ""}`;
+		const keptKeys = new Set(kept.map(messageKey));
 		return () => {
 			// What was written since the drop (a message an extension sent while the switch was tried),
 			// and not what the try itself wrote (a compaction's summary), goes after the restored reply.
@@ -2981,7 +3018,9 @@ export class TurnRecovery {
 				.filter(entry => entry.type === "message" || entry.type === "custom_message");
 			const appendedSince = this.#host.agent.state.messages.filter(
 				candidate =>
-					!keptSet.has(candidate) && candidate.role !== "compactionSummary" && candidate.role !== "branchSummary",
+					!keptKeys.has(messageKey(candidate)) &&
+					candidate.role !== "compactionSummary" &&
+					candidate.role !== "branchSummary",
 			);
 			this.#host.withBashBranchTransition(() => {
 				if (leafBefore === null) this.#host.sessionManager.resetLeaf();
@@ -4067,33 +4106,40 @@ export class TurnRecovery {
 	 * Switch the active model from a Fireworks Fast (`-fast`) variant to its base
 	 * (Standard) id — the auto fallback that makes Fast a safe default. As after
 	 * every fallback, the Fast variant takes its cooldown, and the next turn after
-	 * it ends returns there. Returns false when the current model is not a fast
-	 * variant, the base id is missing, or it has no key.
+	 * it ends returns there. A Standard route the saga already left is passed over;
+	 * one in its cooldown is waited for, since Fast has just failed too and every
+	 * model of the pair is cooling. Returns false when the current model is not a
+	 * fast variant, the base id is missing, or it has no key; "cancelled" when an
+	 * abort or a newer prompt ended the wait, which closed the saga.
 	 */
-	async #tryFireworksFastFallback(currentSelector: string, errorMessage: string): Promise<boolean> {
+	async #tryFireworksFastFallback(
+		currentSelector: string,
+		failedMessage: AssistantMessage,
+	): Promise<boolean | "cancelled"> {
 		const model = this.#activeFireworksFastModel();
 		if (!model) return false;
 		const baseModel = this.#host.modelRegistry.find("fireworks", toFireworksBaseModelId(model.id));
 		if (!baseModel) return false;
-		// As every fallback does, the degrade passes over a Standard route in its cooldown or one the saga left.
-		if (
-			this.#host.modelRegistry.isSelectorSuppressed(formatModelStringWithRouting(baseModel)) ||
-			this.#leftInSaga(baseModel)
-		) {
-			return false;
-		}
-		const apiKey = await this.#host.modelRegistry.getApiKey(baseModel, this.#host.sessionId());
-		if (!apiKey) return false;
 		const baseSelector = formatModelStringWithRouting(baseModel);
-		const previousEditMode = this.#host.resolveActiveEditMode();
-		// A capability degrade is fallback routing too, even though it arms no
-		// chain: the base model must not be reported as the configured primary.
-		this.#markFallbackRouted();
-		// The chain walk before this degrade already gave the Fast variant its cooldown when it ran.
+		if (this.#leftInSaga(baseModel)) return false;
+		const errorMessage = failedMessage.errorMessage || "Unknown error";
+		// The Fast variant takes its cooldown before any wait, so the soonest end the wait reads is Standard's.
 		if (!this.#host.modelRegistry.isSelectorSuppressed(currentSelector)) {
 			this.noteRetryFallbackCooldown(currentSelector, undefined, errorMessage);
 		}
 		this.#failedModels.add(formatModelStringWithRouting(model));
+		const baseCooldownEnd = this.#host.modelRegistry.selectorSuppressedUntil(baseSelector);
+		if (baseCooldownEnd !== undefined) {
+			const waited = await this.#waitForFallbackCooldown(baseCooldownEnd, failedMessage);
+			if (waited === "cancelled") return "cancelled";
+			if (this.#host.modelRegistry.isSelectorSuppressed(baseSelector)) return false;
+		}
+		const apiKey = await this.#host.modelRegistry.getApiKey(baseModel, this.#host.sessionId());
+		if (!apiKey) return false;
+		const previousEditMode = this.#host.resolveActiveEditMode();
+		// A capability degrade is fallback routing too, even though it arms no
+		// chain: the base model must not be reported as the configured primary.
+		this.#markFallbackRouted();
 		await this.#host.setModelWithProviderSessionReset(baseModel);
 		this.#host.sessionManager.appendModelChange(baseSelector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
 		this.#host.settings.getStorage()?.recordModelUsage(baseSelector);
@@ -4120,7 +4166,50 @@ export class TurnRecovery {
 		return true;
 	}
 
-	async #maybeRestoreRetryFallbackPrimary(): Promise<boolean> {
+	/**
+	 * While the primary still cools, a session whose startup passed over several models of an explicit
+	 * list (`returnChain`, in list order, the primary first) goes to the earliest of the others before
+	 * the model in use whose cooldown has ended. The record stays, so a later turn returns to the
+	 * primary once its cooldown ends. True when the model changed.
+	 */
+	async #stepBackAlongReturnChain(
+		currentSelector: string,
+		currentModel: Model,
+		signal: AbortSignal | undefined,
+	): Promise<boolean> {
+		const record = this.#activeRetryFallback;
+		const returnChain = record?.returnChain;
+		if (!record || !returnChain || returnChain.length < 2) return false;
+		const registry = this.#host.modelRegistry;
+		const currentKey = formatModelStringWithRouting(currentModel);
+		for (const raw of returnChain.slice(1)) {
+			const selector = parseRetryFallbackSelector(raw, registry);
+			if (!selector) continue;
+			const resolved = resolveModelOverride([selector.raw], registry, this.#host.settings);
+			const model = resolved.model ?? registry.find(selector.provider, selector.id);
+			if (!model) continue;
+			// Only models before the one in use: the session never steps away from its primary.
+			if (formatModelStringWithRouting(model) === currentKey) return false;
+			if (this.isRetryFallbackEntrySuppressed(selector, model)) continue;
+			const apiKey = await probeModelApiKey(registry, model, this.#host.sessionId(), { signal });
+			if (
+				signal?.aborted ||
+				this.#activeRetryFallback !== record ||
+				!modelsAreEqual(this.#host.model(), currentModel)
+			) {
+				return false;
+			}
+			if (!apiKey) continue;
+			return this.applyRetryFallbackCandidate(record.role, selector, currentSelector, {
+				apiKey,
+				signal,
+				reason: "A model before the one in use is out of its cooldown.",
+			});
+		}
+		return false;
+	}
+
+	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
 		if (!this.#activeRetryFallback) return false;
 		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
 
@@ -4161,7 +4250,9 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		// A primary recorded at startup is the configured spelling (an alias such as
 		// `pi/<role>`, an id without the revision suffix), so its resolved model's key is read.
-		if (primaryModel && this.isRetryFallbackEntrySuppressed(originalSelector, primaryModel)) return false;
+		if (primaryModel && this.isRetryFallbackEntrySuppressed(originalSelector, primaryModel)) {
+			return this.#stepBackAlongReturnChain(currentSelector, currentModel, signal);
+		}
 		if (!primaryModel) return false;
 		// A primary the session never ran on (startup chose its fallback) may have
 		// no effort at or below the session's ceiling; fallback selection skips
@@ -4170,8 +4261,18 @@ export class TurnRecovery {
 		if (ceiling !== undefined && !modelSupportsEffortCeiling(primaryModel, ceiling)) return false;
 		// Restoring is optional, so a primary the session's account pool cannot
 		// serve is simply not restorable; its rejection must not fail the prompt.
-		const apiKey = await probeModelApiKey(this.#host.modelRegistry, primaryModel, this.#host.sessionId());
+		const record = this.#activeRetryFallback;
+		const apiKey = await probeModelApiKey(this.#host.modelRegistry, primaryModel, this.#host.sessionId(), { signal });
 		if (!apiKey) return false;
+		// The key read awaits: a model chosen meanwhile (`/model`, which clears the record), an abort of the
+		// turn, or a move by another step leaves the session where it is now.
+		if (
+			signal?.aborted ||
+			this.#activeRetryFallback !== record ||
+			!modelsAreEqual(this.#host.model(), currentModel)
+		) {
+			return false;
+		}
 
 		const currentThinkingLevel = this.#host.configuredThinkingLevel();
 		// A primary unknown at startup gets its level picked now, on the model,
@@ -4799,7 +4900,10 @@ export class TurnRecovery {
 			// best-effort, degrade to Standard on failure) and triggers on hard router
 			// errors the generic retry classifier would otherwise reject.
 			if (!switchedModel && allowModelFallback && options?.fireworksFastFallback) {
-				switchedModel = await this.#tryFireworksFastFallback(currentSelector, errorMessage);
+				const degraded = await this.#tryFireworksFastFallback(currentSelector, message);
+				// An abort or a newer prompt ended the wait for Standard's cooldown, which closed the saga.
+				if (degraded === "cancelled") return false;
+				switchedModel = degraded;
 			}
 			if (switchedModel) {
 				this.#usageLimitFailedCredentialIds.clear();
