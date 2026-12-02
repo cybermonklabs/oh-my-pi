@@ -5,6 +5,7 @@
 ### Added
 
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
+- The SDK exports `applyEntryPatches`, which applies the `entry_patch` records that raw session loaders such as `loadEntriesFromFile` now return beside entries as first written, and RPC `get_entries`, `get_tree` and `get_subagent_messages` list those records among entries that already carry their fields ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
@@ -25,6 +26,7 @@
 - In Tern, `/resume` sends only the sessions in sight, so jumping with End or scrolling through tens of thousands of sessions stays quick (needs a Tern with picker windowing)
 - Bash `pgrep`/`pkill`/`pidwait` read unquoted pattern words as one phrase: `pkill -f bun test` matches `bun test`, no longer every process mentioning `bun` or `test`
 - `/login` group rows show whether one of their sign-in methods is connected, like single-provider rows
+- Recovered retries, updates to compaction entries and elide passes no longer rewrite the whole session file unless an entry they change has a line of 4 MiB or more, so they stay fast on long sessions and reach collab guests as they happen, though the session picker's preview of a long session can show a prompt's text from before an elide pass ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.1] - 2026-12-01
 

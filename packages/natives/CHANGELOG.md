@@ -10,6 +10,10 @@
 
 - Mermaid flowchart and state diagram edges without a label now drop a zigzag when a straighter route of the same length is free ([#21131](https://github.com/can1357/oh-my-pi/pull/21131) by [@loishi](https://github.com/loishi)).
 
+### Fixed
+
+- Transcript scans no longer skip a message whose session line holds half a surrogate pair, and read the half pair as U+FFFD ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes
