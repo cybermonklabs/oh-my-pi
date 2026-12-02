@@ -7763,6 +7763,43 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
+	it("does not degrade a Fireworks Fast model to a Standard route that is in its cooldown", async () => {
+		const fastModel = getBundledModel("fireworks", "kimi-k3-fast");
+		if (!fastModel) throw new Error("Expected the bundled Fireworks Fast model to exist");
+		const baseSelector = `fireworks/${fastModel.id.replace(/-fast$/, "")}`;
+
+		const requestedModels: string[] = [];
+		const mock = createMockModel();
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: fastModel, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => {
+				requestedModels.push(`${model.provider}/${model.id}`);
+				mock.push(
+					model.id === fastModel.id
+						? { throw: "rate limit exceeded retry-after-ms=20" }
+						: { content: ["the base model did the work"] },
+				);
+				return mock.stream(model, context, options);
+			},
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxRetries": 1,
+		});
+		settings.setModelRole("default", `${fastModel.provider}/${fastModel.id}`);
+		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+		// The Standard route failed a moment ago and is in the cooldown that left.
+		modelRegistry.suppressSelector(baseSelector, Date.now() + 60 * 60 * 1000);
+
+		await session.prompt("Fail on Fast");
+		await session.waitForIdle();
+
+		expect(requestedModels).not.toContain(baseSelector);
+		expect(session.model?.id).toBe(fastModel.id);
+	});
+
 	it.each([
 		{ listed: false, case: "does not degrade a held Fireworks Fast model to a Standard id its list does not name" },
 		{ listed: true, case: "moves a held Fireworks Fast model to the Standard id its list names" },
@@ -9220,7 +9257,7 @@ describe("AgentSession retry fallback", () => {
 		expect(warningEvents).toBe(1);
 	});
 
-	it("normalizes suppression by base selector and clears it on model refresh", async () => {
+	it("normalizes suppression by base selector and keeps it across a model refresh", async () => {
 		const future = Date.now() + 60_000;
 		modelRegistry.suppressSelector("openai/gpt-4o:high", future);
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(true);
@@ -9237,6 +9274,8 @@ describe("AgentSession retry fallback", () => {
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o:max")).toBe(true);
 
 		await modelRegistry.refresh("offline");
+		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(true);
+		modelRegistry.clearSuppressedSelectors();
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(false);
 	});
 
