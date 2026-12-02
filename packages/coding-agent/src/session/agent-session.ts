@@ -2566,19 +2566,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// advertise one yield schema while the runtime enforces the other, so join
 			// the transition before building the turn from a consistent contract.
 			await this.whenWorkPoolYieldSettled();
-			// The turn applies the extensions' system prompt, as every run start does. Its preparation awaits, so it runs
-			// before the checks below, and it commits right before the dispatch.
-			let preparation: QueuedMessagePreparation;
+			// The turn begins where a prompt's does: on the primary once its cooldown has ended, else on a model of its
+			// chain that is not cooling, waiting for the soonest cooldown when every one is. An abort of that wait prepares
+			// nothing, as an abort of the preparation does. The turn applies the extensions' system prompt, as every run
+			// start does. Its preparation awaits, so it runs before the checks below, and it commits right before the
+			// dispatch.
+			let preparation: QueuedMessagePreparation | undefined;
 			try {
-				preparation = await this.#prepareAgentStart(
-					records[0],
-					"",
-					undefined,
-					generation,
-					setupAbort.signal,
-					"direct",
-					"wake",
-				);
+				await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
+				if (!setupAbort.signal.aborted) {
+					preparation = await this.#prepareAgentStart(
+						records[0],
+						"",
+						undefined,
+						generation,
+						setupAbort.signal,
+						"direct",
+						"wake",
+					);
+				}
 			} catch (error) {
 				// The records keep their place in the transcript, without a turn.
 				this.#recordWithoutTurn(records);
@@ -2649,9 +2655,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				records = this.#foldStrandedIrcAsidesBeforeWake(records);
 				if (records.length === 0) return;
 			}
-			// An abort during the preparation supersedes what it prepared: as after an abort during the compaction
-			// wait above, the records take the stranded-aside path.
-			if (preparation.commit() === undefined) {
+			// An abort during the turn start or the preparation supersedes what it prepared: as after an abort during
+			// the compaction wait above, the records take the stranded-aside path.
+			if (preparation?.commit() === undefined) {
 				this.#irc.queueAside(records);
 				this.#resumeStrandedIrcAsides();
 				return;
@@ -3538,23 +3544,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				let prepared = false;
 				const inFlightEpoch = this.#beginInFlight();
 				try {
-					// The turn applies the extensions' system prompt, as every run start does. A run that started during
-					// the preparation keeps its own and takes the deliveries as asides, as an IRC wake's records go to a
-					// running turn, so a delivery with no receipt is not lost; a receipt settles where the aside reaches the
-					// transcript, or is discarded with it by a transition or a dispose that clears it first. An abort
-					// cancels the flush's `signal`, which ends the preparation's waits and hooks at once, since abort()
-					// waits for this flush; it folds the results into context as the interrupt above does, unless the
-					// transcript they were sent to was replaced or the session was disposed.
+					// The turn begins where a prompt's does: on the primary once its cooldown has ended, else on a model
+					// of its chain that is not cooling, waiting for the soonest cooldown when every one is. The turn
+					// applies the extensions' system prompt, as every run start does. A run that started during the
+					// turn start or the preparation keeps its own and takes the deliveries as asides, as an IRC wake's
+					// records go to a running turn, so a delivery with no receipt is not lost; a receipt settles where
+					// the aside reaches the transcript, or is discarded with it by a transition or a dispose that clears
+					// it first. An abort cancels the flush's `signal`, which ends the turn start's wait and the
+					// preparation's waits and hooks at once, since abort() waits for this flush; it folds the results
+					// into context as the interrupt above does, unless the transcript they were sent to was replaced
+					// or the session was disposed.
 					const sessionGeneration = this.#sessionGeneration;
-					const preparation = await this.#prepareAgentStart(
-						first,
-						"",
-						undefined,
-						this.#promptGeneration,
-						signal,
-						"direct",
-						"wake",
-					);
+					await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+					const preparation = signal?.aborted
+						? undefined
+						: await this.#prepareAgentStart(
+								first,
+								"",
+								undefined,
+								this.#promptGeneration,
+								signal,
+								"direct",
+								"wake",
+							);
 					// A dispose during the preparation leaves no turn to take them and no transcript to fold them into: a
 					// run streaming now is being ended, a deferred extension load the preparation waited for can outlast
 					// the dispose's drain, and the dispose's own discard of what its queues held may have run already.
@@ -3566,7 +3578,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#irc.queueAside(messages);
 						return "deferred";
 					}
-					if (preparation.commit() === undefined) {
+					if (preparation?.commit() === undefined) {
 						if (await this.#sessionGenerationChanged(sessionGeneration)) {
 							discardRecordReceipts(messages, new Error(RECORDS_LEFT_WITH_SESSION));
 						} else if (this.#isDisposed) {
@@ -4881,6 +4893,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return {
 			heldByCyberPolicy: model => this.#cyberPolicyClosure.isClosed(model),
 			cooldownUntil: model => this.#recovery.cooldownUntil(model),
+			recordFallback: (from, options) => this.#recovery.recordFallback(from, options),
 		};
 	}
 
@@ -13045,9 +13058,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  change racing the usage-aware preflight can return before dispatch — callers that treat
 	 *  this as proof of agent work (e.g. suppressing a local prompt_result because agent events
 	 *  are expected) must not assume dispatch happened just because this was awaited. A message
-	 *  whose preparation an abort cancels stays in the transcript without a turn, and one whose
-	 *  preparation a run outlasts goes to that run as an aside; with `callerKeepsMessage` the
-	 *  caller keeps it in both cases instead. */
+	 *  whose turn start (a wait for a cooldown), usage preflight or preparation an abort cancels
+	 *  stays in the transcript without a turn, and one whose preparation a run outlasts goes to
+	 *  that run as an aside; with `callerKeepsMessage` the caller keeps it in both cases instead. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
 		options?: { acceptTerminalEmptyStop?: boolean; callerKeepsMessage?: boolean },
@@ -13074,8 +13087,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A turn an extension starts begins where a prompt's does: on the primary once its cooldown has
 			// ended, else on a model of its chain that is not cooling.
 			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
-			if (setupAbort.signal.aborted) return false;
-			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
+			// An abort of that step (its wait for a cooldown) or of the usage preflight, or a usage denial,
+			// starts no turn: the message stays in the transcript without one, as when its preparation fails.
+			if (setupAbort.signal.aborted || !(await this.#runUsageAwarePreflightForNextModelCall())) {
+				if (!options?.callerKeepsMessage && !(await this.#sessionGenerationChanged(sessionGeneration))) {
+					this.#recordWithoutTurn([message]);
+				}
+				return false;
+			}
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();

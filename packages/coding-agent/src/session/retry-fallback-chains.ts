@@ -674,14 +674,16 @@ function getRetryFallbackEffectiveChain(
 /**
  * Return candidates after the current selector in an effective chain.
  * `wrapAround` additionally appends entries before the current selector,
- * without returning the current selector itself.
+ * without returning the current selector itself. `fromStart` returns every
+ * other entry in chain order from its start (the primary first), without the
+ * current selector.
  */
 export function findRetryFallbackCandidates(
 	context: RetryFallbackResolutionContext,
 	chainKey: string,
 	currentSelector: string,
 	currentModel?: Model | null,
-	options?: { allowMissingPrimary?: boolean; wrapAround?: boolean },
+	options?: { allowMissingPrimary?: boolean; wrapAround?: boolean; fromStart?: boolean },
 ): RetryFallbackSelector[] {
 	const chain = getRetryFallbackEffectiveChain(
 		context,
@@ -708,6 +710,7 @@ export function findRetryFallbackCandidates(
 		selector => selector.raw === currentSelector || selector.raw === currentPlainSelector,
 	);
 	if (exactIndex >= 0) {
+		if (options?.fromStart) return [...chain.slice(0, exactIndex), ...chain.slice(exactIndex + 1)];
 		const candidatesAfter = chain.slice(exactIndex + 1);
 		return options?.wrapAround ? [...candidatesAfter, ...chain.slice(0, exactIndex)] : candidatesAfter;
 	}
@@ -718,6 +721,7 @@ export function findRetryFallbackCandidates(
 			})
 		: -1;
 	if (baseIndex >= 0) {
+		if (options?.fromStart) return [...chain.slice(0, baseIndex), ...chain.slice(baseIndex + 1)];
 		const candidatesAfter = chain.slice(baseIndex + 1);
 		return options?.wrapAround ? [...candidatesAfter, ...chain.slice(0, baseIndex)] : candidatesAfter;
 	}

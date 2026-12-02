@@ -77,6 +77,7 @@ import {
 	getModelMatchPreferences,
 	type ModelMatchPreferences,
 	modelNotFoundMessage,
+	type ParsedModelResult,
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	resolveAllowedModels,
@@ -3555,10 +3556,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			)
 				? availableModels
 				: allEnabledModels;
-			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
-			// When the cooldown of the first primary startup passed over for its usage ends.
-			let usageFallbackCooldownEndMs: number | undefined;
+			// Each primary startup passed over for its usage, in list order, and when its cooldown ends:
+			// the soonest reset its accounts report.
+			const usageSkippedPrimaries: Array<
+				Pick<ParsedModelResult, "thinkingLevel" | "explicitThinkingLevel"> & { model: Model; cooldownEndMs: number }
+			> = [];
+			// As after every fallback, each model passed over for its usage takes its cooldown.
+			const coolUsageSkippedPrimaries = (): void => {
+				for (const skipped of usageSkippedPrimaries) {
+					modelRegistry.suppressSelector(formatModelStringWithRouting(skipped.model), skipped.cooldownEndMs);
+				}
+			};
 			// A task spawn opts in (`modelPatternChainFallback`): when the model it
 			// requested cannot serve, that model's own retry.fallbackChains entry
 			// decides what replaces it, as it would for a runtime failure, and an
@@ -3675,7 +3684,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const usageReservePolicy = cfgRetryUsageReservePolicy.get(settings);
 				const modelFallbackEnabled = cfgRetryModelFallback.get(settings);
 				if (
-					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageFallbackTriggered)) ||
+					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageSkippedPrimaries.length > 0)) ||
 						usageReservePolicy === "fail-closed") &&
 					cfgRetryUsageAwareFallback.get(settings)
 				) {
@@ -3700,8 +3709,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							);
 						}
 						if (modelFallbackEnabled) {
-							usageFallbackTriggered = true;
-							usageFallbackCooldownEndMs ??= usageFallbackCooldownEnd(usageHealth);
+							usageSkippedPrimaries.push({
+								model: primary.model,
+								thinkingLevel: primary.thinkingLevel,
+								explicitThinkingLevel: primary.explicitThinkingLevel,
+								cooldownEndMs: usageFallbackCooldownEnd(usageHealth),
+							});
 							usageFallbackReason ??= {
 								from: formatModelSelectorValue(
 									formatModelStringWithRouting(primary.model),
@@ -3722,8 +3735,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							modelFallbackEnabled &&
 							(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation))
 						) {
-							usageFallbackTriggered = true;
-							usageFallbackCooldownEndMs ??= usageFallbackCooldownEnd(usageHealth);
+							usageSkippedPrimaries.push({
+								model: primary.model,
+								thinkingLevel: primary.thinkingLevel,
+								explicitThinkingLevel: primary.explicitThinkingLevel,
+								cooldownEndMs: usageFallbackCooldownEnd(usageHealth),
+							});
 							usageFallbackReason ??= {
 								from: formatModelSelectorValue(
 									formatModelStringWithRouting(primary.model),
@@ -3827,37 +3844,72 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				model = selectedModel;
+				// The model a startup fallback returns to, and the chain it pins: the requested model
+				// a chain replaced, else (no configured chain chose this one, as in an explicit `A,B`
+				// list) the first model passed over for its usage, pinned to the chain a runtime
+				// fallback from it would pin. A configured chain's entry carries its own return.
+				const usageSkipped = usageSkippedPrimaries[0];
+				const returnTo = startupReplacement?.role
+					? { model: primary.model, requested: primary, role: startupReplacement.role }
+					: !retryFallback && usageSkipped
+						? {
+								model: usageSkipped.model,
+								requested: usageSkipped,
+								role:
+									modelPatternRetryFallbackRole ??
+									options.exclusiveRetryFallbackRole ??
+									resolveRetryFallbackChainKey(
+										{
+											chains: expandDefaultRetryFallbackChains(cfgRetryFallbackChains.get(settings), [
+												...Object.keys(settings.getModelRoles()),
+												"default",
+											]),
+											getModelRole: role => settings.getModelRole(role),
+											modelLookup: modelRegistry,
+										},
+										formatModelStringWithRouting(usageSkipped.model),
+										usageSkipped.model,
+										options.modelRole,
+									) ??
+									"default",
+							}
+						: undefined;
 				// Restoring the requested model reapplies the level the spawn would
 				// have started it at, as restoring a runtime fallback's primary
 				// reapplies the level it ran at; a revived session's persisted level
 				// is the fallback's, so it does not count. A primary with nothing
 				// under the effort ceiling is never restored, and has no such level.
-				const primaryHonorsCeiling =
-					options.thinkingLevelCeiling === undefined ||
-					modelSupportsEffortCeiling(primary.model, options.thinkingLevelCeiling);
-				initialRetryFallback = startupReplacement?.role
+				initialRetryFallback = returnTo
 					? {
-							role: startupReplacement.role,
+							role: returnTo.role,
 							// The resolved model, as a runtime fallback records its primary:
 							// the requested spelling (a role value without its provider, or
 							// a fuzzy one) does not parse as a retry fallback selector.
 							originalSelector: formatRetryFallbackSelector(
-								primary.model,
-								primary.explicitThinkingLevel ? concreteThinkingLevel(primary.thinkingLevel) : undefined,
+								returnTo.model,
+								returnTo.requested.explicitThinkingLevel
+									? concreteThinkingLevel(returnTo.requested.thinkingLevel)
+									: undefined,
 							),
-							originalThinkingLevel: primaryHonorsCeiling
-								? pickInitialThinkingLevel(
-										primary.model,
-										primary.explicitThinkingLevel ? primary.thinkingLevel : undefined,
-										{ sessionHistory: false },
-									)
-								: primary.thinkingLevel,
+							originalThinkingLevel:
+								options.thinkingLevelCeiling === undefined ||
+								modelSupportsEffortCeiling(returnTo.model, options.thinkingLevelCeiling)
+									? pickInitialThinkingLevel(
+											returnTo.model,
+											returnTo.requested.explicitThinkingLevel
+												? returnTo.requested.thinkingLevel
+												: undefined,
+											{ sessionHistory: false },
+										)
+									: returnTo.requested.thinkingLevel,
 						}
 					: retryFallback;
-				// As after every fallback, the primary passed over for its usage takes its cooldown, until
-				// its usage resets, and the first prompt after that returns there.
-				if (retryFallback && usageFallbackCooldownEndMs !== undefined) {
-					modelRegistry.suppressSelector(retryFallback.originalSelector, usageFallbackCooldownEndMs);
+				// Each model passed over for its usage cools until its usage resets, and the first prompt
+				// after that returns to the session's own model; a chain's primary also under the
+				// spelling its return names.
+				coolUsageSkippedPrimaries();
+				if (retryFallback && usageSkipped) {
+					modelRegistry.suppressSelector(retryFallback.originalSelector, usageSkipped.cooldownEndMs);
 				}
 				if (selectedExplicitThinkingLevel) {
 					if (chainFallback) deferredSelectionThinkingLevel = selectedThinkingLevel;
@@ -3873,12 +3925,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const requestedSelector = expandedModelPatterns[0]?.pattern ?? deferredModelPatterns[0];
 				// Every pattern either matched no model or, under usage-aware
 				// fallback, had no usage left.
-				const cause = usageFallbackTriggered ? "has run out of usage" : "matches no available model";
+				const cause = usageSkippedPrimaries.length > 0 ? "has run out of usage" : "matches no available model";
 				const replacement = await replaceUnavailableSubagentModel(requestedSelector, undefined, cause);
 				if (replacement) {
 					const chainReplacement = describeStartupReplacement(requestedSelector, replacement.chainKey, cause);
 					startupReplacement = chainReplacement;
 					model = replacement.model;
+					coolUsageSkippedPrimaries();
 					// No model to pick the spawn's level on yet: restoration picks it
 					// on the model it finds, with a fresh spawn's startup precedence,
 					// as the known-primary branch above does at startup.

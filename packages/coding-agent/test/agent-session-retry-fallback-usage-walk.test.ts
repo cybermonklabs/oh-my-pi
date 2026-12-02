@@ -323,6 +323,54 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(modelChanges).not.toContain(formatModelString(FALLBACK));
 		});
 
+		it("waits for a cooling model that only the spent fallback's own chain names, and goes on there", async () => {
+			// The primary names only the spent fallback, whose own chain names the next fallback, in a
+			// short cooldown. The walk counts that cooldown: with no other model left, it waits for it.
+			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
+			const requestedModels: string[] = [];
+			const run = startSession(
+				createWalkAgent(PRIMARY, requestedModels, ACCOUNT_POLICY_DENIAL),
+				walkSettings(PRIMARY, {
+					"retry.maxRetries": 0,
+					"retry.fallbackChains": {
+						default: [formatModelString(FALLBACK)],
+						[formatModelString(FALLBACK)]: [formatModelString(NEXT_FALLBACK)],
+					},
+				}),
+			);
+			const cooldownEnd = Date.now() + 200;
+			modelRegistry.suppressSelector(formatModelString(NEXT_FALLBACK), cooldownEnd);
+
+			await runTurn(run.session, "Fail on the primary");
+
+			expect(requestedModels).toEqual([formatModelString(PRIMARY), formatModelString(NEXT_FALLBACK)]);
+			expect(Date.now()).toBeGreaterThanOrEqual(cooldownEnd - 5);
+			expect(lastAssistant(run.session).stopReason).toBe("stop");
+		});
+
+		it("records the cooldown of the model a usage switch leaves before it announces the switch", async () => {
+			// The check before the call switches off the depleted primary; a listener of the announcement
+			// reads the primary's cooldown, as an extension's `ctx.models.cooldownUntil` would.
+			stubUsageReads({ [formatModelString(PRIMARY)]: depletedRead("usage") });
+			const requestedModels: string[] = [];
+			const run = startSession(
+				createWalkAgent(PRIMARY, requestedModels, ACCOUNT_POLICY_DENIAL),
+				walkSettings(PRIMARY, { "retry.fallbackChains": chainOf(NEXT_FALLBACK) }),
+			);
+			const seenAtSwitch: (number | undefined)[] = [];
+			run.session.subscribe(event => {
+				if (event.type === "retry_fallback_applied") {
+					seenAtSwitch.push(modelRegistry.selectorSuppressedUntil(formatModelString(PRIMARY)));
+				}
+			});
+
+			await runTurn(run.session, "Switch before the first request");
+
+			expect(requestedModels).toEqual([formatModelString(NEXT_FALLBACK)]);
+			expect(seenAtSwitch).toHaveLength(1);
+			expect(seenAtSwitch[0]).toBeGreaterThan(Date.now());
+		});
+
 		it("returns to the primary once its cooldown ends after a switch past a spent fallback", async () => {
 			// The walk's switch from the spent model to the fallback after it is
 			// a fallback like every other: the primary takes its cooldown, and the
@@ -423,9 +471,10 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		it("keeps the walk's chain after a switch that the spent fallback's own chain names, for a later failure", async () => {
 			// A switch to a model that only the spent model's own chain names records
 			// the walk's chain when no fallback is active yet, so a later failure
-			// walks from that chain. Past every cooldown the later turn starts on the
-			// primary again (`cooldown-expiry`); its denial walks to the fallback,
-			// whose failure then goes on through the recorded chain.
+			// walks from that chain. The later turn runs inside the primary's
+			// cooldown, so it starts on the fallback; the fallback's failure walks the
+			// recorded chain, whose spent model's own chain names the model after it.
+			// A walk from the fallback's own chain (it has none) would find nothing.
 			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
 			const requestedModels: string[] = [];
 			let failNextFallback = false;
@@ -457,19 +506,13 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 					},
 				}),
 			);
-			let now = Date.now();
-			vi.spyOn(Date, "now").mockImplementation(() => now);
-
 			await runTurn(run.session, "Fail on the primary");
-			// Past every fallback cooldown, so the later turn starts on the primary again.
-			now += 2 * 60 * 60 * 1000;
 			failNextFallback = true;
 			await runTurn(run.session, "Fail on the fallback");
 
 			expect(requestedModels).toEqual([
 				formatModelString(PRIMARY),
 				formatModelString(NEXT_FALLBACK),
-				formatModelString(PRIMARY),
 				formatModelString(NEXT_FALLBACK),
 				formatModelString(CODEX_FALLBACK),
 			]);

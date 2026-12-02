@@ -615,6 +615,16 @@ export interface ExtensionModelQuery {
 	 * (`retry.fallbackRevertPolicy: cooldown-expiry`), so an extension needs no clock of its own.
 	 */
 	cooldownUntil(model: Model): number | undefined;
+	/**
+	 * Records a fallback the extension made: call it after moving the session off `from`
+	 * (`pi.setModel`) because `from` failed. The session gives `from` its cooldown (until
+	 * `options.untilMs`, else the backoff `options.reason`, the error text, reads as) and, when the
+	 * session is on another model and no fallback holds it already, returns to `from` at the first
+	 * turn after that cooldown ends, as after every fallback. With `from` the model in use, only the
+	 * cooldown is recorded, and the next turn starts on a model of its chain that is not cooling. The
+	 * session owns the cooldown and the return: an extension keeps no clock of its own.
+	 */
+	recordFallback(from: Model, options?: { untilMs?: number; reason?: string }): void;
 }
 
 /** Runtime host mode exposed to Pi-compatible extensions. */

@@ -68,6 +68,7 @@ describe("createExtensionModelQuery", () => {
 		const q = createExtensionModelQuery(registry(), undefined, () => undefined, {
 			heldByCyberPolicy: model => held && model === gpt,
 			cooldownUntil: () => undefined,
+			recordFallback: () => {},
 		});
 		expect(q.heldByCyberPolicy(gpt)).toBe(false);
 		held = true;
@@ -80,6 +81,7 @@ describe("createExtensionModelQuery", () => {
 		const q = createExtensionModelQuery(registry(), undefined, () => undefined, {
 			heldByCyberPolicy: () => false,
 			cooldownUntil: model => (model === gpt ? endsAt : undefined),
+			recordFallback: () => {},
 		});
 		expect(q.cooldownUntil(gpt)).toBeUndefined();
 		endsAt = 1_234;

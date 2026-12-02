@@ -12,18 +12,29 @@ import { getModelMatchPreferences, resolveModelRoleValue } from "../../config/mo
 import type { Settings } from "../../config/settings";
 import type { ExtensionModelQuery } from "./types";
 
-/** The session's holds on models, which `ctx.models` reads at each call. */
+/** The session's holds on models, which `ctx.models` reads (and an extension's fallback writes) at each call. */
 export interface ExtensionModelHolds {
 	/** Whether the session tree's `cyber_policy` closure holds `model` now. */
 	heldByCyberPolicy(model: Model): boolean;
 	/** When the session's cooldown on `model` ends (epoch ms), or undefined while none holds it. */
 	cooldownUntil(model: Model): number | undefined;
+	/** Records a fallback the extension made off `from`: its cooldown, and the return to it. */
+	recordFallback(from: Model, options?: ExtensionFallbackRecord): void;
 }
 
-/** The holds of a host with no session: none. */
+/** What {@link ExtensionModelHolds.recordFallback} records beyond the model left. */
+export interface ExtensionFallbackRecord {
+	/** When the cooldown on the model left ends (epoch ms); without it, the backoff `reason` reads as. */
+	untilMs?: number;
+	/** Why the model failed: its error text. */
+	reason?: string;
+}
+
+/** The holds of a host with no session: none, and nothing to record. */
 export const NO_MODEL_HOLDS: ExtensionModelHolds = {
 	heldByCyberPolicy: () => false,
 	cooldownUntil: () => undefined,
+	recordFallback: () => {},
 };
 
 /**
@@ -54,5 +65,6 @@ export function createExtensionModelQuery(
 			model.identity.class === "unknown" ? model.provider.toLowerCase() : model.identity.class,
 		heldByCyberPolicy: model => holds.heldByCyberPolicy(model),
 		cooldownUntil: model => holds.cooldownUntil(model),
+		recordFallback: (from, options) => holds.recordFallback(from, options),
 	};
 }

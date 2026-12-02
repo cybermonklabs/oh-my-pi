@@ -18,7 +18,10 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import type { CyberPolicyClosureApi } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
+import {
+	type CyberPolicyClosureApi,
+	closedByCyberPolicy,
+} from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -1091,6 +1094,47 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			expect(live.isRetrying).toBe(false);
 		});
 
+		it("a message written while a switch is tried and rolled back stays, after the restored refusal", async () => {
+			const { openai } = models();
+			const claude = smallClaude();
+			const note = "a note written while the switch was tried";
+			const { live } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(claude)] },
+				settings: COMPACTING,
+				seed: manager => seedRemoteCompaction(manager, openai),
+				answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+			});
+			// The compaction for Claude fails, so the switch rolls back and the turn ends on the refusal; an
+			// extension writes a note while it runs.
+			let written = false;
+			vi.spyOn(compactionModule, "compact").mockImplementation(async () => {
+				if (!written) {
+					written = true;
+					const timestamp = Date.now();
+					live.agent.appendMessage({
+						role: "custom",
+						customType: "test-note",
+						content: note,
+						display: false,
+						timestamp,
+					});
+					live.sessionManager.appendCustomMessageEntry("test-note", note, false, undefined, undefined, timestamp);
+				}
+				throw new Error("400 invalid_request_error: prompt is too long");
+			});
+
+			await live.prompt("Go on with the proof");
+			await live.waitForIdle();
+
+			expect(written).toBe(true);
+			const isNote = (message: { role: string; content?: unknown }) =>
+				message.role === "custom" && message.content === note;
+			expect(live.messages.filter(isNote)).toHaveLength(1);
+			expect(live.sessionManager.buildSessionContext().messages.filter(isNote)).toHaveLength(1);
+			expect(lastAssistant(live).errorMessage).toContain("cyber_policy");
+		});
+
 		it("with compaction off, the fit still compacts for Claude and goes on there", async () => {
 			const { openai } = models();
 			const claude = smallClaude();
@@ -1572,6 +1616,150 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			expect(requests.map(request => request.route)).toEqual([selector(opus)]);
 			expect(requests[0]!.at).toBeGreaterThanOrEqual(opusEnd - 5);
 			expect(lastAssistant(live).stopReason).toBe("stop");
+		});
+
+		/** A session on C of the chain A (Sonnet) → B (Opus) → C (GPT-5.5), reached by A's 503 while B cooled. */
+		async function onTheLastModel() {
+			const { sonnet, opus, openai } = models();
+			const run = startSession({
+				primary: sonnet,
+				chains: { [selector(sonnet)]: [selector(opus), selector(openai)] },
+				maxRetries: 0,
+				answer: model => (model.id === sonnet.id ? OVERLOADED : { content: [`answered by ${selector(model)}`] }),
+			});
+			modelRegistry.suppressSelector(selector(opus), Date.now() + 100);
+			await run.live.prompt("Reach the last model of the chain");
+			await run.live.waitForIdle();
+			expect(run.requests.map(request => request.route)).toEqual([selector(sonnet), selector(openai)]);
+			await Bun.sleep(150);
+			run.requests.length = 0;
+			return { ...run, sonnet, opus, openai };
+		}
+
+		it("a turn on the last model of its chain, cooling, starts at once on the first free model from the chain's start", async () => {
+			const { live, requests, opus, openai } = await onTheLastModel();
+			// A (Sonnet) is in the cooldown its 503 left, C (GPT-5.5) in one of its own; B (Opus) is free.
+			modelRegistry.suppressSelector(selector(openai), Date.now() + 60 * 60 * 1000);
+			const startedAt = Date.now();
+
+			await live.prompt("A later request");
+			await live.waitForIdle();
+
+			expect(requests.map(request => request.route)).toEqual([selector(opus)]);
+			expect(requests[0]!.at - startedAt).toBeLessThan(1_000);
+		});
+
+		it("a turn on the last model of its chain waits for the soonest cooldown of the whole chain when every model is cooling", async () => {
+			const { live, requests, opus, openai } = await onTheLastModel();
+			const opusEnd = Date.now() + 200;
+			modelRegistry.suppressSelector(selector(opus), opusEnd);
+			modelRegistry.suppressSelector(selector(openai), Date.now() + 60 * 60 * 1000);
+
+			await live.prompt("A later request");
+			await live.waitForIdle();
+
+			expect(requests.map(request => request.route)).toEqual([selector(opus)]);
+			expect(requests[0]!.at).toBeGreaterThanOrEqual(opusEnd - 5);
+		});
+
+		it("a turn start whose soonest cooldown has ended while the hold still reads as held waits on a timer, not in a loop", async () => {
+			const { openai, codex } = models();
+			// A subagent's mirror of the hold: its end is past, but the notice of it comes a moment later.
+			let held = true;
+			let reads = 0;
+			const endedAt = Date.now() - 1;
+			const listeners = new Set<() => void>();
+			const closure: CyberPolicyClosureApi = {
+				get active() {
+					reads++;
+					// Ends a spin that never yields, so the test reports it instead of hanging.
+					if (reads > 20_000) held = false;
+					return held;
+				},
+				get endsAt() {
+					return held ? endedAt : undefined;
+				},
+				isClosed(model) {
+					return this.active && model !== undefined && closedByCyberPolicy(model);
+				},
+				record() {},
+				onChange(listener) {
+					listeners.add(listener);
+					return () => {
+						listeners.delete(listener);
+					};
+				},
+			};
+			setTimeout(() => {
+				held = false;
+				for (const listener of listeners) listener();
+			}, 60);
+			const { live, requests } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(codex)] },
+				cyberPolicyClosure: closure,
+				answer: model => ({ content: [`answered by ${selector(model)}`] }),
+			});
+
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+
+			expect(reads).toBeLessThan(2_000);
+			expect(requests.length).toBe(1);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+		});
+
+		it("an extension's fallback is cooled and returned from by the session: recordFallback", async () => {
+			const { sonnet, opus } = models();
+			const sessionManager = SessionManager.inMemory();
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.registerCommand("leave-sonnet", {
+						handler: async (_args, ctx) => {
+							ctx.models.recordFallback(sonnet, { reason: "Refusal (cyber): Declined after text." });
+						},
+					});
+				},
+				process.cwd(),
+				new EventBus(),
+				runtime,
+				"fallback-recorder",
+			);
+			const extensionRunner = new ExtensionRunner(
+				[extension],
+				runtime,
+				process.cwd(),
+				sessionManager,
+				modelRegistry,
+			);
+			const { live, requested } = startSession({
+				primary: sonnet,
+				chains: { [selector(sonnet)]: [selector(opus)] },
+				answer: model => ({ content: [`answered by ${selector(model)}`] }),
+				sessionManager,
+				extensionRunner,
+			});
+			extensionRunner.initialize(
+				{} as Parameters<ExtensionRunner["initialize"]>[0],
+				{ getModel: () => live.model } as Parameters<ExtensionRunner["initialize"]>[1],
+			);
+
+			// The extension moves the session off Sonnet, as pi-legion does after a refusal that came after text.
+			await live.setModel(opus);
+			await live.prompt("/leave-sonnet");
+			expect(modelRegistry.selectorSuppressedUntil(selector(sonnet))).toBeGreaterThan(Date.now());
+
+			await live.prompt("A request inside Sonnet's cooldown");
+			await live.waitForIdle();
+			expect(requested).toEqual([selector(opus)]);
+
+			passTheCooldowns();
+			requested.length = 0;
+			await live.prompt("A request after it");
+			await live.waitForIdle();
+			expect(requested).toEqual([selector(sonnet)]);
+			expect(live.model?.id).toBe(sonnet.id);
 		});
 	});
 });
