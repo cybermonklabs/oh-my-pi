@@ -1,3 +1,5 @@
+// WIP, not for merging: the marker scripts/ci-test-ts.ts gives every test command (`bun run test`).
+process.env.PI_TEST_RUNTIME = "1";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
