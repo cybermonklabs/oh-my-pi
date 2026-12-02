@@ -226,8 +226,11 @@ async fn timeout_waits_for_the_signal_handler() {
 		let mut s = session_gating_timeouts(&gate);
 		// The shell says when it has trapped TERM, and only then does the
 		// limit come: a short limit can come before the trap on a loaded host.
+		// RED (evidence, not part of the change): the shell sets its trap
+		// 0.5 s late, as a loaded host can make it.
 		let script = format!(
-			"trap \"sleep 1.5; echo done > {}; exit 0\" TERM; : > {}; sleep {secs} & wait",
+			"sleep 0.5; trap \"sleep 1.5; echo done > {}; exit 0\" TERM; : > {}; sleep {secs} & \
+			 wait",
 			file.display(),
 			trapped.display()
 		);
