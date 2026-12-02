@@ -1532,5 +1532,46 @@ describe("AgentSession after a cyber_policy refusal", () => {
 				{ gpt: Math.max(holdEnd!, registryEnd!), claude: undefined },
 			]);
 		});
+
+		it("a turn whose model is in its cooldown starts at once on the first model of its chain that is not", async () => {
+			const { sonnet, opus, openai } = models();
+			const { live, requests } = startSession({
+				primary: sonnet,
+				chains: { [selector(sonnet)]: [selector(opus), selector(openai)] },
+				answer: model => ({ content: [`answered by ${selector(model)}`] }),
+			});
+			// Cooldowns a failure of each left, as the walk records them.
+			modelRegistry.suppressSelector(selector(sonnet), Date.now() + 60 * 60 * 1000);
+			modelRegistry.suppressSelector(selector(opus), Date.now() + 60 * 60 * 1000);
+			const startedAt = Date.now();
+
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+
+			expect(requests.map(request => request.route)).toEqual([selector(openai)]);
+			expect(requests[0]!.at - startedAt).toBeLessThan(1_000);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+		});
+
+		it("a turn whose every model is in its cooldown waits for the soonest to end and starts there", async () => {
+			const { sonnet, opus } = models();
+			const { live, requests } = startSession({
+				primary: sonnet,
+				chains: { [selector(sonnet)]: [selector(opus)] },
+				answer: model => ({ content: [`answered by ${selector(model)}`] }),
+			});
+			const opusEnd = Date.now() + 200;
+			const sonnetEnd = Date.now() + 60 * 60 * 1000;
+			modelRegistry.suppressSelector(selector(sonnet), sonnetEnd);
+			modelRegistry.suppressSelector(selector(opus), opusEnd);
+
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+
+			// Nothing went out before Opus's cooldown ended, and nothing went to Sonnet, still in its own.
+			expect(requests.map(request => request.route)).toEqual([selector(opus)]);
+			expect(requests[0]!.at).toBeGreaterThanOrEqual(opusEnd - 5);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+		});
 	});
 });
