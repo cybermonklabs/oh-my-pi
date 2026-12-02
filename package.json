@@ -64,6 +64,9 @@
 	},
 	"type": "module",
 	"scripts": {
+		"wip:r4-21325-clippy": "cargo clippy -p omp-builtins --lib --tests --keep-going --no-deps --message-format=short -- -D warnings",
+		"wip:r4-21325-windows": "apt-get -qq install -y --no-install-recommends gcc-mingw-w64-x86-64 >/dev/null && rustup target add x86_64-pc-windows-gnu && cargo check -p omp-builtins --lib --tests --keep-going --message-format=short --target x86_64-pc-windows-gnu",
+		"wip:r4-21325-macos": "rustup target add x86_64-apple-darwin && SDKROOT=/ CC_x86_64_apple_darwin=clang AR_x86_64_apple_darwin=ar CFLAGS_x86_64_apple_darwin='-isystem /usr/include/x86_64-linux-gnu' cargo check -p omp-builtins --lib --tests --keep-going --message-format=short --target x86_64-apple-darwin",
 		"setup": "bun scripts/setup.ts",
 		"dev": "bun --cwd=packages/coding-agent src/cli.ts",
 		"dev:timing": "PI_TIMING=x bun --cwd=packages/coding-agent src/cli.ts",
