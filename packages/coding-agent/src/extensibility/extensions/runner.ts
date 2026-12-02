@@ -631,6 +631,8 @@ export class ExtensionRunner {
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
+	/** `ctx.models.heldByCyberPolicy`: the session that owns this runner binds it (`setCyberPolicyHold`). */
+	#heldByCyberPolicy: (model: Model) => boolean = () => false;
 	#isIdleFn: () => boolean = () => true;
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
@@ -798,6 +800,11 @@ export class ExtensionRunner {
 
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
 		this.#toolCallPreflight = preflight;
+	}
+
+	/** Wires `ctx.models.heldByCyberPolicy` to the session tree's `cyber_policy` closure. */
+	setCyberPolicyHold(heldByCyberPolicy: (model: Model) => boolean): void {
+		this.#heldByCyberPolicy = heldByCyberPolicy;
 	}
 
 	async runToolCallPreflightBefore(
@@ -1877,7 +1884,9 @@ export class ExtensionRunner {
 			get model() {
 				return getModel();
 			},
-			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
+			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel, model =>
+				this.#heldByCyberPolicy(model),
+			),
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),

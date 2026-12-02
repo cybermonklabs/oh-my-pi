@@ -1147,7 +1147,7 @@ export class InputController {
 					// The input loop is parked on the running turn's prompt; resume here.
 					this.ctx.editor.clearDraft();
 					try {
-						await this.ctx.session.resume({ origin: "outside" });
+						await this.ctx.session.resume();
 					} catch (error) {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
 					}

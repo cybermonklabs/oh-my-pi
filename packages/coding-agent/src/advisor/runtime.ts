@@ -685,7 +685,7 @@ export class AdvisorRuntime {
 		if (!this.#quotaExhausted && !this.#halted) void this.#drain();
 	}
 
-	/** Send the held batches once a person's prompt ends the cyber-policy closure that held them. */
+	/** Send the held batches once the cooldown of the cyber-policy closure that held them has ended. */
 	resumeAfterClosedRoute(): void {
 		if (!this.#heldForClosedRoute) return;
 		this.#heldForClosedRoute = false;
@@ -1356,7 +1356,7 @@ export class AdvisorRuntime {
 				}
 				// The batch carries the primary's transcript, refused content included: after a
 				// cyber-policy refusal it goes to no OpenAI route. The host walks the advisor to an
-				// open fallback, or the batch is held until a person's next prompt ends the closure.
+				// open fallback, or the batch is held until the closure's cooldown ends.
 				if (this.host.ensureOpenRoute && !(await this.host.ensureOpenRoute(iterationAbort.signal))) {
 					this.#restoreSeenContextInFlight();
 					this.#pending.unshift(...popped);

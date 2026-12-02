@@ -630,6 +630,7 @@ import {
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheRetention,
 	cfgProvidersAntigravityEndpoint,
+	cfgRetryCyberPolicyCooldownMs,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
@@ -1351,8 +1352,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#costCapRefusal: CostCapRefusal | undefined;
 	/** The session tree's cyber-policy closure (`cyber-policy-closure.ts`). */
 	readonly #cyberPolicyClosure: CyberPolicyClosureApi;
-	/** Set when this session owns the closure (no root gave it one): only input from outside it ends it. */
-	readonly #ownsCyberPolicyClosure: CyberPolicyClosure | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
 	getXdevToolEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
@@ -3130,12 +3129,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.settings = config.settings;
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
-		if (config.cyberPolicyClosure) {
-			this.#cyberPolicyClosure = config.cyberPolicyClosure;
-		} else {
-			this.#ownsCyberPolicyClosure = new CyberPolicyClosure();
-			this.#cyberPolicyClosure = this.#ownsCyberPolicyClosure;
-		}
+		// A root session owns its tree's closure, whose cooldown only its time ends; a subagent shares its root's.
+		this.#cyberPolicyClosure =
+			config.cyberPolicyClosure ?? new CyberPolicyClosure(() => cfgRetryCyberPolicyCooldownMs.get(this.settings));
 		// The closure is the scope of this tree's model calls: the agent's runs, its advisors' runs and the
 		// session's own work enter it, so another tree's guard in this process never holds them, and theirs
 		// never records this tree's refusals. Set before anything copies it (the advisors, built below).
@@ -3785,6 +3781,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			after: (toolCallId, result, context) => this.#ttsr.afterBridgedToolCall(toolCallId, result, context),
 			cancel: toolCallId => this.#ttsr.cancelBridgedToolCall(toolCallId),
 		});
+		this.#extensionRunner?.setCyberPolicyHold?.(model => this.#cyberPolicyClosure.isClosed(model));
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// The provider state may have dropped a fallback since (a Responses state a stale replay closed): the
@@ -4216,7 +4213,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(this.agent.addBeforeModelCallHook(signal => this.#leaveClosedRoute(signal)));
 		this.addDisposer(
 			this.#cyberPolicyClosure.onChange(() => {
-				if (!this.#cyberPolicyClosure.active) this.#advisors.resumeAfterClosedRoute();
+				if (this.#cyberPolicyClosure.active) return;
+				// The cooldown ends on a timer, outside every scope: the held batches resume as this tree's own work.
+				runInModelCallScope(this.#cyberPolicyClosure, () => this.#advisors.resumeAfterClosedRoute());
 			}),
 		);
 
@@ -4881,17 +4880,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #leaveClosedRoute(signal: AbortSignal | undefined): Promise<void> {
 		if (!this.#cyberPolicyClosure.isClosed(this.model)) return;
 		await this.#recovery.applyCyberPolicyFallback(signal ?? new AbortController().signal);
-	}
-
-	/**
-	 * Input that crossed the session's outer boundary (`origin: "outside"`: a person, or the harness or an
-	 * RPC client on their behalf) ends the closure this session owns. A subagent's closure is its root's,
-	 * so input to a subagent ends nothing.
-	 */
-	#endCyberPolicyClosureFrom(origin: InputOrigin | undefined): void {
-		if (origin !== "outside") return;
-		// What the end starts (an advisor's held batch resuming) runs as this tree's own work: in its scope.
-		runInModelCallScope(this.#cyberPolicyClosure, () => this.#ownsCyberPolicyClosure?.end());
 	}
 
 	/** Records and announces a cost-cap refusal of the next model request; `undefined` lets it through. */
@@ -9916,8 +9904,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Compact the active session history. */
 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
-		// A person's `/compact` or an RPC client's compact request is input from outside the session.
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
 	}
 
@@ -10899,8 +10885,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws {AgentBusyError} when another turn claims the session between the interrupt and the continuation.
 	 * @throws {Error} when there is no conversation to resume.
 	 */
-	async resume(options?: { origin?: InputOrigin }): Promise<void> {
-		this.#endCyberPolicyClosureFrom(options?.origin);
+	async resume(): Promise<void> {
 		if (!this.isStreaming) return this.#resumeIdle();
 		// waitForIdle() reads a pending unwind as busy. Hold one from the interrupt
 		// until the continuation is live, so a host driving this session to a result
@@ -11037,11 +11022,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					options?.onPromptAdmitted?.();
 				}
 			: options?.onPromptAdmitted;
-		// Input from outside the session (a person, the harness or an RPC client) may reach OpenAI again
-		// after a cyber-policy refusal; prompts the session, its extensions or its agents make keep the
-		// closure. It ends here, before a command the input names runs, so a person's typed `/mycommand`
-		// ends it for what that command's handler sends.
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
@@ -11329,7 +11309,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: PromptOptions["onPromptQueued"];
 		},
 	): Promise<boolean> {
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
 	}
 
@@ -12127,7 +12106,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: TOP_LEVEL_AGENT,
 
 			model: this.model ?? undefined,
-			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.model ?? undefined),
+			models: createExtensionModelQuery(
+				this.#modelRegistry,
+				this.settings,
+				() => this.model ?? undefined,
+				model => this.#cyberPolicyClosure.isClosed(model),
+			),
 			isIdle: () => !this.isStreaming,
 			abort: () => {
 				void this.abort();
@@ -12260,7 +12244,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Stamp before image preprocessing so a queued image steer measures from
 		// the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		await this.#queueUserMessage(expandedText, images, "steer", {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
@@ -12289,7 +12272,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Stamp before image preprocessing so a queued image follow-up measures
 		// from the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		if (!options?.synthetic) {
 			await this.#queueUserMessage(expandedText, images, "followUp", {
 				timestamp: submittedAt,
@@ -13269,7 +13251,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			origin?: InputOrigin;
 		},
 	): Promise<boolean> {
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		// Taken here, before #admitSubmission, which can await startup-deferred extension loading
 		// first: an interrupt during that load came after this send, so it must fold a `triggerTurn`
 		// aside instead of being read as an interrupt that preceded it.
@@ -13637,7 +13618,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		let deliveredAsAside = false;
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		if (options?.deliverAs === "aside") {
 			if (this.isStreaming) {
 				if (!(await this.#queueUserMessage(text, images, "aside", { attribution: options.attribution }))) {
@@ -15658,7 +15638,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @returns The handoff document text, or undefined if cancelled/failed
 	 */
 	handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		return this.#inLogContext(() => this.#maintenance.handoff(customInstructions, options));
 	}
 
@@ -17718,7 +17697,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		targetId: string,
 		options: NonNullable<Parameters<AgentSession["navigateTree"]>[1]>,
 	): Promise<NavigateTreeResult> {
-		this.#endCyberPolicyClosureFrom(options.origin);
 		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();

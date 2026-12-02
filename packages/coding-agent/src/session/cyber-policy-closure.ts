@@ -14,7 +14,7 @@ const HOLD_PREFIX = "OpenAI refused content of this session (cyber_policy); no r
 
 /** Why the process's model-call guard held a request to `model`. Names `cyber_policy`, so the error is not retried. */
 export function cyberPolicyHoldMessage(model: Pick<Model, "provider" | "id">): string {
-	return `${HOLD_PREFIX}${model.provider}/${model.id} or another OpenAI route until the root session's next input from outside it.`;
+	return `${HOLD_PREFIX}${model.provider}/${model.id} or another OpenAI route until the refusal's cooldown ends.`;
 }
 
 function isHeldCall(link: unknown): boolean {
@@ -31,7 +31,7 @@ function isHeldCall(link: unknown): boolean {
 /**
  * Whether `outcome` is a refusal to record: OpenAI's own `cyber_policy` refusal. A call the hold itself
  * held names the code too (so nothing retries it), anywhere in its cause chain; recording it would start
- * the hold again after a person's input ended it, with no new refusal.
+ * the hold again after its cooldown ended, with no new refusal.
  */
 export function isRecordableCyberPolicyRefusal(outcome: unknown): boolean {
 	if (!AIError.isCyberPolicyRefusal(outcome)) return false;
@@ -60,38 +60,60 @@ export interface CyberPolicyClosureApi {
 	onChange(onChange: () => void): () => void;
 }
 
+/** The cooldown a `cyber_policy` refusal holds the routes for unless set (`retry.cyberPolicyCooldownMs`): 1 h. */
+export const DEFAULT_CYBER_POLICY_COOLDOWN_MS = 60 * 60 * 1000;
+
+/** The longest delay a timer takes (2^31 - 1 ms, about 24.8 days). */
+const MAX_TIMER_MS = 2_147_483_647;
+
 /**
  * After OpenAI refuses a request's content for cyber policy (`cyber_policy`), each copy of that
  * content sent again to OpenAI adds a refusal to the organization's record, and repeated refusals
- * can revoke its access. The closure holds every route {@link closedByCyberPolicy} closes. The root
- * session owns it; its subagents share it. Only input that crosses the root session's outer boundary
- * (`origin: "outside"`: a person, or the harness or an RPC client on their behalf) ends it; input made
- * inside the session (loops, job results, queued drains, extensions without that origin, other agents'
- * messages, advisor turns) keeps it. {@link installCyberPolicyGuard} enforces it at the process's
- * model-call checkpoint and records the refusals that checkpoint sees.
+ * can revoke its access. The closure holds every route {@link closedByCyberPolicy} closes for a
+ * cooldown of fixed length (`retry.cyberPolicyCooldownMs`), as every fallback's failed model takes
+ * one: the turn goes on on the next open route of its chain meanwhile, and once the cooldown ends
+ * the next turn may return to OpenAI. Only its time ends it: no input, prompt or message does. The
+ * root session owns it; its subagents share it. {@link installCyberPolicyGuard} enforces it at the
+ * process's model-call checkpoint and records the refusals that checkpoint sees.
  */
 export class CyberPolicyClosure implements CyberPolicyClosureApi {
-	#active = false;
+	readonly #cooldownMs: () => number;
+	readonly #now: () => number;
+	#endsAt = 0;
+	#expiry: Timer | undefined;
 	readonly #listeners = new Set<() => void>();
 
+	/**
+	 * `cooldownMs` is read at each refusal it records. `now` is the clock the cooldown is measured
+	 * on; the listeners hear of the cooldown's end on the process's own timers.
+	 */
+	constructor(cooldownMs: () => number = () => DEFAULT_CYBER_POLICY_COOLDOWN_MS, now: () => number = Date.now) {
+		this.#cooldownMs = cooldownMs;
+		this.#now = now;
+	}
+
 	get active(): boolean {
-		return this.#active;
+		return this.#now() < this.#endsAt;
 	}
 
 	isClosed(model: Pick<Model, "identity"> | undefined): boolean {
-		return this.#active && model !== undefined && closedByCyberPolicy(model);
+		return this.active && model !== undefined && closedByCyberPolicy(model);
 	}
 
 	record(): void {
-		if (this.#active) return;
-		this.#active = true;
-		this.#notify();
-	}
-
-	/** Ends the closure: requests may reach OpenAI again. */
-	end(): void {
-		if (!this.#active) return;
-		this.#active = false;
+		if (this.active) return;
+		const cooldownMs = Math.max(0, this.#cooldownMs());
+		this.#endsAt = this.#now() + cooldownMs;
+		clearTimeout(this.#expiry);
+		// Unref'd: a cooldown that ends after the process does needs no one told.
+		this.#expiry = setTimeout(
+			() => {
+				this.#expiry = undefined;
+				this.#notify();
+			},
+			Math.min(cooldownMs, MAX_TIMER_MS),
+		);
+		this.#expiry.unref();
 		this.#notify();
 	}
 

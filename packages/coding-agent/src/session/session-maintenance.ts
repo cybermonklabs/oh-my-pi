@@ -5420,13 +5420,25 @@ export class SessionMaintenance {
 			 * request (#11482).
 			 */
 			excludeMediaMethods?: boolean;
+			/**
+			 * This call makes the context fit the fallback model a retry walk switches to
+			 * (`TurnRecovery`'s `#compactForFallback`). It bypasses the Auto-Compact toggle, as an
+			 * explicit `new_context` request does: with the toggle off the turn would otherwise end on
+			 * a context no model of its chain can take.
+			 */
+			fallbackFit?: boolean;
 		} = {},
 	): Promise<CompactionCheckResult> {
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
 		const explicitNewContextRequest = options.explicitNewContextRequest === true;
-		if (reason !== "idle" && !compactionSettings.enabled && !explicitNewContextRequest) {
+		if (
+			reason !== "idle" &&
+			!compactionSettings.enabled &&
+			!explicitNewContextRequest &&
+			options.fallbackFit !== true
+		) {
 			return COMPACTION_CHECK_NONE;
 		}
 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.

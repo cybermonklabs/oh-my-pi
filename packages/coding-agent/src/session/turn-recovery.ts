@@ -60,6 +60,8 @@ import {
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
+import { resolveCompactionMethodOrder } from "./compaction-methods";
+import { cfgCompactionMethodOrder } from "./context-settings";
 import { createTurnAbortRecord } from "./exit-diagnostics";
 import type {
 	InitialRetryFallbackState,
@@ -475,6 +477,10 @@ export interface TurnRecoveryHost {
 			/** Skip `snapcompact` — a byte/payload-limit 413 recovery must not
 			 *  retry with an even larger, media-heavy request (#11482). */
 			excludeMediaMethods?: boolean;
+			/** Index of the configured compaction method to start from. */
+			methodIndex?: number;
+			/** Compacts with Auto-Compact off too (the fit for a fallback model, `#compactForFallback`). */
+			fallbackFit?: boolean;
 		},
 	): Promise<RecoveryCompactionResult>;
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
@@ -654,6 +660,11 @@ interface RetryModelFallbackOptions {
 	refusalWalk?: boolean;
 	/** The retry policy retries the failed model if this hop does not switch. */
 	sameModelRetryAvailable?: boolean;
+	/**
+	 * This pass compacts for a candidate the context does not fit (`#compactForFallback`) instead of
+	 * passing over it: the walk's second pass, after a first one took no candidate.
+	 */
+	compactUnfit?: boolean;
 }
 
 /** What the fallback walk hands over when it reaches a fallback whose usage is spent. */
@@ -2022,7 +2033,15 @@ export class TurnRecovery {
 	 */
 	discardAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
 		this.removeAssistantMessageFromActiveContext(assistantMessage);
+		return this.#branchPastAssistantTurn(assistantMessage);
+	}
 
+	/**
+	 * Moves the persisted branch's leaf to the parent of `assistantMessage`'s entry, so the entry
+	 * and every entry after it on the branch leave the transcript a reload builds. Returns the
+	 * entry's id, or undefined when the branch holds no such entry.
+	 */
+	#branchPastAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
 		const branch = this.#host.sessionManager.getBranchView();
 		const persistedEntryId = this.#host.persistedAssistantEntryId(assistantMessage);
 		const branchEntry =
@@ -2593,8 +2612,8 @@ export class TurnRecovery {
 
 	/**
 	 * Whether a fallback entry is passed over: in cooldown, by its own string or by the key of
-	 * `model`, the model it resolves to, or a route a `cyber_policy` refusal closed until the next
-	 * prompt from a person (`cyber-policy-closure.ts`). A cooldown is keyed by the model that
+	 * `model`, the model it resolves to, or a route a `cyber_policy` refusal closed for its
+	 * cooldown (`cyber-policy-closure.ts`). A cooldown is keyed by the model that
 	 * failed, its `provider/id` and route (`noteRetryFallbackCooldown`), so any other spelling that
 	 * resolves to it (an alias such as `pi/<role>`, an id without the catalog revision suffix) is in
 	 * cooldown while that model is.
@@ -2615,8 +2634,8 @@ export class TurnRecovery {
 	 * refusal judges the request's content, and every copy sent again to OpenAI adds a refusal to the
 	 * organization's record, so the call is not retried (the error is not retryable) and the session
 	 * tree's closure keeps every OpenAI route, and every route whose family the catalog cannot tell,
-	 * from every fallback search until the next prompt from a person. A model of a known other family
-	 * may still take the turn.
+	 * from every fallback search for its cooldown (`retry.cyberPolicyCooldownMs`). A model of a known
+	 * other family may still take the turn.
 	 */
 	recordCyberPolicyRefusal(failure: unknown): void {
 		// A call the hold itself held names the code too; only OpenAI's own refusal is recorded.
@@ -2625,7 +2644,7 @@ export class TurnRecovery {
 
 	/**
 	 * Switches off a route the cyber-policy closure holds closed onto the first open, keyed fallback
-	 * candidate. Unpinned: the primary comes back once a person's prompt ends the closure.
+	 * candidate. Unpinned: the primary comes back once the closure's cooldown has ended.
 	 */
 	async applyCyberPolicyFallback(signal: AbortSignal): Promise<boolean> {
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
@@ -2649,6 +2668,161 @@ export class TurnRecovery {
 			cooldownMs = reason === "UNKNOWN" ? 5 * 60 * 1000 : calculateRateLimitBackoffMs(reason);
 		}
 		this.#host.modelRegistry.suppressSelector(currentSelector, Date.now() + cooldownMs);
+	}
+
+	/**
+	 * Whether `message` starts a cyber_policy walk: it failed on OpenAI's `cyber_policy` refusal, or on
+	 * a call the hold held (whose text names the code too), and the session tree's closure holds the
+	 * model in use. Only this walk takes a refused reply that holds output (`isHardErrorFallbackEligible`)
+	 * and drops it, with the synthetic result of each of its tool calls, before it switches
+	 * (`#dropRefusedTurn`); every other failure keeps the replay veto.
+	 */
+	#isCyberPolicyWalk(message: AssistantMessage): boolean {
+		return (
+			message.stopReason === "error" &&
+			AIError.isCyberPolicyRefusal(message) &&
+			this.#host.cyberPolicyClosure?.().isClosed(this.#host.model()) === true
+		);
+	}
+
+	/**
+	 * When the registry's cooldown of `candidate` ends (`noteRetryFallbackCooldown`), by the entry's own
+	 * string or by the model it resolves to; undefined when only the cyber_policy hold holds it.
+	 */
+	#fallbackCooldownEnd(selector: RetryFallbackSelector, candidate: Model): number | undefined {
+		const registry = this.#host.modelRegistry;
+		const ends = [
+			registry.selectorSuppressedUntil(selector.raw),
+			registry.selectorSuppressedUntil(formatModelStringWithRouting(candidate)),
+		].filter((end): end is number => end !== undefined);
+		return ends.length === 0 ? undefined : Math.max(...ends);
+	}
+
+	/**
+	 * Waits for the soonest cooldown of the candidates a walk passed over to end: `endsAt`, a registry
+	 * cooldown's end, or the end of the cyber_policy hold, whichever comes first. No bound applies: the
+	 * turn goes on once a model of its chain can take it. The wait is the retry's own: `auto_retry_start`
+	 * with the delay (0 for the hold alone, whose end the session tree's closure keeps), then a wait that
+	 * `abortRetry()` ends. "cancelled": an abort or a newer prompt ended it, and the retry saga is closed.
+	 */
+	async #waitForFallbackCooldown(
+		endsAt: number | undefined,
+		failedMessage: AssistantMessage,
+	): Promise<"waited" | "cancelled"> {
+		const closure = this.#host.cyberPolicyClosure?.();
+		const generation = this.#host.promptGeneration();
+		const waitController = new AbortController();
+		this.#retryAbortController?.abort();
+		this.#retryAbortController = waitController;
+		const delayMs = endsAt === undefined ? undefined : Math.max(0, endsAt - Date.now());
+		await this.#host.emitSessionEvent({
+			type: "auto_retry_start",
+			attempt: this.#retryAttempt,
+			maxAttempts: cfgRetry.get(this.#host.settings).maxRetries,
+			delayMs: delayMs ?? 0,
+			errorMessage: failedMessage.errorMessage || "Unknown error",
+			errorId: failedMessage.errorId,
+		});
+		// Settled once the first wait ends, which stops the other.
+		const settled = new AbortController();
+		const signal = AbortSignal.any([waitController.signal, settled.signal]);
+		const waits: Promise<void>[] = [];
+		if (delayMs !== undefined) waits.push(sleepLong(delayMs, signal).catch(() => {}));
+		if (closure?.active) {
+			const holdEnded = Promise.withResolvers<void>();
+			const stop = closure.onChange(() => {
+				if (!closure.active) holdEnded.resolve();
+			});
+			signal.addEventListener(
+				"abort",
+				() => {
+					stop();
+					holdEnded.resolve();
+				},
+				{ once: true },
+			);
+			waits.push(holdEnded.promise);
+		}
+		if (waits.length > 0 && !signal.aborted) await Promise.race(waits);
+		settled.abort();
+		if (waitController.signal.aborted) {
+			if (this.#retryAbortController === waitController) {
+				await this.#endCancelledRetry(failedMessage, this.#retryCancelStopsTurn);
+			}
+			return "cancelled";
+		}
+		if (this.#retryAbortController === waitController) this.#retryAbortController = undefined;
+		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
+			await this.#endCancelledRetry(failedMessage, this.#host.abortInProgress() && this.#retryCancelStopsTurn);
+			return "cancelled";
+		}
+		return "waited";
+	}
+
+	/**
+	 * Takes the reply a cyber_policy refusal ended out of the turn, with every message after it (the
+	 * synthetic `executed: false` result of each tool call in it), from the active context and from the
+	 * stored branch, so the walk's retry sends none of it and a resume brings none of it back. Returns
+	 * the step that puts both back as they were, for a walk that then switches to nothing.
+	 */
+	async #dropRefusedTurn(message: AssistantMessage): Promise<() => void> {
+		const messages = [...this.#host.agent.state.messages];
+		const index = messages.findLastIndex(
+			candidate => candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, message),
+		);
+		// Each message leaves the branch once it is written, so none is written to the kept branch after.
+		for (const dropped of index < 0 ? [message] : messages.slice(index)) {
+			await this.#host.waitForSessionMessagePersistence(dropped);
+		}
+		const leafBefore = this.#host.sessionManager.getLeafId();
+		if (index >= 0) this.#host.agent.replaceMessages(messages.slice(0, index));
+		this.#branchPastAssistantTurn(message);
+		return () => {
+			this.#host.withBashBranchTransition(() => {
+				if (leafBefore === null) this.#host.sessionManager.resetLeaf();
+				else this.#host.sessionManager.branch(leafBefore);
+			});
+			this.#host.agent.replaceMessages(messages);
+		};
+	}
+
+	/**
+	 * Makes the context fit `candidate`, a fallback whose window cannot hold it, for example after
+	 * OpenAI's remote compaction, which `candidate` cannot read. The session's own
+	 * compaction methods run in their configured order with `candidate` active, so each method and
+	 * summary model is chosen for the model that reads the result, the history behind the remote
+	 * compaction is compacted rather than its placeholder, and the cyber_policy hold holds every call
+	 * the compaction makes to an OpenAI route. They run with Auto-Compact off too. A method whose result
+	 * still does not fit hands on to the next one. The model the walk is on is active again on return.
+	 * True when the context fits `candidate`.
+	 */
+	async #compactForFallback(candidate: Model): Promise<boolean> {
+		const sourceModel = this.#host.model();
+		const methods = resolveCompactionMethodOrder(cfgCompactionMethodOrder.get(this.#host.settings));
+		await this.#host.setModelWithProviderSessionReset(candidate);
+		try {
+			let methodIndex = 0;
+			while (methodIndex < methods.length) {
+				const compactionBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+				// No continuation of its own: the walk's retry goes on with the turn.
+				const result = await this.#host.runAutoCompaction("overflow", false, {
+					suppressContinuation: true,
+					phase: "mid_turn",
+					methodIndex,
+					fallbackFit: true,
+				});
+				if (this.#host.contextFitsModel(candidate)) return true;
+				const compaction = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+				const committed = compaction !== compactionBefore;
+				// Nothing from `methodIndex` on changed the history, so a later call finds the same.
+				if (!committed && result.historyRewritten !== true) return false;
+				const used = committed && compaction?.method ? methods.indexOf(compaction.method) : -1;
+				methodIndex = Math.max(methodIndex, used) + 1;
+			}
+			return false;
+		} finally {
+			if (sourceModel) await this.#host.setModelWithProviderSessionReset(sourceModel);
+		}
 	}
 
 	/**
@@ -3181,7 +3355,7 @@ export class TurnRecovery {
 		currentSelector: string,
 		failedMessage: AssistantMessage,
 		options?: RetryModelFallbackOptions,
-	): Promise<boolean> {
+	): Promise<boolean | "cancelled"> {
 		const ceiling = this.#host.thinkingLevelCeiling();
 		const latestAssistant = options?.preserveFailedTurn
 			? failedMessage
@@ -3239,6 +3413,15 @@ export class TurnRecovery {
 		// the failed request's error.
 		const excludedMessage = options?.preserveFailedTurn ? undefined : failedMessage;
 		const reason = `Request failed: ${failedMessage.errorMessage ?? "provider returned an error without details"}`;
+		// After OpenAI's cyber_policy refusal (`#isCyberPolicyWalk`) the walk takes a refused reply that
+		// holds output, and drops it from the turn before it switches.
+		const cyberPolicyWalk = this.#isCyberPolicyWalk(failedMessage);
+		// What this pass passed over that a later pass can take (see the end of the walk): a candidate
+		// whose window cannot hold the context, the soonest end of a candidate's cooldown, and whether
+		// the cyber_policy hold alone holds a candidate.
+		let unfitSeen = false;
+		let cooldownEndsAt: number | undefined;
+		let heldByClosure = false;
 		// The candidates the credit hold below passes over while a refusal's
 		// fallback credit is live, in chain order.
 		const heldEntries: RetryFallbackEntry[] = [];
@@ -3256,7 +3439,12 @@ export class TurnRecovery {
 				// refusal walk: each hop is a model the walk has already been refused
 				// on, and the budget no longer stops it.
 				if (this.#refusedInTurn(candidate)) continue;
-				if (this.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
+				if (this.isRetryFallbackEntrySuppressed(selector, candidate)) {
+					const endsAt = this.#fallbackCooldownEnd(selector, candidate);
+					if (endsAt === undefined) heldByClosure = true;
+					else cooldownEndsAt = Math.min(cooldownEndsAt ?? endsAt, endsAt);
+					continue;
+				}
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and
 				// must never be applied as one: `findRetryFallbackCandidates` excludes
@@ -3320,10 +3508,13 @@ export class TurnRecovery {
 				// A candidate whose effort floor exceeds the per-spawn ceiling would be
 				// clamped UP past the cap by its model floor — skip it entirely.
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) continue;
-				// Skip a candidate whose window cannot hold the retry context. The
+				// Pass over a candidate whose window cannot hold the retry context. The
 				// failed assistant is excluded only when retry removes it; preserved
-				// unexecuted-tool turns remain part of the request (issue #8065).
-				if (!this.#host.contextFitsModel(candidate, excludedMessage)) {
+				// unexecuted-tool turns remain part of the request (issue #8065). A later
+				// pass compacts for it (`compactUnfit`, below).
+				const fitsCandidate = this.#host.contextFitsModel(candidate, excludedMessage);
+				if (!fitsCandidate && !options?.compactUnfit) {
+					unfitSeen = true;
 					continue;
 				}
 				// A session restricted to an OAuth account pool throws for a provider
@@ -3343,7 +3534,8 @@ export class TurnRecovery {
 					);
 					if (candidateUsage === "stale") return false;
 					if (candidateUsage && isUsageSpent(candidateUsage)) {
-						return this.#switchFromSpentFallback({
+						const restoreRefusedTurn = cyberPolicyWalk ? await this.#dropRefusedTurn(failedMessage) : undefined;
+						const switched = await this.#switchFromSpentFallback({
 							candidate,
 							selector,
 							role,
@@ -3356,15 +3548,30 @@ export class TurnRecovery {
 							usageReadStale,
 							withUsageReadSignal,
 						});
+						if (!switched) restoreRefusedTurn?.();
+						return switched;
 					}
+				}
+				// The refused reply leaves the turn before the switch, so what the switch and its
+				// listeners write (`retry_fallback_applied`) lands on the branch the retry keeps.
+				const restoreRefusedTurn = cyberPolicyWalk ? await this.#dropRefusedTurn(failedMessage) : undefined;
+				if (!fitsCandidate && !(await this.#compactForFallback(candidate))) {
+					restoreRefusedTurn?.();
+					if (usageReadStale()) return false;
+					continue;
 				}
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
 				const previousTools = [...this.#host.agent.state.tools];
-				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
-					...options,
-					reason,
-				});
+				let applied = false;
+				try {
+					applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
+						...options,
+						reason,
+					});
+				} finally {
+					if (!applied) restoreRefusedTurn?.();
+				}
 				// Redemption replays the refused request's frozen `system` and `tools`. If the
 				// swap rebuilt either, the fallback model would be prompted with, and call tools
 				// through, a surface the agent no longer runs: send a fresh request instead.
@@ -3390,7 +3597,17 @@ export class TurnRecovery {
 			}
 		}
 
-		return false;
+		// No candidate was taken. When a same-model retry follows, it goes on with the turn. Otherwise
+		// the turn does not end on a chain that has a model it can still take: the next pass compacts
+		// for the first candidate the context does not fit, and when every candidate left is in
+		// cooldown the walk waits for the soonest cooldown to end, however long, and walks again.
+		if (options?.sameModelRetryAvailable === true) return false;
+		if (unfitSeen)
+			return this.#tryRetryModelFallback(currentSelector, failedMessage, { ...options, compactUnfit: true });
+		if (cooldownEndsAt === undefined && !heldByClosure) return false;
+		const waited = await this.#waitForFallbackCooldown(cooldownEndsAt, failedMessage);
+		if (waited === "cancelled") return "cancelled";
+		return this.#tryRetryModelFallback(currentSelector, failedMessage, options);
 	}
 
 	/**
@@ -3586,7 +3803,10 @@ export class TurnRecovery {
 	 * model switch cannot fix or must not replay: cancellations (abort-flavored
 	 * errors are not model faults), context overflow (compaction's job),
 	 * classifier refusals (chain consult is handled on the retryable path with
-	 * `pinFallback`), and turns that already emitted replay-unsafe output.
+	 * `pinFallback`), and turns that already emitted replay-unsafe output — except
+	 * a cyber_policy walk's (`#isCyberPolicyWalk`): OpenAI's refusal ends the reply
+	 * before any tool call in it runs and leaves nothing to keep, so the walk drops
+	 * the reply, with the synthetic result of each of its tool calls, and goes on.
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
@@ -3612,7 +3832,7 @@ export class TurnRecovery {
 		if (!textAmbiguousOverflow && AIError.isContextOverflow(message, contextWindow)) {
 			return false;
 		}
-		if (this.#hasReplayUnsafeOutput(message)) return false;
+		if (this.#hasReplayUnsafeOutput(message) && !this.#isCyberPolicyWalk(message)) return false;
 		const currentSelector = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
 		return this.retryFallbackChainKeys(currentSelector).some(
 			role => this.findRetryFallbackCandidates(role, currentSelector).length > 0,
@@ -4313,7 +4533,7 @@ export class TurnRecovery {
 					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
 				}
 				const excludeProvider = longUsageLimitFallback ? currentModel.provider : undefined;
-				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
+				const walk = await this.#tryRetryModelFallback(currentSelector, message, {
 					excludeProvider,
 					pinFallback: classifierRefusal,
 					refusalWalk: classifierRefusal,
@@ -4321,6 +4541,9 @@ export class TurnRecovery {
 					wrapAround: longUsageLimitFallback,
 					sameModelRetryAvailable: deferToSameModel,
 				});
+				// An abort or a newer prompt ended the walk's wait for a cooldown, which closed the saga.
+				if (walk === "cancelled") return false;
+				switchedModel = walk;
 				// After a long usage limit, the check before the call this switch
 				// leads to keeps the walk's exclusion.
 				if (switchedModel && excludeProvider !== undefined) this.#walkExcludedProvider = excludeProvider;

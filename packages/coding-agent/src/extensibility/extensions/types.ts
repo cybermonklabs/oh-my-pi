@@ -599,6 +599,13 @@ export interface ExtensionModelQuery {
 	 * identity. Compare it; do not persist it (the vocabulary tracks new releases).
 	 */
 	family(model: Model): string;
+	/**
+	 * Whether the session tree's `cyber_policy` hold closes `model` now: true from OpenAI's
+	 * `cyber_policy` refusal until its cooldown (`retry.cyberPolicyCooldownMs`) ends, for an OpenAI
+	 * model and one whose family the catalog cannot tell; false for every other model, and for
+	 * every model while no hold stands. No request goes to a model this answers true for.
+	 */
+	heldByCyberPolicy(model: Model): boolean;
 }
 
 /** Runtime host mode exposed to Pi-compatible extensions. */
