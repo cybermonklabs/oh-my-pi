@@ -604,10 +604,13 @@ impl<'s> Parser<'s> {
 	/// The quoted construct starting at `c` (`'`, `"` or a backquote).
 	/// `dq`: inside double quotes (single quotes are literal there).
 	fn quoted_part(&mut self, c: u8, dq: bool) -> PResult<Id<Part>> {
+		// bash's `parse_matched_pair` starts at the line `line_number` holds
+		// once the quote is read: the quote's own line, also when it opens
+		// a line.
+		self.bump();
 		let line = self.bash_line();
 		match c {
 			b'\'' if !dq => {
-				self.bump();
 				let mut s = SmallBytes::new();
 				loop {
 					let buf: &'s [u8] = self.buf;
@@ -639,7 +642,6 @@ impl<'s> Parser<'s> {
 				}
 			},
 			b'"' => {
-				self.bump();
 				let parts = self.parts_until_line(Stop::DQuote { all: false }, line)?;
 				Ok(self.t.group_part(GroupPk::DQuote, parts))
 			},
@@ -664,11 +666,10 @@ impl<'s> Parser<'s> {
 		Span::new(at, at)
 	}
 
-	/// `` `…` ``: the raw text (bash keeps it verbatim) and its body, parsed
-	/// from the text with `\$`, `` \` ``, `\\` (and `\"` inside `"…"`)
-	/// unescaped.
+	/// `` `…` `` after its opening backquote: the raw text (bash keeps it
+	/// verbatim) and its body, parsed from the text with `\$`, `` \` ``,
+	/// `\\` (and `\"` inside `"…"`) unescaped.
 	fn backquote(&mut self, line: u32, dq: bool) -> PResult<Id<Part>> {
-		self.bump();
 		let text_lo = self.off();
 		let mut text = Vec::new();
 		loop {
@@ -713,7 +714,8 @@ impl<'s> Parser<'s> {
 		}
 		let body = super::sub_parse_list(&mut self.t, &code, self.feat, text_lo, self.depth)
 			.ok_or_else(|| self.too_deep())?;
-		Ok(self.t.comsub(ComsubKind::Backtick, body, &text))
+		let span = Span::new(text_lo.saturating_sub(1), self.off());
+		Ok(self.t.comsub(ComsubKind::Backtick, body, &text, span))
 	}
 
 	/// Parts up to the terminator of `stop`.
@@ -881,10 +883,16 @@ impl<'s> Parser<'s> {
 				{
 					acc.flush(&mut self.t);
 					if stop == Stop::Text(TextMode::Arith) {
-						// Arithmetic: double quotes are removed.
+						// Arithmetic: double quotes are removed. A
+						// `DroppedQuote` on each side keeps where they were:
+						// bash expands the inside as a string of its own.
 						self.bump();
+						let open = self.t.dropped_quote();
+						acc.push(&mut self.t, open);
 						let inner = self.parts_until_line(Stop::DQuote { all: false }, line)?;
 						self.t.kid_run(acc.mark, inner);
+						let close = self.t.dropped_quote();
+						acc.push(&mut self.t, close);
 					} else if matches!(stop, Stop::Brace { dq: true, pat: false, .. }) {
 						// `"${v:+x="\p"}"`: every backslash in these quotes quotes.
 						self.bump();
@@ -1043,32 +1051,38 @@ impl<'s> Parser<'s> {
 		}
 		let body = super::sub_parse_list(&mut self.t, &text, self.feat, lo, self.depth)
 			.ok_or_else(|| self.too_deep())?;
-		Ok(self.t.comsub(ComsubKind::Dollar, body, &text))
+		let span = Span::new(lo.saturating_sub(2), self.off());
+		Ok(self.t.comsub(ComsubKind::Dollar, body, &text, span))
 	}
 
 	/// `$(` seen: parse the command substitution.
 	fn dollar_paren(&mut self) -> PResult<Id<Part>> {
+		let lo = self.off().saturating_sub(2);
 		let (body, text) = self.comsub(b')', false)?;
-		Ok(self.t.comsub(ComsubKind::Dollar, body, &text))
+		Ok(self
+			.t
+			.comsub(ComsubKind::Dollar, body, &text, Span::new(lo, self.off())))
 	}
 
-	/// `${ ` / `${|` seen: a nofork command substitution.
+	/// `${ ` / `${|` seen (`value`: `${|`): a nofork command substitution.
 	fn funsub(&mut self, value: bool) -> PResult<Id<Part>> {
+		let lo = self.off().saturating_sub(if value { 3 } else { 2 });
 		let (body, text) = self.comsub(b'}', value)?;
 		let kind = if value {
 			ComsubKind::ValueSub
 		} else {
 			ComsubKind::NoFork
 		};
-		Ok(self.t.comsub(kind, body, &text))
+		Ok(self.t.comsub(kind, body, &text, Span::new(lo, self.off())))
 	}
 
 	/// `<(` / `>(` at the cursor.
 	fn procsub(&mut self, output: bool) -> PResult<Id<Part>> {
+		let lo = self.off();
 		self.bump();
 		self.bump();
 		let (body, _) = self.comsub(b')', false)?;
-		Ok(self.t.procsub(output, body))
+		Ok(self.t.procsub(output, body, Span::new(lo, self.off())))
 	}
 
 	/// `"${a+'$('\'}"`: between the literal quotes of a `${…}` word inside
@@ -1446,7 +1460,8 @@ impl<'s> Parser<'s> {
 		Ok((offset, Some(self.t.arith(Span::new(lo2, hi2), &len, false))))
 	}
 
-	/// Read one word in `mode` until end of input ([`parse_text`]).
+	/// Read one word in `mode` until end of input
+	/// ([`parse_text`](crate::bash::syntax::parse_text)).
 	pub(super) fn text_word(&mut self, mode: TextMode) -> PResult<Id<shape::Word>> {
 		self.lx.extglob = false;
 		let lo = self.off();
@@ -1524,9 +1539,10 @@ fn word_end_in_quote(rest: &[u8]) -> Option<usize> {
 }
 
 /// Length of the run at the start of `rest` before the first byte that is
-/// `special`. Under a charset flag ([`Features::multibyte`]) the bytes after
-/// a character's first byte never end the run, and a character cut by the
-/// end of `rest` is left to the byte-at-a-time path.
+/// `special`. Under a charset flag
+/// ([`Features::multibyte`](crate::bash::syntax::Features::multibyte)) the
+/// bytes after a character's first byte never end the run, and a character cut
+/// by the end of `rest` is left to the byte-at-a-time path.
 #[inline]
 fn run_len(
 	feat: crate::bash::syntax::Features,

@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { ServerWebSocket } from "bun";
 import { streamSimple } from "@oh-my-pi/pi-ai";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { type as schemaType } from "@oh-my-pi/omptype";
 import { streamOpenAIResponses, type OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type {
@@ -57,6 +61,125 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expect(result.content).toMatchObject([{ type: "text", text: "HTTP" }]);
 		expect(fixture.httpRequests).toHaveLength(1);
 		expect(fixture.upgrades).toHaveLength(0);
+	});
+
+	// Each WebSocket send (the first, a transient-stream retry, a fallback) reads the model-call guards before it
+	// goes out. Called past the call's own checkpoint, a held model sends nothing over WebSocket or HTTP; with no
+	// hold the same call sends one WebSocket request (the control).
+	it.each([
+		["sends nothing over the WebSocket while a model-call hold stands", true],
+		["sends the WebSocket request when no hold stands (control)", false],
+	])("%s", async (_name, held) => {
+		const fixture = endpoint();
+		const removeGuard = addModelCallGuard({ refuse: () => (held ? "held: cyber_policy" : undefined) });
+		try {
+			const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+				...fixture.options,
+				preferWebsockets: true,
+			}).result();
+
+			expect(fixture.requests).toHaveLength(held ? 0 : 1);
+			expect(fixture.httpRequests).toHaveLength(0);
+			expect(result.stopReason).toBe(held ? "error" : "stop");
+		} finally {
+			removeGuard();
+		}
+	});
+
+	// A first-frame stale anchor makes the session send the request again with the complete history (see "retries
+	// explicit first-frame stale anchors" below). That resend reads the model-call guards in the same step as its
+	// frame, like every other send: a refusal another call of the session tree records while the anchored frame
+	// waits for its answer holds it. The control records no refusal and recovers on the resend.
+	it.each([
+		["holds the stale-anchor resend when another call records a refusal meanwhile", true],
+		["sends the stale-anchor resend when no refusal is recorded (control)", false],
+	])("%s", async (_name, refused) => {
+		let held = false;
+		const fixture = endpoint((socket, _body, index) => {
+			if (index === 1) {
+				send(socket, textEvents("FIRST", "resp_first"));
+				return;
+			}
+			if (index === 2) {
+				// Another call of the session tree meets a refusal while this anchored frame waits for its answer.
+				if (refused) held = true;
+				send(socket, [
+					{ type: "error", error: { code: "previous_response_not_found", message: "Response expired" } },
+				]);
+				return;
+			}
+			send(socket, textEvents("RECOVERED", "resp_recovered"));
+		});
+		const removeGuard = addModelCallGuard({
+			refuse: candidate => (held && candidate.id === fixture.model.id ? "held: cyber_policy" : undefined),
+		});
+		try {
+			const options = { ...fixture.options, preferWebsockets: true };
+			const first = await streamSimple(fixture.model, fixture.context, options).result();
+			expect(first.stopReason).toBe("stop");
+			const context: Context = {
+				messages: [...fixture.context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
+			};
+			const second = await streamSimple(fixture.model, context, options).result();
+
+			expect(fixture.requests).toHaveLength(refused ? 2 : 3);
+			expect(fixture.httpRequests).toHaveLength(0);
+			expect(second.stopReason).toBe(refused ? "error" : "stop");
+			if (refused) expect(second.errorMessage).toContain("held: cyber_policy");
+			else expect(second.content).toMatchObject([{ type: "text", text: "RECOVERED" }]);
+		} finally {
+			removeGuard();
+		}
+	});
+
+	// With request debugging on, the frame's dump is written after the provider's read and before the frame. The
+	// read in the frame's send step holds a refusal another call records meanwhile: here it lands on the event
+	// loop's next turn after this call's first read, which the dump's file writes let run before the frame. With
+	// no dump (the control) nothing yields between the read and the frame, so the frame goes out first.
+	it.each([
+		["holds the first frame when a refusal lands while its request dump is written", true],
+		["sends the first frame when no dump separates it from the read (control)", false],
+	])("%s", async (_name, dump) => {
+		const fixture = endpoint();
+		const previousFlag = Bun.env.PI_REQ_DEBUG;
+		const previousCwd = process.cwd();
+		const dumpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ws-guard-dump-"));
+		process.chdir(dumpDir);
+		if (dump) Bun.env.PI_REQ_DEBUG = "1";
+		else delete Bun.env.PI_REQ_DEBUG;
+		let held = false;
+		let refusalScheduled = false;
+		const removeGuard = addModelCallGuard({
+			refuse: candidate => {
+				if (candidate.id !== fixture.model.id) return undefined;
+				if (!refusalScheduled) {
+					refusalScheduled = true;
+					// Another call of the session tree records a refusal on the event loop's next turn.
+					setImmediate(() => {
+						held = true;
+					});
+				}
+				return held ? "held: cyber_policy" : undefined;
+			},
+		});
+		try {
+			const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+				...fixture.options,
+				preferWebsockets: true,
+			}).result();
+
+			expect(fixture.upgrades).toHaveLength(1);
+			expect(fixture.requests).toHaveLength(dump ? 0 : 1);
+			expect(fixture.httpRequests).toHaveLength(0);
+			expect(result.stopReason).toBe(dump ? "error" : "stop");
+			if (dump) expect(result.errorMessage).toContain("held: cyber_policy");
+		} finally {
+			removeGuard();
+			process.chdir(previousCwd);
+			if (previousFlag === undefined) delete Bun.env.PI_REQ_DEBUG;
+			else Bun.env.PI_REQ_DEBUG = previousFlag;
+			await fs.rm(dumpDir, { recursive: true, force: true });
+		}
 	});
 
 	it("runs an explicit WS payload hook for an already-aborted request without connecting", async () => {
@@ -1353,8 +1476,12 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			onResponse: async () => {
 				const socket = fixture.sockets.get(1)!;
 				const frame = JSON.stringify({ type: "response.created", response: { id: "overflow" } });
-				// Fill the actual 4096-frame channel before a reader owns the exchange.
-				for (let index = 0; index <= 4096; index++) socket.send(frame);
+				// Fill the actual 4096-frame channel before a reader owns the exchange. Cork the burst so the
+				// 4097 frames go out in a few large writes: under gVisor, 4097 separate small writes on loopback
+				// TCP arrive too slowly for the queue to overflow before the test times out.
+				socket.cork(() => {
+					for (let index = 0; index <= 4096; index++) socket.send(frame);
+				});
 				await fixture.waitForClosed(1);
 			},
 		}).result();
@@ -1440,5 +1567,51 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expect(fixture.requests).toHaveLength(8);
 		expect(fixture.requests.at(-1)?.body.previous_response_id).toBeUndefined();
 		expect(fixture.upgrades).toHaveLength(1);
+	});
+});
+
+describe("standard OpenAI Responses WebSocket dispatch hold", () => {
+	it("holds the handshake and each response.create frame, and no deadline counts the held time", async () => {
+		const fixture = endpoint();
+		// Date.now is mocked so the held time can cross the first-event budget
+		// without a real wait; each hold is released from its own call.
+		let now = Date.now();
+		const clock = spyOn(Date, "now").mockImplementation(() => now);
+		try {
+			let asked = Promise.withResolvers<void>();
+			let gate = Promise.withResolvers<void>();
+			const options: OpenAIResponsesOptions = {
+				...fixture.options,
+				preferWebsockets: true,
+				streamFirstEventTimeoutMs: 200,
+				beforeDispatch: () => {
+					asked.resolve();
+					return gate.promise;
+				},
+			};
+			// A fresh socket: the handshake itself waits for the hold.
+			const first = streamOpenAIResponses(fixture.model, fixture.context, options).result();
+			await asked.promise;
+			expect(fixture.upgrades).toHaveLength(0);
+			expect(fixture.requests).toHaveLength(0);
+			now += 10_000;
+			gate.resolve();
+			expect((await first).stopReason).toBe("stop");
+			expect(fixture.upgrades).toHaveLength(1);
+			expect(fixture.requests).toHaveLength(1);
+			// The reused socket opens nothing; its frame waits for the hold instead.
+			asked = Promise.withResolvers<void>();
+			gate = Promise.withResolvers<void>();
+			const second = streamOpenAIResponses(fixture.model, fixture.context, options).result();
+			await asked.promise;
+			expect(fixture.requests).toHaveLength(1);
+			now += 10_000;
+			gate.resolve();
+			expect((await second).stopReason).toBe("stop");
+			expect(fixture.upgrades).toHaveLength(1);
+			expect(fixture.requests).toHaveLength(2);
+		} finally {
+			clock.mockRestore();
+		}
 	});
 });

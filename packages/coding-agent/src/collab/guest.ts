@@ -23,13 +23,18 @@ import * as path from "node:path";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
+import { isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "@oh-my-pi/pi-tui/overlays/agent-hub";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentRegistry } from "../registry/agent-registry";
+import { settingsStoreMask } from "../secrets/session-store-mask";
 import type { AgentSessionEvent } from "../session/agent-session";
-import type { SessionEntry } from "../session/session-entries";
+import { applyEntryPatches } from "../session/entry-patches";
+import { type SessionEntry, sessionEntryLeafId } from "../session/session-entries";
+import { maskSessionEntry } from "../session/session-entry-mask";
 import { mintSessionId, SessionManager } from "../session/session-manager";
-import { FileSessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
+import { assertSessionsOnDisk, COLLAB_REPLICA_DISK_ONLY_REASON } from "../session/session-storage-config";
 import { shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 import { emitSubagentFrame } from "../utils/event-bus";
 import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mirror";
@@ -163,6 +168,16 @@ export function reconcileGuestSnapshotHostState(ctx: GuestSnapshotActivityReconc
 		return;
 	}
 	reconcileGuestIdleHostState(ctx, false);
+}
+
+/**
+ * Refuse a guest join unless sessions use file storage. The replica is a local
+ * file (see `#finalizeSnapshot`) loaded through the guest's own session
+ * storage; any other backend would resume an empty session in its place
+ * instead of the host's transcript.
+ */
+export function assertCollabReplicaStorage(): void {
+	assertSessionsOnDisk(defaultSessionStorage(), "/join", COLLAB_REPLICA_DISK_ONLY_REASON);
 }
 
 /** Streamed text of a text or thinking block; `undefined` for blocks speech never reads. */
@@ -326,6 +341,7 @@ export class CollabGuestLink {
 		const parsed = parseCollabLink(link);
 		if ("error" in parsed) throw new Error(parsed.error);
 		if (this.#ctx.collabGuest || this.#left) throw new Error("Already in a collab session (/leave first)");
+		assertCollabReplicaStorage();
 		this.#roomId = parsed.roomId;
 		this.#writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;
 		this.#returnSessionFile = this.#ctx.sessionManager.getSessionFile() ?? null;
@@ -520,7 +536,19 @@ export class CollabGuestLink {
 			parentSession: pending.header.id,
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(pending.header),
 		};
-		const lines = [header, ...pending.entries].map(entry => JSON.stringify(entry)).join("\n");
+		// An entry whose parent the snapshot lacks goes on from the leaf the entries
+		// before it leave, as a live entry goes on from the replica's leaf (#applyFrame).
+		const held = new Set<string>();
+		for (const entry of pending.entries) held.add(entry.id);
+		let leafId: string | null = null;
+		for (const entry of pending.entries) {
+			if (entry.parentId !== null && !held.has(entry.parentId)) entry.parentId = leafId;
+			leafId = sessionEntryLeafId(entry);
+		}
+		// The replica is this guest's session store, so its own session's setting and agent dir mask it,
+		// as `createAgentSession` binds that session's manager.
+		const mask = settingsStoreMask(this.#ctx.settings, this.#ctx.sessionManager.getCwd());
+		const lines = [header, ...pending.entries].map(entry => JSON.stringify(maskSessionEntry(entry, mask))).join("\n");
 		const storage = new FileSessionStorage();
 		this.#replicaLease ??= storage.claimSession(this.#replicaId, replicaPath) ?? undefined;
 		// Published atomically: `omp gc` reads the replica's header to find its
@@ -638,18 +666,44 @@ export class CollabGuestLink {
 	#applyFrame(frame: CollabFrame): void {
 		switch (frame.t) {
 			case "entry": {
+				const entry = frame.entry;
+				const sessionManager = this.#ctx.sessionManager;
+				// A host of an older release sends each entry with the parent its
+				// own session gives it, and that parent can be an entry no host
+				// sends: the `tool_execution_start` record before each tool result,
+				// model usage, a mode change. (A newer host links the entry to the
+				// nearest earlier entry it sends: `nearestReplicatedId` in host.ts.)
+				// The replica's model context is built by walking parent links, so
+				// a link to an entry the replica lacks would end the walk there and
+				// drop all the history above it. The entries between the replica's
+				// leaf and this one on the host's path are ones guests never get,
+				// so it goes on from the leaf, the parent a newer host sends. The
+				// entry is the guest's own copy, parsed from the frame.
+				if (entry.parentId !== null && !sessionManager.getEntry(entry.parentId)) {
+					entry.parentId = sessionManager.getLeafId();
+				}
 				// Entries are never rendered directly — rendering is events-only
 				// (prevents double-render). They keep the replica file, the agent's
 				// message array (/dump, context estimates), and todos current.
-				this.#ctx.sessionManager.ingestReplicatedEntry(frame.entry);
-				if (frame.entry.type === "message") {
-					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, frame.entry.message]);
-				} else if (frame.entry.type === "compaction" || frame.entry.type === "branch_summary") {
-					// Compaction/branch entries rewrite the host's model context: the
-					// pre-boundary transcript collapses behind a summary. Appending
-					// the entry alone leaves the replica holding the stale full
-					// history, so rebuild the message array from the ingested entries
-					// exactly as the host does after appendCompaction/branchWithSummary
+				sessionManager.ingestReplicatedEntry(entry);
+				if (isEntryPatchRecord(entry)) {
+					// An `entry_patch` record sets fields on entries the replica
+					// holds, as the host's patchEntries did (an elided `content`, a
+					// tool result's `prunedAt`), so the messages built from them
+					// change too. The record is a `custom` entry: never shown.
+					if (applyEntryPatches([entry], { get: id => sessionManager.getEntry(id) })) {
+						this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+					}
+				} else if (entry.type === "message") {
+					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, entry.message]);
+				} else if (entry.type !== "model_change" && entry.type !== "thinking_level_change") {
+					// Every other entry changes the host's model context other than
+					// by appending one message: a compaction or branch summary
+					// collapses the history behind it, a `/clear` boundary drops it,
+					// and the builder places or leaves out a custom message and the
+					// context notebook. Appending the entry alone leaves the replica
+					// a stale context, so rebuild the message array from the
+					// ingested entries exactly as the host does after such an entry
 					// (session-maintenance.ts, agent-session.ts).
 					this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
 				}

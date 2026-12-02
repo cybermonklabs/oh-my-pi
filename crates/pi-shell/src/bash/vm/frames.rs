@@ -3,9 +3,11 @@
 //! The blob holds execution position only. The root shell's tables (its
 //! function scopes, `$?`, `PIPESTATUS`, `$!`, job table, `getopts`
 //! progress, `ulimit` values, cwd) and the kernel's counters (`next_vpid`,
-//! `next_job`, `$RANDOM`, `$SECONDS` base) and child-process table are in
-//! the store at all times; restore reads them there, with or without a
-//! blob. A subshell vproc's scopes, overlay and fields are execution
+//! `next_job`, the shell's `$RANDOM` and `$SECONDS` base) and child-process
+//! table are in the store at all times; restore reads them there, with or
+//! without a blob. A forked vproc's scopes, global state (its
+//! [`crate::bash::Image`], as what it changed from the root's) and fields
+//! (its own `$RANDOM` and `$SECONDS` base among them) are execution
 //! position and are in the blob.
 //!
 //! Layout: a postcard [`Header`] (magic `OBF1`, IR version, frames version,
@@ -23,17 +25,17 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use bstr::{BStr, BString};
+use bstr::BString;
 use serde::{Deserialize, Serialize};
 
 use super::{
 	CallOutcome, Cx, Kernel, Shell, host_stdio,
 	proc::{
 		Atom, Awaited, ExecState, Frame, FrameKind, JobState, Live, LoopRec, PendingSub,
-		PendingWrite, Probe, ProbeResult, RedirProgress, Run, Saved, Scratch, ScratchIo, ScratchZsh,
-		ScriptKind, Stage, Target, Vproc,
+		PendingWrite, Probe, ProbeResult, RedirProgress, Run, Saved, Saves, Scratch, ScratchIo,
+		ScratchZsh, ScriptKind, Stage, Target, Vproc,
 	},
-	state::{self, Overlay, Root, Scope},
+	state::{self, Root, Scope},
 };
 use crate::bash::{
 	engine::Engine,
@@ -43,20 +45,22 @@ use crate::bash::{
 	fs::FileKind,
 	host::{Host, StdFd},
 	ids::{CallId, ModeId, RunId, UnitId, Vpid},
+	image::ImageDiff,
 	ir::{
 		AssignVal, CondIr, IR_VERSION, Op, OpIr, Opcode, Part, RedirTargetIr, SpawnKind, SubIr, Unit,
 		materialize,
 	},
 	mem::{Capture, MemEnd, MemImage, MemObj},
-	signal::{SigSet, Signal},
+	signal::SigSet,
 	snapshot::{ExternalizeReport, Lost, RestoreOpts, RestoreReport},
-	store::{BlobSlot, Change, Key, MiscKey, Record, StateStore, StoreError, Table, TrapKey},
+	store::{BlobSlot, Change, Key, MiscKey, Record, StateStore, StoreError, Table},
 };
 
 /// Version of the [`Image`] layout; part of the header and the build id.
-/// Also bumped when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains a
-/// variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 30;
+/// Raised with every change to it (a field of a serialized type, an enum
+/// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
+/// a variant: an exec target holds it by index.
+pub const FRAMES_VERSION: u32 = 61;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -71,29 +75,52 @@ struct Header {
 
 #[derive(Serialize, Deserialize)]
 struct Image {
-	seq:       u64,
-	next_run:  u64,
-	next_call: u64,
-	next_cmd:  u64,
-	paused:    bool,
-	mask:      u64,
-	rr:        u32,
+	seq:         u64,
+	next_run:    u64,
+	next_call:   u64,
+	next_cmd:    u64,
+	paused:      bool,
+	mask:        u64,
+	rr:          u32,
 	/// The scheduler's unfinished slice (vproc, ops left).
-	slice:     Option<(Vpid, u32)>,
+	slice:       Option<(Vpid, u32)>,
 	/// The control's wake count (the `at` marks of blocked vprocs refer
 	/// to it).
-	wakes:     u64,
-	done:      Vec<(RunId, i32)>,
-	results:   Vec<(CallId, CallOutcome)>,
-	procs:     Vec<ProcImage>,
+	wakes:       u64,
+	done:        Vec<(RunId, i32)>,
+	results:     Vec<(CallId, CallOutcome)>,
+	procs:       Vec<ProcImage>,
 	/// Fd objects, referred to by index.
-	fd_objs:   Vec<FdObjImage>,
+	fd_objs:     Vec<FdObjImage>,
 	/// Engine memory objects, referred to by index.
-	mems:      Vec<MemImage>,
+	mems:        Vec<MemImage>,
 	/// Background jobs still deciding on their pid ([`Kernel::bangs`]).
-	bangs:     Vec<super::proc::Bang>,
+	bangs:       Vec<super::proc::Bang>,
 	/// Their commands' redirections still deciding ([`Kernel::deferrals`]).
-	deferrals: Vec<super::proc::Deferral>,
+	deferrals:   Vec<super::proc::Deferral>,
+	/// `extdebug` stages waiting to be skipped ([`Kernel::debug_skips`]).
+	debug_skips: Vec<super::proc::DebugSkip>,
+	/// The take-in's state ([`Kernel::exits_asked`], [`Kernel::exits_taken`],
+	/// `Shell::taking_in`, `Shell::fresh`): a builtin that asked stays
+	/// parked across a snapshot, so its ask and its answer go with it.
+	take_in:     TakeInImage,
+	/// Subshells dying of a signal, not reaped yet ([`Kernel::deaths`]).
+	deaths:      Vec<(Vpid, crate::bash::signal::Signal)>,
+	/// Subshell notices held for a redirection's end
+	/// ([`Kernel::held_notices`]).
+	held:        Vec<(Vpid, u32, BString)>,
+	/// The vpids reserved for the stages of background pipeline jobs
+	/// ([`Kernel::stage_vpids`]).
+	stages:      Vec<(Vpid, Vec<Vpid>)>,
+}
+
+/// The take-in's state, as the image keeps it ([`Image::take_in`]).
+#[derive(Serialize, Deserialize)]
+struct TakeInImage {
+	asked: Vec<Vpid>,
+	taken: Vec<Vpid>,
+	asks:  Vec<super::TakeIn>,
+	fresh: Vec<Vpid>,
 }
 
 /// One fd object.
@@ -248,29 +275,43 @@ struct ProcImage {
 	pending_traps: SigSet,
 	stopped:       bool,
 	transient:     bool,
-	/// This vproc's EXIT trap has already been started (a forked subshell
-	/// has no `Run` to keep the flag on).
-	exit_trap_run: bool,
+	/// This vproc still runs its EXIT trap when it ends (a forked subshell
+	/// has no `Run` to keep the flag on, and a forked compound bash ends
+	/// with `sh_exit` never runs one).
+	exit_trap_due: bool,
 	procsubs:      Vec<(u32, i32)>,
 	coprocs:       Vec<super::proc::Coproc>,
 	restore_opts:  Vec<BString>,
 	trace_base:    u32,
 	/// `$BASH_SUBSHELL`.
 	subshell:      u32,
+	/// The forking shell's loops it runs inside (`Vproc::outer_loops`).
+	outer_loops:   u16,
 	/// `BASH_COMMAND`: the unit (written to the store) and syntax node; a
 	/// trap action that runs after the restore still names the trapped
 	/// command.
 	command:       Option<(UnitId, u32)>,
+	/// bash's `this_command_name` ([`Vproc::command_name`]).
+	command_name:  Option<super::proc::CommandName>,
+	/// bash's `trap_saved_exit_value` ([`Vproc::trap_saved`]).
+	trap_saved:    i32,
 	/// Pushes onto bash's call-stack arrays.
 	calls:         Vec<super::callstack::Call>,
 	/// The pseudo-signal traps the vproc set itself.
 	own_traps:     super::proc::OwnTraps,
+	/// A `break` from `${ }` or `${| }` waiting for its loop: its command
+	/// may be parked.
+	pending_break: Option<super::proc::PendingBreak>,
+	/// The signals it ignores as an asynchronous command.
+	async_ignored: super::proc::AsyncIgnored,
 	/// Current mode (the root's is also `MiscKey::Mode`).
 	mode:          ModeId,
 	/// zsh state (sticky emulation, frames' restores).
 	zsh:           Option<Box<super::proc::VprocZsh>>,
 	/// Host lineage (a detached tree stays detached after a restore).
 	lineage:       crate::bash::host::Lineage,
+	/// A forked vproc's `$RANDOM` generator and `$SECONDS` origin.
+	clock:         Option<super::proc::Clock>,
 	/// What the vproc was parked on and the wake count then: a restored
 	/// shell schedules exactly as the externalized one would have (no
 	/// second `Blocked`, same interleaving).
@@ -284,8 +325,14 @@ struct Fields {
 	cwd:        BString,
 	status:     i32,
 	pipestatus: Vec<i32>,
-	overlay:    Overlay,
+	/// Its global state, against the root's when saved
+	/// ([`crate::bash::Image::diff`]).
+	image:      ImageDiff,
 	jobs:       super::proc::JobTable,
+	/// The facts of `jobs`' jobs ([`crate::bash::store::Job::facts`]),
+	/// which their serialized form leaves out: by job id, those that have
+	/// any.
+	job_facts:  Vec<(crate::bash::ids::JobId, Vec<crate::bash::store::JobFact>)>,
 	last_bg:    super::proc::LastBg,
 	getopts:    super::proc::GetoptsState,
 	rlimits:    Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>,
@@ -317,10 +364,11 @@ struct FrameImage {
 	enters:            Vec<(u32, u64)>,
 	cases:             Vec<(BString, bool)>,
 	times:             Vec<super::proc::TimeMark>,
-	redirs:            Vec<Vec<SavedImage>>,
+	redirs:            Vec<SavesImage>,
 	scratch:           Option<ScratchImage>,
 	line_shift:        u32,
 	debug_pc:          Option<u32>,
+	no_debug_trap:     bool,
 	debug_trap_local:  bool,
 	err_trap_local:    bool,
 	return_trap_local: bool,
@@ -328,8 +376,12 @@ struct FrameImage {
 	debug_errexit:     bool,
 	err_reported:      bool,
 	ignore_errexit:    bool,
-	subshell_line:     Option<u32>,
+	command_loop:      bool,
+	fork_line:         Option<u32>,
+	parse_level:       super::proc::ParseLevel,
 	getopts:           super::proc::GetoptsState,
+	/// A [`FrameKind::Cat`] frame's capture: its memory object.
+	capture:           Option<u32>,
 }
 
 /// A saved fd: the fd object it held.
@@ -337,6 +389,14 @@ struct FrameImage {
 struct SavedImage {
 	fd:   i32,
 	prev: Option<u32>,
+}
+
+/// A frame's redirection entry ([`super::proc::Saves`]): the saved fds and
+/// a bash `( … )`'s own `{var}`s still to forget at its fork.
+#[derive(Serialize, Deserialize)]
+struct SavesImage {
+	fds:  Vec<SavedImage>,
+	vars: Option<Vec<super::proc::VarFd>>,
 }
 
 /// An in-flight command substitution and its capture (a memory object).
@@ -366,7 +426,13 @@ struct ScratchImage {
 	probing:      Option<Probe>,
 	input:        Vec<u8>,
 	saved:        Vec<SavedImage>,
+	/// A bash `( … )`'s own `{var}` redirections made so far
+	/// ([`ScratchIo::var_fds`]).
+	var_fds:      Option<Vec<super::proc::VarFd>>,
 	children:     Vec<(Vpid, Option<i32>)>,
+	/// How the stages of a pipeline the shell waits for ended so far
+	/// ([`super::proc::PipelineWait::procs`]).
+	procs:        super::proc::JobProcs,
 	inline:       Option<super::proc::InlineStage>,
 }
 
@@ -387,7 +453,7 @@ fn scratch_image(
 		let mut state = ExecState::clone(e);
 		match &mut sc.live {
 			Live::Task(task) => {
-				state.checkpoint = task.checkpoint();
+				state.checkpoint = task.checkpoint().map(Vec::into_boxed_slice);
 				if state.checkpoint.is_none()
 					&& let Some(Awaited::Task(native)) = state.waiting
 				{
@@ -402,6 +468,7 @@ fn scratch_image(
 			| Live::Path(_)
 			| Live::Open(_)
 			| Live::File(_)
+			| Live::Write(_)
 			| Live::OpenDir(_)
 			| Live::Dir(_)
 			| Live::Spawn(_)
@@ -420,6 +487,7 @@ fn scratch_image(
 	match &sc.live {
 		live if live.is_idempotent_fs() => report.reissued_fs += 1,
 		Live::File(file) => report.lost.push(Lost::Pending { vpid, kind: file.kind() }),
+		Live::Write(w) => report.lost.push(Lost::Pending { vpid, kind: w.0.kind() }),
 		Live::Open(_) => report
 			.lost
 			.push(Lost::Pending { vpid, kind: FileKind::Pipe }),
@@ -463,8 +531,10 @@ fn scratch_image(
 		probing: sc.probing().cloned(),
 		input: io.map_or_default(|io| io.input.clone()),
 		saved: saved_image(io.map_or_default(|io| io.saved.as_slice()), fds),
+		var_fds: io.and_then(|io| io.var_fds.as_deref().cloned()),
 		children: sc.children.clone(),
-		inline: sc.inline,
+		procs: sc.pipeline.as_ref().map_or_default(|p| p.procs.clone()),
+		inline: sc.inline(),
 	}
 }
 
@@ -484,7 +554,7 @@ impl Shell {
 		// Subshells a host submitted since the last step become vprocs (and
 		// proc records) first.
 		self.adopt(cx);
-		self.k.sync_root(cx.store, &self.procs[0]);
+		self.k.sync_root(cx.store, &mut self.procs[0]);
 		// The root's frames pop every scope they pushed: a restored shell
 		// must count the empty ones too.
 		self.k.root.materialize(cx.store);
@@ -504,8 +574,16 @@ impl Shell {
 				funcs.push(*unit);
 			}
 		})?;
-		for ov in self.procs.iter().filter_map(|p| p.overlay.as_ref()) {
-			for rec in ov.records.values().flatten() {
+		// A forked vproc's global state, as what it changed from the
+		// root's: shared records cost nothing.
+		let base = cx.store.snapshot()?;
+		let mut diffs: Vec<Option<ImageDiff>> = self
+			.procs
+			.iter()
+			.map(|p| p.image.as_ref().map(|image| image.diff(&base)))
+			.collect();
+		for diff in diffs.iter().flatten() {
+			for rec in diff.records() {
 				if let Record::Func { unit, .. } = rec {
 					funcs.push(*unit);
 				}
@@ -524,7 +602,7 @@ impl Shell {
 		let mut procs = Vec::with_capacity(self.procs.len());
 		let mut runs = Vec::new();
 		let mut fds = FdImager::default();
-		for p in &mut self.procs {
+		for (p, diff) in self.procs.iter_mut().zip(&mut diffs) {
 			let mut frames = Vec::with_capacity(p.frames.len());
 			for f in &mut p.frames {
 				if let Some(unit) = &f.unit
@@ -546,10 +624,18 @@ impl Shell {
 					enters: f.enters.clone(),
 					cases: f.cases.clone(),
 					times: f.times.clone(),
-					redirs: f.redirs.iter().map(|r| saved_image(r, &mut fds)).collect(),
+					redirs: f
+						.redirs
+						.iter()
+						.map(|r| SavesImage {
+							fds:  saved_image(&r.fds, &mut fds),
+							vars: r.vars.as_deref().cloned(),
+						})
+						.collect(),
 					scratch,
 					line_shift: f.line_shift,
 					debug_pc: f.debug_pc,
+					no_debug_trap: f.flags.no_debug_trap(),
 					debug_trap_local: f.debug_trap_local,
 					err_trap_local: f.err_trap_local,
 					return_trap_local: f.return_trap_local,
@@ -557,8 +643,14 @@ impl Shell {
 					debug_errexit: f.debug_errexit,
 					err_reported: f.err_reported,
 					ignore_errexit: f.ignore_errexit,
-					subshell_line: f.subshell_line,
+					command_loop: f.flags.command_loop(),
+					fork_line: f.fork_line,
+					parse_level: f.flags.parse_level(),
 					getopts: f.getopts.as_deref().cloned().unwrap_or_default(),
+					capture: match &f.kind {
+						FrameKind::Cat { capture } => Some(fds.capture(capture)),
+						_ => None,
+					},
 				});
 			}
 			for (fd, h) in p.fds.iter() {
@@ -586,16 +678,22 @@ impl Shell {
 				},
 				None => None,
 			};
-			let fields = p.overlay.as_ref().map(|overlay| Fields {
-				scopes:     p.scopes.clone(),
-				cwd:        p.cwd.clone(),
-				status:     p.status,
+			let fields = diff.take().map(|image| Fields {
+				scopes: p.scopes.clone(),
+				cwd: p.cwd.clone(),
+				status: p.status,
 				pipestatus: p.pipestatus.clone(),
-				overlay:    overlay.clone(),
-				jobs:       p.jobs.clone(),
-				last_bg:    p.last_bg,
-				getopts:    p.getopts.clone(),
-				rlimits:    p.rlimits.clone(),
+				image,
+				jobs: p.jobs.clone(),
+				job_facts: p
+					.jobs
+					.iter()
+					.map(|j| (j.id, j.facts()))
+					.filter(|(_, facts)| !facts.is_empty())
+					.collect(),
+				last_bg: p.last_bg,
+				getopts: p.getopts().clone(),
+				rlimits: p.rlimits().to_vec(),
 			});
 			procs.push(ProcImage {
 				vpid: p.vpid,
@@ -608,18 +706,24 @@ impl Shell {
 				pending_traps: p.pending_traps,
 				stopped: p.stopped,
 				transient: p.transient,
-				exit_trap_run: p.exit_trap_run,
-				procsubs: p.procsubs.clone(),
-				coprocs: p.coprocs.clone(),
-				restore_opts: p.restore_opts.clone(),
+				exit_trap_due: p.exit_trap_due,
+				procsubs: p.procsubs().to_vec(),
+				coprocs: p.coprocs().to_vec(),
+				restore_opts: p.rare().restore_opts.clone(),
 				trace_base: p.trace_base,
 				subshell: p.subshell,
+				outer_loops: p.outer_loops,
 				command,
+				command_name: p.command_name,
+				trap_saved: p.trap_saved,
 				calls: p.calls.clone(),
 				own_traps: p.own_traps,
+				pending_break: p.pending_break.as_deref().copied(),
+				async_ignored: p.async_ignored,
 				mode: p.mode,
 				zsh: p.zsh.clone(),
 				lineage: p.lineage,
+				clock: p.clock,
 				blocked: p.blocked.as_ref().map(|b| (b.key.clone(), b.at)),
 			});
 		}
@@ -648,6 +752,16 @@ impl Shell {
 			mems: fds.mems,
 			bangs: k.bangs.clone(),
 			deferrals: k.deferrals.clone(),
+			debug_skips: k.debug_skips.clone(),
+			take_in: TakeInImage {
+				asked: k.exits_asked.clone(),
+				taken: k.exits_taken.clone(),
+				asks:  self.taking_in.clone(),
+				fresh: self.fresh.clone(),
+			},
+			deaths: k.deaths.clone(),
+			held: k.held_notices.clone(),
+			stages: k.stage_vpids.clone(),
 		};
 		let mut bytes = postcard::to_stdvec(&header).map_err(ExtError::Encode)?;
 		bytes.extend_from_slice(&postcard::to_stdvec(&image).map_err(ExtError::Encode)?);
@@ -671,12 +785,24 @@ impl Shell {
 	/// [`RestoreError::Incompatible`] for frames of another IR version or
 	/// engine build (retry with `drop_frames`), [`RestoreError::Corrupt`] /
 	/// [`RestoreError::InvalidUnit`] for undecodable or inconsistent blobs,
-	/// [`RestoreError::MissingUnit`], [`RestoreError::Store`].
+	/// [`RestoreError::MissingUnit`], [`RestoreError::VpidBase`] for a vpid
+	/// base an OS pid can take, [`RestoreError::VpidBaseAtCeiling`] for one
+	/// that leaves no vpid for a child, [`RestoreError::Store`].
 	pub fn restore(
 		engine: &Arc<Engine>,
 		cx: &mut Cx<'_>,
 		opts: RestoreOpts,
 	) -> Result<(Self, RestoreReport), RestoreError> {
+		let base = engine.config().vpid_base;
+		if let Some(limit) = crate::bash::os_pid_limit()
+			&& base < limit
+		{
+			return Err(RestoreError::VpidBase { base, limit });
+		}
+		// The shell takes the base; a child needs a vpid above it.
+		if base >= crate::bash::Vpid::CEILING {
+			return Err(RestoreError::VpidBaseAtCeiling { base });
+		}
 		let root = Root::load(cx.store)?;
 		let argv0 = state::root_misc(cx.store, MiscKey::Argv0)?
 			.map_or_else(|| BString::from("bash"), BString::from);
@@ -690,24 +816,30 @@ impl Shell {
 		let mut k = Kernel::new(engine, root, argv0, shell_pid);
 		// The counters a shell restored from the store alone continues
 		// (`Shell::create` wrote them; the root vproc took the first vpid).
-		let base = engine.config().vpid_base;
-		k.next_vpid = parse_misc(cx.store, MiscKey::NextVpid)?.unwrap_or(base + 1);
+		// `base` was checked above, so `base + 1` is a vpid. A stored next
+		// vpid at or below the base cannot come from this engine (`create`
+		// stores base + 1 and the counter only grows): it starts above the
+		// base, where no vpid is a number an OS pid can take.
+		k.next_vpid =
+			parse_misc(cx.store, MiscKey::NextVpid)?.map_or(base + 1, |n: u32| n.max(base + 1));
 		k.written_vpid = k.next_vpid;
 		k.next_job = parse_misc(cx.store, MiscKey::NextJob)?.unwrap_or(1);
-		k.rand = if opts.reseed_random {
-			let rand = state::Random::new((cx.host.random() & 0xffff_ffff) as u32);
-			k.root.set_misc(cx.store, MiscKey::Random, rand.encode());
-			rand
+		let (rand, plain) = state::root_misc(cx.store, MiscKey::Random)?
+			.and_then(state::parse_random_record)
+			.unwrap_or_default();
+		k.random_plain = plain;
+		k.cells_plain = parse_misc(cx.store, MiscKey::CellsPlain)?.unwrap_or(0);
+		if opts.reseed_random {
+			k.rand = state::Random::new((cx.host.random() & 0xffff_ffff) as u32);
+			k.write_random(cx.store);
 		} else {
-			state::root_misc(cx.store, MiscKey::Random)?
-				.and_then(state::Random::decode)
-				.unwrap_or_default()
-		};
-		k.start_ns = match parse_misc(cx.store, MiscKey::StartNs)? {
-			Some(ns) => ns,
-			None => cx.host.now_ns(),
-		};
-		// The overlays restored below may hold DEBUG/ERR/RETURN actions a
+			k.rand = rand;
+		}
+		let clock = parse_misc::<super::StartRecord>(cx.store, MiscKey::StartNs)?;
+		k.start_ns = clock.map_or_else(|| cx.host.now_ns(), |c| c.start);
+		k.seconds = clock.map_or(0, |c| c.seconds);
+		k.seconds_plain = clock.is_some_and(|c| c.plain);
+		// The images restored below may hold DEBUG/ERR/RETURN actions a
 		// subshell set: `start_trap` takes its full path for them.
 		k.pseudo_traps.note_all();
 		let mut stdio = [None, None, None];
@@ -722,6 +854,8 @@ impl Shell {
 			slice: None,
 			gone: Vec::new(),
 			orphans: Vec::new(),
+			taking_in: Vec::new(),
+			fresh: Vec::new(),
 		};
 		let mut report = RestoreReport::default();
 		let mut restored = false;
@@ -746,11 +880,18 @@ impl Shell {
 		if !restored {
 			shell.lose_running(cx, &mut report)?;
 		}
-		shell.k.sync_root(cx.store, &shell.procs[0]);
+		shell.k.sync_root(cx.store, &mut shell.procs[0]);
 		if let Some(err) = shell.k.root.take_fault() {
 			return Err(RestoreError::Store(err));
 		}
-		reinstall_signal_traps(cx)?;
+		// A restore in a new process starts with default dispositions
+		// (handlers do not survive `exec`): the root asks the host again for
+		// each signal's, its traps' and its own rules' alike.
+		if let Err((sig, source)) =
+			super::untrapped::reinstall(&shell.k, cx, &shell.procs[0]).map_err(RestoreError::Store)?
+		{
+			return Err(RestoreError::SignalSetup { sig, source });
+		}
 		let root = (shell.procs[0].vpid, shell.procs[0].mode);
 		shell
 			.k
@@ -782,6 +923,12 @@ impl Shell {
 		k.ctl.restore_wakes(img.wakes);
 		k.done = img.done.into();
 		k.results = img.results.into_iter().collect();
+		// No vpid twice: the counter starts above every vproc the image brings
+		// back (`restore` raised a stored counter below the base to base + 1;
+		// a live vproc or reserved stage can already hold that or a higher one).
+		if let Some(top) = img.procs.iter().map(|p| p.vpid.0).max() {
+			k.next_vpid = k.next_vpid.max(top.saturating_add(1));
+		}
 		// Only a restored vproc still decides (a job that never settles
 		// would hold its `$!` readers forever).
 		k.bangs = img
@@ -794,6 +941,36 @@ impl Shell {
 			.into_iter()
 			.filter(|d| img.procs.iter().any(|p| p.vpid == d.vproc))
 			.collect();
+		k.debug_skips = img
+			.debug_skips
+			.into_iter()
+			.filter(|s| img.procs.iter().any(|p| p.vpid == s.vproc))
+			.collect();
+		k.deaths = img
+			.deaths
+			.into_iter()
+			.filter(|(v, _)| img.procs.iter().any(|p| p.vpid == *v))
+			.collect();
+		// A job's vproc that was not restored starts no stages.
+		k.stage_vpids = img
+			.stages
+			.into_iter()
+			.filter(|(job, _)| img.procs.iter().any(|p| p.vpid == *job))
+			.collect();
+		if let Some(top) = k
+			.stage_vpids
+			.iter()
+			.flat_map(|(_, stages)| stages)
+			.map(|v| v.0)
+			.max()
+		{
+			k.next_vpid = k.next_vpid.max(top.saturating_add(1));
+		}
+		k.held_notices = img
+			.held
+			.into_iter()
+			.filter(|(v, ..)| img.procs.iter().any(|p| p.vpid == *v))
+			.collect();
 		let built = (0..img.fd_objs.len()).map(|_| None).collect();
 		let mut objs = FdRebuild {
 			objs: img.fd_objs,
@@ -805,6 +982,9 @@ impl Shell {
 			built,
 			stdio,
 		};
+		// The root's global state as saved: a forked vproc's image is what
+		// it changed from it.
+		let base = cx.store.snapshot()?;
 		let mut procs = Vec::with_capacity(img.procs.len());
 		for p in img.procs {
 			let vpid = p.vpid;
@@ -818,14 +998,29 @@ impl Shell {
 				}
 			}
 			let mut vp = if let Some(f) = p.fields {
-				let mut vp = Vproc::new(vpid, p.parent, fds, f.cwd, Some(f.overlay), p.transient);
+				let image = crate::bash::Image::patched(base.clone(), f.image);
+				let mut vp = Vproc::new(vpid, p.parent, fds, f.cwd, Some(image), p.transient);
 				vp.scopes = f.scopes;
 				vp.status = f.status;
 				vp.pipestatus = f.pipestatus;
 				vp.jobs = f.jobs;
+				// Each job found by an index, not a scan per facts record: a
+				// vproc can keep thousands of foreground jobs, each with facts.
+				let at: std::collections::HashMap<_, usize> = vp
+					.jobs
+					.list
+					.iter()
+					.enumerate()
+					.map(|(i, j)| (j.id, i))
+					.collect();
+				for (id, facts) in &f.job_facts {
+					if let Some(job) = at.get(id).and_then(|&i| vp.jobs.list.at_mut(i)) {
+						job.set_facts(facts);
+					}
+				}
 				vp.last_bg = f.last_bg;
-				vp.getopts = f.getopts;
-				vp.rlimits = f.rlimits;
+				vp.set_getopts(f.getopts);
+				vp.set_rlimits(f.rlimits);
 				vp
 			} else {
 				let mut vp = Vproc::new(vpid, p.parent, fds, loaded.cwd.clone(), None, p.transient);
@@ -833,24 +1028,33 @@ impl Shell {
 				vp.pipestatus.clone_from(&loaded.pipestatus);
 				vp.jobs.clone_from(&loaded.jobs);
 				vp.last_bg = loaded.last_bg;
-				vp.getopts.clone_from(&loaded.getopts);
-				vp.rlimits.clone_from(&loaded.rlimits);
+				vp.set_getopts(loaded.getopts().clone());
+				vp.set_rlimits(loaded.rlimits().to_vec());
 				vp
 			};
 			vp.out = p.out.into();
 			vp.pending_traps = p.pending_traps;
 			vp.stopped = p.stopped;
-			vp.exit_trap_run = p.exit_trap_run;
-			vp.procsubs = p.procsubs;
-			vp.coprocs = p.coprocs;
-			vp.restore_opts = p.restore_opts;
+			vp.exit_trap_due = p.exit_trap_due;
+			if !p.procsubs.is_empty() || !p.coprocs.is_empty() || !p.restore_opts.is_empty() {
+				let rare = vp.rare_mut();
+				rare.procsubs = p.procsubs;
+				rare.coprocs = p.coprocs;
+				rare.restore_opts = p.restore_opts;
+			}
 			vp.trace_base = p.trace_base;
 			vp.subshell = p.subshell;
+			vp.outer_loops = p.outer_loops;
 			vp.calls = p.calls;
 			vp.own_traps = p.own_traps;
+			vp.pending_break = p.pending_break.map(Box::new);
+			vp.async_ignored = p.async_ignored;
 			vp.mode = p.mode;
 			vp.zsh = p.zsh;
 			vp.lineage = p.lineage;
+			vp.clock = p.clock;
+			vp.command_name = p.command_name;
+			vp.trap_saved = p.trap_saved;
 			if let Some((id, node)) = p.command {
 				let unit = load_unit(
 					engine,
@@ -893,6 +1097,16 @@ impl Shell {
 					env:               r.env,
 					started:           r.started,
 					exit_trap_started: r.exit_trap_started,
+					// Only a callout's run asks for it, and callouts do not
+					// survive a restore.
+					too_long_to_host:  false,
+					refusals_to_host:  false,
+					// Not in the image: a run starts its first frame from this flag
+					// (`FrameFlags::no_debug_trap`, which is imaged). Only obash's
+					// fault injector, the testkit and the benches take images
+					// (`Shell::externalize`), and none with a callout's subshell
+					// still queued.
+					callout:           false,
 				});
 			}
 			report.runs += vp.runs.len() as u32;
@@ -941,11 +1155,13 @@ impl Shell {
 									| Awaited::Frame
 									| Awaited::Jobs { .. }
 									| Awaited::AllJobs
-									| Awaited::AnyJob,
+									| Awaited::AnyJob { .. },
 								)
 								| None => {},
 							}
-							if state.stage == Stage::Lookup && state.target == Some(Target::Search) {
+							if matches!(state.stage, Stage::Lookup | Stage::FailedLookup)
+								&& state.target == Some(Target::Search)
+							{
 								report.reissued_fs += 1;
 							}
 							state
@@ -960,6 +1176,7 @@ impl Shell {
 							&& img.probing.is_none()
 							&& img.input.is_empty()
 							&& saved.is_empty()
+							&& img.var_fds.is_none()
 						{
 							None
 						} else {
@@ -978,6 +1195,9 @@ impl Shell {
 								zsh: (!img.redir_more.is_empty()).then(|| {
 									Box::new(ScratchZsh { more: img.redir_more, ..ScratchZsh::default() })
 								}),
+								var_fds: img.var_fds.map(Box::new),
+								// Not imaged ([`ScratchIo::child`]).
+								child: None,
 							}))
 						};
 						Some(Box::new(Scratch {
@@ -1004,7 +1224,12 @@ impl Shell {
 							io,
 							live,
 							children: img.children,
-							inline: img.inline,
+							pipeline: (img.inline.is_some() || !img.procs.list.is_empty()).then(|| {
+								Box::new(super::proc::PipelineWait {
+									inline: img.inline,
+									procs:  img.procs,
+								})
+							}),
 							..Scratch::default()
 						}))
 					},
@@ -1013,9 +1238,15 @@ impl Shell {
 				let redirs = f
 					.redirs
 					.into_iter()
-					.map(|r| objs.saved(cx.host, r))
+					.map(|r| Saves { fds: objs.saved(cx.host, r.fds), vars: r.vars.map(Box::new) })
 					.collect();
-				let mut frame = Frame::new(unit, f.pc, f.kind);
+				let mut kind = f.kind;
+				// The capture is the substitution's own buffer: the same memory
+				// object as its `PendingSub::NoFork`.
+				if let (FrameKind::Cat { capture }, Some(i)) = (&mut kind, f.capture) {
+					*capture = objs.capture(i);
+				}
+				let mut frame = Frame::new(unit, f.pc, kind);
 				frame.loops = f.loops;
 				frame.enters = f.enters;
 				frame.cases = f.cases;
@@ -1024,6 +1255,7 @@ impl Shell {
 				frame.scratch = scratch;
 				frame.line_shift = f.line_shift;
 				frame.debug_pc = f.debug_pc;
+				frame.flags.set_no_debug_trap(f.no_debug_trap);
 				frame.debug_trap_local = f.debug_trap_local;
 				frame.err_trap_local = f.err_trap_local;
 				frame.return_trap_local = f.return_trap_local;
@@ -1031,7 +1263,9 @@ impl Shell {
 				frame.debug_errexit = f.debug_errexit;
 				frame.err_reported = f.err_reported;
 				frame.ignore_errexit = f.ignore_errexit;
-				frame.subshell_line = f.subshell_line;
+				frame.flags.set_command_loop(f.command_loop);
+				frame.fork_line = f.fork_line;
+				frame.flags.set_parse_level(f.parse_level);
 				frame.getopts =
 					(f.getopts != super::proc::GetoptsState::default()).then(|| Box::new(f.getopts));
 				if matches!(frame.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }) {
@@ -1049,14 +1283,28 @@ impl Shell {
 		self.procs = procs;
 		self.rr = (img.rr as usize).min(self.procs.len() - 1);
 		self.slice = img.slice;
+		// The take-in of the vprocs restored: a builtin parked on its ask is
+		// answered as it would have been without the snapshot.
+		let restored = |v: &Vpid| self.procs.iter().any(|p| p.vpid == *v);
+		let ti = img.take_in;
+		let asked = ti.asked.into_iter().filter(|v| restored(v)).collect();
+		let taken = ti.taken.into_iter().filter(|v| restored(v)).collect();
+		let asks = ti.asks.into_iter().filter(|t| restored(&t.asker)).collect();
+		let fresh = ti.fresh.into_iter().filter(|v| restored(v)).collect();
+		self.k.exits_asked = asked;
+		self.k.exits_taken = taken;
+		self.taking_in = asks;
+		self.fresh = fresh;
 		Ok(())
 	}
 
 	/// Restored without frames: a child vproc the store lists as running has
-	/// no execution position; it is lost (status 137, its job done, a
-	/// [`Lost::Vproc`] entry). Records of children of vprocs that are gone
-	/// (subshells' children) are dropped, and so are the root's function
-	/// scopes (the calls they belonged to are gone).
+	/// no execution position; it is lost (status 137, its job done with no
+	/// signal recorded, [`super::proc::Job::ended`]: obash did not see how it
+	/// ended, so `jobs` shows `Exit 137`, never `Killed`; a [`Lost::Vproc`]
+	/// entry). Records of children of vprocs that are gone (subshells'
+	/// children) are dropped, and so are the root's function scopes (the
+	/// calls they belonged to are gone).
 	fn lose_running(
 		&mut self,
 		cx: &mut Cx<'_>,
@@ -1078,42 +1326,20 @@ impl Shell {
 				report.lost.push(Lost::Vproc { vpid });
 				self.k.proc_exited(cx.store, vpid, parent, 137);
 				if let Some(job) = self.procs[0].jobs.by_vpid_mut(vpid) {
-					job.state = JobState::Done(137);
-					job.notified = false;
+					job.ended(137, None);
 				}
+			}
+		}
+		// A foreground job's command went with the frames
+		// ([`super::proc::Job::foreground`]): it is done too.
+		for job in self.procs[0].jobs.list.iter_mut() {
+			if job.foreground && job.state == JobState::Running {
+				job.state = JobState::Done(137);
+				job.notified = false;
 			}
 		}
 		Ok(())
 	}
-}
-
-/// Give the host the OS disposition of every trapped or ignored signal in
-/// the root trap table: a restore in a new process starts with default
-/// dispositions (handlers do not survive `exec`), so a trapped signal
-/// would otherwise kill it. `KILL` and `STOP` cannot be trapped; `CHLD`
-/// traps run from the engine (one per reaped child), with no OS handler,
-/// as the `trap` builtin sets them.
-///
-/// # Errors
-///
-/// [`RestoreError::Store`] when the trap table cannot be read,
-/// [`RestoreError::SignalSetup`] when the host refuses a disposition.
-fn reinstall_signal_traps(cx: &mut Cx<'_>) -> Result<(), RestoreError> {
-	let mut traps = Vec::new();
-	cx.store.scan(Table::Trap, &mut |key, rec| {
-		if let (Key::Trap(TrapKey::Signal(sig)), Record::Trap { action, .. }) = (key, rec)
-			&& !matches!(sig, Signal::Kill | Signal::Stop | Signal::Chld)
-		{
-			traps.push((sig, action.clone()));
-		}
-	})?;
-	for (sig, action) in traps {
-		// `Ok(false)`: ignored on entry, which the trap table already says.
-		cx.host
-			.set_signal_trap(sig, Some(BStr::new(&action)))
-			.map_err(|source| RestoreError::SignalSetup { sig, source })?;
-	}
-	Ok(())
 }
 
 fn run_image(r: &Run) -> RunImage {
@@ -1211,7 +1437,7 @@ fn valid(u: &Unit) -> bool {
 				Part::Lit(_)
 				| Part::Quoted(_)
 				| Part::Arith { .. }
-				| Part::BadSubst(_)
+				| Part::BadSubst(..)
 				| Part::AnsiC(_)
 				| Part::Zsh(_)
 				| Part::ComsubSyntax { .. } => true,
@@ -1237,7 +1463,8 @@ fn valid(u: &Unit) -> bool {
 						| OpIr::Indirect
 						| OpIr::PrefixNames { .. }
 						| OpIr::Substr { .. }
-						| OpIr::Transform(_) => true,
+						| OpIr::Transform(_)
+						| OpIr::BadTransform(..) => true,
 					};
 					index_ok && op_ok
 				},
@@ -1344,8 +1571,27 @@ fn valid(u: &Unit) -> bool {
 mod tests {
 	use std::task::{Context, Poll, Waker};
 
-	use super::{FdImager, FdRebuild};
-	use crate::bash::{fd::FdRef, mem::MemObj};
+	use super::{FRAMES_VERSION, FdImager, FdRebuild, Header, IR_VERSION, MAGIC, check};
+	use crate::bash::{engine::Engine, error::Incompatibility, fd::FdRef, mem::MemObj};
+
+	/// A blob of this IR but another frames layout is refused as another
+	/// build's; one of another IR names both versions.
+	#[test]
+	fn the_header_check_refuses_another_layout() {
+		let header = |ir, frames| Header {
+			magic: MAGIC,
+			ir,
+			frames,
+			build: Engine::build_id(),
+			runs: Vec::new(),
+		};
+		assert_eq!(check(&header(IR_VERSION, FRAMES_VERSION)), Ok(()));
+		assert_eq!(check(&header(IR_VERSION, FRAMES_VERSION - 1)), Err(Incompatibility::Build));
+		assert_eq!(
+			check(&header(IR_VERSION - 1, FRAMES_VERSION)),
+			Err(Incompatibility::IrVersion { found: IR_VERSION - 1, expected: IR_VERSION })
+		);
+	}
 
 	#[test]
 	fn a_pipe_and_its_shared_ends_survive_an_image() {

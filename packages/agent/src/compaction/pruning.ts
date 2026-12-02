@@ -2,23 +2,28 @@
  * Tool output pruning utilities for compaction.
  */
 
-import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { Tokenizer } from "../tokenizer";
-import type { AgentMessage, AgentToolCall } from "../types";
+import type { AgentMessage } from "../types";
 import type { SessionEntry, SessionMessageEntry } from "./entries";
 import { invalidateMessageCache } from "./message-cache";
 import { type ConvertToLlm, defaultConvertToLlm, getMessageFromEntry } from "./messages";
 import {
-	collectToolCallsById,
 	getToolResultMessage,
 	isProtectedToolResult,
 	isSkillReadToolResult,
+	type PrefixToolCallCache,
 	type ProtectedToolMatcher,
+	resolveBoundaryIndex,
+	SentToolCalls,
 } from "./tool-protection";
 import { isAlternateFormReadSelector, splitReadSelector } from "./utils";
 
 /** Bound warm-cache pruning by the provider's prompt-cache lookback window. */
 export interface CacheLookbackConfig {
+	/** Model reading this history. Append-only models never prune tool results. */
+	model?: Model;
 	/**
 	 * Prompt-cache lookback of the model the next request goes to, in block
 	 * positions (catalog `prompt-cache-lookback`; Anthropic: 20). When set,
@@ -57,10 +62,17 @@ export interface PruneConfig extends CacheLookbackConfig {
 	 * Compaction boundary: the `firstKeptEntryId` of the latest compaction on
 	 * the branch. Entries at indices BEFORE this id are summarized away and never
 	 * sent to the model, so mutating them only churns persisted history without
-	 * shrinking the prompt — they are skipped. Undefined = no compaction (the
+	 * shrinking the prompt — they are skipped. `""` (a compaction that kept no
+	 * entry) puts the boundary at that compaction. Undefined = no compaction (the
 	 * whole branch is sent).
 	 */
 	keepBoundaryId?: string;
+	/**
+	 * The session's cache of the tool calls before {@link keepBoundaryId}, kept
+	 * across passes (see {@link PrefixToolCallCache}). Undefined = each pass
+	 * indexes those calls itself on its first miss.
+	 */
+	prefixToolCalls?: PrefixToolCallCache;
 	/**
 	 * Prompt-cache guard. When set, a tool result whose all-message suffix
 	 * (tokens of every message after it) EXCEEDS this is part of the warm,
@@ -81,37 +93,38 @@ export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
 	pruneUseless: true,
 };
 
+/** One tool result a prune pass blanked in place, with what replaying the blanking needs. */
+export interface ToolResultPrune {
+	/** Session entry id of the blanked `toolResult` message. */
+	readonly entryId: string;
+	/** Placeholder text now standing in for the result. */
+	readonly notice: string;
+	/** {@link ToolResultMessage.prunedAt} stamped by the pass. */
+	readonly prunedAt: number;
+}
+
 export interface PruneResult {
 	prunedCount: number;
 	tokensSaved: number;
 	/**
-	 * Restore every result this pass blanked. Pruning mutates entries in place,
-	 * so a caller whose persistence of the pruned history fails calls this to keep
-	 * memory matching what is durable.
+	 * Every result this pass blanked in place. Callers persist these instead of
+	 * the rewritten history; {@link blankToolResult} replays one onto a freshly
+	 * loaded copy of its entry.
 	 */
-	undo(): void;
+	pruned: readonly ToolResultPrune[];
 }
 
-const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, undo: () => {} };
+const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, pruned: [] };
 
-/** Blank `message` to `notice`, returning the step that restores it. */
-function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): () => void {
-	const { content, prunedAt: previousPrunedAt } = message;
+/**
+ * Replace `message`'s content with `notice` in place and stamp `prunedAt`: the
+ * single shape every tool-result prune (both passes, their session replay,
+ * advisor eviction) produces.
+ */
+export function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): void {
 	message.content = [{ type: "text", text: notice }];
 	message.prunedAt = prunedAt;
 	invalidateMessageCache(message as AgentMessage);
-	return () => {
-		message.content = content;
-		message.prunedAt = previousPrunedAt;
-		invalidateMessageCache(message as AgentMessage);
-	};
-}
-
-/** Combine per-message restore steps into one {@link PruneResult.undo}. */
-function undoAll(steps: Array<() => void>): () => void {
-	return () => {
-		for (const step of steps) step();
-	};
 }
 
 /** Exact placeholder written over a superseded tool result. */
@@ -173,10 +186,13 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	/**
 	 * Compaction boundary (`firstKeptEntryId` of the latest compaction). Entries
 	 * before it are summarized away and never sent, so they are skipped in every
-	 * path — including the idle flush — to avoid pointless history churn.
+	 * path — including the idle flush — to avoid pointless history churn. `""`
+	 * (a compaction that kept no entry) puts the boundary at that compaction.
 	 * Undefined = no compaction (the whole branch is sent).
 	 */
 	keepBoundaryId?: string;
+	/** The session's cache of the tool calls before {@link keepBoundaryId} (same contract as {@link PruneConfig.prefixToolCalls}). */
+	prefixToolCalls?: PrefixToolCallCache;
 	/** Tool-result protection matchers (same contract as {@link PruneConfig.protectedTools}). */
 	protectedTools: ProtectedToolMatcher[];
 }
@@ -294,46 +310,6 @@ export const MIN_PRUNE_TOKENS = 50;
 function estimatePrunedSavings(tokens: number, notice: string): number {
 	const noticeTokens = Math.ceil(notice.length / 4);
 	return Math.max(0, tokens - noticeTokens);
-}
-
-/**
- * Resolve the array index of the compaction boundary (`keepBoundaryId`). Entries
- * before this index are summarized away by the latest compaction and never sent,
- * so prune passes must not mutate them. Returns 0 when there is no boundary (no
- * compaction → whole branch is sent) or the id is absent from `entries`.
- */
-function resolveBoundaryIndex(entries: readonly SessionEntry[], keepBoundaryId: string | undefined): number {
-	if (keepBoundaryId === undefined) return 0;
-	for (let i = entries.length - 1; i >= 0; i--) {
-		if (entries[i].id === keepBoundaryId) return i;
-	}
-	return 0;
-}
-
-/**
- * Tool-call lookup for results in the sent region `entries[start, end)`.
- * Calls there are indexed eagerly; the summarized-away prefix is indexed only
- * on the first miss, so lookups match a whole-branch scan while the common
- * case never walks history the boundary already excludes.
- */
-class SentToolCalls {
-	readonly #entries: readonly SessionEntry[];
-	readonly #start: number;
-	readonly #sent: Map<string, AgentToolCall>;
-	#prefix: Map<string, AgentToolCall> | undefined;
-
-	constructor(entries: readonly SessionEntry[], start: number) {
-		this.#entries = entries;
-		this.#start = start;
-		this.#sent = collectToolCallsById(entries, start);
-	}
-
-	get(id: string): AgentToolCall | undefined {
-		const call = this.#sent.get(id);
-		if (call !== undefined || this.#start === 0) return call;
-		this.#prefix ??= collectToolCallsById(this.#entries, 0, this.#start);
-		return this.#prefix.get(id);
-	}
 }
 
 interface SupersedeCandidate {
@@ -454,8 +430,10 @@ export function pruneSupersededToolResults(
 	tokenizer: Tokenizer,
 	config: SupersedePruneConfig,
 ): PruneResult {
+	if (isAppendOnlyModel(config.model)) return NOTHING_PRUNED;
+
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
-	const toolCalls = new SentToolCalls(entries, boundaryIndex);
+	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.prefixToolCalls);
 	const candidates = config.supersedeKey
 		? collectSupersededResults(
 				entries,
@@ -530,8 +508,11 @@ export function pruneSupersededToolResults(
 	for (const candidate of toPrune) tokensSaved += estimatePrunedSavings(candidate.tokens, candidate.notice);
 
 	const prunedAt = Date.now();
-	const steps = toPrune.map(candidate => blankToolResult(candidate.message, candidate.notice, prunedAt));
-	return { prunedCount: toPrune.length, tokensSaved, undo: undoAll(steps) };
+	const pruned = toPrune.map(candidate => {
+		blankToolResult(candidate.message, candidate.notice, prunedAt);
+		return { entryId: candidate.entry.id, notice: candidate.notice, prunedAt };
+	});
+	return { prunedCount: pruned.length, tokensSaved, pruned };
 }
 
 export function pruneToolOutputs(
@@ -539,6 +520,8 @@ export function pruneToolOutputs(
 	tokenizer: Tokenizer,
 	config: PruneConfig = DEFAULT_PRUNE_CONFIG,
 ): PruneResult {
+	if (isAppendOnlyModel(config.model)) return NOTHING_PRUNED;
+
 	let accumulatedTokens = 0;
 	let tokensSaved = 0;
 
@@ -546,7 +529,7 @@ export function pruneToolOutputs(
 	// Entries before the compaction boundary are summarized away (never sent)
 	// and are never prune candidates, so no pass below walks them.
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
-	const toolCalls = new SentToolCalls(entries, boundaryIndex);
+	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.prefixToolCalls);
 	const supersededMessages = config.supersedeKey
 		? new Set(
 				collectSupersededResults(
@@ -653,16 +636,17 @@ export function pruneToolOutputs(
 	}
 
 	const prunedAt = Date.now();
-	const steps = candidates.map(candidate => {
+	const pruned = candidates.map(candidate => {
 		const notice = candidate.superseded
 			? SUPERSEDED_NOTICE
 			: candidate.useless
 				? USELESS_NOTICE
 				: createPrunedNotice(candidate.tokens);
-		return blankToolResult(candidate.entry.message as ToolResultMessage, notice, prunedAt);
+		blankToolResult(candidate.entry.message as ToolResultMessage, notice, prunedAt);
+		return { entryId: candidate.entry.id, notice, prunedAt };
 	});
 
-	return { prunedCount: candidates.length, tokensSaved, undo: undoAll(steps) };
+	return { prunedCount: pruned.length, tokensSaved, pruned };
 }
 
 /**

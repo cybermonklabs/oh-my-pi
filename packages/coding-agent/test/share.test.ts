@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
+import type { AssistantMessage, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
+import { DEEP_LEVELS, nestedChain, nestingOf } from "../../ai/test/helpers/deep-nesting";
 import type { SessionData } from "../src/export/html";
 import {
 	buildShareSnapshot,
@@ -10,8 +13,18 @@ import {
 	shareSession,
 } from "../src/export/share";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
-import type { SessionEntry, SessionHeader } from "../src/session/session-entries";
+import { isColdEntry } from "../src/session/cold-entries";
+import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "../src/session/exit-diagnostics";
+import {
+	CURRENT_SESSION_VERSION,
+	type SessionEntry,
+	type SessionHeader,
+	type SessionInitEntry,
+} from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
+import { FileSessionStorage } from "../src/session/session-storage";
+import { SqlSessionStorage } from "../src/session/sql-session-storage";
+import type { SubagentSpawnSpec } from "../src/task/spawn-spec";
 
 const IV_LENGTH = 12;
 const TEST_MAX_SEALED_BYTES = 4_000;
@@ -109,6 +122,83 @@ describe("sealToFit", () => {
 		expect(flat).toContain("[image omitted from share]");
 		expect(flat).toContain("see screenshot");
 	});
+
+	// JSON.stringify gives out at 40,000 levels and structuredClone with it; a recursive trim at about 22,800.
+	test("trims a snapshot holding a tool result nested deeper than JSON.stringify recurses, and keeps the source whole", async () => {
+		const key = await makeKey();
+		const image = randomHex(2_000);
+		const text = randomHex(10_000);
+		const entry = {
+			type: "message",
+			id: "r1",
+			parentId: null,
+			timestamp: "2026-06-12T00:00:00.000Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "inspect",
+				content: [
+					{ type: "text", text },
+					{ type: "image", data: image, mimeType: "image/png" },
+				],
+				details: nestedChain({ leaf: "bottom" }),
+				isError: false,
+				timestamp: 1,
+			},
+		} as unknown as SessionEntry;
+		const data = sessionData([entry], "r1");
+
+		const { sealed, truncated } = await sealToFit(key, data, TEST_MAX_SEALED_BYTES);
+
+		expect(truncated).toBe(true);
+		expect(sealed.byteLength).toBeLessThanOrEqual(TEST_MAX_SEALED_BYTES);
+		const opened = (await open(key, sealed)).entries[0] as Extract<SessionEntry, { type: "message" }>;
+		const message = opened.message as ToolResultMessage;
+		const trimmed = (message.content[0] as TextContent).text;
+		expect(trimmed.startsWith(text.slice(0, 512))).toBe(true);
+		expect(trimmed.endsWith("\n…[truncated for share]")).toBe(true);
+		expect(trimmed.length).toBeLessThan(text.length);
+		expect(message.content[1]).toEqual({ type: "text", text: "[image omitted from share]" });
+		expect(nestingOf(message.details)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
+		// The trim works on its own copy: the session's entry keeps its text, its image and its details.
+		const source = (entry as Extract<SessionEntry, { type: "message" }>).message as ToolResultMessage;
+		expect(source.content).toEqual([
+			{ type: "text", text },
+			{ type: "image", data: image, mimeType: "image/png" },
+		]);
+		expect(nestingOf(source.details)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
+	}, 20_000);
+
+	// A tool result's `details` can be an object that writes itself through `toJSON` (a class instance a tool
+	// returned); the depth check reads no `toJSON`, so the seal must still write what one returns past
+	// `JSON.stringify`'s 40,000 levels.
+	test("seals a tool result whose details write a value nested 50,000 levels through toJSON", async () => {
+		const key = await makeKey();
+		const entry = {
+			type: "message",
+			id: "r1",
+			parentId: null,
+			timestamp: "2026-06-12T00:00:00.000Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "inspect",
+				content: [{ type: "text", text: "ok" }],
+				details: { toJSON: () => nestedChain({ leaf: "bottom" }) },
+				isError: false,
+				timestamp: 1,
+			},
+		} as unknown as SessionEntry;
+
+		const { sealed, truncated } = await sealToFit(key, sessionData([entry], "r1"), SERVER_MAX_SEALED_BYTES);
+
+		expect(truncated).toBe(false);
+		const opened = (await open(key, sealed)).entries[0] as Extract<SessionEntry, { type: "message" }>;
+		expect(nestingOf((opened.message as ToolResultMessage).details)).toEqual({
+			levels: DEEP_LEVELS,
+			bottom: { leaf: "bottom" },
+		});
+	}, 30_000);
 });
 
 describe("buildShareSnapshot", () => {
@@ -157,6 +247,91 @@ describe("buildShareSnapshot", () => {
 
 		expect(JSON.stringify(snapshot)).not.toContain(secret);
 		expect(JSON.stringify(entries)).toContain(secret);
+	});
+
+	test("drops a subagent's spawn spec from its shared session_init and keeps the rest of the record", () => {
+		const contextMarker = "spawncontext-QWERTY";
+		const planMarker = "spawnplan-ASDFG";
+		const spawnSpec: SubagentSpawnSpec = {
+			v: 1,
+			model: "anthropic/claude-sonnet-4-5",
+			thinkingLevel: null,
+			perCallModel: false,
+			settings: { layers: { global: {}, overrides: {}, derived: false } },
+			tools: { mountedToolNames: [], keepTodo: false, customTools: [] },
+			policy: { cwd: "/work" },
+			identity: { agentId: "Child" },
+			prompt: {
+				id: "Child",
+				agentSystemPrompt: "agent prompt",
+				context: `shared background ${contextMarker}`,
+				planReference: `the plan ${planMarker}`,
+				planReferencePath: "local://PLAN.md",
+				worktree: "",
+				structured: true,
+				outputSchemaOverridesAgent: false,
+				ircEnabled: false,
+			},
+			wake: { agent: { name: "task", description: "", source: "bundled" } },
+		};
+		const init: SessionInitEntry = {
+			type: "session_init",
+			id: "si",
+			parentId: null,
+			timestamp: "2026-10-04T00:00:00.000Z",
+			systemPrompt: ["base"],
+			task: "work",
+			tools: ["read"],
+			agent: "task",
+		};
+		const shared = (entry: SessionInitEntry) => {
+			const sm = {
+				getHeader: () => sessionData([], "x").header,
+				getEntries: () => [entry],
+				getLeafId: () => "si",
+			} as unknown as SessionManager;
+			// Redaction runs only when the obfuscator holds a secret.
+			const obfuscator = new SecretObfuscator([{ type: "plain", content: "unrelated-secret-ZXCV" }]);
+			return JSON.parse(JSON.stringify(buildShareSnapshot(sm, { obfuscator }))) as SessionData;
+		};
+
+		const snapshot = shared({ ...init, spawnSpec });
+		const flat = JSON.stringify(snapshot);
+
+		expect(flat).not.toContain(contextMarker);
+		expect(flat).not.toContain(planMarker);
+		expect(snapshot.entries[0]).not.toHaveProperty("spawnSpec");
+		expect(snapshot).toEqual(shared(init));
+	});
+
+	test("redacts the live build a subagent parked with as it redacts its system prompt", () => {
+		const secret = "livebuildleak-QWERTY";
+		const init: SessionInitEntry = {
+			type: "session_init",
+			id: "si",
+			parentId: null,
+			timestamp: "2026-12-01T00:00:00.000Z",
+			systemPrompt: [`stored prompt ${secret}`],
+			task: "work",
+			tools: ["read"],
+			livePromptBuild: { promptDigest: "5d2a9c0e41b7f3a8", build: [`live build ${secret}`] },
+		};
+		const sm = {
+			getHeader: () => sessionData([], "x").header,
+			getEntries: () => [init],
+			getLeafId: () => "si",
+		} as unknown as SessionManager;
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+
+		const snapshot = JSON.parse(JSON.stringify(buildShareSnapshot(sm, { obfuscator }))) as SessionData;
+		const shared = snapshot.entries[0] as SessionInitEntry;
+
+		expect(JSON.stringify(snapshot)).not.toContain(secret);
+		// Each block keeps what the system prompt's keeps, and the digest is no prompt text.
+		expect(shared.livePromptBuild?.build[0]?.startsWith("live build ")).toBe(true);
+		expect(shared.systemPrompt[0]?.startsWith("stored prompt ")).toBe(true);
+		expect(shared.livePromptBuild?.promptDigest).toBe("5d2a9c0e41b7f3a8");
+		expect(JSON.stringify(init)).toContain(secret);
 	});
 
 	test("redacts header cwd, bookmark labels, and file-mention paths", () => {
@@ -309,6 +484,53 @@ describe("buildShareSnapshot", () => {
 		expect(flat).not.toContain(serverToolSentinel);
 		// Source entries keep the real values; redaction is share-only.
 		expect(JSON.stringify(entries)).toContain(secret);
+	});
+
+	test("redacts omp's display error text and drops the provider text older sessions kept apart", () => {
+		const secret = "share-error-secret";
+		const ts = new Date(0).toISOString();
+		const entries: SessionEntry[] = [
+			{
+				type: "message",
+				id: "a1",
+				parentId: null,
+				timestamp: ts,
+				message: {
+					role: "assistant",
+					content: [],
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "test",
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "error",
+					errorMessage: `400 key ${secret} rejected`,
+					errorDisplayMessage: `400 key ${secret} rejected\nraw-http-request=/home/${secret}/dump.json`,
+					// An older session file: omp stored the provider's text under this name.
+					errorClassificationMessage: `400 key ${secret} rejected`,
+					timestamp: 1,
+				},
+			} as unknown as SessionEntry,
+		];
+		const sm = {
+			getHeader: () => sessionData([], "x").header,
+			getEntries: () => entries,
+			getLeafId: () => "a1",
+		} as unknown as SessionManager;
+
+		const flat = JSON.stringify(
+			buildShareSnapshot(sm, { obfuscator: new SecretObfuscator([{ type: "plain", content: secret }]) }),
+		);
+
+		expect(flat).not.toContain(secret);
+		expect(flat).not.toContain("errorClassificationMessage");
+		expect(flat).toContain("raw-http-request=");
 	});
 
 	test("redacts every title-change field before sharing", () => {
@@ -610,6 +832,39 @@ describe("buildShareSnapshot", () => {
 		expect(flat).not.toContain(regexSecret);
 		expect(flat).not.toContain(`${friendlyName}_`);
 	});
+
+	test("redacts a regex secret at the bottom of tool arguments nested deeper than a recursive walk reaches", () => {
+		const regexSecret = "tok_abc123";
+		const entries: SessionEntry[] = [
+			{
+				type: "message",
+				id: "a1",
+				parentId: null,
+				timestamp: "2026-06-12T00:00:00.000Z",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "toolCall", id: "call-1", name: "inspect", arguments: nestedChain({ leaf: regexSecret }) },
+					],
+					timestamp: 1,
+				},
+			} as unknown as SessionEntry,
+		];
+		const sm = {
+			getHeader: () => sessionData([], "x").header,
+			getEntries: () => entries,
+			getLeafId: () => "a1",
+		} as unknown as SessionManager;
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "tok_[a-z0-9]+" }]);
+
+		const snapshot = buildShareSnapshot(sm, { obfuscator });
+
+		const message = snapshot.entries[0] as Extract<SessionEntry, { type: "message" }>;
+		const call = (message.message as AssistantMessage).content[0] as ToolCall;
+		const hidden = obfuscator.obfuscate(regexSecret);
+		expect(nestingOf(call.arguments)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: hidden } });
+		expect(hidden).not.toContain(regexSecret);
+	});
 });
 
 describe("normalizeShareServerUrl", () => {
@@ -714,6 +969,58 @@ describe("shareSession", () => {
 			server.stop(true);
 		}
 	});
+
+	test("uploads a session holding a tool result nested deeper than JSON.stringify recurses", async () => {
+		const deep = {
+			type: "message",
+			id: "r1",
+			parentId: "e1",
+			timestamp: "2026-06-12T00:00:00.000Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "inspect",
+				content: [{ type: "text", text: "inspected" }],
+				details: nestedChain({ leaf: "bottom" }),
+				isError: false,
+				timestamp: 1,
+			},
+		} as unknown as SessionEntry;
+		const entries = [messageEntry("e1", null, "share me"), deep];
+		const sm = {
+			getHeader: () => sessionData([], "x").header,
+			getEntries: () => entries,
+			getLeafId: () => "r1",
+		} as unknown as SessionManager;
+		let uploaded: Uint8Array<ArrayBuffer> | undefined;
+		const server = Bun.serve({
+			port: 0,
+			async fetch(req) {
+				uploaded = new Uint8Array(await req.arrayBuffer());
+				return Response.json({ id: "deepshareid01" });
+			},
+		});
+		try {
+			const result = await shareSession(sm, { serverUrl: `http://localhost:${server.port}` });
+
+			expect(result.truncated).toBe(false);
+			if (!uploaded) throw new Error("Share server received no upload");
+			const key = await crypto.subtle.importKey(
+				"raw",
+				Buffer.from(result.url.split("#")[1], "base64url"),
+				"AES-GCM",
+				false,
+				["decrypt"],
+			);
+			const opened = await open(key, uploaded);
+			expect(opened.entries[0]).toEqual(entries[0]);
+			const message = (opened.entries[1] as Extract<SessionEntry, { type: "message" }>).message as ToolResultMessage;
+			expect(message.content).toEqual([{ type: "text", text: "inspected" }]);
+			expect(nestingOf(message.details)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
+		} finally {
+			server.stop(true);
+		}
+	}, 20_000);
 });
 
 describe("share command", () => {
@@ -741,5 +1048,218 @@ describe("share command", () => {
 		expect(stdout).toBe("");
 		expect(stderr).toBe(`Session "${sessionArg}" not found.\n`);
 		expect(await Bun.file(missingSession).exists()).toBe(false);
+	});
+
+	test("shares a session the configured SQL storage holds", async () => {
+		using tempDir = TempDir.createSync("@omp-share-sql-");
+		let uploaded: Uint8Array<ArrayBuffer> | null = null;
+		const server = Bun.serve({
+			port: 0,
+			async fetch(req) {
+				uploaded = new Uint8Array(await req.arrayBuffer());
+				return Response.json({ id: "sqlshareid001" });
+			},
+		});
+		try {
+			const agentDir = path.join(tempDir.path(), "agent");
+			await Bun.write(path.join(agentDir, "config.yml"), `share:\n  serverUrl: http://localhost:${server.port}\n`);
+			// What `session.storage: sql` reads: the database named by the connection-string file.
+			const database = `sqlite://${path.join(tempDir.path(), "sessions.db")}`;
+			const dsnFile = path.join(tempDir.path(), "dsn");
+			await Bun.write(dsnFile, `${database}\n`);
+			const sessionFile = path.join(tempDir.path(), "sessions/--project--/2026-10-04T00-00-00-000Z_sql-share.jsonl");
+			const client = new SQL(database);
+			const storage = await SqlSessionStorage.create({ client });
+			const header = {
+				type: "session",
+				version: 3,
+				id: "sql-share",
+				timestamp: "2026-10-04T00:00:00.000Z",
+				cwd: tempDir.path(),
+			};
+			const entry = messageEntry("u1", null, "only in the table");
+			await storage.writeText(sessionFile, `${JSON.stringify(header)}\n${JSON.stringify(entry)}\n`);
+			await client.end();
+
+			const proc = Bun.spawn([process.execPath, CLI_ENTRY, "share", sessionFile], {
+				cwd: tempDir.path(),
+				env: {
+					...process.env,
+					NO_COLOR: "1",
+					PI_CODING_AGENT_DIR: agentDir,
+					OMP_SESSION_STORAGE: "sql",
+					OMP_SESSION_SQL_DSN_FILE: dsnFile,
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [exitCode, stdout, stderr] = await Promise.all([
+				proc.exited,
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+			]);
+
+			expect(exitCode, stderr).toBe(0);
+			const keyText = stdout.match(/#(\S+)/)?.[1] ?? "";
+			const key = await crypto.subtle.importKey("raw", Buffer.from(keyText, "base64url"), "AES-GCM", false, [
+				"decrypt",
+			]);
+			const opened = await open(key, uploaded as unknown as Uint8Array<ArrayBuffer>);
+			expect(JSON.stringify(opened)).toContain("only in the table");
+		} finally {
+			server.stop(true);
+		}
+	}, 30_000);
+});
+
+describe("buildShareSnapshot over cold entries", () => {
+	/** Tool start markers before the cut of a compaction, so a session opened with its cold store holds them cold. */
+	async function writeSessionWithColdMarkers(dir: string, secret: string): Promise<string> {
+		const timestamp = "2026-06-12T00:00:00.000Z";
+		const file = path.join(dir, "session.jsonl");
+		const header: SessionHeader = {
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "cold",
+			timestamp,
+			cwd: dir,
+		};
+		const ids = ["x1", "x2", "x3", "u1", "c1"];
+		const entries = ids.map((id, index) => {
+			const parentId = index === 0 ? null : ids[index - 1]!;
+			if (id === "u1") return messageEntry(id, parentId, "the token is in the markers");
+			if (id === "c1") {
+				return {
+					type: "compaction",
+					id,
+					parentId,
+					timestamp,
+					summary: "done",
+					firstKeptEntryId: "u1",
+					tokensBefore: 10,
+				};
+			}
+			return {
+				type: "custom",
+				id,
+				parentId,
+				timestamp,
+				customType: TOOL_EXECUTION_START_CUSTOM_TYPE,
+				data: {
+					toolCallId: `call_${id}`,
+					toolName: "bash",
+					args: { command: `echo ${secret} ${"x".repeat(512)}` },
+				},
+			};
+		});
+		await Bun.write(file, [header, ...entries].map(entry => `${JSON.stringify(entry)}\n`).join(""));
+		return file;
+	}
+
+	function openSession(file: string, coldStore: boolean): Promise<SessionManager> {
+		return SessionManager.open(file, undefined, new FileSessionStorage(), { suppressBreadcrumb: true, coldStore });
+	}
+
+	// Regression: a share with secrets masked reads back from the cold store, and resolves, the record of
+	// every cold extension entry only to drop its `data`, which costs a read and parse per entry on each share.
+	test("drops a cold custom entry's data without reading its record, and shares what a whole entry gives", async () => {
+		using dir = TempDir.createSync("@omp-share-cold-");
+		const secret = "hunter2-XYZZY";
+		const file = await writeSessionWithColdMarkers(dir.path(), secret);
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const cold = await openSession(file, true);
+		const whole = await openSession(file, false);
+		try {
+			const markers = cold.getEntries().filter(entry => entry.type === "custom");
+			expect(markers.map(entry => isColdEntry(entry))).toEqual([true, true, true]);
+			const readsBefore = cold.coldStoreStats().materializations;
+
+			const snapshot = buildShareSnapshot(cold, { obfuscator });
+
+			expect(cold.coldStoreStats().materializations).toBe(readsBefore);
+			expect(JSON.stringify(snapshot)).toBe(JSON.stringify(buildShareSnapshot(whole, { obfuscator })));
+			expect(JSON.stringify(snapshot)).not.toContain(secret);
+		} finally {
+			await cold.close();
+			await whole.close();
+		}
+	});
+
+	// Regression: a share with secrets masked reads back from the cold store, and resolves, the record of
+	// every older compaction, branch summary and custom message whose kept text is short, only to drop
+	// its details or preserved data, which costs a read and parse per entry on each share.
+	test("drops the details of cold summaries and custom messages without reading their records", async () => {
+		using dir = TempDir.createSync("@omp-share-cold-");
+		const secret = "hunter2-XYZZY";
+		const timestamp = "2026-06-12T00:00:00.000Z";
+		const dropped = { notes: [`${secret} ${"x".repeat(2048)}`] };
+		const header: SessionHeader = {
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "cold",
+			timestamp,
+			cwd: dir.path(),
+		};
+		// Only the three kinds lie before the cut: a cold message's content is read back whatever its size.
+		const entries = [
+			{
+				type: "custom_message",
+				id: "m0",
+				parentId: null,
+				timestamp,
+				customType: "note",
+				content: "short",
+				display: true,
+				details: dropped,
+			},
+			{
+				type: "branch_summary",
+				id: "b0",
+				parentId: "m0",
+				timestamp,
+				fromId: "m0",
+				summary: "left",
+				details: dropped,
+			},
+			{
+				type: "compaction",
+				id: "c0",
+				parentId: "b0",
+				timestamp,
+				summary: "done",
+				firstKeptEntryId: "b0",
+				tokensBefore: 10,
+				details: dropped,
+				preserveData: dropped,
+			},
+			messageEntry("u1", "c0", "the token is in the details"),
+			{
+				type: "compaction",
+				id: "c1",
+				parentId: "u1",
+				timestamp,
+				summary: "done",
+				firstKeptEntryId: "u1",
+				tokensBefore: 10,
+			},
+		];
+		const file = path.join(dir.path(), "session.jsonl");
+		await Bun.write(file, [header, ...entries].map(entry => `${JSON.stringify(entry)}\n`).join(""));
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const cold = await openSession(file, true);
+		const whole = await openSession(file, false);
+		try {
+			expect(["c0", "b0", "m0"].map(id => isColdEntry(cold.getEntry(id)!))).toEqual([true, true, true]);
+			const readsBefore = cold.coldStoreStats().materializations;
+
+			const snapshot = buildShareSnapshot(cold, { obfuscator });
+
+			expect(cold.coldStoreStats().materializations).toBe(readsBefore);
+			expect(JSON.stringify(snapshot)).toBe(JSON.stringify(buildShareSnapshot(whole, { obfuscator })));
+			expect(JSON.stringify(snapshot)).not.toContain(secret);
+		} finally {
+			await cold.close();
+			await whole.close();
+		}
 	});
 });

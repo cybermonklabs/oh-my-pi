@@ -23,7 +23,7 @@ fn bounded(program: &str, args: &[&str], env: &[(&str, &str)]) -> (Output, u32) 
 }
 
 fn obash(args: &[&str], env: &[(&str, &str)]) -> (Output, u32) {
-	bounded(env!("CARGO_BIN_EXE_obash"), args, env)
+	bounded(obash_support::obash_path(), args, env)
 }
 
 /// The `key=value` fields of every stats line.
@@ -172,7 +172,7 @@ fn an_inherited_fd_skips_every_snapshot() {
 	let dir = tempfile::tempdir().unwrap();
 	let stats_path = dir.path().join("stats");
 	let wrap = "exec \"$0\" -c \"$1\" 7</dev/null";
-	let (out, _) = bounded("/bin/sh", &["-c", wrap, env!("CARGO_BIN_EXE_obash"), LOOPS], &[
+	let (out, _) = bounded("/bin/sh", &["-c", wrap, obash_support::obash_path(), LOOPS], &[
 		("PI_SHELL_FAULT", "3:1"),
 		("PI_SHELL_FAULT_STATS", stats_path.to_str().unwrap()),
 	]);
@@ -224,6 +224,22 @@ fn a_trapped_signal_still_runs_its_trap_after_exec() {
 	assert_eq!(plain.stdout, b"caught\nafter 20\n");
 }
 
+/// A bash EXIT trap makes the restored process catch bash's terminating
+/// signals again, every one the platform has: `EMT`, which Linux lacks
+/// (number 0), is not asked for, or the restore fails with `could not
+/// restore the trap of SIGEMT`.
+#[test]
+fn an_exit_trap_survives_exec_with_its_terminating_signals() {
+	let (plain, line) = same_as_plain(
+		"trap 'echo x' EXIT; echo a; echo b; echo c; echo d; echo e",
+		"1:3",
+		"exec",
+		&[],
+	);
+	assert_eq!(String::from_utf8_lossy(&plain.stdout), "a\nb\nc\nd\ne\nx\n");
+	assert!(num(&line, "restored") > 0, "{line:?}");
+}
+
 /// obash forwards caught OS signals to the engine between steps; the step
 /// that reaps `/bin/kill` must not run `echo after` before the USR1 the
 /// child sent is delivered (the exit hands it over first). Lost about one
@@ -267,7 +283,7 @@ fn a_signal_ignored_on_entry_stays_ignored_after_exec() {
 	let script = "i=0; while [ $i -lt 20 ]; do i=$((i + 1)); done; trap - INT; trap 'echo no' INT; \
 	              trap -p INT";
 	let wrap = "trap '' INT; exec \"$@\"";
-	let obash = env!("CARGO_BIN_EXE_obash");
+	let obash = obash_support::obash_path();
 	let (plain, _) = bounded("/bin/sh", &["-c", wrap, "_", obash, "-c", script], &[]);
 	assert_eq!(plain.stdout, b"trap -- '' SIGINT\n");
 	let (hit, _) = bounded(
@@ -292,7 +308,7 @@ fn a_script_on_stdin_continues_after_exec() {
 	.unwrap();
 	let run = |args: &str| {
 		let cmd = format!("exec \"$0\" {args} < \"$1\"");
-		bounded("/bin/sh", &["-c", &cmd, env!("CARGO_BIN_EXE_obash"), script.to_str().unwrap()], &[])
+		bounded("/bin/sh", &["-c", &cmd, obash_support::obash_path(), script.to_str().unwrap()], &[])
 	};
 	let (plain, _) = run("");
 	assert_eq!(plain.stdout, b"one 10\ngot: this line is data\n");

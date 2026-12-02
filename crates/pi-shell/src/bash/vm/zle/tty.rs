@@ -6,13 +6,18 @@
 //! belong to job control (`jobctl`), which opens the terminal at
 //! interactive startup: ZLE borrows them.
 
-use std::task::{Context, Poll};
+use std::{
+	collections::VecDeque,
+	task::{Context, Poll},
+};
+
+use bstr::BString;
 
 use crate::bash::{
 	event::WaitKey,
 	fd::FdRef,
 	term::{CtlChar, SetWhen, TermFlag},
-	vm::{Cx, Kernel, jobctl},
+	vm::{Cx, Kernel, jobctl, proc::PendingWrite},
 };
 
 /// The descriptor number that stands for the editing terminal: in a
@@ -28,6 +33,9 @@ pub struct Tty {
 	pub file:    FdRef,
 	/// Display bytes not written yet (zsh's buffered `shout`).
 	pub out:     Vec<u8>,
+	/// The chunk of display bytes the terminal's writer thread took and that
+	/// is not out yet ([`FdRef::poll_write_out`]): the front of `out`.
+	unsettled:   crate::bash::Unsettled,
 	/// zsh `eofchar`: the terminal's EOF character while editing.
 	pub eofchar: Option<u8>,
 	/// zsh `zsetterm` is in effect (the terminal is in ZLE's modes).
@@ -47,13 +55,14 @@ impl Clone for Tty {
 	/// A subshell's copy: the same terminal, nothing pending.
 	fn clone(&self) -> Self {
 		Self {
-			file:    self.file.clone(),
-			out:     Vec::new(),
-			eofchar: self.eofchar,
-			raw:     self.raw,
-			fetch:   self.fetch,
-			size:    self.size,
-			caps:    self.caps.clone(),
+			file:      self.file.clone(),
+			out:       Vec::new(),
+			unsettled: crate::bash::Unsettled::default(),
+			eofchar:   self.eofchar,
+			raw:       self.raw,
+			fetch:     self.fetch,
+			size:      self.size,
+			caps:      self.caps.clone(),
 		}
 	}
 }
@@ -66,6 +75,7 @@ impl Tty {
 		Some(Self {
 			file,
 			out: Vec::new(),
+			unsettled: crate::bash::Unsettled::default(),
 			eofchar: None,
 			raw: false,
 			fetch: false,
@@ -152,18 +162,30 @@ impl Tty {
 		Some((usize::from(info.cols), usize::from(info.rows)))
 	}
 
+	/// Display bytes are not out yet: queued, or taken by the terminal's
+	/// writer thread and not settled ([`Self::flush`]).
+	pub const fn pending(&self) -> bool {
+		!self.out.is_empty() || self.unsettled.held()
+	}
+
 	/// Queue display bytes.
 	pub fn put(&mut self, bytes: &[u8]) {
 		self.out.extend_from_slice(bytes);
 	}
 
 	/// Write what is queued; the wait key while the terminal will not
-	/// take more. A write error drops the bytes (zsh ignores them too).
+	/// take more, or while what its writer thread took is not out yet
+	/// ([`FdRef::poll_write_out`]): what runs next (an external writing to
+	/// the terminal) comes after the display. A write error drops the bytes
+	/// (zsh ignores them too).
 	pub fn flush(&mut self, k: &Kernel) -> Option<WaitKey> {
 		let mut tcx = Context::from_waker(&k.waker);
 		let mut off = 0;
 		while off < self.out.len() {
-			match self.file.poll_write(&mut tcx, &self.out[off..]) {
+			match self
+				.file
+				.poll_write_out(&mut tcx, &self.out[off..], &mut self.unsettled)
+			{
 				Poll::Ready(Ok(n)) if n > 0 => off += n,
 				Poll::Ready(_) => {
 					off = self.out.len();
@@ -176,6 +198,18 @@ impl Tty {
 		}
 		self.out.clear();
 		None
+	}
+
+	/// [`Self::flush`] where shell code runs next (a line read, a widget's
+	/// function, the command after `vared`, `zle -I` or `zle -R`, a hook
+	/// after `PROMPT_SP`): what the terminal does not take now holds the
+	/// vproc's next op back ([`hold`]), as zsh's blocking `fflush(shout)`
+	/// does. An external writes to the terminal itself: started while
+	/// display bytes were going out, its output came before them.
+	pub fn flush_or_hold(&mut self, k: &Kernel, out: &mut VecDeque<PendingWrite>) {
+		if self.flush(k).is_some() {
+			hold(out);
+		}
 	}
 
 	/// One byte typed, if one is there (`Ok(None)`: nothing yet, the
@@ -200,4 +234,20 @@ impl Tty {
 		let mut tcx = Context::from_waker(waker);
 		usize::from(self.file.poll_read(&mut tcx, &mut []).is_ready())
 	}
+}
+
+/// Hold the vproc's next op until its terminal output is out: `out` is the
+/// vproc's queued output, which it writes before its next op, the editor's
+/// display and the shell's job notices first (`exec::flush_out`); an empty
+/// entry for [`FD`] makes it wait when nothing else is queued.
+pub fn hold(out: &mut VecDeque<PendingWrite>) {
+	if out.is_empty() {
+		out.push_back(PendingWrite::new(FD, BString::default()));
+	}
+}
+
+/// Whether `out` holds output still to write: anything but a [`hold`],
+/// which writes nothing.
+pub fn has_output(out: &VecDeque<PendingWrite>) -> bool {
+	out.iter().any(|w| w.fd != FD || !w.bytes.is_empty())
 }

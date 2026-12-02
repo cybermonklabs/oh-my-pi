@@ -23,9 +23,11 @@ import type {
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import type { AppendOnlyContextManager } from "./append-only-context";
+import type { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
 import type { AgentTelemetryConfig } from "./telemetry";
+import type { ToolExecution } from "./tool-context";
 
 /** Stream function - can return sync or Promise for async config lookup */
 export type StreamFn = (
@@ -185,6 +187,16 @@ export interface SteeringQueueState {
 	source?: SteeringInterruptSource;
 }
 
+/** What a provider-context transform (`AgentOptions.transformProviderContext`) shapes a context for. */
+export interface ProviderContextRequest {
+	/**
+	 * A side request (`Agent.buildSideRequestContext`): it shares the conversation's prompt prefix but is no part of
+	 * its history, so a transform that keeps state for the conversation's requests reads that state and leaves it as
+	 * it was.
+	 */
+	sideRequest?: boolean;
+}
+
 /**
  * Configuration for the agent loop.
  */
@@ -277,6 +289,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	sentToolDefinitions?: SentToolDefinitions;
 
 	/**
+	 * Sends each per-call message that repeats the previous main request's bytes at its position as history, so
+	 * prompt caching treats it like the rest of the history. Applied to main requests only.
+	 */
+	repeatedPerCallMessages?: RepeatedPerCallMessages;
+
+	/**
 	 * Resolves the API key or resolver for the current model before each LLM call.
 	 *
 	 * Returning an ApiKeyResolver lets the stream retry policy refresh or rotate
@@ -288,9 +306,15 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Returns steering messages to inject into the conversation mid-run.
 	 *
 	 * Called at injection boundaries only (loop start and after a tool batch
-	 * fully settles), so dequeued messages are immediately injected. The
-	 * mid-batch interrupt poll uses {@link hasSteeringMessages} instead and
-	 * never consumes the queue.
+	 * fully settles). The mid-batch interrupt poll uses
+	 * {@link hasSteeringMessages} instead and never consumes the queue.
+	 *
+	 * Taking a message from the queue does not record it. A turn records it
+	 * when it emits the message's events, and between the two the boundary can
+	 * still park on the pause gate or the run can abort. Nothing answers input
+	 * once the run has aborted, so an aborted run records none of what it took:
+	 * the host owns each message until a turn records it, and puts back
+	 * whatever the run did not record.
 	 */
 	getSteeringMessages?: (signal?: AbortSignal) => Promise<AgentMessage[]>;
 
@@ -379,8 +403,10 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Returns follow-up messages to process after the agent would otherwise stop.
 	 *
 	 * Called when the agent has no more tool calls and no steering messages.
-	 * If messages are returned, they're added to the context and the agent
-	 * continues with another turn.
+	 * If messages are returned, the agent continues with another turn, which
+	 * records them. As with {@link getSteeringMessages}, taking them does not
+	 * record them: a run that aborts first records none of them, and the host
+	 * puts back whatever the run did not record.
 	 */
 	getFollowUpMessages?: (signal?: AbortSignal) => Promise<AgentMessage[]>;
 	/**
@@ -426,6 +452,14 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * provider-bound context.
 	 */
 	syncContextBeforeModelCall?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
+
+	/**
+	 * Messages the next model call must carry that its context lacks, asked before each model call once
+	 * {@link syncContextBeforeModelCall} has run. They are appended to the context as input messages of the turn
+	 * the call opens, and emitted with its other inputs, so a host records them where the call sent them and later
+	 * calls replay them as history.
+	 */
+	getMissingContextMessages?: (context: AgentContext) => AgentMessage[] | Promise<AgentMessage[]>;
 
 	/**
 	 * Asked after the complete provider context has been built, including
@@ -618,6 +652,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * `tool.execute` all see the revised arguments. Mutating `context.args` in
 	 * place also survives into execution, but a returned `args` object wins.
 	 *
+	 * Return `{ deadlineMs }` to bound the call's execution time; see
+	 * {@link BeforeToolCallResult}.
+	 *
 	 * The hook receives the run's request abort signal and is responsible for
 	 * honoring it. Throwing surfaces as a tool-error result and does not abort the
 	 * rest of the batch.
@@ -679,6 +716,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * capture, cost estimator, agent identity).
 	 */
 	telemetry?: AgentTelemetryConfig;
+	/**
+	 * Whose executions this loop's tool calls are. Work a tool starts is bound to the call and to
+	 * this owner for the length of that one execution ({@link runInToolCall}), so a host can tell
+	 * which of several agents sharing a process is executing a call id — two of them can hold the
+	 * same id at once. Without an owner nothing is bound and no work is attributed.
+	 */
+	owner?: object;
 }
 
 /**
@@ -689,6 +733,12 @@ export interface ToolCallContext {
 	index: number;
 	total: number;
 	toolCalls: Array<{ id: string; name: string }>;
+	/**
+	 * The run this call is about to make, when the executor prepared one. A context built for a
+	 * call keeps this rather than the call's id: the id is reused by a later run of the same call,
+	 * and a context kept past its own run must not speak for that one.
+	 */
+	execution?: ToolExecution;
 	/** Provider-native metadata for the current call, when present. */
 	providerMetadata?: ToolCallProviderMetadata;
 	/**
@@ -708,6 +758,13 @@ export interface ToolCallContext {
 	 * next provider request. Blank values are ignored.
 	 */
 	addAdditionalContext?: (context: string) => void;
+	/**
+	 * Present when the call runs under a deadline (`BeforeToolCallResult.deadlineMs`).
+	 * Stops the deadline's clock while the tool waits on something that is no
+	 * part of its execution, such as a person deciding an approval; the returned
+	 * function starts it again with the time that was left.
+	 */
+	holdDeadline?: () => () => void;
 }
 
 /** A single tool-call content block emitted by an assistant message. */
@@ -935,12 +992,22 @@ export interface SpeculativeToolExecutionConfig {
  * dropped when the call is blocked or skipped, or when its final result is an
  * error (including an approval denial raised by the tool's own gate). Within a
  * call it follows any context the tool reported during execution.
+ *
+ * Set `deadlineMs` (a positive, finite number of milliseconds; any other value is
+ * ignored) to bound the call's execution. The clock starts when the tool starts
+ * executing, not when the call is scheduled, and stops while the tool holds it
+ * ({@link ToolCallContext.holdDeadline}). When it runs out, the loop aborts the
+ * call's signal, stops waiting for the tool even if the tool ignores the signal,
+ * reports one error result for the call, drops whatever the tool returns,
+ * streams or reports as passive context after that (what it reported before
+ * stays), and goes on to the next model request.
  */
 export interface BeforeToolCallResult {
 	block?: boolean;
 	reason?: string;
 	args?: Record<string, unknown>;
 	additionalContext?: string;
+	deadlineMs?: number;
 }
 
 /**
@@ -1202,8 +1269,6 @@ export interface AgentTool<
 	 * before ordinary dispatch commits its result.
 	 */
 	speculation?: ToolSpeculationPolicy;
-	/** If true, schema validation errors are non-fatal: raw args are passed to execute() instead of returning an error to the LLM, and unknown root keys a closed schema would drop stay on the args. Malformed argument JSON still returns the parse error. */
-	lenientArgValidation?: boolean;
 	/**
 	 * Whether the agent loop may abort this tool mid-execution — or skip it
 	 * before it starts — to deliver a queued steering message. A function

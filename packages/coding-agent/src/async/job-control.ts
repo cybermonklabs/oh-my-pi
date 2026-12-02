@@ -15,6 +15,7 @@ import {
 } from "./job-manager";
 
 import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
+import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
@@ -244,6 +245,9 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 			...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
 			...(!resultConsumed && latest.latestDetails?.meta ? { meta: latest.latestDetails.meta } : {}),
 			...(!resultConsumed && latest.structured ? { structured: latest.structured } : {}),
+			// A settled job's result hands over its subagents' results too (a work pool's workers): a `wait` or a kill
+			// that lists the job carries them, or `omp --restore` reads the owner as still waiting on them.
+			...(!running && latest.latestDetails?.agentResults ? { agentResults: latest.latestDetails.agentResults } : {}),
 			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
 			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
 		};
@@ -545,7 +549,8 @@ export async function executeCancel(
 			);
 			continue;
 		}
-		const cancelled = manager.cancel(id, { ownerId });
+		// The owner's cancel stops the job's run: a subagent of the job reads its kind from the reason.
+		const cancelled = manager.cancel(id, { ownerId }, plainTurnAbortReason("stop"));
 		cancelOutcomes.push(
 			cancelled
 				? { id, status: "cancelled", message: `Cancelled background job ${id}.` }
@@ -588,10 +593,11 @@ export async function cancelAgentRegistration(
 		if (ref.status === "running" && ref.session) {
 			await ref.session.abort({ reason: USER_INTERRUPT_LABEL });
 		}
+		// A kill: the agent's own jobs stop with it, so their subagents end and `--restore` leaves them.
 		if (lifecycle) {
-			await lifecycle.release(id);
+			await lifecycle.release(id, undefined, { dispose: { ownedJobsEnd: "stop" } });
 		} else {
-			await ref.session?.dispose();
+			await ref.session?.dispose({ ownedJobsEnd: "stop" });
 			registry?.unregister(id);
 		}
 	} catch (error) {

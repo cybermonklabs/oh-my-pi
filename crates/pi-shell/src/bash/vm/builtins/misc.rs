@@ -53,15 +53,13 @@ pub fn usable(
 	name: &[u8],
 	resolved: Option<IntrinsicId>,
 ) -> Result<Option<IntrinsicId>, StoreError> {
-	// Runs for every builtin command: nothing disabled (the root's flag,
-	// unless a subshell changed the list) skips the list.
-	let disabled = match vp
-		.overlay
-		.as_ref()
-		.and_then(|ov| ov.records.get(&KeyBuf::Misc(MiscKey::DisabledBuiltins)))
-	{
-		Some(Some(Record::Words(w))) => w.iter().any(|w| w == name),
-		Some(_) => false,
+	// Runs for every builtin command: nothing disabled (the root's flag; a
+	// forked vproc's own list) skips the list.
+	let disabled = match &vp.image {
+		Some(image) => matches!(
+			image.get(Key::Misc(MiscKey::DisabledBuiltins)),
+			Some(Record::Words(w)) if w.iter().any(|w| w == name)
+		),
 		None => {
 			k.root.builtins_disabled(store)?
 				&& matches!(
@@ -365,7 +363,7 @@ fn current(ctx: &Ctx<'_, '_>, l: &Limit) -> std::io::Result<(Value, Value)> {
 	let Some(res) = l.res else {
 		return Ok((Some(PIPE_SIZE), Some(PIPE_SIZE)));
 	};
-	if let Some(&(_, soft, hard)) = ctx.vp.rlimits.iter().find(|(r, ..)| *r == res) {
+	if let Some(&(_, soft, hard)) = ctx.vp.rlimits().iter().find(|(r, ..)| *r == res) {
 		return Ok((soft, hard));
 	}
 	ctx.cx.host.rlimit(res)
@@ -552,7 +550,7 @@ fn limit_one(
 		ctx.usage(format!("{}: cannot modify limit: {err}", l.desc));
 		return false;
 	}
-	let limits = &mut ctx.vp.rlimits;
+	let limits = &mut ctx.vp.rare_mut().rlimits;
 	limits.retain(|(r, ..)| *r != res);
 	limits.push((res, new_soft, new_hard));
 	true

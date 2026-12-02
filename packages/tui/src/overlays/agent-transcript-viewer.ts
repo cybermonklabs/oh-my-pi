@@ -7,13 +7,15 @@
  * compositing into the live transcript's scrollback. It renders a parked
  * subagent / advisor / collab-guest transcript that has no live in-view session.
  *
- * Local transcripts tail append-only growth: unchanged file identity plus stable
- * sentinels means only newly appended JSONL is parsed and rendered. Rewrites,
- * truncation, rotation, or sentinel drift fall back to a full rebuild so changed
- * historical entries cannot leave stale components behind. Collab guests use the
- * same append path over the host's byte-capped transcript reads.
+ * Local transcripts are read through the host's session storage and tail
+ * append-only growth: while the bytes just before the rendered end are
+ * unchanged, only newly appended JSONL is parsed and rendered. A rewrite,
+ * truncation, or rotation falls back to a full rebuild so changed historical
+ * entries cannot leave stale components behind. Collab guests use the same
+ * append path over the host's byte-capped transcript reads. The `entry_patch`
+ * records of every window read apply to the entries of every window read
+ * before it, and an entry a later window patches is shown again.
  */
-import type * as fs from "node:fs";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { Component, TUI } from "../tui";
@@ -21,6 +23,7 @@ import { Editor } from "../components/editor";
 import { matchesKey } from "../keys";
 import { routeSgrMouseInput } from "../mouse";
 import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
+import { EntryPatchReplay, type EntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { formatKeyHint, formatKeyHints, type KeyId } from "../app-keybindings";
 import { editorKey } from "../chrome/keybinding-hints";
 import type { MessageRenderer } from "../chat/extension-types";
@@ -44,19 +47,40 @@ import { node, span, text } from "../native/describe";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { actionHint, escCloseButton, hintsRow, overlayCard } from "../native/overlay";
 
-/** Parsed message and model metadata relevant to a transcript viewer. */
-export type AgentTranscriptEntry = SessionMessageEntryLike | { type: "model_change"; model: string };
+/**
+ * Parsed message and model metadata relevant to a transcript viewer, and the
+ * `entry_patch` records that set fields on messages read before them.
+ */
+export type AgentTranscriptEntry = SessionMessageEntryLike | { type: "model_change"; model: string } | EntryPatchRecord;
 
-/** Local filesystem and session parsing capabilities supplied by the host. */
+/** Size and modification time of a stored transcript. */
+export interface AgentTranscriptStat {
+	size: number;
+	mtimeMs: number;
+}
+
+/** Transcript reads and session parsing supplied by the host. */
 export interface AgentTranscriptSource {
 	/**
-	 * Sync primitives drive the first paint and the incremental tail. When the
-	 * host also supplies `promises.readFile` (e.g. passes `node:fs` itself), full
-	 * reloads after rotation/rewrite read the file off the UI thread.
+	 * Size and modification time of the transcript at `path`; throws when there
+	 * is none. Every poll calls it, so it must be cheap.
 	 */
-	fs: Pick<typeof fs, "openSync" | "closeSync" | "readSync" | "readFileSync" | "statSync"> & {
-		promises?: Pick<typeof fs.promises, "readFile">;
-	};
+	stat(path: string): AgentTranscriptStat;
+	/**
+	 * The UTF-8 text of the transcript at `path` from byte `offset` (a character
+	 * boundary) to its end, or, for a transcript too long to read at once, a
+	 * window of 8 MiB or more from `offset` whose last newline lies in its
+	 * second half; rejects when there is none. The viewer reads from up to 4096
+	 * characters before the end of what it rendered and reads on from the
+	 * window's last complete line at the next poll, so such a window always
+	 * brings it a line it has not rendered.
+	 */
+	readFrom(path: string, offset: number): Promise<string>;
+	/**
+	 * The entries of `text`, complete lines of a transcript: its messages and
+	 * model changes, each carrying the `entry_patch` records of `text`, and
+	 * those records, which the viewer applies to messages of earlier windows.
+	 */
 	parseEntries(text: string): AgentTranscriptEntry[];
 }
 
@@ -91,59 +115,32 @@ export interface AgentTranscriptViewerDeps {
 	onHubClose: () => void;
 }
 
-/** How often to re-stat a file-backed transcript for growth (advisor/live tail). */
+/** How often to re-stat a local transcript for growth (advisor/live tail). */
 const POLL_MS = 250;
-/** Every Nth idle poll re-verifies sentinels, catching same-size/mtime rewrites. */
-const IDLE_SENTINEL_CHECK_EVERY = 5;
-
-const SENTINEL_BYTES = 4096;
-
-interface LocalTranscriptSentinel {
-	offset: number;
-	bytes: Buffer;
-}
+/** Every Nth idle poll re-reads the anchor, catching a rewrite that keeps size and mtime. */
+const IDLE_VERIFY_EVERY = 5;
+/** UTF-16 units of rendered text a tail read must find unchanged before it appends. */
+const ANCHOR_CHARS = 4096;
 
 interface LocalTranscriptState {
 	path: string;
-	dev: number;
-	ino: number;
-	size: number;
-	mtimeMs: number;
+	/** The stat the last read answered; an unchanged stat makes a poll idle. */
+	seen: AgentTranscriptStat;
+	/** Byte offset just past the last complete line rendered. */
 	offset: number;
-	pending: string;
-	sentinels: LocalTranscriptSentinel[];
+	/** The rendered text that ends at {@link offset}, starting at byte {@link anchorOffset}. */
+	anchor: string;
+	anchorOffset: number;
 }
 
-function readFileRangeSync(fs: AgentTranscriptSource["fs"], file: string, offset: number, length: number): Buffer {
-	if (length <= 0) return Buffer.alloc(0);
-	const fd = fs.openSync(file, "r");
-	try {
-		const buffer = Buffer.alloc(length);
-		const bytesRead = fs.readSync(fd, buffer, 0, length, offset);
-		return bytesRead === length ? buffer : buffer.subarray(0, bytesRead);
-	} finally {
-		fs.closeSync(fd);
-	}
-}
-
-function sentinelOffsets(size: number): number[] {
-	if (size <= 0) return [];
-	const length = Math.min(SENTINEL_BYTES, size);
-	return [...new Set([0, Math.max(0, Math.floor((size - length) / 2)), Math.max(0, size - length)])];
-}
-
-function sentinelsFromBuffer(buffer: Buffer): LocalTranscriptSentinel[] {
-	const size = buffer.byteLength;
-	const length = Math.min(SENTINEL_BYTES, size);
-	return sentinelOffsets(size).map(offset => ({
-		offset,
-		bytes: Buffer.from(buffer.subarray(offset, offset + length)),
-	}));
-}
-
-function sentinelsFromFile(fs: AgentTranscriptSource["fs"], file: string, size: number): LocalTranscriptSentinel[] {
-	const length = Math.min(SENTINEL_BYTES, size);
-	return sentinelOffsets(size).map(offset => ({ offset, bytes: readFileRangeSync(fs, file, offset, length) }));
+/** The last {@link ANCHOR_CHARS} of `text`, rendered text that ends at byte `offset`, and the byte it starts at. */
+function anchorAt(text: string, offset: number): { anchor: string; anchorOffset: number } {
+	let start = Math.max(0, text.length - ANCHOR_CHARS);
+	// Start on a character: a low surrogate continues the pair before it.
+	const unit = text.charCodeAt(start);
+	if (unit >= 0xdc00 && unit <= 0xdfff) start++;
+	const anchor = text.slice(start);
+	return { anchor, anchorOffset: offset - Buffer.byteLength(anchor, "utf-8") };
 }
 
 /**
@@ -192,13 +189,17 @@ export class AgentTranscriptViewer implements Component {
 	#model: string | undefined;
 	#pollTimer: NodeJS.Timeout | undefined;
 	#disposed = false;
-	/** Async full reload in flight; polls are skipped until it lands. */
-	#localLoadInFlight = false;
-	/** Idle polls since the sentinels were last verified. */
+	/** Local read in flight; polls are skipped until it lands. */
+	#localReadInFlight = false;
+	/** Idle polls since the anchor was last verified. */
 	#idlePolls = 0;
 	#initialEntryId: string | undefined;
 	/** Last described node and the visible inputs it was built from. */
 	#nativeCache: { signature: string; node: NativeNode } | undefined;
+	/** The messages rendered, in transcript order. */
+	#messages: SessionMessageEntryLike[] = [];
+	/** Every entry read since the transcript was last read from its start, for the records of later windows. */
+	readonly #patches = new EntryPatchReplay<AgentTranscriptEntry>();
 
 	readonly #deps: AgentTranscriptViewerDeps;
 
@@ -228,10 +229,9 @@ export class AgentTranscriptViewer implements Component {
 			this.#editor.setMaxHeight(4);
 			this.#editor.onSubmit = text => this.#submit(text);
 		}
-		// First paint loads synchronously so the initial entry can be revealed
-		// immediately; later full reloads from the poll may go async.
-		this.#refresh(false);
-		this.#pollTimer = setInterval(() => this.#refresh(true), POLL_MS);
+		// The first read starts now; polls re-stat the transcript for growth.
+		this.#refresh();
+		this.#pollTimer = setInterval(() => this.#refresh(), POLL_MS);
 		this.#pollTimer.unref?.();
 	}
 
@@ -259,50 +259,43 @@ export class AgentTranscriptViewer implements Component {
 	// Transcript loading
 	// ========================================================================
 
-	/** Refresh the transcript from a local file or remote host. */
-	#refresh(allowAsync: boolean): void {
+	/** Refresh the transcript from local storage or the remote host. */
+	#refresh(): void {
 		if (this.#disposed) return;
 		if (this.#deps.remote) {
 			this.#fetchRemote();
 			return;
 		}
-		if (this.#localLoadInFlight) return;
+		if (this.#localReadInFlight) return;
 		const sessionFile = this.#deps.registry.get(this.#deps.agentId)?.sessionFile;
 		if (!sessionFile) {
 			this.#clearLocal("none");
 			return;
 		}
-		let stat: fs.Stats;
+		let stat: AgentTranscriptStat;
 		try {
-			stat = this.#deps.transcript.fs.statSync(sessionFile);
+			stat = this.#deps.transcript.stat(sessionFile);
 		} catch {
 			this.#clearLocal("missing");
 			return;
 		}
 		const state = this.#localState;
-		if (state) {
-			// Idle fast path: an unchanged identity/size/mtime costs one stat;
-			// sentinels are re-read only every Nth idle poll so a rewrite that
-			// keeps size and mtime is still noticed.
-			if (
-				state.path === sessionFile &&
-				state.dev === stat.dev &&
-				state.ino === stat.ino &&
-				stat.size === state.size &&
-				stat.mtimeMs === state.mtimeMs
-			) {
-				if (++this.#idlePolls < IDLE_SENTINEL_CHECK_EVERY) return;
-				this.#idlePolls = 0;
-				if (this.#canAppendLocal(sessionFile, stat, state)) return;
-				this.#loadLocalFull(sessionFile, stat, allowAsync);
-				return;
-			}
-			if (stat.size > state.size && this.#canAppendLocal(sessionFile, stat, state)) {
-				this.#appendLocal(sessionFile, stat, state, allowAsync);
-				return;
-			}
+		if (!state || state.path !== sessionFile || stat.size < state.offset) {
+			// A new transcript, or one cut below what is rendered: rebuild.
+			this.#readLocal(sessionFile, stat, undefined);
+			return;
 		}
-		this.#loadLocalFull(sessionFile, stat, allowAsync);
+		// Idle fast path: an unchanged size and mtime costs one stat; the anchor is
+		// re-read only every Nth idle poll so a rewrite that keeps both is still noticed.
+		if (
+			stat.size === state.seen.size &&
+			stat.mtimeMs === state.seen.mtimeMs &&
+			++this.#idlePolls < IDLE_VERIFY_EVERY
+		) {
+			return;
+		}
+		this.#idlePolls = 0;
+		this.#readLocal(sessionFile, stat, state);
 	}
 
 	#clearLocal(reason: string): void {
@@ -310,134 +303,77 @@ export class AgentTranscriptViewer implements Component {
 		this.#localState = undefined;
 		this.#localUnavailable = reason;
 		this.#model = undefined;
+		this.#patches.clear();
 		this.#rebuild([]);
 	}
 
-	#canAppendLocal(sessionFile: string, stat: fs.Stats, state: LocalTranscriptState): boolean {
-		if (state.path !== sessionFile || state.dev !== stat.dev || state.ino !== stat.ino || stat.size < state.size)
-			return false;
-		for (const sentinel of state.sentinels) {
-			let current: Buffer;
-			try {
-				current = readFileRangeSync(
-					this.#deps.transcript.fs,
-					sessionFile,
-					sentinel.offset,
-					sentinel.bytes.byteLength,
-				);
-			} catch (err) {
-				// The file can be unlinked/rotated between statSync and this read.
-				// Treat as not-appendable so #refresh falls back to a guarded full load.
-				logger.debug("transcript viewer: sentinel read failed", { err: String(err) });
-				return false;
-			}
-			if (!current.equals(sentinel.bytes)) return false;
-		}
-		return true;
+	/**
+	 * Read the transcript from the anchor of `state` and append what follows the
+	 * rendered end. Without a state, or when the anchor text changed (a rewrite,
+	 * not an append), read all of it and rebuild.
+	 */
+	#readLocal(sessionFile: string, stat: AgentTranscriptStat, state: LocalTranscriptState | undefined): void {
+		this.#localReadInFlight = true;
+		const from = state?.anchorOffset ?? 0;
+		void this.#deps.transcript
+			.readFrom(sessionFile, from)
+			.then(text => {
+				this.#localReadInFlight = false;
+				if (this.#disposed) return;
+				// A window that stops short of the size the stat saw answers only for
+				// the bytes it read, so the next poll reads on instead of idling.
+				const answered = {
+					size: Math.min(stat.size, from + Buffer.byteLength(text, "utf-8")),
+					mtimeMs: stat.mtimeMs,
+				};
+				if (state && text.startsWith(state.anchor))
+					this.#appendLocal(state, answered, text.slice(state.anchor.length));
+				else if (from > 0) this.#readLocal(sessionFile, stat, undefined);
+				else this.#applyLocalFull(sessionFile, answered, text);
+			})
+			.catch((err: unknown) => {
+				// Leave #localState unchanged so a transient read error retries next poll.
+				this.#localReadInFlight = false;
+				logger.debug("transcript viewer: read failed", { err: String(err) });
+			});
 	}
 
-	#loadLocalFull(sessionFile: string, stat: fs.Stats, allowAsync: boolean): void {
-		const promises = allowAsync ? this.#deps.transcript.fs.promises : undefined;
-		if (promises) {
-			this.#localLoadInFlight = true;
-			void promises
-				.readFile(sessionFile)
-				.then(data => {
-					this.#localLoadInFlight = false;
-					if (!this.#disposed) this.#applyLocalFull(sessionFile, stat, data);
-				})
-				.catch((err: unknown) => {
-					// Leave #localState unchanged so a transient read error retries next poll.
-					this.#localLoadInFlight = false;
-					logger.debug("transcript viewer: read failed", { err: String(err) });
-				});
-			return;
-		}
-		let data: Buffer;
-		try {
-			data = this.#deps.transcript.fs.readFileSync(sessionFile);
-		} catch (err) {
-			// Leave #localState unchanged so a transient read error retries next poll.
-			logger.debug("transcript viewer: read failed", { err: String(err) });
-			return;
-		}
-		this.#applyLocalFull(sessionFile, stat, data);
-	}
-
-	#applyLocalFull(sessionFile: string, stat: fs.Stats, data: Buffer): void {
-		// The file may have grown between the earlier `statSync` and this read.
-		// Anchor the tail cursor to what we actually consumed so the next poll's
-		// `#appendLocal` never re-renders bytes already in the rebuilt transcript;
-		// re-stat for mtime/identity so the post-read clock matches what's on disk.
-		let post: fs.Stats;
-		try {
-			post = this.#deps.transcript.fs.statSync(sessionFile);
-		} catch {
-			post = stat;
-		}
-		// A reader that opens the file mid-append sees a trailing partial line
-		// (no terminating newline). Carry those bytes as `pending` so the next
-		// poll's `#appendLocal` joins them with the completion bytes instead of
-		// parsing a headless line fragment and dropping the entry.
-		const text = data.toString("utf-8");
-		const lastNewline = text.lastIndexOf("\n");
-		const complete = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : "";
-		const pending = lastNewline >= 0 ? text.slice(lastNewline + 1) : text;
+	#applyLocalFull(sessionFile: string, stat: AgentTranscriptStat, text: string): void {
+		// A read that lands mid-append ends in a partial line (no terminating
+		// newline). It stays unrendered past the offset; the next read starts
+		// before the offset and takes it whole once its newline arrives. The
+		// offset counts the bytes read, not `stat.size`, so growth between the
+		// stat and the read is never rendered twice.
+		const complete = text.slice(0, text.lastIndexOf("\n") + 1);
+		const offset = Buffer.byteLength(complete, "utf-8");
 		this.#localUnavailable = "";
 		this.#localState = {
 			path: sessionFile,
-			dev: post.dev,
-			ino: post.ino,
-			size: data.byteLength,
-			mtimeMs: post.mtimeMs,
-			offset: data.byteLength,
-			pending,
-			sentinels: sentinelsFromBuffer(data),
+			seen: { size: stat.size, mtimeMs: stat.mtimeMs },
+			offset,
+			...anchorAt(complete, offset),
 		};
 		this.#model = undefined;
-		this.#rebuild(this.#extractMessages(this.#deps.transcript.parseEntries(complete)));
+		this.#patches.clear();
+		const entries = this.#deps.transcript.parseEntries(complete);
+		this.#patches.add(entries, 0);
+		this.#rebuild(this.#extractMessages(entries));
 	}
 
-	#appendLocal(sessionFile: string, stat: fs.Stats, state: LocalTranscriptState, allowAsync: boolean): void {
-		let chunk: string;
-		try {
-			chunk = readFileRangeSync(
-				this.#deps.transcript.fs,
-				sessionFile,
-				state.offset,
-				stat.size - state.offset,
-			).toString("utf-8");
-		} catch (err) {
-			logger.debug("transcript viewer: tail read failed", { err: String(err) });
-			this.#loadLocalFull(sessionFile, stat, allowAsync);
-			return;
-		}
-		const combined = state.pending + chunk;
-		const lastNewline = combined.lastIndexOf("\n");
-		const complete = lastNewline >= 0 ? combined.slice(0, lastNewline + 1) : "";
+	/** Render the complete lines of `rest`, the text that follows the rendered end of `state`. */
+	#appendLocal(state: LocalTranscriptState, stat: AgentTranscriptStat, rest: string): void {
+		const complete = rest.slice(0, rest.lastIndexOf("\n") + 1);
+		const offset = state.offset + Buffer.byteLength(complete, "utf-8");
 		const previousModel = this.#model;
-		const parsed = complete ? this.#extractMessages(this.#deps.transcript.parseEntries(complete)) : [];
-		let sentinels: LocalTranscriptSentinel[];
-		try {
-			sentinels = sentinelsFromFile(this.#deps.transcript.fs, sessionFile, stat.size);
-		} catch (err) {
-			// File unlinked/rotated mid-poll: fall back to a guarded full reload
-			// instead of letting the open escape the poll timer.
-			logger.debug("transcript viewer: sentinel recompute failed", { err: String(err) });
-			this.#loadLocalFull(sessionFile, stat, allowAsync);
-			return;
-		}
+		const entries = complete ? this.#deps.transcript.parseEntries(complete) : [];
 		this.#localState = {
-			...state,
-			size: stat.size,
-			mtimeMs: stat.mtimeMs,
-			offset: stat.size,
-			pending: lastNewline >= 0 ? combined.slice(lastNewline + 1) : combined,
-			sentinels,
+			path: state.path,
+			seen: { size: stat.size, mtimeMs: stat.mtimeMs },
+			offset,
+			// A long append holds the whole anchor; a short one extends the previous one.
+			...anchorAt(complete.length >= ANCHOR_CHARS ? complete : state.anchor + complete, offset),
 		};
-		if (parsed.length > 0) {
-			this.#append(parsed);
-		} else if (this.#model !== previousModel) {
+		if (!this.#renderWindow(entries, state.offset) && this.#model !== previousModel) {
 			this.#deps.requestRender();
 		}
 	}
@@ -477,6 +413,7 @@ export class AgentTranscriptViewer implements Component {
 					this.#remoteError = "";
 					this.#hasRemoteData = false;
 					this.#model = undefined;
+					this.#patches.clear();
 					this.#rebuild([]);
 					this.#fetchRemote();
 					return;
@@ -490,11 +427,7 @@ export class AgentTranscriptViewer implements Component {
 					const completeChunk = result.text.slice(0, lastNewline + 1);
 					this.#remoteBytes = fromByte + Buffer.byteLength(completeChunk, "utf-8");
 					const previousModel = this.#model;
-					const parsed = this.#extractMessages(this.#deps.transcript.parseEntries(completeChunk));
-					if (parsed.length > 0) {
-						this.#append(parsed);
-						return;
-					}
+					if (this.#renderWindow(this.#deps.transcript.parseEntries(completeChunk), fromByte)) return;
 					if (this.#model !== previousModel) {
 						this.#deps.requestRender();
 						return;
@@ -507,6 +440,24 @@ export class AgentTranscriptViewer implements Component {
 				if (token === this.#remoteToken) this.#remoteFetchInFlight = false;
 				logger.warn("transcript viewer: remote fetch failed", { id, error: String(error) });
 			});
+	}
+
+	/**
+	 * Render the entries of the window that starts at byte `start` of the
+	 * transcript: append its messages, or, when one of its records changed a
+	 * message rendered from an earlier window, render every message again.
+	 * Returns whether it rendered anything.
+	 */
+	#renderWindow(entries: AgentTranscriptEntry[], start: number): boolean {
+		const patchedEarlier = this.#patches.add(entries, start).length > 0;
+		const messages = this.#extractMessages(entries);
+		if (patchedEarlier) {
+			this.#rebuild([...this.#messages, ...messages]);
+			return true;
+		}
+		if (messages.length === 0) return false;
+		this.#append(messages);
+		return true;
 	}
 
 	/** Filter to message entries, tracking the model from the first assistant / a model_change. */
@@ -524,11 +475,13 @@ export class AgentTranscriptViewer implements Component {
 	}
 
 	#rebuild(entries: SessionMessageEntryLike[]): void {
+		this.#messages = entries;
 		this.#builder.rebuild(entries);
 		this.#deps.requestRender();
 	}
 
 	#append(entries: SessionMessageEntryLike[]): void {
+		for (const entry of entries) this.#messages.push(entry);
 		this.#builder.append(entries);
 		this.#deps.requestRender();
 	}
@@ -865,6 +818,8 @@ export class AgentTranscriptViewer implements Component {
 			return this.#hasRemoteData ? "No messages yet." : "Loading transcript from host…";
 		}
 		if (!this.#deps.registry.get(this.#deps.agentId)?.sessionFile) return "No session file available yet.";
+		// Until the first read lands there is neither a transcript nor a reason it is missing.
+		if (!this.#localState && !this.#localUnavailable) return "Loading transcript…";
 		return "No messages yet.";
 	}
 }

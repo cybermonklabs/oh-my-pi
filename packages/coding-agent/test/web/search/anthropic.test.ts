@@ -4,6 +4,9 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { searchAnthropic } from "@oh-my-pi/pi-coding-agent/web/search/providers/anthropic";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+import { withOfficialVendorEndpoints } from "../../helpers/anthropic-endpoint";
+
+withOfficialVendorEndpoints();
 
 const SELECTED_BASE_URL = "https://anthropic-grounding.example.test/v1";
 

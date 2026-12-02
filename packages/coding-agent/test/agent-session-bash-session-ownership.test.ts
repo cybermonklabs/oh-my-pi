@@ -156,6 +156,56 @@ describe("AgentSession bash session ownership", () => {
 		);
 	});
 
+	/** Aborts a TERM-ignoring command and verifies disposal killed its process. */
+	async function expectAbortedCommandKilledByDispose(beforeAbort?: () => Promise<void>): Promise<void> {
+		const pidFile = path.join(tempDir.path(), "child.pid");
+		const command = `trap '' TERM HUP INT; perl -e 'open my $f, ">", $ARGV[0] or die $!; print $f $$; close $f; sleep 60' '${pidFile}'`;
+		const running = session.executeBash(command);
+		let pid = 0;
+		try {
+			for (let i = 0; i < 500 && !pid; i++) {
+				if (fs.existsSync(pidFile)) pid = Number(fs.readFileSync(pidFile, "utf8"));
+				if (!pid) await Bun.sleep(10);
+			}
+			expect(pid).toBeGreaterThan(0);
+			await beforeAbort?.();
+			session.abortBash();
+			const result = await running;
+			expect(result.cancelled).toBe(true);
+			await session.dispose();
+			let alive = true;
+			try {
+				process.kill(pid, 0);
+			} catch (error) {
+				if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
+				alive = false;
+			}
+			expect(alive).toBe(false);
+		} finally {
+			if (pid) {
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch {}
+			}
+		}
+	}
+
+	it("finishes killing an aborted foreground command before session disposal returns", async () => {
+		if (process.platform === "win32") return;
+		createSession();
+		await expectAbortedCommandKilledByDispose();
+	});
+
+	it("finishes killing a command aborted after its session was replaced before disposal returns", async () => {
+		if (process.platform === "win32") return;
+		createSession();
+		const startedIn = session.sessionId;
+		await expectAbortedCommandKilledByDispose(async () => {
+			await session.newSession();
+			expect(session.sessionId).not.toBe(startedIn);
+		});
+	});
+
 	it("forwards a hook-injected variable even when process.env already mirrors its value", async () => {
 		// Regression: an extension may both mirror a variable into process.env (so
 		// MCP servers and workers inherit it) and inject it via its spawnHook. The
@@ -461,6 +511,42 @@ describe("AgentSession bash session ownership", () => {
 
 		const result = await session.executeBash('printf "[%s]" "$PI_LEFT_SESSION_MARK"');
 		expect(result.output).toBe("[]");
+	});
+
+	it("keeps a session resumed while its own bash still runs in that session's journal", async () => {
+		// The whole user path, not a unit of it: a command is still running when
+		// the user starts a new session and then comes back to the one they were
+		// in. The session manager handed that journal to a clone, so coming back
+		// to it must not read as a second writer and move the conversation.
+		const { completion, extensionRunner } = createGatedBashRunner();
+		const oldSessionFile = await createSwitchableSession(extensionRunner);
+		const oldSessionId = session.sessionId;
+		const pending = session.executeBash("still-running-command");
+
+		await session.newSession();
+		await session.switchSession(oldSessionFile);
+
+		expect(session.sessionId).toBe(oldSessionId);
+		expect(session.sessionFile).toBe(oldSessionFile);
+
+		// The person types their next turn while the command is still running:
+		// that is the moment the journal has two writers, and the moment the
+		// conversation used to be moved to a third file.
+		await session.prompt("after resume");
+		await session.waitForIdle();
+		expect(session.sessionFile).toBe(oldSessionFile);
+
+		completion.resolve({ result: bashResult });
+		await pending;
+		await session.sessionManager.flush();
+
+		const journal = fs.readFileSync(oldSessionFile, "utf8");
+		expect(journal).toContain("after resume");
+		expect(journal).toContain("still-running-command");
+		// Two journals in the directory, the resumed one and the one `/new` made
+		// — not a third one the conversation was pushed into.
+		const sessionDir = path.dirname(oldSessionFile);
+		expect(fs.readdirSync(sessionDir).filter(name => name.endsWith(".jsonl")).length).toBe(2);
 	});
 
 	it("stores minimized bash output with the originating session", async () => {

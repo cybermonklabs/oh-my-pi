@@ -13,16 +13,50 @@ use crate::obash_support::{obash, output};
 
 const LOOP: &str = "for i in 1 2; do echo $i; done";
 
+/// An events fixture. Under cargo the compile-time manifest dir exists at
+/// runtime; under Bazel the compile-time sandbox path is gone, so fall back to
+/// the runfiles-relative layout (test cwd is the workspace runfiles root and
+/// the fixtures ride along as `data`).
 fn events_fixture(name: &str) -> PathBuf {
-	PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-		.join("src/testkit/fixtures/events")
-		.join(name)
+	let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/testkit/fixtures/events");
+	let root = if manifest.is_dir() {
+		manifest
+	} else {
+		PathBuf::from("crates/pi-shell/src/testkit/fixtures/events")
+	};
+	root.join(name)
 }
 
 #[test]
 fn for_loop_prints_one_two() {
 	let out = output(obash().args(["-c", LOOP]));
 	assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n2\n");
+	assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(out.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn background_commands_keep_fork_environment_and_cwd() {
+	let dir = tempfile::tempdir().unwrap();
+	let out = output(obash().current_dir(dir.path()).args([
+		"-c",
+		r#"export FORK_VALUE=before; unset FORK_LATER
+f() { echo exported:before; }; export -f f
+( /bin/sh -c 'echo "env:$FORK_VALUE:${FORK_LATER-absent}"'; /bin/pwd
+  bash -c f
+  [ "$(dirs -l -p)" = "$PWD" ] && echo stack:before ) &
+export FORK_VALUE=after FORK_LATER=after; f() { echo exported:after; }
+pushd / >/dev/null; wait"#,
+	]));
+	let text = String::from_utf8_lossy(&out.stdout);
+	let mut lines: Vec<_> = text.lines().collect();
+	lines.sort_unstable();
+	let cwd = fs::canonicalize(dir.path()).unwrap();
+	let mut expected =
+		vec!["env:before:absent", "exported:before", "stack:before", cwd.to_str().unwrap()];
+	expected.sort_unstable();
+	assert_eq!(lines, expected);
 	assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
 	assert!(out.status.success());
 }
@@ -50,18 +84,22 @@ wait; echo "status $?""#;
 }
 
 /// `OBASH_BLESS=1` rewrites the golden from the actual stream (review the
-/// diff).
+/// diff). Standard output is a regular file, which takes each write at once
+/// on every platform: on macOS and Windows a pipe's writes go to the
+/// descriptor's writer thread, and the shell parks until the thread has
+/// written them or not (`Blocked` and `Unblocked` on `Write { fd: 1 }`), as
+/// the thread's timing falls.
 #[test]
 fn events_golden() {
 	let dir = tempfile::tempdir().unwrap();
 	let path = dir.path().join("events.jsonl");
-	let out = output(obash().args([
-		"--events=jsonl",
-		&format!("--events-out={}", path.display()),
-		"-c",
-		LOOP,
-	]));
-	assert_eq!(out.stdout, b"1\n2\n");
+	let stdout = dir.path().join("stdout");
+	output(
+		obash()
+			.args(["--events=jsonl", &format!("--events-out={}", path.display()), "-c", LOOP])
+			.stdout(fs::File::create(&stdout).unwrap()),
+	);
+	assert_eq!(fs::read(&stdout).unwrap(), b"1\n2\n");
 	let actual =
 		golden::normalize(&golden::parse_jsonl(&fs::read_to_string(&path).unwrap()).unwrap());
 	let golden_path = events_fixture("for-loop.jsonl");

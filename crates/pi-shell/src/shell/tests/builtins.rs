@@ -99,8 +99,6 @@ async fn moreutils_builtins_are_registered_in_process() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn uutils_sort_compress_program_uses_shell_path_and_stderr() {
-	use std::os::unix::fs::PermissionsExt as _;
-
 	let tmp = std::env::temp_dir().join(format!("pi-sort-compress-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
 	let bin = tmp.join("bin");
@@ -116,8 +114,7 @@ async fn uutils_sort_compress_program_uses_shell_path_and_stderr() {
 		shell.display(),
 		quote_arg(cat.to_str().expect("utf8 cat path"))
 	);
-	std::fs::write(&shim, shim_source).expect("write shim");
-	std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).expect("chmod shim");
+	crate::testprog::write(&shim, &shim_source);
 
 	// Enough distinct lines that the 1K buffer forces spilling through the
 	// compressor rather than sorting entirely in memory.
@@ -1118,6 +1115,16 @@ async fn grep_quiet_and_line_regexp() {
 	let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// `grep -o` with a pattern that ends in `$` prints the match at the end of
+/// each piped line, as GNU grep does; it used to print nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn grep_only_matching_prints_a_match_anchored_at_the_line_end_of_a_pipe() {
+	let (result, output) =
+		execute_captured("printf 'v = 258\\nx 7\\n' | grep -oE '[0-9]+$'".into()).await;
+	assert_eq!(result.exit_code, Some(0), "{output}");
+	assert_eq!(output, "258\n7\n");
+}
+
 /// The destructive uutils builtins (`rm`, `mv`) must operate on paths
 /// resolved against the shell working directory, not the host process cwd.
 #[tokio::test(flavor = "multi_thread")]
@@ -1432,14 +1439,12 @@ async fn umask_is_scoped_to_the_shell() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn executable_text_without_shebang_preserves_arguments_and_exit_status() {
-	use std::os::unix::fs::PermissionsExt;
-
 	let dir = tempfile::tempdir().expect("temp dir");
 	let script = dir.path().join("plain-script");
-	std::fs::write(&script, "printf '%s|%s|%s\\n' \"$1\" \"$2\" \"$SCRIPT_TOKEN\"\nexit 23\n")
-		.expect("write executable text");
-	std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-		.expect("make script executable");
+	crate::testprog::write(
+		&script,
+		"printf '%s|%s|%s\\n' \"$1\" \"$2\" \"$SCRIPT_TOKEN\"\nexit 23\n",
+	);
 	for invocation in ["./plain-script", "plain-script"] {
 		let (result, output) = execute_captured(format!(
 			"cd {} && SCRIPT_TOKEN=from-env PATH=\"$PWD:$PATH\" {invocation} 'two words' ';literal' \
@@ -1455,13 +1460,9 @@ async fn executable_text_without_shebang_preserves_arguments_and_exit_status() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn shebangless_background_script_with_fifo_stdin() {
-	use std::os::unix::fs::PermissionsExt;
-
 	let dir = tempfile::tempdir().expect("temp dir");
 	let script = dir.path().join("s");
-	std::fs::write(&script, "echo hi; cat\n").expect("write script");
-	std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-		.expect("make script executable");
+	crate::testprog::write(&script, "echo hi; cat\n");
 	std::fs::write(dir.path().join("input"), "data\n").expect("write input");
 	for (invocation, expected) in [
 		("./s < input & wait; echo status=$?", "hi\ndata\nstatus=0\n"),
@@ -1487,10 +1488,7 @@ async fn shebangless_background_script_with_fifo_stdin() {
 		 wait; echo status=$?",
 		quote_arg(dir.path().to_str().expect("utf8 path")),
 	);
-	let (result, output) =
-		tokio::time::timeout(std::time::Duration::from_secs(10), execute_captured(command))
-			.await
-			.expect("FIFO script must finish");
+	let (result, output) = execute_captured(command).await;
 	assert_eq!(result.exit_code, Some(0), "{output}");
 	assert_eq!(output, "hi\ndata\nstatus=0\n");
 }
@@ -1589,12 +1587,34 @@ async fn xargs_exit_137_is_not_signal_death() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn xargs_parallel_signal_death_stops_scheduling() {
-	let (result, output) = execute_captured(
-		"printf 'first\\nsecond\\nthird\\n' | xargs -n1 -P2 sh -c 'case \"$1\" in first) sleep 1;; \
-		 second) kill -9 $$;; third) echo unexpected;; esac' _"
-			.into(),
+	// The first command ends once xargs has reaped the second, which kills
+	// itself: xargs sees that death while the first still runs.
+	let dir = tempfile::tempdir().expect("scratch directory");
+	// Each loop gives up after 3000 polls (at least 30 s), longer than the
+	// run's 20 s bound: if xargs held the killed child until the first command
+	// ended, the bound fails the test before a loop could give up and pass it.
+	// They poll every 10 ms. The second waits for the death of a process that
+	// is not its child, which no shell primitive waits on. The first could read
+	// a FIFO instead, but a read cannot give up: under a faulty xargs that
+	// never starts `second`, the child would outlive the test.
+	let script = concat!(
+		"case \"$1\" in ",
+		"first) n=0; until [ -s \"$0\" ] || [ $n -ge 3000 ]; do sleep 0.01; n=$((n+1)); done; ",
+		"n=0; while kill -0 \"$(cat \"$0\")\" 2>/dev/null && [ $n -lt 3000 ]; do sleep 0.01; \
+		 n=$((n+1)); done;; ",
+		"second) echo $$ > \"$0\"; kill -9 $$;; ",
+		"third) echo unexpected;; esac",
+	);
+	let (result, output) = time::timeout(
+		Duration::from_secs(20),
+		execute_captured(format!(
+			"printf 'first\\nsecond\\nthird\\n' | xargs -n1 -P2 sh -c {} {}",
+			quote_arg(script),
+			quote_arg(&dir.path().join("second.pid").to_string_lossy())
+		)),
 	)
-	.await;
+	.await
+	.expect("xargs did not finish within 20 s");
 	assert_eq!(result.exit_code, Some(125), "{output}");
 	assert!(output.contains("xargs: sh: terminated by signal 9"), "{output}");
 	assert!(!output.contains("unexpected"), "{output}");
@@ -1669,6 +1689,8 @@ async fn uutils_jq_filters_json_and_propagates_exit_status() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn uutils_head_stdin_read_is_cancellable() {
+	use std::io::Write as _;
+
 	let config = ShellConfig {
 		session_env:   None,
 		snapshot_path: None,
@@ -1678,33 +1700,70 @@ async fn uutils_head_stdin_read_is_cancellable() {
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 
-	// Hold the pipe's write end open with no data so `head` blocks reading.
-	let (reader, _writer) = pipe_to_files("cancel").expect("pipe");
+	// Hold the pipe's write end open so `head` blocks reading. It reads the
+	// byte written here first; its next read then waits on an empty pipe.
+	let (reader, writer) = pipe_to_files("cancel").expect("pipe");
+	(&writer)
+		.write_all(b"x")
+		.expect("write the byte head reads first");
+	let probe = reader.try_clone().expect("clone the pipe's read end");
+	assert_eq!(queued_in_pipe(&probe), 1, "FIONREAD must count the byte in the pipe");
 	let params = TestStdio::null().stdin(&reader);
 	drop(reader);
 	let token = CancellationToken::new();
-	let cancel = token.clone();
+	let limit = Duration::from_secs(10);
 
-	let canceller = tokio::spawn(async move {
-		time::sleep(Duration::from_millis(150)).await;
-		token.cancel();
-	});
-	let result = time::timeout(
-		Duration::from_secs(5),
-		session.run_test_with("head -n 1000000", &params, cancel),
-	)
-	.await;
-	let _ = canceller.await;
-
+	let run = session.run_test_with("head -n 1000000", &params, token.clone());
+	tokio::pin!(run);
+	// The pipe's writer stays open, so only the cancel can end `head`. Once
+	// `head` has taken the byte, its next read waits. Only polling sees the
+	// byte leave: checks 1 ms apart at first, at most 20 ms apart later.
+	let mut backoff = crate::testkit::Backoff::new();
+	let early = tokio::select! {
+		result = &mut run => Some(result),
+		taken = time::timeout(Duration::from_secs(5), async {
+			while queued_in_pipe(&probe) > 0 {
+				time::sleep(backoff.pause()).await;
+			}
+		}) => {
+			taken.expect("head never took the byte waiting in its stdin");
+			None
+		},
+	};
+	assert!(early.is_none(), "head ended before the cancel");
+	// Only this limit tells a prompt cancel from a late one: the test
+	// runner's per-test bound fails a run that never ends, not one that ends
+	// a minute late. It counts from the cancel, and the run's end is read
+	// where the run returns, so a late return fails even when it beats the
+	// timeout's own wake-up. Measured from the cancel to the run's end, idle
+	// and beside 64 busy loops, on gVisor and runc, as root and as uid 1000,
+	// each test alone (30 runs per case) and in the whole test binary: at
+	// most 0.25 s. 10 s is 40 times that.
+	let cancelled_at = time::Instant::now();
+	token.cancel();
+	let result = time::timeout(limit, &mut run).await;
+	let took = cancelled_at.elapsed();
 	let exec = result
-		.expect("head must return promptly after cancel, not hang on the open pipe")
+		.expect("head must return within 10 s of the cancel, not hang on the open pipe")
 		.expect("run");
-	// Core contract: prompt return (the 5s timeout did NOT fire) proves the
-	// read unblocked and the blocking task unwound cleanly — no hang, no
-	// detached thread. The session cancels a run with TERM to everything it
-	// started and reports the TERM-cancelled run as 128 + 15.
+	assert!(took < limit, "head returned {took:?} after the cancel, past the 10 s limit");
+	// Core contract: a prompt return proves the read unblocked and the
+	// blocking task unwound cleanly — no hang, no detached thread. The
+	// session cancels a run with TERM to everything it started and reports
+	// the TERM-cancelled run as 128 + 15.
 	assert!(exec.cancelled, "the run must report that it was cancelled");
 	assert_eq!(exit_code(&exec), 143, "cancelled stdin read should report TERM's status");
+}
+
+/// The bytes waiting in the pipe `end` reads from (`FIONREAD`).
+#[cfg(unix)]
+fn queued_in_pipe(end: &std::fs::File) -> libc::c_int {
+	use std::os::fd::AsRawFd as _;
+	let mut queued: libc::c_int = 0;
+	// SAFETY: FIONREAD writes one `c_int` to `queued`, which outlives the call.
+	let rc = unsafe { libc::ioctl(end.as_raw_fd(), libc::FIONREAD, &raw mut queued) };
+	assert_eq!(rc, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+	queued
 }
 
 /// The disable env vars must actually gate registration: the global switch

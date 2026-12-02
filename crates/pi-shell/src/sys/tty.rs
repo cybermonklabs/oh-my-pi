@@ -2,7 +2,7 @@
 //!
 //! - [`NativeTerminal`]: the process host's [`Terminal`] over the real
 //!   terminals of this process (Unix), or over its console (Windows,
-//!   [`crate::sys::console`]).
+//!   `crate::sys::console`).
 //! - [`TermiosGuard`]: saves a terminal's modes and puts them back when dropped
 //!   (optionally switching it to raw mode first).
 //! - Free functions over raw descriptors (`attrs`, `set_attrs`, `window_size`,
@@ -360,6 +360,9 @@ mod unix {
 	/// Make `pgid` the foreground process group of terminal `fd`
 	/// (`tcsetpgrp`) with `SIGTTOU` blocked on this thread, so a caller in
 	/// a background group is not stopped by it.
+	///
+	/// The mask goes back through `crate::sys::restore_mask`, which keeps a
+	/// block of glibc's signals 32 and 33.
 	pub fn set_foreground(fd: RawFd, pgid: i32) -> io::Result<()> {
 		// SAFETY: the sets are initialized by sigemptyset before use; the
 		// mask is restored before returning.
@@ -371,7 +374,7 @@ mod unix {
 			libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), old.as_mut_ptr());
 			let rc = libc::tcsetpgrp(fd, pgid);
 			let err = io::Error::last_os_error();
-			libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), ptr::null_mut());
+			crate::sys::restore_mask(old.assume_init_ref());
 			if rc == -1 { Err(err) } else { Ok(()) }
 		}
 	}
@@ -472,6 +475,24 @@ mod unix {
 		}
 	}
 
+	fn redrive_pty_open(mut open: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+		#[cfg(target_os = "macos")]
+		{
+			// XNU bsd/sys/errno.h defines EREDRIVEOPEN as -6. In tty_ptmx.c
+			// concurrent ptmx clones can select the same minor; tty_dev.c asks
+			// the kernel to redrive the open, but the sentinel can leak to
+			// userspace. Redrive only that condition, with a finite bound.
+			const EREDRIVEOPEN: i32 = -6;
+			for _ in 0..7 {
+				match open() {
+					Err(e) if e.raw_os_error() == Some(EREDRIVEOPEN) => {},
+					result => return result,
+				}
+			}
+		}
+		open()
+	}
+
 	/// A new pty pair, close-on-exec, with window size `size` if given:
 	/// `(master, slave, slave name)`.
 	pub fn open_pty(size: Option<TtyInfo>) -> io::Result<(OwnedFd, OwnedFd, BString)> {
@@ -485,11 +506,14 @@ mod unix {
 		let wsp = ws
 			.as_ref()
 			.map_or(ptr::null_mut(), |w| ptr::from_ref(w).cast_mut());
-		// SAFETY: both out pointers are valid; a null name and termios are
-		// allowed; `wsp` is null or points at a live winsize.
-		check(unsafe {
-			libc::openpty(&raw mut m, &raw mut s, ptr::null_mut(), ptr::null_mut(), wsp.cast())
-		})?;
+		let open = || {
+			// SAFETY: both out pointers are valid; a null name and termios are
+			// allowed; `wsp` is null or points at a live winsize.
+			check(unsafe {
+				libc::openpty(&raw mut m, &raw mut s, ptr::null_mut(), ptr::null_mut(), wsp.cast())
+			})
+		};
+		redrive_pty_open(open)?;
 		// SAFETY: openpty created both descriptors; nothing else owns them.
 		let (m, s) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
 		for fd in [m.as_raw_fd(), s.as_raw_fd()] {
@@ -589,6 +613,53 @@ mod unix {
 		use std::os::fd::AsFd;
 
 		use super::*;
+
+		#[cfg(target_os = "macos")]
+		#[test]
+		fn pty_open_redrives_only_the_kernel_clone_race() {
+			let mut attempts = 0;
+			redrive_pty_open(|| {
+				attempts += 1;
+				if attempts < 3 {
+					Err(io::Error::from_raw_os_error(-6))
+				} else {
+					Ok(())
+				}
+			})
+			.unwrap();
+			assert_eq!(attempts, 3);
+
+			let mut attempts = 0;
+			let err = redrive_pty_open(|| {
+				attempts += 1;
+				Err(io::Error::from_raw_os_error(-6))
+			})
+			.unwrap_err();
+			assert_eq!(attempts, 8);
+			assert_eq!(err.raw_os_error(), Some(-6));
+
+			let mut attempts = 0;
+			let err = redrive_pty_open(|| {
+				attempts += 1;
+				Err(io::Error::from_raw_os_error(libc::ENOENT))
+			})
+			.unwrap_err();
+			assert_eq!(attempts, 1);
+			assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+		}
+
+		#[cfg(not(target_os = "macos"))]
+		#[test]
+		fn pty_open_does_not_redrive_errors_on_other_platforms() {
+			let mut attempts = 0;
+			let err = redrive_pty_open(|| {
+				attempts += 1;
+				Err(io::Error::from_raw_os_error(-6))
+			})
+			.unwrap_err();
+			assert_eq!(attempts, 1);
+			assert_eq!(err.raw_os_error(), Some(-6));
+		}
 
 		#[test]
 		fn termios_round_trips_through_a_pty() {

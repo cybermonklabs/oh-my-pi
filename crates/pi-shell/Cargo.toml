@@ -63,7 +63,9 @@ windows-sys.workspace = true
 winreg.workspace = true
 
 [dev-dependencies]
+sha2.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 # The engine benches print their own statistics.
 [[bench]]
@@ -71,6 +73,9 @@ name = "frames"
 harness = false
 [[bench]]
 name = "create"
+harness = false
+[[bench]]
+name = "fork"
 harness = false
 # Safepoint overhead needs a second run with `--features no-safepoint-check`.
 [[bench]]

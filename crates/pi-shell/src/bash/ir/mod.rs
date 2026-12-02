@@ -47,7 +47,7 @@
 //! | `LoopExit` | – | – | pop the loop record, `$?` = its status, emit `LoopEnd` |
 //! | `Redir` | `redirs` index | pc after the matching `PopRedir` | apply a compound command's redirections (staged), saving the previous fds; on failure `$?` = 1 and jump to `b` |
 //! | `PopRedir` | – | – | restore the fds saved by the matching `Redir` |
-//! | `Spawn` | `spawns` index | – | subshell, pipeline or background job (flag [`Op::DISOWN`]: zsh `&!`/`&|`, not in the job table): start child vprocs at the stage entries; `Subshell`/`Pipeline` wait and set `$?`/`PIPESTATUS`; then jump to the entry's `end` |
+//! | `Spawn` | `spawns` index | – | subshell, pipeline or background job (flag [`Op::DISOWN`]: zsh `&!`/`&|`, not in the job table; flag [`Op::NEGATED`]: a `!` job): start child vprocs at the stage entries; `Subshell`/`Pipeline` wait and set `$?`/`PIPESTATUS`; then jump to the entry's `end` |
 //! | `SubExit` | – | – | end of a child's code: the vproc exits with `$?` |
 //! | `CaseWord` | `words` index | – | expand the `case` subject (no splitting) and push it |
 //! | `CaseArm` | `pats` index | next-arm pc | match the subject against the patterns; no match: jump to `b` |
@@ -55,7 +55,7 @@
 //! | `Arith` | `ariths` index | [`Op::LITERAL`] or 0 | expand and evaluate arithmetic text; `$?` = 0 when non-zero (an empty text is true) |
 //! | `CondTest` | `conds` index | – | one `[[ ]]` primary (staged: file probes are pollable) |
 //! | `FuncDef` | `funcs` index | – | define a function |
-//! | `TimeStart` | – | – | push the `time` start |
+//! | `TimeStart` | – | – | push the `time` start (bash mode: a `time ( … )`'s pair sits inside the subshell's spawn, around its body, or the body's own lone `( … )`'s) |
 //! | `TimeEnd` | – | `1` for `time -p` | pop the start, print the timing to stderr |
 //! | `Warn` | `strs` index | line | print a parser warning (flag [`Op::SYNTAX`]: a syntax-error detail line; with [`Op::CONTEXT`] then `strs[a+1]`, the offending line: a syntax error bash recovers from) |
 //! | `Abort` | `strs` index | status | print the diagnostic(s) and abandon the script; `node` holds the line; flag [`Op::SYNTAX`]: a syntax error (else `strs[a]` names an unsupported construct), [`Op::CONTEXT`]: `strs[a+1]` is the offending source line |
@@ -66,8 +66,8 @@
 //! | `AlwaysEnd` | – | – | pop the try record, `$?` = the try-list's status, resume what ended the try-list early |
 //! | `CallAnon` | `funcs` index | `lists` index | zsh anonymous function: expand the arguments and call the body as function `(anon)` |
 //!
-//! [`IR_VERSION`] changes with every addition, and restore rejects frames of
-//! another version.
+//! [`IR_VERSION`] changes with every addition, and with every change to the
+//! code a source lowers to; restore rejects frames of another version.
 //!
 //! The text form ([`asm`]) is what `obash --ir` prints and what back-end tests
 //! are written in.
@@ -95,8 +95,9 @@ use crate::bash::{
 	ids::{AstNodeId, ModeId, UnitId},
 };
 
-/// IR version; part of the frames header.
-pub const IR_VERSION: u32 = 17;
+/// IR version; part of the frames header. Raised with every change to a
+/// serialized IR type.
+pub const IR_VERSION: u32 = 22;
 
 /// Opcodes.
 #[derive(
@@ -203,8 +204,9 @@ pub struct Op {
 const _: () = assert!(size_of::<Op>() == 16);
 
 impl Op {
-	/// Flag on `Exec`: the whole body of a `$( )` is `< file`, which
-	/// outputs the file (bash's `$(< file)`).
+	/// Flag on `Exec`: the whole body of a `$( )` is `< file` (or
+	/// `0< file`), which outputs the file (bash's `$(< file)`); the shell
+	/// reads it itself ([`Unit::cat_exec`]).
 	pub const CAT: u8 = 1 << 4;
 	/// Flag: inside a condition (`if`/`while` test, left of `&&`/`||`, `!`).
 	pub const COND: u8 = 1;
@@ -227,6 +229,9 @@ impl Op {
 	pub const MULTI: u8 = 1 << 6;
 	/// Flag on `CondTest`: an odd run of `!` applies to the primary
 	/// itself, which `set -x` shows (`[[ ! -n x ]]`; not `! ( … )`).
+	/// Flag on a background `Spawn`: the job is a `!` pipeline whose `!`
+	/// its code leaves out (a background job's status is not inverted);
+	/// a job `extdebug` skips before it forks takes it (status 1).
 	pub const NEGATED: u8 = 1 << 5;
 	/// `ForIn` operand `a`: iterate over `"$@"`.
 	pub const POSITIONAL: u32 = u32::MAX;
@@ -293,9 +298,56 @@ pub struct Unit {
 	pub conds:               Vec<CondIr>,
 	/// Function definitions.
 	pub funcs:               Vec<FuncIr>,
+	/// The syntax node ids, sorted, of the commands the real shell may run
+	/// with `exec` and no fork. bash: when this complete command is the last
+	/// of its `-c` string, its one simple command with no redirection
+	/// (`lower::bash_tails`); and the simple command with no redirection that
+	/// ends a `( … )`'s `;`, `&&` or `||` list, which bash runs so in the
+	/// subshell's process while no trap counts (`optimize_subshell_command`,
+	/// `vm::killed::subshell_exec`). zsh's, with `last1` (`lower::zsh_tails`):
+	/// simple commands it runs with `exec` and no fork, and `( … )` subshells
+	/// it runs in place, one in a `for` body only on the loop's last word,
+	/// which the run decides.
+	#[serde(default)]
+	pub tails:               Vec<u32>,
 }
 
 impl Unit {
+	/// The `Exec` of the `$(< file)` body at `entry`: the body's lone simple
+	/// command, past the blocks of substitutions in its redirection's word
+	/// (`$(< "$(cmd)")`, lowered before the command), when it has no words,
+	/// no assignments and one `<` on fd 0 (`< f` or `0< f`), as bash's
+	/// `can_optimize_cat_file`. The lowering flags it [`Op::CAT`].
+	pub(crate) fn cat_exec(&self, entry: u32) -> Option<u32> {
+		let mut pc = entry;
+		// A substitution's block: a `Jmp` past it to the op after its
+		// `SubExit`.
+		while let Some(op) = self.ops.get(pc as usize)
+			&& op.code == Opcode::Jmp
+			&& op.a > pc
+			&& self
+				.ops
+				.get(op.a as usize - 1)
+				.is_some_and(|end| end.code == Opcode::SubExit)
+		{
+			pc = op.a;
+		}
+		let (op, next) = (self.ops.get(pc as usize)?, self.ops.get(pc as usize + 1)?);
+		if op.code != Opcode::Exec || next.code != Opcode::SubExit {
+			return None;
+		}
+		let cmd = self.cmds.get(op.a as usize)?;
+		let lone_input = cmd
+			.redirs
+			.and_then(|l| self.redirs.get(l as usize))
+			.is_some_and(|rs| {
+				matches!(rs.as_slice(), [r] if r.op == RedirKind::In
+					&& matches!(r.fd, RedirFdIr::Default | RedirFdIr::Num(0)))
+			});
+		let no_words = self.lists.get(cmd.words as usize).is_none_or(Vec::is_empty);
+		(lone_input && no_words && cmd.assigns.is_empty()).then_some(pc)
+	}
+
 	/// The message of a syntax-error `Abort` in the code (a brace
 	/// expansion over the limit), for units whose code does not run as a
 	/// whole: a compound value's words are expanded, not executed.
@@ -332,6 +384,7 @@ impl Unit {
 			ariths: Vec::new(),
 			conds: Vec::new(),
 			funcs: Vec::new(),
+			tails: Vec::new(),
 		}
 	}
 
@@ -594,8 +647,11 @@ pub enum Part {
 		kind:   ComsubForm,
 		/// Inside double quotes.
 		quoted: bool,
-		/// `$( )`: `strs` index of the body's source text, re-parsed with
-		/// the aliases in effect when it runs (outside posix mode).
+		/// `$( )`, `${ ;}`, `${| ;}`: `strs` index of the body's source text,
+		/// re-parsed with the aliases in effect when it runs (outside posix
+		/// mode); bash re-parses it through its reader as it expands it, which
+		/// reports finished jobs (`vm::killed::expanded`). `None` for a
+		/// backquote.
 		text:   Option<u32>,
 	},
 	/// `$((…))`: arithmetic text, expanded then evaluated.
@@ -614,9 +670,13 @@ pub enum Part {
 	},
 	/// `(…)` of a declaration-builtin argument (`declare -a a=(1 2)`).
 	Compound(Vec<ElemIr>),
-	/// A `${…}` bash accepts at parse time and rejects when expanding:
-	/// the whole text, for the `bad substitution` message.
-	BadSubst(BString),
+	/// A `${…}` bash accepts at parse time and rejects when expanding: the
+	/// text its `bad substitution` message names (the word, the inside of
+	/// `"…"`, the operator word or the run-time text being expanded). In a
+	/// keyed array element (`\[key\]=value`), the offset where the value
+	/// starts: an associative array's element names only the value, which
+	/// bash expands as a string of its own.
+	BadSubst(BString, Option<u32>),
 	/// A `$(` bash parses only when it expands the word, and that fails:
 	/// ``command substitution: line N: MSG`` with N the expansion line plus
 	/// `line`.
@@ -630,7 +690,7 @@ pub enum Part {
 	/// expanded, so the code points convert to the locale's charset.
 	AnsiC(BString),
 	/// zsh dialect: a whole word in zsh's tokenized, metafied form
-	/// ([`crate::bash::syntax::WordPart::Zsh`]), expanded at run time by the zsh
+	/// ([`crate::bash::syntax::Part::Zsh`]), expanded at run time by the zsh
 	/// expander (zsh `subst.c`), which also runs its substitutions.
 	Zsh(BString),
 }
@@ -679,7 +739,8 @@ impl ParamIr {
 			| OpIr::Trim { .. }
 			| OpIr::Replace { .. }
 			| OpIr::Case { .. }
-			| OpIr::Transform(_) => {
+			| OpIr::Transform(_)
+			| OpIr::BadTransform(..) => {
 				matches!((&self.param, &self.index), (ParamRef::At, None) | (_, Some(SubIr::At)))
 			},
 			OpIr::Length
@@ -727,6 +788,12 @@ pub enum SubIr {
 }
 
 /// `${…}` operator; words are `words` indexes.
+///
+/// `BadTransform(text, value, attrs)` is `${x@…}` with no valid operator
+/// (bash's `parameter_brace_transform`): `text` and `value` say what its
+/// message names (as [`Part::BadSubst`]), `attrs` whether the operator
+/// starts with `a` or `A`. An unset value expands to nothing (bash reads
+/// `a`/`A` even then), a set one is the error.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(missing_docs, reason = "mirrors crate::bash::syntax::ParamOp")]
 pub enum OpIr {
@@ -743,6 +810,7 @@ pub enum OpIr {
 	Replace { mode: ReplaceIr, pat: u32, rep: Option<u32> },
 	Case { mode: CaseIr, all: bool, pat: Option<u32> },
 	Transform(u8),
+	BadTransform(BString, Option<u32>, bool),
 }
 
 /// `${x/…}` selector.
@@ -888,6 +956,15 @@ pub struct StageIr {
 	pub entry:       u32,
 	/// `|&`: stderr joins the pipe to the next stage.
 	pub pipe_stderr: bool,
+	/// A fork of this stage runs the forked child's own EXIT trap when it
+	/// ends (bash's `subshell_exit`); without it the child ends with no
+	/// trap, however its body ends (bash's `sh_exit`). bash runs it for a
+	/// `( … )` subshell (`execute_in_subshell`, `execute_cmd.c:1841`), a
+	/// coprocess, a simple command's own fork, and a `{ …; }` group that is
+	/// either async with no pipe or in a pipe and not async
+	/// (`execute_cmd.c:719-729`); every other forked compound runs no trap.
+	/// Always set in a zsh unit, which runs the trap in every fork.
+	pub exit_trap:   bool,
 }
 
 /// One `[[ ]]` primary.

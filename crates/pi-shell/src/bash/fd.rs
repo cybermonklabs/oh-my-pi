@@ -14,10 +14,34 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::bash::{
-	fs::{File, FileKind},
-	host::{OsHandle, StdFd},
-	mem::MemFile,
+	fs::{File, FileKind, Mark},
+	host::{FeedRead, OsHandle, ReadOn, StdFd},
+	mem::{Feeds, MemFile},
 };
+
+#[cfg(test)]
+thread_local! {
+	/// Tests: run on this thread at the start of each read of an object
+	/// itself in [`FdRef::poll_read`], while every feed's lock is held.
+	pub(crate) static BEFORE_DIRECT_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+		const { std::cell::RefCell::new(None) };
+}
+
+/// Read through `feeds` in turn, each one's lock held while the next is asked
+/// ([`FeedRead::poll_read_through`]), then `direct`.
+fn read_through(
+	feeds: &[Arc<dyn FeedRead>],
+	cx: &mut Context<'_>,
+	buf: &mut [u8],
+	direct: &mut ReadOn<'_>,
+) -> Poll<io::Result<usize>> {
+	match feeds.split_first() {
+		None => direct(cx, buf),
+		Some((feed, rest)) => {
+			feed.poll_read_through(cx, buf, &mut |cx, buf| read_through(rest, cx, buf, direct))
+		},
+	}
+}
 
 /// Shared handle to one engine fd object.
 ///
@@ -143,6 +167,14 @@ impl FdRef {
 		}))
 	}
 
+	/// Tests elsewhere in the crate: the read and write ends of a new engine
+	/// pipe, as fds.
+	#[cfg(test)]
+	pub(crate) fn engine_pipe() -> (Self, Self) {
+		let (r, w) = crate::bash::mem::pipe();
+		(Self::mem(r), Self::mem(w))
+	}
+
 	/// Identity of the fd object (shared by every slot holding this handle).
 	pub(crate) fn key(&self) -> usize {
 		if self.is_tagged() {
@@ -264,11 +296,54 @@ impl FdRef {
 	}
 
 	/// Read into `buf`; `Ok(0)` at end of file (also for closed or lost fds).
+	///
+	/// A pipe's read end that the host feeds to externals is read through
+	/// its feeds first (the host's `FeedRead`): what a feed's OS pipe and its
+	/// pump hold comes before the object's next bytes, as readers of bash's one
+	/// kernel pipe take them, and each feed's lock is held until the read is
+	/// done, so no holder's poll of a pump, on any thread, moves bytes past it.
+	/// The order holds for a pipe one feed fills; where two fd objects of the
+	/// pipe each have one (a `/dev/fd/N` duplicate), the first is read first
+	/// even when the second holds older bytes.
 	pub fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		let feeds = self
+			.with_mem(|m| match m {
+				MemFile::PipeRead(r) => r.feeds(),
+				_ => Feeds::new(),
+			})
+			.unwrap_or_default();
+		read_through(&feeds, cx, buf, &mut |cx, buf| {
+			#[cfg(test)]
+			BEFORE_DIRECT_READ.with_borrow_mut(|hook| {
+				if let Some(hook) = hook.as_mut() {
+					hook();
+				}
+			});
+			self.poll_read_direct(cx, buf)
+		})
+	}
+
+	/// Read into `buf` from the object itself, past any feed: the host's
+	/// pump filling a feed reads this way.
+	pub(crate) fn poll_read_direct(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &mut [u8],
+	) -> Poll<io::Result<usize>> {
 		match self.0.state.lock().file() {
 			Some(f) => f.poll_read(cx, buf),
 			None => Poll::Ready(Ok(0)),
 		}
+	}
+
+	/// The host fills an OS pipe from this pipe read end for externals
+	/// through `feed`, while `feed` lives; any other object is left alone.
+	pub(crate) fn attach_feed(&self, feed: std::sync::Weak<dyn FeedRead>) {
+		let _ = self.with_mem(|m| {
+			if let MemFile::PipeRead(r) = m {
+				r.attach_feed(feed);
+			}
+		});
 	}
 
 	/// Write a prefix of `buf`; closed and lost fds fail with "Bad file
@@ -325,13 +400,14 @@ impl FdRef {
 		output.base.clone()
 	}
 
-	/// Write with a known execution identity without allocating a handle.
+	/// [`Self::poll_write_marked`] with a known execution identity, without
+	/// allocating a handle.
 	pub fn poll_write_tagged(
 		&self,
 		cx: &mut Context<'_>,
 		bytes: &[u8],
 		tag: crate::bash::ids::CmdTag,
-	) -> Poll<io::Result<usize>> {
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
 		match self.0.state.lock().file() {
 			Some(file) => file.poll_write_tagged(cx, bytes, Some(tag)),
 			None => Poll::Ready(Err(bad_fd())),
@@ -358,6 +434,58 @@ impl FdRef {
 		match self.0.state.lock().file() {
 			Some(f) => f.poll_flush(cx),
 			None => Poll::Ready(Ok(())),
+		}
+	}
+
+	/// Wait until the writes the file took are out ([`File::poll_settle`]).
+	pub fn poll_settle(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		match self.0.state.lock().file() {
+			Some(f) => f.poll_settle(cx),
+			None => Poll::Ready(Ok(())),
+		}
+	}
+
+	/// Write a prefix of `buf`, with its chunk's [`Mark`]
+	/// ([`File::poll_write_marked`]).
+	pub fn poll_write_marked(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		match self.0.state.lock().file() {
+			Some(f) => f.poll_write_marked(cx, buf),
+			None => Poll::Ready(Err(bad_fd())),
+		}
+	}
+
+	/// Wait until this writer's chunks are out, with their first error
+	/// ([`File::poll_settle_marked`]).
+	pub fn poll_settle_marked(&self, cx: &mut Context<'_>, marks: &[Mark]) -> Poll<io::Result<()>> {
+		match self.0.state.lock().file() {
+			Some(f) => f.poll_settle_marked(cx, marks),
+			None => Poll::Ready(Ok(())),
+		}
+	}
+
+	/// A write that is done only once its bytes are out of the shell: in the
+	/// kernel, or failed with the write's error. It is
+	/// [`Self::poll_write_marked`], then [`Self::poll_settle_marked`] of the
+	/// chunk a writer thread took, which `unsettled` keeps while it is
+	/// `Pending`; the caller polls again through this fd from the same
+	/// offset (it counts nothing written), and the chunk is settled and
+	/// counted before anything else goes. For a writer that polls a write to
+	/// its end: each chunk is out before the next one goes, and the last one
+	/// before the write is done, so what runs next comes after it.
+	pub fn poll_write_out(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+		unsettled: &mut Unsettled,
+	) -> Poll<io::Result<usize>> {
+		match self.0.state.lock().file() {
+			Some(f) => unsettled.poll_write_file(f, cx, buf),
+			// Closed since its chunk was taken: that chunk is the thread's.
+			None => Poll::Ready(unsettled.0.take().map(|(n, _)| n).ok_or_else(bad_fd)),
 		}
 	}
 
@@ -404,6 +532,58 @@ impl FdRef {
 	}
 }
 
+/// The chunk of a [`FdRef::poll_write_out`] that a writer thread took and
+/// that has not settled yet: its length and its [`Mark`]. Live state of one
+/// host file: not saved, and not part of any value it sits in.
+#[derive(Clone, Debug, Default)]
+pub struct Unsettled(Option<(usize, Mark)>);
+
+impl PartialEq for Unsettled {
+	fn eq(&self, _: &Self) -> bool {
+		true
+	}
+}
+
+impl Eq for Unsettled {}
+
+impl Unsettled {
+	/// Whether a chunk a writer thread took is still to settle.
+	pub const fn held(&self) -> bool {
+		self.0.is_some()
+	}
+
+	/// Give up the chunk a writer thread took, with its length: the thread
+	/// still writes it, in order, before anything else handed to it, but its
+	/// result is no longer this writer's to settle. A writer that hands what
+	/// is left of its bytes to another writer drops the front this many
+	/// bytes first, which the thread has.
+	pub fn forget(&mut self) -> usize {
+		self.0.take().map_or(0, |(n, _)| n)
+	}
+
+	/// [`FdRef::poll_write_out`] for a file not in the fd table (a history
+	/// file the `history` builtin opened): the chunk `file`'s writer thread
+	/// took is settled, with its error, before it is counted.
+	pub fn poll_write_file(
+		&mut self,
+		file: &mut dyn File,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<usize>> {
+		if self.0.is_none() {
+			match std::task::ready!(file.poll_write_marked(cx, buf)) {
+				Ok((n, Some(mark))) => self.0 = Some((n, mark)),
+				other => return Poll::Ready(other.map(|(n, _)| n)),
+			}
+		}
+		let (n, mark) = self.0.as_ref().expect("set above");
+		let settled = std::task::ready!(file.poll_settle_marked(cx, std::slice::from_ref(mark)));
+		let n = *n;
+		self.0 = None;
+		Poll::Ready(settled.map(|()| n))
+	}
+}
+
 /// Trace-only forwarding descriptor. Its base is always an unwrapped
 /// visible capture, so retagging cannot build a chain of wrappers.
 struct TaggedOutput {
@@ -417,6 +597,16 @@ impl File for TaggedOutput {
 	}
 
 	fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+		self.poll_write_marked(cx, bytes).map_ok(|(n, _)| n)
+	}
+
+	/// The base's tagged write: the chunk's mark is the base's, which the
+	/// writer settles through this fd.
+	fn poll_write_marked(
+		&mut self,
+		cx: &mut Context<'_>,
+		bytes: &[u8],
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
 		self.base.poll_write_tagged(cx, bytes, self.tag)
 	}
 
@@ -425,7 +615,7 @@ impl File for TaggedOutput {
 		cx: &mut Context<'_>,
 		bytes: &[u8],
 		tag: Option<crate::bash::ids::CmdTag>,
-	) -> Poll<io::Result<usize>> {
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
 		self
 			.base
 			.poll_write_tagged(cx, bytes, tag.unwrap_or(self.tag))
@@ -433,6 +623,14 @@ impl File for TaggedOutput {
 
 	fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 		self.base.poll_flush(cx)
+	}
+
+	fn poll_settle(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.base.poll_settle(cx)
+	}
+
+	fn poll_settle_marked(&mut self, cx: &mut Context<'_>, marks: &[Mark]) -> Poll<io::Result<()>> {
+		self.base.poll_settle_marked(cx, marks)
 	}
 
 	fn seek(&mut self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64> {

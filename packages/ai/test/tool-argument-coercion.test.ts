@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
+import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "./helpers/deep-nesting";
 
 function createHistoryTool(keyword: "anyOf" | "oneOf"): Tool {
 	return {
@@ -103,6 +104,99 @@ describe("Tool argument coercion", () => {
 
 		expect(result.payload).toBe('{"a":1,"nested":["x"]}');
 	});
+
+	// A tool call's arguments are any JSON, as deep as JSON.parse reads.
+	it("stringifies an object nested past JSON.stringify's reach when schema expects string", () => {
+		const tool: Tool = { name: "object-string", description: "", parameters: type({ payload: type("string") }) };
+
+		const result = validateToolArguments(tool, {
+			type: "toolCall",
+			id: "call-object-string",
+			name: "object-string",
+			arguments: { payload: nestedChain() },
+		}) as { payload: string };
+
+		expect(result.payload).toBe(nestedChainJson());
+	});
+
+	// A repair copies the arguments before it writes: an in-process caller's `Date` beside the repaired field must
+	// reach the tool as a `Date`, not as the string a JSON copy makes of it.
+	it("keeps a Date beside a coerced field", () => {
+		const tool: Tool = { name: "flagged", description: "", parameters: type({ flag: "boolean", when: "unknown" }) };
+
+		const result = validateToolArguments(tool, {
+			type: "toolCall",
+			id: "call-flagged",
+			name: "flagged",
+			arguments: { flag: "true", when: new Date(0) },
+		}) as { flag: unknown; when: unknown };
+
+		expect(result.flag).toBe(true);
+		expect(result.when).toBeInstanceOf(Date);
+		expect((result.when as Date).getTime()).toBe(0);
+	});
+
+	const uniqueTool: Tool = {
+		name: "unique",
+		description: "",
+		parameters: { type: "object", properties: { items: { type: "array", uniqueItems: true } } },
+	};
+	const uniqueCall = (items: unknown[]): ToolCall => ({
+		type: "toolCall",
+		id: "call-unique",
+		name: "unique",
+		arguments: { items },
+	});
+
+	// `uniqueItems` compares a call's items with each other, and they nest as deep as `JSON.parse` reads; a
+	// comparison that recursed ran out of stack on two equal ones instead of reporting them.
+	it("rejects two equal items nested 50,000 levels under uniqueItems, and accepts two that differ", () => {
+		const equal = [nestedChain(), nestedChain()];
+		expect(() => validateToolArguments(uniqueTool, uniqueCall(equal))).toThrow("items/1: must be unique");
+		const distinct = [nestedChain({ leaf: "a" }), nestedChain({ leaf: "b" })];
+		const accepted = validateToolArguments(uniqueTool, uniqueCall(distinct)) as { items: unknown[] };
+		expect(accepted.items.map(item => nestingOf(item))).toEqual([
+			{ levels: DEEP_LEVELS, bottom: { leaf: "a" } },
+			{ levels: DEEP_LEVELS, bottom: { leaf: "b" } },
+		]);
+	}, 30_000);
+
+	// `uniqueItems` compares a value JSON does not hold, which an in-process caller can pass, as `Bun.deepEquals`
+	// does: two `Date`s by their time, where any two compared equal (neither has an enumerable key) and the call failed.
+	it("accepts two different Dates under uniqueItems and rejects two equal ones", () => {
+		const accepted = validateToolArguments(uniqueTool, uniqueCall([new Date(0), new Date(1)])) as {
+			items: unknown[];
+		};
+		expect(accepted.items.map(item => (item instanceof Date ? item.getTime() : item))).toEqual([0, 1]);
+		expect(() => validateToolArguments(uniqueTool, uniqueCall([new Date(0), new Date(0)]))).toThrow(
+			"items/1: must be unique",
+		);
+	});
+
+	// JSON can carry an own `__proto__` key (`JSON.parse` makes one), and `uniqueItems` and `const` compare it as a key.
+	// Read through `Object.prototype`'s accessor instead, `{"__proto__":{}}` equalled any one-key object whose value
+	// had no keys: `uniqueItems` rejected `[{"__proto__":{}},{"b":1}]` and `const: {"mode":"a"}` accepted it.
+	it("compares an own __proto__ key as a key under uniqueItems", () => {
+		const items: unknown[] = JSON.parse('[{"__proto__":{}},{"b":1}]');
+		const accepted = validateToolArguments(uniqueTool, uniqueCall(items)) as { items: object[] };
+		expect(accepted.items.map(item => Object.keys(item))).toEqual([["__proto__"], ["b"]]);
+	});
+
+	it("compares an own __proto__ key as a key under const", () => {
+		const constTool: Tool = {
+			name: "mode",
+			description: "",
+			parameters: { type: "object", properties: { value: { const: { mode: "a" } } } },
+		};
+		const call: ToolCall = {
+			type: "toolCall",
+			id: "call-mode",
+			name: "mode",
+			arguments: JSON.parse('{"value":{"__proto__":{}}}'),
+		};
+		expect(() => validateToolArguments(constTool, call)).toThrow("value: must equal const value");
+	});
+
 	it("stringifies container values when a string union branch matches", () => {
 		const tool: Tool = {
 			name: "union-string",
@@ -125,6 +219,180 @@ describe("Tool argument coercion", () => {
 		}) as { payload: string };
 
 		expect(result.payload).toBe('{"a":1}');
+	});
+
+	it("drops an unrecognized key for an ordinary tool, but restores it for a lenient one", () => {
+		// An ordinary tool gets the LLM-quirk repair: the unknown key is dropped
+		// and the call proceeds. A tool with lenientArgValidation owns its own
+		// refusal, so it must still see the key the model wrote.
+		const parameters = {
+			type: "object",
+			additionalProperties: false,
+			properties: { op: { type: "string" } },
+			required: ["op"],
+		} as never;
+		const call = (id: string): ToolCall => ({
+			type: "toolCall",
+			id,
+			name: "t-heal",
+			arguments: { op: "done", extra: "typo" },
+		});
+
+		const ordinary: Tool = { name: "t-heal", description: "", parameters };
+		expect(validateToolArguments(ordinary, call("call-heal-1"))).toEqual({ op: "done" });
+
+		const lenient: Tool = { name: "t-heal", description: "", parameters, lenientArgValidation: true };
+		expect(validateToolArguments(lenient, call("call-heal-2"))).toEqual({ op: "done", extra: "typo" });
+	});
+
+	it("keeps every other repair when it restores a lenient tool's unknown keys", () => {
+		// Restoring the key must not cost the rest of the call's repairs: the
+		// numeric string is still coerced, a nested unknown key is restored at
+		// its own path, and the caller's arguments object is never mutated.
+		const tool: Tool = {
+			name: "t-restore",
+			description: "",
+			lenientArgValidation: true,
+			parameters: {
+				type: "object",
+				additionalProperties: false,
+				properties: {
+					timeout: { type: "number" },
+					opts: {
+						type: "object",
+						additionalProperties: false,
+						properties: { mode: { type: "string" } },
+					},
+				},
+				required: ["timeout"],
+			} as never,
+		};
+		const args = { timeout: "300", extra: 1, opts: { mode: "fast", stray: true } };
+		const result = validateToolArguments(tool, {
+			type: "toolCall",
+			id: "call-restore",
+			name: "t-restore",
+			arguments: args,
+		});
+
+		expect(result).toEqual({ timeout: 300, extra: 1, opts: { mode: "fast", stray: true } });
+		expect(args).toEqual({ timeout: "300", extra: 1, opts: { mode: "fast", stray: true } });
+	});
+
+	it("restores a lenient tool's keys newest-first, so a deleted parent keeps its deleted child", () => {
+		// The validator reports /opts/extra and then /opts: the parent's recorded
+		// value already lacks the child, so undoing oldest-first loses it.
+		const closed = (properties: Record<string, unknown>) => ({
+			type: "object",
+			properties,
+			additionalProperties: false,
+		});
+		const tool: Tool = {
+			name: "t-overlap",
+			description: "",
+			lenientArgValidation: true,
+			parameters: { allOf: [closed({ opts: closed({ mode: { type: "string" } }) }), closed({})] } as never,
+		};
+		const result = validateToolArguments(tool, {
+			type: "toolCall",
+			id: "call-overlap",
+			name: "t-overlap",
+			arguments: { opts: { mode: "fast", extra: 1 } },
+		});
+		expect(result).toEqual({ opts: { mode: "fast", extra: 1 } });
+	});
+
+	it("restores the value the model wrote when a later repair reintroduced the same key", () => {
+		// The spill heal pulls a second `extra` out of `op`'s in-band syntax after
+		// the first pass already deleted the written one; the tool must see the
+		// written value, not the spill artifact.
+		const tool: Tool = {
+			name: "t-spill",
+			description: "",
+			lenientArgValidation: true,
+			parameters: {
+				type: "object",
+				additionalProperties: false,
+				properties: { op: { enum: ["done"] } },
+				required: ["op"],
+			} as never,
+		};
+		const result = validateToolArguments(tool, {
+			type: "toolCall",
+			id: "call-spill",
+			name: "t-spill",
+			arguments: { op: "done</arg_key>\n<arg_key>extra</arg_key>\n<arg_value>spilled", extra: "original" },
+		});
+		expect(result).toEqual({ op: "done", extra: "original" });
+	});
+
+	it("restores a key deleted by a nested union-branch repair at its own path", () => {
+		// A union branch repaired during normalization deletes the unknown key
+		// relative to the nested value; it must come back at /v/extra, not /extra.
+		const closed = (properties: Record<string, unknown>) => ({
+			type: "object",
+			properties,
+			additionalProperties: false,
+		});
+		// The `kind` tag selects the first branch as authoritative; only an
+		// authoritative branch's unknown keys are deleted (speculative ones never).
+		const parameters = closed({
+			v: {
+				anyOf: [
+					closed({ kind: { const: "a" }, a: { type: "number" } }),
+					closed({ kind: { const: "b" }, b: { type: "string" } }),
+				],
+			},
+		}) as never;
+		const call = (id: string): ToolCall => ({
+			type: "toolCall",
+			id,
+			name: "t-nested",
+			arguments: { v: { kind: "a", a: "1", extra: true } },
+		});
+
+		const ordinary: Tool = { name: "t-nested", description: "", parameters };
+		expect(validateToolArguments(ordinary, call("call-nested-1"))).toEqual({ v: { kind: "a", a: 1 } });
+
+		const lenient: Tool = { name: "t-nested", description: "", parameters, lenientArgValidation: true };
+		expect(validateToolArguments(lenient, call("call-nested-2"))).toEqual({ v: { kind: "a", a: 1, extra: true } });
+	});
+
+	it("never restores a key a rejected union candidate deleted over the adopted branch's repair", () => {
+		// The tag-selected (authoritative) first candidate treats `x` as unknown
+		// and deletes it, then still fails on `a`; the second declares `x` a number,
+		// coerces "1" to 1, and is adopted. Restoring the rejected candidate's
+		// record would put the raw "1" back over that repair.
+		const closed = (properties: Record<string, unknown>) => ({
+			type: "object",
+			properties,
+			additionalProperties: false,
+		});
+		const tool: Tool = {
+			name: "t-phantom",
+			description: "",
+			lenientArgValidation: true,
+			parameters: closed({
+				v: {
+					anyOf: [
+						closed({ kind: { const: "a" }, k: { type: "string" }, a: { type: "number" } }),
+						closed({
+							kind: { type: "string" },
+							k: { type: "string" },
+							a: { type: "string" },
+							x: { type: "number" },
+						}),
+					],
+				},
+			}) as never,
+		};
+		const result = validateToolArguments(tool, {
+			type: "toolCall",
+			id: "call-phantom",
+			name: "t-phantom",
+			arguments: { v: { kind: "a", k: null, a: "s", x: "1" } },
+		});
+		expect(result).toEqual({ v: { kind: "a", a: "s", x: 1 } });
 	});
 
 	it.each([1, "1"])("does not delete unrecognized keys diagnosed inside a failed union branch (value=%s)", value => {

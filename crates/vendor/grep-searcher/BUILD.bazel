@@ -1,5 +1,5 @@
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -25,14 +25,37 @@ rust_library(
     deps = all_crate_deps(normal = True),
 )
 
+# The gate runs this target's one libtest process under
+# .github/sami/libtest-bound.py, which fails a test that has made no progress
+# within its .config/nextest.toml bound (240 s; no override names a
+# grep-searcher test) by name. Bazel's timeout must leave that bound after the
+# longest correct run, and be at least twice that run: the longest of its 8
+# correct runs in sami-checks runs 45722788663, 45722800123, 45722811150,
+# 45736348441, 45762739480, 45762775961, 45777174937 and 45821320132
+# (2026-11-26) took 70.6 s (run 45821320132), so
+# max(2 x 70.6, 70.6 + 240) = 310.6 s: "long" (900 s), not the 300 s of a
+# medium test. That timeout bounds a hang; a slowdown of the whole target,
+# every test still reporting, it lets run to 900 s. Its run budget
+# (LIBTEST_BOUND_RUN_BUDGET: the runner stops the binary then and fails the
+# run, naming the target) is the 300 s it had before, which no correct run
+# crossed in the gate (the longest, 85 s or more by a Bazel progress line in
+# 45818577372; 72.3 s timed, in 46072839846).
 rust_test(
     name = "grep-searcher_test",
+    timeout = "long",
     crate = ":grep-searcher",
     edition = "2024",
+    env = {"LIBTEST_BOUND_RUN_BUDGET": "300"},
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     tags = [
         "noclippy",
         "norustfmt",
     ],
+    deps = all_crate_deps(normal_dev = True),
+)
+
+rust_doc_test(
+    name = "grep-searcher_doc_test",
+    crate = ":grep-searcher",
     deps = all_crate_deps(normal_dev = True),
 )

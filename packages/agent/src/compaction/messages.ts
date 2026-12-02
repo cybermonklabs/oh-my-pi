@@ -25,6 +25,8 @@ export interface CustomMessage<T = unknown> {
 	details?: T;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). */
+	tag?: string;
 	timestamp: number;
 }
 
@@ -121,6 +123,15 @@ export function renderCompactionSummaryContext(summary: string): string {
  */
 export function renderHandoffSummaryContext(summary: string): string {
 	return prompt.render(HANDOFF_SUMMARY_TEMPLATE, { summary });
+}
+
+/**
+ * The text an `@file` mention sends for one file: its path and content in a
+ * `<file>` wrapper. A host's converter and `Tokenizer` both use it, so the
+ * count follows the wrapper the request carries.
+ */
+export function wrapFileMention(path: string, content: string): string {
+	return `<file path="${path}">${content ? `\n${content}\n` : "\n"}</file>`;
 }
 
 export function createBranchSummaryMessage(summary: string, fromId: string, timestamp: string): BranchSummaryMessage {

@@ -120,9 +120,40 @@ type TrackedPromise<T> = {
 /**
  * One session's view over a shared {@link MCPManager}, keyed by the session's
  * id; see {@link MCPManagerApi.getTools}. Opened with
- * {@link MCPManagerApi.openToolScope}; the owning session's view needs none.
+ * {@link MCPManagerApi.openToolScope} and closed with
+ * {@link MCPManagerApi.closeToolScope}; the owning session's view needs neither.
  */
 export type MCPToolScope = string;
+
+/**
+ * One tool a view sees that not every view sees: a tool its server added while
+ * a call to it ran (see {@link MCPManagerApi.getTools}), tied to the scoped
+ * entry it was granted on and to the manager that issued it. Plain data, so a
+ * parked session's registry record can keep its view's grants until its revive.
+ */
+export interface MCPToolGrant {
+	server: string;
+	tool: string;
+	/**
+	 * Id of the tool's scoped entry when the grant was made. A revive grants the
+	 * tool back only while that entry is mounted: a tool of the same name its
+	 * server dropped and added again since is another entry, with another id.
+	 */
+	entry: number;
+	/**
+	 * Id of the manager that issued the grant. Each manager numbers its entries
+	 * from zero, so another manager's {@link MCPToolGrant.entry} may name an entry
+	 * of its own: a manager takes back only the grants it issued, and ignores the rest.
+	 */
+	issuer: string;
+}
+
+/** One tool a server added while a call to it ran: its id and the views that see it. */
+interface ScopedToolEntry {
+	/** Taken from the manager-wide counter that only goes up, so no other entry of the manager has it. */
+	readonly id: number;
+	readonly scopes: Set<MCPToolScope>;
+}
 
 /** Scope of the session that owns the manager. */
 const OWNER_TOOL_SCOPE: MCPToolScope = "owner";
@@ -297,11 +328,30 @@ export interface MCPManagerApi {
 	getTools(scope?: MCPToolScope): CustomTool<TSchema, MCPToolDetails>[];
 	/**
 	 * Open the view of the session `scope` names. A view opened for the first
-	 * time starts from `seed`'s (default: the owner's), so a child sees what its
-	 * spawner saw; reopening a view (a revived session) keeps what it was granted,
-	 * so the revived session renders the tools its earlier requests were cached against.
+	 * time starts from `seed`'s (default: the owner's; `null`: none), so a child
+	 * sees what its spawner saw; reopening a view still open keeps what it was granted.
+	 * Returns whether this call opened the view: only its opener closes it, so a
+	 * second holder of the scope (a launch refused for the id whose session that
+	 * is) never closes the view of the session using it.
 	 */
-	openToolScope(scope: MCPToolScope, seed?: MCPToolScope): void;
+	openToolScope(scope: MCPToolScope, seed?: MCPToolScope | null): boolean;
+	/**
+	 * Close the view `scope` names, when its session is disposed, and return its
+	 * grants: the tools it saw that not every view sees, usually none. Its revive
+	 * opens the view with no seed and {@link grantToolScope}s them back, so the
+	 * revived session renders the tools its earlier requests were cached against.
+	 * A call of the closed view still running grants it nothing, nor the view a
+	 * revive opens again under the same id: a call grants only the open it started in.
+	 */
+	closeToolScope(scope: MCPToolScope): MCPToolGrant[];
+	/**
+	 * Let the open view `scope` see `tools`, grants {@link closeToolScope} returned
+	 * for it. A grant another manager issued (see {@link MCPToolGrant.issuer}) is
+	 * skipped, as is a tool gone since, no longer scoped (every view sees it), or
+	 * dropped and added again since (another entry, see {@link MCPToolGrant.entry}).
+	 * Announces no change: the revived session mints its tools afterwards.
+	 */
+	grantToolScope(scope: MCPToolScope, tools: readonly MCPToolGrant[]): void;
 	/**
 	 * Attribute one tool call, by tool-call id, to `scope` until the returned
 	 * callback runs. Calls not attributed belong to the owning session.
@@ -462,19 +512,34 @@ export class MCPManager implements MCPManagerApi {
 	 * attempt is pending.
 	 */
 	#lostRemoteServers = new Map<string, { timer: NodeJS.Timeout | undefined; delayMs: number }>();
-	/** Views opened so far; never forgotten, so a revived session reopens its own. */
-	#toolScopes = new Set<MCPToolScope>();
-	/** Scope of each attributed tool call still running, by tool-call id. */
+	/**
+	 * Views open now, each with the number of its open; each leaves at {@link closeToolScope},
+	 * when its session is disposed. A call grants its view only while the open it started in
+	 * lasts, so a view closed and opened again under the same id takes nothing from it.
+	 */
+	#toolScopes = new Map<MCPToolScope, number>();
+	/** Number of the next {@link openToolScope} that opens a view: a manager-wide counter that only goes up. */
+	#nextToolScopeOpen = 0;
+	/**
+	 * Scope of each attributed tool call still running, by tool-call id. A closed
+	 * view's entries stay until their calls release them, so a late call is still
+	 * that view's (and grants nothing), never the owner's.
+	 */
 	#toolCallScopes = new Map<string, MCPToolScope>();
 	/** Tool calls running per server. */
 	#inFlightToolCalls = new Map<string, number>();
 	/** Servers whose pending `tools/list` refresh answers a `list_changed` received during a call. */
 	#callProvokedToolRefreshes = new Set<string>();
 	/**
-	 * Per server, tool name → scopes that see it, for tools a server added while
-	 * a call to it ran. Tools absent here are visible to every scope.
+	 * Per server, tool name → its scoped entry, for tools a server added while
+	 * a call to it ran. Tools absent here are visible to every scope; an entry
+	 * with no scope (a tool no view saw, or whose views all closed) is visible to none.
 	 */
-	#scopedTools = new Map<string, Map<string, Set<MCPToolScope>>>();
+	#scopedTools = new Map<string, Map<string, ScopedToolEntry>>();
+	/** Id of the next scoped entry a call-provoked refresh creates: a manager-wide counter that only goes up. */
+	#nextScopedToolEntry = 0;
+	/** Id of this manager: the issuer of its tool grants (see {@link MCPToolGrant.issuer}). */
+	readonly #id = Bun.randomUUIDv7();
 	/** Bumped whenever any session's view of the tools may have changed; starts above a worker's empty cache (0). */
 	#toolViewsRevision = 1;
 
@@ -630,9 +695,10 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Set a callback to fire when any server's tools change.
 	 *
-	 * May return a Promise; if so, {@link refreshServerTools} awaits it so that
-	 * downstream consumers (e.g. `mcp_notification` listeners for
-	 * `notifications/tools/list_changed`) observe not just the manager's
+	 * May return a Promise; if so, {@link refreshServerTools} and a tool call
+	 * that grants the owner tools await it so that downstream consumers (e.g.
+	 * `mcp_notification` listeners for `notifications/tools/list_changed`, or
+	 * the model's next request after the call) observe not just the manager's
 	 * refreshed tool set but also any session-level rebind driven by the
 	 * handler (`session.refreshMCPTools`). Other callsites (initial connect,
 	 * disconnect, reconnect) do not await it — their downstream chains don't
@@ -938,6 +1004,7 @@ export class MCPManager implements MCPManagerApi {
 
 		// Prepare connection tasks
 		const connectionTasks: ConnectionTask[] = [];
+		const lazyServers: Array<{ name: string; config: MCPServerConfig }> = [];
 
 		for (const [name, config] of Object.entries(configs)) {
 			this.#startupServers.add(name);
@@ -960,6 +1027,33 @@ export class MCPManager implements MCPManagerApi {
 				this.#pendingToolLoads.has(name) ||
 				this.#pendingReconnections.has(name)
 			) {
+				continue;
+			}
+
+			// Lazy servers never connect at startup: validate, remember the
+			// config, and (below) serve the tool definitions cached from the
+			// last successful connect. The first real demand establishes the
+			// connection — a tool invocation's reconnect fallback in
+			// `DeferredMCPTool.execute`, or an explicit `/mcp reconnect`. This
+			// keeps servers whose spawn has boot-hostile side effects
+			// (credential prompts, approval flows) dormant until actually used.
+			if (config.lazy) {
+				const validationErrors = validateServerConfig(name, config);
+				if (validationErrors.length > 0) {
+					const message = validationErrors.join("; ");
+					errors.set(name, message);
+					validationFailures.push({ name, message });
+					reportedErrors.add(name);
+					continue;
+				}
+				// Dormant by design, so not part of the startup barrier: left in
+				// `#startupServers`, `waitForStartup` would report it failed, and
+				// headless print mode would warn (or, under OMP_MCP_REQUIRE_READY,
+				// exit) about a server nobody asked to connect yet. A lazy config
+				// that fails validation stays in the set and reports its error.
+				this.#startupServers.delete(name);
+				this.#serverConfigs.set(name, config);
+				lazyServers.push({ name, config });
 				continue;
 			}
 
@@ -1102,9 +1196,70 @@ export class MCPManager implements MCPManagerApi {
 		// Notify about servers we're connecting to, including configs that fail fast.
 		if (statusServerNames.length > 0) {
 			notify({ type: "connecting", serverNames: statusServerNames });
-			for (const { name, message } of validationFailures) {
-				notify(createMcpStartupFailure(name, message, sources[name]));
-			}
+		}
+		for (const { name, message } of validationFailures) {
+			notify(createMcpStartupFailure(name, message, sources[name]));
+		}
+
+		// Register lazy servers' cached tools as deferred: `waitForConnection`
+		// throws while nothing is in flight, which routes the first invocation
+		// through the tool's reconnect fallback and connects on demand. A lazy
+		// server with no cache yet stays tool-less until `/mcp reconnect <name>`
+		// seeds it.
+		if (lazyServers.length > 0 && this.toolCache) {
+			await Promise.all(
+				lazyServers.map(async ({ name, config }) => {
+					const cached = await this.toolCache?.get(name, config);
+					// A first use (a deferred tool's reconnect fallback, or
+					// `/mcp reconnect`) can connect the server while the lookup above
+					// is in flight. Its live catalog supersedes whatever the cache
+					// says, hit or miss: installing the snapshot would replace live
+					// tools with stale deferred ones, and a miss would clear them.
+					if (this.#connections.has(name)) return;
+					if (!cached) {
+						// Cache miss with tools still registered under this name means
+						// the server's connection identity changed (edited command/URL)
+						// while it sat dormant: the old catalog belongs to the previous
+						// identity, and leaving it registered would keep serving stale
+						// tool names — and make `/mcp test`'s seeding path believe the
+						// server is already mounted. Drop it; the server is tool-less
+						// until seeded, exactly like any first-time lazy server.
+						if (
+							this.#serverConfigs.get(name) === config &&
+							this.#tools.some(tool => tool.mcpServerName === name)
+						) {
+							this.#replaceServerTools(name, []);
+							this.#notifyOwnerToolsChanged().catch(error =>
+								logger.debug("MCP tools-changed handler failed", { error }),
+							);
+						}
+						return;
+					}
+					// `/mcp disable`, `disconnectServer`, or `disconnectAll` may have run
+					// while the cache lookup above was in flight, clearing `#serverConfigs`
+					// (or replacing it with a fresh config). Installing the deferred tools
+					// anyway would resurrect a torn-down server's tools into the live set.
+					if (this.#serverConfigs.get(name) !== config) return;
+					const reconnect = (options?: { authChallenge?: MCPAuthChallenge }) =>
+						this.reconnectServer(name, options);
+					this.#replaceServerTools(
+						name,
+						DeferredMCPTool.fromTools(
+							name,
+							cached,
+							() => this.waitForConnection(name),
+							this.#sources.get(name),
+							reconnect,
+							this.#observeToolCall(name),
+						),
+					);
+					// Only a real connect writes the cache, and a lazy server may go
+					// without one for longer than the cache's expiry. Rewrite the entry
+					// on every dormant startup so it outlives a quiet month; this also
+					// moves an entry found under a legacy identity hash to the current one.
+					void this.toolCache?.set(name, config, cached);
+				}),
+			);
 		}
 
 		if (connectionTasks.length > 0) {
@@ -1210,29 +1365,51 @@ export class MCPManager implements MCPManagerApi {
 
 	/**
 	 * Observer for `name`'s tools. A call completes only after the tool refresh
-	 * it provoked lands, then its session sees every tool the server now serves.
+	 * it provoked lands, then its session sees every tool the server now serves,
+	 * if the open of its view the call started in still lasts; see `#grantServerTools`
+	 * for when the session's own tool set holds them. A call aborted meanwhile stops
+	 * waiting at once; the refresh and the grant still land, so the session keeps the
+	 * tools its call loaded.
 	 */
 	#observeToolCall(name: string): MCPToolCallObserver {
 		return toolCallId => {
 			const scope = this.#toolCallScopes.get(toolCallId) ?? OWNER_TOOL_SCOPE;
+			const open = this.#toolScopes.get(scope);
 			this.#inFlightToolCalls.set(name, (this.#inFlightToolCalls.get(name) ?? 0) + 1);
-			return async () => {
+			return signal => {
 				const remaining = (this.#inFlightToolCalls.get(name) ?? 1) - 1;
 				if (remaining > 0) this.#inFlightToolCalls.set(name, remaining);
 				else this.#inFlightToolCalls.delete(name);
-				// A `list_changed` sent during the call already started this refresh.
-				await this.#toolRefreshes.get(name)?.promise.catch(() => {});
-				this.#grantServerTools(name, scope);
+				const granted = (async () => {
+					// A `list_changed` sent during the call already started this refresh.
+					await this.#toolRefreshes.get(name)?.promise.catch(() => {});
+					await this.#grantServerTools(name, scope, open);
+				})();
+				// Neither step rejects; the abort ends only the wait, and never throws into the call's own abort path.
+				return untilAborted(signal, granted).catch(() => {});
 			};
 		};
 	}
 
-	/** Let `scope` see every tool `name` serves; notify it when that changed its view. */
-	#grantServerTools(name: string, scope: MCPToolScope): void {
+	/** Whether `scope` is the owner's view or one still open: only those take grants. */
+	#isOpenToolScope(scope: MCPToolScope): boolean {
+		return scope === OWNER_TOOL_SCOPE || this.#toolScopes.has(scope);
+	}
+
+	/**
+	 * Let `scope` see every tool `name` serves; notify it when that changed its view. A call grants the owner's
+	 * view, or its own view while `open`, the open the call started in, lasts: a view closed since, even one
+	 * opened again under the same id, gets nothing. A call's result can name the tools it made the server add
+	 * (a lazy loader's), so the owner's grant settles only once the owner's session holds them: the model's next
+	 * request offers them. Another view's follower is notified at once, and its proxy waits for its own session
+	 * in the same way (`followMCPTools`).
+	 */
+	async #grantServerTools(name: string, scope: MCPToolScope, open: number | undefined): Promise<void> {
 		const scoped = this.#scopedTools.get(name);
-		if (!scoped) return;
+		if (!scoped || !this.#isOpenToolScope(scope)) return;
+		if (scope !== OWNER_TOOL_SCOPE && this.#toolScopes.get(scope) !== open) return;
 		let granted = false;
-		for (const scopes of scoped.values()) {
+		for (const { scopes } of scoped.values()) {
 			if (scopes.has(scope)) continue;
 			scopes.add(scope);
 			granted = true;
@@ -1240,20 +1417,52 @@ export class MCPManager implements MCPManagerApi {
 		if (!granted) return;
 		this.#toolViewsRevision++;
 		if (scope === OWNER_TOOL_SCOPE) {
-			this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
+			await this.#notifyOwnerToolsChanged().catch(error =>
+				logger.debug("MCP tools-changed handler failed", { error }),
+			);
 		} else {
 			this.#emitToolsChanged();
 		}
 	}
 
-	openToolScope(scope: MCPToolScope, seed: MCPToolScope = OWNER_TOOL_SCOPE): void {
-		if (this.#toolScopes.has(scope)) return;
-		this.#toolScopes.add(scope);
+	openToolScope(scope: MCPToolScope, seed: MCPToolScope | null = OWNER_TOOL_SCOPE): boolean {
+		if (this.#toolScopes.has(scope)) return false;
+		this.#toolScopes.set(scope, this.#nextToolScopeOpen++);
+		if (seed === null) return true;
 		for (const scoped of this.#scopedTools.values()) {
-			for (const scopes of scoped.values()) {
+			for (const { scopes } of scoped.values()) {
 				if (scopes.has(seed)) scopes.add(scope);
 			}
 		}
+		return true;
+	}
+
+	closeToolScope(scope: MCPToolScope): MCPToolGrant[] {
+		this.#toolScopes.delete(scope);
+		const grants: MCPToolGrant[] = [];
+		for (const [server, scoped] of this.#scopedTools) {
+			// An entry left with no scope stays: the tool is then seen by no view, where an absent one is seen by all.
+			for (const [tool, { id, scopes }] of scoped) {
+				if (scopes.delete(scope)) grants.push({ server, tool, entry: id, issuer: this.#id });
+			}
+		}
+		if (grants.length > 0) this.#toolViewsRevision++;
+		return grants;
+	}
+
+	grantToolScope(scope: MCPToolScope, tools: readonly MCPToolGrant[]): void {
+		if (!this.#isOpenToolScope(scope)) return;
+		let granted = false;
+		for (const { server, tool, entry, issuer } of tools) {
+			// Only a grant this manager issued: another manager numbers its entries from zero too.
+			if (issuer !== this.#id) continue;
+			// Only onto the entry the grant was made on: a tool of that name added again since is another's.
+			const mounted = this.#scopedTools.get(server)?.get(tool);
+			if (mounted?.id !== entry || mounted.scopes.has(scope)) continue;
+			mounted.scopes.add(scope);
+			granted = true;
+		}
+		if (granted) this.#toolViewsRevision++;
 	}
 
 	trackToolCall(scope: MCPToolScope, toolCallId: string): () => void {
@@ -1263,12 +1472,13 @@ export class MCPManager implements MCPManagerApi {
 		};
 	}
 
-	/** Tools in `tools` that `name` does not serve yet start visible to no scope. */
+	/** Tools in `tools` that `name` does not serve yet start visible to no scope, each a new entry with a new id. */
 	#scopeAddedTools(name: string, tools: readonly CustomTool<TSchema, MCPToolDetails>[]): void {
 		const previous = new Set(this.#tools.filter(tool => tool.mcpServerName === name).map(tool => tool.mcpToolName));
-		const scoped = this.#scopedTools.get(name) ?? new Map<string, Set<MCPToolScope>>();
+		const scoped = this.#scopedTools.get(name) ?? new Map<string, ScopedToolEntry>();
 		for (const tool of tools) {
-			if (tool.mcpToolName !== undefined && !previous.has(tool.mcpToolName)) scoped.set(tool.mcpToolName, new Set());
+			if (tool.mcpToolName === undefined || previous.has(tool.mcpToolName)) continue;
+			scoped.set(tool.mcpToolName, { id: this.#nextScopedToolEntry++, scopes: new Set() });
 		}
 		if (scoped.size > 0) this.#scopedTools.set(name, scoped);
 	}
@@ -1384,8 +1594,8 @@ export class MCPManager implements MCPManagerApi {
 	getTools(scope: MCPToolScope = OWNER_TOOL_SCOPE): CustomTool<TSchema, MCPToolDetails>[] {
 		if (this.#scopedTools.size === 0) return this.#tools;
 		return this.#tools.filter(tool => {
-			const scopes = this.#scopedTools.get(tool.mcpServerName ?? "")?.get(tool.mcpToolName ?? "");
-			return scopes === undefined || scopes.has(scope);
+			const entry = this.#scopedTools.get(tool.mcpServerName ?? "")?.get(tool.mcpToolName ?? "");
+			return entry === undefined || entry.scopes.has(scope);
 		});
 	}
 

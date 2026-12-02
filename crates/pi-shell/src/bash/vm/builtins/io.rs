@@ -178,7 +178,9 @@ pub fn bind(ctx: &mut Ctx<'_, '_>, name: &[u8], value: AssignValue) -> bool {
 	bind_lhs(ctx, Lhs { name: base, index, append: false }, value)
 }
 
-/// Assign `value` to `lhs` as [`bind`] does.
+/// Assign `value` to `lhs` as [`bind`] does. An arithmetic subscript error
+/// (`read 'a[1/0]'`) also abandons the line once the builtin returns
+/// ([`Ctx::discard`]).
 pub fn bind_lhs(ctx: &mut Ctx<'_, '_>, lhs: Lhs<'_>, value: AssignValue) -> bool {
 	match set_value(ctx.k, ctx.cx, ctx.vp, lhs, value, Level::Dynamic) {
 		Ok(()) => true,
@@ -187,6 +189,7 @@ pub fn bind_lhs(ctx: &mut Ctx<'_, '_>, lhs: Lhs<'_>, value: AssignValue) -> bool
 			false
 		},
 		Err(d) => {
+			ctx.discard |= crate::bash::vm::exec::cleanup_jump(ctx.vp, &d);
 			ctx.err(d);
 			false
 		},
@@ -574,9 +577,7 @@ fn read_line(
 				if part == 0
 					&& let Some(p) = prompt
 				{
-					ctx.vp
-						.out
-						.push_back(PendingWrite { fd: 2, bytes: p.into(), off: 0 });
+					ctx.vp.out.push_back(PendingWrite::new(2, p.into()));
 				}
 				return Err(need);
 			},
@@ -907,8 +908,7 @@ pub fn select_next(
 				}
 				let ps3 = if zsh { "?# " } else { "#? " };
 				text.extend_from_slice(&scalar_of(k, cx, vp, b"PS3").unwrap_or_else(|| ps3.into()));
-				vp.out
-					.push_back(PendingWrite { fd: 2, bytes: text.into(), off: 0 });
+				vp.out.push_back(PendingWrite::new(2, text.into()));
 			}
 			match probe::perform(k, cx, vp, &mut sc, &p) {
 				Ok(r) => r,
@@ -929,12 +929,10 @@ pub fn select_next(
 				// loop's status is its last command's.
 				let reply = Some(Var::scalar(BString::default(), crate::bash::store::Attrs::NONE));
 				state::store_var(&mut k.root, cx.store, vp, b"REPLY", reply, Level::Dynamic);
-				vp.out
-					.push_back(PendingWrite { fd: 2, bytes: BString::from("\n"), off: 0 });
+				vp.out.push_back(PendingWrite::new(2, BString::from("\n")));
 				break None;
 			}
-			vp.out
-				.push_back(PendingWrite { fd: 1, bytes: BString::from("\n"), off: 0 });
+			vp.out.push_back(PendingWrite::new(1, BString::from("\n")));
 			if let Some(rec) = vp.frames.last_mut().and_then(|f| f.loops.last_mut()) {
 				rec.status = 1;
 			}

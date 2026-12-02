@@ -91,6 +91,12 @@ pub fn cd(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			};
 			home
 		},
+		// bash 5.3: an empty operand names no directory (bash 5.2 took it as
+		// the working directory, or failed `ENOENT` under `-P`).
+		Some(d) if d.is_empty() => {
+			ctx.usage("null directory");
+			return done(1);
+		},
 		Some(d) if d.as_slice() == b"-" => {
 			let Some(old) = ctx.scalar(b"OLDPWD")? else {
 				ctx.usage("OLDPWD not set");
@@ -164,7 +170,7 @@ pub fn cd(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 						ctx.set_var(name, Some(Var::scalar(value, attrs)), Level::Dynamic);
 					}
 				}
-				if ctx.vp.overlay.is_none() {
+				if ctx.vp.image.is_none() {
 					ctx.k.root.set_misc(ctx.cx.store, MiscKey::Cwd, dir.clone());
 				}
 				ctx.vp.cwd = dir;

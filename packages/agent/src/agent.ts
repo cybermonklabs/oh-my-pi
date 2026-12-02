@@ -19,11 +19,24 @@ import {
 	streamSimple,
 	type TextContent,
 	type ThinkingBudgets,
+	type Tool,
 	type ToolChoice,
 	type ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { runInModelCallScope } from "@oh-my-pi/pi-ai/model-call-guard";
+import { experimentalBetasDisabled } from "@oh-my-pi/pi-ai/providers/anthropic-beta-kill-switch";
+import {
+	anthropicDeclaredTools,
+	anthropicKeepsToolDeclaration,
+} from "@oh-my-pi/pi-ai/providers/anthropic-tool-declaration";
+import { anthropicStrictnessHashedTools } from "@oh-my-pi/pi-ai/providers/anthropic-tool-schema";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { isOpenAIToolsModel, openAIStrictnessHashedTools } from "@oh-my-pi/pi-ai/providers/openai-tool-strict";
+import { strictToolsFallbackHolds } from "@oh-my-pi/pi-ai/providers/provider-fallbacks";
+import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -38,10 +51,17 @@ import {
 	steeringQueueState,
 	unpairedToolCallTail,
 } from "./agent-loop";
-import type { AppendOnlyContextManager } from "./append-only-context";
+import {
+	type AppendOnlyContextManager,
+	sameToolKeys,
+	type ToolKey,
+	toolKeyForPrefix,
+	toolSpecsFingerprint,
+} from "./append-only-context";
 import { agentPauseGate } from "./pause";
+import { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import { isProviderRefusalMessage } from "./replay-policy";
-import { SentToolDefinitions } from "./sent-tool-definitions";
+import { latestToolDeclaration, type RecordedToolDeclaration, SentToolDefinitions } from "./sent-tool-definitions";
 import { Tokenizer } from "./tokenizer";
 import {
 	createAdditionalContextMessage,
@@ -62,6 +82,7 @@ import type {
 	AsideBoundary,
 	AsideMessage,
 	PrepareQueuedMessages,
+	ProviderContextRequest,
 	QueuedMessageGate,
 	QueuedMessageQueue,
 	SpeculativeToolExecutionConfig,
@@ -70,6 +91,9 @@ import type {
 	ToolChoiceDirective,
 } from "./types";
 import { isSoftToolRequirement } from "./types";
+
+/** The request {@link Agent.buildSideRequestContext} passes its provider-context transform. */
+const SIDE_REQUEST: ProviderContextRequest = { sideRequest: true };
 
 /**
  * Default convertToLlm: Keep only LLM-compatible replay messages.
@@ -120,6 +144,16 @@ export interface AgentOptions {
 	convertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 
 	/**
+	 * The text a request to `model` carries in place of each image block, or
+	 * `undefined` when it carries the images. Give it the image policy
+	 * {@link convertToLlm} applies, so {@link Agent.tokenizer} counts each
+	 * image as the request sends it; read on every `tokenizer` access, so a
+	 * model switch or a setting change applies at once. Default: images are
+	 * charged at their pixel size.
+	 */
+	imagePlaceholder?: (model: Model) => string | undefined;
+
+	/**
 	 * Optional transform applied to context before convertToLlm.
 	 * Use for context pruning, injecting external context, etc.
 	 */
@@ -127,9 +161,14 @@ export interface AgentOptions {
 
 	/**
 	 * Optional transform applied after provider context assembly and before
-	 * telemetry capture/provider send.
+	 * telemetry capture/provider send. A side request ({@link Agent.buildSideRequestContext})
+	 * passes `{ sideRequest: true }`; the loop's own requests pass no `request`.
 	 */
-	transformProviderContext?: (context: Context, model: Model) => Context | Promise<Context>;
+	transformProviderContext?: (
+		context: Context,
+		model: Model,
+		request?: ProviderContextRequest,
+	) => Context | Promise<Context>;
 
 	/**
 	 * Steering mode: "all" = send all steering messages at once, "one-at-a-time" = one per turn
@@ -152,6 +191,12 @@ export interface AgentOptions {
 	 * API format for Kimi Code provider: "openai" or "anthropic" (default: "anthropic")
 	 */
 	kimiApiFormat?: "openai" | "anthropic";
+	/**
+	 * Kimi Code API format read at each main request, for the request and for the model it goes out as
+	 * ({@link Agent.declaredToolsFingerprint}); authoritative when set (replaces {@link kimiApiFormat}), so a host
+	 * setting changed mid-session reaches the next request. Undefined leaves the model's catalog format.
+	 */
+	kimiApiFormatResolver?: () => "openai" | "anthropic" | undefined;
 
 	/** Hint that websocket transport should be preferred when supported by the provider implementation. */
 	preferWebsockets?: boolean;
@@ -427,8 +472,44 @@ export class Agent {
 	#abortController?: AbortController;
 	#convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 	#transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
-	#transformProviderContext?: (context: Context, model: Model) => Context | Promise<Context>;
+	#transformProviderContext?: (
+		context: Context,
+		model: Model,
+		request?: ProviderContextRequest,
+	) => Context | Promise<Context>;
 	#sentToolDefinitions = new SentToolDefinitions();
+	/**
+	 * {@link declaredToolsFingerprint} for the active tools and the other inputs it was last computed from, the tools
+	 * by their per-tool keys ({@link toolKeyForPrefix}): a tool that renders its definition from live settings changes
+	 * it under the same array. `strictWire` is the model where the tools go out on Anthropic's messages API or an
+	 * OpenAI API, undefined under an owned dialect, which is resolved per request.
+	 */
+	#declaredToolsMemo:
+		| {
+				model: Model | undefined;
+				toolKeys: readonly ToolKey[];
+				intentTracing: boolean;
+				intentDescription: string | undefined;
+				pruneDescriptions: boolean;
+				declaration: RecordedToolDeclaration | undefined;
+				sentRevision: number;
+				strictWire: Model | undefined;
+				betasDisabled: boolean;
+				strictFallback: boolean;
+				fingerprint: string;
+		  }
+		| undefined;
+	/** {@link declaredTools} under a kept declaration, with the inputs it was computed from (the tools by their keys). */
+	#declaredToolsListMemo:
+		| {
+				toolKeys: readonly ToolKey[];
+				declaration: RecordedToolDeclaration;
+				sentRevision: number;
+				declared: readonly Tool[];
+		  }
+		| undefined;
+	/** What this Agent's previous main request sent per call; side requests leave it alone. */
+	#repeatedPerCallMessages = new RepeatedPerCallMessages();
 	#steeringQueue: AgentMessage[] = [];
 	#followUpQueue: AgentMessage[] = [];
 	#queuedMessageClaims: Partial<Record<QueuedMessageQueue, QueuedMessageClaim>> = {};
@@ -449,8 +530,12 @@ export class Agent {
 		next: number;
 		additional: readonly AgentMessage[];
 	}>();
-	/** Messages {@link withdrawUndeliveredQueuedMessages} took back, keyed to the run that must not record them. */
-	#withdrawnMessages = new WeakMap<AgentMessage, AbortController>();
+	/**
+	 * Per run, the messages {@link withdrawUndeliveredQueuedMessages} took back that it must not record. Keyed
+	 * by the run, not the message: a withdrawn message an interrupt records later can live on as a session
+	 * entry, behind a compaction's cut too, and must not keep the aborted run's controller with it.
+	 */
+	#withdrawnMessages = new WeakMap<AbortController, WeakSet<AgentMessage>>();
 	#steeringWaiters = new Set<() => void>();
 	#queuedMessageGrouping?: (previous: AgentMessage, next: AgentMessage) => boolean;
 
@@ -473,6 +558,7 @@ export class Agent {
 	#repetitionPenalty?: number;
 	#serviceTier?: ServiceTier;
 	#serviceTierResolver?: (model: Model) => ServiceTier | undefined;
+	#imagePlaceholder?: (model: Model) => string | undefined;
 	#hideThinkingSummary?: boolean;
 	#maxRetryDelayMs?: number;
 	#getToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
@@ -491,6 +577,7 @@ export class Agent {
 	}
 	#resolveRunningPrompt?: () => void;
 	#kimiApiFormat?: "openai" | "anthropic";
+	#kimiApiFormatResolver?: () => "openai" | "anthropic" | undefined;
 	#preferWebsockets?: boolean;
 	#transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
 	#speculativeToolExecution?: SpeculativeToolExecutionConfig;
@@ -517,6 +604,7 @@ export class Agent {
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
+	#missingContextMessageProvider?: AgentLoopConfig["getMissingContextMessages"];
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
@@ -573,6 +661,7 @@ export class Agent {
 		if (opts.initialState?.messages) this.#state.messages = opts.initialState.messages.slice();
 		if (opts.initialState?.pendingToolCalls)
 			this.#state.pendingToolCalls = new Set(opts.initialState.pendingToolCalls);
+		this.#imagePlaceholder = opts.imagePlaceholder;
 		this.#syncTokenizer(this.#state.model);
 		this.#convertToLlm = opts.convertToLlm || defaultConvertToLlm;
 		this.#transformContext = opts.transformContext;
@@ -607,6 +696,7 @@ export class Agent {
 		this.#cwd = opts.cwd;
 		this.#cwdResolver = opts.cwdResolver;
 		this.#kimiApiFormat = opts.kimiApiFormat;
+		this.#kimiApiFormatResolver = opts.kimiApiFormatResolver;
 		this.#preferWebsockets = opts.preferWebsockets;
 		this.#transformToolCallArguments = opts.transformToolCallArguments;
 		this.#speculativeToolExecution = opts.speculativeToolExecution;
@@ -669,10 +759,160 @@ export class Agent {
 	}
 
 	/**
+	 * Fingerprint of the tool definitions the next main request on `model` declares, as the wire carries them: the
+	 * active tools, normalized as that request sends them, and on a provider that keeps its tool declaration
+	 * across a conversation, in the order and with the deferral that declaration gives them, each withdrawn tool it
+	 * still holds re-declared from the definition this agent sent ({@link SentToolDefinitions}) while a tool is
+	 * active. Withdrawing such a tool beside an active one leaves the fingerprint as it was; it changes when the last
+	 * active tool is withdrawn (the request then declares none) or a withdrawn tool this agent never sent (a resumed
+	 * process's) leaves the declaration. Where the request sends a tool with another `strict` or `eager_input_streaming`
+	 * flag than it would under default settings, the tool counts with the flag it goes out with, read on the model the
+	 * request goes out as ({@link wireModel}: a wrapper transport's inner model, as Factory Droid's route, GitLab Duo's
+	 * upstream model, Kimi Code's Anthropic format or Cloudflare AI Gateway's reroute sends it): on Anthropic's messages
+	 * API through {@link anthropicStrictnessHashedTools}, which reads the flags the provider builds its tools with, so
+	 * turning `PI_NO_STRICT` or Claude Code's experimental-beta kill switch on or off, or the provider's strict-tools
+	 * fallback after the endpoint rejected strict tools ({@link strictToolsFallbackHolds}, kept under that model's id),
+	 * changes it exactly where it changes the wire (a tool the provider never sends strict counts as it is); on an OpenAI
+	 * API (an `openrouter` model's included) through {@link openAIStrictnessHashedTools}, `PI_NO_STRICT` and the fallback
+	 * alike. Neither applies under an owned dialect, which carries the tools in the prompt. Under default settings it is
+	 * what it was before the flags counted; a change of the model's compat is not seen. With `tools`, the fingerprint
+	 * the request would declare with them in place of the active tools.
+	 */
+	declaredToolsFingerprint(model: Model | undefined, tools: AgentTool[] = this.#state.tools): string {
+		const intentTracing = this.#intentTracing;
+		const intentDescription = this.#intentDescription;
+		const pruneDescriptions = this.prunesToolDescriptions(model);
+		const wire = this.#wireModel(model);
+		const declaration = this.#toolDeclaration(wire);
+		// The sent definitions change the fingerprint only through a declaration.
+		const sentRevision = declaration ? this.#sentToolDefinitions.revision : 0;
+		const anthropicWire = wire !== undefined && isAnthropicMessagesModel(wire) ? wire : undefined;
+		const openAIWire = wire !== undefined && isOpenAIToolsModel(wire) ? wire : undefined;
+		const strictWire = anthropicWire ?? openAIWire;
+		const strictFallback =
+			strictWire !== undefined && strictToolsFallbackHolds(this.#providerSessionState, strictWire);
+		const betasDisabled = anthropicWire !== undefined && experimentalBetasDisabled(anthropicWire);
+		// Only the active tools are memoized: a caller's tools are computed without touching the memo.
+		const toolKeys = tools === this.#state.tools ? tools.map(toolKeyForPrefix) : undefined;
+		const memo = this.#declaredToolsMemo;
+		if (
+			toolKeys !== undefined &&
+			memo !== undefined &&
+			memo.model === model &&
+			sameToolKeys(memo.toolKeys, toolKeys) &&
+			memo.intentTracing === intentTracing &&
+			memo.intentDescription === intentDescription &&
+			memo.pruneDescriptions === pruneDescriptions &&
+			memo.declaration === declaration &&
+			memo.sentRevision === sentRevision &&
+			memo.strictWire === strictWire &&
+			memo.betasDisabled === betasDisabled &&
+			memo.strictFallback === strictFallback
+		) {
+			return memo.fingerprint;
+		}
+		const active = normalizeTools(tools, { injectIntent: intentTracing, intentDescription, pruneDescriptions }) ?? [];
+		const declared = this.#declaredFrom(active, declaration);
+		const fingerprint = toolSpecsFingerprint(
+			anthropicWire
+				? anthropicStrictnessHashedTools(anthropicWire, declared, { disableStrictTools: strictFallback })
+				: openAIWire
+					? openAIStrictnessHashedTools(openAIWire, declared, { disableStrictTools: strictFallback })
+					: declared,
+		);
+		if (toolKeys !== undefined) {
+			this.#declaredToolsMemo = {
+				model,
+				toolKeys,
+				intentTracing,
+				intentDescription,
+				pruneDescriptions,
+				declaration,
+				sentRevision,
+				strictWire,
+				betasDisabled,
+				strictFallback,
+				fingerprint,
+			};
+		}
+		return fingerprint;
+	}
+
+	/**
+	 * The tools the next main request on `model` declares, in wire order, as {@link declaredToolsFingerprint} hashes
+	 * them (the `strict` and `eager_input_streaming` flags it counts aside): the active tools as they are (not
+	 * normalized for the wire), and on a provider that keeps its tool declaration across a conversation, while a tool
+	 * is active, each withdrawn tool it still holds as this agent last sent it, a newly active tool as a copy with
+	 * `deferLoading`. The same list, copies included, until the active tools or their definitions, the declaration or
+	 * the sent definitions change; the active tools' array itself where no declaration is kept.
+	 */
+	declaredTools(model: Model | undefined): readonly Tool[] {
+		const tools = this.#state.tools;
+		const declaration = this.#toolDeclaration(this.#wireModel(model));
+		if (!declaration) return tools;
+		const sentRevision = this.#sentToolDefinitions.revision;
+		const toolKeys = tools.map(toolKeyForPrefix);
+		const memo = this.#declaredToolsListMemo;
+		if (
+			memo !== undefined &&
+			sameToolKeys(memo.toolKeys, toolKeys) &&
+			memo.declaration === declaration &&
+			memo.sentRevision === sentRevision
+		) {
+			return memo.declared;
+		}
+		const declared = this.#declaredFrom(tools, declaration);
+		this.#declaredToolsListMemo = { toolKeys, declaration, sentRevision, declared };
+		return declared;
+	}
+
+	/**
+	 * The tools a main request with the `active` tools declares: under a kept `declaration`, in its wire order, each
+	 * withdrawn tool it holds as this agent last sent it, none when `active` is empty
+	 * ({@link SentToolDefinitions.inactiveFor}, {@link anthropicDeclaredTools}); `active` itself without one.
+	 */
+	#declaredFrom(active: readonly Tool[], declaration: RecordedToolDeclaration | undefined): readonly Tool[] {
+		return declaration
+			? anthropicDeclaredTools(active, this.#sentToolDefinitions.inactiveFor(declaration, active), declaration)
+			: active;
+	}
+
+	/**
+	 * The declaration the next main request going out as `wire` keeps ({@link latestToolDeclaration}): undefined off
+	 * Anthropic's messages API and on a model that keeps none there ({@link anthropicKeepsToolDeclaration}, which Claude
+	 * Code's experimental-beta kill switch turns off).
+	 */
+	#toolDeclaration(wire: Model | undefined): RecordedToolDeclaration | undefined {
+		return wire !== undefined && isAnthropicMessagesModel(wire) && anthropicKeepsToolDeclaration(wire)
+			? latestToolDeclaration(this.#state.messages)
+			: undefined;
+	}
+
+	/**
+	 * The model the next main request on `model` goes out as ({@link wireModel}, in the Kimi Code API format that
+	 * request goes out in); undefined under an owned dialect, which carries the tools in the prompt.
+	 */
+	#wireModel(model: Model | undefined): Model | undefined {
+		if (model === undefined || this.#ownedDialect(model)) return undefined;
+		return wireModel(model, { kimiApiFormat: this.#requestKimiApiFormat() });
+	}
+
+	/** The Kimi Code API format the next main request goes out in. */
+	#requestKimiApiFormat(): "openai" | "anthropic" | undefined {
+		return this.#kimiApiFormatResolver ? this.#kimiApiFormatResolver() : this.#kimiApiFormat;
+	}
+
+	/**
 	 * Fields added to every log record written while this agent runs (the
 	 * owning session's `sessionId`), so in-process agents' records stay apart.
 	 */
 	logContext: Readonly<Record<string, unknown>> | undefined;
+
+	/**
+	 * The scope of every model call this agent's runs make (`runInModelCallScope` in pi-ai): the
+	 * process's model-call guards registered for it see those calls. The owning session sets it.
+	 */
+	modelCallScope: object | undefined;
 
 	/**
 	 * Static metadata forwarded to every API request when no resolver is installed
@@ -867,7 +1107,7 @@ export class Agent {
 		);
 	}
 
-	/** Inject/strip the intent field on tool calls; applies from the next prompt run. */
+	/** Inject/strip the intent field on tool calls; applies from the next model call. */
 	get intentTracing(): boolean {
 		return this.#intentTracing;
 	}
@@ -911,16 +1151,20 @@ export class Agent {
 	/**
 	 * Tokenizer for the active model. The instance is replaced whenever the
 	 * active model's encoding, image or thinking-replay pricing, or
-	 * replayed-reasoning reader changes (see {@link setModel}), or its Responses
-	 * session turns cold or warm, so callers must not cache it across model
-	 * switches or requests.
+	 * replayed-reasoning reader changes (see {@link setModel}), its Responses
+	 * session turns cold or warm, or the text its requests carry for images
+	 * ({@link imagePlaceholderFor}) changes, so callers must not cache it
+	 * across model switches or requests.
 	 */
 	get tokenizer(): Tokenizer {
-		// The provider warms or closes a session inside a request, so the replay
-		// state is read here rather than only on model switches.
+		// The provider warms or closes a session inside a request, and the image
+		// placeholder follows host settings, so both are read here rather than
+		// only on model switches.
 		const model = this.#state.model;
 		if (
-			openAIResponsesReplaysNativeHistory(model, this.#providerSessionState) !== this.#tokenizer.nativeHistoryReplay
+			openAIResponsesReplaysNativeHistory(model, this.#providerSessionState) !==
+				this.#tokenizer.nativeHistoryReplay ||
+			(model ? this.imagePlaceholderFor(model) : undefined) !== this.#tokenizer.imagePlaceholder
 		) {
 			this.#syncTokenizer(model);
 		}
@@ -928,13 +1172,25 @@ export class Agent {
 	}
 
 	/**
+	 * The text this agent's requests to `model` carry in place of each image
+	 * block, or `undefined` when they carry the images
+	 * ({@link AgentOptions.imagePlaceholder}).
+	 */
+	imagePlaceholderFor(model: Model): string | undefined {
+		return this.#imagePlaceholder?.(model);
+	}
+
+	/**
 	 * Swap the tokenizer only when the encoding, image or thinking-replay
-	 * pricing, replayed-reasoning reader or native-history replay state
-	 * actually changes, so the warm
-	 * per-message memo survives same-pricing model switches.
+	 * pricing, replayed-reasoning reader, native-history replay state or image
+	 * placeholder actually changes, so the warm per-message memo survives
+	 * same-pricing model switches.
 	 */
 	#syncTokenizer(model: Model | null | undefined): void {
-		const options = { nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#providerSessionState) };
+		const options = {
+			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#providerSessionState),
+			imagePlaceholder: model ? this.imagePlaceholderFor(model) : undefined,
+		};
 		if (!this.#tokenizer.countsAlike(model, options)) this.#tokenizer = new Tokenizer(model, options);
 	}
 
@@ -962,13 +1218,27 @@ export class Agent {
 		return merged ?? this.#state.tools;
 	}
 
+	/** Native tool declarations after the main loop's intent and description transforms. */
+	normalizeNativeTools(model: Model, tools: AgentTool[] = this.#toolsForModel(model)): Tool[] {
+		if (this.#ownedDialect(model)) return [];
+		return (
+			normalizeTools(tools, {
+				injectIntent: this.#intentTracing,
+				intentDescription: this.#intentDescription,
+				pruneDescriptions: this.#pruneToolDescriptions,
+			}) ?? []
+		);
+	}
+
 	/**
 	 * Assemble the provider Context for a side-channel (no-loop) request, mirroring
 	 * the main loop's prefix (system + normalized tools) so it shares the prompt
 	 * cache. Never touches the append-only log or the tool-choice queue. Owned/
 	 * in-band dialect sessions stay tools-less (matching their no-native-tools wire
 	 * shape and avoiding tool-markup leakage). `llmMessages` is already converted
-	 * (and, in production, obfuscated) by the caller.
+	 * (and, in production, obfuscated) by the caller. The provider-context transform
+	 * is told the request is a side request, so state it keeps for the conversation's
+	 * requests (image drops) stays as the loop's requests left it.
 	 *
 	 * `systemPrompt` defaults to the live agent prompt so the side request hits the
 	 * same cached prefix as the main loop. Callers that must pin a different prompt
@@ -981,20 +1251,15 @@ export class Agent {
 	): Promise<Context> {
 		const model = this.#state.model;
 		if (!model) throw new Error("No active model on agent");
-		const ownedDialect = this.#ownedDialect(model);
+		const tools = this.normalizeNativeTools(model);
 		const messages = normalizeMessagesForProvider(llmMessages, model);
-		const tools = ownedDialect
-			? []
-			: (normalizeTools(this.#toolsForModel(model), {
-					injectIntent: this.#intentTracing,
-					intentDescription: this.#intentDescription,
-					pruneDescriptions: this.#pruneToolDescriptions,
-				}) ?? []);
 		let context: Context = { systemPrompt, messages, tools };
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context);
-		if (this.#transformProviderContext) context = await this.#transformProviderContext(context, model);
+		if (this.#transformProviderContext) {
+			context = await this.#transformProviderContext(context, model, SIDE_REQUEST);
+		}
 		context = this.#sentToolDefinitions.withInactiveTools(context);
 		return context;
 	}
@@ -1191,7 +1456,13 @@ export class Agent {
 	withdrawUndeliveredQueuedMessages(): { steering: AgentMessage[]; followUp: AgentMessage[] } {
 		const withdrawn: Record<QueuedMessageQueue, AgentMessage[]> = { steering: [], followUp: [] };
 		const suppress = (message: AgentMessage, controller: AbortController | undefined) => {
-			if (controller) this.#withdrawnMessages.set(message, controller);
+			if (!controller) return;
+			let withdrawnFromRun = this.#withdrawnMessages.get(controller);
+			if (!withdrawnFromRun) {
+				withdrawnFromRun = new WeakSet();
+				this.#withdrawnMessages.set(controller, withdrawnFromRun);
+			}
+			withdrawnFromRun.add(message);
 		};
 		for (const { message, controller, additional } of this.#liveSteered) {
 			withdrawn.steering.push(message);
@@ -1285,6 +1556,14 @@ export class Agent {
 		this.#asideMessageProvider = fn;
 	}
 
+	/**
+	 * Provide the messages each model call must carry that its context lacks; they join the inputs of the turn the
+	 * call opens. See `AgentLoopConfig.getMissingContextMessages`.
+	 */
+	setMissingContextMessageProvider(fn: AgentLoopConfig["getMissingContextMessages"]): void {
+		this.#missingContextMessageProvider = fn;
+	}
+
 	emitExternalEvent(event: AgentEvent) {
 		switch (event.type) {
 			case "message_start":
@@ -1365,9 +1644,25 @@ export class Agent {
 	}
 
 	replaceMessages(ms: AgentMessage[]) {
+		const previous = this.#state.messages;
 		// New array assignment is intentional: caller-owned `ms` may be mutated
 		// after handoff; snapshot it so external mutations cannot leak in.
-		this.#state.messages = ms.slice();
+		const next = ms.slice();
+		this.#state.messages = next;
+		// A message the new history drops (a compaction's summarized turns) can
+		// outlive it as a session entry whose body moved to a store; the
+		// tokenizer's memo must not keep its count for the session's life.
+		// The old messages the new history starts with are kept; when they are
+		// all of the old history (an append), nothing was dropped.
+		const shared = Math.min(previous.length, next.length);
+		let prefix = 0;
+		while (prefix < shared && previous[prefix] === next[prefix]) prefix++;
+		if (prefix === previous.length) return;
+		const kept = new Set(next);
+		for (let index = prefix; index < previous.length; index++) {
+			const message = previous[index];
+			if (!kept.has(message)) this.#tokenizer.forget(message);
+		}
 	}
 
 	/** Signal after a queue transition has settled its pending, claim, and
@@ -1833,13 +2128,13 @@ export class Agent {
 				const queuedSteering = await this.#dequeueSteeringMessagesAfterHooks(dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
-					await this.#runLoop(queuedSteering, { skipInitialSteeringPoll: true }, signal, true);
+					await this.#runLoop([], { dequeued: { queue: "steering", messages: queuedSteering } }, signal, true);
 					return;
 				}
 				const queuedFollowUp = await this.#dequeueFollowUpMessagesAfterHooks(dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
-					await this.#runLoop(queuedFollowUp, undefined, signal, true);
+					await this.#runLoop([], { dequeued: { queue: "followUp", messages: queuedFollowUp } }, signal, true);
 					return;
 				}
 				throw new Error("No messages to continue from");
@@ -1857,14 +2152,14 @@ export class Agent {
 				const queuedSteering = await this.#dequeueSteeringMessagesAfterHooks(dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
-					await this.#runLoop(queuedSteering, { skipInitialSteeringPoll: true }, signal, true);
+					await this.#runLoop([], { dequeued: { queue: "steering", messages: queuedSteering } }, signal, true);
 					return;
 				}
 
 				const queuedFollowUp = await this.#dequeueFollowUpMessagesAfterHooks(dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
-					await this.#runLoop(queuedFollowUp, undefined, signal, true);
+					await this.#runLoop([], { dequeued: { queue: "followUp", messages: queuedFollowUp } }, signal, true);
 					return;
 				}
 
@@ -1888,26 +2183,33 @@ export class Agent {
 		}
 	}
 
-	/** Run `fn` with {@link logContext} on every record it logs. */
+	/** Run `fn` with {@link logContext} on every record it logs, in this agent's {@link modelCallScope}. */
 	#inLogContext<T>(fn: () => T): T {
-		return this.logContext ? logger.withContext(this.logContext, fn) : fn();
+		return runInModelCallScope(this.modelCallScope, () =>
+			this.logContext ? logger.withContext(this.logContext, fn) : fn(),
+		);
 	}
 
 	/**
 	 * Run the agent loop.
 	 * If messages are provided, starts a new conversation turn with those messages.
 	 * Otherwise, continues from existing context.
+	 *
+	 * `dequeued` is a batch a continuation already took from its queue. The loop receives it as the
+	 * opening turn's dequeued input rather than as prompts, because dequeued input stays the queue's
+	 * until a turn records it: a run that aborts first (e.g. while paused) leaves it for
+	 * {@link #restoreUndeliveredQueuedMessages} to requeue instead of recording it unanswered.
 	 */
 	async #runLoop(
 		messages?: AgentMessage[],
-		options?: AgentPromptOptions & { skipInitialSteeringPoll?: boolean },
+		options?: AgentPromptOptions & { dequeued?: { queue: QueuedMessageQueue; messages: AgentMessage[] } },
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {
 		const model = this.#state.model;
 		if (!model) throw new Error("No model configured");
 
-		let skipInitialSteeringPoll = options?.skipInitialSteeringPoll === true;
+		let openingBatch = options?.dequeued;
 		if (!runStateClaimed) {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			this.#runningPrompt = promise;
@@ -2041,11 +2343,12 @@ export class Agent {
 			providerSessionState: this.#providerSessionState,
 			thinkingBudgets: this.#thinkingBudgets,
 			maxRetryDelayMs: this.#maxRetryDelayMs,
-			kimiApiFormat: this.#kimiApiFormat,
+			kimiApiFormat: this.#requestKimiApiFormat(),
 			preferWebsockets: this.#preferWebsockets,
 			convertToLlm: this.#convertToLlm,
 			transformProviderContext: this.#transformProviderContext,
 			sentToolDefinitions: this.#sentToolDefinitions,
+			repeatedPerCallMessages: this.#repeatedPerCallMessages,
 			transformContext: this.#transformContext,
 			onPayload: this.#onPayload,
 			onResponse: this.#onResponse,
@@ -2060,7 +2363,15 @@ export class Agent {
 				context.systemPrompt = this.#state.systemPrompt;
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
 				context.tools = this.#toolsForModel(this.#state.model ?? model);
+				// The intent field and description pruning follow the agent's switches at each call, as the prompt and
+				// tools above do, so a rebuild that changes them all changes them at the same request. A response's
+				// calls are stripped by the switch of the request that produced it: the next sync runs after them.
+				config.intentTracing = this.#intentTracing;
+				config.pruneToolDescriptions = this.#pruneToolDescriptions;
+				// The request goes out in the Kimi Code format the declared tools read it in.
+				config.kimiApiFormat = this.#requestKimiApiFormat();
 			},
+			getMissingContextMessages: context => this.#missingContextMessageProvider?.(context) ?? [],
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
 					? async (context, signal) => {
@@ -2112,11 +2423,13 @@ export class Agent {
 			getDisableReasoning: () => this.#state.disableReasoning,
 			getServiceTier: this.#serviceTierResolver,
 			getSteeringMessages: async signal => {
-				if (skipInitialSteeringPoll) {
-					skipInitialSteeringPoll = false;
-					return [];
-				}
-				return this.#dequeueSteeringMessagesAfterHooks(signal ?? loopSignal);
+				const opening = openingBatch;
+				openingBatch = undefined;
+				// The loop's first poll takes the continuation's batch. A steering batch is this
+				// boundary's whole dequeue; a follow-up batch is joined by steering queued after it.
+				if (opening?.queue === "steering") return opening.messages;
+				const steering = await this.#dequeueSteeringMessagesAfterHooks(signal ?? loopSignal);
+				return opening ? [...opening.messages, ...steering] : steering;
 			},
 			isUndeliveredQueuedMessage: message => this.#isUndeliveredQueuedMessage(message),
 			hasSteeringMessages: () =>
@@ -2136,6 +2449,10 @@ export class Agent {
 			onBeforeYield: () => this.#onBeforeYield?.(),
 			onDetachedToolUpdate: event => this.emitExternalEvent(event),
 			telemetry: this.#telemetry,
+			// Whose executions these are: work started inside one of this agent's
+			// tool calls is attributable to it and to no other agent sharing the
+			// process (see `runInToolCall`).
+			owner: this,
 		};
 
 		let partial: AgentMessage | null = null;
@@ -2150,15 +2467,14 @@ export class Agent {
 			for await (let event of stream) {
 				if (this.#abortController !== loopAbortController) return;
 				// Withdrawn input the loop already holds for this run never reaches the transcript.
-				if (
-					(event.type === "message_start" || event.type === "message_end") &&
-					this.#withdrawnMessages.get(event.message) === loopAbortController
-				) {
-					continue;
-				}
-				if (event.type === "agent_end") {
-					const messages = event.messages.filter(m => this.#withdrawnMessages.get(m) !== loopAbortController);
-					if (messages.length < event.messages.length) event = { ...event, messages };
+				if (event.type === "message_start" || event.type === "message_end") {
+					if (this.#withdrawnMessages.get(loopAbortController)?.has(event.message)) continue;
+				} else if (event.type === "agent_end") {
+					const withdrawn = this.#withdrawnMessages.get(loopAbortController);
+					if (withdrawn) {
+						const messages = event.messages.filter(m => !withdrawn.has(m));
+						if (messages.length < event.messages.length) event = { ...event, messages };
+					}
 				}
 				if (event.type === "turn_start") turnOpen = true;
 				if (event.type === "turn_end") turnOpen = false;
@@ -2237,6 +2553,15 @@ export class Agent {
 				: err instanceof Error
 					? err.message
 					: String(err);
+			// A credential source that produced no key (a failed key command, stored
+			// credentials that cannot serve now, a transient OAuth refresh failure)
+			// keeps its Transient flag so turn recovery retries it: the key may come
+			// back, and nothing was sent. Only that error marks the message
+			// `credentialUnavailable`, so the turn stays resumable if the retries run
+			// out. Other thrown errors stay classified by text and are not marked.
+			const credentialUnavailable =
+				!stoppedForAbort && err instanceof AIError.CredentialUnavailableError ? true : undefined;
+			const errorId = credentialUnavailable ? AIError.classify(err) : undefined;
 			const shouldEmitVisibleError = !stoppedForAbort;
 			const assistantPartial = partial?.role === "assistant" ? partial : undefined;
 			const hadAssistantStart = assistantPartial !== undefined;
@@ -2264,6 +2589,8 @@ export class Agent {
 							),
 							stopReason: "error",
 							errorMessage,
+							errorId,
+							credentialUnavailable,
 						}
 					: {
 							role: "assistant",
@@ -2281,6 +2608,8 @@ export class Agent {
 							},
 							stopReason: stoppedForAbort ? "aborted" : "error",
 							errorMessage,
+							errorId,
+							credentialUnavailable,
 							timestamp: Date.now(),
 						};
 
@@ -2309,7 +2638,8 @@ export class Agent {
 				for (const block of errorMsg.content) {
 					if (block.type !== "toolCall") continue;
 					if (bufferedCursorToolCallIds.has(block.id)) continue;
-					const toolResult = createSyntheticToolResultMessage(block, "error", errorMessage);
+					// The provider's text, so `details` only — never the model's view.
+					const toolResult = createSyntheticToolResultMessage(block, "error", { upstreamError: errorMessage });
 					this.#emit({
 						type: "tool_execution_start",
 						toolCallId: block.id,

@@ -9,6 +9,7 @@ import {
 	RpcConnection,
 	schema,
 } from "../src/acp";
+import { nestedChain, nestedChainJson } from "../../ai/test/helpers/deep-nesting";
 
 function transportPair() {
 	const leftToRight = new TransformStream<Uint8Array, Uint8Array>();
@@ -102,6 +103,21 @@ describe("ACP JSON-RPC transport", () => {
 		expect(await reader.read()).toMatchObject({ value: { method: "b" } });
 		writer.releaseLock();
 		reader.releaseLock();
+	});
+
+	// A session update carries a tool call's arguments, which are any JSON, as deep as JSON.parse reads.
+	it("writes a message nested past JSON.stringify's reach", async () => {
+		const output = new TransformStream<Uint8Array, Uint8Array>();
+		const stream = ndJsonStream(output.writable, new TransformStream<Uint8Array, Uint8Array>().readable);
+		const writer = stream.writable.getWriter();
+		const written = new Response(output.readable).text();
+
+		await writer.write({ jsonrpc: "2.0", method: "session/update", params: { rawInput: nestedChain() } });
+		await writer.close();
+
+		expect(await written).toBe(
+			`{"jsonrpc":"2.0","method":"session/update","params":{"rawInput":${nestedChainJson()}}}\n`,
+		);
 	});
 	it("drains accepted inbound requests before resolving closed on clean EOF", async () => {
 		const inbound = new TransformStream<AnyMessage, AnyMessage>();
@@ -295,6 +311,63 @@ describe("ACP JSON-RPC transport", () => {
 		// …and reject the elicit as request-cancelled; the handler's late
 		// response for the dropped id is ignored (covered by the sender-side
 		// test above), so nothing throws on either side.
+		const error = await promise.then(
+			() => undefined,
+			(rejection: unknown) => rejection,
+		);
+		expect(error).toBeInstanceOf(RequestError);
+		expect((error as RequestError).code).toBe(-32800);
+	});
+	it("unstable_createElicitationWithCancel ends the client's form handler via its abort signal", async () => {
+		// The reserve-deadline path cancels an open form elicitation. `cancel()`
+		// must reach the client handler through its abort signal (so the dialog
+		// tears down) and reject the elicit as request-cancelled, its late
+		// response for the dropped id ignored.
+		const pair = transportPair();
+		const handlerStarted = Promise.withResolvers<void>();
+		const handlerEnded = Promise.withResolvers<void>();
+		let handlerSignal: AbortSignal | undefined;
+		const client: Client = {
+			requestPermission: async () => ({ outcome: { outcome: "cancelled" as const } }),
+			sessionUpdate: async () => {},
+			unstable_createElicitation(_params, options) {
+				handlerSignal = options?.signal;
+				handlerStarted.resolve();
+				const gate = Promise.withResolvers<void>();
+				if (options?.signal?.aborted) gate.resolve();
+				else options?.signal?.addEventListener("abort", () => gate.resolve(), { once: true });
+				return gate.promise.then(() => {
+					handlerEnded.resolve();
+					return { action: "cancel" as const };
+				});
+			},
+		};
+		const _clientConnection = new ClientSideConnection(() => client, pair.left);
+		const agentConnection = new AgentSideConnection(
+			connection => ({
+				initialize: params => ({ protocolVersion: params.protocolVersion }),
+				newSession: async () => ({ sessionId: "session-1" }),
+				prompt: async () => {
+					void connection;
+					return { stopReason: "end_turn" as const };
+				},
+				cancel: async () => {},
+			}),
+			pair.right,
+		);
+
+		const { promise, cancel } = agentConnection.unstable_createElicitationWithCancel({
+			mode: "form",
+			sessionId: "session-1",
+			message: "Trust?",
+			requestedSchema: { type: "object", properties: {} },
+		});
+		await handlerStarted.promise;
+		expect(handlerSignal).toBeDefined();
+
+		cancel();
+		await handlerEnded.promise;
+
 		const error = await promise.then(
 			() => undefined,
 			(rejection: unknown) => rejection,

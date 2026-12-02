@@ -86,12 +86,16 @@ way to seed todos before the first prompt:
 ```python
 from omp_rpc import MessageUpdateEvent, RpcClient
 
+
 def on_message_update(event: MessageUpdateEvent) -> None:
     assistant_event = event.assistant_message_event
     if assistant_event.get("type") == "text_delta":
         print(assistant_event["delta"], end="", flush=True)
 
-with RpcClient(model="openrouter/anthropic/claude-sonnet-4.6", no_session=True) as client:
+
+with RpcClient(
+    model="openrouter/anthropic/claude-sonnet-4.6", no_session=True
+) as client:
     client.on_message_update(on_message_update)
     client.set_todos(
         [
@@ -143,9 +147,16 @@ request id, and `on_prompt_result()` delivers each typed `PromptResultEvent`:
 ```python
 from omp_rpc import PromptResultEvent, RpcClient
 
+
 def on_result(result: PromptResultEvent) -> None:
     if result.status == "error" and result.error is not None:
-        print(result.id, result.error.message, result.error.http_status, result.error.retryable)
+        print(
+            result.id,
+            result.error.message,
+            result.error.http_status,
+            result.error.retryable,
+        )
+
 
 with RpcClient(no_session=True) as client:
     client.on_prompt_result(on_result)
@@ -255,7 +266,9 @@ session has no goal), `get_state().goal` carries the current `GoalModeState`, an
 `goal` tool:
 
 ```python
-result = client.goal("create", objective="Ship the parser rewrite", token_budget=200_000)
+result = client.goal(
+    "create", objective="Ship the parser rewrite", token_budget=200_000
+)
 print(result.goal.status if result.goal else None)  # "active"
 client.goal("pause")
 client.goal("resume")
@@ -272,7 +285,13 @@ off) raise `RpcCommandError`.
   objects (raw dicts) in append order plus `leaf_id`. With `since`, only entries
   strictly after that entry id; an unknown id raises `RpcCommandError` with
   `code == "unknown_since"`.
-- `get_tree()` returns the raw session tree as `SessionTree`.
+- `get_tree()` returns the session tree as `SessionTree`, read and walked at any
+  depth.
+- Neither lists the session's `entry_patch` records: an entry whose parent is a
+  record, and a `leaf_id` that names one, take the record's parent, and a record
+  node's children take its place in the tree. The entries already carry each
+  record's fields (the server serves its live entries), and the client never
+  applies a record again.
 - `get_available_commands()` returns typed `AvailableSlashCommand`s;
   `on_available_commands_update()` receives the same catalog at startup and
   whenever it changes.
@@ -284,17 +303,40 @@ off) raise `RpcCommandError`.
 Subagent frames are off by default. Select a level, then subscribe:
 
 ```python
+from omp_rpc.entry_patches import entry_accepts_patch, set_patched_fields
+
 client.set_subagent_subscription("progress")  # or "events" for full session events
 client.on_subagent_lifecycle(lambda e: print(e.payload.id, e.payload.status))
-client.on_subagent_progress(lambda e: print(e.payload.agent, e.payload.progress.get("toolCount")))
+client.on_subagent_progress(
+    lambda e: print(e.payload.agent, e.payload.progress.get("toolCount"))
+)
 
 for snapshot in client.get_subagents():
     page = client.get_subagent_messages(subagent_id=snapshot.id)
-    more = client.get_subagent_messages(subagent_id=snapshot.id, from_byte=page.next_byte)
+    more = client.get_subagent_messages(
+        subagent_id=snapshot.id, from_byte=page.next_byte
+    )
+    # A record in the later reply that changes an entry the earlier one returned:
+    held = {entry["id"]: entry for entry in page.entries}
+    for patch in more.entry_patches:
+        target = held.get(patch["entryId"])
+        if target is not None and entry_accepts_patch(target, patch):
+            set_patched_fields(target, patch)  # the dict in place, and its "message"
 
 client.steer_subagent("OmpWorker", "Drop the glob, keep the direct path.")
 cancelled = client.cancel_subagent("OmpWorker")  # False when not running
 ```
+
+`get_subagent_messages()` applies each reply's `entry_patch` records to its
+entries, lists no record, and returns the patches of records whose target the
+reply lacks (an entry an earlier reply returned) as `entry_patches`, in file
+order. An entry whose parent is a record takes the record's parent, also for a
+record an earlier reply of the same session file returned since its last read
+from the start (`from_byte` 0, or `reset`): for that the client keeps the id
+and parent of each record it hid, per session file, and no entry. Apply the
+patches to the entries you hold with `entry_accepts_patch` and
+`set_patched_fields` from `omp_rpc.entry_patches`, as above. A message in
+`messages` is its entry's `message` dict, so it changes with it.
 
 At `"events"`, `on_subagent_event()` delivers each subagent's own session
 events as `SubagentEvent.payload.event` (an `UnknownNotification` when it cannot
@@ -303,8 +345,9 @@ be parsed).
 ## Live Voice, Login, Handoff, and Word Prediction
 
 - `live_start(voice=None, instructions=None)` starts a GPT live voice session
-  bound to this session and returns the voice in use; `live_mute(muted=None)`
-  sets or toggles the microphone; `live_stop()` ends it. `on_live_phase()`,
+  bound to this session and returns the voice in use (`None` with
+  `live.provider: openai`); `live_mute(muted=None)` sets or toggles the
+  microphone; `live_stop()` ends it. `on_live_phase()`,
   `on_live_levels()`, `on_live_transcript()`, and `on_live_end()` receive the
   live frames.
 - `get_login_providers()` lists OAuth providers; `login(provider_id)` blocks
@@ -392,27 +435,27 @@ rows: dict[str, str] = {"42": "id=42\nname=Alice\n"}
 
 
 def read_row(url: str, _ctx) -> str:
-	row_id = url.removeprefix("db://users/")
-	return rows[row_id]
+    row_id = url.removeprefix("db://users/")
+    return rows[row_id]
 
 
 def write_row(url: str, content: str, _ctx) -> None:
-	row_id = url.removeprefix("db://users/")
-	rows[row_id] = content
+    row_id = url.removeprefix("db://users/")
+    rows[row_id] = content
 
 
 with RpcClient(
-	no_session=True,
-	host_uris=(
-		host_uri(
-			scheme="db",
-			description="Virtual db row files",
-			read=read_row,
-			write=write_row,
-		),
-	),
+    no_session=True,
+    host_uris=(
+        host_uri(
+            scheme="db",
+            description="Virtual db row files",
+            read=read_row,
+            write=write_row,
+        ),
+    ),
 ) as client:
-	client.prompt_and_wait("Read db://users/42 and rewrite it with name=Bob")
+    client.prompt_and_wait("Read db://users/42 and rewrite it with name=Bob")
 ```
 
 Schemes registered as read-only (no `write=`) reject `write` calls with a
@@ -451,8 +494,10 @@ from omp_rpc import AskAnswer
 if request.method == "ask":
     client.send_ui_answers(
         request.id,
-        [AskAnswer(id=question.id, selected_options=(question.options[0].label,))
-         for question in request.questions or ()],
+        [
+            AskAnswer(id=question.id, selected_options=(question.options[0].label,))
+            for question in request.questions or ()
+        ],
     )
 ```
 

@@ -4,7 +4,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
-import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
+import { borrowEvalToolKernels, createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
 import {
 	buildStructuredSubagentRecoveryHint,
 	invalidModelSelectorReason,
@@ -21,6 +21,7 @@ import type { NestedRepoPatch } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "../tools";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { JsStatusEvent } from "./js/shared/types";
+import { recordEvalAgentJobs } from "./agent-job-records";
 
 /** Synthetic bridge name reserved for the `agent()` helper across both runtimes. */
 export const EVAL_AGENT_BRIDGE_NAME = "__agent__";
@@ -56,6 +57,8 @@ export interface EvalAgentBridgeOptions {
 	session: ToolSession;
 	signal?: AbortSignal;
 	emitStatus?: (event: JsStatusEvent) => void;
+	/** The parent's top-level `eval` call the cell runs under; the job's subagent records it. */
+	spawnCallId?: string;
 }
 
 /** Handle returned immediately after an eval subagent job is registered. */
@@ -194,9 +197,13 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 					...(parsed.apply !== undefined ? { apply: parsed.apply } : {}),
 				}
 			: undefined;
-	const customTools = parsed.tools?.length
-		? createEvalCustomTools(options.session, await describeEvalTools(options.session, parsed.tools, options.signal))
+	const descriptors = parsed.tools?.length
+		? await describeEvalTools(options.session, parsed.tools, options.signal)
 		: undefined;
+	const customTools = descriptors ? createEvalCustomTools(options.session, descriptors) : undefined;
+	// Held until the subagent can no longer call these tools, so the parent's
+	// next cell elsewhere cannot reclaim the kernel they run on.
+	const releaseKernels = descriptors ? borrowEvalToolKernels(options.session, descriptors) : () => {};
 
 	try {
 		const policy = await resolveEffectiveSubagentPolicy({
@@ -216,6 +223,8 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		}
 		const id = await reserveStructuredSubagentId(options.session, { label: parsed.label });
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
+		// On disk before the job starts: until its result is handed over, the owner still waits on it.
+		await recordEvalAgentJobs(options.session, [id], "owed");
 		manager.register(
 			"task",
 			id,
@@ -226,6 +235,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 					const execution = await runStructuredSubagent({
 						session: options.session,
 						invocationKind: "eval",
+						spawnCallId: options.spawnCallId,
 						assignment: parsed.prompt,
 						...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
@@ -251,12 +261,15 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 				} catch (error) {
 					if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
 					throw error;
+				} finally {
+					releaseKernels();
 				}
 			},
 			{ id, agentId: id, ownerId },
 		);
 		return { id, agent: policy.agentName };
 	} catch (error) {
+		releaseKernels();
 		if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
 		throw error;
 	}

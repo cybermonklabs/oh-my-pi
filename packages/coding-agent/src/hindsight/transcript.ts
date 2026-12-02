@@ -10,6 +10,7 @@
  * event time.
  */
 
+import { messageEstimateVersion } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { SessionEntry } from "../session/session-entries";
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
@@ -33,32 +34,72 @@ export interface ReadonlySessionManagerLike {
  *   retaining them would prime recall on internal monologue.
  */
 export function extractMessages(sessionManager: ReadonlySessionManagerLike): HindsightMessage[] {
+	return extractMessagesFrom(sessionManager.getEntries(), 0);
+}
+
+/** {@link extractMessages} of `entries[from…]`: the entries before `from` are not read. */
+export function extractMessagesFrom(entries: readonly SessionEntry[], from: number): HindsightMessage[] {
 	const messages: HindsightMessage[] = [];
-
-	for (const entry of sessionManager.getEntries()) {
-		if (entry.type !== "message") continue;
-		const msg = entry.message;
-		const role = msg.role;
-		if (role !== "user" && role !== "assistant") continue;
-
-		const text = role === "user" ? extractUserText(msg) : extractAssistantText(msg as AssistantMessage);
-		if (!hasSubstantiveContent(text)) continue;
-		messages.push({ role, content: text, timestamp: entry.timestamp });
+	for (let index = from; index < entries.length; index++) {
+		const message = toHindsightMessage(entries[index]!);
+		if (message) messages.push(message);
 	}
-
 	return messages;
 }
 
+/** A message {@link extractMessages} keeps, with the id of the session entry it came from. */
+export interface HindsightMessageEntry {
+	entryId: string;
+	message: HindsightMessage;
+}
+
+/**
+ * The message {@link extractMessages} keeps from `entries[index]`, with that entry's id;
+ * undefined for an entry it leaves out. Reads no other entry, so a reader walking back
+ * from the newest entry reads only the entries it reaches.
+ */
+export function messageEntryAt(entries: readonly SessionEntry[], index: number): HindsightMessageEntry | undefined {
+	const entry = entries[index]!;
+	const message = toHindsightMessage(entry);
+	return message ? { entryId: entry.id, message } : undefined;
+}
+
+function toHindsightMessage(entry: SessionEntry): HindsightMessage | undefined {
+	if (entry.type !== "message") return undefined;
+	const msg = entry.message;
+	const role = msg.role;
+	if (role !== "user" && role !== "assistant") return undefined;
+	const text = role === "user" ? extractUserText(msg) : extractAssistantText(msg as AssistantMessage);
+	if (!hasSubstantiveContent(text)) return undefined;
+	return { role, content: text, timestamp: entry.timestamp };
+}
+
+/**
+ * Whether each user message counts as a turn, with the message's estimate
+ * version when it was judged: every in-place rewrite of a message (image
+ * stripping, an elided block) bumps that version, so only a rewritten message
+ * is read again. A message whose body was moved out of memory would
+ * otherwise be read back on every count.
+ */
+const userTurnVerdicts = new WeakMap<object, { version: number; counts: boolean }>();
+
 /**
  * Count user turns exactly as `extractMessages(sessionManager).filter(m => m.role === "user").length`,
- * without extracting assistant text or allocating the message list. Not memoized: messages may be
- * rewritten in place (e.g. image stripping), so each call re-inspects current content.
+ * without extracting assistant text or allocating the message list. Each user
+ * message's text is read once per rewrite; later counts reuse its verdict.
  */
 export function countUserTurns(sessionManager: ReadonlySessionManagerLike): number {
 	let count = 0;
 	for (const entry of sessionManager.getEntries()) {
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
-		if (hasSubstantiveContent(extractUserText(entry.message))) count++;
+		const message = entry.message;
+		const version = messageEstimateVersion(message);
+		let verdict = userTurnVerdicts.get(message);
+		if (verdict?.version !== version) {
+			verdict = { version, counts: hasSubstantiveContent(extractUserText(message)) };
+			userTurnVerdicts.set(message, verdict);
+		}
+		if (verdict.counts) count++;
 	}
 	return count;
 }

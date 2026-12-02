@@ -1,13 +1,16 @@
 //! Shell state as one virtual process sees it: its function-local scopes,
-//! then its subshell overlay, then the root state in the [`StateStore`].
+//! then its global state.
 //!
-//! The store is the root state: reads go to it and every
-//! write is applied to it when the engine makes it. The root vproc's scopes
-//! are store records too ([`Key::Scope`], [`Key::Local`]); a subshell vproc
-//! keeps its own (`Vproc::scopes`) and its overlay, which reach the store
-//! only inside the `Frames` blob. The engine keeps only facts derived from
-//! the store ([`Root`]), kept exact by its own writes and dropped when the
-//! store's epoch says another writer changed it.
+//! The root vproc's global state is the [`StateStore`]: reads go to it and
+//! every write is applied to it when the engine makes it; its scopes are
+//! store records too ([`Key::Scope`], [`Key::Local`]). A forked vproc owns
+//! its scopes (`Vproc::scopes`) and an [`Image`] (`Vproc::image`): a copy of
+//! its parent's global state at the fork, shared until either side writes,
+//! as `fork(2)` shares memory. It reads and writes only those, except the
+//! kernel records every vproc shares ([`Key::forked`]), which stay in the
+//! store; both reach the store only inside the `Frames` blob. The engine
+//! keeps only facts derived from the store ([`Root`]), kept exact by its own
+//! writes and dropped when the store's epoch says another writer changed it.
 
 use std::collections::HashMap;
 
@@ -15,9 +18,10 @@ use bstr::{BStr, BString};
 use hashbrown::DefaultHashBuilder;
 use serde::{Deserialize, Serialize};
 
-use super::proc::{GetoptsState, JobTable, LastBg, Vproc};
+use super::proc::{GetoptsState, JobList, JobTable, LastBg, SavedStatus, Vproc};
 pub use crate::bash::store::Var;
 use crate::bash::{
+	Image,
 	host::Rlimit,
 	ids::{JobId, Vpid},
 	store::{
@@ -244,20 +248,104 @@ impl Var {
 	}
 }
 
-/// Variables of a function scope or subshell overlay, by name. Hashed with
-/// foldhash rather than the std default: name lookups run on every expansion
-/// and assignment, and the default hasher dominated the dispatch loop.
+/// Variables of a function scope, by name. Hashed with foldhash rather
+/// than the std default: name lookups run on every expansion and
+/// assignment, and the default hasher dominated the dispatch loop.
 pub type VarMap = HashMap<BString, Option<Var>, DefaultHashBuilder>;
 
-/// A subshell's copy-on-write view over its parent's state.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Overlay {
-	/// Variables written (`Some`) or unset (`None`) in the subshell.
-	pub vars:       VarMap,
-	/// Other records (functions, aliases, options, misc) written or removed.
-	pub records:    HashMap<KeyBuf, Option<Record>, DefaultHashBuilder>,
-	/// The subshell's positional parameters, when they differ.
-	pub positional: Option<Vec<BString>>,
+/// A scope's [`VarMap`], shared until either side writes, as an [`Image`]
+/// is: a copy of a vproc's scopes (a fork's, a child pass's:
+/// [`super::redir::enter_child`]) costs a pointer per scope, and
+/// [`Self::same`] tells an untouched scope from its copy without reading
+/// it. Reads go through `Deref`; every write through the methods here,
+/// which copy the map first when another holder still shares it. Stored and
+/// imaged as the map itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopeVars(std::sync::Arc<VarMap>);
+
+impl ScopeVars {
+	/// The map, for a write: copied first when it is still shared.
+	pub fn make_mut(&mut self) -> &mut VarMap {
+		std::sync::Arc::make_mut(&mut self.0)
+	}
+
+	/// Whether `self` and `other` are one map, untouched since one was
+	/// copied from the other.
+	pub fn same(&self, other: &Self) -> bool {
+		std::sync::Arc::ptr_eq(&self.0, &other.0)
+	}
+
+	/// Bind `name` to `var` (`None`: declared local, unset).
+	pub fn insert(&mut self, name: BString, var: Option<Var>) {
+		self.make_mut().insert(name, var);
+	}
+
+	/// Remove `name`'s binding; a map that does not bind it is not copied.
+	pub fn remove(&mut self, name: &[u8]) {
+		if self.0.contains_key(name) {
+			self.make_mut().remove(name);
+		}
+	}
+
+	/// `name`'s variable, for a change in place (`None`: not bound, or
+	/// declared and unset); a map that does not bind it is not copied.
+	pub fn var_mut(&mut self, name: &[u8]) -> Option<&mut Var> {
+		if !self.0.contains_key(name) {
+			return None;
+		}
+		self.make_mut().get_mut(name)?.as_mut()
+	}
+
+	/// Remove every binding.
+	pub fn clear(&mut self) {
+		if !self.0.is_empty() {
+			self.make_mut().clear();
+		}
+	}
+}
+
+impl std::ops::Deref for ScopeVars {
+	type Target = VarMap;
+
+	fn deref(&self) -> &VarMap {
+		&self.0
+	}
+}
+
+impl From<VarMap> for ScopeVars {
+	fn from(vars: VarMap) -> Self {
+		Self(std::sync::Arc::new(vars))
+	}
+}
+
+impl<'a> IntoIterator for &'a ScopeVars {
+	type IntoIter = <&'a VarMap as IntoIterator>::IntoIter;
+	type Item = (&'a BString, &'a Option<Var>);
+
+	fn into_iter(self) -> Self::IntoIter {
+		self.0.iter()
+	}
+}
+
+impl IntoIterator for ScopeVars {
+	type IntoIter = <VarMap as IntoIterator>::IntoIter;
+	type Item = (BString, Option<Var>);
+
+	fn into_iter(self) -> Self::IntoIter {
+		std::sync::Arc::unwrap_or_clone(self.0).into_iter()
+	}
+}
+
+impl Serialize for ScopeVars {
+	fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+		self.0.serialize(s)
+	}
+}
+
+impl<'de> Deserialize<'de> for ScopeVars {
+	fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+		VarMap::deserialize(d).map(Self::from)
+	}
 }
 
 /// A function's local scope, or the temporary environment of a builtin
@@ -265,7 +353,7 @@ pub struct Overlay {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
 	/// Local variables (`None`: declared local, unset).
-	pub vars:       VarMap,
+	pub vars:       ScopeVars,
 	/// Positional parameters of a function call (`None`: inherited).
 	pub positional: Option<Vec<BString>>,
 	/// Function name (`FUNCNAME`); `None` for a temporary environment.
@@ -275,18 +363,29 @@ pub struct Scope {
 	pub zsh:        Option<Box<ZshScope>>,
 }
 
-impl Random {
-	/// The generator as [`MiscKey::Random`] stores it: `seed:last`.
-	pub fn encode(self) -> BString {
-		BString::from(format!("{}:{}", self.seed, self.last))
+/// The shell's generator as [`MiscKey::Random`] stores it: `seed:last`, and
+/// `:plain` once bash code removed `RANDOM`'s special meaning
+/// (`Kernel::random_plain`).
+pub fn random_record(rand: Random, plain: bool) -> BString {
+	let mut s = BString::from(format!("{}:{}", rand.seed, rand.last));
+	if plain {
+		s.extend_from_slice(b":plain");
 	}
+	s
+}
 
-	/// A generator from [`Random::encode`]'s text.
-	pub fn decode(text: &[u8]) -> Option<Self> {
-		let text = std::str::from_utf8(text).ok()?;
-		let (seed, last) = text.split_once(':')?;
-		Some(Self { seed: seed.parse().ok()?, last: last.parse().ok()? })
-	}
+/// The generator and the plain flag from [`random_record`]'s text.
+pub fn parse_random_record(text: &[u8]) -> Option<(Random, bool)> {
+	let text = std::str::from_utf8(text).ok()?;
+	let mut parts = text.splitn(3, ':');
+	let seed = parts.next()?.parse().ok()?;
+	let last = parts.next()?.parse().ok()?;
+	let plain = match parts.next() {
+		None => false,
+		Some("plain") => true,
+		Some(_) => return None,
+	};
+	Some((Random { seed, last }, plain))
 }
 
 /// What the engine derives from the root state in the store. Kept exact by
@@ -314,7 +413,8 @@ pub struct Root {
 	/// Whether a root variable (global or scope-local) may be a name
 	/// reference: set by every write of one, recomputed from the store on
 	/// invalidation. While it is clear, the root vproc's lookups read a
-	/// variable once and [`deref`] answers [`Deref::Plain`] without reading.
+	/// variable once and [`deref`](fn@deref) answers [`Deref::Plain`] without
+	/// reading.
 	namerefs:          bool,
 	/// Empty temporary-environment scopes on top of those (every builtin
 	/// runs in one, most without prefix assignments): written to the store
@@ -353,6 +453,14 @@ pub struct Root {
 	synced:            Synced,
 	/// zsh's history events as last written (mirrors their store record).
 	pub hist_events:   parking_lot::Mutex<super::builtins::history::model::EventsCache>,
+	/// The engine's platform ([`crate::bash::EngineConfig::platform`]), for
+	/// code that holds the root but not the kernel (a zsh function's trap
+	/// scope ending as its frame pops names its `TRAPNAL` functions by it).
+	platform:          crate::bash::ids::Platform,
+	/// While a child pass runs on the root vproc ([`Self::begin_child`]):
+	/// each record it wrote, with the value the record had before its first
+	/// write (`None`: absent), to be put back ([`Self::end_child`]).
+	child_pass:        Option<Vec<(KeyBuf, Option<Record>)>>,
 }
 
 /// The root vproc's fields the interpreter updates in place (`vp.status = …`
@@ -409,7 +517,7 @@ const fn is_nameref(rec: &Record) -> bool {
 }
 
 /// Whether `name` is a locale variable [`Root`] counts writes of.
-fn is_locale_name(name: &[u8]) -> bool {
+pub fn is_locale_name(name: &[u8]) -> bool {
 	name == b"LANG" || name.starts_with(b"LC_")
 }
 
@@ -499,6 +607,16 @@ impl Root {
 		self.epoch
 	}
 
+	/// The engine's platform ([`Self::set_platform`]).
+	pub const fn platform(&self) -> crate::bash::ids::Platform {
+		self.platform
+	}
+
+	/// Record the engine's platform (the kernel does, as it starts).
+	pub const fn set_platform(&mut self, platform: crate::bash::ids::Platform) {
+		self.platform = platform;
+	}
+
 	/// Write the lazy empty scopes ([`Self::lazy`]) as store records: before
 	/// a scope is pushed above them, something is bound in one, or the
 	/// frames are externalized (a restored shell counts the store's).
@@ -557,9 +675,108 @@ impl Root {
 	/// Apply `change` to the store now; a failure is kept
 	/// ([`Self::fail`]).
 	pub fn write(&mut self, store: &mut dyn StateStore, change: Change<'_>) {
+		if self.child_pass.is_some() {
+			debug_assert!(!matches!(change, Change::Del(Key::Scope(_))), "a child pass pops no scope");
+			self.journal_prior(store, change.key());
+		}
 		self.note(&change);
 		if let Err(err) = store.apply(change) {
 			self.fail(err);
+		}
+	}
+
+	/// Keep what `key` holds before a child pass's first write to it
+	/// ([`Self::child_pass`]). A scope record is not kept: a pass pushes and
+	/// pops none, and a lazy scope it made real ([`Self::materialize`])
+	/// holds nothing either way.
+	#[cold]
+	#[inline(never)]
+	fn journal_prior(&mut self, store: &mut dyn StateStore, key: Key<'_>) {
+		if matches!(key, Key::Scope(_))
+			|| self
+				.child_pass
+				.as_ref()
+				.is_some_and(|j| j.iter().any(|(k, _)| key == k.as_key()))
+		{
+			return;
+		}
+		let prior = match store.get(key) {
+			Ok(rec) => rec.cloned(),
+			Err(err) => {
+				self.fail(err);
+				return;
+			},
+		};
+		if let Some(journal) = self.child_pass.as_mut() {
+			journal.push((key.to_buf(), prior));
+		}
+	}
+
+	/// Start a child pass on the root vproc ([`super::redir::enter_child`]):
+	/// the records of `writes`, what the command's child wrote in its
+	/// earlier passes (`None`: removed), are written, and every write until
+	/// [`Self::end_child`] is put back then. The pass reads and writes the
+	/// root's own state, so it copies nothing and costs what it writes.
+	pub fn begin_child(
+		&mut self,
+		store: &mut dyn StateStore,
+		writes: Vec<(KeyBuf, Option<Record>)>,
+	) {
+		debug_assert!(self.child_pass.is_none(), "child passes do not nest");
+		self.child_pass = Some(Vec::with_capacity(writes.len()));
+		for (key, rec) in writes {
+			let change = match rec {
+				Some(r) => Change::Put(key.as_key(), r),
+				None => Change::Del(key.as_key()),
+			};
+			self.write(store, change);
+			self.forget_derived(key.as_key());
+		}
+	}
+
+	/// End the child pass [`Self::begin_child`] started: each record it
+	/// wrote goes back to what it held before, and what the pass left there
+	/// is returned for the next pass.
+	pub fn end_child(&mut self, store: &mut dyn StateStore) -> Vec<(KeyBuf, Option<Record>)> {
+		let Some(journal) = self.child_pass.take() else {
+			return Vec::new();
+		};
+		let mut wrote = Vec::with_capacity(journal.len());
+		for (key, prior) in journal {
+			let now = match store.get(key.as_key()) {
+				Ok(rec) => rec.cloned(),
+				Err(err) => {
+					self.fail(err);
+					None
+				},
+			};
+			let change = match prior {
+				Some(r) => Change::Put(key.as_key(), r),
+				None => Change::Del(key.as_key()),
+			};
+			self.write(store, change);
+			self.forget_derived(key.as_key());
+			wrote.push((key, now));
+		}
+		wrote
+	}
+
+	/// Drop the facts derived from `key`, written as a plain record (a child
+	/// pass's write or its undo): [`Self::set_var`] and [`Self::set_record`]
+	/// keep them for the engine's other writes.
+	fn forget_derived(&mut self, key: Key<'_>) {
+		match key {
+			Key::Var(name) if is_locale_name(name) => self.locale_gen += 1,
+			Key::Opt(opt) => {
+				self.opts_known &= !opt_bit(opt);
+				self.opts_gen += 1;
+			},
+			Key::ZshOpt(opt) => {
+				self.zopts_known.set(opt, false);
+				self.opts_gen += 1;
+			},
+			Key::Misc(MiscKey::DisabledBuiltins) => self.builtins_disabled = None,
+			_ => {},
 		}
 	}
 
@@ -900,7 +1117,7 @@ pub fn innermost_private(
 	vp: &Vproc,
 	name: &[u8],
 ) -> Result<bool, StoreError> {
-	if vp.overlay.is_none() {
+	if vp.image.is_none() {
 		let Some(depth) = root_binding_below(root, store, name, root.depth, false)? else {
 			return Ok(false);
 		};
@@ -941,11 +1158,11 @@ fn root_params_scope(root: &Root, store: &mut dyn StateStore) -> Result<Option<u
 }
 
 /// Whether a variable `vp` sees may be a name reference: always for a
-/// subshell (its scopes and overlay are not tracked), for the root vproc
+/// forked vproc (its scopes and image are not tracked), for the root vproc
 /// once one was written ([`Root`]'s flag). While `false`, every variable is
 /// plain: callers skip their nameref checks.
 pub const fn may_be_nameref(root: &Root, vp: &Vproc) -> bool {
-	vp.overlay.is_some() || root.namerefs
+	vp.image.is_some() || root.namerefs
 }
 
 /// A scope of a vproc: an index into `Vproc::scopes` (a subshell's) or the
@@ -960,12 +1177,11 @@ enum In {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum At {
 	Scope(In),
-	Overlay,
 	Global,
 }
 
 /// Where `name` is bound for a dynamic lookup: the innermost scope binding
-/// it, else the overlay when it has it, else the global variables.
+/// it, else the global variables.
 #[inline]
 fn bound_at(
 	root: &Root,
@@ -973,20 +1189,45 @@ fn bound_at(
 	vp: &Vproc,
 	name: &[u8],
 ) -> Result<At, StoreError> {
-	if vp.overlay.is_none() {
+	if vp.image.is_none() {
 		return Ok(root_binding(root, store, name)?.map_or(At::Global, |d| At::Scope(In::Store(d))));
 	}
-	if let Some(i) = vec_binding(vp, name) {
-		return Ok(At::Scope(In::Vec(i)));
+	Ok(vec_binding(vp, name).map_or(At::Global, |i| At::Scope(In::Vec(i))))
+}
+
+/// The global state a child forked from `vp` starts with, and its locale
+/// count ([`locale_token`]): a clone of `vp`'s image, or of the root's
+/// ([`StateStore::snapshot`]). O(1) for a `MemStore` root: the clone shares
+/// every record until one side writes.
+///
+/// # Errors
+/// [`StoreError`] when the store cannot take the snapshot.
+pub fn fork_image(
+	root: &Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+) -> Result<(Image, Option<u64>), StoreError> {
+	match &vp.image {
+		Some(image) => Ok((image.clone(), vp.locale_gen)),
+		None => Ok((store.snapshot()?, Some(root.locale_gen))),
 	}
-	if vp
-		.overlay
-		.as_ref()
-		.is_some_and(|ov| ov.vars.contains_key(name))
-	{
-		return Ok(At::Overlay);
+}
+
+/// Global variable `name` as `vp` sees it: its image's for a forked vproc,
+/// the store's for the root (a scope may hide it; see [`lookup`]).
+///
+/// # Errors
+/// [`StoreError`] when the store fails or the record is no variable.
+#[inline]
+pub fn global_in<'a>(
+	store: &'a mut dyn StateStore,
+	vp: &'a Vproc,
+	name: &[u8],
+) -> Result<Option<&'a Var>, StoreError> {
+	match &vp.image {
+		Some(image) => Ok(image.var(name)),
+		None => global(store, name),
 	}
-	Ok(At::Global)
 }
 
 /// The variable bound at `at` (`None`: declared but unset there, or absent).
@@ -1004,17 +1245,27 @@ fn var_at<'a>(
 			Some(Record::Unset) | None => None,
 			Some(_) => return Err(StoreError::Shape { table: Table::Local }),
 		},
-		At::Overlay => vp
-			.overlay
-			.as_ref()
-			.and_then(|ov| ov.vars.get(name))
-			.and_then(Option::as_ref),
-		At::Global => global(store, name)?,
+		At::Global => global_in(store, vp, name)?,
 	})
 }
 
+/// Whether an assignment to `name` at `level` sets `vp`'s global variable
+/// (no local or temporary scope of `vp`'s takes it).
+///
+/// # Errors
+/// [`StoreError`] when the store cannot be read.
+pub fn assigns_global(
+	root: &Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+	level: Level,
+) -> Result<bool, StoreError> {
+	Ok(level_at(root, store, vp, name, level)?.is_none())
+}
+
 /// Where an assignment to `name` at `level` lands among `vp`'s scopes;
-/// `None`: its overlay or the root.
+/// `None`: its global state.
 #[inline]
 fn level_at(
 	root: &Root,
@@ -1023,7 +1274,7 @@ fn level_at(
 	name: &[u8],
 	level: Level,
 ) -> Result<Option<In>, StoreError> {
-	if vp.overlay.is_none() {
+	if vp.image.is_none() {
 		return Ok(match level {
 			Level::Global => None,
 			Level::Local => root_func_scope(root, store)?.map(In::Store),
@@ -1042,7 +1293,7 @@ fn level_at(
 }
 
 /// Where an assignment lands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level {
 	/// The innermost scope that declares the name, else global.
 	Dynamic,
@@ -1122,9 +1373,9 @@ pub fn deref(
 	Ok(Deref::Circular)
 }
 
-/// A variable as `vp` sees it: its scopes first, then its overlay, then the
-/// root state, through name references (a reference to an array element,
-/// or a circular one, reads as unset here; see [`deref`]). A
+/// A variable as `vp` sees it: its scopes first, then its global state,
+/// through name references (a reference to an array element,
+/// or a circular one, reads as unset here; see [`deref`](fn@deref)). A
 /// declared-but-unset ([`Attrs::INVISIBLE`]) variable is `None` (it still
 /// hides outer ones).
 ///
@@ -1175,7 +1426,7 @@ pub fn lookup_declared<'a>(
 }
 
 /// A declared variable and its binding scope, from one dynamic lookup.
-/// The scope is `None` for an overlay or global binding; name references
+/// The scope is `None` for a global binding; name references
 /// are not followed and declared-but-unset variables are returned.
 ///
 /// # Errors
@@ -1191,19 +1442,20 @@ pub fn lookup_declared_scoped<'a>(
 	let scope = match at {
 		At::Scope(In::Vec(i)) => Some(i),
 		At::Scope(In::Store(depth)) => Some(depth as usize),
-		At::Overlay | At::Global => None,
+		At::Global => None,
 	};
 	Ok((var_at(store, vp, name, at)?, scope))
 }
 
 /// A token for a cache of something derived from the locale variables
 /// `names` (each `LANG` or `LC_*`) as `vp` sees them: equal tokens mean
-/// equal values. `None` when one of them is bound in `vp`'s scopes or
-/// overlay (a temporary `LC_ALL=C cmd`, a `local LANG`, a subshell's own
-/// value): the caller reads them then. The token is the root's count of
-/// locale-variable writes ([`Root::set_var`], [`edit_var`]) and store
-/// invalidations, so a root write or an out-of-band store change of any
-/// locale variable changes it.
+/// equal values. `None` when one of them is bound in `vp`'s scopes (a
+/// temporary `LC_ALL=C cmd`, a `local LANG`) or a forked vproc assigned
+/// one (`Vproc::locale_gen`): the caller reads them then. The token is the
+/// root's count of locale-variable writes ([`Root::set_var`], [`edit_var`])
+/// and store invalidations, so a root write or an out-of-band store change
+/// of any locale variable changes it; a forked vproc keeps the count of
+/// its fork, its values being the root's then.
 pub fn locale_token(
 	root: &Root,
 	store: &mut dyn StateStore,
@@ -1212,15 +1464,17 @@ pub fn locale_token(
 ) -> Option<u64> {
 	debug_assert!(names.iter().all(|n| is_locale_name(n)), "not a locale variable");
 	let bound = |vars: &VarMap| names.iter().any(|n| vars.contains_key(*n));
-	let in_vp = if vp.overlay.is_none() {
-		// A failed read counts as bound: the caller then reads the values.
-		names
-			.iter()
-			.any(|n| !matches!(root_binding(root, store, n), Ok(None)))
-	} else {
-		vp.scopes.iter().any(|s| bound(&s.vars))
-			|| vp.overlay.as_ref().is_some_and(|ov| bound(&ov.vars))
-	};
+	if vp.image.is_some() {
+		return if vp.scopes.iter().any(|s| bound(&s.vars)) {
+			None
+		} else {
+			vp.locale_gen
+		};
+	}
+	// A failed read counts as bound: the caller then reads the values.
+	let in_vp = names
+		.iter()
+		.any(|n| !matches!(root_binding(root, store, n), Ok(None)));
 	(!in_vp).then_some(root.locale_gen)
 }
 
@@ -1236,18 +1490,7 @@ pub fn binding<'a>(
 	name: &[u8],
 	level: Level,
 ) -> Result<Option<&'a Var>, StoreError> {
-	let at = match level_at(root, store, vp, name, level)? {
-		Some(scope) => At::Scope(scope),
-		None
-			if vp
-				.overlay
-				.as_ref()
-				.is_some_and(|ov| ov.vars.contains_key(name)) =>
-		{
-			At::Overlay
-		},
-		None => At::Global,
-	};
+	let at = level_at(root, store, vp, name, level)?.map_or(At::Global, At::Scope);
 	var_at(store, vp, name, at)
 }
 
@@ -1289,8 +1532,9 @@ pub enum VarEdit<'e> {
 	/// (`a+=(x y)`); clears [`Attrs::INVISIBLE`].
 	Push(Vec<BString>),
 	/// Insert `key` into an associative array at the front of its bucket
-	/// among `buckets` ([`AssocArray::insert_front`]: zsh's hash order);
-	/// clears [`Attrs::INVISIBLE`].
+	/// among `buckets`
+	/// ([`AssocArray::insert_front`](crate::bash::store::AssocArray::insert_front):
+	/// zsh's hash order); clears [`Attrs::INVISIBLE`].
 	Insert {
 		/// The key (absent; a present one takes the value in place).
 		key:     &'e [u8],
@@ -1302,8 +1546,8 @@ pub enum VarEdit<'e> {
 }
 
 impl VarEdit<'_> {
-	/// Apply the change to a variable in memory (a scope's or an
-	/// overlay's); the store's fine-grained changes do the same.
+	/// Apply the change to a variable in memory (a scope's or an image's);
+	/// the store's fine-grained changes do the same.
 	fn apply(self, var: &mut Var) {
 		match self {
 			Self::Replace(v) => *var = v,
@@ -1574,10 +1818,10 @@ fn store_edit(
 }
 
 /// Change the variable [`store_var`] at `level` would replace, in place:
-/// a scope's or an overlay's in memory (a subshell's overlay first takes a
-/// copy of the variable it shadows), a root one through the store's
-/// fine-grained changes. `false` when no variable is bound there (absent,
-/// or declared but unset).
+/// a scope's or a forked vproc's image's in memory (the image copies the
+/// variable first when its parent still shares it), a root one through
+/// the store's fine-grained changes. `false` when no variable is bound there
+/// (absent, or declared but unset).
 ///
 /// # Errors
 /// [`StoreError`] when a variable cannot be read.
@@ -1609,7 +1853,7 @@ pub fn edit_seen(
 ) -> Result<bool, StoreError> {
 	match level_at(root, store, vp, name, level)? {
 		Some(In::Vec(i)) => {
-			return Ok(match vp.scopes[i].vars.get_mut(name).and_then(Option::as_mut) {
+			return Ok(match vp.scopes[i].vars.var_mut(name) {
 				Some(var) => {
 					edit.apply(var);
 					true
@@ -1622,17 +1866,16 @@ pub fn edit_seen(
 		},
 		None => {},
 	}
-	if let Some(ov) = vp.overlay.as_mut() {
-		if !ov.vars.contains_key(name) {
-			let shadowed = global(store, name)?.cloned();
-			ov.vars.insert(BString::from(name), shadowed);
-		}
-		return Ok(match ov.vars.get_mut(name).and_then(Option::as_mut) {
-			Some(var) => {
+	if vp.image.is_some() && is_locale_name(name) {
+		vp.locale_gen = None;
+	}
+	if let Some(image) = vp.image.as_mut() {
+		return Ok(match image.var_mut(name) {
+			Some(Record::Var(var)) => {
 				edit.apply(var);
 				true
 			},
-			None => false,
+			_ => false,
 		});
 	}
 	if is_locale_name(name) {
@@ -1660,8 +1903,8 @@ fn put_scope(
 	}
 }
 
-/// Write `var` (or unset with `None`) in `vp`'s overlay, or globally for
-/// the root vproc.
+/// Write global variable `name` (or unset it, `None`) for `vp`: in its
+/// image, or the store for the root vproc.
 fn put_outer(
 	root: &mut Root,
 	store: &mut dyn StateStore,
@@ -1669,9 +1912,12 @@ fn put_outer(
 	name: &[u8],
 	var: Option<Var>,
 ) {
-	match &mut vp.overlay {
-		Some(ov) => {
-			ov.vars.insert(BString::from(name), var);
+	match &mut vp.image {
+		Some(image) => {
+			image.set_var(name, var);
+			if is_locale_name(name) {
+				vp.locale_gen = None;
+			}
 		},
 		None => root.set_var(store, name, var),
 	}
@@ -1688,7 +1934,7 @@ pub fn store_var_below(
 	var: Option<Var>,
 	top: usize,
 ) {
-	let found = if vp.overlay.is_none() {
+	let found = if vp.image.is_none() {
 		let top = u32::try_from(top).unwrap_or(u32::MAX);
 		match root_binding_below(root, store, name, top, true) {
 			Ok(depth) => depth.map(In::Store),
@@ -1709,20 +1955,36 @@ pub fn store_var_below(
 	}
 }
 
-/// `unset name` with bash's dynamic scoping: a variable local to the
-/// running function stays declared but unset (it keeps hiding outer ones);
-/// one local to a calling function is removed from that scope, revealing
-/// the next outer variable, unless `keep_outer_locals` (`shopt -s
-/// localvar_unset`) treats it like the running function's own.
+/// Which scope bindings [`unset_var`] leaves declared but unset, still
+/// hiding the outer variables until their scope ends; it removes any
+/// other binding it finds, so the next outer variable shows through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsetKeeps {
+	/// bash: a local of the running function. A calling function's local
+	/// is removed, and so is a prefix assignment's temporary, a builtin's
+	/// or a function call's that no `local` names: bash's `makunbound`
+	/// keeps only a variable with the `local` attribute.
+	OwnLocals,
+	/// bash under `shopt -s localvar_unset`: a local of any function; a
+	/// temporary is still removed.
+	AllLocals,
+	/// zsh: every binding of a scope, temporaries too.
+	AllScoped,
+}
+
+/// `unset name` with bash's dynamic scoping: what stays declared but
+/// unset is `keeps` ([`UnsetKeeps`]); a binding it does not keep is
+/// removed from its scope, revealing the next outer variable (`x=1;
+/// x=3 eval 'unset x; echo $x'` prints 1, as in bash).
 pub fn unset_var(
 	root: &mut Root,
 	store: &mut dyn StateStore,
 	vp: &mut Vproc,
 	name: &[u8],
-	keep_outer_locals: bool,
+	keeps: UnsetKeeps,
 ) {
-	match unset_target(root, store, vp, name, keep_outer_locals) {
-		Ok(Some((at, true, var))) => {
+	match unset_target(root, store, vp, name, keeps) {
+		Ok(Unbind::Keep(at, var)) => {
 			// The local stays declared, unset, with its attributes
 			// (`local v=x; unset v; declare -p v` → `declare -- v`).
 			let kept = var.map(|v| {
@@ -1735,40 +1997,93 @@ pub fn unset_var(
 			});
 			put_scope(root, store, vp, at, name, kept);
 		},
-		Ok(Some((In::Vec(i), false, _))) => {
-			vp.scopes[i].vars.remove(name);
+		Ok(Unbind::Remove { at, call }) => {
+			for at in std::iter::once(at).chain(call) {
+				match at {
+					In::Vec(i) => {
+						vp.scopes[i].vars.remove(name);
+					},
+					In::Store(depth) => root.write(store, Change::Del(local_key(depth, name))),
+				}
+			}
 		},
-		Ok(Some((In::Store(depth), false, _))) => {
-			root.write(store, Change::Del(local_key(depth, name)));
-		},
-		Ok(None) => put_outer(root, store, vp, name, None),
+		Ok(Unbind::Outer) => put_outer(root, store, vp, name, None),
 		Err(err) => root.fail(err),
 	}
 }
 
-/// The scope [`unset_var`] acts on, whether the binding stays declared
-/// there, and its variable; `None`: no scope binds `name`.
+/// What [`unset_var`] does to a name.
+enum Unbind {
+	/// Leave the binding in scope `at` declared but unset; its variable.
+	Keep(In, Option<Var>),
+	/// Remove the binding from scope `at`, and from the function call's
+	/// own temporary scope `call` too.
+	Remove { at: In, call: Option<In> },
+	/// No scope binds the name.
+	Outer,
+}
+
+/// The binding [`unset_var`] acts on and what it does to it.
 fn unset_target(
 	root: &Root,
 	store: &mut dyn StateStore,
 	vp: &Vproc,
 	name: &[u8],
-	keep_outer_locals: bool,
-) -> Result<Option<(In, bool, Option<Var>)>, StoreError> {
+	keeps: UnsetKeeps,
+) -> Result<Unbind, StoreError> {
 	let Some(at) = level_at(root, store, vp, name, Level::Dynamic)? else {
-		return Ok(None);
+		return Ok(Unbind::Outer);
 	};
-	let current_func = level_at(root, store, vp, name, Level::Local)?;
-	let temp = !scope_is_func(store, vp, at)?;
-	let keep = Some(at) == current_func || keep_outer_locals || temp;
-	let var = match at {
-		In::Vec(i) => vp.scopes[i].vars.get(name).cloned().flatten(),
-		In::Store(depth) => match store.get(local_key(depth, name))? {
-			Some(Record::Var(v)) => Some(v.clone()),
-			_ => None,
-		},
+	// Read (and copied) only for a binding that stays.
+	let keep = |store: &mut dyn StateStore| -> Result<Unbind, StoreError> {
+		Ok(Unbind::Keep(at, var_at(store, vp, name, At::Scope(at))?.cloned()))
 	};
-	Ok(Some((at, keep, var)))
+	if keeps == UnsetKeeps::AllScoped {
+		return keep(store);
+	}
+	if !scope_is_func(store, vp, at)? {
+		// A temporary scope binds a prefix assignment, removed as bash
+		// removes its temporary environment's variable; or it is a trap's,
+		// whose `BASH_TRAPSIG` stands for bash setting the variable for
+		// the trap and putting the old value back after it (trap.c): that
+		// one stays unset until the trap ends.
+		if name == b"BASH_TRAPSIG" {
+			return keep(store);
+		}
+		return Ok(Unbind::Remove { at, call: None });
+	}
+	if var_at(store, vp, name, At::Scope(at))?.is_some_and(|v| v.attrs.contains(Attrs::TEMP)) {
+		// A function call's prefix assignment (`x=3 f`) that no `local`
+		// named: bash makes the call's temporary environment the
+		// function's scope, so the variable is gone from both. The call
+		// keeps its own copy in its temporary scope, just below.
+		return Ok(Unbind::Remove { at, call: call_copy(store, vp, at, name)? });
+	}
+	if keeps == UnsetKeeps::AllLocals || Some(at) == level_at(root, store, vp, name, Level::Local)? {
+		return keep(store);
+	}
+	Ok(Unbind::Remove { at, call: None })
+}
+
+/// The scope below function scope `at` when it is a temporary one that
+/// binds `name`: the function call's own temporary scope, holding the
+/// copy of the prefix assignment the call gave the function.
+fn call_copy(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	at: In,
+	name: &[u8],
+) -> Result<Option<In>, StoreError> {
+	let below = match at {
+		In::Vec(0) | In::Store(0) => return Ok(None),
+		In::Vec(i) => In::Vec(i - 1),
+		In::Store(depth) => In::Store(depth - 1),
+	};
+	let binds = match below {
+		In::Vec(i) => vp.scopes[i].vars.contains_key(name),
+		In::Store(depth) => store.get(local_key(depth, name))?.is_some(),
+	};
+	Ok((binds && !scope_is_func(store, vp, below)?).then_some(below))
 }
 
 /// Store `var` (or unset with `None`) at `level` for `vp`.
@@ -1787,7 +2102,8 @@ pub fn store_var(
 	}
 }
 
-/// A non-variable record as `vp` sees it.
+/// A non-variable record as `vp` sees it: a forked vproc's image holds
+/// its own, the store the root's and the kernel's ([`Key::forked`]).
 ///
 /// # Errors
 /// [`StoreError`] when the store fails.
@@ -1796,13 +2112,9 @@ pub fn record<'a>(
 	vp: &'a Vproc,
 	key: Key<'_>,
 ) -> Result<Option<&'a Record>, StoreError> {
-	let record = match vp
-		.overlay
-		.as_ref()
-		.and_then(|ov| ov.records.get(&key.to_buf()))
-	{
-		Some(entry) => entry.as_ref(),
-		None => store.get(key)?,
+	let record = match &vp.image {
+		Some(image) if key.forked() => image.get(key),
+		_ => store.get(key)?,
 	};
 	// Caught signals are reset in a subshell, while ignored signals remain
 	// ignored.
@@ -1814,11 +2126,10 @@ pub fn record<'a>(
 	Ok(record)
 }
 
-/// Whether `record` (the `key` trap as `vp`'s overlay or the root holds
-/// it) is a caught-signal trap `vp` inherited instead of setting it: a
-/// subshell lists it (bash 5.3, [`listed_traps`]) but does not run it.
-/// Called by [`record`] and [`scan`]; the `trap` builtin drops them when a
-/// subshell changes a trap.
+/// Whether `record` (the `key` trap as `vp` holds it) is a caught-signal trap
+/// `vp` inherited instead of setting it: a subshell lists it (bash 5.3,
+/// [`listed_traps`]) but does not run it. Called by [`record`] and [`scan`];
+/// the `trap` builtin drops them when a subshell changes a trap.
 pub fn inherited_trap(
 	vp: &Vproc,
 	key: crate::bash::store::TrapKey,
@@ -1886,8 +2197,8 @@ pub fn sync_option_vars(
 		// An exported one stays exported (bash updates the value in place).
 		let current = lookup(root, store, vp, name)?;
 		// Unchanged (the common case: a `$( )` that found `errexit` off, a
-		// `set` that changed nothing): no write, so a subshell's overlay
-		// keeps reading its parent's variable.
+		// `set` that changed nothing): no write, so a subshell's image
+		// keeps sharing its parent's variable.
 		let unchanged = current.is_some_and(|v| {
 			v.attrs.contains(Attrs::READONLY) && matches!(&v.value, VarValue::Str(s) if *s == value)
 		});
@@ -2054,7 +2365,8 @@ pub fn umask(store: &mut dyn StateStore, vp: &Vproc) -> Result<u32, StoreError> 
 	})
 }
 
-/// Write a non-variable record for `vp`: its overlay's, or the root's.
+/// Write a non-variable record for `vp`: its image's, or the root's (and a
+/// kernel record, [`Key::forked`], for every vproc).
 pub fn store_record(
 	root: &mut Root,
 	store: &mut dyn StateStore,
@@ -2062,11 +2374,9 @@ pub fn store_record(
 	key: KeyBuf,
 	rec: Option<Record>,
 ) {
-	match &mut vp.overlay {
-		Some(ov) => {
-			ov.records.insert(key, rec);
-		},
-		None => root.set_record(store, key, rec),
+	match &mut vp.image {
+		Some(image) if key.as_key().forked() => image.set(key.as_key(), rec),
+		_ => root.set_record(store, key, rec),
 	}
 }
 
@@ -2081,10 +2391,8 @@ pub fn option(
 	vp: &Vproc,
 	opt: OptId,
 ) -> Result<bool, StoreError> {
-	if let Some(ov) = &vp.overlay
-		&& let Some(entry) = ov.records.get(&KeyBuf::Opt(opt))
-	{
-		return Ok(opt_value(opt, entry.as_ref()));
+	if let Some(image) = &vp.image {
+		return Ok(opt_value(opt, image.get(Key::Opt(opt))));
 	}
 	root.option(store, opt)
 }
@@ -2103,10 +2411,8 @@ pub fn zsh_option(
 	if let Some((twin, inverted)) = opt.env_twin() {
 		return Ok(option(root, store, vp, twin)? != inverted);
 	}
-	if let Some(ov) = &vp.overlay
-		&& let Some(entry) = ov.records.get(&KeyBuf::ZshOpt(opt))
-	{
-		return Ok(zsh_opt_value(opt, entry.as_ref()));
+	if let Some(image) = &vp.image {
+		return Ok(zsh_opt_value(opt, image.get(Key::ZshOpt(opt))));
 	}
 	root.zsh_option(store, opt)
 }
@@ -2249,7 +2555,7 @@ pub fn exported(
 	vp: &Vproc,
 	out: &mut Vec<(BString, BString)>,
 ) -> Result<(), StoreError> {
-	let locals = if vp.overlay.is_none() && root.depth > 0 {
+	let locals = if vp.image.is_none() && root.depth > 0 {
 		root_locals(store)?
 	} else {
 		Vec::new()
@@ -2264,16 +2570,7 @@ pub fn exported(
 			exported_level(&mut seen, out, name.as_slice(), entry.as_ref());
 		}
 	}
-	if let Some(ov) = &vp.overlay {
-		for (name, entry) in &ov.vars {
-			if seen.insert(name.as_slice())
-				&& let Some(v) = entry
-			{
-				push_exported(out, name.as_slice(), v);
-			}
-		}
-	}
-	store.scan(Table::Var, &mut |key, rec| {
+	scan_globals(store, vp, Table::Var, &mut |key, rec| {
 		if let (Key::Var(name), Record::Var(v)) = (key, rec) {
 			let name: &[u8] = name;
 			if !seen.contains(name) {
@@ -2281,6 +2578,30 @@ pub fn exported(
 			}
 		}
 	})
+}
+
+/// Visit every global record of `table` `vp` sees, in no particular order:
+/// its image's, or the store's for the root vproc.
+///
+/// # Errors
+/// [`StoreError`] when the store cannot be scanned.
+fn scan_globals(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	table: Table,
+	f: &mut dyn FnMut(Key<'_>, &Record),
+) -> Result<(), StoreError> {
+	match &vp.image {
+		Some(image) if table == Table::Var => {
+			image.each_var(&mut |name, rec| f(Key::Var(name), rec));
+			Ok(())
+		},
+		Some(image) if !matches!(table, Table::Scope | Table::Local | Table::Proc) => {
+			image.each_record(table, f);
+			Ok(())
+		},
+		_ => store.scan(table, f),
+	}
 }
 
 /// Push `name` with `var`'s value when it is an exported, set scalar
@@ -2331,29 +2652,11 @@ pub fn exported_funcs(
 	vp: &Vproc,
 	out: &mut Vec<(BString, BString)>,
 ) -> Result<(), StoreError> {
-	let mut seen: hashbrown::HashSet<&[u8]> = hashbrown::HashSet::new();
-	let push = |out: &mut Vec<(BString, BString)>, name: &[u8], rec: &Record| {
-		if let Record::Func { source, attrs, .. } = rec
+	scan_globals(store, vp, Table::Func, &mut |key, rec| {
+		if let (Key::Func(name), Record::Func { source, attrs, .. }) = (key, rec)
 			&& attrs.contains(Attrs::EXPORT)
 		{
-			out.push((BString::from(name), (**source).clone()));
-		}
-	};
-	let overlay = vp.overlay.as_ref().map(|ov| ov.records.iter());
-	for (key, entry) in overlay.into_iter().flatten() {
-		if let KeyBuf::Func(name) = key
-			&& seen.insert(name.as_slice())
-			&& let Some(rec) = entry
-		{
-			push(out, name.as_slice(), rec);
-		}
-	}
-	store.scan(Table::Func, &mut |key, rec| {
-		if let Key::Func(name) = key {
-			let name: &[u8] = name;
-			if !seen.contains(name) {
-				push(out, name, rec);
-			}
+			out.push((BString::from(&**name), (**source).clone()));
 		}
 	})
 }
@@ -2370,38 +2673,9 @@ fn scan_vars(
 	invisible_hides: bool,
 ) -> Result<Vec<(KeyBuf, Record)>, StoreError> {
 	let mut all: std::collections::BTreeMap<KeyBuf, Record> = std::collections::BTreeMap::new();
-	store.scan(table, &mut |k, r| {
+	scan_globals(store, vp, table, &mut |k, r| {
 		all.insert(k.to_buf(), r.clone());
 	})?;
-	if let Some(ov) = &vp.overlay {
-		if table == Table::Var {
-			for (name, var) in &ov.vars {
-				let key = KeyBuf::Var(name.clone());
-				match var {
-					Some(v) => {
-						all.insert(key, Record::Var(v.clone()));
-					},
-					None => {
-						all.remove(&key);
-					},
-				}
-			}
-		} else {
-			for (key, rec) in &ov.records {
-				if key.as_key().table() != table {
-					continue;
-				}
-				match rec {
-					Some(r) => {
-						all.insert(key.clone(), r.clone());
-					},
-					None => {
-						all.remove(key);
-					},
-				}
-			}
-		}
-	}
 	if table == Table::Var {
 		let mut shadow = |name: &BString, var: Option<&Var>| {
 			let key = KeyBuf::Var(name.clone());
@@ -2418,7 +2692,7 @@ fn scan_vars(
 		// A zsh private parameter hidden from the running function
 		// ([`private_hidden`]) leaves the outer one listed.
 		let private = |var: Option<&Var>| var.is_some_and(|v| v.attrs.contains(Attrs::ZSH_PRIVATE));
-		if vp.overlay.is_none() && root.depth > 0 {
+		if vp.image.is_none() && root.depth > 0 {
 			let innermost = root_func_scope(root, store)?.map(|f| f as usize);
 			for (depth, name, var) in &root_locals(store)? {
 				if private(var.as_ref()) && private_hidden(*depth as usize, innermost) {
@@ -2440,8 +2714,8 @@ fn scan_vars(
 	Ok(all.into_iter().collect())
 }
 
-/// Positional parameters of `vp` (the innermost function call's, else the
-/// subshell's, else the root's).
+/// Positional parameters of `vp` (the innermost function call's, else its
+/// global ones).
 ///
 /// # Errors
 /// [`StoreError`] when the store cannot be read.
@@ -2462,19 +2736,20 @@ pub fn positional_ref<'a>(
 	store: &'a mut dyn StateStore,
 	vp: &'a Vproc,
 ) -> Result<&'a [BString], StoreError> {
-	if vp.overlay.is_none() {
+	let Some(image) = &vp.image else {
 		return match root_params_scope(root, store)? {
 			Some(depth) => Ok(root_scope(store, depth)?.1.unwrap_or_default()),
 			None => root_positional(store),
 		};
-	}
+	};
 	if let Some(p) = vp.scopes.iter().rev().find_map(|s| s.positional.as_deref()) {
 		return Ok(p);
 	}
-	if let Some(p) = vp.overlay.as_ref().and_then(|o| o.positional.as_deref()) {
-		return Ok(p);
+	match image.get(Key::Misc(MiscKey::Positional)) {
+		Some(Record::Words(w)) => Ok(w.as_slice()),
+		Some(_) => Err(StoreError::Shape { table: Table::Misc }),
+		None => Ok(&[]),
 	}
-	root_positional(store)
 }
 
 /// Replace the positional parameters of `vp`'s current level.
@@ -2484,7 +2759,7 @@ pub fn set_positional(
 	vp: &mut Vproc,
 	params: Vec<BString>,
 ) {
-	if vp.overlay.is_none() {
+	if vp.image.is_none() {
 		let found = match root_params_scope(root, store) {
 			Ok(Some(depth)) => root_scope(store, depth)
 				.map(|(func, _, zsh)| Some((depth, func.cloned(), zsh.cloned().map(Box::new)))),
@@ -2501,16 +2776,16 @@ pub fn set_positional(
 		}
 	} else if let Some(scope) = vp.scopes.iter_mut().rev().find(|s| s.positional.is_some()) {
 		scope.positional = Some(params);
-	} else if let Some(ov) = &mut vp.overlay {
-		ov.positional = Some(params);
+	} else if let Some(image) = &mut vp.image {
+		image.put(Key::Misc(MiscKey::Positional), Record::Words(params));
 	}
 }
 
-// ---- Scopes: the root vproc's in the store, a subshell's in its `Vproc`.
+// ---- Scopes: the root vproc's in the store, a forked one's in its `Vproc`.
 
 /// Number of function and temporary-environment scopes of `vp`.
 pub const fn scope_count(root: &Root, vp: &Vproc) -> usize {
-	if vp.overlay.is_none() {
+	if vp.image.is_none() {
 		(root.depth + root.lazy) as usize
 	} else {
 		vp.scopes.len()
@@ -2519,7 +2794,7 @@ pub const fn scope_count(root: &Root, vp: &Vproc) -> usize {
 
 /// Scope `i` (0 = outermost) of `vp`.
 fn scope_in(vp: &Vproc, i: usize) -> In {
-	if vp.overlay.is_none() {
+	if vp.image.is_none() {
 		In::Store(u32::try_from(i).unwrap_or(u32::MAX))
 	} else {
 		In::Vec(i)
@@ -2688,7 +2963,7 @@ pub fn scope_var(
 /// scope [`Root`] knows holds no local (a function that declared nothing),
 /// so a caller can skip reading it.
 pub const fn scope_may_bind(root: &Root, vp: &Vproc, i: usize) -> bool {
-	if vp.overlay.is_some() || i >= SCOPE_BITS as usize {
+	if vp.image.is_some() || i >= SCOPE_BITS as usize {
 		return true;
 	}
 	root.locals & (1 << i) != 0
@@ -2777,6 +3052,47 @@ pub fn scope_unbind(
 	}
 }
 
+/// Whether the scope an assignment to `name` at `level` lands in binds it,
+/// set or declared but unset; `None`: such an assignment lands in the
+/// global state, which has no declared-but-unset binding.
+///
+/// # Errors
+/// [`StoreError`] when the store cannot be read.
+pub fn binds_at(
+	root: &Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+	level: Level,
+) -> Result<Option<bool>, StoreError> {
+	Ok(match level_at(root, store, vp, name, level)? {
+		Some(In::Vec(i)) => Some(vp.scopes.get(i).is_some_and(|s| s.vars.contains_key(name))),
+		Some(In::Store(depth)) => Some(store.get(local_key(depth, name))?.is_some()),
+		None => None,
+	})
+}
+
+/// Remove `name`'s binding where an assignment at `level` lands: from the
+/// scope, so it is no longer declared there, or unset in the global state.
+pub fn unbind_at(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	name: &[u8],
+	level: Level,
+) {
+	match level_at(root, store, vp, name, level) {
+		Ok(Some(In::Vec(i))) => {
+			if let Some(s) = vp.scopes.get_mut(i) {
+				s.vars.remove(name);
+			}
+		},
+		Ok(Some(In::Store(depth))) => root.write(store, Change::Del(local_key(depth, name))),
+		Ok(None) => put_outer(root, store, vp, name, None),
+		Err(err) => root.fail(err),
+	}
+}
+
 /// Remove every binding of scope `i` of `vp`.
 pub fn scope_clear(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc, i: usize) {
 	match scope_in(vp, i) {
@@ -2847,7 +3163,7 @@ pub fn set_scope_positional(
 
 /// Push a function or temporary-environment scope on `vp`.
 pub fn push_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc, scope: Scope) {
-	if vp.overlay.is_some() {
+	if vp.image.is_some() {
 		vp.scopes.push(scope);
 		return;
 	}
@@ -2873,7 +3189,7 @@ pub fn push_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc, s
 /// Pop `vp`'s innermost scope without reading it back (a function's
 /// return); `false` when it has none.
 pub fn drop_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -> bool {
-	if vp.overlay.is_some() {
+	if vp.image.is_some() {
 		return vp.scopes.pop().is_some();
 	}
 	if root.lazy > 0 {
@@ -2890,7 +3206,7 @@ pub fn drop_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -
 
 /// Pop `vp`'s innermost scope and return it.
 pub fn pop_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -> Option<Scope> {
-	if vp.overlay.is_some() {
+	if vp.image.is_some() {
 		return vp.scopes.pop();
 	}
 	if root.lazy > 0 {
@@ -2916,10 +3232,10 @@ fn read_scope(store: &mut dyn StateStore, vp: &Vproc, i: usize) -> Result<Scope,
 		vars.insert(name, var);
 	}
 	Ok(Scope {
-		vars,
+		vars:       vars.into(),
 		positional: scope_positional(store, vp, i)?,
-		func: scope_func(store, vp, i)?,
-		zsh: scope_zsh(store, vp, i)?,
+		func:       scope_func(store, vp, i)?,
+		zsh:        scope_zsh(store, vp, i)?,
 	})
 }
 
@@ -2933,7 +3249,7 @@ pub fn insert_scope(
 	at: usize,
 	scope: Scope,
 ) {
-	if vp.overlay.is_some() {
+	if vp.image.is_some() {
 		let at = at.min(vp.scopes.len());
 		vp.scopes.insert(at, scope);
 		return;
@@ -2961,7 +3277,7 @@ pub fn copy_scopes(
 	store: &mut dyn StateStore,
 	vp: &Vproc,
 ) -> Result<Vec<Scope>, StoreError> {
-	if vp.overlay.is_some() {
+	if vp.image.is_some() {
 		return Ok(vp.scopes.clone());
 	}
 	(0..(root.depth + root.lazy) as usize)
@@ -3044,37 +3360,84 @@ fn decode_rlimits(words: &[BString]) -> Vec<(Rlimit, Option<u64>, Option<u64>)> 
 		.collect()
 }
 
-/// Write the root job table's changes since the last sync: each job is
+/// Write the root job table's changes since the last sync: each job from
+/// the lowest index any of them changed at ([`JobList::take_changed`]) is
 /// compared with its store record (the store holds what was written last,
-/// so the engine keeps no copy of the table), jobs gone from the table are
-/// deleted.
-fn write_jobs(root: &mut Root, store: &mut dyn StateStore, jobs: &JobTable) {
+/// so the engine keeps no copy of the table), and jobs gone from there are
+/// deleted; the jobs before it are as they were. So a step costs the jobs
+/// it changed, not every job a `lastpipe` stage or a function substitution
+/// keeps (one more per fork in a loop of externals). A job's facts
+/// ([`Job::facts`]) are a record of their own, written with the job's
+/// record when it changes, and when they change without it (a pipeline's
+/// processes start and end while the job runs, [`Job::procs`]): those of a
+/// job that has any are compared with their record too. A job's facts
+/// never go, so one without any has none written.
+fn write_jobs(root: &mut Root, store: &mut dyn StateStore, jobs: &mut JobTable) {
+	let changed = jobs.list.take_changed();
 	let mut ids = std::mem::take(&mut root.synced.job_ids);
-	let same_ids =
-		ids.len() == jobs.list.len() && ids.iter().zip(&jobs.list).all(|(id, j)| *id == j.id);
-	if !same_ids {
-		for id in &ids {
-			if !jobs.list.iter().any(|j| j.id == *id) {
-				root.write(store, Change::Del(Key::Job(*id)));
+	if let Some(from) = changed.map(|at| at.min(ids.len()).min(jobs.list.len())) {
+		// Each id written from `from` on that the table no longer holds there
+		// goes: a lookup per id, not a scan of the table per id.
+		if ids.len() > from {
+			let live: std::collections::HashSet<JobId> =
+				jobs.list[from..].iter().map(|j| j.id).collect();
+			for id in &ids[from..] {
+				if !live.contains(id) {
+					root.write(store, Change::Del(Key::Job(*id)));
+					root.write(store, Change::Del(Key::JobFacts(*id)));
+				}
 			}
 		}
-		ids.clear();
-		ids.extend(jobs.list.iter().map(|j| j.id));
-	}
-	root.synced.job_ids = ids;
-	for job in &jobs.list {
-		let written = match store.get(Key::Job(job.id)) {
-			Ok(Some(Record::Job(have))) => have == job,
-			Ok(_) => false,
-			Err(err) => {
-				root.fail(err);
-				return;
-			},
-		};
-		if !written {
-			root.write(store, Change::Put(Key::Job(job.id), Record::Job(job.clone())));
+		ids.truncate(from);
+		ids.extend(jobs.list[from..].iter().map(|j| j.id));
+		let mut fault = None;
+		for job in &jobs.list[from..] {
+			let written = match store.get(Key::Job(job.id)) {
+				Ok(Some(Record::Job(have))) => job.same_record(have),
+				Ok(_) => false,
+				Err(err) => {
+					fault = Some(err);
+					break;
+				},
+			};
+			if !written {
+				root.write(store, Change::Put(Key::Job(job.id), Record::Job(job.record())));
+			}
+			let facts_written = if !written {
+				false
+			} else if !job.has_facts() {
+				true
+			} else {
+				match store.get(Key::JobFacts(job.id)) {
+					Ok(Some(Record::JobFacts(have))) => job.same_facts(have),
+					Ok(_) => false,
+					Err(err) => {
+						fault = Some(err);
+						break;
+					},
+				}
+			};
+			if !facts_written {
+				let facts = job.facts();
+				root.write(
+					store,
+					if facts.is_empty() {
+						Change::Del(Key::JobFacts(job.id))
+					} else {
+						Change::Put(Key::JobFacts(job.id), Record::JobFacts(facts))
+					},
+				);
+			}
+		}
+		if let Some(err) = fault {
+			// Written again in full from `from` at the next sync.
+			root.fail(err);
+			jobs.list.unsynced(from);
+			root.synced.job_ids = ids;
+			return;
 		}
 	}
+	root.synced.job_ids = ids;
 	let (current, previous, chld) = root.synced.job_marks;
 	for (key, new, was) in [
 		(MiscKey::JobCurrent, jobs.current, current),
@@ -3088,13 +3451,54 @@ fn write_jobs(root: &mut Root, store: &mut dyn StateStore, jobs: &JobTable) {
 	root.synced.job_marks = (jobs.current, jobs.previous, jobs.chld);
 }
 
+/// Keep the status `status` of `vp`'s background job `vpid` that left the
+/// table, shown as `pid` ([`JobTable::bgp`], bash `bgp_add`); the root's is
+/// written to the store at once ([`Key::BgPid`], `STATUS:PID:SEQ`), one
+/// record each.
+pub fn save_status(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	vpid: Vpid,
+	pid: u32,
+	status: i32,
+) {
+	let (saved, gone) = vp.jobs.bgp_add(vpid, pid, status);
+	if vp.image.is_none() {
+		if let Some(gone) = gone {
+			root.write(store, Change::Del(Key::BgPid(gone.vpid)));
+		}
+		let rec =
+			Record::Misc(BString::from(format!("{}:{}:{}", saved.status, saved.pid, saved.seq)));
+		root.write(store, Change::Put(Key::BgPid(saved.vpid), rec));
+	}
+}
+
+/// Forget the status `vp` kept for child `vpid` (bash `bgp_delete`).
+pub fn forget_status(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc, vpid: Vpid) {
+	if vp.jobs.bgp_delete(vpid).is_some() && vp.image.is_none() {
+		root.write(store, Change::Del(Key::BgPid(vpid)));
+	}
+}
+
+/// Forget every status `vp` kept (bash `bgp_clear`).
+pub fn clear_statuses(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
+	let gone = vp.jobs.bgp_clear();
+	if vp.image.is_none() {
+		for saved in gone {
+			root.write(store, Change::Del(Key::BgPid(saved.vpid)));
+		}
+	}
+}
+
 /// Write the root vproc's in-place fields that changed since the last call
 /// (`$?`, `PIPESTATUS`, `$!`, the job table, `getopts` progress, `ulimit`
 /// values). Called at the end of every `step` (the one returning a
 /// `Step::Call` included), by `externalize` and by `restore`: the store
-/// contract's granularity for these fields.
-pub fn sync_root(root: &mut Root, store: &mut dyn StateStore, vp: &Vproc) {
-	debug_assert!(vp.overlay.is_none(), "only the root vproc's fields are in the store");
+/// contract's granularity for these fields. `vp` is mutable for its job
+/// table's record of what changed ([`JobList::take_changed`]).
+pub fn sync_root(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
+	debug_assert!(vp.image.is_none(), "only the root vproc's fields are in the store");
 	if vp.status != root.synced.status {
 		root.synced.status = vp.status;
 		root.set_misc(store, MiscKey::Status, decimal(vp.status));
@@ -3114,22 +3518,22 @@ pub fn sync_root(root: &mut Root, store: &mut dyn StateStore, vp: &Vproc) {
 		});
 		root.set_record(store, KeyBuf::Misc(MiscKey::LastBg), rec);
 	}
-	// Jobs are compared with their records: only an empty table that was
-	// written empty is skipped without a read.
+	// The jobs that changed are compared with their records: a table
+	// without a change since the last sync costs nothing.
 	let marks = (vp.jobs.current, vp.jobs.previous, vp.jobs.chld);
 	if !vp.jobs.list.is_empty() || !root.synced.job_ids.is_empty() || marks != root.synced.job_marks
 	{
-		write_jobs(root, store, &vp.jobs);
+		write_jobs(root, store, &mut vp.jobs);
 	}
-	if vp.getopts != root.synced.getopts {
-		root.synced.getopts.clone_from(&vp.getopts);
-		let rec = (vp.getopts != GetoptsState::default())
-			.then(|| Record::Words(encode_getopts(&vp.getopts)));
+	if *vp.getopts() != root.synced.getopts {
+		root.synced.getopts.clone_from(vp.getopts());
+		let rec =
+			(*vp.getopts() != GetoptsState::NONE).then(|| Record::Words(encode_getopts(vp.getopts())));
 		root.set_record(store, KeyBuf::Misc(MiscKey::Getopts), rec);
 	}
-	if vp.rlimits != root.synced.rlimits {
-		root.synced.rlimits.clone_from(&vp.rlimits);
-		let rec = (!vp.rlimits.is_empty()).then(|| Record::Words(encode_rlimits(&vp.rlimits)));
+	if vp.rlimits() != root.synced.rlimits.as_slice() {
+		root.synced.rlimits = vp.rlimits().to_vec();
+		let rec = (!vp.rlimits().is_empty()).then(|| Record::Words(encode_rlimits(vp.rlimits())));
 		root.set_record(store, KeyBuf::Misc(MiscKey::Rlimits), rec);
 	}
 }
@@ -3180,26 +3584,56 @@ pub fn load_root(
 			list.push(job.clone());
 		}
 	})?;
+	// Each facts record finds its job by an index, not a scan of the jobs:
+	// a store can hold thousands of kept foreground jobs, each with facts.
+	let at: std::collections::HashMap<JobId, usize> =
+		list.iter().enumerate().map(|(i, j)| (j.id, i)).collect();
+	store.scan(Table::JobFacts, &mut |key, rec| {
+		if let (Key::JobFacts(id), Record::JobFacts(facts)) = (key, rec)
+			&& let Some(job) = at.get(&id).and_then(|&i| list.get_mut(i))
+		{
+			job.set_facts(facts);
+		}
+	})?;
 	list.sort_by_key(|j| j.number);
+	let mut bgp = Vec::new();
+	store.scan(Table::BgPid, &mut |key, rec| {
+		if let (Key::BgPid(vpid), Record::Misc(text)) = (key, rec) {
+			let mut parts = text.splitn(3, |&c| c == b':');
+			if let (Some(status), Some(pid), Some(seq)) = (
+				parts.next().and_then(parse),
+				parts.next().and_then(parse),
+				parts.next().and_then(parse),
+			) {
+				bgp.push(SavedStatus { vpid, pid, status, seq });
+			}
+		}
+	})?;
+	bgp.sort_by_key(|s| s.seq);
+	let bgp = (!bgp.is_empty()).then(|| Box::new(bgp.into_iter().collect()));
 	vp.jobs = JobTable {
-		list,
+		list: JobList::synced(list),
 		current: misc(store, MiscKey::JobCurrent)?.and_then(|s| parse(&s)),
 		previous: misc(store, MiscKey::JobPrevious)?.and_then(|s| parse(&s)),
 		chld: misc(store, MiscKey::ChldOwed)?
 			.and_then(|s| parse(&s))
 			.unwrap_or(0),
 		subshell: false,
+		comsub: super::proc::Comsub::No,
+		freeze: super::proc::Freeze::No,
+		stage_words: false,
+		bgp,
 	};
-	vp.getopts = decode_getopts(&words(store, MiscKey::Getopts)?);
-	vp.rlimits = decode_rlimits(&words(store, MiscKey::Rlimits)?);
+	vp.set_getopts(decode_getopts(&words(store, MiscKey::Getopts)?));
+	vp.set_rlimits(decode_rlimits(&words(store, MiscKey::Rlimits)?));
 	root.synced = Synced {
 		status:     vp.status,
 		pipestatus: vp.pipestatus.clone(),
 		last_bg:    vp.last_bg,
 		job_ids:    vp.jobs.list.iter().map(|j| j.id).collect(),
 		job_marks:  (vp.jobs.current, vp.jobs.previous, vp.jobs.chld),
-		getopts:    vp.getopts.clone(),
-		rlimits:    vp.rlimits.clone(),
+		getopts:    vp.getopts().clone(),
+		rlimits:    vp.rlimits().to_vec(),
 	};
 	Ok(())
 }
@@ -3255,15 +3689,17 @@ mod tests {
 	}
 
 	#[test]
-	fn random_state_round_trips_through_its_text() {
+	fn random_state_round_trips_through_its_record() {
 		let mut r = Random::default();
 		r.seed(42);
 		r.next();
-		let mut back = Random::decode(&r.encode()).unwrap();
-		assert_eq!(back, r);
+		let (mut back, plain) = parse_random_record(&random_record(r, false)).unwrap();
+		assert_eq!((back, plain), (r, false));
 		assert_eq!(back.next(), 26794, "continues the sequence");
-		assert_eq!(Random::decode(b"7"), None);
-		assert_eq!(Random::decode(b"x:1"), None);
+		assert_eq!(parse_random_record(&random_record(r, true)), Some((r, true)));
+		assert_eq!(parse_random_record(b"7"), None);
+		assert_eq!(parse_random_record(b"x:1"), None);
+		assert_eq!(parse_random_record(b"1:2:other"), None);
 	}
 
 	// Golden: 2100 keys `k1`…`k2100` grow bash's table (1024 → 4096 buckets).
@@ -3282,15 +3718,18 @@ mod tests {
 		(store, root, vp)
 	}
 
-	fn subshell(parent: &Vproc) -> Vproc {
-		Vproc::new(
+	fn subshell(root: &Root, store: &mut crate::bash::MemStore, parent: &Vproc) -> Vproc {
+		let (image, locale_gen) = fork_image(root, store, parent).unwrap();
+		let mut sub = Vproc::new(
 			Vpid(parent.vpid.0 + 1),
 			Some(parent.vpid),
 			FdTable::default(),
 			BString::from("/"),
-			Some(Overlay::default()),
+			Some(image),
 			true,
-		)
+		);
+		sub.locale_gen = locale_gen;
+		sub
 	}
 
 	fn func_scope_named(name: &str) -> Scope {
@@ -3333,8 +3772,8 @@ mod tests {
 		let on = option(&mut root, &mut store, &vp, OptId::Braceexpand).unwrap();
 		assert!(on, "removed: the default");
 		check(&mut root, &mut store, &vp);
-		// A subshell's overlay shadows the root bit both ways.
-		let mut sub = subshell(&vp);
+		// A subshell's own options shadow the root bit both ways.
+		let mut sub = subshell(&root, &mut store, &vp);
 		store_record(
 			&mut root,
 			&mut store,
@@ -3391,9 +3830,10 @@ mod tests {
 		let defaults = VarValue::Str("braceexpand:hashall:interactive-comments".into());
 		assert_eq!(value(&root, &mut store, &vp), Some(defaults.clone()));
 		// Nothing changed: no write (a `$( )` with `errexit` off).
-		let mut sub = subshell(&vp);
+		let mut sub = subshell(&root, &mut store, &vp);
 		sync_option_vars(&mut root, &mut store, &mut sub).unwrap();
-		assert!(sub.overlay.as_ref().unwrap().vars.is_empty());
+		let base = store.snapshot().unwrap();
+		assert_eq!(sub.image.as_ref().unwrap().diff(&base), Default::default());
 		// A change is written where the vproc writes.
 		store_record(
 			&mut root,
@@ -3419,7 +3859,7 @@ mod tests {
 	}
 
 	#[test]
-	fn lookup_sees_scopes_overlay_root_and_namerefs() {
+	fn lookup_sees_scopes_image_root_and_namerefs() {
 		let (mut store, mut root, mut vp) = shell();
 		store
 			.put_out_of_band(Key::Var(BStr::new("a")), Record::Var(Var::scalar("root", Attrs::NONE)))
@@ -3467,7 +3907,7 @@ mod tests {
 			Level::Local,
 		);
 		assert_eq!(get(&root, &mut store, &vp, "q"), Some(b"local".to_vec()));
-		unset_var(&mut root, &mut store, &mut vp, b"a", false);
+		unset_var(&mut root, &mut store, &mut vp, b"a", UnsetKeeps::OwnLocals);
 		assert_eq!(get(&root, &mut store, &vp, "a"), None);
 		assert!(
 			lookup_declared(&root, &mut store, &vp, b"a")
@@ -3482,7 +3922,7 @@ mod tests {
 		);
 		assert_eq!(get(&root, &mut store, &vp, "a"), Some(b"root".to_vec()));
 		// A subshell's own value, then the root's again for the parent.
-		let mut sub = subshell(&vp);
+		let mut sub = subshell(&root, &mut store, &vp);
 		store_var(
 			&mut root,
 			&mut store,
@@ -3537,7 +3977,7 @@ mod tests {
 		assert!(edit_var(&mut root, &mut store, &mut vp, b"LC_CTYPE", Level::Dynamic, edit).unwrap());
 		let t3 = locale_token(&root, &mut store, &vp, names).unwrap();
 		assert_ne!(t3, t2);
-		unset_var(&mut root, &mut store, &mut vp, b"LANG", false);
+		unset_var(&mut root, &mut store, &mut vp, b"LANG", UnsetKeeps::OwnLocals);
 		let t4 = locale_token(&root, &mut store, &vp, names).unwrap();
 		assert_ne!(t4, t3);
 		// Bound in a scope (temporary environment, `local`) or a subshell:
@@ -3559,7 +3999,7 @@ mod tests {
 		assert_eq!(locale_token(&root, &mut store, &vp, names), None);
 		drop_scope(&mut root, &mut store, &mut vp);
 		assert_eq!(locale_token(&root, &mut store, &vp, names), Some(t4));
-		let mut sub = subshell(&vp);
+		let mut sub = subshell(&root, &mut store, &vp);
 		assert_eq!(locale_token(&root, &mut store, &sub, names), Some(t4));
 		store_var(
 			&mut root,
@@ -3648,7 +4088,7 @@ mod tests {
 			KeyBuf::Func("hidden".into()),
 			Some(func("h", Attrs::NONE)),
 		);
-		let mut sub = subshell(&vp);
+		let mut sub = subshell(&root, &mut store, &vp);
 		store_var(&mut root, &mut store, &mut sub, b"gone", None, Level::Global);
 		store_var(
 			&mut root,
@@ -3754,7 +4194,7 @@ mod tests {
 	}
 
 	/// The store's fine-grained changes of a root variable leave it exactly
-	/// as the in-memory edit of a scope's or an overlay's does.
+	/// as the in-memory edit of a scope's or an image's does.
 	#[test]
 	fn edit_var_in_the_store_matches_the_edit_in_memory() {
 		let s = |v: &str| BString::from(v);
@@ -3827,7 +4267,7 @@ mod tests {
 	#[test]
 	fn root_scopes_and_subshell_scopes_behave_alike() {
 		let (mut store, mut root, mut vp) = shell();
-		let mut sub = subshell(&vp);
+		let mut sub = subshell(&root, &mut store, &vp);
 		let both = |root: &mut Root,
 		            store: &mut crate::bash::MemStore,
 		            vp: &mut Vproc,
@@ -3887,6 +4327,122 @@ mod tests {
 		assert!(sub.scopes.is_empty());
 		assert_eq!(store.record(Key::Scope(0)), None);
 		assert_eq!(positional(&root, &mut store, &vp).unwrap(), Vec::<BString>::new());
+	}
+
+	/// `unset` removes a prefix assignment's temporary (a builtin's, and
+	/// both copies of a function call's) and a calling function's local;
+	/// it keeps the running function's local, any function's under
+	/// `localvar_unset`, a trap's `BASH_TRAPSIG`, and in zsh every binding;
+	/// in the store's scopes and in a subshell's alike.
+	#[test]
+	fn unset_removes_temporaries_and_keeps_locals() {
+		use UnsetKeeps::{AllLocals, AllScoped, OwnLocals};
+		/// What the name reads after the `unset`.
+		#[derive(Clone, Debug, PartialEq)]
+		enum After {
+			/// The value of the binding that shows through.
+			Shows(&'static str),
+			/// Declared but unset: it still hides the global.
+			Hidden,
+		}
+		use After::{Hidden, Shows};
+		let bound = |func: Option<&str>, value: &str, attrs: Attrs| {
+			let mut vars = VarMap::default();
+			vars.insert(BString::from("x"), Some(Var::scalar(value, attrs)));
+			Scope { vars: vars.into(), func: func.map(BString::from), ..Scope::default() }
+		};
+		let temp = || bound(None, "3", Attrs::EXPORT);
+		let call = || bound(Some("f"), "3", Attrs::EXPORT.with(Attrs::TEMP));
+		let caller = || bound(Some("f"), "2", Attrs::NONE);
+		let callee = || func_scope_named("g");
+		let cases = [
+			("a builtin's temporary", vec![temp()], OwnLocals, Shows("1")),
+			("a builtin's temporary, localvar_unset", vec![temp()], AllLocals, Shows("1")),
+			("a builtin's temporary in zsh", vec![temp()], AllScoped, Hidden),
+			("a call's temporary", vec![temp(), call()], OwnLocals, Shows("1")),
+			("a call's temporary, localvar_unset", vec![temp(), call()], AllLocals, Shows("1")),
+			(
+				"a call's temporary from a callee",
+				vec![temp(), call(), callee()],
+				OwnLocals,
+				Shows("1"),
+			),
+			("a call's temporary in zsh", vec![temp(), call()], AllScoped, Hidden),
+			(
+				"a temporary made local",
+				vec![temp(), bound(Some("f"), "3", Attrs::EXPORT)],
+				OwnLocals,
+				Hidden,
+			),
+			("the function's local", vec![caller()], OwnLocals, Hidden),
+			("a caller's local", vec![caller(), callee()], OwnLocals, Shows("1")),
+			("a caller's local, localvar_unset", vec![caller(), callee()], AllLocals, Hidden),
+			("a temporary over a local", vec![caller(), temp()], OwnLocals, Shows("2")),
+		];
+		let read = |root: &Root, store: &mut crate::bash::MemStore, vp: &Vproc, name: &[u8]| {
+			let value = lookup(root, store, vp, name)
+				.unwrap()
+				.and_then(Var::as_scalar)
+				.map(<[u8]>::to_vec);
+			match value.as_deref() {
+				Some(b"1") => Some(Shows("1")),
+				Some(b"2") => Some(Shows("2")),
+				Some(b"3") => Some(Shows("3")),
+				Some(other) => panic!("{} is {:?}", BStr::new(name), BStr::new(other)),
+				None if lookup_declared(root, store, vp, name).unwrap().is_some() => Some(Hidden),
+				None => None,
+			}
+		};
+		let (mut store, mut root, mut vp) = shell();
+		let mut sub = subshell(&root, &mut store, &vp);
+		for v in [&mut vp, &mut sub] {
+			store_var(
+				&mut root,
+				&mut store,
+				v,
+				b"x",
+				Some(Var::scalar("1", Attrs::NONE)),
+				Level::Global,
+			);
+			for (what, scopes, keeps, after) in cases.clone() {
+				let n = scopes.len();
+				for s in scopes {
+					push_scope(&mut root, &mut store, v, s);
+				}
+				unset_var(&mut root, &mut store, v, b"x", keeps);
+				assert_eq!(read(&root, &mut store, v, b"x"), Some(after), "{what}");
+				for _ in 0..n {
+					assert!(drop_scope(&mut root, &mut store, v));
+				}
+				assert_eq!(read(&root, &mut store, v, b"x"), Some(Shows("1")), "{what}: the global");
+			}
+			// A second `unset` removes the global the first one revealed.
+			push_scope(&mut root, &mut store, v, temp());
+			push_scope(&mut root, &mut store, v, call());
+			unset_var(&mut root, &mut store, v, b"x", OwnLocals);
+			unset_var(&mut root, &mut store, v, b"x", OwnLocals);
+			assert_eq!(read(&root, &mut store, v, b"x"), None, "unset twice");
+			assert!(drop_scope(&mut root, &mut store, v) && drop_scope(&mut root, &mut store, v));
+			assert_eq!(read(&root, &mut store, v, b"x"), None, "unset twice: no global");
+			// A trap's `BASH_TRAPSIG` hides the value from before the trap.
+			let seven = Some(Var::scalar("7", Attrs::NONE));
+			store_var(&mut root, &mut store, v, b"BASH_TRAPSIG", seven, Level::Global);
+			let mut vars = VarMap::default();
+			vars.insert(BString::from("BASH_TRAPSIG"), Some(Var::scalar("10", Attrs::NONE)));
+			push_scope(&mut root, &mut store, v, Scope { vars: vars.into(), ..Scope::default() });
+			unset_var(&mut root, &mut store, v, b"BASH_TRAPSIG", OwnLocals);
+			assert_eq!(lookup(&root, &mut store, v, b"BASH_TRAPSIG").unwrap(), None, "the trap's");
+			assert!(
+				lookup_declared(&root, &mut store, v, b"BASH_TRAPSIG")
+					.unwrap()
+					.is_some()
+			);
+			assert!(drop_scope(&mut root, &mut store, v));
+			let before = lookup(&root, &mut store, v, b"BASH_TRAPSIG")
+				.unwrap()
+				.and_then(Var::as_scalar);
+			assert_eq!(before, Some(&b"7"[..]), "after the trap");
+		}
 	}
 
 	/// The root's scope masks and nameref flag answer as the store does:
@@ -3957,7 +4513,7 @@ mod tests {
 	#[test]
 	fn sync_root_writes_what_changed_and_load_root_reads_it_back() {
 		let (mut store, mut root, mut vp) = shell();
-		sync_root(&mut root, &mut store, &vp);
+		sync_root(&mut root, &mut store, &mut vp);
 		assert!(store.is_empty(), "nothing changed since the defaults");
 		vp.status = 3;
 		vp.pipestatus = vec![0, 3];
@@ -3967,9 +4523,9 @@ mod tests {
 			.add(JobId(4), Vpid(1 << 30), "sleep 1 &".into(), false, "/".into());
 		vp.jobs.get_mut(1).unwrap().os_pid = Some(4242);
 		vp.jobs.chld = 2;
-		vp.getopts = GetoptsState { optind: Some("2".into()), next: Some((1, 2)), at: None };
-		vp.rlimits = vec![(Rlimit::Nofile, Some(64), None)];
-		sync_root(&mut root, &mut store, &vp);
+		vp.set_getopts(GetoptsState { optind: Some("2".into()), next: Some((1, 2)), at: None });
+		vp.set_rlimits(vec![(Rlimit::Nofile, Some(64), None)]);
+		sync_root(&mut root, &mut store, &mut vp);
 		let misc = |store: &crate::bash::MemStore, key| store.record(Key::Misc(key)).cloned();
 		assert_eq!(misc(&store, MiscKey::Status), Some(Record::Misc("3".into())));
 		// `$!` keeps the OS pid its job is known by.
@@ -3983,7 +4539,7 @@ mod tests {
 		assert!(matches!(store.record(Key::Job(JobId(4))), Some(Record::Job(j)) if j.number == 1));
 		// A job's state change rewrites that job only; a removed job goes.
 		vp.jobs.get_mut(1).unwrap().state = JobState::Stopped(Signal::Tstp);
-		sync_root(&mut root, &mut store, &vp);
+		sync_root(&mut root, &mut store, &mut vp);
 		let stopped = |store: &crate::bash::MemStore| {
 			matches!(
 				store.record(Key::Job(JobId(4))),
@@ -3999,21 +4555,52 @@ mod tests {
 		assert_eq!(fresh.pipestatus, vp.pipestatus);
 		assert_eq!(fresh.last_bg, vp.last_bg);
 		assert_eq!(fresh.jobs, vp.jobs);
-		assert_eq!(fresh.getopts, vp.getopts);
-		assert_eq!(fresh.rlimits, vp.rlimits);
+		assert_eq!(fresh.getopts(), vp.getopts());
+		assert_eq!(fresh.rlimits(), vp.rlimits());
 		// Loaded fields count as written: no rewrite.
 		let before = store.clone();
-		sync_root(&mut root2, &mut store, &fresh);
+		sync_root(&mut root2, &mut store, &mut fresh);
 		assert_eq!(store, before);
 		vp.jobs.remove(1);
 		vp.jobs.chld = 0;
-		vp.getopts = GetoptsState::default();
-		vp.rlimits.clear();
-		sync_root(&mut root, &mut store, &vp);
+		vp.set_getopts(GetoptsState::NONE);
+		vp.set_rlimits(Vec::new());
+		sync_root(&mut root, &mut store, &mut vp);
 		assert_eq!(store.record(Key::Job(JobId(4))), None);
 		assert_eq!(misc(&store, MiscKey::JobCurrent), None);
 		assert_eq!(misc(&store, MiscKey::ChldOwed), None);
 		assert_eq!(misc(&store, MiscKey::Getopts), None);
 		assert_eq!(misc(&store, MiscKey::Rlimits), None);
+	}
+
+	// Failure mode: the root's kept statuses ([`JobTable::bgp`]) were not in
+	// the store, so a shell loaded from it lost them (`wait PID`: not a
+	// child), or kept them out of their order, so the wrong one went first.
+	#[test]
+	fn kept_statuses_load_back_in_their_order_and_go_from_the_store() {
+		let (mut store, mut root, mut vp) = shell();
+		save_status(&mut root, &mut store, &mut vp, Vpid(9), 4242, 5);
+		save_status(&mut root, &mut store, &mut vp, Vpid(7), 4243, 3);
+		// Kept again: the latest.
+		save_status(&mut root, &mut store, &mut vp, Vpid(9), 4242, 6);
+		let mut fresh =
+			Vproc::new(Vpid(1), None, FdTable::default(), BString::from("/"), None, false);
+		let mut root2 = Root::load(&mut store).unwrap();
+		load_root(&mut root2, &mut store, &mut fresh).unwrap();
+		assert_eq!(fresh.jobs.bgp, vp.jobs.bgp);
+		let order: Vec<Vpid> = fresh
+			.jobs
+			.bgp
+			.iter()
+			.flat_map(|l| l.iter())
+			.map(|s| s.vpid)
+			.collect();
+		assert_eq!(order, [Vpid(7), Vpid(9)]);
+		assert_eq!(fresh.vpid_of(4242), Vpid(9), "its pid names it");
+		forget_status(&mut root, &mut store, &mut vp, Vpid(7));
+		assert_eq!(store.record(Key::BgPid(Vpid(7))), None);
+		clear_statuses(&mut root, &mut store, &mut vp);
+		assert_eq!(store.record(Key::BgPid(Vpid(9))), None);
+		assert_eq!(vp.jobs.bgp, None);
 	}
 }

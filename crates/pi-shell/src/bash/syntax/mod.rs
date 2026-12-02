@@ -58,13 +58,12 @@ use alloc::vec::Vec;
 
 #[cfg(test)]
 pub(crate) use crate::bash::syntax::parser::MAX_NESTING;
-pub(crate) use crate::bash::syntax::util::ansi_decode_all;
 pub use crate::bash::syntax::{
 	ast::*,
 	features::{AliasLookup, Features, NO_ALIASES, NoAliases},
 	json::to_json,
 	parser::{ParseError, ParseErrorKind, Parser, Resume, TextMode, parse_text},
-	print::{PrintStyle, command_string, print, print_function_as, print_list},
+	print::{PrintStyle, command_string, print, print_function_as, print_list, word_text},
 	span::{NodeId, Pos, Span},
 	tree::{
 		AndOr, ArithText, ArrayElem, Assign, AssignValue, Command, CommandKind, Cond, CondExpr,
@@ -72,6 +71,7 @@ pub use crate::bash::syntax::{
 		RedirTarget, Seq, Simple, Subscript, Tree, Word, WordPart,
 	},
 };
+pub(crate) use crate::bash::syntax::{print::dq_part_text, util::ansi_decode_all};
 
 /// Parse a whole source without aliases (tools, visualizers, tests).
 ///

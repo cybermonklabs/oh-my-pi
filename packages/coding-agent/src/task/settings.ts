@@ -93,6 +93,19 @@ export const cfgWorktreeClone = register({
 	},
 });
 
+export const cfgWorktreeLockReason = register({
+	id: "worktree.lockReason",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "tasks",
+		group: "Isolation",
+		label: "Lock Worktrees Added in Bash",
+		description:
+			"Lock each worktree a `git worktree add` in bash creates through the clone rewrite, with this reason, as `git worktree add --lock --reason` does, so `git worktree prune` keeps its registration while the tree is out of reach. A command's own `--lock` keeps its own reason. Unset leaves them unlocked",
+	},
+});
+
 export const cfgWorktreeCleanSource = register({
 	id: "worktree.cleanSource",
 	protocolDefault: ["rpc", "acp"],
@@ -401,6 +414,19 @@ export const cfgTaskPerCallModelAllow = register({
 	},
 });
 
+export const cfgTaskNamedModelFallback = register({
+	id: "task.namedModelFallback",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Fallback for Named Subagent Models",
+		description:
+			"On: a subagent whose model a selector names (agent definition `model`, task.agentModelOverrides, an SDK modelOverride) walks retry.fallbackChains like any session, model-keyed and wildcard chains included, and falls back to the parent's model if credentials are missing at spawn. Off: it runs only on the models that selector lists, in order, never moves to a context promotion or prewalk target, and fails when none has working credentials or all of them fail. A role alias (@task, @smol) keeps its role's chain either way, and a subagent that inherits the parent's model is not affected.",
+	},
+});
+
 export const cfgTaskMaxConcurrency = register({
 	id: "task.maxConcurrency",
 	protocolDefault: ["rpc", "acp"],
@@ -519,7 +545,7 @@ export const cfgTaskCompletionProbe = register({
 		group: "Subagents",
 		label: "Subagent Completion Probe",
 		description:
-			"Ask a working subagent, through a cached side request like /btw, to estimate how complete its task is: after 2, 5, 10 and 30 more minutes, then hourly. The estimate shows next to the subagent in wait and task views. Only subagents spawned by the main agent of an interactive session are asked; print, RPC, ACP and SDK runs never probe.",
+			"Ask a working subagent, through a cached side request like /btw, to estimate how complete its task is: after 2, 5, 10 and 30 more minutes, then hourly. A probe goes out only while the subagent's prompt cache can answer it: at least 95% of the probe's prompt is in the cache, the request shape (tools, thinking level) is unchanged, and the entry has more than 30 seconds of its lifetime left; never when no lifetime is known (a model with no `promptCache` whose provider names none). The estimate shows next to the subagent in wait and task views. Only subagents spawned by the main agent of an interactive session are asked; print, RPC, ACP and SDK runs never probe.",
 	},
 });
 

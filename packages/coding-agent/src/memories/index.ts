@@ -1,21 +1,30 @@
 import type { Database } from "bun:sqlite";
-import type * as fsNode from "node:fs";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { type ApiKey, completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	getAgentDbPath,
 	getMemoriesDir,
 	isEnoent,
+	isRecord,
 	logger,
 	parseJsonlLenient,
-	peekFile,
 	prompt,
+	readFileRange,
+	stringifyDeepJson,
 } from "@oh-my-pi/pi-utils";
+import {
+	applyEntryPatches,
+	type EntryPatchRecord,
+	entryPatchMarkerAt,
+	entryPatchRecordsIn,
+	isEntryPatchRecord,
+} from "@oh-my-pi/pi-utils/entry-patches";
 
-import type { ModelRegistry } from "../config/model-registry";
+import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
@@ -26,6 +35,15 @@ import readPathTemplate from "../prompts/memories/read-path.md" with { type: "te
 import stageOneInputTemplate from "../prompts/memories/stage_one_input.md" with { type: "text" };
 import stageOneSystemTemplate from "../prompts/memories/stage_one_system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { transcriptByteChunks } from "../session/session-loader";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	retryRacedRead,
+	SessionReadConflictError,
+	type SessionStorage,
+	type SessionStorageStat,
+} from "../session/session-storage";
 import {
 	claimStage1Jobs,
 	clearMemoryData as clearMemoryDataInDb,
@@ -176,10 +194,10 @@ function memoryConversationStarted(session: MemoryInstructionSession): boolean {
 	return (session.agent?.state.messages.length ?? 0) > 0;
 }
 
+/** A session's consolidated memory, read once per session file ({@link buildMemoryToolDeveloperInstructions}). */
 interface CachedMemoryToolDeveloperInstructions {
 	sessionFile: string | undefined;
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined;
-	value: string | undefined;
 }
 
 const memoryToolDeveloperInstructionsBySession = new WeakMap<
@@ -196,8 +214,7 @@ async function readMemoryToolDeveloperInstructionsSnapshot(
 	memoryRoot: string,
 	settings: Settings,
 ): Promise<MemoryToolDeveloperInstructionsSnapshot | undefined> {
-	const cfg = loadMemoryConfig(settings);
-	if (!cfg.enabled) return undefined;
+	if (cfgMemoryBackend.get(settings) !== "local") return undefined;
 
 	let summary = "";
 	try {
@@ -215,20 +232,18 @@ function renderMemoryToolDeveloperInstructionsSnapshot(
 	settings: Settings,
 ): string | undefined {
 	if (!snapshot) return undefined;
-	const cfg = loadMemoryConfig(settings);
-	if (!cfg.enabled) return undefined;
+	if (cfgMemoryBackend.get(settings) !== "local") return undefined;
 	if (!snapshot.summary && !snapshot.learned) return undefined;
 
-	const summaryOut = snapshot.summary
-		? truncateByApproxTokens(snapshot.summary, cfg.summaryInjectionTokenLimit).trim()
-		: "";
+	const limit = cfgMemoriesSummaryInjectionTokenLimit.get(settings);
+	const summaryOut = snapshot.summary ? truncateByApproxTokens(snapshot.summary, limit).trim() : "";
 	// Lessons share ONE injection budget with the summary so the combined block
 	// stays within `summaryInjectionTokenLimit` (~4 chars/token, matching
 	// truncateByApproxTokens). With no summary, lessons get the whole budget.
 	// Clamp to 0: truncateByApproxTokens appends a marker, so a truncated summary
 	// can exceed `limit * 4` chars and drive the remainder negative — when the
 	// summary already fills the budget, lessons are simply dropped.
-	const learnedBudget = Math.max(0, cfg.summaryInjectionTokenLimit - Math.ceil(summaryOut.length / 4));
+	const learnedBudget = Math.max(0, limit - Math.ceil(summaryOut.length / 4));
 	const learnedOut =
 		snapshot.learned && learnedBudget > 0 ? truncateByApproxTokens(snapshot.learned, learnedBudget).trim() : "";
 	if (!summaryOut && !learnedOut) return undefined;
@@ -237,17 +252,6 @@ function renderMemoryToolDeveloperInstructionsSnapshot(
 		memory_summary: summaryOut,
 		learned: learnedOut,
 	});
-}
-
-function cacheMemoryToolDeveloperInstructions(
-	session: MemoryInstructionSession,
-	sessionFile: string | undefined,
-	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined,
-	settings: Settings,
-): string | undefined {
-	const value = renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
-	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot, value });
-	return value;
 }
 
 /**
@@ -285,7 +289,7 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
 	const learned = cachedLearned ?? baseline?.learned ?? "";
 	const snapshot = current ? { summary: current.summary, learned } : undefined;
-	cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
+	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot });
 }
 
 /**
@@ -294,6 +298,11 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
  * `cwd` is the session's project directory, the same scope consolidation and
  * `learn` write to; never `settings.getCwd()`, which an embedding host may pin
  * to one directory for sessions spanning several projects.
+ *
+ * A session reads its consolidated memory once per session file, so the prompt
+ * keeps its bytes; each build renders it under the live
+ * `memories.summaryInjectionTokenLimit`, whose change a bound prompt holds as it
+ * holds any setting its build reads.
  */
 export async function buildMemoryToolDeveloperInstructions(
 	agentDir: string,
@@ -310,10 +319,13 @@ export async function buildMemoryToolDeveloperInstructions(
 
 	const sessionFile = getMemoryInstructionSessionFile(session);
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
-	if (cached && cached.sessionFile === sessionFile) return cached.value;
+	if (cached && cached.sessionFile === sessionFile) {
+		return renderMemoryToolDeveloperInstructionsSnapshot(cached.snapshot, settings);
+	}
 
 	const snapshot = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
-	return cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
+	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot });
+	return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
 }
 
 /**
@@ -394,7 +406,7 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 			logger.debug("Phase1 skipped: no model available");
 			return;
 		}
-		const phase1ApiKey = await modelRegistry.getApiKey(phase1Model, session.sessionId);
+		const phase1ApiKey = await probeModelApiKey(modelRegistry, phase1Model, session.sessionId);
 		if (!phase1ApiKey) {
 			logger.debug("Phase1 skipped: no API key for phase1 model", {
 				provider: phase1Model.provider,
@@ -435,7 +447,9 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 				sessionId: session.sessionId,
 				modelMaxTokens: computeModelTokenBudget(phase1Model, config),
 				config,
+				storage: session.sessionManager.getStorage(),
 				metadata: session.agent?.metadataForProvider(phase1Model.provider),
+				signal: options.signal,
 			});
 			if (!isMemoryStartupActive(options)) return;
 
@@ -558,7 +572,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 			});
 			return;
 		}
-		const phase2ApiKey = await modelRegistry.getApiKey(phase2Model, session.sessionId);
+		const phase2ApiKey = await probeModelApiKey(modelRegistry, phase2Model, session.sessionId);
 		if (!phase2ApiKey) {
 			markPhase2FailureWithFallback(db, {
 				claim,
@@ -597,6 +611,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 				apiKey: modelRegistry.resolver(phase2Model, session.sessionId),
 				sessionId: session.sessionId,
 				metadata: session.agent?.metadataForProvider(phase2Model.provider),
+				signal: options.signal,
 			});
 			if (!isMemoryStartupActive(options)) return;
 			await applyConsolidation(memoryRoot, consolidated);
@@ -669,22 +684,28 @@ function markPhase2FailureWithFallback(
 	}
 }
 
-/** @internal Exported for unit-testing. */
+/**
+ * Past sessions in the current session's directory. They are read through the
+ * current session's storage, where its sibling sessions live and which keeps
+ * them as rows rather than files under `session.storage: sql`; stage 1 later
+ * reads each claimed `rolloutPath` through the same storage.
+ *
+ * @internal Exported for unit-testing.
+ */
 export async function collectThreads(session: AgentSession, currentThreadId?: string): Promise<MemoryThread[]> {
 	const sessionDir = session.sessionManager.getSessionDir();
-	const files = await fs.readdir(sessionDir);
+	const storage = session.sessionManager.getStorage();
+	await storage.refresh?.();
 	const threads: MemoryThread[] = [];
-	for (const name of files) {
-		if (!name.endsWith(".jsonl")) continue;
-		const fullPath = path.join(sessionDir, name);
-		let stat: fsNode.Stats;
+	for (const fullPath of storage.listFilesSync(sessionDir, "*.jsonl")) {
+		let stat: SessionStorageStat;
 		try {
-			stat = await fs.stat(fullPath);
+			stat = storage.statSync(fullPath);
 		} catch {
 			continue;
 		}
 		let cwd = "";
-		let id = name.slice(0, -6);
+		let id = path.basename(fullPath, ".jsonl");
 		try {
 			// Bounded head read: session files can grow to hundreds of MBs, but the
 			// session header line always lives at line 1 (or line 2 after a title
@@ -694,14 +715,14 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 			const HEAD_CAP = 64 * 1024;
 			let isLarge = stat.size > HEAD_CAP;
 			let fileText = isLarge
-				? await peekFile(fullPath, HEAD_CAP, bytes => new TextDecoder().decode(bytes))
-				: await Bun.file(fullPath).text();
+				? (await storage.readTextSlices(fullPath, HEAD_CAP, 0))[0]
+				: await storage.readText(fullPath);
 			let lines = fileText.split(/\r?\n/);
 			let sawTitleSlot = false;
 			for (let i = 0; i < lines.length; i++) {
 				// If the slice was cut before this line terminated, fall back to full read
 				if (isLarge && i === lines.length - 1) {
-					fileText = await Bun.file(fullPath).text();
+					fileText = await storage.readText(fullPath);
 					lines = fileText.split(/\r?\n/);
 					isLarge = false;
 				}
@@ -749,13 +770,20 @@ function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {
 	return false;
 }
 
-function extractPersistableMessages(payload: string): AgentMessage[] {
+/**
+ * The persistable messages of `payload`, complete lines of a rollout, each
+ * carrying the fields `records` (the rollout's `entry_patch` records, in file
+ * order) set on it, as a rollout written with those fields inline holds them.
+ */
+function extractPersistableMessages(payload: string, records: readonly EntryPatchRecord[]): AgentMessage[] {
 	const rows = parseJsonlLenient(payload);
 	if (!Array.isArray(rows)) return [];
+	const entries: Record<string, unknown>[] = [];
+	// The records are applied from `records`, which holds every one in file order.
+	for (const row of rows) if (isRecord(row) && !isEntryPatchRecord(row)) entries.push(row);
+	if (records.length > 0) applyEntryPatches<object>([...entries, ...records]);
 	const messages: AgentMessage[] = [];
-	for (const row of rows) {
-		if (!row || typeof row !== "object") continue;
-		const entry = row as Record<string, unknown>;
+	for (const entry of entries) {
 		if (entry.type !== "message") continue;
 		const maybeMessage = entry.message;
 		if (!maybeMessage || typeof maybeMessage !== "object") continue;
@@ -780,30 +808,42 @@ function extractPersistableMessages(payload: string): AgentMessage[] {
 /** Byte window used when streaming rollout head/tail for stage-1 input. */
 const STAGE1_ROLLOUT_WINDOW_BYTES = 1024 * 1024;
 
-/** Persistable messages from the start of the rollout, in file order, read window by window. */
-async function* persistableMessagesFromFront(file: Bun.BunFile, size: number): AsyncGenerator<AgentMessage> {
-	const decoder = new TextDecoder();
-	let carry: Uint8Array | undefined;
-	let offset = 0;
-	while (offset < size) {
-		const end = Math.min(size, offset + STAGE1_ROLLOUT_WINDOW_BYTES);
-		const window = await file.slice(offset, end).bytes();
-		offset = end;
-		const bytes = carry ? Buffer.concat([carry, window]) : window;
-		const cut = offset >= size ? bytes.length : bytes.lastIndexOf(0x0a) + 1;
-		carry = cut < bytes.length ? bytes.subarray(cut) : undefined;
-		if (cut > 0) yield* extractPersistableMessages(decoder.decode(bytes.subarray(0, cut)));
+/** A rollout's UTF-8 bytes, read by range. */
+interface RolloutBytes {
+	size: number;
+	read(start: number, end: number): Promise<Uint8Array>;
+}
+
+/**
+ * The rollout open as `handle`, for windowed reads: each window is read from
+ * disk by position, so a rollout of hundreds of MB is never held whole, and
+ * every window comes from the file the handle opened, even when another file
+ * is renamed over its path between two reads. The handle stays the caller's
+ * to close.
+ */
+async function heldRolloutFile(handle: fs.FileHandle): Promise<RolloutBytes> {
+	const { size } = await handle.stat();
+	return { size, read: (start, end) => readFileRange(handle, start, end) };
+}
+
+/** The rollout's bytes from its start, read a window of {@link STAGE1_ROLLOUT_WINDOW_BYTES} at a time. */
+async function* frontWindows(rollout: RolloutBytes): AsyncGenerator<Uint8Array> {
+	for (let offset = 0; offset < rollout.size; offset += STAGE1_ROLLOUT_WINDOW_BYTES) {
+		yield await rollout.read(offset, Math.min(rollout.size, offset + STAGE1_ROLLOUT_WINDOW_BYTES));
 	}
 }
 
 /** Persistable messages from the end of the rollout, in reverse file order, read window by window. */
-async function* persistableMessagesFromBack(file: Bun.BunFile, size: number): AsyncGenerator<AgentMessage> {
+async function* persistableMessagesFromBack(
+	rollout: RolloutBytes,
+	records: readonly EntryPatchRecord[],
+): AsyncGenerator<AgentMessage> {
 	const decoder = new TextDecoder();
 	let carry: Uint8Array | undefined;
-	let end = size;
+	let end = rollout.size;
 	while (end > 0) {
 		const start = Math.max(0, end - STAGE1_ROLLOUT_WINDOW_BYTES);
-		const window = await file.slice(start, end).bytes();
+		const window = await rollout.read(start, end);
 		end = start;
 		const bytes = carry ? Buffer.concat([window, carry]) : window;
 		// Bytes before the first newline belong to a line that starts in an earlier window.
@@ -813,54 +853,208 @@ async function* persistableMessagesFromBack(file: Bun.BunFile, size: number): As
 			continue;
 		}
 		carry = cut > 0 ? bytes.subarray(0, cut) : undefined;
-		const messages = extractPersistableMessages(decoder.decode(bytes.subarray(cut)));
+		const messages = extractPersistableMessages(decoder.decode(bytes.subarray(cut)), records);
 		for (let i = messages.length - 1; i >= 0; i--) yield messages[i];
 	}
 }
 
 /**
- * Build the stage-1 `response_items_json` payload for a rollout file.
- *
- * Equivalent to `truncateByApproxTokens(JSON.stringify(persistableMessages), tokenLimit)`, but
- * streams the rollout in byte windows and serializes messages from the front and back only until
- * the head/tail budgets fill. Peak memory is bounded by the window size plus the largest single
- * JSONL record (a record spanning windows is carried until its newline), not by rollout size.
+ * The complete lines of a rollout read as `chunks`, in file order, a window of
+ * at most {@link STAGE1_ROLLOUT_WINDOW_BYTES} at a time; a record spanning
+ * windows is carried until its newline, and a last line without one ends the
+ * rollout.
  */
-export async function buildStage1RolloutItems(rolloutPath: string, tokenLimit: number): Promise<string> {
-	const file = Bun.file(rolloutPath);
-	// stat() throws for a missing rollout, matching the previous Bun.file().text() failure.
-	const { size } = await file.stat();
-	if (tokenLimit <= 0) return "";
+async function* rolloutLineWindows(
+	chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+): AsyncGenerator<Uint8Array> {
+	let carry: Uint8Array | undefined;
+	for await (const chunk of chunks) {
+		for (let start = 0; start < chunk.byteLength; start += STAGE1_ROLLOUT_WINDOW_BYTES) {
+			const window = chunk.subarray(start, start + STAGE1_ROLLOUT_WINDOW_BYTES);
+			const bytes = carry ? Buffer.concat([carry, window]) : window;
+			const cut = bytes.lastIndexOf(0x0a) + 1;
+			carry = cut < bytes.length ? bytes.subarray(cut) : undefined;
+			if (cut > 0) yield bytes.subarray(0, cut);
+		}
+	}
+	if (carry) yield carry;
+}
+
+/** Persistable messages of a rollout read as `chunks`, in file order, with `records` applied. */
+async function* persistableMessagesFromChunks(
+	chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+	records: readonly EntryPatchRecord[],
+): AsyncGenerator<AgentMessage> {
+	const decoder = new TextDecoder();
+	for await (const lines of rolloutLineWindows(chunks))
+		yield* extractPersistableMessages(decoder.decode(lines), records);
+}
+
+/**
+ * The `entry_patch` records of a rollout read as `chunks`, in file order. A
+ * record sets fields on messages before it, so the messages are read after
+ * every record is known. Only windows and lines that hold the record's custom
+ * type are decoded and parsed: the scan reads the rollout but parses none of
+ * its messages.
+ */
+async function rolloutPatchRecords(
+	chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+): Promise<EntryPatchRecord[]> {
+	const decoder = new TextDecoder();
+	const records: EntryPatchRecord[] = [];
+	for await (const lines of rolloutLineWindows(chunks)) {
+		if (entryPatchMarkerAt(lines) !== -1) records.push(...entryPatchRecordsIn(decoder.decode(lines)));
+	}
+	return records;
+}
+
+/**
+ * A read of the rollout at `rolloutPath` from its start, each chunk hashed
+ * into `read` (SHA-256) as it passes. With `sameAs`, the hex digest of an
+ * earlier read of it, a read of another body (a full write that landed
+ * between the two reads) throws {@link SessionReadConflictError} once its
+ * chunks run out, so the caller reads the rollout again from its start.
+ */
+async function* hashedRolloutRead(
+	rolloutPath: string,
+	storage: SessionStorage,
+	read: Bun.CryptoHasher,
+	sameAs?: string,
+): AsyncGenerator<Uint8Array> {
+	for await (const chunk of transcriptByteChunks(rolloutPath, storage)) {
+		read.update(chunk);
+		yield chunk;
+	}
+	if (sameAs !== undefined && read.digest("hex") !== sameAs) throw new SessionReadConflictError(rolloutPath);
+}
+
+/** Each stage-1 run writes the rollout's messages again: a deep one skips the `JSON.stringify` that would fail on it. */
+const STAGE1_MESSAGE_JSON = { probeDepth: true } as const;
+
+/**
+ * The stage-1 payload of the rollout whose persistable messages `messages`
+ * gives in file order: the head, and when the whole does not fit, the tail,
+ * read from the back windows of `rollout` (a file) with its `entry_patch`
+ * records applied, or, with no file, kept from `messages` as they pass: the
+ * newest, the fewest whose text reaches the tail budget, as the back windows
+ * would give them.
+ */
+async function stage1Items(
+	messages: AsyncIterable<AgentMessage>,
+	tokenLimit: number,
+	rollout?: { bytes: RolloutBytes; records: readonly EntryPatchRecord[] },
+): Promise<string> {
 	const maxChars = tokenLimit * 4;
 	const headChars = Math.floor(maxChars * 0.6);
 	const tailChars = maxChars - headChars;
-
 	let head = "[";
 	let truncated = false;
-	for await (const message of persistableMessagesFromFront(file, size)) {
-		head += head.length === 1 ? JSON.stringify(message) : `,${JSON.stringify(message)}`;
-		if (head.length > maxChars) {
-			truncated = true;
-			break;
+	// The kept newest messages are `newest` from index `oldest` on; `tailLength` is the
+	// length of their text as the tail joins them: a `,` before each, and the closing `]`.
+	const newest: string[] = [];
+	let oldest = 0;
+	let tailLength = 1;
+	for await (const message of messages) {
+		const json = stringifyDeepJson(message, STAGE1_MESSAGE_JSON)!;
+		if (!truncated) {
+			head += head.length === 1 ? json : `,${json}`;
+			truncated = head.length > maxChars;
+			// A file's tail is read from its end.
+			if (truncated && rollout) break;
+		}
+		if (rollout) continue;
+		newest.push(json);
+		tailLength += json.length + 1;
+		while (newest.length - oldest > 1 && tailLength - (newest[oldest].length + 1) >= tailChars) {
+			tailLength -= newest[oldest].length + 1;
+			oldest++;
+		}
+		// Let go of the dropped messages once they are most of the array.
+		if (oldest > 64 && oldest * 2 > newest.length) {
+			newest.splice(0, oldest);
+			oldest = 0;
 		}
 	}
 	if (!truncated) {
 		const full = `${head}]`;
 		if (full.length <= maxChars) return full;
 	}
-
-	let tail = "]";
-	let exhausted = true;
-	for await (const message of persistableMessagesFromBack(file, size)) {
-		tail = `,${JSON.stringify(message)}${tail}`;
-		if (tail.length >= tailChars) {
-			exhausted = false;
-			break;
+	let tail: string;
+	if (rollout) {
+		tail = "]";
+		let exhausted = true;
+		for await (const message of persistableMessagesFromBack(rollout.bytes, rollout.records)) {
+			tail = `,${stringifyDeepJson(message, STAGE1_MESSAGE_JSON)}${tail}`;
+			if (tail.length >= tailChars) {
+				exhausted = false;
+				break;
+			}
 		}
+		// Every message consumed: the leading separator is really the array opener.
+		if (exhausted) tail = `[${tail.slice(1)}`;
+	} else {
+		// A tail short of its budget holds every message: its leading separator is really the array opener.
+		tail = `${tailLength < tailChars ? "[" : ","}${newest.slice(oldest).join(",")}]`;
 	}
-	// Every message consumed: the leading separator is really the array opener.
-	if (exhausted) tail = `[${tail.slice(1)}`;
 	return `${head.slice(0, headChars)}\n\n...[truncated]...\n\n${tail.slice(-tailChars)}`;
+}
+
+/**
+ * Build the stage-1 `response_items_json` payload for a rollout file.
+ *
+ * Equivalent to `truncateByApproxTokens(JSON.stringify(persistableMessages), tokenLimit)` over the
+ * rollout's messages with its `entry_patch` records applied, but never holds the rollout whole. A
+ * first pass finds the records (a record sets fields on messages before it, and an elide pass's
+ * placeholder must reach the model in place of what it replaced). A file backend then reads byte
+ * windows from the front and back only until the head and tail budgets fill, all through the one
+ * descriptor it opened, so the records and the messages come from one file even when another is
+ * renamed over its path between the passes. Any other storage
+ * (`session.storage: sql`, Redis, an SDK backend) is read in one more pass from its start, through
+ * `readChunks` where it has it, keeping the head and the newest messages that fill the tail:
+ * separate window reads could join the head of one body to the tail of another that a rewrite put
+ * in its place. A full rewrite between two chunks of one pass fails it, and one between the two
+ * passes fails the second, which reads the whole rollout and compares its SHA-256 with the
+ * first's; the passes then read the rollout again from its start. Peak memory is bounded by the
+ * budgets plus a window, the largest single JSONL record (a record spanning windows is carried
+ * until its newline) and the records, not by rollout size (a storage without chunked reads holds
+ * the rollout's text once, for both passes). The rollout is read through `storage`, where
+ * {@link collectThreads} found it (the current session's).
+ */
+export async function buildStage1RolloutItems(
+	rolloutPath: string,
+	tokenLimit: number,
+	storage: SessionStorage = defaultSessionStorage(),
+): Promise<string> {
+	// Opening throws for a missing rollout, matching the previous whole-file read failure.
+	if (!(storage instanceof FileSessionStorage)) {
+		storage.statSync(rolloutPath);
+		if (tokenLimit <= 0) return "";
+		return retryRacedRead(async () => {
+			// Without chunked reads the text is read whole either way: once, for both passes.
+			if (!storage.readChunks) {
+				const whole = [new TextEncoder().encode(await storage.readText(rolloutPath))];
+				return stage1Items(persistableMessagesFromChunks(whole, await rolloutPatchRecords(whole)), tokenLimit);
+			}
+			const first = new Bun.CryptoHasher("sha256");
+			const records = await rolloutPatchRecords(hashedRolloutRead(rolloutPath, storage, first));
+			// The message pass reads every chunk (no file tail ends it early), so its digest covers the whole body.
+			const messages = hashedRolloutRead(rolloutPath, storage, new Bun.CryptoHasher("sha256"), first.digest("hex"));
+			return stage1Items(persistableMessagesFromChunks(messages, records), tokenLimit);
+		});
+	}
+	const handle = await fs.open(rolloutPath, "r");
+	try {
+		if (tokenLimit <= 0) return "";
+		// The records and the messages are read through one descriptor: both come from the file it opened.
+		const rollout = await heldRolloutFile(handle);
+		const records = await rolloutPatchRecords(frontWindows(rollout));
+		return await stage1Items(persistableMessagesFromChunks(frontWindows(rollout), records), tokenLimit, {
+			bytes: rollout,
+			records,
+		});
+	} finally {
+		await handle.close();
+	}
 }
 
 async function runStage1Job(options: {
@@ -871,6 +1065,10 @@ async function runStage1Job(options: {
 	modelMaxTokens: number;
 	config: MemoryRuntimeConfig;
 	metadata?: Record<string, unknown>;
+	/** This startup's lifetime: ends a `/pause` hold when the session goes away. */
+	signal: AbortSignal;
+	/** Storage the claimed rollout is read from: the session's. */
+	storage: SessionStorage;
 }): Promise<
 	| {
 			kind: "output";
@@ -880,13 +1078,13 @@ async function runStage1Job(options: {
 	| { kind: "no_output" }
 	| { kind: "failed"; reason: string }
 > {
-	const { claim, model, apiKey, modelMaxTokens, config } = options;
+	const { claim, model, apiKey, modelMaxTokens, config, storage } = options;
 	try {
 		const budgetTokens = Math.min(
 			config.phase1InputTokenLimit,
 			Math.floor(modelMaxTokens * config.rolloutPayloadPercent),
 		);
-		const truncatedItems = await buildStage1RolloutItems(claim.rolloutPath, budgetTokens);
+		const truncatedItems = await buildStage1RolloutItems(claim.rolloutPath, budgetTokens, storage);
 		const inputPrompt = prompt.render(stageOneInputTemplate, {
 			thread_id: claim.threadId,
 			response_items_json: truncatedItems,
@@ -909,13 +1107,16 @@ async function runStage1Job(options: {
 						// OpenAI chat-completions owns its transient retries in the HTTP
 						// transport; never restart that budget at the provider/oneshot layers.
 						maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
+						// Memory work runs beside the agent loop, so `/pause` holds
+						// each request here, at the provider boundary.
+						beforeDispatch: agentPauseGate.dispatchHold(options.signal),
 					},
 				),
 			{ provider: model.provider, maxAttempts: model.api === "openai-completions" ? 1 : undefined },
 		);
 
 		if (response.stopReason === "error") {
-			return { kind: "failed", reason: response.errorMessage || "stage1 model error" };
+			return { kind: "failed", reason: errorDisplayText(response) || "stage1 model error" };
 		}
 		const text = response.content
 			.filter((c): c is { type: "text"; text: string } => c.type === "text")
@@ -1019,6 +1220,8 @@ async function runConsolidationModel(options: {
 	apiKey: ApiKey;
 	sessionId: string;
 	metadata?: Record<string, unknown>;
+	/** This startup's lifetime: ends a `/pause` hold when the session goes away. */
+	signal: AbortSignal;
 }): Promise<{
 	memoryMd: string;
 	memorySummary: string;
@@ -1053,12 +1256,13 @@ async function runConsolidationModel(options: {
 					maxTokens: 8192,
 					reasoning: clampThinkingLevelForModel(model, Effort.Medium),
 					maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
+					beforeDispatch: agentPauseGate.dispatchHold(options.signal),
 				},
 			),
 		{ provider: model.provider, maxAttempts: model.api === "openai-completions" ? 1 : undefined },
 	);
 	if (response.stopReason === "error") {
-		throw new Error(response.errorMessage || "phase2 model error");
+		throw new Error(errorDisplayText(response) || "phase2 model error");
 	}
 	const text = response.content
 		.filter((c): c is { type: "text"; text: string } => c.type === "text")
