@@ -164,7 +164,7 @@ export interface ModelControlsHost {
 	 */
 	trackModelSwitch<T>(modelSwitch: () => Promise<T>): Promise<T>;
 	setModelWithProviderSessionReset(model: Model, selection?: "explicit" | "automatic"): Promise<void>;
-	clearActiveRetryFallback(): void;
+	clearActiveRetryFallback(options?: { keepForRecord?: boolean }): void;
 	clearInheritedProviderPromptCacheKey(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
 	emit(event: AgentSessionEvent): void;
@@ -325,7 +325,8 @@ export class ModelControls {
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
 
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
-		this.#host.clearActiveRetryFallback();
+		// Kept aside: an extension that made this switch after its model failed records it as a fallback.
+		this.#host.clearActiveRetryFallback({ keepForRecord: true });
 		await this.#host.trackModelSwitch(async () => {
 			await this.#host.setModelWithProviderSessionReset(targetModel);
 			this.#host.sessionManager.appendModelChange(`${targetModel.provider}/${targetModel.id}`, role);

@@ -518,10 +518,14 @@ describe("AgentSession retry fallback", () => {
 		]);
 
 		primaryCredential = true;
-		clockOffsetMs += 10 * 60 * 1000;
-		await session.prompt("Work after the primary logs back in");
+		// Inside the primary's cooldown a fresh login does not end it: the turn stays on the fallback.
+		await session.prompt("Work right after the primary logs back in");
 		await session.waitForIdle();
-		expect(requestedModels).toEqual([fallbackSelector, primarySelector]);
+		expect(requestedModels).toEqual([fallbackSelector, fallbackSelector]);
+		clockOffsetMs += 10 * 60 * 1000;
+		await session.prompt("Work after the primary's cooldown");
+		await session.waitForIdle();
+		expect(requestedModels).toEqual([fallbackSelector, fallbackSelector, primarySelector]);
 		expect(session.model?.provider).toBe(primaryModel.provider);
 	});
 
@@ -660,19 +664,24 @@ describe("AgentSession retry fallback", () => {
 		await session?.prompt("Work while the primary is logged out");
 		await session?.waitForIdle();
 		primaryCredential = true;
+		// Inside the primary's cooldown a fresh login does not end it: that turn stays on the fallback.
+		await session?.prompt("Work right after the primary logs back in");
+		await session?.waitForIdle();
+		expect(session?.model?.provider).toBe(fallbackModel.provider);
 		clockOffsetMs += 10 * 60 * 1000;
-		await session?.prompt("Work after the primary logs back in");
+		await session?.prompt("Work after the primary's cooldown");
 		await session?.waitForIdle();
 		await session?.prompt("Third turn: which model are you?");
 		await session?.waitForIdle();
 
-		expect(requestContexts).toHaveLength(3);
+		expect(requestContexts).toHaveLength(4);
 		expect(fallbackNotices(requestContexts[1])).toEqual([`Fallback: ${primarySelector} → ${fallbackSelector}`]);
-		expect(fallbackNotices(requestContexts[2])).toEqual([
+		expect(fallbackNotices(requestContexts[2])).toEqual([`Fallback: ${primarySelector} → ${fallbackSelector}`]);
+		expect(fallbackNotices(requestContexts[3])).toEqual([
 			`Fallback: ${primarySelector} → ${fallbackSelector}`,
 			`Fallback: ${fallbackSelector} → ${primarySelector}`,
 		]);
-		expect(requestContexts[2]).toContain("The primary model is available again.");
+		expect(requestContexts[3]).toContain("The primary model is available again.");
 	});
 
 	it("names no serving model in the context by default", async () => {
@@ -7782,18 +7791,18 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
-	it("does not degrade a Fireworks Fast model to a Standard route that is in its cooldown", async () => {
+	it("waits for a Fireworks Standard route in its cooldown after Fast fails, then degrades to it", async () => {
 		const fastModel = getBundledModel("fireworks", "kimi-k3-fast");
 		if (!fastModel) throw new Error("Expected the bundled Fireworks Fast model to exist");
 		const baseSelector = `fireworks/${fastModel.id.replace(/-fast$/, "")}`;
 
-		const requestedModels: string[] = [];
+		const requests: { model: string; at: number }[] = [];
 		const mock = createMockModel();
 		const agent = new Agent({
 			getApiKey: model => `${model.provider}-test-key`,
 			initialState: { model: fastModel, systemPrompt: ["Test"], tools: [], messages: [] },
 			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
+				requests.push({ model: `${model.provider}/${model.id}`, at: Date.now() });
 				mock.push(
 					model.id === fastModel.id
 						? { throw: "rate limit exceeded retry-after-ms=20" }
@@ -7805,19 +7814,22 @@ describe("AgentSession retry fallback", () => {
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
-			// No same-model retry: the only step after Fast's failure is the degrade, which must pass over Standard.
+			// No same-model retry: the only step after Fast's failure is the degrade.
 			"retry.maxRetries": 0,
 		});
 		settings.setModelRole("default", `${fastModel.provider}/${fastModel.id}`);
 		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
-		// The Standard route failed a moment ago and is in the short cooldown that left.
-		modelRegistry.suppressSelector(baseSelector, Date.now() + 200);
+		// The Standard route failed a moment ago and is in the short cooldown that left. Fast fails too, so
+		// every model of the pair is cooling: the turn waits for the first to come back, Standard, and goes on there.
+		const standardCooldownEnd = Date.now() + 200;
+		modelRegistry.suppressSelector(baseSelector, standardCooldownEnd);
 
 		await session.prompt("Fail on Fast");
 		await session.waitForIdle();
 
-		expect(requestedModels).not.toContain(baseSelector);
-		expect(session.model?.id).toBe(fastModel.id);
+		expect(requests.map(request => request.model)).toEqual([`${fastModel.provider}/${fastModel.id}`, baseSelector]);
+		expect(requests[1]!.at).toBeGreaterThanOrEqual(standardCooldownEnd - 5);
+		expect(`${session.model?.provider}/${session.model?.id}`).toBe(baseSelector);
 	});
 
 	it.each([

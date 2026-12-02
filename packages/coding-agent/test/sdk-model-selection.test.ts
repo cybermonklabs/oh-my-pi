@@ -1304,6 +1304,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				};
 				// The requested model's credentials become usable before the next prompt.
 				keyedModelIds.push("ladder");
+				// As after every fallback, the model startup passed over took its cooldown: the return waits for its end.
+				const cooldownEnd = modelRegistry.selectorSuppressedUntil("ladder-provider/ladder");
+				expect(cooldownEnd).toBeGreaterThan(Date.now());
+				vi.spyOn(Date, "now").mockReturnValue((cooldownEnd ?? 0) + 1);
 
 				await session.prompt("Follow-up after the requested model's credentials return");
 				await session.waitForIdle();
@@ -1339,6 +1343,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				return mock.stream(model, context, streamOptions);
 			};
 			keyedModelIds.push("ladder");
+			// As after every fallback, the model startup passed over took its cooldown: the return waits for its end.
+			const cooldownEnd = modelRegistry.selectorSuppressedUntil("ladder-provider/ladder");
+			expect(cooldownEnd).toBeGreaterThan(Date.now());
+			vi.spyOn(Date, "now").mockReturnValue((cooldownEnd ?? 0) + 1);
 
 			await session.prompt("Follow-up after the requested model's credentials return");
 			await session.waitForIdle();
@@ -1435,8 +1443,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					requests.push({ model: `${model.provider}/${model.id}`, reasoning: streamOptions?.reasoning });
 					return mock.stream(model, context, streamOptions);
 				};
-				if (inCatalog) keyedModelIds.push("ladder");
-				else modelRegistry.registerProvider("ladder-provider", ladderProviderConfig, "ext://ladder");
+				if (inCatalog) {
+					keyedModelIds.push("ladder");
+					// As after every fallback, the model startup passed over took its cooldown: the return waits for its end.
+					const cooldownEnd = modelRegistry.selectorSuppressedUntil("ladder-provider/ladder");
+					expect(cooldownEnd).toBeGreaterThan(Date.now());
+					vi.spyOn(Date, "now").mockReturnValue((cooldownEnd ?? 0) + 1);
+				} else modelRegistry.registerProvider("ladder-provider", ladderProviderConfig, "ext://ladder");
 
 				await session.prompt("Follow-up after the requested model can serve again");
 				await session.waitForIdle();

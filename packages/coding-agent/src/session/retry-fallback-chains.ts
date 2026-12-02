@@ -62,6 +62,11 @@ export interface ActiveRetryFallbackState {
 	resolveOriginalThinkingLevel?: (primary: Model) => ConfiguredThinkingLevel | undefined;
 	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
 	/**
+	 * The models startup passed over on an explicit list, in list order, `originalSelector` first:
+	 * while the primary cools, a turn may step back to the earliest of the others whose cooldown ended.
+	 */
+	returnChain?: string[];
+	/**
 	 * Set once a turn on the fallback target settles successfully. Until then the
 	 * switch is only a routing decision — nothing has been produced by the new
 	 * model, so no observer may report the run as having used it.

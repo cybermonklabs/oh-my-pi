@@ -3283,7 +3283,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Only a completed explicit selection, including same-model reselection, takes ownership.
 				if (selection === "explicit") this.#prewalk.releaseHandoff();
 			},
-			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
+			clearActiveRetryFallback: options => this.#recovery.clearActiveRetryFallback(options),
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
@@ -13089,7 +13089,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
 			// An abort of that step (its wait for a cooldown) or of the usage preflight, or a usage denial,
 			// starts no turn: the message stays in the transcript without one, as when its preparation fails.
-			if (setupAbort.signal.aborted || !(await this.#runUsageAwarePreflightForNextModelCall())) {
+			// A fail-closed reserve policy denies by throwing, as it refuses a prompt; its message is kept the
+			// same way, and the sender learns that no turn ran.
+			let allowed = false;
+			if (!setupAbort.signal.aborted) {
+				try {
+					allowed = await this.#runUsageAwarePreflightForNextModelCall();
+				} catch (error) {
+					logger.warn("Usage preflight refused a turn an extension requested; its message is kept without one", {
+						customType: message.customType,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
+			if (!allowed) {
 				if (!options?.callerKeepsMessage && !(await this.#sessionGenerationChanged(sessionGeneration))) {
 					this.#recordWithoutTurn([message]);
 				}

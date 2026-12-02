@@ -1644,7 +1644,8 @@ export class AdvisorRuntime {
 					// Epoch guard after the async error hook.
 					if (this.#epoch !== epoch) continue;
 					if (recovered) {
-						this.#consecutiveFailures = 0;
+						// A switch (another model or account) is not a success: it leaves the failure count as
+						// it is, so a batch its routes keep failing still ends at the third strike.
 						this.#failureNotified = false;
 						this.#pending.unshift({
 							text: batch(),

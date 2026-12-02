@@ -364,6 +364,13 @@ interface ActiveAdvisor {
 	 * own budget. Reset with {@link providerWaitRetries}.
 	 */
 	credentialSwitches: { provider: string; count: number } | undefined;
+	/**
+	 * Routes (`formatModelStringWithRouting`) that already failed the current batch. The fallback
+	 * walk and the primary's return pass over them until the batch ends, whatever their cooldowns
+	 * read, so routes that keep failing cannot retry one batch without end. Reset with
+	 * {@link providerWaitRetries}.
+	 */
+	failedRoutes: Set<string>;
 	signature: string;
 }
 /** First index whose provider usage may anchor the advisor's context estimate. */
@@ -1702,6 +1709,7 @@ export class SessionAdvisors {
 				retryFallbackPendingSuccess: false,
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
+				failedRoutes: new Set(),
 				signature,
 			};
 			this.#refreshAdvisorProviderIdentity(advisorRef);
@@ -2068,7 +2076,13 @@ export class SessionAdvisors {
 		const primaryModel =
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return;
-		if (this.#host.isRetryFallbackEntrySuppressed(originalSelector, primaryModel)) return;
+		// A primary that already failed this batch is returned to at the next one.
+		if (
+			this.#host.isRetryFallbackEntrySuppressed(originalSelector, primaryModel) ||
+			advisor.failedRoutes.has(formatModelStringWithRouting(primaryModel))
+		) {
+			return;
+		}
 		if (!this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, advisor.providerSessionId, { signal });
 		if (!apiKey) return;
@@ -2225,8 +2239,9 @@ export class SessionAdvisors {
 
 		// As every failed model does, the failed one takes its cooldown, a refused one included, and
 		// the advisor returns to its primary once the primary's cooldown ends. A cyber-policy refusal
-		// holds OpenAI's routes for the closure's cooldown as well.
+		// holds OpenAI's routes for the closure's cooldown as well. This batch takes the route no more.
 		this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+		advisor.failedRoutes.add(formatModelStringWithRouting(currentModel));
 		if (
 			await this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
 				reason: `Advisor request failed: ${message}`,
@@ -2247,13 +2262,15 @@ export class SessionAdvisors {
 		options: { reason: string },
 	): Promise<boolean> {
 		// Keyed as a cooldown is, by model and route: another upstream route of the same model is
-		// another candidate.
+		// another candidate. A route that already failed this batch is not taken again for it.
 		const currentKey = formatModelStringWithRouting(currentModel);
 		for (const role of chainKeys) {
 			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
-				if (!candidate || formatModelStringWithRouting(candidate) === currentKey) continue;
+				if (!candidate) continue;
+				const candidateKey = formatModelStringWithRouting(candidate);
+				if (candidateKey === currentKey || advisor.failedRoutes.has(candidateKey)) continue;
 				if (this.#host.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
 				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
@@ -2295,22 +2312,31 @@ export class SessionAdvisors {
 	}
 
 	/**
-	 * Before a batch is sent: an advisor on a route a cyber-policy refusal closed walks to an open
-	 * fallback, or returns false so the runtime holds the batch until a person's next prompt.
+	 * Before a batch is sent: an advisor on a route in its cooldown (another session sharing the
+	 * registry may have cooled it) or one a cyber-policy refusal closed walks to a free fallback. With
+	 * none, a cooling route still takes the batch, while a closed one returns false so the runtime
+	 * holds the batch until a person's next prompt.
 	 */
 	async #ensureAdvisorOpenRoute(advisor: ActiveAdvisor, signal: AbortSignal): Promise<boolean> {
 		const currentModel = advisor.agent.state.model;
-		if (!this.#host.cyberPolicyClosure().isClosed(currentModel)) return true;
-		const retrySettings = cfgRetry.get(this.#host.settings);
-		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
 		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
+		const closed = this.#host.cyberPolicyClosure().isClosed(currentModel);
+		if (!closed) {
+			const current = parseRetryFallbackSelector(currentSelector, this.#host.modelRegistry);
+			if (!current || !this.#host.isRetryFallbackEntrySuppressed(current, currentModel)) return true;
+		}
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback) return !closed;
 		const chainKeys = this.#host.retryFallbackChainKeys(currentSelector, currentModel, {
 			pinnedRole: advisor.retryFallback?.role,
 			roleHint: "advisor",
 		});
-		return this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
-			reason: "OpenAI refused this turn's content (cyber_policy)",
+		const switched = await this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
+			reason: closed
+				? "OpenAI refused this turn's content (cyber_policy)"
+				: "The advisor's model is in its cooldown.",
 		});
+		return switched || !closed;
 	}
 
 	/**
@@ -2327,10 +2353,11 @@ export class SessionAdvisors {
 		return true;
 	}
 
-	/** Start the next failing batch with fresh provider-wait and credential-switch budgets. */
+	/** Start the next failing batch with fresh provider-wait and credential-switch budgets, and no failed route. */
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+		advisor.failedRoutes.clear();
 	}
 
 	/**

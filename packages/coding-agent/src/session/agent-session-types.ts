@@ -204,6 +204,13 @@ export interface InitialRetryFallbackState {
 	/** Thinking selector configured for the unavailable primary. */
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
 	/**
+	 * Every model of an explicit model list that startup passed over (its usage spent, or no
+	 * working credential), in list order, as retry fallback selectors; the first is
+	 * `originalSelector`. At a turn's start the session returns to the earliest of them whose
+	 * cooldown has ended, and on to the first once its cooldown ends too.
+	 */
+	returnChain?: string[];
+	/**
 	 * Picks the primary's level once restoration finds it, for a primary that
 	 * was not in the catalog at startup: session creation's own precedence for
 	 * a fresh spawn (task effort, `:level`, agent default, the model's own
