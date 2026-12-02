@@ -323,11 +323,10 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(modelChanges).not.toContain(formatModelString(FALLBACK));
 		});
 
-		it("pins the fallback after a spent one, so the primary is not restored when its cooldown ends", async () => {
+		it("returns to the primary once its cooldown ends after a switch past a spent fallback", async () => {
 			// The walk's switch from the spent model to the fallback after it is
-			// pinned, like the switch the check before a model call makes from a
-			// depleted model. `cooldown-expiry` restores only an unpinned fallback's
-			// primary.
+			// a fallback like every other: the primary takes its cooldown, and the
+			// first turn after the cooldown ends returns there (`cooldown-expiry`).
 			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
 			const requestedModels: string[] = [];
 			const run = startSession(
@@ -341,14 +340,15 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 
 			await runTurn(run.session, "Fail on the primary");
-			// Past every fallback cooldown (30 minutes at most), so only the pin keeps
-			// the session on the fallback.
+			// Past every fallback cooldown (30 minutes at most): the turn starts on the
+			// primary again, which is denied again, and the walk goes on as before.
 			now += 60 * 60 * 1000;
-			await runTurn(run.session, "Stay on the fallback after the cooldown");
+			await runTurn(run.session, "Return to the primary after the cooldown");
 
 			expect(requestedModels).toEqual([
 				formatModelString(PRIMARY),
 				formatModelString(NEXT_FALLBACK),
+				formatModelString(PRIMARY),
 				formatModelString(NEXT_FALLBACK),
 			]);
 			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
@@ -423,7 +423,9 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		it("keeps the walk's chain after a switch that the spent fallback's own chain names, for a later failure", async () => {
 			// A switch to a model that only the spent model's own chain names records
 			// the walk's chain when no fallback is active yet, so a later failure
-			// walks from that chain: back to the primary first, then on.
+			// walks from that chain. Past every cooldown the later turn starts on the
+			// primary again (`cooldown-expiry`); its denial walks to the fallback,
+			// whose failure then goes on through the recorded chain.
 			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
 			const requestedModels: string[] = [];
 			let failNextFallback = false;
@@ -459,7 +461,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 
 			await runTurn(run.session, "Fail on the primary");
-			// Past every fallback cooldown, so the later walk may go back to the primary.
+			// Past every fallback cooldown, so the later turn starts on the primary again.
 			now += 2 * 60 * 60 * 1000;
 			failNextFallback = true;
 			await runTurn(run.session, "Fail on the fallback");
@@ -467,8 +469,8 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(requestedModels).toEqual([
 				formatModelString(PRIMARY),
 				formatModelString(NEXT_FALLBACK),
-				formatModelString(NEXT_FALLBACK),
 				formatModelString(PRIMARY),
+				formatModelString(NEXT_FALLBACK),
 				formatModelString(CODEX_FALLBACK),
 			]);
 			expect(modelOf(run.session)).toBe(formatModelString(CODEX_FALLBACK));
@@ -703,15 +705,14 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(last.errorMessage).toBe(`Retry budget exhausted after 2 retries: ${SERVER_ERROR}`);
 		});
 
-		it("makes no switch, and pins the fallback in use, when its cooldown ends while the walk reads the spent fallback's usage", async () => {
-			// The primary's denial switches to the fallback, unpinned. The fallback
-			// then fails, which puts it in cooldown, and the walk reaches the spent
-			// fallback after it, whose own chain names the fallback in use. Its usage
-			// read outlasts every cooldown the failures set, so the step past it
-			// finds the fallback in use at the level it runs at. That pick is no
-			// switch: the walk only pins that fallback's record, and the spent retry
-			// budget ends the turn. `cooldown-expiry` restores only an unpinned
-			// fallback's primary, so the next turn stays on the fallback.
+		it("makes no switch when its cooldown ends while the walk reads the spent fallback's usage, and the next turn returns to the primary", async () => {
+			// The primary's denial switches to the fallback. The fallback then fails,
+			// which puts it in cooldown, and the walk reaches the spent fallback after
+			// it, whose own chain names the fallback in use. Its usage read outlasts
+			// every cooldown the failures set, so the step past it finds the fallback
+			// in use at the level it runs at. That pick is no switch, and the spent
+			// retry budget ends the turn. The next turn starts on the primary, past its
+			// cooldown (`cooldown-expiry`), and its denial walks to the fallback again.
 			let now = Date.now();
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 			let spentReads = 0;
@@ -761,15 +762,16 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(failed.stopReason).toBe("error");
 			expect(failed.errorMessage).toBe(`Retry budget exhausted after 0 retries: ${SERVER_ERROR}`);
 
-			await runTurn(run.session, "Stay on the fallback after the cooldowns");
+			await runTurn(run.session, "Return to the primary after the cooldowns");
 
 			expect(requestedModels).toEqual([
 				formatModelString(PRIMARY),
 				formatModelString(FALLBACK),
 				formatModelString(FALLBACK),
+				formatModelString(PRIMARY),
 				formatModelString(FALLBACK),
 			]);
-			expect(run.fallbacks).toEqual([formatModelString(FALLBACK)]);
+			expect(run.fallbacks).toEqual([formatModelString(FALLBACK), formatModelString(FALLBACK)]);
 			expect(modelOf(run.session)).toBe(formatModelString(FALLBACK));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
@@ -2338,10 +2340,17 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			// check switches to deepseek-v4-pro. That request hits the weekly limit
 			// too. The walk after it switches to Claude Sonnet 4.5, and the check
 			// before that call passes over deepseek-v4-pro and the next fallback.
+			// A switch away from a model at its reserve cools it until its accounts'
+			// reported reset, as after every fallback: Claude's accounts report theirs
+			// 50 ms on, so the walk in the second turn, where every other model is
+			// cooling, waits for that one and goes on there.
 			let turn = 1;
 			stubUsageReads({
 				[formatModelString(FALLBACK)]: depletedRead("usage"),
-				[formatModelString(PRIMARY)]: RESERVE,
+				[formatModelString(PRIMARY)]: async () => ({
+					...RESERVE,
+					accounts: RESERVE.accounts.map(account => ({ ...account, resetsAt: Date.now() + 50 })),
+				}),
 				[formatModelString(NEXT_FALLBACK)]: async () => (turn === 1 ? HEALTHY : RESERVE),
 			});
 			const requestedModels: string[] = [];

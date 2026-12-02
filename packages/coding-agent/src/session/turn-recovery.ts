@@ -743,11 +743,12 @@ export class TurnRecovery {
 	 */
 	readonly #refusedIdentities = new Set<string>();
 	/**
-	 * `provider/id` of each model the current retry saga's walk left after a failure of any other
-	 * kind (`noteRetryFallbackCooldown`). No walk of the saga takes such a model again, so a turn
-	 * tries each model of its chains at most once as a fallback, and chains that name each other
-	 * (A -> B, B -> A) end the turn once every model failed, whatever the cooldowns are. The next
-	 * turn returns to the primary once its cooldown ends. Cleared with `#refusalWalkTried`.
+	 * Each model the current retry saga's walk left after a failure of any other kind, keyed as its
+	 * cooldown is (`noteRetryFallbackCooldown`): by model and route (`formatModelStringWithRouting`),
+	 * so another upstream route of the same model stays a candidate. No walk of the saga takes such a
+	 * model again, so a turn tries each model of its chains at most once as a fallback, and chains that
+	 * name each other (A -> B, B -> A) end the turn once every model failed, whatever the cooldowns are.
+	 * The next turn returns to the primary once its cooldown ends. Cleared with `#refusalWalkTried`.
 	 */
 	readonly #failedModels = new Set<string>();
 	/**
@@ -1290,13 +1291,68 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Restores the configured primary after fallback cooldown expiry.
-	 * @returns true when the active model was actually switched back to the
-	 * primary, so callers can re-run the pre-send context-fit check against the
-	 * reverted (possibly smaller) window before issuing the next request.
+	 * Chooses the model a turn starts on, by the one rule for every fallback: the session's primary
+	 * once its cooldown has ended; else the model in use while it is not in its cooldown; else the
+	 * first model of its chain that is not. When every other model of its chain is in its cooldown
+	 * too, the turn waits for the soonest cooldown to end (an abort of `signal` ends the wait) and
+	 * starts there. A session whose chain names no other cooling model starts on its own model.
+	 * @returns true when the active model changed, so callers can re-run the pre-send context-fit
+	 * check against the new (possibly smaller) window before issuing the next request.
 	 */
-	maybeRestoreRetryFallbackPrimary(): Promise<boolean> {
-		return this.#maybeRestoreRetryFallbackPrimary();
+	async maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
+		if (await this.#maybeRestoreRetryFallbackPrimary()) return true;
+		return this.#leaveCoolingModel(signal);
+	}
+
+	/** The turn-start step of {@link maybeRestoreRetryFallbackPrimary} after the primary's return. */
+	async #leaveCoolingModel(signal: AbortSignal | undefined): Promise<boolean> {
+		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
+		const waitSignal = signal ?? new AbortController().signal;
+		for (;;) {
+			const currentModel = this.#host.model();
+			if (!currentModel || waitSignal.aborted) return false;
+			const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
+			const current = parseRetryFallbackSelector(currentSelector, this.#host.modelRegistry);
+			if (!current || !this.isRetryFallbackEntrySuppressed(current, currentModel)) return false;
+			const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, waitSignal, undefined);
+			if (waitSignal.aborted) return false;
+			if (fallback) {
+				return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, currentSelector, {
+					apiKey: fallback.apiKey,
+					signal: waitSignal,
+					reason: "The model in use is in its cooldown.",
+				});
+			}
+			const endsAt = this.#soonestChainCooldownEnd(current, currentModel);
+			if (endsAt === undefined) return false;
+			await sleepLong(Math.max(0, endsAt - Date.now()), waitSignal).catch(() => {});
+			if (waitSignal.aborted) return false;
+			if (await this.#maybeRestoreRetryFallbackPrimary()) return true;
+		}
+	}
+
+	/**
+	 * The soonest end of a cooldown among the model in use (`current`) and the candidates of its
+	 * chain that are in theirs: a registry cooldown or the cyber_policy hold. Undefined when no
+	 * candidate of its chain is cooling, so no wait can bring one.
+	 */
+	#soonestChainCooldownEnd(current: RetryFallbackSelector, currentModel: Model): number | undefined {
+		const closure = this.#host.cyberPolicyClosure?.();
+		const endOf = (selector: RetryFallbackSelector, model: Model): number | undefined =>
+			this.#fallbackCooldownEnd(selector, model) ?? (closure?.isClosed(model) ? closure.endsAt : undefined);
+		let soonest: number | undefined;
+		for (const role of this.retryFallbackChainKeys(current.raw, currentModel)) {
+			for (const selector of this.findRetryFallbackCandidates(role, current.raw, currentModel)) {
+				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
+				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+				if (!candidate || !this.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
+				const end = endOf(selector, candidate);
+				if (end !== undefined) soonest = Math.min(soonest ?? end, end);
+			}
+		}
+		if (soonest === undefined) return undefined;
+		const own = endOf(current, currentModel);
+		return own === undefined ? soonest : Math.min(soonest, own);
 	}
 
 	/** Applies model fallback policy from live usage health before a turn starts. */
@@ -1402,7 +1458,7 @@ export class TurnRecovery {
 
 	/** Whether the current retry saga already left `model`: it refused (`#refusedInTurn`) or failed (`#failedModels`). */
 	#leftInSaga(model: Model): boolean {
-		return this.#failedModels.has(`${model.provider}/${model.id}`) || this.#refusedInTurn(model);
+		return this.#failedModels.has(formatModelStringWithRouting(model)) || this.#refusedInTurn(model);
 	}
 
 	/** Records `model`, the model a classifier refusal came from, by every key `#refusedInTurn` reads. */
@@ -3894,7 +3950,7 @@ export class TurnRecovery {
 		if (!this.#host.modelRegistry.isSelectorSuppressed(currentSelector)) {
 			this.noteRetryFallbackCooldown(currentSelector, undefined, errorMessage);
 		}
-		this.#failedModels.add(`${model.provider}/${model.id}`);
+		this.#failedModels.add(formatModelStringWithRouting(model));
 		await this.#host.setModelWithProviderSessionReset(baseModel);
 		this.#host.sessionManager.appendModelChange(baseSelector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
 		this.#host.settings.getStorage()?.recordModelUsage(baseSelector);
@@ -4578,7 +4634,7 @@ export class TurnRecovery {
 					// sibling is free now, and that wait covers only the spent one.
 					const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
 					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
-					if (currentModel) this.#failedModels.add(`${currentModel.provider}/${currentModel.id}`);
+					if (currentModel) this.#failedModels.add(formatModelStringWithRouting(currentModel));
 				}
 				const excludeProvider = longUsageLimitFallback ? currentModel.provider : undefined;
 				const walk = await this.#tryRetryModelFallback(currentSelector, message, {
