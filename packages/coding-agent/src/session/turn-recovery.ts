@@ -1306,12 +1306,22 @@ export class TurnRecovery {
 
 	/** The turn-start step of {@link maybeRestoreRetryFallbackPrimary} after the primary's return. */
 	async #leaveCoolingModel(signal: AbortSignal | undefined): Promise<boolean> {
-		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback || this.#host.modelFallbackDisabled?.()) return false;
+		if (Object.keys(this.#getRetryFallbackChains()).length === 0) return false;
 		const waitSignal = signal ?? new AbortController().signal;
 		for (;;) {
 			const currentModel = this.#host.model();
 			if (!currentModel || waitSignal.aborted) return false;
 			const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
+			// A model whose chains name no other model starts its turn as it is, cooling or not.
+			if (
+				!this.retryFallbackChainKeys(currentSelector, currentModel).some(
+					role => this.findRetryFallbackCandidates(role, currentSelector, currentModel).length > 0,
+				)
+			) {
+				return false;
+			}
 			const current = parseRetryFallbackSelector(currentSelector, this.#host.modelRegistry);
 			if (!current || !this.isRetryFallbackEntrySuppressed(current, currentModel)) return false;
 			const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, waitSignal, undefined);
