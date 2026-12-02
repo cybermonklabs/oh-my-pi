@@ -4,6 +4,8 @@ import {
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 	type SessionStorageReadTitle,
+	type SessionStorageStoredWindow,
+	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
 import { SessionWriteConflictError } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
@@ -140,6 +142,102 @@ if suffix > 0 then
 end
 return {head, tail, redis.call("HGET", KEYS[2], ARGV[1])}`;
 
+// The continuation bytes (10xxxxxx), at most three and none before byte
+// floor, that run back from byte at to the byte that begins their character;
+// 0 when byte at begins one, or when no such byte is found.
+const BACK_TO_START = `local function back_to_start(at, floor)
+	local probe = redis.call("GETRANGE", KEYS[1], math.max(floor, at - 3), at)
+	local back = 0
+	while back < 3 and #probe - back > 1 do
+		local byte = string.byte(probe, #probe - back)
+		if byte < 128 or byte >= 192 then
+			break
+		end
+		back = back + 1
+	end
+	if back > 0 and string.byte(probe, #probe - back) >= 192 then
+		return back
+	end
+	return 0
+end`;
+
+// One script, so the size, the title metadata and the bytes of the window
+// that title picks come from one read: no client's write lands between them.
+// KEYS[2] is the title hash and ARGV[5] the session's path in it. A session
+// whose value there is title metadata by the rule `decodeTitleMeta` reads it
+// with (a JSON object whose `updatedAt` is a string that is not empty) takes
+// the titled window: from byte ARGV[3], at most ARGV[4] bytes ("" for the
+// rest). One without (no value, or one that rule reads as none: malformed or
+// without a time) takes the bytes GETRANGE gives from byte ARGV[1] through
+// its last byte, as Redis storage's reads from an offset always took them:
+// ARGV[2] is the most bytes to read ("" for the rest, through byte -1; "0"
+// for none), each end counted from the end when negative, then clamped to
+// the value. The bytes it returns start and end between characters, so they
+// decode to a string and encode back to the same bytes: from the byte that
+// begins the character the window's first byte is in, through the
+// continuation bytes that end the character its last byte is in (at most
+// three each way, and none where the bytes are not UTF-8). Returns {size,
+// those bytes, the title metadata or nil, the bytes they start before the
+// window, the window's byte length}; nil when the key is missing.
+const READ_FROM_SCRIPT = `-- OMP_READ_FROM
+${BACK_TO_START}
+if redis.call("EXISTS", KEYS[1]) == 0 then
+	return false
+end
+local size = redis.call("STRLEN", KEYS[1])
+local title = redis.call("HGET", KEYS[2], ARGV[5])
+local titled = false
+if title then
+	local decoded, meta = pcall(cjson.decode, title)
+	titled = decoded and type(meta) == "table" and type(meta.updatedAt) == "string" and #meta.updatedAt > 0
+end
+local first = 0
+local stop = 0
+if titled then
+	first = tonumber(ARGV[3])
+	stop = size
+	if ARGV[4] ~= "" then
+		stop = math.min(first + tonumber(ARGV[4]), size)
+	end
+elseif ARGV[2] ~= "0" then
+	local from = tonumber(ARGV[1])
+	local last = -1
+	if ARGV[2] ~= "" then
+		last = from + tonumber(ARGV[2]) - 1
+	end
+	if from >= 0 or last >= 0 or from <= last then
+		if from < 0 then
+			from = math.max(0, size + from)
+		end
+		if last < 0 then
+			last = math.max(0, size + last)
+		end
+		last = math.min(last, size - 1)
+		if from <= last then
+			first = from
+			stop = last + 1
+		end
+	end
+end
+local text = ""
+local before = 0
+local length = 0
+if first < stop then
+	before = back_to_start(first, 0)
+	length = stop - first
+	local after = 0
+	local rest = redis.call("GETRANGE", KEYS[1], stop, stop + 2)
+	while after < #rest do
+		local byte = string.byte(rest, after + 1)
+		if byte < 128 or byte >= 192 then
+			break
+		end
+		after = after + 1
+	end
+	text = redis.call("GETRANGE", KEYS[1], first - before, stop + after - 1)
+end
+return {size, text, title, before, length}`;
+
 // One script, so the key, its mtime and its title move together: no client's
 // write to either path can land between them. KEYS are the source and
 // destination file keys, the meta hash and the title hash; ARGV the source and
@@ -218,7 +316,7 @@ function encodeTitleMeta(title: SessionTitleUpdate): string {
 
 /**
  * The title metadata a value of the title hash holds, as a script returns it (nil as null): none when malformed or
- * without a time. An empty title with a time is a clear.
+ * without a time. An empty title with a time is a clear. `READ_FROM_SCRIPT` picks its window by the same rule.
  */
 function decodeTitleMeta(raw: unknown): SessionTitleUpdate | undefined {
 	if (typeof raw !== "string" || !raw) return undefined;
@@ -321,6 +419,37 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		]);
 		if (!Array.isArray(reply)) return ["", "", undefined];
 		return [String(reply[0] ?? ""), String(reply[1] ?? ""), decodeTitleMeta(reply[2])];
+	}
+
+	/**
+	 * The window the script picks by the title it reads with it, which starts
+	 * and ends between characters so its text encodes back to its bytes, cut
+	 * back to the window's own bytes: for a session with title metadata the
+	 * window `titled` names; for one without, the bytes GETRANGE gives from
+	 * `offset` (`READ_FROM_SCRIPT`), as Redis storage's reads from an offset
+	 * always have: a negative offset counts from the end.
+	 */
+	async readFrom(
+		path: string,
+		offset: number,
+		maxBytes: number | undefined,
+		titled: SessionStorageStoredWindow,
+	): Promise<SessionStorageWindowRead | null> {
+		const result = await this.#client.send("EVAL", [
+			READ_FROM_SCRIPT,
+			"2",
+			this.#fileKey(path),
+			this.#titleMetaKey(),
+			String(offset),
+			maxBytes === undefined ? "" : String(maxBytes),
+			String(titled.start),
+			titled.maxBytes === undefined ? "" : String(titled.maxBytes),
+			path,
+		]);
+		if (!Array.isArray(result)) return null;
+		const before = Number(result[3]);
+		const bytes = Buffer.from(String(result[1]), "utf-8").subarray(before, before + Number(result[4]));
+		return { bytes, size: Number(result[0]), title: decodeTitleMeta(result[2]) };
 	}
 
 	async writeFull(

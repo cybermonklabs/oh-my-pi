@@ -39,6 +39,52 @@ type FakeScript = (keys: string[], argv: string[]) => unknown;
 type FakeWrite = readonly [command: string, write: () => void];
 
 /**
+ * GETRANGE's bytes of `bytes` from `start` through `end`, as Redis cuts them: a negative index counts from the end,
+ * then each is clamped to the value.
+ */
+function byteWindow(bytes: Buffer, start: number, end: number): Buffer {
+	if (!Number.isInteger(start) || !Number.isInteger(end)) {
+		throw new Error("ERR value is not an integer or out of range");
+	}
+	if (start < 0 && end < 0 && start > end) return bytes.subarray(0, 0);
+	const from = Math.max(0, start < 0 ? bytes.length + start : start);
+	const to = Math.min(bytes.length - 1, Math.max(0, end < 0 ? bytes.length + end : end));
+	return from > to ? bytes.subarray(0, 0) : bytes.subarray(from, to + 1);
+}
+
+/**
+ * The continuation bytes (10xxxxxx), at most three and none before byte `floor`, that run back from byte `at` of
+ * `bytes` to the byte that begins their character, as the scripts' `back_to_start` counts them over a GETRANGE; 0
+ * when byte `at` begins one, or when no such byte is found.
+ */
+function backToStart(bytes: Buffer, at: number, floor: number): number {
+	const probe = byteWindow(bytes, Math.max(floor, at - 3), at);
+	let back = 0;
+	while (back < 3 && probe.length - back > 1) {
+		const byte = probe[probe.length - 1 - back];
+		if (byte < 0x80 || byte >= 0xc0) break;
+		back++;
+	}
+	return back > 0 && probe[probe.length - 1 - back] >= 0xc0 ? back : 0;
+}
+
+/**
+ * Whether a title hash value is title metadata, as `OMP_READ_FROM` decides it to pick its window: a value that
+ * decodes as JSON to an object whose `updatedAt` is a string that is not empty.
+ */
+function isTitleMeta(value: string | null): boolean {
+	if (value === null) return false;
+	try {
+		const decoded = JSON.parse(value) as unknown;
+		if (typeof decoded !== "object" || decoded === null) return false;
+		const updatedAt = (decoded as Record<string, unknown>).updatedAt;
+		return typeof updatedAt === "string" && updatedAt.length > 0;
+	} catch {
+		return false;
+	}
+}
+
+/**
  * A fake server over two maps. It answers each script the storage sends by the marker on the script's first line,
  * doing in TypeScript what that script does on a server.
  */
@@ -95,20 +141,15 @@ export function createFakeRedis(): FakeRedis {
 
 	const byteLength = (key: string): number => Buffer.byteLength(strings.get(key) ?? "", "utf-8");
 
-	/**
-	 * GETRANGE's bytes of `key` from `start` through `end`, as Redis cuts them: a negative index counts from the end,
-	 * then each is clamped to the value.
-	 */
-	const byteRange = (key: string, start: number, end: number): string => {
-		if (!Number.isInteger(start) || !Number.isInteger(end)) {
-			throw new Error("ERR value is not an integer or out of range");
-		}
-		const bytes = Buffer.from(strings.get(key) ?? "", "utf-8");
-		if (start < 0 && end < 0 && start > end) return "";
-		const from = Math.max(0, start < 0 ? bytes.length + start : start);
-		const to = Math.min(bytes.length - 1, Math.max(0, end < 0 ? bytes.length + end : end));
-		return from > to ? "" : bytes.subarray(from, to + 1).toString("utf-8");
+	/** The UTF-8 bytes of the string `key`; `undefined` when it holds none. */
+	const bytesOf = (key: string): Buffer | undefined => {
+		const value = strings.get(key);
+		return value === undefined ? undefined : Buffer.from(value, "utf-8");
 	};
+
+	/** GETRANGE of `key` from `start` through `end`, as text. */
+	const byteRange = (key: string, start: number, end: number): string =>
+		byteWindow(Buffer.from(strings.get(key) ?? "", "utf-8"), start, end).toString("utf-8");
 
 	/**
 	 * The keys a `SCAN MATCH` pattern matches, for the one form the storage sends: a prefix with each of its glob
@@ -184,6 +225,36 @@ export function createFakeRedis(): FakeRedis {
 			const head = Number(prefix) > 0 ? byteRange(fileKey, 0, Number(prefix) - 1) : "";
 			const tail = Number(suffix) > 0 ? byteRange(fileKey, -Number(suffix), -1) : "";
 			return [head, tail, readField(titleKey, path)];
+		},
+		"-- OMP_READ_FROM": ([fileKey, titleKey], [offset, most, titledStart, titledMost, path]) => {
+			const bytes = bytesOf(fileKey);
+			if (!bytes) return null;
+			const title = readField(titleKey, path);
+			let from = 0;
+			let stop = 0;
+			if (isTitleMeta(title)) {
+				// The titled window: from its start, at most its count of bytes.
+				from = Number(titledStart);
+				stop = titledMost === "" ? bytes.length : Math.min(from + Number(titledMost), bytes.length);
+			} else if (most !== "0") {
+				// The untitled window: what GETRANGE gives from the offset through the window's last byte.
+				const start = Number(offset);
+				const window = byteWindow(bytes, start, most === "" ? -1 : start + Number(most) - 1);
+				if (window.length > 0) {
+					from = window.byteOffset - bytes.byteOffset;
+					stop = from + window.length;
+				}
+			}
+			let text = "";
+			let before = 0;
+			if (from < stop) {
+				before = backToStart(bytes, from, 0);
+				const rest = byteWindow(bytes, stop, stop + 2);
+				let after = 0;
+				while (after < rest.length && rest[after] >= 0x80 && rest[after] < 0xc0) after++;
+				text = byteWindow(bytes, from - before, stop + after - 1).toString("utf-8");
+			}
+			return [bytes.length, text, title, before, Math.max(0, stop - from)];
 		},
 		"-- OMP_MOVE": ([srcKey, dstKey, metaKey, titleKey], [src, dst, mtimeMs, noReplace]) => {
 			if (noReplace === "1" && strings.has(dstKey)) return 0;

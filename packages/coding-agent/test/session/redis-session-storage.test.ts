@@ -35,10 +35,13 @@
 
 import { RedisClient } from "bun";
 import { beforeEach, describe, expect, it } from "bun:test";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import {
 	RedisSessionStorage,
 	type RedisSessionStorageClient,
 } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { type SessionTitleUpdate, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { createFakeRedis, type FakeRedis, type FakeRedisCall } from "../helpers/fake-redis";
 
@@ -866,4 +869,93 @@ describe("RedisSessionStorage titles, moves and removals (fake)", () => {
 
 describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Redis server)", () => {
 	scriptCases(cleanup => serverRedis(REDIS_URL ?? "", cleanup));
+
+	it("lists a parked worker whose init lies past its first MiB without reading its transcript whole", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, prefix } = serverRedis(REDIS_URL ?? "", cleanup);
+		const calls: FakeRedisCall[] = [];
+		const storage = await RedisSessionStorage.create({ client: recording(client, calls), prefix });
+		const root = "/sessions/-project-/root.jsonl";
+		const child = "/sessions/-project-/root/WindowWorker.jsonl";
+		const timestamp = "2026-11-25T00:00:00.000Z";
+		const header = () =>
+			JSON.stringify({
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: crypto.randomUUID(),
+				timestamp,
+				cwd: "/project",
+			});
+		// A record of more than a MiB before the init, as a large tool output puts one, and 6 MiB after it.
+		const pad = JSON.stringify({
+			type: "custom",
+			customType: "pad",
+			id: "pad",
+			parentId: null,
+			timestamp,
+			data: "p".repeat(1_536 * 1024),
+		});
+		const init = JSON.stringify({
+			type: "session_init",
+			id: "init",
+			parentId: "pad",
+			timestamp,
+			systemPrompt: ["Review the change."],
+			task: "Review the change.",
+			tools: ["read"],
+		});
+		const turns = Array.from({ length: 6 }, (_, index) =>
+			JSON.stringify({
+				type: "message",
+				id: `m${index}`,
+				parentId: index === 0 ? "init" : `m${index - 1}`,
+				timestamp,
+				message: { role: "user", content: "t".repeat(1024 * 1024), timestamp: index },
+			}),
+		);
+		await storage.writeText(root, `${header()}\n`);
+		await storage.writeText(child, `${[header(), pad, init, ...turns].join("\n")}\n`);
+		calls.length = 0;
+
+		const registry = new AgentRegistry();
+		await registerPersistedSubagents(registry, root, { hydrateHistory: false, storage });
+		const childKey = `${prefix}file:${child}`;
+		const fullReads = calls.filter(({ method, args }) => {
+			const [command, scriptArgs] = args as [string, string[]];
+			return (
+				method === "send" &&
+				command === "EVAL" &&
+				scriptArgs[0]?.startsWith("-- OMP_READ_FULL") &&
+				scriptArgs[2] === childKey
+			);
+		}).length;
+		expect(fullReads).toBe(0);
+		expect(registry.get("WindowWorker")?.activity).toBe("Review the change.");
+	}, 30_000);
+
+	it("keeps a U+FEFF that a read from an offset starts at, and ends a cut character in one U+FFFD", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, prefix } = serverRedis(REDIS_URL ?? "", cleanup);
+		const storage = await RedisSessionStorage.create({ client, prefix });
+		const header = JSON.stringify({ type: "session", version: 3, id: "bom", timestamp: "t0", cwd: "/cwd" });
+		const record = JSON.stringify({
+			type: "custom",
+			customType: "pad",
+			id: "pad",
+			parentId: null,
+			data: "\uFEFFp€q",
+		});
+		const body = `${header}\n${record}\n`;
+		const size = Buffer.byteLength(body);
+		const rest = body.slice(body.indexOf("\uFEFF"));
+		const euro = Buffer.byteLength(body.slice(0, body.indexOf("€")));
+		await storage.writeText("/s/bom.jsonl", body);
+
+		expect({
+			from: await storage.readTextFrom("/s/bom.jsonl", size - Buffer.byteLength(rest)),
+			tail: (await storage.readTextSlices("/s/bom.jsonl", 0, Buffer.byteLength(rest)))[1],
+			// The roster's window read takes a trailing U+FFFD for a cut character and reads that character again.
+			cut: await storage.readTextFrom("/s/bom.jsonl", euro, 2),
+		}).toEqual({ from: { text: rest, size }, tail: rest, cut: { text: "\uFFFD", size } });
+	}, 30_000);
 });

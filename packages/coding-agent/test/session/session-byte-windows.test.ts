@@ -9,9 +9,10 @@
  * title moved into the read, each backend keeps its own: those answers are the
  * named exceptions in {@link EXCEPTIONS}, each with its reason. The cases of
  * untitled bodies pass unchanged on the commit before that move, except a
- * body that starts with a byte-order mark: a suffix or window read from an
+ * body that starts with a byte-order mark (a suffix or window read from an
  * offset on file and SQL storage, and a slice of memory storage, now keep its
- * U+FEFF as the text's own character.
+ * U+FEFF as the text's own character), and Redis storage's windows from a
+ * negative offset, which its own `readFrom` now places.
  *
  * A window's offset or limit that is not a whole number follows one rule on
  * every backend and window read (`byteOffset`, `byteLimit`): NaN or a limit
@@ -107,8 +108,10 @@ interface Rules {
 	readonly suffixDecoding: BomDecoding;
 	/** A slice's suffix is cut from the stored bytes, not from the text with its title slot. */
 	readonly storedSuffix: boolean;
-	/** Where a window read (`readTextFrom`, `readSessionTextFrom`) places a negative offset. */
-	readonly negativeOffset: "from the end" | "at byte 0" | "nowhere";
+	/** Where a window read (`readTextFrom`, `readSessionTextFrom`) of a session with title metadata places a negative offset. */
+	readonly negativeOffset: NegativeOffset;
+	/** Where such a read of a session without title metadata places one. */
+	readonly untitledNegativeOffset: NegativeOffset;
 	/** How a window's bytes become text. */
 	readonly windowDecoding: BomDecoding;
 }
@@ -116,22 +119,26 @@ interface Rules {
 /** How bytes become text: as they are, or with a byte-order mark that starts them dropped. */
 type BomDecoding = "keeps a byte-order mark" | "drops a byte-order mark";
 
+/** Where a window read places a negative offset (see {@link expectedWindow}). */
+type NegativeOffset = "from the end" | "at byte 0" | "nowhere" | "as Redis GETRANGE places it";
+
 const REFERENCE_RULES: Rules = {
 	readTextDropsBom: false,
 	prefixDecoding: "keeps a byte-order mark",
 	suffixDecoding: "keeps a byte-order mark",
 	storedSuffix: false,
 	negativeOffset: "from the end",
+	untitledNegativeOffset: "from the end",
 	windowDecoding: "keeps a byte-order mark",
 };
 
 type BackendName = "memory" | "file" | "sqlite" | "postgres" | "mysql" | "redis (fake)" | "redis (server)";
 const SQL_BACKENDS: readonly BackendName[] = ["sqlite", "postgres", "mysql"];
-const INDEXED_BACKENDS: readonly BackendName[] = [...SQL_BACKENDS, "redis (fake)", "redis (server)"];
+const REDIS_BACKENDS: readonly BackendName[] = ["redis (fake)", "redis (server)"];
+const INDEXED_BACKENDS: readonly BackendName[] = [...SQL_BACKENDS, ...REDIS_BACKENDS];
 
 /**
- * The answers a backend gives that the reference does not, each what that backend's reads gave before the title
- * moved into the read, kept, with why.
+ * The answers a backend gives that the reference does not, each kept, with why.
  */
 const EXCEPTIONS: ReadonlyArray<{ backends: readonly BackendName[]; rules: Partial<Rules>; reason: string }> = [
 	{
@@ -147,14 +154,20 @@ const EXCEPTIONS: ReadonlyArray<{ backends: readonly BackendName[]; rules: Parti
 	},
 	{
 		backends: ["file"],
-		rules: { negativeOffset: "nowhere" },
+		rules: { negativeOffset: "nowhere", untitledNegativeOffset: "nowhere" },
 		reason: "a window from a negative offset reads nothing: Bun's file slice reads nothing from a negative start",
 	},
 	{
-		backends: SQL_BACKENDS,
-		rules: { negativeOffset: "at byte 0" },
+		backends: INDEXED_BACKENDS,
+		rules: { negativeOffset: "at byte 0", untitledNegativeOffset: "at byte 0" },
 		reason:
-			"a window is read from a stored position: a negative offset reads from byte 0, and a window that ends at or before byte 0 reads nothing",
+			"a window is read from a stored position (the backend's own readFrom): a negative offset reads from byte 0, and a window that ends at or before byte 0 reads nothing",
+	},
+	{
+		backends: REDIS_BACKENDS,
+		rules: { untitledNegativeOffset: "as Redis GETRANGE places it" },
+		reason:
+			"a window of a session without title metadata is the one GETRANGE gives, as Redis storage's reads from an offset always gave it: a negative offset counts from the end",
 	},
 	{
 		backends: INDEXED_BACKENDS,
@@ -179,6 +192,21 @@ function decode(bytes: Buffer, dropsBom: boolean): string {
 /** The whole bytes a window of at most `maxBytes` holds: none for a count that is not positive. */
 function windowBytes(maxBytes: number): number {
 	return maxBytes > 0 ? Math.trunc(maxBytes) : 0;
+}
+
+/**
+ * The bytes Redis GETRANGE gives of `text` for a window from byte `from` of at most `limit` bytes, asked as Redis
+ * storage asks for one: through the window's last byte (`from + limit - 1`), through byte -1 (the last) without a
+ * limit, and nothing for a limit of 0. GETRANGE counts a negative index from the end, then clamps each to the text.
+ */
+function getrangeWindow(text: Buffer, from: number, limit: number | undefined): Buffer {
+	const none = text.subarray(0, 0);
+	if (limit === 0) return none;
+	const last = limit === undefined ? -1 : from + limit - 1;
+	if (from < 0 && last < 0 && from > last) return none;
+	const start = Math.max(0, from < 0 ? text.length + from : from);
+	const end = Math.min(text.length - 1, Math.max(0, last < 0 ? text.length + last : last));
+	return start > end ? none : text.subarray(start, end + 1);
 }
 
 /** The reference `readTextSlices`: the first `prefixBytes` and last `suffixBytes` of the text's bytes. */
@@ -242,7 +270,7 @@ const NOT_WHOLE_WINDOW: readonly [number, number] = [1.75, 1.75];
 /**
  * The reference `readTextFrom`: the bytes `Uint8Array.subarray(offset, offset + maxBytes)` cuts from the text's
  * bytes, the offset and the limit made whole first (a limit not above 0 read as 0, an offset NaN as 0), a negative
- * offset placed by the backend's rule, and the text's size.
+ * offset placed by the backend's rule for a session with title metadata or without, and the text's size.
  */
 function expectedWindow(
 	body: Body,
@@ -253,11 +281,13 @@ function expectedWindow(
 	const text = textOf(body);
 	const from = Math.trunc(offset) || 0;
 	const limit = maxBytes === undefined ? undefined : windowBytes(maxBytes);
+	const negative = body.retitle ? rules.negativeOffset : rules.untitledNegativeOffset;
 	let window = text.subarray(from, limit === undefined ? undefined : from + limit);
-	if (from < 0 && rules.negativeOffset === "nowhere") window = text.subarray(0, 0);
-	if (from < 0 && rules.negativeOffset === "at byte 0") {
+	if (from < 0 && negative === "nowhere") window = text.subarray(0, 0);
+	if (from < 0 && negative === "at byte 0") {
 		window = limit === undefined || from + limit > 0 ? text.subarray(0, limit) : text.subarray(0, 0);
 	}
+	if (from < 0 && negative === "as Redis GETRANGE places it") window = getrangeWindow(text, from, limit);
 	return { text: decode(window, rules.windowDecoding === "drops a byte-order mark"), size: text.length };
 }
 
