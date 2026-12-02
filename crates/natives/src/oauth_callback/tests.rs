@@ -157,7 +157,41 @@ fn prepare_failure_releases_lease_and_removes_private_artifacts() {
 	let failing = core(home.clone(), environment(&[("TEST_PREPARE_FAIL", "1")]));
 	assert!(start_blocking(&failing, CancelToken::default()).is_err());
 	let succeeding = core(home.clone(), environment(&[]));
-	let mut registration = active(start_blocking(&succeeding, CancelToken::default()).unwrap());
+	let started = start_blocking(&succeeding, CancelToken::default());
+	if let Err(error) = &started {
+		// DIAGNOSTIC (not for review): which processes hold the lease file.
+		let lease = storage_root(&fs::canonicalize(&home).unwrap(), "omp-test").join("lease");
+		let mut holders = Vec::new();
+		let mut children = Vec::new();
+		let me = std::process::id().to_string();
+		for entry in fs::read_dir("/proc").unwrap().flatten() {
+			let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
+			let stat = fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+			let ppid = stat.rsplit_once(") ").and_then(|(_, rest)| rest.split(' ').nth(1));
+			if ppid == Some(me.as_str()) {
+				let cmd = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+				children.push(format!("pid {pid} cmdline {:?}", String::from_utf8_lossy(&cmd)));
+			}
+			let Ok(fds) = fs::read_dir(entry.path().join("fd")) else { continue };
+			for fd in fds.flatten() {
+				if fs::read_link(fd.path()).is_ok_and(|target| target == lease) {
+					let exe = fs::read_link(entry.path().join("exe")).ok();
+					let cmd = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+					let stat = fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+					holders.push(format!(
+						"pid {pid} fd {:?} exe {exe:?} cmdline {:?} stat {stat}",
+						fd.file_name(),
+						String::from_utf8_lossy(&cmd)
+					));
+				}
+			}
+		}
+		panic!(
+			"PROBE {error}; self {me} holders of {}: {holders:#?}; children: {children:#?}",
+			lease.display()
+		);
+	}
+	let mut registration = active(started.unwrap());
 	cleanup_registration(&mut registration, CancelToken::default()).unwrap();
 	fs::remove_dir_all(home).unwrap();
 }
