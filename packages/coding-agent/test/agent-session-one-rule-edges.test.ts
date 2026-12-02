@@ -3,8 +3,9 @@
  * primary once its cooldown has ended, else on the first model of its chain that is not cooling,
  * waiting for the soonest cooldown only when every model is cooling.
  *
- * - A turn an idle extension message starts (`triggerTurn`) whose turn start an abort ends keeps
- *   its message in the session, whichever way it was sent.
+ * - A turn an idle extension message starts (`triggerTurn`) whose turn start an abort ends, or
+ *   whose usage preflight a fail-closed reserve policy refuses, keeps its message in the session,
+ *   whichever way it was sent, and the sender learns that no turn ran.
  * - An IRC wake and an idle background delivery start their turns as a prompt does.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
@@ -53,7 +54,7 @@ describe("the turn start of turns a prompt does not start", () => {
 	});
 
 	/** A session on PRIMARY whose chain names FALLBACK; `requested` records each model request. */
-	function startSession() {
+	function startSession(extraSettings: Record<string, unknown> = {}) {
 		const requested: string[] = [];
 		const mock = createMockModel({ handler: { content: ["ok"] } });
 		const agent = new Agent({
@@ -69,6 +70,7 @@ describe("the turn start of turns a prompt does not start", () => {
 			"retry.baseDelayMs": 1,
 			"retry.modelFallback": true,
 			"retry.fallbackChains": { [formatModelString(PRIMARY)]: [formatModelString(FALLBACK)] },
+			...extraSettings,
 		});
 		settings.setModelRole("default", formatModelString(PRIMARY));
 		const sessionManager = SessionManager.inMemory();
@@ -103,6 +105,36 @@ describe("the turn start of turns a prompt does not start", () => {
 			await live.abort();
 
 			expect(await sent).toBe(false);
+			expect(requested).toEqual([]);
+			expect(live.messages.some(message => message.role === "custom" && message.customType === "probe")).toBe(true);
+			expect(
+				sessionManager.getEntries().some(entry => entry.type === "custom_message" && entry.customType === "probe"),
+			).toBe(true);
+		});
+	});
+
+	describe("an idle extension message whose usage preflight a fail-closed reserve policy refuses", () => {
+		it.each([
+			{ caller: "default", deliverAs: undefined },
+			{ caller: "nextTurn", deliverAs: "nextTurn" },
+			{ caller: "aside", deliverAs: "aside" },
+		] as const)("keeps the message in the session and reports no turn ($caller)", async ({ deliverAs }) => {
+			const { live, sessionManager, requested } = startSession({
+				"retry.usageAwareFallback": true,
+				"retry.usageReservePolicy": "fail-closed",
+			});
+			vi.spyOn(modelRegistry.authStorage.health, "model").mockResolvedValue({
+				state: "depleted",
+				accounts: [{ credentialId: 1, credentialType: "oauth", state: "depleted" }],
+			});
+
+			const sent = await live.sendCustomMessage(
+				{ customType: "probe", content: "act on the probe", display: false },
+				{ triggerTurn: true, ...(deliverAs && { deliverAs }) },
+			);
+			await live.waitForIdle();
+
+			expect(sent).toBe(false);
 			expect(requested).toEqual([]);
 			expect(live.messages.some(message => message.role === "custom" && message.customType === "probe")).toBe(true);
 			expect(
