@@ -153,12 +153,29 @@ async fn a_closed_descriptor_stays_closed_in_an_external_command() {
 /// process, and each failure records the diagnostic the shell printed for
 /// it, read from the run's trace (the script closes stderr, where the
 /// diagnostic would go), and every process that holds `sc` open when the
-/// run has returned.
+/// run has returned. V2: a thread of the test forks `/bin/true` the whole
+/// time, as other tests' threads fork their programs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_descriptor_stays_closed_in_a_script_the_kernel_refused() {
 	const ROUNDS: usize = 300;
 	const SCRIPT: &str = "printf '%s\\n' \"/bin/sh -c 'exec 9>&2'\" 'if [ $? -ne 0 ]; then echo \
 	                      fd2-closed; else echo fd2-open; fi' > sc; chmod +x sc; ./sc 2>&- > out";
+	let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let forker = {
+		let stop = stop.clone();
+		std::thread::spawn(move || {
+			let mut children = 0usize;
+			while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+				let mut cmd = std::process::Command::new("/bin/true");
+				// SAFETY: the hook does nothing; it makes std fork and exec, as the
+				// shell's own spawns with a process group do.
+				unsafe { std::os::unix::process::CommandExt::pre_exec(&mut cmd, || Ok(())) };
+				let _ = cmd.status();
+				children += 1;
+			}
+			children
+		})
+	};
 	let mut failures = Vec::new();
 	let mut by_diag = std::collections::BTreeMap::<String, usize>::new();
 	for round in 0..ROUNDS {
@@ -199,10 +216,17 @@ async fn a_closed_descriptor_stays_closed_in_a_script_the_kernel_refused() {
 			holders(&sc)
 		));
 	}
-	println!("repro: {} of {ROUNDS} rounds failed; by diagnostic: {by_diag:?}", failures.len());
+	stop.store(true, std::sync::atomic::Ordering::Relaxed);
+	let children = forker.join().expect("forker");
+	println!(
+		"repro: {} of {ROUNDS} rounds failed beside {children} forked children; by diagnostic: \
+		 {by_diag:?}",
+		failures.len()
+	);
 	assert!(
 		failures.is_empty(),
-		"repro: {} of {ROUNDS} rounds failed; by diagnostic: {by_diag:?}\n{}",
+		"repro: {} of {ROUNDS} rounds failed beside {children} forked children; by diagnostic: \
+		 {by_diag:?}\n{}",
 		failures.len(),
 		failures.join("\n")
 	);
