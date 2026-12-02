@@ -41,12 +41,9 @@ mod time;
 mod timeout;
 mod urlmap;
 
-use std::{collections::VecDeque, sync::Arc, task::Waker, time::Duration};
+use std::{collections::VecDeque, io, sync::Arc, task::Waker, time::Duration};
 #[cfg(unix)]
-use std::{
-	io,
-	task::{Context, Poll},
-};
+use std::task::{Context, Poll};
 
 use bstr::{BStr, BString, ByteSlice};
 use parking_lot::Mutex;
@@ -56,7 +53,7 @@ use crate::bash::{ExitStatus, ProcEvent, Signal};
 use crate::{
 	bash::{
 		CallId, CallOutcome, ControlHandle, Cx, ExtProc, IoPoll, Lineage, NativeRef, ProcUsage,
-		RunId, Script, Shell, ShellApi, ToolCall, ToolRef,
+		RunId, Script, Shell, ShellApi, ToolCall, ToolRef, diag::strerror,
 	},
 	commands::CommandSlot,
 	extras::{ExtrasGate, ReportedError, Speech},
@@ -688,20 +685,10 @@ impl Child {
 		if self.measured {
 			turn.log.measure(self.label);
 		}
-		// A function or a builtin runs as `"$@"`; any other name is a program.
-		let program = match argv.first() {
-			Some(name) if self.reports => {
-				!api.has_function(name.as_bstr()) && !extra::runs_in_process(name, turn.config)
-			},
-			_ => false,
-		};
-		let source = if program {
-			// Quoted, so no alias applies; `builtin`, so no function named
-			// `exec` runs.
-			format!("\\builtin exec -- \"$@\"{redirect}")
-		} else {
-			format!("\"$@\"{redirect}")
-		};
+		// A function, builtin, or non-deferred host command runs as `"$@"`;
+		// any other command is a program.
+		let program = self.reports && api.runs_as_program(&argv);
+		let (source, refusal_to_host, as_program) = child_command(program, cfg!(unix), redirect);
 		let mut script = Script::command(source.into_bytes());
 		script.args = Some(argv);
 		// The command's environment, per-command assignments included.
@@ -710,8 +697,8 @@ impl Child {
 			.iter()
 			.map(|(name, value)| (BString::from(name), BString::from(value)))
 			.collect();
-		script.refusal_to_host = program;
-		script.as_program = program;
+		script.refusal_to_host = refusal_to_host;
+		script.as_program = as_program;
 		self.status = None;
 		self.refusal = None;
 		let lineage = Lineage { label: self.label, detached };
@@ -738,14 +725,32 @@ impl Child {
 		self.run.filter(|_| self.status.is_none())
 	}
 
-	/// Once the subshell ended: the `strerror` text of the program it could
-	/// not run, which `timeout` and `nohup` print as GNU's do (`failed to run
-	/// command`); `None` after the first call. The run's status is then
-	/// `execvp`'s: 127 for `ENOENT`, else 126.
-	fn cannot_run(&mut self) -> Option<std::borrow::Cow<'static, str>> {
+	/// Once the subshell ended: GNU's `"{tool}: failed to run command
+	/// '{name}': {error}\n"` line for the program it could not run; `None`
+	/// after the first call. The run's status is then `execvp`'s: 127 for
+	/// `ENOENT`, else 126.
+	fn cannot_run(&mut self, tool: &str, name: &[u8]) -> Option<String> {
 		let errno = self.refusal.take()?;
-		Some(crate::bash::diag::strerror(&std::io::Error::from_raw_os_error(errno)))
+		let text = strerror(&io::Error::from_raw_os_error(errno));
+		Some(format!("{tool}: failed to run command '{}': {text}\n", name.to_str_lossy()))
 	}
+}
+
+/// The subshell source and flags (`refusal_to_host`, `as_program`) for a
+/// tool's child. Only Unix hands a failed `exec` back to the host as an
+/// `errno`; on other platforms the child keeps `"$@"` so the existing
+/// not-found wording stays, while `as_program` still drops `xtrace` and
+/// shell traps for external programs.
+fn child_command(program: bool, unix: bool, redirect: &str) -> (String, bool, bool) {
+	let exec = unix && program;
+	let source = if exec {
+		// Quoted, so no alias applies; `builtin`, so no function named
+		// `exec` runs.
+		format!("\\builtin exec -- \"$@\"{redirect}")
+	} else {
+		format!("\"$@\"{redirect}")
+	};
+	(source, exec, program)
 }
 
 /// Output a tool writes to the caller's fds, in order, without blocking.
@@ -986,5 +991,13 @@ mod tests {
 			let on = |name: &str| flag_on(pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| *v));
 			assert_eq!(builtins(on), resolved, "{pairs:?}");
 		}
+	}
+
+	#[test]
+	fn child_command_only_uses_exec_handoff_on_unix() {
+		assert_eq!(child_command(true, true, ""), (r#"\builtin exec -- "$@""#.into(), true, true));
+		assert_eq!(child_command(true, false, ""), (r#""$@""#.into(), false, true));
+		assert_eq!(child_command(false, true, ">&2"), (r#""$@">&2"#.into(), false, false));
+		assert_eq!(child_command(false, false, ""), (r#""$@""#.into(), false, false));
 	}
 }
