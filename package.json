@@ -160,7 +160,11 @@
 		"gen:bundle": "bun --cwd=packages/coding-agent run gen:bundle",
 		"gen:rpc": "bun --cwd=packages/coding-agent run gen:rpc",
 		"gen:glyphs": "bun --cwd=packages/tui run gen:glyphs",
-		"check-spoofed-versions": "bun scripts/check-spoofed-versions.ts"
+		"check-spoofed-versions": "bun scripts/check-spoofed-versions.ts",
+		"wip:4167-windows": "apt-get -qq install -y --no-install-recommends gcc-mingw-w64-x86-64 >/dev/null && rustup target add x86_64-pc-windows-gnu && cargo check -p omp-xfs -p omp-ast -p omp-builtins --tests --target x86_64-pc-windows-gnu",
+		"wip:4167-ast-win": "bash -c 'apt-get -qq install -y --no-install-recommends gcc-mingw-w64-x86-64 >/dev/null && rustup target add x86_64-pc-windows-gnu && (set -o pipefail; cargo check -p omp-ast --tests --target x86_64-pc-windows-gnu 2>&1 | tee /work/ast-win.log) && ! grep -qE \"^warning:.*omp-ast|crates/ast/\" /work/ast-win.log && cargo test -p omp-ast --lib -- search::tests::'",
+		"wip:4167-named-3x": "bash -c 'for i in 1 2 3; do echo \"=== named-rust-run $i/3 ===\"; cargo test -p omp-xfs -p omp-ast -p omp-builtins -p omp-natives --lib -- writes_beneath_a_root_follow_no_symlink removals_beneath_a_root_follow_no_symlink open_dir_unlinked_refuses_a_final_symlink provider_writes_refuse_a_final_symlink read_more_continues_at_the_end_of_what_was_read tree_follow_never_refuses_a_root_swapped_for_a_symlink_after_its_check file_filtered_symlinks_keep_target_metadata_and_exclude_dangling_links search::tests:: delete_removes_no_file_through_a_directory_swapped_after_the_listing delete_removes_nothing_through_an_operand_swapped_for_a_symlink delete_leaves_only_the_operand_spelled_dot recursive_grep_reads_no_file_through_a_directory_swapped_after_the_walk recursive_grep_skips_a_file_swapped_for_a_symlink_after_the_walk a_search_that_fails_after_printing_keeps_its_group_separators rg_reads_no_file_through_a_directory_swapped_after_the_walk glob::tests:: || exit 1; done && TMPDIR=/dev/shm cargo test -p omp-ast -p omp-natives --lib -- --show-output search_reports_a_sparse_file_beyond_the_address_space_and_goes_on a_sparse_file_beyond_the_address_space_fails_with_out_of_memory'",
+		"wip:4167-whole-lib": "cargo test -p omp-xfs -p omp-ast -p omp-natives --lib && cargo test -p omp-builtins --lib -- find:: grep:: rg:: ast_grep::"
 	},
 	"devDependencies": {
 		"@types/bun": "catalog:",
