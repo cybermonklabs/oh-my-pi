@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed commands that the embedded shell's `env`, `xargs`, `find -exec` and other utilities run seeing the calling shell's functions, aliases, DEBUG, ERR and RETURN traps, `set -x` and `enable -n`. They now start as a real `env` or `xargs` starts its command: a caller's function or alias named `exec` or `command` no longer runs once for each command, `set -x` no longer traces them, and the caller's traps no longer fire in them. Exported functions still reach programs in the environment.
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes
