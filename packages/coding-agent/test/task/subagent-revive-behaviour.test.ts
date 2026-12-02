@@ -420,7 +420,9 @@ describe("a spawn's own limit of 3000 ms through runStructuredSubagent, the sett
 
 /**
  * Models of the requests of `id`'s next wake turn on `revived`, whose first attempt the provider refuses with
- * a retryable error.
+ * a retryable error: every attempt of the turn, its retry included. The session's retry runs after the agent
+ * loop of the refused attempt has ended, so the wait is for the session to settle, not only its agent: the
+ * refused model's cooldown and the retry's request then both belong to this wake.
  */
 async function wakeModelsAfterRefusal(env: ReviveEnv, revived: RevivedSubagent, id: string): Promise<string[]> {
 	const from = env.requests.length;
@@ -431,6 +433,7 @@ async function wakeModelsAfterRefusal(env: ReviveEnv, revived: RevivedSubagent, 
 		return { throw: "overloaded_error: provider returned error 503" };
 	};
 	await wakeWithin(env, revived.session, id);
+	await revived.session.waitForIdle();
 	env.respond = undefined;
 	return env.requests.slice(from).map(request => request.model);
 }
@@ -455,7 +458,8 @@ describe("a retryable failure after either revive", () => {
 		}
 		warmModels = await wakeModelsAfterRefusal(env, await env.revive("RetryWarm"), "RetryWarm");
 		// The warm wake's refusal cooled the spawn's model, and the cold revive runs in the same process. That
-		// cooldown, which only its time ends, is past before the cold wake, so both wakes start on the spawn's model.
+		// cooldown, which only its time ends, is past before the cold wake, so both wakes start on the spawn's model:
+		// inside it, a turn starts on the next model of its chain.
 		const realNow = Date.now.bind(Date);
 		const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 10 * 60 * 1000);
 		try {
