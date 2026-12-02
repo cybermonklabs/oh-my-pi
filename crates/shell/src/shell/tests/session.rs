@@ -1950,7 +1950,7 @@ async fn cancellation_allows_background_term_cleanup_while_builtin_is_running() 
 	fs::write(
 		&script,
 		"trap ': > trapped; while [ ! -e release ]; do sleep 0.01; done; printf cleaned >> cleaned; \
-		 exit 0' TERM\n: > ready\nwhile :; do :; done\n",
+		 exit 0' TERM\n: > not-ready\nwhile :; do :; done\n",
 	)
 	.expect("cleanup script");
 	let shell = shell_with_cancel_grace(None, LONG_GRACE);
