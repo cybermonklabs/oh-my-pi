@@ -1,4 +1,6 @@
 #!/usr/bin/env bun
+// WIP control, not for merging: an early dotenv load planted in the CLI entry.
+import "@oh-my-pi/pi-utils/env";
 // Strip macOS malloc-stack-logging vars in the parent entrypoint, before any
 // subprocess/worker spawn. libmalloc reads MallocStackLogging /
 // MallocStackLoggingNoCompact during malloc bootstrap (pre-main) in every child
