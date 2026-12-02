@@ -1356,8 +1356,18 @@ export class AdvisorRuntime {
 				}
 				// The batch carries the primary's transcript, refused content included: after a
 				// cyber-policy refusal it goes to no OpenAI route. The host walks the advisor to an
-				// open fallback, or the batch is held until the closure's cooldown ends.
-				if (this.host.ensureOpenRoute && !(await this.host.ensureOpenRoute(iterationAbort.signal))) {
+				// open fallback (waiting for the soonest cooldown when every route is cooling), or the
+				// batch is held until the closure's cooldown ends.
+				const routeOpen = !this.host.ensureOpenRoute || (await this.host.ensureOpenRoute(iterationAbort.signal));
+				// A reset, dispose or session transition during that walk or wait supersedes the batch
+				// as one during its collection does.
+				if (this.#epoch !== epoch) continue;
+				if (this.#sessionTransitionPaused) {
+					this.#restoreSeenContextInFlight();
+					this.#pending.unshift(...popped);
+					continue;
+				}
+				if (!routeOpen) {
 					this.#restoreSeenContextInFlight();
 					this.#pending.unshift(...popped);
 					this.#heldForClosedRoute = true;

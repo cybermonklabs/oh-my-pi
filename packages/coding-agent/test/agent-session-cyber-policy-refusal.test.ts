@@ -1848,7 +1848,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 				primary: sonnet,
 				chains: { [selector(sonnet)]: [selector(opus)] },
 				maxRetries: 0,
-				answer: model => (model.id === sonnet.id && requested.length === 0 ? OVERLOADED : { content: ["ok"] }),
+				answer: (model, attempt) => (model.id === sonnet.id && attempt === 1 ? OVERLOADED : { content: ["ok"] }),
 				sessionManager: ext.sessionManager,
 				extensionRunner: ext.extensionRunner,
 			});
@@ -1924,7 +1924,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 				primary: sonnet,
 				chains: { [selector(sonnet)]: [selector(opus)] },
 				maxRetries: 0,
-				answer: model => (model.id === sonnet.id && requested.length === 0 ? OVERLOADED : { content: ["ok"] }),
+				answer: (model, attempt) => (model.id === sonnet.id && attempt === 1 ? OVERLOADED : { content: ["ok"] }),
 			});
 			await live.prompt("Fail on Sonnet");
 			await live.waitForIdle();

@@ -5,6 +5,8 @@
  *   batch, even when each one's cooldown ends during the other's request.
  * - Before a batch is sent, an advisor on a route in its cooldown (another session sharing the
  *   registry cooled it) moves to a free model of its chain, as a turn of the main session does.
+ *   When every route is cooling it sends to none of them: it waits for the soonest cooldown to
+ *   end and sends to the route that frees.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -66,6 +68,7 @@ describe("an advisor's routes within one batch", () => {
 	 */
 	function startSession(chains: Record<string, string[]>, fails: (index: number, selector: string) => boolean) {
 		const requests: string[] = [];
+		const requestTimes: number[] = [];
 		const advisorMock = createMockModel();
 		const agent = new Agent({
 			getApiKey: model => `${model.provider}-test-key`,
@@ -88,6 +91,7 @@ describe("an advisor's routes within one batch", () => {
 			advisorStreamFn: (model, context, options) => {
 				const selector = formatModelString(model);
 				const index = requests.push(selector) - 1;
+				requestTimes.push(Date.now());
 				if (index < REQUEST_CAP && fails(index, selector)) {
 					advisorMock.push({ throw: "overloaded_error: provider returned error 503" });
 				} else {
@@ -104,7 +108,7 @@ describe("an advisor's routes within one batch", () => {
 			}
 		});
 		expect(live.setAdvisorEnabled(true)).toBe(true);
-		return { live, requests, settled: settled.promise };
+		return { live, requests, requestTimes, settled: settled.promise };
 	}
 
 	it("ends a batch that two failing routes keep failing, even when each cooldown ends during the other's request", async () => {
@@ -145,4 +149,29 @@ describe("an advisor's routes within one batch", () => {
 
 		expect(requests).toEqual([formatModelString(ADVISOR_FALLBACK)]);
 	});
+
+	// Real time: the advisor waits on a timer for a cooldown a few hundred ms long.
+	it.each([
+		{ freed: "fallback", primaryCoolsMs: 400, fallbackCoolsMs: 150 },
+		{ freed: "primary", primaryCoolsMs: 150, fallbackCoolsMs: 60 * 60_000 },
+	] as const)(
+		"waits for the soonest cooldown when every route is cooling, then sends to the route it frees ($freed)",
+		async ({ freed, primaryCoolsMs, fallbackCoolsMs }) => {
+			const chains = { advisor: [formatModelString(ADVISOR_FALLBACK)] };
+			const { live, requests, requestTimes, settled } = startSession(chains, () => false);
+			// Another session sharing the registry cooled both of the advisor's routes.
+			const startedAt = Date.now();
+			modelRegistry.suppressSelector(formatModelString(ADVISOR_PRIMARY), startedAt + primaryCoolsMs);
+			modelRegistry.suppressSelector(formatModelString(ADVISOR_FALLBACK), startedAt + fallbackCoolsMs);
+			const freedRoute = freed === "fallback" ? ADVISOR_FALLBACK : ADVISOR_PRIMARY;
+			const freedAt = startedAt + Math.min(primaryCoolsMs, fallbackCoolsMs);
+
+			await live.prompt("Review this turn");
+			await live.waitForIdle();
+			await withTimeout(settled, WAIT_MS, "The advisor did not answer");
+
+			expect(requests).toEqual([formatModelString(freedRoute)]);
+			expect(requestTimes[0]).toBeGreaterThanOrEqual(freedAt);
+		},
+	);
 });
