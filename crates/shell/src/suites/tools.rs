@@ -492,3 +492,14 @@ async fn kill_refuses_pi_and_its_ancestors() {
 	assert_eq!(r.stdout, "child=0\n", "{}", r.stderr);
 	assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
 }
+
+/// EVIDENCE (not part of the change): a test that never returns, for
+/// nextest's `slow-timeout` of `[profile.default]`. It waits outside
+/// `testkit::wait`, so `WAIT_BOUND` cannot end it.
+#[test]
+#[ignore = "evidence: hangs until the runner ends it"]
+fn f7b_evidence_hung_test_never_returns() {
+	loop {
+		std::thread::sleep(Duration::from_secs(1));
+	}
+}
