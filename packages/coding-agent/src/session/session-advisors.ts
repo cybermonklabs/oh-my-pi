@@ -143,6 +143,15 @@ const ADVISOR_CODEX_SSE_MAX_ATTEMPTS = 1;
 const ADVISOR_SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 
 /**
+ * The wait before reading the cooldowns again when the soonest one has ended but its route still
+ * reads as held (a hold's notice not yet in), so the wait yields to a timer instead of spinning.
+ * Mirrors turn-recovery's `EXPIRED_COOLDOWN_RECHECK_MS`.
+ */
+const ADVISOR_COOLDOWN_RECHECK_MS = 25;
+/** The longest delay a timer takes (2^31 - 1 ms, about 24.8 days); a longer cooldown is waited in steps. */
+const ADVISOR_MAX_TIMER_MS = 2_147_483_647;
+
+/**
  * Decide whether an advisor should wait out a usage-limit block and retry the
  * turn instead of latching {@link AdvisorRuntime}'s permanent quota state.
  *
@@ -2313,30 +2322,92 @@ export class SessionAdvisors {
 
 	/**
 	 * Before a batch is sent: an advisor on a route in its cooldown (another session sharing the
-	 * registry may have cooled it) or one a cyber-policy refusal closed walks to a free fallback. With
-	 * none, a cooling route still takes the batch, while a closed one returns false so the runtime
-	 * holds the batch until a person's next prompt.
+	 * registry may have cooled it) or one a cyber-policy refusal closed walks to a free fallback.
+	 * When every route the walk could take is cooling too, it waits for the soonest cooldown to end
+	 * (the batch's abort ends the wait) and chooses again; a cooling route takes the batch only when
+	 * its chain names no other route that a wait could free. With no open fallback, a closed route
+	 * returns false so the runtime holds the batch until a person's next prompt.
 	 */
 	async #ensureAdvisorOpenRoute(advisor: ActiveAdvisor, signal: AbortSignal): Promise<boolean> {
-		const currentModel = advisor.agent.state.model;
-		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
-		const closed = this.#host.cyberPolicyClosure().isClosed(currentModel);
-		if (!closed) {
-			const current = parseRetryFallbackSelector(currentSelector, this.#host.modelRegistry);
-			if (!current || !this.#host.isRetryFallbackEntrySuppressed(current, currentModel)) return true;
+		try {
+			for (;;) {
+				const currentModel = advisor.agent.state.model;
+				const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
+				const closed = this.#host.cyberPolicyClosure().isClosed(currentModel);
+				const current = parseRetryFallbackSelector(currentSelector, this.#host.modelRegistry);
+				if (!closed && (!current || !this.#host.isRetryFallbackEntrySuppressed(current, currentModel))) {
+					return true;
+				}
+				const retrySettings = cfgRetry.get(this.#host.settings);
+				if (!retrySettings.enabled || !retrySettings.modelFallback) return !closed;
+				const chainKeys = this.#host.retryFallbackChainKeys(currentSelector, currentModel, {
+					pinnedRole: advisor.retryFallback?.role,
+					roleHint: "advisor",
+				});
+				if (
+					await this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
+						reason: closed
+							? "OpenAI refused this turn's content (cyber_policy)"
+							: "The advisor's model is in its cooldown.",
+					})
+				) {
+					return true;
+				}
+				if (closed) return false;
+				if (!current) return true;
+				const endsAt = this.#soonestAdvisorCooldownEnd(advisor, chainKeys, current, currentModel);
+				if (endsAt === undefined) return true;
+				const delayMs = endsAt - Date.now();
+				await scheduler.wait(delayMs > 0 ? Math.min(delayMs, ADVISOR_MAX_TIMER_MS) : ADVISOR_COOLDOWN_RECHECK_MS, {
+					signal,
+				});
+			}
+		} catch (error) {
+			// The batch's abort (a reset, a dispose, a session transition) ended the wait or the walk's key
+			// reads; the runtime reads which and requeues or drops the batch.
+			if (signal.aborted) return true;
+			throw error;
 		}
-		const retrySettings = cfgRetry.get(this.#host.settings);
-		if (!retrySettings.enabled || !retrySettings.modelFallback) return !closed;
-		const chainKeys = this.#host.retryFallbackChainKeys(currentSelector, currentModel, {
-			pinnedRole: advisor.retryFallback?.role,
-			roleHint: "advisor",
-		});
-		const switched = await this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
-			reason: closed
-				? "OpenAI refused this turn's content (cyber_policy)"
-				: "The advisor's model is in its cooldown.",
-		});
-		return switched || !closed;
+	}
+
+	/**
+	 * The soonest end of a cooldown among the advisor's route (`current`) and the candidates of
+	 * `chainKeys` that are in theirs and that this batch may still take: a registry cooldown or the
+	 * cyber_policy hold. Undefined when no such candidate is cooling, so no wait can free one.
+	 */
+	#soonestAdvisorCooldownEnd(
+		advisor: ActiveAdvisor,
+		chainKeys: readonly string[],
+		current: RetryFallbackSelector,
+		currentModel: Model,
+	): number | undefined {
+		const registry = this.#host.modelRegistry;
+		const closure = this.#host.cyberPolicyClosure();
+		const endOf = (selector: RetryFallbackSelector, model: Model): number | undefined => {
+			const ends = [
+				registry.selectorSuppressedUntil(selector.raw),
+				registry.selectorSuppressedUntil(formatModelStringWithRouting(model)),
+			].filter((end): end is number => end !== undefined);
+			if (ends.length > 0) return Math.max(...ends);
+			return closure.isClosed(model) ? closure.endsAt : undefined;
+		};
+		const currentKey = formatModelStringWithRouting(currentModel);
+		let soonest: number | undefined;
+		for (const role of chainKeys) {
+			for (const selector of this.#host.findRetryFallbackCandidates(role, current.raw, currentModel)) {
+				const resolved = resolveModelOverride([selector.raw], registry, this.#host.settings);
+				const candidate = resolved.model ?? registry.find(selector.provider, selector.id);
+				if (!candidate) continue;
+				const candidateKey = formatModelStringWithRouting(candidate);
+				if (candidateKey === currentKey || advisor.failedRoutes.has(candidateKey)) continue;
+				if (!this.#host.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
+				const end = endOf(selector, candidate);
+				if (end !== undefined) soonest = Math.min(soonest ?? end, end);
+			}
+		}
+		if (soonest === undefined) return undefined;
+		const own = endOf(current, currentModel);
+		return own === undefined ? soonest : Math.min(soonest, own);
 	}
 
 	/**

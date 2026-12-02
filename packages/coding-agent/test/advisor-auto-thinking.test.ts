@@ -220,6 +220,9 @@ describe("advisor auto thinking level", () => {
 		{ name: "leaves unverified thinking unset", unverified: true, revertPolicy: "never" },
 	] as const) {
 		it(`a fixed-effort advisor on an :auto fallback ${name}`, async () => {
+			// The registry is shared, and an advisor moves off a route in its cooldown before a batch: each
+			// variant starts with no cooldown the variant before it left.
+			modelRegistry.clearSuppressedSelectors();
 			const provider = "meta";
 			modelRegistry.registerProvider(provider, {
 				api: "openai-completions",
