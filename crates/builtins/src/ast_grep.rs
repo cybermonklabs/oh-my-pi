@@ -921,7 +921,10 @@ impl Input {
 				Ok(found) => candidates.extend(
 					found
 						.into_iter()
-						.map(|candidate| Candidate { display: display_path(operand, root_is_dir, &candidate), ..candidate }),
+						.map(|mut candidate| {
+							candidate.display = display_path(operand, root_is_dir, &candidate);
+							candidate
+						}),
 				),
 				Err(SearchError::Stopped) => return Err(1),
 				Err(SearchError::Root { error, .. }) => {

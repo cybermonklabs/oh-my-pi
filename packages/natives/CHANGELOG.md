@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `readFileBeneath` and `GlobMatch.symlink` so readers of `glob()` results can read listed files below the walked root without following symlinks the walk did not list.
+
 ### Changed
 
 - A directory walk that does not follow symlinks no longer reads a `.gitignore` or `.ignore` file inside the walked directory that is a symbolic link, as git 2.32 and later read no symlinked `.gitignore`. A symlinked `.git/info/exclude` is still read, as git reads it ([#21249](https://github.com/can1357/oh-my-pi/pull/21249) by [@sjawhar](https://github.com/sjawhar)).
@@ -9,6 +13,8 @@
 ### Fixed
 
 - `grep()` over a host directory without following symlinks no longer reads a file through a symlink swapped in after the walk listed it: the file opens below the walk's own open root, and a swapped directory makes that file's read fail instead of reaching outside the tree ([#21249](https://github.com/can1357/oh-my-pi/pull/21249) by [@sjawhar](https://github.com/sjawhar)).
+- `find -delete`, `grep -r`, `rg`, and `ast-grep` over a host directory without following symlinks no longer read, write, or remove files through a symlink swapped in after the walk listed them; `find -P` also refuses a starting point swapped for a symlink after its `lstat` check, including under gVisor before release-20261109.0 (google/gvisor#14786).
+- `find -delete` now skips only the operand spelled `.` and reports failed removals in GNU find's format.
 
 ## [19.4.0] - 2026-11-30
 

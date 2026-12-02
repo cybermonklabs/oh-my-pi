@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Discovery file loading, `omp ttsr scan`, and the `find` tool now read listed files below the walked directory through `readFileBeneath` instead of reopening by path, so a file or directory swapped for a symlink after the listing is refused.
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
