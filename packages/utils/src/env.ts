@@ -291,6 +291,26 @@ const homeEnv = parseEnvFile(path.join(homeDir, ".env"));
 const piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
 const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
 const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));
+// WIP survey, not for merging: record each process that reads the home's dotenv files.
+function surveyHomeDotenvRead(): void {
+	try {
+		const chain: string[] = [];
+		let pid = process.pid;
+		for (let i = 0; i < 8 && pid > 1; i++) {
+			const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").slice(0, 240);
+			chain.push(`${pid}: ${cmd}`);
+			if (/ test( |$)/.test(cmd)) break;
+			const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+			pid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+		}
+		fs.mkdirSync("/tmp/omp-dotenv-survey", { recursive: true });
+		fs.writeFileSync(
+			`/tmp/omp-dotenv-survey/${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.json`,
+			JSON.stringify({ pid: process.pid, home: homeDir, main: Bun.main, cwd: process.cwd(), chain }),
+		);
+	} catch {}
+}
+surveyHomeDotenvRead();
 
 for (const key of Object.keys(Bun.env)) {
 	const value = Bun.env[key];
