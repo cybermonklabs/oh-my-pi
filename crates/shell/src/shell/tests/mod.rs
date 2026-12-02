@@ -352,6 +352,12 @@ fn process_test_command(prefix: &str) -> (tempfile::TempDir, std::path::PathBuf,
 	(dir, command, name)
 }
 
+/// The test binary as a process named as `command` is, which ends after
+/// `duration` or at the end of its stdin, whichever comes first. Its stdin
+/// is a pipe whose write end only the spawned `Child` holds: the process ends
+/// with the test process, however that ends, as the kernel closes the write
+/// end then. `Child::wait` closes it too: a test that waits for something
+/// else to end the process takes the stdin first and holds it.
 #[cfg(unix)]
 fn process_test_child(command: &std::path::Path, duration: Duration) -> Command {
 	let duration_ms = u64::try_from(duration.as_millis()).expect("test duration fits u64");
@@ -359,6 +365,7 @@ fn process_test_child(command: &std::path::Path, duration: Duration) -> Command 
 	child
 		.args(["--ignored", "--exact", "shell::tests::process_test_sleeper"])
 		.env("PI_SHELL_PROCESS_TEST_SLEEP_MS", duration_ms.to_string())
+		.stdin(std::process::Stdio::piped())
 		.stdout(std::process::Stdio::null())
 		.stderr(std::process::Stdio::null());
 	child
@@ -425,7 +432,11 @@ async fn run_command_capture_within(
 	cancel_token: CancelToken,
 ) -> Result<(ShellExecuteResult, String), time::error::Elapsed> {
 	let _guard = shell_test_lock().lock().await;
-	time::timeout(limit, capture_unlocked(command, cwd, minimizer, cancel_token)).await
+	time::timeout(
+		limit.max(crate::testkit::wait::WAIT_BOUND),
+		capture_unlocked(command, cwd, minimizer, cancel_token),
+	)
+	.await
 }
 
 /// Runs `command` and collects its streamed output; the caller holds
@@ -465,8 +476,7 @@ fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
 	path
 }
 
-/// Runs `command` on a dedicated single-worker runtime and fails after five
-/// seconds.
+/// Runs `command` on a dedicated single-worker runtime within `WAIT_BOUND`.
 #[cfg(unix)]
 fn capture_on_single_worker(command: &'static str) -> (ShellExecuteResult, String) {
 	capture_on_runtime(command, None, 512)
@@ -475,9 +485,9 @@ fn capture_on_single_worker(command: &'static str) -> (ShellExecuteResult, Strin
 
 /// Runs `command` in `cwd` on a dedicated single-worker runtime whose
 /// blocking pool holds `max_blocking_threads`; fails once the run outlasts
-/// five seconds. The deadline lives on the calling thread, so it still
-/// fires when a builtin blocks the runtime's only worker, and starts once
-/// this thread holds [`shell_test_lock`].
+/// [`crate::testkit::wait::WAIT_BOUND`]. The deadline lives on the calling
+/// thread, so it still fires when a builtin blocks the runtime's only worker,
+/// and starts once this thread holds [`shell_test_lock`].
 #[cfg(unix)]
 fn capture_on_runtime(
 	command: &'static str,
@@ -500,7 +510,7 @@ fn capture_on_runtime(
 			CancelToken::default(),
 		)));
 	});
-	rx.recv_timeout(Duration::from_secs(5))
+	rx.recv_timeout(crate::testkit::wait::WAIT_BOUND)
 }
 
 #[cfg(unix)]
@@ -569,6 +579,8 @@ async fn collect_output(rx: &flume::Receiver<String>) -> String {
 	output
 }
 
+/// [`process_test_child`]'s process: it ends after the time it is given or
+/// at the end of its stdin, whichever comes first.
 #[cfg(unix)]
 #[test]
 #[ignore = "spawned by process-control tests"]
@@ -579,5 +591,10 @@ fn process_test_sleeper() {
 	let duration_ms = duration_ms
 		.parse()
 		.expect("valid process test sleep duration");
-	std::thread::sleep(Duration::from_millis(duration_ms));
+	let (end, ended) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+		let _ = end.send(());
+	});
+	let _ = ended.recv_timeout(Duration::from_millis(duration_ms));
 }
