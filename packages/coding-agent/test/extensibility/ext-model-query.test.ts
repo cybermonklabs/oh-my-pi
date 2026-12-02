@@ -3,7 +3,7 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createExtensionModelQuery } from "../../src/extensibility/extensions/model-api";
+import { createExtensionModelQuery, NO_MODEL_HOLDS } from "../../src/extensibility/extensions/model-api";
 
 function model(id: string, name: string, provider: string): Model<"anthropic-messages"> {
 	return buildModel({
@@ -33,7 +33,7 @@ function registry(): ModelRegistry {
 	} as unknown as ModelRegistry;
 }
 
-const NO_HOLD = (): boolean => false;
+const NO_HOLD = NO_MODEL_HOLDS;
 
 describe("createExtensionModelQuery", () => {
 	test("current() reflects the live session model, read lazily", () => {
@@ -65,15 +65,28 @@ describe("createExtensionModelQuery", () => {
 
 	test("heldByCyberPolicy() reads the hold at each call", () => {
 		let held = false;
-		const q = createExtensionModelQuery(
-			registry(),
-			undefined,
-			() => undefined,
-			model => held && model === gpt,
-		);
+		const q = createExtensionModelQuery(registry(), undefined, () => undefined, {
+			heldByCyberPolicy: model => held && model === gpt,
+			cooldownUntil: () => undefined,
+		});
 		expect(q.heldByCyberPolicy(gpt)).toBe(false);
 		held = true;
 		expect(q.heldByCyberPolicy(gpt)).toBe(true);
 		expect(q.heldByCyberPolicy(claude)).toBe(false);
+	});
+
+	test("cooldownUntil() reads the session's cooldown at each call", () => {
+		let endsAt: number | undefined;
+		const q = createExtensionModelQuery(registry(), undefined, () => undefined, {
+			heldByCyberPolicy: () => false,
+			cooldownUntil: model => (model === gpt ? endsAt : undefined),
+		});
+		expect(q.cooldownUntil(gpt)).toBeUndefined();
+		endsAt = 1_234;
+		expect(q.cooldownUntil(gpt)).toBe(1_234);
+		expect(q.cooldownUntil(claude)).toBeUndefined();
+		expect(
+			createExtensionModelQuery(registry(), undefined, () => undefined, NO_HOLD).cooldownUntil(gpt),
+		).toBeUndefined();
 	});
 });

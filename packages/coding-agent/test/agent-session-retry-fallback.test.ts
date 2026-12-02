@@ -5681,7 +5681,7 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
-	it("falls back on structured classifier refusals and pins the fallback", async () => {
+	it("falls back on structured classifier refusals, and returns to the primary after its cooldown", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel || !fallbackModel) {
@@ -5783,14 +5783,18 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.provider).toBe(fallbackModel.provider);
 		expect(session.model?.id).toBe(fallbackModel.id);
 
+		// Past the refused model's cooldown the next turn returns there, as after every fallback; it
+		// refuses again (and its one same-model retry too), so the turn goes on on the fallback.
 		now += 10 * 60 * 1000;
-		await session.prompt("Next turn stays pinned on fallback");
+		await session.prompt("Next turn returns to the primary after its cooldown");
 		await session.waitForIdle();
 
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 		]);
 	});
@@ -6300,6 +6304,10 @@ describe("AgentSession retry fallback", () => {
 		const selectorB = `${modelB.provider}/${modelB.id}`;
 
 		const requestedModels: string[] = [];
+		// Each refused model takes its cooldown, and only its time ends it; the test moves the clock past it.
+		let clockOffsetMs = 0;
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
 		// What each request answers, in order. Every model declines the first prompt, so nothing but
 		// the walk bound can end that turn; each later turn is declined once and then answered.
 		const script = ["decline", "decline", "decline", "answer", "decline", "answer"];
@@ -6353,15 +6361,18 @@ describe("AgentSession retry fallback", () => {
 		};
 
 		// The walk belongs to that turn. A turn that ended on the walk's last refusal must not carry
-		// its record into the next prompt: there the model the session is on declines again, and the
-		// other model, which would now answer, has to be asked rather than skipped as already tried.
+		// its record into the next prompt. Past both cooldowns the next turn returns to the primary,
+		// which declines again, and the other model, which would now answer, has to be asked rather
+		// than skipped as already tried.
+		clockOffsetMs += 10 * 60 * 1000;
 		await session.prompt("Ask again");
 		await session.waitForIdle();
-		expect(requestedModels.slice(2)).toEqual([selectorB, selectorA]);
+		expect(requestedModels.slice(2)).toEqual([selectorA, selectorB]);
 		expect(lastReply(session)).toEqual([{ type: "text", text: "answered request 4" }]);
 
 		// The same holds for a turn an extension starts, which does not go through prompt()'s
 		// per-prompt reset, after a turn whose walk ended in an answer rather than a refusal.
+		clockOffsetMs += 10 * 60 * 1000;
 		await session.sendCustomMessage(
 			{ customType: "test-nudge", content: "Carry on", display: false },
 			{ triggerTurn: true },
@@ -6545,6 +6556,11 @@ describe("AgentSession retry fallback", () => {
 		// same-model retries, and its fallback's request is still waiting when the user aborts; the
 		// next prompt is declined on B and B's two retries, and then answered on A.
 		const script = ["decline", "decline", "decline", "wait", "decline", "decline", "decline", "answer"];
+		// A's refusal gives it its cooldown, which only its time ends: the clock passes it while B's
+		// last retry runs, so the walk after it may ask A again without waiting.
+		let clockOffsetMs = 0;
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const mock = createMockModel();
 		const agent = new Agent({
@@ -6552,6 +6568,7 @@ describe("AgentSession retry fallback", () => {
 			initialState: { model: modelA, systemPrompt: ["Test"], tools: [], messages: [] },
 			streamFn: (model, context, options) => {
 				requestedModels.push(`${model.provider}/${model.id}`);
+				if (requestedModels.length === 7) clockOffsetMs += 10 * 60 * 1000;
 				const step = script[requestedModels.length - 1];
 				if (step === "wait") {
 					fallbackRequestStarted.resolve();

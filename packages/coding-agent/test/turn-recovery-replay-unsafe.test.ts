@@ -182,7 +182,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				thinkingLevel: undefined,
 			},
 			`${model.provider}/${model.id}`,
-			{ pinFallback: true, apiKey: "test-key", signal: controller.signal },
+			{ apiKey: "test-key", signal: controller.signal },
 		);
 
 		await fallbackApplied.promise;
@@ -233,7 +233,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				thinkingLevel: undefined,
 			},
 			`${model.provider}/${model.id}`,
-			{ pinFallback: true, apiKey: "test-key" },
+			{ apiKey: "test-key" },
 		);
 
 		await fallbackApplied.promise;
@@ -279,7 +279,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				thinkingLevel: undefined,
 			},
 			`${model.provider}/${model.id}`,
-			{ pinFallback: true, apiKey: "test-key", signal: controller.signal },
+			{ apiKey: "test-key", signal: controller.signal },
 		);
 
 		await eventStarted.promise;

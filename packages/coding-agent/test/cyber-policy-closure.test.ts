@@ -77,6 +77,43 @@ describe("CyberPolicyClosure", () => {
 		now = 5_999;
 		expect(closure.active).toBe(true);
 	});
+
+	it("tells its listeners of a cooldown longer than one timer can wait only when the cooldown ends", () => {
+		// A timer waits at most 2^31 - 1 ms (about 24.8 days); this cooldown is 30 days.
+		const maxTimerMs = 2_147_483_647;
+		const cooldownMs = 30 * 24 * 60 * 60 * 1000;
+		const timers: { run: () => void; ms: number }[] = [];
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms: number) => {
+			timers.push({ run, ms });
+			return { unref() {} };
+		}) as unknown as typeof setTimeout);
+		vi.spyOn(globalThis, "clearTimeout").mockImplementation(() => {});
+		try {
+			let now = 0;
+			const closure = new CyberPolicyClosure(
+				() => cooldownMs,
+				() => now,
+			);
+			const heard: boolean[] = [];
+			closure.onChange(() => heard.push(closure.active));
+			closure.record();
+			expect(closure.endsAt).toBe(cooldownMs);
+			expect(timers.map(timer => timer.ms)).toEqual([maxTimerMs]);
+
+			// The first timer ends while the hold still stands: it waits again for the rest, and tells no one.
+			now = maxTimerMs;
+			timers[0]!.run();
+			expect(heard).toEqual([true]);
+			expect(timers.map(timer => timer.ms)).toEqual([maxTimerMs, cooldownMs - maxTimerMs]);
+
+			now = cooldownMs;
+			timers[1]!.run();
+			expect(heard).toEqual([true, false]);
+			expect(closure.endsAt).toBeUndefined();
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
 });
 
 // The guard records each call's final outcome. A call held at its send (the hold began while it waited for its
