@@ -399,6 +399,8 @@ mod tests {
 		assert_eq!(side_charset(b"", false), b"");
 	}
 
+	/// Off Unix the charset is read from the locale's name.
+	#[cfg(not(unix))]
 	#[test]
 	fn locale_charset_from_env() {
 		let env = |pairs: &'static [(&'static str, &'static str)]| {
@@ -409,6 +411,50 @@ mod tests {
 		assert_eq!(locale_charset(&env(&[("LC_CTYPE", "UTF-8")])), "UTF-8");
 		assert_eq!(locale_charset(&env(&[("LANG", "C")])), ascii_codeset());
 		assert_eq!(locale_charset(&env(&[])), ascii_codeset());
+	}
+
+	/// On Unix the charset is the codeset libc loads for the locale, as rsync
+	/// 3.5.1 gets it (`setlocale(LC_CTYPE, "")`, then `nl_langinfo(CODESET)`):
+	/// a locale that is not installed (`xx_YY.UTF-8`) leaves the C locale, so
+	/// every byte above 0x7F is escaped, as rsync escapes it there. `LC_ALL`
+	/// wins over `LC_CTYPE`, which wins over `LANG`, and an empty value is
+	/// unset. glibc's `en_US`, named without a codeset, is ISO-8859-1 where it
+	/// is installed. Failure mode: the codeset read from the name, so names
+	/// print unescaped under a UTF-8 locale rsync cannot load.
+	#[cfg(unix)]
+	#[test]
+	fn locale_charset_is_the_codeset_libc_loads() {
+		use crate::locale::locale_loadable;
+		const MISSING: &str = "xx_YY.UTF-8";
+		let charset = |pairs: &[(&str, &str)]| {
+			locale_charset(&|k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned()))
+		};
+		let check = |pairs: &[(&str, &str)]| match MsgCharset::for_locale(&charset(pairs)) {
+			MsgCharset::Ascii => "ascii",
+			MsgCharset::Utf8 => "utf8",
+			MsgCharset::Other(_) => "other",
+			MsgCharset::Bytes => "bytes",
+		};
+		assert_eq!(check(&[]), "ascii");
+		assert_eq!(check(&[("LANG", "C")]), "ascii");
+		assert_eq!(check(&[("LC_ALL", "POSIX"), ("LANG", "C")]), "ascii");
+		if locale_loadable(MISSING, libc::LC_CTYPE_MASK) {
+			eprintln!("skipping the {MISSING} rows: this C library loads it");
+		} else {
+			assert_eq!(check(&[("LANG", MISSING)]), "ascii");
+			assert_eq!(check(&[("LC_CTYPE", MISSING), ("LANG", "C")]), "ascii");
+		}
+		let utf8 = if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF-8" };
+		if locale_loadable(utf8, libc::LC_CTYPE_MASK) {
+			assert_eq!(charset(&[("LANG", utf8)]), "UTF-8");
+			assert_eq!(check(&[("LC_ALL", ""), ("LC_CTYPE", utf8), ("LANG", "C")]), "utf8");
+			assert_eq!(check(&[("LC_ALL", "C"), ("LC_CTYPE", utf8)]), "ascii");
+		} else {
+			eprintln!("skipping the {utf8} rows: the locale is not installed");
+		}
+		if cfg!(all(target_os = "linux", target_env = "gnu")) && locale_loadable("en_US", libc::LC_CTYPE_MASK) {
+			assert_eq!(charset(&[("LANG", "en_US")]), "ISO-8859-1");
+		}
 	}
 
 	#[cfg(unix)]
