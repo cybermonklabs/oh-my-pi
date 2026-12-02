@@ -16,22 +16,54 @@ function answer(id: string, at: number, content: string) {
 	return messageEntry(id, at, { role: "assistant", content });
 }
 
+/**
+ * A host-backed transcript: like the collab host, a flagged read that no longer starts a record, or
+ * that names another file than the current one, answers `newSize: 0`.
+ */
 function remoteTranscript(initial: string) {
 	let bytes = Buffer.from(initial);
+	let file = 0;
 	const offsets: number[] = [];
+	const atRecordStart: boolean[] = [];
+	let onRead: ((fromByte: number) => void) | undefined;
 	const activity = new AgentActivityIndex({
 		remote: {
-			readTranscript: async (_agentId, fromByte) => {
+			readTranscript: async (_agentId, fromByte, options) => {
+				onRead?.(fromByte);
 				offsets.push(fromByte);
-				return { text: bytes.subarray(fromByte).toString("utf-8"), newSize: bytes.byteLength };
+				atRecordStart.push(options?.atRecordStart === true);
+				if (
+					options?.atRecordStart &&
+					fromByte > 0 &&
+					fromByte <= bytes.byteLength &&
+					((options.file && options.file.ino !== String(file)) || bytes[fromByte - 1] !== 0x0a)
+				) {
+					return { text: "", newSize: 0 };
+				}
+				return {
+					text: bytes.subarray(fromByte).toString("utf-8"),
+					newSize: bytes.byteLength,
+					file: { ino: String(file) },
+				};
 			},
 		},
 	});
 	return {
 		activity,
 		offsets,
+		atRecordStart,
+		/** The same file, appended to or changed in place. */
 		replace: (text: string) => {
 			bytes = Buffer.from(text);
+		},
+		/** Another file renamed over the transcript, as a full rewrite publishes it. */
+		rewrite: (text: string) => {
+			bytes = Buffer.from(text);
+			file++;
+		},
+		/** Runs before each read is answered, so a test can rewrite the transcript between two reads. */
+		beforeRead: (hook: (fromByte: number) => void) => {
+			onRead = hook;
 		},
 	};
 }
@@ -160,6 +192,84 @@ describe("AgentActivityIndex", () => {
 		await activity.sync("Guest");
 		expect(activity.query()).toEqual([]);
 		expect(activity.recent("Guest")).toEqual([]);
+	});
+
+	it("flags a remote read only when its offset ends a whole record", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("recent", 2_000, "Recent remote result")}\n`;
+		const next = `${answer("next", 3_000, "Next remote result")}\n`;
+		const start = Buffer.byteLength(initial);
+		const { activity, offsets, atRecordStart, replace } = remoteTranscript(initial);
+		await activity.sync("Guest");
+		// The size probe and the first tail read, which starts inside a record.
+		expect(offsets).toEqual([Number.MAX_SAFE_INTEGER, start - 256 * 1024]);
+		expect(atRecordStart).toEqual([false, false]);
+
+		replace(initial + next.slice(0, 10));
+		await activity.sync("Guest");
+		replace(initial + next);
+		await activity.sync("Guest");
+		await activity.sync("Guest");
+		// At a record end, then inside the record half read, then at its end.
+		expect(offsets.slice(2)).toEqual([start, start + 10, start + Buffer.byteLength(next)]);
+		expect(atRecordStart.slice(2)).toEqual([true, false, true]);
+		expect(activity.query().map(row => row.summary)).toEqual(["Recent remote result", "Next remote result"]);
+	});
+
+	it("reads a rewritten remote transcript from a bounded tail, not from its start", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("old", 2_000, "Before the rewrite")}\n`;
+		const { activity, offsets, replace } = remoteTranscript(initial);
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["Before the rewrite"]);
+
+		// Rewritten longer than the offset, with no record ending right before it any more.
+		const rewritten = `${"y".repeat(400_000)}\n${answer("new", 3_000, "After the rewrite")}\n`;
+		replace(rewritten);
+		offsets.length = 0;
+		await activity.sync("Guest");
+		// The flagged read starts over; a size probe then picks the same 256 KiB tail as a first read.
+		expect(offsets).toEqual([
+			Buffer.byteLength(initial),
+			Number.MAX_SAFE_INTEGER,
+			Buffer.byteLength(rewritten) - 256 * 1024,
+		]);
+		expect(activity.query().map(row => row.summary)).toEqual(["After the rewrite"]);
+	});
+
+	it("reads the tail again when a second rewrite ends the transcript before it", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("old", 2_000, "Before the rewrite")}\n`;
+		const rewritten = `${"y".repeat(400_000)}\n${answer("new", 3_000, "After the rewrite")}\n`;
+		const shorter = `${answer("short", 4_000, "After the second rewrite")}\n`;
+		const appended = `${answer("later", 5_000, "Appended later")}\n`;
+		const tail = Buffer.byteLength(rewritten) - 256 * 1024;
+		const { activity, offsets, replace, beforeRead } = remoteTranscript(initial);
+		await activity.sync("Guest");
+
+		// The size probe finds the first rewrite; a second, shorter one lands before the tail is read.
+		replace(rewritten);
+		beforeRead(fromByte => {
+			if (fromByte === tail) replace(shorter);
+		});
+		offsets.length = 0;
+		await activity.sync("Guest");
+		// The tail read found the end before its start, so the tail is picked again from that end.
+		expect(activity.query().map(row => row.summary)).toEqual(["After the second rewrite"]);
+		expect(offsets).toEqual([Buffer.byteLength(initial), Number.MAX_SAFE_INTEGER, tail, 0]);
+
+		replace(shorter + appended);
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["After the second rewrite", "Appended later"]);
+	});
+
+	it("starts over when another file of the same size is renamed over the transcript", async () => {
+		const { activity, atRecordStart, rewrite } = remoteTranscript(`${answer("a1", 2_000, "first answer")}\n`);
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["first answer"]);
+
+		// A record still ends at the index's offset: only the file it names tells the rewrite.
+		rewrite(`${answer("a1", 2_000, "other answer")}\n`);
+		await activity.sync("Guest");
+		expect(atRecordStart.at(2)).toBe(true);
+		expect(activity.query().map(row => row.summary)).toEqual(["other answer"]);
 	});
 
 	it("swallows rejecting remote transcript reads without throwing", async () => {
