@@ -354,7 +354,9 @@ pub struct Batch<T> {
 	/// The listed directory, so consumers can open files relative to it
 	/// (`session.open_file_at(dir, name, follow_links)`); `None` when the
 	/// listing came from the cache or the walk holds too many handles open
-	/// already, in which case files open by path.
+	/// already, in which case files open below [`Walk::root_dir`]
+	/// (`session.open_file_beneath(root, rel)`), or by path in a walk that
+	/// follows symlinks.
 	pub dir:   Option<Arc<Dir>>,
 	/// What the visitor pushed for the directory; never empty.
 	pub items: Vec<T>,
@@ -406,14 +408,15 @@ pub(crate) async fn walk_sink<K: Sink>(
 	let (tx, rx) = mpsc::channel(opts.parallelism(fs) * BATCHES_PER_WORKER);
 	let started =
 		parallel::start(fs, root, opts, sink, false, default_cache(fs, opts), Some(tx)).await?;
-	Ok(Walk { rx, halt: started.halt })
+	Ok(Walk { rx, root_dir: started.root_dir(), halt: started.halt })
 }
 
 /// A running [`walk`]: per-directory output batches in no particular order.
 /// Dropping it cancels the walk.
 pub struct Walk<T> {
-	rx:   mpsc::Receiver<Batch<T>>,
-	halt: parallel::Halt,
+	rx:       mpsc::Receiver<Batch<T>>,
+	root_dir: Option<Arc<Dir>>,
+	halt:     parallel::Halt,
 }
 
 impl<T> Stream for Walk<T> {
@@ -429,6 +432,13 @@ impl<T> Stream for Walk<T> {
 }
 
 impl<T> Walk<T> {
+	/// The open walk root, for opening the files of a [`Batch`] that carries
+	/// no directory ([`Session::open_file_beneath`]); `None` for a walk that
+	/// follows symlinks, whose files open by path.
+	pub const fn root_dir(&self) -> Option<&Arc<Dir>> {
+		self.root_dir.as_ref()
+	}
+
 	/// Directories below the root that could not be read; complete once the
 	/// stream has ended.
 	pub fn into_errors(self) -> Vec<DirError> {
@@ -439,10 +449,12 @@ impl<T> Walk<T> {
 /// Entries kept by a [`collect`], owning their paths in shared arenas.
 #[derive(Debug, Default)]
 pub struct Collection {
-	entries: Vec<Stored>,
+	entries:  Vec<Stored>,
 	/// Owners of every `entries` path; never read directly.
-	_arenas: Vec<Arena>,
-	errors:  Vec<DirError>,
+	_arenas:  Vec<Arena>,
+	errors:   Vec<DirError>,
+	/// The open root of a walk that does not follow symlinks.
+	root_dir: Option<Arc<Dir>>,
 }
 
 impl Collection {
@@ -478,6 +490,14 @@ impl Collection {
 	/// Directories below the root that could not be read.
 	pub fn errors(&self) -> &[DirError] {
 		&self.errors
+	}
+
+	/// The open walk root, for opening the kept files below it with no
+	/// symlink followed on the way ([`Session::open_file_beneath`] with
+	/// [`Entry::path`]); `None` for a walk that follows symlinks, whose files
+	/// open by path. Kept open as long as the collection.
+	pub const fn root_dir(&self) -> Option<&Arc<Dir>> {
+		self.root_dir.as_ref()
 	}
 }
 
@@ -579,9 +599,10 @@ where
 {
 	let sink = parallel::CollectSink::new(filter);
 	let started = parallel::start(fs, root, opts, sink, sorted, cache, None).await?;
+	let root_dir = started.root_dir();
 	started.finished().await;
 	let out = started.into_outcome();
-	Ok(Collection { entries: out.entries, _arenas: out.arenas, errors: out.errors })
+	Ok(Collection { entries: out.entries, _arenas: out.arenas, errors: out.errors, root_dir })
 }
 
 /// The process-wide cache when `opts` asks for it and the walk can use it.

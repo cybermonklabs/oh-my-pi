@@ -19,29 +19,47 @@ export function readFile(filePath: string): Promise<string | null> {
 	return readFileWithCache(filePath, contentCache);
 }
 
-async function readFileWithCache(filePath: string, cache: Map<string, string | null>): Promise<string | null> {
-	const abs = resolvePath(filePath);
-	const cached = cache.get(abs);
-	if (cached !== undefined) return cached;
+/**
+ * The text of `filePath` from the content cache {@link readFile} fills, under the
+ * same key and {@link invalidate}; on a miss `read` reads it (`null` or a throw:
+ * unreadable) and the result is cached.
+ */
+export function readCachedFile(
+	filePath: string,
+	read: (abs: string) => Promise<string | null>,
+): Promise<string | null> {
+	return readWithCache(filePath, contentCache, read);
+}
 
-	try {
+function readFileWithCache(filePath: string, cache: Map<string, string | null>): Promise<string | null> {
+	return readWithCache(filePath, cache, async abs => {
 		// Gate on the file type first: discovery scans foreign config dirs
 		// (`.claude`, `.codex`, project trees), and reading a FIFO/socket/char
 		// device with `.text()` blocks until EOF — i.e. forever — hanging
 		// startup with zero output. `stat` follows symlinks, so symlinked
 		// context files (CLAUDE.md -> AGENTS.md) still resolve.
 		const stats = await fs.promises.stat(abs);
-		if (!stats.isFile()) {
-			cache.set(abs, null);
-			return null;
-		}
-		const content = await Bun.file(abs).text();
-		cache.set(abs, content);
-		return content;
+		return stats.isFile() ? await Bun.file(abs).text() : null;
+	});
+}
+
+async function readWithCache(
+	filePath: string,
+	cache: Map<string, string | null>,
+	read: (abs: string) => Promise<string | null>,
+): Promise<string | null> {
+	const abs = resolvePath(filePath);
+	const cached = cache.get(abs);
+	if (cached !== undefined) return cached;
+
+	let content: string | null;
+	try {
+		content = await read(abs);
 	} catch {
-		cache.set(abs, null);
-		return null;
+		content = null;
 	}
+	cache.set(abs, content);
+	return content;
 }
 
 export async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {

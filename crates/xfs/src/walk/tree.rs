@@ -162,6 +162,13 @@ pub struct TreeEntry<'a> {
 	pub size:      Option<u64>,
 	/// Modification time in Unix nanoseconds, when known.
 	pub mtime:     Option<i64>,
+	/// The open root of a traversal that follows no symlink below it, for
+	/// opening, writing, or removing the entry at `path` with no symlink
+	/// followed on the way ([`Session::open_file_beneath`],
+	/// [`Session::remove_file_beneath`]); `None` under [`Follow::Always`],
+	/// whose entries are reached by path, and for the root reported before
+	/// it is listed.
+	pub root_dir:  Option<&'a Arc<Dir>>,
 }
 
 impl<'a> TreeEntry<'a> {
@@ -989,6 +996,10 @@ impl Cx {
 			depth:     post.depth,
 			size:      post.size,
 			mtime:     post.mtime,
+			root_dir:  self
+				.root_dir
+				.as_ref()
+				.filter(|_| self.opts.follow != Follow::Always),
 		}
 	}
 
@@ -1015,7 +1026,9 @@ impl Cx {
 		Emit::Error
 	}
 
-	/// Opens and lists the root into its frame.
+	/// Opens and lists the root into its frame. Under [`Follow::Never`],
+	/// where [`Tree::new`] found the root a directory with `lstat`, it opens
+	/// without following a symlink put there since, which is refused.
 	async fn open_root(&mut self) -> io::Result<Frame> {
 		if self.opts.same_file_system {
 			self.root_dev = self.session.identify(&self.root).await.ok();
@@ -1030,7 +1043,11 @@ impl Cx {
 			None
 		};
 		let saved = (0, self.abs.len());
-		let dir = self.session.open_dir(&self.root).await?;
+		let dir = if self.opts.follow == Follow::Never {
+			self.session.open_dir_unlinked(&self.root).await?
+		} else {
+			self.session.open_dir(&self.root).await?
+		};
 		let spec = self.spec(0, 0, None);
 		let listing = self.pool.pop().unwrap_or_default();
 		let listed = list(&mut self.session, Open::Opened(dir), &self.root, &spec, listing)
