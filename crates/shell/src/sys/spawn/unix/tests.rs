@@ -281,7 +281,7 @@ fn parked_waiters_report_each_external_its_own_exit() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Inherit, Duration::from_secs(2));
 	let scripts: Vec<Vec<BString>> = (0..super::IDLE_MAX + 4)
-		.map(|i| sh(&format!("sleep 0.2; exit {i}")))
+		.map(|i| sh(&format!("sleep 0.2 || exit 99; exit {i}")))
 		.collect();
 	let mut running: Vec<_> = scripts
 		.iter()
@@ -1520,7 +1520,7 @@ fn a_parked_external_wakes_the_parker_at_its_exit() {
 	let s = parked_spawner(Duration::from_secs(2));
 	let mut parker = crate::sys::Parker::new();
 	for (script, status) in [
-		("sleep 0.2; exit 5", ExitStatus::Exited(5)),
+		("sleep 0.2 || exit 99; exit 5", ExitStatus::Exited(5)),
 		("kill -KILL $$", ExitStatus::Signaled(Signal::Kill)),
 	] {
 		let a = sh(script);
@@ -1545,7 +1545,7 @@ fn parked_externals_deliver_output_and_their_own_exits() {
 	let mut parker = crate::sys::Parker::new();
 	let outs: Vec<MemFile> = (0..6).map(|_| MemFile::default()).collect();
 	let scripts: Vec<Vec<BString>> = (0..6)
-		.map(|i| sh(&format!("sleep 0.{i}; printf out{i}; exit {i}")))
+		.map(|i| sh(&format!("sleep 0.{i} || exit 99; printf out{i}; exit {i}")))
 		.collect();
 	let mut running: Vec<_> = scripts
 		.iter()
