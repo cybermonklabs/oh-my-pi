@@ -753,3 +753,55 @@ async fn watchexec_filter_programs_decide_which_events_run_the_command() {
 		assert!(line.ends_with(&format!(":{}", keep.display())), "{}", ran.stdout);
 	}
 }
+
+/// Probe (not for merge): each caller line through this shell and through
+/// the system's bash, whose `xargs` and `env` are GNU's programs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_f1d_callouts_against_gnu() {
+	let dir = tempfile::tempdir().unwrap();
+	std::fs::write(dir.path().join("two"), "1\n2\n").unwrap();
+	let p = "/usr/bin/printf '%s\\n'";
+	let lines = [
+		format!(r#"exec() {{ echo SIDE >&2; builtin exec "$@"; }}; printf '1\n2\n' | xargs -n1 {p}"#),
+		r#"command() { echo SIDE >&2; builtin command "$@"; }; printf '1\n2\n' | xargs -n1 echo"#
+			.to_owned(),
+		format!("shopt -s expand_aliases; alias exec='echo SIDE >&2; exec'; printf '1\\n2\\n' | xargs -n1 {p}"),
+		"shopt -s expand_aliases; alias command='echo SIDE >&2; command'; printf '1\\n2\\n' | xargs -n1 echo"
+			.to_owned(),
+		format!("shopt -s expand_aliases; alias export='echo SIDE >&2; export'; printf '1\\n2\\n' | xargs -n1 env V=1 {p}"),
+		format!("shopt -s expand_aliases; alias unset='echo SIDE >&2; unset'; printf '1\\n2\\n' | xargs -n1 env -u HOME {p}"),
+		format!("enable -n exec; printf '1\\n2\\n' | xargs {p}"),
+		"enable -n command; printf '1\\n2\\n' | xargs echo".to_owned(),
+		format!("set -x; xargs -n1 -a two {p}; : after"),
+		format!("set -x; xargs -n1 -a two env {p}; : after"),
+		"set -T; trap 'echo DBG >&2' DEBUG; xargs -n1 -a two /bin/echo".to_owned(),
+		"set -E; trap 'echo ERR >&2' ERR; xargs -n1 -a two false".to_owned(),
+		"f() { echo F; }; echo x | xargs eval f".to_owned(),
+		"command_not_found_handle() { echo HOOK >&2; return 127; }; echo x | xargs eval nosuchcmd".to_owned(),
+		"f() { echo F; }; export -f f; xargs /usr/bin/env < /dev/null | grep BASH_FUNC".to_owned(),
+		"f() { echo F; }; export -f f; readonly -f f; xargs env -i /usr/bin/env < /dev/null".to_owned(),
+		"f() { echo F; }; export -f f; xargs env -u 'BASH_FUNC_f%%' /usr/bin/env < /dev/null | grep -c BASH_FUNC".to_owned(),
+	];
+	for (i, line) in lines.iter().enumerate() {
+		let ran = run(&mut session_in(dir.path(), &[]), line).await;
+		eprintln!("PROBE {i} line: {line}");
+		eprintln!("PROBE {i} omp: status={} stdout={:?} stderr={:?}", ran.status, ran.stdout, ran.stderr);
+		let gnu = std::process::Command::new("/bin/bash")
+			.arg("-c")
+			.arg(line)
+			.current_dir(dir.path())
+			.stdin(std::process::Stdio::null())
+			.output()
+			.unwrap();
+		eprintln!(
+			"PROBE {i} gnu: status={} stdout={:?} stderr={:?}",
+			gnu.status.code().unwrap_or(-1),
+			String::from_utf8_lossy(&gnu.stdout),
+			String::from_utf8_lossy(&gnu.stderr)
+		);
+	}
+	let v = std::process::Command::new("/usr/bin/xargs").arg("--version").output().unwrap();
+	eprintln!("PROBE xargs: {}", String::from_utf8_lossy(&v.stdout).lines().next().unwrap_or(""));
+	let v = std::process::Command::new("/bin/bash").arg("--version").output().unwrap();
+	eprintln!("PROBE bash: {}", String::from_utf8_lossy(&v.stdout).lines().next().unwrap_or(""));
+}
