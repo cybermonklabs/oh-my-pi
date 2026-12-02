@@ -274,6 +274,15 @@ fn exit_codes_and_group_signals_are_reported() {
 	}
 }
 
+/// Evidence probe, not for upstream: with `F7E_PROBE` set, fails unless at
+/// least `ms` passed since `started`, less than the scripts' `sleep`s take.
+fn slept(started: Instant, ms: u64) {
+	if std::env::var_os("F7E_PROBE").is_some() {
+		let took = started.elapsed();
+		assert!(took >= Duration::from_millis(ms), "F7E_PROBE: the sleep did not run: {took:?}");
+	}
+}
+
 /// More externals at once than waiters are kept parked, then a sequential
 /// round that reuses the parked ones: every exit reaches its own external.
 #[test]
@@ -283,6 +292,7 @@ fn parked_waiters_report_each_external_its_own_exit() {
 	let scripts: Vec<Vec<BString>> = (0..super::IDLE_MAX + 4)
 		.map(|i| sh(&format!("sleep 0.2; exit {i}")))
 		.collect();
+	let started = Instant::now();
 	let mut running: Vec<_> = scripts
 		.iter()
 		.map(|a| s.spawn(spec(a, &env, NEW)).unwrap())
@@ -290,6 +300,7 @@ fn parked_waiters_report_each_external_its_own_exit() {
 	for (i, p) in running.iter_mut().enumerate().rev() {
 		assert_eq!(wait(p), ExitStatus::Exited(i32::try_from(i).unwrap()));
 	}
+	slept(started, 150);
 	drop(running);
 	for i in 0..2 * super::IDLE_MAX {
 		let a = sh(&format!("exit {i}"));
@@ -1529,6 +1540,9 @@ fn a_parked_external_wakes_the_parker_at_its_exit() {
 		let start = Instant::now();
 		assert_eq!(wait_parked(&mut parker, &mut p), status, "{script}");
 		assert!(start.elapsed() < LONG / 2, "woken by the exit, not the timeout");
+		if status == ExitStatus::Exited(5) {
+			slept(start, 150);
+		}
 		assert!(proc::info(pid).is_some(), "unreaped while the ExtProc lives");
 		drop(p);
 		assert!(proc::info(pid).is_none(), "reaped on drop");
@@ -1547,6 +1561,7 @@ fn parked_externals_deliver_output_and_their_own_exits() {
 	let scripts: Vec<Vec<BString>> = (0..6)
 		.map(|i| sh(&format!("sleep 0.{i}; printf out{i}; exit {i}")))
 		.collect();
+	let started = Instant::now();
 	let mut running: Vec<_> = scripts
 		.iter()
 		.zip(&outs)
@@ -1560,6 +1575,7 @@ fn parked_externals_deliver_output_and_their_own_exits() {
 		assert_eq!(wait_parked(&mut parker, p), ExitStatus::Exited(i32::try_from(i).unwrap()));
 		assert_eq!(outs[i].captured(), format!("out{i}").as_bytes());
 	}
+	slept(started, 400);
 	drop(running);
 	assert!(s.leftovers().unwrap().is_empty());
 }
