@@ -2305,7 +2305,8 @@ mod tests {
 		// The script says when its TERM trap is set, and only then does the
 		// cancel come: a cancel before the trap ends the run on TERM (143).
 		let script = format!(
-			"trap 'while :; do :; done' TERM; : > \"{}\"; while :; do :; done",
+			// WIP evidence only: a script that sets its trap late.
+			"sleep 0.5; trap 'while :; do :; done' TERM; : > \"{}\"; while :; do :; done",
 			ready.display()
 		);
 		let limit = async {

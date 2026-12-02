@@ -1080,6 +1080,8 @@ async fn create_session_as(
 	mounts: Mounts,
 	cancel_grace: Option<Duration>,
 ) -> Result<ShellSessionCore> {
+	// WIP evidence only: a session that starts late, as on a loaded host.
+	tokio::time::sleep(Duration::from_millis(500)).await;
 	let cancel = cancel_token.cloned().unwrap_or_default();
 	let runtime = tokio::runtime::Handle::current();
 	let slot = VfsFs::with_mounts(
