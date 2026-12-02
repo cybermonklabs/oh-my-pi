@@ -33,17 +33,19 @@ function registry(): ModelRegistry {
 	} as unknown as ModelRegistry;
 }
 
+const NO_HOLD = (): boolean => false;
+
 describe("createExtensionModelQuery", () => {
 	test("current() reflects the live session model, read lazily", () => {
 		let active: Model<Api> | undefined = claude;
-		const q = createExtensionModelQuery(registry(), undefined, () => active);
+		const q = createExtensionModelQuery(registry(), undefined, () => active, NO_HOLD);
 		expect(q.current()).toBe(claude);
 		active = gpt;
 		expect(q.current()).toBe(gpt);
 	});
 
 	test("resolve() matches model strings through the core resolver", () => {
-		const q = createExtensionModelQuery(registry(), undefined, () => undefined);
+		const q = createExtensionModelQuery(registry(), undefined, () => undefined, NO_HOLD);
 		expect(q.resolve("anthropic/claude-opus-4-8")).toBe(claude);
 		expect(q.resolve("gpt-5.4")?.provider).toBe("openai");
 		expect(q.resolve("definitely-not-a-model")).toBeUndefined();
@@ -51,13 +53,27 @@ describe("createExtensionModelQuery", () => {
 
 	test("resolve() honors configured role aliases via the same settings-backed path as core", () => {
 		const settings = Settings.isolated({ modelRoles: { slow: "anthropic/claude-opus-4-8" } });
-		const q = createExtensionModelQuery(registry(), settings, () => undefined);
+		const q = createExtensionModelQuery(registry(), settings, () => undefined, NO_HOLD);
 		expect(q.resolve("@slow")).toBe(claude);
 	});
 
 	test("family() groups a vendor's point releases and separates vendors", () => {
-		const q = createExtensionModelQuery(registry(), undefined, () => undefined);
+		const q = createExtensionModelQuery(registry(), undefined, () => undefined, NO_HOLD);
 		expect(q.family(claude)).toBe(q.family(claudePrev));
 		expect(q.family(claude)).not.toBe(q.family(gpt));
+	});
+
+	test("heldByCyberPolicy() reads the hold at each call", () => {
+		let held = false;
+		const q = createExtensionModelQuery(
+			registry(),
+			undefined,
+			() => undefined,
+			model => held && model === gpt,
+		);
+		expect(q.heldByCyberPolicy(gpt)).toBe(false);
+		held = true;
+		expect(q.heldByCyberPolicy(gpt)).toBe(true);
+		expect(q.heldByCyberPolicy(claude)).toBe(false);
 	});
 });
