@@ -65,4 +65,60 @@ describe("artifact cache", () => {
 		expect(stats.totalSize).toBe(10);
 		expect(Date.now() - (stats.oldestDate?.getTime() ?? 0)).toBeGreaterThan(39 * DAY_MS);
 	});
+
+	/**
+	 * Clearing a stale session keeps its subagent transcripts and their side files,
+	 * `/btw` conversations, and drafts. It removes only artifacts.
+	 */
+	it("keeps stale session data and removes only its artifacts", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const project = path.join(root, "-project");
+		const stale = path.join(project, "stale");
+		const transcript = `${stale}.jsonl`;
+		const transcriptContent = '{"id":"stale"}\n';
+		const local = path.join(stale, "local");
+		const spill = path.join(local, "1.log");
+		const keptFiles = Object.entries({
+			"Explore.jsonl": '{"id":"Explore"}\n',
+			"Explore/Explore.Helper.jsonl": '{"id":"Explore.Helper"}\n',
+			"Explore/Explore.Helper.jsonl.tombstone": '{"reason":"deleted"}',
+			"Explore/.Explore.Helper.jsonl.lock.os": "nested transcript lock",
+			"Explore/Explore.Helper.md": "Nested subagent output\n",
+			"draft.txt": "Unsent prompt",
+			"btw-history/entry-1.json": '{"question":"Side question"}',
+			[`annotation-drafts/stale/draft-${"a".repeat(64)}.json`]: '{"text":"Draft annotation"}',
+		});
+		await Bun.write(transcript, transcriptContent);
+		for (const [name, content] of keptFiles) {
+			await Bun.write(path.join(stale, name), content);
+		}
+		await Bun.write(spill, "Spilled tool output");
+
+		for (const [name] of keptFiles) {
+			await age(path.join(stale, name), 60);
+		}
+		await age(spill, 60);
+		await age(path.join(stale, "annotation-drafts", "stale"), 60);
+		await age(path.join(stale, "annotation-drafts"), 60);
+		await age(path.join(stale, "btw-history"), 60);
+		await age(path.join(stale, "Explore"), 60);
+		await age(local, 60);
+		await age(project, 60);
+		await age(root, 60);
+		await age(transcript, 60);
+		await age(stale, 60);
+
+		const result = await clearArtifactCache(root, 30);
+
+		for (const [name, content] of keptFiles) {
+			const file = path.join(stale, name);
+			expect(await exists(file), name).toBe(true);
+			expect(await Bun.file(file).text(), name).toBe(content);
+		}
+		expect(await exists(transcript)).toBe(true);
+		expect(await Bun.file(transcript).text()).toBe(transcriptContent);
+		expect(await exists(spill)).toBe(false);
+		expect(await exists(local)).toBe(false);
+		expect(result).toEqual({ removed: 1 });
+	});
 });
