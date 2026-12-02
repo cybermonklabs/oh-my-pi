@@ -223,7 +223,7 @@ export class RemoteCyberPolicyClosure implements CyberPolicyClosureApi {
 
 	/** Listeners run after {@link active} has adopted the change. */
 	onChange(onChange: () => void): () => void {
-		if (this.#active === undefined) this.#watch();
+		if (this.#hold === undefined) this.#watch();
 		this.#listeners.add(onChange);
 		return () => {
 			this.#listeners.delete(onChange);
