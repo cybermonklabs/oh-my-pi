@@ -259,7 +259,7 @@ import {
 	resolveUnavailableModelReplacement,
 } from "./session/retry-fallback-chains";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
-import { describeUsageFallback } from "./session/retry-fallback-reason";
+import { describeUsageFallback, usageFallbackCooldownEnd } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { kRequestImagePlaceholder } from "./session/session-stats";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
@@ -3557,6 +3557,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: allEnabledModels;
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
+			// When the cooldown of the first primary startup passed over for its usage ends.
+			let usageFallbackCooldownEndMs: number | undefined;
 			// A task spawn opts in (`modelPatternChainFallback`): when the model it
 			// requested cannot serve, that model's own retry.fallbackChains entry
 			// decides what replaces it, as it would for a runtime failure, and an
@@ -3699,6 +3701,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						}
 						if (modelFallbackEnabled) {
 							usageFallbackTriggered = true;
+							usageFallbackCooldownEndMs ??= usageFallbackCooldownEnd(usageHealth);
 							usageFallbackReason ??= {
 								from: formatModelSelectorValue(
 									formatModelStringWithRouting(primary.model),
@@ -3720,6 +3723,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation))
 						) {
 							usageFallbackTriggered = true;
+							usageFallbackCooldownEndMs ??= usageFallbackCooldownEnd(usageHealth);
 							usageFallbackReason ??= {
 								from: formatModelSelectorValue(
 									formatModelStringWithRouting(primary.model),
@@ -3849,9 +3853,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 									)
 								: primary.thinkingLevel,
 						}
-					: retryFallback && usageFallbackTriggered
-						? { ...retryFallback, pinned: true }
-						: retryFallback;
+					: retryFallback;
+				// As after every fallback, the primary passed over for its usage takes its cooldown, until
+				// its usage resets, and the first prompt after that returns there.
+				if (retryFallback && usageFallbackCooldownEndMs !== undefined) {
+					modelRegistry.suppressSelector(retryFallback.originalSelector, usageFallbackCooldownEndMs);
+				}
 				if (selectedExplicitThinkingLevel) {
 					if (chainFallback) deferredSelectionThinkingLevel = selectedThinkingLevel;
 					else restoredSessionThinkingLevel = selectedThinkingLevel;

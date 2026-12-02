@@ -179,7 +179,7 @@ import type {
 import { emitSessionShutdownEvent, TOP_LEVEL_AGENT, UNAVAILABLE_ANNOTATIONS } from "../extensibility/extensions";
 import { extensionEventFromSessionEvent } from "../extensibility/extensions/lifecycle-mirror";
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
-import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
+import { createExtensionModelQuery, type ExtensionModelHolds } from "../extensibility/extensions/model-api";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
@@ -3781,7 +3781,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			after: (toolCallId, result, context) => this.#ttsr.afterBridgedToolCall(toolCallId, result, context),
 			cancel: toolCallId => this.#ttsr.cancelBridgedToolCall(toolCallId),
 		});
-		this.#extensionRunner?.setCyberPolicyHold?.(model => this.#cyberPolicyClosure.isClosed(model));
+		this.#extensionRunner?.setModelHolds?.(this.#modelHolds());
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// The provider state may have dropped a fallback since (a Responses state a stale replay closed): the
@@ -4116,7 +4116,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#todo.syncFromBranch();
 				this.#modelMentions.syncFromBranch();
 			},
-			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
+			resetAdvisorRuntimes: reason => this.#advisors.resetAllRuntimes(reason),
 			rebaseAdvisorPrefix: reason => this.#advisors.rebaseDeliveredPrefixes(reason),
 			rebaseAfterCompaction: () => this.#stats.rebaseAfterCompaction(),
 			releaseBeforeCut: () => {
@@ -4874,6 +4874,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The session tree's cyber-policy closure; its subagents share it. */
 	get cyberPolicyClosure(): CyberPolicyClosureApi {
 		return this.#cyberPolicyClosure;
+	}
+
+	/** What `ctx.models` reads of this session's holds on models: the cyber-policy closure and every fallback cooldown. */
+	#modelHolds(): ExtensionModelHolds {
+		return {
+			heldByCyberPolicy: model => this.#cyberPolicyClosure.isClosed(model),
+			cooldownUntil: model => this.#recovery.cooldownUntil(model),
+		};
 	}
 
 	/** Moves the session off a closed route onto an open fallback before the next model call is built. */
@@ -12110,7 +12118,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#modelRegistry,
 				this.settings,
 				() => this.model ?? undefined,
-				model => this.#cyberPolicyClosure.isClosed(model),
+				this.#modelHolds(),
 			),
 			isIdle: () => !this.isStreaming,
 			abort: () => {

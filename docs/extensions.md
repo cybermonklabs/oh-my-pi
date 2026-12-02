@@ -494,6 +494,8 @@ If you use raw `setInterval`/`setTimeout` or detached promises instead, you own 
 - `current()` — the live session model (read lazily, so it reflects `/model` switches).
 - `resolve(spec)` — a model string (`provider/id`, bare id) or role alias (`@slow`, a configured role) → `Model`, honoring the same settings-backed aliases and match preferences as `--model`. Returns `undefined` when nothing matches.
 - `family(model)` — an opaque lineage token for "same family?" checks (Claude point releases share a token; Claude and GPT differ). Compare it; don't persist it (the vocabulary tracks new releases).
+- `heldByCyberPolicy(model)` — whether the session tree's `cyber_policy` hold closes `model` now: true from OpenAI's `cyber_policy` refusal until its cooldown (`retry.cyberPolicyCooldownMs`) ends, for an OpenAI model and one whose family the catalog cannot tell.
+- `cooldownUntil(model)` — when the session's cooldown on `model` ends (epoch ms): the later of the cooldown a failed request put on it and, for a model the `cyber_policy` hold closes, the hold's; `undefined` while none holds it. The session owns every fallback's cooldown and returns to its primary at the first prompt after the primary's cooldown ends, so an extension keeps no clock of its own.
 
 ```ts
 // Pick a model from a different family than the current one (e.g. a cross-family reviewer).

@@ -45,7 +45,7 @@ import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-wr
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
 import { ManagedTimers } from "./managed-timers";
-import { createExtensionModelQuery } from "./model-api";
+import { createExtensionModelQuery, type ExtensionModelHolds, NO_MODEL_HOLDS } from "./model-api";
 import { ExtensionSendQueue } from "./send-queue";
 import { trackUserWaits, type UserWaitOwner, type UserWaitTracker } from "./user-wait";
 import type { ComposerShapeDefinition } from "@oh-my-pi/pi-tui/overlays/composer-shape-registry";
@@ -631,8 +631,8 @@ export class ExtensionRunner {
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
-	/** `ctx.models.heldByCyberPolicy`: the session that owns this runner binds it (`setCyberPolicyHold`). */
-	#heldByCyberPolicy: (model: Model) => boolean = () => false;
+	/** `ctx.models`' holds: the session that owns this runner binds them (`setModelHolds`). */
+	#modelHolds: ExtensionModelHolds = NO_MODEL_HOLDS;
 	#isIdleFn: () => boolean = () => true;
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
@@ -802,9 +802,9 @@ export class ExtensionRunner {
 		this.#toolCallPreflight = preflight;
 	}
 
-	/** Wires `ctx.models.heldByCyberPolicy` to the session tree's `cyber_policy` closure. */
-	setCyberPolicyHold(heldByCyberPolicy: (model: Model) => boolean): void {
-		this.#heldByCyberPolicy = heldByCyberPolicy;
+	/** Wires `ctx.models.heldByCyberPolicy` and `ctx.models.cooldownUntil` to the session's holds. */
+	setModelHolds(holds: ExtensionModelHolds): void {
+		this.#modelHolds = holds;
 	}
 
 	async runToolCallPreflightBefore(
@@ -1884,9 +1884,10 @@ export class ExtensionRunner {
 			get model() {
 				return getModel();
 			},
-			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel, model =>
-				this.#heldByCyberPolicy(model),
-			),
+			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel, {
+				heldByCyberPolicy: model => this.#modelHolds.heldByCyberPolicy(model),
+				cooldownUntil: model => this.#modelHolds.cooldownUntil(model),
+			}),
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),

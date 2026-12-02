@@ -1351,4 +1351,186 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			]);
 		});
 	});
+
+	describe("one rule for every fallback: a cooldown, then the return", () => {
+		/** Moves the clock past every cooldown a test sets (ten minutes on). */
+		function passTheCooldowns(): void {
+			const realNow = Date.now.bind(Date);
+			vi.spyOn(Date, "now").mockImplementation(() => realNow() + 10 * 60_000);
+		}
+
+		it("chains that name each other end the turn once each model failed in it", async () => {
+			const { sonnet, opus } = models();
+			const { live, requested, fallbacks } = startSession({
+				primary: sonnet,
+				chains: { [selector(sonnet)]: [selector(opus)], [selector(opus)]: [selector(sonnet)] },
+				maxRetries: 0,
+				answer: () => OVERLOADED,
+			});
+
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+
+			// Sonnet failed, so Opus took the turn; Opus failed, and the walk from Opus does not go back to
+			// Sonnet in the same turn, cooldown or not: the turn ends.
+			expect(requested).toEqual([selector(sonnet), selector(opus)]);
+			expect(fallbacks).toEqual([selector(opus)]);
+			expect(lastAssistant(live).stopReason).toBe("error");
+		});
+
+		it("a classifier refusal's fallback returns to the primary at the first prompt after its cooldown", async () => {
+			const { sonnet, opus } = models();
+			let refuse = true;
+			const { live, requested, fallbacks } = startSession({
+				primary: sonnet,
+				chains: { [selector(sonnet)]: [selector(opus)] },
+				answer: model =>
+					refuse && model.id === sonnet.id
+						? {
+								stopReason: "error",
+								stopDetails: { type: "refusal", category: "cyber", explanation: "Declined." },
+								errorMessage: "Refusal (cyber): Declined.",
+							}
+						: { content: [`answered by ${selector(model)}`] },
+			});
+
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+			expect(fallbacks).toEqual([selector(opus)]);
+			expect(live.model?.id).toBe(opus.id);
+			refuse = false;
+
+			// Inside the refused model's cooldown the session stays on the fallback.
+			requested.length = 0;
+			await live.prompt("A second request");
+			await live.waitForIdle();
+			expect(requested).toEqual([selector(opus)]);
+
+			// Once it ends, the next prompt returns there by itself.
+			passTheCooldowns();
+			requested.length = 0;
+			await live.prompt("A third request");
+			await live.waitForIdle();
+			expect(requested).toEqual([selector(sonnet)]);
+			expect(live.model?.id).toBe(sonnet.id);
+		});
+
+		it("an overloaded primary's fallback returns to it at the first prompt after its cooldown, and not before", async () => {
+			const { sonnet, opus } = models();
+			let overloaded = true;
+			const { live, requested } = startSession({
+				primary: sonnet,
+				chains: { [selector(sonnet)]: [selector(opus)] },
+				maxRetries: 0,
+				answer: model =>
+					overloaded && model.id === sonnet.id ? OVERLOADED : { content: [`answered by ${selector(model)}`] },
+			});
+
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+			overloaded = false;
+			requested.length = 0;
+			await live.prompt("A prompt inside the cooldown", OUTSIDE);
+			await live.waitForIdle();
+			expect(requested).toEqual([selector(opus)]);
+
+			passTheCooldowns();
+			requested.length = 0;
+			await live.prompt("A prompt after it");
+			await live.waitForIdle();
+			expect(requested).toEqual([selector(sonnet)]);
+		});
+
+		it("a message written while the walk waits for a cooldown stays in the turn and on the branch", async () => {
+			const { openai, sonnet } = models();
+			const { live, requested } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(sonnet)] },
+				answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+			});
+			modelRegistry.suppressSelector(selector(sonnet), Date.now() + 200);
+			const note = "a note an extension wrote during the wait";
+			let written = false;
+			live.subscribe(event => {
+				// The first retry notice is the walk's wait for Claude's cooldown.
+				if (event.type !== "auto_retry_start" || written) return;
+				written = true;
+				const timestamp = Date.now();
+				live.agent.appendMessage({
+					role: "custom",
+					customType: "test-note",
+					content: note,
+					display: false,
+					timestamp,
+				});
+				live.sessionManager.appendCustomMessageEntry("test-note", note, false, undefined, undefined, timestamp);
+			});
+
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+
+			expect(requested).toEqual([selector(openai), selector(sonnet)]);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+			const isNote = (message: { role: string; content?: unknown }) =>
+				message.role === "custom" && message.content === note;
+			// The refused reply left the turn; the note did not, in the live context or on the branch.
+			expect(live.messages.filter(isNote)).toHaveLength(1);
+			const stored = live.sessionManager.buildSessionContext().messages;
+			expect(stored.filter(isNote)).toHaveLength(1);
+			expect(stored.filter(message => message.role === "assistant" && message.stopReason === "error")).toEqual([]);
+		});
+
+		it("an extension reads each model's cooldown end from the session: the hold's and the registry's, whichever is later", async () => {
+			const { openai, sonnet } = models();
+			const seen: { gpt: number | undefined; claude: number | undefined }[] = [];
+			const sessionManager = SessionManager.inMemory();
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.registerCommand("probe", {
+						handler: async (_args, ctx) => {
+							seen.push({ gpt: ctx.models.cooldownUntil(openai), claude: ctx.models.cooldownUntil(sonnet) });
+						},
+					});
+				},
+				process.cwd(),
+				new EventBus(),
+				runtime,
+				"cooldown-probe",
+			);
+			const extensionRunner = new ExtensionRunner(
+				[extension],
+				runtime,
+				process.cwd(),
+				sessionManager,
+				modelRegistry,
+			);
+			const { live } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(sonnet)] },
+				settings: { "retry.cyberPolicyCooldownMs": 60 * 60 * 1000 },
+				answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+				sessionManager,
+				extensionRunner,
+			});
+			extensionRunner.initialize(
+				{} as Parameters<ExtensionRunner["initialize"]>[0],
+				{ getModel: () => live.model } as Parameters<ExtensionRunner["initialize"]>[1],
+			);
+
+			await live.prompt("/probe");
+			await live.prompt("Review this change");
+			await live.waitForIdle();
+			await live.prompt("/probe");
+
+			const holdEnd = live.cyberPolicyClosure.endsAt;
+			const registryEnd = modelRegistry.selectorSuppressedUntil(selector(openai));
+			expect(holdEnd).toBeGreaterThan(Date.now());
+			expect(registryEnd).toBeGreaterThan(Date.now());
+			expect(seen).toEqual([
+				{ gpt: undefined, claude: undefined },
+				{ gpt: Math.max(holdEnd!, registryEnd!), claude: undefined },
+			]);
+		});
+	});
 });

@@ -52,6 +52,8 @@ export function isRecordableCyberPolicyRefusal(outcome: unknown): boolean {
 export interface CyberPolicyClosureApi {
 	/** Whether a refusal holds the routes closed. */
 	readonly active: boolean;
+	/** When the hold's cooldown ends (epoch ms), or undefined while no hold stands. */
+	readonly endsAt: number | undefined;
 	/** Whether a request to `model` must not be sent now. */
 	isClosed(model: Pick<Model, "identity"> | undefined): boolean;
 	/** Records a `cyber_policy` refusal: OpenAI refused, whichever route carried the request. */
@@ -96,25 +98,38 @@ export class CyberPolicyClosure implements CyberPolicyClosureApi {
 		return this.#now() < this.#endsAt;
 	}
 
+	get endsAt(): number | undefined {
+		return this.active ? this.#endsAt : undefined;
+	}
+
 	isClosed(model: Pick<Model, "identity"> | undefined): boolean {
 		return this.active && model !== undefined && closedByCyberPolicy(model);
 	}
 
 	record(): void {
 		if (this.active) return;
-		const cooldownMs = Math.max(0, this.#cooldownMs());
-		this.#endsAt = this.#now() + cooldownMs;
+		this.#endsAt = this.#now() + Math.max(0, this.#cooldownMs());
+		this.#scheduleExpiry();
+		this.#notify();
+	}
+
+	/**
+	 * Tells the listeners when the cooldown ends. A timer waits at most {@link MAX_TIMER_MS}, so a
+	 * longer cooldown takes as many timers as it needs, each started where the last ended.
+	 * Unref'd: a cooldown that ends after the process does needs no one told.
+	 */
+	#scheduleExpiry(): void {
 		clearTimeout(this.#expiry);
-		// Unref'd: a cooldown that ends after the process does needs no one told.
+		const remainingMs = this.#endsAt - this.#now();
 		this.#expiry = setTimeout(
 			() => {
 				this.#expiry = undefined;
-				this.#notify();
+				if (this.active) this.#scheduleExpiry();
+				else this.#notify();
 			},
-			Math.min(cooldownMs, MAX_TIMER_MS),
+			Math.min(Math.max(0, remainingMs), MAX_TIMER_MS),
 		);
 		this.#expiry.unref();
-		this.#notify();
 	}
 
 	onChange(onChange: () => void): () => void {

@@ -212,8 +212,6 @@ export interface InitialRetryFallbackState {
 	 * Replaces `originalThinkingLevel` when set.
 	 */
 	resolveOriginalThinkingLevel?: (primary: Model) => ConfiguredThinkingLevel | undefined;
-	/** Prevent cooldown restoration when startup selected this fallback from live usage health. */
-	pinned?: boolean;
 }
 
 /** Dependencies and initial state used to construct an AgentSession. */
