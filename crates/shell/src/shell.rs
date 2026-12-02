@@ -1121,7 +1121,8 @@ async fn create_session_as(
 		filesystem: config.filesystem.clone(),
 		cwd,
 		errexit: false,
-		reader_grace: cancel_grace.unwrap_or(CANCEL_READER_GRACE),
+		// WIP evidence only: the shell's own reader grace ignored.
+		reader_grace: CANCEL_READER_GRACE,
 	};
 
 	// A seed already holds both.

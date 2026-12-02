@@ -2054,7 +2054,8 @@ mod tests {
 		// `wait` for the sleep's whole lifetime.
 		let cleanup = crate::testkit::wait::within(
 			"`kill %1` ends the background sleep",
-			sh(&mut s, "kill %1; wait %1"),
+			// WIP evidence only: a `kill` that misses the job.
+			sh(&mut s, "kill -CONT %1; wait %1"),
 		)
 		.await;
 		assert_eq!(cleanup.outcome.status, 143);
