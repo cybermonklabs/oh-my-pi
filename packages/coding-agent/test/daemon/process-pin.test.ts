@@ -90,8 +90,23 @@ describe.skipIf(process.platform === "win32")("daemon units pinned by their star
 				unit.key,
 			);
 		}
+		{
+			const db = new Database(d.dbPath, { readonly: true });
+			const rows = db
+				.query(
+					"SELECT key, pid, pid_started_at, pid_start_mark, json_extract(snapshot, '$.generation') AS generation FROM units",
+				)
+				.all();
+			db.close();
+			const seen = strangers.map(s => ({ pid: s.pid, mark: Process.fromPid(s.pid)?.startMark() ?? null }));
+			console.log(`pin-probe rows ${JSON.stringify(rows)} strangers ${JSON.stringify(seen)}`);
+		}
 
 		const next = await d.spawn();
+		console.log(`pin-probe restored ${JSON.stringify(await next.describe("reused-detached"))}`);
+		for (const name of fs.readdirSync(d.root)) {
+			if (name.endsWith(".stderr")) console.log(`pin-probe ${name}: ${fs.readFileSync(path.join(d.root, name), "utf8")}`);
+		}
 		for (const key of ["reused-detached", "reused-pipe"]) {
 			expect(await next.describe(key)).toMatchObject({ state: "exited", exitReason: "daemon exited", pids: [] });
 		}
