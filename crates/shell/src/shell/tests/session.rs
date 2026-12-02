@@ -1893,7 +1893,10 @@ async fn embedded_external_command_runs_in_its_own_session() {
 
 	// The child prints its pid and waits for the test's release, so `getsid`
 	// below reads a live process whatever the host's speed.
-	let gate = tempfile::tempdir().expect("release directory");
+	let gate = tempfile::Builder::new()
+		.prefix("release gate ")
+		.tempdir()
+		.expect("release directory");
 	let release = gate.path().join("release");
 	let command = format!(
 		"/bin/sh -c 'printf \"%d\\n\" \"$$\"; while [ ! -e {} ]; do sleep 0.01; done'",
@@ -2315,7 +2318,10 @@ async fn embedded_pipeline_stage_runs_in_its_own_session() {
 		buf
 	});
 
-	let gate = tempfile::tempdir().expect("gate directory");
+	let gate = tempfile::Builder::new()
+		.prefix("release gate ")
+		.tempdir()
+		.expect("gate directory");
 	let release = gate.path().join("release");
 	let command = format!(
 		"/bin/sh -c 'printf \"%d\\n\" \"$$\"; while [ ! -e {} ]; do sleep 0.01; done' | /bin/sh -c \

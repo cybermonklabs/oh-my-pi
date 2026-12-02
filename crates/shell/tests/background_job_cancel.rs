@@ -4,11 +4,22 @@
 //! nothing).
 #![cfg(unix)]
 
+use std::sync::Arc;
+
 use omp_shell::{
 	ShellRunOptions,
+	bash::trace::{RunTrace, history::HistoryData},
 	cancel::CancelToken,
 	testkit::wait::{FIXTURE_LIFETIME, LONG_GRACE, shell_with_cancel_grace, within},
 };
+
+/// WIP evidence only: whether `trace` shows `name` expanded.
+fn started(trace: &RunTrace, name: &[u8]) -> bool {
+	trace.snapshot().history.iter().any(|entry| {
+		matches!(&entry.data, HistoryData::CmdExpanded { argv, .. }
+			if argv.first().is_some_and(|arg| arg.as_slice() == name))
+	})
+}
 
 /// Each `&` job had a token of its own that the run's token did not reach, so
 /// the cancelled run sat in `wait` until the host's grace aborted it.
@@ -25,10 +36,15 @@ async fn cancelled_run_stops_waiting_on_its_background_job() {
 	] {
 		let (tx, rx) = flume::unbounded::<String>();
 		let shell = shell_with_cancel_grace(None, LONG_GRACE);
+		let trace = Arc::new(RunTrace::new(script.as_str()));
 		let result = within(
 			&format!("cancelled run `{script}` did not stop waiting on its background job"),
 			shell.run(
-				ShellRunOptions { command: script.clone(), ..Default::default() },
+				ShellRunOptions {
+					command: script.clone(),
+					trace: Some(Arc::clone(&trace)),
+					..Default::default()
+				},
 				Some(tx),
 				CancelToken::new(Some(300)),
 			),
@@ -39,5 +55,10 @@ async fn cancelled_run_stops_waiting_on_its_background_job() {
 
 		assert!(!output.contains("after"), "`{script}` kept running: {output:?}");
 		assert_eq!((result.exit_code, result.timed_out), (None, true), "`{script}`");
+		// WIP evidence only: the cancel came to a run that waited on its job.
+		assert!(
+			started(&trace, b"sleep") && started(&trace, b"wait"),
+			"`{script}` was cancelled before it waited on a running job"
+		);
 	}
 }

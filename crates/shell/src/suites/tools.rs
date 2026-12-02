@@ -7,6 +7,7 @@ use std::{
 	io::{Read as _, Seek as _},
 	os::unix::{ffi::OsStrExt as _, process::ExitStatusExt as _},
 	path::Path,
+	sync::Arc,
 	time::{Duration, Instant},
 };
 
@@ -14,6 +15,7 @@ use bstr::BString;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+	bash::trace::{RunTrace, history::HistoryData},
 	session::{RunOptions, RunStdio, Session, SessionConfig},
 	testkit::wait::{FIXTURE_LIFETIME, until_exists, until_some, within},
 };
@@ -86,6 +88,28 @@ async fn run(s: &mut Session, command: &str) -> Ran {
 	run_with(s, command, CancellationToken::new()).await
 }
 
+/// WIP evidence only: runs `command` with a trace and fails unless the trace
+/// shows `operand` expanded, i.e. it ran before the limit ended it.
+async fn run_ran(s: &mut Session, command: &str, operand: &str) -> Ran {
+	let trace = Arc::new(RunTrace::new(command));
+	let options = RunOptions { events: Some(trace.clone()), ..RunOptions::new(command) };
+	let (out, err) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
+	let stdio = RunStdio {
+		stdin:  Some(std::fs::File::open("/dev/null").unwrap()),
+		stdout: Some(out.try_clone().unwrap()),
+		stderr: Some(err.try_clone().unwrap()),
+	};
+	let outcome = within(&format!("run `{command}`"), s.run_with(options, stdio, CancellationToken::new()))
+		.await
+		.unwrap();
+	let ran = trace.snapshot().history.iter().any(|entry| {
+		matches!(&entry.data, HistoryData::CmdExpanded { argv, .. }
+			if argv.first().is_some_and(|arg| arg.as_slice() == operand.as_bytes()))
+	});
+	assert!(ran, "`{operand}` never ran in `{command}` (status {})", outcome.status);
+	Ran { status: outcome.status, stdout: read_back(out), stderr: read_back(err) }
+}
+
 /// Whether `pid` runs: a zombie, killed but not reaped yet, does not.
 fn alive(pid: i32) -> bool {
 	crate::sys::proc::info(pid).is_some_and(|p| p.state != crate::sys::proc::ProcState::Zombie)
@@ -113,7 +137,7 @@ async fn timeout_expires_with_124_and_leaves_no_process() {
 	let gate = dir.path().join("gate");
 	let mut s = session_gating_timeouts(&gate);
 	fire_timeouts(&gate);
-	let r = run(&mut s, &format!("timeout 100 sleep {secs}")).await;
+	let r = run_ran(&mut s, &format!("timeout 100 sleep {secs}"), "sleep").await;
 	assert_eq!(r.status, 124, "{}", r.stderr);
 
 	let fresh = tempfile::tempdir().unwrap();
@@ -151,9 +175,9 @@ async fn timeout_runs_functions_and_builtins() {
 	let gate = dir.path().join("gate");
 	let mut s = session_gating_timeouts(&gate);
 	fire_timeouts(&gate);
-	let r = run(&mut s, &format!("f(){{ sleep {secs}; }}; timeout 100 f")).await;
+	let r = run_ran(&mut s, &format!("f(){{ sleep {secs}; }}; timeout 100 f"), "sleep").await;
 	assert_eq!(r.status, 124);
-	let r = run(&mut s, "timeout 100 eval 'while :; do :; done'").await;
+	let r = run_ran(&mut s, "timeout 100 eval 'while :; do :; done'", ":").await;
 	assert_eq!((r.status, r.stderr.as_str()), (124, ""));
 	// A command that finishes first: no deadline is reached.
 	let mut s = session();
@@ -169,18 +193,18 @@ async fn timeout_signals_and_statuses_follow_gnu() {
 	let mut s = session_gating_timeouts(&gate);
 	fire_timeouts(&gate);
 	assert_eq!(
-		run(&mut s, &format!("timeout -s KILL 100 sleep {secs}"))
+		run_ran(&mut s, &format!("timeout -s KILL 100 sleep {secs}"), "sleep")
 			.await
 			.status,
 		137
 	);
 	assert_eq!(
-		run(&mut s, &format!("timeout --preserve-status 100 sleep {secs}"))
+		run_ran(&mut s, &format!("timeout --preserve-status 100 sleep {secs}"), "sleep")
 			.await
 			.status,
 		143
 	);
-	let r = run(&mut s, &format!("timeout -v 100 sleep {secs}")).await;
+	let r = run_ran(&mut s, &format!("timeout -v 100 sleep {secs}"), "sleep").await;
 	assert_eq!(r.status, 124);
 	assert_eq!(r.stderr, "timeout: sending signal TERM to command 'sleep'\n");
 }

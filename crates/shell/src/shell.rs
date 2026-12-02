@@ -626,7 +626,8 @@ const CANCEL_RUN_GRACE: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const CANCEL_READER_GRACE: Duration = Duration::from_millis(2000);
 #[cfg(not(windows))]
-const CANCEL_READER_GRACE: Duration = Duration::from_millis(1250);
+// WIP evidence only: the old 500 ms reader cutoff.
+const CANCEL_READER_GRACE: Duration = Duration::from_millis(500);
 
 /// What a run reports when it ends normally.
 struct CommandResult {
@@ -1080,6 +1081,8 @@ async fn create_session_as(
 	mounts: Mounts,
 	cancel_grace: Option<Duration>,
 ) -> Result<ShellSessionCore> {
+	// WIP evidence only: a session that starts late, as on a loaded host.
+	tokio::time::sleep(Duration::from_millis(500)).await;
 	let cancel = cancel_token.cloned().unwrap_or_default();
 	let runtime = tokio::runtime::Handle::current();
 	let slot = VfsFs::with_mounts(
@@ -1121,7 +1124,8 @@ async fn create_session_as(
 		filesystem: config.filesystem.clone(),
 		cwd,
 		errexit: false,
-		reader_grace: cancel_grace.unwrap_or(CANCEL_READER_GRACE),
+		// WIP evidence only: the shell's own reader grace ignored.
+		reader_grace: CANCEL_READER_GRACE,
 	};
 
 	// A seed already holds both.

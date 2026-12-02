@@ -2050,7 +2050,8 @@ mod tests {
 		.await
 		.unwrap();
 		assert_eq!(outcome.status, 0);
-		assert_eq!(sh(&mut s, "kill %1; wait %1").await.outcome.status, 143);
+		// WIP evidence only: a `kill` that misses the job.
+		assert_eq!(sh(&mut s, "kill -CONT %1; wait %1").await.outcome.status, 143);
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2300,7 +2301,12 @@ mod tests {
 		});
 		let outcome = crate::testkit::wait::within(
 			"trapped TERM escalates to KILL",
-			s.run("trap 'while :; do :; done' TERM; while :; do :; done", RunStdio::default(), cancel),
+			// WIP evidence only: a script that sets its trap late.
+			s.run(
+				"sleep 0.5; trap 'while :; do :; done' TERM; while :; do :; done",
+				RunStdio::default(),
+				cancel,
+			),
 		)
 		.await
 		.unwrap();
