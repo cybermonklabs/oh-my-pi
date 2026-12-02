@@ -1694,3 +1694,58 @@ async fn a_scope_stop_ends_walks_started_under_it() {
 		 call leaves its walks running"
 	);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deep_trees_walk_every_sibling_on_the_way_back_up() {
+	const DEPTH: usize = 100;
+	let tmp = TempDir::new("tree-deep-siblings");
+	let mut dir = tmp.path().to_path_buf();
+	let (mut want, mut rel) = (Vec::new(), String::new());
+	for _ in 0..DEPTH {
+		std::fs::create_dir(dir.join("z")).expect("sibling");
+		dir.push("d");
+		std::fs::create_dir(&dir).expect("level");
+		want.push(format!("{rel}d"));
+		want.push(format!("{rel}z"));
+		rel.push_str("d/");
+	}
+	want.sort_unstable();
+	for contents_first in [false, true] {
+		let opts = TreeOptions { contents_first, ..Default::default() };
+		let mut seen = tree_paths(tmp.path(), &opts).await;
+		seen.sort_unstable();
+		assert_eq!(seen, want, "contents_first: {contents_first}");
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deep_walks_open_every_directory_relative_to_its_parent() {
+	for depth in [100, 300] {
+		let tmp = TempDir::new("tree-relative");
+		let mut dir = tmp.path().to_path_buf();
+		for _ in 0..depth {
+			std::fs::create_dir(dir.join("z")).expect("sibling");
+			dir.push("d");
+			std::fs::create_dir(&dir).expect("level");
+		}
+		std::fs::write(dir.join("leaf"), b"").expect("leaf");
+		let mut cursor = Tree::new(&Fs::native(), tmp.path(), &TreeOptions::default())
+			.await
+			.expect("tree");
+		let (mut entries, mut errors) = (0, Vec::new());
+		while let Some(event) = cursor.next().await {
+			match event {
+				Event::Entry(_) => entries += 1,
+				Event::Error(error) => errors.push(error.error.to_string()),
+			}
+		}
+		let walked = cursor.walked_opens();
+		drop(cursor);
+		assert!(errors.is_empty(), "{depth} levels: {errors:?}");
+		assert_eq!(entries, 2 * depth + 1, "{depth} levels: every d, every z, and the leaf");
+		assert_eq!(
+			walked, 1,
+			"{depth} levels: expected only the root to open by full path, got {walked} full-path opens"
+		);
+	}
+}

@@ -310,6 +310,9 @@ struct ListSpec {
 	device:   Option<FileId>,
 	/// Identify the directory, for loop detection.
 	identify: bool,
+	/// Counts full-path opens (`Open::Opened` root and `Open::Path`).
+	#[cfg(test)]
+	walked:   Arc<AtomicUsize>,
 }
 
 /// Opens and lists one directory (at absolute `abs`) into `listing`
@@ -324,9 +327,17 @@ async fn list(
 ) -> io::Result<Option<Listed>> {
 	let started = Instant::now();
 	let dir = match open {
-		Open::Opened(dir) => dir,
+		Open::Opened(dir) => {
+			#[cfg(test)]
+			spec.walked.fetch_add(1, Ordering::Relaxed);
+			dir
+		},
 		Open::Child(parent, name) => session.open_child(parent, name).await?,
-		Open::Path(path) => session.open_dir(path).await?,
+		Open::Path(path) => {
+			#[cfg(test)]
+			spec.walked.fetch_add(1, Ordering::Relaxed);
+			session.open_dir(path).await?
+		},
 	};
 	if let Some(device) = spec.device {
 		let id = session.identify_dir(&dir).await.ok();
@@ -746,6 +757,8 @@ impl Tree {
 				latency,
 				slow: SLOW_LISTING,
 				scratch: Vec::new(),
+				#[cfg(test)]
+				walked: Arc::default(),
 			},
 		})
 	}
@@ -763,6 +776,12 @@ impl Tree {
 	#[cfg(test)]
 	pub(crate) const fn read_ahead_always(&mut self) {
 		self.cx.slow = Duration::ZERO;
+	}
+
+	/// Count of full-path directory opens (root + `Open::Path`).
+	#[cfg(test)]
+	pub(crate) fn walked_opens(&self) -> usize {
+		self.cx.walked.load(Ordering::Relaxed)
 	}
 
 	/// Do not descend into the directory [`Tree::next`] just reported (no
@@ -941,6 +960,9 @@ struct Cx {
 	slow:      Duration,
 	/// Walk-relative path of a subdirectory considered for reading ahead.
 	scratch:   Vec<u8>,
+	/// Count of full-path directory opens (root + `Open::Path`).
+	#[cfg(test)]
+	walked:    Arc<AtomicUsize>,
 }
 
 /// `bytes` (built from encoded `OsStr` pieces) as a path.
@@ -1155,6 +1177,8 @@ impl Cx {
 			ignores: self.ignorer.as_ref().map(Ignorer::sources),
 			device,
 			identify: self.opts.follow == Follow::Always,
+			#[cfg(test)]
+			walked: Arc::clone(&self.walked),
 		}
 	}
 
