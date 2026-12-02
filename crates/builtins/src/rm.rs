@@ -647,6 +647,8 @@ pub fn safe_remove_dir_recursive_impl(host: &mut Host, path: &Path, mut cur_fd: 
 			// Open the just-stat'd subdirectory without following a symlink: one
 			// swapped in since the stat makes the open fail instead of taking the
 			// walk off the tree.
+			#[cfg(test)]
+			crate::host::run_hook(path_of(&path_buf));
 			let child_fd = match cur_fd.open_subdir(&entry_name, SymlinkBehavior::NoFollow) {
 				Ok(fd) => fd,
 				Err(e) => {
@@ -1792,6 +1794,60 @@ mod tests {
 
 	use super::{Rm, clean_trailing_slashes};
 	use crate::host::{Host, Utility, run_util};
+
+	#[cfg(unix)]
+	fn rm_r_while_swapping(swapped: &str) -> usize {
+		const RUNS: usize = 2_000;
+		let (mut escapes, mut refusals) = (0, 0);
+		for _ in 0..RUNS {
+			let cwd = tempdir().unwrap();
+			let (parked, outside) = (cwd.path().join("parked"), cwd.path().join("outside"));
+			let (sub, flipped) = (cwd.path().join("root/sub"), cwd.path().join(swapped));
+			std::fs::create_dir_all(&sub).unwrap();
+			std::fs::create_dir_all(&outside).unwrap();
+			for i in 0..4 {
+				std::fs::write(sub.join(format!("in{i}")), b"").unwrap();
+				std::fs::write(outside.join(format!("victim{i}")), b"").unwrap();
+			}
+			let stop = AtomicBool::new(false);
+			let err = std::thread::scope(|scope| {
+				scope.spawn(|| {
+					while !stop.load(Ordering::Relaxed) {
+						if std::fs::rename(&flipped, &parked).is_err() {
+							std::thread::yield_now();
+							continue;
+						}
+						let _ = std::os::unix::fs::symlink(&outside, &flipped);
+						for _ in 0..50 {
+							std::hint::spin_loop();
+						}
+						let _ = std::fs::remove_file(&flipped);
+						let _ = std::fs::rename(&parked, &flipped);
+					}
+				});
+				let (_, capture) = run_util::<Rm>(&["-r", "root"], "", cwd.path());
+				stop.store(true, Ordering::Relaxed);
+				capture.err()
+			});
+			if (0..4).any(|i| !outside.join(format!("victim{i}")).exists()) {
+				escapes += 1;
+			}
+			if err.contains("Not a directory") || err.contains("symbolic links") {
+				refusals += 1;
+			}
+		}
+		eprintln!(
+			"{RUNS} runs swapping {swapped}: {escapes} removed a file outside the tree, {refusals} refused the swapped directory"
+		);
+		escapes
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink() {
+		let escapes = rm_r_while_swapping("root");
+		assert_eq!(escapes, 0, "rm -r removed files outside the operand through a swapped symlink");
+	}
 
 	#[test]
 	fn collapses_repeated_root_slashes() {

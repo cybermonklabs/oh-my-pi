@@ -855,6 +855,11 @@ fn rename_with_fallback(
 	}
 }
 
+#[cfg(test)]
+fn remove_moved_tree(host: &mut Host, _path: &Path, fs_path: &Path) -> io::Result<()> {
+	host.fs().remove_dir_all(fs_path)
+}
+
 fn is_empty_dir(host: &Host, path: &Path) -> bool {
 	host.fs()
 		.read_dir(host.resolve(path))
@@ -1087,5 +1092,108 @@ mod tests {
 		let (code, capture) = run_util::<Mv>(&["missing", "target"], "", fixture.path());
 		assert_eq!(code, 1);
 		assert_eq!(capture.err(), "mv: cannot stat 'missing': No such file or directory\n");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn the_moved_tree_removal_keeps_a_directory_swapped_in_after_its_stat() {
+		use std::sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		};
+		const TREE: &str = "mv-seam-tree";
+		let cwd = tempdir().unwrap();
+		let (tree, other) = (cwd.path().join(TREE), cwd.path().join("other"));
+		fs::create_dir_all(tree.join("sub")).unwrap();
+		fs::write(tree.join("sub/in"), b"").unwrap();
+		fs::create_dir(&other).unwrap();
+		fs::write(other.join("kept"), b"").unwrap();
+		let swapped = Arc::new(AtomicBool::new(false));
+		let (sub, parked, other_dir, seen) =
+			(tree.join("sub"), cwd.path().join("parked"), other.clone(), Arc::clone(&swapped));
+		crate::host::hook_at(std::path::Path::new(TREE).join("sub"), move || {
+			fs::rename(&sub, &parked).unwrap();
+			fs::rename(&other_dir, &sub).unwrap();
+			seen.store(true, Ordering::SeqCst);
+		});
+		let (mut host, _capture) = Host::for_test(Mv::NAME, "", cwd.path());
+		let removed = super::remove_moved_tree(&mut host, std::path::Path::new(TREE), &tree);
+		assert!(swapped.load(Ordering::SeqCst), "the removal did not go through rm's walk");
+		assert!(tree.join("sub/kept").exists(), "removed a directory that was not the one it stat'd");
+		assert!(removed.is_err(), "a refused directory was reported as removed");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_directory_does_not_replace_a_non_directory() {
+		let cwd = tempdir().unwrap();
+		refuses_to_replace_non_directories(cwd.path(), cwd.path());
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_directory_moved_across_file_systems_does_not_replace_a_non_directory() {
+		use std::os::unix::fs::MetadataExt as _;
+
+		let device = |path: &std::path::Path| fs::metadata(path).map(|metadata| metadata.dev());
+		match (device("/dev/shm".as_ref()), device(&env::temp_dir())) {
+			(Ok(shm), Ok(temp)) if shm != temp => {},
+			(shm, temp) => {
+				eprintln!("skipped: /dev/shm ({shm:?}) and the temporary directory ({temp:?}) are not two file systems");
+				return;
+			},
+		}
+		let from = tempfile::tempdir_in("/dev/shm").unwrap();
+		let to = tempdir().unwrap();
+		refuses_to_replace_non_directories(from.path(), to.path());
+		let (mut host, _capture) = Host::for_test(Mv::NAME, "", to.path());
+		let (src, dest) = (from.path().join("src"), to.path().join("file-dest/src"));
+		let err = super::rename_with_fallback(
+			&mut host,
+			&src,
+			&dest,
+			&mut crate::cp::MoveCopier::new(false),
+		)
+		.expect_err("the copy fallback replaced a regular file with a directory");
+		assert!(err.to_string().starts_with("cannot overwrite non-directory"), "{err}");
+		assert_eq!(fs::read(&dest).unwrap(), b"kept", "the fallback removed the file");
+		assert_eq!(fs::read(src.join("moved")).unwrap(), b"moved", "the source changed");
+	}
+
+	#[cfg(unix)]
+	fn refuses_to_replace_non_directories(from: &std::path::Path, to: &std::path::Path) {
+		let src = from.join("src");
+		fs::create_dir(&src).unwrap();
+		fs::write(src.join("moved"), b"moved").unwrap();
+		fs::create_dir_all(to.join("file-dest")).unwrap();
+		fs::write(to.join("file-dest/src"), b"kept").unwrap();
+		fs::create_dir_all(to.join("link-dest")).unwrap();
+		fs::create_dir(to.join("elsewhere")).unwrap();
+		std::os::unix::fs::symlink(to.join("elsewhere"), to.join("link-dest/src")).unwrap();
+		for dest in ["file-dest", "link-dest"] {
+			let target = to.join(dest);
+			let (code, capture) =
+				run_util::<Mv>(&[src.to_str().unwrap(), target.to_str().unwrap()], "", to);
+			assert_eq!(
+				(code, capture.err()),
+				(
+					1,
+					format!(
+						"mv: cannot overwrite non-directory '{}' with directory '{}'\n",
+						target.join("src").display(),
+						src.display()
+					)
+				),
+				"{dest}"
+			);
+			assert_eq!(fs::read(src.join("moved")).unwrap(), b"moved", "{dest}: the source changed");
+		}
+		assert_eq!(fs::read(to.join("file-dest/src")).unwrap(), b"kept", "the file was replaced");
+		assert_eq!(
+			fs::read_link(to.join("link-dest/src")).unwrap(),
+			to.join("elsewhere"),
+			"the link was replaced"
+		);
+		assert!(!to.join("elsewhere/moved").exists(), "the move went through the link");
 	}
 }
