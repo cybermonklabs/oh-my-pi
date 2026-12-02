@@ -67,39 +67,42 @@ describe("artifact cache", () => {
 	});
 
 	/**
-	 * Clearing a stale session keeps its subagent transcripts and their side files,
-	 * `/btw` conversations, and drafts. It removes only artifacts.
+	 * Clearing a stale session removes only its current and legacy tool-output spills
+	 * and keeps every other file.
 	 */
-	it("keeps stale session data and removes only its artifacts", async () => {
+	it("removes only current and legacy tool-output spills from a stale session", async () => {
 		const root = await tempDir("omp-artifact-cache-");
 		const project = path.join(root, "-project");
 		const stale = path.join(project, "stale");
-		const transcript = `${stale}.jsonl`;
+		const transcriptName = "stale.jsonl";
+		const transcript = path.join(project, transcriptName);
 		const transcriptContent = '{"id":"stale"}\n';
 		const local = path.join(stale, "local");
-		const spill = path.join(local, "1.log");
+		const currentSpill = path.join(local, "1.log");
+		const legacySpill = path.join(stale, "2.bash.log");
 		const keptFiles = Object.entries({
 			"Explore.jsonl": '{"id":"Explore"}\n',
 			"Explore/Explore.Helper.jsonl": '{"id":"Explore.Helper"}\n',
-			"Explore/Explore.Helper.jsonl.tombstone": '{"reason":"deleted"}',
-			"Explore/.Explore.Helper.jsonl.lock.os": "nested transcript lock",
 			"Explore/Explore.Helper.md": "Nested subagent output\n",
 			"draft.txt": "Unsent prompt",
 			"btw-history/entry-1.json": '{"question":"Side question"}',
-			[`annotation-drafts/stale/draft-${"a".repeat(64)}.json`]: '{"text":"Draft annotation"}',
+			"local/PLAN.md": "Session plan\n",
+			"local/paste-1.md": "Pasted text\n",
+			"handoff-2026-10-01T10-00-00-000Z.md": "Saved handoff\n",
+			"local/notes.log": "Session notes\n",
 		});
 		await Bun.write(transcript, transcriptContent);
 		for (const [name, content] of keptFiles) {
 			await Bun.write(path.join(stale, name), content);
 		}
-		await Bun.write(spill, "Spilled tool output");
+		await Bun.write(currentSpill, "Current tool output");
+		await Bun.write(legacySpill, "Legacy tool output");
 
 		for (const [name] of keptFiles) {
 			await age(path.join(stale, name), 60);
 		}
-		await age(spill, 60);
-		await age(path.join(stale, "annotation-drafts", "stale"), 60);
-		await age(path.join(stale, "annotation-drafts"), 60);
+		await age(currentSpill, 60);
+		await age(legacySpill, 60);
 		await age(path.join(stale, "btw-history"), 60);
 		await age(path.join(stale, "Explore"), 60);
 		await age(local, 60);
@@ -115,10 +118,12 @@ describe("artifact cache", () => {
 			expect(await exists(file), name).toBe(true);
 			expect(await Bun.file(file).text(), name).toBe(content);
 		}
-		expect(await exists(transcript)).toBe(true);
-		expect(await Bun.file(transcript).text()).toBe(transcriptContent);
-		expect(await exists(spill)).toBe(false);
-		expect(await exists(local)).toBe(false);
-		expect(result).toEqual({ removed: 1 });
+		expect(await exists(transcript), transcriptName).toBe(true);
+		expect(await Bun.file(transcript).text(), transcriptName).toBe(transcriptContent);
+		expect(await exists(currentSpill)).toBe(false);
+		expect(await exists(legacySpill)).toBe(false);
+		expect(await exists(local)).toBe(true);
+		expect(await exists(stale)).toBe(true);
+		expect(result).toEqual({ removed: 2 });
 	});
 });
