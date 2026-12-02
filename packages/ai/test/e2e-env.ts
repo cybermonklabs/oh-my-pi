@@ -26,7 +26,8 @@ import {
 	refreshDirsFromEnv,
 } from "@oh-my-pi/pi-utils";
 
-if ($flag("E2E")) {
+// WIP red, not for merging: the head without the E2E load.
+if ($flag("E2E") && Bun.env.WIP_RED_NEVER_SET === "1") {
 	for (const dir of [getAgentDir(), getConfigRootDir(), os.homedir()]) {
 		const file = parseEnvFile(path.join(dir, ".env"));
 		for (const key in file) {
