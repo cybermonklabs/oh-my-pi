@@ -210,7 +210,8 @@ function normalizeByteLimit(maxBytes: number): number {
 	return Math.trunc(maxBytes);
 }
 
-const utf8Decoder = new TextDecoder("utf-8");
+/** A read from an offset: a U+FEFF there is the text's own character, not a byte order mark. */
+const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /**
  * The bytes `[start, end)` of the text {@link IndexedSessionStorage.readText}
@@ -475,8 +476,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * it reads: without the backend's `readFrom`, a whole read counts a negative
 	 * offset from the end and decodes the window as it is; with it, an untitled
 	 * read takes the window the backend's own byte positions place from the
-	 * offset, and a titled read takes a negative offset as byte 0; both decode
-	 * the window with a TextDecoder, which drops a byte-order mark that starts it.
+	 * offset, and a titled read takes a negative offset as byte 0. Each keeps
+	 * a U+FEFF that starts the window: the text's own character, not a byte
+	 * order mark.
 	 */
 	async readTextFrom(path: string, offset: number, maxBytes?: number): Promise<{ text: string; size: number }> {
 		if (!this.#index.has(path)) throw enoent(path);
@@ -500,10 +502,11 @@ export class IndexedSessionStorage implements SessionStorage {
 			},
 		);
 		if (!read) throw enoent(path);
-		if (!read.title) return { text: utf8Decoder.decode(read.bytes), size: read.size };
+		if (!read.title) return { text: utf8DecoderKeepingBom.decode(read.bytes), size: read.size };
 		const size = Math.max(read.size, SESSION_TITLE_SLOT_BYTES);
 		const { start, end } = byteWindow(offset, maxBytes, size, "from-start");
-		return { text: utf8Decoder.decode(titledWindow(read.bytes, stored.start, start, end, read.title)), size };
+		const titled = titledWindow(read.bytes, stored.start, start, end, read.title);
+		return { text: utf8DecoderKeepingBom.decode(titled), size };
 	}
 
 	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {

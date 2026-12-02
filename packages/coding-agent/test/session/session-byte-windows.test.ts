@@ -8,7 +8,10 @@
  * Where the backends' reads gave different answers to one case before the
  * title moved into the read, each backend keeps its own: those answers are the
  * named exceptions in {@link EXCEPTIONS}, each with its reason. The cases of
- * untitled bodies pass unchanged on the commit before that move.
+ * untitled bodies pass unchanged on the commit before that move, except a
+ * body that starts with a byte-order mark: a suffix or window read from an
+ * offset on file and SQL storage, and a slice of memory storage, now keep its
+ * U+FEFF as the text's own character.
  *
  * A window's offset or limit that is not a whole number follows one rule on
  * every backend and window read (`byteOffset`, `byteLimit`): NaN or a limit
@@ -98,22 +101,25 @@ function textOf(body: Body): Buffer {
 interface Rules {
 	/** `readText` drops a byte-order mark that starts the text. */
 	readonly readTextDropsBom: boolean;
-	/** How a slice's bytes become text: as they are, or with a byte-order mark that starts them dropped (always, or unless the slice is the whole text). */
-	readonly sliceDecoding:
-		| "keeps a byte-order mark"
-		| "drops a byte-order mark"
-		| "drops a byte-order mark unless whole";
+	/** How a slice's prefix, read from byte 0, becomes text. */
+	readonly prefixDecoding: BomDecoding;
+	/** How a slice's suffix, read from an offset (byte 0 when it is the whole text), becomes text. */
+	readonly suffixDecoding: BomDecoding;
 	/** A slice's suffix is cut from the stored bytes, not from the text with its title slot. */
 	readonly storedSuffix: boolean;
 	/** Where a window read (`readTextFrom`, `readSessionTextFrom`) places a negative offset. */
 	readonly negativeOffset: "from the end" | "at byte 0" | "nowhere";
-	/** How a window's bytes become text: as they are, or with a byte-order mark that starts them dropped. */
-	readonly windowDecoding: "keeps a byte-order mark" | "drops a byte-order mark";
+	/** How a window's bytes become text. */
+	readonly windowDecoding: BomDecoding;
 }
+
+/** How bytes become text: as they are, or with a byte-order mark that starts them dropped. */
+type BomDecoding = "keeps a byte-order mark" | "drops a byte-order mark";
 
 const REFERENCE_RULES: Rules = {
 	readTextDropsBom: false,
-	sliceDecoding: "keeps a byte-order mark",
+	prefixDecoding: "keeps a byte-order mark",
+	suffixDecoding: "keeps a byte-order mark",
 	storedSuffix: false,
 	negativeOffset: "from the end",
 	windowDecoding: "keeps a byte-order mark",
@@ -135,9 +141,9 @@ const EXCEPTIONS: ReadonlyArray<{ backends: readonly BackendName[]; rules: Parti
 	},
 	{
 		backends: ["file", ...SQL_BACKENDS],
-		rules: { sliceDecoding: "drops a byte-order mark", windowDecoding: "drops a byte-order mark" },
+		rules: { prefixDecoding: "drops a byte-order mark" },
 		reason:
-			"slices and windows are decoded with a TextDecoder (Bun's file text() for file windows), which drops a byte-order mark that starts its input",
+			"a slice's prefix is decoded with a TextDecoder, which drops a byte-order mark that starts it; a suffix and a window, read from an offset, keep a U+FEFF there as the text's own character",
 	},
 	{
 		backends: ["file"],
@@ -149,11 +155,6 @@ const EXCEPTIONS: ReadonlyArray<{ backends: readonly BackendName[]; rules: Parti
 		rules: { negativeOffset: "at byte 0" },
 		reason:
 			"a window is read from a stored position: a negative offset reads from byte 0, and a window that ends at or before byte 0 reads nothing",
-	},
-	{
-		backends: ["memory"],
-		rules: { sliceDecoding: "drops a byte-order mark unless whole" },
-		reason: "a slice shorter than the text is decoded with a TextDecoder; a whole one is the stored string",
 	},
 	{
 		backends: INDEXED_BACKENDS,
@@ -186,12 +187,9 @@ function expectedSlices(body: Body, rules: Rules, prefixBytes: number, suffixByt
 	const suffixOf = rules.storedSuffix ? Buffer.from(body.written, "utf-8") : text;
 	const head = Math.min(windowBytes(prefixBytes), text.length);
 	const tail = Math.min(windowBytes(suffixBytes), suffixOf.length);
-	const dropsBom = (whole: boolean): boolean =>
-		rules.sliceDecoding === "drops a byte-order mark" ||
-		(rules.sliceDecoding === "drops a byte-order mark unless whole" && !whole);
 	return [
-		decode(text.subarray(0, head), dropsBom(head === text.length)),
-		decode(suffixOf.subarray(suffixOf.length - tail), dropsBom(tail === suffixOf.length)),
+		decode(text.subarray(0, head), rules.prefixDecoding === "drops a byte-order mark"),
+		decode(suffixOf.subarray(suffixOf.length - tail), rules.suffixDecoding === "drops a byte-order mark"),
 	];
 }
 
