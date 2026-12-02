@@ -245,8 +245,12 @@ async fn timeout_waits_for_the_signal_handler() {
 	// it comes.
 	let mut s = session();
 	let file = dir.path().join("done1");
-	let script =
-		format!("trap \"sleep 1.5; echo done > {}; exit 0\" TERM; sleep 30 & wait", file.display());
+	// RED (evidence, not part of the change): the shell sets its trap 0.5 s
+	// late, as a loaded host can make it.
+	let script = format!(
+		"sleep 0.5; trap \"sleep 1.5; echo done > {}; exit 0\" TERM; sleep 30 & wait",
+		file.display()
+	);
 	let command = format!("timeout 0.2 /bin/sh -c '{script}' & wait");
 	let started = Instant::now();
 	let r = run(&mut s, &command).await;
