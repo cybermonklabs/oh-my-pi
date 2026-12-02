@@ -148,17 +148,92 @@ async fn a_closed_descriptor_stays_closed_in_an_external_command() {
 /// failing write to descriptor 2 inside such a script ends the command with
 /// the status its shell gives a failed `dup` (2 in dash) instead of the
 /// status it gives a failed `write` (1).
+///
+/// WIP repro, not for upstream: the row runs `ROUNDS` times in this
+/// process, and each failure records the diagnostic the shell printed for
+/// it, read from the run's trace (the script closes stderr, where the
+/// diagnostic would go), and every process that holds `sc` open when the
+/// run has returned.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_descriptor_stays_closed_in_a_script_the_kernel_refused() {
-	check(&[Row {
-		script: "printf '%s\\n' \"/bin/sh -c 'exec 9>&2'\" 'if [ $? -ne 0 ]; then echo fd2-closed; \
-		         else echo fd2-open; fi' > sc; chmod +x sc; ./sc 2>&- > out",
-		fifos:  &[],
-		output: "",
-		status: 0,
-		files:  &[("out", Some("fd2-closed\n"))],
-	}])
-	.await;
+	const ROUNDS: usize = 300;
+	const SCRIPT: &str = "printf '%s\\n' \"/bin/sh -c 'exec 9>&2'\" 'if [ $? -ne 0 ]; then echo \
+	                      fd2-closed; else echo fd2-open; fi' > sc; chmod +x sc; ./sc 2>&- > out";
+	let mut failures = Vec::new();
+	let mut by_diag = std::collections::BTreeMap::<String, usize>::new();
+	for round in 0..ROUNDS {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let trace = Arc::new(RunTrace::new(SCRIPT));
+		let (tx, rx) = flume::unbounded::<String>();
+		let result = Shell::new(None)
+			.run(
+				ShellRunOptions {
+					command: SCRIPT.to_owned(),
+					cwd: Some(dir.path().to_string_lossy().into_owned()),
+					trace: Some(trace.clone()),
+					..Default::default()
+				},
+				Some(tx),
+				CancelToken::new(Some(10_000)),
+			)
+			.await
+			.expect("run");
+		let output = rx.drain().collect::<String>();
+		let out = std::fs::read_to_string(dir.path().join("out")).ok();
+		if result.exit_code == Some(0) && !result.timed_out && output.is_empty()
+			&& out.as_deref() == Some("fd2-closed\n")
+		{
+			continue;
+		}
+		let diags: Vec<String> = trace
+			.snapshot()
+			.diags
+			.iter()
+			.map(|d| format!("{}: {}", d.code, d.message))
+			.collect();
+		let key = format!("status {:?} diags {diags:?}", result.exit_code);
+		*by_diag.entry(key.clone()).or_default() += 1;
+		let sc = std::fs::canonicalize(dir.path()).expect("canonical dir").join("sc");
+		failures.push(format!(
+			"round {round}: {key} output {output:?} out {out:?} holders of sc {:?}",
+			holders(&sc)
+		));
+	}
+	println!("repro: {} of {ROUNDS} rounds failed; by diagnostic: {by_diag:?}", failures.len());
+	assert!(
+		failures.is_empty(),
+		"repro: {} of {ROUNDS} rounds failed; by diagnostic: {by_diag:?}\n{}",
+		failures.len(),
+		failures.join("\n")
+	);
+}
+
+/// WIP repro: every process holding `path` open now, as `pid N (comm) fd M`.
+fn holders(path: &std::path::Path) -> Vec<String> {
+	let mut found = Vec::new();
+	let Ok(procs) = std::fs::read_dir("/proc") else {
+		return found;
+	};
+	for entry in procs.flatten() {
+		let name = entry.file_name();
+		let Some(pid) = name.to_str().filter(|p| p.bytes().all(|b| b.is_ascii_digit())) else {
+			continue;
+		};
+		let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+			continue;
+		};
+		for fd in fds.flatten() {
+			if std::fs::read_link(fd.path()).is_ok_and(|target| target == path) {
+				let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+				found.push(format!(
+					"pid {pid} ({}) fd {}",
+					comm.trim(),
+					fd.file_name().to_string_lossy()
+				));
+			}
+		}
+	}
+	found
 }
 
 /// What a [`omp_vfs::ChangeSink`] is told, as `name: before -> after` (`-`
