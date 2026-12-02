@@ -24,6 +24,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TodoTracker } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-tui/chat/messages";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
@@ -49,6 +50,7 @@ interface Options {
 	kind?: "main" | "sub";
 	jobs?: AsyncJobManager;
 	onStop?: (event: SessionStopEvent) => void;
+	listenTurnEnd?: boolean;
 }
 interface Case {
 	name: string;
@@ -154,6 +156,7 @@ async function setup(responses: MockHandler[], answer: Answer, options: Options 
 	const eventBus = new EventBus();
 	const first = await loadExtensionFromFactory(
 		pi => {
+			if (options.listenTurnEnd) pi.on("turn_end", () => {});
 			pi.on("session_stop", async event => {
 				// Record completion, not entry, so the order assertion verifies that the host awaits the handler.
 				await scheduler.yield();
@@ -440,6 +443,96 @@ async function withLengthStop(answer: Answer, supersede: boolean): Promise<void>
 	expect(f.events.slice(targetEnd - pass.length, targetEnd + 1)).toEqual([...pass, end(TARGET)]);
 }
 
+it("finishes a superseded length stop before the newer reply's stop and end", async () => {
+	const f = await setup(
+		[reply(SEED, BAND), { ...reply(TARGET, BAND), stopReason: "length" }, reply(NEXT)],
+		"observe",
+		{
+			family: "openai-responses",
+		},
+	);
+	const held = holdHandoff();
+	await startSpeculation(f, held.started.promise);
+	const lengthEnd = Promise.withResolvers<void>();
+	const newerEnd = Promise.withResolvers<void>();
+	const unsubscribe = f.session.agent.subscribe(event => {
+		if (event.type !== "agent_end") return;
+		const text = assistantText(event.messages.findLast(message => message.role === "assistant"));
+		if (text === TARGET) lengthEnd.resolve();
+		if (text === NEXT) newerEnd.resolve();
+	});
+	const turn = f.session.agent.prompt("Answer this request.");
+	let next: Promise<boolean> | undefined;
+	try {
+		await reached(lengthEnd.promise, "the core length stop");
+		await scheduler.yield();
+		next = f.session.prompt("Supersede the waiting turn.", { skipCompactionCheck: true });
+		await reached(newerEnd.promise, "the newer core reply's end");
+		// Let the newer end reach the stop queue while the handoff is still held.
+		await scheduler.yield();
+	} finally {
+		unsubscribe();
+		held.finish.resolve(SUMMARY);
+		await Promise.all([turn, next]);
+	}
+	await idle(f);
+	expect(f.events).toEqual([stop(TARGET), end(TARGET), stop(NEXT), end(NEXT)]);
+});
+
+it("reports the superseded length stop's own turn id", async () => {
+	const nextEntered = Promise.withResolvers<void>();
+	const nextRelease = gate<void>(undefined);
+	const targetTurnId = Promise.withResolvers<number>();
+	const echo: AgentTool = {
+		name: "echo",
+		label: "Echo",
+		description: "Return a short reply.",
+		parameters: type({}),
+		async execute() {
+			return { content: [{ type: "text", text: "Echoed." }], details: {} };
+		},
+	};
+	const f = await setup(
+		[
+			reply(SEED, BAND),
+			{ content: [{ type: "toolCall", id: "echo-call", name: "echo", arguments: {} }], stopReason: "toolUse" },
+			{ ...reply(TARGET, BAND), stopReason: "length" },
+			async () => {
+				nextEntered.resolve();
+				await nextRelease.promise;
+				return reply(NEXT);
+			},
+		],
+		"observe",
+		{
+			family: "openai-responses",
+			tools: [echo],
+			listenTurnEnd: true,
+			onStop: event => {
+				if (assistantText(event.last_assistant_message) === TARGET) targetTurnId.resolve(event.turn_id);
+			},
+		},
+	);
+	const held = holdHandoff();
+	await startSpeculation(f, held.started.promise);
+	const turn = f.session.agent.prompt("Answer this request.");
+	let next: Promise<boolean> | undefined;
+	let turnId: number;
+	try {
+		await reached(turn, "the core length stop");
+		next = f.session.prompt("Supersede the waiting turn.", { skipCompactionCheck: true });
+		await reached(nextEntered.promise, "the newer loop's first model request");
+		held.finish.resolve(SUMMARY);
+		turnId = await reached(targetTurnId.promise, "the older loop's stop handler");
+	} finally {
+		held.finish.resolve(SUMMARY);
+		nextRelease.resolve();
+		await Promise.all([turn, next]);
+	}
+	await idle(f);
+	expect(turnId).toBe(1);
+});
+
 const yieldTool: AgentTool = {
 	name: "yield",
 	label: "Submit Result",
@@ -451,24 +544,26 @@ const yieldTool: AgentTool = {
 };
 const toolCall = { type: "toolCall", id: "pending-call", name: "yield", arguments: {} } as const;
 
+function activateGoal(f: Fixture): void {
+	const now = Date.now();
+	f.session.setGoalModeState({
+		enabled: true,
+		mode: "active",
+		goal: {
+			id: "active-goal",
+			objective: "Finish the work.",
+			status: "active",
+			tokensUsed: 0,
+			timeUsedSeconds: 0,
+			createdAt: now,
+			updatedAt: now,
+		},
+	});
+}
+
 async function withCompactionResult(answer: Answer, mode: "active goal" | "bottom" | "failure"): Promise<void> {
 	const f = await setup([reply(TARGET), reply(NEXT)], answer);
-	if (mode === "active goal") {
-		const now = Date.now();
-		f.session.setGoalModeState({
-			enabled: true,
-			mode: "active",
-			goal: {
-				id: "active-goal",
-				objective: "Finish the work.",
-				status: "active",
-				tokensUsed: 0,
-				timeUsedSeconds: 0,
-				createdAt: now,
-				updatedAt: now,
-			},
-		});
-	}
+	if (mode === "active goal") activateGoal(f);
 	const check = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
 	if (mode === "failure") check.mockRejectedValueOnce(new Error("Compaction check failed"));
 	else check.mockResolvedValueOnce({ continuationScheduled: false, automaticContinuationBlocked: true });
@@ -904,6 +999,137 @@ it("passes the compacted history to stop handlers when compaction blocks continu
 	expect(messagesAtStop).toHaveLength(1);
 	expect(messagesAtStop[0]).toContainEqual(expect.objectContaining({ role: "compactionSummary", summary: SUMMARY }));
 	expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
+});
+
+it.each(["a successful yield", "an async wait"] as const)("passes the compacted history after %s", async route => {
+	const jobs = route === "an async wait" ? new AsyncJobManager({}) : undefined;
+	if (jobs) cleanups.push(() => jobs.dispose().then(() => undefined));
+	const target =
+		route === "a successful yield"
+			? { ...reply(TARGET, GRACE_BAND), content: [TARGET, toolCall], stopReason: "toolUse" as const }
+			: reply(TARGET, GRACE_BAND);
+	const messagesAtStop: AgentMessage[][] = [];
+	const f = await setup([reply(SEED), target], "observe", {
+		family: "anthropic-messages",
+		settings: { "compaction.methodOrder": ["soft"], "compaction.asyncEnabled": false },
+		tools: route === "a successful yield" ? [yieldTool] : undefined,
+		jobs,
+		onStop: event => messagesAtStop.push(event.messages),
+	});
+	const removed = "Earlier context to summarize.";
+	await prompt(f, `${removed} `.repeat(400));
+	f.events.length = 0;
+	messagesAtStop.length = 0;
+	if (route === "a successful yield") activateGoal(f);
+	const held = jobs && holdOwnedJob(jobs);
+
+	const compact = holdSoftCompaction();
+	const turn = prompt(f);
+	try {
+		await reached(compact.started.promise, "the settle-time compaction request");
+	} finally {
+		compact.finish.resolve();
+		await turn;
+	}
+	if (held && jobs) {
+		expect(f.events).toEqual([end(TARGET, true, true)]);
+		jobs.acknowledgeDeliveries([held.id]);
+		held.finish();
+		await held.job.promise;
+		await idle(f);
+	}
+
+	const summary = expect.objectContaining({ role: "compactionSummary", summary: SUMMARY });
+	expect(f.session.messages).toContainEqual(summary);
+	expect(messagesAtStop).toHaveLength(1);
+	expect(messagesAtStop[0]?.map(message => message.role)).toContain("compactionSummary");
+	expect(messagesAtStop[0]).toContainEqual(summary);
+	expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
+});
+
+it("keeps a superseded yield stop's history separate from the newer reply", async () => {
+	const olderMessages = Promise.withResolvers<AgentMessage[]>();
+	const newerStop = Promise.withResolvers<void>();
+	const f = await setup([{ content: [TARGET, toolCall], stopReason: "toolUse" }, reply(NEXT)], "observe", {
+		tools: [yieldTool],
+		onStop: event => {
+			const text = assistantText(event.last_assistant_message);
+			if (text === TARGET) olderMessages.resolve(event.messages);
+			if (text === NEXT) newerStop.resolve();
+		},
+	});
+	activateGoal(f);
+	const checkEntered = Promise.withResolvers<void>();
+	const checkRelease = gate<void>(undefined);
+	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(async () => {
+		checkEntered.resolve();
+		await checkRelease.promise;
+		return { continuationScheduled: false };
+	});
+
+	// Start at the core so the older run's maintenance does not hold client admission.
+	const turn = f.session.agent.prompt("Answer this request.");
+	let next: Promise<boolean> | undefined;
+	try {
+		await reached(checkEntered.promise, "the yield stop's compaction check");
+		await reached(turn, "the core yield stop");
+		next = f.session.prompt("Answer a new request.");
+		await reached(newerStop.promise, "the newer run's stop");
+	} finally {
+		checkRelease.resolve();
+		await Promise.all([turn, next]);
+	}
+	const messages = await reached(olderMessages.promise, "the superseded yield stop");
+	expect(messages.filter(message => message.role === "assistant").map(assistantText)).toEqual([TARGET]);
+});
+
+it("drops deferred stop feedback when a new prompt is admitted during the hook", async () => {
+	const jobs = new AsyncJobManager({});
+	cleanups.push(() => jobs.dispose().then(() => undefined));
+	const f = await setup([reply(TARGET), reply(NEXT), reply(FOLLOW_UP)], "continue", { jobs });
+	const held = holdOwnedJob(jobs);
+	await prompt(f);
+	expect(f.events).toEqual([end(TARGET, true, true)]);
+
+	const hookEntered = Promise.withResolvers<void>();
+	const hookRelease = gate<void>(undefined);
+	const emit = ExtensionRunner.prototype.emitSessionStop;
+	vi.spyOn(ExtensionRunner.prototype, "emitSessionStop").mockImplementationOnce(
+		async function (this: ExtensionRunner, event, options) {
+			hookEntered.resolve();
+			await hookRelease.promise;
+			return emit.call(this, event, options);
+		},
+	);
+	const preflightEntered = Promise.withResolvers<void>();
+	const preflightRelease = gate<void>(undefined);
+	const restore = TurnRecovery.prototype.maybeRestoreRetryFallbackPrimary;
+	vi.spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementationOnce(
+		async function (this: TurnRecovery) {
+			preflightEntered.resolve();
+			await preflightRelease.promise;
+			return restore.call(this);
+		},
+	);
+
+	jobs.acknowledgeDeliveries([held.id]);
+	held.finish();
+	await held.job.promise;
+	await reached(hookEntered.promise, "the deferred stop hook");
+	const newPrompt = "Answer a new user request.";
+	const next = f.session.prompt(newPrompt);
+	try {
+		await reached(preflightEntered.promise, "the new prompt's preflight");
+		hookRelease.resolve();
+		// The obsolete hook can enqueue a hidden prompt before client setup resumes.
+		await scheduler.wait(20);
+	} finally {
+		preflightRelease.resolve();
+	}
+	await expect(next).resolves.toBe(true);
+	await idle(f);
+	expect(f.mock.calls.some((_, index) => requestContains(f, index, HIDDEN))).toBe(false);
+	expect(requestContains(f, 1, newPrompt)).toBe(true);
 });
 
 it("clears active stop feedback when abort interrupts a blocked settle before cleanup finishes", async () => {
