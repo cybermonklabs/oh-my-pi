@@ -10,11 +10,13 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionModelQuery } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -1135,6 +1137,49 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			expect(lastAssistant(live).errorMessage).toContain("cyber_policy");
 		});
 
+		it("a rolled-back switch restores a message written before it once, not twice", async () => {
+			const { openai } = models();
+			const claude = smallClaude();
+			const note = "a note written while the walk waited";
+			const { live } = startSession({
+				primary: openai,
+				chains: { [selector(openai)]: [selector(claude)] },
+				settings: COMPACTING,
+				seed: manager => seedRemoteCompaction(manager, openai),
+				answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+			});
+			// Claude cools briefly, so the walk waits, and an extension writes its note then, before the drop.
+			modelRegistry.suppressSelector(selector(claude), Date.now() + 100);
+			let written = false;
+			live.subscribe(event => {
+				if (event.type !== "auto_retry_start" || written) return;
+				written = true;
+				const timestamp = Date.now();
+				live.agent.appendMessage({
+					role: "custom",
+					customType: "test-note",
+					content: note,
+					display: false,
+					timestamp,
+				});
+				live.sessionManager.appendCustomMessageEntry("test-note", note, false, undefined, undefined, timestamp);
+			});
+			// The compaction for Claude fails, so the switch, which rebuilds the context for Claude, rolls back.
+			vi.spyOn(compactionModule, "compact").mockImplementation(async () => {
+				throw new Error("400 invalid_request_error: prompt is too long");
+			});
+
+			await live.prompt("Go on with the proof");
+			await live.waitForIdle();
+
+			expect(written).toBe(true);
+			const isNote = (message: { role: string; content?: unknown }) =>
+				message.role === "custom" && message.content === note;
+			expect(live.messages.filter(isNote)).toHaveLength(1);
+			expect(live.sessionManager.buildSessionContext().messages.filter(isNote)).toHaveLength(1);
+			expect(lastAssistant(live).errorMessage).toContain("cyber_policy");
+		});
+
 		it("with compaction off, the fit still compacts for Claude and goes on there", async () => {
 			const { openai } = models();
 			const claude = smallClaude();
@@ -1760,6 +1805,151 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			await live.waitForIdle();
 			expect(requested).toEqual([selector(sonnet)]);
 			expect(live.model?.id).toBe(sonnet.id);
+		});
+
+		/** An extension whose `/record` command runs `record` with its `ctx.models`; `bind` wires it to the session. */
+		async function recorder(record: (models: ExtensionModelQuery) => void) {
+			const sessionManager = SessionManager.inMemory();
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.registerCommand("record", {
+						handler: async (_args, ctx) => {
+							record(ctx.models);
+						},
+					});
+				},
+				process.cwd(),
+				new EventBus(),
+				runtime,
+				"fallback-recorder",
+			);
+			const extensionRunner = new ExtensionRunner(
+				[extension],
+				runtime,
+				process.cwd(),
+				sessionManager,
+				modelRegistry,
+			);
+			const bind = (live: AgentSession) =>
+				extensionRunner.initialize(
+					{} as Parameters<ExtensionRunner["initialize"]>[0],
+					{ getModel: () => live.model } as Parameters<ExtensionRunner["initialize"]>[1],
+				);
+			return { sessionManager, extensionRunner, bind };
+		}
+
+		it("an extension's switch after a host fallback keeps the return to the session's own primary, and never saves the fallback as its default", async () => {
+			const { sonnet, opus, openai } = models();
+			// A (Sonnet) fails, the host moves the session to B (Opus); then the extension moves it to C
+			// (GPT-5.5) after B fails, and records that.
+			const ext = await recorder(models => models.recordFallback(opus, { reason: "503 overloaded" }));
+			const { live, requested } = startSession({
+				primary: sonnet,
+				chains: { [selector(sonnet)]: [selector(opus)] },
+				maxRetries: 0,
+				answer: model => (model.id === sonnet.id && requested.length === 0 ? OVERLOADED : { content: ["ok"] }),
+				sessionManager: ext.sessionManager,
+				extensionRunner: ext.extensionRunner,
+			});
+			ext.bind(live);
+			await live.prompt("Fail on Sonnet");
+			await live.waitForIdle();
+			expect(requested).toEqual([selector(sonnet), selector(opus)]);
+
+			await live.setModel(openai);
+			await live.prompt("/record");
+			// A resume reads the stored default: the session's own model, not the fallback.
+			expect(live.sessionManager.buildSessionContext().models.default).toBe(selector(sonnet));
+
+			passTheCooldowns();
+			requested.length = 0;
+			await live.prompt("A request after the cooldowns");
+			await live.waitForIdle();
+			expect(requested).toEqual([selector(sonnet)]);
+		});
+
+		it("an extension's move between two upstream routes of one model records the return to the route it left", async () => {
+			authStorage.keys.setRuntime("openrouter", "openrouter-test-key");
+			const glm = getBundledModel("openrouter", "z-ai/glm-4.7");
+			if (!glm) throw new Error("Expected the bundled OpenRouter model to exist");
+			const cerebras = parseModelPattern("openrouter/z-ai/glm-4.7@cerebras", [glm]).model;
+			const chutes = parseModelPattern("openrouter/z-ai/glm-4.7@chutes", [glm]).model;
+			if (!cerebras || !chutes) throw new Error("Expected the routed OpenRouter models to resolve");
+			const ext = await recorder(models => models.recordFallback(cerebras, { reason: "500 upstream is unwell" }));
+			const { live } = startSession({
+				primary: cerebras,
+				chains: {},
+				answer: () => ({ content: ["ok"] }),
+				sessionManager: ext.sessionManager,
+				extensionRunner: ext.extensionRunner,
+			});
+			ext.bind(live);
+
+			await live.setModel(chutes);
+			await live.prompt("/record");
+			expect(modelRegistry.selectorSuppressedUntil(formatModelStringWithRouting(cerebras))).toBeGreaterThan(
+				Date.now(),
+			);
+
+			passTheCooldowns();
+			await live.prompt("A request after the cooldown");
+			await live.waitForIdle();
+			expect(live.model && formatModelStringWithRouting(live.model)).toBe(formatModelStringWithRouting(cerebras));
+		});
+
+		it("recording an extension's fallback never shortens a cooldown the model already has", async () => {
+			const { sonnet, opus } = models();
+			const ext = await recorder(models => models.recordFallback(opus, { reason: "503 overloaded" }));
+			const { live } = startSession({
+				primary: sonnet,
+				chains: {},
+				answer: () => ({ content: ["ok"] }),
+				sessionManager: ext.sessionManager,
+				extensionRunner: ext.extensionRunner,
+			});
+			ext.bind(live);
+			// The provider's own cooldown on Opus, an hour long.
+			const providerEnd = Date.now() + 60 * 60 * 1000;
+			modelRegistry.suppressSelector(selector(opus), providerEnd);
+
+			await live.prompt("/record");
+
+			expect(modelRegistry.selectorSuppressedUntil(selector(opus))).toBe(providerEnd);
+		});
+
+		it("the return to the primary does not override a model chosen while its key was being read", async () => {
+			const { sonnet, opus, openai } = models();
+			const { live, requested } = startSession({
+				primary: sonnet,
+				chains: { [selector(sonnet)]: [selector(opus)] },
+				maxRetries: 0,
+				answer: model => (model.id === sonnet.id && requested.length === 0 ? OVERLOADED : { content: ["ok"] }),
+			});
+			await live.prompt("Fail on Sonnet");
+			await live.waitForIdle();
+			expect(live.model?.id).toBe(opus.id);
+
+			passTheCooldowns();
+			// The key read of the return to Sonnet waits; the user picks GPT-5.5 meanwhile.
+			const keyRead = Promise.withResolvers<string>();
+			const readStarted = Promise.withResolvers<void>();
+			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getApiKey").mockImplementation((model, ...rest) => {
+				if (model.id !== sonnet.id) return getApiKey(model, ...rest);
+				readStarted.resolve();
+				return keyRead.promise;
+			});
+			requested.length = 0;
+			const prompt = live.prompt("A request after the cooldown");
+			await readStarted.promise;
+			await live.setModel(openai);
+			keyRead.resolve("anthropic-test-key");
+			await prompt;
+			await live.waitForIdle();
+
+			expect(live.model?.id).toBe(openai.id);
+			expect(requested).toEqual([selector(openai)]);
 		});
 	});
 });
