@@ -2809,7 +2809,8 @@ async fn a_long_cancel_grace_is_one_shells_own() {
 	short_abort.abort(AbortReason::Signal);
 	let short = short.await.expect("run task").expect("shell result");
 	// Only KILL ends the `sleep`; waits as long as that takes.
-	while !crate::sys::proc::ended(pid) {
+	while crate::sys::proc::info(pid).is_some_and(|p| p.state != crate::sys::proc::ProcState::Zombie)
+	{
 		time::sleep(Duration::from_millis(20)).await;
 	}
 	gate.open();

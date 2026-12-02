@@ -1889,6 +1889,10 @@ fn live(pid: i32) -> bool {
 	proc::info(pid).is_some_and(|i| !matches!(i.state, ProcState::Zombie | ProcState::Stopped))
 }
 
+fn gone(pid: i32) -> bool {
+	proc::info(pid).is_none_or(|i| i.state == ProcState::Zombie)
+}
+
 /// The first child of `parent` (the scan sees it once it has forked).
 fn child_of(parent: i32) -> proc::ProcInfo {
 	let mut found = None;
@@ -1953,7 +1957,7 @@ fn inherit_keeps_the_hosts_group_and_signals_only_the_child() {
 	assert_eq!(wait(&mut p), ExitStatus::Signaled(Signal::Kill));
 	assert!(live(grandchild.pid), "the grandchild is outside the child's scope");
 	assert!(proc::signal_pinned(&grandchild, Signal::Kill).unwrap());
-	until("grandchild gone", || proc::ended(grandchild.pid));
+	until("grandchild gone", || gone(grandchild.pid));
 }
 
 /// Run this binary's test `name` alone (`--exact`, the marker `alone` set to
@@ -2050,7 +2054,7 @@ fn inherit_abandon_escalation_spares_the_hosts_group() {
 	// TERM is ignored: the child still ran when KILL was due, and KILL went
 	// to its pid.
 	assert_killed_after(&escalated(&s), grace, std::slice::from_ref(&child));
-	until("child killed", || proc::ended(pid));
+	until("child killed", || gone(pid));
 	assert!(
 		bystander.0.try_wait().unwrap().is_none(),
 		"nothing was sent to the host's process group"
@@ -2161,7 +2165,7 @@ fn dropped_detached_external_runs_on_and_is_no_leftover() {
 	assert!(live(pid), "released, not killed");
 	// SAFETY: plain syscall; the pid is unreaped while the sleep runs.
 	assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-	until("reaped after its exit", || !proc::exists(pid));
+	until("reaped after its exit", || proc::info(pid).is_none());
 }
 
 /// A released external ([`ExtProc::release`]: the shell's end after bash's
@@ -2255,7 +2259,7 @@ fn abandoning_a_paused_job_still_terminates_it() {
 	p.stop().unwrap();
 	until("stopped", || proc::info(pid).is_some_and(|i| i.state == ProcState::Stopped));
 	drop(p);
-	until("terminated", || proc::ended(pid));
+	until("terminated", || proc::info(pid).is_none_or(|i| i.state == ProcState::Zombie));
 }
 
 #[test]
@@ -4546,9 +4550,9 @@ fn a_parked_external_wakes_the_parker_at_its_exit() {
 		let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 		let pid = p.pid() as i32;
 		assert_eq!(wait_parked(&mut parker, &mut p), status, "{script}");
-		assert!(proc::exists(pid), "unreaped while the ExtProc lives");
+		assert!(proc::info(pid).is_some(), "unreaped while the ExtProc lives");
 		drop(p);
-		assert!(!proc::exists(pid), "reaped on drop");
+		assert!(proc::info(pid).is_none(), "reaped on drop");
 	}
 }
 
@@ -4599,7 +4603,7 @@ fn parked_externals_are_reaped_after_abandon_and_work_without_a_parker() {
 	assert!(p.poll_wait(&mut Context::from_waker(&waker)).is_pending());
 	until("exec'd", || proc::info(pid).is_some_and(|i| i.name == "sleep"));
 	drop(p);
-	until("killed and reaped", || !proc::exists(pid));
+	until("killed and reaped", || proc::info(pid).is_none());
 	drop(parker);
 
 	let a = sh("exit 7");

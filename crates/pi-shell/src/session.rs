@@ -2112,7 +2112,9 @@ mod tests {
 		assert!(children.pids().is_empty(), "no run in flight");
 		// Waits as long as that takes: a sleep the cancel did not reach hangs
 		// the test until the runner's timeout.
-		while !crate::sys::proc::ended(pid) {
+		while crate::sys::proc::info(pid)
+			.is_some_and(|p| p.state != crate::sys::proc::ProcState::Zombie)
+		{
 			tokio::time::sleep(Duration::from_millis(20)).await;
 		}
 		// The session is still usable.
