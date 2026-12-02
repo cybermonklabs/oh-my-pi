@@ -15,11 +15,14 @@ import type { ExtensionModelQuery } from "./types";
 /**
  * Build the `ctx.models` facade. `getModel` is read lazily so `current()` always
  * reflects the live session model (it can change mid-session via `/model`).
+ * `heldByCyberPolicy` answers from the session tree's `cyber_policy` closure, read at
+ * each call; a host with no session answers false.
  */
 export function createExtensionModelQuery(
 	modelRegistry: ModelRegistry,
 	settings: Settings | undefined,
 	getModel: () => Model | undefined,
+	heldByCyberPolicy: (model: Model) => boolean,
 ): ExtensionModelQuery {
 	return {
 		list: () => modelRegistry.getAvailable(),
@@ -35,5 +38,6 @@ export function createExtensionModelQuery(
 			}).model,
 		family: (model: Model<Api>): string =>
 			model.identity.class === "unknown" ? model.provider.toLowerCase() : model.identity.class,
+		heldByCyberPolicy,
 	};
 }

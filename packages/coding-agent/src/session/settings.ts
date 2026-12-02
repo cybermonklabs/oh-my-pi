@@ -955,6 +955,19 @@ export const cfgRetryFallbackRevertPolicy = register({
 	},
 });
 
+export const cfgRetryCyberPolicyCooldownMs = register({
+	id: "retry.cyberPolicyCooldownMs",
+	type: "number",
+	default: 60 * 60 * 1000,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Cyber Policy Cooldown",
+		description:
+			"How long, in ms, OpenAI's cyber_policy refusal keeps every OpenAI route (and every route the catalog cannot classify) unused for the session tree. The turn goes on on the next open route of the fallback chain meanwhile; once the time ends, the next turn may return to OpenAI. Only the time ends it, not any input.",
+	},
+});
+
 export const cfgRetryFallbackNotice = register({
 	id: "retry.fallbackNotice",
 	type: "boolean",

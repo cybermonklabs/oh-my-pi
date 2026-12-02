@@ -507,7 +507,7 @@ export async function submitInteractiveInput(
 			input.dispatched = await session.promptCustomMessage(message, { streamingBehavior, origin: input.origin });
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
-			await session.resume({ origin: input.origin });
+			await session.resume();
 		} else if (isKnownSkillCommand(skillHost, input.text)) {
 			// Resubmitted skill text must dispatch through the skill path, or the
 			// model receives a literal `/skill:` token.

@@ -934,7 +934,7 @@ export class SessionAdvisors {
 		for (const advisor of this.#advisors) this.#refreshAdvisorProviderIdentity(advisor);
 	}
 
-	/** Sends the batches advisors held for a closed route once a person's prompt ends the closure. */
+	/** Sends the batches advisors held for a closed route once the closure's cooldown has ended. */
 	resumeAfterClosedRoute(): void {
 		for (const advisor of this.#advisors) advisor.runtime.resumeAfterClosedRoute();
 	}
