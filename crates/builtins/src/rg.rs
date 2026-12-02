@@ -1846,6 +1846,8 @@ async fn search_dir<M: Matcher<Captures: Send> + Clone + Send + Sync + 'static, 
 	else {
 		return Ok(SearchOutcome { any_match: false, had_error });
 	};
+	#[cfg(test)]
+	crate::host::run_hook(root);
 	let line_buffered = cli.line_buffered && !cli.no_line_buffered;
 	let workers = if line_buffered { 1 } else { parallelism };
 	let halt = HaltOnDrop::new();
@@ -2370,11 +2372,22 @@ mod tests {
 	use super::*;
 	use crate::host::run_async_util;
 	#[cfg(unix)]
-	use crate::host::tree_with_sparse_file;
+	use crate::host::{SwapTree, tree_with_sparse_file};
 
 	async fn run(args: &[&str], stdin: &str) -> (i32, String, String) {
 		let (code, capture) = run_async_util::<Rg>(args, stdin, "/").await;
 		(code, capture.out(), capture.err())
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn rg_reads_no_file_through_a_directory_swapped_after_the_walk() {
+		let tree = SwapTree::new("needle inside\n", "needle outside\n");
+		tree.swap_at(tree.root.clone());
+		let root_arg = tree.root.to_str().unwrap();
+		let (_, out, err) = run(&["needle", root_arg], "").await;
+		assert!(tree.swapped(), "the swap ran");
+		assert!(!out.contains("outside"), "read through the swapped link: {out:?} {err:?}");
 	}
 
 	/// Failure mode: `rg x /` walked the whole disk for hours.

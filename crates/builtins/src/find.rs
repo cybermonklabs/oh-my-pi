@@ -89,6 +89,8 @@ pub mod matchers {
 					return true;
 				}
 
+				#[cfg(test)]
+				crate::host::run_hook(file_info.path());
 				match self.delete(file_info).await {
 					Ok(()) => true,
 					Err(e) => {
@@ -6238,5 +6240,40 @@ mod tests {
 		assert_eq!(code, 1);
 		assert!(capture.err().contains("No space left on device"), "stderr: {}", capture.err());
 		assert!(!capture.err().contains("internal error"), "stderr: {}", capture.err());
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn delete_removes_no_file_through_a_directory_swapped_after_the_listing() {
+		let tree = crate::host::SwapTree::new("inside", "outside");
+		tree.swap_at(tree.sub.join("decoy.txt"));
+		let (code, capture) =
+			run_async_util::<Find>(&["root", "-name", "decoy.txt", "-delete"], "", &tree.base).await;
+		let err = capture.err();
+		assert!(tree.swapped(), "the swap ran");
+		assert!(tree.outside.join("decoy.txt").exists(), "removed through the swapped link: {err:?}");
+		assert!(tree.parked.join("decoy.txt").exists(), "removed the listed file another way: {err:?}");
+		let refused = ["Not a directory", "Too many levels of symbolic links"]
+			.map(|reason| format!("find: cannot delete 'root/sub/decoy.txt': {reason}\n"));
+		assert!(code == 1 && refused.contains(&err), "{code} {err:?}");
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn delete_leaves_only_the_operand_spelled_dot() {
+		for (operand, gnu) in [
+			(".", (0, "")),
+			("./", (1, "find: cannot delete './': Invalid argument\n")),
+			(".//", (1, "find: cannot delete './/': Invalid argument\n")),
+			("./.", (1, "find: cannot delete './.': Invalid argument\n")),
+		] {
+			let (_dir, root) = fixture();
+			fs::create_dir(root.join("sub")).unwrap();
+			fs::write(root.join("sub/f"), b"x").unwrap();
+			let (code, capture) = run(&root, &[operand.into(), "-delete".into()]).await;
+			assert_eq!((code, capture.err().as_str()), gnu, "{operand:?}");
+			assert!(root.is_dir(), "{operand:?}: the directory was removed");
+			assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "{operand:?}: the contents stay");
+		}
 	}
 }

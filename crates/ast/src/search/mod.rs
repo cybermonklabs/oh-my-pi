@@ -888,6 +888,8 @@ pub async fn rewrite(
 			if let Some(content) = &file.content
 				&& *content != file.source
 			{
+				#[cfg(test)]
+				tests::before_write(&file.path);
 				fs.write(&file.path, content).await.map_err(|err| {
 					Error::Invalid(format!("Failed to write {}: {err}", file.path.display()))
 				})?;
@@ -959,6 +961,8 @@ impl RewriteJob {
 		if runnable.is_empty() {
 			return Ok(Step::Unchanged);
 		}
+		#[cfg(test)]
+		tests::before_read(&candidate.path);
 		let source = match self.fs.read_to_string(&candidate.path).await {
 			Ok(source) => source,
 			Err(err) => return Ok(Step::Skip(format!("{}: {err}", candidate.display))),
@@ -1189,6 +1193,8 @@ where
 			return Ok(Scanned { candidate, warnings, parsed: None });
 		},
 	};
+	#[cfg(test)]
+	tests::before_read(&candidate.path);
 	let source = match fs.read_to_string(&candidate.path).await {
 		Ok(source) => source,
 		Err(err) => {

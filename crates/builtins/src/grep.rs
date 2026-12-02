@@ -1818,6 +1818,8 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static>(
 			return Ok(false);
 		},
 	};
+	#[cfg(test)]
+	crate::host::run_hook(resolved);
 	let mut errors: Vec<_> = files.errors().iter().collect();
 	errors.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 	for error in errors {
@@ -2482,7 +2484,7 @@ mod tests {
 	use crate::openfile as openfiles;
 	use crate::host::{Host, run_async_util, run_caught_async};
 	#[cfg(unix)]
-	use crate::host::{Invocation, run_async_utility, tree_with_sparse_file};
+	use crate::host::{Invocation, SwapTree, run_async_utility, tree_with_sparse_file};
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn path_separator_rewrites_the_native_separator_on_windows() {
@@ -2557,6 +2559,30 @@ mod tests {
 		let (code, out, err) = run(&["-rq", "e", "/"], "").await;
 		assert_eq!((code, out.as_str()), (2, ""));
 		assert!(err.starts_with("grep: refusing") && err.contains("--allow-root"), "stderr: {err}");
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn recursive_grep_reads_no_file_through_a_directory_swapped_after_the_walk() {
+		let tree = SwapTree::new("needle inside\n", "needle outside\n");
+		tree.swap_at(tree.root.clone());
+		let root_arg = tree.root.to_str().unwrap();
+		let (code, out, err) = run(&["-r", "needle", root_arg], "").await;
+		assert!(tree.swapped(), "the swap ran");
+		assert!(!out.contains("outside"), "read through the swapped link: {out:?} {err:?}");
+		assert!(code == 2 && err.contains("sub/decoy.txt: "), "{code} {err:?}");
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn recursive_grep_skips_a_file_swapped_for_a_symlink_after_the_walk() {
+		let tree = SwapTree::new("needle inside\n", "needle outside\n");
+		std::fs::write(tree.sub.join("other.txt"), "needle other\n").unwrap();
+		tree.swap_file_at(tree.root.clone());
+		let root_arg = tree.root.to_str().unwrap();
+		let (code, out, err) = run(&["-r", "needle", root_arg], "").await;
+		assert!(tree.swapped(), "the swap ran");
+		assert_eq!((code, out, err), (0, format!("{root_arg}/sub/other.txt:needle other\n"), String::new()));
 	}
 
 	#[tokio::test(flavor = "multi_thread")]

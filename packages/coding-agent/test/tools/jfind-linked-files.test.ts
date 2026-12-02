@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +9,7 @@ import { InternalUrlFilesystem } from "../../src/internal-urls/url-filesystem";
 import { runCascade } from "../../src/tools/jfind/cascade";
 import { readText } from "../../src/tools/jfind/text";
 import { listFiles, resolveSearchRoot } from "../../src/tools/jfind/tree";
+import { swapAfterListing } from "../helpers/swap-after-listing";
 
 describe("linked find candidates", () => {
 	let dir: string;
@@ -102,6 +103,75 @@ describe("linked find candidates", () => {
 	});
 });
 
+describe("find reads below the walked root", () => {
+	let dir: string;
+	let scope: string;
+	let filesystem: InternalUrlFilesystem;
+
+	beforeEach(async () => {
+		dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "jfind-beneath-")));
+		scope = path.join(dir, "scope");
+		await fs.mkdir(path.join(scope, "sub"), { recursive: true });
+		await fs.mkdir(path.join(dir, "outside", "sub"), { recursive: true });
+		const files = {
+			"scope/top.ts": "inside top",
+			"scope/sub/nested.ts": "inside nested",
+			"outside/top.ts": "OUTSIDE top",
+			"outside/sub/nested.ts": "OUTSIDE nested",
+		};
+		for (const [rel, text] of Object.entries(files)) {
+			await Bun.write(path.join(dir, rel), `export function linkedSource() { return "${text}"; }\n`);
+		}
+		filesystem = new InternalUrlFilesystem({ context: { cwd: dir }, tier: "read" });
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await fs.rm(dir, { recursive: true, force: true });
+	});
+
+	async function find(): Promise<{ hits: string[]; sent: string }> {
+		const judge = new RecordingJudge();
+		const result = await runCascade({
+			root: { path: scope, type: "directory" },
+			filesystem,
+			query: "linked source",
+			extraKeywords: [],
+			judge,
+			includeHidden: false,
+		});
+		return { hits: result.hits.map(hit => hit.rel).sort(), sent: judge.sent.join("\n") };
+	}
+
+	it("refuses a directory swapped for a symlink after the listing", async () => {
+		const swap = swapAfterListing(
+			async () => {
+				await fs.rename(path.join(scope, "sub"), path.join(scope, "sub.moved"));
+				await fs.symlink(path.join(dir, "outside", "sub"), path.join(scope, "sub"), "dir");
+			},
+			options => options.path === scope,
+		);
+		const { hits, sent } = await find();
+		expect(swap.ran).toBe(true);
+		expect(sent).not.toContain("OUTSIDE");
+		expect(hits).toEqual(["top.ts"]);
+	});
+
+	it("refuses a file swapped for a symlink after the listing", async () => {
+		const swap = swapAfterListing(
+			async () => {
+				await fs.rm(path.join(scope, "top.ts"));
+				await fs.symlink(path.join(dir, "outside", "top.ts"), path.join(scope, "top.ts"), "file");
+			},
+			options => options.path === scope,
+		);
+		const { hits, sent } = await find();
+		expect(swap.ran).toBe(true);
+		expect(sent).not.toContain("OUTSIDE");
+		expect(hits).toEqual(["sub/nested.ts"]);
+	});
+});
+
 class AcceptingJudge implements Judge {
 	readonly label = "accepting-fixture";
 	requests = 0;
@@ -116,5 +186,14 @@ class AcceptingJudge implements Judge {
 			answers: answers as JudgmentResult<Q>["answers"],
 			usage: tokenUsage(100, 0, 0.001),
 		};
+	}
+}
+
+class RecordingJudge extends AcceptingJudge {
+	readonly sent: string[] = [];
+
+	override async judge<Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> {
+		this.sent.push(JSON.stringify(request));
+		return super.judge(request);
 	}
 }
