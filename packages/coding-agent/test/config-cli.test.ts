@@ -1,7 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { expectConfigExit, runConfig, runConfigJson, useTempAgentDir } from "./helpers/ucodingagen22";
+
+// WIP, red/green runs only: a made-up machine overlay, as a shell's PI_CONFIG_FILES gives the test process.
+const wipEnv = (key: string) => `${key}=${process.env[key] ?? "(unset)"}`;
+console.error(`WIP env before: ${["PI_CONFIG_FILES", "OMP_CONFIG_FILES", "OMP_PROFILE", "PI_PROFILE"].map(wipEnv).join("; ")}`);
+const wipOverlay = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "wip-overlay-")), "overlay.yml");
+fs.writeFileSync(wipOverlay, "modelRoles:\n  default: overlay-provider/overlay-model\ndefaultThinkingLevel: low\n");
+process.env.PI_CONFIG_FILES = wipOverlay;
+Bun.env.PI_CONFIG_FILES = wipOverlay;
+console.error(`WIP env set: ${wipEnv("PI_CONFIG_FILES")}; overlay ${JSON.stringify(fs.readFileSync(wipOverlay, "utf8"))}`);
 
 const agentDir = useTempAgentDir("@omp-config-cli-");
 const cliEntry = path.join(import.meta.dir, "..", "src", "cli.ts");
