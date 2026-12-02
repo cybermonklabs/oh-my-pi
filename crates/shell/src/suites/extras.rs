@@ -599,6 +599,32 @@ async fn callout_builtin_shellopts_changes_reach_programs() {
 	);
 }
 
+/// A program a callout starts gets the caller's exported `SHELLOPTS`
+/// unchanged, as GNU's tools pass it on: a shell the engine runs itself,
+/// started by `xargs`, `env` or `find -exec`, or through `env`, `timeout`
+/// or `nohup`, turns on `xtrace` from it, as bash's child shells do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shell_a_callout_starts_gets_the_callers_exported_shellopts() {
+	let dir = tempfile::tempdir().unwrap();
+	for command in [
+		"echo x | xargs bash -c 'echo \"$-\"'",
+		"env bash -c 'echo \"$-\"'",
+		"find . -exec sh -c 'echo \"$-\"' \\;",
+		"echo x | xargs env bash -c 'echo \"$-\"'",
+		"timeout 5 bash -c 'echo \"$-\"'",
+		"nohup bash -c 'echo \"$-\"'",
+	] {
+		let line = format!("set -x; export SHELLOPTS; {command}");
+		let ran = run(&mut session_in(dir.path(), &[]), &line).await;
+		assert_eq!(ran.status, 0, "{command}: {}", ran.stderr);
+		let flags: Vec<&str> = ran.stdout.lines().collect();
+		assert!(
+			flags.len() == 1 && flags[0].contains('x'),
+			"{command}: the child shell's $- lacks x: {flags:?}"
+		);
+	}
+}
+
 /// The commands xargs runs run none of the caller's DEBUG or ERR traps,
 /// even under `set -T` and `set -E`, as a program's children run none:
 /// each trap runs in the caller, once, for xargs, however many commands
