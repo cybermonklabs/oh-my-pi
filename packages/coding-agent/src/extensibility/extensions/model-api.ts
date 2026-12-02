@@ -12,17 +12,31 @@ import { getModelMatchPreferences, resolveModelRoleValue } from "../../config/mo
 import type { Settings } from "../../config/settings";
 import type { ExtensionModelQuery } from "./types";
 
+/** The session's holds on models, which `ctx.models` reads at each call. */
+export interface ExtensionModelHolds {
+	/** Whether the session tree's `cyber_policy` closure holds `model` now. */
+	heldByCyberPolicy(model: Model): boolean;
+	/** When the session's cooldown on `model` ends (epoch ms), or undefined while none holds it. */
+	cooldownUntil(model: Model): number | undefined;
+}
+
+/** The holds of a host with no session: none. */
+export const NO_MODEL_HOLDS: ExtensionModelHolds = {
+	heldByCyberPolicy: () => false,
+	cooldownUntil: () => undefined,
+};
+
 /**
  * Build the `ctx.models` facade. `getModel` is read lazily so `current()` always
  * reflects the live session model (it can change mid-session via `/model`).
- * `heldByCyberPolicy` answers from the session tree's `cyber_policy` closure, read at
- * each call; a host with no session answers false.
+ * `holds` answers from the session: its `cyber_policy` closure and its fallback
+ * cooldowns, read at each call.
  */
 export function createExtensionModelQuery(
 	modelRegistry: ModelRegistry,
 	settings: Settings | undefined,
 	getModel: () => Model | undefined,
-	heldByCyberPolicy: (model: Model) => boolean,
+	holds: ExtensionModelHolds,
 ): ExtensionModelQuery {
 	return {
 		list: () => modelRegistry.getAvailable(),
@@ -38,6 +52,7 @@ export function createExtensionModelQuery(
 			}).model,
 		family: (model: Model<Api>): string =>
 			model.identity.class === "unknown" ? model.provider.toLowerCase() : model.identity.class,
-		heldByCyberPolicy,
+		heldByCyberPolicy: model => holds.heldByCyberPolicy(model),
+		cooldownUntil: model => holds.cooldownUntil(model),
 	};
 }

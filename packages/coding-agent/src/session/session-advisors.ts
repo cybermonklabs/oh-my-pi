@@ -68,7 +68,6 @@ import {
 	formatAdvisorBatchContent,
 	getOrCreateAdvisorProviderSessionId,
 	isAdvisorInterruptImmuneTurnActive,
-	isClassifierRefusal,
 	meetsAdvisorSeverity,
 	quarantineAdvisorUnsafeOutput,
 	resolveAdvisorDeliveryChannel,
@@ -314,8 +313,6 @@ interface AdvisorRetryFallbackState {
 	lastAppliedThinkingLevel: ThinkingLevel;
 	/** Whether the active fallback selector explicitly follows the primary's effort. */
 	autoThinking: boolean;
-	/** Set by a classifier refusal: no cooldown restore until a compaction or new conversation replaces the context. */
-	pinned: boolean;
 }
 
 interface ActiveAdvisor {
@@ -939,12 +936,9 @@ export class SessionAdvisors {
 		for (const advisor of this.#advisors) advisor.runtime.resumeAfterClosedRoute();
 	}
 
-	/**
-	 * Re-primes advisor transcript views after an in-conversation history rewrite.
-	 * `compacted` marks a rewrite that replaced history with a summary, which releases refusal pins.
-	 */
-	resetAllRuntimes(reason?: string, options?: { compacted?: boolean }): void {
-		this.#resetAllAdvisorRuntimes(reason, options?.compacted === true);
+	/** Re-primes advisor transcript views after an in-conversation history rewrite. */
+	resetAllRuntimes(reason?: string): void {
+		this.#resetAllAdvisorRuntimes(reason);
 	}
 
 	/** Re-aligns advisor delivered prefixes after an in-place rewrite their contexts already cover. */
@@ -1096,7 +1090,6 @@ export class SessionAdvisors {
 			// A reset aborts any pending provider-block wait; clear its budget so the new
 			// conversation starts with a fresh retry allowance (issue #11947).
 			this.#resetRecoveryBudgets(a);
-			this.#releaseRefusalPin(a);
 			// Resets the emission guard and every tool-side note state together.
 			a.adviseTool.resetDeliveredNotes();
 			a.eligibleUpdates = 0;
@@ -1933,13 +1926,12 @@ export class SessionAdvisors {
 	}
 
 	/** Re-prime every advisor's transcript view after an in-conversation history rewrite. */
-	#resetAllAdvisorRuntimes(reason: string | undefined, compacted: boolean): void {
+	#resetAllAdvisorRuntimes(reason: string | undefined): void {
 		for (const a of this.#advisors) {
 			a.runtime.reset(reason);
 			// Match the conversation-boundary re-prime: a reset must not carry a
 			// pending wait's provider-block budget into the reset conversation.
 			this.#resetRecoveryBudgets(a);
-			if (compacted) this.#releaseRefusalPin(a);
 		}
 	}
 
@@ -2047,15 +2039,10 @@ export class SessionAdvisors {
 		);
 	}
 
-	/** Release refusal pins so the next review may retry the configured primary. */
-	#releaseRefusalPin(advisor: ActiveAdvisor): void {
-		if (advisor.retryFallback) advisor.retryFallback.pinned = false;
-	}
-
 	/** Restore an advisor's configured primary once its fallback cooldown expires. */
 	async #maybeRestoreAdvisorRetryFallbackPrimary(advisor: ActiveAdvisor, signal: AbortSignal): Promise<void> {
 		const fallback = advisor.retryFallback;
-		if (!fallback || fallback.pinned || getRetryFallbackRevertPolicy(this.#host.settings) !== "cooldown-expiry") {
+		if (!fallback || getRetryFallbackRevertPolicy(this.#host.settings) !== "cooldown-expiry") {
 			return;
 		}
 
@@ -2237,19 +2224,12 @@ export class SessionAdvisors {
 			return waitOrDecline();
 		}
 
-		// A refusal by the advisor's primary judges this context, not the model's health:
-		// skip its cooldown and pin the switch. A refusing fallback gets the usual cooldown.
-		// A cyber-policy refusal is not pinned: the closure keeps OpenAI's routes out of the walk
-		// and the restore exactly as long as it does for the main agent.
-		const primaryRefused =
-			assistantFailure !== undefined &&
-			isClassifierRefusal(assistantFailure) &&
-			!AIError.isCyberPolicyRefusal(assistantFailure) &&
-			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
-		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+		// As every failed model does, the failed one takes its cooldown, a refused one included, and
+		// the advisor returns to its primary once the primary's cooldown ends. A cyber-policy refusal
+		// holds OpenAI's routes for the closure's cooldown as well.
+		this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
 		if (
 			await this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
-				pinned: primaryRefused,
 				reason: `Advisor request failed: ${message}`,
 			})
 		) {
@@ -2265,7 +2245,7 @@ export class SessionAdvisors {
 		currentSelector: string,
 		currentModel: Model,
 		signal: AbortSignal,
-		options: { pinned: boolean; reason: string },
+		options: { reason: string },
 	): Promise<boolean> {
 		for (const role of chainKeys) {
 			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
@@ -2288,7 +2268,6 @@ export class SessionAdvisors {
 				if (advisor.retryFallback) {
 					advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
 					advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
-					advisor.retryFallback.pinned ||= options.pinned;
 				} else {
 					advisor.retryFallback = {
 						role,
@@ -2296,7 +2275,6 @@ export class SessionAdvisors {
 						originalThinkingLevel,
 						lastAppliedThinkingLevel: nextThinkingLevel,
 						autoThinking: selector.thinkingLevel === AUTO_THINKING,
-						pinned: options.pinned,
 					};
 				}
 				advisor.retryFallbackPendingSuccess = true;
@@ -2329,7 +2307,6 @@ export class SessionAdvisors {
 			roleHint: "advisor",
 		});
 		return this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
-			pinned: false,
 			reason: "OpenAI refused this turn's content (cyber_policy)",
 		});
 	}
@@ -2761,7 +2738,6 @@ export class SessionAdvisors {
 		} satisfies AdvisorCompactionSummaryMessage;
 
 		agent.replaceMessages([summaryMessage, ...recentMessages]);
-		this.#releaseRefusalPin(advisor);
 		return false;
 	}
 	/**

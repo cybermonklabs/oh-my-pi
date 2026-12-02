@@ -48,9 +48,11 @@
 - `SessionManager.create()` takes the `{ suppressBreadcrumb }` option `SessionManager.open()` takes, for a session that writes no terminal breadcrumb
 - `task.namedModelFallback` (default `true`): set it to `false` and a subagent whose model is named by selector (agent `model`, `task.agentModelOverrides`, SDK `modelOverride`) runs only on the models it names, in order, and fails instead of substituting the parent's model on missing credentials or moving to a `retry.fallbackChains`, context promotion or prewalk model; role aliases such as `@task` keep their role's chain
 - `retry.fallbackNotice` (default `false`): with it on, a session whose model changed through a retry fallback, or that returned to its primary, gets one hidden notice naming the model now serving it and why, once a turn has been served on it; a running session sees it on its next model request
+- `ctx.models.cooldownUntil(model)`: when the session's cooldown on a model ends (epoch ms), the later of the cooldown a failed request put on it and, for a model the `cyber_policy` hold closes, the hold's; `undefined` while none holds it. The session owns every fallback's cooldown and its return, so an extension needs no clock of its own
 
 ### Changed
 
+- Every model fallback follows one rule: the model that failed takes a cooldown and the session returns to its primary at the first prompt after that cooldown ends (`retry.fallbackRevertPolicy: cooldown-expiry`). A classifier refusal, a switch before a model call or at startup for spent usage, a switch past a spent fallback, an advisor's refusal, and a Fireworks Fast degrade to Standard no longer keep the session on the fallback for good: the refused model takes the usual cooldown, a model left for its usage is cooled until its accounts' soonest reported reset, and a Fast variant returns once its cooldown ends
 - Secret obfuscation and the stream redaction of `omp stream` and `/record` no longer take `GIT_CONFIG_KEY_<n>` and `SSH_ASKPASS` from the environment: they hold git configuration key names and an askpass program path, not secrets, so text that holds those common strings reaches the model provider, stream viewers and recordings unchanged
 - `async.maxJobs` now sets the cap on background jobs running at once in a session and its subagents without the fixed 100 ceiling, and `0` means no limit; the default stays 100
 - A session left working in a detached tmux pane no longer spends a slice of a core animating a screen nobody can see: the status line drops to one frame a second and the terminal-title spinner pauses until a client is watching again ([#17404](https://github.com/can1357/oh-my-pi/pull/17404) by [@sjawhar](https://github.com/sjawhar))
@@ -80,6 +82,10 @@
 
 ### Fixed
 
+- A turn whose fallback chains name each other (A → B, B → A) no longer goes on without end while both models fail: a retry saga takes no model it already left, so the turn ends once each model of its chains failed in it
+- A cyber_policy walk that drops the refused reply keeps every other message written after it, such as one an extension sent while the walk waited for a cooldown, in the live context and on the stored branch
+- With `retry.usageAwareFallback` on, a walk that reaches a spent fallback with no route from it goes on to the next candidate of its own chains, so a later candidate that does not fit is still compacted for and one in cooldown is still waited for, instead of ending the turn
+- A `cyber_policy` hold longer than about 24.8 days (the longest one timer waits) tells a turn or an advisor waiting on it that it ended when it ends, not before
 - A `/tan` clone revived from disk keeps the spawn policy it ran with before parking, so its first request retains the spawn guidance in `eval`'s description. Older records without a spawn policy still deny spawning.
 - When a resumed session rebuilds its prompt after the cache entry expires, its first request still tells the model about unmounted devices announced in the conversation, even if the rebuild removes other devices from the prompt itself.
 - Sessions send prompt and tool updates only to append-only models. Per-turn pruning and the idle flush leave those models' tool results unchanged.

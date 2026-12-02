@@ -606,6 +606,15 @@ export interface ExtensionModelQuery {
 	 * every model while no hold stands. No request goes to a model this answers true for.
 	 */
 	heldByCyberPolicy(model: Model): boolean;
+	/**
+	 * When the session's cooldown on `model` ends (epoch ms), or undefined while none holds it. The
+	 * session owns every fallback's cooldown: the one a failed request put on the model (by its
+	 * `provider/id` and route), and for a model {@link heldByCyberPolicy} answers true for, the
+	 * `cyber_policy` hold's, whichever ends later. No fallback walk takes the model before then, and
+	 * the session returns to its primary at the first prompt after the primary's cooldown ends
+	 * (`retry.fallbackRevertPolicy: cooldown-expiry`), so an extension needs no clock of its own.
+	 */
+	cooldownUntil(model: Model): number | undefined;
 }
 
 /** Runtime host mode exposed to Pi-compatible extensions. */

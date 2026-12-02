@@ -8169,6 +8169,19 @@ export class SessionManager {
 		await this.flush();
 	}
 
+	/**
+	 * Appends a copy of each of `entries` to the current leaf, in order, and advances the leaf: a
+	 * fresh id, parent and runtime, every other field (the timestamp included) as the original has
+	 * it. Keeps entries on the branch when the leaf moves back past an entry before them (a dropped
+	 * turn), which a reload would otherwise leave off the branch it builds.
+	 */
+	appendEntryCopies(entries: readonly SessionEntry[]): void {
+		for (const entry of entries) {
+			const { id, parentId, runtime } = this.#freshEntryFields();
+			this.#recordEntry({ ...entry, id, parentId, runtime });
+		}
+	}
+
 	/** Like branch(), but also records a branch_summary of the abandoned path. */
 	branchWithSummary(branchFromId: string | null, summary: string, details?: unknown, fromExtension?: boolean): string {
 		if (branchFromId !== null && !this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);

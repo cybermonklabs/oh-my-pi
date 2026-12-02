@@ -46,6 +46,7 @@ import {
 	type CostGateProtocol,
 	CYBER_POLICY_CLOSURE_KIND,
 	type CyberPolicyClosureProtocol,
+	type CyberPolicyHoldState,
 	EVENT_BUS_KIND,
 	type EventBusProtocol,
 	RemoteAgentStorage,
@@ -86,6 +87,10 @@ function serveCostGate(peer: WorkerPeer): RpcServe<CostGate, CostGateProtocol> {
 	};
 }
 
+function cyberPolicyHold(closure: CyberPolicyClosure): CyberPolicyHoldState {
+	return { active: closure.active, endsAt: closure.endsAt ?? null };
+}
+
 function serveCyberPolicyClosure(peer: WorkerPeer): RpcServe<CyberPolicyClosure, CyberPolicyClosureProtocol> {
 	return {
 		record: closure => closure.record(),
@@ -94,7 +99,7 @@ function serveCyberPolicyClosure(peer: WorkerPeer): RpcServe<CyberPolicyClosure,
 				peer.threadId,
 				closure.onChange(() => {
 					// A closed link rejects; the worker's exit releases the watch.
-					Promise.resolve(listener(closure.active)).then(
+					Promise.resolve(listener(cyberPolicyHold(closure))).then(
 						alive => {
 							if (!alive) stop();
 						},
@@ -102,7 +107,7 @@ function serveCyberPolicyClosure(peer: WorkerPeer): RpcServe<CyberPolicyClosure,
 					);
 				}),
 			);
-			return closure.active;
+			return cyberPolicyHold(closure);
 		},
 	};
 }

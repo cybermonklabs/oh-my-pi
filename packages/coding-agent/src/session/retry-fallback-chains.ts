@@ -61,7 +61,6 @@ export interface ActiveRetryFallbackState {
 	/** Picks the primary's level when it is restored (see `InitialRetryFallbackState`). */
 	resolveOriginalThinkingLevel?: (primary: Model) => ConfiguredThinkingLevel | undefined;
 	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
-	pinned: boolean;
 	/**
 	 * Set once a turn on the fallback target settles successfully. Until then the
 	 * switch is only a routing decision — nothing has been produced by the new
