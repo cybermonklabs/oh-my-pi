@@ -141,6 +141,9 @@ describe("wire retries reaching the provider", () => {
 	beforeEach(() => {
 		tempDir = TempDir.createSync("@pi-wire-retry-");
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+		// The registry is shared, and a turn starts on a model of its chain that is not cooling: each
+		// test starts with no cooldown an earlier one's walk left.
+		modelRegistry.clearSuppressedSelectors();
 	});
 	afterEach(async () => {
 		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();

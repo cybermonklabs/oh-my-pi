@@ -13071,6 +13071,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#turnSetupAbortControllers.add(setupAbort);
 		let runStartedMeanwhile = false;
 		try {
+			// A turn an extension starts begins where a prompt's does: on the primary once its cooldown has
+			// ended, else on a model of its chain that is not cooling.
+			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
+			if (setupAbort.signal.aborted) return false;
 			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
