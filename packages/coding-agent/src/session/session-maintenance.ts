@@ -81,6 +81,7 @@ import { isRecord, jsonDeepEquals, logger, prompt, Snowflake, toError } from "@o
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { writeArtifact } from "./artifacts";
 import type { ModelRegistry } from "../config/model-registry";
+import type { ModelRouter } from "./model-router";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import type { ExtensionRunner, SessionBeforeCompactResult } from "../extensibility/extensions";
@@ -496,6 +497,8 @@ export interface SessionMaintenanceHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
+	/** The session's model router (`model-router.ts`): a context promotion takes its answer for the target. */
+	modelRouter(): ModelRouter;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
 	providerSessionState: Map<string, ProviderSessionState>;
@@ -3874,9 +3877,10 @@ export class SessionMaintenance {
 		) {
 			return undefined;
 		}
-		const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal });
-		if (!apiKey) return undefined;
-		return candidate;
+		// The router's answer for the target: not cooling (the cyber_policy hold included), with a key read
+		// under the turn's signal.
+		const answer = await this.#host.modelRouter().choose({ candidates: [{ model: candidate }], signal });
+		return answer.kind === "model" ? candidate : undefined;
 	}
 
 	#getCompactionModelCandidates(availableModels: Model[], filter?: (model: Model) => boolean): Model[] {

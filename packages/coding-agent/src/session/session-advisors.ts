@@ -112,6 +112,7 @@ import {
 	retryFallbackAdmits,
 } from "./retry-fallback-chains";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
+import type { ModelRouter, RouteAnswer, RouteCandidate, RouteRequest } from "./model-router";
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
@@ -141,15 +142,6 @@ const ADVISOR_CODEX_SSE_MAX_ATTEMPTS = 1;
  * Mirrors turn-recovery's `SIBLING_UNBLOCK_BUFFER_MS`.
  */
 const ADVISOR_SIBLING_UNBLOCK_BUFFER_MS = 1_000;
-
-/**
- * The wait before reading the cooldowns again when the soonest one has ended but its route still
- * reads as held (a hold's notice not yet in), so the wait yields to a timer instead of spinning.
- * Mirrors turn-recovery's `EXPIRED_COOLDOWN_RECHECK_MS`.
- */
-const ADVISOR_COOLDOWN_RECHECK_MS = 25;
-/** The longest delay a timer takes (2^31 - 1 ms, about 24.8 days); a longer cooldown is waited in steps. */
-const ADVISOR_MAX_TIMER_MS = 2_147_483_647;
 
 /**
  * Decide whether an advisor should wait out a usage-limit block and retry the
@@ -321,6 +313,12 @@ interface AdvisorRetryFallbackState {
 	lastAppliedThinkingLevel: ThinkingLevel;
 	/** Whether the active fallback selector explicitly follows the primary's effort. */
 	autoThinking: boolean;
+}
+
+/** A fallback entry of an advisor's chain, resolved to its model, as the router takes it. */
+interface AdvisorCandidate extends RouteCandidate {
+	role: string;
+	selector: RetryFallbackSelector;
 }
 
 interface ActiveAdvisor {
@@ -539,11 +537,10 @@ export interface SessionAdvisorsHost {
 		role: string,
 		currentSelector: string,
 		currentModel?: Model | null,
+		options?: { fromStart?: boolean },
 	): RetryFallbackSelector[];
-	isRetryFallbackEntrySuppressed(selector: RetryFallbackSelector, model: Model): boolean;
-	noteRetryFallbackCooldown(currentSelector: string, retryAfterMs: number | undefined, errorMessage: string): void;
-	/** Records a `cyber_policy` refusal in the session tree's closure (`cyber-policy-closure.ts`). */
-	recordCyberPolicyRefusal(failure: unknown): void;
+	/** The session's model router (`model-router.ts`): an advisor's every choice of model, and its cooldowns. */
+	modelRouter(): ModelRouter;
 	/** The session tree's cyber-policy closure: an advisor sends no batch to a route it closes. */
 	cyberPolicyClosure(): CyberPolicyClosureApi;
 	createCodexCompactionContext(options: {
@@ -2055,13 +2052,18 @@ export class SessionAdvisors {
 		);
 	}
 
-	/** Restore an advisor's configured primary once its fallback cooldown expires. */
+	/**
+	 * Restore an advisor's configured primary once its fallback cooldown expires: the router's answer for
+	 * the primary alone (not cooling, not failed in this batch, able to replay the advisor's history, with
+	 * a key read under `signal`).
+	 */
 	async #maybeRestoreAdvisorRetryFallbackPrimary(advisor: ActiveAdvisor, signal: AbortSignal): Promise<void> {
 		const fallback = advisor.retryFallback;
 		if (!fallback || getRetryFallbackRevertPolicy(this.#host.settings) !== "cooldown-expiry") {
 			return;
 		}
 
+		const router = this.#host.modelRouter();
 		const originalSelector = parseRetryFallbackSelector(fallback.originalSelector, this.#host.modelRegistry);
 		if (!originalSelector) {
 			advisor.retryFallback = undefined;
@@ -2070,32 +2072,23 @@ export class SessionAdvisors {
 		}
 		const currentSelector = formatRetryFallbackSelector(advisor.agent.state.model, advisor.thinkingLevel);
 		if (currentSelector === originalSelector.raw) {
-			if (!this.#host.isRetryFallbackEntrySuppressed(originalSelector, advisor.agent.state.model)) {
+			if (!router.isCooling(advisor.agent.state.model, originalSelector.raw)) {
 				advisor.retryFallback = undefined;
 				advisor.retryFallbackPendingSuccess = false;
 			}
 			return;
 		}
 
-		const resolvedPrimary = resolveModelOverride(
-			[originalSelector.raw],
-			this.#host.modelRegistry,
-			this.#host.settings,
-		);
-		const primaryModel =
-			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
+		const primaryModel = this.#resolveAdvisorEntry(originalSelector);
 		if (!primaryModel) return;
 		// A primary that already failed this batch is returned to at the next one.
-		if (
-			this.#host.isRetryFallbackEntrySuppressed(originalSelector, primaryModel) ||
-			advisor.failedRoutes.has(formatModelStringWithRouting(primaryModel))
-		) {
-			return;
-		}
-		if (!this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
-		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, advisor.providerSessionId, { signal });
-		if (!apiKey) return;
+		const answer = await router.choose({
+			candidates: [{ model: primaryModel, spelling: originalSelector.raw }],
+			signal,
+			...this.#advisorAdmission(advisor),
+		});
 		signal.throwIfAborted();
+		if (answer.kind !== "model") return;
 
 		// Rejoin the primary's live level for an auto advisor, or restore the
 		// fixed effort it had before falling back.
@@ -2112,14 +2105,17 @@ export class SessionAdvisors {
 
 	/**
 	 * Apply the advisor's configured provider-failure fallback chain after
-	 * same-provider credential rotation has no usable sibling.
+	 * same-provider credential rotation has no usable sibling. Answers
+	 * `"switched"` after a move to another account or model (the failed request
+	 * counts toward the batch's three strikes), `true` after waiting out a
+	 * provider block on the same route, false when nothing recovers the turn.
 	 */
 	async #recoverAdvisorTurn(
 		advisor: ActiveAdvisor,
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean> {
+	): Promise<boolean | "switched"> {
 		if (error instanceof AdvisorOutputQuarantinedError) return false;
 
 		const failedMessage = failedMessages.findLast(
@@ -2149,10 +2145,10 @@ export class SessionAdvisors {
 		if (overflowVeto) {
 			return false;
 		}
-		// A cyber-policy refusal closes every OpenAI route to the walk below (and to the main agent and
-		// every other advisor) until a person's next prompt; it is not an account policy, so no
-		// credential rotation either.
-		this.#host.recordCyberPolicyRefusal(assistantFailure ?? error);
+		// A cyber-policy refusal holds every OpenAI route from the walk below (and from the main agent and
+		// every other advisor) for its cooldown (`retry.cyberPolicyCooldownMs`); it is not an account
+		// policy, so no credential rotation either.
+		this.#host.modelRouter().recordCyberPolicyRefusal(assistantFailure ?? error);
 
 		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);
 		if (accountPolicyDenial) {
@@ -2161,7 +2157,7 @@ export class SessionAdvisors {
 				advisor.providerSessionId,
 				{ error: message, retryAfterMs: assistantFailure?.errorRetryAfterMs, modelId: currentModel.id, signal },
 			);
-			if (rotation.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return true;
+			if (rotation.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return "switched";
 		}
 
 		const retryAfterMs = extractProviderRetryHint(
@@ -2190,7 +2186,7 @@ export class SessionAdvisors {
 					signal,
 				},
 			);
-			if (outcome.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return true;
+			if (outcome.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return "switched";
 			usageRetryAtMs = outcome.retryAtMs;
 			usageBlockedUntilMs = outcome.blockedUntilMs;
 			usageRequestedBlockedUntilMs = outcome.requestedBlockedUntilMs;
@@ -2241,7 +2237,11 @@ export class SessionAdvisors {
 			roleHint: "advisor",
 		});
 		if (
-			!chainKeys.some(role => this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel).length > 0)
+			!chainKeys.some(
+				role =>
+					this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel, { fromStart: true }).length >
+					0,
+			)
 		) {
 			return waitOrDecline();
 		}
@@ -2249,19 +2249,52 @@ export class SessionAdvisors {
 		// As every failed model does, the failed one takes its cooldown, a refused one included, and
 		// the advisor returns to its primary once the primary's cooldown ends. A cyber-policy refusal
 		// holds OpenAI's routes for the closure's cooldown as well. This batch takes the route no more.
-		this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+		this.#host.modelRouter().recordFailure(currentSelector, {
+			cause: AIError.isCyberPolicyRefusal(assistantFailure ?? error) ? "cyber_policy" : "error",
+			retryAfterMs,
+			errorMessage: message,
+		});
 		advisor.failedRoutes.add(formatModelStringWithRouting(currentModel));
-		if (
-			await this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
-				reason: `Advisor request failed: ${message}`,
-			})
-		) {
-			return true;
-		}
+		const answer = await this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
+			reason: `Advisor request failed: ${message}`,
+		});
+		if (answer.kind === "model") return "switched";
 		return waitOrDecline();
 	}
 
-	/** Switches the advisor to the first usable, open candidate of `chainKeys`; false when none. */
+	/** The model a chain entry resolves to, as the main agent's walk resolves it. */
+	#resolveAdvisorEntry(selector: RetryFallbackSelector): Model | undefined {
+		return (
+			resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings).model ??
+			this.#host.modelRegistry.find(selector.provider, selector.id)
+		);
+	}
+
+	/**
+	 * An advisor's tests of a candidate, beside the router's own (cooldown, key): not the route in use,
+	 * and no route that already failed this batch, both keyed as a cooldown is (by model and route,
+	 * so another upstream route of the same model is another candidate); a history it can replay. Keys
+	 * resolve for the advisor's provider session, and a read that throws (a pool that cannot serve the
+	 * provider) passes over the candidate.
+	 */
+	#advisorAdmission(advisor: ActiveAdvisor): Pick<RouteRequest<RouteCandidate>, "excludes" | "admits" | "key"> {
+		const router = this.#host.modelRouter();
+		const currentKey = formatModelStringWithRouting(advisor.agent.state.model);
+		return {
+			excludes: ({ model }) => {
+				const key = formatModelStringWithRouting(model);
+				return key === currentKey || advisor.failedRoutes.has(key);
+			},
+			admits: ({ model }) => this.#canReplayAdvisorHistory(advisor, model),
+			key: ({ model }, signal) => router.readKey(model, signal, advisor.providerSessionId),
+		};
+	}
+
+	/**
+	 * Switches the advisor to the router's first candidate of `chainKeys`, each chain read from its
+	 * start, so an advisor on the last model of its chain still reaches the earlier ones. Answers the
+	 * router's answer, `model` once the advisor has switched.
+	 */
 	async #switchAdvisorToFallback(
 		advisor: ActiveAdvisor,
 		chainKeys: readonly string[],
@@ -2269,98 +2302,94 @@ export class SessionAdvisors {
 		currentModel: Model,
 		signal: AbortSignal,
 		options: { reason: string },
-	): Promise<boolean> {
-		// Keyed as a cooldown is, by model and route: another upstream route of the same model is
-		// another candidate. A route that already failed this batch is not taken again for it.
-		const currentKey = formatModelStringWithRouting(currentModel);
+	): Promise<RouteAnswer<AdvisorCandidate>> {
+		const candidates: AdvisorCandidate[] = [];
 		for (const role of chainKeys) {
-			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
-				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
-				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
-				if (!candidate) continue;
-				const candidateKey = formatModelStringWithRouting(candidate);
-				if (candidateKey === currentKey || advisor.failedRoutes.has(candidateKey)) continue;
-				if (this.#host.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
-				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
-				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
-				if (!apiKey) continue;
-				signal.throwIfAborted();
-
-				const originalThinkingLevel = advisor.thinkingLevel;
-				// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
-				const requestedThinkingLevel =
-					selector.thinkingLevel === AUTO_THINKING
-						? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
-						: (selector.thinkingLevel ?? originalThinkingLevel);
-				const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
-				if (advisor.retryFallback) {
-					advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
-					advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
-				} else {
-					advisor.retryFallback = {
-						role,
-						originalSelector: currentSelector,
-						originalThinkingLevel,
-						lastAppliedThinkingLevel: nextThinkingLevel,
-						autoThinking: selector.thinkingLevel === AUTO_THINKING,
-					};
-				}
-				advisor.retryFallbackPendingSuccess = true;
-				this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(candidate));
-				await this.#host.emitSessionEvent({
-					type: "retry_fallback_applied",
-					from: currentSelector,
-					to: selector.raw,
-					role,
-					reason: options.reason,
-				});
-				return true;
+			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel, {
+				fromStart: true,
+			})) {
+				const model = this.#resolveAdvisorEntry(selector);
+				if (model) candidates.push({ role, selector, model, spelling: selector.raw });
 			}
 		}
-		return false;
+		const answer = await this.#host
+			.modelRouter()
+			.choose<AdvisorCandidate>({ candidates, signal, ...this.#advisorAdmission(advisor) });
+		signal.throwIfAborted();
+		if (answer.kind !== "model") return answer;
+		const { role, selector, model: candidate } = answer.candidate;
+		const originalThinkingLevel = advisor.thinkingLevel;
+		// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
+		const requestedThinkingLevel =
+			selector.thinkingLevel === AUTO_THINKING
+				? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
+				: (selector.thinkingLevel ?? originalThinkingLevel);
+		const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
+		if (advisor.retryFallback) {
+			advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
+			advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
+		} else {
+			advisor.retryFallback = {
+				role,
+				originalSelector: currentSelector,
+				originalThinkingLevel,
+				lastAppliedThinkingLevel: nextThinkingLevel,
+				autoThinking: selector.thinkingLevel === AUTO_THINKING,
+			};
+		}
+		advisor.retryFallbackPendingSuccess = true;
+		this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(candidate));
+		await this.#host.emitSessionEvent({
+			type: "retry_fallback_applied",
+			from: currentSelector,
+			to: selector.raw,
+			role,
+			reason: options.reason,
+		});
+		return answer;
 	}
 
 	/**
 	 * Before a batch is sent: an advisor on a route in its cooldown (another session sharing the
 	 * registry may have cooled it) or one a cyber-policy refusal closed walks to a free fallback.
-	 * When every route the walk could take is cooling too, it waits for the soonest cooldown to end
-	 * (the batch's abort ends the wait) and chooses again; a cooling route takes the batch only when
-	 * its chain names no other route that a wait could free. With no open fallback, a closed route
-	 * returns false so the runtime holds the batch until a person's next prompt.
+	 * When every route the walk could take is cooling too, it waits for the soonest cooldown, its own
+	 * route's included, within `retry.maxDelayMs` (the batch's abort ends the wait) and chooses
+	 * again. With no route to wait for, or one past that bound, a cooling route takes the batch, and a
+	 * closed one returns false so the runtime holds the batch until the closure's cooldown ends.
 	 */
 	async #ensureAdvisorOpenRoute(advisor: ActiveAdvisor, signal: AbortSignal): Promise<boolean> {
+		const router = this.#host.modelRouter();
 		try {
 			for (;;) {
 				const currentModel = advisor.agent.state.model;
 				const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
+				const own = router.cooldown(currentModel, currentSelector);
+				if (!own) return true;
 				const closed = this.#host.cyberPolicyClosure().isClosed(currentModel);
-				const current = parseRetryFallbackSelector(currentSelector, this.#host.modelRegistry);
-				if (!closed && (!current || !this.#host.isRetryFallbackEntrySuppressed(current, currentModel))) {
-					return true;
-				}
 				const retrySettings = cfgRetry.get(this.#host.settings);
 				if (!retrySettings.enabled || !retrySettings.modelFallback) return !closed;
 				const chainKeys = this.#host.retryFallbackChainKeys(currentSelector, currentModel, {
 					pinnedRole: advisor.retryFallback?.role,
 					roleHint: "advisor",
 				});
-				if (
-					await this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
+				const answer = await this.#switchAdvisorToFallback(
+					advisor,
+					chainKeys,
+					currentSelector,
+					currentModel,
+					signal,
+					{
 						reason: closed
 							? "OpenAI refused this turn's content (cyber_policy)"
 							: "The advisor's model is in its cooldown.",
-					})
-				) {
-					return true;
-				}
-				if (closed) return false;
-				if (!current) return true;
-				const endsAt = this.#soonestAdvisorCooldownEnd(advisor, chainKeys, current, currentModel);
-				if (endsAt === undefined) return true;
-				const delayMs = endsAt - Date.now();
-				await scheduler.wait(delayMs > 0 ? Math.min(delayMs, ADVISOR_MAX_TIMER_MS) : ADVISOR_COOLDOWN_RECHECK_MS, {
-					signal,
-				});
+					},
+				);
+				if (answer.kind === "model" || answer.kind === "aborted" || answer.kind === "superseded") return true;
+				if (answer.kind === "none") return !closed;
+				const soonest = own.untilMs < answer.cooling.untilMs ? own : answer.cooling;
+				if (soonest.untilMs - Date.now() > router.waitBoundMs()) return !closed;
+				await router.waitUntil(soonest.untilMs, signal);
+				signal.throwIfAborted();
 			}
 		} catch (error) {
 			// The batch's abort (a reset, a dispose, a session transition) ended the wait or the walk's key
@@ -2368,46 +2397,6 @@ export class SessionAdvisors {
 			if (signal.aborted) return true;
 			throw error;
 		}
-	}
-
-	/**
-	 * The soonest end of a cooldown among the advisor's route (`current`) and the candidates of
-	 * `chainKeys` that are in theirs and that this batch may still take: a registry cooldown or the
-	 * cyber_policy hold. Undefined when no such candidate is cooling, so no wait can free one.
-	 */
-	#soonestAdvisorCooldownEnd(
-		advisor: ActiveAdvisor,
-		chainKeys: readonly string[],
-		current: RetryFallbackSelector,
-		currentModel: Model,
-	): number | undefined {
-		const registry = this.#host.modelRegistry;
-		const closure = this.#host.cyberPolicyClosure();
-		const endOf = (selector: RetryFallbackSelector, model: Model): number | undefined => {
-			const ends = [
-				registry.selectorSuppressedUntil(selector.raw),
-				registry.selectorSuppressedUntil(formatModelStringWithRouting(model)),
-			].filter((end): end is number => end !== undefined);
-			if (ends.length > 0) return Math.max(...ends);
-			return closure.isClosed(model) ? closure.endsAt : undefined;
-		};
-		const currentKey = formatModelStringWithRouting(currentModel);
-		let soonest: number | undefined;
-		for (const role of chainKeys) {
-			for (const selector of this.#host.findRetryFallbackCandidates(role, current.raw, currentModel)) {
-				const resolved = resolveModelOverride([selector.raw], registry, this.#host.settings);
-				const candidate = resolved.model ?? registry.find(selector.provider, selector.id);
-				if (!candidate) continue;
-				const candidateKey = formatModelStringWithRouting(candidate);
-				if (candidateKey === currentKey || advisor.failedRoutes.has(candidateKey)) continue;
-				if (!this.#host.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
-				const end = endOf(selector, candidate);
-				if (end !== undefined) soonest = Math.min(soonest ?? end, end);
-			}
-		}
-		if (soonest === undefined) return undefined;
-		const own = endOf(current, currentModel);
-		return own === undefined ? soonest : Math.min(soonest, own);
 	}
 
 	/**

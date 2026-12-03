@@ -534,7 +534,8 @@ export class ModelRegistry {
 	#registeredProviderSources: Set<string> = new Set();
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
 	#cacheDbPath?: string;
-	#suppressedSelectors: Map<string, number> = new Map();
+	/** Each cooling route's deadline (epoch ms) and why it cools; the model router writes them (`model-router.ts`). */
+	#suppressedSelectors: Map<string, { untilMs: number; cause?: string }> = new Map();
 	#backgroundRefresh?: Promise<void>;
 	/** Whether the first background discovery has settled; latches once so a late-armed waiter still resolves. */
 	#initialRefreshSettled = false;
@@ -833,7 +834,14 @@ export class ModelRegistry {
 		if (this.#mirrorListeners.size === 0) this.#mirroredDiscovery = discovery;
 		this.#mirrorListeners.add(listener);
 		return {
-			snapshot: { seq: this.#mirrorSeq, changes: [...this.#runtimeRegistrations], discovery },
+			snapshot: {
+				seq: this.#mirrorSeq,
+				changes: [
+					...this.#runtimeRegistrations,
+					{ kind: "cooldowns", entries: [...this.#suppressedSelectors], seq: this.#mirrorSeq },
+				],
+				discovery,
+			},
 			unsubscribe: () => {
 				this.#mirrorListeners.delete(listener);
 			},
@@ -884,6 +892,9 @@ export class ModelRegistry {
 				// Local caches only: forwarding to the owner would echo the invalidation back.
 				if (change.provider === undefined) invalidateAllCommandConfigs();
 				else this.#invalidateLocalProviderCommandConfigs(change.provider);
+				return;
+			case "cooldowns":
+				this.#suppressedSelectors = new Map(change.entries.map(([key, entry]) => [key, { ...entry }]));
 				return;
 		}
 	}
@@ -4783,13 +4794,23 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Suppress a specific model selector (e.g., "provider/id") until a specific timestamp.
+	 * Suppress a specific model selector (e.g., "provider/id") until a specific timestamp, for `cause`
+	 * (why it cools: the text a turn that cannot wait for it ends with). The model router
+	 * (`model-router.ts`) is the writer: it keeps the later of two deadlines of one selector. Every
+	 * thread of the process reads one record: a worker's mirror forwards the write to its owner, and
+	 * the owner sends its record to every mirror (`cooldowns` changes), so a subagent in a worker
+	 * thread and its root see each other's cooldowns.
 	 */
-	suppressSelector(selector: string, untilMs: number): void {
-		this.#suppressedSelectors.set(
-			normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined),
-			untilMs,
-		);
+	suppressSelector(selector: string, untilMs: number, cause?: string): void {
+		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
+		this.#suppressedSelectors.set(key, { untilMs, cause });
+		this.#owner?.suppressSelector(key, untilMs, cause);
+		this.#recordCooldowns();
+	}
+
+	/** Owner only: send the cooldown record to the mirrors, as one change that replaces theirs. */
+	#recordCooldowns(): void {
+		this.#recordMirrorChange({ kind: "cooldowns", entries: [...this.#suppressedSelectors] });
 	}
 
 	/**
@@ -4804,17 +4825,22 @@ export class ModelRegistry {
 	 * selector is not suppressed. Keyed as {@link suppressSelector} keys it.
 	 */
 	selectorSuppressedUntil(selector: string): number | undefined {
+		return this.selectorSuppression(selector)?.untilMs;
+	}
+
+	/** The running cooldown of a selector, its deadline and cause, or undefined when none runs. */
+	selectorSuppression(selector: string): { untilMs: number; cause?: string } | undefined {
 		const normalizedSelector = normalizeSuppressedSelector(
 			selector,
 			(provider, id) => this.find(provider, id) !== undefined,
 		);
-		const suppressedUntil = this.#suppressedSelectors.get(normalizedSelector);
-		if (!suppressedUntil) return undefined;
-		if (suppressedUntil <= Date.now()) {
+		const suppression = this.#suppressedSelectors.get(normalizedSelector);
+		if (!suppression) return undefined;
+		if (suppression.untilMs <= Date.now()) {
 			this.#suppressedSelectors.delete(normalizedSelector);
 			return undefined;
 		}
-		return suppressedUntil;
+		return suppression;
 	}
 
 	/**
@@ -4823,7 +4849,7 @@ export class ModelRegistry {
 	 */
 	#dropExpiredSuppressedSelectors(providerId?: string): void {
 		const now = Date.now();
-		for (const [selector, untilMs] of this.#suppressedSelectors) {
+		for (const [selector, { untilMs }] of this.#suppressedSelectors) {
 			if (untilMs > now) continue;
 			if (providerId !== undefined && !selector.startsWith(`${providerId}/`)) continue;
 			this.#suppressedSelectors.delete(selector);
@@ -4834,9 +4860,10 @@ export class ModelRegistry {
 	 * Clear the cooldown suppression for one selector after an explicit user selection.
 	 */
 	clearSuppressedSelector(selector: string): void {
-		this.#suppressedSelectors.delete(
-			normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined),
-		);
+		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
+		this.#suppressedSelectors.delete(key);
+		this.#owner?.clearSuppressedSelector(key);
+		this.#recordCooldowns();
 	}
 
 	/**
@@ -4845,6 +4872,8 @@ export class ModelRegistry {
 	 */
 	clearSuppressedSelectors(): void {
 		this.#suppressedSelectors.clear();
+		this.#owner?.clearSuppressedSelectors();
+		this.#recordCooldowns();
 	}
 }
 
@@ -4856,6 +4885,12 @@ export class ModelRegistry {
 export interface ModelRegistryOwner {
 	/** Drop the owner's cached `!command` results for `provider` (every provider when omitted). */
 	invalidateCommandConfigs(provider?: string): void;
+	/** {@link ModelRegistry.suppressSelector} on the owner: one cooldown record for every thread. */
+	suppressSelector(selector: string, untilMs: number, cause?: string): void;
+	/** {@link ModelRegistry.clearSuppressedSelector} on the owner. */
+	clearSuppressedSelector(selector: string): void;
+	/** {@link ModelRegistry.clearSuppressedSelectors} on the owner. */
+	clearSuppressedSelectors(): void;
 	/** {@link ModelRegistry.commandKeyRetryAfterMs} on the owner. */
 	commandKeyRetryAfterMs(provider: string): Promise<number | undefined>;
 	/** {@link ModelRegistry.refresh} on the owner. */
@@ -4911,7 +4946,12 @@ type ModelRegistryMirrorChangeInput =
 	/** A static (models.yml + cache) reload outside the other changes. */
 	| { readonly kind: "reload" }
 	/** Owner dropped cached `!command` results (one provider's, or all when `provider` is undefined). */
-	| { readonly kind: "invalidateCommands"; readonly provider: string | undefined };
+	| { readonly kind: "invalidateCommands"; readonly provider: string | undefined }
+	/** The owner's whole cooldown record (`suppressSelector`), which replaces the mirror's. */
+	| {
+			readonly kind: "cooldowns";
+			readonly entries: readonly (readonly [string, { readonly untilMs: number; readonly cause?: string }])[];
+	  };
 
 /** A runtime change of an owner registry, as {@link ModelRegistry.applyMirrorBatch} replays it. */
 export type ModelRegistryMirrorChange = ModelRegistryMirrorChangeInput & { readonly seq: number };

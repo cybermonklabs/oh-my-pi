@@ -1812,9 +1812,12 @@ function parseSessionModelSelector(modelRegistry: ModelRegistry, selector: strin
 
 /**
  * Resolve a saved session model selector (`provider/id`, optionally with a
- * thinking suffix) to a registered model whose provider is enabled and has
- * credentials configured. Startup resume and runtime session switches share
- * this lookup, so both restore the same models.
+ * thinking suffix and an `@upstream` route) to a registered model whose
+ * provider is enabled and has credentials configured. Startup resume and
+ * runtime session switches share this lookup, so both restore the same models.
+ * A saved `@upstream` route (the session's own model, as the model router saves
+ * it) resolves to that routed model, as a spawn's stored identity does
+ * ({@link resolveSpawnModelIdentity}).
  *
  * Uses the side-effect-free `hasConfiguredAuth` probe: it refreshes no OAuth
  * tokens and runs no `!command` keys, which would stall a restore on the network.
@@ -1825,7 +1828,9 @@ export function resolveSessionModelSelector(
 ): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
 	const parsed = parseSessionModelSelector(modelRegistry, selector);
 	if (!parsed) return undefined;
-	const model = modelRegistry.find(parsed.provider, parsed.id);
+	const model =
+		modelRegistry.find(parsed.provider, parsed.id) ??
+		resolveSpawnModelIdentity(`${parsed.provider}/${parsed.id}`, modelRegistry);
 	if (!model || !modelRegistry.hasConfiguredAuth(model)) return undefined;
 	return { model, thinkingLevel: parsed.thinkingLevel };
 }
@@ -1898,9 +1903,10 @@ export interface ModelOverrideAuthResolution {
  * primary resolution unchanged so the existing error path still surfaces
  * a meaningful failure downstream. `primaryAuthFailed` reports whether the
  * primary's key was checked and did not work, whether or not a parent model
- * was given or could replace it; it stays false when an authenticated later
- * entry of the override list replaces the primary, since that list is the
- * caller's own choice.
+ * or a later entry of the override list could replace it. The resolution then
+ * names the authenticated later entry, but a spawn leaves the choice to the
+ * child's startup, whose model router cools the failed primary and returns to
+ * it once its key is back (`model-router.ts`).
  *
  * `allowParentFallback: false` (a subagent held to its named models) never
  * substitutes the parent's model: when no entry of the list has working
@@ -1940,7 +1946,7 @@ export async function resolveModelOverrideWithAuthFallback(
 		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
 		const candidateKey = await probeModelApiKey(modelRegistry, candidate.model, sessionId);
 		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
-			return { ...candidate, authFallbackUsed: false, primaryAuthFailed: false };
+			return { ...candidate, authFallbackUsed: false, primaryAuthFailed: true };
 		}
 		const selector = formatModelStringWithRouting(candidate.model);
 		if (!unauthenticatedModels.includes(selector)) unauthenticatedModels.push(selector);

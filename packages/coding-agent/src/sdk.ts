@@ -250,11 +250,13 @@ import {
 	ProviderImageClamp,
 	sessionImageDropRecord,
 } from "./session/provider-image-budget";
+import { ModelRouter } from "./session/model-router";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
 	formatRetryFallbackSelector,
 	installRetryFallbackRole,
+	parseRetryFallbackSelector,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 	resolveUnavailableModelReplacement,
@@ -1649,11 +1651,6 @@ const TOOL_DEFINITION_MARKER = Symbol("__isToolDefinition");
 const MAX_MCP_INSTRUCTIONS_LENGTH = 4000;
 /** Built-ins `createTools` force-includes into explicit tool lists; the active set mirrors them. */
 const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context"];
-/**
- * The cooldown of a model startup passes over for a missing credential: the one a runtime switch off
- * such a model gives it (a failure that states no time, in turn recovery).
- */
-const MISSING_CREDENTIAL_COOLDOWN_MS = 5 * 60 * 1000;
 
 let sshCleanupRegistered = false;
 
@@ -2440,9 +2437,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let startupModelFallback: { model: string; reason: string } | undefined;
 	let initialRetryFallback: InitialRetryFallbackState | undefined;
 	let modelPatternRetryFallbackRole: string | undefined;
-	// The first model of an explicit list that startup passed over: the session's own model, saved as
-	// its default in a new transcript.
-	let startupReturnModel: Model | undefined;
 	// Identify session model strings to restore in fallback order. We do an
 	// initial pass here so model-dependent setup (thinking-level resolution,
 	// host preconnect) can use the restored model; extension-registered
@@ -3566,19 +3560,32 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: allEnabledModels;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
 			// Each model of the list startup passed over (its usage spent, or no working credential), in
-			// list order, and when its cooldown ends: the soonest reset its accounts report, or the cooldown
-			// a runtime switch off a model with no credential gives it.
+			// list order, with when its cooldown ends: the soonest reset its accounts report, or for a
+			// model with no credential the cooldown a runtime switch off one gives it (`untilMs` unset).
 			const skippedPrimaries: Array<
 				Pick<ParsedModelResult, "thinkingLevel" | "explicitThinkingLevel"> & {
 					model: Model;
 					cause: "usage" | "credential";
-					cooldownEndMs: number;
+					untilMs?: number;
 				}
 			> = [];
-			// As after every fallback, each model passed over takes its cooldown.
+			// The model router chooses with the cooldowns of every session in the process (and the
+			// cyber_policy hold of the session tree a subagent is spawned into), and records each model
+			// startup passes over as it records every fallback's failed model: its cooldown, never shorter
+			// than one the model already has.
+			const startupRouter = new ModelRouter({
+				registry: modelRegistry,
+				settings,
+				closure: () => options.cyberPolicyClosure,
+				sessionId: () => providerSessionId,
+			});
 			const coolSkippedPrimaries = (): void => {
 				for (const skipped of skippedPrimaries) {
-					modelRegistry.suppressSelector(formatModelStringWithRouting(skipped.model), skipped.cooldownEndMs);
+					startupRouter.recordFailure(skipped.model, {
+						cause: skipped.cause,
+						untilMs: skipped.untilMs,
+						errorMessage: skipped.cause === "credential" ? "no working credential" : undefined,
+					});
 				}
 			};
 			// A task spawn opts in (`modelPatternChainFallback`): when the model it
@@ -3619,7 +3626,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					async (candidate, selector) => {
 						if (
 							disabledProviders.has(candidate.provider) ||
-							modelRegistry.isSelectorSuppressed(selector.raw) ||
+							startupRouter.isCooling(candidate, selector.raw) ||
 							!hasModelAuth(candidate) ||
 							(options.thinkingLevelCeiling !== undefined &&
 								!modelSupportsEffortCeiling(candidate, options.thinkingLevelCeiling))
@@ -3677,6 +3684,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
+				// A model whose provider has no configured key is not in the authenticated catalog: an explicit
+				// list still names it as the session's own, so it is passed over for its credential (cooled and
+				// returned to), not lost.
+				if (!primary.model && !retryFallback && resolutionModels !== allEnabledModels) {
+					const unauthenticated = parseModelPattern(pattern, allEnabledModels, matchPreferences);
+					if (unauthenticated.model && !hasModelAuth(unauthenticated.model)) {
+						skippedPrimaries.push({
+							model: unauthenticated.model,
+							thinkingLevel: unauthenticated.thinkingLevel,
+							explicitThinkingLevel: unauthenticated.explicitThinkingLevel,
+							cause: "credential",
+						});
+					}
+					continue;
+				}
 				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
 				let hasUsageFallbackCandidate = false;
 				for (
@@ -3728,7 +3750,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								thinkingLevel: primary.thinkingLevel,
 								explicitThinkingLevel: primary.explicitThinkingLevel,
 								cause: "usage",
-								cooldownEndMs: usageFallbackCooldownEnd(usageHealth),
+								untilMs: usageFallbackCooldownEnd(usageHealth),
 							});
 							usageFallbackReason ??= {
 								from: formatModelSelectorValue(
@@ -3755,7 +3777,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								thinkingLevel: primary.thinkingLevel,
 								explicitThinkingLevel: primary.explicitThinkingLevel,
 								cause: "usage",
-								cooldownEndMs: usageFallbackCooldownEnd(usageHealth),
+								untilMs: usageFallbackCooldownEnd(usageHealth),
 							});
 							usageFallbackReason ??= {
 								from: formatModelSelectorValue(
@@ -3797,7 +3819,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							thinkingLevel: primary.thinkingLevel,
 							explicitThinkingLevel: primary.explicitThinkingLevel,
 							cause: "credential",
-							cooldownEndMs: Date.now() + MISSING_CREDENTIAL_COOLDOWN_MS,
 						} as const;
 						if (replacement) {
 							selectedModel = replacement.model;
@@ -3809,6 +3830,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						} else if (heldToNamedModels) {
 							const named = formatModelStringWithRouting(primary.model);
 							if (!unauthenticatedNamedModels.includes(named)) unauthenticatedNamedModels.push(named);
+							skippedPrimaries.push(skippedForCredential);
+							continue;
+						} else if (patternIndex < expandedModelPatterns.length - 1) {
+							// The list is the caller's own order: a later entry stands in before the parent's model,
+							// and the model passed over is cooled and returned to, as after every fallback.
 							skippedPrimaries.push(skippedForCredential);
 							continue;
 						} else if (options.modelPatternAuthFallback) {
@@ -3824,6 +3850,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 									selectedThinkingLevel = fallback.thinkingLevel;
 									selectedExplicitThinkingLevel = fallback.explicitThinkingLevel;
 									authFallbackUsed = true;
+									// The parent's model stands in; the requested one stays the session's own.
+									skippedPrimaries.push(skippedForCredential);
 									if (chainFallback) {
 										startupReplacement = {
 											from: pattern,
@@ -3900,9 +3928,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 									"default",
 							}
 						: undefined;
-				// The session's own model is the first model of an explicit list: the transcript saves it
-				// as the default, so a resume without the list starts there, not on the fallback.
-				if (returnTo && !startupReplacement?.role) startupReturnModel = returnTo.model;
 				// Every model passed over, in list order, as a runtime fallback records its primary: the
 				// resolved model, since the requested spelling (a role value without its provider, or a
 				// fuzzy one) does not parse as a retry fallback selector.
@@ -3942,7 +3967,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// chain's primary also under the spelling its return names.
 				coolSkippedPrimaries();
 				if (retryFallback && firstSkipped) {
-					modelRegistry.suppressSelector(retryFallback.originalSelector, firstSkipped.cooldownEndMs);
+					startupRouter.recordFailure(retryFallback.originalSelector, {
+						cause: firstSkipped.cause,
+						untilMs: firstSkipped.untilMs,
+					});
 				}
 				if (selectedExplicitThinkingLevel) {
 					if (chainFallback) deferredSelectionThinkingLevel = selectedThinkingLevel;
@@ -5710,11 +5738,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		} else {
 			// Save initial model, thinking level, and service tier for new sessions so they can be restored on resume.
-			if (model && startupReturnModel) {
-				// The first model of an explicit list that startup passed over is the session's own:
-				// saved as its default, so a resume without the list starts there. The model it starts on
-				// is a fallback hop, recorded as a runtime fallback records one.
-				recordInitialModelChange(`${startupReturnModel.provider}/${startupReturnModel.id}`);
+			// A model startup chose in place of the session's own (a fallback's primary: the first model of an
+			// explicit list it passed over, or the model a configured chain replaced) is a fallback hop,
+			// recorded as a runtime fallback records one. The session's own model is saved as its default,
+			// with its `@upstream` route, so a resume starts there, never on the fallback.
+			const ownSelector =
+				initialRetryFallback && parseRetryFallbackSelector(initialRetryFallback.originalSelector, modelRegistry);
+			const ownModel =
+				ownSelector &&
+				(resolveModelOverride([ownSelector.raw], modelRegistry, settings).model ??
+					modelRegistry.find(ownSelector.provider, ownSelector.id));
+			if (model && ownModel && formatModelStringWithRouting(ownModel) !== formatModelStringWithRouting(model)) {
+				recordInitialModelChange(formatModelStringWithRouting(ownModel));
 				sessionManager.appendModelChange(formatModelStringWithRouting(model), EPHEMERAL_MODEL_CHANGE_ROLE, true);
 			} else if (model) {
 				// A model startup chose in place of the requested one is a fallback,

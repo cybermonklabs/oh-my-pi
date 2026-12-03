@@ -3986,13 +3986,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recovery.resolveRetryFallbackRole(selector, model, roleHint),
 			retryFallbackChainKeys: (selector, model, options) =>
 				this.#recovery.retryFallbackChainKeys(selector, model, options),
-			findRetryFallbackCandidates: (role, selector, model) =>
-				this.#recovery.findRetryFallbackCandidates(role, selector, model),
-			isRetryFallbackEntrySuppressed: (selector, model) =>
-				this.#recovery.isRetryFallbackEntrySuppressed(selector, model),
-			noteRetryFallbackCooldown: (selector, retryAfterMs, errorMessage) =>
-				this.#recovery.noteRetryFallbackCooldown(selector, retryAfterMs, errorMessage),
-			recordCyberPolicyRefusal: failure => this.#recovery.recordCyberPolicyRefusal(failure),
+			findRetryFallbackCandidates: (role, selector, model, options) =>
+				this.#recovery.findRetryFallbackCandidates(role, selector, model, options),
+			modelRouter: () => this.#recovery.router,
 			cyberPolicyClosure: () => this.#cyberPolicyClosure,
 			createCodexCompactionContext: createMaintenanceCodexCompactionContext,
 			sessionId: () => this.sessionId,
@@ -4025,6 +4021,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
+			modelRouter: () => this.#recovery.router,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
 			providerSessionState: this.#providerSessionState,
@@ -4892,7 +4889,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#modelHolds(): ExtensionModelHolds {
 		return {
 			heldByCyberPolicy: model => this.#cyberPolicyClosure.isClosed(model),
-			cooldownUntil: model => this.#recovery.cooldownUntil(model),
+			cooldownUntil: model => this.#recovery.router.cooldownUntil(model),
 			recordFallback: (from, options) => this.#recovery.recordFallback(from, options),
 		};
 	}
@@ -6570,9 +6567,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// replayed. Visible/side-effecting output then remains terminal while its
 			// credential is still blocked or rotated exactly once.
 			await this.#recovery.recordUsageLimitOutcome(msg);
-			// A cyber-policy refusal closes every OpenAI route to the session tree until a person's next
-			// prompt, before any recovery below can pick one.
-			this.#recovery.recordCyberPolicyRefusal(msg);
+			// A cyber-policy refusal holds every OpenAI route for the session tree for its cooldown
+			// (`retry.cyberPolicyCooldownMs`), before any recovery below can pick one.
+			this.#recovery.router.recordCyberPolicyRefusal(msg);
 
 			let compactionResult = COMPACTION_CHECK_NONE;
 			let checkedCompaction = false;
@@ -13085,22 +13082,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let runStartedMeanwhile = false;
 		try {
 			// A turn an extension starts begins where a prompt's does: on the primary once its cooldown has
-			// ended, else on a model of its chain that is not cooling.
-			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
-			// An abort of that step (its wait for a cooldown) or of the usage preflight, or a usage denial,
-			// starts no turn: the message stays in the transcript without one, as when its preparation fails.
-			// A fail-closed reserve policy denies by throwing, as it refuses a prompt; its message is kept the
+			// ended, else on a model of its chain that is not cooling. An abort of that step (its wait for a
+			// cooldown) or of the usage preflight, a cooldown past retry.maxDelayMs, or a usage denial starts no
+			// turn: the message stays in the transcript without one, as when its preparation fails. A
+			// fail-closed reserve policy denies by throwing, as it refuses a prompt; its message is kept the
 			// same way, and the sender learns that no turn ran.
 			let allowed = false;
-			if (!setupAbort.signal.aborted) {
-				try {
-					allowed = await this.#runUsageAwarePreflightForNextModelCall();
-				} catch (error) {
-					logger.warn("Usage preflight refused a turn an extension requested; its message is kept without one", {
-						customType: message.customType,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				}
+			try {
+				await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
+				allowed = !setupAbort.signal.aborted && (await this.#runUsageAwarePreflightForNextModelCall());
+			} catch (error) {
+				logger.warn("A turn an extension requested did not start; its message is kept without one", {
+					customType: message.customType,
+					error: error instanceof Error ? error.message : String(error),
+				});
 			}
 			if (!allowed) {
 				if (!options?.callerKeepsMessage && !(await this.#sessionGenerationChanged(sessionGeneration))) {

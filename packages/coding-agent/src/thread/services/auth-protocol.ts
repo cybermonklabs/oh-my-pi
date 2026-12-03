@@ -365,6 +365,10 @@ export type ModelRegistryProtocol = {
 	/** Sync: subscribe `listener` to main's change batches (until the worker exits) and return the mirror's inputs. */
 	mirror: RpcMethod<[listener: (batch: WireMirrorBatch) => void], ModelRegistryMirrorWire>;
 	invalidateCommandConfigs: RpcMethod<[provider?: string], void>;
+	/** A worker's cooldown write: main keeps the one record and sends it to every mirror. */
+	suppressSelector: RpcMethod<[selector: string, untilMs: number, cause?: string], void>;
+	clearSuppressedSelector: RpcMethod<[selector: string], void>;
+	clearSuppressedSelectors: RpcMethod<[], void>;
 	commandKeyRetryAfterMs: RpcMethod<[provider: string], number | undefined>;
 	refresh: RpcMethod<[strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions], void>;
 	refreshProvider: RpcMethod<
