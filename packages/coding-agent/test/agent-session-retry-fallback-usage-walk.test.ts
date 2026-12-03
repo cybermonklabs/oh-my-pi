@@ -491,8 +491,8 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(requestedModels).toEqual([formatModelString(PRIMARY)]);
 			expect(run.fallbacks).toEqual([]);
 			expect(modelOf(run.session)).toBe(formatModelString(PRIMARY));
-			expect(retryEnds).toHaveLength(1);
-			expect(retryEnds[0]?.success).toBe(false);
+			// No retry saga starts: the route choice after the failure finds no admissible route.
+			expect(retryEnds).toEqual([]);
 		});
 
 		it("switches to a fallback whose usage is unknown after a spent fallback", async () => {

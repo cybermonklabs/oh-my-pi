@@ -453,18 +453,14 @@ describe("a retryable failure after either revive", () => {
 		for (const id of ["RetryWarm", "RetryCold"]) {
 			await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: ROLE_ALIAS }));
 		}
-		warmModels = await wakeModelsAfterRefusal(env, await env.revive("RetryWarm"), "RetryWarm");
-		// The warm wake's failure cooled the spawn's model for the whole process and wrote that cooldown to the
-		// transcript, which a cold revive reads back (a cooldown survives a restart). The cold revive starts from
-		// the state the warm one did: an hour later, once that cooldown has ended.
+		const warm = await env.revive("RetryWarm");
+		warmModels = await wakeModelsAfterRefusal(env, warm, "RetryWarm");
+		// The warm wake's failure cools the spawn's model for the whole process. The turn goes on after its first
+		// request, and its failure is recorded then: once it settles, the cooldown is cleared, so the cold revive
+		// starts from the state the warm one did.
+		await warm.session.waitForIdle();
 		env.modelRegistry.clearSuppressedSelectors();
-		const realNow = Date.now.bind(Date);
-		const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 60 * 60 * 1000);
-		try {
-			coldModels = await wakeModelsAfterRefusal(env, await reviveCold(env, "RetryCold"), "RetryCold");
-		} finally {
-			clock.mockRestore();
-		}
+		coldModels = await wakeModelsAfterRefusal(env, await reviveCold(env, "RetryCold"), "RetryCold");
 	}, 60_000);
 
 	afterAll(async () => {
