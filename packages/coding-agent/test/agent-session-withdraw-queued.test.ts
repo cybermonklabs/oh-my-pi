@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
-import { Agent, type AgentMessage, ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
-import { Effort } from "@oh-my-pi/pi-ai";
+import {
+	Agent,
+	type AgentMessage,
+	ASIDE_MESSAGE_COMMIT,
+	ASIDE_MESSAGE_DISCARD,
+	ThinkingLevel,
+} from "@oh-my-pi/pi-agent-core";
+import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
@@ -25,11 +31,17 @@ import {
 import { readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { PrewalkCoordinator } from "@oh-my-pi/pi-coding-agent/session/prewalk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
 import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as fileMentions from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
-import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
+import {
+	AUTO_THINKING,
+	type ConfiguredThinkingLevel,
+	resolveConfiguredThinkingLevel,
+	toReasoningEffort,
+} from "@oh-my-pi/pi-tui/thinking";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	assertDelivery,
@@ -68,6 +80,32 @@ function agentNotices(manager: SessionManager) {
 	return manager
 		.getBranch()
 		.filter(entry => entry.type === "custom_message" && entry.customType === sessionAgentNotice);
+}
+
+function effortEntries(manager: SessionManager) {
+	return manager.getEntries().filter(entry => entry.type === "thinking_level_change");
+}
+
+function classifyWithUsage(model: Model, effort: Effort) {
+	return spyOn(autoThinkingClassifier, "classifyDifficulty").mockImplementation(async (_input, options) => {
+		options.onUsage?.({
+			purpose: "auto-thinking",
+			role: "smol",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			stopReason: "stop",
+			usage: {
+				input: 3,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 4,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		});
+		return effort;
+	});
 }
 
 function withdraw(session: AgentSession, tags: readonly string[], options?: { forInterrupt?: boolean }) {
@@ -113,6 +151,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 		responses: MockHandler[],
 		onInput?: (text: string) => Promise<void>,
 		persisted = false,
+		options?: { modelId?: string; inheritedCacheKey?: string; thinkingLevel?: ConfiguredThinkingLevel },
 	): Promise<Harness> {
 		const temp = (directory = TempDir.createSync("@pi-withdraw-queue-"));
 		const storage = (auth = await AuthStorage.create(":memory:"));
@@ -124,9 +163,14 @@ describe("AgentSession tagged queue withdrawal", () => {
 		const mock = createMockModel({ responses, handler: { content: ["done"] } });
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+			initialState: {
+				model: getBundledModel("anthropic", options?.modelId ?? "claude-sonnet-4-5")!,
+				systemPrompt: ["Test"],
+				tools: [],
+			},
 			convertToLlm,
 			streamFn: mock.stream,
+			promptCacheKey: options?.inheritedCacheKey,
 		});
 		let extensionRunner: ExtensionRunner | undefined;
 		if (onInput) {
@@ -151,6 +195,8 @@ describe("AgentSession tagged queue withdrawal", () => {
 			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "todo.enabled": false }),
 			modelRegistry,
 			extensionRunner,
+			thinkingLevel: options?.thinkingLevel,
+			providerPromptCacheKeySource: options?.inheritedCacheKey ? "fork" : undefined,
 		});
 		agent.setSteeringMode("all");
 		agent.setFollowUpMode("all");
@@ -642,6 +688,381 @@ describe("AgentSession tagged queue withdrawal", () => {
 			release.resolve();
 			await sending.catch(() => {});
 			classify.mockRestore();
+		}
+	});
+
+	it("keeps a withdrawn direct classification out of the competing provider request", async () => {
+		const { session, manager, mock } = await createSession([], undefined, true);
+		session.setThinkingLevel(AUTO_THINKING);
+		const originalEffort = session.thinkingLevel;
+		const baseline = effortEntries(manager);
+		const effortEvents: (ThinkingLevel | undefined)[] = [];
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "thinking_level_changed") effortEvents.push(event.thinkingLevel);
+		});
+		const classify = classifyWithUsage(session.model!, Effort.Low);
+		const maintenanceEntered = Promise.withResolvers<void>();
+		const releaseMaintenance = Promise.withResolvers<void>();
+		const maintain = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+		const maintenance = spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+			async function (this: SessionMaintenance, messages) {
+				maintenanceEntered.resolve();
+				await releaseMaintenance.promise;
+				return maintain.call(this, messages);
+			},
+		);
+		const competingText = "independent request";
+		const beforeProvider = Promise.withResolvers<void>();
+		const releaseProvider = Promise.withResolvers<void>();
+		const removeGate = session.agent.addBeforeModelCall(async context => {
+			if (context.messages.some(message => contentText(message) === competingText)) {
+				beforeProvider.resolve();
+				await releaseProvider.promise;
+			}
+		});
+		const busy = Promise.withResolvers<void>();
+		const waitForIdle = session.agent.waitForIdle.bind(session.agent);
+		let competing: Promise<void> | undefined;
+		const wait = spyOn(session.agent, "waitForIdle").mockImplementation(() => {
+			if (competing) busy.resolve();
+			return waitForIdle();
+		});
+		const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
+		try {
+			await withTimeout(maintenanceEntered.promise, 2_000, "the classified prompt did not reach maintenance");
+			expect(manager.getEntries()).toContainEqual(
+				expect.objectContaining({
+					type: "model_usage",
+					purpose: "auto-thinking",
+					usage: expect.objectContaining({ totalTokens: 4 }),
+				}),
+			);
+			competing = session.agent.prompt(competingText);
+			await withTimeout(beforeProvider.promise, 2_000, "the competing turn did not reach the model gate");
+			releaseMaintenance.resolve();
+			await withTimeout(busy.promise, 2_000, "the tagged prompt did not reach the busy wait");
+			expect(withdraw(session, [TAG]).withdrawn).toEqual([
+				expect.objectContaining({ tag: TAG, state: "admitting" }),
+			]);
+			releaseProvider.resolve();
+			await competing;
+			expect(await sending).toEqual({ handled: "withdrawn" });
+			expect(mock.calls.map(call => call.options?.reasoning)).toEqual([toReasoningEffort(originalEffort)]);
+			expect(mock.calls[0]?.context.messages.map(contentText)).toContain(competingText);
+			expect(persistedTranscript(manager)).toContainEqual({ text: competingText, tag: undefined });
+			expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+			expect(session.thinkingLevel).toBe(originalEffort);
+			expect(session.autoResolvedThinkingLevel()).toBeUndefined();
+			expect(effortEvents).toEqual([]);
+			expect(effortEntries(manager)).toEqual(baseline);
+		} finally {
+			releaseMaintenance.resolve();
+			releaseProvider.resolve();
+			removeGate();
+			wait.mockRestore();
+			maintenance.mockRestore();
+			classify.mockRestore();
+			unsubscribe();
+			await competing;
+			await sending;
+		}
+	});
+
+	it.each([
+		{ name: "applies a delivered tagged classification to the request exactly once", selectOff: false },
+		{ name: "uses a later explicit off selection while tagged credentials are pending", selectOff: true },
+	])("$name", async ({ selectOff }) => {
+		const { session, manager, mock } = await createSession([], undefined, true);
+		session.setThinkingLevel(AUTO_THINKING);
+		const originalEffort = session.thinkingLevel;
+		const baseline = effortEntries(manager);
+		const effortEvents: (ThinkingLevel | undefined)[] = [];
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "thinking_level_changed") effortEvents.push(event.thinkingLevel);
+		});
+		const classify = spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
+		const resolving = Promise.withResolvers<void>();
+		const credential = Promise.withResolvers<string>();
+		session.agent.getApiKey = () => () => {
+			resolving.resolve();
+			return credential.promise;
+		};
+		const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
+		try {
+			await withTimeout(resolving.promise, 2_000, "the tagged prompt did not reach credential resolution");
+			expect(session.thinkingLevel).toBe(originalEffort);
+			expect(effortEntries(manager)).toEqual(baseline);
+			expect(effortEvents).toEqual([]);
+			if (selectOff) session.setThinkingLevel(ThinkingLevel.Off);
+			credential.resolve("test-key");
+			expect(await sending).toEqual({ handled: "prompt" });
+			const expected = selectOff ? ThinkingLevel.Off : Effort.Low;
+			expect(mock.calls.map(call => [call.options?.reasoning, call.options?.disableReasoning])).toEqual([
+				[selectOff ? undefined : Effort.Low, selectOff],
+			]);
+			expect(mock.calls[0]?.context.messages.map(contentText)).toContain(TARGET);
+			expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual([
+				{ text: TARGET, tag: TAG },
+			]);
+			expect(session.thinkingLevel).toBe(expected);
+			expect(session.autoResolvedThinkingLevel()).toBe(selectOff ? undefined : Effort.Low);
+			expect(effortEvents).toEqual([expected]);
+			expect(
+				effortEntries(manager)
+					.slice(baseline.length)
+					.map(entry => entry.thinkingLevel),
+			).toEqual([expected]);
+		} finally {
+			credential.resolve("test-key");
+			classify.mockRestore();
+			unsubscribe();
+			await sending;
+		}
+	});
+
+	it("does not publish a tagged classification when the input is only recorded", async () => {
+		const { session, manager, mock } = await createSession([]);
+		session.setThinkingLevel(AUTO_THINKING);
+		const originalEffort = session.thinkingLevel;
+		const baseline = effortEntries(manager);
+		const classify = spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
+		const removeGate = session.agent.addBeforeModelCall(() => ({ stop: true }));
+		try {
+			await sendSessionUserInput(session, TARGET, { tag: TAG });
+			expect(persistedTranscript(manager)).toContainEqual({ text: TARGET, tag: TAG });
+			expect(mock.calls).toEqual([]);
+			expect(session.thinkingLevel).toBe(originalEffort);
+			expect(session.autoResolvedThinkingLevel()).toBeUndefined();
+			expect(effortEntries(manager)).toEqual(baseline);
+		} finally {
+			removeGate();
+			classify.mockRestore();
+		}
+	});
+
+	it("keeps the later untagged chillax when the opening request also holds a tagged classification", async () => {
+		const { session, manager, mock } = await createSession([], undefined, true, {
+			modelId: "claude-sonnet-5-5",
+			thinkingLevel: AUTO_THINKING,
+		});
+		const classify = spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.High);
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const maintenance = spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+			() => {
+				reached.resolve();
+				return release.promise;
+			},
+		);
+		const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
+		const steer = "chillax, then finish the earlier request";
+		try {
+			await withTimeout(reached.promise, 2_000, "the tagged input did not reach maintenance");
+			session.agent.steer({ role: "user", content: steer, timestamp: Date.now() });
+			release.resolve();
+			expect(await sending).toEqual({ handled: "prompt" });
+			expect(mock.calls.map(call => call.options?.reasoning)).toEqual([Effort.Low]);
+			expect(
+				mock.calls[0]?.context.messages.map(contentText).filter(text => text === TARGET || text === steer),
+			).toEqual([TARGET, steer]);
+			expect(persistedTranscript(manager)).toContainEqual({ text: TARGET, tag: TAG });
+			expect(persistedTranscript(manager)).toContainEqual({ text: steer, tag: undefined });
+			expect(effortEntries(manager).at(-1)?.thinkingLevel).toBe(Effort.Low);
+		} finally {
+			release.resolve();
+			maintenance.mockRestore();
+			classify.mockRestore();
+			await sending;
+		}
+	});
+
+	it("does not apply an old tagged classification after a pre-prompt model switch", async () => {
+		const { session, manager, mock } = await createSession([]);
+		session.setThinkingLevel(AUTO_THINKING);
+		const original = session.model!;
+		const promoted = getBundledModel("anthropic", "claude-opus-4-6")!;
+		const requestedModels: string[] = [];
+		const stream = session.agent.streamFn;
+		session.agent.streamFn = (model, context, options) => {
+			requestedModels.push(model.id);
+			return stream(model, context, options);
+		};
+		const classify = classifyWithUsage(original, Effort.Low);
+		const maintenance = spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+			() => session.setModelTemporary(promoted, undefined, { ephemeral: true }),
+		);
+		try {
+			await sendSessionUserInput(session, TARGET, { tag: TAG });
+			const expected = resolveConfiguredThinkingLevel(promoted, AUTO_THINKING);
+			expect(mock.calls.map(call => call.options?.reasoning)).toEqual([toReasoningEffort(expected)]);
+			expect(requestedModels).toEqual([promoted.id]);
+			expect(mock.calls[0]?.context.messages.map(contentText)).toContain(TARGET);
+			expect(persistedTranscript(manager)).toContainEqual({ text: TARGET, tag: TAG });
+			expect(session.model?.id).toBe(promoted.id);
+			expect(session.thinkingLevel).toBe(expected);
+			expect(session.autoResolvedThinkingLevel()).toBeUndefined();
+			expect(effortEntries(manager).map(entry => entry.thinkingLevel)).not.toContain(Effort.Low);
+			expect(
+				manager.getEntries().filter(entry => entry.type === "model_usage" && entry.purpose === "auto-thinking"),
+			).toEqual([expect.objectContaining({ model: original.id })]);
+		} finally {
+			maintenance.mockRestore();
+			classify.mockRestore();
+		}
+	});
+
+	it("keeps the effort for the captured model when the session selects a different model during credentials", async () => {
+		const { session, manager, mock } = await createSession([], undefined, true, { thinkingLevel: AUTO_THINKING });
+		const original = session.model!;
+		const initialEffort = toReasoningEffort(session.thinkingLevel);
+		const next = getBundledModel("anthropic", "claude-opus-4-6")!;
+		const classify = spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
+		const resolving = Promise.withResolvers<void>();
+		const credential = Promise.withResolvers<string>();
+		session.agent.getApiKey = () => () => {
+			resolving.resolve();
+			return credential.promise;
+		};
+		const models: string[] = [];
+		const stream = session.agent.streamFn;
+		session.agent.streamFn = (model, context, options) => {
+			models.push(model.id);
+			return stream(model, context, options);
+		};
+		const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
+		try {
+			await withTimeout(resolving.promise, 2_000, "the original draft did not reach credentials");
+			session.agent.setModel(next);
+			session.setThinkingLevel(ThinkingLevel.Off);
+			credential.resolve("test-key");
+			expect(await sending).toEqual({ handled: "prompt" });
+			await session.agent.prompt("independent next request");
+			expect(models).toEqual([original.id, next.id]);
+			expect(mock.calls.map(call => [call.options?.reasoning, call.options?.disableReasoning])).toEqual([
+				[initialEffort, false],
+				[undefined, true],
+			]);
+			expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual([
+				{ text: TARGET, tag: TAG },
+			]);
+			expect(session.thinkingLevel).toBe(ThinkingLevel.Off);
+		} finally {
+			credential.resolve("test-key");
+			classify.mockRestore();
+			await sending;
+		}
+	});
+
+	it.each([
+		{ kind: "typed", delivery: "withdrawn", skill: false, cancel: true, auto: false },
+		{ kind: "skill", delivery: "withdrawn", skill: true, cancel: true, auto: true },
+		{ kind: "typed", delivery: "delivered", skill: false, cancel: false, auto: false },
+		{ kind: "skill", delivery: "delivered", skill: true, cancel: false, auto: true },
+	])("keeps $kind chillax provisional through credential resolution ($delivery)", async ({ skill, cancel, auto }) => {
+		const firstRequest = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const inheritedKey = "inherited-effort-affinity";
+		const { session, manager, mock } = await createSession(
+			[
+				async () => {
+					firstRequest.resolve();
+					await releaseFirst.promise;
+					return { content: ["first response"] };
+				},
+			],
+			undefined,
+			true,
+			{
+				modelId: "claude-sonnet-5-5",
+				inheritedCacheKey: inheritedKey,
+				thinkingLevel: auto ? AUTO_THINKING : Effort.High,
+			},
+		);
+		const classify = classifyWithUsage(session.model!, Effort.High);
+		const originalEffort = session.thinkingLevel;
+		const baseline = effortEntries(manager);
+		const effortEvents: (ThinkingLevel | undefined)[] = [];
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "thinking_level_changed") effortEvents.push(event.thinkingLevel);
+		});
+		const resolving = Promise.withResolvers<AbortSignal | undefined>();
+		const credential = Promise.withResolvers<string>();
+		let hold = false;
+		session.agent.getApiKey =
+			() =>
+			({ signal }) => {
+				if (!hold) return "test-key";
+				resolving.resolve(signal);
+				return credential.promise;
+			};
+		const relaxText = `${TARGET}, chillax`;
+		const nextText = "check the next request";
+		const running = session.agent.prompt("first task");
+		try {
+			await withTimeout(firstRequest.promise, 2_000, "the first request did not reach the provider");
+			await queueInput(session, "steer", relaxText, TAG, skill);
+			await queueInput(session, "steer", OTHER, OTHER_TAG);
+			hold = true;
+			releaseFirst.resolve();
+			const signal = await withTimeout(resolving.promise, 2_000, "the queued inputs did not reach credentials");
+			expect(session.thinkingLevel).toBe(originalEffort);
+			expect(session.agent.promptCacheKey).toBe(inheritedKey);
+			expect(effortEntries(manager)).toEqual(baseline);
+			expect(effortEvents).toEqual([]);
+			hold = false;
+			if (cancel) {
+				const result = withdraw(session, [TAG], { forInterrupt: true });
+				const aborting = session.abort(interrupt);
+				credential.resolve("test-key");
+				await aborting;
+				await running;
+				expect(signal?.aborted).toBe(true);
+				expect(result.withdrawn).toEqual([expect.objectContaining({ tag: TAG, state: "dequeued" })]);
+				await session.waitForIdle();
+				await session.agent.prompt(nextText);
+			} else {
+				// This steer needs a later request in the same run.
+				await queueInput(session, "steer", nextText);
+				credential.resolve("test-key");
+				await running;
+			}
+			await session.waitForIdle();
+
+			const effort = cancel ? originalEffort : Effort.Low;
+			const key = cancel || auto ? inheritedKey : undefined;
+			const contains = (call: (typeof mock.calls)[number], text: string) =>
+				call.context.messages.some(message => contentText(message).includes(text));
+			const survivor = mock.calls.find(call => contains(call, OTHER));
+			const next = mock.calls.find(call => contains(call, nextText));
+			expect(survivor?.options).toMatchObject({ reasoning: effort, disableReasoning: false });
+			expect(next?.options).toMatchObject({ reasoning: effort, disableReasoning: false });
+			expect(survivor?.options?.promptCacheKey).toBe(key);
+			expect(next?.options?.promptCacheKey).toBe(key);
+			expect(mock.calls.some(call => contains(call, relaxText))).toBe(!cancel);
+			expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual(
+				cancel ? [] : [{ text: relaxText, tag: TAG }],
+			);
+			expect(persistedTranscript(manager).filter(message => message.tag === OTHER_TAG)).toEqual([
+				{ text: OTHER, tag: OTHER_TAG },
+			]);
+			expect(session.thinkingLevel).toBe(effort);
+			expect(session.agent.promptCacheKey).toBe(key);
+			expect(effortEvents).toEqual(cancel ? [] : [Effort.Low]);
+			expect(
+				effortEntries(manager)
+					.slice(baseline.length)
+					.map(entry => entry.thinkingLevel),
+			).toEqual(cancel ? [] : [Effort.Low]);
+			expect(
+				manager.getEntries().some(entry => entry.type === "model_usage" && entry.purpose === "auto-thinking"),
+			).toBe(false);
+		} finally {
+			releaseFirst.resolve();
+			credential.resolve("test-key");
+			classify.mockRestore();
+			unsubscribe();
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
 		}
 	});
 

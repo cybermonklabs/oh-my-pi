@@ -652,6 +652,7 @@ export class Agent {
 	prepareInputMessages?: AgentLoopConfig["prepareInputMessages"];
 	/** Synchronous boundary where the loop commits input events. */
 	onInputMessagesEmitted?: AgentLoopConfig["onInputMessagesEmitted"];
+	prepareInputThinking?: AgentLoopConfig["prepareInputThinking"];
 	/** Scope the usual directive selection for particular unrecorded inputs. */
 	withInputToolChoice?: (
 		inputs: readonly AgentMessage[],
@@ -2700,6 +2701,12 @@ export class Agent {
 			getMissingContextMessages: (context, recallOwner, promptOwner) =>
 				this.#missingContextMessageProvider?.(context, recallOwner, promptOwner) ?? [],
 			prepareInputMessages: this.prepareInputMessages,
+			prepareInputThinking: (inputs, model, replacements) => {
+				const prepare = this.prepareInputThinking;
+				if (!prepare || this.#abortController !== loopAbortController) return;
+				const withdrawn = this.#withdrawnMessages.get(loopAbortController);
+				return prepare(withdrawn ? inputs.filter(input => !withdrawn.has(input)) : inputs, model, replacements);
+			},
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
 					? async (context, signal) => {

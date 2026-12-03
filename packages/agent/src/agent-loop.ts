@@ -109,6 +109,7 @@ import type {
 	CommittableAsideMessage,
 	InputMessageReplacements,
 	PreparedInputContext,
+	PreparedInputThinking,
 	SoftToolRequirement,
 	SteeringInterruptSource,
 	SteeringQueueState,
@@ -1391,6 +1392,8 @@ async function runLoopBody(
 
 	const softRequirementState = config.softToolRequirementState ?? { escalations: 0 };
 	let preserveSoftRequirementState = false;
+	// Keep the run's usual cache key until a tagged request accepts its own.
+	let promptCacheKey = config.promptCacheKey;
 
 	let pendingMessages: AgentMessage[] = [];
 	// Steering the provider took from the queue during the last response:
@@ -1919,6 +1922,7 @@ async function runLoopBody(
 						hostToolChoice,
 						softRequirementState.forcedToolChoice,
 						preparedProviderCall,
+						promptCacheKey,
 						() => {
 							if (staged || config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
 							if (staged) {
@@ -1940,9 +1944,20 @@ async function runLoopBody(
 								const tools = preparedProviderCall.context.tools;
 								if (tools) config.sentToolDefinitions?.record(tools);
 							}
+							// Read the original owners before input emission consumes their staged effects.
+							const thinking = config.prepareInputThinking?.(
+								turnMessages,
+								preparedProviderCall.model,
+								replacements ?? undefined,
+							);
 							openTurn();
 							emitTurnInputs();
 							inputsEmitted = true;
+							if (thinking) {
+								promptCacheKey = thinking.promptCacheKey;
+								thinking.commit?.();
+							}
+							return thinking;
 						},
 						message => {
 							const finalToolCalls = message.content.filter(
@@ -2568,7 +2583,8 @@ async function streamAssistantResponse(
 	hostToolChoice?: ToolChoice,
 	forcedToolChoice?: ToolChoice,
 	prepared?: PreparedProviderCall,
-	onProviderStart?: () => void,
+	promptCacheKey?: string,
+	onProviderStart?: () => PreparedInputThinking | undefined,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
@@ -2756,14 +2772,17 @@ async function streamAssistantResponse(
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
 			if (agentPauseGate.paused) await waitForProcessPause(config, finalRequestSignal);
-			onProviderStart?.();
+			const thinking = onProviderStart?.();
+			const reasoning = thinking ? thinking.reasoning : effectiveReasoning;
+			if (thinking) chatSpan?.setAttribute(OmpGenAIAttr.RequestReasoningEffort, reasoning ?? "");
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey: telemetryApiKey,
 				metadata: resolvedMetadata,
 				toolChoice: effectiveToolChoice,
-				reasoning: effectiveReasoning,
-				disableReasoning: effectiveDisableReasoning,
+				reasoning,
+				disableReasoning: thinking ? thinking.disableReasoning : effectiveDisableReasoning,
+				promptCacheKey: thinking ? thinking.promptCacheKey : promptCacheKey,
 				temperature: effectiveTemperature,
 				serviceTier: effectiveServiceTier,
 				cwd: effectiveCwd,

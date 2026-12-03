@@ -45,6 +45,7 @@ import {
 	type InputMessageReplacements,
 	onToolExecutionEnd,
 	type PreparedInputContext,
+	type PreparedInputThinking,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
 	resolveTelemetry,
@@ -496,7 +497,13 @@ import {
 	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
-import { ModelControls, type ModelControlsHost, takesPerMessageEffort } from "./model-controls";
+import {
+	type InputThinkingCandidate,
+	type InputThinkingChange,
+	ModelControls,
+	type ModelControlsHost,
+	takesPerMessageEffort,
+} from "./model-controls";
 import {
 	isPrewalkPlanNudge,
 	PrewalkCoordinator,
@@ -1230,6 +1237,7 @@ type TaggedInputEffects = {
 	noteUserTurn?: boolean;
 	/** A later interrupt supersedes this input's permission to wake the session. */
 	resumeAtInterrupt?: number;
+	thinking?: InputThinkingCandidate;
 };
 
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
@@ -3783,6 +3791,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.agent.prepareInputMessages = this.#prepareInputMessages;
 		this.agent.onInputMessagesEmitted = this.#onInputMessagesEmitted;
+		this.agent.prepareInputThinking = this.#prepareInputThinking;
 		this.agent.withInputToolChoice = this.#withTaggedInputToolChoice;
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.getXdevToolEntries = config.getXdevToolEntries ?? (() => []);
@@ -8851,6 +8860,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.agent.onInputMessagesEmitted === this.#onInputMessagesEmitted) {
 			this.agent.onInputMessagesEmitted = undefined;
 		}
+		if (this.agent.prepareInputThinking === this.#prepareInputThinking) {
+			this.agent.prepareInputThinking = undefined;
+		}
 		if (this.agent.withInputToolChoice === this.#withTaggedInputToolChoice) {
 			this.agent.withInputToolChoice = undefined;
 		}
@@ -11772,26 +11784,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return undefined;
 		}
-		const text: string[] = [];
-		const images: ImageContent[] = [];
-		for (const message of userMessages) {
-			if (!("content" in message)) continue;
-			if (typeof message.content === "string") {
-				text.push(message.content);
-				continue;
-			}
-			const parts: string[] = [];
-			for (const part of message.content) {
-				if (part.type === "text") parts.push(part.text);
-				else if (part.type === "image") images.push(part);
-			}
-			text.push(parts.join(""));
-		}
-		const promptText = text.join("\n\n");
-		const preparationImages = images.length > 0 ? images : undefined;
 		const staging = userMessages.some(message => queuedInputTag(message) !== undefined)
 			? { owners: userMessages }
 			: undefined;
+		const taggedText = staging ? new Map<AgentMessage, string>() : undefined;
+		const text: string[] = [];
+		const nativeText: string[] = taggedText ? [] : text;
+		const images: ImageContent[] = [];
+		for (const message of userMessages) {
+			if (!("content" in message)) continue;
+			let prompt: string;
+			if (typeof message.content === "string") {
+				prompt = message.content;
+			} else {
+				const parts: string[] = [];
+				for (const part of message.content) {
+					if (part.type === "text") parts.push(part.text);
+					else if (part.type === "image") images.push(part);
+				}
+				prompt = parts.join("");
+			}
+			text.push(prompt);
+			if (taggedText) {
+				if (queuedInputTag(message) === undefined) nativeText.push(prompt);
+				else taggedText.set(message, prompt);
+			}
+		}
+		const promptText = text.join("\n\n");
+		const preparationImages = images.length > 0 ? images : undefined;
 		// Steering amends the running task; only a follow-up starts a new one worth routing.
 		const preparation =
 			queue === "followUp" && userMessages.some(message => this.#isAutoPrewalkTask(message))
@@ -11806,13 +11826,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						"prompt",
 						staging,
 					);
-		return this.#relaxOnDelivery(preparation, promptText);
+		return this.#relaxOnDelivery(preparation, taggedText ? nativeText.join("\n\n") : promptText, taggedText);
 	};
 
-	/** Apply `chillax` when the batch is delivered, so a steer relaxes the running turn from its next request. */
+	/** Untagged chillax applies on dequeue; for tagged input, only its own provider request can apply it. */
 	async #relaxOnDelivery(
 		pending: Promise<QueuedMessagePreparation>,
 		promptText: string,
+		taggedText?: ReadonlyMap<AgentMessage, string>,
 	): Promise<QueuedMessagePreparation> {
 		const preparation = await pending;
 		return {
@@ -11821,7 +11842,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const prepared = preparation.commit();
 				if (prepared === undefined) return undefined;
-				this.#models.applyChillax(promptText);
+				const relaxed = this.#models.applyChillax(promptText);
+				if (taggedText && !relaxed) {
+					for (const [message, text] of taggedText) {
+						const effects = this.#taggedInputEffects.get(message);
+						if (effects?.thinking) continue;
+						this.#models.applyChillax(text, thinking => {
+							if (effects) effects.thinking = thinking;
+							else this.#taggedInputEffects.set(message, { thinking });
+						});
+					}
+				}
 				return prepared;
 			},
 		};
@@ -12111,7 +12142,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		const admission = options?.inputAdmission;
 		if (admission?.withdrawn) return false;
-		const tagged = this.#taggedInputEffects.has(message);
+		const inputEffects = this.#taggedInputEffects.get(message);
+		const tagged = inputEffects !== undefined;
 		// Returns false when the prompt was dropped before reaching the agent —
 		// every pre-dispatch bail (generation bump from abort, disposal, usage
 		// preflight denial) exits silently, and prompt() uses the outcome to hand
@@ -12320,13 +12352,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// back to a concrete level inside the helper.
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
 			// `chillax` settles the turn's effort itself, so classification is skipped.
-			const relaxed = isUserTurn && this.#models.applyChillax(expandedText);
+			const stageThinking = inputEffects
+				? (thinking: InputThinkingCandidate) => {
+						inputEffects.thinking = thinking;
+					}
+				: undefined;
+			const relaxed = isUserTurn && this.#models.applyChillax(expandedText, stageThinking);
 			if (this.isAutoThinking && isUserTurn && !relaxed) {
 				await this.#models.applyAutoThinkingLevel(
 					expandedText,
 					generation,
 					options?.solutionSpace,
 					admission?.signal,
+					stageThinking,
 				);
 				if (admission?.withdrawn || this.#promptGeneration !== generation) {
 					return false;
@@ -14886,6 +14924,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		return replacements;
+	};
+
+	#prepareInputThinking = (
+		inputs: readonly AgentMessage[],
+		model: Model,
+		replacements?: InputMessageReplacements,
+	): PreparedInputThinking | undefined => {
+		if (!this.#unsubscribeAgent || !modelsAreEqual(this.model, model)) return undefined;
+		let hasCandidate = false;
+		let selected: InputThinkingChange | undefined;
+		for (let i = inputs.length - 1; i >= 0; i--) {
+			const input = inputs[i]!;
+			const candidate = this.#taggedInputEffects.get(input)?.thinking;
+			if (!candidate) continue;
+			const replacement = replacements?.get(input);
+			if (replacement && !replacement.includes(input)) continue;
+			hasCandidate = true;
+			selected = this.#models.prepareInputThinking(candidate, model);
+			if (selected) break;
+		}
+		if (!hasCandidate) return undefined;
+		const { thinkingLevel, disableReasoning } = this.agent.state;
+		const key = this.agent.promptCacheKey;
+		return {
+			reasoning: selected ? toReasoningEffort(selected.level) : thinkingLevel,
+			disableReasoning: selected ? shouldDisableReasoning(selected.level) : (disableReasoning ?? false),
+			promptCacheKey:
+				selected?.clearInheritedCache && key === this.#inheritedProviderPromptCacheKey ? undefined : key,
+			commit: selected?.commit,
+		};
 	};
 
 	#onInputMessagesEmitted = (messages: readonly AgentMessage[], replacements?: InputMessageReplacements): void => {
