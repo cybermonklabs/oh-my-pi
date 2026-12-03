@@ -162,7 +162,7 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142, f447384e)
 		const restricted = restrictedTo(glm, UPSTREAMS);
 		const glmRoute = routeOf(restricted);
 		// Discovery reports another context window for GLM's catalog row.
-		const land = holdDiscovery({ ...glm, contextWindow: Math.floor(glm.contextWindow / 2) });
+		const land = holdDiscovery({ ...glm, contextWindow: Math.floor((glm.contextWindow ?? 200_000) / 2) });
 		const startedAt = Date.now();
 		const { live, requests } = rows.session({
 			model: restricted,
