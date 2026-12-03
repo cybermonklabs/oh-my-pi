@@ -351,6 +351,58 @@ describe("AgentSession aside delivery", () => {
 		expect(userAsides).toHaveLength(1);
 	});
 
+	it("runs a prompt sent during an IRC wake turn as the next turn instead of failing busy", async () => {
+		const wakeStarted = Promise.withResolvers<void>();
+		const wakeReply = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			provider: "openai",
+			id: "gpt-test",
+			responses: [
+				async () => {
+					wakeStarted.resolve();
+					await wakeReply.promise;
+					return { content: ["wake reply"] };
+				},
+				{ content: ["prompt reply"] },
+			],
+			handler: { content: ["ok"] },
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
+		settings.setModelRole("default", `${mock.model.provider}/${mock.model.id}`);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings,
+			modelRegistry: new ModelRegistry(authStorage),
+			toolRegistry: new Map(),
+			agentId: "Main",
+		});
+
+		await session.deliverIrcMessage({
+			id: "wake-1",
+			from: "Peer",
+			to: "Main",
+			body: "PING_FROM_PEER",
+			ts: Date.now(),
+		});
+		await wakeStarted.promise;
+		expect(session.isStreaming).toBe(true);
+		// No streaming behavior: the caller asked for a turn of its own, which the agent-started run must not refuse.
+		const prompted = session.prompt("CLIENT_PROMPT");
+		wakeReply.resolve();
+		expect(await prompted).toBe(true);
+		expect(mock.calls).toHaveLength(2);
+		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("PING_FROM_PEER");
+		expect(JSON.stringify(mock.calls[0]!.context.messages)).not.toContain("CLIENT_PROMPT");
+		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("CLIENT_PROMPT");
+	});
+
 	it("a user aside stranded past run completion resumes as a wake turn carrying the user text", async () => {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const started = Promise.withResolvers<void>();
