@@ -10,6 +10,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -21,6 +22,7 @@ import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-comm
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { gatewaySessionOptions } from "./helpers/anthropic-gateway";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
 /**
@@ -80,8 +82,8 @@ describe("AgentSession auto-prewalk", () => {
 		[writeTool.name, writeTool as AgentTool],
 	]);
 
-	function toolCall(id: string, name: string): MockResponse {
-		return { content: [{ type: "toolCall", id, name, arguments: {} }], stopReason: "toolUse" };
+	function toolCall(id: string, name: string, args: Record<string, unknown> = {}): MockResponse {
+		return { content: [{ type: "toolCall", id, name, arguments: args }], stopReason: "toolUse" };
 	}
 
 	/** One task that plans, writes its todo list, then edits: the shape that crosses the handoff. */
@@ -164,13 +166,12 @@ describe("AgentSession auto-prewalk", () => {
 		startupArm?: boolean | Model;
 		target?: Model;
 		suppressAutoPrewalk?: boolean;
-		persist?: boolean;
 		/** `todo.eager`, which adds a first-turn reminder before the judge answers. */
 		todoEager?: "preferred" | "always";
 		beforeStream?: (context: Context, options?: SimpleStreamOptions) => Promise<void>;
 	}
 
-	function createFixture(responses: MockResponse[], options: FixtureOptions = {}) {
+	function prepareFixture(options: FixtureOptions) {
 		const primary = modelOrThrow("claude-sonnet-4-5");
 		const target = options.target ?? modelOrThrow("claude-sonnet-4-6");
 		authStorage = createInMemoryAuthStorage();
@@ -196,10 +197,14 @@ describe("AgentSession auto-prewalk", () => {
 			...(options.todoEager ? { "todo.eager": options.todoEager } : {}),
 		});
 		settings.setModelRole("smol", `${target.provider}/${target.id}:low`);
+		return { primary, target, settings, modelRegistry, authStorage };
+	}
+
+	function createFixture(responses: MockResponse[], options: FixtureOptions = {}) {
+		const { primary, target, settings, modelRegistry } = prepareFixture(options);
 		const mock = createMockModel({ responses });
 		const requested: string[] = [];
 		const efforts: Array<string | undefined> = [];
-		const cacheKeys: Array<string | undefined> = [];
 		const nudges: string[][] = [];
 		const customs: string[][] = [];
 		const contexts: string[] = [];
@@ -220,7 +225,6 @@ describe("AgentSession auto-prewalk", () => {
 			streamFn: async (model, context, streamOptions) => {
 				requested.push(model.id);
 				efforts.push(streamOptions?.reasoning);
-				cacheKeys.push(streamOptions?.promptCacheKey);
 				nudges.push(requestCustoms.filter(customType => customType.startsWith("prewalk-")));
 				customs.push(requestCustoms);
 				contexts.push(JSON.stringify(context.messages));
@@ -231,9 +235,7 @@ describe("AgentSession auto-prewalk", () => {
 		const startupTarget = options.startupArm === true ? target : options.startupArm || undefined;
 		const created = new AgentSession({
 			agent,
-			sessionManager: options.persist
-				? SessionManager.create(tempDir.path(), tempDir.join("sessions"))
-				: SessionManager.inMemory(tempDir.path()),
+			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings,
 			modelRegistry,
 			toolRegistry,
@@ -260,17 +262,60 @@ describe("AgentSession auto-prewalk", () => {
 			session: created,
 			settings,
 			modelRegistry,
-			authStorage,
 			primary,
 			target,
 			requested,
 			efforts,
-			cacheKeys,
 			nudges,
 			customs,
 			contexts,
 			notices,
 			ctx,
+		};
+	}
+
+	async function createSdkFixture(responses: MockResponse[]) {
+		const { primary, target, settings, modelRegistry, authStorage } = prepareFixture({ auto: "on" });
+		const mock = createMockModel({ responses });
+		const requested: string[] = [];
+		async function open(
+			sessionManager: SessionManager,
+			selection: Pick<CreateAgentSessionOptions, "model" | "thinkingLevel" | "prewalk">,
+		) {
+			const { session: created } = await createAgentSession({
+				...gatewaySessionOptions(tempDir),
+				sessionManager,
+				authStorage,
+				modelRegistry,
+				settings,
+				contextFiles: [],
+				skills: [],
+				toolNames: ["todo", "write"],
+				...selection,
+			});
+			session = created;
+			created.agent.streamFn = (model, context, options) => {
+				requested.push(model.id);
+				return mock.stream(model, context, options);
+			};
+			return created;
+		}
+		const active = await open(SessionManager.create(tempDir.path(), tempDir.join("sessions")), {
+			model: primary,
+			thinkingLevel: Effort.High,
+		});
+		return {
+			session: active,
+			primary,
+			target,
+			requested,
+			calls: mock.calls,
+			reopen: async () => {
+				const file = active.sessionFile;
+				if (!file) throw new Error("Expected a persisted session");
+				await active.dispose();
+				return open(await SessionManager.open(file), { prewalk: { target, thinkingLevel: Effort.Low } });
+			},
 		};
 	}
 
@@ -765,14 +810,17 @@ describe("AgentSession auto-prewalk", () => {
 			}
 		});
 
-		it.each([false, true])(
-			"P2: the next request uses the owned cache key after rollback (new selection: %s)",
-			async newer => {
+		it.each(["none", "before rollback", "during rollback"] as const)(
+			"P2: the next request uses the owned cache key (new selection: %s)",
+			async selection => {
 				stubJudge([PREWALK, PREWALK]);
-				const f = createFixture([...cycle(), done("existing run"), done("next request")], {
-					auto: "on",
-					persist: true,
-				});
+				const f = await createSdkFixture([
+					toolCall("todo", "todo", { op: "view" }),
+					toolCall("write", "write", { path: "prewalk.txt", content: "fixed" }),
+					done("handoff"),
+					done("existing run"),
+					done("next request"),
+				]);
 				await f.session.prompt(TASK);
 				expect(f.session.model?.id).toBe(f.target.id);
 				const inherited = f.session.sessionId;
@@ -783,6 +831,7 @@ describe("AgentSession auto-prewalk", () => {
 				const releaseFirst = Promise.withResolvers<void>();
 				const credentialReached = Promise.withResolvers<Model>();
 				const releaseCredential = Promise.withResolvers<string>();
+				const releaseMutation = Promise.withResolvers<void>();
 				const pending = "plan a separate fix for the stale lock";
 				let holdCredential = false;
 				const remove = f.session.agent.addBeforeModelCall(async context => {
@@ -800,6 +849,8 @@ describe("AgentSession auto-prewalk", () => {
 				};
 				const running = f.session.agent.prompt("independent work before cache rollback");
 				const tag = "bridge-msg-1";
+				let mutation: Promise<void> | undefined;
+				let selecting: Promise<void> | undefined;
 				try {
 					await withTimeout(firstReached.promise, 2_000, "the existing run did not reach its gate");
 					expect(await sendSessionUserInput(f.session, pending, { tag, deliverAs: "followUp" })).toEqual({
@@ -812,36 +863,85 @@ describe("AgentSession auto-prewalk", () => {
 						"follow-up did not reach credentials",
 					);
 					expect(preparingModel.id).toBe(f.primary.id);
-					expect(f.cacheKeys.at(-1)).toBe(inherited);
+					expect(f.session.baseSystemPrompt.join("\n")).toContain(f.primary.id);
+					expect(f.calls.at(-1)?.options?.promptCacheKey).toBe(inherited);
 					expect(f.session.agent.promptCacheKey).toBeUndefined();
 
+					const newer = selection !== "none";
 					const expectedModel = newer ? modelOrThrow("claude-opus-4-6") : f.target;
+					const expectedEffort = newer ? Effort.High : Effort.Low;
 					const expectedKey = newer ? "new-selection-cache-key" : inherited;
-					if (newer) {
+					if (selection === "before rollback") {
 						await f.session.setModelTemporary(expectedModel, Effort.High);
 						f.session.agent.promptCacheKey = expectedKey;
+					}
+					if (selection === "during rollback") {
+						// Hold model reconciliation on the restored model until another selection takes over.
+						const mutationReached = Promise.withResolvers<void>();
+						mutation = f.session.runToolRegistryMutation(async () => {
+							mutationReached.resolve();
+							await releaseMutation.promise;
+						});
+						await withTimeout(mutationReached.promise, 2_000, "the tool registry mutation did not start");
 					}
 					expect(f.session.withdrawQueued([tag], { forInterrupt: true })).toEqual({
 						withdrawn: [expect.objectContaining({ tag, state: "dequeued" })],
 						taken: [],
 					});
 					const aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+					if (selection === "during rollback") {
+						expect(f.session.model?.id).toBe(f.target.id);
+						const selectionReached = Promise.withResolvers<void>();
+						const unsubscribe = f.session.subscribe(event => {
+							if (event.type === "model_changed" && f.session.model?.id === expectedModel.id) {
+								selectionReached.resolve();
+							}
+						});
+						try {
+							selecting = f.session.setModelTemporary(expectedModel, expectedEffort);
+							await withTimeout(selectionReached.promise, 2_000, "the newer selection did not take over");
+						} finally {
+							unsubscribe();
+							releaseMutation.resolve();
+						}
+					}
 					releaseCredential.resolve("test-key");
 					await aborting;
 					await running;
 					await f.session.waitForIdle();
+					if (selecting) {
+						await selecting;
+						expect(f.session.agent.promptCacheKey).toBeUndefined();
+						f.session.agent.promptCacheKey = expectedKey;
+					}
 					expect(f.requested.at(-1)).toBe(f.target.id);
 					remove();
 					await f.session.agent.prompt("an unrelated request after rollback");
 					expect(f.requested.at(-1)).toBe(expectedModel.id);
-					expect(f.efforts.at(-1)).toBe(newer ? Effort.High : Effort.Low);
-					expect(f.cacheKeys.at(-1)).toBe(expectedKey);
-					expect(f.contexts.at(-1)).not.toContain(pending);
+					const next = f.calls.at(-1);
+					expect(next?.options).toMatchObject({ reasoning: expectedEffort, promptCacheKey: expectedKey });
+					expect(next?.context.systemPrompt?.join("\n")).toContain(expectedModel.id);
+					expect(JSON.stringify(next?.context.messages)).not.toContain(pending);
+
+					if (!newer) {
+						const reopened = await f.reopen();
+						expect(reopened.model?.id).toBe(f.target.id);
+						expect(reopened.configuredThinkingLevel()).toBe(Effort.Low);
+						expect(reopened.sessionManager.getSessionLocalModelChange()).toMatchObject({
+							model: `${f.target.provider}/${f.target.id}`,
+							role: PREWALK_MODEL_CHANGE_ROLE,
+						});
+						// Startup proposes the same arm, but replay sees that its handoff is already spent.
+						expect(reopened.getPrewalkState()).toBeUndefined();
+					}
 				} finally {
 					releaseFirst.resolve();
 					releaseCredential.resolve("test-key");
+					releaseMutation.resolve();
 					remove();
 					await running;
+					await mutation;
+					await selecting;
 				}
 			},
 		);

@@ -12079,9 +12079,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						const editMode = this.#tools.resolveActiveEditMode();
 						const effortChanged = this.thinkingLevel !== level || this.configuredThinkingLevel() !== configured;
 						const restoredRevision = this.#selectModelWithProviderSessionReset(previousModel, () => {
-							if (inheritedCacheKey !== undefined && this.agent.promptCacheKey === undefined) {
-								this.agent.promptCacheKey = this.#inheritedProviderPromptCacheKey = inheritedCacheKey;
-							}
 							// Restore effort before synchronous model_changed subscribers see the model.
 							this.#models.restoreThinkingSnapshot(level, auto, resolved);
 						});
@@ -12104,7 +12101,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						await ready;
 						if (!stillRestoring()) return;
 						await this.#reconcileModelDependentState(previousModel, stillRestoring);
-						if (stillRestoring()) await this.#tools.syncAfterModelChange(editMode, { isCurrent: stillRestoring });
+						if (!stillRestoring()) return;
+						await this.#tools.syncAfterModelChange(editMode, { isCurrent: stillRestoring });
+						// A change to the base prompt clears inherited affinity. Restore it only
+						// after the rebuild, and only if no newer selection or key took over.
+						if (
+							stillRestoring() &&
+							this.model === previousModel &&
+							inheritedCacheKey !== undefined &&
+							this.agent.promptCacheKey === undefined
+						) {
+							this.agent.promptCacheKey = this.#inheritedProviderPromptCacheKey = inheritedCacheKey;
+						}
 					})
 					.catch(error => {
 						logger.warn("Prewalk withdrawal could not refresh the restored model view", { error: String(error) });
