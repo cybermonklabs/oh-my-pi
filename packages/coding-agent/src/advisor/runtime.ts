@@ -70,16 +70,18 @@ export interface AdvisorRuntimeHost {
 	 * Called with the error of every failed advisor turn, before the retry sleep
 	 * or the dropped-after-3 path. Lets the host apply credential-level remedies
 	 * and configured model fallback that the advisor loop cannot perform itself.
-	 * Return `true` after switching models so the same clean batch is retried
-	 * immediately with a fresh failure budget. `failedMessages` contains the
-	 * failed prompt's appended turns before rollback. Errors thrown here are
-	 * logged and swallowed.
+	 * Return `true` after a wait the provider timed (the same clean batch is retried
+	 * with a fresh failure budget), or `"switched"` after the record site routed
+	 * the batch around the failed route: that still counts as one of the batch's
+	 * three failed requests, so a batch whose routes keep failing ends.
+	 * `failedMessages` contains the failed prompt's appended turns before
+	 * rollback. Errors thrown here are logged and swallowed.
 	 */
 	onTurnError?(
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean | undefined> | boolean | undefined;
+	): Promise<boolean | "switched" | undefined> | boolean | "switched" | undefined;
 	/** Called after a successful advisor turn so the host can finish fallback lifecycle reporting. */
 	onTurnSuccess?(): Promise<void> | void;
 	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
@@ -1537,11 +1539,11 @@ export class AdvisorRuntime {
 						try {
 							if (!this.#refusalModelsTried.has(refusalModel)) {
 								this.#refusalModelsTried.add(refusalModel);
-								refusalRecovered =
-									(await raceWithSignal(
-										Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-										iterationAbort.signal,
-									)) === true;
+								const answer = await raceWithSignal(
+									Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+									iterationAbort.signal,
+								);
+								refusalRecovered = answer === true || answer === "switched";
 							} else {
 								logger.debug("advisor refusal chain exhausted", { model: refusalModel });
 							}
@@ -1579,12 +1581,14 @@ export class AdvisorRuntime {
 						continue;
 					}
 					let recovered = false;
+					let switched = false;
 					try {
-						recovered =
-							(await raceWithSignal(
-								Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-								iterationAbort.signal,
-							)) === true;
+						const answer = await raceWithSignal(
+							Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+							iterationAbort.signal,
+						);
+						switched = answer === "switched";
+						recovered = answer === true || switched;
 					} catch (hookErr) {
 						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
 					}
@@ -1617,7 +1621,18 @@ export class AdvisorRuntime {
 					// Epoch guard after the async error hook.
 					if (this.#epoch !== epoch) continue;
 					if (recovered) {
-						this.#consecutiveFailures = 0;
+						// A request the record site routed around still failed: it counts toward the batch's three
+						// failed requests, so a batch whose routes keep failing ends. A wait the provider timed does not.
+						this.#consecutiveFailures = switched ? this.#consecutiveFailures + 1 : 0;
+						if (this.#consecutiveFailures >= 3) {
+							logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall");
+							this.#notifyFailureOnce(err);
+							this.#notifyTurnAbandoned();
+							this.#consecutiveFailures = 0;
+							this.#clearSeenContext();
+							this.#noteDroppedBacklog(err);
+							continue;
+						}
 						this.#failureNotified = false;
 						this.#pending.unshift({
 							text: batch(),

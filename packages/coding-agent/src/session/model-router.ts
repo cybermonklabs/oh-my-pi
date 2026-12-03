@@ -288,8 +288,12 @@ export class ModelRouter {
 				if (cooling(candidate)) continue;
 				return { kind: "model", candidate, apiKey: undefined, passedOver };
 			}
+			// A key read that rejects or throws (a pooled key lookup refused) passes the candidate over like no key.
 			const apiKey = await abortable(
-				probeModelApiKey(this.#registry, candidate.model, request.keySessionId ?? this.#sessionId(), { signal }),
+				(async () =>
+					probeModelApiKey(this.#registry, candidate.model, request.keySessionId ?? this.#sessionId(), {
+						signal,
+					}))(),
 				signal,
 			);
 			if (signal?.aborted) return ABORTED;
