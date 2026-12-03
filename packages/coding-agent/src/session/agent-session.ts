@@ -1938,7 +1938,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#admittedSubmissionCount = 0;
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
 	/** Prompt preparation that can open a run, separate from settlement of local command handlers. */
-	readonly #pendingRunSetups = new Set<symbol>();
+	readonly #pendingRunSetups = new Map<symbol, QueuedInputAdmission | undefined>();
 	// Wire-level agent_end emission deferred until #promptInFlightCount drops to 0.
 	// Internal extension hooks and post-emit work (auto-retry, auto-compaction, todo
 	// checks in #handleAgentEvent) still fire on the original schedule — only the
@@ -5042,7 +5042,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Whether a different submission can queue behind a running or preparing turn. */
 	get hasRunInProgress(): boolean {
-		return this.isStreaming || this.#pendingRunSetups.size > 0;
+		if (this.isStreaming) return true;
+		if (this.#pendingRunSetups.size === 0) return false;
+		// A withdrawn input can still be waiting for a loader to return.
+		for (const admission of this.#pendingRunSetups.values()) {
+			if (!admission?.withdrawn) return true;
+		}
+		return false;
 	}
 
 	/** The session tree's cost gate; a root session's is replaced on `/new` and on a switch to another saved session. */
@@ -11137,7 +11143,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const mayRunLocalCommand =
 			options?.expandPromptTemplates !== false && options?.runCommands !== false && text.startsWith("/");
 		if (!mayRunLocalCommand && !this.isStreaming && !options?.inputAdmission?.withdrawn) {
-			this.#pendingRunSetups.add(runSetup);
+			this.#pendingRunSetups.set(runSetup, options?.inputAdmission);
 		}
 		return this.#admitSubmission(() => this.#prompt(text, options, runSetup), runSetup);
 	}
@@ -11363,12 +11369,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		// A slash command that returns prompt text starts preparing a run only now, after its handler.
-		if (!this.isStreaming) this.#pendingRunSetups.add(runSetup);
-
 		// An idle submission may still lose the run during image preparation. Keep
 		// its model mentions provisional until it opens a run or joins a queue.
 		admission ??= options?.prepareInput?.(false);
+		// A slash command that returns prompt text starts preparing a run only now, after its handler.
+		if (!this.isStreaming) this.#pendingRunSetups.set(runSetup, admission);
 
 		// Expand file-based prompt templates if requested
 		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
@@ -11653,7 +11658,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.inputAdmission?.withdrawn) return false;
 		if (!options?.inputAdmission) this.#endCyberPolicyClosureFrom(options?.origin);
 		const runSetup = options?.queueOnly ? undefined : Symbol();
-		if (runSetup !== undefined && !this.isStreaming) this.#pendingRunSetups.add(runSetup);
+		if (runSetup !== undefined && !this.isStreaming) this.#pendingRunSetups.set(runSetup, options?.inputAdmission);
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options, runSetup), runSetup);
 	}
 
@@ -11770,7 +11775,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			outcome.sessionClaimed = true;
 			return true;
 		}
-		if (runSetup !== undefined) this.#pendingRunSetups.add(runSetup);
+		if (runSetup !== undefined) this.#pendingRunSetups.set(runSetup, admission);
 
 		const customMessage: CustomMessage<T> = {
 			role: "custom",

@@ -570,6 +570,59 @@ describe("pi.sendUserInput", () => {
 		}
 	});
 
+	it("does not let a withdrawn setup own the next Send", async () => {
+		const setup = Promise.withResolvers<void>();
+		const releaseSetup = Promise.withResolvers<void>();
+		const loader = Promise.withResolvers<void>();
+		const releaseLoader = Promise.withResolvers<void>();
+		const later = Promise.withResolvers<void>();
+		const releaseLater = Promise.withResolvers<void>();
+		const { api, session, mock } = await start({
+			onInput: async event => {
+				if (event.text !== OTHER) return;
+				later.resolve();
+				await releaseLater.promise;
+			},
+		});
+		const normalize = spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async () => {
+			setup.resolve();
+			await releaseSetup.promise;
+			throw new Error("Opening setup stopped");
+		});
+		const first = session.prompt("Opening setup", {
+			images: [{ type: "image", mimeType: "image/png", data: ONE_PIXEL_PNG }],
+		});
+		const stopped = first.catch(error => error);
+		let pending: Promise<SendUserInputResult> | undefined;
+		let following: Promise<SendUserInputResult> | undefined;
+		try {
+			await waitForPhase(setup.promise, first, "the opening normalization");
+			session.setDeferredExtensionLoader(async () => {
+				loader.resolve();
+				await releaseLoader.promise;
+			});
+			pending = api.sendUserInput(TARGET, { tag: TAG });
+			await waitForPhase(loader.promise, pending, "the pending Send's deferred loader");
+			expect(session.withdrawQueued([TAG]).withdrawn.map(entry => entry.tag)).toEqual([TAG]);
+			releaseSetup.resolve();
+			expect(await stopped).toEqual(new Error("Opening setup stopped"));
+			following = api.sendUserInput(OTHER, { tag: OTHER_TAG });
+			await waitForPhase(later.promise, following, "the next Send's input hook");
+			expect(session.withdrawQueued([OTHER_TAG])).toEqual({ withdrawn: [], taken: [] });
+			releaseLater.resolve();
+			releaseLoader.resolve();
+			expect(await pending).toEqual({ handled: "withdrawn" });
+			expect(await following).toEqual({ handled: "prompt" });
+			expect(mock.calls[0]?.context.messages.map(messageText)).toContain(OTHER);
+		} finally {
+			releaseSetup.resolve();
+			releaseLoader.resolve();
+			releaseLater.resolve();
+			await Promise.allSettled([first, pending, following]);
+			normalize.mockRestore();
+		}
+	});
+
 	it("runs extension input handlers first, with source extension, and answers command when one consumes the text", async () => {
 		const sources: string[] = [];
 		const { api, session, started } = await start({
