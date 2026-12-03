@@ -13387,8 +13387,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				allowed = await this.#runUsageAwarePreflightForNextModelCall();
 			} catch (error) {
+				// A fail-closed usage policy refused every route: the sender learns no turn ran (`false`); the refusal
+				// itself is the policy's notice.
 				await keepWithoutTurn();
-				throw error;
+				if (setupAbort.signal.aborted) throw error;
+				logger.warn("Usage preflight refused an agent-initiated turn", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return false;
 			}
 			if (!allowed) {
 				await keepWithoutTurn();
