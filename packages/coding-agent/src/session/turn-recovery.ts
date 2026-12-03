@@ -399,11 +399,6 @@ export interface TurnRecoveryHost {
 	thinkingLevelCeiling(): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
 	modelFallbackDisabled?(): boolean;
-	/**
-	 * Whether the usage health of `model` was read for the next model call already (the prompt's preflight):
-	 * the route choice then reads it no second time.
-	 */
-	usageReadForNextCall?(model: Model): boolean;
 	/** The session tree's cyber-policy closure: fallback searches pass over the routes it closes. */
 	cyberPolicyClosure?(): CyberPolicyClosureApi;
 	/** The model the session asked for; the route serving a run is the agent's ({@link model}). */
@@ -2610,8 +2605,13 @@ export class TurnRecovery {
 	routeRequest(requested: Model): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const usageAware = cfgRetryUsageAwareFallback.get(this.#host.settings);
 		const candidates = this.routeCandidates(requested);
-		// A candidate whose window cannot hold the context is passed over while another candidate's can; when none
-		// can, each stays a candidate and the run compacts to fit the route it takes (or stops on the overflow).
+		// A candidate whose window cannot hold the context is passed over while another candidate that can serve
+		// (not cooling, not held back by the turn) holds it; when none does, each stays a candidate and the run
+		// compacts to fit the route it takes (or stops on the overflow).
+		const turnExcludes = (model: Model): boolean =>
+			this.#refusedInTurn(model) ||
+			this.#walkExcludedProvider === model.provider ||
+			this.#heldRoutes.has(formatModelStringWithRouting(model));
 		const fitting = new Map<string, boolean>();
 		const fits = (model: Model): boolean => {
 			const route = formatModelStringWithRouting(model);
@@ -2622,23 +2622,24 @@ export class TurnRecovery {
 			}
 			return fit;
 		};
-		let someFit: boolean | undefined;
+		let anotherFits: boolean | undefined;
 		const unfit = (model: Model): boolean => {
 			if (fits(model)) return false;
-			someFit ??= candidates.some(candidate => fits(candidate.model));
-			return someFit;
+			const router = this.#host.modelRouter();
+			anotherFits ??= candidates.some(
+				candidate =>
+					!turnExcludes(candidate.model) &&
+					router.cooldown(candidate.model, candidate.spelling) === undefined &&
+					fits(candidate.model),
+			);
+			return anotherFits;
 		};
 		return {
 			candidates,
 			ceiling: this.#host.thinkingLevelCeiling(),
-			excludes: candidate =>
-				this.#refusedInTurn(candidate.model) ||
-				this.#walkExcludedProvider === candidate.model.provider ||
-				this.#heldRoutes.has(formatModelStringWithRouting(candidate.model)) ||
-				unfit(candidate.model),
+			excludes: candidate => turnExcludes(candidate.model) || unfit(candidate.model),
 			admits: usageAware
 				? async (candidate, signal) => {
-						if (this.#host.usageReadForNextCall?.(candidate.model)) return true;
 						const health = await this.#readCandidateUsage(
 							candidate.model,
 							() => signal?.aborted === true,

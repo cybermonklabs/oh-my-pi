@@ -3399,8 +3399,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
 			modelFallbackDisabled: () => this.#disableModelFallback,
-			usageReadForNextCall: model =>
-				this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === model,
 			cyberPolicyClosure: () => this.#cyberPolicyClosure,
 			requestedModel: () => this.#requestedModel,
 			modelRouter: () => this.#router,
