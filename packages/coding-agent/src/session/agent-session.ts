@@ -1789,7 +1789,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lazyContextRefreshed = new Set<string>();
 	#onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	#sideStreamFn: StreamFn;
-	#convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
+	#convertToLlm: (messages: AgentMessage[], model?: Model) => Message[] | Promise<Message[]>;
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
 
 	readonly #ttsr: TtsrCoordinator;
@@ -3905,7 +3905,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			costGate: () => this.#costGate,
 			localProtocolOptions: () => this.#localProtocolOptions(),
 			transformContext: (messages, signal) => this.#transformContext(messages, signal),
-			convertToLlm: messages => this.#convertToLlm(messages),
+			convertToLlm: (messages, model) => this.#convertToLlm(messages, model),
 			onPayload: this.#onPayload,
 			onResponse: this.#onResponse,
 			onSseEvent: this.#onSseEvent,
@@ -4117,6 +4117,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
 			chooseSideRoute: (models, signal, tried) => this.#chooseSideRoute(models, signal, tried),
+			sideRouteServes: async (models, signal, tried) =>
+				(await this.#router.choose({ ...this.#sideRouteRequest(models, tried), signal })).kind === "model",
 			// Every model a run of this session may be served by: the chain-wide compaction reads it.
 			routeReaders: () => {
 				const requested = this.#requestedModel ?? this.model;
@@ -4197,8 +4199,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						: summarized;
 				// Transform the whole history as the live turn does, then cut it:
 				// provider transforms (inline imaging, image budgets) decide per
-				// request, so a separately transformed prefix can differ.
-				const prefixLength = (await this.convertMessagesToLlm(history, signal, model)).length;
+				// request, so a separately transformed prefix can differ. The prefix
+				// counts as an owned dialect sends it (a run of tool results is one message).
+				const prefixLength = this.agent.encodeDialectHistory(
+					await this.convertMessagesToLlm(history, signal, model),
+					model,
+				).length;
 				const live = await this.agent.buildSideRequestContext(
 					await this.convertMessagesToLlm([...history, ...retained], signal, model),
 					{ model },
@@ -4335,7 +4341,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			sideStreamFn: this.#sideStreamFn,
-			chooseSideRoute: signal => this.#chooseConversationSideRoute(signal),
+			chooseSideRoute: async signal => (await this.#chooseConversationSideRoute(signal)).route,
 			obfuscator: () => this.#obfuscator,
 			model: () => this.model,
 			thinkingLevel: () => this.thinkingLevel,
@@ -5022,8 +5028,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * makes: {@link #sideRouteRequest}), passing over the routes of `tried`. It waits for the soonest cooldown only
 	 * while every one of them cools, within `retry.maxDelayMs` under `signal`; past it, it throws
 	 * {@link ModelCooldownError} with the stop that names the soonest. With no route that can serve and none
-	 * cooling, the first model of `models` not yet tried (its own key resolution then fails); undefined once each
-	 * was tried.
+	 * cooling, the first model of `models` the router passed over for its key alone (its own key resolution then
+	 * fails; a route of `tried` it reads no key of); undefined when there is none: a model the turn's own tests
+	 * pass over (spent usage, a reserve `fail-closed` keeps, a route the turn holds back) is no permission to send.
 	 */
 	async #chooseSideRoute(
 		models: readonly Model[],
@@ -5035,8 +5042,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			switch (answer.kind) {
 				case "model":
 					return answer.candidate.model;
-				case "none":
-					return models.find(model => !tried.has(formatModelStringWithRouting(model)));
+				case "none": {
+					const keyless = new Set(answer.keyless?.map(candidate => formatModelStringWithRouting(candidate.model)));
+					return models.find(model => keyless.has(formatModelStringWithRouting(model)));
+				}
 				case "blocked":
 					throw new ModelCooldownError(this.#router.stopFor(answer.cooling));
 				case "aborted":
@@ -5082,12 +5091,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * The route of a side request of the session's own conversation (a handoff, a branch summary, a side turn):
 	 * chosen from the requested model, as the next run's hook chooses, not from the route that served the last
-	 * run, so a requested model whose cooldown ended serves it again.
+	 * run, so a requested model whose cooldown ended serves it again. A requested model written while the router
+	 * answered (a person's choice during a key read) is chosen for again, as the run's hook does
+	 * ({@link #chooseRoute}), so no route chosen for an earlier requested model serves the request; `requested` is
+	 * the requested model `route` was chosen for. With no route that can serve and none cooling, the requested
+	 * model when the router passed it over for its key alone (its own key resolution then fails); else it throws
+	 * and no request goes out.
 	 */
-	async #chooseConversationSideRoute(signal?: AbortSignal): Promise<Model> {
-		const requested = this.#requestedModel ?? this.model;
-		if (!requested) throw new Error("No active model on session");
-		return (await this.#chooseSideRoute([requested], signal)) ?? requested;
+	async #chooseConversationSideRoute(signal?: AbortSignal): Promise<{ route: Model; requested: Model }> {
+		for (;;) {
+			const requested = this.#requestedModel ?? this.model;
+			if (!requested) throw new Error("No active model on session");
+			const route = await this.#chooseSideRoute([requested], signal);
+			if ((this.#requestedModel ?? this.model) !== requested) continue;
+			if (route) return { route, requested };
+			throw new Error(
+				`No model can serve this side request: ${formatModelStringWithRouting(requested)} and the models of its chain are passed over (spent usage, a usage reserve the policy keeps, a model the turn holds back) or have no credential, and none is cooling, so nothing is sent.`,
+			);
+		}
 	}
 
 	/**
@@ -10555,11 +10576,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Convert session messages using the same pre-LLM pipeline as the active
 	 * session, for a request to `model` (the active model by default): each
-	 * snapcompact archive is the view that model may read, swapped in a copy.
+	 * snapcompact archive is the view that model may read, swapped in a copy,
+	 * and the images go out as that model reads them.
 	 */
 	async convertMessagesToLlm(messages: AgentMessage[], signal?: AbortSignal, model = this.model): Promise<Message[]> {
 		const readable = model ? await this.#maintenance.messagesForModel(messages, model) : messages;
-		return filterAppendOnlyMessages(await this.#providerBoundary.convertMessagesToLlm(readable, signal), model);
+		return filterAppendOnlyMessages(await this.#providerBoundary.convertMessagesToLlm(readable, signal, model), model);
 	}
 
 	/**
@@ -11174,8 +11196,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
-	#normalizeImagesForModel(images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, { model: this.model });
+	/** Normalizes image payloads for `model`, the route they go to: by default the serving route. */
+	#normalizeImagesForModel(
+		images: ImageContent[] | undefined,
+		model = this.model,
+	): Promise<ImageContent[] | undefined> {
+		return normalizeModelContextImages(images, { model });
 	}
 
 	/**
@@ -11212,11 +11238,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * RPC acknowledges `prompt` only after admission. Bound the vision call so a slow
 	 * provider cannot hold admission past the bundled clients' 30 s request timeout, and
 	 * let abort() cancel it. Either way the image stays saved and the notice says the
-	 * description is unavailable.
+	 * description is unavailable. `model` is the route the images go to: by default the
+	 * serving route.
 	 */
 	async #buildImageDescriptionNotice(
 		normalizedImages: ImageContent[],
 		signal?: AbortSignal,
+		model?: Model,
 	): Promise<CustomMessage | undefined> {
 		const controller = new AbortController();
 		this.#imageDescriptionAbortControllers.add(controller);
@@ -11231,6 +11259,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						AbortSignal.timeout(IMAGE_DESCRIPTION_ADMISSION_TIMEOUT_MS),
 						...(signal ? [signal] : []),
 					]),
+					model,
 				),
 			);
 		} finally {
@@ -11238,8 +11267,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	#normalizeAgentMessageImages<T extends AgentMessage>(message: T): Promise<T> {
-		return this.#providerBoundary.normalizeAgentMessageImages(message);
+	/** Normalizes every image of `message` for `model`, the route it goes to: by default the serving route. */
+	#normalizeAgentMessageImages<T extends AgentMessage>(message: T, model?: Model): Promise<T> {
+		return this.#providerBoundary.normalizeAgentMessageImages(message, model);
 	}
 
 	#magicKeywordEnabled(keyword: MagicKeywordId): boolean {
@@ -16949,6 +16979,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!serving) {
 			throw new Error("No active model on session");
 		}
+		// The requested model the turn's route was chosen for: one requested after the choice supersedes the choice.
+		let requested: Model | undefined;
 		const assertEphemeralTurnReady = () => {
 			args.signal?.throwIfAborted();
 			// A hold ends on disposal as well as on the caller's signal, and the
@@ -16959,6 +16991,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// replacement with that same identity can still change routing and wire
 			// behavior (baseUrl, requestModelId, compatibility settings, etc.).
 			if (this.model !== serving) throw new Error("Active model changed during ephemeral turn; retry.");
+			if (requested !== undefined && (this.#requestedModel ?? this.model) !== requested) {
+				throw new Error("Requested model changed during ephemeral turn; retry.");
+			}
 			if (this.#sessionGeneration !== sessionGeneration) {
 				throw new Error("Active session changed during ephemeral turn; retry.");
 			}
@@ -16967,8 +17002,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		assertEphemeralTurnReady();
 		// The side turn starts from the requested model, as the next run does, and is built for the route chosen
 		// for it before anything is built. The choice can wait for a cooldown: what changed under that wait counts too.
-		const model = await this.#chooseConversationSideRoute(holdSignal);
+		const choice = await this.#chooseConversationSideRoute(holdSignal);
+		requested = choice.requested;
+		const model = choice.route;
 		assertEphemeralTurnReady();
+		// A caller that judged the serving route's prompt cache sends nothing to another route, which holds none of it.
+		const route = formatModelStringWithRouting(model);
+		if (args.servingRouteOnly && route !== formatModelStringWithRouting(serving)) {
+			throw new Error(
+				`The side turn's route ${route} is not the serving route ${formatModelStringWithRouting(serving)}, whose prompt cache the caller judged, so nothing is sent.`,
+			);
+		}
 		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
 		for (const field of ["maxTokens", "maxContextBytes"] as const) {
 			const cap = args[field];
@@ -16990,9 +17034,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				`Model ${modelDescription} does not support tools: false for ephemeral turns because its transport requires native tools.`,
 			);
 		}
-		// Images, those of earlier side turns too, get a prompt's handling: normalized
-		// for the model, and described by a vision model for a text-only one.
-		const promptImages = await this.#normalizeImagesForModel(args.promptImages);
+		// Images, those of earlier side turns too, get a prompt's handling for the turn's route: normalized
+		// for it, and described by a vision model for a text-only one.
+		const promptImages = await this.#normalizeImagesForModel(args.promptImages, model);
 		// `#normalizeImagesForModel` above already awaited, so the gate can have
 		// closed since the entry test; the description is itself a paid request.
 		if (promptImages?.length && agentPauseGate.paused) {
@@ -17000,9 +17044,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			assertEphemeralTurnReady();
 		}
 		const imageDescriptionNotice = promptImages?.length
-			? await this.#buildImageDescriptionNotice(promptImages, holdSignal)
+			? await this.#buildImageDescriptionNotice(promptImages, holdSignal, model)
 			: undefined;
-		const history = args.history && (await this.#prepareSideHistory(args.history, args.signal));
+		const history = args.history && (await this.#prepareSideHistory(args.history, args.signal, model));
 		assertEphemeralTurnReady();
 		const cacheSessionId = this.sessionId;
 		const snapshot = this.#buildEphemeralSnapshot(
@@ -17171,15 +17215,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	async #prepareSideHistory(history: readonly Message[], signal?: AbortSignal): Promise<AgentMessage[]> {
+	/** Detached side history for `model`, the side turn's route: images normalized for it, described for a text-only one. */
+	async #prepareSideHistory(
+		history: readonly Message[],
+		signal: AbortSignal | undefined,
+		model: Model,
+	): Promise<AgentMessage[]> {
 		const prepared: AgentMessage[] = [];
 		for (const message of history) {
-			const normalized = await this.#normalizeAgentMessageImages(message);
+			const normalized = await this.#normalizeAgentMessageImages(message, model);
 			const images =
 				normalized.role === "user" && Array.isArray(normalized.content)
 					? normalized.content.filter((part): part is ImageContent => part.type === "image")
 					: [];
-			const notice = images.length > 0 ? await this.#buildImageDescriptionNotice(images, signal) : undefined;
+			const notice = images.length > 0 ? await this.#buildImageDescriptionNotice(images, signal, model) : undefined;
 			if (notice) prepared.push(notice);
 			prepared.push(normalized);
 		}
@@ -18389,7 +18438,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
 			// The summary starts from the requested model, as the next run does, and is built for the route chosen
 			// for it before anything is built.
-			const model = await this.#chooseConversationSideRoute(this.#branchSummaryAbortController.signal);
+			const { route: model } = await this.#chooseConversationSideRoute(this.#branchSummaryAbortController.signal);
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);

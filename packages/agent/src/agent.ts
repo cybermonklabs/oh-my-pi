@@ -23,7 +23,7 @@ import {
 	type ToolChoice,
 	type ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
-import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
+import { type Dialect, encodeInbandToolHistory } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { runInModelCallScope } from "@oh-my-pi/pi-ai/model-call-guard";
 import { experimentalBetasDisabled } from "@oh-my-pi/pi-ai/providers/anthropic-beta-kill-switch";
@@ -337,6 +337,13 @@ export interface AgentOptions {
 	 * prompt so descriptions are not duplicated on the wire. Native tool calling only.
 	 */
 	pruneToolDescriptions?: boolean;
+	/**
+	 * Whether requests to `model` prune tool descriptions where {@link pruneToolDescriptions} is on (the prompt
+	 * carries them): read for a side request built for another route than the agent's
+	 * ({@link Agent.buildSideRequestContext}), which prunes only where that route's own policy does. Omitted: every
+	 * model does.
+	 */
+	pruneToolDescriptionsFor?: (model: Model) => boolean;
 	/** Owned tool-calling dialect. Undefined keeps provider-native tool calling. */
 	dialect?: Dialect;
 	/**
@@ -616,6 +623,7 @@ export class Agent {
 	#intentTracing: boolean;
 	#intentDescription?: string;
 	#pruneToolDescriptions: boolean;
+	#pruneToolDescriptionsFor?: (model: Model) => boolean;
 	#dialect?: Dialect;
 	#dialectResolver?: (model: Model) => Dialect | undefined;
 	#abortOnFabricatedToolResult?: boolean;
@@ -741,6 +749,7 @@ export class Agent {
 		this.#intentTracing = opts.intentTracing === true;
 		this.#intentDescription = opts.intentDescription;
 		this.#pruneToolDescriptions = opts.pruneToolDescriptions === true;
+		this.#pruneToolDescriptionsFor = opts.pruneToolDescriptionsFor;
 		this.#dialect = opts.dialect;
 		this.#dialectResolver = opts.dialectResolver;
 		this.#abortOnFabricatedToolResult = opts.abortOnFabricatedToolResult;
@@ -1129,11 +1138,17 @@ export class Agent {
 	/**
 	 * Whether requests to `model` actually ship description-stripped tool specs.
 	 * Owned dialects render full definitions in-band, so they never prune; the
-	 * loop applies the same rule (`pruneToolDescriptions && !ownedDialect`).
-	 * Context accounting reads this instead of the raw setting.
+	 * loop applies the same rule (`pruneToolDescriptions && !ownedDialect`). A
+	 * model whose own policy keeps them ({@link AgentOptions.pruneToolDescriptionsFor})
+	 * gets them. Context accounting reads this instead of the raw setting.
 	 */
 	prunesToolDescriptions(model: Model | undefined): boolean {
-		return this.#pruneToolDescriptions && model !== undefined && !this.#ownedDialect(model);
+		return (
+			this.#pruneToolDescriptions &&
+			model !== undefined &&
+			!this.#ownedDialect(model) &&
+			(this.#pruneToolDescriptionsFor?.(model) ?? true)
+		);
 	}
 
 	#ownedDialect(model: Model): Dialect | undefined {
@@ -1254,14 +1269,14 @@ export class Agent {
 		return merged ?? this.#state.tools;
 	}
 
-	/** Native tool declarations after the main loop's intent and description transforms. */
+	/** Native tool declarations after the main loop's intent and description transforms, for a request to `model`. */
 	normalizeNativeTools(model: Model, tools: AgentTool[] = this.#toolsForModel(model)): Tool[] {
 		if (this.#ownedDialect(model)) return [];
 		return (
 			normalizeTools(tools, {
 				injectIntent: this.#intentTracing,
 				intentDescription: this.#intentDescription,
-				pruneDescriptions: this.#pruneToolDescriptions,
+				pruneDescriptions: this.prunesToolDescriptions(model),
 			}) ?? []
 		);
 	}
@@ -1277,8 +1292,10 @@ export class Agent {
 	 * requests (image drops) stays as the loop's requests left it.
 	 *
 	 * `model` is the route the side request goes to (default: the agent's own): its
-	 * tool dialect, history normalization and provider-context transform apply, so a
-	 * request a router sends to another route than the agent's is built for that route.
+	 * tool dialect, description pruning, history normalization and provider-context
+	 * transform apply, so a request a router sends to another route than the agent's
+	 * is built for that route. Under an owned dialect the history goes out in it
+	 * ({@link encodeDialectHistory}), as the loop sends it, never as native tool calls.
 	 * `systemPrompt` defaults to the live agent prompt so the side request hits the
 	 * same cached prefix as the main loop. Callers that must pin a different prompt
 	 * (e.g. handoff generation, which uses the base prompt rather than a per-turn
@@ -1302,7 +1319,23 @@ export class Agent {
 			context = await this.#transformProviderContext(context, model, SIDE_REQUEST);
 		}
 		context = this.#sentToolDefinitions.withInactiveTools(context);
-		return context;
+		const sent = this.encodeDialectHistory(context.messages, model);
+		return sent === context.messages ? context : { ...context, messages: sent };
+	}
+
+	/**
+	 * `messages` as a request to `model` sends them: under its owned dialect, encoded in it as the loop encodes them
+	 * (`encodeInbandToolHistory`: tool calls as the dialect's text, a run of tool results as one user message), with
+	 * the tool definitions the loop renders in-band; else `messages` itself.
+	 */
+	encodeDialectHistory(messages: Message[], model: Model): Message[] {
+		const dialect = this.#ownedDialect(model);
+		if (!dialect) return messages;
+		const tools = normalizeTools(this.#toolsForModel(model), {
+			injectIntent: this.#intentTracing,
+			intentDescription: this.#intentDescription,
+		});
+		return encodeInbandToolHistory(messages, dialect, tools);
 	}
 
 	subscribe(fn: (e: AgentEvent) => void): () => void {

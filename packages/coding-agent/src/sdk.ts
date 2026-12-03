@@ -4479,12 +4479,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					toolSession.deviceOnlyWrite !== true),
 		});
 
-		// Resolve the inline-descriptors setting of `source` against the active model.
-		// `auto` enforces the per-model policy (inline for Gemini, off otherwise), so
-		// a mid-session model switch re-decides it. Prompt and agent (description
-		// pruning) must agree: every prompt rebuild re-syncs the agent's pruning.
-		const resolveInlineToolDescriptors = (source: Settings): boolean =>
-			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(source), (agent?.state.model ?? model)?.id);
+		// Resolve the inline-descriptors setting of `source` against `target`, the
+		// active model by default. `auto` enforces the per-model policy (inline for
+		// Gemini, off otherwise), so a mid-session model switch re-decides it. Prompt
+		// and agent (description pruning) must agree: every prompt rebuild re-syncs
+		// the agent's pruning.
+		const resolveInlineToolDescriptors = (source: Settings, target = agent?.state.model ?? model): boolean =>
+			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(source), target?.id);
 		// The settings the requests read: the live ones, or while a held settings change keeps the bound prompt, the
 		// ones it was sent with.
 		const requestSettings = (): Settings => (hasSession ? session.requestSettings : settings);
@@ -5024,7 +5025,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// whose blocks would otherwise be normalized and published for nothing.
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn. The agent's tokenizer reads the same policy,
-		// so the context figure counts each image as the request sends it.
+		// so the context figure counts each image as the request sends it. A side
+		// request names its route (`target`), which the policy reads instead of the
+		// agent's model: a vision route reads the images a text-only one does not.
 		const imagePlaceholder = (activeModel: Model | undefined): string | undefined => {
 			if (cfgImagesBlockImages.get(settings)) return "Image reading is disabled.";
 			if (activeModel && !sendsImageInputOnWire(activeModel)) {
@@ -5032,16 +5035,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			return undefined;
 		};
-		const convertToLlmWithBlockImages = (messages: AgentMessage[]): Message[] => {
+		const convertToLlmWithBlockImages = (messages: AgentMessage[], target?: Model): Message[] => {
 			const converted = convertToLlm(messages);
-			const placeholder = imagePlaceholder(agent?.state.model ?? model);
+			const placeholder = imagePlaceholder(target ?? agent?.state.model ?? model);
 			return placeholder === undefined ? converted : replaceLlmImagesWithText(converted, placeholder);
 		};
 
 		// Final convertToLlm: live provider replay drops API-level refusal errors,
 		// then applies secret obfuscation to the remaining outbound context.
-		const convertToLlmFinal = (messages: AgentMessage[]): Message[] => {
-			const converted = filterProviderReplayMessages(convertToLlmWithBlockImages(messages));
+		const convertToLlmFinal = (messages: AgentMessage[], target?: Model): Message[] => {
+			const converted = filterProviderReplayMessages(convertToLlmWithBlockImages(messages, target));
 			if (!obfuscator?.hasSecrets()) return converted;
 			return obfuscateMessages(obfuscator, converted);
 		};
@@ -5392,6 +5395,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			intentTracing: cfgToolsIntentTracing.get(settings),
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,
 			pruneToolDescriptions: resolveInlineToolDescriptors(settings),
+			// A side request to another route prunes only where that route's own policy does (`auto`: Gemini).
+			pruneToolDescriptionsFor: target => resolveInlineToolDescriptors(requestSettings(), target),
 			// Per request against the model actually requested, so `tools.format`
 			// changes and model switches reach the next provider call; a change a
 			// held settings rebuild keeps from the bound prompt waits for the rebuild.

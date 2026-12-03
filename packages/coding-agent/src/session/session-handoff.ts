@@ -46,7 +46,8 @@ export interface SessionHandoffHost {
 	/**
 	 * The route a side request of the session's conversation goes to: the router's choice from the session's
 	 * requested model (not the route that served the last run), made before the request is built (it waits within
-	 * `retry.maxDelayMs`; past it, a `ModelCooldownError`).
+	 * `retry.maxDelayMs`; past it, a `ModelCooldownError`). It throws, and nothing is sent, when no route can serve
+	 * and the requested model lacks more than a key (the turn's own tests pass it over).
 	 */
 	chooseSideRoute(signal?: AbortSignal): Promise<Model>;
 	obfuscator(): SecretObfuscator | undefined;
