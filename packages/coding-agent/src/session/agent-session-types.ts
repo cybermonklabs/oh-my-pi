@@ -527,6 +527,12 @@ export interface PromptOptions {
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
+	 * Called synchronously when this prompt is dropped before it reaches the agent because a branch replaced the
+	 * transcript it was sent to. No run carries it, so a host that reports each prompt's outcome (RPC) reports it
+	 * aborted itself. A drop for any other reason, such as an abort or the cost cap, does not call it.
+	 */
+	onPromptDropped?: () => void;
+	/**
 	 * Text prompts that must run after this one, in order. The session holds them off the
 	 * queue until this prompt reaches the agent (its run goes live, it lands on a queue, or an
 	 * extension or custom command finishes handling it), then queues them right behind it, so
