@@ -424,7 +424,17 @@ export interface AgentPromptOptions {
 	toolChoice?: ToolChoice;
 	/** Context for a prompt that could be withdrawn before this run claimed it. */
 	inputContext?: AgentInputPreparation;
+	/** Called synchronously after this prompt wins the run, before the loop starts. */
+	onClaimed?: () => void;
+	/** False for optional choices that must not be replayed outside this run. */
+	canReplayToolChoice?: () => boolean;
 }
+
+type FollowUpWake = {
+	/** The opening batch must still contain an input allowed to wake the run. */
+	accept: (batch: readonly AgentMessage[]) => boolean;
+	onClaimed?: () => void;
+};
 
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
 interface CursorToolResultEntry {
@@ -615,7 +625,7 @@ export class Agent {
 	#getToolChoice?: () => ToolChoiceDirective | undefined;
 	#onToolChoiceUnavailable?: () => void;
 	#softToolRequirementState: NonNullable<AgentLoopConfig["softToolRequirementState"]> = { escalations: 0 };
-	#deferredToolChoice?: ToolChoice;
+	#deferredToolChoice?: { choice: ToolChoice };
 	#onPayload?: SimpleStreamOptions["onPayload"];
 	#onResponse?: SimpleStreamOptions["onResponse"];
 	#onSseEvent?: SimpleStreamOptions["onSseEvent"];
@@ -642,6 +652,11 @@ export class Agent {
 	prepareInputMessages?: AgentLoopConfig["prepareInputMessages"];
 	/** Synchronous boundary where the loop commits input events. */
 	onInputMessagesEmitted?: AgentLoopConfig["onInputMessagesEmitted"];
+	/** Scope the usual directive selection for particular unrecorded inputs. */
+	withInputToolChoice?: (
+		inputs: readonly AgentMessage[],
+		select: (preserveDeferred?: (discard: () => void) => void) => ToolChoiceDirective | undefined,
+	) => ToolChoiceDirective | undefined;
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
@@ -1379,16 +1394,24 @@ export class Agent {
 		return signal.aborted ? [] : this.#prepareQueuedMessageBatch("steering", signal);
 	}
 
-	async #dequeueFollowUpMessagesAfterHooks(signal: AbortSignal): Promise<AgentMessage[]> {
+	async #dequeueFollowUpMessagesAfterHooks(
+		signal: AbortSignal,
+		accept?: (batch: readonly AgentMessage[]) => boolean,
+	): Promise<AgentMessage[]> {
 		if (signal.aborted || this.#followUpQueue.length === 0) return [];
 		await this.#runBeforeQueuedMessageDequeueHooks(signal);
-		return signal.aborted ? [] : this.#prepareQueuedMessageBatch("followUp", signal);
+		return signal.aborted ? [] : this.#prepareQueuedMessageBatch("followUp", signal, accept);
 	}
 
-	async #prepareQueuedMessageBatch(queue: QueuedMessageQueue, signal: AbortSignal): Promise<AgentMessage[]> {
+	async #prepareQueuedMessageBatch(
+		queue: QueuedMessageQueue,
+		signal: AbortSignal,
+		accept?: (batch: readonly AgentMessage[]) => boolean,
+	): Promise<AgentMessage[]> {
 		for (;;) {
 			if (this.#queuedMessageClaims[queue]) return [];
-			const messages = queue === "steering" ? this.#dequeueSteeringMessages() : this.#dequeueFollowUpMessages();
+			const messages =
+				queue === "steering" ? this.#dequeueSteeringMessages() : this.#dequeueFollowUpMessages(accept);
 			const prepare = this.prepareQueuedMessages;
 			if (messages.length === 0) return messages;
 			const runController = this.#abortController;
@@ -2124,6 +2147,12 @@ export class Agent {
 		return claim ? [...claim.messages, ...this.#followUpQueue] : this.#followUpQueue;
 	}
 
+	/** Preview the next follow-up delivery unit without claiming it or running the queue gate. */
+	peekNextFollowUpBatch(): readonly AgentMessage[] {
+		const queue = this.peekFollowUpQueue();
+		return this.#followUpMode === "all" ? queue : this.#dequeueMessages(queue, this.#followUpMode);
+	}
+
 	/** Nonblocking snapshot of the latest results, including provisional payloads while transforms are pending. */
 	getPendingToolResults(): readonly ToolResultMessage[] {
 		const results = this.#cursorToolResultDrain?.map(({ toolResult }) => toolResult) ?? [];
@@ -2157,14 +2186,19 @@ export class Agent {
 	 * the batch is recomputed, and candidates it claimed that the final batch no
 	 * longer holds are released again.
 	 */
-	#nextDeliveryBatch(queue: QueuedMessageQueue): AgentMessage[] {
+	#nextDeliveryBatch(queue: QueuedMessageQueue, accept?: (batch: readonly AgentMessage[]) => boolean): AgentMessage[] {
 		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
 		let batch = this.#dequeueMessages(queue === "steering" ? this.#steeringQueue : this.#followUpQueue, mode);
 		const gate = this.queuedMessageGate;
-		if (!gate || batch.length === 0) return batch;
+		if (!accept && !gate) return batch;
 		let claimedEarlier: AgentMessage[] | undefined;
 		let dropped = false;
 		while (batch.length > 0) {
+			if (accept && !accept(batch)) {
+				batch = [];
+				break;
+			}
+			if (!gate) break;
 			const veto = gate.claim(queue, batch);
 			if (veto.length === 0) break;
 			const drop = new Set(veto);
@@ -2180,7 +2214,7 @@ export class Agent {
 		if (claimedEarlier) {
 			const final = new Set(batch);
 			const stale = claimedEarlier.filter(message => !final.has(message));
-			if (stale.length > 0) gate.release(stale);
+			if (stale.length > 0) gate?.release(stale);
 		}
 		if (dropped && batch.length === 0) this.#emitQueueChanged();
 		return batch;
@@ -2192,9 +2226,9 @@ export class Agent {
 		return messages;
 	}
 
-	#dequeueFollowUpMessages(): AgentMessage[] {
-		const messages = this.#nextDeliveryBatch("followUp");
-		this.#followUpQueue = this.#followUpQueue.slice(messages.length);
+	#dequeueFollowUpMessages(accept?: (batch: readonly AgentMessage[]) => boolean): AgentMessage[] {
+		const messages = this.#nextDeliveryBatch("followUp", accept);
+		if (messages.length > 0) this.#followUpQueue = this.#followUpQueue.slice(messages.length);
 		return messages;
 	}
 
@@ -2341,12 +2375,12 @@ export class Agent {
 		return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 	}
 
-	continue(signal?: AbortSignal): Promise<void> {
+	continue(signal?: AbortSignal, followUpWake?: FollowUpWake): Promise<void> {
 		// Queued-message hooks run before the loop and are this agent's work too.
-		return this.#inLogContext(() => this.#continue(signal));
+		return this.#inLogContext(() => this.#continue(signal, followUpWake));
 	}
 
-	async #continue(signal?: AbortSignal) {
+	async #continue(signal?: AbortSignal, followUpWake?: FollowUpWake) {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
@@ -2363,6 +2397,21 @@ export class Agent {
 		try {
 			const dequeueSignal = this.#continuationDequeueSignal(signal) ?? continuationAbortController.signal;
 			const messages = this.#state.messages;
+			if (followUpWake) {
+				// This wake is authorized only by its opening input, not by prior
+				// history or a different batch left behind after a withdrawal.
+				if (unpairedToolCallTail(messages)) return;
+				const batch = await this.#dequeueFollowUpMessagesAfterHooks(dequeueSignal, followUpWake.accept);
+				if (batch.length > 0 && this.#abortController === continuationAbortController) {
+					await this.#runLoop(
+						[],
+						{ dequeued: { queue: "followUp", messages: batch }, onClaimed: followUpWake.onClaimed },
+						signal,
+						true,
+					);
+				}
+				return;
+			}
 			if (messages.length === 0) {
 				// An empty transcript has nothing to resume, but a queued steer/follow-up
 				// must still be delivered as the opening turn — mirroring the assistant-tail
@@ -2543,17 +2592,23 @@ export class Agent {
 		};
 
 		let claimedToolChoice: ToolChoice | undefined;
-		const getToolChoice = (): ToolChoiceDirective | undefined => {
+		const selectToolChoice = (preserveDeferred?: (discard: () => void) => void): ToolChoiceDirective | undefined => {
 			claimedToolChoice = undefined;
 			const deferred = this.#deferredToolChoice;
 			if (deferred !== undefined) {
-				this.#deferredToolChoice = undefined;
-				const active = refreshToolChoiceForActiveTools(deferred, this.#state.tools);
-				if (active !== undefined) {
-					claimedToolChoice = deferred;
-					return active;
+				if (preserveDeferred) {
+					preserveDeferred(() => {
+						if (this.#deferredToolChoice === deferred) this.#deferredToolChoice = undefined;
+					});
+				} else {
+					this.#deferredToolChoice = undefined;
+					const active = refreshToolChoiceForActiveTools(deferred.choice, this.#state.tools);
+					if (active !== undefined) {
+						claimedToolChoice = deferred.choice;
+						return active;
+					}
+					this.#onToolChoiceUnavailable?.();
 				}
-				this.#onToolChoiceUnavailable?.();
 			}
 
 			const queued = this.#getToolChoice?.();
@@ -2686,10 +2741,15 @@ export class Agent {
 				this.#isPaused = paused;
 				this.#emitPauseChanged(paused);
 			},
-			getToolChoice,
+			getToolChoice: inputs => {
+				const scope = this.withInputToolChoice;
+				return scope && inputs?.length ? scope(inputs, selectToolChoice) : selectToolChoice();
+			},
 			softToolRequirementState: this.#softToolRequirementState,
 			onToolChoiceRejected: () => {
-				if (claimedToolChoice !== undefined) this.#deferredToolChoice = claimedToolChoice;
+				if (claimedToolChoice !== undefined && options?.canReplayToolChoice?.() !== false) {
+					this.#deferredToolChoice = { choice: claimedToolChoice };
+				}
 			},
 			getModel: () => this.#state.model ?? model,
 			getReasoning: () => this.#state.thinkingLevel,
@@ -2767,6 +2827,7 @@ export class Agent {
 		let turnOpen = false;
 
 		try {
+			options?.onClaimed?.();
 			const stream = messages
 				? agentLoop(messages, context, config, loopSignal, this.streamFn)
 				: agentLoopContinue(context, config, loopSignal, this.streamFn);

@@ -17,7 +17,7 @@
  *     (which converts to `developer`) would send an invalid provider tail, so the
  *     follow-up stays queued for the next explicit resume rather than auto-running.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
@@ -25,12 +25,13 @@ import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
+import { Snowflake, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 interface MockYieldDetails {
 	status: "success";
@@ -853,6 +854,97 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(mock.calls.length).toBe(2);
 	});
 
+	it.each([
+		{
+			name: "wakes a delivered tagged follow-up from an eligible tail while suppressed",
+			mode: "all",
+			withdraw: false,
+		},
+		{
+			name: "does not wake an unrelated follow-up when the tagged wake loses its batch",
+			mode: "all",
+			withdraw: true,
+		},
+		{
+			name: "does not use a later tagged follow-up to wake a dormant head in one-at-a-time mode",
+			mode: "one-at-a-time",
+			withdraw: false,
+		},
+	] as const)("$name", async ({ mode, withdraw }) => {
+		const { session, mock, streamStarted } = await createParkedSession([
+			{ content: ["replying to peer"] },
+			{ content: ["replying to follow-up"] },
+		]);
+		const running = session.prompt("do the thing");
+		await streamStarted;
+		await session.deliverIrcMessage({ id: "m2", from: "peer", to: "me", body: "ping", ts: Date.now() });
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await running;
+		await session.waitForIdle();
+		expect(mock.calls.length).toBe(2);
+		expect(session.messages.at(-1)?.role).toBe("assistant");
+
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const dequeueEntered = Promise.withResolvers<void>();
+		const releaseDequeue = Promise.withResolvers<void>();
+		const preflight = spyOn(session.modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+			entered.resolve();
+			await release.promise;
+			return "test-key";
+		});
+		let dequeues = 0;
+		const removeGate = session.agent.addBeforeQueuedMessageDequeueHook(async () => {
+			dequeues++;
+			dequeueEntered.resolve();
+			await releaseDequeue.promise;
+		});
+		const preparing = sendSessionUserInput(session, "held direct prompt", { tag: "held-input" });
+		try {
+			await withTimeout(entered.promise, 2_000, "tagged admission did not reach preflight");
+			session.agent.setFollowUpMode(mode);
+			// This older record lacks an independent wake. In all mode the tagged
+			// candidate can authorize the batch only if it is still present after the wait.
+			session.agent.followUp({ role: "user", content: "dormant work", timestamp: Date.now() });
+			expect(
+				await sendSessionUserInput(session, "new work", { tag: "bridge-msg-1", deliverAs: "followUp" }),
+			).toEqual({
+				handled: "prompt",
+			});
+			expect(session.withdrawQueued(["held-input"]).withdrawn).toHaveLength(1);
+			release.resolve();
+			expect(await preparing).toEqual({ handled: "withdrawn" });
+			if (mode === "all") {
+				await withTimeout(dequeueEntered.promise, 2_000, "tagged follow-up did not wake the drain");
+			}
+			if (withdraw) {
+				expect(session.withdrawQueued(["bridge-msg-1"]).withdrawn).toEqual([
+					expect.objectContaining({ state: "queued" }),
+				]);
+			}
+			releaseDequeue.resolve();
+			await session.waitForIdle();
+			const ran = mode === "all" && !withdraw;
+			expect(mock.calls.length).toBe(ran ? 3 : 2);
+			if (mode === "one-at-a-time") expect(dequeues).toBe(0);
+			expect(userMessageText(session.messages)).toContain("do the thing");
+			if (!ran) {
+				expect(userMessageText(session.messages)).not.toContain("new work");
+				expect(userMessageText([...session.agent.peekFollowUpQueue()])).toContain("dormant work");
+				if (!withdraw) expect(userMessageText([...session.agent.peekFollowUpQueue()])).toContain("new work");
+			} else {
+				expect(userMessageText(session.messages)).toContain("new work");
+				expect(session.agent.peekFollowUpQueue()).toEqual([]);
+			}
+		} finally {
+			preflight.mockRestore();
+			removeGate();
+			release.resolve();
+			releaseDequeue.resolve();
+			await preparing;
+		}
+	});
+
 	it("keeps a follow-up the editor took back while parked behind an IRC wake turn out of the queue", async () => {
 		const { session, streamStarted } = await createParkedSession([{ content: ["replying to peer"] }]);
 		const running = session.prompt("do the thing");
@@ -908,6 +1000,48 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				.getEntries()
 				.filter(entry => entry.type === "custom_message" && entry.customType === BACKGROUND_TYPE),
 		).toHaveLength(1);
+	});
+
+	it("folds an unrelated background completion when the only tagged prompt is withdrawn", async () => {
+		const { session, sessionManager, mock, streamStarted } = await createParkedSession([
+			{ content: ["must not auto-resume"] },
+		]);
+		registerBackgroundDelivery(session);
+		const running = session.prompt("do the thing");
+		await streamStarted;
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await running;
+		await session.waitForIdle();
+
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const preflight = spyOn(session.modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+			entered.resolve();
+			await release.promise;
+			return "test-key";
+		});
+		const sending = sendSessionUserInput(session, "withdraw before claim", { tag: "bridge-msg-1" });
+		try {
+			await withTimeout(entered.promise, 2_000, "tagged admission did not reach preflight");
+			const delivered = session.yieldQueue.enqueueWithReceipt(BACKGROUND_TYPE, "subagent finished");
+			expect(session.withdrawQueued(["bridge-msg-1"]).withdrawn).toEqual([
+				expect.objectContaining({ state: "admitting" }),
+			]);
+			release.resolve();
+			expect(await sending).toEqual({ handled: "withdrawn" });
+			await delivered;
+			await session.waitForIdle();
+			expect(mock.calls.length).toBe(1);
+			expect(
+				sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "custom_message" && entry.customType === BACKGROUND_TYPE),
+			).toHaveLength(1);
+		} finally {
+			preflight.mockRestore();
+			release.resolve();
+			await sending;
+		}
 	});
 
 	it("wakes on a background completion when the user interrupt stopped nothing", async () => {

@@ -84,6 +84,7 @@
 
 - Withdrawing a tagged prompt no longer leaves its memory recall, extension context, or system prompt in the session. If a queue batch included the withdrawn prompt, its remaining inputs prepare their own context when they run.
 - A tagged prompt recorded on abort keeps its prepared recall and extension context. A later queued steer still supplies the request's system prompt, and a private override that hides the base's tool or device listing carries the missing notices.
+- A withdrawn tagged prompt or skill leaves the running turn's output budget intact. A tagged prompt that never starts cannot change another turn's advisor suppression, plan reminder, eager tool choices, or recovery state.
 - Staged requests record the base and tool definitions in their own draft, not a roster that changed while credentials were loading. Ordinary requests still record the updated base when credential lookup fails.
 - Withdrawing a tagged prompt while another run holds the agent no longer drops the approved plan reference. Withdrawing the only queued input for a request leaves a pending model-switch notice for the next request without starting an extra turn.
 - Tagged input that an extension withdraws during prompt setup no longer reappears in the terminal editor.

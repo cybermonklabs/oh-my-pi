@@ -8,6 +8,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { runEvalAgent } from "@oh-my-pi/pi-coding-agent/eval/agent-bridge";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
@@ -16,7 +17,11 @@ import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IrcBridge } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
-import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertToLlm,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { PrewalkCoordinator } from "@oh-my-pi/pi-coding-agent/session/prewalk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -25,7 +30,7 @@ import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as fileMentions from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	assertDelivery,
 	assertTagGone,
@@ -639,6 +644,135 @@ describe("AgentSession tagged queue withdrawal", () => {
 			classify.mockRestore();
 		}
 	});
+
+	it.each([
+		{ kind: "typed", args: "+100", total: 100, withdrawAtDelivery: false },
+		{ kind: "typed", args: "+100", total: 100, withdrawAtDelivery: true },
+		{ kind: "typed", args: "", total: null, withdrawAtDelivery: true },
+		{ kind: "typed", args: "", total: null, withdrawAtDelivery: false },
+		{ kind: "skill", args: "+100", total: 100, withdrawAtDelivery: true },
+		{ kind: "skill", args: "+100", total: 100, withdrawAtDelivery: false },
+		{ kind: "skill", args: "", total: null, withdrawAtDelivery: true },
+		{ kind: "skill", args: "", total: null, withdrawAtDelivery: false },
+	])(
+		"preserves live output budget at $kind admission and delivery (args: '$args', withdraw: $withdrawAtDelivery)",
+		async ({ kind, args, total, withdrawAtDelivery }) => {
+			const admissionEntered = Promise.withResolvers<void>();
+			const releaseAdmission = Promise.withResolvers<void>();
+			const competingStarted = Promise.withResolvers<void>();
+			const releaseCompeting = Promise.withResolvers<void>();
+			const deliveryEntered = Promise.withResolvers<void>();
+			const releaseDelivery = Promise.withResolvers<void>();
+			const { session, manager, mock, temp } = await createSession([
+				async () => {
+					competingStarted.resolve();
+					await releaseCompeting.promise;
+					return { content: ["competing response"], usage: { output: 0 } };
+				},
+			]);
+			const oldBudget = { total: 10, spent: 11, hard: true };
+			manager.beginTurnBudget(oldBudget.total, true);
+			manager.recordEvalSubagentOutput(oldBudget.spent);
+			const assertHardCap = async () => {
+				expect(manager.getTurnBudget()).toEqual(oldBudget);
+				await expect(
+					runEvalAgent(
+						{ prompt: "Do not start a child" },
+						{
+							session: {
+								cwd: temp.path(),
+								hasUI: false,
+								settings: session.settings,
+								getSessionFile: () => null,
+								getSessionSpawns: () => "*",
+								getTurnBudget: () => manager.getTurnBudget(),
+							},
+						},
+					),
+				).rejects.toThrow("turn token budget exhausted (11/10 output tokens)");
+			};
+			const submit = () => {
+				const inputAdmission = session.admitQueuedInput(TAG, "steer");
+				const options = { inputAdmission, streamingBehavior: "steer" as const };
+				const pending =
+					kind === "typed"
+						? session.prompt(`candidate ${args}`.trimEnd(), { ...options, tag: TAG })
+						: session.promptCustomMessage(
+								{
+									customType: SKILL_PROMPT_MESSAGE_TYPE,
+									content: "candidate expanded from skill body +3!",
+									details: { args },
+									display: true,
+									attribution: "user",
+									tag: TAG,
+								},
+								options,
+							);
+				return pending.finally(() => inputAdmission.finish());
+			};
+			const preflight = spyOn(session.modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+				admissionEntered.resolve();
+				await releaseAdmission.promise;
+				return "test-key";
+			});
+			const removeGate = session.agent.addBeforeModelCallHook(async (_signal, context) => {
+				if (!context.messages.some(message => contentText(message).includes("candidate"))) return;
+				deliveryEntered.resolve();
+				await releaseDelivery.promise;
+			});
+			const admitting = submit();
+			let competing: Promise<void> | undefined;
+			try {
+				await withTimeout(admissionEntered.promise, 2_000, "tagged admission did not reach preflight");
+				competing = session.agent.prompt("independent work");
+				await withTimeout(competingStarted.promise, 2_000, "competing turn did not reach the provider");
+				await assertHardCap();
+				expect(withdraw(session, [TAG]).withdrawn).toEqual([
+					expect.objectContaining({ tag: TAG, state: "admitting" }),
+				]);
+				releaseAdmission.resolve();
+				await admitting;
+				await assertHardCap();
+
+				await submit();
+				await assertHardCap();
+				releaseCompeting.resolve();
+				await withTimeout(deliveryEntered.promise, 2_000, "queued input did not reach the pre-model hold");
+				expect(mock.calls).toHaveLength(1);
+				await assertHardCap();
+				if (withdrawAtDelivery) {
+					const result = withdraw(session, [TAG], { forInterrupt: true });
+					const aborting = session.abort(interrupt);
+					releaseDelivery.resolve();
+					await aborting;
+					expect(result.withdrawn).toEqual([expect.objectContaining({ tag: TAG, state: "dequeued" })]);
+					expect(mock.calls).toHaveLength(1);
+					expect(session.messages.map(tagOf)).not.toContain(TAG);
+					await assertHardCap();
+				} else {
+					releaseDelivery.resolve();
+					await competing;
+					await session.waitForIdle();
+					const final = session.messages.at(-1);
+					expect(final?.role).toBe("assistant");
+					expect(manager.getTurnBudget()).toEqual({
+						total,
+						hard: false,
+						spent: final?.role === "assistant" ? final.usage.output : 0,
+					});
+					expect(mock.calls).toHaveLength(2);
+					expect(session.messages.map(tagOf)).toContain(TAG);
+				}
+			} finally {
+				preflight.mockRestore();
+				removeGate();
+				releaseAdmission.resolve();
+				releaseCompeting.resolve();
+				releaseDelivery.resolve();
+				await Promise.all([admitting, competing]);
+			}
+		},
+	);
 
 	for (const row of [
 		{

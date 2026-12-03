@@ -53,6 +53,7 @@ import {
 	type ThinkingLevel,
 	type ToolChoiceDirective,
 	type ToolExecution,
+	unpairedToolCallTail,
 } from "@oh-my-pi/pi-agent-core";
 import {
 	type CompactionPreparation,
@@ -222,7 +223,7 @@ import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionStat
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
 import { containsMagicKeyword } from "@oh-my-pi/pi-tui/prompt/magic-keywords";
 import { theme } from "@oh-my-pi/pi-tui/theme";
-import { parseTurnBudget } from "../modes/turn-budget";
+import { parseTurnBudget, type TurnBudget } from "../modes/turn-budget";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import { type PlanApprovalDetails, resolveApprovedPlan } from "../plan-mode/approved-plan";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
@@ -609,7 +610,7 @@ import type { ShakeMode, ShakeResult } from "./shake-types";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
 import { ProviderFallbackRecord } from "./provider-fallback-record";
 import { carryImageDrops, type RecordedImageDrop, recordedImageDrops } from "./provider-image-budget";
-import { ToolChoiceQueue } from "./tool-choice-queue";
+import { type ToolChoiceDirective as QueuedToolChoiceDirective, ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { MODEL_FALLBACK_NOTICE_TYPE, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { YieldQueue } from "./yield-queue";
@@ -1222,6 +1223,15 @@ type RecordCustody = {
 	handOff: () => void;
 };
 
+type TaggedInputEffects = {
+	/** undefined leaves the previous budget alone; null opens an uncapped window. */
+	budget?: TurnBudget | null;
+	discardDeferredPlanChoice?: () => void;
+	noteUserTurn?: boolean;
+	/** A later interrupt supersedes this input's permission to wake the session. */
+	resumeAtInterrupt?: number;
+};
+
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
 	finish: (error?: unknown) => void | Promise<void>;
@@ -1602,6 +1612,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#stopTimeTodoRemindersEnabled = true;
 	#planModeReminderCount = 0;
 	#planModeReminderAwaitingProgress = false;
+	readonly #taggedInputEffects = new WeakMap<AgentMessage, TaggedInputEffects>();
 	readonly #todo: TodoTracker;
 	readonly #modelMentions: ModelMentionRegistry;
 	readonly #pendingModelMentions = new WeakMap<QueuedInputAdmission | AgentMessage, Set<ModelMention>>();
@@ -3772,6 +3783,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.agent.prepareInputMessages = this.#prepareInputMessages;
 		this.agent.onInputMessagesEmitted = this.#onInputMessagesEmitted;
+		this.agent.withInputToolChoice = this.#withTaggedInputToolChoice;
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.getXdevToolEntries = config.getXdevToolEntries ?? (() => []);
 		const sessionToolsHost: SessionToolsHost = {
@@ -4661,6 +4673,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		return undefined;
 	}
+
+	#withTaggedInputToolChoice = (
+		inputs: readonly AgentMessage[],
+		select: (preserveDeferred?: (discard: () => void) => void) => ToolChoiceDirective | undefined,
+	): ToolChoiceDirective | undefined => {
+		if (!inputs.some(input => this.#taggedInputEffects.get(input)?.noteUserTurn)) return select();
+		// Leave the reminder in the queue (or deferred at a pre-model stop)
+		// until a record actually replaces it.
+		const label = "plan-mode-decision";
+		return this.#toolChoiceQueue.withoutLabel(label, () => {
+			if (!this.#toolChoiceQueue.isInFlightLabel(label)) return select();
+			return select(discard => {
+				for (const input of inputs) {
+					const effects = this.#taggedInputEffects.get(input);
+					if (effects?.noteUserTurn) effects.discardDeferredPlanChoice = discard;
+				}
+			});
+		});
+	};
 
 	/** Peek the head non-forcing pending preview invoker, for the preview-resolution dispatch. */
 	peekPendingInvoker(): ((input: unknown) => Promise<unknown> | unknown) | undefined {
@@ -6976,6 +7007,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		coalescedSources: Set<string>,
 		onStart?: () => void,
 	): Promise<AgentContinueOutcome> {
+		const taggedFollowUpWake =
+			request.options.source === "queued-message-drain" &&
+			this.#advisors.autoResumeSuppressed &&
+			!this.#hasDrainableSteer();
 		try {
 			// During an automatic-retry saga the primary model's selector cooldown
 			// can expire while a chain-tail fallback is still mid-backoff. Restoring
@@ -7009,7 +7044,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
-					if (!this.agent.state.isStreaming) onStart?.();
+					if (taggedFollowUpWake && !this.#canWakeForTaggedFollowUp(this.agent.peekNextFollowUpBatch())) {
+						return { status: "skipped", reason: "should-continue-false" };
+					}
+					if (!taggedFollowUpWake && !this.agent.state.isStreaming) onStart?.();
 					// An Esc can abort an automatic retry after it passed scheduling checks but before
 					// `continue()` claims the agent. Recheck that retry's controller at this final boundary.
 					// Only the retry: other sources' predicates read state this run's own in-flight count
@@ -7018,7 +7056,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (isAutomaticRetry && request.options.shouldContinue && !request.options.shouldContinue()) {
 						return { status: "skipped", reason: "should-continue-false" };
 					}
-					await this.agent.continue(signal);
+					if (taggedFollowUpWake) {
+						await this.agent.continue(signal, { accept: this.#canWakeForTaggedFollowUp, onClaimed: onStart });
+					} else await this.agent.continue(signal);
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
@@ -8810,6 +8850,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (this.agent.onInputMessagesEmitted === this.#onInputMessagesEmitted) {
 			this.agent.onInputMessagesEmitted = undefined;
+		}
+		if (this.agent.withInputToolChoice === this.#withTaggedInputToolChoice) {
+			this.agent.withInputToolChoice = undefined;
 		}
 		// beginDispose() drained the rest; this catches registrations made during teardown.
 		for (const dispose of this.#disposers.splice(0)) dispose();
@@ -10948,8 +10991,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#createMagicKeywordNotices(text: string): CustomMessage[] {
 		const timestamp = Date.now();
-		const turnBudget = parseTurnBudget(text);
-		this.sessionManager.beginTurnBudget(turnBudget?.total ?? null, turnBudget?.hard ?? false);
 		const keywordNotices: CustomMessage[] = [];
 		let context: MagicKeywordContext | undefined;
 		for (const keyword of MAGIC_KEYWORDS) {
@@ -11094,13 +11135,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A user turn (typed prompt or `.`/`c` continue) re-enables advisor auto-resume
 	 * that a prior user interrupt suppressed and resets plan-mode reminder state.
 	 */
-	#noteUserTurn(): void {
-		this.#advisors.autoResumeSuppressed = false;
+	#noteUserTurn(resumeAdvisors = true): void {
+		if (resumeAdvisors) this.#advisors.autoResumeSuppressed = false;
 		this.#planModeReminderCount = 0;
 		this.#planModeReminderAwaitingProgress = false;
 		// A user turn owns the next decision; drop a queued forced choice from
 		// a reminder continuation this prompt just preempted.
 		this.#toolChoiceQueue.removeByLabel("plan-mode-decision");
+	}
+
+	#beginInputBudget(budget: TurnBudget | null): void {
+		this.sessionManager.beginTurnBudget(budget?.total ?? null, budget?.hard ?? false);
 	}
 
 	async #prompt(text: string, options?: PromptOptions): Promise<boolean> {
@@ -11227,6 +11272,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Magic keywords (see modes/magic-keywords.ts): append hidden system notices after the
 		// user's message that steer this turn. User-authored prompts only — synthetic /
 		// agent-initiated turns never trigger them.
+		const budget = options?.synthetic ? undefined : parseTurnBudget(expandedText);
+		const tagged = !options?.synthetic && (admission !== undefined || options?.tag !== undefined);
+		if (!tagged && budget !== undefined) this.#beginInputBudget(budget);
 		const keywordNotices = options?.synthetic ? [] : this.#createMagicKeywordNotices(expandedText);
 
 		// A `^` mention in a non-synthetic prompt mints a new alias. The hidden
@@ -11240,7 +11288,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const prependNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
 
 		// Agent-initiated synthetic prompts (auto-continue, plan, reminders) are not user turns.
-		if (options?.userInitiated ?? !options?.synthetic) this.#noteUserTurn();
+		const noteUserTurn = options?.userInitiated ?? !options?.synthetic;
+		const inputEffects: TaggedInputEffects | undefined = tagged
+			? { budget, noteUserTurn, resumeAtInterrupt: noteUserTurn ? this.#userInterruptCount : undefined }
+			: undefined;
+		if (!tagged && noteUserTurn) this.#noteUserTurn();
 
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
 
@@ -11275,6 +11327,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				promptGeneration: queueGeneration,
 				tag: options?.tag,
 				inputAdmission: options?.inputAdmission,
+				inputEffects,
 				nextRun: heldSteer !== undefined,
 				queueId: heldSteer?.queueId,
 				onTaken: heldSteer?.onTaken,
@@ -11355,6 +11408,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				rawText: typedText,
 				tag: options?.tag,
 				inputAdmission: options?.inputAdmission,
+				inputEffects,
 				preprocessed: {
 					images: normalizedImages,
 					descriptionNotice: imageDescriptionNotice,
@@ -11368,7 +11422,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 
-		if (externalThinkingToolChoice) {
+		if (!tagged && externalThinkingToolChoice) {
 			this.#toolChoiceQueue.pushOnce(externalThinkingToolChoice, {
 				label: "external-thinking",
 				now: true,
@@ -11391,10 +11445,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...(options?.tag !== undefined && { tag: options.tag }),
 				};
 		this.#bindInputModelMentions(admission, message);
+		if (inputEffects) this.#taggedInputEffects.set(message, inputEffects);
 
 		const preludeMessages: AgentMessage[] = [];
 		if (eagerTodoPrelude) {
-			if (eagerTodoPrelude.toolChoice) {
+			if (!tagged && eagerTodoPrelude.toolChoice) {
 				this.#toolChoiceQueue.pushOnce(eagerTodoPrelude.toolChoice, {
 					label: "eager-todo",
 				});
@@ -11410,10 +11465,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// yield rewrites the artifact and reaches the parent (#14428). Executor
 		// prompts are agent-attributed and run under their own monitor; a pooled
 		// turn owns the worker's yield contract.
-		const observation =
-			(options?.userInitiated === true || promptAttribution === "user") && this.#workPoolYieldItems.length === 0
-				? this.#startTurnObservation([message])
-				: undefined;
+		const observe =
+			(options?.userInitiated === true || promptAttribution === "user") && this.#workPoolYieldItems.length === 0;
+		let observation = !tagged && observe ? this.#startTurnObservation([message]) : undefined;
 		let turnError: unknown;
 		let dispatched = false;
 		const refusalBeforeDispatch = this.#costCapRefusal;
@@ -11422,6 +11476,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...options,
 				followUpBatch: followUps,
 				images: normalizedImages,
+				onTaggedClaim:
+					tagged && observe
+						? () => {
+								observation = this.#startTurnObservation([message]);
+							}
+						: undefined,
+				taggedEager: tagged
+					? { externalThinking: externalThinkingToolChoice, todo: eagerTodoPrelude, task: eagerTaskPrelude }
+					: undefined,
 				prependMessages:
 					preludeMessages.length > 0 ||
 					keywordNotices.length > 0 ||
@@ -11451,8 +11514,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			// Clean up residual eager-todo directive if the prompt never consumed it
 			// (e.g., compaction aborted, validation failed).
-			this.#toolChoiceQueue.removeByLabel("eager-todo");
-			this.#toolChoiceQueue.removeByLabel("external-thinking");
+			if (!tagged) {
+				this.#toolChoiceQueue.removeByLabel("eager-todo");
+				this.#toolChoiceQueue.removeByLabel("external-thinking");
+			}
 			// Detached: settling owned async work may outlast this prompt call.
 			void this.#finishTurnObservation(observation, turnError);
 		}
@@ -11560,12 +11625,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// prompt (#14093).
 		let queuedNotices: CustomMessage[] = keywordNotices;
 		let provisionalNotice: CustomMessage | undefined;
+		let inputEffects: TaggedInputEffects | undefined;
 		if (message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user") {
 			const details = message.details;
 			let skillArgs = "";
 			if (details && typeof details === "object" && "args" in details && typeof details.args === "string") {
 				skillArgs = details.args;
 			}
+			const budget = parseTurnBudget(skillArgs);
+			if (options?.inputAdmission || message.tag !== undefined) inputEffects = { budget };
+			else this.#beginInputBudget(budget);
 			keywordNotices = this.#createMagicKeywordNotices(skillArgs);
 			provisionalNotice = this.#previewInputModelNotice(options?.inputAdmission);
 			const sessionAgentNotice = provisionalNotice ?? this.#tools.takeSessionAgentNotice();
@@ -11588,6 +11657,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 				inputAdmission: options?.inputAdmission,
+				inputEffects,
 			});
 			if (options?.inputAdmission?.withdrawn) return false;
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
@@ -11643,6 +11713,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 				inputAdmission: options?.inputAdmission,
+				inputEffects,
 			});
 			if (options?.inputAdmission?.withdrawn) return false;
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
@@ -11651,6 +11722,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 		this.#bindInputModelMentions(options?.inputAdmission, preparedMessage);
+		if (inputEffects) this.#taggedInputEffects.set(preparedMessage, inputEffects);
 		outcome.sessionClaimed = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
@@ -12027,12 +12099,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
 			acceptTerminalEmptyStop?: boolean;
+			onTaggedClaim?: () => void;
+			taggedEager?: {
+				externalThinking?: ToolChoice;
+				todo?: { message: AgentMessage; toolChoice?: ToolChoice };
+				task?: AgentMessage;
+			};
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
 		},
 	): Promise<boolean> {
 		const admission = options?.inputAdmission;
 		if (admission?.withdrawn) return false;
+		const tagged = this.#taggedInputEffects.has(message);
 		// Returns false when the prompt was dropped before reaching the agent —
 		// every pre-dispatch bail (generation bump from abort, disposal, usage
 		// preflight denial) exits silently, and prompt() uses the outcome to hand
@@ -12044,13 +12123,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// deliberately do not claim it.
 		const generation = this.#promptGeneration;
 		const sessionGeneration = this.#sessionGeneration;
-		this.#promptSequence++;
+		// The in-flight bracket covers preparation, even if it is abandoned. The
+		// sequence also invalidates the preceding run's deferred end and recovery,
+		// so a tagged prompt cannot advance it until its own claim.
+		if (!tagged) this.#promptSequence++;
 		const setupAbort = new AbortController();
 		this.#turnSetupAbortControllers.add(setupAbort);
 		const setupSignal = admission ? AbortSignal.any([setupAbort.signal, admission.signal]) : setupAbort.signal;
 		// What this prompt's preparation committed, until the prompt's run goes live.
 		let unstartedRun: { systemPrompt: string[] | undefined } | undefined;
 		let reservedNextTurnMessages: CustomMessage[] | undefined;
+		let claimedSequence: number | undefined;
+		let checkedModel: Model | undefined;
+		let taggedTodoDirective: QueuedToolChoiceDirective | undefined;
+		let taggedThinkingDirective: QueuedToolChoiceDirective | undefined;
+		let taggedEagerTodo = options?.taggedEager?.todo;
+		const resetRunState = () => {
+			this.#todo.resetCycle();
+			this.#resetPromptMaintenanceState();
+			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
+		};
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary();
@@ -12061,8 +12153,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (autoPrewalkTask) await this.#prewalk.beginAutoTask();
 			if (admission?.withdrawn) return false;
 			const autoPrewalk = autoPrewalkTask ? this.#prewalk.classifyAuto(expandedText, setupSignal) : undefined;
-			if (!(await logger.time("prompt:usagePreflight", () => this.#runUsageAwarePreflightForNextModelCall())))
-				return false;
+			const allowed = await logger.time("prompt:usagePreflight", () =>
+				tagged
+					? this.#runUsageAwarePreflight().then(allowed => {
+							if (allowed) checkedModel = this.model;
+							return allowed;
+						})
+					: this.#runUsageAwarePreflightForNextModelCall(),
+			);
+			if (!allowed) return false;
 			// A capped session hands the prompt back rather than start a run whose first request it refuses.
 			if (this.#refuseOverCostCap()) return false;
 			// Flush any pending bash messages before the new prompt
@@ -12073,9 +12172,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#ircAwaitingAssignment = false;
 			this.#recordWithoutTurn(this.#irc.drainPending());
 
-			this.#todo.resetCycle();
-			this.#resetPromptMaintenanceState();
-			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
+			if (!tagged) resetRunState();
 
 			// Validate model
 			const model = this.model;
@@ -12278,7 +12375,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					messages.push(planMessage);
 					// The first-turn eager todo reminder was built before this task armed. Like a configured
 					// prewalk (#10510), the plan nudge owns todo creation, so the reminder would contradict it.
-					this.#toolChoiceQueue.removeByLabel("eager-todo");
+					if (tagged) taggedEagerTodo = undefined;
+					else this.#toolChoiceQueue.removeByLabel("eager-todo");
 					const eager = messages.findIndex(
 						candidate => candidate.role === "custom" && candidate.customType === EAGER_TODO_PRELUDE_MESSAGE_TYPE,
 					);
@@ -12310,22 +12408,66 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			].filter(notice => notice !== undefined);
 			if (hiddenNotices.length > 0) messages.splice(hiddenNoticeIndex, 0, ...hiddenNotices);
 
-			const agentPromptOptions: AgentPromptOptions | undefined =
-				options?.toolChoice || inputContext ? { toolChoice: options?.toolChoice, inputContext } : undefined;
-			const pendingMessages = previewMessages?.length ? [...messages, ...previewMessages] : messages;
-			const nonMessageTokens = computeNonMessageTokens(this, this.agent.tokenizer, this.settings.revision);
-			const contextWindow = this.model?.contextWindow ?? 0;
-			const breakdown = this.getContextBreakdown({ contextWindow, pendingMessages });
-			const promptTokens =
-				breakdown?.usedTokens ??
-				nonMessageTokens +
-					this.agent.tokenizer.countMessages(this.messages) +
-					this.agent.tokenizer.countMessages(pendingMessages);
-			this.#stats.setPendingSnapshot({
-				promptTokens,
-				nonMessageTokens,
-				cutoffCount: this.messages.length + pendingMessages.length,
-			});
+			const publishSnapshot = () => {
+				const pendingMessages = previewMessages?.length ? [...messages, ...previewMessages] : messages;
+				const nonMessageTokens = computeNonMessageTokens(this, this.agent.tokenizer, this.settings.revision);
+				const contextWindow = this.model?.contextWindow ?? 0;
+				const breakdown = this.getContextBreakdown({ contextWindow, pendingMessages });
+				const promptTokens =
+					breakdown?.usedTokens ??
+					nonMessageTokens +
+						this.agent.tokenizer.countMessages(this.messages) +
+						this.agent.tokenizer.countMessages(pendingMessages);
+				this.#stats.setPendingSnapshot({
+					promptTokens,
+					nonMessageTokens,
+					cutoffCount: this.messages.length + pendingMessages.length,
+				});
+			};
+			const agentPromptOptions: AgentPromptOptions | undefined = tagged
+				? {
+						toolChoice: options?.toolChoice,
+						inputContext,
+						onClaimed: () => {
+							claimedSequence = ++this.#promptSequence;
+							resetRunState();
+							this.#usagePreflightReadyForNextModelCall = true;
+							this.#usagePreflightReadyModel = checkedModel;
+							this.#promptSentWithheldChanges = true;
+							const eager = options?.taggedEager;
+							if (eager) {
+								const forcedByUser = this.#toolChoiceQueue
+									.inspect()
+									.some(label => label === "user-force" || label.startsWith("user-force-requeued"));
+								if (eager.externalThinking && !forcedByUser) {
+									taggedThinkingDirective = this.#toolChoiceQueue.pushOnce(eager.externalThinking, {
+										label: "external-thinking",
+										now: true,
+									});
+								}
+								if (forcedByUser || this.messages.some(record => record.role === "user")) {
+									for (const prelude of [taggedEagerTodo?.message, eager.task]) {
+										if (!prelude) continue;
+										const index = messages.indexOf(prelude);
+										if (index >= 0) messages.splice(index, 1);
+									}
+								} else if (taggedEagerTodo?.toolChoice) {
+									taggedTodoDirective = this.#toolChoiceQueue.pushOnce(taggedEagerTodo.toolChoice, {
+										label: "eager-todo",
+									});
+								}
+							}
+							publishSnapshot();
+							options?.onTaggedClaim?.();
+						},
+						canReplayToolChoice: () =>
+							!this.#toolChoiceQueue.isInFlight(taggedThinkingDirective) &&
+							!this.#toolChoiceQueue.isInFlight(taggedTodoDirective),
+					}
+				: options?.toolChoice || inputContext
+					? { toolChoice: options?.toolChoice, inputContext }
+					: undefined;
+			if (!tagged) publishSnapshot();
 			try {
 				const dispatched = await this.#recovery.promptAgentWithIdleRetry(
 					messages,
@@ -12335,13 +12477,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#wakeDispatchLiveWaiters();
 						unstartedRun = undefined;
 						options?.followUpBatch?.release();
-						this.#promptSentWithheldChanges = true;
+						if (!tagged) this.#promptSentWithheldChanges = true;
 					},
 					admission,
 				);
 				if (!dispatched) return false;
 			} finally {
-				this.#stats.setPendingSnapshot(undefined);
+				if (!tagged || (claimedSequence !== undefined && claimedSequence === this.#promptSequence)) {
+					this.#stats.setPendingSnapshot(undefined);
+				}
+				if (taggedThinkingDirective) this.#toolChoiceQueue.remove(taggedThinkingDirective);
+				if (taggedTodoDirective) this.#toolChoiceQueue.remove(taggedTodoDirective);
 			}
 			if (!options?.skipPostPromptRecoveryWait) {
 				await this.#waitForPostPromptRecovery(generation);
@@ -12355,13 +12501,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				this.#pendingNextTurnMessages = [...reservedNextTurnMessages, ...this.#pendingNextTurnMessages];
 			}
+			if (tagged && claimedSequence === undefined) this.#taggedInputEffects.delete(message);
 			// A staged prompt that did not claim a run never installed an override.
 			if (!admission) this.#tools.clearTurnSystemPromptOverride();
 			// A prompt that committed its preparation and ended before its run went live (a bail after an abort, a
 			// setup step that failed) leaves no run for that preparation to govern. One committed since is a later run's.
 			if (unstartedRun !== undefined && this.#preparedRun === unstartedRun) this.#preparedRun = undefined;
-			this.#usagePreflightReadyForNextModelCall = false;
-			this.#promptSentWithheldChanges = false;
+			if (!tagged || (claimedSequence !== undefined && claimedSequence === this.#promptSequence)) {
+				this.#usagePreflightReadyForNextModelCall = false;
+				this.#promptSentWithheldChanges = false;
+			}
 			// Client ownership is released by #prompt's bracket, which settles
 			// after this frame returns; its wake re-checks parked steers
 			// against zero.
@@ -12758,6 +12907,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Caller correlation id recorded as `tag` on the queued user message. */
 			tag?: string;
 			inputAdmission?: QueuedInputAdmission;
+			inputEffects?: TaggedInputEffects;
 			/**
 			 * Set only when image normalization and the vision description already
 			 * ran for this prompt; its presence suppresses both here. Companions
@@ -12820,7 +12970,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// user-driven (#resumeStrandedIrcAsides folds it into context, see #strandedRecordWakes)
 		// until the next deliberate steer/follow-up/prompt, matching the
 		// sendCustomMessage aside path (queueAside), which never touches this flag.
-		if (mode !== "aside") this.#advisors.autoResumeSuppressed = false;
+		const inputEffects = options?.inputEffects;
+		const resumeAtInterrupt = this.#userInterruptCount;
+		if (!inputEffects && mode !== "aside") this.#advisors.autoResumeSuppressed = false;
 		// The pre-dispatch re-check in prompt() arrives with normalization and the
 		// vision description already done — reuse them instead of paying a second
 		// vision-model request for the same attachment.
@@ -12872,6 +13024,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...tagField,
 			};
 			this.#bindInputModelMentions(options?.inputAdmission, userMessage);
+			if (inputEffects) this.#taggedInputEffects.set(userMessage, inputEffects);
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
 			options?.inputAdmission?.finish(true);
@@ -12895,6 +13048,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText,
 			tagField,
 			options?.inputAdmission,
+			inputEffects ? { ...inputEffects, resumeAtInterrupt } : undefined,
 		);
 		if (options?.nextRun) {
 			for (const message of queued) this.#nextRunSteers.add(message);
@@ -12928,6 +13082,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		/** The caller's `tag`, already shaped for spreading, or undefined when it sent none. */
 		tagField?: { tag: string },
 		inputAdmission?: QueuedInputAdmission,
+		inputEffects?: TaggedInputEffects,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage =
@@ -12935,6 +13090,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? { role: "user", content, attribution, timestamp, ...tagField }
 				: { role: "user", content, steering: true, attribution, timestamp, ...tagField };
 		this.#bindInputModelMentions(inputAdmission, userMessage);
+		if (inputEffects) this.#taggedInputEffects.set(userMessage, inputEffects);
 		inputAdmission?.finish(true);
 		this.#queuedMessageRawText.set(userMessage, rawText);
 		const group = [...companions, userMessage];
@@ -13207,11 +13363,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// why a queued user steer stranded behind a preserved advisor card (or a flushed IRC aside
 		// / eval execution record) still resumes — no tail-role enumeration needed.
 		if (this.#hasDrainableSteer()) return true;
-		// Follow-up-only auto-resume stays suppressed while a deliberate user interrupt is in effect
-		// (#advisorAutoResumeSuppressed, cleared on the next user prompt or manual retry): the user
-		// stopped, so their queued follow-up waits for an explicit resume — even if an interleaving
-		// IRC wake turn has since left a provider-valid tail.
-		if (this.#advisors.autoResumeSuppressed) return false;
+		// A prior interrupt leaves ordinary follow-ups dormant. Only a fresh tagged
+		// input in the actual delivery batch may provisionally authorize this wake.
+		if (this.#advisors.autoResumeSuppressed) {
+			return this.#canWakeForTaggedFollowUp(this.agent.peekNextFollowUpBatch());
+		}
 		// Follow-up-only resume has no steer to inject, so Agent.continue() continues from the
 		// existing context tail — which must itself be a valid provider tail. An injected
 		// non-conversational tail (advisor card → `developer`, bash/python execution) would make
@@ -13220,6 +13376,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const last = messages[messages.length - 1];
 		return last?.role === "assistant" || last?.role === "toolResult";
 	}
+
+	#canWakeForTaggedFollowUp = (batch: readonly AgentMessage[]): boolean => {
+		if (
+			this.#queuedMessageDrainBlocked ||
+			this.#modeExitDrainSuppressionDepth > 0 ||
+			this.#acpDefersAgentInitiatedTurns() ||
+			this.isRetrying ||
+			!batch.some(message => this.#taggedInputEffects.get(message)?.resumeAtInterrupt === this.#userInterruptCount)
+		) {
+			return false;
+		}
+		const messages = this.agent.state.messages;
+		const last = messages.at(-1);
+		return last?.role === "toolResult" || (last?.role === "assistant" && !unpairedToolCallTail(messages));
+	};
 
 	/** Whether the steering queue holds a message other than a next-run steer. */
 	#hasDrainableSteer(): boolean {
@@ -13498,6 +13669,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 			inputAdmission?: QueuedInputAdmission;
+			inputEffects?: TaggedInputEffects;
 		},
 	): Promise<void> {
 		// Captured before the normalization await below — see #sessionGeneration's doc comment.
@@ -13535,6 +13707,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: await this.#buildSkillImageDescriptionNotice(normalizedAppMessage, options?.inputAdmission?.signal);
 		if (options?.inputAdmission?.withdrawn) return;
 		this.#bindInputModelMentions(options?.inputAdmission, normalizedAppMessage);
+		if (options?.inputEffects) this.#taggedInputEffects.set(normalizedAppMessage, options.inputEffects);
 		if (deliverAs === "aside") {
 			if ((await this.#sessionGenerationChanged(sessionGeneration)) || options?.inputAdmission?.withdrawn) return;
 			options?.inputAdmission?.finish(true);
@@ -14055,6 +14228,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			companions: readonly AgentMessage[],
 		): void => {
 			this.#dropInputModelMentions(message);
+			this.#taggedInputEffects.delete(message);
 			withdrawn.push({ tag: queuedInputTag(message)!, queue, state, message, companions });
 		};
 		const batches = this.agent.peekUndeliveredQueuedBatches();
@@ -14731,6 +14905,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const asides = this.#drainedAsideRun?.pending;
 		for (const message of messages) {
 			asides?.delete(message);
+			const effects = this.#taggedInputEffects.get(message);
+			if (effects) {
+				this.#taggedInputEffects.delete(message);
+				const resume = effects.resumeAtInterrupt === this.#userInterruptCount;
+				if (effects.budget !== undefined) this.#beginInputBudget(effects.budget);
+				effects.discardDeferredPlanChoice?.();
+				if (effects.noteUserTurn) this.#noteUserTurn(resume);
+				else if (resume) this.#advisors.autoResumeSuppressed = false;
+			}
 			if (message.role === "custom" && message.customType === PLAN_MODE_REFERENCE_MESSAGE_TYPE) {
 				this.#unrecordedPlanReferences.delete(message);
 				if (replacements?.get(message)?.length !== 0) this.#planReferenceSent = true;

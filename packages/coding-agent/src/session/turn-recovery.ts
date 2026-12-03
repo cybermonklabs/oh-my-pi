@@ -4713,6 +4713,16 @@ export class TurnRecovery {
 		admission?: QueuedInputAdmission,
 	): Promise<boolean> {
 		const deadline = Date.now() + 30_000;
+		const claimOptions = admission
+			? {
+					...options,
+					onClaimed: () => {
+						// A successful synchronous claim is the withdrawal cutoff.
+						admission.finish(true);
+						options?.onClaimed?.();
+					},
+				}
+			: options;
 		for (;;) {
 			if (admission?.withdrawn) return false;
 			// A claim whose synchronous prefix throws (busy agent, missing
@@ -4723,13 +4733,10 @@ export class TurnRecovery {
 			// still surfaces at the await below.
 			let claimFailed = false;
 			try {
-				const canClaim = admission !== undefined && !this.#host.agent.state.isStreaming;
-				const claim = this.#host.agent.prompt(messages, options).then(undefined, error => {
+				const claim = this.#host.agent.prompt(messages, claimOptions).then(undefined, error => {
 					claimFailed = true;
 					throw error;
 				});
-				// A successful claim sets streaming before yielding, so the input stops being admitting now.
-				if (canClaim && this.#host.agent.state.isStreaming) admission.finish(true);
 				// One microtask turn: an already-rejected promise's reaction
 				// job is queued ahead of this await's continuation, so
 				// `claimFailed` is settled by the time we resume.

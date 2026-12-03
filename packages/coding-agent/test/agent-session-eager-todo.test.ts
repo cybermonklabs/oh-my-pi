@@ -8,6 +8,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { AgentSession, type AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -15,7 +16,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as titleDriftClassifier from "@oh-my-pi/pi-coding-agent/session/title-drift-classifier";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
-import { setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
+import * as fileMentions from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
+import { setInteractiveHost, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 type ObservedPromptCall = {
@@ -112,6 +114,7 @@ describe("AgentSession eager todo enforcement", () => {
 	): Promise<void> {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const useThink = settingsOverride.externalThinking === true;
 
 		const modelRegistry = sharedModelRegistry;
 		const settings = Settings.isolated({
@@ -141,13 +144,15 @@ describe("AgentSession eager todo enforcement", () => {
 			parameters: type({}),
 			execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
 		};
+		const mockThinkTool: AgentTool = { ...mockBashTool, name: "think", label: "Think" };
+		const tools = [todoTool, mockBashTool, ...(useThink ? [mockThinkTool] : [])];
 
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: {
-				model,
+				model: useThink ? { ...model, reasoning: false } : model,
 				systemPrompt: ["Test"],
-				tools: [todoTool, mockBashTool],
+				tools,
 				messages: [],
 			},
 			convertToLlm,
@@ -182,6 +187,7 @@ describe("AgentSession eager todo enforcement", () => {
 			[todoTool.name, todoTool as unknown as AgentTool],
 			[mockBashTool.name, mockBashTool],
 		]);
+		if (useThink) toolRegistry.set(mockThinkTool.name, mockThinkTool);
 
 		session = new AgentSession({
 			agent,
@@ -245,6 +251,81 @@ describe("AgentSession eager todo enforcement", () => {
 		if (previousNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
 		else Bun.env.PI_NO_TITLE = previousNoTitle;
 		tempDir.removeSync();
+	});
+
+	it.each([
+		{ externalThinking: false, expected: "todo" },
+		{ externalThinking: true, expected: "think" },
+	])(
+		"gives a claimed tagged prompt its own eager $expected choice and observation",
+		async ({ externalThinking, expected }) => {
+			await recreateSession({ externalThinking });
+			const observation: string[] = [];
+			const settled = Promise.withResolvers<void>();
+			session.setIrcWakeTurnObserver(records => {
+				observation.push(...records.map(getMessageText));
+				return () => settled.resolve();
+			});
+			expect(await sendSessionUserInput(session, "list all work trees", { tag: "bridge-msg-1" })).toEqual({
+				handled: "prompt",
+			});
+			await withTimeout(settled.promise, 2_000, "claimed prompt was not observed");
+			expect(observedCalls[0]?.toolChoice).toBe(expected);
+			expect(observation).toEqual(["list all work trees"]);
+			expect(session.toolChoiceQueue.inspect()).not.toContain("eager-todo");
+			expect(session.toolChoiceQueue.inspect()).not.toContain("external-thinking");
+		},
+	);
+
+	it("keeps eager choices and observation out of a competing run during tagged busy retry", async () => {
+		await recreateSession({ externalThinking: true });
+		const { agent } = session;
+		const retryWaiting = Promise.withResolvers<void>();
+		const releaseCompeting = Promise.withResolvers<void>();
+		const waitForIdle = agent.waitForIdle.bind(agent);
+		const idle = vi.spyOn(agent, "waitForIdle").mockImplementation(() => {
+			if (agent.state.isStreaming) retryWaiting.resolve();
+			return waitForIdle();
+		});
+		const removeGate = agent.addBeforeModelCallHook(async (_signal, context) => {
+			if (context.messages.some(message => getMessageText(message) === "competing work")) {
+				await releaseCompeting.promise;
+			}
+		});
+		const observedTurns: string[] = [];
+		session.setIrcWakeTurnObserver(records => {
+			observedTurns.push(...records.map(getMessageText));
+			return () => {};
+		});
+		let competing: Promise<void> | undefined;
+		const read = vi.spyOn(fileMentions, "generateFileMentionMessages").mockImplementationOnce(async () => {
+			session.setForcedToolChoice("bash");
+			competing = agent.prompt("competing work");
+			return [];
+		});
+		const sending = sendSessionUserInput(session, "list the work trees in @notes.md", { tag: "bridge-msg-1" });
+		try {
+			await withTimeout(retryWaiting.promise, 2_000, "tagged prompt did not enter the busy retry");
+			expect(observedTurns).toEqual([]);
+			expect(session.toolChoiceQueue.inspect()).not.toContain("external-thinking");
+			expect(session.toolChoiceQueue.inspect()).not.toContain("eager-todo");
+			expect(session.withdrawQueued(["bridge-msg-1"]).withdrawn).toEqual([
+				expect.objectContaining({ state: "admitting" }),
+			]);
+			releaseCompeting.resolve();
+			await competing;
+			expect(await sending).toEqual({ handled: "withdrawn" });
+			expect(observedCalls).toHaveLength(1);
+			expect(observedCalls[0]?.toolChoice).toBe("bash");
+			expect(observedCalls[0]?.messageTexts).toEqual(["competing work"]);
+			expect(observedTurns).toEqual([]);
+		} finally {
+			read.mockRestore();
+			idle.mockRestore();
+			removeGate();
+			releaseCompeting.resolve();
+			await Promise.all([competing, sending]);
+		}
 	});
 
 	it("prepends a hidden eager todo reminder without repeating the prompt text", async () => {

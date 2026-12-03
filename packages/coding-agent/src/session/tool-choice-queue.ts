@@ -85,6 +85,7 @@ interface PendingInvoker {
 
 export class ToolChoiceQueue {
 	#queue: ToolChoiceDirective[] = [];
+	#skippedLabel: string | undefined;
 	/**
 	 * In-flight yield awaiting resolve()/reject(). May outlive the run that
 	 * claimed it: a pre-model gate stop ends the run without a `turn_end`, and
@@ -106,15 +107,15 @@ export class ToolChoiceQueue {
 
 	// ── Push ──────────────────────────────────────────────────────────────
 
-	pushOnce(choice: ToolChoice, options?: PushOptions): void {
-		this.push(onceGen(choice), options);
+	pushOnce(choice: ToolChoice, options?: PushOptions): ToolChoiceDirective {
+		return this.push(onceGen(choice), options);
 	}
 
 	pushSequence(choices: ToolChoice[], options?: PushOptions): void {
 		this.push(choices, options);
 	}
 
-	push(generator: Iterable<ToolChoice>, options?: PushOptions): void {
+	push(generator: Iterable<ToolChoice>, options?: PushOptions): ToolChoiceDirective {
 		const directive: ToolChoiceDirective = {
 			generator: generator[Symbol.iterator](),
 			label: options?.label ?? "anonymous",
@@ -129,6 +130,7 @@ export class ToolChoiceQueue {
 		} else {
 			this.#queue.push(directive);
 		}
+		return directive;
 	}
 
 	// ── Consume ───────────────────────────────────────────────────────────
@@ -138,17 +140,32 @@ export class ToolChoiceQueue {
 	 * as in-flight until resolve() or reject() is called.
 	 */
 	nextToolChoice(): ToolChoice | undefined {
-		while (this.#queue.length > 0) {
-			const head = this.#queue[0]!;
+		for (let index = 0; index < this.#queue.length;) {
+			const head = this.#queue[index]!;
+			if (head.label === this.#skippedLabel) {
+				index++;
+				continue;
+			}
 			const result = head.generator.next();
 			if (result.done) {
-				this.#queue.shift();
+				this.#queue.splice(index, 1);
 				continue;
 			}
 			this.#inFlight = { directive: head, yielded: result.value, invoked: false };
 			return result.value;
 		}
 		return undefined;
+	}
+
+	/** Hide a directive for one synchronous selection without consuming it. */
+	withoutLabel<T>(label: string, select: () => T): T {
+		const previous = this.#skippedLabel;
+		this.#skippedLabel = label;
+		try {
+			return select();
+		} finally {
+			this.#skippedLabel = previous;
+		}
 	}
 
 	// ── Lifecycle ─────────────────────────────────────────────────────────
@@ -214,6 +231,14 @@ export class ToolChoiceQueue {
 		return this.#inFlight !== undefined;
 	}
 
+	isInFlight(directive: ToolChoiceDirective | undefined): boolean {
+		return directive !== undefined && this.#inFlight?.directive === directive;
+	}
+
+	isInFlightLabel(label: string): boolean {
+		return this.#inFlight?.directive.label === label;
+	}
+
 	/** Return the in-flight directive's onInvoked handler and mark it when called. */
 	peekInFlightInvoker(): ((input: unknown) => Promise<unknown> | unknown) | undefined {
 		const inFlight = this.#inFlight;
@@ -277,6 +302,13 @@ export class ToolChoiceQueue {
 			this.reject("removed");
 		}
 		this.#queue = this.#queue.filter(d => d.label !== label);
+	}
+
+	/** Remove the exact directive installed by a run, not another run's matching label. */
+	remove(directive: ToolChoiceDirective): void {
+		if (this.isInFlight(directive)) this.reject("removed");
+		const index = this.#queue.indexOf(directive);
+		if (index >= 0) this.#queue.splice(index, 1);
 	}
 
 	/** Empty the queue and reject any in-flight yield. */

@@ -645,7 +645,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * reminder pays no message-cache invalidation), or `undefined` to fall back
 	 * to the static `toolChoice`.
 	 */
-	getToolChoice?: () => ToolChoiceDirective | undefined;
+	getToolChoice?: (inputs?: readonly AgentMessage[]) => ToolChoiceDirective | undefined;
 
 	/**
 	 * Soft-requirement lifecycle retained by the host when a pre-model-call

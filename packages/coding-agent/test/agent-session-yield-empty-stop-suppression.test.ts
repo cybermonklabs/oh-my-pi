@@ -15,9 +15,14 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { SessionStatsTracker } from "@oh-my-pi/pi-coding-agent/session/session-stats";
+import { TodoTracker } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
@@ -267,5 +272,62 @@ describe("AgentSession yield empty-stop suppression", () => {
 		expect(reminderMessages(session.agent.state.messages)).toHaveLength(1);
 		expect(assistantText(session.agent.state.messages)).toContain("recovered after IRC retry");
 		expect(observerEvents).toEqual(["started", "agent_end:3", "finished:3"]);
+	});
+
+	it("keeps the preparation bracket without resetting a competing run's counters or starting an observer", async () => {
+		const { session, mock } = await createHarness([{ content: ["independent result"] }]);
+		const { agent } = session;
+		const competitorEntered = Promise.withResolvers<void>();
+		const retryWaiting = Promise.withResolvers<void>();
+		const releaseCompeting = Promise.withResolvers<void>();
+		const removeGate = agent.addBeforeModelCallHook(async () => {
+			competitorEntered.resolve();
+			await releaseCompeting.promise;
+		});
+		let competing: Promise<void> | undefined;
+		const flushPending = BashRunner.prototype.flushPending;
+		vi.spyOn(BashRunner.prototype, "flushPending").mockImplementationOnce(async function (this: BashRunner) {
+			competing = agent.prompt("independent work");
+			await competitorEntered.promise;
+			await flushPending.call(this);
+		});
+		const waitForIdle = agent.waitForIdle.bind(agent);
+		vi.spyOn(agent, "waitForIdle").mockImplementation(() => {
+			if (agent.state.isStreaming) retryWaiting.resolve();
+			return waitForIdle();
+		});
+		const resetRecovery = vi.spyOn(TurnRecovery.prototype, "resetForNewPrompt");
+		const acceptEmptyStop = vi.spyOn(TurnRecovery.prototype, "setAcceptTerminalEmptyStop");
+		const resetTodo = vi.spyOn(TodoTracker.prototype, "resetCycle");
+		const resetMaintenance = vi.spyOn(SessionMaintenance.prototype, "resetForNewPrompt");
+		const snapshot = vi.spyOn(SessionStatsTracker.prototype, "setPendingSnapshot");
+		const observer = vi.fn(() => undefined);
+		session.setIrcWakeTurnObserver(observer);
+		const admitted = vi.fn(() => {
+			expect(session.isStreaming).toBe(true);
+			expect(agent.state.isStreaming).toBe(false);
+		});
+		const tag = "bridge-msg-1";
+		const inputAdmission = session.admitQueuedInput(tag, "steer");
+		const preparing = session.prompt("candidate work", { tag, inputAdmission, onPromptAdmitted: admitted });
+		try {
+			await withTimeout(retryWaiting.promise, 2_000, "tagged prompt did not enter the busy retry");
+			expect(admitted).toHaveBeenCalledTimes(1);
+			expect(session.withdrawQueued([tag]).withdrawn).toEqual([expect.objectContaining({ state: "admitting" })]);
+			releaseCompeting.resolve();
+			await Promise.all([preparing, competing]);
+			expect(mock.calls).toHaveLength(1);
+			expect(resetRecovery).not.toHaveBeenCalled();
+			expect(acceptEmptyStop).not.toHaveBeenCalled();
+			expect(resetTodo).not.toHaveBeenCalled();
+			expect(resetMaintenance).not.toHaveBeenCalled();
+			expect(snapshot).not.toHaveBeenCalled();
+			expect(observer).not.toHaveBeenCalled();
+		} finally {
+			removeGate();
+			releaseCompeting.resolve();
+			await Promise.all([preparing, competing]);
+			inputAdmission.finish();
+		}
 	});
 });

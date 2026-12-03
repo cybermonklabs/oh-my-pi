@@ -10,7 +10,7 @@
  *      terminal settle, bounded by PLAN_MODE_REMINDER_MAX (then yields to the
  *      user), and either decision tool resets the counter.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import {
 	Agent,
@@ -31,7 +31,8 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { sendSessionUserInput } from "../src/extensibility/extensions/send-user-input-handler";
 import planModeReminderPrompt from "../src/prompts/system/plan-mode-tool-decision-reminder.md" with { type: "text" };
 
 /** A stable, literal (non-templated) line of the reminder prompt, so the test
@@ -141,6 +142,7 @@ describe("AgentSession plan-mode convergence", () => {
 			initialPlanTools?: string[];
 			xdev?: boolean;
 			rebuildGate?: { fail: boolean };
+			observeToolChoice?: boolean;
 			deviceOnlyWrite?: boolean;
 		},
 	): Promise<PlanHarness> {
@@ -180,6 +182,7 @@ describe("AgentSession plan-mode convergence", () => {
 				tools: initialTools,
 				messages: [],
 			},
+			getToolChoice: options?.observeToolChoice ? () => session?.nextToolChoiceDirective() : undefined,
 			streamFn: mock.stream,
 		});
 		const currentAgent = agent;
@@ -339,6 +342,52 @@ describe("AgentSession plan-mode convergence", () => {
 
 		expect(countReminders(harness.session.agent.state.messages)).toBe(2);
 		expect(harness.mock.calls.length).toBe(4);
+	});
+
+	it.each([
+		{ name: "keeps the real plan reminder's forced choice when a tagged steer is withdrawn", withdraw: true },
+		{ name: "omits the real plan reminder's forced choice when its tagged replacement records", withdraw: false },
+	])("$name", async ({ withdraw }) => {
+		const { session, mock } = await createPlanSession(
+			[
+				{ content: ["drafting the plan"] },
+				{ content: ["working from the reminder or the new input"] },
+				{ content: ["finishing the decision"] },
+			],
+			{ observeToolChoice: true },
+		);
+		const { agent } = session;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const continueAgent = agent.continue.bind(agent);
+		const held = spyOn(agent, "continue").mockImplementationOnce(async (...args) => {
+			entered.resolve();
+			await release.promise;
+			await continueAgent(...args);
+		});
+		const running = session.prompt("make a plan");
+		try {
+			await withTimeout(entered.promise, 2_000, "plan reminder did not schedule a continuation");
+			expect(countReminders(session.messages)).toBe(1);
+			expect(session.toolChoiceQueue.inspect()).toContain("plan-mode-decision");
+			expect(await sendSessionUserInput(session, "revise the proposed plan", { tag: "bridge-msg-1" })).toEqual({
+				handled: "prompt",
+			});
+			expect(session.toolChoiceQueue.inspect()).toContain("plan-mode-decision");
+			if (withdraw) expect(session.withdrawQueued(["bridge-msg-1"]).withdrawn).toHaveLength(1);
+			release.resolve();
+			await running;
+			await session.waitForIdle();
+			const nextCall = mock.calls[1];
+			expect(nextCall).toBeDefined();
+			expect(nextCall?.options?.toolChoice).toBe(withdraw ? "required" : undefined);
+			const inputRecorded = session.messages.some(message => messageText(message) === "revise the proposed plan");
+			expect(inputRecorded).toBe(!withdraw);
+		} finally {
+			held.mockRestore();
+			release.resolve();
+			await running;
+		}
 	});
 
 	it("T3c: an ask call resets the convergence counter", async () => {
