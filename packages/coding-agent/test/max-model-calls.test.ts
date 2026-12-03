@@ -383,7 +383,7 @@ it("(d) uses the live run's remaining call for a follow-up and refuses the next 
 	expect(JSON.stringify(harness.provider.calls[1]?.context.messages)).toContain(followUpText);
 });
 
-it("(e) resets on new, committed switch, fork, branch, and clear, but not on reload, rollback, or cancellation", async () => {
+it("(e) resets on new, committed switch, and clear, but keeps the count on forks, branches, reload, and rollback", async () => {
 	const runtime = new ExtensionRuntime();
 	const cancelFork = vi.fn(() => ({ cancel: true }));
 	const extension = await loadExtensionFromFactory(
@@ -443,8 +443,8 @@ it("(e) resets on new, committed switch, fork, branch, and clear, but not on rel
 	expect(await session.resetSessionContext()).toBeDefined();
 	await continueAfter("Cleared context", 4);
 
-	for (const kind of ["whole fork", "entry fork", "branch"] as const) {
-		await using forked = createSession([transient, answer, pause], makeSettings(1, { "retry.enabled": false }), {
+	for (const kind of ["whole fork", "entry fork", "branch", "/btw branch"] as const) {
+		await using forked = createSession([transient, pause, answer], makeSettings(1, { "retry.enabled": false }), {
 			persistent: true,
 		});
 		const current = forked.session;
@@ -462,7 +462,7 @@ it("(e) resets on new, committed switch, fork, branch, and clear, but not on rel
 				.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
 			if (!failed) throw new Error("Expected a failed assistant message to fork at");
 			expect(await current.fork(failed.id)).toBe(true);
-		} else {
+		} else if (kind === "branch") {
 			// Branching starts before the selected user message, leaving the failed turn for /retry.
 			const draft = current.sessionManager.appendMessage({
 				role: "user",
@@ -470,71 +470,30 @@ it("(e) resets on new, committed switch, fork, branch, and clear, but not on rel
 				timestamp: Date.now(),
 			});
 			expect((await current.branch(draft)).cancelled).toBe(false);
+		} else {
+			const leaf = current.sessionManager.getLeafId();
+			if (!leaf) throw new Error("Expected a leaf to branch /btw from");
+			// Give the SDK branch a retryable tail so /retry reaches the model call gate.
+			const interruptedReply = { ...createAssistantMessage("Partial reply."), stopReason: "aborted" } as const;
+			const result = await current.branchFromBtw(
+				"Check the result.",
+				interruptedReply,
+				leaf,
+				current.sessionManager.getSessionId(),
+			);
+			expect(result.cancelled).toBe(false);
 		}
 		expect(current.sessionFile).toBeDefined();
 		expect(current.sessionFile).not.toBe(source);
 		expect(await current.retry()).toBe(true);
 		await current.waitForIdle();
-		expect(forked.provider.calls).toHaveLength(2);
-		expect(current.requestCapRefusal).toBeUndefined();
+		expect(forked.provider.calls, kind).toHaveLength(1);
+		expect(current.requestCapRefusal?.code).toBe("model_call_cap");
 
 		const eventsBeforeNextPrompt = forked.events.length;
 		expectRefusal(await forked.prompt("next"), forked.events.slice(eventsBeforeNextPrompt), 1);
-		expect(forked.provider.calls).toHaveLength(3);
+		expect(forked.provider.calls, kind).toHaveLength(2);
 	}
-});
-
-it("(e) keeps a call spent while the whole fork's session_switch hook is waiting", async () => {
-	const hookStarted = Promise.withResolvers<void>();
-	const finishHook = Promise.withResolvers<void>();
-	const toolStarted = Promise.withResolvers<void>();
-	const finishTool = Promise.withResolvers<void>();
-	const runtime = new ExtensionRuntime();
-	const extension = await loadExtensionFromFactory(
-		api => {
-			api.on("session_switch", async event => {
-				if (event.reason !== "fork") return;
-				hookStarted.resolve();
-				await finishHook.promise;
-			});
-		},
-		process.cwd(),
-		new EventBus(),
-		runtime,
-		"pause-fork-hook",
-	);
-	await using harness = createSession([callTool("during-fork"), answer], makeSettings(1), {
-		persistent: true,
-		waitForTool: () => {
-			toolStarted.resolve();
-			return finishTool.promise;
-		},
-		extensionRunner: (manager, registry) =>
-			new ExtensionRunner([extension], runtime, manager.getCwd(), manager, registry),
-	});
-	const { session, provider, events } = harness;
-	await session.sessionManager.ensureOnDisk();
-	const source = session.sessionFile;
-	const forking = session.fork();
-	const prompting = withTimeout(hookStarted.promise, 1000, "Fork did not reach session_switch").then(() =>
-		harness.prompt(),
-	);
-	try {
-		await withTimeout(toolStarted.promise, 1000, "Prompt did not start a tool during session_switch");
-		expect(session.sessionFile).toBeDefined();
-		expect(session.sessionFile).not.toBe(source);
-		expect(provider.calls).toHaveLength(1);
-		finishHook.resolve();
-		expect(await forking).toBe(true);
-	} finally {
-		finishHook.resolve();
-		finishTool.resolve();
-		await Promise.allSettled([forking, prompting]);
-	}
-
-	const frame = await prompting;
-	expect(provider.calls).toHaveLength(1);
-	expectRefusal(frame, events, 1);
 });
 
 it("(e) refuses a retry in the restored file after a nested fork and switch rollback", async () => {
@@ -567,6 +526,48 @@ it("(e) refuses a retry in the restored file after a nested fork and switch roll
 	expect(await session.retry()).toBe(true);
 	await session.waitForIdle();
 	expect(provider.calls).toHaveLength(1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+it("(e) keeps a source-file call spent while a malformed switch target is waiting to be read", async () => {
+	await using harness = createSession([transient, answer, answer], makeSettings(2, { "retry.enabled": false }), {
+		persistent: true,
+	});
+	const { session, provider } = harness;
+	expect((await harness.prompt()).error?.message).toContain("overloaded_error");
+	const source = session.sessionFile;
+	expect(source).toBeDefined();
+	expect(provider.calls).toHaveLength(1);
+
+	using targetDir = TempDir.createSync("@omp-model-call-malformed-switch-");
+	const target = path.join(targetDir.path(), "malformed.jsonl");
+	await Bun.write(target, "{broken header\n");
+	const manager = session.sessionManager;
+	const setSessionFile = manager.setSessionFile.bind(manager);
+	const readStarted = Promise.withResolvers<void>();
+	const finishRead = Promise.withResolvers<void>();
+	vi.spyOn(manager, "setSessionFile").mockImplementationOnce(async file => {
+		readStarted.resolve();
+		await finishRead.promise;
+		await setSessionFile(file);
+	});
+
+	const switching = session.switchSession(target);
+	try {
+		await withTimeout(readStarted.promise, 1000, "Switch did not reach the target file read");
+		expect(session.sessionFile).toBe(source);
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+		expect(provider.calls).toHaveLength(2);
+	} finally {
+		finishRead.resolve();
+		await expect(switching).rejects.toThrow("session header is missing or malformed");
+	}
+
+	expect(session.sessionFile).toBe(source);
+	expect(await session.retry()).toBe(true);
+	await session.waitForIdle();
+	expect(provider.calls).toHaveLength(2);
 	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
 });
 
