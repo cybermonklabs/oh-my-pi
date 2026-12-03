@@ -49,28 +49,42 @@ const SONNET_ROUTE = "anthropic/claude-sonnet-4-5";
 const GLM = "openrouter/z-ai/glm-4.7";
 const FILTERED = "FILTERED-BY-THE-EXTENSION";
 
+/** What {@link filterRecorder}'s extension did with a filtered reply: the route it recorded, or why it could not. */
+interface FilterRecord {
+	route?: string;
+	untilMs?: number;
+	error?: string;
+}
+
 /**
  * An extension that reads a reply carrying {@link FILTERED} as a content filter's failure and records it
- * (`ctx.models.recordFailure`); `handled` resolves once it handled such a reply, recorded or not.
+ * on the serving route (`ctx.models.recordFailure(ctx.models.current())`, as pi-legion does); `handled`
+ * resolves with what it did once it handled such a reply.
  */
-function filterRecorder(): { extension: ExtensionFactory; handled: () => Promise<void> } {
-	let handled = Promise.withResolvers<void>();
+function filterRecorder(): { extension: ExtensionFactory; handled: () => Promise<FilterRecord> } {
+	let handled = Promise.withResolvers<FilterRecord>();
 	const extension: ExtensionFactory = pi => {
 		pi.on("agent_end", (event, ctx) => {
 			if (!JSON.stringify(event.messages).includes(FILTERED)) return;
+			const record: FilterRecord = {};
 			try {
 				const current = ctx.models.current();
-				if (current) ctx.models.recordFailure(current, { reason: "a content filter ended the reply" });
+				record.route = current && routeOf(current);
+				if (current)
+					record.untilMs = ctx.models.recordFailure(current, { reason: "a content filter ended the reply" });
+			} catch (error) {
+				record.error = String(error);
 			} finally {
-				handled.resolve();
+				handled.resolve(record);
 			}
 		});
 	};
 	return {
 		extension,
 		handled: async () => {
-			await withTimeout(handled.promise, 5_000, "The extension did not handle the filtered reply");
-			handled = Promise.withResolvers<void>();
+			const record = await withTimeout(handled.promise, 5_000, "The extension did not handle the filtered reply");
+			handled = Promise.withResolvers<FilterRecord>();
+			return record;
 		},
 	};
 }
@@ -108,10 +122,15 @@ describe("c-member-tests rows: review round 3 of the member (7f9a840a)", () => {
 		);
 
 		await turn(live, "Fail on Sol, then on the extension's filter");
-		await filter.handled();
+		const record = await filter.handled();
 		await turn(live, "After the extension's record");
 
-		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE, SONNET_ROUTE]);
+		expect({ routes: routesOf(requests), recorded: record.route, error: record.error }).toEqual({
+			routes: [SOL_ROUTE, OPUS_ROUTE, SONNET_ROUTE],
+			recorded: OPUS_ROUTE,
+			error: undefined,
+		});
+		expect(record.untilMs).toBeGreaterThan(Date.now());
 		expect(sessionManager.buildSessionContext().models.default).toBe(SOL_ROUTE);
 		expect(requestedOf(live) && routeOf(requestedOf(live)!)).toBe(SOL_ROUTE);
 
@@ -141,10 +160,14 @@ describe("c-member-tests rows: review round 3 of the member (7f9a840a)", () => {
 		expect(live.model && routeOf(live.model)).toBe(cerebras);
 
 		await turn(live, "Filtered on the Cerebras route");
-		await filter.handled();
+		const record = await filter.handled();
 		await turn(live, "After the extension's record");
 
-		expect(routesOf(requests)).toEqual([cerebras, together]);
+		expect({ routes: routesOf(requests), recorded: record.route, error: record.error }).toEqual({
+			routes: [cerebras, together],
+			recorded: cerebras,
+			error: undefined,
+		});
 		expect(rows.isCooling(together)).toBe(false);
 		expect(requestedOf(live) && routeOf(requestedOf(live)!)).toBe(cerebras);
 
