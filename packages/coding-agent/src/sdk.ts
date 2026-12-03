@@ -5,6 +5,7 @@ import {
 	type AgentEvent,
 	type AgentMessage,
 	type AgentOptions,
+	type AgentRouteHook,
 	type AgentTelemetryConfig,
 	type AgentTool,
 	AppendOnlyContextManager,
@@ -1974,6 +1975,12 @@ export interface AutoLearnCaptureRunnerOptions {
 	onPayload?: SimpleStreamOptions["onPayload"];
 	onResponse?: SimpleStreamOptions["onResponse"];
 	createSessionId?: () => string;
+	/**
+	 * The capture run's route hook (`Agent.setRouteHook`): the session's router answers for the source turn's route,
+	 * the capture's one candidate, since its prompt, tools and cache key are built for that route
+	 * (`AgentSession.chooseReplayRoute`). Without it the capture sends on that route at once.
+	 */
+	routeHook?: AgentRouteHook;
 }
 
 /** A tool the provider runs itself (a refused copy could not stop it); resolved headers can switch one on. */
@@ -2063,6 +2070,7 @@ export function createAutoLearnCaptureRunner(
 			onResponse: options.onResponse,
 		});
 		captureAgent.setMetadataResolver(provider => options.sourceAgent.metadataForProvider(provider));
+		if (options.routeHook) captureAgent.setRouteHook(options.routeHook);
 		const captureMessage: CustomMessage = {
 			role: "custom",
 			customType: "autolearn-nudge",
@@ -6349,6 +6357,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					.filter((tool): tool is AgentTool => tool !== undefined),
 			onPayload,
 			onResponse,
+			routeHook: request => session.chooseReplayRoute(request),
 			createAgent: captureOptions => {
 				const captureModel = captureOptions.initialState?.model;
 				const captureSessionId = captureOptions.sessionId;
