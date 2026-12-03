@@ -904,15 +904,20 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 		try {
 			expect(`${session.model?.provider}/${session.model?.id}`).toBe(parentPattern);
-			const modelChange = session.sessionManager.getEntries().find(entry => entry.type === "model_change");
-			expect(modelChange).toMatchObject({ resolvedModelIsFallback: true });
+			// The requested model stays the session's own: saved as its default, while the parent's model is
+			// recorded as the fallback that serves it.
+			const entries = session.sessionManager.getEntries();
+			const servingChange = entries.find(entry => entry.type === "model_change" && entry.model === parentPattern);
+			expect(servingChange).toMatchObject({ resolvedModelIsFallback: true });
+			expect(session.sessionManager.buildSessionContext().models.default).toBe("runtime-provider/runtime-model");
 			expect(modelFallbackMessage).toContain("runtime-provider/runtime-model");
 			expect(modelFallbackMessage).toContain(parentPattern);
 			expect(startupModelFallback?.model).toBe(parentPattern);
 			expect(startupModelFallback?.reason).toBe(modelFallbackMessage);
-			// No retry fallback of the requested model is armed: the parent model is
-			// this session's primary, so a runtime hop away from it restores to it.
-			expect(session.servingModel?.isFallback).toBe(false);
+			// As after every fallback, the requested model is cooled and returned to once its cooldown ends
+			// and its key works: the parent's model serves as its fallback.
+			expect(session.servingModel?.isFallback).toBe(true);
+			expect(modelRegistry.selectorSuppressedUntil("runtime-provider/runtime-model")).toBeGreaterThan(Date.now());
 		} finally {
 			await session.dispose();
 		}
@@ -1474,8 +1479,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		try {
 			expect(session.model?.id).toBe("runtime-fallback-model");
 			expect(session.servingModel?.isFallback).toBe(true);
-			const modelChange = session.sessionManager.getEntries().find(entry => entry.type === "model_change");
-			expect(modelChange).toMatchObject({ resolvedModelIsFallback: true });
+			const entries = session.sessionManager.getEntries();
+			const servingChange = entries.find(
+				entry => entry.type === "model_change" && entry.model === "runtime-provider/runtime-fallback-model",
+			);
+			expect(servingChange).toMatchObject({ resolvedModelIsFallback: true });
+			// The requested model stays the session's own, saved as its default; a resume starts there.
+			expect(session.sessionManager.buildSessionContext().models.default).toBe("runtime-provider/runtime-model");
 			expect(modelFallbackMessage).toContain("runtime-provider/runtime-model");
 			expect(modelFallbackMessage).toContain("runtime-provider/runtime-fallback-model");
 		} finally {

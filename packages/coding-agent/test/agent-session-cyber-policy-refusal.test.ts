@@ -1137,7 +1137,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			expect(lastAssistant(live).errorMessage).toContain("cyber_policy");
 		});
 
-		it("a rolled-back switch restores a message written before it once, not twice", async () => {
+		it("round 3, finding 9 (rollback restores a note twice): a rolled-back switch restores a message written before it once, not twice", async () => {
 			const { openai } = models();
 			const claude = smallClaude();
 			const note = "a note written while the walk waited";
@@ -1243,7 +1243,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			expect(fallbacks).toEqual([selector(opus)]);
 		});
 
-		it("waits for a cooldown that ends after retry.maxDelayMs too: no cap ends the turn", async () => {
+		it("does not wait for a cooldown that ends after retry.maxDelayMs: the turn ends naming it, with no request", async () => {
 			const { openai, sonnet } = models();
 			const { live, requests } = startSession({
 				primary: openai,
@@ -1257,9 +1257,12 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			await live.prompt("Review this change");
 			await live.waitForIdle();
 
-			expect(requests.map(request => request.route)).toEqual([selector(openai), selector(sonnet)]);
-			expect(requests[1]!.at).toBeGreaterThanOrEqual(cooldownEnd - 5);
-			expect(lastAssistant(live).stopReason).toBe("stop");
+			expect(requests.map(request => request.route)).toEqual([selector(openai)]);
+			const ended = lastAssistant(live);
+			expect(ended.stopReason).toBe("error");
+			expect(ended.errorMessage).toContain(selector(sonnet));
+			expect(ended.errorMessage).toContain(new Date(cooldownEnd).toISOString());
+			expect(live.isRetrying).toBe(false);
 		});
 
 		it("a 503 whose only fallback is in cooldown waits for it too", async () => {
@@ -1839,7 +1842,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			return { sessionManager, extensionRunner, bind };
 		}
 
-		it("an extension's switch after a host fallback keeps the return to the session's own primary, and never saves the fallback as its default", async () => {
+		it("round 3, finding 1 (an extension's setModel loses the return target and saves the fallback as the default): an extension's switch after a host fallback keeps the return to the session's own primary, and never saves the fallback as its default", async () => {
 			const { sonnet, opus, openai } = models();
 			// A (Sonnet) fails, the host moves the session to B (Opus); then the extension moves it to C
 			// (GPT-5.5) after B fails, and records that.
@@ -1869,7 +1872,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			expect(requested).toEqual([selector(sonnet)]);
 		});
 
-		it("an extension's move between two upstream routes of one model records the return to the route it left", async () => {
+		it("round 3, finding 2 (recordFallback compares no route): an extension's move between two upstream routes of one model records the return to the route it left", async () => {
 			authStorage.keys.setRuntime("openrouter", "openrouter-test-key");
 			const glm = getBundledModel("openrouter", "z-ai/glm-4.7");
 			if (!glm) throw new Error("Expected the bundled OpenRouter model to exist");
@@ -1898,7 +1901,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			expect(live.model && formatModelStringWithRouting(live.model)).toBe(formatModelStringWithRouting(cerebras));
 		});
 
-		it("recording an extension's fallback never shortens a cooldown the model already has", async () => {
+		it("round 3, finding 11 (a recorded fallback shortens a longer cooldown): recording an extension's fallback never shortens a cooldown the model already has", async () => {
 			const { sonnet, opus } = models();
 			const ext = await recorder(models => models.recordFallback(opus, { reason: "503 overloaded" }));
 			const { live } = startSession({
@@ -1918,7 +1921,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			expect(modelRegistry.selectorSuppressedUntil(selector(opus))).toBe(providerEnd);
 		});
 
-		it("the return to the primary does not override a model chosen while its key was being read", async () => {
+		it("round 3, finding 6 (the return ignores the abort and overrides a person's choice): the return to the primary does not override a model chosen while its key was being read", async () => {
 			const { sonnet, opus, openai } = models();
 			const { live, requested } = startSession({
 				primary: sonnet,

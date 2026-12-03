@@ -113,7 +113,7 @@ describe("the turn start of turns a prompt does not start", () => {
 		});
 	});
 
-	describe("an idle extension message whose usage preflight a fail-closed reserve policy refuses", () => {
+	describe("round 3, finding 8 (a fail-closed quota denial loses an extension's message): an idle extension message whose usage preflight a fail-closed reserve policy refuses", () => {
 		it.each([
 			{ caller: "default", deliverAs: undefined },
 			{ caller: "nextTurn", deliverAs: "nextTurn" },
