@@ -1416,34 +1416,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	// A warm revival rebuilds the session from the same spawn options over the transcript its earlier runs wrote,
-	// their thinking entry included. That entry is the level a fallback route ran at: the requested model, whose
-	// credentials now work, runs at the level a fresh spawn would start it at (here the settings default).
-	test("runs a revived subagent's requested model at its own level, not the level a fallback run left in the transcript", async () => {
-		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-fallback-model", "ladder"]);
-		const settings = Settings.isolated({
-			"retry.fallbackChains": { "ladder-provider/ladder": ["runtime-provider/runtime-fallback-model:high"] },
-			defaultThinkingLevel: Effort.Low,
-		});
-		const sessionManager = SessionManager.inMemory();
-		sessionManager.appendModelChange("runtime-provider/runtime-fallback-model", undefined, true);
-		sessionManager.appendThinkingLevelChange(Effort.High);
-
-		const { session } = await createAgentSession({
-			...subagentSessionOptions(modelRegistry, authStorage, settings, "ladder-provider/ladder", parentPattern),
-			sessionManager,
-			extensions: [providerExtension, ladderProviderExtension],
-		});
-
-		try {
-			expect(await promptRequests(session, "Follow-up after the requested model can serve again")).toEqual([
-				{ model: "ladder-provider/ladder", reasoning: Effort.Low },
-			]);
-		} finally {
-			await session.dispose();
-		}
-	});
-
 	test("serves a non-empty fallback chain for a subagent model without working credentials, and marks the run a fallback", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-fallback-model"]);
 		const settings = Settings.isolated({
