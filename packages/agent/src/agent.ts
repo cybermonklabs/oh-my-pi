@@ -1242,12 +1242,15 @@ export class Agent {
 	 * Assemble the provider Context for a side-channel (no-loop) request, mirroring
 	 * the main loop's prefix (system + normalized tools) so it shares the prompt
 	 * cache. Never touches the append-only log or the tool-choice queue. Owned/
-	 * in-band dialect sessions stay tools-less (matching their no-native-tools wire
+	 * in-band dialect routes stay tools-less (matching their no-native-tools wire
 	 * shape and avoiding tool-markup leakage). `llmMessages` is already converted
 	 * (and, in production, obfuscated) by the caller. The provider-context transform
 	 * is told the request is a side request, so state it keeps for the conversation's
 	 * requests (image drops) stays as the loop's requests left it.
 	 *
+	 * `model` is the route the side request goes to (default: the agent's own): its
+	 * tool dialect, history normalization and provider-context transform apply, so a
+	 * request a router sends to another route than the agent's is built for that route.
 	 * `systemPrompt` defaults to the live agent prompt so the side request hits the
 	 * same cached prefix as the main loop. Callers that must pin a different prompt
 	 * (e.g. handoff generation, which uses the base prompt rather than a per-turn
@@ -1255,9 +1258,11 @@ export class Agent {
 	 */
 	async buildSideRequestContext(
 		llmMessages: Message[],
-		systemPrompt: string[] = this.#state.systemPrompt,
+		{
+			model = this.#state.model,
+			systemPrompt = this.#state.systemPrompt,
+		}: { model?: Model; systemPrompt?: string[] } = {},
 	): Promise<Context> {
-		const model = this.#state.model;
 		if (!model) throw new Error("No active model on agent");
 		const tools = this.normalizeNativeTools(model);
 		const messages = normalizeMessagesForProvider(llmMessages, model);

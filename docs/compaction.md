@@ -534,6 +534,7 @@ Post-navigation event exposing new/old leaf and optional summary entry.
 - `abortCompaction()` cancels manual compaction, auto-compaction, and handoff generation controllers.
 - Auto compaction emits start/end session events for UI/state updates.
 - Auto compaction can try multiple model candidates and retry transient failures; long retry delays prefer the next candidate when one is available.
+- Manual and automatic compaction choose each summary request's route with one question to the model router over every summary candidate (the model's `compactionModel`, the active model, the role models, the largest window) and each one's fallback chain, in that order, passing over the routes already tried. A candidate that cools while another can serve is passed over at once; the summary waits for the soonest cooldown only while every candidate cools, within `retry.maxDelayMs`, and past that bound the compaction fails with the `model_cooldown` stop of the soonest deadline.
 - Overflow errors are excluded from generic retry path because they are handled by context promotion/compaction.
 - If auto-compaction fails:
    - overflow path emits `Context overflow recovery failed: ...`

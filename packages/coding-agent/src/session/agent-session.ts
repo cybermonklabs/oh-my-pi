@@ -427,7 +427,13 @@ import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateAp
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice";
 import { CyberPolicyClosure, type CyberPolicyClosureApi, installCyberPolicyGuard } from "./cyber-policy-closure";
 import { installModelCooldownGuard } from "./model-cooldown-guard";
-import { ModelCooldownError, ModelRouter, type RecordedCooldown, type RouteCandidate } from "./model-router";
+import {
+	ModelCooldownError,
+	ModelRouter,
+	type RecordedCooldown,
+	type RouteCandidate,
+	type RouteRequest,
+} from "./model-router";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { type DateCwdReminderInjector, isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
@@ -4098,7 +4104,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
-			chooseSideRoute: (model, signal) => this.#chooseSideRoute(model, signal),
+			chooseSideRoute: (models, signal, tried) => this.#chooseSideRoute(models, signal, tried),
 			// Every model a run of this session may be served by: the chain-wide compaction reads it.
 			routeReaders: () => {
 				const requested = this.#requestedModel ?? this.model;
@@ -4183,6 +4189,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const prefixLength = (await this.convertMessagesToLlm(history, signal, model)).length;
 				const live = await this.agent.buildSideRequestContext(
 					await this.convertMessagesToLlm([...history, ...retained], signal, model),
+					{ model },
 				);
 				// Date/cwd reminder controls are the only messages the transforms
 				// insert: count past them, and leave out any at the cut, so the kept
@@ -4316,7 +4323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			sideStreamFn: this.#sideStreamFn,
-			chooseSideRoute: (model, signal) => this.#chooseSideRoute(model, signal),
+			chooseSideRoute: signal => this.#chooseConversationSideRoute(signal),
 			obfuscator: () => this.#obfuscator,
 			model: () => this.model,
 			thinkingLevel: () => this.thinkingLevel,
@@ -4979,20 +4986,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The route a side request (a compaction summary, a handoff, a branch summary, a side turn) meant for
-	 * `model` goes to: the router's choice over `model`'s chain with the same request a run's hook makes,
-	 * so the caller builds the request for that route. It waits for the soonest cooldown within
-	 * `retry.maxDelayMs` under `signal`; past it, it throws {@link ModelCooldownError} with the stop. With
-	 * no route that can serve and none cooling, `model` itself (its own key resolution then fails).
+	 * The route a side request goes to, chosen before the request is built for it: one choice of the router over
+	 * the candidates of every model of `models` in order (each model, then its chain, with the request a run's hook
+	 * makes: {@link #sideRouteRequest}), passing over the routes of `tried`. It waits for the soonest cooldown only
+	 * while every one of them cools, within `retry.maxDelayMs` under `signal`; past it, it throws
+	 * {@link ModelCooldownError} with the stop that names the soonest. With no route that can serve and none
+	 * cooling, the first model of `models` not yet tried (its own key resolution then fails); undefined once each
+	 * was tried.
 	 */
-	async #chooseSideRoute(model: Model, signal?: AbortSignal): Promise<Model> {
+	async #chooseSideRoute(
+		models: readonly Model[],
+		signal?: AbortSignal,
+		tried: ReadonlySet<string> = new Set(),
+	): Promise<Model | undefined> {
 		for (;;) {
-			const answer = await this.#router.choose({ ...this.#recovery.routeRequest(model), signal });
+			const answer = await this.#router.choose({ ...this.#sideRouteRequest(models, tried), signal });
 			switch (answer.kind) {
 				case "model":
 					return answer.candidate.model;
 				case "none":
-					return model;
+					return models.find(model => !tried.has(formatModelStringWithRouting(model)));
 				case "blocked":
 					throw new ModelCooldownError(this.#router.stopFor(answer.cooling));
 				case "aborted":
@@ -5001,6 +5014,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					await scheduler.wait(Math.max(0, answer.cooling.untilMs - Date.now()), { signal });
 			}
 		}
+	}
+
+	/**
+	 * What the router is asked for a side request meant for `models`: the candidates of each model's run request
+	 * (`TurnRecovery.routeRequest`) after those of the models before it, a route once, each candidate judged by
+	 * the request of the model that listed it; a route of `tried` is passed over.
+	 */
+	#sideRouteRequest(
+		models: readonly Model[],
+		tried: ReadonlySet<string>,
+	): Omit<RouteRequest<RouteCandidate>, "signal"> {
+		const requests = models.map(model => this.#recovery.routeRequest(model));
+		const listedBy = new Map<RouteCandidate, (typeof requests)[number]>();
+		const routes = new Set<string>();
+		for (const request of requests) {
+			for (const candidate of request.candidates) {
+				const route = formatModelStringWithRouting(candidate.model);
+				if (routes.has(route)) continue;
+				routes.add(route);
+				listedBy.set(candidate, request);
+			}
+		}
+		return {
+			candidates: [...listedBy.keys()],
+			ceiling: this.#models.thinkingLevelCeiling,
+			excludes: candidate =>
+				tried.has(formatModelStringWithRouting(candidate.model)) ||
+				listedBy.get(candidate)?.excludes?.(candidate) === true,
+			admits: requests.some(request => request.admits)
+				? (candidate, signal) => listedBy.get(candidate)?.admits?.(candidate, signal) ?? true
+				: undefined,
+		};
+	}
+
+	/**
+	 * The route of a side request of the session's own conversation (a handoff, a branch summary, a side turn):
+	 * chosen from the requested model, as the next run's hook chooses, not from the route that served the last
+	 * run, so a requested model whose cooldown ended serves it again.
+	 */
+	async #chooseConversationSideRoute(signal?: AbortSignal): Promise<Model> {
+		const requested = this.#requestedModel ?? this.model;
+		if (!requested) throw new Error("No active model on session");
+		return (await this.#chooseSideRoute([requested], signal)) ?? requested;
 	}
 
 	/**
@@ -16766,8 +16822,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!serving) {
 			throw new Error("No active model on session");
 		}
-		// The side turn is built for the route that serves it, chosen before anything is built for it.
-		const model = await this.#chooseSideRoute(serving, holdSignal);
+		// The side turn starts from the requested model, as the next run does, and is built for the route chosen
+		// for it before anything is built.
+		const model = await this.#chooseConversationSideRoute(holdSignal);
 		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
 		const assertEphemeralTurnReady = () => {
 			args.signal?.throwIfAborted();
@@ -16827,9 +16884,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			imageDescriptionNotice,
 			args.conversationKey,
 		);
-		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal);
+		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertEphemeralTurnReady();
-		const sideContext = await this.agent.buildSideRequestContext(llmMessages);
+		const sideContext = await this.agent.buildSideRequestContext(llmMessages, { model });
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||
@@ -18156,8 +18213,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let summaryText: string | undefined;
 		let summaryDetails: unknown;
 		if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
-			// The summary is built for the route that serves it, chosen before anything is built for it.
-			const model = await this.#chooseSideRoute(this.model!, this.#branchSummaryAbortController.signal);
+			// The summary starts from the requested model, as the next run does, and is built for the route chosen
+			// for it before anything is built.
+			const model = await this.#chooseConversationSideRoute(this.#branchSummaryAbortController.signal);
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);

@@ -44,10 +44,11 @@ export interface SessionHandoffHost {
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
 	/**
-	 * The route a side request for `model` goes to: the router's choice over `model`'s chain, made before the request
-	 * is built (it waits within `retry.maxDelayMs`; past it, a `ModelCooldownError`).
+	 * The route a side request of the session's conversation goes to: the router's choice from the session's
+	 * requested model (not the route that served the last run), made before the request is built (it waits within
+	 * `retry.maxDelayMs`; past it, a `ModelCooldownError`).
 	 */
-	chooseSideRoute(model: Model, signal?: AbortSignal): Promise<Model>;
+	chooseSideRoute(signal?: AbortSignal): Promise<Model>;
 	obfuscator(): SecretObfuscator | undefined;
 	model(): Model | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
@@ -122,12 +123,12 @@ export class SessionHandoff {
 		try {
 			throwIfHandoffAborted(handoffSignal);
 
-			const serving = this.#host.model();
-			if (!serving) {
+			if (!this.#host.model()) {
 				throw new Error("No model selected for handoff");
 			}
-			// The handoff is built for the route that serves it, chosen before anything is built for it.
-			const model = await this.#host.chooseSideRoute(serving, handoffSignal);
+			// The handoff starts from the requested model, as the next run does, and is built for the route chosen
+			// for it before anything is built.
+			const model = await this.#host.chooseSideRoute(handoffSignal);
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, this.#host.sessionId());
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
@@ -161,10 +162,10 @@ export class SessionHandoff {
 			// Base system prompt, not a per-turn `before_agent_start` hook override —
 			// the document seeds the post-compaction context and must not carry
 			// prompt-specific hook state.
-			const handoffContext = await this.#host.agent.buildSideRequestContext(
-				handoffLlmMessages,
-				this.#host.baseSystemPrompt(),
-			);
+			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, {
+				model,
+				systemPrompt: this.#host.baseSystemPrompt(),
+			});
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),

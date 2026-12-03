@@ -500,10 +500,17 @@ export interface SessionMaintenanceHost {
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
 	/**
-	 * The route a side request for `model` goes to: the router's choice over `model`'s chain, made before the request
-	 * is built (it waits within `retry.maxDelayMs`; past it, a `ModelCooldownError`).
+	 * The route the next summary request goes to, chosen before it is built: one choice of the router over every
+	 * model of `models` and its chain, in order, passing over the routes of `tried`. It waits for the soonest
+	 * cooldown only while every one of them cools, within `retry.maxDelayMs`; past it, a `ModelCooldownError` that
+	 * names the soonest. With none that can serve and none cooling, the first model not yet tried; undefined once
+	 * each was tried.
 	 */
-	chooseSideRoute(model: Model, signal?: AbortSignal): Promise<Model>;
+	chooseSideRoute(
+		models: readonly Model[],
+		signal: AbortSignal,
+		tried: ReadonlySet<string>,
+	): Promise<Model | undefined>;
 	/**
 	 * Every model a run of the session may be served by: the route candidates of its requested model
 	 * (`TurnRecovery.routeCandidates`). Compaction uses a method each of them reads and a window each of them
@@ -4007,20 +4014,19 @@ export class SessionMaintenance {
 
 		const triedRoutes = new Set<string>();
 		let cooling: unknown;
-		for (const configured of candidates) {
-			// Each candidate goes to the route the router chooses for it, before its request is built: a cooling
-			// candidate's chain serves, and one with no route that can serve is passed over.
-			let candidate: Model;
+		for (;;) {
+			// One choice over every candidate and its chain, before the request is built: a candidate that cools while
+			// another can serve is passed over at once, and a wait or a stop is for the soonest cooldown of them all.
+			let candidate: Model | undefined;
 			try {
-				candidate = await this.#host.chooseSideRoute(configured, signal);
+				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes);
 			} catch (error) {
 				if (signal.aborted) throw error;
-				cooling ??= error;
-				continue;
+				cooling = error;
+				break;
 			}
-			const route = formatModelStringWithRouting(candidate);
-			if (triedRoutes.has(route)) continue;
-			triedRoutes.add(route);
+			if (!candidate) break;
+			triedRoutes.add(formatModelStringWithRouting(candidate));
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 			if (!apiKey) continue;
 			if (
@@ -4096,7 +4102,7 @@ export class SessionMaintenance {
 		}
 
 		if (nativeCompactionFailure) throw nativeCompactionFailure.error;
-		// Every candidate's routes cool past the wait bound: that stop, which names the route and its deadline.
+		// Every route not yet tried cools past the wait bound: the stop that names the soonest and its deadline.
 		if (cooling) throw cooling;
 		throw this.#buildCompactionAuthError();
 	}
@@ -6227,22 +6233,23 @@ export class SessionMaintenance {
 				});
 
 				const triedRoutes = new Set<string>();
-				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
-					const hasMoreCandidates = candidateIndex < candidates.length - 1;
-					// Each candidate goes to the route the router chooses for it, as on the manual path
-					// (#compactWithFallbackModel): a cooling candidate's chain serves, and one with no route that can
-					// serve is passed over.
-					let candidate: Model;
+				for (;;) {
+					// One choice over every candidate and its chain, as on the manual path (#compactWithFallbackModel):
+					// a candidate that cools while another can serve is passed over at once, and a wait or a stop is for
+					// the soonest cooldown of them all.
+					let candidate: Model | undefined;
 					try {
-						candidate = await this.#host.chooseSideRoute(candidates[candidateIndex], autoCompactionSignal);
+						candidate = await this.#host.chooseSideRoute(candidates, autoCompactionSignal, triedRoutes);
 					} catch (error) {
 						if (autoCompactionSignal.aborted) throw error;
 						lastError ??= error;
-						continue;
+						break;
 					}
-					const route = formatModelStringWithRouting(candidate);
-					if (triedRoutes.has(route)) continue;
-					triedRoutes.add(route);
+					if (!candidate) break;
+					triedRoutes.add(formatModelStringWithRouting(candidate));
+					const hasMoreCandidates = candidates.some(
+						model => !triedRoutes.has(formatModelStringWithRouting(model)),
+					);
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
 					if (
