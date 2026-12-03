@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +9,7 @@ import type { ProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/ty
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import * as hashlineFormat from "@oh-my-pi/pi-tui/tools/hashline-format";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const files: Record<string, string> = {};
@@ -38,6 +39,11 @@ function shownLines(output: string): number[] {
 	return [...output.matchAll(/^(\d+)[:|]/gm)].map(match => Number(match[1]));
 }
 
+// Rows as `N text`, whichever of the two prefixes they carry.
+function shownRows(output: string): string[] {
+	return [...output.matchAll(/^(\d+)[:|](.*)$/gm)].map(match => `${match[1]} ${match[2]}`);
+}
+
 describe("in-memory range reads keep the requested lines", () => {
 	let tmpDir: string;
 	let read: (target: string) => Promise<string>;
@@ -65,6 +71,7 @@ describe("in-memory range reads keep the requested lines", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		InternalUrlRouter.resetForTests();
 		await removeWithRetries(tmpDir);
 	});
@@ -101,5 +108,36 @@ describe("in-memory range reads keep the requested lines", () => {
 		const output = await read("remote://host/rows.txt:1-200");
 
 		expect(output).toMatch(/\[Showing lines 1-\d+ of 200 \(50\.0KB limit\)\. Use :\d+ to continue\]/);
+	});
+
+	it("reads of one large text share its lines, and a changed text gets new lines", async () => {
+		const split = vi.spyOn(hashlineFormat, "splitAddressableFileLines");
+		const splitsOf = (text: string): number => split.mock.calls.filter(([arg]) => arg === text).length;
+		const rows = (from: number, to: number): string[] =>
+			Array.from({ length: to - from + 1 }, (_, index) => `${from + index} row ${from + index}`);
+		// 150,000 short rows are about 1.5 MiB: over the 1 MiB from which reads share a text's lines.
+		const large = Array.from({ length: 150_000 }, (_, index) => `row ${index + 1}`).join("\n");
+		files["large.txt"] = large;
+
+		// The spy keeps each split's lines in `mock.results`, so the lines of the first read to split are
+		// still held when the other reads ask for them, in whatever order the reads get there.
+		const [first, second, multiRange] = await Promise.all([
+			read("remote://host/large.txt:70000-70002"),
+			read("remote://host/large.txt:70000-70002"),
+			read("remote://host/large.txt:5-6,70000-70001"),
+		]);
+
+		expect(splitsOf(large)).toBe(1);
+		expect(second).toBe(first);
+		// The range, with one line of context before it and three after it.
+		expect(shownRows(first)).toEqual(rows(69_999, 70_005));
+		expect(shownRows(multiRange)).toEqual([...rows(5, 6), ...rows(70_000, 70_001)]);
+
+		const changed = `${large}\nrow 150001`;
+		files["large.txt"] = changed;
+
+		expect(shownRows(await read("remote://host/large.txt:150001"))).toEqual(rows(150_000, 150_001));
+		expect(splitsOf(changed)).toBe(1);
+		expect(splitsOf(large)).toBe(1);
 	});
 });

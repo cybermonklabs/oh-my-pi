@@ -5,6 +5,7 @@ import {
 	agentLoop,
 	agentLoopContinue,
 	agentLoopDetailed,
+	type SyntheticToolResultDetails,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core/agent-loop";
@@ -23,12 +24,18 @@ import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, SPECULATIVE_STREAM_SESSION
 import type { AssistantMessage, AssistantMessageEvent, Context, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	isPerCallContextMessage,
+	kCursorExecResolved,
+	markPerCallContextMessage,
+	setStreamingPartialJson,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { createAssistantMessage, createHarmonyMitigationModel, createUserMessage } from "./helpers";
+import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "../../ai/test/helpers/deep-nesting";
 
 declare module "@oh-my-pi/pi-agent-core/types" {
 	interface CustomAgentMessages {
@@ -813,6 +820,80 @@ describe("agentLoop with AgentMessage", () => {
 		expect(toolStart.args.__parseError).toBeDefined(); // keeps __parseError for visibility of parse failure
 	});
 
+	// A tool call's arguments are any JSON, as deep as JSON.parse reads; validation walks them before the tool runs.
+	it("runs a strict tool whose valid arguments nest past JSON.stringify's reach", async () => {
+		const received: unknown[] = [];
+		const toolSchema = type({ data: "object" });
+		const tool: AgentTool<typeof toolSchema, { data: object }> = {
+			name: "store",
+			label: "Store",
+			description: "Store tool",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				received.push(params.data);
+				return { content: [{ type: "text", text: "stored" }] };
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "store", arguments: { data: nestedChain() } }] },
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
+
+		const messages = await agentLoop(
+			[createUserMessage("store it")],
+			context,
+			config,
+			undefined,
+			mock.stream,
+		).result();
+
+		const result = messages.find((message): message is ToolResultMessage => message.role === "toolResult");
+		expect(result?.isError).toBe(false);
+		expect(received.map(nestingOf)).toEqual([{ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } }]);
+	});
+
+	it("reports a schema failure of arguments nested past JSON.stringify's reach as the validation error", async () => {
+		const toolSchema = type({ count: "number" });
+		const tool: AgentTool<typeof toolSchema, { count: number }> = {
+			name: "count",
+			label: "Count",
+			description: "Count tool",
+			parameters: toolSchema,
+			async execute() {
+				return { content: [] };
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "count", arguments: { count: nestedChain() } }] },
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
+
+		const messages = await agentLoop(
+			[createUserMessage("count it")],
+			context,
+			config,
+			undefined,
+			mock.stream,
+		).result();
+
+		const result = messages.find((message): message is ToolResultMessage => message.role === "toolResult");
+		expect(result?.isError).toBe(true);
+		const text = toolResultText(result!);
+		expect(text).toStartWith(
+			'Validation failed for tool "count":\n  - count: count must be a number (was an object)',
+		);
+		// The received arguments are written whole, on one line past the depth indentation would square.
+		expect(text).toEndWith(`Received arguments:\n{"count":${nestedChainJson()}}`);
+	});
+
 	it("reports malformed JSON to the model instead of running a lenient tool with empty args", async () => {
 		const toolSchema = type({ value: "string" });
 		const executed: unknown[] = [];
@@ -1312,7 +1393,11 @@ describe("agentLoop with AgentMessage", () => {
 		expect(text).not.toContain("Tool execution failed due to an error");
 		expect(text.toLowerCase()).toContain("not executed");
 		expect(text.toLowerCase()).toContain("provider");
-		expect(text).toContain("Codex websocket transport error: websocket closed (1000)");
+		// The provider's own words must NOT be here: `content` is replayed to the
+		// model on every later request, and a refusal quoted there gets the next
+		// turn refused too, permanently. `details.upstreamError`
+		// below keeps them for the UI, telemetry and ACP.
+		expect(text).not.toContain("Codex websocket transport error: websocket closed (1000)");
 
 		// Structured details on the synthetic result let downstream consumers
 		// (UI, telemetry, ACP) distinguish it from a real tool failure without
@@ -5573,6 +5658,48 @@ describe("agentLoop pre-model-call gate", () => {
 		expect(agent.state.messages.filter(message => message === reminder)).toHaveLength(2);
 	});
 
+	it("compares a per-call message with the last request sent, not with one the gate stopped", async () => {
+		const contexts: Context[] = [];
+		// As a provider does, each reply reports its response (`onResponse`), which takes the per-call record.
+		const mock = createMockModel({
+			responses: [
+				context => {
+					contexts.push(context);
+					return { content: ["first"], responseHeaders: {} };
+				},
+				context => {
+					contexts.push(context);
+					return { content: ["third"], responseHeaders: {} };
+				},
+			],
+		});
+		// A context hook's note ahead of the history, rebuilt for every request.
+		let note = "status: idle";
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			streamFn: (model, context, options) => mock.stream(model, context, options),
+			transformContext: async messages => {
+				const status: AgentMessage = { role: "user", content: note, timestamp: 0 };
+				markPerCallContextMessage(status);
+				return [status, ...messages];
+			},
+		});
+		let gateCalls = 0;
+		agent.setBeforeModelCall(() => (++gateCalls === 2 ? { stop: true, reason: "over budget" } : undefined));
+
+		await agent.prompt("first");
+		note = "status: busy";
+		// The gate stops this request: the provider never sees the new note.
+		await agent.prompt("second");
+		await agent.prompt("third");
+
+		expect(contexts).toHaveLength(2);
+		const [, third] = contexts;
+		// The note changed since the last request sent, so it is no history the cache holds: it stays per-call.
+		expect(third?.messages[0]?.content).toBe("status: busy");
+		expect(isPerCallContextMessage(third?.messages[0])).toBe(true);
+	});
+
 	it("closes an open Harmony retry turn when the gate stops the retry", async () => {
 		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
 		const mock = createMockModel({
@@ -7007,11 +7134,15 @@ describe("agentLoop passive additionalContext", () => {
 		const toolResult = messages[2] as ToolResultMessage;
 		expect(toolResult.toolCallId).toBe("tc-late-1");
 		expect(toolResult.isError).toBe(true);
+		// The deadline is omp's own reason, not the provider's, so the model is
+		// still told it. Only provider text is withheld from `content`.
 		const text = toolResult.content
 			.filter((c): c is { type: "text"; text: string } => c.type === "text")
 			.map(c => c.text)
 			.join("\n");
 		expect(text).toContain("Deadline exceeded");
+		const details = toolResult.details as SyntheticToolResultDetails;
+		expect(details.upstreamError).toBeUndefined();
 		expect(events.map(event => event.type)).toContain("agent_end");
 	});
 
