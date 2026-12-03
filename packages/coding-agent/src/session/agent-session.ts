@@ -5172,11 +5172,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * The hook's answer for `candidate`, at the effort {@link #candidateLevel} gives it: for the same route, the
 	 * agent's own object, with that effort when the agent holds another; else the candidate's model at that effort.
+	 * A kept route was installed without this run's hook (a choice between runs, a resume, startup): the run's
+	 * fallback attribution follows it here, as {@link #installRoute} has an installed route's follow it.
 	 */
-	#routeChoice(candidate: RouteCandidate, serving: Model): AgentRouteChoice {
+	async #routeChoice(candidate: RouteCandidate, serving: Model): Promise<AgentRouteChoice> {
 		const level = this.#candidateLevel(candidate);
 		const effort = { thinkingLevel: toReasoningEffort(level), disableReasoning: shouldDisableReasoning(level) };
 		if (formatModelStringWithRouting(candidate.model) === formatModelStringWithRouting(serving)) {
+			const passedOver = this.#routePassReason;
+			this.#routePassReason = undefined;
+			await this.#recovery.onRouteKept(serving, this.#requestedModel, passedOver);
 			const { thinkingLevel, disableReasoning } = this.agent.state;
 			const kept = thinkingLevel === effort.thinkingLevel && disableReasoning === effort.disableReasoning;
 			return kept ? { model: serving } : { model: serving, ...effort };

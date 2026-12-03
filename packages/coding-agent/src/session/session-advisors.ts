@@ -114,7 +114,7 @@ import {
 	retryFallbackAdmits,
 } from "./retry-fallback-chains";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
-import type { ModelRouter, RouteCandidate } from "./model-router";
+import type { ModelRouter, RouteCandidate, RouteRequest } from "./model-router";
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
@@ -360,6 +360,11 @@ interface ActiveAdvisor {
 	routePassReason: string | undefined;
 	/** The effort the route a hook switched away from ran at: the route change names it (`from`). */
 	routeFromLevel: ThinkingLevel | undefined;
+	/**
+	 * The tokens of the batch the advisor's next run sends, as its context maintenance counted it before the run
+	 * ({@link #maintainAdvisorContext}): the run's route hook judges with it whether the history fits a route.
+	 */
+	batchTokens: number | undefined;
 	/**
 	 * Whether the chain entry that named the route serving now is `:auto`: off its requested route, the advisor
 	 * then follows the primary's effort at each turn boundary, like an `auto` advisor on its requested route.
@@ -1724,6 +1729,7 @@ export class SessionAdvisors {
 				heldRoutes: new Set(),
 				routePassReason: undefined,
 				routeFromLevel: undefined,
+				batchTokens: undefined,
 				routeAutoThinking: false,
 				routedFallback: undefined,
 				providerWaitRetries: 0,
@@ -2121,21 +2127,123 @@ export class SessionAdvisors {
 		);
 	}
 
+	/** The compaction method the advisor's history compacts with, or undefined while compaction is off. */
+	#advisorCompactionMethod(): "remote" | "soft" | undefined {
+		const configuredCompaction = cfgCompaction.get(this.#host.settings);
+		const methods = resolveCompactionMethodOrder(configuredCompaction.methodOrder);
+		if (!configuredCompaction.enabled || methods.length === 0) return undefined;
+		return methods.includes("remote") ? "remote" : "soft";
+	}
+
+	/**
+	 * Whether the advisor's history, with a batch of `batchTokens`, fits a route without compaction: its count is
+	 * under that route's compaction threshold (a route with no known window fits). The history is counted once;
+	 * each route is judged on the tool definitions it is sent and its own window and threshold.
+	 */
+	#advisorContextFit(
+		advisor: ActiveAdvisor,
+		batchTokens: number,
+		compactionMethod: "remote" | "soft",
+	): (model: Model) => boolean {
+		const agent = advisor.agent;
+		// Provider usage (including cache reads and generated output) is the
+		// trustworthy anchor for accumulated context. Add only the trailing incoming
+		// delta to that arm. Floor it by a full local estimate — fixed advisor system
+		// prompt, the tool definitions the request declares (a tool taken off the
+		// roster that a kept declaration still sends included, counted again only
+		// when its sent definition changes), stored messages, and incoming delta —
+		// so provider under-reporting or payload transforms cannot suppress
+		// maintenance. Schema overhead depends on the model, so each route is
+		// judged against its own schema policy.
+		const providerContextTokens = this.#estimateAdvisorContextTokens(advisor) + batchTokens;
+		const localTokens =
+			agent.tokenizer.countTokens(agent.state.systemPrompt) +
+			agent.tokenizer.countMessages(agent.state.messages, { excludeEncryptedReasoning: true }) +
+			batchTokens;
+		const fitting = new Map<string, boolean>();
+		return model => {
+			const route = formatModelStringWithRouting(model);
+			let fit = fitting.get(route);
+			if (fit === undefined) {
+				const tokens = compactionContextTokens(
+					providerContextTokens,
+					localTokens +
+						estimateContextToolSchemaTokens(agent, agent.tokenizer, model, {
+							sourceRevision: this.#host.settings.revision,
+						}),
+				);
+				const settings = resolveMethodSettings(
+					resolveModelCompactionSettings(this.#host.settings, model),
+					compactionMethod,
+				);
+				fit = !shouldCompact(tokens, model.contextWindow ?? 0, settings);
+				fitting.set(route, fit);
+			}
+			return fit;
+		};
+	}
+
+	/**
+	 * What the advisor's router is asked for a batch: {@link #advisorRouteCandidates}, passing over a route
+	 * {@link #advisorExcludes} names and, as the session's own runs do (`TurnRecovery.routeRequest`), a route other
+	 * than the requested model whose window the history does not fit (`fits`) while another candidate that is not
+	 * cooling holds it. The requested model is asked whatever its occupancy: the history compacts for it.
+	 */
+	#advisorRouteRequest(
+		advisor: ActiveAdvisor,
+		fits: ((model: Model) => boolean) | undefined,
+	): Omit<RouteRequest<RouteCandidate>, "signal"> {
+		const candidates = this.#advisorRouteCandidates(advisor);
+		const excluded = (model: Model): boolean => this.#advisorExcludes(advisor, model);
+		if (!fits) return { candidates, excludes: candidate => excluded(candidate.model) };
+		const router = this.#host.modelRouter();
+		let anotherFits: boolean | undefined;
+		const unfit = (model: Model): boolean => {
+			if (fits(model)) return false;
+			anotherFits ??= candidates.some(
+				candidate =>
+					!excluded(candidate.model) &&
+					router.cooldown(candidate.model, candidate.spelling) === undefined &&
+					fits(candidate.model),
+			);
+			return anotherFits;
+		};
+		return {
+			candidates,
+			excludes: candidate => excluded(candidate.model) || (candidate.requested !== true && unfit(candidate.model)),
+		};
+	}
+
+	/**
+	 * The route the advisor's next batch will most likely take: the router's answer at once
+	 * ({@link ModelRouter.chooseNow}, no key read) to {@link #advisorRouteRequest}; with no open route, the requested
+	 * model. The batch's hook makes the full choice over the same request.
+	 */
+	#advisorRouteNow(advisor: ActiveAdvisor, fits: (model: Model) => boolean): Model {
+		const answer = this.#host.modelRouter().chooseNow(this.#advisorRouteRequest(advisor, fits));
+		return answer.kind === "model" ? answer.candidate.model : advisor.requested.model;
+	}
+
 	/**
 	 * The advisor agent's route hook (`Agent.setRouteHook`): the route that serves the batch about to run,
-	 * from the session's router over {@link #advisorRouteCandidates}, its key read for the advisor's provider
-	 * session. The batch runs at the effort of the candidate's spelling, else the requested effort, on the
-	 * requested route too, so an advisor back on its primary runs at its configured effort again. A
-	 * cooldown past `retry.maxDelayMs` ends the run with the router's stop, and the runtime ends the batch
-	 * with it ({@link AdvisorRuntime}): nothing goes to a cooling route, no retry resends the batch and no
-	 * failure is recorded. With no route that can serve and none cooling (no key), the requested route
-	 * serves, and its own key resolution fails the batch.
+	 * from the session's router over {@link #advisorRouteRequest}, its key read for the advisor's provider
+	 * session: a route the batch's history does not fit, as its maintenance counted the batch
+	 * ({@link ActiveAdvisor.batchTokens}), serves only when no other open route does. The batch runs at the effort
+	 * of the candidate's spelling, else the requested effort, on the requested route too, so an advisor back on its
+	 * primary runs at its configured effort again. A cooldown past `retry.maxDelayMs` ends the run with the router's
+	 * stop, and the runtime ends the batch with it ({@link AdvisorRuntime}): nothing goes to a cooling route, no
+	 * retry resends the batch and no failure is recorded. With no route that can serve and none cooling (no key),
+	 * the requested route serves, and its own key resolution fails the batch.
 	 */
 	async #chooseAdvisorRoute(advisor: ActiveAdvisor, request: AgentRouteRequest): Promise<AgentRouteChoice> {
 		const router = this.#host.modelRouter();
+		const compactionMethod = this.#advisorCompactionMethod();
+		const fits =
+			compactionMethod && advisor.batchTokens !== undefined
+				? this.#advisorContextFit(advisor, advisor.batchTokens, compactionMethod)
+				: undefined;
 		const answer = await router.choose({
-			candidates: this.#advisorRouteCandidates(advisor),
-			excludes: candidate => this.#advisorExcludes(advisor, candidate.model),
+			...this.#advisorRouteRequest(advisor, fits),
 			keySessionId: advisor.providerSessionId,
 			signal: request.signal,
 		});
@@ -2493,66 +2601,26 @@ export class SessionAdvisors {
 			}
 		}
 		const incomingTokens = agent.tokenizer.countMessage(incoming);
+		advisor.batchTokens = incomingTokens;
+		const compactionMethod = this.#advisorCompactionMethod();
+		if (!compactionMethod) return false;
+		const fits = this.#advisorContextFit(advisor, incomingTokens, compactionMethod);
 
-		const configuredCompaction = cfgCompaction.get(this.#host.settings);
-		const methods = resolveCompactionMethodOrder(configuredCompaction.methodOrder);
-		if (!configuredCompaction.enabled || methods.length === 0) {
-			return false;
-		}
-		const compactionMethod = methods.includes("remote") ? "remote" : "soft";
 		let advisorModel = agent.state.model;
-		let compactionSettings = resolveMethodSettings(
+		if (fits(advisorModel)) return false;
+
+		// 1. Try promotion first. A promotion writes the requested model only, so the history is fitted to the
+		// route the batch's hook will take for it, not to the target alone: while the target cools a route of its
+		// chain serves, and only a window the history fits takes the batch while another such route is open.
+		if (await this.#promoteAdvisorContextModel(advisor, advisorModel, signal)) {
+			advisorModel = this.#advisorRouteNow(advisor, fits);
+			if (fits(advisorModel)) return false;
+		}
+		const compactionSettings = resolveMethodSettings(
 			resolveModelCompactionSettings(this.#host.settings, advisorModel),
 			compactionMethod,
 		);
-		const contextWindow = advisorModel.contextWindow ?? 0;
-		if (contextWindow <= 0) return false;
-
 		const messages = agent.state.messages;
-		const storedConversationTokens = agent.tokenizer.countMessages(messages, { excludeEncryptedReasoning: true });
-		// Provider usage (including cache reads and generated output) is the
-		// trustworthy anchor for accumulated context. Add only the trailing incoming
-		// delta to that arm. Floor it by a full local estimate — fixed advisor system
-		// prompt, the tool definitions the request declares (a tool taken off the
-		// roster that a kept declaration still sends included, counted again only
-		// when its sent definition changes), stored messages, and incoming delta —
-		// so provider under-reporting or payload transforms cannot suppress
-		// maintenance.
-		// Schema overhead depends on the model, so promotion re-evaluates the
-		// local arm against the promoted model's schema policy.
-		const providerContextTokens = this.#estimateAdvisorContextTokens(advisor) + incomingTokens;
-		const fixedPromptTokens = agent.tokenizer.countTokens(agent.state.systemPrompt);
-		const contextTokensFor = (model: Model): number =>
-			compactionContextTokens(
-				providerContextTokens,
-				fixedPromptTokens +
-					estimateContextToolSchemaTokens(agent, agent.tokenizer, model, {
-						sourceRevision: this.#host.settings.revision,
-					}) +
-					storedConversationTokens +
-					incomingTokens,
-			);
-		const contextTokens = contextTokensFor(advisorModel);
-
-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
-			return false;
-		}
-
-		// 1. Try promotion first
-		const promoted = await this.#promoteAdvisorContextModel(advisor, advisorModel, signal);
-		if (promoted) {
-			// Promotion succeeded, check if new model has enough space under its own compaction point
-			compactionSettings = resolveMethodSettings(
-				resolveModelCompactionSettings(this.#host.settings, promoted),
-				compactionMethod,
-			);
-			const newWindow = promoted.contextWindow ?? 0;
-			if (newWindow > 0) {
-				const stillNeedsCompaction = shouldCompact(contextTokensFor(promoted), newWindow, compactionSettings);
-				if (!stillNeedsCompaction) return false;
-			}
-			advisorModel = promoted;
-		}
 		const previousSummary = messages.findLast(
 			(message): message is AdvisorCompactionSummaryMessage => message.role === "compactionSummary",
 		);
