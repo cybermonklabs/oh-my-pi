@@ -80,7 +80,8 @@ export class AgentOutputManager {
 			if (!extension) continue;
 			let rest = file.slice(0, -extension.length);
 			if (prefix) {
-				if (!rest.startsWith(prefix)) continue;
+				// The parent may be spelled in another letter case on disk (see `#taken`).
+				if (rest.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) continue;
 				rest = rest.slice(prefix.length);
 			}
 			// Requested ids never contain "."; a dot marks a nested child, so this
@@ -111,7 +112,7 @@ export class AgentOutputManager {
 		for (const id of ids) {
 			let rest = id;
 			if (prefix) {
-				if (!rest.startsWith(prefix)) continue;
+				if (rest.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) continue;
 				rest = rest.slice(prefix.length);
 			}
 			const dot = rest.indexOf(".");

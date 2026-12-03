@@ -66,6 +66,23 @@ describe("AgentOutputManager", () => {
 		expect(await mgr.allocate("Dave")).toBe("Anna.Dave");
 	});
 
+	it("matches its parent prefix on disk without regard to letter case", async () => {
+		// `anna.Bob.jsonl` and `Anna.Bob.jsonl` name one transcript on a case-insensitive volume.
+		using tmp = TempDir.createSync("@omp-output-manager-");
+		await Bun.write(path.join(tmp.path(), "anna.Bob.jsonl"), "child");
+		await Bun.write(path.join(tmp.path(), "Other.Carol.md"), "other parent's child");
+		const mgr = new AgentOutputManager(() => tmp.path(), { parentPrefix: "Anna" });
+		expect(await mgr.allocate("bob")).toBe("Anna.bob-2");
+		expect(await mgr.allocate("Carol")).toBe("Anna.Carol");
+	});
+
+	it("matches its parent prefix in reserved ids without regard to letter case", async () => {
+		const mgr = new AgentOutputManager(() => null, { parentPrefix: "Anna" });
+		await mgr.reserve(["ANNA.Dave", "Other.Eve"]);
+		expect(await mgr.allocate("dave")).toBe("Anna.dave-2");
+		expect(await mgr.allocate("Eve")).toBe("Anna.Eve");
+	});
+
 	it("reserves lifecycle-known ids that no longer have files on disk", async () => {
 		const mgr = new AgentOutputManager(() => null);
 		await mgr.reserve(["Gone", "Other"]);
