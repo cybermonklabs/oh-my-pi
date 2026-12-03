@@ -11783,10 +11783,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
 			return false;
 		}
-		if (this.#promptGeneration !== preflightGeneration || this.#isDisposed) {
+		const dropForDisposal = tagged && this.#isDisposed;
+		if (this.#promptGeneration !== preflightGeneration || dropForDisposal) {
 			// Native abort keeps a file whose preparation reached the save step.
 			admission?.finish();
-			if (this.#isDisposed) this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
+			if (dropForDisposal) this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
 			else this.#providerBoundary.publishImageDescriptionFiles(imageDescriptionNotice);
 			outcome.sessionClaimed = false;
 			this.#reportDroppedPrompt(typedText, options, followUps);
@@ -12097,9 +12098,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
 			return false;
 		}
-		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) {
+		const dropForDisposal = this.#isDisposed && queuedInputTag(preparedMessage) !== undefined;
+		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || dropForDisposal)) {
 			admission?.finish();
-			if (this.#isDisposed) this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
+			if (dropForDisposal) this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
 			else this.#providerBoundary.publishImageDescriptionFiles(descriptionNotice);
 			outcome.sessionClaimed = false;
 			this.#reportDroppedCustomPrompt(message, options, followUps);
@@ -13465,7 +13467,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						tagField !== undefined,
 					)
 				: undefined;
-		if (options?.inputAdmission?.withdrawn || this.#isDisposed) {
+		if (options?.inputAdmission?.withdrawn || (this.#isDisposed && tagField !== undefined)) {
 			this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
 			return false;
 		}
@@ -13495,7 +13497,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				(await this.#sessionGenerationChanged(sessionGeneration)) ||
 				options?.inputAdmission?.withdrawn ||
-				this.#isDisposed
+				(this.#isDisposed && tagField !== undefined)
 			) {
 				this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
 				return false;
@@ -14213,7 +14215,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const descriptionNotice = preprocessed
 			? preprocessed.descriptionNotice
 			: await this.#buildSkillImageDescriptionNotice(normalizedAppMessage, options?.inputAdmission?.signal);
-		if (options?.inputAdmission?.withdrawn || this.#isDisposed) {
+		const tagged = queuedInputTag(normalizedAppMessage) !== undefined;
+		if (options?.inputAdmission?.withdrawn || (tagged && this.#isDisposed)) {
 			this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
 			return;
 		}
@@ -14223,7 +14226,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				(await this.#sessionGenerationChanged(sessionGeneration)) ||
 				options?.inputAdmission?.withdrawn ||
-				this.#isDisposed
+				(tagged && this.#isDisposed)
 			) {
 				this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
 				return;
