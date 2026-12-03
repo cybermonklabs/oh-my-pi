@@ -160,7 +160,6 @@ import {
 	spawnSpecFromSpawn,
 } from "./spawn-spec";
 import { reviveWarmSubagent, type WarmReviveCache, type WarmReviveState, warmReviveState } from "./subagent-revive";
-import { startupModelFallbacks } from "./subagent-run-state";
 import {
 	buildSubagentSession,
 	perCallDispatchAssertion,
@@ -2353,7 +2352,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	const attach = (session: AgentSession): (() => void) => {
-		const startupFallback = startupModelFallbacks.get(session);
 		// The session owns attribution: it knows which model produced its output
 		// and withholds an armed-but-unproven fallback. Re-deriving that here from
 		// the event stream got it wrong twice over — the stream also carries
@@ -2362,25 +2360,17 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		const publishServingModel = (): void => {
 			const serving = session.servingModel;
 			if (!serving) return;
-			// The startup replacement stays a fallback for the requested model
-			// whenever it serves, including after a runtime hop away and back has
-			// cleared the session's own retry-fallback state. Only its own reason
-			// is reported; a runtime hop's target serves with none.
-			const onStartupFallback = startupFallback !== undefined && serving.modelIdentity === startupFallback.model;
-			const isFallback = serving.isFallback || onStartupFallback;
 			// A model swap moves the window the usage gauge divides by. Without
 			// this the Agent Hub kept the startup model's window while labelling
 			// the row with the fallback that replaced it. Models with no declared
 			// window keep the last known one rather than blanking the gauge.
 			const contextWindow =
 				serving.contextWindow && serving.contextWindow > 0 ? serving.contextWindow : progress.contextWindow;
-			const fallbackReason = onStartupFallback ? startupFallback.reason : undefined;
 			if (
 				serving.selector === progress.resolvedModel &&
 				serving.modelIdentity === progress.resolvedModelIdentity &&
 				serving.thinkingLevel === progress.resolvedThinkingLevel &&
-				(progress.resolvedModelIsFallback ?? false) === isFallback &&
-				fallbackReason === progress.resolvedModelFallbackReason &&
+				(progress.resolvedModelIsFallback ?? false) === serving.isFallback &&
 				contextWindow === progress.contextWindow
 			) {
 				return;
@@ -2388,8 +2378,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.resolvedModel = serving.selector;
 			progress.resolvedModelIdentity = serving.modelIdentity;
 			progress.resolvedThinkingLevel = serving.thinkingLevel;
-			progress.resolvedModelIsFallback = isFallback;
-			progress.resolvedModelFallbackReason = fallbackReason;
+			progress.resolvedModelIsFallback = serving.isFallback;
 			progress.contextWindow = contextWindow;
 			scheduleProgress(true);
 		};
@@ -5128,16 +5117,14 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 							? (created.configuredThinkingLevel() ?? null)
 							: undefined;
 					const perCallThinkingLevel = perCallModelGrants ? startedThinkingLevel : undefined;
-					const startupFallback = startupModelFallbacks.get(created);
-					// The spec as the session started: its exact model and the startup fallback that chose it, the
-					// level of a per-call worker or of a spawn whose effort session creation mapped, the overlay a
-					// deferred model resolution installed its retry-fallback role into, and the devices it mounted.
+					// The spec as the session started: its exact requested model (the route serving it is each run's
+					// choice), the level of a per-call worker or of a spawn whose effort session creation mapped, the
+					// overlay a deferred model resolution installed its retry-fallback role into, and the devices it
+					// mounted.
+					const requestedModel = created.requestedModel ?? created.model;
 					const spawnSpec: SubagentSpawnSpec = {
 						...spec,
-						model: created.model ? formatModelStringWithRouting(created.model) : null,
-						...(startupFallback
-							? { startupFallback: { model: startupFallback.model, reason: startupFallback.reason } }
-							: {}),
+						model: requestedModel ? formatModelStringWithRouting(requestedModel) : null,
 						thinkingLevel: startedThinkingLevel === undefined ? spec.thinkingLevel : startedThinkingLevel,
 						// Without the value of a credential setting: the transcript file stores what it is given.
 						settings: storedSpawnSettings(subagentSettings),
