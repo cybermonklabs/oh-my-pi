@@ -453,16 +453,15 @@ describe("AgentSession prompt admission racing abort", () => {
 
 	it("refuses a steer whose owning prompt fails in setup, under an ACP client", async () => {
 		let calls = 0;
-		let apiKeyCalls = 0;
+		let turnOneDone = false;
 		const apiKeyGate = Promise.withResolvers<void>();
 		const secondKeyRequested = Promise.withResolvers<void>();
-		// First call validates turn one; the second gates turn two's fallible
-		// setup and then fails it — the exact window a steer can arrive in
+		// Turn one's key reads (its setup's and its route choice's) validate; turn two's first read gates its
+		// fallible setup and then fails it — the exact window a steer can arrive in
 		// (#promptInFlightCount > 0 with no agent loop owning it yet).
 		const modelRegistry = {
 			getApiKey: async () => {
-				apiKeyCalls++;
-				if (apiKeyCalls === 1) return "test-key";
+				if (!turnOneDone) return "test-key";
 				secondKeyRequested.resolve();
 				await apiKeyGate.promise;
 				return undefined;
@@ -492,6 +491,7 @@ describe("AgentSession prompt admission racing abort", () => {
 
 		await session.prompt("turn one");
 		expect(calls).toBe(1);
+		turnOneDone = true;
 
 		const failing = session.prompt("turn two");
 		void failing.catch(() => undefined);
@@ -515,13 +515,12 @@ describe("AgentSession prompt admission racing abort", () => {
 
 	it("refuses the same setup-window steer without an ACP client too", async () => {
 		let calls = 0;
-		let apiKeyCalls = 0;
+		let turnOneDone = false;
 		const apiKeyGate = Promise.withResolvers<void>();
 		const secondKeyRequested = Promise.withResolvers<void>();
 		const modelRegistry = {
 			getApiKey: async () => {
-				apiKeyCalls++;
-				if (apiKeyCalls === 1) return "test-key";
+				if (!turnOneDone) return "test-key";
 				secondKeyRequested.resolve();
 				await apiKeyGate.promise;
 				return undefined;
@@ -545,6 +544,7 @@ describe("AgentSession prompt admission racing abort", () => {
 		);
 
 		await session.prompt("turn one");
+		turnOneDone = true;
 		const failing = session.prompt("turn two");
 		void failing.catch(() => undefined);
 		await withTimeout(secondKeyRequested.promise, 2_000, "Second prompt never reached key validation");
