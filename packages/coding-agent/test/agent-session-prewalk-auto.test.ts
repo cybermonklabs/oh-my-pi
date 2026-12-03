@@ -919,7 +919,8 @@ describe("AgentSession auto-prewalk", () => {
 					await f.session.agent.prompt("an unrelated request after rollback");
 					expect(f.requested.at(-1)).toBe(expectedModel.id);
 					const next = f.calls.at(-1);
-					expect(next?.options).toMatchObject({ reasoning: expectedEffort, promptCacheKey: expectedKey });
+					expect(next?.options?.reasoning).toBe(expectedEffort);
+					expect(next?.options?.promptCacheKey).toBe(expectedKey);
 					expect(next?.context.systemPrompt?.join("\n")).toContain(expectedModel.id);
 					expect(JSON.stringify(next?.context.messages)).not.toContain(pending);
 
