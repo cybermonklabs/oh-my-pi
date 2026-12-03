@@ -90,3 +90,20 @@
 - writers: refitModel (agent.ts:471-483,1752-1759) used at agent-session.ts:9389, 16317, 16339, 19571, agent.ts:1778; setModel left:
   agent.ts:1624, agent-session.ts:5162, refit internal agent.ts:1755; outside slice: 17482, 17662 (candidates slice), guest.ts:862.
 - head r6boundary-5 (linux-2309-omp-test-dp2lr) --check: 924 pass 0 fail, types 0. Tests adjusted: slash-commands/effort.test.ts:45, plan-autosave.test.ts:186. Docs: prewalk.md 58, 62.
+
+## stops (findings 12 = earlier 8, 13 = earlier 19, 14, 15; earlier 10; R5 row 22) — R6Stops
+- NOTE: served by model-gateway/gemini-4-neon:high (fallback).
+- branch legion/LINUX-2309-v6-wip-stops head a765021a; control d52e8b4c (first rows commit 34b35f27 for older-base controls).
+- earlier 10: helper observe drops replies (:396-412), terminalTurn (:545-554); row (i) model-route-rows.test.ts:363-382 and R5 row 10
+  (:299-314) pass at ba438879 (srbhm), 7f9a840a (7ctpw), d7d62f1e (45hn2), 756d44ac (ztwqs), 9aa51ddd (bljjq); fail at mutant-1
+  a6a058be (hw7qc: +3 Sol requests) and mutant-2 eb74ac29 (9kncf: Expected "error", Received undefined); old rows pass both mutants (m8nvq, wv7ps).
+- R5 row 22 (:634-647) field asserts: fails at 756d (ztwqs), passes at 9aa51ddd and head.
+- r6stops-2 (linux-2309-omp-test-hmc9k) at control: 12 row :62-99 fails :96 (delivered true); 13 row :102-122 fails :118 (file not on disk);
+  14 steer :125-143 fails :139 (started false), aside :145-195 fails :186 (agent_end not terminal, no session_settled);
+  15 row :199-229 fails :226 (stdout printed the earlier reply).
+- fixes: types.ts:2258-2271,2515-2526 sendMessage Promise; loader.ts:408-416; runtime-init.ts:415-416; extension-ui-controller.ts:1766-1781;
+  acp-agent.ts:3380-3387; agent-session.ts:6647-6654 ensureOnDisk on route-stopped agent_end; :12931-12933 explicit steer clears
+  #routeStopped; :3039-3041 #ircContinuationWillFollow false when route-stopped; print-mode.ts 8,292,360-362,512,606-626,699-710.
+- head r6stops-head3 (linux-2309-omp-test-c9wt5) --check 29 files: 484 pass 0 fail, types 0. agent-session-queued-policy.test.ts
+  5 fails + hang at head and 9aa51ddd (584t6): CHECK at ba438879.
+- docs: extensions.md:345-352, cli-reference.md:244-249.
