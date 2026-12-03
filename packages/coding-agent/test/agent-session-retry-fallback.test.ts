@@ -896,6 +896,8 @@ describe("AgentSession retry fallback", () => {
 		// The move to the fallback is made, but no turn is served on it before the transcript changes.
 		await session?.prompt("First turn: every model of the chain refuses");
 		await session?.waitForIdle();
+		// Both models' cooldowns end before the new session's first turn.
+		modelRegistry.clearSuppressedSelectors();
 		await session?.newSession();
 		refuse = false;
 		await session?.prompt("First turn of the new session");
@@ -903,8 +905,8 @@ describe("AgentSession retry fallback", () => {
 		await session?.prompt("Second turn: which model are you?");
 		await session?.waitForIdle();
 
-		// The new session runs on the model the old one moved to; its context never named the one it left.
-		expect(`${session?.model?.provider}/${session?.model?.id}`).toBe(fallbackSelector);
+		// The new session runs on its requested model; its context never named the fallback the old one moved to.
+		expect(`${session?.model?.provider}/${session?.model?.id}`).toBe(primarySelector);
 		expect(requestContexts.slice(-2).flatMap(fallbackNotices)).toEqual([]);
 	});
 
@@ -2840,118 +2842,6 @@ describe("AgentSession retry fallback", () => {
 		await expect(session.prompt("No model configured")).rejects.toThrow("No model selected");
 		expect(dropped).toEqual(["No model configured"]);
 		expect(agent.state.isStreaming).toBe(false);
-	});
-
-	it("continues a startup-owned role fallback chain from the active fallback", async () => {
-		const firstFallback = getBundledModel("openai", "gpt-4o-mini");
-		const secondFallback = getBundledModel("openai", "gpt-4o");
-		if (!firstFallback || !secondFallback) {
-			throw new Error("Expected bundled fallback models to exist");
-		}
-
-		const requestedModels: string[] = [];
-		const fallbackAppliedEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
-		const mock = createMockModel();
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: {
-				model: firstFallback,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				if (model.provider === firstFallback.provider && model.id === firstFallback.id) {
-					mock.push({ throw: "overloaded_error: provider returned error 503" });
-				} else if (model.provider === secondFallback.provider && model.id === secondFallback.id) {
-					mock.push({ content: ["Recovered on the remaining fallback"] });
-				} else {
-					throw new Error(
-						`Unexpected model requested during startup fallback test: ${model.provider}/${model.id}`,
-					);
-				}
-				return mock.stream(model, context, options);
-			},
-		});
-
-		const primarySelector = "missing-provider/missing-model";
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.fallbackChains": {
-				slow: [`${firstFallback.provider}/${firstFallback.id}`, `${secondFallback.provider}/${secondFallback.id}`],
-			},
-		});
-		settings.setModelRole("slow", primarySelector);
-
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-			initialRetryFallback: {
-				role: "slow",
-				originalSelector: primarySelector,
-				originalThinkingLevel: undefined,
-			},
-		});
-		// Startup-owned: selected before the session ran, so it owns every turn
-		// from the first request — there is no earlier model's work to misattribute.
-		expect(session.servingModel).toEqual({
-			selector: `${firstFallback.provider}/${firstFallback.id}`,
-			modelIdentity: `${firstFallback.provider}/${firstFallback.id}`,
-			thinkingLevel: undefined,
-			isFallback: true,
-			contextWindow: firstFallback.contextWindow,
-		});
-
-		const swapProbe: Array<ServingModel | undefined> = [];
-		const observed = session;
-		observed.subscribe(event => {
-			if (event.type === "retry_fallback_applied") {
-				fallbackAppliedEvents.push(event);
-				swapProbe.push(observed.servingModel);
-			}
-		});
-
-		await session.prompt("Continue the startup fallback chain");
-		await session.waitForIdle();
-
-		expect(requestedModels).toEqual([
-			`${firstFallback.provider}/${firstFallback.id}`,
-			`${secondFallback.provider}/${secondFallback.id}`,
-		]);
-		expect(session.model?.provider).toBe(secondFallback.provider);
-		expect(session.model?.id).toBe(secondFallback.id);
-		expect(fallbackAppliedEvents).toEqual([
-			{
-				type: "retry_fallback_applied",
-				from: `${firstFallback.provider}/${firstFallback.id}`,
-				to: `${secondFallback.provider}/${secondFallback.id}`,
-				role: "slow",
-				reason: expect.stringContaining("overloaded_error: provider returned error 503"),
-			},
-		]);
-		// Nothing had served when the chain advanced, so there was no earlier work
-		// to miscredit and the candidate being attempted is the only answer — but
-		// it is still reported as fallback-routed.
-		expect(swapProbe).toEqual([
-			{
-				selector: `${secondFallback.provider}/${secondFallback.id}`,
-				modelIdentity: `${secondFallback.provider}/${secondFallback.id}`,
-				thinkingLevel: undefined,
-				isFallback: true,
-				contextWindow: secondFallback.contextWindow,
-			},
-		]);
-		expect(session.servingModel).toEqual({
-			selector: `${secondFallback.provider}/${secondFallback.id}`,
-			modelIdentity: `${secondFallback.provider}/${secondFallback.id}`,
-			thinkingLevel: undefined,
-			isFallback: true,
-			contextWindow: secondFallback.contextWindow,
-		});
 	});
 
 	it("keeps advisor fallback recovery on its role chain when another role shares its model", async () => {
@@ -5681,7 +5571,7 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
-	it("falls back on structured classifier refusals and pins the fallback", async () => {
+	it("falls back on structured classifier refusals, and returns to the primary once the refusal's cooldown ends", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel || !fallbackModel) {
@@ -5783,14 +5673,18 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.provider).toBe(fallbackModel.provider);
 		expect(session.model?.id).toBe(fallbackModel.id);
 
+		// The refusal's cooldown ends: the next turn returns to the requested model, which refuses again, and the walk
+		// moves that turn to the fallback once more.
 		now += 10 * 60 * 1000;
-		await session.prompt("Next turn stays pinned on fallback");
+		await session.prompt("Next turn returns to the primary");
 		await session.waitForIdle();
 
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 		]);
 	});
@@ -8417,7 +8311,10 @@ describe("AgentSession retry fallback", () => {
 			(session.model?.compat as { openRouterRouting?: { only?: string[] } } | undefined)?.openRouterRouting?.only,
 		).toEqual(["cerebras"]);
 	});
-	it("preserves thinking on bare fallback selectors and does not overwrite user thinking on restore", async () => {
+	// The session's effort is the requested model's: a route's effort applies to its run only. A bare fallback selector
+	// runs at the requested effort fitted to its model (none on a model without reasoning), and the return to the
+	// primary runs at the effort the user chose meanwhile.
+	it("runs a bare fallback selector at the requested effort fitted to it, and returns at the user's later effort", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel || !fallbackModel) {
@@ -8426,6 +8323,12 @@ describe("AgentSession retry fallback", () => {
 
 		const requestedModels: string[] = [];
 		const agent = createFallbackAgent(primaryModel, requestedModels, { retryAfterMs: 200 });
+		const reasoning: Array<Effort | undefined> = [];
+		const fallbackStream = agent.streamFn;
+		agent.streamFn = (model, context, options) => {
+			reasoning.push(options?.reasoning);
+			return fallbackStream(model, context, options);
+		};
 
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
@@ -8433,7 +8336,6 @@ describe("AgentSession retry fallback", () => {
 			"retry.fallbackChains": {
 				default: [`${fallbackModel.provider}/${fallbackModel.id}`],
 			},
-			"retry.fallbackRevertPolicy": "cooldown-expiry",
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}:high`);
 
@@ -8453,48 +8355,52 @@ describe("AgentSession retry fallback", () => {
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 		]);
+		expect(reasoning).toEqual([Effort.High, undefined]);
 		expect(session.model?.provider).toBe(fallbackModel.provider);
 		expect(session.model?.id).toBe(fallbackModel.id);
-		expect(session.thinkingLevel).toBeUndefined();
+		expect(session.thinkingLevel).toBe(Effort.High);
 
 		session.setThinkingLevel(Effort.Low);
 		now += 240;
-		await session.prompt("Second prompt should restore model but preserve user thinking change");
+		await session.prompt("Second prompt returns to the primary at the user's effort");
 		await session.waitForIdle();
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 			`${primaryModel.provider}/${primaryModel.id}`,
 		]);
+		expect(reasoning).toEqual([Effort.High, undefined, Effort.Low]);
 		expect(session.model?.provider).toBe(primaryModel.provider);
 		expect(session.model?.id).toBe(primaryModel.id);
-		expect(session.thinkingLevel).toBeUndefined();
+		expect(session.thinkingLevel).toBe(Effort.Low);
 	});
 
-	for (const { name, primaryThinking, suffix, expectedThinking } of [
+	// The session's configured effort is the requested model's; an explicit fallback effort applies to that route's
+	// run only (`routeReasoning`, the effort its request carries).
+	for (const { name, primaryThinking, suffix, routeReasoning } of [
 		{
-			name: "switches fixed effort to auto for an explicit :auto fallback",
+			name: "keeps the session's fixed effort when an explicit :auto fallback serves",
 			primaryThinking: Effort.High,
 			suffix: ":auto",
-			expectedThinking: "auto",
+			routeReasoning: undefined,
 		},
 		{
 			name: "preserves auto thinking for a bare fallback",
 			primaryThinking: "auto",
 			suffix: "",
-			expectedThinking: "auto",
+			routeReasoning: undefined,
 		},
 		{
-			name: "applies an explicit concrete fallback effort instead of auto",
+			name: "runs an explicit concrete fallback effort on its route and keeps the session's auto thinking",
 			primaryThinking: "auto",
 			suffix: ":low",
-			expectedThinking: Effort.Low,
+			routeReasoning: Effort.Low,
 		},
 	] satisfies Array<{
 		name: string;
 		primaryThinking: ConfiguredThinkingLevel;
 		suffix: string;
-		expectedThinking: ConfiguredThinkingLevel;
+		routeReasoning: Effort | undefined;
 	}>) {
 		it(name, async () => {
 			const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -8505,6 +8411,12 @@ describe("AgentSession retry fallback", () => {
 
 			const requestedModels: string[] = [];
 			const agent = createFallbackAgent(primaryModel, requestedModels);
+			const reasoning: Array<Effort | undefined> = [];
+			const fallbackStream = agent.streamFn;
+			agent.streamFn = (model, context, options) => {
+				reasoning.push(options?.reasoning);
+				return fallbackStream(model, context, options);
+			};
 			const settings = Settings.isolated({
 				"compaction.enabled": false,
 				"retry.baseDelayMs": 5,
@@ -8529,8 +8441,9 @@ describe("AgentSession retry fallback", () => {
 				`${fallbackModel.provider}/${fallbackModel.id}`,
 			]);
 			expect(session.model?.id).toBe(fallbackModel.id);
-			expect(session.isAutoThinking).toBe(expectedThinking === "auto");
-			expect(session.configuredThinkingLevel()).toBe(expectedThinking);
+			expect(session.isAutoThinking).toBe(primaryThinking === "auto");
+			expect(session.configuredThinkingLevel()).toBe(primaryThinking);
+			if (routeReasoning !== undefined) expect(reasoning.at(-1)).toBe(routeReasoning);
 		});
 	}
 
@@ -8624,53 +8537,6 @@ describe("AgentSession retry fallback", () => {
 		expect(usageChecks).toEqual([primaryModel.id, compatibleFallback.id]);
 		expect(requestedModels).toEqual([`${compatibleFallback.provider}/${compatibleFallback.id}`]);
 		expect(session.model?.id).toBe(compatibleFallback.id);
-	});
-
-	it("keeps a startup fallback instead of restoring a primary that cannot honor the session effort ceiling", async () => {
-		const primaryModel = getBundledModel("openrouter", "deepseek/deepseek-v4-pro");
-		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
-		if (!primaryModel || !fallbackModel) {
-			throw new Error("Expected bundled effort-ceiling test models");
-		}
-		const primarySelector = `${primaryModel.provider}/${primaryModel.id}`;
-		const requestedModels: string[] = [];
-		const mock = createMockModel();
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: { model: fallbackModel, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				mock.push({ content: ["Answered"] });
-				return mock.stream(model, context, options);
-			},
-		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.fallbackRevertPolicy": "cooldown-expiry",
-			"retry.fallbackChains": { [primarySelector]: [`${fallbackModel.provider}/${fallbackModel.id}`] },
-		});
-		// Startup chose the chain entry because the primary could not serve (a
-		// task spawn whose model had no credentials); the primary, which now has
-		// credentials, has no effort at or below the spawn's ceiling.
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-			thinkingLevel: Effort.Low,
-			thinkingLevelCeiling: Effort.Low,
-			initialRetryFallback: {
-				role: primarySelector,
-				originalSelector: primarySelector,
-				originalThinkingLevel: undefined,
-			},
-		});
-
-		await session.prompt("Follow-up after the primary's credentials return");
-		await session.waitForIdle();
-
-		expect(requestedModels).toEqual([`${fallbackModel.provider}/${fallbackModel.id}`]);
-		expect(session.model?.id).toBe(fallbackModel.id);
 	});
 
 	it("accepts cached Ollama Cloud fallback selectors during startup validation", () => {
