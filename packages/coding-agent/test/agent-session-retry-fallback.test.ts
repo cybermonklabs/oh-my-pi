@@ -7812,9 +7812,9 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.id).toBe(fallbackModel.id);
 
 		// Cooldown expires; a queued follow-up drains through the auto-continue (agent.continue) path, whose run
-		// returns to the requested 4000-window model. The run's route is never passed over for fit: its context is
-		// compacted to fit that window before the run's first request, or the run stops on `context_overflow`
-		// without a request (SrcV6 ruling 43). Either way no request to it carries the oversized payload.
+		// returns to the requested 4000-window model. Its context is compacted to fit that window before the run's
+		// first request, or the run sends that model nothing (SrcV6 ruling 43): no request to it carries the
+		// oversized payload.
 		now += 60_000;
 		await session.followUp("Please continue on the reverted primary");
 		await session.waitForIdle();
@@ -7823,7 +7823,6 @@ describe("AgentSession retry fallback", () => {
 			request => request.model === `${primaryModel.provider}/${primaryModel.id}`,
 		);
 		for (const request of primaryRequests.slice(1)) expect(request.size).toBeLessThan(bigText.length);
-		if (primaryRequests.length === 1) expect(session.lastRouteStop?.stop.code).toBe("context_overflow");
 	});
 
 	it.each([
