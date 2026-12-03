@@ -522,6 +522,99 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.provider).toBe(primaryModel.provider);
 	});
 
+	it.each([
+		{ label: "skips recoverability after a held missing key", hold: "lookup", withdraw: true },
+		{ label: "skips candidate probes after a held recoverability result", hold: "recoverability", withdraw: true },
+		{ label: "still uses the configured fallback for active input", hold: "recoverability", withdraw: false },
+		{ label: "still reports a held pool refusal for active input", hold: "refusal", withdraw: false },
+	])("credential preflight withdrawal: $label", async ({ hold, withdraw }) => {
+		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
+		if (!primaryModel || !fallbackModel) throw new Error("Expected bundled test models to exist");
+		const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
+		const refusal =
+			hold === "refusal" ? new AIError.AccountPoolUnavailableError(primaryModel.provider, undefined) : undefined;
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.modelFallback": refusal === undefined,
+			"retry.usageAwareFallback": false,
+			"retry.fallbackChains": { "anthropic/*": [fallbackSelector] },
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+		const started = Promise.withResolvers<AbortSignal | undefined>();
+		const release = Promise.withResolvers<void>();
+		const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+			if (model.provider !== primaryModel.provider) return getApiKey(model, sessionId, options);
+			if (hold !== "recoverability") {
+				started.resolve(options?.signal);
+				await release.promise;
+			}
+			if (refusal) throw refusal;
+			return undefined;
+		});
+		const recoverability = vi
+			.spyOn(modelRegistry, "missingKeyMayRecover")
+			.mockImplementation(async (_provider, _sessionId, signal) => {
+				if (hold === "recoverability") {
+					started.resolve(signal);
+					await release.promise;
+				}
+				return false;
+			});
+		const health = vi.spyOn(authStorage.health, "model").mockResolvedValue({ state: "healthy", accounts: [] });
+		const requestedModels: string[] = [];
+		const current = new AgentSession({
+			agent: createFallbackAgent(primaryModel, requestedModels),
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+		session = current;
+		const manager = current.sessionManager;
+		const entries = manager.getEntries().filter(entry => entry.type === "model_change");
+		const tag = "bridge-msg-1";
+		const sending = sendSessionUserInput(current, "Work while the primary is logged out", { tag });
+		try {
+			const signal = await withTimeout(
+				started.promise,
+				2_000,
+				"the tagged input did not reach the credential check",
+			);
+			if (withdraw) {
+				expect(current.withdrawQueued([tag]).withdrawn).toEqual([
+					expect.objectContaining({ tag, state: "admitting" }),
+				]);
+			}
+			// Return the same result an active input gets, even if the signal was cancelled.
+			release.resolve();
+			if (refusal) {
+				await expect(sending).rejects.toBe(refusal);
+			} else {
+				expect(await sending).toEqual({ handled: withdraw ? "withdrawn" : "prompt" });
+			}
+
+			const fallbackProbes = health.mock.calls.filter(([, options]) => options.modelId === fallbackModel.id);
+			const finalEntries = manager.getEntries().filter(entry => entry.type === "model_change");
+			if (withdraw || refusal) {
+				if (withdraw && hold === "lookup") expect(recoverability).not.toHaveBeenCalled();
+				expect(fallbackProbes).toEqual([]);
+				expect(requestedModels).toEqual([]);
+				expect(current.model?.id).toBe(primaryModel.id);
+				expect(finalEntries).toEqual(entries);
+				if (withdraw) expect(signal?.aborted).toBe(true);
+			} else {
+				expect(fallbackProbes.length).toBeGreaterThan(0);
+				expect(requestedModels).toEqual([fallbackSelector]);
+				expect(current.model?.id).toBe(fallbackModel.id);
+				expect(finalEntries).toHaveLength(entries.length + 1);
+			}
+		} finally {
+			release.resolve();
+			await sending.catch(() => {});
+		}
+	});
+
 	/** Contexts sent to the model, one per request, plus the `Fallback:` notices each one carries. */
 	function recordRequests(
 		requestContexts: string[],
@@ -8133,9 +8226,14 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it.each([
-		{ label: "switches while model switching is allowed", disableModelFallback: false },
-		{ label: "stays on the depleted model with disableModelFallback", disableModelFallback: true },
-	])("usage-aware fallback: $label", async ({ disableModelFallback }) => {
+		{ label: "switches while model switching is allowed", disableModelFallback: false, withdraw: false },
+		{ label: "stays on the depleted model with disableModelFallback", disableModelFallback: true, withdraw: false },
+		{
+			label: "does not switch after the tagged input is withdrawn during usage preflight",
+			disableModelFallback: false,
+			withdraw: true,
+		},
+	])("usage-aware fallback: $label", async ({ disableModelFallback, withdraw }) => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel || !fallbackModel) throw new Error("Expected bundled test models to exist");
@@ -8157,11 +8255,16 @@ describe("AgentSession retry fallback", () => {
 			"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
-		vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
-			options.modelId === primaryModel.id
-				? { state: "depleted", accounts: [{ credentialId: 1, credentialType: "oauth", state: "depleted" }] }
-				: { state: "healthy", accounts: [] },
-		);
+		const probeStarted = Promise.withResolvers<void>();
+		const releaseProbe = Promise.withResolvers<void>();
+		vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
+			if (options.modelId !== primaryModel.id) return { state: "healthy", accounts: [] };
+			if (withdraw) {
+				probeStarted.resolve();
+				await releaseProbe.promise;
+			}
+			return { state: "depleted", accounts: [{ credentialId: 1, credentialType: "oauth", state: "depleted" }] };
+		});
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
@@ -8169,6 +8272,34 @@ describe("AgentSession retry fallback", () => {
 			modelRegistry,
 			disableModelFallback,
 		});
+
+		if (withdraw) {
+			const manager = session.sessionManager;
+			const entries = manager.getEntries().filter(entry => entry.type === "model_change");
+			const modelChanged = vi.fn();
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "model_changed") modelChanged();
+			});
+			const tag = "bridge-msg-1";
+			const sending = sendSessionUserInput(session, "Withdraw during the health check", { tag });
+			try {
+				await withTimeout(probeStarted.promise, 2_000, "the tagged input did not reach the usage check");
+				expect(session.withdrawQueued([tag]).withdrawn).toEqual([
+					expect.objectContaining({ tag, state: "admitting" }),
+				]);
+				releaseProbe.resolve();
+				expect(await sending).toEqual({ handled: "withdrawn" });
+				expect(requestedModels).toEqual([]);
+				expect(session.model?.id).toBe(primaryModel.id);
+				expect(manager.getEntries().filter(entry => entry.type === "model_change")).toEqual(entries);
+				expect(modelChanged).not.toHaveBeenCalled();
+			} finally {
+				releaseProbe.resolve();
+				unsubscribe();
+				await sending;
+			}
+			return;
+		}
 
 		await session.prompt("Run on the depleted model");
 		await session.waitForIdle();

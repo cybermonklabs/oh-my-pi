@@ -12330,6 +12330,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const setupAbort = new AbortController();
 		this.#turnSetupAbortControllers.add(setupAbort);
 		const setupSignal = admission ? AbortSignal.any([setupAbort.signal, admission.signal]) : setupAbort.signal;
+		const preflightSignal = admission ? setupSignal : undefined;
 		// What this prompt's preparation committed, until the prompt's run goes live.
 		let unstartedRun: { systemPrompt: string[] | undefined } | undefined;
 		let reservedNextTurnMessages: CustomMessage[] | undefined;
@@ -12377,13 +12378,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 			const allowed = await logger.time("prompt:usagePreflight", () =>
 				tagged
-					? this.#runUsageAwarePreflight().then(allowed => {
+					? this.#runUsageAwarePreflight(preflightSignal).then(allowed => {
 							if (allowed) checkedModel = this.model;
 							return allowed;
 						})
-					: this.#runUsageAwarePreflightForNextModelCall(),
+					: this.#runUsageAwarePreflightForNextModelCall(preflightSignal),
 			);
-			if (!allowed) return false;
+			if (!allowed || admission?.withdrawn) return false;
 			// A capped session hands the prompt back rather than start a run whose first request it refuses.
 			if (this.#refuseOverCostCap()) return false;
 			// Flush any pending bash messages before the new prompt
@@ -12413,19 +12414,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// covers it. Any other provider without a key, a pool whose credentials the
 			// user removed included, walks the retry fallback chain first; a pool that
 			// refuses then names itself, not the provider.
-			let apiKey: string | undefined;
+			let credentialReady: boolean;
 			let poolRefusal: AIError.AccountPoolUnavailableError | undefined;
 			try {
-				apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
+				try {
+					credentialReady = Boolean(
+						await logger.time("prompt:apiKey", () =>
+							preflightSignal
+								? this.#modelRegistry.getApiKey(model, this.sessionId, { signal: preflightSignal })
+								: this.#modelRegistry.getApiKey(model, this.sessionId),
+						),
+					);
+				} catch (error) {
+					if (!(error instanceof AIError.AccountPoolUnavailableError)) throw error;
+					poolRefusal = error;
+					credentialReady = false;
+				}
+				if (admission?.withdrawn) return false;
+				if (!credentialReady) {
+					credentialReady = await this.#modelRegistry.missingKeyMayRecover(
+						model.provider,
+						this.sessionId,
+						setupSignal,
+					);
+					if (admission?.withdrawn) return false;
+				}
+				if (!credentialReady) {
+					credentialReady = await this.#recovery.applyMissingCredentialFallback(setupSignal);
+					if (admission?.withdrawn) return false;
+				}
 			} catch (error) {
-				if (!(error instanceof AIError.AccountPoolUnavailableError)) throw error;
-				poolRefusal = error;
+				if (admission?.withdrawn) return false;
+				throw error;
 			}
-			if (
-				!apiKey &&
-				!(await this.#modelRegistry.missingKeyMayRecover(model.provider, this.sessionId, setupAbort.signal)) &&
-				!(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))
-			) {
+			if (!credentialReady) {
 				if (setupAbort.signal.aborted) return false;
 				if (poolRefusal) throw poolRefusal;
 				throw new PromptPreflightError(

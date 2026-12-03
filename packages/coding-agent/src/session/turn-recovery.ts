@@ -24,6 +24,7 @@ import {
 	parseRateLimitReason,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
@@ -4748,10 +4749,16 @@ export class TurnRecovery {
 				if (!(err instanceof AgentBusyError)) {
 					throw err;
 				}
+				if (admission?.withdrawn) return false;
 				if (Date.now() >= deadline) {
 					throw new PromptIdleWaitTimeoutError();
 				}
-				await this.#host.agent.waitForIdle();
+				try {
+					await raceWithSignal(this.#host.agent.waitForIdle(), admission?.signal);
+				} catch (error) {
+					if (admission?.withdrawn) return false;
+					throw error;
+				}
 			}
 		}
 	}

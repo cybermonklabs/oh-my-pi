@@ -89,6 +89,7 @@
 - Staged requests record the base and tool definitions in their own draft, not a roster that changed while credentials were loading. Ordinary requests still record the updated base when credential lookup fails.
 - Withdrawing a tagged prompt while another run holds the agent no longer drops the approved plan reference. Withdrawing the only queued input for a request leaves a pending model-switch notice for the next request without starting an extra turn.
 - Tagged input that an extension withdraws during prompt setup no longer reappears in the terminal editor.
+- Withdrawing a tagged prompt during usage or credential checks prevents a late fallback from changing the model. A tagged prompt withdrawn while waiting for another run returns before that run finishes.
 - Withdrawing a tagged prompt while vision credentials load skips saving and describing its images. Withdrawing it while an `@file` text read is pending skips recording that file's hashline snapshot.
 - Withdrawing a tagged prompt stops pre-prompt compaction or model promotion triggered only by that prompt, without interrupting maintenance already needed by the session's recorded history.
 - Withdrawing a tagged task keeps the previous auto-prewalk arm and guidance. If the new task already switched back to its planning model, withdrawal restores the previous model and effort in the session and its journal unless a newer selection took over.

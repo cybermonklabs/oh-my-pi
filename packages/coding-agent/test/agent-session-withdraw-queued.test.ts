@@ -720,6 +720,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 		});
 		const busy = Promise.withResolvers<void>();
 		const waitForIdle = session.agent.waitForIdle.bind(session.agent);
+		const claim = spyOn(session.agent, "prompt");
 		let competing: Promise<void> | undefined;
 		const wait = spyOn(session.agent, "waitForIdle").mockImplementation(() => {
 			if (competing) busy.resolve();
@@ -739,12 +740,18 @@ describe("AgentSession tagged queue withdrawal", () => {
 			await withTimeout(beforeProvider.promise, 2_000, "the competing turn did not reach the model gate");
 			releaseMaintenance.resolve();
 			await withTimeout(busy.promise, 2_000, "the tagged prompt did not reach the busy wait");
+			expect(claim).toHaveBeenCalledTimes(2);
 			expect(withdraw(session, [TAG]).withdrawn).toEqual([
 				expect.objectContaining({ tag: TAG, state: "admitting" }),
 			]);
+			expect(await withTimeout(sending, 2_000, "the withdrawn prompt waited for the competing run")).toEqual({
+				handled: "withdrawn",
+			});
+			expect(session.agent.state.isStreaming).toBe(true);
+			expect(claim).toHaveBeenCalledTimes(2);
+			expect(mock.calls).toHaveLength(0);
 			releaseProvider.resolve();
 			await competing;
-			expect(await sending).toEqual({ handled: "withdrawn" });
 			expect(mock.calls.map(call => call.options?.reasoning)).toEqual([toReasoningEffort(originalEffort)]);
 			expect(mock.calls[0]?.context.messages.map(contentText)).toContain(competingText);
 			expect(persistedTranscript(manager)).toContainEqual({ text: competingText, tag: undefined });
@@ -757,6 +764,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			releaseMaintenance.resolve();
 			releaseProvider.resolve();
 			removeGate();
+			claim.mockRestore();
 			wait.mockRestore();
 			maintenance.mockRestore();
 			classify.mockRestore();
