@@ -287,8 +287,11 @@ describe("advisor auto thinking level", () => {
 			]);
 
 			s.setThinkingLevel(Effort.Medium);
+			console.log(`ADVDIAG before main=${s.agent.state.thinkingLevel} advisorLevel=${advisor.state.thinkingLevel} advisorModel=${advisor.state.model?.id} wire=${JSON.stringify(wire)}`);
 			await s.agent.prompt("follow the next primary turn");
-			expect(await s.waitForAdvisorCatchup(5000)).toBe(true);
+			const caught = await s.waitForAdvisorCatchup(5000);
+			console.log(`ADVDIAG after caught=${caught} main=${s.agent.state.thinkingLevel} advisorLevel=${advisor.state.thinkingLevel} advisorModel=${advisor.state.model?.id} wire=${JSON.stringify(wire)}`);
+			expect(caught).toBe(true);
 			expect(wire.at(-1)).toEqual({ id: "fallback", reasoning: unverified ? undefined : Effort.Medium });
 			expect(s.getAdvisorAgent()).toBe(advisor);
 
