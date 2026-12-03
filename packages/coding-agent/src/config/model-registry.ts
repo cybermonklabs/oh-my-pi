@@ -4813,6 +4813,15 @@ export class ModelRegistry {
 		return true;
 	}
 
+	/** When the cooldown recorded for `selector` ({@link suppressSelector}) ends (epoch ms), or undefined while none runs. */
+	selectorSuppressedUntil(selector: string): number | undefined {
+		return this.isSelectorSuppressed(selector)
+			? this.#suppressedSelectors.get(
+					normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined),
+				)
+			: undefined;
+	}
+
 	/**
 	 * Clear the cooldown suppression for one selector after an explicit user selection.
 	 */

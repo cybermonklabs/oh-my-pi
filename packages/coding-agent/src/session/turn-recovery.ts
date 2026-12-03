@@ -67,6 +67,7 @@ import type {
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
 import { type CyberPolicyClosureApi, isRecordableCyberPolicyRefusal } from "./cyber-policy-closure";
+import type { ModelRouter, RouteCandidate } from "./model-router";
 import {
 	assistantTurnProducedOutput,
 	type CustomMessage,
@@ -412,6 +413,10 @@ export interface TurnRecoveryHost {
 	modelFallbackDisabled?(): boolean;
 	/** The session tree's cyber-policy closure: fallback searches pass over the routes it closes. */
 	cyberPolicyClosure?(): CyberPolicyClosureApi;
+	/** The model the session asked for; the route serving a run is the agent's ({@link model}). */
+	requestedModel(): Model | undefined;
+	/** The session's model router (`model-router.ts`), which the agent's route hook asks once per run. */
+	modelRouter(): ModelRouter;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
@@ -2022,7 +2027,11 @@ export class TurnRecovery {
 	 */
 	discardAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
 		this.removeAssistantMessageFromActiveContext(assistantMessage);
+		return this.#branchPastAssistantTurn(assistantMessage);
+	}
 
+	/** Moves the stored branch to the parent of `assistantMessage`'s entry; returns that entry's id, if stored. */
+	#branchPastAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
 		const branch = this.#host.sessionManager.getBranchView();
 		const persistedEntryId = this.#host.persistedAssistantEntryId(assistantMessage);
 		const branchEntry =
@@ -2593,8 +2602,8 @@ export class TurnRecovery {
 
 	/**
 	 * Whether a fallback entry is passed over: in cooldown, by its own string or by the key of
-	 * `model`, the model it resolves to, or a route a `cyber_policy` refusal closed until the next
-	 * prompt from a person (`cyber-policy-closure.ts`). A cooldown is keyed by the model that
+	 * `model`, the model it resolves to, or a route a `cyber_policy` refusal cooled
+	 * (`cyber-policy-closure.ts`). A cooldown is keyed by the model that
 	 * failed, its `provider/id` and route (`noteRetryFallbackCooldown`), so any other spelling that
 	 * resolves to it (an alias such as `pi/<role>`, an id without the catalog revision suffix) is in
 	 * cooldown while that model is.
@@ -2614,9 +2623,9 @@ export class TurnRecovery {
 	 * Records an OpenAI `cyber_policy` refusal (a failed assistant message or a thrown error). The
 	 * refusal judges the request's content, and every copy sent again to OpenAI adds a refusal to the
 	 * organization's record, so the call is not retried (the error is not retryable) and the session
-	 * tree's closure keeps every OpenAI route, and every route whose family the catalog cannot tell,
-	 * from every fallback search until the next prompt from a person. A model of a known other family
-	 * may still take the turn.
+	 * tree's closure cools every OpenAI route, and every route whose family the catalog cannot tell,
+	 * for `retry.cyberPolicyCooldownMs`. A model of a known other family may still take the turn
+	 * ({@link continueAfterCyberPolicyRefusal}).
 	 */
 	recordCyberPolicyRefusal(failure: unknown): void {
 		// A call the hold itself held names the code too; only OpenAI's own refusal is recorded.
@@ -2624,21 +2633,109 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Switches off a route the cyber-policy closure holds closed onto the first open, keyed fallback
-	 * candidate. Unpinned: the primary comes back once a person's prompt ends the closure.
+	 * The routes a run may go to, in order: `requested`, then the models of its fallback chain that
+	 * resolve and have configured auth, each with the spelling that named it and the effort that
+	 * spelling names. With model fallback off (or disabled for the session), `requested` alone.
 	 */
-	async applyCyberPolicyFallback(signal: AbortSignal): Promise<boolean> {
-		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
-		const currentModel = this.#host.model();
-		if (!currentModel || !this.#host.cyberPolicyClosure?.().isClosed(currentModel)) return false;
-		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
-		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal, undefined);
-		if (!fallback) return false;
-		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, currentSelector, {
-			apiKey: fallback.apiKey,
-			signal,
-			reason: "OpenAI refused this turn's content (cyber_policy)",
+	routeCandidates(requested: Model): RouteCandidate[] {
+		const requestedSelector = formatRetryFallbackSelector(requested, this.#host.thinkingLevel());
+		const candidates: RouteCandidate[] = [{ model: requested, spelling: requestedSelector }];
+		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return candidates;
+		const role = this.resolveRetryFallbackRole(requestedSelector, requested);
+		if (!role) return candidates;
+		const registry = this.#host.modelRegistry;
+		for (const entry of this.findRetryFallbackCandidates(role, requestedSelector, requested)) {
+			const model =
+				resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
+				registry.find(entry.provider, entry.id);
+			if (!model || !registry.hasConfiguredAuth(model)) continue;
+			const thinkingLevel = entry.thinkingLevel === AUTO_THINKING ? undefined : entry.thinkingLevel;
+			candidates.push({ model, spelling: entry.raw, thinkingLevel });
+		}
+		return candidates;
+	}
+
+	/**
+	 * Goes on with a turn OpenAI refused (`cyber_policy`), or whose call the hold then held, while the
+	 * hold closes the route serving it. The refusal already cooled every OpenAI route
+	 * ({@link recordCyberPolicyRefusal}), and no same-model retry applies to it. The refused reply and
+	 * the synthetic result of each tool call in it leave the context and the stored branch
+	 * ({@link #dropRefusedTurn}), and the turn goes on in a new run of the retry saga: that run's route
+	 * hook chooses the next model of the requested model's chain that is not cooling. False, and the
+	 * turn ends on the refusal as before, when model fallback is off or no model of the chain is open or
+	 * comes open within `retry.maxDelayMs`.
+	 */
+	async continueAfterCyberPolicyRefusal(message: AssistantMessage): Promise<boolean> {
+		if (message.stopReason !== "error" || !AIError.isCyberPolicyRefusal(message)) return false;
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback || this.#host.modelFallbackDisabled?.()) return false;
+		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		const serving = this.#host.model();
+		if (!serving || !this.#host.cyberPolicyClosure?.().isClosed(serving)) return false;
+		const open = await this.#host.modelRouter().choose({
+			candidates: this.routeCandidates(this.#host.requestedModel() ?? serving),
+			ceiling: this.#host.thinkingLevelCeiling(),
+			key: false,
 		});
+		if (open.kind !== "model" && open.kind !== "wait") return false;
+
+		const generation = this.#host.promptGeneration();
+		this.#beginRetryAttempt();
+		const retryAbortController = new AbortController();
+		this.#retryAbortController?.abort();
+		this.#retryAbortController = retryAbortController;
+		await this.#host.emitSessionEvent({
+			type: "auto_retry_start",
+			attempt: this.#retryAttempt,
+			maxAttempts: retrySettings.maxRetries,
+			delayMs: 0,
+			errorMessage: message.errorMessage || "Unknown error",
+			errorId: message.errorId,
+		});
+		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
+			return this.#endCancelledRetry(message, this.#host.abortInProgress() && this.#retryCancelStopsTurn);
+		}
+		if (retryAbortController.signal.aborted) {
+			if (this.#retryAbortController !== retryAbortController) return false;
+			return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
+		}
+		await this.#dropRefusedTurn(message);
+		this.#scheduleRetryContinue(message, generation, retryAbortController);
+		return true;
+	}
+
+	/**
+	 * Takes the refused reply, and the synthetic result of each tool call in it, out of the agent's
+	 * messages and the stored branch, so the next run sends none of it and a resume brings none of it
+	 * back. Every other message after it stays in both, in its place: the branch moves to the reply's
+	 * parent and takes a copy of each such entry.
+	 */
+	async #dropRefusedTurn(message: AssistantMessage): Promise<void> {
+		const isReply = (candidate: AgentMessage): boolean =>
+			candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, message);
+		const callIds = new Set(message.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
+		const isRefusedCallResult = (candidate: AgentMessage): boolean =>
+			isSyntheticToolResultMessage(candidate) && callIds.has(candidate.toolCallId);
+		const written = this.#host.agent.state.messages;
+		const writtenIndex = written.findLastIndex(isReply);
+		for (const entry of writtenIndex < 0 ? [message] : written.slice(writtenIndex)) {
+			await this.#host.waitForSessionMessagePersistence(entry);
+		}
+		// Read after the waits, so a message appended meanwhile stays.
+		const messages = this.#host.agent.state.messages;
+		const index = messages.findLastIndex(isReply);
+		if (index >= 0) {
+			this.#host.agent.replaceMessages(
+				messages.filter((candidate, at) => at < index || (at > index && !isRefusedCallResult(candidate))),
+			);
+		}
+		const branch = [...this.#host.sessionManager.getBranchView()];
+		const droppedEntryId = this.#branchPastAssistantTurn(message);
+		if (droppedEntryId === undefined) return;
+		const kept = branch
+			.slice(branch.findIndex(entry => entry.id === droppedEntryId) + 1)
+			.filter(entry => entry.type !== "message" || !isRefusedCallResult(entry.message));
+		if (kept.length > 0) this.#host.sessionManager.appendEntryCopies(kept);
 	}
 
 	/** Records the cooldown that should suppress a failing selector. */
@@ -3818,6 +3915,26 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Counts an attempt of the retry saga. Its first starts the saga: the per-saga counts reset, and the
+	 * saga's promise, which waitForRetry() awaits, is made. One promise per saga: a saga whose end is
+	 * still running has given up its resolver (#takeRetrySaga), so a saga that starts meanwhile makes a
+	 * promise of its own.
+	 */
+	#beginRetryAttempt(): void {
+		if (this.#retryAttempt === 0) {
+			this.#genericAbortStreak = 0;
+			this.#refusalRetries.clear();
+		}
+		this.#retryAttempt++;
+		if (this.#retryAttempt === 1) this.#usageLimitFailedCredentialIds.clear();
+		if (!this.#retryResolve) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			this.#retryPromise = promise;
+			this.#retryResolve = resolve;
+		}
+	}
+
+	/**
 	 * The retry policy {@link #handleRetryableError} applies. A throw outside
 	 * its dead ends leaves the saga for the caller to close.
 	 */
@@ -3832,25 +3949,11 @@ export class TurnRecovery {
 		const classifierRefusal = this.isClassifierRefusal(message);
 
 		const generation = this.#host.promptGeneration();
-		if (this.#retryAttempt === 0) {
-			this.#genericAbortStreak = 0;
-			this.#refusalRetries.clear();
-		}
-		this.#retryAttempt++;
-		if (this.#retryAttempt === 1) this.#usageLimitFailedCredentialIds.clear();
+		this.#beginRetryAttempt();
 		this.#genericAbortStreak =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
 				? this.#genericAbortStreak + 1
 				: 0;
-
-		// The saga's promise, made on its first attempt, which waitForRetry() awaits. One
-		// promise per saga: a saga whose end is still running has given up its resolver
-		// (#takeRetrySaga), so a saga that starts meanwhile makes a promise of its own.
-		if (!this.#retryResolve) {
-			const { promise, resolve } = Promise.withResolvers<void>();
-			this.#retryPromise = promise;
-			this.#retryResolve = resolve;
-		}
 
 		// All attempts on the current model are spent. Don't fail yet: the
 		// fallback chain below gets one last consult. Credential rotation can
@@ -4541,10 +4644,17 @@ export class TurnRecovery {
 			}
 		}
 
-		// Retry via continue() outside the agent_end event callback chain. A
-		// continuation that still fails locally must close the retry saga —
-		// otherwise auto_retry_end never fires, retryPromise stays pending, and
-		// the in-flight prompt() (and the TUI retry indicator) hang forever.
+		this.#scheduleRetryContinue(message, generation, retryAbortController);
+		return true;
+	}
+
+	/**
+	 * Retries via continue() outside the agent_end event callback chain. A
+	 * continuation that still fails locally must close the retry saga —
+	 * otherwise auto_retry_end never fires, retryPromise stays pending, and
+	 * the in-flight prompt() (and the TUI retry indicator) hang forever.
+	 */
+	#scheduleRetryContinue(message: AssistantMessage, generation: number, retryAbortController: AbortController): void {
 		this.#host.scheduleAgentContinue({
 			source: "automatic-retry",
 			delayMs: 1,
@@ -4565,8 +4675,6 @@ export class TurnRecovery {
 					}),
 				),
 		});
-
-		return true;
 	}
 
 	/**

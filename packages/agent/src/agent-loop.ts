@@ -54,7 +54,7 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
-import { cloneJsonTree, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
+import { cloneJsonTree, logger, sanitizeText, sleepLong, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
@@ -1310,9 +1310,12 @@ async function runLoopBody(
 	// answering; later, whether the last turn left work for another call. When an
 	// abort sends dequeued input back to its host, this decides whether the run
 	// still makes the call that ends aborted.
-	const resumeTail = unpairedToolCallTail(currentContext.messages);
-	const lastMessage = currentContext.messages.at(-1);
-	let modelCallOwed = resumeTail !== undefined || (lastMessage !== undefined && lastMessage.role !== "assistant");
+	let resumeTail = unpairedToolCallTail(currentContext.messages);
+	const owesModelCall = (): boolean => {
+		const lastMessage = currentContext.messages.at(-1);
+		return resumeTail !== undefined || (lastMessage !== undefined && lastMessage.role !== "assistant");
+	};
+	let modelCallOwed = owesModelCall();
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
 		const undelivered = new Set(
@@ -1343,6 +1346,34 @@ async function runLoopBody(
 			emitInputMessages(stream, messagesToEmit);
 			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 			return;
+		}
+		// The run's route, chosen before the run dequeues, records or emits anything (so the history the host rebuilds
+		// for a new route is exactly the history the run started from) and fixed for the run: a switch inside it would
+		// change the provider state, the cache key, the tools and the system prompt under its requests.
+		if (config.chooseRoute) {
+			let route = await config.chooseRoute(signal);
+			while ("wait" in route) {
+				// An abort ends the wait; the run then ends aborted at its first boundary, as any aborted run does.
+				try {
+					await sleepLong(route.wait, signal);
+				} catch {
+					break;
+				}
+				route = await config.chooseRoute(signal);
+			}
+			if ("blocked" in route) {
+				// The gate stop's ending before a turn opens: the input is recorded, nothing is sent.
+				logger.debug("Agent loop stopped before the model call", { reason: route.reason });
+				emitInputMessages(stream, messagesToEmit);
+				preserveSoftRequirementState = !signal?.aborted;
+				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				return;
+			}
+			if ("history" in route && route.history) {
+				currentContext.messages = [...route.history, ...newMessages];
+				resumeTail = unpairedToolCallTail(currentContext.messages);
+				modelCallOwed = owesModelCall();
+			}
 		}
 		// Check for steering messages at start (user may have typed while waiting).
 		// Skip when the run is already externally aborted — dequeuing would strand

@@ -4717,6 +4717,41 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * Makes the context fit `model`, the route a run is about to serve on, before the run's first
+	 * request: for example a Claude route after OpenAI's remote compaction, which Claude cannot read, so
+	 * its context is the history behind that compaction. `model` is the active model already, so each
+	 * method and summary model is chosen for the model that reads the result, and the history behind
+	 * an unreadable compaction is what gets compacted; the cyber_policy hold holds every call the
+	 * compaction makes to an OpenAI route. The configured methods run in their order, with Auto-Compact
+	 * off too, each handing on to the next when its result still does not fit. True when the context
+	 * fits `model`.
+	 */
+	async fitContextToRoute(model: Model): Promise<boolean> {
+		if (this.contextFitsModel(model)) return true;
+		const methods = resolveCompactionMethodOrder(this.#compactionSettings.methodOrder);
+		let methodIndex = 0;
+		while (methodIndex < methods.length) {
+			const compactionBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+			// The run goes on by itself: no continuation of the compaction's own.
+			const result = await this.runAutoCompaction("overflow", false, {
+				suppressContinuation: true,
+				phase: "mid_turn",
+				detachPostCommit: true,
+				methodIndex,
+				routeFit: true,
+			});
+			if (this.contextFitsModel(model)) return true;
+			const compaction = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+			const committed = compaction !== compactionBefore;
+			// Nothing from `methodIndex` on changed the history, so a later call finds the same.
+			if (!committed && result.historyRewritten !== true) return false;
+			const used = committed && compaction?.method ? methods.indexOf(compaction.method) : -1;
+			methodIndex = Math.max(methodIndex, used) + 1;
+		}
+		return false;
+	}
+
+	/**
 	 * Retry-side check: whether an overflow/incomplete recovery rebuilt a prompt
 	 * that fits the active model's window again. Callers MUST invoke this AFTER
 	 * dropping the failed assistant from `this.#host.messages()` so the just-failed
@@ -5420,13 +5455,20 @@ export class SessionMaintenance {
 			 * request (#11482).
 			 */
 			excludeMediaMethods?: boolean;
+			/**
+			 * This call makes the context fit the route a run is about to serve on
+			 * ({@link fitContextToRoute}). It bypasses the Auto-Compact toggle, as an explicit
+			 * `new_context` request does: with the toggle off the run would otherwise send a context
+			 * its route cannot take.
+			 */
+			routeFit?: boolean;
 		} = {},
 	): Promise<CompactionCheckResult> {
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
 		const explicitNewContextRequest = options.explicitNewContextRequest === true;
-		if (reason !== "idle" && !compactionSettings.enabled && !explicitNewContextRequest) {
+		if (reason !== "idle" && !compactionSettings.enabled && !explicitNewContextRequest && options.routeFit !== true) {
 			return COMPACTION_CHECK_NONE;
 		}
 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.

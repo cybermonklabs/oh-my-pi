@@ -75,6 +75,9 @@ import type {
 	AgentEvent,
 	AgentLoopConfig,
 	AgentMessage,
+	AgentRouteChange,
+	AgentRouteHook,
+	AgentRunRoute,
 	AgentState,
 	AgentTool,
 	AgentToolContext,
@@ -603,6 +606,8 @@ export class Agent {
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
+	#routeHook?: AgentRouteHook;
+	#onRouteChange?: AgentRouteChange;
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
 	#missingContextMessageProvider?: AgentLoopConfig["getMissingContextMessages"];
 	#telemetry?: AgentLoopConfig["telemetry"];
@@ -1545,6 +1550,35 @@ export class Agent {
 	}
 
 	/**
+	 * Install or replace the hook that chooses the route serving each run ({@link AgentRouteHook}), and the host's
+	 * step that follows a route change ({@link AgentRouteChange}); `undefined` removes both. Sampled when a run starts.
+	 */
+	setRouteHook(hook: AgentRouteHook | undefined, onRouteChange?: AgentRouteChange): void {
+		this.#routeHook = hook;
+		this.#onRouteChange = hook ? onRouteChange : undefined;
+	}
+
+	/**
+	 * The run's route ({@link AgentLoopConfig.chooseRoute}). A route other than the agent's model is installed here
+	 * for the run (its model, with the tokenizer and context window {@link setModel} fits, and its effort), the host
+	 * then follows it ({@link AgentRouteChange}), and the loop gets the agent's messages, which are then the history
+	 * rebuilt for the route. The loop asks before it emits anything, so those messages are the run's starting history
+	 * and stay this agent's copy of the loop's context: the run's messages join both as their events arrive.
+	 */
+	async #chooseRunRoute(hook: AgentRouteHook, signal: AbortSignal): Promise<AgentRunRoute> {
+		const from = this.#state.model;
+		if (!from) return {};
+		const choice = await hook({ model: from, signal });
+		if (!("model" in choice)) return choice;
+		if (choice.model === from || signal.aborted) return {};
+		this.setModel(choice.model);
+		if (choice.thinkingLevel !== undefined) this.setThinkingLevel(choice.thinkingLevel);
+		const to = this.#state.model ?? choice.model;
+		await this.#onRouteChange?.({ from, to, signal });
+		return { history: this.#state.messages.slice() };
+	}
+
+	/**
 	 * Provide a source of non-interrupting "aside" messages (e.g. background-job
 	 * completions, late LSP diagnostics) drained at each step boundary. Never
 	 * aborts foreground tools; an interruptible `wait` may end early through the
@@ -2231,7 +2265,10 @@ export class Agent {
 		this.#cursorToolResultBuffer = [];
 
 		const reasoning = this.#state.thinkingLevel;
+		const routeHook = this.#routeHook;
 
+		// The run's one copy of the messages. A route the run's hook installs replaces it with the history rebuilt for
+		// that route before the loop records anything (`#chooseRunRoute`).
 		const context: AgentContext = {
 			systemPrompt: this.#state.systemPrompt,
 			messages: this.#state.messages.slice(),
@@ -2384,6 +2421,20 @@ export class Agent {
 							return undefined;
 						}
 					: undefined,
+			chooseRoute: routeHook
+				? async signal => {
+						const route = await this.#chooseRunRoute(routeHook, signal ?? loopSignal);
+						if ("history" in route && route.history) {
+							// The run started with the old route's request options; the host's switch set the new route's.
+							config.model = this.#state.model ?? config.model;
+							config.reasoning = this.#state.thinkingLevel;
+							config.disableReasoning = this.#state.disableReasoning;
+							config.promptCacheKey = this.#promptCacheKey;
+							config.appendOnlyContext = this.#appendOnlyContext;
+						}
+						return route;
+					}
+				: undefined,
 			cursorExecHandlers: this.#cursorExecHandlers,
 			cursorOnToolResult,
 			cwd: this.#cwd,
