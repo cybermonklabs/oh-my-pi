@@ -1362,11 +1362,14 @@ async function runLoopBody(
 				route = await config.chooseRoute(signal);
 			}
 			if ("blocked" in route) {
-				// The gate stop's ending before a turn opens: the input is recorded, nothing is sent.
-				logger.debug("Agent loop stopped before the model call", { reason: route.reason });
+				// The gate stop's ending before a turn opens: the input is recorded, nothing is sent. The run's end
+				// carries the stop, so the caller that started the run reads its code (a retryable cooldown, with
+				// its route and deadline).
+				logger.debug("Agent loop stopped before the model call", { reason: route.blocked.reason });
 				emitInputMessages(stream, messagesToEmit);
 				preserveSoftRequirementState = !signal?.aborted;
-				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				stream.push({ ...buildAgentEndEvent(newMessages, telemetry, stepCounter.count), stop: route.blocked });
+				stream.end(newMessages);
 				return;
 			}
 			if ("history" in route && route.history) {

@@ -123,17 +123,34 @@ export type AgentBeforeModelCall = (
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
 
 /**
+ * Why a run's route hook let no request go out ({@link AgentRouteChoice} `blocked`). The run's `agent_end` carries
+ * it (`stop`), so every caller that started the run reads one code:
+ * - `model_cooldown`: every route the run may take is cooling, and the soonest cooldown (`route`, until
+ *   `retryAtMs`) ends past the host's wait bound. Retryable: the same input can go once the cooldown ends.
+ * - `model_unavailable`: no route the run may take can serve (no key, no model) and none is cooling.
+ */
+export interface AgentRouteStop {
+	code: "model_cooldown" | "model_unavailable";
+	/** Owner-facing text naming the route and its deadline when one applies. */
+	reason: string;
+	/** Whether the same input may be sent again later and succeed (a cooldown ends by its time). */
+	retryable: boolean;
+	/** The route whose cooldown ends soonest (`provider/id` with its `@upstream`), for `model_cooldown`. */
+	route?: string;
+	/** When that cooldown ends (epoch ms), for `model_cooldown`. */
+	retryAtMs?: number;
+}
+
+/**
  * The route that serves one run, as a host's route hook answers it ({@link AgentRouteHook}):
  * - `model`: every request of the run goes to `model`, at `thinkingLevel` when given. Answering the agent's own
  *   model object keeps the route; any other model object installs it for the run.
  * - `wait`: no route can serve yet; the run waits `wait` ms (the run's abort signal ends the wait) and asks again.
  * - `blocked`: no route can serve within the host's bound; the run ends before any request, as a gate stop does
- *   ({@link AgentPreModelCallStop}): its input is recorded, no turn opens and nothing is sent.
+ *   ({@link AgentPreModelCallStop}): its input is recorded, no turn opens and nothing is sent. Its `agent_end`
+ *   carries `stop`.
  */
-export type AgentRouteChoice =
-	| { model: Model; thinkingLevel?: Effort }
-	| { wait: number }
-	| { blocked: true; reason: string };
+export type AgentRouteChoice = { model: Model; thinkingLevel?: Effort } | { wait: number } | { blocked: AgentRouteStop };
 
 /** What a route hook is asked: the model the agent holds, and the run's abort signal. */
 export interface AgentRouteRequest {
@@ -156,7 +173,7 @@ export type AgentRouteChange = (change: { from: Model; to: Model; signal: AbortS
  * is the history the run started from, rebuilt for the new route: the run's context becomes it followed by the run's
  * new messages.
  */
-export type AgentRunRoute = { history?: AgentMessage[] } | { wait: number } | { blocked: true; reason: string };
+export type AgentRunRoute = { history?: AgentMessage[] } | { wait: number } | { blocked: AgentRouteStop };
 
 /**
  * A soft tool requirement: the host wants `toolName` called before the loop
@@ -484,7 +501,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * the run's first steering dequeue, the tool calls of a resumed tail and its first provider call, so the run has
 	 * recorded and emitted none of its messages yet. The route then stays fixed for the run: provider state, the
 	 * prompt cache key, tools and the system prompt follow the model. `wait` sleeps under the run's signal and asks
-	 * again; `blocked` ends the run as a gate stop does (its input recorded, no turn, nothing sent); `history` replaces
+	 * again; `blocked` ends the run as a gate stop does (its input recorded, no turn, nothing sent) and its `agent_end`
+	 * carries the stop ({@link AgentRouteStop}); `history` replaces
 	 * the run's starting history, so the context becomes `history` followed by the run's new messages.
 	 */
 	chooseRoute?: (signal: AbortSignal | undefined) => Promise<AgentRunRoute>;
@@ -1441,6 +1459,8 @@ export type AgentEvent =
 			/** Present iff `AgentTelemetryConfig` was supplied on this run. */
 			telemetry?: AgentRunSummary;
 			coverage?: AgentRunCoverage;
+			/** Set when the run's route hook let no request go out ({@link AgentRouteStop}). */
+			stop?: AgentRouteStop;
 	  }
 	// Turn lifecycle - a turn is one assistant response + any tool calls/results
 	| { type: "turn_start" }

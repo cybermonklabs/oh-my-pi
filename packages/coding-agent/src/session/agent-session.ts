@@ -31,6 +31,7 @@ import {
 	type AgentPreModelCallStop,
 	type AgentRouteChoice,
 	type AgentRouteRequest,
+	type AgentRouteStop,
 	type AgentState,
 	type AgentTool,
 	type AgentToolCall,
@@ -424,7 +425,8 @@ import { promptCacheEntryLapsed } from "./prompt-cache-entry";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice";
 import { CyberPolicyClosure, type CyberPolicyClosureApi, installCyberPolicyGuard } from "./cyber-policy-closure";
-import { describeCooldown, ModelRouter } from "./model-router";
+import { installModelCooldownGuard } from "./model-cooldown-guard";
+import { ModelRouter, type RecordedCooldown } from "./model-router";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { type DateCwdReminderInjector, isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
@@ -722,6 +724,18 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 const RECORDS_LEFT_WITH_SESSION = "The session the record was sent to was replaced before it reached the transcript";
 /** Why a background delivery's receipt is discarded when its session is disposed before the record is written. */
 const RECORDS_LEFT_WITH_DISPOSED_SESSION = "Session disposed before the records reached it";
+
+/** A cooldown the session's router recorded, kept in its transcript so a resume in a new process keeps it. */
+const MODEL_COOLDOWN_ENTRY_TYPE = "model-cooldown";
+interface ModelCooldownEntryData {
+	/** The cooling route (`provider/id` with its `@upstream`); absent for the cyber_policy hold. */
+	route?: string;
+	untilMs: number;
+	cause?: string;
+	/** The session tree's cyber_policy hold on every OpenAI route, until `untilMs`. */
+	cyberPolicy?: true;
+}
+
 /**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
  * uses it too): covers the 250ms startup window, config load, and servers that connect soon
@@ -1358,13 +1372,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#costCapRefusal: CostCapRefusal | undefined;
 	/** The session tree's cyber-policy closure (`cyber-policy-closure.ts`). */
 	readonly #cyberPolicyClosure: CyberPolicyClosureApi;
+	/** Set when this session made the closure (no root gave it one): it records and restores the hold's end. */
+	readonly #ownedCyberPolicyClosure: CyberPolicyClosure | undefined;
+	/** The end of the closure's hold this session last wrote to its transcript. */
+	#recordedCyberPolicyEnd: number | undefined;
 	/** The session's model router: the agent's route hook asks it once per run (`model-router.ts`). */
 	readonly #router: ModelRouter;
 	/**
-	 * The model the session asked for: a person's, an extension's, startup's or a resume's choice. The route serving a
-	 * run is the agent's model, which only the route hook writes ({@link #chooseRoute}).
+	 * The model the session asked for: a person's, an extension's, prewalk's, a plan handoff's, startup's or a
+	 * resume's choice. The route serving a run is the agent's model, which only the router's answer writes: the
+	 * run's hook ({@link #chooseRoute}) and the re-route after the requested model changes ({@link #serveRequestedModel}).
 	 */
 	#requestedModel: Model | undefined;
+	/** The stop the last run of this session's agent ended with, when its route hook let no request go out. */
+	#lastRouteStop: { stop: AgentRouteStop; at: number } | undefined;
+	/** The edit mode the agent's model had when the run's hook chose another route; its switch then compares with it. */
+	#routeFromEditMode: EditModeSetting | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
 	getXdevToolEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
@@ -3142,8 +3165,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.settings = config.settings;
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
-		this.#cyberPolicyClosure =
-			config.cyberPolicyClosure ?? new CyberPolicyClosure(() => cfgRetryCyberPolicyCooldownMs.get(this.settings));
+		if (config.cyberPolicyClosure) {
+			this.#cyberPolicyClosure = config.cyberPolicyClosure;
+		} else {
+			this.#ownedCyberPolicyClosure = new CyberPolicyClosure(() => cfgRetryCyberPolicyCooldownMs.get(this.settings));
+			this.#cyberPolicyClosure = this.#ownedCyberPolicyClosure;
+		}
 		// The closure is the scope of this tree's model calls: the agent's runs, its advisors' runs and the
 		// session's own work enter it, so another tree's guard in this process never holds them, and theirs
 		// never records this tree's refusals. Set before anything copies it (the advisors, built below).
@@ -3157,6 +3184,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			closure: () => this.#cyberPolicyClosure,
 			sessionId: () => this.sessionId,
+			onRecord: cooldown => this.#recordCooldownEntry(cooldown),
 		});
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
 		this.#disableModelFallback = config.disableModelFallback === true;
@@ -4230,6 +4258,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// which serves the run on a route that is not cooling, so another family can take the turn.
 		// The agent's scope is the closure (set above, before the advisors were built).
 		this.addDisposer(installCyberPolicyGuard(this.#cyberPolicyClosure));
+		// The same checkpoint refuses a route the router cools (`model-cooldown-guard.ts`), for every caller: the
+		// session's runs, its side requests, its advisors and the role models' direct calls.
+		this.addDisposer(installModelCooldownGuard(this.#modelRegistry, this.#cyberPolicyClosure));
 		this.agent.setRouteHook(
 			request => this.#chooseRoute(request),
 			change => this.#installRoute(change),
@@ -4237,11 +4268,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(() => this.agent.setRouteHook(undefined));
 		this.addDisposer(
 			this.#cyberPolicyClosure.onChange(() => {
-				if (this.#cyberPolicyClosure.active) return;
+				if (this.#cyberPolicyClosure.active) {
+					this.#recordCyberPolicyHoldEntry();
+					return;
+				}
 				// The end comes on a timer: an advisor's held batch resumes as this tree's own work, in its scope.
 				runInModelCallScope(this.#cyberPolicyClosure, () => this.#advisors.resumeAfterClosedRoute());
 			}),
 		);
+		this.#restoreRecordedCooldowns();
 
 		const handoffHost: SessionHandoffHost = {
 			agent: this.agent,
@@ -4905,42 +4940,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#requestedModel;
 	}
 
+	/** The stop the session's last run ended with when its route hook let no request go out, and when it ended. */
+	get lastRouteStop(): { stop: AgentRouteStop; at: number } | undefined {
+		return this.#lastRouteStop;
+	}
+
 	/**
 	 * The agent's route hook (`Agent.setRouteHook`): the route that serves the run about to start, from
-	 * the requested model's chain and the routes' cooldowns (`ModelRouter.choose`). Answering the agent's
-	 * own model object keeps the route; the run installs any other ({@link #installRoute}). A route
-	 * other than the requested model runs at the effort its chain entry names, else at the requested
-	 * effort fitted to it; a return to the requested model runs at the requested effort again.
+	 * the requested model's chain and the routes' cooldowns (`ModelRouter.choose`), with the turn's own
+	 * tests of a candidate (`TurnRecovery.routeRequest`). Answering the agent's own model object keeps
+	 * the route; the run installs any other ({@link #installRoute}). A route other than the requested
+	 * model runs at the effort its chain entry names, else at the requested effort fitted to it; a return
+	 * to the requested model runs at the requested effort again. When no route can serve, the run ends
+	 * with the router's stop (`model_cooldown`, retryable, naming the route and its deadline; or
+	 * `model_unavailable`) and sends nothing: no request goes to a cooling route.
 	 */
 	async #chooseRoute({ model: serving, signal }: AgentRouteRequest): Promise<AgentRouteChoice> {
-		const answer = await this.#router.choose({
-			candidates: this.#recovery.routeCandidates(this.#requestedModel ?? serving),
-			signal,
-			ceiling: this.#models.thinkingLevelCeiling,
-		});
+		const requested = this.#requestedModel ?? serving;
+		const answer = await this.#router.choose({ ...this.#recovery.routeRequest(requested), signal });
 		switch (answer.kind) {
 			case "model": {
 				const { model, thinkingLevel } = answer.candidate;
-				if (formatModelStringWithRouting(model) === formatModelStringWithRouting(serving))
-					return { model: serving };
+				// The same route keeps the run's effort, as the session set it (auto thinking included).
+				if (formatModelStringWithRouting(model) === formatModelStringWithRouting(serving)) return { model: serving };
 				const level = clampThinkingLevelToCeiling(
 					model,
 					thinkingLevel ?? this.#models.thinkingLevel,
 					this.#models.thinkingLevelCeiling,
 				);
+				this.#routeFromEditMode = this.#tools.resolveActiveEditMode();
 				return { model, thinkingLevel: toReasoningEffort(resolveThinkingLevelForModel(model, level)) };
 			}
 			case "wait":
 				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
-			case "blocked": {
-				const reason = describeCooldown(answer.cooling, this.#router.waitBoundMs());
-				this.emitNotice("error", reason, "model-router");
-				return { blocked: true, reason };
+			case "blocked":
+			case "none": {
+				const stop = this.#router.stopFor(answer, requested);
+				this.emitNotice("error", stop.reason, "model-router");
+				return { blocked: stop };
 			}
-			case "none":
 			case "aborted":
-				// No candidate can serve and none is cooling (the request then fails on the model the agent holds,
-				// with that model's own error), or the run was aborted (it ends at its first boundary).
+				// The run ends at its first boundary, as every aborted run does.
 				return { model: serving };
 		}
 	}
@@ -4953,12 +4993,77 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * run's first request. The requested model stays as it was.
 	 */
 	async #installRoute({ from, to }: { from: Model; to: Model }): Promise<void> {
+		const previousEditMode = this.#routeFromEditMode ?? this.#tools.resolveActiveEditMode();
+		this.#routeFromEditMode = undefined;
 		await this.#followModelSwitch(from, to);
-		await this.#tools.syncAfterModelChange(this.#tools.resolveActiveEditMode());
+		await this.#tools.syncAfterModelChange(previousEditMode, { retryFallback: true });
+		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel);
 		if (!(await this.#maintenance.fitContextToRoute(to))) {
 			logger.warn("The run's route cannot hold the context, compacted or not", {
 				route: formatModelStringWithRouting(to),
 			});
+		}
+	}
+
+	/**
+	 * Writes the requested model (a person's, an extension's, prewalk's or a plan handoff's choice, or a
+	 * resume's) and serves the session on the router's answer for it until the next run's hook chooses
+	 * again. It clears no cooldown: a cooling requested model is served by the next model of its chain.
+	 */
+	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
+		this.#requestedModel = model;
+		await this.#serveRequestedModel();
+	}
+
+	/**
+	 * The serving route between runs: the router's answer for the requested model at once
+	 * (`ModelRouter.chooseNow`, no key read), so the session shows the route its next run will most likely
+	 * take; that run's hook makes the full choice. With no open candidate, the requested model.
+	 */
+	async #serveRequestedModel(): Promise<void> {
+		const requested = this.#requestedModel;
+		if (!requested) return;
+		const answer = this.#router.chooseNow(this.#recovery.routeRequest(requested));
+		const route = answer.kind === "model" ? answer.candidate.model : requested;
+		const currentModel = this.model;
+		this.agent.setModel(route);
+		await this.#followModelSwitch(currentModel, route);
+	}
+
+	/** Writes a cooldown the router recorded to the transcript, so a session resumed in a new process keeps it. */
+	#recordCooldownEntry(cooldown: RecordedCooldown): void {
+		const data: ModelCooldownEntryData = { route: cooldown.route, untilMs: cooldown.untilMs, cause: cooldown.cause };
+		this.sessionManager.appendCustomEntry(MODEL_COOLDOWN_ENTRY_TYPE, data);
+	}
+
+	/** Writes the end of the tree's cyber_policy hold to the transcript, once for each hold this session made. */
+	#recordCyberPolicyHoldEntry(): void {
+		const endsAt = this.#ownedCyberPolicyClosure?.endsAt;
+		if (endsAt === undefined || endsAt === this.#recordedCyberPolicyEnd) return;
+		this.#recordedCyberPolicyEnd = endsAt;
+		const data: ModelCooldownEntryData = { untilMs: endsAt, cause: "cyber_policy", cyberPolicy: true };
+		this.sessionManager.appendCustomEntry(MODEL_COOLDOWN_ENTRY_TYPE, data);
+	}
+
+	/**
+	 * Reads the cooldowns the session's transcript records (`model-cooldown` entries) and keeps each that
+	 * still runs: a route's in the registry, the cyber_policy hold in the closure this session owns. So a
+	 * session resumed after a restart sends no request to a route whose cooldown still runs, OpenAI's after a
+	 * `cyber_policy` refusal included.
+	 */
+	#restoreRecordedCooldowns(): void {
+		const now = Date.now();
+		for (const entry of this.sessionManager.getEntries()) {
+			if (entry.type !== "custom" || entry.customType !== MODEL_COOLDOWN_ENTRY_TYPE) continue;
+			const data = entry.data as ModelCooldownEntryData | undefined;
+			if (!data || typeof data.untilMs !== "number" || data.untilMs <= now) continue;
+			if (data.cyberPolicy) {
+				if (!this.#ownedCyberPolicyClosure) continue;
+				this.#recordedCyberPolicyEnd = data.untilMs;
+				this.#ownedCyberPolicyClosure.restore(data.untilMs);
+			} else if (data.route) {
+				this.#modelRegistry.suppressSelector(data.route, data.untilMs, data.cause);
+			}
 		}
 	}
 
@@ -6425,6 +6530,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The calls a restored turn skips are its first batch's; nothing later can repeat their ids.
 			this.#restoreSkippedCalls = undefined;
 			this.#restoreSkippedResults.clear();
+			// A run the route hook ended before any request: its stop is what the run's caller reads (RPC's
+			// prompt result, `resume`, an extension's `triggerTurn`), and a retry it continued ends with it.
+			if (event.stop) {
+				this.#lastRouteStop = { stop: event.stop, at: Date.now() };
+				await this.#recovery.endRetryOnRouteStop(event.stop);
+			}
 			const settledMessages = event.messages;
 			const activeMessages = this.agent.state.messages;
 			// TTSR retry work runs concurrently and clears the live flag before
@@ -15987,17 +16098,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Sets the requested model, and serves the session on it from now on (the next run's route hook may move it). */
-	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
-		this.#requestedModel = model;
-		const currentModel = this.model;
-		this.agent.setModel(model);
-		await this.#followModelSwitch(currentModel, model);
-	}
-
-	/** Makes the session's own state follow the agent's switch from `currentModel` to `model`. */
+	/** Makes the session's own state follow the agent's switch from `currentModel` to `model` (routes compare as strings). */
 	async #followModelSwitch(currentModel: Model | undefined, model: Model): Promise<void> {
-		const isChanging = !currentModel || !modelsAreEqual(currentModel, model);
+		const isChanging =
+			!currentModel || formatModelStringWithRouting(currentModel) !== formatModelStringWithRouting(model);
 		if (currentModel) {
 			this.#closeProviderSessionsForModelSwitch(currentModel, model);
 			// A state the switch closed drops the fallback it kept, as the session's record does now.

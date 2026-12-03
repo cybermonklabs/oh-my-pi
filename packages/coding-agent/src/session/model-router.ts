@@ -1,35 +1,51 @@
 /**
- * The model router: the one choice of the route that serves a run.
+ * The model router: the one choice of the route that serves a run, and the one record of a failed route.
  *
- * A session holds two models. The requested model is the one a person, an extension, startup or a
- * resume chose; only those write it. The serving route is the one a run's requests go to; only the
- * agent's route hook writes it (`Agent.setRouteHook`, asked once per run before the run's first
- * request), with this router's answer. A route stays fixed for its run: a switch inside a run would
- * change the provider state, the prompt cache key, the tools and the system prompt under it.
+ * A session holds two models. The requested model is the one a person, an extension, prewalk, a plan
+ * handoff, startup or a resume chose; only those write it. The serving route is the one a run's
+ * requests go to; only this router's answer writes it: the agent's route hook, asked once per run
+ * before the run's first request (`Agent.setRouteHook`), and the session's re-route after its
+ * requested model changes while no run is going (`AgentSession`, {@link ModelRouter.chooseNow}). A
+ * route stays fixed for its run: a switch inside a run would change the provider state, the prompt
+ * cache key, the tools and the system prompt under it. The side requests of a session
+ * (`#sideStreamFn`) ask the same {@link ModelRouter.choose} for their own route.
  *
- * What it reads. A route cools until a deadline: the registry's cooldown for the route or the chain
- * entry that names it (`ModelRegistry.suppressSelector`), and the session tree's `cyber_policy` hold,
- * which cools every OpenAI route, and every route whose family the catalog cannot tell, for
- * `retry.cyberPolicyCooldownMs` (`cyber-policy-closure.ts`). A cooldown ends at its deadline and only
- * then.
+ * What it records. {@link ModelRouter.recordFailure} cools a route after a failure, at the one record
+ * site of a session (its error handler, `turn-recovery.ts`) and for an extension
+ * (`ctx.models.recordFailure`): the route is the model's `provider/id` with its `@upstream` route
+ * (`formatModelStringWithRouting`), and the record keeps the cause and the deadline. Of two deadlines
+ * of one route the later stands, in this thread and at the thread that owns the record
+ * (`ModelRegistry.suppressSelector`), so no record shortens a cooldown another session or a provider's
+ * longer hint set. OpenAI's `cyber_policy` refusal cools every OpenAI route, and every route whose
+ * family the catalog cannot tell, for `retry.cyberPolicyCooldownMs` (the session tree's closure,
+ * `cyber-policy-closure.ts`). A cooldown ends at its deadline and only then: no prompt, message,
+ * daemon prompt, compaction, person's choice or other input ends one.
  *
- * What it answers. {@link ModelRouter.choose} takes the candidates in their order (the requested model,
- * then its fallback chain) and answers the first that is not cooling, honours the effort cap, and has a
- * key, read under the run's abort signal:
+ * What it answers. {@link ModelRouter.choose} takes the candidates in their order (the requested
+ * model, then its chain) and answers the first that a host's test does not pass over (`excludes`),
+ * whose effort fits the cap, that is not cooling, passes the host's own test (`admits`) and has a key,
+ * read under the run's abort signal; a cooldown recorded while the key was read passes it over too:
  * - `model`: the candidate the run goes to, with its key;
- * - `wait`: every candidate is cooling, and the soonest cooldown ends within `retry.maxDelayMs` (0 turns
- *   that ceiling off, as for every retry wait);
+ * - `wait`: every candidate the run may take is cooling, and the soonest cooldown ends within
+ *   `retry.maxDelayMs` (0 turns that ceiling off, as for every retry wait);
  * - `blocked`: the soonest cooldown ends past `retry.maxDelayMs`: the run ends with
- *   {@link describeCooldown}'s text and sends nothing;
- * - `none`: no candidate can serve and none is cooling;
+ *   {@link ModelRouter.stopFor}'s retryable `model_cooldown` stop, which names that route and its end,
+ *   and sends nothing;
+ * - `none`: no candidate can serve and none is cooling (the run ends with `model_unavailable`);
  * - `aborted`: the run's signal fired.
+ * A candidate over the effort cap neither serves nor counts for the wait. Routes compare as strings,
+ * `@upstream` included.
  *
  * From LiteLLM's Router (https://docs.litellm.ai/docs/routing) it takes a cooldown per deployment (here
- * per route), ordered fallbacks (the chain, a content-policy refusal included) and the return to the
- * first deployment once its cooldown ends: the next run's choice starts from the requested model again.
+ * per route, `cooldown_time`), ordered fallbacks (the chain, a content-policy refusal included) and the
+ * return to the first deployment once its cooldown ends: the next run's choice starts from the
+ * requested model again. Not its `allowed_fails`: the retry policy has already retried the same model
+ * by its own rules before it records a failure (`sami`'s rule), so the failure it records cools the
+ * route. Nor a wait without a bound: a run waits only as long as `retry.maxDelayMs` lets any retry wait.
  */
+import type { AgentRouteStop, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, Model } from "@oh-my-pi/pi-ai";
-import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { calculateRateLimitBackoffMs, parseRateLimitReason } from "@oh-my-pi/pi-ai";
 import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { formatModelStringWithRouting } from "../config/model-resolver";
@@ -37,11 +53,28 @@ import type { Settings } from "../config/settings";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import { cfgRetry, cfgRetryCyberPolicyCooldownMs } from "./settings";
 
+/** The cooldown of a failure that states no time and whose text names no known limit: 5 minutes. */
+export const DEFAULT_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
+
+/** Why a route cools. */
+export type RouteFailureCause = "error" | "usage" | "credential" | "cyber_policy" | "extension";
+
+/** A failure {@link ModelRouter.recordFailure} records. */
+export interface RouteFailure {
+	cause: RouteFailureCause;
+	/** When the cooldown ends (epoch ms); else `retryAfterMs` from now; else the backoff `errorMessage` reads as. */
+	untilMs?: number;
+	retryAfterMs?: number;
+	errorMessage?: string;
+}
+
 /** A model a run may go to, the spelling (a chain entry) that named it, and the effort that spelling names. */
 export interface RouteCandidate {
 	model: Model;
 	spelling?: string;
 	thinkingLevel?: ThinkingLevel;
+	/** The requested model itself: the effort cap does not pass it over (the session clamps its effort). */
+	requested?: boolean;
 }
 
 /** A running cooldown: its route, its end (epoch ms) and its cause. */
@@ -66,14 +99,35 @@ export interface RouteRequest<T extends RouteCandidate> {
 	signal?: AbortSignal;
 	/** The session's effort cap: a candidate with no effort at or under it is passed over. */
 	ceiling?: Effort;
+	/** Passes over a candidate before anything else is read: it neither serves nor counts for the wait. */
+	excludes?(candidate: T): boolean;
+	/** The host's own test of a candidate that is not cooling, before its key is read. */
+	admits?(candidate: T, signal: AbortSignal | undefined): boolean | Promise<boolean>;
 	/** `false` reads no key: the answer then only says which candidate is open. */
 	key?: false;
+}
+
+/** A recorded cooldown, as {@link ModelRouter} hands it to its `onRecord` listener. */
+export interface RecordedCooldown {
+	route: string;
+	untilMs: number;
+	cause?: string;
 }
 
 /** The text a run that cannot wait for `cooling` ends with: it names that cooldown and its end. */
 export function describeCooldown(cooling: CoolingRoute, boundMs: number): string {
 	const cause = cooling.cause ? ` (${cooling.cause})` : "";
 	return `Every model this turn can use is cooling; the soonest, ${cooling.route}${cause}, cools until ${new Date(cooling.untilMs).toISOString()}, past retry.maxDelayMs (${boundMs}ms), so the turn ends without a request.`;
+}
+
+/** A turn that cannot start ends with this (`code`, `retryable`, the route and its deadline: {@link AgentRouteStop}). */
+export class ModelCooldownError extends Error {
+	readonly stop: AgentRouteStop;
+	constructor(stop: AgentRouteStop) {
+		super(stop.reason);
+		this.name = "ModelCooldownError";
+		this.stop = stop;
+	}
 }
 
 /** Waits for `promise`, or for `signal` to fire (then undefined); the promise's own failure reads as undefined. */
@@ -99,6 +153,7 @@ export class ModelRouter {
 	readonly #settings: Settings;
 	readonly #closure: () => CyberPolicyClosureApi | undefined;
 	readonly #sessionId: () => string | undefined;
+	readonly #onRecord: ((cooldown: RecordedCooldown) => void) | undefined;
 
 	constructor(deps: {
 		registry: ModelRegistry;
@@ -107,11 +162,42 @@ export class ModelRouter {
 		closure?: () => CyberPolicyClosureApi | undefined;
 		/** The session id keys resolve for (session-sticky accounts). */
 		sessionId?: () => string | undefined;
+		/** Hears each cooldown {@link recordFailure} records (the session writes it to its transcript). */
+		onRecord?: (cooldown: RecordedCooldown) => void;
 	}) {
 		this.#registry = deps.registry;
 		this.#settings = deps.settings;
 		this.#closure = deps.closure ?? (() => undefined);
 		this.#sessionId = deps.sessionId ?? (() => undefined);
+		this.#onRecord = deps.onRecord;
+	}
+
+	/**
+	 * Cools `route` (a model, or the spelling that named it) after a failure and returns the cooldown's
+	 * end: `failure.untilMs`, else `retryAfterMs` from now, else the backoff the error text reads as
+	 * (5 minutes for a text that names no known limit), and never before a deadline the route has
+	 * already.
+	 */
+	recordFailure(route: Model | string, failure: RouteFailure): number {
+		const key = typeof route === "string" ? route : formatModelStringWithRouting(route);
+		const untilMs = failure.untilMs ?? Date.now() + this.#cooldownMs(failure);
+		const existing = this.#registry.selectorSuppressedUntil(key);
+		if (existing !== undefined && existing >= untilMs) return existing;
+		const cause = this.#describeCause(failure);
+		this.#registry.suppressSelector(key, untilMs, cause);
+		this.#onRecord?.({ route: key, untilMs, cause });
+		return untilMs;
+	}
+
+	#cooldownMs(failure: RouteFailure): number {
+		if (failure.retryAfterMs !== undefined && failure.retryAfterMs > 0) return failure.retryAfterMs;
+		const reason = parseRateLimitReason(failure.errorMessage ?? "");
+		return reason === "UNKNOWN" ? DEFAULT_FAILURE_COOLDOWN_MS : calculateRateLimitBackoffMs(reason);
+	}
+
+	#describeCause(failure: RouteFailure): string {
+		const text = failure.errorMessage?.trim();
+		return text ? `${failure.cause}: ${text.length > 160 ? `${text.slice(0, 157)}...` : text}` : failure.cause;
 	}
 
 	/**
@@ -123,9 +209,9 @@ export class ModelRouter {
 		const route = formatModelStringWithRouting(model);
 		let cooling: CoolingRoute | undefined;
 		for (const key of spelling !== undefined && spelling !== route ? [route, spelling] : [route]) {
-			const untilMs = this.#registry.selectorSuppressedUntil(key);
-			if (untilMs !== undefined && (!cooling || untilMs > cooling.untilMs)) {
-				cooling = { route, untilMs, cause: undefined };
+			const suppression = this.#registry.selectorSuppression(key);
+			if (suppression && (!cooling || suppression.untilMs > cooling.untilMs)) {
+				cooling = { route, untilMs: suppression.untilMs, cause: suppression.cause };
 			}
 		}
 		const closure = this.#closure();
@@ -137,36 +223,103 @@ export class ModelRouter {
 		return cooling;
 	}
 
+	/** When the cooldown of `model` ends (epoch ms), or undefined while none runs. */
+	cooldownUntil(model: Model, spelling?: string): number | undefined {
+		return this.cooldown(model, spelling)?.untilMs;
+	}
+
 	/** How long a run may wait for a cooling model: `retry.maxDelayMs`, or no bound when it is 0. */
 	waitBoundMs(): number {
 		const maxDelayMs = cfgRetry.get(this.#settings).maxDelayMs;
 		return maxDelayMs > 0 ? maxDelayMs : Number.POSITIVE_INFINITY;
 	}
 
+	/** Whether `candidate` may serve at all, before its cooldown is read: the host's exclusion and the effort cap. */
+	#eligible<T extends RouteCandidate>(request: RouteRequest<T>, candidate: T): boolean {
+		if (request.excludes?.(candidate)) return false;
+		return (
+			candidate.requested === true ||
+			request.ceiling === undefined ||
+			modelSupportsEffortCeiling(candidate.model, request.ceiling)
+		);
+	}
+
+	/** The wait or block for `soonest`, by the wait bound; `none` without one. */
+	#waitOrBlock<T extends RouteCandidate>(soonest: CoolingRoute | undefined): RouteAnswer<T> {
+		if (!soonest) return NONE;
+		return soonest.untilMs - Date.now() <= this.waitBoundMs()
+			? { kind: "wait", cooling: soonest }
+			: { kind: "blocked", cooling: soonest };
+	}
+
 	/** The one answer for `request`: see the module's doc comment. */
 	async choose<T extends RouteCandidate>(request: RouteRequest<T>): Promise<RouteAnswer<T>> {
 		const { signal } = request;
 		let soonest: CoolingRoute | undefined;
+		const cooling = (candidate: T): boolean => {
+			const found = this.cooldown(candidate.model, candidate.spelling);
+			if (found && (!soonest || found.untilMs < soonest.untilMs)) soonest = found;
+			return found !== undefined;
+		};
 		for (const candidate of request.candidates) {
 			if (signal?.aborted) return ABORTED;
-			const cooling = this.cooldown(candidate.model, candidate.spelling);
-			if (cooling) {
-				if (!soonest || cooling.untilMs < soonest.untilMs) soonest = cooling;
+			if (!this.#eligible(request, candidate)) continue;
+			if (cooling(candidate)) continue;
+			if (request.admits && !(await request.admits(candidate, signal))) {
+				if (signal?.aborted) return ABORTED;
 				continue;
 			}
-			if (request.ceiling !== undefined && !modelSupportsEffortCeiling(candidate.model, request.ceiling)) continue;
-			if (request.key === false) return { kind: "model", candidate, apiKey: undefined };
+			if (request.key === false) {
+				// The host's test may have awaited: a cooldown recorded meanwhile passes the candidate over.
+				if (cooling(candidate)) continue;
+				return { kind: "model", candidate, apiKey: undefined };
+			}
 			const apiKey = await abortable(
 				probeModelApiKey(this.#registry, candidate.model, this.#sessionId(), { signal }),
 				signal,
 			);
 			if (signal?.aborted) return ABORTED;
+			// A cooldown recorded while the key was read (a sibling's failure) passes the candidate over.
+			if (cooling(candidate)) continue;
 			if (!apiKey) continue;
 			return { kind: "model", candidate, apiKey };
 		}
-		if (!soonest) return NONE;
-		return soonest.untilMs - Date.now() <= this.waitBoundMs()
-			? { kind: "wait", cooling: soonest }
-			: { kind: "blocked", cooling: soonest };
+		return this.#waitOrBlock(soonest);
+	}
+
+	/**
+	 * {@link choose} without a key read or the host's own test, answered at once: the first eligible
+	 * candidate that is not cooling, else the wait or block for the soonest cooldown. The session reads
+	 * it when its requested model changes between runs, so it shows the route its next run will most
+	 * likely serve on; that run's hook makes the full choice.
+	 */
+	chooseNow<T extends RouteCandidate>(request: Omit<RouteRequest<T>, "admits" | "key" | "signal">): RouteAnswer<T> {
+		let soonest: CoolingRoute | undefined;
+		for (const candidate of request.candidates) {
+			if (!this.#eligible(request, candidate)) continue;
+			const found = this.cooldown(candidate.model, candidate.spelling);
+			if (!found) return { kind: "model", candidate, apiKey: undefined };
+			if (!soonest || found.untilMs < soonest.untilMs) soonest = found;
+		}
+		return this.#waitOrBlock(soonest);
+	}
+
+	/** The stop a run that cannot go ends with, for a `blocked` or `none` answer. */
+	stopFor(answer: { kind: "blocked"; cooling: CoolingRoute } | { kind: "none" }, requested?: Model): AgentRouteStop {
+		if (answer.kind === "blocked") {
+			return {
+				code: "model_cooldown",
+				reason: describeCooldown(answer.cooling, this.waitBoundMs()),
+				retryable: true,
+				route: answer.cooling.route,
+				retryAtMs: answer.cooling.untilMs,
+			};
+		}
+		const named = requested ? ` for ${formatModelStringWithRouting(requested)}` : "";
+		return {
+			code: "model_unavailable",
+			reason: `No model this turn can use${named} can serve it (no credential, or none fits the effort cap), and none is cooling, so the turn ends without a request.`,
+			retryable: false,
+		};
 	}
 }
