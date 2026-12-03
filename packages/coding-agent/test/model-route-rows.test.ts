@@ -18,6 +18,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import * as ai from "@oh-my-pi/pi-ai";
 import { type AssistantMessage, Effort, type Model } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -545,6 +546,51 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 		expect(new Set(by("advisor"))).toEqual(new Set([OPUS_ROUTE]));
 		expect(by("side").length).toBeGreaterThan(0);
 		expect(new Set(by("side"))).toEqual(new Set([OPUS_ROUTE]));
+	});
+	it("open item 3b (automatic compaction takes the same route choice): with Sol cooling, an automatic compaction summary goes to Claude and sends nothing to Sol", async () => {
+		const { live, requests, calls } = rows.session({
+			model: rows.sol,
+			chains: SOL_TO_OPUS,
+			settings: {
+				"compaction.enabled": true,
+				"compaction.methodOrder": ["soft"],
+				"compaction.keepRecentTokens": 2_000,
+			},
+			seed: manager => seedTurns(manager, rows.sol, 40),
+			answer: () => ({ content: ["compacted summary"] }),
+		});
+		// Catch an unrouted direct completeSimple call (missing sideStreamFn or chooseSideRoute on older bases)
+		// so it records the route and fails the row without hitting the network.
+		vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			calls.push(routeOf(model));
+			return {
+				role: "assistant",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				content: [{ type: "text", text: "unrouted summary" }],
+				usage: {
+					input: 10,
+					output: 10,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 20,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: Date.now(),
+			};
+		});
+		rows.registry.suppressSelector(SOL_ROUTE, Date.now() + HOUR_MS);
+		expect(live.model?.id).toBe(rows.sol.id);
+
+		await live.runIdleCompaction();
+
+		expect(calls.filter(route => route === SOL_ROUTE)).toEqual([]);
+		const side = routesOf(requests.filter(request => request.by === "side"));
+		expect(side.length).toBeGreaterThan(0);
+		expect(new Set(side)).toEqual(new Set([OPUS_ROUTE]));
+		expect(live.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
 	});
 
 	it("open item 2 (the run settings follow the route): a run on the chain's model sends that model's effort and fits its window, and the return sends the session's own effort again", async () => {
