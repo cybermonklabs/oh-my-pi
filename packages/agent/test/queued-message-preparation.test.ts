@@ -543,6 +543,74 @@ describe("queued message preparation", () => {
 		},
 	);
 
+	it.each([false, true])("stamps the accepted provider draft once (corrected: %s)", async corrected => {
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const notice = createUserMessage("provisional attachment notice");
+		const input = { ...createUserMessage("queued input"), tag: "bridge-msg-1" };
+		const parameters = type({});
+		const agent = new Agent({
+			streamFn: mock.stream,
+			initialState: { model: mock.model },
+			followUpMode: "all",
+			transformProviderContext: context => ({
+				...context,
+				tools: [
+					{
+						name: userTexts(context.messages).includes("provisional attachment notice")
+							? "with_notice"
+							: "no_notice",
+						description: "Tool selected by the provider context",
+						parameters,
+					},
+				],
+			}),
+		});
+		const order: string[] = [];
+		const receipts: string[][] = [];
+		agent.setCapturePreparedModelCall(draft => () => {
+			order.push("receipt");
+			receipts.push(draft.tools?.map(tool => tool.name) ?? []);
+		});
+		agent.onInputMessagesEmitted = () => {
+			order.push("input");
+		};
+		agent.settleInputMessages = messages => {
+			order.push("settle");
+			if (corrected && messages.includes(notice)) return new Map([[notice, []]]);
+		};
+		const preview = {
+			systemPrompt: ["Prepared"],
+			baseSystemPrompt: ["Prepared"],
+			claimsRecall: false,
+			messages: [],
+			isCurrent: () => true,
+			commit: () => true,
+			delivery: {
+				commit: () => {
+					order.push("delivery");
+				},
+			},
+		};
+		agent.prepareQueuedMessages = owners => ({
+			commit: () => [],
+			inputContext: { owners, initial: preview, isOwned: () => true, prepare: () => preview },
+		});
+		agent.followUp([notice, input]);
+
+		await agent.continue();
+
+		expect(order).toEqual(
+			corrected ? ["settle", "input", "delivery", "receipt"] : ["settle", "receipt", "input", "delivery"],
+		);
+		const tool = corrected ? "no_notice" : "with_notice";
+		expect(receipts).toEqual([[tool]]);
+		expect(mock.calls).toHaveLength(1);
+		expect(mock.calls[0]?.context.tools?.map(tool => tool.name)).toEqual([tool]);
+		const expected = corrected ? ["queued input"] : ["provisional attachment notice", "queued input"];
+		expect(userTexts(mock.calls[0]!.context.messages)).toEqual(expected);
+		expect(userTexts(agent.state.messages)).toEqual(expected);
+	});
+
 	it("clearing a claimed steering queue aborts preparation and never resurrects it", async () => {
 		const mock = createMockModel({ handler: { content: ["done"] } });
 		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });

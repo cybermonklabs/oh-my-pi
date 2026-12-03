@@ -2517,6 +2517,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const replacements = this.#prepareInputMessages(records);
+		const settled = this.#settleInputMessages(records);
 		this.#onInputMessagesEmitted(records, replacements);
 		const emit = (record: AgentMessage): void => {
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
@@ -2524,7 +2525,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commitRecordReceipts([record]);
 		};
 		for (const record of records) {
-			const replacement = replacements?.get(record);
+			const replacement = settled?.get(record) ?? replacements?.get(record);
 			if (replacement) {
 				for (const message of replacement) emit(message);
 			} else {
@@ -2650,7 +2651,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				this.#wakeForIrc(wakeRecords);
 			} catch (error) {
-				if (this.#parkedIrcWakes.has(wakeRecords)) this.#dropModelMentionsFrom(wakeRecords);
+				if (this.#parkedIrcWakes.has(wakeRecords)) this.#discardInputReservations(wakeRecords);
 				logger.warn("IRC wake after compaction failed", { error: String(error) });
 			} finally {
 				this.#parkedIrcWakes.delete(wakeRecords);
@@ -2865,7 +2866,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const generationChanged = await this.#sessionGenerationChanged(sessionGeneration);
 				const restored = this.#releaseHeldQueuedMessages(parkedFollowUps);
 				if (generationChanged) {
-					this.#dropModelMentionsFrom(restored);
+					this.#discardInputReservations(restored);
 				} else if (restored.length > 0) {
 					this.agent.replaceQueues(
 						[...this.agent.peekSteeringQueue()],
@@ -3110,7 +3111,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#discardIrcRecords(records: readonly AgentMessage[], error: Error): void {
-		this.#dropModelMentionsFrom(records);
+		this.#discardInputReservations(records);
 		discardRecordReceipts(records, error);
 	}
 
@@ -3855,6 +3856,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			),
 		);
 		this.agent.prepareInputMessages = this.#prepareInputMessages;
+		this.agent.settleInputMessages = this.#settleInputMessages;
 		this.agent.onInputMessagesEmitted = this.#onInputMessagesEmitted;
 		this.agent.hasPendingDrainedAside = this.#hasPendingDrainedAside;
 		this.agent.commitInputThinking = this.#commitInputThinking;
@@ -8988,8 +8990,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// settles inside it still reaches subscribers (issue #18450); detach now
 		// so events past the deadline are neither forwarded nor persisted.
 		this.#disconnectFromAgent();
+		this.#providerBoundary.discardAllImageDescriptionFiles();
 		if (this.agent.prepareInputMessages === this.#prepareInputMessages) {
 			this.agent.prepareInputMessages = undefined;
+		}
+		if (this.agent.settleInputMessages === this.#settleInputMessages) {
+			this.agent.settleInputMessages = undefined;
 		}
 		if (this.agent.onInputMessagesEmitted === this.#onInputMessagesEmitted) {
 			this.agent.onInputMessagesEmitted = undefined;
@@ -9128,7 +9134,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#releaseQueuedInputReservations(): void {
 		const records = [...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()];
 		this.#releaseTtsrReservations(records);
-		this.#dropModelMentionsFrom(records);
+		this.#discardInputReservations(records);
 	}
 
 	#releaseTtsrReservations(messages: AgentMessage[]): void {
@@ -11322,6 +11328,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						...(signal ? [signal] : []),
 					]),
 					deferSave,
+					signal
+						? AbortSignal.any([this.#disposeAbortController.signal, signal])
+						: this.#disposeAbortController.signal,
 				),
 			);
 		} finally {
@@ -11756,11 +11765,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// would dispatch a brand-new turn as if the abort never happened. Drop the
 		// prompt here instead — same contract as #promptWithMessage's own
 		// generation-race checks further down.
-		if (admission?.withdrawn) return false;
-		if (this.#promptGeneration !== preflightGeneration) {
-			// A normal abort still keeps a file whose preparation reached the save step.
+		if (admission?.withdrawn) {
+			this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
+			return false;
+		}
+		if (this.#promptGeneration !== preflightGeneration || this.#isDisposed) {
+			// Native abort keeps a file whose preparation reached the save step.
 			admission?.finish();
-			this.#providerBoundary.publishImageDescriptionFiles(imageDescriptionNotice);
+			if (this.#isDisposed) this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
+			else this.#providerBoundary.publishImageDescriptionFiles(imageDescriptionNotice);
 			outcome.sessionClaimed = false;
 			this.#reportDroppedPrompt(typedText, options, followUps);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
@@ -11780,6 +11793,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingRunSetups.delete(outcome);
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
+				this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
@@ -11809,7 +11823,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (tagged && budget !== undefined) this.#beginInputBudget(budget, budgetOrder);
 		if (tagged && noteUserTurn) this.#noteUserTurn();
 		const openingModelNotice = this.#finishOpeningAdmission(admission);
-		this.#providerBoundary.publishImageDescriptionFiles(imageDescriptionNotice);
+		const openingImageNotice = this.#providerBoundary.publishImageDescriptionFiles(imageDescriptionNotice);
 		if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
 		if (externalThinkingToolChoice) {
 			this.#toolChoiceQueue.pushOnce(externalThinkingToolChoice, {
@@ -11869,13 +11883,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					keywordNotices.length > 0 ||
 					openingModelNotice ||
 					attachmentSourceNotices.length > 0 ||
-					imageDescriptionNotice
+					openingImageNotice
 						? [
 								...preludeMessages,
 								...keywordNotices,
 								...(openingModelNotice ? [openingModelNotice] : []),
 								...attachmentSourceNotices,
-								...(imageDescriptionNotice ? [imageDescriptionNotice] : []),
+								...(openingImageNotice ? [openingImageNotice] : []),
 							]
 						: undefined,
 			});
@@ -12065,10 +12079,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: undefined;
 		// Same drop as #dispatchPrompt: abort() during normalization or the vision
 		// description must not publish the skill or start a turn afterwards.
-		if (admission?.withdrawn) return false;
+		if (admission?.withdrawn) {
+			this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
+			return false;
+		}
 		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) {
 			admission?.finish();
-			this.#providerBoundary.publishImageDescriptionFiles(descriptionNotice);
+			if (this.#isDisposed) this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
+			else this.#providerBoundary.publishImageDescriptionFiles(descriptionNotice);
 			outcome.sessionClaimed = false;
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			return true;
@@ -12083,6 +12101,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingRunSetups.delete(outcome);
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
+				this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
@@ -12104,18 +12123,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (inputEffects?.budget) this.#beginInputBudget(inputEffects.budget.value, inputEffects.budget.order);
 		const openingModelNotice = this.#finishOpeningAdmission(admission);
-		this.#providerBoundary.publishImageDescriptionFiles(descriptionNotice);
+		const openingImageNotice = this.#providerBoundary.publishImageDescriptionFiles(descriptionNotice);
 		if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
 		this.#pendingRunSetups.delete(outcome);
 		outcome.sessionClaimed = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
 			prependMessages:
-				keywordNotices.length > 0 || openingModelNotice || descriptionNotice
+				keywordNotices.length > 0 || openingModelNotice || openingImageNotice
 					? [
 							...keywordNotices,
 							...(openingModelNotice ? [openingModelNotice] : []),
-							...(descriptionNotice ? [descriptionNotice] : []),
+							...(openingImageNotice ? [openingImageNotice] : []),
 						]
 					: undefined,
 		});
@@ -13413,7 +13432,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// vision-model request for the same attachment.
 		const attachmentSourceNotices = this.#createAttachmentSourceNotices(images, timestamp ?? Date.now());
 		const normalizedImages = preprocessed ? preprocessed.images : await this.#normalizeImagesForModel(images);
-		if (options?.inputAdmission?.withdrawn) return false;
+		if (options?.inputAdmission?.withdrawn) {
+			this.#providerBoundary.discardImageDescriptionFiles(preprocessed?.descriptionNotice);
+			return false;
+		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
@@ -13429,7 +13451,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						tagField !== undefined,
 					)
 				: undefined;
-		if (options?.inputAdmission?.withdrawn) return false;
+		if (options?.inputAdmission?.withdrawn || this.#isDisposed) {
+			this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
+			return false;
+		}
 		if (options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration) {
 			options.inputAdmission?.finish();
 			this.#providerBoundary.publishImageDescriptionFiles(imageDescriptionNotice);
@@ -13449,10 +13474,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options?.requireActiveRun &&
 			(this.#abortInProgress || !this.isStreaming || this.#clientPromptInFlightCount === 0)
 		) {
+			this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
 			return false;
 		}
 		if (mode === "aside") {
-			if ((await this.#sessionGenerationChanged(sessionGeneration)) || options?.inputAdmission?.withdrawn) {
+			if (
+				(await this.#sessionGenerationChanged(sessionGeneration)) ||
+				options?.inputAdmission?.withdrawn ||
+				this.#isDisposed
+			) {
+				this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
 				return false;
 			}
 			const records: AgentMessage[] = [...prependMessages, ...attachmentSourceNotices];
@@ -14161,15 +14192,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const normalizedAppMessage = preprocessed
 			? { ...appMessage, content: preprocessed.content }
 			: await this.#normalizeAgentMessageImages(appMessage);
-		if (options?.inputAdmission?.withdrawn) return;
+		if (options?.inputAdmission?.withdrawn) {
+			this.#providerBoundary.discardImageDescriptionFiles(preprocessed?.descriptionNotice);
+			return;
+		}
 		const descriptionNotice = preprocessed
 			? preprocessed.descriptionNotice
 			: await this.#buildSkillImageDescriptionNotice(normalizedAppMessage, options?.inputAdmission?.signal);
-		if (options?.inputAdmission?.withdrawn) return;
+		if (options?.inputAdmission?.withdrawn || this.#isDisposed) {
+			this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
+			return;
+		}
 		this.#bindInputModelMentions(options?.inputAdmission, normalizedAppMessage);
 		if (options?.inputEffects) this.#taggedInputEffects.set(normalizedAppMessage, options.inputEffects);
 		if (deliverAs === "aside") {
-			if ((await this.#sessionGenerationChanged(sessionGeneration)) || options?.inputAdmission?.withdrawn) return;
+			if (
+				(await this.#sessionGenerationChanged(sessionGeneration)) ||
+				options?.inputAdmission?.withdrawn ||
+				this.#isDisposed
+			) {
+				this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
+				return;
+			}
 			options?.inputAdmission?.finish(true);
 			// Non-interrupting: rides the same step-boundary aside poll as
 			// sendCustomMessage's streaming aside branch — not an agent-core queue
@@ -14860,7 +14904,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#clearDrainedAsideRun(run: DrainedAsideRun): void {
 		if (this.#drainedAsideRun !== run) return;
-		this.#dropModelMentionsFrom(run.pending.keys());
+		this.#discardInputReservations(run.pending.keys());
 		this.#drainedAsideRun = undefined;
 	}
 
@@ -14916,6 +14960,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		for (const message of [...steeringAll, ...followUpAll]) {
 			if (!kept.has(message)) {
+				this.#providerBoundary.discardImageDescriptionFiles(message);
 				this.#dropInputModelMentions(message);
 				if (message.role === "custom" && message.customType === "ttsr-injection") {
 					this.#ttsr.releaseDeferredReservationFromDetails(message.details);
@@ -15087,6 +15132,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const kept = (queue: readonly AgentMessage[]): AgentMessage[] =>
 			queue.filter(message => {
 				if (!dropped.has(message)) return true;
+				this.#providerBoundary.discardImageDescriptionFiles(message);
 				this.#dropInputModelMentions(message);
 				return false;
 			});
@@ -15132,7 +15178,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// live steering claim is left alone, queue listeners (and `queue_update`) see a
 		// single transition — never the group in both queues or in neither — and the
 		// agent's in-flight steering watchers wake.
-		this.agent.moveFollowUpsToSteering(this.#withoutQueuedUserMessage(followUp, index), promoted);
+		this.agent.moveFollowUpsToSteering(this.#withoutQueuedUserMessage(followUp, index, false), promoted);
 		this.#allowQueuedMessageDrainRetry();
 		this.#scheduleIdleQueueDrain();
 		return true;
@@ -15155,9 +15201,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return index;
 	}
 
-	/** Drop one user message together with its companions; preserve every other group. */
-	#withoutQueuedUserMessage(queue: readonly AgentMessage[], userIndex: number): AgentMessage[] {
+	/** Remove one user message and its companions. Promotion transfers the companions to another queue. */
+	#withoutQueuedUserMessage(queue: readonly AgentMessage[], userIndex: number, discard = true): AgentMessage[] {
 		const start = queuedUserGroupStart(queue, userIndex);
+		if (discard) {
+			for (let i = start; i <= userIndex; i++) this.#providerBoundary.discardImageDescriptionFiles(queue[i]);
+		}
 		const remaining = queue.slice();
 		remaining.splice(start, userIndex - start + 1);
 		return remaining;
@@ -15238,6 +15287,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#withdrawHeldQueuedMessage(message: AgentMessage): void {
+		this.#providerBoundary.discardImageDescriptionFiles(message);
 		this.#dropInputModelMentions(message);
 		this.#heldQueuedMessages.delete(message);
 		this.#heldQueuedMessageQueues.delete(message);
@@ -15337,8 +15387,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#modelMentions.release(mentions);
 	}
 
-	#dropModelMentionsFrom(records: Iterable<AgentMessage>): void {
-		for (const record of records) this.#dropInputModelMentions(record);
+	#discardInputReservations(records: Iterable<AgentMessage>): void {
+		for (const record of records) {
+			this.#providerBoundary.discardImageDescriptionFiles(record);
+			this.#dropInputModelMentions(record);
+		}
 	}
 
 	#prepareInputMessages = (inputs: readonly AgentMessage[], accepted?: InputMessageReplacements) => {
@@ -15419,6 +15472,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	};
 
+	#settleInputMessages = (messages: readonly AgentMessage[]): InputMessageReplacements | undefined =>
+		this.#unsubscribeAgent ? this.#providerBoundary.settleImageDescriptionFiles(messages) : undefined;
+
 	#onInputMessagesEmitted = (
 		messages: readonly AgentMessage[],
 		replacements?: InputMessageReplacements,
@@ -15433,6 +15489,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			for (const { message, companions } of staged) {
 				this.agent.suppressCurrentRunMessages([message, ...companions, ...(replacements?.get(message) ?? [])]);
+				for (const companion of companions) this.#providerBoundary.discardImageDescriptionFiles(companion);
 				this.#dropInputModelMentions(message);
 				this.#discardInputThinking(message);
 			}
@@ -15450,7 +15507,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The loop commits these inputs before it sends a request. This hook also runs when
 		// a queued input folds into the transcript without a request.
 		for (const message of messages) {
-			this.#providerBoundary.publishImageDescriptionFiles(message);
 			this.#runOpeners.delete(message);
 			asides?.delete(message);
 			this.#queuedPrewalkSwitches.delete(message);
@@ -18630,8 +18686,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// so the snapshotted old queues can no longer be restored.
 			this.#releaseTtsrReservations(previousSteeringMessages);
 			this.#releaseTtsrReservations(previousFollowUpMessages);
-			this.#dropModelMentionsFrom(previousSteeringMessages);
-			this.#dropModelMentionsFrom(previousFollowUpMessages);
+			this.#discardInputReservations(previousSteeringMessages);
+			this.#discardInputReservations(previousFollowUpMessages);
 			this.#releaseHeldQueuedMessages([...previousSteeringMessages, ...previousFollowUpMessages]);
 			if (previousSessionState.sessionId !== this.sessionManager.getSessionId()) {
 				this.#notifySessionChangeCallbacks();

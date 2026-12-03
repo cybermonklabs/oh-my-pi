@@ -10,6 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	type DescribeAttachedImagesDeps,
 	describeAttachedImagesForTextModel,
+	type StagedImageDescriptionFiles,
 } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
@@ -235,12 +236,13 @@ describe("describeAttachedImagesForTextModel", () => {
 		expect(saved.toString("base64")).toBe(TINY_PNG_BASE64);
 	});
 
-	it("keeps a deferred fallback note and publishes only new paths", async () => {
+	it.each(["complete", "wrong bytes", "directory"])("publishes only usable attachment files (%s)", async collision => {
 		const stub = makeCompleteStub("should not be used");
-		const deps = makeDeps(testDir, [textModel], stub.fn);
-		let publish: (() => void) | undefined;
-		deps.deferSave = save => {
-			publish = save;
+		const artifactsDir = path.join(testDir, "artifacts");
+		const deps = makeDeps(artifactsDir, [textModel], stub.fn);
+		let staged: StagedImageDescriptionFiles | undefined;
+		deps.deferSave = files => {
+			staged = files;
 		};
 		const blocks = await describeAttachedImagesForTextModel(
 			[
@@ -252,19 +254,52 @@ describe("describeAttachedImagesForTextModel", () => {
 		expect(stub.calls).toHaveLength(0);
 		expect(blocks).toHaveLength(2);
 		for (const block of blocks) expect(block.text).toContain("No vision-capable model");
-		const localDir = path.join(testDir, "local");
+		const localDir = path.join(artifactsDir, "local");
 		const [existing, fresh] = blocks.map(block =>
 			path.join(localDir, block.text.match(/path="local:\/\/([^"]+)"/)![1]!),
 		);
 		expect(await Bun.file(existing!).exists()).toBe(false);
 		expect(await Bun.file(fresh!).exists()).toBe(false);
-		await Bun.write(existing!, "existing contents");
+		await fs.mkdir(localDir, { recursive: true });
+		const bytes = Buffer.from(TINY_PNG_BASE64, "base64");
+		const competingBytes = collision === "complete" ? bytes : Buffer.alloc(bytes.length);
+		if (collision === "directory") await fs.mkdir(existing!);
+		else await fs.writeFile(existing!, competingBytes);
 
-		if (!publish) throw new Error("No deferred image publication");
-		publish();
+		if (!staged) throw new Error("No deferred image publication");
+		expect(staged.publish()).toEqual(collision === "complete" ? blocks : [blocks[1]]);
 
-		expect(await Bun.file(existing!).text()).toBe("existing contents");
+		if (collision === "directory") expect((await fs.stat(existing!)).isDirectory()).toBe(true);
+		else expect(await fs.readFile(existing!)).toEqual(competingBytes);
 		expect((await fs.readFile(fresh!)).toString("base64")).toBe(RED_1X1_PNG_BASE64);
+		expect(await fs.readdir(testDir)).toEqual(["artifacts"]);
+	});
+
+	it("removes closed staging without exposing any local attachment", async () => {
+		const stub = makeCompleteStub("should not be used");
+		const deps = makeDeps(path.join(testDir, "artifacts"), [textModel], stub.fn);
+		const withdrawal = new AbortController();
+		deps.discardSignal = withdrawal.signal;
+		let staged: StagedImageDescriptionFiles | undefined;
+		deps.deferSave = files => {
+			staged = files;
+		};
+		const blocks = await describeAttachedImagesForTextModel(
+			[{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
+			deps,
+		);
+		expect(blocks).toHaveLength(1);
+		const [stage] = await fs.readdir(testDir);
+		expect(stage).toMatch(/^\.image-/);
+		const names = await fs.readdir(path.join(testDir, stage!));
+		expect(names).toHaveLength(1);
+		expect((await fs.readFile(path.join(testDir, stage!, names[0]!))).toString("base64")).toBe(TINY_PNG_BASE64);
+		expect(await fs.readdir(testDir)).toEqual([stage!]);
+
+		withdrawal.abort();
+		if (!staged) throw new Error("No deferred image publication");
+		expect(staged.publish()).toEqual([]);
+		expect(await fs.readdir(testDir)).toEqual([]);
 	});
 
 	it("falls back to a note when the vision model returns no text", async () => {

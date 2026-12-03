@@ -397,6 +397,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 		acceptedReplacements?: InputMessageReplacements,
 	) => InputMessageReplacements | undefined;
 
+	/** Settle input effects at acceptance. Return corrections to the prepared request, if any. */
+	settleInputMessages?: (messages: readonly AgentMessage[]) => InputMessageReplacements | undefined;
+
 	/** Original input records committed to the event stream. `forProvider` distinguishes a request from record-only input. */
 	onInputMessagesEmitted?: (
 		messages: readonly AgentMessage[],

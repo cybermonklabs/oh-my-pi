@@ -12,7 +12,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { Context, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -28,7 +28,7 @@ import type {
 	WithdrawQueuedResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { InternalUrlRouter, resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { type InitializeExtensionsOptions, initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -180,6 +180,7 @@ describe("pi.sendUserInput", () => {
 		/** The model's scripted replies, one per turn. */
 		responses?: MockHandler[];
 		transformContext?: (messages: AgentMessage[]) => Promise<AgentMessage[]>;
+		transformProviderContext?: (context: Context) => Context;
 		model?: Model;
 	}): Promise<Harness> {
 		const manager =
@@ -248,6 +249,7 @@ describe("pi.sendUserInput", () => {
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 			convertToLlm: options?.inspectWithdrawal ? convertToLlm : undefined,
 			transformContext: options?.transformContext,
+			transformProviderContext: options?.transformProviderContext,
 			streamFn: mock.stream,
 		});
 		const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, modelRegistry);
@@ -786,17 +788,20 @@ describe("pi.sendUserInput", () => {
 		const router = InternalUrlRouter.instance();
 		const normalized = (await imageLoading.normalizeModelContextImages([image], { model: textOnly }))?.[0];
 		if (!normalized) throw new Error("Expected a normalized test image");
-		const imageUrl = `local://image-${Bun.hash(normalized.data).toString(16)}.${normalized.mimeType.split("/")[1]}`;
+		let imageUrl: string | undefined;
 		const checkFile = async (exists: boolean) => {
 			const listing = await router.resolve("local://", urlContext);
-			const file = await router.locate(imageUrl, urlContext);
+			const listedUrl = listing.content.match(/\]\((local:\/\/image-[^)]+)\)/)?.[1];
+			const file = listedUrl === undefined ? null : await router.locate(listedUrl, urlContext);
 			if (exists) {
 				expect(listing.content).toContain("1 file available:");
-				expect(listing.content).toContain(`](${imageUrl})`);
+				expect(listedUrl).toBeDefined();
+				imageUrl = listedUrl;
 				expect(file).not.toBeNull();
 				expect((await fs.readFile(file!)).toString("base64")).toBe(normalized.data);
 			} else {
 				expect(listing.content).toContain("(empty)");
+				expect(listedUrl).toBeUndefined();
 				expect(file).toBeNull();
 			}
 			return file;
@@ -986,7 +991,7 @@ describe("pi.sendUserInput", () => {
 			}
 			if (shared || deliversSurvivor) {
 				expect(modelRequests).toContain(ownerDescription);
-				expect(mock.calls[shared ? 0 : 1]?.context.messages.map(messageText).join("\n")).toContain(imageUrl);
+				expect(mock.calls[shared ? 0 : 1]?.context.messages.map(messageText).join("\n")).toContain(imageUrl!);
 			} else expect(modelRequests).not.toContain('<image path="');
 			expect(mock.calls[0]?.context.messages.map(messageText)).toContain(opener);
 			expect(mock.calls[1]?.context.messages.map(messageText)).toContain(OTHER);
@@ -1022,6 +1027,79 @@ describe("pi.sendUserInput", () => {
 			resolver.mockRestore();
 			getApiKey.mockRestore();
 			list.mockRestore();
+		}
+	});
+
+	it("omits an attachment notice when a queued input cannot publish the file", async () => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-queued-attachment-"));
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected the bundled vision test model");
+		const manager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const models = spyOn(modelRegistry, "getAvailable").mockReturnValue([]);
+		const transformed = "derived from an attachment description";
+		let transformedNotice = false;
+		const { api, session, mock } = await start({
+			inspectWithdrawal: true,
+			model: { ...model, input: ["text"] },
+			sessionManager: manager,
+			onInput: event =>
+				event.text === TARGET
+					? { images: [{ type: "image", mimeType: "image/png", data: ONE_PIXEL_PNG }] }
+					: undefined,
+			transformProviderContext: context => {
+				if (!context.messages.some(message => messageText(message).includes("local://image-"))) return context;
+				transformedNotice = true;
+				return {
+					...context,
+					messages: [...context.messages, { role: "developer", content: transformed, timestamp: Date.now() }],
+				};
+			},
+			responses: [
+				async () => {
+					started.resolve();
+					await release.promise;
+					return { content: ["opening answer"] };
+				},
+				{ content: ["queued answer"] },
+			],
+		});
+		const running = session.prompt("hold the first request while the attachment queues");
+		try {
+			await waitForPhase(started.promise, running, "the opening request");
+			expect(await api.sendUserInput(TARGET, { tag: TAG })).toEqual({ handled: "prompt" });
+			const localRoot = resolveLocalRoot({
+				getArtifactsDir: () => manager.getArtifactsDir(),
+				getSessionId: () => manager.getSessionId(),
+			});
+			await fs.mkdir(path.dirname(localRoot), { recursive: true });
+			await fs.rmdir(localRoot).catch((error: unknown) => {
+				if (!isRecord(error) || error.code !== "ENOENT") throw error;
+			});
+			await Bun.write(localRoot, "the attachment directory is occupied");
+			release.resolve();
+			await running;
+			await session.waitForIdle();
+			expect(mock.calls[1]?.context.messages.map(messageText)).toContain(TARGET);
+			expect(persistedTranscript(manager)).toContainEqual({ text: TARGET, tag: TAG });
+			expect({
+				request: mock.calls[1]?.context.messages.some(message => messageText(message).includes("local://image-")),
+				transcript: manager
+					.getBranch()
+					.some(
+						entry => entry.type === "custom_message" && entry.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
+					),
+			}).toEqual({ request: false, transcript: false });
+			expect(transformedNotice).toBe(true);
+			expect(mock.calls[1]?.context.messages.map(messageText)).not.toContain(transformed);
+			expect(await Bun.file(localRoot).text()).toBe("the attachment directory is occupied");
+		} finally {
+			release.resolve();
+			await running;
+			models.mockRestore();
 		}
 	});
 

@@ -23,7 +23,7 @@ import {
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { Api, completeSimple, ImageContent, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
-import { isEexist, logger, prompt, toError } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, logger, prompt, toError } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { expandRoleAlias, getModelMatchPreferences, resolveModelFromString } from "../config/model-resolver";
@@ -68,8 +68,10 @@ export interface DescribeAttachedImagesDeps {
 	settings: Settings;
 	/** Inputs for resolving the session-scoped `local://` root. */
 	localProtocolOptions: LocalProtocolOptions;
-	/** Keep the images in memory until the input is accepted for recording or delivery. */
-	deferSave?: (publish: () => void) => void;
+	/** Transfer ownership of staged files to the caller until input acceptance. */
+	deferSave?: (files: StagedImageDescriptionFiles) => void;
+	/** Withdrawal or disposal, distinct from canceling just the vision request. */
+	discardSignal?: AbortSignal;
 	/** `provider/id` of the active model; a last-resort vision-model candidate (filtered to image-capable). */
 	activeModelString?: string;
 	telemetryConfig?: AgentTelemetryConfig;
@@ -78,6 +80,16 @@ export interface DescribeAttachedImagesDeps {
 	completeImpl?: typeof completeSimple;
 	/** The session tree's cost gate: at the cap images are not described, and each description's cost is added. */
 	costGate?: CostGateApi;
+}
+
+export interface StagedImageDescriptionFiles {
+	publish(): TextContent[];
+	discard(): void;
+}
+
+interface PreparedImageDescription {
+	fileName: string;
+	block: TextContent;
 }
 
 /** Map an image MIME type to a file extension for the saved artifact. */
@@ -106,15 +118,66 @@ function imageFileName(image: ImageContent): string {
 	return `image-${hash}.${extensionForMime(image.mimeType)}`;
 }
 
-/** Publish without yielding to withdrawal or replacing an existing file. */
-function publishImages(localRoot: string, images: ReadonlyMap<string, string>): void {
-	fs.mkdirSync(localRoot, { recursive: true });
-	for (const [fileName, data] of images) {
+/** An existing name is reusable only if it still names the same complete bytes. */
+function matchesPublishedImage(staged: string, target: string): boolean {
+	if (!fs.lstatSync(target).isFile()) return false;
+	const fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+	try {
+		const before = fs.fstatSync(fd, { bigint: true });
+		if (!before.isFile() || before.size !== fs.statSync(staged, { bigint: true }).size) return false;
+		if (!fs.readFileSync(fd).equals(fs.readFileSync(staged))) return false;
+		const after = fs.lstatSync(target, { bigint: true });
+		return (
+			after.isFile() &&
+			after.dev === before.dev &&
+			after.ino === before.ino &&
+			after.size === before.size &&
+			after.mtimeNs === before.mtimeNs &&
+			after.ctimeNs === before.ctimeNs
+		);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/** Publish complete bytes without yielding to withdrawal or replacing an existing path. */
+function publishImage(staging: string, localRoot: string, fileName: string): boolean {
+	const staged = path.join(staging, fileName);
+	const target = path.join(localRoot, fileName);
+	try {
+		fs.mkdirSync(localRoot, { recursive: true });
 		try {
-			fs.writeFileSync(path.join(localRoot, fileName), data, { encoding: "base64", flag: "wx" });
+			fs.linkSync(staged, target);
 		} catch (error) {
-			if (!isEexist(error)) throw error;
+			if (!isEexist(error) || !matchesPublishedImage(staged, target)) throw error;
 		}
+		return true;
+	} catch (error) {
+		logger.warn("failed to publish image attachment file", { fileName, error: toError(error).message });
+		return false;
+	}
+}
+
+async function writeStagedImage(
+	staged: string,
+	image: ImageContent,
+	signal: AbortSignal | undefined,
+): Promise<boolean> {
+	try {
+		await fs.promises.writeFile(staged, image.data, { encoding: "base64", flag: "wx", mode: 0o600, signal });
+		return true;
+	} catch (error) {
+		try {
+			await fs.promises.unlink(staged);
+		} catch (cleanupError) {
+			if (!isEnoent(cleanupError)) {
+				logger.warn("failed to remove a partially staged image attachment", {
+					error: toError(cleanupError).message,
+				});
+			}
+		}
+		if (!signal?.aborted) logger.warn("failed to stage an image attachment file", { error: toError(error).message });
+		return false;
 	}
 }
 
@@ -218,39 +281,117 @@ async function describeImage(
 }
 
 /**
- * Save each attached image under `local://` and replace it with a descriptive
- * text block, or leave publication to the caller when it supplies {@link DescribeAttachedImagesDeps.deferSave}.
- * Returns no blocks if canceled before preparing the images. Otherwise a failed
- * description falls back to a note with the image path.
+ * Stage attachments outside local://. A failed save or publication produces no
+ * block; a failed description of a saved file still produces a note with its path.
  */
 export async function describeAttachedImagesForTextModel(
 	images: readonly ImageContent[],
 	deps: DescribeAttachedImagesDeps,
 	signal?: AbortSignal,
 ): Promise<TextContent[]> {
-	const localRoot = resolveLocalRoot(deps.localProtocolOptions);
+	if (images.length === 0) return [];
+	const localOptions = deps.localProtocolOptions;
+	const localRoot = resolveLocalRoot(localOptions);
+	const sessionId = localOptions.getSessionId?.();
+	const artifactsDir = localOptions.getArtifactsDir?.();
 	const visionModel = resolveVisionModel(deps);
 	const apiKey = visionModel ? await deps.modelRegistry.getApiKey(visionModel, deps.sessionId) : undefined;
-	if (signal?.aborted) return [];
-	const canDescribe = Boolean(visionModel && apiKey);
+	const discardSignal = deps.discardSignal;
+	if (signal?.aborted || discardSignal?.aborted) return [];
 	const telemetry = resolveTelemetry(deps.telemetryConfig, deps.sessionId);
 
-	const pending = deps.deferSave ? new Map<string, string>() : undefined;
-	const blocks = await Promise.all(
-		images.map(async (image): Promise<TextContent> => {
-			const fileName = imageFileName(image);
-			if (pending) pending.set(fileName, image.data);
-			else await Bun.write(path.join(localRoot, fileName), Buffer.from(image.data, "base64"));
-			let description: string;
-			if (canDescribe && visionModel) {
-				description =
-					(await describeImage(image, visionModel, deps, telemetry, signal)) ?? DESCRIPTION_UNAVAILABLE_NOTE;
-			} else {
-				description = NO_VISION_MODEL_NOTE;
+	const localParent = path.dirname(localRoot);
+	// A session move relocates its artifact directory. Leave the private staging beside it.
+	const parent = artifactsDir && path.resolve(artifactsDir) === localParent ? path.dirname(localParent) : localParent;
+	let staging: string;
+	try {
+		await fs.promises.mkdir(parent, { recursive: true });
+		// A private directory keeps incomplete files off local://.
+		staging = await fs.promises.mkdtemp(path.join(parent, ".image-"));
+	} catch (error) {
+		logger.warn("failed to stage image attachments", { error: toError(error).message });
+		return [];
+	}
+	let discarded = false;
+	const discard = () => {
+		if (discarded) return;
+		discarded = true;
+		discardSignal?.removeEventListener("abort", discard);
+		try {
+			fs.rmSync(staging, { recursive: true, force: true });
+		} catch (error) {
+			logger.warn("failed to remove staged image attachments", { error: toError(error).message });
+		}
+	};
+	let transferred = false;
+	try {
+		if (discardSignal?.aborted) return [];
+		const writes = new Map<string, { data: string; saved: Promise<boolean> }>();
+		const pending = await Promise.all(
+			images.map(async image => {
+				const fileName = imageFileName(image);
+				let write = writes.get(fileName);
+				if (!write) {
+					write = {
+						data: image.data,
+						saved: writeStagedImage(path.join(staging, fileName), image, discardSignal),
+					};
+					writes.set(fileName, write);
+				}
+				return write.data === image.data && (await write.saved) ? { image, fileName } : undefined;
+			}),
+		);
+		if (discardSignal?.aborted) return [];
+		const published = new Map<string, boolean>();
+		const publish = (fileName: string): boolean => {
+			let saved = published.get(fileName);
+			if (saved === undefined) {
+				saved =
+					localOptions.getSessionId?.() === sessionId &&
+					publishImage(staging, resolveLocalRoot(localOptions), fileName);
+				published.set(fileName, saved);
 			}
-			return { type: "text", text: formatImageBlock(`local://${fileName}`, description) };
-		}),
-	);
-	if (pending?.size) deps.deferSave?.(() => publishImages(localRoot, pending));
-	return blocks;
+			return saved;
+		};
+		if (deps.deferSave) {
+			// No writes are in flight. Withdrawal can remove staging even while a vision call unwinds.
+			discardSignal?.addEventListener("abort", discard, { once: true });
+		} else {
+			for (const item of pending) if (item) publish(item.fileName);
+			discard();
+		}
+		const descriptions = await Promise.all(
+			pending.map(async (item): Promise<PreparedImageDescription | undefined> => {
+				if (!item || (!deps.deferSave && !published.get(item.fileName))) return undefined;
+				const description =
+					visionModel && apiKey
+						? ((await describeImage(item.image, visionModel, deps, telemetry, signal)) ??
+							DESCRIPTION_UNAVAILABLE_NOTE)
+						: NO_VISION_MODEL_NOTE;
+				return {
+					fileName: item.fileName,
+					block: { type: "text", text: formatImageBlock(`local://${item.fileName}`, description) },
+				};
+			}),
+		);
+		if (discardSignal?.aborted) return [];
+		const prepared = descriptions.filter(item => item !== undefined);
+		if (deps.deferSave && prepared.length > 0) {
+			deps.deferSave({
+				publish: () => {
+					if (discarded) return [];
+					try {
+						return prepared.filter(item => publish(item.fileName)).map(item => item.block);
+					} finally {
+						discard();
+					}
+				},
+				discard,
+			});
+			transferred = true;
+		}
+		return prepared.map(item => item.block);
+	} finally {
+		if (!transferred) discard();
+	}
 }

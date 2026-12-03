@@ -1534,8 +1534,21 @@ async function runLoopBody(
 		messages: AgentMessage[],
 		replacements = config.prepareInputMessages?.(messages) ?? null,
 		forProvider?: boolean,
+		settled?: InputMessageReplacements,
 	): void => {
-		if (messages.length > 0) config.onInputMessagesEmitted?.(messages, replacements ?? undefined, forProvider);
+		if (messages.length > 0) {
+			if (!forProvider) settled = config.settleInputMessages?.(messages);
+			if (settled) {
+				if (replacements) {
+					const combined = new Map(replacements);
+					for (const [original, replacement] of settled) combined.set(original, replacement);
+					replacements = combined;
+				} else {
+					replacements = settled;
+				}
+			}
+			config.onInputMessagesEmitted?.(messages, replacements ?? undefined, forProvider);
+		}
 		if (replacements) {
 			replaceInputMessages(currentContext.messages, replacements);
 			replaceInputMessages(newMessages, replacements);
@@ -1554,6 +1567,20 @@ async function runLoopBody(
 		}
 		for (const message of messages) unrecordedQueueInput.delete(message);
 		return messages;
+	};
+	const commitRequestThinking = (
+		call: PreparedProviderCall,
+		modelState: PreparedInputDelivery["modelState"],
+	): PreparedInputThinking | undefined => {
+		if (modelState) {
+			config.appendOnlyContext = modelState.appendOnlyContext;
+			config.reasoning = modelState.thinking.reasoning;
+			config.disableReasoning = modelState.thinking.disableReasoning;
+		}
+		// Recording can synchronously change effort. Commit against the request's final messages afterward.
+		const thinking = config.commitInputThinking?.(call.context.messages, call.model) ?? modelState?.thinking;
+		if (thinking) promptCacheKey = thinking.promptCacheKey;
+		return thinking;
 	};
 	// Whether a model call is owed apart from dequeued input: the run opened on
 	// input to answer, or resumes a tail whose calls still need running and
@@ -1757,6 +1784,7 @@ async function runLoopBody(
 				liveReplay = undefined;
 				let replacements: InputMessageReplacements | null | undefined;
 				let callContext = currentContext;
+				let providerContext: AgentContext;
 				let callSystemPrompt = currentContext.systemPrompt;
 				let staged: StagedTurnInput | undefined;
 				let stagedMessages: AgentMessage[] | undefined;
@@ -1774,7 +1802,7 @@ async function runLoopBody(
 
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
-				const emitTurnInputs = (forProvider?: boolean) => {
+				const emitTurnInputs = (forProvider?: boolean, settled?: InputMessageReplacements) =>
 					emitInputs(
 						recordedInput(
 							signal?.aborted
@@ -1783,8 +1811,8 @@ async function runLoopBody(
 						),
 						replacements === undefined ? prepareTurnInputs(turnMessages, replay) : replacements,
 						forProvider,
+						settled,
 					);
-				};
 				const recordTurnInputs = async () => {
 					if (signal?.aborted) {
 						emitTurnInputs();
@@ -1876,7 +1904,7 @@ async function runLoopBody(
 					) {
 						rejectPreparedInput(config);
 					}
-					let providerContext = callContext;
+					providerContext = callContext;
 					if (replacements) {
 						if (staged) replaceInputMessages(callContext.messages, replacements);
 						else {
@@ -2032,31 +2060,47 @@ async function runLoopBody(
 								recordPreparedInputs(turnMessages, staged, stagedMessages, true);
 								unacceptedReminders = undefined;
 							}
-							if (staged || hasPendingAside) {
-								if (config.capturePreparedModelCall) stamp?.();
-								else config.onModelCallSystemPrompt?.(callSystemPrompt);
-								const tools = preparedProviderCall.context.tools;
-								if (tools) config.sentToolDefinitions?.record(tools);
+							const deferredPrompt = staged || hasPendingAside ? callSystemPrompt : undefined;
+							const settled = turnMessages.length > 0 ? config.settleInputMessages?.(turnMessages) : undefined;
+							if (!settled && deferredPrompt !== undefined) {
+								recordPreparedProviderCall(config, preparedProviderCall, deferredPrompt, stamp);
 							}
 							openTurn();
-							emitTurnInputs(true);
+							emitTurnInputs(true, settled);
 							inputsEmitted = true;
 							rebuiltStaleInputs = undefined;
 							staged?.delivery?.commit();
 							const modelState = staged?.delivery?.modelState;
-							if (modelState) {
-								config.appendOnlyContext = modelState.appendOnlyContext;
-								config.reasoning = modelState.thinking.reasoning;
-								config.disableReasoning = modelState.thinking.disableReasoning;
-							}
-							// Recording can synchronously change effort. Commit against the request's final messages afterward.
-							const thinking =
-								config.commitInputThinking?.(
-									preparedProviderCall.context.messages,
-									preparedProviderCall.model,
-								) ?? modelState?.thinking;
-							if (thinking) promptCacheKey = thinking.promptCacheKey;
-							return thinking;
+							if (!settled) return commitRequestThinking(preparedProviderCall, modelState);
+
+							// Input is already accepted. Re-run the complete provider pipeline only
+							// when a late correction invalidated its prepared request.
+							const messages = providerContext.messages.slice();
+							replaceInputMessages(messages, settled);
+							return prepareProviderCall(
+								{ ...providerContext, messages },
+								config,
+								signal,
+								deferredPrompt !== undefined,
+								modelState,
+								preparedProviderCall.model,
+							).then(rebuilt => {
+								preparedProviderCall.context = rebuilt.context;
+								preparedProviderCall.promptToolWireTools = rebuilt.promptToolWireTools;
+								preparedProviderCall.perCallMessagesSent = rebuilt.perCallMessagesSent;
+								if (deferredPrompt !== undefined) {
+									const correctedStamp = config.capturePreparedModelCall?.(
+										rebuilt.model,
+										rebuilt.context,
+										deferredPrompt,
+										staged?.promptOwner?.baseSystemPrompt,
+										rebuilt.promptToolWireTools,
+										callContext.tools,
+									);
+									recordPreparedProviderCall(config, rebuilt, deferredPrompt, correctedStamp);
+								}
+								return commitRequestThinking(preparedProviderCall, modelState);
+							});
 						},
 						message => {
 							const finalToolCalls = message.content.filter(
@@ -2525,6 +2569,18 @@ interface PreparedProviderCall {
 	perCallMessagesSent?: () => void;
 }
 
+/** Record the accepted draft rather than a preview that never reaches the provider. */
+function recordPreparedProviderCall(
+	config: AgentLoopConfig,
+	call: PreparedProviderCall,
+	systemPrompt: string[],
+	stamp?: () => void,
+): void {
+	if (config.capturePreparedModelCall) stamp?.();
+	else config.onModelCallSystemPrompt?.(systemPrompt);
+	if (call.context.tools) config.sentToolDefinitions?.record(call.context.tools);
+}
+
 /**
  * Classify the first `count` steering messages for a tool-batch interrupt:
  * any user-authored message wins, then agent-attributed user messages, else
@@ -2607,8 +2663,8 @@ async function prepareProviderCall(
 	signal: AbortSignal | undefined,
 	deferDeclarations = false,
 	modelState?: PreparedInputDelivery["modelState"],
+	model = config.getModel?.() ?? config.model,
 ): Promise<PreparedProviderCall> {
-	const model = config.getModel?.() ?? config.model;
 	let messages = context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
@@ -2704,11 +2760,11 @@ async function streamAssistantResponse(
 	forcedToolChoice?: ToolChoice,
 	prepared?: PreparedProviderCall,
 	promptCacheKey?: string,
-	onProviderStart?: () => PreparedInputThinking | undefined,
+	onProviderStart?: () => PreparedInputThinking | Promise<PreparedInputThinking | undefined> | undefined,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
-	const { model, context: llmContext, promptToolWireTools, ownedDialect } = providerCall;
+	const { model, ownedDialect } = providerCall;
 
 	const streamFunction = streamFn || streamSimple;
 
@@ -2766,7 +2822,12 @@ async function streamAssistantResponse(
 	// Both waits precede synchronous input acceptance. A stale draft here
 	// did not start a provider call and must not open a chat span or count a step.
 	if (agentPauseGate.paused) await waitForProcessPause(config, finalRequestSignal);
-	const thinking = onProviderStart?.();
+	let thinking = onProviderStart?.();
+	if (thinking instanceof Promise) {
+		thinking = await thinking;
+		finalRequestSignal?.throwIfAborted();
+	}
+	const { context: llmContext, promptToolWireTools } = providerCall;
 	const reasoning = thinking ? thinking.reasoning : effectiveReasoning;
 
 	const chatStepNumber = stepCounter.count;

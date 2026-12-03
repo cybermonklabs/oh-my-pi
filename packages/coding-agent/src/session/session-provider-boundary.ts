@@ -1,6 +1,6 @@
 /** Provider-facing message, image, secret, and stream normalization for a session. */
 
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { Agent, AgentMessage, InputMessageReplacements } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Message, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
@@ -14,7 +14,11 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
-import { describeAttachedImagesForTextModel, shouldDescribeImagesForTextModel } from "../utils/image-vision-fallback";
+import {
+	describeAttachedImagesForTextModel,
+	shouldDescribeImagesForTextModel,
+	type StagedImageDescriptionFiles,
+} from "../utils/image-vision-fallback";
 import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-format";
 import { type CustomMessage, convertToLlm } from "./messages";
 import { IMAGE_ATTACHMENT_DESCRIPTION_TYPE } from "./queued-messages";
@@ -62,8 +66,7 @@ export interface SessionProviderBoundaryHost {
 /** Owns the transformations at the session/provider boundary. */
 export class SessionProviderBoundary {
 	readonly #host: SessionProviderBoundaryHost;
-	// Weak keys keep discarded queue entries from retaining image data. Nothing is staged on disk.
-	#pendingImageSaves?: WeakMap<AgentMessage, () => void>;
+	#pendingImageSaves?: Map<AgentMessage, StagedImageDescriptionFiles>;
 
 	constructor(host: SessionProviderBoundaryHost) {
 		this.#host = host;
@@ -319,12 +322,13 @@ export class SessionProviderBoundary {
 		normalizedImages: ImageContent[],
 		signal?: AbortSignal,
 		deferSave = false,
+		discardSignal?: AbortSignal,
 	): Promise<CustomMessage | undefined> {
 		const model = this.#host.model();
 		if (!shouldDescribeImagesForTextModel(model, this.#host.settings)) return undefined;
 
 		let blocks: TextContent[];
-		let publish: (() => void) | undefined;
+		let staged: StagedImageDescriptionFiles | undefined;
 		try {
 			blocks = await describeAttachedImagesForTextModel(
 				normalizedImages,
@@ -333,9 +337,10 @@ export class SessionProviderBoundary {
 					modelRegistry: this.#host.modelRegistry,
 					settings: this.#host.settings,
 					localProtocolOptions: this.#host.localProtocolOptions(),
+					discardSignal,
 					deferSave: deferSave
-						? save => {
-								publish = save;
+						? files => {
+								staged = files;
 							}
 						: undefined,
 					activeModelString: formatModelString(model),
@@ -351,7 +356,10 @@ export class SessionProviderBoundary {
 			});
 			return undefined;
 		}
-		if (blocks.length === 0) return undefined;
+		if (blocks.length === 0 || discardSignal?.aborted) {
+			staged?.discard();
+			return undefined;
+		}
 		const notice: CustomMessage = {
 			role: "custom",
 			customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
@@ -360,26 +368,44 @@ export class SessionProviderBoundary {
 			attribution: "user",
 			timestamp: Date.now(),
 		};
-		if (publish) (this.#pendingImageSaves ??= new WeakMap()).set(notice, publish);
+		if (staged) (this.#pendingImageSaves ??= new Map()).set(notice, staged);
 		return notice;
 	}
 
-	publishImageDescriptionFiles(notice: AgentMessage | undefined): void {
-		if (!notice) return;
-		const publish = this.#pendingImageSaves?.get(notice);
-		if (!publish) return;
-		this.#pendingImageSaves?.delete(notice);
-		try {
-			publish();
-		} catch (error) {
-			logger.warn("failed to publish image attachment files", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
+	publishImageDescriptionFiles(notice: CustomMessage | undefined): CustomMessage | undefined {
+		if (!notice) return undefined;
+		const staged = this.#pendingImageSaves?.get(notice);
+		if (!staged) return notice;
+		this.#pendingImageSaves!.delete(notice);
+		const content = staged.publish();
+		if (content.length === 0) return undefined;
+		return content.length === notice.content.length ? notice : { ...notice, content };
 	}
 
-	discardImageDescriptionFiles(notice: AgentMessage): void {
-		this.#pendingImageSaves?.delete(notice);
+	/** Publish only at input acceptance. Return edits for the failed attachment blocks. */
+	settleImageDescriptionFiles(messages: readonly AgentMessage[]): InputMessageReplacements | undefined {
+		if (!this.#pendingImageSaves?.size) return undefined;
+		let replacements: Map<AgentMessage, readonly AgentMessage[]> | undefined;
+		for (const message of messages) {
+			if (message.role !== "custom" || !this.#pendingImageSaves.has(message)) continue;
+			const notice = this.publishImageDescriptionFiles(message);
+			if (notice !== message) (replacements ??= new Map()).set(message, notice ? [notice] : []);
+		}
+		return replacements;
+	}
+
+	discardImageDescriptionFiles(notice: AgentMessage | undefined): void {
+		if (!notice) return;
+		const staged = this.#pendingImageSaves?.get(notice);
+		if (!staged) return;
+		this.#pendingImageSaves!.delete(notice);
+		staged.discard();
+	}
+
+	discardAllImageDescriptionFiles(): void {
+		if (!this.#pendingImageSaves) return;
+		for (const staged of this.#pendingImageSaves.values()) staged.discard();
+		this.#pendingImageSaves.clear();
 	}
 
 	/** Normalizes every image embedded in an agent message. */
