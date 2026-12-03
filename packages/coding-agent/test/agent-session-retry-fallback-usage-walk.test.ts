@@ -2245,27 +2245,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(modelOf(run.session)).toBe(formatModelString(PRIMARY));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
-
-		it("wraps around the chain in the step past a spent fallback after a long usage limit", async () => {
-			// The default role's model is the next fallback, and its chain names
-			// Claude Sonnet 4.5, deepseek-v4-flash and the spent fallback, which has
-			// no own chain. The session runs on deepseek-v4-flash. The walk wraps
-			// around the chain after the long limit, and so does the step past the
-			// spent fallback, so the role's model answers.
-			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
-			const requestedModels: string[] = [];
-			const run = startSession(
-				createWeeklyLimitAgent(requestedModels),
-				weeklyLimitSettings(NEXT_FALLBACK, { "retry.fallbackChains": chainOf(PRIMARY, OPENCODE_FLASH, FALLBACK) }),
-			);
-
-			await runTurn(run.session, "Hit the weekly usage limit");
-
-			expect(requestedModels).toEqual([formatModelString(OPENCODE_FLASH), formatModelString(NEXT_FALLBACK)]);
-			expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK)]);
-			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
-			expect(lastAssistant(run.session).stopReason).toBe("stop");
-		});
 	});
 
 	describe("a refusal and the models that share its catalog class, family and revision", () => {

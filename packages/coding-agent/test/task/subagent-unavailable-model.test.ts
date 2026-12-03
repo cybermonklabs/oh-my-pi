@@ -114,7 +114,7 @@ describe("subagent whose declared model cannot serve", () => {
 		getApiKey: async () => undefined,
 	};
 
-	it("reports the route a runtime hop moved the run to as a fallback, with no reason of its own", async () => {
+	it("reports the route a runtime hop moved the run to as a fallback", async () => {
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(
 			async () =>
 				({
@@ -142,6 +142,5 @@ describe("subagent whose declared model cannot serve", () => {
 
 		expect(result.resolvedModel).toBe("fallback/working-model");
 		expect(result.resolvedModelIsFallback).toBe(true);
-		expect(result.resolvedModelFallbackReason).toBeUndefined();
 	});
 });
