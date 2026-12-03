@@ -3036,6 +3036,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#ircContinuationWillFollow(): boolean {
 		if (this.#isDisposed) return false;
 		if (this.#recordsInCustody > 0) return true;
+		// After a route stop #resumeStrandedIrcAsides does not wake, so neither stranded records nor an
+		// admitted aside promises a follow-up run: publish this end terminal instead of leaving it open.
+		if (this.#routeStopped) return false;
 		if (!this.#acpDefersAgentInitiatedTurns() && this.#irc.somePending(record => this.#strandedRecordWakes(record))) {
 			return true;
 		}
@@ -6642,8 +6645,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#restoreSkippedCalls = undefined;
 			this.#restoreSkippedResults.clear();
 			// A run the route hook ended before any request: its caller reads the stop ({@link #handleAgentEvent}
-			// took it), and a retry it continued ends with it.
-			if (event.stop) await this.#recovery.endRetryOnRouteStop(event.stop);
+			// took it), a retry it continued ends with it, and a fresh persistent session writes its file so
+			// closing before any assistant reply does not lose the prompt the run recorded.
+			if (event.stop) {
+				await this.#recovery.endRetryOnRouteStop(event.stop);
+				await this.settleInFlightMessagePersistence();
+				if (event.messages.length > 0) await this.sessionManager.ensureOnDisk();
+			}
 			const settledMessages = event.messages;
 			const activeMessages = this.agent.state.messages;
 			// TTSR retry work runs concurrently and clears the live flag before
@@ -12920,6 +12928,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		tagField?: { tag: string },
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
+		// Explicit user input lifts the route-stop latch so an idle steer or follow-up starts a run and lets
+		// the router choose again.
+		this.#routeStopped = false;
 		const userMessage: AgentMessage =
 			mode === "followUp"
 				? { role: "user", content, attribution, timestamp, ...tagField }

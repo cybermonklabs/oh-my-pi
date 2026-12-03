@@ -412,6 +412,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					reportSendError("extension_send", toError(e));
 				});
 				runner.sends.track(trackedSend);
+				// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`).
+				return sendTask.then(() => {});
 			},
 			sendUserMessage: (content, sendOptions) => {
 				const sendTask = runner.sends.dispatch(() => session.sendUserMessage(content, sendOptions));

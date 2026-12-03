@@ -342,6 +342,15 @@ immediately; `"nextTurn"` delivery does not emit that immediate display event.
 ACP clients can defer agent-initiated turns, in which case requests that would
 start one are retained as hidden next-turn messages.
 
+`pi.sendMessage` returns a promise that resolves once the message is delivered
+(queued, appended or folded, and for a turn it starts, once that turn ends).
+When a turn it starts cannot go to any model (every candidate cooling past
+`retry.maxDelayMs`, or the chosen model cannot hold the context), the promise
+rejects with a `ModelCooldownError` (`session/model-router`) whose `stop`
+carries `code`, `retryable`, `route`, `reason` and, for a cooldown, `retryAtMs`;
+the message stays in the session for the next turn. The host reports a failed
+send too, so callers that do not await it leave no unhandled rejection.
+
 `pi.sendUserMessage(content, { deliverAs })` submits text/images without slash-command
 or prompt-template expansion. Omit `deliverAs` to start a prompt when idle;
 while streaming, omission queues a steer. Explicit `"steer"` or `"followUp"`
