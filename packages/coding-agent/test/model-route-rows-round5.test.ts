@@ -41,6 +41,7 @@ import {
 	settle,
 	stopOfError,
 	storedOnBranch,
+	terminalTurn,
 	turn,
 	useRouteRows,
 } from "./helpers/model-route-rows";
@@ -295,19 +296,20 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		expectCooldownStop(lastRouteStopOf(live), SOL_ROUTE, solEnds);
 	});
 
-	it("round 5, finding 10 (assert the terminal result of the no-walk test): a context overflow ends the turn on the overflow after its request, with no cooldown and no request to the chain", async () => {
-		const { live, requests, replies } = rows.session({
+	it("round 5, finding 10 (assert the terminal result of the no-walk test): a context overflow ends the turn after one request to the session's model, the caller's result is the overflow, and nothing cools", async () => {
+		const { live, requests } = rows.session({
 			model: rows.sol,
 			chains: SOL_TO_OPUS,
 			answer: () => CONTEXT_OVERFLOW,
 		});
 
-		await turn(live, "Too long");
+		const result = await terminalTurn(live, "Too long");
 
-		expect(requests.length).toBeGreaterThan(0);
-		expect(new Set(routesOf(requests))).toEqual(new Set([SOL_ROUTE]));
-		expect(replies.at(-1)?.stopReason).toBe("error");
-		expect(replies.at(-1)?.errorMessage).toContain("prompt is too long");
+		expect(routesOf(requests)).toEqual([SOL_ROUTE]);
+		expect(result.prompt.status).toBe("error");
+		expect(result.prompt.error?.message).toContain("prompt is too long");
+		expect(result.reply?.stopReason).toBe("error");
+		expect(result.reply?.errorMessage).toContain("prompt is too long");
 		expect(rows.registry.isSelectorSuppressed(SOL_ROUTE)).toBe(false);
 		expect(rows.registry.isSelectorSuppressed(OPUS_ROUTE)).toBe(false);
 	});
@@ -633,15 +635,16 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 			const cooldownEnd = Date.now() + HOUR_MS;
 			rows.registry.suppressSelector(SOL_ROUTE, cooldownEnd);
 			rows.registry.suppressSelector(OPUS_ROUTE, cooldownEnd);
-			const { live } = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer: () => OK });
+			const { live, requests } = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer: () => OK });
 
 			const result = await rpcPrompt(live, "Every route cools");
 
+			expect(routesOf(requests)).toEqual([]);
 			expect(result.status).toBe("error");
 			expect(result.error?.retryable).toBe(true);
 			expect(result.error?.code).toBe("model_cooldown");
-			expect(JSON.stringify(result.error)).toContain(SOL_ROUTE);
-			expect(JSON.stringify(result.error)).toContain(String(cooldownEnd));
+			expect(result.error?.route).toBe(SOL_ROUTE);
+			expect(result.error?.retryAtMs).toBe(cooldownEnd);
 		});
 	});
 });
