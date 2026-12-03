@@ -5025,7 +5025,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!requested) return undefined;
 		const patterns = [formatModelStringWithRouting(requested)];
 		const candidates = this.#recovery.modelCandidates;
-		if (candidates && areCandidatesOf(candidates, requested)) patterns.push(...candidates.chain, ...candidates.tail);
+		if (candidates && areCandidatesOf(candidates, requested, this.#modelRegistry)) {
+			patterns.push(...candidates.chain, ...candidates.tail);
+		}
 		return patterns;
 	}
 
