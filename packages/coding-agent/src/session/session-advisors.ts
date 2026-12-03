@@ -2007,23 +2007,6 @@ export class SessionAdvisors {
 		});
 	}
 
-	/** Switch one advisor model while preserving its context and effort invariants. */
-	#setAdvisorModel(
-		advisor: ActiveAdvisor,
-		model: Model,
-		requestedThinkingLevel: ThinkingLevel | undefined,
-	): ThinkingLevel {
-		const resolvedThinkingLevel = resolveThinkingLevelForModel(model, requestedThinkingLevel);
-		const nextThinkingLevel = resolvedThinkingLevel ?? ThinkingLevel.Inherit;
-		advisor.agent.setModel(model);
-		advisor.agent.setThinkingLevel(toReasoningEffort(nextThinkingLevel));
-		advisor.agent.setDisableReasoning(shouldDisableReasoning(nextThinkingLevel));
-		advisor.agent.appendOnlyContext?.invalidateForModelChange();
-		advisor.model = model;
-		advisor.thinkingLevel = nextThinkingLevel;
-		return nextThinkingLevel;
-	}
-
 	/**
 	 * The level an `auto` advisor runs at: the effort the primary agent is
 	 * running at — the classifier's pick under `auto`, the pinned level
@@ -2041,8 +2024,8 @@ export class SessionAdvisors {
 	 * Re-point every `auto` advisor at {@link #autoAdvisorThinkingLevel} — the
 	 * primary turn's level, or the build-time default while the primary is off.
 	 *
-	 * Deliberately not {@link #setAdvisorModel}: the model is unchanged, and that
-	 * path invalidates the append-only context, which would throw away the
+	 * Deliberately not a route install ({@link #installAdvisorRoute}): the model is unchanged, and a
+	 * route install invalidates the append-only context, which would throw away the
 	 * advisor's cached prefix on every turn. Only the effort moves here.
 	 */
 	#retuneAutoThinkingAdvisors(): void {
@@ -2143,9 +2126,10 @@ export class SessionAdvisors {
 	 * from the session's router over {@link #advisorRouteCandidates}, its key read for the advisor's provider
 	 * session. The batch runs at the effort of the candidate's spelling, else the requested effort, on the
 	 * requested route too, so an advisor back on its primary runs at its configured effort again. A
-	 * cooldown past `retry.maxDelayMs` ends the run with the router's stop, and the runtime fails the batch
-	 * with its reason ({@link AdvisorRuntime}): nothing goes to a cooling route. With no route that can serve
-	 * and none cooling (no key), the requested route serves, and its own key resolution fails the batch.
+	 * cooldown past `retry.maxDelayMs` ends the run with the router's stop, and the runtime ends the batch
+	 * with it ({@link AdvisorRuntime}): nothing goes to a cooling route, no retry resends the batch and no
+	 * failure is recorded. With no route that can serve and none cooling (no key), the requested route
+	 * serves, and its own key resolution fails the batch.
 	 */
 	async #chooseAdvisorRoute(advisor: ActiveAdvisor, request: AgentRouteRequest): Promise<AgentRouteChoice> {
 		const router = this.#host.modelRouter();
@@ -2219,7 +2203,9 @@ export class SessionAdvisors {
 
 	/**
 	 * Apply the advisor's configured provider-failure fallback chain after
-	 * same-provider credential rotation has no usable sibling.
+	 * same-provider credential rotation has no usable sibling. `error` is a provider's failure of a request
+	 * the batch's run sent, on the route its hook installed for the run (the agent's model): a batch the hook
+	 * stopped before any request never comes here ({@link AdvisorRuntime} ends it with its stop).
 	 */
 	async #recoverAdvisorTurn(
 		advisor: ActiveAdvisor,
@@ -2452,42 +2438,31 @@ export class SessionAdvisors {
 		return true;
 	}
 
+	/**
+	 * Promotes the advisor's model to its larger-context target, and returns that target. A promotion is a
+	 * choice of the advisor's model, as prewalk's is of the session's: it writes the requested model only,
+	 * keeping the requested effort (a configured `model:...:high` keeps its suffix), and the next batch's
+	 * route hook chooses the route that serves it ({@link #chooseAdvisorRoute}): the target, or a route of its
+	 * chain while the target cools.
+	 */
 	async #promoteAdvisorContextModel(
 		advisor: ActiveAdvisor,
 		currentModel: Model,
 		signal: AbortSignal,
-	): Promise<boolean> {
-		if (!cfgContextPromotionEnabled.get(this.#host.settings)) return false;
+	): Promise<Model | undefined> {
+		if (!cfgContextPromotionEnabled.get(this.#host.settings)) return undefined;
 		const contextWindow = currentModel.contextWindow ?? 0;
-		if (contextWindow <= 0) return false;
+		if (contextWindow <= 0) return undefined;
 		const targetModel = await this.#host.resolveContextPromotionTarget(currentModel, contextWindow, signal);
-		if (!targetModel || !this.#canReplayAdvisorHistory(advisor, targetModel)) return false;
+		if (!targetModel || !this.#canReplayAdvisorHistory(advisor, targetModel)) return undefined;
 		signal.throwIfAborted();
-
-		// Preserve this advisor's own thinking level (a configured `model:...:high`
-		// keeps its suffix across a promotion); only the model changes. A promotion is a
-		// choice of the advisor's model, as prewalk's is of the session's: it writes the
-		// requested model, so the next batch's route hook starts from it.
-		const advisorThinkingLevel = advisor.thinkingLevel;
-		try {
-			this.#setAdvisorModel(advisor, targetModel, advisorThinkingLevel);
-			advisor.requested = { ...advisor.requested, model: targetModel };
-			advisor.routedFallback = undefined;
-			logger.debug("Advisor context promotion switched model on overflow", {
-				advisor: advisor.name,
-				from: `${currentModel.provider}/${currentModel.id}`,
-				to: `${targetModel.provider}/${targetModel.id}`,
-			});
-			return true;
-		} catch (error) {
-			logger.warn("Advisor context promotion failed", {
-				advisor: advisor.name,
-				from: `${currentModel.provider}/${currentModel.id}`,
-				to: `${targetModel.provider}/${targetModel.id}`,
-				error: String(error),
-			});
-			return false;
-		}
+		advisor.requested = { ...advisor.requested, model: targetModel };
+		logger.debug("Advisor context promotion requested a larger model on overflow", {
+			advisor: advisor.name,
+			from: `${currentModel.provider}/${currentModel.id}`,
+			to: `${targetModel.provider}/${targetModel.id}`,
+		});
+		return targetModel;
 	}
 
 	async #maintainAdvisorContext(
@@ -2564,20 +2539,20 @@ export class SessionAdvisors {
 		}
 
 		// 1. Try promotion first
-		if (await this.#promoteAdvisorContextModel(advisor, advisorModel, signal)) {
+		const promoted = await this.#promoteAdvisorContextModel(advisor, advisorModel, signal);
+		if (promoted) {
 			// Promotion succeeded, check if new model has enough space under its own compaction point
-			const newModel = agent.state.model;
 			compactionSettings = resolveMethodSettings(
-				resolveModelCompactionSettings(this.#host.settings, newModel),
+				resolveModelCompactionSettings(this.#host.settings, promoted),
 				compactionMethod,
 			);
-			const newWindow = newModel.contextWindow ?? 0;
+			const newWindow = promoted.contextWindow ?? 0;
 			if (newWindow > 0) {
-				const stillNeedsCompaction = shouldCompact(contextTokensFor(newModel), newWindow, compactionSettings);
+				const stillNeedsCompaction = shouldCompact(contextTokensFor(promoted), newWindow, compactionSettings);
 				if (!stillNeedsCompaction) return false;
 			}
+			advisorModel = promoted;
 		}
-		advisorModel = agent.state.model;
 		const previousSummary = messages.findLast(
 			(message): message is AdvisorCompactionSummaryMessage => message.role === "compactionSummary",
 		);

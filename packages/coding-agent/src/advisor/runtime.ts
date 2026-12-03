@@ -11,6 +11,7 @@ import {
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
+import { ModelCooldownError } from "../session/model-router";
 import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "../session/refusal-retries";
 import {
 	formatExecutionSourcePreview,
@@ -48,8 +49,9 @@ export interface AdvisorRuntimeHost {
 	obfuscator?: SecretObfuscator;
 	/**
 	 * Pre-prompt context maintenance for the advisor's own append-only context.
-	 * Promotes the advisor model to a larger sibling when its context nears the
-	 * window (mirroring the primary's promote-first policy) and resolves `true`
+	 * Promotes the advisor's requested model to a larger sibling when its context nears the
+	 * window (mirroring the primary's promote-first policy; the batch's route hook then
+	 * chooses the route that serves it) and resolves `true`
 	 * when the advisor must clear its own context before sending the current
 	 * incremental update. The cursor stays at the current primary position: this
 	 * recovery path must never replay the full primary transcript.
@@ -67,8 +69,10 @@ export interface AdvisorRuntimeHost {
 	 */
 	beginAdvisorUpdate?(inProgress: boolean): void;
 	/**
-	 * Called with the error of every failed advisor turn, before the retry sleep
-	 * or the dropped-after-3 path. Lets the host apply credential-level remedies
+	 * Called with the error of every advisor turn a provider failed, before the retry sleep
+	 * or the dropped-after-3 path; never for a batch the route hook stopped before any request
+	 * (that batch ends with its stop: no provider answered, so nothing is retried or recorded).
+	 * Lets the host apply credential-level remedies
 	 * and configured model fallback that the advisor loop cannot perform itself.
 	 * Return `true` after a wait the provider timed (the same clean batch is retried
 	 * with a fresh failure budget), or `"switched"` after the record site routed
@@ -1398,10 +1402,10 @@ export class AdvisorRuntime {
 					const promptError = this.agent.state.error;
 					if (promptError) throw new Error(promptError);
 					// The advisor's route hook let no request go out: every route of its chain is cooling past
-					// `retry.maxDelayMs` (or none can serve). The batch fails with that reason, as any failed
-					// turn does, and sends nothing to a cooling route.
+					// `retry.maxDelayMs` (or none can hold the history). That is no provider's answer: the batch ends
+					// with the router's stop below, sends nothing to a cooling route and records nothing.
 					const routeStop = this.agent.lastRunStop;
-					if (routeStop) throw new Error(routeStop.reason);
+					if (routeStop) throw new ModelCooldownError(routeStop);
 					// A content-less stop is a deliberate silent review — the documented
 					// verifier behavior ("prefer silence when the agent is on track") — and
 					// completes the turn. Sessions can legitimately have nothing to advise
@@ -1443,6 +1447,19 @@ export class AdvisorRuntime {
 					// the fallback switch below.
 					this.#failing = true;
 					this.#releaseFailureWaiters();
+					if (err instanceof ModelCooldownError) {
+						// A batch its route hook stopped: no retry resends it once a cooldown ends, and the host's
+						// recovery, which reads a provider's failure, is not asked. The stop shows in the advisor's
+						// status and notice; the next batch's run chooses its route again.
+						this.#rollbackFailedTurn(messageSnapshot);
+						this.#consecutiveFailures = 0;
+						this.#notifyFailureOnce(err);
+						this.#notifyTurnAbandoned();
+						this.#clearSeenContext();
+						this.#backlog = Math.max(0, this.#backlog - finalTurns);
+						this.#notifyWaiters();
+						continue;
+					}
 					const failedMessages = this.agent.state.messages.slice(messageSnapshot);
 					const terminalFailure = this.#terminalAssistantFailure(messageSnapshot);
 					const rawErrorId = AIError.classify(err);
