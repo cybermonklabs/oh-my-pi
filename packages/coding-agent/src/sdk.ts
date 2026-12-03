@@ -256,7 +256,6 @@ import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
 	installRetryFallbackRole,
-	MODEL_CANDIDATES_ENTRY_TYPE,
 	type ModelCandidates,
 	type RetryFallbackResolutionContext,
 	readModelCandidatesEntry,
@@ -272,7 +271,7 @@ import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
 import { type CalledToolShaper, shapeCalledTool } from "./spotlight";
 import { SPOTLIGHT_INTENT_DESCRIPTION, SPOTLIGHT_INTENT_GUIDANCE, startSpotlightExperiment } from "./spotlight/session";
-import type { LivePromptBuild } from "./session/session-entries";
+import { type LivePromptBuild, MODEL_CANDIDATES_ENTRY_TYPE } from "./session/session-entries";
 import {
 	collectMountedMCPToolRoutes,
 	projectMountedMCPXdevGuidance,
@@ -2440,11 +2439,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let modelPatternRetryFallbackRole: string | undefined;
 	// The candidates a list gave the requested model, kept in the transcript so a resume without the list has them, and
 	// a revive that passes the requested model it stored too (an explicit model other than that one drops them). They
-	// are this session's own (`modelCandidates`), never a key of `settings`, which other sessions may share.
+	// are this session's own (`modelCandidates`), never a key of `settings`, which other sessions may share. They are
+	// read from the branch the session restores, not from a sibling branch of its file.
 	let listCandidates: ModelCandidates | undefined;
 	if (hasExistingSession && deferredModelPatterns.length === 0) {
-		const recorded = readModelCandidatesEntry(sessionManager.getEntries());
-		if (recorded && (!options.model || areCandidatesOf(recorded, options.model))) listCandidates = recorded;
+		const recorded = readModelCandidatesEntry(existingBranch);
+		if (recorded && (!options.model || areCandidatesOf(recorded, options.model, modelRegistry))) {
+			listCandidates = recorded;
+		}
 	}
 	if (listCandidates) modelPatternRetryFallbackRole = listCandidates.role;
 	const restoredCandidates = listCandidates;
@@ -2454,14 +2456,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const restoreSessionSelector = (selector: string): RestoredSessionModel | undefined => {
 		const restored = resolveSessionModelSelector(modelRegistry, selector);
 		if (restored || !restoredCandidates) return restored;
-		const listedModel = resolveSessionModelSelector(modelRegistry, restoredCandidates.primary, {
-			requireAuth: false,
-		})?.model;
-		if (!listedModel) return undefined;
 		const unkeyed = resolveSessionModelSelector(modelRegistry, selector, { requireAuth: false });
-		return unkeyed && formatModelStringWithRouting(unkeyed.model) === formatModelStringWithRouting(listedModel)
-			? unkeyed
-			: undefined;
+		return unkeyed && areCandidatesOf(restoredCandidates, unkeyed.model, modelRegistry) ? unkeyed : undefined;
 	};
 	// Identify session model strings to restore in fallback order. We do an
 	// initial pass here so model-dependent setup (thinking-level resolution,
@@ -3814,6 +3810,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const enabledModelsScope = cfgEnabledModels.get(settings) ?? [];
 				const disabledProviders = cfgDisabledProviders.get(settings);
 				let served: (ParsedModelResult & { model: Model }) | undefined;
+				// Every entry within that scope, keyed or not, in chain order: the role model's candidates.
+				const scopedChain: string[] = [];
 				for (const candidate of findRetryFallbackCandidates(
 					fallbackContext,
 					chainKey,
@@ -3822,28 +3820,35 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					{ allowMissingPrimary: true },
 				)) {
 					let resolved = parseModelPattern(candidate.raw, fallbackCandidates, modelMatchPreferences);
-					if (
-						!resolved.model &&
-						enabledModelsScope.length === 0 &&
-						!disabledProviders?.includes(candidate.provider)
-					) {
+					const pooled = resolved.model !== undefined;
+					if (!pooled && !disabledProviders?.includes(candidate.provider)) {
 						resolved = parseModelPattern(
 							candidate.raw,
 							modelRegistry.getProviderModels(candidate.provider),
 							modelMatchPreferences,
 						);
 					}
-					if (resolved.model && hasModelAuth(resolved.model)) {
+					if (!resolved.model) continue;
+					const inScope =
+						pooled ||
+						filterAvailableModelsByEnabledPatterns([resolved.model], enabledModelsScope, settings).length > 0;
+					if (!inScope) continue;
+					scopedChain.push(
+						formatModelSelectorValue(formatModelStringWithRouting(resolved.model), resolved.thinkingLevel),
+					);
+					// Within a scope, only an entry of the pool serves at startup.
+					if (!served && (pooled || enabledModelsScope.length === 0) && hasModelAuth(resolved.model)) {
 						served = { ...resolved, model: resolved.model };
-						break;
 					}
 				}
 				if (!served) return false;
 				// A chain entry with a key can serve the role's model, so that model, keyed or not, is the requested
-				// model wherever the catalog holds it in scope: the chain is its candidates
-				// (`TurnRecovery.routeCandidates`), and the first run's route hook serves on the entry while the model
-				// has no key, and on the model once it has one. Only a role model the catalog lacks requests nothing,
-				// and then the entry is the session's model.
+				// model wherever the catalog holds it in scope. The chain's entries within the scope are its candidates
+				// (`TurnRecovery.routeCandidates`): the first run's route hook serves on one while the model has no key,
+				// and on the model once it has one. They are the session's own, under the chain's key, and recorded
+				// with the model (`MODEL_CANDIDATES_ENTRY_TYPE`): its runs stay in the scope startup applied, and a
+				// resume restores the model without a key. Only a role model the catalog lacks requests nothing, and
+				// then the entry is the session's model.
 				const requested =
 					originalModel &&
 					!disabledProviders?.includes(originalModel.provider) &&
@@ -3856,6 +3861,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const selected = requested?.model ?? served.model;
 				if (requested?.model) {
 					defaultRoleSpec = requested;
+					listCandidates = {
+						role: chainKey,
+						primary: formatModelSelectorValue(
+							formatModelStringWithRouting(requested.model),
+							requested.thinkingLevel,
+						),
+						chain: scopedChain,
+						tail: [],
+					};
 				} else if (served.explicitThinkingLevel) {
 					restoredSessionThinkingLevel = served.thinkingLevel;
 				} else if (retryFallback.originalThinkingLevel !== undefined) {

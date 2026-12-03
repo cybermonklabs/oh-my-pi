@@ -4,8 +4,8 @@ import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
 import {
 	formatModelSelectorValue,
+	MAX_THINKING_SUFFIX_OPTIONS,
 	parseModelString,
-	splitThinkingSuffix,
 } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -18,7 +18,7 @@ import {
 } from "@oh-my-pi/pi-tui/thinking";
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
-import type { SessionEntry } from "./session-entries";
+import { MODEL_CANDIDATES_ENTRY_TYPE, type SessionEntry } from "./session-entries";
 import { cfgRetryFallbackChains, type RetrySettings } from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
@@ -271,16 +271,15 @@ export function installRetryFallbackRole(
 	cfgRetryFallbackChains.override(settings, fallbackChains);
 }
 
-/** Transcript entry with the candidates a list gave the session's requested model ({@link ModelCandidates}). */
-export const MODEL_CANDIDATES_ENTRY_TYPE = "model-candidates";
-
 /**
  * The candidates a list gave a session's requested model, which belong to that session alone: the role its model
- * change records (`session:list`, a spawn's `subagent:<id>`), the requested model (`primary`), the list's later
- * models (`chain`, the role's chain) and the candidates after the requested model's own chain (`tail`: a spawn's
- * default chain, the parent's model). The session keeps them (`TurnRecovery.modelCandidates`), never a `Settings`
- * another session may share, and a {@link MODEL_CANDIDATES_ENTRY_TYPE} entry keeps them for a resume, a session
- * switch and a revive.
+ * change records (`session:list`, a spawn's `subagent:<id>`), or the chain key a default role's model without a
+ * key was started under (`default`, the model's own key), whose configured chain they replace in the session; the
+ * requested model (`primary`); the list's later models (`chain`: the role's chain, or the entries of the default
+ * role's chain within the `enabledModels` scope); and the candidates after the requested model's own chain
+ * (`tail`: a spawn's default chain, the parent's model). The session keeps them (`TurnRecovery.modelCandidates`),
+ * never a `Settings` another session may share, and a {@link MODEL_CANDIDATES_ENTRY_TYPE} entry keeps them for a
+ * resume, a session switch and a revive.
  */
 export interface ModelCandidates {
 	role: string;
@@ -289,12 +288,15 @@ export interface ModelCandidates {
 	tail: string[];
 }
 
-/** The latest list candidates `entries` record, if any. */
-export function readModelCandidatesEntry(entries: readonly SessionEntry[]): ModelCandidates | undefined {
+/**
+ * The latest list candidates `branch` records, if any. Pass the branch the session restores (`getBranch`), never
+ * every entry of its file: a sibling branch's list belongs to another conversation.
+ */
+export function readModelCandidatesEntry(branch: readonly SessionEntry[]): ModelCandidates | undefined {
 	const selectors = (value: unknown): value is string[] =>
 		Array.isArray(value) && value.every(selector => typeof selector === "string");
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
 		if (entry.type !== "custom" || entry.customType !== MODEL_CANDIDATES_ENTRY_TYPE) continue;
 		const data = entry.data as Partial<ModelCandidates> | undefined;
 		if (typeof data?.role === "string" && typeof data.primary === "string" && selectors(data.chain)) {
@@ -311,11 +313,23 @@ export function readModelCandidatesEntry(entries: readonly SessionEntry[]): Mode
 }
 
 /**
- * Whether `candidates` are `model`'s: their requested model is `model`'s route (its effort suffix aside). A caller
- * that names the transcript's requested model (a revive, an explicit model equal to it) keeps its candidates.
+ * Whether `candidates` are `model`'s: their requested model is `model`'s route, spelled as it is or with an effort
+ * suffix, `:max` and `:auto` included. A suffix-shaped tail of a model id the catalog holds is that model's id,
+ * not an effort. A caller that names the transcript's requested model (a revive, an explicit model equal to it)
+ * keeps its candidates.
  */
-export function areCandidatesOf(candidates: ModelCandidates, model: Model): boolean {
-	return splitThinkingSuffix(candidates.primary).base === formatModelStringWithRouting(model);
+export function areCandidatesOf(
+	candidates: ModelCandidates,
+	model: Model,
+	modelLookup: Pick<ModelRegistry, "find">,
+): boolean {
+	const route = formatModelStringWithRouting(model);
+	if (candidates.primary === route) return true;
+	const parsed = parseModelString(candidates.primary, {
+		...MAX_THINKING_SUFFIX_OPTIONS,
+		isLiteralModelId: (provider, id) => modelLookup.find(provider, id) !== undefined,
+	});
+	return parsed !== undefined && `${parsed.provider}/${parsed.id}` === route;
 }
 
 /**

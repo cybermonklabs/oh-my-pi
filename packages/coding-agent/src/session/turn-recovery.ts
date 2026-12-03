@@ -2647,8 +2647,10 @@ export class TurnRecovery {
 				}
 			}
 		}
-		// After the requested model's chains: the list's tail (a spawn's default chain, the parent's model).
-		for (const selector of this.#modelCandidates?.tail ?? []) {
+		// After the requested model's chains: the list's tail (a spawn's default chain, the parent's model). A session
+		// held to its own chain walks that chain and no other, so it takes no tail.
+		const tail = this.#exclusiveRetryFallbackRole === undefined ? this.#modelCandidates?.tail : undefined;
+		for (const selector of tail ?? []) {
 			const model =
 				resolveModelOverride([selector], registry, this.#host.settings).model ??
 				resolveSpawnModelIdentity(selector, registry);
