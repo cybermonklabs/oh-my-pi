@@ -1603,11 +1603,6 @@ class RpcClientTests(unittest.TestCase):
                     with self.make_client(server) as client:
                         target = Path("/tmp/unavailable-session")
                         before = client.get_state()
-                        change = (
-                            client.open_session
-                            if command == "open_session"
-                            else client.switch_session
-                        )
                         with self.assertRaises(RpcCommandError) as ctx:
                             if command == "open_session":
                                 client.open_session(session_dir=target)
@@ -1621,8 +1616,12 @@ class RpcClientTests(unittest.TestCase):
                         self.assertEqual(ctx.exception.code, code)
                         self.assertEqual(client.get_state(), before)
 
-                        result = change(
-                            target, provider="local", model_id="renamed-model"
+                        result = (
+                            client.open_session(session_dir=target, provider="local", model_id="renamed-model")
+                            if command == "open_session"
+                            else client.switch_session(
+                                session_path=target, provider="local", model_id="renamed-model"
+                            )
                         )
                         self.assertFalse(result.cancelled)
                         state = client.get_state()
