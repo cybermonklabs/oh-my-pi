@@ -465,10 +465,11 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		let failGemini = false;
 		const { live, requests } = rows.session({
 			model: rows.model("openai", "gpt-4o-mini"),
-			// The advisor's chain names B at low effort and A bare: at 756d44ac the walk after B's failure takes the
-			// bare A at the effort it had (session-advisors.ts:2322-2329), and the restore before the next batch
-			// passes A over as the current route (2283-2287), so A stays at low effort.
-			chains: { advisor: [`${GEMINI_ROUTE}:low`, SONNET_ROUTE] },
+			// The advisor's chain names B at low effort, and B's own chain names A bare: at 756d44ac the walk after B's
+			// failure reads both chains (the pinned role's, then B's own) and takes the bare A at the effort B had
+			// (session-advisors.ts:2322-2329); the restore before the next batch passes A over as the current route
+			// (2283-2287), so A stays at low effort.
+			chains: { advisor: [`${GEMINI_ROUTE}:low`], [GEMINI_ROUTE]: [SONNET_ROUTE] },
 			roles: { advisor: `${SONNET_ROUTE}:high` },
 			settings: { "advisor.syncBacklog": "1" },
 			answer: () => OK,
