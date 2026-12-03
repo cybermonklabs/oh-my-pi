@@ -136,3 +136,8 @@ cybermonklabs/legion:
 - 22:20Z: triage done. legion/LINUX-2309-v7-rows = 31bb6260be; control legion/LINUX-2309-v7-ctl-ba438879 = 8b05949fe4;
   r7all-head (qpfxs) 1/42, r7all-base (pkvt4) 29/14. REGRESSION 23, PRE-EXISTING 3, NEW-API 2, NOT REPRODUCED 0.
   Reply: dispatch://LINUX-2309/comment/5e5046bd-dfe1-4d37-837d-4e8256f1f988. Running Jobs: none. legion/LINUX-2309-v6 untouched (e23d9142).
+
+## Round 7 fixes (Main 22:25Z): fix 23 REGRESSIONS + NEW-API 5, 9; leave PRE-EXISTING 3, 12, 14 (and E17 :809) open
+- Verification is v14: c-member-tests adds e23d9142 as the round-7 base (six controls). Its Pass needs every row green: the
+  open PRE-EXISTING rows conflict with that; reported to Main.
+- Slices (subagents) from cdb37cc39f: legion/LINUX-2309-v7-fix-{startup,boundary,runs,side,stops,sola,solb}; brief notes/round7-fix-brief.md.
