@@ -1804,7 +1804,7 @@ describe("AgentSession retry delay cap", () => {
 		expect(last.errorMessage).toContain("429 Weekly usage limit reached");
 	});
 
-	it("switches a long OpenCode Go usage limit to an earlier cross-provider fallback that did not refuse", async () => {
+	it("walks a long OpenCode Go usage limit past the other OpenCode Go model to the chain's cross-provider fallback", async () => {
 		const alternateOpenCodeModel = getBundledModel("opencode-go", "deepseek-v4-pro");
 		const exhaustedModel = getBundledModel("opencode-go", "deepseek-v4-flash");
 		const fallbackModel = getBundledModel("openai", "gpt-5.5");
@@ -1827,7 +1827,7 @@ describe("AgentSession retry delay cap", () => {
 		const agent = new Agent({
 			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
 			initialState: {
-				model: exhaustedModel,
+				model: alternateOpenCodeModel,
 				systemPrompt: ["Test"],
 				tools: [],
 				messages: [],
@@ -1844,13 +1844,13 @@ describe("AgentSession retry delay cap", () => {
 			"retry.modelFallback": true,
 			"retry.fallbackChains": {
 				default: [
-					`${fallbackModel.provider}/${fallbackModel.id}`,
 					`${exhaustedModel.provider}/${exhaustedModel.id}`,
+					`${fallbackModel.provider}/${fallbackModel.id}`,
 				],
 			},
 		});
-		// The default chain is the other OpenCode Go model, gpt-5.5, then the
-		// exhausted model, which the session runs on.
+		// The requested model is the default role's OpenCode Go model; its chain is the other OpenCode Go model,
+		// then gpt-5.5.
 		settings.setModelRole("default", `${alternateOpenCodeModel.provider}/${alternateOpenCodeModel.id}`);
 
 		session = new AgentSession({
@@ -1868,18 +1868,16 @@ describe("AgentSession retry delay cap", () => {
 		await session.prompt("Trigger the long OpenCode Go weekly usage limit");
 		await session.waitForIdle();
 
-		// No entry follows the exhausted model, so the walk after the usage limit
-		// wraps around to the start of the chain. It passes over the other
-		// OpenCode Go model, on the exhausted provider, and switches to gpt-5.5,
-		// which did not refuse and is not in cooldown.
+		// The usage limit is the whole OpenCode Go provider's: the walk passes over the other OpenCode Go
+		// model and switches to gpt-5.5, which did not refuse and is not in cooldown.
 		expect(requestedModels).toEqual([
-			`${exhaustedModel.provider}/${exhaustedModel.id}`,
+			`${alternateOpenCodeModel.provider}/${alternateOpenCodeModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 		]);
 		expect(fallbackEvents).toEqual([
 			{
 				type: "retry_fallback_applied",
-				from: `${exhaustedModel.provider}/${exhaustedModel.id}`,
+				from: `${alternateOpenCodeModel.provider}/${alternateOpenCodeModel.id}`,
 				to: `${fallbackModel.provider}/${fallbackModel.id}`,
 				role: "default",
 				reason: expect.stringContaining("429 Weekly usage limit reached"),

@@ -6246,12 +6246,12 @@ describe("AgentSession retry fallback", () => {
 			return message?.role === "assistant" ? message.content : undefined;
 		};
 
-		// The walk belongs to that turn. A turn that ended on the walk's last refusal must not carry
-		// its record into the next prompt: there the model the session is on declines again, and the
-		// other model, which would now answer, has to be asked rather than skipped as already tried.
+		// The walk belongs to that turn. A classifier refusal judges the content, not the route's health: it cools
+		// nothing, so the next turn starts on the requested model again, which declines, and the other model, which
+		// would now answer, has to be asked rather than skipped as already tried.
 		await session.prompt("Ask again");
 		await session.waitForIdle();
-		expect(requestedModels.slice(2)).toEqual([selectorB, selectorA]);
+		expect(requestedModels.slice(2)).toEqual([selectorA, selectorB]);
 		expect(lastReply(session)).toEqual([{ type: "text", text: "answered request 4" }]);
 
 		// The same holds for a turn an extension starts, which does not go through prompt()'s
@@ -6418,8 +6418,12 @@ describe("AgentSession retry fallback", () => {
 		expect(getLastAssistantMessage(session).content).toEqual([
 			{ type: "text", text: "Answered on the next chain entry" },
 		]);
-		const modelChanges = sessionManager.getEntries().filter(entry => entry.type === "model_change");
-		expect(modelChanges.at(-1)).toMatchObject({ model: nextSelector, role: "fallback" });
+		// The transcript records only the requested model; each reply records the route that answered it.
+		const modelChanges = sessionManager
+			.getEntries()
+			.flatMap(entry => (entry.type === "model_change" ? [entry.model] : []));
+		expect(modelChanges).not.toContain(fallbackSelector);
+		expect(modelChanges).not.toContain(nextSelector);
 	});
 
 	it("starts a fresh refusal walk on the next turn after an abort cut the previous one short", async () => {
@@ -6437,7 +6441,8 @@ describe("AgentSession retry fallback", () => {
 		const requestedModels: string[] = [];
 		// What each request does, in order: the first prompt is declined on A and on A's two
 		// same-model retries, and its fallback's request is still waiting when the user aborts; the
-		// next prompt is declined on B and B's two retries, and then answered on A.
+		// next turn starts on the requested model A again (a refusal cools nothing), is declined there
+		// and on A's two retries, and is then answered on B.
 		const script = ["decline", "decline", "decline", "wait", "decline", "decline", "decline", "answer"];
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const mock = createMockModel();
@@ -6493,7 +6498,7 @@ describe("AgentSession retry fallback", () => {
 		);
 		await session.waitForIdle();
 
-		expect(requestedModels.slice(4)).toEqual([selectorB, selectorB, selectorB, selectorA]);
+		expect(requestedModels.slice(4)).toEqual([selectorA, selectorA, selectorA, selectorB]);
 		const reply = session.agent.state.messages.at(-1);
 		expect(reply?.role === "assistant" ? reply.content : undefined).toEqual([
 			{ type: "text", text: "answered after the abort" },
@@ -9069,7 +9074,7 @@ describe("AgentSession retry fallback", () => {
 		expect(warningEvents).toBe(1);
 	});
 
-	it("normalizes suppression by base selector and clears it on model refresh", async () => {
+	it("normalizes suppression by base selector, and a model refresh keeps it until its deadline", async () => {
 		const future = Date.now() + 60_000;
 		modelRegistry.suppressSelector("openai/gpt-4o:high", future);
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(true);
@@ -9085,8 +9090,9 @@ describe("AgentSession retry fallback", () => {
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o:xhigh")).toBe(true);
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o:max")).toBe(true);
 
+		// A cooldown ends at its deadline only: a catalog refresh leaves it.
 		await modelRegistry.refresh("offline");
-		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(false);
+		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(true);
 	});
 
 	it("auto-retries Gemini MALFORMED_FUNCTION_CALL after an unexecuted tool call", async () => {
@@ -9859,6 +9865,9 @@ describe("AgentSession retry fallback", () => {
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.maxRetries": 1,
+			// Every route the second turn tries fails and cools for 5 minutes: past this bound the turn ends on the
+			// cooldown stop instead of waiting for the soonest one.
+			"retry.maxDelayMs": 1_000,
 			"retry.fallbackChains": {
 				default: [
 					`${firstFallback.provider}/${firstFallback.id}`,
