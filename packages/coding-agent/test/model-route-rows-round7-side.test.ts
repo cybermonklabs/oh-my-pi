@@ -818,4 +818,25 @@ describe("c-member-tests rows: review round 7 triage (e23d9142), side requests",
 		expect(side[0]!.route).toBe(GLM_ROUTE);
 		expect(contextHasNativeToolHistory(side[0]!.context)).toBe(false);
 	});
+
+	it("DIAG round 7, finding 12 :331 without an effort ceiling: manual compaction reports the soonest cooling summary model's deadline (DeepSeek's)", async () => {
+		const { live, calls } = summarySession({}, () => OK, { roles: { slow: DEEPSEEK_ROUTE } });
+		const now = Date.now();
+		const deepseekEnds = now + HOUR_MS;
+		const miniEnds = now + 2 * HOUR_MS;
+		const laterEnds = now + 5 * HOUR_MS;
+		rows.registry.suppressSelector(DEEPSEEK_ROUTE, deepseekEnds, "usage: one hour");
+		rows.registry.suppressSelector(MINI_ROUTE, miniEnds, "usage: two hours");
+		for (const model of rows.registry.getAvailable()) {
+			const route = routeOf(model);
+			if (route !== DEEPSEEK_ROUTE && route !== MINI_ROUTE) {
+				rows.registry.suppressSelector(route, laterEnds, "usage: five hours");
+			}
+		}
+
+		const compacted = await settle(live.compact());
+
+		expect(calls).toEqual([]);
+		expectCooldownStop(stopOfError(compacted.error), DEEPSEEK_ROUTE, deepseekEnds);
+	});
 });
