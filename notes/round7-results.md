@@ -57,3 +57,11 @@
 - legion/LINUX-2309-v7-rows = 31bb6260be (e23d9142 + 7 row files); control legion/LINUX-2309-v7-ctl-ba438879 = 8b05949fe4.
 - r7all-head (qpfxs): 1 pass 42 fail (E15b passes). r7all-base (pkvt4): 29 pass 14 fail.
 - Classes by finding (28): REGRESSION 23, PRE-EXISTING 3 (3, 12, 14), NEW-API only 2 (5, 9), NOT REPRODUCED 0.
+
+## finding 12 :331 without a ceiling (Main's test, 22:45Z)
+- diag commit 0da18813 (legion/LINUX-2309-v7-diag-r12, not for merge) = rows 31bb6260 + a no-ceiling variant of :331.
+- r7diag-r12 (linux-2309-omp-test-jbhg4): the no-ceiling variant PASSES at e23d9142 (manual compaction reports DeepSeek's
+  1 h deadline, sends nothing); :331 and :362 with the low ceiling fail. => :331 fails only with a ceiling: moved outside R3.
+- 22:55Z spec v13: finding 3 also outside R3 (no OpenRouter route or `only` list in LINUX's files); fixed later with 12 and 14
+  in a separate member (LINUX-2296 R10). Outside-R3 rows: R7-boundary:160, R7-side:331, :362, R7-runs:176, :212 -> one file
+  model-route-rows-round7-outside-r3.test.ts, expected to fail. E17 :809 stays inside (fixed by side slice).

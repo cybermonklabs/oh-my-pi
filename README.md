@@ -141,3 +141,10 @@ cybermonklabs/legion:
 - Verification is v14: c-member-tests adds e23d9142 as the round-7 base (six controls). Its Pass needs every row green: the
   open PRE-EXISTING rows conflict with that; reported to Main.
 - Slices (subagents) from cdb37cc39f: legion/LINUX-2309-v7-fix-{startup,boundary,runs,side,stops,sola,solb}; brief notes/round7-fix-brief.md.
+
+### Round 7 head at 23:40Z
+- legion/LINUX-2309-v6 = e4d04bbab0d0ddfe91913eddfd168b6a70130037 (12 commits on ba438879; tree 7e798a35a6 = b36dd12e88 on
+  legion/LINUX-2309-v6-wip and legion/LINUX-2309-v7-int). Controls (Verification v14, six bases): ba43 bdfe8df252, 7f9a 7957119ca4,
+  d7d6 a55359e316, 756d 73f350763b, 9aa5 900079cf94, e23d f7434c9d1b (new branch -v6-ctl-e23d9142).
+- Outside R3 (spec v13): rows of 3, 12, 14 in model-route-rows-round7-outside-r3.test.ts; 3 and 14 it.failing; 12 passes with S5.
+- Running: r9sq-rows, r9sq-list-00..03, r9ctl-<base> x6. Then whole-suite rest (h8/rest-00..13).

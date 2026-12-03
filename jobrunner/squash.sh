@@ -66,7 +66,9 @@ resume." \
 	'packages/coding-agent/src/session/agent-session.ts' 'packages/coding-agent/src/session/agent-session-types.ts' \
 	'packages/coding-agent/src/session/agent-session-handle.ts' 'packages/coding-agent/src/sdk.ts' \
 	'packages/coding-agent/src/session/session-manager.ts' 'packages/coding-agent/src/session/session-tools.ts' 'packages/coding-agent/src/session/model-controls.ts' \
-	'packages/coding-agent/src/session/prewalk.ts' \
+	'packages/coding-agent/src/session/prewalk.ts' 'packages/coding-agent/src/session/session-entries.ts' \
+	'packages/coding-agent/src/session/session-provider-boundary.ts' 'packages/coding-agent/src/tools/index.ts' \
+	'packages/coding-agent/src/cleanse/agent.ts' 'packages/coding-agent/src/vibe/runtime.ts' \
 	'packages/coding-agent/src/config/model-resolver.ts' 'packages/coding-agent/src/task/*' \
 	'packages/coding-agent/src/thread/*' 'packages/coding-agent/src/prompts/tools/task-summary.md' \
 	'packages/tui/src/tools/task.ts'
