@@ -111,3 +111,4 @@ Standard request, model mini; R4.13 list [opus(no key, cooling 1h by another ses
 - head-18 at 6e200b45 (v6 = rows merged + v6-src2): rowsv6-head-18 72 pass 0 fail; check:types: 23 errors, all in TestsV6's existing test files (none in source, none in row files).
 - head-19 at 6b614b21 (v6 head): rowsv6-head-19 72 pass 0 fail; check:types 23 errors, all in TestsV6's existing test files.
 - head-20 at a2045e0f (v6 head): rowsv6-head-20 72 pass 0 fail; check:types the same 23 errors, all in TestsV6's existing test files.
+- Ownership change: Router2309.IntegratorV6 owns source and legion/LINUX-2309-v6; send source asks and green SHAs there (not SrcV6).

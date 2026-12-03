@@ -111,3 +111,12 @@ Work tree /legion/scratch/tmp/r2309w/v6-tests (branch v6-tests, from db78ab48). 
 - h12 at 18138fe6: a 791/10, c 3610/0/14 types clean; b not read (Job testsv6-h12-b).
 - efc058f1 ruling 44 rewrite; ff5ca003 merge v6 a2045e0f; then long-limit rows (ruling 30) + hop `from` level back.
 - STOPPED (budget). Remaining: subagent-revive-behaviour retry test (21): SrcV6 ruled by design (warm wake's model-cooldown entry is read back by the cold revive); move the clock past the deadline (vi.spyOn(Date,"now") offset during the cold wake) or assert the chain route. Over-window test (43) timed out at 5 s in h12-a: needs reading (likely the run waits on the compaction). Usage-walk 492 (fail-closed reserve, fixed by SrcV6 626cc25a?), 1066 (re-ask offered list), 1852 (Fable unpinned: prompt did not settle). aside Esc isTerminal, advisor-auto-thinking 292 (33, maybe fixed), sdk 14/18 + pooled empty-chain.
+- h12-b at 18138fe6: 1007/7 fail/7 skip (see h12-b.out)
+- 23f3b7ee revive clock +1h (21). 69b1bdcb Fable row: maxDelayMs 1 s (hang was the router's cooling wait on a frozen clock).
+- Bug 45 sent to IntegratorV6 (reserve approval not cleared when the post-failure route passes over a depleted candidate).
+- diag-ow (branch legion/LINUX-2309-v6-tests-diag-ow, 9efd5f53): over-window test events, Job testsv6-diag-ow2.
+- Jobs h13-{a,b,c} at 69b1bdcb.
+- h13-a at 69b1bdcb: 796/5 (auto-thinking 292 = bug 46 sent; aside Esc = IntegratorV6; usage-walk 493 fail-closed, 1066 = bug 45; over-window).
+- diag-ow: over-window hang = compaction summary via real streamSimple (no sideStreamFn in test). Fixed at 30d7b933 (+ fail-closed row rewrite).
+- IntegratorV6 owns source now; it will push requestRemoteCompaction opts.model: then add model to packages/agent/test compaction-pause-hold.test.ts :108 :182 :210, dispatch-site-probe.test.ts :351.
+- Job testsv6-h14-fix (3 files) at 30d7b933; h13-b, h13-c running at 69b1bdcb.
