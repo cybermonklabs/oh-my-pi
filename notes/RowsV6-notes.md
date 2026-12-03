@@ -20,3 +20,12 @@ Files (packages/coding-agent/test/):
 
 ## Status
 (started 2026-12-03)
+
+## Progress log
+- e99c8434: helper + main file (rows a-j, open items). Job rowsv6-head-1: 11 pass 6 fail; ctl ba438879 (1e6bf8ad, branch
+  legion/LINUX-2309-v6-ctl-ba438879) rowsv6-ctl-ba43-1: 0 pass 17 fail (row (i) failed on lastAssistant: no assistant msg in
+  live.messages for an overflow -> now reads message_end replies).
+- SrcV6 contract: lastRouteStop = AgentRouteStop; resume()/sendCustomMessage(triggerTurn) reject ModelCooldownError(.stop);
+  prompt resolves; model_unavailable gone (keyless none serves requested). Row (g) budget gap fixed in 19711097.
+- 3fa28fab: + round3 file; ctl 7f9a840a = c952d9ca (legion/LINUX-2309-v6-ctl-7f9a840a). Jobs rowsv6-head-2, rowsv6-ctl-7f9a-1.
+- make-ctl.sh <base> <head> builds a control (base tree + row files + helper).

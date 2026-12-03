@@ -21,3 +21,8 @@ Then integration (merge v6-tests, v6-rows; full list; --check; squash; push legi
   RowsV6 row g: #routeAfterFailure wait -> await regardless of budget (budgetLeft gone).
   Left: tui task result field resolvedModelFallbackReason (+ index.ts/result-summary readers) has no producer now.
 - Open: finding 16 (list [A,B] survives reopen without list) - promised RowsV6.
+- 84691513: TestsV6 finding 4 (#heldRoutes.add(failedRoute) in #routeAfterFailure for switch/await) + bug 10 (#routeStopped set at agent_end in #handleAgentEvent; blocks #canAutoContinueForFollowUp and #resumeStrandedIrcAsides).
+## Stopped here (budget report at 84691513). Promised, not done:
+- TestsV6 5 (pass-over cause as retry_fallback_applied reason; advisor reason), 6 (person's requested-model change ends fallback state/notice: clear #fallbackRoutedFor/#routedFallback/#servingChange in recovery when route==requested), 7 (#installRoute re-renders base system prompt for `to`), 8 (dedupe usage read: hook admits vs pre-call preflight, keep counts), 9 (`:auto` chain entry -> automaticThinkingLevel(route) for that run).
+- RowsV6 finding 16 (list [A,B] candidates survive reopen; resolveSessionModelSelector rejects keyless A -> SessionModelRestoreError).
+- Assignment items 2 (#sideStreamFn choice: design note: context is built per model, so a switch inside #sideStreamFn needs the caller to choose first or a rebuild), 3 (chain compaction), 4 (fallbackRevertPolicy never), 6 (modes/ readers), 7 (check maxDelayMs 0 / Fast-Standard / string compare: router.waitBoundMs already 0=no bound; routeCandidates pairs Fast/Standard; compare via formatModelStringWithRouting), 8 (docs/CHANGELOG), integration.
