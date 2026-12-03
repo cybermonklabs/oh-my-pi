@@ -41,6 +41,19 @@ export interface PreparedInputThinking {
 	promptCacheKey: string | undefined;
 }
 
+/** Effects that require a provider start, not just a recorded input. */
+export interface PreparedInputDelivery {
+	/** History as it reads after an input-owned live model switch. */
+	history?: readonly AgentMessage[];
+	modelState?: {
+		appendOnlyContext: AppendOnlyContextManager | undefined;
+		thinking: PreparedInputThinking;
+	};
+	messages?: readonly AgentMessage[];
+	removeHistory?: (message: AgentMessage) => boolean;
+	commit(): void;
+}
+
 /** A policy and its companions rendered for one request, not yet published to the agent or transcript. */
 export interface PreparedInputContext {
 	systemPrompt: string[];
@@ -48,6 +61,7 @@ export interface PreparedInputContext {
 	/** Later inputs in this request prepare against this base instead of performing their own first recall. */
 	claimsRecall: boolean;
 	messages: readonly AgentMessage[];
+	delivery?: PreparedInputDelivery;
 	isCurrent(recordAborted?: boolean): boolean;
 	commit(publishSystemPrompt: boolean): boolean;
 }
@@ -61,6 +75,7 @@ export interface AgentInputPreparation {
 	prepare(
 		recallBase: string[] | undefined,
 		signal?: AbortSignal,
+		forProvider?: boolean,
 	): PreparedInputContext | undefined | Promise<PreparedInputContext | undefined>;
 }
 

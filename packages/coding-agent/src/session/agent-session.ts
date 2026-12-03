@@ -300,7 +300,7 @@ import {
 } from "../tools/resolve";
 import { PROPOSE_DEVICE_NAME } from "@oh-my-pi/pi-tui/tools/resolve";
 import { supportsExternalThinking } from "../tools/think";
-import { USER_TODO_EDIT_CUSTOM_TYPE } from "./session-entries";
+import { PREWALK_MODEL_CHANGE_ROLE, USER_TODO_EDIT_CUSTOM_TYPE } from "./session-entries";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { isTaskToolDetails, settledTaskDetails } from "@oh-my-pi/pi-tui/tools/task";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
@@ -506,6 +506,7 @@ import {
 	takesPerMessageEffort,
 } from "./model-controls";
 import {
+	type AutoPrewalkStart,
 	isPrewalkPlanNudge,
 	PrewalkCoordinator,
 	type PrewalkCoordinatorHost,
@@ -1231,6 +1232,12 @@ type RecordCustody = {
 	handOff: () => void;
 };
 
+interface TaggedPrewalkSwitch {
+	previousModel: Model;
+	ready: Promise<void>;
+	withdraw(): Promise<void> | undefined;
+}
+
 type TaggedInputEffects = {
 	/** undefined leaves the previous budget alone; null opens an uncapped window. */
 	budget?: TurnBudget | null;
@@ -1462,6 +1469,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #tools: SessionTools;
 	readonly #appendOnlyResponses: AppendOnlyResponses;
 	readonly #prewalk: PrewalkCoordinator;
+	readonly #queuedPrewalkSwitches = new WeakMap<AgentMessage, TaggedPrewalkSwitch>();
+	readonly #prewalkRollbacks = new Set<Promise<void>>();
+	#modelSelectionRevision = 0;
 
 	readonly #providerBoundary: SessionProviderBoundary;
 	#promptTemplates: PromptTemplate[];
@@ -3314,7 +3324,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			restoreThinkingLevel: level => this.#models.restoreThinkingLevel(level),
 			resolveDefaultPrewalk: () => this.#resolveDefaultPrewalk(),
-			resolveAutoPrewalkTarget: () => this.#resolveAutoPrewalkTarget(),
+			resolveAutoPrewalkTarget: warn => this.#resolveAutoPrewalkTarget(warn),
 			classifyAutoPrewalk: (request, signal) =>
 				classifyAutoPrewalk(
 					{ request, history: this.agent.state.messages },
@@ -3389,10 +3399,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
 			syncAfterModelChange: previousEditMode => this.#tools.syncAfterModelChange(previousEditMode),
 			trackModelSwitch: modelSwitch => this.#tools.trackModelSwitch(modelSwitch),
-			setModelWithProviderSessionReset: async (model, selection = "explicit") => {
-				await this.#setModelWithProviderSessionReset(model);
-				// Only a completed explicit selection, including same-model reselection, takes ownership.
+			setModelWithProviderSessionReset: async (model, selection = "explicit", onModelSelected) => {
 				if (selection === "explicit") this.#prewalk.releaseHandoff();
+				await this.#setModelWithProviderSessionReset(model, onModelSelected);
 			},
 			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
@@ -4291,7 +4300,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			),
 		);
 		// A request waits for a model switch in progress, so the first request on the new model carries its prompt.
-		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#tools.settleModelSwitch()));
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook(() =>
+				this.#prewalkRollbacks.size > 0
+					? Promise.all(this.#prewalkRollbacks).then(() => this.#tools.settleModelSwitch())
+					: this.#tools.settleModelSwitch(),
+			),
+		);
 		// A held settings rebuild, and a kept restored transcript prompt, give way to this process's live build at the
 		// first request after the prompt cache entry lapses or can no longer be read, or five minutes after the change
 		// they withhold, whichever comes first ({@link #releaseWithheldPromptChangesIfDue}); so does a stored prompt a
@@ -4534,11 +4549,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return undefined;
 	}
 
-	#resolveAutoPrewalkTarget(): Prewalk | undefined {
+	#resolveAutoPrewalkTarget(
+		warn = (message: string) => this.emitNotice("warning", message, "prewalk"),
+	): Prewalk | undefined {
 		const selector = cfgPrewalkAutoTarget.get(this.settings);
 		const resolved = this.#resolvePrewalkTarget(selector);
 		if (typeof resolved !== "string") return resolved;
-		this.emitNotice("warning", `Auto-prewalk not armed: target "${selector}": ${resolved}.`, "prewalk");
+		warn(`Auto-prewalk not armed: target "${selector}": ${resolved}.`);
 		return undefined;
 	}
 
@@ -11860,8 +11877,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * A queued follow-up starts a new task: leave the previous task's auto handoff, judge this one alongside its
-	 * preparation, and arm in the synchronous commit so the plan nudge is delivered with the task it belongs to.
+	 * A queued follow-up starts a new task. A tagged batch can still lose after dequeue;
+	 * only its provider request may retire the old task and arm the new one.
 	 */
 	async #prepareQueuedAutoPrewalkTask(
 		message: AgentMessage,
@@ -11871,9 +11888,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		staging: { owners: readonly AgentMessage[] } | undefined,
 	): Promise<QueuedMessagePreparation> {
 		const generation = this.#promptGeneration;
-		await this.#prewalk.beginAutoTask();
+		const start = staging && this.#prewalk.captureAutoTask();
+		const switching = start && this.#startTaggedPrewalkSwitch(start, signal);
+		if (switching && staging) {
+			for (const owner of staging.owners) this.#queuedPrewalkSwitches.set(owner, switching);
+			await switching.ready;
+		} else if (!start) await this.#prewalk.beginAutoTask();
 		signal.throwIfAborted();
-		const autoPrewalk = this.#prewalk.classifyAuto(prompt, signal);
+		const autoPrewalk = this.#prewalk.classifyAuto(prompt, signal, start);
 		const preparation = await this.#prepareAgentStart(
 			message,
 			prompt,
@@ -11885,6 +11907,55 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			staging,
 		);
 		const decision = await autoPrewalk;
+		const inputContext = preparation.inputContext;
+		if (start && inputContext && (decision || start.retiresPrevious)) {
+			return {
+				...preparation,
+				inputContext: {
+					...inputContext,
+					prepare: (recallBase, runSignal, forProvider) => {
+						const prepared = inputContext.prepare(recallBase, runSignal);
+						if (!forProvider) return prepared;
+						const attachDecision = (preview: PreparedInputContext | undefined) => {
+							if (!preview || runSignal?.aborted || !inputContext.isOwned()) return undefined;
+							const ownsPrevious = start.ownsPrewalk();
+							const selection = this.#prewalk.captureAutoTask();
+							const arm = this.#prewalk.prepareAuto(decision, ownsPrevious ? start : undefined);
+							const candidate: PreparedInputContext = {
+								...preview,
+								isCurrent: recordAborted => selection.isCurrent() && preview.isCurrent(recordAborted),
+								delivery: {
+									history:
+										switching &&
+										this.#providerBoundary.readsOtherCompaction(switching.previousModel, this.model)
+											? this.messages.slice()
+											: undefined,
+									modelState: switching && {
+										appendOnlyContext: this.agent.appendOnlyContext,
+										thinking: {
+											reasoning: this.agent.state.thinkingLevel,
+											disableReasoning: this.agent.state.disableReasoning ?? false,
+											promptCacheKey: this.agent.promptCacheKey,
+										},
+									},
+									messages: arm?.nudge ? [arm.nudge] : undefined,
+									removeHistory: ownsPrevious && start.retiresArm ? isPrewalkPlanNudge : undefined,
+									commit: () => {
+										if (!selection.isCurrent()) return;
+										if (ownsPrevious) start.retire();
+										arm?.commit();
+									},
+								},
+							};
+							const recall = this.#preparedMemoryRecalls.get(preview);
+							if (recall) this.#preparedMemoryRecalls.set(candidate, recall);
+							return candidate;
+						};
+						return prepared instanceof Promise ? prepared.then(attachDecision) : attachDecision(prepared);
+					},
+				},
+			};
+		}
 		return {
 			inputContext: preparation.inputContext,
 			publishedSystemPrompt: preparation.publishedSystemPrompt,
@@ -11893,6 +11964,102 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (additional === undefined) return undefined;
 				const planMessage = this.#prewalk.applyAuto(decision);
 				return planMessage ? [...additional, planMessage] : additional;
+			},
+		};
+	}
+
+	/** The ordinary live switch, with an inverse that belongs only to the tagged input. */
+	#startTaggedPrewalkSwitch(start: AutoPrewalkStart, signal: AbortSignal): TaggedPrewalkSwitch | undefined {
+		const restore = start.restore;
+		const previousModel = this.model;
+		if (!restore || !previousModel) return undefined;
+		const generation = this.#sessionGeneration;
+		const level = this.thinkingLevel;
+		const configured = this.configuredThinkingLevel();
+		const auto = this.isAutoThinking;
+		const resolved = this.autoResolvedThinkingLevel();
+		let revision: number | undefined;
+		let selected: Model | undefined;
+		let journaled = false;
+		let withdrawn = false;
+		let rollback: Promise<void> | undefined;
+		const ownsSelection = () =>
+			revision === this.#modelSelectionRevision &&
+			this.model === selected &&
+			generation === this.#sessionGeneration &&
+			start.selectionIsCurrent();
+		const ready = (async () => {
+			try {
+				const planningModel = await this.#models.prepareTemporaryModel(restore.model);
+				if (withdrawn || signal.aborted || generation !== this.#sessionGeneration || !start.isCurrent()) return;
+				await this.#models.setPreparedTemporaryModel(
+					planningModel,
+					restore.thinkingLevel,
+					{
+						prewalk: true,
+						restore: true,
+						selectionIsCurrent: () => !withdrawn && ownsSelection(),
+						onModelSelected: () => {
+							revision = this.#modelSelectionRevision;
+							selected = this.model;
+						},
+						onModelRecorded: () => {
+							journaled = true;
+						},
+					},
+					"automatic",
+				);
+			} catch (error) {
+				if (!withdrawn && !signal.aborted && start.selectionIsCurrent()) {
+					this.emitNotice(
+						"warning",
+						`Prewalk: could not restore ${restore.model.provider}/${restore.model.id}: ${error instanceof Error ? error.message : String(error)}`,
+						"prewalk",
+					);
+				}
+			}
+		})();
+		return {
+			previousModel,
+			ready,
+			withdraw: () => {
+				if (withdrawn) return rollback;
+				withdrawn = true;
+				if (!ownsSelection()) return undefined;
+				const result = this.#tools
+					.trackModelSwitch(async () => {
+						const editMode = this.#tools.resolveActiveEditMode();
+						const restoredRevision = this.#selectModelWithProviderSessionReset(previousModel);
+						const stillRestoring = () =>
+							this.#modelSelectionRevision === restoredRevision &&
+							this.#sessionGeneration === generation &&
+							start.selectionIsCurrent();
+						if (!stillRestoring()) return;
+						const effortChanged = this.thinkingLevel !== level || this.configuredThinkingLevel() !== configured;
+						this.#models.restoreThinkingSnapshot(level, auto, resolved);
+						if (journaled) {
+							this.sessionManager.appendModelChange(
+								`${previousModel.provider}/${previousModel.id}`,
+								PREWALK_MODEL_CHANGE_ROLE,
+							);
+							if (effortChanged) {
+								this.sessionManager.appendThinkingLevelChange(level, configured);
+								this.#emit({ type: "thinking_level_changed", thinkingLevel: level, configured });
+							}
+						}
+						// Finish any outgoing view rebuild before rebuilding the restored one.
+						await ready;
+						if (!stillRestoring()) return;
+						await this.#reconcileModelDependentState(previousModel, stillRestoring);
+						if (stillRestoring()) await this.#tools.syncAfterModelChange(editMode, { isCurrent: stillRestoring });
+					})
+					.catch(error => {
+						logger.warn("Prewalk withdrawal could not refresh the restored model view", { error: String(error) });
+					});
+				rollback = result;
+				this.#prewalkRollbacks.add(result);
+				void result.then(() => this.#prewalkRollbacks.delete(result));
+				return result;
 			},
 		};
 	}
@@ -12168,9 +12335,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let reservedNextTurnMessages: CustomMessage[] | undefined;
 		let claimedSequence: number | undefined;
 		let checkedModel: Model | undefined;
+		let switching: TaggedPrewalkSwitch | undefined;
+		let rollback: Promise<void> | undefined;
+		const withdrawPrewalk = () => {
+			rollback = switching?.withdraw();
+		};
 		let taggedTodoDirective: QueuedToolChoiceDirective | undefined;
 		let taggedThinkingDirective: QueuedToolChoiceDirective | undefined;
 		let taggedEagerTodo = options?.taggedEager?.todo;
+		const removeEagerTodo = (messages: AgentMessage[]) => {
+			if (tagged) taggedEagerTodo = undefined;
+			else this.#toolChoiceQueue.removeByLabel("eager-todo");
+			const eager = messages.findIndex(
+				candidate => candidate.role === "custom" && candidate.customType === EAGER_TODO_PRELUDE_MESSAGE_TYPE,
+			);
+			if (eager >= 0) messages.splice(eager, 1);
+		};
 		const resetRunState = () => {
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
@@ -12178,14 +12358,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		try {
 			options?.onPromptAdmitted?.();
+			if (this.#prewalkRollbacks.size > 0) await Promise.all(this.#prewalkRollbacks);
 			await this.#recovery.maybeRestoreRetryFallbackPrimary();
 			if (admission?.withdrawn) return false;
-			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
-			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			const autoPrewalkTask = this.#isAutoPrewalkTask(message);
-			if (autoPrewalkTask) await this.#prewalk.beginAutoTask();
+			const autoStart = autoPrewalkTask && tagged ? this.#prewalk.captureAutoTask() : undefined;
+			if (autoPrewalkTask && !tagged) await this.#prewalk.beginAutoTask();
+			if (autoStart) {
+				switching = this.#startTaggedPrewalkSwitch(autoStart, setupSignal);
+				if (switching) {
+					admission?.signal.addEventListener("abort", withdrawPrewalk, { once: true });
+					await switching.ready;
+				}
+			}
 			if (admission?.withdrawn) return false;
-			const autoPrewalk = autoPrewalkTask ? this.#prewalk.classifyAuto(expandedText, setupSignal) : undefined;
+			const autoPrewalk = autoPrewalkTask
+				? this.#prewalk.classifyAuto(expandedText, setupSignal, autoStart)
+				: undefined;
 			const allowed = await logger.time("prompt:usagePreflight", () =>
 				tagged
 					? this.#runUsageAwarePreflight().then(allowed => {
@@ -12408,23 +12597,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (admission?.withdrawn || this.#promptGeneration !== generation) {
 				return false;
 			}
-			if (autoPrewalk) {
-				const decision = await autoPrewalk;
-				if (admission?.withdrawn || this.#promptGeneration !== generation) {
-					return false;
-				}
-				// Synchronous from here to dispatch, so the arm and its plan nudge travel with this task.
+			const decision = autoPrewalk && (await autoPrewalk);
+			if (admission?.withdrawn || this.#promptGeneration !== generation) return false;
+			if (!tagged) {
 				const planMessage = this.#prewalk.applyAuto(decision);
 				if (planMessage) {
 					messages.push(planMessage);
-					// The first-turn eager todo reminder was built before this task armed. Like a configured
-					// prewalk (#10510), the plan nudge owns todo creation, so the reminder would contradict it.
-					if (tagged) taggedEagerTodo = undefined;
-					else this.#toolChoiceQueue.removeByLabel("eager-todo");
-					const eager = messages.findIndex(
-						candidate => candidate.role === "custom" && candidate.customType === EAGER_TODO_PRELUDE_MESSAGE_TYPE,
-					);
-					if (eager >= 0) messages.splice(eager, 1);
+					removeEagerTodo(messages);
 				}
 			}
 			// Each hidden notice is derived from the context after maintenance: a
@@ -12468,6 +12647,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					cutoffCount: this.messages.length + pendingMessages.length,
 				});
 			};
+			const finishClaim = () => {
+				this.#usagePreflightReadyForNextModelCall = true;
+				this.#usagePreflightReadyModel = checkedModel;
+				this.#promptSentWithheldChanges = true;
+				const eager = options?.taggedEager;
+				if (eager) {
+					const forcedByUser = this.#toolChoiceQueue
+						.inspect()
+						.some(label => label === "user-force" || label.startsWith("user-force-requeued"));
+					if (eager.externalThinking && !forcedByUser) {
+						taggedThinkingDirective = this.#toolChoiceQueue.pushOnce(eager.externalThinking, {
+							label: "external-thinking",
+							now: true,
+						});
+					}
+					if (forcedByUser || this.messages.some(record => record.role === "user")) {
+						for (const prelude of [taggedEagerTodo?.message, eager.task]) {
+							if (!prelude) continue;
+							const index = messages.indexOf(prelude);
+							if (index >= 0) messages.splice(index, 1);
+						}
+					} else if (taggedEagerTodo?.toolChoice) {
+						taggedTodoDirective = this.#toolChoiceQueue.pushOnce(taggedEagerTodo.toolChoice, {
+							label: "eager-todo",
+						});
+					}
+				}
+				publishSnapshot();
+				options?.onTaggedClaim?.();
+			};
 			const agentPromptOptions: AgentPromptOptions | undefined = tagged
 				? {
 						toolChoice: options?.toolChoice,
@@ -12475,35 +12684,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						onClaimed: () => {
 							claimedSequence = ++this.#promptSequence;
 							resetRunState();
-							this.#usagePreflightReadyForNextModelCall = true;
-							this.#usagePreflightReadyModel = checkedModel;
-							this.#promptSentWithheldChanges = true;
-							const eager = options?.taggedEager;
-							if (eager) {
-								const forcedByUser = this.#toolChoiceQueue
-									.inspect()
-									.some(label => label === "user-force" || label.startsWith("user-force-requeued"));
-								if (eager.externalThinking && !forcedByUser) {
-									taggedThinkingDirective = this.#toolChoiceQueue.pushOnce(eager.externalThinking, {
-										label: "external-thinking",
-										now: true,
-									});
-								}
-								if (forcedByUser || this.messages.some(record => record.role === "user")) {
-									for (const prelude of [taggedEagerTodo?.message, eager.task]) {
-										if (!prelude) continue;
-										const index = messages.indexOf(prelude);
-										if (index >= 0) messages.splice(index, 1);
-									}
-								} else if (taggedEagerTodo?.toolChoice) {
-									taggedTodoDirective = this.#toolChoiceQueue.pushOnce(taggedEagerTodo.toolChoice, {
-										label: "eager-todo",
-									});
+							if (autoStart) {
+								autoStart.retire();
+								const nudge = this.#prewalk.applyAuto(decision);
+								if (nudge) {
+									messages.push(nudge);
+									removeEagerTodo(messages);
 								}
 							}
-							publishSnapshot();
-							options?.onTaggedClaim?.();
+							finishClaim();
 						},
+						refreshClaimedHistory: autoStart?.retiresArm,
 						canReplayToolChoice: () =>
 							!this.#toolChoiceQueue.isInFlight(taggedThinkingDirective) &&
 							!this.#toolChoiceQueue.isInFlight(taggedTodoDirective),
@@ -12538,6 +12729,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return true;
 		} finally {
+			admission?.signal.removeEventListener("abort", withdrawPrewalk);
+			if (rollback) await rollback;
 			if (
 				admission?.withdrawn &&
 				reservedNextTurnMessages?.length &&
@@ -14268,6 +14461,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const undelivered = new Set<AgentMessage>();
 		const asideRecords: AgentMessage[] = [];
 		const discard: AgentMessage[] = [];
+		let switches: Set<TaggedPrewalkSwitch> | undefined;
 		const note = (
 			queue: WithdrawnQueuedInput["queue"],
 			state: WithdrawnQueuedInput["state"],
@@ -14277,6 +14471,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#dropInputModelMentions(message);
 			this.#taggedInputEffects.delete(message);
 			this.#discardInputThinking(message);
+			const switching = this.#queuedPrewalkSwitches.get(message);
+			this.#queuedPrewalkSwitches.delete(message);
+			if (switching) (switches ??= new Set()).add(switching);
 			withdrawn.push({ tag: queuedInputTag(message)!, queue, state, message, companions });
 		};
 		const batches = this.agent.peekUndeliveredQueuedBatches();
@@ -14371,6 +14568,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#queueUpdateDeferDepth--;
 				this.#emitQueueUpdateIfChanged();
 			}
+		}
+		if (switches) {
+			for (const switching of switches) switching.withdraw();
 		}
 		if (discard.length > 0) {
 			discardRecordReceipts(discard, new Error("Queued input was withdrawn"));
@@ -14987,6 +15187,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const asides = this.#drainedAsideRun?.pending;
 		for (const message of messages) {
 			asides?.delete(message);
+			this.#queuedPrewalkSwitches.delete(message);
 			const effects = this.#taggedInputEffects.get(message);
 			if (effects) {
 				this.#taggedInputEffects.delete(message);
@@ -15891,6 +16092,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else this.#recordWithoutTurn([message]);
 			}
 		} finally {
+			if (this.#prewalkRollbacks.size > 0) await Promise.all(this.#prewalkRollbacks);
 			this.#abortInProgress = false;
 			this.#drainStrandedQueuedMessages();
 			if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount--;
@@ -16890,7 +17092,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
+	async #setModelWithProviderSessionReset(model: Model, onModelSelected?: () => void): Promise<void> {
+		const revision = this.#selectModelWithProviderSessionReset(model, onModelSelected);
+		if (revision === this.#modelSelectionRevision) await this.#reconcileModelDependentState(model);
+	}
+
+	/** Publish model identity synchronously; rebuild its view before the next request. */
+	#selectModelWithProviderSessionReset(model: Model, onModelSelected?: () => void): number {
 		const currentModel = this.model;
 		const isChanging = !currentModel || !modelsAreEqual(currentModel, model);
 		if (currentModel) {
@@ -16901,7 +17109,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#clearInheritedProviderPromptCacheKey();
 			}
 		}
+		const revision = ++this.#modelSelectionRevision;
 		this.agent.setModel(model);
+		onModelSelected?.();
 		// Model mutations driven through ModelControls (explicit /model, prewalk
 		// hand-offs, retry-fallback, model cycling) funnel through this method,
 		// so this is the single point that notifies subscribers (ACP config
@@ -16922,23 +17132,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A model that cannot replay the latest provider-native compaction reads
 		// the history behind it instead (see `BuildSessionContextOptions.model`):
 		// rebuild the context whenever the two models stand on different boundaries.
-		if (isChanging && this.#providerBoundary.readsOtherCompaction(currentModel, model)) {
+		if (
+			revision === this.#modelSelectionRevision &&
+			isChanging &&
+			this.#providerBoundary.readsOtherCompaction(currentModel, model)
+		) {
 			this.agent.replaceMessages(this.buildDisplaySessionContext(model).messages);
 		}
 
-		await this.#reconcileModelDependentState(model);
+		return revision;
 	}
 
-	async #reconcileModelDependentState(model: Model): Promise<void> {
+	async #reconcileModelDependentState(model: Model, isCurrent?: () => boolean): Promise<void> {
 		// Re-evaluate append-only context mode — provider or setting may have changed
 		this.#syncAppendOnlyContext(model);
 
 		try {
-			await this.#maintenance.renderArchiveForModel();
+			await this.#maintenance.renderArchiveForModel(undefined, isCurrent);
 		} catch (error) {
 			logger.warn("snapcompact archive view after model change failed", { error: String(error) });
 		}
 
+		if (isCurrent?.() === false) return;
 		try {
 			await this.#tools.reconcileThinkTool();
 		} catch (error) {

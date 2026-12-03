@@ -426,6 +426,8 @@ export interface AgentPromptOptions {
 	inputContext?: AgentInputPreparation;
 	/** Called synchronously after this prompt wins the run, before the loop starts. */
 	onClaimed?: () => void;
+	/** Refresh history after a successful claim whose callback retired an earlier task's guidance. */
+	refreshClaimedHistory?: boolean;
 	/** False for optional choices that must not be replayed outside this run. */
 	canReplayToolChoice?: () => boolean;
 }
@@ -2834,6 +2836,7 @@ export class Agent {
 
 		try {
 			options?.onClaimed?.();
+			if (options?.refreshClaimedHistory) context.messages = this.#state.messages.slice();
 			const stream = messages
 				? agentLoop(messages, context, config, loopSignal, this.streamFn)
 				: agentLoopContinue(context, config, loopSignal, this.streamFn);

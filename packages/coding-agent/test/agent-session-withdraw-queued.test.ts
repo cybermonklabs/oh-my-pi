@@ -572,17 +572,16 @@ describe("AgentSession tagged queue withdrawal", () => {
 	});
 
 	it("does not start auto-prewalk classification after withdrawing during task setup", async () => {
-		const { session, mock } = await createSession([]);
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const beginTask = spyOn(PrewalkCoordinator.prototype, "beginAutoTask").mockImplementation(() => {
+		const { session, mock } = await createSession([], async () => {
 			entered.resolve();
-			return release.promise;
+			await release.promise;
 		});
 		const classify = spyOn(PrewalkCoordinator.prototype, "classifyAuto").mockReturnValue(undefined);
 		const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
 		try {
-			await entered.promise;
+			await withTimeout(entered.promise, 2_000, "the tagged input did not reach its input handler");
 			expect(withdraw(session, [TAG])).toEqual({
 				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
 				taken: [],
@@ -595,7 +594,6 @@ describe("AgentSession tagged queue withdrawal", () => {
 		} finally {
 			release.resolve();
 			await sending.catch(() => {});
-			beginTask.mockRestore();
 			classify.mockRestore();
 		}
 	});

@@ -5133,7 +5133,7 @@ export class SessionMaintenance {
 	 * Runs on every model change and before every model call; side requests
 	 * read through {@link messagesForModel}.
 	 */
-	async renderArchiveForModel(activeMessages?: AgentMessage[]): Promise<void> {
+	async renderArchiveForModel(activeMessages?: AgentMessage[], isCurrent?: () => boolean): Promise<void> {
 		const model = this.#model;
 		if (!model) return;
 		const reader = archiveReader(model);
@@ -5147,6 +5147,7 @@ export class SessionMaintenance {
 			model,
 			...lists.map(list => list.slice(this.#summaryScanStart(list, scanKey))),
 		);
+		if (isCurrent?.() === false) return;
 		if (replacements.size > 0) {
 			// Re-read after the awaits: the agent may have appended messages meanwhile.
 			const agentMessages = this.#host.agent.state.messages;

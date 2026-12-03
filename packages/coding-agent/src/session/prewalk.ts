@@ -81,7 +81,7 @@ export interface PrewalkCoordinatorHost {
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
 	resolveDefaultPrewalk(): Prewalk | undefined;
 	/** Resolves `prewalk.autoTarget`; warns and returns undefined when it cannot be used. */
-	resolveAutoPrewalkTarget(): Prewalk | undefined;
+	resolveAutoPrewalkTarget(warn?: (message: string) => void): Prewalk | undefined;
 	/** Judges a new task for `prewalk.auto`; undefined when there is nothing to judge. */
 	classifyAutoPrewalk(request: string, signal: AbortSignal): Promise<AutoPrewalkDecision | undefined>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
@@ -123,6 +123,22 @@ interface PrewalkHandoff {
 	auto: boolean;
 }
 
+/** The previous task's state; reading it does not retire any of it. */
+export interface AutoPrewalkStart {
+	restore?: { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined };
+	retiresArm: boolean;
+	retiresPrevious: boolean;
+	selectionIsCurrent(): boolean;
+	ownsPrewalk(): boolean;
+	isCurrent(): boolean;
+	retire(): void;
+}
+
+interface AutoPrewalkDecisionPreparation {
+	nudge?: AgentMessage;
+	commit(): void;
+}
+
 /** Coordinates one-way model prewalks and automatic plan-yolo handoffs. */
 
 export type PrewalkRestartResult = "armed" | "reset" | "rejected";
@@ -138,6 +154,7 @@ export class PrewalkCoordinator {
 	#handoff: PrewalkHandoff | undefined;
 	/** The pending arm `prewalk.auto` made, as opposed to a manual or configured one. */
 	#autoArm: Prewalk | undefined;
+	#selection = 0;
 	/** Session-local opt-out from auto-prewalk: `/prewalk off`, or `--no-prewalk` at startup. `/new` clears it. */
 	#autoSuppressed: boolean;
 
@@ -188,6 +205,7 @@ export class PrewalkCoordinator {
 
 	/** A later model/effort selection owns the active model, even if its identity is unchanged. */
 	releaseHandoff(): void {
+		this.#selection++;
 		this.#handoff = undefined;
 	}
 
@@ -269,12 +287,57 @@ export class PrewalkCoordinator {
 		if (this.#onHandoffTarget(handoff)) await this.#restoreSource(handoff);
 	}
 
+	/** Capture the state a tagged task may retire at delivery, including same-value explicit selections. */
+	captureAutoTask(): AutoPrewalkStart {
+		const mode = this.#autoMode();
+		const arm = this.#prewalk;
+		const autoArm = this.#autoArm;
+		const handoff = this.#handoff;
+		const selection = this.#selection;
+		const model = this.#host.model();
+		const effort = this.#host.configuredThinkingLevel();
+		const retiresArm = mode === "on" && autoArm !== undefined && autoArm === arm;
+		const retireHandoff = mode === "on" && handoff?.auto === true;
+		const selectionIsCurrent = () => this.#selection === selection;
+		const ownsPrewalk = () =>
+			this.#autoMode() === mode &&
+			this.#prewalk === arm &&
+			this.#autoArm === autoArm &&
+			this.#handoff === handoff &&
+			selectionIsCurrent();
+		const isCurrent = () =>
+			ownsPrewalk() && this.#host.model() === model && this.#host.configuredThinkingLevel() === effort;
+		return {
+			restore:
+				retireHandoff && this.#onHandoffTarget(handoff)
+					? { model: handoff.source, thinkingLevel: handoff.sourceThinkingLevel }
+					: undefined,
+			retiresArm,
+			retiresPrevious: retiresArm || retireHandoff,
+			selectionIsCurrent,
+			ownsPrewalk,
+			isCurrent,
+			retire: () => {
+				if (!ownsPrewalk()) return;
+				if (retiresArm) {
+					this.#clearPrewalkState();
+					this.#scrubPlanNudge(undefined, true);
+				}
+				if (retireHandoff && this.#handoff === handoff) this.#handoff = undefined;
+			},
+		};
+	}
+
 	/**
 	 * Starts judging a new user task. Undefined when auto-prewalk is off for this turn or an arm already owns it.
 	 * Never rejects: a failed judgment resolves undefined, so the turn proceeds as if auto-prewalk were off.
 	 */
-	classifyAuto(request: string, signal: AbortSignal): Promise<AutoPrewalkDecision | undefined> | undefined {
-		if (this.#autoMode() === "off" || this.#prewalk !== undefined) return undefined;
+	classifyAuto(
+		request: string,
+		signal: AbortSignal,
+		start?: AutoPrewalkStart,
+	): Promise<AutoPrewalkDecision | undefined> | undefined {
+		if (this.#autoMode() === "off" || (this.#prewalk !== undefined && !start?.retiresArm)) return undefined;
 		return this.#host.classifyAutoPrewalk(request, signal).catch(error => {
 			logger.debug("auto-prewalk: skipped after a failure", {
 				error: error instanceof Error ? error.message : String(error),
@@ -289,8 +352,18 @@ export class PrewalkCoordinator {
 	 * active model to the auto target and returns the plan nudge for the caller to deliver with the task.
 	 */
 	applyAuto(decision: AutoPrewalkDecision | undefined): AgentMessage | undefined {
+		const prepared = this.prepareAuto(decision);
+		prepared?.commit();
+		return prepared?.nudge;
+	}
+
+	/** Render the nudge without applying the arm or sending a notice. */
+	prepareAuto(
+		decision: AutoPrewalkDecision | undefined,
+		start?: AutoPrewalkStart,
+	): AutoPrewalkDecisionPreparation | undefined {
 		const mode = this.#autoMode();
-		if (!decision || mode === "off" || this.#prewalk !== undefined) return undefined;
+		if (!decision || mode === "off" || (this.#prewalk !== undefined && !start?.retiresArm)) return undefined;
 		if (mode === "suggest" || !decision.arm) {
 			const chance = decision.probabilities.prewalk.toFixed(2);
 			const summary =
@@ -299,16 +372,31 @@ export class PrewalkCoordinator {
 					: decision.arm
 						? `prewalk ${chance}`
 						: `prewalk ${chance} (below threshold)`;
-			if (mode === "suggest") this.#host.emitNotice("info", `Auto-prewalk: ${summary}`, "prewalk");
-			else logger.debug("auto-prewalk: not armed", { decision: summary });
-			return undefined;
+			return {
+				commit: () => {
+					if (mode === "suggest") this.#host.emitNotice("info", `Auto-prewalk: ${summary}`, "prewalk");
+					else logger.debug("auto-prewalk: not armed", { decision: summary });
+				},
+			};
 		}
-		const target = this.#host.resolveAutoPrewalkTarget();
+		let warning: string | undefined;
+		const target = this.#host.resolveAutoPrewalkTarget(message => {
+			warning = message;
+		});
+		if (warning) {
+			const message = warning;
+			return { commit: () => this.#host.emitNotice("warning", message, "prewalk") };
+		}
 		// Already on the target: nothing to hand off, and nothing worth reporting on every task.
 		if (!target || this.#isNoop(target)) return undefined;
-		const planMessage = this.#armPending(target.target, target.thinkingLevel);
-		if (planMessage) this.#autoArm = this.#prewalk;
-		return planMessage;
+		return {
+			nudge: this.#planNudge(),
+			commit: () => {
+				if (this.#autoMode() !== "on" || this.#prewalk !== undefined || this.#isNoop(target)) return;
+				this.#autoArm = target;
+				this.#armPrewalk(target);
+			},
+		};
 	}
 
 	#disarmNoop(prewalk: Prewalk): void {
@@ -448,6 +536,12 @@ export class PrewalkCoordinator {
 			this.#disarmNoop(candidate);
 			return undefined;
 		}
+		this.#armPrewalk(candidate);
+		return this.#planNudge();
+	}
+
+	#armPrewalk(candidate: Prewalk): void {
+		const { target } = candidate;
 		this.#prewalk = candidate;
 		this.#planInjected = true;
 		this.#continuePending = true;
@@ -457,6 +551,9 @@ export class PrewalkCoordinator {
 			`Prewalk: armed for ${target.provider}/${target.id} — will switch at the first edit/write once the todo list exists.`,
 			"prewalk",
 		);
+	}
+
+	#planNudge(): AgentMessage {
 		return {
 			role: "custom",
 			customType: PREWALK_PLAN_MESSAGE_TYPE,

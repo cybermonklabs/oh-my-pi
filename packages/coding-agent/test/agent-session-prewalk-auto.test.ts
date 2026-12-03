@@ -8,16 +8,20 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AUTO_PREWALK_TIMEOUT_MS, type PrewalkRoute } from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { PREWALK_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { cfgPrewalkAuto } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
@@ -152,6 +156,7 @@ describe("AgentSession auto-prewalk", () => {
 		/** Arm prewalk at startup, as `--prewalk`/`prewalk.enabled` (true = the default `@smol` target) or task prewalk would. */
 		startupArm?: boolean | Model;
 		suppressAutoPrewalk?: boolean;
+		persist?: boolean;
 		/** `todo.eager`, which adds a first-turn reminder before the judge answers. */
 		todoEager?: "preferred" | "always";
 		beforeStream?: (context: Context, options?: SimpleStreamOptions) => Promise<void>;
@@ -201,7 +206,7 @@ describe("AgentSession auto-prewalk", () => {
 			},
 			streamFn: async (model, context, streamOptions) => {
 				requested.push(model.id);
-				efforts.push(agent.state.thinkingLevel);
+				efforts.push(streamOptions?.reasoning);
 				nudges.push(requestCustoms.filter(customType => customType.startsWith("prewalk-")));
 				customs.push(requestCustoms);
 				contexts.push(JSON.stringify(context.messages));
@@ -212,7 +217,9 @@ describe("AgentSession auto-prewalk", () => {
 		const startupTarget = options.startupArm === true ? target : options.startupArm || undefined;
 		const created = new AgentSession({
 			agent,
-			sessionManager: SessionManager.inMemory(tempDir.path()),
+			sessionManager: options.persist
+				? SessionManager.create(tempDir.path(), tempDir.join("sessions"))
+				: SessionManager.inMemory(tempDir.path()),
 			settings,
 			modelRegistry,
 			toolRegistry,
@@ -238,6 +245,8 @@ describe("AgentSession auto-prewalk", () => {
 		return {
 			session: created,
 			settings,
+			modelRegistry,
+			authStorage,
 			primary,
 			target,
 			requested,
@@ -302,13 +311,19 @@ describe("AgentSession auto-prewalk", () => {
 		});
 
 		it.each([
-			["an arm drops the eager todo reminder, as a configured prewalk would", "on", false],
-			["a suggestion leaves the eager todo reminder alone", "suggest", true],
-		] as const)("todo.eager: %s", async (_label, auto, keeps) => {
+			["an arm drops the eager todo reminder, as a configured prewalk would", "on", false, false],
+			["a suggestion leaves the eager todo reminder alone", "suggest", true, false],
+			["a tagged task's plan nudge replaces its eager todo reminder", "on", false, true],
+			["a tagged suggestion leaves its eager todo reminder alone", "suggest", true, true],
+		] as const)("todo.eager: %s", async (_label, auto, keeps, tagged) => {
 			stubJudge([PREWALK]);
 			const f = createFixture(cycle(), { auto, todoEager: "preferred" });
 
-			await f.session.prompt(TASK);
+			if (tagged) {
+				expect(await sendSessionUserInput(f.session, TASK, { tag: "bridge-msg-1" })).toEqual({ handled: "prompt" });
+			} else {
+				await f.session.prompt(TASK);
+			}
 
 			expect(f.customs[0]?.includes(EAGER_TODO_PRELUDE_MESSAGE_TYPE)).toBe(keeps);
 			expect(f.nudges[0]?.includes("prewalk-plan")).toBe(!keeps);
@@ -527,6 +542,301 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.session.getPrewalkState()).toBeUndefined();
 		});
 
+		it.each([
+			{
+				name: "keeps the previous handed-off model when a tagged replacement is withdrawn",
+				handoff: true,
+				resume: false,
+			},
+			{
+				name: "keeps the previous unused arm when a tagged replacement is withdrawn",
+				handoff: false,
+				resume: false,
+			},
+			{
+				name: "resumes the handed-off model and effort after withdrawing the next task",
+				handoff: true,
+				resume: true,
+			},
+		])("$name", async ({ handoff, resume }) => {
+			stubJudge([PREWALK, PREWALK]);
+			const responses = handoff ? cycle() : [done("plan only"), done("still planning")];
+			const f = createFixture([...responses, done("independent request")], { auto: "on", persist: resume });
+			await f.session.prompt(TASK);
+			const originalModel = handoff ? f.target.id : f.primary.id;
+			const originalEffort = handoff ? Effort.Low : Effort.High;
+			const originalArm = f.session.getPrewalkState();
+			expect(f.session.model?.id).toBe(originalModel);
+			expect(originalArm?.target.id).toBe(handoff ? undefined : f.target.id);
+			const requestsBefore = f.requested.length;
+			const journal = () =>
+				f.session.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "model_change" || entry.type === "thinking_level_change");
+			const entriesBefore = journal();
+			const noticesBefore = [...f.notices];
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const maintenance = vi
+				.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
+				.mockImplementationOnce(async () => {
+					entered.resolve();
+					await release.promise;
+				});
+			const followUp = "Replace the earlier task";
+			const tag = "bridge-msg-1";
+			const sending = sendSessionUserInput(f.session, followUp, { tag });
+			try {
+				await withTimeout(entered.promise, 2_000, "the replacement did not reach maintenance");
+				expect(f.session.model?.id).toBe(f.primary.id);
+				expect(f.session.withdrawQueued([tag]).withdrawn).toEqual([
+					expect.objectContaining({ state: "admitting" }),
+				]);
+				expect(f.session.model?.id).toBe(originalModel);
+				expect(f.session.configuredThinkingLevel()).toBe(originalEffort);
+				release.resolve();
+				expect(await sending).toEqual({ handled: "withdrawn" });
+				expect(f.requested).toHaveLength(requestsBefore);
+				expect(f.session.model?.id).toBe(originalModel);
+				expect(f.session.configuredThinkingLevel()).toBe(originalEffort);
+				expect(f.session.getPrewalkState()).toBe(originalArm);
+				const entries = journal();
+				expect(f.notices).toEqual(noticesBefore);
+				await f.session.agent.prompt("independent request");
+				expect(f.requested.at(requestsBefore)).toBe(originalModel);
+				expect(f.efforts.at(requestsBefore)).toBe(originalEffort);
+				expect(f.contexts.at(requestsBefore)).not.toContain(followUp);
+				expect(f.nudges.at(requestsBefore)?.filter(nudge => nudge === "prewalk-plan")).toHaveLength(
+					handoff ? 0 : 1,
+				);
+				expect(f.session.messages.some(message => "tag" in message && message.tag === tag)).toBe(false);
+				expect(
+					f.session.sessionManager
+						.getEntries()
+						.some(entry => entry.type === "message" && "tag" in entry.message && entry.message.tag === tag),
+				).toBe(false);
+				if (resume) {
+					const file = f.session.sessionManager.getSessionFile();
+					if (!file) throw new Error("Expected a persisted session");
+					await f.session.sessionManager.flush();
+					await f.session.dispose();
+					session = undefined;
+					const reopened = await createAgentSession({
+						cwd: tempDir.path(),
+						agentDir: tempDir.path(),
+						authStorage: f.authStorage,
+						modelRegistry: f.modelRegistry,
+						sessionManager: await SessionManager.open(file, tempDir.join("startup")),
+						settings: f.settings,
+						prewalk: { target: f.target, thinkingLevel: Effort.Low },
+						disableExtensionDiscovery: true,
+						skills: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
+						enableMCP: false,
+						enableLsp: false,
+						skipPythonPreflight: true,
+					});
+					session = reopened.session;
+					expect(session.model?.id).toBe(f.target.id);
+					expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+					expect(session.getPrewalkState()).toBeUndefined();
+					expect(session.messages.some(message => "tag" in message && message.tag === tag)).toBe(false);
+				}
+				expect(entries.slice(0, entriesBefore.length)).toEqual(entriesBefore);
+				expect(entries.slice(entriesBefore.length)).toEqual(
+					handoff
+						? [
+								expect.objectContaining({
+									type: "model_change",
+									model: `${f.primary.provider}/${f.primary.id}`,
+									role: PREWALK_MODEL_CHANGE_ROLE,
+								}),
+								expect.objectContaining({ type: "thinking_level_change", thinkingLevel: Effort.High }),
+								expect.objectContaining({
+									type: "model_change",
+									model: `${f.target.provider}/${f.target.id}`,
+									role: PREWALK_MODEL_CHANGE_ROLE,
+								}),
+								expect.objectContaining({ type: "thinking_level_change", thinkingLevel: Effort.Low }),
+							]
+						: [],
+				);
+			} finally {
+				release.resolve();
+				maintenance.mockRestore();
+				await sending;
+			}
+		});
+
+		it("does not switch or judge a tagged task withdrawn during planning model metadata resolution", async () => {
+			const calls = stubJudge([PREWALK, PREWALK]);
+			const f = createFixture(cycle(), { auto: "on" });
+			await f.session.prompt(TASK);
+			const entered = Promise.withResolvers<Model>();
+			const release = Promise.withResolvers<void>();
+			const refresh = vi
+				.spyOn(f.modelRegistry, "refreshSelectedModelMetadata")
+				.mockImplementationOnce(async model => {
+					entered.resolve(model);
+					await release.promise;
+					return model;
+				});
+			const entries = f.session.sessionManager.getEntries();
+			const tag = "bridge-msg-1";
+			const sending = sendSessionUserInput(f.session, "Replace the task during metadata lookup", { tag });
+			try {
+				const planning = await withTimeout(entered.promise, 2_000, "the task did not resolve the planning model");
+				expect(planning.id).toBe(f.primary.id);
+				expect(f.session.withdrawQueued([tag]).withdrawn).toEqual([
+					expect.objectContaining({ state: "admitting" }),
+				]);
+				release.resolve();
+				expect(await sending).toEqual({ handled: "withdrawn" });
+				expect(asked(calls)).toHaveLength(1);
+				expect(f.session.model?.id).toBe(f.target.id);
+				expect(f.session.configuredThinkingLevel()).toBe(Effort.Low);
+				expect(f.session.sessionManager.getEntries()).toEqual(entries);
+			} finally {
+				release.resolve();
+				refresh.mockRestore();
+				await sending;
+			}
+		});
+
+		it.each([
+			{
+				name: "keeps the previous handed-off model when a tagged follow-up is withdrawn during credentials",
+				outcome: "withdraw",
+			},
+			{
+				name: "keeps the previous unused arm when a tagged follow-up is withdrawn during credentials",
+				outcome: "arm",
+			},
+			{
+				name: "restores the planning model and nudge when a tagged follow-up reaches the provider",
+				outcome: "deliver",
+			},
+			{ name: "keeps a newer same-model explicit selection when a tagged follow-up is withdrawn", outcome: "model" },
+			{
+				name: "keeps a newer same-effort explicit selection when a tagged follow-up is withdrawn",
+				outcome: "effort",
+			},
+		])("$name", async ({ outcome }) => {
+			stubJudge([PREWALK, PREWALK]);
+			const hadArm = outcome === "arm";
+			const firstTask = hadArm ? [done("plan only"), done("still planning")] : cycle();
+			const f = createFixture([...firstTask, done("independent request"), ...cycle()], { auto: "on" });
+			await f.session.prompt(TASK);
+			const initialModel = hadArm ? f.primary : f.target;
+			const initialArm = f.session.getPrewalkState();
+			expect(f.session.model?.id).toBe(initialModel.id);
+			expect(initialArm?.target.id).toBe(hadArm ? f.target.id : undefined);
+			const requestsBefore = f.requested.length;
+			const modelsBefore = f.session.sessionManager.getEntries().filter(entry => entry.type === "model_change");
+			const noticesBefore = [...f.notices];
+			const independent = "independent work before a follow-up";
+			const followUp = "start another planning task";
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const credentialsEntered = Promise.withResolvers<Model>();
+			const credentials = Promise.withResolvers<string>();
+			let holdCredentials = false;
+			const removeGate = f.session.agent.addBeforeModelCall(async context => {
+				const messages = JSON.stringify(context.messages);
+				if (messages.includes(followUp)) holdCredentials = true;
+				else if (messages.includes(independent)) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			f.session.agent.getApiKey = model => () => {
+				if (!holdCredentials) return "test-key";
+				credentialsEntered.resolve(model);
+				return credentials.promise;
+			};
+			const running = f.session.agent.prompt(independent);
+			const tag = "bridge-msg-1";
+			try {
+				await withTimeout(entered.promise, 2_000, "the independent request did not reach its model gate");
+				expect(await sendSessionUserInput(f.session, followUp, { tag, deliverAs: "followUp" })).toEqual({
+					handled: "prompt",
+				});
+				release.resolve();
+				const draftedModel = await withTimeout(
+					credentialsEntered.promise,
+					2_000,
+					"the follow-up did not reach credentials",
+				);
+				expect(draftedModel.id).toBe(f.primary.id);
+				if (outcome === "model") await f.session.setModelTemporary(f.primary, Effort.High);
+				else if (outcome === "effort") f.session.setThinkingLevel(Effort.High);
+				const cancel = outcome !== "deliver";
+				const result = cancel ? f.session.withdrawQueued([tag], { forInterrupt: true }) : undefined;
+				const aborting = cancel ? f.session.abort({ reason: USER_INTERRUPT_LABEL }) : undefined;
+				const modelAtStop = f.session.model?.id;
+				const effortAtStop = f.session.configuredThinkingLevel();
+				credentials.resolve("test-key");
+				await aborting;
+				await running;
+				await f.session.waitForIdle();
+				if (cancel) {
+					expect(result?.withdrawn).toEqual([expect.objectContaining({ state: "dequeued" })]);
+					expect(f.requested.slice(requestsBefore)).toEqual([initialModel.id]);
+					const expectedModel = outcome === "withdraw" ? f.target : f.primary;
+					const expectedEffort = outcome === "withdraw" ? Effort.Low : Effort.High;
+					expect(modelAtStop).toBe(expectedModel.id);
+					expect(effortAtStop).toBe(expectedEffort);
+					expect(f.session.model?.id).toBe(expectedModel.id);
+					expect(f.session.configuredThinkingLevel()).toBe(expectedEffort);
+					expect(f.session.getPrewalkState()).toBe(initialArm);
+					const models = f.session.sessionManager.getEntries().filter(entry => entry.type === "model_change");
+					expect(models.slice(0, modelsBefore.length)).toEqual(modelsBefore);
+					const delta = models.slice(modelsBefore.length).map(entry => [entry.model, entry.role]);
+					const planningChange = [`${f.primary.provider}/${f.primary.id}`, PREWALK_MODEL_CHANGE_ROLE];
+					if (outcome === "model") expect(delta).toEqual([planningChange, [planningChange[0], "temporary"]]);
+					else if (outcome === "effort") expect(delta).toEqual([planningChange]);
+					else if (outcome === "arm") expect(delta).toEqual([]);
+					else {
+						expect(delta).toEqual([
+							planningChange,
+							[`${f.target.provider}/${f.target.id}`, PREWALK_MODEL_CHANGE_ROLE],
+						]);
+					}
+					expect(f.notices).toEqual(noticesBefore);
+					expect(f.session.messages.some(message => "tag" in message && message.tag === tag)).toBe(false);
+					expect(
+						f.session.sessionManager
+							.getEntries()
+							.some(entry => entry.type === "message" && "tag" in entry.message && entry.message.tag === tag),
+					).toBe(false);
+					await f.session.agent.prompt("Unrelated request after withdrawal");
+					expect(f.requested.at(requestsBefore + 1)).toBe(expectedModel.id);
+					expect(f.efforts.at(requestsBefore + 1)).toBe(expectedEffort);
+					const nextNudges = f.nudges.at(requestsBefore + 1);
+					expect(nextNudges?.filter(nudge => nudge === "prewalk-plan")).toHaveLength(hadArm ? 1 : 0);
+					expect(f.contexts.at(requestsBefore + 1)).not.toContain(followUp);
+				} else {
+					expect(f.requested.slice(requestsBefore)).toEqual([
+						f.target.id,
+						f.primary.id,
+						f.primary.id,
+						f.target.id,
+					]);
+					expect(f.efforts[requestsBefore + 1]).toBe(Effort.High);
+					expect(f.nudges[requestsBefore + 1]?.filter(nudge => nudge === "prewalk-plan")).toHaveLength(1);
+					expect(f.contexts[requestsBefore + 1]).toContain(followUp);
+				}
+			} finally {
+				release.resolve();
+				credentials.resolve("test-key");
+				removeGate();
+				if (f.session.isStreaming) await f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		});
+
 		it("a later positive task plans on the planning model and hands off again", async () => {
 			stubJudge([PREWALK, PREWALK]);
 			const f = createFixture([...cycle(), ...cycle()], { auto: "on" });
@@ -537,6 +847,22 @@ describe("AgentSession auto-prewalk", () => {
 
 			expect(f.requested.slice(boundary)).toEqual([f.primary.id, f.primary.id, f.target.id]);
 			expect(f.nudges[boundary]).toContain("prewalk-plan");
+		});
+
+		it("a tagged replacement plans on the planning model and hands off again after claiming its run", async () => {
+			stubJudge([PREWALK, PREWALK]);
+			const f = createFixture([...cycle(), ...cycle()], { auto: "on" });
+			await f.session.prompt("task one");
+			const boundary = f.requested.length;
+
+			expect(await sendSessionUserInput(f.session, "task two", { tag: "bridge-msg-1" })).toEqual({
+				handled: "prompt",
+			});
+
+			expect(f.requested.slice(boundary)).toEqual([f.primary.id, f.primary.id, f.target.id]);
+			expect(f.efforts[boundary]).toBe(Effort.High);
+			expect(f.nudges[boundary]?.filter(nudge => nudge === "prewalk-plan")).toHaveLength(1);
+			expect(f.contexts[boundary]).toContain("task two");
 		});
 
 		it("drops an auto arm its task never used and judges the next task afresh", async () => {

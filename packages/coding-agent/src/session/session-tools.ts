@@ -2671,7 +2671,10 @@ export class SessionTools {
 	 * on or off (#14200). The kept key makes a later switch back to the rendered model a no-op, and a
 	 * deliberate switch (`/model`, `setModel`) compares against the model the prompt describes.
 	 */
-	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
+	async syncAfterModelChange(
+		previousEditMode: EditModeSetting,
+		options?: { retryFallback?: boolean; isCurrent?: () => boolean },
+	): Promise<void> {
 		const currentEditMode = this.resolveActiveEditMode();
 		if (options?.retryFallback) {
 			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
@@ -2682,7 +2685,7 @@ export class SessionTools {
 		// The system prompt selects model-specific policy even when it does not display the model id.
 		const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
 		if (editModeChanged || modelChanged) {
-			await this.refreshBaseSystemPrompt();
+			await this.refreshBaseSystemPrompt(options?.isCurrent);
 		}
 	}
 

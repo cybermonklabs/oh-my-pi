@@ -163,7 +163,11 @@ export interface ModelControlsHost {
 	 * step that main requests wait for: one sent between the two would go out on the new model with the old prompt.
 	 */
 	trackModelSwitch<T>(modelSwitch: () => Promise<T>): Promise<T>;
-	setModelWithProviderSessionReset(model: Model, selection?: "explicit" | "automatic"): Promise<void>;
+	setModelWithProviderSessionReset(
+		model: Model,
+		selection?: "explicit" | "automatic",
+		onModelSelected?: () => void,
+	): Promise<void>;
 	clearActiveRetryFallback(): void;
 	clearInheritedProviderPromptCacheKey(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
@@ -379,18 +383,38 @@ export class ModelControls {
 		selection: "explicit" | "automatic" = "explicit",
 	): Promise<void> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
+		const targetModel = await this.prepareTemporaryModel(model);
+		options?.signal?.throwIfAborted();
+		await this.setPreparedTemporaryModel(targetModel, thinkingLevel, options, selection, previousEditMode);
+	}
+
+	/** Use the same auth availability and metadata preparation before committing a temporary choice. */
+	async prepareTemporaryModel(model: Model): Promise<Model> {
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
+		return this.#host.modelRegistry.refreshSelectedModelMetadata(model);
+	}
 
-		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
-		// No model state has changed yet; a withdrawn input cannot publish this switch.
-		options?.signal?.throwIfAborted();
-
+	async setPreparedTemporaryModel(
+		targetModel: Model,
+		thinkingLevel: ConfiguredThinkingLevel | undefined,
+		options?: {
+			ephemeral?: boolean;
+			prewalk?: boolean;
+			restore?: boolean;
+			selectionIsCurrent?: () => boolean;
+			onModelSelected?: () => void;
+			onModelRecorded?: () => void;
+		},
+		selection: "explicit" | "automatic" = "explicit",
+		previousEditMode = this.#host.resolveActiveEditMode(),
+	): Promise<void> {
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.trackModelSwitch(async () => {
-			await this.#host.setModelWithProviderSessionReset(targetModel, selection);
+			await this.#host.setModelWithProviderSessionReset(targetModel, selection, options?.onModelSelected);
+			if (options?.selectionIsCurrent?.() === false) return;
 			this.#host.sessionManager.appendModelChange(
 				`${targetModel.provider}/${targetModel.id}`,
 				options?.prewalk
@@ -399,6 +423,7 @@ export class ModelControls {
 						? EPHEMERAL_MODEL_CHANGE_ROLE
 						: "temporary",
 			);
+			options?.onModelRecorded?.();
 			this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
 
 			// Apply explicit thinking level if given; otherwise prefer the model's
@@ -409,6 +434,7 @@ export class ModelControls {
 				this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
 			}
 			await this.#host.syncAfterModelChange(previousEditMode);
+			if (options?.restore && options.selectionIsCurrent?.() !== false) this.restoreThinkingLevel(thinkingLevel);
 		});
 	}
 
