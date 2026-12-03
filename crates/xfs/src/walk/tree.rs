@@ -1126,9 +1126,12 @@ impl Cx {
 		children: u32,
 	) -> oneshot::Receiver<Finished> {
 		let (done, listed) = oneshot::channel();
-		// RED: the read-ahead opens a directory without a parent handle by
-		// path, as `main` does, instead of below the root.
-		let beneath = None;
+		let beneath = match (&parent, &self.root_dir) {
+			(None, Some(root)) if self.opts.follow != Follow::Always => {
+				Some((Arc::clone(root), self.scratch.clone()))
+			},
+			_ => None,
+		};
 		let job = Job {
 			target: Target {
 				parent,
@@ -1338,7 +1341,9 @@ impl Cx {
 				.filter(|_| self.opts.follow != Follow::Always);
 			let open = match (&parent.dir, beneath, followed) {
 				(Some(dir), _, false) => Open::Child(dir, name),
-				(None, Some(root), false) => Open::Beneath(root, &self.rel),
+				// RED: the traversal's own open past `MAX_OPEN_DIRS` goes by
+				// path, as on `main`.
+				(None, Some(_), false) => Open::Path(as_path(&self.abs)),
 				_ => Open::Path(as_path(&self.abs)),
 			};
 			list(&mut self.session, open, as_path(&self.abs), &spec, listing).await?

@@ -1108,7 +1108,8 @@ impl<K: Sink> Ctx<K> {
 			}
 			let mut kept = None;
 			let mut entry = Entry { path, file_type, depth, size, mtime };
-			let mut worker = self.worker(&mut *abs);
+			// RED: the visitors' worker carries no root handle.
+			let mut worker = Worker { fs: &self.fs, root: &self.root, abs: &mut *abs, root_dir: None };
 			let action = self.sink.visit(&mut worker, &mut entry, &mut batch);
 			match action {
 				Action::Stop => {
