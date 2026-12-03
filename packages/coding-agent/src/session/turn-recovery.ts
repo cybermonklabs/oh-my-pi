@@ -3204,7 +3204,7 @@ export class TurnRecovery {
 	 *   same-model retry budget: the wait bound and the cooldowns end a saga whose models keep failing;
 	 * - `same`: none can serve now and a same-model retry is worth taking: nothing is recorded, and the
 	 *   policy retries the failed model as before;
-	 * - `end`: none can serve and no retry remains: the cooldown is recorded and the turn ends on the error;
+	 * - `end`: none can serve and none is cooling: nothing is recorded (no route to go around) and the policy ends the turn;
 	 * - `cancelled`: an abort stopped the key reads.
 	 * The failed route is the serving model's `provider/id` with its `@upstream`. A classifier refusal
 	 * records no cooldown (`failure` undefined): it keeps the refused model out of the rest of the saga.
@@ -3310,9 +3310,10 @@ export class TurnRecovery {
 					: answer.kind === "none"
 						? "end"
 						: "await";
-		if (outcome === "same") return outcome;
+		// With no route to go to, nothing is routed around: `end` records no cooldown, so whatever the retry policy
+		// does next (end the turn, or retry the same model by its own rule) is not held by one.
+		if (outcome === "same" || outcome === "end") return outcome;
 		if (options.failure) this.#host.modelRouter().recordFailure(serving, options.failure);
-		if (outcome === "end") return outcome;
 		this.#lastFailureReason = `Request failed: ${failed.errorMessage ?? "provider returned an error without details"}`;
 		// The saga does not go back to the route it walked away from, even once that route's cooldown ends: a turn
 		// whose models keep failing ends. A later turn's first run returns to it.
