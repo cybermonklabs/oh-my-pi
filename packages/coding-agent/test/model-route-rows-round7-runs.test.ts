@@ -21,7 +21,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -290,7 +290,7 @@ async function runFallbackTask(): Promise<FallbackTaskRun> {
 						.list()
 						.find(ref => ref.id !== MAIN_AGENT_ID && ref.session)?.session;
 					const chosen = mocks.find(mock => mock.id === "route-c");
-					if (child && chosen) {
+					if (child instanceof AgentSession && chosen) {
 						selected = true;
 						await withTimeout(child.setModelTemporary(chosen), 5_000, "The selection hung");
 					}
