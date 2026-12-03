@@ -1,0 +1,419 @@
+import { afterEach, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import * as ai from "@oh-my-pi/pi-ai";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { runCli } from "@oh-my-pi/pi-coding-agent/cli";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
+import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
+import { PRINT_MODE_MODEL_CALL_CAP_EXIT_CODE, runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
+import { encodeRpcFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
+import { RpcPromptResults } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
+import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgSessionMaxModelCalls } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+
+const claude = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const gemini = getBundledModel("google", "gemini-1.5-flash")!;
+const callTool = (id: string, name = "record", args: Record<string, unknown> = { value: "data" }): MockResponse => ({
+	content: [{ type: "toolCall", name, id, arguments: args }],
+	stopReason: "toolUse",
+});
+const answer: MockResponse = { content: ["Task complete."] };
+const transient: MockResponse = { throw: "503 service unavailable: overloaded_error" };
+const pause: MockResponse = { content: ["Checking the result."], stopDetails: { type: "pause_turn" } };
+
+function createSession(responses: MockHandler[], settings: Settings, options: { model?: Model; judge?: Model } = {}) {
+	const temp = TempDir.createSync("@omp-model-call-limit-");
+	const auth = createInMemoryAuthStorage();
+	const model = options.model ?? claude;
+	auth.keys.setRuntime(model.provider, "test-key");
+	const registry = new ModelRegistry(auth, path.join(temp.path(), "models.yml"));
+	if (options.judge) {
+		auth.keys.setRuntime(options.judge.provider, "test-key");
+		settings.setModelRole("judge", `${options.judge.provider}/${options.judge.id}`);
+		vi.spyOn(registry, "getAvailable").mockReturnValue([options.judge, model]);
+	}
+	const provider = createMockModel({ id: model.id, provider: model.provider, responses, handler: answer });
+	const toolExecutions: string[] = [];
+	const parameters = type({ value: "string" });
+	const tool: AgentTool<typeof parameters> = {
+		name: "record",
+		label: "Record",
+		description: "Record a value",
+		parameters,
+		async execute(id) {
+			toolExecutions.push(id);
+			return { content: [{ type: "text", text: "Recorded." }] };
+		},
+	};
+	const agent = new Agent({
+		initialState: { model, systemPrompt: ["Test"], tools: [tool] },
+		getApiKey: () => "test-key",
+		convertToLlm,
+		streamFn: provider.stream,
+	});
+	const session = new AgentSession({
+		agent,
+		settings,
+		modelRegistry: registry,
+		sessionManager: SessionManager.inMemory(temp.path()),
+	});
+	const events: AgentSessionEvent[] = [];
+	const frames: RpcPromptResultFrame[] = [];
+	const rpc = new RpcPromptResults(session, frame => frames.push(JSON.parse(encodeRpcFrame(frame))), undefined, {
+		costCapRefusal: () => session.requestCapRefusal,
+	});
+	session.subscribe(event => {
+		events.push(event);
+		rpc.observe(event);
+	});
+	return {
+		session,
+		provider,
+		events,
+		toolExecutions,
+		async prompt(id = "request") {
+			const begin = frames.length;
+			const ticket = rpc.begin(id);
+			await session.prompt("Complete the task and report the result.");
+			rpc.settle(ticket);
+			await session.waitForIdle();
+			const flush = Promise.withResolvers<void>();
+			setImmediate(flush.resolve);
+			await flush.promise;
+			expect(frames.slice(begin).map(frame => frame.id)).toEqual([id]);
+			return frames[begin];
+		},
+		async [Symbol.asyncDispose]() {
+			try {
+				await session.dispose();
+			} finally {
+				auth.close();
+				temp.removeSync();
+			}
+		},
+	};
+}
+
+function makeSettings(cap?: number, overrides: Record<string, unknown> = {}): Settings {
+	return Settings.isolated({
+		"session.maxModelCalls": cap,
+		"compaction.enabled": false,
+		"retry.enabled": true,
+		"retry.baseDelayMs": 1,
+		"retry.maxRetries": 1,
+		"todo.enabled": false,
+		"todo.reminders": false,
+		...overrides,
+	});
+}
+
+function expectRefusal(frame: RpcPromptResultFrame, events: AgentSessionEvent[], cap: number): void {
+	expect(frame).toMatchObject({
+		type: "prompt_result",
+		agentInvoked: true,
+		status: "error",
+		error: { code: "model_call_cap", retryable: false, message: expect.stringContaining(`${cap} of its ${cap}`) },
+	});
+	const notices = events.filter(event => event.type === "notice" && event.source === "model-call-cap");
+	expect(notices).toEqual([expect.objectContaining({ level: "error", message: frame.error?.message })]);
+}
+
+const paths: { name: string; response: MockResponse; model?: Model; continued?: boolean; toolError?: string }[] = [
+	{ name: "P1 session retry after a transient provider failure", response: transient, continued: true },
+	{
+		name: "P2 unexpected-stop continuation",
+		response: { content: [{ type: "thinking", thinking: "Still working." }], stopReason: "stop" },
+		continued: true,
+	},
+	{ name: "P3 tool call cut short by the output limit", response: { ...callTool("truncated"), stopReason: "length" } },
+	{ name: "P4 refused unknown tool call", response: callTool("unknown", "not_a_tool") },
+	{
+		name: "P4 tool arguments that fail schema validation",
+		response: callTool("missing-value", "record", {}),
+		toolError: "Validation failed for tool",
+	},
+	{
+		name: "P4 tool arguments that are not JSON",
+		response: callTool("bad-json", "record", parseToolCallArguments('{"value":"ok" nope}')),
+		toolError: "Tool call arguments are not valid JSON",
+	},
+	{
+		name: "P5 malformed function-call continuation",
+		response: {
+			content: ["```call:default_api:record{value: unfinished}```"],
+			stopReason: "error",
+			errorMessage: "Generation failed with finish reason: MALFORMED_FUNCTION_CALL",
+		},
+		model: gemini,
+		continued: true,
+	},
+	{ name: "P6 pause_turn resample", response: pause },
+];
+
+for (const scenario of paths) {
+	for (const cap of [1, 2]) {
+		it(`stops ${scenario.name} at ${cap} model call${cap === 1 ? "" : "s"}`, async () => {
+			const prefix = cap === 2 ? [callTool("allowed")] : [];
+			await using harness = createSession([...prefix, scenario.response, answer], makeSettings(cap), {
+				model: scenario.model,
+			});
+			const frame = await harness.prompt();
+			expect(harness.provider.calls).toHaveLength(cap);
+			expectRefusal(frame, harness.events, cap);
+			expect(harness.events.filter(event => event.type === "agent_start")).toHaveLength(scenario.continued ? 2 : 1);
+			expect(harness.toolExecutions).toEqual(cap === 2 ? ["allowed"] : []);
+			if (scenario.toolError !== undefined) {
+				const { toolError } = scenario;
+				expect(
+					harness.events.some(
+						event =>
+							event.type === "message_end" &&
+							event.message.role === "toolResult" &&
+							event.message.isError &&
+							event.message.content.some(block => block.type === "text" && block.text.includes(toolError)),
+					),
+				).toBe(true);
+			}
+		});
+	}
+}
+
+it("starts a fresh count for a new caller prompt after a refusal", async () => {
+	await using harness = createSession([pause, answer], makeSettings(1));
+	const limited = await harness.prompt("limited");
+	expectRefusal(limited, harness.events, 1);
+	const fresh = await harness.prompt("fresh");
+	expect(harness.provider.calls).toHaveLength(2);
+	expect(fresh).toMatchObject({ id: "fresh", status: "completed" });
+	expect(fresh.error).toBeUndefined();
+});
+
+it("preserves the count for a manual retry of the same prompt", async () => {
+	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }));
+	const first = await harness.prompt();
+	expect(first.error?.message).toContain("overloaded_error");
+	expect(await harness.session.retry()).toBe(true);
+	await harness.session.waitForIdle();
+	expect(harness.provider.calls).toHaveLength(1);
+	expect(harness.session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+it("preserves the count when the caller steers a live run", async () => {
+	const started = Promise.withResolvers<void>();
+	const steered = Promise.withResolvers<void>();
+	await using harness = createSession(
+		[
+			async () => {
+				started.resolve();
+				await steered.promise;
+				return callTool("allowed");
+			},
+			pause,
+			answer,
+		],
+		makeSettings(2),
+	);
+	const result = harness.prompt();
+	await started.promise;
+	try {
+		await harness.session.prompt("Steer this run", { streamingBehavior: "steer" });
+	} finally {
+		steered.resolve();
+	}
+	const frame = await result;
+	expect(harness.provider.calls).toHaveLength(2);
+	expect(JSON.stringify(harness.provider.calls[1]?.context.messages)).toContain("Steer this run");
+	expectRefusal(frame, harness.events, 2);
+});
+
+it("sends the continued calls normally when the limit is unset or removed", async () => {
+	const settings = makeSettings();
+	await using harness = createSession([transient, answer, pause, pause, answer], settings);
+	expect((await harness.prompt("unset")).status).toBe("completed");
+	expect(harness.provider.calls).toHaveLength(2);
+	cfgSessionMaxModelCalls.override(settings, 1);
+	expectRefusal(await harness.prompt("set"), harness.events, 1);
+	expect(harness.provider.calls).toHaveLength(3);
+	cfgSessionMaxModelCalls.override(settings, undefined);
+	expect((await harness.prompt("removed")).status).toBe("completed");
+	expect(harness.provider.calls).toHaveLength(5);
+});
+
+it("leaves an abort before the next dispatch retryable without registering a gate when unset", async () => {
+	// Agent records the pre-dispatch abort whether or not a gate exists.
+	// Check registration at its public boundary as well as the retry outcome.
+	const registerGate = vi.spyOn(Agent.prototype, "addBeforeModelCall");
+	await using harness = createSession([callTool("allowed"), answer], makeSettings());
+	const beforeDispatch = Promise.withResolvers<void>();
+	let preparedCalls = 0;
+	harness.session.agent.addBeforeModelCallHook(async signal => {
+		if (++preparedCalls !== 2) return;
+		if (!signal) throw new Error("Expected a model-call preparation signal");
+		const interrupted = Promise.withResolvers<void>();
+		signal.addEventListener("abort", () => interrupted.resolve(), { once: true });
+		beforeDispatch.resolve();
+		await interrupted.promise;
+	});
+
+	const prompting = harness.prompt();
+	await beforeDispatch.promise;
+	await harness.session.abort();
+	expect((await prompting).status).toBe("aborted");
+	expect(harness.provider.calls).toHaveLength(1);
+	expect(await harness.session.retry()).toBe(true);
+	await harness.session.waitForIdle();
+	expect(harness.provider.calls).toHaveLength(2);
+	expect(registerGate).not.toHaveBeenCalled();
+});
+
+it("does not charge the auto-thinking judge's request to the main loop", async () => {
+	const judge = getBundledModel("anthropic", "claude-sonnet-4-6")!;
+	const settings = makeSettings(2);
+	await using harness = createSession([callTool("allowed"), pause], settings, { judge });
+	const judgeRequest = vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("medium"));
+	harness.session.setThinkingLevel(AUTO_THINKING);
+	const frame = await harness.prompt();
+	expect(judgeRequest).toHaveBeenCalledTimes(1);
+	expect(judgeRequest.mock.calls[0]?.[0].id).toBe(judge.id);
+	expect(harness.provider.calls).toHaveLength(2);
+	expectRefusal(frame, harness.events, 2);
+});
+
+it("does not charge a pre-prompt compaction request to the main loop", async () => {
+	const settings = makeSettings(2, {
+		"compaction.enabled": true,
+		"compaction.methodOrder": ["soft"],
+		"compaction.keepRecentTokens": 1,
+	});
+	const compactor = createMockModel({ handler: { content: ["Preserved context from earlier requests."] } });
+	vi.spyOn(ai, "completeSimple").mockImplementation((model, context, options) =>
+		compactor.stream(model, context, options).result(),
+	);
+	await using harness = createSession([callTool("allowed"), pause], settings);
+	const old = createAssistantMessage("An answer worth preserving. ".repeat(100));
+	const overflow = {
+		...createAssistantMessage(""),
+		model: claude.id,
+		stopReason: "error",
+		errorMessage: "prompt is too long",
+	} as const;
+	for (const message of [
+		{ role: "user", content: "Earlier question", timestamp: Date.now() } as const,
+		old,
+		{ role: "user", content: "Previous question", timestamp: Date.now() } as const,
+		overflow,
+	]) {
+		harness.session.sessionManager.appendMessage(message);
+		harness.session.agent.appendMessage(message);
+	}
+	const frame = await harness.prompt();
+	// Soft compaction generates both a history summary and a short summary.
+	expect(compactor.calls).toHaveLength(2);
+	expect(JSON.stringify(harness.provider.calls[0]?.context.messages)).toContain(
+		"Preserved context from earlier requests",
+	);
+	expect(harness.provider.calls).toHaveLength(2);
+	expectRefusal(frame, harness.events, 2);
+});
+
+it("rejects invalid configured and CLI limits with a usage error", async () => {
+	for (const value of [0, -1, 1.5, "x"]) {
+		expect(() => makeSettings(undefined, { "session.maxModelCalls": value })).toThrow(
+			"Invalid session.maxModelCalls",
+		);
+		expect(() => parseArgs(["--max-model-calls", String(value)])).toThrow("Invalid --max-model-calls value");
+	}
+	expect(parseArgs(["--max-model-calls"]).invalidFlagValues).toEqual([
+		"--max-model-calls requires a positive integer.",
+	]);
+	const previousExitCode = process.exitCode;
+	const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+	try {
+		await runCli(["--max-model-calls", "1.5", "--print", "hello"]);
+		expect(process.exitCode).toBe(2);
+		expect(stderr.mock.calls.flat().join("")).toContain("Invalid --max-model-calls value");
+	} finally {
+		process.exitCode = previousExitCode ?? 0;
+	}
+});
+
+it("uses the CLI model call limit instead of the configured setting", async () => {
+	using temp = TempDir.createSync("@omp-model-call-flag-");
+	const auth = createInMemoryAuthStorage();
+	const settings = makeSettings(3, { "marketplace.autoUpdate": "off" });
+	const argv = ["--max-model-calls", "1", "--print", "hello"];
+	const parsed = parseArgs(argv);
+	parsed.noExtensions = true;
+	parsed.noSkills = true;
+	parsed.noRules = true;
+	parsed.noTools = true;
+	parsed.noLsp = true;
+	parsed.sessionDir = temp.path();
+	const stop = new Error("captured settings");
+	try {
+		await expect(
+			runRootCommand(parsed, argv, {
+				discoverAuthStorage: async () => auth,
+				settings,
+				createAgentSession: async options => {
+					expect(options?.settings && cfgSessionMaxModelCalls.get(options.settings)).toBe(1);
+					throw stop;
+				},
+			}),
+		).rejects.toBe(stop);
+	} finally {
+		auth.close();
+	}
+});
+
+for (const mode of ["text", "json"] as const) {
+	it(`print mode reports the refusal on the ${mode === "text" ? "stderr" : "JSON event"} channel and exits 4`, async () => {
+		await using harness = createSession([pause, answer], makeSettings(1));
+		const stdout = vi.spyOn(process.stdout, "write").mockImplementation((...args: unknown[]) => {
+			const callback = args.at(-1);
+			if (typeof callback === "function") (callback as (error?: Error | null) => void)(null);
+			return true;
+		});
+		const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+		let status: number;
+		let stdoutText: string;
+		let stderrText: string;
+		try {
+			status = await runPrintMode(harness.session, { mode, initialMessage: "Work on the task" });
+			stdoutText = stdout.mock.calls.map(([chunk]) => String(chunk)).join("");
+			stderrText = stderr.mock.calls.map(([chunk]) => String(chunk)).join("");
+		} finally {
+			stdout.mockRestore();
+			stderr.mockRestore();
+		}
+		expect(harness.provider.calls).toHaveLength(1);
+		expect(status).toBe(PRINT_MODE_MODEL_CALL_CAP_EXIT_CODE);
+		if (mode === "text") {
+			expect(stderrText).toMatch(/^Model call limit reached:/m);
+			expect(stderrText.match(/Model call limit reached/g)).toHaveLength(1);
+		} else {
+			expect(stderrText).not.toContain("Model call limit reached");
+			expect(stdoutText.match(/"source":"model-call-cap"/g)).toHaveLength(1);
+		}
+		expect(stdoutText).not.toContain("Task complete.");
+	});
+}
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	clearOmpExtensionCliRoots();
+});

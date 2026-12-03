@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Rust SDK: `PromptError.code` is now `Option<PromptErrorCode>` (`CostCap`, `ModelCallCap`) in place of `Option<LitCostCap>`.
+
+### Added
+
+- Added `--max-model-calls` and `session.maxModelCalls` to limit how many model calls a prompt's main loop can make, including automatic continuations.
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

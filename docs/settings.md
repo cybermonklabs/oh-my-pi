@@ -1058,6 +1058,12 @@ session:
 
 Both are unset by default and accept positive USD amounts; `--warn-cost` and `--max-cost` override them for one run, and setting or changing either while a session is open applies to its next request. Spend counts every model request of the session and its subagents at the costs the model catalog prices: agent turns, side requests (compaction, handoff, advisor reviews, `/btw`, cache warming), eval `completion()`/`judge()`/`judge_batch()`, judgment-backed `find`, image questions, image descriptions for text-only models, edit auto-repair, and job widgets; at the cap these are refused too, and no session title is generated. Memory extraction (Mnemopi and memories consolidation) runs in the background and is neither counted nor refused. The cap is checked before each request goes out, so requests already in flight can finish past it. A session started with `--resume`/`--continue`, or switched to, starts from the spend its session file records (the total the footer and `/usage` show), which leaves out background subagents' spend and side requests from earlier runs; `/new` starts from zero, while fork, branch and `/btw` keep the session's spend. When the cap stops a run, the interactive TUI shows the reason and puts a refused prompt back in the editor, print mode exits with status `3`, and RPC reports `error.code: "cost_cap"`.
 
+### Model call limit
+
+Set `session.maxModelCalls` to a positive integer to limit how many times one prompt's main agent loop can call a model. It is unset by default. `--max-model-calls <n>` overrides it for one run.
+
+The same limit applies through tool rounds, automatic retries and continuations, and a manual `/retry`. A new caller prompt starts a new count; steering or a follow-up delivered into the live run does not. Provider adapter retries within a single model call do not count separately. Compaction, automatic thinking-level selection, other side requests, and subagent calls do not spend the main loop's limit. Each subagent session applies its own setting to its own prompt.
+
 ### Spotlight experiment
 
 Experimental tool-output shaping and `find` ranking with Stencil Spotlight (`POST https://cloud.stencil.so/v1/spotlight`, authenticated with the Stencil credential `omp token stencil` prints). With it on, every session (subagents included, helper sessions excluded) shapes its tool results and ranks `find` candidates with Spotlight, and journals what shaping did; random holdouts measure it against the unshaped (plain) result.

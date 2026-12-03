@@ -152,6 +152,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--max-fps <n>`            | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                                          |
 | `--warn-cost <usd>`        | Warn once when the session's spend, subagents included, reaches this many USD. Overrides `session.warnCost`.                                                                                         |
 | `--max-cost <usd>`         | Stop sending model requests once the session's spend reaches this many USD; a request already in flight can carry spend past it. Overrides `session.maxCost`.                                        |
+| `--max-model-calls <n>`    | Limit the main loop of one prompt to `n` model calls, including automatic continuations. Retries inside the provider adapter do not count separately. Overrides `session.maxModelCalls`.             |
 
 #### Extensions, hooks, skills, and rules
 
@@ -219,6 +220,7 @@ Related flags for headless runs:
 - `--max-time <duration>` — bound the run.
 - `--wait-async` — keep the run alive for its background jobs (below).
 - `--warn-cost <usd>` / `--max-cost <usd>` — warn at, or stop sending model requests from, a spend.
+- `--max-model-calls <n>` — limit the main loop's model calls per prompt.
 
 Print mode is single-shot by default: once its prompts are answered it disposes
 the session, which cancels background jobs the run started (`bash` or `task`
@@ -240,6 +242,8 @@ messages arrive in `message_end`, and opaque provider replay payloads are omitte
 Terminal turn failures produce a nonzero exit status in both text and JSON modes.
 A run stopped by `--max-cost` exits with status `3`: the cap message goes to
 stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
+A run stopped by `--max-model-calls` exits with status `4`: the limit message goes to
+stderr (a `model-call-cap` notice in JSON mode) and no answer is printed.
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.

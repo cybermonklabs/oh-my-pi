@@ -1460,7 +1460,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	);
 	const settleWatcher = new RpcSessionSettleWatcher(session, output, goalTurnScheduled);
 	const promptResults = new RpcPromptResults(session, output, goalTurnScheduled, {
-		costCapRefusal: () => session.costCapRefusal,
+		costCapRefusal: () => session.requestCapRefusal,
 		settledWithoutRun: () => void settleWatcher.check(),
 	});
 	const sessionEvents = new RpcSessionEventForwarder(output);

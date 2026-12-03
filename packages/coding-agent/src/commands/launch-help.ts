@@ -138,6 +138,10 @@ export const launchHelp = {
 			description:
 				"Stop sending model requests once the session's spend reaches this many USD; requests already in flight can finish past it (print mode exits 3)",
 		}),
+		"max-model-calls": Flags.string({
+			description:
+				"Limit the main loop's model calls per prompt, including automatic continuations (print mode exits 4)",
+		}),
 		"auto-approve": Flags.boolean({
 			aliases: ["yolo"],
 			description: "Auto-approve all tool calls (skip approval prompts)",
