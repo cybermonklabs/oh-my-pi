@@ -897,15 +897,13 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			],
 			["depleted by a short account-policy block", depletedRead("account-policy"), "confirm"],
 		] satisfies [string, ModelUsageHealth, "auto" | "confirm"][]) {
-			it(`passes over a model that refused in the turn in the check before a model call, to the model after it (${condition})`, async () => {
-				// The primary refuses, and the refusal walk moves to the fallback. The
-				// fallback is not spent, so the walk switches to it, and the check
-				// before its model call switches away from it. The fallback's own
-				// chain names `pi/default`, which resolves to the primary, and then
-				// the next fallback: the check passes over the primary, which refused
-				// in the turn, and the next fallback answers. No request reaches the
-				// fallback. The session has no confirmer, so `confirm` applies the
-				// fallback as `auto` does.
+			it(`passes over a model that refused in the turn and a fallback at its reserve, to the model after it (${condition})`, async () => {
+				// The primary refuses. The route choice passes over the fallback, which is at its reserve (or held by a
+				// short block) while a later candidate is not (SrcV6 ruling 30). The fallback's own chain names
+				// `pi/default`, which resolves to the primary, and then the next fallback: the primary refused in the
+				// turn and is passed over, and the next fallback answers. No request reaches the fallback, and the
+				// session moves only onto the next fallback. The session has no confirmer, so `confirm` applies the
+				// reserve rule as `auto` does.
 				stubUsageReads({ [formatModelString(FALLBACK)]: read });
 				const requestedModels: string[] = [];
 				const run = startSession(
@@ -928,7 +926,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 					formatModelString(PRIMARY),
 					formatModelString(NEXT_FALLBACK),
 				]);
-				expect(run.fallbacks).toEqual([formatModelString(FALLBACK), formatModelString(NEXT_FALLBACK)]);
+				expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK)]);
 				expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
 				expect(lastAssistant(run.session).stopReason).toBe("stop");
 			});
@@ -1348,16 +1346,14 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			};
 		}
 
-		// The walk sends no request to the spent target. It takes what the check
-		// before a model call would pick from the target: the model after it in
-		// the chain, which no credit holds back. With no model after the target,
-		// the credit counts as absent and the other Claude model, which the credit
-		// held back, answers.
+		// The walk sends no request to the spent target. A credit holds the same-provider Claude models back only
+		// while one of its targets can serve (SrcV6 ruling 31): with its only target spent, the credit counts as
+		// absent and the first open model of the chain answers.
 		for (const [order, chain, answer] of [
 			["the target first", chainOf(CREDIT_TARGET, OTHER_CLAUDE), OTHER_CLAUDE],
 			["the other model first", chainOf(OTHER_CLAUDE, CREDIT_TARGET), OTHER_CLAUDE],
 			["the target first, another provider last", chainOf(CREDIT_TARGET, OTHER_CLAUDE, FALLBACK), OTHER_CLAUDE],
-			["the other model first, another provider last", chainOf(OTHER_CLAUDE, CREDIT_TARGET, FALLBACK), FALLBACK],
+			["the other model first, another provider last", chainOf(OTHER_CLAUDE, CREDIT_TARGET, FALLBACK), OTHER_CLAUDE],
 		] as const) {
 			it(`steps a refusal past its spent fallback-credit target to the next model (${order})`, async () => {
 				stubUsageReads({ [formatModelString(CREDIT_TARGET)]: depletedRead("usage") });
@@ -1479,33 +1475,10 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			return { run, requestedModels };
 		}
 
-		it("keeps holding the same-provider Claude models for a live credit whose targets are not in the chain", async () => {
-			// No fallback the walk reaches is spent, so the credit stays live and the
-			// walk passes over the Claude model that cannot redeem it.
+		it("lets the other Claude model serve when no credit target is in the chain", async () => {
+			// No target of the live credit can serve (none is a candidate), so the credit holds nothing back
+			// (SrcV6 ruling 31) and the other Claude model answers.
 			const { run, requestedModels } = await runCreditRefusal(chainOf(OTHER_CLAUDE), {});
-
-			expect(requestedModels).toEqual([
-				formatModelString(FABLE),
-				formatModelString(FABLE),
-				formatModelString(FABLE),
-			]);
-			expect(run.fallbacks).toEqual([]);
-			expect(modelOf(run.session)).toBe(formatModelString(FABLE));
-			// The refusal ends the turn. The session drops it from the active
-			// context and keeps it as the last assistant message.
-			const refusal = run.session.getLastAssistantMessage();
-			expect(refusal?.stopReason).toBe("error");
-			expect(refusal?.stopDetails?.type).toBe("refusal");
-		});
-
-		it("answers on the model after a spent first target, ahead of the next target", async () => {
-			// The walk sends no request to the spent target. The check before a model
-			// call would pick the model after it in the chain, which no credit holds
-			// back, so the other Claude model answers before Opus 5 is reached.
-			const { run, requestedModels } = await runCreditRefusal(
-				chainOf(CREDIT_TARGET, OTHER_CLAUDE, NEXT_CREDIT_TARGET),
-				{ [formatModelString(CREDIT_TARGET)]: depletedRead("usage") },
-			);
 
 			expect(requestedModels).toEqual([
 				formatModelString(FABLE),
@@ -1515,6 +1488,25 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			]);
 			expect(run.fallbacks).toEqual([formatModelString(OTHER_CLAUDE)]);
 			expect(modelOf(run.session)).toBe(formatModelString(OTHER_CLAUDE));
+			expect(lastAssistant(run.session).stopReason).toBe("stop");
+		});
+
+		it("holds the other Claude model back for the next credit target after a spent first target", async () => {
+			// The walk sends no request to the spent target. Opus 5, the credit's next target, can serve, so the
+			// credit still holds the other Claude model back (SrcV6 ruling 31) and Opus 5 answers.
+			const { run, requestedModels } = await runCreditRefusal(
+				chainOf(CREDIT_TARGET, OTHER_CLAUDE, NEXT_CREDIT_TARGET),
+				{ [formatModelString(CREDIT_TARGET)]: depletedRead("usage") },
+			);
+
+			expect(requestedModels).toEqual([
+				formatModelString(FABLE),
+				formatModelString(FABLE),
+				formatModelString(FABLE),
+				formatModelString(NEXT_CREDIT_TARGET),
+			]);
+			expect(run.fallbacks).toEqual([formatModelString(NEXT_CREDIT_TARGET)]);
+			expect(modelOf(run.session)).toBe(formatModelString(NEXT_CREDIT_TARGET));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 

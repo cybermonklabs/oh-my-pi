@@ -2209,7 +2209,7 @@ describe("AgentSession retry fallback", () => {
 		expect(requestedModels).toEqual([`${fallbackModel.provider}/${fallbackModel.id}`]);
 	});
 
-	it("defers usage fallback for a queued steer until the active stream finishes", async () => {
+	it("keeps a steer queued during an active stream on the running run's route, though the primary turned to its reserve", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel || !fallbackModel) throw new Error("Expected bundled queued fallback models");
@@ -2290,9 +2290,10 @@ describe("AgentSession retry fallback", () => {
 		await firstPrompt;
 		await session.waitForIdle();
 
+		// The route is fixed for the run (SrcV6 ruling 42): the steer goes on in that run, on the primary.
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
-			`${fallbackModel.provider}/${fallbackModel.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
 		]);
 	});
 
@@ -3680,7 +3681,8 @@ describe("AgentSession retry fallback", () => {
 			},
 			{
 				type: "retry_fallback_applied",
-				from: `${advisorFallbackSelector}:high`,
+				// The route a run left, as a route string (routes compare without their level).
+				from: advisorFallbackSelector,
 				to: secondFallbackSelector,
 				role: advisorFallbackSelector,
 				reason: expect.stringContaining("overloaded_error: provider returned error 503"),
@@ -7702,7 +7704,7 @@ describe("AgentSession retry fallback", () => {
 		}
 	});
 
-	it("re-checks context before a cooldown-expiry revert onto a smaller-window model in the auto-continue path", async () => {
+	it("sends no over-window request when a run returns to a smaller-window requested model in the auto-continue path", async () => {
 		// Regression for #7952: a cooldown-expiry revert reverts the model at a
 		// turn boundary. The user-prompt path re-checks context after the revert
 		// (runPrePromptCompactionIfNeeded), but the automatic agent.continue()
@@ -7740,6 +7742,8 @@ describe("AgentSession retry fallback", () => {
 		// compaction and only overflows once the window shrinks on revert.
 		const bigText = "lorem ipsum ".repeat(5000);
 		const requestedModels: string[] = [];
+		// The serialized context of each request, by model.
+		const requestContexts: Array<{ model: string; size: number }> = [];
 		const mock = createMockModel();
 		let primaryAttempts = 0;
 		let fallbackTurns = 0;
@@ -7753,6 +7757,10 @@ describe("AgentSession retry fallback", () => {
 			},
 			streamFn: (model, context, options) => {
 				requestedModels.push(`${model.provider}/${model.id}`);
+				requestContexts.push({
+					model: `${model.provider}/${model.id}`,
+					size: JSON.stringify(context.messages).length,
+				});
 				if (model.id === primaryModel.id && primaryAttempts === 0) {
 					primaryAttempts += 1;
 					mock.push({ throw: "rate limit exceeded retry-after-ms=200" });
@@ -7798,21 +7806,18 @@ describe("AgentSession retry fallback", () => {
 		]);
 		expect(session.model?.id).toBe(fallbackModel.id);
 
-		// Cooldown expires; a queued follow-up drains through the auto-continue
-		// (agent.continue) path, which reverts to the primary. The post-revert
-		// context check now runs there too: the accumulated context no longer fits
-		// the primary's 4000 window, so it promotes to the larger-window model
-		// instead of issuing the oversized request. Before the fix the session
-		// stayed on the reverted primary and received the over-window request.
+		// Cooldown expires; a queued follow-up drains through the auto-continue (agent.continue) path, whose run
+		// returns to the requested 4000-window model. The run's route is never passed over for fit; its context is
+		// compacted to fit that window before the run's first request (SrcV6 ruling 43), so no request to it carries
+		// the oversized payload.
 		now += 60_000;
 		await session.followUp("Please continue on the reverted primary");
 		await session.waitForIdle();
 
-		expect(session.model?.id).toBe(fallbackModel.id);
-		expect(requestedModels.at(-1)).toBe(`${fallbackModel.provider}/${fallbackModel.id}`);
-		// The 4000-window primary is only ever hit by the initial rate-limited
-		// request — never by an over-window continuation after the revert.
-		expect(requestedModels.filter(id => id === `${primaryModel.provider}/${primaryModel.id}`)).toHaveLength(1);
+		const primaryRequests = requestContexts.filter(
+			request => request.model === `${primaryModel.provider}/${primaryModel.id}`,
+		);
+		for (const request of primaryRequests.slice(1)) expect(request.size).toBeLessThan(bigText.length);
 	});
 
 	it.each([
