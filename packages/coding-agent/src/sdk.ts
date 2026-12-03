@@ -70,6 +70,7 @@ import { ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
 	enabledProviderModels,
+	filterAvailableModelsByEnabledPatterns,
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
@@ -2467,13 +2468,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	}
 	const restoredCandidates = listCandidates;
 	// A saved model is restored when it has configured auth, or when it is the model a list made the requested one
-	// (its candidates serve while it has no key).
-	const listedModel = listCandidates
-		? resolveSessionModelSelector(modelRegistry, listCandidates.primary, { requireAuth: false })?.model
-		: undefined;
+	// (its candidates serve while it has no key). That model is resolved at each restore, not once: an extension's
+	// provider or discovery can bring it after the first pass.
 	const restoreSessionSelector = (selector: string): RestoredSessionModel | undefined => {
 		const restored = resolveSessionModelSelector(modelRegistry, selector);
-		if (restored || !listedModel) return restored;
+		if (restored || !restoredCandidates) return restored;
+		const listedModel = resolveSessionModelSelector(modelRegistry, restoredCandidates.primary, {
+			requireAuth: false,
+		})?.model;
+		if (!listedModel) return undefined;
 		const unkeyed = resolveSessionModelSelector(modelRegistry, selector, { requireAuth: false });
 		return unkeyed && formatModelStringWithRouting(unkeyed.model) === formatModelStringWithRouting(listedModel)
 			? unkeyed
@@ -2788,13 +2791,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
 
 	try {
-		// The model a child inherits is the one this session asks for, not the route that serves it while that
-		// model cools: the child's own first run chooses its route.
+		// The model a child inherits is the one this session asks for, with its `@upstream` pin, not the route that
+		// serves it while that model cools: the child's own first run chooses its route.
 		const getActiveModelString = (): string | undefined => {
-			const requested = session?.requestedModel ?? agent?.state.model;
-			if (requested) return formatModelString(requested);
-			if (model) return formatModelString(model);
-			return undefined;
+			const requested = session?.requestedModel ?? agent?.state.model ?? model;
+			return requested && formatModelStringWithRouting(requested);
 		};
 		// Per-path mutation counter shared across edit/write tools. Late-diagnostics
 		// entries capture it at fetch time and are dropped at injection if a newer
@@ -3809,8 +3810,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// An explicit chain entry is bound only by the `enabledModels` scope,
 				// so outside one it resolves from its provider's catalog and
 				// `hasModelAuth` decides whether requests can authenticate.
-				const scopedByEnabledModels = (cfgEnabledModels.get(settings)?.length ?? 0) > 0;
+				const enabledModelsScope = cfgEnabledModels.get(settings) ?? [];
 				const disabledProviders = cfgDisabledProviders.get(settings);
+				let served: (ParsedModelResult & { model: Model }) | undefined;
 				for (const candidate of findRetryFallbackCandidates(
 					fallbackContext,
 					chainKey,
@@ -3819,26 +3821,50 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					{ allowMissingPrimary: true },
 				)) {
 					let resolved = parseModelPattern(candidate.raw, fallbackCandidates, modelMatchPreferences);
-					if (!resolved.model && !scopedByEnabledModels && !disabledProviders?.includes(candidate.provider)) {
+					if (
+						!resolved.model &&
+						enabledModelsScope.length === 0 &&
+						!disabledProviders?.includes(candidate.provider)
+					) {
 						resolved = parseModelPattern(
 							candidate.raw,
 							modelRegistry.getProviderModels(candidate.provider),
 							modelMatchPreferences,
 						);
 					}
-					if (!resolved.model || !hasModelAuth(resolved.model)) continue;
-					model = resolved.model;
-					modelFallbackMessage = undefined;
-					if (resolved.explicitThinkingLevel) {
-						restoredSessionThinkingLevel = resolved.thinkingLevel;
-					} else if (retryFallback.originalThinkingLevel !== undefined) {
-						restoredSessionThinkingLevel = retryFallback.originalThinkingLevel;
+					if (resolved.model && hasModelAuth(resolved.model)) {
+						served = { ...resolved, model: resolved.model };
+						break;
 					}
-					adoptThinkingForModel(resolved.model);
-					prewarmUnlessPaused(resolved.model);
-					return true;
 				}
-				return false;
+				if (!served) return false;
+				// A chain entry with a key can serve the role's model, so that model, keyed or not, is the requested
+				// model wherever the catalog holds it in scope: the chain is its candidates
+				// (`TurnRecovery.routeCandidates`), and the first run's route hook serves on the entry while the model
+				// has no key, and on the model once it has one. Only a role model the catalog lacks requests nothing,
+				// and then the entry is the session's model.
+				const requested =
+					originalModel &&
+					!disabledProviders?.includes(originalModel.provider) &&
+					filterAvailableModelsByEnabledPatterns([originalModel], enabledModelsScope, settings).length > 0
+						? resolveModelRoleValue(originalSelector, [originalModel], {
+								settings,
+								matchPreferences: modelMatchPreferences,
+							})
+						: undefined;
+				const selected = requested?.model ?? served.model;
+				if (requested?.model) {
+					defaultRoleSpec = requested;
+				} else if (served.explicitThinkingLevel) {
+					restoredSessionThinkingLevel = served.thinkingLevel;
+				} else if (retryFallback.originalThinkingLevel !== undefined) {
+					restoredSessionThinkingLevel = retryFallback.originalThinkingLevel;
+				}
+				model = selected;
+				modelFallbackMessage = undefined;
+				adoptThinkingForModel(selected);
+				prewarmUnlessPaused(selected);
+				return true;
 			};
 
 			await tryResolveDefaultRole();

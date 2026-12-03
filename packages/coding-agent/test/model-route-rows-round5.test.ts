@@ -35,7 +35,6 @@ import {
 	routeOf,
 	routesOf,
 	rpcPrompt,
-	runTaskSubagent,
 	SOL_ROUTE,
 	seedTurns,
 	settle,
@@ -44,6 +43,7 @@ import {
 	turn,
 	useRouteRows,
 } from "./helpers/model-route-rows";
+import { spawnTaskThenRunAgain } from "./helpers/model-route-rows-startup";
 
 const rows = useRouteRows({
 	name: "model-route-rows-round5",
@@ -417,15 +417,19 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		expect(live.getAdvisorStatusOverview().advisors[0]?.status).toBe("error");
 	});
 
-	it("round 5, finding 15 (keep a working listed model reachable during task startup): a task on [A, B] whose A has an unusable key and no chain runs on B", async () => {
-		const run = await runTaskSubagent({
+	it("round 5, finding 15 (keep a working listed model reachable during task startup): a task on [A, B] whose A has an unusable key and no chain runs on B, saves A, and goes to A once A's key works", async () => {
+		const run = await spawnTaskThenRunAgain({
 			modelOverride: ["mock/route-a", "mock/route-b"],
-			ids: ["route-a", "route-b"],
-			unusableKeys: ["route-a"],
+			models: [
+				{ provider: "mock", id: "route-a", key: "unusable" },
+				{ provider: "mock", id: "route-b", key: "working" },
+			],
+			workingLater: ["mock/route-a"],
 			// A named model may fall back past its list (`task.namedModelFallback`), and A's model-keyed chain is
 			// configured empty: at 756d44ac preflight finds B but reports A's failed key (model-resolver.ts:1949), the
 			// executor drops B for the startup's deferred resolution (executor.ts:4725-4732, chain fallback on at
-			// subagent-session-options.ts:717), and startup refuses on A's empty chain (sdk.ts:3645-3649).
+			// subagent-session-options.ts:717), and startup refuses on A's empty chain (sdk.ts:3645-3649). A child that
+			// adopted B for good would save B and stay on it once A's key works.
 			settings: {
 				"task.namedModelFallback": true,
 				"retry.modelFallback": true,
@@ -433,11 +437,12 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 			},
 		});
 
-		expect({ exitCode: run.exitCode, error: run.error, requests: run.requests }).toEqual({
-			exitCode: 0,
-			error: undefined,
-			requests: ["route-b"],
+		expect(run.spawn).toEqual({ exitCode: 0, error: undefined, requests: ["mock/route-b"] });
+		expect({ spawnSpecModel: run.spawnSpecModel, savedDefault: run.savedDefault }).toEqual({
+			spawnSpecModel: "mock/route-a",
+			savedDefault: "mock/route-a",
 		});
+		expect(run.later).toEqual({ exitCode: 0, error: undefined, requests: ["mock/route-a"] });
 	}, 30_000);
 
 	it("round 5, finding 16 (resume a session whose preferred model still lacks a key): a session started on [A, B] with A keyless resumes headless, asks for A and serves on B", async () => {

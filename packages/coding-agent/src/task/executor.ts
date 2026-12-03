@@ -42,6 +42,8 @@ import {
 } from "@oh-my-pi/pi-tui/render/render-utils";
 import { type EditMode, getEditInputPaths } from "@oh-my-pi/pi-tui/tools/edit";
 import {
+	disabledProviderIds,
+	enabledProviderModels,
 	formatModelStringWithRouting,
 	formatUnauthenticatedNamedModelsError,
 	resolveAgentAdvisorRolePattern,
@@ -4724,10 +4726,22 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const { primaryAuthFailed, warning: modelResolutionWarning } = resolution;
 			// A list makes its first model the requested one, with or without a key: a later entry (or the
 			// parent's model) the preflight found working is a candidate of that request, which session creation
-			// installs, not the request itself.
+			// installs, not the request itself. The first entry names the model it resolves to among the models with
+			// configured auth, else among every enabled model, as session creation resolves a list: a model with no
+			// credential configured at all is still the requested one.
 			const firstListed =
 				modelPatterns.length > 1 && !options.perCallModelGrants
-					? resolveModelOverride([modelPatterns[0]], modelRegistry, settings).model
+					? (resolveModelOverride([modelPatterns[0]], modelRegistry, settings).model ??
+						(typeof modelRegistry.getAll === "function"
+							? resolveModelOverride(
+									[modelPatterns[0]],
+									{
+										getAvailable: () =>
+											enabledProviderModels(modelRegistry.getAll(), disabledProviderIds(settings)),
+									},
+									settings,
+								).model
+							: undefined))
 					: undefined;
 			const servedByLaterEntry =
 				firstListed !== undefined &&
