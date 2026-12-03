@@ -6901,7 +6901,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			const resolvedInterruptedToolTurn = this.#recovery.classifyResolvedInterruptedToolTurn(msg);
-			if (this.#recovery.isRetryableReasonlessAbort(msg) || resolvedInterruptedToolTurn === "reasonless-abort") {
+			// MUTANT 1 (control of row (i)): repeat a context overflow on the same route without walking or cooling.
+			if (
+				this.#recovery.isRetryableReasonlessAbort(msg) ||
+				resolvedInterruptedToolTurn === "reasonless-abort" ||
+				AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)
+			) {
 				const didRetry = await this.#recovery.handleRetryableError(
 					msg,
 					resolvedInterruptedToolTurn === "reasonless-abort"
