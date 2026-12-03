@@ -444,21 +444,19 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 			seed: manager => {
 				seedRemoteCompaction(manager, sol, REMOTE_TURNS);
 				manager.appendMessage({ role: "user", content: "Take a note", timestamp: Date.now() });
-				manager.appendMessage(tail);
 			},
 			answer: () => ({ content: ["answered by Claude"] }),
 		});
+		// The run before stopped after Sol's reply and before its tool call ran: the reply is the agent's last
+		// message, its call unpaired (a stored branch drops such a call, so a rebuild from it loses the tail).
+		live.sessionManager.appendMessage(tail);
+		live.agent.appendMessage(tail);
 
-		const tailBefore = live.agent.state.messages.at(-1);
-		// A session resumed with a tail of unpaired tool calls goes on by running them (`Agent.continue`).
+		// A run goes on from such a tail by running its calls (`Agent.continue`), on the route its hook chooses.
 		await live.agent.continue();
 		await live.waitForIdle();
 
-		expect({ tailBefore: tailBefore?.role, executed, routes: routesOf(requests) }).toEqual({
-			tailBefore: "assistant",
-			executed: ["call-tail-1"],
-			routes: [OPUS_ROUTE],
-		});
+		expect({ executed, routes: routesOf(requests) }).toEqual({ executed: ["call-tail-1"], routes: [OPUS_ROUTE] });
 		const sent = requestText(requests[0]);
 		expect(sent).toContain("call-tail-1");
 		expect(sent).toContain("TAIL-RESULT");
@@ -518,8 +516,7 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 		expect(storedOnBranch(live, "Nothing can serve this")).toBe(true);
 	});
 
-	it("open item 3 (the advisor and a side request take the same choice): with Sol cooling, the advisor's batch and a compaction's summary go to Claude", async () => {
-		rows.registry.suppressSelector(SOL_ROUTE, Date.now() + HOUR_MS);
+	it("open item 3 (the advisor and a side request take the same choice): with Sol cooling, a compaction's summary and the advisor's batch go to Claude", async () => {
 		const { live, requests, calls } = rows.session({
 			model: rows.sol,
 			chains: { ...SOL_TO_OPUS, advisor: [OPUS_ROUTE] },
@@ -534,9 +531,12 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 			answer: () => ({ content: ["answered"] }),
 		});
 		expect(live.setAdvisorEnabled(true)).toBe(true);
+		// Another session cooled Sol while this one is idle on it: its next side request asks for Sol.
+		rows.registry.suppressSelector(SOL_ROUTE, Date.now() + HOUR_MS);
+		expect(live.model?.id).toBe(rows.sol.id);
 
-		await advisorBatch(live, "Review this turn");
 		await live.compact();
+		await advisorBatch(live, "Review this turn");
 
 		expect(calls.filter(route => route === SOL_ROUTE)).toEqual([]);
 		const by = (who: RouteRequest["by"]) => routesOf(requests.filter(request => request.by === who));

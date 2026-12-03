@@ -546,9 +546,117 @@ export async function advisorBatch(live: AgentSession, text: string): Promise<vo
 	}
 }
 
-const realNow = Date.now.bind(Date);
-/** Moves the clock the router reads (`Date.now`) to `at` (epoch ms); it goes on ticking from there. */
+/**
+ * Moves the clock to `at` (epoch ms): the system time (`setSystemTime`, which code that keeps its own
+ * reference to `Date.now` reads, as the cyber_policy closure does) and `Date.now`, which goes on ticking.
+ */
 export function clockAt(at: number): void {
-	const offset = at - realNow();
-	vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+	setSystemTime(new Date(at));
+	const base = performance.now();
+	vi.spyOn(Date, "now").mockImplementation(() => at + Math.floor(performance.now() - base));
+}
+
+/** A task subagent's run (`runSubprocess`, as the task tool starts one): what it sent and where it saved its model. */
+export interface TaskRun {
+	exitCode: number;
+	error: string | undefined;
+	/** The mock model ids that received a request, in order. */
+	requests: string[];
+	/** The model the child's transcript saves as its default (`provider/id`). */
+	savedDefault: string | undefined;
+}
+
+/**
+ * Runs a task subagent on `modelOverride` (a list names its candidates), over mock models `ids` (provider
+ * `mock`, every one keyed); a model whose id is in `unusableKeys` has a configured key that resolves to
+ * none. Every request is answered.
+ */
+export async function runTaskSubagent(options: {
+	modelOverride: string | string[];
+	ids: readonly string[];
+	unusableKeys?: readonly string[];
+}): Promise<TaskRun> {
+	const envKeys = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+	const savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+	const setEnv = (key: string, value: string | undefined): void => {
+		if (value === undefined) {
+			delete process.env[key];
+			delete Bun.env[key];
+		} else {
+			process.env[key] = value;
+			Bun.env[key] = value;
+		}
+	};
+	const root = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-model-route-rows-task-"));
+	const home = path.join(root, "home");
+	const cwd = path.join(home, "work");
+	await fsp.mkdir(cwd, { recursive: true });
+	setEnv("HOME", home);
+	vi.spyOn(os, "homedir").mockReturnValue(home);
+	setAgentDir(path.join(home, ".omp", "agent"));
+	AgentRegistry.resetGlobalForTests();
+	AgentLifecycleManager.resetGlobalForTests();
+	const authStorage = createInMemoryAuthStorage();
+	authStorage.keys.setRuntime("mock", "mock-test-key");
+	const modelRegistry = new ModelRegistry(authStorage);
+	const requests: string[] = [];
+	const mocks = options.ids.map(id =>
+		createMockModel({
+			id,
+			handler: () => {
+				requests.push(id);
+				return { content: [`done by ${id}`] };
+			},
+		}),
+	);
+	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [...mocks, ...catalogAvailable(kind)]);
+	const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+	vi.spyOn(modelRegistry, "getApiKey").mockImplementation((model, sessionId, keyOptions) =>
+		options.unusableKeys?.includes(model.id) ? Promise.resolve(undefined) : getApiKey(model, sessionId, keyOptions),
+	);
+	const sessionFile = path.join(root, "child.jsonl");
+	try {
+		const result = await runSubprocess({
+			cwd,
+			agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
+			task: "Review the change and report.",
+			index: 0,
+			id: "Reviewer",
+			modelOverride: options.modelOverride,
+			parentAgentId: MAIN_AGENT_ID,
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({
+				"task.agentIdleTtlMs": 0,
+				"async.enabled": false,
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 1,
+				"todo.enabled": false,
+				"todo.reminders": false,
+				"advisor.enabled": false,
+			}),
+			cyberPolicyClosure: new CyberPolicyClosure(),
+			sessionFile,
+			structured: false,
+			enableLsp: false,
+			enableMCP: false,
+			enableIrc: false,
+		});
+		let savedDefault: string | undefined;
+		if (fs.existsSync(sessionFile)) {
+			savedDefault = (await SessionManager.open(sessionFile)).buildSessionContext().models.default;
+		}
+		return { exitCode: result.exitCode, error: result.error, requests, savedDefault };
+	} finally {
+		await AgentLifecycleManager.global().dispose();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+		for (const key of envKeys) setEnv(key, savedEnv[key]);
+		__resetDirsFromEnvForTests();
+		AgentStorage.close();
+		closeModelCache();
+		authStorage.close();
+		await removeWithRetries(root);
+	}
 }

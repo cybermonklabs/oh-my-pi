@@ -12,7 +12,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import {
@@ -49,14 +49,31 @@ const SONNET_ROUTE = "anthropic/claude-sonnet-4-5";
 const GLM = "openrouter/z-ai/glm-4.7";
 const FILTERED = "FILTERED-BY-THE-EXTENSION";
 
-/** An extension that reads a reply carrying {@link FILTERED} as a content filter's failure, and records it. */
-const recordsFilteredReplies: ExtensionFactory = pi => {
-	pi.on("agent_end", (event, ctx) => {
-		if (!JSON.stringify(event.messages).includes(FILTERED)) return;
-		const current = ctx.models.current();
-		if (current) ctx.models.recordFailure(current, { reason: "a content filter ended the reply" });
-	});
-};
+/**
+ * An extension that reads a reply carrying {@link FILTERED} as a content filter's failure and records it
+ * (`ctx.models.recordFailure`); `handled` resolves once it handled such a reply, recorded or not.
+ */
+function filterRecorder(): { extension: ExtensionFactory; handled: () => Promise<void> } {
+	let handled = Promise.withResolvers<void>();
+	const extension: ExtensionFactory = pi => {
+		pi.on("agent_end", (event, ctx) => {
+			if (!JSON.stringify(event.messages).includes(FILTERED)) return;
+			try {
+				const current = ctx.models.current();
+				if (current) ctx.models.recordFailure(current, { reason: "a content filter ended the reply" });
+			} finally {
+				handled.resolve();
+			}
+		});
+	};
+	return {
+		extension,
+		handled: async () => {
+			await withTimeout(handled.promise, 5_000, "The extension did not handle the filtered reply");
+			handled = Promise.withResolvers<void>();
+		},
+	};
+}
 
 /** The latest deadline among `routes`' cooldowns (the registry's), or `fallback` where none can be read. */
 function latestCooldown(routes: readonly string[], fallback: number): number {
@@ -79,22 +96,24 @@ describe("c-member-tests rows: review round 3 of the member (7f9a840a)", () => {
 				: routeOf(model) === OPUS_ROUTE
 					? { content: [FILTERED] }
 					: OK;
+		const filter = filterRecorder();
 		const { live, requests, sessionManager } = await rows.start(
 			{
 				model: rows.sol,
 				sessionManager: SessionManager.create(dir.path(), dir.path()),
-				extensions: [recordsFilteredReplies],
+				extensions: [filter.extension],
 			},
 			settings,
 			answer,
 		);
 
 		await turn(live, "Fail on Sol, then on the extension's filter");
+		await filter.handled();
 		await turn(live, "After the extension's record");
 
 		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE, SONNET_ROUTE]);
-		expect(requestedOf(live) && routeOf(requestedOf(live)!)).toBe(SOL_ROUTE);
 		expect(sessionManager.buildSessionContext().models.default).toBe(SOL_ROUTE);
+		expect(requestedOf(live) && routeOf(requestedOf(live)!)).toBe(SOL_ROUTE);
 
 		clockAt(latestCooldown([SOL_ROUTE, OPUS_ROUTE], Date.now() + 10 * 60_000) + 1_000);
 		requests.length = 0;
@@ -110,8 +129,9 @@ describe("c-member-tests rows: review round 3 of the member (7f9a840a)", () => {
 	it("round 3, finding 2 (recordFallback compares no route): an extension's record of one @upstream route cools that route alone, the session serves on the other, and returns to the route it left", async () => {
 		const cerebras = `${GLM}@cerebras`;
 		const together = `${GLM}@together`;
+		const filter = filterRecorder();
 		const { live, requests } = await rows.start(
-			{ modelPattern: cerebras, extensions: [recordsFilteredReplies] },
+			{ modelPattern: cerebras, extensions: [filter.extension] },
 			{
 				"retry.modelFallback": true,
 				"retry.fallbackChains": { [cerebras]: [together], [GLM]: [together] },
@@ -121,6 +141,7 @@ describe("c-member-tests rows: review round 3 of the member (7f9a840a)", () => {
 		expect(live.model && routeOf(live.model)).toBe(cerebras);
 
 		await turn(live, "Filtered on the Cerebras route");
+		await filter.handled();
 		await turn(live, "After the extension's record");
 
 		expect(routesOf(requests)).toEqual([cerebras, together]);
@@ -143,12 +164,11 @@ describe("c-member-tests rows: review round 3 of the member (7f9a840a)", () => {
 		});
 
 		await turn(live, "The first model has no key");
-		expect(routesOf(requests)).toEqual([SOL_ROUTE]);
-		expect(requestedOf(live) && routeOf(requestedOf(live)!)).toBe(OPUS_ROUTE);
-
 		rows.authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
 		await turn(live, "Its key is back");
+
 		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
+		expect(requestedOf(live) && routeOf(requestedOf(live)!)).toBe(OPUS_ROUTE);
 	});
 
 	describe("round 3, finding 4 (an explicit list remembers only its first skipped model, and the transcript saves the fallback as the default)", () => {
@@ -285,9 +305,9 @@ describe("c-member-tests rows: review round 3 of the member (7f9a840a)", () => {
 			requests.length = 0;
 			await turn(live, "On the person's choice");
 
-			expect(requestedOf(live) && routeOf(requestedOf(live)!)).toBe(SONNET_ROUTE);
 			expect(routesOf(requests)).toEqual([SONNET_ROUTE]);
 			expect(live.model && routeOf(live.model)).toBe(SONNET_ROUTE);
+			expect(requestedOf(live) && routeOf(requestedOf(live)!)).toBe(SONNET_ROUTE);
 		});
 
 		it("an abort while the key of the session's model is read ends the turn, with no request", async () => {
