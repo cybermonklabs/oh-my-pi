@@ -894,7 +894,12 @@ export class ModelRegistry {
 				else this.#invalidateLocalProviderCommandConfigs(change.provider);
 				return;
 			case "cooldowns":
-				this.#suppressedSelectors = new Map(change.entries.map(([key, entry]) => [key, { ...entry }]));
+				// The owner's deadlines beside this mirror's own: one this mirror recorded that has not reached the
+				// owner yet stands until a later deadline of the owner's replaces it.
+				for (const [key, entry] of change.entries) this.#keepLaterCooldown(key, entry.untilMs, entry.cause);
+				return;
+			case "clearCooldowns":
+				this.#suppressedSelectors.clear();
 				return;
 		}
 	}
@@ -4799,22 +4804,24 @@ export class ModelRegistry {
 	 * (`model-router.ts`) is the writer. Of two deadlines of one selector the later stands, here and at
 	 * the owner, which receives every worker's write and compares it with its own record, so a shorter
 	 * cooldown that arrives last never shortens a longer one. Every thread of the process reads one
-	 * record: a worker's mirror forwards the write to its owner, and the owner sends its record to every
-	 * mirror (`cooldowns` changes), so a subagent in a worker thread and its root see each other's
-	 * cooldowns.
+	 * record: a worker's mirror forwards the write to its owner, and the owner sends each deadline it
+	 * keeps to every mirror (`cooldowns` changes), so a subagent in a worker thread and its root see each
+	 * other's cooldowns. A mirror keeps the later of the owner's deadline and its own for each selector:
+	 * an owner change sent before the worker's write reached the owner never hides that write.
 	 */
 	suppressSelector(selector: string, untilMs: number, cause?: string): void {
 		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
-		const existing = this.#suppressedSelectors.get(key);
-		if (existing && existing.untilMs >= untilMs && existing.untilMs > Date.now()) return;
-		this.#suppressedSelectors.set(key, { untilMs, cause });
+		if (!this.#keepLaterCooldown(key, untilMs, cause)) return;
 		this.#owner?.suppressSelector(key, untilMs, cause);
-		this.#recordCooldowns();
+		this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, { untilMs, cause }]] });
 	}
 
-	/** Owner only: send the cooldown record to the mirrors, as one change that replaces theirs. */
-	#recordCooldowns(): void {
-		this.#recordMirrorChange({ kind: "cooldowns", entries: [...this.#suppressedSelectors] });
+	/** Records `key`'s cooldown unless a running one ends as late or later; whether it recorded it. */
+	#keepLaterCooldown(key: string, untilMs: number, cause: string | undefined): boolean {
+		const existing = this.#suppressedSelectors.get(key);
+		if (existing && existing.untilMs >= untilMs && existing.untilMs > Date.now()) return false;
+		this.#suppressedSelectors.set(key, { untilMs, cause });
+		return true;
 	}
 
 	/**
@@ -4867,7 +4874,7 @@ export class ModelRegistry {
 	clearSuppressedSelectors(): void {
 		this.#suppressedSelectors.clear();
 		this.#owner?.clearSuppressedSelectors();
-		this.#recordCooldowns();
+		this.#recordMirrorChange({ kind: "clearCooldowns" });
 	}
 }
 
@@ -4939,11 +4946,13 @@ type ModelRegistryMirrorChangeInput =
 	| { readonly kind: "reload" }
 	/** Owner dropped cached `!command` results (one provider's, or all when `provider` is undefined). */
 	| { readonly kind: "invalidateCommands"; readonly provider: string | undefined }
-	/** The owner's whole cooldown record (`suppressSelector`), which replaces the mirror's. */
+	/** Deadlines of the owner's cooldown record (`suppressSelector`): a mirror keeps the later one of each selector. */
 	| {
 			readonly kind: "cooldowns";
 			readonly entries: readonly (readonly [string, { readonly untilMs: number; readonly cause?: string }])[];
-	  };
+	  }
+	/** The owner cleared its cooldown record (`clearSuppressedSelectors`): every mirror clears its own. */
+	| { readonly kind: "clearCooldowns" };
 
 /** A runtime change of an owner registry, as {@link ModelRegistry.applyMirrorBatch} replays it. */
 export type ModelRegistryMirrorChange = ModelRegistryMirrorChangeInput & { readonly seq: number };
