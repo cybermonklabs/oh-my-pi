@@ -25,12 +25,16 @@ cybermonklabs/legion:
 - Member squashed onto spike 1c5d4f73aa (tree 07ccbf0c34131a80ea95d572f229d43be1e576c8 == e1ed99a732) and force-pushed with lease to legion/LINUX-2309-v6 = 9aa51ddd12.
 - Item 2 (#6849 and #6878): all Go Jobs collected/run, head vs control diffs verified (0 head-only failures), both PR bodies updated, c-legion-tests recorded at both heads.
 
-### Running Jobs at squashed head 9aa51ddd12 (228 files + check:types + 73 rows)
-- r2309v6-sq-p00: job/linux-2309-omp-test-hjcmx (79 files)
-- r2309v6-sq-p01a: job/linux-2309-omp-test-m2wf6 (35 files)
-- r2309v6-sq-p01b: job/linux-2309-omp-test-fjl2c (38 files)
-- r2309v6-sq-p02: job/linux-2309-omp-test-647wk (76 files, --check)
-- r2309v6-sq-rows: job/linux-2309-omp-test-8btx4 (4 row files, 73 rows)
+- Full run at squashed head `9aa51ddd12` (228 files + check:types + 73 rows):
+  - `r2309v6-sq-rows` (`8btx4`): 73 pass, 0 fail (4 row files)
+  - `r2309v6-sq-p00` (`hjcmx`): 1095 pass, 6 skip, 0 fail (79 files)
+  - `r2309v6-sq-p01a2` (`ckxk4`): 662 pass, 1 fail (35 files; 1 unchanged `snapcompact-trigger-room` 5s timeout at 5308ms); `r2309v6-sq-snap` (`k56ph`): 20 pass, 0 fail (1 file)
+  - `r2309v6-sq-p01b` (`fjl2c`): 305 pass, 7 skip, 0 fail (38 files)
+  - `r2309v6-sq-p02` (`647wk`, `--check`): 1045 pass, 83 skip, 0 fail, 102 snapshots, `check:types` exit 0 (5,572 files)
+- Item 3: one reply posted on LINUX-2309 to 5efa4128: `dispatch://LINUX-2309/comment/ab01a2d0-3cb7-4f07-8300-8d8726d4f61c`.
+
+### Running Jobs
+- none.
 
 ### Left
-- Collect the 5 squashed-head Jobs above, post the one reply on LINUX-2309 to 5efa4128, update this README, clean up $TMPDIR/r2309w.
+- none (ready for next-family review of `9aa51ddd12` and merge of #6849 / #6878).
