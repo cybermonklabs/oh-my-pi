@@ -1064,7 +1064,7 @@ Set `session.maxModelCalls` to a positive integer to limit how many times one pr
 
 Each submission through the session's prompt entry points starts at zero when it claims the agent, whether it comes from a person, an RPC or SDK host, or an Oh My Pi driver. A submission dropped before then leaves the count unchanged. Tool rounds, retries (including `/retry`), recoveries, and runs that drain the message queue keep the count, as do steers and follow-ups taken by a live run. `/new`, `/clear`, and a successful switch to a different session file reset it.
 
-A provider adapter's retry within one model call is part of that call. Compaction, the automatic thinking-level judge, and subagents do not spend the prompt's limit.
+A provider adapter's retry within one model call is part of that call. Compaction and the automatic thinking-level judge do not spend the prompt's limit. Subagent calls do not spend it either: each subagent session applies the setting to its own prompts.
 
 The limit stops the next main-loop call before it is sent. Queued input still goes into the transcript; its drained run is refused under the same limit, and the session settles.
 

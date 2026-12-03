@@ -3064,7 +3064,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let removeCostCapGate: (() => void) | undefined;
 		const syncCostCapGate = () => {
 			if (this.#costGate.capped) {
-				removeCostCapGate ??= this.agent.addBeforeModelCall(() => this.#refuseOverCostCap(true));
+				removeCostCapGate ??= this.agent.addBeforeModelCall(() => this.#refuseOverCostCap());
 			} else if (removeCostCapGate) {
 				removeCostCapGate();
 				removeCostCapGate = undefined;
@@ -3713,6 +3713,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Records and announces a spend cap refusal of this session's own requests. */
 	reportCostCapRefusal(refusal: CostCapRefusal): void {
 		this.#costCapRefusal = refusal;
+		// The gate and the late check in the stream both refuse inside a run.
+		if (this.agent.state.isStreaming) this.#requestCapRefusalInRun = refusal;
 		this.#reportRequestCapRefusal(refusal);
 	}
 
@@ -3746,10 +3748,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Records and announces a cost-cap refusal of the next model request; `undefined` lets it through. */
-	#refuseOverCostCap(inRun = false): AgentPreModelCallStop | undefined {
+	#refuseOverCostCap(): AgentPreModelCallStop | undefined {
 		const refusal = this.#costGate.check();
 		if (!refusal) return undefined;
-		if (inRun) this.#requestCapRefusalInRun = refusal;
 		this.reportCostCapRefusal(refusal);
 		return { stop: true, reason: refusal.message };
 	}

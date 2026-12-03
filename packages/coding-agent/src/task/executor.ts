@@ -2838,17 +2838,12 @@ async function driveSessionToResult(
 			exitCode = 1;
 		}
 
-		// The model call limit fails the run even after a yield. The spend cap
-		// explains why a run stopped without a result.
+		// A cap refused a request mid-run (the loop stops before the model call
+		// without throwing): its message is why the run produced no result.
 		const refusal = requestCapRefusal();
-		if (refusal && !aborted) {
-			if (refusal.code === "model_call_cap") {
-				exitCode = 1;
-				error = refusal.message;
-			} else if (!delivered) {
-				exitCode = 1;
-				error ??= refusal.message;
-			}
+		if (!delivered && refusal && !aborted) {
+			exitCode = 1;
+			error ??= refusal.message;
 		}
 
 		// A recorded yield that async-result deliveries superseded and the
