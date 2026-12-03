@@ -2606,14 +2606,12 @@ export class SessionAdvisors {
 		if (!compactionMethod) return false;
 		const fits = this.#advisorContextFit(advisor, incomingTokens, compactionMethod);
 
-		// The history is fitted to the route the batch's hook will take, not to the requested model alone: a
-		// promotion target that cools is served by a route of its chain, and only a window the history fits
-		// takes it while another such route is open.
-		let advisorModel = this.#advisorRouteNow(advisor, fits);
+		let advisorModel = agent.state.model;
 		if (fits(advisorModel)) return false;
 
-		// 1. Try promotion first: the promoted request's route (the target, or while it cools a route of its
-		// chain) needs no compaction when the history fits it.
+		// 1. Try promotion first. A promotion writes the requested model only, so the history is fitted to the
+		// route the batch's hook will take for it, not to the target alone: while the target cools a route of its
+		// chain serves, and only a window the history fits takes the batch while another such route is open.
 		if (await this.#promoteAdvisorContextModel(advisor, advisorModel, signal)) {
 			advisorModel = this.#advisorRouteNow(advisor, fits);
 			if (fits(advisorModel)) return false;
