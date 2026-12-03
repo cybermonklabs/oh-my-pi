@@ -16949,10 +16949,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!serving) {
 			throw new Error("No active model on session");
 		}
-		// The side turn starts from the requested model, as the next run does, and is built for the route chosen
-		// for it before anything is built.
-		const model = await this.#chooseConversationSideRoute(holdSignal);
-		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
 		const assertEphemeralTurnReady = () => {
 			args.signal?.throwIfAborted();
 			// A hold ends on disposal as well as on the caller's signal, and the
@@ -16969,6 +16965,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		// The entry hold is a hold like any other: what changed under it counts.
 		assertEphemeralTurnReady();
+		// The side turn starts from the requested model, as the next run does, and is built for the route chosen
+		// for it before anything is built. The choice can wait for a cooldown: what changed under that wait counts too.
+		const model = await this.#chooseConversationSideRoute(holdSignal);
+		assertEphemeralTurnReady();
+		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
 		for (const field of ["maxTokens", "maxContextBytes"] as const) {
 			const cap = args[field];
 			if (cap !== undefined && (!Number.isSafeInteger(cap) || cap <= 0)) {

@@ -1892,6 +1892,7 @@ describe("AgentSession message pipeline", () => {
 			modelRegistry: {
 				getApiKey: vi.fn(async () => "old-key"),
 				resolver,
+				selectorSuppression: () => undefined,
 			} as never,
 		});
 		sessions.push(session);
