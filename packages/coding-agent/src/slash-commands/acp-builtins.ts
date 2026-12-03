@@ -1,4 +1,3 @@
-import type { AgentSession } from "../session/agent-session";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "./builtin-registry";
 import { parseSlashCommand } from "./helpers/parse";
 import type {
