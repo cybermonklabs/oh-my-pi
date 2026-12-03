@@ -207,4 +207,51 @@ mod tests {
 		lock.release_native().expect("release");
 		let _ = std::fs::remove_file(&path);
 	}
+
+	/// A child that another thread forks while the lock is held keeps a copy
+	/// of its descriptor until the child execs; a release frees the lock at
+	/// once all the same. Here the child waits half a second before its
+	/// `exec`, as a fork of a large process under load can take a while to.
+	#[cfg(unix)]
+	#[test]
+	fn release_frees_the_lock_while_a_child_forked_meanwhile_has_not_exec_d() {
+		use std::{
+			io::Read as _,
+			os::{fd::AsRawFd as _, unix::process::CommandExt as _},
+			process::Command,
+			time::Duration,
+		};
+
+		let path = unique_lock_path("forked");
+		let path = path.as_str();
+		let mut lease = try_acquire(path).expect("acquire").expect("free lease");
+		let (mut forked, tell) = std::io::pipe().expect("pipe");
+		let spawner = std::thread::spawn(move || {
+			let tell_fd = tell.as_raw_fd();
+			let mut command = Command::new("true");
+			// SAFETY: write(2) and nanosleep(2) are async-signal-safe, and the
+			// child has its own copy of `tell_fd` from the fork.
+			unsafe {
+				command.pre_exec(move || {
+					libc::write(tell_fd, b"f".as_ptr().cast(), 1);
+					std::thread::sleep(Duration::from_millis(500));
+					Ok(())
+				});
+			}
+			let status = command.status().expect("run the child");
+			drop(tell);
+			status
+		});
+		forked
+			.read_exact(&mut [0; 1])
+			.expect("the child has forked");
+		lease.release().expect("release");
+		assert!(!is_held(path).expect("probe"), "the child forked meanwhile kept the lock");
+		let mut successor = try_acquire(path)
+			.expect("reacquire")
+			.expect("the lock is free");
+		successor.release().expect("release successor");
+		assert!(spawner.join().expect("spawner").success());
+		let _ = std::fs::remove_file(path);
+	}
 }
