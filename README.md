@@ -132,3 +132,4 @@ cybermonklabs/legion:
   side (10,11,12,13,16,E17), stops (18,19,20,E15). Branches legion/LINUX-2309-v7-rows-<slice>, controls
   legion/LINUX-2309-v7-ctl-ba438879-<slice>; merged rows go to legion/LINUX-2309-v7-rows (based on e23d9142).
 - legion/LINUX-2309-v6 stays at e23d9142 (GPT-6.1 Sol reads it for the verdict).
+- 21:20Z: + verdict of GPT-6.1 Sol (2fb0c639, 6 findings S1-S6) in the same triage: slices sola (S1, S3, S5), solb (S2, S4, S6).
