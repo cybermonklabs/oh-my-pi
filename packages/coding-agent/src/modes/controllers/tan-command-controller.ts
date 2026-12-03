@@ -84,7 +84,8 @@ export class TanCommandController {
 
 		const session = this.ctx.session;
 
-		const model = session.model;
+		// The clone asks for the model this session asked for; its own runs choose the route that serves them.
+		const model = session.requestedModel ?? session.model;
 		if (!model) {
 			this.ctx.showError("No active model available for /tan.");
 			return false;

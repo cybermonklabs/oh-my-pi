@@ -18,8 +18,8 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, postmortem, Snowflake, toError } from "@oh-my-pi/pi-utils";
+import { formatModelStringWithRouting } from "../../config/model-resolver";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionAskDialogQuestion,
@@ -1084,10 +1084,12 @@ export async function handleRpcSessionChange(
 	throw new Error("Unsupported RPC session change command");
 }
 
+/** `requestedModel` is optional: a host that records no requested model compares the model it serves. */
 export type RpcOpenSessionSession = Pick<
 	AgentSession,
 	"newSession" | "switchSession" | "sessionFile" | "sessionId" | "messages" | "model" | "setModel"
->;
+> &
+	Partial<Pick<AgentSession, "requestedModel">>;
 
 /**
  * Continue the newest non-empty session in `sessionDir`, or start a fresh one
@@ -1125,8 +1127,14 @@ export async function openRpcSession(
 		if (!cancelled) subagentRegistry?.clear();
 	}
 	// A resumed session is bound to the model by the switch; an already-open or
-	// fresh one selects it as `set_model` would.
-	if (!cancelled && model && !modelsAreEqual(session.model, model)) await session.setModel(model);
+	// fresh one selects it as `set_model` would, unless the session already asks for that route.
+	const requested = session.requestedModel ?? session.model;
+	if (
+		!cancelled &&
+		model &&
+		(!requested || formatModelStringWithRouting(requested) !== formatModelStringWithRouting(model))
+	)
+		await session.setModel(model);
 	return {
 		cancelled,
 		resumed: !cancelled && latest !== null,
@@ -1944,7 +1952,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			output({ type: "session_info_update", title: session.sessionName, sessionId: session.sessionId });
 		},
 		notifyConfigChanged: async () => {
-			output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
+			// The configuration a client set: the requested model (`get_state.model` is the route serving it).
+			output({
+				type: "config_update",
+				model: session.requestedModel ?? session.model,
+				thinkingLevel: session.thinkingLevel,
+			});
 		},
 		// `/live on|off|status` typed as a `prompt`, or sent through `sendUserInput`, drive this server's live call.
 		live: liveBridge,
