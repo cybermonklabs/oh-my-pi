@@ -29,14 +29,30 @@ export function joinWorker(rows: RowHarness, owner: ModelRegistry) {
 	const toWorker: ModelRegistryMirrorBatch[] = [];
 	const toOwner: Array<() => void> = [];
 	// The owner's side of the link: a method of the protocol, run on the owner (`serveModelRegistry` does the same).
-	const dispatch = (method: string, args: readonly unknown[]) =>
-		Reflect.apply(Reflect.get(owner, method), owner, args);
+	const dispatch = <K extends keyof ModelRegistryProtocol & string>(
+		method: K,
+		args: ModelRegistryProtocol[K]["args"],
+	): ModelRegistryProtocol[K]["result"] =>
+		Reflect.apply(Reflect.get(owner, method), owner, args) as ModelRegistryProtocol[K]["result"];
 	const remote: RemoteObject<ModelRegistryProtocol> = {
 		id: 1,
-		call: (method, ...args) => Promise.resolve().then(() => dispatch(method, args)),
-		callSync: (method, ...args) => dispatch(method, args),
+		call: <K extends keyof ModelRegistryProtocol & string>(method: K, ...args: ModelRegistryProtocol[K]["args"]) => {
+			const deferred = Promise.withResolvers<ModelRegistryProtocol[K]["result"]>();
+			queueMicrotask(() => {
+				try {
+					deferred.resolve(dispatch(method, args));
+				} catch (error) {
+					deferred.reject(error);
+				}
+			});
+			return deferred.promise;
+		},
+		callSync: <K extends keyof ModelRegistryProtocol & string>(method: K, ...args: ModelRegistryProtocol[K]["args"]) =>
+			dispatch(method, args),
 		notify: (method, ...args) => {
-			toOwner.push(() => dispatch(method, args));
+			toOwner.push(() => {
+				dispatch(method, args);
+			});
 		},
 	};
 	const { snapshot, unsubscribe } = owner.subscribeMirror(batch => toWorker.push(batch));

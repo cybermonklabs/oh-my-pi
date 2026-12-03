@@ -3071,21 +3071,19 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Whether a run whose requested model has no usable credential can still be served: the router finds
-	 * another candidate of its chain with a key, or one that is cooling (the run then waits for it, or ends
-	 * with the retryable stop). Prompt setup reports the missing key only when no candidate can serve.
+	 * Whether the next run can be served though `keyless`, the route prompt setup read a key for (the one
+	 * serving the session), has no usable credential: the router's answer for the run, its requested model
+	 * first, passing over `keyless` alone, finds a candidate with a key, or one that is cooling (the run then
+	 * waits for it, or ends with the retryable stop). A requested model that serves again after a fallback
+	 * served it counts. Prompt setup reports the missing key only when no candidate can serve.
 	 */
-	async hasRouteWithoutRequestedKey(signal: AbortSignal): Promise<boolean> {
-		const serving = this.#host.model();
-		if (!serving) return false;
-		const requested = this.#host.requestedModel() ?? serving;
-		const request = this.routeRequest(requested);
-		const requestedRoute = formatModelStringWithRouting(requested);
-		// The requested model's own key read just failed: only another route counts.
+	async hasRouteWithoutKeyOf(keyless: Model, signal: AbortSignal): Promise<boolean> {
+		const request = this.routeRequest(this.#host.requestedModel() ?? keyless);
+		const keylessRoute = formatModelStringWithRouting(keyless);
 		const answer = await this.#host.modelRouter().choose({
 			...request,
 			excludes: candidate =>
-				formatModelStringWithRouting(candidate.model) === requestedRoute || request.excludes?.(candidate) === true,
+				formatModelStringWithRouting(candidate.model) === keylessRoute || request.excludes?.(candidate) === true,
 			signal,
 		});
 		return answer.kind === "model" || answer.kind === "wait" || answer.kind === "blocked";

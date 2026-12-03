@@ -12111,9 +12111,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// can) is left to the turn, whose resolver fails retryably so auto-retry
 			// covers it. For any other provider without a key, or whose key lookup
 			// refuses (an OAuth account pool the session is restricted to), the run's
-			// route hook serves the turn on the next model of the chain that has one
-			// (or waits for one that cools); only when none can is the missing key
-			// reported. A lookup that refused then reports its own refusal.
+			// route hook serves the turn on another route that has one: the requested
+			// model, when a fallback whose key went missing serves it, else the next
+			// model of its chain (or waits for one that cools); only when none can is
+			// the missing key reported. A lookup that refused then reports its own refusal.
 			let apiKey: string | undefined;
 			let keyRefusal: AIError.MissingApiKeyError | undefined;
 			try {
@@ -12129,7 +12130,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				!apiKey &&
 				!(await this.#modelRegistry.missingKeyMayRecover(model.provider, this.sessionId, setupAbort.signal)) &&
-				!(await this.#recovery.hasRouteWithoutRequestedKey(setupAbort.signal))
+				!(await this.#recovery.hasRouteWithoutKeyOf(model, setupAbort.signal))
 			) {
 				if (setupAbort.signal.aborted) return false;
 				if (keyRefusal) throw keyRefusal;
