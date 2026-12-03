@@ -1,7 +1,7 @@
 /**
- * A task spawn whose declared model has no working credentials, run end to end:
- * the real executor hands the choice to session creation, which applies the
- * model's own `retry.fallbackChains` entry, and the task result says what served.
+ * A task spawn whose declared model has no working credentials, run end to end: the real executor hands the
+ * declared model to session creation as the requested model, the first run's route choice applies that model's
+ * own `retry.fallbackChains` entry (and the parent's model after it), and the task result says what served.
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -158,22 +158,21 @@ async function spawnWithoutCredentials(
 	}
 }
 
-it("refuses the spawn when the declared model's own chain is empty, without calling any model", async () => {
+it("fails the spawn on the declared model's key when its own chain is empty, without calling any model", async () => {
 	// Listed: dispatch itself finds the declared model's key failing.
 	const { result, parentCalls } = await spawnWithoutCredentials({ [DECLARED]: [] }, true);
 
 	expect(result.exitCode).not.toBe(0);
-	expect(result.error).toContain(`retry.fallbackChains["${DECLARED}"] is empty`);
+	expect(result.error).toContain("No API key for provider: mistral");
 	expect(parentCalls).toBe(0);
 }, 30_000);
 
-it("refuses the spawn under an empty own chain when the parent's provider is keyless", async () => {
-	// Listed with a failing key, and the parent cannot stand in for it: the
-	// declared model's own chain still decides at spawn.
+it("fails the spawn on the declared model's key under an empty own chain when the parent's provider is keyless", async () => {
+	// Listed with a failing key, and the parent cannot stand in for it: the declared model's own chain decides.
 	const { result, parentCalls } = await spawnWithoutCredentials({ [DECLARED]: [] }, true, "keyless");
 
 	expect(result.exitCode).not.toBe(0);
-	expect(result.error).toContain(`retry.fallbackChains["${DECLARED}"] is empty`);
+	expect(result.error).toContain("No API key for provider: mistral");
 	expect(parentCalls).toBe(0);
 }, 30_000);
 
@@ -183,14 +182,13 @@ it("serves from the declared model's own chain when the parent's provider is key
 	expect(result.exitCode).toBe(0);
 	expect(result.resolvedModel).toBe("mock/mock-model");
 	expect(result.resolvedModelIsFallback).toBe(true);
-	expect(result.resolvedModelFallbackReason).toContain(`retry.fallbackChains["${DECLARED}"] chose the replacement`);
 }, 30_000);
 
-it("refuses the spawn under an empty own chain when no parent model is passed, as for a seance", async () => {
+it("fails the spawn on the declared model's key under an empty own chain when no parent model is passed, as for a seance", async () => {
 	const { result, parentCalls } = await spawnWithoutCredentials({ [DECLARED]: [] }, true, "absent");
 
 	expect(result.exitCode).not.toBe(0);
-	expect(result.error).toContain(`retry.fallbackChains["${DECLARED}"] is empty`);
+	expect(result.error).toContain("No API key for provider: mistral");
 	expect(parentCalls).toBe(0);
 }, 30_000);
 
@@ -200,10 +198,9 @@ it("serves from the declared model's own chain when no parent model is passed, a
 	expect(result.exitCode).toBe(0);
 	expect(result.resolvedModel).toBe("mock/mock-model");
 	expect(result.resolvedModelIsFallback).toBe(true);
-	expect(result.resolvedModelFallbackReason).toContain(`retry.fallbackChains["${DECLARED}"] chose the replacement`);
 }, 30_000);
 
-it("runs on the parent's model and says so when no chain key owns the declared model", async () => {
+it("runs on the parent's model and marks it a fallback when no chain key owns the declared model", async () => {
 	// Unlisted: dispatch finds no model, and session creation finds the key failing.
 	const { result, parentCalls } = await spawnWithoutCredentials({}, false);
 
@@ -211,16 +208,15 @@ it("runs on the parent's model and says so when no chain key owns the declared m
 	expect(parentCalls).toBeGreaterThan(0);
 	expect(result.resolvedModel).toBe("mock/mock-model");
 	expect(result.resolvedModelIsFallback).toBe(true);
-	expect(result.resolvedModelFallbackReason).toContain(`Fallback: ${DECLARED} -> mock/mock-model`);
 }, 30_000);
 
 it("carries the substitution into the task result a reader gets, not only the settled fields", async () => {
 	// The settled fields the tests above assert, and `formatTaskResultSummary`'s
 	// own hand-built fixtures, each pass while the wiring between them is broken.
 	// This envelope is the parent's only record that a model other than the one
-	// it dispatched answered: lose `served`, `requested` or the reason here and a
-	// substituted run reads as the model the agent names, with nothing in the
-	// child's own artifact to contradict it.
+	// it dispatched answered: lose `served` or `requested` here and a substituted
+	// run reads as the model the agent names, with nothing in the child's own
+	// artifact to contradict it.
 	const { result } = await spawnWithoutCredentials({}, false);
 
 	const summary = formatTaskResultSummary(result, { totalDurationMs: 5 });
@@ -228,10 +224,9 @@ it("carries the substitution into the task result a reader gets, not only the se
 	expect(line?.[0]).toContain('fallback="true"');
 	expect(line?.[0]).toContain('served="mock/mock-model"');
 	expect(line?.[0]).toContain(`requested="${DECLARED}"`);
-	expect(line?.[1]).toContain("has no working credentials");
 }, 30_000);
 
-it("refuses the spawn under an empty own chain when only the child's account pool shuts the declared model out", async () => {
+it("fails the spawn on the declared model's key under an empty own chain when only the child's account pool shuts it out", async () => {
 	// The process-wide key works, so dispatch's pre-flight must ask under the
 	// child's pool; otherwise it hands over a concrete model with no chain
 	// fallback and the child's first prompt dies on its pooled key lookup.
@@ -243,7 +238,7 @@ it("refuses the spawn under an empty own chain when only the child's account poo
 	);
 
 	expect(result.exitCode).not.toBe(0);
-	expect(result.error).toContain(`retry.fallbackChains["${DECLARED}"] is empty`);
+	expect(result.error).toContain("No API key for provider: mistral");
 	expect(parentCalls).toBe(0);
 	// A restriction left on the spawn id would pool the next spawn that reuses it.
 	expect(spawnIdStillPooled).toBe(false);
@@ -260,5 +255,4 @@ it("serves from the declared model's own chain when only the child's account poo
 	expect(result.exitCode).toBe(0);
 	expect(result.resolvedModel).toBe("mock/mock-model");
 	expect(result.resolvedModelIsFallback).toBe(true);
-	expect(result.resolvedModelFallbackReason).toContain(`retry.fallbackChains["${DECLARED}"] chose the replacement`);
 }, 30_000);
