@@ -1610,9 +1610,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#planReferenceSent = false;
 	#planReferencePath = "local://PLAN.md";
-	#planReferenceApproved = false;
-	/** References already built for direct input, not references from an earlier approval in history. */
-	#unrecordedPlanReferences = new WeakSet<AgentMessage>();
+	#planReferenceApproval: symbol | undefined;
+	/** Provisional references, keyed by message identity so recorded history is never removed. */
+	readonly #unrecordedPlanReferences = new WeakMap<AgentMessage, symbol>();
+	readonly #providerPlanReferenceDrafts = new WeakSet<PreparedInputContext>();
 	#clientBridge: ClientBridge | undefined;
 	#allowAcpAgentInitiatedTurns = false;
 	/** Session file created by this session's `/move`; removed on dispose if it stayed empty. */
@@ -9954,8 +9955,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 		}
-		if (!byType.get(PLAN_MODE_REFERENCE_MESSAGE_TYPE)?.some(message => this.#unrecordedPlanReferences.has(message))) {
-			const planReference = await this.#buildPlanReferenceMessage();
+		const approval = this.#pendingPlanApproval();
+		if (
+			approval &&
+			!(promptOwner && this.#providerPlanReferenceDrafts.has(promptOwner)) &&
+			!byType
+				.get(PLAN_MODE_REFERENCE_MESSAGE_TYPE)
+				?.some(message => this.#unrecordedPlanReferences.get(message) === approval)
+		) {
+			const planReference = await this.#buildPlanReferenceMessage(approval);
 			if (planReference) missing.push(planReference);
 		}
 		const enabledToolNames = this.getEnabledToolNames();
@@ -10453,7 +10461,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (state?.enabled) {
 			this.#planReferenceSent = false;
 			this.#planReferencePath = state.planFilePath;
-			this.#planReferenceApproved = false;
+			this.#planReferenceApproval = undefined;
 		} else {
 			this.#planModeReminderCount = 0;
 			this.#planModeReminderAwaitingProgress = false;
@@ -10545,7 +10553,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Marks a reviewed plan as approved so later prompts may reference it. */
 	setPlanReferencePath(path: string): void {
 		this.#planReferencePath = path;
-		this.#planReferenceApproved = true;
+		this.#planReferenceApproval = Symbol();
+		this.#planReferenceSent = false;
 	}
 
 	getPlanReferencePath(): string {
@@ -10744,6 +10753,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Prompting
 	// =========================================================================
 
+	#pendingPlanApproval(): symbol | undefined {
+		if (!this.#planModeState?.enabled && !this.#planReferenceSent) return this.#planReferenceApproval;
+	}
+
 	/**
 	 * Build the approved-plan reference message re-injected after a history
 	 * rewrite (new session, compaction, edit). Inlines the plan body so the
@@ -10752,21 +10765,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Returns null during plan mode, while the current branch carries it, or when
 	 * no plan exists.
 	 */
-	async #buildPlanReferenceMessage(): Promise<CustomMessage | null> {
-		if (this.#planModeState?.enabled) return null;
-		if (this.#planReferenceSent) return null;
+	async #buildPlanReferenceMessage(approval = this.#pendingPlanApproval()): Promise<CustomMessage | null> {
 		// A draft exists before approval; its file path alone is not execution consent.
-		if (!this.#planReferenceApproved) return null;
+		if (approval === undefined) return null;
 
 		const plan = await loadOverallPlanReference(this.#planReferencePath, this.#localProtocolOptions());
-		if (!plan) return null;
+		if (!plan || this.#pendingPlanApproval() !== approval) return null;
 
 		const content = prompt.render(planModeReferencePrompt, {
 			planFilePath: plan.path,
 			planContent: plan.content,
 		});
 
-		return {
+		const reference: CustomMessage = {
 			role: "custom",
 			customType: PLAN_MODE_REFERENCE_MESSAGE_TYPE,
 			content,
@@ -10774,6 +10785,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
+		this.#unrecordedPlanReferences.set(reference, approval);
+		return reference;
+	}
+
+	/** A direct tagged input can record without a provider call. Its plan accompanies only the provider draft. */
+	async #prepareInputPlanReference(
+		context: PreparedInputContext,
+		preview: CustomMessage | null,
+		signal?: AbortSignal,
+	): Promise<PreparedInputContext | undefined> {
+		const approval = this.#pendingPlanApproval();
+		let reference: CustomMessage | null = null;
+		if (approval !== undefined) {
+			reference =
+				preview && this.#unrecordedPlanReferences.get(preview) === approval
+					? preview
+					: await this.#buildPlanReferenceMessage(approval);
+		}
+		if (signal?.aborted) return undefined;
+		const draft: PreparedInputContext = {
+			...context,
+			isCurrent: recordAborted =>
+				context.isCurrent(recordAborted) && (recordAborted || this.#pendingPlanApproval() === approval),
+			// Nothing to publish here: emission marks the exact reference when it joins history.
+			delivery: reference ? { messages: [reference], commit() {} } : undefined,
+		};
+		this.#providerPlanReferenceDrafts.add(draft);
+		const recall = this.#preparedMemoryRecalls.get(context);
+		if (recall) this.#preparedMemoryRecalls.set(draft, recall);
+		return draft;
 	}
 
 	/**
@@ -10810,7 +10851,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * mode was entered after it. A branch that records none has no approved plan.
 	 */
 	#adoptPlanApprovalFromBranch(): void {
-		this.#planReferenceApproved = false;
+		this.#planReferenceApproval = undefined;
 		const branch = this.sessionManager.getBranchView();
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index];
@@ -10819,8 +10860,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// An older mode change names its approved plan file from memory, as goal mode records one every turn.
 			const approvedPlanFile = approvedPlanFileOf(entry);
 			if (approvedPlanFile !== null) {
-				this.#planReferencePath = approvedPlanFile;
-				this.#planReferenceApproved = true;
+				this.setPlanReferencePath(approvedPlanFile);
 				return;
 			}
 		}
@@ -12091,6 +12131,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		reason: "prompt" | "wake" = "prompt",
 		staging?: {
 			owners: readonly AgentMessage[];
+			/** Null for a tagged direct prompt that found no reference during admission. */
+			planReference?: CustomMessage | null;
 			recallBase?: string[];
 			cache?: {
 				rerenderRecall?: SystemPromptPreparation["rerender"];
@@ -12243,8 +12285,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						owners: staging.owners,
 						initial: preview,
 						isOwned,
-						prepare: (recallBase, runSignal) => {
+						prepare: (recallBase, runSignal, forProvider) => {
 							if (!isOwned() || runSignal?.aborted) return undefined;
+							const planReference = forProvider ? staging.planReference : undefined;
 							if (
 								latest.isCurrent() &&
 								(recallBase === selectedRecallBase ||
@@ -12252,7 +12295,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 										!latest.claimsRecall &&
 										sameItems(recallBase, latest.baseSystemPrompt)))
 							) {
-								return latest;
+								return planReference === undefined
+									? latest
+									: this.#prepareInputPlanReference(latest, planReference, runSignal);
 							}
 							return this.#prepareAgentStart(message, prompt, images, generation, runSignal, origin, reason, {
 								owners: staging.owners,
@@ -12264,7 +12309,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 								if (!candidate) return undefined;
 								selectedRecallBase = recallBase;
 								latest = candidate;
-								return candidate;
+								return planReference === undefined
+									? candidate
+									: this.#prepareInputPlanReference(candidate, planReference, runSignal);
 							});
 						},
 					},
@@ -12474,10 +12521,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Build messages array (session context, eager todo prelude, then active prompt message)
 			const messages: AgentMessage[] = [];
 			const planReferenceMessage = await this.#buildPlanReferenceMessage();
-			if (planReferenceMessage) {
-				this.#unrecordedPlanReferences.add(planReferenceMessage);
-				messages.push(planReferenceMessage);
-			}
+			if (planReferenceMessage && !admission) messages.push(planReferenceMessage);
 			const planModeMessage = await this.#buildPlanModeMessage();
 			if (planModeMessage) {
 				messages.push(planModeMessage);
@@ -12545,7 +12589,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					setupSignal,
 					"direct",
 					"prompt",
-					admission ? { owners: [message] } : undefined,
+					admission ? { owners: [message], planReference: planReferenceMessage } : undefined,
 				),
 			);
 			if (admission?.withdrawn) return false;
@@ -12591,15 +12635,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				stagedPrompt !== inputContext?.initial.baseSystemPrompt
 					? inputContext?.initial.baseSystemPrompt
 					: undefined;
-			const previewXdevMountNotice = this.#tools.peekXdevMountNotice(stagedPrompt, stagedOverrideBase);
+			const previewXdevMountNotice = this.#tools.peekXdevMountNotice(stagedPrompt, stagedOverrideBase, tagged);
 			const previewMessages = inputContext?.initial.messages;
+			const stagedPlanReference = admission ? planReferenceMessage : null;
 			const maintenanceMessages =
-				previewXdevMountNotice.notice || previewMessages?.length
+				previewXdevMountNotice.notice || previewMessages?.length || stagedPlanReference
 					? [...messages, ...(previewMessages ?? [])]
 					: messages;
 			if (previewXdevMountNotice.notice) {
 				maintenanceMessages.splice(hiddenNoticeIndex, 0, previewXdevMountNotice.notice);
 			}
+			if (stagedPlanReference) maintenanceMessages.unshift(stagedPlanReference);
 			await logger.time("prompt:prePromptCompaction", () =>
 				this.#maintenance.runPrePromptCompactionIfNeeded(
 					maintenanceMessages,
@@ -12613,6 +12659,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (admission?.withdrawn || this.#promptGeneration !== generation) {
 				return false;
 			}
+			// Compaction can make room for a fresh notice. A different run's later history rewrite
+			// does not make whatever docs happen to be live at claim part of our estimate.
+			const mountBudget =
+				tagged && this.messages !== previewXdevMountNotice.history
+					? this.#tools.peekXdevMountNotice(stagedPrompt, stagedOverrideBase, true)
+					: previewXdevMountNotice;
 			// A withheld prompt change that is due (a held settings rebuild, a kept restored transcript prompt) goes
 			// into this request's prompt, a held one instead of its notice.
 			await this.#releaseWithheldPromptChangesIfDue();
@@ -12638,23 +12690,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// stated availability in lockstep with the wire tool list even when a
 			// roster change landed during maintenance. Each later request gets the
 			// ones its context lacks from #missingContextMessages.
-			const hiddenNotices = [
-				!inputContext && this.model && isAppendOnlyModel(this.model)
-					? this.#tools.appendOnlyPrompt.change(this.model, this.agent.state.systemPrompt, this.messages)
-					: undefined,
-				this.model && isAppendOnlyModel(this.model)
-					? this.#appendOnlyResponses.addition(this.model, this.agent.state.tools, this.messages)
-					: undefined,
-				this.#tools.takeXdevMountNotice(previewXdevMountNotice, stagedPrompt, stagedOverrideBase),
-				this.#tools.takeToolRosterNotice(undefined, stagedPrompt, stagedOverrideBase),
-				// This condition only sets where the history notices go: before a user prompt. A continuation the agent
-				// started gets each one its context lacks from the per-request hook, after its message.
-				...(isUserQueuedMessage(message) ? this.#tools.historyNotices() : []),
-			].filter(notice => notice !== undefined);
-			if (hiddenNotices.length > 0) messages.splice(hiddenNoticeIndex, 0, ...hiddenNotices);
+			const publishHiddenNotices = () => {
+				// A tagged prompt can wait behind another run. Check the live inventory at claim,
+				// not when the prompt first tries to dispatch.
+				const changedBase = tagged && stagedOverrideBase === undefined && !inputContext?.initial.isCurrent();
+				const noticePrompt = changedBase ? undefined : stagedPrompt;
+				const hiddenNotices = [
+					!inputContext && this.model && isAppendOnlyModel(this.model)
+						? this.#tools.appendOnlyPrompt.change(this.model, this.agent.state.systemPrompt, this.messages)
+						: undefined,
+					this.model && isAppendOnlyModel(this.model)
+						? this.#appendOnlyResponses.addition(this.model, this.agent.state.tools, this.messages)
+						: undefined,
+					this.#tools.takeXdevMountNotice(mountBudget, noticePrompt, stagedOverrideBase),
+					this.#tools.takeToolRosterNotice(undefined, noticePrompt, stagedOverrideBase),
+					// A continuation gets the history notices from the per-request hook, after its message.
+					...(isUserQueuedMessage(message) ? this.#tools.historyNotices() : []),
+				].filter(notice => notice !== undefined);
+				if (hiddenNotices.length > 0) messages.splice(hiddenNoticeIndex, 0, ...hiddenNotices);
+			};
+			if (!tagged) publishHiddenNotices();
 
 			const publishSnapshot = () => {
-				const pendingMessages = previewMessages?.length ? [...messages, ...previewMessages] : messages;
+				const plan =
+					stagedPlanReference &&
+					this.#unrecordedPlanReferences.get(stagedPlanReference) === this.#pendingPlanApproval()
+						? stagedPlanReference
+						: null;
+				const pendingMessages =
+					previewMessages?.length || plan ? [...messages, ...(previewMessages ?? [])] : messages;
+				if (plan) pendingMessages.unshift(plan);
 				const nonMessageTokens = computeNonMessageTokens(this, this.agent.tokenizer, this.settings.revision);
 				const contextWindow = this.model?.contextWindow ?? 0;
 				const breakdown = this.getContextBreakdown({ contextWindow, pendingMessages });
@@ -12705,6 +12770,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						inputContext,
 						onClaimed: () => {
 							claimedSequence = ++this.#promptSequence;
+							publishHiddenNotices();
 							resetRunState();
 							if (autoStart) {
 								autoStart.retire();
@@ -15120,11 +15186,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let replacements: Map<AgentMessage, readonly AgentMessage[]> | undefined;
 		let announced: Set<string> | undefined;
 		for (const input of inputs) {
-			// A competing run may have recorded the reference while this direct prompt waited to claim the Agent.
+			// Only replace proposed references. Older approvals already recorded in history stay there.
+			const approval = input.role === "custom" ? this.#unrecordedPlanReferences.get(input) : undefined;
 			if (
-				input.role === "custom" &&
-				(this.#previewModelNotices.has(input) ||
-					(input.customType === PLAN_MODE_REFERENCE_MESSAGE_TYPE && this.#planReferenceSent))
+				(input.role === "custom" && this.#previewModelNotices.has(input)) ||
+				(approval !== undefined && approval !== this.#pendingPlanApproval())
 			) {
 				(replacements ??= new Map()).set(input, []);
 			}
@@ -15222,9 +15288,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					for (const commit of effects.recordMaintenance) commit();
 				}
 			}
-			if (message.role === "custom" && message.customType === PLAN_MODE_REFERENCE_MESSAGE_TYPE) {
+			const approval = message.role === "custom" ? this.#unrecordedPlanReferences.get(message) : undefined;
+			if (approval !== undefined) {
 				this.#unrecordedPlanReferences.delete(message);
-				if (replacements?.get(message)?.length !== 0) this.#planReferenceSent = true;
+				if (approval === this.#pendingPlanApproval() && replacements?.get(message)?.length !== 0) {
+					this.#planReferenceSent = true;
+				}
 			}
 			if (message.role === "custom" && message.customType === MODEL_FALLBACK_NOTICE_TYPE) {
 				const index = this.#pendingNextTurnMessages.indexOf(message);
@@ -16230,7 +16299,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#todo.resetCycle();
 			this.#planReferenceSent = false;
 			this.#planReferencePath = "local://PLAN.md";
-			this.#planReferenceApproved = false;
+			this.#planReferenceApproval = undefined;
 			this.#advisors.resetSessionState();
 			advisorRecordersDetached = false;
 			this.#reconnectToAgent();

@@ -687,7 +687,7 @@ describe("prefix-bound tool roster changes", () => {
 		expect(providerText(harness.contexts[1])).toContain("Now available: bash.");
 	});
 
-	it("delivers a roster notice for a change queued during pre-prompt maintenance", async () => {
+	it.each(["native", "tagged"] as const)("delivers a roster change during %s pre-prompt maintenance", async origin => {
 		const harness = newSession(createPrefixBindingModel());
 		sessions.push(harness.session);
 		await harness.session.setActiveToolPresentation(["read"], []);
@@ -704,7 +704,13 @@ describe("prefix-bound tool roster changes", () => {
 				await harness.session.setActiveToolPresentation(["read", "bash"], []);
 			});
 
-		await harness.session.prompt("second");
+		if (origin === "tagged") {
+			expect(await sendSessionUserInput(harness.session, "second", { tag: "late-roster" })).toEqual({
+				handled: "prompt",
+			});
+		} else {
+			await harness.session.prompt("second");
+		}
 
 		expect(rosterChangeDuringMaintenance).toHaveBeenCalledTimes(1);
 		const notices = harness.session.agent.state.messages.filter(
