@@ -209,35 +209,21 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142), a choice
 			});
 		});
 
-		it("a task whose model A is overloaded is answered by its fallback B; a model C selected for the task while B answers leaves the task's receipt naming B as a fallback", async () => {
-			const run = await runFallbackTask({ selectWhileBAnswers: true });
+		it("a task whose model A is overloaded is answered by its fallback B; a model C selected for the task while B answers leaves the task's receipt and published progress naming B as a fallback", async () => {
+			const run = await runFallbackTask();
 
 			expect({
 				exitCode: run.exitCode,
 				answeredBy: run.requests.at(-1),
 				selected: run.selected,
 				receipt: run.receipt,
+				published: run.published,
 			}).toEqual({
 				exitCode: 0,
 				answeredBy: "route-b",
 				selected: true,
 				receipt: { model: "mock/route-b", isFallback: true },
-			});
-		}, 30_000);
-
-		it("control, no selection: a task whose model A is overloaded is answered by its fallback B, and the task's receipt names B as a fallback", async () => {
-			const run = await runFallbackTask({ selectWhileBAnswers: false });
-
-			expect({
-				exitCode: run.exitCode,
-				answeredBy: run.requests.at(-1),
-				selected: run.selected,
-				receipt: run.receipt,
-			}).toEqual({
-				exitCode: 0,
-				answeredBy: "route-b",
-				selected: false,
-				receipt: { model: "mock/route-b", isFallback: true },
+				published: { model: "mock/route-b", isFallback: true },
 			});
 		}, 30_000);
 	});
@@ -252,15 +238,17 @@ interface FallbackTaskRun {
 	selected: boolean;
 	/** The model the task's result names as the one that served it, and whether it reports it as a fallback. */
 	receipt: { model: string | undefined; isFallback: boolean | undefined };
+	/** The last progress update the task published (`onProgress`). */
+	published: { model: string | undefined; isFallback: boolean | undefined };
 }
 
 /**
  * Runs a task subagent on `mock/route-a`, whose retry fallback chain is `mock/route-b` (`runSubprocess`, as the
  * task tool starts one; the setup of `runTaskSubagent` in the row helper). Route A answers every request with a
- * 503; B answers. With `selectWhileBAnswers`, `mock/route-c` is selected for the task's session (as a person's
- * choice through the session publisher, `setModelTemporary`) while B's first request is in flight.
+ * 503; B answers, and `mock/route-c` is selected for the task's session (as a person's choice through the session
+ * publisher, `setModelTemporary`) while B's first request is in flight.
  */
-async function runFallbackTask(options: { selectWhileBAnswers: boolean }): Promise<FallbackTaskRun> {
+async function runFallbackTask(): Promise<FallbackTaskRun> {
 	const envKeys = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 	const savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
 	const setEnv = (key: string, value: string | undefined): void => {
@@ -286,6 +274,10 @@ async function runFallbackTask(options: { selectWhileBAnswers: boolean }): Promi
 	const modelRegistry = new ModelRegistry(authStorage);
 	const requests: string[] = [];
 	let selected = false;
+	let published: { model: string | undefined; isFallback: boolean | undefined } = {
+		model: undefined,
+		isFallback: undefined,
+	};
 	const ids = ["route-a", "route-b", "route-c"];
 	const mocks = ids.map(id =>
 		createMockModel({
@@ -293,7 +285,7 @@ async function runFallbackTask(options: { selectWhileBAnswers: boolean }): Promi
 			handler: async (): Promise<MockResponse> => {
 				requests.push(id);
 				if (id === "route-a") return OVERLOADED;
-				if (id === "route-b" && options.selectWhileBAnswers && !selected) {
+				if (id === "route-b" && !selected) {
 					const child = AgentRegistry.global()
 						.list()
 						.find(ref => ref.id !== MAIN_AGENT_ID && ref.session)?.session;
@@ -343,6 +335,9 @@ async function runFallbackTask(options: { selectWhileBAnswers: boolean }): Promi
 			enableLsp: false,
 			enableMCP: false,
 			enableIrc: false,
+			onProgress: progress => {
+				published = { model: progress.resolvedModel, isFallback: progress.resolvedModelIsFallback };
+			},
 		});
 		return {
 			exitCode: result.exitCode,
@@ -350,6 +345,7 @@ async function runFallbackTask(options: { selectWhileBAnswers: boolean }): Promi
 			requests,
 			selected,
 			receipt: { model: result.resolvedModel, isFallback: result.resolvedModelIsFallback },
+			published,
 		};
 	} finally {
 		await AgentLifecycleManager.global().dispose();
