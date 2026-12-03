@@ -34,6 +34,7 @@
 
 ### Fixed
 
+- A prepared input's context is recorded only with its complete set of original messages. The model-call system-prompt hook runs after that acceptance, just before provider dispatch.
 - Native Responses compaction resolves configured request headers, including command-backed headers.
 - OpenAI remote compaction omits `configuration_update` items. Append-only models keep tool results intact between compactions.
 - A resumed session holding a tool call whose arguments nest more than 40,000 levels deep no longer fails its next prompt, turn ends, compaction and context-usage readings with `Maximum call stack size exceeded`

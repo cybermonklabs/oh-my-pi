@@ -9,6 +9,7 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type {
 	BeforeAgentStartEvent,
 	Extension,
@@ -19,6 +20,7 @@ import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
+import { MEMORY_RECALL_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import {
@@ -31,7 +33,7 @@ import {
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
@@ -254,6 +256,265 @@ describe("queued user delivery policy", () => {
 		await session.setActiveToolsByName(["old_tool"]);
 		return fixture;
 	}
+
+	it.each(["hindsight", "mnemopi"] as const)(
+		"keeps real %s recall private while a tagged direct prompt waits for maintenance",
+		async backendId => {
+			const cancelled = "discard this tagged direct task";
+			const unrelated = "unrelated direct task";
+			const queries: string[] = [];
+			const { agent, events, manager, requests } = await setupMemory(
+				backendId,
+				async query => {
+					queries.push(query);
+					return query.includes(cancelled) ? "cancelled-direct-memory" : "unrelated-direct-memory";
+				},
+				true,
+			);
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const maintain = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+			vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementation(
+				async function (this: SessionMaintenance, messages) {
+					if (events.length === 1) {
+						reached.resolve();
+						await release.promise;
+					}
+					return maintain.call(this, messages);
+				},
+			);
+			const cancelledRun = sendSessionUserInput(session, cancelled, { tag: "cancel-direct" });
+			try {
+				await reached.promise;
+				expect(queries).toHaveLength(1);
+				expect(queries[0]).toContain(cancelled);
+				expect(events[0]?.systemPrompt.join("\n")).toContain("cancelled-direct-memory");
+				expect(agent.state.systemPrompt.join("\n")).not.toContain("cancelled-direct-memory");
+				expect(JSON.stringify(manager.getEntries())).not.toContain("cancelled-direct-memory");
+				expect(session.withdrawQueued(["cancel-direct"]).withdrawn.map(record => record.state)).toEqual([
+					"admitting",
+				]);
+				release.resolve();
+				expect(await cancelledRun).toEqual({ handled: "withdrawn" });
+				expect(requests).toEqual([]);
+				expect(JSON.stringify(manager.getEntries())).not.toContain(cancelled);
+
+				const credentialStarted = Promise.withResolvers<void>();
+				const credential = Promise.withResolvers<string>();
+				agent.getApiKey = () => () => {
+					credentialStarted.resolve();
+					return credential.promise;
+				};
+				const delivered = sendSessionUserInput(session, unrelated, { tag: "accepted-direct" });
+				try {
+					await credentialStarted.promise;
+					expect(session.withdrawQueued(["accepted-direct"], { forInterrupt: true }).withdrawn).toEqual([]);
+					expect(requests).toEqual([]);
+					expect(JSON.stringify(manager.getEntries())).not.toContain("unrelated-direct-memory");
+				} finally {
+					credential.resolve("test-key");
+					await delivered;
+				}
+				expect(await delivered).toEqual({ handled: "prompt" });
+				await session.waitForIdle();
+				expect(queries).toHaveLength(2);
+				expect(queries[1]).toContain(unrelated);
+				expect(queries[1]).not.toContain(cancelled);
+				expect(requests).toHaveLength(1);
+				expect(requests[0]?.systemPrompt?.join("\n").match(/unrelated-direct-memory/g)).toHaveLength(1);
+				expect(JSON.stringify(requests)).not.toContain("cancelled-direct-memory");
+				const journal = manager.getEntries();
+				expect(
+					journal.filter(entry => entry.type === "custom" && entry.customType === MEMORY_RECALL_ENTRY_TYPE),
+				).toHaveLength(1);
+				expect(JSON.stringify(journal)).toContain("unrelated-direct-memory");
+			} finally {
+				release.resolve();
+				await cancelledRun;
+			}
+		},
+	);
+
+	it("does not publish mixed queued recall or stamp its preview during a late tagged abort", async () => {
+		const tagged = "remove only this queued input";
+		const survivor = "keep this queued input";
+		const queries: string[] = [];
+		const { agent, manager, requests } = await setupMemory(
+			"hindsight",
+			async query => {
+				queries.push(query);
+				return query.includes(tagged) ? "rejected-mixed-memory" : "surviving-input-memory";
+			},
+			true,
+		);
+		manager.appendSessionInit({ systemPrompt: agent.state.systemPrompt, task: "seeded task", tools: ["old_tool"] });
+		const journalBefore = JSON.stringify(manager.getEntries());
+		agent.setFollowUpMode("all");
+		agent.followUp({ role: "user", content: tagged, tag: "withdraw-mixed", timestamp: 1 });
+		agent.followUp({ role: "user", content: survivor, timestamp: 2 });
+		const previews: Context[] = [];
+		const removeGate = agent.addBeforeModelCall(context => {
+			previews.push(context);
+		});
+		const credentialStarted = Promise.withResolvers<AbortSignal | undefined>();
+		const credential = Promise.withResolvers<string>();
+		agent.getApiKey =
+			() =>
+			({ signal }) => {
+				credentialStarted.resolve(signal);
+				return credential.promise;
+			};
+		const run = agent.continue();
+		try {
+			const signal = await credentialStarted.promise;
+			expect(queries).toHaveLength(1);
+			expect(queries[0]).toContain(tagged);
+			expect(queries[0]).toContain(survivor);
+			expect(previews[0]?.systemPrompt?.join("\n")).toContain("rejected-mixed-memory");
+			expect(previews[0]?.systemPrompt?.join("\n")).toContain(`policy:${tagged}\n\n${survivor}`);
+			expect(JSON.stringify(previews[0]?.messages)).toContain(`context:${tagged}\\n\\n${survivor}`);
+			expect(JSON.stringify(manager.getEntries())).toEqual(journalBefore);
+
+			const result = session.withdrawQueued(["withdraw-mixed"], { forInterrupt: true });
+			const abort = session.abort({ reason: USER_INTERRUPT_LABEL });
+			expect(signal?.aborted).toBe(true);
+			credential.resolve("test-key");
+			await abort;
+			await run;
+			expect(result.withdrawn.map(record => [record.tag, record.state])).toEqual([["withdraw-mixed", "dequeued"]]);
+			expect(requests).toEqual([]);
+			expect(JSON.stringify(manager.getEntries())).toEqual(journalBefore);
+			expect(agent.peekFollowUpQueue().map(message => "content" in message && message.content)).toEqual([survivor]);
+
+			agent.getApiKey = () => "test-key";
+			await agent.continue();
+			await session.waitForIdle();
+			expect(queries).toHaveLength(2);
+			expect(queries[1]).toContain(survivor);
+			expect(queries[1]).not.toContain(tagged);
+			expect(requests).toHaveLength(1);
+			expect(requests[0]?.systemPrompt?.join("\n")).toContain(`policy:${survivor}`);
+			expect(requests[0]?.systemPrompt?.join("\n").match(/surviving-input-memory/g)).toHaveLength(1);
+			expect(JSON.stringify(requests[0]?.messages)).toContain(`context:${survivor}`);
+			const journal = manager.getEntries();
+			expect(journal.filter(entry => entry.type === "message" && entry.message.role === "user")).toHaveLength(1);
+			const inits = journal.filter(entry => entry.type === "session_init");
+			expect(inits).toHaveLength(2);
+			expect(JSON.stringify(inits[1]?.systemPrompt)).toContain("surviving-input-memory");
+			expect(JSON.stringify(inits[1]?.systemPrompt)).not.toContain(`policy:${survivor}`);
+			expect(JSON.stringify([requests, journal])).not.toContain(tagged);
+			expect(JSON.stringify([requests, journal])).not.toContain("rejected-mixed-memory");
+		} finally {
+			credential.resolve("test-key");
+			removeGate();
+			await run;
+		}
+	});
+
+	it("records a complete tagged recall and companions on a deliberate model gate stop without stamping a call", async () => {
+		const { agent, manager, requests } = await setupMemory("hindsight", async () => "record-only-memory", true);
+		manager.appendSessionInit({ systemPrompt: agent.state.systemPrompt, task: "seeded task", tools: ["old_tool"] });
+		const stop = agent.addBeforeModelCall(() => ({ stop: true }));
+		try {
+			await sendSessionUserInput(session, "record without sending", { tag: "record-only" });
+			await session.waitForIdle();
+		} finally {
+			stop();
+		}
+		expect(requests).toEqual([]);
+		const journal = manager.getEntries();
+		expect(journal.filter(entry => entry.type === "session_init")).toHaveLength(1);
+		expect(
+			journal.filter(entry => entry.type === "custom" && entry.customType === MEMORY_RECALL_ENTRY_TYPE),
+		).toHaveLength(1);
+		expect(JSON.stringify(journal)).toContain("record-only-memory");
+		expect(JSON.stringify(journal)).toContain("context:record without sending");
+	});
+
+	it("keeps a tagged prompt's candidate out of a competing run during the busy retry", async () => {
+		const { agent, requests } = await setupMemory("hindsight", async () => "private-competing-memory", true);
+		const maintenanceEntered = Promise.withResolvers<void>();
+		const releaseMaintenance = Promise.withResolvers<void>();
+		const maintain = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementation(
+			async function (this: SessionMaintenance, messages) {
+				maintenanceEntered.resolve();
+				await releaseMaintenance.promise;
+				return maintain.call(this, messages);
+			},
+		);
+		const providerGateEntered = Promise.withResolvers<void>();
+		const releaseProviderGate = Promise.withResolvers<void>();
+		const removeGate = agent.addBeforeModelCall(async () => {
+			providerGateEntered.resolve();
+			await releaseProviderGate.promise;
+		});
+		const waiting = sendSessionUserInput(session, "tagged waiting task", { tag: "waiting-direct" });
+		let competing: Promise<void> | undefined;
+		try {
+			await maintenanceEntered.promise;
+			competing = agent.prompt("competing raw request");
+			await providerGateEntered.promise;
+			const busy = Promise.withResolvers<void>();
+			const waitForIdle = agent.waitForIdle.bind(agent);
+			vi.spyOn(agent, "waitForIdle").mockImplementation(() => {
+				busy.resolve();
+				return waitForIdle();
+			});
+			releaseMaintenance.resolve();
+			await busy.promise;
+			expect(session.withdrawQueued(["waiting-direct"]).withdrawn.map(record => record.state)).toEqual([
+				"admitting",
+			]);
+			releaseProviderGate.resolve();
+			await competing;
+			expect(await waiting).toEqual({ handled: "withdrawn" });
+			expect(requests).toHaveLength(1);
+			expect(JSON.stringify(requests)).toContain("competing raw request");
+			expect(JSON.stringify(requests)).not.toContain("tagged waiting task");
+			expect(JSON.stringify(requests)).not.toContain("private-competing-memory");
+		} finally {
+			releaseMaintenance.resolve();
+			releaseProviderGate.resolve();
+			removeGate();
+			await competing;
+			await waiting;
+		}
+	});
+
+	it("applies a tagged live steer policy when the accepted input is recorded by the next request", async () => {
+		const { agent, delivered, requests } = setup();
+		const opened = Promise.withResolvers<void>();
+		const stream = agent.streamFn;
+		agent.streamFn = async (model, context, options) => {
+			if (requests.length === 0) {
+				const live = options?.liveSteering;
+				if (!live) throw new Error("Live steering was not offered");
+				const response = new AbortController();
+				opened.resolve();
+				await live.wait(response.signal);
+				const claim = await live.claim(response.signal);
+				if (!claim) throw new Error("The provider could not take the tagged steer");
+				claim.accept();
+				// The polling signal is scoped to this response, not the accepted batch's next request.
+				response.abort();
+			}
+			return stream(model, context, options);
+		};
+		const run = session.prompt("running");
+		await opened.promise;
+		await sendSessionUserInput(session, "tagged live steer", { tag: "live-steer" });
+		await run;
+		await session.waitForIdle();
+		expect(requests.map(request => request.systemPrompt)).toEqual([
+			[...BASE, "policy:running", "independent policy"],
+			[...BASE, "policy:tagged live steer", "independent policy"],
+		]);
+		expect(delivered.filter(message => message.role === "user" && message.tag === "live-steer")).toMatchObject([
+			{ liveSteered: true },
+		]);
+		expect(JSON.stringify(requests[1]?.messages)).toContain("context:tagged live steer");
+	});
 
 	it.each(["mnemopi", "hindsight"] as const)(
 		"retries cancelled real %s recall and keeps one committed copy on later turns",

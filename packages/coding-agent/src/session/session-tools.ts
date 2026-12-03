@@ -379,12 +379,23 @@ interface SessionToolsOptions {
 	mergeDiscoveredSkillPaths?: boolean;
 }
 
-interface SystemPromptPreparation {
+export interface PreparedMemoryRecall {
+	hiddenRecall: string | undefined;
+	recallChanges: readonly RecallChangesReport[];
+}
+
+export interface SystemPromptPreparation {
 	systemPrompt: string[];
 	/** Each setting the render read, with the value it read; undefined for a preparation that keeps the base. */
 	settingsRead?: ReadonlyMap<AnySetting, unknown>;
 	/** Memory backend note to deliver with the turn ({@link MemoryPromptPreparation.notice}). */
 	memoryNotice?: MemoryPromptPreparation["notice"];
+	/** A deferred recall's view for the request that owns it, including a successful empty recall. */
+	recall?: PreparedMemoryRecall;
+	canCommit?(): boolean;
+	/** A tagged recall can be rendered against a new base without querying the backend again. */
+	sourceBase?: string[];
+	rerender?(): SystemPromptPreparation | undefined;
 	/** Publish staged state at validated delivery; false declines the prepared turn without mutation. */
 	commit?(): boolean;
 }
@@ -6892,14 +6903,21 @@ export class SessionTools {
 		promptText: string,
 		isCurrent: () => boolean,
 		signal?: AbortSignal,
+		staged = false,
 	): Promise<SystemPromptPreparation> {
 		const backend = await resolveMemoryBackend(this.#host.settings);
 		if (!isCurrent() || !backend.beforeAgentStartPrompt) return { systemPrompt: this.#baseSystemPrompt };
 
 		try {
-			const memory = await backend.beforeAgentStartPrompt(this.#host.memoryBackendSession(), promptText, signal);
+			const memory = await backend.beforeAgentStartPrompt(
+				this.#host.memoryBackendSession(),
+				promptText,
+				signal,
+				staged,
+			);
 			if (!isCurrent()) return { systemPrompt: this.#baseSystemPrompt };
 			const injected = memory?.context;
+			if (staged && memory) return this.#stageMemoryRecall(memory, isCurrent, backend.id);
 			// No recall this turn, or one that found nothing: the base prompt stays as it is. A recall the conversation
 			// carries as a hidden message stays its recall unless the backend adopted an empty one in its place.
 			if (!memory || !injected) {
@@ -7005,22 +7023,72 @@ export class SessionTools {
 		}
 	}
 
+	#stageMemoryRecall(
+		memory: MemoryPromptPreparation,
+		isCurrent: () => boolean,
+		backendId: string,
+	): SystemPromptPreparation {
+		const base = this.#baseSystemPrompt;
+		const wasBound = this.#promptBound;
+		const injected = memory.context;
+		const hidden =
+			!!injected &&
+			(memory.reused
+				? findDeliveredRecall(this.#host.sessionManager.getBranchView(), () => this.#host.memoryRecallScope()) !==
+					undefined
+				: wasBound);
+		// A speculative recall cannot release a held tool/settings rebuild. The independent
+		// before-model hook still releases due holds.
+		const keepRestored = !!(injected && memory.reused && this.#keptRestoredPrompt());
+		const systemPrompt = injected && !hidden && !keepRestored ? appendRecallBlock(base, injected) : base;
+		const changes = this.#memoryRecallChanges(memory);
+		const ownsRecall = () => isCurrent() && memory.canCommit?.() !== false;
+		const canCommit = () => ownsRecall() && (!injected || memory.reused === true || wasBound === this.#promptBound);
+		return {
+			systemPrompt,
+			sourceBase: base,
+			memoryNotice: memory.notice,
+			recall: { hiddenRecall: hidden ? injected : undefined, recallChanges: changes },
+			rerender: () => (ownsRecall() ? this.#stageMemoryRecall(memory, isCurrent, backendId) : undefined),
+			canCommit,
+			commit: () => {
+				if (!canCommit() || !memory.commit()) return false;
+				this.#host.adoptMemoryRecall(injected ? { text: injected, hidden } : undefined, changes);
+				if (systemPrompt !== base) {
+					this.#host.captureMemoryPromotionSnapshot(this.#baseSystemPrompt);
+					this.#baseSystemPrompt = systemPrompt;
+					this.#applyAgentSystemPrompt(systemPrompt);
+				}
+				if (keepRestored && !hidden) {
+					void this.refreshBaseSystemPrompt(isCurrent, { joinsHeldChange: true }).catch(error => {
+						logger.debug("Prompt rebuild after a reused recall failed", {
+							backend: backendId,
+							error: String(error),
+						});
+					});
+				}
+				return true;
+			},
+		};
+	}
+
 	/**
 	 * Records what the recall the backend just adopted leaves the conversation carrying: `recall`, as a hidden message
 	 * or as the system prompt's own last block (undefined when it found nothing), and a reused recall's change
 	 * reports, the branch's and the one this turn delivers. A fresh recall carries none.
 	 */
 	#adoptMemoryRecall(memory: MemoryPromptPreparation, recall: ConversationRecall | undefined): void {
-		if (!memory.reused) {
-			this.#host.adoptMemoryRecall(recall, []);
-			return;
-		}
+		this.#host.adoptMemoryRecall(recall, this.#memoryRecallChanges(memory));
+	}
+
+	#memoryRecallChanges(memory: MemoryPromptPreparation): RecallChangesReport[] {
+		if (!memory.reused) return [];
 		const changes = findDeliveredRecallChanges(this.#host.sessionManager.getBranchView(), () =>
 			this.#host.memoryRecallScope(),
 		);
 		const notice = memory.notice;
 		if (notice && !changes.some(report => report.content === notice.content)) changes.push(notice);
-		this.#host.adoptMemoryRecall(recall, changes);
+		return changes;
 	}
 
 	/**

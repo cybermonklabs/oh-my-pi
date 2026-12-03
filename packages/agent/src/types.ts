@@ -34,10 +34,34 @@ export type StreamFn = (
 	...args: Parameters<typeof streamSimple>
 ) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
 
+/** A policy and its companions rendered for one request, not yet published to the agent or transcript. */
+export interface PreparedInputContext {
+	systemPrompt: string[];
+	baseSystemPrompt: string[];
+	/** Later inputs in this request prepare against this base instead of performing their own first recall. */
+	claimsRecall: boolean;
+	messages: readonly AgentMessage[];
+	isCurrent(): boolean;
+	commit(): boolean;
+}
+
+export interface AgentInputPreparation {
+	/** Exact original inputs that contributed to the preparation. A subset cannot accept it. */
+	owners: readonly AgentMessage[];
+	initial: PreparedInputContext;
+	/** Re-render if the base changed or an earlier preparation in this request owns the recall. */
+	prepare(
+		recallBase: string[] | undefined,
+		signal?: AbortSignal,
+	): PreparedInputContext | undefined | Promise<PreparedInputContext | undefined>;
+}
+
 /** Staged queue preparation; commit synchronously only while the batch is still owned. */
 export interface QueuedMessagePreparation {
 	/** Append context after the originals; undefined stops this attempt, retaining originals unless explicitly removed. */
 	commit(): readonly AgentMessage[] | undefined;
+	/** Policy that still belongs to these originals after this queue claim is handed to the run. */
+	inputContext?: AgentInputPreparation;
 }
 
 /** Which agent queue a batch came from: steering amends the running task, follow-ups start the next one. */
@@ -465,13 +489,23 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	syncContextBeforeModelCall?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
 
+	/** Staged preparations from this run, in the order their original inputs enter the request. */
+	getInputPreparations?: (inputs: readonly AgentMessage[]) => readonly AgentInputPreparation[] | undefined;
+	isInputSuppressed?: (input: AgentMessage) => boolean;
+	cancelPreparedInput?: () => void;
+	/** Records only a model call whose prepared input was accepted, before provider dispatch. */
+	onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+
 	/**
 	 * Messages the next model call must carry that its context lacks, asked before each model call once
 	 * {@link syncContextBeforeModelCall} has run. They are appended to the context as input messages of the turn
 	 * the call opens, and emitted with its other inputs, so a host records them where the call sent them and later
 	 * calls replay them as history.
 	 */
-	getMissingContextMessages?: (context: AgentContext) => AgentMessage[] | Promise<AgentMessage[]>;
+	getMissingContextMessages?: (
+		context: AgentContext,
+		recallOwner?: PreparedInputContext,
+	) => AgentMessage[] | Promise<AgentMessage[]>;
 
 	/**
 	 * Asked after the complete provider context has been built, including

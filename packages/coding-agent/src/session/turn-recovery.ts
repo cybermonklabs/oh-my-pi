@@ -2,6 +2,7 @@ import {
 	type Agent,
 	AgentBusyError,
 	type AgentMessage,
+	type AgentPromptOptions,
 	isSyntheticToolResultMessage,
 	type ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
@@ -14,7 +15,6 @@ import type {
 	Model,
 	ModelUsageHealth,
 	TextContent,
-	ToolChoice,
 	AnthropicFallbackCreditHandle,
 } from "@oh-my-pi/pi-ai";
 import {
@@ -1347,7 +1347,7 @@ export class TurnRecovery {
 	 *  caller mark the exact moment its own run went live. */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
-		options?: { toolChoice?: ToolChoice },
+		options?: AgentPromptOptions,
 		onClaimed?: () => void,
 		admission?: QueuedInputAdmission,
 	): Promise<boolean> {
@@ -4709,7 +4709,7 @@ export class TurnRecovery {
 
 	async #promptAgentWithIdleRetry(
 		messages: AgentMessage[],
-		options?: { toolChoice?: ToolChoice },
+		options?: AgentPromptOptions,
 		onClaimed?: () => void,
 		admission?: QueuedInputAdmission,
 	): Promise<boolean> {

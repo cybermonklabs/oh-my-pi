@@ -809,6 +809,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async beforeAgentStartPrompt(
 		promptText: string,
 		signal?: AbortSignal,
+		staged = false,
 	): Promise<MemoryPromptPreparation | undefined> {
 		if (this.config.mentalModelsEnabled && this.mentalModelsLoadPromise && this.mentalModelsLoadedAt === undefined) {
 			await Promise.race([this.mentalModelsLoadPromise, Bun.sleep(MENTAL_MODEL_FIRST_TURN_DEADLINE_MS)]);
@@ -818,7 +819,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 		const latestPrompt = promptText.trim();
 		if (!latestPrompt) return undefined;
-		const generation = ++this.#recallGeneration;
+		const generation = staged ? this.#recallGeneration : ++this.#recallGeneration;
+		const canCommit = () => this.#recallGeneration === generation && !this.hasRecalledForFirstTurn;
 		// Reuse this transcript's recall so a resumed session sends the same prompt. Hindsight
 		// memories cannot be looked up by id, so changes since are not reported.
 		const persisted = findPersistedRecall(this.session.sessionManager, hindsightRecallScope(this.config, this));
@@ -826,6 +828,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			return {
 				context: persisted.text || undefined,
 				reused: true,
+				canCommit,
 				commit: () => this.#commitRecall(generation, persisted.text, false),
 			};
 		}
@@ -840,13 +843,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 		return {
 			context: context ?? undefined,
+			canCommit,
 			commit: () => this.#commitRecall(generation, context ?? "", true),
 		};
 	}
 
 	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */
 	#commitRecall(generation: number, context: string, persist: boolean): boolean {
-		if (this.#recallGeneration !== generation) return false;
+		if (this.#recallGeneration !== generation || this.hasRecalledForFirstTurn) return false;
 		this.hasRecalledForFirstTurn = true;
 		if (context) this.lastRecallSnippet = context;
 		if (persist) {

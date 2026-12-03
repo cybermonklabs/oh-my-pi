@@ -82,6 +82,7 @@
 
 ### Fixed
 
+- Withdrawing a tagged prompt no longer leaves its memory recall, extension context, or system prompt in the session. If a queue batch included the withdrawn prompt, its remaining inputs prepare their own context when they run.
 - Tagged input that an extension withdraws during prompt setup no longer reappears in the terminal editor.
 - Withdrawing a tagged prompt while vision credentials load skips saving and describing its images. Withdrawing it while an `@file` text read is pending skips recording that file's hashline snapshot.
 - The `bash` tool's `jq` builtin no longer copies input at every filter step, avoiding excessive agent memory use when `jq -s` reads large files.

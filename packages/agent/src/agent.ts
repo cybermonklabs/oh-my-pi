@@ -73,6 +73,7 @@ import type {
 	AgentBeforeModelCall,
 	AgentContext,
 	AgentEvent,
+	AgentInputPreparation,
 	AgentLoopConfig,
 	AgentMessage,
 	AgentState,
@@ -420,6 +421,8 @@ export interface AgentOptions {
 
 export interface AgentPromptOptions {
 	toolChoice?: ToolChoice;
+	/** Context for a prompt that could be withdrawn before this run claimed it. */
+	inputContext?: AgentInputPreparation;
 }
 
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
@@ -547,6 +550,8 @@ export class Agent {
 	 * entry, behind a compaction's cut too, and must not keep the aborted run's controller with it.
 	 */
 	#withdrawnMessages = new WeakMap<AbortController, WeakSet<AgentMessage>>();
+	/** Independent of queue-display records, which may shrink or move to live steering during the run. */
+	#inputPreparations = new WeakMap<AbortController, WeakMap<AgentMessage, AgentInputPreparation>>();
 	/** Pending queue-delivery records, with whether the loop has emitted them to the event reader. */
 	#queuedInputEmissions?: {
 		controller: AbortController;
@@ -1372,6 +1377,9 @@ export class Agent {
 							throw new DOMException("Queued message preparation cancelled", "AbortError");
 						}
 						delete this.#queuedMessageClaims[queue];
+						if (preparation?.inputContext && runController) {
+							this.#stageInputContext(runController, preparation.inputContext);
+						}
 						this.#trackQueuedMessageDelivery({
 							queue,
 							controller: runController,
@@ -1424,6 +1432,15 @@ export class Agent {
 			this.#emitQueueChanged();
 		}
 		claim.controller.abort();
+	}
+
+	#stageInputContext(controller: AbortController, preparation: AgentInputPreparation): void {
+		let staged = this.#inputPreparations.get(controller);
+		if (!staged) {
+			staged = new WeakMap();
+			this.#inputPreparations.set(controller, staged);
+		}
+		for (const owner of preparation.owners) staged.set(owner, preparation);
 	}
 
 	#trackQueuedMessageDelivery(delivery: QueuedMessageDelivery): void {
@@ -1617,7 +1634,7 @@ export class Agent {
 		this.#onTurnEnd = fn;
 	}
 
-	/** Called with the exact system prompt each model call is built from, after before-model-call hooks. */
+	/** Called with the accepted system prompt (before provider transforms), just before provider dispatch. */
 	setOnModelCallSystemPrompt(fn: ((systemPrompt: string[]) => void) | undefined): void {
 		this.#onModelCallSystemPrompt = fn;
 	}
@@ -2399,6 +2416,7 @@ export class Agent {
 		const loopSignal = continuationSignal
 			? AbortSignal.any([loopAbortController.signal, continuationSignal])
 			: loopAbortController.signal;
+		if (options?.inputContext) this.#stageInputContext(loopAbortController, options.inputContext);
 		this.#state.isStreaming = true;
 		this.#state.streamMessage = null;
 		this.#state.error = undefined;
@@ -2532,13 +2550,27 @@ export class Agent {
 			onSseEvent: this.#onSseEvent,
 			getApiKey: this.getApiKey,
 			getToolContext: this.#getToolContext,
+			getInputPreparations: inputs => {
+				const staged = this.#inputPreparations.get(loopAbortController);
+				if (!staged) return;
+				let preparations: AgentInputPreparation[] | undefined;
+				for (const input of inputs) {
+					const preparation = staged.get(input);
+					if (preparation && !preparations?.includes(preparation)) (preparations ??= []).push(preparation);
+				}
+				return preparations;
+			},
+			isInputSuppressed: input =>
+				this.#abortController !== loopAbortController ||
+				this.#withdrawnMessages.get(loopAbortController)?.has(input) === true,
+			cancelPreparedInput: () => loopAbortController.abort(),
+			onModelCallSystemPrompt: prompt => this.#onModelCallSystemPrompt?.(prompt),
 			syncContextBeforeModelCall: async (context, signal) => {
 				await this.#runBeforeModelCallHooks(signal, context);
 				if (this.#listeners.size > 0) {
 					await Bun.sleep(0);
 				}
 				context.systemPrompt = this.#state.systemPrompt;
-				this.#onModelCallSystemPrompt?.(context.systemPrompt);
 				context.tools = this.#toolsForModel(this.#state.model ?? model);
 				// The intent field and description pruning follow the agent's switches at each call, as the prompt and
 				// tools above do, so a rebuild that changes them all changes them at the same request. A response's
@@ -2548,7 +2580,8 @@ export class Agent {
 				// The request goes out in the Kimi Code format the declared tools read it in.
 				config.kimiApiFormat = this.#requestKimiApiFormat();
 			},
-			getMissingContextMessages: context => this.#missingContextMessageProvider?.(context) ?? [],
+			getMissingContextMessages: (context, recallOwner) =>
+				this.#missingContextMessageProvider?.(context, recallOwner) ?? [],
 			prepareInputMessages: this.prepareInputMessages,
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
@@ -2616,6 +2649,10 @@ export class Agent {
 				if (this.#abortController !== loopAbortController) return;
 				const withdrawn = this.#withdrawnMessages.get(loopAbortController);
 				const emitted = withdrawn ? messages.filter(message => !withdrawn.has(message)) : messages;
+				const staged = this.#inputPreparations.get(loopAbortController);
+				if (staged) {
+					for (const message of emitted) staged.delete(message);
+				}
 				const inputs = this.#queuedInputEmissions;
 				let omitted: Set<AgentMessage> | undefined;
 				if (inputs?.controller === loopAbortController) {

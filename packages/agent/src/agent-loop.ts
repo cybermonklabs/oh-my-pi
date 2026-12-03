@@ -95,6 +95,7 @@ import dsmlToolCallLeakPrompt from "./prompts/dsml-tool-call-leak.md" with { typ
 import type {
 	AgentContext,
 	AgentEvent,
+	AgentInputPreparation,
 	AgentLoopConfig,
 	AgentMessage,
 	AgentPreModelCallResult,
@@ -107,6 +108,7 @@ import type {
 	BeforeToolCallResult,
 	CommittableAsideMessage,
 	InputMessageReplacements,
+	PreparedInputContext,
 	SoftToolRequirement,
 	SteeringInterruptSource,
 	SteeringQueueState,
@@ -1307,6 +1309,33 @@ async function runLoopBody(
 		for (const message of messages) unrecordedQueueInput.add(message);
 		return messages;
 	};
+	const ownsPreparation = (
+		preparation: AgentInputPreparation,
+		inputs: readonly AgentMessage[],
+		replacements?: InputMessageReplacements | null,
+	): boolean =>
+		preparation.owners.every(owner => {
+			const replacement = replacements?.get(owner);
+			return (
+				inputs.includes(owner) &&
+				!config.isInputSuppressed?.(owner) &&
+				(!replacement || replacement.includes(owner))
+			);
+		});
+	const emitRecordOnly = (messages: AgentMessage[]): void => {
+		const replacements = config.prepareInputMessages?.(messages) ?? null;
+		if (!signal?.aborted) {
+			for (const preparation of config.getInputPreparations?.(messages) ?? []) {
+				const preview = preparation.initial;
+				if (!ownsPreparation(preparation, messages, replacements) || !preview.isCurrent() || !preview.commit())
+					continue;
+				currentContext.messages.push(...preview.messages);
+				newMessages.push(...preview.messages);
+				messages.push(...preview.messages);
+			}
+		}
+		emitInputs(messages, replacements);
+	};
 	const prepareTurnInputs = (messages: AgentMessage[], replay: typeof liveReplay): InputMessageReplacements | null => {
 		const prepare = config.prepareInputMessages;
 		if (!replay) return prepare?.(messages) ?? null;
@@ -1403,7 +1432,7 @@ async function runLoopBody(
 		} catch (error) {
 			if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
 			stream.push({ type: "turn_start" });
-			emitInputs(messagesToEmit);
+			emitRecordOnly(messagesToEmit);
 			throw error;
 		}
 		let harmonyRetryAttempt = 0;
@@ -1435,7 +1464,7 @@ async function runLoopBody(
 		// provider's pairing invariant.
 		if (resumeTail) {
 			stream.push({ type: "turn_start" });
-			emitInputs(messagesToEmit);
+			emitRecordOnly(messagesToEmit);
 			messagesToEmit = [];
 			turnOpen = true;
 			const executionResult = await executeToolCalls(
@@ -1525,6 +1554,48 @@ async function runLoopBody(
 				const replay = liveReplay;
 				liveReplay = undefined;
 				let replacements: InputMessageReplacements | null | undefined;
+				let callContext = currentContext;
+				let callSystemPrompt = currentContext.systemPrompt;
+				let preparations: readonly AgentInputPreparation[] | undefined;
+				let previews: PreparedInputContext[] | undefined;
+				let stagedMessages: AgentMessage[] | undefined;
+				let preparationRejected = false;
+				const rejectPreparation: () => never = () => {
+					preparationRejected = true;
+					config.cancelPreparedInput?.();
+					throw new DOMException("Prepared input is no longer current", "AbortError");
+				};
+				const acceptPreparations = (): boolean => {
+					if (!preparations || !previews || preparations.length !== previews.length || signal?.aborted)
+						return false;
+					// Validate every owner and snapshot before the first write. In a merged
+					// request only one preview can publish a first recall; later previews use its base.
+					if (
+						!preparations.every(preparation => ownsPreparation(preparation, turnMessages, replacements)) ||
+						!previews.every(preview => preview.isCurrent())
+					) {
+						return false;
+					}
+					for (const preview of previews) {
+						if (!preview.commit()) return false;
+					}
+					currentContext.systemPrompt = callContext.systemPrompt;
+					if (stagedMessages?.length) {
+						currentContext.messages.push(...stagedMessages);
+						newMessages.push(...stagedMessages);
+						turnMessages.push(...stagedMessages);
+					}
+					return true;
+				};
+				const addCallInput = (message: AgentMessage): void => {
+					callContext.messages.push(message);
+					if (stagedMessages) {
+						stagedMessages.push(message);
+					} else {
+						newMessages.push(message);
+						turnMessages.push(message);
+					}
+				};
 
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
@@ -1538,16 +1609,43 @@ async function runLoopBody(
 						replacements === undefined ? prepareTurnInputs(turnMessages, replay) : replacements,
 					);
 				};
+				const recordTurnInputs = () => {
+					if (preparations) {
+						if (!preparationRejected) acceptPreparations();
+					} else if (!signal?.aborted && config.getInputPreparations?.(turnMessages)) {
+						// Context sync can fail before the preview was read.
+						emitRecordOnly(turnMessages);
+						return;
+					}
+					emitTurnInputs();
+				};
 				try {
 					if (config.syncContextBeforeModelCall) {
 						await config.syncContextBeforeModelCall(currentContext, signal);
 					}
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+					preparations = config.getInputPreparations?.(turnMessages);
+					let recallOwner: PreparedInputContext | undefined;
+					if (preparations) {
+						previews = [];
+						stagedMessages = [];
+						callContext = { ...currentContext, messages: currentContext.messages.slice() };
+						for (const preparation of preparations) {
+							if (!ownsPreparation(preparation, turnMessages)) rejectPreparation();
+							const preview = await preparation.prepare(recallOwner?.baseSystemPrompt, signal);
+							if (!preview || signal?.aborted) rejectPreparation();
+							previews.push(preview);
+							if (preview.claimsRecall) recallOwner = preview;
+							callContext.systemPrompt = preview.systemPrompt;
+							for (const message of preview.messages) addCallInput(message);
+						}
+					}
+					// A bound-prefix host may substitute a replay prompt in its missing-context hook.
+					// The durable hook needs the accepted base/override before that substitution.
+					callSystemPrompt = callContext.systemPrompt;
 					// A message the call must carry that the context lacks joins this turn's inputs.
-					for (const message of (await config.getMissingContextMessages?.(currentContext)) ?? []) {
-						currentContext.messages.push(message);
-						newMessages.push(message);
-						turnMessages.push(message);
+					for (const message of (await config.getMissingContextMessages?.(callContext, recallOwner)) ?? []) {
+						addCallInput(message);
 					}
 
 					if (!directiveResolvedForTurn) {
@@ -1563,9 +1661,7 @@ async function runLoopBody(
 								softRequirementState.forcedToolChoice = undefined;
 								softRequirementState.escalations = 0;
 								for (const reminder of softReq.reminder) {
-									currentContext.messages.push(reminder);
-									newMessages.push(reminder);
-									turnMessages.push(reminder);
+									addCallInput(reminder);
 								}
 							}
 						} else {
@@ -1577,11 +1673,14 @@ async function runLoopBody(
 					}
 
 					replacements = prepareTurnInputs(turnMessages, replay);
-					let providerContext = currentContext;
+					if (preparations?.some(preparation => !ownsPreparation(preparation, turnMessages, replacements))) {
+						rejectPreparation();
+					}
+					let providerContext = callContext;
 					if (replacements) {
-						const messages = currentContext.messages.slice();
+						const messages = callContext.messages.slice();
 						replaceInputMessages(messages, replacements);
-						providerContext = { ...currentContext, messages };
+						providerContext = { ...callContext, messages };
 					}
 					preparedProviderCall = await prepareProviderCall(providerContext, config, signal);
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen, inputCount, replacements)))
@@ -1595,7 +1694,7 @@ async function runLoopBody(
 						return;
 					if (!turnOpen) {
 						stream.push({ type: "turn_start" });
-						emitTurnInputs();
+						recordTurnInputs();
 						turnOpen = true;
 					}
 					throw error;
@@ -1618,12 +1717,12 @@ async function runLoopBody(
 							config.onToolChoiceRejected?.();
 						} catch (error) {
 							stream.push({ type: "turn_start" });
-							emitInputs(turnMessages, replacements);
+							recordTurnInputs();
 							turnOpen = true;
 							throw error;
 						}
 					}
-					emitTurnInputs();
+					recordTurnInputs();
 					if (turnOpen) {
 						const stopMessage = createGateStopMessage(preparedProviderCall.model, gateResult.reason);
 						currentContext.messages.push(stopMessage);
@@ -1669,6 +1768,8 @@ async function runLoopBody(
 						preparedProviderCall,
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
+							if (preparations && !acceptPreparations()) rejectPreparation();
+							config.onModelCallSystemPrompt?.(callSystemPrompt);
 							openTurn();
 							emitTurnInputs();
 							inputsEmitted = true;
@@ -1706,7 +1807,7 @@ async function runLoopBody(
 						)
 							return;
 						openTurn();
-						emitTurnInputs();
+						recordTurnInputs();
 					}
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
 					if (err.recovered) {
