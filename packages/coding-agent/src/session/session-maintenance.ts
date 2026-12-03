@@ -498,6 +498,11 @@ export interface SessionMaintenanceHost {
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
+	/**
+	 * The route a side request for `model` goes to: the router's choice over `model`'s chain, made before the request
+	 * is built (it waits within `retry.maxDelayMs`; past it, a `ModelCooldownError`).
+	 */
+	chooseSideRoute(model: Model, signal?: AbortSignal): Promise<Model>;
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Codex-only request preference from the live session setting. */
 	preferWebsockets(model: Model): boolean | undefined;
@@ -3955,7 +3960,22 @@ export class SessionMaintenance {
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
 		let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
 
-		for (const candidate of candidates) {
+		const triedRoutes = new Set<string>();
+		let cooling: unknown;
+		for (const configured of candidates) {
+			// Each candidate goes to the route the router chooses for it, before its request is built: a cooling
+			// candidate's chain serves, and one with no route that can serve is passed over.
+			let candidate: Model;
+			try {
+				candidate = await this.#host.chooseSideRoute(configured, signal);
+			} catch (error) {
+				if (signal.aborted) throw error;
+				cooling ??= error;
+				continue;
+			}
+			const route = `${candidate.provider}/${candidate.id}`;
+			if (triedRoutes.has(route)) continue;
+			triedRoutes.add(route);
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 			if (!apiKey) continue;
 			if (
@@ -4031,6 +4051,8 @@ export class SessionMaintenance {
 		}
 
 		if (nativeCompactionFailure) throw nativeCompactionFailure.error;
+		// Every candidate's routes cool past the wait bound: that stop, which names the route and its deadline.
+		if (cooling) throw cooling;
 		throw this.#buildCompactionAuthError();
 	}
 
