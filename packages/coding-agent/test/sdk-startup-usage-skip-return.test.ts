@@ -180,7 +180,7 @@ describe("startup on an explicit model list whose first models cannot serve", ()
 		}
 	});
 
-	test("returns to the passed-over model whose cooldown ends first, then on to the list's first", async () => {
+	test("round 3, finding 4 (an explicit list remembers only its first skipped model): returns to the passed-over model whose cooldown ends first, then on to the list's first", async () => {
 		const now = Date.now();
 		const firstResetsAt = now + 120_000;
 		const secondResetsAt = now + 60_000;
@@ -213,7 +213,7 @@ describe("startup on an explicit model list whose first models cannot serve", ()
 		}
 	});
 
-	test("a resume without the list starts on the list's first model, not on the fallback", async () => {
+	test("round 3, finding 4 (the transcript saves the fallback as the default): a resume without the list starts on the list's first model, not on the fallback", async () => {
 		const now = Date.now();
 		usageSpentUntil({ "runtime-model": now + 120_000, "runtime-fallback-model": now + 60_000 });
 
@@ -243,7 +243,7 @@ describe("startup on an explicit model list whose first models cannot serve", ()
 		}
 	});
 
-	test("cools a named model passed over for a missing credential and returns to it once its key is back and its cooldown has ended", async () => {
+	test("round 3, finding 3 (a model skipped at startup for a missing credential is never returned to): cools a named model passed over for a missing credential and returns to it once its key is back and its cooldown has ended", async () => {
 		const keyed = new Set(["runtime-fallback-model"]);
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async requested =>
 			requested.provider === "runtime-provider" && keyed.has(requested.id) ? "test-key" : undefined,

@@ -7791,7 +7791,7 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
-	it("waits for a Fireworks Standard route in its cooldown after Fast fails, then degrades to it", async () => {
+	it("round 3, finding 10 (Fast loses the turn while Standard cools): waits for a Fireworks Standard route in its cooldown after Fast fails, then degrades to it", async () => {
 		const fastModel = getBundledModel("fireworks", "kimi-k3-fast");
 		if (!fastModel) throw new Error("Expected the bundled Fireworks Fast model to exist");
 		const baseSelector = `fireworks/${fastModel.id.replace(/-fast$/, "")}`;

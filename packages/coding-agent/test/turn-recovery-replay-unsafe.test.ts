@@ -409,7 +409,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const recovery = new TurnRecovery(host);
 		const mark = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
 		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
-		const cooldown = vi.spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
+		const cooldown = vi.spyOn(recovery.router, "recordFailure").mockImplementation(() => 0);
 		try {
 			const failed: AssistantMessage = {
 				...makeMessage([], codex),
@@ -446,7 +446,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		};
 		const recovery = new TurnRecovery(host);
 		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
-		const cooldown = vi.spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
+		const cooldown = vi.spyOn(recovery.router, "recordFailure").mockImplementation(() => 0);
 		try {
 			const failed: AssistantMessage = {
 				...makeMessage([], codex),
@@ -500,7 +500,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		});
 		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
 		const recovery = new TurnRecovery(host);
-		const cooldown = vi.spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
+		const cooldown = vi.spyOn(recovery.router, "recordFailure").mockImplementation(() => 0);
 		const events: { type: string; delayMs?: number }[] = [];
 		host.emitSessionEvent = async event => {
 			events.push(
@@ -547,7 +547,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			return release.promise;
 		});
 		const recovery = new TurnRecovery(host);
-		const cooldown = vi.spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
+		const cooldown = vi.spyOn(recovery.router, "recordFailure").mockImplementation(() => 0);
 		const events: { type: string; delayMs?: number }[] = [];
 		host.emitSessionEvent = async event => {
 			events.push(

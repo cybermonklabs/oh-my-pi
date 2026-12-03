@@ -90,8 +90,9 @@ describe("issue #985: subagent dispatch auth fallback", () => {
 		expect(selected.model?.id).toBe("shared-id");
 		expect(selected.thinkingLevel?.toString()).toBe("high");
 		expect(selected.authFallbackUsed).toBe(false);
-		// Dispatch keeps the list's own pick instead of deferring to session creation.
-		expect(selected.primaryAuthFailed).toBe(false);
+		// The requested model's failed key is reported: dispatch leaves the choice to session creation, whose
+		// model router cools the requested model and returns to it once its key is back.
+		expect(selected.primaryAuthFailed).toBe(true);
 	});
 
 	test("tries configured authenticated fallbacks without a parent model, as for a seance", async () => {
@@ -107,7 +108,7 @@ describe("issue #985: subagent dispatch auth fallback", () => {
 		expect(selected.model?.id).toBe("shared-id");
 		expect(selected.thinkingLevel?.toString()).toBe("high");
 		expect(selected.authFallbackUsed).toBe(false);
-		expect(selected.primaryAuthFailed).toBe(false);
+		expect(selected.primaryAuthFailed).toBe(true);
 	});
 
 	test("falls back to parent active model when resolved subagent model has no auth", async () => {

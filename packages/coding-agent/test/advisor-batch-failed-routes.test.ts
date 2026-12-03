@@ -111,7 +111,7 @@ describe("an advisor's routes within one batch", () => {
 		return { live, requests, requestTimes, settled: settled.promise };
 	}
 
-	it("ends a batch that two failing routes keep failing, even when each cooldown ends during the other's request", async () => {
+	it("round 3, finding 5 (an advisor retries between two failing routes without end): ends a batch that two failing routes keep failing, even when each cooldown ends during the other's request", async () => {
 		// The primary's chain names the fallback, and the fallback's own chain names the primary.
 		const chains = {
 			advisor: [formatModelString(ADVISOR_FALLBACK)],
@@ -137,7 +137,7 @@ describe("an advisor's routes within one batch", () => {
 		expect(live.getAdvisorStatusOverview().advisors[0]?.status).toBe("error");
 	}, 30_000);
 
-	it("moves off a route another session cooled before the batch is sent", async () => {
+	it("round 3, finding 7 (the advisor's check before a batch ignores registry cooldowns): moves off a route another session cooled before the batch is sent", async () => {
 		const chains = { advisor: [formatModelString(ADVISOR_FALLBACK)] };
 		const { live, requests, settled } = startSession(chains, () => false);
 		// Another session sharing the registry cooled the advisor's route a moment ago.
