@@ -4,6 +4,7 @@ import {
 	type AgentMessage,
 	type AgentTool,
 	type AgentToolContext,
+	type PreparedModelCall,
 	latestToolDeclaration,
 } from "@oh-my-pi/pi-agent-core";
 import type { Model, Tool } from "@oh-my-pi/pi-ai";
@@ -773,9 +774,11 @@ function keptDeclaration(own: Pick<AgentTool, "name" | "label">, fields: ToolDec
 }
 
 /** `tool`'s {@link ToolDeclarationFields} as they read now. */
-function toolDeclarationFields(tool: AgentTool): ToolDeclarationFields {
+function toolDeclarationFields(tool: AgentTool | Tool): ToolDeclarationFields {
 	const fields: Partial<Record<keyof ToolDeclarationFields, unknown>> = {};
-	for (const key of TOOL_DECLARATION_FIELD_KEYS) fields[key] = tool[key];
+	for (const key of TOOL_DECLARATION_FIELD_KEYS) {
+		fields[key] = key === "intent" ? ("intent" in tool ? tool.intent : undefined) : tool[key];
+	}
 	return fields as ToolDeclarationFields;
 }
 
@@ -1660,7 +1663,10 @@ export class SessionTools {
 	 * The last primary model call, until its reply ends: its digests, the active tools when it captured them, and the
 	 * model it went to.
 	 */
-	#capturedCall: { digests: ModelCallDigests; activeTools: AgentTool[]; model: Model | undefined } | undefined;
+	#capturedCall:
+		| { digests: ModelCallDigests; activeTools: AgentTool[]; model: Model | undefined }
+		| { digests: ModelCallDigests; recountTools: () => string }
+		| undefined;
 	/** Digests of the call each primary reply with provider output was produced by. */
 	readonly #replyCalls = new WeakMap<AgentMessage, ModelCallDigests>();
 	/** Newest {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
@@ -3569,6 +3575,33 @@ export class SessionTools {
 		this.#sentDeclarations = { promptDigest, toolsDigest, tools };
 	}
 
+	/** Read the draft's declarations and base without changing the session until they are accepted. */
+	capturePrimaryModelCall(base: string[], draft: PreparedModelCall): () => void {
+		const promptDigest = systemPromptDigest(base);
+		const toolsDigest = draft.recountTools();
+		let declarations: SentDeclarations | undefined;
+		if (draft.model.thinking?.prefixBinding) {
+			const previous = this.#sentDeclarations;
+			const continued = previous?.toolsDigest === this.#boundToolsDigest() ? previous : undefined;
+			const sources = new Map(draft.sourceTools?.map(tool => [tool.name, tool]));
+			const tools = new Map<string, ToolDeclarationFields>();
+			for (const tool of draft.tools ?? []) {
+				const source = sources.get(tool.name);
+				const fields = source ? toolDeclarationFields(source) : continued?.tools.get(tool.name);
+				tools.set(tool.name, fields ?? toolDeclarationFields(tool));
+			}
+			declarations = { promptDigest, toolsDigest, tools };
+		}
+		return () => {
+			this.#restoredTranscript = undefined;
+			this.#capturedCall = {
+				digests: { prompt: promptDigest, tools: toolsDigest },
+				recountTools: draft.recountTools,
+			};
+			if (!this.#heldSettingsRebuild) this.#sentDeclarations = declarations;
+		};
+	}
+
 	/**
 	 * Digest of the tool definitions the conversation's newest request declared, which the next request declares to
 	 * read the cache entry it left: the call in flight's, else that of the call the newest reply was produced by, as
@@ -3593,7 +3626,8 @@ export class SessionTools {
 		const call = this.#capturedCall;
 		if (!call) return false;
 		const { digests } = call;
-		const recounted = this.#host.toolDefinitionsDigest(call.activeTools, call.model);
+		const recounted =
+			"recountTools" in call ? call.recountTools() : this.#host.toolDefinitionsDigest(call.activeTools, call.model);
 		if (recounted === digests.tools) return false;
 		this.#capturedCall = { ...call, digests: { prompt: digests.prompt, tools: recounted } };
 		const sent = this.#sentDeclarations;
@@ -4473,13 +4507,14 @@ export class SessionTools {
 	 * listed. A replacement override otherwise stands in for the session's startup prompt ({@link #startupListing}),
 	 * and each change since reaches the model as a notice (issue #7139).
 	 */
-	#promptListing(systemPrompt: readonly string[]): PromptListing {
+	#promptListing(systemPrompt: readonly string[], overrideBase?: readonly string[]): PromptListing {
 		const override = this.#lastTurnSystemPromptOverride;
 		const base = this.#baseSystemPrompt;
-		if (systemPrompt !== base && systemPrompt === override?.prompt) {
+		const overridden = overrideBase ?? (systemPrompt === override?.prompt ? override.base : undefined);
+		if (systemPrompt !== base && overridden) {
 			const containsRestoredBase =
 				(this.#keptRestoredPrompt() !== undefined || this.#keepsReleasedBuild()) &&
-				sameItems(override.base, base) &&
+				sameItems(overridden, base) &&
 				blockRunIndex(systemPrompt, base) >= 0;
 			if (!containsRestoredBase) return this.#startupListing;
 		}
@@ -4501,9 +4536,10 @@ export class SessionTools {
 	takeToolRosterNotice(
 		messages: readonly AgentMessage[] = this.#host.agent.state.messages,
 		systemPrompt: readonly string[] = this.#host.agent.state.systemPrompt,
+		overrideBase?: readonly string[],
 	): CustomMessage<ToolRosterNoticeDetails> | undefined {
 		if (!this.#rebuildSystemPrompt) return undefined;
-		const known = new Set(this.#promptListing(systemPrompt).toolNames);
+		const known = new Set(this.#promptListing(systemPrompt, overrideBase).toolNames);
 		for (const message of messages) {
 			if (message.role !== "custom" || message.customType !== TOOL_ROSTER_NOTICE_MESSAGE_TYPE) continue;
 			applyNameNotice(known, message.details);
@@ -4540,12 +4576,21 @@ export class SessionTools {
 		byType: CustomMessagesByType,
 		systemPrompt: readonly string[],
 		enabledToolNames: readonly string[],
+		overrideBase?: readonly string[],
 	): AgentMessage[] {
 		return [
 			this.#xdevMountNoticeDeferred
 				? undefined
-				: this.#xdevMountNotice(customMessagesOf(byType, XDEV_MOUNT_NOTICE_MESSAGE_TYPE), systemPrompt),
-			this.takeToolRosterNotice(customMessagesOf(byType, TOOL_ROSTER_NOTICE_MESSAGE_TYPE), systemPrompt),
+				: this.#xdevMountNotice(
+						customMessagesOf(byType, XDEV_MOUNT_NOTICE_MESSAGE_TYPE),
+						systemPrompt,
+						overrideBase,
+					),
+			this.takeToolRosterNotice(
+				customMessagesOf(byType, TOOL_ROSTER_NOTICE_MESSAGE_TYPE),
+				systemPrompt,
+				overrideBase,
+			),
 			...(isAppendOnlyModel(this.#host.model())
 				? []
 				: this.#instructionSectionNotices(customMessagesOf(byType, INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE))),
@@ -4974,10 +5019,13 @@ export class SessionTools {
 	 * only hidden notice that can carry substantial inline docs (up to XDEV_DOCS_TOTAL_BUDGET). Ends a deferral an
 	 * earlier prompt made ({@link takeXdevMountNotice}).
 	 */
-	peekXdevMountNotice(): XdevMountNoticePreview {
+	peekXdevMountNotice(
+		systemPrompt: readonly string[] = this.#host.agent.state.systemPrompt,
+		overrideBase?: readonly string[],
+	): XdevMountNoticePreview {
 		this.#xdevMountNoticeDeferred = false;
 		const history = this.#host.agent.state.messages;
-		const notice = this.#xdevMountNotice(history, this.#host.agent.state.systemPrompt);
+		const notice = this.#xdevMountNotice(history, systemPrompt, overrideBase);
 		return { notice, contentKey: this.#xdevNoticeContentKey(notice), history };
 	}
 
@@ -4989,9 +5037,13 @@ export class SessionTools {
 	 * a rebuilt catalog may no longer list a device, but a device announced in history still needs its removal.
 	 * Defer other changes, including new or changed device docs, until the next prompt budgets them.
 	 */
-	takeXdevMountNotice(preview: XdevMountNoticePreview): CustomMessage<XdevMountNoticeDetails> | undefined {
+	takeXdevMountNotice(
+		preview: XdevMountNoticePreview,
+		systemPrompt: readonly string[] = this.#host.agent.state.systemPrompt,
+		overrideBase?: readonly string[],
+	): CustomMessage<XdevMountNoticeDetails> | undefined {
 		const history = this.#host.agent.state.messages;
-		const notice = this.#xdevMountNotice(history, this.#host.agent.state.systemPrompt);
+		const notice = this.#xdevMountNotice(history, systemPrompt, overrideBase);
 		if (history !== preview.history || this.#xdevNoticeContentKey(notice) === preview.contentKey) return notice;
 		const estimatedRemovals = preview.notice?.details?.removed;
 		const details = notice?.details;
@@ -5019,8 +5071,12 @@ export class SessionTools {
 	 * The `xd://` devices the model was told of in a request: the devices its `systemPrompt` lists
 	 * ({@link #promptListing}), then every mount notice in its `messages`, applied in order.
 	 */
-	#toldXdevNames(messages: readonly AgentMessage[], systemPrompt: readonly string[]): Set<string> {
-		const known = new Set(this.#promptListing(systemPrompt).xdevNames);
+	#toldXdevNames(
+		messages: readonly AgentMessage[],
+		systemPrompt: readonly string[],
+		overrideBase?: readonly string[],
+	): Set<string> {
+		const known = new Set(this.#promptListing(systemPrompt, overrideBase).xdevNames);
 		for (const message of messages) {
 			if (message.role !== "custom" || message.customType !== XDEV_MOUNT_NOTICE_MESSAGE_TYPE) continue;
 			if (applyNameNotice(known, message.details)) continue;
@@ -5069,10 +5125,11 @@ export class SessionTools {
 	#xdevMountNotice(
 		messages: readonly AgentMessage[],
 		systemPrompt: readonly string[],
+		overrideBase?: readonly string[],
 	): CustomMessage<XdevMountNoticeDetails> | undefined {
 		const xdev = this.#xdev;
 		if (!xdev) return undefined;
-		const known = this.#toldXdevNames(messages, systemPrompt);
+		const known = this.#toldXdevNames(messages, systemPrompt, overrideBase);
 		const mounted = xdev.mountedNames;
 		const addedNames = [...mounted].filter(name => !known.has(name));
 		const removedNames = [...known].filter(name => !mounted.has(name));

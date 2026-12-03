@@ -41,14 +41,15 @@ export interface PreparedInputContext {
 	/** Later inputs in this request prepare against this base instead of performing their own first recall. */
 	claimsRecall: boolean;
 	messages: readonly AgentMessage[];
-	isCurrent(): boolean;
-	commit(): boolean;
+	isCurrent(recordAborted?: boolean): boolean;
+	commit(publishSystemPrompt: boolean): boolean;
 }
 
 export interface AgentInputPreparation {
 	/** Exact original inputs that contributed to the preparation. A subset cannot accept it. */
 	owners: readonly AgentMessage[];
 	initial: PreparedInputContext;
+	isOwned(recordAborted?: boolean): boolean;
 	/** Re-render if the base changed or an earlier preparation in this request owns the recall. */
 	prepare(
 		recallBase: string[] | undefined,
@@ -62,6 +63,19 @@ export interface QueuedMessagePreparation {
 	commit(): readonly AgentMessage[] | undefined;
 	/** Policy that still belongs to these originals after this queue claim is handed to the run. */
 	inputContext?: AgentInputPreparation;
+	/** This queue batch installed its system prompt without staging it. */
+	publishedSystemPrompt?: boolean;
+}
+
+/** The draft before the model gate and credential waits. */
+export interface PreparedModelCall {
+	systemPrompt: string[];
+	baseSystemPrompt?: string[];
+	model: Model;
+	/** Active definitions before wire normalization, for replaying a held declaration. */
+	sourceTools: AgentContext["tools"];
+	tools: Context["tools"];
+	recountTools: () => string;
 }
 
 /** Which agent queue a batch came from: steering amends the running task, follow-ups start the next one. */
@@ -491,10 +505,20 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 
 	/** Staged preparations from this run, in the order their original inputs enter the request. */
 	getInputPreparations?: (inputs: readonly AgentMessage[]) => readonly AgentInputPreparation[] | undefined;
+	isPublishedInputPolicy?: (input: AgentMessage) => boolean;
 	isInputSuppressed?: (input: AgentMessage) => boolean;
 	cancelPreparedInput?: () => void;
-	/** Records only a model call whose prepared input was accepted, before provider dispatch. */
+	/** Records an ordinary model call as soon as its context is synced, including on a later request error. */
 	onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	/** Captures bookkeeping without publishing; the returned stamp runs only for an accepted draft. */
+	capturePreparedModelCall?: (
+		model: Model,
+		context: Context,
+		systemPrompt: string[],
+		baseSystemPrompt: string[] | undefined,
+		inBandTools: Context["tools"],
+		sourceTools: AgentContext["tools"],
+	) => (() => void) | undefined;
 
 	/**
 	 * Messages the next model call must carry that its context lacks, asked before each model call once
@@ -505,6 +529,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	getMissingContextMessages?: (
 		context: AgentContext,
 		recallOwner?: PreparedInputContext,
+		promptOwner?: PreparedInputContext,
 	) => AgentMessage[] | Promise<AgentMessage[]>;
 
 	/**

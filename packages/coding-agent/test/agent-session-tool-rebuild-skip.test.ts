@@ -8,6 +8,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -215,6 +216,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				? ({
 						emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
 						emit: async () => undefined,
+						hasHandlers: () => false,
 					} as unknown as ExtensionRunner)
 				: undefined,
 			rebuildSystemPrompt: async (toolNames, _tools, xdev) => {
@@ -1472,6 +1474,41 @@ These tools became available:
 		const notices = mountNoticesIn(contexts[0]);
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toContain("xd://mcp__nucleus_search");
+	});
+
+	it.each(["direct", "follow-up"] as const)("reports the mount hidden by a staged %s override", async origin => {
+		const override = ["private absolute override"];
+		const { session, contexts, systemPrompts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
+			xdev: createTestXdevState(),
+			responses: [{ content: ["ok"] }],
+			exposeXdevCatalog: true,
+			beforeAgentStartSystemPrompt: override,
+		});
+		await session.refreshMCPTools([
+			createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus"),
+		]);
+		expect(session.systemPrompt.join("\n")).toContain("xd:// catalog: mcp__nucleus_search");
+		if (origin === "direct") {
+			await sendSessionUserInput(session, "use the mounted device", { tag: "staged-mount" });
+		} else {
+			session.agent.followUp({
+				role: "user",
+				content: "use the mounted device",
+				tag: "staged-mount",
+				timestamp: 1,
+			});
+			await session.agent.continue();
+		}
+		await session.waitForIdle();
+		expect(systemPrompts).toEqual([override]);
+		const notices = mountNoticesIn(contexts[0]);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("xd://mcp__nucleus_search");
+		const wire = JSON.stringify(contexts[0]);
+		const notice = wire.indexOf("xd://mcp__nucleus_search");
+		const input = wire.indexOf("use the mounted device");
+		expect(input).toBeGreaterThanOrEqual(0);
+		expect(origin === "direct" ? notice < input : notice > input).toBe(true);
 	});
 
 	it("does not emit an unmount notice for a catalog device unmounted before delivery (#7139)", async () => {

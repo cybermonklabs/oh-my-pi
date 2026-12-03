@@ -82,6 +82,7 @@ import type {
 	AgentTurnEndContext,
 	AsideBoundary,
 	AsideMessage,
+	PreparedModelCall,
 	PrepareQueuedMessages,
 	ProviderContextRequest,
 	QueuedMessageGate,
@@ -552,6 +553,7 @@ export class Agent {
 	#withdrawnMessages = new WeakMap<AbortController, WeakSet<AgentMessage>>();
 	/** Independent of queue-display records, which may shrink or move to live steering during the run. */
 	#inputPreparations = new WeakMap<AbortController, WeakMap<AgentMessage, AgentInputPreparation>>();
+	#publishedInputPolicies = new WeakMap<AbortController, WeakSet<AgentMessage>>();
 	/** Pending queue-delivery records, with whether the loop has emitted them to the event reader. */
 	#queuedInputEmissions?: {
 		controller: AbortController;
@@ -622,6 +624,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	#capturePreparedModelCall?: (draft: PreparedModelCall) => (() => void) | undefined;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -837,13 +840,7 @@ export class Agent {
 		}
 		const active = normalizeTools(tools, { injectIntent: intentTracing, intentDescription, pruneDescriptions }) ?? [];
 		const declared = this.#declaredFrom(active, declaration);
-		const fingerprint = toolSpecsFingerprint(
-			anthropicWire
-				? anthropicStrictnessHashedTools(anthropicWire, declared, { disableStrictTools: strictFallback })
-				: openAIWire
-					? openAIStrictnessHashedTools(openAIWire, declared, { disableStrictTools: strictFallback })
-					: declared,
-		);
+		const fingerprint = this.#fingerprintModelCallTools(declared, anthropicWire, openAIWire, strictFallback);
 		if (toolKeys !== undefined) {
 			this.#declaredToolsMemo = {
 				model,
@@ -860,6 +857,47 @@ export class Agent {
 			};
 		}
 		return fingerprint;
+	}
+
+	#fingerprintModelCallTools(
+		tools: readonly Tool[],
+		anthropicWire: Parameters<typeof anthropicStrictnessHashedTools>[0] | undefined,
+		openAIWire: Parameters<typeof openAIStrictnessHashedTools>[0] | undefined,
+		strictFallback: boolean,
+	): string {
+		return toolSpecsFingerprint(
+			anthropicWire
+				? anthropicStrictnessHashedTools(anthropicWire, tools, { disableStrictTools: strictFallback })
+				: openAIWire
+					? openAIStrictnessHashedTools(openAIWire, tools, { disableStrictTools: strictFallback })
+					: tools,
+		);
+	}
+
+	#captureModelCallTools(
+		model: Model,
+		context: Context,
+		inBandTools: Context["tools"],
+	): Pick<PreparedModelCall, "tools" | "recountTools"> {
+		const wire = inBandTools ? undefined : this.#wireModel(model);
+		const anthropic = wire && isAnthropicMessagesModel(wire) ? wire : undefined;
+		const openAI = wire && isOpenAIToolsModel(wire) ? wire : undefined;
+		const strictWire = anthropic ?? openAI;
+		const previous =
+			anthropic && anthropicKeepsToolDeclaration(anthropic) ? latestToolDeclaration(context.messages) : undefined;
+		const tools = previous
+			? anthropicDeclaredTools(context.tools ?? [], context.inactiveTools, previous)
+			: (inBandTools ?? context.tools);
+		return {
+			tools,
+			recountTools: () =>
+				this.#fingerprintModelCallTools(
+					tools ?? [],
+					anthropic,
+					openAI,
+					strictWire !== undefined && strictToolsFallbackHolds(this.#providerSessionState, strictWire),
+				),
+		};
 	}
 
 	/**
@@ -1380,6 +1418,15 @@ export class Agent {
 						if (preparation?.inputContext && runController) {
 							this.#stageInputContext(runController, preparation.inputContext);
 						}
+						if (
+							preparation?.publishedSystemPrompt &&
+							runController &&
+							this.#inputPreparations.has(runController)
+						) {
+							let policies = this.#publishedInputPolicies.get(runController);
+							if (!policies) this.#publishedInputPolicies.set(runController, (policies = new WeakSet()));
+							for (const message of messages) policies.add(message);
+						}
 						this.#trackQueuedMessageDelivery({
 							queue,
 							controller: runController,
@@ -1634,9 +1681,13 @@ export class Agent {
 		this.#onTurnEnd = fn;
 	}
 
-	/** Called with the accepted system prompt (before provider transforms), just before provider dispatch. */
+	/** Called with the ordinary system prompt after context sync, before provider preparation. */
 	setOnModelCallSystemPrompt(fn: ((systemPrompt: string[]) => void) | undefined): void {
 		this.#onModelCallSystemPrompt = fn;
+	}
+
+	setCapturePreparedModelCall(fn: ((draft: PreparedModelCall) => (() => void) | undefined) | undefined): void {
+		this.#capturePreparedModelCall = fn;
 	}
 
 	/**
@@ -2560,11 +2611,22 @@ export class Agent {
 				}
 				return preparations;
 			},
+			isPublishedInputPolicy: input => this.#publishedInputPolicies.get(loopAbortController)?.has(input) === true,
 			isInputSuppressed: input =>
 				this.#abortController !== loopAbortController ||
 				this.#withdrawnMessages.get(loopAbortController)?.has(input) === true,
 			cancelPreparedInput: () => loopAbortController.abort(),
 			onModelCallSystemPrompt: prompt => this.#onModelCallSystemPrompt?.(prompt),
+			capturePreparedModelCall: this.#capturePreparedModelCall
+				? (model, context, systemPrompt, baseSystemPrompt, inBandTools, sourceTools) =>
+						this.#capturePreparedModelCall?.({
+							model,
+							systemPrompt,
+							baseSystemPrompt,
+							sourceTools,
+							...this.#captureModelCallTools(model, context, inBandTools),
+						})
+				: undefined,
 			syncContextBeforeModelCall: async (context, signal) => {
 				await this.#runBeforeModelCallHooks(signal, context);
 				if (this.#listeners.size > 0) {
@@ -2580,8 +2642,8 @@ export class Agent {
 				// The request goes out in the Kimi Code format the declared tools read it in.
 				config.kimiApiFormat = this.#requestKimiApiFormat();
 			},
-			getMissingContextMessages: (context, recallOwner) =>
-				this.#missingContextMessageProvider?.(context, recallOwner) ?? [],
+			getMissingContextMessages: (context, recallOwner, promptOwner) =>
+				this.#missingContextMessageProvider?.(context, recallOwner, promptOwner) ?? [],
 			prepareInputMessages: this.prepareInputMessages,
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
@@ -2649,6 +2711,8 @@ export class Agent {
 				if (this.#abortController !== loopAbortController) return;
 				const withdrawn = this.#withdrawnMessages.get(loopAbortController);
 				const emitted = withdrawn ? messages.filter(message => !withdrawn.has(message)) : messages;
+				const policies = this.#publishedInputPolicies.get(loopAbortController);
+				if (policies) for (const message of messages) policies.delete(message);
 				const staged = this.#inputPreparations.get(loopAbortController);
 				if (staged) {
 					for (const message of emitted) staged.delete(message);

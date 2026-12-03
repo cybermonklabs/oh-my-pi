@@ -7,6 +7,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -133,6 +134,7 @@ function newSession(
 			? ({
 					emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
 					emit: async () => undefined,
+					hasHandlers: () => false,
 				} as unknown as ExtensionRunner)
 			: undefined,
 		rebuildSystemPrompt: async toolNames => ({
@@ -625,6 +627,35 @@ describe("prefix-bound tool roster changes", () => {
 		);
 		expect(notices).toHaveLength(1);
 		expect(providerText(harness.contexts[1])).toContain("Now available: bash.");
+	});
+
+	it.each(["direct", "follow-up"] as const)("reports the tool roster hidden by a staged %s override", async origin => {
+		const override = ["private absolute override"];
+		const harness = newSession(createModel(), { beforeAgentStartSystemPrompt: override });
+		const { session, contexts } = harness;
+		sessions.push(session);
+		await session.setActiveToolPresentation(["read", "bash"], []);
+		await session.refreshBaseSystemPrompt();
+		expect(session.systemPrompt.join("\n")).toContain("tools:read,bash");
+		if (origin === "direct") {
+			await sendSessionUserInput(session, "use the available tools", { tag: "staged-roster" });
+		} else {
+			session.agent.followUp({
+				role: "user",
+				content: "use the available tools",
+				tag: "staged-roster",
+				timestamp: 1,
+			});
+			await session.agent.continue();
+		}
+		await session.waitForIdle();
+		expect(harness.systemPrompts).toEqual([override]);
+		const wire = providerText(contexts[0]);
+		expect(wire.match(/Now available: bash\./g)).toHaveLength(1);
+		const notice = wire.indexOf("Now available: bash.");
+		const input = wire.indexOf("use the available tools");
+		expect(input).toBeGreaterThanOrEqual(0);
+		expect(origin === "direct" ? notice < input : notice > input).toBe(true);
 	});
 
 	it("keeps the roster notice when a rebuild precedes a turn override", async () => {

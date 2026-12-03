@@ -13,7 +13,9 @@ import type {
 } from "@oh-my-pi/pi-agent-core/types";
 import type { LiveSteering, Message } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { createUserMessage } from "./helpers";
 
 /** Marks user text so tests can see the provider received the converted view. */
@@ -302,4 +304,160 @@ describe("agent loop live steering", () => {
 		expect(ended.flatMap(userTexts)).toEqual(["start"]);
 		expect(agent.peekSteeringQueue()).toEqual([]);
 	});
+
+	it.each(["deliver", "withdraw"] as const)(
+		"never sends a bare native Codex steer before it can %s the staged group",
+		async outcome => {
+			const opened = Promise.withResolvers<Bun.ServerWebSocket<undefined>>();
+			const polled = Promise.withResolvers<void>();
+			const frames: Array<{ type: string; input?: unknown }> = [];
+			const usage = { input_tokens: 5, output_tokens: 3, total_tokens: 8 };
+			const server = Bun.serve<undefined>({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch(request, server) {
+					if (server.upgrade(request, { data: undefined })) return;
+					return new Response("Expected a WebSocket request", { status: 426 });
+				},
+				websocket: {
+					message(socket, data) {
+						const frame = JSON.parse(String(data)) as (typeof frames)[number];
+						frames.push(frame);
+						if (frame.type === "response.steer") {
+							polled.resolve();
+							return;
+						}
+						if (frame.type !== "response.create") return;
+						const id = `response_${frames.length}`;
+						const item = {
+							type: "message",
+							id: `message_${id}`,
+							role: "assistant",
+							content: [{ type: "output_text", text: "Done" }],
+						};
+						socket.send(JSON.stringify({ type: "response.created", response: { id } }));
+						socket.send(
+							JSON.stringify({
+								type: "response.output_item.added",
+								item: { ...item, status: "in_progress", content: [] },
+							}),
+						);
+						socket.send(JSON.stringify({ type: "response.output_text.delta", item_id: item.id, delta: "Done" }));
+						socket.send(
+							JSON.stringify({ type: "response.output_item.done", item: { ...item, status: "completed" } }),
+						);
+						if (frames.length === 1) {
+							opened.resolve(socket);
+						} else {
+							socket.send(
+								JSON.stringify({
+									type: "response.completed",
+									response: { id, status: "completed", usage },
+								}),
+							);
+						}
+					},
+				},
+			});
+			const model = buildModel({
+				id: "gpt-6-sol",
+				name: "GPT-6 Sol",
+				provider: "openai-codex",
+				api: "openai-codex-responses",
+				baseUrl: server.url.href,
+				reasoning: true,
+				preferWebsockets: true,
+				input: ["text"],
+				contextWindow: 272000,
+				maxTokens: 128000,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+			const account = { "https://api.openai.com/auth": { chatgpt_account_id: crypto.randomUUID() } };
+			const key = `aaa.${Buffer.from(JSON.stringify(account)).toBase64()}.bbb`;
+			const base = ["Test prompt"];
+			const tagged: AgentMessage = { role: "user", content: "use tabs", tag: "tagged-tabs", timestamp: 2 };
+			const companion: AgentMessage = {
+				role: "custom",
+				customType: "extension-context",
+				content: "indentation context",
+				display: false,
+				timestamp: 3,
+			};
+			const agent = new Agent({
+				initialState: { model, systemPrompt: base },
+				sessionId: crypto.randomUUID(),
+				providerSessionState: new Map(),
+				getApiKey: () => key,
+				convertToLlm,
+				streamFn: (_model, context, options) => {
+					const live = options?.liveSteering;
+					return streamOpenAICodexResponses(model, context, {
+						...options,
+						apiKey: key,
+						liveSteering: live && {
+							wait: signal => live.wait(signal),
+							async claim(signal) {
+								const claim = await live.claim(signal);
+								if (!claim) polled.resolve();
+								return claim;
+							},
+						},
+					});
+				},
+			});
+			const commit = () => true;
+			const preview = {
+				systemPrompt: base,
+				baseSystemPrompt: base,
+				claimsRecall: false,
+				messages: [companion],
+				isCurrent: commit,
+				commit,
+			};
+			agent.prepareQueuedMessages = messages => {
+				if (!messages.includes(tagged)) return;
+				return {
+					commit: () => [],
+					inputContext: { owners: [tagged], initial: preview, isOwned: commit, prepare: () => preview },
+				};
+			};
+			const running = agent.prompt("start");
+			try {
+				const endedEarly = running.then(() => {
+					throw new Error(agent.state.error ?? "Native response ended early");
+				});
+				const socket = await Promise.race([opened.promise, endedEarly]);
+				agent.steer(tagged);
+				await Promise.race([polled.promise, endedEarly]);
+				expect(frames.map(frame => frame.type)).toEqual(["response.create"]);
+				if (outcome === "withdraw") {
+					expect(agent.withdrawUndeliveredQueuedMessages(input => input === tagged).steering).toEqual([tagged]);
+					agent.abort();
+				} else {
+					socket.send(
+						JSON.stringify({
+							type: "response.completed",
+							response: { id: "response_1", status: "completed", usage },
+						}),
+					);
+				}
+				await running;
+				if (outcome === "withdraw") {
+					expect(frames).toHaveLength(1);
+					expect(agent.state.messages).not.toContain(tagged);
+					expect(agent.state.messages).not.toContain(companion);
+				} else {
+					expect(frames.map(frame => frame.type)).toEqual(["response.create", "response.create"]);
+					expect(JSON.stringify(frames[1].input)).toContain("use tabs");
+					expect(JSON.stringify(frames[1].input)).toContain("indentation context");
+					expect(agent.state.messages.filter(message => message === tagged)).toHaveLength(1);
+					expect(agent.state.messages.filter(message => message === companion)).toHaveLength(1);
+				}
+			} finally {
+				agent.abort();
+				server.stop(true);
+				await running;
+			}
+		},
+	);
 });
