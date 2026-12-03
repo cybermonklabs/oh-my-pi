@@ -75,11 +75,13 @@ import {
 	getModelMatchPreferences,
 	type ModelMatchPreferences,
 	modelNotFoundMessage,
+	type ParsedModelResult,
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	resolveAllowedModels,
 	resolveCliModel,
 	type ResolveCliModelResult,
+	type RestoredSessionModel,
 	resolveConfiguredModelPatterns,
 	resolveModelOverride,
 	resolveModelRoleValue,
@@ -1634,6 +1636,38 @@ const MAX_MCP_INSTRUCTIONS_LENGTH = 4000;
 /** Built-ins `createTools` force-includes into explicit tool lists; the active set mirrors them. */
 const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context"];
 
+/** The retry-fallback role a list given to a session installs its candidates under (a spawn names its own). */
+const SESSION_LIST_ROLE = "session:list";
+/** Transcript entry with the candidates a list gave the session's requested model, read again on resume. */
+const MODEL_CANDIDATES_ENTRY_TYPE = "model-candidates";
+
+/** The data of a {@link MODEL_CANDIDATES_ENTRY_TYPE} entry: the role, the requested model and its candidates. */
+interface ModelCandidatesEntryData {
+	role: string;
+	primary: string;
+	chain: string[];
+}
+
+/** The latest list candidates the session's transcript records, if any. */
+function readModelCandidatesEntry(sessionManager: SessionManager): ModelCandidatesEntryData | undefined {
+	const entries = sessionManager.getEntries();
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		if (entry.type !== "custom" || entry.customType !== MODEL_CANDIDATES_ENTRY_TYPE) continue;
+		const data = entry.data as Partial<ModelCandidatesEntryData> | undefined;
+		if (
+			typeof data?.role === "string" &&
+			typeof data.primary === "string" &&
+			Array.isArray(data.chain) &&
+			data.chain.every(selector => typeof selector === "string")
+		) {
+			return { role: data.role, primary: data.primary, chain: data.chain };
+		}
+		return undefined;
+	}
+	return undefined;
+}
+
 let sshCleanupRegistered = false;
 
 async function cleanupSshResources(): Promise<void> {
@@ -2417,6 +2451,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let model = options.model;
 	let modelFallbackMessage: string | undefined;
 	let modelPatternRetryFallbackRole: string | undefined;
+	// The candidates a list gave the requested model, kept in the transcript so a resume without the list has them.
+	let listCandidates: ModelCandidatesEntryData | undefined =
+		!hasExplicitModel && hasExistingSession ? readModelCandidatesEntry(sessionManager) : undefined;
+	if (listCandidates) {
+		installRetryFallbackRole(settings, listCandidates.role, listCandidates);
+		modelPatternRetryFallbackRole = listCandidates.role;
+	}
+	const restoredCandidates = listCandidates;
+	// A saved model is restored when it has configured auth, or when it is the model a list made the requested one
+	// (its candidates serve while it has no key).
+	const listedModel = listCandidates
+		? resolveSessionModelSelector(modelRegistry, listCandidates.primary, { requireAuth: false })?.model
+		: undefined;
+	const restoreSessionSelector = (selector: string): RestoredSessionModel | undefined => {
+		const restored = resolveSessionModelSelector(modelRegistry, selector);
+		if (restored || !listedModel) return restored;
+		const unkeyed = resolveSessionModelSelector(modelRegistry, selector, { requireAuth: false });
+		return unkeyed && formatModelStringWithRouting(unkeyed.model) === formatModelStringWithRouting(listedModel)
+			? unkeyed
+			: undefined;
+	};
 	// Identify session model strings to restore in fallback order. We do an
 	// initial pass here so model-dependent setup (thinking-level resolution,
 	// host preconnect) can use the restored model; extension-registered
@@ -2433,7 +2488,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let failedSessionModel: string | undefined;
 			for (let i = 0; i < sessionModelStrings.length; i++) {
 				const sessionModelStr = sessionModelStrings[i];
-				const restored = resolveSessionModelSelector(modelRegistry, sessionModelStr);
+				const restored = restoreSessionSelector(sessionModelStr);
 				if (restored) {
 					model = restored.model;
 					restoredSessionModelIndex = i;
@@ -3345,7 +3400,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			};
 			const restoreSessionModel = (): boolean => {
 				for (let i = 0; i < retryCandidates.length; i++) {
-					const restored = resolveSessionModelSelector(modelRegistry, retryCandidates[i]);
+					const restored = restoreSessionSelector(retryCandidates[i]);
 					if (restored) {
 						adoptRestoredSessionModel(restored, i);
 						return true;
@@ -3575,9 +3630,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				modelFallbackMessage = undefined;
 				prewarmUnlessPaused(selected);
 			};
+			// A pattern names the model it resolves to among models with configured auth, else among every
+			// enabled model: a requested model without a key is still the requested model.
+			const parsePattern = (pattern: string): ParsedModelResult => {
+				const keyed = parseModelPattern(pattern, resolutionModels, matchPreferences);
+				return keyed.model || resolutionModels === allEnabledModels
+					? keyed
+					: parseModelPattern(pattern, allEnabledModels, matchPreferences);
+			};
+			const heldToNamedModels = options.exclusiveRetryFallbackRole !== undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
-				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
+				const primary = parsePattern(pattern);
 				// The first pattern that names a model is the requested model. Startup passes over none for
 				// its key, usage or cooldown: the patterns after it, its configured chain and the parent's
 				// model are its candidates (`TurnRecovery.routeCandidates`), and the first run's route hook
@@ -3592,43 +3656,49 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					selectedThinkingLevel = retryFallback.originalThinkingLevel;
 					selectedExplicitThinkingLevel = true;
 				}
-				if (options.modelPatternFallbackRole) {
-					const primarySelector = formatModelSelectorValue(
-						formatModelStringWithRouting(primary.model),
-						primary.thinkingLevel,
+				const primarySelector = formatModelSelectorValue(
+					formatModelStringWithRouting(primary.model),
+					primary.thinkingLevel,
+				);
+				const seenSelectors = new Set<string>([primarySelector]);
+				const fallbackSelectors: string[] = [];
+				for (const fallbackEntry of expandedModelPatterns.slice(patternIndex + 1)) {
+					const fallback = parsePattern(fallbackEntry.pattern);
+					if (!fallback.model) continue;
+					const fallbackSelector = formatModelSelectorValue(
+						formatModelStringWithRouting(fallback.model),
+						fallback.thinkingLevel,
 					);
-					const seenSelectors = new Set<string>([primarySelector]);
-					const fallbackSelectors: string[] = [];
-					for (const fallbackEntry of expandedModelPatterns.slice(patternIndex + 1)) {
-						const fallback = parseModelPattern(fallbackEntry.pattern, resolutionModels, matchPreferences);
-						if (!fallback.model) continue;
-						const fallbackSelector = formatModelSelectorValue(
-							formatModelStringWithRouting(fallback.model),
-							fallback.thinkingLevel,
-						);
-						if (seenSelectors.has(fallbackSelector)) continue;
-						seenSelectors.add(fallbackSelector);
-						fallbackSelectors.push(fallbackSelector);
+					if (seenSelectors.has(fallbackSelector)) continue;
+					seenSelectors.add(fallbackSelector);
+					fallbackSelectors.push(fallbackSelector);
+				}
+				if (fallbackSelectors.length === 0) {
+					for (const selector of options.modelPatternDefaultFallbackChain ?? []) {
+						if (typeof selector !== "string" || seenSelectors.has(selector)) continue;
+						seenSelectors.add(selector);
+						fallbackSelectors.push(selector);
 					}
-					if (fallbackSelectors.length === 0) {
-						for (const selector of options.modelPatternDefaultFallbackChain ?? []) {
-							if (typeof selector !== "string" || seenSelectors.has(selector)) continue;
-							seenSelectors.add(selector);
-							fallbackSelectors.push(selector);
-						}
-					}
-					// The parent's model, which a task spawn names for a requested model without working
-					// credentials, is the last candidate: the router passes over a keyless model.
-					if (options.modelPatternAuthFallback && !seenSelectors.has(options.modelPatternAuthFallback)) {
-						fallbackSelectors.push(options.modelPatternAuthFallback);
-					}
-					if (fallbackSelectors.length > 0 || options.modelPatternDefaultFallbackChain?.length === 0) {
-						installRetryFallbackRole(settings, options.modelPatternFallbackRole, {
-							primary: primarySelector,
-							chain: fallbackSelectors,
-						});
-						modelPatternRetryFallbackRole = options.modelPatternFallbackRole;
-					}
+				}
+				// The parent's model, which a task spawn or a cold revive names for a requested model without
+				// working credentials, is the last candidate: the router passes over a keyless model. A
+				// subagent held to its named models takes none.
+				if (
+					options.modelPatternAuthFallback &&
+					!heldToNamedModels &&
+					!seenSelectors.has(options.modelPatternAuthFallback)
+				) {
+					fallbackSelectors.push(options.modelPatternAuthFallback);
+				}
+				// A list makes its first model the requested one and the rest its candidates, under the spawn's
+				// role or, for a list given to a session, `session:list`; the transcript keeps them, so a resume
+				// without the list has the same candidates (`MODEL_CANDIDATES_ENTRY_TYPE`).
+				const role =
+					options.modelPatternFallbackRole ?? (fallbackSelectors.length > 0 ? SESSION_LIST_ROLE : undefined);
+				if (role && (fallbackSelectors.length > 0 || options.modelPatternDefaultFallbackChain?.length === 0)) {
+					installRetryFallbackRole(settings, role, { primary: primarySelector, chain: fallbackSelectors });
+					modelPatternRetryFallbackRole = role;
+					listCandidates = { role, primary: primarySelector, chain: fallbackSelectors };
 				}
 				model = primary.model;
 				if (selectedExplicitThinkingLevel) {
@@ -3637,6 +3707,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				settleDeferredModel(primary.model);
 				break;
+			}
+			if (!model && chainFallback) {
+				// A task spawn's model that names nothing in the catalog, and no entry of whose chain names
+				// a model, has no requested model at all: the spawn is refused.
+				throw new Error(
+					`Subagent ${options.agentName ?? "(unnamed)"} requested ${deferredModelPatterns.join(", ")}, which matches no model in the catalog, and no entry of its retry.fallbackChains entry names one.`,
+				);
 			}
 			if (!model) {
 				modelFallbackMessage = modelNotFoundMessage(deferredModelPatterns, allEnabledModels);
@@ -5330,6 +5407,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			sessionManager.appendModelChange(initialModel, undefined, resolvedModelIsFallback);
 			if (retryRole && retryRole !== "default")
 				sessionManager.appendModelChange(initialModel, retryRole, resolvedModelIsFallback);
+			// A list's candidates go with the requested model, so a resume without the list has them.
+			if (listCandidates && listCandidates !== restoredCandidates) {
+				sessionManager.appendCustomEntry(MODEL_CANDIDATES_ENTRY_TYPE, listCandidates);
+			}
 		};
 
 		// Restore messages if session has existing data
