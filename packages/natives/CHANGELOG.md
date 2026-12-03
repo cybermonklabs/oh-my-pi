@@ -31,6 +31,8 @@
 - `grep()` over a host directory without following symlinks no longer reads a file through a symlink swapped in after the walk listed it: the file opens below the walk's own open root, and a swapped directory makes that file's read fail instead of reaching outside the tree ([#21249](https://github.com/can1357/oh-my-pi/pull/21249) by [@sjawhar](https://github.com/sjawhar)).
 - `find -delete`, `grep -r`, `rg`, and `ast-grep` over a host directory without following symlinks no longer read, write, or remove files through a symlink swapped in after the walk listed them; `find -P` also refuses a starting point swapped for a symlink after its `lstat` check, including under gVisor before release-20261109.0 (google/gvisor#14786).
 - `find -delete` now skips only the operand spelled `.` and reports failed removals in GNU find's format.
+- `rm -r` no longer deletes files outside the tree it removes when its operand is swapped for a symlink after rm checked it, or, under gVisor before release-20261109.0 (google/gvisor#14786), when a directory inside it is; rm leaves the swapped entry in place.
+- `mv` of a directory onto a regular file or a symlink now fails with GNU mv's `cannot overwrite non-directory` message; across filesystems it replaced such a symlink, and under gVisor before release-20261109.0 (google/gvisor#14786) its removal of the moved tree could delete files outside it through a directory swapped for a symlink.
 
 ## [19.4.1] - 2026-12-01
 
