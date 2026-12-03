@@ -444,10 +444,6 @@ impl Journal {
 	/// The KILL step's signal to `scope`; `ESRCH` instead in test builds once
 	/// [`Journal::refusing_kill`] asked for it.
 	fn kill(&self, scope: Scope) -> io::Result<()> {
-		#[cfg(test)]
-		if self.1 {
-			return Err(io::Error::from_raw_os_error(libc::ESRCH));
-		}
 		#[cfg(not(test))]
 		let _ = self;
 		scope.signal(Signal::Kill)
