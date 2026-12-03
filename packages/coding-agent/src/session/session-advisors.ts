@@ -2099,7 +2099,8 @@ export class SessionAdvisors {
 	/** Whether `advisor` passes over `model`: it cannot replay the advisor's history, or refused its content. */
 	#advisorExcludes(advisor: ActiveAdvisor, model: Model): boolean {
 		return (
-			advisor.refusedRoutes.has(formatModelStringWithRouting(model)) || !this.#canReplayAdvisorHistory(advisor, model)
+			advisor.refusedRoutes.has(formatModelStringWithRouting(model)) ||
+			!this.#canReplayAdvisorHistory(advisor, model)
 		);
 	}
 
@@ -2108,8 +2109,9 @@ export class SessionAdvisors {
 	 * from the session's router over {@link #advisorRouteCandidates}, its key read for the advisor's provider
 	 * session. The batch runs at the effort of the candidate's spelling, else the requested effort, on the
 	 * requested route too, so an advisor back on its primary runs at its configured effort again. A
-	 * cooldown past `retry.maxDelayMs` (or no route at all) ends the run with the router's stop, and the
-	 * runtime fails the batch with its reason ({@link AdvisorRuntime}): nothing goes to a cooling route.
+	 * cooldown past `retry.maxDelayMs` ends the run with the router's stop, and the runtime fails the batch
+	 * with its reason ({@link AdvisorRuntime}): nothing goes to a cooling route. With no route that can serve
+	 * and none cooling (no key), the requested route serves, and its own key resolution fails the batch.
 	 */
 	async #chooseAdvisorRoute(advisor: ActiveAdvisor, request: AgentRouteRequest): Promise<AgentRouteChoice> {
 		const router = this.#host.modelRouter();
@@ -2119,28 +2121,30 @@ export class SessionAdvisors {
 			keySessionId: advisor.providerSessionId,
 			signal: request.signal,
 		});
-		switch (answer.kind) {
-			case "model": {
-				const { model } = answer.candidate;
-				const level =
-					resolveThinkingLevelForModel(model, answer.candidate.thinkingLevel ?? advisor.requested.thinkingLevel) ??
-					ThinkingLevel.Inherit;
-				if (formatModelStringWithRouting(model) !== formatModelStringWithRouting(request.model)) {
-					advisor.thinkingLevel = level;
-					return { model, thinkingLevel: toReasoningEffort(level) };
-				}
-				if (level !== advisor.thinkingLevel) {
-					advisor.agent.setThinkingLevel(toReasoningEffort(level));
-					advisor.agent.setDisableReasoning(shouldDisableReasoning(level));
-					advisor.thinkingLevel = level;
-				}
-				return { model: request.model };
+		const serve = (model: Model, thinkingLevel: ThinkingLevel | undefined): AgentRouteChoice => {
+			const level =
+				resolveThinkingLevelForModel(model, thinkingLevel ?? advisor.requested.thinkingLevel) ??
+				ThinkingLevel.Inherit;
+			if (formatModelStringWithRouting(model) !== formatModelStringWithRouting(request.model)) {
+				advisor.thinkingLevel = level;
+				return { model, thinkingLevel: toReasoningEffort(level) };
 			}
+			if (level !== advisor.thinkingLevel) {
+				advisor.agent.setThinkingLevel(toReasoningEffort(level));
+				advisor.agent.setDisableReasoning(shouldDisableReasoning(level));
+				advisor.thinkingLevel = level;
+			}
+			return { model: request.model };
+		};
+		switch (answer.kind) {
+			case "model":
+				return serve(answer.candidate.model, answer.candidate.thinkingLevel);
 			case "wait":
 				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
 			case "blocked":
+				return { blocked: router.stopFor(answer.cooling) };
 			case "none":
-				return { blocked: router.stopFor(answer, advisor.requested.model) };
+				return serve(advisor.requested.model, undefined);
 			case "aborted":
 				return { model: request.model };
 		}
