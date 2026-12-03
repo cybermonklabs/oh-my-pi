@@ -45,6 +45,8 @@ fixes): $TMPDIR/r6/results.md (copy below in notes/round6-results.md when commit
   r6int-stubs-1 at ab52f251: 159 pass 2 fail: message-pipeline 'rotates ephemeral side-channel credentials on Google
   Resource exhausted' (another stub without selectorSuppression) and side-state 'cancels a side turn held at entry when the
   session is disposed' (cause not read): fix both.
+- Whole-suite part 00 at 9aa51ddd (r6rest-9aa5-00, linux-2309-omp-test-4zt7d) gave no result line (ran to the 2700 s
+  deadline: a file in jobrunner/rest/part-00 hangs; split it to find which, and compare at ba438879).
 - LEFT: the open checks above; rows + full list (make-list.sh) + check:types at the merged head; the writer
   list (jobrunner/writers.sh) in this README; CHANGELOG lines (slices' suggestions in results.md); squash.sh <green>
   (spike 1c5d4f73 on ba438879, last part names round 6), push with lease to legion/LINUX-2309-v6 (from 9aa51ddd); full run;
