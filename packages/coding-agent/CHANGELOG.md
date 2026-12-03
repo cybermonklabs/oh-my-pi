@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenAI remote compaction preserves encrypted state larger than 500,000 characters when sessions are saved and reloaded
+
 ## [18.18.6] - 2026-11-09
 
 ### Added
