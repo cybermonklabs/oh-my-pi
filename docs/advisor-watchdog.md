@@ -400,10 +400,10 @@ Advisor usage is separate model usage. `/advisor status` computes token/context 
 
 On prefix-bound thinking models, that eviction also drops signed reasoning after the pruning boundary, including reasoning in the latest review. Primary deltas and advice notes are not evicted.
 
-The advisor has its own append-only context. Before each advisor prompt, `AgentSession` estimates incoming tokens and may maintain advisor context:
+The advisor has its own append-only context. Before each advisor prompt, `AgentSession` estimates incoming tokens and may maintain advisor context. It measures the context against the route the batch will take, not the requested model alone: the first route of the advisor's chain that is not cooling, passing over a route other than the requested model whose window the context does not fit while another open route's does. The batch's route hook passes over such a route the same way, so a batch goes to a route its context does not fit only when no open route fits it, and then after the context was compacted for that route:
 
-1. try model-level context promotion when enabled and a larger compatible model is available: the promotion changes the advisor's requested model, and the batch's route hook then chooses the route that serves it, so a promoted model that is cooling is passed over like any other
-2. if promotion cannot fit enough context, compact the advisor's own message history
+1. try model-level context promotion when enabled and a larger compatible model is available: the promotion changes the advisor's requested model, and the batch's route hook then chooses the route that serves it, so a promoted model that is cooling is passed over like any other, and the context must fit the route chosen in its place
+2. if promotion cannot fit enough context, compact the advisor's own message history for that route
 3. for readable history, re-prime from the current bounded primary transcript if compaction has no candidates or still cannot fit
 
 Native compaction replaces advisor history only when the active model can replay its provider and Responses API format. A foreign native-enabled summarizer uses portable text summarization for readable history instead. Once the advisor holds native history, incompatible summarizers, retry fallbacks, cooldown restorations, and context promotions are skipped. Maintenance failure preserves that history rather than re-priming it away; normal advisor request-failure handling still applies.

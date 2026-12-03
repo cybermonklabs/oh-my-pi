@@ -2869,6 +2869,22 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Follows the route a run's hook kept (`route`, the agent's model already): one that a choice between runs, a
+	 * resume or startup installed without a hook. The run's attribution then matches its route, as an installed
+	 * route's does ({@link onRouteInstalled}): a route other than the requested model is a fallback of it, the move
+	 * announced from the requested model as `retry_fallback_applied`, and a route that is the requested model ends
+	 * any fallback.
+	 */
+	async onRouteKept(route: Model, requested: Model | undefined, passedOver?: string): Promise<void> {
+		if (requested && formatModelStringWithRouting(route) !== formatModelStringWithRouting(requested)) {
+			if (!this.#fallbackRouted) await this.#announceRouteInstalled(requested, route, requested, passedOver);
+			return;
+		}
+		this.#fallbackRoutedFor = undefined;
+		this.#routedFallback = undefined;
+	}
+
+	/**
 	 * The requested model changed (a person's, an extension's or prewalk's choice): the session no longer
 	 * serves on a fallback of the model before, and a move no turn was served on owes no notice.
 	 */

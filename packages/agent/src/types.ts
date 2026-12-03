@@ -512,8 +512,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * the run's first steering dequeue, the tool calls of a resumed tail and its first provider call, so the run has
 	 * recorded and emitted none of its messages yet. The route then stays fixed for the run: provider state, the
 	 * prompt cache key, tools and the system prompt follow the model. `wait` sleeps under the run's signal and asks
-	 * again; `blocked` ends the run as a gate stop does (its input recorded, no turn, nothing sent) and its `agent_end`
-	 * carries the stop ({@link AgentRouteStop}); `history` replaces
+	 * again; `blocked` ends the run as a gate stop does (its input recorded, no turn, nothing sent), with the steering and
+	 * follow-ups queued for it taken and recorded as its input too (unless it resumes a tail of unpaired tool calls), and
+	 * its `agent_end` carries the stop ({@link AgentRouteStop}); `history` replaces
 	 * the run's starting history, so the context becomes `history` followed by the run's new messages.
 	 */
 	chooseRoute?: (signal: AbortSignal | undefined) => Promise<AgentRunRoute>;

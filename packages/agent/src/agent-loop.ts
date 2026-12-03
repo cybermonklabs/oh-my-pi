@@ -1364,9 +1364,30 @@ async function runLoopBody(
 			if ("blocked" in route) {
 				// The gate stop's ending before a turn opens: the input is recorded, nothing is sent. The run's end
 				// carries the stop, so the caller that started the run reads its code (a retryable cooldown, with
-				// its route and deadline).
+				// its route and deadline). Input queued for the run while its hook chose (a steer, a follow-up, the
+				// batch a continuation opened on) is recorded with it: no queued input waits for a run the same stop
+				// would end, and each sender reads the stop at the run's end. A tail of unpaired tool calls keeps it
+				// queued, as a run that sends keeps it until the tail's results: input between the calls and their
+				// results would break their pairing.
 				logger.debug("Agent loop stopped before the model call", { reason: route.blocked.reason });
-				emitInputMessages(stream, messagesToEmit);
+				const queued: AgentMessage[] = [];
+				try {
+					for (const queue of resumeTail ? [] : (["getSteeringMessages", "getFollowUpMessages"] as const)) {
+						for (;;) {
+							const batch = signal?.aborted ? [] : ((await config[queue]?.(signal)) ?? []);
+							// A batch already taken: a host whose poll does not dequeue what it returns.
+							if (batch.length === 0 || batch.every(message => queued.includes(message))) break;
+							queued.push(...dequeued(batch));
+						}
+					}
+				} catch (error) {
+					if (!signal?.aborted) {
+						emitInputMessages(stream, messagesToEmit);
+						throw error;
+					}
+				}
+				newMessages.push(...queued);
+				emitInputMessages(stream, recordedInput([...messagesToEmit, ...queued]));
 				preserveSoftRequirementState = !signal?.aborted;
 				stream.push({ ...buildAgentEndEvent(newMessages, telemetry, stepCounter.count), stop: route.blocked });
 				stream.end(newMessages);
