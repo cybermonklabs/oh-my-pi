@@ -1012,10 +1012,10 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("asks again about the primary's reserve after a walk passed over a spent fallback", async () => {
-			// The user keeps the primary at the reserve once. A walk that passes over
-			// a spent fallback ends that approval, as the check before a model call
-			// does when it reads a depleted model, so the reserve is asked about
-			// again once the session is back on the primary.
+			// The user keeps the primary at the reserve once. A route choice that passes over a spent fallback ends
+			// that approval, as the check before a model call does when it reads a depleted model, so the reserve is
+			// asked about again once the run is back on the primary. A person's switch ends no cooldown: the
+			// primary serves again once the cooldown its denial started has ended.
 			stubUsageReads({
 				[formatModelString(PRIMARY)]: {
 					state: "reserve",
@@ -1056,6 +1056,8 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			denyPrimary = true;
 			await runTurn(run.session, "Fail on the primary");
 			denyPrimary = false;
+			const realNow = Date.now.bind(Date);
+			vi.spyOn(Date, "now").mockImplementation(() => realNow() + 60 * 60 * 1000);
 			await run.session.setModel(PRIMARY);
 			await runTurn(run.session, "Spend the primary's reserve again");
 
