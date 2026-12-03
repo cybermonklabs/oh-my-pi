@@ -14,13 +14,16 @@ import {
 	type CostEstimatorContext,
 	classifyGatewayResponseCacheStatus,
 	detectGatewayFromHeaders,
+	finishExecuteToolSpan,
 	GenAIAttr,
 	GenAIOperation,
 	OpenAIAttr,
 	OmpGenAIAttr,
 	recordHandoff,
+	recordJudgmentTelemetry,
 	recordManualChatTelemetry,
 	resolveTelemetry,
+	startExecuteToolSpan,
 	type TelemetryHookContext,
 } from "@oh-my-pi/pi-agent-core/telemetry";
 import type {
@@ -31,7 +34,7 @@ import type {
 	AgentTool,
 	StreamFn,
 } from "@oh-my-pi/pi-agent-core/types";
-import type { Message } from "@oh-my-pi/pi-ai";
+import { type ApiKey, type ApiKeyResolver, isApiKeyResolver, type Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream, type EventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
@@ -42,6 +45,7 @@ import {
 	type ReadableSpan,
 	SimpleSpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
+import { DEEP_LEVELS, nestedChain, nestingOf } from "../../ai/test/helpers/deep-nesting";
 import { createUserMessage } from "./helpers";
 
 const MOCK_IDENT = { id: "mock-model", provider: "mock-provider" } as const;
@@ -373,6 +377,91 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(JSON.parse(systemAttr!)).toEqual([{ type: "text", content: "sys-instruction" }]);
 	});
 
+	// A session's messages nest as deep as JSON.parse reads (400,000 levels); JSON.stringify gives out at 40,000,
+	// and content capture writes the whole history on every request.
+	it("captures full content of a tool call and result nested deeper than JSON.stringify recurses", async () => {
+		// The tool call and its result from an earlier turn: the next request sends both back.
+		const history: AgentMessage[] = [
+			createUserMessage("inspect it"),
+			{
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "tc-1", name: "inspect", arguments: { tree: nestedChain({ leaf: "args" }) } },
+				],
+				api: "openai-completions",
+				provider: MOCK_IDENT.provider,
+				model: MOCK_IDENT.id,
+				usage: {
+					input: 1,
+					output: 1,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 2,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: 1,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "tc-1",
+				toolName: "inspect",
+				content: [{ type: "text", text: "inspected" }],
+				details: nestedChain({ leaf: "details" }),
+				isError: false,
+				timestamp: 2,
+			},
+		];
+		const mock = createMockModel({ ...MOCK_IDENT, responses: [{ content: ["done"], stopReason: "stop" }] });
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			telemetry: { captureMessageContent: true },
+		};
+		const ctx: AgentContext = { systemPrompt: [], messages: history, tools: [] };
+		const telemetry = resolveTelemetry({ captureMessageContent: true }, "conv-deep");
+		await runAndDrain(agentLoop([createUserMessage("summarize")], ctx, config, undefined, mock.stream));
+		// The tool's own span records the call's arguments and its result whole, not "[object Object]". A getter
+		// beside the deep arguments is read once: a write that tried `JSON.stringify` first (1.5 s or more on such a
+		// value) read it again when the deep writer took over after the overflow.
+		let reads = 0;
+		const span = startExecuteToolSpan(telemetry, {
+			tool: undefined,
+			toolName: "inspect",
+			toolCallId: "tc-2",
+			args: {
+				get reads() {
+					return ++reads;
+				},
+				tree: nestedChain({ leaf: "args" }),
+			},
+		});
+		finishExecuteToolSpan(telemetry, span, {
+			result: { content: [{ type: "text", text: "inspected" }], details: nestedChain({ leaf: "details" }) },
+			isError: false,
+			toolCallId: "tc-2",
+			toolName: "inspect",
+		});
+
+		const chat = findSpan(exporter.getFinishedSpans(), "chat mock-model");
+		expect(chat?.status.code).not.toBe(SpanStatusCode.ERROR);
+		const inputs = JSON.parse(chat?.attributes[GenAIAttr.InputMessages] as string) as Array<{
+			role: string;
+			parts: Array<{ arguments?: { tree: unknown }; response?: { details: unknown } }>;
+		}>;
+		const sentCall = inputs.find(message => message.role === "assistant")?.parts[0];
+		expect(nestingOf(sentCall?.arguments?.tree)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "args" } });
+		const sentResult = inputs.find(message => message.role === "tool")?.parts[0];
+		expect(nestingOf(sentResult?.response?.details)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "details" } });
+
+		const tool = findSpan(exporter.getFinishedSpans(), "execute_tool inspect");
+		const args = JSON.parse(tool?.attributes[GenAIAttr.ToolCallArguments] as string);
+		expect(nestingOf(args.tree)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "args" } });
+		expect([args.reads, reads]).toEqual([1, 1]);
+		const result = JSON.parse(tool?.attributes[GenAIAttr.ToolCallResult] as string);
+		expect(nestingOf(result.details)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "details" } });
+	}, 30_000);
+
 	it("captures string systemPrompt without crashing when captureMessageContent is true", async () => {
 		const mock = createMockModel({
 			...MOCK_IDENT,
@@ -521,6 +610,134 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(chat?.attributes[OmpGenAIAttr.CostEstimatedUsd]).toBe(1.1);
 		expect(chat?.attributes[OmpGenAIAttr.CostInputUsd]).toBe(0.11);
 		expect(chat?.attributes[OmpGenAIAttr.CostOutputUsd]).toBe(0.22);
+	});
+
+	it("records the raw provider id next to the normalized provider name", async () => {
+		const mock = createMockModel({ id: "gpt-codex", provider: "openai-codex", responses: [{ content: ["ok"] }] });
+		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter, telemetry: {} };
+		const ctx: AgentContext = { systemPrompt: [], messages: [], tools: [] };
+		await runAndDrain(agentLoop([createUserMessage("hi")], ctx, config, undefined, mock.stream));
+
+		const chat = findSpan(exporter.getFinishedSpans(), "chat gpt-codex");
+		expect(chat?.attributes[GenAIAttr.ProviderName]).toBe("openai");
+		expect(chat?.attributes[OmpGenAIAttr.ProviderId]).toBe("openai-codex");
+	});
+
+	it.each<[string, ApiKey | undefined, string]>([
+		["a subscription login", () => ({ apiKey: "access-token", credentialType: "oauth" }), "subscription_oauth"],
+		[
+			"an Anthropic Console login",
+			() => ({ apiKey: "sk-ant-oat01-console", credentialType: "oauth", loginProvider: "anthropic-console" }),
+			"console_oauth",
+		],
+		["a stored API key", () => ({ apiKey: "sk-live", credentialType: "api_key" }), "api_key"],
+		["an Anthropic OAuth token passed as a key", "sk-ant-oat01-abc", "subscription_oauth"],
+		["a bearer with no provenance", "sk-plain", "unknown"],
+		["no credential", undefined, "unknown"],
+	])("classifies the chat span auth kind for %s", async (_label, apiKey, expected) => {
+		const mock = createMockModel({ ...MOCK_IDENT, responses: [{ content: ["ok"] }] });
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			getApiKey: () => apiKey,
+			telemetry: {},
+		};
+		const ctx: AgentContext = { systemPrompt: [], messages: [], tools: [] };
+		await runAndDrain(agentLoop([createUserMessage("hi")], ctx, config, undefined, mock.stream));
+
+		const chat = findSpan(exporter.getFinishedSpans(), "chat mock-model");
+		expect(chat?.attributes[OmpGenAIAttr.AuthKind]).toBe(expected);
+	});
+
+	it("records the credential a provider rotated to mid-request", async () => {
+		const mock = createMockModel({ ...MOCK_IDENT, responses: [{ content: ["ok"] }] });
+		const resolver: ApiKeyResolver = ({ error }) =>
+			error === undefined
+				? { apiKey: "access-token", credentialType: "oauth" }
+				: { apiKey: "sk-fallback", credentialType: "api_key" };
+		// Like a provider's auth retry: the first bearer fails, so it resolves a sibling.
+		const rotatingStream: StreamFn = (model, context, options) => {
+			const relay = new AssistantMessageEventStream();
+			void (async () => {
+				const key = options?.apiKey;
+				if (isApiKeyResolver(key)) {
+					await key({ lastChance: false, error: undefined });
+					await key({ lastChance: true, error: new Error("401") });
+				}
+				for await (const event of mock.stream(model, context, options)) relay.push(event);
+			})();
+			return relay;
+		};
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			getApiKey: () => resolver,
+			telemetry: {},
+		};
+		const ctx: AgentContext = { systemPrompt: [], messages: [], tools: [] };
+		await runAndDrain(agentLoop([createUserMessage("hi")], ctx, config, undefined, rotatingStream));
+
+		const chat = findSpan(exporter.getFinishedSpans(), "chat mock-model");
+		expect(chat?.attributes[OmpGenAIAttr.AuthKind]).toBe("api_key");
+	});
+
+	it("records raw provider id and auth kind on judgment spans", async () => {
+		const telemetry = resolveTelemetry({}, "conv-1");
+		await recordJudgmentTelemetry(telemetry, {
+			provider: "openai-codex",
+			model: "gpt-judge",
+			purpose: "find",
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			startTime: Date.now(),
+			authKind: "subscription_oauth",
+		});
+
+		const judgment = findSpan(exporter.getFinishedSpans(), "judgment gpt-judge");
+		expect(judgment?.attributes[GenAIAttr.ProviderName]).toBe("openai");
+		expect(judgment?.attributes[OmpGenAIAttr.ProviderId]).toBe("openai-codex");
+		expect(judgment?.attributes[OmpGenAIAttr.AuthKind]).toBe("subscription_oauth");
+	});
+
+	it("splits cache writes by lifetime the way the catalog prices them", async () => {
+		const mock = createMockModel({
+			...MOCK_IDENT,
+			responses: [
+				{
+					content: ["ok"],
+					usage: {
+						input: 10,
+						output: 5,
+						cacheRead: 0,
+						cacheWrite: 1000,
+						totalTokens: 1015,
+						cttl: { ephemeral1h: 400 },
+					},
+				},
+				{ content: ["again"], usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 30, totalTokens: 45 } },
+			],
+		});
+		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter, telemetry: {} };
+		const ctx: AgentContext = { systemPrompt: [], messages: [], tools: [] };
+		await runAndDrain(agentLoop([createUserMessage("hi")], ctx, config, undefined, mock.stream));
+		const tiered = findSpan(exporter.getFinishedSpans(), "chat mock-model");
+		// Untiered writes (1000 - 400) bill at the 5-minute rate.
+		expect(tiered?.attributes[GenAIAttr.UsageCacheCreationEphemeral5mInputTokens]).toBe(600);
+		expect(tiered?.attributes[GenAIAttr.UsageCacheCreationEphemeral1hInputTokens]).toBe(400);
+
+		exporter.reset();
+		await runAndDrain(agentLoop([createUserMessage("hi")], ctx, config, undefined, mock.stream));
+		const untiered = findSpan(exporter.getFinishedSpans(), "chat mock-model");
+		expect(untiered?.attributes[GenAIAttr.UsageCacheCreationInputTokens]).toBe(30);
+		expect(untiered?.attributes[GenAIAttr.UsageCacheCreationEphemeral5mInputTokens]).toBeUndefined();
+		expect(untiered?.attributes[GenAIAttr.UsageCacheCreationEphemeral1hInputTokens]).toBeUndefined();
 	});
 
 	it("applies dynamic attributes, normalization hooks, and cost deltas", async () => {

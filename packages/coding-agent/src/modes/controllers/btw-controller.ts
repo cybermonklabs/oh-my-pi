@@ -361,6 +361,8 @@ export class BtwController {
 					expandPromptTemplates: false,
 					streamingBehavior: "steer",
 					throwOnDrop: true,
+					// A person's `/btw` inject: input from outside the session.
+					origin: "outside",
 					onPromptQueued: () => {
 						queued = true;
 					},
@@ -520,7 +522,8 @@ export class BtwController {
 			this.#storeArtifactsDir = artifactsDir;
 			this.#storeScope = scope;
 		}
-		this.#storePromise ??= BtwHistoryStore.open(artifactsDir, scope);
+		const manager = this.#sessionManager;
+		this.#storePromise ??= BtwHistoryStore.open(artifactsDir, { scope, storeMask: () => manager.storeMask() });
 		const pending = this.#storePromise;
 		try {
 			const store = await pending;

@@ -29,8 +29,9 @@ import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" w
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
+import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
-import { TtsrToolInspector } from "./ttsr-outputs";
+import { TtsrToolInspector, toolArgumentsText } from "./ttsr-outputs";
 
 type TtsrContinueSkipReason =
 	| "aborted"
@@ -648,10 +649,12 @@ export class TtsrCoordinator {
 		// that emit toolcall_start -> toolcall_end with no intermediate deltas
 		// (Cursor exec synthesis, OpenAI lossy-proxy fallback) leave that buffer
 		// empty, so the finalized arguments must seed the snapshot themselves.
+		// Arguments with no JSON text (a `toJSON` that returns undefined) seed
+		// nothing, as absent ones do.
 		const finalArgs = isFinal ? toolCall?.arguments : undefined;
 		if (finalArgs !== undefined && finalArgs !== null) {
-			const snapshot = typeof finalArgs === "string" ? finalArgs : JSON.stringify(finalArgs);
-			return this.#manager.checkSnapshot(snapshot, matchContext);
+			const snapshot = toolArgumentsText(finalArgs);
+			if (snapshot !== undefined) return this.#manager.checkSnapshot(snapshot, matchContext);
 		}
 		return this.#manager.checkDelta(delta, matchContext, options);
 	}
@@ -725,7 +728,7 @@ export class TtsrCoordinator {
 				const injection = this.#getInjectionContent();
 				if (injection) {
 					const details = { rules: injection.rules.map(rule => rule.name), matched: injection.matched };
-					this.#host.agent.appendMessage({
+					const injected: CustomMessage = {
 						role: "custom",
 						customType: "ttsr-injection",
 						content: injection.content,
@@ -733,14 +736,9 @@ export class TtsrCoordinator {
 						details,
 						attribution: "agent",
 						timestamp: Date.now(),
-					});
-					this.#host.sessionManager.appendCustomMessageEntry(
-						"ttsr-injection",
-						injection.content,
-						false,
-						details,
-						"agent",
-					);
+					};
+					this.#host.agent.appendMessage(injected);
+					this.#host.sessionManager.appendCustomMessage(injected);
 					this.#markInjected(details.rules);
 				}
 				this.#host.scheduleAgentContinue({
