@@ -17,6 +17,7 @@ import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
 import {
 	describeAttachedImagesForTextModel,
 	shouldDescribeImagesForTextModel,
+	type PreparedImageDescriptionPublication,
 	type StagedImageDescriptionFiles,
 } from "../utils/image-vision-fallback";
 import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-format";
@@ -397,10 +398,10 @@ export class SessionProviderBoundary {
 	prepareImageDescriptionSettlement(messages: readonly AgentMessage[]): PreparedInputSettlement | undefined {
 		const pending = this.#pendingImageSaves;
 		if (!pending?.size) return undefined;
-		const saves: { message: CustomMessage; staged: StagedImageDescriptionFiles; blockCount: number }[] = [];
+		const saves: { message: CustomMessage; publication: PreparedImageDescriptionPublication }[] = [];
 		for (const message of messages) {
 			const staged = pending.get(message);
-			if (staged && message.role === "custom") saves.push({ message, staged, blockCount: message.content.length });
+			if (staged && message.role === "custom") saves.push({ message, publication: staged.preparePublication() });
 		}
 		if (saves.length === 0) return undefined;
 
@@ -412,11 +413,9 @@ export class SessionProviderBoundary {
 		let replacements: Map<AgentMessage, readonly AgentMessage[]> | undefined;
 		const collectEdits = (publish: boolean): InputMessageReplacements | undefined => {
 			let changed = false;
-			for (const save of saves) {
-				const { message, staged } = save;
-				const content = publish ? staged.publish(newlyLinked) : staged.screen();
-				if (content.length === save.blockCount) continue;
-				save.blockCount = content.length;
+			for (const { message, publication } of saves) {
+				const content = publish ? publication.publish(newlyLinked) : publication.replacements;
+				if (!content) continue;
 				(replacements ??= new Map()).set(message, content.length > 0 ? [{ ...message, content }] : []);
 				changed = true;
 			}
@@ -440,10 +439,7 @@ export class SessionProviderBoundary {
 					rollback();
 					return;
 				}
-				for (const { message, staged } of saves) {
-					pending.delete(message);
-					staged.discard();
-				}
+				for (const { message } of saves) this.discardImageDescriptionFiles(message);
 			},
 		};
 	}

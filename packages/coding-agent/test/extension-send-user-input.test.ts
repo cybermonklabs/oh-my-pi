@@ -1178,6 +1178,7 @@ describe("pi.sendUserInput", () => {
 			const publishedBeforeStop = await Bun.file(pathToKeep!).exists();
 			const result = withdraw ? session.withdrawQueued([TAG], { forInterrupt: true }) : undefined;
 			aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+			if (!withdraw) await fs.rmdir(pathToBlock!);
 			releaseCorrection.resolve();
 			if (result) {
 				expect({
@@ -1198,7 +1199,7 @@ describe("pi.sendUserInput", () => {
 				const sent = mock.calls[1]!.context.messages.map(messageText).join("\n");
 				expect(sent).toContain(TARGET);
 				expect(sent).toContain(keptUrl);
-				expect(sent).not.toContain(blockedUrl);
+				expect(sent).toContain(blockedUrl);
 				expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual([
 					{ text: TARGET, tag: TAG },
 				]);
@@ -1209,11 +1210,15 @@ describe("pi.sendUserInput", () => {
 					);
 				expect(notices).toHaveLength(1);
 				expect(notices[0]).toMatchObject({
-					content: [{ type: "text", text: expect.stringContaining(keptUrl) }],
+					content: [
+						{ type: "text", text: expect.stringContaining(keptUrl) },
+						{ type: "text", text: expect.stringContaining(blockedUrl) },
+					],
 				});
-				const bytes = await fs.readFile(pathToKeep!);
-				expect(path.parse(pathToKeep!).name).toBe(`image-${Bun.hash(bytes.toString("base64")).toString(16)}`);
-				expect((await fs.stat(pathToBlock!)).isDirectory()).toBe(true);
+				for (const attachment of [pathToKeep!, pathToBlock!]) {
+					const bytes = await fs.readFile(attachment);
+					expect(path.parse(attachment).name).toBe(`image-${Bun.hash(bytes.toString("base64")).toString(16)}`);
+				}
 				return;
 			}
 			expect(mock.calls).toHaveLength(1);
@@ -1228,7 +1233,7 @@ describe("pi.sendUserInput", () => {
 			expect(await Bun.file(pathToKeep!).exists()).toBe(false);
 			expect((await fs.stat(pathToBlock!)).isDirectory()).toBe(true);
 			await session.prompt("a later independent request");
-			expect(mock.calls.map(call => call.context.messages.map(messageText).join("\n"))).toHaveLength(2);
+			expect(mock.calls).toHaveLength(2);
 			const next = mock.calls[1]!.context.messages.map(messageText).join("\n");
 			expect(next).not.toContain(TARGET);
 			expect(next).not.toContain("local://image-");

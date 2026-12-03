@@ -82,11 +82,18 @@ export interface DescribeAttachedImagesDeps {
 	costGate?: CostGateApi;
 }
 
+export interface PreparedImageDescriptionPublication {
+	/** Replacement blocks when screening rejected any destinations. */
+	readonly replacements?: TextContent[];
+	/** Publish surviving blocks. Return replacements only if another destination failed. */
+	publish(rollback: Array<() => void>): TextContent[] | undefined;
+}
+
 export interface StagedImageDescriptionFiles {
-	/** Check destinations without publishing any files. */
-	screen(): TextContent[];
-	/** With a rollback list, keep staging and register only newly linked paths. */
-	publish(rollback?: Array<() => void>): TextContent[];
+	/** Screen without publishing. Rejections belong only to this attempt. */
+	preparePublication(): PreparedImageDescriptionPublication;
+	/** Publish from the full staging set, then discard staging. */
+	publish(): TextContent[];
 	discard(): void;
 }
 
@@ -121,23 +128,67 @@ function imageFileName(image: ImageContent): string {
 	return `image-${hash}.${extensionForMime(image.mimeType)}`;
 }
 
+function readImageChunk(fd: number, buffer: Buffer, length: number, position: number): boolean {
+	let filled = 0;
+	while (filled < length) {
+		const read = fs.readSync(fd, buffer, filled, length - filled, position + filled);
+		if (read === 0) return false;
+		filled += read;
+	}
+	return true;
+}
+
+function sameImageBytes(source: number, target: number, size: number): boolean {
+	if (size === 0) return true;
+	const chunkSize = Math.min(size, 64 * 1024);
+	const staged = Buffer.allocUnsafe(chunkSize);
+	const published = Buffer.allocUnsafe(chunkSize);
+	for (let position = 0; position < size; position += chunkSize) {
+		const length = Math.min(chunkSize, size - position);
+		if (
+			!readImageChunk(source, staged, length, position) ||
+			!readImageChunk(target, published, length, position) ||
+			staged.compare(published, 0, length, 0, length) !== 0
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function isUnchangedImage(before: fs.BigIntStats, after: fs.BigIntStats): boolean {
+	return (
+		after.isFile() &&
+		after.dev === before.dev &&
+		after.ino === before.ino &&
+		after.size === before.size &&
+		after.mtimeNs === before.mtimeNs &&
+		after.ctimeNs === before.ctimeNs
+	);
+}
+
 /** An existing name is reusable only if it still names the same complete bytes. */
 function matchesPublishedImage(staged: string, target: string): boolean {
 	if (!fs.lstatSync(target).isFile()) return false;
-	const fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+	const readFlags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+	const fd = fs.openSync(target, readFlags);
 	try {
 		const before = fs.fstatSync(fd, { bigint: true });
-		if (!before.isFile() || before.size !== fs.statSync(staged, { bigint: true }).size) return false;
-		if (!fs.readFileSync(fd).equals(fs.readFileSync(staged))) return false;
-		const after = fs.lstatSync(target, { bigint: true });
-		return (
-			after.isFile() &&
-			after.dev === before.dev &&
-			after.ino === before.ino &&
-			after.size === before.size &&
-			after.mtimeNs === before.mtimeNs &&
-			after.ctimeNs === before.ctimeNs
-		);
+		if (!before.isFile()) return false;
+		const source = fs.openSync(staged, readFlags);
+		try {
+			const stagedBefore = fs.fstatSync(source, { bigint: true });
+			if (!stagedBefore.isFile() || before.size !== stagedBefore.size) return false;
+			const size = Number(stagedBefore.size);
+			return (
+				Number.isSafeInteger(size) &&
+				sameImageBytes(source, fd, size) &&
+				isUnchangedImage(stagedBefore, fs.fstatSync(source, { bigint: true })) &&
+				isUnchangedImage(before, fs.lstatSync(target, { bigint: true }))
+			);
+		} finally {
+			fs.closeSync(source);
+		}
 	} finally {
 		fs.closeSync(fd);
 	}
@@ -397,37 +448,53 @@ export async function describeAttachedImagesForTextModel(
 			}),
 		);
 		if (discardSignal?.aborted) return [];
-		const prepared = descriptions.filter(item => item !== undefined);
+		const prepared: readonly PreparedImageDescription[] = descriptions.filter(item => item !== undefined);
 		if (deps.deferSave && prepared.length > 0) {
-			let remaining = prepared;
-			const retain = (check: (localRoot: string, fileName: string) => boolean): TextContent[] => {
-				if (discarded) return [];
-				if (localOptions.getSessionId?.() !== sessionId) {
-					remaining = [];
-					return [];
-				}
+			const retain = (
+				candidates: readonly PreparedImageDescription[],
+				check: (localRoot: string, fileName: string) => boolean,
+			): readonly PreparedImageDescription[] => {
+				if (candidates.length === 0) return candidates;
+				if (discarded || localOptions.getSessionId?.() !== sessionId) return [];
 				const localRoot = resolveLocalRoot(localOptions);
 				const checked = new Map<string, boolean>();
-				remaining = remaining.filter(({ fileName }) => {
-					let kept = checked.get(fileName);
-					if (kept === undefined) {
-						kept = check(localRoot, fileName);
-						checked.set(fileName, kept);
+				let kept: PreparedImageDescription[] | undefined;
+				for (let i = 0; i < candidates.length; i++) {
+					const candidate = candidates[i]!;
+					let passed = checked.get(candidate.fileName);
+					if (passed === undefined) {
+						passed = check(localRoot, candidate.fileName);
+						checked.set(candidate.fileName, passed);
 					}
-					return kept;
-				});
-				return remaining.map(item => item.block);
+					if (passed) kept?.push(candidate);
+					else kept ??= candidates.slice(0, i);
+				}
+				return kept ?? candidates;
 			};
 			deps.deferSave({
-				screen: () =>
-					retain((localRoot, fileName) =>
+				preparePublication: () => {
+					let remaining = retain(prepared, (localRoot, fileName) =>
 						canPublishImage(path.join(staging, fileName), path.join(localRoot, fileName)),
-					),
-				publish: rollback => {
+					);
+					return {
+						replacements: remaining === prepared ? undefined : remaining.map(item => item.block),
+						publish: rollback => {
+							const next = retain(remaining, (localRoot, fileName) =>
+								publishImage(staging, localRoot, fileName, rollback),
+							);
+							if (next === remaining) return undefined;
+							remaining = next;
+							return next.map(item => item.block);
+						},
+					};
+				},
+				publish: () => {
 					try {
-						return retain((localRoot, fileName) => publishImage(staging, localRoot, fileName, rollback));
+						return retain(prepared, (localRoot, fileName) => publishImage(staging, localRoot, fileName)).map(
+							item => item.block,
+						);
 					} finally {
-						if (!rollback) discard();
+						discard();
 					}
 				},
 				discard,

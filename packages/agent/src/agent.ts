@@ -2675,6 +2675,12 @@ export class Agent {
 			return refreshToolChoiceForActiveTools(options?.toolChoice, this.#state.tools);
 		};
 
+		const ownedSettlementInputs = (messages: readonly AgentMessage[]): readonly AgentMessage[] | undefined => {
+			if (this.#abortController !== loopAbortController) return undefined;
+			const withdrawn = this.#withdrawnMessages.get(loopAbortController);
+			return withdrawn && messages.length > 0 ? messages.filter(message => !withdrawn.has(message)) : messages;
+		};
+
 		const config: AgentLoopConfig = {
 			model,
 			reasoning,
@@ -2827,18 +2833,14 @@ export class Agent {
 			hasPendingDrainedAside: this.hasPendingDrainedAside,
 			settleInputMessages: this.settleInputMessages
 				? messages => {
-						if (this.#abortController !== loopAbortController) return;
-						const withdrawn = this.#withdrawnMessages.get(loopAbortController);
-						const accepted = withdrawn ? messages.filter(message => !withdrawn.has(message)) : messages;
-						return this.settleInputMessages?.(accepted);
+						const accepted = ownedSettlementInputs(messages);
+						if (accepted !== undefined) return this.settleInputMessages?.(accepted);
 					}
 				: undefined,
 			prepareInputSettlement: this.prepareInputSettlement
 				? messages => {
-						if (this.#abortController !== loopAbortController) return;
-						const withdrawn = this.#withdrawnMessages.get(loopAbortController);
-						const owned = withdrawn ? messages.filter(message => !withdrawn.has(message)) : messages;
-						return this.prepareInputSettlement?.(owned);
+						const owned = ownedSettlementInputs(messages);
+						if (owned !== undefined) return this.prepareInputSettlement?.(owned);
 					}
 				: undefined,
 			onInputMessagesEmitted: (messages, replacements, forProvider) => {

@@ -244,9 +244,11 @@ describe("describeAttachedImagesForTextModel", () => {
 		deps.deferSave = files => {
 			staged = files;
 		};
+		// Span two read chunks so a matching prefix cannot hide a mismatched tail.
+		const bytes = Buffer.alloc(64 * 1024 + 1, 0x61);
 		const blocks = await describeAttachedImagesForTextModel(
 			[
-				{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" },
+				{ type: "image", data: bytes.toString("base64"), mimeType: "image/png" },
 				{ type: "image", data: RED_1X1_PNG_BASE64, mimeType: "image/png" },
 			],
 			deps,
@@ -261,8 +263,8 @@ describe("describeAttachedImagesForTextModel", () => {
 		expect(await Bun.file(existing!).exists()).toBe(false);
 		expect(await Bun.file(fresh!).exists()).toBe(false);
 		await fs.mkdir(localDir, { recursive: true });
-		const bytes = Buffer.from(TINY_PNG_BASE64, "base64");
-		const competingBytes = collision === "complete" ? bytes : Buffer.alloc(bytes.length);
+		const competingBytes = Buffer.from(bytes);
+		if (collision === "wrong bytes") competingBytes[competingBytes.length - 1] = 0;
 		if (collision === "directory") await fs.mkdir(existing!);
 		else await fs.writeFile(existing!, competingBytes);
 
@@ -299,18 +301,27 @@ describe("describeAttachedImagesForTextModel", () => {
 		await fs.mkdir(localDir, { recursive: true });
 		const existingBytes = Buffer.from(TINY_PNG_BASE64, "base64");
 		await fs.writeFile(reused!, existingBytes);
-		expect(staged.screen()).toEqual(blocks);
+		const publication = staged.preparePublication();
+		expect(publication.replacements).toBeUndefined();
 		expect(await fs.readdir(localDir)).toEqual([path.basename(reused!)]);
 		await fs.mkdir(blocked!);
 		const rollback: Array<() => void> = [];
-		expect(staged.publish(rollback)).toEqual(blocks.slice(0, 2));
+		expect(publication.publish(rollback)).toEqual(blocks.slice(0, 2));
 		expect(rollback).toHaveLength(1);
 		for (const unlink of rollback) unlink();
 		expect(await Bun.file(fresh!).exists()).toBe(false);
 		expect(await fs.readFile(reused!)).toEqual(existingBytes);
 		expect((await fs.stat(blocked!)).isDirectory()).toBe(true);
-		expect(staged.publish()).toEqual(blocks.slice(0, 2));
+		await fs.rmdir(blocked!);
+		rollback.length = 0;
+		expect(publication.publish(rollback)).toBeUndefined();
+		expect(rollback).toHaveLength(1);
+		expect(await Bun.file(blocked!).exists()).toBe(false);
+		for (const unlink of rollback) unlink();
+
+		expect(staged.publish()).toEqual(blocks);
 		expect((await fs.readFile(fresh!)).toString("base64")).toBe(RED_1X1_PNG_BASE64);
+		expect((await fs.readFile(blocked!)).toString("base64")).toBe(resized);
 	});
 
 	it("removes closed staging without exposing any local attachment", async () => {
