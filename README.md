@@ -21,8 +21,13 @@ packages/coding-agent/test/model-route-rows-round6-<slice>.test.ts)
 - stops: findings 12 (=earlier 8), 13 (=earlier 19), 14, 15; earlier 10 (helper recorder, R5 row 10, row (i)); R5 row 22.
 - side: findings 17, 18.
 
-### Running Jobs
-- slice Jobs: labels r6<slice>-<n> in $TMPDIR/r6/jobrunner (owner label linux-2309 in builds-linux).
+### Running Jobs (18:05Z)
+- each slice runs its own Jobs (labels r6<slice>-<n>, logs in $TMPDIR/r6/jobrunner/<label>.log); slice branches pushed:
+  v6-wip-{boundary,candidates,startup,cooldowns,advisor,stops,side,capture}, controls v6-ctl-756d44ac-{boundary,
+  cooldowns,startup}, v6-ctl-ba438879-stops.
+- capture (integrator's own slice: the review's note on the auto-learn capture agent, routed by the session's router):
+  rows f97059dd fail 0/2 at 9aa51ddd (r6capture-ctl-1, linux-2309-omp-test-96dqd); head 5cb0c95d 26/0 + check:types 0
+  (r6capture-head-1, linux-2309-omp-test-dk4gc).
 - r6-smoke (linux-2309-omp-test-2xtbl): round-5 rows at 9aa51ddd: 24 pass, 0 fail (pipeline check).
 
 ## Round 5 state at 2026-12-03 16:30Z (before round 6)
