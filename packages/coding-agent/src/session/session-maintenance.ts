@@ -5754,6 +5754,7 @@ export class SessionMaintenance {
 
 			let pathEntriesForCompaction = pathEntries;
 			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model, this.#tokenizer);
+			console.log(`OWDIAG prepared ${preparation ? "yes" : "no"} model=${this.#model?.id}`);
 			if (!preparation) {
 				// prepareCompaction found nothing to summarize because the kept region
 				// is a single oversized recent turn — findCutPoint never cuts inside a
@@ -5785,6 +5786,7 @@ export class SessionMaintenance {
 				let frameRescueResult: snapcompact.CompactionResult | undefined;
 				let frameRescueCreatedHeadroom = false;
 				if (reason !== "idle") {
+					console.log("OWDIAG frame rescue start");
 					frameRescueResult = await this.#rescueSnapcompactFrameOverflow(
 						pathEntriesForCompaction,
 						effectiveSettings,
@@ -5795,6 +5797,7 @@ export class SessionMaintenance {
 						pathEntriesForCompaction = this.#host.sessionManager.getBranch();
 						frameRescueCreatedHeadroom = this.#compactionCreatedHeadroom();
 					}
+					console.log(`OWDIAG frame rescue done ${frameRescueResult ? "yes" : "no"}; dead-end rescue start`);
 					if (!frameRescueCreatedHeadroom) {
 						await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 							skipElide: fallbackFromShake,
@@ -5814,6 +5817,7 @@ export class SessionMaintenance {
 						});
 					}
 				}
+				console.log(`OWDIAG rescues done prepared=${preparation ? "yes" : "no"}`);
 				if (!preparation) {
 					const noProgressDeadEnd = reason !== "idle" && !frameRescueCreatedHeadroom;
 					const implicatedFrames =
