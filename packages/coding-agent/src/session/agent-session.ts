@@ -519,7 +519,12 @@ import {
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
-import { areCandidatesOf, readModelCandidatesEntry, type ServingModel } from "./retry-fallback-chains";
+import {
+	areCandidatesOf,
+	type ModelCandidates,
+	readModelCandidatesEntry,
+	type ServingModel,
+} from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
 	type AdvisorStats,
@@ -17491,15 +17496,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			// The target's routing inputs, as startup reads them from its transcript: the candidates its list gave
 			// its requested model (that model is restored without a key, its candidates serve) and its cooldowns.
+			// The candidates are read from the branch the switch restores, not from a sibling branch of the file.
 			const targetCandidates = options?.keepModel
 				? undefined
-				: readModelCandidatesEntry(this.sessionManager.getEntries());
+				: readModelCandidatesEntry(this.sessionManager.getBranchView());
 			this.#restoreRecordedCooldowns();
 			let targetModel = explicitModel;
 			let migratedThinkingLevel: ConfiguredThinkingLevel | undefined;
 			let modelFallbackWarning: string | undefined;
 			if (!targetModel && !options?.keepModel && targetModelStrings.length > 0) {
-				const restored = await this.#resolveSessionModel(targetModelStrings, targetCandidates?.primary);
+				const restored = await this.#resolveSessionModel(targetModelStrings, targetCandidates);
 				if (restored && "refusedSelector" in restored) {
 					// A removed provider with no exact migration key refuses a switch into its
 					// session even where a UI could report a fallback; reloading the current
@@ -17529,7 +17535,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// (an explicit model that is not it drops them, as `--model` does at startup); none for a model it keeps.
 			if (!options?.keepModel && (targetModel || switchingToDifferentSession)) {
 				this.#recovery.modelCandidates =
-					targetModel && targetCandidates && areCandidatesOf(targetCandidates, targetModel)
+					targetModel && targetCandidates && areCandidatesOf(targetCandidates, targetModel, this.#modelRegistry)
 						? targetCandidates
 						: undefined;
 			}
@@ -17831,22 +17837,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Only migrations override the session's saved thinking level with a selector suffix.
 	 * A removed provider that no exact key migrates comes back as `refusedSelector`:
 	 * whether that refuses depends on whether the caller switches to another session.
-	 * A saved model restores when it has configured auth, or, without a key, when it is
-	 * `listedPrimary`, the model the transcript's list made the requested one: its
-	 * candidates serve while it has none.
+	 * A saved model restores when it has configured auth, or, without a key, when it is the requested model of
+	 * `listed`, the candidates the transcript's list gave it: they serve while it has none.
 	 */
 	async #resolveSessionModel(
 		selectors: readonly string[],
-		listedPrimary?: string,
+		listed?: ModelCandidates,
 	): Promise<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel } | { refusedSelector: string } | undefined> {
 		const restore = (selector: string): { model: Model } | undefined => {
 			const restored = resolveSessionModelSelector(this.#modelRegistry, selector);
 			if (restored) return { model: restored.model };
-			if (listedPrimary === undefined) return undefined;
+			if (listed === undefined) return undefined;
 			const unkeyed = resolveSessionModelSelector(this.#modelRegistry, selector, { requireAuth: false });
-			if (!unkeyed) return undefined;
-			const listed = resolveSessionModelSelector(this.#modelRegistry, listedPrimary, { requireAuth: false });
-			return listed && formatModelStringWithRouting(unkeyed.model) === formatModelStringWithRouting(listed.model)
+			return unkeyed && areCandidatesOf(listed, unkeyed.model, this.#modelRegistry)
 				? { model: unkeyed.model }
 				: undefined;
 		};
