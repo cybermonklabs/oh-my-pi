@@ -35,7 +35,11 @@ import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
+import {
+	formatModelStringWithRouting,
+	resolveModelOverride,
+	resolveSpawnModelIdentity,
+} from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
 import type { ContextUsage } from "../extensibility/extensions/types";
@@ -399,11 +403,8 @@ export interface TurnRecoveryHost {
 	thinkingLevelCeiling(): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
 	modelFallbackDisabled?(): boolean;
-	/**
-	 * Whether the usage health of `model` was read for the next model call already (the prompt's preflight):
-	 * the route choice then reads it no second time.
-	 */
-	usageReadForNextCall?(model: Model): boolean;
+	/** Whether a person can be asked to confirm reserve spending before a model call (`retry.usageReservePolicy: confirm`). */
+	hasUsageFallbackConfirmer?(): boolean;
 	/** The session tree's cyber-policy closure: fallback searches pass over the routes it closes. */
 	cyberPolicyClosure?(): CyberPolicyClosureApi;
 	/** The model the session asked for; the route serving a run is the agent's ({@link model}). */
@@ -488,6 +489,8 @@ export interface TurnRecoveryOptions {
 	 * `default` chain applies to it. A hinted role (the advisor's) still resolves its own chain.
 	 */
 	exclusiveRetryFallbackRole?: string;
+	/** Candidates of the requested model after its own chain (`AgentSessionConfig.routeTail`). */
+	routeTail?: readonly string[];
 	/**
 	 * Override for the unexpected-stop judge verdict budget (default 15s).
 	 * Test seam so the slow-verdict boundary runs in milliseconds instead of
@@ -624,6 +627,7 @@ export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	readonly #exclusiveRetryFallbackRole: string | undefined;
+	readonly #routeTail: readonly string[];
 	#retryAbortController: AbortController | undefined;
 	/**
 	 * Whether the latest {@link abortRetry} stops the turn (the user's Esc, an abort)
@@ -790,6 +794,7 @@ export class TurnRecovery {
 		this.#host = host;
 		this.#unexpectedStopJudgeTimeoutMs = options.unexpectedStopJudgeTimeoutMs ?? UNEXPECTED_STOP_TIMEOUT_MS;
 		this.#exclusiveRetryFallbackRole = options.exclusiveRetryFallbackRole;
+		this.#routeTail = options.routeTail ?? [];
 		if (!options.deferFallbackChainValidation) this.validateRetryFallbackChains();
 	}
 
@@ -2581,6 +2586,13 @@ export class TurnRecovery {
 				}
 			}
 		}
+		// After the requested model's chains: the session's tail (a spawn's default chain, the parent's model).
+		for (const selector of this.#routeTail) {
+			const model =
+				resolveModelOverride([selector], registry, this.#host.settings).model ??
+				resolveSpawnModelIdentity(selector, registry);
+			if (model && registry.hasConfiguredAuth(model)) add({ model, spelling: selector });
+		}
 		return candidates;
 	}
 
@@ -2607,50 +2619,73 @@ export class TurnRecovery {
 	 * serve (`admits`). The agent's route hook, the side requests and the record site all ask this one
 	 * request, so the route the record site counts on is the route the next run takes.
 	 */
-	routeRequest(requested: Model): Omit<RouteRequest<RouteCandidate>, "signal"> {
+	routeRequest(requested: Model, failed?: AssistantMessage): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const usageAware = cfgRetryUsageAwareFallback.get(this.#host.settings);
 		const candidates = this.routeCandidates(requested);
-		// A candidate whose window cannot hold the context is passed over while another candidate's can; when none
-		// can, each stays a candidate and the run compacts to fit the route it takes (or stops on the overflow).
+		// A candidate whose window cannot hold the context is passed over while another candidate that can serve
+		// (not cooling, not held back by the turn) holds it; when none does, each stays a candidate and the run
+		// compacts to fit the route it takes (or stops on the overflow).
+		const turnExcludes = (model: Model): boolean =>
+			this.#refusedInTurn(model) ||
+			this.#walkExcludedProvider === model.provider ||
+			this.#heldRoutes.has(formatModelStringWithRouting(model));
 		const fitting = new Map<string, boolean>();
 		const fits = (model: Model): boolean => {
 			const route = formatModelStringWithRouting(model);
 			let fit = fitting.get(route);
 			if (fit === undefined) {
-				fit = this.#host.contextFitsModel(model);
+				// Measured as the next run sends it: without the failed reply the record site drops (`failed`).
+				fit = this.#host.contextFitsModel(model, failed);
 				fitting.set(route, fit);
 			}
 			return fit;
 		};
-		let someFit: boolean | undefined;
+		let anotherFits: boolean | undefined;
 		const unfit = (model: Model): boolean => {
 			if (fits(model)) return false;
-			someFit ??= candidates.some(candidate => fits(candidate.model));
-			return someFit;
+			const router = this.#host.modelRouter();
+			anotherFits ??= candidates.some(
+				candidate =>
+					!turnExcludes(candidate.model) &&
+					// The route the failure came from serves no retry the record site walks away from.
+					(failed === undefined ||
+						candidate.model.provider !== failed.provider ||
+						candidate.model.id !== failed.model) &&
+					router.cooldown(candidate.model, candidate.spelling) === undefined &&
+					fits(candidate.model),
+			);
+			return anotherFits;
 		};
 		return {
 			candidates,
 			ceiling: this.#host.thinkingLevelCeiling(),
+			// The requested model is asked first whatever its occupancy: a context over its window compacts for it.
 			excludes: candidate =>
-				this.#refusedInTurn(candidate.model) ||
-				this.#walkExcludedProvider === candidate.model.provider ||
-				this.#heldRoutes.has(formatModelStringWithRouting(candidate.model)) ||
-				unfit(candidate.model),
+				turnExcludes(candidate.model) || (candidate.requested !== true && unfit(candidate.model)),
+			// The usage check of a candidate: a spent plan passes over until its reset time; a plan at its reserve,
+			// or held by a short account-policy block, serves only when no candidate after it can (`"reserve"`),
+			// unless a person confirms reserve spending before the call.
 			admits: usageAware
 				? async (candidate, signal) => {
-						if (this.#host.usageReadForNextCall?.(candidate.model)) return true;
 						const health = await this.#readCandidateUsage(
 							candidate.model,
 							() => signal?.aborted === true,
 							signal,
 						);
-						if (health === "stale" || health === undefined || !isUsageSpent(health)) return true;
-						// A spent read whose every account has passed its reset time is spent no more.
-						const now = Date.now();
-						return health.accounts.every(
-							account =>
-								account.state === "healthy" || (account.resetsAt !== undefined && account.resetsAt <= now),
-						);
+						if (health === "stale" || health === undefined) return true;
+						if (isUsageSpent(health)) {
+							const now = Date.now();
+							return health.accounts.every(
+								account =>
+									account.state === "healthy" || (account.resetsAt !== undefined && account.resetsAt <= now),
+							);
+						}
+						if (health.state === "depleted") return "reserve";
+						if (health.state !== "reserve") return true;
+						const confirms =
+							cfgRetryUsageReservePolicy.get(this.#host.settings) === "confirm" &&
+							this.#host.hasUsageFallbackConfirmer?.() === true;
+						return confirms ? true : "reserve";
 					}
 				: undefined,
 		};
@@ -3169,7 +3204,7 @@ export class TurnRecovery {
 	 *   same-model retry budget: the wait bound and the cooldowns end a saga whose models keep failing;
 	 * - `same`: none can serve now and a same-model retry is worth taking: nothing is recorded, and the
 	 *   policy retries the failed model as before;
-	 * - `end`: none can serve and no retry remains: the cooldown is recorded and the turn ends on the error;
+	 * - `end`: none can serve and none is cooling: nothing is recorded (no route to go around) and the policy ends the turn;
 	 * - `cancelled`: an abort stopped the key reads.
 	 * The failed route is the serving model's `provider/id` with its `@upstream`. A classifier refusal
 	 * records no cooldown (`failure` undefined): it keeps the refused model out of the rest of the saga.
@@ -3189,7 +3224,10 @@ export class TurnRecovery {
 		},
 	): Promise<RouteAfterFailure> {
 		const failedRoute = formatModelStringWithRouting(serving);
-		const request = this.routeRequest(this.#host.requestedModel() ?? serving);
+		const request = this.routeRequest(
+			this.#host.requestedModel() ?? serving,
+			options.preserveFailedTurn ? undefined : failed,
+		);
 		const candidates = [...request.candidates];
 		if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) !== failedRoute)) {
 			return options.sameModelRetry ? "same" : "end";
@@ -3209,7 +3247,7 @@ export class TurnRecovery {
 			model.provider === failed.provider &&
 			creditTargets.includes(model.id) &&
 			Date.now() < creditHandle.expiresAt;
-		const refusalKeepsCredit =
+		const refusalCreditLive =
 			options.refusalWalk &&
 			creditHandle !== undefined &&
 			creditTargets.length > 0 &&
@@ -3219,32 +3257,45 @@ export class TurnRecovery {
 			latestAssistant !== undefined &&
 			serving.provider === latestAssistant.provider &&
 			serving.id === latestAssistant.model;
-		// Anthropic signatures and redacted blocks are model-bound: while another attempt on the model that
-		// signed them follows, or a refusal credit keeps them, a same-provider model switch satisfies neither.
-		const held = (model: Model): boolean =>
-			(signerRetryRemains || refusalKeepsCredit) &&
-			!canRedeem(model) &&
-			model.api === "anthropic-messages" &&
-			latestAssistant?.api === "anthropic-messages" &&
-			latestAssistant.provider === model.provider &&
-			latestAssistant.model !== model.id &&
-			latestAssistant.content.some(
-				block =>
-					(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
-					block.type === "redactedThinking",
-			);
 		const controller = new AbortController();
 		this.#retryAbortController?.abort();
 		this.#retryAbortController = controller;
+		const otherwiseExcluded = (candidate: RouteCandidate): boolean =>
+			formatModelStringWithRouting(candidate.model) === failedRoute || request.excludes?.(candidate) === true;
+		let held: (model: Model) => boolean = () => false;
 		let answer: RouteAnswer<RouteCandidate>;
 		try {
+			// A refusal credit keeps the refused reply's signed thinking only while one of its targets can serve
+			// (not spent, keyed, within the cap, holding the context): with every target passed over, the credit
+			// counts as absent and holds no same-provider model back.
+			const refusalKeepsCredit =
+				refusalCreditLive &&
+				(
+					await this.#host.modelRouter().choose({
+						...request,
+						candidates,
+						excludes: candidate => !canRedeem(candidate.model) || otherwiseExcluded(candidate),
+						signal: controller.signal,
+					})
+				).kind === "model";
+			// Anthropic signatures and redacted blocks are model-bound: while another attempt on the model that
+			// signed them follows, or a refusal credit keeps them, a same-provider model switch satisfies neither.
+			held = model =>
+				(signerRetryRemains || refusalKeepsCredit) &&
+				!canRedeem(model) &&
+				model.api === "anthropic-messages" &&
+				latestAssistant?.api === "anthropic-messages" &&
+				latestAssistant.provider === model.provider &&
+				latestAssistant.model !== model.id &&
+				latestAssistant.content.some(
+					block =>
+						(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
+						block.type === "redactedThinking",
+				);
 			answer = await this.#host.modelRouter().choose({
 				...request,
 				candidates,
-				excludes: candidate =>
-					formatModelStringWithRouting(candidate.model) === failedRoute ||
-					held(candidate.model) ||
-					request.excludes?.(candidate) === true,
+				excludes: candidate => otherwiseExcluded(candidate) || held(candidate.model),
 				signal: controller.signal,
 			});
 		} finally {
@@ -3259,9 +3310,10 @@ export class TurnRecovery {
 					: answer.kind === "none"
 						? "end"
 						: "await";
-		if (outcome === "same") return outcome;
+		// With no route to go to, nothing is routed around: `end` records no cooldown, so whatever the retry policy
+		// does next (end the turn, or retry the same model by its own rule) is not held by one.
+		if (outcome === "same" || outcome === "end") return outcome;
 		if (options.failure) this.#host.modelRouter().recordFailure(serving, options.failure);
-		if (outcome === "end") return outcome;
 		this.#lastFailureReason = `Request failed: ${failed.errorMessage ?? "provider returned an error without details"}`;
 		// The saga does not go back to the route it walked away from, even once that route's cooldown ends: a turn
 		// whose models keep failing ends. A later turn's first run returns to it.
