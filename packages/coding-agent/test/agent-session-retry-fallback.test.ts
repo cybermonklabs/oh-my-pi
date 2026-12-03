@@ -1693,7 +1693,8 @@ describe("AgentSession retry fallback", () => {
 
 		await expect(session.prompt("Do not spend reserve")).rejects.toThrow("reserve policy is fail-closed");
 		expect(confirmFallback).toHaveBeenCalledTimes(1);
-		expect(usageHealth).toHaveBeenCalledTimes(3);
+		// The run's route hook reads the usage once more before the pre-call checks.
+		expect(usageHealth).toHaveBeenCalledTimes(4);
 	});
 	it("reselects a healthy same-provider account before considering a model fallback", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -2281,7 +2282,8 @@ describe("AgentSession retry fallback", () => {
 		useReserve = true;
 		await session.sendUserMessage("Queue this steer", { deliverAs: "steer" });
 
-		expect(usageHealth).toHaveBeenCalledTimes(1);
+		// The run's route hook reads the usage once more before the pre-call check.
+		expect(usageHealth).toHaveBeenCalledTimes(2);
 		expect(session.model?.id).toBe(primaryModel.id);
 
 		firstResponse.resolve({ content: ["primary stream completed"] });
@@ -2549,7 +2551,8 @@ describe("AgentSession retry fallback", () => {
 		await firstPrompt;
 		await session.waitForIdle();
 
-		expect(usageHealth).toHaveBeenCalledTimes(2);
+		// The run's route hook reads the usage once more before the pre-call checks.
+		expect(usageHealth).toHaveBeenCalledTimes(3);
 		expect(requestedModels).toEqual([`${primaryModel.provider}/${primaryModel.id}`]);
 		expect(session.model?.id).toBe(primaryModel.id);
 		expect(agent.hasQueuedMessages()).toBe(true);
@@ -2618,7 +2621,8 @@ describe("AgentSession retry fallback", () => {
 		await session.prompt("Retry this empty response");
 		await session.waitForIdle();
 
-		expect(usageHealth).toHaveBeenCalledTimes(2);
+		// The run's route hook reads the usage once more before the pre-call checks.
+		expect(usageHealth).toHaveBeenCalledTimes(3);
 		expect(requestedModels).toEqual([`${primaryModel.provider}/${primaryModel.id}`]);
 	});
 
@@ -2693,7 +2697,8 @@ describe("AgentSession retry fallback", () => {
 		await session.prompt("Use the tool");
 		await session.waitForIdle();
 
-		expect(usageHealth).toHaveBeenCalledTimes(2);
+		// The run's route hook reads the usage once more before the pre-call checks.
+		expect(usageHealth).toHaveBeenCalledTimes(3);
 		expect(requestedModels).toEqual([`${primaryModel.provider}/${primaryModel.id}`]);
 	});
 	it("rechecks fail-closed usage health when prompt setup changes the model", async () => {
@@ -2753,7 +2758,8 @@ describe("AgentSession retry fallback", () => {
 
 		await session.prompt("Change models during setup");
 
-		expect(usageHealth).toHaveBeenCalledTimes(2);
+		// The run's route hook reads the usage once more before the pre-call checks.
+		expect(usageHealth).toHaveBeenCalledTimes(3);
 		expect(usageChecks).toEqual([primaryModel.id, setupTarget.id]);
 		expect(requestedModels).toEqual([]);
 	});
@@ -8532,7 +8538,14 @@ describe("AgentSession retry fallback", () => {
 		await session.prompt("Use an effort-compatible fallback");
 		await session.waitForIdle();
 
-		expect(usageChecks).toEqual([primaryModel.id, compatibleFallback.id]);
+		// The incompatible fallback is never read. The compatible one is read by the run's route hook and by the
+		// checks before its calls.
+		expect(usageChecks).toEqual([
+			primaryModel.id,
+			compatibleFallback.id,
+			compatibleFallback.id,
+			compatibleFallback.id,
+		]);
 		expect(requestedModels).toEqual([`${compatibleFallback.provider}/${compatibleFallback.id}`]);
 		expect(session.model?.id).toBe(compatibleFallback.id);
 	});
