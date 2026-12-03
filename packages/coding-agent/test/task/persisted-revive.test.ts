@@ -2174,6 +2174,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				getAvailable: () => [],
 				find: () => agent.state.model,
 				hasConfiguredAuth: () => true,
+				// No route cools: the session's router and model-call guard read cooldowns from the registry.
+				selectorSuppression: () => undefined,
 			} as never,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			extensionRunner: {
