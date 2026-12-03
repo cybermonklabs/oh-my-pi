@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, type Mock, vi } from "bun:test";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
@@ -73,6 +74,8 @@ function newSession(
 		beforeRequest?: () => Promise<void>;
 		/** Prompt-cache key inherited from the session a fork was taken from. */
 		forkPromptCacheKey?: string;
+		/** Digest of the operator's prompt inputs, as `createAgentSession` passes it. */
+		operatorPromptDigest?: string;
 	} = {},
 ): TestSession {
 	const read = createTool("read");
@@ -81,7 +84,10 @@ function newSession(
 		[read.name, read],
 		[bash.name, bash],
 	]);
-	const mock = createMockModel({ responses: [{ content: ["ok"] }, { content: ["ok"] }] });
+	// Each reply comes from the session's model and writes the prompt cache, as a Claude reply does, so a resumed
+	// transcript has a cache entry to keep.
+	const reply = { content: ["ok"], usage: { cacheWrite: 100 } };
+	const mock = createMockModel({ id: model.id, provider: model.provider, responses: [reply, reply] });
 	const contexts: Message[][] = [];
 	const systemPrompts: string[][] = [];
 	const promptCacheKeys: (string | undefined)[] = [];
@@ -115,7 +121,11 @@ function newSession(
 		agent,
 		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
 		settings: Settings.isolated({ "compaction.enabled": false }),
-		modelRegistry: { getApiKey: async () => "test-key" } as never,
+		modelRegistry: {
+			getApiKey: async () => "test-key",
+			find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
+			isUsingOAuth: () => false,
+		} as never,
 		toolRegistry,
 		builtInToolNames: ["read", "bash"],
 		providerPromptCacheKeySource: options.forkPromptCacheKey ? "fork" : undefined,
@@ -128,6 +138,7 @@ function newSession(
 		rebuildSystemPrompt: async toolNames => ({
 			systemPrompt: [await rebuilder.rebuildSystemPrompt(toolNames)],
 		}),
+		operatorPromptDigest: options.operatorPromptDigest,
 	});
 	return {
 		session,
@@ -214,13 +225,16 @@ describe("prefix-bound tool roster changes", () => {
 
 	describe("after a resume", () => {
 		/** Transcript of a process that sent its first turn with `toolNames` active. */
-		async function liveTranscript(toolNames = ["read", "bash"]): Promise<{
+		async function liveTranscript(
+			toolNames = ["read", "bash"],
+			operatorPromptDigest?: string,
+		): Promise<{
 			sessionManager: SessionManager;
 			replyEntryId: string;
 			systemPrompt: string[];
 		}> {
 			const sessionManager = SessionManager.inMemory();
-			const live = newSession(createPrefixBindingModel(), { sessionManager });
+			const live = newSession(createPrefixBindingModel(), { sessionManager, operatorPromptDigest });
 			sessions.push(live.session);
 			await live.session.setActiveToolPresentation(toolNames, []);
 			await live.session.prompt("first");
@@ -417,30 +431,78 @@ describe("prefix-bound tool roster changes", () => {
 			expect(providerText(resumed.contexts[0])).toContain("Now available: bash.");
 		});
 
-		/** Kept out of the test body so no strong local binding outlives the capture. */
-		function weakRefToRestoredReply(session: AgentSession): WeakRef<object> {
-			const reply = session.agent.state.messages.findLast(message => message.role === "assistant");
-			if (!reply) throw new Error("resumed session restored no reply");
-			return new WeakRef(reply);
+		describe("whose process builds another prompt from the same operator inputs", () => {
+			const operatorPromptDigest = "operator-inputs";
+
+			it("keeps the transcript's stored prompt through a tool that registers late", async () => {
+				const transcript = await liveTranscript(["read", "bash"], operatorPromptDigest);
+				const resumed = newSession(createPrefixBindingModel(), {
+					sessionManager: transcript.sessionManager,
+					operatorPromptDigest,
+				});
+				sessions.push(resumed.session);
+				// A skill description or context file renders otherwise in this process.
+				resumed.changePromptInputs();
+				await resumed.session.setActiveToolPresentation(["read"], []);
+				await resumed.session.setActiveToolPresentation(["read", "bash"], []);
+
+				await resumed.session.prompt("second");
+
+				expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+				expect(providerText(resumed.contexts[0])).not.toContain("Tool availability changed.");
+			});
+
+			it("sends this process's own build at the first request when a tool the stored prompt lists is gone", async () => {
+				const transcript = await liveTranscript(["read", "bash"], operatorPromptDigest);
+				const resumed = newSession(createPrefixBindingModel(), {
+					sessionManager: transcript.sessionManager,
+					operatorPromptDigest,
+				});
+				sessions.push(resumed.session);
+				await resumed.session.setActiveToolPresentation(["read"], []);
+
+				await resumed.session.prompt("second");
+
+				// The first request declares other tools than the transcript's last one, so it reads none of the cache
+				// entry the stored prompt was kept for: this process's own build goes out, with nothing to announce.
+				expect(resumed.systemPrompts[0]).toEqual(["tools:read"]);
+				expect(providerText(resumed.contexts[0])).not.toContain("Tool availability changed.");
+			});
+		});
+
+		/**
+		 * The release check runs in a process of its own with concurrent JIT compilation off: in a process
+		 * that has warmed the session code, an optimizing-JIT plan on a background thread can keep the reply
+		 * reachable, so a collection there says little about what the disposed session holds.
+		 */
+		async function probeRestoredReply(reference: "dropped" | "held"): Promise<boolean> {
+			const child = Bun.spawn(
+				[process.execPath, path.join(import.meta.dir, "fixtures/restored-reply-release-probe.ts"), reference],
+				{
+					cwd: path.join(import.meta.dir, "../../.."),
+					env: { ...process.env, BUN_JSC_useConcurrentJIT: "0" },
+					stdout: "pipe",
+					stderr: "pipe",
+				},
+			);
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			expect(exitCode, stderr).toBe(0);
+			const result = JSON.parse(stdout) as { collected: boolean; transcriptEntries: number };
+			expect(result.transcriptEntries).toBeGreaterThan(0);
+			return result.collected;
 		}
 
 		it("releases the restored reply when disposed before its first request", async () => {
-			const transcript = await liveTranscript();
-			const resumed = newSession(createPrefixBindingModel(), { sessionManager: transcript.sessionManager });
-			const reply = weakRefToRestoredReply(resumed.session);
-			for (const session of sessions.splice(0)) await session.dispose();
+			expect(await probeRestoredReply("dropped")).toBe(true);
+		}, 30_000);
 
-			await resumed.session.dispose();
-
-			// A WeakRef target stays alive until the current task ends; yield a task between collections.
-			for (let attempt = 0; attempt < 5 && reply.deref() !== undefined; attempt++) {
-				const nextTask = Promise.withResolvers<void>();
-				setImmediate(nextTask.resolve);
-				await nextTask.promise;
-				Bun.gc(true);
-			}
-			expect(reply.deref()).toBeUndefined();
-		});
+		it("keeps a restored reply something else still holds (control)", async () => {
+			expect(await probeRestoredReply("held")).toBe(false);
+		}, 30_000);
 	});
 
 	it("keeps rebuilding roster changes for models without prefix binding", async () => {

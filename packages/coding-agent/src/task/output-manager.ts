@@ -13,7 +13,9 @@
  */
 import { RESERVED_AGENT_IDS } from "../session/artifacts-dir-entries";
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { ADVISOR_TRANSCRIPT_STEM } from "../advisor/transcript-recorder";
+import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import { generateTaskName, sanitizeAgentId } from "./name-generator";
 
 const JSONL_SUFFIX = ".jsonl";
@@ -42,20 +44,24 @@ export class AgentOutputManager {
 	readonly #getArtifactsDir: () => string | null;
 	readonly #getSessionFile: (() => string | undefined) | undefined;
 	readonly #parentPrefix: string | undefined;
+	readonly #storage: SessionStorage | undefined;
 
 	/**
 	 * @param getArtifactsDir The session folder, scanned on the first allocation.
 	 * @param options.parentPrefix The id of the agent whose children this manager names.
 	 * @param options.getSessionFile That agent's session file. Its children's transcripts are
 	 *   written in the file's path without `.jsonl`, so a nested manager scans that folder.
+	 * @param options.storage Storage the session's child transcripts are written
+	 *   to (the owning session's); omitted, the default session storage at scan time.
 	 */
 	constructor(
 		getArtifactsDir: () => string | null,
-		options?: { parentPrefix?: string; getSessionFile?: () => string | undefined },
+		options?: { parentPrefix?: string; getSessionFile?: () => string | undefined; storage?: SessionStorage },
 	) {
 		this.#getArtifactsDir = getArtifactsDir;
 		this.#getSessionFile = options?.getSessionFile;
 		this.#parentPrefix = options?.parentPrefix;
+		this.#storage = options?.storage;
 		// Reserve the advisor transcript stem: a subagent allocated this id would
 		// write `<id>.jsonl`, clobbering the advisor's `__advisor.jsonl` in the same
 		// artifacts dir. Reserving bumps such a request to `__advisor-2`.
@@ -71,12 +77,12 @@ export class AgentOutputManager {
 	}
 
 	/**
-	 * Seed the taken-id set from output files already on disk so a resumed
-	 * session never reuses a name that would clobber a prior subagent's output.
+	 * Seed the taken-id set from prior output so a resumed session never
+	 * reuses a name that would clobber a prior subagent's output.
 	 */
 	async #ensureInitialized(): Promise<void> {
 		if (this.#initialized) return;
-		this.#initializing ??= this.#seedFromDisk();
+		this.#initializing ??= this.#seedFromPriorOutput();
 		await this.#initializing;
 		this.#initialized = true;
 	}
@@ -88,7 +94,12 @@ export class AgentOutputManager {
 		return this.#getArtifactsDir();
 	}
 
-	async #seedFromDisk(): Promise<void> {
+	/**
+	 * Result markdowns are local files. Child transcripts (`<id>.jsonl`) are
+	 * written by the task executor through the owning session's storage, which
+	 * keeps them as rows, not files, under `session.storage: sql`.
+	 */
+	async #seedFromPriorOutput(): Promise<void> {
 		const dir = this.#scanDir();
 		if (!dir) return;
 
@@ -96,8 +107,11 @@ export class AgentOutputManager {
 		try {
 			files = await fs.readdir(dir);
 		} catch {
-			return; // Directory doesn't exist yet
+			files = []; // Directory doesn't exist yet
 		}
+		const storage = this.#storage ?? defaultSessionStorage();
+		await storage.refresh?.();
+		for (const transcript of storage.listFilesSync(dir, "*.jsonl")) files.push(path.basename(transcript));
 
 		const prefix = this.#parentPrefix ? `${this.#parentPrefix}.` : "";
 		for (const file of files) {

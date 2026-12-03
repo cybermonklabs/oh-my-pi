@@ -180,6 +180,40 @@ function countRawLines(text: string): number {
 	return text.length === 0 ? 1 : countSplitLines(text);
 }
 
+/** Texts at least this long (in UTF-16 units) share their split lines; see {@link addressableLines}. */
+const SHARED_LINES_MIN_LENGTH = 1024 * 1024;
+
+/**
+ * The addressable lines of each large in-memory text that a read holds, by the text itself.
+ * Concurrent reads of one large resource (a pull request's whole diff) get the same text; they
+ * share one split of it instead of each holding its own array of every line. The `WeakRef` keeps
+ * no lines alive, and an entry leaves once its lines are collected, so the map keeps no text
+ * alive past the reads that hold its lines.
+ */
+const sharedTextLines = new Map<string, WeakRef<readonly string[]>>();
+const sharedTextLinesCleanup = new FinalizationRegistry<{ text: string; ref: WeakRef<readonly string[]> }>(entry => {
+	if (sharedTextLines.get(entry.text) === entry.ref) sharedTextLines.delete(entry.text);
+});
+
+/**
+ * A text's addressable lines, as `splitAddressableFileLines` gives them. A large text's lines are
+ * split once and shared while a read holds them. That shared array is typed `readonly string[]`:
+ * code that wrote to it would fail the type check instead of changing another read's result.
+ */
+function addressableLines(text: string): readonly string[] {
+	if (text.length < SHARED_LINES_MIN_LENGTH) return splitAddressableFileLines(text);
+	const entry = sharedTextLines.get(text);
+	const held = entry?.deref();
+	if (held) return held;
+	// `set` on a key that is still there keeps the old key string; drop the collected entry first.
+	if (entry) sharedTextLines.delete(text);
+	const lines: readonly string[] = splitAddressableFileLines(text);
+	const ref = new WeakRef(lines);
+	sharedTextLines.set(text, ref);
+	sharedTextLinesCleanup.register(lines, { text, ref });
+	return lines;
+}
+
 /** `lines.slice(start, end).join("\n")` as a substring of the `text` that `lines` was split from. */
 function sliceLineRange(text: string, lines: readonly string[], start: number, end: number): string {
 	let from = 0;
@@ -355,7 +389,7 @@ export async function buildInMemoryTextResult(
 	if (rawDisplay) details.raw = true;
 	// Raw mode addresses verbatim `\n` segments and shows no block context, so it
 	// slices the window straight out of `text`; only addressable reads need every line.
-	const allLines = rawDisplay ? undefined : splitAddressableFileLines(text);
+	const allLines = rawDisplay ? undefined : addressableLines(text);
 	const totalLines = allLines ? allLines.length : countRawLines(text);
 	details.totalLines = totalLines;
 	// User-requested 0-indexed range start. Lines BEFORE this are leading
@@ -591,7 +625,7 @@ export async function buildInMemoryMultiRangeResult(
 	const details = options.details ?? {};
 	if (options.raw) details.raw = true;
 	// Raw mode only emits the requested windows, so it never splits the whole text.
-	const allLines = options.raw === true ? undefined : splitAddressableFileLines(text);
+	const allLines = options.raw === true ? undefined : addressableLines(text);
 	const totalLines = allLines ? allLines.length : countRawLines(text);
 	details.totalLines = totalLines;
 	const shouldAddHashLines = displayMode.hashLines;
