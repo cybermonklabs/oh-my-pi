@@ -690,8 +690,9 @@ export class TurnRecovery {
 	 */
 	#routedFallback: { role: string; served: boolean } | undefined;
 	/**
-	 * Routes the saga's walk held back (`#routeAfterFailure`): every run of the saga passes over them
-	 * (`routeRequest`). Cleared when the saga ends, with the refusal walk.
+	 * Routes the saga's walk held back (`#routeAfterFailure`): each route it walked away from, and each it held
+	 * for a signer retry or a refusal credit. Every run of the saga passes over them (`routeRequest`). Cleared
+	 * when the saga ends, with the refusal walk.
 	 */
 	readonly #heldRoutes = new Set<string>();
 	/** Why the session last left a route: the failure the record site recorded, for the move's notice and event. */
@@ -3159,6 +3160,9 @@ export class TurnRecovery {
 		if (options.failure) this.#host.modelRouter().recordFailure(serving, options.failure);
 		if (outcome === "end") return outcome;
 		this.#lastFailureReason = `Request failed: ${failed.errorMessage ?? "provider returned an error without details"}`;
+		// The saga does not go back to the route it walked away from, even once that route's cooldown ends: a turn
+		// whose models keep failing ends. A later turn's first run returns to it.
+		this.#heldRoutes.add(failedRoute);
 		for (const candidate of candidates) {
 			if (held(candidate.model)) this.#heldRoutes.add(formatModelStringWithRouting(candidate.model));
 		}
