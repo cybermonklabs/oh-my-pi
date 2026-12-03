@@ -675,10 +675,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				commit: () => this.#commitRecall(generation, persisted.text, false),
 			};
 		}
-		// The turn goes out without recall, so it is consumed as after a failed recall (#21424).
-		if (this.#skipRecallAfterFailure()) {
-			return { context: undefined, commit: () => this.#commitRecall(generation, "", false) };
-		}
+		if (this.#skipRecallAfterFailure()) return undefined;
 
 		const history = extractMessages(this.session.sessionManager.getEntries());
 		const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];
