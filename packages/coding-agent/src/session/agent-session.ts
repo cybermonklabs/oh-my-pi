@@ -211,7 +211,6 @@ import {
 	parseSkillInvocation,
 	renderSkillPromptMessage,
 	resolveSkillInvocation,
-	splitSkillDraft,
 	type Skill,
 	type SkillPromptInput,
 	type SkillRediscoveryHost,
@@ -10168,9 +10167,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: {
 					role: "user" as const,
 					content: userContent,
-					...(input.richText && { richText: input.richText }),
 					attribution: promptAttribution,
 					timestamp: submittedAt,
+					...(options?.tag !== undefined && { tag: options.tag }),
 				};
 
 		if (this.activeVoiceCall) markDuringLiveCall(message);
@@ -11459,9 +11458,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 *  it later. Defaults to `text` (the common case: no transformation ran,
 			 *  so raw and queued content are identical). */
 			rawText?: string;
-			/** Original structured prompt for raw queue admission, or a previously prepared input. */
-			richText?: readonly RichTextPart[];
-			preparedInput?: { richText?: readonly RichTextPart[]; display: string; model: string; imageRefs?: number[] };
+			/** Caller correlation id recorded as `tag` on the queued user message. */
+			tag?: string;
 			/** Set only when image normalization already ran for this prompt; its presence suppresses it here. */
 			preprocessed?: { images?: ImageContent[] };
 			/** Called synchronously once the message is pushed onto its queue. See {@link PromptOptions.onPromptAdmitted}. */
@@ -11561,9 +11559,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const userMessage: AgentMessage = {
 				role: "user",
 				content,
-				...(richText && { richText }),
 				attribution,
 				timestamp: timestamp ?? Date.now(),
+				...(options?.tag !== undefined && { tag: options.tag }),
 			};
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
 			this.#queuedMessageRawText.set(userMessage, rawText);
@@ -11587,7 +11585,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution,
 			timestamp ?? Date.now(),
 			rawText,
-			richText,
+			options?.tag,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -11611,17 +11609,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		attribution: MessageAttribution,
 		timestamp: number,
 		rawText: string,
-		richText?: readonly RichTextPart[],
+		tag?: string,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
-		const userMessage: AgentMessage = {
-			role: "user",
-			content,
-			...(richText && { richText }),
-			...(mode === "steer" && { steering: true }),
-			attribution,
-			timestamp,
-		};
+		const tagField = tag !== undefined ? { tag } : undefined;
+		const userMessage: AgentMessage =
+			mode === "followUp"
+				? { role: "user", content, attribution, timestamp, ...tagField }
+				: { role: "user", content, steering: true, attribution, timestamp, ...tagField };
 		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
 		this.#queuedMessageRawText.set(userMessage, rawText);
 		const group = [...companions, userMessage];
@@ -11702,18 +11697,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "richText" | "synthetic"> | undefined,
+		options: Pick<PromptOptions, "images" | "synthetic" | "tag"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
 		const unsent = followUps?.handBack() ?? [];
 		if (options?.synthetic) return;
 		this.#promptDropped?.({
-			text: this.#providerBoundary.obfuscateText(text) ?? text,
-			...(options?.richText && { richText: options.richText }),
-			...(options?.images?.length && { images: options.images }),
-			...(reason !== undefined && { reason }),
-			...(unsent.length > 0 && { followUps: unsent }),
+			text,
+			images: options?.images,
+			reason,
+			followUps: unsent.length > 0 ? unsent : undefined,
+			...(options?.tag !== undefined && { tag: options.tag }),
 		});
 	}
 
