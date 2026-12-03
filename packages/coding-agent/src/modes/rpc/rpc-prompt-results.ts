@@ -168,7 +168,7 @@ export class RpcPromptResults {
 						retryable: event.stop.retryable,
 						code: event.stop.code,
 						route: event.stop.route,
-						retryAtMs: event.stop.retryAtMs,
+						...(event.stop.retryAtMs !== undefined ? { retryAtMs: event.stop.retryAtMs } : {}),
 					},
 				}
 			: (this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages));

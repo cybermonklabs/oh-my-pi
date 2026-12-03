@@ -2562,8 +2562,10 @@ export class TurnRecovery {
 					resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
 					registry.find(entry.provider, entry.id);
 				if (!model || !registry.hasConfiguredAuth(model)) continue;
-				const thinkingLevel = entry.thinkingLevel === AUTO_THINKING ? undefined : entry.thinkingLevel;
-				if (add({ model, spelling: entry.raw, thinkingLevel })) walked.push({ selector: entry.raw, model });
+				const autoThinking = entry.thinkingLevel === AUTO_THINKING;
+				const thinkingLevel = autoThinking ? undefined : entry.thinkingLevel;
+				if (add({ model, spelling: entry.raw, thinkingLevel, autoThinking }))
+					walked.push({ selector: entry.raw, model });
 			}
 		}
 		return candidates;
@@ -2662,11 +2664,18 @@ export class TurnRecovery {
 	/**
 	 * Follows a route the run's hook installed in place of the one before (`from`): while the session
 	 * serves on a route other than its requested model, its turns are fallback-routed; the move is noted
-	 * for `retry.fallbackNotice` and announced as `retry_fallback_applied`. A run back on the requested
-	 * model ends the fallback. A refusal credit the walk queued for `to` stays only while the run sends
-	 * the request surface (system prompt, tools) it was refused with (`surfaceKept`).
+	 * for `retry.fallbackNotice` and announced as `retry_fallback_applied`, with the failure the record site
+	 * recorded as its reason, else why the router passed over the routes before `to` (`passedOver`). A run
+	 * back on the requested model ends the fallback. A refusal credit the walk queued for `to` stays only
+	 * while the run sends the request surface (system prompt, tools) it was refused with (`surfaceKept`).
 	 */
-	async onRouteInstalled(from: Model, to: Model, requested: Model | undefined, surfaceKept: boolean): Promise<void> {
+	async onRouteInstalled(
+		from: Model,
+		to: Model,
+		requested: Model | undefined,
+		surfaceKept: boolean,
+		passedOver?: string,
+	): Promise<void> {
 		this.#usageLimitFailedCredentialIds.clear();
 		const credit = this.#activeFallbackCreditRedemption;
 		if (credit && (!surfaceKept || credit.targetSelector !== `${to.provider}/${to.id}`)) {
@@ -2681,7 +2690,8 @@ export class TurnRecovery {
 			return;
 		}
 		this.#markFallbackRouted();
-		const reason = this.#lastFailureReason;
+		const reason = this.#lastFailureReason ?? passedOver;
+		this.#lastFailureReason = undefined;
 		this.#routedFallback = { role: this.resolveRetryFallbackRole(fromSelector, from) ?? "fallback", served: false };
 		this.#noteServingChange(fromSelector, from, reason);
 		await this.#host.emitSessionEvent({
@@ -2691,6 +2701,17 @@ export class TurnRecovery {
 			role: this.#routedFallback.role,
 			reason,
 		});
+	}
+
+	/**
+	 * The requested model changed (a person's, an extension's or prewalk's choice): the session no longer
+	 * serves on a fallback of the model before, and a move no turn was served on owes no notice.
+	 */
+	onRequestedModelChanged(): void {
+		this.#fallbackRoutedFor = undefined;
+		this.#routedFallback = undefined;
+		this.#servingChange = undefined;
+		this.#lastFailureReason = undefined;
 	}
 
 	/** Ends a retry saga whose continued run the route hook stopped before any request (`model_cooldown`). */

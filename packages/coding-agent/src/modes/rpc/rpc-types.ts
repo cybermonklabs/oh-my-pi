@@ -257,9 +257,11 @@ export interface RpcPromptError {
 	 * refusal; resubmitting the same content is refused again.
 	 * `model_cooldown` (retryable): every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent
 	 * nothing; resubmit after `retryAtMs` (`route` names the cooldown that ends soonest).
+	 * `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent
+	 * nothing.
 	 */
-	code?: "cost_cap" | "session_busy" | "cyber_policy" | "model_cooldown";
-	/** For `model_cooldown`: the route whose cooldown ends soonest (`provider/id` with its `@upstream`). */
+	code?: "cost_cap" | "session_busy" | "cyber_policy" | "model_cooldown" | "context_overflow";
+	/** For `model_cooldown`: the route whose cooldown ends soonest; for `context_overflow`: the route chosen. */
 	route?: string;
 	/** For `model_cooldown`: when that cooldown ends (epoch ms). */
 	retryAtMs?: number;
