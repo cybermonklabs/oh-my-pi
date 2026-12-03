@@ -6852,9 +6852,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#recovery.recordUsageLimitOutcome(msg);
 			// A cyber-policy refusal cools every OpenAI route for the session tree, before any recovery
 			// below can pick one; the turn then goes on in a new run, whose route hook serves it on the
-			// next model of the requested model's chain that is not cooling.
+			// next model of the requested model's chain that is not cooling. Only a failed reply is asked:
+			// another ending (an Esc's abort) settles at once, before the prompt that awaits it unwinds.
 			this.#recovery.recordCyberPolicyRefusal(msg);
-			if (await this.#recovery.continueOnNextRoute(msg)) {
+			if (msg.stopReason === "error" && (await this.#recovery.continueOnNextRoute(msg))) {
 				maintenanceRoute("cyber-policy-next-route");
 				await settleContinuing({ willContinue: true });
 				return;

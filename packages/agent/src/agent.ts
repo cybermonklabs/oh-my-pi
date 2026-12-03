@@ -2484,10 +2484,9 @@ export class Agent {
 			chooseRoute: routeHook
 				? async signal => {
 						const route = await this.#chooseRunRoute(routeHook, signal ?? loopSignal);
-						// The run started with its first route's request options. A hook that installed another route, or
-						// set another effort on the same one (an advisor that follows its primary's level), leaves a state
-						// the run must send with: every option that follows the model is read again ({@link #modelRunOptions}).
-						if (("history" in route && route.history) || this.#state.thinkingLevel !== config.reasoning) {
+						if ("history" in route && route.history) {
+							// The run started with the old route's request options: every option that follows the
+							// model is read again, from the state the host's switch left ({@link #modelRunOptions}).
 							Object.assign(
 								config,
 								this.#modelRunOptions(this.#state.model ?? config.model, this.#state.thinkingLevel),
