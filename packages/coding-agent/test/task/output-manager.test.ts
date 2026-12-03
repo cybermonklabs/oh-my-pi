@@ -83,15 +83,43 @@ describe("AgentOutputManager", () => {
 		expect(await mgr.allocate("@omp:other")).toBe("@omp:other");
 	});
 
-	it("reserves the session's local:// root name in any case", async () => {
-		// The id would write `<id>.jsonl` beside the local:// root `local/` and claim that folder as its own;
-		// any case, because a case-insensitive volume folds it.
-		for (const name of ["local", "Local", "LOCAL"]) {
-			expect(await new AgentOutputManager(() => null).allocate(name)).toBe(`${name}-2`);
-		}
-		// Unrelated names sharing the prefix are unaffected.
+	it("reserves each fixed entry name of the session folder, in any letter case", async () => {
+		// Each name is an entry the session folder keeps; an id writes `<id>.jsonl` and takes `<id>/` as its
+		// own folder. Any letter case, because a case-insensitive volume folds it.
+		const names = [
+			"local",
+			"Local",
+			"LOCAL",
+			"btw-history",
+			"annotation-drafts",
+			"blobs",
+			"changes",
+			"Changes",
+			"mcp",
+			"url-search",
+		];
+		const ids = await Promise.all(names.map(name => new AgentOutputManager(() => null).allocate(name)));
+		expect(ids).toEqual(names.map(name => `${name}-2`));
+		// Names that only share a prefix keep their names.
 		const mgr = new AgentOutputManager(() => null);
 		expect(await mgr.allocate("localhost")).toBe("localhost");
 		expect(await mgr.allocate("local-notes")).toBe("local-notes");
+		expect(await mgr.allocate("mcp-server")).toBe("mcp-server");
+		expect(await mgr.allocate("changes-log")).toBe("changes-log");
+	});
+
+	it("keeps ids unique without regard to letter case, in the case each was asked for", async () => {
+		// Two ids that differ only in letter case name one transcript on a case-insensitive volume.
+		const mgr = new AgentOutputManager(() => null);
+		expect([await mgr.allocate("Anna"), await mgr.allocate("anna"), await mgr.allocate("ANNA")]).toEqual([
+			"Anna",
+			"anna-2",
+			"ANNA-3",
+		]);
+		await mgr.reserve(["Gone"]);
+		expect(await mgr.allocate("gone")).toBe("gone-2");
+		await withFiles(["Bob.jsonl"], async dir => {
+			expect(await new AgentOutputManager(() => dir).allocate("bob")).toBe("bob-2");
+		});
 	});
 });
