@@ -31,6 +31,7 @@ import {
 	type AgentPreModelCallStop,
 	type AgentRouteChoice,
 	type AgentRouteRequest,
+	type AgentRouteStop,
 	type AgentState,
 	type AgentTool,
 	type AgentToolCall,
@@ -49,7 +50,7 @@ import {
 	resolveTelemetry,
 	type StreamFn,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
-	type ThinkingLevel,
+	ThinkingLevel,
 	type ToolChoiceDirective,
 	type ToolExecution,
 } from "@oh-my-pi/pi-agent-core";
@@ -258,6 +259,7 @@ import {
 	type ConfiguredThinkingLevel,
 	clampThinkingLevelToCeiling,
 	parseConfiguredThinkingLevel,
+	resolveProvisionalAutoLevel,
 	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
 	toReasoningEffort,
@@ -424,7 +426,14 @@ import { promptCacheEntryLapsed } from "./prompt-cache-entry";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice";
 import { CyberPolicyClosure, type CyberPolicyClosureApi, installCyberPolicyGuard } from "./cyber-policy-closure";
-import { describeCooldown, ModelRouter } from "./model-router";
+import { installModelCooldownGuard } from "./model-cooldown-guard";
+import {
+	ModelCooldownError,
+	ModelRouter,
+	type RecordedCooldown,
+	type RouteCandidate,
+	type RouteRequest,
+} from "./model-router";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { type DateCwdReminderInjector, isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
@@ -510,7 +519,7 @@ import {
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
-import type { ServingModel } from "./retry-fallback-chains";
+import { areCandidatesOf, readModelCandidatesEntry, type ServingModel } from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
 	type AdvisorStats,
@@ -605,6 +614,7 @@ import { YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";
 export * from "./agent-session-types";
+export { ModelCooldownError } from "./model-router";
 export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from "./session-advisors";
 
 const SESSION_STOP_CONTINUATION_CAP = 8;
@@ -722,6 +732,18 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 const RECORDS_LEFT_WITH_SESSION = "The session the record was sent to was replaced before it reached the transcript";
 /** Why a background delivery's receipt is discarded when its session is disposed before the record is written. */
 const RECORDS_LEFT_WITH_DISPOSED_SESSION = "Session disposed before the records reached it";
+
+/** A cooldown the session's router recorded, kept in its transcript so a resume in a new process keeps it. */
+const MODEL_COOLDOWN_ENTRY_TYPE = "model-cooldown";
+interface ModelCooldownEntryData {
+	/** The cooling route (`provider/id` with its `@upstream`); absent for the cyber_policy hold. */
+	route?: string;
+	untilMs: number;
+	cause?: string;
+	/** The session tree's hold on every OpenAI route after OpenAI's refusal, until `untilMs` (the closure names its cause). */
+	openAiHold?: true;
+}
+
 /**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
  * uses it too): covers the 250ms startup window, config load, and servers that connect soon
@@ -1358,13 +1380,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#costCapRefusal: CostCapRefusal | undefined;
 	/** The session tree's cyber-policy closure (`cyber-policy-closure.ts`). */
 	readonly #cyberPolicyClosure: CyberPolicyClosureApi;
+	/** Set when this session made the closure (no root gave it one): it records and restores the hold's end. */
+	readonly #ownedCyberPolicyClosure: CyberPolicyClosure | undefined;
+	/** The end of the closure's hold this session last wrote to its transcript. */
+	#recordedCyberPolicyEnd: number | undefined;
 	/** The session's model router: the agent's route hook asks it once per run (`model-router.ts`). */
 	readonly #router: ModelRouter;
 	/**
-	 * The model the session asked for: a person's, an extension's, startup's or a resume's choice. The route serving a
-	 * run is the agent's model, which only the route hook writes ({@link #chooseRoute}).
+	 * The model the session asked for: a person's, an extension's, prewalk's, a plan handoff's, startup's or a
+	 * resume's choice. The route serving a run is the agent's model, which only the router's answer writes: the
+	 * run's hook ({@link #chooseRoute}) and the re-route after the requested model changes ({@link #serveRequestedModel}).
 	 */
 	#requestedModel: Model | undefined;
+	/** The stop the last run of this session's agent ended with when its route hook let no request go out. */
+	#lastRouteStop: AgentRouteStop | undefined;
+	/** Counts those stops, so a caller that started a run tells its own stop from an older one. */
+	#routeStopCount = 0;
+	/**
+	 * Whether the last run ended on a route stop. Queued steers, follow-ups and IRC records then wait for
+	 * a later run (the next prompt) instead of restarting at once a run the same stop would end.
+	 */
+	#routeStopped = false;
+	/** The edit mode the agent's model had when the run's hook chose another route; its switch then compares with it. */
+	#routeFromEditMode: EditModeSetting | undefined;
+	/** Why the run's hook passed over the routes before the one it chose: the route change's reason. */
+	#routePassReason: string | undefined;
+	/** Set when prewalk ends a run at a turn boundary so the hand-off target serves from the next run's hook. */
+	#pendingPrewalkRunContinue = false;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
 	getXdevToolEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
@@ -2290,6 +2332,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// non-streaming session, so without this guard it would wake/fold into the still-old context
 			// and race the transition's own reset — same rationale as #drainStrandedQueuedMessages.
 			if (this.#unsubscribeAgent === undefined) return;
+			// The last run ended on a route stop: a wake now would end on it again (see #routeStopped).
+			if (this.#routeStopped) return;
 			// An ACP client that defers agent-initiated turns owns the turn lifecycle: with no client
 			// prompt in flight it can neither show nor cancel a turn started here, and ACP v1 cannot
 			// represent one after its client turn ended. Leave the records queued, as the aside branches
@@ -3000,6 +3044,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#ircContinuationWillFollow(): boolean {
 		if (this.#isDisposed) return false;
 		if (this.#recordsInCustody > 0) return true;
+		// After a route stop #resumeStrandedIrcAsides does not wake, so neither stranded records nor an
+		// admitted aside promises a follow-up run: publish this end terminal instead of leaving it open.
+		if (this.#routeStopped) return false;
 		if (!this.#acpDefersAgentInitiatedTurns() && this.#irc.somePending(record => this.#strandedRecordWakes(record))) {
 			return true;
 		}
@@ -3142,8 +3189,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.settings = config.settings;
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
-		this.#cyberPolicyClosure =
-			config.cyberPolicyClosure ?? new CyberPolicyClosure(() => cfgRetryCyberPolicyCooldownMs.get(this.settings));
+		if (config.cyberPolicyClosure) {
+			this.#cyberPolicyClosure = config.cyberPolicyClosure;
+		} else {
+			this.#ownedCyberPolicyClosure = new CyberPolicyClosure(() => cfgRetryCyberPolicyCooldownMs.get(this.settings));
+			this.#cyberPolicyClosure = this.#ownedCyberPolicyClosure;
+		}
 		// The closure is the scope of this tree's model calls: the agent's runs, its advisors' runs and the
 		// session's own work enter it, so another tree's guard in this process never holds them, and theirs
 		// never records this tree's refusals. Set before anything copies it (the advisors, built below).
@@ -3157,6 +3208,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			closure: () => this.#cyberPolicyClosure,
 			sessionId: () => this.sessionId,
+			onRecord: cooldown => this.#recordCooldownEntry(cooldown),
 		});
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
 		this.#disableModelFallback = config.disableModelFallback === true;
@@ -3212,7 +3264,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
-			model: () => this.model,
+			model: () => this.#requestedModel ?? this.model,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			restoreThinkingLevel: level => this.#models.restoreThinkingLevel(level),
 			resolveDefaultPrewalk: () => this.#resolveDefaultPrewalk(),
@@ -3246,6 +3298,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setPlanProposalHandler: handler => this.setPlanProposalHandler(handler),
 			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
 			localProtocolOptions: () => this.#localProtocolOptions(),
+			continueInNewRun: () => {
+				this.#pendingPrewalkRunContinue = true;
+				this.agent.endRunAfterTurn();
+			},
 		};
 		this.#prewalk = new PrewalkCoordinator(prewalkHost, {
 			prewalk: config.prewalk,
@@ -3285,7 +3341,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			sessionManager: this.sessionManager,
 			providerSessionState: this.#providerSessionState,
-			model: () => this.model,
+			// A person's model and effort controls act on the requested model: a route's effort is fitted per run.
+			model: () => this.#requestedModel ?? this.model,
 			sessionId: () => this.sessionId,
 			promptGeneration: () => this.#promptGeneration,
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
@@ -3296,7 +3353,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Only a completed explicit selection, including same-model reselection, takes ownership.
 				if (selection === "explicit") this.#prewalk.releaseHandoff();
 			},
-			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
+			applyThinkingLevel: level => this.#applyThinkingLevel(level),
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
@@ -3313,6 +3370,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;
+		// `ctx.models.recordFailure` records a failure the extension classified with this session's router; it makes
+		// no switch, the next run's route hook chooses. `ctx.models.cooldownUntil` reads the same cooldowns, and
+		// `ctx.models.current()` the route serving the session.
+		this.#extensionRunner?.setModelCooldowns?.({
+			recordFailure: (model, failure) =>
+				this.#router.recordFailure(model, {
+					cause: "extension",
+					untilMs: failure.untilMs,
+					errorMessage: failure.reason,
+				}),
+			cooldownUntil: model => this.#router.cooldownUntil(model),
+			current: () => this.agent.state.model,
+		});
 		this.#cacheWarmer = config.cacheWarmer;
 		this.#dateCwdReminder = config.dateCwdReminder;
 		if (config.cacheWarmer) {
@@ -3341,10 +3411,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextUsage: () => this.getContextUsage(),
 			textOutputCommitted: () => this.#textOutputCommitted,
 			thinkingLevel: () => this.thinkingLevel,
+			servingThinkingLevel: () =>
+				this.agent.state.disableReasoning ? ThinkingLevel.Off : this.agent.state.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
 			modelFallbackDisabled: () => this.#disableModelFallback,
+			hasUsageFallbackConfirmer: () => this.#usageFallbackConfirmer !== undefined,
 			cyberPolicyClosure: () => this.#cyberPolicyClosure,
 			requestedModel: () => this.#requestedModel,
 			modelRouter: () => this.#router,
@@ -3375,7 +3448,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			appendSessionMessage: message => this.#appendSessionMessage(message),
 			persistedAssistantEntryId: message => (message as PersistedAssistantMessage)[kPersistedSessionEntryId],
 			sessionMessageAlreadyPersisted: message => this.#sessionMessageAlreadyPersisted(message),
-			setModelWithProviderSessionReset: model => this.#setModelWithProviderSessionReset(model),
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
 			syncAfterModelChange: (previousEditMode, options) =>
 				this.#tools.syncAfterModelChange(previousEditMode, options),
@@ -3388,9 +3460,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
 		this.#recovery = new TurnRecovery(recoveryHost, {
-			initialRetryFallback: config.initialRetryFallback,
 			deferFallbackChainValidation: this.#fallbackChainValidationDeferred,
 			exclusiveRetryFallbackRole: config.exclusiveRetryFallbackRole,
+			modelCandidates: config.modelCandidates,
 			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
 		});
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
@@ -3477,7 +3549,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// for its held requests on resume. The request's own hold runs after the
 		// wait, and again after any pause engaged while it ran, so a caller's
 		// check of what changed under the pause sees the state after it.
+		// Each side request names the route its caller chose (`#chooseSideRoute`) before it built the request; one
+		// that names a cooling route is refused here, before anything is sent.
 		this.#sideStreamFn = (model, context, options) => {
+			const cooling = this.#router.cooldown(model);
+			if (cooling) {
+				throw new ModelCooldownError({
+					code: "model_cooldown",
+					reason: `${cooling.route} cools until ${new Date(cooling.untilMs).toISOString()}${cooling.cause ? ` (${cooling.cause})` : ""}, so no side request goes to it.`,
+					retryable: true,
+					route: cooling.route,
+					retryAtMs: cooling.untilMs,
+				});
+			}
 			const disposed = this.#disposeAbortController.signal;
 			const lifetime = options?.signal ? AbortSignal.any([options.signal, disposed]) : disposed;
 			return sideStreamFn(model, context, {
@@ -3996,10 +4080,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recovery.retryFallbackChainKeys(selector, model, options),
 			findRetryFallbackCandidates: (role, selector, model) =>
 				this.#recovery.findRetryFallbackCandidates(role, selector, model),
-			isRetryFallbackEntrySuppressed: (selector, model) =>
-				this.#recovery.isRetryFallbackEntrySuppressed(selector, model),
-			noteRetryFallbackCooldown: (selector, retryAfterMs, errorMessage) =>
-				this.#recovery.noteRetryFallbackCooldown(selector, retryAfterMs, errorMessage),
+			modelRouter: () => this.#router,
 			recordCyberPolicyRefusal: failure => this.#recovery.recordCyberPolicyRefusal(failure),
 			cyberPolicyClosure: () => this.#cyberPolicyClosure,
 			createCodexCompactionContext: createMaintenanceCodexCompactionContext,
@@ -4035,6 +4116,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
+			chooseSideRoute: (models, signal, tried) => this.#chooseSideRoute(models, signal, tried),
+			// Every model a run of this session may be served by: the chain-wide compaction reads it.
+			routeReaders: () => {
+				const requested = this.#requestedModel ?? this.model;
+				return requested ? this.#recovery.routeCandidates(requested).map(candidate => candidate.model) : [];
+			},
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			model: () => this.model,
@@ -4114,6 +4201,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const prefixLength = (await this.convertMessagesToLlm(history, signal, model)).length;
 				const live = await this.agent.buildSideRequestContext(
 					await this.convertMessagesToLlm([...history, ...retained], signal, model),
+					{ model },
 				);
 				// Date/cwd reminder controls are the only messages the transforms
 				// insert: count past them, and leave out any at the cut, so the kept
@@ -4230,18 +4318,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// which serves the run on a route that is not cooling, so another family can take the turn.
 		// The agent's scope is the closure (set above, before the advisors were built).
 		this.addDisposer(installCyberPolicyGuard(this.#cyberPolicyClosure));
+		// The same checkpoint refuses a route the router cools (`model-cooldown-guard.ts`), for every caller: the
+		// session's runs, its side requests, its advisors and the role models' direct calls.
+		this.addDisposer(installModelCooldownGuard(this.#modelRegistry, this.#cyberPolicyClosure));
 		this.agent.setRouteHook(
 			request => this.#chooseRoute(request),
 			change => this.#installRoute(change),
 		);
 		this.addDisposer(() => this.agent.setRouteHook(undefined));
-		this.addDisposer(
-			this.#cyberPolicyClosure.onChange(() => {
-				if (this.#cyberPolicyClosure.active) return;
-				// The end comes on a timer: an advisor's held batch resumes as this tree's own work, in its scope.
-				runInModelCallScope(this.#cyberPolicyClosure, () => this.#advisors.resumeAfterClosedRoute());
-			}),
-		);
+		this.addDisposer(this.#cyberPolicyClosure.onChange(() => this.#recordCyberPolicyHoldEntry()));
+		this.#restoreRecordedCooldowns();
 
 		const handoffHost: SessionHandoffHost = {
 			agent: this.agent,
@@ -4249,6 +4335,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			sideStreamFn: this.#sideStreamFn,
+			chooseSideRoute: signal => this.#chooseConversationSideRoute(signal),
 			obfuscator: () => this.#obfuscator,
 			model: () => this.model,
 			thinkingLevel: () => this.thinkingLevel,
@@ -4906,59 +4993,316 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The agent's route hook (`Agent.setRouteHook`): the route that serves the run about to start, from
-	 * the requested model's chain and the routes' cooldowns (`ModelRouter.choose`). Answering the agent's
-	 * own model object keeps the route; the run installs any other ({@link #installRoute}). A route
-	 * other than the requested model runs at the effort its chain entry names, else at the requested
-	 * effort fitted to it; a return to the requested model runs at the requested effort again.
+	 * The route hook of an agent that replays this session's turn on the route that turn ran on (the auto-learn
+	 * capture, `createAutoLearnCaptureRunner`): the router's answer over that one route, its only candidate, since the
+	 * replay's prompt, tools and cache key are built for it. The replay waits for the route's cooldown within
+	 * `retry.maxDelayMs` and ends with the router's stop past it (no request goes out); it never moves to another route.
 	 */
-	async #chooseRoute({ model: serving, signal }: AgentRouteRequest): Promise<AgentRouteChoice> {
-		const answer = await this.#router.choose({
-			candidates: this.#recovery.routeCandidates(this.#requestedModel ?? serving),
-			signal,
-			ceiling: this.#models.thinkingLevelCeiling,
-		});
+	async chooseReplayRoute({ model, signal }: AgentRouteRequest): Promise<AgentRouteChoice> {
+		// The replay's own key resolution reads the key, as the replayed turn's did.
+		const answer = await this.#router.choose({ candidates: [{ model, requested: true }], signal, key: false });
 		switch (answer.kind) {
-			case "model": {
-				const { model, thinkingLevel } = answer.candidate;
-				if (formatModelStringWithRouting(model) === formatModelStringWithRouting(serving))
-					return { model: serving };
-				const level = clampThinkingLevelToCeiling(
-					model,
-					thinkingLevel ?? this.#models.thinkingLevel,
-					this.#models.thinkingLevelCeiling,
-				);
-				return { model, thinkingLevel: toReasoningEffort(resolveThinkingLevelForModel(model, level)) };
-			}
 			case "wait":
 				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
-			case "blocked": {
-				const reason = describeCooldown(answer.cooling, this.#router.waitBoundMs());
-				this.emitNotice("error", reason, "model-router");
-				return { blocked: true, reason };
+			case "blocked":
+				return { blocked: this.#router.stopFor(answer.cooling) };
+			default:
+				return { model };
+		}
+	}
+
+	/** The stop the session's last blocked run ended with: its route hook let no request go out. */
+	get lastRouteStop(): AgentRouteStop | undefined {
+		return this.#lastRouteStop;
+	}
+
+	/**
+	 * The route a side request goes to, chosen before the request is built for it: one choice of the router over
+	 * the candidates of every model of `models` in order (each model, then its chain, with the request a run's hook
+	 * makes: {@link #sideRouteRequest}), passing over the routes of `tried`. It waits for the soonest cooldown only
+	 * while every one of them cools, within `retry.maxDelayMs` under `signal`; past it, it throws
+	 * {@link ModelCooldownError} with the stop that names the soonest. With no route that can serve and none
+	 * cooling, the first model of `models` not yet tried (its own key resolution then fails); undefined once each
+	 * was tried.
+	 */
+	async #chooseSideRoute(
+		models: readonly Model[],
+		signal?: AbortSignal,
+		tried: ReadonlySet<string> = new Set(),
+	): Promise<Model | undefined> {
+		for (;;) {
+			const answer = await this.#router.choose({ ...this.#sideRouteRequest(models, tried), signal });
+			switch (answer.kind) {
+				case "model":
+					return answer.candidate.model;
+				case "none":
+					return models.find(model => !tried.has(formatModelStringWithRouting(model)));
+				case "blocked":
+					throw new ModelCooldownError(this.#router.stopFor(answer.cooling));
+				case "aborted":
+					throw signal?.reason instanceof Error ? signal.reason : new Error("Side request aborted");
+				case "wait":
+					await scheduler.wait(Math.max(0, answer.cooling.untilMs - Date.now()), { signal });
 			}
-			case "none":
-			case "aborted":
-				// No candidate can serve and none is cooling (the request then fails on the model the agent holds,
-				// with that model's own error), or the run was aborted (it ends at its first boundary).
-				return { model: serving };
 		}
 	}
 
 	/**
-	 * Follows a route the run's hook installed (`AgentRouteChange`; the agent already holds `to` and its
-	 * effort): the provider state, the prompt cache key and the system prompt follow the switch, the
-	 * agent's messages become the history `to` reads (rebuilt when the two models stand on different
-	 * compaction boundaries), and that history is compacted to fit `to` when it does not, before the
-	 * run's first request. The requested model stays as it was.
+	 * What the router is asked for a side request meant for `models`: the candidates of each model's run request
+	 * (`TurnRecovery.routeRequest`) after those of the models before it, a route once, each candidate judged by
+	 * the request of the model that listed it; a route of `tried` is passed over.
 	 */
-	async #installRoute({ from, to }: { from: Model; to: Model }): Promise<void> {
+	#sideRouteRequest(
+		models: readonly Model[],
+		tried: ReadonlySet<string>,
+	): Omit<RouteRequest<RouteCandidate>, "signal"> {
+		const requests = models.map(model => this.#recovery.routeRequest(model));
+		const listedBy = new Map<RouteCandidate, (typeof requests)[number]>();
+		const routes = new Set<string>();
+		for (const request of requests) {
+			for (const candidate of request.candidates) {
+				const route = formatModelStringWithRouting(candidate.model);
+				if (routes.has(route)) continue;
+				routes.add(route);
+				listedBy.set(candidate, request);
+			}
+		}
+		return {
+			candidates: [...listedBy.keys()],
+			ceiling: this.#models.thinkingLevelCeiling,
+			excludes: candidate =>
+				tried.has(formatModelStringWithRouting(candidate.model)) ||
+				listedBy.get(candidate)?.excludes?.(candidate) === true,
+			admits: requests.some(request => request.admits)
+				? (candidate, signal) => listedBy.get(candidate)?.admits?.(candidate, signal) ?? true
+				: undefined,
+		};
+	}
+
+	/**
+	 * The route of a side request of the session's own conversation (a handoff, a branch summary, a side turn):
+	 * chosen from the requested model, as the next run's hook chooses, not from the route that served the last
+	 * run, so a requested model whose cooldown ended serves it again.
+	 */
+	async #chooseConversationSideRoute(signal?: AbortSignal): Promise<Model> {
+		const requested = this.#requestedModel ?? this.model;
+		if (!requested) throw new Error("No active model on session");
+		return (await this.#chooseSideRoute([requested], signal)) ?? requested;
+	}
+
+	/**
+	 * The agent's route hook (`Agent.setRouteHook`): the route that serves the run about to start, from
+	 * the requested model's chain and the routes' cooldowns (`ModelRouter.choose`), with the turn's own
+	 * tests of a candidate (`TurnRecovery.routeRequest`). Answering the agent's own model object keeps
+	 * the route; the run installs any other ({@link #installRoute}). Each route runs at the effort
+	 * {@link #candidateLevel} gives it: a route other than the requested model at the effort its chain entry
+	 * names, else at the requested effort fitted to it; the requested model at the requested effort. When every
+	 * route that could serve is cooling past the wait bound, the run ends with the router's stop (`model_cooldown`,
+	 * retryable, naming the route and its deadline) and sends nothing: no request goes to a cooling route. When no
+	 * route can serve and none is cooling (no key), the requested model serves: its own key resolution fails the
+	 * request, and the retry rule decides. A requested model written while the router answered (a person's choice
+	 * during a key read) is chosen for again before anything is installed, so no choice made for an earlier
+	 * requested model serves the run.
+	 */
+	async #chooseRoute({ model: serving, signal }: AgentRouteRequest): Promise<AgentRouteChoice> {
+		for (;;) {
+			const requested = this.#requestedModel ?? serving;
+			const answer = await this.#router.choose({ ...this.#recovery.routeRequest(requested), signal });
+			if (answer.kind !== "aborted" && (this.#requestedModel ?? serving) !== requested) continue;
+			switch (answer.kind) {
+				case "model":
+					this.#routePassReason = answer.passedOver;
+					return this.#routeChoice(answer.candidate, serving);
+				case "wait":
+					return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
+				case "blocked": {
+					const stop = this.#router.stopFor(answer.cooling);
+					this.emitNotice("error", stop.reason, "model-router");
+					return { blocked: stop };
+				}
+				case "none":
+					return this.#routeChoice({ model: requested }, serving);
+				case "aborted":
+					// The run ends at its first boundary, as every aborted run does.
+					return { model: serving };
+			}
+		}
+	}
+
+	/**
+	 * The effort `candidate` runs at under the session's effort `level`: the level its spelling names (an `:auto`
+	 * entry: the level auto thinking starts that model on), else `level`, held to the session's ceiling and fitted
+	 * to the model. The requested model, whose spelling names none, runs at `level`.
+	 */
+	#candidateLevel(candidate: RouteCandidate, level = this.#models.thinkingLevel): ThinkingLevel | undefined {
+		const { model } = candidate;
+		const named = candidate.autoThinking ? resolveProvisionalAutoLevel(model) : candidate.thinkingLevel;
+		return resolveThinkingLevelForModel(
+			model,
+			clampThinkingLevelToCeiling(model, named ?? level, this.#models.thinkingLevelCeiling),
+		);
+	}
+
+	/**
+	 * The hook's answer for `candidate`, at the effort {@link #candidateLevel} gives it: for the same route, the
+	 * agent's own object, with that effort when the agent holds another; else the candidate's model at that effort.
+	 */
+	#routeChoice(candidate: RouteCandidate, serving: Model): AgentRouteChoice {
+		const level = this.#candidateLevel(candidate);
+		const effort = { thinkingLevel: toReasoningEffort(level), disableReasoning: shouldDisableReasoning(level) };
+		if (formatModelStringWithRouting(candidate.model) === formatModelStringWithRouting(serving)) {
+			const { thinkingLevel, disableReasoning } = this.agent.state;
+			const kept = thinkingLevel === effort.thinkingLevel && disableReasoning === effort.disableReasoning;
+			return kept ? { model: serving } : { model: serving, ...effort };
+		}
+		this.#routeFromEditMode = this.#tools.resolveActiveEditMode();
+		return { model: candidate.model, ...effort };
+	}
+
+	/**
+	 * Follows a route the run's hook installed (`AgentRouteChange`; the agent already holds `to` and its
+	 * effort): the provider state, the prompt cache key and the system prompt follow the switch (a return to
+	 * the requested model renders its own prompt again), the agent's messages become the history `to` reads
+	 * (rebuilt when the two models stand on different compaction boundaries), and that history is compacted
+	 * to fit `to` when it does not, before the run's first request. When no compaction can fit it, the run
+	 * ends before any request with `context_overflow`. The requested model stays as it was.
+	 */
+	async #installRoute({ from, to }: { from: Model; to: Model }): Promise<AgentRouteStop | undefined> {
+		const previousEditMode = this.#routeFromEditMode ?? this.#tools.resolveActiveEditMode();
+		this.#routeFromEditMode = undefined;
+		const passedOver = this.#routePassReason;
+		this.#routePassReason = undefined;
+		const toRoute = formatModelStringWithRouting(to);
+		const toRequested =
+			this.#requestedModel !== undefined && toRoute === formatModelStringWithRouting(this.#requestedModel);
+		const previousSystemPrompt = [...this.agent.state.systemPrompt];
+		const previousTools = [...this.agent.state.tools];
 		await this.#followModelSwitch(from, to);
-		await this.#tools.syncAfterModelChange(this.#tools.resolveActiveEditMode());
-		if (!(await this.#maintenance.fitContextToRoute(to))) {
-			logger.warn("The run's route cannot hold the context, compacted or not", {
-				route: formatModelStringWithRouting(to),
-			});
+		await this.#tools.syncAfterModelChange(previousEditMode, { retryFallback: !toRequested });
+		// A refusal credit replays the refused request's frozen `system` and `tools`: it holds only while the switch,
+		// and the listeners of its `retry_fallback_applied`, kept both.
+		const surfaceKept = (): boolean => {
+			const { systemPrompt, tools } = this.agent.state;
+			return (
+				this.#tools.resolveActiveEditMode() === previousEditMode &&
+				Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
+				tools.length === previousTools.length &&
+				tools.every((tool, index) => tool === previousTools[index])
+			);
+		};
+		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel, surfaceKept, passedOver);
+		if (await this.#maintenance.fitContextToRoute(to)) {
+			// The hook's choice read `to`'s usage health (`TurnRecovery.routeRequest`): the run's first call reads it
+			// no second time.
+			if (cfgRetryUsageAwareFallback.get(this.settings)) {
+				this.#usagePreflightReadyForNextModelCall = true;
+				this.#usagePreflightReadyModel = this.model;
+			}
+			return undefined;
+		}
+		const stop: AgentRouteStop = {
+			code: "context_overflow",
+			reason: `The context does not fit ${toRoute}, compacted or not, so the turn ends without a request.`,
+			retryable: false,
+			route: toRoute,
+		};
+		this.emitNotice("error", stop.reason, "model-router");
+		return stop;
+	}
+
+	/**
+	 * Writes the requested model (a person's, an extension's, prewalk's or a plan handoff's choice, or a
+	 * resume's) and, between runs, serves the session on the router's answer for it until the next run's hook
+	 * chooses again. A run in flight keeps its route: the choice is the next run's requested model. It clears no
+	 * cooldown: a cooling requested model is served by the next model of its chain.
+	 */
+	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
+		this.#requestedModel = model;
+		// A chosen model is no fallback: the walk's state and any move it still owed a notice for end here.
+		this.#recovery.onRequestedModelChanged();
+		await this.#serveRequestedModel();
+	}
+
+	/**
+	 * The serving route between runs: the router's answer for the requested model at once
+	 * (`ModelRouter.chooseNow`, no key read), at the effort that route runs at ({@link #candidateLevel}), so the
+	 * session shows the route its next run will most likely take; that run's hook makes the full choice. With no
+	 * open candidate, the requested model. While a run is in flight (`agent.state.isStreaming`: from its route hook
+	 * through its compaction and tool calls until the run ends) it writes nothing: that run keeps the route it chose,
+	 * and the next run's hook chooses for the requested model.
+	 */
+	async #serveRequestedModel(): Promise<void> {
+		const requested = this.#requestedModel;
+		if (!requested || this.agent.state.isStreaming) return;
+		const answer = this.#router.chooseNow(this.#recovery.routeRequest(requested));
+		const candidate: RouteCandidate = answer.kind === "model" ? answer.candidate : { model: requested };
+		const currentModel = this.model;
+		this.agent.setModel(candidate.model);
+		this.#applyRouteLevel(this.#candidateLevel(candidate));
+		await this.#followModelSwitch(currentModel, candidate.model);
+	}
+
+	/** The agent runs at `level`: its effort, and reasoning off for an explicit `off`. */
+	#applyRouteLevel(level: ThinkingLevel | undefined): void {
+		this.agent.setThinkingLevel(toReasoningEffort(level));
+		this.agent.setDisableReasoning(shouldDisableReasoning(level));
+	}
+
+	/**
+	 * Applies the session's effort `level` (its model controls' choice, for the requested model) to the agent at the
+	 * effort the serving route runs at under it ({@link #candidateLevel}): on the requested model's route, `level`;
+	 * on another route of its chain, the effort that route's entry names, else `level` fitted to it. A run in flight on
+	 * another route than the requested model's keeps the effort it was admitted at: the next run's hook applies it.
+	 */
+	#applyThinkingLevel(level: ThinkingLevel | undefined): void {
+		const serving = this.model;
+		const requested = this.#requestedModel;
+		const servingRoute = serving && formatModelStringWithRouting(serving);
+		if (!serving || !requested || servingRoute === formatModelStringWithRouting(requested)) {
+			this.#applyRouteLevel(level);
+			return;
+		}
+		if (this.agent.state.isStreaming) return;
+		const candidate = this.#recovery
+			.routeCandidates(requested)
+			.find(entry => formatModelStringWithRouting(entry.model) === servingRoute);
+		this.#applyRouteLevel(this.#candidateLevel(candidate ?? { model: serving }, level));
+	}
+
+	/** Writes a cooldown the router recorded to the transcript, so a session resumed in a new process keeps it. */
+	#recordCooldownEntry(cooldown: RecordedCooldown): void {
+		const data: ModelCooldownEntryData = { route: cooldown.route, untilMs: cooldown.untilMs, cause: cooldown.cause };
+		this.sessionManager.appendCustomEntry(MODEL_COOLDOWN_ENTRY_TYPE, data);
+	}
+
+	/** Writes the end of the tree's cyber_policy hold to the transcript, once for each hold this session made. */
+	#recordCyberPolicyHoldEntry(): void {
+		const endsAt = this.#ownedCyberPolicyClosure?.endsAt;
+		if (endsAt === undefined || endsAt === this.#recordedCyberPolicyEnd) return;
+		this.#recordedCyberPolicyEnd = endsAt;
+		const data: ModelCooldownEntryData = { untilMs: endsAt, openAiHold: true };
+		this.sessionManager.appendCustomEntry(MODEL_COOLDOWN_ENTRY_TYPE, data);
+	}
+
+	/**
+	 * Reads the cooldowns the session's transcript records (`model-cooldown` entries) and keeps each that
+	 * still runs: a route's in the registry, the cyber_policy hold in the closure this session owns. So a
+	 * session resumed after a restart sends no request to a route whose cooldown still runs, OpenAI's after a
+	 * `cyber_policy` refusal included.
+	 */
+	#restoreRecordedCooldowns(): void {
+		const now = Date.now();
+		for (const entry of this.sessionManager.getEntries()) {
+			if (entry.type !== "custom" || entry.customType !== MODEL_COOLDOWN_ENTRY_TYPE) continue;
+			const data = entry.data as ModelCooldownEntryData | undefined;
+			if (!data || typeof data.untilMs !== "number" || data.untilMs <= now) continue;
+			if (data.openAiHold) {
+				if (!this.#ownedCyberPolicyClosure) continue;
+				this.#recordedCyberPolicyEnd = data.untilMs;
+				this.#ownedCyberPolicyClosure.restore(data.untilMs);
+			} else if (data.route) {
+				this.#modelRegistry.suppressSelector(data.route, data.untilMs, data.cause);
+			}
 		}
 	}
 
@@ -5416,6 +5760,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * event/persistence pipeline during teardown.
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
+		// Taken as the run emits it, before the queued handlers: the call that awaited the run reads it at once.
+		if (event.type === "agent_end") {
+			this.#routeStopped = event.stop !== undefined;
+			if (event.stop) {
+				this.#lastRouteStop = event.stop;
+				this.#routeStopCount++;
+			}
+		}
 		const processing = this.#dispatchAgentEvent(event);
 		this.#inFlightEventHandlers.add(processing);
 		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});
@@ -6425,6 +6777,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The calls a restored turn skips are its first batch's; nothing later can repeat their ids.
 			this.#restoreSkippedCalls = undefined;
 			this.#restoreSkippedResults.clear();
+			const prewalkRunContinue = this.#pendingPrewalkRunContinue;
+			this.#pendingPrewalkRunContinue = false;
+			// A run the route hook ended before any request: its caller reads the stop ({@link #handleAgentEvent}
+			// took it), a retry it continued ends with it, and a fresh persistent session writes its file so
+			// closing before any assistant reply does not lose the prompt the run recorded.
+			if (event.stop) {
+				await this.#recovery.endRetryOnRouteStop(event.stop);
+				await this.settleInFlightMessagePersistence();
+				if (event.messages.length > 0) await this.sessionManager.ensureOnDisk();
+			}
 			const settledMessages = event.messages;
 			const activeMessages = this.agent.state.messages;
 			// TTSR retry work runs concurrently and clears the live flag before
@@ -6530,6 +6892,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (skipPostTurnMaintenance || handoffSpeculation?.timestamp === msg.timestamp) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
 			}
+			if (prewalkRunContinue && !this.#abortInProgress && !this.#isDisposed && eventPromptGeneration === this.#promptGeneration) {
+				maintenanceRoute("prewalk-handoff-next-run");
+				this.#scheduleAgentContinue({ source: "prewalk-handoff", generation: eventPromptGeneration });
+				await settleContinuing({ willContinue: true });
+				return;
+			}
 			if (skipPostTurnMaintenance) {
 				this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp = undefined;
 				maintenanceRoute("skip-post-turn-maintenance");
@@ -6631,9 +6999,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#recovery.recordUsageLimitOutcome(msg);
 			// A cyber-policy refusal cools every OpenAI route for the session tree, before any recovery
 			// below can pick one; the turn then goes on in a new run, whose route hook serves it on the
-			// next model of the requested model's chain that is not cooling.
+			// next model of the requested model's chain that is not cooling. Only a failed reply is asked:
+			// another ending (an Esc's abort) settles at once, before the prompt that awaits it unwinds.
 			this.#recovery.recordCyberPolicyRefusal(msg);
-			if (await this.#recovery.continueAfterCyberPolicyRefusal(msg)) {
+			if (msg.stopReason === "error" && (await this.#recovery.continueOnNextRoute(msg))) {
 				maintenanceRoute("cyber-policy-next-route");
 				await settleContinuing({ willContinue: true });
 				return;
@@ -6945,27 +7314,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onStart?: () => void,
 	): Promise<AgentContinueOutcome> {
 		try {
-			// During an automatic-retry saga the primary model's selector cooldown
-			// can expire while a chain-tail fallback is still mid-backoff. Restoring
-			// the primary then would reset the retry budget and re-enter a model
-			// that just failed — an unbounded loop. Skip the cooldown-expiry revert
-			// for retries; the primary can still be restored on the next user
-			// prompt or after the saga terminates.
+			// No restore here: the continued run's route hook chooses its route, the requested model's
+			// first once its cooldown ended, and fits the context to it before the run's first request.
 			const isAutomaticRetry = request.options.source === "automatic-retry";
-			const reverted = isAutomaticRetry ? false : await this.#recovery.maybeRestoreRetryFallbackPrimary();
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "post-restore-unavailable" };
-			}
-			// A cooldown-expiry revert can drop the active window below the
-			// accumulated context. The user-prompt path re-checks context after
-			// the revert via runPrePromptCompactionIfNeeded; the auto-continue
-			// path must do the same so agent.continue() never sends a
-			// predictably oversized request to the reverted (smaller) model.
-			if (reverted) {
-				await this.#maintenance.runPrePromptCompactionIfNeeded([]);
-				if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
-					return { status: "skipped", reason: "post-restore-unavailable" };
-				}
 			}
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
 				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
@@ -9099,13 +9452,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#modelRegistry.refreshSelectedModelMetadata(model),
 				this.settings,
 			);
+			const refreshedRoute = formatModelStringWithRouting(refreshed);
+			if (
+				this.#requestedModel &&
+				formatModelStringWithRouting(this.#requestedModel) === refreshedRoute &&
+				refreshed.contextWindow !== this.#requestedModel.contextWindow
+			) {
+				this.#requestedModel = refreshed;
+			}
 			const current = this.model;
-			// Skip if the user switched models mid-stream, or the runtime window
-			// matches what the session already holds.
-			if (!current || !modelsAreEqual(current, refreshed) || refreshed.contextWindow === current.contextWindow) {
+			// Skip if the route moved mid-stream, or the runtime window matches what the session already holds.
+			if (
+				!current ||
+				formatModelStringWithRouting(current) !== refreshedRoute ||
+				refreshed.contextWindow === current.contextWindow
+			) {
 				return;
 			}
-			this.agent.setModel(refreshed);
+			this.agent.refitModel(refreshed);
 		} catch (error) {
 			logger.debug("Lazy local model context refresh failed", {
 				provider: model.provider,
@@ -10967,9 +11331,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * directive would add nothing. Otherwise the hidden manual-continue directive
 	 * asks the model to pick its work back up. A conversation with neither a user
 	 * turn nor a compaction/branch summary of earlier ones cannot be continued.
+	 * Resolves when the continuation it started ends (an interrupt-and-send returns once the interrupt landed).
 	 *
 	 * @throws {AgentBusyError} when another turn claims the session between the interrupt and the continuation.
 	 * @throws {Error} when there is no conversation to resume.
+	 * @throws {ModelCooldownError} when every route the continuation may take is cooling past `retry.maxDelayMs`:
+	 *   its `stop` has the code `model_cooldown` (retryable), the route whose cooldown ends soonest and that
+	 *   deadline. The input stays in the session for the next turn.
 	 */
 	async resume(options?: { origin?: InputOrigin }): Promise<void> {
 		if (!this.isStreaming) return this.#resumeIdle();
@@ -10986,7 +11354,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: queued });
 			// Interrupt-and-send: the abort's own drain resumes the run with the queued input.
 			if (queued) return;
-			await this.#resumeIdle(() => void this.#waitForPromptDispatchLive().then(release));
+			await this.#resumeIdle(() => void this.#waitForPromptDispatchLive().then(release), release);
 		} finally {
 			release();
 		}
@@ -10994,10 +11362,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * {@link resume} on an idle session. `onAdmitted` fires once the directive
-	 * prompt claims the session; the bare resume schedules its continuation
-	 * before returning.
+	 * prompt claims the session; `onScheduled` once the bare resume scheduled its
+	 * continuation. Both then wait for the continuation's end and report its route stop.
 	 */
-	async #resumeIdle(onAdmitted?: () => void): Promise<void> {
+	async #resumeIdle(onAdmitted?: () => void, onScheduled?: () => void): Promise<void> {
+		const routeStops = this.#routeStopCount;
 		const prompt = this.#recovery.prepareResume();
 		if (!prompt) {
 			// A handoff or full compaction can leave only the summary: it carries the
@@ -11017,12 +11386,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				expandPromptTemplates: false,
 				onPromptAdmitted: onAdmitted,
 			});
-			return;
+		} else {
+			this.#noteUserTurn();
+			this.#todo.resetCycle();
+			this.#resetPromptMaintenanceState();
+			this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt] });
+			onScheduled?.();
+			await this.#waitForPostPromptRecovery();
 		}
-		this.#noteUserTurn();
-		this.#todo.resetCycle();
-		this.#resetPromptMaintenanceState();
-		this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt] });
+		this.#throwRouteStopSince(routeStops);
+	}
+
+	/**
+	 * Throws the stop a run ended with since the count was `mark` ({@link ModelCooldownError}): no route could
+	 * serve the turn the caller started, which never reached a model. Its input stays in the session.
+	 */
+	#throwRouteStopSince(mark: number): void {
+		if (this.#routeStopCount !== mark && this.#lastRouteStop) throw new ModelCooldownError(this.#lastRouteStop);
 	}
 
 	/**
@@ -11855,7 +12235,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let unstartedRun: { systemPrompt: string[] | undefined } | undefined;
 		try {
 			options?.onPromptAdmitted?.();
-			await this.#recovery.maybeRestoreRetryFallbackPrimary();
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			const autoPrewalkTask = this.#isAutoPrewalkTask(message);
@@ -11890,24 +12269,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// one (a `!command` apiKey that produced nothing, stored credentials that
 			// cannot serve now, including an OAuth account pool none of whose accounts
 			// can) is left to the turn, whose resolver fails retryably so auto-retry
-			// covers it. Any other provider without a key, a pool whose credentials the
-			// user removed included, walks the retry fallback chain first; a pool that
-			// refuses then names itself, not the provider.
+			// covers it. For any other provider without a key, or whose key lookup
+			// refuses (an OAuth account pool the session is restricted to), the run's
+			// route hook serves the turn on another route that has one: the requested
+			// model, when a fallback whose key went missing serves it, else the next
+			// model of its chain (or waits for one that cools); only when none can is
+			// the missing key reported. A lookup that refused then reports its own refusal.
 			let apiKey: string | undefined;
-			let poolRefusal: AIError.AccountPoolUnavailableError | undefined;
+			let keyRefusal: AIError.MissingApiKeyError | undefined;
 			try {
-				apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
+				apiKey = await logger.time("prompt:apiKey", () =>
+					this.#modelRegistry.getApiKey(model, this.sessionId, { signal: setupAbort.signal }),
+				);
 			} catch (error) {
-				if (!(error instanceof AIError.AccountPoolUnavailableError)) throw error;
-				poolRefusal = error;
+				if (setupAbort.signal.aborted) return false;
+				if (!(error instanceof AIError.MissingApiKeyError)) throw error;
+				keyRefusal = error;
 			}
+			if (setupAbort.signal.aborted) return false;
 			if (
 				!apiKey &&
 				!(await this.#modelRegistry.missingKeyMayRecover(model.provider, this.sessionId, setupAbort.signal)) &&
-				!(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))
+				!(await this.#recovery.hasRouteWithoutKeyOf(model, setupAbort.signal))
 			) {
 				if (setupAbort.signal.aborted) return false;
-				if (poolRefusal) throw poolRefusal;
+				if (keyRefusal) throw keyRefusal;
 				throw new PromptPreflightError(
 					`No API key found for ${model.provider}.\n\n` +
 						`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
@@ -12192,7 +12578,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: TOP_LEVEL_AGENT,
 
 			model: this.model ?? undefined,
-			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.model ?? undefined),
+			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.model ?? undefined, {
+				recordFailure: (model, failure) =>
+					this.#router.recordFailure(model, {
+						cause: "extension",
+						untilMs: failure.untilMs,
+						errorMessage: failure.reason,
+					}),
+				cooldownUntil: model => this.#router.cooldownUntil(model),
+			}),
 			isIdle: () => !this.isStreaming,
 			abort: () => {
 				void this.abort();
@@ -12687,6 +13081,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		tagField?: { tag: string },
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
+		// Explicit user input lifts the route-stop latch so an idle steer or follow-up starts a run and lets
+		// the router choose again.
+		this.#routeStopped = false;
 		const userMessage: AgentMessage =
 			mode === "followUp"
 				? { role: "user", content, attribution, timestamp, ...tagField }
@@ -12949,7 +13346,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Gate for idle-path queued-message auto-continue (see `#scheduleQueuedMessageDrain`).
 	 */
 	#canAutoContinueForFollowUp(): boolean {
-		if (this.isRetrying) return false;
+		if (this.isRetrying || this.#routeStopped) return false;
 		// Inside a client bracket the ordinary gates below still apply (not streaming,
 		// user-interrupt suppression, provider-valid tail for follow-up-only resumes).
 		if (this.#acpDefersAgentInitiatedTurns()) return false;
@@ -13144,7 +13541,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#turnSetupAbortControllers.add(setupAbort);
 		let runStartedMeanwhile = false;
 		try {
-			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
+			// No route may take the turn now (the preflight refused, or its fail-closed policy threw): the message stays
+			// in the session for the next turn, and a refusal still reaches the sender.
+			const keepWithoutTurn = async (): Promise<void> => {
+				if (!options?.callerKeepsMessage && !(await this.#sessionGenerationChanged(sessionGeneration))) {
+					this.#recordWithoutTurn([message]);
+				}
+			};
+			let allowed: boolean;
+			try {
+				allowed = await this.#runUsageAwarePreflightForNextModelCall();
+			} catch (error) {
+				// A fail-closed usage policy refused every route: the sender learns no turn ran (`false`); the refusal
+				// itself is the policy's notice.
+				await keepWithoutTurn();
+				if (setupAbort.signal.aborted) throw error;
+				logger.warn("Usage preflight refused an agent-initiated turn", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return false;
+			}
+			if (!allowed) {
+				await keepWithoutTurn();
+				return false;
+			}
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();
@@ -13320,6 +13740,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * — including when `triggerTurn` is downgraded because the client defers
 	 * agent-initiated turns. Callers that must mirror the resulting `agent_end`
 	 * use this to avoid acting on a turn that never ran.
+	 * @throws {ModelCooldownError} when the turn this call started could go to no route (its `stop`: the code,
+	 * and for a cooldown the route and its deadline). The message is in the session, for the next turn.
 	 */
 	async sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
@@ -13345,9 +13767,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#admitTurnRequestingAside(userInterruptCount)
 				: undefined;
 		try {
-			return await this.#admitSubmission(() =>
+			const routeStops = this.#routeStopCount;
+			const started = await this.#admitSubmission(() =>
 				this.#sendCustomMessage(message, options, userInterruptCount, admission),
 			);
+			if (started) this.#throwRouteStopSince(routeStops);
+			return started;
 		} finally {
 			if (admission) {
 				admission.settle();
@@ -15958,46 +16383,58 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Rebuild the model catalog after an `extendedContext` toggle or a
-	 * `compaction.modelThresholds` edit and rebind the active model when its
-	 * effective context window changed. Same-model rebinds skip provider-session
-	 * resets (`modelsAreEqual` sees no change), so this only refreshes metadata
-	 * consumers (compaction thresholds, context display).
+	 * Refits `model` to this session's window settings, adopting its refreshed catalog row when that row is the same
+	 * route (a catalog lookup by provider/id carries no `@upstream` pin, so a routed model keeps its own row refitted).
+	 */
+	#refitModelMetadata(model: Model): Model {
+		const found = this.#modelRegistry.find(model.provider, model.id);
+		const source = found && formatModelStringWithRouting(found) === formatModelStringWithRouting(model) ? found : model;
+		return this.#modelRegistry.fitContextWindow(source, this.settings);
+	}
+
+	/**
+	 * Rebuild the model catalog after an `extendedContext` toggle or a `compaction.modelThresholds` edit and refit the
+	 * serving route's metadata and the requested model's metadata separately, never changing either field's route or
+	 * writing the serving route into the requested model.
 	 */
 	async #reapplyContextWindowPolicy(): Promise<void> {
-		// Refit the bound row right away (the agent's model resolver applies this
-		// session's settings to its known tiers), so a prompt started before the
-		// catalog rebuild settles already runs with the new window.
+		// Refit the bound rows right away (fitContextWindow applies this session's settings to known tiers), so a
+		// prompt started before the catalog rebuild settles already runs with the new window.
 		const previousModel = this.model;
-		if (previousModel) this.agent.setModel(previousModel);
+		if (previousModel) this.agent.refitModel(this.#modelRegistry.fitContextWindow(previousModel, this.settings));
+		if (this.#requestedModel) {
+			this.#requestedModel = this.#modelRegistry.fitContextWindow(this.#requestedModel, this.settings);
+		}
 		try {
 			await this.#modelRegistry.reapplyModelPolicies();
+			if (this.#isDisposed) return;
+			if (this.#requestedModel) {
+				const updatedRequested = this.#refitModelMetadata(this.#requestedModel);
+				if (updatedRequested.contextWindow !== this.#requestedModel.contextWindow) {
+					this.#requestedModel = updatedRequested;
+				}
+			}
 			const currentModel = this.model;
-			if (!currentModel || this.#isDisposed) return;
-			const found = this.#modelRegistry.find(currentModel.provider, currentModel.id);
-			const updated = found && this.#modelRegistry.fitContextWindow(found, this.settings);
+			if (!currentModel) return;
+			const updated = this.#refitModelMetadata(currentModel);
 			// Compare against the window bound before the refit so dependent state
 			// still reconciles once even though the refit already moved the row.
-			const baseline = previousModel && modelsAreEqual(previousModel, currentModel) ? previousModel : currentModel;
-			if (updated && updated.contextWindow !== baseline.contextWindow) {
-				await this.#setModelWithProviderSessionReset(updated);
+			const baseline =
+				previousModel && formatModelStringWithRouting(previousModel) === formatModelStringWithRouting(currentModel)
+					? previousModel
+					: currentModel;
+			if (updated.contextWindow !== baseline.contextWindow && this.agent.refitModel(updated)) {
+				await this.#reconcileModelDependentState(updated);
 			}
 		} catch (error) {
 			logger.warn("context-window policy reapply failed", { error: String(error) });
 		}
 	}
 
-	/** Sets the requested model, and serves the session on it from now on (the next run's route hook may move it). */
-	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
-		this.#requestedModel = model;
-		const currentModel = this.model;
-		this.agent.setModel(model);
-		await this.#followModelSwitch(currentModel, model);
-	}
-
-	/** Makes the session's own state follow the agent's switch from `currentModel` to `model`. */
+	/** Makes the session's own state follow the agent's switch from `currentModel` to `model` (routes compare as strings). */
 	async #followModelSwitch(currentModel: Model | undefined, model: Model): Promise<void> {
-		const isChanging = !currentModel || !modelsAreEqual(currentModel, model);
+		const isChanging =
+			!currentModel || formatModelStringWithRouting(currentModel) !== formatModelStringWithRouting(model);
 		if (currentModel) {
 			this.#closeProviderSessionsForModelSwitch(currentModel, model);
 			// A state the switch closed drops the fallback it kept, as the session's record does now.
@@ -16508,11 +16945,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Each site tests the gate before awaiting, so a running session pays no
 		// microtask for a pause nobody engaged.
 		if (agentPauseGate.paused) await agentPauseGate.waitUntilResumed(holdSignal);
-		const model = this.model;
-		if (!model) {
+		const serving = this.model;
+		if (!serving) {
 			throw new Error("No active model on session");
 		}
-		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
 		const assertEphemeralTurnReady = () => {
 			args.signal?.throwIfAborted();
 			// A hold ends on disposal as well as on the caller's signal, and the
@@ -16522,13 +16958,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// `modelsAreEqual` intentionally compares only provider/id, while a
 			// replacement with that same identity can still change routing and wire
 			// behavior (baseUrl, requestModelId, compatibility settings, etc.).
-			if (this.model !== model) throw new Error("Active model changed during ephemeral turn; retry.");
+			if (this.model !== serving) throw new Error("Active model changed during ephemeral turn; retry.");
 			if (this.#sessionGeneration !== sessionGeneration) {
 				throw new Error("Active session changed during ephemeral turn; retry.");
 			}
 		};
 		// The entry hold is a hold like any other: what changed under it counts.
 		assertEphemeralTurnReady();
+		// The side turn starts from the requested model, as the next run does, and is built for the route chosen
+		// for it before anything is built. The choice can wait for a cooldown: what changed under that wait counts too.
+		const model = await this.#chooseConversationSideRoute(holdSignal);
+		assertEphemeralTurnReady();
+		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
 		for (const field of ["maxTokens", "maxContextBytes"] as const) {
 			const cap = args[field];
 			if (cap !== undefined && (!Number.isSafeInteger(cap) || cap <= 0)) {
@@ -16571,9 +17012,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			imageDescriptionNotice,
 			args.conversationKey,
 		);
-		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal);
+		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertEphemeralTurnReady();
-		const sideContext = await this.agent.buildSideRequestContext(llmMessages);
+		const sideContext = await this.agent.buildSideRequestContext(llmMessages, { model });
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||
@@ -16858,6 +17299,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * warning, except when the saved model's provider was removed and no exact
 	 * `retry.fallbackChains` key migrates it: that switch always refuses.
 	 * Reloading the current session keeps the current model.
+	 *
+	 * The target's routing inputs come with it, as at startup: the candidates its
+	 * list gave its requested model (`model-candidates`; that model restores without
+	 * a key, and its candidates serve) and the cooldowns it records (`model-cooldown`).
+	 * The requested model is written; the router serves it. A rolled-back switch puts
+	 * back the requested model, its candidates and the route that served them.
 	 * @returns true if switch completed, false if cancelled by hook or cwd change
 	 */
 	async switchSession(
@@ -16933,7 +17380,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousQueuedMessageDrainBlocked = this.#queuedMessageDrainBlocked;
 		const previousUsagePreflightReadyForNextModelCall = this.#usagePreflightReadyForNextModelCall;
 		const previousUsagePreflightReadyModel = this.#usagePreflightReadyModel;
+		// The serving route, the requested model and the routing inputs of this transcript go back together on a rollback.
 		const previousModel = this.model;
+		const previousRequestedModel = this.#requestedModel;
+		const previousCandidates = this.#recovery.modelCandidates;
 		const previousThinkingLevel = this.thinkingLevel;
 		const previousAutoThinking = this.isAutoThinking;
 		const previousAutoResolvedLevel = this.autoResolvedThinkingLevel();
@@ -17039,11 +17489,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				sessionContext.models,
 				this.sessionManager.getLastModelChangeRole(),
 			);
+			// The target's routing inputs, as startup reads them from its transcript: the candidates its list gave
+			// its requested model (that model is restored without a key, its candidates serve) and its cooldowns.
+			const targetCandidates = options?.keepModel
+				? undefined
+				: readModelCandidatesEntry(this.sessionManager.getEntries());
+			this.#restoreRecordedCooldowns();
 			let targetModel = explicitModel;
 			let migratedThinkingLevel: ConfiguredThinkingLevel | undefined;
 			let modelFallbackWarning: string | undefined;
 			if (!targetModel && !options?.keepModel && targetModelStrings.length > 0) {
-				const restored = await this.#resolveSessionModel(targetModelStrings);
+				const restored = await this.#resolveSessionModel(targetModelStrings, targetCandidates?.primary);
 				if (restored && "refusedSelector" in restored) {
 					// A removed provider with no exact migration key refuses a switch into its
 					// session even where a UI could report a fallback; reloading the current
@@ -17068,6 +17524,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						? `Could not restore model ${targetModelStrings[0]}. Using ${currentModel.provider}/${currentModel.id}`
 						: `Could not restore model ${targetModelStrings[0]}. Use --model to choose a model.`;
 				}
+			}
+			// The candidates are the requested model's: the target's list's when the session now requests its model
+			// (an explicit model that is not it drops them, as `--model` does at startup); none for a model it keeps.
+			if (!options?.keepModel && (targetModel || switchingToDifferentSession)) {
+				this.#recovery.modelCandidates =
+					targetModel && targetCandidates && areCandidatesOf(targetCandidates, targetModel)
+						? targetCandidates
+						: undefined;
 			}
 			// The first build was read by the departing model; rebuild it for the
 			// model this session is about to adopt when that one sizes the archive
@@ -17126,8 +17590,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (shouldResetProviderState) {
 					await this.#setModelWithProviderSessionReset(targetModel);
 				} else {
+					// A reload of this transcript on the route that serves it writes the requested model only: the
+					// router's route stays (its provider state too) until the next run's hook chooses again.
 					this.#requestedModel = targetModel;
-					this.agent.setModel(targetModel);
+					if (!currentModel) await this.#serveRequestedModel();
 				}
 				// Saved selectors may carry a thinking suffix; compare resolved models.
 				const savedModel =
@@ -17304,6 +17770,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// here — before the target session's thinking level is unwound —
 			// would push a { previousModel, target-session-thinking } config that
 			// was never a real session state.
+			// The switch did not happen: the requested model, its candidates and the route the router last chose for
+			// them come back as one, so the next run's hook chooses from this transcript's inputs again. The exact
+			// previous route, not a new choice: a new one would run the switch's provider-state steps this rollback
+			// unwinds, and the next run's hook chooses anyway.
+			this.#requestedModel = previousRequestedModel;
+			this.#recovery.modelCandidates = previousCandidates;
 			let modelRolledBack = false;
 			if (previousModel) {
 				const rolledBackModel = this.model;
@@ -17359,14 +17831,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Only migrations override the session's saved thinking level with a selector suffix.
 	 * A removed provider that no exact key migrates comes back as `refusedSelector`:
 	 * whether that refuses depends on whether the caller switches to another session.
+	 * A saved model restores when it has configured auth, or, without a key, when it is
+	 * `listedPrimary`, the model the transcript's list made the requested one: its
+	 * candidates serve while it has none.
 	 */
 	async #resolveSessionModel(
 		selectors: readonly string[],
+		listedPrimary?: string,
 	): Promise<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel } | { refusedSelector: string } | undefined> {
+		const restore = (selector: string): { model: Model } | undefined => {
+			const restored = resolveSessionModelSelector(this.#modelRegistry, selector);
+			if (restored) return { model: restored.model };
+			if (listedPrimary === undefined) return undefined;
+			const unkeyed = resolveSessionModelSelector(this.#modelRegistry, selector, { requireAuth: false });
+			if (!unkeyed) return undefined;
+			const listed = resolveSessionModelSelector(this.#modelRegistry, listedPrimary, { requireAuth: false });
+			return listed && formatModelStringWithRouting(unkeyed.model) === formatModelStringWithRouting(listed.model)
+				? { model: unkeyed.model }
+				: undefined;
+		};
 		const resolve = (): { model: Model } | undefined => {
 			for (const selector of selectors) {
-				const restored = resolveSessionModelSelector(this.#modelRegistry, selector);
-				if (restored) return { model: restored.model };
+				const restored = restore(selector);
+				if (restored) return restored;
 				// Do not let an older saved role bypass a retired preferred selector.
 				// Apply its migration only after the discovery pass below settles.
 				if (resolveRetiredSessionModel(this.#modelRegistry, this.settings, selector).kind !== "present") {
@@ -17393,8 +17880,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (discovered) return discovered;
 		}
 		for (const selector of selectors) {
-			const restored = resolveSessionModelSelector(this.#modelRegistry, selector);
-			if (restored) return { model: restored.model };
+			const restored = restore(selector);
+			if (restored) return restored;
 			const resolution = resolveRetiredSessionModel(this.#modelRegistry, this.settings, selector);
 			if (resolution.kind === "present") continue;
 			if (resolution.kind === "refused") return { refusedSelector: selector };
@@ -17900,7 +18387,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let summaryText: string | undefined;
 		let summaryDetails: unknown;
 		if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
-			const model = this.model!;
+			// The summary starts from the requested model, as the next run does, and is built for the route chosen
+			// for it before anything is built.
+			const model = await this.#chooseConversationSideRoute(this.#branchSummaryAbortController.signal);
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
@@ -19193,18 +19682,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #rebindActiveModelAfterModelDiscovery(): Promise<void> {
 		const boundAtStartup = this.model;
-		if (this.#isDisposed || !boundAtStartup) return;
+		const requestedAtStartup = this.#requestedModel;
+		if (this.#isDisposed || (!boundAtStartup && !requestedAtStartup)) return;
 		if (typeof this.#modelRegistry.awaitInitialBackgroundRefresh !== "function") return;
 		await this.#modelRegistry.awaitInitialBackgroundRefresh(this.#modelDiscoveryAbortController.signal);
 		if (this.#isDisposed) return;
-		// Only silently re-metadata the startup-bound selector: bail if the user
+		// Only silently re-metadata the startup-bound route: bail if the user
 		// switched models while discovery was in flight.
+		if (
+			requestedAtStartup &&
+			this.#requestedModel &&
+			formatModelStringWithRouting(this.#requestedModel) === formatModelStringWithRouting(requestedAtStartup)
+		) {
+			const refreshedRequested = this.#refitModelMetadata(this.#requestedModel);
+			if (refreshedRequested.contextWindow !== this.#requestedModel.contextWindow) {
+				this.#requestedModel = refreshedRequested;
+			}
+		}
 		const current = this.model;
-		if (!current || !modelsAreEqual(current, boundAtStartup)) return;
-		const found = this.#modelRegistry.find(current.provider, current.id);
-		const refreshed = found && this.#modelRegistry.fitContextWindow(found, this.settings);
-		if (!refreshed || refreshed.contextWindow === current.contextWindow) return;
-		this.agent.setModel(refreshed);
+		if (!boundAtStartup || !current || formatModelStringWithRouting(current) !== formatModelStringWithRouting(boundAtStartup)) {
+			return;
+		}
+		const refreshed = this.#refitModelMetadata(current);
+		if (refreshed.contextWindow === current.contextWindow || !this.agent.refitModel(refreshed)) return;
 		await this.#reconcileModelDependentState(refreshed);
 		if (this.#isDisposed) return;
 		this.#emit({ type: "model_changed" });

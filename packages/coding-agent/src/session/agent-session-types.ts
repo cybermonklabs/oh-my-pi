@@ -56,6 +56,7 @@ import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-to
 import type { CostGateApi } from "./cost-gate";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import type { SessionManager } from "./session-manager";
+import type { ModelCandidates } from "./retry-fallback-chains";
 
 /** Maximum time the interactive shutdown path waits for Mnemopi consolidation. */
 export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;
@@ -275,8 +276,12 @@ export interface AgentSessionConfig {
 	 * and context promotion is off. A hinted role (the advisor's) keeps its own chain.
 	 */
 	exclusiveRetryFallbackRole?: string;
-	/** Retry chain ownership when startup selected one of its fallback entries. */
-	initialRetryFallback?: InitialRetryFallbackState;
+	/**
+	 * The candidates a list gave the requested model (its role, the list's later models and the tail after the
+	 * model's own chain: a spawn's default chain, then the parent's model a task spawn or cold revive names), as
+	 * `TurnRecovery.routeCandidates` reads them. They are this session's alone, never read from a shared `Settings`.
+	 */
+	modelCandidates?: ModelCandidates;
 	/** Skip retry.fallbackChains validation at construction; the host calls `validateRetryFallbackChains()` later. */
 	deferRetryFallbackValidation?: boolean;
 	/**
@@ -539,8 +544,8 @@ export interface AgentSessionConfig {
  * `"outside"`: a person, or the harness or an RPC client on their behalf (typed input, an RPC
  * prompt, steer, follow-up or skill command, the CLI's initial message, the `.`/`c` continue, an
  * extension relaying a person's turn). Anything else, unset included, came from inside the session:
- * its extensions, loops, job results, queued drains, other agents. Only outside input ends the
- * session's cyber-policy closure.
+ * its extensions, loops, job results, queued drains, other agents. No input of either kind ends a
+ * route's cooldown or the cyber-policy hold: each ends at its deadline.
  */
 export type InputOrigin = "outside" | "inside";
 
