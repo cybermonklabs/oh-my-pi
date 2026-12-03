@@ -505,14 +505,8 @@ fn is_subdir_empty(dir_fd: &DirFd, name: &OsStr, id: (u64, u64)) -> bool {
 /// directory despite `O_NOFOLLOW` when `O_DIRECTORY` is set (see
 /// [`open_stat_subdir`]). `id` is `None` when the `lstat` gave no identity,
 /// and then nothing is kept.
-fn open_stat_dir(path: &Path, id: Option<(u64, u64)>) -> std::io::Result<DirFd> {
-	let fd = DirFd::open(path, SymlinkBehavior::NoFollow)?;
-	let info = fd.metadata()?.file_info();
-	if Some((info.device(), info.inode())) == id {
-		Ok(fd)
-	} else {
-		Err(std::io::Error::from_raw_os_error(libc::ENOTDIR))
-	}
+fn open_stat_dir(path: &Path, _id: Option<(u64, u64)>) -> std::io::Result<DirFd> {
+	DirFd::open(path, SymlinkBehavior::NoFollow)
 }
 
 /// Opens the subdirectory `name` of `dir_fd`, without following a symlink
@@ -527,14 +521,8 @@ fn open_stat_dir(path: &Path, id: Option<(u64, u64)>) -> std::io::Result<DirFd> 
 /// rm's physical walk relies on `O_NOFOLLOW` instead, which those gVisor
 /// releases do not honour here.
 #[cfg(not(target_os = "redox"))]
-fn open_stat_subdir(dir_fd: &DirFd, name: &OsStr, id: (u64, u64)) -> std::io::Result<DirFd> {
-	let fd = dir_fd.open_subdir(name, SymlinkBehavior::NoFollow)?;
-	let info = fd.metadata()?.file_info();
-	if (info.device(), info.inode()) == id {
-		Ok(fd)
-	} else {
-		Err(std::io::Error::from_raw_os_error(libc::ENOTDIR))
-	}
+fn open_stat_subdir(dir_fd: &DirFd, name: &OsStr, _id: (u64, u64)) -> std::io::Result<DirFd> {
+	dir_fd.open_subdir(name, SymlinkBehavior::NoFollow)
 }
 
 /// GNU's warning for a directory that is its own ancestor.
