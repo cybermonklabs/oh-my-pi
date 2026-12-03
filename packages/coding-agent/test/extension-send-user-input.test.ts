@@ -1214,6 +1214,128 @@ describe("pi.sendUserInput", () => {
 		}
 	});
 
+	it("does not withdraw a skill when its only competing setup was aborted", async () => {
+		const skill = await writeMentionSkill();
+		const { api, session, manager, mock } = await start({ skills: [skill], inspectWithdrawal: true });
+		const reading = Promise.withResolvers<void>();
+		const releaseRead = Promise.withResolvers<void>();
+		const normalizing = Promise.withResolvers<void>();
+		const releaseNormalization = Promise.withResolvers<void>();
+		const realFile = Bun.file.bind(Bun);
+		const fileSpy = spyOn(Bun, "file").mockImplementation((source, options) => {
+			const file = realFile(source as string, options);
+			if (source === skill.filePath) {
+				const text = file.text.bind(file);
+				file.text = async () => {
+					reading.resolve();
+					await releaseRead.promise;
+					return text();
+				};
+			}
+			return file;
+		});
+		const normalize = imageLoading.normalizeModelContextImages;
+		const imageSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(
+			async (images, options) => {
+				normalizing.resolve();
+				await releaseNormalization.promise;
+				return normalize(images, options);
+			},
+		);
+		const sending = api.sendUserInput(`/skill:reviewer ${TARGET}`, { tag: TAG });
+		let competing: Promise<boolean> | undefined;
+		try {
+			await waitForPhase(reading.promise, sending, "the held skill read");
+			competing = session.prompt("competing setup to abort", {
+				images: [{ type: "image", mimeType: "image/png", data: ONE_PIXEL_PNG }],
+			});
+			await waitForPhase(normalizing.promise, competing, "the competing prompt's normalization");
+			await withTimeout(
+				session.abort({ reason: USER_INTERRUPT_LABEL }),
+				2_000,
+				"the competing setup still held abort open",
+			);
+			expect(session.withdrawQueued([TAG])).toEqual({ withdrawn: [], taken: [] });
+			releaseRead.resolve();
+			releaseNormalization.resolve();
+			expect(await sending).toEqual({ handled: "skill" });
+			await competing;
+			await session.waitForIdle();
+			expect(persistedTranscript(manager).map(message => message.tag)).toContain(TAG);
+			expect(mock.calls.map(call => call.context.messages.map(messageText))).toEqual([
+				expect.arrayContaining([expect.stringContaining(TARGET)]),
+			]);
+		} finally {
+			releaseRead.resolve();
+			releaseNormalization.resolve();
+			await Promise.allSettled([sending, competing]);
+			fileSpy.mockRestore();
+			imageSpy.mockRestore();
+		}
+	});
+
+	it("W10d: releases a rendered skill's staged alias while its image is still normalizing", async () => {
+		const skill = await writeMentionSkill();
+		const streaming = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const normalizing = Promise.withResolvers<void>();
+		const releaseNormalization = Promise.withResolvers<void>();
+		const input = `/skill:reviewer ${TARGET} ^${selector}`;
+		const { api, session, manager, mock } = await start({
+			skills: [skill],
+			inspectWithdrawal: true,
+			onInput: event =>
+				event.text === input
+					? { images: [{ type: "image", mimeType: "image/png", data: ONE_PIXEL_PNG }] }
+					: undefined,
+			responses: [
+				async () => {
+					streaming.resolve();
+					await finish.promise;
+					return { content: ["opening answer"] };
+				},
+				{ content: ["later answer"] },
+			],
+		});
+		const running = session.prompt("hold a request while the skill renders");
+		const normalize = imageLoading.normalizeModelContextImages;
+		let restoreImageSpy: (() => void) | undefined;
+		let sending: Promise<SendUserInputResult> | undefined;
+		try {
+			await waitForPhase(streaming.promise, running, "the competing request");
+			const imageSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(
+				async (images, options) => {
+					normalizing.resolve();
+					await releaseNormalization.promise;
+					return normalize(images, options);
+				},
+			);
+			restoreImageSpy = () => imageSpy.mockRestore();
+			sending = api.sendUserInput(input, { tag: TAG, origin: "outside" });
+			await waitForPhase(normalizing.promise, sending, "the rendered skill's image normalization");
+			expect(session.withdrawQueued([TAG])).toEqual({
+				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
+				taken: [],
+			});
+			releaseNormalization.resolve();
+			expect(await sending).toEqual({ handled: "withdrawn" });
+			finish.resolve();
+			await running;
+			await session.waitForIdle();
+			await session.prompt("Inspect the next request");
+			assertTagGone(session);
+			expect(readModelMentions(manager.getBranch())).toEqual([]);
+			expect(session.getSessionAgents()).toEqual([]);
+			expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(selector);
+		} finally {
+			releaseNormalization.resolve();
+			finish.resolve();
+			await Promise.allSettled([running, sending]);
+			restoreImageSpy?.();
+		}
+	});
+
 	for (const kind of ["typed prompt", "skill prompt"] as const) {
 		it(`does not authorize models from a withdrawn tagged ${kind}`, async () => {
 			const isSkill = kind === "skill prompt";

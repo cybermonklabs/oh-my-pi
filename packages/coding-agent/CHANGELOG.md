@@ -98,7 +98,7 @@
 - Tagged input withdrawn during queue preparation does not reappear in the terminal editor. Opening prompts still use ordinary draft restoration.
 - After a host rebind, a retained command or extension handler context withdraws from the same session it aborts. If the new host does not offer withdrawal, the action is `undefined`. `sendUserInput` reads `deliverAs` and `tag` once for admission and queueing.
 - Withdrawing a tagged input prevents later image-description requests for it and leaves no new attachment file under `local://`. Files that another input published stay available.
-- A tagged skill can be withdrawn during its file read once another run claims the session. A pending local command or a withdrawn setup does not make the next Send queue-bound.
+- A tagged skill can be withdrawn during its file read while another run is active or preparing. A pending local command or an aborted or withdrawn setup does not make another Send queue-bound.
 - Withdrawing the last queued cause of a tentative usage fallback cancels that selection without recording it or replacing a newer selection.
 - Withdrawing a dequeued tagged follow-up preserves the previous auto-prewalk arm and guidance. If the follow-up already switched to its planning model, withdrawal restores the previous model and effort unless a newer selection took over.
 - An auto-prewalk switch for a tagged follow-up cannot replace the archive view or system prompt after a newer model selection. On rollback, `model_changed` subscribers see the restored model and effort together.

@@ -1198,7 +1198,12 @@ type AgentContinueOutcome =
  * prompt. A dispatch that `agent.prompt` rejects started no turn and claims
  * nothing.
  */
-type PromptDispatchOutcome = { sessionClaimed: boolean };
+type PromptDispatchOutcome = {
+	sessionClaimed: boolean;
+	/** Set while the outcome identifies a pending run setup. */
+	setupGeneration?: number;
+	setupAdmission?: QueuedInputAdmission;
+};
 
 type CustomPromptOptions = Pick<
 	PromptOptions,
@@ -1962,7 +1967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#admittedSubmissionCount = 0;
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
 	/** Prompt preparation that can open a run, separate from settlement of local command handlers. */
-	readonly #pendingRunSetups = new Map<symbol, QueuedInputAdmission | undefined>();
+	readonly #pendingRunSetups = new Set<PromptDispatchOutcome>();
 	// Wire-level agent_end emission deferred until #promptInFlightCount drops to 0.
 	// Internal extension hooks and post-emit work (auto-retry, auto-compaction, todo
 	// checks in #handleAgentEvent) still fire on the original schedule — only the
@@ -5073,9 +5078,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get hasRunInProgress(): boolean {
 		if (this.isStreaming) return true;
 		if (this.#pendingRunSetups.size === 0) return false;
-		// A withdrawn input can still be waiting for a loader to return.
-		for (const admission of this.#pendingRunSetups.values()) {
-			if (!admission?.withdrawn) return true;
+		// Canceled setups can still be awaiting work, but no longer compete for a run.
+		for (const outcome of this.#pendingRunSetups) {
+			if (outcome.setupGeneration === this.#promptGeneration && !outcome.setupAdmission?.withdrawn) return true;
 		}
 		return false;
 	}
@@ -5161,13 +5166,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	async #admitSubmission<T>(work: () => Promise<T>, runSetup?: symbol): Promise<T> {
+	#trackRunSetup(outcome: PromptDispatchOutcome, admission: QueuedInputAdmission | undefined): void {
+		outcome.setupGeneration = this.#promptGeneration;
+		outcome.setupAdmission = admission;
+		this.#pendingRunSetups.add(outcome);
+	}
+
+	async #admitSubmission<T>(work: () => Promise<T>, outcome?: PromptDispatchOutcome): Promise<T> {
 		this.#admittedSubmissionCount++;
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 			return await this.#inLogContext(work);
 		} finally {
-			if (runSetup !== undefined) this.#pendingRunSetups.delete(runSetup);
+			if (outcome !== undefined) this.#pendingRunSetups.delete(outcome);
 			if (--this.#admittedSubmissionCount === 0 && this.#admittedSubmissionsSettled) {
 				const settled = this.#admittedSubmissionsSettled;
 				this.#admittedSubmissionsSettled = undefined;
@@ -11397,13 +11408,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return true;
 		}
-		const runSetup = Symbol();
+		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 		const mayRunLocalCommand =
 			options?.expandPromptTemplates !== false && options?.runCommands !== false && text.startsWith("/");
 		if (!mayRunLocalCommand && !this.isStreaming && !options?.inputAdmission?.withdrawn) {
-			this.#pendingRunSetups.set(runSetup, options?.inputAdmission);
+			this.#trackRunSetup(outcome, options?.inputAdmission);
 		}
-		return this.#admitSubmission(() => this.#prompt(text, options, runSetup), runSetup);
+		return this.#admitSubmission(() => this.#prompt(text, options, outcome), outcome);
 	}
 
 	/**
@@ -11507,7 +11518,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	async #prompt(text: string, options: PromptOptions | undefined, runSetup: symbol): Promise<boolean> {
+	async #prompt(text: string, options: PromptOptions | undefined, outcome: PromptDispatchOutcome): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
 		// Stamp the operator's submission instant before ANY async preprocessing —
 		// command execution, image normalization, vision-model description — so the
@@ -11534,10 +11545,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// pass supersedes its interrupted-turn resume only if it claims the session.
 			// Locally handled commands and failed dispatches release that claim.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
-			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, runSetup);
+			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
 			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, runSetup);
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -11566,7 +11576,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		submittedAt: number,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
-		runSetup: symbol,
 	): Promise<boolean> {
 		let admission = options?.inputAdmission;
 		if (admission?.withdrawn) return false;
@@ -11631,7 +11640,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// its model mentions provisional until it opens a run or joins a queue.
 		admission ??= options?.prepareInput?.(false);
 		// A slash command that returns prompt text starts preparing a run only now, after its handler.
-		if (!this.isStreaming) this.#pendingRunSetups.set(runSetup, admission);
+		if (!this.isStreaming) this.#trackRunSetup(outcome, admission);
 
 		// Expand file-based prompt templates if requested
 		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
@@ -11663,7 +11672,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// session holds a steer for its next run when asked to (PromptOptions.idleSteer).
 		const heldSteer = options?.streamingBehavior === "steer" && !this.isStreaming ? options.idleSteer : undefined;
 		if (this.isStreaming || heldSteer) {
-			this.#pendingRunSetups.delete(runSetup);
+			this.#pendingRunSetups.delete(outcome);
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
 				// Busy because the agent owns a turn: that turn supersedes the interrupted
@@ -11768,7 +11777,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// in-flight increment is visible to every later re-check. (A steer with
 		// `idleSteer` never gets here: the early branch queued or held it.)
 		if (this.isStreaming) {
-			this.#pendingRunSetups.delete(runSetup);
+			this.#pendingRunSetups.delete(outcome);
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
@@ -11850,7 +11859,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let dispatched = false;
 		const refusalBeforeDispatch = this.#costCapRefusal;
 		try {
-			this.#pendingRunSetups.delete(runSetup);
+			this.#pendingRunSetups.delete(outcome);
 			dispatched = await this.#promptWithMessage(message, expandedText, {
 				...options,
 				followUpBatch: followUps,
@@ -11915,15 +11924,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
 		if (!options?.inputAdmission) this.#endCyberPolicyClosureFrom(options?.origin);
-		const runSetup = options?.queueOnly ? undefined : Symbol();
-		if (runSetup !== undefined && !this.isStreaming) this.#pendingRunSetups.set(runSetup, options?.inputAdmission);
-		return this.#admitSubmission(() => this.#promptCustomMessage(message, options, runSetup), runSetup);
+		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
+		if (!options?.queueOnly && !this.isStreaming) this.#trackRunSetup(outcome, options?.inputAdmission);
+		return this.#admitSubmission(() => this.#promptCustomMessage(message, options, outcome), outcome);
 	}
 
 	async #promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution" | "tag">,
 		options: CustomPromptOptions | undefined,
-		runSetup: symbol | undefined,
+		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
 		const followUps = this.#createPromptFollowUps(options?.followUps);
@@ -11933,10 +11942,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// prompts and the CLI initial message must not start during idle/manual
 			// compaction or before a handoff commits its history.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
-			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps, runSetup);
+			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
 			try {
-				return await this.#dispatchCustomPrompt(message, options, outcome, followUps, runSetup);
+				return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -11973,7 +11981,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options: CustomPromptOptions | undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
-		runSetup: symbol | undefined,
 	): Promise<boolean> {
 		const admission = options?.inputAdmission;
 		if (admission?.withdrawn) return false;
@@ -12008,7 +12015,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		if (options?.queueOnly || this.isStreaming) {
-			if (runSetup !== undefined) this.#pendingRunSetups.delete(runSetup);
+			this.#pendingRunSetups.delete(outcome);
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
 				// Mirrors #dispatchPrompt: busy because the agent owns a turn claims the
@@ -12033,7 +12040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			outcome.sessionClaimed = true;
 			return true;
 		}
-		if (runSetup !== undefined) this.#pendingRunSetups.set(runSetup, admission);
+		this.#trackRunSetup(outcome, admission);
 
 		const customMessage: CustomMessage<T> = {
 			role: "custom",
@@ -12073,7 +12080,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// content, mirroring #dispatchPrompt; no await sits between this check and
 		// #promptWithMessage's in-flight increment.
 		if (this.isStreaming) {
-			if (runSetup !== undefined) this.#pendingRunSetups.delete(runSetup);
+			this.#pendingRunSetups.delete(outcome);
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
@@ -12099,7 +12106,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const openingModelNotice = this.#finishOpeningAdmission(admission);
 		this.#providerBoundary.publishImageDescriptionFiles(descriptionNotice);
 		if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
-		if (runSetup !== undefined) this.#pendingRunSetups.delete(runSetup);
+		this.#pendingRunSetups.delete(outcome);
 		outcome.sessionClaimed = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
