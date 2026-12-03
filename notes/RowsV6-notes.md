@@ -85,3 +85,8 @@ Standard request, model mini; R4.13 list [opus(no key, cooling 1h by another ses
   because a thrown stream error has no assistant failure and recovery returns false (session-advisors.ts:2202), so the batch
   retried and the pre-batch restore took A at high. 1b71b596 fails B with an error reply (OVERLOADED) so the walk runs.
   ctl 756d44ac 431820be (rowsv6-ctl-756d-5); head rowsv6-head-9 (--check). head-8 (a3a49086): 63/9.
+- Turn 3 end: head e84cfc5d (rows + v6 89d3a4c9). head-10 (4614193c): 62 pass 10 fail, row files type-clean; open item 3 passes.
+  Fails: R3.1/R3.2 (now route mismatch: next run Opus vs Sol expected? see head-10), R3.5/R4.10 (SrcV6 reverted batch count),
+  R3.8, R4.1, R4.4 x2, R4.8. ctl 756d44ac 37bde4a1 (rowsv6-ctl-756d-6): all round-5 rows fail except 10 (by design) and 17.
+  R5.15 reproduces exactly (empty-chain refusal). R5.17 does not: in 3 setups (diag Jobs rowsv6-diag-756d-r517, -r517b, and
+  ctl-756d-6) 756d44ac ran the batch after B's failure on A at high effort (B:low, B:low, A:high, A:high).

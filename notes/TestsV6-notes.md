@@ -93,3 +93,7 @@ Work tree /legion/scratch/tmp/r2309w/v6-tests (branch v6-tests, from db78ab48). 
   drops the field assert, usage-walk wrap-around test removed (SrcV6 32).
 - h6 at 87b0238a: a 762/39, b 793/5/7 skip, c running. 24/25/28/34 pass. New regression 36 (advisor Codex 429 strikes) sent.
 - Pending at SrcV6: 8, 14, 15?, 18, 19, 20, 21, 26, 27, 29 (same-turn wait), 30-33, 36, aside Esc isTerminal, advisor hop.
+- h6-c at 87b0238a: 3610/0/14, check:types clean.
+- c013f09b merge v6 89d3a4c9 (36 reverted, side requests routed, fallbackRevertPolicy removed, 15 ruling: empty own chain
+  keeps the parent last). 3c2c43ec: revert-policy setting lines removed from tests (also session/infra-6974-append-only);
+  empty-own-chain sdk + spawn tests now expect the parent's model. Jobs h7-{a,b(+infra-6974),c} at 3c2c43ec.
