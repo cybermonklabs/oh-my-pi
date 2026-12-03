@@ -7798,8 +7798,10 @@ describe("AgentSession retry fallback", () => {
 				return mock.stream(model, context, options);
 			},
 		});
-		let now = Date.now();
-		vi.spyOn(Date, "now").mockImplementation(() => now);
+		// The clock runs (a side request waits out the primary's 200 ms cooldown) and jumps ahead below.
+		const realNow = Date.now.bind(Date);
+		let offsetMs = 0;
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + offsetMs);
 
 		// Primary rate-limits, falls back to the large-window model, and that turn
 		// returns a large payload that grows context past the primary's window.
@@ -7815,7 +7817,7 @@ describe("AgentSession retry fallback", () => {
 		// returns to the requested 4000-window model. Its context is compacted to fit that window before the run's
 		// first request, or the run sends that model nothing (SrcV6 ruling 43): no request to it carries the
 		// oversized payload.
-		now += 60_000;
+		offsetMs += 60_000;
 		await session.followUp("Please continue on the reverted primary");
 		await session.waitForIdle();
 
