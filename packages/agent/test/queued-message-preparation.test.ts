@@ -107,7 +107,12 @@ describe("queued message preparation", () => {
 
 		const running = agent.continue();
 		try {
-			const signal = await entered.promise;
+			const signal = await Promise.race([
+				entered.promise,
+				running.then(() => {
+					throw new Error("The run ended before preparing the opening steering batch");
+				}),
+			]);
 			agent.removePendingQueuedMessages(new Set([target]));
 			expect(signal.aborted).toBe(true);
 			expect(agent.peekSteeringQueue()).toEqual([survivor]);
@@ -973,7 +978,7 @@ describe("queued message preparation", () => {
 
 	for (const row of [
 		{
-			name: "A1: a tag-filtered withdrawal of undelivered input takes only the matching messages and the run records the rest",
+			name: "A1: withdrawing undelivered input by tag leaves only the survivors for a later run to record",
 			queue: "steering",
 		},
 		{
@@ -1016,7 +1021,12 @@ describe("queued message preparation", () => {
 
 			const running = agent.prompt("ordinary");
 			try {
-				await reached.promise;
+				await Promise.race([
+					reached.promise,
+					running.then(() => {
+						throw new Error("The run ended before reaching the held queued request");
+					}),
+				]);
 				expect(agent.peekUndeliveredQueuedMessages()).toEqual(batch);
 				expect(queueView(agent)).toEqual({ steering: [], followUp: [], liveSteered: [] });
 
@@ -1040,8 +1050,11 @@ describe("queued message preparation", () => {
 			} finally {
 				agent.abort();
 				release.resolve();
-				await running;
-				removeGate();
+				try {
+					await running;
+				} finally {
+					removeGate();
+				}
 			}
 
 			expect(mock.calls).toHaveLength(1);

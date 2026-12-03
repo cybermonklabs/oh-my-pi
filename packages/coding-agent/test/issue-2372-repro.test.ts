@@ -7,7 +7,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { ExtensionAPI, SendUserInputResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
@@ -359,10 +359,29 @@ describe("terminal draft restoration after prompt setup", () => {
 			return { content: ["Opening reply"] };
 		});
 		const running = session.prompt("open a turn");
+		let pending: Promise<SendUserInputResult> | undefined;
 		try {
-			await withTimeout(started.promise, 2_000, "The opening model call never started");
-			const pending = api.sendUserInput(queuedText, { tag: TAG });
-			await withTimeout(normalization.entered, 2_000, "The queued input did not reach image normalization");
+			await withTimeout(
+				Promise.race([
+					started.promise,
+					running.then(() => {
+						throw new Error("The opening run ended before reaching the model");
+					}),
+				]),
+				2_000,
+				"The opening model call never started",
+			);
+			pending = api.sendUserInput(queuedText, { tag: TAG });
+			await withTimeout(
+				Promise.race([
+					normalization.entered,
+					pending.then(() => {
+						throw new Error("The queued input returned before image normalization");
+					}),
+				]),
+				2_000,
+				"The queued input did not reach image normalization",
+			);
 			expect(withdraw([TAG])).toEqual({
 				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
 				taken: [],
@@ -372,8 +391,9 @@ describe("terminal draft restoration after prompt setup", () => {
 		} finally {
 			normalization.release();
 			finish.resolve();
-			await running;
+			await Promise.allSettled([pending, running]);
 		}
+		await running;
 		await expectNoDraftOrDelivery(queuedText, 1);
 	});
 
@@ -391,15 +411,26 @@ describe("terminal draft restoration after prompt setup", () => {
 			vi.spyOn(session.modelRegistry, "missingKeyMayRecover").mockResolvedValueOnce(false);
 			const pending = api.sendUserInput(directText, { tag: TAG });
 			try {
-				await withTimeout(entered.promise, 2_000, "The direct input did not reach credential preflight");
+				await withTimeout(
+					Promise.race([
+						entered.promise,
+						pending.then(() => {
+							throw new Error("The direct input returned before credential preflight");
+						}),
+					]),
+					2_000,
+					"The direct input did not reach credential preflight",
+				);
 				expect(withdraw([TAG])).toEqual({
 					withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
 					taken: [],
 				});
+				release.resolve();
+				expect(await pending).toEqual({ handled: "withdrawn" });
 			} finally {
 				release.resolve();
+				await pending.catch(() => {});
 			}
-			expect(await pending).toEqual({ handled: "withdrawn" });
 			await expectNoDraftOrDelivery(directText, 0);
 		},
 	);
@@ -408,10 +439,20 @@ describe("terminal draft restoration after prompt setup", () => {
 		const normalization = holdImageNormalization();
 		const pending = session.prompt("retry this prompt", { images: [image], followUps: ["keep my follow-up"] });
 		try {
-			await withTimeout(normalization.entered, 2_000, "The native input did not reach image normalization");
+			await withTimeout(
+				Promise.race([
+					normalization.entered,
+					pending.then(() => {
+						throw new Error("The native prompt returned before image normalization");
+					}),
+				]),
+				2_000,
+				"The native input did not reach image normalization",
+			);
 			await session.abort({ reason: USER_INTERRUPT_LABEL });
 		} finally {
 			normalization.release();
+			await pending.catch(() => {});
 		}
 		expect(await pending).toBe(true);
 		expect(mode.editor.getExpandedText()).toBe("=>\n1. retry this prompt\n2. keep my follow-up");

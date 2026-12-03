@@ -28,7 +28,7 @@ import type {
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
-import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { type InitializeExtensionsOptions, initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -44,7 +44,7 @@ import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { resolveEffectiveSubagentPolicy } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { isRecord, readJsonl, removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { isRecord, readJsonl, removeWithRetries, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import {
 	assertDelivery,
@@ -98,6 +98,26 @@ async function exposeAliasNotices(messages: AgentMessage[]): Promise<AgentMessag
 }
 
 const agentNoticeMarker = '<system-notice id="session-agents">';
+
+function waitForPhase<T>(ready: Promise<T>, work: Promise<unknown>, phase: string): Promise<T> {
+	return Promise.race([
+		ready,
+		work.then(() => {
+			throw new Error(`The run or submission ended before ${phase}`);
+		}),
+	]);
+}
+
+function useNativeDialect(): Disposable {
+	const previous = Bun.env.PI_DIALECT;
+	delete Bun.env.PI_DIALECT;
+	return {
+		[Symbol.dispose]() {
+			if (previous === undefined) delete Bun.env.PI_DIALECT;
+			else Bun.env.PI_DIALECT = previous;
+		},
+	};
+}
 
 describe("pi.sendUserInput", () => {
 	let authStorage: AuthStorage;
@@ -171,7 +191,7 @@ describe("pi.sendUserInput", () => {
 				if (options?.inspectWithdrawal) {
 					pi.registerCommand("inspect-withdrawal", {
 						handler: async (_args, ctx) => {
-							contextActions.push(Reflect.get(ctx, "withdrawQueued"));
+							contextActions.push(ctx.withdrawQueued);
 						},
 					});
 					pi.registerCommand("withdraw-and-abort", {
@@ -239,7 +259,7 @@ describe("pi.sendUserInput", () => {
 									name: "inspect-withdrawal",
 									description: "Read the command's withdrawal action",
 									execute: async (_args, ctx) => {
-										contextActions.push(Reflect.get(ctx, "withdrawQueued"));
+										contextActions.push(ctx.withdrawQueued);
 									},
 								},
 							},
@@ -359,6 +379,101 @@ describe("pi.sendUserInput", () => {
 		expect(persisted.map(message => ("tag" in message ? message.tag : undefined))).toEqual(["msg-1"]);
 	});
 
+	it("withdraws the queued input under the tag and delivery chosen at admission", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { api, session, mock } = await start({
+			responses: [
+				async () => {
+					entered.resolve();
+					await release.promise;
+					return { content: ["first result"] };
+				},
+			],
+		});
+		let tag: string = TAG;
+		let deliverAs: "followUp" | "steer" = "followUp";
+		const reads: string[] = [];
+		const running = session.prompt("first prompt");
+		try {
+			await waitForPhase(entered.promise, running, "the first model request");
+			expect(
+				await api.sendUserInput(TARGET, {
+					get deliverAs() {
+						reads.push("deliverAs");
+						const selected = deliverAs;
+						deliverAs = "steer";
+						return selected;
+					},
+					get tag() {
+						reads.push("tag");
+						const selected = tag;
+						tag = OTHER_TAG;
+						return selected;
+					},
+				}),
+			).toEqual({ handled: "prompt" });
+			expect(session.withdrawQueued([TAG]).withdrawn).toEqual([
+				expect.objectContaining({ tag: TAG, queue: "followUp", state: "queued" }),
+			]);
+			expect(reads).toEqual(["deliverAs", "tag"]);
+			release.resolve();
+			await running;
+			expect(mock.calls).toHaveLength(1);
+		} finally {
+			release.resolve();
+			await running;
+		}
+	});
+
+	it.each(["handler", "command"] as const)(
+		"withdraws only from the current session when a %s context survives rebinding",
+		async kind => {
+			const { session: former } = await start();
+			try {
+				const { session: current } = await start();
+				const formerRunner = former.extensionRunner!;
+				const currentRunner = current.extensionRunner!;
+				const retained = kind === "handler" ? formerRunner.createContext() : formerRunner.createCommandContext();
+				const initialize = currentRunner.initialize.bind(currentRunner);
+				let removeWithdrawal = false;
+				const rebind = spyOn(currentRunner, "initialize").mockImplementation((actions, context, ...rest) => {
+					formerRunner.initialize(
+						actions,
+						{ ...context, withdrawQueued: removeWithdrawal ? undefined : context.withdrawQueued },
+						...rest,
+					);
+					initialize(actions, context, ...rest);
+				});
+				const options: InitializeExtensionsOptions = {
+					reportSendError: (_action, error) => {
+						throw error;
+					},
+					reportRuntimeError: error => {
+						throw new Error(error.error);
+					},
+				};
+				try {
+					former.agent.steer({ role: "user", content: "former input", tag: TAG, timestamp: Date.now() });
+					current.agent.steer({ role: "user", content: "current input", tag: TAG, timestamp: Date.now() });
+					await initializeExtensions(current, options);
+					expect(retained.withdrawQueued?.([TAG]).withdrawn.map(input => messageText(input.message!))).toEqual([
+						"current input",
+					]);
+					expect(former.getQueuedMessages().steering).toEqual(["former input"]);
+					expect(current.getQueuedMessages().steering).toEqual([]);
+					removeWithdrawal = true;
+					await initializeExtensions(current, options);
+					expect(retained.withdrawQueued).toBeUndefined();
+				} finally {
+					rebind.mockRestore();
+				}
+			} finally {
+				await former.dispose();
+			}
+		},
+	);
+
 	it("runs an extension command locally and submits nothing", async () => {
 		const { api, session, started, deployRuns } = await start();
 
@@ -405,7 +520,7 @@ describe("pi.sendUserInput", () => {
 		});
 		const sending = api.sendUserInput(TARGET, { tag: TAG });
 		try {
-			await entered.promise;
+			await waitForPhase(entered.promise, sending, "the first input hook");
 			expect(session.withdrawQueued([TAG])).toEqual({
 				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
 				taken: [],
@@ -418,7 +533,7 @@ describe("pi.sendUserInput", () => {
 			assertTagGone(session);
 		} finally {
 			release.resolve();
-			await sending;
+			await sending.catch(() => {});
 		}
 	});
 
@@ -495,7 +610,7 @@ describe("pi.sendUserInput", () => {
 		const render = spyOn(session, "renderUserSkillPrompt");
 		const sending = api.sendUserInput(`/skill:reviewer ${TARGET} ^${selector}`, { tag: TAG });
 		try {
-			await reading.promise;
+			await waitForPhase(reading.promise, sending, "the skill file read");
 			expect(session.withdrawQueued([TAG])).toEqual({
 				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
 				taken: [],
@@ -747,24 +862,19 @@ describe("pi.sendUserInput", () => {
 			transformContext: exposeAliasNotices,
 			responses: [
 				async (_context, options) => {
-					try {
-						opened.resolve();
-						const { liveSteering, signal } = options ?? {};
-						if (!liveSteering || !signal) throw new Error("Expected live steering");
-						await liveSteering.wait(signal);
-						const claim = await liveSteering.claim(signal);
-						if (!claim) throw new Error("Expected the provider to take the first steer");
-						claim.accept();
-						accepted.resolve(claim.messages.map(messageText).join("\n"));
-						await liveSteering.wait(signal);
-						const rejected = await liveSteering.claim(signal);
-						if (!rejected) throw new Error("Expected a second steer to reject");
-						rejected.reject();
-						return { content: [{ type: "toolCall", id: "live-task", name: "task", arguments: { agent: "m1" } }] };
-					} catch (error) {
-						accepted.reject(error);
-						throw error;
-					}
+					opened.resolve();
+					const { liveSteering, signal } = options ?? {};
+					if (!liveSteering || !signal) throw new Error("Expected live steering");
+					await liveSteering.wait(signal);
+					const claim = await liveSteering.claim(signal);
+					if (!claim) throw new Error("Expected the provider to take the first steer");
+					claim.accept();
+					accepted.resolve(claim.messages.map(messageText).join("\n"));
+					await liveSteering.wait(signal);
+					const rejected = await liveSteering.claim(signal);
+					if (!rejected) throw new Error("Expected a second steer to reject");
+					rejected.reject();
+					return { content: [{ type: "toolCall", id: "live-task", name: "task", arguments: { agent: "m1" } }] };
 				},
 			],
 		});
@@ -800,11 +910,12 @@ describe("pi.sendUserInput", () => {
 				},
 			},
 		]);
+		using _nativeDialect = useNativeDialect();
 		const running = session.prompt("start a live response");
 		try {
-			await opened.promise;
+			await waitForPhase(opened.promise, running, "the live response");
 			await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG });
-			const liveText = await accepted.promise;
+			const liveText = await waitForPhase(accepted.promise, running, "live steering acceptance");
 			expect(liveText).toContain(`${TARGET} <model agent="m1"`);
 			expect(liveText).toContain("Now available:");
 			expect(session.getSessionAgents()).toEqual([]);
@@ -831,9 +942,11 @@ describe("pi.sendUserInput", () => {
 					.filter(entry => entry.type === "custom" && entry.customType === MODEL_MENTION_ENTRY_TYPE),
 			).toHaveLength(2);
 		} finally {
-			if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
-			await running;
-			await accepted.promise.catch(() => {});
+			try {
+				if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+			} finally {
+				await running;
+			}
 		}
 	});
 
@@ -850,56 +963,51 @@ describe("pi.sendUserInput", () => {
 				Promise.withResolvers<string[]>(),
 				Promise.withResolvers<string[]>(),
 			];
-			for (const claim of claims) void claim.promise.catch(() => {});
 			const { api, session, manager, mock } = await start({
 				transformContext: exposeAliasNotices,
 				responses: [
 					async (_context, options) => {
-						try {
-							opened.resolve();
-							const { liveSteering, signal } = options ?? {};
-							if (!liveSteering || !signal) throw new Error("Expected live steering");
-							for (const [index, outcome] of claims.entries()) {
-								await liveSteering.wait(signal);
-								const claim = await liveSteering.claim(signal);
-								if (!claim) throw new Error(`No live claim at index ${index}`);
-								if (index === 2) {
-									claim.reject();
-									// The rejected notice must be prepared again with the settings
-									// of its actual delivery, not the settings in this offer.
-									cfgTaskDisabledAgents.override(session.settings, disabledAfterFirst ? ["m1", "m2"] : ["m2"]);
-								} else {
-									claim.accept();
-									if (index === 0) {
-										cfgTaskDisabledAgents.override(session.settings, disabledAfterFirst ? ["m1"] : []);
-									}
+						opened.resolve();
+						const { liveSteering, signal } = options ?? {};
+						if (!liveSteering || !signal) throw new Error("Expected live steering");
+						for (const [index, outcome] of claims.entries()) {
+							await liveSteering.wait(signal);
+							const claim = await liveSteering.claim(signal);
+							if (!claim) throw new Error(`No live claim at index ${index}`);
+							if (index === 2) {
+								claim.reject();
+								// The rejected notice must be prepared again with the settings
+								// of its actual delivery, not the settings in this offer.
+								cfgTaskDisabledAgents.override(session.settings, disabledAfterFirst ? ["m1", "m2"] : ["m2"]);
+							} else {
+								claim.accept();
+								if (index === 0) {
+									cfgTaskDisabledAgents.override(session.settings, disabledAfterFirst ? ["m1"] : []);
 								}
-								outcome.resolve(claim.messages.map(messageText));
 							}
-							return { content: ["first response"] };
-						} catch (error) {
-							for (const outcome of claims) outcome.reject(error);
-							throw error;
+							outcome.resolve(claim.messages.map(messageText));
 						}
+						return { content: ["first response"] };
 					},
 				],
 			});
 			cfgTaskDisabledAgents.override(session.settings, initiallyDisabled ? ["m1"] : []);
+			using _nativeDialect = useNativeDialect();
 			const running = session.prompt("start a live response");
 			try {
-				await opened.promise;
+				await waitForPhase(opened.promise, running, "the live response");
 				await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG });
-				const first = await claims[0]!.promise;
+				const first = await waitForPhase(claims[0]!.promise, running, "the first live claim");
 				expect(first.filter(text => text.includes(agentNoticeMarker))).toHaveLength(initiallyDisabled ? 0 : 1);
 				expect(first.join("\n")).toContain(`${TARGET} <model agent="m1"`);
 				await api.sendUserInput(`${OTHER} ^${selector}`, { tag: OTHER_TAG });
-				const second = await claims[1]!.promise;
+				const second = await waitForPhase(claims[1]!.promise, running, "the second live claim");
 				expect(second.filter(text => text.includes(agentNoticeMarker))).toHaveLength(initiallyDisabled ? 1 : 0);
 				expect(second.join("\n")).toContain(`${OTHER} <model agent="m1"`);
 				expect(readModelMentions(manager.getBranch())).toEqual([]);
 
 				await api.sendUserInput(`rejected steer ^${independentSelector}`, { tag: "bridge-msg-3" });
-				const rejected = await claims[2]!.promise;
+				const rejected = await waitForPhase(claims[2]!.promise, running, "the rejected live claim");
 				expect(rejected.filter(text => text.includes(agentNoticeMarker))).toEqual([
 					expect.stringContaining(independentSelector),
 				]);
@@ -925,9 +1033,11 @@ describe("pi.sendUserInput", () => {
 					expect.objectContaining({ agent: "m2", selector: independentSelector }),
 				]);
 			} finally {
-				if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
-				await running;
-				await Promise.allSettled(claims.map(claim => claim.promise));
+				try {
+					if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+				} finally {
+					await running;
+				}
 			}
 		},
 	);
@@ -939,32 +1049,29 @@ describe("pi.sendUserInput", () => {
 			transformContext: exposeAliasNotices,
 			responses: [
 				async (_context, options) => {
-					try {
-						opened.resolve();
-						const { liveSteering, signal } = options ?? {};
-						if (!liveSteering || !signal) throw new Error("Expected live steering");
-						await liveSteering.wait(signal);
-						const claim = await liveSteering.claim(signal);
-						if (!claim) throw new Error("No live claim to withdraw");
-						claim.accept();
-						accepted.resolve(claim.messages.map(messageText));
-						return { content: ["working"], delayMs: 60_000 };
-					} catch (error) {
-						accepted.reject(error);
-						throw error;
-					}
+					opened.resolve();
+					const { liveSteering, signal } = options ?? {};
+					if (!liveSteering || !signal) throw new Error("Expected live steering");
+					await liveSteering.wait(signal);
+					const claim = await liveSteering.claim(signal);
+					if (!claim) throw new Error("No live claim to withdraw");
+					claim.accept();
+					accepted.resolve(claim.messages.map(messageText));
+					return { content: ["working"], delayMs: 60_000 };
 				},
 			],
 		});
+		using _nativeDialect = useNativeDialect();
 		const running = session.prompt("start a live response");
+		let aborting: Promise<void> | undefined;
 		try {
-			await opened.promise;
+			await waitForPhase(opened.promise, running, "the live response");
 			await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG });
-			const live = await accepted.promise;
+			const live = await waitForPhase(accepted.promise, running, "live steering acceptance");
 			const notice = live.find(text => text.includes(agentNoticeMarker));
 			expect(notice).toContain(selector);
 			const result = session.withdrawQueued([TAG], { forInterrupt: true });
-			const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+			aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
 			expect(result.withdrawn).toEqual([expect.objectContaining({ tag: TAG, state: "liveSteered" })]);
 			await aborting;
 			await running;
@@ -980,9 +1087,12 @@ describe("pi.sendUserInput", () => {
 			expect(next).not.toContain(notice);
 			expect(next.join("\n")).not.toContain(TARGET);
 		} finally {
-			if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
-			await running;
-			await accepted.promise.catch(() => {});
+			try {
+				if (aborting) await aborting;
+				else if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+			} finally {
+				await running;
+			}
 		}
 	});
 
@@ -1374,6 +1484,7 @@ async function runRpcBridge(
 	inputs: string[] | ((client: RpcBridgeClient) => Promise<void>),
 ): Promise<{ frames: Record<string, unknown>[]; results: unknown[] }> {
 	const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-send-user-input-rpc-${Snowflake.next()}-`));
+	await using _directory = { [Symbol.asyncDispose]: () => removeWithRetries(directory) };
 	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "send-user-input-rpc-agent.ts")], {
 		cwd: directory,
 		env: { PATH: Bun.env.PATH, HOME: directory, TMPDIR: directory, PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
@@ -1381,18 +1492,20 @@ async function runRpcBridge(
 		stdout: "pipe",
 		stderr: "pipe",
 		timeout: 20_000,
+		killSignal: "SIGKILL",
 	});
 	const stderr = new Response(child.stderr).text();
 	const frames: Record<string, unknown>[] = [];
 	const results: unknown[] = [];
-	const reader = readJsonl<unknown>(child.stdout)[Symbol.asyncIterator]();
+	const reading = new AbortController();
+	const reader = readJsonl<unknown>(child.stdout, reading.signal);
 	const send: RpcBridgeClient["send"] = async command => {
 		child.stdin.write(`${JSON.stringify(command)}\n`);
 		await child.stdin.flush();
 	};
 	const isNotify = (frame: Record<string, unknown>): boolean =>
 		frame.type === "extension_ui_request" && frame.method === "notify";
-	const next: RpcBridgeClient["next"] = async match => {
+	const readFrame: RpcBridgeClient["next"] = async match => {
 		for (;;) {
 			const { value: frame, done } = await reader.next();
 			if (done) throw new Error(`RPC bridge ended early: ${await stderr}`);
@@ -1404,6 +1517,8 @@ async function runRpcBridge(
 			if (match(frame)) return frame;
 		}
 	};
+	const next: RpcBridgeClient["next"] = match =>
+		withTimeout(readFrame(match), 10_000, "The RPC bridge did not send the expected frame");
 	const notify: RpcBridgeClient["notify"] = async () => {
 		await next(isNotify);
 		return results.at(-1);
@@ -1417,17 +1532,20 @@ async function runRpcBridge(
 				await notify();
 			}
 		}
-	} catch (error) {
-		child.kill();
-		throw error;
-	} finally {
 		child.stdin.end();
-		await child.exited;
-		await reader.return?.(undefined);
-		await removeWithRetries(directory);
+		await withTimeout(child.exited, 5_000, "The RPC bridge did not exit after stdin closed");
+		await stderr;
+		return { frames, results };
+	} finally {
+		// A frame read may still be pending after its deadline. Stop this child before ending the reader.
+		if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+		try {
+			await child.exited;
+		} finally {
+			reading.abort();
+			await reader.return(undefined);
+		}
 	}
-	await stderr;
-	return { frames, results };
 }
 
 describe("pi.sendUserInput in RPC mode", () => {
@@ -1439,6 +1557,24 @@ describe("pi.sendUserInput in RPC mode", () => {
 			expect.objectContaining({ type: "command_output", text: "Session renamed to Bridge title." }),
 		);
 		expect(frames).toContainEqual(expect.objectContaining({ type: "session_info_update", title: "Bridge title" }));
+	}, 30_000);
+
+	it("forwards a brace-prefixed literal without parsing it as bridge options", async () => {
+		const literal = "{not JSON}";
+		await runRpcBridge(async ({ send, next, directory }) => {
+			await next(frame => frame.type === "ready");
+			await send({ id: "literal", type: "prompt", message: `/bridge ${literal}` });
+			const event = await next(
+				frame =>
+					frame.type === "extension_error" || (frame.type === "extension_ui_request" && frame.method === "notify"),
+			);
+			expect(event).toMatchObject({
+				type: "extension_ui_request",
+				method: "notify",
+				message: JSON.stringify({ handled: "prompt" }),
+			});
+			expect(await Bun.file(path.join(directory, "model-requests.json")).text()).toContain(literal);
+		});
 	}, 30_000);
 
 	it("RPC1: withdraws a tagged steer and aside through a real RPC extension command", async () => {
@@ -1459,7 +1595,11 @@ describe("pi.sendUserInput in RPC mode", () => {
 				[OTHER_TAG, "aside", aside],
 			]) {
 				// The command's notification is published only after sendUserInput queues the actual message.
-				await send({ id: tag, type: "prompt", message: `/bridge ${JSON.stringify({ tag, deliverAs, text })}` });
+				await send({
+					id: tag,
+					type: "prompt",
+					message: `/bridge-options ${JSON.stringify({ tag, deliverAs, text })}`,
+				});
 				expect(await notify()).toEqual({ handled: "prompt" });
 			}
 			await send({ id: "before", type: "get_state" });
@@ -1510,7 +1650,7 @@ describe("pi.sendUserInput in RPC mode", () => {
 			await send({ id: "start", type: "prompt", message: "hold RPC before dequeue" });
 			expect(await command("wait", "/dequeue wait")).toBe("first model started");
 			expect(
-				await command("queue", `/bridge ${JSON.stringify({ tag: TAG, deliverAs: "steer", text: TARGET })}`),
+				await command("queue", `/bridge-options ${JSON.stringify({ tag: TAG, deliverAs: "steer", text: TARGET })}`),
 			).toEqual({ handled: "prompt" });
 			expect(await command("dequeue", "/dequeue release")).toEqual([TAG]);
 			expect(await command("stop", `/withdraw-and-abort ${TAG}`)).toEqual({

@@ -12995,6 +12995,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const baseCtx = this.#createCommandContext();
 		const ctx = {
 			...baseCtx,
+			get withdrawQueued() {
+				return baseCtx.withdrawQueued;
+			},
 			hasQueuedMessages: baseCtx.hasPendingMessages,
 		} as unknown as CustomCommandContext;
 

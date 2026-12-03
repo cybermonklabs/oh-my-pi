@@ -85,11 +85,12 @@ export async function sendSessionUserInput(
 	options?: SendUserInputOptions,
 	host?: SlashCommandHost,
 ): Promise<SendUserInputResult> {
-	const tag = options?.tag;
 	const streamingBehavior = options?.deliverAs ?? "steer";
+	const tag = options?.tag;
 	const admission = tag === undefined ? undefined : session.admitQueuedInput(tag, streamingBehavior);
 	try {
-		const result = await submitUserInput(session, text, options, host, admission);
+		// Keep the origin read inside admission cleanup in case its getter throws.
+		const result = await submitUserInput(session, text, streamingBehavior, tag, options?.origin, host, admission);
 		return admission?.withdrawn ? { handled: "withdrawn" } : result;
 	} catch (error) {
 		if (admission?.withdrawn) return { handled: "withdrawn" };
@@ -102,14 +103,12 @@ export async function sendSessionUserInput(
 async function submitUserInput(
 	session: AgentSession,
 	text: string,
-	options: SendUserInputOptions | undefined,
+	streamingBehavior: NonNullable<SendUserInputOptions["deliverAs"]>,
+	tag: SendUserInputOptions["tag"],
+	origin: SendUserInputOptions["origin"],
 	host: SlashCommandHost | undefined,
 	admission: QueuedInputAdmission | undefined,
 ): Promise<SendUserInputResult> {
-	const streamingBehavior = options?.deliverAs ?? "steer";
-	const tag = options?.tag;
-	// A person's input the extension relays (`origin: "outside"`) ends the cyber-policy hold, as typed input does.
-	const origin = options?.origin;
 	let images: ImageContent[] | undefined;
 
 	// The ingress hook RPC's `prompt` and interactive Enter run before anything else; a handler that

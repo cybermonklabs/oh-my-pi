@@ -91,6 +91,7 @@
 - Withdrawing a tagged prompt while another run holds the agent no longer drops the approved plan reference. Withdrawing the only queued input for a request leaves a pending model-switch notice for the next request without starting an extra turn.
 - A tagged prompt waiting to run uses the latest plan approval, even when the same file was approved again. A withdrawn prompt leaves the previous device-docs deferral intact and does not defer notices for another request.
 - Tagged input that an extension withdraws during prompt setup no longer reappears in the terminal editor.
+- After a host rebind, a retained command or extension handler context withdraws from the same session it aborts. If the new host does not offer withdrawal, the action is `undefined`. `sendUserInput` reads `deliverAs` and `tag` once for admission and queueing.
 - Withdrawing a tagged prompt during usage or credential checks prevents a late fallback from changing the model. A tagged prompt withdrawn while waiting for another run returns before that run finishes.
 - Withdrawing a tagged prompt while vision credentials load skips saving and describing its images. Withdrawing it while an `@file` text read is pending skips recording that file's hashline snapshot.
 - Withdrawing a tagged prompt can stop pre-prompt compaction or model promotion triggered only by that prompt before it publishes a result. Maintenance needed by recorded history still runs, and a write already in progress finishes cleanup.

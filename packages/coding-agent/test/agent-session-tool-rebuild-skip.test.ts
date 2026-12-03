@@ -1299,6 +1299,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			} else {
 				const reconnected: CustomTool = { ...search, parameters: type({ reconnectedLimit: "number" }) };
 				await session.refreshMCPTools([reconnected, fetch]);
+				agent.replaceMessages([...agent.state.messages]);
 			}
 			releaseCompeting.resolve();
 			await competing;

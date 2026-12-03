@@ -42,7 +42,7 @@ import {
 	cfgTaskDisabledAgents,
 	cfgTaskMaxConcurrency,
 } from "@oh-my-pi/pi-coding-agent/task/settings";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { contentText } from "../fixtures/queued-withdrawal";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -830,6 +830,14 @@ describe("task spawn routing", () => {
 		{ mode: "abort", name: "rejects a delayed task when its response aborts before the alias is recorded" },
 		{ mode: "disable", name: "rechecks disabled agents after a live-accepted task waits for its spawn permit" },
 	])("$name", async ({ mode }) => {
+		const previousDialect = Bun.env.PI_DIALECT;
+		using _nativeDialect = {
+			[Symbol.dispose]() {
+				if (previousDialect === undefined) delete Bun.env.PI_DIALECT;
+				else Bun.env.PI_DIALECT = previousDialect;
+			},
+		};
+		delete Bun.env.PI_DIALECT;
 		using temp = TempDir.createSync("@pi-live-task-spawn-");
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mentioned = getBundledModel("anthropic", "claude-opus-4-6")!;
@@ -854,6 +862,7 @@ describe("task spawn routing", () => {
 			return makeResult(options.id ?? "?", { agent: options.agent.name });
 		});
 		const storage = createInMemoryAuthStorage();
+		using _storage = { [Symbol.dispose]: () => storage.close() };
 		storage.keys.setRuntime("anthropic", "test-key");
 		const manager = SessionManager.inMemory(temp.path());
 		const settings = Settings.isolated({
@@ -895,6 +904,7 @@ describe("task spawn routing", () => {
 				},
 			],
 		});
+		await using _session = { [Symbol.asyncDispose]: () => session.dispose() };
 		const mock = createMockModel({
 			responses: [
 				{
@@ -908,29 +918,24 @@ describe("task spawn routing", () => {
 					],
 				},
 				async (_context, options) => {
-					try {
-						liveOpened.resolve();
-						const { liveSteering, signal } = options ?? {};
-						if (!liveSteering || !signal) throw new Error("Expected live steering");
-						await liveSteering.wait(signal);
-						const claim = await liveSteering.claim(signal);
-						if (!claim) throw new Error("Expected to claim the tagged steer");
-						claim.accept();
-						accepted.resolve(claim.messages.map(contentText).join("\n"));
-						return {
-							content: [
-								{
-									type: "toolCall",
-									id: "accepted-alias",
-									name: "task",
-									arguments: { agent: "m1", name: "AcceptedAlias", task: "Use the selected model." },
-								},
-							],
-						};
-					} catch (error) {
-						accepted.reject(error);
-						throw error;
-					}
+					liveOpened.resolve();
+					const { liveSteering, signal } = options ?? {};
+					if (!liveSteering || !signal) throw new Error("Expected live steering");
+					await liveSteering.wait(signal);
+					const claim = await liveSteering.claim(signal);
+					if (!claim) throw new Error("Expected to claim the tagged steer");
+					claim.accept();
+					accepted.resolve(claim.messages.map(contentText).join("\n"));
+					return {
+						content: [
+							{
+								type: "toolCall",
+								id: "accepted-alias",
+								name: "task",
+								arguments: { agent: "m1", name: "AcceptedAlias", task: "Use the selected model." },
+							},
+						],
+					};
 				},
 			],
 			handler: { content: ["done"] },
@@ -945,12 +950,25 @@ describe("task spawn routing", () => {
 			await releaseNextRequest.promise;
 		});
 		const running = session.prompt("Start two tasks.");
+		let aborting: Promise<void> | undefined;
+		function waitForPhase<T>(ready: Promise<T>, label: string): Promise<T> {
+			return withTimeout(
+				Promise.race([
+					ready,
+					running.then(() => {
+						throw new Error(`The run ended before ${label}`);
+					}),
+				]),
+				2_000,
+				`The run did not reach ${label}`,
+			);
+		}
 		try {
-			await liveOpened.promise;
-			await blockerStarted.promise;
+			await waitForPhase(liveOpened.promise, "the live response");
+			await waitForPhase(blockerStarted.promise, "the blocking task");
 			await sendSessionUserInput(session, `Delegate to ^${selector}`, { tag });
-			expect(await accepted.promise).toContain(`(${selector})`);
-			await nextRequestPrepared.promise;
+			expect(await waitForPhase(accepted.promise, "live steering acceptance")).toContain(`(${selector})`);
+			await waitForPhase(nextRequestPrepared.promise, "the next request gate");
 			await pollUntil(() =>
 				session.messages.some(message => message.role === "toolResult" && message.toolCallId === "accepted-alias"),
 			);
@@ -968,7 +986,7 @@ describe("task spawn routing", () => {
 
 			if (mode === "withdraw") {
 				const withdrawn = session.withdrawQueued([tag], { forInterrupt: true });
-				const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+				aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
 				expect(withdrawn.withdrawn).toEqual([expect.objectContaining({ tag, state: "liveSteered" })]);
 				releaseNextRequest.resolve();
 				await aborting;
@@ -978,7 +996,7 @@ describe("task spawn routing", () => {
 					expect.objectContaining({ agent: "m1", selector: replacementSelector }),
 				]);
 			} else if (mode === "abort") {
-				const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+				aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
 				releaseNextRequest.resolve();
 				await aborting;
 				await running;
@@ -1011,12 +1029,10 @@ describe("task spawn routing", () => {
 			releaseBlocker.resolve();
 			removeGate();
 			try {
-				if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
-				await running;
-				await accepted.promise.catch(() => {});
-				await session.dispose();
+				if (aborting) await aborting;
+				else if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
 			} finally {
-				storage.close();
+				await running;
 			}
 		}
 	});

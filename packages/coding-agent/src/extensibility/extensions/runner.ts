@@ -1864,6 +1864,7 @@ export class ExtensionRunner {
 			void this.runtime.sendUserMessage(text, options);
 		};
 		const getSessionModes = () => this.#sessionModes;
+		const runner = this;
 		return {
 			ui: this.#uiForCall(delegation?.toolCallId, delegation?.context?.toolCall?.execution),
 			mode: this.#mode,
@@ -1883,7 +1884,9 @@ export class ExtensionRunner {
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
-			...(this.#withdrawQueuedFn && { withdrawQueued: this.#withdrawQueuedFn }),
+			get withdrawQueued() {
+				return runner.#withdrawQueuedFn;
+			},
 			shutdown: () => this.#shutdownHandler(),
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
@@ -1975,8 +1978,13 @@ export class ExtensionRunner {
 	}
 
 	createCommandContext(): ExtensionCommandContext {
+		const runner = this;
 		return {
 			...this.createContext(),
+			// The spread snapshots the other context properties, but withdrawal follows abort's binding.
+			get withdrawQueued() {
+				return runner.#withdrawQueuedFn;
+			},
 			getContextUsage: () => this.#getContextUsageFn(),
 			waitForIdle: () => this.#waitForIdleFn(),
 			newSession: options => this.#newSessionHandler(options),

@@ -31,21 +31,22 @@ const extension = await loadExtensionFromFactory(
 	pi => {
 		pi.registerCommand("bridge", {
 			handler: async (args, ctx) => {
-				if (args.startsWith("{")) {
-					const input: unknown = JSON.parse(args);
-					if (
-						!isRecord(input) ||
-						typeof input.text !== "string" ||
-						typeof input.tag !== "string" ||
-						(input.deliverAs !== "steer" && input.deliverAs !== "aside")
-					) {
-						throw new Error("Expected tagged steering or aside input");
-					}
-					const result = await pi.sendUserInput(input.text, { tag: input.tag, deliverAs: input.deliverAs });
-					ctx.ui.notify(JSON.stringify(result));
-				} else {
-					ctx.ui.notify(JSON.stringify(await pi.sendUserInput(args)));
+				ctx.ui.notify(JSON.stringify(await pi.sendUserInput(args)));
+			},
+		});
+		pi.registerCommand("bridge-options", {
+			handler: async (args, ctx) => {
+				const input: unknown = JSON.parse(args);
+				if (
+					!isRecord(input) ||
+					typeof input.text !== "string" ||
+					typeof input.tag !== "string" ||
+					(input.deliverAs !== "steer" && input.deliverAs !== "aside")
+				) {
+					throw new Error("Expected tagged steering or aside input");
 				}
+				const result = await pi.sendUserInput(input.text, { tag: input.tag, deliverAs: input.deliverAs });
+				ctx.ui.notify(JSON.stringify(result));
 			},
 		});
 		pi.registerCommand("withdraw", {

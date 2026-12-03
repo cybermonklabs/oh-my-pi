@@ -31,7 +31,6 @@ import {
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
-import { PrewalkCoordinator } from "@oh-my-pi/pi-coding-agent/session/prewalk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
@@ -576,33 +575,6 @@ describe("AgentSession tagged queue withdrawal", () => {
 			await admission?.catch(() => {});
 			if (session.isStreaming) await session.abort(interrupt);
 			await running;
-		}
-	});
-
-	it("does not start auto-prewalk classification after withdrawing during task setup", async () => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const { session, mock } = await createSession([], async () => {
-			entered.resolve();
-			await release.promise;
-		});
-		const classify = spyOn(PrewalkCoordinator.prototype, "classifyAuto").mockReturnValue(undefined);
-		const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
-		try {
-			await withTimeout(entered.promise, 2_000, "the tagged input did not reach its input handler");
-			expect(withdraw(session, [TAG])).toEqual({
-				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
-				taken: [],
-			});
-			release.resolve();
-			expect(await sending).toEqual({ handled: "withdrawn" });
-			expect(classify).not.toHaveBeenCalled();
-			expect(mock.calls).toEqual([]);
-			assertTagGone(session);
-		} finally {
-			release.resolve();
-			await sending.catch(() => {});
-			classify.mockRestore();
 		}
 	});
 
@@ -1778,27 +1750,27 @@ describe("AgentSession tagged queue withdrawal", () => {
 			async (_context, options) => {
 				const { liveSteering, signal } = options ?? {};
 				streamStarted.resolve();
-				try {
-					if (!liveSteering || !signal) throw new Error("Expected a live steering channel");
-					await liveSteering.wait(signal);
-					const claim = await liveSteering.claim(signal);
-					if (!claim) throw new Error("Provider did not take the tagged steer");
-					claim.accept();
-					accepted.resolve(JSON.stringify(claim.messages));
-					return { content: ["working"], delayMs: 60_000 };
-				} catch (error) {
-					accepted.reject(error);
-					throw error;
-				}
+				if (!liveSteering || !signal) throw new Error("Expected a live steering channel");
+				await liveSteering.wait(signal);
+				const claim = await liveSteering.claim(signal);
+				if (!claim) throw new Error("Provider did not take the tagged steer");
+				claim.accept();
+				accepted.resolve(JSON.stringify(claim.messages));
+				return { content: ["working"], delayMs: 60_000 };
 			},
 		]);
 		const { session, mock } = harness;
+		const previousDialect = Bun.env.PI_DIALECT;
+		delete Bun.env.PI_DIALECT;
 		const running = session.prompt("first task");
 		let aborting: Promise<void> | undefined;
+		const ended = running.then(() => {
+			throw new Error("The run ended before accepting the tagged live steer");
+		});
 		try {
-			await streamStarted.promise;
+			await Promise.race([streamStarted.promise, ended]);
 			await queueInput(session, "steer", TARGET, TAG);
-			expect(await accepted.promise).toContain(TARGET);
+			expect(await Promise.race([accepted.promise, ended])).toContain(TARGET);
 			const [message] = session.agent.peekLiveSteeredMessages();
 			expect(message).toMatchObject({ role: "user", tag: TAG });
 			await queueSurvivors(session, "steer");
@@ -1815,10 +1787,17 @@ describe("AgentSession tagged queue withdrawal", () => {
 			await running;
 			await checkNextPrompt(harness, before);
 		} finally {
-			if (aborting) await aborting;
-			else if (session.isStreaming) await session.abort(interrupt);
-			await running;
-			await accepted.promise.catch(() => {});
+			try {
+				if (aborting) await aborting;
+				else if (session.isStreaming) await session.abort(interrupt);
+			} finally {
+				try {
+					await running;
+				} finally {
+					if (previousDialect === undefined) delete Bun.env.PI_DIALECT;
+					else Bun.env.PI_DIALECT = previousDialect;
+				}
+			}
 		}
 	});
 

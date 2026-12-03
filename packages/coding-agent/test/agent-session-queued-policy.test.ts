@@ -803,12 +803,12 @@ describe("queued user delivery policy", () => {
 	it("applies a tagged live steer policy when the accepted input is recorded by the next request", async () => {
 		const { agent, delivered, requests } = setup(undefined, undefined, { companions: false });
 		const opened = Promise.withResolvers<void>();
+		const response = new AbortController();
 		const stream = agent.streamFn;
 		agent.streamFn = async (model, context, options) => {
 			if (requests.length === 0) {
 				const live = options?.liveSteering;
 				if (!live) throw new Error("Live steering was not offered");
-				const response = new AbortController();
 				opened.resolve();
 				await live.wait(response.signal);
 				const claim = await live.claim(response.signal);
@@ -819,10 +819,27 @@ describe("queued user delivery policy", () => {
 			}
 			return stream(model, context, options);
 		};
+		const previousDialect = Bun.env.PI_DIALECT;
+		delete Bun.env.PI_DIALECT;
 		const run = session.prompt("running");
-		await opened.promise;
-		await sendSessionUserInput(session, "tagged live steer", { tag: "live-steer" });
-		await run;
+		try {
+			await Promise.race([
+				opened.promise,
+				run.then(() => {
+					throw new Error("The run ended before opening the live steering channel");
+				}),
+			]);
+			await sendSessionUserInput(session, "tagged live steer", { tag: "live-steer" });
+			await run;
+		} finally {
+			response.abort();
+			try {
+				await run;
+			} finally {
+				if (previousDialect === undefined) delete Bun.env.PI_DIALECT;
+				else Bun.env.PI_DIALECT = previousDialect;
+			}
+		}
 		await session.waitForIdle();
 		expect(requests.map(request => request.systemPrompt)).toEqual([
 			[...BASE, "policy:running", "independent policy"],
