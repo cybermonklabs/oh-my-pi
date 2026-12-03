@@ -5,8 +5,10 @@
  * - finding 12 (from the side rows): a compaction summary under an effort ceiling, which LINUX never sets;
  * - finding 14 (from the runs rows): the fallback receipt of a run during which another model was chosen, which only
  *   a person picking a model mid-run in a LINUX pane reaches.
- * They fail at e23d9142 and at ba438879, and a separate member fixes them later (LINUX-2296 R10). Each runs as an
- * expected failure (`it.failing`): it passes while its assertion fails, and fails once the case is fixed. Each source
+ * They fail at e23d9142 and at ba438879, and a separate member fixes them later (LINUX-2296 R10). The rows of findings
+ * 3 and 14 run as expected failures (`it.failing`): each passes while its assertion fails, and fails once the case is
+ * fixed. Finding 12's rows pass at the round-7 head (the fix of verdict finding S5 removed their cause), so they run as
+ * ordinary rows. Each source
  * file's rows keep their own describe and that file's catalog: `useRouteRows` registers its hooks inside the describe,
  * which scopes them to it.
  */
@@ -189,8 +191,10 @@ describe("c-member-tests rows outside R3: review round 7 triage (e23d9142), side
 		});
 	}
 
-	// Round 7, finding 12, outside R3: a compaction summary under an effort ceiling, which LINUX never sets.
-	it.failing("round 7, finding 12 (exclude over-cap summary routes before comparing deadlines): with a low effort cap, manual compaction ignores a cooling over-cap role model and reports the eligible summary model's deadline", async () => {
+	// Round 7, finding 12, outside R3: a compaction summary under an effort ceiling, which LINUX never sets. It passes at
+	// the round-7 head: the fix of verdict finding S5 (the effort cap no longer exempts a requested candidate,
+	// `src/session/model-router.ts`) removed the cause this finding names, so it runs as an ordinary row.
+	it("round 7, finding 12 (exclude over-cap summary routes before comparing deadlines): with a low effort cap, manual compaction ignores a cooling over-cap role model and reports the eligible summary model's deadline", async () => {
 		expect(modelSupportsEffortCeiling(rows.model("openrouter", "deepseek/deepseek-v4-pro"), Effort.Low)).toBe(false);
 		expect(modelSupportsEffortCeiling(rows.model("openai", "gpt-4o-mini"), Effort.Low)).toBe(true);
 		const { live, calls } = summarySession(
@@ -221,8 +225,8 @@ describe("c-member-tests rows outside R3: review round 7 triage (e23d9142), side
 		expectCooldownStop(stopOfError(compacted.error), MINI_ROUTE, miniEnds);
 	});
 
-	// Round 7, finding 12, outside R3: a compaction summary under an effort ceiling, which LINUX never sets.
-	it.failing("round 7, finding 12 (exclude over-cap summary routes before comparing deadlines): without cooldowns, a low-capped manual compaction does not send a summary request to an over-cap role model", async () => {
+	// Round 7, finding 12, outside R3; fixed with verdict finding S5, as the row above.
+	it("round 7, finding 12 (exclude over-cap summary routes before comparing deadlines): without cooldowns, a low-capped manual compaction does not send a summary request to an over-cap role model", async () => {
 		expect(modelSupportsEffortCeiling(rows.model("openrouter", "deepseek/deepseek-v4-pro"), Effort.Low)).toBe(false);
 		const { live, requests } = summarySession(
 			{},
