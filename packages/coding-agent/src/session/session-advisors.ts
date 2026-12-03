@@ -351,6 +351,13 @@ interface ActiveAdvisor {
 	 * over them until a compaction, a handoff or a new conversation replaces that content.
 	 */
 	refusedRoutes: Set<string>;
+	/**
+	 * Routes the advisor's record site walked away from in the batch being retried: its route hook passes
+	 * over them until the batch ends (served or failed), so a batch whose routes keep failing ends.
+	 */
+	heldRoutes: Set<string>;
+	/** Why the hook passed over the routes before the one it chose: the route change's reason. */
+	routePassReason: string | undefined;
 	/** Set while a route other than the requested one serves; `served` gates `retry_fallback_succeeded`. */
 	routedFallback: { role: string; served: boolean } | undefined;
 	/**
@@ -1634,8 +1641,12 @@ export class SessionAdvisors {
 						advisorRef.pendingCoveredTurn,
 					);
 				},
-				onTurnError: (error, failedMessages, signal) =>
-					this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal),
+				onTurnError: async (error, failedMessages, signal) => {
+					const recovered = await this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal);
+					// A batch the record site gives up on is over: the next batch may take every route again.
+					if (!recovered) advisorRef.heldRoutes.clear();
+					return recovered;
+				},
 				onTurnSuccess: async () => {
 					// Commit the delivered batch so retries of a failed turn stay deduped
 					// while this successful turn's context is persisted once (issue #9553).
@@ -1706,6 +1717,8 @@ export class SessionAdvisors {
 				pendingCoveredTurn: 0,
 				requested: { model: advisorModel, thinkingLevel: advisorThinkingLevel, autoThinking: advisorAutoThinking },
 				refusedRoutes: new Set(),
+				heldRoutes: new Set(),
+				routePassReason: undefined,
 				routedFallback: undefined,
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
@@ -2055,6 +2068,7 @@ export class SessionAdvisors {
 	/** Release refusal pins so the next review may retry the configured primary. */
 	#releaseRefusalPin(advisor: ActiveAdvisor): void {
 		advisor.refusedRoutes.clear();
+		advisor.heldRoutes.clear();
 	}
 
 	/**
@@ -2096,10 +2110,15 @@ export class SessionAdvisors {
 		return candidates;
 	}
 
-	/** Whether `advisor` passes over `model`: it cannot replay the advisor's history, or refused its content. */
+	/**
+	 * Whether `advisor` passes over `model`: it cannot replay the advisor's history, refused its content, or
+	 * is a route the batch walked away from.
+	 */
 	#advisorExcludes(advisor: ActiveAdvisor, model: Model): boolean {
+		const route = formatModelStringWithRouting(model);
 		return (
-			advisor.refusedRoutes.has(formatModelStringWithRouting(model)) ||
+			advisor.refusedRoutes.has(route) ||
+			advisor.heldRoutes.has(route) ||
 			!this.#canReplayAdvisorHistory(advisor, model)
 		);
 	}
@@ -2138,6 +2157,7 @@ export class SessionAdvisors {
 		};
 		switch (answer.kind) {
 			case "model":
+				advisor.routePassReason = answer.passedOver;
 				return serve(answer.candidate.model, answer.candidate.thinkingLevel);
 			case "wait":
 				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
@@ -2168,7 +2188,9 @@ export class SessionAdvisors {
 		const from = formatRetryFallbackSelector(change.from, advisor.thinkingLevel);
 		const role = this.#host.resolveRetryFallbackRole(from, change.from, "advisor") ?? "advisor";
 		advisor.routedFallback = { role, served: false };
-		await this.#host.emitSessionEvent({ type: "retry_fallback_applied", from, to: toRoute, role });
+		const reason = advisor.routePassReason;
+		advisor.routePassReason = undefined;
+		await this.#host.emitSessionEvent({ type: "retry_fallback_applied", from, to: toRoute, role, reason });
 	}
 
 	/**
@@ -2319,7 +2341,11 @@ export class SessionAdvisors {
 				errorMessage: `Advisor request failed: ${message}`,
 			});
 		}
-		if (next.kind === "model" || next.kind === "wait") return true;
+		if (next.kind === "model" || next.kind === "wait") {
+			// The batch does not go back to the route it walked away from, even once its cooldown ends.
+			advisor.heldRoutes.add(currentRoute);
+			return true;
+		}
 		return waitOrDecline();
 	}
 
@@ -2341,6 +2367,7 @@ export class SessionAdvisors {
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+		advisor.heldRoutes.clear();
 	}
 
 	/**
@@ -2413,10 +2440,14 @@ export class SessionAdvisors {
 		signal.throwIfAborted();
 
 		// Preserve this advisor's own thinking level (a configured `model:...:high`
-		// keeps its suffix across a promotion); only the model changes.
+		// keeps its suffix across a promotion); only the model changes. A promotion is a
+		// choice of the advisor's model, as prewalk's is of the session's: it writes the
+		// requested model, so the next batch's route hook starts from it.
 		const advisorThinkingLevel = advisor.thinkingLevel;
 		try {
 			this.#setAdvisorModel(advisor, targetModel, advisorThinkingLevel);
+			advisor.requested = { ...advisor.requested, model: targetModel };
+			advisor.routedFallback = undefined;
 			logger.debug("Advisor context promotion switched model on overflow", {
 				advisor: advisor.name,
 				from: `${currentModel.provider}/${currentModel.id}`,

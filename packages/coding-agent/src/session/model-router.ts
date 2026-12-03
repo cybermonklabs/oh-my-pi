@@ -74,6 +74,8 @@ export interface RouteCandidate {
 	model: Model;
 	spelling?: string;
 	thinkingLevel?: ThinkingLevel;
+	/** The spelling names `:auto`: the route runs at the level auto thinking starts that model on. */
+	autoThinking?: boolean;
 	/** The requested model itself: the effort cap does not pass it over (the session clamps its effort). */
 	requested?: boolean;
 }
@@ -86,7 +88,8 @@ export interface CoolingRoute {
 }
 
 export type RouteAnswer<T extends RouteCandidate> =
-	| { kind: "model"; candidate: T; apiKey: string | undefined }
+	/** `passedOver`: why the first candidate passed over did not serve (no credential, spent usage, a cooldown). */
+	| { kind: "model"; candidate: T; apiKey: string | undefined; passedOver?: string }
 	| { kind: "wait"; cooling: CoolingRoute }
 	| { kind: "blocked"; cooling: CoolingRoute }
 	| { kind: "none" }
@@ -259,10 +262,17 @@ export class ModelRouter {
 	async choose<T extends RouteCandidate>(request: RouteRequest<T>): Promise<RouteAnswer<T>> {
 		const { signal } = request;
 		let soonest: CoolingRoute | undefined;
+		// Why the first candidate passed over did not serve: a route change names it as its reason.
+		let passedOver: string | undefined;
+		const passOver = (reason: string): void => {
+			passedOver ??= reason;
+		};
 		const cooling = (candidate: T): boolean => {
 			const found = this.cooldown(candidate.model, candidate.spelling);
-			if (found && (!soonest || found.untilMs < soonest.untilMs)) soonest = found;
-			return found !== undefined;
+			if (!found) return false;
+			if (!soonest || found.untilMs < soonest.untilMs) soonest = found;
+			passOver(found.cause ? `${found.route} cools (${found.cause})` : `${found.route} cools`);
+			return true;
 		};
 		for (const candidate of request.candidates) {
 			if (signal?.aborted) return ABORTED;
@@ -270,12 +280,13 @@ export class ModelRouter {
 			if (cooling(candidate)) continue;
 			if (request.admits && !(await request.admits(candidate, signal))) {
 				if (signal?.aborted) return ABORTED;
+				passOver(`usage spent for ${formatModelStringWithRouting(candidate.model)}`);
 				continue;
 			}
 			if (request.key === false) {
 				// The host's test may have awaited: a cooldown recorded meanwhile passes the candidate over.
 				if (cooling(candidate)) continue;
-				return { kind: "model", candidate, apiKey: undefined };
+				return { kind: "model", candidate, apiKey: undefined, passedOver };
 			}
 			const apiKey = await abortable(
 				probeModelApiKey(this.#registry, candidate.model, request.keySessionId ?? this.#sessionId(), { signal }),
@@ -284,8 +295,11 @@ export class ModelRouter {
 			if (signal?.aborted) return ABORTED;
 			// A cooldown recorded while the key was read (a sibling's failure) passes the candidate over.
 			if (cooling(candidate)) continue;
-			if (!apiKey) continue;
-			return { kind: "model", candidate, apiKey };
+			if (!apiKey) {
+				passOver(`no credential for ${candidate.model.provider}`);
+				continue;
+			}
+			return { kind: "model", candidate, apiKey, passedOver };
 		}
 		return this.#waitOrBlock(soonest);
 	}

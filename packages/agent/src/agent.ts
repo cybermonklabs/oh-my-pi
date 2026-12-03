@@ -1588,10 +1588,11 @@ export class Agent {
 		if (choice.model === from || signal.aborted) return {};
 		const resumedTail = unpairedToolCallTail(this.#state.messages);
 		this.setModel(choice.model);
-		if (choice.thinkingLevel !== undefined) this.setThinkingLevel(choice.thinkingLevel);
+		if ("thinkingLevel" in choice) this.setThinkingLevel(choice.thinkingLevel);
 		const to = this.#state.model ?? choice.model;
-		await this.#onRouteChange?.({ from, to, signal });
+		const stop = await this.#onRouteChange?.({ from, to, signal });
 		if (resumedTail && !unpairedToolCallTail(this.#state.messages)) this.#state.messages.push(resumedTail);
+		if (stop) return { blocked: stop };
 		return { history: this.#state.messages.slice() };
 	}
 

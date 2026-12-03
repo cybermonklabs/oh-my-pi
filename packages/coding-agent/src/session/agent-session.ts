@@ -259,6 +259,7 @@ import {
 	type ConfiguredThinkingLevel,
 	clampThinkingLevelToCeiling,
 	parseConfiguredThinkingLevel,
+	resolveProvisionalAutoLevel,
 	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
 	toReasoningEffort,
@@ -426,7 +427,7 @@ import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateAp
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice";
 import { CyberPolicyClosure, type CyberPolicyClosureApi, installCyberPolicyGuard } from "./cyber-policy-closure";
 import { installModelCooldownGuard } from "./model-cooldown-guard";
-import { ModelCooldownError, ModelRouter, type RecordedCooldown } from "./model-router";
+import { ModelCooldownError, ModelRouter, type RecordedCooldown, type RouteCandidate } from "./model-router";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { type DateCwdReminderInjector, isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
@@ -1396,6 +1397,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#routeStopped = false;
 	/** The edit mode the agent's model had when the run's hook chose another route; its switch then compares with it. */
 	#routeFromEditMode: EditModeSetting | undefined;
+	/** Why the run's hook passed over the routes before the one it chose: the route change's reason. */
+	#routePassReason: string | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
 	getXdevToolEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
@@ -4968,7 +4971,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const answer = await this.#router.choose({ ...this.#recovery.routeRequest(requested), signal });
 		switch (answer.kind) {
 			case "model":
-				return this.#routeChoice(answer.candidate.model, answer.candidate.thinkingLevel, serving);
+				this.#routePassReason = answer.passedOver;
+				return this.#routeChoice(answer.candidate, serving);
 			case "wait":
 				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
 			case "blocked": {
@@ -4977,20 +4981,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { blocked: stop };
 			}
 			case "none":
-				return this.#routeChoice(requested, undefined, serving);
+				return this.#routeChoice({ model: requested }, serving);
 			case "aborted":
 				// The run ends at its first boundary, as every aborted run does.
 				return { model: serving };
 		}
 	}
 
-	/** The hook's answer for `model`: the agent's own object for the same route (its effort kept), else `model`. */
-	#routeChoice(model: Model, thinkingLevel: ThinkingLevel | undefined, serving: Model): AgentRouteChoice {
+	/**
+	 * The hook's answer for `candidate`: the agent's own object for the same route (its effort kept), else the
+	 * candidate's model at the effort its spelling names (an `:auto` entry: the level auto thinking starts that
+	 * model on), else the requested effort fitted to it.
+	 */
+	#routeChoice(candidate: RouteCandidate, serving: Model): AgentRouteChoice {
+		const { model } = candidate;
 		// The same route keeps the run's effort, as the session set it (auto thinking included).
 		if (formatModelStringWithRouting(model) === formatModelStringWithRouting(serving)) return { model: serving };
+		const named = candidate.autoThinking ? resolveProvisionalAutoLevel(model) : candidate.thinkingLevel;
 		const level = clampThinkingLevelToCeiling(
 			model,
-			thinkingLevel ?? this.#models.thinkingLevel,
+			named ?? this.#models.thinkingLevel,
 			this.#models.thinkingLevelCeiling,
 		);
 		this.#routeFromEditMode = this.#tools.resolveActiveEditMode();
@@ -4999,18 +5009,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Follows a route the run's hook installed (`AgentRouteChange`; the agent already holds `to` and its
-	 * effort): the provider state, the prompt cache key and the system prompt follow the switch, the
-	 * agent's messages become the history `to` reads (rebuilt when the two models stand on different
-	 * compaction boundaries), and that history is compacted to fit `to` when it does not, before the
-	 * run's first request. The requested model stays as it was.
+	 * effort): the provider state, the prompt cache key and the system prompt follow the switch (a return to
+	 * the requested model renders its own prompt again), the agent's messages become the history `to` reads
+	 * (rebuilt when the two models stand on different compaction boundaries), and that history is compacted
+	 * to fit `to` when it does not, before the run's first request. When no compaction can fit it, the run
+	 * ends before any request with `context_overflow`. The requested model stays as it was.
 	 */
-	async #installRoute({ from, to }: { from: Model; to: Model }): Promise<void> {
+	async #installRoute({ from, to }: { from: Model; to: Model }): Promise<AgentRouteStop | undefined> {
 		const previousEditMode = this.#routeFromEditMode ?? this.#tools.resolveActiveEditMode();
 		this.#routeFromEditMode = undefined;
+		const passedOver = this.#routePassReason;
+		this.#routePassReason = undefined;
+		const toRoute = formatModelStringWithRouting(to);
+		const toRequested =
+			this.#requestedModel !== undefined && toRoute === formatModelStringWithRouting(this.#requestedModel);
 		const previousSystemPrompt = [...this.agent.state.systemPrompt];
 		const previousTools = [...this.agent.state.tools];
 		await this.#followModelSwitch(from, to);
-		await this.#tools.syncAfterModelChange(previousEditMode, { retryFallback: true });
+		await this.#tools.syncAfterModelChange(previousEditMode, { retryFallback: !toRequested });
 		// A refusal credit replays the refused request's frozen `system` and `tools`: it holds only while the switch
 		// kept both.
 		const { systemPrompt, tools } = this.agent.state;
@@ -5019,12 +5035,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
 			tools.length === previousTools.length &&
 			tools.every((tool, index) => tool === previousTools[index]);
-		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel, surfaceKept);
-		if (!(await this.#maintenance.fitContextToRoute(to))) {
-			logger.warn("The run's route cannot hold the context, compacted or not", {
-				route: formatModelStringWithRouting(to),
-			});
-		}
+		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel, surfaceKept, passedOver);
+		if (await this.#maintenance.fitContextToRoute(to)) return undefined;
+		const stop: AgentRouteStop = {
+			code: "context_overflow",
+			reason: `The context does not fit ${toRoute}, compacted or not, so the turn ends without a request.`,
+			retryable: false,
+			route: toRoute,
+		};
+		this.emitNotice("error", stop.reason, "model-router");
+		return stop;
 	}
 
 	/**
@@ -5034,6 +5054,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
 		this.#requestedModel = model;
+		// A chosen model is no fallback: the walk's state and any move it still owed a notice for end here.
+		this.#recovery.onRequestedModelChanged();
 		await this.#serveRequestedModel();
 	}
 
@@ -13294,7 +13316,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#turnSetupAbortControllers.add(setupAbort);
 		let runStartedMeanwhile = false;
 		try {
-			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
+			if (!(await this.#runUsageAwarePreflightForNextModelCall())) {
+				// No route may take the turn now: the message stays in the transcript for the next one.
+				if (!options?.callerKeepsMessage && !(await this.#sessionGenerationChanged(sessionGeneration))) {
+					this.#recordWithoutTurn([message]);
+				}
+				return false;
+			}
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();
