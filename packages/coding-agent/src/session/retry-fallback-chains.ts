@@ -15,13 +15,10 @@ import {
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 
-import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
+import { cfgRetryFallbackChains, type RetrySettings } from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
 export type RetryFallbackChains = Record<string, string[]>;
-
-/** Policy controlling restoration of a fallback chain's primary model. */
-export type RetryFallbackRevertPolicy = "never" | "cooldown-expiry";
 
 /**
  * Parsed model selector used by retry fallback resolution. `thinkingLevel`
@@ -399,11 +396,6 @@ export function validateRetryFallbackChains(
 			}
 		}
 	}
-}
-
-/** Returns the configured fallback-primary restoration policy. */
-export function getRetryFallbackRevertPolicy(settings: Settings): RetryFallbackRevertPolicy {
-	return cfgRetryFallbackRevertPolicy.get(settings) === "never" ? "never" : "cooldown-expiry";
 }
 
 /** Whether `retry.fallbackOn` lets a failure walk the fallback chain. */
