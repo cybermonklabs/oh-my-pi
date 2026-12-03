@@ -26,3 +26,8 @@ Serving:
 - rpc-mode get_state.model (state shows what serves).
 - RPC set_model handler writes requested via setModel; returns the model set.
 Not changed (not my files): status line threshold marker (tui component + session/context-usage-runtime) still shows the serving model's threshold, not the chain's.
+
+## Stopped at budget (head ce2950f2 = 567a3e50 merged with v6 2a8d97d2; SrcV6 told)
+- 567a3e50: modes/ readers + docs (settings.md, non-compaction-retry-policy.md, advisor-watchdog.md, extensions.md).
+- No Job at 567a3e50/ce2950f2 yet: run `run-omp-tests.sh --check ce2950f2 srcv6b-m1 test/compaction-chain-reads.test.ts test/interactive-mode-plan-review.test.ts test/rpc-open-session.test.ts ...`.
+Left: sdk.md (resume()/sendCustomMessage throw ModelCooldownError, stop fields; line 278 origin text says outside input ends the hold: wrong now), rpc.md 367 (model_cooldown/context_overflow codes; cyber_policy text), compaction.md (chain-read paragraph after line 66), CHANGELOG entry (Breaking Changes: fallbackRevertPolicy removed, per-run route, cooldowns, recordFailure/cooldownUntil, model_cooldown/context_overflow, maxDelayMs bound).

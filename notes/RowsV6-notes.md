@@ -99,3 +99,12 @@ Standard request, model mini; R4.13 list [opus(no key, cooling 1h by another ses
   R4.11, R5.21: Claude (64k) passed over instead of compacted for -> no request. Sent to SrcV6 with R4.1, R4.8.
 - head-14 (d6e57542 = rows + v6 deb7799d): 70 pass 2 fail (R4.8 source; R5.21 5 s timeout -> 30 s in 814e9648).
 - 814e9648 = rows + v6 9b67c953; Job rowsv6-head-15 (--check).
+- head-15 (814e9648 = rows + v6 9b67c953): 71 pass 1 fail; R4.8 passes. R5.21 (8e65d4c8 reports the state): after Sol's 503
+  (maxRetries 0) the turn ends with requests [sol], no Opus request, no compaction, no stop: record site passes over Opus
+  (needs compaction to fit 64k). Sent to SrcV6. Head branch at 8e65d4c8.
+- GREEN: fdfa82f3 (rows + v6 9f8ff29d): rowsv6-head-17 72 pass 0 fail; check:types fails only in source
+  (src/thread/peer-agent-session.ts requestedModel) and TestsV6 files. Green SHA sent to SrcV6.
+- Final controls at the final row files (8e65d4c8): ba438879 080749c1 rowsv6-ctl-ba43-final 1/16 (row i passes);
+  7f9a840a eab14c27 rowsv6-ctl-7f9a-final 7/24 (14 round-3 fail, row i passes); d7d62f1e 28576585 rowsv6-ctl-d7d6-final 7/27
+  (17 round-4 fail, row i passes); 756d44ac f01a47d6 rowsv6-ctl-756d-final 9/32 (22 round-5 fail; 10 and 17 pass; row i passes).
+- SrcV6 merged fdfa82f3 into v6 at 2a8d97d2; PeerAgentSession.requestedModel fixed in 1ccf291d; SrcV6 runs the rows at its merged head.

@@ -102,3 +102,6 @@ Work tree /legion/scratch/tmp/r2309w/v6-tests (branch v6-tests, from db78ab48). 
 - infra-6974-append-only "model-switch retry.fallbackChains / gpt-6.2-sol (gateway|api.openai.com)" fail at db78ab48 too
   (diag branches legion/LINUX-2309-v6-tests-diag-{head,base}; printed control bodies identical base vs head) -> checking ba438879
   (Job testsv6-infra-sami).
+- h10 at 5113af6b (45735a35): a 771/30, b 788/16 (regressions 37 order, 38 model-route-run-boundary), c 3609/1 (40), types clean.
+- infra-6974 diff found (finding 41): fallback request's system prompt "- Model:" names the requested model, not the route.
+- 441c7724 merge v6 9f8ff29d (37-40, 30, 31; 8 reverted). e18c8692: usage counts +1 (hook read). Jobs h11-{a,b(+infra,cold),c}.
