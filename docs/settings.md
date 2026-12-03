@@ -1062,11 +1062,13 @@ Both are unset by default and accept positive USD amounts; `--warn-cost` and `--
 
 Set `session.maxModelCalls` to a positive integer to limit how many times one prompt's main agent loop can call a model. It is unset by default. `--max-model-calls <n>` overrides it for one run.
 
-Each submission through the session's prompt entry points starts at zero when it claims the agent, whether it comes from a person, an RPC or SDK host, or an Oh My Pi driver. A submission dropped before then leaves the count unchanged. Tool rounds, retries (including `/retry`), recoveries, and runs that drain the message queue keep the count, as do steers and follow-ups taken by a live run. `/new`, `/clear`, and a successful switch to a different session file reset it.
+Each submission through the session's prompt entry points starts at zero when it claims the agent, whether it comes from a person, an RPC or SDK host, or an Oh My Pi driver. A submission dropped before then leaves the count unchanged. Tool rounds, retries (including `/retry`), recoveries, and runs that drain the message queue keep the count, as do steers and follow-ups taken by a live run. `/new`, `/clear`, and a successful switch, fork, or branch to a different session file reset it.
 
 A provider adapter's retry within one model call is part of that call. Compaction and the automatic thinking-level judge do not spend the prompt's limit. Subagent calls do not spend it either: each subagent session applies the setting to its own prompts.
 
 The limit stops the next main-loop call before it is sent. Queued input still goes into the transcript; its drained run is refused under the same limit, and the session settles.
+
+Setting the limit registers a `beforeModelCall` check. If the current run started without such a check, the limit applies from that prompt's next run (for example, a retry) or from the next prompt. If the run already had a check, such as the cost cap's, the limit applies to its next model call. Calls sent before the limit was set do not count.
 
 ### Spotlight experiment
 

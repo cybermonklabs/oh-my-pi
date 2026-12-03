@@ -12,6 +12,8 @@ import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { PRINT_MODE_MODEL_CALL_CAP_EXIT_CODE, runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { encodeRpcFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
@@ -27,6 +29,7 @@ import { guardStreamFn, MODEL_CALL_CAP_NOTICE_SOURCE } from "@oh-my-pi/pi-coding
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgSessionMaxCost, cfgSessionMaxModelCalls } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -44,7 +47,13 @@ const pause: MockResponse = { content: ["Checking the result."], stopDetails: { 
 function createSession(
 	responses: MockHandler[],
 	settings: Settings,
-	options: { model?: Model; judge?: Model; persistent?: boolean; waitForTool?: () => Promise<void> } = {},
+	options: {
+		model?: Model;
+		judge?: Model;
+		persistent?: boolean;
+		waitForTool?: () => Promise<void>;
+		extensionRunner?: (manager: SessionManager, registry: ModelRegistry) => ExtensionRunner;
+	} = {},
 ) {
 	const temp = TempDir.createSync("@omp-model-call-limit-");
 	const auth = createInMemoryAuthStorage();
@@ -76,13 +85,15 @@ function createSession(
 		convertToLlm,
 		streamFn: guardStreamFn(provider.stream, () => session.costGate),
 	});
+	const sessionManager = options.persistent
+		? SessionManager.create(temp.path(), path.join(temp.path(), "sessions"))
+		: SessionManager.inMemory(temp.path());
 	const session: AgentSession = new AgentSession({
 		agent,
 		settings,
 		modelRegistry: registry,
-		sessionManager: options.persistent
-			? SessionManager.create(temp.path(), path.join(temp.path(), "sessions"))
-			: SessionManager.inMemory(temp.path()),
+		sessionManager,
+		extensionRunner: options.extensionRunner?.(sessionManager, registry),
 	});
 	const events: AgentSessionEvent[] = [];
 	const frames: RpcPromptResultFrame[] = [];
@@ -372,8 +383,23 @@ it("(d) uses the live run's remaining call for a follow-up and refuses the next 
 	expect(JSON.stringify(harness.provider.calls[1]?.context.messages)).toContain(followUpText);
 });
 
-it("(e) resets on new, committed switch, and clear, but not on reload or rollback", async () => {
-	await using harness = createSession([answer], makeSettings(1), { persistent: true });
+it("(e) resets on new, committed switch, fork, branch, and clear, but not on reload, rollback, or cancellation", async () => {
+	const runtime = new ExtensionRuntime();
+	const cancelFork = vi.fn(() => ({ cancel: true }));
+	const extension = await loadExtensionFromFactory(
+		api => {
+			api.on("session_before_switch", event => (event.reason === "fork" ? cancelFork() : undefined));
+		},
+		process.cwd(),
+		new EventBus(),
+		runtime,
+		"cancel-fork",
+	);
+	await using harness = createSession([answer], makeSettings(1), {
+		persistent: true,
+		extensionRunner: (manager, registry) =>
+			new ExtensionRunner([extension], runtime, manager.getCwd(), manager, registry),
+	});
 	const { session, provider } = harness;
 	expect((await harness.prompt()).status).toBe("completed");
 	await session.sessionManager.flush();
@@ -402,6 +428,11 @@ it("(e) resets on new, committed switch, and clear, but not on reload or rollbac
 	expect(session.sessionFile).toBe(original);
 	await continueAfter("Rolled-back switch", 1);
 
+	expect(await session.fork()).toBe(false);
+	expect(cancelFork).toHaveBeenCalledTimes(1);
+	expect(session.sessionFile).toBe(original);
+	await continueAfter("Cancelled fork", 1);
+
 	expect(await session.newSession()).toBe(true);
 	await continueAfter("New session", 2);
 
@@ -411,6 +442,46 @@ it("(e) resets on new, committed switch, and clear, but not on reload or rollbac
 
 	expect(await session.resetSessionContext()).toBeDefined();
 	await continueAfter("Cleared context", 4);
+
+	for (const kind of ["whole fork", "entry fork", "branch"] as const) {
+		await using forked = createSession([transient, answer, pause], makeSettings(1, { "retry.enabled": false }), {
+			persistent: true,
+		});
+		const current = forked.session;
+		expect((await forked.prompt()).error?.message).toContain("overloaded_error");
+		await current.sessionManager.flush();
+		const source = current.sessionFile;
+		expect(source).toBeDefined();
+		expect(forked.provider.calls).toHaveLength(1);
+
+		if (kind === "whole fork") {
+			expect(await current.fork()).toBe(true);
+		} else if (kind === "entry fork") {
+			const failed = current.sessionManager
+				.getBranch()
+				.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+			if (!failed) throw new Error("Expected a failed assistant message to fork at");
+			expect(await current.fork(failed.id)).toBe(true);
+		} else {
+			// Branching starts before the selected user message, leaving the failed turn for /retry.
+			const draft = current.sessionManager.appendMessage({
+				role: "user",
+				content: "Revise this prompt",
+				timestamp: Date.now(),
+			});
+			expect((await current.branch(draft)).cancelled).toBe(false);
+		}
+		expect(current.sessionFile).toBeDefined();
+		expect(current.sessionFile).not.toBe(source);
+		expect(await current.retry()).toBe(true);
+		await current.waitForIdle();
+		expect(forked.provider.calls).toHaveLength(2);
+		expect(current.requestCapRefusal).toBeUndefined();
+
+		const eventsBeforeNextPrompt = forked.events.length;
+		expectRefusal(await forked.prompt("next"), forked.events.slice(eventsBeforeNextPrompt), 1);
+		expect(forked.provider.calls).toHaveLength(3);
+	}
 });
 
 it("(f) starts a fresh count for a new prompt after a refusal", async () => {
@@ -440,6 +511,53 @@ it("(g) sends no request when a tool finishes during disposal before the agent a
 	await result;
 	await harness.session.dispose();
 	expect(harness.provider.calls).toHaveLength(1);
+});
+
+it("(h) applies a limit set mid-run to the next run unless a gate is already active", async () => {
+	for (const hasCostGate of [false, true]) {
+		const settings = makeSettings(undefined, {
+			"retry.enabled": false,
+			"session.maxCost": hasCostGate ? 100 : undefined,
+		});
+		const toolStarted = Promise.withResolvers<void>();
+		const finishTool = Promise.withResolvers<void>();
+		await using harness = createSession([callTool("first"), callTool("second"), transient, pause, pause], settings, {
+			waitForTool: () => {
+				toolStarted.resolve();
+				return finishTool.promise;
+			},
+		});
+		const { session, provider, events } = harness;
+		const prompting = harness.prompt();
+		try {
+			await withTimeout(toolStarted.promise, 1000, "First tool did not start");
+			expect(provider.calls).toHaveLength(1);
+			cfgSessionMaxModelCalls.override(settings, 1);
+		} finally {
+			finishTool.resolve();
+		}
+
+		const frame = await prompting;
+		expect(harness.toolExecutions).toEqual(["first", "second"]);
+		if (hasCostGate) {
+			// The first call after registration spends the allowance; the next one is refused.
+			expect(provider.calls).toHaveLength(2);
+			expectRefusal(frame, events, 1);
+			continue;
+		}
+
+		expect(provider.calls).toHaveLength(3);
+		expect(frame.error?.message).toContain("overloaded_error");
+		expect(events.filter(event => event.type === "agent_start")).toHaveLength(1);
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+		expect(provider.calls).toHaveLength(4);
+		expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+
+		const eventsBeforeNextPrompt = events.length;
+		expectRefusal(await harness.prompt("next"), events.slice(eventsBeforeNextPrompt), 1);
+		expect(provider.calls).toHaveLength(5);
+	}
 });
 
 it("preserves the count when the caller steers a live run", async () => {

@@ -12552,6 +12552,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 
+			this.#resetModelCallCount();
 			return true;
 		} finally {
 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
@@ -14642,6 +14643,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
 			await this.#reconcileModeAfterTransition();
+			const sessionFile = this.sessionFile;
+			if (sessionFile && sessionFile !== previousSessionFile) this.#resetModelCallCount();
 			return true;
 		} finally {
 			if (advisorRecordersDetached) {
@@ -14771,7 +14774,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = false;
 			await this.#reconcileModeAfterTransition();
 
-			return { cancelled: false, sessionFile: this.sessionFile };
+			const sessionFile = this.sessionFile;
+			if (sessionFile && sessionFile !== previousSessionFile) this.#resetModelCallCount();
+			return { cancelled: false, sessionFile };
 		} finally {
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
