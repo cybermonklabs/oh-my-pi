@@ -98,6 +98,7 @@ import {
 	cfgModelLoopGuardEnabled,
 	cfgRetry,
 	cfgRetryEnabled,
+	cfgRetryFallbackChains,
 	cfgRetryFallbackNotice,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
@@ -2558,22 +2559,41 @@ export class TurnRecovery {
 		}
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return candidates;
 		const walked: Array<{ selector: string; model: Model }> = [{ selector: requestedSelector, model: requested }];
+		// The session's own role (a list's or a spawn's, recorded with the requested model) leads the requested
+		// model's chains: its own chain key, possibly empty, does not hide the candidates the list gave it.
+		const sessionRole = this.#sessionListRole();
 		for (let index = 0; index < walked.length; index++) {
 			const { selector, model: from } = walked[index];
-			const role = this.resolveRetryFallbackRole(selector, from);
-			if (!role) continue;
-			for (const entry of this.findRetryFallbackCandidates(role, selector, from)) {
-				const model =
-					resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
-					registry.find(entry.provider, entry.id);
-				if (!model || !registry.hasConfiguredAuth(model)) continue;
-				const autoThinking = entry.thinkingLevel === AUTO_THINKING;
-				const thinkingLevel = entry.thinkingLevel === AUTO_THINKING ? undefined : entry.thinkingLevel;
-				if (add({ model, spelling: entry.raw, thinkingLevel, autoThinking }))
-					walked.push({ selector: entry.raw, model });
+			const roles =
+				index === 0 && sessionRole
+					? this.retryFallbackChainKeys(selector, from, { pinnedRole: sessionRole })
+					: this.retryFallbackChainKeys(selector, from);
+			for (const role of roles) {
+				for (const entry of this.findRetryFallbackCandidates(role, selector, from)) {
+					const model =
+						resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
+						registry.find(entry.provider, entry.id);
+					if (!model || !registry.hasConfiguredAuth(model)) continue;
+					const autoThinking = entry.thinkingLevel === AUTO_THINKING;
+					const thinkingLevel = entry.thinkingLevel === AUTO_THINKING ? undefined : entry.thinkingLevel;
+					if (add({ model, spelling: entry.raw, thinkingLevel, autoThinking }))
+						walked.push({ selector: entry.raw, model });
+				}
 			}
 		}
 		return candidates;
+	}
+
+	/**
+	 * The role a list or a spawn installed the requested model's candidates under (`session:list`, a
+	 * `subagent:` role), when the session's last model change records one with a configured chain; a session
+	 * held to its named models answers its own role.
+	 */
+	#sessionListRole(): string | undefined {
+		if (this.#exclusiveRetryFallbackRole !== undefined) return this.#exclusiveRetryFallbackRole;
+		const role = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
+		if (!role || role === "default") return undefined;
+		return Object.hasOwn(cfgRetryFallbackChains.get(this.#host.settings), role) ? role : undefined;
 	}
 
 	/**
@@ -2589,13 +2609,33 @@ export class TurnRecovery {
 	 */
 	routeRequest(requested: Model): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const usageAware = cfgRetryUsageAwareFallback.get(this.#host.settings);
+		const candidates = this.routeCandidates(requested);
+		// A candidate whose window cannot hold the context is passed over while another candidate's can; when none
+		// can, each stays a candidate and the run compacts to fit the route it takes (or stops on the overflow).
+		const fitting = new Map<string, boolean>();
+		const fits = (model: Model): boolean => {
+			const route = formatModelStringWithRouting(model);
+			let fit = fitting.get(route);
+			if (fit === undefined) {
+				fit = this.#host.contextFitsModel(model);
+				fitting.set(route, fit);
+			}
+			return fit;
+		};
+		let someFit: boolean | undefined;
+		const unfit = (model: Model): boolean => {
+			if (fits(model)) return false;
+			someFit ??= candidates.some(candidate => fits(candidate.model));
+			return someFit;
+		};
 		return {
-			candidates: this.routeCandidates(requested),
+			candidates,
 			ceiling: this.#host.thinkingLevelCeiling(),
 			excludes: candidate =>
 				this.#refusedInTurn(candidate.model) ||
 				this.#walkExcludedProvider === candidate.model.provider ||
-				this.#heldRoutes.has(formatModelStringWithRouting(candidate.model)),
+				this.#heldRoutes.has(formatModelStringWithRouting(candidate.model)) ||
+				unfit(candidate.model),
 			admits: usageAware
 				? async (candidate, signal) => {
 						if (this.#host.usageReadForNextCall?.(candidate.model)) return true;
