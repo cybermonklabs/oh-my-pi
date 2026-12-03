@@ -764,7 +764,8 @@ describe("AgentSession message pipeline", () => {
 		const result = await session.convertMessagesToLlm(inputMessages, abortController.signal);
 
 		expect(transformContext).toHaveBeenCalledWith(inputMessages, abortController.signal);
-		expect(convertToLlm).toHaveBeenCalledWith(transformedMessages);
+		// The conversion also gets the route the request goes to (the serving route here), so it builds for that route.
+		expect(convertToLlm.mock.calls[0]?.[0]).toEqual(transformedMessages);
 		expect(result).toEqual(convertedMessages);
 	});
 
