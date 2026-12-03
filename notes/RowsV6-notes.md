@@ -81,3 +81,7 @@ Standard request, model mini; R4.13 list [opus(no key, cooling 1h by another ses
   so the subagent was not started"); R5.17 still passed (B's single failure was retried on B) -> a3a49086 fails B for the whole
   batch. ctl-7f9a-3 (3bb21299): all 14 round-3 tests fail, row (i) passes. head-7 (9c0ec5d4): 61/11, row files type-clean.
 - a3a49086 = rows + v6 1279414f. Jobs rowsv6-head-8 (--check), rowsv6-ctl-756d-4 (ctl 9b716187).
+- Diagnostic rowsv6-diag-756d-r517 (03b2f6af, not a control): at 756d44ac R5.17's advisor went B:low, B:low(fail), A:high, A:high,
+  because a thrown stream error has no assistant failure and recovery returns false (session-advisors.ts:2202), so the batch
+  retried and the pre-batch restore took A at high. 1b71b596 fails B with an error reply (OVERLOADED) so the walk runs.
+  ctl 756d44ac 431820be (rowsv6-ctl-756d-5); head rowsv6-head-9 (--check). head-8 (a3a49086): 63/9.

@@ -88,3 +88,8 @@ Work tree /legion/scratch/tmp/r2309w/v6-tests (branch v6-tests, from db78ab48). 
   credit/listener order q28; hard error wait q29; reserve policy in admits 30; spent credit target hold 31;
   long usage limit provider 32; advisor :auto follows primary 33).
 - Jobs h5-{a,b,c} at 38fce31b running.
+- h5 at 38fce31b: a 759/43, b 793/5/7 skip, c 3610/0/14 + check:types clean.
+- e5f3a67c merge v6 1279414f; 87b0238a: result-summary drops resolvedModelFallbackReason (SrcV6 request), unavailable-model
+  drops the field assert, usage-walk wrap-around test removed (SrcV6 32).
+- h6 at 87b0238a: a 762/39, b 793/5/7 skip, c running. 24/25/28/34 pass. New regression 36 (advisor Codex 429 strikes) sent.
+- Pending at SrcV6: 8, 14, 15?, 18, 19, 20, 21, 26, 27, 29 (same-turn wait), 30-33, 36, aside Esc isTerminal, advisor hop.
