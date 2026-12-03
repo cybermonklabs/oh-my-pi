@@ -3398,11 +3398,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: () => this.sessionId,
 			promptGeneration: () => this.#promptGeneration,
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
-			syncAfterModelChange: previousEditMode => this.#tools.syncAfterModelChange(previousEditMode),
+			syncAfterModelChange: (previousEditMode, options) =>
+				this.#tools.syncAfterModelChange(previousEditMode, options),
 			trackModelSwitch: modelSwitch => this.#tools.trackModelSwitch(modelSwitch),
-			setModelWithProviderSessionReset: async (model, selection = "explicit", onModelSelected) => {
+			setModelWithProviderSessionReset: async (model, selection = "explicit", onModelSelected, isCurrent) => {
 				if (selection === "explicit") this.#prewalk.releaseHandoff();
-				await this.#setModelWithProviderSessionReset(model, onModelSelected);
+				await this.#setModelWithProviderSessionReset(model, onModelSelected, isCurrent);
 			},
 			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
@@ -12069,14 +12070,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const result = this.#tools
 					.trackModelSwitch(async () => {
 						const editMode = this.#tools.resolveActiveEditMode();
-						const restoredRevision = this.#selectModelWithProviderSessionReset(previousModel);
+						const effortChanged = this.thinkingLevel !== level || this.configuredThinkingLevel() !== configured;
+						const restoredRevision = this.#selectModelWithProviderSessionReset(previousModel, () => {
+							// Restore effort before synchronous model_changed subscribers see the model.
+							this.#models.restoreThinkingSnapshot(level, auto, resolved);
+						});
 						const stillRestoring = () =>
 							this.#modelSelectionRevision === restoredRevision &&
 							this.#sessionGeneration === generation &&
 							start.selectionIsCurrent();
 						if (!stillRestoring()) return;
-						const effortChanged = this.thinkingLevel !== level || this.configuredThinkingLevel() !== configured;
-						this.#models.restoreThinkingSnapshot(level, auto, resolved);
 						if (journaled) {
 							this.sessionManager.appendModelChange(
 								`${previousModel.provider}/${previousModel.id}`,
@@ -17183,9 +17186,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #setModelWithProviderSessionReset(model: Model, onModelSelected?: () => void): Promise<void> {
+	async #setModelWithProviderSessionReset(
+		model: Model,
+		onModelSelected?: () => void,
+		isCurrent?: () => boolean,
+	): Promise<void> {
 		const revision = this.#selectModelWithProviderSessionReset(model, onModelSelected);
-		if (revision === this.#modelSelectionRevision) await this.#reconcileModelDependentState(model);
+		if (revision !== this.#modelSelectionRevision || isCurrent?.() === false) return;
+		await this.#reconcileModelDependentState(model, isCurrent);
 	}
 
 	/** Publish model identity synchronously; rebuild its view before the next request. */

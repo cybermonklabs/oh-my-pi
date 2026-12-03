@@ -93,8 +93,9 @@
 - Tagged input that an extension withdraws during prompt setup no longer reappears in the terminal editor.
 - Withdrawing a tagged prompt during usage or credential checks prevents a late fallback from changing the model. A tagged prompt withdrawn while waiting for another run returns before that run finishes.
 - Withdrawing a tagged prompt while vision credentials load skips saving and describing its images. Withdrawing it while an `@file` text read is pending skips recording that file's hashline snapshot.
-- Withdrawing a tagged prompt stops pre-prompt compaction or model promotion triggered only by that prompt, without interrupting maintenance already needed by the session's recorded history.
+- Withdrawing a tagged prompt can stop pre-prompt compaction or model promotion triggered only by that prompt before it publishes a result. Maintenance needed by recorded history still runs, and a write already in progress finishes cleanup.
 - Withdrawing a tagged task keeps the previous auto-prewalk arm and guidance. If the new task already switched back to its planning model, withdrawal restores the previous model and effort in the session and its journal unless a newer selection took over.
+- An auto-prewalk switch for a tagged prompt no longer replaces the archive view or system prompt after a newer model selection. When withdrawal restores the previous model, `model_changed` subscribers see its restored configured and effective effort together with the model.
 - The `bash` tool's `jq` builtin no longer copies input at every filter step, avoiding excessive agent memory use when `jq -s` reads large files.
 - A `/tan` clone revived from disk keeps the spawn policy it ran with before parking, so its first request retains the spawn guidance in `eval`'s description. Older records without a spawn policy still deny spawning.
 - When a resumed session rebuilds its prompt after the cache entry expires, its first request still tells the model about unmounted devices announced in the conversation, even if the rebuild removes other devices from the prompt itself.

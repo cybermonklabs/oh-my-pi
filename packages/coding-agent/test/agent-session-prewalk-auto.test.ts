@@ -9,6 +9,7 @@ import { AUTO_PREWALK_TIMEOUT_MS, type PrewalkRoute } from "@oh-my-pi/pi-coding-
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
+import type { SendUserInputResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -22,6 +23,7 @@ import { EAGER_TODO_PRELUDE_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/sessi
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
@@ -155,6 +157,7 @@ describe("AgentSession auto-prewalk", () => {
 		agentKind?: "main" | "sub";
 		/** Arm prewalk at startup, as `--prewalk`/`prewalk.enabled` (true = the default `@smol` target) or task prewalk would. */
 		startupArm?: boolean | Model;
+		target?: Model;
 		suppressAutoPrewalk?: boolean;
 		persist?: boolean;
 		/** `todo.eager`, which adds a first-turn reminder before the judge answers. */
@@ -164,13 +167,17 @@ describe("AgentSession auto-prewalk", () => {
 
 	function createFixture(responses: MockResponse[], options: FixtureOptions = {}) {
 		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
+		const target = options.target ?? modelOrThrow("claude-sonnet-4-6");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		if (options.judge !== false) authStorage.keys.setRuntime("typesafe", "ts-key");
 		// Only the credentials set here exist. Ambient provider keys (TYPESAFE_API_KEY, OPENROUTER_API_KEY, …) must
 		// neither conjure a native judge nor give the chain a fallback candidate that reaches the network.
 		const credentialed = options.judge === false ? ["anthropic"] : ["anthropic", "typesafe"];
+		if (target.provider !== "anthropic") {
+			authStorage.keys.setRuntime(target.provider, "test-key");
+			credentialed.push(target.provider);
+		}
 		const source = authStorage.keys.source.bind(authStorage.keys);
 		vi.spyOn(authStorage.keys, "source").mockImplementation((provider, sourceOptions) =>
 			credentialed.includes(provider) ? source(provider, sourceOptions) : undefined,
@@ -523,6 +530,23 @@ describe("AgentSession auto-prewalk", () => {
 	});
 
 	describe("one task at a time", () => {
+		function waitForTaggedSetup(
+			ready: Promise<void>,
+			sending: Promise<SendUserInputResult>,
+			stage: string,
+		): Promise<void> {
+			return withTimeout(
+				Promise.race([
+					ready,
+					sending.then(result => {
+						throw new Error(`Tagged input returned ${result.handled} before reaching ${stage}`);
+					}),
+				]),
+				2_000,
+				`Tagged input did not reach ${stage}`,
+			);
+		}
+
 		it.each([
 			["primary", PRIMARY],
 			["direct", DIRECT],
@@ -585,15 +609,35 @@ describe("AgentSession auto-prewalk", () => {
 				});
 			const followUp = "Replace the earlier task";
 			const tag = "bridge-msg-1";
+			const modelChanges: Array<{
+				model: string | undefined;
+				configured: ConfiguredThinkingLevel | undefined;
+				effective: AgentSession["thinkingLevel"];
+			}> = [];
+			const unsubscribe = f.session.subscribe(event => {
+				if (event.type !== "model_changed") return;
+				modelChanges.push({
+					model: f.session.model?.id,
+					configured: f.session.configuredThinkingLevel(),
+					effective: f.session.thinkingLevel,
+				});
+			});
 			const sending = sendSessionUserInput(f.session, followUp, { tag });
 			try {
-				await withTimeout(entered.promise, 2_000, "the replacement did not reach maintenance");
+				await waitForTaggedSetup(entered.promise, sending, "pre-prompt maintenance");
 				expect(f.session.model?.id).toBe(f.primary.id);
 				expect(f.session.withdrawQueued([tag]).withdrawn).toEqual([
 					expect.objectContaining({ state: "admitting" }),
 				]);
 				expect(f.session.model?.id).toBe(originalModel);
 				expect(f.session.configuredThinkingLevel()).toBe(originalEffort);
+				if (handoff) {
+					expect(modelChanges.at(-1)).toEqual({
+						model: originalModel,
+						configured: originalEffort,
+						effective: originalEffort,
+					});
+				}
 				release.resolve();
 				expect(await sending).toEqual({ handled: "withdrawn" });
 				expect(f.requested).toHaveLength(requestsBefore);
@@ -664,9 +708,82 @@ describe("AgentSession auto-prewalk", () => {
 						: [],
 				);
 			} finally {
+				unsubscribe();
 				release.resolve();
+				await sending.catch(() => undefined);
 				maintenance.mockRestore();
-				await sending;
+			}
+		});
+
+		it("keeps the newer archive view when a tagged prewalk switch finishes rendering late", async () => {
+			const executionModel = getBundledModel("openai", "gpt-5.4");
+			if (!executionModel) throw new Error("Expected bundled gpt-5.4");
+			stubJudge([PREWALK, PREWALK]);
+			const f = createFixture(cycle(), { auto: "on", target: executionModel });
+			await f.session.prompt(TASK);
+			expect(f.session.model?.id).toBe(executionModel.id);
+
+			const manager = f.session.sessionManager;
+			const kept = manager.appendMessage({ role: "user", content: "Kept archive turn", timestamp: Date.now() });
+			const marker = "ARCHIVE-PLANNING-REASONING";
+			const summary = `¶user: archived turn\n¶think: ${marker}\n¶ai: archived reply`;
+			const archive: snapcompact.Archive = {
+				frames: [],
+				totalChars: summary.length,
+				truncatedChars: 0,
+				text: summary,
+			};
+			manager.appendCompaction(summary, "Earlier archive", kept, 1_000, {
+				method: "snapcompact",
+				preserveData: { [snapcompact.PRESERVE_KEY]: archive },
+			});
+			f.session.agent.replaceMessages(manager.buildSessionContext().messages);
+			const liveSummary = () => f.session.messages.find(message => message.role === "compactionSummary")?.summary;
+			expect(liveSummary()).toContain(marker);
+
+			const rendering = Promise.withResolvers<void>();
+			const finishRender = Promise.withResolvers<void>();
+			const compact = snapcompact.compact;
+			const render = vi.spyOn(snapcompact, "compact").mockImplementationOnce(async (...args) => {
+				rendering.resolve();
+				await finishRender.promise;
+				return compact(...args);
+			});
+			const preparing = Promise.withResolvers<void>();
+			const finishPreparation = Promise.withResolvers<void>();
+			const maintenance = vi
+				.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
+				.mockImplementationOnce(async () => {
+					preparing.resolve();
+					await finishPreparation.promise;
+				});
+			const tag = "archive-switch";
+			const pending = sendSessionUserInput(f.session, "replace the task", { tag });
+			let selecting: Promise<void> | undefined;
+			try {
+				await waitForTaggedSetup(rendering.promise, pending, "archive rendering");
+				expect(f.session.model?.id).toBe(f.primary.id);
+				selecting = f.session.setModelTemporary(executionModel, Effort.Medium);
+				await withTimeout(selecting, 2_000, "The explicit reader did not finish switching");
+				expect(f.session.model?.id).toBe(executionModel.id);
+				expect(liveSummary()).toContain(marker);
+				finishRender.resolve();
+				await waitForTaggedSetup(preparing.promise, pending, "maintenance after archive rendering");
+				expect(liveSummary()).toContain(marker);
+				expect(f.session.withdrawQueued([tag]).withdrawn).toEqual([
+					expect.objectContaining({ tag, state: "admitting" }),
+				]);
+				finishPreparation.resolve();
+				expect(await pending).toEqual({ handled: "withdrawn" });
+				expect(f.session.model?.id).toBe(executionModel.id);
+				expect(f.session.configuredThinkingLevel()).toBe(Effort.Medium);
+			} finally {
+				f.session.withdrawQueued([tag]);
+				finishRender.resolve();
+				finishPreparation.resolve();
+				await Promise.allSettled([pending, selecting]);
+				render.mockRestore();
+				maintenance.mockRestore();
 			}
 		});
 

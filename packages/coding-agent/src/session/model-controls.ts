@@ -157,7 +157,7 @@ export interface ModelControlsHost {
 	sessionId(): string;
 	promptGeneration(): number;
 	resolveActiveEditMode(): EditModeSetting;
-	syncAfterModelChange(previousEditMode: EditModeSetting): Promise<void>;
+	syncAfterModelChange(previousEditMode: EditModeSetting, options?: { isCurrent?: () => boolean }): Promise<void>;
 	/**
 	 * Runs a model switch, from the agent's switch to the new model through its {@link syncAfterModelChange}, as one
 	 * step that main requests wait for: one sent between the two would go out on the new model with the old prompt.
@@ -167,6 +167,7 @@ export interface ModelControlsHost {
 		model: Model,
 		selection?: "explicit" | "automatic",
 		onModelSelected?: () => void,
+		isCurrent?: () => boolean,
 	): Promise<void>;
 	clearActiveRetryFallback(): void;
 	clearInheritedProviderPromptCacheKey(): void;
@@ -413,8 +414,9 @@ export class ModelControls {
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.trackModelSwitch(async () => {
-			await this.#host.setModelWithProviderSessionReset(targetModel, selection, options?.onModelSelected);
-			if (options?.selectionIsCurrent?.() === false) return;
+			const isCurrent = options?.selectionIsCurrent;
+			await this.#host.setModelWithProviderSessionReset(targetModel, selection, options?.onModelSelected, isCurrent);
+			if (isCurrent?.() === false) return;
 			this.#host.sessionManager.appendModelChange(
 				`${targetModel.provider}/${targetModel.id}`,
 				options?.prewalk
@@ -433,8 +435,9 @@ export class ModelControls {
 			} else {
 				this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
 			}
-			await this.#host.syncAfterModelChange(previousEditMode);
-			if (options?.restore && options.selectionIsCurrent?.() !== false) this.restoreThinkingLevel(thinkingLevel);
+			if (isCurrent?.() === false) return;
+			await this.#host.syncAfterModelChange(previousEditMode, isCurrent && { isCurrent });
+			if (options?.restore && isCurrent?.() !== false) this.restoreThinkingLevel(thinkingLevel);
 		});
 	}
 
