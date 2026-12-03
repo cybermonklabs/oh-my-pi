@@ -643,6 +643,11 @@ export interface SessionMaintenanceHost {
 		thinkingLevel?: ConfiguredThinkingLevel,
 		options?: { ephemeral?: boolean },
 	): Promise<void>;
+	/**
+	 * Ends the run in flight at the boundary of its current turn and goes on in a new run, whose route hook serves
+	 * the requested model. `source` names the continuation.
+	 */
+	continueInNewRun(source: string): void;
 	abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
@@ -3241,8 +3246,11 @@ export class SessionMaintenance {
 		// (checkCompaction) paths. Without this, a long mid-turn tool loop that
 		// crosses the threshold compacts the history (and can hit the no-progress
 		// dead-end on a single oversized turn) on a model that should have just
-		// been promoted to a larger window instead.
+		// been promoted to a larger window instead. The promotion writes the
+		// requested model; the run keeps its route, so it ends at this boundary
+		// and goes on in a new run, whose route hook serves the larger window.
 		if (await this.#promoteContextModel()) {
+			this.#host.continueInNewRun("context-promotion");
 			logger.debug("Mid-run context promotion avoided compaction", {
 				contextTokens,
 				contextWindow,

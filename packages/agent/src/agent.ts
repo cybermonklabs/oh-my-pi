@@ -1766,11 +1766,14 @@ export class Agent {
 	/**
 	 * Ends the run in flight at the turn that is ending, before another model call
 	 * ({@link AgentLoopConfig.endsRunAfterTurn}): a host that hands off to another model at that boundary goes on in a
-	 * new run, whose route hook chooses again. Called from the {@link setOnTurnEnd} callback; with no run in flight it
-	 * does nothing.
+	 * new run, whose route hook chooses again. Called from the {@link setOnTurnEnd} callback or from a tool call of
+	 * that turn. Returns whether a run was in flight; with none it does nothing.
 	 */
-	endRunAfterTurn(): void {
-		if (this.#run) this.#run.endsAfterTurn = true;
+	endRunAfterTurn(): boolean {
+		const run = this.#run;
+		if (!run) return false;
+		run.endsAfterTurn = true;
+		return true;
 	}
 
 	/**

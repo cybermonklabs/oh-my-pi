@@ -1405,8 +1405,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#routeFromEditMode: EditModeSetting | undefined;
 	/** Why the run's hook passed over the routes before the one it chose: the route change's reason. */
 	#routePassReason: string | undefined;
-	/** Set when prewalk ends a run at a turn boundary so the hand-off target serves from the next run's hook. */
-	#pendingPrewalkRunContinue = false;
+	/**
+	 * Set when a choice the run made (prewalk's or plan-yolo's hand-off, a context promotion) ends it at a turn
+	 * boundary ({@link #continueInNewRun}): the continuation's source, so the next run's hook serves that choice.
+	 */
+	#runContinueSource: string | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
 	getXdevToolEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
@@ -3298,10 +3301,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setPlanProposalHandler: handler => this.setPlanProposalHandler(handler),
 			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
 			localProtocolOptions: () => this.#localProtocolOptions(),
-			continueInNewRun: () => {
-				this.#pendingPrewalkRunContinue = true;
-				this.agent.endRunAfterTurn();
-			},
+			continueInNewRun: source => this.#continueInNewRun(source),
 		};
 		this.#prewalk = new PrewalkCoordinator(prewalkHost, {
 			prewalk: config.prewalk,
@@ -4261,6 +4261,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recovery.parseRetryAfterMsFromError(errorMessage, headerRetryAfterMs),
 			setModelTemporary: (model, thinkingLevel, options) =>
 				this.#models.setModelTemporary(model, thinkingLevel, options, "automatic"),
+			continueInNewRun: source => this.#continueInNewRun(source),
 			abort: options => this.abort(options),
 			abortHandoff: () => this.abortHandoff(),
 		};
@@ -6777,8 +6778,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The calls a restored turn skips are its first batch's; nothing later can repeat their ids.
 			this.#restoreSkippedCalls = undefined;
 			this.#restoreSkippedResults.clear();
-			const prewalkRunContinue = this.#pendingPrewalkRunContinue;
-			this.#pendingPrewalkRunContinue = false;
+			const runContinueSource = this.#runContinueSource;
+			this.#runContinueSource = undefined;
 			// A run the route hook ended before any request: its caller reads the stop ({@link #handleAgentEvent}
 			// took it), a retry it continued ends with it, and a fresh persistent session writes its file so
 			// closing before any assistant reply does not lose the prompt the run recorded.
@@ -6892,9 +6893,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (skipPostTurnMaintenance || handoffSpeculation?.timestamp === msg.timestamp) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
 			}
-			if (prewalkRunContinue && !this.#abortInProgress && !this.#isDisposed && eventPromptGeneration === this.#promptGeneration) {
-				maintenanceRoute("prewalk-handoff-next-run");
-				this.#scheduleAgentContinue({ source: "prewalk-handoff", generation: eventPromptGeneration });
+			if (runContinueSource && !this.#abortInProgress && !this.#isDisposed && eventPromptGeneration === this.#promptGeneration) {
+				maintenanceRoute("continue-in-new-run", { source: runContinueSource });
+				this.#scheduleAgentContinue({ source: runContinueSource, generation: eventPromptGeneration });
 				await settleContinuing({ willContinue: true });
 				return;
 			}
@@ -7379,6 +7380,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return { status: "failed", error };
 		}
+	}
+
+	/**
+	 * Ends the run in flight at the boundary of its current turn and goes on in a new run, whose route hook serves
+	 * the requested model: how a choice the run itself makes (a hand-off, a context promotion) takes effect without
+	 * changing the run's route. `source` names the continuation. With no run in flight it does nothing.
+	 */
+	#continueInNewRun(source: string): void {
+		if (this.agent.endRunAfterTurn()) this.#runContinueSource = source;
 	}
 
 	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): void {
