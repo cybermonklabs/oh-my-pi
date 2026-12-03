@@ -2254,6 +2254,12 @@ export interface ExtensionAPI {
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
 	 * harness on their behalf); only such a message ends the session's cyber-policy closure. Unset, the
 	 * message counts as made inside the session. An omp without the option ignores it.
+	 *
+	 * Resolves once the message is delivered: queued, appended or folded, and for a turn this call starts, once
+	 * that turn ends. Rejects when the send fails; for a turn that could go to no model (every model cooling
+	 * past `retry.maxDelayMs`), with a `ModelCooldownError` (`session/model-router`) whose `stop` has `code`,
+	 * `retryable`, `route`, `reason` and, for a cooldown, `retryAtMs`. The message then stays in the session
+	 * for the next turn. The host reports a failed send too, so a caller that does not await loses nothing.
 	 */
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
@@ -2262,7 +2268,7 @@ export interface ExtensionAPI {
 			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 			origin?: InputOrigin;
 		},
-	): void;
+	): Promise<void>;
 
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
@@ -2502,6 +2508,10 @@ export interface ExtensionShortcut {
 
 type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 
+/**
+ * A host's {@link ExtensionAPI.sendMessage}: returns the send, which settles as that method says (the TUI, RPC,
+ * print and ACP hosts do). A handler that returns nothing gives the extension a promise that resolves at once.
+ */
 export type SendMessageHandler = <T = unknown>(
 	message: CustomMessagePayload<T>,
 	/**
@@ -2513,7 +2523,7 @@ export type SendMessageHandler = <T = unknown>(
 	 * interrupt suppression folds into context unless `triggerTurn` is set and no user interrupt came after the send).
 	 */
 	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside"; origin?: InputOrigin },
-) => void;
+) => Promise<void> | void;
 
 /** `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
  *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn. */

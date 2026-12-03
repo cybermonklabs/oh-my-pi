@@ -126,8 +126,6 @@ export interface RowSession {
 	calls: string[];
 	/** The `stop` of each `agent_end` the session emitted (undefined for a run that sent its requests). */
 	stops: Array<RouteStopShape | undefined>;
-	/** Each assistant message the session ended (`message_end`), in order: a failed reply included. */
-	replies: AssistantMessage[];
 }
 
 /** A route stop as the member reports it: `{ code, retryable, route, retryAtMs, reason }`. */
@@ -392,27 +390,25 @@ export function useRouteRows(options: { name: string; extraYml?: string; keyed?:
 			};
 		},
 		/**
-		 * The session's run count, the stop of each run's `agent_end` and each assistant message it ended
-		 * (`message_end`), from its events.
+		 * The session's run count and the stop of each run's `agent_end`, from its events. What a caller reads
+		 * as a turn's outcome is {@link terminalTurn}'s, not an event's message.
 		 */
-		observe(live: AgentSession): Pick<RowSession, "stops" | "replies"> & { run: () => number } {
+		observe(live: AgentSession): Pick<RowSession, "stops"> & { run: () => number } {
 			const stops: RowSession["stops"] = [];
-			const replies: AssistantMessage[] = [];
 			let run = 0;
 			live.subscribe(event => {
 				if (event.type === "agent_start") run++;
 				if (event.type === "agent_end") stops.push(stopOfEvent(event));
-				if (event.type === "message_end" && event.message.role === "assistant") replies.push(event.message);
 			});
-			return { stops, replies, run: () => run };
+			return { stops, run: () => run };
 		},
 		/** Records the requests of a session another entry point built (startup, resume): replaces its agent's stream. */
 		record(live: AgentSession, answer: RowSessionOptions["answer"] = () => OK): RowSession {
 			const requests: RouteRequest[] = [];
 			const calls: string[] = [];
-			const { stops, replies, run } = rows.observe(live);
+			const { stops, run } = rows.observe(live);
 			live.agent.streamFn = rows.recorder(answer, "agent", { requests, calls, run });
-			return { live, sessionManager: live.sessionManager, requests, calls, stops, replies };
+			return { live, sessionManager: live.sessionManager, requests, calls, stops };
 		},
 		/** A session on `options.model` whose fallback chains are `options.chains`. */
 		session(options: RowSessionOptions): RowSession {
@@ -465,7 +461,7 @@ export function useRouteRows(options: { name: string; extraYml?: string; keyed?:
 			const observed = rows.observe(live);
 			run = observed.run;
 			rows.track(live);
-			return { live, sessionManager, requests, calls, stops: observed.stops, replies: observed.replies };
+			return { live, sessionManager, requests, calls, stops: observed.stops };
 		},
 		/**
 		 * A session as startup builds it (`createAgentSession`, with no discovery), over this file's registry and
@@ -538,6 +534,23 @@ export async function rpcPrompt(live: AgentSession, text: string): Promise<RpcPr
 	} finally {
 		unsubscribe();
 	}
+}
+
+/**
+ * A turn's terminal result as its callers read it: the `prompt_result` an RPC client gets ({@link rpcPrompt}),
+ * and what `getLastAssistantMessage()` returns once the session is idle, the reply print mode prints and the
+ * task executor reports. A row asserts these, not the replies the turn's events carried.
+ */
+export interface TerminalResult {
+	prompt: RpcPromptResultFrame;
+	reply: AssistantMessage | undefined;
+}
+
+/** Sends `text` as RPC mode does and records its {@link TerminalResult} once the session is idle. */
+export async function terminalTurn(live: AgentSession, text: string): Promise<TerminalResult> {
+	const prompt = await rpcPrompt(live, text);
+	await live.waitForIdle();
+	return { prompt, reply: live.getLastAssistantMessage() };
 }
 
 /** True once `text` is in a message of the stored branch. */
