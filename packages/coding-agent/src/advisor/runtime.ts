@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentRouteStop } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
@@ -37,6 +37,8 @@ export interface AdvisorAgent {
 	 */
 	rollbackTo?(count: number): void;
 	readonly state: { messages: AgentMessage[]; error?: string };
+	/** The stop the last run ended with when its route hook let no request go out (`Agent.lastRunStop`). */
+	readonly lastRunStop?: AgentRouteStop;
 }
 
 export interface AdvisorRuntimeHost {
@@ -65,27 +67,21 @@ export interface AdvisorRuntimeHost {
 	 */
 	beginAdvisorUpdate?(inProgress: boolean): void;
 	/**
-	 * Called before each batch is sent. Returns false to hold the batch: the advisor's model is on a
-	 * route a cyber-policy refusal closed and no open fallback exists. The runtime keeps the batch and
-	 * sends nothing until {@link AdvisorRuntime.resumeAfterClosedRoute}.
-	 */
-	ensureOpenRoute?(signal: AbortSignal): Promise<boolean>;
-	/** Whether the advisor's model is still on a closed route; read after a hold is set. */
-	isRouteClosed?(): boolean;
-	/**
 	 * Called with the error of every failed advisor turn, before the retry sleep
 	 * or the dropped-after-3 path. Lets the host apply credential-level remedies
 	 * and configured model fallback that the advisor loop cannot perform itself.
-	 * Return `true` after switching models so the same clean batch is retried
-	 * immediately with a fresh failure budget. `failedMessages` contains the
-	 * failed prompt's appended turns before rollback. Errors thrown here are
-	 * logged and swallowed.
+	 * Return `true` after a wait the provider timed (the same clean batch is retried
+	 * with a fresh failure budget), or `"switched"` after the record site routed
+	 * the batch around the failed route: that still counts as one of the batch's
+	 * three failed requests, so a batch whose routes keep failing ends.
+	 * `failedMessages` contains the failed prompt's appended turns before
+	 * rollback. Errors thrown here are logged and swallowed.
 	 */
 	onTurnError?(
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean | undefined> | boolean | undefined;
+	): Promise<boolean | "switched" | undefined> | boolean | "switched" | undefined;
 	/** Called after a successful advisor turn so the host can finish fallback lifecycle reporting. */
 	onTurnSuccess?(): Promise<void> | void;
 	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
@@ -312,8 +308,6 @@ export class AdvisorRuntime {
 	#held: PendingDelta[] = [];
 	#busy = false;
 	#sessionTransitionPaused = false;
-	/** Holding its batches: its model's route is closed by a cyber-policy refusal and has no open fallback. */
-	#heldForClosedRoute = false;
 	#promptInFlight: Promise<void> | undefined;
 	#iterationAbort: AbortController | undefined;
 	#backlog = 0;
@@ -553,7 +547,6 @@ export class AdvisorRuntime {
 			// A paused or held runtime cannot drain until it resumes; release
 			// every waiter, as `pauseForSessionTransition` does for existing ones.
 			this.#sessionTransitionPaused ||
-			this.#heldForClosedRoute ||
 			// An advisor mid-failure/retry must NEVER gate the primary agent:
 			// its backlog cannot drain until the retry cycle resolves, and the
 			// primary would otherwise park for the full catch-up budget.
@@ -683,13 +676,6 @@ export class AdvisorRuntime {
 		if (!this.#sessionTransitionPaused) return;
 		this.#sessionTransitionPaused = false;
 		if (!this.#quotaExhausted && !this.#halted) void this.#drain();
-	}
-
-	/** Send the held batches once a person's prompt ends the cyber-policy closure that held them. */
-	resumeAfterClosedRoute(): void {
-		if (!this.#heldForClosedRoute) return;
-		this.#heldForClosedRoute = false;
-		if (!this.#quotaExhausted && !this.#halted && !this.#sessionTransitionPaused) void this.#drain();
 	}
 
 	/**
@@ -1314,11 +1300,11 @@ export class AdvisorRuntime {
 	}
 
 	async #drain(): Promise<void> {
-		if (this.#busy || this.#sessionTransitionPaused || this.#heldForClosedRoute) return;
+		if (this.#busy || this.#sessionTransitionPaused) return;
 		this.#busy = true;
 		try {
 			this.#syncModelIdentity();
-			while (!this.disposed && !this.#sessionTransitionPaused && !this.#heldForClosedRoute && this.#pending.length) {
+			while (!this.disposed && !this.#sessionTransitionPaused && this.#pending.length) {
 				this.#syncModelIdentity();
 				let popped: PendingDelta[];
 				if (this.#pending[0]?.overflowRecovery) {
@@ -1352,22 +1338,6 @@ export class AdvisorRuntime {
 				if (this.#sessionTransitionPaused) {
 					this.#restoreSeenContextInFlight();
 					this.#pending.unshift(...popped);
-					continue;
-				}
-				// The batch carries the primary's transcript, refused content included: after a
-				// cyber-policy refusal it goes to no OpenAI route. The host walks the advisor to an
-				// open fallback, or the batch is held until a person's next prompt ends the closure.
-				if (this.host.ensureOpenRoute && !(await this.host.ensureOpenRoute(iterationAbort.signal))) {
-					this.#restoreSeenContextInFlight();
-					this.#pending.unshift(...popped);
-					this.#heldForClosedRoute = true;
-					// A person's prompt that ended the closure while the walk above was awaited found
-					// nothing held to resume: read the route again now the hold is set.
-					if (this.host.isRouteClosed?.() === false) {
-						this.#heldForClosedRoute = false;
-						continue;
-					}
-					this.#wakeAllWaiters();
 					continue;
 				}
 				this.#syncModelIdentity();
@@ -1427,6 +1397,11 @@ export class AdvisorRuntime {
 					// as a failed turn so endpoint rejections trip the retry path.
 					const promptError = this.agent.state.error;
 					if (promptError) throw new Error(promptError);
+					// The advisor's route hook let no request go out: every route of its chain is cooling past
+					// `retry.maxDelayMs` (or none can serve). The batch fails with that reason, as any failed
+					// turn does, and sends nothing to a cooling route.
+					const routeStop = this.agent.lastRunStop;
+					if (routeStop) throw new Error(routeStop.reason);
 					// A content-less stop is a deliberate silent review — the documented
 					// verifier behavior ("prefer silence when the agent is on track") — and
 					// completes the turn. Sessions can legitimately have nothing to advise
@@ -1564,11 +1539,11 @@ export class AdvisorRuntime {
 						try {
 							if (!this.#refusalModelsTried.has(refusalModel)) {
 								this.#refusalModelsTried.add(refusalModel);
-								refusalRecovered =
-									(await raceWithSignal(
-										Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-										iterationAbort.signal,
-									)) === true;
+								const answer = await raceWithSignal(
+									Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+									iterationAbort.signal,
+								);
+								refusalRecovered = answer === true || answer === "switched";
 							} else {
 								logger.debug("advisor refusal chain exhausted", { model: refusalModel });
 							}
@@ -1606,12 +1581,14 @@ export class AdvisorRuntime {
 						continue;
 					}
 					let recovered = false;
+					let switched = false;
 					try {
-						recovered =
-							(await raceWithSignal(
-								Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-								iterationAbort.signal,
-							)) === true;
+						const answer = await raceWithSignal(
+							Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+							iterationAbort.signal,
+						);
+						switched = answer === "switched";
+						recovered = answer === true || switched;
 					} catch (hookErr) {
 						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
 					}
@@ -1644,7 +1621,18 @@ export class AdvisorRuntime {
 					// Epoch guard after the async error hook.
 					if (this.#epoch !== epoch) continue;
 					if (recovered) {
-						this.#consecutiveFailures = 0;
+						// A request the record site routed around still failed: it counts toward the batch's three
+						// failed requests, so a batch whose routes keep failing ends. A wait the provider timed does not.
+						this.#consecutiveFailures = switched ? this.#consecutiveFailures + 1 : 0;
+						if (this.#consecutiveFailures >= 3) {
+							logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall");
+							this.#notifyFailureOnce(err);
+							this.#notifyTurnAbandoned();
+							this.#consecutiveFailures = 0;
+							this.#clearSeenContext();
+							this.#noteDroppedBacklog(err);
+							continue;
+						}
 						this.#failureNotified = false;
 						this.#pending.unshift({
 							text: batch(),

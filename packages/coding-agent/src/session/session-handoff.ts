@@ -43,6 +43,11 @@ export interface SessionHandoffHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
+	/**
+	 * The route a side request for `model` goes to: the router's choice over `model`'s chain, made before the request
+	 * is built (it waits within `retry.maxDelayMs`; past it, a `ModelCooldownError`).
+	 */
+	chooseSideRoute(model: Model, signal?: AbortSignal): Promise<Model>;
 	obfuscator(): SecretObfuscator | undefined;
 	model(): Model | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
@@ -117,10 +122,12 @@ export class SessionHandoff {
 		try {
 			throwIfHandoffAborted(handoffSignal);
 
-			const model = this.#host.model();
-			if (!model) {
+			const serving = this.#host.model();
+			if (!serving) {
 				throw new Error("No model selected for handoff");
 			}
+			// The handoff is built for the route that serves it, chosen before anything is built for it.
+			const model = await this.#host.chooseSideRoute(serving, handoffSignal);
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, this.#host.sessionId());
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
