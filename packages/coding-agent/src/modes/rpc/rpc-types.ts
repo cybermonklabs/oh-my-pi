@@ -256,10 +256,9 @@ export interface RpcPromptError {
 	 * `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a
 	 * refusal; resubmitting the same content is refused again.
 	 * `model_cooldown` (retryable): every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent
-	 * nothing; resubmit after `retryAtMs` (`route` names the cooldown that ends soonest). `model_unavailable`: no
-	 * model the turn can use can serve and none is cooling.
+	 * nothing; resubmit after `retryAtMs` (`route` names the cooldown that ends soonest).
 	 */
-	code?: "cost_cap" | "session_busy" | "cyber_policy" | "model_cooldown" | "model_unavailable";
+	code?: "cost_cap" | "session_busy" | "cyber_policy" | "model_cooldown";
 	/** For `model_cooldown`: the route whose cooldown ends soonest (`provider/id` with its `@upstream`). */
 	route?: string;
 	/** For `model_cooldown`: when that cooldown ends (epoch ms). */
