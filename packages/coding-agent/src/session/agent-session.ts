@@ -4973,6 +4973,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#requestedModel;
 	}
 
+	/**
+	 * The route hook of an agent that replays this session's turn on the route that turn ran on (the auto-learn
+	 * capture, `createAutoLearnCaptureRunner`): the router's answer over that one route, its only candidate, since the
+	 * replay's prompt, tools and cache key are built for it. The replay waits for the route's cooldown within
+	 * `retry.maxDelayMs` and ends with the router's stop past it (no request goes out); it never moves to another route.
+	 */
+	async chooseReplayRoute({ model, signal }: AgentRouteRequest): Promise<AgentRouteChoice> {
+		// The replay's own key resolution reads the key, as the replayed turn's did.
+		const answer = await this.#router.choose({ candidates: [{ model, requested: true }], signal, key: false });
+		switch (answer.kind) {
+			case "wait":
+				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
+			case "blocked":
+				return { blocked: this.#router.stopFor(answer.cooling) };
+			default:
+				return { model };
+		}
+	}
+
 	/** The stop the session's last blocked run ended with: its route hook let no request go out. */
 	get lastRouteStop(): AgentRouteStop | undefined {
 		return this.#lastRouteStop;
