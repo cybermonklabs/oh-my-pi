@@ -56,7 +56,7 @@ export interface RpcSkillCommandOptions {
 	tag?: string;
 	/** Owns this input's effects until the skill opens a run or enters a queue. */
 	inputAdmission?: QueuedInputAdmission;
-	/** Recheck for a competing submission when the skill file finishes loading. */
+	/** Track a tagged invocation that started its file read without a competing run. */
 	prepareInput?: PromptOptions["prepareInput"];
 	/** `"outside"` when a person or a client sent the invocation: it ends the session's cyber-policy hold. */
 	origin?: InputOrigin;
@@ -79,8 +79,10 @@ export async function runRpcSkillCommand(
 	if (inputAdmission?.withdrawn) return false;
 	let built = prebuilt;
 	if (!built && (inputAdmission || prepareInput)) {
+		inputAdmission ??= prepareInput?.(false);
+		const finishSkillRead = options.inputAdmission ? undefined : inputAdmission?.trackSkillRead();
 		const loaded = await loadSkillPrompt(invocation.skill, session);
-		inputAdmission ??= prepareInput?.();
+		finishSkillRead?.();
 		if (inputAdmission?.withdrawn) return false;
 		built = session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body, inputAdmission);
 	}

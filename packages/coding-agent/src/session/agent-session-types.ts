@@ -550,6 +550,8 @@ export interface QueuedInputAdmission {
 	readonly signal: AbortSignal;
 	/** Make this input withdrawable once it is preparing for a queue. */
 	track(): void;
+	/** Allow withdrawal during an idle skill's read only behind a competing run. The returned function ends the read. */
+	trackSkillRead(): () => void;
 	/** Stop tracking admission. Transfer staged effects only if the input entered the queue. */
 	finish(admitted?: boolean): void;
 }
@@ -601,8 +603,8 @@ export interface PromptOptions {
 	tag?: string;
 	/** Internal admission shared with the extension input handler. */
 	inputAdmission?: QueuedInputAdmission;
-	/** Prepare a tagged input's effects. Pass whether it is queue-bound if already inside its submission. */
-	prepareInput?: (queueBound?: boolean) => QueuedInputAdmission;
+	/** Prepare a tagged input's effects and track it immediately if it is queue-bound. */
+	prepareInput?: (queueBound: boolean) => QueuedInputAdmission;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */

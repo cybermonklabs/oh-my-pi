@@ -78,7 +78,7 @@ type UserInputRoute = Pick<PromptOptions, "tag" | "origin" | "inputAdmission" | 
 };
 
 function trackLiveQueue(session: AgentSession, route: UserInputRoute): void {
-	if (!route.inputAdmission && (session.isStreaming || session.hasAdmittedSubmission)) {
+	if (!route.inputAdmission && session.hasRunInProgress) {
 		route.inputAdmission = route.prepareInput?.(true);
 	}
 }
@@ -100,12 +100,12 @@ export async function sendSessionUserInput(
 	const prepareInput: PromptOptions["prepareInput"] =
 		tag === undefined
 			? undefined
-			: (queueBound = session.isStreaming || session.hasAdmittedSubmission) => {
+			: queueBound => {
 					admission = session.createQueuedInputAdmission(tag, streamingBehavior);
 					if (queueBound) admission.track();
 					return admission;
 				};
-	if (prepareInput && (session.isStreaming || session.hasAdmittedSubmission)) prepareInput(true);
+	if (prepareInput && session.hasRunInProgress) prepareInput(true);
 	try {
 		// Keep the origin read inside admission cleanup in case its getter throws.
 		const route: UserInputRoute = {

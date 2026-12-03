@@ -170,6 +170,7 @@ describe("pi.sendUserInput", () => {
 		/** An `input` handler the bridge extension registers. */
 		onInput?: (event: InputEvent) => InputEventResult | undefined | Promise<InputEventResult | undefined>;
 		secondInput?: (event: InputEvent) => InputEventResult | undefined;
+		onDeploy?: () => Promise<void>;
 		beforeAgentStart?: (text: string) => Promise<void>;
 		customCommands?: LoadedCustomCommand[];
 		/** The model's scripted replies, one per turn. */
@@ -192,6 +193,7 @@ describe("pi.sendUserInput", () => {
 				pi.registerCommand("deploy", {
 					handler: async args => {
 						deployRuns.push(args);
+						await options?.onDeploy?.();
 					},
 				});
 				if (options?.inspectWithdrawal) {
@@ -489,6 +491,78 @@ describe("pi.sendUserInput", () => {
 		expect(deployRuns).toEqual(["staging"]);
 		expect(userTurns(started)).toHaveLength(0);
 		expect(session.messages.some(message => message.role === "assistant")).toBe(false);
+	});
+
+	it("opens a tagged Send while a local extension command is still waiting", async () => {
+		const commandEntered = Promise.withResolvers<void>();
+		const releaseCommand = Promise.withResolvers<void>();
+		const inputEntered = Promise.withResolvers<void>();
+		const releaseInput = Promise.withResolvers<void>();
+		const openingSetup = Promise.withResolvers<void>();
+		const releaseOpening = Promise.withResolvers<void>();
+		const commandTag = "local-command";
+		const { api, session, started, manager, mock, deployRuns } = await start({
+			onDeploy: async () => {
+				commandEntered.resolve();
+				await releaseCommand.promise;
+			},
+			onInput: async event => {
+				if (event.text !== TARGET) return;
+				inputEntered.resolve();
+				await releaseInput.promise;
+			},
+			beforeAgentStart: async text => {
+				if (text !== TARGET) return;
+				openingSetup.resolve();
+				await releaseOpening.promise;
+			},
+		});
+		const command = api.sendUserInput("/deploy staging", { tag: commandTag });
+		let sending: Promise<SendUserInputResult> | undefined;
+		try {
+			await waitForPhase(commandEntered.promise, command, "the local command handler");
+			expect(session.hasAdmittedSubmission).toBe(true);
+			expect(session.isStreaming).toBe(false);
+			let settled = false;
+			const settling = session.waitForAdmittedSubmissions().then(() => {
+				settled = true;
+			});
+
+			sending = api.sendUserInput(TARGET, { tag: TAG });
+			await waitForPhase(inputEntered.promise, sending, "the second Send's input handler");
+			expect(session.withdrawQueued([commandTag, TAG])).toEqual({ withdrawn: [], taken: [] });
+			expect(session.withdrawQueued([commandTag, TAG], { forInterrupt: true })).toEqual({
+				withdrawn: [],
+				taken: [],
+			});
+			releaseInput.resolve();
+			await waitForPhase(openingSetup.promise, sending, "the second Send's run setup");
+			expect(session.withdrawQueued([commandTag, TAG])).toEqual({ withdrawn: [], taken: [TAG] });
+			expect(session.withdrawQueued([commandTag, TAG], { forInterrupt: true })).toEqual({
+				withdrawn: [],
+				taken: [TAG],
+			});
+			expect(mock.calls).toEqual([]);
+
+			releaseOpening.resolve();
+			expect(await sending).toEqual({ handled: "prompt" });
+			expect(deployRuns).toEqual(["staging"]);
+			expect(session.hasAdmittedSubmission).toBe(true);
+			expect(settled).toBe(false);
+			expect(userTurns(started).map(tagOf)).toEqual([TAG]);
+			expect(persistedTranscript(manager)).toContainEqual({ tag: TAG, text: TARGET });
+			expect(mock.calls).toHaveLength(1);
+			expect(mock.calls[0]?.context.messages.map(messageText)).toContain(TARGET);
+			releaseCommand.resolve();
+			expect(await command).toEqual({ handled: "command" });
+			await settling;
+			expect(session.hasAdmittedSubmission).toBe(false);
+		} finally {
+			releaseCommand.resolve();
+			releaseInput.resolve();
+			releaseOpening.resolve();
+			await Promise.allSettled([command, sending]);
+		}
 	});
 
 	it("runs extension input handlers first, with source extension, and answers command when one consumes the text", async () => {
@@ -842,19 +916,33 @@ describe("pi.sendUserInput", () => {
 		expect(persisted.map(entry => entry.tag)).toEqual(["msg-4"]);
 	});
 
-	it.each([false, true])("W10d: withdraws a skill (a run opened during its file read: %s)", async late => {
+	it.each([
+		{ competingStage: "already streaming" },
+		{ competingStage: "provider request" },
+		{ competingStage: "turn setup" },
+		{ competingStage: "deferred extension load" },
+	])("W10d: withdraws a skill with its file read held ($competingStage)", async ({ competingStage }) => {
 		const skill = await writeMentionSkill();
 		const streaming = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<void>();
-		const normalizing = Promise.withResolvers<void>();
-		const normalized = Promise.withResolvers<void>();
+		const localStarted = Promise.withResolvers<void>();
+		const releaseLocal = Promise.withResolvers<void>();
 		const input = `/skill:reviewer ${TARGET} ^${selector}`;
-		const image = { type: "image", mimeType: "image/png", data: ONE_PIXEL_PNG } as const;
 		const opener = "first prompt";
+		const starting = Promise.withResolvers<void>();
+		const releaseSetup = Promise.withResolvers<void>();
 		const { api, session, manager, mock, started, withdrawAction } = await start({
 			skills: [skill],
 			inspectWithdrawal: true,
-			onInput: event => (late && event.text === input ? { images: [image] } : undefined),
+			onDeploy: async () => {
+				localStarted.resolve();
+				await releaseLocal.promise;
+			},
+			beforeAgentStart: async text => {
+				if (text !== opener || competingStage !== "turn setup") return;
+				starting.resolve();
+				await releaseSetup.promise;
+			},
 			responses: [
 				async () => {
 					streaming.resolve();
@@ -873,60 +961,66 @@ describe("pi.sendUserInput", () => {
 			if (source === skill.filePath) {
 				const text = file.text.bind(file);
 				file.text = async () => {
-					const body = await text();
+					// Hold the actual file read, before the skill's arguments can be rendered.
 					reading.resolve();
 					await release.promise;
-					return body;
+					return text();
 				};
 			}
 			return file;
 		});
 		const render = spyOn(session, "renderUserSkillPrompt");
-		const normalizeImages = imageLoading.normalizeModelContextImages;
-		const imageBoundary = late ? spyOn(imageLoading, "normalizeModelContextImages") : undefined;
 		let running: Promise<boolean> | undefined;
 		let sending: Promise<SendUserInputResult> | undefined;
+		let local: Promise<SendUserInputResult> | undefined;
 		try {
-			if (!late) {
+			if (competingStage === "already streaming") {
 				running = session.prompt(opener);
 				await waitForPhase(streaming.promise, running, "the first model request");
 			}
 			sending = api.sendUserInput(input, { tag: TAG, origin: "outside" });
 			await waitForPhase(reading.promise, sending, "the skill file read");
-			if (imageBoundary) {
+			if (!running) {
 				expect(session.isStreaming).toBe(false);
 				expect(withdraw([TAG])).toEqual({ withdrawn: [], taken: [] });
+				if (competingStage === "provider request") {
+					local = api.sendUserInput("/deploy staging");
+					await waitForPhase(localStarted.promise, local, "the local command during the read");
+					expect(withdraw([TAG])).toEqual({ withdrawn: [], taken: [] });
+				}
+				if (competingStage === "deferred extension load") {
+					session.setDeferredExtensionLoader(async () => {
+						starting.resolve();
+						await releaseSetup.promise;
+					});
+				}
 				running = session.prompt(opener);
-				await waitForPhase(streaming.promise, running, "the competing model request");
+				const ready = competingStage === "provider request" ? streaming : starting;
+				await waitForPhase(ready.promise, running, competingStage);
 			}
-			session.cyberPolicyClosure.record();
-			if (imageBoundary) {
-				imageBoundary.mockImplementationOnce(async (images, options) => {
-					const result = await normalizeImages(images, options);
-					normalizing.resolve();
-					await normalized.promise;
-					return result;
-				});
-				release.resolve();
-				await waitForPhase(normalizing.promise, sending, "the queued skill's image normalization");
-				expect(readModelMentions(manager.getBranch())).toEqual([]);
-			}
+			const checkPolicyHold = competingStage === "already streaming" || competingStage === "provider request";
+			if (checkPolicyHold) session.cyberPolicyClosure.record();
+			expect(render).not.toHaveBeenCalled();
+			expect(readModelMentions(manager.getBranch())).toEqual([]);
 			expect(withdraw([TAG])).toEqual({
 				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
 				taken: [],
 			});
 			release.resolve();
-			normalized.resolve();
 			expect(await sending).toEqual({ handled: "withdrawn" });
-			expect(render).toHaveBeenCalledTimes(late ? 1 : 0);
-			expect(session.cyberPolicyClosure.active).toBe(true);
+			expect(render).not.toHaveBeenCalled();
+			expect(session.cyberPolicyClosure.active).toBe(checkPolicyHold);
 			assertTagGone(session);
 			expect(pendingInput(session)).toEqual([]);
 			expect(session.agent.hasQueuedAsides?.()).toBe(false);
 			expect(started.map(tagOf)).not.toContain(TAG);
+			releaseSetup.resolve();
+			await waitForPhase(streaming.promise, running, "the competing model request");
 			expect(mock.calls).toHaveLength(1);
 			expect(await api.sendUserInput(OTHER, { tag: OTHER_TAG, origin: "outside" })).toEqual({ handled: "prompt" });
 			expect(session.cyberPolicyClosure.active).toBe(false);
+			releaseLocal.resolve();
+			if (local) expect(await local).toEqual({ handled: "command" });
 			finish.resolve();
 			await running;
 			await session.waitForIdle();
@@ -951,11 +1045,11 @@ describe("pi.sendUserInput", () => {
 			}
 		} finally {
 			release.resolve();
-			normalized.resolve();
+			releaseSetup.resolve();
+			releaseLocal.resolve();
 			finish.resolve();
-			await Promise.allSettled([running, sending]);
+			await Promise.allSettled([running, sending, local]);
 			render.mockRestore();
-			imageBoundary?.mockRestore();
 			fileSpy.mockRestore();
 		}
 	});

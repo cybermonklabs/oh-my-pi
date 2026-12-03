@@ -1197,6 +1197,7 @@ interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
 	/** The record is provisional until this admission hands it to a queue. */
 	modelMentionRecord?: AgentMessage;
 	withdrawn: boolean;
+	requiresCompetingRun?: boolean;
 }
 
 interface AcceptedAliasOwner {
@@ -1936,6 +1937,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  incremented, so `isStreaming` alone cannot tell a host that a submission is admitted. */
 	#admittedSubmissionCount = 0;
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
+	/** Prompt preparation that can open a run, separate from settlement of local command handlers. */
+	readonly #pendingRunSetups = new Set<symbol>();
 	// Wire-level agent_end emission deferred until #promptInFlightCount drops to 0.
 	// Internal extension hooks and post-emit work (auto-retry, auto-compaction, todo
 	// checks in #handleAgentEvent) still fire on the original schedule — only the
@@ -5037,6 +5040,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#admittedSubmissionCount > 0;
 	}
 
+	/** Whether a different submission can queue behind a running or preparing turn. */
+	get hasRunInProgress(): boolean {
+		return this.isStreaming || this.#pendingRunSetups.size > 0;
+	}
+
 	/** The session tree's cost gate; a root session's is replaced on `/new` and on a switch to another saved session. */
 	get costGate(): CostGateApi {
 		return this.#costGate;
@@ -5118,12 +5126,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
+	async #admitSubmission<T>(work: () => Promise<T>, runSetup?: symbol): Promise<T> {
 		this.#admittedSubmissionCount++;
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 			return await this.#inLogContext(work);
 		} finally {
+			if (runSetup !== undefined) this.#pendingRunSetups.delete(runSetup);
 			if (--this.#admittedSubmissionCount === 0 && this.#admittedSubmissionsSettled) {
 				const settled = this.#admittedSubmissionsSettled;
 				this.#admittedSubmissionsSettled = undefined;
@@ -11123,7 +11132,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return true;
 		}
-		return this.#admitSubmission(() => this.#prompt(text, options));
+		const runSetup = Symbol();
+		const mayRunLocalCommand =
+			options?.expandPromptTemplates !== false && options?.runCommands !== false && text.startsWith("/");
+		if (!mayRunLocalCommand && !this.isStreaming && !options?.inputAdmission?.withdrawn) {
+			this.#pendingRunSetups.add(runSetup);
+		}
+		return this.#admitSubmission(() => this.#prompt(text, options, runSetup), runSetup);
 	}
 
 	/**
@@ -11227,7 +11242,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	async #prompt(text: string, options?: PromptOptions): Promise<boolean> {
+	async #prompt(text: string, options: PromptOptions | undefined, runSetup: symbol): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
 		// Stamp the operator's submission instant before ANY async preprocessing —
 		// command execution, image normalization, vision-model description — so the
@@ -11255,9 +11270,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Locally handled commands and failed dispatches release that claim.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, runSetup);
 			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, runSetup);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -11286,6 +11301,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		submittedAt: number,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		runSetup: symbol,
 	): Promise<boolean> {
 		let admission = options?.inputAdmission;
 		if (admission?.withdrawn) return false;
@@ -11346,6 +11362,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		// A slash command that returns prompt text starts preparing a run only now, after its handler.
+		if (!this.isStreaming) this.#pendingRunSetups.add(runSetup);
+
 		// An idle submission may still lose the run during image preparation. Keep
 		// its model mentions provisional until it opens a run or joins a queue.
 		admission ??= options?.prepareInput?.(false);
@@ -11380,6 +11399,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// session holds a steer for its next run when asked to (PromptOptions.idleSteer).
 		const heldSteer = options?.streamingBehavior === "steer" && !this.isStreaming ? options.idleSteer : undefined;
 		if (this.isStreaming || heldSteer) {
+			this.#pendingRunSetups.delete(runSetup);
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
 				// Busy because the agent owns a turn: that turn supersedes the interrupted
@@ -11481,6 +11501,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// in-flight increment is visible to every later re-check. (A steer with
 		// `idleSteer` never gets here: the early branch queued or held it.)
 		if (this.isStreaming) {
+			this.#pendingRunSetups.delete(runSetup);
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
@@ -11561,6 +11582,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let dispatched = false;
 		const refusalBeforeDispatch = this.#costCapRefusal;
 		try {
+			this.#pendingRunSetups.delete(runSetup);
 			dispatched = await this.#promptWithMessage(message, expandedText, {
 				...options,
 				followUpBatch: followUps,
@@ -11625,12 +11647,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
 		if (!options?.inputAdmission) this.#endCyberPolicyClosureFrom(options?.origin);
-		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
+		const runSetup = options?.queueOnly ? undefined : Symbol();
+		if (runSetup !== undefined && !this.isStreaming) this.#pendingRunSetups.add(runSetup);
+		return this.#admitSubmission(() => this.#promptCustomMessage(message, options, runSetup), runSetup);
 	}
 
 	async #promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution" | "tag">,
-		options?: CustomPromptOptions,
+		options: CustomPromptOptions | undefined,
+		runSetup: symbol | undefined,
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
 		const followUps = this.#createPromptFollowUps(options?.followUps);
@@ -11641,9 +11666,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// compaction or before a handoff commits its history.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
+			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps, runSetup);
 			try {
-				return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
+				return await this.#dispatchCustomPrompt(message, options, outcome, followUps, runSetup);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -11680,6 +11705,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options: CustomPromptOptions | undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		runSetup: symbol | undefined,
 	): Promise<boolean> {
 		const admission = options?.inputAdmission;
 		if (admission?.withdrawn) return false;
@@ -11714,6 +11740,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		if (options?.queueOnly || this.isStreaming) {
+			if (runSetup !== undefined) this.#pendingRunSetups.delete(runSetup);
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
 				// Mirrors #dispatchPrompt: busy because the agent owns a turn claims the
@@ -11738,6 +11765,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			outcome.sessionClaimed = true;
 			return true;
 		}
+		if (runSetup !== undefined) this.#pendingRunSetups.add(runSetup);
 
 		const customMessage: CustomMessage<T> = {
 			role: "custom",
@@ -11775,6 +11803,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// content, mirroring #dispatchPrompt; no await sits between this check and
 		// #promptWithMessage's in-flight increment.
 		if (this.isStreaming) {
+			if (runSetup !== undefined) this.#pendingRunSetups.delete(runSetup);
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
@@ -11799,6 +11828,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (inputEffects?.budget) this.#beginInputBudget(inputEffects.budget.value, inputEffects.budget.order);
 		const openingModelNotice = this.#finishOpeningAdmission(admission);
 		if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
+		if (runSetup !== undefined) this.#pendingRunSetups.delete(runSetup);
 		outcome.sessionClaimed = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
@@ -14323,7 +14353,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal: controller.signal,
 			withdrawn: false,
 			track: () => {
+				admission.requiresCompetingRun = false;
 				this.#queuedInputAdmissions.add(admission);
+			},
+			trackSkillRead: () => {
+				admission.requiresCompetingRun = true;
+				this.#queuedInputAdmissions.add(admission);
+				return () => {
+					admission.requiresCompetingRun = false;
+					if (admission.withdrawn || !this.hasRunInProgress) this.#queuedInputAdmissions.delete(admission);
+				};
 			},
 			finish: admitted => {
 				this.#queuedInputAdmissions.delete(admission);
@@ -14465,7 +14504,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		let withdrawnAdmissions: ActiveQueuedInputAdmission[] | undefined;
 		for (const admission of this.#queuedInputAdmissions) {
-			if (!wanted.has(admission.tag)) continue;
+			if (!wanted.has(admission.tag) || (admission.requiresCompetingRun && !this.hasRunInProgress)) continue;
 			admission.withdrawn = true;
 			admission.finish();
 			(withdrawnAdmissions ??= []).push(admission);
