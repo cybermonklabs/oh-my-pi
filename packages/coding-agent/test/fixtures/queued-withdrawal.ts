@@ -16,7 +16,6 @@ export const OTHER = "keep this tagged input";
 export const NOTICE = "hidden notice for the withdrawn input";
 
 export type Delivery = "steer" | "followUp" | "aside";
-// Keep the red tests loadable before the new API exists, without replacing any host action.
 export type WithdrawQueued = NonNullable<ExtensionContext["withdrawQueued"]>;
 export type Queue = WithdrawnQueuedInput["queue"];
 

@@ -829,7 +829,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				context: persisted.text || undefined,
 				reused: true,
 				canCommit,
-				commit: () => this.#commitRecall(generation, persisted.text, false),
+				commit: () => this.#commitRecall(canCommit, persisted.text, false),
 			};
 		}
 		if (this.#skipRecallAfterFailure()) return undefined;
@@ -844,13 +844,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		return {
 			context: context ?? undefined,
 			canCommit,
-			commit: () => this.#commitRecall(generation, context ?? "", true),
+			commit: () => this.#commitRecall(canCommit, context ?? "", true),
 		};
 	}
 
 	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */
-	#commitRecall(generation: number, context: string, persist: boolean): boolean {
-		if (this.#recallGeneration !== generation || this.hasRecalledForFirstTurn) return false;
+	#commitRecall(canCommit: () => boolean, context: string, persist: boolean): boolean {
+		if (!canCommit()) return false;
 		this.hasRecalledForFirstTurn = true;
 		if (context) this.lastRecallSnippet = context;
 		if (persist) {

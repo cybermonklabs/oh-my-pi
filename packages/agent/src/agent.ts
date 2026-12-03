@@ -458,7 +458,7 @@ interface CursorToolResultEntry {
 
 interface QueuedMessageDelivery {
 	queue: QueuedMessageQueue;
-	controller: AbortController | undefined;
+	readonly controller: AbortController | undefined;
 	messages: AgentMessage[];
 	next: number;
 	additional: readonly AgentMessage[];
@@ -473,7 +473,6 @@ interface UndeliveredQueuedBatch {
 
 interface LiveSteeredEntry {
 	message: AgentMessage;
-	controller: AbortController | undefined;
 	delivery: QueuedMessageDelivery;
 	/** Context preparation committed for the batch, carried by its last adopted entry. Never requeued. */
 	additional?: readonly AgentMessage[];
@@ -566,10 +565,10 @@ export class Agent {
 	/** Independent of queue-display records, which may shrink or move to live steering during the run. */
 	#inputPreparations = new WeakMap<AbortController, WeakMap<AgentMessage, AgentInputPreparation>>();
 	#publishedInputPolicies = new WeakMap<AbortController, WeakSet<AgentMessage>>();
-	/** Pending queue-delivery records, with whether the loop has emitted them to the event reader. */
+	/** Pending queue-delivery records for this run, with whether the loop has emitted them to the event reader. */
 	#queuedInputEmissions?: {
 		controller: AbortController;
-		emitted: Map<AgentMessage, boolean | readonly AgentMessage[]>;
+		emitted: WeakMap<AgentMessage, boolean | readonly AgentMessage[]>;
 	};
 	#steeringWaiters = new Set<() => void>();
 	#queuedMessageGrouping?: (previous: AgentMessage, next: AgentMessage) => boolean;
@@ -828,10 +827,10 @@ export class Agent {
 		const intentDescription = this.#intentDescription;
 		const pruneDescriptions = this.prunesToolDescriptions(model);
 		const wire = this.#wireModel(model);
-		const declaration = this.#toolDeclaration(wire);
+		const anthropicWire = wire !== undefined && isAnthropicMessagesModel(wire) ? wire : undefined;
+		const declaration = this.#toolDeclaration(anthropicWire, this.#state.messages);
 		// The sent definitions change the fingerprint only through a declaration.
 		const sentRevision = declaration ? this.#sentToolDefinitions.revision : 0;
-		const anthropicWire = wire !== undefined && isAnthropicMessagesModel(wire) ? wire : undefined;
 		const openAIWire = wire !== undefined && isOpenAIToolsModel(wire) ? wire : undefined;
 		const strictWire = anthropicWire ?? openAIWire;
 		const strictFallback =
@@ -901,8 +900,7 @@ export class Agent {
 		const anthropic = wire && isAnthropicMessagesModel(wire) ? wire : undefined;
 		const openAI = wire && isOpenAIToolsModel(wire) ? wire : undefined;
 		const strictWire = anthropic ?? openAI;
-		const previous =
-			anthropic && anthropicKeepsToolDeclaration(anthropic) ? latestToolDeclaration(context.messages) : undefined;
+		const previous = this.#toolDeclaration(anthropic, context.messages);
 		const tools = previous
 			? anthropicDeclaredTools(context.tools ?? [], context.inactiveTools, previous)
 			: (inBandTools ?? context.tools);
@@ -928,7 +926,9 @@ export class Agent {
 	 */
 	declaredTools(model: Model | undefined): readonly Tool[] {
 		const tools = this.#state.tools;
-		const declaration = this.#toolDeclaration(this.#wireModel(model));
+		const wire = this.#wireModel(model);
+		const anthropicWire = wire !== undefined && isAnthropicMessagesModel(wire) ? wire : undefined;
+		const declaration = this.#toolDeclaration(anthropicWire, this.#state.messages);
 		if (!declaration) return tools;
 		const sentRevision = this.#sentToolDefinitions.revision;
 		const toolKeys = tools.map(toolKeyForPrefix);
@@ -958,14 +958,14 @@ export class Agent {
 	}
 
 	/**
-	 * The declaration the next main request going out as `wire` keeps ({@link latestToolDeclaration}): undefined off
-	 * Anthropic's messages API and on a model that keeps none there ({@link anthropicKeepsToolDeclaration}, which Claude
-	 * Code's experimental-beta kill switch turns off).
+	 * The declaration the next Anthropic messages request keeps from `messages` ({@link latestToolDeclaration}).
+	 * Undefined off that API or on a model that keeps none there ({@link anthropicKeepsToolDeclaration}).
 	 */
-	#toolDeclaration(wire: Model | undefined): RecordedToolDeclaration | undefined {
-		return wire !== undefined && isAnthropicMessagesModel(wire) && anthropicKeepsToolDeclaration(wire)
-			? latestToolDeclaration(this.#state.messages)
-			: undefined;
+	#toolDeclaration(
+		anthropic: Model<"anthropic-messages"> | undefined,
+		messages: readonly AgentMessage[],
+	): RecordedToolDeclaration | undefined {
+		return anthropic && anthropicKeepsToolDeclaration(anthropic) ? latestToolDeclaration(messages) : undefined;
 	}
 
 	/**
@@ -1522,7 +1522,7 @@ export class Agent {
 		if (!controller) return;
 		let inputs = this.#queuedInputEmissions;
 		if (inputs?.controller !== controller) {
-			inputs = this.#queuedInputEmissions = { controller, emitted: new Map() };
+			inputs = this.#queuedInputEmissions = { controller, emitted: new WeakMap() };
 		}
 		for (const message of messages) {
 			if (!inputs.emitted.has(message)) inputs.emitted.set(message, false);
@@ -1535,7 +1535,7 @@ export class Agent {
 		const restored: Record<QueuedMessageQueue, AgentMessage[]> = { steering: [], followUp: [] };
 		// Live steering was taken before anything the run still holds undelivered.
 		this.#liveSteered = this.#liveSteered.filter(entry => {
-			if (entry.controller !== controller) return true;
+			if (entry.delivery.controller !== controller) return true;
 			if (entry.message.role === "user") delete entry.message.liveSteered;
 			restored.steering.push(entry.message);
 			return false;
@@ -1568,7 +1568,7 @@ export class Agent {
 			adopted = true;
 			for (const message of pending) {
 				if (!taken.includes(message)) continue;
-				last = { message, controller: delivery.controller, delivery };
+				last = { message, delivery };
 				this.#liveSteered.push(last);
 			}
 			if (kept.length === 0) {
@@ -1602,19 +1602,19 @@ export class Agent {
 		let keptLive: LiveSteeredEntry[] | undefined;
 		for (let i = 0; i < this.#liveSteered.length; i++) {
 			const entry = this.#liveSteered[i];
-			const { message, controller, additional, delivery } = entry;
+			const { message, additional, delivery } = entry;
 			if (!shouldWithdraw(message)) {
 				keptLive?.push(entry);
 				continue;
 			}
 			keptLive ??= this.#liveSteered.slice(0, i);
 			withdrawn.steering.push(message);
-			this.#suppressRunMessages(controller, [message]);
+			this.#suppressRunMessages(delivery.controller, [message]);
 			if (additional?.length) {
 				// The extra context is attached to the last adopted entry of its delivery.
 				const survivor = keptLive.findLast(other => other.delivery === delivery);
 				if (survivor) survivor.additional = additional;
-				else this.#suppressRunMessages(controller, additional);
+				else this.#suppressRunMessages(delivery.controller, additional);
 			}
 		}
 		if (keptLive) this.#liveSteered = keptLive;
@@ -2800,12 +2800,7 @@ export class Agent {
 					}
 				}
 				this.onInputMessagesEmitted?.(emitted, replacements);
-				if (omitted) {
-					if (inputs && this.#queuedInputEmissions === inputs && inputs.emitted.size === 0) {
-						this.#queuedInputEmissions = undefined;
-					}
-					if (this.#omitQueuedDeliveries(omitted)) this.#emitQueueChanged();
-				}
+				if (omitted && this.#omitQueuedDeliveries(omitted)) this.#emitQueueChanged();
 			},
 			hasSteeringMessages: () =>
 				steeringQueueState(
@@ -2881,13 +2876,7 @@ export class Agent {
 						this.#state.streamMessage = null;
 						this.appendMessage(event.message);
 						const inputs = this.#queuedInputEmissions;
-						if (
-							inputs?.controller === loopAbortController &&
-							inputs.emitted.delete(event.message) &&
-							inputs.emitted.size === 0
-						) {
-							this.#queuedInputEmissions = undefined;
-						}
+						if (inputs?.controller === loopAbortController) inputs.emitted.delete(event.message);
 						break;
 
 					case "tool_execution_start":

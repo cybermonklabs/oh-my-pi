@@ -293,10 +293,7 @@ export class ModelControls {
 						resolveProvisionalAutoLevel(this.#model),
 						this.#thinkingLevelCeiling,
 					)
-				: resolveThinkingLevelForModel(
-						this.#model,
-						clampThinkingLevelToCeiling(this.#model, level, this.#thinkingLevelCeiling),
-					);
+				: this.#resolvePinnedThinkingLevel(level);
 		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
 	}
 

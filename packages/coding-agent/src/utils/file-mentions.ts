@@ -237,6 +237,7 @@ export async function generateFileMentionMessages(
 					continue;
 				}
 				const buffer = await fs.readFile(absolutePath);
+				if (options?.signal?.aborted) return [];
 				if (buffer.length === 0) {
 					continue;
 				}

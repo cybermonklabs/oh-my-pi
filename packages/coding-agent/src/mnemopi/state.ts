@@ -823,7 +823,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const latestPrompt = promptText.trim();
 		if (!latestPrompt) return undefined;
 		const generation = staged ? this.#recallGeneration : ++this.#recallGeneration;
-		const canCommit = () => this.#recallGeneration === generation && !this.hasRecalledForFirstTurn;
+		const canCommit = () => this.#canCommitRecall(generation);
 		// The transcript's recall is history: a resumed session sends it unchanged, so the
 		// prompt cache still matches, and reports what changed since as a new message.
 		const scope = getMnemopiRecallScope(this.config);
@@ -860,12 +860,17 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		};
 	}
 
+	/** A pending recall loses the first-turn slot when another turn supersedes it or the conversation resets. */
+	#canCommitRecall(generation: number): boolean {
+		return this.#recallGeneration === generation && !this.hasRecalledForFirstTurn;
+	}
+
 	/**
 	 * Adopts a first-turn recall block unless a newer turn or reset superseded it, and
 	 * writes a fresh recall, `record`, to the transcript.
 	 */
 	#commitRecall(generation: number, text: string, record: PersistedRecall | undefined): boolean {
-		if (this.#recallGeneration !== generation || this.hasRecalledForFirstTurn) return false;
+		if (!this.#canCommitRecall(generation)) return false;
 		this.hasRecalledForFirstTurn = true;
 		if (text) this.lastRecallSnippet = text;
 		if (record) persistRecall(this.session.sessionManager, getMnemopiRecallScope(this.config), record);

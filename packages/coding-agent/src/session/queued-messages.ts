@@ -80,10 +80,7 @@ export function isUserAuthoredQueuedMessage(message: AgentMessage): boolean {
  * recorded with its tag) and still shows as a queue chip.
  */
 export function isRestorableQueuedMessage(message: AgentMessage): boolean {
-	return (
-		isUserAuthoredQueuedMessage(message) &&
-		!((message.role === "user" || message.role === "custom") && message.tag !== undefined)
-	);
+	return isUserAuthoredQueuedMessage(message) && queuedInputTag(message) === undefined;
 }
 
 /** Hidden magic-keyword notice types (`<id>-notice`) queued alongside a user prompt. */

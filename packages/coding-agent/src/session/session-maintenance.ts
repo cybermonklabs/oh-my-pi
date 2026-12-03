@@ -790,13 +790,10 @@ export class SessionMaintenance {
 	 * injected by the owner at the next normal aside boundary, never by rewriting
 	 * a completed provider turn.
 	 */
-	#maybeQueueExperimentalNotesReminder(contextTokens: number, contextWindow: number): void {
+	#maybeQueueExperimentalNotesReminder(): void {
 		if (!this.#usesExperimentalContextManagement()) return;
 		const settings = this.#compactionSettings;
 		if (!settings.enabled || this.isRewritingHistory) return;
-		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
-		if (contextTokens >= thresholdTokens) return;
-		if (thresholdTokens - contextTokens > resolveSpeculationLeadTokens(thresholdTokens)) return;
 		const branch = this.#host.sessionManager.getBranch();
 		const boundaryId =
 			branch.findLast(entry => entry.type === "compaction" || entry.type === "reset_boundary")?.id ??
@@ -2504,7 +2501,7 @@ export class SessionMaintenance {
 			if (onInputRecorded) {
 				onInputRecorded(() => this.maybeStartSpeculativeCompaction(contextTokens, contextWindow));
 			} else {
-				this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
+				this.#maybeQueueExperimentalNotesReminder();
 			}
 			return;
 		}

@@ -20,6 +20,7 @@ import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { assertTagGone, persistedTranscript, TAG, type WithdrawQueued } from "./fixtures/queued-withdrawal";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { ONE_PIXEL_PNG } from "./helpers/skill-image-vision";
 
 /**
  * Regression for issue #2372 — pressing Ctrl+T (or any other rebuild path)
@@ -248,7 +249,7 @@ describe("terminal draft restoration after prompt setup", () => {
 	const image: ImageContent = {
 		type: "image",
 		mimeType: "image/png",
-		data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+		data: ONE_PIXEL_PNG,
 	};
 	let authStorage: AuthStorage;
 	let mode: InteractiveMode;

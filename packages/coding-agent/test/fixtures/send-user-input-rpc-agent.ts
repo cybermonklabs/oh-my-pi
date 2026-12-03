@@ -13,7 +13,6 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { WithdrawQueued } from "./queued-withdrawal";
 
 // Real RPC mode; only the model response is scripted. A bridge extension: `/bridge <text>` forwards
 // `<text>` through `pi.sendUserInput` and reports the result as a `notify` UI request.
@@ -51,8 +50,7 @@ const extension = await loadExtensionFromFactory(
 		});
 		pi.registerCommand("withdraw", {
 			handler: async (args, ctx) => {
-				const host = ctx as { withdrawQueued?: WithdrawQueued };
-				ctx.ui.notify(JSON.stringify(host.withdrawQueued?.(args.split(/\s+/)) ?? null));
+				ctx.ui.notify(JSON.stringify(ctx.withdrawQueued?.(args.split(/\s+/)) ?? null));
 			},
 		});
 		pi.registerCommand("dequeue", {

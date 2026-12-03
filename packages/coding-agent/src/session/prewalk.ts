@@ -105,6 +105,8 @@ export interface PrewalkCoordinatorHost {
 	localProtocolOptions(): LocalProtocolOptions;
 }
 
+type AutoPrewalkMode = "off" | "suggest" | "on";
+
 /** Initial state for prewalk and plan-yolo startup flows. */
 export interface PrewalkCoordinatorOptions {
 	prewalk?: Prewalk;
@@ -265,7 +267,7 @@ export class PrewalkCoordinator {
 	}
 
 	/** Effective `prewalk.auto` mode: session opt-outs and plan mode (whose plan-file write would trip a handoff) turn it off. */
-	#autoMode(): "off" | "suggest" | "on" {
+	#autoMode(): AutoPrewalkMode {
 		if (this.#autoSuppressed || this.#host.getPlanModeState()?.enabled === true) return "off";
 		return cfgPrewalkAuto.get(this.#host.settings);
 	}
@@ -328,6 +330,11 @@ export class PrewalkCoordinator {
 		};
 	}
 
+	/** An existing arm blocks a new task unless that task will retire it. */
+	#canPrepareAuto(mode: AutoPrewalkMode, start?: AutoPrewalkStart): boolean {
+		return mode !== "off" && (this.#prewalk === undefined || !!start?.retiresArm);
+	}
+
 	/**
 	 * Starts judging a new user task. Undefined when auto-prewalk is off for this turn or an arm already owns it.
 	 * Never rejects: a failed judgment resolves undefined, so the turn proceeds as if auto-prewalk were off.
@@ -337,7 +344,7 @@ export class PrewalkCoordinator {
 		signal: AbortSignal,
 		start?: AutoPrewalkStart,
 	): Promise<AutoPrewalkDecision | undefined> | undefined {
-		if (this.#autoMode() === "off" || (this.#prewalk !== undefined && !start?.retiresArm)) return undefined;
+		if (!this.#canPrepareAuto(this.#autoMode(), start)) return undefined;
 		return this.#host.classifyAutoPrewalk(request, signal).catch(error => {
 			logger.debug("auto-prewalk: skipped after a failure", {
 				error: error instanceof Error ? error.message : String(error),
@@ -363,7 +370,7 @@ export class PrewalkCoordinator {
 		start?: AutoPrewalkStart,
 	): AutoPrewalkDecisionPreparation | undefined {
 		const mode = this.#autoMode();
-		if (!decision || mode === "off" || (this.#prewalk !== undefined && !start?.retiresArm)) return undefined;
+		if (!decision || !this.#canPrepareAuto(mode, start)) return undefined;
 		if (mode === "suggest" || !decision.arm) {
 			const chance = decision.probabilities.prewalk.toFixed(2);
 			const summary =
@@ -442,14 +449,7 @@ export class PrewalkCoordinator {
 			if (!this.#planInjected) {
 				this.#planInjected = true;
 				this.#continuePending = true;
-				this.#host.agent.steer({
-					role: "custom",
-					customType: PREWALK_PLAN_MESSAGE_TYPE,
-					content: prewalkPlanPrompt,
-					display: false,
-					attribution: "agent",
-					timestamp: Date.now(),
-				});
+				this.#host.agent.steer(this.#planNudge());
 				this.#host.emitNotice("info", "Prewalk: injected deep-plan nudge.", "prewalk");
 			}
 			return;

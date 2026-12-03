@@ -1631,10 +1631,9 @@ async function runLoopBody(
 		// between the tool_use blocks and their results would break the
 		// provider's pairing invariant.
 		if (resumeTail) {
-			stream.push({ type: "turn_start" });
+			openTurn();
 			await emitRecordOnly(messagesToEmit);
 			messagesToEmit = [];
-			turnOpen = true;
 			const executionResult = await executeToolCalls(
 				currentContext,
 				resumeTail,

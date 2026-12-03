@@ -1447,12 +1447,9 @@ describe("AgentSession aside delivery", () => {
 		irc.queueAside([typed, asideNotice, aside, keepNotice, otherAside]);
 		irc.queueDeferredWake([typedWake, firstWakeNotice, secondWakeNotice, wake, otherWake]);
 
-		const selective = irc as IrcBridge & {
-			withdrawAsides(matches: (record: AgentMessage) => boolean): AgentMessage[];
-		};
 		const matches = (record: AgentMessage) =>
 			(record.role === "user" || record.role === "custom") && record.tag === tag;
-		expect(selective.withdrawAsides(matches)).toEqual([asideNotice, aside, firstWakeNotice, secondWakeNotice, wake]);
+		expect(irc.withdrawAsides(matches)).toEqual([asideNotice, aside, firstWakeNotice, secondWakeNotice, wake]);
 		const remaining = irc.clearPending();
 		expect(remaining.asides).toEqual([typed, keepNotice, otherAside]);
 		expect(remaining.deferredWakes).toEqual([typedWake, otherWake]);

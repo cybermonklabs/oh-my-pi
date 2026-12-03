@@ -62,7 +62,6 @@ import {
 	tagOf,
 	TARGET,
 	TYPED,
-	type WithdrawQueued,
 } from "./fixtures/queued-withdrawal";
 
 interface Harness {
@@ -110,9 +109,8 @@ function classifyWithUsage(model: Model, effort: Effort) {
 }
 
 function withdraw(session: AgentSession, tags: readonly string[], options?: { forInterrupt?: boolean }) {
-	const host = session as AgentSession & { withdrawQueued?: WithdrawQueued };
-	expect(typeof host.withdrawQueued).toBe("function");
-	return host.withdrawQueued!(tags, options);
+	expect(typeof session.withdrawQueued).toBe("function");
+	return session.withdrawQueued(tags, options);
 }
 
 function expectSurvivors(messages: readonly AgentMessage[]): void {

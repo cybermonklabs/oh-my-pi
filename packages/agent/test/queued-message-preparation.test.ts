@@ -1032,13 +1032,7 @@ describe("queued message preparation", () => {
 
 				// The optional predicate operates on undelivered messages only. The no-arg form above
 				// still withdraws the whole undelivered batch for editor restoration.
-				const selective = agent as Agent & {
-					withdrawUndeliveredQueuedMessages(matches: (message: AgentMessage) => boolean): {
-						steering: AgentMessage[];
-						followUp: AgentMessage[];
-					};
-				};
-				const result = selective.withdrawUndeliveredQueuedMessages(
+				const result = agent.withdrawUndeliveredQueuedMessages(
 					message => message.role === "user" && message.tag === tag,
 				);
 				agent.abort();

@@ -1773,7 +1773,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		{ name: "finishes history-owned pre-prompt compaction after tagged withdrawal", historyOwned: true },
 	])("$name", async ({ historyOwned }) => {
 		const prompt = seedPrePromptThreshold(historyOwned);
-		const journal = [...sessionManager.getEntries()];
+		const journal = sessionManager.getEntries();
 		const messages = [...session.messages];
 		const summarize = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
 			summary: "Saved history summary",
@@ -1836,7 +1836,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(target.contextWindow).toBeGreaterThan(model.contextWindow);
 		session.agent.setModel(model);
 		cfgContextPromotionEnabled.set(session.settings, true);
-		const journal = [...sessionManager.getEntries()];
+		const journal = sessionManager.getEntries();
 		const mainProvider = createMockModel({ provider: "anthropic", handler: { content: ["Unexpected turn"] } });
 		session.agent.streamFn = mainProvider.stream;
 		const metadata = modelRegistry.refreshSelectedModelMetadata.bind(modelRegistry);
