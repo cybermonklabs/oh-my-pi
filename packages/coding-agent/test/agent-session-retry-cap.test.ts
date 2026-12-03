@@ -1073,7 +1073,6 @@ describe("AgentSession retry delay cap", () => {
 				"compaction.enabled": false,
 				"retry.baseDelayMs": 5,
 				"retry.fallbackChains": { [primarySelector]: [fallbackSelector] },
-				"retry.fallbackRevertPolicy": "cooldown-expiry",
 			});
 			settings.setModelRole("default", primarySelector);
 
@@ -1194,7 +1193,6 @@ describe("AgentSession retry delay cap", () => {
 				"retry.baseDelayMs": 5,
 				"retry.maxRetries": 1,
 				"retry.fallbackChains": { [primarySelector]: [fallbackSelector] },
-				"retry.fallbackRevertPolicy": "cooldown-expiry",
 			});
 			settings.setModelRole("default", primarySelector);
 

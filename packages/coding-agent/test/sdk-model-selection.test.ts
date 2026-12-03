@@ -992,7 +992,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	test("sends no request for a pooled subagent model whose fallback chain is empty, and fails the turn on its key", async () => {
+	test("serves a pooled subagent model whose own chain is empty on the parent's model", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys([], ["runtime-provider/runtime-model"]);
 		const settings = Settings.isolated({ "retry.fallbackChains": { "runtime-provider/runtime-model": [] } });
 
@@ -1001,10 +1001,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		);
 
 		try {
-			// The empty chain decides: neither a chain model nor the parent's takes the turn.
-			const { requests, failure } = await promptOutcome(session);
-			expect(requests).toEqual([]);
-			expect(failure).toContain("No API key for provider: runtime-provider");
+			// An empty own chain names no fallback; the parent's model is still the last candidate.
+			expect(await promptModels(session)).toEqual([parentPattern]);
 		} finally {
 			await session.dispose();
 		}
@@ -1129,7 +1127,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	test("sends no request for a subagent model without working credentials whose fallback chain is empty", async () => {
+	test("serves a subagent model without working credentials whose own chain is empty on the parent's model", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys([]);
 		const settings = Settings.isolated({ "retry.fallbackChains": { "runtime-provider/runtime-model": [] } });
 
@@ -1138,9 +1136,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		);
 
 		try {
-			const { requests, failure } = await promptOutcome(session);
-			expect(requests).toEqual([]);
-			expect(failure).toContain("No API key found for runtime-provider");
+			expect(await promptModels(session)).toEqual([parentPattern]);
 		} finally {
 			await session.dispose();
 		}

@@ -158,22 +158,24 @@ async function spawnWithoutCredentials(
 	}
 }
 
-it("fails the spawn on the declared model's key when its own chain is empty, without calling any model", async () => {
-	// Listed: dispatch itself finds the declared model's key failing.
+it("serves on the parent's model when the declared model's own chain is empty", async () => {
+	// Listed: dispatch itself finds the declared model's key failing. An empty own chain names no fallback; the
+	// parent's model is still the last candidate.
 	const { result, parentCalls } = await spawnWithoutCredentials({ [DECLARED]: [] }, true);
 
-	expect(result.exitCode).not.toBe(0);
-	expect(result.error).toContain("No API key found for mistral");
-	expect(parentCalls).toBe(0);
+	expect(result.exitCode).toBe(0);
+	expect(parentCalls).toBeGreaterThan(0);
+	expect(result.resolvedModel).toBe("mock/mock-model");
+	expect(result.resolvedModelIsFallback).toBe(true);
 }, 30_000);
 
-it("fails the spawn on the declared model's key under an empty own chain when the parent's provider is keyless", async () => {
-	// Listed with a failing key, and the parent cannot stand in for it: the declared model's own chain decides.
+it("serves on the parent's model under an empty own chain when the parent's provider is keyless", async () => {
+	// A keyless provider (a local server) needs no key: the parent's model can serve.
 	const { result, parentCalls } = await spawnWithoutCredentials({ [DECLARED]: [] }, true, "keyless");
 
-	expect(result.exitCode).not.toBe(0);
-	expect(result.error).toContain("No API key found for mistral");
-	expect(parentCalls).toBe(0);
+	expect(result.exitCode).toBe(0);
+	expect(parentCalls).toBeGreaterThan(0);
+	expect(result.resolvedModel).toBe("mock/mock-model");
 }, 30_000);
 
 it("serves from the declared model's own chain when the parent's provider is keyless", async () => {
@@ -226,10 +228,9 @@ it("carries the substitution into the task result a reader gets, not only the se
 	expect(line?.[0]).toContain(`requested="${DECLARED}"`);
 }, 30_000);
 
-it("fails the spawn on the declared model's key under an empty own chain when only the child's account pool shuts it out", async () => {
-	// The process-wide key works, so dispatch's pre-flight must ask under the
-	// child's pool; otherwise it hands over a concrete model with no chain
-	// fallback and the child's first prompt dies on its pooled key lookup.
+it("serves on the parent's model under an empty own chain when only the child's account pool shuts the declared model out", async () => {
+	// The process-wide key works, so dispatch's pre-flight must ask under the child's pool; the declared model then
+	// cannot serve, and the parent's model, the last candidate, does.
 	const { result, parentCalls, spawnIdStillPooled } = await spawnWithoutCredentials(
 		{ [DECLARED]: [] },
 		true,
@@ -237,9 +238,9 @@ it("fails the spawn on the declared model's key under an empty own chain when on
 		"pooled-out-of-reach",
 	);
 
-	expect(result.exitCode).not.toBe(0);
-	expect(result.error).toContain("No API key for provider: mistral");
-	expect(parentCalls).toBe(0);
+	expect(result.exitCode).toBe(0);
+	expect(parentCalls).toBeGreaterThan(0);
+	expect(result.resolvedModel).toBe("mock/mock-model");
 	// A restriction left on the spawn id would pool the next spawn that reuses it.
 	expect(spawnIdStillPooled).toBe(false);
 }, 30_000);

@@ -26,7 +26,6 @@ import {
 	cfgPrewalkInto,
 	cfgRetryBaseDelayMs,
 	cfgRetryFallbackChains,
-	cfgRetryFallbackRevertPolicy,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
@@ -266,7 +265,6 @@ describe("AgentSession prewalk", () => {
 		cfgRetryFallbackChains.override(created.settings, {
 			[`${created.target.provider}/${created.target.id}`]: [`${fallback.provider}/${fallback.id}:high`],
 		});
-		cfgRetryFallbackRevertPolicy.override(created.settings, "cooldown-expiry");
 		let now = Date.now();
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 		mockSchedulerWaitWithClock();

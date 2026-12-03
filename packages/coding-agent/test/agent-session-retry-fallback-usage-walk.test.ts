@@ -1392,7 +1392,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 					walkSettings(FABLE, {
 						"retry.maxRetries": 1,
 						"retry.fallbackChains": chain,
-						"retry.fallbackRevertPolicy": "cooldown-expiry",
 					}),
 				);
 				await runTurn(run.session, "Seed signed thinking");
@@ -1465,7 +1464,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 				walkSettings(FABLE, {
 					"retry.maxRetries": 1,
 					"retry.fallbackChains": chain,
-					"retry.fallbackRevertPolicy": "cooldown-expiry",
 				}),
 				undefined,
 				thinkingLevelCeiling,
@@ -1802,7 +1800,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 					"retry.fallbackChains": {
 						default: [formatModelString(OTHER_CLAUDE), `${formatModelString(CREDIT_TARGET)}:low`],
 					},
-					"retry.fallbackRevertPolicy": "cooldown-expiry",
 				}),
 				undefined,
 				Effort.High,
@@ -1894,7 +1891,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 						default: [formatModelString(FABLE), formatModelString(CREDIT_TARGET)],
 						[formatModelString(CREDIT_TARGET)]: [formatModelString(FABLE)],
 					},
-					"retry.fallbackRevertPolicy": "cooldown-expiry",
 				}),
 			);
 
