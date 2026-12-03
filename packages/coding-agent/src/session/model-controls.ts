@@ -164,7 +164,6 @@ export interface ModelControlsHost {
 	 */
 	trackModelSwitch<T>(modelSwitch: () => Promise<T>): Promise<T>;
 	setModelWithProviderSessionReset(model: Model, selection?: "explicit" | "automatic"): Promise<void>;
-	clearActiveRetryFallback(): void;
 	clearInheritedProviderPromptCacheKey(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
 	emit(event: AgentSessionEvent): void;
@@ -324,8 +323,7 @@ export class ModelControls {
 
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
 
-		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
-		this.#host.clearActiveRetryFallback();
+		// A person's choice writes the requested model; it clears no cooldown, which other sessions share.
 		await this.#host.trackModelSwitch(async () => {
 			await this.#host.setModelWithProviderSessionReset(targetModel);
 			this.#host.sessionManager.appendModelChange(`${targetModel.provider}/${targetModel.id}`, role);
@@ -372,8 +370,6 @@ export class ModelControls {
 
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
 
-		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
-		this.#host.clearActiveRetryFallback();
 		await this.#host.trackModelSwitch(async () => {
 			await this.#host.setModelWithProviderSessionReset(targetModel, selection);
 			this.#host.sessionManager.appendModelChange(
@@ -500,8 +496,6 @@ export class ModelControls {
 		const next = scopedModels[nextIndex];
 
 		// Apply model
-		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(next.model));
-		this.#host.clearActiveRetryFallback();
 		await this.#host.trackModelSwitch(async () => {
 			await this.#host.setModelWithProviderSessionReset(next.model);
 			this.#host.sessionManager.appendModelChange(`${next.model.provider}/${next.model.id}`);
@@ -533,8 +527,6 @@ export class ModelControls {
 			throw new Error(`No API key for ${nextModel.provider}/${nextModel.id}`);
 		}
 
-		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(nextModel));
-		this.#host.clearActiveRetryFallback();
 		await this.#host.trackModelSwitch(async () => {
 			await this.#host.setModelWithProviderSessionReset(nextModel);
 			this.#host.sessionManager.appendModelChange(`${nextModel.provider}/${nextModel.id}`);

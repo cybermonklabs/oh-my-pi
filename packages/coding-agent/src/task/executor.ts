@@ -160,7 +160,6 @@ import {
 	spawnSpecFromSpawn,
 } from "./spawn-spec";
 import { reviveWarmSubagent, type WarmReviveCache, type WarmReviveState, warmReviveState } from "./subagent-revive";
-import { startupModelFallbacks } from "./subagent-run-state";
 import {
 	buildSubagentSession,
 	perCallDispatchAssertion,
@@ -2353,7 +2352,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	const attach = (session: AgentSession): (() => void) => {
-		const startupFallback = startupModelFallbacks.get(session);
 		// The session owns attribution: it knows which model produced its output
 		// and withholds an armed-but-unproven fallback. Re-deriving that here from
 		// the event stream got it wrong twice over — the stream also carries
@@ -2362,25 +2360,17 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		const publishServingModel = (): void => {
 			const serving = session.servingModel;
 			if (!serving) return;
-			// The startup replacement stays a fallback for the requested model
-			// whenever it serves, including after a runtime hop away and back has
-			// cleared the session's own retry-fallback state. Only its own reason
-			// is reported; a runtime hop's target serves with none.
-			const onStartupFallback = startupFallback !== undefined && serving.modelIdentity === startupFallback.model;
-			const isFallback = serving.isFallback || onStartupFallback;
 			// A model swap moves the window the usage gauge divides by. Without
 			// this the Agent Hub kept the startup model's window while labelling
 			// the row with the fallback that replaced it. Models with no declared
 			// window keep the last known one rather than blanking the gauge.
 			const contextWindow =
 				serving.contextWindow && serving.contextWindow > 0 ? serving.contextWindow : progress.contextWindow;
-			const fallbackReason = onStartupFallback ? startupFallback.reason : undefined;
 			if (
 				serving.selector === progress.resolvedModel &&
 				serving.modelIdentity === progress.resolvedModelIdentity &&
 				serving.thinkingLevel === progress.resolvedThinkingLevel &&
-				(progress.resolvedModelIsFallback ?? false) === isFallback &&
-				fallbackReason === progress.resolvedModelFallbackReason &&
+				(progress.resolvedModelIsFallback ?? false) === serving.isFallback &&
 				contextWindow === progress.contextWindow
 			) {
 				return;
@@ -2388,8 +2378,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.resolvedModel = serving.selector;
 			progress.resolvedModelIdentity = serving.modelIdentity;
 			progress.resolvedThinkingLevel = serving.thinkingLevel;
-			progress.resolvedModelIsFallback = isFallback;
-			progress.resolvedModelFallbackReason = fallbackReason;
+			progress.resolvedModelIsFallback = serving.isFallback;
 			progress.contextWindow = contextWindow;
 			scheduleProgress(true);
 		};
@@ -2709,6 +2698,9 @@ async function driveSessionToResult(
 		}
 	};
 
+	// A run whose route hook let no request go out leaves its stop here; one recorded before this drive is not its.
+	const routeStopAtStart = session.lastRouteStop;
+
 	try {
 		try {
 			// An IRC wake may own the session when this turn dispatches. Its prompt
@@ -2933,6 +2925,14 @@ async function driveSessionToResult(
 		if (!delivered && refusal && !aborted) {
 			exitCode = 1;
 			error ??= refusal.message;
+		}
+
+		// No route could serve the run (every route cooling past the wait bound, or none that holds the context):
+		// the stop names the route, its cause and its deadline, which is why the run produced no result.
+		const routeStop = session.lastRouteStop;
+		if (!delivered && routeStop !== undefined && routeStop !== routeStopAtStart && !aborted) {
+			exitCode = 1;
+			error ??= routeStop.reason;
 		}
 
 		// A recorded yield that async-result deliveries superseded and the
@@ -3278,7 +3278,6 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		resolvedModelIdentity: progress.resolvedModelIdentity,
 		resolvedThinkingLevel: progress.resolvedThinkingLevel,
 		resolvedModelIsFallback: progress.resolvedModelIsFallback,
-		resolvedModelFallbackReason: progress.resolvedModelFallbackReason,
 		resolvedModelRoute: progress.resolvedModelRoute,
 		advisor: progress.advisor,
 		error: exitCode !== 0 && stderr ? stderr : undefined,
@@ -4723,13 +4722,25 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// spawn) and marks whatever replaces it as a fallback. That holds whether
 			// or not the parent's model could stand in for it.
 			const { primaryAuthFailed, warning: modelResolutionWarning } = resolution;
-			const model = primaryAuthFailed ? undefined : resolution.model;
-			const resolvedThinkingLevel = primaryAuthFailed ? undefined : resolution.thinkingLevel;
-			const explicitThinkingLevel = !primaryAuthFailed && resolution.explicitThinkingLevel;
+			// A list makes its first model the requested one, with or without a key: a later entry (or the
+			// parent's model) the preflight found working is a candidate of that request, which session creation
+			// installs, not the request itself.
+			const firstListed =
+				modelPatterns.length > 1 && !options.perCallModelGrants
+					? resolveModelOverride([modelPatterns[0]], modelRegistry, settings).model
+					: undefined;
+			const servedByLaterEntry =
+				firstListed !== undefined &&
+				resolution.model !== undefined &&
+				formatModelStringWithRouting(resolution.model) !== formatModelStringWithRouting(firstListed);
+			const deferToList = primaryAuthFailed || servedByLaterEntry;
+			const model = deferToList ? undefined : resolution.model;
+			const resolvedThinkingLevel = deferToList ? undefined : resolution.thinkingLevel;
+			const explicitThinkingLevel = !deferToList && resolution.explicitThinkingLevel;
 			// Session creation resolves what dispatch could not: an explicit request
-			// it found no model for, a named model held to its own list, or any
-			// requested model without credentials.
-			const deferModelPatterns = !model && (modelOverride !== undefined || namedModelsOnly || primaryAuthFailed);
+			// it found no model for, a named model held to its own list, any
+			// requested model without credentials, or a list.
+			const deferModelPatterns = !model && (modelOverride !== undefined || namedModelsOnly || deferToList);
 			if (options.perCallModelGrants && !model) {
 				throw new PerCallModelError(
 					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
@@ -5128,16 +5139,14 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 							? (created.configuredThinkingLevel() ?? null)
 							: undefined;
 					const perCallThinkingLevel = perCallModelGrants ? startedThinkingLevel : undefined;
-					const startupFallback = startupModelFallbacks.get(created);
-					// The spec as the session started: its exact model and the startup fallback that chose it, the
-					// level of a per-call worker or of a spawn whose effort session creation mapped, the overlay a
-					// deferred model resolution installed its retry-fallback role into, and the devices it mounted.
+					// The spec as the session started: its exact requested model (the route serving it is each run's
+					// choice), the level of a per-call worker or of a spawn whose effort session creation mapped, the
+					// overlay a deferred model resolution installed its retry-fallback role into, and the devices it
+					// mounted.
+					const requestedModel = created.requestedModel ?? created.model;
 					const spawnSpec: SubagentSpawnSpec = {
 						...spec,
-						model: created.model ? formatModelStringWithRouting(created.model) : null,
-						...(startupFallback
-							? { startupFallback: { model: startupFallback.model, reason: startupFallback.reason } }
-							: {}),
+						model: requestedModel ? formatModelStringWithRouting(requestedModel) : null,
 						thinkingLevel: startedThinkingLevel === undefined ? spec.thinkingLevel : startedThinkingLevel,
 						// Without the value of a credential setting: the transcript file stores what it is given.
 						settings: storedSpawnSettings(subagentSettings),
