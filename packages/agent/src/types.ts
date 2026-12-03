@@ -34,6 +34,10 @@ export type StreamFn = (
 	...args: Parameters<typeof streamSimple>
 ) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
 
+/** Runtime identity copied by request transforms, never serialized as part of a message. */
+export const INPUT_THINKING_OWNER = Symbol("input-thinking-owner");
+export type InputThinkingOwner = { [INPUT_THINKING_OWNER]?: object };
+
 /** Request options belonging to input that is about to reach the provider. */
 export interface PreparedInputThinking {
 	reasoning: Effort | undefined;
@@ -381,7 +385,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	getSteeringMessages?: (signal?: AbortSignal) => Promise<AgentMessage[]>;
 
-	/** Whether input is still owned by a queue and must be restored if a model call is aborted before it starts. */
+	/** Whether input is still owned by a queue until the run records it. */
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
 
 	/** Refresh companions, retaining the notices already accepted by the provider as prior announcements. */

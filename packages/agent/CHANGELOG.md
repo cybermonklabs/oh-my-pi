@@ -34,7 +34,8 @@
 
 ### Fixed
 
-- Prepared input and its companions stay together. Live steering defers the whole group when its companions must wait, and a request rebuilds a stale preview for the same inputs before sending. A turn that only records input keeps its companions without stamping a model call.
+- Prepared input and its companions stay together. Live steering defers the whole group when its companions must wait. If a preview goes stale, the loop rebuilds it once without counting a model call. If the new preview is still stale, nothing is sent: the loop records claimed input without the invalid preview and returns undelivered input to its queue.
+- Native turns announce `turn_start` before credential lookup. If the only input is a withdrawable queued message or aside, losing it before request start does not open an empty turn.
 - Native Responses compaction resolves configured request headers, including command-backed headers.
 - OpenAI remote compaction omits `configuration_update` items. Append-only models keep tool results intact between compactions.
 - A resumed session holding a tool call whose arguments nest more than 40,000 levels deep no longer fails its next prompt, turn ends, compaction and context-usage readings with `Maximum call stack size exceeded`

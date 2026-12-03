@@ -467,6 +467,77 @@ describe("queued message preparation", () => {
 		expect(userTexts(mock.calls[0].context.messages)).toEqual(["ordinary", "retry me", "later"]);
 	});
 
+	it.each(["provider", "record only"] as const)(
+		"restores undelivered steering after stale input preparation exhausts its retry (%s)",
+		async mode => {
+			const mock = createMockModel({ handler: { content: ["done"] } });
+			const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, steeringMode: "all" });
+			const queued = createUserMessage("queued input");
+			const companion = createUserMessage("draft companion");
+			const claimed = createUserMessage("claimed input");
+			let gates = 0;
+			let revision = 0;
+			let commits = 0;
+			const preview = (invalidate = false) => {
+				const current = revision;
+				return {
+					systemPrompt: ["Prepared"],
+					baseSystemPrompt: ["Prepared"],
+					claimsRecall: false,
+					messages: [companion],
+					isCurrent: () => !invalidate && current === revision,
+					commit: () => {
+						commits++;
+						return true;
+					},
+				};
+			};
+			let stale = true;
+			let preparations = 0;
+			agent.prepareQueuedMessages = owners => ({
+				commit: () => [],
+				inputContext: {
+					owners,
+					initial: preview(),
+					isOwned: () => true,
+					prepare: (_base, _signal, forProvider) =>
+						preview(++preparations < 64 && stale && mode === "record only" && !forProvider),
+				},
+			});
+			agent.setBeforeModelCall(() => {
+				if (stale && ++gates < 64) {
+					revision++;
+					if (mode === "record only") return { stop: true };
+				}
+			});
+			agent.steer(queued);
+			await agent.prompt(claimed);
+			expect(mock.calls).toHaveLength(0);
+			expect(gates).toBe(mode === "provider" ? 2 : 1);
+			expect(preparations).toBe(2);
+			expect(commits).toBe(0);
+			expect(agent.state.error).toBe(
+				mode === "provider" ? "Input context changed again before the model request could start" : undefined,
+			);
+			expect(userTexts(agent.state.messages)).toEqual(["claimed input"]);
+			expect(agent.peekSteeringQueue()[0]).toBe(queued);
+			expect(agent.peekSteeringQueue()).toHaveLength(1);
+			expect(agent.peekFollowUpQueue()).toEqual([]);
+
+			stale = false;
+			await agent.continue();
+			expect(mock.calls).toHaveLength(1);
+			expect(commits).toBe(1);
+			expect(userTexts(mock.calls[0]!.context.messages)).toEqual([
+				"claimed input",
+				"queued input",
+				"draft companion",
+			]);
+			expect(agent.state.messages.filter(message => message === queued)).toHaveLength(1);
+			expect(agent.peekSteeringQueue()).toEqual([]);
+		},
+	);
+
 	it("clearing a claimed steering queue aborts preparation and never resurrects it", async () => {
 		const mock = createMockModel({ handler: { content: ["done"] } });
 		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });

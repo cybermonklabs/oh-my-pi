@@ -51,6 +51,7 @@ import {
 	registerMessageCacheInvalidator,
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm, wrapFileMention } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import { INPUT_THINKING_OWNER, type InputThinkingOwner } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, ImageContent, Message, TextContent, Tool, UserMessage } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
@@ -79,23 +80,18 @@ export {
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { titleTextFromSkillPrompt } from "@oh-my-pi/pi-tui/chat/skill-title-input";
 
-// Request transforms copy this opaque key with the message. It does not
-// identify another input with the same tag, and is not serialized.
-const inputThinkingKey = Symbol("inputThinkingKey");
-type InputThinkingOwner = { [inputThinkingKey]?: object };
-
 export function inputThinkingOwner(message: AgentMessage | Message): object | undefined {
-	return (message as InputThinkingOwner)[inputThinkingKey];
+	return (message as InputThinkingOwner)[INPUT_THINKING_OWNER];
 }
 
 export function ensureInputThinkingOwner(message: AgentMessage): object {
 	const input = message as AgentMessage & InputThinkingOwner;
-	if (!input[inputThinkingKey]) {
-		input[inputThinkingKey] = {};
+	if (!input[INPUT_THINKING_OWNER]) {
+		input[INPUT_THINKING_OWNER] = {};
 		// An earlier context preview may have cached an unmarked conversion or steer wrapper.
 		if (convertCache.has(message) || steeringWrapperCache.has(message)) invalidateMessageCache(message);
 	}
-	return input[inputThinkingKey];
+	return input[INPUT_THINKING_OWNER];
 }
 
 /**
@@ -1295,7 +1291,7 @@ function convertOne(m: AgentMessage, interruptedNext: boolean): Message[] {
 					timestamp: m.timestamp,
 				};
 				const owner = inputThinkingOwner(m);
-				if (owner) converted[inputThinkingKey] = owner;
+				if (owner) converted[INPUT_THINKING_OWNER] = owner;
 				return [converted];
 			}
 			const split = convertImageBearingCustomMessage(m);

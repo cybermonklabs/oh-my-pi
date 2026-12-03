@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, agentPauseGate, AppendOnlyContextManager } from "@oh-my-pi/pi-agent-core";
 import {
 	agentLoop,
 	agentLoopContinue,
@@ -33,6 +33,7 @@ import {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { createAssistantMessage, createHarmonyMitigationModel, createUserMessage } from "./helpers";
 import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "../../ai/test/helpers/deep-nesting";
@@ -118,6 +119,45 @@ describe("agentLoop with AgentMessage", () => {
 		expect(eventTypes).toContain("agent_end");
 	});
 
+	it("opens a native turn for a credential resolver waiting on its event", async () => {
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		const opened = Promise.withResolvers<void>();
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			streamFn: mock.stream,
+			getApiKey: async () => {
+				await withTimeout(opened.promise, 2_000, "turn_start did not release the credential wait");
+				return "test-key";
+			},
+		});
+		agent.subscribe(event => {
+			if (event.type === "turn_start") opened.resolve();
+		});
+		await agent.prompt("native prompt");
+		expect(agent.state.error).toBeUndefined();
+		expect(mock.calls).toHaveLength(1);
+	});
+
+	it("delivers a prompt when the input preparation list is empty", async () => {
+		const context: AgentContext = { systemPrompt: ["Test"], messages: [], tools: [] };
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		const prompt = createUserMessage("unprepared prompt");
+		const stream = agentLoop(
+			[prompt],
+			context,
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getInputPreparations: () => [],
+			},
+			undefined,
+			mock.stream,
+		);
+		await stream.result();
+		expect(mock.calls).toHaveLength(1);
+		expect(mock.calls[0]?.context.messages).toEqual([prompt]);
+	});
+
 	it("ends gracefully without a provider call after the deadline", async () => {
 		const context: AgentContext = {
 			systemPrompt: ["You are helpful."],
@@ -160,6 +200,114 @@ describe("agentLoop with AgentMessage", () => {
 		expect(result.telemetry?.chats.total).toBe(1);
 		expect(result.coverage?.modelsUsed).toEqual([mock.model.id]);
 	});
+
+	it.each(["once", "each request", "record only", "credential pause"] as const)(
+		"handles stale input preparation without phantom model calls (%s)",
+		async mode => {
+			const mock = createMockModel({ handler: { content: ["done"] } });
+			const context: AgentContext = { systemPrompt: ["Test"], messages: [], tools: [] };
+			const input = createUserMessage("staged input");
+			const companion = createUserMessage("draft companion");
+			const commit = vi.fn(() => true);
+			let revision = 0;
+			let prepared = 0;
+			let providerGates = 0;
+			let credentialLookups = 0;
+			const preview = (invalidate: boolean) => {
+				const current = revision;
+				return {
+					systemPrompt: context.systemPrompt,
+					baseSystemPrompt: context.systemPrompt,
+					claimsRecall: false,
+					messages: [companion],
+					isCurrent: () => !invalidate && revision === current,
+					commit,
+				};
+			};
+			const { stream, detailed } = agentLoopDetailed(
+				[input],
+				context,
+				{
+					model: mock.model,
+					convertToLlm: identityConverter,
+					getInputPreparations: () => [
+						{
+							owners: [input],
+							initial: preview(false),
+							isOwned: () => true,
+							prepare: (_base, _signal, forProvider) =>
+								preview(++prepared < 64 && mode === "record only" && !forProvider),
+						},
+					],
+					beforeModelCall: () => {
+						providerGates++;
+						if (mode === "record only") {
+							revision++;
+							return { stop: true };
+						}
+						if (mode === "once" || mode === "each request") {
+							if (providerGates === 1 || (mode === "each request" && providerGates < 64)) revision++;
+						}
+					},
+					getApiKey:
+						mode === "credential pause"
+							? () => {
+									if (++credentialLookups === 1) agentPauseGate.pause();
+									return "test-key";
+								}
+							: undefined,
+					onPauseChange: paused => {
+						if (mode === "credential pause" && paused) {
+							revision++;
+							agentPauseGate.resume();
+						}
+					},
+				},
+				undefined,
+				mock.stream,
+			);
+			try {
+				if (mode === "each request") {
+					const error = "Input context changed again before the model request could start";
+					await expect(detailed()).rejects.toThrow(error);
+					const recorded: AgentMessage[] = [];
+					await expect(
+						(async () => {
+							for await (const event of stream) {
+								if (event.type === "message_end") recorded.push(event.message);
+							}
+						})(),
+					).rejects.toThrow(error);
+					expect(recorded).toEqual([input]);
+					expect(mock.calls).toHaveLength(0);
+					expect(providerGates).toBe(2);
+					expect(prepared).toBe(2);
+					expect(commit).not.toHaveBeenCalled();
+					return;
+				}
+				const result = await detailed();
+				if (mode === "record only") {
+					expect(mock.calls).toHaveLength(0);
+					expect(providerGates).toBe(1);
+					expect(prepared).toBe(2);
+					expect(result.messages).toEqual([input]);
+					expect(result.telemetry?.stepCount).toBe(0);
+					expect(commit).not.toHaveBeenCalled();
+					return;
+				}
+				expect(mock.calls).toHaveLength(1);
+				expect(providerGates).toBe(2);
+				expect(prepared).toBe(2);
+				expect(commit).toHaveBeenCalledTimes(1);
+				expect(result.telemetry?.stepCount).toBe(1);
+				expect(result.telemetry?.chats.total).toBe(1);
+				expect(result.telemetry?.errors.total).toBe(0);
+				if (mode === "credential pause") expect(credentialLookups).toBe(2);
+			} finally {
+				if (mode === "credential pause") agentPauseGate.resume();
+			}
+		},
+	);
 
 	it("re-samples when an assistant turn ends with a pause_turn stop", async () => {
 		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };
@@ -5698,6 +5846,32 @@ describe("agentLoop pre-model-call gate", () => {
 		// The note changed since the last request sent, so it is no history the cache holds: it stays per-call.
 		expect(third?.messages[0]?.content).toBe("status: busy");
 		expect(isPerCallContextMessage(third?.messages[0])).toBe(true);
+	});
+
+	it("keeps settled per-call message identity in append-only requests", async () => {
+		const mock = createMockModel({ handler: { content: ["done"], responseHeaders: {} } });
+		let timestamp = 0;
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			streamFn: mock.stream,
+			appendOnlyContext: new AppendOnlyContextManager(),
+			transformContext: async messages => {
+				const note: Message = { role: "user", content: "unchanged status", timestamp: ++timestamp };
+				markPerCallContextMessage(note);
+				return [note, ...messages];
+			},
+		});
+		await agent.prompt("first");
+		await agent.prompt("second");
+		await agent.prompt("third");
+
+		expect(mock.calls).toHaveLength(3);
+		const [first, second, third] = mock.calls.map(({ context }) => context.messages[0]);
+		expect(isPerCallContextMessage(first)).toBe(true);
+		expect(isPerCallContextMessage(second)).toBe(false);
+		expect(second?.content).toBe("unchanged status");
+		expect(isPerCallContextMessage(third)).toBe(false);
+		expect(third?.content).toBe("unchanged status");
 	});
 
 	it("closes an open Harmony retry turn when the gate stops the retry", async () => {

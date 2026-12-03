@@ -4,6 +4,8 @@ import { dirname } from "node:path";
 import {
 	Agent,
 	type AgentMessage,
+	type AgentOptions,
+	AppendOnlyContextManager,
 	ASIDE_MESSAGE_COMMIT,
 	ASIDE_MESSAGE_DISCARD,
 	ThinkingLevel,
@@ -151,7 +153,12 @@ describe("AgentSession tagged queue withdrawal", () => {
 		responses: MockHandler[],
 		onInput?: (text: string) => Promise<void>,
 		persisted = false,
-		options?: { modelId?: string; inheritedCacheKey?: string; thinkingLevel?: ConfiguredThinkingLevel },
+		options?: {
+			modelId?: string;
+			inheritedCacheKey?: string;
+			thinkingLevel?: ConfiguredThinkingLevel;
+			transformProviderContext?: AgentOptions["transformProviderContext"];
+		},
 	): Promise<Harness> {
 		const temp = (directory = TempDir.createSync("@pi-withdraw-queue-"));
 		const storage = (auth = await AuthStorage.create(":memory:"));
@@ -169,6 +176,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 				tools: [],
 			},
 			convertToLlm,
+			transformProviderContext: options?.transformProviderContext,
 			streamFn: mock.stream,
 			promptCacheKey: options?.inheritedCacheKey,
 		});
@@ -1255,6 +1263,86 @@ describe("AgentSession tagged queue withdrawal", () => {
 			releaseFirst.resolve();
 			credential.resolve("test-key");
 			classify.mockRestore();
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
+	it.each([
+		{ name: "appendOnly=false", appendOnly: false, strip: false },
+		{ name: "appendOnly=true", appendOnly: true, strip: false },
+		{ name: "appendOnly=true, stripped by provider transform", appendOnly: true, strip: true },
+	])("uses the surviving effort owner for equal queued text ($name)", async ({ appendOnly, strip }) => {
+		const firstRequest = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const sameText = `${TARGET}, chillax`;
+		let stripInput = strip;
+		const { session, manager, mock } = await createSession(
+			[
+				async () => {
+					firstRequest.resolve();
+					await releaseFirst.promise;
+					return { content: ["first response"] };
+				},
+			],
+			undefined,
+			true,
+			{
+				modelId: "claude-sonnet-5-5",
+				thinkingLevel: Effort.High,
+				transformProviderContext: context =>
+					stripInput
+						? { ...context, messages: context.messages.filter(message => contentText(message) !== sameText) }
+						: context,
+			},
+		);
+		const { agent } = session;
+		if (appendOnly) agent.setAppendOnlyContext(new AppendOnlyContextManager());
+		const resolving = Promise.withResolvers<void>();
+		const credential = Promise.withResolvers<string>();
+		let hold = false;
+		agent.getApiKey = () => {
+			if (!hold) return "test-key";
+			resolving.resolve();
+			return credential.promise;
+		};
+		const running = agent.prompt("first task");
+		try {
+			await withTimeout(firstRequest.promise, 2_000, "the first request did not reach the provider");
+			await queueInput(session, "steer", sameText, TAG);
+			hold = true;
+			releaseFirst.resolve();
+			await withTimeout(resolving.promise, 2_000, "the first tagged input did not reach credentials");
+			await queueInput(session, "steer", sameText, OTHER_TAG);
+			const withdrawal = session.withdrawQueued([TAG], { forInterrupt: true });
+			const aborting = session.abort(interrupt);
+			hold = false;
+			credential.resolve("test-key");
+			await aborting;
+			await running;
+			expect(withdrawal.withdrawn).toEqual([expect.objectContaining({ tag: TAG, state: "dequeued" })]);
+			expect(mock.calls).toHaveLength(1);
+			expect(session.thinkingLevel).toBe(Effort.High);
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(2);
+			expect(persistedTranscript(manager).filter(message => message.text === sameText)).toEqual([
+				{ text: sameText, tag: OTHER_TAG },
+			]);
+			const survivingRequest = mock.calls[1]!;
+			if (strip) {
+				expect(survivingRequest.context.messages.map(contentText)).not.toContain(sameText);
+				expect(survivingRequest.options?.reasoning).toBe(Effort.High);
+				stripInput = false;
+				await agent.prompt("one more request");
+				expect(mock.calls[2]?.context.messages.map(contentText)).toContain(sameText);
+				expect(mock.calls[2]?.options?.reasoning).toBe(Effort.Low);
+			} else {
+				expect(survivingRequest.context.messages.map(contentText)).toContain(sameText);
+				expect(survivingRequest.options?.reasoning).toBe(Effort.Low);
+			}
+		} finally {
+			releaseFirst.resolve();
+			credential.resolve("test-key");
 			if (session.isStreaming) await session.abort(interrupt);
 			await running;
 		}
