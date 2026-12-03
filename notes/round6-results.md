@@ -113,3 +113,25 @@
 - Its full report did not reach the integrator (only a final note): read history://Member2309r6.R6Candidates for rows, failures, fixes.
 - Open: run jobrunner/r6candidates-filesB4.txt (53 switchSession test files) at f0e96fd1 (label r6candidates-7) and at 59895549
   (r6candidates-8) and compare; agent-session-acp-permission.test.ts hangs at 9aa51ddd too (excluded); 6 ACP-permission fails at both.
+- (from history) model: no fallback tag (Claude Opus 5.5). Rows in test/model-route-rows-round6-candidates.test.ts, r6candidates-1 at 9aa51ddd:
+  - 4 two sessions one Settings :79: first session went to C (got openai/gpt-4o-mini, want openai/gpt-6.2-sol).
+  - 7 switch into Y keyless A :97: "Could not restore model anthropic/claude-opus-5-5. Use --model to choose a model."
+  - 7 switch into Y with recorded cooldown :116: routes [sol] (want [opus]).
+  - 7 rolled-back switch :144: requested gpt-4o-mini (want opus), routes [gpt-4o-mini] (want [sol]).
+  - writers note, worker handles :171: both handles report opus (serving) as requested.
+  - 9 warm revive :218: "No API key found for keyless-a", exit 1, no request.
+- fixes: TurnRecovery.modelCandidates turn-recovery.ts:806-817, laid over chains 2472-2486, tail 2622/2640; retry-fallback-chains.ts:285-320;
+  session:list no longer written to caller Settings (spawn's subagent:<id> role stays, sdk.ts:3684-3686); routeTail removed (sdk.ts:5560,
+  agent-session-types.ts:279-284); switchSession reads Y's candidates + cooldowns (agent-session.ts:17307-17312 at slice head), keyless listed
+  primary (17657-17665), candidates for the requested model (17344-17349); rollback restores requested + candidates + exact previous route;
+  revive keeps transcript candidates (sdk.ts:2432-2440); worker handles publish requestedModel (session-mirror.ts:75-79,400;
+  session-publisher.ts:92; peer-agent-session.ts:137; remote-agent-session.ts:547).
+- head r6candidates-2 (linux-2309-omp-test-xg9xq) --check 28 files: 1928 pass 0 fail, types 0.
+- docs: non-compaction-retry-policy.md, session-switching-and-recent-listing.md, session-operations-export-share-fork-resume.md.
+
+## integration (Member2309r6)
+- ab52f251 + 23fdc3c8 + 32acad34: registry stubs gain selectorSuppression in side-state, message-pipeline, tool-rebuild-skip,
+  triggered-custom-message, acp-permission, queued-policy (all pass at ba438879: r6int-ba43-pipeline, r6int-ba43-cand1, r6ba43-acp
+  linux-2309-omp-test-tzp58 51/0, r6ba43-qp linux-2309-omp-test-5gbq6 57/0); side turn checks readiness before/after its route choice;
+  print mode computes the stderr line only for a terminal failure (auto-compaction-progress-guard "durably caps..." failed in r6full-list-00).
+- r6full-list-00/01/02 at 23fdc3c8: 965/6s/1f (vnj7d), 962/0 (fddr2), 496/7s/0 (bkcnd).

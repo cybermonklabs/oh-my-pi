@@ -21,37 +21,64 @@ packages/coding-agent/test/model-route-rows-round6-<slice>.test.ts)
 - stops: findings 12 (=earlier 8), 13 (=earlier 19), 14, 15; earlier 10 (helper recorder, R5 row 10, row (i)); R5 row 22.
 - side: findings 17, 18.
 
-### State at 18:40Z (integrator stopped on its request budget; resume here)
-Integration worktree $TMPDIR/r6/m, branch r6, pushed to legion/LINUX-2309-v6-wip = e88895b3c3 (9aa51ddd + merges of all 8 slices:
-slices side daa12bfd, advisor e5ffb397, startup 47a36d1e, capture b40f5b23, cooldowns 4757530c, boundary 032fca8f, stops a765021a, candidates f0e96fd1, and ab52f251: four
-existing test files' registry stubs gain selectorSuppression). Per-slice evidence (rows, control failures, Jobs,
-fixes): $TMPDIR/r6/results.md (copy below in notes/round6-results.md when committed).
-- DONE slices: side (17, 18), advisor (11 = earlier 14, writers 2018/2473-2475), startup (5, 8, earlier 11 default role,
-  earlier 15, earlier 16 late discovery, child @upstream), cooldowns (6, 10, R5 rows 1/7/13), capture (writers note).
-  Slices advisor, startup, cooldowns report they were served by model-gateway/gemini-4-neon:high (gateway fallback).
-- boundary (1, 2 = earlier 4, 3, 16, writers 5132/9312/16233/19464, prewalk hands off at a run boundary) merged at 3fb5ada06d.
-- stops (12 = earlier 8, 13 = earlier 19, 14, 15, earlier 10 with mutants, R5 row 22) merged at 65e6aa7ca6. Check
-  agent-session-queued-policy.test.ts at ba438879 (5 fails + hang at 9aa51ddd and at the stops head).
-- candidates (4, 7 = earlier 11 switch + earlier 16 live open, 9, writers 17386/17566, worker handles) merged at
-  e88895b3c3. Its full report: history://Member2309r6.R6Candidates. Open: jobrunner/r6candidates-filesB4.txt (53
-  switchSession test files) at f0e96fd1 vs control 59895549, compare failures.
-- Whole-suite check outside the 228 list at 9aa51ddd (lists $TMPDIR/r6/jobrunner/rest/part-00..11, labels
-  r6rest-9aa5-NN): member regressions found and fixed in ab52f251 (stub lacks selectorSuppression):
-  agent-session-side-state, -message-pipeline, -tool-rebuild-skip, -triggered-custom-message-before-agent-start
-  (pass at ba438879: r6int-ba43-pipeline, r6int-ba43-cand1). Same failures at ba438879 (not member): model-registry-
-  refresh-slices (timeouts), launch/broker-persist-backoff, collab/replication-shrink, cli/worktree-add-interrupt.
-  To check at ba438879: security/coordinator, session/indexed-session-storage-refresh, tools/sqlite,
-  write-read-projection, agent-session-prompt-abort-race (3/12 at 9aa51ddd), and parts 00, 06, 08, 09, 10 (running).
-  r6int-stubs-1 at ab52f251: 159 pass 2 fail: message-pipeline 'rotates ephemeral side-channel credentials on Google
-  Resource exhausted' (another stub without selectorSuppression) and side-state 'cancels a side turn held at entry when the
-  session is disposed' (cause not read): fix both.
-- Whole-suite part 00 at 9aa51ddd (r6rest-9aa5-00, linux-2309-omp-test-4zt7d) gave no result line (ran to the 2700 s
-  deadline: a file in jobrunner/rest/part-00 hangs; split it to find which, and compare at ba438879).
-- LEFT: the open checks above; rows + full list (make-list.sh) + check:types at the merged head; the writer
-  list (jobrunner/writers.sh) in this README; CHANGELOG lines (slices' suggestions in results.md); squash.sh <green>
-  (spike 1c5d4f73 on ba438879, last part names round 6), push with lease to legion/LINUX-2309-v6 (from 9aa51ddd); full run;
-  five controls (ba438879, 7f9a840a and d7d62f1e with old natives, 756d44ac, 9aa51ddd) via make-ctl.sh; reply to
-  comment 95153588.
+### Head at 19:40Z
+- legion/LINUX-2309-v6 = c89c7e7b24ce5d8d50dbe960da2824997707256e (12 commits on ba438879: spike 1c5d4f73aa + 11 parts; tree
+  6fedcf0b9f, equal to integration commit 471ebc1402 on legion/LINUX-2309-v6-wip). Pushed with lease over 9aa51ddd.
+- All eight slices merged (side, advisor, startup, capture, cooldowns, boundary, stops, candidates); integration fixes after
+  them: registry stubs of 13 existing test files/fixtures answer selectorSuppression (member regressions vs ba438879, outside
+  the 228 list), the side turn checks it is live around its route choice, print mode computes the stderr line only for a
+  terminal failure, a late usage limit of a request sent before the requested model changed to another provider is the old
+  provider's (TurnRecovery #sessionLeftProvider), three existing tests follow the run-boundary key read (acp steer,
+  abort-race setup-window steers, queue shorthand hold), CHANGELOG lines.
+- Controls (final rows): -v6-ctl-ba438879 3fe157426f, -v6-ctl-7f9a840a 1c927bc01d (old natives), -v6-ctl-d7d62f1e 0fb280230a
+  (old natives), -v6-ctl-756d44ac d584d28ebd, -v6-ctl-9aa51ddd da330e8a7e (new). Old ones were 24b92c1a, 3921fbb5, a2f3ffa4, f93e59e6.
+- Running: r6ctl-<base> (five controls, all row files), r6sq-rows, r6sq-list-00..03 (list-03 with --check) at c89c7e7b.
+- Evidence per finding: notes/round6-results.md; findings table: notes/round6-findings.md.
+
+### Writers of a session's requested model and of a live agent's model (the serving route)
+
+Line numbers are at the head `c89c7e7b24` (same in its tree `6fedcf0b9f` as integration commit `471ebc1402`). `src/` is
+`packages/coding-agent/src/`; `agent.ts` is `packages/agent/src/agent.ts`.
+
+**Requested model (`AgentSession.#requestedModel`).**
+- `src/session/agent-session.ts:3205`: construction, from the model startup, a task spawn or a resume chose (`sdk.ts`,
+  no startup chain walk: a default role's model and a list's first model are requested with or without a key).
+- `:5220` `#setModelWithProviderSessionReset`: the one setter of a person's, an extension's, prewalk's, a plan
+  handoff's or a resume's choice (`model-controls.ts` setters, RPC `set_model`, `switchSession`).
+- `:17595`: a reload of the same transcript on the route that serves it (writes only the requested model; the route
+  stays until the next run's hook).
+- `:17777`: a rolled-back `switchSession` restores the requested model (with its candidates, `:17778`).
+- `:9461`, `:16406`, `:16414`, `:19699`: metadata refits of the requested model's own row (same route, only its
+  context window); never the serving route written into the requested field (finding 3).
+- Advisors (`advisor.requested`): setup `src/session/session-advisors.ts:1722`; context promotion `:2459` (writes only
+  the requested model; finding 11's writer row).
+
+**Serving route (a live agent's `state.model`).**
+- Router, once per run: `agent.ts:1629` (`Agent.#chooseRunRoute`, the route hook's answer, installed at
+  `src/session/agent-session.ts:4324`, advisors `src/session/session-advisors.ts:1734`, the auto-learn capture
+  `src/sdk.ts:2044`). The run keeps it: the loop reads the run's own model, not the live field (finding 1).
+- Router, between runs: `src/session/agent-session.ts:5240` (`#serveRequestedModel`, `ModelRouter.chooseNow`, with that
+  route's effort); it writes nothing while a run is in flight (`:5236`).
+- Rollback of an uncommitted `switchSession`: `:17782` puts back the route the router chose for this transcript before
+  the switch, together with the requested model and candidates (finding 7).
+- Same-route metadata refits only (`Agent.refitModel` refuses a model of another route, `agent.ts:1757-1763`):
+  `src/session/agent-session.ts:9472` (lazy local context), `:16404`, `:16426` (context-window policy), `:19707`
+  (discovery rebind), `agent.ts:1783` (model resolver).
+- Initialization: the `Agent` constructor's `initialState.model` (session from `sdk.ts`; advisors
+  `src/session/session-advisors.ts:1349,1485,1713`).
+- `agent.ts:1747` is `setModel`'s own body.
+- `src/collab/guest.ts:862`: a collab guest's replica agent, whose loop never runs (the host's router chose the route
+  it mirrors; the replica sends no request).
+- Removed this round: `agent-session.ts` old `:5132` during a run (now `:5240` between runs only), old `:9312`,
+  `:16233`, `:19464` (now same-route refits), old `:17386` (now requested only), old `:16244` (refit no longer writes
+  the requested model), `session-advisors.ts` old `:2018` `#setAdvisorModel` (gone) and `:2473-2475` (requested only).
+
+**Provider requests and pi-ai's call guard.** `installModelCooldownGuard` (`src/session/agent-session.ts:4323`) and
+`installCyberPolicyGuard` (`:4320`) put the guard in pi-ai's `stream`, `streamSimple`, `complete` and `completeSimple`
+for every caller of the session tree: the session's runs, its side stream (handoff, branch summary, `/btw`, compaction
+summaries, each routed by `#chooseSideRoute`), advisors, task subagents, the auto-learn capture, and the direct
+`completeSimple` callers (titles, commit messages, memories). Remote compaction POSTs check it themselves
+(`packages/agent/src/compaction/openai.ts:916,1092,1186,1236`, `compaction-v2-streaming.ts:301,465`).
 
 ## Round 5 state at 2026-12-03 16:30Z (before round 6)
 
