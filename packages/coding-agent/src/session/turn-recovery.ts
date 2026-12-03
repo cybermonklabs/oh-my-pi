@@ -446,7 +446,6 @@ export interface TurnRecoveryHost {
 	appendSessionMessage(message: AssistantMessage): void;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
 	sessionMessageAlreadyPersisted(message: AssistantMessage): boolean;
-	setModelWithProviderSessionReset(model: Model): Promise<void>;
 	/** Edit mode resolved for the active model and settings, captured before a fallback swap. */
 	resolveActiveEditMode(): EditModeSetting;
 	/**
@@ -3293,10 +3292,20 @@ export class TurnRecovery {
 						(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
 						block.type === "redactedThinking",
 				);
+			const admits = request.admits;
 			answer = await this.#host.modelRouter().choose({
 				...request,
 				candidates,
 				excludes: candidate => otherwiseExcluded(candidate) || held(candidate.model),
+				// A walk that passes over a spent model ends a person's approval of the reserve, as the check before a
+				// model call does when it reads one: the reserve is asked about again.
+				admits:
+					admits &&
+					(async (candidate, candidateSignal) => {
+						const admitted = await admits(candidate, candidateSignal);
+						if (admitted === false) this.#usageReserveApproval = undefined;
+						return admitted;
+					}),
 				signal: controller.signal,
 			});
 		} finally {
