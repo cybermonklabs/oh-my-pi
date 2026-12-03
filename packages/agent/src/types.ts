@@ -145,15 +145,16 @@ export interface AgentRouteStop {
 /**
  * The route that serves one run, as a host's route hook answers it ({@link AgentRouteHook}):
  * - `model`: every request of the run goes to `model`, at `thinkingLevel` when the key is present (`undefined`
- *   there: no effort, for a model without reasoning). Answering the agent's own model object keeps the route and
- *   its effort; any other model object installs it for the run.
+ *   there: no effort, for a model without reasoning or a route run with reasoning off), with reasoning turned off
+ *   when `disableReasoning` is true (an explicit `off`) and on otherwise. Answering the agent's own model object keeps
+ *   the route, and keeps its effort unless `thinkingLevel` is present; any other model object installs it for the run.
  * - `wait`: no route can serve yet; the run waits `wait` ms (the run's abort signal ends the wait) and asks again.
  * - `blocked`: no route can serve within the host's bound; the run ends before any request, as a gate stop does
  *   ({@link AgentPreModelCallStop}): its input is recorded, no turn opens and nothing is sent. Its `agent_end`
  *   carries `stop`.
  */
 export type AgentRouteChoice =
-	| { model: Model; thinkingLevel?: Effort }
+	| { model: Model; thinkingLevel?: Effort; disableReasoning?: boolean }
 	| { wait: number }
 	| { blocked: AgentRouteStop };
 
@@ -516,6 +517,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * the run's starting history, so the context becomes `history` followed by the run's new messages.
 	 */
 	chooseRoute?: (signal: AbortSignal | undefined) => Promise<AgentRunRoute>;
+
+	/**
+	 * Read after each turn ends ({@link onTurnEnd} included): true ends the run there, before another model call, as an
+	 * elapsed {@link deadline} does. The host goes on in a new run, whose {@link chooseRoute} chooses again: a
+	 * hand-off to another model at a turn boundary takes effect at a run boundary, so no route changes inside a run.
+	 */
+	endsRunAfterTurn?: () => boolean;
 
 	/**
 	 * Refreshes prompt/tool context from live session state before each model call.

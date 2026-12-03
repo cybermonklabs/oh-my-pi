@@ -38,7 +38,6 @@ import {
 	clampThinkingLevelToCeiling,
 	resolveProvisionalAutoLevel,
 	resolveThinkingLevelForModel,
-	shouldDisableReasoning,
 	toReasoningEffort,
 } from "@oh-my-pi/pi-tui/thinking";
 import type { EditModeSetting } from "../edit/settings";
@@ -164,6 +163,11 @@ export interface ModelControlsHost {
 	 */
 	trackModelSwitch<T>(modelSwitch: () => Promise<T>): Promise<T>;
 	setModelWithProviderSessionReset(model: Model, selection?: "explicit" | "automatic"): Promise<void>;
+	/**
+	 * Applies the session's effort to the agent at the effort the serving route runs at under it (the requested
+	 * model's route at `level`, a fallback route at its chain entry's effort, else `level` fitted to it).
+	 */
+	applyThinkingLevel(level: ThinkingLevel | undefined): void;
 	clearInheritedProviderPromptCacheKey(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
 	emit(event: AgentSessionEvent): void;
@@ -210,7 +214,7 @@ export class ModelControls {
 				this.#thinkingLevelCeiling,
 			);
 		}
-		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
+		this.#host.applyThinkingLevel(this.#thinkingLevel);
 	}
 
 	get #model(): Model | undefined {
@@ -279,7 +283,7 @@ export class ModelControls {
 						this.#model,
 						clampThinkingLevelToCeiling(this.#model, level, this.#thinkingLevelCeiling),
 					);
-		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
+		this.#host.applyThinkingLevel(this.#thinkingLevel);
 	}
 
 	/** Restores an exact thinking snapshot after a failed session switch. */
@@ -287,7 +291,7 @@ export class ModelControls {
 		this.#thinkingLevel = level;
 		this.#autoThinking = auto;
 		this.#autoResolvedLevel = resolved;
-		this.#applyThinkingLevelToAgent(level);
+		this.#host.applyThinkingLevel(level);
 	}
 
 	/** Restores service tiers without persisting a duplicate transcript entry. */
@@ -554,11 +558,6 @@ export class ModelControls {
 	// Thinking Level Management
 	// =========================================================================
 
-	#applyThinkingLevelToAgent(level: ThinkingLevel | undefined): void {
-		this.#host.agent.setThinkingLevel(toReasoningEffort(level));
-		this.#host.agent.setDisableReasoning(shouldDisableReasoning(level));
-	}
-
 	/**
 	 * Set the thinking level. `auto` enables per-turn classification. Entering
 	 * auto writes its provisional level plus `configured: "auto"` immediately,
@@ -580,7 +579,7 @@ export class ModelControls {
 			if (!wasAuto) {
 				this.#host.clearInheritedProviderPromptCacheKey();
 			}
-			this.#applyThinkingLevelToAgent(provisional);
+			this.#host.applyThinkingLevel(provisional);
 			if (persist) {
 				cfgDefaultThinkingLevel.set(this.#host.settings, AUTO_THINKING);
 			}
@@ -605,7 +604,7 @@ export class ModelControls {
 		const isChanging = wasAuto || effectiveLevel !== this.#thinkingLevel;
 
 		this.#thinkingLevel = effectiveLevel;
-		this.#applyThinkingLevelToAgent(effectiveLevel);
+		this.#host.applyThinkingLevel(effectiveLevel);
 
 		if (isChanging) {
 			this.#host.clearInheritedProviderPromptCacheKey();
@@ -763,7 +762,7 @@ export class ModelControls {
 		const shouldPersistResolution = this.#thinkingLevel !== effort;
 		this.#autoResolvedLevel = effort;
 		this.#thinkingLevel = effort;
-		this.#applyThinkingLevelToAgent(effort);
+		this.#host.applyThinkingLevel(effort);
 		if (shouldPersistResolution) {
 			this.#host.sessionManager.appendThinkingLevelChange(effort, AUTO_THINKING);
 		}
