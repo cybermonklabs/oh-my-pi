@@ -11,7 +11,7 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import { Effort } from "@oh-my-pi/pi-ai";
+import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -35,15 +35,17 @@ import {
 	routeOf,
 	routesOf,
 	rpcPrompt,
-	runTaskSubagent,
 	SOL_ROUTE,
 	seedTurns,
 	settle,
 	stopOfError,
 	storedOnBranch,
+	terminalTurn,
 	turn,
 	useRouteRows,
 } from "./helpers/model-route-rows";
+import { spawnTaskThenRunAgain } from "./helpers/model-route-rows-startup";
+import { joinWorker } from "./helpers/model-route-rows-thread";
 
 const rows = useRouteRows({
 	name: "model-route-rows-round5",
@@ -84,18 +86,42 @@ async function afterSolFailed() {
 }
 
 describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)", () => {
-	it("round 5, finding 1 (keep the later deadline on the owning thread): of two records of one route reaching the owner, an hour and then five minutes, the hour stands and no run goes to the route before it", async () => {
+	it("round 5, finding 1 (keep the later deadline on the owning thread): of two records of one route reaching the owner, an hour and then a worker's five minutes that crossed an older owner broadcast, the hour stands and no run goes to the route before it", async () => {
+		const thread = joinWorker(rows, rows.registry);
 		const hourLater = Date.now() + HOUR_MS;
-		// Two workers' records, in the order the owner's registry receives them (`suppressSelector`).
+		// The owner's two records, each in its own broadcast, both on the link to the worker: another route's, then
+		// Sol's hour (a mirror flush is a microtask).
+		rows.registry.suppressSelector(MINI_ROUTE, hourLater, "usage: another route's quota");
+		await Promise.resolve();
+		const older = thread.toWorker.length;
 		rows.registry.suppressSelector(SOL_ROUTE, hourLater, "usage: hour");
-		rows.registry.suppressSelector(SOL_ROUTE, Date.now() + 5 * 60_000, "overloaded: five minutes");
-		const { live, requests } = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer: () => OK });
-
+		await Promise.resolve();
+		// A subagent in the worker fails on Sol: five minutes, recorded in the worker and sent to the owner.
+		const { live, requests } = thread.session({
+			model: rows.sol,
+			chains: SOL_TO_OPUS,
+			maxRetries: 0,
+			answer: (model, attempt) =>
+				routeOf(model) === SOL_ROUTE && attempt === 1
+					? { stopReason: "error", errorMessage: "upstream connect error or disconnect/reset before headers" }
+					: OK,
+		});
+		await turn(live, "Fail on Sol");
+		// The older broadcast reaches the worker before the owner reads the worker's record.
+		thread.deliverToWorker(older);
+		await turn(live, "Before the owner reads the record");
+		// The owner reads the worker's five minutes after its own hour; every later broadcast reaches the worker.
+		thread.deliverToOwner();
+		await Promise.resolve();
+		thread.deliverToWorker();
 		clockAt(Date.now() + 6 * 60_000);
 		await turn(live, "Six minutes on");
 
-		expect(routesOf(requests)).toEqual([OPUS_ROUTE]);
-		expect(rows.coolingUntil(SOL_ROUTE)).toBe(hourLater);
+		expect({
+			routes: routesOf(requests),
+			owner: rows.coolingUntil(SOL_ROUTE),
+			worker: thread.worker.selectorSuppressedUntil(SOL_ROUTE),
+		}).toEqual({ routes: [SOL_ROUTE, OPUS_ROUTE, OPUS_ROUTE, OPUS_ROUTE], owner: hourLater, worker: hourLater });
 	});
 
 	it("round 5, finding 2 (do not send on the cooling model when no alternative can serve): with Sol cooling past the bound and Opus keyless, the turn ends with Sol's retryable stop and sends nothing", async () => {
@@ -128,7 +154,7 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		expect(calls.filter(route => route === SOL_ROUTE)).toEqual([]);
 	});
 
-	it("round 5, finding 4 (preserve a manual upstream change during a lookup): a person's choice of another @upstream route while a run reads a key stays the requested model, and the next run serves on it", async () => {
+	it("round 5, finding 4 (preserve a manual upstream change during a lookup): a person's choice of another @upstream route while a run reads a key serves that pending run, stays the requested model, and the next run serves on it", async () => {
 		const cerebras = `${GLM}@cerebras`;
 		const together = `${GLM}@together`;
 		const all = rows.registry.getAll();
@@ -157,6 +183,11 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		pending.resolve("openai-test-key");
 		await prompted;
 		await live.waitForIdle();
+		// The pending run serves the person's route: the choice made for Cerebras before it is never installed.
+		expect({ pendingRun: routesOf(requests), serving: live.model && routeOf(live.model) }).toEqual({
+			pendingRun: [together],
+			serving: together,
+		});
 		requests.length = 0;
 		await turn(live, "On the person's route");
 
@@ -219,7 +250,7 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		expect(requestText(requests[0])).toContain("route-rows-worker");
 	});
 
-	it("round 5, finding 7 (do not let a late extension record undo a human choice): a person's choice made before an extension records the failed model stays requested, saved and served after every cooldown", async () => {
+	it("round 5, finding 7 (do not let a late extension record undo a human choice): a person's choice made before an extension records the failed model stays requested, saved and served, while the record cools Sol until the deadline it returns", async () => {
 		const LATE = "LATE-RECORD";
 		const recorded = Promise.withResolvers<{ untilMs?: number; error?: string }>();
 		const lateRecorder: ExtensionFactory = pi => {
@@ -227,7 +258,18 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 				if (!JSON.stringify(event.messages).includes(LATE)) return;
 				try {
 					const sol = ctx.models.resolve(SOL_ROUTE);
-					recorded.resolve({ untilMs: sol && ctx.models.recordFailure(sol, { reason: "overloaded" }) });
+					if (!sol) throw new Error(`${SOL_ROUTE} does not resolve`);
+					// 756d44ac named the extension's record `recordFallback`, which returned nothing.
+					const models: {
+						recordFailure?(model: Model, failure: { reason: string }): number;
+						recordFallback?(from: Model, options: { reason: string }): void;
+					} = ctx.models;
+					if (models.recordFailure) {
+						recorded.resolve({ untilMs: models.recordFailure(sol, { reason: "overloaded" }) });
+					} else {
+						models.recordFallback?.(sol, { reason: "overloaded" });
+						recorded.resolve({});
+					}
 				} catch (error) {
 					recorded.resolve({ error: String(error) });
 				}
@@ -245,17 +287,33 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 			(model, attempt) => (routeOf(model) === SOL_ROUTE && attempt === 1 ? OVERLOADED : OK),
 		);
 		await turn(live, "Fail on Sol");
+		// Sol's first cooldown ends before the extension's record: from then on the record alone holds Sol.
+		// A capacity backoff has jitter: the deadline can be a fraction of a millisecond, and the clock reads whole ones.
+		clockAt(Math.ceil(Math.max(rows.coolingUntil(SOL_ROUTE) ?? 0, Date.now())) + 1_000);
 		await live.setModel(rows.model("anthropic", "claude-sonnet-4-5"));
 		await turn(live, `The extension records Sol's failure now: ${LATE}`);
 		const record = await withTimeout(recorded.promise, 5_000, "The extension did not record");
+		const readAt = Date.now();
+		// Before the record's deadline, a session that asks for Sol sends Sol nothing.
+		const other = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer: () => OK });
+		await turn(other.live, "Another session asks for Sol before the record's deadline");
+		const beforeDeadline = {
+			cooling: rows.coolingUntil(SOL_ROUTE),
+			calls: other.calls,
+			routes: routesOf(other.requests),
+		};
 
-		clockAt(Math.max(record.untilMs ?? 0, rows.coolingUntil(SOL_ROUTE) ?? 0, Date.now() + 10 * 60_000) + 1_000);
-		requests.length = 0;
-		await turn(live, "After every cooldown");
+		// The record's deadline as the registry holds it (756d44ac's record returned none).
+		clockAt(Math.ceil(rows.coolingUntil(SOL_ROUTE) ?? record.untilMs ?? readAt) + 1_000);
+		await turn(live, "After the record's deadline");
 
-		expect({ error: record.error, routes: routesOf(requests) }).toEqual({ error: undefined, routes: [SONNET_ROUTE] });
+		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE, SONNET_ROUTE, SONNET_ROUTE]);
 		expect(requestedRoute(live)).toBe(SONNET_ROUTE);
+		expect(live.model && routeOf(live.model)).toBe(SONNET_ROUTE);
 		expect(sessionManager.buildSessionContext().models.default).toBe(SONNET_ROUTE);
+		expect(record.error).toBeUndefined();
+		expect(record.untilMs).toBeGreaterThan(readAt);
+		expect(beforeDeadline).toEqual({ cooling: record.untilMs, calls: [OPUS_ROUTE], routes: [OPUS_ROUTE] });
 	});
 
 	it("round 5, finding 8 (surface a blocked turn to its extension caller): a triggered extension message whose every route cools past the bound rejects with the route and its deadline, and stays in the session", async () => {
@@ -295,19 +353,20 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		expectCooldownStop(lastRouteStopOf(live), SOL_ROUTE, solEnds);
 	});
 
-	it("round 5, finding 10 (assert the terminal result of the no-walk test): a context overflow ends the turn on the overflow after its request, with no cooldown and no request to the chain", async () => {
-		const { live, requests, replies } = rows.session({
+	it("round 5, finding 10 (assert the terminal result of the no-walk test): a context overflow ends the turn after one request to the session's model, the caller's result is the overflow, and nothing cools", async () => {
+		const { live, requests } = rows.session({
 			model: rows.sol,
 			chains: SOL_TO_OPUS,
 			answer: () => CONTEXT_OVERFLOW,
 		});
 
-		await turn(live, "Too long");
+		const result = await terminalTurn(live, "Too long");
 
-		expect(requests.length).toBeGreaterThan(0);
-		expect(new Set(routesOf(requests))).toEqual(new Set([SOL_ROUTE]));
-		expect(replies.at(-1)?.stopReason).toBe("error");
-		expect(replies.at(-1)?.errorMessage).toContain("prompt is too long");
+		expect(routesOf(requests)).toEqual([SOL_ROUTE]);
+		expect(result.prompt.status).toBe("error");
+		expect(result.prompt.error?.message).toContain("prompt is too long");
+		expect(result.reply?.stopReason).toBe("error");
+		expect(result.reply?.errorMessage).toContain("prompt is too long");
 		expect(rows.registry.isSelectorSuppressed(SOL_ROUTE)).toBe(false);
 		expect(rows.registry.isSelectorSuppressed(OPUS_ROUTE)).toBe(false);
 	});
@@ -379,7 +438,7 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		vi.spyOn(rows.registry, "getApiKey").mockImplementation((model, sessionId, options) => {
 			if (routeOf(model) !== standard) return getApiKey(model, sessionId, options);
 			keyRead.resolve();
-			options?.signal?.addEventListener("abort", () => pending.resolve(undefined), { once: true });
+			// The lookup ignores the abort: it is still pending after the Stop.
 			return pending.promise;
 		});
 
@@ -388,13 +447,23 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 			() => "settled",
 		);
 		await withTimeout(keyRead.promise, 5_000, "No key read of Standard");
-		await live.abort();
-		expect(await Promise.race([prompted, Bun.sleep(2_000).then(() => "still waiting")])).toBe("settled");
+		const stopped = live.abort();
+		const afterStop = await Promise.race([prompted, Bun.sleep(2_000).then(() => "still waiting")]);
+		// Where the Stop waits for the key, the key ends now so that the session can stop; the row fails below.
+		if (afterStop !== "settled") pending.resolve(undefined);
+		await stopped;
+		expect(afterStop).toBe("settled");
+		await live.waitForIdle();
+		// A valid key comes after the turn settled. What must not follow it has no event to await: a short real
+		// wait gives a late switch or request its chance to happen.
 		pending.resolve("fireworks-test-key");
+		await pending.promise;
+		await Bun.sleep(50);
 		await live.waitForIdle();
 
-		expect(routesOf(requests)).not.toContain(standard);
+		expect(routesOf(requests)).toEqual([routeOf(fast)]);
 		expect(live.model && routeOf(live.model)).toBe(routeOf(fast));
+		expect(requestedRoute(live)).toBe(routeOf(fast));
 	});
 
 	it("round 5, finding 14 (stop an advisor batch when all quota deadlines exceed the bound): the batch ends with the cooldown and sends nothing", async () => {
@@ -417,15 +486,19 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		expect(live.getAdvisorStatusOverview().advisors[0]?.status).toBe("error");
 	});
 
-	it("round 5, finding 15 (keep a working listed model reachable during task startup): a task on [A, B] whose A has an unusable key and no chain runs on B", async () => {
-		const run = await runTaskSubagent({
+	it("round 5, finding 15 (keep a working listed model reachable during task startup): a task on [A, B] whose A has an unusable key and no chain runs on B, saves A, and goes to A once A's key works", async () => {
+		const run = await spawnTaskThenRunAgain({
 			modelOverride: ["mock/route-a", "mock/route-b"],
-			ids: ["route-a", "route-b"],
-			unusableKeys: ["route-a"],
+			models: [
+				{ provider: "mock", id: "route-a", key: "unusable" },
+				{ provider: "mock", id: "route-b", key: "working" },
+			],
+			workingLater: ["mock/route-a"],
 			// A named model may fall back past its list (`task.namedModelFallback`), and A's model-keyed chain is
 			// configured empty: at 756d44ac preflight finds B but reports A's failed key (model-resolver.ts:1949), the
 			// executor drops B for the startup's deferred resolution (executor.ts:4725-4732, chain fallback on at
-			// subagent-session-options.ts:717), and startup refuses on A's empty chain (sdk.ts:3645-3649).
+			// subagent-session-options.ts:717), and startup refuses on A's empty chain (sdk.ts:3645-3649). A child that
+			// adopted B for good would save B and stay on it once A's key works.
 			settings: {
 				"task.namedModelFallback": true,
 				"retry.modelFallback": true,
@@ -433,11 +506,12 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 			},
 		});
 
-		expect({ exitCode: run.exitCode, error: run.error, requests: run.requests }).toEqual({
-			exitCode: 0,
-			error: undefined,
-			requests: ["route-b"],
+		expect(run.spawn).toEqual({ exitCode: 0, error: undefined, requests: ["mock/route-b"] });
+		expect({ spawnSpecModel: run.spawnSpecModel, savedDefault: run.savedDefault }).toEqual({
+			spawnSpecModel: "mock/route-a",
+			savedDefault: "mock/route-a",
 		});
+		expect(run.later).toEqual({ exitCode: 0, error: undefined, requests: ["mock/route-a"] });
 	}, 30_000);
 
 	it("round 5, finding 16 (resume a session whose preferred model still lacks a key): a session started on [A, B] with A keyless resumes headless, asks for A and serves on B", async () => {
@@ -567,7 +641,7 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		expect(keyReadsAfterStop).toBe(0);
 	});
 
-	it("round 5, finding 21 (keep an operator switch made during recovery compaction): a model a person chooses while the context is fitted to the chain's model stays requested and serves the next run", async () => {
+	it("round 5, finding 21 (keep an operator switch made during recovery compaction): the run admitted on Opus sends to Opus while a model a person chooses during the fit stays requested and serves the next run", async () => {
 		const compacting = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		rows.onCleanup(() => release.resolve());
@@ -602,6 +676,8 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		release.resolve();
 		await prompted;
 		await live.waitForIdle();
+		// The compacting run was admitted on Opus: its requests go to Opus, not to the model chosen during the fit.
+		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
 		requests.length = 0;
 		await turn(live, "On the person's choice");
 
@@ -633,15 +709,16 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 			const cooldownEnd = Date.now() + HOUR_MS;
 			rows.registry.suppressSelector(SOL_ROUTE, cooldownEnd);
 			rows.registry.suppressSelector(OPUS_ROUTE, cooldownEnd);
-			const { live } = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer: () => OK });
+			const { live, requests } = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer: () => OK });
 
 			const result = await rpcPrompt(live, "Every route cools");
 
+			expect(routesOf(requests)).toEqual([]);
 			expect(result.status).toBe("error");
 			expect(result.error?.retryable).toBe(true);
 			expect(result.error?.code).toBe("model_cooldown");
-			expect(JSON.stringify(result.error)).toContain(SOL_ROUTE);
-			expect(JSON.stringify(result.error)).toContain(String(cooldownEnd));
+			expect(result.error?.route).toBe(SOL_ROUTE);
+			expect(result.error?.retryAtMs).toBe(cooldownEnd);
 		});
 	});
 });
