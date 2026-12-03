@@ -312,12 +312,15 @@ export class SessionProviderBoundary {
 		return normalizeModelContextImages(images, { model: this.#host.model() });
 	}
 
-	/** Builds a hidden vision-model description for attachments sent to a text-only model. */
+	/**
+	 * Builds a hidden vision-model description for attachments sent to a text-only model: `model`, the route the
+	 * attachments go to, by default the serving route.
+	 */
 	async buildImageDescriptionNotice(
 		normalizedImages: ImageContent[],
 		signal?: AbortSignal,
+		model = this.#host.model(),
 	): Promise<CustomMessage | undefined> {
-		const model = this.#host.model();
 		if (!shouldDescribeImagesForTextModel(model, this.#host.settings)) return undefined;
 
 		let blocks: TextContent[];
