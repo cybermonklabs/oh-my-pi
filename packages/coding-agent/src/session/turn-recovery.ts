@@ -2983,9 +2983,16 @@ export class TurnRecovery {
 	async hasRouteWithoutRequestedKey(signal: AbortSignal): Promise<boolean> {
 		const serving = this.#host.model();
 		if (!serving) return false;
-		const answer = await this.#host
-			.modelRouter()
-			.choose({ ...this.routeRequest(this.#host.requestedModel() ?? serving), signal });
+		const requested = this.#host.requestedModel() ?? serving;
+		const request = this.routeRequest(requested);
+		const requestedRoute = formatModelStringWithRouting(requested);
+		// The requested model's own key read just failed: only another route counts.
+		const answer = await this.#host.modelRouter().choose({
+			...request,
+			excludes: candidate =>
+				formatModelStringWithRouting(candidate.model) === requestedRoute || request.excludes?.(candidate) === true,
+			signal,
+		});
 		return answer.kind === "model" || answer.kind === "wait" || answer.kind === "blocked";
 	}
 

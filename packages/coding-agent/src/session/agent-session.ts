@@ -4098,6 +4098,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
 			chooseSideRoute: (model, signal) => this.#chooseSideRoute(model, signal),
+			// Every model a run of this session may be served by: the chain-wide compaction reads it.
+			routeReaders: () => {
+				const requested = this.#requestedModel ?? this.model;
+				return requested ? this.#recovery.routeCandidates(requested).map(candidate => candidate.model) : [];
+			},
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			model: () => this.model,
@@ -13361,11 +13366,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#turnSetupAbortControllers.add(setupAbort);
 		let runStartedMeanwhile = false;
 		try {
-			if (!(await this.#runUsageAwarePreflightForNextModelCall())) {
-				// No route may take the turn now: the message stays in the transcript for the next one.
+			// No route may take the turn now (the preflight refused, or its fail-closed policy threw): the message stays
+			// in the session for the next turn, and a refusal still reaches the sender.
+			const keepWithoutTurn = async (): Promise<void> => {
 				if (!options?.callerKeepsMessage && !(await this.#sessionGenerationChanged(sessionGeneration))) {
 					this.#recordWithoutTurn([message]);
 				}
+			};
+			let allowed: boolean;
+			try {
+				allowed = await this.#runUsageAwarePreflightForNextModelCall();
+			} catch (error) {
+				await keepWithoutTurn();
+				throw error;
+			}
+			if (!allowed) {
+				await keepWithoutTurn();
 				return false;
 			}
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;

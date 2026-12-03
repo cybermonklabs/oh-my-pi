@@ -5431,7 +5431,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			agent.replaceMessages(restored.messages);
 			// Only an explicit role alias re-owns a resumed branch; any other explicit model
 			// (subagent revival, SDK callers) keeps the role its history recorded.
-			if (model && options.modelRole) recordInitialModelChange(`${model.provider}/${model.id}`);
+			if (model && options.modelRole) recordInitialModelChange(formatModelStringWithRouting(model));
 			if (persistInitialServiceTier) {
 				sessionManager.appendServiceTierChange(
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,
@@ -5440,9 +5440,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		} else {
 			// Save initial model, thinking level, and service tier for new sessions so they can be restored on resume.
 			if (model) {
-				// The model startup chose is the requested model: `model_change` entries record only the requested
-				// model (each reply records the route that answered it).
-				recordInitialModelChange(`${model.provider}/${model.id}`, false);
+				// The model startup chose is the requested model, with its `@upstream` route: `model_change` entries
+				// record only the requested model (each reply records the route that answered it).
+				recordInitialModelChange(formatModelStringWithRouting(model), false);
 			}
 			if (!autoThinking) {
 				// Do not write the `auto` selector before the first turn resolves; auto

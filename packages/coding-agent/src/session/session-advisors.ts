@@ -2210,7 +2210,7 @@ export class SessionAdvisors {
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean> {
+	): Promise<boolean | "switched"> {
 		if (error instanceof AdvisorOutputQuarantinedError) return false;
 
 		const failedMessage = failedMessages.findLast(
@@ -2352,7 +2352,7 @@ export class SessionAdvisors {
 		if (next.kind === "model" || next.kind === "wait") {
 			// The batch does not go back to the route it walked away from, even once its cooldown ends.
 			advisor.heldRoutes.add(currentRoute);
-			return true;
+			return "switched";
 		}
 		return waitOrDecline();
 	}
