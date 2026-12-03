@@ -561,7 +561,7 @@ export interface DroppedPrompt {
 	/** Why the session refused it (e.g. the cost cap), for hosts to show beside the restored text; absent for an abort. */
 	reason?: string;
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
-	followUps?: string[];
+	followUps?: PromptFollowUp[];
 	/** The prompt's {@link PromptOptions.tag}. Tagged input belongs to its sender, which learns of the drop
 	 *  from its own call and owns the retry, so a host must not hand it back as editable text. */
 	tag?: string;

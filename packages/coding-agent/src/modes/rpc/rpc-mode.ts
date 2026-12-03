@@ -73,7 +73,8 @@ import {
 	resolveResumeTarget,
 } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
-import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand, runHeadlessBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
@@ -292,8 +293,7 @@ export interface RpcSkillInvocation extends SkillPromptInput {
  * no I/O — safe to run on the RPC serial queue.
  */
 export function resolveRpcSkillInvocation(session: RpcSkillCommandSession, text: string): RpcSkillInvocation | null {
-	const resolved = resolveSkillInvocation(session, text);
-	return resolved ? { ...resolved, queueChipText: text } : null;
+	return resolveSkillInvocation(session, text) ?? null;
 }
 
 /**

@@ -211,6 +211,7 @@ import {
 	parseSkillInvocation,
 	renderSkillPromptMessage,
 	resolveSkillInvocation,
+	splitSkillDraft,
 	type Skill,
 	type SkillPromptInput,
 	type SkillRediscoveryHost,
@@ -235,7 +236,6 @@ import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "../memory-backend/recall-ent
 import { shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
 import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
-import { createSkillPromptMessage } from "../modes/skill-command";
 import { containsMagicKeyword } from "./magic-keywords";
 import { parseTurnBudget } from "../modes/turn-budget";
 import { computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
@@ -10167,6 +10167,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: {
 					role: "user" as const,
 					content: userContent,
+					...(input.richText && { richText: input.richText }),
 					attribution: promptAttribution,
 					timestamp: submittedAt,
 					...(options?.tag !== undefined && { tag: options.tag }),
@@ -11460,6 +11461,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText?: string;
 			/** Caller correlation id recorded as `tag` on the queued user message. */
 			tag?: string;
+			/** Original structured prompt for raw queue admission, or a previously prepared input. */
+			richText?: readonly RichTextPart[];
+			preparedInput?: { richText?: readonly RichTextPart[]; display: string; model: string; imageRefs?: number[] };
 			/** Set only when image normalization already ran for this prompt; its presence suppresses it here. */
 			preprocessed?: { images?: ImageContent[] };
 			/** Called synchronously once the message is pushed onto its queue. See {@link PromptOptions.onPromptAdmitted}. */
@@ -11559,6 +11563,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const userMessage: AgentMessage = {
 				role: "user",
 				content,
+				...(richText && { richText }),
 				attribution,
 				timestamp: timestamp ?? Date.now(),
 				...(options?.tag !== undefined && { tag: options.tag }),
@@ -11585,6 +11590,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution,
 			timestamp ?? Date.now(),
 			rawText,
+			richText,
 			options?.tag,
 		);
 		options?.onPromptQueued?.(queued);
@@ -11609,14 +11615,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		attribution: MessageAttribution,
 		timestamp: number,
 		rawText: string,
+		richText?: readonly RichTextPart[],
 		tag?: string,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
-		const tagField = tag !== undefined ? { tag } : undefined;
-		const userMessage: AgentMessage =
-			mode === "followUp"
-				? { role: "user", content, attribution, timestamp, ...tagField }
-				: { role: "user", content, steering: true, attribution, timestamp, ...tagField };
+		const userMessage: AgentMessage = {
+			role: "user",
+			content,
+			...(richText && { richText }),
+			...(mode === "steer" && { steering: true }),
+			attribution,
+			timestamp,
+			...(tag !== undefined && { tag }),
+		};
 		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
 		this.#queuedMessageRawText.set(userMessage, rawText);
 		const group = [...companions, userMessage];
@@ -11697,17 +11708,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "synthetic" | "tag"> | undefined,
+		options: Pick<PromptOptions, "images" | "richText" | "synthetic" | "tag"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
 		const unsent = followUps?.handBack() ?? [];
 		if (options?.synthetic) return;
 		this.#promptDropped?.({
-			text,
-			images: options?.images,
-			reason,
-			followUps: unsent.length > 0 ? unsent : undefined,
+			text: this.#providerBoundary.obfuscateText(text) ?? text,
+			...(options?.richText && { richText: options.richText }),
+			...(options?.images?.length && { images: options.images }),
+			...(reason !== undefined && { reason }),
+			...(unsent.length > 0 && { followUps: unsent }),
 			...(options?.tag !== undefined && { tag: options.tag }),
 		});
 	}
@@ -12569,8 +12581,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (invocation) {
 			const built = await this.buildUserSkillPrompt(invocation.skill, invocation);
 			const dispatched = await this.promptCustomMessage(
-				{ ...createSkillPromptMessage(built, images), attribution: attribution ?? "user", tag },
-				{ streamingBehavior, queueChipText: built.details.prompt },
+				{
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: images?.length ? [{ type: "text", text: built.message }, ...images] : built.message,
+					display: true,
+					details: built.details,
+					attribution: attribution ?? "user",
+					tag,
+				},
+				{ streamingBehavior, queueChipText: text },
 			);
 			if (!dispatched) throw new PromptDroppedError();
 			return { handled: "skill" };

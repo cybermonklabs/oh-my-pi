@@ -958,11 +958,11 @@ export function resolveSkillInvocation(
 	text: string,
 ): ResolvedSkillInvocation | undefined {
 	if (!source.skillsSettings?.enableSkillCommands) return undefined;
-	const parsed = parseSkillInvocation(text, [text]);
+	const parsed = parseSkillInvocation(text);
 	if (!parsed) return undefined;
-	const { name, ...input } = parsed;
-	const skill = source.skills.find(candidate => candidate.name === name);
-	return skill ? { skill, ...input } : undefined;
+	const skill = source.skills.find(candidate => candidate.name === parsed.name);
+	if (!skill) return undefined;
+	return { skill, args: parsed.args, prompt: parsed.prompt };
 }
 
 /** Read a skill's instruction body before rendering user-provided arguments. */
