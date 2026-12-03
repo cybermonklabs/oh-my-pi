@@ -86,10 +86,14 @@ wait "$p" && [ "$p" -ge 1073741824 ] && printf 'in-process\n'"#,
 /// an executable only overrides the extra when the command is backgrounded.
 #[tokio::test(flavor = "multi_thread")]
 async fn background_path_preference_falls_back_to_the_extra() {
-	// A child `sh` writes each file the script runs, for the reason
-	// `omp_shell::testkit::program` gives.
-	assert_shell_outputs(&[(
-		r#"dir=$(/usr/bin/mktemp -d) || exit
+	// WIP repro, not for upstream: the row `ROUNDS` times beside a thread that
+	// forks `/bin/true` the whole time (fork path, through a no-op `pre_exec`).
+	use std::sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	};
+	const ROUNDS: usize = 300;
+	const SCRIPT: &str = r#"dir=$(/usr/bin/mktemp -d) || exit
 trap 'rm -rf "$dir"' EXIT
 PATH="$dir" yes --version >/dev/null & absent=$!
 wait "$absent"; a=$?
@@ -107,10 +111,52 @@ PATH="$dir" timeout 1 printf 'should not print\n' & wrapped=$!
 wait "$wrapped"; timeout_status=$?
 [ "$absent" -ge 1073741824 ] && [ "$nonexec" -ge 1073741824 ] &&
 [ "$external" -lt 1073741824 ] && [ "$wrapped" -lt 1073741824 ] &&
-printf 'statuses=%s,%s,%s,%s,%s\n' "$a" "$n" "$fg" "$bg" "$timeout_status""#,
-		"foreground timeout\nstatuses=0,0,0,19,21\n",
-	)])
-	.await;
+printf 'statuses=%s,%s,%s,%s,%s\n' "$a" "$n" "$fg" "$bg" "$timeout_status""#;
+	const EXPECTED: &str = "foreground timeout\nstatuses=0,0,0,19,21\n";
+	let stop = Arc::new(AtomicBool::new(false));
+	let forker = {
+		let stop = stop.clone();
+		std::thread::spawn(move || {
+			let mut children = 0usize;
+			while !stop.load(Ordering::Relaxed) {
+				let mut cmd = std::process::Command::new("/bin/true");
+				// SAFETY: the hook does nothing; it makes std fork and exec.
+				unsafe { std::os::unix::process::CommandExt::pre_exec(&mut cmd, || Ok(())) };
+				let _ = cmd.status();
+				children += 1;
+			}
+			children
+		})
+	};
+	let mut failures = Vec::new();
+	let mut by_diag = std::collections::BTreeMap::<String, usize>::new();
+	for round in 0..ROUNDS {
+		let (tx, rx) = flume::unbounded::<String>();
+		let result = Shell::new(None)
+			.run(
+				ShellRunOptions { command: SCRIPT.to_owned(), ..Default::default() },
+				Some(tx),
+				CancelToken::new(Some(20_000)),
+			)
+			.await
+			.expect("run");
+		let output: String = rx.drain().collect();
+		if (result.exit_code, output.as_str()) == (Some(0), EXPECTED) {
+			continue;
+		}
+		let key = format!("status {:?} output {output:?}", result.exit_code);
+		*by_diag.entry(key.clone()).or_default() += 1;
+		failures.push(format!("round {round}: {key}"));
+	}
+	stop.store(true, Ordering::Relaxed);
+	let children = forker.join().expect("forker");
+	let summary = format!(
+		"repro path-preference: {} of {ROUNDS} rounds failed beside {children} forked children; \
+		 by diagnostic: {by_diag:?}",
+		failures.len()
+	);
+	println!("{summary}");
+	assert!(failures.is_empty(), "{summary}\n{}", failures.join("\n"));
 }
 
 /// A command substitution, a `( )` subshell and a pipeline stage expand
