@@ -833,6 +833,66 @@ describe("AgentSession tagged queue withdrawal", () => {
 		}
 	});
 
+	it("does not open a turn when an opening aside is withdrawn during credential resolution", async () => {
+		const { session, manager, mock, streamStarted } = await createParkedSession();
+		const credentialStarted = Promise.withResolvers<AbortSignal | undefined>();
+		const credential = Promise.withResolvers<string>();
+		const turnEvents: ("turn_start" | "turn_end")[] = [];
+		const unsubscribe = session.agent.subscribe(event => {
+			if (event.type === "turn_start" || event.type === "turn_end") turnEvents.push(event.type);
+		});
+
+		const running = session.prompt("first task");
+		try {
+			await streamStarted;
+			const target = await queueTarget(session, "aside", { companion: true });
+			session.agent.getApiKey =
+				() =>
+				({ signal }) => {
+					credentialStarted.resolve(signal);
+					return credential.promise;
+				};
+			// Stop the first run without an Esc so the stranded aside starts its own wake.
+			session.agent.abort();
+			const wakeSignal = await credentialStarted.promise;
+			expect(mock.calls).toHaveLength(1);
+			expect(session.agent.hasQueuedAsides?.()).toBe(false);
+			const before = persistedTranscript(manager);
+			expect(before.some(message => message.tag === TAG || message.text === NOTICE)).toBe(false);
+
+			const result = withdraw(session, [TAG], { forInterrupt: true });
+			const aborting = session.abort(interrupt);
+			const abortedBeforeCredential = wakeSignal?.aborted;
+			credential.resolve("test-key");
+			await aborting;
+			await running;
+			await session.waitForIdle();
+
+			expect(abortedBeforeCredential).toBe(true);
+			expect(result).toEqual({
+				withdrawn: [{ tag: TAG, queue: "aside", state: "drained", ...target }],
+				taken: [],
+			});
+			expect(mock.calls).toHaveLength(1);
+			expect(turnEvents).toEqual(["turn_start", "turn_end"]);
+			expect(persistedTranscript(manager)).toEqual(before);
+			assertTagGone(session, target.companions);
+
+			await session.prompt("after the withdrawn wake");
+			expect(mock.calls).toHaveLength(2);
+			const request = mock.calls[1]?.context.messages.map(contentText).join("\n");
+			expect(request).toContain("after the withdrawn wake");
+			expect(request).not.toContain(TARGET);
+			expect(request).not.toContain(NOTICE);
+			expect(turnEvents).toEqual(["turn_start", "turn_end", "turn_start", "turn_end"]);
+		} finally {
+			credential.resolve("test-key");
+			unsubscribe();
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
 	it.each(["steer", "aside"] as const)(
 		"does not withdraw an emitted %s before its transcript append",
 		async delivery => {

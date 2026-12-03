@@ -1421,6 +1421,11 @@ async function runLoopBody(
 		let softSatisfies: SoftToolRequirement["satisfies"];
 		let directiveResolvedForTurn = false;
 		let turnOpen = false;
+		const openTurn = () => {
+			if (turnOpen) return;
+			stream.push({ type: "turn_start" });
+			turnOpen = true;
+		};
 		// A trailing assistant message with unpaired tool calls: the harness
 		// stripped the failed/aborted results so this run re-executes the calls
 		// (AgentSession.retry's tool replay). Run them before the first model
@@ -1642,12 +1647,8 @@ async function runLoopBody(
 					return;
 				}
 
-				if (!turnOpen) {
-					stream.push({ type: "turn_start" });
-					turnOpen = true;
-				}
-
-				// Stream assistant response
+				// Credentials and the pause gate can still stop the call. Open a new
+				// turn only when the provider starts or there is an error to record.
 				let recovered: HarmonyRecoveredToolCall | undefined;
 				let message: AssistantMessage;
 				let inputsEmitted = false;
@@ -1668,6 +1669,7 @@ async function runLoopBody(
 						preparedProviderCall,
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
+							openTurn();
 							emitTurnInputs();
 							inputsEmitted = true;
 						},
@@ -1703,6 +1705,7 @@ async function runLoopBody(
 							(await endAbortedBeforeModel(turnMessages, turnOpen, inputCount, replacements))
 						)
 							return;
+						openTurn();
 						emitTurnInputs();
 					}
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
