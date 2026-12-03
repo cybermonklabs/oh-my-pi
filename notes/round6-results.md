@@ -72,3 +72,21 @@
 - head r6cooldowns-5 (linux-2309-omp-test-rnftg) --check 24 files: 896 pass 2 fail (model-registry-refresh-slices 5 s timeouts, also at 9aa51ddd; alone 15/15 r6cooldowns-7 lschw); types 0.
 - agent-session-prompt-abort-race.test.ts fails 3/12 at head (r6cooldowns-6 b8mq2) and at 9aa51ddd: CHECK at ba438879.
 - docs: non-compaction-retry-policy.md:54,321.
+
+## boundary (findings 1, 2 = earlier 4, 3, 16; R5 rows 4, 21; writers 5132, 9312, 16233, 19464) — R6Boundary
+- NOTE: served by model-gateway/gemini-4-neon:high (fallback).
+- branch legion/LINUX-2309-v6-wip-boundary head 032fca8f; control 232febc3 (r6boundary-4, linux-2309-omp-test-fwcnz: 22 pass 9 fail);
+  756d ctl 52a9b183 (r6boundary-2, linux-2309-omp-test-qd88w: 2/22; R5 rows 4, 21 fail).
+- 1: row :71 got [opus, mini, mini] (want [opus, opus, mini]); R5 row 21 (:575) compacting run sent [sol, mini] (want [sol, opus]).
+  Fix: #serveRequestedModel skips while streaming (agent-session.ts:5156-5165); Agent fixes run.model (agent.ts 465-468, 641,
+  1613-1630, 2407-2409, 2529, 2551-2565, 2598, 2865); prewalk hands off at a run boundary (types.ts:521-527 endsRunAfterTurn,
+  agent-loop.ts:1447,1943, agent.ts:1767 endRunAfterTurn, prewalk.ts:111,413, agent-session.ts:1403,3292-3295,6702-6703,6812-6817).
+- 2: R5 row 4 (:131) pendingRun [mini] (want glm@together); row :109 routes [opus] (want [mini]). Fix #chooseRoute loops when requested changed (5029-5052).
+- 3: rows :138 (extendedContext: requested became gpt-5.6-terra), :167 (prewalk restored opus). Fix #reapplyContextWindowPolicy
+  refits separately (16302-16343); prewalk host model() reads #requestedModel (3258).
+- 16: rows :202 (reasoning high, want low), :224 (disableReasoning true, want false), :242 (receipt high, want low). Fix
+  #candidateLevel 5059-5066, #routeChoice 5072-5082, #serveRequestedModel 5163, #applyThinkingLevel 5179-5192 (model-controls.ts
+  170,217,286,294,582,607,765); agent.ts 1618-1621,2558-2562; turn-recovery.ts servingThinkingLevel 401,823-825,846,942,965.
+- writers: refitModel (agent.ts:471-483,1752-1759) used at agent-session.ts:9389, 16317, 16339, 19571, agent.ts:1778; setModel left:
+  agent.ts:1624, agent-session.ts:5162, refit internal agent.ts:1755; outside slice: 17482, 17662 (candidates slice), guest.ts:862.
+- head r6boundary-5 (linux-2309-omp-test-dp2lr) --check: 924 pass 0 fail, types 0. Tests adjusted: slash-commands/effort.test.ts:45, plan-autosave.test.ts:186. Docs: prewalk.md 58, 62.

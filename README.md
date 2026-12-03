@@ -22,15 +22,15 @@ packages/coding-agent/test/model-route-rows-round6-<slice>.test.ts)
 - side: findings 17, 18.
 
 ### State at 18:40Z (integrator stopped on its request budget; resume here)
-Integration worktree $TMPDIR/r6/m, branch r6, pushed to legion/LINUX-2309-v6-wip = 2bf47ff5a6 (9aa51ddd + merges of
-slices side daa12bfd, advisor e5ffb397, startup 47a36d1e, capture b40f5b23, cooldowns 4757530c, and ab52f251: four
+Integration worktree $TMPDIR/r6/m, branch r6, pushed to legion/LINUX-2309-v6-wip = 3fb5ada06d (9aa51ddd + merges of
+slices side daa12bfd, advisor e5ffb397, startup 47a36d1e, capture b40f5b23, cooldowns 4757530c, boundary 032fca8f, and ab52f251: four
 existing test files' registry stubs gain selectorSuppression). Per-slice evidence (rows, control failures, Jobs,
 fixes): $TMPDIR/r6/results.md (copy below in notes/round6-results.md when committed).
 - DONE slices: side (17, 18), advisor (11 = earlier 14, writers 2018/2473-2475), startup (5, 8, earlier 11 default role,
   earlier 15, earlier 16 late discovery, child @upstream), cooldowns (6, 10, R5 rows 1/7/13), capture (writers note).
   Slices advisor, startup, cooldowns report they were served by model-gateway/gemini-4-neon:high (gateway fallback).
-- STILL RUNNING slices (subagents Member2309r6.R6Boundary, .R6Candidates, .R6Stops): boundary (1, 2 = earlier 4, 3, 16,
-  writers 5132/9312/16233/19464, prewalk ends the run at hand-off and goes on in a new run), candidates (4, 7 = earlier 11
+- boundary (1, 2 = earlier 4, 3, 16, writers 5132/9312/16233/19464, prewalk hands off at a run boundary) merged at 3fb5ada06d.
+- STILL RUNNING slices (subagents Member2309r6.R6Candidates, .R6Stops): candidates (4, 7 = earlier 11
   switch + earlier 16 live open, 9, writers 17386/17566, worker handles), stops (12 = earlier 8, 13 = earlier 19, 14, 15,
   earlier 10 recorder + mutants, R5 row 22). Merge each into r6 when it reports (round5 test file: keep both sides of
   import conflicts; docs/non-compaction-retry-policy.md: keep both paragraphs).
@@ -41,7 +41,9 @@ fixes): $TMPDIR/r6/results.md (copy below in notes/round6-results.md when commit
   refresh-slices (timeouts), launch/broker-persist-backoff, collab/replication-shrink, cli/worktree-add-interrupt.
   To check at ba438879: security/coordinator, session/indexed-session-storage-refresh, tools/sqlite,
   write-read-projection, agent-session-prompt-abort-race (3/12 at 9aa51ddd), and parts 00, 06, 08, 09, 10 (running).
-  r6int-stubs-1 (4 fixed files at ab52f251) running.
+  r6int-stubs-1 at ab52f251: 159 pass 2 fail: message-pipeline 'rotates ephemeral side-channel credentials on Google
+  Resource exhausted' (another stub without selectorSuppression) and side-state 'cancels a side turn held at entry when the
+  session is disposed' (cause not read): fix both.
 - LEFT: merge boundary, candidates, stops; rows + full list (make-list.sh) + check:types at the merged head; the writer
   list (jobrunner/writers.sh) in this README; CHANGELOG lines (slices' suggestions in results.md); squash.sh <green>
   (spike 1c5d4f73 on ba438879, last part names round 6), push with lease to legion/LINUX-2309-v6 (from 9aa51ddd); full run;
