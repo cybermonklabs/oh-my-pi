@@ -137,56 +137,59 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 		it.each([
 			["with automatic compaction on", true],
 			["with automatic compaction off", false],
-		] as const)("the turn goes on on Claude in the same session, on a context Claude reads and that fits it (%s)", async (_label, autoCompaction) => {
-			const summarizers = stubSummaries();
-			const executed: string[] = [];
-			const note: AgentTool = {
-				name: "note",
-				label: "Note",
-				description: "Records a note",
-				parameters: type({}),
-				execute: async id => {
-					executed.push(id);
-					return { content: [{ type: "text", text: "noted" }] };
-				},
-			};
-			const { live, requests } = rows.session({
-				model: rows.sol,
-				chains: SOL_TO_OPUS,
-				tools: [note],
-				settings: { "compaction.enabled": autoCompaction, "compaction.methodOrder": ["soft"] },
-				seed: manager => seedRemoteCompaction(manager, rows.sol, REMOTE_TURNS),
-				answer: (model, attempt) => {
-					if (model.identity.class === "openai") return attempt === 1 ? CYBER_POLICY : OK;
-					// Claude's first answer of a run calls a tool, so that run makes a second request.
-					return attempt % 2 === 1
-						? { content: [{ type: "toolCall", name: "note", arguments: {} }] }
-						: { content: ["answered by Claude"] };
-				},
-			});
-			// The history behind the remote compaction does not fit Claude.
-			const behind = live.buildDisplaySessionContext(rows.opus).messages;
-			expect(countFacts(JSON.stringify(behind))).toBe(REMOTE_TURNS);
-			expect(Math.ceil(JSON.stringify(behind).length / 4)).toBeGreaterThan(2 * CLAUDE_WINDOW);
+		] as const)(
+			"the turn goes on on Claude in the same session, on a context Claude reads and that fits it (%s)",
+			async (_label, autoCompaction) => {
+				const summarizers = stubSummaries();
+				const executed: string[] = [];
+				const note: AgentTool = {
+					name: "note",
+					label: "Note",
+					description: "Records a note",
+					parameters: type({}),
+					execute: async id => {
+						executed.push(id);
+						return { content: [{ type: "text", text: "noted" }] };
+					},
+				};
+				const { live, requests } = rows.session({
+					model: rows.sol,
+					chains: SOL_TO_OPUS,
+					tools: [note],
+					settings: { "compaction.enabled": autoCompaction, "compaction.methodOrder": ["soft"] },
+					seed: manager => seedRemoteCompaction(manager, rows.sol, REMOTE_TURNS),
+					answer: (model, attempt) => {
+						if (model.identity.class === "openai") return attempt === 1 ? CYBER_POLICY : OK;
+						// Claude's first answer of a run calls a tool, so that run makes a second request.
+						return attempt % 2 === 1
+							? { content: [{ type: "toolCall", name: "note", arguments: {} }] }
+							: { content: ["answered by Claude"] };
+					},
+				});
+				// The history behind the remote compaction does not fit Claude.
+				const behind = live.buildDisplaySessionContext(rows.opus).messages;
+				expect(countFacts(JSON.stringify(behind))).toBe(REMOTE_TURNS);
+				expect(Math.ceil(JSON.stringify(behind).length / 4)).toBeGreaterThan(2 * CLAUDE_WINDOW);
 
-			await turn(live, PROMPT);
+				await turn(live, PROMPT);
 
-			expect(requests[0]?.route).toBe(SOL_ROUTE);
-			expect(routesOf(requests.slice(1))).toEqual([OPUS_ROUTE, OPUS_ROUTE]);
-			expect(requests[1]!.run).toBeGreaterThan(requests[0]!.run);
-			expect(requestText(requests[1])).toContain(PROMPT);
-			expectReadableFittingClaudeRequest(requests[1]);
-			// The route stayed Claude for its run: the tool ran and the run's next request went to Claude.
-			expect(executed).toHaveLength(1);
-			expect(requests[2]!.run).toBe(requests[1]!.run);
-			for (const request of requests.slice(1)) expect(requestText(request)).not.toContain("cyber_policy");
-			expect(JSON.stringify(live.sessionManager.getBranch())).not.toContain("cyber_policy");
-			expect(lastAssistant(live)?.stopReason).toBe("stop");
-			expect(summarizers.filter(model => model.identity.class !== "anthropic")).toEqual([]);
-			expect(requestedOf(live)?.id).toBe(rows.sol.id);
-			expect(live.model?.id).toBe(rows.opus.id);
-			expectNoOpenAiAfterTheRefusal(requests);
-		});
+				expect(requests[0]?.route).toBe(SOL_ROUTE);
+				expect(routesOf(requests.slice(1))).toEqual([OPUS_ROUTE, OPUS_ROUTE]);
+				expect(requests[1]!.run).toBeGreaterThan(requests[0]!.run);
+				expect(requestText(requests[1])).toContain(PROMPT);
+				expectReadableFittingClaudeRequest(requests[1]);
+				// The route stayed Claude for its run: the tool ran and the run's next request went to Claude.
+				expect(executed).toHaveLength(1);
+				expect(requests[2]!.run).toBe(requests[1]!.run);
+				for (const request of requests.slice(1)) expect(requestText(request)).not.toContain("cyber_policy");
+				expect(JSON.stringify(live.sessionManager.getBranch())).not.toContain("cyber_policy");
+				expect(lastAssistant(live)?.stopReason).toBe("stop");
+				expect(summarizers.filter(model => model.identity.class !== "anthropic")).toEqual([]);
+				expect(requestedOf(live)?.id).toBe(rows.sol.id);
+				expect(live.model?.id).toBe(rows.opus.id);
+				expectNoOpenAiAfterTheRefusal(requests);
+			},
+		);
 	});
 
 	describe("row (b): a cyber_policy refusal while Claude is cooling from another failure", () => {
@@ -220,7 +223,11 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 
 			expect(routesOf(requests)).toEqual([SOL_ROUTE]);
 			expectCooldownStop(lastRouteStopOf(live), OPUS_ROUTE, cooldownEnd);
-			expectCooldownStop(stops.findLast(stop => stop !== undefined), OPUS_ROUTE, cooldownEnd);
+			expectCooldownStop(
+				stops.findLast(stop => stop !== undefined),
+				OPUS_ROUTE,
+				cooldownEnd,
+			);
 			expect(result.status).toBe("error");
 			expect(result.error?.retryable).toBe(true);
 			expect(result.error?.code).toBe("model_cooldown");
@@ -280,41 +287,44 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 	describe.each([
 		["(d)", SOL_ROUTE, OPUS_ROUTE],
 		["(e)", OPUS_ROUTE, SOL_ROUTE],
-	] as const)("row %s: the session's model fails with an error that is not a refusal", (_row, primaryRoute, fallbackRoute) => {
-		it(`the turn goes on on ${fallbackRoute}, prompts inside the cooldown stay there, and the first run after it ends is on ${primaryRoute}`, async () => {
-			const primary = primaryRoute === SOL_ROUTE ? rows.sol : rows.opus;
-			const startedAt = Date.now();
-			const { live, requests } = rows.session({
-				model: primary,
-				chains: { [primaryRoute]: [fallbackRoute] },
-				maxRetries: 0,
-				answer: (model, attempt) => (routeOf(model) === primaryRoute && attempt === 1 ? OVERLOADED : OK),
+	] as const)(
+		"row %s: the session's model fails with an error that is not a refusal",
+		(_row, primaryRoute, fallbackRoute) => {
+			it(`the turn goes on on ${fallbackRoute}, prompts inside the cooldown stay there, and the first run after it ends is on ${primaryRoute}`, async () => {
+				const primary = primaryRoute === SOL_ROUTE ? rows.sol : rows.opus;
+				const startedAt = Date.now();
+				const { live, requests } = rows.session({
+					model: primary,
+					chains: { [primaryRoute]: [fallbackRoute] },
+					maxRetries: 0,
+					answer: (model, attempt) => (routeOf(model) === primaryRoute && attempt === 1 ? OVERLOADED : OK),
+				});
+
+				await turn(live, "Fail on the session's model");
+				expect(routesOf(requests)).toEqual([primaryRoute, fallbackRoute]);
+				expect(requestedOf(live) && routeOf(requestedOf(live)!)).toBe(primaryRoute);
+				// The failed route's fixed cooldown (5 minutes for a failure that states no time).
+				const cooldownEnd = rows.coolingUntil(primaryRoute) ?? startedAt + 5 * 60_000;
+				expect(cooldownEnd).toBeGreaterThan(Date.now());
+
+				requests.length = 0;
+				await turn(live, "Inside the cooldown");
+				clockAt(cooldownEnd - 1_000);
+				await turn(live, "A second before it ends", { origin: "outside" });
+				expect(routesOf(requests)).toEqual([fallbackRoute, fallbackRoute]);
+
+				clockAt(cooldownEnd + 1_000);
+				requests.length = 0;
+				await live.sendCustomMessage(
+					{ customType: "daemon-task", content: "the next task", display: false },
+					{ triggerTurn: true },
+				);
+				await live.waitForIdle();
+				expect(routesOf(requests)).toEqual([primaryRoute]);
+				expect(live.model && routeOf(live.model)).toBe(primaryRoute);
 			});
-
-			await turn(live, "Fail on the session's model");
-			expect(routesOf(requests)).toEqual([primaryRoute, fallbackRoute]);
-			expect(requestedOf(live) && routeOf(requestedOf(live)!)).toBe(primaryRoute);
-			// The failed route's fixed cooldown (5 minutes for a failure that states no time).
-			const cooldownEnd = rows.coolingUntil(primaryRoute) ?? startedAt + 5 * 60_000;
-			expect(cooldownEnd).toBeGreaterThan(Date.now());
-
-			requests.length = 0;
-			await turn(live, "Inside the cooldown");
-			clockAt(cooldownEnd - 1_000);
-			await turn(live, "A second before it ends", { origin: "outside" });
-			expect(routesOf(requests)).toEqual([fallbackRoute, fallbackRoute]);
-
-			clockAt(cooldownEnd + 1_000);
-			requests.length = 0;
-			await live.sendCustomMessage(
-				{ customType: "daemon-task", content: "the next task", display: false },
-				{ triggerTurn: true },
-			);
-			await live.waitForIdle();
-			expect(routesOf(requests)).toEqual([primaryRoute]);
-			expect(live.model && routeOf(live.model)).toBe(primaryRoute);
-		});
-	});
+		},
+	);
 
 	it("row (f): a prompt, a message, a daemon prompt and a compaction during a cyber_policy cooldown keep the serving route, then the first prompt after it is on Sol", async () => {
 		stubSummaries();
@@ -483,7 +493,12 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 		const dir = TempDir.createSync("@pi-model-route-rows-restart-");
 		rows.onCleanup(() => dir.removeSync());
 		const stored = SessionManager.create(dir.path(), dir.path());
-		const first = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, sessionManager: stored, answer: refusedBySol });
+		const first = rows.session({
+			model: rows.sol,
+			chains: SOL_TO_OPUS,
+			sessionManager: stored,
+			answer: refusedBySol,
+		});
 		await turn(first.live, "Refused on Sol");
 		expect(routesOf(first.requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
 		await first.live.dispose();
@@ -540,7 +555,8 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 		});
 		live.settings.setModelRole("advisor", SOL_ROUTE);
 		live.subscribe(event => {
-			if (event.type === "advisor_yielded" || (event.type === "notice" && event.source === "advisor")) settled.resolve();
+			if (event.type === "advisor_yielded" || (event.type === "notice" && event.source === "advisor"))
+				settled.resolve();
 		});
 		expect(live.setAdvisorEnabled(true)).toBe(true);
 

@@ -231,7 +231,8 @@ export function seedRemoteCompaction(sessionManager: SessionManager, gpt: Model,
 }
 
 export const countFacts = (text: string): number => text.match(new RegExp(`${FACT} \\d+`, "g"))?.length ?? 0;
-export const requestText = (request: RouteRequest | undefined): string => JSON.stringify(request?.context.messages ?? []);
+export const requestText = (request: RouteRequest | undefined): string =>
+	JSON.stringify(request?.context.messages ?? []);
 export const routesOf = (requests: readonly RouteRequest[]): string[] => requests.map(request => request.route);
 
 /**
@@ -300,7 +301,10 @@ export function useRouteRows(options: { name: string; extraYml?: string; keyed?:
 		},
 		model(provider: string, id: string): Model {
 			const model = state.registry!.find(provider, id);
-			if (!model) throw new Error(`Expected ${provider}/${id} in the registry. ${String(state.registry!.getError?.() ?? "")}`);
+			if (!model)
+				throw new Error(
+					`Expected ${provider}/${id} in the registry. ${String(state.registry!.getError?.() ?? "")}`,
+				);
 			return model;
 		},
 		get sol(): Model {
@@ -410,7 +414,9 @@ export function useRouteRows(options: { name: string; extraYml?: string; keyed?:
 				settings,
 				modelRegistry: state.registry!,
 				sideStreamFn: rows.recorder(options.answer, "side", sink),
-				...(options.advisor ? { advisorTools: [], advisorStreamFn: rows.recorder(options.answer, "advisor", sink) } : {}),
+				...(options.advisor
+					? { advisorTools: [], advisorStreamFn: rows.recorder(options.answer, "advisor", sink) }
+					: {}),
 				...options.extra,
 			});
 			live.subscribe(event => {
