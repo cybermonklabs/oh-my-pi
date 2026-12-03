@@ -1592,7 +1592,7 @@ export const cfgSessionMaxCost = register({
 });
 
 /**
- * Limits the main loop's model calls for one caller prompt, including automatic retries and continuations.
+ * Limits main-loop model calls from when a prompt claims the agent, including retries, recoveries, and queue drains.
  * A provider adapter's retry inside a call is part of that call.
  */
 export const cfgSessionMaxModelCalls = register({

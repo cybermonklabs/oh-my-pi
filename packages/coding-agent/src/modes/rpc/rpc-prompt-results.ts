@@ -68,6 +68,7 @@ export class RpcPromptResults {
 	 * @param session read for queue state and, at report time, the `sessionSettled` predicate.
 	 * @param scheduledTurn reports a host-scheduled turn not yet admitted (not settled).
 	 * @param hooks.requestCapRefusal the latest request the session refused due to a cap.
+	 * @param hooks.costCapRefusal the latest cost-cap refusal, used if `requestCapRefusal` is not provided.
 	 * @param hooks.settledWithoutRun a prompt reported without starting a run (refused or aborted before
 	 *   dispatch): no `agent_end` follows, so the host re-checks session settlement here.
 	 */
@@ -75,12 +76,16 @@ export class RpcPromptResults {
 		session: SessionSettleState,
 		output: (frame: RpcPromptResultFrame) => void,
 		scheduledTurn?: RpcScheduledTurnProbe,
-		hooks?: { requestCapRefusal?: () => RequestCapRefusal | undefined; settledWithoutRun?: () => void },
+		hooks?: {
+			requestCapRefusal?: () => RequestCapRefusal | undefined;
+			costCapRefusal?: () => RequestCapRefusal | undefined;
+			settledWithoutRun?: () => void;
+		},
 	) {
 		this.#session = session;
 		this.#output = output;
 		this.#scheduledTurn = scheduledTurn;
-		this.#requestCapRefusal = hooks?.requestCapRefusal;
+		this.#requestCapRefusal = hooks?.requestCapRefusal ?? hooks?.costCapRefusal;
 		this.#settledWithoutRun = hooks?.settledWithoutRun;
 	}
 
@@ -157,12 +162,11 @@ export class RpcPromptResults {
 		if (!(event.yielded ?? event.isTerminal !== false)) return;
 		// A request refused by a cap during this run is its outcome, whatever message ended it.
 		const outcome = this.#capOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
-		// A queued steer/follow-up normally waits for delivery. The call cap ends
-		// the run it joined even if its message is still queued.
-		const reportWaiting = this.#session.queuedMessageCount === 0 || outcome.error?.code === "model_call_cap";
+		// A still-queued steer/follow-up has not been read by the agent yet.
+		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
 			if (open.waiting) {
-				if (reportWaiting) this.#report(ticket, true, outcome);
+				if (queueDrained) this.#report(ticket, true, outcome);
 			} else if (!open.ownOutcome && this.#agentStarts > open.startsAtBegin) {
 				open.ownOutcome = outcome;
 			}

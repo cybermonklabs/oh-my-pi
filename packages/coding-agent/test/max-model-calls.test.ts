@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, TERMINAL_TOOL_RESULT_ABORT_REASON } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -16,14 +16,19 @@ import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { PRINT_MODE_MODEL_CALL_CAP_EXIT_CODE, runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { encodeRpcFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { RpcPromptResults } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
+import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
 import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
-import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { MODEL_CALL_CAP_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import {
+	AgentSession,
+	type AgentSessionEvent,
+	PromptDroppedError,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { guardStreamFn, MODEL_CALL_CAP_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgSessionMaxModelCalls } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgSessionMaxCost, cfgSessionMaxModelCalls } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const claude = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -36,7 +41,11 @@ const answer: MockResponse = { content: ["Task complete."] };
 const transient: MockResponse = { throw: "503 service unavailable: overloaded_error" };
 const pause: MockResponse = { content: ["Checking the result."], stopDetails: { type: "pause_turn" } };
 
-function createSession(responses: MockHandler[], settings: Settings, options: { model?: Model; judge?: Model } = {}) {
+function createSession(
+	responses: MockHandler[],
+	settings: Settings,
+	options: { model?: Model; judge?: Model; persistent?: boolean; waitForTool?: () => Promise<void> } = {},
+) {
 	const temp = TempDir.createSync("@omp-model-call-limit-");
 	const auth = createInMemoryAuthStorage();
 	const model = options.model ?? claude;
@@ -57,6 +66,7 @@ function createSession(responses: MockHandler[], settings: Settings, options: { 
 		parameters,
 		async execute(id) {
 			toolExecutions.push(id);
+			await options.waitForTool?.();
 			return { content: [{ type: "text", text: "Recorded." }] };
 		},
 	};
@@ -64,13 +74,15 @@ function createSession(responses: MockHandler[], settings: Settings, options: { 
 		initialState: { model, systemPrompt: ["Test"], tools: [tool] },
 		getApiKey: () => "test-key",
 		convertToLlm,
-		streamFn: provider.stream,
+		streamFn: guardStreamFn(provider.stream, () => session.costGate),
 	});
-	const session = new AgentSession({
+	const session: AgentSession = new AgentSession({
 		agent,
 		settings,
 		modelRegistry: registry,
-		sessionManager: SessionManager.inMemory(temp.path()),
+		sessionManager: options.persistent
+			? SessionManager.create(temp.path(), path.join(temp.path(), "sessions"))
+			: SessionManager.inMemory(temp.path()),
 	});
 	const events: AgentSessionEvent[] = [];
 	const frames: RpcPromptResultFrame[] = [];
@@ -86,6 +98,8 @@ function createSession(responses: MockHandler[], settings: Settings, options: { 
 		provider,
 		events,
 		toolExecutions,
+		frames,
+		rpc,
 		async prompt(id = "request") {
 			const begin = frames.length;
 			const ticket = rpc.begin(id);
@@ -193,7 +207,213 @@ for (const scenario of paths) {
 	}
 }
 
-it("starts a fresh count for a new caller prompt after a refusal", async () => {
+it("(a) keeps the spent call when preflight drops a new submission before it claims the agent", async () => {
+	const settings = makeSettings(1, { "retry.enabled": false });
+	await using harness = createSession([transient, answer], settings);
+	const { session, provider } = harness;
+	expect((await harness.prompt()).error?.message).toContain("overloaded_error");
+
+	session.costGate.record(2);
+	cfgSessionMaxCost.override(settings, 1);
+	await expect(
+		session.prompt("This submission should not reach the agent", { throwOnDrop: true }),
+	).rejects.toBeInstanceOf(PromptDroppedError);
+	expect(harness.events.filter(event => event.type === "agent_start")).toHaveLength(1);
+	cfgSessionMaxCost.override(settings, undefined);
+
+	expect(await session.retry()).toBe(true);
+	await session.waitForIdle();
+	expect(provider.calls).toHaveLength(1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+it("(b) ends a refused automatic retry as failed without starting another recovery", async () => {
+	await using harness = createSession([transient, answer], makeSettings(1));
+	const frame = await harness.prompt();
+	expect(harness.provider.calls).toHaveLength(1);
+	expectRefusal(frame, harness.events, 1);
+	expect(harness.events.filter(event => event.type === "auto_retry_start")).toHaveLength(1);
+	expect(harness.events.filter(event => event.type === "auto_retry_end")).toEqual([
+		expect.objectContaining({ attempt: 1, success: false, finalError: frame.error?.message }),
+	]);
+	expect(harness.events.filter(event => event.type === "agent_start")).toHaveLength(2);
+});
+
+async function expectQueuedFollowUpRefusal(
+	settings: Settings,
+	code: "model_call_cap" | "cost_cap",
+	attribution: "user" | "agent" = "user",
+): Promise<void> {
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	await using harness = createSession(
+		[
+			async () => {
+				started.resolve();
+				await release.promise;
+				return { ...callTool("first"), usage: { cost: { total: 1 } } };
+			},
+			answer,
+		],
+		settings,
+	);
+	const { session, provider, frames, rpc } = harness;
+	const settled = Promise.withResolvers<void>();
+	const watcher = new RpcSessionSettleWatcher(session, () => settled.resolve());
+	const repeatedDrain = Promise.withResolvers<void>();
+	let starts = 0;
+	session.subscribe(event => {
+		watcher.observe(event);
+		// A single queued follow-up needs at most one drain run. Stop waiting
+		// for idle if the same queued input starts a second drain.
+		if (event.type === "agent_start" && ++starts === 3) repeatedDrain.resolve();
+	});
+	const firstTicket = rpc.begin("first");
+	const first = session.prompt("Run a tool").then(() => rpc.settle(firstTicket));
+	const followUpText = "Keep this follow-up in the transcript";
+	await started.promise;
+	try {
+		const followUpTicket = rpc.begin("follow-up");
+		expect(await session.prompt(followUpText, { streamingBehavior: "followUp", attribution })).toBe(true);
+		rpc.settle(followUpTicket);
+		expect(session.queuedMessageCount).toBe(1);
+	} finally {
+		release.resolve();
+	}
+	await withTimeout(first, 1000, "Original RPC prompt did not finish");
+	await Promise.race([session.waitForIdle(), repeatedDrain.promise]);
+	expect(session.queuedMessageCount).toBe(0);
+	expect(session.buildDisplaySessionContext().messages).toContainEqual(
+		expect.objectContaining({ role: "user", attribution, content: [{ type: "text", text: followUpText }] }),
+	);
+	expect(provider.calls).toHaveLength(1);
+	expect(harness.toolExecutions).toEqual(["first"]);
+	await withTimeout(settled.promise, 1000, "RPC session did not emit session_settled");
+	expect(frames).toHaveLength(2);
+	for (const id of ["first", "follow-up"]) {
+		expect(frames.find(frame => frame.id === id)).toMatchObject({
+			status: "error",
+			agentInvoked: true,
+			error: { code, retryable: false },
+		});
+	}
+}
+
+it("(c) drains and refuses a queued RPC follow-up, then settles the session", async () => {
+	await expectQueuedFollowUpRefusal(makeSettings(1), "model_call_cap");
+});
+
+it("drains and refuses a queued RPC follow-up after the cost cap stops a tool round", async () => {
+	await expectQueuedFollowUpRefusal(makeSettings(undefined, { "session.maxCost": 1 }), "cost_cap");
+});
+
+it("drains and refuses a queued agent-authored follow-up after the model call cap stops a tool round", async () => {
+	await expectQueuedFollowUpRefusal(makeSettings(1), "model_call_cap", "agent");
+});
+
+it("leaves a queued follow-up behind the model's answer when neither cap is set", async () => {
+	const toolStarted = Promise.withResolvers<void>();
+	const finishTool = Promise.withResolvers<void>();
+	await using harness = createSession([callTool("yield"), answer, answer], makeSettings(), {
+		waitForTool: () => {
+			toolStarted.resolve();
+			return finishTool.promise;
+		},
+	});
+	const { session, provider } = harness;
+	// End the loop after the tool result (as a terminal yield does) so that
+	// the follow-up is still queued when the session schedules its drain.
+	session.agent.subscribe(event => {
+		if (event.type === "tool_execution_end") session.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
+	});
+	const prompting = session.prompt("Run a tool");
+	const followUpText = "Do this after the answer";
+	await toolStarted.promise;
+	try {
+		await session.prompt(followUpText, { streamingBehavior: "followUp" });
+		expect(session.queuedMessageCount).toBe(1);
+	} finally {
+		finishTool.resolve();
+	}
+	await prompting;
+	await session.waitForIdle();
+	expect(session.queuedMessageCount).toBe(0);
+	expect(provider.calls).toHaveLength(3);
+	expect(JSON.stringify(provider.calls[1]?.context.messages)).not.toContain(followUpText);
+	expect(JSON.stringify(provider.calls[2]?.context.messages)).toContain(followUpText);
+});
+
+it("(d) uses the live run's remaining call for a follow-up and refuses the next call", async () => {
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	await using harness = createSession(
+		[
+			async () => {
+				started.resolve();
+				await release.promise;
+				return answer;
+			},
+			pause,
+			answer,
+		],
+		makeSettings(2),
+	);
+	const result = harness.prompt();
+	const followUpText = "Check the answer";
+	await started.promise;
+	try {
+		expect(await harness.session.prompt(followUpText, { streamingBehavior: "followUp" })).toBe(true);
+	} finally {
+		release.resolve();
+	}
+	expectRefusal(await result, harness.events, 2);
+	expect(harness.provider.calls).toHaveLength(2);
+	expect(harness.events.filter(event => event.type === "agent_start")).toHaveLength(1);
+	expect(JSON.stringify(harness.provider.calls[1]?.context.messages)).toContain(followUpText);
+});
+
+it("(e) resets on new, committed switch, and clear, but not on reload or rollback", async () => {
+	await using harness = createSession([answer], makeSettings(1), { persistent: true });
+	const { session, provider } = harness;
+	expect((await harness.prompt()).status).toBe("completed");
+	await session.sessionManager.flush();
+	const original = session.sessionFile!;
+
+	// A continuation probes the count without resetting it like a new prompt would.
+	const continueAfter = async (boundary: string, expectedCalls: number) => {
+		session.agent.steer({ role: "user", content: boundary, timestamp: Date.now() });
+		await session.agent.continue();
+		await session.waitForIdle();
+		expect(provider.calls).toHaveLength(expectedCalls);
+	};
+
+	await session.reload();
+	expect(session.sessionFile).toBe(original);
+	await continueAfter("Unchanged reload", 1);
+
+	using targetCwd = TempDir.createSync("@omp-model-call-switch-");
+	const other = SessionManager.create(targetCwd.path(), targetCwd.path());
+	await other.ensureOnDisk();
+	const target = other.getSessionFile()!;
+	await other.close();
+	const rejectCwdChange = vi.fn(async () => false);
+	expect(await session.switchSession(target, { onCwdChange: rejectCwdChange })).toBe(false);
+	expect(rejectCwdChange).toHaveBeenCalled();
+	expect(session.sessionFile).toBe(original);
+	await continueAfter("Rolled-back switch", 1);
+
+	expect(await session.newSession()).toBe(true);
+	await continueAfter("New session", 2);
+
+	expect(await session.switchSession(original)).toBe(true);
+	expect(session.sessionFile).toBe(original);
+	await continueAfter("Committed switch", 3);
+
+	expect(await session.resetSessionContext()).toBeDefined();
+	await continueAfter("Cleared context", 4);
+});
+
+it("(f) starts a fresh count for a new prompt after a refusal", async () => {
 	await using harness = createSession([pause, answer], makeSettings(1));
 	const limited = await harness.prompt("limited");
 	expectRefusal(limited, harness.events, 1);
@@ -203,14 +423,23 @@ it("starts a fresh count for a new caller prompt after a refusal", async () => {
 	expect(fresh.error).toBeUndefined();
 });
 
-it("preserves the count for a manual retry of the same prompt", async () => {
-	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }));
-	const first = await harness.prompt();
-	expect(first.error?.message).toContain("overloaded_error");
-	expect(await harness.session.retry()).toBe(true);
-	await harness.session.waitForIdle();
+it("(g) sends no request when a tool finishes during disposal before the agent aborts", async () => {
+	const toolStarted = Promise.withResolvers<void>();
+	const finishTool = Promise.withResolvers<void>();
+	await using harness = createSession([callTool("during-disposal"), answer], makeSettings(1), {
+		waitForTool: () => {
+			toolStarted.resolve();
+			return finishTool.promise;
+		},
+	});
+	const result = harness.prompt();
+	await toolStarted.promise;
+	// The host starts disposal before awaiting its own teardown and calling dispose().
+	harness.session.beginDispose();
+	finishTool.resolve();
+	await result;
+	await harness.session.dispose();
 	expect(harness.provider.calls).toHaveLength(1);
-	expect(harness.session.requestCapRefusal?.code).toBe("model_call_cap");
 });
 
 it("preserves the count when the caller steers a live run", async () => {

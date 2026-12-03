@@ -1062,7 +1062,11 @@ Both are unset by default and accept positive USD amounts; `--warn-cost` and `--
 
 Set `session.maxModelCalls` to a positive integer to limit how many times one prompt's main agent loop can call a model. It is unset by default. `--max-model-calls <n>` overrides it for one run.
 
-The same limit applies through tool rounds, automatic retries and continuations, and a manual `/retry`. A new caller prompt starts a new count; steering or a follow-up delivered into the live run does not. Provider adapter retries within a single model call do not count separately. Compaction, automatic thinking-level selection, other side requests, and subagent calls do not spend the main loop's limit. Each subagent session applies its own setting to its own prompt.
+Each submission through the session's prompt entry points starts at zero when it claims the agent, whether it comes from a person, an RPC or SDK host, or an Oh My Pi driver. A submission dropped before then leaves the count unchanged. Tool rounds, retries (including `/retry`), recoveries, and runs that drain the message queue keep the count, as do steers and follow-ups taken by a live run. `/new`, `/clear`, and a successful switch to a different session file reset it.
+
+A provider adapter's retry within one model call is part of that call. Compaction, the automatic thinking-level judge, and subagents do not spend the prompt's limit.
+
+The limit stops the next main-loop call before it is sent. Queued input still goes into the transcript; its drained run is refused under the same limit, and the session settles.
 
 ### Spotlight experiment
 

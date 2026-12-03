@@ -152,7 +152,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--max-fps <n>`            | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                                          |
 | `--warn-cost <usd>`        | Warn once when the session's spend, subagents included, reaches this many USD. Overrides `session.warnCost`.                                                                                         |
 | `--max-cost <usd>`         | Stop sending model requests once the session's spend reaches this many USD; a request already in flight can carry spend past it. Overrides `session.maxCost`.                                        |
-| `--max-model-calls <n>`    | Limit the main loop of one prompt to `n` model calls, including automatic continuations. Retries inside the provider adapter do not count separately. Overrides `session.maxModelCalls`.             |
+| `--max-model-calls <n>`    | Limit main-loop model calls per prompt, including retries, recoveries, and queue drains. The count starts when the prompt claims the agent. Overrides `session.maxModelCalls`. See [Model call limit](settings.md#model-call-limit). |
 
 #### Extensions, hooks, skills, and rules
 

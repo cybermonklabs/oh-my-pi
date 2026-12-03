@@ -8,7 +8,11 @@
 
 ### Added
 
-- Added `--max-model-calls` and `session.maxModelCalls` to limit how many model calls a prompt's main loop can make, including automatic continuations.
+- Added `--max-model-calls` and `session.maxModelCalls` to limit main-loop model calls per prompt, including retries, recoveries, and queue drains.
+
+### Fixed
+
+- Fixed `session.maxCost` repeatedly trying to drain a queued follow-up after a tool call. The follow-up now enters the conversation and the session settles.
 
 ## [18.18.6] - 2026-11-09
 
