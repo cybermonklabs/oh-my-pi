@@ -119,3 +119,10 @@ cybermonklabs/legion:
 ### Left
 - none (ready for next-family review of `9aa51ddd12` and merge of #6849 / #6878).
 - r6sq-rest-11 (kf56d): 3,595/9/49: task/prompt-cache.test.ts + task/prompt-cache-side-requests.test.ts fail at head and 9aa51ddd, pass at ba438879 (older member regressions, open). Follow-up posted on the reply.
+
+### Head at 20:50Z (supersedes the head above)
+- legion/LINUX-2309-v6 = e23d9142e05363c9b8edf1d611b9b0b828f470bb (12 commits on ba438879; tree 44f5dd95e0 = cdb37cc39f on -v6-wip).
+  Fixes coordinator (sdk.ts refuses a catalog-less spawn only when its own chain entry names none) and prompt-cache rows
+  (setModelTemporary instead of agent.setModel). Controls rebuilt: ba43 4e193037e3, 7f9a 3326731785, d7d6 e315613652,
+  756d 939bb883ec, 9aa5 9126c8a50a. Full run 3,330/0/96 + types 0; controls as before; rest 31,150/10/1,964, all 10 also at ba438879.
+- Follow-up posted: dispatch://LINUX-2309/comment/79461914-8433-4f52-a83d-5be497e79a96. Running Jobs: none.
