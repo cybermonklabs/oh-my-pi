@@ -114,6 +114,18 @@ export class CyberPolicyClosure implements CyberPolicyClosureApi {
 	}
 
 	/**
+	 * Takes up a hold a transcript recorded (a session resumed after a restart): the routes stay closed
+	 * until `endsAt`, the end the refusal set, unless the hold that stands ends later.
+	 */
+	restore(endsAt: number): void {
+		if (endsAt <= this.#now() || endsAt <= this.#endsAt) return;
+		const wasActive = this.active;
+		this.#endsAt = endsAt;
+		this.#scheduleExpiry();
+		if (!wasActive) this.#notify();
+	}
+
+	/**
 	 * Tells the listeners when the cooldown ends. A timer waits at most {@link MAX_TIMER_MS}, so a
 	 * longer cooldown takes as many timers as it needs, each started where the last ended.
 	 * Unref'd: a cooldown that ends after the process does needs no one told.

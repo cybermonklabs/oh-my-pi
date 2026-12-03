@@ -272,6 +272,12 @@ export class RemoteModelRegistryOwner implements ModelRegistryOwner {
 	invalidateCommandConfigs(provider?: string): void {
 		this.#remote.notify("invalidateCommandConfigs", provider);
 	}
+	suppressSelector(selector: string, untilMs: number, cause?: string): void {
+		this.#remote.notify("suppressSelector", selector, untilMs, cause);
+	}
+	clearSuppressedSelectors(): void {
+		this.#remote.notify("clearSuppressedSelectors");
+	}
 	commandKeyRetryAfterMs(provider: string): Promise<number | undefined> {
 		return this.#remote.call("commandKeyRetryAfterMs", provider);
 	}
