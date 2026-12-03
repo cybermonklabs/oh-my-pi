@@ -286,7 +286,7 @@ export class AgyHost implements ProviderSessionState {
 			if (
 				(plan.kind === "resume" &&
 					holdsDroppedThinking(
-						context.messages.slice(0, this.#ledger?.entries.length ?? 0),
+						context.messages.slice(0, this.#ledger?.count ?? 0),
 						this.#conversation?.seed,
 						model,
 					)) ||
