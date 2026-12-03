@@ -50,6 +50,7 @@ describe("RPC goal command", () => {
 		script?: "complete" | "idle" | "slow";
 		plan?: boolean;
 		persist?: boolean;
+		interlope?: boolean;
 	}): Promise<RpcClient> {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-goal-"));
 		client = new RpcClient({
@@ -62,6 +63,7 @@ describe("RPC goal command", () => {
 				GOAL_RPC_SCRIPT: options.script ?? "complete",
 				GOAL_RPC_PLAN: options.plan ? "1" : "0",
 				GOAL_RPC_PERSIST: options.persist ? "1" : "0",
+				GOAL_RPC_INTERLOPE: options.interlope ? "1" : "0",
 			},
 		});
 		await client.start();
@@ -108,6 +110,30 @@ describe("RPC goal command", () => {
 		expect(state.goal?.goal.status).toBe("active");
 		expect(state.isSettled).toBe(true);
 		const continuations = (await rpc.getMessages()).filter(
+			message => message.role === "custom" && message.customType === "goal-continuation",
+		);
+		expect(continuations).toHaveLength(1);
+	}, 30_000);
+
+	test("a run the agent starts before a continuation's dispatch does not use up that continuation", async () => {
+		const rpc = await start({ continuation: true, script: "idle", interlope: true });
+		const settled = Promise.withResolvers<void>();
+		const unsubscribe = rpc.onSessionSettled(() => settled.resolve());
+		try {
+			await rpc.goal("create", { objective: "loop forever" });
+			await withTimeout(settled.promise, 15_000, "No-progress continuation never settled");
+		} finally {
+			unsubscribe();
+		}
+		const state = await rpc.getState();
+		expect(state.goal?.goal.status).toBe("active");
+		expect(state.isSettled).toBe(true);
+		const messages = await rpc.getMessages();
+		// The agent's own run took the agent first and ended with text only.
+		expect(messages.some(message => message.role === "custom" && message.customType === "test-wake")).toBe(true);
+		// The continuation that met it was refused busy and released its count, so that run's end did not stand in for
+		// it: the next continuation's first no-progress turn stopped the goal loop.
+		const continuations = messages.filter(
 			message => message.role === "custom" && message.customType === "goal-continuation",
 		);
 		expect(continuations).toHaveLength(1);
