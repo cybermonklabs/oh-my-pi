@@ -88,6 +88,10 @@ function createHost(
 		modelRegistry,
 		configWarnings: [],
 		model: () => model,
+		requestedModel: () => model,
+		modelRouter: () => {
+			throw new Error("This host routes no run");
+		},
 		contextFitsModel: () => true,
 		getContextUsage: () => undefined,
 		textOutputCommitted: () => options.textOutputCommitted !== false,

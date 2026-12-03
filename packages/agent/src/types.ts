@@ -123,6 +123,42 @@ export type AgentBeforeModelCall = (
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
 
 /**
+ * The route that serves one run, as a host's route hook answers it ({@link AgentRouteHook}):
+ * - `model`: every request of the run goes to `model`, at `thinkingLevel` when given. Answering the agent's own
+ *   model object keeps the route; any other model object installs it for the run.
+ * - `wait`: no route can serve yet; the run waits `wait` ms (the run's abort signal ends the wait) and asks again.
+ * - `blocked`: no route can serve within the host's bound; the run ends before any request, as a gate stop does
+ *   ({@link AgentPreModelCallStop}): its input is recorded, no turn opens and nothing is sent.
+ */
+export type AgentRouteChoice =
+	| { model: Model; thinkingLevel?: Effort }
+	| { wait: number }
+	| { blocked: true; reason: string };
+
+/** What a route hook is asked: the model the agent holds, and the run's abort signal. */
+export interface AgentRouteRequest {
+	model: Model;
+	signal: AbortSignal;
+}
+
+/** Chooses the route that serves a run; asked once per run, before its first request. */
+export type AgentRouteHook = (request: AgentRouteRequest) => Promise<AgentRouteChoice>;
+
+/**
+ * Called once a run installed a route other than the agent's model (the agent already holds `to` and its effort).
+ * The host makes its own state follow the switch (provider sessions, prompt cache key, system prompt), and leaves
+ * the agent's messages as the history the run goes on from: the history rebuilt for `to`, compacted to fit it.
+ */
+export type AgentRouteChange = (change: { from: Model; to: Model; signal: AbortSignal }) => Promise<void>;
+
+/**
+ * The loop's view of a route answer ({@link AgentLoopConfig.chooseRoute}). `history`, set when the route changed,
+ * is the history the run started from, rebuilt for the new route: the run's context becomes it followed by the run's
+ * new messages.
+ */
+export type AgentRunRoute = { history?: AgentMessage[] } | { wait: number } | { blocked: true; reason: string };
+
+/**
  * A soft tool requirement: the host wants `toolName` called before the loop
  * runs other tools or yields, but WITHOUT paying the forced-`toolChoice` cost
  * up front (changing `tool_choice` invalidates the provider message cache).
@@ -442,6 +478,16 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * handed to the tool as-is.
 	 */
 	getToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
+
+	/**
+	 * Chooses the route that serves this run, once, before anything else the run does that a route bears on: before
+	 * the run's first steering dequeue, the tool calls of a resumed tail and its first provider call, so the run has
+	 * recorded and emitted none of its messages yet. The route then stays fixed for the run: provider state, the
+	 * prompt cache key, tools and the system prompt follow the model. `wait` sleeps under the run's signal and asks
+	 * again; `blocked` ends the run as a gate stop does (its input recorded, no turn, nothing sent); `history` replaces
+	 * the run's starting history, so the context becomes `history` followed by the run's new messages.
+	 */
+	chooseRoute?: (signal: AbortSignal | undefined) => Promise<AgentRunRoute>;
 
 	/**
 	 * Refreshes prompt/tool context from live session state before each model call.

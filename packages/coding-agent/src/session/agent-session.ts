@@ -29,6 +29,8 @@ import {
 	type AgentEvent,
 	type AgentMessage,
 	type AgentPreModelCallStop,
+	type AgentRouteChoice,
+	type AgentRouteRequest,
 	type AgentState,
 	type AgentTool,
 	type AgentToolCall,
@@ -140,6 +142,7 @@ import { shouldEnableAppendOnlyContext } from "../config/append-only-context-mod
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
+	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ResolvedModelRoleValue,
 	resolveCliModel,
@@ -253,7 +256,9 @@ import { toolReadsSkillUris } from "../system-prompt";
 import {
 	AUTO_THINKING,
 	type ConfiguredThinkingLevel,
+	clampThinkingLevelToCeiling,
 	parseConfiguredThinkingLevel,
+	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
 	toReasoningEffort,
 } from "@oh-my-pi/pi-tui/thinking";
@@ -419,6 +424,7 @@ import { promptCacheEntryLapsed } from "./prompt-cache-entry";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice";
 import { CyberPolicyClosure, type CyberPolicyClosureApi, installCyberPolicyGuard } from "./cyber-policy-closure";
+import { describeCooldown, ModelRouter } from "./model-router";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { type DateCwdReminderInjector, isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
@@ -630,6 +636,7 @@ import {
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheRetention,
 	cfgProvidersAntigravityEndpoint,
+	cfgRetryCyberPolicyCooldownMs,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
@@ -1351,8 +1358,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#costCapRefusal: CostCapRefusal | undefined;
 	/** The session tree's cyber-policy closure (`cyber-policy-closure.ts`). */
 	readonly #cyberPolicyClosure: CyberPolicyClosureApi;
-	/** Set when this session owns the closure (no root gave it one): only input from outside it ends it. */
-	readonly #ownsCyberPolicyClosure: CyberPolicyClosure | undefined;
+	/** The session's model router: the agent's route hook asks it once per run (`model-router.ts`). */
+	readonly #router: ModelRouter;
+	/**
+	 * The model the session asked for: a person's, an extension's, startup's or a resume's choice. The route serving a
+	 * run is the agent's model, which only the route hook writes ({@link #chooseRoute}).
+	 */
+	#requestedModel: Model | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
 	getXdevToolEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
@@ -3130,12 +3142,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.settings = config.settings;
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
-		if (config.cyberPolicyClosure) {
-			this.#cyberPolicyClosure = config.cyberPolicyClosure;
-		} else {
-			this.#ownsCyberPolicyClosure = new CyberPolicyClosure();
-			this.#cyberPolicyClosure = this.#ownsCyberPolicyClosure;
-		}
+		this.#cyberPolicyClosure =
+			config.cyberPolicyClosure ?? new CyberPolicyClosure(() => cfgRetryCyberPolicyCooldownMs.get(this.settings));
 		// The closure is the scope of this tree's model calls: the agent's runs, its advisors' runs and the
 		// session's own work enter it, so another tree's guard in this process never holds them, and theirs
 		// never records this tree's refusals. Set before anything copies it (the advisors, built below).
@@ -3143,6 +3151,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
 		this.memoryEnabled = config.memoryEnabled ?? true;
 		this.#modelRegistry = config.modelRegistry;
+		this.#requestedModel = this.agent.state.model;
+		this.#router = new ModelRouter({
+			registry: this.#modelRegistry,
+			settings: this.settings,
+			closure: () => this.#cyberPolicyClosure,
+			sessionId: () => this.sessionId,
+		});
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
 		this.#disableModelFallback = config.disableModelFallback === true;
 		this.#interactivePrompts = config.interactivePrompts !== false;
@@ -3331,6 +3346,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			cyberPolicyClosure: () => this.#cyberPolicyClosure,
+			requestedModel: () => this.#requestedModel,
+			modelRouter: () => this.#router,
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			isCompacting: () => this.isCompacting,
@@ -4209,14 +4226,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(() => removeCostCapGate?.());
 		// The tree's cyber-policy closure is enforced at the process's model-call checkpoint
 		// (`installCyberPolicyGuard`): every model call of every caller, a run in flight included, is
-		// held while the closure closes its route. Before each of this session's own calls the hook
-		// moves it to an open fallback, so another family can take the turn.
+		// held while the closure closes its route. Each of this session's runs asks the route hook first,
+		// which serves the run on a route that is not cooling, so another family can take the turn.
 		// The agent's scope is the closure (set above, before the advisors were built).
 		this.addDisposer(installCyberPolicyGuard(this.#cyberPolicyClosure));
-		this.addDisposer(this.agent.addBeforeModelCallHook(signal => this.#leaveClosedRoute(signal)));
+		this.agent.setRouteHook(
+			request => this.#chooseRoute(request),
+			change => this.#installRoute(change),
+		);
+		this.addDisposer(() => this.agent.setRouteHook(undefined));
 		this.addDisposer(
 			this.#cyberPolicyClosure.onChange(() => {
-				if (!this.#cyberPolicyClosure.active) this.#advisors.resumeAfterClosedRoute();
+				if (this.#cyberPolicyClosure.active) return;
+				// The end comes on a timer: an advisor's held batch resumes as this tree's own work, in its scope.
+				runInModelCallScope(this.#cyberPolicyClosure, () => this.#advisors.resumeAfterClosedRoute());
 			}),
 		);
 
@@ -4877,21 +4900,66 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#cyberPolicyClosure;
 	}
 
-	/** Moves the session off a closed route onto an open fallback before the next model call is built. */
-	async #leaveClosedRoute(signal: AbortSignal | undefined): Promise<void> {
-		if (!this.#cyberPolicyClosure.isClosed(this.model)) return;
-		await this.#recovery.applyCyberPolicyFallback(signal ?? new AbortController().signal);
+	/** The model the session asked for; the route serving its runs is {@link model}. */
+	get requestedModel(): Model | undefined {
+		return this.#requestedModel;
 	}
 
 	/**
-	 * Input that crossed the session's outer boundary (`origin: "outside"`: a person, or the harness or an
-	 * RPC client on their behalf) ends the closure this session owns. A subagent's closure is its root's,
-	 * so input to a subagent ends nothing.
+	 * The agent's route hook (`Agent.setRouteHook`): the route that serves the run about to start, from
+	 * the requested model's chain and the routes' cooldowns (`ModelRouter.choose`). Answering the agent's
+	 * own model object keeps the route; the run installs any other ({@link #installRoute}). A route
+	 * other than the requested model runs at the effort its chain entry names, else at the requested
+	 * effort fitted to it; a return to the requested model runs at the requested effort again.
 	 */
-	#endCyberPolicyClosureFrom(origin: InputOrigin | undefined): void {
-		if (origin !== "outside") return;
-		// What the end starts (an advisor's held batch resuming) runs as this tree's own work: in its scope.
-		runInModelCallScope(this.#cyberPolicyClosure, () => this.#ownsCyberPolicyClosure?.end());
+	async #chooseRoute({ model: serving, signal }: AgentRouteRequest): Promise<AgentRouteChoice> {
+		const answer = await this.#router.choose({
+			candidates: this.#recovery.routeCandidates(this.#requestedModel ?? serving),
+			signal,
+			ceiling: this.#models.thinkingLevelCeiling,
+		});
+		switch (answer.kind) {
+			case "model": {
+				const { model, thinkingLevel } = answer.candidate;
+				if (formatModelStringWithRouting(model) === formatModelStringWithRouting(serving))
+					return { model: serving };
+				const level = clampThinkingLevelToCeiling(
+					model,
+					thinkingLevel ?? this.#models.thinkingLevel,
+					this.#models.thinkingLevelCeiling,
+				);
+				return { model, thinkingLevel: toReasoningEffort(resolveThinkingLevelForModel(model, level)) };
+			}
+			case "wait":
+				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
+			case "blocked": {
+				const reason = describeCooldown(answer.cooling, this.#router.waitBoundMs());
+				this.emitNotice("error", reason, "model-router");
+				return { blocked: true, reason };
+			}
+			case "none":
+			case "aborted":
+				// No candidate can serve and none is cooling (the request then fails on the model the agent holds,
+				// with that model's own error), or the run was aborted (it ends at its first boundary).
+				return { model: serving };
+		}
+	}
+
+	/**
+	 * Follows a route the run's hook installed (`AgentRouteChange`; the agent already holds `to` and its
+	 * effort): the provider state, the prompt cache key and the system prompt follow the switch, the
+	 * agent's messages become the history `to` reads (rebuilt when the two models stand on different
+	 * compaction boundaries), and that history is compacted to fit `to` when it does not, before the
+	 * run's first request. The requested model stays as it was.
+	 */
+	async #installRoute({ from, to }: { from: Model; to: Model }): Promise<void> {
+		await this.#followModelSwitch(from, to);
+		await this.#tools.syncAfterModelChange(this.#tools.resolveActiveEditMode());
+		if (!(await this.#maintenance.fitContextToRoute(to))) {
+			logger.warn("The run's route cannot hold the context, compacted or not", {
+				route: formatModelStringWithRouting(to),
+			});
+		}
 	}
 
 	/** Records and announces a cost-cap refusal of the next model request; `undefined` lets it through. */
@@ -6561,9 +6629,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// replayed. Visible/side-effecting output then remains terminal while its
 			// credential is still blocked or rotated exactly once.
 			await this.#recovery.recordUsageLimitOutcome(msg);
-			// A cyber-policy refusal closes every OpenAI route to the session tree until a person's next
-			// prompt, before any recovery below can pick one.
+			// A cyber-policy refusal cools every OpenAI route for the session tree, before any recovery
+			// below can pick one; the turn then goes on in a new run, whose route hook serves it on the
+			// next model of the requested model's chain that is not cooling.
 			this.#recovery.recordCyberPolicyRefusal(msg);
+			if (await this.#recovery.continueAfterCyberPolicyRefusal(msg)) {
+				maintenanceRoute("cyber-policy-next-route");
+				await settleContinuing({ willContinue: true });
+				return;
+			}
 
 			let compactionResult = COMPACTION_CHECK_NONE;
 			let checkedCompaction = false;
@@ -9916,8 +9990,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Compact the active session history. */
 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
-		// A person's `/compact` or an RPC client's compact request is input from outside the session.
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
 	}
 
@@ -10900,7 +10972,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws {Error} when there is no conversation to resume.
 	 */
 	async resume(options?: { origin?: InputOrigin }): Promise<void> {
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		if (!this.isStreaming) return this.#resumeIdle();
 		// waitForIdle() reads a pending unwind as busy. Hold one from the interrupt
 		// until the continuation is live, so a host driving this session to a result
@@ -11037,11 +11108,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					options?.onPromptAdmitted?.();
 				}
 			: options?.onPromptAdmitted;
-		// Input from outside the session (a person, the harness or an RPC client) may reach OpenAI again
-		// after a cyber-policy refusal; prompts the session, its extensions or its agents make keep the
-		// closure. It ends here, before a command the input names runs, so a person's typed `/mycommand`
-		// ends it for what that command's handler sends.
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
@@ -11329,7 +11395,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: PromptOptions["onPromptQueued"];
 		},
 	): Promise<boolean> {
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
 	}
 
@@ -12260,7 +12325,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Stamp before image preprocessing so a queued image steer measures from
 		// the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		await this.#queueUserMessage(expandedText, images, "steer", {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
@@ -12289,7 +12353,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Stamp before image preprocessing so a queued image follow-up measures
 		// from the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		if (!options?.synthetic) {
 			await this.#queueUserMessage(expandedText, images, "followUp", {
 				timestamp: submittedAt,
@@ -13269,7 +13332,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			origin?: InputOrigin;
 		},
 	): Promise<boolean> {
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		// Taken here, before #admitSubmission, which can await startup-deferred extension loading
 		// first: an interrupt during that load came after this send, so it must fold a `triggerTurn`
 		// aside instead of being read as an interrupt that preceded it.
@@ -13637,7 +13699,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		let deliveredAsAside = false;
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		if (options?.deliverAs === "aside") {
 			if (this.isStreaming) {
 				if (!(await this.#queueUserMessage(text, images, "aside", { attribution: options.attribution }))) {
@@ -15658,7 +15719,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @returns The handoff document text, or undefined if cancelled/failed
 	 */
 	handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
-		this.#endCyberPolicyClosureFrom(options?.origin);
 		return this.#inLogContext(() => this.#maintenance.handoff(customInstructions, options));
 	}
 
@@ -15927,8 +15987,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** Sets the requested model, and serves the session on it from now on (the next run's route hook may move it). */
 	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
+		this.#requestedModel = model;
 		const currentModel = this.model;
+		this.agent.setModel(model);
+		await this.#followModelSwitch(currentModel, model);
+	}
+
+	/** Makes the session's own state follow the agent's switch from `currentModel` to `model`. */
+	async #followModelSwitch(currentModel: Model | undefined, model: Model): Promise<void> {
 		const isChanging = !currentModel || !modelsAreEqual(currentModel, model);
 		if (currentModel) {
 			this.#closeProviderSessionsForModelSwitch(currentModel, model);
@@ -15938,7 +16006,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#clearInheritedProviderPromptCacheKey();
 			}
 		}
-		this.agent.setModel(model);
 		// Model mutations driven through ModelControls (explicit /model, prewalk
 		// hand-offs, retry-fallback, model cycling) funnel through this method,
 		// so this is the single point that notifies subscribers (ACP config
@@ -17059,6 +17126,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (shouldResetProviderState) {
 					await this.#setModelWithProviderSessionReset(targetModel);
 				} else {
+					this.#requestedModel = targetModel;
 					this.agent.setModel(targetModel);
 				}
 				// Saved selectors may carry a thinking suffix; compare resolved models.
@@ -17718,7 +17786,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		targetId: string,
 		options: NonNullable<Parameters<AgentSession["navigateTree"]>[1]>,
 	): Promise<NavigateTreeResult> {
-		this.#endCyberPolicyClosureFrom(options.origin);
 		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
