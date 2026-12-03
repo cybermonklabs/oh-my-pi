@@ -21,14 +21,32 @@ packages/coding-agent/test/model-route-rows-round6-<slice>.test.ts)
 - stops: findings 12 (=earlier 8), 13 (=earlier 19), 14, 15; earlier 10 (helper recorder, R5 row 10, row (i)); R5 row 22.
 - side: findings 17, 18.
 
-### Running Jobs (18:05Z)
-- each slice runs its own Jobs (labels r6<slice>-<n>, logs in $TMPDIR/r6/jobrunner/<label>.log); slice branches pushed:
-  v6-wip-{boundary,candidates,startup,cooldowns,advisor,stops,side,capture}, controls v6-ctl-756d44ac-{boundary,
-  cooldowns,startup}, v6-ctl-ba438879-stops.
-- capture (integrator's own slice: the review's note on the auto-learn capture agent, routed by the session's router):
-  rows f97059dd fail 0/2 at 9aa51ddd (r6capture-ctl-1, linux-2309-omp-test-96dqd); head 5cb0c95d 26/0 + check:types 0
-  (r6capture-head-1, linux-2309-omp-test-dk4gc).
-- r6-smoke (linux-2309-omp-test-2xtbl): round-5 rows at 9aa51ddd: 24 pass, 0 fail (pipeline check).
+### State at 18:40Z (integrator stopped on its request budget; resume here)
+Integration worktree $TMPDIR/r6/m, branch r6, pushed to legion/LINUX-2309-v6-wip = 2bf47ff5a6 (9aa51ddd + merges of
+slices side daa12bfd, advisor e5ffb397, startup 47a36d1e, capture b40f5b23, cooldowns 4757530c, and ab52f251: four
+existing test files' registry stubs gain selectorSuppression). Per-slice evidence (rows, control failures, Jobs,
+fixes): $TMPDIR/r6/results.md (copy below in notes/round6-results.md when committed).
+- DONE slices: side (17, 18), advisor (11 = earlier 14, writers 2018/2473-2475), startup (5, 8, earlier 11 default role,
+  earlier 15, earlier 16 late discovery, child @upstream), cooldowns (6, 10, R5 rows 1/7/13), capture (writers note).
+  Slices advisor, startup, cooldowns report they were served by model-gateway/gemini-4-neon:high (gateway fallback).
+- STILL RUNNING slices (subagents Member2309r6.R6Boundary, .R6Candidates, .R6Stops): boundary (1, 2 = earlier 4, 3, 16,
+  writers 5132/9312/16233/19464, prewalk ends the run at hand-off and goes on in a new run), candidates (4, 7 = earlier 11
+  switch + earlier 16 live open, 9, writers 17386/17566, worker handles), stops (12 = earlier 8, 13 = earlier 19, 14, 15,
+  earlier 10 recorder + mutants, R5 row 22). Merge each into r6 when it reports (round5 test file: keep both sides of
+  import conflicts; docs/non-compaction-retry-policy.md: keep both paragraphs).
+- Whole-suite check outside the 228 list at 9aa51ddd (lists $TMPDIR/r6/jobrunner/rest/part-00..11, labels
+  r6rest-9aa5-NN): member regressions found and fixed in ab52f251 (stub lacks selectorSuppression):
+  agent-session-side-state, -message-pipeline, -tool-rebuild-skip, -triggered-custom-message-before-agent-start
+  (pass at ba438879: r6int-ba43-pipeline, r6int-ba43-cand1). Same failures at ba438879 (not member): model-registry-
+  refresh-slices (timeouts), launch/broker-persist-backoff, collab/replication-shrink, cli/worktree-add-interrupt.
+  To check at ba438879: security/coordinator, session/indexed-session-storage-refresh, tools/sqlite,
+  write-read-projection, agent-session-prompt-abort-race (3/12 at 9aa51ddd), and parts 00, 06, 08, 09, 10 (running).
+  r6int-stubs-1 (4 fixed files at ab52f251) running.
+- LEFT: merge boundary, candidates, stops; rows + full list (make-list.sh) + check:types at the merged head; the writer
+  list (jobrunner/writers.sh) in this README; CHANGELOG lines (slices' suggestions in results.md); squash.sh <green>
+  (spike 1c5d4f73 on ba438879, last part names round 6), push with lease to legion/LINUX-2309-v6 (from 9aa51ddd); full run;
+  five controls (ba438879, 7f9a840a and d7d62f1e with old natives, 756d44ac, 9aa51ddd) via make-ctl.sh; reply to
+  comment 95153588.
 
 ## Round 5 state at 2026-12-03 16:30Z (before round 6)
 

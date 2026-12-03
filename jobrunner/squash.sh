@@ -4,8 +4,8 @@
 set -euo pipefail
 green=$1
 spike=1c5d4f73aaeb0ee407a6803e307efeebc53ba2de
-repo=/legion/scratch/tmp/r2309w/v6
-wt=/legion/scratch/tmp/r2309w/IntegratorV6/squash-wt
+repo=/legion/scratch/tmp/r6/m
+wt=/legion/scratch/tmp/r6/squash-wt
 cd "$repo"
 git worktree remove --force "$wt" 2>/dev/null || true
 git worktree add -q --detach "$wt" "$spike"
@@ -94,7 +94,7 @@ part "docs: the one fallback rule, route stops, recordFailure and compaction the
 	'docs/*' 'packages/coding-agent/CHANGELOG.md'
 EXCLUDE='packages/coding-agent/test/*model-route-rows*' part "test: existing tests follow the requested model and the run's route" \
 	'packages/agent/test/*' 'packages/coding-agent/test/*'
-part "test(router): c-member-tests rows (a)-(g), (i), (j), the spike's open items and review rounds 3, 4 and 5" \
+part "test(router): c-member-tests rows (a)-(g), (i), (j), the spike's open items and review rounds 3, 4, 5 and 6" \
 	'packages/coding-agent/test/*'
 left=$(git diff --name-only HEAD "$green")
 if [ -n "$left" ]; then
